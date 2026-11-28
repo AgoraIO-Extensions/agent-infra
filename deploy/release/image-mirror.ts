@@ -33,14 +33,54 @@ export type MirrorRegistry = {
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 
-export function validatePublicationRun(run: any, id: string, attempt: string) {
+function validateSuccessfulRun(run: any, id: string, attempt: string) {
 	assert(/^\d+$/u.test(id) && /^\d+$/u.test(attempt), "MIRROR_RUN_INVALID");
 	assert(String(run.id) === id && String(run.run_attempt) === attempt && run.status === "completed" && run.conclusion === "success", "MIRROR_RUN_NOT_SUCCESSFUL");
-	assert(run.repository?.full_name === repository && run.head_repository?.full_name === repository && run.path === ".github/workflows/publish-images.yml", "MIRROR_RUN_UNTRUSTED");
+	assert(run.repository?.full_name === repository && run.head_repository?.full_name === repository, "MIRROR_RUN_UNTRUSTED");
+}
+
+export function validatePublicationRun(run: any, id: string, attempt: string) {
+	validateSuccessfulRun(run, id, attempt);
+	assert(run.path === ".github/workflows/publish-images.yml", "MIRROR_RUN_UNTRUSTED");
 	assert((run.event === "workflow_dispatch" && run.head_branch === "main") || (run.event === "push" && versionTag.test(run.head_branch)), "MIRROR_RUN_UNTRUSTED");
 	const parts = run.display_title?.split("|").map((part: string) => part.trim());
 	assert(parts?.length === 4 && parts[0] === run.event && parts[1] === "publish-images" && parts[2] === run.head_branch && /^[a-f0-9]{40}$/u.test(parts[3]), "MIRROR_RUN_SOURCE_INVALID");
 	return parts[3] as string;
+}
+
+export function validatePreviewRun(run: any, id: string, attempt: string) {
+	validateSuccessfulRun(run, id, attempt);
+	assert(run.path === ".github/workflows/prepare-preview-images.yml" && run.event === "workflow_dispatch" &&
+		run.head_branch === "main" && /^[a-f0-9]{40}$/u.test(run.head_sha) && run.display_title === "preview-images | p1",
+		"MIRROR_RUN_UNTRUSTED");
+	return run.head_sha as string;
+}
+
+/** A retry of failed jobs can reuse successful jobs from an earlier attempt in this same run. */
+export async function planFromPreviewArtifacts(mainSha: string, attempt: number, artifactNames: string[],
+	readReceipt: (name: string, file: string) => Promise<string | undefined>): Promise<MirrorPlan> {
+	async function latest(prefix: string, file: string) {
+		const attempts = artifactNames.filter((name) => name.startsWith(prefix))
+			.map((name) => name.slice(prefix.length))
+			.filter((suffix) => /^[1-9][0-9]{0,5}$/u.test(suffix) && Number(suffix) <= attempt)
+			.map(Number);
+		assert(attempts.length, "MIRROR_PREVIEW_ARTIFACT_MISSING");
+		const text = await readReceipt(prefix + Math.max(...attempts), file);
+		assert(text, "MIRROR_PREVIEW_ARTIFACT_MISSING");
+		return JSON.parse(text);
+	}
+	const source = await latest("preview-source-", "preview-source.json");
+	assert(source.slot === "p1" && source.mainSha === mainSha && /^[a-f0-9]{40}$/u.test(source.sourceSha) &&
+		/^[a-f0-9]{40}$/u.test(source.branchTipSha), "MIRROR_PREVIEW_SOURCE_MISMATCH");
+	const images: MirrorImage[] = [];
+	for (const name of [...templateNames, ...platformNames]) {
+		const row = await latest(`preview-${name}-${source.sourceSha}-`, "preview-image.json");
+		assert(row.name === name && row.sourceSha === source.sourceSha && digestPattern.test(row.digest) &&
+			row.source === `${sourcePrefix}/${name}@${row.digest}` && ["present", "published"].includes(row.status),
+			"MIRROR_PREVIEW_IMAGE_MISMATCH");
+		images.push({name, digest: row.digest, source: row.source});
+	}
+	return { schemaVersion: 1, status: "planned", sourceSha: source.sourceSha, images };
 }
 
 /** Tag releases are mirrored only when their source commit is already on main. */
@@ -192,12 +232,13 @@ async function planCommand(output: string) {
 	} else {
 		const gh = (args: string[]) => command("gh", args).toString("utf8");
 		const run = JSON.parse(gh(["api", `repos/${repository}/actions/runs/${id}/attempts/${attempt}`]));
-		const sourceSha = validatePublicationRun(run, id, attempt);
-		assertSourceOnMain(JSON.parse(gh(["api", `repos/${repository}/compare/${sourceSha}...main`])));
+		const preview = run.path === ".github/workflows/prepare-preview-images.yml";
+		const sourceSha = preview ? validatePreviewRun(run, id, attempt) : validatePublicationRun(run, id, attempt);
+		if (!preview) assertSourceOnMain(JSON.parse(gh(["api", `repos/${repository}/compare/${sourceSha}...main`])));
 		const pages = JSON.parse(gh(["api", "--paginate", "--slurp", `repos/${repository}/actions/runs/${id}/artifacts?per_page=100`]));
 		const artifacts = pages.flatMap((page: any) => page.artifacts);
 		const directory = await mkdtemp(join(tmpdir(), "image-mirror-"));
-		const receipt = async (name: string, file: string, required: boolean) => {
+		const receipt = async (name: string, file: string, required = true) => {
 			const matches = artifacts.filter((artifact: any) => artifact.name === name);
 			if (!required && matches.length === 0) return undefined;
 			assert(matches.length === 1 && !matches[0].expired && matches[0].size_in_bytes > 0 && matches[0].size_in_bytes < 1_000_000, "MIRROR_RELEASE_ARTIFACT_INVALID");
@@ -207,9 +248,17 @@ async function planCommand(output: string) {
 			assert(stat.isFile() && !stat.isSymbolicLink() && stat.size < 1_000_000, "MIRROR_RELEASE_ARTIFACT_INVALID");
 			return readFile(path, "utf8");
 		};
-		const templates = await receipt(`published-indexes-${sourceSha}-${attempt}`, "published-indexes.jsonl", true);
-		const platform = await receipt(`published-platform-indexes-${sourceSha}-${attempt}`, "published-platform-indexes.jsonl", false);
-		plan = planFromPublication(templates as string, platform, sourceSha);
+		try {
+			if (preview) {
+				plan = await planFromPreviewArtifacts(sourceSha, Number(attempt), artifacts.map((item: {name: string}) => item.name), receipt);
+			} else {
+				const templates = await receipt(`published-indexes-${sourceSha}-${attempt}`, "published-indexes.jsonl");
+				const platform = await receipt(`published-platform-indexes-${sourceSha}-${attempt}`, "published-platform-indexes.jsonl", false);
+				plan = planFromPublication(templates as string, platform, sourceSha);
+			}
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
 	}
 	await writeFile(output, `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
 	console.info(JSON.stringify({ status: plan.status, sourceSha: plan.sourceSha, images: plan.images.length }));

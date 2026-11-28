@@ -428,12 +428,12 @@ export function validateWorkflowDocuments(workflows) {
     errors.push("Mirror images must use the verified main archive and pinned tool installer");
   if (mirror?.name !== "Mirror images" ||
       Object.keys(mirror.on ?? {}).sort().join() !== "workflow_dispatch,workflow_run" ||
-      JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images"], types: ["completed"]}) ||
+      JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images", "Prepare preview images"], types: ["completed"]}) ||
       Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references" ||
       !sameObject(mirror.permissions, {contents: "read"}) ||
       !sameObject(mirror.concurrency, {group: "mirror-images", "cancel-in-progress": false}) ||
       Object.keys(mirrorJobs).join() !== "mirror" ||
-      mirrorJobs.mirror?.if !== cacheAdmission ||
+      mirrorJobs.mirror?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.name != 'Prepare preview images' || (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
       mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" ||
       mirrorJobs.mirror?.environment !== "internal-registry-mirror" ||
       !sameObject(mirrorJobs.mirror?.permissions, {contents: "read", actions: "read", packages: "read"}) ||

@@ -7,9 +7,11 @@ import {
 	mirrorImages,
 	parseMirrorReferences,
 	parseSourcePrefixes,
+	planFromPreviewArtifacts,
 	planFromPublication,
 	summaryMarkdown,
 	targetReference,
+	validatePreviewRun,
 	validatePublicationRun,
 } from "../deploy/release/image-mirror.ts";
 
@@ -75,6 +77,90 @@ test("accepts only a successful trusted publication run", () => {
 			() => validatePublicationRun({ ...run, ...change }, "42", "1"),
 			/MIRROR_RUN_/u,
 		);
+});
+
+test("admits preview artifacts only from the exact successful canonical main dispatch", () => {
+	const preview = {
+		...run,
+		path: ".github/workflows/prepare-preview-images.yml",
+		head_sha: sha,
+		display_title: "preview-images | p1",
+	};
+	assert.equal(validatePreviewRun(preview, "42", "1"), sha);
+	for (const change of [
+		{ head_branch: "topic" },
+		{ event: "push" },
+		{ head_repository: { full_name: "fork/agent-infra" } },
+		{ path: run.path },
+		{ conclusion: "failure" },
+		{ run_attempt: 2 },
+		{ head_sha: "missing" },
+	]) {
+		assert.throws(
+			() => validatePreviewRun({ ...preview, ...change }, "42", "1"),
+			/MIRROR_RUN_/u,
+		);
+	}
+});
+
+test("the mirror binds all ten immutable preview receipts to the admitted source across partial reruns", async () => {
+	const mainSha = "b".repeat(40);
+	const artifacts = new Map([
+		[
+			"preview-source-1",
+			{ slot: "p1", mainSha, sourceSha: sha, branchTipSha: sha },
+		],
+	]);
+	for (const name of [...templateNames, ...platformNames]) {
+		const digest = digestOf(name);
+		artifacts.set(`preview-${name}-${sha}-1`, {
+			name,
+			sourceSha: sha,
+			source: `${ghcr}/${name}@${digest}`,
+			digest,
+			status: "published",
+		});
+	}
+	const key = `preview-web-${sha}-`;
+	const latest = artifacts.get(key + "1");
+	artifacts.set(key + "2", { ...latest, status: "present" });
+	artifacts.set(key + "3", { ...latest, sourceSha: "later attempt" });
+	const plan = () =>
+		planFromPreviewArtifacts(
+			mainSha,
+			2,
+			[...artifacts.keys()],
+			async (name, file) => {
+				assert.equal(
+					file,
+					name.startsWith("preview-source-")
+						? "preview-source.json"
+						: "preview-image.json",
+				);
+				return JSON.stringify(artifacts.get(name));
+			},
+		);
+	assert.equal((await plan()).images.length, 10);
+	assert.equal((await plan()).sourceSha, sha);
+	for (const change of [
+		{ name: "other" },
+		{ sourceSha: mainSha },
+		{ source: `${ghcr}/other@${latest.digest}` },
+		{ status: "failed" },
+	]) {
+		artifacts.set(key + "2", { ...latest, ...change });
+		await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/u);
+	}
+	artifacts.delete(key + "1");
+	artifacts.delete(key + "2");
+	await assert.rejects(plan, /MIRROR_PREVIEW_ARTIFACT_MISSING/u);
+	artifacts.set("preview-source-2", {
+		slot: "p1",
+		mainSha: sha,
+		sourceSha: sha,
+		branchTipSha: sha,
+	});
+	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/u);
 });
 
 test("plans the amd64 child manifest of every template and Platform image", () => {
