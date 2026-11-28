@@ -209,7 +209,7 @@ describe("API task boundary over real HTTP and PostgreSQL", () => {
 		};
 		const runtimeVersion = { configuration, deployment };
 		await db.unsafe(
-			"insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values($1,1,$2::text::jsonb,now())",
+			"insert into platform.workload_reconciliations(agent_id,revision,state,registered_pod_uid,next_attempt_at) values($1,1,$2::text::jsonb,'task-boundary-host-pod',now())",
 			[
 				configuration.agentId,
 				JSON.stringify({
@@ -383,20 +383,24 @@ describe("API task boundary over real HTTP and PostgreSQL", () => {
 					[configuration.agentId],
 				);
 				await db.unsafe(
-					"insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values($1,1,$2::text::jsonb,now())",
+					"insert into platform.workload_reconciliations(agent_id,revision,state,registered_pod_uid,next_attempt_at) values($1,1,$2::text::jsonb,'supplement-host-pod',now())",
 					[
 						configuration.agentId,
 						JSON.stringify({
 							schemaVersion: 1,
 							agentId: configuration.agentId,
-							sourceConfigurationRevision: configuration.revision,
+							// 已登记的 Host 仍可接单，能力观测属于旧配置时不能合并补充消息。
+							sourceConfigurationRevision:
+								mode === "drifted"
+									? configuration.revision - 1
+									: configuration.revision,
 							sourceLifecycleRevision: 1,
 							revision: 1,
 							fence: 1,
 							phase: "ready",
 							candidate: version,
 							verified: version,
-							verifiedRevision: mode === "drifted" ? 2 : 1,
+							verifiedRevision: 1,
 							identity: { uid: "observed-uid", generation: 1 },
 							rollback: false,
 							failureCode: null,
