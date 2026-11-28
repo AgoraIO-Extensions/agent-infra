@@ -295,6 +295,7 @@ type Context = {
 	helm: string;
 	source: string;
 	selectedRevision?: number;
+	initialLogNamespace?: string;
 	lane?: { release: string; namespace: string };
 	helmRepository?: string;
 };
@@ -507,6 +508,22 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	context.env.AGENT_INFRA_CHART_DIR = fileURLToPath(new URL("./chart", import.meta.url));
 }
 
+function resolveLogNamespace(context: Context): string {
+	try {
+		if (context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account") {
+			const allowed = capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]);
+			if (allowed.trim() === "yes") return logNamespace;
+		} else {
+			const state = capture(context, "kubectl", ["--request-timeout=30s", "get", "namespace", logNamespace, "--ignore-not-found",
+				"-o", 'go-template={{.metadata.name}}/{{index .metadata.labels "agent-infra.agora.io/log-owner"}}/{{index .metadata.labels "agent-infra.agora.io/role"}}',
+			]).trim();
+			if (state === logNamespace + "/production-deployer/deploy-executor-logs") return logNamespace;
+			if (!state && context.initialLogNamespace !== logNamespace) return secretNamespace;
+		}
+	} catch { /* Failed state reads also stop the run. */ }
+	throw new DeployError("DEPLOY_LOG_STORAGE_UNAVAILABLE", "restore the dedicated log installation before continuing");
+}
+
 function connect(context: Context): void {
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
@@ -517,6 +534,7 @@ function connect(context: Context): void {
 	writeFileSync(kubeconfigFile, kubeconfig(audience, credential, ca), { mode: 0o600 });
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
+	context.initialLogNamespace = resolveLogNamespace(context);
 
 	const secret = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, "get", "secret", secretName, "-o", "json"])) as { data?: Record<string, string> };
 	const value = (key: string) => (secret.data?.[key] ? Buffer.from(secret.data[key], "base64").toString("utf8") : undefined);
@@ -707,7 +725,7 @@ function output(context: Context, name: string, value: string): void {
 /** Keeps the command output in the cluster, readable with the operator kubeconfig; prunes old logs. */
 function storeLog(context: Context): void {
 	const run = context.receipt.run;
-	if (!run || !context.env.KUBECONFIG) return;
+	if (!run || !context.initialLogNamespace) return;
 	const name = `deploy-log-${run.id}-${run.attempt}-${context.phase}`;
 	// A Secret holds at most 1 MiB; keep the tail of the output that fits.
 	const full = readFileSync(context.log);
@@ -716,11 +734,7 @@ function storeLog(context: Context): void {
 		compressed = gzipSync(full.subarray(Math.max(0, full.length - keep)));
 	try {
 		const dedicatedIdentity = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
-		const installed = dedicatedIdentity || capture(context, "kubectl", [
-			"--request-timeout=30s", "get", "namespace", logNamespace, "--ignore-not-found",
-			"-o", 'go-template={{index .metadata.labels "agent-infra.agora.io/role"}}',
-		]).trim() === "deploy-executor-logs";
-		const target = installed ? logNamespace : secretNamespace;
+		const target = resolveLogNamespace(context);
 		const manifest = {
 			apiVersion: "v1", kind: "Secret", type: "Opaque",
 			metadata: { name, namespace: target, labels: { "agent-infra.agora.io/deploy-log": "true" } },
@@ -729,7 +743,7 @@ function storeLog(context: Context): void {
 		capture(context, "kubectl", ["--request-timeout=30s", "apply", "--server-side", "--field-manager=deploy-executor", "-f", "-"], { input: JSON.stringify(manifest) });
 		context.receipt.log = name;
 		context.receipt.logNamespace = target;
-		const locations = installed && !dedicatedIdentity ? [target, secretNamespace] : [target];
+		const locations = target === logNamespace && !dedicatedIdentity ? [target, secretNamespace] : [target];
 		const logs = locations.flatMap(namespace => {
 			const output = capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, "get", "secrets", "-l", "agent-infra.agora.io/deploy-log=true",
 				"--no-headers", "-o", "custom-columns=CREATED:.metadata.creationTimestamp,NAME:.metadata.name,UID:.metadata.uid,VERSION:.metadata.resourceVersion"]);
@@ -750,7 +764,13 @@ function storeLog(context: Context): void {
 			} catch { incomplete = true; }
 		}
 		if (incomplete) console.log("command output stored; log retention incomplete");
-	} catch {
+	} catch (error) {
+		if (error instanceof DeployError && error.code === "DEPLOY_LOG_STORAGE_UNAVAILABLE") {
+			context.receipt.passed = false;
+			context.receipt.error ??= error.message;
+			console.error(error.message);
+			return;
+		}
 		console.log(context.receipt.log ? "command output stored; log retention incomplete" : "command output could not be stored in the cluster");
 	}
 }

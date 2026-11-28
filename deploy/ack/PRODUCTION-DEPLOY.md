@@ -46,7 +46,8 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 ```
 
 执行器保留最近 30 份输出。部署日志专用命名空间为 `agent-infra-deploy-logs`；旧回执使用
-`agent-infra-deployer`。过渡期两个位置共用保留数量。
+`agent-infra-deployer`。过渡期两个位置共用保留数量。专用命名空间已创建但日志安装未就绪时，执行与原运行重查暂停。
+部署负责人恢复日志安装后，可按原 run 和 attempt 重查保留的输出。
 
 ## 一次性配置
 

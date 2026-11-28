@@ -417,6 +417,8 @@ fi
 			}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
 		),
 	};
+	const logState = join(root, "log-state");
+	writeFileSync(logState, logStorage ? "ready" : "absent");
 	const logCalls = join(root, "log-calls");
 	writeFileSync(logCalls, "");
 	const stub = (name, body) => {
@@ -426,8 +428,13 @@ fi
 	stub(
 		"kubectl",
 		`case "$*" in
-  *"get secret production-deployer"*) printf '%s' '${JSON.stringify(secret)}' ;;
-  *"get namespace agent-infra-deploy-logs"*) ${logStorage ? "echo deploy-executor-logs" : "true"} ;;
+  *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi; printf '%s' '${JSON.stringify(secret)}' ;;
+  *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
+    ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
+    quarantine) echo agent-infra-deploy-logs/production-deployer/ ;;
+    absent) true ;;
+    esac ;;
+  *"auth can-i list secrets -n agent-infra-deploy-logs"*) [[ "$(cat ${JSON.stringify(logState)})" == ready ]] && echo yes || exit 1 ;;
   *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
     case "$*" in
     *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
@@ -546,6 +553,7 @@ esac`,
 				: "",
 		summary: () => readFileSync(join(root, "summary"), "utf8"),
 		logCalls: () => readFileSync(logCalls, "utf8"),
+		setLogState: (state) => writeFileSync(logState, state),
 		logSecret: () =>
 			JSON.parse(readFileSync(join(root, "log-secret.json"), "utf8")),
 		cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -597,10 +605,47 @@ test("a raced log deletion keeps its preconditions and continues pruning older l
 	assert.equal(h.receipt().log, "deploy-log-42-1-plan");
 	assert.match(
 		h.logCalls(),
-		/delete --raw [^\n]*deploy-log-42-2-plan[^]*"test-uid-42","resourceVersion":"77"[^]*delete --raw [^\n]*deploy-log-41-2-plan[^]*"test-uid-41","resourceVersion":"3"/u,
+		/delete --raw [^\n]*deploy-log-42-2-plan.*"test-uid-42","resourceVersion":"77".*delete --raw [^\n]*deploy-log-41-2-plan.*"test-uid-41","resourceVersion":"3"/su,
 	);
 	assert.match(h.stdout(), /command output stored; log retention incomplete/u);
 	assert.doesNotMatch(h.stdout(), /could not be stored/u);
+});
+
+test("reinstall quarantine stops both identities before deployment and preserves earlier logs until recovery", (t) => {
+	for (const identity of ["", "service-account"]) {
+		const h = harness({ logStorage: true });
+		t.after(h.cleanup);
+		const env = {
+			DEPLOY_COMMAND: "status",
+			PRODUCTION_DEPLOY_IDENTITY: identity,
+		};
+		assert.equal(h.run("plan", env), 0);
+		const logged = h.logSecret();
+		const calls = h.logCalls();
+		h.setLogState("quarantine");
+		assert.equal(h.run("plan", env), 1);
+		assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+		assert.equal(h.receipt().log, undefined);
+		assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+		assert.deepEqual(h.logSecret(), logged);
+		assert.equal(h.logCalls(), calls);
+		h.setLogState("ready");
+		assert.equal(h.run("plan", env), 0);
+		assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+	}
+});
+
+test("quarantine after the command starts fails the receipt without writing a legacy log", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status", QUARANTINE_AFTER_INPUT: "yes" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	assert.equal(h.receipt().log, undefined);
+	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+	assert.throws(h.logSecret, { code: "ENOENT" });
 });
 
 test("dedicated identity enumerates log Secrets only in its log namespace", (t) => {
