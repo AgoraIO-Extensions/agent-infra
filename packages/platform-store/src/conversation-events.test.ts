@@ -1531,6 +1531,82 @@ describe("PostgreSQL actual operation facts and necessary audits", () => {
 	});
 });
 
+it("persists a browser confirmation only for its original actor, Session and Execution", async () => {
+	const { conversationId, executionId } = await seedConversation();
+	const opened = openEvents(`${executionId}-confirmation`);
+	const query = new PostgresConversationQueryV1({ databaseUrl });
+	const event = {
+		type: "browser.side_effect" as const,
+		confirmationId: "confirmation-1",
+		status: "pending" as const,
+		requestedAt: "2026-10-14T00:00:00.000Z",
+		expiresAt: "2026-10-14T00:05:00.000Z",
+		operation: "click",
+		targetOrigin: "https://example.test",
+		redactedTargetSummary: "提交表单",
+		binding: {
+			subjectId: "actor_event",
+			agentId: "agent_event",
+			conversationId,
+			executionId,
+			sessionGeneration: 3,
+			resourceFence: 5,
+			workloadRevision: 1,
+			imageDigest: `sha256:${"a".repeat(64)}`,
+			capabilityVersion: 1,
+			capabilityRevision: 1,
+			pageRevision: 2,
+			actionId: "action-1",
+			confirmationId: "confirmation-1",
+			operationRef: "operation-1",
+			attemptRef: "attempt-1",
+		},
+	};
+	try {
+		const command = eventInput(conversationId, executionId);
+		await expect(
+			opened.events.persist({ ...command, event }),
+		).resolves.toMatchObject({ outcome: "accepted" });
+		for (const changed of [
+			{ subjectId: "other" },
+			{ agentId: "other" },
+			{ conversationId: "other" },
+			{ executionId: "other" },
+			{ sessionGeneration: 4 },
+			{ resourceFence: 6 },
+		]) {
+			await expect(
+				opened.events.persist({
+					...eventInput(conversationId, executionId, "foreign_confirmation"),
+					event: { ...event, binding: { ...event.binding, ...changed } },
+				}),
+			).rejects.toThrow();
+		}
+		const owner = { actorId: "actor_event", channelId: "channel_event" };
+		await expect(
+			query.getExecution(owner, conversationId, executionId),
+		).resolves.toMatchObject({
+			events: [{ eventType: "browser.side_effect", eventPayload: event }],
+		});
+		await expect(
+			query.replay(owner, conversationId, undefined),
+		).resolves.toMatchObject({
+			outcome: "events",
+			events: [{ eventType: "browser.side_effect", eventPayload: event }],
+		});
+		await expect(
+			query.getExecution(
+				{ ...owner, actorId: "other" },
+				conversationId,
+				executionId,
+			),
+		).resolves.toBeUndefined();
+	} finally {
+		await query.close();
+		await opened.close();
+	}
+});
+
 describe("PostgreSQL reasoning deltas (#2979)", () => {
 	it("stores reasoning as Runtime content readable only by the original actor and channel", async () => {
 		const { conversationId, executionId } = await seedConversation();
