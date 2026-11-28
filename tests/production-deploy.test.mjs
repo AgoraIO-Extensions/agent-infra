@@ -331,6 +331,7 @@ function harness({
 	preflightReady = true,
 	retainedReady = true,
 	measurementFails = false,
+	sameInstallation = true,
 	revisionChangesDuringMeasurement = false,
 	livePreflightMismatch = false,
 } = {}) {
@@ -388,7 +389,7 @@ const files = ${JSON.stringify(files)};
 const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
   Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
   readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
-console.log(JSON.stringify({ current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
+console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
   capacityInputSha256: "${createHash("sha256").update(capacity).digest("hex")}", releaseScoped: false, files }));
 `,
 	);
@@ -622,7 +623,7 @@ esac`,
 		run: (phase, extra) =>
 			spawnSync(process.execPath, [deployScript, phase], { env: env(extra) })
 				.status,
-		reorderStoreAfterFailedUpgrade: () => {
+		reorderStoreAfterFailedUpgrade: (keepActive = true) => {
 			const file = join(root, "cache.json");
 			const cache = JSON.parse(readFileSync(file, "utf8"));
 			const [active] = JSON.parse(
@@ -632,7 +633,7 @@ esac`,
 			failed.files["api/template-validation-codex.json"] =
 				Buffer.from("new measured bytes").toString("base64");
 			cache.data["results.gz"] = gzipSync(
-				JSON.stringify([failed, active]),
+				JSON.stringify(keepActive ? [failed, active] : [failed]),
 			).toString("base64");
 			writeFileSync(file, JSON.stringify(cache));
 		},
@@ -735,6 +736,28 @@ test("a concurrent Helm change during measurement stops before storing results o
 		false,
 	);
 });
+test("a recreated installation measures all current and retained capacity with the same resources", (t) => {
+	const h = harness({ acceptance: true, sameInstallation: false });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.ok(
+		h.calls().some((call) => call.includes(" prod preflight-retained")),
+	);
+	assert.ok(h.calls().some((call) => call.endsWith(" prod preflight")));
+});
+
+test("verify can recover a rolled-back release when only another revision is stored", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	h.reorderStoreAfterFailedUpgrade(false);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "import");
+});
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
 	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
 	t.after(h.cleanup);
@@ -756,6 +779,14 @@ test("full capacity changes remeasure current and retained profiles before final
 		],
 	);
 	assert.equal(h.receipt().preflight, "measured");
+	assert.match(
+		h.toolCalls(),
+		/pnpm install .*--filter @agent-infra\/platform-worker\.\.\./u,
+	);
+	assert.match(
+		h.toolCalls(),
+		/pnpm --filter @agent-infra\/agent-runtime\.\.\. run build/u,
+	);
 });
 
 test("a retained-only miss that cannot be measured stops before storing or deploying", (t) => {

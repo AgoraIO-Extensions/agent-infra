@@ -658,13 +658,12 @@ function preparation(context: Context) {
 		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
 		if (matchingCapacity && checked.current && checked.retained) break;
 	}
-	let profilesMatch = matchingCapacity;
+	let profilesMatch = matchingCapacity && checked.sameInstallation;
 	let adoptionsMatch = matchingCapacity;
 	if (!selected) {
-		if (stored.length) matchingCapacity = false;
 		// The one-time legacy import requires a byte match to this revision for each reusable part.
 		const mounted = readMountedInputs(root, source, checked);
-		profilesMatch = matchingCapacity && matchesLive(mounted, [profileKey]);
+		profilesMatch = matchingCapacity && checked.sameInstallation && matchesLive(mounted, [profileKey]);
 		adoptionsMatch = matchingCapacity && matchesLive(mounted, adoptionKeys);
 	}
 	const current = profilesMatch && adoptionsMatch && checked.current;
@@ -676,11 +675,16 @@ function preparation(context: Context) {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
+				// The real-model runner imports the selected Worker's pod builders and the built runtime.
+				const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
+				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
+					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
+				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
 				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				if (!current) required(context, "template preflight", ["preflight"]);
 				if (!profilesMatch || !status().retained) required(context, "retained capacity preflight", ["preflight-retained"]);
 				checked = status();
-				if (!checked.current || !checked.retained)
+				if (!checked.sameInstallation || !checked.current || !checked.retained)
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");
 				context.receipt.preflight = "measured";
 			}

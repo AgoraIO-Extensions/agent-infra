@@ -14,6 +14,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 type Files = Record<string, string>;
 export type ResultSnapshot = { source: string; capacity: string; files: Files };
 export type ResultStatus = {
+	sameInstallation: boolean;
 	current: boolean;
 	retained: boolean;
 	releaseScoped: boolean;
@@ -30,6 +31,7 @@ const maxUnpackedBytes = 64 * 1024 * 1024;
 export function parseStatus(raw: string): ResultStatus {
 	const status = JSON.parse(raw) as ResultStatus;
 	if (
+		typeof status.sameInstallation !== "boolean" ||
 		typeof status.current !== "boolean" ||
 		typeof status.retained !== "boolean" ||
 		typeof status.releaseScoped !== "boolean" ||
@@ -171,7 +173,7 @@ export function exportSnapshot(
 	source: string,
 	status: ResultStatus,
 ): ResultSnapshot {
-	if (!status.current || !status.retained)
+	if (!status.sameInstallation || !status.current || !status.retained)
 		throw new Error("cannot publish incomplete preflight results");
 	const files: Files = {};
 	for (const key of Object.keys(status.files).sort()) {

@@ -57,6 +57,7 @@ test("store round-trips release-specific results and retains previous capacities
 		]),
 	);
 	const status = {
+		sameInstallation: true,
 		current: true,
 		retained: true,
 		releaseScoped: true,
