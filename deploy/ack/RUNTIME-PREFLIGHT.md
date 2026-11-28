@@ -171,7 +171,14 @@ Pod 或原 NetworkPolicy（探针对象已删除），不创建探针，也不�
 
 普通 ACS 发布的 `deploy.sh` 和 `redeploy.sh deploy` 使用本次升级的 Helm 参数渲染，再将该清单交给预检。
 预检读取仍能写入的 Worker，以及现存的 Agent 控制器和 Session Pod、StatefulSet。每个候选节点须有上述资源可使用的每种算力的回执。
-ACS 切换时，预检读取目标配置 Secret。对仍可接单的 Worker Pod，部署账号使用已有的 `pods/exec` 权限在指定容器内运行固定的 `sha256sum /app/dist/configuration.mjs`。预检只接收摘要，并在回读后核对 Pod UID、容器 ID 和 Secret 版本。可变 bootstrap Secret 与不可变 Secret 均按实际挂载核验。配置不一致或 Pod 暂时无法回读时返回 `ACS_WORKER_MOUNT_UNPROVEN`。旧镜像变更时，本地 Docker 在关闭网络的只读容器中调用该镜像的网络策略函数，核对实际模板摘要。
+ACS 切换时，预检读取目标配置 Secret。对仍可接单的 Worker Pod，部署账号使用已有的 `pods/exec` 权限在指定容器内用 `sha256sum` 核对 `/app/dist/configuration.mjs`。启用模板自动发布时，同一次回读还核对 `/app/dist/template-publication.mjs`。预检只接收摘要，并在回读后核对 Pod UID、容器 ID 和 Secret 版本。可变 bootstrap Secret 与不可变 Secret 均按实际挂载核验。配置不一致或 Pod 暂时无法回读时返回 `ACS_WORKER_MOUNT_UNPROVEN`。旧镜像变更时，本地 Docker 在关闭网络的只读容器中调用该镜像的网络策略函数，核对实际模板摘要。
+
+生产 Worker 的业务模块需要运行包或凭据时，可在同一配置 Secret 提供独立的 `worker-network.mjs`。
+Helm 将网络字段核对附在原业务配置末尾。实际 Worker 在开始接单前核对两者的选择器、出站、快照和网关字段，差异返回 `WORKER_NETWORK_CONFIGURATION_MISMATCH`。
+预检核对 chart 的校验代码和只读挂载，在隔离进程中加载同一份网络模块。回执绑定业务配置、网络模块和已挂载的依赖摘要。
+
+生产发布执行器使用 `--acs-rollout` 对目标清单和现存写入方重新核对。回滚检查及实际回滚均使用指定 Helm revision。
+目标和现场均已证实没有 ACS 时，回执为 `NO_ACS_ROLLOUT`。涉及 ACS 时须提供对应的逐节点证据。
 
 Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kubernetes 准入策略在重新创建 Pod 时核对原算力。
 需要保留另一种算力恢复能力时，可在探针计划的 Helm values 设置 `sessionRuntimeScheduling.retainBothComputes=true`。
@@ -194,7 +201,7 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 | 环境变量 | 内容 |
 | --- | --- |
 | `ACK_NETWORKPOLICY_EVIDENCE_FILE` | 已批准的执行证据，`kind: agent-infra-networkpolicy-enforcement-evidence` |
-| `ACK_BOOTSTRAP_INPUTS_FILE` | 私有 Secret/ConfigMap 文件引用包（与 `redeploy.sh` 相同的输入）。预检按渲染结果里 Worker 的 `PLATFORM_WORKER_DEPLOYMENT_MODULE` 与 `configuration.mjs` 只读挂载找到本次要部署的 Worker `configuration.mjs`，在只能读该文件副本、无子进程、无原生扩展的隔离子进程里加载它（Node 24 权限模型没有网络开关，加载前锁死 `net`、`tls`、`http2`、`dgram`（含不能创建任何 UDP socket，因此拿不到原生 handle）、`dns`、`fetch`、`WebSocket` 的入口，模块只能看到下列 Worker 网络环境变量（来自渲染结果，不传入运维进程环境），读取（含反射读取）其他环境变量、写入/删除/重定义任何环境变量（即使模块捕获了错误）一律拒绝，负例用可达的本机监听器验证连接数为零），只取 `workloadInput.policy` 的 `workerSelector`、`routeNamespace`、`routeSelector`、`platformApiSelector` 与模型、Connection、原生元数据回调、文件交换、快照、DNS 和原生工具出站字段，`runtimeAuth.fileExchangeOrigin`、模块顶层 `nativeMetadataGateway.port`、是否配置了 `workloadInput.workspaceSnapshotResolver.project`；再用渲染结果里 Worker 容器的 `PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN`、`PLATFORM_WORKER_FILE_EXCHANGE_EGRESS`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT`、`PLATFORM_WORKER_NAMESPACE`（`fieldRef: metadata.namespace` 取部署 namespace）与 `PLATFORM_WORKER_RELEASE_NAME`，调用 Worker 同一函数合并最终出站；这些变量用 `secretKeyRef` 等无法读取的来源、容器有 `envFrom`、或合并被 Worker 规则拒绝，一律拒绝；没有独立维护的副本，通过时摘要里记录该文件的 `workerConfigurationSha256`。读取、加载或字段校验失败一律拒绝（模块依赖了隔离环境读不到的文件或包也属于此类） |
+| `ACK_BOOTSTRAP_INPUTS_FILE` | Worker 配置 Secret 随 Helm 清单发布时可直接读取。单独管理的 Secret 需要此私有引用包。两个来源同时提供时逐字节核对。预检按渲染结果里 Worker 的 `PLATFORM_WORKER_DEPLOYMENT_MODULE` 与 `configuration.mjs` 只读挂载找到本次要部署的 Worker `configuration.mjs`，在只能读该文件副本、无子进程、无原生扩展的隔离子进程里加载它（Node 24 权限模型没有网络开关，加载前锁死 `net`、`tls`、`http2`、`dgram`（含不能创建任何 UDP socket，因此拿不到原生 handle）、`dns`、`fetch`、`WebSocket` 的入口，模块只能看到下列 Worker 网络环境变量（来自渲染结果，不传入运维进程环境），读取（含反射读取）其他环境变量、写入/删除/重定义任何环境变量（即使模块捕获了错误）一律拒绝，负例用可达的本机监听器验证连接数为零），只取 `workloadInput.policy` 的 `workerSelector`、`routeNamespace`、`routeSelector`、`platformApiSelector` 与模型、Connection、原生元数据回调、文件交换、快照、DNS 和原生工具出站字段，`runtimeAuth.fileExchangeOrigin`、模块顶层 `nativeMetadataGateway.port`、是否配置了 `workloadInput.workspaceSnapshotResolver.project`；再用渲染结果里 Worker 容器的 `PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN`、`PLATFORM_WORKER_FILE_EXCHANGE_EGRESS`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT`、`PLATFORM_WORKER_NAMESPACE`（`fieldRef: metadata.namespace` 取部署 namespace）与 `PLATFORM_WORKER_RELEASE_NAME`，调用 Worker 同一函数合并最终出站；这些变量用 `secretKeyRef` 等无法读取的来源、容器有 `envFrom`、或合并被 Worker 规则拒绝，一律拒绝；没有独立维护的副本，单文件模式的 `workerConfigurationSha256` 取完整配置文件的 SHA-256。模板自动发布模式同时绑定配置和 chart 适配器的原始字节，网络预检只计算独立的网络配置。发布凭据继续由实际 Worker 读取。读取、加载或字段校验失败一律拒绝（模块依赖了隔离环境读不到的文件或包也属于此类） |
 | `ACK_RENDERED_MANIFEST_FILE` | 本次 `helm template` 结果；`preflight.sh` 与 `template-preflight` 自动传入 |
 
 证据文件字段（时间都用 UTC `Date#toISOString()` 格式）：
@@ -231,7 +238,7 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
   `virtual-kubelet.io/provider=alibabacloud:NoSchedule` 污点，证据节点已不存在，或没有可落节点。
 - 探针缺少 allow 或 recovery 的连通结果（只有 timeout 不算），deny 后仍连通，非 Worker
   来源可达，探针目标不在可落节点上，或时间顺序不对；任一可落节点没有自己的探针结果。
-- 证据自相矛盾：探针记录的 Pod 的 `nodeName` 不是该探针所属的可落节点，或替换表的端口不是探针的 `destination.port`；缺少 `ACK_BOOTSTRAP_INPUTS_FILE`（`WORKER_CONFIGURATION_REQUIRED`），Worker `configuration.mjs` 不可读取、不可加载或缺少 `workloadInput.policy`（`WORKER_CONFIGURATION_UNVERIFIABLE`），派生或合并出的部署配置不合法（`NETWORKPOLICY_CONFIG_INVALID`），或其 `workerSelector` 不被渲染结果中的 Worker Pod 满足；预检用部署配置
+- 证据自相矛盾：探针记录的 Pod 的 `nodeName` 不是该探针所属的可落节点，或替换表的端口不是探针的 `destination.port`；渲染清单与私有 bootstrap 均未提供 Worker 配置（`WORKER_CONFIGURATION_REQUIRED`），Worker `configuration.mjs` 不可读取、不可加载或缺少 `workloadInput.policy`（`WORKER_CONFIGURATION_UNVERIFIABLE`），派生或合并出的部署配置不合法（`NETWORKPOLICY_CONFIG_INVALID`），或其 `workerSelector` 不被渲染结果中的 Worker Pod 满足；预检用部署配置
   重新计算的全部规范化模板摘要，与证据 `networkPolicy.templateSha256` 的变体集合或任一摘要不一致；探针记录的
   `policy.instantiatedSha256` 与预检按其 `variant` 和 `substitutions` 复算的结果不同，或任一探针 Pod 的 `podLabels` 不满足 Spec 同条的标签条件；Worker placement 的 selector
   与 toleration 摘要与证据 `placement.selectorSha256` 不一致。

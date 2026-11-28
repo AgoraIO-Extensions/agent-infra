@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -1238,6 +1239,122 @@ process.exit(1);
 		installedResponses[resource + "/" + doc.metadata.name] = doc;
 	}
 	const installedKubectl = await stub(false, installedResponses);
+	const rollout = (override = {}) => spawnSync(process.execPath, [script, "--acs-rollout"], {
+		encoding: "utf8",
+		env: { ...env, ACK_NETWORKPOLICY_EVIDENCE_FILE: "", ...override },
+	});
+	const historical = parseAllDocuments(f.renderedManifest).map(doc => doc.toJS())
+		.filter(doc => doc.kind === "Deployment");
+	const historicalWorker = historical[0].spec.template.spec.containers.find(c => c.name === "platform-worker");
+	historicalWorker.env = historicalWorker.env.filter(entry => !entry.name.endsWith("_PLACEMENT"));
+	const historicalManifest = historical.map(doc => stringify(doc)).join("---\n");
+	for (const manifest of [f.renderedManifest, historicalManifest]) {
+		await writeFile(renderedFile, manifest);
+		const result = rollout({ ACK_NETWORKPOLICY_EVIDENCE_FILE: join(directory, "absent") });
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(JSON.parse(result.stdout), {
+			status: "skipped", scope: "acs-rollout", reason: "NO_ACS_ROLLOUT",
+			renderedManifestSha256: createHash("sha256").update(manifest).digest("hex"), fieldAcceptanceSigned: false,
+		});
+	}
+	assert.equal(code(rollout({ KUBECTL_BIN: installedKubectl })), "ACS_WORKER_PLACEMENT_UNPROVEN");
+	const eciOnlyWorker = structuredClone(historical[0]);
+	eciOnlyWorker.spec.template.spec.containers[0].envFrom =
+		[{ prefix: "PLATFORM_MAINTENANCE_", configMapRef: { name: "maintenance-config" } }];
+	const eciMaintenance = await stub(false, { "pods,deployments,replicasets/-l": { items: [eciOnlyWorker] } });
+	assert.equal(JSON.parse(rollout({ KUBECTL_BIN: eciMaintenance }).stdout).reason, "NO_ACS_ROLLOUT");
+	await writeFile(renderedFile, acsManifest);
+	assert.equal(code(rollout()), "EVIDENCE_REQUIRED");
+	const acsWorker = parseAllDocuments(acsManifest)[0].toJS();
+	const oldWorker = { kind: "Pod", spec: acsWorker.spec.template.spec, status: { phase: "Running" } };
+	const retainedSession = { kind: "Pod", metadata: {
+		labels: { ...acsPodMetadataV1("acs").labels, "agent-infra.agora.io/managed": "session-sandbox-v1" },
+	} };
+	const retainedAgent = structuredClone(f.observed.controllers[0]);
+	retainedAgent.metadata.annotations[record] = "acs:amd64";
+	const retainedJob = { kind: "Job", metadata: { name: "historical-acs" },
+		spec: { template: { metadata: acsPodMetadataV1("acs"), spec: {} } } };
+	await writeFile(renderedFile, historicalManifest);
+	for (const [key, resource] of [
+		["pods,deployments,replicasets/-l", oldWorker],
+		["pods,statefulsets/-l", retainedSession],
+		["statefulsets,deployments,jobs/-l", retainedAgent],
+		["statefulsets,deployments,jobs/-l", retainedJob],
+	]) {
+		const active = await stub(false, { [key]: { items: [resource] } });
+		assert.equal(code(rollout({ KUBECTL_BIN: active })), resource === retainedJob ? "FOREIGN_PLACEMENT" : "ACS_WORKER_PLACEMENT_UNPROVEN");
+	}
+	const unknownHost = structuredClone(retainedAgent);
+	unknownHost.metadata.annotations[record] = "acs:unknown";
+	assert.equal(code(rollout({ KUBECTL_BIN: await stub(false, {
+		"statefulsets,deployments,jobs/-l": { items: [unknownHost] },
+	}) })), "FOREIGN_PLACEMENT");
+	const partialSession = { kind: "Pod", metadata: { annotations: acsPodMetadataV1("acs").annotations } };
+	assert.equal(code(rollout({ KUBECTL_BIN: await stub(false, {
+		"pods,statefulsets/-l": { items: [partialSession] },
+	}) })), "SESSION_PLACEMENT_UNPROVEN");
+	const mixed = structuredClone(f.evidence);
+	const computes = { agent: "acs", session: "eci" };
+	mixed.placement.computes = computes;
+	mixed.placement.selectorSha256 = placementSelectorSha256V1("amd64", computes);
+	mixed.enforcer.runtime = "mixed";
+	for (const probe of mixed.probes) Object.assign(probe.destination, { compute: "eci", instanceId: "eci-fixture" });
+	mixed.probes.push(...structuredClone(mixed.probes).map(probe => {
+		Object.assign(probe.destination, { compute: "acs", instanceId: "acs-fixture" });
+		Object.assign(probe.policy.podLabels.target, acsPodMetadataV1("acs").labels);
+		return probe;
+	}));
+	const mixedEvidence = join(directory, "mixed.json");
+	await writeFile(mixedEvidence, JSON.stringify(mixed));
+	const mixedManifest = render({ architecture: "amd64", compute: "acs", legacyUnplaced: "reject" });
+	await writeFile(renderedFile, mixedManifest);
+	const rolloutEnv = { ACK_NETWORKPOLICY_EVIDENCE_FILE: mixedEvidence, AGENT_INFRA_RELEASE_FILE: "",
+		PATH: directory + ":" + process.env.PATH };
+	const targetDigest = "registry.example.test/worker@sha256:" + "a".repeat(64);
+	const imageProbe = async (out) => writeFile(join(directory, "docker"), `#!${process.execPath}
+const fs = require("node:fs");
+if (!process.argv.includes(${JSON.stringify(targetDigest)}) || !process.argv.includes("--network=none")) process.exit(3);
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+if (!input.projected || !input.environment) process.exit(4);
+${out}
+`, { mode: 0o700 });
+	await imageProbe("process.exit(1);");
+	assert.equal(code(rollout(rolloutEnv)), "ACS_WORKER_SOURCE_UNPROVEN");
+	await imageProbe("process.stdout.write('{}');");
+	assert.equal(code(rollout(rolloutEnv)), "ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
+	await imageProbe("process.stdout.write(" + JSON.stringify(JSON.stringify(mixed.networkPolicy.templateSha256)) + ");");
+	const accepted = rollout(rolloutEnv);
+	assert.equal(accepted.status, 0, accepted.stderr);
+	const receipt = JSON.parse(accepted.stdout);
+	assert.equal(receipt.status, "passed");
+	assert.equal(receipt.scope, "networkpolicy-enforcement");
+	assert.equal(receipt.fieldAcceptanceSigned, false);
+	assert.deepEqual(receipt.requiredComputes.sort(), ["acs", "eci"]);
+	assert.equal(receipt.workerPlacementSource.renderedManifestSha256, createHash("sha256").update(mixedManifest).digest("hex"));
+	const releaseFile = join(directory, "target-release.json");
+	const sourceSha = "c".repeat(40);
+	const release = {
+		source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha, releaseRun: 1, attempt: 1 },
+		manifests: { "platform-amd64": { schemaVersion: 1, platform: "linux/amd64", commitSha: sourceSha, images: {
+			platformWorker: { repository: "ghcr.io/agoraio-extensions/agent-infra/platform-worker", digest: "sha256:" + "a".repeat(64) },
+		} } },
+	};
+	await writeFile(releaseFile, JSON.stringify(release));
+	await writeFile(join(directory, "git"), `#!${process.execPath}
+const a=process.argv.slice(2);
+if (a.join(" ") === "rev-parse HEAD") process.stdout.write(${JSON.stringify(sourceSha)});
+else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
+`, { mode: 0o700 });
+	const mirrored = mixedManifest.replace(targetDigest, "harbor.example.test/production/platform-worker@" + release.manifests["platform-amd64"].images.platformWorker.digest);
+	await writeFile(renderedFile, mirrored);
+	await imageProbe("process.exit(1);");
+	const sameRelease = { ...rolloutEnv, AGENT_INFRA_RELEASE_FILE: releaseFile };
+	const sameSource = rollout(sameRelease);
+	assert.equal(sameSource.status, 0, sameSource.stderr);
+	release.source.sha = release.manifests["platform-amd64"].commitSha = "d".repeat(40);
+	await writeFile(releaseFile, JSON.stringify(release));
+	assert.equal(code(rollout(sameRelease)), "ACS_WORKER_SOURCE_UNPROVEN");
+	await stub(false, installedResponses);
 	for (const [manifest, required] of [
 		[f.renderedManifest, ["acs", "eci"]],
 		// These five retained ECI controllers still require per-node ECI receipts.

@@ -17,7 +17,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
-import { configurationMount, workerConfigurationBytes } from "./configuration-source-preflight.ts";
+import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
+import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
 import {
 	agentNetworkPolicyOwnerLabelV1,
 	canonicalJsonValueV1,
@@ -368,7 +369,7 @@ export function observedSessionComputes(documents, namespace) {
  * The placement the release will hand the Worker: its chart-rendered env, the
  * Worker's only placement source (it refuses a module-supplied one at startup).
  */
-export function renderedWorkloadPlacementV1(renderedManifest, namespace) {
+function renderedRolloutTarget(renderedManifest, namespace) {
 	const documents = renderedDocuments(renderedManifest);
 	const workers = documents.filter(
 		(item) =>
@@ -378,29 +379,30 @@ export function renderedWorkloadPlacementV1(renderedManifest, namespace) {
 	);
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
 	const { placement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
-	if (!placement) fail("WORKER_PLACEMENT_MISSING");
 	const computes = {
-		agent: placement.compute ?? "eci",
+		agent: placement?.compute ?? "eci",
 		session: sessionPlacement?.compute ?? "eci",
 	};
-	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(
-		documents,
-		namespace,
-		computes.session,
-	);
-	if (sessionPlacement && sessionPlacement.architecture !== sessionArchitecture)
-		fail("SESSION_PLACEMENT_UNPROVEN");
 	return {
 		namespace,
 		placement,
+		sessionPlacement,
 		computes,
 		sessionAdmission: admittedSessionComputes(documents, namespace),
 		requiredComputes: workerBackends(workers[0].spec.template.spec, computes),
-		sessionArchitecture,
 		deployment: workers[0].metadata?.name,
 		worker: workers[0],
 		documents,
 	};
+}
+
+export function renderedWorkloadPlacementV1(renderedManifest, namespace) {
+	const target = renderedRolloutTarget(renderedManifest, namespace);
+	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
+	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(target.documents, namespace, target.computes.session);
+	if (target.sessionPlacement && target.sessionPlacement.architecture !== sessionArchitecture)
+		fail("SESSION_PLACEMENT_UNPROVEN");
+	return { ...target, sessionArchitecture };
 }
 
 // Maintenance work uses ECI even when both business roles select ACS.
@@ -420,14 +422,18 @@ function liveRolloutWorkerSpecs(writers) {
 		item.kind !== "Deployment" || item.spec?.replicas !== 0 || (item.status?.replicas ?? 0) > 0));
 }
 
+function hasAcsMetadata(metadata) {
+	const annotations = metadata?.annotations ?? {};
+	return !matchesComputeLabelsV1("eci", metadata?.labels) ||
+		Object.keys(acsPodMetadataV1("acs").annotations).some(key => Object.hasOwn(annotations, key)) ||
+		annotations["alibabacloud.com/instance-id"]?.startsWith("acs-");
+}
+
 /** Include writers that can still create workloads during an ACS rollout. */
 export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmission, controllers = []) {
 	const active = liveRolloutWorkerSpecs(writers);
 	const placements = active.map((spec) => {
 		const { placement, sessionPlacement } = workerComputePlacementV1(spec);
-		const worker = spec.containers.find((container) => container.name === "platform-worker");
-		if (importsEnvironment(worker, ["PLATFORM_MAINTENANCE_IMAGE", "PLATFORM_MAINTENANCE_CONSUMER_IMAGE"]))
-			fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 		return { spec, placement, sessionPlacement };
 	});
 	const backends = new Set([...rendered.requiredComputes, ...(rendered.sessionAdmission ?? [])]);
@@ -439,14 +445,16 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 	}
 	for (const item of controllers) {
 		const record = controllerPlacementRecord(item);
+		if (record !== undefined && !["amd64", "arm64", "acs:amd64"].includes(record)) fail("FOREIGN_PLACEMENT");
 		if (record === "acs:amd64") backends.add("acs");
 		if (record === "amd64" || record === "arm64") backends.add("eci");
+		if (record !== "acs:amd64" && hasAcsMetadata(item.spec?.template?.metadata)) fail("FOREIGN_PLACEMENT");
 	}
 	const retained = sessions.map((resource) => {
 		if (resource.kind === "Pod" && ["Succeeded", "Failed"].includes(resource.status?.phase)) return undefined;
 		const metadata = resource.kind === "Pod" ? resource.metadata : resource.spec?.template?.metadata;
 		const labels = metadata?.labels;
-		const compute = labels?.["alibabacloud.com/acs"] === "true" ? "acs" : "eci";
+		const compute = hasAcsMetadata(metadata) ? "acs" : "eci";
 		const marker = labels?.["agent-infra.agora.io/managed"];
 		const legacy = marker === undefined && metadata?.annotations?.["agent-infra.agora.io/managed"] === "session-sandbox-v1";
 		const proven = matchesComputeLabelsV1(compute, labels) &&
@@ -458,6 +466,8 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 	for (const { compute } of retained) backends.add(compute);
 	if (liveAdmission?.includes("acs")) backends.add("acs");
 	if (backends.has("acs")) {
+		if (placements.some(({ spec }) => importsEnvironment(spec.containers.find(container => container.name === "platform-worker"),
+			["PLATFORM_MAINTENANCE_IMAGE", "PLATFORM_MAINTENANCE_CONSUMER_IMAGE"]))) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 		if (retained.some((entry) => !entry.proven)) fail("SESSION_PLACEMENT_UNPROVEN");
 		for (const compute of rendered.sessionAdmission ?? ["eci", "acs"]) backends.add(compute);
 		// Helm can start the candidate Worker before it replaces the admission
@@ -465,7 +475,7 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 		for (const compute of liveAdmission ?? ["eci", "acs"]) backends.add(compute);
 	}
 	if (backends.has("acs") && placements.some(({ placement, sessionPlacement }) =>
-		!placement || placement.architecture !== rendered.placement.architecture ||
+		!placement || placement.architecture !== rendered.placement?.architecture ||
 		(sessionPlacement && sessionPlacement.architecture !== rendered.sessionArchitecture)))
 		fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 	return [...backends];
@@ -508,7 +518,7 @@ function workerNetworkSource(spec, candidate) {
 	return { worker, name: mount.name };
 }
 
-function checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256, expectedTemplates, namespace) {
+function checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256, expectedTemplates, namespace, targetMatchesSource) {
 	const candidate = rendered.worker.spec.template.spec.containers.find((c) => c.name === "platform-worker");
 	const checked = new Set();
 	for (const item of observed.workers) {
@@ -520,14 +530,15 @@ function checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256
 			(item.kind === "Pod" && !(Date.parse(item.metadata?.creationTimestamp) >= Date.parse(source.createdAt))))
 			fail("ACS_WORKER_SOURCE_UNPROVEN");
 		const environment = workerNetworkEnvironmentV1(worker, namespace);
+		const networkBytes = workerNetworkModule(active, source, "ACS_WORKER_SOURCE_UNPROVEN");
 		const key = JSON.stringify([worker.image, source.digest, canonical(environment)]);
 		if (checked.has(key)) continue;
 		checked.add(key);
 		if (worker.image === candidate.image && source.digest === workerConfigurationSha256 &&
 			same(environment, workerNetworkEnvironmentV1(candidate, namespace))) continue;
-		if (!source.bytes) fail("ACS_WORKER_SOURCE_UNPROVEN");
-		const projected = projectWorkerNetworkInputs(source.bytes, environment);
-		const templates = worker.image === candidate.image
+		if (!networkBytes) fail("ACS_WORKER_SOURCE_UNPROVEN");
+		const projected = projectWorkerNetworkInputs(networkBytes, environment, networkBytes !== source.bytes);
+		const templates = worker.image === candidate.image && targetMatchesSource
 			? networkPolicyTemplateDigestsV1(effectiveWorkerNetworkConfig(projected, environment))
 			: imageNetworkTemplates(worker.image, projected, environment);
 		if (!same(templates, expectedTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
@@ -883,17 +894,8 @@ function parseEvidence(value) {
 	return evidence;
 }
 
-const egressKeys = [
-	"nativeEgress",
-	"modelEgress",
-	"connectionEgress",
-	"nativeMetadataWorkerEgress",
-	"fileExchangeEgress",
-	"workspaceSnapshotEgress",
-	"dnsEgress",
-];
 // Runs in an isolated child: no network, no child processes, only the copied module readable.
-const projectionScript = (file) => `
+const projectionScript = (file, hasPublication) => `
 // Node 24's permission model has no network switch, and the loaded module is
 // deployment code: close every network entry point before importing it. Native
 // bindings, addons, child processes and workers are already denied by --permission.
@@ -931,6 +933,10 @@ const environment = { ...process.env };
 // the error still cannot pass.
 let violated = false;
 const deny = () => { violated = true; throw new Error("ENVIRONMENT_UNVERIFIABLE"); };
+// The omitted chart export is outside the network projection. Refuse reads of
+// its bindings, including reads in policy getters and reads caught by the module.
+if (${hasPublication}) for (const key of ["createWorkerPublicationConfiguration", "automaticTemplatePublications"])
+	Object.defineProperty(globalThis, key, { get: deny, set: deny, configurable: false });
 const known = (key) => typeof key !== "string" || visible.includes(key);
 Object.defineProperty(process, "env", {
 	value: new Proxy(environment, {
@@ -949,21 +955,9 @@ Object.defineProperty(process, "env", {
 });
 const module = await import(${JSON.stringify(pathToFileURL(file).href)});
 if (violated) process.exit(4);
-const policy = module.workloadInput?.policy;
-if (!policy || typeof policy !== "object") process.exit(3);
-const egress = {};
-for (const key of ${JSON.stringify(egressKeys)}) if (policy[key] !== undefined) egress[key] = policy[key];
-const gateway = module.nativeMetadataGateway;
-process.stdout.write(JSON.stringify({
-	workerSelector: policy.workerSelector,
-	routeNamespace: policy.routeNamespace,
-	routeSelector: policy.routeSelector,
-	platformApiSelector: policy.platformApiSelector,
-	workspaceSnapshotProjection: typeof module.workloadInput?.workspaceSnapshotResolver?.project === "function",
-	egress,
-	runtimeAuth: policy.runtimeAuth === undefined ? undefined : { fileExchangeOrigin: policy.runtimeAuth.fileExchangeOrigin },
-	nativeMetadataGateway: gateway === undefined || gateway === null ? undefined : { port: gateway.port },
-}));
+const output = JSON.stringify((${workerNetworkFields.toString()})(module));
+if (violated) process.exit(4);
+process.stdout.write(output);
 process.exit(0);
 `;
 
@@ -1001,6 +995,69 @@ function workerNetworkEnvironmentV1(container, namespace) {
 	return environment;
 }
 
+const publicationFile = "template-publication.mjs";
+const publicationImport = "\nimport {createWorkerPublicationConfiguration} from './template-publication.mjs';\n";
+const publicationExport = "export const automaticTemplatePublications=process.env.AGENT_INFRA_CACHE_PLAN_COLLECTOR === 'true' ? [] : await createWorkerPublicationConfiguration(";
+
+const networkAssertion = Buffer.concat([Buffer.from("\n"), readFileSync(new URL("./chart/files/worker-network-assertion.mjs", import.meta.url))]);
+const checksDeclaredNetwork = (bytes) => bytes?.subarray(-networkAssertion.length).equals(networkAssertion);
+const trustedWorkerFields = readFileSync(new URL("./chart/files/worker-network-fields.mjs", import.meta.url));
+const trustedPublication = readFileSync(new URL("./chart/files/template-publication.mjs", import.meta.url));
+
+function workerConfigurationDigest({ bytes, publication, modules = {} }) {
+	if (!checksDeclaredNetwork(bytes))
+		return publication ? sha256(JSON.stringify([sha256(bytes), sha256(publication)])) : sha256(bytes);
+	const files = { "configuration.mjs": bytes, ...modules, ...(publication && { [publicationFile]: publication }) };
+	return sha256(JSON.stringify(Object.keys(files).sort().map((name) => [name, sha256(files[name])])));
+}
+
+// The chart appends a separate publication export with literal origin/catalog inputs.
+// Prove that exact trailer and its mounted adapter before evaluating the network module.
+// Publication credentials and the collector-only environment never enter the evaluator.
+function workerNetworkModule(spec, source, code) {
+	const worker = spec.containers.find((container) => container.name === "platform-worker");
+	const mounted = worker.volumeMounts?.some((m) => m.mountPath?.endsWith("/" + publicationFile));
+	if (worker.volumeMounts?.some((m) => m.mountPath === "/app/dist/worker-network.mjs") && !checksDeclaredNetwork(source.bytes))
+		fail(code);
+	if (checksDeclaredNetwork(source.bytes)) {
+		try {
+			const modules = source.modules ?? {};
+			const config = configurationMount(spec, "worker").name;
+			if (!modules["worker-network.mjs"] ||
+				!modules["worker-network-fields.mjs"]?.equals(trustedWorkerFields)) fail(code);
+			// The assertion is appended to a complete module and runs before its exports can supply a Worker.
+			execFileSync(process.execPath, ["--check", "--input-type=module"], {
+				input: source.bytes.subarray(0, -networkAssertion.length), env: {}, timeout: 20_000, stdio: ["pipe", "ignore", "ignore"],
+			});
+			const names = Object.keys(modules);
+			if (mounted || source.publication) {
+				if (!source.publication?.equals(trustedPublication)) fail(code);
+				names.push(publicationFile);
+			}
+			for (const name of names) {
+				const mount = configurationMount(spec, "worker", name);
+				if (mount.directory || mount.name !== config) fail(code);
+			}
+			return modules["worker-network.mjs"];
+		} catch { fail(code); }
+	}
+	if (!mounted && !source.bytes?.includes(publicationImport)) return source.bytes;
+	try {
+		const config = configurationMount(spec, "worker");
+		const adapter = configurationMount(spec, "worker", publicationFile);
+		if (adapter.name !== config.name || !source.publication?.equals(trustedPublication)) fail(code);
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(source.bytes);
+		const [base, trailer, repeated] = text.split(publicationImport);
+		if (repeated !== undefined || !trailer?.startsWith(publicationExport) || !trailer.endsWith(");\n")) fail(code);
+		const args = JSON.parse("[" + trailer.slice(publicationExport.length, -3) + "]");
+		if (args.length !== 2 || typeof args[0] !== "string" || !Array.isArray(args[1])) fail(code);
+		execFileSync(process.execPath, ["--check", "--input-type=module"], {
+			input: source.bytes, env: {}, timeout: 20_000, stdio: ["pipe", "ignore", "ignore"],
+		});
+		return Buffer.from(base);
+	} catch { fail(code); }
+}
+
 /**
  * Derives the NetworkPolicy deployment configuration from the Worker
  * `configuration.mjs` the rendered chart mounts, i.e. the exact bytes the deployment
@@ -1012,22 +1069,50 @@ export async function deriveNetworkPolicyDeploymentConfigV1({
 	renderedManifest,
 	namespace,
 }) {
-	if (!bootstrapInputsFile) fail("WORKER_CONFIGURATION_REQUIRED");
-	let bytes;
+	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
+	const spec = rendered.worker.spec.template.spec;
+	let source;
 	try {
-		bytes = Buffer.from(
-			await workerConfigurationBytes(bootstrapInputsFile, renderedManifest),
-		);
+		const name = configurationMount(spec, "worker").name;
+		const secrets = rendered.documents.filter((item) => item.kind === "Secret" && item.metadata?.name === name &&
+			(!item.metadata.namespace || item.metadata.namespace === namespace));
+		if (secrets.length) {
+			const [secret] = secrets;
+			const decode = (key) => {
+				if (typeof secret.stringData?.[key] === "string") return Buffer.from(secret.stringData[key]);
+				const value = secret.data?.[key];
+				if (value === undefined) return undefined;
+				const decoded = Buffer.from(value, "base64");
+				if (decoded.toString("base64") !== value) fail("WORKER_CONFIGURATION_UNVERIFIABLE");
+				return decoded;
+			};
+			if (secrets.length !== 1) fail("WORKER_CONFIGURATION_UNVERIFIABLE");
+			const modules = Object.fromEntries(workerNetworkFiles.filter((key) =>
+				secret.data?.[key] !== undefined || secret.stringData?.[key] !== undefined).map((key) => [key, decode(key)]));
+			source = { bytes: decode("configuration.mjs"), publication: decode(publicationFile), modules };
+			if (!source.bytes) fail("WORKER_CONFIGURATION_UNVERIFIABLE");
+		}
+		if (bootstrapInputsFile) {
+			const bootstrap = await workerConfigurationSource(bootstrapInputsFile, rendered.documents);
+			if (source && workerConfigurationDigest(source) !== workerConfigurationDigest(bootstrap))
+				fail("WORKER_CONFIGURATION_UNVERIFIABLE");
+			source = bootstrap;
+		}
 	} catch {
 		fail("WORKER_CONFIGURATION_UNVERIFIABLE");
 	}
-	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
-	const environment = workerNetworkEnvironmentV1(rendered.worker.spec.template.spec.containers.find((c) => c.name === "platform-worker"), namespace);
-	const projected = projectWorkerNetworkInputs(bytes, environment);
-	return { config: effectiveWorkerNetworkConfig(projected, environment), workerConfigurationSha256: sha256(bytes) };
+	if (!source) fail("WORKER_CONFIGURATION_REQUIRED");
+	const environment = workerNetworkEnvironmentV1(spec.containers.find((c) => c.name === "platform-worker"), namespace);
+	const networkBytes = workerNetworkModule(spec, source, "WORKER_CONFIGURATION_UNVERIFIABLE");
+	const projected = projectWorkerNetworkInputs(networkBytes, environment, networkBytes !== source.bytes);
+	return {
+		config: effectiveWorkerNetworkConfig(projected, environment),
+		workerConfigurationSha256: workerConfigurationDigest(source),
+		projected, environment,
+	};
 }
 
-function projectWorkerNetworkInputs(bytes, environment) {
+function projectWorkerNetworkInputs(bytes, environment, hasPublication) {
 	const directory = mkdtempSync(
 		join(realpathSync(tmpdir()), "agent-infra-np-config-"),
 	);
@@ -1044,7 +1129,7 @@ function projectWorkerNetworkInputs(bytes, environment) {
 					`--allow-fs-read=${directory}`,
 					"--input-type=module",
 					"-e",
-					projectionScript(file),
+					projectionScript(file, hasPublication),
 				],
 				{
 					encoding: "utf8",
@@ -1111,6 +1196,7 @@ export function validateNetworkPolicyEnforcementV1({
 	evidence: input,
 	deploymentConfig: configInput,
 	workerConfigurationSha256,
+	targetMatchesSource = true,
 	renderedManifest,
 	observed,
 	now = Date.now(),
@@ -1310,7 +1396,7 @@ export function validateNetworkPolicyEnforcementV1({
 	);
 	const requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers);
 	if (requiredComputes.includes("acs"))
-		checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256, templates, evidence.namespace.name);
+		checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256, templates, evidence.namespace.name, targetMatchesSource);
 	if (
 		[...candidateNames].some((name) =>
 			requiredComputes.some(
@@ -1358,6 +1444,7 @@ export function validateNetworkPolicyEnforcementV1({
 	return {
 		status: "passed",
 		scope: "networkpolicy-enforcement",
+		requiredComputes,
 		namespaceUidSha256: sha256(evidence.namespace.uid),
 		enforcer: {
 			runtime: measuredRuntime,
@@ -1460,7 +1547,7 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 }
 
 /** Read-only `kubectl get` observation the gate judges the evidence against. */
-function verifyMountedWorkerConfig(pod, namespace, digest, kubectl) {
+function verifyMountedWorkerConfig(pod, namespace, source, kubectl) {
 	const name = pod.metadata?.name;
 	const uid = pod.metadata?.uid;
 	const containerId = (item) => item.status?.containerStatuses?.find(
@@ -1470,25 +1557,23 @@ function verifyMountedWorkerConfig(pod, namespace, digest, kubectl) {
 	if (!name || pod.metadata.namespace !== namespace || !uidPattern.test(uid) || !initial)
 		fail("ACS_WORKER_MOUNT_UNPROVEN");
 	try {
-		const path = "/app/dist/configuration.mjs";
-		const output = kubectl(["exec", name, "-c", "platform-worker", "--", "sha256sum", path]);
+		const files = [["/app/dist/configuration.mjs", sha256(source.bytes)]];
+		if (checksDeclaredNetwork(source.bytes)) {
+			for (const [name, bytes] of Object.entries(source.modules)) files.push(["/app/dist/" + name, sha256(bytes)]);
+		}
+		if (source.publication && pod.spec.containers.find((c) => c.name === "platform-worker")
+			.volumeMounts?.some((m) => m.mountPath === "/app/dist/" + publicationFile))
+			files.push(["/app/dist/" + publicationFile, sha256(source.publication)]);
+		const output = kubectl(["exec", name, "-c", "platform-worker", "--", "sha256sum", ...files.map(([path]) => path)]);
 		const current = JSON.parse(kubectl(["get", "pod", name, "-o", "json"]));
-		if (output.trimEnd() === digest + "  " + path && current.metadata?.uid === uid && containerId(current) === initial) return;
+		const expected = files.map(([path, digest]) => digest + "  " + path).join("\n");
+		if (output.trimEnd() === expected && current.metadata?.uid === uid && containerId(current) === initial) return;
 	} catch { /* A replaced or unavailable Worker cannot attest the mounted revision. */ }
 	fail("ACS_WORKER_MOUNT_UNPROVEN");
 }
 
-export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false) {
-	const read = (args) => {
-		try {
-			return JSON.parse(kubectl(args));
-		} catch {
-			fail("READ_FAILED");
-		}
-	};
-	const namespaceObject = read(["get", "namespace", namespace, "-o", "json"]);
-	const kubeSystem = read(["get", "namespace", "kube-system", "-o", "json"]);
-	const nodes = read(["get", "nodes", "-o", "json"]);
+function collectRolloutInventory(namespace, kubectl, requireNamedAdmission = false) {
+	const read = (args) => JSON.parse(kubectl(args));
 	const controllers = read([
 		"get",
 		"statefulsets,deployments,jobs",
@@ -1497,8 +1582,7 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 		"-o",
 		"json",
 	]);
-	if (!Array.isArray(nodes?.items) || !Array.isArray(controllers?.items))
-		fail("READ_FAILED");
+	if (!Array.isArray(controllers?.items)) fail("READ_FAILED");
 	const workers = read(["get", "pods,deployments,replicasets", "-l",
 		"app.kubernetes.io/component=platform-worker", "-o", "json"])?.items;
 	if (!Array.isArray(workers)) fail("ACS_WORKER_OBSERVATION_REQUIRED");
@@ -1508,11 +1592,25 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 	const name = namespace + "-session-network-compute";
 	const resources = ["validatingadmissionpolicies", "validatingadmissionpolicybindings"].flatMap((kind) => {
 		const raw = kubectl(["get", kind, name, "--ignore-not-found", "-o", "json"]);
-		return raw.trim() ? [JSON.parse(raw)] : [];
+		if (!raw.trim()) return [];
+		const object = JSON.parse(raw);
+		const expectedKind = kind === "validatingadmissionpolicies" ? "ValidatingAdmissionPolicy" : "ValidatingAdmissionPolicyBinding";
+		if (requireNamedAdmission && (object.kind !== expectedKind || object.metadata?.name !== name)) fail("SESSION_COMPUTE_ADMISSION_UNPROVEN");
+		return [object];
 	});
 	const liveAdmission = observedSessionComputes(resources, namespace);
+	return { controllers: controllers.items, workers, sessions, liveAdmission };
+}
+
+export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false) {
+	const read = (args) => JSON.parse(kubectl(args));
+	const namespaceObject = read(["get", "namespace", namespace, "-o", "json"]);
+	const kubeSystem = read(["get", "namespace", "kube-system", "-o", "json"]);
+	const nodes = read(["get", "nodes", "-o", "json"]);
+	if (!Array.isArray(nodes?.items)) fail("READ_FAILED");
+	const { controllers, workers, sessions, liveAdmission } = collectRolloutInventory(namespace, kubectl);
 	const workerSources = new Map();
-	if (readSources && acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers.items).includes("acs")) {
+	if (readSources && acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers).includes("acs")) {
 		const candidate = rendered.worker.spec.template.spec.containers.find((c) => c.name === "platform-worker");
 		for (const item of workers) {
 			const [spec] = liveRolloutWorkerSpecs([item]);
@@ -1523,12 +1621,16 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 				if (secret.metadata?.name !== name || secret.metadata?.namespace !== namespace ||
 					typeof secret.data?.["configuration.mjs"] !== "string") fail("ACS_WORKER_SOURCE_UNPROVEN");
 				const bytes = Buffer.from(secret.data["configuration.mjs"], "base64");
-				workerSources.set(name, { bytes, digest: sha256(bytes), createdAt: secret.metadata.creationTimestamp,
+				const publication = secret.data[publicationFile] === undefined ? undefined : Buffer.from(secret.data[publicationFile], "base64");
+				const modules = Object.fromEntries(workerNetworkFiles.filter((key) => secret.data[key] !== undefined)
+					.map((key) => [key, Buffer.from(secret.data[key], "base64")]));
+				const source = { bytes, publication, modules };
+				workerSources.set(name, { ...source, digest: workerConfigurationDigest(source), createdAt: secret.metadata.creationTimestamp,
 					version: secret.metadata.resourceVersion });
 			}
 			// A running Pod may still mount a previous subPath revision, even if
 			// the Secret has since been made immutable. Only a digest leaves the Pod.
-			if (item.kind === "Pod") verifyMountedWorkerConfig(item, namespace, workerSources.get(name).digest, kubectl);
+			if (item.kind === "Pod") verifyMountedWorkerConfig(item, namespace, workerSources.get(name), kubectl);
 		}
 		for (const [name, source] of workerSources) {
 			if (!source.version || read(["get", "secret", name, "-o", "json"]).metadata?.resourceVersion !== source.version)
@@ -1542,88 +1644,136 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 		},
 		kubeSystemNamespaceUid: kubeSystem?.metadata?.uid,
 		nodes: nodes.items,
-		controllers: controllers.items,
+		controllers,
 		workers, sessions, workerSources, liveAdmission,
 	};
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(process.argv[1]).href
-) {
-	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
+// The production executor already binds the mirrored image digest to an immutable release.
+// With an older target or no matching receipt, use the target image's network renderer.
+function targetWorkerReleaseMatches(image) {
+	if (!process.env.AGENT_INFRA_RELEASE_FILE) return false;
 	try {
-		const evidenceFile = process.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
-		const args = process.argv.slice(2);
-		const trial = args.length === 1 && args[0] === "--codex-trial" && namespace === "ack-community-m1-4405";
-		if (args.length && !trial) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+		const release = JSON.parse(readFileSync(process.env.AGENT_INFRA_RELEASE_FILE, "utf8"));
+		const { source } = release;
+		const manifest = release.manifests?.["platform-amd64"];
+		const worker = manifest?.images?.platformWorker;
+		if (source?.repository !== "AgoraIO-Extensions/agent-infra" || !/^[a-f0-9]{40}$/u.test(source.sha) ||
+			!Number.isSafeInteger(source.releaseRun) || source.releaseRun <= 0 ||
+			!Number.isSafeInteger(source.attempt) || source.attempt <= 0 ||
+			manifest?.schemaVersion !== 1 || manifest.platform !== "linux/amd64" || manifest.commitSha !== source.sha ||
+			worker?.repository !== "ghcr.io/agoraio-extensions/agent-infra/platform-worker" ||
+			!/^sha256:[a-f0-9]{64}$/u.test(worker.digest) || !image.endsWith("/platform-worker@" + worker.digest)) return false;
+		const options = { cwd: new URL("../../", import.meta.url), encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] };
+		if (execFileSync("git", ["rev-parse", "HEAD"], options).trim() !== source.sha) return false;
+		execFileSync("git", ["diff", "--quiet", "HEAD", "--", "deploy/ack", "packages/platform-core/src"], options);
+		return true;
+	} catch { return false; }
+}
 
-		let evidence;
-		try {
-			if (evidenceFile) evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
-		} catch {
-			fail("EVIDENCE_INVALID");
-		}
-		const kubectl = (args) =>
-			execFileSync(
-				process.env.KUBECTL_BIN ?? "kubectl",
-				["--request-timeout=20s", "--namespace", namespace, ...args],
-				{
-					encoding: "utf8",
-					timeout: 30_000,
-					maxBuffer: 64 * 1024 * 1024,
-					stdio: ["ignore", "pipe", "ignore"],
-				},
-			);
-		let renderedManifest;
-		try {
-			renderedManifest = process.env.ACK_RENDERED_MANIFEST_FILE
-				? readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "utf8")
-				: undefined;
-		} catch {
-			fail("RENDERED_MANIFEST_REQUIRED");
-		}
-		if (!evidenceFile && !trial) {
-			let rendered;
-			try {
-				rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
-			} catch {
-				fail("EVIDENCE_REQUIRED");
-			}
-
-			const facts = { networkPolicy: "unknown", computes: rendered.computes,
-				renderedManifestSha256: sha256(renderedManifest), fieldAcceptanceSigned: false };
-			try {
-				const observed = collectNetworkPolicyObservedV1(namespace, kubectl, rendered);
-				facts.namespaceUidSha256 = sha256(text(observed.namespace.uid, uidPattern, "READ_FAILED"));
-				facts.activeWorkerSpecs = liveRolloutWorkerSpecs(observed.workers).length;
-				facts.agentControllers = observed.controllers.length;
-				facts.sessionResources = observed.sessions.length;
-				facts.requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers);
-			} catch (error) {
-				facts.observationError = error instanceof NetworkPolicyEnforcementError ? error.code : "READ_FAILED";
-			}
-			throw new NetworkPolicyEnforcementError("EVIDENCE_REQUIRED", facts);
-		}
-		if (!renderedManifest) fail("RENDERED_MANIFEST_REQUIRED");
-		const { config: deploymentConfig, workerConfigurationSha256 } =
-			await deriveNetworkPolicyDeploymentConfigV1({
-				bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
-				renderedManifest,
-				namespace,
-			});
-
-		const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
-		const summary = !evidenceFile && scope ? scope : validateNetworkPolicyEnforcementV1({
-			evidence,
-			deploymentConfig,
-			renderedManifest,
-			workerConfigurationSha256,
-			observed: collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace), true),
-		});
-		process.stdout.write(
-			`${JSON.stringify({ ...summary, workerConfigurationSha256 })}\n`,
+async function runGate() {
+	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
+	const evidenceFile = process.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
+	const args = process.argv.slice(2);
+	const trial = args.length === 1 && args[0] === "--codex-trial" && namespace === "ack-community-m1-4405";
+	const rollout = args.length === 1 && args[0] === "--acs-rollout";
+	if (args.length && !trial && !rollout) fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const kubectl = (args) =>
+		execFileSync(
+			process.env.KUBECTL_BIN ?? "kubectl",
+			["--request-timeout=20s", "--namespace", namespace, ...args],
+			{
+				encoding: "utf8",
+				timeout: 30_000,
+				maxBuffer: 64 * 1024 * 1024,
+				stdio: ["ignore", "pipe", "ignore"],
+			},
 		);
+	let renderedManifest;
+	try {
+		renderedManifest = process.env.ACK_RENDERED_MANIFEST_FILE
+			? readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "utf8")
+			: undefined;
+	} catch {
+		fail("RENDERED_MANIFEST_REQUIRED");
+	}
+	if (rollout) {
+		const target = renderedRolloutTarget(renderedManifest, namespace);
+		if (target.deployment !== "agent-infra-worker" ||
+			(target.worker.metadata.namespace && target.worker.metadata.namespace !== namespace)) fail("RENDERED_MANIFEST_INVALID");
+		const { workers, sessions, liveAdmission, controllers } = collectRolloutInventory(namespace, kubectl, true);
+		const backends = acsRolloutBackends({ ...target, sessionArchitecture:
+			target.sessionPlacement?.architecture ?? target.placement?.architecture }, workers, sessions, liveAdmission, controllers);
+		if (!backends.includes("acs")) {
+			process.stdout.write(JSON.stringify({ status: "skipped", scope: "acs-rollout", reason: "NO_ACS_ROLLOUT",
+				renderedManifestSha256: sha256(renderedManifest), fieldAcceptanceSigned: false }) + "\n");
+			return;
+		}
+		if (!target.placement) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
+	}
+	let evidence;
+	try {
+		if (evidenceFile) evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
+	} catch {
+		fail("EVIDENCE_INVALID");
+	}
+	if (!evidenceFile && !trial) {
+		let rendered;
+		try {
+			rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
+		} catch {
+			fail("EVIDENCE_REQUIRED");
+		}
+
+		const facts = { networkPolicy: "unknown", computes: rendered.computes,
+			renderedManifestSha256: sha256(renderedManifest), fieldAcceptanceSigned: false };
+		try {
+			const observed = collectNetworkPolicyObservedV1(namespace, kubectl, rendered);
+			facts.namespaceUidSha256 = sha256(text(observed.namespace.uid, uidPattern, "READ_FAILED"));
+			facts.activeWorkerSpecs = liveRolloutWorkerSpecs(observed.workers).length;
+			facts.agentControllers = observed.controllers.length;
+			facts.sessionResources = observed.sessions.length;
+			facts.requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers);
+		} catch (error) {
+			facts.observationError = error instanceof NetworkPolicyEnforcementError ? error.code : "READ_FAILED";
+		}
+		throw new NetworkPolicyEnforcementError("EVIDENCE_REQUIRED", facts);
+	}
+	if (!renderedManifest) fail("RENDERED_MANIFEST_REQUIRED");
+	const { config: deploymentConfig, workerConfigurationSha256, projected, environment } =
+		await deriveNetworkPolicyDeploymentConfigV1({
+			bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
+			renderedManifest,
+			namespace,
+		});
+
+	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
+	const target = !scope && renderedWorkloadPlacementV1(renderedManifest, namespace);
+	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
+	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);
+	const summary = !evidenceFile && scope ? scope : validateNetworkPolicyEnforcementV1({
+		evidence,
+		deploymentConfig,
+		renderedManifest,
+		workerConfigurationSha256,
+		targetMatchesSource,
+		observed: collectNetworkPolicyObservedV1(namespace, kubectl, target, true),
+	});
+	if (rollout) {
+		workerNetworkSource(target.worker.spec.template.spec, candidate);
+		if (!summary.requiredComputes.includes("acs")) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
+		if (!targetMatchesSource &&
+			!same(imageNetworkTemplates(candidate.image, projected, environment), summary.networkPolicyTemplates))
+			fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
+	}
+	process.stdout.write(
+		`${JSON.stringify({ ...summary, workerConfigurationSha256 })}\n`,
+	);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		await runGate();
 	} catch (error) {
 		const code =
 			error instanceof NetworkPolicyEnforcementError

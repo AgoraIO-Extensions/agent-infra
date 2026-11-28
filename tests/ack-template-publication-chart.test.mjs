@@ -1,20 +1,31 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
+import {
+	collectNetworkPolicyObservedV1,
+	deriveNetworkPolicyDeploymentConfigV1,
+	renderedWorkloadPlacementV1,
+} from "../deploy/ack/networkpolicy-enforcement.mjs";
+import {
+	networkPolicyDeploymentConfig,
+	workerConfigurationSource,
+} from "./support/networkpolicy-evidence.mjs";
+import { cluster } from "./support/networkpolicy-probe-cluster.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const chart =
@@ -77,6 +88,248 @@ function render(values) {
 		},
 	);
 }
+
+function publicationNetworkInputs(t, enabled, addition = "", networkSource) {
+	const dir = mkdtempSync(join(tmpdir(), "acs-publication-network-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = enabled;
+	values.agentWorkloadScheduling = { enabled: true, compute: "acs" };
+	values.sessionRuntimeScheduling = { enabled: true, compute: "acs" };
+	values.configuration.worker["configuration.mjs"] = b64(
+		workerConfigurationSource(networkPolicyDeploymentConfig()).replace(
+			"policy: {",
+			"policy: { runtimeAuth: {},",
+		) + addition,
+	);
+	if (networkSource)
+		values.configuration.worker["worker-network.mjs"] = b64(networkSource);
+	const rendered = render(values);
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const docs = parseAllDocuments(rendered.stdout).map((doc) => doc.toJS());
+	const pod = docs.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	).spec.template.spec;
+	const worker = pod.containers.find((c) => c.name === "platform-worker");
+	const volume = pod.volumes.find((v) => v.name === "worker-configuration");
+	const secret = docs.find(
+		(doc) =>
+			doc.kind === "Secret" && doc.metadata.name === volume.secret.secretName,
+	);
+	const files = {};
+	for (const [name, bytes] of Object.entries(secret.data)) {
+		files[name] = join(dir, name);
+		writeFileSync(files[name], Buffer.from(bytes, "base64"), { mode: 0o600 });
+	}
+	const bootstrapInputsFile = join(dir, "bootstrap.json");
+	writeFileSync(
+		bootstrapInputsFile,
+		JSON.stringify({
+			schemaVersion: 1,
+			objects: [{ kind: "Secret", name: secret.metadata.name, files }],
+		}),
+		{ mode: 0o600 },
+	);
+	const manifest = () => docs.map((doc) => stringify(doc)).join("---\n");
+	const derive = () =>
+		deriveNetworkPolicyDeploymentConfigV1({
+			bootstrapInputsFile,
+			renderedManifest: manifest(),
+			namespace: "default",
+		});
+	return { derive, manifest, files, pod, worker, secret };
+}
+
+test("automatic publication preserves the ACS network policy and binds its mounted companion", async (t) => {
+	const plain = await publicationNetworkInputs(t, false).derive();
+	const active = publicationNetworkInputs(t, true);
+	const published = await active.derive();
+	assert.deepEqual(published.config, plain.config);
+	assert.deepEqual(
+		await deriveNetworkPolicyDeploymentConfigV1({
+			renderedManifest: active.manifest(),
+			namespace: "default",
+		}),
+		published,
+	);
+	assert.notEqual(
+		published.workerConfigurationSha256,
+		plain.workerConfigurationSha256,
+	);
+	assert.notEqual(
+		published.workerConfigurationSha256,
+		createHash("sha256")
+			.update(readFileSync(active.files["configuration.mjs"]))
+			.digest("hex"),
+	);
+});
+
+test("ACS network preflight rejects a missing, modified or mis-mounted publication companion", async (t) => {
+	const companion = "template-publication.mjs";
+	for (const variant of ["missing", "modified", "wrong mount"]) {
+		await t.test(variant, async (t) => {
+			const active = publicationNetworkInputs(t, true);
+			if (variant === "missing") {
+				delete active.secret.data[companion];
+				unlinkSync(active.files[companion]);
+			} else if (variant === "modified") {
+				const changed =
+					readFileSync(active.files[companion], "utf8") +
+					"\n// changed chart bytes\n";
+				writeFileSync(active.files[companion], changed);
+				active.secret.data[companion] = b64(changed);
+			} else {
+				active.worker.volumeMounts.find(
+					(mount) => mount.subPath === companion,
+				).name = "template-publication";
+			}
+			await assert.rejects(
+				active.derive(),
+				/WORKER_CONFIGURATION_UNVERIFIABLE/,
+			);
+		});
+	}
+});
+
+test("the Worker starts only with the same network fields declared to the ACS preflight", async (t) => {
+	const source = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	).replace("policy: {", "policy: { runtimeAuth: {},");
+	const original = await publicationNetworkInputs(t, false).derive();
+	for (const enabled of [false, true]) {
+		const active = publicationNetworkInputs(t, enabled, "", source);
+		assert.deepEqual((await active.derive()).config, original.config);
+	}
+	const run = (dir) =>
+		spawnSync(process.execPath, [dir.files["configuration.mjs"]], {
+			encoding: "utf8",
+			env: {},
+		});
+	const same = publicationNetworkInputs(t, false, "", source);
+	assert.equal(run(same).status, 0);
+	const different = publicationNetworkInputs(
+		t,
+		false,
+		"workloadInput.policy.routeNamespace = 'another-namespace';",
+		source,
+	);
+	const refused = run(different);
+	assert.notEqual(refused.status, 0);
+	assert.match(refused.stderr, /WORKER_NETWORK_CONFIGURATION_MISMATCH/);
+	const helper = "worker-network-fields.mjs";
+	writeFileSync(
+		same.files[helper],
+		"export const assertWorkerNetworkFields = () => {};\n",
+	);
+	same.secret.data[helper] = readFileSync(same.files[helper]).toString(
+		"base64",
+	);
+	await assert.rejects(same.derive(), /WORKER_CONFIGURATION_UNVERIFIABLE/);
+});
+
+test("publication may be documented in a Worker configuration but cannot supply its network policy", async (t) => {
+	const comment =
+		"// Helm supplies automaticTemplatePublications for this installation.";
+	const independent = await publicationNetworkInputs(t, true, comment).derive();
+	assert.deepEqual(
+		independent.config,
+		(await publicationNetworkInputs(t, false, comment).derive()).config,
+	);
+	const dependent = publicationNetworkInputs(
+		t,
+		true,
+		"Object.defineProperty(workloadInput.policy, 'routeNamespace', {get() { return automaticTemplatePublications[0]?.deploymentRef; }});",
+	);
+	await assert.rejects(dependent.derive(), /WORKER_CONFIGURATION_UNVERIFIABLE/);
+});
+
+test("an old ACS publication Worker proves both live subPaths during rollback", async (t) => {
+	const old = publicationNetworkInputs(t, true);
+	const next = publicationNetworkInputs(t, false);
+	const rendered = renderedWorkloadPlacementV1(next.manifest(), "default");
+	const world = cluster();
+	const pod = {
+		kind: "Pod",
+		metadata: {
+			name: "prior-worker",
+			namespace: "default",
+			uid: "2dfe74f0-7ebd-4360-9974-96369313ced3",
+			creationTimestamp: "2021-01-01T00:00:00Z",
+		},
+		spec: old.pod,
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{
+					name: "platform-worker",
+					containerID: "containerd://prior",
+					state: { running: {} },
+				},
+			],
+		},
+	};
+	world.state.workers = [pod];
+	Object.assign(old.secret.metadata, {
+		namespace: "default",
+		resourceVersion: "51",
+		creationTimestamp: "2020-01-01T00:00:00Z",
+	});
+	const paths = [
+		"/app/dist/configuration.mjs",
+		"/app/dist/template-publication.mjs",
+	];
+	const mounted = new Map(
+		paths.map((path) => [
+			path,
+			Buffer.from(old.secret.data[basename(path)], "base64"),
+		]),
+	);
+	const seen = new Set();
+	const read = (args) => {
+		if (
+			args[0] === "get" &&
+			args[1] === "secret" &&
+			args[2] === old.secret.metadata.name
+		)
+			return JSON.stringify(old.secret);
+		if (args[0] !== "exec") return world.kubectl(args);
+		assert.deepEqual(args.slice(0, 6), [
+			"exec",
+			pod.metadata.name,
+			"-c",
+			"platform-worker",
+			"--",
+			"sha256sum",
+		]);
+		return args
+			.slice(6)
+			.map((path) => {
+				seen.add(path);
+				return (
+					createHash("sha256").update(mounted.get(path)).digest("hex") +
+					"  " +
+					path +
+					"\n"
+				);
+			})
+			.join("");
+	};
+	const observe = () =>
+		collectNetworkPolicyObservedV1("default", read, rendered, true);
+	const sources = observe().workerSources;
+	assert.deepEqual(seen, new Set(paths));
+	assert.equal(
+		sources.get(old.secret.metadata.name).digest,
+		(await old.derive()).workerConfigurationSha256,
+	);
+	for (const path of paths) {
+		const original = mounted.get(path);
+		mounted.set(path, Buffer.concat([original, Buffer.from("\n")]));
+		assert.throws(observe, /ACS_WORKER_MOUNT_UNPROVEN/);
+		mounted.set(path, original);
+	}
+});
 
 test("publication is opt-in and both deployments must use valid pinned catalog inputs", () => {
 	const disabled = render({});

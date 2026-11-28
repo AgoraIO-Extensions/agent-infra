@@ -16,7 +16,7 @@ function failure(failureCode: FailureCode, detail: string) {
 	return { schemaVersion: 1, kind: "ack-configuration-source-preflight", status: "failed", failureCode, detail, businessVerified: false };
 }
 
-export function configurationMount(spec: any, component: "api" | "worker") {
+export function configurationMount(spec: any, component: "api" | "worker", file = "configuration.mjs") {
 	const containers = spec?.containers?.filter((entry: any) => entry.name === `platform-${component}`);
 	assert(containers?.length === 1);
 	const container = containers[0];
@@ -27,18 +27,18 @@ export function configurationMount(spec: any, component: "api" | "worker") {
 	assert(url.protocol === "file:" && !url.host && !url.search && !url.hash);
 	const entryPath = fileURLToPath(url);
 	assert(posix.basename(entryPath) === (component === "api" ? "configuration.mjs" : "deployment.mjs"));
-	const path = fileURLToPath(new URL("./configuration.mjs", url));
+	const path = fileURLToPath(new URL(file, url));
 	const mounts = container.volumeMounts?.filter((mount: any) => typeof mount.mountPath === "string" &&
 		(path === mount.mountPath || path.startsWith(`${mount.mountPath.replace(/\/$/u, "")}/`)));
 	assert(mounts?.length === 1 && mounts[0].readOnly === true && !mounts[0].subPathExpr);
 	const mount = mounts[0];
-	assert(mount.subPath ? mount.mountPath === path && mount.subPath === "configuration.mjs" : mount.mountPath === posix.dirname(path));
+	assert(mount.subPath ? mount.mountPath === path && mount.subPath === file : mount.mountPath === posix.dirname(path));
 	const volumes = spec.volumes?.filter((volume: any) => volume.name === mounts[0].name);
 	assert(volumes?.length === 1 && typeof volumes[0].secret?.secretName === "string" && !volumes[0].secret.items);
 	return { name: volumes[0].secret.secretName as string, directory: !mount.subPath };
 }
 
-function configurationFile(input: any, documents: any[], component: "api" | "worker") {
+function configurationFiles(input: any, documents: any[], component: "api" | "worker") {
 	const deployments = documents.filter((entry) => entry?.kind === "Deployment" && entry.metadata?.name === `agent-infra-${component}`);
 	assert(deployments.length === 1);
 	const spec = deployments[0].spec?.template?.spec;
@@ -47,9 +47,8 @@ function configurationFile(input: any, documents: any[], component: "api" | "wor
 	assert(objects?.length === 1);
 	if (component === "worker" && mount.directory)
 		assert(typeof objects[0].files?.["deployment.mjs"] === "string");
-	const file = objects[0].files?.["configuration.mjs"];
-	assert(typeof file === "string", "CONFIG_SOURCE_INPUT_INVALID");
-	return file;
+	assert(typeof objects[0].files?.["configuration.mjs"] === "string", "CONFIG_SOURCE_INPUT_INVALID");
+	return objects[0].files as Record<string, string>;
 }
 
 function renderedDocuments(rendered: string) {
@@ -59,11 +58,23 @@ function renderedDocuments(rendered: string) {
 	});
 }
 
-/** Exact bytes of the Worker `configuration.mjs` the rendered chart mounts from the private bootstrap input. */
-export async function workerConfigurationBytes(bootstrapFile: string, rendered: string) {
+export const workerNetworkFiles = ["worker-network.mjs", "worker-network-fields.mjs", "executor-base-configuration.mjs"] as const;
+
+/** Read the network projection inputs from the same private bootstrap object the rendered Worker mounts. */
+export async function workerConfigurationSource(bootstrapFile: string, documents: any[]) {
 	const bootstrap = await privateJson(bootstrapFile);
 	assert(bootstrap.schemaVersion === 1);
-	return privateBytes(configurationFile(bootstrap, renderedDocuments(rendered), "worker"));
+	const files = configurationFiles(bootstrap, documents, "worker");
+	const publicationFile = files["template-publication.mjs"];
+	const modules: Record<string, Buffer> = {};
+	for (const key of workerNetworkFiles) {
+		if (files[key] !== undefined) modules[key] = await privateBytes(files[key]);
+	}
+	return {
+		bytes: await privateBytes(files["configuration.mjs"]!),
+		publication: publicationFile === undefined ? undefined : await privateBytes(publicationFile),
+		modules,
+	};
 }
 
 export async function validateConfigurationSourceBindings(
@@ -80,10 +91,7 @@ export async function validateConfigurationSourceBindings(
 			privateJson(runtimeManifestFile),
 			privateJson(templateManifestFile),
 		]);
-		const documents = parseAllDocuments(rendered).map((document) => {
-			assert(document.errors.length === 0);
-			return document.toJSON();
-		});
+		const documents = renderedDocuments(rendered);
 		assert(bootstrap.schemaVersion === 1 && runtime.commitSha === sourceSha && templates.commitSha === sourceSha);
 		const runtimeDigest = runtime.images?.runtimeHost?.digest ?? runtime.digest;
 		assert(typeof runtimeDigest === "string" && /^sha256:[a-f0-9]{64}$/u.test(runtimeDigest));
@@ -92,8 +100,8 @@ export async function validateConfigurationSourceBindings(
 		);
 		for (const templateId of ["codex", "claude", "opencode", "pi"])
 			assert(/^sha256:[a-f0-9]{64}$/u.test(expectedTemplates[templateId] ?? ""));
-		const worker = new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(configurationFile(bootstrap, documents, "worker")));
-		const api = new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(configurationFile(bootstrap, documents, "api")));
+		const worker = new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(configurationFiles(bootstrap, documents, "worker")["configuration.mjs"]!));
+		const api = new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(configurationFiles(bootstrap, documents, "api")["configuration.mjs"]!));
 		if (!worker.includes(`runtimeDigest!=="${runtimeDigest}"`)) return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "worker runtime binding differs from the published RuntimeHost digest");
 		const apiRuntimeBinding = /(?:runtimeDigest|AGENT_INFRA_RUNTIME_IMAGE_DIGEST|agent-runtime-host@sha256:|runtimeHost[^\n]*sha256:)/u.test(api);
 		if (apiRuntimeBinding && !api.includes(runtimeDigest)) return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "API runtime binding differs from the published RuntimeHost digest");
