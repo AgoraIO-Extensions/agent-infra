@@ -28,6 +28,25 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.jobs.plan.steps[1].with.ref = "${{ inputs.source_sha }}"; },
+    (w) => { w.jobs.plan.steps[0]["continue-on-error"] = true; },
+    (w) => { delete w.jobs.build.needs; },
+    (w) => { w.jobs.build.steps[4].env.PREVIEW_SHA = "${{ inputs.source_sha }}"; },
+    (w) => { w.jobs.build.steps[4]["working-directory"] = "candidate"; },
+    (w) => { w.jobs.build.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.build.environment = "production"; },
+    (w) => { w.jobs.build["runs-on"] = "agent-infra-deploy"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["prepare-preview-images.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Preview ")));
+  }
+});
+
 test("native gates reject dispatch, extra jobs, and expanded permissions", async () => {
   for (const mutate of [
     (workflow) => { workflow.on.repository_dispatch = { types: ["pr-gates"] }; },
@@ -56,7 +75,7 @@ test("publishes repository validation through the CI workflow and check", async 
 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
-  assert.equal(Object.keys(workflows).length, 14);
+  assert.equal(Object.keys(workflows).length, 15);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
