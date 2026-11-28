@@ -112,7 +112,6 @@ function bindingMatchesInvocation(
 		runtime.conversationId === request.conversationId &&
 		runtime.executionId === request.executionId &&
 		runtime.sessionGeneration === request.sessionGeneration &&
-		runtime.resourceFence === request.deliveryFence &&
 		((request.handoff.kind === "take-over" &&
 			request.handoff.operatorId === request.actorId &&
 			request.handoff.subjectId === request.actorId) ||

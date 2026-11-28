@@ -2428,6 +2428,7 @@ export class PostgresConversationQueryV1 {
 				event_payload: unknown;
 				turn_id: string;
 				delivery_fence: number | string;
+				resource_fence: number | string;
 				session_generation: number | string;
 				authorization_revision: string;
 				authorization_id: string;
@@ -2435,13 +2436,16 @@ export class PostgresConversationQueryV1 {
 				host_session_ref: string;
 			}[]
 		>`
-			select last_event.event_payload, e.turn_id, e.delivery_fence, e.session_generation,
+			select last_event.event_payload, e.turn_id, e.delivery_fence, e.session_generation, s.resource_fence,
 				c.authorization_revision, a.id as authorization_id, control.id as control_id, c.host_session_ref
 			from platform.conversations c
 			join platform.conversation_executions e on e.conversation_id = c.id
 				and e.agent_id = c.agent_id and e.actor_id = c.actor_id and e.channel_id = c.channel_id
 				and e.principal_type = c.principal_type and e.session_generation = c.session_generation
 				and e.authorization_revision = c.authorization_revision
+			join platform.session_sandbox_allocations s on s.conversation_id=c.id and s.agent_id=c.agent_id
+				and s.actor_id=c.actor_id and s.principal_type=c.principal_type and s.channel_id=c.channel_id
+				and s.session_generation=e.session_generation and s.resource_fence>0
 			join platform.task_authorization_records a on a.execution_id = e.execution_id and a.revoked_at is null
 			left join platform.task_control_records control on control.execution_id = e.execution_id
 				and control.authorization_record_id = a.id and control.reason = 'recovery'
@@ -2467,13 +2471,13 @@ export class PostgresConversationQueryV1 {
 			event.binding.executionId !== input.executionId ||
 			event.binding.sessionGeneration !==
 				safeInteger(row.session_generation, 1) ||
-			event.binding.resourceFence !== safeInteger(row.delivery_fence, 1)
+			event.binding.resourceFence !== safeInteger(row.resource_fence, 1)
 		)
 			return undefined;
 		return {
 			event,
 			turnId: row.turn_id,
-			deliveryFence: event.binding.resourceFence,
+			deliveryFence: safeInteger(row.delivery_fence, 1),
 			hostSessionRef: row.host_session_ref,
 			authorizationRevision: row.authorization_revision,
 			authorizationRecordId: row.authorization_id,

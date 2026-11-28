@@ -2684,7 +2684,7 @@ it("reads the most recent handoff only in the original active Web execution", as
 			conversationId,
 			executionId,
 			sessionGeneration: 1,
-			resourceFence: 3,
+			resourceFence: 17,
 			workloadRevision: 1,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 			capabilityVersion: 1,
@@ -2694,6 +2694,10 @@ it("reads the most recent handoff only in the original active Web execution", as
 	};
 	await client`insert into platform.conversations (id,agent_id,actor_id,channel_id,status,session_generation,host_session_ref,authorization_revision,last_conversation_cursor,created_at,updated_at)
 		values (${conversationId},${agentId},${actorId},'web','active',1,'host-test','authorization-1',1,now(),now())`;
+	const sandboxId = crypto.randomUUID();
+	await client`insert into platform.session_sandbox_allocations
+		(sandbox_id, conversation_id, agent_id, actor_id, principal_type, channel_id, session_generation, resource_name, workspace_scope, status, created_at, updated_at, resource_fence)
+		values (${sandboxId},${conversationId},${agentId},${actorId},'user','web',1,${"sandbox-" + sandboxId},${sandboxId},'ready',now(),now(),17)`;
 	await client`insert into platform.relay_key_subjects (purpose,subject_id,last_version,current_version)
 		values ('personal',${actorId},1,1)`;
 	await client`insert into platform.relay_key_versions (purpose,subject_id,key_version,key_id,ciphertext)
@@ -2706,6 +2710,7 @@ it("reads the most recent handoff only in the original active Web execution", as
 		(${unique},${conversationId},${executionId},'browser-handoff-1',1,1,'browser.handoff',${client.json(event)},${"0".repeat(64)},'runtime','cursor-1',now())`;
 	expect(await query.readBrowserHandoffPageBinding(input)).toMatchObject({
 		turnId: "turn-test",
+		deliveryFence: 3,
 		controlRecordId: unique,
 		event,
 	});
@@ -2718,6 +2723,9 @@ it("reads the most recent handoff only in the original active Web execution", as
 		expect(
 			await query.readBrowserHandoffPageBinding({ ...input, ...change }),
 		).toBeUndefined();
+	await client`update platform.session_sandbox_allocations set resource_fence=18 where sandbox_id=${sandboxId}`;
+	expect(await query.readBrowserHandoffPageBinding(input)).toBeUndefined();
+	await client`update platform.session_sandbox_allocations set resource_fence=17 where sandbox_id=${sandboxId}`;
 	await client`update platform.task_authorization_records set revoked_at=now() where id=${unique}`;
 	expect(await query.readBrowserHandoffPageBinding(input)).toBeUndefined();
 });

@@ -43,7 +43,7 @@ const request: RuntimeBrowserHandoffRequestV3 = {
 			conversationId: "conversation-1",
 			executionId: "execution-1",
 			sessionGeneration: 2,
-			resourceFence: 7,
+			resourceFence: 11,
 			workloadRevision: 3,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 			capabilityVersion: 4,
@@ -136,7 +136,10 @@ describe("Browser handoff event adapter", () => {
 					event: expect.objectContaining({
 						type: "browser.handoff",
 						status,
-						binding: expect.objectContaining({ pageRevision: 5 }),
+						binding: expect.objectContaining({
+							pageRevision: 5,
+							resourceFence: 11,
+						}),
 					}),
 				}),
 			);
