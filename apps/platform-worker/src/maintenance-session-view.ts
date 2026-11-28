@@ -30,6 +30,7 @@ import { workloadResourceNameV1 } from "./workload-resource-name.js";
 const agentLabel = "agent-infra.agora.io/agent";
 export const maintenanceViewClaim = (agentId: string) =>
 	`${workloadResourceNameV1(agentId)}-views`;
+type NativeProject = "claude" | "codex" | "opencode" | "opencode-paseo" | "pi";
 export interface MaintenanceViewBinding {
 	agentId: string;
 	sessionId: string;
@@ -111,7 +112,7 @@ export function createSessionMaintenanceViews(
 		async bind(
 			scope: MaintenanceViewBinding,
 			resourceFence: number,
-			nativeProject?: "claude" | "codex" | "opencode" | "pi",
+			nativeProject?: NativeProject,
 		) {
 			if (!uuid.test(scope.sandboxId))
 				throw new Error("Invalid maintenance Sandbox");
@@ -124,332 +125,364 @@ export function createSessionMaintenanceViews(
 			const receipt = binding.receipt;
 			if (receipt && receipt.claimUid !== claimUid)
 				throw new Error("Original view volume disappeared");
-			const name = receipt
-				? `maint-check-${createHash("sha256").update(`${scope.sandboxId}/${resourceFence}`).digest("hex").slice(0, 40)}`
-				: `maint-view-${scope.sandboxId}`;
-			const meta = metadata(scope.agentId, name);
-			const placement = settings.placement;
-			const compute = placement?.compute ?? "eci";
-			const computeMetadata = acsPodMetadataV1(compute);
-			const record = agentWorkloadPlacementRecordV1(placement);
-			const containerName = placement ? `snapshot-${compute}` : "snapshot";
-			let sourceVolume:
-				| {
-						name: string;
-						persistentVolumeClaim: { claimName: string; readOnly: true };
-				  }
-				| { name: string; emptyDir: Record<string, never> } = {
-				name: "source",
-				emptyDir: {},
-			};
+			const fenceKey = createHash("sha256")
+				.update(`${scope.sandboxId}/${resourceFence}`)
+				.digest("hex")
+				.slice(0, 40);
+			const project =
+				nativeProject === "opencode-paseo" ? "opencode" : nativeProject;
+			// Both Worker versions finish the original Job under its existing UID and argv.
+			const original = await runSnapshotJob(
+				scope,
+				directory,
+				project,
+				receipt ? `maint-check-${fenceKey}` : `maint-view-${scope.sandboxId}`,
+				receipt ?? undefined,
+			);
+			if (!original) return false;
+			if (nativeProject === "opencode-paseo") {
+				// Only the immutable view is mounted when adding references for the SDK.
+				const references = await runSnapshotJob(
+					scope,
+					directory,
+					project,
+					`maint-refs-${fenceKey}`,
+					{ digest: original.digest, includeReferences: true },
+				);
+				if (!references) return false;
+			}
 			if (!receipt) {
-				const sourceClaim = maintenanceWorkload({
-					...settings,
-					directoryId: directory,
-				}).claim;
-				const actual = await ensureMaintenanceResource(client, sourceClaim);
-				if (
-					actual.spec?.storageClassName !== settings.storageClass ||
-					actual.spec.dataSource ||
-					actual.spec.dataSourceRef ||
-					actual.metadata?.deletionTimestamp
-				)
-					throw new Error("Invalid deployment source");
-				sourceVolume = {
-					name: "source",
-					persistentVolumeClaim: {
-						claimName: `maint-${directory}`,
-						readOnly: true,
-					},
-				};
+				await store.recordMaintenanceView(scope, directory, {
+					claimUid,
+					digest: original.digest,
+				});
+				await client.delete(original.job).catch(() => undefined);
 			}
-			const command = [
-				"node",
-				"/app/dist/maintenance-view.mjs",
-				...(nativeProject ? [`--${nativeProject}-native`] : []),
-				scope.sandboxId,
-				...(receipt ? [receipt.digest] : []),
-			];
-			const job: V1Job = {
-				apiVersion: "batch/v1",
-				kind: "Job",
-				metadata: { ...meta, ...(placement ? { annotations: record } : {}) },
-				spec: {
-					ttlSecondsAfterFinished: 300,
-					backoffLimit: 2,
-					activeDeadlineSeconds: 180,
-					template: {
-						metadata: {
-							labels: { ...meta.labels, ...computeMetadata.labels },
-							...(placement
-								? { annotations: { ...record, ...computeMetadata.annotations } }
-								: {}),
-						},
-						spec: {
-							automountServiceAccountToken: false,
-							enableServiceLinks: false,
-							restartPolicy: "Never",
-							...agentWorkloadPodPlacementV1(settings.placement),
-							...workloadImagePullSpecV1(settings.imagePullSecretName),
-							securityContext: {
-								runAsNonRoot: true,
-								runAsUser: 1000,
-								runAsGroup: 1000,
-								seccompProfile: { type: "RuntimeDefault" },
-							},
-							containers: [
-								{
-									name: containerName,
-									image: settings.image,
-									command,
-									securityContext: {
-										allowPrivilegeEscalation: false,
-										readOnlyRootFilesystem: true,
-										capabilities: { drop: ["ALL"] },
-									},
-									resources: {
-										requests: { cpu: "100m", memory: "128Mi" },
-										limits: { cpu: "1", memory: "256Mi" },
-									},
-									volumeMounts: [
-										{ name: "source", mountPath: "/source", readOnly: true },
-										{ name: "views", mountPath: "/views" },
-									],
-								},
-							],
-							volumes: [
-								sourceVolume,
-								{
-									name: "views",
-									persistentVolumeClaim: {
-										claimName: maintenanceViewClaim(scope.agentId),
-									},
-								},
-							],
-						},
-					},
-				},
-			};
-			const actual = await ensureMaintenanceResource(
-				client,
-				job,
-				async (created) => {
-					if (
-						created.metadata?.annotations?.[placementKey] ===
-							record[placementKey] &&
-						created.spec?.template.metadata?.annotations?.[placementKey] ===
-							record[placementKey] &&
-						created.spec?.template.spec?.containers[0]?.name ===
-							containerName &&
-						created.metadata?.labels?.[agentLabel] === meta.labels[agentLabel]
-					)
-						return;
-					// Only remove the rejected create response, with its UID/resourceVersion preconditions.
-					await client.delete(created);
-					throw new Error("Invalid maintenance snapshot placement");
-				},
-			);
-			const recorded = actual.metadata?.annotations?.[placementKey];
-			const labels = actual.metadata?.labels;
-			const owner = labels?.[agentLabel];
-			if (!actual.spec) throw new Error("Invalid maintenance snapshot Pod");
-			const template = actual.spec.template;
-			const templateRecord = template?.metadata?.annotations?.[placementKey];
-			// The fixed Job's container name separates new cloud Jobs from pre-record snapshots across retries.
-			const receiptContainer = template?.spec?.containers[0]?.name;
-			const legacyContainer = receiptContainer === "snapshot";
-			const matchesJobLabels = (candidate: V1Pod["metadata"]) =>
-				[
-					agentLabel,
-					"agent-infra.agora.io/maintenance-directory",
-					"app.kubernetes.io/instance",
-					"app.kubernetes.io/component",
-				].every((key) => candidate?.labels?.[key] === labels?.[key]);
-			// Workers before placement records wrote the Agent owner and exact ECI template.
-			const originalRecord =
-				recorded ??
-				(owner === undefined || !legacyContainer
-					? undefined
-					: template?.spec?.nodeSelector?.["kubernetes.io/arch"]);
-			const originalCompute = originalRecord === "acs:amd64" ? "acs" : "eci";
-			if (
-				(actual.spec.suspend && originalRecord !== undefined) ||
-				(!legacyContainer &&
-					(!recorded || receiptContainer !== `snapshot-${originalCompute}`)) ||
-				((!legacyContainer || templateRecord !== undefined) &&
-					recorded !== templateRecord) ||
-				(owner !== undefined &&
-					(owner !== workloadResourceNameV1(scope.agentId) ||
-						originalRecord === undefined)) ||
-				(owner === undefined && recorded !== undefined) ||
-				!matchesJobLabels(template?.metadata) ||
-				!matchesComputePodMetadataV1(originalCompute, template?.metadata) ||
-				(recorded === undefined &&
-					Object.keys(acsPodMetadataV1("acs").annotations).some((key) =>
-						Object.hasOwn(template?.metadata?.annotations ?? {}, key),
-					))
-			)
-				throw new Error("Invalid maintenance snapshot placement");
-			const complete = actual.status?.conditions?.some(
-				(c) => c.type === "Complete" && c.status === "True",
-			);
-			const checkPod = (spec: V1Pod["spec"], live: boolean) => {
-				if (
-					originalRecord !== undefined || placement !== undefined
-						? !acceptsAdoptedAgentWorkloadPlacementV1(
-								undefined,
-								originalRecord,
-								spec,
-								live,
-							)
-						: spec?.nodeSelector?.type === "virtual-kubelet" ||
-							spec?.tolerations?.some(
-								(t) =>
-									t.key === "virtual-kubelet.io/provider" &&
-									t.value === "alibabacloud",
-							)
-				)
-					throw new Error("Invalid maintenance snapshot placement");
-				const container = spec?.containers[0];
-				if (
-					!spec ||
-					!container ||
-					spec.hostIPC ||
-					spec.hostPID ||
-					spec.hostNetwork ||
-					spec.shareProcessNamespace ||
-					spec.automountServiceAccountToken !== false ||
-					spec.enableServiceLinks !== false ||
-					spec.containers.length !== 1 ||
-					spec.initContainers?.length ||
-					spec.ephemeralContainers?.length ||
-					spec.securityContext?.runAsUser !== 1000 ||
-					spec.securityContext.runAsGroup !== 1000 ||
-					!spec.securityContext.runAsNonRoot ||
-					spec.securityContext.seccompProfile?.type !== "RuntimeDefault" ||
-					container.name !== receiptContainer ||
-					container.image !== settings.image ||
-					JSON.stringify(container.command) !== JSON.stringify(command) ||
-					container.args?.length ||
-					container.env?.length ||
-					container.envFrom?.length ||
-					container.lifecycle ||
-					container.volumeDevices?.length ||
-					container.securityContext?.privileged ||
-					container.securityContext?.allowPrivilegeEscalation !== false ||
-					container.securityContext.readOnlyRootFilesystem !== true ||
-					container.securityContext.capabilities?.add?.length ||
-					!container.securityContext.capabilities?.drop?.includes("ALL") ||
-					(container.securityContext.runAsUser !== undefined &&
-						container.securityContext.runAsUser !== 1000) ||
-					spec.volumes?.length !== 2 ||
-					!spec.volumes.some(
-						(v) =>
-							v.name === "views" &&
-							v.persistentVolumeClaim?.claimName ===
-								maintenanceViewClaim(scope.agentId) &&
-							!v.persistentVolumeClaim.readOnly,
-					) ||
-					!spec.volumes.some(
-						(v) =>
-							v.name === "source" &&
-							(receipt
-								? v.emptyDir != null
-								: v.persistentVolumeClaim?.claimName === `maint-${directory}` &&
-									v.persistentVolumeClaim.readOnly === true),
-					) ||
-					container.volumeMounts?.length !== 2 ||
-					!container.volumeMounts.every(
-						(m) =>
-							!m.subPath &&
-							!m.subPathExpr &&
-							(!m.mountPropagation || m.mountPropagation === "None") &&
-							((m.name === "views" &&
-								m.mountPath === "/views" &&
-								!m.readOnly) ||
-								(m.name === "source" &&
-									m.mountPath === "/source" &&
-									m.readOnly === true)),
-					)
-				)
-					throw new Error("Invalid maintenance snapshot Pod");
-			};
-			checkPod(actual.spec?.template.spec, false);
-			if (actual.metadata?.deletionTimestamp) return false;
-			if (actual.spec.suspend) {
-				// A persisted suspension retires this UID even if its last Pod finished meanwhile.
-				await client.delete(actual);
-				return false;
-			}
-			if (
-				actual.status?.conditions?.some(
-					(c) => c.type === "Failed" && c.status === "True",
-				)
-			)
-				throw new Error("Maintenance view preparation failed");
-			if (!complete) {
-				if (
-					originalRecord === undefined &&
-					placement?.legacyUnplaced === "reject"
-				) {
-					// A completion that wins the resourceVersion race keeps its original result.
-					await client.replace<V1Job>({
-						...actual,
-						spec: { ...actual.spec, suspend: true },
-					});
-				}
-				return false;
-			}
-			const jobUid = actual.metadata?.uid;
-			if (!jobUid) throw new Error("Missing maintenance Job identity");
-			const pods = await client.list<V1Pod>(
-				"Pod",
-				`batch.kubernetes.io/controller-uid=${jobUid}`,
-			);
-			const result = pods
-				.filter(
-					(p) =>
-						p.metadata?.namespace === client.namespace &&
-						p.metadata.ownerReferences?.some(
-							(o) =>
-								o.controller === true &&
-								o.kind === "Job" &&
-								o.name === name &&
-								o.uid === jobUid,
-						),
-				)
-				.map((p) => {
-					checkPod(p.spec, true);
-					if (p.status?.phase !== "Succeeded") return undefined;
-					const completed = p.status.containerStatuses?.find(
-						(c) =>
-							c.name === receiptContainer &&
-							c.state?.terminated?.exitCode === 0,
-					);
-					if (completed) {
-						if (
-							!matchesJobLabels(p.metadata) ||
-							p.metadata?.annotations?.[placementKey] !== templateRecord ||
-							!matchesComputePodMetadataV1(originalCompute, p.metadata)
-						)
-							throw new Error("Invalid maintenance snapshot placement");
-						if (originalRecord !== undefined)
-							assertMaintenancePodCompute(p, originalCompute);
-					}
-					return completed;
-				})
-				.find((completed) => completed !== undefined);
-			const digest = result?.state?.terminated?.message;
-			if (!digest || !/^[a-f0-9]{64}$/.test(digest))
-				throw new Error("Missing maintenance view digest");
-			if (receipt) {
-				if (receipt.digest !== digest)
-					throw new Error("View digest differs from the Session");
-				return true;
-			}
-			await store.recordMaintenanceView(scope, directory, { claimUid, digest });
-			await client.delete(actual).catch(() => undefined);
 			return true;
 		},
 	};
+
+	async function runSnapshotJob(
+		scope: MaintenanceViewBinding,
+		directory: string,
+		project: Exclude<NativeProject, "opencode-paseo"> | undefined,
+		name: string,
+		verify?: { digest: string; includeReferences?: true },
+	) {
+		const meta = metadata(scope.agentId, name);
+		const placement = settings.placement;
+		const compute = placement?.compute ?? "eci";
+		const computeMetadata = acsPodMetadataV1(compute);
+		const record = agentWorkloadPlacementRecordV1(placement);
+		const containerName = placement ? `snapshot-${compute}` : "snapshot";
+		let sourceVolume:
+			| {
+					name: string;
+					persistentVolumeClaim: { claimName: string; readOnly: true };
+			  }
+			| { name: string; emptyDir: Record<string, never> } = {
+			name: "source",
+			emptyDir: {},
+		};
+		if (!verify) {
+			const sourceClaim = maintenanceWorkload({
+				...settings,
+				directoryId: directory,
+			}).claim;
+			const actual = await ensureMaintenanceResource(client, sourceClaim);
+			if (
+				actual.spec?.storageClassName !== settings.storageClass ||
+				actual.spec.dataSource ||
+				actual.spec.dataSourceRef ||
+				actual.metadata?.deletionTimestamp
+			)
+				throw new Error("Invalid deployment source");
+			sourceVolume = {
+				name: "source",
+				persistentVolumeClaim: {
+					claimName: `maint-${directory}`,
+					readOnly: true,
+				},
+			};
+		}
+		const command = [
+			"node",
+			"/app/dist/maintenance-view.mjs",
+			...(project ? [`--${project}-native`] : []),
+			scope.sandboxId,
+			...(verify ? [verify.digest] : []),
+			...(verify?.includeReferences ? ["--skill-references"] : []),
+		];
+		const job: V1Job = {
+			apiVersion: "batch/v1",
+			kind: "Job",
+			metadata: { ...meta, ...(placement ? { annotations: record } : {}) },
+			spec: {
+				ttlSecondsAfterFinished: 300,
+				backoffLimit: 2,
+				activeDeadlineSeconds: 180,
+				template: {
+					metadata: {
+						labels: { ...meta.labels, ...computeMetadata.labels },
+						...(placement
+							? { annotations: { ...record, ...computeMetadata.annotations } }
+							: {}),
+					},
+					spec: {
+						automountServiceAccountToken: false,
+						enableServiceLinks: false,
+						restartPolicy: "Never",
+						...agentWorkloadPodPlacementV1(settings.placement),
+						...workloadImagePullSpecV1(settings.imagePullSecretName),
+						securityContext: {
+							runAsNonRoot: true,
+							runAsUser: 1000,
+							runAsGroup: 1000,
+							seccompProfile: { type: "RuntimeDefault" },
+						},
+						containers: [
+							{
+								name: containerName,
+								image: settings.image,
+								command,
+								securityContext: {
+									allowPrivilegeEscalation: false,
+									readOnlyRootFilesystem: true,
+									capabilities: { drop: ["ALL"] },
+								},
+								resources: {
+									requests: { cpu: "100m", memory: "128Mi" },
+									limits: { cpu: "1", memory: "256Mi" },
+								},
+								volumeMounts: [
+									{ name: "source", mountPath: "/source", readOnly: true },
+									{ name: "views", mountPath: "/views" },
+								],
+							},
+						],
+						volumes: [
+							sourceVolume,
+							{
+								name: "views",
+								persistentVolumeClaim: {
+									claimName: maintenanceViewClaim(scope.agentId),
+								},
+							},
+						],
+					},
+				},
+			},
+		};
+		const actual = await ensureMaintenanceResource(
+			client,
+			job,
+			async (created) => {
+				if (
+					created.metadata?.annotations?.[placementKey] ===
+						record[placementKey] &&
+					created.spec?.template.metadata?.annotations?.[placementKey] ===
+						record[placementKey] &&
+					created.spec?.template.spec?.containers[0]?.name === containerName &&
+					created.metadata?.labels?.[agentLabel] === meta.labels[agentLabel]
+				)
+					return;
+				// Only remove the rejected create response, with its UID/resourceVersion preconditions.
+				await client.delete(created);
+				throw new Error("Invalid maintenance snapshot placement");
+			},
+		);
+		const recorded = actual.metadata?.annotations?.[placementKey];
+		const labels = actual.metadata?.labels;
+		const owner = labels?.[agentLabel];
+		if (!actual.spec) throw new Error("Invalid maintenance snapshot Pod");
+		const template = actual.spec.template;
+		const templateRecord = template?.metadata?.annotations?.[placementKey];
+		// The fixed Job's container name separates new cloud Jobs from pre-record snapshots across retries.
+		const receiptContainer = template?.spec?.containers[0]?.name;
+		const legacyContainer = receiptContainer === "snapshot";
+		const matchesJobLabels = (candidate: V1Pod["metadata"]) =>
+			[
+				agentLabel,
+				"agent-infra.agora.io/maintenance-directory",
+				"app.kubernetes.io/instance",
+				"app.kubernetes.io/component",
+			].every((key) => candidate?.labels?.[key] === labels?.[key]);
+		// Workers before placement records wrote the Agent owner and exact ECI template.
+		const originalRecord =
+			recorded ??
+			(owner === undefined || !legacyContainer
+				? undefined
+				: template?.spec?.nodeSelector?.["kubernetes.io/arch"]);
+		const originalCompute = originalRecord === "acs:amd64" ? "acs" : "eci";
+		if (
+			(actual.spec.suspend && originalRecord !== undefined) ||
+			(!legacyContainer &&
+				(!recorded || receiptContainer !== `snapshot-${originalCompute}`)) ||
+			((!legacyContainer || templateRecord !== undefined) &&
+				recorded !== templateRecord) ||
+			(owner !== undefined &&
+				(owner !== workloadResourceNameV1(scope.agentId) ||
+					originalRecord === undefined)) ||
+			(owner === undefined && recorded !== undefined) ||
+			!matchesJobLabels(template?.metadata) ||
+			!matchesComputePodMetadataV1(originalCompute, template?.metadata) ||
+			(recorded === undefined &&
+				Object.keys(acsPodMetadataV1("acs").annotations).some((key) =>
+					Object.hasOwn(template?.metadata?.annotations ?? {}, key),
+				))
+		)
+			throw new Error("Invalid maintenance snapshot placement");
+		const complete = actual.status?.conditions?.some(
+			(c) => c.type === "Complete" && c.status === "True",
+		);
+		const checkPod = (spec: V1Pod["spec"], live: boolean) => {
+			if (
+				originalRecord !== undefined || placement !== undefined
+					? !acceptsAdoptedAgentWorkloadPlacementV1(
+							undefined,
+							originalRecord,
+							spec,
+							live,
+						)
+					: spec?.nodeSelector?.type === "virtual-kubelet" ||
+						spec?.tolerations?.some(
+							(t) =>
+								t.key === "virtual-kubelet.io/provider" &&
+								t.value === "alibabacloud",
+						)
+			)
+				throw new Error("Invalid maintenance snapshot placement");
+			const container = spec?.containers[0];
+			if (
+				!spec ||
+				!container ||
+				spec.hostIPC ||
+				spec.hostPID ||
+				spec.hostNetwork ||
+				spec.shareProcessNamespace ||
+				spec.automountServiceAccountToken !== false ||
+				spec.enableServiceLinks !== false ||
+				spec.containers.length !== 1 ||
+				spec.initContainers?.length ||
+				spec.ephemeralContainers?.length ||
+				spec.securityContext?.runAsUser !== 1000 ||
+				spec.securityContext.runAsGroup !== 1000 ||
+				!spec.securityContext.runAsNonRoot ||
+				spec.securityContext.seccompProfile?.type !== "RuntimeDefault" ||
+				container.name !== receiptContainer ||
+				container.image !== settings.image ||
+				JSON.stringify(container.command) !== JSON.stringify(command) ||
+				container.args?.length ||
+				container.env?.length ||
+				container.envFrom?.length ||
+				container.lifecycle ||
+				container.volumeDevices?.length ||
+				container.securityContext?.privileged ||
+				container.securityContext?.allowPrivilegeEscalation !== false ||
+				container.securityContext.readOnlyRootFilesystem !== true ||
+				container.securityContext.capabilities?.add?.length ||
+				!container.securityContext.capabilities?.drop?.includes("ALL") ||
+				(container.securityContext.runAsUser !== undefined &&
+					container.securityContext.runAsUser !== 1000) ||
+				spec.volumes?.length !== 2 ||
+				!spec.volumes.some(
+					(v) =>
+						v.name === "views" &&
+						v.persistentVolumeClaim?.claimName ===
+							maintenanceViewClaim(scope.agentId) &&
+						!v.persistentVolumeClaim.readOnly,
+				) ||
+				!spec.volumes.some(
+					(v) =>
+						v.name === "source" &&
+						(verify
+							? v.emptyDir != null
+							: v.persistentVolumeClaim?.claimName === `maint-${directory}` &&
+								v.persistentVolumeClaim.readOnly === true),
+				) ||
+				container.volumeMounts?.length !== 2 ||
+				!container.volumeMounts.every(
+					(m) =>
+						!m.subPath &&
+						!m.subPathExpr &&
+						(!m.mountPropagation || m.mountPropagation === "None") &&
+						((m.name === "views" && m.mountPath === "/views" && !m.readOnly) ||
+							(m.name === "source" &&
+								m.mountPath === "/source" &&
+								m.readOnly === true)),
+				)
+			)
+				throw new Error("Invalid maintenance snapshot Pod");
+		};
+		checkPod(actual.spec?.template.spec, false);
+		if (actual.metadata?.deletionTimestamp) return undefined;
+		if (actual.spec.suspend) {
+			// A persisted suspension retires this UID even if its last Pod finished meanwhile.
+			await client.delete(actual);
+			return undefined;
+		}
+		if (
+			actual.status?.conditions?.some(
+				(c) => c.type === "Failed" && c.status === "True",
+			)
+		)
+			throw new Error("Maintenance view preparation failed");
+		if (!complete) {
+			if (
+				originalRecord === undefined &&
+				placement?.legacyUnplaced === "reject"
+			) {
+				// A completion that wins the resourceVersion race keeps its original result.
+				await client.replace<V1Job>({
+					...actual,
+					spec: { ...actual.spec, suspend: true },
+				});
+			}
+			return undefined;
+		}
+		const jobUid = actual.metadata?.uid;
+		if (!jobUid) throw new Error("Missing maintenance Job identity");
+		const pods = await client.list<V1Pod>(
+			"Pod",
+			`batch.kubernetes.io/controller-uid=${jobUid}`,
+		);
+		const result = pods
+			.filter(
+				(p) =>
+					p.metadata?.namespace === client.namespace &&
+					p.metadata.ownerReferences?.some(
+						(o) =>
+							o.controller === true &&
+							o.kind === "Job" &&
+							o.name === name &&
+							o.uid === jobUid,
+					),
+			)
+			.map((p) => {
+				checkPod(p.spec, true);
+				if (p.status?.phase !== "Succeeded") return undefined;
+				const completed = p.status.containerStatuses?.find(
+					(c) =>
+						c.name === receiptContainer && c.state?.terminated?.exitCode === 0,
+				);
+				if (completed) {
+					if (
+						!matchesJobLabels(p.metadata) ||
+						p.metadata?.annotations?.[placementKey] !== templateRecord ||
+						!matchesComputePodMetadataV1(originalCompute, p.metadata)
+					)
+						throw new Error("Invalid maintenance snapshot placement");
+					if (originalRecord !== undefined)
+						assertMaintenancePodCompute(p, originalCompute);
+				}
+				return completed;
+			})
+			.find((completed) => completed !== undefined);
+		const digest = result?.state?.terminated?.message;
+		if (!digest || !/^[a-f0-9]{64}$/.test(digest))
+			throw new Error("Missing maintenance view digest");
+		if (verify && verify.digest !== digest)
+			throw new Error("View digest differs from the Session");
+		return { job: actual, digest };
+	}
 }
