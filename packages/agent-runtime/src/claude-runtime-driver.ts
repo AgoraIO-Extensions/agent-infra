@@ -1980,6 +1980,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			unavailable();
 		}
 		let standardMcp: StandardMcpClient | undefined;
+		const connectionToolNames = new Set<string>();
 		let standardMcpServer:
 			| ReturnType<typeof createClaudeStandardMcpServer>
 			| undefined;
@@ -2029,6 +2030,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				const declared = this.options.dynamicConnectionClient?.declared;
 				if (!declared) unavailable();
 				standardMcpServer = createClaudeConnectionRefusalMcpServer({
+					queryToolNames: connectionToolNames,
 					declared,
 					refusal: dynamicOpen.refusal,
 					onRefused: async (name) => {
@@ -2051,6 +2053,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						AbortSignal.timeout(10_000),
 					));
 				standardMcpServer = createClaudeStandardMcpServer({
+					queryToolNames: connectionToolNames,
 					client: standardMcp,
 					operation: (alias): StandardMcpOperation => {
 						const callId = randomUUID();
@@ -2180,6 +2183,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			}
 		>();
 		const toolOperations: ClaudeToolOperationCallbacks = {
+			connectionToolNames,
 			authorizeNetwork: async (toolUseId, name) => {
 				if (
 					this.closed ||

@@ -16,7 +16,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | 命令 | 计划（只读） | 写入 |
 | --- | --- | --- |
 | `status` | release history 与 Pod | 无 |
-| `diff` | 下一次 deploy 的变更 | 无 |
+| `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
 | `accept` | 业务验收冒烟 | 验收账号的业务资源，以及托管桌面使用的临时 Namespace、Pod、Secret 和 NetworkPolicy |
 | `deploy` | 审批检查（`deploy.sh prod gate`）与 diff | 审批后 `deploy`，随后 `verify` 与 `accept` |
@@ -27,6 +27,14 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
 运行，更新的运行会替换它。
 
+`deploy` 首次使用集群内的预检结果库时，先将当前 Helm revision 中四个模板的验证记录和 Worker 容量配置与部署输入逐项核对。
+执行器在 Apply 中将核对通过的历史证据导入 `agent-infra-deployer/production-preflight-results`。
+后续 `diff`、`deploy` 与 `verify` 从该 Secret 读取并复核模板和保留镜像的测量结果。
+计划报告 `required` 时，Apply 在审批后补测，随后重新检查门禁并生成完整 diff。测量失败会终止发布。
+发布回执中的 `import`、`reuse` 和 `measured` 分别表示采用已有结果、复用集群结果和完成新测量。
+每次完整升级还将本次验证通过的结果保存在该 Helm revision 的 values 中。回滚后，
+`verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
+
 托管 `accept` 为两名绑定员工依次打开独立 Chrome。发布负责人在受控工作站运行私有部署仓库的
 `agent-infra/scripts/accept-viewer.sh <run-id> <attempt> owner`，第一名员工完成公司登录后，
 再用同一运行号和 `other` 打开第二个桌面。工作站使用现有 `AGENT_INFRA_KUBECONFIG`，
@@ -34,18 +42,42 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 
 ## 读取结果
 
-Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 只含提交、revision、计数和结论。
+Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
+Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/prod/` 的路径和 SHA-256。
+首次同步记录所有基准文件，后续仅列变化。写入响应丢失时，执行器一次读回核对本次更新。
+回读确认后保留变化摘要。若仍无法确认，回执标记 `writeOutcome: unknown`，路径与摘要表示尝试写入的变更。
+采用基准的 Helm revision 记录整套文件的 SHA-256。单独运行 `verify` 时，执行器从专用 Secret
+还原该 revision 的基准及模板目录布局，并从该 revision 记录的私有仓库提交恢复环境配置。专用 Secret 在更新前，按摘要保留最近十个 revision 中仍可回滚的
+基准。新基准和所需压缩历史合计超过 Secret 容量时，该次同步失败，原有副本仍可读取。
+集群副本缺失或摘要不符时验证停止。接入基准前的 revision 沿用原有的实装容量核对。
+`readbackVerified` 表示已成功读回并核对全部基准字节。运维机可在对应部署仓库提交上，用运维 kubeconfig
+把集群副本与本地文件逐字节核对。下面的命令在内容一致时返回 0。
+
+```bash
+set +x
+set -o pipefail
+file=material/installation.json
+kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
+  jq -er --arg file "$file" '
+    try (.data["files.json"] | @base64d | fromjson | .[$file] | select(type == "string"))
+    catch error("Invalid secret baseline")
+  ' | base64 -d | cmp -s - "agent-infra/.secrets/prod/$file"
+```
+
 部署入口的原始输出保存在集群内，用运维 kubeconfig 读取：
 
 ```bash
-kubectl -n agent-infra-deployer get secret deploy-log-<run id>-<attempt>-<plan|apply> \
+kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<plan|apply> \
   -o jsonpath='{.data.output\.log\.gz}' | base64 -d | gunzip
 ```
 
-执行器保留最近 30 份输出。
+执行器保留最近 30 份输出。部署日志专用命名空间为 `agent-infra-deploy-logs`；旧回执使用
+`agent-infra-deployer`。过渡期两个位置共用保留数量。专用命名空间已创建但日志安装未就绪时，执行与原运行重查暂停。
+执行器未确认本次专用日志保存成功时，回执标记失败。已完成的业务步骤请按原 run 和 attempt 核对。
+部署负责人恢复日志安装后，可按原 run 和 attempt 重查保留的输出。
 
 ## 一次性配置
 
@@ -56,6 +88,8 @@ kubectl -n agent-infra-deployer get secret deploy-log-<run id>-<attempt>-<plan|a
   计划绑定本次身份。应用阶段发现变量已改变时，须重新运行计划。
   用具名 release 验证部署、回滚权限及拒绝回执，并撤销旧绑定后才完成收窄。
 - GitHub Environment `production-approval`：部署分支只允许 `main`，审批人为部署负责人。
+- 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
+  `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
   RBAC 与部署 Secret 由 Helm 部署仓库的 `agent-infra-runners/` 安装，说明见该目录的 README。
 

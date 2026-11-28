@@ -17,7 +17,10 @@ import {
 	connectionRegistrationReceiptDigestV1,
 	connectionRegistrationTemplateDigestV1,
 } from "@agent-infra/contracts/runtime/connection-install-node";
-import { createConnectionInstallationAuthorizationV1 } from "@agent-infra/platform-core";
+import {
+	createAgentManagementV1,
+	createConnectionInstallationAuthorizationV1,
+} from "@agent-infra/platform-core";
 import postgres from "postgres";
 import {
 	afterAll,
@@ -29,6 +32,7 @@ import {
 	vi,
 } from "vitest";
 import { PostgresAgentConnectionAssociationStoreV1 } from "./agent-connection-association.js";
+import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConnectionInstallationAuthorizationTransactionV1 } from "./connection-installation.js";
 import { PostgresConnectionManualInstallationStoreV1 } from "./connection-manual-installation-store.js";
 import { PostgresConnectionPrincipalPinAdministrationV1 } from "./connection-principal-pin-administration.js";
@@ -37,7 +41,10 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
-import { seedSessionSandboxFixture } from "./session-sandbox.fixture.js";
+import {
+	seedClaudeSessionDeploymentFixture,
+	seedSessionSandboxFixture,
+} from "./session-sandbox.fixture.js";
 
 const system = {
 	schemaVersion: 1 as const,
@@ -225,9 +232,47 @@ async function begin(user = "alice", suffix = "a", key = randomUUID()) {
 	});
 }
 
+async function completeOriginalTurn(suffix: string) {
+	await client`update platform.conversation_executions set status='completed' where execution_id=${`execution-${suffix}`}`;
+	await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id=${`item-${suffix}`}`;
+}
+
+it("refuses new installations only for the authorized original Claude SDK Session", async () => {
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	await seedClaudeSessionDeploymentFixture(client, "conversation-b");
+	await expect(begin("bob", "a")).rejects.toMatchObject({ code: "denied" });
+	await expect(begin()).rejects.toMatchObject({ code: "unsupported_session" });
+	expect(await manual.listPending(32, [])).toHaveLength(0);
+	expect(
+		await client`select id from platform.connection_installation_authorizations`,
+	).toHaveLength(0);
+	await expect(begin("alice", "b")).resolves.toMatchObject({
+		status: "awaiting_confirmation",
+	});
+});
+
+it("preserves the original begin receipt and ignores a different generation's binding", async () => {
+	const key = randomUUID();
+	const original = await begin("alice", "a", key);
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	expect(await begin("alice", "a", key)).toEqual(original);
+	await client`update platform.outbox_items set payload=jsonb_set(payload,'{sessionGeneration}','2'::jsonb)
+		where operation='conversation.sandbox.reconcile.v1' and scope_id='conversation-a'`;
+	await expect(begin()).resolves.toMatchObject({
+		status: "awaiting_confirmation",
+	});
+});
+
 it("authorizes the live Session after its original Execution and Turn lease ended", async () => {
-	await client`update platform.conversation_executions set status='completed' where execution_id='execution-a'`;
-	await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id='item-a'`;
+	await completeOriginalTurn("a");
 	const projection = await begin();
 	expect(projection.status).toBe("awaiting_confirmation");
 	const pending = await manual.listPending(32, []);
@@ -247,6 +292,79 @@ it("authorizes the live Session after its original Execution and Turn lease ende
 		await client`select count(*)::int as n from platform.outbox_items where payload->>'executionId'='execution-a'`;
 	expect(turns?.n).toBe(1);
 });
+
+it.each([
+	["stop_agent", "owner", "stopped"],
+	["disable_agent", "administrator", "disabled"],
+] as const)(
+	"rejects new and queued Session installations after %s",
+	async (command, actor, status) => {
+		const agentId = `agent-${status}`;
+		const user = `employee-${status}`;
+		const executionId = `execution-${status}`;
+		await seedAgent(agentId);
+		await associate(agentId, `connection-${agentId}`, 1);
+		await seedExecution({ agentId, user, suffix: status, worker: "worker-a" });
+		await completeOriginalTurn(status);
+		const original = await begin(user, status);
+		const [prepare] = await manual.listPending(1, [executionId]);
+		if (prepare?.command !== "prepare")
+			throw new Error("missing queued prepare");
+
+		const management = new PostgresAgentManagementTransactionV1({
+			databaseUrl: database.databaseUrl,
+		});
+		try {
+			await expect(
+				createAgentManagementV1(management).executeManagementCommand(
+					{
+						schemaVersion: 1,
+						command,
+						agentId,
+						expectedRevision: 1,
+						idempotencyKey: randomUUID(),
+						requestId: "request",
+						traceId: "trace",
+					},
+					{
+						schemaVersion: 1,
+						userId: actor,
+						isAdministrator: actor === "administrator",
+						accountStatus: "active",
+						organizationIds: [],
+					},
+				),
+			).resolves.toMatchObject({ outcome: "accepted", result: { status } });
+		} finally {
+			await management.close();
+		}
+
+		await expect(begin(user, status)).rejects.toMatchObject({
+			code: "denied",
+		});
+		expect(
+			await manual.claim({
+				commandId: prepare.commandId,
+				attemptId: randomUUID(),
+				attemptOwner: "worker-a",
+			}),
+		).toBeNull();
+		const rows = await client`
+		select a.id as authorization_id, c.id as command_id, c.status, c.attempt_id, c.delivery_digest
+		from platform.connection_installation_authorizations a
+		left join platform.connection_installation_commands c on c.authorization_id=a.id and c.command='prepare'
+		where a.execution_id=${executionId}`;
+		expect(rows).toEqual([
+			{
+				authorization_id: original.authorizationId,
+				command_id: prepare.commandId,
+				status: "rejected",
+				attempt_id: null,
+				delivery_digest: null,
+			},
+		]);
+	},
+);
 
 it.each(["pod", "fence"] as const)(
 	"rejects a %s replacement between authorization and its first command claim",
@@ -4767,6 +4885,140 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 			traceId: "trace-admin",
 		};
 	}
+
+	async function expireAlicePin() {
+		await client`insert into platform.connection_principal_pins
+			(id, issuer, principal_id, user_id, policy_ref, policy_revision, verification_deadline)
+			values ('overdue-fixture', ${system.issuer}, 'principal-overdue', 'alice', 'consistency-exception-v1', 'r1',
+				clock_timestamp() - interval '1 second')`;
+	}
+
+	it("blocks new registration for an overdue employee across Agents, preserving the original receipt", async () => {
+		const key = randomUUID();
+		const original = await begin("alice", "a", key);
+		await expireAlicePin();
+		expect((await begin("alice", "a", key)).authorizationId).toBe(
+			original.authorizationId,
+		);
+		await expect(begin("alice", "b")).rejects.toMatchObject({
+			code: "pin_blocked",
+		});
+		expect(
+			await client`select user_id from platform.connection_manual_installations`,
+		).toEqual([{ user_id: "alice" }]);
+		expect(
+			await client`select command from platform.connection_installation_commands`,
+		).toEqual([{ command: "prepare" }]);
+		expect((await begin("bob", "bob")).status).toBe("awaiting_confirmation");
+	});
+
+	it("blocks the last Host registration readback when the employee became overdue after delivery", async () => {
+		const run = await prepareDelivered();
+		expect(await manual.readback(run.commandReadback)).toBe("allowed");
+		await expireAlicePin();
+		expect(await manual.readback(run.commandReadback)).toBe("denied");
+		expect(
+			await manual.readback({
+				...run.commandReadback,
+				purpose: "registration_result",
+			}),
+		).toBe("allowed");
+		const receipt = receiptFor(run.template, run.registrationKey);
+		expect(await settlePrepared(run, receipt)).toBe("unknown");
+		const [installation] =
+			await client`select client_id, instance_id, registration_state, revoke_state from platform.connection_manual_installations where authorization_id=${run.authorizationId}`;
+		expect(installation).toMatchObject({
+			client_id: receipt.clientId,
+			instance_id: receipt.instanceId,
+			registration_state: "closed",
+			revoke_state: "pending",
+		});
+		expect(
+			await client`select command from platform.connection_installation_commands where authorization_id=${run.authorizationId} and command in ('begin','revoke')`,
+		).toEqual([{ command: "revoke" }]);
+	});
+
+	it("compensates the original client when the pin expires during the settlement write", async () => {
+		const run = await prepareDelivered();
+		// Hold the final command update until its employee's database deadline passes.
+		await client`create function platform.test_wait_pin_deadline() returns trigger language plpgsql as $$
+			begin
+				perform pg_sleep_until(verification_deadline + interval '10 milliseconds')
+					from platform.connection_principal_pins where user_id='alice';
+				return new;
+			end $$`;
+		try {
+			await client`create trigger test_wait_pin_deadline before update on platform.connection_installation_commands
+				for each row when (new.command='prepare' and new.status='completed')
+				execute function platform.test_wait_pin_deadline()`;
+			await client`insert into platform.connection_principal_pins
+				(id,issuer,principal_id,user_id,policy_ref,policy_revision,verification_deadline)
+				values ('settlement-pin', ${system.issuer}, 'principal-alice', 'alice', 'consistency-exception-v1','r1',
+					clock_timestamp() + interval '1 second')`;
+			expect(await settlePrepared(run)).toBe("unknown");
+			expect(
+				await client`select command from platform.connection_installation_commands where authorization_id=${run.authorizationId}
+				and command in ('begin','revoke')`,
+			).toEqual([{ command: "revoke" }]);
+		} finally {
+			await client`drop function platform.test_wait_pin_deadline() cascade`;
+		}
+	});
+
+	it("retains the original receipt if a pin lock outlasts the settlement attempt", async () => {
+		const run = await prepareDelivered();
+		await client`insert into platform.connection_principal_pins
+			(id,issuer,principal_id,user_id,policy_ref,policy_revision,verification_deadline)
+			values ('locked-pin', ${system.issuer}, 'principal-alice','alice','consistency-exception-v1','r1',clock_timestamp()+interval '1 hour')`;
+		let outcome: ReturnType<typeof settlePrepared> | undefined;
+		await client.begin(async (tx) => {
+			const [blocker] =
+				await tx`select pg_backend_pid() as pid from platform.connection_principal_pins where id='locked-pin' for update`;
+			await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()+interval '2 seconds' where id=${run.prepare.item.commandId}`;
+			outcome = settlePrepared(run);
+			void outcome.catch(() => undefined);
+			await vi.waitFor(async () => {
+				expect(
+					await client`select pid from pg_stat_activity where ${blocker?.pid}=any(pg_blocking_pids(pid))`,
+				).toHaveLength(1);
+			});
+			await tx`select pg_sleep_until(attempt_expires_at + interval '10 milliseconds') from platform.connection_installation_commands where id=${run.prepare.item.commandId}`;
+		});
+		expect(await outcome).toBe("unknown");
+		expect(
+			await client`select command,status from platform.connection_installation_commands where authorization_id=${run.authorizationId}`,
+		).toEqual([{ command: "prepare", status: "unknown" }]);
+		expect(
+			await client`select registration_state,receipt is not null as retained from platform.connection_manual_installations where authorization_id=${run.authorizationId}`,
+		).toEqual([{ registration_state: "unknown", retained: true }]);
+	});
+	it("commits no prepare delivery when the employee became overdue after creation", async () => {
+		const run = await fixSupply();
+		const attempt = {
+			commandId: run.prepare.item.commandId,
+			attemptId: run.prepare.attemptId,
+			attemptOwner: "worker-a",
+			authorizationId: run.authorizationId,
+			command: "prepare" as const,
+		};
+		expect(
+			await manual.settleSupply({
+				...attempt,
+				supplyAttemptId: run.supplyAttemptId,
+				outcome: "confirmed",
+			}),
+		).toBe(true);
+		await expireAlicePin();
+		expect(
+			await manual.commitDelivery({
+				...attempt,
+				deliveryDigest: "7".repeat(64),
+			}),
+		).toBe(false);
+		expect(
+			await client`select delivery_digest from platform.connection_installation_commands where id=${attempt.commandId}`,
+		).toEqual([{ delivery_digest: null }]);
+	});
 
 	it("unpins only after closing and revoking every exception installation of the user (item 6)", async () => {
 		const aliceA = await pinned();

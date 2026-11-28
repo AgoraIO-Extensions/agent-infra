@@ -3149,8 +3149,17 @@ it("rejects missing per-Agent configuration instead of using another Agent or a 
 });
 
 it.each([
-	...["claude", "pi", "opencode", "custom"].flatMap((template) =>
-		["Bash", "Skill"].map((toolId) => [template, toolId]),
+	...[
+		"claude",
+		"pi",
+		"pi-pod",
+		"pi-sdk",
+		"pi-foreign",
+		"pi-unverified",
+		"opencode",
+		"custom",
+	].flatMap((template) =>
+		["Bash", "Skill", "Read"].map((toolId) => [template, toolId]),
 	),
 	["original-codex", "shell"],
 	["foreign-codex", "shell"],
@@ -3165,14 +3174,19 @@ it.each([
 			if (!record?.workload) throw Error();
 			const original =
 				template === "original-codex" || template === "foreign-codex";
+			const imageDigest = `sha256:${"a".repeat(64)}`;
 			const source =
 				template === "custom"
 					? { kind: "custom", interactionMode: "platform-adapter" }
-					: { kind: "standard", templateId: original ? "pi" : template };
+					: {
+							kind: "standard",
+							templateId:
+								original || template.startsWith("pi") ? "pi" : template,
+							imageDigest,
+						};
 			Object.assign(record.workload.candidate.configuration, { source });
 			Object.assign(record.workload.verified?.configuration ?? {}, { source });
 			if (original) {
-				const imageDigest = `sha256:${"a".repeat(64)}`;
 				const sandbox = {
 					agentId: h.claim.agentId,
 					sessionId: h.claim.conversationId,
@@ -3210,6 +3224,44 @@ it.each([
 						},
 					},
 				});
+			} else if (
+				["pi-pod", "pi-sdk", "pi-foreign", "pi-unverified"].includes(template)
+			) {
+				const modelProjection = sessionSandboxModelProjectionFixture({
+					agentId:
+						template === "pi-foreign" ? "other-agent" : record.workload.agentId,
+					configurationRevision:
+						record.workload.candidate.configuration.revision,
+					imageDigest,
+					driver: "pi",
+					templateId: "pi",
+					transport: template === "pi-sdk" ? "paseo-sdk" : "paseo-sdk-pod",
+				});
+				const modelConfiguration = {
+					schemaVersion: 2,
+					catalogRevision: modelProjection.catalogRevision,
+					defaultOptionId: modelProjection.defaultOptionId,
+					defaultReasoningLevel: modelProjection.defaultReasoningLevel,
+					options: modelProjection.options.map(
+						({ optionId, endpoint, modelId, reasoningLevels }) => ({
+							optionId,
+							endpointId: endpoint.endpointId,
+							modelId,
+							reasoningLevels,
+						}),
+					),
+				};
+				Object.assign(record.workload.candidate.configuration, {
+					modelConfiguration,
+				});
+				Object.assign(record.workload.verified?.configuration ?? {}, {
+					modelConfiguration,
+				});
+				Object.assign(record.workload.candidate, { modelProjection });
+				Object.assign(record.workload.verified ?? {}, {
+					modelProjection:
+						template === "pi-unverified" ? undefined : modelProjection,
+				});
 			}
 			const reference = await h.authorize();
 			const event = {
@@ -3241,7 +3293,8 @@ it.each([
 				[Symbol.asyncIterator]();
 			if (
 				(template === "claude" && toolId !== "shell") ||
-				(template === "original-codex" && toolId === "shell")
+				(template === "original-codex" && toolId === "shell") ||
+				(template === "pi-pod" && toolId === "Read")
 			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },

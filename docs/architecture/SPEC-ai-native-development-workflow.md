@@ -249,21 +249,24 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 
 ### 10.2 现场 AC 签收与版本回归
 
-现场 AC 只能由非实现验收方在 ACK 生产新 lane（namespace/release 均为 `agent-infra`）验证并签收；
-CI、单元测试、本地 Harness、kind 或 fixture 不能代替该现场 AC。
-现场 AC 绑定包含所需修复的**具名正式发布版本及其已部署的 Helm revision**签收。验收前回读
-正式发布回执和实际部署，确认修复包含关系，记录发布版本标识、不可变 source/image 引用、
-目标环境与 Helm revision；逐 AC 关联适用的样本/Execution 标识和可回读证据。`origin/main` 的后续提交
-不自动改变该签收目标，不用“最新 main”或“本轮 tuple”等浮动称谓替代固定版本与 revision。
+负责 Issue 的 lane 安排非实现者按 AC 指定的环境验证并签收。可在正式预览槽位验证的 AC，凭该槽位的
+部署与验收回执签收。全部 AC 签收后即可关闭 Issue。明确要求生产部署、生产数据或生产运行结果的
+AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
+Harness、kind 和 fixture 用于开发验证。
+
+验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
+Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
+两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
+升级时，保留已签收的版本与回执。
 
 之后的版本只做一次回归冒烟，不因升级重新执行已签收 AC 的整套矩阵。最小冒烟包含：
 
 1. 在该部署通过正式业务验收入口新建 Session，完成一次执行并回读 `completed` 和结果；
-   生产 Helm 仓库使用 `deploy.sh prod accept`。
+   生产使用 `deploy.sh prod accept`，预览使用目标槽位的 `accept`。
 2. 按该 Issue 已批准的场景、权限和样本约束，执行一条关键路径并保存可回读结果。
 
-升级冒烟另记新发布版本、Helm revision、Session/Execution、关键路径和结果，保留原 AC 的
-具名版本签收及证据，不把新版本冒烟改写为原矩阵重验。冒烟不代替尚未完成的 AC；失败时按
+升级冒烟按上述环境规则记录本次部署的版本标识、Helm revision、Session/Execution、关键路径和结果，
+原 AC 的签收记录和证据继续绑定当时的部署。冒烟不代替尚未完成的 AC；失败时按
 [失败处理](#8-失败处理)记录回归并安排修复或回退，不宣称该版本冒烟通过。
 
 ### 10.3 生产部署执行器
@@ -312,7 +315,15 @@ CI、单元测试、本地 Harness、kind 或 fixture 不能代替该现场 AC�
   环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与私有 `scripts/render-values.mjs`
   输出；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
-  migration Hooks。模板镜像绑定、预检与容量的既有门禁不因 tag 输入而放宽。
+  migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
+  模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
+  Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
+  运行期间产生的模板验证与容量结果由集群持久保存。
+- **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
+  Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
+  逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
+  预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
+  删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
   `cutover`、`cutover-rollback` 和 `destroy` 继续由部署负责人人工执行。
 - **需要部署负责人批准**：以下情况在独立的审批 Environment 中经部署负责人批准后才写集群，
@@ -327,8 +338,8 @@ CI、单元测试、本地 Harness、kind 或 fixture 不能代替该现场 AC�
 - **回执**：每次运行把 Helm 部署仓库提交、发布 tag（旧 release 迁移时明确无 tag）、App source SHA、Helm revision、`verify` 与 `accept` 结论，
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
-  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret，GitHub 侧只记录提交、revision、
-  计数与结论。日志 Secret 位于执行器自己的 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
+  diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret。基准同步的公开回执另列变化文件的相对路径、
+  SHA-256 与字节回读结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 
 预热沿用 [§10.1](#101-ack-镜像缓存部署) 的规则；未启用严格缓存准入时，执行器创建缓存但不等待
@@ -339,6 +350,17 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 正式 `Publish images` 成功后，独立的镜像同步 workflow 把同 attempt 发布回执中的 `linux/amd64`
 子 manifest 复制到部署批准的内部 Registry；也可以手动触发，补同步指定的 digest 集合，例如当前
 生产与保留模板绑定的 digest。
+
+预览槽位从受保护 main 手动运行 `Prepare preview images`。执行器先确认候选提交属于本仓具名分支，
+且包含触发时的 main HEAD。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
+`linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
+已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
+没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
+
+预览运行成功后，镜像同步 workflow 从 GitHub 核对该运行的仓库、工作流、触发方式及受保护 main
+历史中的执行器 SHA。来源回执须匹配该执行器 SHA。十个镜像回执须匹配该来源和各自的成功构建作业。
+部分重跑按各作业实际执行成功的 attempt 取件。对应回执缺失则同步失败。
+预览同步和手动补同步使用独立并发组，正式发布同步保留自己的队列。
 
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。

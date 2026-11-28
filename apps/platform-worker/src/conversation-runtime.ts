@@ -42,6 +42,7 @@ import {
 	type CurrentTaskApplicationV1,
 	createTaskRuntimeAuthorizationUseCaseV1,
 	type LegacyTaskControlRecoveryV1,
+	matchesVerifiedWorkloadVersionV1,
 	type SessionSandboxRuntimeStateV1,
 	type TaskPrincipalV1,
 	type TaskRuntimeAuthorizationContextV1,
@@ -72,6 +73,34 @@ export type ConversationRuntimeStateV2 = TaskRuntimeRecoveryStateV1 & {
 	readonly runtimeSubmitProtocol?: string;
 	readonly originalSubmitHostSessionRef?: string | null;
 };
+
+/** The Pi sandbox-local Read is produced only by an admitted, keyless Paseo Pod. */
+function nativeToolTemplate(
+	workload: WorkloadReconciliationStateV1 | null | undefined,
+) {
+	const version = workload?.candidate;
+	if (version?.configuration.source.kind !== "standard") return undefined;
+	const template = version.configuration.source.templateId;
+	if (template === "claude") return template;
+	if (
+		template !== "pi" ||
+		!workload?.verified?.modelProjection ||
+		!matchesVerifiedWorkloadVersionV1(version, workload.verified)
+	)
+		return undefined;
+	try {
+		const { standardTemplateBinding } = validateRuntimeModelProjectionV4(
+			workload.verified.modelProjection,
+			workload.verified.configuration,
+		);
+		return standardTemplateBinding.driver === "pi" &&
+			standardTemplateBinding.transport === "paseo-sdk-pod"
+			? template
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 function executionStatusTerminal(
 	status: ConversationRuntimeStateV2["executionStatus"],
@@ -319,7 +348,7 @@ function nativeToolTemplateForRoute(
 	purpose: "business" | "control",
 	workload: WorkloadReconciliationStateV1 | null,
 	original: SessionSandboxRuntimeStateV1["controlSource"],
-): "claude" | "codex" | undefined {
+): "claude" | "codex" | "pi" | undefined {
 	if (purpose === "control" && original) {
 		if (!original.policy || !original.modelProjection) return;
 		// The resolver verified this original Service against its stored deployment.
@@ -334,7 +363,9 @@ function nativeToolTemplateForRoute(
 				projection.configurationRevision ===
 					original.policy.configurationRevision &&
 				binding.imageDigest === original.policy.imageDigest &&
-				(binding.driver === "codex" || binding.driver === "claude")
+				(binding.driver === "codex" ||
+					binding.driver === "claude" ||
+					(binding.driver === "pi" && binding.transport === "paseo-sdk-pod"))
 			)
 				return binding.driver;
 		} catch {
@@ -350,6 +381,7 @@ function nativeToolTemplateForRoute(
 		(source.templateId === "codex" || source.templateId === "claude")
 	)
 		return source.templateId;
+	return nativeToolTemplate(workload) === "pi" ? "pi" : undefined;
 }
 
 /** Trusted in-process authorization context is never serialized as an Execution Grant. */
