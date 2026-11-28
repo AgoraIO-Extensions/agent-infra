@@ -730,6 +730,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					const observed = await sandboxAdapter.observe(
 						observedAllocation,
 						resources,
+						input.recoverPreRegistrationPod ? "recover-original" : "business",
 					);
 					input.signal.throwIfAborted();
 					if (observed.status !== "ready") throw new Error();
