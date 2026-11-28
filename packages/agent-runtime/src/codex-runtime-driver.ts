@@ -56,6 +56,7 @@ import {
 	type CodexAppServerFrame,
 	type CodexModelAccess,
 	codexConversationKey,
+	codexDeploymentProjectDirectory,
 	receiveCodexSessionExecutorAdmissionV1,
 	runCodexConnectionRecovery,
 	validateModelAccess,
@@ -87,6 +88,10 @@ import {
 	isCodexConnectionRequest,
 	validateCodexConnectionProfile,
 } from "./codex-connection-client.js";
+import {
+	codexBundledSkillNames,
+	openCodexDeploymentSkills,
+} from "./codex-deployment-skills.js";
 import {
 	type CodexArchivedJournalV1,
 	codexCursorSequence,
@@ -168,6 +173,7 @@ import {
 import type { ModelTransportDiagnostic } from "./model-transport-diagnostic.js";
 import { observeNativeMetadataRpcV1 } from "./native-metadata-telemetry.js";
 import { assertProviderRegistration } from "./provider-registry.js";
+import { openPublishedDeploymentSkills } from "./published-deployment-skills.js";
 import {
 	type RuntimeOriginalExecutionRef,
 	runtimeAuthorizationDenied,
@@ -523,6 +529,9 @@ function approveCombinedSkillResponse(
 				ReturnType<RuntimeFilesystemSkillDirectoryV1["findSkills"]>[number]
 		  >
 		| undefined,
+	ownerEntries: Awaited<
+		ReturnType<typeof openCodexDeploymentSkills>
+	>["ownerEntries"] = [],
 ) {
 	if (
 		!isPlainRecord(value) ||
@@ -541,7 +550,22 @@ function approveCombinedSkillResponse(
 		!Array.isArray(record.skills)
 	)
 		skillDirectoryInvalid();
-	const skills = record.skills;
+	const owned = new Map(ownerEntries.map((entry) => [entry.path, entry]));
+	const skills = record.skills.filter((skill) => {
+		if (!isPlainRecord(skill) || typeof skill.path !== "string") return true;
+		const entry = owned.get(skill.path);
+		if (!entry) return true;
+		if (
+			skill.name !== entry.name ||
+			skill.enabled !== true ||
+			skill.pluginId !== null ||
+			skill.scope !== "user"
+		)
+			skillDirectoryInvalid();
+		owned.delete(skill.path);
+		return false;
+	});
+	if (owned.size) skillDirectoryInvalid();
 	const names = skills.map((skill) =>
 		isPlainRecord(skill) && typeof skill.name === "string" ? skill.name : "",
 	);
@@ -3742,7 +3766,7 @@ class CodexSessionUnavailableError extends RuntimeHostError {
 	}
 }
 
-class CodexReadRejectedError extends RuntimeHostError {
+class CodexRequestRejectedError extends RuntimeHostError {
 	constructor(unsupported: boolean) {
 		super(
 			unsupported
@@ -4698,6 +4722,16 @@ class CodexRpc {
 		this.consuming = this.consume();
 	}
 
+	get skillLaunch() {
+		const launch = this.bridge[codexSkillLaunch];
+		if (
+			launch &&
+			(!Object.isFrozen(launch) || launch.transport !== this.bridge)
+		)
+			unavailable();
+		return launch;
+	}
+
 	get liveCoreProcessId() {
 		return !this.failed && this.bridge instanceof CodexAppServerBridge
 			? this.bridge.liveCoreProcessId
@@ -4842,7 +4876,7 @@ class CodexRpc {
 			}
 			if (readOnly && interruptedRead) throw timeoutError;
 			this.pending.delete(id);
-			if (error instanceof CodexReadRejectedError) throw error;
+			if (error instanceof CodexRequestRejectedError) throw error;
 			if (error instanceof CodexModelSelectionRejectedError) throw error;
 			if (error instanceof CodexSessionUnavailableError) throw error;
 			if (error instanceof CodexHistoryNotMaterializedError) throw error;
@@ -4979,7 +5013,13 @@ class CodexRpc {
 			this.fail(protocolInvalidError());
 			return;
 		}
-		if (pending.readOnly) {
+		// A matched Skill setup rejection leaves this process available for the next Turn.
+		if (
+			pending.readOnly ||
+			pending.method === "skills/list" ||
+			pending.method === "skills/extraRoots/set" ||
+			pending.method === "skills/config/write"
+		) {
 			const error = frame.error;
 			if (
 				!hasOnlyKeys(frame, ["id", "jsonrpc", "result", "error"]) ||
@@ -4999,7 +5039,7 @@ class CodexRpc {
 				return;
 			}
 			if (isPlainRecord(error)) {
-				pending.reject(new CodexReadRejectedError(error.code === -32601));
+				pending.reject(new CodexRequestRejectedError(error.code === -32601));
 				this.pending.delete(frame.id);
 				return;
 			}
@@ -5105,6 +5145,10 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			: undefined;
 	}
 
+	private readonly deploymentSkills = new WeakMap<
+		CodexRpc,
+		Awaited<ReturnType<typeof openCodexDeploymentSkills>>
+	>();
 	private readonly nativeSkillProcesses = new Map<string, NativeSkillProcess>();
 	private readonly nativeSkillProcessesByRpc = new WeakMap<
 		CodexRpc,
@@ -5112,7 +5156,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 	>();
 	private readonly nativeSkillDirectoryReceipts = new Map<
 		string,
-		{ readonly revision: string; readonly snapshot: string }
+		{
+			readonly revision: string;
+			readonly snapshot: string;
+			readonly conflictingNames?: readonly string[];
+		}
 	>();
 	private runtimeRequirementsMatch(session: CodexSession) {
 		return isDeepStrictEqual(session.requiredRuntime, this.requiredRuntime);
@@ -6493,6 +6541,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		} catch (error) {
 			unsubscribeExecutor?.();
 			await rpc.close().catch(() => {});
+			// A rejected fixed-root assembly still fails process admission.
+			if (error instanceof CodexRequestRejectedError) protocolInvalid();
 			if (error instanceof RuntimeHostError) throw error;
 			unavailable();
 		}
@@ -7940,6 +7990,12 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const receipt = this.nativeSkillDirectoryReceipts.get(
 			command.nativeSessionRef,
 		);
+		if (receipt?.conflictingNames?.includes(command.capabilityName))
+			throw new RuntimeHostError(
+				"RUNTIME_SKILL_SOURCE_CONFLICT",
+				"RUNTIME_SKILL_SOURCE_CONFLICT",
+				409,
+			);
 		if (
 			!receipt ||
 			receipt.revision !== command.directoryRevision ||
@@ -7994,6 +8050,12 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const receipt = this.nativeSkillDirectoryReceipts.get(
 			input.nativeSessionRef,
 		);
+		if (receipt?.conflictingNames?.includes(input.capabilityName))
+			throw new RuntimeHostError(
+				"RUNTIME_SKILL_SOURCE_CONFLICT",
+				"RUNTIME_SKILL_SOURCE_CONFLICT",
+				409,
+			);
 		if (
 			!receipt ||
 			receipt.revision !== input.directoryRevision ||
@@ -8148,6 +8210,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		metadataRead.bindRpc(rpc);
 		const process = this.nativeSkillProcessesByRpc.get(rpc);
 		if (!process) unavailable();
+		const liveDeployment = this.deploymentSkills.get(rpc);
 		const epoch = process.epoch;
 		assertProcess = () => {
 			let sameLaunch = false;
@@ -8170,25 +8233,43 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				);
 		};
 		metadataRead.assertCurrent();
-		let receipt: { revision: string; snapshot: string } | undefined;
+		let receipt:
+			| {
+					revision: string;
+					snapshot: string;
+					conflictingNames?: readonly string[];
+			  }
+			| undefined;
 		return metadataRead.wait(
-			observeNativeMetadataRpcV1("skills/list", () =>
-				rpc.request(
-					"skills/list",
-					{ cwds: [process.launch.cwd], forceReload: true },
-					(value) => value,
-					false,
-					false,
-					Math.min(metadataRead.expiresAt, Date.now() + rpcRequestTimeoutMs),
-					read.signal,
+			Promise.all([
+				observeNativeMetadataRpcV1("skills/list", () =>
+					rpc.request(
+						"skills/list",
+						{ cwds: [process.launch.cwd], forceReload: true },
+						(value) => value,
+						false,
+						false,
+						Math.min(metadataRead.expiresAt, Date.now() + rpcRequestTimeoutMs),
+						read.signal,
+					),
 				),
-			),
-			(response) => {
+				liveDeployment ?? this.readMountedDeploymentSkills(binding),
+			]),
+			([response, deployment]) => {
+				const conflicts = new Set(deployment.conflictingNames);
+				const availableDescriptor =
+					descriptor && !conflicts.has(descriptor.manifest.name)
+						? descriptor
+						: undefined;
+				const availableEntries = mountedEntries?.filter(
+					(entry) => !conflicts.has(entry.name),
+				);
 				const approved = approveCombinedSkillResponse(
 					response,
 					process.launch.cwd,
-					descriptor,
-					mountedEntries,
+					liveDeployment ? availableDescriptor : descriptor,
+					liveDeployment ? availableEntries : mountedEntries,
+					liveDeployment?.ownerEntries,
 				);
 				assertMountedCurrent();
 				// Selection survives admission of a new Execution; read guards keep its full scope.
@@ -8213,26 +8294,27 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 					)
 					.digest("hex");
 				const capabilities = [
-					...(descriptor
+					...(availableDescriptor
 						? [
 								{
 									id: createHash("sha256")
 										.update(`installed-skill:${revision}`)
 										.digest("hex"),
 									kind: "skill" as const,
-									name: descriptor.manifest.name,
+									name: availableDescriptor.manifest.name,
 									description:
-										approved.descriptionByName.get(descriptor.manifest.name) ??
-										"",
+										approved.descriptionByName.get(
+											availableDescriptor.manifest.name,
+										) ?? "",
 									source: {
-										name: descriptor.manifest.source.repository,
-										version: descriptor.manifest.version,
+										name: availableDescriptor.manifest.source.repository,
+										version: availableDescriptor.manifest.version,
 									},
 									availability: "discovered" as const,
 								},
 							]
 						: []),
-					...(mountedEntries ?? []).map((entry) => ({
+					...(availableEntries ?? []).map((entry) => ({
 						id: createHash("sha256")
 							.update(`mounted-skill:${revision}:${entry.name}`)
 							.digest("hex"),
@@ -8255,6 +8337,9 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 				if (descriptor || mountedEntries) {
 					receipt = {
 						revision,
+						...(deployment?.conflictingNames.length
+							? { conflictingNames: deployment.conflictingNames }
+							: {}),
 						snapshot: nativeSkillSnapshot(
 							descriptor,
 							mountedGenerationId,
@@ -8274,6 +8359,19 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		);
 	}
 
+	private readMountedDeploymentSkills(binding: NativeCommandBinding) {
+		const key = this.conversationKeyFor(binding.nativeSessionRef);
+		return openPublishedDeploymentSkills({
+			root: codexDeploymentProjectDirectory(key),
+			scope: key,
+			sessionScope: codexConversationKey(binding.authority.scope),
+			hub: this.skillDirectory,
+			bundledNames: this.installedSkill
+				? [this.installedSkill.manifest.name]
+				: [],
+		});
+	}
+
 	/** Read one manifest-listed Hub resource without creating a native Turn. */
 	async readNativeSkill(
 		read: CodexNativeCommandReadContext,
@@ -8288,7 +8386,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const projectionSnapshot = JSON.stringify(directory.findSkills());
 		await metadataRead.revalidate();
 		const bytes = await metadataRead.wait(
-			directory.readSkill(name, relativePath),
+			this.readMountedDeploymentSkills(binding).then((deployment) => {
+				metadataRead.assertCurrent();
+				deployment.assertUnambiguous(name);
+				return directory.readSkill(name, relativePath);
+			}),
 		);
 		if (
 			directory.generationId !== generationId ||
@@ -9369,6 +9471,12 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const receipt = this.nativeSkillDirectoryReceipts.get(
 			nativeSessionRef ?? "",
 		);
+		if (receipt?.conflictingNames?.includes(command.nativeSkill.name))
+			throw new RuntimeHostError(
+				"RUNTIME_SKILL_SOURCE_CONFLICT",
+				"RUNTIME_SKILL_SOURCE_CONFLICT",
+				409,
+			);
 		if (
 			!receipt ||
 			receipt.revision !== command.nativeSkill.directoryRevision ||
@@ -9437,9 +9545,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		try {
 			session = await this.ensureThread(
 				prepared.operation.nativeSessionRef,
-				command.executionId,
+				command,
 			);
 		} catch (error) {
+			// Skill setup can discard this attempt before either native start is sent.
+			if (!this.operationRecord(command)) throw error;
 			if (hasPersistedThread) {
 				await this.discardPreparedResume(
 					command,
@@ -16564,13 +16674,90 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		return session;
 	}
 
-	private async ensureThread(nativeSessionRef: string, executionId: string) {
+	// A prewarmed app-server may exist before claim. Read only after a real Turn owns this Session.
+	private async prepareDeploymentSkills(
+		rpc: CodexRpc,
+		conversationKey: string,
+	) {
+		const existing = this.deploymentSkills.get(rpc);
+		if (existing) return existing;
+		if (
+			this.requiredRuntime.lane !== "official-model-only" ||
+			!this.authorizeExternalAction
+		)
+			return;
+		const launch = rpc.skillLaunch;
+		if (!launch) return;
+		const fixed = this.installedSkill?.manifest;
+		const deployment = await openCodexDeploymentSkills(
+			codexDeploymentProjectDirectory(conversationKey),
+			conversationKey,
+			launch.conversationKey,
+			fixed ? { name: fixed.name, root: fixed.extraRoot } : undefined,
+			this.skillDirectory,
+			launch.bundledSkillsDisabled
+				? undefined
+				: () =>
+						rpc.request(
+							"skills/list",
+							{ cwds: [launch.cwd], forceReload: true },
+							(response) => codexBundledSkillNames(response, launch.cwd),
+						),
+		);
+		for (const name of deployment.conflictingBundledNames) {
+			await rpc.request(
+				"skills/config/write",
+				{ name, enabled: false },
+				(response) => {
+					if (!isPlainRecord(response) || response.effectiveEnabled !== false)
+						skillDirectoryInvalid();
+				},
+			);
+		}
+		if (deployment.ownerEntries.length || deployment.conflictingNames.length) {
+			if (new Set(deployment.roots).size !== deployment.roots.length)
+				skillDirectoryInvalid();
+			await rpc.request(
+				"skills/extraRoots/set",
+				{ extraRoots: deployment.roots },
+				(value) => {
+					if (!isEmptyRecord(value)) protocolInvalid();
+				},
+			);
+		}
+		this.deploymentSkills.set(rpc, deployment);
+		return deployment;
+	}
+
+	private async ensureThread(
+		nativeSessionRef: string,
+		command: CodexSubmitTurnCommand,
+	) {
+		const { executionId } = command;
 		const session = this.session(nativeSessionRef);
 		if (
 			this.heldStandardExecutions.has(executionId) ||
 			Object.values(session.journals ?? {}).some(standardCallsHeld)
 		)
 			unavailable();
+		const rpc = await this.rpc(nativeSessionRef);
+		const deployment = await this.prepareDeploymentSkills(
+			rpc,
+			codexConversationKey(session),
+		).catch(async (error: unknown) => {
+			if (
+				await this.discardUnsubmittedPreparedOperation(
+					command,
+					nativeSessionRef,
+				)
+			)
+				declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
+					error,
+					"session_preparation_failed",
+					command,
+				);
+			throw error;
+		});
 		// A persisted Thread retains the tool snapshot with which it started.
 		// Deployment of an installation cannot add Connection tools to a Thread started without them.
 		if (session.threadId && !session.standardMcp) {
@@ -16588,12 +16775,15 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		// §13.5.6: declare the approved contract's tools without calling the
 		// reader; availability is decided per call.
 		const declared = this.dynamicConnectionOptions?.declared;
-		const threadId = await (await this.rpc(nativeSessionRef)).request(
+		const conflicts = deployment?.conflictingNames ?? [];
+		const threadId = await rpc.request(
 			"thread/start",
 			{
 				historyMode: "paginated",
 				// #3226：平台固定的文件交换说明（Codex 0.153 ThreadStartParams.developerInstructions）。
-				developerInstructions: SANDBOX_FILE_INSTRUCTIONS_V1,
+				developerInstructions: conflicts.length
+					? `${SANDBOX_FILE_INSTRUCTIONS_V1}\nSkill source conflicts: ${JSON.stringify(conflicts)}. These Skills are unavailable by name. Report the source conflict when one is requested.`
+					: SANDBOX_FILE_INSTRUCTIONS_V1,
 				...(standard ||
 				declared ||
 				(this.installedSkill &&

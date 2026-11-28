@@ -12,6 +12,9 @@ export type ConnectionInstallationReferenceV1 = z.infer<
 	typeof ConnectionInstallationReferenceV1Schema
 >;
 
+export const connectionInstallationRefusalReasonHeader =
+	"x-connection-installation-refusal-reason";
+
 export const ConnectionInstallationAuthorizationStatusV1Schema = z.enum([
 	"awaiting_confirmation",
 	"confirmed",
@@ -162,7 +165,13 @@ export const connectionInstallationOpenApiPathsV1 = {
 				202: response,
 				409: {
 					description:
-						"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+						"Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+					headers: {
+						[connectionInstallationRefusalReasonHeader]: {
+							required: false,
+							schema: { type: "string", enum: ["unsupported_session"] },
+						},
+					},
 					content: {
 						"application/json": { schema: PilotProtocolErrorV1Schema },
 					},

@@ -8045,7 +8045,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		const before = originalPrevious.paths?.[path]?.post?.responses?.["409"];
 		const after = originalCurrent.paths?.[path]?.post?.responses?.["409"];
 		if (before !== undefined || after !== undefined) {
-			const reviewed = {
+			const original = {
 				description:
 					"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
 				content: {
@@ -8054,11 +8054,30 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 					},
 				},
 			};
+			const reviewed = {
+				...original,
+				description:
+					"Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+				headers: {
+					"x-connection-installation-refusal-reason": {
+						required: false,
+						schema: { type: "string", enum: ["unsupported_session"] },
+					},
+				},
+			};
+			const revisions = [undefined, original, reviewed];
+			const previousRevision = revisions.findIndex((value) =>
+				isDeepStrictEqual(before, value),
+			);
+			const currentRevision = revisions.findIndex((value) =>
+				isDeepStrictEqual(after, value),
+			);
 			if (
 				originalPrevious.openapi !== "3.1.0" ||
 				originalCurrent.openapi !== "3.1.0" ||
-				!isDeepStrictEqual(after, reviewed) ||
-				(before !== undefined && !isDeepStrictEqual(before, reviewed))
+				previousRevision < 0 ||
+				currentRevision < 1 ||
+				currentRevision < previousRevision
 			)
 				return [
 					"removed or changed Connection installation begin conflict response",

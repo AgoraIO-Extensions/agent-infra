@@ -283,8 +283,21 @@ it("admits only the reviewed installation paths, headers and restricted response
 		await writeFile(before, JSON.stringify(withoutConflict));
 		expect(comparePaths(after, before).status).toBe(0);
 		expect(comparePaths(before, after).status).toBe(1);
+		const priorConflict = structuredClone(current);
+		const prior = priorConflict.paths[installationPath].post.responses["409"];
+		delete prior.headers;
+		prior.description =
+			"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)";
+		await writeFile(before, JSON.stringify(priorConflict));
+		expect(comparePaths(after, before).status).toBe(0);
+		expect(comparePaths(before, after).status).toBe(1);
 		await writeFile(before, JSON.stringify(previous));
 		for (const mutate of [
+			(document: typeof current) => {
+				document.paths[installationPath].post.responses["409"].headers[
+					"x-connection-installation-refusal-reason"
+				].schema.enum.push("arbitrary");
+			},
 			(document: typeof current) => {
 				document.paths[installationPath].post.responses["409"].content[
 					"application/json"

@@ -8,6 +8,7 @@ import {
 	ConnectionInstallationAuthorizationV1Schema,
 	ConnectionInstallationCallbackV1Schema,
 	ConnectionInstallationCommandV1Schema,
+	type ConnectionInstallationReferenceV1,
 	type RuntimeOAuthConfigurationV1,
 	RuntimeOAuthConfigurationV1Schema,
 } from "@agent-infra/contracts/runtime";
@@ -444,6 +445,38 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 			);
 			return rows.length > 0;
 		};
+		const requireInstallationReceiver = async (
+			reference: ConnectionInstallationReferenceV1,
+		) => {
+			// Use the template bound to this Session's prepared deployment. The Agent
+			// can have changed transports since then; older Native Sessions lack this snapshot.
+			const [binding, other] = await tx.execute(sql`
+				select o.payload #>> '{modelProjection,standardTemplateBinding,driver}' as driver,
+					o.payload #>> '{modelProjection,standardTemplateBinding,transport}' as transport
+				from platform.session_sandbox_allocations s
+				join platform.outbox_items o on o.scope_type='conversation' and o.scope_id=s.conversation_id
+					and o.operation='conversation.sandbox.reconcile.v1'
+				where s.conversation_id=${reference.conversationId} and s.agent_id=${reference.agentId}
+					and s.session_generation=${reference.sessionGeneration} and o.status='succeeded'
+					and o.payload->'schemaVersion'='1'::jsonb and o.payload->>'conversationId'=s.conversation_id
+					and o.payload->'sessionGeneration'=to_jsonb(s.session_generation)
+					and o.payload #>> '{deployment,agentId}'=s.agent_id
+					and o.payload #> '{deployment,workloadRevision}'=s.resource_policy->'workloadRevision'
+					and o.payload #> '{deployment,configRevision}'=s.resource_policy->'configurationRevision'
+					and o.payload #>> '{deployment,imageDigest}'=s.resource_policy->>'imageDigest'
+					and o.payload #> '{modelProjection,schemaVersion}'='4'::jsonb
+					and o.payload #>> '{modelProjection,agentId}'=s.agent_id
+					and o.payload #> '{modelProjection,configurationRevision}'=s.resource_policy->'configurationRevision'
+					and o.payload #>> '{modelProjection,standardTemplateBinding,imageDigest}'=s.resource_policy->>'imageDigest'
+				limit 2
+			`);
+			if (
+				!other &&
+				binding?.driver === "claude" &&
+				binding.transport === "paseo-sdk-pod"
+			)
+				throw new ConnectionInstallationErrorV1("unsupported_session");
+		};
 		const read = async (userId: string, id: string) => {
 			if (
 				manualPolicy &&
@@ -475,7 +508,7 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 								userId,
 								executionId,
 							),
-						createManual: (
+						createManual: async (
 							record: Parameters<
 								NonNullable<ConnectionInstallationTransactionV1["createManual"]>
 							>[0],
@@ -483,14 +516,16 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 								NonNullable<ConnectionInstallationTransactionV1["createManual"]>
 							>[1],
 							key: string,
-						) =>
-							createConnectionManualInstallationV1(
+						) => {
+							await requireInstallationReceiver(record.reference);
+							return createConnectionManualInstallationV1(
 								tx,
 								manualPolicy,
 								record,
 								command,
 								key,
-							),
+							);
+						},
 						readManual: (userId: string, authorizationId: string) =>
 							readConnectionManualInstallationV1(tx, userId, authorizationId),
 						receiptManual: (
@@ -945,7 +980,8 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 								eq(authorizations.userId, value.principal.id),
 							),
 						);
-				} else
+				} else {
+					await requireInstallationReceiver(value.reference);
 					await tx.insert(authorizations).values({
 						id: value.authorizationId,
 						executionId: value.reference.executionId,
@@ -961,6 +997,7 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 						status: value.status,
 						expiresAt: new Date(value.expiresAt),
 					});
+				}
 			},
 			command: async (command, key) => {
 				await tx.insert(commands).values({
