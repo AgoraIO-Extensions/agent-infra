@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import {
 	ExternalRuntimeAccepted,
+	ExternalRuntimePendingResultV2,
 	ExternalRuntimeResult,
 	ExternalRuntimeResultHeaderV2,
 	type ExternalRuntimeResultQuery,
@@ -314,13 +315,18 @@ export async function executionResult(
 			status: "completed",
 			text: text.join("\n"),
 		});
-	if (index < 0 || laterTurn) return "unknown";
-	const status = current.state?.status;
-	if (status === "error" || status === "blocked")
-		return ExternalRuntimeResult.parse({ ...context, status: "failed" });
-	if (status === "running")
-		return ExternalRuntimeResult.parse({ ...context, status: "running" });
-	return "unknown";
+	if (index >= 0 && !laterTurn) {
+		const status = current.state?.status;
+		if (status === "error" || status === "blocked")
+			return ExternalRuntimeResult.parse({ ...context, status: "failed" });
+		if (status === "running")
+			return ExternalRuntimeResult.parse({ ...context, status: "running" });
+	}
+	return ExternalRuntimePendingResultV2.parse({
+		...context,
+		schemaVersion: 2,
+		status: "result_pending_unknown",
+	});
 }
 
 export function streamCompletedResult(

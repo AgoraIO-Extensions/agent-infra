@@ -165,15 +165,13 @@ export function createAgentsAnywhereAdapter(
 				request,
 			);
 			if (!result) return c.json({ error: "not_found" }, 404);
-			if (result === "unknown")
+			const acceptsV2 = c.req
+				.header("accept")
+				?.split(",")
+				.some((type) => type.trim() === externalRuntimeResultStreamType);
+			if (result.status === "result_pending_unknown" && !acceptsV2)
 				return c.json({ error: "outcome_unknown" }, 409);
-			if (
-				result.status === "completed" &&
-				c.req
-					.header("accept")
-					?.split(",")
-					.some((type) => type.trim() === externalRuntimeResultStreamType)
-			) {
+			if (result.status === "completed" && acceptsV2) {
 				return c.body(streamCompletedResult(result), 200, {
 					"content-type": externalRuntimeResultStreamType,
 					vary: "Accept",

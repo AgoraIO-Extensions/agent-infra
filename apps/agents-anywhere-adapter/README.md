@@ -45,7 +45,7 @@ Adapter 用 SQLite 保存操作指纹和原生会话引用。部署应让同一�
 原生创建回包丢失时保留待核实状态。Connector 明确回报工作目录并与获准项目匹配时，回执标记为已核实。
 
 当供应方时间线已有后续任务，Adapter 只返回原任务消息范围内可确认的答案。原任务的运行或终态缺少依据时，
-结果查询返回 HTTP 409 与 `outcome_unknown`，Worker 沿同一 Execution 重新核实。
+协商 V2 的 Worker 收到 `result_pending_unknown` 和已经核实的原 Session、工作区回执，保存受理事实后沿原 Execution 继续核实。旧客户端收到 HTTP 409 与 `outcome_unknown`。
 
 结果查询可同时声明接受 `application/vnd.agent-infra.runtime-result.v2+ndjson` 与 `application/json`。
 完成的答案在协商成功时使用 V2。第一行 JSON 对象包含原 Execution、Session 和工作区回执、UTF-8 正文字节数
