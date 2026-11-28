@@ -482,3 +482,42 @@ test("recording requires the verified exact certificate object, archive and UID;
 		}
 	}
 });
+
+test("a destroyed slot receipt verifies the exact saved archive, and a bad old archive can be replaced while the original slot still exists", (t) => {
+	const f = fixture(t, [], {});
+	const bytes = f.backup.data["certificate.json"];
+	f.backup.data["certificate.json"] =
+		Buffer.from("broken JSON").toString("base64");
+	assert.equal(f.run("destroy-receipt"), "no");
+	f.backup.data["certificate.json"] = bytes;
+	const version = f.run("destroying");
+	assert.equal(f.run("record-destroy", version), "yes");
+	for (const data of [
+		{},
+		{ sourceNamespaceUid: "first-slot", data: {} },
+		{
+			sourceNamespaceUid: "first-slot",
+			annotations: { "cert-manager.io/issuer-name": "changed" },
+		},
+	]) {
+		f.backup.data["certificate.json"] = Buffer.from(
+			JSON.stringify(data),
+		).toString("base64");
+		assert.equal(f.run("destroy-receipt"), "no");
+	}
+	f.backup.data["certificate.json"] = bytes;
+	assert.equal(f.run("destroy-receipt"), "yes");
+});
+test("Git-accepted compound Unicode branch is retained verbatim by the deployment writer", (t) => {
+	const f = fixture(t, [], {});
+	const branch = "feature/👩‍💻";
+	writeFileSync(
+		f.releaseFile,
+		JSON.stringify({ source: { repository, branch, sha: next.sourceSha } }),
+	);
+	writeFileSync(
+		f.eventFile,
+		JSON.stringify({ inputs: { branch, source_sha: next.sourceSha } }),
+	);
+	assert.equal(f.run("values").previewSlot.branch, branch);
+});

@@ -13,8 +13,7 @@ type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourc
 type Resource = { metadata: ObjectMetadata; data?: Record<string, string>; spec?: { replicas?: number }; status?: { readyReplicas?: number; observedGeneration?: number } };
 
 export function previewSource(branch: unknown, sourceSha: unknown): { branch: string; sourceSha: string } {
-	if (typeof branch !== "string" || branch.length === 0 || branch.startsWith("-") || branch === "HEAD" || Buffer.byteLength(branch) > 1024 ||
-		/[\p{C}\p{Zl}\p{Zp}]/u.test(branch) || typeof sourceSha !== "string" || !/^[a-f0-9]{40}$/u.test(sourceSha) ||
+	if (typeof branch !== "string" || !branch || typeof sourceSha !== "string" || !/^[a-f0-9]{40}$/u.test(sourceSha) ||
 		spawnSync("git", ["check-ref-format", "refs/heads/" + branch], { stdio: "ignore" }).status !== 0)
 		throw new Error("PREVIEW_SOURCE_INVALID");
 	return { branch, sourceSha };
