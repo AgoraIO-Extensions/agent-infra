@@ -55,7 +55,7 @@ if (rule.kind === "SelfSubjectReview") {
 		(a.resource === "namespaces" && a.name === "agent-infra-preview-p1" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-deploy-input" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-certificate-backup" && ["get","update"].includes(a.verb));
-	if (fail === "production-grant" && a.namespace === "agent-infra" && a.name === "agent-infra-directory") allowed = true;
+	if (a.namespace === "agent-infra" && a.name === "agent-infra-directory" && fail === "production-" + a.verb) allowed = true;
 	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-p1" && a.name === "agent-infra-worker") allowed = false;
 	if (fail === "transport" && a.resource === "clusterrolebindings") { console.error("DO_NOT_PRINT");process.exit(1); }
 	const status = {allowed, reason:"DO_NOT_PRINT"};
@@ -114,17 +114,22 @@ test("the preview identity checks workload rights against the same present names
 		["deployments", "agent-infra-directory"],
 		["statefulsets", "agent-infra-postgres"],
 	]) {
-		for (const namespace of ["agent-infra-preview-p1", "agent-infra"])
-			assert(
-				reviews.some(
-					(r) =>
-						r.group === "apps" &&
-						r.resource === resource &&
-						r.name === name &&
-						r.namespace === namespace &&
-						r.verb === "patch",
-				),
-			);
+		for (const [namespace, verbs] of [
+			["agent-infra-preview-p1", ["patch"]],
+			["agent-infra", ["patch", "update", "delete"]],
+			["kube-system", ["patch", "update", "delete"]],
+		])
+			for (const verb of verbs)
+				assert(
+					reviews.some(
+						(r) =>
+							r.group === "apps" &&
+							r.resource === resource &&
+							r.name === name &&
+							r.namespace === namespace &&
+							r.verb === verb,
+					),
+				);
 	}
 	assert(
 		reviews.some(
@@ -201,7 +206,21 @@ test("an identity mismatch stops before any authorization check", (t) => {
 test("a grant, a missing slot grant, an evaluation error or a failed review cannot sign acceptance", (t) => {
 	for (const [scenario, scope, resource, name, outcome] of [
 		[
-			"production-grant",
+			"production-patch",
+			"production",
+			"deployments",
+			"agent-infra-directory",
+			"allowed",
+		],
+		[
+			"production-update",
+			"production",
+			"deployments",
+			"agent-infra-directory",
+			"allowed",
+		],
+		[
+			"production-delete",
 			"production",
 			"deployments",
 			"agent-infra-directory",

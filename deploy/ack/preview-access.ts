@@ -15,7 +15,9 @@ for (const [resource, name] of [...previewDeployments.map(name => ["deployments"
 	for (const [scope, namespace, expectation] of [
 		["slot", slot, "allowed"], ["production", production, "denied"], ["system", "kube-system", "denied"],
 	] as const) {
-		checks.push([scope, { namespace, group: "apps", resource, name, verb: "patch" }, expectation]);
+		for (const verb of expectation === "denied" ? ["patch", "update", "delete"] : ["patch"]) {
+			checks.push([scope, { namespace, group: "apps", resource, name, verb }, expectation]);
+		}
 	}
 }
 checks.push(
