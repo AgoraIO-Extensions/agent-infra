@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { previewSource } from "./preview-status.ts";
+import { previewRun, previewSource } from "./preview-status.ts";
 
+const repository = "AgoraIO-Extensions/agent-infra";
+const workflow = ".github/workflows/deploy-preview.yml";
 type Execute = (tool: string, args: string[], input?: string) => string;
 
 function execute(tool: string, args: string[], input?: string): string {
@@ -11,26 +13,58 @@ function execute(tool: string, args: string[], input?: string): string {
 	return result.stdout;
 }
 
-// Called by the private p1 deploy entry using the guarded namespace and trusted main checkout.
+function hostedWriter(env: NodeJS.ProcessEnv) {
+	if (env.GITHUB_WORKFLOW_REF !== repository + "/" + workflow + "@refs/heads/main" ||
+		env.GITHUB_REPOSITORY !== repository || env.GITHUB_REF !== "refs/heads/main" ||
+		env.GITHUB_REF_PROTECTED !== "true" || env.GITHUB_EVENT_NAME !== "workflow_dispatch")
+		throw new Error("PREVIEW_WRITER_UNTRUSTED");
+	return previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
+}
+
+function completedAttempt(runId: string, attempt: string, run: Execute): boolean {
+	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
+	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
+		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
+		current.path === workflow && current.event === "workflow_dispatch" && current.head_branch === "main";
+}
+
+// Called only by the private p1 deploy entry with the guarded namespace and trusted main checkout.
 export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string) {
 	if (namespace !== "agent-infra-preview-p1" || !/^[a-z0-9][a-z0-9-]*$/u.test(release) || !env.AGENT_INFRA_KUBECONFIG)
 		throw new Error("PREVIEW_TARGET_INVALID");
+	const writer = hostedWriter(env);
 	if (phase === "values") {
 		const { source } = JSON.parse(readFileSync(env.AGENT_INFRA_RELEASE_FILE ?? "", "utf8"));
-		if (source?.repository !== "AgoraIO-Extensions/agent-infra") throw new Error("PREVIEW_SOURCE_INVALID");
-		return { previewSlot: previewSource(source.branch, source.sha) };
+		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
+		if (source?.repository !== repository || source.branch !== inputs?.branch || source.sha !== inputs?.source_sha)
+			throw new Error("PREVIEW_SOURCE_INVALID");
+		return { previewSlot: { ...previewSource(source.branch, source.sha), ...writer } };
 	}
+	if (phase !== "changing" && phase !== "reconcile") throw new Error("PREVIEW_PHASE_INVALID");
 	const client = (tool: string, args: string[], input?: string) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args], input);
 	const target = ["secret", "preview-slot-status", "-n", namespace];
-	const versionOutput = ["-o", "jsonpath={.metadata.resourceVersion}"];
-	const patch = (stringData: Record<string, string>, version?: string) => client("kubectl",
-		["patch", ...target, "--type=merge", "--patch-file", "/dev/stdin", ...versionOutput],
-		JSON.stringify({ ...(version && {metadata:{resourceVersion:version}}), data: null, stringData })).trim();
-	if (phase === "changing") return patch({state:"changing"});
-	if (phase !== "reconcile") throw new Error("PREVIEW_PHASE_INVALID");
 	try {
-		const version = expectedVersion ?? client("kubectl", ["get", ...target, ...versionOutput]).trim();
-		if (!version) throw new Error();
+		const marker = JSON.parse(client("kubectl", ["get", ...target, "-o", "json"]));
+		const version = marker.metadata?.resourceVersion;
+		if (!version || marker.metadata.name !== "preview-slot-status" || marker.metadata.namespace !== namespace) throw new Error();
+		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
+		const state = field("state");
+		if (expectedVersion !== undefined) {
+			if (phase !== "reconcile" || state !== "changing" || version !== expectedVersion ||
+				field("runId") !== writer.runId || field("attempt") !== writer.attempt) throw new Error();
+		} else if (state === "changing") {
+			// A crash can leave the marker changing while Helm still reports the previous successful revision.
+			// Only a terminal GitHub attempt establishes that its writer has stopped.
+			const previous = previewRun(field("runId"), field("attempt"));
+			if (!completedAttempt(previous.runId, previous.attempt, run)) throw new Error();
+		} else if (state !== "initializing" && state !== "deployed") {
+			throw new Error();
+		}
+		const patch = (stringData: Record<string, string>) => client("kubectl",
+			["patch", ...target, "--type=merge", "--patch-file", "/dev/stdin", "-o", "jsonpath={.metadata.resourceVersion}"],
+			JSON.stringify({ metadata: { resourceVersion: version }, data: null, stringData })).trim();
+		if (phase === "changing") return patch({ state: "changing", ...writer });
+
 		const history: {revision: number; status: string}[] = JSON.parse(client("helm", ["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
 		const deployed = history.filter(row => row.status === "deployed");
 		if (deployed.length !== 1 || history.some(row => row.status.startsWith("pending-") || row.status === "uninstalling")) throw new Error();
@@ -38,8 +72,9 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (!Number.isSafeInteger(revision) || revision < 1) throw new Error();
 		const values = JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(revision), "-o", "json"]));
 		if (values?.bootstrap?.databaseOnly === true) throw new Error();
-		const source = previewSource(values.previewSlot?.branch, values.previewSlot?.sourceSha);
-		patch({state:"deployed", ...source, revision:String(revision)}, version);
+		const origin = values.previewSlot;
+		const source = previewSource(origin?.branch, origin?.sourceSha);
+		patch({ state: "deployed", ...source, ...previewRun(origin.runId, origin.attempt), revision: String(revision) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");
 	}

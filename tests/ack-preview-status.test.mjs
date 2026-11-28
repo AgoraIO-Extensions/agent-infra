@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	mkdtempSync,
@@ -9,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { main } from "../deploy/ack/preview-status.ts";
 
 const ns = "agent-infra-preview-p1";
@@ -35,6 +38,8 @@ const secret = {
 		sourceSha: field(sha),
 		revision: field("6"),
 		other: field("PRIVATE-CANARY"),
+		runId: field("43"),
+		attempt: field("2"),
 	},
 };
 const names = [
@@ -44,7 +49,7 @@ const names = [
 	"agent-infra-directory",
 	"agent-infra-postgres",
 ];
-function run(t, state) {
+function run(t, state, cli = false) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-status-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const bin = join(dir, "kubectl");
@@ -74,12 +79,32 @@ if (data) console.log(JSON.stringify(data));
 `,
 	);
 	chmodSync(bin, 0o755);
-	const result = main("status", {
+	const env = {
 		...process.env,
-		PATH: dir + ":" + process.env.PATH,
+		PATH: `${dir}:${process.env.PATH}`,
 		RUNNER_TEMP: dir,
 		KUBERNETES_OIDC_AUDIENCE: "test-audience",
-	});
+		GITHUB_STEP_SUMMARY: join(dir, "summary"),
+	};
+	if (cli) {
+		const command = spawnSync(
+			process.execPath,
+			[
+				fileURLToPath(
+					new URL("../deploy/ack/preview-status.ts", import.meta.url),
+				),
+				"status",
+			],
+			{ env, encoding: "utf8" },
+		);
+		assert.equal(command.status, 0, command.stderr);
+		return {
+			stdout: command.stdout,
+			stderr: command.stderr,
+			summary: readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"),
+		};
+	}
+	const result = main("status", env);
 	return {
 		result,
 		calls: readFileSync(join(dir, "calls"), "utf8").trim().split("\n"),
@@ -95,7 +120,10 @@ test("status reports the deployed source, active revision and live ready replica
 	assert.deepEqual(result, {
 		slot: "p1",
 		state: "deployed",
-		branch: "codex/topic",
+		branchSha256: createHash("sha256").update("codex/topic").digest("hex"),
+		sourceRun:
+			"https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/43/attempts/2",
+		commit: `https://github.com/AgoraIO-Extensions/agent-infra/commit/${sha}`,
 		sourceSha: sha,
 		revision: 6,
 		createdAt,
@@ -151,4 +179,27 @@ test("authorization errors, foreign namespaces, malformed identities and races f
 			() => run(t, state),
 			(error) => error.message === "PREVIEW_STATUS_UNAVAILABLE",
 		);
+});
+
+test("the real CLI and Step Summary expose verified source links and a branch fingerprint without exposing free-form branch text", (t) => {
+	const branch =
+		"topic/10.23.91.13/private-host.corp.example/synthetic-PRIVATE-CANARY";
+	const output = run(
+		t,
+		{
+			namespace,
+			names,
+			secret: { ...secret, data: { ...secret.data, branch: field(branch) } },
+		},
+		true,
+	);
+	for (const channel of [output.stdout, output.summary]) {
+		assert.doesNotMatch(channel, /10\.23\.91\.13|private-host|PRIVATE-CANARY/);
+		assert.ok(
+			channel.includes(createHash("sha256").update(branch).digest("hex")),
+		);
+		assert.ok(channel.includes("/actions/runs/43/attempts/2"));
+		assert.ok(channel.includes(`/commit/${sha}`));
+	}
+	assert.equal(output.stderr, "");
 });

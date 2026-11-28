@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,6 +18,12 @@ export function previewSource(branch: unknown, sourceSha: unknown): { branch: st
 		spawnSync("git", ["check-ref-format", "refs/heads/" + branch], { stdio: "ignore" }).status !== 0)
 		throw new Error("PREVIEW_SOURCE_INVALID");
 	return { branch, sourceSha };
+}
+
+export function previewRun(runId: unknown, attempt: unknown): { runId: string; attempt: string } {
+	if (typeof runId !== "string" || typeof attempt !== "string" || !/^[1-9]\d{0,15}$/u.test(runId) || !/^[1-9]\d{0,8}$/u.test(attempt))
+		throw new Error("PREVIEW_RUN_INVALID");
+	return { runId, attempt };
 }
 
 export function main(phase: string, env: NodeJS.ProcessEnv) {
@@ -46,12 +53,13 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (!marker) return { slot: "p1", state: "incomplete" };
 		if (marker.metadata.name !== secretName || marker.metadata.namespace !== namespace || !marker.metadata.resourceVersion) throw new Error();
 		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
-		if (field("state") === "changing") return { slot: "p1", state: "incomplete" };
+		if (["changing", "initializing"].includes(field("state"))) return { slot: "p1", state: "incomplete" };
 		const revision = Number(field("revision"));
 		const createdAt = current.creationTimestamp;
 		if (field("state") !== "deployed" || !Number.isSafeInteger(revision) || revision < 1 ||
 			!createdAt || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/u.test(createdAt)) throw new Error();
-		const source = previewSource(field("branch"), field("sourceSha"));
+		const { branch, sourceSha } = previewSource(field("branch"), field("sourceSha"));
+		const { runId, attempt } = previewRun(field("runId"), field("attempt"));
 		const workloads: Record<string, { ready: number; desired: number }> = {};
 		for (const name of [...deployments, "agent-infra-postgres"]) {
 			const resource = name === "agent-infra-postgres" ? "statefulsets" : "deployments";
@@ -67,7 +75,12 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const finalMarker = readMarker()?.metadata;
 		const finalNamespace = readNamespace();
 		if (marker.metadata.resourceVersion !== finalMarker?.resourceVersion || current.uid !== finalNamespace?.uid || finalNamespace.deletionTimestamp) throw new Error();
-		return { slot: "p1", state: "deployed", ...source, revision, createdAt, workloads };
+		const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
+		return {
+			slot: "p1", state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
+			sourceSha, commit: repository + "/commit/" + sourceSha, sourceRun: repository + "/actions/runs/" + runId + "/attempts/" + attempt,
+			revision, createdAt, workloads,
+		};
 	} catch {
 		throw new Error("PREVIEW_STATUS_UNAVAILABLE");
 	} finally {
@@ -81,7 +94,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		console.log(JSON.stringify(receipt));
 		if (process.env.GITHUB_STEP_SUMMARY) {
 			const result = JSON.stringify(receipt, null, 2).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-			appendFileSync(process.env.GITHUB_STEP_SUMMARY, "<pre>" + result + "</pre>\n");
+			const links = receipt.sourceRun && receipt.commit ? "[来源部署运行](" + receipt.sourceRun + ") · [源提交](" + receipt.commit + ")\n\n" : "";
+			appendFileSync(process.env.GITHUB_STEP_SUMMARY, links + "<pre>" + result + "</pre>\n");
 		}
 	} catch {
 		console.error("PREVIEW_STATUS_UNAVAILABLE");

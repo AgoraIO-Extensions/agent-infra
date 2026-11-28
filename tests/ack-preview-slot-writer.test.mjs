@@ -6,31 +6,79 @@ import test from "node:test";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 
 const ns = "agent-infra-preview-p1";
-const old = { branch: "topic/existing", sourceSha: "1".repeat(40) };
-const next = { branch: "topic/new", sourceSha: "2".repeat(40) };
+const repository = "AgoraIO-Extensions/agent-infra";
+const workflow = ".github/workflows/deploy-preview.yml";
+const old = {
+	branch: "topic/existing",
+	sourceSha: "1".repeat(40),
+	runId: "21",
+	attempt: "1",
+};
+const next = {
+	branch: "topic/new",
+	sourceSha: "2".repeat(40),
+	runId: "43",
+	attempt: "2",
+};
 function fixture(t, history, values) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-slot-writer-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const releaseFile = join(dir, "release.json");
+	const eventFile = join(dir, "event.json");
 	writeFileSync(
 		releaseFile,
 		JSON.stringify({
-			source: {
-				repository: "AgoraIO-Extensions/agent-infra",
-				branch: next.branch,
-				sha: next.sourceSha,
-			},
+			source: { repository, branch: next.branch, sha: next.sourceSha },
+		}),
+	);
+	writeFileSync(
+		eventFile,
+		JSON.stringify({
+			inputs: { branch: next.branch, source_sha: next.sourceSha },
 		}),
 	);
 	const actions = [];
-	let stored;
 	const env = {
 		AGENT_INFRA_KUBECONFIG: "configured",
 		AGENT_INFRA_RELEASE_FILE: releaseFile,
+		GITHUB_EVENT_PATH: eventFile,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF: `${repository}/${workflow}@refs/heads/main`,
+		GITHUB_RUN_ID: next.runId,
+		GITHUB_RUN_ATTEMPT: next.attempt,
+	};
+	let version = 11;
+	let marker = { state: "initializing" };
+	const priorAttempt = {
+		id: Number(next.runId),
+		run_attempt: Number(next.attempt),
+		status: "in_progress",
+		repository: { full_name: repository },
+		head_repository: { full_name: repository },
+		path: workflow,
+		event: "workflow_dispatch",
+		head_branch: "main",
 	};
 	const execute = (tool, args, input) => {
+		actions.push([tool, ...args]);
+		if (tool === "gh") {
+			assert.deepEqual(args, [
+				"api",
+				"--hostname",
+				"github.com",
+				"repos/" +
+					repository +
+					"/actions/runs/" +
+					next.runId +
+					"/attempts/" +
+					next.attempt,
+			]);
+			return JSON.stringify(priorAttempt);
+		}
 		assert.deepEqual(args.slice(0, 2), ["--kubeconfig", "configured"]);
-		actions.push([tool, ...args.slice(2)]);
 		if (tool === "helm" && args.includes("history"))
 			return JSON.stringify(history);
 		if (tool === "helm" && args.includes("values")) {
@@ -38,38 +86,86 @@ function fixture(t, history, values) {
 			if (!values[revision]) throw new Error("private raw error or secret");
 			return JSON.stringify(values[revision]);
 		}
-		if (tool === "kubectl" && args.includes("get")) return "12";
-		if (tool === "kubectl" && args.includes("patch")) {
-			assert.ok(args.includes("preview-slot-status") && args.includes(ns));
-			assert.ok(args.includes("--patch-file") && args.includes("/dev/stdin"));
-			stored = JSON.parse(input);
-			return "12";
-		}
-		throw new Error("unexpected command");
+		assert.ok(
+			tool === "kubectl" &&
+				args.includes("preview-slot-status") &&
+				args.includes(ns),
+		);
+		if (args.includes("get"))
+			return JSON.stringify({
+				metadata: {
+					name: "preview-slot-status",
+					namespace: ns,
+					resourceVersion: String(version),
+				},
+				data: Object.fromEntries(
+					Object.entries(marker).map(([k, v]) => [
+						k,
+						Buffer.from(v).toString("base64"),
+					]),
+				),
+			});
+		assert.ok(
+			args.includes("patch") &&
+				args.includes("--patch-file") &&
+				args.includes("/dev/stdin"),
+		);
+		const patch = JSON.parse(input);
+		assert.equal(patch.metadata.resourceVersion, String(version));
+		assert.equal(patch.data, null);
+		marker = patch.stringData;
+		return String(++version);
 	};
 	return {
 		releaseFile,
+		eventFile,
 		actions,
-		get stored() {
-			return stored;
+		priorAttempt,
+		env,
+		get marker() {
+			return marker;
 		},
 		run: (phase, version) =>
 			updateSlot(phase, ns, "agent-infra", env, execute, version),
 	};
 }
-test("p1 Helm values come from the reviewed release and reject missing source or a fork", (t) => {
+test("p1 Helm provenance binds the trusted dispatch branch, source SHA, run ID and attempt", (t) => {
 	const f = fixture(t, [], {});
 	assert.deepEqual(f.run("values"), { previewSlot: next });
 	for (const source of [
 		{ repository: "other/fork", branch: next.branch, sha: next.sourceSha },
-		{ repository: "AgoraIO-Extensions/agent-infra", sha: next.sourceSha },
+		{ repository, sha: next.sourceSha },
+		{ repository, branch: old.branch, sha: next.sourceSha },
+		{ repository, branch: next.branch, sha: old.sourceSha },
 	]) {
 		writeFileSync(f.releaseFile, JSON.stringify({ source }));
 		assert.throws(() => f.run("values"), /PREVIEW_/);
 	}
 	assert.deepEqual(f.actions, []);
 });
-test("before mutation the deployed receipt is invalidated, reconciliation adopts the actual rollback revision", (t) => {
+test("recovery cannot publish revision 6 or steal the live lock while a writer upgrades to 7", (t) => {
+	const history = [{ revision: 6, status: "deployed" }];
+	const f = fixture(t, history, {
+		6: { previewSlot: old },
+		7: { previewSlot: next },
+	});
+	const version = f.run("changing");
+	assert.deepEqual(f.marker, {
+		state: "changing",
+		runId: next.runId,
+		attempt: next.attempt,
+	});
+	assert.throws(() => f.run("reconcile"), /PREVIEW_/);
+	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	f.env.GITHUB_RUN_ID = "44";
+	assert.throws(() => f.run("reconcile", version), /PREVIEW_/);
+	history[0].status = "superseded";
+	history.push({ revision: 7, status: "deployed" });
+	f.env.GITHUB_RUN_ID = next.runId;
+	f.run("reconcile", version);
+	assert.deepEqual(f.marker, { state: "deployed", ...next, revision: "7" });
+});
+test("after a confirmed completed writer, explicit recovery publishes the actual deployed rollback revision", (t) => {
 	const f = fixture(
 		t,
 		[
@@ -80,13 +176,13 @@ test("before mutation the deployed receipt is invalidated, reconciliation adopts
 		{ 9: { previewSlot: old } },
 	);
 	f.run("changing");
-	assert.deepEqual(f.stored, { data: null, stringData: { state: "changing" } });
-	f.run("reconcile", "11");
-	assert.deepEqual(f.stored, {
-		metadata: { resourceVersion: "11" },
-		data: null,
-		stringData: { state: "deployed", ...old, revision: "9" },
-	});
+	f.env.GITHUB_RUN_ID = "44";
+	f.priorAttempt.status = "completed";
+	f.priorAttempt.run_attempt++;
+	assert.throws(() => f.run("reconcile"), /PREVIEW_/);
+	f.priorAttempt.run_attempt--;
+	f.run("reconcile");
+	assert.deepEqual(f.marker, { state: "deployed", ...old, revision: "9" });
 });
 test("failed latest attempt can leave an older deployed revision, but pending, bootstrap and unreadable history cannot establish one", (t) => {
 	const ok = fixture(
@@ -98,7 +194,7 @@ test("failed latest attempt can leave an older deployed revision, but pending, b
 		{ 6: { previewSlot: old } },
 	);
 	ok.run("reconcile");
-	assert.equal(ok.stored.stringData.revision, "6");
+	assert.equal(ok.marker.revision, "6");
 	for (const [history, values] of [
 		[
 			[
@@ -123,21 +219,24 @@ test("failed latest attempt can leave an older deployed revision, but pending, b
 		[[{ revision: 3, status: "deployed" }], {}],
 	]) {
 		const f = fixture(t, history, values);
-		f.run("changing");
-		assert.throws(() => f.run("reconcile"), /PREVIEW_/);
-		assert.equal(f.stored.stringData.state, "changing");
+		const version = f.run("changing");
+		assert.throws(() => f.run("reconcile", version), /PREVIEW_/);
+		assert.equal(f.marker.state, "changing");
 	}
 });
-test("writer refuses any other namespace before calling a client", () => {
+test("wrong namespace, workflow or missing attempt fails before invoking a client", (t) => {
+	const f = fixture(t, [], {});
 	assert.throws(
 		() =>
-			updateSlot(
-				"changing",
-				"agent-infra",
-				"agent-infra",
-				{ AGENT_INFRA_KUBECONFIG: "configured" },
-				() => assert.fail(),
+			updateSlot("changing", "agent-infra", "agent-infra", f.env, () =>
+				assert.fail(),
 			),
 		/PREVIEW_/,
 	);
+	delete f.env.GITHUB_RUN_ATTEMPT;
+	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	f.env.GITHUB_RUN_ATTEMPT = "1";
+	f.env.GITHUB_WORKFLOW_REF = `${repository}/.github/workflows/deploy-production.yml@refs/heads/main`;
+	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	assert.deepEqual(f.actions, []);
 });
