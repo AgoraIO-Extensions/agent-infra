@@ -1875,7 +1875,9 @@ it.each(["user", "application"] as const)(
 			attempts: 0,
 			capabilities: { attachments: true, resultFiles: true },
 		};
-		await sql`insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at)values(${configuration.agentId},1,${sql.json(state as unknown as postgres.JSONValue)},now()) on conflict(agent_id)do update set state=excluded.state`;
+		await sql`insert into platform.workload_reconciliations(agent_id,revision,state,registered_pod_uid,next_attempt_at)
+			values(${configuration.agentId},1,${sql.json(state as unknown as postgres.JSONValue)},'eval-fixture-host-pod',now())
+			on conflict(agent_id) do update set state=excluded.state, registered_pod_uid=excluded.registered_pod_uid`;
 		const command = await dataset();
 		let experimentRequest: Parameters<typeof core.create>[0] =
 			request("runner");
