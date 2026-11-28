@@ -206,7 +206,7 @@ async function seedAgent() {
 	const runtimeVersion = { configuration, deployment };
 	// Worker 已验证并持久化的能力：附件与结果文件都开启。
 	await db.unsafe(
-		"insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values($1,1,$2::text::jsonb,now())",
+		"insert into platform.workload_reconciliations(agent_id,revision,state,registered_pod_uid,next_attempt_at) values($1,1,$2::text::jsonb,'runtime-exchange-pod-3307',now())",
 		[
 			agentId,
 			JSON.stringify({
