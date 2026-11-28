@@ -349,11 +349,16 @@ export function createWecomWebSocketV1(options: {
 	const frameIntervalMs = 1_000;
 	/** 会话频率额度偏紧时放慢进度更新，额度只够终态回复时不发进度帧（§14.2.3 的额度规划）。 */
 	const slowFrameIntervalMs = 5_000;
-	function streamUsable(ws: NonNullable<WecomReplyRouteV1["websocket"]>) {
+	function streamUsable(
+		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
+		expiresAt: number,
+	) {
 		return (
 			authenticated &&
 			!closed &&
 			ws.connectionId === connectionId &&
+			expiresAt > now().getTime() &&
+			options.isLocallyCurrent?.() !== false &&
 			!replied.has(ws.requestId) &&
 			!sending.has(ws.requestId) &&
 			!streams.get(ws.requestId)?.acknowledgementUnknown
@@ -364,7 +369,8 @@ export function createWecomWebSocketV1(options: {
 		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
 		frame: StreamFrame,
 	): boolean {
-		if (!streamUsable(ws)) return false;
+		const expiresAt = Date.parse(route.expiresAt);
+		if (!streamUsable(ws, expiresAt)) return false;
 		for (const [id, entry] of streams)
 			if (entry.expiresAt <= now().getTime() && !entry.running)
 				streams.delete(id);
@@ -379,7 +385,7 @@ export function createWecomWebSocketV1(options: {
 				intermediateFrames: 0,
 				lastSentText: null,
 				acknowledgementUnknown: false,
-				expiresAt: Date.parse(route.expiresAt),
+				expiresAt,
 				scope: route.scope,
 				ws,
 			};
@@ -449,7 +455,7 @@ export function createWecomWebSocketV1(options: {
 				const frame = stream.latest;
 				stream.latest = null;
 				if (!frame) return;
-				if (!streamUsable(stream.ws)) {
+				if (!streamUsable(stream.ws, stream.expiresAt)) {
 					frame.settle?.("failed");
 					drop();
 					return;
@@ -461,13 +467,14 @@ export function createWecomWebSocketV1(options: {
 					} catch {
 						ready = false;
 					}
-				// 复核期间最终回复可能已经开始：同步核对后立即发送，不会与它交错。
-				if (!ready || !streamUsable(stream.ws)) {
+				// 复核期间路由或租约可能到期，也可能已开始 final。
+				if (!streamUsable(stream.ws, stream.expiresAt)) {
 					frame.settle?.("failed");
-					if (!streamUsable(stream.ws)) {
-						drop();
-						return;
-					}
+					drop();
+					return;
+				}
+				if (!ready) {
+					frame.settle?.("failed");
 					continue;
 				}
 				// Reserve a UTF-8 zero-width character for a same-content final.
