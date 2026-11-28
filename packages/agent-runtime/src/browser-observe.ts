@@ -163,6 +163,7 @@ export type BrowserActionRecordV1 = Readonly<{
 		| "unknown";
 	page: BrowserPageReferenceV1;
 	sideEffect: boolean;
+	fileSelectedLocally?: true;
 	executionBinding?: BrowserActionExecutionBindingV1;
 	createdAt: string;
 	completedAt?: string;
@@ -1547,6 +1548,12 @@ export function createBrowserObserveControllerV1(input: {
 							? "BROWSER_ACTION_CANCELLED_UNCONFIRMED"
 							: undefined,
 						completedAt: new Date().toISOString(),
+						...(request.kind === "upload" &&
+						input.readOnlyWeb &&
+						!authorizedFormUrl &&
+						!cancelled
+							? { fileSelectedLocally: true as const }
+							: {}),
 						artifact: cancelled || resultFile ? undefined : artifact,
 						...(resultFile ? { resultFile } : {}),
 					},

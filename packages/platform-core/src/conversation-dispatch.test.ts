@@ -2555,7 +2555,7 @@ describe("Conversation Worker dispatch", () => {
 				conversationId: "conversation-1",
 				executionId: "execution-1",
 				sessionGeneration: 1,
-				resourceFence: 2,
+				resourceFence: 19,
 				workloadRevision: 1,
 				imageDigest: "sha256:" + "a".repeat(64),
 				capabilityVersion: 1,
@@ -2608,6 +2608,10 @@ describe("Conversation Worker dispatch", () => {
 				};
 			});
 			const h = setup({ runtimeHost });
+			h.store.current = {
+				...h.store.current,
+				sandboxResourceFence: binding.resourceFence,
+			};
 			await dispatch(h.useCase);
 			expect(h.events.persisted.map((c) => c.event)).toEqual([
 				{ type: handoff.type, ...handoff.payload },

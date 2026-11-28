@@ -69,6 +69,7 @@ interface ExecutionRow {
 	readonly runtime_configuration: unknown;
 	readonly runtime_configuration_revision: string | null;
 	readonly runtime_image_digest: string | null;
+	readonly resource_fence: string | number;
 }
 
 interface EventRow {
@@ -625,7 +626,7 @@ async function readExecution(
 		select e.execution_id, e.conversation_id, e.session_generation, e.delivery_fence,
 			e.last_event_sequence, e.agent_id, e.actor_id, e.channel_id,
 			e.model_option_id, e.reasoning_level, e.runtime_submit_protocol,
-			configuration.configuration as runtime_configuration,
+			a.resource_fence, configuration.configuration as runtime_configuration,
 			a.resource_policy->>'configurationRevision' as runtime_configuration_revision,
 			a.resource_policy->>'imageDigest' as runtime_image_digest
 		from platform.conversation_executions e
@@ -898,7 +899,7 @@ export class PostgresConversationEventTransactionV1
 					event.binding.sessionGeneration !==
 						safeInteger(execution.session_generation, 1) ||
 					event.binding.resourceFence !==
-						safeInteger(execution.delivery_fence, 0))
+						safeInteger(execution.resource_fence, 1))
 			)
 				unavailable();
 			const state: ConversationEventStateV1 = {

@@ -115,7 +115,10 @@ export function createBrowserSideEffectCommandExecutorV1(input: {
 				(command.sessionGeneration !== undefined &&
 					resolved.sessionGeneration !== command.sessionGeneration) ||
 				(command.deliveryFence !== undefined &&
-					resolved.binding.resourceFence !== command.deliveryFence) ||
+					resolved.deliveryFence !== command.deliveryFence) ||
+				(command.claim &&
+					resolved.binding.resourceFence !==
+						command.claim.sandboxResourceFence) ||
 				(command.hostSessionRef !== undefined &&
 					resolved.hostSessionRef !== command.hostSessionRef) ||
 				resolved.binding.confirmationId !== command.command.confirmationId ||
@@ -230,9 +233,8 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 				runtimeRequest.schemaVersion !== 3 ||
 				runtimeRequest.operation.kind !== "execution" ||
 				runtimeRequest.operation.id !== runtimeRequest.executionId ||
-				runtimeRequest.operation.deliveryFence !== binding.resourceFence ||
-				runtimeRequest.operation.executionDeliveryFence !==
-					binding.resourceFence ||
+				runtimeRequest.operation.deliveryFence !==
+					runtimeRequest.operation.executionDeliveryFence ||
 				binding.agentId !== runtimeRequest.agentId ||
 				binding.conversationId !== runtimeRequest.conversationId ||
 				binding.executionId !== runtimeRequest.executionId ||
@@ -261,9 +263,10 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 				conversationId: runtimeRequest.conversationId,
 				executionId: runtimeRequest.executionId,
 				sessionGeneration: runtimeRequest.sessionGeneration,
-				deliveryFence: binding.resourceFence,
+				deliveryFence: runtimeRequest.operation.deliveryFence,
 				occurredAt: request.occurredAt,
 				attempt: request.attempt,
+				resourceFence: binding.resourceFence,
 				toolId: `browser.side_effect:${runtimeRequest.command}`,
 				browser: {
 					actionId: binding.actionId,
@@ -327,7 +330,7 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 					conversationId: runtimeRequest.conversationId,
 					executionId: runtimeRequest.executionId,
 					sessionGeneration: runtimeRequest.sessionGeneration,
-					deliveryFence: binding.resourceFence,
+					deliveryFence: runtimeRequest.operation.deliveryFence,
 					adapterEventKey: `${request.adapterEventKeyPrefix}:side-effect:${status}`,
 					runtimeCursor: `${request.runtimeCursorPrefix}:side-effect:${status}`,
 					occurredAt: request.occurredAt,

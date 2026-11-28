@@ -23,6 +23,8 @@ const executionId = "execution-browser-handoff-store";
 const turnId = "turn-browser-handoff-store";
 const authorizationRevision = "authorization-browser-handoff-store";
 
+import { seedSessionSandboxFixture } from "./session-sandbox.fixture.ts";
+
 let databaseUrl = "";
 let client: ReturnType<typeof postgres>;
 let testDatabase: PostgresTestDatabase | undefined;
@@ -191,7 +193,10 @@ async function seed(status: "active" | "ready" = "active") {
 		 ${turnId}, 'processing', 1, 7, ${authorizationRevision}, now(), now())`;
 }
 
-async function seedConfirmation(expiresAt = new Date(Date.now() + 60_000)) {
+async function seedConfirmation(
+	expiresAt = new Date(Date.now() + 60_000),
+	resourceFence = 1,
+) {
 	const confirmationId = "confirmation-browser-handoff-store";
 	const payload = {
 		type: "browser.side_effect",
@@ -208,7 +213,7 @@ async function seedConfirmation(expiresAt = new Date(Date.now() + 60_000)) {
 			conversationId,
 			executionId,
 			sessionGeneration: 1,
-			resourceFence: 7,
+			resourceFence,
 			workloadRevision: 1,
 			imageDigest: "sha256:" + "a".repeat(64),
 			capabilityVersion: 1,
@@ -228,6 +233,7 @@ async function seedConfirmation(expiresAt = new Date(Date.now() + 60_000)) {
 describe("Postgres Browser handoff admission", () => {
 	it("requires an unexpired original confirmation and accepts a single decision across idempotency keys", async () => {
 		await seed();
+		await seedSessionSandboxFixture(client, conversationId);
 		const submit = (key: string, commandValue: BrowserHandoffCommandV1) => {
 			const { input } = request(key, commandValue);
 			return transaction.admit(
@@ -243,6 +249,11 @@ describe("Postgres Browser handoff admission", () => {
 		});
 		await seedConfirmation(new Date(Date.now() - 1));
 		await expect(submit("expired", confirm)).resolves.toMatchObject({
+			outcome: "stale",
+		});
+		await client`delete from platform.conversation_events where conversation_id = ${conversationId}`;
+		await seedConfirmation(new Date(Date.now() + 60_000), 7);
+		await expect(submit("stale-resource", confirm)).resolves.toMatchObject({
 			outcome: "stale",
 		});
 		await client`delete from platform.conversation_events where conversation_id = ${conversationId}`;

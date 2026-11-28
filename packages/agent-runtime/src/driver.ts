@@ -192,6 +192,8 @@ export interface RuntimeBrowserToolExecutionResultV1 {
 
 export interface RuntimeBrowserSideEffectConfirmationRequestV1 {
 	readonly command: "confirm" | "reject" | "cancel";
+	readonly observeFileSelection?: () => Promise<void>;
+	readonly revalidate?: () => void;
 	readonly observeReceipt?: (
 		receipt: import("./browser-form-submission.js").BrowserFormReceipt,
 	) => Promise<void>;

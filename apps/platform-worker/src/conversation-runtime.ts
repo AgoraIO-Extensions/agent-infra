@@ -2188,6 +2188,8 @@ export function createConversationRuntimeV2(
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (request.binding.resourceFence !== state.sandboxResource?.resourceFence)
+			denied("RUNTIME_FENCE_STALE");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		const browserAuthority = {
 			...authority,

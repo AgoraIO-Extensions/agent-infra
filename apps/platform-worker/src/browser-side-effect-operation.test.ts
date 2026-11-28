@@ -47,7 +47,7 @@ function request(
 			sessionGeneration: 1,
 			capabilityVersion: 2,
 			pageRevision: 3,
-			resourceFence: 3,
+			resourceFence: 17,
 			workloadRevision: 4,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 		},

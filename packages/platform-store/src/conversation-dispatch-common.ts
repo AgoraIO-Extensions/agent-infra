@@ -60,6 +60,7 @@ export interface OutboxRow {
 export interface ConversationRow {
 	sandbox?: SessionSandboxBindingV1;
 	sandbox_ready: boolean;
+	sandboxResourceFence?: number;
 	id: string;
 	agent_id: string;
 	actor_id: string;

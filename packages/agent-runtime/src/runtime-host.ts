@@ -1081,6 +1081,7 @@ export class RuntimeHost {
 					claims.expiresAt
 				)
 					runtimeAuthorizationDenied();
+				this.options.store.checkRequestV3(claims);
 				this.controlBrowser(request);
 				const actual = readRuntime();
 				// Page revision may advance within the pinned Page while the owner is in control.
@@ -1150,7 +1151,16 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserSideEffectV3:${nativeSessionStateCategory(session.session)}`,
 			);
-		signal.throwIfAborted();
+		const revalidate = () => {
+			signal.throwIfAborted();
+			if (
+				this.closed ||
+				(this.options.grantValidationV2?.now ?? Date.now)() >= claims.expiresAt
+			)
+				runtimeAuthorizationDenied();
+			this.options.store.checkRequestV3(claims);
+		};
+		revalidate();
 		if (request.verifyOnly) {
 			if (!this.options.driver.queryBrowserSideEffect)
 				runtimeAuthorizationDenied();
@@ -1172,7 +1182,7 @@ export class RuntimeHost {
 				return await this.options.driver.queryBrowserSideEffect(
 					nativeSessionRef,
 					request.executionId,
-					request,
+					{ ...request, revalidate },
 					{ browser },
 					signal,
 				);
@@ -1184,7 +1194,7 @@ export class RuntimeHost {
 		return this.options.driver.executeBrowserSideEffect(
 			nativeSessionRef,
 			request.executionId,
-			request,
+			{ ...request, revalidate },
 			{ browser },
 			signal,
 		);

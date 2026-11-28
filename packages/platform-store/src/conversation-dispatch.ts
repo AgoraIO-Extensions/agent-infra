@@ -512,7 +512,8 @@ export class PostgresConversationDispatchStoreV1
 					event.binding.conversationId !== input.claim.conversationId ||
 					event.binding.executionId !== input.claim.executionId ||
 					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					event.binding.resourceFence !==
+						state.conversation.sandboxResourceFence
 				)
 					return null;
 				return {
@@ -570,7 +571,8 @@ export class PostgresConversationDispatchStoreV1
 					event.binding.conversationId !== input.claim.conversationId ||
 					event.binding.executionId !== input.claim.executionId ||
 					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					event.binding.resourceFence !==
+						state.conversation.sandboxResourceFence
 				)
 					return null;
 				const [command] = await transaction<

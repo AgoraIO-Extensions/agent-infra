@@ -1550,7 +1550,7 @@ it("persists a browser confirmation only for its original actor, Session and Exe
 			conversationId,
 			executionId,
 			sessionGeneration: 3,
-			resourceFence: 5,
+			resourceFence: 1,
 			workloadRevision: 1,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 			capabilityVersion: 1,

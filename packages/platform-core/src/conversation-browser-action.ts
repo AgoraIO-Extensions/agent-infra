@@ -25,6 +25,7 @@ export interface ConversationBrowserActionInputV1 {
 	readonly executionId: string;
 	readonly sessionGeneration: number;
 	readonly deliveryFence: number;
+	readonly resourceFence: number;
 	readonly runtimeCursor: string;
 	readonly occurredAt: string;
 	readonly adapterEventKey: string;
@@ -99,7 +100,7 @@ export async function persistConversationBrowserActionV1(
 ): Promise<ConversationEventDecisionV1> {
 	if (
 		input.browser.sessionGeneration !== input.sessionGeneration ||
-		input.browser.resourceFence !== input.deliveryFence
+		input.browser.resourceFence !== input.resourceFence
 	)
 		throw new Error("BROWSER_ACTION_BINDING_MISMATCH");
 	const fact = conversationBrowserActionFactV1(input);

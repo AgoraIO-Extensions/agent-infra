@@ -342,10 +342,19 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 		if ("confirmationId" in command) {
 			// The Conversation row serializes decisions across distinct idempotency keys.
 			const [pending] = await transaction<
-				{ event_payload: unknown; checked_at: Date }[]
+				{
+					event_payload: unknown;
+					checked_at: Date;
+					resource_fence: number | string;
+				}[]
 			>`
-				select event_payload, clock_timestamp() as checked_at from platform.conversation_events
-				where conversation_id = ${conversation.id} and execution_id = ${execution.execution_id}
+				select v.event_payload, clock_timestamp() as checked_at, a.resource_fence
+				from platform.conversation_events v
+				join platform.conversation_executions e on e.execution_id=v.execution_id and e.conversation_id=v.conversation_id
+				join platform.session_sandbox_allocations a on a.sandbox_id=e.sandbox_id and a.conversation_id=e.conversation_id
+					and a.session_generation=e.session_generation and a.agent_id=e.agent_id and a.actor_id=e.actor_id
+					and a.principal_type=e.principal_type and a.channel_id=e.channel_id
+				where v.conversation_id = ${conversation.id} and v.execution_id = ${execution.execution_id}
 					and event_type = 'browser.side_effect' and event_payload->>'confirmationId' = ${command.confirmationId}
 					and not exists (select 1 from platform.outbox_items
 						where scope_type = 'conversation' and scope_id = ${conversation.id}
@@ -367,7 +376,7 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 				event.binding.executionId !== execution.execution_id ||
 				event.binding.sessionGeneration !==
 					Number(execution.session_generation) ||
-				event.binding.resourceFence !== Number(execution.delivery_fence) ||
+				event.binding.resourceFence !== Number(pending.resource_fence) ||
 				Date.parse(event.expiresAt) <= pending.checked_at.getTime()
 			)
 				return { outcome: "stale" };

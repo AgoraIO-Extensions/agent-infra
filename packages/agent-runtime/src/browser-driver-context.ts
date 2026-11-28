@@ -430,6 +430,7 @@ export function createBrowserSessionDriverContextV1(input: {
 			const record = await input.session.confirmSideEffect({
 				command: request.command,
 				observeReceipt: request.observeReceipt,
+				revalidate: request.revalidate,
 				confirmationId: request.binding.confirmationId,
 				actionId: request.binding.actionId,
 				operationRef: request.binding.operationRef,
@@ -455,6 +456,7 @@ export function createBrowserSessionDriverContextV1(input: {
 				signal,
 			});
 			signal.throwIfAborted();
+			if (record.fileSelectedLocally) await request.observeFileSelection?.();
 			return {
 				actionId: record.actionId,
 				operationRef: request.binding.operationRef,

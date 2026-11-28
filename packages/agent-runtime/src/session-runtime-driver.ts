@@ -390,6 +390,7 @@ interface Turn {
 		binding: RuntimeBrowserSideEffectConfirmationRequestV1["binding"];
 		command: "confirm" | "reject" | "cancel";
 		receipt?: BrowserFormReceipt;
+		fileSelectedLocally?: true;
 	}[];
 	operationRef?: string;
 	attemptRef?: string;
@@ -3844,6 +3845,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						: "BROWSER_SIDE_EFFECT_REJECTED",
 			};
 		signal.throwIfAborted();
+		if (
+			original.payload.operation === "upload" &&
+			decision.fileSelectedLocally &&
+			!decision.receipt
+		)
+			return { ...result, phase: "completed" };
+		request.revalidate?.();
 		const receipt = decision.receipt;
 		if (
 			!receipt ||
@@ -3956,31 +3964,41 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				context,
 				signal,
 			);
+		const recordEvidence = (
+			evidence: { receipt: BrowserFormReceipt } | { fileSelectedLocally: true },
+		) =>
+			file.update((current) => {
+				const active = current.turns.find(
+					(item) => item.executionId === executionId,
+				);
+				const decision = active?.browserDecisions?.find(
+					(item) =>
+						item.subjectId === subjectId &&
+						isDeepStrictEqual(item.binding, request.binding),
+				);
+				if (!decision || decision.command !== "confirm") unavailable();
+				if ("receipt" in evidence) {
+					if (
+						decision.fileSelectedLocally ||
+						(decision.receipt &&
+							!isDeepStrictEqual(decision.receipt, evidence.receipt))
+					)
+						unavailable();
+					decision.receipt = evidence.receipt;
+				} else {
+					if (original.payload.operation !== "upload" || decision.receipt)
+						unavailable();
+					decision.fileSelectedLocally = true;
+				}
+			});
 		let result: RuntimeBrowserSideEffectConfirmationResultV1;
 		try {
 			result = await browser.executeSideEffect(
 				{
 					...request,
-					observeReceipt: async (receipt) => {
-						await file.update((current) => {
-							const active = current.turns.find(
-								(item) => item.executionId === executionId,
-							);
-							const decision = active?.browserDecisions?.find(
-								(item) =>
-									item.subjectId === subjectId &&
-									isDeepStrictEqual(item.binding, request.binding),
-							);
-							if (
-								!decision ||
-								decision.command !== "confirm" ||
-								(decision.receipt &&
-									!isDeepStrictEqual(decision.receipt, receipt))
-							)
-								unavailable();
-							decision.receipt = receipt;
-						});
-					},
+					observeReceipt: (receipt) => recordEvidence({ receipt }),
+					observeFileSelection: () =>
+						recordEvidence({ fileSelectedLocally: true }),
 				},
 				signal,
 			);
