@@ -34,11 +34,6 @@ it.runIf(process.platform === "linux").each([
 			await mkdir(source);
 			await writeFile(join(source, document), "saved before claim");
 			await writeFile(join(source, "other-file"), "unrelated");
-			if (template === "codex") {
-				const skill = join(source, ".agents", "skills", "report");
-				await mkdir(skill, { recursive: true });
-				await writeFile(join(skill, "SKILL.md"), "separate Skill source");
-			}
 			const digest = await publishMaintenanceView(
 				source,
 				views,
@@ -160,7 +155,7 @@ it.runIf(process.platform === "linux")(
 
 it
 	.runIf(process.platform === "linux")
-	.each(["claude", "opencode", "opencode-paseo"] as const)(
+	.each(["claude", "codex", "opencode", "opencode-paseo"] as const)(
 	"publishes regular %s Skill files from the originally claimed view",
 	async (template) => {
 		const base = await mkdtemp(join(tmpdir(), "opencode-skill-view-"));
@@ -182,6 +177,8 @@ it
 				join(source, ".agents/skills/linked/SKILL.md"),
 			);
 			await symlink("weekly-report", join(source, ".agents/skills/alias"));
+			const projectDocument = template === "claude" ? "CLAUDE.md" : "AGENTS.md";
+			await writeFile(join(source, projectDocument), "Project instructions");
 			await writeFile(sourceEntry, "saved before claim");
 			const reference = "周报栏目";
 			await writeFile(join(source, path, reference), "Release blockers");
@@ -197,7 +194,13 @@ it
 				publishMaintenanceView(source, views, sandbox, template);
 			const [digest, concurrent] = await Promise.all([publish(), publish()]);
 			expect(concurrent).toBe(digest);
-			expect(await readdir(mount)).toEqual([".agents"]);
+			expect((await readdir(mount)).sort()).toEqual([
+				".agents",
+				projectDocument,
+			]);
+			expect(await readFile(join(mount, projectDocument), "utf8")).toBe(
+				"Project instructions",
+			);
 			expect(await readdir(join(mount, ".agents/skills"))).toEqual([
 				"weekly-report",
 			]);
