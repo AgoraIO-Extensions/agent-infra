@@ -2,7 +2,7 @@
 {{- if not .Values.bootstrap.databaseOnly }}
 apiVersion: v1
 kind: Service
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-api
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-api
@@ -18,7 +18,7 @@ spec:
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-api
   {{- if .Values.automaticTemplatePublication.enabled }}
   annotations:
@@ -139,7 +139,7 @@ spec:
             {{- end }}
             {{- include "agentInfra.standardTemplateRegistryEnv" . | nindent 12 }}
             {{- if eq .Values.sigCorePilot "new" }}
-            - {name: PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE, value: {{ .Release.Namespace | quote }}}
+            - {name: PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE, value: {{ (include "ack.workloadNamespace" .) | quote }}}
             {{- end }}
             - {name: PLATFORM_API_DEPLOYMENT_MODULE, value: {{ ternary "file:///app/deployment/bootstrap-deployment.mjs" "file:///app/dist/deployment.mjs" (and .Values.automaticTemplatePublication.enabled (not (empty .Values.automaticTemplatePublication.bootstrapPrepareIds))) | quote }} }
             - {name: PLATFORM_API_CONFIGURATION_MODULE, value: file:///app/deployment/configuration.mjs}

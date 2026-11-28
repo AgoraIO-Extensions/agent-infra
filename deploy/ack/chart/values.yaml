@@ -6,6 +6,8 @@
 # outside Git; deploy.sh rejects a rendered manifest that still contains the
 # placeholders. Never commit real LB addresses, Corp IDs, Secret values or
 # environment-specific digests to this repository.
+# Override only when Helm stores its history outside the workload namespace.
+workloadNamespace: ""
 operations:
   enabled: false
   clusterReads: false

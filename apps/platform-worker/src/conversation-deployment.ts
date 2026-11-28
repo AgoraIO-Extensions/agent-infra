@@ -1628,7 +1628,10 @@ function createSessionSandboxAllocationResolverV1(
 								sandboxId: binding.sandboxId,
 							},
 							resourceFence,
-							nativeProjectTemplate(allocation.runtime),
+							allocation.runtime?.driver === "acp" &&
+								allocation.runtime.transport === "paseo-sdk-pod"
+								? "opencode-paseo"
+								: nativeProjectTemplate(allocation.runtime),
 						);
 			if (!ready) throw new WorkloadKubernetesError("unavailable");
 		}

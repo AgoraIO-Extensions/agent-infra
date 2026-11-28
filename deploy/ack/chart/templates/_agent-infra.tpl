@@ -338,7 +338,7 @@ Messages name the value path only.
 
 {{/* #4199 C2 Worker readback origin; the Service below carries the same name and port. */}}
 {{- define "agentInfra.connectionInstallWorkerOrigin" -}}
-{{- printf "https://agent-infra-worker-connection-install.%s.svc:%d/" .Release.Namespace (int .Values.connectionManualInstallation.readbackPort) -}}
+{{- printf "https://agent-infra-worker-connection-install.%s.svc:%d/" (include "ack.workloadNamespace" .) (int .Values.connectionManualInstallation.readbackPort) -}}
 {{- end }}
 
 {{/*

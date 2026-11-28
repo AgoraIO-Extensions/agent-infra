@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createPrivateKey, X509Certificate } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 
 type Fields = Record<string, string>;
@@ -80,8 +80,8 @@ function materialOf(secret: Secret, target: Target): Material {
 
 function main() {
 	const [action, slot, namespace, file, sourceNamespaceUid] = process.argv.slice(2);
-	if (!["save", "resume", "restore"].includes(action) || slot !== "p1" || namespace !== "agent-infra-preview-" + slot || !file ||
-		(action !== "restore" && !sourceNamespaceUid))
+	if (!["check", "save", "save-fresh", "resume", "restore"].includes(action) || slot !== "p1" || namespace !== "agent-infra-preview-" + slot || !file ||
+		(!["check", "restore"].includes(action) && !sourceNamespaceUid))
 		throw Error("invalid preview target");
 	const values = JSON.parse(readFileSync(file, "utf8"));
 	const ingress = values.ingress;
@@ -97,10 +97,14 @@ function main() {
 	const backup = getSecret(controlNamespace, backupName, true);
 	if (!backup || backup.type !== "Opaque" || backup.metadata.annotations?.[marker] !== slot)
 		throw new CertificateError("MISSING_BACKUP_SLOT");
-	const secret = getSecret(namespace, target.name, true);
-
+	const receipt = (object: Secret, state: "saved" | "never-issued") => {
+		const path = process.env.AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT;
+		if (path) writeFileSync(path, JSON.stringify({ uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion, sourceNamespaceUid, state }), { mode: 0o600 });
+	};
 	if (Object.keys(backup.data ?? {}).some(key => key !== backupKey)) throw Error("foreign backup data");
-	if (action === "save" || (action === "resume" && secret)) {
+	if (action === "check") return;
+	const secret = getSecret(namespace, target.name, true);
+	if (action === "save" || (["resume", "save-fresh"].includes(action) && secret)) {
 		if (!secret) throw new CertificateError("MISSING_SOURCE");
 		const material = materialOf(secret, target);
 		const encoded = Buffer.from(JSON.stringify({ ...material, sourceNamespaceUid })).toString("base64");
@@ -112,6 +116,7 @@ function main() {
 		if (stored?.metadata.uid !== backup.metadata.uid || stored?.data?.[backupKey] !== encoded ||
 			current?.metadata.uid !== secret.metadata.uid || current?.metadata.resourceVersion !== secret.metadata.resourceVersion)
 			throw new CertificateError("SAVE_READBACK_FAILED");
+		receipt(stored, "saved");
 		return;
 	}
 	if (secret) {
@@ -120,14 +125,21 @@ function main() {
 		return;
 	}
 	if (!backup.data?.[backupKey]) {
-		if (action === "restore" && !Object.keys(backup.data ?? {}).length) return; // First install.
+		if (!Object.keys(backup.data ?? {}).length) {
+			if (action === "restore") return;
+			if (action === "save-fresh") return receipt(backup, "never-issued");
+		}
 		throw new CertificateError("MISSING_VERIFIED_BACKUP");
 	}
 	const archived = JSON.parse(Buffer.from(backup.data[backupKey], "base64").toString("utf8"));
 	const material = validateMaterial(archived, target);
-	if (action === "resume") {
+	if (action === "save-fresh" && archived.sourceNamespaceUid !== sourceNamespaceUid) {
+		if (typeof archived.sourceNamespaceUid !== "string" || !archived.sourceNamespaceUid) throw Error("missing source namespace UID");
+		return receipt(backup, "never-issued"); // Keep the verified previous slot's material.
+	}
+	if (action === "resume" || action === "save-fresh") {
 		if (archived.sourceNamespaceUid !== sourceNamespaceUid) throw new CertificateError("SOURCE_NAMESPACE_CHANGED");
-		return;
+		return receipt(backup, "saved");
 	}
 	kubectl(["create", "-f", "-", "-o", "name"], {
 		apiVersion: "v1", kind: "Secret", type: tlsType, data: material.data,
