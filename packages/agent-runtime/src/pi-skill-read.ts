@@ -3,6 +3,7 @@ import {
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 
+import { piWorkspaceImageReadOperations } from "./pi-image-read.js";
 import { piWorkspaceReadOperations } from "./pi-policy.js";
 import { piPublishedSkillsPrefix, piReadCallDigest } from "./pi-tools.js";
 
@@ -14,32 +15,34 @@ export default function piSkillRead(pi: ExtensionAPI) {
 	const workspaceRead = process.env.AGENT_INFRA_PI_WORKSPACE_READ === "true";
 	if (!workspace || (!workspaceRead && !endpoint))
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	if (
+		endpoint &&
+		(!token || !/^http:\/\/127\.0\.0\.1:\d+\/pi\/skill-read$/.test(endpoint))
+	)
+		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	const local = workspaceRead
 		? piWorkspaceReadOperations(workspace)
 		: undefined;
-	if (!endpoint && local) {
-		pi.registerTool(createReadToolDefinition(workspace, { operations: local }));
-		return;
-	}
-	if (
-		!token ||
-		!endpoint ||
-		!/^http:\/\/127\.0\.0\.1:\d+\/pi\/skill-read$/.test(endpoint)
-	)
-		throw new Error("RUNTIME_CONFIGURATION_INVALID");
-	const tool = createReadToolDefinition(workspace);
 	pi.registerTool({
-		...tool,
+		...createReadToolDefinition(workspace),
 		execute(id, input, signal, update, context) {
+			const files = local && piWorkspaceImageReadOperations(local);
+			const localFile = (path: string) =>
+				!endpoint || !path.startsWith(piPublishedSkillsPrefix)
+					? files
+					: undefined;
 			const read = createReadToolDefinition(workspace, {
 				operations: {
 					access: async (path) => {
-						if (local && !path.startsWith(piPublishedSkillsPrefix))
-							await local.access(path);
+						await localFile(path)?.access(path);
 					},
+					detectImageMimeType: (path) =>
+						localFile(path)?.detectImageMimeType(path) ?? Promise.resolve(null),
 					async readFile(path) {
-						if (local && !path.startsWith(piPublishedSkillsPrefix))
-							return local.readFile(path);
+						const file = localFile(path);
+						if (file) return file.readFile(path);
+						if (!endpoint || !token)
+							throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
 						const response = await fetch(endpoint, {
 							method: "POST",
 							headers: {

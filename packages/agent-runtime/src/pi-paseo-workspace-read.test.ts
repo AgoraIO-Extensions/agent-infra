@@ -1,8 +1,55 @@
 import { createHash } from "node:crypto";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { expect, it, vi } from "vitest";
-import { piPaseoWorkspaceReadFacts } from "./pi-paseo-workspace-read.js";
+import {
+	piPaseoTurnText,
+	piPaseoWorkspaceReadFacts,
+} from "./pi-paseo-workspace-read.js";
 import { piPublishedSkillsPrefix } from "./pi-tools.js";
+
+it("drops only the companion's private image preview for a completed native Read", () => {
+	const temp = "/state/session/tmp";
+	const preview = `\n\n![Image](file://${temp}/paseo-attachments-hp9Xqt/${"a".repeat(64)}.png)\n\n`;
+	const otherSession = preview.replace("/session/", "/previous/");
+	const otherMime = preview.replace(".png)", ".jpg)");
+	const text = (value: string) => ({
+		type: "assistant_message" as const,
+		text: value,
+	});
+	const image = {
+		type: "tool_call" as const,
+		name: "read",
+		callId: "1",
+		status: "completed" as const,
+		error: null,
+		detail: {
+			type: "read" as const,
+			filePath: "chart",
+			content: "Read image file [image/png]\n[image]",
+		},
+	};
+	expect(
+		piPaseoTurnText(
+			[
+				text(preview),
+				image,
+				text(otherMime + otherSession),
+				text(`before${preview}after${preview}`),
+			],
+			temp,
+		),
+	).toBe(`${preview}${otherMime}${otherSession}beforeafter${preview}`);
+	expect(piPaseoTurnText([image, text(preview)])).toBe(preview);
+	expect(
+		piPaseoTurnText(
+			[
+				{ ...image, detail: { ...image.detail, content: "report text" } },
+				text(preview),
+			],
+			temp,
+		),
+	).toBe(preview);
+});
 
 it("journals only the bound native workspace Read and settles a lost result on its original attempt", async () => {
 	const recordOperationFact = vi.fn<
