@@ -98,6 +98,7 @@ export function createBrowserSessionControllerV1(input: {
 			observe = createBrowserObserveControllerV1({
 				context,
 				capability: input.capability,
+				redact: operator.redact,
 				controlledFixture: input.controlledFixture,
 				readOnlyWeb: input.readOnlyWeb,
 				authorizeOperatorRequest(page, url) {
@@ -204,15 +205,7 @@ export function createBrowserSessionControllerV1(input: {
 			revalidate?.();
 			const observation = await controller.observe(reference);
 			revalidate?.();
-			return {
-				...observation,
-				title: operator.redact(observation.title),
-				text: operator.redact(observation.text),
-				elements: observation.elements.map((element) => ({
-					...element,
-					name: operator.redact(element.name),
-				})),
-			};
+			return observation;
 		},
 		async recoverPage(recovery) {
 			await start();

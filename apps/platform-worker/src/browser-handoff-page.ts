@@ -96,14 +96,20 @@ export function createBrowserHandoffPageReader(options: {
 			return undefined;
 
 		const { binding, type: _type, ...record } = current.event;
-		if (record.operatorId !== undefined && record.operatorId !== input.actorId)
+		if (
+			record.handoffId !== input.handoffId ||
+			(record.operatorId !== undefined && record.operatorId !== input.actorId)
+		)
 			return undefined;
-		if (record.status !== "active" || !current.controlRecordId) {
+		const canQueryHost = (event: typeof record) =>
+			event.handoffId === input.handoffId &&
+			((event.status === "requested" && event.operatorId === undefined) ||
+				(event.status === "active" && event.operatorId === input.actorId));
+		if (!canQueryHost(record) || !current.controlRecordId) {
 			if (input.command.kind !== "view" || record.status === "active")
 				return undefined;
 			return BrowserHandoffPageResponseV1Schema.parse({ record });
 		}
-		if (record.operatorId !== input.actorId) return undefined;
 		const live = await options.resolveRuntimeHost({
 			agentId: input.agentId,
 			conversationId: input.conversationId,
@@ -120,26 +126,29 @@ export function createBrowserHandoffPageReader(options: {
 			signal,
 		});
 		if (live.workerId !== options.signing.workerId) return undefined;
-		const [latest, remaining] = await Promise.all([
-			readBinding(),
-			readAuthority(),
-		]);
-		if (
-			!latest ||
-			!remaining ||
-			latest.controlRecordId !== current.controlRecordId ||
-			latest.authorizationRecordId !== remaining.authorizationRecordId ||
-			latest.hostSessionRef !== current.hostSessionRef ||
-			latest.deliveryFence !== current.deliveryFence ||
-			latest.authorizationRevision !==
-				remaining.boundary.agentAuthorizationRevision ||
-			latest.event.status !== "active" ||
-			latest.event.operatorId !== input.actorId ||
-			!isDeepStrictEqual(latest.event.binding, binding) ||
-			(input.command.kind !== "view" &&
-				Date.parse(latest.event.expiresAt) <= Date.now())
-		)
-			return undefined;
+		const stillAuthorized = async () => {
+			const [latest, remaining] = await Promise.all([
+				readBinding(),
+				readAuthority(),
+			]);
+			return (
+				latest &&
+				remaining &&
+				latest.controlRecordId === current.controlRecordId &&
+				latest.authorizationRecordId === current.authorizationRecordId &&
+				latest.authorizationRecordId === remaining.authorizationRecordId &&
+				latest.hostSessionRef === current.hostSessionRef &&
+				latest.deliveryFence === current.deliveryFence &&
+				latest.authorizationRevision === current.authorizationRevision &&
+				latest.authorizationRevision ===
+					remaining.boundary.agentAuthorizationRevision &&
+				canQueryHost(latest.event) &&
+				isDeepStrictEqual(latest.event.binding, binding) &&
+				(input.command.kind === "view" ||
+					Date.parse(latest.event.expiresAt) > Date.now())
+			);
+		};
+		if (!(await stillAuthorized())) return undefined;
 
 		const runtime = RuntimeBrowserHandoffRuntimeSnapshotV1Schema.parse({
 			browserAlive: true,
@@ -203,10 +212,12 @@ export function createBrowserHandoffPageReader(options: {
 		)
 			return undefined;
 		if (
-			result.view &&
-			(result.record.status !== "active" ||
-				result.record.operatorId !== input.actorId ||
-				Date.parse(result.record.expiresAt) <= Date.now())
+			(result.record.status === "active" &&
+				(result.record.operatorId !== input.actorId ||
+					Date.parse(record.expiresAt) <= Date.now() ||
+					Date.parse(result.record.expiresAt) <= Date.now())) ||
+			(result.view &&
+				(result.record.status !== "active" || !(await stillAuthorized())))
 		)
 			return undefined;
 		return BrowserHandoffPageResponseV1Schema.parse({

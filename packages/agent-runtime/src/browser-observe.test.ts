@@ -54,8 +54,9 @@ class FakePage {
 		elementHandle: async () => this.pageLocator,
 		dispose: async () => {},
 		isVisible: vi.fn(async () => true),
-		getAttribute: vi.fn(async (name: string) =>
-			name === "role" ? "button" : "Run",
+		getAttribute: vi.fn(
+			async (name: string): Promise<string> =>
+				name === "role" ? "button" : "Run",
 		),
 		click: vi.fn(async (): Promise<void> => undefined),
 		evaluate: vi.fn(async () => "button"),
@@ -130,6 +131,31 @@ const recoveryBinding = {
 } as const;
 
 describe("Browser observe controller", () => {
+	it("redacts private form text and labels before limiting observation lengths", async () => {
+		const page = new FakePage();
+		const marker = "synthetic-private-edit";
+		const mask = (text: string) => text.replaceAll(marker, "[redacted]");
+		const body = "abc" + marker + " public";
+		const name = "n".repeat(252) + marker;
+		page.titleValue = marker + " title";
+		page.pageLocator.innerText.mockResolvedValue(body);
+		page.pageLocator.getAttribute.mockImplementation(async (attribute) =>
+			attribute === "role" ? "button" : name,
+		);
+		const observer = createBrowserObserveControllerV1({
+			context: fakeContext(page) as never,
+			capability,
+			maxTextBytes: 14,
+			redact: mask,
+		});
+		const result = await observer.observe(
+			await observer.navigate("https://example.test/"),
+		);
+		expect(result.text).toBe(mask(body).slice(0, 14));
+		expect(result.title).toBe("[redacted] title");
+		expect(result.elements[0]?.name).toBe(mask(name).slice(0, 256));
+	});
+
 	it("allows retrieving page data and refuses writes from a read-only Pi page", async () => {
 		const page = new FakePage();
 		const context = {

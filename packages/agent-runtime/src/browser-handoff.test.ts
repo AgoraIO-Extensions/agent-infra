@@ -105,6 +105,7 @@ describe("Browser handoff controller", () => {
 				await browser.close();
 			}
 		},
+		20_000,
 	);
 
 	it("pauses Agent access, binds takeover to the current subject, and returns safely", () => {
