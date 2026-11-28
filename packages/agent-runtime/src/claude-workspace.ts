@@ -7,6 +7,7 @@ import {
 } from "./workspace-path.js";
 
 export type ClaudeToolOperationCallbacks = Readonly<{
+	connectionToolNames?: ReadonlySet<string>;
 	onStarted?: (toolUseId: string, toolName: string) => Promise<void>;
 	onCompleted?: (toolUseId: string, toolName: string) => Promise<void>;
 	onFailed?: (
@@ -107,6 +108,8 @@ export function claudeWorkspaceTools(
 		if (!input || typeof input !== "object" || Array.isArray(input))
 			return undefined;
 		const record = input as Record<string, unknown>;
+		// The registered Connection handler owns schema, permit and scope checks.
+		if (onToolOperation?.connectionToolNames?.has(name)) return record;
 		if (
 			name === "Skill" &&
 			onToolOperation?.skillAllowed &&
@@ -302,7 +305,11 @@ export function claudeWorkspaceTools(
 									permissionDecision: allowed
 										? ("allow" as const)
 										: ("deny" as const),
-									permissionDecisionReason: "Conversation workspace policy",
+									permissionDecisionReason:
+										input.hook_event_name === "PreToolUse" &&
+										onToolOperation?.connectionToolNames?.has(input.tool_name)
+											? "Connection tool policy"
+											: "Conversation workspace policy",
 									...(allowed && updatedInput ? { updatedInput } : {}),
 								},
 							};
