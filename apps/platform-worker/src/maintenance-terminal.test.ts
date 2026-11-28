@@ -490,7 +490,11 @@ type SnapshotCompute = "eci" | "acs" | undefined;
 const placementKey = "agent-infra.agora.io/agent-workload-placement";
 type LegacyPolicy = "reject" | "retain-until-lifecycle";
 
-async function snapshotFixture(original: SnapshotCompute, published: boolean) {
+async function snapshotFixture(
+	original: SnapshotCompute,
+	published: boolean,
+	project?: "opencode-paseo",
+) {
 	const { client, seed, writes, loseNextDelete, completeDeferredDelete } =
 		fakeKubernetesApi();
 	const scope = {
@@ -528,7 +532,7 @@ async function snapshotFixture(original: SnapshotCompute, published: boolean) {
 			digest,
 		};
 	const bind = (compute: SnapshotCompute, policy?: LegacyPolicy) =>
-		views(compute, policy).bind(scope, 1);
+		views(compute, policy).bind(scope, 1, project);
 	return {
 		client,
 		seed,
@@ -1251,7 +1255,71 @@ it.each([
 	},
 );
 
-it.each([undefined, "claude", "opencode"] as const)(
+it.each([
+	["eci", "acs"],
+	["acs", "eci"],
+] as const)(
+	"verifies each Job's actual compute when publishing Skill references across a %s to %s rollout",
+	async (originalCompute, nextCompute) => {
+		const fixture = await snapshotFixture(
+			originalCompute,
+			false,
+			"opencode-paseo",
+		);
+		const { bind, client, digest, recordMaintenanceView, scope, seed } =
+			fixture;
+		await expect(bind(originalCompute)).resolves.toBe(false);
+		const original = await client.read<V1Job>(
+			"Job",
+			`maint-view-${scope.sandboxId}`,
+		);
+		if (!original) throw new Error("Missing original snapshot");
+		const first = completedSnapshot(original, originalCompute, digest);
+		seed(first.job);
+		seed({
+			...first.pod,
+			metadata: { ...first.pod.metadata, name: "first-snapshot" },
+		});
+
+		await expect(bind(nextCompute)).resolves.toBe(false);
+		const referenceName = fixture.writes.find((item) =>
+			item.metadata?.name?.startsWith("maint-refs-"),
+		)?.metadata?.name;
+		const reference =
+			referenceName && (await client.read<V1Job>("Job", referenceName));
+		if (!reference) throw new Error("Missing reference snapshot");
+		const template = reference.spec?.template.spec;
+		expect(template?.containers[0]?.command?.slice(-2)).toEqual([
+			digest,
+			"--skill-references",
+		]);
+		expect(template?.volumes).toContainEqual({ name: "source", emptyDir: {} });
+		expect(template?.containers[0]?.name).toBe(`snapshot-${nextCompute}`);
+
+		const wrong = completedSnapshot(reference, originalCompute, digest);
+		seed(wrong.job);
+		seed(wrong.pod);
+		await expect(bind(nextCompute)).rejects.toThrow(
+			`Maintenance Pod compute does not match admitted ${nextCompute.toUpperCase()} placement`,
+		);
+		expect(recordMaintenanceView).not.toHaveBeenCalled();
+
+		seed(completedSnapshot(reference, nextCompute, digest).pod);
+		await expect(bind(nextCompute)).resolves.toBe(true);
+		expect(recordMaintenanceView).toHaveBeenCalledExactlyOnceWith(
+			scope,
+			fixture.directoryId,
+			{ claimUid: expect.any(String), digest },
+		);
+	},
+);
+
+it.each([
+	[undefined, undefined],
+	["claude", "--claude-native"],
+	["opencode", "--opencode-native"],
+	["opencode-paseo", "--opencode-native"],
+] as const)(
 	"checks the published view Job and its Pod on recovery (Native project %s)",
 	checkPublishedView,
 );
@@ -1276,7 +1344,8 @@ function evictedSnapshot(pod: V1Pod): V1Pod {
 }
 
 async function checkPublishedView(
-	nativeProject: "claude" | "opencode" | undefined,
+	nativeProject: "claude" | "opencode" | "opencode-paseo" | undefined,
+	projectFlag: string | undefined,
 ) {
 	const namespace = "agents";
 	const root = randomUUID();
@@ -1291,6 +1360,7 @@ async function checkPublishedView(
 	const pods: V1Pod[] = [];
 	let receipt: { claimUid: string; digest: string } | null = null;
 	let changedPod = false;
+	let pendingProjection: V1Job | undefined;
 	let issued = 0;
 	const client: WorkerKubernetesClientV1 = {
 		namespace,
@@ -1310,14 +1380,26 @@ async function checkPublishedView(
 			if (current.kind === "Job") {
 				++issued;
 				const job = current as V1Job;
+				const references = current.metadata.name?.startsWith("maint-refs-");
+				const expectedDigest = references || receipt ? digest : undefined;
 				expect(job.spec?.template.spec?.containers[0]?.command).toEqual([
 					"node",
 					"/app/dist/maintenance-view.mjs",
-					...(nativeProject ? [`--${nativeProject}-native`] : []),
+					...(projectFlag ? [projectFlag] : []),
 					sandboxId,
-					...(receipt ? [digest] : []),
+					...(expectedDigest ? [expectedDigest] : []),
+					...(references ? ["--skill-references"] : []),
 				]);
-				job.status = { conditions: [{ type: "Complete", status: "True" }] };
+				if (references) {
+					expect(nativeProject).toBe("opencode-paseo");
+					expect(job.spec?.template.spec?.volumes).toContainEqual({
+						name: "source",
+						emptyDir: {},
+					});
+				}
+				if (references && !receipt) pendingProjection = job;
+				else
+					job.status = { conditions: [{ type: "Complete", status: "True" }] };
 				const spec = structuredClone(job.spec?.template.spec);
 				if (!spec?.containers[0]?.volumeMounts?.[0])
 					throw new Error("Missing snapshot mounts");
@@ -1381,11 +1463,22 @@ async function checkPublishedView(
 			},
 		},
 	);
+	const jobsPerFence = nativeProject === "opencode-paseo" ? 2 : 1;
+	if (nativeProject === "opencode-paseo") {
+		await expect(views.bind(scope, 1, nativeProject)).resolves.toBe(false);
+		await expect(views.bind(scope, 1, nativeProject)).resolves.toBe(false);
+		expect(issued).toBe(2);
+		expect(receipt).toBeNull();
+		if (!pendingProjection) throw new Error("Missing reference projection Job");
+		pendingProjection.status = {
+			conditions: [{ type: "Complete", status: "True" }],
+		};
+	}
 	expect(await views.bind(scope, 1, nativeProject)).toBe(true);
 	expect(receipt).toMatchObject({ digest });
-	expect(issued).toBe(1);
+	expect(issued).toBe(jobsPerFence);
 	expect(await views.bind(scope, 2, nativeProject)).toBe(true);
-	expect(issued).toBe(2);
+	expect(issued).toBe(jobsPerFence * 2);
 	for (const key of objects.keys())
 		if (key.startsWith("Job/")) objects.delete(key);
 	expect(
@@ -1397,7 +1490,7 @@ async function checkPublishedView(
 			receipt: null,
 		}),
 	).toBe(false);
-	expect(issued).toBe(2);
+	expect(issued).toBe(jobsPerFence * 2);
 	changedPod = true;
 	await expect(views.bind(scope, 3, nativeProject)).rejects.toThrow(
 		"Invalid maintenance snapshot Pod",

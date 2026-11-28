@@ -81,6 +81,7 @@ import {
 	createSessionSandboxWorkloadAdapterV1,
 	hasSessionSandboxIdentityV1,
 	isNativeMetadataWorkerOriginV1,
+	isOwnedCoreSessionPodV1,
 	nativeProjectTemplate,
 	SessionExecutorStartupExpiredV1,
 	type SessionSandboxAllocationV1,
@@ -1627,7 +1628,10 @@ function createSessionSandboxAllocationResolverV1(
 								sandboxId: binding.sandboxId,
 							},
 							resourceFence,
-							nativeProjectTemplate(allocation.runtime),
+							allocation.runtime?.driver === "acp" &&
+								allocation.runtime.transport === "paseo-sdk-pod"
+								? "opencode-paseo"
+								: nativeProjectTemplate(allocation.runtime),
 						);
 			if (!ready) throw new WorkloadKubernetesError("unavailable");
 		}
@@ -2269,6 +2273,17 @@ export function createProductionSessionSandboxReceiverV1(
 				(allocation.podController && livePod.metadata?.uid !== recordedPod.uid)
 			) {
 				signal.throwIfAborted();
+				if (livePod) {
+					const sandbox = previous.find(
+						(resource) => resource.kind === "Sandbox",
+					);
+					if (
+						!sandbox ||
+						recordedPod.controllerUid !== sandbox.uid ||
+						!isOwnedCoreSessionPodV1(livePod, allocation, sandbox)
+					)
+						throw new WorkloadKubernetesError("conflict");
+				}
 				return {
 					status: "unknown" as const,
 					failureCode: "sandbox.pod_lost" as const,

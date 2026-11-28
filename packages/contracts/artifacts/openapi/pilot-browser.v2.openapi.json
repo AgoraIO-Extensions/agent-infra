@@ -20325,6 +20325,27 @@
               }
             },
             "description": "Platform installation confirmation fact; no credential or Connection Grant"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+            "headers": {
+              "x-connection-installation-refusal-reason": {
+                "required": false,
+                "schema": {
+                  "enum": [
+                    "unsupported_session"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [

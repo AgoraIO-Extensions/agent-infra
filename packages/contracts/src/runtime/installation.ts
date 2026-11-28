@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { IdempotencyKeyV1Schema, OpaqueIdV1Schema } from "../index.ts";
+import { PilotProtocolErrorV1Schema } from "../pilot/errors.ts";
 import {
 	RuntimeOAuthOriginalExecutionRefV1Schema,
 	RuntimeOAuthScopeV1Schema,
@@ -10,6 +11,9 @@ export const ConnectionInstallationReferenceV1Schema =
 export type ConnectionInstallationReferenceV1 = z.infer<
 	typeof ConnectionInstallationReferenceV1Schema
 >;
+
+export const connectionInstallationRefusalReasonHeader =
+	"x-connection-installation-refusal-reason";
 
 export const ConnectionInstallationAuthorizationStatusV1Schema = z.enum([
 	"awaiting_confirmation",
@@ -157,7 +161,22 @@ export const connectionInstallationOpenApiPathsV1 = {
 					},
 				},
 			},
-			responses: { 202: response },
+			responses: {
+				202: response,
+				409: {
+					description:
+						"Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+					headers: {
+						[connectionInstallationRefusalReasonHeader]: {
+							required: false,
+							schema: { type: "string", enum: ["unsupported_session"] },
+						},
+					},
+					content: {
+						"application/json": { schema: PilotProtocolErrorV1Schema },
+					},
+				},
+			},
 		},
 	},
 	"/api/connection-installations/{authorizationId}/confirm": {

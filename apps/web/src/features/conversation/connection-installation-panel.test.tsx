@@ -82,6 +82,67 @@ it("waits to begin while the Session is unavailable and keeps an existing instal
 	expect(screen.getByRole("button", { name: "确认安装" })).toBeTruthy();
 });
 
+it.each([
+	[
+		409,
+		"ACTION_UNAVAILABLE",
+		"请联系平台管理员核对你的 Connection 安装，再回来授权。",
+	],
+	[409, "INVALID_REQUEST", "Connection 安装暂不可用。"],
+	[404, "RESOURCE_UNAVAILABLE", "Connection 安装暂不可用。"],
+] as const)(
+	"shows the employee's recovery hint only for the blocked begin (%i/%s)",
+	async (status, code, message) => {
+		api.beginPlatformConnectionInstallationV1.mockResolvedValue({
+			response: { status },
+			error: { code, retryable: false },
+		});
+		render(<ConnectionInstallationPanel executionId="execution-1" />);
+		fireEvent.click(screen.getByRole("button", { name: "去授权" }));
+		expect(await screen.findByText(message)).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "打开授权页" })).toBeNull();
+		expect(api.readPlatformConnectionInstallationV1).not.toHaveBeenCalled();
+	},
+);
+
+it("explains an unsupported Session and allows a new Execution to check its own Host", async () => {
+	const message =
+		"当前会话不支持 Connection 工具。你可以继续对话。如需使用 Connection，请联系 Agent 负责人选择支持该工具的运行方式。";
+	api.beginPlatformConnectionInstallationV1.mockResolvedValueOnce({
+		response: new Response(null, {
+			status: 409,
+			headers: {
+				"x-connection-installation-refusal-reason": "unsupported_session",
+			},
+		}),
+		error: {
+			code: "ACTION_UNAVAILABLE",
+			retryable: false,
+			message: "This Session does not support Connection tools.",
+		},
+	});
+	const panel = (executionId: string) => (
+		<ConnectionInstallationPanel
+			executionId={executionId}
+			sessionKey="conversation-1"
+		/>
+	);
+	const { rerender } = render(panel("execution-1"));
+	await begin();
+	expect(screen.getByRole("alert").textContent).toContain(message);
+	expect(screen.queryByRole("button", { name: "去授权" })).toBeNull();
+	expect(screen.queryByText("等待 Connection 确认")).toBeNull();
+	expect(api.readPlatformConnectionInstallationV1).not.toHaveBeenCalled();
+	rerender(panel("execution-2"));
+	await begin();
+	expect(api.beginPlatformConnectionInstallationV1).toHaveBeenLastCalledWith(
+		expect.objectContaining({
+			body: { schemaVersion: 1, executionId: "execution-2" },
+		}),
+	);
+	expect(screen.getByRole("button", { name: "打开授权页" })).toBeTruthy();
+});
+
 it("opens a validated authorization URL only on click", async () => {
 	render(<ConnectionInstallationPanel executionId="execution-1" />);
 	await begin();

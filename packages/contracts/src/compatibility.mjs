@@ -7959,6 +7959,58 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		originalPrevious.info.version === "2.0.0" &&
 		originalCurrent.info.version === originalPrevious.info.version
 	) {
+		// #4686 adds one response to begin. Compare the rest against the original V2 guards.
+		const path = "/api/connection-installations";
+		const before = originalPrevious.paths?.[path]?.post?.responses?.["409"];
+		const after = originalCurrent.paths?.[path]?.post?.responses?.["409"];
+		if (before !== undefined || after !== undefined) {
+			const original = {
+				description:
+					"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+				content: {
+					"application/json": {
+						schema: { $ref: "#/components/schemas/PilotProtocolErrorV1" },
+					},
+				},
+			};
+			const reviewed = {
+				...original,
+				description:
+					"Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+				headers: {
+					"x-connection-installation-refusal-reason": {
+						required: false,
+						schema: { type: "string", enum: ["unsupported_session"] },
+					},
+				},
+			};
+			const revisions = [undefined, original, reviewed];
+			const previousRevision = revisions.findIndex((value) =>
+				isDeepStrictEqual(before, value),
+			);
+			const currentRevision = revisions.findIndex((value) =>
+				isDeepStrictEqual(after, value),
+			);
+			if (
+				originalPrevious.openapi !== "3.1.0" ||
+				originalCurrent.openapi !== "3.1.0" ||
+				previousRevision < 0 ||
+				currentRevision < 1 ||
+				currentRevision < previousRevision
+			)
+				return [
+					"removed or changed Connection installation begin conflict response",
+				];
+			const strip = (value) => {
+				const normalized = structuredClone(value);
+				delete normalized.paths[path].post.responses["409"];
+				return normalized;
+			};
+			return findBreakingChanges(
+				before === undefined ? originalPrevious : strip(originalPrevious),
+				strip(originalCurrent),
+			);
+		}
 		const paths = { ...originalCurrent.paths };
 		for (const [endpoint, hash] of Object.entries({
 			access:

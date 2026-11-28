@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { TemplatePublicationStatusV1Schema } from "@agent-infra/contracts/pilot";
@@ -9,10 +9,12 @@ import {
 import {
 	createAgentManagementV1,
 	createTemplatePublicationServiceTransportV1,
+	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import {
 	createPostgresOutboxStore,
 	migratePlatformDatabase,
+	openPostgresWorkloadStateReaderV1,
 	PostgresAgentConfigurationQueryV1,
 	PostgresAgentManagementTransactionV1,
 	PostgresTemplatePublicationsV1,
@@ -33,6 +35,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.ts";
+import { createProductionConversationRuntimeResolverV2 } from "../../platform-worker/src/conversation-deployment.js";
 import {
 	fakeKubernetesApi,
 	workloadRegistryFixture,
@@ -45,7 +48,11 @@ import {
 	workerTemplateBindingsForAgentV1,
 } from "../../platform-worker/src/single-agent-template-binding.js";
 import { workloadResourceNameV1 } from "../../platform-worker/src/workload-resource-name.js";
-import { createPlatformWorkloadWorkerV1 } from "../../platform-worker/src/workload-worker.js";
+import { workloadResourceConfigurationHashV1 } from "../../platform-worker/src/workload-runtime.js";
+import {
+	createPlatformWorkloadWorkerV1,
+	type PlatformWorkloadWorkerOptionsV1,
+} from "../../platform-worker/src/workload-worker.js";
 import {
 	createDeploymentAdmissionsV1,
 	readTemplateReadiness,
@@ -1851,7 +1858,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			await outbox.close();
 		}
 	});
-	it("restarts a stopped Agent on the published digest using its original PVC", async () => {
+	async function publishAndVerifyCapacity(state: "running" | "stopped") {
 		const catalog = catalogFixture();
 		const configuration = {
 			...original,
@@ -1904,11 +1911,54 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			expect(result.outcome).toBe("accepted");
 		};
 		const app = automaticApp();
-		const worker = createPlatformWorkloadWorkerV1({
-			databaseUrl: testDatabase.databaseUrl,
+		const keys = generateKeyPairSync("ed25519");
+		const signing = {
 			workerId: "publisher-workload",
+			issuer: "platform",
+			keyId: "publisher-key",
+			privateKey: keys.privateKey,
+		};
+		const runtimeAuth = {
+			workerId: signing.workerId,
+			grantIssuer: signing.issuer,
+			grantKeyId: signing.keyId,
+			grantPublicKey: keys.publicKey
+				.export({ type: "spki", format: "pem" })
+				.toString(),
+			serviceTokenSecret: { name: "publisher-transport", key: "token" },
+		};
+		const basePolicy = { ...workloadTestPolicy, runtimeAuth };
+		const targetPolicy = {
+			...basePolicy,
+			resources: {
+				...workloadTestPolicy.resources,
+				limits: { cpu: "200m", memory: "256Mi" },
+			},
+		};
+		const oldCapacity = {
+			schemaVersion: 1 as const,
+			imageDigest: target.expectedImageDigest,
+			resourceProfileRef: workloadTestPolicy.resourceProfileRef,
+			resourceConfigurationHash:
+				workloadResourceConfigurationHashV1(basePolicy),
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash: "a".repeat(64),
+		};
+		const targetCapacity = {
+			...oldCapacity,
+			imageDigest: target.targetImageDigest,
+			resourceConfigurationHash:
+				workloadResourceConfigurationHashV1(targetPolicy),
+			maximumConcurrentExecutions: 2,
+			conformanceEvidenceHash: "b".repeat(64),
+		};
+		const reader = openPostgresWorkloadStateReaderV1(testDatabase);
+		const workerOptions = {
+			databaseUrl: testDatabase.databaseUrl,
+			workerId: signing.workerId,
 			client: kubernetes.client,
-			policy: workloadTestPolicy,
+			policy: targetPolicy,
+			executionCapacityProfiles: [targetCapacity],
 			runtimeModelVersion: 4,
 			modelCatalog: createFakeModelCatalogAdapterV1(catalog),
 			templateModelBindings: [
@@ -1935,7 +1985,10 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				}),
 			},
 			fetch: async () => new Response("ok"),
-			probeRuntime: async () => ({ core: "passed" as const, capabilities: {} }),
+			probeRuntime: async () => ({
+				core: "passed" as const,
+				capabilities: {},
+			}),
 			pollIntervalMs: 20,
 			log: () => {},
 			...{
@@ -1954,17 +2007,35 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 					},
 				],
 			},
+		} satisfies PlatformWorkloadWorkerOptionsV1;
+		let worker = createPlatformWorkloadWorkerV1({
+			...workerOptions,
+			policy: basePolicy,
+			executionCapacityProfiles: [oldCapacity],
+			automaticTemplatePublications: [],
 		});
+		const resolveBusiness = createProductionConversationRuntimeResolverV2({
+			workload: workerOptions,
+			signing,
+			serviceToken: "synthetic-transport-token",
+		});
+		const submitTarget = (workload: WorkloadReconciliationStateV1) =>
+			resolveBusiness({
+				agentId: original.agentId,
+				workload,
+				purpose: "business",
+				command: "turn.submit",
+				signal: new AbortController().signal,
+			});
 		const waitForPhase = (phase: "ready" | "stopped") =>
 			vi.waitFor(
 				async () => {
-					const [workload] = await db.unsafe(
-						"select state->>'phase' as phase from platform.workload_reconciliations where agent_id=$1",
-						[original.agentId],
-					);
-					expect(workload?.phase).toBe(phase);
+					const current = await reader.readCurrentState(original.agentId);
+					expect.assert(current);
+					expect(current.phase).toBe(phase);
+					return current;
 				},
-				{ timeout: 8000, interval: 25 },
+				{ timeout: 8_000, interval: 25 },
 			);
 		const waitForImage = (digest: string) =>
 			vi.waitFor(
@@ -1986,17 +2057,26 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				202,
 			);
 			worker.start();
-			await waitForPhase("ready");
+			const oldWorkload = await waitForPhase("ready");
 			await waitForImage(target.expectedImageDigest);
 			const uid = (await volume())?.metadata?.uid;
 			expect(uid).toBeTruthy();
-			await lifecycle("stop_agent");
-			await waitForPhase("stopped");
-			await vi.waitFor(async () => expect(await pod()).toBeNull(), {
-				timeout: 8_000,
-				interval: 25,
+			expect(oldWorkload.verified?.executionCapacity).toEqual(oldCapacity);
+			await expect(submitTarget(oldWorkload)).rejects.toMatchObject({
+				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
 			});
-			expect((await volume())?.metadata?.uid).toBe(uid);
+			if (state === "stopped") {
+				await lifecycle("stop_agent");
+				await waitForPhase("stopped");
+				await vi.waitFor(async () => expect(await pod()).toBeNull(), {
+					timeout: 8_000,
+					interval: 25,
+				});
+				expect((await volume())?.metadata?.uid).toBe(uid);
+			}
+			await worker.stop();
+			worker = createPlatformWorkloadWorkerV1(workerOptions);
+			worker.start();
 			let activated = false;
 			for (let i = 0; i < 40; i++) {
 				const r = await automaticRequest(app, "activate-automatic");
@@ -2024,10 +2104,25 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			expect((await snapshot()).agent?.current_configuration_revision).toBe(
 				"8",
 			);
-			expect(await pod()).toBeNull();
-			await lifecycle("restart_agent");
-			await waitForPhase("ready");
+			if (state === "stopped") {
+				await waitForPhase("stopped");
+				expect(await pod()).toBeNull();
+				await lifecycle("restart_agent");
+			}
 			await waitForImage(target.targetImageDigest);
+			await vi.waitFor(
+				async () => {
+					const promoted = await reader.readCurrentState(original.agentId);
+					expect.assert(promoted);
+					expect(promoted.phase).toBe("ready");
+					expect(promoted.verified?.executionCapacity).toEqual(targetCapacity);
+					await expect(submitTarget(promoted)).resolves.toMatchObject({
+						workerId: signing.workerId,
+						baseUrl: `http://${name}.${targetPolicy.namespace}.svc:8080`,
+					});
+				},
+				{ timeout: 8_000, interval: 25 },
+			);
 			expect((await volume())?.metadata?.uid).toBe(uid);
 			expect(await pod()).toMatchObject({
 				spec: {
@@ -2040,10 +2135,16 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			});
 		} finally {
 			await worker.stop();
+			await reader.close();
 			await transaction.close();
 			await app.close();
 		}
-	}, 35_000);
+	}
+	it.each(["running", "stopped"] as const)(
+		"publishes the new digest and dispatch capacity to a %s Agent using its original PVC",
+		publishAndVerifyCapacity,
+		35_000,
+	);
 	it("rebases a determinate configuration CAS refusal while retaining the original target history", async () => {
 		const app = automaticApp();
 		const outbox = createPostgresOutboxStore({

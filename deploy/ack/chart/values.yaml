@@ -9,6 +9,7 @@
 operations:
   enabled: false
   clusterReads: false
+  namespacePrefixedRoleName: false
   configurationSecret: ""
   prometheusCredentialsSecret: ""
   prometheusTLSSecretPrefix: ""
@@ -221,6 +222,8 @@ agentWorkloadScheduling:
 sessionRuntimeScheduling:
   enabled: false
   compute: eci
+  # A cluster owner can provision the namespace-scoped Session ECI policy and binding.
+  manageAdmissionPolicy: true
   architecture: amd64
   # Optional cluster-provided RuntimeClass for Session Sandbox Pods. When set,
   # the admission policy uses this handler and skips the ECI virtual-kubelet
