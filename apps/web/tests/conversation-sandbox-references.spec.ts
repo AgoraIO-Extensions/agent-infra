@@ -151,11 +151,16 @@ test("shows sandbox: images inline and files as cards without overflow (#3228 AC
 	const errors = trackPageErrors(page);
 	const outside: string[] = [];
 	const fileRequests: string[] = [];
+	const limitsRequest = `GET /api/v1/conversations/${conversationId}/files/limits`;
+	let limitsReads = 0;
 	page.on("request", (request) => {
 		const url = new URL(request.url());
 		if (url.hostname === "tracker.example") outside.push(url.href);
-		if (url.pathname.includes("/files/"))
-			fileRequests.push(`${request.method()} ${url.pathname}`);
+		if (url.pathname.includes("/files/")) {
+			const operation = `${request.method()} ${url.pathname}`;
+			if (operation === limitsRequest) limitsReads++;
+			else fileRequests.push(operation);
+		}
 	});
 	await page.route(/\/api\/v[12]\//, async (route) => {
 		const request = route.request();
@@ -263,6 +268,7 @@ test("shows sandbox: images inline and files as cards without overflow (#3228 AC
 	}
 	await expect(reply.getByText("图片未发送：未发布")).toBeVisible();
 	await expect(reply.getByText("[图片：远程]")).toBeVisible();
+	expect(limitsReads).toBe(1);
 	// 只有命中的图片经 File Grant 读取；文件卡在用户操作前不读取，其他 URL 一律不加载。
 	expect(fileRequests).toEqual([
 		"POST /api/v1/conversations/conversation-1/files/chart-1/access",
