@@ -2144,6 +2144,11 @@ export function createConversationRuntimeV2(
 			denied("RUNTIME_FENCE_STALE");
 		const prepared = await prepare(request, "browser.handoff", active);
 		const { state, authority, client, base } = prepared;
+		if (
+			state.sandboxResource?.resourceFence !==
+			request.handoff.runtime.resourceFence
+		)
+			denied("RUNTIME_FENCE_STALE");
 		if (authority.purpose !== "control") {
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");

@@ -33,7 +33,7 @@ const request = {
 			conversationId: "conversation-1",
 			executionId: "execution-1",
 			sessionGeneration: 1,
-			resourceFence: 2,
+			resourceFence: 11,
 			workloadRevision: 3,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 			capabilityVersion: 4,
