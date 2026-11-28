@@ -135,6 +135,7 @@ it.runIf(existsSync(chromium.executablePath()))(
 							const cedar = document.querySelector("#cedar");
 							const summary = cedar.checked ? document.getElementById(cedar.getAttribute("aria-labelledby")).textContent : "";
 							document.querySelector("button").setAttribute("aria-label", receipt + " / " + summary);
+							if (cedar.checked) cedar.remove();
 						};
 					</script>`,
 				},

@@ -28,7 +28,7 @@ const startObserver = String.raw`(() => {
 			const ids = (field.getAttribute("aria-labelledby") ?? "").trim().split(/\s+/).filter(Boolean);
 			if (ids.length > 64) return null;
 			for (const id of ids) {
-				const label = field.getRootNode().getElementById(id);
+				const label = field.getRootNode().getElementById?.(id);
 				if (label) values.push((label.innerText ?? label.textContent).trim());
 			}
 		} else {
