@@ -9,11 +9,11 @@ type ChangedFile = { path: string; sha256: string };
 export type BaselineReceipt = { updated: ChangedFile[]; removed: ChangedFile[]; readbackVerified: boolean };
 
 const name = "production-secret-baseline";
-const filePath = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u;
+const relativeFile = (path: string) => !path.includes("\0") && path.split("/").every(part => part !== "" && part !== "." && part !== "..");
 const measured = new Set([profileKey, ...adoptionKeys]);
 const measurementDirectory = /^(?:config|release-config\/[a-f0-9]{40})\//u;
 const evidence = /^(?:release-config\/[a-f0-9]{40}\/)?evidence(?:\/|$)/u;
-const managed = (path: string) => filePath.test(path) && !evidence.test(path) &&
+const managed = (path: string) => relativeFile(path) && !evidence.test(path) &&
 	!(measurementDirectory.test(path) && measured.has(path.replace(measurementDirectory, "")));
 
 function baselineFiles(root: string): Files {
@@ -24,7 +24,7 @@ function baselineFiles(root: string): Files {
 	function visit(directory: string) {
 		for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
 			const path = join(directory, entry.name);
-			if (!filePath.test(path)) throw new Error("unsupported secret baseline path");
+			if (!relativeFile(path)) throw new Error("unsupported secret baseline path");
 			if (!managed(path)) continue;
 			if (entry.isDirectory()) {
 				visit(path);
@@ -78,7 +78,7 @@ function readCluster(kubectl: Kubectl): { files: Files; resourceVersion?: string
 export function syncSecretBaseline(
 	root: string, namespace: string, kubectl: Kubectl,
 	admitDeployment: () => void, record: (receipt: BaselineReceipt) => void,
-): void {
+): () => void {
 	const wanted = baselineFiles(root);
 	const stored = readCluster(kubectl);
 	const oldFiles = stored?.files ?? {};
@@ -98,9 +98,13 @@ export function syncSecretBaseline(
 		// The API acknowledged the write. Keep its digests even if the following GET fails.
 		record({ updated, removed, readbackVerified: false });
 	}
-	const live = readCluster(kubectl)?.files;
-	if (!live || Object.keys(live).length !== Object.keys(wanted).length || Object.keys(wanted).some(path => wanted[path] !== live[path]))
-		throw new Error("cluster secret baseline differs from the deployment repository");
+	const readVerified = () => {
+		const live = readCluster(kubectl)?.files;
+		if (!live || Object.keys(live).length !== Object.keys(wanted).length || Object.keys(wanted).some(path => wanted[path] !== live[path]))
+			throw new Error("cluster secret baseline differs from the deployment repository");
+		return live;
+	};
+	const live = readVerified();
 	record({ updated, removed, readbackVerified: true });
 	// Replace the checkout's files with verified cluster bytes. The renderer consumes these paths;
 	// unlink first so an existing alias is materialized without changing its target.
@@ -109,4 +113,12 @@ export function syncSecretBaseline(
 		unlinkSync(file);
 		writeFileSync(file, Buffer.from(bytes, "base64"), { mode: 0o600, flag: "wx" });
 	}
+	return () => {
+		try {
+			readVerified();
+		} catch (error) {
+			record({ updated, removed, readbackVerified: false });
+			throw error;
+		}
+	};
 }

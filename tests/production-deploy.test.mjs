@@ -475,6 +475,8 @@ echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == gate ]]; then
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+  if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
+  if [[ "\${REMOVE_BASELINE_DURING_GATE:-}" == 1 ]]; then rm -f ${JSON.stringify(clusterBaseline)}; fi
   if [[ "\${REVISION_DURING_GATE:-}" == 1 ]]; then
     node -e 'const f=require("node:fs"),p=process.argv[1],r=JSON.parse(f.readFileSync(p));r.currentRevision=113; f.writeFileSync(p,JSON.stringify(r));' "\${@: -1}"
   fi
@@ -487,6 +489,7 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
   ${measurementFails ? "exit 8" : ":"}
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
+  if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
   if [[ "$2" == preflight ]]; then touch "$(dirname "$0")/.current"; else touch "$(dirname "$0")/.retained"; fi
 fi
 if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
@@ -561,7 +564,7 @@ case "$*" in
     if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.json"]=Buffer.from("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
 
   *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
-  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))} ;;
+  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))}; if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi; printf '%s' '${JSON.stringify(secret)}' ;;
   *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
     ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
@@ -655,7 +658,7 @@ if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 	stub(
 		"gh",
 		`case "$*" in
-*"run download"*) mkdir -p "\${@: -1}"; test ! -e "\${@: -1}/published-indexes.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/*.jsonl "\${@: -1}/" ;;
+*"run download"*) dest="\${@: -1}"; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
 *"/artifacts"*) printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem) => ({ name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
 *"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
@@ -871,8 +874,10 @@ test("full capacity changes remeasure current and retained profiles before final
 			"gate",
 			"gate",
 			"preflight",
+			"gate",
 			"preflight-retained",
 			"diff",
+			"gate",
 			"gate",
 			"deploy",
 			"verify",
@@ -1201,7 +1206,7 @@ test("an approved deploy reports failing business acceptance after verify when c
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["diff", "gate", "diff", "gate", "deploy", "verify"],
+		["diff", "gate", "diff", "gate", "gate", "deploy", "verify"],
 	);
 	assert.equal(h.receipt().accept.passed, false);
 	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
@@ -1803,6 +1808,7 @@ test("#4562 a changed or removed file is reported once and unchanged files survi
 			"gate",
 			"diff",
 			"gate",
+			"gate",
 			"deploy",
 			"verify",
 			"accept",
@@ -2120,4 +2126,105 @@ test("#4562 refuses renderer material references outside the verified baseline b
 		assert.deepEqual(h.calls(), []);
 		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
 	}
+});
+
+test("#4562 a revision moving after the gate history read stops the first patch", (t) => {
+	const h = harness({ preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, MOVE_AFTER_GATE_HISTORY: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+});
+
+test("#4562 an unchanged baseline disappearing during the final gate stops result publication", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const key = syntheticSecret.toString("base64");
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "9" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"config/api/key": key,
+						"material/key": key,
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		}),
+	);
+	assert.equal(
+		h.run("apply", { ...deployApply, REMOVE_BASELINE_DURING_GATE: "1" }),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 retained measurement rechecks approval after current measurement", (t) => {
+	const h = harness({ preflightReady: false, retainedReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_DURING_MEASUREMENT: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(h.calls().includes("deploy.sh prod preflight-retained"), false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("#4562 an execution starting during result publication stops the Helm deployment", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_AFTER_RESULTS: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 renderer material filenames are preserved and escaped in the public table", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const paths = [
+		"material/client+ca.pem",
+		"material/client ca.pem",
+		"material/literal|pipe.pem",
+	];
+	const keys = {};
+	for (const [index, path] of paths.entries()) {
+		writeFileSync(join(h.baseline, path), "public test material");
+		keys[`material${index}`] = path;
+	}
+	writeFileSync(
+		join(h.baseline, "secrets.json"),
+		JSON.stringify({ items: { demo: { keys } } }),
+	);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	for (const path of paths)
+		assert.ok(
+			h.receipt().secretBaseline.updated.some((file) => file.path === path),
+		);
+	assert.ok(
+		h.summary().includes("<code>material/literal&#124;pipe.pem</code>"),
+	);
 });

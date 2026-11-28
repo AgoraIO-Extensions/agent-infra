@@ -17,7 +17,7 @@ import { planFromPublication, validatePublicationRun } from "../release/image-mi
 //
 // Workflow logs, the Summary and artifacts of this public repository are public. Command output
 // (manifests, diffs, Pod and node addresses, internal hosts) therefore goes to a log Secret in the
-// deployer namespace; GitHub only gets the receipt: commits, revisions, counts and pass/fail.
+// deployer namespace; GitHub only gets the receipt: release provenance, counts, outcomes and changed baseline paths and hashes.
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
@@ -268,8 +268,12 @@ export function summaryMarkdown(receipt: Receipt): string {
 	if (receipt.changes) lines.push(`| Changes | ${receipt.changes.join("<br>") || "none"} |`);
 	if (receipt.secretBaseline) {
 		lines.push(`| Secret baseline readback | ${receipt.secretBaseline.readbackVerified ? "verified" : "unverified"} |`);
-		for (const action of ["updated", "removed"] as const)
-			for (const entry of receipt.secretBaseline[action]) lines.push(`| Secret file ${action} | \`${entry.path}\` \`${entry.sha256}\` |`);
+		for (const action of ["updated", "removed"] as const) {
+			for (const entry of receipt.secretBaseline[action]) {
+				const path = entry.path.replace(/[^a-zA-Z0-9./ _-]/gu, char => `&#${char.codePointAt(0)};`);
+				lines.push(`| Secret file ${action} | <code>${path}</code> \`${entry.sha256}\` |`);
+			}
+		}
 	}
 	if (receipt.images) {
 		const counts = Object.entries(receipt.images.counts).map(([status, count]) => `${count} ${status}`).join(", ");
@@ -708,7 +712,7 @@ function preparation(context: Context) {
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	return {
 		ready: current && retained,
-		finish() {
+		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
@@ -718,27 +722,36 @@ function preparation(context: Context) {
 					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
 				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
-				if (!current) required(context, "template preflight", ["preflight"]);
-				if (!profilesMatch || !status().retained) required(context, "retained capacity preflight", ["preflight-retained"]);
+				if (!current) {
+					admitMeasurement();
+					required(context, "template preflight", ["preflight"]);
+				}
+				if (!profilesMatch || !status().retained) {
+					admitMeasurement();
+					required(context, "retained capacity preflight", ["preflight-retained"]);
+				}
 				checked = status();
 				if (!checked.sameInstallation || !checked.current || !checked.retained)
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");
 				context.receipt.preflight = "measured";
 			}
 		},
-		publish() {
+		publish(admitPublication: () => void): boolean {
 			const snapshot = exportSnapshot(root, source, checked);
 			const archiveFile = join(context.work, "revision-preflight-results");
 			writeFileSync(archiveFile, pack(snapshot, []), { mode: 0o600 });
 			context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archiveFile;
 			const payload = pack(snapshot, stored, archived.length ? undefined : active);
+			admitPublication();
 			if (payload !== encoded) {
 				const patch = join(context.work,"preflight-results.patch");
 				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:version},data:{"results.gz":payload}}),{mode:0o600});
 				try {
 					capture(context,"kubectl",[...kubectl,"patch","secret",resultSecret,"--type=merge","--patch-file",patch,"-o","name"], { secret: true });
 				} finally { rmSync(patch,{force:true}); }
+				return true;
 			}
+			return false;
 		},
 	};
 }
@@ -844,11 +857,11 @@ async function apply(context: Context): Promise<void> {
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
 	const admitWrite = (pending = false) => {
-		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? gate(context, pending) : [];
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
 		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
+		if (command === "deploy") prepareRelease(context, context.lane!);
 		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
 	};
@@ -859,20 +872,20 @@ async function apply(context: Context): Promise<void> {
 		} else {
 			const preflight = preparation(context);
 			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
-			syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
+			const confirmBaseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
 				(args, input) => capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true }),
 				() => {
 					if (preflight.ready) diff();
 					admitWrite(!preflight.ready);
 				},
 				(receipt) => { context.receipt.secretBaseline = receipt; });
-			if (!preflight.ready) {
-				admitWrite(true);
-				preflight.finish();
-			}
-			diff();
-			admitWrite();
-			preflight.publish();
+			const beforeWrite = (pending = false) => {
+				admitWrite(pending);
+				confirmBaseline();
+			};
+			preflight.finish(() => beforeWrite(true));
+			const resultPublished = preflight.publish(() => { diff(); beforeWrite(); });
+			if (resultPublished) beforeWrite();
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
 			required(context, "verify", ["verify"]);
