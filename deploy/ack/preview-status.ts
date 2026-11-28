@@ -47,13 +47,14 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (current === undefined) return { slot: "p1", state: "empty" };
 		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
 		if (current.deletionTimestamp) return { slot: "p1", state: "terminating" };
-		if (current.labels["agent-infra.agora.io/preview-status"] === "initializing")
+		if (current.labels["agent-infra.agora.io/preview-status"] !== "ready")
 			return { slot: "p1", state: "incomplete" };
-		function namespaceTransition(): "terminating" | "empty" | undefined {
+		function namespaceTransition(): "terminating" | "empty" | "incomplete" | undefined {
 			const live = readNamespace();
 			if (!live) return "empty";
 			if (live.name !== namespace || live.uid !== current?.uid || live.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
 			if (live.deletionTimestamp) return "terminating";
+			if (live.labels["agent-infra.agora.io/preview-status"] !== "ready") return "incomplete";
 		}
 		function readMarker() {
 			let object;
