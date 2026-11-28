@@ -341,6 +341,41 @@ describe("functional conversation screen", () => {
 		});
 	});
 
+	it("keeps the first draft editable while checking the owner's binding before creation", async () => {
+		const pending = deferred<Response>();
+		const { requests } = setup(
+			(request) => {
+				if (request.url.endsWith("/personal-runtime")) return pending.promise;
+				if (request.url.endsWith("/api/v2/agents/agent-1"))
+					return Response.json({
+						...agent,
+						capabilities: { ...agent.capabilities, modelSelection: true },
+					});
+			},
+			{
+				conversationId: undefined,
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		const input = await composer();
+		expect(input.disabled).toBe(false);
+		input.focus();
+		fireEvent.change(input, { target: { value: "first draft" } });
+		const send = screen.getByRole("button", {
+			name: "发送",
+		}) as HTMLButtonElement;
+		expect(send.disabled).toBe(true);
+		fireEvent.submit(input.closest("form")!);
+		expect(requests.some((request) => request.method === "POST")).toBe(false);
+		pending.resolve(Response.json({ revision: 0, services: [], target: null }));
+		await waitFor(() => expect(send.disabled).toBe(false));
+		expect(input.value).toBe("first draft");
+		expect(document.activeElement).toBe(input);
+	});
+
 	it("submits a personal message through a custom Agent with an unavailable hosted model catalog", async () => {
 		const { requests } = setup(
 			(request) => {

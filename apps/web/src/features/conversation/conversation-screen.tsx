@@ -349,9 +349,9 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 			agentQuery.data?.capabilities.modelSelection,
 	);
 	const available =
-		!checkingModelSelection &&
 		agentQuery.data?.managementStatus === "available" &&
 		(personalRuntime || agentQuery.data.serviceAvailability === "ready");
+	const canCreate = available && !checkingModelSelection;
 	// 「刷新 Agent 状态」是用户发起的读取（#3419 N14-12）：读取中按钮可聚焦地禁用并显示读取中，失败显示
 	// 一行说明直到下一次读到 Agent；回到标签页、轮询等后台重读不算。记录按 Agent 读取范围保存。
 	const agentRefresh = useMemo(() => ({ queryKey }), [queryKey]);
@@ -424,7 +424,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 	});
 	/** send=true 表示由新会话页的 composer 提交：创建成功后用原草稿发送首条消息。 */
 	function startCreate(send: boolean) {
-		if (creation.create())
+		if (canCreate && creation.create())
 			createIntent.current =
 				conversationId === undefined ? { send } : undefined;
 	}
@@ -563,7 +563,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 						<Button
 							ref={newConversationButton}
 							variant="outline"
-							disabled={!available || selfManaged || creation.busy}
+							disabled={!canCreate || selfManaged || creation.busy}
 							// 创建进行中是可聚焦的禁用，焦点留在「新会话」上（#3242 K7-02）。
 							focusableWhenDisabled={creation.busy}
 							onClick={() => startCreate(false)}
@@ -599,6 +599,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 							{...props}
 							agent={agent}
 							available={available}
+							checkingModelSelection={checkingModelSelection}
 							onDenied={deny}
 							refreshAgent={() => void agentQuery.refetch()}
 							verifyAgent={verifyAgent}
@@ -626,6 +627,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 							<NewConversationComposer
 								agent={agent}
 								available={available}
+								canCreate={canCreate}
 								creation={creation}
 								draft={newDraft}
 								onDraftChange={setNewDraft}

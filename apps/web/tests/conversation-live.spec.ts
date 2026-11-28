@@ -19,7 +19,7 @@ import {
 } from "../src/features/conversation/conversation-test-fixtures";
 import { keepConversationStreamOpen } from "./conversation-stream";
 import { controlledFileLimits, isFileLimitsRequest } from "./file-limits";
-import { expectFocusSettled } from "./page-health";
+import { expectFocusSettled, holdRequests } from "./page-health";
 import { duplicateControlNames } from "./page-hygiene";
 import {
 	expectCleanPage,
@@ -32,6 +32,7 @@ const agentId = "agent-1";
 const conversationId = "conversation-live-1";
 const executionId = "execution-live-1";
 const messageId = "message-live-1";
+const unboundRuntime = { revision: 0, target: null, services: [] };
 
 function event(
 	type: "text.delta" | "execution.status",
@@ -1322,6 +1323,7 @@ test("clears a loaded execution after 404 and recovers without resending", async
 	const streamCursors: (string | null)[] = [];
 	const oldSummary = "已读取的历史执行摘要";
 	const newSummary = "重新读取的执行摘要";
+	const bindingPath = `/api/v2/agents/${agentId}/personal-runtime`;
 	await keepConversationStreamOpen(page);
 	await page.route(/\/api\/v[12]\//, async (route) => {
 		const request = route.request();
@@ -1337,6 +1339,8 @@ test("clears a loaded execution after 404 and recovers without resending", async
 			await route.fulfill({ json: ownerSession() });
 		} else if (url.pathname === `/api/v2/agents/${agentId}`) {
 			await route.fulfill({ json: activeAgent() });
+		} else if (url.pathname === bindingPath) {
+			await route.fulfill({ json: unboundRuntime });
 		} else if (url.pathname === `/api/v2/conversations/${conversationId}`) {
 			historyReads += 1;
 			await route.fulfill({
@@ -1372,9 +1376,19 @@ test("clears a loaded execution after 404 and recovers without resending", async
 			await route.fulfill({ json: { items: [], nextCursor: null } });
 		}
 	});
+	const binding = await holdRequests(page, "GET", bindingPath);
 	await page.goto(
 		`/agents/${agentId}/conversations?conversation=${conversationId}`,
 	);
+	await expect.poll(binding.held).toBe(1);
+	await expect.poll(() => streamCursors).toEqual(["live-cursor-1"]);
+	const input = page.getByRole("textbox", { name: "消息", exact: true });
+	const send = page.getByRole("button", { name: "发送", exact: true });
+	await input.fill("保留的草稿");
+	await expect(send).toBeDisabled();
+	binding.release();
+	await expect(send).toBeEnabled();
+	await expect(input).toBeFocused();
 	await page.getByRole("button", { name: /^查看执行详情/ }).click();
 	await expect(page.getByText(oldSummary, { exact: true })).toBeVisible();
 	missing = true;
@@ -2131,6 +2145,11 @@ for (const source of ["standard", "custom"] as const) {
 					});
 				if (request.method() !== "GET")
 					writes.push({ path, body: request.postDataJSON() });
+				if (
+					request.method() === "GET" &&
+					path === `/api/v2/agents/${agentId}/personal-runtime`
+				)
+					return route.fulfill({ json: unboundRuntime });
 				if (request.method() === "GET" && path.endsWith("/session"))
 					await route.fulfill({
 						json: BrowserSessionProjectionV1Schema.parse(ownerSession()),
@@ -2946,6 +2965,7 @@ for (const failure of ["401", "404", "invalid"] as const)
 			},
 		});
 		const selectionPath = `/api/v1/conversations/${conversationId}/model-selection`;
+		const bindingPath = `/api/v2/agents/${agentId}/personal-runtime`;
 		let selection: "ok" | "503" | "network" | typeof failure = "ok";
 		let selectionReads = 0;
 		const writes: string[] = [];
@@ -2977,6 +2997,7 @@ for (const failure of ["401", "404", "invalid"] as const)
 				});
 			if (path === `/api/v2/agents/${agentId}`)
 				return route.fulfill({ json: agent });
+			if (path === bindingPath) return route.fulfill({ json: unboundRuntime });
 			if (path.endsWith("/native-metadata"))
 				return route.fulfill({
 					json: {
@@ -3049,6 +3070,7 @@ for (const failure of ["401", "404", "invalid"] as const)
 		await input.fill("保留的草稿");
 		await expect(send).toBeEnabled();
 		await input.focus();
+		const binding = await holdRequests(page, "GET", bindingPath);
 		const reread = async () => {
 			const before = selectionReads;
 			await page.evaluate(() =>
@@ -3067,6 +3089,8 @@ for (const failure of ["401", "404", "invalid"] as const)
 			await expect(input).toHaveValue("保留的草稿");
 			await expect(input).toBeFocused();
 		}
+		await expect.poll(binding.held).toBeGreaterThan(0);
+		binding.release();
 		selection = failure;
 		await reread();
 		await expect(modelTrigger).toHaveCount(0);
