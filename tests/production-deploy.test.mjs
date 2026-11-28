@@ -18,10 +18,6 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
-import {
-	restoreSecretBaseline,
-	syncSecretBaseline,
-} from "../deploy/ack/secret-baseline.ts";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	acceptOutcome,
@@ -38,6 +34,10 @@ import {
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
+import {
+	restoreSecretBaseline,
+	syncSecretBaseline,
+} from "../deploy/ack/secret-baseline.ts";
 
 const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
