@@ -60,8 +60,9 @@ function fixture(t, history, values) {
 	};
 	let version = 11;
 	let namespaceUid = "first-slot";
+	let terminating = false;
 	let patchPath;
-	let marker = { state: "initializing" };
+	let marker = { state: "initializing", freshDestroy: "true" };
 	const priorAttempt = {
 		id: Number(next.runId),
 		run_attempt: Number(next.attempt),
@@ -71,6 +72,23 @@ function fixture(t, history, values) {
 		path: workflow,
 		event: "workflow_dispatch",
 		head_branch: "main",
+	};
+	const backupName = "p1-certificate-backup";
+	const control = "agent-infra-preview-control";
+	const backup = {
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name: backupName,
+			namespace: control,
+			uid: "control-object",
+			resourceVersion: "3",
+			annotations: {
+				"agent-infra.agora.io/certificate-backup": "p1",
+				other: "retained",
+			},
+		},
+		data: { "certificate.json": "c3ludGhldGlj" },
 	};
 	const execute = (tool, args) => {
 		actions.push([tool, ...args]);
@@ -96,7 +114,31 @@ function fixture(t, history, values) {
 			if (!values[revision]) throw new Error("private raw error or secret");
 			return JSON.stringify(values[revision]);
 		}
-		if (tool === "kubectl" && args.includes("namespace")) return namespaceUid;
+		if (tool === "kubectl" && args.includes(backupName))
+			return JSON.stringify(backup);
+		if (tool === "kubectl" && args.includes("replace")) {
+			const path = args[args.indexOf("-f") + 1];
+			assert.equal(statSync(path).mode & 0o777, 0o600);
+			const next = JSON.parse(readFileSync(path, "utf8"));
+			assert.equal(next.metadata.uid, backup.metadata.uid);
+			assert.equal(
+				next.metadata.resourceVersion,
+				backup.metadata.resourceVersion,
+			);
+			assert.deepEqual(next.data, backup.data);
+			assert.equal(next.metadata.annotations.other, "retained");
+			backup.metadata = { ...next.metadata, resourceVersion: "4" };
+			return backupName;
+		}
+		if (tool === "kubectl" && args.includes("namespace"))
+			return JSON.stringify({
+				metadata: {
+					name: ns,
+					uid: namespaceUid,
+					labels: { "agent-infra.agora.io/environment": "p1" },
+					deletionTimestamp: terminating ? "2026-01-01T00:00:00Z" : undefined,
+				},
+			});
 		assert.ok(
 			tool === "kubectl" &&
 				args.includes("preview-slot-status") &&
@@ -139,6 +181,9 @@ function fixture(t, history, values) {
 		set namespaceUid(value) {
 			namespaceUid = value;
 		},
+		set terminating(value) {
+			terminating = value;
+		},
 		get patchPath() {
 			return patchPath;
 		},
@@ -169,6 +214,7 @@ test("recovery cannot publish revision 6 or steal the live lock while a writer u
 	const version = f.run("changing");
 	assert.deepEqual(f.marker, {
 		state: "changing",
+		freshDestroy: "true",
 		runId: next.runId,
 		attempt: next.attempt,
 	});
@@ -292,7 +338,7 @@ test("a replacement slot cannot be marked changing by a writer authorized for it
 	f.namespaceUid = "replacement";
 	assert.throws(() => f.run("changing"), /PREVIEW_/);
 	assert.ok(!f.actions.some(([, ...args]) => args.includes("patch")));
-	assert.deepEqual(f.marker, { state: "initializing" });
+	assert.deepEqual(f.marker, { state: "initializing", freshDestroy: "true" });
 	f.namespaceUid = "first-slot";
 	f.run("changing");
 	assert.equal(existsSync(f.patchPath), false);
@@ -311,4 +357,43 @@ test("only a never-deployed slot permits destroy without retained Helm history",
 	deployed.run("reconcile", deployed.run("changing"));
 	deployed.run("destroying");
 	assert.equal(deployed.marker.freshDestroy, "false");
+});
+
+test("first Helm intent consumes the fresh-slot proof, recovery accepts a newer deployed revision, and terminating UIDs reject writers", (t) => {
+	const f = fixture(
+		t,
+		[
+			{ revision: 4, status: "pending-upgrade" },
+			{ revision: 5, status: "deployed" },
+		],
+		{ 5: { previewSlot: old } },
+	);
+	const version = f.run("changing");
+	assert.equal(f.marker.freshDestroy, "true");
+	const nextVersion = f.run("helm-start", version);
+	assert.equal(f.marker.freshDestroy, "false");
+	f.run("reconcile", nextVersion);
+	assert.equal(f.marker.revision, "5");
+	f.terminating = true;
+	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	assert.equal(f.marker.state, "deployed");
+});
+
+test("the confirmed destroy writer retains certificate data and CAS records only the original UID, then blocks ordinary recovery", (t) => {
+	const f = fixture(t, [], {});
+	assert.equal(f.run("destroy-receipt"), "no");
+	assert.throws(() => f.run("record-destroy"), /PREVIEW_/);
+	const version = f.run("destroying");
+	assert.equal(f.run("record-destroy", version), "yes");
+	assert.equal(f.run("destroy-receipt"), "yes");
+	f.env.AGENT_INFRA_PREVIEW_NAMESPACE_UID = "second-slot";
+	assert.equal(f.run("destroy-receipt"), "no");
+	f.env.AGENT_INFRA_PREVIEW_NAMESPACE_UID = "first-slot";
+	f.priorAttempt.status = "completed";
+	for (const phase of ["changing", "reconcile"])
+		assert.throws(() => f.run(phase), /PREVIEW_/);
+	assert.equal(
+		f.actions.filter(([, ...args]) => args.includes("replace")).length,
+		1,
+	);
 });

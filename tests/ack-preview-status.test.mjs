@@ -73,8 +73,8 @@ else if (req.includes("secret preview-slot-status")) {
   data=state.secret; if (state.nextSecret) {state.secret=state.nextSecret; delete state.nextSecret;fs.writeFileSync(file, JSON.stringify(state));}
 } else if (req.startsWith("--raw /apis/apps/v1/namespaces/${ns}/")) {
  const [,kind,name]=req.match(/(deployments|statefulsets)\\/([^/]+)\\/status$/) || [];
- if (!state.names.includes(name)) process.exit(8);
- data={metadata:{name,namespace:"${ns}",generation:2},spec:{replicas:2},status:{observedGeneration:2,readyReplicas:1},internal:"PRIVATE-CANARY"};
+ if (!state.names.includes(name) || state.workloadError) process.exit(8);
+ data={metadata:{name,namespace:"${ns}",generation:2},spec:{replicas:2},status:{observedGeneration:state.stale ? 1 : 2,readyReplicas:1},internal:"PRIVATE-CANARY"};
 } else process.exit(9);
 if (data === "forbidden") {console.error("PRIVATE-CANARY"); process.exit(1);}
 if (data) console.log(JSON.stringify(data));
@@ -245,4 +245,31 @@ test("the final read reports a confirmed in-flight transition in the same slot",
 		() => run(t, { namespace, secret, names, nextNamespace }),
 		/PREVIEW_STATUS_UNAVAILABLE/,
 	);
+});
+
+test("an unavailable or stale workload can still confirm a same-UID transition", (t) => {
+	const changed = {
+		...secret,
+		metadata: { ...secret.metadata, resourceVersion: "5" },
+		data: { state: field("changing") },
+	};
+	const deleting = {
+		metadata: { ...namespace.metadata, deletionTimestamp: createdAt },
+	};
+	for (const failure of [{ workloadError: true }, { stale: true }]) {
+		assert.deepEqual(
+			run(t, { namespace, secret, names, nextSecret: changed, ...failure })
+				.result,
+			{ slot: "p1", state: "incomplete" },
+		);
+		assert.deepEqual(
+			run(t, { namespace, secret, names, nextNamespace: deleting, ...failure })
+				.result,
+			{ slot: "p1", state: "terminating" },
+		);
+		assert.throws(
+			() => run(t, { namespace, secret, names, ...failure }),
+			/PREVIEW_STATUS_UNAVAILABLE/,
+		);
+	}
 });

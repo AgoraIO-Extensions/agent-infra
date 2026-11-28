@@ -63,22 +63,27 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const { branch, sourceSha } = previewSource(field("branch"), field("sourceSha"));
 		const { runId, attempt } = previewRun(field("runId"), field("attempt"));
 		const workloads: Record<string, { ready: number; desired: number }> = {};
-		for (const name of [...deployments, "agent-infra-postgres"]) {
-			const resource = name === "agent-infra-postgres" ? "statefulsets" : "deployments";
-			const live = get("--raw", "/apis/apps/v1/namespaces/" + namespace + "/" + resource + "/" + name + "/status");
-			const desired = live?.spec?.replicas;
-			const ready = live?.status?.readyReplicas ?? 0;
-			if (!live || live.metadata.name !== name || live.metadata.namespace !== namespace ||
-				typeof desired !== "number" || !Number.isSafeInteger(desired) || desired < 0 || !Number.isSafeInteger(ready) || ready < 0 ||
-				!Number.isSafeInteger(live.metadata.generation) || live.status?.observedGeneration !== live.metadata.generation) throw new Error();
-			workloads[name] = { ready, desired };
+		let complete = true;
+		try {
+			for (const name of [...deployments, "agent-infra-postgres"]) {
+				const resource = name === "agent-infra-postgres" ? "statefulsets" : "deployments";
+				const live = get("--raw", "/apis/apps/v1/namespaces/" + namespace + "/" + resource + "/" + name + "/status");
+				const desired = live?.spec?.replicas;
+				const ready = live?.status?.readyReplicas ?? 0;
+				if (!live || live.metadata.name !== name || live.metadata.namespace !== namespace ||
+					typeof desired !== "number" || !Number.isSafeInteger(desired) || desired < 0 || !Number.isSafeInteger(ready) || ready < 0 ||
+					!Number.isSafeInteger(live.metadata.generation) || live.status?.observedGeneration !== live.metadata.generation) throw new Error();
+				workloads[name] = { ready, desired };
+			}
+		} catch {
+			complete = false;
 		}
 		// Reject a sample crossing a deployment, namespace recreation or destroy.
-		const finalMarker = readMarker();
 		const finalNamespace = readNamespace();
 		if (current.uid !== finalNamespace?.uid || finalNamespace?.name !== namespace ||
 			finalNamespace.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
 		if (finalNamespace.deletionTimestamp) return { slot: "p1", state: "terminating" };
+		const finalMarker = readMarker();
 		if (!finalMarker) return { slot: "p1", state: "incomplete" };
 		if (finalMarker.metadata.name !== secretName || finalMarker.metadata.namespace !== namespace) throw new Error();
 		if (marker.metadata.resourceVersion !== finalMarker.metadata.resourceVersion) {
@@ -86,6 +91,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			if (["initializing", "changing"].includes(state)) return { slot: "p1", state: "incomplete" };
 			throw new Error();
 		}
+		if (!complete) throw new Error();
 		const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
 		return {
 			slot: "p1", state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
