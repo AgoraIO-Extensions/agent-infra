@@ -229,6 +229,7 @@ type PageState = {
 	>;
 	activeFrame?: Frame;
 	selectedFiles: Set<SelectedFormFile>;
+	selectedDocument?: string;
 };
 
 function releaseSelectedFiles(state: PageState) {
@@ -254,6 +255,75 @@ function captureSelectedFile(
 			return null;
 		return { input: node, file };
 	}, descriptor);
+}
+
+async function syncFormDocument(state: PageState) {
+	const session = await state.page.context().newCDPSession(state.page);
+	try {
+		const { frameTree } = await session.send("Page.getFrameTree");
+		const id = frameTree.frame.loaderId;
+		if (!id)
+			throw new BrowserActionRejectedError("BROWSER_ELEMENT_REFERENCE_STALE");
+		if (state.selectedDocument !== id) {
+			releaseSelectedFiles(state);
+			state.selectedDocument = id;
+		}
+	} finally {
+		await session.detach();
+	}
+}
+
+/** Every populated file control in the submitted form must still contain its authorized native File. */
+async function formFileAuthority(
+	state: PageState,
+	target: ObservedElement,
+	selecting: boolean,
+) {
+	const records = [...state.selectedFiles];
+	const selected = await target.evaluate(
+		(node, { selections, selecting }) => {
+			if (!("form" in node) || !node.form) return null;
+			const indices: number[] = [];
+			for (let i = 0; i < node.form.elements.length; i++) {
+				const input = node.form.elements.item(i);
+				if (
+					!input ||
+					input.tagName !== "INPUT" ||
+					input.type !== "file" ||
+					!input.files ||
+					(selecting && input === node)
+				)
+					continue;
+				for (const file of Array.from(input.files)) {
+					const index = selections.findIndex(
+						(s) => !!s && s.input === input && s.file === file,
+					);
+					if (index < 0) return null;
+					indices.push(index);
+				}
+			}
+			return indices;
+		},
+		{ selections: records.map((r) => r.selection), selecting },
+	);
+	if (!selected)
+		throw new BrowserActionRejectedError("BROWSER_UPLOAD_FILE_UNAUTHORIZED");
+	return () => {
+		for (const index of selected) {
+			const check = records[index]?.revalidate;
+			if (!check)
+				throw new BrowserActionRejectedError(
+					"BROWSER_UPLOAD_FILE_UNAUTHORIZED",
+				);
+			try {
+				check();
+			} catch {
+				throw new BrowserActionRejectedError(
+					"BROWSER_UPLOAD_FILE_UNAUTHORIZED",
+				);
+			}
+		}
+	};
 }
 
 class BrowserActionRejectedError extends Error {
@@ -442,10 +512,7 @@ function pageStateFor(
 	page.on("framenavigated", (frame: Frame) => {
 		state.revision += 1;
 		releaseElements(state);
-		if (frame === page.mainFrame()) {
-			state.activeFrame = undefined;
-			releaseSelectedFiles(state);
-		}
+		if (frame === page.mainFrame()) state.activeFrame = undefined;
 	});
 	page.on("close", () => {
 		releaseElements(state);
@@ -1424,37 +1491,11 @@ export function createBrowserObserveControllerV1(input: {
 					locator &&
 					(request.kind === "click" || request.kind === "press")
 				) {
-					const validations: Array<() => void> = [];
-					for (const { selection, revalidate } of state.selectedFiles) {
-						const match = await locator.evaluate((node, selected) => {
-							if (
-								!selected ||
-								!("form" in node) ||
-								!("form" in selected.input) ||
-								node.form !== selected.input.form
-							)
-								return "other";
-							return "files" in selected.input &&
-								selected.input.files?.[0] === selected.file
-								? "selected"
-								: "changed";
-						}, selection);
-						if (match === "changed")
-							throw new BrowserActionRejectedError(
-								"BROWSER_UPLOAD_FILE_UNAUTHORIZED",
-							);
-						if (match === "selected" && revalidate)
-							validations.push(revalidate);
-					}
+					await syncFormDocument(state);
+					const checkFiles = await formFileAuthority(state, locator, false);
 					const validateSubmission = () => {
 						revalidate?.();
-						try {
-							for (const validate of validations) validate();
-						} catch {
-							throw new BrowserActionRejectedError(
-								"BROWSER_UPLOAD_FILE_UNAUTHORIZED",
-							);
-						}
+						checkFiles();
 					};
 					const receipt = await withFormSubmission(
 						state,
@@ -1588,6 +1629,16 @@ export function createBrowserObserveControllerV1(input: {
 									throw new BrowserActionRejectedError(
 										"BROWSER_UPLOAD_FILE_REQUIRED",
 									);
+								await syncFormDocument(state);
+								const checkFiles = await formFileAuthority(
+									state,
+									locator,
+									true,
+								);
+								const validateUpload = () => {
+									revalidateFile?.();
+									checkFiles();
+								};
 								const descriptor = file.descriptor;
 								let selection: SelectedFormFile["selection"] | undefined;
 								try {
@@ -1596,7 +1647,7 @@ export function createBrowserObserveControllerV1(input: {
 										locator,
 										authorizedFormUrl,
 										selectFile,
-										revalidateFile,
+										validateUpload,
 										observeReceipt,
 										async () => {
 											selection = await captureSelectedFile(
