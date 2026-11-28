@@ -44,9 +44,25 @@ function fixture(t, history, values) {
 			inputs: { branch: next.branch, source_sha: next.sourceSha },
 		}),
 	);
+	const planned = join(dir, "planned-objects");
+	writeFileSync(
+		planned,
+		"ImageCache.eci.alibabacloud.com agent-infra-preview-p1-cache-first\n",
+	);
+	const certReceipt = join(dir, "certificate-receipt.json");
+	const verified = {
+		uid: "control-object",
+		resourceVersion: "3",
+		state: "saved",
+		sourceNamespaceUid: "first-slot",
+	};
+	writeFileSync(certReceipt, JSON.stringify(verified));
 	const actions = [];
 	const env = {
 		AGENT_INFRA_KUBECONFIG: "configured",
+		AGENT_INFRA_PREVIEW_FIRST_INSTALL: "true",
+		AGENT_INFRA_PREVIEW_OBJECTS: planned,
+		AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT: certReceipt,
 		AGENT_INFRA_PREVIEW_NAMESPACE_UID: "first-slot",
 		AGENT_INFRA_RELEASE_FILE: releaseFile,
 		GITHUB_EVENT_PATH: eventFile,
@@ -61,6 +77,7 @@ function fixture(t, history, values) {
 	let version = 11;
 	let namespaceUid = "first-slot";
 	let terminating = false;
+	let stage = "ready";
 	let patchPath;
 	let marker = { state: "initializing", freshDestroy: "true" };
 	const priorAttempt = {
@@ -88,7 +105,11 @@ function fixture(t, history, values) {
 				other: "retained",
 			},
 		},
-		data: { "certificate.json": "c3ludGhldGlj" },
+		data: {
+			"certificate.json": Buffer.from(
+				JSON.stringify({ sourceNamespaceUid: "first-slot" }),
+			).toString("base64"),
+		},
 	};
 	const execute = (tool, args) => {
 		actions.push([tool, ...args]);
@@ -135,7 +156,10 @@ function fixture(t, history, values) {
 				metadata: {
 					name: ns,
 					uid: namespaceUid,
-					labels: { "agent-infra.agora.io/environment": "p1" },
+					labels: {
+						"agent-infra.agora.io/environment": "p1",
+						"agent-infra.agora.io/preview-status": stage,
+					},
 					deletionTimestamp: terminating ? "2026-01-01T00:00:00Z" : undefined,
 				},
 			});
@@ -170,6 +194,13 @@ function fixture(t, history, values) {
 		return String(++version);
 	};
 	return {
+		backup,
+		certReceipt,
+		verified,
+		planned,
+		set stage(value) {
+			stage = value;
+		},
 		releaseFile,
 		eventFile,
 		actions,
@@ -359,7 +390,7 @@ test("only a never-deployed slot permits destroy without retained Helm history",
 	assert.equal(deployed.marker.freshDestroy, "false");
 });
 
-test("first Helm intent consumes the fresh-slot proof, recovery accepts a newer deployed revision, and terminating UIDs reject writers", (t) => {
+test("first Helm intent durably records planned resources before any release is observed; recovery publishes the newer deployed revision", (t) => {
 	const f = fixture(
 		t,
 		[
@@ -371,7 +402,8 @@ test("first Helm intent consumes the fresh-slot proof, recovery accepts a newer 
 	const version = f.run("changing");
 	assert.equal(f.marker.freshDestroy, "true");
 	const nextVersion = f.run("helm-start", version);
-	assert.equal(f.marker.freshDestroy, "false");
+	assert.equal(f.marker.freshDestroy, "true");
+	assert.match(f.marker.plannedObjects, /p1-cache-first/);
 	f.run("reconcile", nextVersion);
 	assert.equal(f.marker.revision, "5");
 	f.terminating = true;
@@ -396,4 +428,57 @@ test("the confirmed destroy writer retains certificate data and CAS records only
 		f.actions.filter(([, ...args]) => args.includes("replace")).length,
 		1,
 	);
+});
+
+test("only a ready slot accepts normal writers; accumulated object names survive interrupted and subsequent Helm writes", (t) => {
+	const f = fixture(t, [], {});
+	f.stage = "initializing";
+	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	f.stage = "ready";
+	const first = f.run("helm-start", f.run("changing"));
+	assert.equal(f.marker.freshDestroy, "true");
+	f.priorAttempt.status = "completed";
+	const next = f.run("changing");
+	writeFileSync(
+		f.planned,
+		"ClusterRole.rbac.authorization.k8s.io agent-infra-preview-p1-operations\n",
+	);
+	f.env.AGENT_INFRA_PREVIEW_FIRST_INSTALL = "false";
+	f.run("helm-start", next);
+	assert.equal(f.marker.freshDestroy, "false");
+	assert.match(f.marker.plannedObjects, /p1-cache-first/);
+	assert.match(f.marker.plannedObjects, /p1-operations/);
+	assert.throws(() => f.run("reconcile", first), /PREVIEW_/);
+});
+
+test("recording requires the verified exact certificate object, archive and UID; only proven fresh slots can lack issued TLS", (t) => {
+	for (const scenario of [
+		"missing-receipt",
+		"changed-backup",
+		"missing-archive",
+		"wrong-source",
+		"fresh",
+	]) {
+		const f = fixture(t, [], {});
+		const version = f.run("destroying");
+		if (scenario === "missing-receipt") rmSync(f.certReceipt);
+		if (scenario === "changed-backup") f.backup.metadata.resourceVersion = "4";
+		if (scenario === "wrong-source")
+			f.backup.data["certificate.json"] = Buffer.from(
+				'{"sourceNamespaceUid":"other"}',
+			).toString("base64");
+		if (scenario === "missing-archive" || scenario === "fresh")
+			f.backup.data = {};
+		if (scenario === "fresh") {
+			writeFileSync(
+				f.certReceipt,
+				JSON.stringify({ ...f.verified, state: "never-issued" }),
+			);
+			assert.equal(f.run("record-destroy", version), "yes");
+			assert.equal(f.run("destroy-receipt"), "yes");
+		} else {
+			assert.throws(() => f.run("record-destroy", version), /PREVIEW_/);
+			assert.equal(f.run("destroy-receipt"), "no");
+		}
+	}
 });
