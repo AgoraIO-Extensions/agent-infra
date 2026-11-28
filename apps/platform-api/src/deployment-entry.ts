@@ -32,6 +32,7 @@ import {
 	createProductionNativeMetadataReaderFromWorkerV1,
 	inspectProductionRelayKeyPolicyV1,
 	mergeProductionPlatformApiDeploymentPortsV1,
+	type ProductionPlatformApiInputV1,
 	resolveDeploymentSkillAgentVersionV1,
 } from "./deployment.js";
 import {
@@ -532,12 +533,7 @@ export function createPlatformApiAssemblyInput() {
 				}
 			: undefined);
 	const configuredApiInput = mergeProductionPlatformApiDeploymentPortsV1({
-		apiInput: {
-			...apiInput,
-			...(nativeMetadataWorker
-				? { browserHandoffWorker: nativeMetadataWorker }
-				: {}),
-		},
+		apiInput,
 		employeeWecomAuthority,
 		...(customAgentGateway !== undefined ? { customAgentGateway } : {}),
 		...(modelSelection !== undefined ? { modelSelection } : {}),
@@ -561,7 +557,7 @@ export function createPlatformApiAssemblyInput() {
 		...(providerImport !== undefined ? { providerImport } : {}),
 		...(fileDeployment !== undefined ? { files: fileDeployment } : {}),
 	});
-	return createProductionPlatformApiAssemblyInputV1({
+	const productionInput: ProductionPlatformApiInputV1 = {
 		...configuredApiInput,
 		committedModelBinding:
 			manualStandardTemplateRelease?.readCommittedModelBinding ??
@@ -709,5 +705,9 @@ export function createPlatformApiAssemblyInput() {
 		...(applicationCredentialDelivery ? { applicationCredentialDelivery } : {}),
 		databaseUrl: configuredDatabaseUrl,
 		identity: browser.identity,
-	});
+	};
+	return createProductionPlatformApiAssemblyInputV1(
+		productionInput,
+		nativeMetadataWorker,
+	);
 }

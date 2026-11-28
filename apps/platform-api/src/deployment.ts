@@ -402,6 +402,7 @@ export function mergeProductionPlatformApiDeploymentPortsV1(input: {
 
 export function createProductionPlatformApiAssemblyInputV1(
 	input: ProductionPlatformApiInputV1,
+	browserHandoffWorker = input.nativeMetadataWorker,
 ): PlatformApiAssemblyInput {
 	const committedModelBinding = input.committedModelBinding;
 	if (input.modelDirectory !== undefined && input.modelSelection !== undefined)
@@ -821,6 +822,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 			? { savedKeyCandidates: input.savedKeyCandidates }
 			: {}),
 		...(input.nativeMetadata ? { nativeMetadata: input.nativeMetadata } : {}),
+		...(browserHandoffWorker ? { browserHandoffWorker } : {}),
 		...(input.nativeMetadataWorker
 			? { nativeMetadataWorker: input.nativeMetadataWorker }
 			: {}),
