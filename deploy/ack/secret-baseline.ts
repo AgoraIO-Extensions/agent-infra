@@ -82,7 +82,7 @@ export function syncSecretBaseline(
 		// The API acknowledged the write. Keep its digests even if the following GET fails.
 		record({ updated, removed, readbackVerified: false });
 	}
-	const live = changed ? readCluster(kubectl)?.files : stored?.files;
+	const live = readCluster(kubectl)?.files;
 	if (!live || Object.keys(live).length !== Object.keys(wanted).length || Object.keys(wanted).some(path => wanted[path] !== live[path]))
 		throw new Error("cluster secret baseline differs from the deployment repository");
 	record({ updated, removed, readbackVerified: true });

@@ -470,6 +470,7 @@ case "$*" in
   *"get secret production-secret-baseline"*) if [[ -f ${JSON.stringify(clusterBaseline)} ]]; then
     if [[ "\${FAIL_BASELINE_READBACK:-}" == 1 ]]; then exit 1; fi
     cat ${JSON.stringify(clusterBaseline)}
+    if [[ "\${REMOVE_AFTER_BASELINE_READ:-}" == 1 ]]; then rm ${JSON.stringify(clusterBaseline)}; fi
   fi ;;
   *"--field-manager=secret-baseline"*) cat > ${JSON.stringify(clusterBaseline)}
     if [[ "\${PATCH_ONLY:-}" == 1 ]]; then node -e 'if (!require(process.argv[1]).metadata.resourceVersion) process.exit(1)' ${JSON.stringify(clusterBaseline)} || exit 1; fi
@@ -1522,4 +1523,32 @@ test("#4562 an execution starting during the registry diff refuses both the base
 		h.calls().map((call) => call.split(" ")[2]),
 		["diff", "gate"],
 	);
+});
+
+test("#4562 an initially unchanged baseline removed after its first read stops Apply", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const key = syntheticSecret.toString("base64");
+	const files = { "config/api/key": key, "material/key": key };
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "1" },
+			data: {
+				"files.json": Buffer.from(JSON.stringify(files)).toString("base64"),
+			},
+		}),
+	);
+	assert.equal(
+		h.run("apply", {
+			DEPLOY_COMMAND: "deploy",
+			PLANNED_HELM_COMMIT: helmSha,
+			REMOVE_AFTER_BASELINE_READ: "1",
+		}),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline?.readbackVerified, undefined);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
 });
