@@ -448,9 +448,10 @@ case "$*" in
   *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
     ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
     quarantine) echo agent-infra-deploy-logs/production-deployer/ ;;
+    foreign) echo agent-infra-deploy-logs/other/deploy-executor-logs ;;
     absent) true ;;
     esac ;;
-  *"auth can-i list secrets -n agent-infra-deploy-logs"*) [[ "$(cat ${JSON.stringify(logState)})" == ready ]] && echo yes || exit 1 ;;
+  *"auth can-i list secrets -n agent-infra-deploy-logs"*) [[ "$LOG_LIST_ALLOWED" == yes || "$(cat ${JSON.stringify(logState)})" == ready ]] && echo yes || exit 1 ;;
   *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
     case "$*" in
     *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
@@ -458,7 +459,7 @@ case "$*" in
     esac ;;
   *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)}; ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
-  *apply*) cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
+  *apply*) [[ "$FAIL_LOG_SAVE" != yes ]] || exit 1; cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
 esac`,
 	);
 	stub(
@@ -704,6 +705,36 @@ test("quarantine after the command starts fails the receipt without writing a le
 	assert.equal(h.receipt().log, undefined);
 	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
 	assert.throws(h.logSecret, { code: "ENOENT" });
+});
+
+test("log permissions alone do not establish ownership and readiness", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	for (const state of ["quarantine", "foreign", "absent"]) {
+		h.setLogState(state);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "status",
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				LOG_LIST_ALLOWED: "yes",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	}
+	assert.deepEqual(h.calls(), []);
+});
+
+test("unconfirmed dedicated log writes fail the receipt after a completed command", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status", FAIL_LOG_SAVE: "yes" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	assert.equal(h.receipt().log, undefined);
+	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
 });
 
 test("dedicated identity enumerates log Secrets only in its log namespace", (t) => {

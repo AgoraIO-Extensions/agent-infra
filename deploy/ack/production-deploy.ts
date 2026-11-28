@@ -515,15 +515,13 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 
 function resolveLogNamespace(context: Context): string {
 	try {
-		if (context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account") {
-			const allowed = capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]);
-			if (allowed.trim() === "yes") return logNamespace;
-		} else {
-			const state = capture(context, "kubectl", ["--request-timeout=30s", "get", "namespace", logNamespace, "--ignore-not-found",
-				"-o", 'go-template={{.metadata.name}}/{{index .metadata.labels "agent-infra.agora.io/log-owner"}}/{{index .metadata.labels "agent-infra.agora.io/role"}}',
-			]).trim();
-			if (state === logNamespace + "/production-deployer/deploy-executor-logs") return logNamespace;
-			if (!state && context.initialLogNamespace !== logNamespace) return secretNamespace;
+		const dedicated = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
+		const state = capture(context, "kubectl", ["--request-timeout=30s", "get", "namespace", logNamespace, "--ignore-not-found",
+			"-o", 'go-template={{.metadata.name}}/{{index .metadata.labels "agent-infra.agora.io/log-owner"}}/{{index .metadata.labels "agent-infra.agora.io/role"}}',
+		]).trim();
+		if (!state && !dedicated && context.initialLogNamespace !== logNamespace) return secretNamespace;
+		if (state === logNamespace + "/production-deployer/deploy-executor-logs") {
+			if (!dedicated || capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]).trim() === "yes") return logNamespace;
 		}
 	} catch { /* Failed state reads also stop the run. */ }
 	throw new DeployError("DEPLOY_LOG_STORAGE_UNAVAILABLE", "restore the dedicated log installation before continuing");
@@ -738,14 +736,15 @@ function storeLog(context: Context): void {
 	const run = context.receipt.run;
 	if (!run || !context.initialLogNamespace) return;
 	const name = `deploy-log-${run.id}-${run.attempt}-${context.phase}`;
-	// A Secret holds at most 1 MiB; keep the tail of the output that fits.
-	const full = readFileSync(context.log);
-	let compressed = gzipSync(full);
-	for (let keep = 2 * 1024 * 1024; compressed.length > 700 * 1024 && keep >= 64 * 1024; keep /= 2)
-		compressed = gzipSync(full.subarray(Math.max(0, full.length - keep)));
+	let target = context.initialLogNamespace;
 	try {
 		const dedicatedIdentity = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
-		const target = resolveLogNamespace(context);
+		target = resolveLogNamespace(context);
+		// A Secret holds at most 1 MiB; keep the tail of the output that fits.
+		const full = readFileSync(context.log);
+		let compressed = gzipSync(full);
+		for (let keep = 2 * 1024 * 1024; compressed.length > 700 * 1024 && keep >= 64 * 1024; keep /= 2)
+			compressed = gzipSync(full.subarray(Math.max(0, full.length - keep)));
 		const manifest = {
 			apiVersion: "v1", kind: "Secret", type: "Opaque",
 			metadata: { name, namespace: target, labels: { "agent-infra.agora.io/deploy-log": "true" } },
@@ -776,10 +775,12 @@ function storeLog(context: Context): void {
 		}
 		if (incomplete) console.log("command output stored; log retention incomplete");
 	} catch (error) {
-		if (error instanceof DeployError && error.code === "DEPLOY_LOG_STORAGE_UNAVAILABLE") {
+		const unavailable = error instanceof DeployError && error.code === "DEPLOY_LOG_STORAGE_UNAVAILABLE";
+		if (unavailable || (!context.receipt.log && target === logNamespace)) {
+			const message = unavailable ? error.message : "DEPLOY_LOG_STORAGE_UNAVAILABLE: dedicated run log write was not confirmed";
 			context.receipt.passed = false;
-			context.receipt.error ??= error.message;
-			console.error(error.message);
+			context.receipt.error ??= message;
+			console.error(message);
 			return;
 		}
 		console.log(context.receipt.log ? "command output stored; log retention incomplete" : "command output could not be stored in the cluster");
