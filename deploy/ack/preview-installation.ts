@@ -435,7 +435,10 @@ export function preparePreviewPreflight({
 			);
 			log = openSync(
 				file,
-				constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW,
+				constants.O_WRONLY |
+					constants.O_APPEND |
+					constants.O_NOFOLLOW |
+					constants.O_NONBLOCK,
 			);
 			const stat = fstatSync(log);
 			check(
@@ -552,6 +555,14 @@ export function preparePreviewPreflight({
 			measure("preflight-retained");
 		checked = status();
 		const snapshot = exportSnapshot(root, sourceSha, checked);
+		if (reuse) {
+			const [current] = revisions(slot);
+			check(
+				current?.status === "deployed" &&
+					String(current.revision) === archived.revision,
+				"PREVIEW_PREFLIGHT_REVISION_MISMATCH",
+			);
+		}
 		check(
 			isDeepStrictEqual(id, identity(slot)),
 			"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",

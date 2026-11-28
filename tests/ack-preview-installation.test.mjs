@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { unpack } from "../deploy/ack/preflight-results.ts";
 import {
 	persistPreviewMaterial,
 	preparePreviewPreflight,
@@ -68,7 +70,7 @@ function fixture(t) {
 				";",
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
 			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('get')&&has('values')){o=s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
-			"else if(has('get')&&has('namespace'))o=has('kube-system')?{metadata:{uid:'cluster-id'}}:s.namespace;",
+			"else if(has('get')&&has('namespace'))o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;",
 			"else if(has('get')&&has('secret'))o=s.store;",
 			"else if(has('create')){if(s.store)process.exit(1);s.store=JSON.parse(fs.readFileSync(0));s.store.metadata.resourceVersion='1';fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
 			"else process.exit(1);if(o)console.log(JSON.stringify(o));",
@@ -186,9 +188,9 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	writeFileSync(
 		statusFile,
 		JSON.stringify({
-			sameInstallation: true,
-			current: true,
-			retained: true,
+			sameInstallation: false,
+			current: false,
+			retained: false,
 			releaseScoped: false,
 			capacityInputSha256: capacity,
 			files: locations,
@@ -206,7 +208,16 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	writeFileSync(log, "", { mode: 0o600 });
 	writeFileSync(
 		join(f.laneRoot, "deploy.sh"),
-		'echo "phase $2"; echo "error $2" >&2; echo "$2" >> "$TRACK"',
+		[
+			'echo "phase $2"; echo "error $2" >&2; echo "$2" >> "$TRACK"',
+			"node --input-type=module - \"$2\" <<'JS'",
+			'import fs from "node:fs"; import {join} from "node:path";',
+			"const phase=process.argv[2], state=JSON.parse(fs.readFileSync(process.env.STATUS));",
+			'if (phase==="preflight") { state.current=true; state.sameInstallation=true; } else state.retained=true;',
+			'const key=phase==="preflight"?"api/template-validation-codex.json":"worker/execution-capacity-profiles.json";',
+			"fs.writeFileSync(join(process.env.RESULTS,state.files[key]),phase); fs.writeFileSync(process.env.STATUS,JSON.stringify(state));",
+			"JS",
+		].join("\n"),
 	);
 	writeFileSync(join(f.dir, "pnpm"), "#!/bin/sh\nexit 0\n");
 	chmodSync(join(f.dir, "pnpm"), 0o700);
@@ -223,10 +234,28 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 		AGENT_INFRA_RELEASE_FILE: releaseFile,
 		AGENT_INFRA_PREVIEW_LOG_FILE: log,
 		STATUS: statusFile,
+		RESULTS: dirname(f.base),
 		TRACK: track,
 	};
 	const inputs = { laneRoot: f.laneRoot, sourceSha: source, work, env };
 	const file = preparePreviewPreflight(inputs);
+	const [measured] = unpack(readFileSync(file, "utf8"));
+	assert.equal(measured.source, source);
+	assert.equal(measured.capacity, capacity);
+	assert.equal(
+		Buffer.from(
+			measured.files["api/template-validation-codex.json"],
+			"base64",
+		).toString(),
+		"preflight",
+	);
+	assert.equal(
+		Buffer.from(
+			measured.files["worker/execution-capacity-profiles.json"],
+			"base64",
+		).toString(),
+		"preflight-retained",
+	);
 	assert.deepEqual(readFileSync(track, "utf8").trim().split("\n"), [
 		"preflight",
 		"preflight-retained",
@@ -236,7 +265,7 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	const config = { api: {}, worker: { "session-capacity.json": encoded } };
 	for (const key of keys.filter((key) => !key.startsWith("evidence/"))) {
 		const [role, name] = key.split("/");
-		config[role][name] = encoded;
+		config[role][name] = measured.files[key];
 	}
 	const values = {
 		deploymentPreflightResults: readFileSync(file, "utf8"),
@@ -251,6 +280,17 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	};
 	f.set({ values, release });
 	verifyPreviewPreflight(f.options, 3, file);
+	f.set({ clusterUid: "different-cluster" });
+	assert.throws(
+		() => verifyPreviewPreflight(f.options, 3, file),
+		/REVISION_MISMATCH/,
+	);
+	f.set({ clusterUid: "cluster-id", afterValues: { ...release, revision: 4 } });
+	assert.throws(
+		() => preparePreviewPreflight(inputs),
+		/PREVIEW_PREFLIGHT_PREPARATION_FAILED/,
+	);
+	f.set({ release });
 	f.set({ afterValues: { ...release, revision: 4 } });
 	assert.throws(
 		() => verifyPreviewPreflight(f.options, 3, file),
@@ -278,6 +318,16 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	);
 	assert.equal(readFileSync(log, "utf8"), originalLog);
 	chmodSync(log, 0o600);
+	const fifo = join(f.dir, "private-fifo");
+	assert.equal(spawnSync("mkfifo", [fifo], { timeout: 2000 }).status, 0);
+	assert.throws(
+		() =>
+			preparePreviewPreflight({
+				...inputs,
+				env: { ...env, AGENT_INFRA_PREVIEW_LOG_FILE: fifo },
+			}),
+		/PREVIEW_PREFLIGHT_PREPARATION_FAILED/,
+	);
 	assert.throws(
 		() => verifyPreviewPreflight(f.options, 4, file),
 		/REVISION_MISMATCH/,
@@ -288,7 +338,7 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	assert.equal(readFileSync(track, "utf8"), "");
 	assert.equal(
 		readFileSync(join(dirname(f.base), locations[keys[0]]), "utf8"),
-		"{}",
+		"preflight-retained",
 	);
 	const prior = JSON.parse(readFileSync(statusFile));
 	prior.capacityInputSha256 = "b".repeat(64);
