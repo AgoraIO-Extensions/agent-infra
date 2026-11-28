@@ -151,6 +151,7 @@ export async function openAcpSession(options: {
 	>();
 	let activeSessionId: string | undefined;
 	let cancelRequested = false;
+	let notePromptThought: ((sessionId: string) => void) | undefined;
 	let currentRecordOperationFact = options.recordOperationFact;
 	async function authorizePermission(
 		tool: AcpPermissionTool,
@@ -364,7 +365,11 @@ export async function openAcpSession(options: {
 			};
 		})
 		.connect(
-			acpStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)),
+			acpStream(
+				Writable.toWeb(child.stdin),
+				Readable.toWeb(child.stdout),
+				(id) => notePromptThought?.(id),
+			),
 		);
 
 	let closing: Promise<void> | undefined;
@@ -607,6 +612,11 @@ export async function openAcpSession(options: {
 					if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
 						throw new Error("RUNTIME_ACP_PROMPT_TIMEOUT_INVALID");
 					let waitingForPeer = true;
+					let lastThoughtAt: number | undefined;
+					notePromptThought = (sessionId) => {
+						if (sessionId === nativeId && waitingForPeer && !cancelRequested)
+							lastThoughtAt = performance.now();
+					};
 					const nativeResult = connection.agent
 						.request("session/prompt", {
 							sessionId: nativeId,
@@ -629,13 +639,16 @@ export async function openAcpSession(options: {
 							closing
 						)
 							return 0;
-						const idle = options.modelIdleMs?.();
-						return idle === undefined
-							? 0
-							: Math.min(
-									timeoutMs,
-									Math.ceil(openCodeModelIdleTimeoutMs - idle),
-								);
+						const modelIdle = options.modelIdleMs?.();
+						if (modelIdle === undefined) return 0;
+						const idle =
+							lastThoughtAt === undefined
+								? modelIdle
+								: Math.min(modelIdle, performance.now() - lastThoughtAt);
+						return Math.min(
+							timeoutMs,
+							Math.ceil(openCodeModelIdleTimeoutMs - idle),
+						);
 					});
 					if (result === deadlineElapsed) {
 						// The notification confirms only a write. Wait for the peer's original
@@ -689,6 +702,8 @@ export async function openAcpSession(options: {
 							model: fact,
 						});
 					throw error;
+				} finally {
+					notePromptThought = undefined;
 				}
 			},
 			async executeNativeCommand(command: RuntimeNativeCommandCommandV1) {
