@@ -208,6 +208,60 @@ test("ACK scopes both Session admission objects to one namespace and managed Pod
 	assert.match(policy.spec.mutations[0].jsonPatch.expression, /value:"arm64"/);
 });
 
+test("platform-owned Session placement preserves the Worker configuration", () => {
+	const settings = [
+		"--set",
+		"agentWorkloadScheduling.enabled=true,sessionRuntimeScheduling.enabled=true",
+	];
+	const managed = render("1.36.0", ...settings);
+	const external = render(
+		"1.36.0",
+		...settings,
+		"--set",
+		"sessionRuntimeScheduling.manageAdmissionPolicy=false",
+	);
+	for (const result of [managed, external])
+		assert.equal(result.status, 0, result.stderr);
+	const objects = (result) =>
+		parseAllDocuments(result.stdout)
+			.map((doc) => doc.toJSON())
+			.filter(Boolean);
+	const resources = objects(external);
+	const computePolicy = "tenant-workloads-session-network-compute";
+	assert.deepEqual(
+		admittedSessionComputes(objects(managed), "tenant-workloads"),
+		["eci"],
+	);
+	assert.equal(
+		admittedSessionComputes(resources, "tenant-workloads"),
+		undefined,
+	);
+	assert.deepEqual(policies(external), []);
+	assert.equal(policies(managed).length, 2);
+	assert.deepEqual(
+		resources,
+		objects(managed).filter(
+			(obj) =>
+				!obj.kind.startsWith("MutatingAdmissionPolicy") &&
+				obj.metadata?.name !== computePolicy,
+		),
+	);
+	const worker = resources.find(
+		(obj) =>
+			obj.kind === "Deployment" && obj.metadata.name === "agent-infra-worker",
+	);
+	const env = worker.spec.template.spec.containers.find(
+		(c) => c.name === "platform-worker",
+	).env;
+	const placement = env.find(
+		(entry) => entry.name === "AGENT_INFRA_PI_SESSION_ECI_PLACEMENT",
+	);
+	assert.deepEqual(JSON.parse(placement.value), {
+		architecture: "amd64",
+		legacyUnplaced: "reject",
+	});
+});
+
 test("ACK can select a cluster-provided RuntimeClass instead of ECI placement", () => {
 	const result = render(
 		"1.36.0",

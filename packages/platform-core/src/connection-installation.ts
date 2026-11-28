@@ -140,7 +140,8 @@ export class ConnectionInstallationErrorV1 extends Error {
 			| "denied"
 			| "conflict"
 			| "unavailable"
-			| "pin_blocked",
+			| "pin_blocked"
+			| "unsupported_session",
 	) {
 		super("Connection installation authorization is unavailable");
 	}

@@ -3975,6 +3975,52 @@ describe("session context, command feedback and reply cards (design alignment)",
 		expect(installations()).toHaveLength(1);
 	});
 
+	it.each([true, false])(
+		"shows the original Session refusal despite Agent-level Connection capability %s",
+		async (connection) => {
+			setup((request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({
+						...installationAgent("associated"),
+						capabilities: { ...agent.capabilities, connection },
+					});
+				if (path === "/api/v2/conversations/conversation-1")
+					return Response.json({
+						...idleHistory(),
+						sessionAvailability: "ready",
+					});
+				if (path === "/api/connection-installations")
+					return Response.json(
+						{
+							schemaVersion: 1,
+							code: "ACTION_UNAVAILABLE",
+							retryable: false,
+							message: "Unsupported",
+							traceId: "trace",
+						},
+						{
+							status: 409,
+							headers: {
+								"x-connection-installation-refusal-reason":
+									"unsupported_session",
+							},
+						},
+					);
+			});
+			fireEvent.click(await screen.findByRole("button", { name: "去授权" }));
+			expect(
+				await screen.findByText(/当前会话不支持 Connection 工具/),
+			).toBeTruthy();
+			expect(
+				screen.queryByText(
+					/需要 Connection 授权|新开会话|等待 Connection 确认/,
+				),
+			).toBeNull();
+			expect(screen.queryByRole("button", { name: "去授权" })).toBeNull();
+		},
+	);
+
 	it("explains when an older session needs a new conversation even if the Agent probe reports Connection", async () => {
 		setup((request) => {
 			const path = new URL(request.url).pathname;

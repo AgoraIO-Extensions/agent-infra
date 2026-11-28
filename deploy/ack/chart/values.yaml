@@ -224,6 +224,8 @@ sessionRuntimeScheduling:
   compute: eci
   # Qualify both providers when existing Sessions may resume on the previous one.
   retainBothComputes: false
+  # A cluster owner can provision the namespace-scoped Session ECI policy and binding.
+  manageAdmissionPolicy: true
   architecture: amd64
   # Optional cluster-provided RuntimeClass for Session Sandbox Pods. When set,
   # the admission policy uses this handler and skips the ECI virtual-kubelet
