@@ -26,6 +26,10 @@ function fixture(t) {
 	writeFileSync(
 		join(dir, "values.json"),
 		JSON.stringify({
+			previewCertificateBackup: {
+				namespace: control,
+				name: "p1-certificate-backup",
+			},
 			ingress: { host, tlsSecret: name },
 			certificates: [
 				{
@@ -105,7 +109,9 @@ function fixture(t) {
 const fs=require("node:fs"); const args=process.argv.slice(2); const file=process.env.TEST_SECRET_DB;
 const input=()=>JSON.parse(fs.readFileSync(0, "utf8")); const db=JSON.parse(fs.readFileSync(file));
 if (args.includes("get")) {
-	const ns=args[args.indexOf("-n")+1]; const v=db[ns]; if (v) process.stdout.write(JSON.stringify(v));
+	const ns=args[args.indexOf("-n")+1]; const pos=args.indexOf("get"); const v=db[ns];
+	if (args[pos+1]!=="secret" || args[pos+2] !== (ns === "${control}" ? "p1-certificate-backup" : "${name}")) process.exit(1);
+	if (v) process.stdout.write(JSON.stringify(v));
 	else if (!args.includes("--ignore-not-found")) process.exit(1);
 } else {
 	const v=input(), ns=v.metadata.namespace;
@@ -117,10 +123,24 @@ if (args.includes("get")) {
 `,
 	);
 	chmodSync(join(dir, "kubectl"), 0o700);
-	function run(action) {
+	function run(action, uid = "original-namespace-uid", daysLater = 0) {
+		const preload = join(dir, "clock.cjs");
+		writeFileSync(
+			preload,
+			"Date.now = () => " + (Date.now() + daysLater * 86_400_000),
+		);
 		const result = spawnSync(
 			process.execPath,
-			[program, action, "p1", namespace, join(dir, "values.json")],
+			[
+				"--require",
+				preload,
+				program,
+				action,
+				"p1",
+				namespace,
+				join(dir, "values.json"),
+				uid,
+			],
 			{
 				env: {
 					...process.env,
@@ -178,6 +198,19 @@ test("an absent, mismatched or unowned certificate never authorizes destructive 
 			s[namespace].data["tls.key"] = s[namespace].data["tls.crt"];
 		},
 		(s) => {
+			const pem = Buffer.from(
+				s[namespace].data["tls.crt"],
+				"base64",
+			).toString();
+			s[namespace].data["tls.crt"] = Buffer.from(
+				pem + "\ncorrupt issuer chain",
+			).toString("base64");
+		},
+		(s) => {
+			s[namespace].data["ca.crt"] =
+				Buffer.from("corrupt CA").toString("base64");
+		},
+		(s) => {
 			s[namespace].metadata.annotations["cert-manager.io/issuer-name"] =
 				"another";
 		},
@@ -203,4 +236,26 @@ test("first use requires the pre-provisioned backup, and recovery rejects damage
 	assert.equal(f.read()[namespace], undefined);
 	f.save({});
 	assert.notEqual(f.run("restore"), 0);
+});
+
+test("interrupted teardown can resume only with a verified backup from the confirmed namespace UID", (t) => {
+	const f = fixture(t);
+	assert.equal(f.run("save"), 0);
+	const state = f.read();
+	delete state[namespace];
+	f.save(state);
+	assert.notEqual(f.run("save"), 0);
+	assert.notEqual(f.run("resume", "new-namespace-uid"), 0);
+	assert.equal(f.run("resume"), 0);
+});
+
+test("certificates that expired while down restore the original key and let cert-manager renew", (t) => {
+	const f = fixture(t);
+	assert.equal(f.run("save"), 0);
+	const state = f.read();
+	delete state[namespace];
+	f.save(state);
+	assert.equal(f.run("restore", "recreated-uid", 31), 0);
+	assert.deepEqual(f.read()[namespace].data, f.data);
+	assert.equal(f.run("restore", "recreated-uid", 31), 0);
 });

@@ -14,10 +14,11 @@ type Secret = {
 type Target = { name: string; host: string; issuer: string };
 type Material = { data: Fields; annotations: Fields };
 
-const controlNamespace = "agent-infra-preview-control";
 const tlsType = "kubernetes.io/tls";
 const backupKey = "certificate.json";
 const marker = "agent-infra.agora.io/certificate-backup";
+
+class CertificateError extends Error {}
 
 /** Raw Kubernetes errors can contain submitted Secret data. Only static errors leave this process. */
 function kubectl(args: string[], input?: Secret): string {
@@ -26,7 +27,7 @@ function kubectl(args: string[], input?: Secret): string {
 	const command = spawnSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
 		input: input && JSON.stringify(input), encoding: "utf8", timeout: 25_000, maxBuffer: 4 * 1024 * 1024,
 	});
-	if (command.status !== 0) throw Error("Kubernetes request failed");
+	if (command.status !== 0) throw new CertificateError("KUBERNETES_REQUEST_FAILED");
 	return command.stdout.trim();
 }
 
@@ -39,22 +40,33 @@ function getSecret(namespace: string, name: string, optional = false): Secret | 
 	return object;
 }
 
+function parseChain(base64: string): X509Certificate[] {
+	const pem = Buffer.from(base64, "base64").toString("utf8").trim();
+	const blocks = pem.split(/(?<=-----END CERTIFICATE-----)\s*(?=-----BEGIN CERTIFICATE-----)/u);
+	return blocks.map(block => {
+		if (!/^-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----$/u.test(block))
+			throw new CertificateError("INVALID_CERTIFICATE_CHAIN");
+		return new X509Certificate(block);
+	});
+}
+
 function validateMaterial(material: Material, target: Target): Material {
 	const { data, annotations } = material;
 	const values = Object.entries(data);
 	if (values.some(([name, value]) => !["tls.crt", "tls.key", "ca.crt"].includes(name) ||
 		typeof value !== "string" || !value || Buffer.from(value, "base64").toString("base64") !== value))
 		throw Error("invalid TLS data");
-	const certificate = new X509Certificate(Buffer.from(data["tls.crt"]!, "base64"));
+	const [certificate] = parseChain(data["tls.crt"]!);
+	if (data["ca.crt"]) parseChain(data["ca.crt"]);
 	const key = createPrivateKey(Buffer.from(data["tls.key"]!, "base64"));
-	const now = Date.now();
 	// The single-slot ingress must never borrow a wildcard or a shared certificate from another lane.
-	if (certificate.subjectAltName !== "DNS:" + target.host || !certificate.checkPrivateKey(key) ||
-		Date.parse(certificate.validFrom) > now || Date.parse(certificate.validTo) <= now) throw Error("invalid TLS binding");
+	// An expired but correctly bound pair must be visible to cert-manager so renewal can proceed.
+	if (!certificate || certificate.subjectAltName !== "DNS:" + target.host || !certificate.checkPrivateKey(key) ||
+		Date.parse(certificate.validFrom) > Date.now()) throw new CertificateError("INVALID_TLS_BINDING");
 	if (annotations["cert-manager.io/certificate-name"] !== target.name ||
 		annotations["cert-manager.io/issuer-name"] !== target.issuer ||
 		annotations["cert-manager.io/issuer-kind"] !== "ClusterIssuer" ||
-		annotations["cert-manager.io/issuer-group"] !== "cert-manager.io") throw Error("invalid issuer binding");
+		annotations["cert-manager.io/issuer-group"] !== "cert-manager.io") throw new CertificateError("INVALID_ISSUER_BINDING");
 	if (Object.keys(annotations).some(name => !name.startsWith("cert-manager.io/"))) throw Error("invalid annotations");
 	return { data, annotations };
 }
@@ -67,8 +79,9 @@ function materialOf(secret: Secret, target: Target): Material {
 }
 
 function main() {
-	const [action, slot, namespace, file] = process.argv.slice(2);
-	if ((action !== "save" && action !== "restore") || slot !== "p1" || namespace !== "agent-infra-preview-" + slot || !file)
+	const [action, slot, namespace, file, sourceNamespaceUid] = process.argv.slice(2);
+	if (!["save", "resume", "restore"].includes(action) || slot !== "p1" || namespace !== "agent-infra-preview-" + slot || !file ||
+		(action !== "restore" && !sourceNamespaceUid))
 		throw Error("invalid preview target");
 	const values = JSON.parse(readFileSync(file, "utf8"));
 	const ingress = values.ingress;
@@ -78,17 +91,19 @@ function main() {
 		!isDeepStrictEqual(cert?.dnsNames, [ingress?.host]) ||
 		![cert.name, cert.clusterIssuer, ingress.host].every(v => typeof v === "string" && dnsName.test(v))) throw Error("invalid certificate values");
 	const target: Target = { name: cert.name, host: ingress.host, issuer: cert.clusterIssuer };
-	const backupName = slot + "-certificate-backup";
+	const { name: backupName, namespace: controlNamespace } = values.previewCertificateBackup;
+	if (![backupName, controlNamespace].every(v => typeof v === "string" && dnsName.test(v)) || controlNamespace === namespace)
+		throw new CertificateError("INVALID_BACKUP_SLOT");
 	const backup = getSecret(controlNamespace, backupName);
 	if (!backup || backup.type !== "Opaque" || backup.metadata.annotations?.[marker] !== slot)
-		throw Error("missing backup slot");
+		throw new CertificateError("MISSING_BACKUP_SLOT");
 	const secret = getSecret(namespace, target.name, true);
 
-	if (action === "save") {
-		if (!secret) throw Error("source certificate missing");
+	if (Object.keys(backup.data ?? {}).some(key => key !== backupKey)) throw Error("foreign backup data");
+	if (action === "save" || (action === "resume" && secret)) {
+		if (!secret) throw new CertificateError("MISSING_SOURCE");
 		const material = materialOf(secret, target);
-		const encoded = Buffer.from(JSON.stringify(material)).toString("base64");
-		if (Object.keys(backup.data ?? {}).some(key => key !== backupKey)) throw Error("foreign backup data");
+		const encoded = Buffer.from(JSON.stringify({ ...material, sourceNamespaceUid })).toString("base64");
 		if (backup.data?.[backupKey] !== encoded) {
 			kubectl(["replace", "-f", "-", "-o", "name"], { ...backup, data: { [backupKey]: encoded } });
 		}
@@ -96,7 +111,7 @@ function main() {
 		const current = getSecret(namespace, target.name);
 		if (stored?.metadata.uid !== backup.metadata.uid || stored?.data?.[backupKey] !== encoded ||
 			current?.metadata.uid !== secret.metadata.uid || current?.metadata.resourceVersion !== secret.metadata.resourceVersion)
-			throw Error("backup or source changed");
+			throw new CertificateError("SAVE_READBACK_FAILED");
 		return;
 	}
 	if (secret) {
@@ -104,20 +119,27 @@ function main() {
 		materialOf(secret, target);
 		return;
 	}
-	if (!Object.keys(backup.data ?? {}).length) return; // Pre-provisioned empty backup on first install.
-	if (Object.keys(backup.data!).length !== 1 || !backup.data?.[backupKey]) throw Error("invalid backup contents");
-	const material = validateMaterial(JSON.parse(Buffer.from(backup.data[backupKey], "base64").toString("utf8")), target);
+	if (!backup.data?.[backupKey]) {
+		if (action === "restore" && !Object.keys(backup.data ?? {}).length) return; // First install.
+		throw new CertificateError("MISSING_VERIFIED_BACKUP");
+	}
+	const archived = JSON.parse(Buffer.from(backup.data[backupKey], "base64").toString("utf8"));
+	const material = validateMaterial(archived, target);
+	if (action === "resume") {
+		if (archived.sourceNamespaceUid !== sourceNamespaceUid) throw new CertificateError("SOURCE_NAMESPACE_CHANGED");
+		return;
+	}
 	kubectl(["create", "-f", "-", "-o", "name"], {
 		apiVersion: "v1", kind: "Secret", type: tlsType, data: material.data,
 		metadata: { namespace, name: target.name, annotations: material.annotations },
 	});
 	const restored = getSecret(namespace, target.name);
-	if (!restored || !isDeepStrictEqual(materialOf(restored, target), material)) throw Error("restore readback failed");
+	if (!restored || !isDeepStrictEqual(materialOf(restored, target), material)) throw new CertificateError("RESTORE_READBACK_FAILED");
 }
 
 try {
 	main();
-} catch {
-	console.error("PREVIEW_CERTIFICATE_FAILED");
+} catch (error) {
+	console.error("PREVIEW_CERTIFICATE_" + (error instanceof CertificateError ? error.message : "FAILED"));
 	process.exitCode = 1;
 }
