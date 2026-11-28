@@ -766,10 +766,10 @@ function preparation(context: Context) {
 	if (context.inputs.command === "verify") {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
-		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.namespace, "--revision", String(context.selectedRevision)], { privateError: true });
+		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
 		writeFileSync(manifest, deployed, { mode: 0o600 });
 	} else {
-		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { privateError: true });
+		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
 	}
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,

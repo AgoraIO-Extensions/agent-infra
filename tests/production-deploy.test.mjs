@@ -512,6 +512,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		join(fixture, "agent-infra", "deploy.sh"),
 		`#!/usr/bin/env bash
 set -e
+if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$2" == preflight-manifest ]]; then echo 'fixture worker manifest' > "$3"; exit 0; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
@@ -679,6 +680,7 @@ if [[ "$1" == "history" && ( "$2" != "agent-infra" || "$4" != "agent-infra" ) ]]
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
+if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
 if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
@@ -2487,6 +2489,23 @@ test("#4562 standalone verify restores the deployed baseline when private main c
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
 	assert.equal(h.calls().length, initialCalls);
 });
+
+for (const command of ["deploy", "verify"]) {
+	test(`#4646 ${command} excludes manifest diagnostics from the archived operation log`, (t) => {
+		const h = harness();
+		t.after(h.cleanup);
+		const marker = "synthetic-manifest-diagnostic";
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: command, MANIFEST_DIAGNOSTIC: marker }),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED/u);
+		const log = gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString("utf8");
+		assert.equal(log.includes(marker), false);
+	});
+}
 
 test("#4562 malformed private cache-status input is absent from every log and receipt", (t) => {
 	const h = harness();
