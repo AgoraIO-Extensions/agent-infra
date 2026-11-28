@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -21,20 +23,70 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 	"transfers the signed text sample, actual download and page PNG through Chromium and the execution file bridge",
 	async () => {
 		const root = await mkdtemp(join(tmpdir(), "browser-files-chromium-"));
+		const uploaded: Buffer[] = [];
+		const sample = Buffer.from("synthetic browser file\n");
+		const download = Buffer.from("site generated data\n");
+		const server = createServer(async (request, response) => {
+			if (request.method === "GET" && request.url === "/") {
+				response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+				response.end(
+					'<h1>Page marker 4626</h1><form action="/upload" method="post" enctype="multipart/form-data"><input name="sample" type="file" aria-label="Upload sample" onchange="this.form.requestSubmit()"></form><a href="/download">Download sample</a>',
+				);
+			} else if (request.method === "POST" && request.url === "/upload") {
+				const chunks: Buffer[] = [];
+				for await (const chunk of request) chunks.push(Buffer.from(chunk));
+				const form = await new Response(Buffer.concat(chunks), {
+					headers: { "content-type": String(request.headers["content-type"]) },
+				}).formData();
+				const file = form.get("sample");
+				if (!(file instanceof File)) {
+					response.writeHead(400);
+					response.end();
+					return;
+				}
+				uploaded.push(Buffer.from(await file.arrayBuffer()));
+				response.writeHead(201, { location: "/receipt", etag: '"sample-1"' });
+				response.end();
+			} else if (request.method === "GET" && request.url === "/download") {
+				response.writeHead(200, {
+					"content-type": "application/octet-stream",
+					"content-disposition": 'attachment; filename="site.txt"',
+				});
+				response.end(download);
+			} else {
+				response.writeHead(404);
+				response.end();
+			}
+		});
+		await new Promise<void>((resolve) =>
+			server.listen(0, "127.0.0.1", resolve),
+		);
+		const origin = `http://browser-files.example.test:${(server.address() as AddressInfo).port}/`;
 		const binding = browserConformanceBinding;
 		const capability = {
 			...browserConformanceCapability,
 			policy: {
 				...browserConformanceCapability.policy,
 				maxScreenshotBytes: 1_000_000,
+				allowedOrigins: [origin],
 			},
 		};
 		const manager = createBrowserContextManagerV1({
 			sandboxRoot: root,
-			browserType: chromium,
+			browserType: {
+				launchPersistentContext: (directory, options) =>
+					chromium.launchPersistentContext(directory, {
+						...options,
+						args: [
+							"--no-proxy-server",
+							"--host-resolver-rules=MAP browser-files.example.test 127.0.0.1",
+						],
+					}),
+			},
 			executablePath: chromium.executablePath(),
 		});
 		const session = createBrowserSessionControllerV1({
+			readOnlyWeb: true,
 			manager,
 			binding,
 			capability,
@@ -45,9 +97,6 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			binding,
 			subjectId: "owner",
 		});
-		const origin = "https://example.test/";
-		const sample = Buffer.from("synthetic browser file\n");
-		const download = Buffer.from("site generated data\n");
 		const inputId = "signed-file";
 		const ref = `.agent-infra/attachments/${sandboxAttachmentRefV1(inputId)}/notes.txt`;
 		const descriptor = {
@@ -119,22 +168,6 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 		try {
 			const browser = await manager.acquire(binding, capability);
 			const page = browser.pages()[0] ?? (await browser.newPage());
-			await page.route("**/*", async (route) => {
-				if (route.request().url() === origin)
-					await route.fulfill({
-						contentType: "text/html",
-						body: `<h1>Page marker 4626</h1><input type="file" aria-label="Upload sample"><a href="/download">Download sample</a>`,
-					});
-				else if (route.request().url() === new URL("download", origin).href)
-					await route.fulfill({
-						headers: {
-							"content-type": "application/octet-stream",
-							"content-disposition": 'attachment; filename="site.txt"',
-						},
-						body: download,
-					});
-				else await route.abort();
-			});
 			const observed = await session.observe(await session.navigate(origin));
 			expect(observed.text).toContain("Page marker 4626");
 			const [input, link] = observed.elements;
@@ -200,6 +233,7 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 				),
 			).resolves.toMatchObject({ phase: "completed" });
 			expect(reads).toBe(1);
+			expect(uploaded).toEqual([sample]);
 			const selected = await page
 				.locator("input")
 				.evaluate(async (input) => await input.files?.[0]?.text());
@@ -223,6 +257,7 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			]);
 		} finally {
 			await session.close();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
 			await rm(root, { recursive: true, force: true });
 		}
 	},
