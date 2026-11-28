@@ -220,7 +220,7 @@ function targetRecord(
 		"SOURCE_RECORD_INVALID",
 	);
 	requireValue(
-		["deployed", "failed", "superseded", "uninstalled"].includes(status),
+		typeof status === "string" && ["deployed", "failed", "superseded", "uninstalled"].includes(status),
 		"SOURCE_REVISION_NOT_SETTLED",
 	);
 	const packed = Buffer.from(

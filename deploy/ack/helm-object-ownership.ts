@@ -56,7 +56,7 @@ function metadata(kubectl: Kubectl, object: Resource) {
 		rv: parts[1],
 		manager: parts[2],
 		release: parts[3],
-		owner: parts[4],
+		owner: parts[4] ?? "",
 	};
 }
 
