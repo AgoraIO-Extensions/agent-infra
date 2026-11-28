@@ -47,9 +47,10 @@ Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录�
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
 Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/prod/` 的路径和 SHA-256。
-首次同步记录所有基准文件，后续仅列变化。集群确认写入后即记录路径与摘要。
+首次同步记录所有基准文件，后续仅列变化。写入响应丢失时，执行器一次读回核对本次更新。
+回读确认后保留变化摘要。若仍无法确认，回执标记 `writeOutcome: unknown`，路径与摘要表示尝试写入的变更。
 采用基准的 Helm revision 记录整套文件的 SHA-256。单独运行 `verify` 时，执行器从专用 Secret
-还原该 revision 的基准及模板目录布局。专用 Secret 在更新前，按摘要保留最近十个 revision 中仍可回滚的
+还原该 revision 的基准及模板目录布局，并从该 revision 记录的私有仓库提交恢复环境配置。专用 Secret 在更新前，按摘要保留最近十个 revision 中仍可回滚的
 基准。新基准和所需压缩历史合计超过 Secret 容量时，该次同步失败，原有副本仍可读取。
 集群副本缺失或摘要不符时验证停止。接入基准前的 revision 沿用原有的实装容量核对。
 `readbackVerified` 表示已成功读回并核对全部基准字节。运维机可在对应部署仓库提交上，用运维 kubeconfig

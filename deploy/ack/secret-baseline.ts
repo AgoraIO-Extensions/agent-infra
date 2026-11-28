@@ -7,7 +7,7 @@ import { adoptionKeys, profileKey } from "./preflight-results.ts";
 
 type Files = Record<string, string>;
 type ChangedFile = { path: string; sha256: string };
-export type BaselineReceipt = { updated: ChangedFile[]; removed: ChangedFile[]; readbackVerified: boolean };
+export type BaselineReceipt = { updated: ChangedFile[]; removed: ChangedFile[]; readbackVerified: boolean; writeOutcome?: "unknown" };
 
 const name = "production-secret-baseline";
 const relativeFile = (path: string) => !path.includes("\0") && path.split("/").every(part => part !== "" && part !== "." && part !== "..");
@@ -105,7 +105,11 @@ export function restoreSecretBaseline(root: string, source: string, scoped: bool
 	const files = store && (baselineHash(store.files) === expectedHash ? store.files : store.history[expectedHash]);
 	if (!files || baselineHash(files) !== expectedHash) throw new Error("deployed secret baseline does not match the cluster copy");
 	validateMaterials(files);
-	if (!lstatSync(join(root, "..")).isDirectory() || !lstatSync(root).isDirectory()) throw new Error("secret baseline must be a directory");
+	for (const directory of [dirname(root), root]) {
+		const entry = lstatSync(directory, { throwIfNoEntry: false });
+		if (!entry) mkdirSync(directory, { mode: 0o700 });
+		else if (!entry.isDirectory()) throw new Error("secret baseline must be a directory");
+	}
 	// Leave the separately validated measurement and evidence files for preflight import.
 	function clear(directory: string) {
 		for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
@@ -141,7 +145,14 @@ export function syncSecretBaseline(
 	const removed = Object.keys(oldFiles).sort().filter(path => !Object.hasOwn(wanted, path)).map(path => digest(path, oldFiles[path]!));
 	const changed = updated.length > 0 || removed.length > 0;
 	const wantedHash = baselineHash(wanted);
-	const retained = changed ? retainedHashes() : new Set<string>();
+	const retained = retainedHashes();
+	const matches = (store: ReturnType<typeof readCluster>): boolean =>
+		!!store && baselineHash(store.files) === wantedHash && [...retained].every(hash => hash === wantedHash || Object.hasOwn(store.history, hash));
+	const readVerified = (): Files => {
+		const store = readCluster(kubectl);
+		if (!store || !matches(store)) throw new Error("cluster secret baseline or retained history differs from the deployment repository");
+		return store.files;
+	};
 	if (changed) {
 		const history: History = {};
 		const oldHash = baselineHash(oldFiles);
@@ -155,22 +166,26 @@ export function syncSecretBaseline(
 		const archive = Object.keys(history).length ? gzipSync(JSON.stringify(history)) : undefined;
 		if (packed.length + (archive?.length ?? 0) > secretBytes) throw new Error("secret baseline and required history exceed Kubernetes Secret size limit");
 		admitDeployment();
-		kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
-			apiVersion: "v1", kind: "Secret", type: "Opaque",
-			metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },
-			data: { "files.json": packed.toString("base64"), ...(archive ? { "history.gz": archive.toString("base64") } : {}) },
-		}));
-		// The API acknowledged the write. Keep its digests even if the following GET fails.
+		try {
+			kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
+				apiVersion: "v1", kind: "Secret", type: "Opaque",
+				metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },
+				data: { "files.json": packed.toString("base64"), ...(archive ? { "history.gz": archive.toString("base64") } : {}) },
+			}));
+		} catch (error) {
+			// A failed client can lose the server's acknowledgement. Reconcile this write once.
+			try {
+				const observed = readCluster(kubectl);
+				if (matches(observed)) record({ updated, removed, readbackVerified: true });
+				else if (observed?.resourceVersion !== stored?.resourceVersion)
+					record({ updated, removed, readbackVerified: false, writeOutcome: "unknown" });
+			} catch {
+				record({ updated, removed, readbackVerified: false, writeOutcome: "unknown" });
+			}
+			throw error;
+		}
 		record({ updated, removed, readbackVerified: false });
 	}
-	const readVerified = () => {
-		const store = readCluster(kubectl);
-		const live = store?.files;
-		if ([...retained].some(hash => hash !== wantedHash && !store?.history[hash])) throw new Error("retained secret baseline readback failed");
-		if (!live || Object.keys(live).length !== Object.keys(wanted).length || Object.keys(wanted).some(path => wanted[path] !== live[path]))
-			throw new Error("cluster secret baseline differs from the deployment repository");
-		return live;
-	};
 	const live = readVerified();
 	record({ updated, removed, readbackVerified: true });
 	// Replace the checkout's files with verified cluster bytes. The renderer consumes these paths;

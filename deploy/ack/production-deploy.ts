@@ -267,6 +267,7 @@ export function summaryMarkdown(receipt: Receipt): string {
 	}
 	if (receipt.changes) lines.push(`| Changes | ${receipt.changes.join("<br>") || "none"} |`);
 	if (receipt.secretBaseline) {
+		if (receipt.secretBaseline.writeOutcome === "unknown") lines.push("| Secret baseline write | unknown; paths and hashes show the attempted update |");
 		lines.push(`| Secret baseline readback | ${receipt.secretBaseline.readbackVerified ? "verified" : "unverified"} |`);
 		for (const action of ["updated", "removed"] as const) {
 			for (const entry of receipt.secretBaseline[action]) {
@@ -316,6 +317,7 @@ type Context = {
 	livePreflightArchive?: string;
 	liveBaselineHash?: string;
 	liveBaselineScoped?: boolean;
+	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
 	livePreflight?: Record<string, string>;
 	initialLogNamespace?: string;
@@ -412,7 +414,7 @@ function readHistory(context: Context, max: number): Receipt["history"] {
 const currentRevision = (context: Context) => readHistory(context, 1)?.at(-1)?.revision;
 
 type ReleaseManifest = { schemaVersion: 1; commitSha: string; platform: string; images: Record<string, { repository: string; digest: string }> };
-type DeploymentRelease = { version?: string; secretBaselineSha256?: string; secretBaselineReleaseScoped?: boolean; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
+type DeploymentRelease = { version?: string; secretBaselineSha256?: string; secretBaselineReleaseScoped?: boolean; environmentCommit?: string; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
 const manifestKeys: Record<string, Record<string, string>> = {
 	"platform-amd64": { web: "web", platformApi: "platform-api", platformWorker: "platform-worker", enterpriseDirectorySync: "enterprise-directory-sync" },
 	"runtime-host": { runtimeHost: "agent-runtime-host" },
@@ -422,6 +424,8 @@ const manifestKeys: Record<string, Record<string, string>> = {
 function validateDeploymentRelease(value: DeploymentRelease): DeploymentRelease {
 	if (!value?.source || value.source.repository !== "AgoraIO-Extensions/agent-infra" || !sha40.test(value.source.sha) ||
 		!Number.isSafeInteger(value.source.releaseRun) || value.source.releaseRun <= 0 || !Number.isSafeInteger(value.source.attempt) || value.source.attempt <= 0 ||
+		(value.secretBaselineReleaseScoped !== undefined && typeof value.secretBaselineReleaseScoped !== "boolean") ||
+		(value.environmentCommit !== undefined && (typeof value.environmentCommit !== "string" || !sha40.test(value.environmentCommit))) ||
 		(value.secretBaselineSha256 !== undefined && (typeof value.secretBaselineSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.secretBaselineSha256))) ||
 		(value.version !== undefined && !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(value.version)))
 		throw new DeployError("DEPLOY_RELEASE_INVALID", "release provenance is missing or invalid");
@@ -522,6 +526,7 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	context.livePreflightArchive = live.deploymentPreflightResults;
 	context.liveBaselineHash = live.deploymentRelease?.secretBaselineSha256;
 	context.liveBaselineScoped = live.deploymentRelease?.secretBaselineReleaseScoped;
+	context.liveEnvironmentCommit = live.deploymentRelease?.environmentCommit;
 	context.livePreflight = {};
 	for (const [component, files] of Object.entries(live.configuration ?? {})) {
 		if (component !== "api" && component !== "worker") continue;
@@ -552,15 +557,7 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 			if(candidates.length!==1 || !matches(candidates[0],image)) throw new DeployError("DEPLOY_CURRENT_RELEASE_UNKNOWN", "live current template images do not match the current release receipt");
 		}
 	}
-	if (context.phase === "apply" && context.inputs.version) {
-		const settled = active.revision === 0
-			? JSON.parse(capture(context, "helm", ["list", "--all", "--filter", `^${lane.release}$`, "-n", lane.namespace, "-o", "json"]))
-			: readHistory(context, 1);
-		if (!Array.isArray(settled) || (active.revision === 0 ? settled.length !== 0 :
-			settled.at(-1)?.revision !== active.revision || settled.at(-1)?.status !== "deployed"))
-			throw new DeployError("DEPLOY_RELEASE_MOVED", "Helm release changed during publication checks; start a new run");
-	}
-	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, ...publication } = release;
+	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
 	const identity = createHash("sha256").update(JSON.stringify({ revision: active.revision, release: publication })).digest("hex");
 	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
@@ -704,17 +701,20 @@ function preparation(context: Context) {
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status",
 	], { secret: true }));
+	const verifying = context.inputs.command === "verify";
+	const archived = unpack(context.livePreflightArchive);
+	// Install the revision-bound archive before invoking code that parses generated files.
+	if (verifying && context.liveBaselineHash && archived.length === 1)
+		restore(root, source, context.liveBaselineScoped === true, archived[0]!);
 	let checked = status();
 	const live = context.livePreflight ?? {};
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
 		keys.every(key => typeof live[key] === "string" && files[key] === live[key]);
 	const matchesActive = (snapshot: ResultSnapshot) => snapshot.source === context.liveSource &&
 		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]);
-	const archived = unpack(context.livePreflightArchive);
 	if (context.livePreflightArchive && (archived.length !== 1 || !matchesActive(archived[0]!)))
 		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "current Helm revision does not match its archived results");
 	const active = archived[0] ?? stored.find(matchesActive);
-	const verifying = context.inputs.command === "verify";
 	const isSelected = (item: ResultSnapshot) => item.source === source && item.capacity === checked.capacityInputSha256;
 	const candidates = verifying ? (active ? [active] : []) : [
 		...[...archived, ...stored].filter(isSelected), ...[...archived, ...stored].filter(item => !isSelected(item)),
@@ -858,8 +858,13 @@ async function plan(context: Context): Promise<void> {
 		readImageCaches(context);
 	}
 	// Releases predating baseline sync retain the existing live-value-checked verification path.
-	if (command === "verify" && context.liveBaselineHash)
+	if (command === "verify" && context.liveBaselineHash) {
+		if (context.liveEnvironmentCommit && context.liveEnvironmentCommit !== context.receipt.helmCommit) {
+			capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
+			capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
+		}
 		restoreSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), context.receipt.sourceSha!, context.liveBaselineScoped === true, context.liveBaselineHash, baselineKubectl(context));
+	}
 	if (command === "diff" || command === "deploy") baselineFiles(join(context.helm, "agent-infra", ".secrets", "prod"));
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
@@ -910,11 +915,25 @@ async function apply(context: Context): Promise<void> {
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
 	const admitWrite = (pending = false) => {
+		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? gate(context, pending) : [];
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
 		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
-		if (command === "deploy") prepareRelease(context, context.lane!);
+		if (command === "deploy") {
+			const revision = context.selectedRevision!;
+			const lane = context.lane!;
+			const settled = revision === 0 ? JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.namespace,"-o","json"])) : readHistory(context,1);
+			if (!Array.isArray(settled) || (revision === 0 ? settled.length !== 0 : settled.at(-1)?.revision !== revision || settled.at(-1)?.status !== "deployed"))
+				throw new DeployError("DEPLOY_RELEASE_MOVED","Helm revision changed after the approval check; start a new run");
+			if (context.tagPublication) {
+				const release = context.tagPublication.release;
+				const path = `repos/AgoraIO-Extensions/agent-infra/actions/workflows/publish-images.yml/runs?branch=${release.version}&event=push&status=success&per_page=1`;
+				const current = JSON.parse(capture(context, "gh", ["api", path])).workflow_runs?.[0];
+				if (current?.id !== release.source.releaseRun || current.head_sha !== release.source.sha || current.head_branch !== release.version || current.run_attempt !== release.source.attempt || current.conclusion !== "success")
+					throw new DeployError("DEPLOY_RELEASE_MOVED","publication changed after the approval check; start a new run");
+			}
+		}
 		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
 	};
@@ -923,6 +942,12 @@ async function apply(context: Context): Promise<void> {
 			admitWrite();
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
 		} else {
+			const approvalFile = join(mkdtempSync(join(context.work, "approval-")), "plan.json");
+			writeFileSync(approvalFile, JSON.stringify({
+				currentRevision: context.selectedRevision === 0 ? null : context.selectedRevision,
+				approvalReasons: approved ? plannedReasons : [],
+			}), { mode: 0o400, flag: "wx" });
+			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const preflight = preparation(context);
 			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
 			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
@@ -941,13 +966,7 @@ async function apply(context: Context): Promise<void> {
 			if (resultPublished) beforeWrite();
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
 			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
-			const approvalFile = join(mkdtempSync(join(context.work, "approval-")), "plan.json");
-			writeFileSync(approvalFile, JSON.stringify({
-				currentRevision: context.selectedRevision === 0 ? null : context.selectedRevision,
-				approvalReasons: approved ? plannedReasons : [],
-			}), { mode: 0o400, flag: "wx" });
-			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
-			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped }), { mode: 0o600 });
+			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
 			required(context, "verify", ["verify"]);

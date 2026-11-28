@@ -401,6 +401,11 @@ function harness({
 		writeFileSync(dest, "synthetic preflight");
 	}
 	const clusterBaseline = join(root, "cluster-baseline.json");
+	const settings = join(
+		fixture,
+		"agent-infra/environments/prod/template-preflight.json",
+	);
+	writeFileSync(settings, "adopted settings");
 	const lane = join(fixture, "agent-infra");
 	const files = {
 		"worker/execution-capacity-profiles.json":
@@ -427,6 +432,10 @@ function harness({
 		`
 import { existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
+if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
+	if (readFileSync(new URL("../environments/prod/template-preflight.json",import.meta.url),"utf8") !== "adopted settings") process.exit(6);
+	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
+}
 if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
 const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
   Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
@@ -504,6 +513,7 @@ if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
 fi
 if [[ "$2" == deploy ]]; then
   test -f "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" || exit 7
+  cp "$(dirname "$0")/environments/prod/template-preflight.json" ${JSON.stringify(join(root, "deployed-settings"))}
   cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
@@ -567,10 +577,11 @@ case "$*" in
     cat ${JSON.stringify(clusterBaseline)}
     if [[ "\${REMOVE_AFTER_BASELINE_READ:-}" == 1 ]]; then rm ${JSON.stringify(clusterBaseline)}; fi
   fi ;;
-  *"--field-manager=secret-baseline"*) cat > ${JSON.stringify(clusterBaseline)}
+  *"--field-manager=secret-baseline"*) if [[ "\${FAIL_BASELINE_WRITE:-}" == 1 ]]; then echo "test-only-baseline-marker" >&2; exit 1; fi
+    cat > ${JSON.stringify(clusterBaseline)}
     if [[ "\${PATCH_ONLY:-}" == 1 ]]; then node -e 'if (!require(process.argv[1]).metadata.resourceVersion) process.exit(1)' ${JSON.stringify(clusterBaseline)} || exit 1; fi
     node -e 'const fs=require("node:fs"),f=process.argv[1],s=JSON.parse(fs.readFileSync(f)); s.metadata.resourceVersion=String(1+Number(s.metadata.resourceVersion??0)); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)};
-    if [[ "\${FAIL_BASELINE_WRITE:-}" == 1 ]]; then echo "test-only-baseline-marker" >&2; exit 1; fi
+    if [[ "\${LOSE_WRITE_RESPONSE:-}" == 1 ]]; then exit 1; fi
     if [[ "\${EXECUTION_AFTER_PATCH:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
     if [[ "\${FAIL_MATERIALIZE:-}" == 1 ]]; then rm "$RUNNER_TEMP/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key"; fi
     if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.json"]=Buffer.from("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
@@ -671,7 +682,11 @@ if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 		"gh",
 		`case "$*" in
 *"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
-*"/artifacts"*) printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
+*"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
+    if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
+    touch ${JSON.stringify(join(root, "metadata-read"))}
+  fi; printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
+*"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publicationRun()] })}' ;;
 *"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
@@ -683,10 +698,11 @@ esac`,
 		"git",
 		`case "$1" in
   rev-parse) echo ${sourceSha} ;;
-  ls-remote) printf '%s\\trefs/heads/main\\n' ${remoteMain} ;;
+  ls-remote) printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}" ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
-        rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo ${remoteMain} ;; esac ;;
+        rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
+        restore) test "$6" = "${remoteMain}" || exit 1; cp ${JSON.stringify(join(root, "deployed-settings"))} "$2/agent-infra/environments/prod/template-preflight.json" ;;
         *) exit 0 ;;
       esac ;;
 esac`,
@@ -713,6 +729,7 @@ esac`,
 		env,
 		baseline,
 		clusterBaseline,
+		replaceSettings: () => writeFileSync(settings, "future settings"),
 		deployedRelease: () =>
 			readFileSync(join(root, "applied-release.json"), "utf8"),
 		selectDeployedRelease: (bytes) =>
@@ -2321,14 +2338,19 @@ test("#4562 tag downloads precede the final gate and only approved reasons reach
 		APPROVAL_RESULT: "success",
 		PLANNED_REASONS: "migrations-pending",
 	};
-	assert.equal(h.run("apply", { ...env, EXECUTION_DURING_DOWNLOAD: "1" }), 1);
-	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
-	assert.doesNotMatch(
-		h.kubeCalls(),
-		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
-	);
-	h.clearActiveExecution();
-	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	for (const flag of [
+		"EXECUTION_DURING_DOWNLOAD",
+		"EXECUTION_DURING_METADATA",
+	]) {
+		assert.equal(h.run("apply", { ...env, [flag]: "1" }), 1);
+		assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+		);
+		h.clearActiveExecution();
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	}
 	assert.equal(h.run("apply", env), 0, h.receipt().error);
 	assert.deepEqual(h.approvalFile(), {
 		currentRevision: 112,
@@ -2412,4 +2434,96 @@ test("#4562 verifies with the adopted global/scoped layout and preserves rollbac
 	assert.equal(existsSync(releaseDir), false);
 	restoreSecretBaseline(root, sourceSha, true, first.sha256, kube);
 	assert.equal(existsSync(releaseDir), true);
+});
+
+test("#4562 a lost baseline acknowledgement reconciles bytes and preserves changed paths without another patch", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", { ...deployApply, LOSE_WRITE_RESPONSE: "1" }), 1);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	assert.ok(
+		h
+			.receipt()
+			.secretBaseline.updated.some((entry) => entry.path === "material/key"),
+	);
+	assert.equal(
+		h.kubeCalls().match(/--field-manager=secret-baseline/gu).length,
+		1,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 an unconfirmed write reports the attempted digests when readback is unavailable", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			LOSE_WRITE_RESPONSE: "1",
+			FAIL_BASELINE_READBACK: "1",
+		}),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.writeOutcome, "unknown");
+	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+	assert.match(h.summary(), /attempted update/u);
+	assert.equal(
+		h.kubeCalls().match(/--field-manager=secret-baseline/gu).length,
+		1,
+	);
+});
+
+test("#4562 standalone verify restores adopted settings and measurements before evaluating the new checkout", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	h.replaceSettings();
+	writeFileSync(
+		join(h.baseline, "config/worker/execution-capacity-profiles.json"),
+		"bad future profile",
+	);
+	for (const removeRoot of [false, true]) {
+		if (removeRoot) rmSync(h.baseline, { recursive: true });
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "verify",
+				LATEST_ENV_SHA: otherSha,
+				CHECK_HISTORIC_SETTINGS: "1",
+			}),
+			0,
+			h.receipt().error,
+		);
+	}
+});
+
+test("#4562 retrying unchanged files requires every retained rollback baseline", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-retained-baseline-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	mkdirSync(join(root, "material"), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	writeFileSync(join(root, "material/key"), "A");
+	let store;
+	const kube = (args, body) => {
+		if (args[0] === "get") return store ? JSON.stringify(store) : "";
+		store = JSON.parse(body);
+		store.metadata.resourceVersion = "1";
+		return "";
+	};
+	const sync = (hashes) =>
+		syncSecretBaseline(
+			root,
+			"fixture",
+			kube,
+			() => new Set(hashes),
+			() => {},
+			() => {},
+		);
+	const a = sync([]);
+	writeFileSync(join(root, "material/key"), "B");
+	const b = sync([a.sha256]);
+	delete store.data["history.gz"];
+	assert.throws(() => b.confirm(), /retained history/u);
+	assert.throws(() => sync([a.sha256, b.sha256]), /retained history/u);
 });
