@@ -124,6 +124,7 @@ export const RuntimeBrowserHandoffRequestV3Schema = z.strictObject({
 		}),
 		z.strictObject({
 			kind: z.literal("revoke"),
+			handoffId: OpaqueIdV1Schema.optional(),
 			reason: z
 				.enum([
 					"BROWSER_HANDOFF_REVOKED",

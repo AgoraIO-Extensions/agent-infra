@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, publicEncrypt } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -19,9 +19,11 @@ import { createBrowserSessionFilesV1 } from "./browser-session-files.js";
 import { createRuntimeFileResultReceiptV1 } from "./runtime-file-bridge.js";
 import { sandboxAttachmentRefV1 } from "./sandbox-attachments.js";
 
-it.skipIf(!existsSync(chromium.executablePath()))(
-	"transfers the signed text sample, actual download and page PNG through Chromium and the execution file bridge",
-	async () => {
+it
+	.skipIf(!existsSync(chromium.executablePath()))
+	.each(["automatic", "explicit", "expired file", "missing receipt"] as const)(
+	"transfers a signed sample through a %s Chromium form",
+	async (submission) => {
 		const root = await mkdtemp(join(tmpdir(), "browser-files-chromium-"));
 		const uploaded: Buffer[] = [];
 		const sample = Buffer.from("synthetic browser file\n");
@@ -29,8 +31,11 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 		const server = createServer(async (request, response) => {
 			if (request.method === "GET" && request.url === "/") {
 				response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+				const automatic =
+					submission === "automatic" || submission === "missing receipt";
+				const change = automatic ? 'onchange="this.form.requestSubmit()"' : "";
 				response.end(
-					'<h1>Page marker 4626</h1><form action="/upload" method="post" enctype="multipart/form-data"><input name="sample" type="file" aria-label="Upload sample" onchange="this.form.requestSubmit()"></form><a href="/download">Download sample</a>',
+					`<h1>Page marker 4626</h1><form action="/upload" method="post" enctype="multipart/form-data"><input name="sample" type="file" aria-label="Upload sample" ${change}><button>Submit attachment</button></form><a href="/download">Download sample</a>`,
 				);
 			} else if (request.method === "POST" && request.url === "/upload") {
 				const chunks: Buffer[] = [];
@@ -45,7 +50,9 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 					return;
 				}
 				uploaded.push(Buffer.from(await file.arrayBuffer()));
-				response.writeHead(201, { location: "/receipt", etag: '"sample-1"' });
+				if (submission === "missing receipt") response.writeHead(200);
+				else
+					response.writeHead(201, { location: "/receipt", etag: '"sample-1"' });
 				response.end();
 			} else if (request.method === "GET" && request.url === "/download") {
 				response.writeHead(200, {
@@ -91,15 +98,15 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			binding,
 			capability,
 		});
-		const screenshotAllowed = vi.fn(
+		const exportAllowed = vi.fn(
 			(
 				page: Parameters<
-					NonNullable<typeof session.assertScreenshotAllowed>
+					NonNullable<typeof session.assertFileExportAllowed>
 				>[0],
-			) => session.assertScreenshotAllowed?.(page),
+			) => session.assertFileExportAllowed?.(page),
 		);
 		const driver = createBrowserSessionDriverContextV1({
-			session: { ...session, assertScreenshotAllowed: screenshotAllowed },
+			session: { ...session, assertFileExportAllowed: exportAllowed },
 			capability,
 			binding,
 			subjectId: "owner",
@@ -116,6 +123,7 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 		const published = new Map<string, Buffer>();
 		const recorded: string[] = [];
 		let reads = 0;
+		let authorized = true;
 		const files = createBrowserSessionFilesV1(
 			{
 				readInput: async () => {
@@ -129,7 +137,9 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 						fileId,
 						descriptor,
 						body: new Response(sample).body!,
-						revalidate: () => {},
+						revalidate() {
+							if (!authorized) throw new Error("expired file");
+						},
 					};
 				},
 				async writeResult(result, body, options) {
@@ -172,19 +182,25 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			},
 		);
 		const signal = new AbortController().signal;
+		const selectionRequest = new AbortController();
 		try {
 			const browser = await manager.acquire(binding, capability);
 			const page = browser.pages()[0] ?? (await browser.newPage());
 			const observed = await session.observe(await session.navigate(origin));
 			expect(observed.text).toContain("Page marker 4626");
-			const [input, link] = observed.elements;
-			if (!input || !link) throw new Error("browser controls missing");
-			const invoke = (kind: string, fields: Record<string, unknown> = {}) => {
+			const [input, button, link] = observed.elements;
+			if (!input || !button || !link)
+				throw new Error("browser controls missing");
+			const invoke = (
+				kind: string,
+				fields: Record<string, unknown> = {},
+				id = kind,
+			) => {
 				const request = browserConformanceRequest({
-					tool: "browser_files",
-					actionId: `action-${kind}`,
-					operationRef: `operation-${kind}`,
-					attemptRef: `attempt-${kind}`,
+					tool: kind === "click" ? "browser_interact" : "browser_files",
+					actionId: `action-${id}`,
+					operationRef: `operation-${id}`,
+					attemptRef: `attempt-${id}`,
 					arguments: { ...observed.page, kind, ...fields },
 				});
 				return driver.executeTool!(
@@ -208,26 +224,28 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 				"BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
 			);
 			expect(reads).toBe(0);
-			const request = browserConformanceRequest({
-				actionId: "action-upload",
-				operationRef: "operation-upload",
-				attemptRef: "attempt-upload",
-			});
-			const executionBinding = {
-				...request.binding,
-				pageRevision: observed.page.pageRevision,
-			};
-			const record = session.readAction({
-				actionId: request.actionId,
-				idempotencyKey: request.actionId,
-				executionBinding,
-			});
-			if (!record?.confirmation)
-				throw new Error("browser confirmation missing");
-			await expect(
-				driver.executeSideEffect!(
+			const localSelected = vi.fn(async () => {});
+			async function confirm(kind: "upload" | "click") {
+				const request = browserConformanceRequest({
+					actionId: `action-${kind}`,
+					operationRef: `operation-${kind}`,
+					attemptRef: `attempt-${kind}`,
+				});
+				const executionBinding = {
+					...request.binding,
+					pageRevision: observed.page.pageRevision,
+				};
+				const record = session.readAction({
+					actionId: request.actionId,
+					idempotencyKey: request.actionId,
+					executionBinding,
+				});
+				if (!record?.confirmation)
+					throw new Error("browser confirmation missing");
+				return driver.executeSideEffect!(
 					{
 						command: "confirm",
+						observeFileSelection: localSelected,
 						binding: {
 							...executionBinding,
 							confirmationId: record.confirmation.confirmationId,
@@ -236,9 +254,44 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 							attemptRef: request.attemptRef,
 						},
 					},
-					signal,
-				),
-			).resolves.toMatchObject({ phase: "completed" });
+					kind === "upload" ? selectionRequest.signal : signal,
+				);
+			}
+			const selectedResult = await confirm("upload");
+			if (submission === "missing receipt") {
+				expect(selectedResult.phase).toBe("unknown");
+				expect(localSelected).not.toHaveBeenCalled();
+				const replay = await invoke("upload", {
+					elementId: input.elementId,
+					attachmentRef: ref,
+				});
+				expect(replay.phase).toBe("unknown");
+				expect(reads).toBe(1);
+				expect(uploaded).toEqual([sample]);
+				return;
+			}
+			expect(selectedResult.phase).toBe("completed");
+			if (submission !== "automatic") {
+				selectionRequest.abort();
+				expect(localSelected).toHaveBeenCalledOnce();
+				expect(uploaded).toEqual([]);
+				const proposed = await invoke("click", { elementId: button.elementId });
+				expect(proposed.failureCode).toBe(
+					"BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
+				);
+				expect(uploaded).toEqual([]);
+				authorized = submission !== "expired file";
+				const sent = await confirm("click");
+				if (!authorized) {
+					expect(sent).toMatchObject({
+						phase: "failed",
+						failureCode: "BROWSER_UPLOAD_FILE_UNAUTHORIZED",
+					});
+					expect(uploaded).toEqual([]);
+					return;
+				}
+				expect(sent.phase, sent.failureCode).toBe("completed");
+			} else expect(localSelected).not.toHaveBeenCalled();
 			expect(reads).toBe(1);
 			expect(uploaded).toEqual([sample]);
 			const selected = await page
@@ -252,13 +305,39 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			await expect(invoke("screenshot")).resolves.toMatchObject({
 				phase: "completed",
 			});
-			expect(screenshotAllowed).toHaveBeenCalledTimes(2);
+			expect(exportAllowed).toHaveBeenCalledTimes(4);
 			expect(published.get("site.txt")).toEqual(download);
 			const png = published.get(`screenshot-${observed.page.pageRevision}.png`);
 			expect(png?.subarray(0, 8)).toEqual(
 				Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
 			);
 			expect(png).toEqual(await page.screenshot({ type: "png" }));
+			const marker = "synthetic-owner-field";
+			const frame = await session.handoffPage!({ kind: "view" }, () => {});
+			const sealedText = publicEncrypt(
+				{
+					key: createPublicKey({
+						key: Buffer.from(frame.inputKey, "base64"),
+						type: "spki",
+						format: "der",
+					}),
+					oaepHash: "sha256",
+					oaepLabel: Buffer.from(frame.frameId),
+				},
+				Buffer.from(marker),
+			).toString("base64");
+			await session.handoffPage!(
+				{ kind: "input", frameId: frame.frameId, sealedText },
+				() => {},
+			);
+			const blocked = await invoke(
+				"download",
+				{ elementId: link.elementId },
+				"private-download",
+			);
+			expect(blocked.success).toBe(false);
+			expect(blocked.contentItems).toEqual([]);
+			expect(published.size).toBe(2);
 			expect(recorded).toEqual([
 				"site.txt",
 				`screenshot-${observed.page.pageRevision}.png`,
