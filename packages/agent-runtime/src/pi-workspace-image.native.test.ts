@@ -55,6 +55,7 @@ it.each([
 	async ({ file, bytes, model, result }) => {
 		const root = await mkdtemp(join(tmpdir(), "pi-image-read-"));
 		let prepared = false;
+		const revalidate = vi.fn<(operationRef: string) => void>();
 		const authorize = vi.fn(
 			async (action: RuntimeExternalActionAuthorization) => {
 				if (!prepared) {
@@ -64,7 +65,10 @@ it.each([
 					);
 					prepared = true;
 				}
-				return { relayKey: "synthetic-primary-credential" };
+				return {
+					relayKey: "synthetic-primary-credential",
+					revalidate: () => revalidate(action.operationRef),
+				};
 			},
 		);
 		const fixture = await openMessagesRuntimeDriverConformanceFixture(
@@ -126,6 +130,13 @@ it.each([
 				before,
 			);
 			expect(fixture.modelRequests()).toHaveLength(2);
+			const operations = authorize.mock.calls.map(
+				([action]) => action.operationRef,
+			);
+			expect(new Set(operations).size).toBe(2);
+			expect(revalidate.mock.calls.map(([operation]) => operation)).toEqual(
+				operations,
+			);
 			expect(
 				authorize.mock.calls.map(([action]) => [
 					action.kind,
