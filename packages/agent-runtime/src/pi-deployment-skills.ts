@@ -5,10 +5,11 @@ import { dirname, join, resolve, sep } from "node:path";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
 import { RuntimeHostError } from "./errors.js";
+import { piDeploymentFiles } from "./pi-tools.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
 
-export const piDeploymentFiles = "/opt/agent/deployment-view/published/files";
+export { piDeploymentFiles };
 // Pi skips hidden directories and node_modules. Only a single filesystem component may enter argv.
 export const piSkillFolderName = /^(?!\.|node_modules$)[^/\\\p{Cc}]+$/u;
 const unavailable = () => new Error("RUNTIME_SKILL_DIRECTORY_UNAVAILABLE");
