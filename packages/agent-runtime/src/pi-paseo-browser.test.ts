@@ -611,3 +611,109 @@ it.each([
 		expect(closeBrowser).toHaveBeenCalledOnce();
 	},
 );
+
+it.each([true, false])(
+	"reports the proven upload outcome when only selected locally=%s",
+	async (selected) => {
+		const binding = {
+			...browserConformanceBinding,
+			imageDigest: browserConformanceCapability.provenance.imageDigest,
+		};
+		const gateway = await openPiPaseoBrowser(
+			{
+				directory: "/test",
+				cwd: "/test/workspace",
+				runtimeSessionRef: "session",
+				executionId: "execution",
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "test",
+					reasoningLevel: "high",
+				},
+				admit: vi.fn(),
+				update: vi.fn(),
+				recordOperationFact: vi.fn(),
+				recordBrowserEvent: vi.fn(),
+				browserFiles: { readUpload: vi.fn(), publish: vi.fn() },
+				browser: {
+					binding,
+					capabilityVersion: browserConformanceCapability.capabilityVersion,
+					executeTool: async ({
+						actionId,
+						attemptRef,
+						operationRef,
+						binding,
+					}) => ({
+						actionId,
+						attemptRef,
+						operationRef,
+						binding,
+						phase: "failed",
+						success: false,
+						contentItems: [],
+						confirmation: {
+							confirmationId: "confirmation",
+							status: "pending",
+							requestedAt: new Date().toISOString(),
+							expiresAt: new Date(Date.now() + 60000).toISOString(),
+							operation: "upload",
+							targetOrigin: "https://example.test",
+							redactedTargetSummary: "Test attachment",
+							binding: {
+								...binding,
+								subjectId: "owner",
+								capabilityRevision: binding.capabilityVersion,
+								actionId,
+								attemptRef,
+								operationRef,
+								confirmationId: "confirmation",
+							},
+						},
+					}),
+				},
+				waitForBrowserDecision: async ({ binding }) => ({
+					...binding,
+					phase: "completed",
+					...(selected ? { fileSelectedLocally: true as const } : {}),
+				}),
+			},
+			() => browserConformanceCapability,
+			async () => ({ revalidate: vi.fn() }),
+		);
+		const client = new Client({ name: "pi-upload", version: "1" });
+		try {
+			await client.connect(
+				new StreamableHTTPClientTransport(
+					new URL(`http://127.0.0.1:${gateway.permit.port}/mcp`),
+					{
+						requestInit: {
+							headers: { Authorization: `Bearer ${gateway.permit.token}` },
+						},
+					},
+				),
+			);
+			const result = await client.callTool({
+				name: "browser_files",
+				arguments: {
+					kind: "upload",
+					pageId: "page",
+					pageRevision: 1,
+					elementId: "input",
+					attachmentRef: ".agent-infra/attachments/sample/notes.txt",
+				},
+			});
+			expect(result.isError).toBeFalsy();
+			expect(result.content).toEqual([
+				{
+					type: "text",
+					text: selected
+						? "文件已选入当前表单。请观察页面，并在提交表单前请求用户确认。"
+						: "网页提交已核实",
+				},
+			]);
+		} finally {
+			await client.close();
+			await gateway.close();
+		}
+	},
+);

@@ -446,6 +446,9 @@ export async function openPiPaseoBrowser(
 								};
 							const success =
 								decision.phase === "completed" && !decision.failureCode;
+							const message = decision.fileSelectedLocally
+								? "文件已选入当前表单。请观察页面，并在提交表单前请求用户确认。"
+								: "网页提交已核实";
 							return {
 								phase: "completed",
 								value: {
@@ -457,9 +460,7 @@ export async function openPiPaseoBrowser(
 									contentItems: [
 										{
 											type: "inputText" as const,
-											text: success
-												? "网页提交已核实"
-												: "网页提交已取消或未执行",
+											text: success ? message : "网页提交已取消或未执行",
 										},
 									],
 								},

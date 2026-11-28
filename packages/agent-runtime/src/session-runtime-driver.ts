@@ -251,7 +251,11 @@ export interface NativeSessionOptions {
 			{ type: "browser.side_effect" }
 		>["payload"],
 		signal: AbortSignal,
-	) => Promise<RuntimeBrowserSideEffectConfirmationResultV1>;
+	) => Promise<
+		RuntimeBrowserSideEffectConfirmationResultV1 & {
+			readonly fileSelectedLocally?: true;
+		}
+	>;
 	readonly recordBrowserEvent?: (
 		event: RuntimeBrowserRequestV2,
 	) => Promise<void>;
@@ -2184,7 +2188,22 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							type: "browser.side_effect",
 							payload: confirmation,
 						});
-						return await wait.promise;
+						const decision = await wait.promise;
+						if (
+							confirmation.operation !== "upload" ||
+							decision.phase !== "completed" ||
+							decision.failureCode
+						)
+							return decision;
+						const selection = file
+							.read()
+							.turns.find((turn) => turn.executionId === command.executionId)
+							?.browserDecisions?.find(
+								(item) => item.binding.confirmationId === key,
+							);
+						return selection?.fileSelectedLocally
+							? { ...decision, fileSelectedLocally: true }
+							: decision;
 					} finally {
 						clearTimeout(timer);
 						signal.removeEventListener("abort", end);
