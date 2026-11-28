@@ -67,6 +67,8 @@ export type Receipt = {
 };
 
 const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
+const productionNamespace = "agent-infra";
+const dedicatedHistoryNamespace = "agent-infra-helm-history";
 const secretNamespace = "agent-infra-deployer";
 const logNamespace = "agent-infra-deploy-logs";
 const secretName = "production-deployer";
@@ -293,6 +295,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 	return `${lines.join("\n")}\n`;
 }
 
+type ProductionLane = { release: string; namespace: string; helmHistoryNamespace: string };
+
 type Context = {
 	inputs: Inputs;
 	phase: Phase;
@@ -314,7 +318,7 @@ type Context = {
 	livePreflight?: Record<string, string>;
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
-	lane?: { release: string; namespace: string; helmHistoryNamespace?: string };
+	lane?: ProductionLane;
 	helmRepository?: string;
 };
 
@@ -396,12 +400,15 @@ function required(context: Context, name: string, args: string[]): string {
 }
 
 function readHistory(context: Context, max: number): Receipt["history"] {
+	const lane = context.lane;
+	if (!lane) return undefined;
+	let history: Receipt["history"];
 	try {
-		if (!context.lane) return undefined;
-		return historySummary(JSON.parse(capture(context, "helm", ["history", context.lane.release, "-n", context.lane.namespace, "--max", String(max), "-o", "json"])));
-	} catch {
-		return undefined;
-	}
+		history = historySummary(JSON.parse(capture(context, "helm", ["history", lane.release, "-n", lane.helmHistoryNamespace, "--max", String(max), "-o", "json"])));
+	} catch { /* Only the original namespace can represent a fresh installation. */ }
+	if (lane.helmHistoryNamespace === dedicatedHistoryNamespace && (!history?.length || history.some(entry => entry.revision < 1)))
+		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot read the migrated production Helm history");
+	return history;
 }
 
 const currentRevision = (context: Context) => readHistory(context, 1)?.at(-1)?.revision;
@@ -497,7 +504,7 @@ function bindReleasePlan(context: Context, revision: number, release: Deployment
 	context.selectedRevision = revision;
 }
 
-function prepareRelease(context: Context, lane: { release: string; namespace: string; helmHistoryNamespace?: string }): void {
+function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
 	const history = readHistory(context, 100) ?? [];
@@ -513,6 +520,8 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 		context.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS = file;
 	}
 	let active = command === "rollback" ? history.find(entry=>entry.revision===context.inputs.revision) : history.filter((entry) => entry.status === "deployed").at(-1);
+	if (!active && lane.helmHistoryNamespace === dedicatedHistoryNamespace)
+		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production Helm history lacks the requested revision");
 	if (command === "status" || command === "rollback") {
 		if (command === "rollback") {
 			const revision = history.at(-1)?.revision;
@@ -520,7 +529,8 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
 		}
 		if (active) {
-			const values = JSON.parse(capture(context,"helm",["get","values",lane.release,"-n",lane.namespace,"--revision",String(active.revision),"-o","json"]));
+			if (command === "status") context.selectedRevision = active.revision;
+			const values = JSON.parse(capture(context,"helm",["get","values",lane.release,"-n",lane.helmHistoryNamespace,"--revision",String(active.revision),"-o","json"]));
 			if (values.deploymentRelease) {
 				const release=validateDeploymentRelease(values.deploymentRelease);
 				context.receipt.sourceSha=release.source.sha;context.receipt.version=release.version;context.receipt.publication={runId:release.source.releaseRun,attempt:release.source.attempt};
@@ -530,13 +540,13 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	}
 	// A successful empty release inventory proves absence; an unreadable history never does.
 	if (!active && history.length === 0 && context.inputs.version) {
-		const inventory=JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.namespace,"-o","json"]));
+		const inventory=JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.helmHistoryNamespace,"-o","json"]));
 		if (Array.isArray(inventory) && inventory.length === 0) active={revision:0,status:"absent",updated:""};
 	}
 	// A failed/pending newer revision needs its owner's disposition before a new deployment.
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
-	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.namespace, "--revision", String(active.revision), "-o", "json"])) : {};
+	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
 	if (typeof capacity === "string") {
 		const selected = (setting?: {enabled?: boolean; compute?: string}) => setting?.enabled === true && setting.compute === "acs" ? "acs" : "eci";
@@ -706,15 +716,20 @@ function connect(context: Context): void {
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
 	context.receipt.helmCommit = main;
 	context.helmRepository = helmRepository;
-	// The production lane is fixed by workflow §10.3. Discover its installed revision before
-	// reading environment inputs so that a newer private main cannot redirect verification.
-	context.lane = { release: "agent-infra", namespace: "agent-infra" };
+	// History follows current private main even when verify restores an older deployment's inputs.
+	const laneFile = join(context.helm, "agent-infra", "environments", "prod", "lane.json");
+	let lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	const { helmHistoryNamespace = productionNamespace } = lane;
+	if (helmHistoryNamespace !== productionNamespace && helmHistoryNamespace !== dedicatedHistoryNamespace)
+		throw new DeployError("DEPLOY_LANE_INVALID", "unsupported production Helm history namespace");
+	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
+	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
 	prepareRelease(context, context.lane);
 	if (context.inputs.command === "verify" && context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
 		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
 		capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
+		lane = JSON.parse(readFileSync(laneFile, "utf8"));
 	}
-	const lane = JSON.parse(readFileSync(join(context.helm, "agent-infra", "environments", "prod", "lane.json"), "utf8"));
 	if (lane.release !== context.lane.release || lane.namespace !== context.lane.namespace)
 		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json must target the agent-infra production release and namespace");
 	const sourceSha = context.receipt.sourceSha ?? "";
@@ -870,7 +885,7 @@ function deployedAcceptanceRevision(context: Context): number {
 	if (!lane || latest?.status !== "deployed" || !latest.revision ||
 		(context.inputs.command === "accept" && latest.revision !== context.selectedRevision))
 		throw new DeployError("DEPLOY_ACCEPT_RELEASE_CHANGED", "accept requires the selected deployed Helm revision");
-	const live = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.namespace, "--revision", String(latest.revision), "-o", "json"]));
+	const live = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(latest.revision), "-o", "json"]));
 	const selected = JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8"));
 	// Legacy standalone acceptance already checked all live images against the migration receipt at this revision.
 	const legacy = !live.deploymentRelease && !selected.version && context.inputs.command === "accept";
@@ -918,7 +933,11 @@ async function plan(context: Context): Promise<void> {
 	let reasons: string[] = [];
 	if (command === "status") {
 		required(context, "status", ["status"]);
-		context.receipt.history = readHistory(context, 10);
+		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;
+		const history = readHistory(context, dedicated ? 100 : 10);
+		if (dedicated && !history?.some(entry => entry.revision === context.selectedRevision && entry.status === "deployed"))
+			throw new DeployError("DEPLOY_RELEASE_MOVED", "the selected production Helm revision is no longer deployed");
+		context.receipt.history = history?.slice(-10);
 		readImageCaches(context);
 	}
 	if (command === "diff" || command === "deploy") baselineFiles(join(context.helm, "agent-infra", ".secrets", "prod"));
@@ -958,7 +977,7 @@ function retainedBaselineHashes(context: Context): Set<string> {
 	if (!history?.length) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot preserve rollback baselines");
 	const lane = context.lane!;
 	for (const entry of history.filter(item => item.status === "deployed" || item.status === "superseded")) {
-		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.namespace, "--revision", String(entry.revision), "-o", "json"], { secret: true }));
+		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(entry.revision), "-o", "json"], { secret: true }));
 		const hash = values.deploymentRelease?.secretBaselineSha256;
 		if (hash === undefined) continue;
 		if (typeof hash !== "string" || !/^[a-f0-9]{64}$/u.test(hash)) throw new DeployError("DEPLOY_RELEASE_INVALID", "retained baseline digest is invalid");
@@ -982,7 +1001,7 @@ async function apply(context: Context): Promise<void> {
 		if (command === "deploy") {
 			const revision = context.selectedRevision!;
 			const lane = context.lane!;
-			const settled = revision === 0 ? JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.namespace,"-o","json"])) : readHistory(context,1);
+			const settled = revision === 0 ? JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.helmHistoryNamespace,"-o","json"])) : readHistory(context,1);
 			if (!Array.isArray(settled) || (revision === 0 ? settled.length !== 0 : settled.at(-1)?.revision !== revision || settled.at(-1)?.status !== "deployed"))
 				throw new DeployError("DEPLOY_RELEASE_MOVED","Helm revision changed after the approval check; start a new run");
 			if (context.tagPublication) {
@@ -1032,9 +1051,15 @@ async function apply(context: Context): Promise<void> {
 			required(context, "verify", ["verify"]);
 			await accept(context);
 		}
-	} finally {
-		context.receipt.revisionAfter = currentRevision(context);
+	} catch (error) {
+		try {
+			context.receipt.revisionAfter = currentRevision(context);
+		} catch {
+			appendFileSync(context.log, "\nFinal production Helm revision readback also failed.\n");
+		}
+		throw error;
 	}
+	context.receipt.revisionAfter = currentRevision(context);
 }
 
 function output(context: Context, name: string, value: string): void {
