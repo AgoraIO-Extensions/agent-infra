@@ -703,19 +703,19 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
 
 test("p1 access checking uses the existing preview status identity and only a boolean opt-in", async () => {
   const workflows = await actualWorkflows();
-  const w = workflows["deploy-preview.yml"];
-  w.on.workflow_dispatch.inputs.check_access = {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false};
-  const step = w.jobs.status.steps.at(-1);
-  step.name = "Read p1 status or check access";
-  step.env.PREVIEW_QUERY = "${{ inputs.check_access && 'access' || 'status' }}";
-  step.run = 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"';
   assert.deepEqual(validateWorkflowDocuments(workflows), []);
   for (const change of [
     w => { w.on.workflow_dispatch.inputs.check_access.type = "string"; },
     w => { w.on.workflow_dispatch.inputs.check_access.default = true; },
     w => { w.jobs.status.steps.at(-1).env.PREVIEW_QUERY = "${{ inputs.branch }}"; },
     w => { w.jobs.status.permissions.actions = "read"; },
-    w => { delete w.on.workflow_dispatch.inputs.check_access; },
+    w => {
+      delete w.on.workflow_dispatch.inputs.check_access;
+      const step = w.jobs.status.steps.at(-1);
+      step.name = "Read p1 status";
+      delete step.env.PREVIEW_QUERY;
+      step.run = "exec node deploy/ack/preview-status.ts status";
+    },
   ]) {
     const changed = structuredClone(workflows);
     change(changed["deploy-preview.yml"]);

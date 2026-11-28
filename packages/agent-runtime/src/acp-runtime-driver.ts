@@ -270,6 +270,11 @@ export const GenericAcpRuntimeDriver = {
 				const native = await openAcpSession({
 					...session,
 					launch: launchWithBrowser,
+					modelIdleMs: () =>
+						launch.nativeCommandMode === "opencode" &&
+						currentSession.ordinaryTurn
+							? currentSession.modelIdleMs?.()
+							: undefined,
 					recordOperationFact: callbacks.recordOperationFact,
 					modelFact: () => callbacks.modelFact,
 					update: async ({ update: event }) => {
