@@ -133,6 +133,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				endTurn: () => void;
 				onUnknown: () => Promise<void>;
 				deploymentSkills?: Awaited<ReturnType<typeof openPiDeploymentSkills>>;
+				workspaceRead: boolean;
+				observedSkillReads?: Set<string>;
 			}?,
 		]
 	) => Promise<
@@ -173,6 +175,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							? {
 									piSkills: {
 										folders: sdkSession.deploymentSkills.folders,
+										observedReads: sdkSession.observedSkillReads,
 										read: piSessionSkillReader(
 											sdkSession.deploymentSkills,
 											sdkSession.session,
@@ -180,7 +183,10 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										),
 									},
 								}
-							: { textOnly: true as const }),
+							: sdkSession.workspaceRead
+								? {}
+								: { textOnly: true as const }),
+						piWorkspaceRead: sdkSession.workspaceRead,
 						openRequest: paseoModelRequest(
 							sdkSession.session,
 							createPaseoModelAuthorizer(
@@ -313,6 +319,16 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							!options.authorizeToolAction
 						)
 							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						const workspaceRead = !!(
+							deploymentSkills &&
+							session.ordinaryTurn &&
+							session.executionId &&
+							session.recordOperationFact
+						);
+						const observedSkillReads =
+							deploymentSkills?.folders.length && workspaceRead
+								? new Set<string>()
+								: undefined;
 						const scopedLaunch = await launch(
 							session.directory,
 							session.selection,
@@ -323,6 +339,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							{
 								session,
 								deploymentSkills,
+								workspaceRead,
+								observedSkillReads,
 								onUnknown: async () => {
 									if (await native?.handleCancellationStreamLoss()) return;
 									modelUnknown.resolve();
@@ -358,6 +376,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										endpoint: scopedLaunch.modelAccess.endpoint,
 										proxyToken: scopedLaunch.modelAccess.credential,
 										piSkills: Boolean(deploymentSkills?.folders.length),
+										piWorkspaceRead: workspaceRead,
 									})
 								: await launchPaseoDaemon({
 										directory: session.directory,
@@ -381,6 +400,9 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								close,
 								exited: Promise.race([daemon.exited, modelUnknown.promise]),
 								hasConfirmedModelTurn: () => confirmed,
+								piWorkspaceRead: workspaceRead
+									? { observedSkillReads }
+									: undefined,
 							});
 							return {
 								...native,

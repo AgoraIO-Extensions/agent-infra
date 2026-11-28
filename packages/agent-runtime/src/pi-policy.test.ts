@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import {
+	link,
 	mkdir,
 	mkdtemp,
 	readFile,
@@ -123,6 +124,30 @@ it.each(["read", "write", "edit"] as const)(
 		}
 	},
 );
+
+it("reads a single ordinary workspace file and rejects a second link to the same file", async () => {
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "pi-workspace-file-")),
+	);
+	const workspace = join(root, "workspace");
+	await mkdir(workspace);
+	const file = join(workspace, "notes.txt");
+	const tool = createPiWorkspaceTools(workspace).read;
+	const read = () =>
+		tool.execute("read", { path: "notes.txt" }, undefined, undefined, {
+			cwd: workspace,
+		} as ExtensionToolContext);
+	try {
+		await writeFile(file, "synthetic notes");
+		expect(await read()).toMatchObject({
+			content: [{ type: "text", text: "synthetic notes" }],
+		});
+		await link(file, join(workspace, "notes-copy.txt"));
+		await expect(read()).rejects.toThrow("RUNTIME_WORKSPACE_ACCESS_DENIED");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
 it("reports Pi file dispatch after authorization and before filesystem I/O", async () => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "pi-dispatch-")));
