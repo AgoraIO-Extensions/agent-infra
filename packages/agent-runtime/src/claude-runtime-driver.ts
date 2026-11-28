@@ -1666,6 +1666,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						sessionScope,
 						hub: this.options.skillDirectory,
 						bundledNames: CLAUDE_NATIVE_COMMAND_NAMES,
+						includeReferences: "claude",
 					})
 				: undefined;
 		const ordinaryTurn =
@@ -2372,7 +2373,8 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				if (
 					reads &&
 					toolUseId &&
-					deployment?.entries.some((entry) => entry.path === filePath)
+					(deployment?.entries.some((entry) => entry.path === filePath) ||
+						deployment?.entryForReference?.(filePath))
 				) {
 					const grant = await reads.allow(toolUseId, filePath, nativeCommands);
 					if (!grant || signal.aborted) return undefined;
@@ -2494,7 +2496,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 							}
 						: {}),
 					systemPrompt: [
-						`You are an assistant. Follow the user's request. Your workspace is ${join(directory, "workspace")}. Your private persistent memory directory is ${join(directory, "memory")}. You may write files only in these two directories. You may read files there${reads || skillCatalog ? " and use Read on the exact listed paths for read-only Skills" : ""}. Read MEMORY.md there for saved user preferences when present.\n${SANDBOX_FILE_INSTRUCTIONS_V1}${skillCatalog}`,
+						`You are an assistant. Follow the user's request. Your workspace is ${join(directory, "workspace")}. Your private persistent memory directory is ${join(directory, "memory")}. You may write files only in these two directories. You may read files there${reads || skillCatalog ? " and use Read on the exact listed paths for read-only Skills" : ""}.${reads ? " After reading a deployment Skill, you may also use Read on its published reference files." : ""} Read MEMORY.md there for saved user preferences when present.\n${SANDBOX_FILE_INSTRUCTIONS_V1}${skillCatalog}`,
 						projectInstructions,
 					]
 						.filter(Boolean)
