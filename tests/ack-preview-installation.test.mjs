@@ -71,7 +71,7 @@ function fixture(t) {
 				JSON.stringify(stateFile) +
 				";",
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
-			"if(has('secrets')&&has('type=helm.sh/release.v1')){const rows=s.records??s.history??[]; console.log(rows.map(r=>'sh.helm.release.v1.agent-infra.v'+r.revision+'|'+(r.uid??'3d077710-0dc1-40d8-8b90-f8ec1b5f6b79')+'|'+(r.version??'123')+'|'+r.revision+'|'+r.status).join('\\n'));if(s.afterRecords){s.records=s.afterRecords;delete s.afterRecords;fs.writeFileSync(file,JSON.stringify(s));}process.exit(0);}",
+			"if(has('secrets')&&has('type=helm.sh/release.v1')){const rows=s.records??s.history??[]; console.log(rows.map(r=>(r.name??'sh.helm.release.v1.agent-infra.v'+r.revision)+'|'+(r.uid??'3d077710-0dc1-40d8-8b90-f8ec1b5f6b79')+'|'+(r.version??'123')+'|'+r.revision+'|'+r.status).join('\\n'));if(s.afterRecords){s.records=s.afterRecords;delete s.afterRecords;fs.writeFileSync(file,JSON.stringify(s));}process.exit(0);}",
 			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){o=s.historyValues?.[a[a.indexOf('--revision')+1]]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('namespace')){o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;if(!has('kube-system')&&s.nextNamespace){s.namespace=s.nextNamespace;delete s.nextNamespace;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status')){o=s.marker;if(s.nextMarker){s.marker=s.nextMarker;delete s.nextMarker;fs.writeFileSync(file,JSON.stringify(s));}}else if(has('get')&&has('secret'))o=s.store;",
@@ -466,6 +466,29 @@ test("interrupted revisions preserve their occupying branch even when status is 
 	};
 	f.set({ namespace: f.namespace, release, history, historyValues: values });
 	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	f.set({
+		records: [
+			...history,
+			{
+				name: "sh.helm.release.v1.agent-infra.v2.v1",
+				revision: 1,
+				status: "deployed",
+			},
+		],
+	});
+	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	f.set({
+		records: undefined,
+		afterRecords: history.map((r) => ({
+			...r,
+			uid: "67198213-b1c9-445b-84eb-9d49c24dd552",
+		})),
+	});
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_CHANGED/,
+	);
+	f.set({ records: undefined });
 	const retained = [history[0], { ...history[2], revision: 4 }];
 	f.set({
 		history: retained,
@@ -582,6 +605,17 @@ test("destroy binds an active, terminating or already gone slot to the original 
 	};
 	f.set({ namespace: terminating });
 	assert.throws(() => preparePreviewDestroy(f.options), /UID_MISMATCH/);
+	f.set({
+		proof: backup(uid + "|saved|populated"),
+		nextNamespace: f.namespace,
+	});
+	rmSync(f.installation);
+	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_CHANGED/);
+	assert.equal(existsSync(f.installation), false);
+	f.set({ namespace: undefined, nextNamespace: f.namespace });
+	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_CHANGED/);
+	assert.equal(existsSync(f.installation), false);
+	f.set({ namespace: terminating });
 	f.set({ proof: backup(uid + "|saved|populated") });
 	assert.equal(preparePreviewDestroy(f.options), uid);
 	f.set({ namespace: undefined });

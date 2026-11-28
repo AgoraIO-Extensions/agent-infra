@@ -614,7 +614,10 @@ function helmRecords(slot: Slot) {
 	const prefix = "sh.helm.release.v1." + lane(slot).release + ".v";
 	return output
 		.split("\n")
-		.filter((line) => line.startsWith(prefix))
+		.filter((line) => {
+			const name = line.split("|", 1)[0] ?? "";
+			return name.slice(0, name.lastIndexOf(".v") + 2) === prefix;
+		})
 		.map((line) => {
 			const [name, uid, version, revision, status, ...extra] = line.split("|");
 			check(
