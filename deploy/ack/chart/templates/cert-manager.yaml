@@ -23,7 +23,7 @@ apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   name: {{ $issuerName }}
-  namespace: {{ (include "ack.workloadNamespace" .) }}
+  namespace: {{ with .Values.workloadNamespace }}{{ . | quote }}{{ else }}{{ $.Release.Namespace }}{{ end }}
   labels: {{- include "ack.labels" . | nindent 4 }}
   annotations:
     agent-infra.agora.io/acme-authorization-ref: {{ required "certManager.issuer.acmeAuthorizationRef is required when certManager.enabled=true" $issuer.acmeAuthorizationRef | quote }}
@@ -54,7 +54,7 @@ apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: {{ $certificateName }}
-  namespace: {{ (include "ack.workloadNamespace" .) }}
+  namespace: {{ with .Values.workloadNamespace }}{{ . | quote }}{{ else }}{{ $.Release.Namespace }}{{ end }}
   labels: {{- include "ack.labels" . | nindent 4 }}
   annotations:
     agent-infra.agora.io/acme-authorization-ref: {{ $issuer.acmeAuthorizationRef | quote }}
