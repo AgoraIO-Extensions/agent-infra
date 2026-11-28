@@ -24,8 +24,6 @@ import {
 	issueFileAccess,
 	readFileLimits,
 } from "../../pilot/generated/sdk.gen.js";
-import type { Client as ClientV2 } from "../../pilot/generated-v2/client/index.js";
-import { readAgentFileLimitsV2 } from "../../pilot/generated-v2/sdk.gen.js";
 import {
 	describeConversationFile,
 	uploadConversationFile,
@@ -113,13 +111,11 @@ async function readResultFileContent({
 }
 
 export function useConversationFiles({
-	agentId,
 	conversationId,
 	attachmentsEnabled,
 	resultFilesEnabled,
 	client = defaultClient,
 }: {
-	agentId: string;
 	conversationId: string;
 	attachmentsEnabled: boolean;
 	resultFilesEnabled: boolean;
@@ -143,9 +139,9 @@ export function useConversationFiles({
 				return undefined;
 			};
 			try {
-				const result = await readAgentFileLimitsV2({
-					client: client as unknown as ClientV2,
-					path: { agentId },
+				const result = await readFileLimits({
+					client,
+					path: { conversationId },
 					responseStyle: "fields",
 					throwOnError: false,
 					signal,
@@ -153,14 +149,7 @@ export function useConversationFiles({
 				if (signal?.aborted) return undefined;
 				if (!result.data || result.response?.status !== 200)
 					return failClosed();
-				const declaration = result.data.declaration;
-				const parsed = FileLimitsV1Schema.safeParse({
-					schemaVersion: declaration.schemaVersion,
-					revision: String(declaration.revision),
-					expiresAt: declaration.expiresAt,
-					mediaTypes: declaration.mediaTypes,
-					maxBytes: declaration.maxBytes,
-				});
+				const parsed = FileLimitsV1Schema.safeParse(result.data);
 				if (!parsed.success) return failClosed();
 				setLimits(parsed.data);
 				setLimitsError(false);
@@ -170,7 +159,7 @@ export function useConversationFiles({
 				return failClosed();
 			}
 		},
-		[agentId, attachmentsEnabled, client, conversationId],
+		[attachmentsEnabled, client, conversationId],
 	);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset transfer state when the conversation scope changes

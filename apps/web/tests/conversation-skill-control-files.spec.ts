@@ -117,15 +117,8 @@ async function skillControlFileFixture(
 			}
 			if (limits === "no-text") {
 				// #3267 N8-1-03：会话限制不接受 text/plain。
-				const body = controlledFileLimits();
 				return route.fulfill({
-					json: {
-						...body,
-						declaration: {
-							...body.declaration,
-							mediaTypes: ["application/pdf"],
-						},
-					},
+					json: { ...controlledFileLimits(), mediaTypes: ["application/pdf"] },
 				});
 			}
 			return limits === "ready"

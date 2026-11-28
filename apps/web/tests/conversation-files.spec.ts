@@ -15,7 +15,7 @@ import { duplicateControlNames } from "./page-hygiene";
 import { expectCleanPage, trackPageErrors } from "./primitive-styles";
 
 const conversationId = "conversation-1";
-const limitsPath = "/api/v2/agents/agent-1/file-limits";
+const limitsPath = `/api/v1/conversations/${conversationId}/files/limits`;
 const attachment = {
 	schemaVersion: 1,
 	fileId: "file-1",
@@ -184,7 +184,7 @@ test("reads the read-only limits, uploads one attachment and keeps narrow layout
 		.poll(() => fixture.submitted())
 		.toEqual({ schemaVersion: 1, text: "请查看附件", attachments: ["file-1"] });
 	expect(
-		fixture.requests.filter((request) => request.endsWith("/file-limits")),
+		fixture.requests.filter((request) => request.endsWith("/files/limits")),
 	).toEqual([`GET ${limitsPath}`]);
 });
 
@@ -205,7 +205,7 @@ test("closes the attachment entry when the read-only limits request fails", asyn
 		page.locator('button[data-slot="button"]', { hasText: "添加附件" }),
 	).toHaveCount(0);
 	expect(
-		fixture.requests.filter((request) => request.endsWith("/file-limits")),
+		fixture.requests.filter((request) => request.endsWith("/files/limits")),
 	).toEqual([`GET ${limitsPath}`]);
 });
 
@@ -244,17 +244,11 @@ async function attachmentRowsFixture(
 		fileId: `file-${name}`,
 		descriptor: { ...attachment.descriptor, name, mediaType },
 	});
-	const limitsBody = () => {
-		const body = controlledFileLimits();
-		return {
-			...body,
-			declaration: {
-				...body.declaration,
-				mediaTypes: ["text/plain", "image/png"],
-				maxBytes: 4096,
-			},
-		};
-	};
+	const limitsBody = () => ({
+		...controlledFileLimits(),
+		mediaTypes: ["text/plain", "image/png"],
+		maxBytes: 4096,
+	});
 	await keepConversationStreamOpen(page);
 	await page.route(/\/api\/v[12]\//, async (route) => {
 		const request = route.request();
