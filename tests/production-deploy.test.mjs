@@ -314,6 +314,7 @@ function harness({
 	acceptRevision = 112,
 	postAcceptRevision,
 	standardTemplateRegistry = false,
+	logStorage = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -415,6 +416,8 @@ fi
 			}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
 		),
 	};
+	const logCalls = join(root, "log-calls");
+	writeFileSync(logCalls, "");
 	const stub = (name, body) => {
 		writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`);
 		chmodSync(join(bin, name), 0o755);
@@ -423,7 +426,13 @@ fi
 		"kubectl",
 		`case "$*" in
   *"get secret production-deployer"*) printf '%s' '${JSON.stringify(secret)}' ;;
-  *"get secrets -l"*) printf '{"items":[]}' ;;
+  *"get namespace agent-infra-deploy-logs"*) ${logStorage ? "echo deploy-executor-logs" : "true"} ;;
+  *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
+    case "$*" in
+    *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
+    *"-n agent-infra-deployer "*) printf '%s\n' '2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77' '2026-11-01T00:00:00Z unrelated test-uid-x 88' ;;
+    esac ;;
+  *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)} ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
   *apply*) cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
 esac`,
@@ -528,6 +537,7 @@ esac`,
 				? readFileSync(join(root, "output"), "utf8")
 				: "",
 		summary: () => readFileSync(join(root, "summary"), "utf8"),
+		logCalls: () => readFileSync(logCalls, "utf8"),
 		logSecret: () =>
 			JSON.parse(readFileSync(join(root, "log-secret.json"), "utf8")),
 		cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -547,6 +557,44 @@ test("status reads the cluster and keeps command output out of the public receip
 	for (const text of [JSON.stringify(receipt), h.summary()])
 		assert.doesNotMatch(text, /10\.0\.1|deploy\.invalid|KEY/u);
 	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deployer");
+});
+
+test("separate log storage retains 30 across locations during the transition", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+	assert.match(
+		h.summary(),
+		/Secret agent-infra-deploy-logs\/deploy-log-42-1-plan/u,
+	);
+	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deploy-logs");
+	const deletes = h
+		.logCalls()
+		.split("\n")
+		.filter((line) => line.includes("delete --raw"));
+	assert.match(
+		h.logCalls(),
+		/"preconditions":\{"uid":"test-uid-42","resourceVersion":"77"\}/u,
+	);
+	assert.deepEqual(deletes, [
+		"--request-timeout=30s delete --raw /api/v1/namespaces/agent-infra-deployer/secrets/deploy-log-42-2-plan -f -",
+	]);
+});
+
+test("dedicated identity enumerates log Secrets only in its log namespace", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "status",
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+		}),
+		0,
+	);
+	assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+	assert.match(h.logCalls(), /-n agent-infra-deploy-logs get secrets/u);
+	assert.doesNotMatch(h.logCalls(), /-n agent-infra-deployer |delete --raw/u);
 });
 
 test("a helm_commit that is not the current main is refused before deploy.sh runs", (t) => {

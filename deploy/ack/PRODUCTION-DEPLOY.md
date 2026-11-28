@@ -41,11 +41,12 @@ ImageCache 按状态的计数；部署不等待缓存 Ready。
 部署入口的原始输出保存在集群内，用运维 kubeconfig 读取：
 
 ```bash
-kubectl -n agent-infra-deployer get secret deploy-log-<run id>-<attempt>-<plan|apply> \
+kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<plan|apply> \
   -o jsonpath='{.data.output\.log\.gz}' | base64 -d | gunzip
 ```
 
-执行器保留最近 30 份输出。
+执行器保留最近 30 份输出。部署日志专用命名空间为 `agent-infra-deploy-logs`；旧回执使用
+`agent-infra-deployer`。过渡期两个位置共用保留数量。
 
 ## 一次性配置
 
