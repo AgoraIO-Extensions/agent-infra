@@ -51,7 +51,7 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 					return;
 				}
 				calls++;
-				const tool = pendingTools.shift();
+				const tool = value.tools?.length ? pendingTools.shift() : undefined;
 				selections.push({
 					schemaVersion: 1,
 					modelOptionId:

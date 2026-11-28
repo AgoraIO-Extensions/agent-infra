@@ -110,7 +110,10 @@ it.each(["threshold", "length"] as const)(
 				"Original answer.",
 				reason === "length" ? "max_tokens" : "end_turn",
 			);
-			if (reason === "length") await fixture.finishNextText(" Continued.");
+			if (reason === "length") {
+				fixture.nextTool("read", { path: "section-1.txt" });
+				await fixture.finishNextText(" Continued.");
+			}
 			await vi.waitFor(
 				async () =>
 					expect(await fixture.driver.getStatus(ref, "execution-a")).toBe(
@@ -144,7 +147,7 @@ it.each(["threshold", "length"] as const)(
 				);
 			expect(summaries.length).toBeGreaterThan(0);
 			expect(grants).toHaveLength(
-				(reason === "length" ? 5 : 4) + summaries.length,
+				(reason === "length" ? 6 : 4) + summaries.length,
 			);
 			expect(new Set(grants.map((g) => g.operationRef)).size).toBe(
 				grants.length,
