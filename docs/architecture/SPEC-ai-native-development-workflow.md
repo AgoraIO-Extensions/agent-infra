@@ -267,7 +267,8 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 的公开镜像制品，再通过槽位自己的两个验收主体执行与生产相同的四模板业务验收。槽位首次登录回执
 须匹配实际 OIDC origin 和已部署的身份。用于验收的输入投递到该槽位的
 `.secrets/p1/material/task-acceptance.json`，保留原 Task 的定位信息只存入本次安装的具名 Secret。
-复核运行可通过受保护输入的 `recheck.run` 与 `recheck.attempt` 读取原样本；同一运行重试也沿用原样本。
+每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
+`recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
 公开回执记录源码、revision 和四模板结论。
 
 维护者选择 `destroy` 并输入 `p1` 确认后，执行器按现场 namespace UID 销毁该槽位。

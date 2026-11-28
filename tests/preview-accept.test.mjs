@@ -175,3 +175,59 @@ test("a retried run keeps its first selection across private configuration chang
 		);
 	}
 });
+
+test("p1 accept preserves the admitted Tasks when final sealing is interrupted", (t) => {
+	const first = fixture(t);
+	const name = "preview-accept-91-1";
+	const submit = first.ctx.command;
+	const readOrWrite = first.ctx.kube;
+	const checkpoint = Buffer.from("opaque partial sample").toString("base64");
+	first.ctx.command = (...args) => {
+		const pending = first.store.get(name);
+		assert.equal(
+			first.ctx.env.AGENT_INFRA_PREVIEW_ADMISSION_CHECKPOINT,
+			"true",
+		);
+		assert.equal(
+			first.ctx.env.AGENT_INFRA_PREVIEW_ADMISSION_SECRET_UID,
+			pending.metadata.uid,
+		);
+		pending.metadata.resourceVersion = "18";
+		pending.data = { "checkpoint.json": checkpoint };
+		submit(...args);
+	};
+	first.ctx.kube = (args, body) => {
+		if (args[0] === "replace") {
+			const sealed = JSON.parse(body);
+			assert.equal(sealed.metadata.resourceVersion, "18");
+			assert.equal(sealed.data["checkpoint.json"], checkpoint);
+			throw Error("write interrupted");
+		}
+		return readOrWrite(args, body);
+	};
+	assert.throws(() => acceptPreview(first.ctx, first.io), /write interrupted/);
+	const retry = fixture(t, first.store);
+	retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+	acceptPreview(retry.ctx, retry.io);
+	assert.deepEqual(retry.calls[0].recheck, { run: "91", attempt: "1" });
+	assert.equal(
+		retry.ctx.env.AGENT_INFRA_PREVIEW_ADMISSION_CHECKPOINT,
+		undefined,
+	);
+	assert.equal(first.store.get(name).data["checkpoint.json"], checkpoint);
+});
+
+test("p1 accept cannot seal a replacement for the original receipt Secret", (t) => {
+	const first = fixture(t);
+	const name = "preview-accept-91-1";
+	const submit = first.ctx.command;
+	first.ctx.command = (...args) => {
+		submit(...args);
+		first.store.get(name).metadata.uid = "new-object";
+	};
+	assert.throws(
+		() => acceptPreview(first.ctx, first.io),
+		/INSTALLATION_CHANGED/,
+	);
+	assert.equal(first.store.get(name).immutable, undefined);
+});

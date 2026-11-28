@@ -23,7 +23,8 @@ export type PreviewAcceptance = ReturnType<typeof acceptOutcome>;
 function deployed(context: Context) {
 	const state = previewStatus("status", context.env);
 	assert(
-		state.state === "deployed" &&
+		"state" in state &&
+			state.state === "deployed" &&
 			state.revision &&
 			state.sourceSha &&
 			state.branchSha256 &&
@@ -162,6 +163,28 @@ export function acceptPreview(context: Context, io = services) {
 		state,
 		"PREVIEW_ACCEPT_REVISION_CHANGED",
 	);
+	const name = "preview-accept-" + run + "-" + attempt;
+	let evidenceUid: string | undefined;
+	if (!inputs.recheck) {
+		const pending = JSON.stringify({
+			apiVersion: "v1",
+			kind: "Secret",
+			type: "Opaque",
+			metadata: { name, namespace, ownerReferences },
+		});
+		const object = JSON.parse(
+			kube(["create", "-n", namespace, "-f", "-", "-o", "json"], pending),
+		);
+		assert(
+			typeof object.metadata?.uid === "string" &&
+				object.metadata.uid &&
+				kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === installed.uid,
+			"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
+		);
+		evidenceUid = object.metadata.uid;
+		env.AGENT_INFRA_PREVIEW_ADMISSION_CHECKPOINT = "true";
+		env.AGENT_INFRA_PREVIEW_ADMISSION_SECRET_UID = evidenceUid;
+	}
 	let succeeded = false;
 	try {
 		command("accept", "--task-api");
@@ -195,27 +218,15 @@ export function acceptPreview(context: Context, io = services) {
 			existsSync(env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE),
 			"PREVIEW_ACCEPT_ADMISSIONS_UNAVAILABLE",
 		);
-		// Bind the empty receipt object to this installation before filling it with private Task handles.
-		const name = "preview-accept-" + run + "-" + attempt;
-		const pending = JSON.stringify({
-			apiVersion: "v1",
-			kind: "Secret",
-			type: "Opaque",
-			metadata: { name, namespace, ownerReferences },
-		});
+		// The harness updates this object after each admission. Seal the same UID at its latest version.
 		const object = JSON.parse(
-			kube(["create", "-n", namespace, "-f", "-", "-o", "json"], pending),
+			kube(["get", "secret", name, "-n", namespace, "-o", "json"]),
 		);
 		assert(
-			object.metadata?.uid &&
+			evidenceUid &&
+				object.metadata?.uid === evidenceUid &&
 				object.metadata.resourceVersion &&
-				kube([
-					"get",
-					"namespace",
-					namespace,
-					"-o",
-					"jsonpath={.metadata.uid}",
-				]) === installed.uid,
+				!object.metadata.deletionTimestamp,
 			"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
 		);
 		const sealed = {
@@ -231,6 +242,9 @@ export function acceptPreview(context: Context, io = services) {
 				resourceVersion: object.metadata.resourceVersion,
 			},
 			data: {
+				...(object.data?.["checkpoint.json"] && {
+					"checkpoint.json": object.data["checkpoint.json"],
+				}),
 				"receipt.json": Buffer.from(raw).toString("base64"),
 				"tasks.json": readFileSync(
 					env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE,

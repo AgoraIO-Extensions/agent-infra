@@ -120,7 +120,7 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 		} else {
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha);
 			const before = previewStatus("status", original);
-			assert(before.state !== "terminating" && (!before.branchSha256 || before.branchSha256 === branchHash(inputs.branch)), "PREVIEW_SLOT_OCCUPIED");
+			assert("state" in before && before.state !== "terminating" && (!before.branchSha256 || before.branchSha256 === branchHash(inputs.branch)), "PREVIEW_SLOT_OCCUPIED");
 			assertPreviewBranch(slot, inputs.branch);
 			const prepared = restorePreviewMaterial(slot);
 			command("bootstrap");
@@ -130,7 +130,7 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			command("deploy");
 			command("verify");
 			const after = previewStatus("status", original);
-			assert(after.state === "deployed" && after.sourceSha === inputs.sourceSha &&
+			assert("state" in after && after.state === "deployed" && after.sourceSha === inputs.sourceSha &&
 				after.branchSha256 === branchHash(inputs.branch) && after.revision && after.sourceRun ===
 				"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
 				"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
