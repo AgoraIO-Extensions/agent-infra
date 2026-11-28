@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { adoptionKeys, exportSnapshot, pack, parseStatus, profileKey, readMountedInputs, restore, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
@@ -305,6 +305,7 @@ type Context = {
 	source: string;
 	selectedRevision?: number;
 	liveCapacityHash?: string;
+	legacyCapacityHash?: string;
 	liveSource?: string;
 	livePreflightArchive?: string;
 	livePreflight?: Record<string, string>;
@@ -498,7 +499,14 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.namespace, "--revision", String(active.revision), "-o", "json"])) : {};
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
-	if (typeof capacity === "string") context.liveCapacityHash = createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
+	if (typeof capacity === "string") {
+		const selected = (setting?: {enabled?: boolean; compute?: string}) => setting?.enabled === true && setting.compute === "acs" ? "acs" : "eci";
+		const agent = selected(live.agentWorkloadScheduling);
+		const session = selected(live.sessionRuntimeScheduling);
+		const bytes = Buffer.from(capacity, "base64");
+		context.legacyCapacityHash = preflightCapacityInputSha256(bytes);
+		context.liveCapacityHash = preflightCapacityInputSha256(bytes, {agent, session});
+	}
 	context.liveSource = live.deploymentRelease?.source?.sha;
 	context.livePreflightArchive = live.deploymentPreflightResults;
 	context.livePreflight = {};
@@ -698,15 +706,26 @@ function preparation(context: Context) {
 	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
 	const encoded = secret.data?.["results.gz"];
 	const stored = unpack(encoded);
+	// Use the selected release's actual Worker manifest for both cache selection and measurement.
+	const manifest = join(context.work, "preflight-worker.yaml");
+	if (context.inputs.command === "verify") {
+		const lane = context.lane!;
+		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
+		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.namespace, "--revision", String(context.selectedRevision)], { privateError: true });
+		writeFileSync(manifest, deployed, { mode: 0o600 });
+	} else {
+		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { privateError: true });
+	}
 	const status = () => parseStatus(capture(context, process.execPath, [
-		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status",
+		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
 	]));
 	let checked = status();
 	const live = context.livePreflight ?? {};
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
 		keys.every(key => typeof live[key] === "string" && files[key] === live[key]);
 	const matchesActive = (snapshot: ResultSnapshot) => snapshot.source === context.liveSource &&
-		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]);
+		(snapshot.capacity === context.liveCapacityHash || (!snapshot.codexOnly && snapshot.capacity === context.legacyCapacityHash)) &&
+		matchesLive(snapshot.files, [profileKey, ...snapshotAdoptionKeys(snapshot)]);
 	const archived = unpack(context.livePreflightArchive);
 	if (context.livePreflightArchive && (archived.length !== 1 || !matchesActive(archived[0]!)))
 		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "current Helm revision does not match its archived results");
@@ -721,7 +740,7 @@ function preparation(context: Context) {
 	for (const candidate of candidates) {
 		// Try all exact historical results before using an older snapshot to seed remeasurement.
 		if (selected && !isSelected(candidate)) break;
-		restore(root, source, checked.releaseScoped, candidate);
+		restore(root, source, checked.releaseScoped, candidate, checked.codexOnly);
 		checked = status();
 		selected = candidate;
 		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
@@ -733,7 +752,7 @@ function preparation(context: Context) {
 		// The one-time legacy import requires a byte match to this revision for each reusable part.
 		const mounted = readMountedInputs(root, source, checked);
 		profilesMatch = matchingCapacity && checked.sameInstallation && matchesLive(mounted, [profileKey]);
-		adoptionsMatch = matchingCapacity && matchesLive(mounted, adoptionKeys);
+		adoptionsMatch = matchingCapacity && matchesLive(mounted, snapshotAdoptionKeys(checked));
 	}
 	const current = profilesMatch && adoptionsMatch && checked.current;
 	const retained = profilesMatch && checked.retained;

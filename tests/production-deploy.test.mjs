@@ -18,6 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
+import { preflightCapacityInputSha256 } from "../deploy/ack/preflight-results.ts";
 import {
 	acceptOutcome,
 	admissionError,
@@ -332,6 +333,7 @@ function harness({
 	networkEvidence,
 	rollbackEvidence,
 	capacity = "{}",
+	acsSession = false,
 	preflightReady = true,
 	retainedReady = true,
 	measurementFails = false,
@@ -417,7 +419,7 @@ const current = (${preflightReady} || existsSync(new URL("../.current", import.m
   Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
   readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
 console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
-  capacityInputSha256: "${createHash("sha256").update(capacity).digest("hex")}", releaseScoped: false, files }));
+  capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files }));
 `,
 	);
 	const liveConfiguration = {
@@ -461,6 +463,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		join(fixture, "agent-infra", "deploy.sh"),
 		`#!/usr/bin/env bash
 set -e
+if [[ "$2" == preflight-manifest ]]; then echo 'fixture worker manifest' > "$3"; exit 0; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
   node -e 'const fs=require("node:fs"),e=process.env;
@@ -563,6 +566,9 @@ esac`,
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: current }),
 			configuration: liveConfiguration,
+			...(acsSession && {
+				sessionRuntimeScheduling: { enabled: true, compute: "acs" },
+			}),
 			images: {
 				web: ref(manifests["platform-amd64"].images.web),
 				api: staleApi
@@ -811,6 +817,19 @@ test("partial import compares deployed template bytes before reusing current mea
 		h.calls().map((call) => call.split(" ")[2]),
 		["gate", "preflight"],
 	);
+});
+
+test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
+	const h = harness({ acceptance: true, acsSession: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "import");
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "reuse");
 });
 
 test("a concurrent Helm change during measurement stops before storing results or deploying", (t) => {
