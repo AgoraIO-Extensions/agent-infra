@@ -1,18 +1,70 @@
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { previewArtifactReader } from "../release/preview-artifact.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha40 = /^[a-f0-9]{40}$/u;
+const parentPath = ".github/workflows/deploy-preview.yml";
+const parentWorkflow = `${repository}/${parentPath}@refs/heads/main`;
+const childWorkflow = `${repository}/.github/workflows/prepare-preview-images.yml@refs/heads/main`;
+type Wait = () => Promise<void>;
 
-export function main(phase: string, env: NodeJS.ProcessEnv) {
+function runNumber(input: unknown) {
+	assert(typeof input === "string" && /^[1-9]\d*$/u.test(input) && Number.isSafeInteger(Number(input)), "PREVIEW_PARENT_INPUT_INVALID");
+	return Number(input);
+}
+
+async function parentMainSha(env: NodeJS.ProcessEnv, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait): Promise<string> {
+	assert(env.GITHUB_WORKFLOW_REF === childWorkflow && env.GH_TOKEN, "PREVIEW_EXECUTOR_UNTRUSTED");
+	const childId = runNumber(env.GITHUB_RUN_ID);
+	const { json, read } = previewArtifactReader(env, env.GH_TOKEN);
+	const workflow = json("actions/workflows/deploy-preview.yml");
+	const runPath = `actions/runs/${parentRunId}`;
+	const parent = json(`${runPath}/attempts/${parentAttempt}`);
+	assert(workflow.path === parentPath && workflow.name === "Deploy preview" && Number.isSafeInteger(workflow.id) && workflow.id > 0 &&
+		parent.workflow_id === workflow.id && [parentPath, parentPath + "@main", parentPath + "@refs/heads/main"].includes(parent.path) &&
+		parent.id === parentRunId && parent.run_attempt === parentAttempt && parent.head_branch === "main" &&
+		parent.repository?.full_name === repository && parent.head_repository?.full_name === repository &&
+		parent.event === "workflow_dispatch" && parent.display_title === "deploy-preview | p1 | deploy" &&
+		typeof parent.head_sha === "string" && sha40.test(parent.head_sha), "PREVIEW_PARENT_UNTRUSTED");
+	const requireAncestor = (base: string, head: string) => {
+		if (base !== head) assert(json(`compare/${base}...${head}?per_page=1`).status === "ahead", "PREVIEW_PARENT_ANCESTRY_INVALID");
+	};
+	requireAncestor(parent.head_sha, env.GITHUB_SHA!);
+	const branchHash = createHash("sha256").update(branch, "utf8").digest("hex");
+	const maxPolls = 24;
+	for (let poll = 1; poll <= maxPolls; poll++) {
+		const receipt = read(parentRunId, `preview-parent-source-${parentAttempt}`, "preview-parent-source.json");
+		// Run artifacts span all attempts. Reject a superseded attempt even if its ZIP is still present.
+		const current = json(runPath);
+		assert(current.id === parentRunId && current.run_attempt === parentAttempt && current.head_sha === parent.head_sha, "PREVIEW_PARENT_ATTEMPT_STALE");
+		if (receipt !== undefined) {
+			const claim = JSON.parse(receipt);
+			assert(claim?.slot === "p1" && claim.parentRunId === parentRunId && claim.parentAttempt === parentAttempt &&
+				claim.prepareRunId === childId && claim.mainSha === parent.head_sha && claim.sourceSha === sourceSha &&
+				claim.branchSha256 === branchHash && typeof claim.branchTipSha === "string" && sha40.test(claim.branchTipSha), "PREVIEW_PARENT_SOURCE_MISMATCH");
+			requireAncestor(sourceSha, claim.branchTipSha);
+			return parent.head_sha;
+		}
+		if (current.status === "completed" || poll === maxPolls) break;
+		await wait();
+	}
+	throw new Error("PREVIEW_PARENT_SOURCE_MISSING");
+}
+
+export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = () => delay(5_000)) {
 	if (phase !== "plan") throw new Error("PREVIEW_PHASE_INVALID");
 	if (env.GITHUB_EVENT_NAME !== "workflow_dispatch" || env.GITHUB_REPOSITORY !== repository ||
 		env.GITHUB_REF !== "refs/heads/main" || env.GITHUB_REF_PROTECTED !== "true" ||
+		(env.GITHUB_WORKFLOW_REF !== parentWorkflow && env.GITHUB_WORKFLOW_REF !== childWorkflow) ||
 		!sha40.test(env.GITHUB_SHA ?? "") || !env.GITHUB_WORKSPACE) throw new Error("PREVIEW_EXECUTOR_UNTRUSTED");
 	const git = (...args: string[]) => spawnSync("git", args, {
-		cwd: env.GITHUB_WORKSPACE, env, encoding: "utf8", timeout: 120_000,
+		cwd: env.GITHUB_WORKSPACE, env: { ...env, GH_TOKEN: undefined }, encoding: "utf8", timeout: 120_000,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	const mainSha = env.GITHUB_SHA!;
@@ -25,11 +77,18 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 	if (typeof sourceSha !== "string" || !sha40.test(sourceSha)) throw new Error("PREVIEW_SOURCE_INVALID");
 	if (typeof branch !== "string" || !branch || git("check-ref-format", `refs/heads/${branch}`).status !== 0)
 		throw new Error("PREVIEW_BRANCH_INVALID");
+	const { parent_run_id: parentId = "", parent_attempt: parentAttempt = "" } = inputs;
+	const delegated = parentId !== "" || parentAttempt !== "";
+	const admissionSha = delegated
+		? await parentMainSha(env, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, wait)
+		: mainSha;
 
 	// A commit can be visible through the shared fork network. Require reachability
 	// from the explicit heads ref fetched from the canonical public repository.
+	// A shallow child checkout can cut off an admitted source behind its own HEAD.
+	const deepen = delegated && git("rev-parse", "--is-shallow-repository").stdout.trim() === "true" ? ["--unshallow"] : [];
 	const fetched = git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--filter=tree:0",
-		`https://github.com/${repository}.git`, `refs/heads/${branch}`);
+		...deepen, `https://github.com/${repository}.git`, `refs/heads/${branch}`);
 	if (fetched.status !== 0) throw new Error("PREVIEW_BRANCH_UNAVAILABLE");
 	const tip = git("rev-parse", "--verify", "FETCH_HEAD^{commit}");
 	const branchTipSha = tip.stdout.trim();
@@ -37,7 +96,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 	if (git("cat-file", "-t", sourceSha).stdout.trim() !== "commit" ||
 		git("merge-base", "--is-ancestor", sourceSha, branchTipSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_OUTSIDE_BRANCH");
-	if (git("merge-base", "--is-ancestor", mainSha, sourceSha).status !== 0)
+	if (git("merge-base", "--is-ancestor", admissionSha, sourceSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_REBASE_REQUIRED");
 
 	const plan = { slot: "p1", mainSha, sourceSha, branchTipSha };
@@ -47,7 +106,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		main(process.argv[2], process.env);
+		await main(process.argv[2], process.env);
 	} catch (error) {
 		console.error(error instanceof Error && /^PREVIEW_[A-Z_]+$/u.test(error.message) ? error.message : "PREVIEW_PLAN_FAILED");
 		process.exitCode = 1;
