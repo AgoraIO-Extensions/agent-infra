@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import {
 	piPublishedSkillsPrefix,
@@ -9,10 +9,11 @@ import {
 } from "./pi-tools.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 
-type Tool = Extract<
-	Extract<PaseoAgentTimelineEvent["event"], { type: "timeline" }>["item"],
-	{ type: "tool_call" }
->;
+type TimelineItem = Extract<
+	PaseoAgentTimelineEvent["event"],
+	{ type: "timeline" }
+>["item"];
+type Tool = Extract<TimelineItem, { type: "tool_call" }>;
 type Phase = "started" | "completed" | "failed" | "unknown";
 type Observation = {
 	turnId: string;
@@ -21,6 +22,46 @@ type Observation = {
 	at?: string;
 	source?: "local" | "published";
 };
+
+/** Paseo 0.17.4 renders each tool image as an assistant paragraph pointing into
+ * the companion's private TMPDIR. Pages can merge it with the model's own text. */
+export function piPaseoTurnText(items: TimelineItem[], tempDirectory?: string) {
+	const prefix = tempDirectory && pathToFileURL(`${tempDirectory}/`).href;
+	const previews = new Map<string, number>();
+	let answer = "";
+	for (const item of items) {
+		if (
+			prefix &&
+			item.type === "tool_call" &&
+			item.name === "read" &&
+			item.status === "completed" &&
+			item.detail.type === "read" &&
+			item.detail.content?.endsWith("\n[image]")
+		) {
+			const mime = /^Read image file \[image\/(png|jpeg|gif|webp)\]/.exec(
+				item.detail.content,
+			)?.[1];
+			if (mime) {
+				const ext = mime === "jpeg" ? "jpg" : mime;
+				previews.set(ext, (previews.get(ext) ?? 0) + 1);
+			}
+		}
+		if (item.type !== "assistant_message") continue;
+		answer += previews.size
+			? item.text.replace(
+					/\n\n!\[Image\]\((file:\/\/\/[^()\r\n]*\/)paseo-attachments-[a-zA-Z0-9]{6}\/[a-f0-9]{64}\.(png|jpg|gif|webp)\)\n\n/g,
+					(paragraph: string, directory: string, ext: string) => {
+						const remaining = previews.get(ext);
+						if (directory !== prefix || !remaining) return paragraph;
+						if (remaining === 1) previews.delete(ext);
+						else previews.set(ext, remaining - 1);
+						return "";
+					},
+				)
+			: item.text;
+	}
+	return answer;
+}
 
 // The SDK reports the original argument. The Companion strips @, resolves file
 // URLs and routes the published prefix to the Host. Only it knows its home.

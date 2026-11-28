@@ -406,7 +406,14 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								exited: Promise.race([daemon.exited, modelUnknown.promise]),
 								hasConfirmedModelTurn: () => confirmed,
 								piWorkspaceRead: workspaceRead
-									? { observedSkillReads }
+									? {
+											observedSkillReads,
+											tempDirectory: join(
+												piPodPaths.state,
+												session.runtimeSessionRef,
+												"tmp",
+											),
+										}
 									: undefined,
 							});
 							return {
