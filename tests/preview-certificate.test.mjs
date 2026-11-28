@@ -123,7 +123,12 @@ if (args.includes("get")) {
 `,
 	);
 	chmodSync(join(dir, "kubectl"), 0o700);
-	function run(action, uid = "original-namespace-uid", daysLater = 0) {
+	function run(
+		action,
+		uid = "original-namespace-uid",
+		daysLater = 0,
+		expectedError,
+	) {
 		const preload = join(dir, "clock.cjs");
 		writeFileSync(
 			preload,
@@ -152,6 +157,7 @@ if (args.includes("get")) {
 			},
 		);
 		const output = result.stdout + result.stderr;
+		if (expectedError) assert.equal(output.trim(), expectedError);
 		assert(
 			!output.includes(data["tls.key"]) &&
 				!output.includes("BEGIN PRIVATE KEY"),
@@ -235,7 +241,10 @@ test("first use requires the pre-provisioned backup, and recovery rejects damage
 	assert.notEqual(f.run("restore"), 0);
 	assert.equal(f.read()[namespace], undefined);
 	f.save({});
-	assert.notEqual(f.run("restore"), 0);
+	assert.notEqual(
+		f.run("restore", undefined, 0, "PREVIEW_CERTIFICATE_MISSING_BACKUP_SLOT"),
+		0,
+	);
 });
 
 test("interrupted teardown can resume only with a verified backup from the confirmed namespace UID", (t) => {

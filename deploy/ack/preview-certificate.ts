@@ -94,7 +94,7 @@ function main() {
 	const { name: backupName, namespace: controlNamespace } = values.previewCertificateBackup;
 	if (![backupName, controlNamespace].every(v => typeof v === "string" && dnsName.test(v)) || controlNamespace === namespace)
 		throw new CertificateError("INVALID_BACKUP_SLOT");
-	const backup = getSecret(controlNamespace, backupName);
+	const backup = getSecret(controlNamespace, backupName, true);
 	if (!backup || backup.type !== "Opaque" || backup.metadata.annotations?.[marker] !== slot)
 		throw new CertificateError("MISSING_BACKUP_SLOT");
 	const secret = getSecret(namespace, target.name, true);
