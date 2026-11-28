@@ -262,14 +262,14 @@ it.each([
 ] as const)(
 	"rejects new and queued Session installations after %s",
 	async (command, actor, status) => {
-		const agentId = `agent-${command}`;
-		const user = `employee-${command}`;
-		const executionId = `execution-${command}`;
+		const agentId = `agent-${status}`;
+		const user = `employee-${status}`;
+		const executionId = `execution-${status}`;
 		await seedAgent(agentId);
 		await associate(agentId, `connection-${agentId}`, 1);
-		await seedExecution({ agentId, user, suffix: command, worker: "worker-a" });
-		await completeOriginalTurn(command);
-		const original = await begin(user, command);
+		await seedExecution({ agentId, user, suffix: status, worker: "worker-a" });
+		await completeOriginalTurn(status);
+		const original = await begin(user, status);
 		const [prepare] = await manual.listPending(1, [executionId]);
 		if (prepare?.command !== "prepare")
 			throw new Error("missing queued prepare");
@@ -302,7 +302,7 @@ it.each([
 			await management.close();
 		}
 
-		await expect(begin(user, command)).rejects.toMatchObject({
+		await expect(begin(user, status)).rejects.toMatchObject({
 			code: "denied",
 		});
 		expect(
