@@ -53,6 +53,38 @@ const invocation: BrowserHandoffCommandInvocationV1 = {
 };
 
 describe("Browser handoff command executor", () => {
+	it("passes the original handoff ID to Runtime and refuses a substituted revoke", async () => {
+		const command = {
+			schemaVersion: 1,
+			command: "revoke",
+			handoffId: "handoff-1",
+		} as const;
+		const runtime = request.handoff.runtime;
+		expect(
+			browserHandoffFromRuntimeSnapshotV1({
+				command,
+				operatorId: "user-1",
+				snapshot: runtime,
+			}),
+		).toEqual({ kind: "revoke", handoffId: command.handoffId, runtime });
+		const worker = { browserHandoff: vi.fn() };
+		for (const handoffId of [undefined, "another-handoff"]) {
+			const executor = createBrowserHandoffCommandExecutorV1({
+				resolver: {
+					resolve: vi.fn().mockResolvedValue({
+						...request,
+						handoff: { kind: "revoke", runtime, handoffId },
+					}),
+				},
+				worker,
+			});
+			await expect(
+				executor.invoke({ ...invocation, command }),
+			).resolves.toMatchObject({ outcome: "unavailable" });
+		}
+		expect(worker.browserHandoff).not.toHaveBeenCalled();
+	});
+
 	it("projects a persisted runtime snapshot into the request-local V3 handoff", () => {
 		expect(
 			browserHandoffFromRuntimeSnapshotV1({

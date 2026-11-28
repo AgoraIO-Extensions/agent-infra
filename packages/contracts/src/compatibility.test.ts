@@ -49,6 +49,53 @@ function comparePaths(current: string, previous: string) {
 	);
 }
 
+it("admits the reviewed browser page and scoped revoke while preserving prior operations", async () => {
+	const pilot = JSON.parse(await readFile(pilotBrowserArtifactPath, "utf8"));
+	const page =
+		"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page";
+	const pilotBefore = structuredClone(pilot);
+	delete pilotBefore.paths[page];
+	const runtime = JSON.parse(
+		await readFile(
+			new URL(
+				"../artifacts/openapi/runtime-host.v3.openapi.json",
+				import.meta.url,
+			),
+			"utf8",
+		),
+	);
+	const revoke = (document: typeof runtime) =>
+		document.components.schemas.RuntimeBrowserHandoffRequestV3.properties.handoff.oneOf.find(
+			(option: { properties: { kind: { const: string } } }) =>
+				option.properties.kind.const === "revoke",
+		);
+	const legacy = structuredClone(runtime);
+	delete revoke(legacy).properties.handoffId;
+	const directory = await mkdtemp(resolve(tmpdir(), "handoff-revoke-compat-"));
+	const previousPath = resolve(directory, "previous.json");
+	const currentPath = resolve(directory, "current.json");
+	const compare = async (previous: unknown, current: unknown) => {
+		await writeFile(previousPath, JSON.stringify(previous));
+		await writeFile(currentPath, JSON.stringify(current));
+		return comparePaths(currentPath, previousPath).status;
+	};
+	try {
+		expect(await compare(pilotBefore, pilot)).toBe(0);
+		expect(await compare(legacy, runtime)).toBe(0);
+		const weakened = structuredClone(pilot);
+		delete weakened.paths[page].post.responses["403"];
+		expect(await compare(pilotBefore, weakened)).toBe(1);
+		const requiredId = structuredClone(runtime);
+		revoke(requiredId).required.push("handoffId");
+		expect(await compare(legacy, requiredId)).toBe(1);
+		const removedRoute = structuredClone(runtime);
+		delete removedRoute.paths["/internal/runtime/v3/browser/side-effect"];
+		expect(await compare(legacy, removedRoute)).toBe(1);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 /** Build a baseline before Platform task facts were published to Web readers. */
 function removeConversationTaskStatus(document: {
 	components: { schemas: Record<string, unknown> };

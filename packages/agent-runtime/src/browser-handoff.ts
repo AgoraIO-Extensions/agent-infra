@@ -119,7 +119,7 @@ export function createBrowserHandoffControllerV1(input: {
 	)
 		throw new Error("BROWSER_HANDOFF_TIMEOUT_INVALID");
 	let record: BrowserHandoffRecordV1 | undefined;
-	let originalPageId: string | undefined;
+	let originalPage: { pageId: string; pageRevision: number } | undefined;
 	const changes = new EventTarget();
 
 	function readCapability(): Capability {
@@ -147,6 +147,7 @@ export function createBrowserHandoffControllerV1(input: {
 
 	function assertCurrentBinding(
 		snapshot: BrowserHandoffRuntimeSnapshotV1,
+		earliestRevision?: number,
 	): void {
 		if (
 			snapshot.subjectId !== input.binding.subjectId ||
@@ -166,11 +167,14 @@ export function createBrowserHandoffControllerV1(input: {
 		if (snapshot.capabilityVersion !== input.binding.capabilityVersion)
 			throw new Error("BROWSER_HANDOFF_CAPABILITY_STALE");
 		const page = input.currentPage?.();
+		const latestRevision = page?.pageRevision ?? input.binding.pageRevision;
 		if (
 			(input.currentPage &&
-				(!page || (originalPageId && originalPageId !== page.pageId))) ||
-			snapshot.pageRevision !==
-				(page?.pageRevision ?? input.binding.pageRevision)
+				(!page || (originalPage && originalPage.pageId !== page.pageId))) ||
+			!(
+				snapshot.pageRevision >= (earliestRevision ?? latestRevision) &&
+				snapshot.pageRevision <= latestRevision
+			)
 		)
 			throw new Error("BROWSER_HANDOFF_PAGE_REVISION_STALE");
 	}
@@ -202,7 +206,7 @@ export function createBrowserHandoffControllerV1(input: {
 		assertReason(reason);
 		expireIfNeeded();
 		if (!record || terminalStatuses.has(record.status))
-			originalPageId = undefined;
+			originalPage = undefined;
 		requireCapability();
 		requireCurrent(runtime);
 		expireIfNeeded();
@@ -210,7 +214,8 @@ export function createBrowserHandoffControllerV1(input: {
 			if (record.reason === reason) return cloneRecord(record);
 			throw new Error("BROWSER_HANDOFF_ALREADY_ACTIVE");
 		}
-		originalPageId = input.currentPage?.()?.pageId;
+		const page = input.currentPage?.();
+		originalPage = page && { ...page };
 		const requestedAt = now();
 		record = {
 			handoffId: `handoff-${randomUUID()}`,
@@ -374,6 +379,18 @@ export function createBrowserHandoffControllerV1(input: {
 		return cloneRecord(record);
 	}
 
+	function revokeRequest(
+		handoffId: string | undefined,
+		runtime: BrowserHandoffRuntimeSnapshotV1,
+		reason?: Parameters<typeof revoke>[0],
+	): BrowserHandoffRecordV1 | undefined {
+		if (!record || record.handoffId !== handoffId)
+			throw new Error("BROWSER_HANDOFF_NOT_FOUND");
+		// The persisted grant may still carry the revision at takeover after the owner navigates.
+		assertCurrentBinding(runtime, originalPage?.pageRevision);
+		return revoke(reason);
+	}
+
 	function isAgentPaused(): boolean {
 		expireIfNeeded();
 		return (
@@ -423,8 +440,10 @@ export function createBrowserHandoffControllerV1(input: {
 		takeOver,
 		returnToAgent,
 		revoke,
+		revokeRequest,
 		markBrowserCrashed,
-		assertBinding: assertCurrentBinding,
+		assertBinding: (runtime: BrowserHandoffRuntimeSnapshotV1) =>
+			assertCurrentBinding(runtime),
 		isAgentPaused,
 		assertAgentAccess,
 		agentObservation,

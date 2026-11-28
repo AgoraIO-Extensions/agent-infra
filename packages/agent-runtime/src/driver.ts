@@ -258,6 +258,7 @@ export type RuntimeBrowserHandoffRequestV1 =
 	  }
 	| {
 			readonly kind: "revoke";
+			readonly handoffId?: string;
 			readonly runtime: BrowserHandoffRuntimeSnapshotV1;
 			readonly reason?:
 				| "BROWSER_HANDOFF_REVOKED"

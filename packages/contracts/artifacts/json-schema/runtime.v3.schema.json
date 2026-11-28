@@ -554,6 +554,10 @@
             {
               "additionalProperties": false,
               "properties": {
+                "handoffId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
                 "kind": {
                   "const": "revoke",
                   "type": "string"

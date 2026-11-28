@@ -99,7 +99,7 @@ function unknownEventFromRequest(
 	const runtime = request.handoff.runtime;
 	const handoffId =
 		"handoffId" in request.handoff
-			? request.handoff.handoffId
+			? (request.handoff.handoffId ?? request.requestId)
 			: request.requestId;
 	const handoffReason =
 		request.handoff.kind === "request"
@@ -161,7 +161,7 @@ function eventFromResponse(
 	const handoffId =
 		response.record?.handoffId ??
 		("handoffId" in request.handoff
-			? request.handoff.handoffId
+			? (request.handoff.handoffId ?? request.requestId)
 			: request.requestId);
 	const reason =
 		response.record?.reason ??
@@ -186,6 +186,12 @@ function eventFromResponse(
 			? request.handoff
 			: undefined;
 	if (
+		(request.handoff.kind === "revoke" &&
+			(!request.handoff.handoffId ||
+				request.handoff.handoffId !== handoffId ||
+				status === "requested" ||
+				status === "active" ||
+				status === "returning")) ||
 		(addressedHandoff !== undefined &&
 			handoffId !== addressedHandoff.handoffId) ||
 		(operatorId !== undefined &&

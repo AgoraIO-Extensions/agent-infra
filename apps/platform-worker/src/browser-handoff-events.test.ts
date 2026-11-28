@@ -108,6 +108,31 @@ function setup(
 }
 
 describe("Browser handoff event adapter", () => {
+	it("only records a revoke against its original handoff, including for a legacy unscoped request", async () => {
+		for (const handoffId of ["handoff-1", "other-handoff", undefined]) {
+			const state = setup(response("revoked"));
+			await state.adapter.persist({
+				...state.input,
+				request: {
+					...request,
+					handoff: {
+						kind: "revoke",
+						handoffId,
+						runtime: request.handoff.runtime,
+					},
+				},
+			});
+			expect(state.persist).toHaveBeenCalledWith(
+				expect.objectContaining({
+					event: expect.objectContaining({
+						handoffId: handoffId ?? request.requestId,
+						status: handoffId === "handoff-1" ? "revoked" : "unknown",
+					}),
+				}),
+			);
+		}
+	});
+
 	it.each([
 		"requested",
 		"active",

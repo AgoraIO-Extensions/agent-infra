@@ -2,7 +2,11 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { BrowserHandoffControllerV1 } from "./browser-handoff.js";
+import { browserConformanceCapability } from "./browser-conformance.test-support.js";
+import {
+	type BrowserHandoffControllerV1,
+	createBrowserHandoffControllerV1,
+} from "./browser-handoff.js";
 import { ClaudeRuntimeDriver } from "./claude-runtime-driver.js";
 import type {
 	RuntimeBrowserHandoffRequestV1,
@@ -58,7 +62,7 @@ const controller = {
 	request: () => ({ status: "requested" }),
 	takeOver: () => ({ status: "active" }),
 	returnToAgent: () => ({ status: "completed" }),
-	revoke: () => ({ status: "revoked" }),
+	revokeRequest: () => ({ status: "revoked" }),
 	markBrowserCrashed: () => ({ status: "crashed" }),
 } as unknown as BrowserHandoffControllerV1;
 
@@ -335,6 +339,72 @@ describe.each([
 });
 
 describe("Pi Browser control Driver", () => {
+	it("revokes the original handoff after navigation and refuses delayed or unscoped revocations of its successor", async () => {
+		const { driver, path, ref } = await piFixture();
+		let page = { pageId: "original-tab", pageRevision: runtime.pageRevision };
+		const handoff = createBrowserHandoffControllerV1({
+			binding: runtime,
+			capability: browserConformanceCapability,
+			currentPage: () => page,
+		});
+		const context = {
+			browser: {
+				binding,
+				capabilityVersion: 3,
+				handoff: { controller: handoff },
+			},
+		};
+		const revoke = (handoffId?: string, snapshot = runtime) =>
+			driver.executeBrowserHandoff(
+				ref,
+				runtime.executionId,
+				{
+					kind: "revoke",
+					handoffId,
+					runtime: snapshot,
+				},
+				context,
+			);
+		const take = () => {
+			const current = { ...runtime, pageRevision: page.pageRevision };
+			const request = handoff.request("login", current);
+			return handoff.takeOver({
+				handoffId: request.handoffId,
+				runtime: current,
+				operatorId: runtime.subjectId,
+				subjectId: runtime.subjectId,
+			});
+		};
+		try {
+			const first = take();
+			page.pageRevision++;
+			for (const snapshot of [
+				{ ...runtime, sessionGeneration: runtime.sessionGeneration + 1 },
+				{ ...runtime, resourceFence: runtime.resourceFence + 1 },
+				{ ...runtime, pageRevision: runtime.pageRevision - 1 },
+				{ ...runtime, pageRevision: page.pageRevision + 1 },
+			])
+				await expect(revoke(first.handoffId, snapshot)).rejects.toThrow();
+			page = { ...page, pageId: "another-tab" };
+			await expect(revoke(first.handoffId)).rejects.toThrow();
+			page = { ...page, pageId: "original-tab" };
+			await expect(revoke(first.handoffId)).resolves.toMatchObject({
+				handoffId: first.handoffId,
+				status: "revoked",
+			});
+			await expect(revoke(first.handoffId)).resolves.toMatchObject({
+				status: "revoked",
+			});
+			const next = take();
+			await expect(revoke(first.handoffId)).rejects.toThrow();
+			await expect(revoke(undefined)).rejects.toThrow();
+			expect(handoff.snapshot()).toEqual(next);
+		} finally {
+			await driver.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	});
+
 	it("uses the Session control seam for handoff and side-effect confirmation", async () => {
 		const { driver, path, ref } = await piFixture();
 		const executeSideEffect = async () => ({
@@ -393,6 +463,7 @@ describe("Pi Browser control Driver", () => {
 					"execution-1",
 					{
 						kind: "revoke",
+						handoffId: "handoff-1",
 						runtime,
 						reason: "BROWSER_HANDOFF_REVOKED",
 					},
