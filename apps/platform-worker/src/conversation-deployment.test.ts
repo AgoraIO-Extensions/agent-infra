@@ -1008,6 +1008,27 @@ async function prepareCoreSdkSession(trial: boolean) {
 	const livePod = f.resources.get(`Pod/${name}`) as V1Pod;
 	if (!livePod.metadata) throw new Error("Missing SDK Pod metadata");
 	livePod.metadata.uid = "sdk-rebuilt-pod";
+	const controllers = livePod.metadata.ownerReferences;
+	if (!controllers?.[0]) throw new Error("Missing SDK Pod controller");
+	livePod.metadata.ownerReferences = [
+		{ ...controllers[0], uid: "other-sandbox" },
+	];
+	await expect(
+		receive({ ...claim, previousObservation: ready }, signal),
+	).rejects.toMatchObject({ code: "conflict" });
+	livePod.metadata.ownerReferences = controllers;
+	await expect(
+		receive(
+			{
+				...claim,
+				previousObservation: {
+					...ready,
+					resources: ready.resources.filter((r) => r.kind !== "Sandbox"),
+				},
+			},
+			signal,
+		),
+	).rejects.toMatchObject({ code: "conflict" });
 	expect(
 		await receive({ ...claim, previousObservation: ready }, signal),
 	).toMatchObject({
