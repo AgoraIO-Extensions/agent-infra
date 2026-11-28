@@ -7,12 +7,13 @@ import type {
 const sample = "browser file probe";
 export const probeDownloadPath = "/.agent-infra-browser-probe-download";
 export const probeDownloadBytes = Buffer.from("browser probe download\n");
-export const probeFileControls = `<form method="post" action="/.agent-infra-browser-probe-upload" enctype="multipart/form-data"><input type="file" name="sample" aria-label="Select probe file" onchange="this.files[0].text().then(value => document.querySelector('output').textContent=value)"></form><output></output><a href="${probeDownloadPath}">Download probe file</a>`;
+export const probeFileControls = `<form method="post" action="/.agent-infra-browser-probe-upload" enctype="multipart/form-data"><input type="file" name="sample" aria-label="Select probe file"></form><a href="${probeDownloadPath}">Download probe file</a>`;
 
 export async function probeBrowserFiles(
 	session: BrowserSessionControllerV1,
 	observation: BrowserObservationV1,
 	signal: AbortSignal,
+	readSelectedFile: () => Promise<string | undefined>,
 ) {
 	const upload = observation.elements.find(
 		(element) => element.name === "Select probe file",
@@ -52,10 +53,7 @@ export async function probeBrowserFiles(
 			{ ...uploadAction, confirmation: selected.confirmation },
 			signal,
 		);
-	if (
-		selected.status !== "completed" ||
-		!(await session.observe(selected.page)).text.includes(sample)
-	)
+	if (selected.status !== "completed" || (await readSelectedFile()) !== sample)
 		return false;
 	const downloaded = await session.act(
 		{

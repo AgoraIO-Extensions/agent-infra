@@ -192,7 +192,15 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		}
 		if (
 			probeFiles &&
-			(await probeBrowserFiles(session, observation, input.signal))
+			(await probeBrowserFiles(session, observation, input.signal, () =>
+				probePage
+					.locator('input[type="file"]')
+					.evaluate((element) =>
+						(
+							element as { files?: { text(): Promise<string> }[] }
+						).files?.[0]?.text(),
+					),
+			))
 		)
 			verified.push("files");
 		input.signal.throwIfAborted();
