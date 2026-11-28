@@ -1,9 +1,13 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
-import type { RuntimeExternalActionAuthorization } from "./driver.js";
+import type {
+	RuntimeDriverCommand,
+	RuntimeExternalActionAuthorization,
+} from "./driver.js";
 import { openMessagesRuntimeDriverConformanceFixture } from "./messages-runtime-driver.test-support.js";
 
 it.each(["threshold", "length"] as const)(
@@ -37,10 +41,7 @@ it.each(["threshold", "length"] as const)(
 			"claude-opus-4-6",
 		);
 		try {
-			for (let i = 1; i <= 3; i++)
-				fixture.nextTool("read", { path: `section-${i}.txt` });
-			fixture.reportTextInputTokens(reason === "threshold" ? 190_000 : 800);
-			const { nativeSessionRef: ref } = await fixture.driver.execute({
+			const command = {
 				schemaVersion: 2,
 				kind: "submit-turn",
 				agentId: "agent-a",
@@ -58,13 +59,57 @@ it.each(["threshold", "length"] as const)(
 					modelOptionId: "model-option-primary",
 					reasoningLevel: "high",
 				},
+			} satisfies RuntimeDriverCommand;
+			let previousRef: string | undefined;
+			if (reason === "threshold") {
+				const seed = await fixture.driver.execute({
+					...command,
+					executionId: "seed",
+					turnId: "seed",
+					operationId: "seed",
+				});
+				await fixture.completeStopAsCompleted();
+				await fixture.driver.close();
+				previousRef = seed.nativeSessionRef;
+				const directory = join(path, previousRef);
+				const lines = (
+					await readFile(join(directory, "native/session.jsonl"), "utf8")
+				)
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+				const { buildSessionContext } = await import(
+					"@earendil-works/pi-coding-agent"
+				);
+				const { messages } = buildSessionContext(lines.slice(1));
+				const file = join(directory, "state.json");
+				const state = JSON.parse(await readFile(file, "utf8"));
+				state.turns[0].nativeTerminalCheckpoint = JSON.stringify({
+					count: messages.length,
+					digest: createHash("sha256")
+						.update(JSON.stringify(messages))
+						.digest("hex"),
+				});
+				await writeFile(file, JSON.stringify(state));
+				await fixture.restart();
+				expect(await fixture.driver.getStatus(previousRef, "seed")).toBe(
+					"completed",
+				);
+			}
+			for (let i = 1; i <= 3; i++)
+				fixture.nextTool("read", { path: `section-${i}.txt` });
+			fixture.enablePiSummary(
+				"Bound native summary.",
+				reason === "threshold" ? 190_000 : 800,
+			);
+			const { nativeSessionRef: ref } = await fixture.driver.execute({
+				...command,
+				nativeSessionRef: previousRef,
 			});
 			await fixture.finishNextText(
 				"Original answer.",
 				reason === "length" ? "max_tokens" : "end_turn",
 			);
-			fixture.reportTextInputTokens(800);
-			await fixture.finishNextText("Bound native summary.");
 			if (reason === "length") await fixture.finishNextText(" Continued.");
 			await vi.waitFor(
 				async () =>
@@ -89,8 +134,18 @@ it.each(["threshold", "length"] as const)(
 					? [event.payload]
 					: [],
 			);
-			const grants = authorize.mock.calls.map(([action]) => action);
-			expect(grants).toHaveLength(reason === "length" ? 6 : 5);
+			const grants = authorize.mock.calls
+				.map(([action]) => action)
+				.filter((action) => action.executionId === "execution-a");
+			const summaries = fixture
+				.modelRequests()
+				.filter(
+					(request) => !Array.isArray(request.tools) || !request.tools.length,
+				);
+			expect(summaries.length).toBeGreaterThan(0);
+			expect(grants).toHaveLength(
+				(reason === "length" ? 5 : 4) + summaries.length,
+			);
 			expect(new Set(grants.map((g) => g.operationRef)).size).toBe(
 				grants.length,
 			);
@@ -114,7 +169,9 @@ it.each(["threshold", "length"] as const)(
 			expect(await fixture.driver.getStatus(ref, "execution-a")).toBe(
 				"completed",
 			);
-			expect(authorize).toHaveBeenCalledTimes(grants.length);
+			expect(authorize).toHaveBeenCalledTimes(
+				grants.length + (previousRef ? 1 : 0),
+			);
 		} finally {
 			await fixture.close();
 			await rm(path, { recursive: true, force: true });

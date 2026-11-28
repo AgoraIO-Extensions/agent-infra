@@ -124,7 +124,13 @@ async function knownPiContextOverflow(response: Response) {
 	try {
 		const chunks: Uint8Array[] = [];
 		let bytes = 0;
-		for await (const chunk of response.body) {
+		// A short error body can still stall. Preserve the known HTTP failure
+		// when its optional classification cannot finish promptly.
+		const errorBody = response.body.pipeThrough(
+			new TransformStream<Uint8Array, Uint8Array>(),
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		for await (const chunk of errorBody) {
 			bytes += chunk.length;
 			if (bytes > 16_384) return false;
 			chunks.push(chunk);

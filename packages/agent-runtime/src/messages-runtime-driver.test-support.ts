@@ -23,6 +23,7 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 	let loseResult = loseFirstResult;
 	const pendingTools: { name: string; input: Record<string, unknown> }[] = [];
 	let textInputTokens = 10;
+	let piSummary: string | undefined;
 	const requests: Record<string, unknown>[] = [];
 	let calls = 0;
 	const selections: {
@@ -108,6 +109,10 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 					])
 						response.write(encode(event));
 					response.end();
+					return;
+				}
+				if (piSummary !== undefined && !value.tools?.length) {
+					finishText(piSummary, "end_turn", [response]);
 					return;
 				}
 				responses.add(response);
@@ -199,8 +204,12 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 	}
 	decorate();
 	let closed = false;
-	function finishText(text: string, reason: "end_turn" | "max_tokens") {
-		for (const response of responses) {
+	function finishText(
+		text: string,
+		reason: "end_turn" | "max_tokens",
+		pending: Iterable<ServerResponse> = responses,
+	) {
+		for (const response of pending) {
 			for (const event of [
 				{
 					type: "content_block_start",
@@ -229,8 +238,9 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 		nextTool(name: string, input: Record<string, unknown>) {
 			pendingTools.push({ name, input });
 		},
-		reportTextInputTokens(tokens: number) {
-			textInputTokens = tokens;
+		enablePiSummary(text: string, reportedInputTokens: number) {
+			piSummary = text;
+			textInputTokens = reportedInputTokens;
 		},
 		async finishNextText(
 			text: string,

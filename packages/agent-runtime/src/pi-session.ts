@@ -31,7 +31,12 @@ import type {
 } from "./session-runtime-driver.js";
 
 function historyDigest(messages: unknown[]) {
-	return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+	const hash = createHash("sha256").update("[");
+	for (const [index, message] of messages.entries()) {
+		if (index) hash.update(",");
+		hash.update(JSON.stringify(message) ?? "null");
+	}
+	return hash.update("]").digest("hex");
 }
 
 function historyCheckpoint(messages: unknown[], version = 2) {
@@ -638,6 +643,9 @@ export async function openPiSession(
 					JSON.parse(options.history.checkpoint).version === 3))
 		) {
 			currentCheckpoint = historyCheckpoint(await verifiedBranch(messages), 3);
+			// The old projected prefix has been verified. A later compaction is
+			// allowed to replace it; this Turn now verifies the durable branch.
+			legacy = undefined;
 			return currentCheckpoint;
 		}
 		currentCheckpoint =
