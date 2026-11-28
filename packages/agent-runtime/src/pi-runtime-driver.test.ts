@@ -6,6 +6,7 @@ import {
 	mkdtemp,
 	readdir,
 	readFile,
+	realpath,
 	rm,
 	symlink,
 	writeFile,
@@ -450,7 +451,10 @@ const piAttachmentRef = (fileId: string) =>
 	createHash("sha256").update(fileId).digest("hex").slice(0, 16);
 
 it("opens the ordinary Pi Paseo browser turn with only its signed attachment and records both of its browser results", async () => {
-	const path = await mkdtemp(join(tmpdir(), "pi-browser-files-"));
+	const pod = await realpath(
+		await mkdtemp(join(tmpdir(), "pi-browser-files-")),
+	);
+	const workspaceRoot = join(pod, "var/lib/pi-workspaces");
 	const { fileBridge: resultBridge } = resultFileBridge(
 		(descriptor) => `result-${descriptor.name}`,
 	);
@@ -482,7 +486,8 @@ it("opens the ordinary Pi Paseo browser turn with only its signed attachment and
 		},
 	] as const;
 	const driver = await PiRuntimeDriver.open({
-		path,
+		path: join(pod, "var/lib/agent-runtime/pi-driver"),
+		workspaceRoot,
 		configVersion: "configuration-a",
 		defaultModelOptionId: "primary",
 		defaultReasoningLevel: "high",
@@ -555,6 +560,11 @@ it("opens the ordinary Pi Paseo browser turn with only its signed attachment and
 		});
 		const result = await driver.execute(submit, { browser, fileBridge });
 		expect(result.result.outcome).toBe("accepted");
+		expect(
+			await readFile(
+				join(workspaceRoot, result.nativeSessionRef, "workspace", uploadRef),
+			),
+		).toEqual(sample);
 		await vi.waitFor(async () =>
 			expect(
 				await driver.getStatus(result.nativeSessionRef, command.executionId),
@@ -572,7 +582,7 @@ it("opens the ordinary Pi Paseo browser turn with only its signed attachment and
 		);
 	} finally {
 		await driver.close();
-		await rm(path, { recursive: true, force: true });
+		await rm(pod, { recursive: true, force: true });
 	}
 });
 
