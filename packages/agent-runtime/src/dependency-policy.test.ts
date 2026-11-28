@@ -24,9 +24,11 @@ describe("agent-runtime dependency direction", () => {
 			"@agent-infra/file-content",
 			"@agentclientprotocol/sdk",
 			"@anthropic-ai/claude-agent-sdk",
+			"@earendil-works/pi-ai",
 			"@earendil-works/pi-coding-agent",
 			"@getpaseo/client",
 			"@modelcontextprotocol/sdk",
+			"@streamparser/json",
 			"ajv",
 			"eventsource-parser",
 			// #3226：按 CommonMark 解析最终回答中的 sandbox: 引用，与 Web 渲染同一版本。
@@ -36,6 +38,8 @@ describe("agent-runtime dependency direction", () => {
 			"yaml",
 			"zod",
 		]);
+		expect(packageJson.dependencies?.["@streamparser/json"]).toBe("0.0.26");
+		expect(packageJson.dependencies?.["@earendil-works/pi-ai"]).toBe("0.99.2");
 		expect(packageJson.dependencies?.["@getpaseo/client"]).toBe("0.17.4");
 		expect(packageJson.dependencies?.["@modelcontextprotocol/sdk"]).toBe(
 			"1.30.0",

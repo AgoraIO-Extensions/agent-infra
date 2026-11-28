@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -9,6 +9,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,6 +35,10 @@ import {
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
+import {
+	restoreSecretBaseline,
+	syncSecretBaseline,
+} from "../deploy/ack/secret-baseline.ts";
 
 const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
@@ -312,6 +317,20 @@ const imageCheck = (missing) => ({
 	],
 });
 
+const syntheticSecret = Buffer.concat([
+	Buffer.from("test-only-baseline-marker"),
+	Buffer.from([0, 255, 10]),
+]);
+
+const materialManifest = JSON.stringify({
+	items: { example: { keys: { key: "material/key" } } },
+});
+const manifestReceipt = {
+	path: "secrets.json",
+	sha256: createHash("sha256").update(materialManifest).digest("hex"),
+};
+const encodedManifest = Buffer.from(materialManifest).toString("base64");
+
 function harness({
 	main: remoteMain = helmSha,
 	gateReasons = [],
@@ -389,6 +408,31 @@ function harness({
 			"export const fixture=true;",
 		);
 	}
+	const baseline = join(fixture, "agent-infra/.secrets/prod");
+	mkdirSync(join(baseline, "material"), { recursive: true });
+	writeFileSync(join(baseline, "material/key"), syntheticSecret);
+	writeFileSync(join(baseline, "secrets.json"), materialManifest);
+	mkdirSync(join(baseline, "config/api"), { recursive: true });
+	symlinkSync("../../material/key", join(baseline, "config/api/key"));
+	writeFileSync(
+		join(baseline, "config/api/template-validation-codex.json"),
+		"synthetic preflight",
+	);
+	const releaseConfig = join(baseline, "release-config", sourceSha);
+	for (const result of [
+		"evidence/run",
+		"worker/execution-capacity-profiles.json",
+	]) {
+		const dest = join(releaseConfig, result);
+		mkdirSync(dirname(dest), { recursive: true });
+		writeFileSync(dest, "synthetic preflight");
+	}
+	const clusterBaseline = join(root, "cluster-baseline.json");
+	const settings = join(
+		fixture,
+		"agent-infra/environments/prod/template-preflight.json",
+	);
+	writeFileSync(settings, "adopted settings");
 	const lane = join(fixture, "agent-infra");
 	const files = {
 		"worker/execution-capacity-profiles.json":
@@ -415,6 +459,11 @@ function harness({
 		`
 import { existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
+if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
+	if (readFileSync(new URL("../environments/prod/template-preflight.json",import.meta.url),"utf8") !== "adopted settings") process.exit(6);
+	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
+}
+if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
 const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
   Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
   readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
@@ -473,21 +522,42 @@ if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
       rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
 fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
+if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
 if [[ "$2" == gate ]]; then
-  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+  if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
+  if [[ "\${REMOVE_BASELINE_DURING_GATE:-}" == 1 ]]; then rm -f ${JSON.stringify(clusterBaseline)}; fi
+  if [[ "\${REVISION_DURING_GATE:-}" == 1 ]]; then
+    node -e 'const f=require("node:fs"),p=process.argv[1],r=JSON.parse(f.readFileSync(p));r.currentRevision=113; f.writeFileSync(p,JSON.stringify(r));' "\${@: -1}"
+  fi
+  if [[ -f ${JSON.stringify(join(root, "new-execution"))} ]]; then
+    node -e 'const fs=require("node:fs"),p=process.argv[1],r=JSON.parse(fs.readFileSync(p));r.activeExecutions=1;r.approvalReasons.push("active-executions");fs.writeFileSync(p,JSON.stringify(r));' "\${@: -1}"
+  fi
 fi
 if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
+  test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
   ${measurementFails ? "exit 8" : ":"}
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
+  if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
   if [[ "$2" == preflight ]]; then touch "$(dirname "$0")/.current"; else touch "$(dirname "$0")/.retained"; fi
 fi
-if [[ "$2" == diff || "$2" == deploy ]]; then
+if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
+if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
   printf '%s' '${JSON.stringify(imageCheck(missingImage))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"
   ${missingImage ? 'echo "missing: registry.internal.invalid/team/agent-infra/agent-runtime-codex"; exit 2' : ":"}
 fi
-if [[ "$2" == deploy ]]; then cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
+if [[ "$2" == deploy ]]; then
+  test -f "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" || exit 7
+  cp "$(dirname "$0")/environments/prod/lane.json" ${JSON.stringify(join(root, "deployed-lane"))}
+  cp "$(dirname "$0")/environments/prod/template-preflight.json" ${JSON.stringify(join(root, "deployed-settings"))}
+  cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
+  test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
+if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
+  node -e 'const f=require("node:fs"),c=require("node:crypto");process.exit(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")===process.argv[2]?0:1)' "$(dirname "$0")/.secrets/prod/material/key" "${createHash("sha256").update(syntheticSecret).digest("hex")}"
+  test ! -e "$(dirname "$0")/.secrets/prod/material/checkout-only" || exit 1
+fi
 if [[ "$2" == accept ]]; then
   test "$3" = "--task-api" && test -s "$AGENT_INFRA_TASK_ACCEPTANCE_FILE" || exit 9
   if [[ -n "\${SIGNAL_TEST_MARKER:-}" ]]; then
@@ -541,8 +611,22 @@ fi
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
 case "$*" in
+  *"get secret production-secret-baseline"*) if [[ -f ${JSON.stringify(clusterBaseline)} ]]; then
+    if [[ "\${FAIL_BASELINE_READBACK:-}" == 1 ]]; then exit 1; fi
+    cat ${JSON.stringify(clusterBaseline)}
+    if [[ "\${REMOVE_AFTER_BASELINE_READ:-}" == 1 ]]; then rm ${JSON.stringify(clusterBaseline)}; fi
+  fi ;;
+  *"--field-manager=secret-baseline"*) if [[ "\${FAIL_BASELINE_WRITE:-}" == 1 ]]; then echo "test-only-baseline-marker" >&2; exit 1; fi
+    cat > ${JSON.stringify(clusterBaseline)}
+    if [[ "\${PATCH_ONLY:-}" == 1 ]]; then node -e 'if (!require(process.argv[1]).metadata.resourceVersion) process.exit(1)' ${JSON.stringify(clusterBaseline)} || exit 1; fi
+    node -e 'const fs=require("node:fs"),f=process.argv[1],s=JSON.parse(fs.readFileSync(f)); s.metadata.resourceVersion=String(1+Number(s.metadata.resourceVersion??0)); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)};
+    if [[ "\${LOSE_WRITE_RESPONSE:-}" == 1 ]]; then exit 1; fi
+    if [[ "\${EXECUTION_AFTER_PATCH:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
+    if [[ "\${FAIL_MATERIALIZE:-}" == 1 ]]; then rm "$RUNNER_TEMP/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key"; fi
+    if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.json"]=Buffer.from("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
+
   *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
-  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))} ;;
+  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))}; if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi; printf '%s' '${JSON.stringify(secret)}' ;;
   *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
     ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
@@ -591,6 +675,7 @@ esac`,
 	stub(
 		"helm",
 		`if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
+if [[ "$1" == "history" && ( "$2" != "agent-infra" || "$4" != "agent-infra" ) ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
@@ -639,8 +724,12 @@ if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 	stub(
 		"gh",
 		`case "$*" in
-*"run download"*) mkdir -p "\${@: -1}"; cp ${JSON.stringify(fixture)}/*.jsonl "\${@: -1}/" ;;
-*"/artifacts"*) printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem) => ({ name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
+*"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
+*"/artifacts"*) if [[ "\${EXECUTION_DURING_METADATA:-}" == 1 ]]; then
+    if test -f ${JSON.stringify(join(root, "metadata-read"))}; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
+    touch ${JSON.stringify(join(root, "metadata-read"))}
+  fi; printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
+*"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publicationRun()] })}' ;;
 *"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
@@ -652,10 +741,11 @@ esac`,
 		"git",
 		`case "$1" in
   rev-parse) echo ${sourceSha} ;;
-  ls-remote) printf '%s\\trefs/heads/main\\n' ${remoteMain} ;;
+  ls-remote) printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}" ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
-        rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo ${remoteMain} ;; esac ;;
+        rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
+        restore) test "$6" = "${remoteMain}" || exit 1; cp ${JSON.stringify(join(root, "deployed-lane"))} "$2/agent-infra/environments/prod/lane.json" && cp ${JSON.stringify(join(root, "deployed-settings"))} "$2/agent-infra/environments/prod/template-preflight.json" ;;
         *) exit 0 ;;
       esac ;;
 esac`,
@@ -679,17 +769,31 @@ esac`,
 		...extra,
 	});
 	let stdout;
+	let stderr;
 	return {
 		env,
+		baseline,
+		clusterBaseline,
+		replaceSettings: () => writeFileSync(settings, "future settings"),
+		deployedRelease: () =>
+			readFileSync(join(root, "applied-release.json"), "utf8"),
+		selectDeployedRelease: (bytes) =>
+			writeFileSync(join(root, "applied-release.json"), bytes),
+		approvalFile: () =>
+			JSON.parse(readFileSync(join(root, "private-approval.json"), "utf8")),
+		clearActiveExecution: () =>
+			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
 			const result = spawnSync(process.execPath, [deployScript, phase], {
 				env: env(extra),
 				encoding: "utf8",
 			});
 			stdout = result.stdout;
+			stderr = result.stderr;
 			return result.status;
 		},
 		stdout: () => stdout,
+		stderr: () => stderr,
 		removeRevisionArchive: () => rmSync(join(root, "current-archive")),
 		reorderStoreAfterFailedUpgrade: (keepActive = true) => {
 			const file = join(root, "cache.json");
@@ -815,7 +919,7 @@ test("partial import compares deployed template bytes before reusing current mea
 	assert.equal(h.run("apply", deployApply), 1);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "preflight"],
+		["gate", "gate", "preflight"],
 	);
 });
 
@@ -897,10 +1001,13 @@ test("full capacity changes remeasure current and retained profiles before final
 		[
 			"gate",
 			"gate",
-			"preflight",
-			"preflight-retained",
 			"gate",
+			"preflight",
+			"gate",
+			"preflight-retained",
 			"diff",
+			"gate",
+			"gate",
 			"deploy",
 			"verify",
 			"accept",
@@ -927,7 +1034,7 @@ test("a retained-only miss that cannot be measured stops before storing or deplo
 	assert.equal(h.run("apply", deployApply), 1);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "preflight-retained"],
+		["gate", "gate", "preflight-retained"],
 	);
 	assert.doesNotMatch(
 		h.kubeCalls(),
@@ -1167,9 +1274,10 @@ test("apply refuses to write without the approval the gate needs", (t) => {
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate"],
+		["diff", "gate"],
 	);
 	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.equal(existsSync(h.clusterBaseline), false);
 });
 
 test("apply refuses when main moved after the plan", (t) => {
@@ -1187,29 +1295,41 @@ test("apply refuses when main moved after the plan", (t) => {
 	assert.match(h.receipt().error, /DEPLOY_HELM_MAIN_MOVED/u);
 });
 
-test("rollback writes only after approval", (t) => {
+test("rollback binds its approved starting revision and target through private Apply", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
+	const inputs = {
+		DEPLOY_COMMAND: "rollback",
+		DEPLOY_REVISION: "111",
+		PLANNED_HELM_COMMIT: helmSha,
+	};
+	assert.equal(h.run("plan", inputs), 0);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const planned = { ...inputs, PLANNED_RELEASE: identity };
+	assert.equal(h.run("apply", { ...planned, APPROVAL_RESULT: "skipped" }), 1);
 	assert.equal(
 		h.run("apply", {
-			DEPLOY_COMMAND: "rollback",
-			DEPLOY_REVISION: "111",
-			PLANNED_HELM_COMMIT: helmSha,
-			APPROVAL_RESULT: "skipped",
+			...planned,
+			APPROVAL_RESULT: "success",
+			DEPLOY_REVISION: "110",
 		}),
 		1,
 	);
-	assert.deepEqual(h.calls(), []);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	const moved = harness({ settled: false });
+	t.after(moved.cleanup);
 	assert.equal(
-		h.run("apply", {
-			DEPLOY_COMMAND: "rollback",
-			DEPLOY_REVISION: "111",
-			PLANNED_HELM_COMMIT: helmSha,
-			APPROVAL_RESULT: "success",
-		}),
-		0,
+		moved.run("apply", { ...planned, APPROVAL_RESULT: "success" }),
+		1,
 	);
-	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111"]);
+	assert.match(moved.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.deepEqual(moved.calls(), []);
+	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+	assert.equal(h.run("apply", { ...planned, APPROVAL_RESULT: "success" }), 0);
+	assert.deepEqual(h.calls(), [
+		"deploy.sh prod rollback 111 --check",
+		"deploy.sh prod rollback 111",
+	]);
 	assert.match(h.summary(), /revert the deployment repository commits/u);
 });
 
@@ -1223,11 +1343,13 @@ test("the production deploy and rollback use the protected executor tree and pri
 	});
 	t.after(h.cleanup);
 	for (const command of ["deploy", "rollback"]) {
+		let plannedRelease;
 		for (const phase of ["plan", "apply"]) {
 			assert.equal(
 				h.run(phase, {
 					DEPLOY_COMMAND: command,
 					...(command === "rollback" && { DEPLOY_REVISION: "111" }),
+					...(phase === "apply" && { PLANNED_RELEASE: plannedRelease }),
 					PLANNED_HELM_COMMIT: helmSha,
 					APPROVAL_RESULT: "success",
 					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
@@ -1238,6 +1360,10 @@ test("the production deploy and rollback use the protected executor tree and pri
 				0,
 				h.receipt().error,
 			);
+			if (phase === "plan")
+				plannedRelease = [
+					...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu),
+				].at(-1)?.[1];
 			const input = h.networkInputs().at(-1);
 			assert.equal(input.tree, executorTree);
 			assert.equal(input.workspace, h.env().GITHUB_WORKSPACE);
@@ -1309,7 +1435,7 @@ test("an approved deploy reports failing business acceptance after verify when c
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "deploy", "verify"],
+		["diff", "gate", "diff", "gate", "gate", "deploy", "verify"],
 	);
 	assert.equal(h.receipt().accept.passed, false);
 	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
@@ -1497,9 +1623,10 @@ test("#4506 a digest missing from the internal registry fails plan and apply bef
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "diff", "gate", "deploy"],
+		["gate", "diff", "diff"],
 	);
-	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: deploy failed/u);
+	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: diff failed/u);
+	assert.equal(existsSync(h.clusterBaseline), false);
 	assert.equal(h.receipt().imageCaches, undefined);
 });
 
@@ -1693,6 +1820,8 @@ test("a published tag plan binds apply to the same release and records tag and r
 		}),
 		0,
 	);
+	assert.equal(h.receipt().preflight, "import");
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
 	assert.equal(h.receipt().version, "v1.2.3");
 	assert.equal(h.receipt().revisionAfter, 112);
 	assert.deepEqual(h.receipt().publication, { runId: 123, attempt: 1 });
@@ -1814,5 +1943,871 @@ test("hosted acceptance requires four release-bound journeys from distinct princ
 			acceptOutcome({ ...receipt, ...patch }, expected).passed,
 			false,
 		);
+	}
+});
+
+test("#4562 apply verifies exact cluster bytes and publishes only changed paths and digests", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const apply = { DEPLOY_COMMAND: "deploy", PLANNED_HELM_COMMIT: helmSha };
+	assert.equal(h.run("plan", apply), 0);
+	assert.equal(existsSync(h.clusterBaseline), false);
+	assert.equal(h.run("apply", apply), 0);
+	const digest = createHash("sha256").update(syntheticSecret).digest("hex");
+	assert.deepEqual(h.receipt().secretBaseline, {
+		readbackVerified: true,
+		updated: [
+			{ path: "config/api/key", sha256: digest },
+			{ path: "material/key", sha256: digest },
+			manifestReceipt,
+		],
+		removed: [],
+	});
+	const secret = JSON.parse(readFileSync(h.clusterBaseline));
+	const files = JSON.parse(
+		Buffer.from(secret.data["files.json"], "base64").toString("utf8"),
+	);
+	assert.deepEqual(files, {
+		"config/api/key": syntheticSecret.toString("base64"),
+		"material/key": syntheticSecret.toString("base64"),
+		"secrets.json": encodedManifest,
+	});
+	assert.match(h.summary(), new RegExp(digest));
+	for (const output of [
+		h.summary(),
+		JSON.stringify(h.receipt()),
+		h.output(),
+		gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString("utf8"),
+	]) {
+		assert.doesNotMatch(output, /test-only-baseline-marker/u);
+		assert.equal(output.includes(syntheticSecret.toString("base64")), false);
+	}
+});
+
+test("#4562 a changed or removed file is reported once and unchanged files survive a retry", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const files = {
+		"config/api/key": syntheticSecret.toString("base64"),
+		"material/key": "b2xk",
+		"secrets.json": encodedManifest,
+		"external/old": "b2xk",
+	};
+	const secret = {
+		type: "Opaque",
+		data: {
+			"files.json": Buffer.from(JSON.stringify(files)).toString("base64"),
+		},
+		metadata: { resourceVersion: "7" },
+	};
+	writeFileSync(h.clusterBaseline, JSON.stringify(secret));
+	const apply = { DEPLOY_COMMAND: "deploy", PLANNED_HELM_COMMIT: helmSha };
+	assert.equal(h.run("apply", apply), 0);
+	assert.deepEqual(h.receipt().secretBaseline, {
+		readbackVerified: true,
+		updated: [
+			{
+				path: "material/key",
+				sha256: createHash("sha256").update(syntheticSecret).digest("hex"),
+			},
+		],
+		removed: [
+			{
+				path: "external/old",
+				sha256: createHash("sha256").update("old").digest("hex"),
+			},
+		],
+	});
+	const prior = readFileSync(h.clusterBaseline, "utf8");
+	assert.equal(JSON.parse(prior).metadata.resourceVersion, "8");
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(h.run("apply", { ...apply, FAIL_BASELINE_WRITE: "1" }), 0);
+	assert.deepEqual(h.receipt().secretBaseline, {
+		updated: [],
+		removed: [],
+		readbackVerified: true,
+	});
+	assert.equal(readFileSync(h.clusterBaseline, "utf8"), prior);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		[
+			"diff",
+			"gate",
+			"diff",
+			"gate",
+			"gate",
+			"deploy",
+			"verify",
+			"accept",
+			"diff",
+			"gate",
+			"deploy",
+			"verify",
+			"accept",
+		],
+	);
+});
+
+for (const option of [
+	"FAIL_BASELINE_WRITE",
+	"CORRUPT_BASELINE_READBACK",
+	"FAIL_MATERIALIZE",
+]) {
+	test(`#4562 ${option} stops before deployment and keeps command diagnostics private`, (t) => {
+		const h = harness();
+		t.after(h.cleanup);
+		const env = {
+			DEPLOY_COMMAND: "deploy",
+			PLANNED_HELM_COMMIT: helmSha,
+			[option]: "1",
+		};
+		const result = spawnSync(process.execPath, [deployScript, "apply"], {
+			env: h.env(env),
+			encoding: "utf8",
+		});
+		assert.equal(result.status, 1);
+		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+		if (option === "FAIL_BASELINE_WRITE") {
+			assert.equal(h.receipt().secretBaseline.writeOutcome, "unknown");
+			assert.equal(h.receipt().secretBaseline.updated.length, 3);
+		} else {
+			assert.equal(h.receipt().secretBaseline.updated.length, 3);
+			assert.equal(
+				h.receipt().secretBaseline.readbackVerified,
+				option === "FAIL_MATERIALIZE",
+			);
+		}
+		for (const output of [
+			result.stdout,
+			result.stderr,
+			h.summary(),
+			h.output(),
+			JSON.stringify(h.receipt()),
+			gunzipSync(
+				Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+			).toString("utf8"),
+		]) {
+			assert.doesNotMatch(output, /test-only-baseline-marker/u);
+		}
+	});
+}
+
+test("#4562 a link outside the environment or an oversized baseline fails before Secret publication", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const link = join(h.baseline, "external-link");
+	symlinkSync("../../releases/platform-amd64.json", link);
+	const opts = { DEPLOY_COMMAND: "deploy", PLANNED_HELM_COMMIT: helmSha };
+	assert.equal(h.run("apply", opts), 1);
+	assert.equal(existsSync(h.clusterBaseline), false);
+	rmSync(link);
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	writeFileSync(join(h.baseline, "too-large"), Buffer.alloc(1024 * 1024));
+	assert.equal(h.run("apply", opts), 1);
+	assert.equal(existsSync(h.clusterBaseline), false);
+});
+
+test("#4562 the restricted deploy identity initializes the precreated Secret with a named patch", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({ type: "Opaque", metadata: { resourceVersion: "1" } }),
+	);
+	const apply = {
+		DEPLOY_COMMAND: "deploy",
+		PLANNED_HELM_COMMIT: helmSha,
+		PATCH_ONLY: "1",
+	};
+	assert.equal(h.run("apply", apply), 0);
+	assert.equal(h.receipt().secretBaseline.updated.length, 3);
+	assert.equal(
+		JSON.parse(readFileSync(h.clusterBaseline)).metadata.resourceVersion,
+		"2",
+	);
+	writeFileSync(join(h.baseline, "material/key"), "rotated");
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(h.run("apply", apply), 0);
+	assert.equal(
+		JSON.parse(readFileSync(h.clusterBaseline)).metadata.resourceVersion,
+		"3",
+	);
+	assert.equal(h.receipt().secretBaseline.updated.length, 2);
+});
+
+test("#4562 a successful patch keeps its file digests when readback fails and a retry verifies without writing", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const apply = { DEPLOY_COMMAND: "deploy", PLANNED_HELM_COMMIT: helmSha };
+	assert.equal(h.run("apply", { ...apply, FAIL_BASELINE_READBACK: "1" }), 1);
+	const digest = createHash("sha256").update(syntheticSecret).digest("hex");
+	assert.deepEqual(h.receipt().secretBaseline, {
+		updated: [
+			{ path: "config/api/key", sha256: digest },
+			{ path: "material/key", sha256: digest },
+			manifestReceipt,
+		],
+		removed: [],
+		readbackVerified: false,
+	});
+	assert.match(h.summary(), new RegExp(digest));
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	const firstVersion = JSON.parse(readFileSync(h.clusterBaseline)).metadata
+		.resourceVersion;
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(h.run("apply", { ...apply, FAIL_BASELINE_WRITE: "1" }), 0);
+	assert.deepEqual(h.receipt().secretBaseline, {
+		updated: [],
+		removed: [],
+		readbackVerified: true,
+	});
+	assert.equal(
+		JSON.parse(readFileSync(h.clusterBaseline)).metadata.resourceVersion,
+		firstVersion,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), true);
+});
+
+test("#4562 an execution starting during the registry diff refuses both the baseline patch and deployment", (t) => {
+	const h = harness({ gateReasons: ["migrations-pending"], acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			DEPLOY_COMMAND: "deploy",
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "success",
+			PLANNED_REASONS: "migrations-pending",
+			EXECUTION_DURING_DIFF: "1",
+		}),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/new approval reasons since the plan: active-executions/u,
+	);
+	assert.equal(h.receipt().gate.activeExecutions, 1);
+	assert.equal(existsSync(h.clusterBaseline), false);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["diff", "gate"],
+	);
+});
+
+test("#4562 an initially unchanged baseline removed after its first read stops Apply", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const key = syntheticSecret.toString("base64");
+	const files = {
+		"config/api/key": key,
+		"material/key": key,
+		"secrets.json": encodedManifest,
+	};
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "1" },
+			data: {
+				"files.json": Buffer.from(JSON.stringify(files)).toString("base64"),
+			},
+		}),
+	);
+	assert.equal(
+		h.run("apply", {
+			DEPLOY_COMMAND: "deploy",
+			PLANNED_HELM_COMMIT: helmSha,
+			REMOVE_AFTER_BASELINE_READ: "1",
+		}),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline?.readbackVerified, undefined);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.doesNotMatch(h.kubeCalls(), /--field-manager=secret-baseline/u);
+});
+
+test("#4562 a revision change during the approval gate stops the first write", (t) => {
+	const h = harness({ preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, REVISION_DURING_GATE: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate"],
+	);
+});
+
+test("#4562 approval is checked again after the baseline patch", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_AFTER_PATCH: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 a rejected baseline readback stops both measurements", (t) => {
+	const h = harness({ preflightReady: false, retainedReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, FAIL_BASELINE_READBACK: "1" }),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate"],
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("#4562 a missing digest prevents first-time result import even with an unchanged baseline", (t) => {
+	const h = harness({ missingImage: true });
+	t.after(h.cleanup);
+	const key = syntheticSecret.toString("base64");
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "9" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"config/api/key": key,
+						"material/key": key,
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		}),
+	);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.equal(h.receipt().preflight, "import");
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	assert.equal(h.receipt().images.passed, false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["diff"],
+	);
+});
+
+test("#4562 stores similarly named API policy files in both configuration layouts", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const names = ["config", `release-config/${sourceSha}`].map(
+		(prefix) => `${prefix}/api/template-validation-policy.json`,
+	);
+	for (const name of names) {
+		const file = join(h.baseline, name);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, "policy");
+	}
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	const receipt = h.receipt().secretBaseline;
+	assert.equal(receipt.readbackVerified, true);
+	for (const path of names) {
+		assert.deepEqual(
+			receipt.updated.find((entry) => entry.path === path),
+			{
+				path,
+				sha256: createHash("sha256").update("policy").digest("hex"),
+			},
+		);
+	}
+});
+
+test("#4562 refuses renderer material references outside the verified baseline before writing", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	// Both files exist and contain only fixture bytes.
+	for (const name of [
+		"../../releases/platform-amd64.json",
+		"config/api/template-validation-codex.json",
+	]) {
+		writeFileSync(
+			join(h.baseline, "secrets.json"),
+			JSON.stringify({ items: { demo: { keys: { key: name } } } }),
+		);
+		assert.equal(h.run("apply", deployApply), 1);
+		assert.equal(existsSync(h.clusterBaseline), false);
+		assert.equal(h.receipt().secretBaseline, undefined);
+		assert.deepEqual(h.calls(), []);
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	}
+});
+
+test("#4562 a revision moving after the gate history read stops the first patch", (t) => {
+	const h = harness({ preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, MOVE_AFTER_GATE_HISTORY: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+});
+
+test("#4562 an unchanged baseline disappearing during the final gate stops result publication", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const key = syntheticSecret.toString("base64");
+	writeFileSync(
+		h.clusterBaseline,
+		JSON.stringify({
+			type: "Opaque",
+			metadata: { resourceVersion: "9" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"config/api/key": key,
+						"material/key": key,
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		}),
+	);
+	assert.equal(
+		h.run("apply", { ...deployApply, REMOVE_BASELINE_DURING_GATE: "1" }),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 retained measurement rechecks approval after current measurement", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		retainedReady: false,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_DURING_MEASUREMENT: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+	assert.equal(h.calls().includes("deploy.sh prod preflight-retained"), false);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("#4562 an execution starting during result publication stops the Helm deployment", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_AFTER_RESULTS: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 renderer material filenames are preserved and escaped in the public table", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const paths = [
+		"material/client+ca.pem",
+		"material/client ca.pem",
+		"material/literal|pipe.pem",
+	];
+	const keys = {};
+	for (const [index, path] of paths.entries()) {
+		writeFileSync(join(h.baseline, path), "public test material");
+		keys[`material${index}`] = path;
+	}
+	writeFileSync(
+		join(h.baseline, "secrets.json"),
+		JSON.stringify({ items: { demo: { keys } } }),
+	);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	for (const path of paths)
+		assert.ok(
+			h.receipt().secretBaseline.updated.some((file) => file.path === path),
+		);
+	assert.ok(
+		h.summary().includes("<code>material/literal&#124;pipe.pem</code>"),
+	);
+});
+
+test("#4562 standalone verify restores the deployed baseline when private main changes", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	writeFileSync(join(h.baseline, "material/key"), "next deployment");
+	writeFileSync(join(h.baseline, "material/checkout-only"), "pending file");
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+		0,
+		h.receipt().error,
+	);
+	const stored = JSON.parse(readFileSync(h.clusterBaseline));
+	const files = JSON.parse(Buffer.from(stored.data["files.json"], "base64"));
+	files["material/key"] = Buffer.from("unaudited change").toString("base64");
+	stored.data["files.json"] = Buffer.from(JSON.stringify(files)).toString(
+		"base64",
+	);
+	writeFileSync(h.clusterBaseline, JSON.stringify(stored));
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	const initialCalls = h.calls().length;
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	assert.equal(h.calls().length, initialCalls);
+});
+
+test("#4562 malformed private cache-status input is absent from every log and receipt", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const marker = "synthetic-cache-status-marker";
+	writeFileSync(
+		join(h.baseline, "material/installation.json"),
+		`broken ${marker}`,
+	);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy", CHECK_INSTALLATION_JSON: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED/u);
+	for (const output of [
+		h.stdout(),
+		h.stderr(),
+		h.summary(),
+		h.output(),
+		JSON.stringify(h.receipt()),
+		gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString("utf8"),
+	]) {
+		assert.equal(output.includes(marker), false);
+	}
+});
+
+test("#4562 tag downloads precede the final gate and only approved reasons reach the private writer", (t) => {
+	const h = harness({ acceptance: true, gateReasons: ["migrations-pending"] });
+	t.after(h.cleanup);
+	const version = { DEPLOY_VERSION: "v1.2.3", DEPLOY_COMMAND: "deploy" };
+	assert.equal(h.run("plan", version), 0, h.receipt().error);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const env = {
+		...deployApply,
+		...version,
+		PLANNED_RELEASE: identity,
+		APPROVAL_RESULT: "success",
+		PLANNED_REASONS: "migrations-pending",
+	};
+	for (const flag of [
+		"EXECUTION_DURING_DOWNLOAD",
+		"EXECUTION_DURING_METADATA",
+	]) {
+		assert.equal(h.run("apply", { ...env, [flag]: "1" }), 1);
+		assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+		);
+		h.clearActiveExecution();
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	}
+	assert.equal(h.run("apply", env), 0, h.receipt().error);
+	assert.deepEqual(h.approvalFile(), {
+		currentRevision: 112,
+		approvalReasons: ["migrations-pending"],
+	});
+});
+
+test("#4562 active and rolled-back revisions can verify after the next baseline is adopted", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const reset = () =>
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.deepEqual(h.approvalFile(), {
+		currentRevision: 112,
+		approvalReasons: [],
+	});
+	const deployedA = h.deployedRelease();
+	writeFileSync(join(h.baseline, "material/key"), "candidate B");
+	reset();
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_AFTER_PATCH: "1" }),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	h.clearActiveExecution();
+	reset();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+		0,
+		h.receipt().error,
+	);
+	reset();
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.notEqual(h.deployedRelease(), deployedA);
+	h.selectDeployedRelease(deployedA);
+	reset();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+		0,
+		h.receipt().error,
+	);
+});
+
+test("#4562 verifies with the adopted global/scoped layout and preserves rollback history on overflow", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-history-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	const file = join(root, "material/key");
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	writeFileSync(file, randomBytes(550 * 1024));
+	let stored;
+	let writes = 0;
+	const kube = (args, body) => {
+		if (args[0] === "get") return stored ? JSON.stringify(stored) : "";
+		stored = JSON.parse(body);
+		stored.metadata.resourceVersion = String(++writes);
+		return "";
+	};
+	const sync = (hashes = []) =>
+		syncSecretBaseline(
+			root,
+			"fixture",
+			kube,
+			() => new Set(hashes),
+			() => {},
+			() => {},
+		);
+	const first = sync();
+	const old = JSON.stringify(stored);
+	writeFileSync(file, randomBytes(550 * 1024));
+	assert.throws(() => sync([first.sha256]), /size limit/u);
+	assert.equal(JSON.stringify(stored), old);
+	assert.equal(writes, 1);
+	const releaseDir = join(root, "release-config", sourceSha);
+	const adoption = join(releaseDir, "api/template-validation-codex.json");
+	mkdirSync(dirname(adoption), { recursive: true });
+	writeFileSync(adoption, "fixture");
+	restoreSecretBaseline(root, sourceSha, false, first.sha256, kube);
+	assert.equal(existsSync(releaseDir), false);
+	restoreSecretBaseline(root, sourceSha, true, first.sha256, kube);
+	assert.equal(existsSync(releaseDir), true);
+});
+
+test("#4562 a lost baseline acknowledgement reconciles bytes and preserves changed paths without another patch", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", { ...deployApply, LOSE_WRITE_RESPONSE: "1" }), 1);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	assert.ok(
+		h
+			.receipt()
+			.secretBaseline.updated.some((entry) => entry.path === "material/key"),
+	);
+	assert.equal(
+		h.kubeCalls().match(/--field-manager=secret-baseline/gu).length,
+		1,
+	);
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
+test("#4562 an unconfirmed write reports the attempted digests when readback is unavailable", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			LOSE_WRITE_RESPONSE: "1",
+			FAIL_BASELINE_READBACK: "1",
+		}),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.writeOutcome, "unknown");
+	assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+	assert.match(h.summary(), /attempted update/u);
+	assert.equal(
+		h.kubeCalls().match(/--field-manager=secret-baseline/gu).length,
+		1,
+	);
+});
+
+test("#4562 baseline digest, file layout and environment commit must be present together", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	const release = JSON.parse(h.deployedRelease());
+	for (const field of [
+		"environmentCommit",
+		"secretBaselineSha256",
+		"secretBaselineReleaseScoped",
+	]) {
+		const incomplete = { ...release };
+		delete incomplete[field];
+		h.selectDeployedRelease(JSON.stringify(incomplete));
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+		assert.match(h.receipt().error, /DEPLOY_RELEASE_INVALID/u);
+	}
+});
+
+test("#4562 standalone verify restores adopted settings and measurements before evaluating the new checkout", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	h.replaceSettings();
+	writeFileSync(
+		join(h.baseline, "../../environments/prod/lane.json"),
+		JSON.stringify({
+			release: "future-release",
+			namespace: "future-namespace",
+		}),
+	);
+	writeFileSync(
+		join(h.baseline, "config/worker/execution-capacity-profiles.json"),
+		"bad future profile",
+	);
+	const currentProfile = join(
+		h.baseline,
+		"config/worker/execution-capacity-profiles.json",
+	);
+	const scopedProfile = join(
+		h.baseline,
+		"release-config",
+		sourceSha,
+		"worker/execution-capacity-profiles.json",
+	);
+	rmSync(currentProfile);
+	symlinkSync(scopedProfile, currentProfile);
+	for (const removeRoot of [false, true]) {
+		if (removeRoot) rmSync(h.baseline, { recursive: true });
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "verify",
+				LATEST_ENV_SHA: otherSha,
+				CHECK_HISTORIC_SETTINGS: "1",
+			}),
+			0,
+			h.receipt().error,
+		);
+	}
+});
+
+test("#4562 retrying unchanged files requires every retained rollback baseline", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-retained-baseline-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	mkdirSync(join(root, "material"), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	writeFileSync(join(root, "material/key"), "A");
+	let store;
+	const kube = (args, body) => {
+		if (args[0] === "get") return store ? JSON.stringify(store) : "";
+		store = JSON.parse(body);
+		store.metadata.resourceVersion = "1";
+		return "";
+	};
+	const sync = (hashes) =>
+		syncSecretBaseline(
+			root,
+			"fixture",
+			kube,
+			() => new Set(hashes),
+			() => {},
+			() => {},
+		);
+	const a = sync([]);
+	writeFileSync(join(root, "material/key"), "B");
+	const b = sync([a.sha256]);
+	delete store.data["history.gz"];
+	assert.throws(() => b.confirm(), /retained history/u);
+	assert.throws(() => sync([a.sha256, b.sha256]), /retained history/u);
+});
+
+test("#4562 a late server commit preserves attempted digests across the retry", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "delayed-baseline-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	mkdirSync(join(root, "material"), { recursive: true });
+	writeFileSync(join(root, "material/key"), "synthetic update");
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	for (const previous of [
+		undefined,
+		{ type: "Opaque", metadata: { resourceVersion: "7" } },
+		{
+			type: "Opaque",
+			metadata: { resourceVersion: "8" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"material/key": Buffer.from("old").toString("base64"),
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		},
+	]) {
+		let live = previous;
+		let pending;
+		let receipt;
+		let writes = 0;
+		const kube = (args, body) => {
+			if (args[0] === "get") return live ? JSON.stringify(live) : "";
+			writes++;
+			pending = JSON.parse(body);
+			pending.metadata.resourceVersion = "9";
+			throw new Error("synthetic timeout");
+		};
+		const sync = () =>
+			syncSecretBaseline(
+				root,
+				"fixture",
+				kube,
+				() => new Set(),
+				() => {},
+				(entry) => {
+					receipt = entry;
+				},
+			);
+		assert.throws(sync, /synthetic timeout/u);
+		assert.equal(receipt.writeOutcome, "unknown");
+		assert.ok(receipt.updated.some((entry) => entry.path === "material/key"));
+		live = pending;
+		sync();
+		assert.equal(receipt.readbackVerified, true);
+		assert.deepEqual(receipt.updated, []);
+		assert.equal(writes, 1);
 	}
 });
