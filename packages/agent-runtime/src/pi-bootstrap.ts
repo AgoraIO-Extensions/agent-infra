@@ -134,6 +134,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				onUnknown: () => Promise<void>;
 				deploymentSkills?: Awaited<ReturnType<typeof openPiDeploymentSkills>>;
 				workspaceRead: boolean;
+				observedSkillReads?: Set<string>;
 			}?,
 		]
 	) => Promise<
@@ -174,6 +175,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							? {
 									piSkills: {
 										folders: sdkSession.deploymentSkills.folders,
+										observedReads: sdkSession.observedSkillReads,
 										read: piSessionSkillReader(
 											sdkSession.deploymentSkills,
 											sdkSession.session,
@@ -323,6 +325,10 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							session.executionId &&
 							session.recordOperationFact
 						);
+						const observedSkillReads =
+							deploymentSkills?.folders.length && workspaceRead
+								? new Set<string>()
+								: undefined;
 						const scopedLaunch = await launch(
 							session.directory,
 							session.selection,
@@ -334,6 +340,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								session,
 								deploymentSkills,
 								workspaceRead,
+								observedSkillReads,
 								onUnknown: async () => {
 									if (await native?.handleCancellationStreamLoss()) return;
 									modelUnknown.resolve();
@@ -394,7 +401,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								exited: Promise.race([daemon.exited, modelUnknown.promise]),
 								hasConfirmedModelTurn: () => confirmed,
 								piWorkspaceRead: workspaceRead
-									? { hasDeploymentSkills: !!deploymentSkills?.folders.length }
+									? { observedSkillReads }
 									: undefined,
 							});
 							return {

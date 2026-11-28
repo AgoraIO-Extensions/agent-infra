@@ -34,7 +34,7 @@ type SessionInput = {
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
-	piWorkspaceRead?: { hasDeploymentSkills: boolean };
+	piWorkspaceRead?: { observedSkillReads?: ReadonlySet<string> };
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
@@ -435,10 +435,7 @@ export async function openPaseoNativeSession({
 					? openPaseoReadTurn(session, openCodeRead, signal)
 					: undefined;
 			const piReads = piWorkspaceRead
-				? piPaseoWorkspaceReadFacts(
-						session,
-						piWorkspaceRead.hasDeploymentSkills,
-					)
+				? piPaseoWorkspaceReadFacts(session, piWorkspaceRead.observedSkillReads)
 				: undefined;
 			let sent = false;
 			let textChanged = false;
@@ -447,7 +444,8 @@ export async function openPaseoNativeSession({
 			let epoch: string | undefined;
 			let unsubscribe: (() => Promise<void>) | undefined;
 			try {
-				unsubscribe = await transport.subscribe(id, ({ event }) => {
+				unsubscribe = await transport.subscribe(id, (message) => {
+					const { event } = message;
 					if (
 						event.type === "subscription_restored" ||
 						event.type === "error" ||
@@ -461,7 +459,11 @@ export async function openPaseoNativeSession({
 						event.type === "timeline" &&
 						event.item.type === "tool_call"
 					) {
-						piReads.observe(event.turnId, event.item);
+						piReads.observe(
+							event.turnId,
+							event.item,
+							"timestamp" in message ? message.timestamp : undefined,
+						);
 					}
 					if (reads && event.type === "permission_requested") {
 						reads.request(event.request);
@@ -599,7 +601,7 @@ export async function openPaseoNativeSession({
 								row.item.type === "tool_call" &&
 								row.item.status !== "running"
 							)
-								piReads.observe(turnId, row.item);
+								piReads.observe(turnId, row.item, row.timestamp);
 						await piReads.reconcile(turnId);
 					}
 					epoch = page.epoch;

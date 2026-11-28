@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { expect, it, vi } from "vitest";
 import { piPaseoWorkspaceReadFacts } from "./pi-paseo-workspace-read.js";
@@ -22,7 +23,7 @@ it("journals only the bound native workspace Read and settles a lost result on i
 			recordOperationFact,
 			update,
 		},
-		true,
+		new Set([createHash("sha256").update("skill").digest("hex")]),
 	);
 	const item = (
 		callId: string,
@@ -41,12 +42,24 @@ it("journals only the bound native workspace Read and settles a lost result on i
 		"turn",
 		item("skill", "running", `${piPublishedSkillsPrefix}weekly/SKILL.md`),
 	);
-	reads.observe("turn", item("file", "running", "notes.txt"));
-	reads.observe("turn", item("file", "running", "notes.txt"));
+	reads.observe(
+		"turn",
+		item("file", "running", "notes.txt"),
+		"2026-11-28T12:01:00.000Z",
+	);
+	reads.observe(
+		"turn",
+		item("file", "running", "notes.txt"),
+		"2026-11-28T12:01:00.000Z",
+	);
 	await reads.reconcile("turn");
 	reads.observe("turn", item("file", "completed", "notes.txt"));
 	reads.observe("turn", item("file", "completed", "notes.txt"));
-	reads.observe("turn", item("lost", "running", "second.txt"));
+	reads.observe(
+		"turn",
+		item("lost", "running", "second.txt"),
+		"2026-11-28T12:02:00.000Z",
+	);
 	await reads.reconcile("turn");
 	await reads.close();
 	await reads.close();
@@ -71,4 +84,69 @@ it("journals only the bound native workspace Read and settles a lost result on i
 		failureCode: "recovery_unconfirmed",
 	});
 	expect(facts[0]?.operationRef).not.toBe(facts[2]?.operationRef);
+});
+
+it("recovers a confirmed truncated Read and preserves each native frame time across replay", async () => {
+	const recordOperationFact = vi.fn<
+		(fact: RuntimeOperationFactV2) => Promise<void>
+	>(async () => {});
+	const update = vi.fn(async () => {});
+	const reads = piPaseoWorkspaceReadFacts({
+		runtimeSessionRef: "session",
+		cwd: "/workspace",
+		directory: "/session",
+		selection: {
+			schemaVersion: 1,
+			modelOptionId: "primary",
+			reasoningLevel: "high",
+		},
+		admit: async () => {},
+		recordOperationFact,
+		update,
+	});
+	const start = "2026-11-28T13:26:09.800Z";
+	const end = "2026-11-28T13:26:09.824Z";
+	const partial = {
+		type: "tool_call" as const,
+		name: "read",
+		callId: "partial",
+		detail: { type: "unknown" as const, input: {}, output: null },
+	};
+	const running = { ...partial, status: "running" as const, error: null };
+	const failed = {
+		...partial,
+		status: "failed" as const,
+		error: "Missing path",
+	};
+	reads.observe("other", { ...running, callId: "foreign" }, start);
+	reads.observe("turn", { ...failed, name: "unidentified" }, end);
+	reads.observe("turn", running, start);
+	reads.observe("turn", failed, end);
+	reads.observe("turn", { ...failed, callId: "page-only" }, end);
+	await reads.reconcile("turn");
+	reads.observe("turn", running, start);
+	reads.observe("turn", failed, end);
+	reads.observe("turn", { ...failed, callId: "page-only" }, end);
+	await reads.reconcile("turn");
+	expect(await reads.close()).toBe(false);
+	const facts = recordOperationFact.mock.calls.map(([fact]) => fact);
+	expect(
+		facts.map((fact) => [fact.phase, fact.startedAt, fact.finishedAt]),
+	).toEqual([
+		["started", start, undefined],
+		["failed", start, end],
+		["started", undefined, undefined],
+		["failed", undefined, end],
+	]);
+	expect(facts[1]).toMatchObject({
+		operationRef: facts[0]?.operationRef,
+		attemptRef: facts[0]?.attemptRef,
+		failureCode: "operation_failed",
+	});
+	expect(facts[3]).toMatchObject({
+		operationRef: facts[2]?.operationRef,
+		attemptRef: facts[2]?.attemptRef,
+		failureCode: "operation_failed",
+	});
+	expect(update.mock.calls).toHaveLength(4);
 });

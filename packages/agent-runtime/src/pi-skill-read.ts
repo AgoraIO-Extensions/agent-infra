@@ -3,8 +3,8 @@ import {
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 
-import { createPiWorkspaceTools } from "./pi-policy.js";
-import { piPublishedSkillsPrefix } from "./pi-tools.js";
+import { piWorkspaceReadOperations } from "./pi-policy.js";
+import { piPublishedSkillsPrefix, piReadCallDigest } from "./pi-tools.js";
 
 /** Ordinary files stay in this Sandbox. Published Skills use the protected Host reader. */
 export default function piSkillRead(pi: ExtensionAPI) {
@@ -15,10 +15,10 @@ export default function piSkillRead(pi: ExtensionAPI) {
 	if (!workspace || (!workspaceRead && !endpoint))
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	const local = workspaceRead
-		? createPiWorkspaceTools(workspace).read
+		? piWorkspaceReadOperations(workspace)
 		: undefined;
 	if (!endpoint && local) {
-		pi.registerTool(local);
+		pi.registerTool(createReadToolDefinition(workspace, { operations: local }));
 		return;
 	}
 	if (
@@ -27,34 +27,38 @@ export default function piSkillRead(pi: ExtensionAPI) {
 		!/^http:\/\/127\.0\.0\.1:\d+\/pi\/skill-read$/.test(endpoint)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
-	const read = createReadToolDefinition(workspace, {
-		operations: {
-			// The Host checks existence and permissions in the same authorized operation.
-			access: async () => {},
-			async readFile(path) {
-				const response = await fetch(endpoint, {
-					method: "POST",
-					headers: { "x-api-key": token },
-					body: path,
-					redirect: "error",
-					signal: AbortSignal.timeout(10_000),
-				});
-				if (!response.ok) throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
-				return Buffer.from(await response.arrayBuffer());
-			},
+	const tool = createReadToolDefinition(workspace);
+	pi.registerTool({
+		...tool,
+		execute(id, input, signal, update, context) {
+			const read = createReadToolDefinition(workspace, {
+				operations: {
+					access: async (path) => {
+						if (local && !path.startsWith(piPublishedSkillsPrefix))
+							await local.access(path);
+					},
+					async readFile(path) {
+						if (local && !path.startsWith(piPublishedSkillsPrefix))
+							return local.readFile(path);
+						const response = await fetch(endpoint, {
+							method: "POST",
+							headers: {
+								"x-api-key": token,
+								"x-agent-infra-pi-read-call": piReadCallDigest(id),
+							},
+							body: path,
+							redirect: "error",
+							signal: signal
+								? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+								: AbortSignal.timeout(10_000),
+						});
+						if (!response.ok)
+							throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+						return Buffer.from(await response.arrayBuffer());
+					},
+				},
+			});
+			return read.execute(id, input, signal, update, context);
 		},
 	});
-	pi.registerTool(
-		local
-			? {
-					...local,
-					execute(id, input, signal, update, context) {
-						const tool = input.path.startsWith(piPublishedSkillsPrefix)
-							? read
-							: local;
-						return tool.execute(id, input, signal, update, context);
-					},
-				}
-			: read,
-	);
 }

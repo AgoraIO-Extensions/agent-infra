@@ -62,6 +62,7 @@ export interface RuntimeMessagesTransportOptions {
 	/** Pod-scoped Pi reader. Its paths and tool grant are resolved by Host. */
 	readonly piSkills?: {
 		readonly folders: readonly string[];
+		readonly observedReads?: Set<string>;
 		readonly read: (
 			path: string,
 			send: (chunk: Buffer) => Promise<void>,
@@ -283,6 +284,13 @@ export async function openRuntimeMessagesTransport(
 					);
 					response.setHeader("content-type", "application/octet-stream");
 					response.setHeader("cache-control", "no-store");
+					const call = request.headers["x-agent-infra-pi-read-call"];
+					const observed = options.piSkills?.observedReads;
+					if (observed) {
+						if (typeof call !== "string" || !/^[a-f0-9]{64}$/.test(call))
+							throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
+						observed.add(call);
+					}
 					await skillReader(path, async (chunk) => {
 						assertOpen();
 						if (!response.write(chunk))
