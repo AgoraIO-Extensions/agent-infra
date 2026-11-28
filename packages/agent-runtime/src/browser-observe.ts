@@ -419,7 +419,7 @@ export function createBrowserObserveControllerV1(input: {
 		| (() => BrowserCapabilityAvailableV1);
 	readonly controlledFixture?: BrowserControlledFixtureV1;
 	readonly readOnlyWeb?: true;
-	readonly authorizeOperatorRequest?: (page: Page) => boolean;
+	readonly authorizeOperatorRequest?: (page: Page, url: string) => boolean;
 	readonly recoveryBinding?: BrowserContextRecoveryBindingV1;
 	readonly maxTextBytes?: number;
 }) {
@@ -525,7 +525,10 @@ export function createBrowserObserveControllerV1(input: {
 				if (
 					input.readOnlyWeb &&
 					((!["GET", "HEAD", "OPTIONS"].includes(request.method()) &&
-						!input.authorizeOperatorRequest?.(request.frame().page())) ||
+						!input.authorizeOperatorRequest?.(
+							request.frame().page(),
+							request.url(),
+						)) ||
 						!admittedPage(request.frame().page()))
 				) {
 					await route.abort("blockedbyclient");
@@ -1713,6 +1716,7 @@ export function createBrowserObserveControllerV1(input: {
 		resolveElement,
 		observedSideEffect,
 		listPages,
+		activePage: (pageId: string) => pages.get(pageId)?.page,
 		recoverPage,
 		act: executeAction,
 		executeAction,

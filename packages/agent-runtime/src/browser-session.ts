@@ -95,11 +95,12 @@ export function createBrowserSessionControllerV1(input: {
 				capability: input.capability,
 				controlledFixture: input.controlledFixture,
 				readOnlyWeb: input.readOnlyWeb,
-				authorizeOperatorRequest(page) {
+				authorizeOperatorRequest(page, url) {
 					if (
 						!inOperatorAction ||
-						!currentPage() ||
-						page !== activeContext?.pages()[0]
+						!lastPage ||
+						page !== observe?.activePage(lastPage.pageId) ||
+						new URL(url).origin !== new URL(page.url()).origin
 					)
 						return false;
 					inOperatorAction();
@@ -142,8 +143,8 @@ export function createBrowserSessionControllerV1(input: {
 		currentPage,
 		clearHandoffFrame: operator.clearFrame,
 		async handoffPage(command, revalidate) {
-			const page = activeContext?.pages()[0];
 			const original = currentPage();
+			const page = original && observe?.activePage(original.pageId);
 			if (
 				!page ||
 				!original ||
@@ -155,7 +156,7 @@ export function createBrowserSessionControllerV1(input: {
 				revalidate();
 				if (
 					page.isClosed() ||
-					activeContext?.pages()[0] !== page ||
+					observe?.activePage(original.pageId) !== page ||
 					currentPage()?.pageId !== original.pageId
 				)
 					throw new Error("BROWSER_HANDOFF_PAGE_REVISION_STALE");
