@@ -22,7 +22,15 @@ import {
 } from "@agent-infra/platform-core";
 import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import {
 	workloadDesiredFixture,
 	workloadTestPolicy,
@@ -2534,9 +2542,14 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		}
 	});
 
-	it.each(["stop-first", "claim-first"] as const)(
-		"serializes never-prepared stop with first resource authorization (%s)",
-		async (order) => {
+	it.each([
+		["stop-first", false],
+		["claim-first", false],
+		["stop-first", true],
+		["claim-first", true],
+	] as const)(
+		"serializes never-prepared stop with first resource authorization (%s, Core %s)",
+		async (order, core) => {
 			const verified = await seedCapacityAgent("agent-dispatch", 8, "custom");
 			await client`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, created_at, configuration)
 			values ('agent-dispatch',4,'never-prepared',now(),${client.json(verified.verified.configuration)})`;
@@ -2570,7 +2583,9 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const store = new PostgresConversationDispatchStoreV1({
 				databaseUrl,
 				sandboxPolicy: {
-					namespace: workloadTestPolicy.namespace,
+					namespace: core
+						? "ack-community-m1-4405"
+						: workloadTestPolicy.namespace,
 					resourceConfigurationHash:
 						workloadResourceConfigurationHashV1(workloadTestPolicy),
 				},
@@ -2594,6 +2609,10 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				isAdministrator: false,
 			};
 			try {
+				vi.stubEnv(
+					"PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
+					core ? "ack-community-m1-4405" : "",
+				);
 				const created = await api.createConversation({
 					schemaVersion: 1,
 					agentId: "agent-dispatch",
@@ -2601,6 +2620,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					requestId: "unprepared-create",
 					traceId: "unprepared-create",
 				});
+				vi.stubEnv("PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE", "");
 				if (created.outcome !== "accepted") throw new Error("Expected Session");
 				const conversationId = created.result.conversationId;
 				const request = {
@@ -2690,6 +2710,9 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					await client`select status,payload from platform.outbox_items where id=${request.itemId}`;
 				if (order === "claim-first") {
 					if (!first) throw new Error("Expected first preparation");
+					expect(first.policy.podController).toBe(
+						core ? "sig-core-v1.0.12" : undefined,
+					);
 					expect(stopped?.status).toBe("pending");
 					expect(stopped?.payload.lifecycle.sourceState).toBeUndefined();
 					expect(stopped?.payload.lifecycle.source).toMatchObject({
@@ -2769,6 +2792,9 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				const prepared = await store.claimSandboxReconciliation(request);
 				if (!prepared)
 					throw new Error("Expected first authorization after restart");
+				expect(prepared.policy.podController).toBe(
+					core ? "sig-core-v1.0.12" : undefined,
+				);
 				expect(prepared).toMatchObject({
 					purpose: "prepare",
 					resourceFence: 2,
@@ -2814,6 +2840,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					await client`select count(*)::int as count from platform.conversation_executions`,
 				).toEqual([{ count: 0 }]);
 			} finally {
+				vi.unstubAllEnvs();
 				await Promise.all([
 					transaction.close(),
 					managementStore.close(),
