@@ -4,7 +4,6 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import {
 	maximumRuntimeEventReplayPageBytesV4,
 	NativeMetadataCommandsProjectionV2Schema,
@@ -27,6 +26,8 @@ import {
 	runtimeRestoreExecutionKeyRequestDigestV4,
 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
+import { browserConformanceCapability } from "./browser-conformance.test-support.js";
+import { createBrowserHandoffControllerV1 } from "./browser-handoff.js";
 import type {
 	RuntimeBrowserExecutionContextV1,
 	RuntimeDriver,
@@ -738,9 +739,35 @@ it("hands the active page back to the same Execution without creating another br
 		workloadRevision: 4,
 		imageDigest: `sha256:${"a".repeat(64)}`,
 	};
+	const runtime = {
+		...binding,
+		executionId: "execution-1",
+		subjectId: "alice",
+		browserAlive: true,
+		authorized: true,
+		capabilityVersion: 3,
+		pageRevision: 4,
+	};
+	const controller = createBrowserHandoffControllerV1({
+		binding: runtime,
+		capability: browserConformanceCapability,
+	});
+	const offered = controller.request("human_judgment", runtime);
+	const view = {
+		frameId: crypto.randomUUID(),
+		width: 320,
+		height: 200,
+		jpeg: "/9j/",
+		inputKey: "a".repeat(160),
+	};
+	const readPage = vi.fn(async (_: unknown, check: () => void) => {
+		check();
+		return view;
+	});
 	const factory = vi.fn(
 		(input: RuntimeBrowserExecutionContextFactoryInputV1) => ({
 			...input,
+			handoff: { controller, runtime: () => runtime, page: readPage },
 			close: vi.fn(async () => {}),
 		}),
 	);
@@ -799,6 +826,56 @@ it("hands the active page back to the same Execution without creating another br
 	);
 	expect(factory).toHaveBeenCalledTimes(1);
 	expect(control.mock.lastCall?.[3].browser).toBe(original);
+	const signedPage = (
+		operatorId: string,
+		handoffId: string = offered.handoffId,
+	) =>
+		signV3Fixture(
+			{
+				...base,
+				schemaVersion: 3,
+				requestId: crypto.randomUUID(),
+				hostSessionRef: accepted.hostSessionRef,
+				handoff: {
+					kind: "page" as const,
+					handoffId,
+					operatorId,
+					runtime,
+					command: { kind: "view" as const },
+				},
+			},
+			"browser.handoff",
+			{ now, purpose: "control", reason: "browser_handoff" },
+		);
+	const read = (request: ReturnType<typeof signedPage>) =>
+		f.host.browserHandoff(
+			request,
+			verifyRuntimeV2Fixture(request.grant),
+			new AbortController().signal,
+		);
+	await expect(read(signedPage("alice"))).resolves.toMatchObject({
+		record: { status: "requested" },
+	});
+	expect(readPage).not.toHaveBeenCalled();
+	controller.takeOver({
+		handoffId: offered.handoffId,
+		subjectId: "alice",
+		operatorId: "alice",
+		runtime,
+	});
+	await expect(read(signedPage("mallory"))).rejects.toThrow();
+	await expect(read(signedPage("alice", "foreign-handoff"))).rejects.toThrow();
+	expect(readPage).not.toHaveBeenCalled();
+	await expect(read(signedPage("alice"))).resolves.toMatchObject({
+		record: { operatorId: "alice", status: "active" },
+		view,
+	});
+	expect(readPage).toHaveBeenCalledTimes(1);
+	controller.revoke();
+	await expect(read(signedPage("alice"))).resolves.toMatchObject({
+		record: { status: "revoked" },
+	});
+	expect(readPage).toHaveBeenCalledTimes(1);
 	await original?.close?.();
 	await expect(
 		f.host.browserHandoff(

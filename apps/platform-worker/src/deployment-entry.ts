@@ -1470,17 +1470,15 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 ) {
 	signal.throwIfAborted();
 	if (!nativeMetadataGateway) return undefined;
+	let pageDirectory: ConversationRuntimeOptionsV2["directory"] | undefined;
 	let defaultRuntimeTarget:
 		| Parameters<
 				typeof createPlatformNativeMetadataGatewayAssemblyV1
 		  >[0]["defaultRuntimeTarget"]
 		| undefined;
-	if (
-		!nativeMetadataGateway.transport &&
-		!nativeMetadataGateway.runtimeTarget &&
-		process.env.PLATFORM_DATABASE_URL
-	) {
+	if (process.env.PLATFORM_DATABASE_URL) {
 		const deployment = await prepare(signal);
+		pageDirectory = deployment.conversation.directory;
 		defaultRuntimeTarget = {
 			workload: deployment.workload,
 			resolveConversationRuntimeHost:
@@ -1500,6 +1498,9 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 		serviceToken,
 		namespace: process.env.PLATFORM_WORKER_NAMESPACE,
 		signing,
+		...(pageDirectory
+			? { browserPage: { directory: pageDirectory, signing } }
+			: {}),
 		...(defaultRuntimeTarget ? { defaultRuntimeTarget } : {}),
 		...(process.env.PLATFORM_DATABASE_URL
 			? { databaseUrl: process.env.PLATFORM_DATABASE_URL }

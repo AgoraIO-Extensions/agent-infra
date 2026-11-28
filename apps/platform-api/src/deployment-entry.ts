@@ -532,7 +532,12 @@ export function createPlatformApiAssemblyInput() {
 				}
 			: undefined);
 	const configuredApiInput = mergeProductionPlatformApiDeploymentPortsV1({
-		apiInput,
+		apiInput: {
+			...apiInput,
+			...(nativeMetadataWorker
+				? { browserHandoffWorker: nativeMetadataWorker }
+				: {}),
+		},
 		employeeWecomAuthority,
 		...(customAgentGateway !== undefined ? { customAgentGateway } : {}),
 		...(modelSelection !== undefined ? { modelSelection } : {}),
