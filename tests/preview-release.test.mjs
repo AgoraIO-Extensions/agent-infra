@@ -11,7 +11,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { previewRelease } from "../deploy/ack/preview-release.ts";
+import {
+	preparePreviewRelease,
+	previewRelease,
+} from "../deploy/ack/preview-release.ts";
 
 const digestOf = (value) =>
 	`sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -34,11 +37,21 @@ const names = [
 ];
 const at = (minute, second = 0) =>
 	new Date(Date.UTC(2026, 0, 1, 0, minute, second)).toISOString();
+const dispatchBody = {
+	ref: "main",
+	inputs: {
+		branch: "feature/p1",
+		source_sha: sha,
+		parent_run_id: "51",
+		parent_attempt: "1",
+	},
+};
 
 function fixture(t) {
 	const temp = mkdtempSync(join(tmpdir(), "preview-release-"));
 	t.after(() => rmSync(temp, { recursive: true, force: true }));
 	const output = join(temp, "preview-release.json");
+	const parentFile = join(temp, "preview-parent-source.json");
 	const inputs = { command: "deploy", branch: "feature/p1", source_sha: sha };
 	const env = {
 		GITHUB_REPOSITORY: repository,
@@ -49,6 +62,7 @@ function fixture(t) {
 		GITHUB_WORKFLOW_REF:
 			repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
 		GITHUB_RUN_ID: "51",
+		GITHUB_RUN_ATTEMPT: "1",
 		GITHUB_WORKSPACE: temp,
 		RUNNER_TEMP: temp,
 		GITHUB_EVENT_PATH: join(temp, "event.json"),
@@ -141,6 +155,7 @@ esac\n`,
 	const replies = new Map([
 		["actions/workflows/prepare-preview-images.yml", prepareWorkflow],
 		["actions/workflows/mirror-images.yml", mirrorWorkflow],
+		["actions/runs/51", { id: 51, head_sha: main, created_at: at(0) }],
 		["actions/runs/71", prepare],
 		["actions/runs/71/attempts/1", prepare],
 		["actions/runs/81", mirror],
@@ -185,7 +200,12 @@ esac\n`,
 			};
 		});
 		replies.set(`actions/runs/${run.id}/artifacts?per_page=100`, [
-			{ artifacts: list, total_count: list.length },
+			{
+				artifacts: list,
+				get total_count() {
+					return this.artifacts.length;
+				},
+			},
 		]);
 		return list;
 	};
@@ -213,10 +233,19 @@ esac\n`,
 				dispatches.push(body);
 				return { workflow_run_id: 71 };
 			}
-			if (path.startsWith("actions/workflows/61/runs?"))
+			if (path.startsWith("actions/workflows/61/runs?")) {
+				const head = new URLSearchParams(path.split("?")[1]).get("head_sha");
 				return paginate
-					? [{ workflow_runs: [] }, { workflow_runs: prior }]
+					? [
+							{ workflow_runs: [] },
+							{
+								workflow_runs: prior.filter(
+									(run) => !head || run.head_sha === head,
+								),
+							},
+						]
 					: { workflow_runs: [] };
+			}
 			if (path.startsWith("actions/workflows/62/runs?"))
 				return [{ workflow_runs: mirrors }];
 			assert(replies.has(path), "unexpected request: " + path);
@@ -229,8 +258,35 @@ esac\n`,
 	};
 	const execute = (wait = () => assert.fail("unexpected poll")) =>
 		previewRelease(output, env, actions, wait);
+	const select = (wait = () => assert.fail("unexpected poll")) =>
+		preparePreviewRelease(parentFile, env, actions, wait);
+	const previousPrepare = () => {
+		const run = { ...prepare, id: 70 };
+		prior.push(run);
+		replies.set("actions/runs/70/attempts/1", run);
+		replies.set(
+			"actions/runs/70/attempts/1/jobs?per_page=100",
+			jobs(
+				prepareJobs[0].jobs.map((job, i) => ({
+					...job,
+					run_id: run.id,
+					id: 7000 + i,
+				})),
+			),
+		);
+		return artifacts(
+			run,
+			prepareArtifacts.map(({ name, id }) => {
+				const { file, value } = files.get(id);
+				return [name, file, structuredClone(value)];
+			}),
+		);
+	};
 	return {
 		execute,
+		select,
+		previousPrepare,
+		parentFile,
 		env,
 		output,
 		inputs,
@@ -253,9 +309,7 @@ esac\n`,
 test("a protected deploy dispatches one prepare run and writes three GHCR manifests after its automatic mirror", async (t) => {
 	const f = fixture(t);
 	await f.execute();
-	assert.deepEqual(f.dispatches, [
-		{ ref: "main", inputs: { branch: "feature/p1", source_sha: sha } },
-	]);
+	assert.deepEqual(f.dispatches, [dispatchBody]);
 	const release = JSON.parse(readFileSync(f.output, "utf8"));
 	assert.deepEqual(release.source, {
 		repository,
@@ -294,6 +348,33 @@ test("a protected deploy dispatches one prepare run and writes three GHCR manife
 	});
 });
 
+test("the parent keeps its trigger main when the selected child executes a later main", async (t) => {
+	const f = fixture(t);
+	const nextMain = "c".repeat(40);
+	await f.select();
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).mainSha, main);
+	f.prepare.head_sha = nextMain;
+	f.files.get(f.prepareArtifacts[0].id).value.mainSha = nextMain;
+	for (const job of f.replies.get(
+		"actions/runs/71/attempts/1/jobs?per_page=100",
+	)[0].jobs) {
+		job.head_sha = nextMain;
+	}
+	for (const artifact of f.prepareArtifacts)
+		artifact.workflow_run.head_sha = nextMain;
+	f.replies.get("git/ref/heads/main").object.sha = nextMain;
+	f.replies.set(`compare/${nextMain}...${nextMain}`, { status: "identical" });
+	f.replies.set(`compare/${main}...${nextMain}`, { status: "ahead" });
+	await f.execute();
+	assert.deepEqual(f.dispatches, [dispatchBody]);
+	assert.equal(JSON.parse(readFileSync(f.output)).source.sha, sha);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	await f.select();
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 71);
+	assert.deepEqual(f.dispatches, [dispatchBody]);
+});
+
 test("a second invocation follows the dispatched ID even before the source receipt can be discovered", async (t) => {
 	const f = fixture(t);
 	f.prepare.status = "queued";
@@ -304,6 +385,7 @@ test("a second invocation follows the dispatched ID even before the source recei
 		}),
 		/runner interrupted/,
 	);
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 71);
 	f.prepare.status = "completed";
 	f.prepare.conclusion = "success";
 	await f.execute();
@@ -327,6 +409,145 @@ test("a fresh runner waits for an identifiable queued child before issuing anoth
 	});
 	assert.equal(waits, 1);
 	assert.equal(f.dispatches.length, 0);
+});
+
+test("a successful prepare missing one image is skipped in favor of the next complete run", async (t) => {
+	const f = fixture(t);
+	f.previousPrepare().pop();
+	f.prior.push(f.prepare);
+	await f.select();
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 71);
+	assert.deepEqual(f.dispatches, []);
+});
+
+for (const [label, invalidate] of [
+	["missing", (_f, list) => list.pop()],
+	[
+		"expired",
+		(_f, list) => {
+			list.at(-1).expired = true;
+		},
+	],
+	["duplicate", (_f, list) => list.push(list.at(-1))],
+	[
+		"other run",
+		(_f, list) => {
+			list.at(-1).workflow_run.id = 71;
+		},
+	],
+	[
+		"wrong image SHA",
+		(f, list) => {
+			f.files.get(list.at(-1).id).value.sourceSha = main;
+		},
+	],
+	[
+		"wrong digest",
+		(f, list) => {
+			f.files.get(list.at(-1).id).value.digest = digestOf("other");
+		},
+	],
+	[
+		"non-string digest",
+		(f, list) => {
+			const image = f.files.get(list.at(-1).id).value;
+			image.digest = [image.digest];
+		},
+	],
+	[
+		"failed producer",
+		(f) => {
+			f.replies
+				.get("actions/runs/70/attempts/1/jobs?per_page=100")[0]
+				.jobs.at(-1).conclusion = "failure";
+		},
+	],
+]) {
+	test(
+		"a completed prepare with " + label + " image evidence is replaced once",
+		async (t) => {
+			const f = fixture(t);
+			const previous = f.previousPrepare();
+			invalidate(f, previous);
+			await f.select();
+			assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 71);
+			await f.execute();
+			assert.deepEqual(f.dispatches, [dispatchBody]);
+			assert.equal(JSON.parse(readFileSync(f.output)).source.releaseRun, 71);
+		},
+	);
+}
+
+test("an in-progress run with a verified source can be selected before the image jobs finish", async (t) => {
+	const f = fixture(t);
+	f.prepare.status = "in_progress";
+	f.prepare.conclusion = null;
+	f.prepareArtifacts.splice(1);
+	f.prior.push(f.prepare);
+	await f.select();
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 71);
+	assert.deepEqual(f.dispatches, []);
+});
+
+test("an indeterminate read of completed evidence cannot authorize a replacement dispatch", async (t) => {
+	const f = fixture(t);
+	const previous = f.previousPrepare();
+	const read = f.actions.read;
+	f.actions.read = (artifact, file) => {
+		if (artifact.id === previous.at(-1).id)
+			throw new Error("timeout with private details");
+		return read(artifact, file);
+	};
+	await assert.rejects(f.select(), {
+		message: "PREVIEW_PREPARE_LOOKUP_FAILED",
+	});
+	assert.deepEqual(f.dispatches, []);
+	assert.equal(existsSync(f.parentFile), false);
+	f.prior.push(f.prepare);
+	await f.select();
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 71);
+	assert.deepEqual(f.dispatches, []);
+});
+
+test("release rejects a parent receipt from another request before looking up a child", async (t) => {
+	const f = fixture(t);
+	await f.select();
+	const selected = JSON.parse(readFileSync(f.parentFile));
+	f.actions.api = () => assert.fail("unexpected GitHub request");
+	for (const changes of [
+		{ slot: "p2" },
+		{ mainSha: sha },
+		{ sourceSha: main },
+		{ branchSha256: digestOf("other").slice(7) },
+		{ branchTipSha: "invalid" },
+		{ parentRunId: 52 },
+		{ parentAttempt: 2 },
+		{ prepareRunId: "71" },
+		{ branch: "private branch" },
+	]) {
+		writeFileSync(f.parentFile, JSON.stringify({ ...selected, ...changes }));
+		await assert.rejects(f.execute(), /PREVIEW_PARENT_SOURCE_INVALID/);
+	}
+	assert.equal(existsSync(f.output), false);
+});
+
+test("a new parent attempt can replace an incomplete selection from a previous attempt", async (t) => {
+	const f = fixture(t);
+	const previous = f.previousPrepare();
+	await f.select();
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).prepareRunId, 70);
+	previous.pop();
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	await assert.rejects(f.execute(), /PREVIEW_PARENT_SOURCE_INVALID/);
+	await f.select();
+	await f.execute();
+	assert.deepEqual(f.dispatches, [
+		{
+			ref: "main",
+			inputs: { ...dispatchBody.inputs, parent_attempt: "2" },
+		},
+	]);
+	assert.equal(JSON.parse(readFileSync(f.output)).source.releaseRun, 71);
 });
 
 test("the automatic mirror job takes its upstream identity from the workflow_run event", () => {
@@ -414,7 +635,9 @@ function rerun(f) {
 test("a partial prepare rerun and an inherited mirror upload use their actual producing attempts", async (t) => {
 	const f = fixture(t);
 	rerun(f);
+	f.prior.push(f.replies.get("actions/runs/71"));
 	await f.execute();
+	assert.deepEqual(f.dispatches, []);
 	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.attempt, 2);
 });
 
@@ -450,9 +673,26 @@ test("an unknown dispatch result cannot be retried or replaced by another run", 
 		return args[2] ? { id: 71 } : reply;
 	};
 	await assert.rejects(f.execute(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+	f.prior.push(f.prepare);
 	await assert.rejects(f.execute(), /PREVIEW_DISPATCH_UNCONFIRMED/);
 	assert.equal(f.dispatches.length, 1);
+	assert.equal(existsSync(f.parentFile), false);
 	assert.equal(existsSync(f.output), false);
+});
+
+test("a timeout after submitting leaves the dispatch unconfirmed and prevents a second POST", async (t) => {
+	const f = fixture(t);
+	const api = f.actions.api;
+	f.actions.api = (...args) => {
+		const reply = api(...args);
+		if (args[2]) throw new Error("timeout with private transport details");
+		return reply;
+	};
+	await assert.rejects(f.select(), { message: "PREVIEW_DISPATCH_UNCONFIRMED" });
+	f.prior.push(f.prepare);
+	await assert.rejects(f.select(), { message: "PREVIEW_DISPATCH_UNCONFIRMED" });
+	assert.deepEqual(f.dispatches, [dispatchBody]);
+	assert.equal(existsSync(f.parentFile), false);
 });
 
 test("waits for the automatic mirror and ignores unrelated, premature and lookalike runs", async (t) => {
@@ -662,9 +902,10 @@ for (const [label, change, error] of [
 	});
 }
 
-test("the normal release CLI dispatches through the versioned API and reads digest-checked ZIPs", (t) => {
+test("the prepare CLI dispatches once and the release CLI consumes its receipt and digest-checked ZIPs", (t) => {
 	const f = fixture(t);
 	const dir = f.env.RUNNER_TEMP;
+	const stale = f.previousPrepare();
 	const payloads = Object.fromEntries(f.files);
 	const responses = join(dir, "responses.json");
 	const saveResponses = () =>
@@ -690,9 +931,16 @@ const args = process.argv.slice(2);
   } else if (key.startsWith("actions/artifacts/")) {
     assert.match(key, /^actions\\/artifacts\\/[0-9]+\\/zip$/u);
     process.stdout.write(fs.readFileSync(path.join(dir, key.split("/")[2] + ".zip")));
+  } else if (key === "actions/runs/69/artifacts?per_page=100") {
+    console.error("gh: Not Found (HTTP 404)");
+    process.exitCode = 1;
   } else {
     let reply = require("./responses.json")[key];
-    if (key.startsWith("actions/workflows/61/runs?")) reply = [{ workflow_runs: [] }];
+    if (key.startsWith("actions/workflows/61/runs?")) {
+      assert(!fs.existsSync(path.join(dir, "dispatch")), "unexpected prepare discovery after dispatch");
+      const stale = require("./responses.json")["actions/runs/70/attempts/1"];
+      reply = [{ workflow_runs: [{ ...stale, id: 69 }, stale] }];
+    }
     if (key.startsWith("actions/workflows/62/runs?")) reply = [{ workflow_runs: [require("./responses.json")["actions/runs/81"]] }];
     assert(reply);
     assert.deepEqual(args, Array.isArray(reply) ? ["--paginate", "--slurp"] : []);
@@ -702,7 +950,7 @@ const args = process.argv.slice(2);
 `,
 		{ mode: 0o700 },
 	);
-	for (const a of [...f.prepareArtifacts, ...f.mirrorArtifacts]) {
+	for (const a of [...stale, ...f.prepareArtifacts, ...f.mirrorArtifacts]) {
 		const { file, value } = payloads[a.id];
 		writeFileSync(join(dir, file), JSON.stringify(value));
 		const archive = join(dir, a.id + ".zip");
@@ -712,28 +960,52 @@ const args = process.argv.slice(2);
 		a.size_in_bytes = bytes.length;
 	}
 	saveResponses();
-	const run = () =>
+	writeFileSync(
+		join(dir, stale.at(-1).id + ".zip"),
+		"private corrupt prior image",
+	);
+	const parentFile = join(dir, "preview-parent-source.json");
+	const run = (...args) =>
 		spawnSync(
 			process.execPath,
-			[...process.execArgv, "deploy/ack/preview-release.ts", f.output],
+			[...process.execArgv, "deploy/ack/preview-release.ts", ...args],
 			{ env: f.env, encoding: "utf8" },
 		);
-	const result = run();
-	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(JSON.parse(readFileSync(join(dir, "dispatch"), "utf8")), {
-		ref: "main",
-		inputs: { branch: "feature/p1", source_sha: sha },
-	});
-	assert.deepEqual(result.stdout.trim().split("\n").map(JSON.parse), [
+	const missing = run(f.output);
+	assert.equal(missing.status, 1);
+	assert.equal(missing.stderr.trim(), "PREVIEW_PARENT_SOURCE_MISSING");
+	assert.equal(existsSync(join(dir, "dispatch")), false);
+	const selected = run("prepare", parentFile);
+	assert.equal(selected.status, 0, selected.stderr);
+	assert.deepEqual(selected.stdout.trim().split("\n").map(JSON.parse), [
+		{ prepareRun: 69, status: "unusable" },
+		{ prepareRun: 70, status: "unusable" },
 		{ prepareRun: 71, status: "selected" },
-		{
-			prepareRun: 71,
-			attempt: 1,
-			mirrorRun: 81,
-			mirrorAttempt: 1,
-			status: "passed",
-		},
 	]);
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(dir, "dispatch"), "utf8")),
+		dispatchBody,
+	);
+	assert.deepEqual(JSON.parse(readFileSync(parentFile, "utf8")), {
+		slot: "p1",
+		mainSha: main,
+		sourceSha: sha,
+		branchTipSha: sha,
+		branchSha256: digestOf("feature/p1").slice(7),
+		parentRunId: 51,
+		parentAttempt: 1,
+		prepareRunId: 71,
+	});
+	writeFileSync(join(dir, "git"), "#!/bin/sh\nexit 1\n");
+	const result = run(f.output);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(JSON.parse(result.stdout), {
+		prepareRun: 71,
+		attempt: 1,
+		mirrorRun: 81,
+		mirrorAttempt: 1,
+		status: "passed",
+	});
 	assert.equal(
 		JSON.parse(readFileSync(f.output, "utf8")).manifests["runtime-host"].images
 			.customBase.digest,
@@ -744,7 +1016,7 @@ const args = process.argv.slice(2);
 		join(dir, f.mirrorArtifacts[0].id + ".zip"),
 		"private unexpected archive data",
 	);
-	const rejected = run();
+	const rejected = run(f.output);
 	assert.equal(rejected.status, 1);
 	assert.equal(rejected.stderr.trim(), "PREVIEW_ARTIFACT_DIGEST_INVALID");
 	assert.equal(existsSync(f.output), false);
@@ -769,6 +1041,20 @@ for (const [label, change, error] of [
 		"wrong parent workflow",
 		(f) => {
 			f.env.GITHUB_WORKFLOW_REF += "@topic";
+		},
+		/PREVIEW_EXECUTOR_UNTRUSTED/,
+	],
+	[
+		"missing parent attempt",
+		(f) => {
+			delete f.env.GITHUB_RUN_ATTEMPT;
+		},
+		/PREVIEW_EXECUTOR_UNTRUSTED/,
+	],
+	[
+		"unsafe parent run ID",
+		(f) => {
+			f.env.GITHUB_RUN_ID = "9007199254740993";
 		},
 		/PREVIEW_EXECUTOR_UNTRUSTED/,
 	],

@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+const receiptLimit = 64 * 1024;
+
+export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | undefined, temp = env.RUNNER_TEMP!) {
+	const api = (path: string, flags: string[] = [], maxBuffer = 16 * 1024 * 1024) =>
+		execFileSync("gh", ["api", "--hostname", "github.com", "-H", "X-GitHub-Api-Version: 2026-03-10", ...flags, `repos/${repository}/${path}`], {
+			env: { PATH: env.PATH, HOME: env.HOME, GH_TOKEN: token },
+			timeout: 60_000, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
+		});
+	const json = (path: string, paginate = false) => JSON.parse(api(path, paginate ? ["--paginate", "--slurp"] : []).toString());
+
+	// Only an empty run-scoped listing means the producer may still be uploading.
+	function read(runId: number, name: string, member: string): string | undefined {
+		const { artifacts, total_count } = json(`actions/runs/${runId}/artifacts?name=${name}&per_page=2`);
+		assert(Array.isArray(artifacts) && (total_count === undefined || total_count === artifacts.length), "PREVIEW_ARTIFACT_INVALID");
+		if (artifacts.length === 0) return;
+		const [artifact] = artifacts;
+		assert(artifacts.length === 1 && artifact?.name === name && artifact.expired === false &&
+			Number.isSafeInteger(artifact.id) && artifact.id > 0 && (!artifact.workflow_run || artifact.workflow_run.id === runId) &&
+			Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= receiptLimit, "PREVIEW_ARTIFACT_INVALID");
+		const zip = api(`actions/artifacts/${artifact.id}/zip`, [], receiptLimit);
+		assert(`sha256:${createHash("sha256").update(zip).digest("hex")}` === artifact.digest, "PREVIEW_ARTIFACT_DIGEST_INVALID");
+		const dir = mkdtempSync(join(temp, "preview-receipt-"));
+		try {
+			const file = join(dir, "receipt.zip");
+			writeFileSync(file, zip, { mode: 0o600 });
+			const unzip = (...args: string[]) => execFileSync("unzip", args, {
+				env: { PATH: env.PATH }, timeout: 10_000, maxBuffer: receiptLimit, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert(unzip("-Z1", file) === member + "\n", "PREVIEW_ARTIFACT_INVALID");
+			return unzip("-p", file, member);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+	return { json, read };
+}

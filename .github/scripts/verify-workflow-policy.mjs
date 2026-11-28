@@ -425,19 +425,21 @@ export function validateWorkflowDocuments(workflows) {
     sameObject(step.with, {name, path, "if-no-files-found": "error"});
   const planInputs = preview?.on?.workflow_dispatch?.inputs ?? {};
   if (Object.keys(preview?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(planInputs).sort().join() !== "branch,source_sha" ||
-      Object.values(planInputs).some((input) => input.type !== "string" || input.required !== true) ||
+      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,source_sha" ||
+      ["branch", "source_sha"].some((name) => planInputs[name]?.type !== "string" || planInputs[name]?.required !== true) ||
+      ["parent_run_id", "parent_attempt"].some((name) => planInputs[name]?.type !== "string" || (planInputs[name]?.required ?? false) !== false || planInputs[name]?.default !== undefined) ||
       !sameObject(preview?.permissions, {contents: "read"}) ||
       Object.keys(preview?.jobs ?? {}).sort().join() !== "build,plan" ||
       [preview, sourcePlan, previewBuild].some((part) => part?.env || part?.environment || part?.defaults || part?.container || part?.services || part?.["continue-on-error"]) ||
-      sourcePlan?.["runs-on"] !== "ubuntu-24.04" || sourcePlan?.permissions || sourcePlan?.if ||
+      sourcePlan?.["runs-on"] !== "ubuntu-24.04" || !sameObject(sourcePlan?.permissions, {contents: "read", actions: "read"}) || sourcePlan?.if ||
       !sameObject(sourcePlan?.outputs, {source_sha: "${{ steps.plan.outputs.source_sha }}"}) ||
       planStepsPreview.length !== 5 || planStepsPreview[0]?.run !==
         'test "$GITHUB_REPOSITORY" = AgoraIO-Extensions/agent-infra\ntest "$GITHUB_REF" = refs/heads/main\ntest "$GITHUB_REF_PROTECTED" = true\n' ||
       !trustedCheckout(planStepsPreview[1]) || !safeNode(planStepsPreview[2]) ||
       planStepsPreview[3]?.id !== "plan" || planStepsPreview[3]?.run !== "node deploy/ack/preview-source.ts plan" ||
+      !sameObject(planStepsPreview[3]?.env, {GH_TOKEN: "${{ github.token }}"}) ||
       !safeUpload(planStepsPreview[4], "preview-source-${{ github.run_attempt }}", "${{ runner.temp }}/preview-source.json") ||
-      planStepsPreview.some((step) => step.env || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
+      planStepsPreview.some((step, index) => (step.env && index !== 3) || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
     errors.push("Preview source must run read-only on protected main and freeze the canonical branch source");
   }
   if (previewBuild?.needs !== "plan" || previewBuild?.if || previewBuild?.["runs-on"] !== "ubuntu-24.04" ||

@@ -8,9 +8,15 @@ on:
         type: string
         required: true
       source_sha:
-        description: Exact 40-character commit SHA on that branch containing the dispatch main HEAD
+        description: Exact 40-character commit SHA on that branch containing the triggering Deploy or Prepare main HEAD
         type: string
         required: true
+      parent_run_id:
+        description: Deploy preview run ID for a parent dispatch
+        type: string
+      parent_attempt:
+        description: Deploy preview attempt for that run
+        type: string
 permissions:
   contents: read
 
@@ -18,6 +24,9 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       source_sha: ${{ steps.plan.outputs.source_sha }}
     steps:
@@ -38,6 +47,8 @@ jobs:
           package-manager-cache: false
       - name: Verify branch and source ancestry
         id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node deploy/ack/preview-source.ts plan
       - name: Upload source receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
