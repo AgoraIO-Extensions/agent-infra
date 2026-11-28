@@ -30,6 +30,7 @@
 		"@earendil-works/pi-coding-agent": "0.99.0",
 		"@getpaseo/client": "0.17.4",
 		"@modelcontextprotocol/sdk": "1.30.0",
+		"@streamparser/json": "0.0.26",
 		"ajv": "catalog:",
 		"eventsource-parser": "3.1.0",
 		"mdast-util-from-markdown": "2.0.3",

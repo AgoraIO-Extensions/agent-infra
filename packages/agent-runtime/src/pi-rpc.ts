@@ -5,11 +5,7 @@ import {
 	type NativeProcessLaunch,
 	spawnNativeProcess,
 } from "./native-process.js";
-import {
-	type PiFrame,
-	parsePiRpcFrame,
-	piRpcMaxFrameBytes,
-} from "./pi-rpc-frame.js";
+import { type PiFrame, piJsonLines } from "./pi-rpc-frame.js";
 
 const unavailable = () => new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 
@@ -20,6 +16,7 @@ export async function openPiRpc(
 	launch: NativeProcessLaunch,
 	onEvent: (event: PiFrame) => void,
 	onExit: () => void,
+	legacyCount?: number,
 ) {
 	const owned = await spawnNativeProcess(
 		directory,
@@ -62,49 +59,33 @@ export async function openPiRpc(
 		})();
 		return closing;
 	};
-	let chunks: Buffer[] = [];
-	let size = 0;
-	owned.child.stdout.on("data", (chunk: Buffer) => {
-		let start = 0;
-		while (start < chunk.length && !disposed) {
-			try {
-				const newline = chunk.indexOf(10, start);
-				const piece = chunk.subarray(
-					start,
-					newline < 0 ? chunk.length : newline,
-				);
-				size += piece.length;
-				if (size > piRpcMaxFrameBytes) throw unavailable();
-				if (newline < 0) {
-					chunks.push(piece);
-					return;
-				}
-				const line = chunks.length
-					? Buffer.concat([...chunks, piece], size)
-					: piece;
-				chunks = [];
-				size = 0;
-				start = newline + 1;
-				const frame = parsePiRpcFrame(line);
-				if (frame.type === "response") {
-					const request =
-						typeof frame.id === "string" ? pending.get(frame.id) : undefined;
-					if (request) {
-						clearTimeout(request.timer);
-						pending.delete(String(frame.id));
-						if (frame.command !== request.command) {
-							request.reject(unavailable());
-							void close().catch(() => {});
-							return;
-						}
-						if (frame.success !== true) request.reject(unavailable());
-						else request.resolve(frame.data);
+	const lines = piJsonLines(
+		(frame) => {
+			if (disposed) return;
+			if (frame.type === "response") {
+				const request =
+					typeof frame.id === "string" ? pending.get(frame.id) : undefined;
+				if (request) {
+					clearTimeout(request.timer);
+					pending.delete(String(frame.id));
+					if (frame.command !== request.command) {
+						request.reject(unavailable());
+						void close().catch(() => {});
+						return;
 					}
-				} else onEvent(frame);
-			} catch {
-				void close().catch(() => {});
-				return;
-			}
+					if (frame.success !== true) request.reject(unavailable());
+					else request.resolve(frame.data);
+				}
+			} else onEvent(frame);
+		},
+		{ legacyCount },
+	);
+	owned.child.stdout.on("data", (chunk: Buffer) => {
+		if (disposed) return;
+		try {
+			lines.write(chunk);
+		} catch {
+			void close().catch(() => {});
 		}
 	});
 	owned.child.stdin.on("error", () => {
