@@ -5,6 +5,8 @@ import type {
 } from "@agent-infra/contracts/runtime";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { operateBrowserHandoffPage } from "../../pilot/generated/sdk.gen.js";
 
 const keys = [
@@ -140,9 +142,10 @@ export function BrowserHandoffPanel({
 		<section className="grid gap-2" aria-label="原会话浏览器">
 			{view && (
 				<>
-					<button
+					<Button
 						type="button"
-						className="w-fit max-w-full overflow-hidden rounded border"
+						variant="outline"
+						className="h-auto w-fit max-w-full overflow-hidden p-0"
 						aria-label="操作浏览器画面"
 						disabled={busy}
 						onClick={(event) => {
@@ -189,7 +192,7 @@ export function BrowserHandoffPanel({
 							alt="当前浏览器页面"
 							className="block h-auto max-w-full"
 						/>
-					</button>
+					</Button>
 					<div className="flex flex-wrap items-center gap-2">
 						<Button
 							type="button"
@@ -237,15 +240,15 @@ export function BrowserHandoffPanel({
 							}
 						}}
 					>
-						<label className="grid gap-1">
+						<Label className="grid gap-1">
 							向当前选中的控件输入
-							<input
+							<Input
 								ref={textField}
 								type="password"
 								autoComplete="off"
 								className="rounded border px-2 py-1"
 							/>
-						</label>
+						</Label>
 						<Button type="submit" variant="outline" disabled={busy}>
 							输入到原页面
 						</Button>

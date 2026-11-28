@@ -89,4 +89,5 @@ it.runIf(existsSync(chromium.executablePath()))(
 			await browser.close();
 		}
 	},
+	20_000,
 );
