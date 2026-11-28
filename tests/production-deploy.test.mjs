@@ -640,6 +640,7 @@ esac`,
 	stub(
 		"helm",
 		`[[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
+if [[ "$1" == "history" && "$LOSE_FINAL_HISTORY" == "1" && -f ${JSON.stringify(join(root, "accept-receipt.json"))} ]]; then exit 1; fi
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
@@ -1402,6 +1403,29 @@ test("the workflow entry forwards a runner cancellation to the private accept pr
 	assert.equal((await exit)[0], 1);
 	assert.equal(readFileSync(marker + ".received", "utf8"), "cleaned");
 	assert.equal(h.receipt().accept.passed, false);
+});
+
+test("#4630 failure to read the final revision keeps the original acceptance error", (t) => {
+	const h = harness({
+		helmHistoryNamespace: dedicatedHistory,
+		acceptance: true,
+		acceptExit: 1,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+			LOSE_FINAL_HISTORY: "1",
+		}),
+		1,
+	);
+	assert.equal(h.receipt().accept.passed, false);
+	assert.match(h.receipt().error, /DEPLOY_ACCEPT_FAILED/u);
+	const log = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString("utf8");
+	assert.match(log, /Final production Helm revision readback also failed/u);
 });
 
 test("a nonzero accept command overrides a passing business receipt", (t) => {

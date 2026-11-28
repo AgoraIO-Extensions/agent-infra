@@ -996,9 +996,15 @@ async function apply(context: Context): Promise<void> {
 			required(context, "verify", ["verify"]);
 			await accept(context);
 		}
-	} finally {
-		context.receipt.revisionAfter = currentRevision(context);
+	} catch (error) {
+		try {
+			context.receipt.revisionAfter = currentRevision(context);
+		} catch {
+			appendFileSync(context.log, "\nFinal production Helm revision readback also failed.\n");
+		}
+		throw error;
 	}
+	context.receipt.revisionAfter = currentRevision(context);
 }
 
 function output(context: Context, name: string, value: string): void {
