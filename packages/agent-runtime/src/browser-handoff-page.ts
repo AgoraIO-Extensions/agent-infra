@@ -6,6 +6,7 @@ import {
 	type BrowserHandoffPageViewV1,
 } from "@agent-infra/contracts/runtime";
 import type { CDPSession, ElementHandle, Page } from "playwright-core";
+import { watchHandoffEdits } from "./browser-handoff-input.js";
 
 const makeKey = promisify(generateKeyPair);
 const maskStyle =
@@ -90,56 +91,41 @@ export function createBrowserHandoffPageV1() {
 		return safe;
 	}
 
-	// Read only the form control targeted by this owner gesture. The values live in this
-	// controller until close and are used only to mask text that the page renders back.
-	async function editField(
+	function protectOrigin(page: Page, origin: string) {
+		const origins = privateOrigins.get(page) ?? new Set<string>();
+		origins.add(origin);
+		privateOrigins.set(page, origins);
+	}
+
+	async function gesture(
 		page: Page,
 		edit: () => Promise<void>,
 		revalidate: () => void,
-		multilineOnly = false,
 	) {
-		const multiline =
-			"textarea:focus,[contenteditable]:not([contenteditable=false]):focus";
-		const selector = multilineOnly ? multiline : "input:focus," + multiline;
-		for (const frame of page.frames()) {
-			const fields = await frame.locator(selector).elementHandles();
-			for (const field of fields) {
-				try {
-					if (!(await field.evaluate((node) => node.ownerDocument.hasFocus())))
-						continue;
-					const origins = privateOrigins.get(page) ?? new Set<string>();
-					origins.add(new URL(page.url()).origin);
-					privateOrigins.set(page, origins);
-					const remember = async () => {
-						const value = await field
-							.evaluate((node) => {
-								const text =
-									typeof node.value === "string" ? node.value : node.innerText;
-								return text.length <= 4096 ? text : null;
-							})
-							.catch(() => null);
-						if (
-							value === null ||
-							(value && !privateInputs.has(value) && privateInputs.size >= 128)
-						)
-							suppressObservation = true;
-						else if (value) privateInputs.add(value);
-					};
-					await remember();
-					revalidate();
-					try {
-						await edit();
-					} finally {
-						await remember();
+		const origin = new URL(page.url()).origin;
+		const edits = await watchHandoffEdits(page);
+		try {
+			revalidate();
+			await edit();
+		} finally {
+			for (const values of await edits()) {
+				if (values?.length === 0) continue;
+				protectOrigin(page, origin);
+				if (!values) {
+					protectOrigin(page, new URL(page.url()).origin);
+					suppressObservation = true;
+					continue;
+				}
+				for (const value of values) {
+					if (privateInputs.has(value)) continue;
+					if (privateInputs.size >= 128) {
+						suppressObservation = true;
+						break;
 					}
-					return;
-				} finally {
-					await field.dispose();
+					privateInputs.add(value);
 				}
 			}
 		}
-		revalidate();
-		await edit();
 	}
 
 	async function operate(
@@ -174,12 +160,13 @@ export function createBrowserHandoffPageV1() {
 					command.y >= previous.height
 				)
 					throw new Error("BROWSER_HANDOFF_FRAME_STALE");
-				await page.mouse.click(command.x, command.y);
+				await gesture(
+					page,
+					() => page.mouse.click(command.x, command.y),
+					revalidate,
+				);
 			} else if (command.kind === "key") {
-				const press = () => page.keyboard.press(command.key);
-				if (["Backspace", "Space", "Enter"].includes(command.key))
-					await editField(page, press, revalidate, command.key === "Enter");
-				else await press();
+				await gesture(page, () => page.keyboard.press(command.key), revalidate);
 			} else if (command.kind === "input") {
 				const plain = privateDecrypt(
 					{
@@ -199,10 +186,8 @@ export function createBrowserHandoffPageV1() {
 					)
 						throw new Error("BROWSER_HANDOFF_INPUT_INVALID");
 					privateInputs.add(value);
-					const origins = privateOrigins.get(page) ?? new Set<string>();
-					origins.add(new URL(page.url()).origin);
-					privateOrigins.set(page, origins);
-					await editField(
+					protectOrigin(page, new URL(page.url()).origin);
+					await gesture(
 						page,
 						() => page.keyboard.insertText(value),
 						revalidate,
