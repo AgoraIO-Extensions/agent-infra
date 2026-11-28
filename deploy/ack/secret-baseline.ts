@@ -100,7 +100,7 @@ function readCluster(kubectl: Kubectl): { files: Files; history: History; resour
 }
 
 /** Restore the baseline adopted by this Helm revision in the ephemeral deployment checkout. */
-export function restoreSecretBaseline(root: string, source: string, scoped: boolean, expectedHash: string, kubectl: Kubectl): void {
+export function restoreSecretBaseline(root: string, source: string, scoped: boolean, expectedHash: string, kubectl: Kubectl, hasMeasurementArchive = false): void {
 	const store = readCluster(kubectl);
 	const files = store && (baselineHash(store.files) === expectedHash ? store.files : store.history[expectedHash]);
 	if (!files || baselineHash(files) !== expectedHash) throw new Error("deployed secret baseline does not match the cluster copy");
@@ -122,7 +122,12 @@ export function restoreSecretBaseline(root: string, source: string, scoped: bool
 			} else unlinkSync(file);
 		}
 	}
-	clear("");
+	if (hasMeasurementArchive) {
+		// Both verified inputs are available. Rebuild the ephemeral checkout without files or
+		// links from a later release, including root evidence and generated compatibility aliases.
+		rmSync(root, { recursive: true });
+		mkdirSync(root, { mode: 0o700 });
+	} else clear("");
 	const releaseDirectory = join(root, "release-config", source);
 	if (scoped) mkdirSync(releaseDirectory, { recursive: true, mode: 0o700 });
 	else rmSync(releaseDirectory, { recursive: true, force: true });
@@ -177,8 +182,7 @@ export function syncSecretBaseline(
 			try {
 				const observed = readCluster(kubectl);
 				if (matches(observed)) record({ updated, removed, readbackVerified: true });
-				else if (observed?.resourceVersion !== stored?.resourceVersion)
-					record({ updated, removed, readbackVerified: false, writeOutcome: "unknown" });
+				else record({ updated, removed, readbackVerified: false, writeOutcome: "unknown" });
 			} catch {
 				record({ updated, removed, readbackVerified: false, writeOutcome: "unknown" });
 			}

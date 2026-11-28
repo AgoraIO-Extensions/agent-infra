@@ -487,6 +487,7 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 set -e
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
+if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
 if [[ "$2" == gate ]]; then
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
@@ -513,6 +514,7 @@ if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
 fi
 if [[ "$2" == deploy ]]; then
   test -f "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" || exit 7
+  cp "$(dirname "$0")/environments/prod/lane.json" ${JSON.stringify(join(root, "deployed-lane"))}
   cp "$(dirname "$0")/environments/prod/template-preflight.json" ${JSON.stringify(join(root, "deployed-settings"))}
   cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
@@ -633,6 +635,7 @@ esac`,
 	stub(
 		"helm",
 		`if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
+if [[ "$1" == "history" && ( "$2" != "agent-infra" || "$4" != "agent-infra" ) ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
@@ -702,7 +705,7 @@ esac`,
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
         rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
-        restore) test "$6" = "${remoteMain}" || exit 1; cp ${JSON.stringify(join(root, "deployed-settings"))} "$2/agent-infra/environments/prod/template-preflight.json" ;;
+        restore) test "$6" = "${remoteMain}" || exit 1; cp ${JSON.stringify(join(root, "deployed-lane"))} "$2/agent-infra/environments/prod/lane.json" && cp ${JSON.stringify(join(root, "deployed-settings"))} "$2/agent-infra/environments/prod/template-preflight.json" ;;
         *) exit 0 ;;
       esac ;;
 esac`,
@@ -1206,29 +1209,41 @@ test("apply refuses when main moved after the plan", (t) => {
 	assert.match(h.receipt().error, /DEPLOY_HELM_MAIN_MOVED/u);
 });
 
-test("rollback writes only after approval", (t) => {
+test("rollback binds its approved starting revision and target through private Apply", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
+	const inputs = {
+		DEPLOY_COMMAND: "rollback",
+		DEPLOY_REVISION: "111",
+		PLANNED_HELM_COMMIT: helmSha,
+	};
+	assert.equal(h.run("plan", inputs), 0);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const planned = { ...inputs, PLANNED_RELEASE: identity };
+	assert.equal(h.run("apply", { ...planned, APPROVAL_RESULT: "skipped" }), 1);
 	assert.equal(
 		h.run("apply", {
-			DEPLOY_COMMAND: "rollback",
-			DEPLOY_REVISION: "111",
-			PLANNED_HELM_COMMIT: helmSha,
-			APPROVAL_RESULT: "skipped",
+			...planned,
+			APPROVAL_RESULT: "success",
+			DEPLOY_REVISION: "110",
 		}),
 		1,
 	);
-	assert.deepEqual(h.calls(), []);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	const moved = harness({ settled: false });
+	t.after(moved.cleanup);
 	assert.equal(
-		h.run("apply", {
-			DEPLOY_COMMAND: "rollback",
-			DEPLOY_REVISION: "111",
-			PLANNED_HELM_COMMIT: helmSha,
-			APPROVAL_RESULT: "success",
-		}),
-		0,
+		moved.run("apply", { ...planned, APPROVAL_RESULT: "success" }),
+		1,
 	);
-	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111"]);
+	assert.match(moved.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.deepEqual(moved.calls(), []);
+	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111 --check"]);
+	assert.equal(h.run("apply", { ...planned, APPROVAL_RESULT: "success" }), 0);
+	assert.deepEqual(h.calls(), [
+		"deploy.sh prod rollback 111 --check",
+		"deploy.sh prod rollback 111",
+	]);
 	assert.match(h.summary(), /revert the deployment repository commits/u);
 });
 
@@ -1881,7 +1896,8 @@ for (const option of [
 		assert.equal(result.status, 1);
 		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
 		if (option === "FAIL_BASELINE_WRITE") {
-			assert.equal(h.receipt().secretBaseline, undefined);
+			assert.equal(h.receipt().secretBaseline.writeOutcome, "unknown");
+			assert.equal(h.receipt().secretBaseline.updated.length, 3);
 		} else {
 			assert.equal(h.receipt().secretBaseline.updated.length, 3);
 			assert.equal(
@@ -2473,15 +2489,53 @@ test("#4562 an unconfirmed write reports the attempted digests when readback is 
 	);
 });
 
+test("#4562 baseline digest, file layout and environment commit must be present together", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	const release = JSON.parse(h.deployedRelease());
+	for (const field of [
+		"environmentCommit",
+		"secretBaselineSha256",
+		"secretBaselineReleaseScoped",
+	]) {
+		const incomplete = { ...release };
+		delete incomplete[field];
+		h.selectDeployedRelease(JSON.stringify(incomplete));
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+		assert.match(h.receipt().error, /DEPLOY_RELEASE_INVALID/u);
+	}
+});
+
 test("#4562 standalone verify restores adopted settings and measurements before evaluating the new checkout", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
 	h.replaceSettings();
 	writeFileSync(
+		join(h.baseline, "../../environments/prod/lane.json"),
+		JSON.stringify({
+			release: "future-release",
+			namespace: "future-namespace",
+		}),
+	);
+	writeFileSync(
 		join(h.baseline, "config/worker/execution-capacity-profiles.json"),
 		"bad future profile",
 	);
+	const currentProfile = join(
+		h.baseline,
+		"config/worker/execution-capacity-profiles.json",
+	);
+	const scopedProfile = join(
+		h.baseline,
+		"release-config",
+		sourceSha,
+		"worker/execution-capacity-profiles.json",
+	);
+	rmSync(currentProfile);
+	symlinkSync(scopedProfile, currentProfile);
 	for (const removeRoot of [false, true]) {
 		if (removeRoot) rmSync(h.baseline, { recursive: true });
 		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
@@ -2526,4 +2580,60 @@ test("#4562 retrying unchanged files requires every retained rollback baseline",
 	delete store.data["history.gz"];
 	assert.throws(() => b.confirm(), /retained history/u);
 	assert.throws(() => sync([a.sha256, b.sha256]), /retained history/u);
+});
+
+test("#4562 a late server commit preserves attempted digests across the retry", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "delayed-baseline-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	mkdirSync(join(root, "material"), { recursive: true });
+	writeFileSync(join(root, "material/key"), "synthetic update");
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	for (const previous of [
+		undefined,
+		{ type: "Opaque", metadata: { resourceVersion: "7" } },
+		{
+			type: "Opaque",
+			metadata: { resourceVersion: "8" },
+			data: {
+				"files.json": Buffer.from(
+					JSON.stringify({
+						"material/key": Buffer.from("old").toString("base64"),
+						"secrets.json": encodedManifest,
+					}),
+				).toString("base64"),
+			},
+		},
+	]) {
+		let live = previous;
+		let pending;
+		let receipt;
+		let writes = 0;
+		const kube = (args, body) => {
+			if (args[0] === "get") return live ? JSON.stringify(live) : "";
+			writes++;
+			pending = JSON.parse(body);
+			pending.metadata.resourceVersion = "9";
+			throw new Error("synthetic timeout");
+		};
+		const sync = () =>
+			syncSecretBaseline(
+				root,
+				"fixture",
+				kube,
+				() => new Set(),
+				() => {},
+				(entry) => {
+					receipt = entry;
+				},
+			);
+		assert.throws(sync, /synthetic timeout/u);
+		assert.equal(receipt.writeOutcome, "unknown");
+		assert.ok(receipt.updated.some((entry) => entry.path === "material/key"));
+		live = pending;
+		sync();
+		assert.equal(receipt.readbackVerified, true);
+		assert.deepEqual(receipt.updated, []);
+		assert.equal(writes, 1);
+	}
 });
