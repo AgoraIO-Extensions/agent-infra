@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, publicEncrypt } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -91,15 +91,15 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			binding,
 			capability,
 		});
-		const screenshotAllowed = vi.fn(
+		const exportAllowed = vi.fn(
 			(
 				page: Parameters<
-					NonNullable<typeof session.assertScreenshotAllowed>
+					NonNullable<typeof session.assertFileExportAllowed>
 				>[0],
-			) => session.assertScreenshotAllowed?.(page),
+			) => session.assertFileExportAllowed?.(page),
 		);
 		const driver = createBrowserSessionDriverContextV1({
-			session: { ...session, assertScreenshotAllowed: screenshotAllowed },
+			session: { ...session, assertFileExportAllowed: exportAllowed },
 			capability,
 			binding,
 			subjectId: "owner",
@@ -179,12 +179,16 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			expect(observed.text).toContain("Page marker 4626");
 			const [input, link] = observed.elements;
 			if (!input || !link) throw new Error("browser controls missing");
-			const invoke = (kind: string, fields: Record<string, unknown> = {}) => {
+			const invoke = (
+				kind: string,
+				fields: Record<string, unknown> = {},
+				id = kind,
+			) => {
 				const request = browserConformanceRequest({
 					tool: "browser_files",
-					actionId: `action-${kind}`,
-					operationRef: `operation-${kind}`,
-					attemptRef: `attempt-${kind}`,
+					actionId: `action-${id}`,
+					operationRef: `operation-${id}`,
+					attemptRef: `attempt-${id}`,
 					arguments: { ...observed.page, kind, ...fields },
 				});
 				return driver.executeTool!(
@@ -252,13 +256,39 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			await expect(invoke("screenshot")).resolves.toMatchObject({
 				phase: "completed",
 			});
-			expect(screenshotAllowed).toHaveBeenCalledTimes(2);
+			expect(exportAllowed).toHaveBeenCalledTimes(4);
 			expect(published.get("site.txt")).toEqual(download);
 			const png = published.get(`screenshot-${observed.page.pageRevision}.png`);
 			expect(png?.subarray(0, 8)).toEqual(
 				Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
 			);
 			expect(png).toEqual(await page.screenshot({ type: "png" }));
+			const marker = "synthetic-owner-field";
+			const frame = await session.handoffPage!({ kind: "view" }, () => {});
+			const sealedText = publicEncrypt(
+				{
+					key: createPublicKey({
+						key: Buffer.from(frame.inputKey, "base64"),
+						type: "spki",
+						format: "der",
+					}),
+					oaepHash: "sha256",
+					oaepLabel: Buffer.from(frame.frameId),
+				},
+				Buffer.from(marker),
+			).toString("base64");
+			await session.handoffPage!(
+				{ kind: "input", frameId: frame.frameId, sealedText },
+				() => {},
+			);
+			const blocked = await invoke(
+				"download",
+				{ elementId: link.elementId },
+				"private-download",
+			);
+			expect(blocked.success).toBe(false);
+			expect(blocked.contentItems).toEqual([]);
+			expect(published.size).toBe(2);
 			expect(recorded).toEqual([
 				"site.txt",
 				`screenshot-${observed.page.pageRevision}.png`,

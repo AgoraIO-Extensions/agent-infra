@@ -174,7 +174,7 @@ export function createBrowserHandoffPageV1() {
 	return {
 		operate,
 		redact,
-		assertScreenshotAllowed(page: Page) {
+		assertFileExportAllowed(page: Page) {
 			if (privateOrigins.get(page)?.has(new URL(page.url()).origin))
 				throw new Error("BROWSER_HANDOFF_PRIVATE_PAGE");
 		},

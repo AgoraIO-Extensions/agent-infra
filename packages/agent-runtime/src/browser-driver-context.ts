@@ -323,10 +323,10 @@ export function createBrowserSessionDriverContextV1(input: {
 				)
 					throw new Error("BROWSER_INTERACTION_INVALID");
 				const revalidateAction =
-					fileAction && kind === "screenshot"
+					fileAction && (kind === "download" || kind === "screenshot")
 						? () => {
 								revalidate?.();
-								input.session.assertScreenshotAllowed?.(page);
+								input.session.assertFileExportAllowed?.(page);
 							}
 						: revalidate;
 				const target: BrowserElementReferenceV1 | undefined =

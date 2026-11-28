@@ -117,6 +117,9 @@ export function BrowserActivityCard({
 	);
 	const status = runtime && runtime.id === liveId ? runtime.status : undefined;
 	const unavailable = !!status && status !== "active";
+	const liveBadge = status
+		? browserHandoffStatusLabels[status === "unavailable" ? "unknown" : status]
+		: undefined;
 	if (!card || (card.phase === "idle" && !includeIdle)) return null;
 	const records =
 		recordPhases.has(card.phase) &&
@@ -151,8 +154,8 @@ export function BrowserActivityCard({
 					</div>
 				</div>
 				<div className="browser-capability-status">
-					<Badge variant="chip" tone={card.tone}>
-						{card.status}
+					<Badge variant="chip" tone={liveBadge?.tone ?? card.tone}>
+						{liveBadge?.label ?? card.status}
 					</Badge>
 				</div>
 			</div>

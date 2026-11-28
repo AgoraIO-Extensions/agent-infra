@@ -6,7 +6,9 @@ import {
 	waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { BrowserActivityCard } from "./browser-activity-card.js";
 import { BrowserHandoffPanel } from "./browser-handoff-panel.js";
+import { browserTestNow, handoffEvent } from "./browser-test-fixtures.js";
 
 const operate = vi.hoisted(() => vi.fn());
 vi.mock("../../pilot/generated/sdk.gen.js", () => ({
@@ -53,3 +55,33 @@ it("reads the current handoff again on reconnect and never resends an uncertain 
 		expect(screen.queryByRole("button", { name: "下一个控件" })).toBeNull(),
 	);
 });
+
+it.each([
+	["revoked", "已停止"],
+	["expired", "已过期"],
+	["unavailable", "待核实"],
+])(
+	"shows %s from the live Host when the timeline still says active",
+	async (status, label) => {
+		const handoffId = "handoff";
+		const handoff = handoffEvent(1, "active", { handoffId });
+		if (status === "unavailable")
+			operate.mockRejectedValue(new Error("offline"));
+		else
+			operate.mockResolvedValue({
+				data: { record: { handoffId, status } },
+			});
+		render(
+			<BrowserActivityCard
+				events={[handoff]}
+				conversationId="conversation-1"
+				executionId="execution-1"
+				browserAvailable
+				now={() => browserTestNow}
+				onCommand={vi.fn()}
+			/>,
+		);
+		await screen.findByText(label);
+		expect(screen.queryByText("已接管")).toBeNull();
+	},
+);
