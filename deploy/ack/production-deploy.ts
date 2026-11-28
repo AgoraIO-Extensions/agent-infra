@@ -460,6 +460,15 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	const command = context.inputs.command;
 
 	const history = readHistory(context, 100) ?? [];
+	delete context.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS;
+	if (writes(command)) {
+		// Resolve individual historical image receipts only if an ACS gate needs them.
+		const revisions = [...new Set([context.inputs.revision, ...history.slice().reverse().map(entry => entry.revision)]
+			.filter((revision): revision is number => Number.isSafeInteger(revision) && Number(revision) > 0))];
+		const file = join(context.work, "networkpolicy-release-revisions.json");
+		writeFileSync(file, JSON.stringify({ ...lane, revisions }), { mode: 0o600 });
+		context.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS = file;
+	}
 	let active = command === "rollback" ? history.find(entry=>entry.revision===context.inputs.revision) : history.filter((entry) => entry.status === "deployed").at(-1);
 	if (command === "status" || command === "rollback") {
 		if (active) {

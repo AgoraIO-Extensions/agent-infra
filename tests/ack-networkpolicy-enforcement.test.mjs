@@ -7,6 +7,7 @@ import {
 	mkdir,
 	mkdtemp,
 	readFile,
+	realpath,
 	rm,
 	symlink,
 	writeFile,
@@ -42,6 +43,7 @@ import {
 	workerConfigurationInputs,
 	workerConfigurationSource,
 	workerPodLabels,
+	writeNetworkPolicyEvidence,
 } from "./support/networkpolicy-evidence.mjs";
 
 // #4351 / #4383: every incomplete or mismatched input fails closed.
@@ -221,6 +223,44 @@ test("complete current evidence passes without signing field acceptance", () => 
 		"platform-auth",
 		"self-managed",
 	]);
+});
+
+test("a drained Session writer still identifies recoverable ACS allocations in unguarded releases", () => {
+	const target = renderedWorkloadPlacementV1(render(), "agent-infra");
+	const drained = structuredClone(target.worker);
+	drained.spec.replicas = 0;
+	const env = drained.spec.template.spec.containers[0].env;
+	env.push({
+		name: "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT",
+		value: JSON.stringify({ architecture: "amd64", compute: "acs" }),
+	});
+	for (const kind of ["Deployment", "ReplicaSet"]) {
+		drained.kind = kind;
+		assert.deepEqual(
+			new Set(acsRolloutBackends(target, [drained])),
+			new Set(["eci", "acs"]),
+		);
+		assert.deepEqual(acsRolloutBackends(target, [drained], [], ["eci"]), [
+			"eci",
+		]);
+		assert.deepEqual(
+			new Set(
+				acsRolloutBackends(
+					{ ...target, sessionAdmission: undefined },
+					[drained],
+					[],
+					["eci"],
+				),
+			),
+			new Set(["eci", "acs"]),
+		);
+		assert.deepEqual(
+			acsRolloutBackends({ requiredComputes: [] }, [drained]),
+			[],
+		);
+	}
+	env.pop();
+	assert.deepEqual(acsRolloutBackends(target, [drained]), ["eci"]);
 });
 
 test("retained maintenance view and check Jobs require the original ECI placement", () => {
@@ -1337,7 +1377,7 @@ process.exit(1);
 	await writeFile(renderedFile, databaseOnly);
 	assert.equal(
 		code(rollout({ ...peerEnv, KUBECTL_BIN: installedKubectl })),
-		"ACS_WORKER_PLACEMENT_UNPROVEN",
+		"EVIDENCE_REQUIRED",
 	);
 	await writeFile(
 		peerFile,
@@ -1348,7 +1388,7 @@ process.exit(1);
 	);
 	assert.equal(code(rollout(peerEnv)), "RENDERED_MANIFEST_INVALID");
 	await writeFile(peerFile, acsManifest);
-	assert.equal(code(rollout(peerEnv)), "ACS_WORKER_PLACEMENT_UNPROVEN");
+	assert.equal(code(rollout(peerEnv)), "EVIDENCE_REQUIRED");
 	await writeFile(peerFile, databaseOnly);
 	await writeFile(renderedFile, acsManifest);
 	assert.equal(code(rollout(peerEnv)), "EVIDENCE_REQUIRED");
@@ -1548,6 +1588,36 @@ ${out}
 		});
 	const forward = mountConfig(mixedManifest, f.deploymentConfig);
 	const recovery = mountConfig(f.renderedManifest, f.deploymentConfig);
+	await writeFile(renderedFile, databaseOnly);
+	await writeFile(peerFile, forward);
+	const bootstrapRecovery = rollout({ ...rolloutEnv, ...peerEnv });
+	assert.equal(bootstrapRecovery.status, 0, bootstrapRecovery.stderr);
+	const bootstrapReceipt = JSON.parse(bootstrapRecovery.stdout);
+	assert.equal(bootstrapReceipt.renderedManifestSha256, digest(databaseOnly));
+	assert.equal(bootstrapReceipt.atomicPeerManifestSha256, digest(forward));
+	assert.equal(
+		bootstrapReceipt.workerPlacementSource.renderedManifestSha256,
+		digest(forward),
+	);
+	assert.deepEqual(bootstrapReceipt.requiredComputes.sort(), ["acs", "eci"]);
+	assert.equal(
+		code(
+			rollout({
+				...rolloutEnv,
+				...peerEnv,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: evidenceFile,
+			}),
+		),
+		"COMPUTE_PLACEMENT_MISMATCH",
+	);
+	const surviving = await stub(false, {
+		"pods,deployments,replicasets/-l": { items: [acsWorker] },
+		"secret/np-gate-worker-config": { metadata: { name: "different-secret" } },
+	});
+	assert.equal(
+		code(rollout({ ...rolloutEnv, ...peerEnv, KUBECTL_BIN: surviving })),
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
 	const recoveryEvidence = join(directory, "recovery.json");
 	const both = structuredClone(mixed);
 	both.placement = {
@@ -1757,6 +1827,290 @@ else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
 			),
 		);
 	}
+});
+
+test("published historical Workers pass explicit and atomic rollback without a Docker daemon", async (t) => {
+	const directory = await realpath(
+		await mkdtemp(join(tmpdir(), "acs-published-worker-")),
+	);
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const root = join(import.meta.dirname, "..");
+	const verifier = join(directory, "verifier");
+	const gate = "deploy/ack/networkpolicy-enforcement.mjs";
+	const policy = "packages/platform-core/src/workload-network-policy.ts";
+	const real = [
+		gate,
+		policy,
+		"apps/platform-worker/Dockerfile",
+		"apps/platform-worker/package.json",
+		"apps/platform-worker/tsdown.config.ts",
+		"apps/platform-worker/src/workload-network.ts",
+		"apps/platform-worker/src/hostname-route-configuration.ts",
+		"apps/platform-worker/src/kubernetes-runtime-adapter.ts",
+		"apps/platform-worker/src/deployment-entry.ts",
+		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
+		"packages/platform-core/package.json",
+		"packages/platform-core/tsdown.config.ts",
+		"packages/platform-core/src/index.ts",
+		"deploy/release/image-mirror.ts",
+		"deploy/ack/source-checkout.ts",
+	];
+	for (const file of real) {
+		await mkdir(join(verifier, file, ".."), { recursive: true });
+		await copyFile(join(root, file), join(verifier, file));
+	}
+	for (const file of [
+		"node_modules",
+		"deploy/ack/chart",
+		"deploy/ack/active-codex-trial.ts",
+		"deploy/ack/private-input.ts",
+		"deploy/ack/configuration-source-preflight.ts",
+		"packages/platform-core/src/workload-resource-configuration.ts",
+	])
+		await symlink(join(root, file), join(verifier, file));
+	const git = (...args) =>
+		execFileSync("git", args, { cwd: verifier, encoding: "utf8" }).trim();
+	git("init", "--quiet");
+	const commit = () => {
+		git("add", "-f", "--all");
+		git(
+			"-c",
+			"user.name=Test",
+			"-c",
+			"user.email=test@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-qm",
+			"release",
+		);
+		return git("rev-parse", "HEAD");
+	};
+	const old = commit();
+	for (const file of [
+		"apps/platform-worker/src/deployment-entry.ts",
+		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
+		"apps/platform-worker/src/kubernetes-runtime-adapter.ts",
+		"packages/platform-core/src/index.ts",
+	])
+		await writeFile(
+			join(verifier, file),
+			(await readFile(join(verifier, file), "utf8")) +
+				"\nexport const unrelated = 1;\n",
+		);
+	await writeFile(join(verifier, "README.md"), "next release");
+	const current = commit();
+	const digests = {
+		[old]: "sha256:" + "b".repeat(64),
+		[current]: "sha256:" + "a".repeat(64),
+	};
+	const releases = [old, current].map((sha, i) => ({
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha,
+			releaseRun: i + 1,
+			attempt: 1,
+		},
+		manifests: {
+			"platform-amd64": {
+				schemaVersion: 1,
+				commitSha: sha,
+				platform: "linux/amd64",
+				images: {
+					platformWorker: {
+						repository:
+							"ghcr.io/agoraio-extensions/agent-infra/platform-worker",
+						digest: digests[sha],
+					},
+				},
+			},
+		},
+	}));
+	const ref = (sha) =>
+		"registry.example.test/team/platform-worker@" + digests[sha];
+	const namespace = "agent-infra";
+	const scopeFile = join(directory, "revisions.json");
+	const valuesFile = join(directory, "values.json");
+	const values = releases.map((release) => ({
+		deploymentRelease: release,
+		images: { worker: ref(release.source.sha) },
+	}));
+	await writeFile(
+		scopeFile,
+		JSON.stringify({ release: namespace, namespace, revisions: [2, 1] }),
+	);
+	await writeFile(valuesFile, JSON.stringify(values));
+	const { env, responses, rendered } = await writeNetworkPolicyEvidence(
+		directory,
+		{ namespace, namespaceUid: uid(2), kubeSystemNamespaceUid: uid(1) },
+	);
+	const evidence = JSON.parse(
+		await readFile(env.ACK_NETWORKPOLICY_EVIDENCE_FILE, "utf8"),
+	);
+	evidence.enforcer.runtime = "mixed";
+	const acsProbe = structuredClone(evidence.probes[0]);
+	Object.assign(evidence.probes[0].destination, {
+		compute: "eci",
+		instanceId: "eci-local",
+	});
+	Object.assign(acsProbe.destination, {
+		compute: "acs",
+		instanceId: "acs-local",
+	});
+	Object.assign(
+		acsProbe.policy.podLabels.target,
+		acsPodMetadataV1("acs").labels,
+	);
+	evidence.probes.push(acsProbe);
+	const manifest = (sha, source) =>
+		source.replace(/registry\.example\.test\/worker@sha256:a{64}/u, ref(sha)) +
+		"---\n" +
+		stringify({
+			kind: "Secret",
+			metadata: { name: "np-gate-worker-config" },
+			stringData: {
+				"configuration.mjs": workerConfigurationSource(
+					networkPolicyDeploymentConfig(),
+				),
+			},
+		});
+	const paths = [];
+	for (const [i, sha] of [old, current].entries()) {
+		const compute = i ? "acs" : "eci";
+		evidence.placement.computes = { agent: compute, session: "eci" };
+		evidence.placement.selectorSha256 = placementSelectorSha256V1(
+			"amd64",
+			evidence.placement.computes,
+		);
+		const proof = join(directory, "evidence-" + i);
+		const chart = join(directory, "manifest-" + i);
+		await writeFile(proof, JSON.stringify(evidence));
+		await writeFile(
+			chart,
+			manifest(
+				sha,
+				i
+					? render({ architecture: "amd64", compute, legacyUnplaced: "reject" })
+					: rendered,
+			),
+		);
+		paths.push({ proof, chart });
+	}
+	const bin = join(directory, "bin");
+	await mkdir(bin);
+	const stub = async (name, body) =>
+		writeFile(
+			join(bin, name),
+			"#!" +
+				process.execPath +
+				"\nconst fs=require('node:fs'),a=process.argv.slice(2);\n" +
+				body,
+			{ mode: 0o700 },
+		);
+	await stub(
+		"docker",
+		"fs.appendFileSync(process.env.TEST_DOCKER_LOG,'called\\n');process.exit(1)",
+	);
+	await stub(
+		"kubectl",
+		`const i=a.indexOf("get"),r=${JSON.stringify(responses)}[a[i+1]+"/"+a[i+2]];
+if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))process.exit(1)`,
+	);
+	await stub(
+		"helm",
+		`if(a.slice(0,5).join(" ")!=="get values agent-infra -n agent-infra")process.exit(1);
+console.log(JSON.stringify(JSON.parse(fs.readFileSync(process.env.TEST_VALUES))[Number(a[a.indexOf("--revision")+1])-1]));`,
+	);
+	await stub(
+		"gh",
+		`const sha=[${JSON.stringify(old)},${JSON.stringify(current)}][Number(process.env.PUBLISH_RUN_ID)-1], repo="AgoraIO-Extensions/agent-infra";
+const names=["agent-runtime-host","agent-runtime-codex","agent-runtime-claude","agent-runtime-opencode","agent-runtime-pi","custom-agent-base"];
+const platform=["web","platform-api","platform-worker","enterprise-directory-sync"], stem=["published-indexes","published-platform-indexes"];
+const output=v=>console.log(JSON.stringify(v));
+if(a[0]==="api"&&a.at(-1).includes("/attempts/"))output({id:Number(process.env.PUBLISH_RUN_ID),run_attempt:1,status:"completed",conclusion:"success",repository:{full_name:repo},head_repository:{full_name:repo},path:".github/workflows/publish-images.yml",event:"workflow_dispatch",head_branch:"main",display_title:"workflow_dispatch | publish-images | main | "+sha});
+else if(a[0]==="api"&&a.at(-1).includes("compare/"))output({status:"ahead"});
+else if(a[0]==="api"&&a.at(-1).includes("/artifacts"))output([{artifacts:stem.map(s=>({name:s+"-"+sha+"-1",expired:false,size_in_bytes:300}))}]);
+else if(a[0]==="run"&&a[1]==="download"){const s=stem.find(s=>a[a.indexOf("--name")+1]===s+"-"+sha+"-1"),dir=a[a.indexOf("--dir")+1];fs.mkdirSync(dir,{recursive:true});
+const digest=process.env.TEST_WRONG_DIGEST?"sha256:"+"0".repeat(64):${JSON.stringify(digests)}[sha];
+fs.writeFileSync(dir+"/"+s+".jsonl",(s===stem[0]?names:platform).map(n=>JSON.stringify({commitSha:sha,digest,indexDigest:digest,reference:"ghcr.io/agoraio-extensions/agent-infra/"+n+":release-"+sha,platformDigests:{"linux/amd64":digest}})).join("\\n"))}
+else process.exit(1);`,
+	);
+	const dockerLog = join(directory, "docker.log");
+	const verify = (i, paired, extra = {}) =>
+		spawnSync(process.execPath, [join(verifier, gate), "--acs-rollout"], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: bin + ":" + process.env.PATH,
+				KUBECTL_BIN: join(bin, "kubectl"),
+				ACK_NAMESPACE: namespace,
+				GITHUB_WORKSPACE: verifier,
+				AGENT_INFRA_SOURCE_WORKTREE: verifier,
+				AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: git("write-tree"),
+				AGENT_INFRA_RELEASE_FILE: "",
+				AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: scopeFile,
+				ACK_BOOTSTRAP_INPUTS_FILE: "",
+				ACK_RENDERED_MANIFEST_FILE: paths[i].chart,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: paths[i].proof,
+				ACK_ATOMIC_PEER_MANIFEST_FILE: paired ? paths[1 - i].chart : "",
+				TEST_VALUES: valuesFile,
+				TEST_DOCKER_LOG: dockerLog,
+				...extra,
+			},
+		});
+	for (const [i, paired] of [
+		[1, false],
+		[1, true],
+		[0, true],
+	]) {
+		const result = verify(i, paired);
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(JSON.parse(result.stdout).requiredComputes.sort(), [
+			"acs",
+			"eci",
+		]);
+	}
+	await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
+	assert.equal(
+		JSON.parse(verify(0, true, { TEST_WRONG_DIGEST: "1" }).stderr).code,
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
+	values[0].images.worker = ref(current);
+	await writeFile(valuesFile, JSON.stringify(values));
+	assert.equal(
+		JSON.parse(verify(0, true).stderr).code,
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
+	values[0].images.worker = ref(old);
+	await writeFile(valuesFile, JSON.stringify(values));
+	const adapter = join(
+		verifier,
+		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
+	);
+	const original = await readFile(adapter, "utf8");
+	await writeFile(
+		adapter,
+		original.replace(
+			"workerSelector: policy.workerSelector,",
+			"workerSelector: policy.platformApiSelector,",
+		),
+	);
+	commit();
+	assert.equal(
+		JSON.parse(verify(0, true).stderr).code,
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
+	await writeFile(adapter, original);
+	await writeFile(
+		join(verifier, policy),
+		(await readFile(join(verifier, policy), "utf8")) +
+			"\n// another renderer\n",
+	);
+	commit();
+	assert.equal(
+		JSON.parse(verify(0, true).stderr).code,
+		"ACS_WORKER_SOURCE_UNPROVEN",
+	);
 });
 
 test("a headless executor archive must match the real release checkout and its own files", async (t) => {

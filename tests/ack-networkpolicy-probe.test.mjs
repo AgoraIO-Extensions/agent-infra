@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -713,6 +713,145 @@ process.stdout.write(JSON.stringify({ items: process.argv.includes("nodes") ? ${
 		{ encoding: "utf8", env: { ...env, NP_PROBE_IMAGE: "node:24" } },
 	);
 	assert.equal(JSON.parse(unpinned.stderr).code, "PROBE_IMAGE_NOT_PINNED");
+});
+
+test("CLI measures an ACS atomic recovery candidate after its Workers have drained", async () => {
+	const placement = { architecture: "amd64", legacyUnplaced: "reject" };
+	const target = renderedEnforcementManifest(namespace, placement);
+	const targetDocs = parseAllDocuments(target).map((doc) => doc.toJS());
+	const peer = renderedEnforcementManifest(
+		namespace,
+		{ ...placement, compute: "acs" },
+		"amd64",
+		[],
+		"acs",
+	);
+	// Reuse the synthetic probe Pods and actual four-step recordings for both backends.
+	const h = await harness({
+		plan: {
+			renderedManifest: target,
+			workers: [targetDocs[0]],
+			liveAdmission: ["eci", "acs"],
+		},
+	});
+	for (const entry of h.plan.run.nodes) await h.runNode(entry.index);
+	h.world.state.calls.length = 0;
+	h.assemble();
+	const reads = [
+		...h.world.state.calls,
+		["get", "secret", "np-gate-worker-config", "-o", "json"],
+	];
+	const replies = Object.fromEntries(
+		reads.map((args) => [JSON.stringify(args), h.world.kubectl(args)]),
+	);
+	for (const doc of targetDocs.filter((doc) =>
+		doc.metadata.name.endsWith("-session-network-compute"),
+	)) {
+		const policy = doc.kind === "ValidatingAdmissionPolicy";
+		if (policy) {
+			doc.metadata.generation = 1;
+			doc.status = { observedGeneration: 1 };
+		}
+		const key = [
+			"get",
+			policy
+				? "validatingadmissionpolicies"
+				: "validatingadmissionpolicybindings",
+			doc.metadata.name,
+			"--ignore-not-found",
+			"-o",
+			"json",
+		];
+		replies[JSON.stringify(key)] = JSON.stringify(doc);
+	}
+	const kubectl = join(h.directory, "kubectl");
+	await writeFile(
+		kubectl,
+		`#!${process.execPath}
+const args=process.argv.slice(2);
+const raw=${JSON.stringify(replies)}[JSON.stringify(args.slice(args.indexOf("get")))];
+if(raw===undefined) process.exit(1);
+process.stdout.write(raw);
+`,
+		{ mode: 0o700 },
+	);
+	const { bootstrapInputsFile } = await workerConfigurationInputs(
+		h.directory,
+		workerConfigurationSource(h.config),
+	);
+	const rendered = join(h.directory, "target.yaml");
+	const recovery = join(h.directory, "atomic.yaml");
+	await writeFile(rendered, target);
+	await writeFile(recovery, peer);
+	const dir = join(h.directory, "paired");
+	const run = (command, path = dir, extra = {}) =>
+		spawnSync(
+			process.execPath,
+			[
+				join(import.meta.dirname, "../deploy/ack/networkpolicy-probe.mjs"),
+				command,
+				"--dir",
+				path,
+				"--run-id",
+				"abc123",
+			],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					ACK_NAMESPACE: namespace,
+					ACK_RENDERED_MANIFEST_FILE: rendered,
+					ACK_ATOMIC_PEER_MANIFEST_FILE: recovery,
+					ACK_BOOTSTRAP_INPUTS_FILE: bootstrapInputsFile,
+					ACK_CLUSTER_ID: "c0ffee0000",
+					NP_PROBE_IMAGE: image,
+					KUBECTL_BIN: kubectl,
+					...extra,
+				},
+			},
+		);
+	const planned = run("render");
+	assert.equal(planned.status, 0, planned.stderr);
+	assert.deepEqual(
+		loadRun(dir).nodes.map((n) => [n.node.name, n.compute]),
+		nodeNames.flatMap((name) => [
+			[name, "eci"],
+			[name, "acs"],
+		]),
+	);
+	await cp(join(h.dir, "results"), join(dir, "results"), { recursive: true });
+	const assembled = run("assemble");
+	assert.equal(assembled.status, 0, assembled.stderr);
+	const evidence = JSON.parse(
+		await readFile(join(dir, "evidence.json"), "utf8"),
+	);
+	assert.deepEqual(evidence.placement.computes, {
+		agent: "eci",
+		session: "eci",
+	});
+	assert.deepEqual(
+		evidence.probes.map((p) => p.destination.compute),
+		["eci", "acs", "eci", "acs"],
+	);
+	await writeFile(recovery, target);
+	assert.equal(
+		JSON.parse(run("assemble").stderr).code,
+		"INPUTS_CHANGED_SINCE_RENDER",
+	);
+	assert.equal(
+		JSON.parse(
+			run("assemble", dir, { ACK_ATOMIC_PEER_MANIFEST_FILE: "" }).stderr,
+		).code,
+		"INPUTS_CHANGED_SINCE_RENDER",
+	);
+	await writeFile(
+		recovery,
+		renderedEnforcementManifest("wrong-namespace", placement),
+	);
+	assert.equal(
+		JSON.parse(run("render", join(h.directory, "invalid")).stderr).code,
+		"RENDERED_MANIFEST_INVALID",
+	);
 });
 
 // The client runs inside a source Pod. Once the TCP handshake has completed the

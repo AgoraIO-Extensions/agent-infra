@@ -281,6 +281,7 @@ Worker 创建 Session Pod/PVC、实际回复和 SSE 回读。组件 readiness �
 不以网络或 Landlock 成功作为全部业务的共同前置；容量与算力身份仍须精确绑定。
 
 ACS 的配置和采用顺序见 [部署说明](ACK-E2E-DEPLOYMENT.md#codex-的-acs-算力配置)。
+为 `--atomic` 升级取证时，`render` 和 `assemble` 均通过 `ACK_ATOMIC_PEER_MANIFEST_FILE` 读取同一份恢复清单。探针计划涵盖恢复版本可能使用的算力，组装回执时再次核对清单摘要。
 `networkpolicy-probe.mjs` 从渲染的 Worker env 与 Session admission 读取两个算力选择，在每个
 候选虚拟节点为实际需要的 ECI / ACS 分别生成探针。ACS 标签调度可能忽略虚拟节点 hostname
 selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保持 hostname selector。两者
