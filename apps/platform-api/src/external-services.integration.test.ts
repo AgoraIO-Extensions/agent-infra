@@ -1,7 +1,10 @@
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { ExternalRuntimeResult } from "@agent-infra/contracts/pilot";
+import {
+	ExternalRuntimeResult,
+	externalRuntimeResultStreamType,
+} from "@agent-infra/contracts/pilot";
 import {
 	ExternalServiceStore,
 	migratePlatformDatabase,
@@ -14,6 +17,7 @@ import {
 	openPostgresTestClient,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { streamCompletedResult } from "../../agents-anywhere-adapter/src/execution.js";
 import { withExternalServiceClient } from "../../platform-worker/src/external-service-client.js";
 import { createExternalServiceProbe } from "../../platform-worker/src/external-service-probe.js";
 
@@ -683,6 +687,49 @@ it("reads the complete bounded personal Runtime result while keeping control-pla
 		await expect(read("/v1/executions/result")).rejects.toThrow(
 			"External service response exceeds limit",
 		);
+
+		const answer = "回复😀\t\n\u0001".repeat(120_000);
+		expect(Buffer.byteLength(answer)).toBeGreaterThan(1_048_576);
+		const original = {
+			...result,
+			workspace: { status: "unverified" as const },
+			status: "completed" as const,
+			text: answer,
+		};
+		const readStream = (stream: ReadableStream<Uint8Array> | string) =>
+			withExternalServiceClient(
+				version,
+				decryptor,
+				async (_input, init) => {
+					expect(new Headers(init?.headers).get("accept")).toContain(
+						externalRuntimeResultStreamType,
+					);
+					return new Response(stream, {
+						headers: { "content-type": externalRuntimeResultStreamType },
+					});
+				},
+				AbortSignal.timeout(5000),
+				(call) => call("/v1/executions/result", request),
+			);
+		await expect(readStream(streamCompletedResult(original))).resolves.toEqual(
+			original,
+		);
+		await expect(
+			readStream(streamCompletedResult({ ...original, executionId: "other" })),
+		).rejects.toThrow("scope");
+		const encoded = await new Response(streamCompletedResult(original)).text();
+		await expect(
+			readStream(
+				encoded.slice(0, encoded.lastIndexOf("\n", encoded.length - 2) + 1),
+			),
+		).rejects.toThrow("Incomplete");
+		await expect(readStream(encoded.replace("回复", "复回"))).rejects.toThrow(
+			"Incomplete",
+		);
+		const splitCredential = "a".repeat(16380) + endpoint.credential;
+		await expect(
+			readStream(streamCompletedResult({ ...original, text: splitCredential })),
+		).rejects.toThrow("Invalid external service response");
 	} finally {
 		await Promise.all([store.close(), endpoint.close()]);
 		await db.stop();

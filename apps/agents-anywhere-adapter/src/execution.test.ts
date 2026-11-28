@@ -252,10 +252,46 @@ it.each(["running", "error", "blocked"])(
 		expect(await read()).toMatchObject({ status: "completed", text: "reply" });
 		// No confirmed message in our turn. The later error or reply has no matching clientMessageId.
 		f.items.splice(1, 1);
-		expect(await read()).toMatchObject({ status: "running" });
+		expect(await read()).toMatchObject({ error: "outcome_unknown" });
 		f.items.splice(1);
 		expect(await read()).toMatchObject({
 			status: status === "running" ? "running" : "failed",
 		});
 	},
 );
+
+it("negotiates a recoverable long result in bounded pages for the original operation", async () => {
+	const f = fixture();
+	const answer = '答😀\n"\\\u0001'.repeat(145000);
+	const reply = f.items[1];
+	if (!reply) throw new Error("Missing original assistant message");
+	reply.content.text = answer;
+	const send = api(f.upstream);
+	await send("/v1/executions", { ...context, text: "input" });
+	const app = createAgentsAnywhereAdapter(config, f.upstream);
+	const read = () =>
+		app.request("/v1/executions/result", {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${worker}`,
+				"content-type": "application/json",
+				accept: "application/vnd.agent-infra.runtime-result.v2+ndjson",
+			},
+			body: JSON.stringify(context),
+		});
+	const result = await read();
+	expect(result.headers.get("content-type")).toContain(
+		"application/vnd.agent-infra.runtime-result.v2+ndjson",
+	);
+	const raw = await result.text();
+	expect(await (await read()).text()).toBe(raw);
+	const lines = raw.trimEnd().split("\n");
+	const header = JSON.parse(lines.shift() ?? "");
+	expect(header).toMatchObject({
+		schemaVersion: 2,
+		executionId: context.executionId,
+		textBytes: Buffer.byteLength(answer),
+	});
+	expect(lines.every((line) => Buffer.byteLength(line) < 131072)).toBe(true);
+	expect(lines.map((line) => JSON.parse(line)).join("")).toBe(answer);
+});

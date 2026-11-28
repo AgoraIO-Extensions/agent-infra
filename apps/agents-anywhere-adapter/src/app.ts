@@ -4,6 +4,7 @@ import {
 	ExternalRuntimeDirectory,
 	ExternalRuntimeResultQuery,
 	ExternalRuntimeSubmit,
+	externalRuntimeResultStreamType,
 } from "@agent-infra/contracts/pilot";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -11,6 +12,7 @@ import { z } from "zod";
 import {
 	executionAvailable,
 	executionResult,
+	streamCompletedResult,
 	submitExecution,
 } from "./execution.js";
 import { AccountDenied, configuration, nativeAccount } from "./native.js";
@@ -162,7 +164,22 @@ export function createAgentsAnywhereAdapter(
 				native,
 				request,
 			);
-			return result ? c.json(result) : c.json({ error: "not_found" }, 404);
+			if (!result) return c.json({ error: "not_found" }, 404);
+			if (result === "unknown")
+				return c.json({ error: "outcome_unknown" }, 409);
+			if (
+				result.status === "completed" &&
+				c.req
+					.header("accept")
+					?.split(",")
+					.some((type) => type.trim() === externalRuntimeResultStreamType)
+			) {
+				return c.body(streamCompletedResult(result), 200, {
+					"content-type": externalRuntimeResultStreamType,
+					vary: "Accept",
+				});
+			}
+			return c.json(result);
 		});
 	}
 	return app;

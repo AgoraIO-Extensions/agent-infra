@@ -117,6 +117,17 @@ export const ExternalRuntimeResult = z.discriminatedUnion("status", [
 	}),
 	ExternalRuntimeAccepted.extend({ status: z.literal("failed") }),
 ]);
+// Negotiated result representation: one scope/digest record, then ordered JSON string pages.
+export const externalRuntimeResultStreamType =
+	"application/vnd.agent-infra.runtime-result.v2+ndjson";
+export const externalRuntimeResultPageUnits = 16_384;
+export const externalRuntimeResultRecordBytes = 131_072;
+export const ExternalRuntimeResultHeaderV2 = ExternalRuntimeAccepted.extend({
+	schemaVersion: z.literal(2),
+	status: z.literal("completed"),
+	textBytes: z.number().int().nonnegative(),
+	sha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
 export const PersonalRuntimeBindingUpdate = z.strictObject({
 	expectedRevision: revision.or(z.literal(0)),
 	target: selectedRuntime.nullable(),

@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import {
+	ExternalRuntimeResultHeaderV2,
+	ExternalRuntimeResultQuery,
 	ExternalServiceManifest,
+	externalRuntimeResultPageUnits,
+	externalRuntimeResultRecordBytes,
+	externalRuntimeResultStreamType,
 	externalServiceOrigin,
 } from "@agent-infra/contracts/pilot";
 import { maximumRuntimeEventReplayPageBytesV4 } from "@agent-infra/contracts/runtime";
@@ -27,6 +32,90 @@ export class ExternalServiceHttpError extends Error {
 	constructor(readonly status: number) {
 		super("External service request failed");
 	}
+}
+
+// Fetch chunks and JSON records have independent boundaries, including inside UTF-8 scalars.
+async function* resultRecords(body: ReadableStream<Uint8Array>) {
+	const reader = body.getReader();
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let pieces: Uint8Array[] = [];
+	let size = 0;
+	try {
+		for (;;) {
+			const part = await reader.read();
+			if (part.done) break;
+			let offset = 0;
+			while (offset < part.value.length) {
+				const newline = part.value.indexOf(10, offset);
+				const end = newline < 0 ? part.value.length : newline;
+				const piece = part.value.subarray(offset, end);
+				size += piece.length;
+				if (size >= externalRuntimeResultRecordBytes)
+					throw new Error("External result page exceeds limit");
+				pieces.push(piece);
+				if (newline < 0) break;
+				yield JSON.parse(
+					decoder.decode(Buffer.concat(pieces, size)),
+				) as unknown;
+				pieces = [];
+				size = 0;
+				offset = end + 1;
+			}
+		}
+		if (size) throw new Error("Truncated external result");
+	} finally {
+		await reader.cancel().catch(() => {});
+	}
+}
+
+async function readResultStream(
+	body: ReadableStream<Uint8Array>,
+	input: unknown,
+) {
+	const query = ExternalRuntimeResultQuery.parse(input);
+	let header:
+		| ReturnType<typeof ExternalRuntimeResultHeaderV2.parse>
+		| undefined;
+	const parts: string[] = [];
+	const digest = createHash("sha256");
+	let bytes = 0;
+	for await (const record of resultRecords(body)) {
+		if (!header) {
+			header = ExternalRuntimeResultHeaderV2.parse(record);
+			if (
+				header.instanceId !== query.instanceId ||
+				header.subjectId !== query.subjectId ||
+				header.deviceRef !== query.deviceRef ||
+				header.runtimeRef !== query.runtimeRef ||
+				header.conversationId !== query.conversationId ||
+				header.executionId !== query.executionId ||
+				(query.sessionRef !== undefined &&
+					query.sessionRef !== header.sessionRef)
+			)
+				throw new Error("Invalid external result scope");
+		} else {
+			if (
+				typeof record !== "string" ||
+				!record.length ||
+				record.length > externalRuntimeResultPageUnits ||
+				!record.isWellFormed()
+			)
+				throw new Error("Invalid external result page");
+			bytes += Buffer.byteLength(record);
+			if (bytes > header.textBytes)
+				throw new Error("External result length mismatch");
+			digest.update(record);
+			parts.push(record);
+		}
+	}
+	if (
+		!header ||
+		bytes !== header.textBytes ||
+		digest.digest("hex") !== header.sha256
+	)
+		throw new Error("Incomplete external result");
+	const { textBytes, sha256, ...receipt } = header;
+	return { ...receipt, schemaVersion: 1, text: parts.join("") };
 }
 
 export async function withExternalServiceClient<T>(
@@ -62,11 +151,14 @@ export async function withExternalServiceClient<T>(
 			if (url.origin !== origin)
 				throw new Error("Invalid external service route");
 			signal.throwIfAborted();
+			const isResult = path === "/v1/executions/result";
 			const response = await transport(url, {
 				method: body === undefined ? "GET" : "POST",
 				headers: {
 					authorization: `Bearer ${credential}`,
-					accept: "application/json",
+					accept: isResult
+						? `${externalRuntimeResultStreamType}, application/json`
+						: "application/json",
 					...(body === undefined ? {} : { "content-type": "application/json" }),
 				},
 				...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -74,19 +166,35 @@ export async function withExternalServiceClient<T>(
 				redirect: "error",
 				credentials: "omit",
 			});
+			const streaming =
+				isResult &&
+				response.headers.get("content-type")?.split(";", 1)[0]?.trim() ===
+					externalRuntimeResultStreamType;
 			if (
 				!response.ok ||
 				response.redirected ||
 				!response.body ||
-				!/^application\/json\b/i.test(
-					response.headers.get("content-type") ?? "",
-				)
+				(!streaming &&
+					!/^application\/json\b/i.test(
+						response.headers.get("content-type") ?? "",
+					))
 			) {
 				await response.body?.cancel();
 				throw new ExternalServiceHttpError(response.status);
 			}
+			if (streaming) {
+				const result = await readResultStream(response.body, body);
+				const { text, ...scope } = result;
+				if (
+					text.includes(credential) ||
+					JSON.stringify(scope).includes(
+						JSON.stringify(credential).slice(1, -1),
+					)
+				)
+					throw new Error("Invalid external service response");
+				return result;
+			}
 			const reader = response.body.getReader();
-			const isResult = path === "/v1/executions/result";
 			const limit = isResult ? resultResponseBytes : controlResponseBytes;
 			const chunks: Uint8Array[] = [];
 			let size = 0;

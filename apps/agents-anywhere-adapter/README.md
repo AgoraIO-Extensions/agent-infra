@@ -43,3 +43,12 @@ Worker 使用单独的服务凭据。管理员在平台「外部服务」登记 
 Worker 向 `POST /v1/executions` 提交纯文本首轮任务，通过 `POST /v1/executions/result` 查询原操作。
 Adapter 用 SQLite 保存操作指纹和原生会话引用。部署应让同一实例的所有请求使用同一份数据库。
 原生创建回包丢失时保留待核实状态。Connector 明确回报工作目录并与获准项目匹配时，回执标记为已核实。
+
+当供应方时间线已有后续任务，Adapter 只返回原任务消息范围内可确认的答案。原任务的运行或终态缺少依据时，
+结果查询返回 HTTP 409 与 `outcome_unknown`，Worker 沿同一 Execution 重新核实。
+
+结果查询可同时声明接受 `application/vnd.agent-infra.runtime-result.v2+ndjson` 与 `application/json`。
+完成的答案在协商成功时使用 V2。第一行 JSON 对象包含原 Execution、Session 和工作区回执、UTF-8 正文字节数
+`textBytes` 及完整正文的 `sha256`；其后每行是一个 JSON 字符串，最多 16,384 个 UTF-16 单元。
+每条记录以换行结束。Worker 按顺序核对归属、字节数和摘要，再按原会话的正文事件契约分段保存。
+仅接受 JSON 的客户端使用原 V1 回执。供应方尚未升级时，Worker 仍接收原 V1 JSON 格式。

@@ -5,8 +5,11 @@ import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import {
 	ExternalRuntimeAccepted,
 	ExternalRuntimeResult,
+	ExternalRuntimeResultHeaderV2,
 	type ExternalRuntimeResultQuery,
 	type ExternalRuntimeSubmit,
+	externalRuntimeResultPageUnits,
+	externalRuntimeResultRecordBytes,
 } from "@agent-infra/contracts/pilot";
 import { z } from "zod";
 import { AccountDenied, type Native } from "./native.js";
@@ -311,12 +314,52 @@ export async function executionResult(
 			status: "completed",
 			text: text.join("\n"),
 		});
-	const failed =
-		index >= 0 &&
-		!laterTurn &&
-		(current.state?.status === "error" || current.state?.status === "blocked");
-	return ExternalRuntimeResult.parse({
-		...context,
-		status: failed ? "failed" : "running",
+	if (index < 0 || laterTurn) return "unknown";
+	const status = current.state?.status;
+	if (status === "error" || status === "blocked")
+		return ExternalRuntimeResult.parse({ ...context, status: "failed" });
+	if (status === "running")
+		return ExternalRuntimeResult.parse({ ...context, status: "running" });
+	return "unknown";
+}
+
+export function streamCompletedResult(
+	result: Extract<Result, { status: "completed" }>,
+) {
+	const { text, ...receipt } = result;
+	const header = ExternalRuntimeResultHeaderV2.parse({
+		...receipt,
+		schemaVersion: 2,
+		textBytes: Buffer.byteLength(text),
+		sha256: createHash("sha256").update(text).digest("hex"),
+	});
+	const first = Buffer.from(`${JSON.stringify(header)}\n`);
+	if (first.length > externalRuntimeResultRecordBytes)
+		throw Error("Result header too large");
+	let offset = 0;
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(first);
+		},
+		pull(controller) {
+			if (offset === text.length) {
+				controller.close();
+				return;
+			}
+			let end = Math.min(text.length, offset + externalRuntimeResultPageUnits);
+			// Keep the two UTF-16 units of a scalar in the same JSON page.
+			if (
+				end < text.length &&
+				text.charCodeAt(end - 1) >= 0xd800 &&
+				text.charCodeAt(end - 1) <= 0xdbff
+			)
+				end--;
+			controller.enqueue(
+				Buffer.from(`${JSON.stringify(text.slice(offset, end))}\n`),
+			);
+			offset = end;
+		},
 	});
 }
+
+type Result = z.infer<typeof ExternalRuntimeResult>;
