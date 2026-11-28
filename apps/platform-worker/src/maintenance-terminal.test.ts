@@ -231,12 +231,18 @@ describe("creator maintenance without a Conversation", () => {
 		},
 	);
 
-	it.each(["ready", "pending", "unready"] as const)(
+	it.each([
+		["ready", undefined, "acs-test123"],
+		["pending", undefined, undefined],
+		["unready", undefined, "acs-test123"],
+		["misplaced", "eci-test123", "eci-test123"],
+		["unidentified", undefined, undefined],
+	] as const)(
 		"restores ECI access after a %s ACS maintenance Pod when idle expiry is disabled",
-		async (phase) => {
+		async (phase, eciInstance, providerInstance) => {
 			const { client, options, live } = await readyMaintenanceFixture(
-				undefined,
-				"acs-test123",
+				eciInstance,
+				providerInstance,
 				"acs",
 			);
 			const name = live.metadata?.name;
@@ -246,7 +252,6 @@ describe("creator maintenance without a Conversation", () => {
 			if (phase === "pending") {
 				live.status = { phase: "Pending" };
 				delete live.spec.nodeName;
-				delete live.metadata?.annotations?.["alibabacloud.com/instance-id"];
 			} else if (phase === "unready" && live.status?.containerStatuses?.[0]) {
 				live.status.containerStatuses[0].ready = false;
 			}
@@ -280,6 +285,12 @@ describe("creator maintenance without a Conversation", () => {
 				AbortSignal.timeout(2400),
 			);
 			expect(prepared.metadata?.uid).not.toBe(live.metadata?.uid);
+			const reconnected = await prepareMaintenancePod(
+				client,
+				eci,
+				AbortSignal.timeout(2400),
+			);
+			expect(reconnected.metadata?.uid).toBe(prepared.metadata?.uid);
 			expect(
 				prepared.metadata?.annotations?.["k8s.aliyun.com/eci-instance-id"],
 			).toBe("eci-replacement");

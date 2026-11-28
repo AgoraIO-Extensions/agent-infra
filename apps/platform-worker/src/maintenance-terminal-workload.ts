@@ -381,8 +381,6 @@ export async function provisionMaintenancePod(
 			if (["Succeeded", "Failed"].includes(current.status?.phase ?? "")) {
 				await client.delete(current);
 			} else if (ready || retireAcs) {
-				if (record !== undefined && ready)
-					assertMaintenancePodCompute(current, compute);
 				const live = await client.read<V1NetworkPolicy>(
 					"NetworkPolicy",
 					policyName,
@@ -397,7 +395,11 @@ export async function provisionMaintenancePod(
 					)
 				)
 					throw new Error("Maintenance network policy mismatch");
-				if (!retireAcs) return current;
+				if (!retireAcs) {
+					if (record !== undefined)
+						assertMaintenancePodCompute(current, compute);
+					return current;
+				}
 				await client.delete(current);
 			}
 		}
