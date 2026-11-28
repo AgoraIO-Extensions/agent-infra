@@ -487,9 +487,10 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 										typeof input !== "object" ||
 										!("filePath" in input) ||
 										typeof input.filePath !== "string" ||
-										!deployment?.entries.some(
+										(!deployment?.entries.some(
 											(entry) => entry.path === input.filePath,
-										)
+										) &&
+											!deployment?.entryForReference?.(input.filePath))
 									)
 										return undefined;
 									if (

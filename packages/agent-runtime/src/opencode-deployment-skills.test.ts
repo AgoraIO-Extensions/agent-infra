@@ -116,7 +116,6 @@ it("authorizes each published reference by its original Skill, execution and con
 		hub: {
 			findSkills: () => (selected ? [{ name: "weekly-report" }] : []),
 		} as unknown as RuntimeFilesystemSkillDirectoryV1,
-		includeReferences: true,
 	});
 	const checks: RuntimeExternalActionAuthorization[] = [];
 	let active = true;
