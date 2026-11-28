@@ -318,6 +318,7 @@ async function checkPublishedView(
 	const pods: V1Pod[] = [];
 	let receipt: { claimUid: string; digest: string } | null = null;
 	let changedPod = false;
+	let pendingProjection: V1Job | undefined;
 	let issued = 0;
 	const client: WorkerKubernetesClientV1 = {
 		namespace,
@@ -337,18 +338,26 @@ async function checkPublishedView(
 			if (current.kind === "Job") {
 				++issued;
 				const job = current as V1Job;
+				const references = current.metadata.name?.startsWith("maint-refs-");
+				const expectedDigest = references || receipt ? digest : undefined;
 				expect(job.spec?.template.spec?.containers[0]?.command).toEqual([
 					"node",
 					"/app/dist/maintenance-view.mjs",
 					...(projectFlag ? [projectFlag] : []),
 					sandboxId,
-					...(nativeProject === "opencode-paseo"
-						? [receipt ? digest : "", "--skill-references"]
-						: receipt
-							? [digest]
-							: []),
+					...(expectedDigest ? [expectedDigest] : []),
+					...(references ? ["--skill-references"] : []),
 				]);
-				job.status = { conditions: [{ type: "Complete", status: "True" }] };
+				if (references) {
+					expect(nativeProject).toBe("opencode-paseo");
+					expect(job.spec?.template.spec?.volumes).toContainEqual({
+						name: "source",
+						emptyDir: {},
+					});
+				}
+				if (references && !receipt) pendingProjection = job;
+				else
+					job.status = { conditions: [{ type: "Complete", status: "True" }] };
 				const spec = structuredClone(job.spec?.template.spec);
 				if (!spec?.containers[0]?.volumeMounts?.[0])
 					throw new Error("Missing snapshot mounts");
@@ -411,11 +420,22 @@ async function checkPublishedView(
 			},
 		},
 	);
+	const jobsPerFence = nativeProject === "opencode-paseo" ? 2 : 1;
+	if (nativeProject === "opencode-paseo") {
+		await expect(views.bind(scope, 1, nativeProject)).resolves.toBe(false);
+		await expect(views.bind(scope, 1, nativeProject)).resolves.toBe(false);
+		expect(issued).toBe(2);
+		expect(receipt).toBeNull();
+		if (!pendingProjection) throw new Error("Missing reference projection Job");
+		pendingProjection.status = {
+			conditions: [{ type: "Complete", status: "True" }],
+		};
+	}
 	expect(await views.bind(scope, 1, nativeProject)).toBe(true);
 	expect(receipt).toMatchObject({ digest });
-	expect(issued).toBe(1);
+	expect(issued).toBe(jobsPerFence);
 	expect(await views.bind(scope, 2, nativeProject)).toBe(true);
-	expect(issued).toBe(2);
+	expect(issued).toBe(jobsPerFence * 2);
 	for (const key of objects.keys())
 		if (key.startsWith("Job/")) objects.delete(key);
 	expect(
@@ -427,7 +447,7 @@ async function checkPublishedView(
 			receipt: null,
 		}),
 	).toBe(false);
-	expect(issued).toBe(2);
+	expect(issued).toBe(jobsPerFence * 2);
 	changedPod = true;
 	await expect(views.bind(scope, 3, nativeProject)).rejects.toThrow(
 		"Invalid maintenance snapshot Pod",
