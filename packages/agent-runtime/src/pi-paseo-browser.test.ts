@@ -82,12 +82,14 @@ function reply(
 	);
 }
 
-async function runPiReport(withSkill: boolean) {
+async function runPiReport(withSkill: boolean, workspaceRead = false) {
 	const root = await realpath(
 		await mkdtemp(join(tmpdir(), "pi-browser-report-")),
 	);
 	const cwd = join(root, "workspace");
 	const config = join(root, "config");
+	const workspaceMarker = randomUUID();
+	const workspaceFile = join(cwd, "input.txt");
 	const skillPath = join(root, ".agents", "skills", "report", "SKILL.md");
 	const readSkill = vi.fn(
 		async (path: string, send: (chunk: Buffer) => Promise<void>) => {
@@ -164,6 +166,7 @@ async function runPiReport(withSkill: boolean) {
 	let calls = 0;
 	const catalogs: string[][] = [];
 	let observedByModel = false;
+	let workspaceReadByModel = false;
 	let skillReadByModel = false;
 	const relay = createServer(async (request, response) => {
 		const chunks: Buffer[] = [];
@@ -173,10 +176,14 @@ async function runPiReport(withSkill: boolean) {
 			message.tools?.map((tool: { name: string }) => tool.name).sort() ?? [],
 		);
 		const last = JSON.stringify(message.messages?.at(-1));
+		if (last?.includes(workspaceMarker)) workspaceReadByModel = true;
 		if (last?.includes("Use the observed value.")) skillReadByModel = true;
 		if (clickedValue && last?.includes(clickedValue)) observedByModel = true;
 		const plan: (ToolCall | string)[] = [
 			...(withSkill ? [{ name: "read", input: { path: skillPath } }] : []),
+			...(workspaceRead
+				? [{ name: "read", input: { path: workspaceFile } }]
+				: []),
 			{ name: `${prefix}navigate`, input: { url: "https://example.test/" } },
 			{ name: `${prefix}observe`, input: page },
 			{
@@ -208,6 +215,7 @@ async function runPiReport(withSkill: boolean) {
 		if (!address || typeof address === "string")
 			throw new Error("Missing test relay");
 		await Promise.all([mkdir(cwd), mkdir(config)]);
+		if (workspaceRead) await writeFile(workspaceFile, workspaceMarker);
 		const folders = withSkill ? ["report"] : [];
 		if (withSkill) {
 			const folder = join(root, ".agents", "skills", "report");
@@ -226,6 +234,7 @@ async function runPiReport(withSkill: boolean) {
 			admit: vi.fn(),
 			openRequest: authorizeModel,
 			permittedClientTools: piPaseoBrowserTools(gateway.permit.operations),
+			piWorkspaceRead: workspaceRead,
 			...(withSkill ? { piSkills: { folders, read: readSkill } } : {}),
 		});
 		await writePiConfiguration(
@@ -237,12 +246,15 @@ async function runPiReport(withSkill: boolean) {
 			false,
 		);
 		const pi = await verifyPiInstallation();
-		const launch = piPaseoBrowserLaunch(gateway.permit, withSkill);
+		const launch = piPaseoBrowserLaunch(
+			gateway.permit,
+			withSkill || workspaceRead,
+		);
 		const printing = promisify(execFile)(
 			pi.executable,
 			[
 				pi.cli,
-				...(await piPodArguments(folders, root, launch.args)),
+				...(await piPodArguments(folders, root, workspaceRead, launch.args)),
 				"--no-session",
 				"--print",
 				"Use the test page and deliver a text report.",
@@ -255,6 +267,7 @@ async function runPiReport(withSkill: boolean) {
 					HOME: root,
 					PI_CODING_AGENT_DIR: config,
 					AGENT_INFRA_PI_WORKSPACE: cwd,
+					...(workspaceRead ? { AGENT_INFRA_PI_WORKSPACE_READ: "true" } : {}),
 					AGENT_INFRA_PI_MODEL_TOKEN: transport.modelAccess.credential,
 					...(withSkill
 						? {
@@ -273,12 +286,13 @@ async function runPiReport(withSkill: boolean) {
 			withSkill ? [skillPath] : [],
 		);
 		expect(skillReadByModel).toBe(withSkill);
+		expect(workspaceReadByModel).toBe(workspaceRead);
 		expect(catalogs[0]).toEqual(
 			["interact", "navigate", "observe"]
 				.map((name) => prefix + name)
 				.concat(
 					"mcp__agent-infra-browser__write_report",
-					...(withSkill ? ["read"] : []),
+					...(withSkill || workspaceRead ? ["read"] : []),
 				),
 		);
 		expect(actions).toEqual([
@@ -335,8 +349,12 @@ async function runPiReport(withSkill: boolean) {
 	}
 }
 
-it.each([false, true])(
-	"installed Pi saves the observed value with deployment Skills enabled=%s",
+it.each([
+	[false, false],
+	[true, false],
+	[false, true],
+])(
+	"installed Pi saves the observed value with deployment Skills=%s and workspace reader=%s",
 	runPiReport,
 	35_000,
 );

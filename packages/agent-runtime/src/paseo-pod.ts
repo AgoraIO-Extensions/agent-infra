@@ -57,6 +57,7 @@ const requestSchema = z.strictObject({
 		})
 		.optional(),
 	piSkills: z.literal(true).optional(),
+	piWorkspaceRead: z.literal(true).optional(),
 	openCodeSkills: z.literal(true).optional(),
 	proxyPort: z.number().int().min(1).max(65535),
 	proxyToken: z.string().regex(/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/),
@@ -123,13 +124,16 @@ async function fetchSkillFolders(
 export async function piPodArguments(
 	folders: readonly string[] = [],
 	root = piDeploymentFiles,
+	workspaceRead = false,
 	browserArgs?: readonly string[],
 ) {
 	const instructions = await deploymentInstructions(root);
 	return [
 		...(browserArgs ??
-			(folders.length ? ["--no-builtin-tools"] : ["--no-tools"])),
-		...(folders.length
+			(folders.length || workspaceRead
+				? ["--no-builtin-tools"]
+				: ["--no-tools"])),
+		...(folders.length || workspaceRead
 			? [
 					"--extension",
 					fileURLToPath(new URL("../dist/pi-skill-read.mjs", import.meta.url)),
@@ -292,6 +296,7 @@ export async function openPiPodDaemon(input: {
 	textOnly?: boolean;
 	browser?: PiPaseoBrowserPermit;
 	piSkills?: boolean;
+	piWorkspaceRead?: boolean;
 	openCodeSkills?: boolean;
 	sessionRef: string;
 	model: string;
@@ -311,6 +316,7 @@ export async function openPiPodDaemon(input: {
 		...(input.textOnly ? { textOnly: true } : {}),
 		...(input.browser ? { browser: input.browser } : {}),
 		...(input.piSkills ? { piSkills: true } : {}),
+		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
 		...(input.openCodeSkills ? { openCodeSkills: true } : {}),
 		proxyPort: Number(endpoint.port),
 		proxyToken: input.proxyToken,
@@ -500,7 +506,10 @@ export async function runPaseoPodCompanion(
 			provider = "pi";
 			const browser =
 				permit.browser &&
-				piPaseoBrowserLaunch(permit.browser, Boolean(permit.piSkills));
+				piPaseoBrowserLaunch(
+					permit.browser,
+					Boolean(permit.piSkills || permit.piWorkspaceRead),
+				);
 			command = [
 				pi.executable,
 				pi.cli,
@@ -509,6 +518,7 @@ export async function runPaseoPodCompanion(
 						? await fetchPiSkillFolders(endpoint, permit.proxyToken)
 						: [],
 					piDeploymentFiles,
+					permit.piWorkspaceRead,
 					browser?.args,
 				)),
 			];
@@ -520,6 +530,9 @@ export async function runPaseoPodCompanion(
 				AGENT_INFRA_PI_WORKSPACE: cwd,
 				AGENT_INFRA_PI_MODEL_TOKEN: permit.proxyToken,
 				...browser?.env,
+				...(permit.piWorkspaceRead
+					? { AGENT_INFRA_PI_WORKSPACE_READ: "true" }
+					: {}),
 				...(permit.piSkills
 					? { AGENT_INFRA_PI_SKILL_READER: `${endpoint}/pi/skill-read` }
 					: {}),

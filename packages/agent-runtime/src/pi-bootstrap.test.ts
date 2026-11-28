@@ -259,3 +259,15 @@ it("launches the Pi SDK with only the browser operations verified for this execu
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+it("enables only the native reader for a bound workspace without deployment Skills", async () => {
+	const { piPodArguments } = await import("./paseo-pod.js");
+	const ordinary = await piPodArguments([], undefined, true);
+	expect(ordinary).toContain("--no-builtin-tools");
+	expect(ordinary).not.toContain("--no-tools");
+	expect(ordinary).not.toContain("--skill");
+	expect(ordinary.filter((argument) => argument.endsWith(".mjs"))).toHaveLength(
+		1,
+	);
+	expect(await piPodArguments([])).toContain("--no-tools");
+});

@@ -142,6 +142,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				endTurn: () => void;
 				onUnknown: () => Promise<void>;
 				deploymentSkills?: Awaited<ReturnType<typeof openPiDeploymentSkills>>;
+				workspaceRead: boolean;
+				observedSkillReads?: Set<string>;
 			}?,
 		]
 	) => Promise<
@@ -166,7 +168,14 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			: piNativeSkillArguments(options.skillDirectory);
 		const nativeSkillEnabled = nativeSkillArguments.includes("--skill");
 		const sdkBrowser =
-			sdkSession?.browser && piPaseoBrowserLaunch(sdkSession.browser);
+			sdkSession?.browser &&
+			piPaseoBrowserLaunch(
+				sdkSession.browser,
+				!!(
+					sdkSession.workspaceRead ||
+					sdkSession.deploymentSkills?.folders.length
+				),
+			);
 		const transport = await openRuntimeMessagesTransport({
 			...option,
 			effort: selection.reasoningLevel,
@@ -180,6 +189,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			...(sdkSession && options.authorizeModelAction
 				? {
 						...(!sdkSession.browser &&
+						!sdkSession.workspaceRead &&
 						!sdkSession.deploymentSkills?.folders.length
 							? { textOnly: true as const }
 							: {}),
@@ -195,6 +205,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							? {
 									piSkills: {
 										folders: sdkSession.deploymentSkills.folders,
+										observedReads: sdkSession.observedSkillReads,
 										read: piSessionSkillReader(
 											sdkSession.deploymentSkills,
 											sdkSession.session,
@@ -203,6 +214,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 									},
 								}
 							: {}),
+						piWorkspaceRead: sdkSession.workspaceRead,
 						openRequest: paseoModelRequest(
 							sdkSession.session,
 							createPaseoModelAuthorizer(
@@ -345,6 +357,16 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 									options.authorizeToolAction,
 								)
 							: undefined;
+						const workspaceRead = !!(
+							deploymentSkills &&
+							session.ordinaryTurn &&
+							session.executionId &&
+							session.recordOperationFact
+						);
+						const observedSkillReads =
+							deploymentSkills?.folders.length && workspaceRead
+								? new Set<string>()
+								: undefined;
 						const scopedLaunch = await launch(
 							session.directory,
 							session.selection,
@@ -356,6 +378,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								session,
 								...(browser ? { browser: browser.permit } : {}),
 								deploymentSkills,
+								workspaceRead,
+								observedSkillReads,
 								onUnknown: async () => {
 									if (await native?.handleCancellationStreamLoss()) return;
 									modelUnknown.resolve();
@@ -395,6 +419,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										proxyToken: scopedLaunch.modelAccess.credential,
 										...(browser ? { browser: browser.permit } : {}),
 										piSkills: Boolean(deploymentSkills?.folders.length),
+										piWorkspaceRead: workspaceRead,
 									})
 								: await launchPaseoDaemon({
 										directory: session.directory,
@@ -418,6 +443,9 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								close,
 								exited: Promise.race([daemon.exited, modelUnknown.promise]),
 								hasConfirmedModelTurn: () => confirmed,
+								piWorkspaceRead: workspaceRead
+									? { observedSkillReads }
+									: undefined,
 							});
 							const browserSession = native;
 							return {

@@ -63,6 +63,7 @@ export async function persistSessionSandboxManagementIntents(
 				schemaVersion?: unknown;
 				conversationId?: unknown;
 				sessionGeneration?: unknown;
+				podController?: unknown;
 				lifecycle?: SessionSandboxLifecycleV1;
 				sourceSnapshot?: SessionSandboxSourceV1;
 				deployment?: unknown;
@@ -92,7 +93,8 @@ export async function persistSessionSandboxManagementIntents(
 				intent.payload.schemaVersion === 1 &&
 				intent.payload.conversationId === id &&
 				intent.payload.sessionGeneration === sandbox.generation &&
-				Object.keys(intent.payload).length === 3
+				Object.keys(intent.payload).length ===
+					(intent.payload.podController === "sig-core-v1.0.12" ? 4 : 3)
 					? {
 							status: intent.status,
 							attemptCount: intent.attempt_count,
@@ -104,6 +106,7 @@ export async function persistSessionSandboxManagementIntents(
 			schemaVersion: 1,
 			conversationId: id,
 			sessionGeneration: sandbox.generation,
+			podController: intent?.payload.podController,
 			lifecycle: next.lifecycle,
 			deployment: intent?.payload.deployment ?? null,
 			modelProjection: intent?.payload.modelProjection ?? null,
