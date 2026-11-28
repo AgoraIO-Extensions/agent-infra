@@ -364,7 +364,21 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 	});
 	const phases: string[] = [];
 	const recordBrowserEvent = vi.fn();
-	const executeTool = vi.fn();
+	let releasePage!: () => void;
+	const previousPage = new Promise<void>((resolve) => {
+		releasePage = resolve;
+	});
+	const executeTool = vi.fn(
+		async (request: RuntimeBrowserToolExecutionRequestV1) => {
+			await previousPage;
+			return {
+				...request,
+				phase: "completed" as const,
+				success: true,
+				contentItems: [],
+			};
+		},
+	);
 	const gateway = await openPiPaseoBrowser(
 		{
 			directory: "/test",
@@ -409,10 +423,22 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 				},
 			),
 		);
+		const earlier = client.callTool({
+			name: "browser_observe",
+			arguments: page,
+		});
+		await vi.waitFor(() => expect(executeTool).toHaveBeenCalledOnce());
 		const pending = client.callTool({
 			name: "browser_handoff",
 			arguments: { reason: "human_judgment" },
 		});
+		await vi.waitFor(() =>
+			expect(phases.filter((phase) => phase === "started")).toHaveLength(2),
+		);
+		const prematureRequest = recordBrowserEvent.mock.calls.length;
+		releasePage();
+		await earlier;
+		expect(prematureRequest).toBe(0);
 		await vi.waitFor(() => expect(recordBrowserEvent).toHaveBeenCalledOnce());
 		const record = controller.snapshot();
 		if (!record) throw new Error("Missing handoff");
@@ -442,7 +468,7 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 			arguments: page,
 		});
 		expect(paused.isError).toBe(true);
-		expect(executeTool).not.toHaveBeenCalled();
+		expect(executeTool).toHaveBeenCalledOnce();
 		page.pageRevision++;
 		controller.returnToAgent({
 			...owner,

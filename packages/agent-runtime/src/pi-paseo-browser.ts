@@ -152,6 +152,10 @@ export async function openPiPaseoBrowser(
 			throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	};
 
+	// A Playwright gesture that is already waiting for its target must finish before
+	// the owner sees a takeover request. New agent operations cannot join this drain.
+	const activeOperations = new Set<Promise<void>>();
+	let enteringHandoff = false;
 	type ToolFact = Extract<RuntimeOperationFactV2, { kind: "tool" }>;
 	const runTool = async <T>(
 		fact: Pick<ToolFact, "toolId" | "operationRef" | "attemptRef" | "browser">,
@@ -167,6 +171,9 @@ export async function openPiPaseoBrowser(
 		const base = { ...fact, kind: "tool" as const };
 		await record({ ...base, phase: "intent" });
 		let dispatched = false;
+		let requestedHandoff = false;
+		let release: (() => void) | undefined;
+		let running: Promise<void> | undefined;
 		let startedAt: string | undefined;
 		try {
 			const grant = await authorize({
@@ -187,6 +194,20 @@ export async function openPiPaseoBrowser(
 			assertCurrent();
 			revalidateGrant();
 			context.handoff?.controller.assertAgentAccess();
+			if (enteringHandoff) throw new Error("BROWSER_HANDOFF_AGENT_PAUSED");
+			if (fact.toolId === "browser:browser_handoff") {
+				enteringHandoff = true;
+				requestedHandoff = true;
+				await Promise.all(activeOperations);
+				signal.throwIfAborted();
+				assertCurrent();
+				revalidateGrant();
+			} else {
+				running = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				activeOperations.add(running);
+			}
 			dispatched = true;
 			const result = await dispatch(() => {
 				signal.throwIfAborted();
@@ -222,6 +243,10 @@ export async function openPiPaseoBrowser(
 				if (dispatched) await session.markUnknown?.();
 			}
 			throw error;
+		} finally {
+			if (requestedHandoff) enteringHandoff = false;
+			if (running) activeOperations.delete(running);
+			release?.();
 		}
 	};
 	const gateway = await createBrowserMcpGatewayV1({
