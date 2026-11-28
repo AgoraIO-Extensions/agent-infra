@@ -308,3 +308,17 @@ test("missing or unreadable marker rechecks the named namespace when a destroy r
 		/PREVIEW_STATUS_UNAVAILABLE/,
 	);
 });
+
+test("a compound Unicode Git branch can be read from the private slot and identified by its public fingerprint", (t) => {
+	const branch = "feature/👩‍💻";
+	const state = run(t, {
+		namespace,
+		names,
+		secret: { ...secret, data: { ...secret.data, branch: field(branch) } },
+	}).result;
+	assert.equal(
+		state.branchSha256,
+		createHash("sha256").update(branch).digest("hex"),
+	);
+	assert.equal(state.sourceSha, sha);
+});
