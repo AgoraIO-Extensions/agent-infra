@@ -16,6 +16,7 @@ import { client as defaultClient } from "../../pilot/generated/client.gen.js";
 import type { FileLimitsV1 } from "../../pilot/generated/index.js";
 import {
 	describeConversationFile,
+	hasCurrentFileLimits,
 	uploadConversationFile,
 } from "./conversation-file-transfer.js";
 import {
@@ -125,7 +126,7 @@ export function useSkillControlFiles({
 				return;
 			}
 			// 区块在限制不接受 text/plain 时不提供入口；这里仍按同一条件拒绝，不创建上传。
-			if (!limits || !acceptsControlFiles(limits)) return;
+			if (!hasCurrentFileLimits(limits) || !acceptsControlFiles(limits)) return;
 			setError(undefined);
 			for (const file of selected) {
 				const entry: SkillControlFileEntry = {
@@ -152,7 +153,13 @@ export function useSkillControlFiles({
 	const retry = useCallback(
 		(localId: string) => {
 			const entry = entries.find((item) => item.localId === localId);
-			if (!entry || !limits || !uploadRowRetryable(entry)) return;
+			if (
+				!entry ||
+				!hasCurrentFileLimits(limits) ||
+				!acceptsControlFiles(limits) ||
+				!uploadRowRetryable(entry)
+			)
+				return;
 			void transfer(entry, limits);
 		},
 		[entries, limits, transfer],

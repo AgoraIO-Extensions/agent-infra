@@ -26,6 +26,7 @@ import {
 } from "../../pilot/generated/sdk.gen.js";
 import {
 	describeConversationFile,
+	hasCurrentFileLimits,
 	uploadConversationFile,
 } from "./conversation-file-transfer.js";
 import {
@@ -129,44 +130,75 @@ export function useConversationFiles({
 	const controllers = useRef(new Map<string, AbortController>());
 	const previewUrls = useRef(new Map<string, string>());
 
-	const refreshLimits = useCallback(
-		async (signal?: AbortSignal) => {
-			if (!attachmentsEnabled || !conversationId) return undefined;
-			// An unreadable, mismatched or failed response keeps upload closed.
-			const failClosed = () => {
-				setLimits(undefined);
-				setLimitsError(true);
-				return undefined;
-			};
+	const refreshLimits = useRef<() => Promise<FileLimitsV1 | undefined>>(null);
+
+	useEffect(() => {
+		setLimits(undefined);
+		setLimitsError(false);
+		if (!attachmentsEnabled || !conversationId) return;
+		const controller = new AbortController();
+		let timer: number;
+		let pending: Promise<FileLimitsV1 | undefined> | undefined;
+
+		function scheduleExpiry(expiresAt: number) {
+			// Browser timers take a signed 32-bit delay. Longer declarations may span multiple timers.
+			timer = window.setTimeout(
+				() => {
+					if (Date.now() < expiresAt) scheduleExpiry(expiresAt);
+					else void refresh();
+				},
+				Math.min(Math.max(0, expiresAt - Date.now()), 2_147_483_647),
+			);
+		}
+
+		async function read() {
+			window.clearTimeout(timer);
+			setLimits(undefined);
+			setLimitsError(false);
+			let limits: FileLimitsV1 | undefined;
 			try {
 				const result = await readFileLimits({
 					client,
 					path: { conversationId },
 					responseStyle: "fields",
 					throwOnError: false,
-					signal,
+					signal: controller.signal,
 				});
-				if (signal?.aborted) return undefined;
-				if (!result.data || result.response?.status !== 200)
-					return failClosed();
 				const parsed = FileLimitsV1Schema.safeParse(result.data);
-				if (!parsed.success) return failClosed();
-				setLimits(parsed.data);
-				setLimitsError(false);
-				return parsed.data;
+				if (
+					result.response?.status === 200 &&
+					parsed.success &&
+					hasCurrentFileLimits(parsed.data)
+				)
+					limits = parsed.data;
 			} catch {
-				if (signal?.aborted) return undefined;
-				return failClosed();
+				// An unreadable response leaves the picker closed.
 			}
-		},
-		[attachmentsEnabled, client, conversationId],
-	);
+			if (controller.signal.aborted) return undefined;
+			setLimits(limits);
+			setLimitsError(!limits);
+			if (limits) scheduleExpiry(Date.parse(limits.expiresAt));
+			return limits;
+		}
+
+		function refresh() {
+			pending ??= read().finally(() => {
+				pending = undefined;
+			});
+			return pending;
+		}
+		refreshLimits.current = refresh;
+		void refresh();
+		return () => {
+			controller.abort();
+			window.clearTimeout(timer);
+			refreshLimits.current = null;
+		};
+	}, [attachmentsEnabled, client, conversationId]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset transfer state when the conversation scope changes
 	useEffect(() => {
 		setUploads([]);
-		setLimits(undefined);
-		setLimitsError(false);
 		return () => {
 			for (const controller of controllers.current.values()) controller.abort();
 			controllers.current.clear();
@@ -174,13 +206,6 @@ export function useConversationFiles({
 			previewUrls.current.clear();
 		};
 	}, [conversationId]);
-	// The picker stays disabled until the current limits are known, so read them
-	// once per conversation scope instead of on the first file selection.
-	useEffect(() => {
-		const controller = new AbortController();
-		void refreshLimits(controller.signal);
-		return () => controller.abort();
-	}, [refreshLimits]);
 	const updateUpload = useCallback(
 		(localId: string, patch: Partial<ConversationUpload>) => {
 			setUploads((current) =>
@@ -231,10 +256,14 @@ export function useConversationFiles({
 	);
 
 	const addFiles = useCallback(
-		async (selected: readonly File[]) => {
-			if (!attachmentsEnabled || !conversationId || !selected.length) return;
-			const fileLimits = limits ?? (await refreshLimits());
-			if (!fileLimits) return;
+		(selected: readonly File[]) => {
+			if (
+				!attachmentsEnabled ||
+				!conversationId ||
+				!selected.length ||
+				!hasCurrentFileLimits(limits)
+			)
+				return;
 			for (const file of selected) {
 				const localId = crypto.randomUUID();
 				const previewUrl = file.type.startsWith("image/")
@@ -250,7 +279,7 @@ export function useConversationFiles({
 					previewUrl,
 				};
 				setUploads((current) => [...current, item]);
-				const rejection = preflightRejection(file, fileLimits);
+				const rejection = preflightRejection(file, limits);
 				if (rejection) {
 					// 上传前按会话限制拒绝（PRD §12.1）：确定性失败，保留原因，不提供「重试」。
 					updateUpload(localId, {
@@ -260,17 +289,10 @@ export function useConversationFiles({
 					});
 					continue;
 				}
-				void transfer(item, fileLimits);
+				void transfer(item, limits);
 			}
 		},
-		[
-			attachmentsEnabled,
-			conversationId,
-			limits,
-			refreshLimits,
-			transfer,
-			updateUpload,
-		],
+		[attachmentsEnabled, conversationId, limits, transfer, updateUpload],
 	);
 
 	const remove = useCallback((localId: string) => {
@@ -288,9 +310,9 @@ export function useConversationFiles({
 			if (!item || !uploadRowRetryable(item)) return;
 			void (async () => {
 				const fileLimits =
-					item.status === "expired"
-						? await refreshLimits()
-						: (limits ?? (await refreshLimits()));
+					item.status === "expired" || !hasCurrentFileLimits(limits)
+						? await refreshLimits.current?.()
+						: limits;
 				if (!fileLimits) return;
 				// 授权过期后重读的限制可能已经不接受这个文件：按预检原因停下，不再重试。
 				const rejection = preflightRejection(item.file, fileLimits);
@@ -305,7 +327,7 @@ export function useConversationFiles({
 				await transfer(item, fileLimits);
 			})();
 		},
-		[limits, refreshLimits, transfer, updateUpload, uploads],
+		[limits, transfer, updateUpload, uploads],
 	);
 
 	const readResultFile = useCallback(
@@ -379,7 +401,6 @@ export function useConversationFiles({
 		readInlineResultFile,
 		downloading,
 		reading,
-		refreshLimits,
 	};
 }
 
