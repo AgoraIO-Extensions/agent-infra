@@ -264,6 +264,15 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
 同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
+
+维护者选择 `accept` 后，执行器读取 p1 当前已部署的 Helm revision 与来源运行，核对原部署 attempt
+的公开镜像制品，再通过槽位自己的两个验收主体执行与生产相同的四模板业务验收。槽位首次登录回执
+须匹配实际 OIDC origin 和已部署的身份。用于验收的输入投递到该槽位的
+`.secrets/p1/material/task-acceptance.json`，保留原 Task 的定位信息只存入本次安装的具名 Secret。
+每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
+`recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
+公开回执记录源码、revision 和四模板结论。
+
 维护者选择 `destroy` 并输入 `p1` 确认后，执行器按现场 namespace UID 销毁该槽位。
 
 `status` 查询 `p1`。槽位 namespace 不存在时返回
