@@ -237,16 +237,14 @@ it.each([true, false])(
 				{ route: f.route, locator: () => ({ evaluate: readSelected }) },
 			],
 		});
-		f.observe
-			.mockReset()
-			.mockResolvedValue({
-				page: initialPage,
-				text: "agent-infra-browser-readiness",
-				elements: [
-					{ name: "Select probe file" },
-					{ name: "Download probe file" },
-				],
-			});
+		f.observe.mockReset().mockResolvedValue({
+			page: initialPage,
+			text: "agent-infra-browser-readiness",
+			elements: [
+				{ name: "Select probe file" },
+				{ name: "Download probe file" },
+			],
+		});
 		f.act.mockImplementation(async ({ kind, confirmation }) => {
 			if (kind === "upload")
 				return confirmation
