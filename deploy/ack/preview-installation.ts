@@ -293,7 +293,16 @@ export function restorePreviewMaterial(slot: Slot): Prepared {
 	const dir = materialDir(slot);
 	const projected = new Set(readdirSync(dir));
 	const id = identity(slot);
-	if (!id) return { projected };
+	if (!id) {
+		if (projected.has(marker)) {
+			const installed = json(readFileSync(materialFile(dir, marker), "utf8"));
+			check(
+				installed?.namespaceUid === undefined,
+				"PREVIEW_INSTALLATION_ID_MISMATCH",
+			);
+		}
+		return { projected };
+	}
 	const stored = readStore(slot, id);
 	if (!stored)
 		check(revisions(slot).length === 0, "PREVIEW_INSTALLATION_STORE_MISSING");
