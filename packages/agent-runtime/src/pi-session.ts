@@ -1,24 +1,39 @@
 // Pi lifecycle adapted from Paseo PiCliRuntimeSession/buildPiLaunch at d1b705a0cd91617a5707fae25d80cb0be3057950.
 // Copyright (c) 2025-present Mohamed Boudra. Apache-2.0; see THIRD_PARTY_NOTICES.md.
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { RuntimeNativeCommandCommandV1 } from "./driver.js";
 import type { NativeProcessLaunch } from "./native-process.js";
 import { readPiNativeCommandsV1 } from "./pi-native-command.js";
 import type { PiNativeProject } from "./pi-native-project.js";
-import { openPiRpc, type PiFrame, piRecord } from "./pi-rpc.js";
+import { openPiRpc } from "./pi-rpc.js";
+import {
+	legacyPiDigest,
+	type PiFrame,
+	PiImageDigest,
+	piImageMediaTypes,
+	piJsonLines,
+	piRecord,
+} from "./pi-rpc-frame.js";
 import { piProjectReadTitle, piToolId } from "./pi-tools.js";
 import type {
 	NativePromptV1,
 	NativeSessionOptions,
 } from "./session-runtime-driver.js";
 
+function historyDigest(messages: unknown[]) {
+	return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+}
+
 function historyCheckpoint(messages: unknown[]) {
 	return JSON.stringify({
+		version: 2,
 		count: messages.length,
-		digest: createHash("sha256").update(JSON.stringify(messages)).digest("hex"),
+		digest: historyDigest(messages),
 	});
 }
 
@@ -30,14 +45,6 @@ interface PiUserContent {
 		readonly digest: string;
 	}[];
 }
-
-/** Image media types the pinned Pi vision path transports to its providers. */
-const piImageMediaTypes = new Set([
-	"image/png",
-	"image/jpeg",
-	"image/gif",
-	"image/webp",
-]);
 
 function piImageDigest(data: string) {
 	return createHash("sha256").update(data).digest("hex");
@@ -60,14 +67,18 @@ function piUserContent(
 		const image = piRecord(part);
 		if (
 			image?.type !== "image" ||
-			typeof image.data !== "string" ||
+			(!(image.data instanceof PiImageDigest) &&
+				typeof image.data !== "string") ||
 			typeof image.mimeType !== "string" ||
 			!piImageMediaTypes.has(image.mimeType)
 		)
 			return;
 		images.push({
 			mimeType: image.mimeType,
-			digest: piImageDigest(image.data),
+			digest:
+				image.data instanceof PiImageDigest
+					? image.data.sha256
+					: piImageDigest(image.data),
 		});
 	}
 	return { text: head.text, images };
@@ -204,8 +215,11 @@ export async function openPiSession(
 	async function readHistory(nativeId: string | undefined) {
 		if (!(await lstat(sessionFile)).isFile())
 			throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
-		const raw = (await readFile(sessionFile, "utf8")).trim();
-		const lines = raw ? raw.split("\n").map((line) => JSON.parse(line)) : [];
+		const lines: PiFrame[] = [];
+		const parser = piJsonLines((line) => lines.push(line), { disk: true });
+		for await (const chunk of createReadStream(sessionFile))
+			parser.write(chunk);
+		parser.end();
 		if (!lines.length) {
 			if (nativeId) throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 		} else {
@@ -240,8 +254,11 @@ export async function openPiSession(
 		const { buildSessionContext } = await import(
 			"@earendil-works/pi-coding-agent"
 		);
-		return buildSessionContext(lines.slice(1)).messages;
+		// Pi's context builder preserves the opaque image identities in message content.
+		return buildSessionContext(lines.slice(1) as unknown as SessionEntry[])
+			.messages;
 	}
+	let legacy: { count: number; digest: string; diskPrefix: string } | undefined;
 	try {
 		if (!options.nativeId) {
 			try {
@@ -265,11 +282,15 @@ export async function openPiSession(
 				count < 0 ||
 				messages.length < count ||
 				(options.history.complete && messages.length !== count) ||
-				createHash("sha256")
-					.update(JSON.stringify(messages.slice(0, count)))
-					.digest("hex") !== expected.digest
+				typeof expected.digest !== "string"
 			)
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+			const diskPrefix = historyDigest(messages.slice(0, count));
+			if (expected.version === undefined) {
+				legacy = { count, digest: expected.digest, diskPrefix };
+			} else if (expected.version !== 2 || diskPrefix !== expected.digest) {
+				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+			}
 		}
 	} catch {
 		await options.launch.close?.();
@@ -310,7 +331,32 @@ export async function openPiSession(
 			...options.launch,
 			args: [...options.launch.args, "--mode", "rpc", "--session", sessionFile],
 		},
-		(frame) => {
+		(event) => {
+			// Queue only the RPC fields the lifecycle consumes. The complete
+			// transcript is read and checked against durable history at agent_end.
+			let frame: PiFrame;
+			switch (event.type) {
+				case "agent_start":
+				case "agent_end":
+					frame = { type: event.type };
+					break;
+				case "tool_execution_start":
+				case "tool_execution_end":
+					frame = {
+						type: event.type,
+						toolName: event.toolName,
+						toolCallId: event.toolCallId,
+						isError: event.isError,
+						args: { path: piRecord(event.args)?.path },
+					};
+					break;
+				case "extension_ui_request":
+				case "message_update":
+					frame = event;
+					break;
+				default:
+					return;
+			}
 			if (
 				options.project &&
 				frame.toolName === "read" &&
@@ -506,6 +552,7 @@ export async function openPiSession(
 				active = undefined;
 			});
 		},
+		legacy?.count,
 	);
 	async function getState() {
 		const state = piRecord(await rpc.request("get_state"));
@@ -518,6 +565,29 @@ export async function openPiSession(
 			throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 		return state;
 	}
+	async function messagesFromRpc() {
+		const response = piRecord(await rpc.request("get_messages"));
+		if (!response || !Array.isArray(response.messages))
+			throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+		const messages: unknown[] = response.messages;
+		if (
+			legacy &&
+			(messages.length < legacy.count ||
+				legacyPiDigest(response) !== legacy.digest ||
+				historyDigest(messages.slice(0, legacy.count)) !== legacy.diskPrefix)
+		)
+			throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+		return messages;
+	}
+	async function checkpointFromRpc() {
+		const messages = await messagesFromRpc();
+		currentCheckpoint =
+			legacy && options.history?.complete && messages.length === legacy.count
+				? options.history.checkpoint
+				: historyCheckpoint(messages);
+		return currentCheckpoint;
+	}
+
 	async function confirmedTerminal(
 		checkpoint: string,
 		expected?: PiUserContent,
@@ -531,20 +601,15 @@ export async function openPiSession(
 		)
 			throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 		const state = await getState();
-		const response = piRecord(await rpc.request("get_messages"));
-		if (
-			state.isStreaming !== false ||
-			state.pendingMessageCount !== 0 ||
-			!Array.isArray(response?.messages)
-		)
-			return;
-		const messages = response.messages;
+		const messages = await messagesFromRpc();
+		if (state.isStreaming !== false || state.pendingMessageCount !== 0) return;
 		const count = Number(before.count);
 		if (
 			messages.length <= count ||
-			createHash("sha256")
-				.update(JSON.stringify(messages.slice(0, count)))
-				.digest("hex") !== before.digest
+			(before.version === undefined
+				? !legacy || count !== legacy.count || before.digest !== legacy.digest
+				: before.version !== 2 ||
+					historyDigest(messages.slice(0, count)) !== before.digest)
 		)
 			return;
 		const current = messages.slice(count).map(piRecord);
@@ -611,6 +676,7 @@ export async function openPiSession(
 	try {
 		const state = await getState();
 		if (!policyReady) throw new Error("RUNTIME_WORKSPACE_POLICY_UNAVAILABLE");
+		if (legacy) await messagesFromRpc();
 		const nativeId = String(state.sessionId);
 		const file = await open(sessionFile, "r");
 		try {
@@ -653,13 +719,7 @@ export async function openPiSession(
 			},
 			reusable: () =>
 				!exited && rpc.reusable() && (options.launch.reusable?.() ?? true),
-			async checkpoint() {
-				const response = piRecord(await rpc.request("get_messages"));
-				if (!Array.isArray(response?.messages))
-					throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
-				currentCheckpoint = historyCheckpoint(response.messages);
-				return currentCheckpoint;
-			},
+			checkpoint: checkpointFromRpc,
 			recover: confirmedTerminal,
 			async select(model: string, effort: string) {
 				const slash = model.indexOf("/");
@@ -800,13 +860,7 @@ export async function openPiSession(
 					});
 					return {
 						stopReason: "stop",
-						checkpoint: await (async () => {
-							const response = piRecord(await rpc.request("get_messages"));
-							if (!Array.isArray(response?.messages))
-								throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
-							currentCheckpoint = historyCheckpoint(response.messages);
-							return currentCheckpoint;
-						})(),
+						checkpoint: await checkpointFromRpc(),
 					};
 				}
 				const checkpoint = currentCheckpoint;

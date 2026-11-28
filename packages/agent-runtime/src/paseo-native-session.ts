@@ -7,7 +7,10 @@ import {
 	openPaseoReadTurn,
 } from "./opencode-paseo-read.js";
 import type { PaseoTransport } from "./paseo-transport.js";
-import { piPaseoWorkspaceReadFacts } from "./pi-paseo-workspace-read.js";
+import {
+	piPaseoTurnText,
+	piPaseoWorkspaceReadFacts,
+} from "./pi-paseo-workspace-read.js";
 import type {
 	NativeSession,
 	NativeSessionOptions,
@@ -34,7 +37,10 @@ type SessionInput = {
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
-	piWorkspaceRead?: { observedSkillReads?: ReadonlySet<string> };
+	piWorkspaceRead?: {
+		observedSkillReads?: ReadonlySet<string>;
+		tempDirectory: string;
+	};
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
@@ -604,12 +610,12 @@ export async function openPaseoNativeSession({
 						observedTerminals.set(turnId, "error");
 					const status = observedTerminals.get(turnId);
 					if (status === "stop" && !hasConfirmedModelTurn()) throw unknown();
-					const answer = page.entries
-						.filter((row) => row.turnId === turnId)
-						.map(({ item }) =>
-							item.type === "assistant_message" ? item.text : "",
-						)
-						.join("");
+					const answer = piPaseoTurnText(
+						page.entries
+							.filter((row) => row.turnId === turnId)
+							.map(({ item }) => item),
+						piWorkspaceRead?.tempDirectory,
+					);
 					if (!answer.startsWith(published)) throw unknown();
 					if (answer.length > published.length) {
 						await session.update({
