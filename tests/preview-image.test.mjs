@@ -31,11 +31,12 @@ const publishedDigest = hash(manifest);
 const time = (attempt, second = 0) =>
 	new Date(Date.UTC(2026, 0, 1, 0, attempt, second)).toISOString();
 
-function actionsHistory(root, image, edit) {
+function actionsHistory(root, image, edit, runId = 42) {
 	const job = (name, run_attempt, step) => ({
 		name,
 		run_attempt,
-		run_id: 42,
+		id: run_attempt,
+		run_id: runId,
 		head_sha: executor,
 		status: "completed",
 		conclusion: "success",
@@ -46,7 +47,7 @@ function actionsHistory(root, image, edit) {
 	const build = job(`build (${image})`, 2, "Upload digest receipt");
 	const history = {
 		run: {
-			id: 42,
+			id: runId,
 			name: "preview-images | p1",
 			display_title: "preview-images | p1",
 			path: workflow,
@@ -77,7 +78,7 @@ function actionsHistory(root, image, edit) {
 		expired: false,
 	};
 	edit?.(history);
-	const directory = join(root, "history");
+	const directory = join(root, "history-" + runId);
 	mkdirSync(directory);
 	writeFileSync(
 		join(directory, "preview-image.json"),
@@ -89,9 +90,9 @@ function actionsHistory(root, image, edit) {
 	const archive = readFileSync(join(directory, "receipt.zip"));
 	const name = `preview-${image}-${sha}-${history.artifactAttempt}`;
 	const artifact = {
-		id: 87,
+		id: runId + 100,
 		name,
-		workflow_run: { id: 42 },
+		workflow_run: { id: runId },
 		size_in_bytes: archive.length,
 		expired: history.expired,
 		digest: history.archiveDigest ?? hash(archive),
@@ -107,21 +108,29 @@ function actionsHistory(root, image, edit) {
 		[`${prefix}compare/${executor}...${mainTip}?per_page=1`]: {
 			status: history.comparison,
 		},
-		[`${prefix}actions/runs/42/jobs?filter=all&per_page=100`]: [
-			{ jobs: history.jobs.slice(0, 1), total_count: history.jobs.length },
-			{ jobs: history.jobs.slice(1), total_count: history.jobs.length },
-		],
-		[prefix + "actions/artifacts/87/zip"]: "receipt.zip",
+		[`${prefix}actions/artifacts/${artifact.id}/zip`]: `history-${runId}/receipt.zip`,
 	};
 	for (const attempt of [1, 2, 3]) {
-		responses[`${prefix}actions/runs/42/attempts/${attempt}`] = {
+		const jobs = history.jobs
+			.filter((job) => job.run_attempt === attempt)
+			.map(({ run_attempt, ...job }) => ({
+				...job,
+				run_attempt: history.explicitAttempt,
+			}));
+		responses[
+			`${prefix}actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`
+		] = [jobs.slice(0, 1), jobs.slice(1)].map((page) => ({
+			jobs: page,
+			total_count: jobs.length,
+		}));
+		responses[`${prefix}actions/runs/${runId}/attempts/${attempt}`] = {
 			...history.run,
 			run_attempt: attempt,
 			run_started_at: time(attempt),
 		};
 		const requested = `preview-${image}-${sha}-${attempt}`;
 		responses[
-			`${prefix}actions/runs/42/artifacts?name=${requested}&per_page=2`
+			`${prefix}actions/runs/${runId}/artifacts?name=${requested}&per_page=2`
 		] = {
 			artifacts: name === requested ? [artifact] : [],
 		};
@@ -141,11 +150,29 @@ function run(t, scenario, { image = "web", editHistory, context } = {}) {
 			? JSON.stringify({ mediaType, config: { digest: hash("platform-api") } })
 			: raw;
 	const responses = actionsHistory(root, image, editHistory);
+	if (scenario === "two trusted runs") {
+		const newer = actionsHistory(
+			root,
+			image,
+			(h) => {
+				h.row.digest = hash("another manifest");
+				h.row.source = h.row.source.replace(publishedDigest, h.row.digest);
+			},
+			43,
+		);
+		const listing = Object.keys(newer).find((key) =>
+			key.includes("/workflows/"),
+		);
+		newer[listing][0].workflow_runs.push(
+			...responses[listing][0].workflow_runs,
+		);
+		Object.assign(responses, newer);
+	}
 	writeFileSync(
 		join(root, "fixture.json"),
 		JSON.stringify({ scenario, sha, raw, tag, digest: hash(raw), responses }),
 	);
-	for (const tool of ["docker", "skopeo", "gh"]) {
+	for (const tool of ["docker", "skopeo", "gh", "curl"]) {
 		const file = join(root, tool);
 		writeFileSync(
 			file,
@@ -157,7 +184,7 @@ const env = process.env;
 const tool = path.basename(process.argv[1]);
 const {scenario, sha, raw, tag, digest, responses} = JSON.parse(fs.readFileSync(path.join(__dirname, "fixture.json")));
 const config = {os: "linux", architecture: scenario === "wrong-platform" ? "arm64" : "amd64", config: {
-  Labels: {"org.opencontainers.image.revision": scenario === "wrong-sha" ? "b".repeat(40) : sha}
+  Labels: {"agent-infra.lockfile-sha256": scenario === "wrong lock label" ? "other" : "${hash("candidate lock bytes").slice(7)}", "org.opencontainers.image.revision": scenario === "wrong-sha" ? "b".repeat(40) : sha}
 }};
 const built = path.join(__dirname, "published");
 const stdin = fs.readFileSync(0, "utf8");
@@ -170,8 +197,12 @@ if (tool === "gh") {
   if (!validRequest || env.GH_TOKEN !== ${JSON.stringify(marker)}) process.exit(1);
   const response = responses[endpoint];
   if (Array.isArray(response) && !(args.includes("--paginate") && args.includes("--slurp"))) process.exit(1);
-  process.stdout.write(response === "receipt.zip" ? fs.readFileSync(path.join(__dirname, "history", response)) : JSON.stringify(response));
+  process.stdout.write(typeof response === "string" ? fs.readFileSync(path.join(__dirname, response)) : JSON.stringify(response));
   process.exit(0);
+}
+if (tool === "curl") {
+  if (scenario === "lock lookup failure") process.exit(22);
+  process.stdout.write("candidate lock bytes");
 }
 if (args[0] === "copy") {
   if (scenario === "copy-error") process.exit(1);
@@ -211,6 +242,7 @@ if (args.includes("--config")) process.stdout.write(JSON.stringify(config));
 			...context,
 		},
 	});
+	assert.ok(existsSync(join(root, "trace")), run.stderr);
 	const trace = readFileSync(join(root, "trace"), "utf8")
 		.trim()
 		.split("\n")
@@ -290,11 +322,61 @@ test("a protected run returning its display title as name reuses the digest from
 	);
 });
 
+test("an older trusted publication matches after a newer digest differs", (t) => {
+	const result = run(t, "two trusted runs", {
+		editHistory: (h) => {
+			h.run.path += "@main";
+		},
+	});
+	assert.equal(result.status, 0, result.output);
+	assert.equal(result.receipt.status, "present", result.output);
+	assert.deepEqual(
+		result.trace
+			.filter((c) => c.args.at(-1).endsWith("/zip"))
+			.map((c) => c.args.at(-1)),
+		[143, 142].map((id) => `repos/${repo}/actions/artifacts/${id}/zip`),
+	);
+});
+
+test("custom base hashes the public candidate lockfile for its formal label", (t) => {
+	const result = run(t, "fresh", { image: "custom-agent-base" });
+	assert.equal(result.status, 0, result.output);
+	assert.equal(
+		result.trace.find((c) => c.tool === "curl").args.at(-1),
+		`https://raw.githubusercontent.com/${repo}/${sha}/pnpm-lock.yaml`,
+	);
+	const args = result.trace.find((c) => c.tool === "docker").args;
+	assert.ok(
+		args.includes(
+			"agent-infra.lockfile-sha256=" + hash("candidate lock bytes").slice(7),
+		),
+	);
+	assert.equal(args.at(-1), `https://github.com/${repo}.git#${sha}`);
+});
+
+for (const [scenario, error] of [
+	["lock lookup failure", "PREVIEW_LOCKFILE_LOOKUP_FAILED"],
+	["wrong lock label", "PREVIEW_IMAGE_SOURCE_MISMATCH"],
+]) {
+	test("rejects custom base with " + scenario, (t) => {
+		const result = run(t, scenario, { image: "custom-agent-base" });
+		assert.equal(result.status, 1);
+		assert.equal(result.output.trim(), error);
+		assert.equal(result.receipt, false);
+	});
+}
+
 const override = (part, fields) => (history) =>
 	Object.assign(history[part], fields);
 
 for (const [reason, edit, context] of [
 	["tag-alias"],
+	[
+		"explicit attempt mismatch",
+		(h) => {
+			h.explicitAttempt = 2;
+		},
+	],
 	[
 		"no successful prior run",
 		(h) => {

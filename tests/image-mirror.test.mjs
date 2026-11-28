@@ -52,6 +52,7 @@ const lines = (names, ...args) =>
 	names.map((name) => indexLine(name, ...args)).join("\n");
 const run = {
 	id: 42,
+	workflow_id: 77,
 	run_attempt: 1,
 	status: "completed",
 	conclusion: "success",
@@ -133,6 +134,10 @@ const allJobs = (attempt) => jobNames.map((name) => job(name, attempt));
 function previewFixture(...attempts) {
 	const replies = new Map([
 		["git/ref/heads/main", mainRef],
+		[
+			"actions/workflows/prepare-preview-images.yml",
+			{ id: 77, path: ".github/workflows/prepare-preview-images.yml" },
+		],
 		[`compare/${executorSha}...${mainTip}`, { status: "ahead" }],
 	]);
 	for (const [index, jobs] of attempts.entries()) {
@@ -197,6 +202,27 @@ function previewFixture(...attempts) {
 	return { replies, artifacts, imageReceipt, downloads, plan };
 }
 
+test("uses the canonical workflow ID and endpoint attempt for qualified REST paths and jobs without run_attempt", async () => {
+	const first = allJobs(1);
+	const second = [{ ...first[0], id: 400 }, job("build (web)", 2)];
+	for (const job of [...first, ...second]) delete job.run_attempt;
+	const { replies, imageReceipt, plan, downloads } = previewFixture(
+		first,
+		second,
+	);
+	imageReceipt("web", 2);
+	const metadata = replies.get(runPath + "/attempts/2");
+	metadata.path += "@main";
+	await plan();
+	assert(downloads.includes("preview-source-1"));
+	assert(downloads.includes("preview-web-" + sha + "-2"));
+	metadata.workflow_id++;
+	await assert.rejects(plan, /MIRROR_RUN_UNTRUSTED/u);
+	metadata.workflow_id--;
+	metadata.path = ".github/workflows/prepare-preview-images.yml@topic";
+	await assert.rejects(plan, /MIRROR_RUN_UNTRUSTED/u);
+});
+
 test("checks the preview executor against the fully qualified main branch before consuming receipts", async () => {
 	const { replies, downloads, plan } = previewFixture(allJobs(1));
 	for (const ref of [
@@ -229,6 +255,10 @@ test("keeps the release source ancestry check and production index selection on 
 	const listed = [{ name: template, expired: false, size_in_bytes: 500 }];
 	const replies = new Map([
 		[`${runPath}/attempts/2`, publication],
+		[
+			"actions/workflows/publish-images.yml",
+			{ id: 77, path: ".github/workflows/publish-images.yml" },
+		],
 		["git/ref/heads/main", mainRef],
 		[`compare/${sha}...${mainTip}`, { status: "identical" }],
 		[`${runPath}/artifacts?per_page=100`, [{ artifacts: listed }]],

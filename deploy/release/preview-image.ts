@@ -39,7 +39,15 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 		if (manifest.status !== 0 && (manifest.status !== 1 || manifest.error || !/\bmanifest[ _]unknown\b/iu.test(manifest.stderr?.toString() ?? "")))
 			throw new Error("PREVIEW_IMAGE_LOOKUP_FAILED");
 		let digest = manifest.status === 0 ? "sha256:" + sha256(manifest.stdout) : undefined;
-		const reuse = digest !== undefined && priorPublishedDigest(env, work, { name: image, sourceSha, repository }) === digest;
+		let lockHash: string | undefined;
+		if (image === "custom-agent-base") {
+			const lock = spawnSync("curl", ["--disable", "--fail", "--silent",
+				`https://raw.githubusercontent.com/AgoraIO-Extensions/agent-infra/${sourceSha}/pnpm-lock.yaml`],
+				{ env: { PATH: env.PATH }, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 });
+			if (lock.status !== 0 || !lock.stdout.length) throw new Error("PREVIEW_LOCKFILE_LOOKUP_FAILED");
+			lockHash = sha256(lock.stdout);
+		}
+		const reuse = digest !== undefined && priorPublishedDigest(env, work, { name: image, sourceSha, repository }, digest) === digest;
 		if (!reuse) {
 			// BuildKit gets only the public immutable Git context. Registry credentials live in
 			// skopeo's private auth file outside that context and are never passed to BuildKit.
@@ -47,6 +55,7 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 				"--provenance=false", "--sbom=false", "--progress=quiet",
 				"--label", `org.opencontainers.image.revision=${sourceSha}`,
 				"--build-arg", `SOURCE_COMMIT=${sourceSha}`, "--build-arg", "SOURCE_DATE_EPOCH=0",
+				...(lockHash ? ["--label", `agent-infra.lockfile-sha256=${lockHash}`] : []),
 				...(template ? ["--target", template] : []),
 				...(image === "web" ? ["--build-arg", "VITE_PLATFORM_LOGOUT_URL=/auth/logout"] : []),
 				"--output", `type=oci,dest=${archive},rewrite-timestamp=true`,
@@ -65,7 +74,8 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 		if (config.status !== 0 || !mediaTypes.includes(JSON.parse(manifest.stdout.toString()).mediaType))
 			throw new Error("PREVIEW_IMAGE_READBACK_FAILED");
 		const metadata = JSON.parse(config.stdout.toString());
-		if (metadata.os !== "linux" || metadata.architecture !== "amd64" || metadata.config?.Labels?.["org.opencontainers.image.revision"] !== sourceSha)
+		if (metadata.os !== "linux" || metadata.architecture !== "amd64" || metadata.config?.Labels?.["org.opencontainers.image.revision"] !== sourceSha ||
+			(lockHash && metadata.config?.Labels?.["agent-infra.lockfile-sha256"] !== lockHash))
 			throw new Error("PREVIEW_IMAGE_SOURCE_MISMATCH");
 		writeFileSync(join(env.RUNNER_TEMP, "preview-image.json"), JSON.stringify({ sourceSha, name: image, digest, source, status: reuse ? "present" : "published" }) + "\n");
 	} finally {

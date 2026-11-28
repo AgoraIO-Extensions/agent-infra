@@ -40,9 +40,18 @@ function validateSuccessfulRun(run: any, id: string, attempt: string) {
 	assert(run.repository?.full_name === repository && run.head_repository?.full_name === repository, "MIRROR_RUN_UNTRUSTED");
 }
 
+const publicationWorkflow = ".github/workflows/publish-images.yml";
+const previewWorkflow = ".github/workflows/prepare-preview-images.yml";
+
+function hasWorkflowPath(run: any, workflowPath: string) {
+	// The attempt endpoint can qualify the file with the Git ref used at dispatch.
+	const fullRef = run.event === "push" ? "refs/tags/" + run.head_branch : "refs/heads/" + run.head_branch;
+	return run.path === workflowPath || run.path === workflowPath + "@" + run.head_branch || run.path === workflowPath + "@" + fullRef;
+}
+
 export function validatePublicationRun(run: any, id: string, attempt: string) {
 	validateSuccessfulRun(run, id, attempt);
-	assert(run.path === ".github/workflows/publish-images.yml", "MIRROR_RUN_UNTRUSTED");
+	assert(hasWorkflowPath(run, publicationWorkflow), "MIRROR_RUN_UNTRUSTED");
 	assert((run.event === "workflow_dispatch" && run.head_branch === "main") || (run.event === "push" && versionTag.test(run.head_branch)), "MIRROR_RUN_UNTRUSTED");
 	const parts = run.display_title?.split("|").map((part: string) => part.trim());
 	assert(parts?.length === 4 && parts[0] === run.event && parts[1] === "publish-images" && parts[2] === run.head_branch && /^[a-f0-9]{40}$/u.test(parts[3]), "MIRROR_RUN_SOURCE_INVALID");
@@ -51,7 +60,7 @@ export function validatePublicationRun(run: any, id: string, attempt: string) {
 
 export function validatePreviewRun(run: any, id: string, attempt: string) {
 	validateSuccessfulRun(run, id, attempt);
-	assert(run.path === ".github/workflows/prepare-preview-images.yml" && run.event === "workflow_dispatch" &&
+	assert(hasWorkflowPath(run, previewWorkflow) && run.event === "workflow_dispatch" &&
 		run.head_branch === "main" && typeof run.head_sha === "string" && /^[a-f0-9]{40}$/u.test(run.head_sha) && run.display_title === "preview-images | p1",
 		"MIRROR_RUN_UNTRUSTED");
 	return run.head_sha as string;
@@ -62,8 +71,20 @@ type PreviewRun = { id: number; run_attempt: number; head_sha: string; run_start
 type PreviewJob = {
 	id: number; run_id: number; run_attempt: number; head_sha: string; name: string;
 	status: string; conclusion: string | null; started_at: string; completed_at: string | null;
+	steps?: { name: string; status: string; conclusion: string | null }[];
 };
 type RunArtifact = { name: string; expired: boolean; size_in_bytes: number };
+
+export function previewAttemptJobs(runId: number, attempt: number, api: GitHubApi): PreviewJob[] {
+	const pages: { total_count: number; jobs: PreviewJob[] }[] = api("actions/runs/" + runId + "/attempts/" + attempt + "/jobs?per_page=100", true);
+	const jobs = pages.flatMap((page) => page.jobs);
+	assert(pages.length && pages.every((page) => Array.isArray(page.jobs) && page.total_count === jobs.length), "MIRROR_PREVIEW_JOB_INVALID");
+	return jobs.map((job) => {
+		// GitHub may omit run_attempt on the endpoint already scoped to this attempt.
+		assert(job.run_id === runId && (job.run_attempt === undefined || job.run_attempt === attempt), "MIRROR_PREVIEW_JOB_INVALID");
+		return { ...job, run_attempt: attempt };
+	});
+}
 
 function previewProducerAttempts(run: PreviewRun, api: GitHubApi) {
 	const latest = new Map<string, PreviewJob>();
@@ -75,13 +96,11 @@ function previewProducerAttempts(run: PreviewRun, api: GitHubApi) {
 		const attemptStart = Date.parse(metadata.run_started_at);
 		assert(metadata.id === run.id && metadata.run_attempt === attempt && metadata.head_sha === run.head_sha &&
 			metadata.status === "completed" && attemptStart >= lastExecutionEnd, "MIRROR_PREVIEW_JOB_INVALID");
-		const pages: { total_count: number; jobs: PreviewJob[] }[] = api(`${path}/jobs?per_page=100`, true);
-		const jobs = pages.flatMap((page) => page.jobs);
-		assert(pages.length && pages.every((page) => Array.isArray(page.jobs) && page.total_count === jobs.length), "MIRROR_PREVIEW_JOB_INVALID");
+		const jobs = previewAttemptJobs(run.id, attempt, api);
 		const seen = new Set<string>();
 		for (const job of jobs) {
 			if (job.name !== "plan" && !previewBuildJobs.has(job.name)) continue;
-			assert(job.run_id === run.id && job.run_attempt === attempt && job.head_sha === run.head_sha &&
+			assert(job.head_sha === run.head_sha &&
 				Number.isSafeInteger(job.id) && job.id > 0 && !seen.has(job.name), "MIRROR_PREVIEW_JOB_INVALID");
 			seen.add(job.name);
 			const owner = jobIds.get(job.id);
@@ -288,8 +307,11 @@ export async function planFromRun(id: string, attempt: string, api: GitHubApi,
 	assert(/^[1-9]\d*$/u.test(id) && /^[1-9]\d*$/u.test(attempt), "MIRROR_RUN_INVALID");
 	const runPath = `actions/runs/${id}`;
 	const run = api(`${runPath}/attempts/${attempt}`);
-	const preview = run.path === ".github/workflows/prepare-preview-images.yml";
+	const preview = hasWorkflowPath(run, previewWorkflow);
 	const sourceSha = preview ? validatePreviewRun(run, id, attempt) : validatePublicationRun(run, id, attempt);
+	const path = preview ? previewWorkflow : publicationWorkflow;
+	const workflow = api("actions/workflows/" + path.slice(path.lastIndexOf("/") + 1));
+	assert(Number.isSafeInteger(workflow.id) && workflow.id > 0 && workflow.id === run.workflow_id && workflow.path === path, "MIRROR_RUN_UNTRUSTED");
 	const main = api("git/ref/heads/main");
 	assert(main.ref === "refs/heads/main" && main.object?.type === "commit" &&
 		typeof main.object.sha === "string" && /^[a-f0-9]{40}$/u.test(main.object.sha), "MIRROR_RUN_SOURCE_NOT_ON_MAIN");

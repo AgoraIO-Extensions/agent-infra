@@ -500,8 +500,8 @@ test("image mirror keeps registry credentials in the fixed copy step of trusted 
   for (const mutate of [
     w => { w.jobs.mirror.if += " || true"; },
     w => { w.concurrency.group = "mirror-images"; },
-    w => { w.concurrency.group = w.concurrency.group.replace("workflow_run.path", "workflow_run.name"); },
-    w => { w.jobs.mirror.if = w.jobs.mirror.if.replaceAll("workflow_run.path", "workflow_run.name"); },
+    w => { w.concurrency.group = w.concurrency.group.replace("workflow.path", "workflow_run.name"); },
+    w => { w.jobs.mirror.if = w.jobs.mirror.if.replaceAll("workflow.path", "workflow_run.name"); },
     w => { w.on.pull_request = {}; },
     w => { w.permissions.packages = "write"; },
     w => { w.jobs.mirror.permissions["id-token"] = "write"; },
