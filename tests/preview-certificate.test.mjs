@@ -127,7 +127,7 @@ if (args.includes("get")) {
 		action,
 		uid = "original-namespace-uid",
 		daysLater = 0,
-		expectedError,
+		expectedError = "",
 	) {
 		const preload = join(dir, "clock.cjs");
 		writeFileSync(
