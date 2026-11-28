@@ -40,6 +40,7 @@ if (rule.kind === "SelfSubjectReview") {
 	const a = rule.spec.resourceAttributes;
 	let allowed = a.namespace === "agent-infra-preview-p1" ||
 		(a.resource === "namespaces" && a.name === "agent-infra-preview-p1" && a.verb === "get") ||
+		(a.namespace === "agent-infra-preview-control" && a.name === "p1-deploy-input" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-certificate-backup" && ["get","update"].includes(a.verb));
 	if (fail === "production-grant" && a.namespace === "agent-infra" && a.resource === "deployments") allowed = true;
 	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-p1" && a.verb === "patch") allowed = false;
