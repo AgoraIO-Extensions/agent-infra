@@ -95,7 +95,7 @@ for (const [name, options] of [
   test(`PR classification falls back to full validation for ${name}`, async () => {
     const result = await runScopeStep(options);
     assert.match(result.stdout, /Unable to classify changed paths; running full validation/);
-    assert.equal(result.output, `source=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);
+    assert.equal(result.output, `codex_boundary=true\nsource=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);
   });
 }
 

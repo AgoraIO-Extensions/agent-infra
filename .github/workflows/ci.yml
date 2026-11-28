@@ -110,6 +110,7 @@ jobs:
           else
             if ! files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
               echo '::warning::Unable to classify changed paths; running full validation.'
+              echo 'codex_boundary=true' >> "$GITHUB_OUTPUT"
               source=true
               web=true
               runtime=true
@@ -1115,7 +1116,7 @@ jobs:
     needs: [ci-exemption, changes]
     if: ${{ !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.changes.result != 'success' || github.event_name == 'push' || needs.changes.outputs.workload == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.changes.outputs.codex_boundary == 'true' && 40 || 25 }}
+    timeout-minutes: ${{ (needs.changes.result != 'success' || needs.changes.outputs.codex_boundary == 'true') && 40 || 25 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1158,7 +1159,7 @@ jobs:
         env:
           WORKLOAD_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           WORKLOAD_KIND_EVIDENCE_DIR: ${{ runner.temp }}/workload-host-evidence
-          WORKLOAD_KIND_CODEX_BOUNDARY: ${{ needs.changes.outputs.codex_boundary }}
+          WORKLOAD_KIND_CODEX_BOUNDARY: ${{ needs.changes.result != 'success' || needs.changes.outputs.codex_boundary == 'true' }}
         run: bash deploy/kind/workload.sh
       - name: Upload default Host configuration evidence
         if: always()
