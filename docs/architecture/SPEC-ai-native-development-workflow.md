@@ -315,7 +315,10 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
   环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与私有 `scripts/render-values.mjs`
   输出；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
-  migration Hooks。模板镜像绑定、预检与容量的既有门禁不因 tag 输入而放宽。
+  migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
+  模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
+  Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
+  运行期间产生的模板验证与容量结果由集群持久保存。
 - **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
   Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
   逐文件核对集群回读与基准字节一致后，正式渲染及后续验证读取回读副本。
