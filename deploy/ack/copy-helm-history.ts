@@ -189,11 +189,17 @@ function targetRecord(
 		packed[0] === 0x1f && packed[1] === 0x8b ? gunzipSync(packed) : packed;
 	// Node 24 provides the original token. Preserve numeric values outside JS precision
 	// in stored chart values and other opaque release fields.
-	const release = JSON.parse(json.toString("utf8"), (_key, value, context) =>
-		typeof value === "number" &&
-		(!Number.isSafeInteger(value) || String(value) !== context.source)
-			? JSON.rawJSON(context.source)
-			: value,
+	const release = JSON.parse(
+		json.toString("utf8"),
+		(_key, value, context?: { source: string }) => {
+			if (typeof value !== "number") return value;
+			requireValue(context, "NODE_24_REQUIRED");
+			if (Number.isSafeInteger(value) && String(value) === context.source)
+				return value;
+			return (JSON as JSON & { rawJSON(source: string): object }).rawJSON(
+				context.source,
+			);
+		},
 	);
 	requireValue(
 		release.name === target.release &&
