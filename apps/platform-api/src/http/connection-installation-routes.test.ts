@@ -92,6 +92,7 @@ it("uses resolved browser identity and only the original Execution selector", as
 });
 it.each([
 	["pin_blocked", 409, "ACTION_UNAVAILABLE"],
+	["unsupported_session", 409, "ACTION_UNAVAILABLE"],
 	["denied", 404, "RESOURCE_UNAVAILABLE"],
 	["conflict", 409, "INVALID_REQUEST"],
 ] as const)(
@@ -101,6 +102,9 @@ it.each([
 		f.execute.mockRejectedValueOnce(new ConnectionInstallationErrorV1(reason));
 		const response = await f.post();
 		expect(response.status).toBe(status);
+		expect(
+			response.headers.get("x-connection-installation-refusal-reason"),
+		).toBe(reason === "unsupported_session" ? reason : null);
 		expect(await response.json()).toMatchObject({ code, retryable: false });
 	},
 );

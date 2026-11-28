@@ -361,12 +361,14 @@ export function ConnectionInstallationSection({
 	canBegin,
 	conversationId,
 	executionId,
+	onUnsupportedExecution,
 	client,
 }: {
 	defaultOpen: boolean;
 	canBegin: boolean;
 	conversationId: string;
 	executionId: string;
+	onUnsupportedExecution?: (executionId: string) => void;
 	client?: Client;
 }) {
 	const [open, setOpen] = useState(defaultOpen);
@@ -390,6 +392,7 @@ export function ConnectionInstallationSection({
 					canBegin={canBegin}
 					sessionKey={conversationId}
 					executionId={executionId}
+					onUnsupportedExecution={onUnsupportedExecution}
 					client={client}
 				/>
 			</div>
