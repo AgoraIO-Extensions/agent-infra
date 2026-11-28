@@ -8,7 +8,7 @@
 {{- $skillHub := .Values.skillHub | default dict }}
 {{- $hostnameCertificates := .Values.worker.hostnameCertificates | default dict }}
 {{- $nativeMetadata := .Values.worker.nativeMetadataGateway | default dict }}
-{{- $nativeMetadataApiOrigin := $nativeMetadata.platformApiOrigin | default (printf "http://agent-infra-api.%s.svc:3000" .Release.Namespace) }}
+{{- $nativeMetadataApiOrigin := $nativeMetadata.platformApiOrigin | default (printf "http://agent-infra-api.%s.svc:3000" (include "ack.workloadNamespace" .)) }}
 {{- $manualInstall := .Values.connectionManualInstallation | default dict }}
 {{- $manualInstallEnabled := eq ($manualInstall.enabled | default false) true }}
 {{- if and $skillHub.enabled (not .Values.agentVersion) }}
@@ -21,14 +21,14 @@
 {{- end }}
 apiVersion: v1
 kind: ServiceAccount
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker
   labels: {{- include "ack.labels" . | nindent 4 }}
 automountServiceAccountToken: true
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker
 rules:
   {{- if $maintenance.enabled }}
@@ -37,7 +37,7 @@ rules:
     verbs: ["get","create"]
   {{- end }}
   {{- if ne .Values.sigCorePilot "off" }}
-  {{- if or (ne .Release.Namespace "ack-community-m1-4405") (not .Values.agentWorkloadScheduling.enabled) }}
+  {{- if or (ne (include "ack.workloadNamespace" .) "ack-community-m1-4405") (not .Values.agentWorkloadScheduling.enabled) }}
   {{- fail "sigCorePilot requires ack-community-m1-4405 and deployment-owned ECI placement" }}
   {{- end }}
   - apiGroups: [agents.x-k8s.io]
@@ -70,14 +70,14 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker
 subjects: [{kind: ServiceAccount, name: agent-infra-worker}]
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: agent-infra-worker}
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-worker
@@ -153,7 +153,7 @@ spec:
             {{- end }}
             {{- include "agentInfra.standardTemplateRegistryEnv" . | nindent 12 }}
             {{- with .Values.sigCoreSdkTrialImage }}
-            {{- if or (ne $.Values.sigCorePilot "new") (ne $.Release.Namespace "ack-community-m1-4405") (not $.Values.sessionRuntimeScheduling.enabled) }}
+            {{- if or (ne $.Values.sigCorePilot "new") (ne (include "ack.workloadNamespace" $) "ack-community-m1-4405") (not $.Values.sessionRuntimeScheduling.enabled) }}
             {{- fail "sigCoreSdkTrialImage requires the new 4405 pilot and Session ECI placement" }}
             {{- end }}
             - {name: AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE, value: {{ . | quote }}}
@@ -177,9 +177,9 @@ spec:
             {{- if $fileBridge.enabled }}
             # This release's API Service origin and its one egress destination (the API Pods behind it,
             # port 3000). The Worker validates both before writing any Kubernetes resource.
-            - {name: PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN, value: {{ printf "http://agent-infra-api.%s.svc:3000" .Release.Namespace | quote }}}
+            - {name: PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN, value: {{ printf "http://agent-infra-api.%s.svc:3000" (include "ack.workloadNamespace" .) | quote }}}
             - name: PLATFORM_WORKER_FILE_EXCHANGE_EGRESS
-              value: {{ dict "namespace" .Release.Namespace "podLabels" (dict "app.kubernetes.io/name" "agent-infra" "app.kubernetes.io/component" "platform-api") | toJson | quote }}
+              value: {{ dict "namespace" (include "ack.workloadNamespace" .) "podLabels" (dict "app.kubernetes.io/name" "agent-infra" "app.kubernetes.io/component" "platform-api") | toJson | quote }}
             {{- end }}
             - {name: PLATFORM_WORKER_SERVICE_TOKEN_FILE, value: /var/run/agent-infra/runtime-auth/service-token}
             - name: PLATFORM_DATABASE_URL
@@ -315,7 +315,7 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker-internal
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-worker
@@ -328,7 +328,7 @@ spec:
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker-internal
   labels: {{- include "ack.labels" . | nindent 4 }}
 spec:
@@ -369,7 +369,7 @@ spec:
 # #4199 C2: Worker EP-1060 readback (Spec §13.5.6), at agentInfra.connectionInstallWorkerOrigin.
 apiVersion: v1
 kind: Service
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker-connection-install
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-worker
@@ -382,7 +382,7 @@ spec:
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-worker-connection-install
   labels: {{- include "ack.labels" . | nindent 4 }}
 spec:
@@ -409,7 +409,7 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: {{ include "agentInfra.nativeMetadataServiceName" . }}
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: platform-worker
@@ -422,7 +422,7 @@ spec:
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: {{ include "agentInfra.nativeMetadataServiceName" . }}
   labels: {{- include "ack.labels" . | nindent 4 }}
 spec:

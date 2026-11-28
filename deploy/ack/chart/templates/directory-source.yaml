@@ -6,7 +6,7 @@ directoryRuntime Secret.
 {{- if and .Values.directorySource.files (not .Values.bootstrap.databaseOnly) }}
 apiVersion: v1
 kind: ConfigMap
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: {{ .Values.directory.sourceConfigMap }}
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: enterprise-directory-sync

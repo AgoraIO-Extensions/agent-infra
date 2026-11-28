@@ -6,6 +6,23 @@
 //   node deploy/ack/github-oidc-credential.ts <audience>
 import { pathToFileURL } from "node:url";
 
+export function oidcKubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath, impersonate?: string): string {
+	return JSON.stringify({
+		apiVersion: "v1",
+		kind: "Config",
+		clusters: [{ name: "ack", cluster: { server: "https://kubernetes.default.svc", "certificate-authority": ca } }],
+		users: [{
+			name: "github-actions-oidc",
+			user: {
+				...(impersonate ? { as: impersonate } : {}),
+				exec: { apiVersion: "client.authentication.k8s.io/v1", command: node, args: [credentialScript, audience], interactiveMode: "Never" },
+			},
+		}],
+		contexts: [{ name: "ack", context: { cluster: "ack", user: "github-actions-oidc" } }],
+		"current-context": "ack",
+	});
+}
+
 export function execCredential(token: string, now: number): string {
 	const payload = token.split(".")[1];
 	if (!payload) throw new Error("OIDC token is not a JWT");
