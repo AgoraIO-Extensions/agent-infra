@@ -20,6 +20,7 @@ export interface RuntimeBrowserCapabilityProbeEvidenceV1 {
 export interface RuntimeBrowserCapabilityAssemblyInputV1 {
 	readonly declaration: unknown;
 	readonly manifestDigest: string;
+	readonly browserRelease?: import("@agent-infra/contracts/runtime").WorkloadReadinessRequestV1["browserRelease"];
 	readonly probe: unknown;
 	readonly now?: () => number;
 	readonly maxReceiptAgeMs?: number;
@@ -66,6 +67,17 @@ function unavailable(
 function assembleAvailable(
 	input: RuntimeBrowserCapabilityAssemblyInputV1,
 ): BrowserCapabilityAvailableV1 | ReturnType<typeof unavailable> {
+	const now = (input.now ?? Date.now)();
+	if (
+		input.browserRelease?.kind === "standard" &&
+		!(now < input.browserRelease.validUntil)
+	)
+		return unavailable(
+			"stale",
+			"BROWSER_CAPABILITY_STALE",
+			"Browser release acceptance expired",
+			true,
+		);
 	const declaration = BrowserCapabilityDeclarationV1Schema.safeParse(
 		input.declaration,
 	);
@@ -127,7 +139,6 @@ function assembleAvailable(
 		);
 	}
 	const verifiedAt = Date.parse(conformance.data.verifiedAt);
-	const now = (input.now ?? Date.now)();
 	const maxAge = input.maxReceiptAgeMs ?? BROWSER_CAPABILITY_MAX_RECEIPT_AGE_MS;
 	if (
 		!Number.isFinite(verifiedAt) ||

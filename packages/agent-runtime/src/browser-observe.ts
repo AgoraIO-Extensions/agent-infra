@@ -1160,7 +1160,7 @@ export function createBrowserObserveControllerV1(input: {
 				}
 				return record;
 			}
-			const timeout = capability.policy.actionTimeoutMs;
+			const timeout = readCapability().policy.actionTimeoutMs;
 			switch (request.kind) {
 				case "click":
 					await locator?.click({ timeout });
@@ -1180,6 +1180,7 @@ export function createBrowserObserveControllerV1(input: {
 						throw new BrowserActionRejectedError(
 							"BROWSER_ACTION_VALUE_INVALID",
 						);
+					readCapability();
 					await locator?.fill(request.value, { timeout });
 					break;
 				}

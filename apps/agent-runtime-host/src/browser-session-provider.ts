@@ -48,6 +48,7 @@ function assertBinding(input: SessionBrowserExecutionBindingV1): void {
  */
 export function createSessionBrowserExecutionContextV1(input: {
 	readonly sandboxRoot: string;
+	readonly assertReleaseCurrent?: () => void;
 	readonly capability: BrowserCapabilityAvailableV1;
 	readonly binding: SessionBrowserExecutionBindingV1;
 	readonly handoff?: BrowserHandoffControllerV1;
@@ -61,6 +62,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 		throw new Error("RUNTIME_BROWSER_CAPABILITY_VERSION_MISMATCH");
 	const session = createChromiumBrowserSessionControllerV1({
 		sandboxRoot: input.sandboxRoot,
+		assertReleaseCurrent: input.assertReleaseCurrent,
 		binding: {
 			agentId: input.binding.agentId,
 			conversationId: input.binding.conversationId,
