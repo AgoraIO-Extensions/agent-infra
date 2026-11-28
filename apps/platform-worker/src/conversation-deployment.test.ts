@@ -297,7 +297,13 @@ it.each([
 			| undefined;
 		const projected = native || templateId === "opencode";
 		const nativeCodex = native && templateId === "codex";
-		expect(nativeProject).toBe(projected ? templateId : undefined);
+		expect(nativeProject).toBe(
+			templateId === "opencode" && !native
+				? "opencode-paseo"
+				: projected
+					? templateId
+					: undefined,
+		);
 		expect(
 			pod?.spec?.containers[0]?.env?.find(
 				(item) =>

@@ -88,6 +88,84 @@ it("discovers only trusted entry metadata and revalidates the exact Skill before
 	await expect(directory.verifyRead(path)).rejects.toThrow();
 });
 
+it("authorizes each published reference by its original Skill, execution and content digest", async () => {
+	const { root, entry } = await fixture();
+	const descriptor = await entry("weekly-report");
+	const resource = join(root, ".agents/skills/weekly-report/栏目清单");
+	const unlisted = join(root, ".agents/skills/weekly-report/another");
+	const alternate = await entry("summary");
+	const foreign = join(root, ".agents/skills/summary/栏目清单");
+	await writeFile(foreign, "abc");
+	await writeFile(resource, "abc");
+	await writeFile(unlisted, "abc");
+	await writeFile(
+		join(root, ".agents/opencode-references.json"),
+		JSON.stringify({
+			viewDigest: "a".repeat(64),
+			resources: ["weekly-report/栏目清单", "summary/栏目清单"].map((path) => [
+				path,
+				"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+			]),
+		}),
+	);
+	let selected = false;
+	const directory = await openOpenCodeDeploymentSkills({
+		root,
+		scope: "agent:session",
+		sessionScope: "agent:session",
+		hub: {
+			findSkills: () => (selected ? [{ name: "weekly-report" }] : []),
+		} as unknown as RuntimeFilesystemSkillDirectoryV1,
+		includeReferences: true,
+	});
+	const checks: RuntimeExternalActionAuthorization[] = [];
+	let active = true;
+	const actions = openCodeDeploymentReadActions(
+		directory,
+		() => ({
+			runtimeSessionRef: "ordinary",
+			executionId: "execution",
+			ordinaryTurn: true,
+			recordOperationFact: async () => {},
+		}),
+		async (action) => {
+			checks.push(action);
+			return {
+				revalidate() {
+					if (!active) throw new Error("revoked");
+				},
+			};
+		},
+	);
+	expect(actions.entriesForPrompt([]).map((x) => x.path)).toEqual([
+		alternate,
+		descriptor,
+	]);
+	expect(await actions.allow("early", resource, [])).toBe(false);
+	expect(await actions.allow("first", descriptor, [])).toBeTypeOf("function");
+	await actions.finishTool("first", "completed");
+	expect(await actions.allow("missing", unlisted, [])).toBe(false);
+	expect(await actions.allow("other", foreign, [])).toBe(false);
+	const confirm = await actions.allow("second", resource, []);
+	expect(confirm).toBeTypeOf("function");
+	await actions.finishTool("second", "completed");
+	expect(checks.map((call) => call.executionId)).toEqual([
+		"execution",
+		"execution",
+	]);
+	expect(checks[0]?.operationRef).not.toEqual(checks[1]?.operationRef);
+	active = false;
+	expect(actions.revalidate).toThrow("revoked");
+	active = true;
+	selected = true;
+	await expect(actions.verifySources()).rejects.toThrow(
+		"RUNTIME_SKILL_SOURCE_CONFLICT",
+	);
+	selected = false;
+	await writeFile(resource, "changed");
+	await expect(directory.verifyRead(resource)).rejects.toThrow();
+});
+
 it("retains distinct source collisions before folding names or applying any execution grant", async () => {
 	const { entry, open } = await fixture();
 	const bundled = await entry("bundled", "customize-opencode");
