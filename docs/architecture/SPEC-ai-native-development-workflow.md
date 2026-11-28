@@ -249,21 +249,24 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 
 ### 10.2 现场 AC 签收与版本回归
 
-现场 AC 只能由非实现验收方在 ACK 生产新 lane（namespace/release 均为 `agent-infra`）验证并签收；
-CI、单元测试、本地 Harness、kind 或 fixture 不能代替该现场 AC。
-现场 AC 绑定包含所需修复的**具名正式发布版本及其已部署的 Helm revision**签收。验收前回读
-正式发布回执和实际部署，确认修复包含关系，记录发布版本标识、不可变 source/image 引用、
-目标环境与 Helm revision；逐 AC 关联适用的样本/Execution 标识和可回读证据。`origin/main` 的后续提交
-不自动改变该签收目标，不用“最新 main”或“本轮 tuple”等浮动称谓替代固定版本与 revision。
+负责 Issue 的 lane 安排非实现者按 AC 指定的环境验证并签收。可在正式预览槽位验证的 AC，凭该槽位的
+部署与验收回执签收。全部 AC 签收后即可关闭 Issue。明确要求生产部署、生产数据或生产运行结果的
+AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
+Harness、kind 和 fixture 用于开发验证。
+
+验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
+Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
+两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
+升级时，保留已签收的版本与回执。
 
 之后的版本只做一次回归冒烟，不因升级重新执行已签收 AC 的整套矩阵。最小冒烟包含：
 
 1. 在该部署通过正式业务验收入口新建 Session，完成一次执行并回读 `completed` 和结果；
-   生产 Helm 仓库使用 `deploy.sh prod accept`。
+   生产使用 `deploy.sh prod accept`，预览使用目标槽位的 `accept`。
 2. 按该 Issue 已批准的场景、权限和样本约束，执行一条关键路径并保存可回读结果。
 
-升级冒烟另记新发布版本、Helm revision、Session/Execution、关键路径和结果，保留原 AC 的
-具名版本签收及证据，不把新版本冒烟改写为原矩阵重验。冒烟不代替尚未完成的 AC；失败时按
+升级冒烟按上述环境规则记录本次部署的版本标识、Helm revision、Session/Execution、关键路径和结果，
+原 AC 的签收记录和证据继续绑定当时的部署。冒烟不代替尚未完成的 AC；失败时按
 [失败处理](#8-失败处理)记录回归并安排修复或回退，不宣称该版本冒烟通过。
 
 ### 10.3 生产部署执行器
@@ -331,7 +334,7 @@ CI、单元测试、本地 Harness、kind 或 fixture 不能代替该现场 AC�
   以及标准镜像改从内部 Registry 拉取后的逐镜像 Registry 核对与 ImageCache 状态写入 Summary 和 Artifact，不含 Secret、Session 标识
   或会话内容。本仓库的 Actions 日志、Summary 与 Artifact 公开可见，所以部署入口的原始输出（渲染、
   diff、Pod 与节点地址、内部主机）只保存在集群内的日志 Secret，GitHub 侧只记录提交、revision、
-  计数与结论。日志 Secret 位于执行器自己的 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
+  计数与结论。日志 Secret 位于执行器专用的日志 namespace，部署凭据保存在独立 namespace。独立 `accept` 仅在已授权验收 Agent 上创建业务 Task，
   `status`、`diff`、`verify` 继续只读。
 
 预热沿用 [§10.1](#101-ack-镜像缓存部署) 的规则；未启用严格缓存准入时，执行器创建缓存但不等待
