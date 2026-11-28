@@ -53,6 +53,7 @@ export interface RuntimeMessagesTransportOptions {
 	};
 	readonly client?: "claude" | "opencode" | "pi";
 	readonly textOnly?: true;
+	readonly piWorkspaceRead?: boolean;
 	readonly openCodeSkills?: {
 		readonly folders: readonly string[];
 		verifySources(): Promise<void>;
@@ -319,7 +320,7 @@ export async function openRuntimeMessagesTransport(
 				)
 					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
 				if (
-					options.piSkills &&
+					(options.piSkills || options.piWorkspaceRead) &&
 					(body.tool_choice !== undefined ||
 						(body.tools !== undefined &&
 							(!Array.isArray(body.tools) ||

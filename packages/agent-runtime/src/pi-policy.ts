@@ -2,9 +2,12 @@ import { constants } from "node:fs";
 import {
 	access,
 	glob,
+	lstat,
 	mkdir,
+	open,
 	readdir,
 	readFile,
+	realpath,
 	stat,
 	writeFile,
 } from "node:fs/promises";
@@ -167,7 +170,34 @@ export function createPiWorkspaceTools(
 	};
 	return {
 		read: createReadToolDefinition(workspace, {
-			operations: { readFile: read, access: check },
+			operations: {
+				access: check,
+				async readFile(path) {
+					await guard(path);
+					await dispatch("read", path);
+					const file = await open(
+						path,
+						constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+					);
+					try {
+						const opened = await file.stat();
+						const current = await lstat(path);
+						if (
+							!opened.isFile() ||
+							opened.nlink !== 1 ||
+							opened.dev !== current.dev ||
+							opened.ino !== current.ino ||
+							(await realpath(path)) !== path ||
+							(process.platform === "linux" &&
+								(await realpath(`/proc/self/fd/${file.fd}`)) !== path)
+						)
+							throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+						return await file.readFile();
+					} finally {
+						await file.close();
+					}
+				},
+			},
 		}),
 		write: createWriteToolDefinition(workspace, {
 			operations: {

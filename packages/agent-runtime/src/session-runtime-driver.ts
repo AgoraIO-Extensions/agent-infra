@@ -715,6 +715,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		file: DurableJsonFile<Session>,
 		executionId: string,
 		input: RuntimeOperationFactV2,
+		localTool = false,
 	): Promise<void> {
 		const fact = RuntimeOperationFactV2Schema.parse(input);
 		await file.update((state) => {
@@ -727,7 +728,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					"Runtime operation fact is no longer current",
 					409,
 				);
-			appendTurnOperationFactV1(turn, fact, state, this.options.cursorPrefix);
+			appendTurnOperationFactV1(
+				turn,
+				fact,
+				state,
+				this.options.cursorPrefix,
+				localTool,
+			);
 		});
 		for (const wake of this.waiters.get(file.read().binding.ref) ?? []) wake();
 	}
@@ -2122,7 +2129,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				...(resolveModelCredential ? { resolveModelCredential } : {}),
 				...(browser ? { browser } : {}),
 				recordOperationFact: async (fact) => {
-					await this.recordFact(file, command.executionId, fact);
+					await this.recordFact(
+						file,
+						command.executionId,
+						fact,
+						fact.kind === "tool" && fact.executionBoundary === "sandbox-local",
+					);
 					if (
 						fact.kind === "model" &&
 						["intent", "started"].includes(fact.phase)

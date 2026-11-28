@@ -133,6 +133,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				endTurn: () => void;
 				onUnknown: () => Promise<void>;
 				deploymentSkills?: Awaited<ReturnType<typeof openPiDeploymentSkills>>;
+				workspaceRead: boolean;
 			}?,
 		]
 	) => Promise<
@@ -180,7 +181,10 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										),
 									},
 								}
-							: { textOnly: true as const }),
+							: sdkSession.workspaceRead
+								? {}
+								: { textOnly: true as const }),
+						piWorkspaceRead: sdkSession.workspaceRead,
 						openRequest: paseoModelRequest(
 							sdkSession.session,
 							createPaseoModelAuthorizer(
@@ -313,6 +317,12 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							!options.authorizeToolAction
 						)
 							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						const workspaceRead = !!(
+							deploymentSkills &&
+							session.ordinaryTurn &&
+							session.executionId &&
+							session.recordOperationFact
+						);
 						const scopedLaunch = await launch(
 							session.directory,
 							session.selection,
@@ -323,6 +333,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							{
 								session,
 								deploymentSkills,
+								workspaceRead,
 								onUnknown: async () => {
 									if (await native?.handleCancellationStreamLoss()) return;
 									modelUnknown.resolve();
@@ -358,6 +369,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										endpoint: scopedLaunch.modelAccess.endpoint,
 										proxyToken: scopedLaunch.modelAccess.credential,
 										piSkills: Boolean(deploymentSkills?.folders.length),
+										piWorkspaceRead: workspaceRead,
 									})
 								: await launchPaseoDaemon({
 										directory: session.directory,
@@ -381,6 +393,9 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								close,
 								exited: Promise.race([daemon.exited, modelUnknown.promise]),
 								hasConfirmedModelTurn: () => confirmed,
+								piWorkspaceRead: workspaceRead
+									? { hasDeploymentSkills: !!deploymentSkills?.folders.length }
+									: undefined,
 							});
 							return {
 								...native,

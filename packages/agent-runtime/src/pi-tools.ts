@@ -30,4 +30,6 @@ export function piToolId(toolName: unknown) {
 		? (piToolIds[toolName] as string)
 		: toolName;
 }
+export const piDeploymentFiles = "/opt/agent/deployment-view/published/files";
+export const piPublishedSkillsPrefix = `${piDeploymentFiles}/.agents/skills/`;
 export const piProjectReadTitle = "agent-infra-published-skill-read";
