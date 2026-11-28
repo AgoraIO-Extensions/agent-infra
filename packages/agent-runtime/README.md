@@ -4,14 +4,14 @@
 
 ## Protected Connection MCP compatibility
 
-受保护的 Connection MCP 只在已有安全的 Runtime 内部 transport 时开放。固定 Pi 0.99.0 通过显式 `pi-extension-loopback-v1` gate 使用官方 MCP extension；固定 OpenCode 1.19.0 的 ACP HTTP MCP 接缝通过显式 `acp-loopback-v1` gate 开放。两者都只把短期 loopback bearer 传给原生进程，Connection token 仍留在 Host 的 `StandardMcpClient`。
+受保护的 Connection MCP 只在已有安全的 Runtime 内部 transport 时开放。固定 Pi 0.99.0 通过显式 `pi-extension-loopback-v1` gate 使用官方 MCP extension；固定 OpenCode 1.19.6 的 ACP HTTP MCP 接缝通过显式 `acp-loopback-v1` gate 开放。两者都只把短期 loopback bearer 传给原生进程，Connection token 仍留在 Host 的 `StandardMcpClient`。
 
 Claude 使用已审核的 SDK 内部 MCP bridge；Host 只把受保护的 client input 交给 Claude Driver，token 不进入 Claude 原生进程的环境、参数或配置。
 
 | Runtime | 固定上游 | 当前结论 |
 | --- | --- | --- |
 | Pi RPC | `@earendil-works/pi-coding-agent@0.99.0`，commit `4b060d3a98618019adb9985d517516c8e99a2bbe` | 官方 MCP extension 通过 Host-owned loopback bridge 接入，Connection token 不进入 Pi extension 配置 |
-| Generic ACP/OpenCode | OpenCode `1.19.0`，commit `733b2c627e5aec39cb33cc22373bdce33053ef2c`；Host ACP SDK `1.4.0`，上游 ACP SDK `0.21.0` | `session/new` 接收 HTTP MCP server，Host-owned loopback bridge 通过显式 `acp-loopback-v1` gate；Connection token 不进入原生进程 |
+| Generic ACP/OpenCode | OpenCode `1.19.6`，commit `f4e363c8295fa90a03dddc451882fffe8fbce357`；Host ACP SDK `1.4.0`，上游 ACP SDK `0.21.0` | `session/new` 接收 HTTP MCP server，Host-owned loopback bridge 通过显式 `acp-loopback-v1` gate；Connection token 不进入原生进程 |
 
 只有通过固定产物哈希、协议接缝和显式 capability gate 的上游，才可以增加接入；Pi 的上游限制仍保留。
 
