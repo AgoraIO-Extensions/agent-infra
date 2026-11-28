@@ -3,7 +3,7 @@
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { privateBytes } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
-import { codexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
+import { singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
 import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -245,17 +245,12 @@ export function readSingleAgentSessionCompute(kubeconfig, namespace) {
 	const { items } = JSON.parse(run(["--kubeconfig", kubeconfig, "-n", namespace, "get",
 		"pods,deployments,replicasets", "-l", "app.kubernetes.io/component=platform-worker",
 		"--request-timeout=15s", "-o", "json"], undefined, 20_000));
-	assert(Array.isArray(items) && items.some(item => item.kind === "Deployment" &&
-		item.metadata?.name === "agent-infra-worker"), "WORKER_PLACEMENT_INVALID");
-	const placements = activeWorkerSpecs(items).map(spec => {
-		assert(!spec?.containers?.find(container => container.name === "platform-worker")?.envFrom?.length,
-			"WORKER_PLACEMENT_INVALID");
-		return codexAcsPlacementV1({ metadata: { namespace }, spec: { template: { spec } } }, namespace);
-	});
-	const acs = placements.find(Boolean);
-	if (acs) assert(placements.every(placement => (placement?.session ?? "eci") === acs.session),
-		"RUNTIME_INPUT_COMPUTE_DRIFT");
-	return acs?.session;
+	assert(Array.isArray(items), "WORKER_PLACEMENT_INVALID");
+	const target = items.find(item => item.kind === "Deployment" && item.metadata?.name === "agent-infra-worker");
+	assert(target, "WORKER_PLACEMENT_INVALID");
+	const writers = items.filter(item => item === target || item.kind !== "Deployment" ||
+		item.spec?.replicas !== 0 || (item.status?.replicas ?? 0) > 0);
+	return singleAgentSessionComputeV1(activeWorkerSpecs(writers));
 }
 
 export function assertAcsTemplatePreflightJob(job, sessionCompute) {

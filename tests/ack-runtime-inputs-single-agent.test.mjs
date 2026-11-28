@@ -29,12 +29,12 @@ const template = {
 	modelId: "model-1",
 };
 
-function worker(agent, session) {
+function worker(agent, session, architecture = "amd64") {
 	const env = [
 		{
 			name: "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT",
 			value: JSON.stringify({
-				architecture: "amd64",
+				architecture,
 				legacyUnplaced: "retain-until-lifecycle",
 				compute: agent,
 			}),
@@ -303,6 +303,39 @@ test("single-Agent publication binds the measured Session instance while old Wor
 		driver: "codex",
 		transport: "paseo-sdk-pod",
 	});
+	const spec = worker("eci", "eci").spec.template.spec;
+	const eciWriter = { ...oldPod, spec };
+	const legacy = {
+		...oldPod,
+		spec: { containers: [{ name: "platform-worker" }] },
+	};
+	for (const writer of [
+		legacy,
+		{ ...oldPod, spec: worker("eci", "eci", "arm64").spec.template.spec },
+	]) {
+		await setWorkers(current, writer);
+		await assert.rejects(run(deploy, dir), /ACS_WORKER_PLACEMENT_UNPROVEN/);
+	}
+	const consumer = spec.containers[0];
+	consumer.envFrom = [{ prefix: "OBS_", configMapRef: { name: "metrics" } }];
+	const drained = {
+		kind: "Deployment",
+		metadata: { name: "retired-worker" },
+		spec: { replicas: 0, template: { spec: legacy.spec } },
+		status: { replicas: 0 },
+	};
+	await setWorkers(
+		current,
+		eciWriter,
+		{ ...legacy, status: { phase: "Succeeded" } },
+		drained,
+	);
+	assert.equal(await run(deploy, dir), "adopted");
+	await setWorkers(current, { ...drained, status: { replicas: 1 } });
+	await assert.rejects(run(deploy, dir), /ACS_WORKER_PLACEMENT_UNPROVEN/);
+	consumer.envFrom[0].prefix = "AGENT_INFRA_SESSION_";
+	await setWorkers(current, eciWriter);
+	await assert.rejects(run(deploy, dir), /ACS_WORKER_PLACEMENT_UNPROVEN/);
 	for (const released of [current, worker("eci", "acs")]) {
 		await setWorkers(released);
 		assert.equal(await run(deploy, dir), "adopted");
