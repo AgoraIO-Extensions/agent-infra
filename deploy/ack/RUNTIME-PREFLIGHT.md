@@ -177,8 +177,10 @@ ACS 切换时，预检读取目标配置 Secret。对仍可接单的 Worker Pod�
 Helm 将网络字段核对附在原业务配置末尾。实际 Worker 在开始接单前核对两者的选择器、出站、快照和网关字段，差异返回 `WORKER_NETWORK_CONFIGURATION_MISMATCH`。
 预检核对 chart 的校验代码和只读挂载，在隔离进程中加载同一份网络模块。回执绑定业务配置、网络模块和已挂载的依赖摘要。
 
-生产发布执行器使用 `--acs-rollout` 对目标清单和现存写入方重新核对。回滚检查及实际回滚均使用指定 Helm revision。
-目标和现场均已证实没有 ACS 时，回执为 `NO_ACS_ROLLOUT`。涉及 ACS 时须提供对应的逐节点证据。
+生产发布执行器使用 `--acs-rollout` 对目标清单和现存写入方重新核对。显式回滚使用指定 Helm revision。
+升级使用 `--atomic` 时，还须读取 Helm 失败后会恢复的最近一次成功 revision。在写入前分别核对升级与恢复所需的算力、网络策略和逐节点回执，每次结果绑定两份清单的摘要。
+部署执行器从现有发布 Secret 的 `evidence.json` 读取升级回执。如果自动恢复需要不同的回执，可由同一 Secret 的 `rollback-evidence.json` 提供。
+目标、恢复版本和现场均已证实没有 ACS 时，ACS 预检返回 `NO_ACS_ROLLOUT`。
 
 Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kubernetes 准入策略在重新创建 Pod 时核对原算力。
 需要保留另一种算力恢复能力时，可在探针计划的 Helm values 设置 `sessionRuntimeScheduling.retainBothComputes=true`。

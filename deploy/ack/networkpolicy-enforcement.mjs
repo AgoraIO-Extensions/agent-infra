@@ -365,11 +365,51 @@ export function observedSessionComputes(documents, namespace) {
 		!policy.status?.typeChecking?.expressionWarnings?.length ? admitted : ["eci", "acs"];
 }
 
-/**
- * The placement the release will hand the Worker: its chart-rendered env, the
- * Worker's only placement source (it refuses a module-supplied one at startup).
- */
-function renderedRolloutTarget(renderedManifest, namespace) {
+// The first Helm revision contains PostgreSQL, bootstrap Secrets and, when
+// enabled, the chart's Skill object storage. Helm stores hooks separately.
+function databaseBootstrap(documents) {
+	const postgres = "agent-infra-postgres";
+	const pgLabels = { "app.kubernetes.io/name": postgres };
+	const component = "app.kubernetes.io/component";
+	const byId = new Map(documents.map(doc => [doc.kind + "/" + doc.metadata?.name, doc]));
+	if (byId.size !== documents.length) return false;
+	const service = byId.get("Service/" + postgres);
+	const stateful = byId.get("StatefulSet/" + postgres);
+	const pod = stateful?.spec?.template?.spec;
+	const pg = pod?.containers?.[0];
+	if (service?.apiVersion !== "v1" || service.spec?.clusterIP !== "None" ||
+		!same(service.spec.selector, pgLabels) || !same(service.spec.ports, [{name: "postgres", port: 5432, targetPort: "postgres"}]) ||
+		stateful?.apiVersion !== "apps/v1" || stateful.spec?.serviceName !== postgres ||
+		!same(stateful.spec.selector, {matchLabels: pgLabels}) || !same(stateful.spec.template?.metadata?.labels, pgLabels) ||
+		pod?.automountServiceAccountToken !== false || pod.containers?.length !== 1 || pg?.name !== "postgres" ||
+		pg.command || pg.args || pg.readinessProbe?.exec?.command?.[0] !== "pg_isready" ||
+		!pg.volumeMounts?.some(m => m.name === "data" && m.mountPath === "/var/lib/postgresql/data") ||
+		!stateful.spec.volumeClaimTemplates?.some(claim => claim.metadata?.name === "data") ||
+		pod.initContainers?.some(c => c.name !== "dashboard-tls-key-mode" || c.image !== pg.image)) return false;
+	const minio = "agent-infra-minio";
+	const storage = byId.get("Deployment/" + minio);
+	const hasStorage = !!storage && byId.has("Service/" + minio) && byId.has("PersistentVolumeClaim/" + minio);
+	return documents.every(doc => {
+		if (doc === service || doc === stateful) return true;
+		const labels = doc.metadata?.labels;
+		if (labels?.["app.kubernetes.io/name"] !== "agent-infra" || labels["app.kubernetes.io/managed-by"] !== "Helm") return false;
+		if (doc.apiVersion === "v1" && (doc.kind === "Secret" ||
+			(doc.kind === "ResourceQuota" && doc.metadata.name === "agent-infra-ack-quota"))) return true;
+		if (!hasStorage || labels[component] !== "skill-object-storage") return false;
+		if (doc.apiVersion === "v1" && ["Service", "PersistentVolumeClaim"].includes(doc.kind)) return doc.metadata.name === minio;
+		const template = doc.spec?.template;
+		const containers = template?.spec?.containers;
+		if (containers?.length !== 1 || template.spec.automountServiceAccountToken !== false || template.spec.initContainers?.length)
+			return false;
+		if (doc === storage) return doc.apiVersion === "apps/v1" && template.metadata?.labels?.[component] === "skill-object-storage" &&
+			containers[0].name === "minio" && same(containers[0].command, ["/usr/bin/minio"]);
+		return doc.apiVersion === "batch/v1" && doc.kind === "Job" && doc.metadata.name === minio + "-bucket" &&
+			doc.metadata.annotations?.["helm.sh/hook"] === "post-install,post-upgrade" &&
+			template.metadata?.labels?.[component] === "skill-object-storage-init" && containers[0].name === "bucket";
+	});
+}
+
+function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	const documents = renderedDocuments(renderedManifest);
 	const workers = documents.filter(
 		(item) =>
@@ -377,6 +417,20 @@ function renderedRolloutTarget(renderedManifest, namespace) {
 			item.spec?.template?.metadata?.labels?.["app.kubernetes.io/component"] ===
 				"platform-worker",
 	);
+	if (rollout) {
+		if (documents.some(doc => doc.metadata?.namespace && doc.metadata.namespace !== namespace))
+			fail("RENDERED_MANIFEST_INVALID");
+		// Helm normally omits metadata.namespace; these cluster-scoped objects
+		// carry the release namespace in their names.
+		for (const doc of documents) {
+			if (!/^(?:Mutating|Validating)AdmissionPolicy(?:Binding)?$/.test(doc.kind)) continue;
+			const name = doc.metadata?.name;
+			const suffix = ["-session-eci", "-agent-workload-eci", "-session-network-compute"].find(end => name?.endsWith(end));
+			if (suffix && name !== namespace + suffix) fail("RENDERED_MANIFEST_INVALID");
+		}
+		if (workers.length === 0 && databaseBootstrap(documents)) return { namespace, documents, requiredComputes: [] };
+		if (workers[0]?.metadata?.name !== "agent-infra-worker") fail("RENDERED_MANIFEST_INVALID");
+	}
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
 	const { placement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
 	const computes = {
@@ -430,13 +484,15 @@ function hasAcsMetadata(metadata) {
 }
 
 /** Include writers that can still create workloads during an ACS rollout. */
-export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmission, controllers = []) {
+export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmission, controllers = [], atomicPeer) {
 	const active = liveRolloutWorkerSpecs(writers);
+	if (atomicPeer?.worker) active.push(...liveRolloutWorkerSpecs([atomicPeer.worker]));
 	const placements = active.map((spec) => {
 		const { placement, sessionPlacement } = workerComputePlacementV1(spec);
 		return { spec, placement, sessionPlacement };
 	});
-	const backends = new Set([...rendered.requiredComputes, ...(rendered.sessionAdmission ?? [])]);
+	const backends = new Set([...rendered.requiredComputes, ...(rendered.sessionAdmission ?? []),
+		...(atomicPeer?.requiredComputes ?? []), ...(atomicPeer?.sessionAdmission ?? [])]);
 	for (const { spec, placement, sessionPlacement } of placements) {
 		for (const compute of workerBackends(spec, {
 			agent: placement?.compute ?? "eci",
@@ -473,6 +529,7 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 		// Helm can start the candidate Worker before it replaces the admission
 		// policy, even after every previous Worker has drained.
 		for (const compute of liveAdmission ?? ["eci", "acs"]) backends.add(compute);
+		if (atomicPeer) for (const compute of atomicPeer.sessionAdmission ?? ["eci", "acs"]) backends.add(compute);
 	}
 	if (backends.has("acs") && placements.some(({ placement, sessionPlacement }) =>
 		!placement || placement.architecture !== rendered.placement?.architecture ||
@@ -1199,6 +1256,7 @@ export function validateNetworkPolicyEnforcementV1({
 	targetMatchesSource = true,
 	renderedManifest,
 	observed,
+	atomicPeer,
 	now = Date.now(),
 }) {
 	const evidence = parseEvidence(input);
@@ -1294,6 +1352,7 @@ export function validateNetworkPolicyEnforcementV1({
 	const forbidden = [
 		config.workerSelector,
 		...workerPodSelectors,
+		...(atomicPeer?.worker && liveRolloutWorkerSpecs([atomicPeer.worker]).length ? workerSelectors(atomicPeer).selectors : []),
 		config.platformApiSelector,
 		...(config.routeNamespace === evidence.namespace.name
 			? [config.routeSelector]
@@ -1394,7 +1453,7 @@ export function validateNetworkPolicyEnforcementV1({
 				`${probe.destination.nodeName}/${probe.destination.compute ?? "eci"}`,
 		),
 	);
-	const requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers);
+	const requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers, atomicPeer);
 	if (requiredComputes.includes("acs"))
 		checkRolloutWorkerSources(rendered, observed, workerConfigurationSha256, templates, evidence.namespace.name, targetMatchesSource);
 	if (
@@ -1602,7 +1661,7 @@ function collectRolloutInventory(namespace, kubectl, requireNamedAdmission = fal
 	return { controllers: controllers.items, workers, sessions, liveAdmission };
 }
 
-export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false) {
+export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, readSources = false, atomicPeer) {
 	const read = (args) => JSON.parse(kubectl(args));
 	const namespaceObject = read(["get", "namespace", namespace, "-o", "json"]);
 	const kubeSystem = read(["get", "namespace", "kube-system", "-o", "json"]);
@@ -1610,7 +1669,7 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 	if (!Array.isArray(nodes?.items)) fail("READ_FAILED");
 	const { controllers, workers, sessions, liveAdmission } = collectRolloutInventory(namespace, kubectl);
 	const workerSources = new Map();
-	if (readSources && acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers).includes("acs")) {
+	if (readSources && acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers, atomicPeer).includes("acs")) {
 		const candidate = rendered.worker.spec.template.spec.containers.find((c) => c.name === "platform-worker");
 		for (const item of workers) {
 			const [spec] = liveRolloutWorkerSpecs([item]);
@@ -1651,7 +1710,7 @@ export function collectNetworkPolicyObservedV1(namespace, kubectl, rendered, rea
 
 // The production executor already binds the mirrored image digest to an immutable release.
 // With an older target or no matching receipt, use the target image's network renderer.
-function targetWorkerReleaseMatches(image) {
+export function targetWorkerReleaseMatches(image) {
 	if (!process.env.AGENT_INFRA_RELEASE_FILE) return false;
 	try {
 		const release = JSON.parse(readFileSync(process.env.AGENT_INFRA_RELEASE_FILE, "utf8"));
@@ -1664,10 +1723,29 @@ function targetWorkerReleaseMatches(image) {
 			manifest?.schemaVersion !== 1 || manifest.platform !== "linux/amd64" || manifest.commitSha !== source.sha ||
 			worker?.repository !== "ghcr.io/agoraio-extensions/agent-infra/platform-worker" ||
 			!/^sha256:[a-f0-9]{64}$/u.test(worker.digest) || !image.endsWith("/platform-worker@" + worker.digest)) return false;
-		const options = { cwd: new URL("../../", import.meta.url), encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] };
-		if (execFileSync("git", ["rev-parse", "HEAD"], options).trim() !== source.sha) return false;
-		execFileSync("git", ["diff", "--quiet", "HEAD", "--", "deploy/ack", "packages/platform-core/src"], options);
-		return true;
+		const verifier = realpathSync(new URL("../../", import.meta.url));
+		const git = (cwd, args) => execFileSync("git", args, {
+			cwd, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		try {
+			if (git(verifier, ["rev-parse", "HEAD"]) === source.sha) {
+				git(verifier, ["diff", "--quiet", "HEAD", "--", "deploy/ack", "packages/platform-core/src"]);
+				return true;
+			}
+		} catch {
+			// The runner stages its verified archive in an index without a HEAD.
+		}
+		const tree = process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+		const target = process.env.AGENT_INFRA_SOURCE_WORKTREE;
+		if (!/^[a-f0-9]{40}$/u.test(tree ?? "") || !target?.startsWith("/") ||
+			realpathSync(process.env.GITHUB_WORKSPACE) !== verifier ||
+			realpathSync(git(verifier, ["rev-parse", "--show-toplevel"])) !== verifier ||
+			git(target, ["rev-parse", "HEAD"]) !== source.sha ||
+			git(target, ["rev-parse", source.sha + "^{tree}"]) !== tree ||
+			git(verifier, ["write-tree"]) !== tree) return false;
+		git(verifier, ["diff", "--quiet", "--"]);
+		git(target, ["diff", "--quiet", "HEAD", "--"]);
+		return [verifier, target].every(cwd => !git(cwd, ["ls-files", "--others", "--exclude-standard"]));
 	} catch { return false; }
 }
 
@@ -1689,24 +1767,26 @@ async function runGate() {
 				stdio: ["ignore", "pipe", "ignore"],
 			},
 		);
-	let renderedManifest;
+	let renderedManifest, peerManifest;
 	try {
 		renderedManifest = process.env.ACK_RENDERED_MANIFEST_FILE
 			? readFileSync(process.env.ACK_RENDERED_MANIFEST_FILE, "utf8")
 			: undefined;
+		if (rollout && process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)
+			peerManifest = readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE, "utf8");
 	} catch {
 		fail("RENDERED_MANIFEST_REQUIRED");
 	}
+	const atomicPeer = peerManifest === undefined ? undefined : renderedRolloutTarget(peerManifest, namespace, true);
+	const peerReceipt = atomicPeer ? { atomicPeerManifestSha256: sha256(peerManifest) } : {};
 	if (rollout) {
-		const target = renderedRolloutTarget(renderedManifest, namespace);
-		if (target.deployment !== "agent-infra-worker" ||
-			(target.worker.metadata.namespace && target.worker.metadata.namespace !== namespace)) fail("RENDERED_MANIFEST_INVALID");
+		const target = renderedRolloutTarget(renderedManifest, namespace, true);
 		const { workers, sessions, liveAdmission, controllers } = collectRolloutInventory(namespace, kubectl, true);
 		const backends = acsRolloutBackends({ ...target, sessionArchitecture:
-			target.sessionPlacement?.architecture ?? target.placement?.architecture }, workers, sessions, liveAdmission, controllers);
+			target.sessionPlacement?.architecture ?? target.placement?.architecture }, workers, sessions, liveAdmission, controllers, atomicPeer);
 		if (!backends.includes("acs")) {
 			process.stdout.write(JSON.stringify({ status: "skipped", scope: "acs-rollout", reason: "NO_ACS_ROLLOUT",
-				renderedManifestSha256: sha256(renderedManifest), fieldAcceptanceSigned: false }) + "\n");
+				renderedManifestSha256: sha256(renderedManifest), ...peerReceipt, fieldAcceptanceSigned: false }) + "\n");
 			return;
 		}
 		if (!target.placement) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
@@ -1726,14 +1806,14 @@ async function runGate() {
 		}
 
 		const facts = { networkPolicy: "unknown", computes: rendered.computes,
-			renderedManifestSha256: sha256(renderedManifest), fieldAcceptanceSigned: false };
+			renderedManifestSha256: sha256(renderedManifest), ...peerReceipt, fieldAcceptanceSigned: false };
 		try {
 			const observed = collectNetworkPolicyObservedV1(namespace, kubectl, rendered);
 			facts.namespaceUidSha256 = sha256(text(observed.namespace.uid, uidPattern, "READ_FAILED"));
 			facts.activeWorkerSpecs = liveRolloutWorkerSpecs(observed.workers).length;
 			facts.agentControllers = observed.controllers.length;
 			facts.sessionResources = observed.sessions.length;
-			facts.requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers);
+			facts.requiredComputes = acsRolloutBackends(rendered, observed.workers, observed.sessions, observed.liveAdmission, observed.controllers, atomicPeer);
 		} catch (error) {
 			facts.observationError = error instanceof NetworkPolicyEnforcementError ? error.code : "READ_FAILED";
 		}
@@ -1757,7 +1837,8 @@ async function runGate() {
 		renderedManifest,
 		workerConfigurationSha256,
 		targetMatchesSource,
-		observed: collectNetworkPolicyObservedV1(namespace, kubectl, target, true),
+		atomicPeer,
+		observed: collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer),
 	});
 	if (rollout) {
 		workerNetworkSource(target.worker.spec.template.spec, candidate);
@@ -1765,9 +1846,20 @@ async function runGate() {
 		if (!targetMatchesSource &&
 			!same(imageNetworkTemplates(candidate.image, projected, environment), summary.networkPolicyTemplates))
 			fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
+		if (atomicPeer?.worker && peerManifest !== renderedManifest && liveRolloutWorkerSpecs([atomicPeer.worker]).length) {
+			const { worker } = workerNetworkSource(atomicPeer.worker.spec.template.spec, candidate);
+			// A recovery revision must carry its own mounted source. The forward
+			// release's external bootstrap inputs cannot attest a historical one.
+			const peerConfig = await deriveNetworkPolicyDeploymentConfigV1({ renderedManifest: peerManifest, namespace });
+			const sameRenderer = worker.image === candidate.image && targetMatchesSource;
+			const templates = sameRenderer || targetWorkerReleaseMatches(worker.image)
+				? networkPolicyTemplateDigestsV1(peerConfig.config)
+				: imageNetworkTemplates(worker.image, peerConfig.projected, peerConfig.environment);
+			if (!same(templates, summary.networkPolicyTemplates)) fail("ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
+		}
 	}
 	process.stdout.write(
-		`${JSON.stringify({ ...summary, workerConfigurationSha256 })}\n`,
+		`${JSON.stringify({ ...summary, workerConfigurationSha256, ...peerReceipt })}\n`,
 	);
 }
 

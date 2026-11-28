@@ -89,7 +89,12 @@ function render(values) {
 	);
 }
 
-function publicationNetworkInputs(t, enabled, addition = "", networkSource) {
+function publicationNetworkInputs(
+	t,
+	enabled,
+	addition = "",
+	networkSource = null,
+) {
 	const dir = mkdtempSync(join(tmpdir(), "acs-publication-network-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const values = fixture("https://control.invalid");

@@ -68,6 +68,10 @@ const caFile = "/etc/agent-infra/kube-ca/ca.crt";
 const apiServer = "https://kubernetes.default.svc";
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
+const networkEvidenceFiles = {
+	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "evidence.json",
+	AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "rollback-evidence.json",
+};
 
 export class DeployError extends Error {
 	readonly code: string;
@@ -538,6 +542,32 @@ function connect(context: Context): void {
 	const knownHostsFile = join(context.work, "known_hosts");
 	writeFileSync(keyFile, deployKey.endsWith("\n") ? deployKey : `${deployKey}\n`, { mode: 0o600 });
 	writeFileSync(knownHostsFile, knownHosts, { mode: 0o600 });
+	delete context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+	for (const name of Object.keys(networkEvidenceFiles)) delete context.env[name];
+	if (writes(context.inputs.command)) {
+		// Both jobs have verified this archive against github.sha before they run the executor.
+		const workspace = context.env.GITHUB_WORKSPACE;
+		const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
+		if (!workspace?.startsWith("/") || !sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA || !sha40.test(metadata.tree?.sha ?? ""))
+			throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the protected executor source tree is unavailable");
+		context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = metadata.tree.sha;
+		const yamlPackage = join(workspace, "node_modules", "yaml");
+		const archive = join(context.work, "yaml.tgz");
+		// This is the root lockfile's yaml@2.8.3 tarball, the verifier's only external dependency.
+		capture(context, "bash", ["-ec", 'source "$1"; fetch "$2" "$3" "$4"', "yaml",
+			join(workspace, "deploy", "ack", "fetch-deploy-tool.sh"),
+			"https://registry.npmmirror.com/yaml/-/yaml-2.8.3.tgz", "9539805d7447def2bed5c5b4acacc283362c5e80abc5d93472b2f35f0cbf85ad", archive]);
+		mkdirSync(yamlPackage, { recursive: true });
+		capture(context, "tar", ["-xzf", archive, "--strip-components=1", "-C", yamlPackage]);
+		for (const [name, key] of Object.entries(networkEvidenceFiles)) {
+			const evidence = value(key);
+			if (evidence !== undefined) {
+				const file = join(context.work, key);
+				writeFileSync(file, evidence, { mode: 0o600, flag: "wx" });
+				context.env[name] = file;
+			}
+		}
+	}
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	if (context.inputs.command === "accept" || (context.inputs.command === "deploy" && context.phase === "apply")) {
 		const acceptance = value("acceptance.json");
@@ -785,6 +815,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
+		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
 		storeLog(context);
 		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));

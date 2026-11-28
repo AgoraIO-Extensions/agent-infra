@@ -40,6 +40,8 @@ const deployScript = fileURLToPath(
 const helmSha = "a".repeat(40);
 const otherSha = "b".repeat(40);
 const sourceSha = "c".repeat(40);
+const executorSha = "d".repeat(40);
+const executorTree = "e".repeat(40);
 
 test("inputs accept only known commands, a full main commit and a rollback revision", () => {
 	assert.deepEqual(parseInputs({ DEPLOY_COMMAND: "status" }), {
@@ -327,6 +329,8 @@ function harness({
 	acceptRevision = 112,
 	postAcceptRevision,
 	standardTemplateRegistry = false,
+	networkEvidence,
+	rollbackEvidence,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -334,6 +338,27 @@ function harness({
 	const fixture = join(root, "fixture");
 	mkdirSync(bin);
 	mkdirSync(temp);
+	const workspace = join(root, "executor-source");
+	mkdirSync(join(workspace, "deploy", "ack"), { recursive: true });
+	const yaml = join(root, "package");
+	mkdirSync(yaml);
+	writeFileSync(
+		join(yaml, "package.json"),
+		'{"name":"yaml","version":"2.8.3"}',
+	);
+	writeFileSync(
+		join(workspace, "deploy", "ack", "fetch-deploy-tool.sh"),
+		[
+			"fetch() {",
+			'  [[ "$1" == https://registry.npmmirror.com/yaml/-/yaml-2.8.3.tgz ]] || return 1',
+			'  tar -czf "$3" -C "$GITHUB_WORKSPACE/.." package',
+			"}",
+		].join("\n"),
+	);
+	writeFileSync(
+		join(temp, "executor-commit.json"),
+		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
+	);
 	mkdirSync(join(fixture, "agent-infra", "environments", "prod"), {
 		recursive: true,
 	});
@@ -381,6 +406,13 @@ function harness({
 		`#!/usr/bin/env bash
 set -e
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
+if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
+  node -e 'const fs=require("node:fs"),e=process.env;
+    const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
+    fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
+      workspace:e.GITHUB_WORKSPACE,evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
+      rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
+fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == gate ]]; then
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "$4"
@@ -413,6 +445,8 @@ fi
 				"helm-repository": "ssh://git@deploy.invalid/ai/helm.git",
 				"helm-deploy-key": "KEY",
 				"known-hosts": "deploy.invalid ssh-ed25519 AAAA",
+				...(networkEvidence && { "evidence.json": networkEvidence }),
+				...(rollbackEvidence && { "rollback-evidence.json": rollbackEvidence }),
 				...(acceptance
 					? {
 							"acceptance.json": JSON.stringify({
@@ -519,6 +553,8 @@ esac`,
 	const env = (extra) => ({
 		PATH: `${bin}:${process.env.PATH}`,
 		RUNNER_TEMP: temp,
+		GITHUB_SHA: executorSha,
+		GITHUB_WORKSPACE: workspace,
 		GITHUB_RUN_ID: "42",
 		GITHUB_RUN_ATTEMPT: "1",
 		GITHUB_OUTPUT: join(root, "output"),
@@ -539,6 +575,11 @@ esac`,
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
+		networkInputs: () =>
+			readFileSync(join(root, "network-inputs"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line)),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
 		output: () =>
@@ -696,6 +737,81 @@ test("rollback writes only after approval", (t) => {
 	);
 	assert.deepEqual(h.calls(), ["deploy.sh prod rollback 111"]);
 	assert.match(h.summary(), /revert the deployment repository commits/u);
+});
+
+test("the production deploy and rollback use the protected executor tree and private evidence in both phases", (t) => {
+	const evidence = '{"probe":"private-network-evidence"}\n';
+	const rollback = '{"probe":"private-rollback-evidence"}\n';
+	const h = harness({
+		networkEvidence: evidence,
+		rollbackEvidence: rollback,
+		acceptance: true,
+	});
+	t.after(h.cleanup);
+	for (const command of ["deploy", "rollback"]) {
+		for (const phase of ["plan", "apply"]) {
+			assert.equal(
+				h.run(phase, {
+					DEPLOY_COMMAND: command,
+					...(command === "rollback" && { DEPLOY_REVISION: "111" }),
+					PLANNED_HELM_COMMIT: helmSha,
+					APPROVAL_RESULT: "success",
+					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
+					AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "/untrusted",
+					AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "/untrusted",
+				}),
+				0,
+				h.receipt().error,
+			);
+			const input = h.networkInputs().at(-1);
+			assert.equal(input.tree, executorTree);
+			assert.equal(input.workspace, h.env().GITHUB_WORKSPACE);
+			for (const [receipt, bytes] of [
+				[input.evidence, evidence],
+				[input.rollbackEvidence, rollback],
+			]) {
+				assert.equal(receipt.bytes, bytes);
+				assert.equal(receipt.mode, 0o600);
+				assert(!existsSync(receipt.path));
+			}
+			assert.doesNotMatch(
+				JSON.stringify(h.receipt()) + h.summary(),
+				/private-(network|rollback)-evidence/u,
+			);
+		}
+	}
+});
+
+test("deployment supplies only the optional evidence held by its protected input", (t) => {
+	const h = harness({ networkEvidence: "forward evidence" });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "/untrusted",
+		}),
+		0,
+		h.receipt().error,
+	);
+	const input = h.networkInputs().at(-1);
+	assert.equal(input.evidence.bytes, "forward evidence");
+	assert.equal(input.rollbackEvidence, undefined);
+});
+
+test("a mismatched executor commit prevents the rollback check from running", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			GITHUB_SHA: sourceSha,
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_EXECUTOR_SOURCE_INVALID/u);
+	assert.deepEqual(h.calls(), []);
 });
 
 test("an approved deploy reports failing business acceptance after verify when credentials are missing", (t) => {

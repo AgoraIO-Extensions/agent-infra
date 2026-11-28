@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+	copyFile,
+	cp,
+	mkdir,
+	mkdtemp,
+	readFile,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
 import {
 	acsRolloutBackends,
@@ -1239,41 +1249,170 @@ process.exit(1);
 		installedResponses[resource + "/" + doc.metadata.name] = doc;
 	}
 	const installedKubectl = await stub(false, installedResponses);
-	const rollout = (override = {}) => spawnSync(process.execPath, [script, "--acs-rollout"], {
-		encoding: "utf8",
-		env: { ...env, ACK_NETWORKPOLICY_EVIDENCE_FILE: "", ...override },
-	});
-	const historical = parseAllDocuments(f.renderedManifest).map(doc => doc.toJS())
-		.filter(doc => doc.kind === "Deployment");
-	const historicalWorker = historical[0].spec.template.spec.containers.find(c => c.name === "platform-worker");
-	historicalWorker.env = historicalWorker.env.filter(entry => !entry.name.endsWith("_PLACEMENT"));
-	const historicalManifest = historical.map(doc => stringify(doc)).join("---\n");
-	for (const manifest of [f.renderedManifest, historicalManifest]) {
+	const rollout = (override = {}) =>
+		spawnSync(process.execPath, [script, "--acs-rollout"], {
+			encoding: "utf8",
+			env: { ...env, ACK_NETWORKPOLICY_EVIDENCE_FILE: "", ...override },
+		});
+	const historical = parseAllDocuments(f.renderedManifest)
+		.map((doc) => doc.toJS())
+		.filter((doc) => doc.kind === "Deployment");
+	const historicalWorker = historical[0].spec.template.spec.containers.find(
+		(c) => c.name === "platform-worker",
+	);
+	historicalWorker.env = historicalWorker.env.filter(
+		(entry) => !entry.name.endsWith("_PLACEMENT"),
+	);
+	const historicalManifest = historical
+		.map((doc) => stringify(doc))
+		.join("---\n");
+	const peerFile = join(directory, "atomic.yaml");
+	const peerEnv = { ACK_ATOMIC_PEER_MANIFEST_FILE: peerFile, ACK_BOOTSTRAP_INPUTS_FILE: "" };
+	const digest = (value) => createHash("sha256").update(value).digest("hex");
+	const bootstrapChart = (withStorage) =>
+		execFileSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				join(import.meta.dirname, "../deploy/ack/chart"),
+				"-n",
+				"agent-infra",
+				"--kube-version",
+				"v1.36.0",
+				"--set",
+				"bootstrap.databaseOnly=true,postgres.enabled=true,postgres.dashboardTlsKeyOnVolume=true",
+				"--set",
+				"chartSecrets.enabled=true",
+				"--set-string",
+				"chartSecrets.items.bootstrap.data.example=ZHVtbXk=",
+				...(withStorage
+					? [
+							"--set",
+							"skillHub.enabled=true,skillHub.objectStorage.enabled=true",
+						]
+					: []),
+			],
+			{ encoding: "utf8" },
+		);
+	const databaseOnly = bootstrapChart(false);
+	const storageBootstrap = bootstrapChart(true);
+	const restore = parseAllDocuments(storageBootstrap)
+		.map((doc) => doc.toJS())
+		.filter((doc) => doc && !doc.metadata.annotations?.["helm.sh/hook"]);
+	const yaml = (docs) => docs.map((doc) => stringify(doc)).join("---\n");
+	await writeFile(peerFile, f.renderedManifest);
+	for (const manifest of [databaseOnly, storageBootstrap, yaml(restore)]) {
 		await writeFile(renderedFile, manifest);
-		const result = rollout({ ACK_NETWORKPOLICY_EVIDENCE_FILE: join(directory, "absent") });
+		const result = rollout(peerEnv);
 		assert.equal(result.status, 0, result.stderr);
 		assert.deepEqual(JSON.parse(result.stdout), {
-			status: "skipped", scope: "acs-rollout", reason: "NO_ACS_ROLLOUT",
-			renderedManifestSha256: createHash("sha256").update(manifest).digest("hex"), fieldAcceptanceSigned: false,
+			status: "skipped",
+			scope: "acs-rollout",
+			reason: "NO_ACS_ROLLOUT",
+			renderedManifestSha256: digest(manifest),
+			atomicPeerManifestSha256: digest(f.renderedManifest),
+			fieldAcceptanceSigned: false,
 		});
 	}
-	assert.equal(code(rollout({ KUBECTL_BIN: installedKubectl })), "ACS_WORKER_PLACEMENT_UNPROVEN");
+	const foreign = structuredClone(restore);
+	foreign.find((doc) => doc.kind === "StatefulSet").metadata.namespace =
+		"other";
+	const impostor = structuredClone(restore);
+	impostor.find(
+		(doc) => doc.kind === "StatefulSet",
+	).spec.template.spec.containers[0].name = "platform-worker";
+	for (const docs of [
+		foreign,
+		impostor,
+		restore.filter((doc) => doc.kind !== "StatefulSet"),
+		[...restore, { kind: "Deployment", metadata: { name: "extra" } }],
+	]) {
+		await writeFile(renderedFile, yaml(docs));
+		assert.equal(code(rollout(peerEnv)), "RENDERED_MANIFEST_INVALID");
+	}
+	await writeFile(renderedFile, databaseOnly);
+	assert.equal(
+		code(rollout({ ...peerEnv, KUBECTL_BIN: installedKubectl })),
+		"ACS_WORKER_PLACEMENT_UNPROVEN",
+	);
+	await writeFile(
+		peerFile,
+		renderedEnforcementManifest("other", {
+			architecture: "amd64",
+			legacyUnplaced: "reject",
+		}),
+	);
+	assert.equal(code(rollout(peerEnv)), "RENDERED_MANIFEST_INVALID");
+	await writeFile(peerFile, acsManifest);
+	assert.equal(code(rollout(peerEnv)), "ACS_WORKER_PLACEMENT_UNPROVEN");
+	await writeFile(peerFile, databaseOnly);
+	await writeFile(renderedFile, acsManifest);
+	assert.equal(code(rollout(peerEnv)), "EVIDENCE_REQUIRED");
+	await writeFile(peerFile, historicalManifest);
+	await writeFile(renderedFile, acsManifest);
+	assert.equal(code(rollout(peerEnv)), "ACS_WORKER_PLACEMENT_UNPROVEN");
+	await writeFile(peerFile, acsManifest);
+	await writeFile(renderedFile, historicalManifest);
+	assert.equal(code(rollout(peerEnv)), "ACS_WORKER_PLACEMENT_UNPROVEN");
+	for (const manifest of [f.renderedManifest, historicalManifest]) {
+		await writeFile(renderedFile, manifest);
+		const result = rollout({
+			ACK_NETWORKPOLICY_EVIDENCE_FILE: join(directory, "absent"),
+		});
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(JSON.parse(result.stdout), {
+			status: "skipped",
+			scope: "acs-rollout",
+			reason: "NO_ACS_ROLLOUT",
+			renderedManifestSha256: createHash("sha256")
+				.update(manifest)
+				.digest("hex"),
+			fieldAcceptanceSigned: false,
+		});
+	}
+	assert.equal(
+		code(rollout({ KUBECTL_BIN: installedKubectl })),
+		"ACS_WORKER_PLACEMENT_UNPROVEN",
+	);
 	const eciOnlyWorker = structuredClone(historical[0]);
-	eciOnlyWorker.spec.template.spec.containers[0].envFrom =
-		[{ prefix: "PLATFORM_MAINTENANCE_", configMapRef: { name: "maintenance-config" } }];
-	const eciMaintenance = await stub(false, { "pods,deployments,replicasets/-l": { items: [eciOnlyWorker] } });
-	assert.equal(JSON.parse(rollout({ KUBECTL_BIN: eciMaintenance }).stdout).reason, "NO_ACS_ROLLOUT");
+	eciOnlyWorker.spec.template.spec.containers[0].envFrom = [
+		{
+			prefix: "PLATFORM_MAINTENANCE_",
+			configMapRef: { name: "maintenance-config" },
+		},
+	];
+	const eciMaintenance = await stub(false, {
+		"pods,deployments,replicasets/-l": { items: [eciOnlyWorker] },
+	});
+	assert.equal(
+		JSON.parse(rollout({ KUBECTL_BIN: eciMaintenance }).stdout).reason,
+		"NO_ACS_ROLLOUT",
+	);
 	await writeFile(renderedFile, acsManifest);
 	assert.equal(code(rollout()), "EVIDENCE_REQUIRED");
 	const acsWorker = parseAllDocuments(acsManifest)[0].toJS();
-	const oldWorker = { kind: "Pod", spec: acsWorker.spec.template.spec, status: { phase: "Running" } };
-	const retainedSession = { kind: "Pod", metadata: {
-		labels: { ...acsPodMetadataV1("acs").labels, "agent-infra.agora.io/managed": "session-sandbox-v1" },
-	} };
+	const oldWorker = {
+		kind: "Pod",
+		spec: acsWorker.spec.template.spec,
+		status: { phase: "Running" },
+	};
+	const retainedSession = {
+		kind: "Pod",
+		metadata: {
+			labels: {
+				...acsPodMetadataV1("acs").labels,
+				"agent-infra.agora.io/managed": "session-sandbox-v1",
+			},
+		},
+	};
 	const retainedAgent = structuredClone(f.observed.controllers[0]);
 	retainedAgent.metadata.annotations[record] = "acs:amd64";
-	const retainedJob = { kind: "Job", metadata: { name: "historical-acs" },
-		spec: { template: { metadata: acsPodMetadataV1("acs"), spec: {} } } };
+	const retainedJob = {
+		kind: "Job",
+		metadata: { name: "historical-acs" },
+		spec: { template: { metadata: acsPodMetadataV1("acs"), spec: {} } },
+	};
 	await writeFile(renderedFile, historicalManifest);
 	for (const [key, resource] of [
 		["pods,deployments,replicasets/-l", oldWorker],
@@ -1282,47 +1421,108 @@ process.exit(1);
 		["statefulsets,deployments,jobs/-l", retainedJob],
 	]) {
 		const active = await stub(false, { [key]: { items: [resource] } });
-		assert.equal(code(rollout({ KUBECTL_BIN: active })), resource === retainedJob ? "FOREIGN_PLACEMENT" : "ACS_WORKER_PLACEMENT_UNPROVEN");
+		assert.equal(
+			code(rollout({ KUBECTL_BIN: active })),
+			resource === retainedJob
+				? "FOREIGN_PLACEMENT"
+				: "ACS_WORKER_PLACEMENT_UNPROVEN",
+		);
+		await writeFile(renderedFile, databaseOnly);
+		assert.equal(
+			code(rollout({ KUBECTL_BIN: active })),
+			resource === retainedJob
+				? "FOREIGN_PLACEMENT"
+				: "ACS_WORKER_PLACEMENT_UNPROVEN",
+		);
+		await writeFile(renderedFile, historicalManifest);
 	}
 	const unknownHost = structuredClone(retainedAgent);
 	unknownHost.metadata.annotations[record] = "acs:unknown";
-	assert.equal(code(rollout({ KUBECTL_BIN: await stub(false, {
-		"statefulsets,deployments,jobs/-l": { items: [unknownHost] },
-	}) })), "FOREIGN_PLACEMENT");
-	const partialSession = { kind: "Pod", metadata: { annotations: acsPodMetadataV1("acs").annotations } };
-	assert.equal(code(rollout({ KUBECTL_BIN: await stub(false, {
-		"pods,statefulsets/-l": { items: [partialSession] },
-	}) })), "SESSION_PLACEMENT_UNPROVEN");
+	assert.equal(
+		code(
+			rollout({
+				KUBECTL_BIN: await stub(false, {
+					"statefulsets,deployments,jobs/-l": { items: [unknownHost] },
+				}),
+			}),
+		),
+		"FOREIGN_PLACEMENT",
+	);
+	const partialSession = {
+		kind: "Pod",
+		metadata: { annotations: acsPodMetadataV1("acs").annotations },
+	};
+	assert.equal(
+		code(
+			rollout({
+				KUBECTL_BIN: await stub(false, {
+					"pods,statefulsets/-l": { items: [partialSession] },
+				}),
+			}),
+		),
+		"SESSION_PLACEMENT_UNPROVEN",
+	);
 	const mixed = structuredClone(f.evidence);
 	const computes = { agent: "acs", session: "eci" };
 	mixed.placement.computes = computes;
 	mixed.placement.selectorSha256 = placementSelectorSha256V1("amd64", computes);
 	mixed.enforcer.runtime = "mixed";
-	for (const probe of mixed.probes) Object.assign(probe.destination, { compute: "eci", instanceId: "eci-fixture" });
-	mixed.probes.push(...structuredClone(mixed.probes).map(probe => {
-		Object.assign(probe.destination, { compute: "acs", instanceId: "acs-fixture" });
-		Object.assign(probe.policy.podLabels.target, acsPodMetadataV1("acs").labels);
-		return probe;
-	}));
+	for (const probe of mixed.probes)
+		Object.assign(probe.destination, {
+			compute: "eci",
+			instanceId: "eci-fixture",
+		});
+	mixed.probes.push(
+		...structuredClone(mixed.probes).map((probe) => {
+			Object.assign(probe.destination, {
+				compute: "acs",
+				instanceId: "acs-fixture",
+			});
+			Object.assign(
+				probe.policy.podLabels.target,
+				acsPodMetadataV1("acs").labels,
+			);
+			return probe;
+		}),
+	);
 	const mixedEvidence = join(directory, "mixed.json");
 	await writeFile(mixedEvidence, JSON.stringify(mixed));
-	const mixedManifest = render({ architecture: "amd64", compute: "acs", legacyUnplaced: "reject" });
+	const mixedManifest = render({
+		architecture: "amd64",
+		compute: "acs",
+		legacyUnplaced: "reject",
+	});
 	await writeFile(renderedFile, mixedManifest);
-	const rolloutEnv = { ACK_NETWORKPOLICY_EVIDENCE_FILE: mixedEvidence, AGENT_INFRA_RELEASE_FILE: "",
-		PATH: directory + ":" + process.env.PATH };
+	const rolloutEnv = {
+		ACK_NETWORKPOLICY_EVIDENCE_FILE: mixedEvidence,
+		AGENT_INFRA_RELEASE_FILE: "",
+		PATH: directory + ":" + process.env.PATH,
+	};
 	const targetDigest = "registry.example.test/worker@sha256:" + "a".repeat(64);
-	const imageProbe = async (out) => writeFile(join(directory, "docker"), `#!${process.execPath}
+	const imageProbe = async (out) =>
+		writeFile(
+			join(directory, "docker"),
+			`#!${process.execPath}
 const fs = require("node:fs");
 if (!process.argv.includes(${JSON.stringify(targetDigest)}) || !process.argv.includes("--network=none")) process.exit(3);
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 if (!input.projected || !input.environment) process.exit(4);
 ${out}
-`, { mode: 0o700 });
+`,
+			{ mode: 0o700 },
+		);
 	await imageProbe("process.exit(1);");
 	assert.equal(code(rollout(rolloutEnv)), "ACS_WORKER_SOURCE_UNPROVEN");
 	await imageProbe("process.stdout.write('{}');");
-	assert.equal(code(rollout(rolloutEnv)), "ACS_WORKER_NETWORK_TEMPLATE_MISMATCH");
-	await imageProbe("process.stdout.write(" + JSON.stringify(JSON.stringify(mixed.networkPolicy.templateSha256)) + ");");
+	assert.equal(
+		code(rollout(rolloutEnv)),
+		"ACS_WORKER_NETWORK_TEMPLATE_MISMATCH",
+	);
+	await imageProbe(
+		"process.stdout.write(" +
+			JSON.stringify(JSON.stringify(mixed.networkPolicy.templateSha256)) +
+			");",
+	);
 	const accepted = rollout(rolloutEnv);
 	assert.equal(accepted.status, 0, accepted.stderr);
 	const receipt = JSON.parse(accepted.stdout);
@@ -1330,28 +1530,145 @@ ${out}
 	assert.equal(receipt.scope, "networkpolicy-enforcement");
 	assert.equal(receipt.fieldAcceptanceSigned, false);
 	assert.deepEqual(receipt.requiredComputes.sort(), ["acs", "eci"]);
-	assert.equal(receipt.workerPlacementSource.renderedManifestSha256, createHash("sha256").update(mixedManifest).digest("hex"));
+	assert.equal(
+		receipt.workerPlacementSource.renderedManifestSha256,
+		createHash("sha256").update(mixedManifest).digest("hex"),
+	);
+	// No live Worker yet: the bounded --atomic operation can still run both candidates.
+	const mountConfig = (manifest, config) =>
+		manifest +
+		"---\n" +
+		stringify({
+			kind: "Secret",
+			metadata: { name: "np-gate-worker-config" },
+			stringData: { "configuration.mjs": workerConfigurationSource(config) },
+		});
+	const forward = mountConfig(mixedManifest, f.deploymentConfig);
+	const recovery = mountConfig(f.renderedManifest, f.deploymentConfig);
+	const recoveryEvidence = join(directory, "recovery.json");
+	const both = structuredClone(mixed);
+	both.placement = {
+		...f.evidence.placement,
+		computes: { agent: "eci", session: "eci" },
+	};
+	await writeFile(recoveryEvidence, JSON.stringify(both));
+	for (const [target, peer, evidence] of [
+		[forward, recovery, mixedEvidence],
+		[recovery, forward, recoveryEvidence],
+	]) {
+		await writeFile(renderedFile, target);
+		await writeFile(peerFile, peer);
+		const input = {
+			...rolloutEnv,
+			...peerEnv,
+			ACK_NETWORKPOLICY_EVIDENCE_FILE: evidence,
+			ACK_BOOTSTRAP_INPUTS_FILE: "",
+		};
+		const result = rollout(input);
+		assert.equal(result.status, 0, result.stderr);
+		const summary = JSON.parse(result.stdout);
+		assert.deepEqual(summary.requiredComputes.sort(), ["acs", "eci"]);
+		assert.equal(
+			summary.workerPlacementSource.renderedManifestSha256,
+			digest(target),
+		);
+		assert.equal(summary.atomicPeerManifestSha256, digest(peer));
+	}
+	assert.equal(
+		code(
+			rollout({
+				...rolloutEnv,
+				...peerEnv,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: evidenceFile,
+			}),
+		),
+		"CANDIDATE_NODE_UNPROBED",
+	);
+	assert.equal(
+		code(rollout({ ...rolloutEnv, ...peerEnv })),
+		"COMPUTE_PLACEMENT_MISMATCH",
+	);
+	const changed = structuredClone(f.deploymentConfig);
+	changed.egress.modelEgress = [
+		{ destination: { cidr: "8.8.0.0/16" }, port: 443 },
+	];
+	await writeFile(peerFile, mountConfig(mixedManifest, changed));
+	const divergent = networkPolicyTemplateDigestsV1(changed);
+	await imageProbe(
+		"process.stdout.write(JSON.stringify(input.projected.egress.modelEgress?.[0]?.destination?.cidr === '8.8.0.0/16' ? " +
+			JSON.stringify(divergent) +
+			" : " +
+			JSON.stringify(mixed.networkPolicy.templateSha256) +
+			"));",
+	);
+	assert.equal(
+		code(
+			rollout({
+				...rolloutEnv,
+				...peerEnv,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: recoveryEvidence,
+			}),
+		),
+		"ACS_WORKER_NETWORK_TEMPLATE_MISMATCH",
+	);
+	await writeFile(peerFile, mixedManifest);
+	assert.equal(
+		code(
+			rollout({
+				...rolloutEnv,
+				...peerEnv,
+				ACK_NETWORKPOLICY_EVIDENCE_FILE: recoveryEvidence,
+			}),
+		),
+		"WORKER_CONFIGURATION_REQUIRED",
+	);
+	await writeFile(renderedFile, mixedManifest);
 	const releaseFile = join(directory, "target-release.json");
 	const sourceSha = "c".repeat(40);
 	const release = {
-		source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha, releaseRun: 1, attempt: 1 },
-		manifests: { "platform-amd64": { schemaVersion: 1, platform: "linux/amd64", commitSha: sourceSha, images: {
-			platformWorker: { repository: "ghcr.io/agoraio-extensions/agent-infra/platform-worker", digest: "sha256:" + "a".repeat(64) },
-		} } },
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha: sourceSha,
+			releaseRun: 1,
+			attempt: 1,
+		},
+		manifests: {
+			"platform-amd64": {
+				schemaVersion: 1,
+				platform: "linux/amd64",
+				commitSha: sourceSha,
+				images: {
+					platformWorker: {
+						repository:
+							"ghcr.io/agoraio-extensions/agent-infra/platform-worker",
+						digest: "sha256:" + "a".repeat(64),
+					},
+				},
+			},
+		},
 	};
 	await writeFile(releaseFile, JSON.stringify(release));
-	await writeFile(join(directory, "git"), `#!${process.execPath}
+	await writeFile(
+		join(directory, "git"),
+		`#!${process.execPath}
 const a=process.argv.slice(2);
 if (a.join(" ") === "rev-parse HEAD") process.stdout.write(${JSON.stringify(sourceSha)});
 else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
-`, { mode: 0o700 });
-	const mirrored = mixedManifest.replace(targetDigest, "harbor.example.test/production/platform-worker@" + release.manifests["platform-amd64"].images.platformWorker.digest);
+`,
+		{ mode: 0o700 },
+	);
+	const mirrored = mixedManifest.replace(
+		targetDigest,
+		"harbor.example.test/production/platform-worker@" +
+			release.manifests["platform-amd64"].images.platformWorker.digest,
+	);
 	await writeFile(renderedFile, mirrored);
 	await imageProbe("process.exit(1);");
 	const sameRelease = { ...rolloutEnv, AGENT_INFRA_RELEASE_FILE: releaseFile };
 	const sameSource = rollout(sameRelease);
 	assert.equal(sameSource.status, 0, sameSource.stderr);
-	release.source.sha = release.manifests["platform-amd64"].commitSha = "d".repeat(40);
+	release.source.sha = release.manifests["platform-amd64"].commitSha =
+		"d".repeat(40);
 	await writeFile(releaseFile, JSON.stringify(release));
 	assert.equal(code(rollout(sameRelease)), "ACS_WORKER_SOURCE_UNPROVEN");
 	await stub(false, installedResponses);
@@ -1437,6 +1754,136 @@ else if (a[0] !== "diff" || !a.includes("--quiet")) process.exit(1);
 			),
 		);
 	}
+});
+
+test("a headless executor archive must match the real release checkout and its own files", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "ack-worker-release-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const archive = join(directory, "archive");
+	const target = join(directory, "release");
+	const root = join(import.meta.dirname, "..");
+	const gatePath = "deploy/ack/networkpolicy-enforcement.mjs";
+	await mkdir(join(target, "deploy/ack/chart/files"), { recursive: true });
+	await copyFile(join(root, gatePath), join(target, gatePath));
+	for (const name of [
+		"worker-network-fields.mjs",
+		"worker-network-assertion.mjs",
+		"template-publication.mjs",
+		"template-publication-bootstrap.mjs",
+	]) {
+		const path = join("deploy/ack/chart/files", name);
+		await copyFile(join(root, path), join(target, path));
+	}
+	for (const path of [
+		"node_modules",
+		"packages",
+		"deploy/ack/active-codex-trial.ts",
+		"deploy/ack/private-input.ts",
+		"deploy/ack/configuration-source-preflight.ts",
+	])
+		await symlink(join(root, path), join(target, path));
+	await writeFile(join(target, "tracked"), "release\n");
+	await cp(target, archive, { recursive: true, verbatimSymlinks: true });
+	const git = (cwd, ...args) =>
+		execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	for (const folder of [archive, target]) {
+		git(folder, "init", "-q");
+		git(folder, "add", "--force", "--all");
+	}
+	const commit = (...args) =>
+		git(
+			target,
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-qm",
+			"test release",
+			...args,
+		);
+	commit();
+	const sha = git(target, "rev-parse", "HEAD");
+	const tree = git(archive, "write-tree");
+	assert.equal(tree, git(target, "rev-parse", "HEAD^{tree}"));
+	assert.notEqual(
+		spawnSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: archive })
+			.status,
+		0,
+	);
+	const digest = "sha256:" + "b".repeat(64);
+	const worker = {
+		repository: "ghcr.io/agoraio-extensions/agent-infra/platform-worker",
+		digest,
+	};
+	const releaseFile = join(directory, "release.json");
+	await writeFile(
+		releaseFile,
+		JSON.stringify({
+			source: {
+				repository: "AgoraIO-Extensions/agent-infra",
+				sha,
+				releaseRun: 1,
+				attempt: 1,
+			},
+			manifests: {
+				"platform-amd64": {
+					schemaVersion: 1,
+					platform: "linux/amd64",
+					commitSha: sha,
+					images: { platformWorker: worker },
+				},
+			},
+		}),
+	);
+	for (const [key, value] of Object.entries({
+		AGENT_INFRA_RELEASE_FILE: releaseFile,
+		AGENT_INFRA_SOURCE_WORKTREE: target,
+		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tree,
+		GITHUB_WORKSPACE: archive,
+		GITHUB_SHA: sha,
+	})) {
+		const before = process.env[key];
+		process.env[key] = value;
+		t.after(() => {
+			if (before === undefined) delete process.env[key];
+			else process.env[key] = before;
+		});
+	}
+	const { targetWorkerReleaseMatches } = await import(
+		pathToFileURL(join(archive, gatePath)).href
+	);
+	const matches = () =>
+		targetWorkerReleaseMatches(
+			"harbor.example.test/prod/platform-worker@" + digest,
+		);
+	assert.equal(matches(), true);
+	delete process.env.AGENT_INFRA_SOURCE_WORKTREE;
+	assert.equal(matches(), false);
+	process.env.AGENT_INFRA_SOURCE_WORKTREE = target;
+	process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = "c".repeat(40);
+	assert.equal(matches(), false);
+	process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = tree;
+	process.env.GITHUB_WORKSPACE = target;
+	assert.equal(matches(), false);
+	process.env.GITHUB_WORKSPACE = archive;
+	await writeFile(join(archive, "extra-source"), "untracked");
+	assert.equal(matches(), false);
+	await rm(join(archive, "extra-source"));
+	await writeFile(join(archive, "tracked"), "archive drift");
+	assert.equal(matches(), false);
+	git(archive, "add", "tracked");
+	assert.equal(matches(), false);
+	await writeFile(join(archive, "tracked"), "release\n");
+	git(archive, "add", "tracked");
+	await writeFile(join(target, "tracked"), "checkout drift");
+	assert.equal(matches(), false);
+	git(target, "restore", "tracked");
+	assert.equal(matches(), true);
+	commit("--allow-empty");
+	assert.equal(matches(), false);
 });
 
 test("formal ACK entries run the gate before reading inputs or creating template Pods", async () => {
