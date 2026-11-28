@@ -101,6 +101,7 @@ import {
 	appendTurnOperationFactV1,
 	isTurnResultPublicationV1,
 	publishTurnOperationFactsV1,
+	sandboxLocalToolId,
 	settleTurnResultPublicationV1,
 	type TurnResultPublicationV1,
 } from "./turn-result-publication.js";
@@ -390,25 +391,20 @@ function appendUnknownOperationFacts(
 	const now = new Date().toISOString();
 	for (const fact of facts) {
 		if (fact.phase === "unknown") continue;
-		appendTurnOperationFactV1(
-			turn,
-			RuntimeOperationFactV2Schema.parse({
-				...fact,
-				phase: "unknown",
-				finishedAt: now,
-				...(fact.startedAt
-					? {
-							durationMs: Math.max(
-								0,
-								Date.parse(now) - Date.parse(fact.startedAt),
-							),
-						}
-					: {}),
-				failureCode: "recovery_unconfirmed",
-			}),
-			journal,
-			cursorPrefix,
-		);
+		const recovery: RuntimeOperationFactV2 = {
+			...fact,
+			phase: "unknown",
+			failureCode: "recovery_unconfirmed",
+		};
+		if (!sandboxLocalToolId(fact)) {
+			recovery.finishedAt = now;
+			if (fact.startedAt)
+				recovery.durationMs = Math.max(
+					0,
+					Date.parse(now) - Date.parse(fact.startedAt),
+				);
+		}
+		appendTurnOperationFactV1(turn, recovery, journal, cursorPrefix);
 	}
 }
 function hasUnknownStatusEvent(turn: Turn) {
@@ -1132,21 +1128,26 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					}
 					const operationFacts = turn.operationFacts ?? [];
 					if (!Array.isArray(operationFacts)) unavailable();
-					const factKeys = new Set<string>();
 					const latestFacts = new Map<string, RuntimeOperationFactV2>();
 					for (const rawFact of operationFacts) {
 						const fact = RuntimeOperationFactV2Schema.parse(rawFact);
 						const key = JSON.stringify([fact.operationRef, fact.attemptRef]);
-						if (factKeys.has(key)) {
-							const previous = latestFacts.get(key);
+						const previous = latestFacts.get(key);
+						const localTool = sandboxLocalToolId(fact);
+						if (previous) {
 							if (
-								!previous ||
 								(previous.phase !== "intent" && previous.phase !== "started") ||
-								(fact.phase === "intent" && previous.phase !== "intent")
+								(fact.phase === "intent" && previous.phase !== "intent") ||
+								sandboxLocalToolId(previous) !== localTool ||
+								(localTool && fact.phase === "started")
 							)
 								unavailable();
-						} else if (fact.phase !== "intent") unavailable();
-						factKeys.add(key);
+						} else if (
+							fact.phase !== "intent" &&
+							!(localTool && fact.phase === "started")
+						) {
+							unavailable();
+						}
 						latestFacts.set(key, fact);
 					}
 					if (corrected) {
@@ -2133,7 +2134,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						file,
 						command.executionId,
 						fact,
-						fact.kind === "tool" && fact.executionBoundary === "sandbox-local",
+						!!sandboxLocalToolId(fact),
 					);
 					if (
 						fact.kind === "model" &&

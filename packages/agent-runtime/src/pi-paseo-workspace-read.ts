@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
-import { piReadCallDigest, piToolId } from "./pi-tools.js";
+import {
+	piPublishedSkillsPrefix,
+	piReadCallDigest,
+	piToolId,
+} from "./pi-tools.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 
 type Tool = Extract<
@@ -13,7 +19,23 @@ type Observation = {
 	callId: string;
 	phase: Exclude<Phase, "unknown">;
 	at?: string;
+	source?: "local" | "published";
 };
+
+// The SDK reports the original argument. The Companion strips @, resolves file
+// URLs and routes the published prefix to the Host. Only it knows its home.
+function readSource(filePath: string, cwd: string) {
+	const path = filePath.replace(/^@/, "");
+	if (path === "~" || path.startsWith("~/")) return;
+	try {
+		const file = path.startsWith("file://") ? fileURLToPath(path) : path;
+		return resolve(cwd, file).startsWith(piPublishedSkillsPrefix)
+			? "published"
+			: "local";
+	} catch {
+		return;
+	}
+}
 
 /** Recover native observations only after the SDK has bound its Turn to the submitted message. */
 export function piPaseoWorkspaceReadFacts(
@@ -79,16 +101,25 @@ export function piPaseoWorkspaceReadFacts(
 				turnId,
 				callId: piReadCallDigest(item.callId),
 				phase: item.status === "running" ? "started" : item.status,
+				source:
+					skillReads && item.detail.type === "read"
+						? readSource(item.detail.filePath, session.cwd)
+						: undefined,
 				at,
 			});
 		},
 		async reconcile(boundTurn: string) {
-			for (const { turnId, callId, phase, at } of pending.splice(0)) {
+			for (const { turnId, callId, phase, at, source } of pending.splice(0)) {
 				if (turnId !== boundTurn || skillReads?.has(callId)) continue;
 				if (phase === "started") {
 					if (calls.has(callId)) continue;
-					if (!skillReads) await record(callId, phase, at);
+					if (!skillReads || source === "local")
+						await record(callId, phase, at);
 					else if (!starts.has(callId)) starts.set(callId, at);
+					continue;
+				}
+				if (phase === "completed" && source === "published") {
+					if (!starts.has(callId)) starts.set(callId, undefined);
 					continue;
 				}
 				if (!calls.has(callId))
@@ -98,11 +129,10 @@ export function piPaseoWorkspaceReadFacts(
 			}
 		},
 		async close() {
-			for (const [callId, at] of starts) {
-				if (!skillReads?.has(callId)) await record(callId, "started", at);
-			}
+			let unfinished = [...starts.keys()].some(
+				(callId) => !skillReads?.has(callId),
+			);
 			starts.clear();
-			let unfinished = false;
 			for (const [callId, call] of calls) {
 				if (call.phase !== "started") continue;
 				await record(callId, "unknown");

@@ -596,11 +596,7 @@ export async function openPaseoNativeSession({
 					boundTurn = turnId;
 					if (piReads) {
 						for (const row of page.entries)
-							if (
-								row.turnId === turnId &&
-								row.item.type === "tool_call" &&
-								row.item.status !== "running"
-							)
+							if (row.turnId === turnId && row.item.type === "tool_call")
 								piReads.observe(turnId, row.item, row.timestamp);
 						await piReads.reconcile(turnId);
 					}

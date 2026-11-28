@@ -9,6 +9,7 @@ it("journals only the bound native workspace Read and settles a lost result on i
 		(fact: RuntimeOperationFactV2) => Promise<void>
 	>(async () => {});
 	const update = vi.fn(async () => {});
+	const skillReads = new Set<string>();
 	const reads = piPaseoWorkspaceReadFacts(
 		{
 			runtimeSessionRef: "session",
@@ -23,7 +24,7 @@ it("journals only the bound native workspace Read and settles a lost result on i
 			recordOperationFact,
 			update,
 		},
-		new Set([createHash("sha256").update("skill").digest("hex")]),
+		skillReads,
 	);
 	const item = (
 		callId: string,
@@ -40,7 +41,7 @@ it("journals only the bound native workspace Read and settles a lost result on i
 	reads.observe("other", item("other", "running", "notes.txt"));
 	reads.observe(
 		"turn",
-		item("skill", "running", `${piPublishedSkillsPrefix}weekly/SKILL.md`),
+		item("skill", "running", `@${piPublishedSkillsPrefix}weekly/SKILL.md`),
 	);
 	reads.observe(
 		"turn",
@@ -53,6 +54,15 @@ it("journals only the bound native workspace Read and settles a lost result on i
 		"2026-11-28T12:01:00.000Z",
 	);
 	await reads.reconcile("turn");
+	expect(recordOperationFact.mock.calls.map(([fact]) => fact.phase)).toEqual([
+		"started",
+	]);
+	expect(update).toHaveBeenCalledOnce();
+	skillReads.add(createHash("sha256").update("skill").digest("hex"));
+	reads.observe(
+		"turn",
+		item("skill", "completed", `@${piPublishedSkillsPrefix}weekly/SKILL.md`),
+	);
 	reads.observe("turn", item("file", "completed", "notes.txt"));
 	reads.observe("turn", item("file", "completed", "notes.txt"));
 	reads.observe(
@@ -61,8 +71,25 @@ it("journals only the bound native workspace Read and settles a lost result on i
 		"2026-11-28T12:02:00.000Z",
 	);
 	await reads.reconcile("turn");
-	await reads.close();
-	await reads.close();
+	reads.observe(
+		"turn",
+		item(
+			"unconfirmed",
+			"running",
+			`file://${piPublishedSkillsPrefix}other/SKILL.md`,
+		),
+	);
+	reads.observe(
+		"turn",
+		item(
+			"unconfirmed",
+			"completed",
+			`file://${piPublishedSkillsPrefix}other/SKILL.md`,
+		),
+	);
+	await reads.reconcile("turn");
+	expect(await reads.close()).toBe(true);
+	expect(await reads.close()).toBe(false);
 	const facts = recordOperationFact.mock.calls
 		.map(([fact]) => fact)
 		.filter((f) => f.kind === "tool");
