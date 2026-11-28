@@ -97,6 +97,7 @@ export function maintenanceWorkload(options: MaintenanceWorkloadOptions) {
 			automountServiceAccountToken: false,
 			enableServiceLinks: false,
 			restartPolicy: "Never",
+			...(options.placement ? { os: { name: "linux" } } : {}),
 			...agentWorkloadPodPlacementV1(options.placement),
 			...workloadImagePullSpecV1(options.imagePullSecretName),
 			securityContext: {
@@ -325,6 +326,7 @@ export async function provisionMaintenancePod(
 					created.metadata?.annotations?.[
 						agentWorkloadPlacementAnnotationV1
 					] === requested &&
+					created.spec?.os?.name === pod.spec?.os?.name &&
 					matchesComputePodMetadataV1(
 						options.placement?.compute ?? "eci",
 						created.metadata,
@@ -342,14 +344,17 @@ export async function provisionMaintenancePod(
 			throw new Error("Maintenance network policy mismatch");
 		const recorded =
 			current.metadata?.annotations?.[agentWorkloadPlacementAnnotationV1];
-		// Older Workers wrote the directory owner and ECI selector before recording placement.
+		// Cloud Pods request Linux on creation. The Pod OS is immutable, so a later
+		// read can distinguish them from the original ECI manifest after a lost reply.
+		const podOs = current.spec?.os?.name;
 		const record =
 			recorded ??
-			(owner === options.directoryId
+			(owner === options.directoryId && podOs === undefined
 				? current.spec?.nodeSelector?.["kubernetes.io/arch"]
 				: undefined);
 		const compute = record === "acs:amd64" ? "acs" : "eci";
 		if (
+			(podOs !== undefined && (podOs !== "linux" || recorded === undefined)) ||
 			(owner !== undefined &&
 				(owner !== options.directoryId || record === undefined)) ||
 			(recorded !== undefined && owner === undefined) ||
@@ -387,7 +392,13 @@ export async function provisionMaintenancePod(
 					)
 				)
 					throw new Error("Maintenance network policy mismatch");
-				return current;
+				// ACS maintenance has never admitted an interactive shell in this release.
+				// When ECI is reselected, retire only the verified original Pod and keep its PVC.
+				if (compute === "acs" && options.placement?.compute !== "acs") {
+					await client.delete(current);
+				} else {
+					return current;
+				}
 			}
 		}
 		await delay(750, undefined, { signal });

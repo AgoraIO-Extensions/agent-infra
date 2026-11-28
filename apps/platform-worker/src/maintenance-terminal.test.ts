@@ -193,12 +193,102 @@ describe("creator maintenance without a Conversation", () => {
 		},
 	);
 
+	it.each(["create reply", "delete conflict"] as const)(
+		"never adopts a new ECI Pod with a missing placement record after %s",
+		async (unknown) => {
+			const { client, options, live, resources } =
+				await readyMaintenanceFixture("eci-test123");
+			const name = live.metadata?.name;
+			if (!name) throw new Error("Missing test Pod");
+			resources.delete(`Pod/${name}`);
+			const create = client.create.bind(client);
+			client.create = async (object) => {
+				if (object.kind !== "Pod") return create(object);
+				const requested = object as V1Pod;
+				if (!requested.metadata || !requested.spec)
+					throw new Error("Missing Pod");
+				delete requested.metadata.annotations?.[placementKey];
+				requested.metadata.annotations = {
+					...requested.metadata.annotations,
+					"k8s.aliyun.com/eci-instance-id": "eci-test123",
+				};
+				requested.spec.nodeName = "virtual-kubelet-zone";
+				requested.status = live.status;
+				const saved = await create(object);
+				if (unknown === "create reply") throw new Error("Lost create response");
+				return saved;
+			};
+			if (unknown === "delete conflict")
+				client.delete = async () => {
+					throw new Error("Delete version conflict");
+				};
+			await expect(
+				prepareMaintenancePod(client, options, AbortSignal.timeout(3000)),
+			).rejects.toThrow();
+			await expect(
+				prepareMaintenancePod(client, options, AbortSignal.timeout(3000)),
+			).rejects.toThrow();
+		},
+	);
+
+	it("restores ECI access after an unopened ACS maintenance Pod when idle expiry is disabled", async () => {
+		const { client, options, live } = await readyMaintenanceFixture(
+			undefined,
+			"acs-test123",
+			"acs",
+		);
+		const name = live.metadata?.name;
+		if (!name || !live.spec?.containers[0]) throw new Error("Missing Pod");
+		live.spec.containers[0].args = ["0"];
+		await client.replace(live);
+		const acs = { ...options, idleMs: null };
+		await provisionMaintenancePod(client, acs, AbortSignal.timeout(3000));
+		const claim = await client.read("PersistentVolumeClaim", name);
+		const policy = await client.read("NetworkPolicy", name);
+		const create = client.create.bind(client);
+		client.create = async (object) => {
+			if (object.kind === "Pod") {
+				const replacement = object as V1Pod;
+				if (!replacement.metadata || !replacement.spec)
+					throw new Error("Missing Pod");
+				replacement.spec.nodeName = "virtual-kubelet-zone";
+				replacement.metadata.annotations = {
+					...replacement.metadata.annotations,
+					"k8s.aliyun.com/eci-instance-id": "eci-replacement",
+				};
+				replacement.status = live.status;
+			}
+			return create(object);
+		};
+		const eci = {
+			...acs,
+			placement: { ...acs.placement, compute: "eci" as const },
+		};
+		const prepared = await prepareMaintenancePod(
+			client,
+			eci,
+			AbortSignal.timeout(5000),
+		);
+		expect(prepared.metadata?.uid).not.toBe(live.metadata?.uid);
+		expect(
+			prepared.metadata?.annotations?.["k8s.aliyun.com/eci-instance-id"],
+		).toBe("eci-replacement");
+		expect(
+			(await client.read("PersistentVolumeClaim", name))?.metadata?.uid,
+		).toBe(claim?.metadata?.uid);
+		expect((await client.read("NetworkPolicy", name))?.metadata?.uid).toBe(
+			policy?.metadata?.uid,
+		);
+	});
+
 	it("reconnects to a retained legacy ECI shell after the new deployment selects ACS", async () => {
 		const { client, options, live } =
 			await readyMaintenanceFixture("eci-test123");
 		delete live.metadata?.annotations?.[
 			"agent-infra.agora.io/agent-workload-placement"
 		];
+		// The older Worker did not set a Pod OS or record placement.
+		if (live.spec) delete live.spec.os;
 		await client.replace(live);
 		const changed = {
 			...options,
