@@ -315,6 +315,7 @@ function harness({
 	postAcceptRevision,
 	standardTemplateRegistry = false,
 	logStorage = false,
+	racedLog = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -430,9 +431,9 @@ fi
   *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
     case "$*" in
     *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
-    *"-n agent-infra-deployer "*) printf '%s\n' '2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77' '2026-11-01T00:00:00Z unrelated test-uid-x 88' ;;
+    *"-n agent-infra-deployer "*) printf '%s\n' '2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77' '2026-11-01T00:00:00Z unrelated test-uid-x 88' ${racedLog ? "'2026-10-01T00:00:00Z deploy-log-41-2-plan test-uid-41 3'" : ""} ;;
     esac ;;
-  *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)} ;;
+  *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)}; ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
   *apply*) cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
 esac`,
@@ -523,11 +524,18 @@ esac`,
 			.digest("hex"),
 		...extra,
 	});
+	let stdout;
 	return {
 		env,
-		run: (phase, extra) =>
-			spawnSync(process.execPath, [deployScript, phase], { env: env(extra) })
-				.status,
+		run: (phase, extra) => {
+			const result = spawnSync(process.execPath, [deployScript, phase], {
+				env: env(extra),
+				encoding: "utf8",
+			});
+			stdout = result.stdout;
+			return result.status;
+		},
+		stdout: () => stdout,
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
 		receipt: () =>
@@ -580,6 +588,19 @@ test("separate log storage retains 30 across locations during the transition", (
 	assert.deepEqual(deletes, [
 		"--request-timeout=30s delete --raw /api/v1/namespaces/agent-infra-deployer/secrets/deploy-log-42-2-plan -f -",
 	]);
+});
+
+test("a raced log deletion keeps its preconditions and continues pruning older logs", (t) => {
+	const h = harness({ logStorage: true, racedLog: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	assert.equal(h.receipt().log, "deploy-log-42-1-plan");
+	assert.match(
+		h.logCalls(),
+		/delete --raw [^\n]*deploy-log-42-2-plan[^]*"test-uid-42","resourceVersion":"77"[^]*delete --raw [^\n]*deploy-log-41-2-plan[^]*"test-uid-41","resourceVersion":"3"/u,
+	);
+	assert.match(h.stdout(), /command output stored; log retention incomplete/u);
+	assert.doesNotMatch(h.stdout(), /could not be stored/u);
 });
 
 test("dedicated identity enumerates log Secrets only in its log namespace", (t) => {

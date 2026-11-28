@@ -739,15 +739,19 @@ function storeLog(context: Context): void {
 			});
 		});
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
+		let incomplete = false;
 		for (const old of logs.slice(keptLogs)) {
 			const path = `/api/v1/namespaces/${old.namespace}/secrets/${old.log}`;
 			const preconditions = { uid: old.uid, resourceVersion: old.resourceVersion };
-			capture(context, "kubectl", ["--request-timeout=30s", "delete", "--raw", path, "-f", "-"], {
-				input: JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions }),
-			});
+			try {
+				capture(context, "kubectl", ["--request-timeout=30s", "delete", "--raw", path, "-f", "-"], {
+					input: JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions }),
+				});
+			} catch { incomplete = true; }
 		}
+		if (incomplete) console.log("command output stored; log retention incomplete");
 	} catch {
-		console.log("command output could not be stored in the cluster");
+		console.log(context.receipt.log ? "command output stored; log retention incomplete" : "command output could not be stored in the cluster");
 	}
 }
 
