@@ -133,8 +133,8 @@ export function createSessionMaintenanceViews(
 				receipt ?? undefined,
 			);
 			if (!original) return false;
-			if (nativeProject === "opencode-paseo") {
-				// Only the immutable view is mounted when adding references for the SDK.
+			if (nativeProject === "opencode-paseo" || nativeProject === "pi") {
+				// Only the immutable view is mounted when adding Skill references.
 				const references = await runSnapshotJob(
 					scope,
 					directory,
