@@ -9,6 +9,7 @@
 operations:
   enabled: false
   clusterReads: false
+  namespacePrefixedRoleName: false
   configurationSecret: ""
   prometheusCredentialsSecret: ""
   prometheusTLSSecretPrefix: ""

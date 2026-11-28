@@ -10,6 +10,7 @@ const piEnvironment = new Set([
 	"AGENT_INFRA_PI_WORKSPACE",
 	"AGENT_INFRA_PI_MODEL_TOKEN",
 	"AGENT_INFRA_PI_SKILL_READER",
+	"AGENT_INFRA_PI_WORKSPACE_READ",
 ]);
 
 const codexEnvironment = new Set(["PATH", "HOME", "TMPDIR", "CODEX_HOME", "OPENAI_API_KEY"]);

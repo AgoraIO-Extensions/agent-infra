@@ -79,21 +79,80 @@ type SingleAgentPublicationBinding = {
 	revision: string; releaseId: string; agentId: string; expectedConfigurationRevision: number;
 	jobFile: string; jobFileSha256: string; expected: Parameters<typeof runSingleAgentTemplatePreflight>[1];
 };
+type PublicationReadback<T> = {api: Buffer; worker: Buffer; result: T};
+type SingleAgentPublicationHistory<T> =
+	| {status: "absent" | "partial" | "expired" | "unknown"}
+	| ({status: "adopted"; binding: SingleAgentPublicationBinding; recordBytes: Buffer} & PublicationReadback<T>);
 
-/** The deployment adapter reads its current approved scope, performs its native CAS, and reads both actual consumers. */
+// Job and kubeconfig paths can change across hosts. The job digest and installed target identify their original inputs.
+function singleAgentPublicationScope({jobFile: _jobFile, expected: {kubeconfig: _kubeconfig, ...expected}, ...binding}: SingleAgentPublicationBinding) {
+	return { ...binding, expected };
+}
+
+function verifyPublicationReadback(recordBytes: Buffer, readback: PublicationReadback<unknown>) {
+	assert(Buffer.isBuffer(readback.api) && recordBytes.equals(readback.api)
+		&& Buffer.isBuffer(readback.worker) && recordBytes.equals(readback.worker), "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+}
+
+function recoveredPublication<T>(history: SingleAgentPublicationHistory<T>, binding: SingleAgentPublicationBinding): T {
+	if (history.status !== "adopted") {
+		const code = {absent: "ABSENT", partial: "PARTIAL", expired: "EXPIRED", unknown: "UNKNOWN"}[history.status];
+		throw new Error(`RUNTIME_INPUT_SINGLE_AGENT_PUBLICATION_${code ?? "UNKNOWN"}`);
+	}
+	assert(isDeepStrictEqual(singleAgentPublicationScope(history.binding), singleAgentPublicationScope(binding)),
+		"RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	assert(Buffer.isBuffer(history.recordBytes), "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+	verifyPublicationReadback(history.recordBytes, history);
+	const { expected } = binding;
+	const { candidate } = parseAdoptedTemplateValidationV2(JSON.parse(history.recordBytes.toString("utf8")), expected.context, Date.now());
+	assert(candidate.status === "passed" && candidate.evidenceKind === "real-runtime-model" &&
+		candidate.templateId === expected.templateId && candidate.driver === expected.driver &&
+		candidate.imageDigest === expected.imageDigest && candidate.configurationRevision === expected.configurationRevision &&
+		candidate.modelId === expected.modelId, "RUNTIME_INPUT_TEMPLATE_VALIDATION_FAILED");
+	return history.result;
+}
+
+/** Supplying the original approved binding selects read-only recovery, even when the deployment has no record. */
 export async function publishSingleAgentTemplateValidation<T>(deployment: {
 	readBinding(): Promise<SingleAgentPublicationBinding>;
+	/** Atomically reserve an unstarted release under current approval. Existing attempts can only be read. */
+	claimPublication(binding: SingleAgentPublicationBinding): Promise<boolean>;
+	/** Read the deployment's original committed adoption and both actual consumers under current approval. */
+	readPublication(binding: SingleAgentPublicationBinding): Promise<SingleAgentPublicationHistory<T>>;
 	publish(input: {binding: SingleAgentPublicationBinding; recordBytes: Buffer; expiresAt: number; verifyBeforeWrite: () => Promise<void>}):
-		Promise<{api: Buffer; worker: Buffer; result: T}>;
-}, attemptDir: string): Promise<T> {
+		Promise<PublicationReadback<T>>;
+}, attemptDir: string, recover?: SingleAgentPublicationBinding): Promise<T> {
+	const originalScope = recover === undefined ? undefined : structuredClone(singleAgentPublicationScope(recover));
 	const binding = structuredClone(await deployment.readBinding());
 	assert([binding.revision, binding.releaseId, binding.agentId].every(value => typeof value === "string" && value.trim().length > 0)
 		&& Number.isSafeInteger(binding.expectedConfigurationRevision) && binding.expectedConfigurationRevision > 0
 		&& /^[0-9a-f]{64}$/u.test(binding.jobFileSha256), "RUNTIME_INPUT_SINGLE_AGENT_BINDING_INVALID");
 	const { expected } = binding;
-	const measured = await runSingleAgentTemplatePreflight(binding.jobFile, expected, attemptDir, binding.jobFileSha256);
-	const verifyBeforeWrite = async () => {
+	const verifyBinding = async () => {
 		assert(isDeepStrictEqual(binding, await deployment.readBinding()), "RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	};
+	assert(typeof deployment.readPublication === "function", "RUNTIME_INPUT_SINGLE_AGENT_RECOVERY_UNAVAILABLE");
+	if (originalScope !== undefined) {
+		assert(isDeepStrictEqual(originalScope, singleAgentPublicationScope(binding)),
+			"RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	}
+	const readHistory = async () => {
+		const history = await deployment.readPublication(structuredClone(binding));
+		await verifyBinding();
+		return history;
+	};
+	const history = await readHistory();
+	if (originalScope !== undefined || history.status !== "absent") return recoveredPublication(history, binding);
+	let claimed = false;
+	const measured = await runSingleAgentTemplatePreflight(binding.jobFile, expected, attemptDir, binding.jobFileSha256, async () => {
+		await verifyBinding();
+		claimed = await deployment.claimPublication(structuredClone(binding)) === true;
+		return claimed;
+	});
+	if (!measured) return recoveredPublication(await readHistory(), binding);
+	assert(claimed, "RUNTIME_INPUT_SINGLE_AGENT_PUBLICATION_UNKNOWN");
+	const verifyBeforeWrite = async () => {
+		await verifyBinding();
 		const sessionCompute = readSingleAgentSessionCompute(expected.kubeconfig, expected.context.namespace);
 		assert.equal(sessionCompute, measured.sessionCompute, "RUNTIME_INPUT_COMPUTE_DRIFT");
 		const observed = await readSingleAgentTemplateValidationInput(measured.expectations, expected.templateId, expected.context, sessionCompute);
@@ -109,8 +168,8 @@ export async function publishSingleAgentTemplateValidation<T>(deployment: {
 			await verifyBeforeWrite();
 			checkedAtWrite = true;
 		} });
-	assert(checkedAtWrite && Buffer.isBuffer(published.api) && recordBytes.equals(published.api)
-		&& Buffer.isBuffer(published.worker) && recordBytes.equals(published.worker), "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+	assert(checkedAtWrite, "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+	verifyPublicationReadback(recordBytes, published);
 	return published.result;
 }
 const allowedTrialNamespace = (files: Files, namespace: string) => files.externalServiceTrial

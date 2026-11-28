@@ -103,6 +103,7 @@ import {
 	confirmsUnknownShellExit,
 	isTurnResultPublicationV1,
 	publishTurnOperationFactsV1,
+	sandboxLocalToolId,
 	settleTurnResultPublicationV1,
 	type TurnResultPublicationV1,
 } from "./turn-result-publication.js";
@@ -410,29 +411,26 @@ function appendUnknownOperationFacts(
 	const now = new Date().toISOString();
 	for (const fact of facts) {
 		if (fact.phase === "unknown") continue;
-		const localShell =
-			fact.kind === "tool" &&
-			fact.toolId === "shell" &&
-			fact.executionBoundary === "sandbox-local";
+		const recovery: RuntimeOperationFactV2 = {
+			...fact,
+			phase: "unknown",
+			failureCode: "recovery_unconfirmed",
+		};
+		const localTool = sandboxLocalToolId(fact);
+		if (!localTool) {
+			recovery.finishedAt = now;
+			if (fact.startedAt)
+				recovery.durationMs = Math.max(
+					0,
+					Date.parse(now) - Date.parse(fact.startedAt),
+				);
+		}
 		appendTurnOperationFactV1(
 			turn,
-			RuntimeOperationFactV2Schema.parse({
-				...fact,
-				phase: "unknown",
-				...(localShell ? {} : { finishedAt: now }),
-				...(fact.startedAt && !localShell
-					? {
-							durationMs: Math.max(
-								0,
-								Date.parse(now) - Date.parse(fact.startedAt),
-							),
-						}
-					: {}),
-				failureCode: "recovery_unconfirmed",
-			}),
+			recovery,
 			journal,
 			cursorPrefix,
-			localShell ? "recover-shell" : false,
+			localTool === "shell" ? "recover-shell" : false,
 		);
 	}
 }
@@ -1169,6 +1167,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						const fact = RuntimeOperationFactV2Schema.parse(rawFact);
 						const key = JSON.stringify([fact.operationRef, fact.attemptRef]);
 						const previous = latestFacts.get(key);
+						const localTool = sandboxLocalToolId(fact);
 						if (previous) {
 							if (
 								previous.kind !== fact.kind ||
@@ -1179,19 +1178,16 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								(previous.phase !== "intent" &&
 									previous.phase !== "started" &&
 									!confirmsUnknownShellExit(previous, fact)) ||
-								(fact.phase === "intent" && previous.phase !== "intent")
+								(fact.phase === "intent" && previous.phase !== "intent") ||
+								(localTool && fact.phase === "started")
 							)
 								unavailable();
 						} else if (
 							fact.phase !== "intent" &&
-							!(
-								fact.kind === "tool" &&
-								fact.executionBoundary === "sandbox-local" &&
-								fact.toolId === "shell" &&
-								fact.phase === "started"
-							)
-						)
+							!(localTool && fact.phase === "started")
+						) {
 							unavailable();
+						}
 						latestFacts.set(key, fact);
 					}
 					if (corrected) {
@@ -2332,7 +2328,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				...(resolveModelCredential ? { resolveModelCredential } : {}),
 				...(browser ? { browser } : {}),
 				recordOperationFact: async (fact) => {
-					await this.recordFact(file, command.executionId, fact);
+					await this.recordFact(
+						file,
+						command.executionId,
+						fact,
+						!!sandboxLocalToolId(fact),
+					);
 					if (
 						fact.kind === "model" &&
 						["intent", "started"].includes(fact.phase)

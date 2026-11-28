@@ -50,6 +50,13 @@ export function isTurnResultPublicationV1(
 	);
 }
 
+/** Only an observed sandbox tool may start without a pre-dispatch intent. */
+export function sandboxLocalToolId(fact: RuntimeOperationFactV2) {
+	return fact.kind === "tool" && fact.executionBoundary === "sandbox-local"
+		? fact.toolId
+		: undefined;
+}
+
 /** A read-only lookup on the original native turn may confirm a previously uncertain Shell exit. */
 export function confirmsUnknownShellExit(
 	previous: RuntimeOperationFactV2,
@@ -214,7 +221,12 @@ export function publishTurnOperationFactsV1(
 			executionId: turn.executionId,
 			adapterEventKey: randomUUID(),
 			cursor: `${cursorPrefix}-${journal.sequence + 1}`,
-			occurredAt: fact.finishedAt ?? fact.startedAt ?? new Date().toISOString(),
+			occurredAt:
+				fact.finishedAt ??
+				(sandboxLocalToolId(fact) && fact.phase === "unknown"
+					? undefined
+					: fact.startedAt) ??
+				new Date().toISOString(),
 			type: "operation",
 			payload: fact,
 		});
