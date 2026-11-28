@@ -113,6 +113,7 @@ describe("0033 typed generation tombstone upgrade", () => {
 				personal_submit_fence: null,
 				personal_session_ref: null,
 				personal_workspace_ref: null,
+				managed_runtime_target: null,
 			})),
 		);
 		expect(
