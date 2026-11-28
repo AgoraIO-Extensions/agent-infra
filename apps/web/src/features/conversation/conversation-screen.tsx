@@ -343,7 +343,13 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 			: undefined;
 	const binding = useQuery(personalRuntimeBindingQuery(ownerId, agentId));
 	const personalRuntime = Boolean(ownerId && binding.data?.target);
+	const checkingModelSelection = Boolean(
+		ownerId &&
+			binding.isPending &&
+			agentQuery.data?.capabilities.modelSelection,
+	);
 	const available =
+		!checkingModelSelection &&
 		agentQuery.data?.managementStatus === "available" &&
 		(personalRuntime || agentQuery.data.serviceAvailability === "ready");
 	// 「刷新 Agent 状态」是用户发起的读取（#3419 N14-12）：读取中按钮可聚焦地禁用并显示读取中，失败显示
@@ -441,7 +447,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 	const observedAgent = agentQuery.data;
 	// 外接设备由供应方管理模型，平台对话不向托管 Runtime 读取模型目录或保存模型选择。
 	const agent =
-		(personalRuntime || (ownerId && binding.isPending)) &&
+		(personalRuntime || checkingModelSelection) &&
 		observedAgent?.capabilities.modelSelection
 			? {
 					...observedAgent,
@@ -568,7 +574,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 					</>
 				}
 			/>
-			{!available && (
+			{!available && !checkingModelSelection && (
 				<AgentUnavailableNotice
 					agent={agent}
 					canManage={canManage}

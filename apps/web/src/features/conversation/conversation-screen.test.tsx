@@ -403,6 +403,54 @@ describe("functional conversation screen", () => {
 		).toBe(false);
 	});
 
+	it("waits for the owner's binding and checks a hosted custom Agent's model before sending", async () => {
+		const pending = deferred<Response>();
+		const { requests } = setup(
+			(request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({
+						...agent,
+						source: {
+							kind: "custom",
+							interactionMode: "platform-adapter",
+							imageReference: "example.test/agent:v1",
+						},
+						capabilities: { ...agent.capabilities, modelSelection: true },
+					});
+				if (path.endsWith("/personal-runtime")) return pending.promise;
+				if (path.endsWith("/model-selection"))
+					return new Response(null, { status: 503 });
+			},
+			{
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		const input = await composer();
+		fireEvent.change(input, { target: { value: "check the hosted model" } });
+		const send = screen.getByRole("button", {
+			name: "发送",
+		}) as HTMLButtonElement;
+		expect(send.disabled).toBe(true);
+		fireEvent.submit(input.closest("form")!);
+		expect(requests.some((request) => request.method === "POST")).toBe(false);
+		expect(
+			requests.some((request) => request.url.endsWith("/model-selection")),
+		).toBe(false);
+
+		pending.resolve(Response.json({ revision: 0, services: [], target: null }));
+		await waitFor(() =>
+			expect(
+				requests.some((request) => request.url.endsWith("/model-selection")),
+			).toBe(true),
+		);
+		fireEvent.submit(input.closest("form")!);
+		expect(requests.some((request) => request.method === "POST")).toBe(false);
+	});
+
 	it("keeps a discovered Pi command visible with its hint and sends zero requests on selection or submit", async () => {
 		const { requests } = setup((request) => {
 			const url = new URL(request.url);
