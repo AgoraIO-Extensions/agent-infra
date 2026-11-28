@@ -17,7 +17,10 @@ import {
 	connectionRegistrationReceiptDigestV1,
 	connectionRegistrationTemplateDigestV1,
 } from "@agent-infra/contracts/runtime/connection-install-node";
-import { createConnectionInstallationAuthorizationV1 } from "@agent-infra/platform-core";
+import {
+	createAgentManagementV1,
+	createConnectionInstallationAuthorizationV1,
+} from "@agent-infra/platform-core";
 import postgres from "postgres";
 import {
 	afterAll,
@@ -29,6 +32,7 @@ import {
 	vi,
 } from "vitest";
 import { PostgresAgentConnectionAssociationStoreV1 } from "./agent-connection-association.js";
+import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConnectionInstallationAuthorizationTransactionV1 } from "./connection-installation.js";
 import { PostgresConnectionManualInstallationStoreV1 } from "./connection-manual-installation-store.js";
 import { PostgresConnectionPrincipalPinAdministrationV1 } from "./connection-principal-pin-administration.js";
@@ -225,9 +229,13 @@ async function begin(user = "alice", suffix = "a", key = randomUUID()) {
 	});
 }
 
+async function completeOriginalTurn(suffix: string) {
+	await client`update platform.conversation_executions set status='completed' where execution_id=${`execution-${suffix}`}`;
+	await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id=${`item-${suffix}`}`;
+}
+
 it("authorizes the live Session after its original Execution and Turn lease ended", async () => {
-	await client`update platform.conversation_executions set status='completed' where execution_id='execution-a'`;
-	await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id='item-a'`;
+	await completeOriginalTurn("a");
 	const projection = await begin();
 	expect(projection.status).toBe("awaiting_confirmation");
 	const pending = await manual.listPending(32, []);
@@ -247,6 +255,79 @@ it("authorizes the live Session after its original Execution and Turn lease ende
 		await client`select count(*)::int as n from platform.outbox_items where payload->>'executionId'='execution-a'`;
 	expect(turns?.n).toBe(1);
 });
+
+it.each([
+	["stop_agent", "owner", "stopped"],
+	["disable_agent", "administrator", "disabled"],
+] as const)(
+	"rejects new and queued Session installations after %s",
+	async (command, actor, status) => {
+		const agentId = `agent-${command}`;
+		const user = `employee-${command}`;
+		const executionId = `execution-${command}`;
+		await seedAgent(agentId);
+		await associate(agentId, `connection-${agentId}`, 1);
+		await seedExecution({ agentId, user, suffix: command, worker: "worker-a" });
+		await completeOriginalTurn(command);
+		const original = await begin(user, command);
+		const [prepare] = await manual.listPending(1, [executionId]);
+		if (prepare?.command !== "prepare")
+			throw new Error("missing queued prepare");
+
+		const management = new PostgresAgentManagementTransactionV1({
+			databaseUrl: database.databaseUrl,
+		});
+		try {
+			await expect(
+				createAgentManagementV1(management).executeManagementCommand(
+					{
+						schemaVersion: 1,
+						command,
+						agentId,
+						expectedRevision: 1,
+						idempotencyKey: randomUUID(),
+						requestId: "request",
+						traceId: "trace",
+					},
+					{
+						schemaVersion: 1,
+						userId: actor,
+						isAdministrator: actor === "administrator",
+						accountStatus: "active",
+						organizationIds: [],
+					},
+				),
+			).resolves.toMatchObject({ outcome: "accepted", result: { status } });
+		} finally {
+			await management.close();
+		}
+
+		await expect(begin(user, command)).rejects.toMatchObject({
+			code: "denied",
+		});
+		expect(
+			await manual.claim({
+				commandId: prepare.commandId,
+				attemptId: randomUUID(),
+				attemptOwner: "worker-a",
+			}),
+		).toBeNull();
+		const rows = await client`
+		select a.id as authorization_id, c.id as command_id, c.status, c.attempt_id, c.delivery_digest
+		from platform.connection_installation_authorizations a
+		left join platform.connection_installation_commands c on c.authorization_id=a.id and c.command='prepare'
+		where a.execution_id=${executionId}`;
+		expect(rows).toEqual([
+			{
+				authorization_id: original.authorizationId,
+				command_id: prepare.commandId,
+				status: "rejected",
+				attempt_id: null,
+				delivery_digest: null,
+			},
+		]);
+	},
+);
 
 it.each(["pod", "fence"] as const)(
 	"rejects a %s replacement between authorization and its first command claim",
