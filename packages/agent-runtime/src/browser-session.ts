@@ -32,6 +32,7 @@ export type BrowserSessionControllerV1 = Readonly<{
 		revalidate: () => void,
 	): Promise<BrowserHandoffPageViewV1>;
 	clearHandoffFrame?(): void;
+	assertScreenshotAllowed?(page: BrowserPageReferenceV1): void;
 	navigate(
 		url: string,
 		revalidate?: () => void,
@@ -146,6 +147,11 @@ export function createBrowserSessionControllerV1(input: {
 		start,
 		currentPage,
 		clearHandoffFrame: operator.clearFrame,
+		assertScreenshotAllowed(reference) {
+			const page = observe?.activePage(reference.pageId);
+			if (!page) throw new Error("BROWSER_PAGE_REFERENCE_STALE");
+			operator.assertScreenshotAllowed(page);
+		},
 		async handoffPage(command, revalidate) {
 			const original = currentPage();
 			const page = original && observe?.activePage(original.pageId);

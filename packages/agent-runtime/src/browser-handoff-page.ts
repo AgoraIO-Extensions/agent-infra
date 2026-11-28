@@ -75,6 +75,7 @@ export function createBrowserHandoffPageV1() {
 	let busy = false;
 	let keys: ReturnType<typeof createKeys> | undefined;
 	const privateInputs = new Set<string>();
+	const privateOrigins = new WeakMap<Page, Set<string>>();
 
 	function createKeys() {
 		return makeKey("rsa", { modulusLength: 2048 });
@@ -141,6 +142,9 @@ export function createBrowserHandoffPageV1() {
 					)
 						throw new Error("BROWSER_HANDOFF_INPUT_INVALID");
 					privateInputs.add(value);
+					const origins = privateOrigins.get(page) ?? new Set<string>();
+					origins.add(new URL(page.url()).origin);
+					privateOrigins.set(page, origins);
 					await page.keyboard.insertText(value);
 				} finally {
 					plain.fill(0);
@@ -170,6 +174,10 @@ export function createBrowserHandoffPageV1() {
 	return {
 		operate,
 		redact,
+		assertScreenshotAllowed(page: Page) {
+			if (privateOrigins.get(page)?.has(new URL(page.url()).origin))
+				throw new Error("BROWSER_HANDOFF_PRIVATE_PAGE");
+		},
 		clearFrame() {
 			frame = undefined;
 			keys = undefined;
