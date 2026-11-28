@@ -300,6 +300,7 @@ type Context = {
 	selectedRevision?: number;
 	liveCapacityHash?: string;
 	liveSource?: string;
+	livePreflightArchive?: string;
 	livePreflight?: Record<string, string>;
 	lane?: { release: string; namespace: string };
 	helmRepository?: string;
@@ -482,6 +483,7 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
 	if (typeof capacity === "string") context.liveCapacityHash = createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
 	context.liveSource = live.deploymentRelease?.source?.sha;
+	context.livePreflightArchive = live.deploymentPreflightResults;
 	context.livePreflight = {};
 	for (const [component, files] of Object.entries(live.configuration ?? {})) {
 		if (component !== "api" && component !== "worker") continue;
@@ -556,6 +558,7 @@ function connect(context: Context): void {
 	writeFileSync(knownHostsFile, knownHosts, { mode: 0o600 });
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
+	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
 	if (context.inputs.command === "accept" || (context.inputs.command === "deploy" && context.phase === "apply")) {
 		const acceptance = value("acceptance.json");
 		if (acceptance) {
@@ -640,12 +643,16 @@ function preparation(context: Context) {
 	const live = context.livePreflight ?? {};
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
 		keys.every(key => typeof live[key] === "string" && files[key] === live[key]);
-	const active = stored.find(snapshot => snapshot.source === context.liveSource &&
-		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]));
+	const matchesActive = (snapshot: ResultSnapshot) => snapshot.source === context.liveSource &&
+		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]);
+	const archived = unpack(context.livePreflightArchive);
+	if (context.livePreflightArchive && (archived.length !== 1 || !matchesActive(archived[0]!)))
+		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "current Helm revision does not match its archived results");
+	const active = archived[0] ?? stored.find(matchesActive);
 	const verifying = context.inputs.command === "verify";
 	const isSelected = (item: ResultSnapshot) => item.source === source && item.capacity === checked.capacityInputSha256;
 	const candidates = verifying ? (active ? [active] : []) : [
-		...stored.filter(isSelected), ...stored.filter(item => !isSelected(item)),
+		...[...archived, ...stored].filter(isSelected), ...[...archived, ...stored].filter(item => !isSelected(item)),
 	];
 	let selected: ResultSnapshot | undefined;
 	let matchingCapacity = context.liveSource === source && context.liveCapacityHash === checked.capacityInputSha256;
@@ -690,7 +697,11 @@ function preparation(context: Context) {
 			}
 		},
 		publish() {
-			const payload = pack(exportSnapshot(root,source,checked),stored,active);
+			const snapshot = exportSnapshot(root, source, checked);
+			const archiveFile = join(context.work, "revision-preflight-results");
+			writeFileSync(archiveFile, pack(snapshot, []), { mode: 0o600 });
+			context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archiveFile;
+			const payload = pack(snapshot, stored, archived.length ? undefined : active);
 			if (payload !== encoded) {
 				const patch = join(context.work,"preflight-results.patch");
 				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:version},data:{"results.gz":payload}}),{mode:0o600});

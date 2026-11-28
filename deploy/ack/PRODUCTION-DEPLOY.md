@@ -32,7 +32,8 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 后续 `diff`、`deploy` 与 `verify` 从该 Secret 读取并复核模板和保留镜像的测量结果。
 计划报告 `required` 时，Apply 在审批后补测，随后重新检查门禁并生成完整 diff。测量失败会终止发布。
 发布回执中的 `import`、`reuse` 和 `measured` 分别表示采用已有结果、复用集群结果和完成新测量。
-新的预检产物直接保存在集群中。
+每次完整升级还将本次验证通过的结果保存在该 Helm revision 的 values 中。回滚后，
+`verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
 
 托管 `accept` 为两名绑定员工依次打开独立 Chrome。发布负责人在受控工作站运行私有部署仓库的
 `agent-infra/scripts/accept-viewer.sh <run-id> <attempt> owner`，第一名员工完成公司登录后，
