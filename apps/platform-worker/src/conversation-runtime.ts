@@ -170,6 +170,7 @@ export interface ConversationRuntimeOptionsV2 {
 		}): Promise<ConversationRuntimeStateV2 | null>;
 	};
 	readonly resolveRuntimeHost: (input: {
+		readonly registeredRuntime?: ConversationRuntimeStateV2["registeredRuntime"];
 		readonly agentId: string;
 		readonly conversationId?: string;
 		readonly actorId?: string;
@@ -194,6 +195,7 @@ export interface ConversationRuntimeOptionsV2 {
 	}) => Promise<{
 		readonly baseUrl: string;
 		readonly corePodAdmission?: true;
+		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
 		readonly workerId: string;
 		readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
@@ -578,6 +580,9 @@ export function createConversationRuntimeV2(
 				signal,
 				workload: beforeRoute.record.workload,
 				sandboxResource: state.sandboxResource,
+				...(state.registeredRuntime
+					? { registeredRuntime: state.registeredRuntime }
+					: {}),
 				purpose: authority.purpose,
 				command,
 				// 签名 readiness 只要求在发送前最后一次解析执行（#2134）：通常是 postTarget，
@@ -635,6 +640,9 @@ export function createConversationRuntimeV2(
 				signal,
 				workload: finalRoute.record.workload,
 				sandboxResource: state.sandboxResource,
+				...(state.registeredRuntime
+					? { registeredRuntime: state.registeredRuntime }
+					: {}),
 				purpose: finalRoute.authority.purpose,
 				command,
 				...(reusableFinalTarget ? {} : { reuseSignedReadiness: true as const }),
@@ -697,6 +705,9 @@ export function createConversationRuntimeV2(
 					signal,
 					workload: postTargetRoute.record.workload,
 					sandboxResource: state.sandboxResource,
+					...(state.registeredRuntime
+						? { registeredRuntime: state.registeredRuntime }
+						: {}),
 					purpose: postTargetRoute.authority.purpose,
 					command,
 				}),
@@ -877,6 +888,9 @@ export function createConversationRuntimeV2(
 					signal,
 					workload: decision.record.workload,
 					sandboxResource: state.sandboxResource,
+					...(state.registeredRuntime
+						? { registeredRuntime: state.registeredRuntime }
+						: {}),
 					purpose: decision.authority.purpose,
 					command,
 					// 准备阶段最后一次解析已对同一 Pod 完成签名 readiness，发送前复核沿用（#2134）。
@@ -2528,7 +2542,8 @@ export function createConversationRuntimeV2(
 					request,
 					principal: context.principal,
 					configuration,
-					serviceToken: prepared.target.serviceToken,
+					serviceToken:
+						prepared.target.oauthServiceToken ?? prepared.target.serviceToken,
 					signing: installationSigning,
 					signal: active,
 					fetch: options.fetch,

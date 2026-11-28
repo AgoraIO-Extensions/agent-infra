@@ -143,7 +143,7 @@ export async function lockExecution(
 			authorization_revision, last_runtime_cursor,
 			model_configuration_revision::text, model_option_id, reasoning_level,
 			external_service_id, external_service_revision, execution_source, relay_key_purpose, relay_key_subject_id, relay_key_id,
-			relay_key_version::text, runtime_submit_protocol, original_operation_digest,
+			relay_key_version::text, runtime_submit_protocol, original_operation_digest, managed_runtime_target#>>'{registration,podUid}' as registered_host_pod_uid, managed_runtime_target->>'sessionPodUid' as registered_session_pod_uid,
 			original_submit_host_session_ref, accepted_original_host_session_ref,
 			task_wait_order::text, task_wait_deadline, personal_runtime_target, personal_submit_fence::text
 		from platform.conversation_executions

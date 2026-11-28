@@ -11,6 +11,7 @@ import {
 	type RuntimeDriver,
 	RuntimeHost,
 	RuntimeHostError,
+	registeredSessionPodToken,
 	requestCorePodAdmission,
 } from "@agent-infra/agent-runtime";
 import type {
@@ -884,6 +885,46 @@ it("keeps Session instance evidence default-off and wires only an explicitly con
 	expect((await issue(enabled, "wrong-worker")).status).toBe(401);
 	expect(reads).toBe(0);
 	expect((await issue(enabled)).status).toBe(400);
+});
+
+it("rejects the original managed task at a replacement Session Pod sharing its Service", async () => {
+	const { host, driver } = await setup();
+	const key = "synthetic-session-key";
+	const target = (registeredPodUid: string) =>
+		createRuntimeHostApp({
+			host,
+			serviceToken: key,
+			registeredPodUid,
+			verifyGrant: createExecutionGrantVerifier(
+				new Map([["key-http", publicKey]]),
+			),
+		});
+	const original = target("pod-a");
+	const replacement = target("pod-b");
+	const token = registeredSessionPodToken(key, "pod-a");
+	const request = (
+		app: ReturnType<typeof target>,
+		path: string,
+		body: unknown,
+	) =>
+		app.request(path, {
+			method: "POST",
+			headers: { ...authorizedHeaders, authorization: "Bearer " + token },
+			body: JSON.stringify(body),
+		});
+	const execute = vi.spyOn(driver, "execute");
+	for (const path of ["turns", "status", "stops", "events/replay"]) {
+		expect(
+			(await request(replacement, "/internal/runtime/v1/" + path, submitBody()))
+				.status,
+		).toBe(401);
+	}
+	expect(execute).not.toHaveBeenCalled();
+	expect(
+		(await request(original, "/internal/runtime/v1/turns", submitBody()))
+			.status,
+	).toBe(200);
+	expect(execute).toHaveBeenCalledTimes(1);
 });
 
 it("binds Core Runtime HTTP authorization to a fresh installation on this Pod and boot", async () => {

@@ -4,6 +4,7 @@ import {
 	codexSessionExecutorAttestationV1,
 	codexSessionExecutorBindingDigestV1,
 	createCodexSessionExecutorBindingV1,
+	registeredSessionPodToken,
 	requestCorePodAdmission,
 	selectProviderDeploymentBinding,
 } from "@agent-infra/agent-runtime";
@@ -348,6 +349,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 		sandboxId: string,
 		nativeCore: boolean,
 		podUid: string | undefined,
+		registeredUid: string | undefined,
 		signal: AbortSignal,
 	) => {
 		const baseUrl = `http://${name}.${namespace}.svc:${port}`;
@@ -356,7 +358,17 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			namespace,
 			sandboxId,
 		);
-		if (!nativeCore) return { baseUrl, serviceToken: key };
+		if (registeredUid !== undefined && registeredUid !== podUid)
+			throw new Error("Session target replaced");
+		if (!nativeCore)
+			return {
+				baseUrl,
+				// 独立 TLS OAuth listener 沿用已受理安装的原授权。
+				...(registeredUid ? { oauthServiceToken: key } : {}),
+				serviceToken: registeredUid
+					? registeredSessionPodToken(key, registeredUid)
+					: key,
+			};
 		if (!podUid) throw new Error("Missing Core Pod identity");
 		return {
 			baseUrl,
@@ -461,6 +473,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							!usesPaseoSdkRuntime(controlSource.modelProjection),
 						controlSource.observation?.resources.find((r) => r.kind === "Pod")
 							?.uid,
+						input.registeredRuntime?.sessionPodUid,
 						input.signal,
 					)),
 					workerId: signing.workerId,
@@ -529,14 +542,30 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				((drainCacheableCommands as ReadonlySet<string>).has(input.command) ||
 					// 同一次准备内的前置解析；发送前最后一次解析仍做完整探测（#2134）。
 					input.reuseSignedReadiness === true);
+			// 只有新业务需要当前登记的 Workload Pod。已受理任务排空、控制仍绑定原 Session Pod。
+			const expectedHostPod = [
+				"turn.submit",
+				"turn.supplement",
+				"native-capability.invoke",
+			].includes(input.command)
+				? input.registeredRuntime?.hostPodUid
+				: undefined;
 			const health = await (input.purpose === "control"
 				? input.skipControlReadiness === true
 					? runtime.observeVerifiedControlRoute(state)
 					: runtime.observeVerifiedControl(state)
 				: isDrainPath
-					? runtime.observeForDrain(state, sessionBrowserBinding)
+					? runtime.observeForDrain(
+							state,
+							sessionBrowserBinding,
+							expectedHostPod,
+						)
 					: sessionBrowserBinding
-						? runtime.observeSession(state, sessionBrowserBinding)
+						? runtime.observeSession(
+								state,
+								sessionBrowserBinding,
+								expectedHostPod,
+							)
 						: runtime.observe(state));
 			if (health !== "healthy") throw new Error();
 			if (
@@ -721,6 +750,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							),
 						sandboxResource.observation?.resources.find((r) => r.kind === "Pod")
 							?.uid,
+						input.registeredRuntime?.sessionPodUid,
 						input.signal,
 					)),
 					workerId: signing.workerId,

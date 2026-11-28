@@ -6828,6 +6828,36 @@ describe("promotion readiness reuse (#3714)", () => {
 		expect(health).toHaveBeenCalledTimes(4);
 	});
 
+	it("publishes the promoted managed Pod and refuses stale business route proofs after replacement", async () => {
+		const { runtime, state, pod } = await ready();
+		const registered = vi.fn();
+		await runtime.runReconciliationStep(
+			state,
+			async () => {
+				await runtime.observe(state);
+				await runtime.promote(state);
+			},
+			registered,
+		);
+		const uid = pod.metadata?.uid;
+		expect(uid).toBeTruthy();
+		expect(registered).toHaveBeenCalledExactlyOnceWith(uid);
+		if (!pod.metadata) throw new Error("Fixture Pod is missing");
+		pod.metadata.uid = "replacement";
+		await expect(runtime.observeForDrain(state, undefined, uid)).resolves.toBe(
+			"drifted",
+		);
+		await runtime.runReconciliationStep(
+			state,
+			async () => {
+				await runtime.observe(state);
+				await runtime.promote(state);
+			},
+			registered,
+		);
+		expect(registered).toHaveBeenLastCalledWith("replacement");
+	});
+
 	it("consumes the step proof once and never carries it into another scope", async () => {
 		const { state, runtime, probeRuntime, health } = await ready();
 		await runtime.runReconciliationStep(state, async () => {

@@ -627,6 +627,12 @@ export class PostgresTaskAuthorizationStoreV1 {
 					);
 					const [execution] = await transaction
 						.select({
+							// Historical executions can finish on their existing grant and route.
+							staleRegistration: sql<boolean>`coalesce(${conversationExecutions.managedRuntimeTarget} is not null and not exists (
+								select 1 from platform.runtime_target_registrations r
+								where r.agent_id=${conversationExecutions.agentId} and r.source='managed'
+									and r.registration=${conversationExecutions.managedRuntimeTarget}->'registration'
+							),false)`,
 							actorId: conversationExecutions.actorId,
 							principalType: conversationExecutions.principalType,
 							agentId: conversationExecutions.agentId,
@@ -696,6 +702,9 @@ export class PostgresTaskAuthorizationStoreV1 {
 						boundary.agentId,
 					);
 					return {
+						...(execution.staleRegistration
+							? { staleManagedRegistration: true as const }
+							: {}),
 						authorizationRecordId: record.id,
 						executionId: record.executionId,
 						principal: parseTaskPrincipalV1({

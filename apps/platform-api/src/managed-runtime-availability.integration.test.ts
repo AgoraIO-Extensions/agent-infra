@@ -1,0 +1,333 @@
+import { createHash } from "node:crypto";
+import {
+	AgentApiStateResponseV1Schema,
+	TaskAcceptedV1Schema,
+} from "@agent-infra/contracts/pilot";
+import {
+	migratePlatformDatabase,
+	PostgresConversationDispatchStoreV1,
+} from "@agent-infra/platform-store";
+import postgres from "postgres";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import { agentConfigurationConformanceRecordV1 } from "../../../packages/platform-core/src/agent-configuration.conformance.ts";
+import {
+	createWorkloadReconciliationV1,
+	type WorkloadObservationV1,
+} from "../../../packages/platform-core/src/workload-reconciliation.ts";
+import {
+	type PostgresTestDatabase,
+	startPostgresTestDatabase,
+} from "../../../packages/platform-store/src/postgres-test.ts";
+import { markSessionSandboxReadyFixture } from "../../../packages/platform-store/src/session-sandbox.fixture.ts";
+import { openPostgresWorkloadReconciliationStoreV1 } from "../../../packages/platform-store/src/workload-reconciliation.ts";
+import { workloadDesiredFixture } from "../../platform-worker/src/kubernetes.fixture.ts";
+import { createPlatformApp } from "./app.ts";
+import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.ts";
+
+const agentId = "managed-availability";
+const material = `papi_${"M".repeat(43)}`;
+const deployment = workloadDesiredFixture(1, agentId, "internal-only");
+const configuration = {
+	...agentConfigurationConformanceRecordV1,
+	agentId,
+	revision: 1,
+	modelConfiguration: null,
+	environment: [],
+	source: {
+		kind: "custom" as const,
+		interactionMode: "platform-adapter" as const,
+		admissionRevision: "admission-1",
+		connectionEnabled: false,
+		imageDigest: deployment.imageDigest,
+	},
+};
+let database: PostgresTestDatabase;
+let sql: ReturnType<typeof postgres>;
+let assembly: PlatformApiAssembly;
+let app: ReturnType<typeof createPlatformApp>;
+let store: ReturnType<typeof openPostgresWorkloadReconciliationStoreV1>;
+let dispatch: PostgresConversationDispatchStoreV1;
+let worker: ReturnType<typeof createWorkloadReconciliationV1>;
+let health: WorkloadObservationV1;
+let podUid: string | undefined;
+
+beforeAll(async () => {
+	database = await startPostgresTestDatabase("managed-runtime-availability");
+	await migratePlatformDatabase(database);
+	sql = postgres(database.databaseUrl, { onnotice: () => {} });
+	store = openPostgresWorkloadReconciliationStoreV1({
+		...database,
+		monitorDelayMs: 0,
+		retryDelayMs: 0,
+	});
+	dispatch = new PostgresConversationDispatchStoreV1(database);
+	worker = createWorkloadReconciliationV1({
+		store: {
+			runNext: (workerId, step) =>
+				store.runNext(workerId, async (input) => {
+					const next = await step(input);
+					return next.phase === "ready" && health === "healthy" && podUid
+						? { ...next, registeredPodUid: podUid }
+						: next;
+				}),
+		},
+		runtime: {
+			preflight: async ({ configuration }) => ({
+				configuration,
+				deployment,
+				executionCapacity: {
+					schemaVersion: 1,
+					imageDigest: deployment.imageDigest,
+					resourceProfileRef: deployment.resourceProfileRef,
+					resourceConfigurationHash: "a".repeat(64),
+					maximumConcurrentExecutions: 2,
+					conformanceEvidenceHash: "b".repeat(64),
+				},
+			}),
+			apply: async () => ({ uid: "workload-uid", generation: 1 }),
+			observe: async () => health,
+			closeRoute: async () => {},
+			promote: async () => {},
+			capabilities: async () => ({}),
+			activateSecrets: async () => "active",
+			discardUnactivatedSecrets: async () => true,
+			cleanup: async () => true,
+		},
+	});
+	const unused = async (): Promise<never> => {
+		throw new Error("Unused admission dependency");
+	};
+	assembly = assemblePlatformApi({
+		...database,
+		taskAdmissionPolicy: {
+			maximumWaitingTasksPerAgent: 5,
+			waitingTimeoutMs: 60000,
+		},
+		identity: {
+			resolve: async (request) =>
+				request.headers.get("Cookie") === "session=administrator"
+					? {
+							schemaVersion: 1,
+							userId: "admin",
+							displayName: "Administrator",
+							accountStatus: "active",
+							organizationIds: [],
+							roles: ["system_admin"],
+							authorizationRevision: "admin-1",
+						}
+					: null,
+			resolveUser: async (userId: string) => ({
+				schemaVersion: 1,
+				userId,
+				accountStatus: "active",
+				organizationIds: [],
+				authorizationRevision: "user-1",
+			}),
+			hydrateUsers: async (ids) =>
+				ids.map((userId) => ({
+					userId,
+					displayName: userId,
+					roles: ["employee"],
+				})),
+		},
+		admissions: {
+			authorizationAdmission: { authorize: unused },
+			imageAdmission: { admitImage: unused },
+			modelAdmission: { admitModels: unused },
+			secretAdmission: { admitSecrets: unused },
+			channelAdmission: { admitChannels: unused },
+		},
+		allocateApplicationIds: unused,
+		prepareApplicationSecrets: unused,
+		prepareConfigurationSecrets: unused,
+		presentAgent: unused,
+	});
+	app = createPlatformApp(assembly.dependencies);
+}, 120000);
+
+afterAll(async () => {
+	await dispatch?.close();
+	await store?.close();
+	await assembly?.close();
+	await sql?.end();
+	await database?.stop();
+});
+
+beforeEach(async () => {
+	health = "healthy";
+	podUid = "managed-pod-uid";
+	await sql`truncate platform.agents, platform.conversations, platform.platform_applications, platform.platform_api_credentials, platform.relay_key_subjects, platform.outbox_items, platform.idempotency_records, platform.audit_events, platform.persisted_events cascade`;
+	await sql`insert into platform.agents(id,current_configuration_revision,authorization_revision) values(${agentId},1,'auth-1')`;
+	await sql`insert into platform.agent_configuration_revisions(agent_id, revision, source_reference, configuration, created_at) values (${agentId},1,${deployment.imageDigest},${sql.json(configuration as unknown as postgres.JSONValue)},now())`;
+	await sql`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,workload_revision,fence)
+		values('application-managed',${agentId},'owner','Managed availability','Registration scenario','creating','trace','request',now(),1,1,'running',1,1)`;
+	await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${agentId},'owner',now())`;
+	await sql`insert into platform.outbox_items(id,scope_type,scope_id,operation,payload,trace_id,request_id)
+		values('deploy','agent',${agentId},'agent.workload.reconcile.v1',${sql.json({ schemaVersion: 1, agentId, revision: 1, workloadRevision: 1, fence: 1, desiredState: "running" })},'trace','request')`;
+	await sql`insert into platform.platform_applications(id,name,responsible_user_id,authorization_revision) values('client','Integration client','owner','app-1')`;
+	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${agentId},'application','client')`;
+	await sql`insert into platform.agent_principal_grants(agent_id,principal_type,principal_id,grant_type,authorization_revision)
+		values(${agentId},'application','client','manage','manage-1'),(${agentId},'application','client','use','use-1')`;
+	await sql`insert into platform.platform_api_credentials(id,principal_type,principal_id,credential_hash,scopes)
+		values('client-credential','application','client',${createHash("sha256").update(material).digest("hex")},'["agent:manage","agent:read","agent:use"]'::jsonb)`;
+	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('agent-default',${agentId},1,1)`;
+	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('agent-default',${agentId},1,'key',${sql.json({ schemaVersion: 1, purpose: "agent-default", subjectId: agentId, keyId: "key", keyVersion: 1 })})`;
+	for (let step = 0; step < 7; step++)
+		await expect(
+			worker.tick("worker"),
+			`deployment step ${step}`,
+		).resolves.toBe("advanced");
+	expect(await registration()).toHaveLength(1);
+	expect(await publicState()).toMatchObject({
+		agentId,
+		status: "available",
+		serviceAvailability: "ready",
+	});
+});
+
+function registration() {
+	return sql`select registration from platform.runtime_target_registrations where agent_id=${agentId} and source='managed'`;
+}
+function request(path: string, body?: object, administrator = false) {
+	return app.request(path, {
+		method: body ? "POST" : "GET",
+		headers: {
+			...(administrator
+				? { Cookie: "session=administrator" }
+				: { Authorization: `Bearer ${material}` }),
+			"Content-Type": "application/json",
+			"Idempotency-Key": crypto.randomUUID(),
+		},
+		...(body && { body: JSON.stringify(body) }),
+	});
+}
+async function publicState() {
+	const response = await request(`/api/v2/agents/${agentId}/state`);
+	expect(response.status).toBe(200);
+	return AgentApiStateResponseV1Schema.parse(await response.json());
+}
+function submit() {
+	return request(`/api/v1/agents/${agentId}/tasks`, {
+		schemaVersion: 1,
+		text: "integration task",
+	});
+}
+async function accepted() {
+	const response = await submit();
+	const body = await response.json();
+	expect(response.status, JSON.stringify(body)).toBe(202);
+	return TaskAcceptedV1Schema.parse(body);
+}
+function claim(executionId: string) {
+	return dispatch.claim({
+		schemaVersion: 1,
+		itemId: `conversation:turn:${executionId}`,
+		workerId: "dispatch-worker",
+		leaseDurationMs: 30000,
+	});
+}
+function deliveries() {
+	return sql`select e.execution_id, e.status, e.managed_runtime_target, o.status as outbox, o.lease_owner
+		from platform.conversation_executions e join platform.outbox_items o on o.id='conversation:turn:' || e.execution_id
+		where e.agent_id=${agentId} order by e.execution_id`;
+}
+
+it.each(["stop", "disable"] as const)(
+	"projects %s and rejects new Tasks without enqueueing a delivery",
+	async (command) => {
+		const prior = await accepted();
+		const response =
+			command === "stop"
+				? await request(`/api/v2/agents/${agentId}/commands`, {
+						schemaVersion: 1,
+						command,
+					})
+				: await request(
+						`/api/v2/agents/${agentId}/lifecycle`,
+						{ schemaVersion: 1, command },
+						true,
+					);
+		expect(response.status, await response.text()).toBe(202);
+		expect(await publicState()).toMatchObject({
+			agentId,
+			status: command === "stop" ? "stopped" : "disabled",
+			serviceAvailability: null,
+		});
+		const rejected = await submit();
+		expect(rejected.status).toBe(503);
+		expect(await claim(prior.executionId)).toMatchObject({ outcome: "failed" });
+		expect(await deliveries()).toEqual([
+			{
+				execution_id: prior.executionId,
+				status: "failed",
+				managed_runtime_target: null,
+				outbox: "failed",
+				lease_owner: null,
+			},
+		]);
+		expect(await worker.tick("worker")).toBe("advanced");
+		expect(await registration()).toHaveLength(0);
+	},
+);
+
+it("withdraws a drifted registration, shows updating and holds new Tasks for dispatch", async () => {
+	health = "drifted";
+	expect(await worker.tick("worker")).toBe("advanced");
+	expect(await registration()).toHaveLength(0);
+	expect(await publicState()).toMatchObject({
+		agentId,
+		status: "available",
+		serviceAvailability: "updating",
+	});
+	const task = await accepted();
+	await markSessionSandboxReadyFixture(sql, task.conversationId);
+	expect(await claim(task.executionId)).toMatchObject({ outcome: "busy" });
+	expect(await deliveries()).toEqual([
+		{
+			execution_id: task.executionId,
+			status: "waiting",
+			managed_runtime_target: null,
+			outbox: "pending",
+			lease_owner: null,
+		},
+	]);
+});
+
+it("holds dispatch and reports updating when a ready monitor loses the verified Pod identity", async () => {
+	podUid = undefined;
+	expect(await worker.tick("worker")).toBe("advanced");
+	expect(await registration()).toHaveLength(0);
+	const task = await accepted();
+	await markSessionSandboxReadyFixture(sql, task.conversationId);
+	const decision = await claim(task.executionId);
+	if (decision.outcome === "claimed") {
+		expect(
+			await dispatch.prepareRuntimeDispatch({
+				claim: decision.claim,
+				leaseDurationMs: 30_000,
+			}),
+		).toBe("capacity_unavailable");
+	} else {
+		expect(decision.outcome).toBe("busy");
+	}
+	expect(await deliveries()).toMatchObject([
+		{
+			execution_id: task.executionId,
+			status: "waiting",
+			managed_runtime_target: null,
+		},
+	]);
+	expect(await publicState()).toMatchObject({
+		agentId,
+		status: "available",
+		serviceAvailability: "updating",
+	});
+	podUid = "replacement-pod-uid";
+	expect(await worker.tick("worker")).toBe("advanced");
+	expect(await registration()).toMatchObject([{ registration: { podUid } }]);
+	expect(await publicState()).toMatchObject({
+		agentId,
+		status: "available",
+		serviceAvailability: "ready",
+	});
+});

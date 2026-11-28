@@ -333,9 +333,11 @@ export class ExternalServiceStore {
 	private async readBinding(tx: TransactionSql, agentId: string, actor: Actor) {
 		const [row] = await tx<{ revision: number; target: unknown }[]>`
 			select coalesce(b.revision,0) as revision,
-				case when b.target is not null then b.target || jsonb_build_object('serviceId',b.service_id) end as target
+				case when b.target is not null then b.target || jsonb_build_object('serviceId',r.registration->'serviceId') end as target
 			from platform.agent_owners o left join platform.agent_personal_runtime_bindings b on b.agent_id=o.agent_id
+			left join platform.runtime_target_registrations r on r.agent_id=o.agent_id and r.source='personal'
 			where o.agent_id=${agentId} and o.owner_id=${actor.actorId}
+				and (b.target is null or (r.registration->>'ownerId'=o.owner_id and r.registration->'revision'=to_jsonb(b.revision)))
 				and (b.owner_id is null or b.owner_id=o.owner_id)
 				and not exists(select 1 from platform.platform_user_disables where user_id=o.owner_id)`;
 		if (!row) throw new PersonalRuntimeForbidden();

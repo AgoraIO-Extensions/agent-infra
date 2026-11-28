@@ -6,6 +6,7 @@ import {
 	type RuntimeBrowserCapabilityAssemblyV1,
 	type RuntimeHost,
 	RuntimeHostError,
+	registeredSessionPodToken,
 	runtimeControlRejectionReasonV1,
 	runtimeHostErrorDiagnostic,
 } from "@agent-infra/agent-runtime";
@@ -126,6 +127,7 @@ interface RuntimeHostAppOptions {
 	logDiagnostic?: (entry: Record<string, string>) => void;
 	serviceToken: string;
 	corePod?: ReturnType<typeof admittedCorePod>;
+	registeredPodUid?: string;
 	/**
 	 * Safety evidence log of an enabled acceptance window (Spec §18.5.1); absent by default,
 	 * in which case no evidence route exists.
@@ -244,7 +246,18 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 						context.req.header("authorization")?.match(/^Bearer (.+)$/)?.[1] ??
 							"",
 					)
-				: authorized(context.req.header("authorization"), options.serviceToken))
+				: authorized(
+						context.req.header("authorization"),
+						options.serviceToken,
+					) ||
+					(options.registeredPodUid !== undefined &&
+						authorized(
+							context.req.header("authorization"),
+							registeredSessionPodToken(
+								options.serviceToken,
+								options.registeredPodUid,
+							),
+						)))
 		) {
 			return context.json(
 				{

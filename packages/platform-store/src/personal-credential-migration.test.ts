@@ -202,6 +202,7 @@ beforeAll(async () => {
 		{ idx: 104, tag: "0104_agent_maintenance_directory" },
 		{ idx: 105, tag: "0105_scoped_template_publication_source" },
 		{ idx: 106, tag: "0106_personal_runtime_dispatch" },
+		{ idx: 107, tag: "0107_runtime_target_registrations" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -505,6 +506,7 @@ describe("personal credential disable authority append", () => {
 				terminal_observed_at: null,
 				external_service_id: null,
 				external_service_revision: null,
+				managed_runtime_target: null,
 				queued_supplement_message_id: null,
 				personal_runtime_target: null,
 				personal_submit_fence: null,

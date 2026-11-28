@@ -22,6 +22,10 @@ import {
 import type { WorkloadReconciliationStateV1 } from "./workload-reconciliation.js";
 
 export interface TaskRuntimeRecoveryStateV1 {
+	readonly registeredRuntime?: {
+		readonly hostPodUid: string;
+		readonly sessionPodUid: string;
+	};
 	/** Production Store supplies this under the original claim lease; absence never permits routing. */
 	readonly sandboxResource?: SessionSandboxRuntimeStateV1 | null;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
@@ -42,6 +46,7 @@ export interface TaskRuntimeRecoveryStateV1 {
 }
 
 export interface TaskRuntimeAuthorizationRecordV1 {
+	readonly staleManagedRegistration?: true;
 	readonly authorizationRecordId: string;
 	readonly executionId: string;
 	readonly boundary: TaskAuthorizationBoundaryV1;
@@ -529,6 +534,13 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				authority: await control(context, "stop", signal),
 				record: latest,
 			};
+		if (
+			latest.staleManagedRegistration &&
+			["turn.submit", "turn.supplement", "native-capability.invoke"].includes(
+				command,
+			)
+		)
+			unavailable("RUNTIME_ROUTE_STALE");
 		const workload = latest.workload;
 		const nativeCapability =
 			context.claim.operation === "conversation.native-capability.invoke.v1";

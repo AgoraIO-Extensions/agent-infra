@@ -1352,6 +1352,16 @@ function renderSessionSandboxResourcesV1(
 							name,
 							value,
 						})),
+						...(allocation.runtime
+							? [
+									{
+										name: "AGENT_INFRA_REGISTERED_SESSION_POD_UID",
+										valueFrom: {
+											fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" },
+										},
+									},
+								]
+							: []),
 						...runtimeEnv,
 						...connection.env,
 					],

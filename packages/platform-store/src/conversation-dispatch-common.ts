@@ -102,6 +102,8 @@ export interface ExecutionRow {
 	external_service_revision: number | null;
 	runtime_submit_protocol: string | null;
 	original_operation_digest: string | null;
+	registered_host_pod_uid?: string | null;
+	registered_session_pod_uid?: string | null;
 	original_submit_host_session_ref: string | null;
 	accepted_original_host_session_ref: string | null;
 }

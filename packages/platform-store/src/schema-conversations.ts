@@ -172,6 +172,7 @@ export const conversationExecutions = platformSchema.table(
 		personalSubmitFence: bigint("personal_submit_fence", { mode: "number" }),
 		personalSessionRef: text("personal_session_ref"),
 		personalWorkspaceRef: text("personal_workspace_ref"),
+		managedRuntimeTarget: jsonb("managed_runtime_target"),
 	},
 	(table) => [
 		foreignKey({

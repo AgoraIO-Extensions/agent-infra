@@ -436,6 +436,15 @@ export class PostgresConversationDispatchStoreV1
 				)
 					return null;
 				return {
+					...(state.execution.registered_host_pod_uid &&
+					state.execution.registered_session_pod_uid
+						? {
+								registeredRuntime: {
+									hostPodUid: state.execution.registered_host_pod_uid,
+									sessionPodUid: state.execution.registered_session_pod_uid,
+								},
+							}
+						: {}),
 					sandboxResource:
 						state.conversation.sandbox && this.#sandboxPolicy
 							? await readSessionSandboxRuntimeState(
@@ -1135,17 +1144,19 @@ export class PostgresConversationDispatchStoreV1
 							service_availability: string | null;
 							workload_revision: string | null;
 							fence: string | null;
+							registered_target: import("postgres").JSONValue | null;
 							state: unknown;
 						}[]
 					>`
 				select coalesce(cr.runtime_revision, a.current_configuration_revision)::text as runtime_revision,
 					ap.status, ap.desired_state,
-					ap.service_availability, ap.workload_revision::text, ap.fence::text, w.state
+					ap.service_availability, ap.workload_revision::text, ap.fence::text, w.state, r.registration as registered_target
 				from platform.agents a
 				left join platform.agent_configuration_revisions cr
 					on cr.agent_id = a.id and cr.revision = a.current_configuration_revision
 				left join platform.agent_applications ap on ap.agent_id = a.id
 				left join platform.workload_reconciliations w on w.agent_id = a.id
+				left join platform.runtime_target_registrations r on r.agent_id = a.id and r.source = 'managed'
 					where a.id = ${input.claim.agentId}
 				`;
 					if (!agent)
@@ -1256,7 +1267,8 @@ export class PostgresConversationDispatchStoreV1
 								agent?.state,
 								input.claim.agentId,
 							);
-							if (!agent || !decoded || decoded.legacy) throw new Error();
+							if (!agent?.registered_target || !decoded || decoded.legacy)
+								throw new Error();
 							workload = decoded.state;
 							desired = verifiedSessionDeploymentV1(workload.verified);
 						} catch {
@@ -1319,8 +1331,12 @@ export class PostgresConversationDispatchStoreV1
 						// not going to be sent (HLD §8.4).
 						const binding = state.conversation.sandbox;
 						const [allocation] = binding
-							? await transaction<{ resource_policy: unknown }[]>`
-								select resource_policy from platform.session_sandbox_allocations
+							? await transaction<
+									{ resource_policy: unknown; pod_uid: string | null }[]
+								>`
+								select resource_policy, (select case when count(*)=1 then min(r->>'uid') end from jsonb_array_elements(resource_observation->'resources') as r
+							where r->>'kind'='Pod' and r->>'name'=resource_name and r->>'namespace'=resource_policy->>'namespace') as pod_uid
+							from platform.session_sandbox_allocations
 								where sandbox_id = ${binding.sandboxId}
 									and conversation_id = ${binding.sessionId}
 									and session_generation = ${binding.generation}
@@ -1349,7 +1365,7 @@ export class PostgresConversationDispatchStoreV1
 						} catch {
 							throw new DispatchCapacityUnavailable("capacity_unavailable");
 						}
-						if (!sandboxCurrent)
+						if (!sandboxCurrent || !allocation?.pod_uid)
 							throw new DispatchCapacityUnavailable("sandbox_wait");
 						if (input.claim.channelId === "eval") {
 							const preparedRuntime = {
@@ -1382,6 +1398,7 @@ export class PostgresConversationDispatchStoreV1
 						const rows = await transaction<{ execution_id: string }[]>`
 					update platform.conversation_executions
 					set status = 'unknown', runtime_submit_protocol = ${original.runtimeSubmitProtocol},
+							managed_runtime_target = jsonb_build_object('registration',${transaction.json(agent.registered_target)}::jsonb,'sessionPodUid',${allocation.pod_uid}::text),
 						original_operation_digest = ${original.originalOperationDigest},
 						original_submit_host_session_ref = ${original.originalSubmitHostSessionRef},
 						updated_at = clock_timestamp()
@@ -1390,7 +1407,8 @@ export class PostgresConversationDispatchStoreV1
 						and session_generation = ${input.claim.sessionGeneration}
 						and delivery_fence = ${input.claim.executionDeliveryFence}
 						and status = ${state.execution.status}
-						and runtime_submit_protocol is not distinct from ${state.execution.runtime_submit_protocol}
+						and (managed_runtime_target is null or managed_runtime_target = jsonb_build_object('registration',${transaction.json(agent.registered_target)}::jsonb,'sessionPodUid',${allocation.pod_uid}::text))
+							and runtime_submit_protocol is not distinct from ${state.execution.runtime_submit_protocol}
 						and original_operation_digest is not distinct from ${state.execution.original_operation_digest}
 						and original_submit_host_session_ref is not distinct from ${state.execution.original_submit_host_session_ref}
 					returning execution_id

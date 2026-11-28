@@ -3231,6 +3231,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 		);
 		expect([...env.keys()].sort()).toEqual(
 			[
+				"AGENT_INFRA_REGISTERED_SESSION_POD_UID",
 				"AGENT_INFRA_RUNTIME_PROVIDER_EVIDENCE",
 				"AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST",
 				"SESSION_ID",
@@ -3252,6 +3253,9 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 				"AGENT_INFRA_RUNTIME_NATIVE_METADATA_WORKER_SERVICE_TOKEN",
 			].sort(),
 		);
+		expect(
+			env.get("AGENT_INFRA_REGISTERED_SESSION_POD_UID")?.valueFrom,
+		).toEqual({ fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" } });
 		expect(env.get("AGENT_INFRA_RUNTIME_DATA_DIR")?.value).toBe(
 			"/workspace/runtime",
 		);

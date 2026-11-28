@@ -737,7 +737,12 @@ export class PostgresAgentManagementTransactionV1
 				)
 					throw new PersonalApiCredentialErrorV1("not_found");
 				const [workload] = await transaction
-					.select({ state: workloadReconciliations.state })
+					.select({
+						state: workloadReconciliations.state,
+						registrationPending: managedRegistrationPending(
+							workloadReconciliations.agentId,
+						),
+					})
 					.from(workloadReconciliations)
 					.where(eq(workloadReconciliations.agentId, request.agentId))
 					.limit(1);
@@ -747,7 +752,11 @@ export class PostgresAgentManagementTransactionV1
 					schemaVersion: 1 as const,
 					agentId: state.agentId,
 					status: state.status,
-					serviceAvailability: state.serviceAvailability,
+					serviceAvailability:
+						state.serviceAvailability === "ready" &&
+						workload?.registrationPending
+							? ("updating" as const)
+							: state.serviceAvailability,
 					revision: state.revision,
 					...(isAgentApiFailureStateV1(state) && state.failureCode
 						? {
@@ -2115,6 +2124,18 @@ const applicationSelection = {
 	)`.mapWith(agentManagementHistory.occurredAt),
 };
 
+/** An otherwise serving managed Workload waits for its authenticated Pod registration. */
+function managedRegistrationPending(
+	agentId:
+		| typeof agentApplications.agentId
+		| typeof workloadReconciliations.agentId,
+) {
+	return sql<boolean>`exists (select 1 from platform.workload_reconciliations w where w.agent_id=${agentId}
+		and w.state#>>'{verified,deployment,runtimeManifest,interactionMode}'='platform-adapter'
+		and not exists (select 1 from platform.agent_personal_runtime_bindings b where b.agent_id=w.agent_id and b.target is not null)
+		and not exists (select 1 from platform.runtime_target_registrations r where r.agent_id=w.agent_id and r.source='managed'))`;
+}
+
 const agentSelection = {
 	agentId: agentApplications.agentId,
 	applicationId: agentApplications.id,
@@ -2129,7 +2150,9 @@ const agentSelection = {
 	revision: agentApplications.managementRevision,
 	approvalRevision: agentApplications.approvalRevision,
 	decisionReason: agentApplications.decisionReason,
-	serviceAvailability: agentApplications.serviceAvailability,
+	serviceAvailability: sql<
+		AgentManagementStateV1["serviceAvailability"]
+	>`case when ${agentApplications.serviceAvailability}='ready' and ${managedRegistrationPending(agentApplications.agentId)} then 'updating' else ${agentApplications.serviceAvailability} end`,
 	desiredState: agentApplications.desiredState,
 	workloadRevision: agentApplications.workloadRevision,
 	fence: agentApplications.fence,
