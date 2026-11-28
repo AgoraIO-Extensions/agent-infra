@@ -5514,11 +5514,13 @@ describe("sandbox: references and result files on the conversation page (#3228)"
 		});
 	}
 	const fileRequests = (requests: Request[], fileId?: string) =>
-		requests.filter((request) =>
-			new URL(request.url).pathname.includes(
-				fileId ? `/files/${fileId}/` : "/files/",
-			),
-		);
+		requests.filter((request) => {
+			const path = new URL(request.url).pathname;
+			return (
+				path.includes(fileId ? `/files/${fileId}/` : "/files/") &&
+				!path.endsWith("/files/limits")
+			);
+		});
 	const originalCreateObjectUrl = URL.createObjectURL;
 	const originalRevokeObjectUrl = URL.revokeObjectURL;
 	function stubObjectUrls() {
