@@ -199,6 +199,8 @@ function workerComputePlacementV1(spec) {
 	const containers = spec?.containers?.filter((entry) => entry.name === "platform-worker");
 	if (containers?.length !== 1) fail("WORKER_PLACEMENT_INVALID");
 	const container = containers[0];
+	if (importsEnvironment(container, [placementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"]))
+		fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 	const env = (container.env ?? []).filter((entry) => entry.name === placementEnvironment);
 	let placement;
 	if (env.length) {
@@ -269,10 +271,23 @@ export function renderedCodexAcsPlacementV1(renderedManifest, namespace) {
 export function codexAcsPlacementV1(worker, namespace) {
 	const { placement, sessionPlacement } = workerComputePlacementV1(worker.spec?.template?.spec);
 	if (placement?.compute !== "acs" && !sessionPlacement) return undefined;
-	if (!placement || placement.architecture !== "amd64" || (worker.metadata.namespace && worker.metadata.namespace !== namespace) ||
-		worker.spec.template.spec.containers.find((c) => c.name === "platform-worker").envFrom?.length)
+	if (!placement || placement.architecture !== "amd64" || (worker.metadata.namespace && worker.metadata.namespace !== namespace))
 		fail("WORKER_PLACEMENT_INVALID");
 	return { agent: placement?.compute ?? "eci", session: sessionPlacement?.compute ?? "eci" };
+}
+
+/** A single Agent measurement must cover every Worker that can consume the result. */
+export function singleAgentSessionComputeV1(specs) {
+	const observed = specs.map(workerComputePlacementV1);
+	const acs = observed.find(({ placement, sessionPlacement }) => placement?.compute === "acs" || sessionPlacement);
+	if (!acs) return undefined;
+	const session = acs.sessionPlacement?.compute ?? "eci";
+	for (const { placement, sessionPlacement } of observed) {
+		if (placement?.architecture !== "amd64" || (sessionPlacement && sessionPlacement.architecture !== "amd64"))
+			fail("ACS_WORKER_PLACEMENT_UNPROVEN");
+		if ((sessionPlacement?.compute ?? "eci") !== session) fail("RUNTIME_INPUT_COMPUTE_DRIFT");
+	}
+	return session;
 }
 
 /**
@@ -757,6 +772,11 @@ const workerNetworkEnvironment = [
 	"PLATFORM_WORKER_NAMESPACE",
 	"PLATFORM_WORKER_RELEASE_NAME",
 ];
+function importsEnvironment(container, keys) {
+	const explicit = new Set(container.env?.map((entry) => entry.name));
+	return container.envFrom?.some((source) => keys.some((key) =>
+		!explicit.has(key) && key.startsWith(source.prefix ?? "")));
+}
 function workerNetworkEnvironmentV1(rendered, namespace) {
 	const container = rendered.worker.spec?.template?.spec?.containers?.find(
 		(entry) => entry.name === "platform-worker",
