@@ -185,8 +185,8 @@ const DEPLOY_STEPS = {
 
 function validatePreviewDeployment(errors, preview) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
-  const deployOrDestroy = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
-    "(inputs.command == 'destroy' && " + (requireConfirmation ? "inputs.confirm_slot == 'p1' && " : "") + "needs.prepare.result == 'skipped'))";
+  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
+    (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped'))";
   const canWrite = "!cancelled() && " + guarded + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
@@ -196,7 +196,7 @@ function validatePreviewDeployment(errors, preview) {
     ? {name: "Read p1 status or check access", env: {...oidcEnv, PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'}
     : {name: "Read p1 status", env: oidcEnv, run: "exec node deploy/ack/preview-status.ts status"};
   const inputs = {
-    command: {description: "Action for p1", type: "choice", options: ["status", "deploy", "destroy"], default: "status", required: true},
+    command: {description: "Action for p1", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},
     confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
@@ -226,15 +226,17 @@ function validatePreviewDeployment(errors, preview) {
         "set -euo pipefail", 'node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"',
         `node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\\n")' "$RUNNER_TEMP/preview-release.json"`, "",
       ].join("\n")},
+      {name: "Upload resolved preview release", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        with: {name: "preview-release-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-release.json", "if-no-files-found": "error"}},
     ],
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
   if (!isDeepStrictEqual(jobs?.publish_inputs, {
-    needs: "prepare", if: canWrite + deployOrDestroy(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
+    needs: "prepare", if: canWrite + preparedCommand(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}"},
     steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
   if (!isDeepStrictEqual(jobs?.apply, {
-    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + deployOrDestroy(true),
+    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + preparedCommand(true),
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     steps: [...deploySetupSteps, {name: "Apply p1 command", env: {
       GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",

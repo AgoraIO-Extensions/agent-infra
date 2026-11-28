@@ -157,3 +157,9 @@ test("all command output is retained in immutable slot-only log chunks", (t) => 
 	});
 	assert.deepEqual(Buffer.concat(recovered), data);
 });
+
+test("standalone accept selects the deployed p1 without a new branch or build", (t) => {
+	const { env, event } = fixture(t);
+	writeFileSync(event, JSON.stringify({ inputs: { command: "accept" } }));
+	assert.deepEqual(previewCommand(env), { command: "accept" });
+});

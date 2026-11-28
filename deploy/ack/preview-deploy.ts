@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { assertPreviewBranch, persistPreviewMaterial, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
@@ -14,7 +15,7 @@ const namespace = "agent-infra-preview-p1";
 const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { command: "deploy"; branch: string; sourceSha: string } | { command: "destroy" };
+type Inputs = { command: "deploy"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept" };
 
 export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	assert(env.GITHUB_REPOSITORY === repository && env.GITHUB_REF === "refs/heads/main" &&
@@ -24,6 +25,7 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 		"PREVIEW_EXECUTOR_UNTRUSTED");
 	previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+	if (inputs?.command === "accept") return { command: "accept" };
 	if (inputs?.command === "destroy") {
 		assert(inputs.confirm_slot === "p1", "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 		return { command: "destroy" };
@@ -73,7 +75,7 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; state?: "destroyed" | "empty" } = {
+	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" } = {
 		slot: "p1", command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -96,12 +98,18 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			AGENT_INFRA_CHART_DIR: join(checkout, "deploy/ack/chart"), AGENT_INFRA_RELEASE_FILE: releaseFile,
 			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets/p1/material/relay-key"),
 			AGENT_INFRA_PREVIEW_LOG_FILE: log, ASSUME_YES: "1" };
-		const command = (phase: string) => {
+		const command = (phase: string, ...args: string[]) => {
 			appendFileSync(fd, phase + "\n");
-			execFileSync("bash", [join(laneRoot, "deploy.sh"), "p1", phase], { env, cwd: laneRoot,
+			execFileSync("bash", [join(laneRoot, "deploy.sh"), "p1", phase, ...args], { env, cwd: laneRoot,
 				timeout: 110 * 60_000, stdio: ["ignore", fd, fd] });
 		};
-		if (inputs.command === "destroy") {
+		if (inputs.command === "accept") {
+			const receipt = acceptPreview({ slot, env, releaseFile, work, kube, command });
+			result.revision = receipt.revision;
+			result.sourceSha = receipt.sourceSha;
+			result.accept = receipt.outcome;
+			assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
+		} else if (inputs.command === "destroy") {
 			const uid = preparePreviewDestroy(slot);
 			if (uid) {
 				env.CONFIRM_DESTROY = namespace + "/" + uid;

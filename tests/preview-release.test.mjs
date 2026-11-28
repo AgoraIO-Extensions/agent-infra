@@ -6,12 +6,14 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	installedPreviewRelease,
 	preparePreviewRelease,
 	previewRelease,
 } from "../deploy/ack/preview-release.ts";
@@ -284,6 +286,10 @@ esac\n`,
 	};
 	return {
 		execute,
+		run,
+		job,
+		jobs,
+		artifacts,
 		select,
 		previousPrepare,
 		parentFile,
@@ -1085,3 +1091,134 @@ for (const [label, change, error] of [
 		assert.equal(existsSync(f.output), false);
 	});
 }
+
+test("installed p1 release restores only the selected successful deploy attempt and its ten digests", async (t) => {
+	const f = fixture(t);
+	await f.execute();
+	const release = JSON.parse(readFileSync(f.output, "utf8"));
+	const workflow = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const run = {
+		...f.run(
+			87,
+			workflow,
+			"workflow_dispatch",
+			"deploy-preview | p1 | deploy",
+			11,
+		),
+		run_attempt: 2,
+	};
+	const state = {
+		sourceRun: `https://github.com/${repository}/actions/runs/87/attempts/2`,
+		sourceSha: sha,
+		branchSha256: release.source.branchSha256,
+	};
+	const upload = {
+		name: "Upload resolved preview release",
+		status: "completed",
+		conclusion: "success",
+	};
+	const job = f.job(run, "prepare", 4, 11, [upload]);
+	const jobs = f.jobs([job]);
+	const runPath = "actions/runs/87/attempts/2";
+	f.replies.set("actions/workflows/deploy-preview.yml", workflow);
+	f.replies.set(runPath, run);
+	f.replies.set(runPath + "/jobs?per_page=100", jobs);
+	const artifacts = f.artifacts(run, [
+		["preview-release-2", "preview-release.json", release],
+	]);
+	const output = join(f.env.RUNNER_TEMP, "installed.json");
+	const readPaths = [];
+	const actions = {
+		...f.actions,
+		api(path, paginate, body) {
+			assert.equal(body, undefined, "recovery may only read");
+			readPaths.push(path);
+			return f.actions.api(path, paginate);
+		},
+	};
+	const recover = () => installedPreviewRelease(output, state, f.env, actions);
+	recover();
+	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
+	assert.equal(statSync(output).mode & 0o777, 0o600);
+	assert.equal(readPaths.length, 4);
+	assert.throws(recover, /EEXIST/);
+	rmSync(output);
+	const row = artifacts[0];
+	for (const [target, key, invalid] of [
+		[state, "sourceRun", state.sourceRun.replace(repository, "foreign/repo")],
+		[state, "sourceSha", main],
+		[state, "branchSha256", "c".repeat(64)],
+		[run, "event", "pull_request"],
+		[run, "display_title", "deploy-preview | p1 | accept"],
+		[run, "conclusion", "failure"],
+		[run, "run_attempt", 1],
+		[run.head_repository, "full_name", "fork/repo"],
+		[run, "head_branch", "feature"],
+		[job, "run_id", 88],
+		[job, "run_attempt", 1],
+		[job, "head_sha", sha],
+		[job, "started_at", at(9)],
+		[job, "conclusion", "skipped"],
+		[upload, "name", "Upload other file"],
+		[upload, "conclusion", "skipped"],
+		[row, "digest", "malformed"],
+		[row, "expired", true],
+		[row, "name", "preview-release-1"],
+		[release.source, "attempt", 0],
+		[release.source, "branch", "raw-name"],
+		[release.manifests["templates-amd64"], "platform", "linux/arm64"],
+		[release.manifests["platform-amd64"], "commitSha", main],
+		[release.manifests["runtime-host"].images, "customBase", undefined],
+		[
+			release.manifests["templates-amd64"].images.codex,
+			"repository",
+			prefix + "agent-runtime-pi",
+		],
+		[release.manifests["platform-amd64"].images.web, "digest", "latest"],
+	]) {
+		const present = Object.hasOwn(target, key);
+		const previous = target[key];
+		target[key] = invalid;
+		assert.throws(recover);
+		assert.ok(!existsSync(output));
+		if (present) target[key] = previous;
+		else delete target[key];
+	}
+
+	// Exercise the archive reader against a real ZIP through a read-only GitHub API stub.
+	const temp = f.env.RUNNER_TEMP;
+	const archive = join(temp, row.id + ".zip");
+	execFileSync("zip", ["-q", archive, "preview-release.json"], { cwd: temp });
+	const bytes = readFileSync(archive);
+	row.digest = digestOf(bytes);
+	row.size_in_bytes = bytes.length;
+	writeFileSync(
+		join(temp, "read-responses.json"),
+		JSON.stringify(Object.fromEntries(f.replies)),
+	);
+	writeFileSync(
+		join(temp, "gh"),
+		`#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const endpoint = process.argv.at(-1).slice("repos/${repository}/".length);
+if(process.argv.includes("--method")) process.exit(2);
+if(endpoint === "actions/artifacts/${row.id}/zip") process.stdout.write(fs.readFileSync(path.join(__dirname, "${row.id}.zip")));
+else process.stdout.write(JSON.stringify(require("./read-responses.json")[endpoint]));
+`,
+		{ mode: 0o700 },
+	);
+	installedPreviewRelease(output, state, f.env);
+	assert.deepEqual(JSON.parse(readFileSync(output)), release);
+	rmSync(output);
+	writeFileSync(archive, Buffer.alloc(bytes.length));
+	assert.throws(
+		() => installedPreviewRelease(output, state, f.env),
+		/PREVIEW_ARTIFACT_DIGEST_INVALID/,
+	);
+	assert.equal(existsSync(output), false);
+});
