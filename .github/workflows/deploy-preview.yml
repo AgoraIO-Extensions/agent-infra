@@ -3,6 +3,10 @@ run-name: deploy-preview | p1 | ${{ inputs.command }}
 on:
   workflow_dispatch:
     inputs:
+      check_access:
+        description: Check the preview identity's slot and isolation permissions
+        type: boolean
+        default: false
       command:
         description: Action for p1
         type: choice
@@ -62,10 +66,11 @@ jobs:
           echo "$runner_node" >> "$GITHUB_PATH"
       - name: Install kubectl
         run: bash deploy/ack/install-deploy-tools.sh kubectl
-      - name: Read p1 status
+      - name: Read p1 status or check access
         env:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
-        run: exec node deploy/ack/preview-status.ts status
+          PREVIEW_QUERY: ${{ inputs.check_access && 'access' || 'status' }}
+        run: exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"
   prepare:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.command == 'deploy'
     runs-on: ubuntu-24.04

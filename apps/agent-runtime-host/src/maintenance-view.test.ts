@@ -153,18 +153,25 @@ it.runIf(process.platform === "linux")(
 	},
 );
 
-it
-	.runIf(process.platform === "linux")
-	.each(["claude", "codex", "opencode"] as const)(
-	"publishes only regular %s Skill entry files from the originally claimed view",
-	async (template) => {
-		const base = await mkdtemp(join(tmpdir(), "opencode-skill-view-"));
+it.runIf(process.platform === "linux").each([
+	["claude", "claude"],
+	["codex", "codex"],
+	["opencode", "opencode"],
+	["opencode", { withSkillReferences: "opencode" }],
+	["pi", "pi"],
+	["pi", { withSkillReferences: "pi" }],
+] as const)(
+	"publishes regular %s Skill files from the originally claimed view (%j)",
+	async (native, selection) => {
+		const references = typeof selection !== "string";
+		const base = await mkdtemp(join(tmpdir(), "published-skill-view-"));
 		const source = join(base, "source");
 		const views = join(base, "views");
 		const sandbox = randomUUID();
 		const path = ".agents/skills/weekly-report";
 		const sourceEntry = join(source, path, "SKILL.md");
-		const mount = join(views, sandbox, `${template}-project`);
+		const project = `${native}-project`;
+		const mount = join(views, sandbox, project);
 		try {
 			await mkdir(join(source, path), { recursive: true });
 			await mkdir(join(source, ".agents/skills/linked"), { recursive: true });
@@ -173,14 +180,21 @@ it
 				join(source, ".agents/skills/linked/SKILL.md"),
 			);
 			await symlink("weekly-report", join(source, ".agents/skills/alias"));
-			const projectDocument = template === "claude" ? "CLAUDE.md" : "AGENTS.md";
+			const projectDocument = native === "claude" ? "CLAUDE.md" : "AGENTS.md";
 			await writeFile(join(source, projectDocument), "Project instructions");
 			await writeFile(sourceEntry, "saved before claim");
-			await writeFile(join(source, path, "more.md"), "extra");
+			const reference = "周报栏目";
+			await writeFile(join(source, path, reference), "Release blockers");
+			await symlink(reference, join(source, path, "alias"));
+			await writeFile(join(source, path, "binary"), Buffer.from([0, 255]));
 			await writeFile(join(source, ".agents/sha256"), "creator-controlled");
+			await writeFile(
+				join(source, ".agents", `${native}-references.json`),
+				"user file",
+			);
 			await mkdir(mount, { recursive: true });
 			const publish = () =>
-				publishMaintenanceView(source, views, sandbox, template);
+				publishMaintenanceView(source, views, sandbox, selection);
 			const [digest, concurrent] = await Promise.all([publish(), publish()]);
 			expect(concurrent).toBe(digest);
 			expect((await readdir(mount)).sort()).toEqual([
@@ -193,25 +207,50 @@ it
 			expect(await readdir(join(mount, ".agents/skills"))).toEqual([
 				"weekly-report",
 			]);
-			expect(await readdir(join(mount, path))).toEqual(["SKILL.md"]);
+			expect((await readdir(join(mount, path))).sort()).toEqual(
+				references ? ["SKILL.md", reference] : ["SKILL.md"],
+			);
 			expect(await readFile(join(mount, ".agents/sha256"), "utf8")).toBe(
 				digest,
 			);
+			if (references) {
+				const inventory = JSON.parse(
+					await readFile(
+						join(mount, ".agents", `${native}-references.json`),
+						"utf8",
+					),
+				);
+				expect(inventory).toEqual({
+					viewDigest: digest,
+					resources: [
+						[
+							`weekly-report/${reference}`,
+							expect.stringMatching(/^[0-9a-f]{64}$/),
+						],
+					],
+				});
+			}
 			await writeFile(sourceEntry, "later");
+			await writeFile(join(source, path, reference), "Customer requests");
 			expect(
-				await verifyMaintenanceView(views, sandbox, digest, template),
+				await verifyMaintenanceView(views, sandbox, digest, selection),
 			).toBe(digest);
 			expect(await readFile(join(mount, path, "SKILL.md"), "utf8")).toBe(
 				"saved before claim",
 			);
+			if (references)
+				expect(await readFile(join(mount, path, reference), "utf8")).toBe(
+					"Release blockers",
+				);
 			const next = randomUUID();
-			await publishMaintenanceView(source, views, next, template);
+			await publishMaintenanceView(source, views, next, selection);
 			expect(
-				await readFile(
-					join(views, next, `${template}-project`, path, "SKILL.md"),
-					"utf8",
-				),
+				await readFile(join(views, next, project, path, "SKILL.md"), "utf8"),
 			).toBe("later");
+			if (references)
+				expect(
+					await readFile(join(views, next, project, path, reference), "utf8"),
+				).toBe("Customer requests");
 		} finally {
 			await rm(base, { recursive: true, force: true });
 		}

@@ -99,3 +99,25 @@ App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精�
 独立 `accept` 和部署后的 `accept` 从已选版本准备 Web/Playwright 依赖；
 OIDC 验收仍需要真实员工交互登录和可用的 Chrome，不以依赖安装成功代替验收通过。
 工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
+
+## 复制已有 Helm 历史
+
+在独立历史命名空间运行 Helm 之前，先由运维负责人准备专用命名空间并核对其 Secret 读取权限。
+release 记录含当时的 values、Secret 和 Hook 清单。复制范围是该 release 的全部保留 revision。
+在同一发布窗口暂停对该 release 的写入，使用批准的运维 kubeconfig 生成计划。
+
+```bash
+history_args=(--kubeconfig "$AGENT_INFRA_KUBECONFIG" --release "$RELEASE"
+  --workload-namespace "$WORKLOAD_NAMESPACE" --history-namespace "$HISTORY_NAMESPACE")
+node deploy/ack/copy-helm-history.ts "${history_args[@]}"
+node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
+```
+
+第一条只读，输出 revision、状态、待复制数及 `planSha256`。审核后将该摘要填入第二条。
+工具保留源记录，为缺少显式命名空间的旧清单和 Hook 补上业务命名空间，保留已有的跨命名空间引用，
+并按 API discovery 区分集群资源。每条记录先创建空占位，复核目标命名空间 UID，再按占位的 UID 和 resourceVersion 写入并逐字节回读。
+
+复制中断后，以原参数重新运行第一条。计划摘要一致时，用原摘要继续，已核对的记录会跳过。
+内容冲突、运行中的 revision 或计划变化均须查明后再继续。工具只写目标历史 Secret。
+切换前另行核对实际业务对象的 Helm 所有权注解、工作负载目标和执行器权限，再沿同一发布窗口执行升级和回滚检查。
+原存储在正式切换前仍是权威来源。切换后产生的新 revision 须从新的历史存储读取。

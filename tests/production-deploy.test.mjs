@@ -338,6 +338,7 @@ function harness({
 	staleApi = false,
 	legacy = false,
 	historyReadable = true,
+	helmHistoryNamespace,
 	installed = true,
 	contract = true,
 	promotionTag,
@@ -370,6 +371,7 @@ function harness({
 		JSON.stringify({
 			release: "agent-infra",
 			namespace: "agent-infra",
+			helmHistoryNamespace,
 			source: { sha: sourceSha },
 			...(standardTemplateRegistry ? { standardTemplateRegistry: {} } : {}),
 		}),
@@ -486,6 +488,9 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		`#!/usr/bin/env bash
 set -e
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
+if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
+  [[ "\${AGENT_INFRA_HELM_HISTORY_NAMESPACE:-}" == "$EXPECT_HISTORY_NAMESPACE" ]] || exit 15
+fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
 if [[ "$2" == gate ]]; then
@@ -634,8 +639,10 @@ esac`,
 	);
 	stub(
 		"helm",
-		`if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
-if [[ "$1" == "history" && ( "$2" != "agent-infra" || "$4" != "agent-infra" ) ]]; then exit 1; fi
+		`[[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
+if [[ "$1" == "history" && "$LOSE_FINAL_HISTORY" == "1" && -f ${JSON.stringify(join(root, "accept-receipt.json"))} ]]; then exit 1; fi
+if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
+if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
@@ -794,6 +801,96 @@ const deployApply = {
 	PLANNED_HELM_COMMIT: helmSha,
 	APPROVAL_RESULT: "skipped",
 };
+
+const dedicatedHistory = "agent-infra-helm-history";
+
+test("#4630 a migrated release deploys and accepts from its configured Helm history", (t) => {
+	const h = harness({
+		acceptance: true,
+		helmHistoryNamespace: dedicatedHistory,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().revisionAfter, 112);
+	assert.ok(h.calls().includes("deploy.sh prod accept --task-api"));
+	assert.doesNotMatch(h.kubeCalls(), /-n agent-infra-helm-history\b/u);
+});
+
+test("#4630 verification keeps the current history location when restoring old environment inputs", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	const file = join(h.baseline, "../../environments/prod/lane.json");
+	const lane = JSON.parse(readFileSync(file, "utf8"));
+	writeFileSync(
+		file,
+		JSON.stringify({ ...lane, helmHistoryNamespace: dedicatedHistory }),
+	);
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "verify",
+			EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+			LATEST_ENV_SHA: otherSha,
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().revisionBefore, 112);
+});
+
+test("#4630 dedicated history must exist before status, rollback or a tagged installation", (t) => {
+	for (const input of [
+		{ DEPLOY_COMMAND: "status" },
+		{ DEPLOY_COMMAND: "rollback", DEPLOY_REVISION: "112" },
+		{ DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" },
+	]) {
+		const h = harness({
+			installed: false,
+			helmHistoryNamespace: dedicatedHistory,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", { ...input, EXPECT_HISTORY_NAMESPACE: dedicatedHistory }),
+			1,
+		);
+		assert.deepEqual(h.calls(), []);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-(?:preflight-results|secret-baseline)/u,
+		);
+	}
+});
+
+test("#4630 rejects invalid Helm history settings before running private commands", (t) => {
+	for (const helmHistoryNamespace of ["kube-system", "", null]) {
+		const h = harness({ helmHistoryNamespace });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 1);
+		assert.deepEqual(h.calls(), []);
+	}
+});
+
+test("#4630 a migrated release refuses rollback to a revision missing from the selected history", (t) => {
+	const h = harness({ helmHistoryNamespace: dedicatedHistory });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+		}),
+		1,
+	);
+	assert.deepEqual(h.calls(), []);
+});
 
 test("verified legacy results are imported in Apply and later verify uses only the cluster copy", (t) => {
 	const h = harness({ acceptance: true });
@@ -1306,6 +1403,29 @@ test("the workflow entry forwards a runner cancellation to the private accept pr
 	assert.equal((await exit)[0], 1);
 	assert.equal(readFileSync(marker + ".received", "utf8"), "cleaned");
 	assert.equal(h.receipt().accept.passed, false);
+});
+
+test("#4630 failure to read the final revision keeps the original acceptance error", (t) => {
+	const h = harness({
+		helmHistoryNamespace: dedicatedHistory,
+		acceptance: true,
+		acceptExit: 1,
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+			LOSE_FINAL_HISTORY: "1",
+		}),
+		1,
+	);
+	assert.equal(h.receipt().accept.passed, false);
+	assert.match(h.receipt().error, /DEPLOY_ACCEPT_FAILED/u);
+	const log = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString("utf8");
+	assert.match(log, /Final production Helm revision readback also failed/u);
 });
 
 test("a nonzero accept command overrides a passing business receipt", (t) => {

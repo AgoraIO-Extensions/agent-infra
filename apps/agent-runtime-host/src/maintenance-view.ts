@@ -14,8 +14,9 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createContentProbe } from "@agent-infra/file-content";
 
 // The source is the ONLY untrusted mount. Nothing is executed from it. Publication is one rename.
 async function readSource<T>(operation: Promise<T>, copying: boolean) {
@@ -145,12 +146,43 @@ async function publishedEntry(path: string) {
 	});
 }
 
+async function projectSkillReferences(
+	source: string,
+	target: string,
+	folder: string,
+	resources: [string, string][],
+) {
+	for (const item of await readdir(source, {
+		recursive: true,
+		withFileTypes: true,
+	})) {
+		if (!item.isFile()) continue;
+		const path = join(item.parentPath, item.name);
+		const name = relative(source, path);
+		if (name === "SKILL.md") continue;
+		const { size } = await lstat(path);
+		const probe = createContentProbe(size);
+		for await (const chunk of createReadStream(path)) probe.write(chunk);
+		// Unrecognized binary formats are still retained in the original maintenance snapshot.
+		const facts = await probe.finish().catch(() => undefined);
+		if (facts?.mediaType !== "text/plain") continue;
+		const dest = join(target, name);
+		await mkdir(dirname(dest), { recursive: true });
+		await linkPublishedFile(path, dest);
+		resources.push([join(folder, name), facts.sha256]);
+	}
+}
+
 // A prewarmed Pod keeps this directory mounted while its Worker publishes the snapshot.
 const nativeProjects = ["claude", "codex", "opencode", "pi"] as const;
-type NativeProject = (typeof nativeProjects)[number];
-async function projectInstructions(root: string, template: NativeProject) {
-	const filename = template === "claude" ? "CLAUDE.md" : "AGENTS.md";
-	const folder = join(root, `${template}-project`);
+type NativeProject =
+	| (typeof nativeProjects)[number]
+	| { withSkillReferences: "opencode" | "pi" };
+async function projectInstructions(root: string, selection: NativeProject) {
+	const project =
+		typeof selection === "string" ? selection : selection.withSkillReferences;
+	const filename = project === "claude" ? "CLAUDE.md" : "AGENTS.md";
+	const folder = join(root, `${project}-project`);
 	await mkdir(folder, { recursive: true });
 	const published = join(root, "published");
 	const files = join(published, "files");
@@ -163,6 +195,7 @@ async function projectInstructions(root: string, template: NativeProject) {
 		!(await publishedEntry(source))?.isDirectory()
 	)
 		return;
+	const resources: [string, string][] = [];
 	for (const entry of await readdir(source, { withFileTypes: true })) {
 		if (!entry.isDirectory()) continue;
 		const path = join(source, entry.name, "SKILL.md");
@@ -170,12 +203,40 @@ async function projectInstructions(root: string, template: NativeProject) {
 		const target = join(folder, ".agents", "skills", entry.name);
 		await mkdir(target, { recursive: true });
 		await linkPublishedFile(path, join(target, "SKILL.md"));
+		if (typeof selection !== "string")
+			await projectSkillReferences(
+				join(source, entry.name),
+				target,
+				entry.name,
+				resources,
+			);
 	}
-	if (await publishedEntry(join(folder, ".agents")))
+	if (await publishedEntry(join(folder, ".agents"))) {
+		if (resources.length) {
+			// The Pod can see the inventory only after every original file has been linked.
+			const temp = join(root, `.references-${randomUUID()}`);
+			try {
+				await writeFile(
+					temp,
+					JSON.stringify({
+						viewDigest: await readFile(join(published, "sha256"), "utf8"),
+						resources,
+					}),
+					{ flag: "wx", mode: 0o444 },
+				);
+				await rename(
+					temp,
+					join(folder, ".agents", `${project}-references.json`),
+				);
+			} finally {
+				await rm(temp, { force: true });
+			}
+		}
 		await linkPublishedFile(
 			join(published, "sha256"),
 			join(folder, ".agents", "sha256"),
 		);
+	}
 }
 
 export async function verifyMaintenanceView(
@@ -250,10 +311,15 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-	const nativeProject = nativeProjects.find(
+	const project = nativeProjects.find(
 		(template) => process.argv[2] === `--${template}-native`,
 	);
-	const [sandboxId = "", digest] = process.argv.slice(nativeProject ? 3 : 2);
+	const [sandboxId = "", digest, option] = process.argv.slice(project ? 3 : 2);
+	const nativeProject =
+		option === "--skill-references" &&
+		(project === "opencode" || project === "pi")
+			? { withSkillReferences: project }
+			: project;
 	await writeFile(
 		"/dev/termination-log",
 		digest

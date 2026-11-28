@@ -191,17 +191,14 @@ function validatePreviewDeployment(errors, preview) {
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
   const kubectlSetup = [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
-  const access = Object.hasOwn(preview?.on?.workflow_dispatch?.inputs ?? {}, "check_access");
-  const statusStep = access
-    ? {name: "Read p1 status or check access", env: {...oidcEnv, PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'}
-    : {name: "Read p1 status", env: oidcEnv, run: "exec node deploy/ack/preview-status.ts status"};
+  const statusStep = {name: "Read p1 status or check access", env: {...oidcEnv, PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
     command: {description: "Action for p1", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},
     confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
+    check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false},
   };
-  if (access) inputs.check_access = {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false};
   const {jobs, ...schedule} = preview ?? {};
   if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | p1 | ${{ inputs.command }}",
     on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
