@@ -28,6 +28,25 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.jobs.plan.steps[1].with.ref = "${{ inputs.source_sha }}"; },
+    (w) => { w.jobs.plan.steps[0]["continue-on-error"] = true; },
+    (w) => { delete w.jobs.build.needs; },
+    (w) => { w.jobs.build.steps[4].env.PREVIEW_SHA = "${{ inputs.source_sha }}"; },
+    (w) => { w.jobs.build.steps[4]["working-directory"] = "candidate"; },
+    (w) => { w.jobs.build.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.build.environment = "production"; },
+    (w) => { w.jobs.build["runs-on"] = "agent-infra-deploy"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["prepare-preview-images.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Preview ")));
+  }
+});
+
 test("native gates reject dispatch, extra jobs, and expanded permissions", async () => {
   for (const mutate of [
     (workflow) => { workflow.on.repository_dispatch = { types: ["pr-gates"] }; },
@@ -56,7 +75,8 @@ test("publishes repository validation through the CI workflow and check", async 
 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
-  assert.equal(Object.keys(workflows).length, 14);
+  assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
+  assert.equal(Object.keys(workflows).length, 16);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -480,6 +500,9 @@ test("image mirror keeps registry credentials in the fixed copy step of trusted 
   const copy = w => w.jobs.mirror.steps.find(step => step.name === "Copy manifests to the internal registry");
   for (const mutate of [
     w => { w.jobs.mirror.if += " || true"; },
+    w => { w.concurrency.group = "mirror-images"; },
+    w => { w.concurrency.group = w.concurrency.group.replace("workflow.path", "workflow_run.name"); },
+    w => { w.jobs.mirror.if = w.jobs.mirror.if.replaceAll("workflow.path", "workflow_run.name"); },
     w => { w.on.pull_request = {}; },
     w => { w.permissions.packages = "write"; },
     w => { w.jobs.mirror.permissions["id-token"] = "write"; },
@@ -601,4 +624,24 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     mutate(workflows["ci.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the deploy-production plan and apply jobs")), name);
   }
+});
+
+test("p1 status accepts only trusted protected main and a read-only executor on the preview identity", async () => {
+  for (const mutate of [
+    workflow => { workflow.on.push = {}; },
+    workflow => { workflow.jobs.status.if = "true"; },
+    workflow => { workflow.jobs.status.environment = "production"; },
+    workflow => { workflow.jobs.status.permissions.contents = "write"; },
+    workflow => { workflow.jobs.status.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.sha }}"; },
+    workflow => { workflow.jobs.status.env = {NODE_OPTIONS: "--inspect"}; },
+    workflow => { workflow.jobs.status.steps.at(-1).run += " --verbose"; },
+    workflow => { workflow.jobs.status.steps.push({run: "env"}); },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["deploy-preview.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("Preview status")));
+  }
+  const workflows = await actualWorkflows();
+  workflows["ci.yml"].jobs.ci.environment = {name: "preview"};
+  assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("preview Environment")));
 });

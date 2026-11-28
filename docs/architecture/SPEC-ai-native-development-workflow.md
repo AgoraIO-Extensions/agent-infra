@@ -256,6 +256,12 @@ Harness、kind 和 fixture 用于开发验证。
 
 验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
 Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
+
+维护者可从受保护的 `main` 手动运行 `Preview status` 查询 `p1`。槽位 namespace 不存在时返回
+`empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
+创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
+部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
+OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
 两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
 升级时，保留已签收的版本与回执。
 
@@ -345,6 +351,17 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 正式 `Publish images` 成功后，独立的镜像同步 workflow 把同 attempt 发布回执中的 `linux/amd64`
 子 manifest 复制到部署批准的内部 Registry；也可以手动触发，补同步指定的 digest 集合，例如当前
 生产与保留模板绑定的 digest。
+
+预览槽位从受保护 main 手动运行 `Prepare preview images`。执行器先确认候选提交属于本仓具名分支，
+且包含触发时的 main HEAD。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
+`linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
+已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
+没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
+
+预览运行成功后，镜像同步 workflow 从 GitHub 核对该运行的仓库、工作流、触发方式及受保护 main
+历史中的执行器 SHA。来源回执须匹配该执行器 SHA。十个镜像回执须匹配该来源和各自的成功构建作业。
+部分重跑按各作业实际执行成功的 attempt 取件。对应回执缺失则同步失败。
+预览同步和手动补同步使用独立并发组，正式发布同步保留自己的队列。
 
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。

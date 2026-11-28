@@ -1,0 +1,146 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { previewRun, previewSource } from "./preview-status.ts";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+const workflow = ".github/workflows/deploy-preview.yml";
+type Execute = (tool: string, args: string[]) => string;
+
+function execute(tool: string, args: string[]): string {
+	const result = spawnSync(tool, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 60_000 });
+	if (result.status !== 0) throw new Error("PREVIEW_STATE_UNAVAILABLE");
+	return result.stdout;
+}
+
+function hostedWriter(env: NodeJS.ProcessEnv) {
+	if (env.GITHUB_WORKFLOW_REF !== repository + "/" + workflow + "@refs/heads/main" ||
+		env.GITHUB_REPOSITORY !== repository || env.GITHUB_REF !== "refs/heads/main" ||
+		env.GITHUB_REF_PROTECTED !== "true" || env.GITHUB_EVENT_NAME !== "workflow_dispatch")
+		throw new Error("PREVIEW_WRITER_UNTRUSTED");
+	return previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
+}
+
+function completedAttempt(runId: string, attempt: string, run: Execute): boolean {
+	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
+	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
+		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
+		[workflow, workflow + "@main", workflow + "@refs/heads/main"].includes(current.path) &&
+		current.event === "workflow_dispatch" && current.head_branch === "main";
+}
+
+function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
+	const dir = mkdtempSync(join(tmpdir(), "preview-slot-patch-"));
+	try {
+		const path = join(dir, "object.json");
+		writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+		return use(path);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// Called only by the private p1 deploy entry with the guarded namespace and trusted main checkout.
+export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string) {
+	if (namespace !== "agent-infra-preview-p1" || !/^[a-z0-9][a-z0-9-]*$/u.test(release) || !env.AGENT_INFRA_KUBECONFIG)
+		throw new Error("PREVIEW_TARGET_INVALID");
+	const writer = hostedWriter(env);
+	if (phase === "values") {
+		const { source } = JSON.parse(readFileSync(env.AGENT_INFRA_RELEASE_FILE ?? "", "utf8"));
+		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
+		if (source?.repository !== repository || source.branch !== inputs?.branch || source.sha !== inputs?.source_sha)
+			throw new Error("PREVIEW_SOURCE_INVALID");
+		return { previewSlot: { ...previewSource(source.branch, source.sha), ...writer } };
+	}
+	if (!["changing", "destroying", "helm-start", "reconcile", "destroy-receipt", "record-destroy"].includes(phase)) throw new Error("PREVIEW_PHASE_INVALID");
+	const client = (tool: string, args: string[]) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args]);
+	const target = ["secret", "preview-slot-status", "-n", namespace];
+	const expectedUid = env.AGENT_INFRA_PREVIEW_NAMESPACE_UID;
+	function destroyReceipt(record: boolean): string {
+		const control = "agent-infra-preview-control";
+		const name = "p1-certificate-backup";
+		const annotation = "agent-infra.agora.io/p1-destroy-uid";
+		const read = () => {
+			const object = JSON.parse(client("kubectl", ["get", "secret", name, "-n", control, "-o", "json"]));
+			const meta = object.metadata;
+			if (!expectedUid || object.kind !== "Secret" || object.type !== "Opaque" || meta?.name !== name || meta.namespace !== control ||
+				!meta.uid || !meta.resourceVersion || meta.deletionTimestamp || meta.annotations?.["agent-infra.agora.io/certificate-backup"] !== "p1") throw new Error();
+			return object;
+		};
+		const backup = read();
+		if (backup.metadata.annotations[annotation] === expectedUid) return "yes";
+		if (!record) return "no";
+		backup.metadata.annotations[annotation] = expectedUid;
+		withPrivateJson(backup, path => client("kubectl", ["replace", "-f", path, "-o", "name"]));
+		const saved = read();
+		if (saved.metadata.uid !== backup.metadata.uid || saved.metadata.annotations[annotation] !== expectedUid) throw new Error();
+		return "yes";
+	}
+	try {
+		if (phase === "destroy-receipt") return destroyReceipt(false);
+		const marker = JSON.parse(client("kubectl", ["get", ...target, "-o", "json"]));
+		const version = marker.metadata?.resourceVersion;
+		const uid = marker.metadata?.uid;
+		if (!version || !uid || marker.metadata.name !== "preview-slot-status" || marker.metadata.namespace !== namespace) throw new Error();
+		// Read the namespace after the marker. A later recreation cannot match this marker's UID and resourceVersion.
+		const slot = JSON.parse(client("kubectl", ["get", "namespace", namespace, "-o", "json"])).metadata;
+		if (!slot?.uid || slot.name !== namespace || slot.deletionTimestamp ||
+			slot.uid !== expectedUid || slot.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
+		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
+		const state = field("state");
+		if (expectedVersion !== undefined) {
+			if (!["helm-start", "reconcile", "record-destroy"].includes(phase) || state !== "changing" || version !== expectedVersion ||
+				field("runId") !== writer.runId || field("attempt") !== writer.attempt) throw new Error();
+		} else if (state === "changing") {
+			if (field("intent") === "destroy" && phase !== "destroying") throw new Error();
+			// A crash can leave the marker changing while Helm still reports the previous successful revision.
+			// Only a terminal GitHub attempt establishes that its writer has stopped.
+			const previous = previewRun(field("runId"), field("attempt"));
+			if (!completedAttempt(previous.runId, previous.attempt, run)) throw new Error();
+		} else if (state !== "initializing" && state !== "deployed") {
+			throw new Error();
+		}
+		function patch(stringData: Record<string, string>) {
+			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData },
+				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
+		}
+		if (phase === "record-destroy") {
+			if (!expectedVersion || field("intent") !== "destroy") throw new Error();
+			return destroyReceipt(true);
+		}
+		if (phase === "helm-start") {
+			if (!expectedVersion) throw new Error();
+			return patch({ state: "changing", ...writer, freshDestroy: "false" });
+		}
+		if (phase === "changing" || phase === "destroying")
+			return patch({ state: "changing", ...writer, ...(phase === "destroying" ? { intent: "destroy" } : {}), freshDestroy: String(field("freshDestroy") === "true") });
+
+		const history: {revision: number; status: string}[] = JSON.parse(client("helm", ["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
+		const deployed = history.filter(row => row.status === "deployed");
+		if (deployed.length !== 1) throw new Error();
+		const revision = deployed[0]!.revision;
+		// A timed-out Helm rollback can leave newer workloads behind even when an older revision still says deployed.
+		if (!Number.isSafeInteger(revision) || revision < 1 ||
+			history.some(row => !Number.isSafeInteger(row.revision) || row.revision > revision)) throw new Error();
+		const values = JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(revision), "-o", "json"]));
+		if (values?.bootstrap?.databaseOnly === true) throw new Error();
+		const origin = values.previewSlot;
+		const source = previewSource(origin?.branch, origin?.sourceSha);
+		patch({ state: "deployed", ...source, ...previewRun(origin.runId, origin.attempt), revision: String(revision) });
+	} catch {
+		throw new Error("PREVIEW_STATE_UNAVAILABLE");
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		const [phase = "", namespace = "", release = "", version] = process.argv.slice(2);
+		const result = updateSlot(phase, namespace, release, process.env, execute, version);
+		if (result !== undefined) process.stdout.write(typeof result === "string" ? result : JSON.stringify(result));
+	} catch {
+		console.error("PREVIEW_STATE_UNAVAILABLE");
+		process.exitCode = 1;
+	}
+}
