@@ -165,6 +165,7 @@ export function createConversationDispatchUseCaseV1(
 			| "denied"
 			| "unavailable"
 			| "unknown"
+			| "result_unknown"
 			| "running"
 			| "completed"
 			| "failed"
@@ -1064,18 +1065,21 @@ export function createConversationDispatchUseCaseV1(
 				if (
 					outcome === "unavailable" ||
 					outcome === "unknown" ||
+					outcome === "result_unknown" ||
 					outcome === "running"
 				) {
-					const unknown = outcome === "unknown";
+					const unknown = outcome === "unknown" || outcome === "result_unknown";
 					return retry(
 						dependencies.store,
 						claim,
 						retryDelayMs,
-						unknown
-							? "PERSONAL_RUNTIME_ACCEPTANCE_UNKNOWN"
-							: outcome === "running"
-								? "PERSONAL_RUNTIME_RUNNING"
-								: "PERSONAL_RUNTIME_UNAVAILABLE",
+						outcome === "result_unknown"
+							? "PERSONAL_RUNTIME_RESULT_UNKNOWN"
+							: outcome === "unknown"
+								? "PERSONAL_RUNTIME_ACCEPTANCE_UNKNOWN"
+								: outcome === "running"
+									? "PERSONAL_RUNTIME_RUNNING"
+									: "PERSONAL_RUNTIME_UNAVAILABLE",
 						unknown ? "unknown" : "retry",
 						outcome === "unavailable"
 							? {}

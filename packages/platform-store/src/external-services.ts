@@ -234,6 +234,18 @@ export class ExternalServiceStore {
 		return receipt;
 	}
 
+	// Settlement needs only durable routing and acceptance facts, including after revocation.
+	async personalExecutionReceipt(executionId: string) {
+		const [row] = await this.sql<
+			{ state: "hosted" | "unconfirmed" | "accepted" }[]
+		>`
+			select case when personal_runtime_target is null then 'hosted'
+				when personal_session_ref is null then 'unconfirmed' else 'accepted' end as state
+			from platform.conversation_executions where execution_id=${executionId}`;
+		if (!row) throw new Error("Missing Execution");
+		return row.state;
+	}
+
 	async personalExecutionBinding(executionId: string) {
 		const [row] = await this.sql<
 			{ target: PersonalExecutionTarget | null; allowed: boolean }[]

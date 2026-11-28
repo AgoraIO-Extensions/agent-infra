@@ -72,6 +72,9 @@ function fixture(
 	let workspaceCwd: string | null = null;
 	let reserved = false;
 	const store = {
+		personalExecutionReceipt: vi.fn(async () =>
+			sessionRef ? ("accepted" as const) : ("unconfirmed" as const),
+		),
 		personalExecutionBinding: vi.fn(async () => binding),
 		reservePersonalRuntimeSubmit: vi.fn(async () => {
 			const firstSubmit = !reserved;
@@ -246,7 +249,7 @@ describe("personal Runtime dispatch", () => {
 		expect(await f.run(claim, signal)).toBe("running");
 		expect(
 			await f.run({ ...claim, executionStatus: "processing" }, signal),
-		).toBe("unknown");
+		).toBe("result_unknown");
 		expect(f.store.recordPersonalRuntimeSession).toHaveBeenCalledTimes(1);
 		expect(f.persist.mock.calls.map(([command]) => command.event.type)).toEqual(
 			["execution.detail"],
@@ -294,7 +297,7 @@ describe("personal Runtime dispatch", () => {
 		expect(await f.run(claim, signal)).toBe("running");
 		expect(
 			await f.run({ ...claim, executionStatus: "processing" }, signal),
-		).toBe("unknown");
+		).toBe("result_unknown");
 		expect(
 			f.persist.mock.calls.map(([command]) => command.event.type),
 		).not.toContain("text.delta");
@@ -316,7 +319,7 @@ describe("personal Runtime dispatch", () => {
 			.mockResolvedValueOnce("denied");
 		expect(
 			await beforeRead.run({ ...claim, executionStatus: "processing" }, signal),
-		).toBe("unknown");
+		).toBe("result_unknown");
 		expect(
 			beforeRead.persist.mock.calls.map(([command]) => command.event.type),
 		).not.toContain("text.delta");
@@ -337,7 +340,7 @@ describe("personal Runtime dispatch", () => {
 			if (lost === "401" || lost === "403") options.lookupStatus = Number(lost);
 			expect(
 				await f.run({ ...claim, executionStatus: "processing" }, signal),
-			).toBe("unknown");
+			).toBe("result_unknown");
 			expect(
 				f.get.mock.calls.filter(([path]) => path === "/v1/executions"),
 			).toEqual([]);

@@ -21,6 +21,7 @@ import {
 
 type Store = Pick<
 	ExternalServiceStore,
+	| "personalExecutionReceipt"
 	| "personalExecutionBinding"
 	| "reservePersonalRuntimeSubmit"
 	| "recordPersonalRuntimeSession"
@@ -46,6 +47,7 @@ type Outcome =
 	| "denied"
 	| "unavailable"
 	| "unknown"
+	| "result_unknown"
 	| "running"
 	| "completed"
 	| "failed"
@@ -83,7 +85,7 @@ export function createPersonalRuntimeDispatch(
 	client: Client,
 	events: Persist,
 ) {
-	return async function dispatch(
+	async function deliver(
 		claim: ConversationDispatchClaimV1,
 		signal: AbortSignal,
 	): Promise<Outcome> {
@@ -94,8 +96,6 @@ export function createPersonalRuntimeDispatch(
 		try {
 			const binding = await store.personalExecutionBinding(claim.executionId);
 			if (!binding) return "hosted";
-			if (["completed", "failed", "cancelled"].includes(claim.executionStatus))
-				return "terminal";
 			if (
 				claim.principal?.kind !== "user" ||
 				claim.principal.id !== binding.ownerId ||
@@ -312,6 +312,27 @@ export function createPersonalRuntimeDispatch(
 			)
 				return attempted ? "unknown" : "denied";
 			return attempted ? "unknown" : "unavailable";
+		}
+	}
+
+	return async function dispatch(
+		claim: ConversationDispatchClaimV1,
+		signal: AbortSignal,
+	): Promise<Outcome> {
+		const terminal = ["completed", "failed", "cancelled"].includes(
+			claim.executionStatus,
+		);
+		const outcome = terminal ? "terminal" : await deliver(claim, signal);
+		if (outcome !== "unknown" && outcome !== "terminal") return outcome;
+		try {
+			// A receipt may have committed in this delivery before its response was lost.
+			const receipt = await store.personalExecutionReceipt(claim.executionId);
+			if (receipt === "hosted") return terminal ? "hosted" : "unavailable";
+			if (terminal) return "terminal";
+			return receipt === "accepted" ? "result_unknown" : "unknown";
+		} catch {
+			// Retry classification without changing the Execution when its durable state cannot be read.
+			return "unavailable";
 		}
 	};
 }

@@ -14545,7 +14545,8 @@ it("replays one personal answer in the owner's original Conversation after losin
 		conversationId,
 		executionId: work.executionId,
 	};
-	const answer = '回复😀"\\\n\u0001'.repeat(12_000);
+	const answer = '回复😀"\\\n\u0001'.repeat(100_000);
+	expect(Buffer.byteLength(answer)).toBeGreaterThan(1_048_576);
 	const request = vi.fn(async (path: string, _body?: unknown) => {
 		switch (path) {
 			case "/.well-known/agent-infra-adapter":
@@ -14644,10 +14645,40 @@ it("replays one personal answer in the owner's original Conversation after losin
 			answerObservedAfter,
 		);
 		await waitForAvailableItem(work.itemId);
+		// A committed session receipt survives the acceptance timeout while reading results is forbidden.
+		await client`update platform.conversation_executions set unknown_since=clock_timestamp()-interval '1 day' where execution_id=${work.executionId}`;
+		await client`insert into platform.platform_user_disables (user_id) values (${actor})`;
+		const callsBeforeTimeout = request.mock.calls.length;
+		expect(await dispatch("personal-expired-revoked")).toMatchObject({
+			outcome: "unknown",
+			errorCode: "PERSONAL_RUNTIME_RESULT_UNKNOWN",
+		});
+		expect(request.mock.calls).toHaveLength(callsBeforeTimeout);
+		await client`delete from platform.platform_user_disables where user_id=${actor}`;
+		await waitForAvailableItem(work.itemId);
 		const terminalObservedAfter = Date.now();
+		vi.spyOn(store, "finish").mockResolvedValueOnce(false);
 		expect(await dispatch("personal-after-chunk")).toMatchObject({
+			outcome: "stale",
+		});
+		expect(await dispatchState(work)).toMatchObject({
+			execution_status: "completed",
+			status: "processing",
+		});
+		await client`update platform.outbox_items set lease_expires_at=clock_timestamp()- interval '1 second' where id=${work.itemId}`;
+		await client`insert into platform.platform_user_disables (user_id) values (${actor})`;
+		const bindingReads = vi.spyOn(external, "personalExecutionBinding");
+		const callsBeforeClose = request.mock.calls.length;
+		expect(await dispatch("personal-close-terminal")).toMatchObject({
 			outcome: "accepted",
 		});
+		expect(bindingReads).not.toHaveBeenCalled();
+		expect(request.mock.calls).toHaveLength(callsBeforeClose);
+		expect(await dispatchState(work)).toMatchObject({
+			execution_status: "completed",
+			status: "succeeded",
+		});
+		await client`delete from platform.platform_user_disables where user_id=${actor}`;
 		expect(await dispatch("personal-repeat")).toMatchObject({
 			outcome: "already_completed",
 		});
