@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
@@ -67,7 +68,6 @@ const logNamespace = "agent-infra-deploy-logs";
 const secretName = "production-deployer";
 // Mounted from the kube-root-ca.crt ConfigMap by the runner Pod template.
 const caFile = "/etc/agent-infra/kube-ca/ca.crt";
-const apiServer = "https://kubernetes.default.svc";
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
 
@@ -129,20 +129,7 @@ export function admissionError(input: { command: Command; approved: boolean; pla
 export function kubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath, identity = ""): string {
 	if (identity !== "" && identity !== "service-account")
 		throw new DeployError("DEPLOY_CONFIGURATION_INVALID", "unknown production deploy identity");
-	return JSON.stringify({
-		apiVersion: "v1",
-		kind: "Config",
-		clusters: [{ name: "ack", cluster: { server: apiServer, "certificate-authority": ca } }],
-		users: [{
-			name: "github-actions-oidc",
-			user: {
-				...(identity === "service-account" ? { as: "system:serviceaccount:agent-infra-deployer:production-deployer" } : {}),
-				exec: { apiVersion: "client.authentication.k8s.io/v1", command: node, args: [credentialScript, audience], interactiveMode: "Never" },
-			},
-		}],
-		contexts: [{ name: "ack", context: { cluster: "ack", user: "github-actions-oidc" } }],
-		"current-context": "ack",
-	});
+	return oidcKubeconfig(audience, credentialScript, ca, node, identity === "service-account" ? "system:serviceaccount:agent-infra-deployer:production-deployer" : undefined);
 }
 
 /** Keeps only the gate's counts, object kinds and booleans. */

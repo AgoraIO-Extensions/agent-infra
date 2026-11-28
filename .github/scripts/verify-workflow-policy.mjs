@@ -4,7 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -188,12 +188,26 @@ function validateDeployProduction(errors, workflows) {
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
-      if (onDeployRunner && !deployJob)
-        errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the ${DEPLOY_RUNNER} runner`);
+      const previewJob = name === "deploy-preview.yml" && jobName === "status";
+      if ((job.environment?.name ?? job.environment) === "preview" && !previewJob)
+        errors.push(`${name}/${jobName}: only p1 status may use the preview Environment`);
+      if (onDeployRunner && !deployJob && !previewJob)
+        errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs and p1 status may use the ${DEPLOY_RUNNER} runner`);
       if (job.environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
     }
   }
+  const preview = workflows["deploy-preview.yml"];
+  if (!isDeepStrictEqual(preview, {
+    name: "Preview status", "run-name": "${{ github.event_name }} | deploy-preview | status",
+    on: {workflow_dispatch: null}, permissions: {}, concurrency: {group: "status-preview-p1", "cancel-in-progress": false},
+    jobs: {status: {
+      if: DEPLOY_ADMISSION + " && github.ref_protected", "runs-on": DEPLOY_RUNNER, environment: "preview",
+      "timeout-minutes": 10, permissions: {"id-token": "write"},
+      steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"},
+        {name: "Read p1 status", env: {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE}, run: "exec node deploy/ack/preview-status.ts status"}],
+    }},
+  })) errors.push("Preview status must read only named p1 objects from trusted protected main with preview OIDC");
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};
   const inputs = deploy?.on?.workflow_dispatch?.inputs ?? {};
