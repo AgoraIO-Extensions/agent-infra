@@ -17,6 +17,7 @@ export const piPaseoBrowserOperations = [
 	"observe",
 	"interact",
 	"files",
+	"handoff",
 ] as const;
 export type PiPaseoBrowserOperation = (typeof piPaseoBrowserOperations)[number];
 
@@ -129,7 +130,15 @@ export async function openPiPaseoBrowser(
 	const operations = piPaseoBrowserOperations.filter(
 		(op) =>
 			capability.operations.includes(op) &&
-			(op !== "files" || session.browserFiles !== undefined),
+			(op !== "files" || session.browserFiles !== undefined) &&
+			(op !== "handoff" ||
+				!!(
+					capability.policy.allowUserHandoff &&
+					context.handoff?.runtime &&
+					context.handoff.currentPage &&
+					context.handoff.page &&
+					session.recordBrowserEvent
+				)),
 	);
 	if (!operations.length) throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	const assertCurrent = () => {
@@ -185,10 +194,13 @@ export async function openPiPaseoBrowser(
 				signal.throwIfAborted();
 				assertCurrent();
 				revalidateGrant();
+				if (fact.toolId !== "browser:browser_handoff")
+					context.handoff?.controller.assertAgentAccess();
 			});
 			signal.throwIfAborted();
 			revalidateGrant();
 			assertCurrent();
+			context.handoff?.controller.assertAgentAccess();
 			await record({
 				...base,
 				phase: result.phase,
@@ -277,6 +289,70 @@ export async function openPiPaseoBrowser(
 					},
 					signal,
 					async (revalidate) => {
+						if (request.tool === "browser_handoff") {
+							const handoff = context.handoff;
+							const runtime = handoff?.runtime?.();
+							const reason = request.arguments.reason;
+							if (
+								!handoff ||
+								!runtime ||
+								!session.recordBrowserEvent ||
+								(reason !== "login" &&
+									reason !== "mfa" &&
+									reason !== "captcha" &&
+									reason !== "human_judgment") ||
+								runtime.pageRevision !== binding.pageRevision
+							)
+								throw new Error("BROWSER_HANDOFF_UNAVAILABLE");
+							const record = handoff.controller.request(reason, runtime);
+							try {
+								await session.recordBrowserEvent({
+									type: "browser.handoff",
+									payload: {
+										handoffId: record.handoffId,
+										status: "requested",
+										reason,
+										requestedAt: record.requestedAt,
+										expiresAt: record.expiresAt,
+										binding: {
+											...binding,
+											subjectId: runtime.subjectId,
+											capabilityRevision: runtime.capabilityVersion,
+										},
+									},
+								});
+								await handoff.controller.waitForReturn(
+									record.handoffId,
+									signal,
+								);
+								revalidate();
+								const page = handoff.currentPage?.();
+								if (!page)
+									throw new Error("BROWSER_HANDOFF_PAGE_REVISION_STALE");
+								return {
+									value: {
+										actionId,
+										operationRef,
+										attemptRef,
+										binding,
+										phase: "completed" as const,
+										success: true,
+										contentItems: [
+											{
+												type: "inputText" as const,
+												text: JSON.stringify({ status: "completed", page }),
+											},
+										],
+									},
+									phase: "completed",
+								};
+							} catch (error) {
+								handoff.controller.revoke();
+								throw error;
+							} finally {
+								handoff.clearFrame?.();
+							}
+						}
 						if (
 							browser.sideEffect &&
 							(request.tool !== "browser_files" ||

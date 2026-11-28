@@ -211,6 +211,17 @@ export interface RuntimeBrowserSideEffectConfirmationResultV1 {
 
 export interface RuntimeBrowserHandoffContextV1 {
 	readonly controller: BrowserHandoffControllerV1;
+	readonly currentPage?: () =>
+		| import("./browser-observe.js").BrowserPageReferenceV1
+		| undefined;
+	readonly runtime?: () => BrowserHandoffRuntimeSnapshotV1;
+	readonly page?: (
+		command: import("@agent-infra/contracts/runtime").BrowserHandoffPageInputV1,
+		revalidate: () => void,
+	) => Promise<
+		import("@agent-infra/contracts/runtime").BrowserHandoffPageViewV1
+	>;
+	readonly clearFrame?: () => void;
 }
 
 export type RuntimeBrowserHandoffRequestV1 =

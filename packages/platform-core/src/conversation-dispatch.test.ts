@@ -2548,6 +2548,73 @@ describe("Conversation Worker dispatch", () => {
 			expect(acknowledged).toEqual(["cursor-10"]);
 		});
 
+		it("persists only a browser request for the original actor and Session", async () => {
+			const binding = {
+				subjectId: "actor-1",
+				agentId: "agent-1",
+				conversationId: "conversation-1",
+				executionId: "execution-1",
+				sessionGeneration: 1,
+				resourceFence: 2,
+				workloadRevision: 1,
+				imageDigest: "sha256:" + "a".repeat(64),
+				capabilityVersion: 1,
+				capabilityRevision: 1,
+				pageRevision: 2,
+			};
+			const base = {
+				requestedAt: "2026-09-06T00:00:01.000Z",
+				expiresAt: "2026-09-06T00:05:01.000Z",
+			};
+			const handoff = {
+				type: "browser.handoff",
+				payload: {
+					...base,
+					status: "requested",
+					reason: "login",
+					handoffId: "handoff-1",
+					binding,
+				},
+			};
+			const confirmation = {
+				type: "browser.side_effect",
+				payload: {
+					...base,
+					status: "pending",
+					operation: "click",
+					confirmationId: "confirmation-1",
+					targetOrigin: "https://example.test",
+					redactedTargetSummary: "提交表单",
+					binding: {
+						...binding,
+						actionId: "action-1",
+						confirmationId: "confirmation-1",
+						operationRef: "operation-1",
+						attemptRef: "attempt-1",
+					},
+				},
+			};
+			const { runtimeHost } = host(async function* () {
+				yield { ...runtimeEvent(1), schemaVersion: 2, ...handoff };
+				yield { ...runtimeEvent(2), schemaVersion: 2, ...confirmation };
+				yield {
+					...runtimeEvent(3),
+					schemaVersion: 2,
+					...confirmation,
+					payload: {
+						...confirmation.payload,
+						binding: { ...confirmation.payload.binding, subjectId: "other" },
+					},
+				};
+			});
+			const h = setup({ runtimeHost });
+			await dispatch(h.useCase);
+			expect(h.events.persisted.map((c) => c.event)).toEqual([
+				{ type: handoff.type, ...handoff.payload },
+				{ type: confirmation.type, ...confirmation.payload },
+			]);
+		});
+
 		const reasoning = (
 			sequence: number,
 			kind: "raw" | "summary",

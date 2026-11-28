@@ -88,6 +88,50 @@ describe("Browser handoff controller", () => {
 		expect(controller.agentObservation()).toEqual({ status: "available" });
 	});
 
+	it("keeps the original live page through manual navigation and wakes the waiting tool", async () => {
+		let page = { pageId: "original", pageRevision: 8 };
+		const controller = createBrowserHandoffControllerV1({
+			binding,
+			capability,
+			currentPage: () => page,
+		});
+		const grant = { ...runtime, pageRevision: 8 };
+		const requested = controller.request("human_judgment", grant);
+		const done = controller.waitForReturn(
+			requested.handoffId,
+			new AbortController().signal,
+		);
+		const owner = {
+			handoffId: requested.handoffId,
+			operatorId: binding.subjectId,
+			runtime: grant,
+		};
+		expect(() => controller.assertOperator(owner)).toThrow(
+			"BROWSER_HANDOFF_NOT_ACTIVE",
+		);
+		controller.takeOver({ ...owner, subjectId: binding.subjectId });
+		expect(() =>
+			controller.assertOperator({ ...owner, operatorId: "someone-else" }),
+		).toThrow("BROWSER_HANDOFF_OPERATOR_DENIED");
+		page = { pageId: "other", pageRevision: 8 };
+		expect(() => controller.assertOperator(owner)).toThrow(
+			"BROWSER_HANDOFF_PAGE_REVISION_STALE",
+		);
+		page = { pageId: "original", pageRevision: 9 };
+		controller.assertOperator({
+			...owner,
+			runtime: { ...grant, pageRevision: 9 },
+		});
+		controller.returnToAgent({
+			...owner,
+			runtime: { ...grant, pageRevision: 9 },
+		});
+		await expect(done).resolves.toMatchObject({
+			handoffId: requested.handoffId,
+			status: "completed",
+		});
+	});
+
 	it("turns stale return, expiry, and browser crash into non-runnable terminal states", () => {
 		let now = 1_700_000_000_000;
 		const controller = createBrowserHandoffControllerV1({

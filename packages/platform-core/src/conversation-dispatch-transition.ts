@@ -20,6 +20,10 @@ import { parseConversationOperationFactV2 } from "./conversation-operation-facts
 export function normalizedEvent(
 	event: ConversationRuntimeEvent,
 ): ConversationNormalizedEventV1 {
+	if (event.type === "browser.handoff")
+		return { type: event.type, ...event.payload };
+	if (event.type === "browser.side_effect")
+		return { type: event.type, ...event.payload };
 	if (event.type === "operation")
 		return {
 			schemaVersion: 2,

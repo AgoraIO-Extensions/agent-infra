@@ -7,6 +7,8 @@ import {
 	type NativeMetadataCommandsProjectionV2,
 	type NativeMetadataProjectionV1,
 	type NativeMetadataSelectorV1,
+	RuntimeBrowserRequestEventV2Schema,
+	type RuntimeBrowserRequestV2,
 	RuntimeCapabilitiesV1Schema,
 	RuntimeDriverCommandV1Schema,
 	RuntimeDriverCommandV2Schema,
@@ -238,6 +240,9 @@ export interface NativeSessionOptions {
 	readonly browser?: import("./driver.js").RuntimeBrowserExecutionContextV1;
 	readonly browserFiles?: BrowserSessionFilesV1;
 	/** Request-local producer seam for adapter-owned model/tool operation facts. */
+	readonly recordBrowserEvent?: (
+		event: RuntimeBrowserRequestV2,
+	) => Promise<void>;
 	readonly recordOperationFact?: (
 		fact: RuntimeOperationFactV2,
 	) => Promise<void>;
@@ -2139,6 +2144,51 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							),
 						}
 					: {}),
+				recordBrowserEvent: async (event) => {
+					if (
+						this.closed ||
+						!dispatched ||
+						unknownHold ||
+						unknownMarking ||
+						!browser ||
+						browser.isCurrent?.() === false
+					)
+						unavailable();
+					await file.update((state) => {
+						const turn = state.turns.find(
+							(entry) => entry.executionId === command.executionId,
+						);
+						if (!turn || terminal(turn.status) || turn.unknownHold)
+							unavailable();
+						const binding = event.payload.binding;
+						if (
+							!browser.principal ||
+							binding.subjectId !== browser.principal.id ||
+							binding.agentId !== browser.binding.agentId ||
+							binding.conversationId !== browser.binding.conversationId ||
+							binding.executionId !== command.executionId ||
+							binding.capabilityVersion !== browser.capabilityVersion ||
+							binding.capabilityRevision !== browser.capabilityVersion ||
+							binding.sessionGeneration !== browser.binding.sessionGeneration ||
+							binding.resourceFence !== browser.binding.resourceFence ||
+							binding.workloadRevision !== browser.binding.workloadRevision ||
+							binding.imageDigest !== browser.binding.imageDigest
+						)
+							unavailable();
+						const next = RuntimeBrowserRequestEventV2Schema.parse({
+							...event,
+							schemaVersion: 2,
+							adapterEventKey: randomUUID(),
+							executionId: command.executionId,
+							cursor: this.options.cursorPrefix + "-" + (state.sequence + 1),
+							occurredAt: new Date().toISOString(),
+						});
+						state.sequence++;
+						turn.events.push(next);
+					});
+					for (const wake of this.waiters.get(file.read().binding.ref) ?? [])
+						wake();
+				},
 				recordOperationFact: async (fact) => {
 					await this.recordFact(file, command.executionId, fact);
 					if (
