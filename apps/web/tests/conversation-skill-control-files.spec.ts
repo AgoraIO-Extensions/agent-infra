@@ -38,8 +38,14 @@ async function skillControlFileFixture(
 	{
 		attachments,
 		limits,
+		maxBytes = controlledFileLimits().maxBytes,
 		rejectedRuntime = false,
-	}: { attachments: boolean; limits: LimitsMode; rejectedRuntime?: boolean },
+	}: {
+		attachments: boolean;
+		limits: LimitsMode;
+		maxBytes?: number;
+		rejectedRuntime?: boolean;
+	},
 ) {
 	const requests: string[] = [];
 	const unexpected: string[] = [];
@@ -122,7 +128,7 @@ async function skillControlFileFixture(
 				});
 			}
 			return limits === "ready"
-				? route.fulfill({ json: controlledFileLimits() })
+				? route.fulfill({ json: { ...controlledFileLimits(), maxBytes } })
 				: route.fulfill({
 						status: 503,
 						json: { message: "controlled limits failure" },
@@ -274,6 +280,83 @@ async function skillControlFileFixture(
 		releaseUpload: () => releaseUpload(),
 	};
 }
+
+test("applies a smaller conversation byte limit to the entire Skill control file selection", async ({
+	page,
+}) => {
+	const { picker, requests } = await skillControlFileFixture(page, {
+		attachments: true,
+		limits: "ready",
+		maxBytes: 900,
+	});
+	const input = picker.getByLabel("添加 Skill 控制文件");
+	const textFile = (size: number) => ({
+		name: `control-${size}.txt`,
+		mimeType: "text/plain",
+		buffer: Buffer.alloc(size, "x"),
+	});
+	await expect(picker.locator("small")).toContainText(
+		"单个文件不超过 900 字节",
+	);
+	await input.setInputFiles([textFile(5), textFile(901)]);
+	await expect(picker.getByRole("alert")).toHaveText(
+		"单个控制文件不能超过 900 字节。",
+	);
+	await expect(picker.getByRole("listitem")).toHaveCount(0);
+	const creates = () =>
+		requests.filter(
+			(request) =>
+				request === `POST /api/v1/conversations/${conversationId}/files`,
+		);
+	expect(creates()).toHaveLength(0);
+	await input.setInputFiles(textFile(900));
+	await expect(picker.getByRole("listitem")).toHaveAttribute(
+		"data-file-status",
+		"available",
+	);
+	expect(creates()).toHaveLength(1);
+});
+
+test("rechecks an existing failed Skill file when the conversation limit changes", async ({
+	page,
+}) => {
+	await page.clock.install({ time: new Date("2098-12-31T23:59:00Z") });
+	const { picker, requests } = await skillControlFileFixture(page, {
+		attachments: true,
+		limits: "ready",
+	});
+	await picker.getByLabel("添加 Skill 控制文件").setInputFiles({
+		name: "fail-retry.txt",
+		mimeType: "text/plain",
+		buffer: Buffer.alloc(901, "x"),
+	});
+	const row = picker.getByRole("listitem");
+	const retry = row.getByRole("button", { name: /^重试/ });
+	await expect(retry).toBeVisible();
+	let maxBytes = 900;
+	await page.route("**/files/limits", (route) =>
+		route.fulfill({
+			json: {
+				...controlledFileLimits(),
+				maxBytes,
+				expiresAt:
+					maxBytes === 900 ? "2099-01-01T00:01:00Z" : "2100-01-01T00:00:00Z",
+			},
+		}),
+	);
+	await page.clock.fastForward(60_000);
+	await expect(row.getByRole("alert")).toHaveText(
+		"单个控制文件不能超过 900 字节。",
+	);
+	await expect(retry).toHaveCount(0);
+	expect(
+		requests.filter((r) => r.endsWith("/files") && r.startsWith("POST")),
+	).toHaveLength(1);
+	maxBytes = 1024;
+	await page.clock.fastForward(60_000);
+	await retry.click();
+	await expect(row).toHaveAttribute("data-file-status", "available");
+});
 
 /** 区块、已选 Skill 卡与错误行相对输入框内缘的左右内缩（AC-1）。 */
 async function insets(locator: Locator) {

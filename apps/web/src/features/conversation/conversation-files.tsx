@@ -218,18 +218,32 @@ export function useConversationFiles({
 	);
 
 	const transfer = useCallback(
-		async (item: ConversationUpload, fileLimits: FileLimitsV1) => {
+		async (item: ConversationUpload, currentLimits?: FileLimitsV1) => {
+			if (controllers.current.has(item.localId)) return;
 			const controller = new AbortController();
 			controllers.current.set(item.localId, controller);
-			updateUpload(item.localId, {
-				status: "uploading",
-				error: undefined,
-				retryable: undefined,
-			});
 			try {
+				const fileLimits = currentLimits ?? (await refreshLimits.current?.());
+				if (controller.signal.aborted || !hasCurrentFileLimits(fileLimits))
+					return;
+				const rejection = preflightRejection(item.file, fileLimits);
+				if (rejection) {
+					updateUpload(item.localId, {
+						status: "failed",
+						error: rejection,
+						retryable: false,
+					});
+					return;
+				}
+				updateUpload(item.localId, {
+					status: "uploading",
+					error: undefined,
+					retryable: undefined,
+				});
 				const descriptor =
 					item.descriptor ??
 					(await describeConversationFile(item.file, fileLimits));
+				if (controller.signal.aborted) return;
 				updateUpload(item.localId, { descriptor });
 				const projection = await uploadConversationFile({
 					client,
@@ -279,20 +293,10 @@ export function useConversationFiles({
 					previewUrl,
 				};
 				setUploads((current) => [...current, item]);
-				const rejection = preflightRejection(file, limits);
-				if (rejection) {
-					// 上传前按会话限制拒绝（PRD §12.1）：确定性失败，保留原因，不提供「重试」。
-					updateUpload(localId, {
-						status: "failed",
-						error: rejection,
-						retryable: false,
-					});
-					continue;
-				}
 				void transfer(item, limits);
 			}
 		},
-		[attachmentsEnabled, conversationId, limits, transfer, updateUpload],
+		[attachmentsEnabled, conversationId, limits, transfer],
 	);
 
 	const remove = useCallback((localId: string) => {
@@ -308,26 +312,14 @@ export function useConversationFiles({
 		(localId: string) => {
 			const item = uploads.find((entry) => entry.localId === localId);
 			if (!item || !uploadRowRetryable(item)) return;
-			void (async () => {
-				const fileLimits =
-					item.status === "expired" || !hasCurrentFileLimits(limits)
-						? await refreshLimits.current?.()
-						: limits;
-				if (!fileLimits) return;
-				// 授权过期后重读的限制可能已经不接受这个文件：按预检原因停下，不再重试。
-				const rejection = preflightRejection(item.file, fileLimits);
-				if (rejection) {
-					updateUpload(localId, {
-						status: "failed",
-						error: rejection,
-						retryable: false,
-					});
-					return;
-				}
-				await transfer(item, fileLimits);
-			})();
+			void transfer(
+				item,
+				item.status !== "expired" && hasCurrentFileLimits(limits)
+					? limits
+					: undefined,
+			);
 		},
-		[limits, transfer, updateUpload, uploads],
+		[limits, transfer, uploads],
 	);
 
 	const readResultFile = useCallback(

@@ -368,6 +368,56 @@ async function attachmentRowsFixture(
 	};
 }
 
+test("removing an attachment while its retry awaits renewal cancels only that upload", async ({
+	page,
+}) => {
+	const { picker, requests } = await attachmentRowsFixture(page);
+	const names = ["expired-drop.txt", "expired-keep.txt"];
+	await page.getByLabel("选择附件文件").setInputFiles(
+		names.map((name) => ({
+			name,
+			mimeType: "text/plain",
+			buffer: Buffer.from("text"),
+		})),
+	);
+	for (const name of names)
+		await expect(
+			picker.getByRole("listitem").filter({ hasText: name }),
+		).toHaveAttribute("data-file-status", "expired");
+	const renewal = Promise.withResolvers<void>();
+	const started = page.waitForRequest(
+		(request) => new URL(request.url()).pathname === limitsPath,
+	);
+	await page.route(`**${limitsPath}`, async (route) => {
+		await renewal.promise;
+		await route.fulfill({ json: controlledFileLimits() });
+	});
+	await page.getByRole("button", { name: "重试：expired-drop.txt" }).click();
+	await started;
+	await page.getByRole("button", { name: "重试：expired-keep.txt" }).click();
+	await page.getByRole("button", { name: "移除附件 expired-drop.txt" }).click();
+	await expect(
+		picker.getByRole("listitem").filter({ hasText: names[0] }),
+	).toHaveCount(0);
+	const afterRemoval = requests.length;
+	renewal.resolve();
+	await expect(
+		picker.getByRole("listitem").filter({ hasText: names[1] }),
+	).toHaveAttribute("data-file-status", "available");
+	const filePath = `/api/v1/conversations/${conversationId}/files`;
+	const retained = `${filePath}/file-expired-keep.txt`;
+	expect(
+		requests
+			.slice(afterRemoval)
+			.filter((request) => request.includes(filePath)),
+	).toEqual([
+		`POST ${filePath}`,
+		`POST ${retained}/access`,
+		`PUT ${retained}/content`,
+		`POST ${retained}/complete`,
+	]);
+});
+
 /** 文字的计算字号、字重，以及颜色是否等于同页某个变量。 */
 async function textStyle(
 	locator: import("@playwright/test").Locator,
