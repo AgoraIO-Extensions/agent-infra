@@ -42,10 +42,31 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 
 ## 读取结果
 
-Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 只含提交、revision、计数和结论。
+Summary 和 Artifact `deploy-plan-receipt-*`、`deploy-apply-receipt-*` 记录发布 tag、提交、revision、计数和结论。
 `diff` 与 `deploy` 还记录部署入口在比较或写入前的内部 Registry 核对：每个渲染 digest 的镜像名（不含
 Registry 主机）、digest 与状态；任一 digest 缺失时该步骤失败，不写集群。`deploy` 与 `status` 记录本 lane
 ImageCache 按状态的计数；部署不等待缓存 Ready。
+Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/prod/` 的路径和 SHA-256。
+首次同步记录所有基准文件，后续仅列变化。写入响应丢失时，执行器一次读回核对本次更新。
+回读确认后保留变化摘要。若仍无法确认，回执标记 `writeOutcome: unknown`，路径与摘要表示尝试写入的变更。
+采用基准的 Helm revision 记录整套文件的 SHA-256。单独运行 `verify` 时，执行器从专用 Secret
+还原该 revision 的基准及模板目录布局，并从该 revision 记录的私有仓库提交恢复环境配置。专用 Secret 在更新前，按摘要保留最近十个 revision 中仍可回滚的
+基准。新基准和所需压缩历史合计超过 Secret 容量时，该次同步失败，原有副本仍可读取。
+集群副本缺失或摘要不符时验证停止。接入基准前的 revision 沿用原有的实装容量核对。
+`readbackVerified` 表示已成功读回并核对全部基准字节。运维机可在对应部署仓库提交上，用运维 kubeconfig
+把集群副本与本地文件逐字节核对。下面的命令在内容一致时返回 0。
+
+```bash
+set +x
+set -o pipefail
+file=material/installation.json
+kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
+  jq -er --arg file "$file" '
+    try (.data["files.json"] | @base64d | fromjson | .[$file] | select(type == "string"))
+    catch error("Invalid secret baseline")
+  ' | base64 -d | cmp -s - "agent-infra/.secrets/prod/$file"
+```
+
 部署入口的原始输出保存在集群内，用运维 kubeconfig 读取：
 
 ```bash
@@ -67,6 +88,8 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
   计划绑定本次身份。应用阶段发现变量已改变时，须重新运行计划。
   用具名 release 验证部署、回滚权限及拒绝回执，并撤销旧绑定后才完成收窄。
 - GitHub Environment `production-approval`：部署分支只允许 `main`，审批人为部署负责人。
+- 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
+  `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
   RBAC 与部署 Secret 由 Helm 部署仓库的 `agent-infra-runners/` 安装，说明见该目录的 README。
 

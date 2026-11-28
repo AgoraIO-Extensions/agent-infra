@@ -195,6 +195,23 @@ function mediaRejection(row: Row): WecomMediaRejectionV1 {
 		? value
 		: { reason: "failed", maxBytes: null };
 }
+/** 合并后的最后一条普通消息承担进度，补充指令复用该消息的回复路由。 */
+function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
+	return sql`r.delivery_status='pending' and r.acceptance_status='accepted'
+      and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
+      and e.status in ('submitted','processing','unknown')
+      and not exists (
+        select 1 from platform.wecom_receipts later
+        where later.execution_id=r.execution_id and later.acceptance_status='accepted'
+          and (later.created_at,later.id)>(r.created_at,r.id)
+          and not exists (select 1 from platform.outbox_items s where s.request_id=later.id
+            and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=later.execution_id))
+      and not exists (select 1 from platform.outbox_items s where s.request_id=r.id
+        and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id)
+      and w.fence=r.connection_fence
+      and w.holder_id=${holderId} and w.lease_until>clock_timestamp()`;
+}
+
 /**
  * #3377：按顺序只读到累计约 20480 字节（最多 10000 条）的回答正文前缀；`complete` 表示读完了全部
  * 正文。尚未就绪的回复与进度帧只展示前缀，读取量有界。
@@ -1393,14 +1410,8 @@ export class PostgresWecomChannelV1
 			}[]
 		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.created_at,e.status as execution_status,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id)::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
-    where r.delivery_status='pending' and r.acceptance_status='accepted' and r.connection_bot_id is not null
-      and r.expires_at>now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
-      and e.status in ('submitted','processing','unknown')
-      -- #3376：排队中的回执由排队提示更新；#3374：已并入后续消息的回执只发合并说明。
-      and not exists (select 1 from platform.wecom_receipts later where later.execution_id=r.execution_id and later.acceptance_status='accepted' and (later.created_at,later.id)>(r.created_at,r.id) and not exists (select 1 from platform.outbox_items s where s.request_id=later.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=later.execution_id))
-      -- #3437：绑定原 Execution 的补充指令不显示原回复的进度，原消息的 stream 承担进度与回答。
-      and not exists (select 1 from platform.outbox_items s where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id)
-      and exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())
+    join platform.wecom_connections w on w.bot_id=r.connection_bot_id
+    where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
     order by r.created_at limit 64`;
 		return rows.map((row) => ({
 			receiptId: row.id,
@@ -1467,18 +1478,30 @@ export class PostgresWecomChannelV1
 			...thinkingClaim(thinking),
 		};
 	}
-	/**
-	 * #3377：发送一帧之前持久化下一个帧序号（工程 Spec §14.2.4）。回执仍未进入终态回复、未过期、
-	 * 回复路由未被重投改绑，且长连接持有者租约与隔离令牌仍属于当前 Worker 时才递增；否则返回 null。
-	 */
+	/** 预留进度帧时复核原执行仍在处理、终态回复窗口尚未开始，以及回执路由和连接租约仍有效。 */
 	async reserveStreamFrame(
 		candidate: WecomProgressCandidateV1,
 	): Promise<number | null> {
-		if (!this.#connectionHolderId) return null;
-		const [row] = await this.#sql<
-			{ stream_frame_seq: number }[]
-		>`update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1 where r.id=${candidate.receiptId} and r.delivery_status='pending' and r.reply_handle=${candidate.replyHandle} and r.expires_at>now() and r.connection_bot_id is not null and exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp()) returning r.stream_frame_seq`;
-		return row ? row.stream_frame_seq : null;
+		const holderId = this.#connectionHolderId;
+		if (!holderId) return null;
+		return this.#sql.begin("isolation level read committed", async (sql) => {
+			// 合并与终态写入都会锁住原执行。任一行忙时跳过进度帧，下一条语句以新快照复核资格。
+			const [locked] =
+				await sql`select r.id from platform.conversation_executions e
+				join platform.wecom_receipts r on r.execution_id=e.execution_id
+				join platform.wecom_connections w on w.bot_id=r.connection_bot_id
+				where e.execution_id=${candidate.executionId} and r.id=${candidate.receiptId}
+				for share of e,w skip locked for update of r skip locked`;
+			if (!locked) return null;
+			const [row] = await sql<{ stream_frame_seq: number }[]>`
+				update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1
+				from platform.conversation_executions e, platform.wecom_connections w
+				where r.id=${candidate.receiptId} and r.reply_handle=${candidate.replyHandle}
+					and e.execution_id=r.execution_id and w.bot_id=r.connection_bot_id
+					and ${progressReceiptEligible(sql, holderId)}
+				returning r.stream_frame_seq`;
+			return row ? row.stream_frame_seq : null;
+		});
 	}
 	async prepare(
 		claim: WecomDeliveryClaimV1,

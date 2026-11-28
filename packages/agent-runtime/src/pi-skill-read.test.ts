@@ -1,8 +1,57 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import piSkillRead from "./pi-skill-read.js";
 import { piPublishedSkillsPrefix } from "./pi-tools.js";
+
+it.each([false, true])(
+	"reads a workspace image natively through the SDK extension (published Skill: %s)",
+	async (published) => {
+		const workspace = await realpath(
+			await mkdtemp(join(tmpdir(), "pi-sdk-image-")),
+		);
+		const image =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwa9gBAAJeAW952qnkAAAAAElFTkSuQmCC";
+		const fetcher = vi.fn<typeof fetch>();
+		try {
+			await writeFile(join(workspace, "chart"), Buffer.from(image, "base64"));
+			vi.stubEnv(
+				"AGENT_INFRA_PI_SKILL_READER",
+				published ? "http://127.0.0.1:31000/pi/skill-read" : undefined,
+			);
+			vi.stubEnv("AGENT_INFRA_PI_MODEL_TOKEN", "fixture-only");
+			vi.stubEnv("AGENT_INFRA_PI_WORKSPACE", workspace);
+			vi.stubEnv("AGENT_INFRA_PI_WORKSPACE_READ", "true");
+			vi.stubGlobal("fetch", fetcher);
+			const registerTool = vi.fn<ExtensionAPI["registerTool"]>();
+			piSkillRead({ registerTool } as unknown as ExtensionAPI);
+			const tool = registerTool.mock.calls[0]?.[0];
+			if (!tool) throw Error("Expected registered native tool");
+			const result = await tool.execute(
+				"workspace-call",
+				{ path: "chart" },
+				undefined,
+				undefined,
+				{ cwd: workspace, model: { input: ["text", "image"] } } as Parameters<
+					typeof tool.execute
+				>[4],
+			);
+			expect(result.content).toContainEqual({
+				type: "image",
+				mimeType: "image/png",
+				data: image,
+			});
+			expect(fetcher).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
+			await rm(workspace, { recursive: true, force: true });
+		}
+	},
+);
 
 it("routes Pi's @ reference to the existing published Skill reader using the normalized path and original call", async () => {
 	const path = `${piPublishedSkillsPrefix}weekly/SKILL.md`;
