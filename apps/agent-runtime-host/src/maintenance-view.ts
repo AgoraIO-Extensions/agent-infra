@@ -308,13 +308,14 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
+	const project = nativeProjects.find(
+		(template) => process.argv[2] === `--${template}-native`,
+	);
+	const [sandboxId = "", digest, option] = process.argv.slice(project ? 3 : 2);
 	const nativeProject =
-		process.argv[2] === "--opencode-paseo"
+		project === "opencode" && option === "--skill-references"
 			? "opencode-paseo"
-			: nativeProjects.find(
-					(template) => process.argv[2] === `--${template}-native`,
-				);
-	const [sandboxId = "", digest] = process.argv.slice(nativeProject ? 3 : 2);
+			: project;
 	await writeFile(
 		"/dev/termination-log",
 		digest

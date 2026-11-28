@@ -276,7 +276,7 @@ it.each([
 	[undefined, undefined],
 	["claude", "--claude-native"],
 	["opencode", "--opencode-native"],
-	["opencode-paseo", "--opencode-paseo"],
+	["opencode-paseo", "--opencode-native"],
 ] as const)(
 	"checks the published view Job and its Pod on recovery (Native project %s)",
 	checkPublishedView,
@@ -342,7 +342,11 @@ async function checkPublishedView(
 					"/app/dist/maintenance-view.mjs",
 					...(projectFlag ? [projectFlag] : []),
 					sandboxId,
-					...(receipt ? [digest] : []),
+					...(nativeProject === "opencode-paseo"
+						? [receipt ? digest : "", "--skill-references"]
+						: receipt
+							? [digest]
+							: []),
 				]);
 				job.status = { conditions: [{ type: "Complete", status: "True" }] };
 				const spec = structuredClone(job.spec?.template.spec);

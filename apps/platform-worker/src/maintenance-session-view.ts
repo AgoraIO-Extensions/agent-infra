@@ -151,17 +151,20 @@ export function createSessionMaintenanceViews(
 					},
 				};
 			}
-			const projectFlag =
-				nativeProject === "opencode-paseo"
-					? "--opencode-paseo"
-					: `--${nativeProject}-native`;
+			const project =
+				nativeProject === "opencode-paseo" ? "opencode" : nativeProject;
 			const command = [
 				"node",
 				"/app/dist/maintenance-view.mjs",
-				...(nativeProject ? [projectFlag] : []),
+				...(project ? [`--${project}-native`] : []),
 				scope.sandboxId,
 				...(receipt ? [receipt.digest] : []),
 			];
+			if (nativeProject === "opencode-paseo") {
+				// Earlier publisher images consume the optional digest and ignore trailing options.
+				if (!receipt) command.push("");
+				command.push("--skill-references");
+			}
 			const job: V1Job = {
 				apiVersion: "batch/v1",
 				kind: "Job",
