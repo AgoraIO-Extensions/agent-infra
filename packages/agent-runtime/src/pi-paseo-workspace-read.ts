@@ -24,8 +24,17 @@ type Observation = {
 
 // The SDK reports the original argument. The Companion strips @, resolves file
 // URLs and routes the published prefix to the Host. Only it knows its home.
-function readSource(filePath: string, cwd: string) {
-	const path = filePath.replace(/^@/, "");
+function readSource(
+	detail: Extract<Tool["detail"], { type: "read" | "unknown" }>,
+	cwd: string,
+) {
+	const input =
+		detail.type === "read" ? { path: detail.filePath } : detail.input;
+	if (!input || typeof input !== "object" || Array.isArray(input)) return;
+	// Pi announces the call before validating its required path.
+	if (!("path" in input)) return "local";
+	if (typeof input.path !== "string") return;
+	const path = input.path.replace(/^@/, "");
 	if (path === "~" || path.startsWith("~/")) return;
 	try {
 		const file = path.startsWith("file://") ? fileURLToPath(path) : path;
@@ -101,10 +110,7 @@ export function piPaseoWorkspaceReadFacts(
 				turnId,
 				callId: piReadCallDigest(item.callId),
 				phase: item.status === "running" ? "started" : item.status,
-				source:
-					skillReads && item.detail.type === "read"
-						? readSource(item.detail.filePath, session.cwd)
-						: undefined,
+				source: skillReads ? readSource(item.detail, session.cwd) : undefined,
 				at,
 			});
 		},

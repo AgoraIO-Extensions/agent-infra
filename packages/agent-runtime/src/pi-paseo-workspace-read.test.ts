@@ -39,6 +39,14 @@ it("journals only the bound native workspace Read and settles a lost result on i
 		detail: { type: "read" as const, filePath },
 	});
 	reads.observe("other", item("other", "running", "notes.txt"));
+	reads.observe("turn", {
+		...item("skill-raw", "running", ""),
+		detail: {
+			type: "unknown",
+			input: { path: `${piPublishedSkillsPrefix}weekly/SKILL.md`, offset: "1" },
+			output: null,
+		},
+	});
 	reads.observe(
 		"turn",
 		item("skill", "running", `@${piPublishedSkillsPrefix}weekly/SKILL.md`),
@@ -59,6 +67,7 @@ it("journals only the bound native workspace Read and settles a lost result on i
 	]);
 	expect(update).toHaveBeenCalledOnce();
 	skillReads.add(createHash("sha256").update("skill").digest("hex"));
+	skillReads.add(createHash("sha256").update("skill-raw").digest("hex"));
 	reads.observe(
 		"turn",
 		item("skill", "completed", `@${piPublishedSkillsPrefix}weekly/SKILL.md`),
@@ -113,24 +122,27 @@ it("journals only the bound native workspace Read and settles a lost result on i
 	expect(facts[0]?.operationRef).not.toBe(facts[2]?.operationRef);
 });
 
-it("recovers a confirmed truncated Read and preserves each native frame time across replay", async () => {
+it("recovers confirmed and interrupted truncated Reads with a published Skill", async () => {
 	const recordOperationFact = vi.fn<
 		(fact: RuntimeOperationFactV2) => Promise<void>
 	>(async () => {});
 	const update = vi.fn(async () => {});
-	const reads = piPaseoWorkspaceReadFacts({
-		runtimeSessionRef: "session",
-		cwd: "/workspace",
-		directory: "/session",
-		selection: {
-			schemaVersion: 1,
-			modelOptionId: "primary",
-			reasoningLevel: "high",
+	const reads = piPaseoWorkspaceReadFacts(
+		{
+			runtimeSessionRef: "session",
+			cwd: "/workspace",
+			directory: "/session",
+			selection: {
+				schemaVersion: 1,
+				modelOptionId: "primary",
+				reasoningLevel: "high",
+			},
+			admit: async () => {},
+			recordOperationFact,
+			update,
 		},
-		admit: async () => {},
-		recordOperationFact,
-		update,
-	});
+		new Set(),
+	);
 	const start = "2026-11-28T13:26:09.800Z";
 	const end = "2026-11-28T13:26:09.824Z";
 	const partial = {
@@ -155,6 +167,21 @@ it("recovers a confirmed truncated Read and preserves each native frame time acr
 	reads.observe("turn", failed, end);
 	reads.observe("turn", { ...failed, callId: "page-only" }, end);
 	await reads.reconcile("turn");
+	const lost = { ...running, callId: "lost" };
+	reads.observe("turn", lost, start);
+	await reads.reconcile("turn");
+	expect(recordOperationFact).toHaveBeenCalledTimes(5);
+	expect(update).toHaveBeenLastCalledWith({
+		type: "tool",
+		payload: {
+			name: "Read",
+			phase: "started",
+			toolCallId: createHash("sha256").update(lost.callId).digest("hex"),
+		},
+	});
+	reads.observe("turn", lost, start);
+	await reads.reconcile("turn");
+	expect(await reads.close()).toBe(true);
 	expect(await reads.close()).toBe(false);
 	const facts = recordOperationFact.mock.calls.map(([fact]) => fact);
 	expect(
@@ -164,6 +191,8 @@ it("recovers a confirmed truncated Read and preserves each native frame time acr
 		["failed", start, end],
 		["started", undefined, undefined],
 		["failed", undefined, end],
+		["started", start, undefined],
+		["unknown", start, undefined],
 	]);
 	expect(facts[1]).toMatchObject({
 		operationRef: facts[0]?.operationRef,
@@ -175,5 +204,10 @@ it("recovers a confirmed truncated Read and preserves each native frame time acr
 		attemptRef: facts[2]?.attemptRef,
 		failureCode: "operation_failed",
 	});
-	expect(update.mock.calls).toHaveLength(4);
+	expect(facts[5]).toEqual({
+		...facts[4],
+		phase: "unknown",
+		failureCode: "recovery_unconfirmed",
+	});
+	expect(update.mock.calls).toHaveLength(5);
 });
