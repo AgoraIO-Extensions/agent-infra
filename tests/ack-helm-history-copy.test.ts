@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import { copyHistory } from "../deploy/ack/copy-helm-history.ts";
+import {
+	planOwnership,
+	setOwnership,
+} from "../deploy/ack/helm-object-ownership.ts";
 
 const target = {
 	release: "fixture",
@@ -310,4 +315,94 @@ test("interrupt before conditional PUT resumes only the same empty reservation",
 	assert.equal(copies.get(first)?.data, undefined);
 	assert.equal(copyHistory(kubectl, target, plan.planSha256).created, 1);
 	assert.deepEqual(writes, [first]);
+});
+
+test("live ownership preserves original owners across interrupted preparation and restore", () => {
+	const f = fixture();
+	f.source.metadata.labels.status = "deployed";
+	f.source.data.release = encode({
+		...release,
+		info: { status: "deployed" },
+		manifest: [documents[0], documents[2]]
+			.map((doc) => JSON.stringify(doc))
+			.join("\n---\n"),
+	});
+	const copy = copyHistory(f.kubectl, target);
+	assert.throws(() => planOwnership(f.kubectl, target), /COPY_HISTORY_FIRST/u);
+	copyHistory(f.kubectl, target, copy.planSha256);
+	const owners = new Map([
+		["namespaces/pool", { uid: "pool-1", rv: 1, owner: "123" }],
+		["secrets/operations-hash", { uid: "secret-1", rv: 2, owner: "true" }],
+	]);
+	let drop = false;
+	const writes: string[] = [];
+	const kubectl = (args: string[], input?: string) => {
+		const resource = args.find((arg) => owners.has(arg));
+		if (!resource) {
+			if (args.includes("--ignore-not-found")) return "";
+			return f.kubectl(args, input);
+		}
+		const obj = owners.get(resource)!;
+		if (args.includes("get"))
+			return [obj.uid, obj.rv, "Helm", "fixture", obj.owner, ""].join("|");
+		assert.ok(args.includes("patch"));
+		const patch = JSON.parse(args[args.indexOf("-p") + 1]!);
+		assert.deepEqual(
+			patch.map((op: { op: string }) => op.op),
+			["test", "test", "test", "replace"],
+		);
+		assert.deepEqual(patch[0], {
+			op: "test",
+			path: "/metadata/uid",
+			value: obj.uid,
+		});
+		assert.deepEqual(patch[1], {
+			op: "test",
+			path: "/metadata/resourceVersion",
+			value: String(obj.rv),
+		});
+		assert.deepEqual(patch[2], {
+			op: "test",
+			path: "/metadata/annotations/meta.helm.sh~1release-namespace",
+			value: obj.owner,
+		});
+		assert.equal(patch[3].path, patch[2].path);
+		obj.owner = patch[3].value;
+		obj.rv++;
+		writes.push(resource);
+		if (drop) {
+			drop = false;
+			throw new Error("lost synthetic reply");
+		}
+		return resource;
+	};
+	const plan = planOwnership(kubectl, target);
+	const digest = createHash("sha256")
+		.update(JSON.stringify(plan))
+		.digest("hex");
+	assert.equal(plan.objects.length, 2);
+	drop = true;
+	assert.throws(
+		() => setOwnership(kubectl, target, plan, digest, false),
+		/lost synthetic reply/u,
+	);
+	assert.equal(setOwnership(kubectl, target, plan, digest, false).changed, 0);
+	const tampered = structuredClone(plan);
+	tampered.objects[0]!.owner = "outside";
+	const bad = createHash("sha256")
+		.update(JSON.stringify(tampered))
+		.digest("hex");
+	assert.throws(
+		() => setOwnership(kubectl, target, tampered, bad, true),
+		/INVALID_ORIGINAL_OWNER/u,
+	);
+	assert.equal(setOwnership(kubectl, target, plan, digest, true).changed, 1);
+	assert.equal(setOwnership(kubectl, target, plan, digest, true).changed, 0);
+	assert.deepEqual(writes, ["namespaces/pool", "namespaces/pool"]);
+	owners.get("namespaces/pool")!.uid = "replacement";
+	assert.throws(
+		() => setOwnership(kubectl, target, plan, digest, false),
+		/OBJECT_CHANGED/u,
+	);
+	assert.equal(writes.length, 2);
 });
