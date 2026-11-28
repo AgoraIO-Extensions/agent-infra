@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ function execute(tool: string, args: string[]): string {
 	return result.stdout;
 }
 
-function hostedWriter(env: NodeJS.ProcessEnv) {
+export function hostedWriter(env: NodeJS.ProcessEnv) {
 	if (env.GITHUB_WORKFLOW_REF !== repository + "/" + workflow + "@refs/heads/main" ||
 		env.GITHUB_REPOSITORY !== repository || env.GITHUB_REF !== "refs/heads/main" ||
 		env.GITHUB_REF_PROTECTED !== "true" || env.GITHUB_EVENT_NAME !== "workflow_dispatch")
@@ -23,7 +24,7 @@ function hostedWriter(env: NodeJS.ProcessEnv) {
 	return previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 }
 
-function completedAttempt(runId: string, attempt: string, run: Execute): boolean {
+export function completedAttempt(runId: string, attempt: string, run: Execute = execute): boolean {
 	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
 	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
 		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
@@ -47,6 +48,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 	if (namespace !== "agent-infra-preview-p1" || !/^[a-z0-9][a-z0-9-]*$/u.test(release) || !env.AGENT_INFRA_KUBECONFIG)
 		throw new Error("PREVIEW_TARGET_INVALID");
 	const writer = hostedWriter(env);
+	if (phase === "bootstrap-owner") return writer.runId + "/" + writer.attempt;
 	if (phase === "values") {
 		const { source } = JSON.parse(readFileSync(env.AGENT_INFRA_RELEASE_FILE ?? "", "utf8"));
 		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
@@ -70,21 +72,27 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			return object;
 		};
 		const backup = read();
-		const archived = backup.data?.["certificate.json"] ? JSON.parse(Buffer.from(backup.data["certificate.json"], "base64").toString("utf8")) : undefined;
 		const stateAnnotation = "agent-infra.agora.io/p1-destroy-certificate";
+		const digestAnnotation = "agent-infra.agora.io/p1-destroy-certificate-sha256";
+		const encoded = backup.data?.["certificate.json"] ?? "";
+		const digest = createHash("sha256").update(encoded).digest("hex");
+		if (!record) return backup.metadata.annotations[annotation] === expectedUid &&
+			backup.metadata.annotations[digestAnnotation] === digest && ["saved", "never-issued"].includes(backup.metadata.annotations[stateAnnotation]) &&
+			Object.keys(backup.data ?? {}).every(key => key === "certificate.json") ? "yes" : "no";
 		if (Object.keys(backup.data ?? {}).some(key => key !== "certificate.json")) throw new Error();
+		const archived = encoded ? JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) : undefined;
 		const bound = (state: string) => state === "saved" ? !!archived && archived.sourceNamespaceUid === expectedUid :
 			state === "never-issued" && (!archived || (typeof archived.sourceNamespaceUid === "string" && archived.sourceNamespaceUid !== expectedUid));
-		if (!record) return backup.metadata.annotations[annotation] === expectedUid && bound(backup.metadata.annotations[stateAnnotation]) ? "yes" : "no";
 		// The certificate executor validated both Secrets under this destroy lock. Reuse only that exact backup version.
 		const evidence = JSON.parse(readFileSync(env.AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT ?? "", "utf8"));
 		if (evidence.sourceNamespaceUid !== expectedUid || evidence.uid !== backup.metadata.uid || evidence.resourceVersion !== backup.metadata.resourceVersion ||
 			!bound(evidence.state) || (evidence.state === "never-issued" && !fresh)) throw new Error();
 		backup.metadata.annotations[stateAnnotation] = evidence.state;
+		backup.metadata.annotations[digestAnnotation] = digest;
 		backup.metadata.annotations[annotation] = expectedUid;
 		withPrivateJson(backup, path => client("kubectl", ["replace", "-f", path, "-o", "name"]));
 		const saved = read();
-		if (saved.metadata.uid !== backup.metadata.uid || saved.metadata.annotations[annotation] !== expectedUid || saved.metadata.annotations[stateAnnotation] !== evidence.state || saved.data?.["certificate.json"] !== backup.data?.["certificate.json"]) throw new Error();
+		if (saved.metadata.uid !== backup.metadata.uid || saved.metadata.annotations[annotation] !== expectedUid || saved.metadata.annotations[stateAnnotation] !== evidence.state || saved.metadata.annotations[digestAnnotation] !== digest || saved.data?.["certificate.json"] !== backup.data?.["certificate.json"]) throw new Error();
 		return "yes";
 	}
 	try {
@@ -120,7 +128,16 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		}
 		if (phase === "record-destroy") {
 			if (!expectedVersion || field("intent") !== "destroy") throw new Error();
-			return destroyReceipt(true, field("freshDestroy") === "true");
+			let unused = field("freshDestroy") === "true";
+			if (!unused && env.AGENT_INFRA_PREVIEW_DATABASE_ONLY === "true") {
+				// An initial database-only revision has no Certificate. Any other Helm history requires a saved certificate.
+				const rows = JSON.parse(client("helm", ["history", release, "-n", namespace, "--max", "2", "-o", "json"]));
+				if (rows.length === 1 && rows[0].revision === 1) {
+					const values = JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", "1", "-o", "json"]));
+					unused = values?.bootstrap?.databaseOnly === true;
+				}
+			}
+			return destroyReceipt(true, unused);
 		}
 		if (phase === "helm-start") {
 			if (!expectedVersion) throw new Error();

@@ -432,8 +432,14 @@ test("the confirmed destroy writer retains certificate data and CAS records only
 
 test("only a ready slot accepts normal writers; accumulated object names survive interrupted and subsequent Helm writes", (t) => {
 	const f = fixture(t, [], {});
-	f.stage = "initializing";
-	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	for (const stage of [undefined, "unknown", "initializing"]) {
+		f.stage = stage;
+		assert.throws(() => f.run("changing"), /PREVIEW_/);
+	}
+	assert.equal(
+		f.actions.some(([, ...args]) => args.includes("--patch-file")),
+		false,
+	);
 	f.stage = "ready";
 	const first = f.run("helm-start", f.run("changing"));
 	assert.equal(f.marker.freshDestroy, "true");
@@ -481,4 +487,43 @@ test("recording requires the verified exact certificate object, archive and UID;
 			assert.equal(f.run("destroy-receipt"), "no");
 		}
 	}
+});
+
+test("a destroyed slot receipt verifies the exact saved archive, and a bad old archive can be replaced while the original slot still exists", (t) => {
+	const f = fixture(t, [], {});
+	const bytes = f.backup.data["certificate.json"];
+	f.backup.data["certificate.json"] =
+		Buffer.from("broken JSON").toString("base64");
+	assert.equal(f.run("destroy-receipt"), "no");
+	f.backup.data["certificate.json"] = bytes;
+	const version = f.run("destroying");
+	assert.equal(f.run("record-destroy", version), "yes");
+	for (const data of [
+		{},
+		{ sourceNamespaceUid: "first-slot", data: {} },
+		{
+			sourceNamespaceUid: "first-slot",
+			annotations: { "cert-manager.io/issuer-name": "changed" },
+		},
+	]) {
+		f.backup.data["certificate.json"] = Buffer.from(
+			JSON.stringify(data),
+		).toString("base64");
+		assert.equal(f.run("destroy-receipt"), "no");
+	}
+	f.backup.data["certificate.json"] = bytes;
+	assert.equal(f.run("destroy-receipt"), "yes");
+});
+test("Git-accepted compound Unicode branch is retained verbatim by the deployment writer", (t) => {
+	const f = fixture(t, [], {});
+	const branch = "feature/👩‍💻";
+	writeFileSync(
+		f.releaseFile,
+		JSON.stringify({ source: { repository, branch, sha: next.sourceSha } }),
+	);
+	writeFileSync(
+		f.eventFile,
+		JSON.stringify({ inputs: { branch, source_sha: next.sourceSha } }),
+	);
+	assert.equal(f.run("values").previewSlot.branch, branch);
 });

@@ -22,7 +22,10 @@ const namespace = {
 		name: ns,
 		uid: "ns-id",
 		creationTimestamp: createdAt,
-		labels: { "agent-infra.agora.io/environment": "p1" },
+		labels: {
+			"agent-infra.agora.io/environment": "p1",
+			"agent-infra.agora.io/preview-status": "ready",
+		},
 	},
 };
 const field = (v) => Buffer.from(v).toString("base64");
@@ -154,22 +157,27 @@ test("missing or pending state and terminating namespaces do not advertise avail
 		{ slot: "p1", state: "terminating" },
 	);
 });
-test("an initializing namespace is incomplete before its reader RoleBinding exists", (t) => {
-	const initializing = {
-		metadata: {
-			...namespace.metadata,
-			labels: {
-				...namespace.metadata.labels,
-				"agent-infra.agora.io/preview-status": "initializing",
+test("only a ready namespace can publish a deployed marker on either read", (t) => {
+	for (const stage of [undefined, "unknown", "initializing"]) {
+		const pending = {
+			metadata: {
+				...namespace.metadata,
+				labels: {
+					...namespace.metadata.labels,
+					"agent-infra.agora.io/preview-status": stage,
+				},
 			},
-		},
-	};
-	const { result, calls } = run(t, {
-		namespace: initializing,
-		secret: "forbidden",
-	});
-	assert.deepEqual(result, { slot: "p1", state: "incomplete" });
-	assert.equal(calls.length, 1);
+		};
+		const first = run(t, { namespace: pending, secret, names });
+		assert.deepEqual(first.result, { slot: "p1", state: "incomplete" });
+		assert.equal(first.calls.length, 1);
+		const last = run(t, { namespace, secret, names, nextNamespace: pending });
+		assert.deepEqual(last.result, { slot: "p1", state: "incomplete" });
+		assert.equal(
+			last.calls.filter((call) => call.includes("/status")).length,
+			5,
+		);
+	}
 });
 test("authorization errors, foreign namespaces, malformed identities and races fail closed without leaking raw stderr", (t) => {
 	for (const state of [
@@ -307,4 +315,18 @@ test("missing or unreadable marker rechecks the named namespace when a destroy r
 			}),
 		/PREVIEW_STATUS_UNAVAILABLE/,
 	);
+});
+
+test("a compound Unicode Git branch can be read from the private slot and identified by its public fingerprint", (t) => {
+	const branch = "feature/👩‍💻";
+	const state = run(t, {
+		namespace,
+		names,
+		secret: { ...secret, data: { ...secret.data, branch: field(branch) } },
+	}).result;
+	assert.equal(
+		state.branchSha256,
+		createHash("sha256").update(branch).digest("hex"),
+	);
+	assert.equal(state.sourceSha, sha);
 });
