@@ -99,7 +99,7 @@ function actionsHistory(root, image, edit, runId = 42) {
 	};
 	const prefix = `repos/${repo}/`;
 	const responses = {
-		[`${prefix}actions/workflows/prepare-preview-images.yml/runs?branch=main&event=workflow_dispatch&status=success&head_sha=${executor}&per_page=100`]:
+		[`${prefix}actions/workflows/prepare-preview-images.yml/runs?branch=main&event=workflow_dispatch&status=completed&head_sha=${executor}&per_page=100`]:
 			[{ workflow_runs: history.run ? [history.run] : [] }],
 		[prefix + "git/ref/heads/main"]: {
 			ref: "refs/heads/main",
@@ -322,6 +322,27 @@ test("a protected run returning its display title as name reuses the digest from
 	);
 });
 
+test("reuses a successful image from a completed matrix with a failed sibling", (t) => {
+	const result = run(t, "failed sibling", {
+		editHistory: (history) => {
+			history.run.conclusion = "failure";
+			history.jobs.push({
+				...history.jobs.at(-1),
+				name: "build (platform-worker)",
+				conclusion: "failure",
+			});
+		},
+	});
+	assert.equal(result.status, 0, result.output);
+	assert.equal(result.receipt.status, "present");
+	assert.equal(result.receipt.digest, publishedDigest);
+	assert(
+		!result.trace.some(
+			(call) => call.tool === "docker" || call.args[0] === "copy",
+		),
+	);
+});
+
 test("an older trusted publication matches after a newer digest differs", (t) => {
 	const result = run(t, "two trusted runs", {
 		editHistory: (h) => {
@@ -447,6 +468,20 @@ for (const [reason, edit, context] of [
 	[
 		"noncanonical workflow",
 		override("run", { path: ".github/workflows/other.yml" }),
+	],
+	[
+		"a failed matrix with a failed source plan",
+		(h) => {
+			h.run.conclusion = "failure";
+			h.jobs[0].conclusion = "failure";
+		},
+	],
+	[
+		"a failed matrix with an unsuccessful image job",
+		(h) => {
+			h.run.conclusion = "failure";
+			h.jobs.at(-1).conclusion = "failure";
+		},
 	],
 	["unfinished workflow", override("run", { status: "in_progress" })],
 	["another dispatch ref", undefined, { GITHUB_REF: "refs/tags/main" }],

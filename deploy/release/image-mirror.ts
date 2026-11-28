@@ -34,9 +34,9 @@ export type MirrorRegistry = {
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 
-function validateSuccessfulRun(run: any, id: string, attempt: string) {
+function validateCompletedRun(run: any, id: string, attempt: string) {
 	assert(/^\d+$/u.test(id) && /^\d+$/u.test(attempt), "MIRROR_RUN_INVALID");
-	assert(String(run.id) === id && String(run.run_attempt) === attempt && run.status === "completed" && run.conclusion === "success", "MIRROR_RUN_NOT_SUCCESSFUL");
+	assert(String(run.id) === id && String(run.run_attempt) === attempt && run.status === "completed", "MIRROR_RUN_NOT_SUCCESSFUL");
 	assert(run.repository?.full_name === repository && run.head_repository?.full_name === repository, "MIRROR_RUN_UNTRUSTED");
 }
 
@@ -50,7 +50,8 @@ function hasWorkflowPath(run: any, workflowPath: string) {
 }
 
 export function validatePublicationRun(run: any, id: string, attempt: string) {
-	validateSuccessfulRun(run, id, attempt);
+	validateCompletedRun(run, id, attempt);
+	assert(run.conclusion === "success", "MIRROR_RUN_NOT_SUCCESSFUL");
 	assert(hasWorkflowPath(run, publicationWorkflow), "MIRROR_RUN_UNTRUSTED");
 	assert((run.event === "workflow_dispatch" && run.head_branch === "main") || (run.event === "push" && versionTag.test(run.head_branch)), "MIRROR_RUN_UNTRUSTED");
 	const parts = run.display_title?.split("|").map((part: string) => part.trim());
@@ -58,12 +59,17 @@ export function validatePublicationRun(run: any, id: string, attempt: string) {
 	return parts[3] as string;
 }
 
-export function validatePreviewRun(run: any, id: string, attempt: string) {
-	validateSuccessfulRun(run, id, attempt);
+export function validateCompletedPreviewRun(run: any, id: string, attempt: string) {
+	validateCompletedRun(run, id, attempt);
 	assert(hasWorkflowPath(run, previewWorkflow) && run.event === "workflow_dispatch" &&
 		run.head_branch === "main" && typeof run.head_sha === "string" && /^[a-f0-9]{40}$/u.test(run.head_sha) && run.display_title === "preview-images | p1",
 		"MIRROR_RUN_UNTRUSTED");
 	return run.head_sha as string;
+}
+
+export function validatePreviewRun(run: any, id: string, attempt: string) {
+	assert(run.conclusion === "success", "MIRROR_RUN_NOT_SUCCESSFUL");
+	return validateCompletedPreviewRun(run, id, attempt);
 }
 
 type GitHubApi = (path: string, paginate?: boolean) => any;

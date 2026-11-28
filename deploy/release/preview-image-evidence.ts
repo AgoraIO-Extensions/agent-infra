@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sha256 } from "./image-manifest.mjs";
-import { assertSourceOnMain, previewAttemptJobs, validatePreviewRun } from "./image-mirror.ts";
+import { assertSourceOnMain, previewAttemptJobs, validateCompletedPreviewRun } from "./image-mirror.ts";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = "prepare-preview-images.yml";
@@ -62,7 +62,7 @@ export function priorPublishedDigest(env: NodeJS.ProcessEnv, work: string, image
 		});
 	const json = (path: string, paginate = false) => JSON.parse(api(path, paginate ? ["--paginate", "--slurp"] : []).toString());
 	try {
-		const pages = json(`actions/workflows/${workflow}/runs?branch=main&event=workflow_dispatch&status=success&head_sha=${mainSha}&per_page=100`, true);
+		const pages = json(`actions/workflows/${workflow}/runs?branch=main&event=workflow_dispatch&status=completed&head_sha=${mainSha}&per_page=100`, true);
 		const runs: Run[] = pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
 		if (!runs.length) return;
 		const ref = json("git/ref/heads/main");
@@ -72,7 +72,7 @@ export function priorPublishedDigest(env: NodeJS.ProcessEnv, work: string, image
 		for (const run of runs) {
 			try {
 				if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt) || String(run.id) === env.GITHUB_RUN_ID ||
-					validatePreviewRun(run, String(run.id), String(run.run_attempt)) !== mainSha) continue;
+					validateCompletedPreviewRun(run, String(run.id), String(run.run_attempt)) !== mainSha) continue;
 				const path = `actions/runs/${run.id}`;
 				const jobs: Job[] = [];
 				for (let attempt = 1; attempt <= run.run_attempt; attempt++) jobs.push(...previewAttemptJobs(run.id, attempt, json));

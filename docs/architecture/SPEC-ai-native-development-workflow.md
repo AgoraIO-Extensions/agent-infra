@@ -343,6 +343,7 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 预览槽位从受保护 main 手动运行 `Prepare preview images`。执行器先确认候选提交属于本仓具名分支，
 且包含触发时的 main HEAD。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
 `linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
+已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
 没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
 
 预览运行成功后，镜像同步 workflow 从 GitHub 核对该运行的仓库、工作流、触发方式及受保护 main
