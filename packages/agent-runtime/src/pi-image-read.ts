@@ -14,6 +14,22 @@ const mime = import(
 	detectSupportedImageMimeType(bytes: Uint8Array): string | null;
 }>;
 
+/** Pi reads the MIME type and contents in separate callbacks. Bind both to
+ * one authorized snapshot for the lifetime of this tool call. */
+export function piWorkspaceImageReadOperations(operations: ReadOperations) {
+	let contents: Promise<Buffer> | undefined;
+	const readFile = (path: string) => (contents ??= operations.readFile(path));
+	return {
+		access: operations.access,
+		readFile,
+		async detectImageMimeType(path: string) {
+			const bytes = await readFile(path);
+			// Match the prefix read by Pi's file detector.
+			return (await mime).detectSupportedImageMimeType(bytes.subarray(0, 4100));
+		},
+	};
+}
+
 export function createPiWorkspaceReadTool(
 	workspace: string,
 	operations: ReadOperations,
@@ -21,23 +37,8 @@ export function createPiWorkspaceReadTool(
 	return {
 		...createReadToolDefinition(workspace),
 		execute(...args) {
-			// Pi requests the MIME type and contents in separate callbacks. Keep
-			// one file snapshot per tool call, including when reads run in parallel.
-			let contents: Promise<Buffer> | undefined;
-			const readFile = (path: string) =>
-				(contents ??= operations.readFile(path));
 			const read = createReadToolDefinition(workspace, {
-				operations: {
-					access: operations.access,
-					readFile,
-					async detectImageMimeType(path) {
-						const bytes = await readFile(path);
-						// Match the prefix read by Pi's file detector.
-						return (await mime).detectSupportedImageMimeType(
-							bytes.subarray(0, 4100),
-						);
-					},
-				},
+				operations: piWorkspaceImageReadOperations(operations),
 			});
 			return read.execute(...args);
 		},
