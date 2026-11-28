@@ -66,7 +66,9 @@ if (cfg.users[0].user.as || !cfg.users[0].user.exec.args[0].endsWith("github-oid
 const req=args.slice(args.indexOf("get")+1).join(" ");
 fs.appendFileSync(process.env.RUNNER_TEMP + "/calls", req + "\\n");
 let data;
-if (req.startsWith("namespace ${ns} ")) data=state.namespace;
+if (req.startsWith("namespace ${ns} ")) {
+  data=state.namespace; if (state.nextNamespace) {state.namespace=state.nextNamespace; delete state.nextNamespace;fs.writeFileSync(file, JSON.stringify(state));}
+}
 else if (req.includes("secret preview-slot-status")) {
   data=state.secret; if (state.nextSecret) {state.secret=state.nextSecret; delete state.nextSecret;fs.writeFileSync(file, JSON.stringify(state));}
 } else if (req.startsWith("--raw /apis/apps/v1/namespaces/${ns}/")) {
@@ -219,4 +221,28 @@ test("the real CLI and Step Summary expose verified source links and a branch fi
 		assert.ok(channel.includes(`/commit/${sha}`));
 	}
 	assert.equal(output.stderr, "");
+});
+
+test("the final read reports a confirmed in-flight transition in the same slot", (t) => {
+	const nextSecret = {
+		...secret,
+		metadata: { ...secret.metadata, resourceVersion: "4" },
+		data: { state: field("changing") },
+	};
+	assert.deepEqual(run(t, { namespace, secret, names, nextSecret }).result, {
+		slot: "p1",
+		state: "incomplete",
+	});
+	const nextNamespace = {
+		metadata: { ...namespace.metadata, deletionTimestamp: createdAt },
+	};
+	assert.deepEqual(run(t, { namespace, secret, names, nextNamespace }).result, {
+		slot: "p1",
+		state: "terminating",
+	});
+	nextNamespace.metadata.uid = "replacement";
+	assert.throws(
+		() => run(t, { namespace, secret, names, nextNamespace }),
+		/PREVIEW_STATUS_UNAVAILABLE/,
+	);
 });

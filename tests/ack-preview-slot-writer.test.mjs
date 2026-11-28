@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+	readFileSync,
+	statSync,
+	existsSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -40,6 +47,7 @@ function fixture(t, history, values) {
 	const actions = [];
 	const env = {
 		AGENT_INFRA_KUBECONFIG: "configured",
+		AGENT_INFRA_PREVIEW_NAMESPACE_UID: "first-slot",
 		AGENT_INFRA_RELEASE_FILE: releaseFile,
 		GITHUB_EVENT_PATH: eventFile,
 		GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -51,6 +59,8 @@ function fixture(t, history, values) {
 		GITHUB_RUN_ATTEMPT: next.attempt,
 	};
 	let version = 11;
+	let namespaceUid = "first-slot";
+	let patchPath;
 	let marker = { state: "initializing" };
 	const priorAttempt = {
 		id: Number(next.runId),
@@ -62,7 +72,7 @@ function fixture(t, history, values) {
 		event: "workflow_dispatch",
 		head_branch: "main",
 	};
-	const execute = (tool, args, input) => {
+	const execute = (tool, args) => {
 		actions.push([tool, ...args]);
 		if (tool === "gh") {
 			assert.deepEqual(args, [
@@ -86,6 +96,7 @@ function fixture(t, history, values) {
 			if (!values[revision]) throw new Error("private raw error or secret");
 			return JSON.stringify(values[revision]);
 		}
+		if (tool === "kubectl" && args.includes("namespace")) return namespaceUid;
 		assert.ok(
 			tool === "kubectl" &&
 				args.includes("preview-slot-status") &&
@@ -95,6 +106,7 @@ function fixture(t, history, values) {
 			return JSON.stringify({
 				metadata: {
 					name: "preview-slot-status",
+					uid: "first-marker",
 					namespace: ns,
 					resourceVersion: String(version),
 				},
@@ -105,12 +117,11 @@ function fixture(t, history, values) {
 					]),
 				),
 			});
-		assert.ok(
-			args.includes("patch") &&
-				args.includes("--patch-file") &&
-				args.includes("/dev/stdin"),
-		);
-		const patch = JSON.parse(input);
+		assert.ok(args.includes("patch") && args.includes("--patch-file"));
+		patchPath = args[args.indexOf("--patch-file") + 1];
+		assert.equal(statSync(patchPath).mode & 0o777, 0o600);
+		const patch = JSON.parse(readFileSync(patchPath, "utf8"));
+		assert.equal(patch.metadata.uid, "first-marker");
 		assert.equal(patch.metadata.resourceVersion, String(version));
 		assert.equal(patch.data, null);
 		marker = patch.stringData;
@@ -124,6 +135,12 @@ function fixture(t, history, values) {
 		env,
 		get marker() {
 			return marker;
+		},
+		set namespaceUid(value) {
+			namespaceUid = value;
+		},
+		get patchPath() {
+			return patchPath;
 		},
 		run: (phase, version) =>
 			updateSlot(phase, ns, "agent-infra", env, execute, version),
@@ -268,4 +285,30 @@ test("wrong namespace, workflow or missing attempt fails before invoking a clien
 	f.env.GITHUB_WORKFLOW_REF = `${repository}/.github/workflows/deploy-production.yml@refs/heads/main`;
 	assert.throws(() => f.run("changing"), /PREVIEW_/);
 	assert.deepEqual(f.actions, []);
+});
+
+test("a replacement slot cannot be marked changing by a writer authorized for its old UID", (t) => {
+	const f = fixture(t, [], {});
+	f.namespaceUid = "replacement";
+	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	assert.ok(!f.actions.some(([, ...args]) => args.includes("patch")));
+	assert.deepEqual(f.marker, { state: "initializing" });
+	f.namespaceUid = "first-slot";
+	f.run("changing");
+	assert.equal(existsSync(f.patchPath), false);
+});
+
+test("only a never-deployed slot permits destroy without retained Helm history", (t) => {
+	const untouched = fixture(t, [], {});
+	untouched.run("destroying");
+	assert.equal(untouched.marker.freshDestroy, "true");
+	untouched.priorAttempt.status = "completed";
+	untouched.run("destroying");
+	assert.equal(untouched.marker.freshDestroy, "true");
+	const deployed = fixture(t, [{ revision: 6, status: "deployed" }], {
+		6: { previewSlot: old },
+	});
+	deployed.run("reconcile", deployed.run("changing"));
+	deployed.run("destroying");
+	assert.equal(deployed.marker.freshDestroy, "false");
 });

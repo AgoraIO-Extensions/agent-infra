@@ -1,14 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { previewRun, previewSource } from "./preview-status.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
-type Execute = (tool: string, args: string[], input?: string) => string;
+type Execute = (tool: string, args: string[]) => string;
 
-function execute(tool: string, args: string[], input?: string): string {
-	const result = spawnSync(tool, args, { input, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 60_000 });
+function execute(tool: string, args: string[]): string {
+	const result = spawnSync(tool, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 60_000 });
 	if (result.status !== 0) throw new Error("PREVIEW_STATE_UNAVAILABLE");
 	return result.stdout;
 }
@@ -41,13 +43,17 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			throw new Error("PREVIEW_SOURCE_INVALID");
 		return { previewSlot: { ...previewSource(source.branch, source.sha), ...writer } };
 	}
-	if (phase !== "changing" && phase !== "reconcile") throw new Error("PREVIEW_PHASE_INVALID");
-	const client = (tool: string, args: string[], input?: string) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args], input);
+	if (!["changing", "destroying", "reconcile"].includes(phase)) throw new Error("PREVIEW_PHASE_INVALID");
+	const client = (tool: string, args: string[]) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args]);
 	const target = ["secret", "preview-slot-status", "-n", namespace];
 	try {
 		const marker = JSON.parse(client("kubectl", ["get", ...target, "-o", "json"]));
 		const version = marker.metadata?.resourceVersion;
-		if (!version || marker.metadata.name !== "preview-slot-status" || marker.metadata.namespace !== namespace) throw new Error();
+		const uid = marker.metadata?.uid;
+		if (!version || !uid || marker.metadata.name !== "preview-slot-status" || marker.metadata.namespace !== namespace) throw new Error();
+		// Read the namespace after the marker. A later recreation cannot match this marker's UID and resourceVersion.
+		const namespaceUid = client("kubectl", ["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]).trim();
+		if (!namespaceUid || namespaceUid !== env.AGENT_INFRA_PREVIEW_NAMESPACE_UID) throw new Error();
 		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
 		const state = field("state");
 		if (expectedVersion !== undefined) {
@@ -61,10 +67,21 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		} else if (state !== "initializing" && state !== "deployed") {
 			throw new Error();
 		}
-		const patch = (stringData: Record<string, string>) => client("kubectl",
-			["patch", ...target, "--type=merge", "--patch-file", "/dev/stdin", "-o", "jsonpath={.metadata.resourceVersion}"],
-			JSON.stringify({ metadata: { resourceVersion: version }, data: null, stringData })).trim();
+		function patch(stringData: Record<string, string>) {
+			const dir = mkdtempSync(join(tmpdir(), "preview-slot-patch-"));
+			try {
+				const path = join(dir, "patch.json");
+				writeFileSync(path, JSON.stringify({ metadata: { uid, resourceVersion: version }, data: null, stringData }), { mode: 0o600 });
+				return client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim();
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
 		if (phase === "changing") return patch({ state: "changing", ...writer });
+		if (phase === "destroying") {
+			const fresh = state === "initializing" || field("freshDestroy") === "true";
+			return patch({ state: "changing", ...writer, freshDestroy: String(fresh) });
+		}
 
 		const history: {revision: number; status: string}[] = JSON.parse(client("helm", ["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
 		const deployed = history.filter(row => row.status === "deployed");

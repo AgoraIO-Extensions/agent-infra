@@ -74,9 +74,18 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			workloads[name] = { ready, desired };
 		}
 		// Reject a sample crossing a deployment, namespace recreation or destroy.
-		const finalMarker = readMarker()?.metadata;
+		const finalMarker = readMarker();
 		const finalNamespace = readNamespace();
-		if (marker.metadata.resourceVersion !== finalMarker?.resourceVersion || current.uid !== finalNamespace?.uid || finalNamespace.deletionTimestamp) throw new Error();
+		if (current.uid !== finalNamespace?.uid || finalNamespace?.name !== namespace ||
+			finalNamespace.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
+		if (finalNamespace.deletionTimestamp) return { slot: "p1", state: "terminating" };
+		if (!finalMarker) return { slot: "p1", state: "incomplete" };
+		if (finalMarker.metadata.name !== secretName || finalMarker.metadata.namespace !== namespace) throw new Error();
+		if (marker.metadata.resourceVersion !== finalMarker.metadata.resourceVersion) {
+			const state = Buffer.from(finalMarker.data?.state ?? "", "base64").toString("utf8");
+			if (["initializing", "changing"].includes(state)) return { slot: "p1", state: "incomplete" };
+			throw new Error();
+		}
 		const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
 		return {
 			slot: "p1", state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
