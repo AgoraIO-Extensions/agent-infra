@@ -38,6 +38,7 @@ import {
 } from "@agent-infra/model-catalog";
 import {
 	decideSessionSandboxDrainObservationV1,
+	openCodeCompanionResourceProfileRefV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
 	type SessionSandboxReconciliationClaimV1,
@@ -214,6 +215,147 @@ function fixture() {
 		}),
 	};
 }
+
+it.each([
+	{ templateId: "opencode", driver: "acp", weighted: false },
+	{ templateId: "opencode", driver: "acp", weighted: true },
+	{ templateId: "opencode", driver: "acp", weighted: false, native: true },
+	{ templateId: "claude", driver: "claude", weighted: false },
+	{ templateId: "claude", driver: "claude", weighted: false, native: true },
+	{ templateId: "pi", driver: "pi", weighted: false, native: true },
+	{ templateId: "codex", driver: "codex", weighted: false },
+	{ templateId: "codex", driver: "codex", weighted: false, native: true },
+] as const)(
+	"mounts the deployment files in the admitted $templateId runtime (weighted $weighted)",
+	async (testCase) => {
+		const { templateId, driver, weighted } = testCase;
+		const native = "native" in testCase;
+		const f = fixture();
+		let nativeProject: string | undefined;
+		const policy = {
+			...f.options.policy,
+			resources: {
+				requests: { cpu: "100m", memory: "128Mi" },
+				limits: { cpu: "1", memory: "2Gi" },
+			},
+		};
+		const base = validateAgentWorkloadDesiredV1(f.claim.deployment);
+		const deployment = {
+			...base,
+			resourceProfileRef: weighted
+				? openCodeCompanionResourceProfileRefV1(policy.resourceProfileRef)
+				: policy.resourceProfileRef,
+		};
+		const modelProjection = sessionSandboxModelProjectionFixture({
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+			templateId,
+			driver,
+			...(native ? {} : { transport: "paseo-sdk-pod" as const }),
+		});
+		const receive = createProductionSessionSandboxReceiverV1(
+			{
+				...f.options,
+				policy,
+				templateModelBindings: [modelProjection.standardTemplateBinding],
+				maintenanceViews: {
+					consumerDigests: new Set([
+						`sha256:${"0".repeat(64)}`,
+						deployment.imageDigest,
+					]),
+					reserve: async () => "claim-uid",
+					isPublished: async () => true,
+					bind: async (_scope, _fence, template) => {
+						nativeProject = template;
+						return true;
+					},
+				},
+				readMaintenanceBinding: async () => ({
+					directoryId: "agent-directory",
+					receipt: null,
+				}),
+			},
+			{ serviceToken: sessionSandboxDeploymentTokenFixture },
+		);
+		await receive(
+			{
+				...f.claim,
+				deployment,
+				modelProjection,
+				policy: {
+					...f.claim.policy,
+					resourceConfigurationHash:
+						workloadResourceConfigurationHashV1(policy),
+				},
+			},
+			new AbortController().signal,
+		);
+		const pod = f.resources.get(`Pod/${f.claim.sandbox.resourceName}`) as
+			| V1Pod
+			| undefined;
+		const projected = native || templateId === "opencode";
+		const nativeCodex = native && templateId === "codex";
+		expect(nativeProject).toBe(projected ? templateId : undefined);
+		expect(
+			pod?.spec?.containers[0]?.env?.find(
+				(item) =>
+					item.name ===
+					`AGENT_INFRA_${templateId.toUpperCase()}_PROJECT_INSTRUCTIONS`,
+			)?.value,
+		).toBe(projected && !nativeCodex ? "true" : undefined);
+		if (native) {
+			expect(pod?.spec?.containers.map((c) => c.name)).toEqual(["runtime"]);
+			expect(
+				pod?.spec?.containers[0]?.volumeMounts?.filter(
+					(m) => m.name === "deployment-view",
+				),
+			).toEqual([
+				{
+					name: "deployment-view",
+					mountPath: nativeCodex
+						? `/opt/agent/deployment-view/${runtimeIdentity.codexConversationKey(
+								{
+									agentId: f.claim.sandbox.agentId,
+									conversationId: f.claim.sandbox.sessionId,
+									sessionGeneration: f.claim.sandbox.generation,
+								},
+							)}`
+						: "/opt/agent/deployment-view/published/files",
+					subPath: `${f.claim.sandbox.sandboxId}/${templateId}-project`,
+					readOnly: true,
+				},
+			]);
+			return;
+		}
+		const companionName =
+			templateId === "codex" ? "pi-paseo" : `${templateId}-paseo`;
+		expect(
+			pod?.spec?.containers.map((c) => [c.name, c.resources?.limits?.cpu]),
+		).toEqual([
+			["runtime", weighted ? "200m" : "500m"],
+			[companionName, weighted ? "800m" : "500m"],
+		]);
+		const mount = {
+			name: "deployment-view",
+			mountPath: projected
+				? "/opt/agent/deployment-view/published/files"
+				: "/opt/agent/deployment-view",
+			subPath: projected
+				? `${f.claim.sandbox.sandboxId}/opencode-project`
+				: f.claim.sandbox.sandboxId,
+			readOnly: true,
+		};
+		expect(
+			pod?.spec?.containers.find((c) => c.name === companionName)?.volumeMounts,
+		).toContainEqual(mount);
+		expect(
+			pod?.spec?.containers
+				.find((c) => c.name === "runtime")
+				?.volumeMounts?.filter((m) => m.name === mount.name),
+		).toEqual(projected ? [mount] : []);
+	},
+);
 
 it("reconciles a cold Core allocation through the production receiver and preserves its Worker Service and PVC", async () => {
 	const f = fixture();
@@ -494,6 +636,10 @@ async function prepareCoreSdkSession(trial: boolean) {
 	const sandbox = f.resources.get(`Sandbox/${name}`) as KubernetesObject & {
 		spec: { podTemplate: V1Pod };
 	};
+	const port = sandbox.spec.podTemplate.spec?.containers[0]?.ports?.[0];
+	if (!port) throw new Error("Missing RuntimeHost port");
+	// The Sandbox CRD defaults ContainerPort.protocol on API readback.
+	port.protocol ??= "TCP";
 	const sandboxUid = sandbox.metadata?.uid;
 	if (!sandboxUid) throw new Error("Missing Core Sandbox UID");
 	const pod = await f.client.create<V1Pod>({
@@ -524,6 +670,11 @@ async function prepareCoreSdkSession(trial: boolean) {
 		signal,
 	);
 	expect(ready.status).toBe("ready");
+	port.protocol = "UDP";
+	await expect(
+		receive({ ...claim, previousObservation: ready }, signal),
+	).rejects.toMatchObject({ code: "conflict" });
+	port.protocol = "TCP";
 	expect(legacyAdmission).not.toHaveBeenCalled();
 	expect(ready.resources.find((r) => r.kind === "Pod")).toMatchObject({
 		uid: pod.metadata!.uid,
@@ -867,6 +1018,27 @@ async function prepareCoreSdkSession(trial: boolean) {
 	const livePod = f.resources.get(`Pod/${name}`) as V1Pod;
 	if (!livePod.metadata) throw new Error("Missing SDK Pod metadata");
 	livePod.metadata.uid = "sdk-rebuilt-pod";
+	const controllers = livePod.metadata.ownerReferences;
+	if (!controllers?.[0]) throw new Error("Missing SDK Pod controller");
+	livePod.metadata.ownerReferences = [
+		{ ...controllers[0], uid: "other-sandbox" },
+	];
+	await expect(
+		receive({ ...claim, previousObservation: ready }, signal),
+	).rejects.toMatchObject({ code: "conflict" });
+	livePod.metadata.ownerReferences = controllers;
+	await expect(
+		receive(
+			{
+				...claim,
+				previousObservation: {
+					...ready,
+					resources: ready.resources.filter((r) => r.kind !== "Sandbox"),
+				},
+			},
+			signal,
+		),
+	).rejects.toMatchObject({ code: "conflict" });
 	expect(
 		await receive({ ...claim, previousObservation: ready }, signal),
 	).toMatchObject({
@@ -3391,6 +3563,7 @@ describe("production SessionSandbox resource receiver", () => {
 		["acp", undefined],
 		["pi", undefined],
 		["pi", "paseo-sdk"],
+		["pi", "paseo-sdk-pod"],
 		["codex", "paseo-sdk-pod"],
 	] as const)(
 		"projects the deployment-trusted %s Driver (%s) into its own Session Pod",
@@ -3402,6 +3575,8 @@ describe("production SessionSandbox resource receiver", () => {
 				imageDigest: f.claim.policy.imageDigest,
 				driver,
 				...(selectedTransport && { transport: selectedTransport }),
+				...(driver === "pi" &&
+					selectedTransport === "paseo-sdk-pod" && { templateId: "pi" }),
 			});
 			const receive = createProductionSessionSandboxReceiverV1(
 				{
@@ -3423,6 +3598,19 @@ describe("production SessionSandbox resource receiver", () => {
 								]
 							: []),
 					],
+					...(driver === "pi" &&
+						selectedTransport === "paseo-sdk-pod" && {
+							maintenanceViews: {
+								consumerDigests: new Set([f.claim.policy.imageDigest]),
+								reserve: async () => "claim-uid",
+								isPublished: async () => true,
+								bind: async () => true,
+							},
+							readMaintenanceBinding: async () => ({
+								directoryId: "agent-directory",
+								receipt: null,
+							}),
+						}),
 				},
 				{ serviceToken: sessionSandboxDeploymentTokenFixture },
 			);
@@ -3431,6 +3619,19 @@ describe("production SessionSandbox resource receiver", () => {
 				new AbortController().signal,
 			);
 			const pod = f.resources.get("Pod/sandbox-allocation-a") as V1Pod;
+			if (driver === "pi" && selectedTransport === "paseo-sdk-pod") {
+				const mount = {
+					name: "deployment-view",
+					mountPath: "/opt/agent/deployment-view",
+					subPath: f.claim.sandbox.sandboxId,
+					readOnly: true,
+				};
+				expect(pod.spec?.containers.map((container) => container.name)).toEqual(
+					["runtime", "pi-paseo"],
+				);
+				for (const container of pod.spec?.containers ?? [])
+					expect(container.volumeMounts).toContainEqual(mount);
+			}
 			expect(pod.spec?.containers[0]?.env).toContainEqual({
 				name: "AGENT_INFRA_RUNTIME_DRIVER",
 				value: driver,

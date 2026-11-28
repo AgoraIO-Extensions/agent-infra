@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /** Names shipped by the pinned Pi release; shell is replaced by our launcher. */
 export const piWorkspaceToolNames: readonly string[] = Object.freeze([
 	"read",
@@ -29,4 +31,12 @@ export function piToolId(toolName: unknown) {
 	return Object.hasOwn(piToolIds, toolName)
 		? (piToolIds[toolName] as string)
 		: toolName;
+}
+export const piDeploymentFiles = "/opt/agent/deployment-view/published/files";
+export const piPublishedSkillsPrefix = `${piDeploymentFiles}/.agents/skills/`;
+export const piProjectReadTitle = "agent-infra-published-skill-read";
+
+/** Correlate this native Read across the private Companion bridge without forwarding its raw ID. */
+export function piReadCallDigest(callId: string) {
+	return createHash("sha256").update(callId).digest("hex");
 }

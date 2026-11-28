@@ -236,7 +236,7 @@ test("executor approvals require an explicit environment allowlist", () => {
 
 for (const [key, limit] of [
 	["extraImages", 25],
-	["groups", 74],
+	["groups", 90],
 ] as const) {
 	test(`ImageCache ${key} supports the retained production set and rejects overflow`, () => {
 		const references = Array.from(
@@ -248,9 +248,20 @@ for (const [key, limit] of [
 			key === "groups"
 				? references.map((reference) => [reference, image])
 				: references;
-		render({
+		const documents = render({
+			agentVersion: "1.0.0",
+			skillHub: { enabled: true, scannerImage: image },
 			imageCaches: { enabled: true, [key]: entries.slice(0, limit) },
 		});
+		const caches = documents.filter(
+			(resource) => resource.kind === "ImageCache",
+		);
+		assert.deepEqual(
+			caches.map((cache) => cache.spec.images),
+			entries
+				.slice(0, limit)
+				.map((entry) => (Array.isArray(entry) ? entry : [entry])),
+		);
 		const overflow = renderAckChart({
 			imageCaches: { enabled: true, [key]: entries },
 		});
@@ -258,3 +269,54 @@ for (const [key, limit] of [
 		assert.match(overflow.stderr, /maxItems/);
 	});
 }
+
+test("retained ImageCache groups preserve the old Worker group across an upgrade", () => {
+	const template = image;
+	const oldWorker = image.replace("/image@", "/old-worker@");
+	const newWorker = image.replace("/image@", "/new-worker@");
+	const oldGroup = [template, oldWorker];
+	const caches = (worker: string, retainedGroups: string[][]) =>
+		render({
+			agentVersion: "1.0.0",
+			skillHub: { enabled: true, scannerImage: image },
+			imageCaches: {
+				enabled: true,
+				groups: [[template, worker]],
+				retainedGroups,
+			},
+		}).filter((resource) => resource.kind === "ImageCache");
+	const existing = caches(oldWorker, []);
+	assert.equal(existing.length, 1);
+	assert.deepEqual(caches(oldWorker, [oldGroup]), existing);
+	const upgraded = caches(newWorker, [oldGroup]);
+	assert.equal(upgraded.length, 2);
+	assert.deepEqual(
+		upgraded.find((cache) => cache.metadata.name === existing[0].metadata.name),
+		existing[0],
+	);
+	assert(upgraded.some((cache) => cache.spec.images[1] === newWorker));
+});
+
+test("explicit ImageCache groups have a separate finite budget and require immutable distinct images", () => {
+	const groups = Array.from({ length: 21 }, (_, index) => [
+		image,
+		image.replace("/image@", `/worker-${index}@`),
+	]);
+	const result = (retainedGroups: string[][]) =>
+		renderAckChart({
+			imageCaches: { enabled: true, retainedGroups },
+		});
+	const boundary = result(groups.slice(0, 20));
+	assert.equal(boundary.status, 0, boundary.stderr);
+	assert.equal(boundary.stdout.match(/^kind: ImageCache$/gm)?.length, 20);
+	for (const invalid of [
+		groups,
+		[[image]],
+		[[image, image]],
+		[[image, "registry.example.test/worker:latest"]],
+	]) {
+		const rejected = result(invalid);
+		assert.notEqual(rejected.status, 0);
+		assert.match(rejected.stderr, /retainedGroups/);
+	}
+});

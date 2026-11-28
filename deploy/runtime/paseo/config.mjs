@@ -1,5 +1,7 @@
 // The daemon receives startup data only over its Host-owned pipe. The original
 // provider launch was prepared by the Host's bootstrap for this Conversation.
+export const openCodeProvider = "agent-infra-opencode";
+
 const piEnvironment = new Set([
 	"PATH",
 	"HOME",
@@ -7,9 +9,16 @@ const piEnvironment = new Set([
 	"PI_CODING_AGENT_DIR",
 	"AGENT_INFRA_PI_WORKSPACE",
 	"AGENT_INFRA_PI_MODEL_TOKEN",
+	"AGENT_INFRA_PI_SKILL_READER",
+	"AGENT_INFRA_PI_WORKSPACE_READ",
 ]);
 
 const codexEnvironment = new Set(["PATH", "HOME", "TMPDIR", "CODEX_HOME", "OPENAI_API_KEY"]);
+const claudeEnvironment = new Set([
+	"PATH", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
+	"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+	"ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+]);
 
 const openCodeEnvironment = new Set([
 	"PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
@@ -23,16 +32,19 @@ export function privateDaemonConfig({
 	passwordHash,
 	provider,
 	command,
+	model,
+	levels,
+	appendSystemPrompt,
 	env,
 }) {
-	const openCode = provider === "agent-infra-opencode";
-	if ((!openCode && provider !== "pi" && provider !== "codex") || !passwordHash)
+	const openCode = provider === openCodeProvider;
+	if ((!openCode && provider !== "pi" && provider !== "codex" && provider !== "claude") || !passwordHash)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	if (openCode && !(Array.isArray(command) && command.length === 4 &&
 		command[0] === "/opt/opencode/bin/opencode" && command[1] === "acp" &&
 		command[2] === "--cwd" && typeof command[3] === "string" && command[3].startsWith("/")))
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
-	const allowedEnvironment = openCode ? openCodeEnvironment : provider === "codex" ? codexEnvironment : piEnvironment;
+	const allowedEnvironment = openCode ? openCodeEnvironment : provider === "codex" ? codexEnvironment : provider === "claude" ? claudeEnvironment : piEnvironment;
 	const settings = {
 		command: { mode: "replace", argv: command },
 		env: Object.fromEntries(
@@ -40,6 +52,7 @@ export function privateDaemonConfig({
 		),
 	};
 	return {
+		...(provider === "claude" && appendSystemPrompt ? { appendSystemPrompt } : {}),
 		listen: socketPath,
 		paseoHome: home,
 		agentStoragePath: home + "/agents",
@@ -67,6 +80,7 @@ export function privateDaemonConfig({
 				]),
 			),
 			[provider]: {
+				...(provider === "claude" ? { models: [{ id: model, label: model, isDefault: true, thinkingOptions: levels.map((id) => ({ id, label: id })) }] } : {}),
 				...(openCode ? {
 					extends: "acp",
 					label: "OpenCode",

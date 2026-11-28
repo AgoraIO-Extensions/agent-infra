@@ -284,6 +284,30 @@ Connection 在自己的 Core/Store/API/Web 中负责客户端身份、Provider/A
 
 `packages/contracts` 只保存跨进程 wire DTO/Schema，不依赖 React、Hono、Drizzle、Kubernetes 或应用入口，也不复用数据库实体作为协议类型。Web、API、Worker、RuntimeHost 和 Connection Client 在边界显式映射协议 DTO 与领域对象。
 
+#### 6.3.1 私有标准模板镜像准入
+
+API 从受信模板目录、Worker 从已验证修订和部署认可的当前或保留模板绑定选择镜像，
+以 `standard-template` 用途调用 ImageRegistryAdapter。部署可以为该用途单独绑定私有 Registry，
+明确 HTTPS endpoint、镜像前缀、精确仓库集合及令牌服务完整地址和 service。
+自定义镜像继续使用部署的原有 Registry 绑定，调用者的镜像地址不能取得标准模板身份。
+
+API 和 Worker 可与节点共用已有的 Harbor 只读账号。该账号可获得当前项目内所有仓库的 pull 权限。
+节点通过 Kubernetes imagePullSecret 拉取镜像。部署通过独立的应用 Secret 向 API 和 Worker 提供只读凭据。
+该 Secret 仅挂载到这两个服务，供其核验部署登记的 Codex、Claude、OpenCode、Pi 模板仓库及获准 Digest。
+Session Pod 仅通过 imagePullSecrets 引用节点拉取凭据。应用凭据不进入 Agent 配置、Session Sandbox、
+浏览器、模型、日志、错误、审计或发布回执。镜像同步的推送身份只供同步流程使用。
+共用账号时，Harbor 使用同一主体记录拉取操作。轮换密码时须同步更新节点和应用 Secret，撤销账号会同时影响两端。
+
+适配器仅在 Bearer challenge 的 HTTPS realm 完整地址、service 和本次仓库的 pull scope
+均与绑定匹配后读取凭据，向该令牌服务发送 Basic 认证。令牌交换拒绝重定向，返回的 Bearer
+仅发送给绑定 Registry 的 manifest/config 请求，获准的 blob 存储跳转请求不携带认证头。
+凭据缺失、失效、挑战不符或访问拒绝时关闭本次准入，不回退其他仓库或匿名授权。
+临时依赖不可达沿用现有可重试错误语义。
+
+镜像可读后仍验证 manifest/config 的字节、大小和 Digest、Runtime Manifest 及当前主体对该
+Agent 和 Digest 的访问政策。私有读取身份不代替该政策，也不改变模板就绪和已验证修订的
+信任条件。API、Worker 与配置投影分别以实际调用及合成凭据验证，现场采用按原部署流程验收。
+
 ### 6.4 Contract Schema authority
 
 `packages/contracts` 中由 Agent Platform 主系统维护的 wire Schema 只手写 Zod 4，并从该 authoring source 单向生成两类提交到仓库的标准产物：浏览器、用户/应用 API 和内部 HTTP Contract 使用 OpenAPI 3.1，SSE payload、Runtime Manifest 等非 HTTP Contract 使用 JSON Schema 2020-12。生成后的 OpenAPI 是 HTTP 消费者评审和兼容检查的规范来源，其中浏览器 OpenAPI 也是 TypeScript Client 的生成输入；JSON Schema 是非 HTTP Contract 的机器校验入口。调用方不得直接编辑生成产物，也不能从 OpenAPI 或 JSON Schema 反向生成 Zod，项目不维护第三套通用 Schema IR。取舍见 [ADR: Wire Contract 使用 Zod authoring 与标准发布产物](../adr/0003-zod-authored-wire-contracts.md)。
@@ -391,7 +415,7 @@ Worker 到 RuntimeHost 的原业务、控制和就绪检查适用下列集群内
 
 | 输入 | 入口 |
 | --- | --- |
-| 部署代码与身份 | `platformWorker.configurationModuleSecretRef.{name,key}` 只读挂载 `/app/dist/configuration.mjs`；导出 `workloadInput`、`signing`、`serviceToken`。`workloadInput.policy.namespace` 必须与 `PLATFORM_WORKER_NAMESPACE` 一致，Agent 来自服务端持久 Workload，不能从请求、Owner env、模型或 live annotation 获取。 |
+| 部署代码与身份 | `platformWorker.configurationModuleSecretRef.{name,key}` 只读挂载 `/app/dist/configuration.mjs`；导出 `workloadInput` 和 `signing`。凭据由模块导出 `serviceToken` 和适用的 `relayKeyDecryptionKeys`，也可由部署声明 `workerCredentialSource = "mounted"`，在 Worker 启动时读取挂载的 transport token 并以同次装配的 Worker keyring 解密 Relay Key。`workloadInput.policy.namespace` 必须与 `PLATFORM_WORKER_NAMESPACE` 一致，Agent 来自服务端持久 Workload，不能从请求、Owner env、模型或 live annotation 获取。 |
 | token 与 Grant | `platformWorker.runtimeAuthSecretRef.{name,privateKeyKey,serviceTokenKey}` 向 Worker 提供 `/var/run/agent-infra/runtime-auth/{runtime-grant.pem,service-token}`；Host 通过 `policy.runtimeAuth.serviceTokenSecret.{name,key}` 的 `secretKeyRef` 得到同一 transport token。保留 `WorkloadRuntimeAuthV1` 原五字段 `workerId/grantKeyId/grantPublicKey/grantIssuer/serviceTokenSecret`；签名私钥仅在 Worker，Host 只得到公钥和预期身份。 |
 
 原业务、控制和就绪通道使用 HTTP，其装配不使用 `platformWorker.trustedCaSecretRef`、Runtime CA、server leaf 或 TLS Secret。kubelet readiness 使用 HTTP。`platformWorker.trustedCaSecretRef` 继续为目录、Registry 等 HTTPS 依赖提供附加信任。安装专用 TLS 装配见 [§13.5.6](#1356-标准-oauth-安装供应)。
@@ -1234,6 +1258,25 @@ CPU、内存、PVC 存储和会话数量对已领取与续接资源只做整体�
 不能用提前返回 202、镜像缓存命中或领取后重建 Pod 代替。按四模板、空池、突发耗尽和旧会话
 恢复分别报告命中率、阶段耗时、成功率及资源占用；池补满期间仍可能冷启动。
 
+#### 10.1.2 Agent 维护终端与持久目录
+
+维护入口按 [PRD §3.2](../prd/PRD-agent-platform-M1.md#32-agent-维护终端) 对 Agent 鉴权。Platform 从 DB 读取原始创建记录，
+Web 创建取申请人，API 创建取记录的创建主体类型与 ID。只有人类创建主体与当前认证用户一致且管理授权有效时，才可打开或重接终端。
+应用责任人、受让 Owner 和请求中的身份字段不能代替原始记录。存量记录无法核实原创建者时拒绝访问。撤权须终止在用连接并阻止继续读写。
+
+Platform DB 保存 Agent 与维护目录的归属，持久存储保存文件。Worker 按该绑定准备维护算力，独立于业务 Session、预留实例和修订验证 Workload。
+终端以受限执行身份写本 Agent 的目录，业务会话只读该来源，各自在原 Sandbox 中写个人数据。维护端无法读取其他 Agent 或会话的卷、平台或模型凭据、Connection 原始凭据及业务 Paseo 控制接口。
+创建者直接保存文件。新会话通过普通文件读取装配启动内容，并发保存沿用文件系统的行为。会话恢复和同名 Skill 规则见 [Runtime HLD §7.1.1](HLD-agent-runtime-M1.md#711-新会话的-agent-维护文件)。
+
+SSH 和浏览器终端由平台入口核验身份后接入同一 Agent 的维护 Shell。集群凭据留在 Worker 边界。
+终端后端优先评估固定版本 Paseo 的工作区伪终端（PTY）。`@getpaseo/client@0.17.4` 可创建终端，公开句柄支持输入、按键及抓取屏幕，缺少实时输出订阅和运行中调整窗口大小的方法。
+SSH 接入、工作区绑定与撤权由 infra 负责，业务 daemon 接口保持内部使用。后端选型须通过维护环境中的交互验证，覆盖连续输出、调整窗口及断线接回原 Shell。[上游公开终端接口](https://github.com/getpaseo/paseo/blob/2b3559b107243306986176b80beb0e779f9fe53e/packages/client/src/terminals/index.ts#L46-L63) · [现有 Paseo 边界](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
+
+维护 Shell 运行在独立的无凭据 Pod 中。API 在浏览器或 SSH 连接期间复核原创建者与当前管理权，
+Worker 只向数据库绑定的 Pod 打开固定的 tmux PTY。启用该入口的集群对 Worker 的 `pods/exec`
+实施 CONNECT 准入校验，约束目标、容器和命令。SSH 入口使用固定主机密钥及短效、一次性的登录密码。
+浏览器密码响应禁止缓存。维护文件和会话只读副本使用独立持久卷，创建者的 Pod 只挂载本 Agent 的源目录。
+
 ### 10.2 期望状态
 
 Platform DB 保存：
@@ -1363,10 +1406,38 @@ Owner 配置权限，不替换 PVC，也不恢复已停止或停用 Agent 的运
 
 发布使用独立、用途绑定的授权事实；Registry 准入之后、提交之前再次校验当前主体和
 部署发布资格。身份修订与 Agent 授权修订分别校验，后者参与现有配置事务的 CAS。
-完整发布目标与操作种类进入 canonical 幂等摘要；授权先于 replay，匹配的原持久结果
-先于旧基线校验返回，不因重试新增修订。复用原配置事务，原子提交配置、幂等、真实
+响应不明时，独立只读入口按当前资格、原发布目标、操作者、幂等键及原请求字节查询已提交修订。
+未查得记录时保留待核实状态。完整发布目标与操作种类进入 canonical 幂等摘要。授权先于 replay，
+匹配的原持久结果先于旧基线校验返回，不因重试新增修订。复用原配置事务，原子提交配置、幂等、真实
 操作者审计和 outbox；受理只表示新期望已保存，后续验证与回滚仍由唯一 Worker 执行。
 此单 Agent 步骤不替代模板目录对所有关联 Agent 的自动升级义务。
+
+单 Agent 人工发布的部署绑定可带 RFC 3339 截止时间。Platform 在读取幂等结果及写入前
+重新核对操作者与部署绑定。配置事务持锁后再次读取部署方当前挂载的绑定，并按数据库
+时钟检查原审批截止时间。等待期间撤销部署运维资格、变更绑定或到期时，一并撤销事务内的
+配置、幂等、审计和 outbox 写入。未设截止时间的绑定仍限于原定目标、预期修订和新旧摘要。
+
+部署方可为一次单 Agent 发布登记目录之外的目标镜像。人工发布沿用目录中同一模板的
+仓库、Driver、配置开放键及 Connection 策略。发布适配器按该安装身份、批准的源码、
+模板配置修订和模型核对正式采用的记录，按具名主体重新执行 Registry 准入。普通创建和
+批量升级各自读取正式目录。登记固定当时正式目录的发布 ID 和修订，尚无正式发布时记录为空。
+配置事务持锁后重新核对这个位置，同摘要的另一次发布也会使待提交登记失效。
+
+具名发布人通过部署运维入口登记、回读或撤销本次发布。接口只接收协议版本，安装、目标及
+操作者资格取自当前部署绑定和登录身份。Platform 持久保存登记，首次登记与撤销各留一条
+操作者审计。重复请求返回原状态，已撤销的发布 ID 不能重新登记。登记本身不修改 Agent
+配置，也不推进正式目录。Worker 独立核对安装内的采用记录、Agent 与
+Registry 准入，并通过既有发布服务身份签署本次就绪回执。API 复核同一记录，保存签发主体、
+有效期及核验依据。提交须持有有效回执，Worker 重新核验失败即撤回之前的就绪结论。
+具名发布人提交时，数据库在同一事务将发布登记与目标 Agent 的新配置修订关联。后续修订
+可沿用已提交的相同镜像来源，正式目录发布 ID 或修订变化后按新目录执行。
+
+已经提交的配置由 Worker 继续验证、提升或恢复。重启后按已提交的配置修订恢复原采用记录，
+再与本安装挂载的模板核对。部署下一份申请时，先前 Agent 的核验不依赖当前申请的目标。业务验收通过后保留已提升的修订。
+测试者离线或消息回执不明时也保留该修订，在原验收记录中标记待复验。恢复时先核对
+原任务和原消息回执，发送结果不明的最终回复禁止重发。确认业务失败后，由当时仍具备
+发布资格的具名操作者决定是否按当前配置修订发起定向回滚。后续正式目录发布按 Agent
+当前镜像选择升级目标，已达目标摘要的 Agent 保留其修订。
 
 #### 10.4.1 标准模板验证生命周期
 
@@ -1933,6 +2004,9 @@ OpenCode 模型传输与 Execution Key 版本、原 Session 和 Connection 独�
 唯一工程权威；各 Driver 的映射与验收只在
 [Runtime HLD 8.5.4](HLD-agent-runtime-M1.md#854-session-sandbox-原生工具)维护。
 
+标准模板按 [PRD 第 4 节](../prd/PRD-agent-platform-M1.md#4-标准模板) 装配固定版本的原生功能。各生产启动路径都须核对 Harness 的有效配置，
+包括命令行参数、配置文件、SDK 参数及上游默认值。上游需要显式开启的功能由模板启用。涉及模型的原生后台任务沿用本节的平台中介调用规则。
+
 四个标准模板在 Session Sandbox 内默认启用固定版本提供的完整原生工具目录：shell 与进程、文件读写、
 编辑与补丁、目录列举与搜索、原生 Skill 及其脚本，以及该版本自带的网络工具。平台不能用静态
 allowlist 隐藏该目录中的 tool；新增或未知的原生 tool 必须沿上游身份透传并记录事实。隔离依据是
@@ -2340,7 +2414,7 @@ Session/Turn/Event 映射、并发、幂等、SSE 补发和 Pod 重启恢复的�
 
 Web 显式请求 `includeDiscoveredCommands=true` 时，Pi 的 Paseo SDK 在原会话读取的命令可作为 V2 目录的仅展示条目，携带名称、说明与上游参数提示。仅展示条目没有能力 ID；调用准入只匹配现有可调用能力集合。
 
-- 部署维护者负责审核并固定命令映射、Skill 包来源、版本及内容摘要，与 Runtime 镜像和配置修订共同验证、升级和回滚。部署只装配获准的目录及资源，排除个人 HOME、祖先目录、全局配置和未经批准的自动发现来源；不把放开一个禁用开关视为完成装配。Skill 包不得夹带凭据、自动安装依赖或扩大 §10.14 之外的工具/网络权限，运行时不能改写已选择版本。
+- 部署维护者负责审核并固定命令映射、固定部署包和获准的 Skill 来源，与 Runtime 镜像和配置修订共同验证、升级和回滚。部署只装配获准的目录及资源，排除个人 HOME、祖先目录、全局配置和未经批准的自动发现来源。Skill 包不得夹带凭据、自动安装依赖或扩大 §10.14 之外的工具/网络权限，运行时不能改写已选择的内容。
 - Platform Core 解析当前主体、Agent 与 Conversation 归属，校验参数、能力修订及调用权限；Store 继续保存权威受理和结果，Worker 仍是唯一投递方。Host 只在已认证的内部接口上消费当前授权及冻结绑定，Driver 将获准能力映射到该固定版本真实公开接口；原生 ID、文件路径、配置和协议帧不透传 Web。
 - 能力目录不是授权凭据。新业务调用取当前权限与原受理范围的交集，并保持原模型选择、Key 版本、文件授权和 Connection 独立身份边界；目录读取不获得执行权限。只读命令不创建业务 Turn；产生 Turn 或改变原生状态的操作必须先持久受理，复用原 outbox、串行占用、操作事实和恢复路径。
 - 命令目录按固定 Driver 的受控方法映射描述真实副作用和参数，不能从命令自由文本、Skill、模型或浏览器声明推断授权类别。副作用与参数描述必须进入目录修订，变更后旧选择失效；同名命令及别名不能绕过分类。目录读取本身保持只读，不因描述有状态命令而获得执行权。
@@ -2349,16 +2423,24 @@ Web 显式请求 `includeDiscoveredCommands=true` 时，Pi 的 Paseo SDK 在原�
 - 新契约采用显式版本协商；旧 Driver/Host 缺少命令或 Skill 语义时返回不支持，不把新输入降级为旧文本 submit。旧消息、控制、任务与恢复语义保持；新增能力不能迫使旧任务重建或重放。
 - 目录只在已有原 Execution 时读取（[§9.3.1](#931-原生元数据读取授权)、[Runtime HLD §5.1](HLD-agent-runtime-M1.md#51-命令与-skill-目录及调用)）。尚无原 Execution 的会话，包括首条消息前的新会话，不读取原生目录，也不为读取目录创建 Runtime Session 或 Execution（[Runtime HLD §7.1](HLD-agent-runtime-M1.md#71-session-生命周期)）；Web 在输入框说明发送首条消息后才能使用命令与 Skill。这是 M1 的确定行为，不属于能力缺口。
 
-显式 Skill 调用的三个事实分别记录，不能相互替代。
+显式 Skill 调用按来源冻结选中的内容与资源标识，恢复时沿用原调用的绑定。
+
+| Skill 来源 | 调用所核验的绑定 |
+| --- | --- |
+| 固定部署包 | 镜像或部署配置固定的 descriptor、资源清单及摘要。 |
+| Skill Hub 包 | 当前 Agent Version 绑定的 Skill Version、已确认的 Applied generation、manifest 内资源标识及摘要。 |
+| Agent 自有 Skill | 新会话绑定时取得的 Agent、Session 和只读内容标识，以及视图内的相对资源标识和摘要。读取时点见 [Runtime HLD §7.1.1](HLD-agent-runtime-M1.md#711-新会话的-agent-维护文件)。 |
+
+同一调用分别记录以下事实。
 
 | 事实 | 证据来源与含义 |
 | --- | --- |
-| Driver 字节校验 | Driver 按冻结版本的 manifest 和 Applied 绑定读取受控只读文件，核对文件身份、大小和 SHA-256。此事实确认提交前读取的字节。 |
+| Driver 字节校验 | Driver 按该来源冻结的绑定读取受控只读文件，核对文件身份、大小和 SHA-256。此事实确认提交前读取的字节。 |
 | 原生接受 | 固定 Driver 经受信原生接口提交结构化 Skill 选择，并用原生请求与 native Turn 的关联确认本次提交已被接受。 |
-| 实际加载 | 受保护 Runtime 证明所选资源字节由本次原生 Skill 注入进入同一 Turn 实际发送的模型上下文，并取得满足 [§11.6](#116-skill-hub版本绑定与-worker-装配) 的证据。 |
+| 实际加载 | 受保护 Runtime 将来源绑定、实际注入的资源摘要及同一 Turn 的模型发送回执关联到本次调用，证明所选字节进入实际发送的上下文。各来源均按 [§11.6](#116-skill-hub版本绑定与-worker-装配) 核验原生注入和模型发送，Hub 来源另核其版本及 generation。 |
 
-确认原生接受前，Driver 必须按原调用核对冻结的 Skill Version、Applied generation、manifest 内资源标识及摘要，
-并将这些标识绑定到该次结构化提交。原生回执若携带绑定标识，须与冻结值一致。原生协议只回显名称或路径时，
+确认原生接受前，Driver 核对原调用冻结的来源、资源标识及摘要，并将它们绑定到该次结构化提交。
+原生回执若携带绑定标识，须与冻结值一致。原生协议只回显名称或路径时，
 须由 Driver 使用受信请求关联证明收到的是本次提交的回执。仅有同名、同路径回显或无法唯一关联的回执时，
 原生接受保持未确认。已确认的接受只证明原生进程接纳了对应提交。
 
@@ -2448,6 +2530,16 @@ Host 在当前目录重验后持久准备原操作，再安装原 Execution Key�
 context 调用 Driver V2。metadata context 只用于前置目录读取，其固定 30 秒期限和 HTTP
 连接结束不终止已受理业务，也不能授予业务执行权。已受理命令沿原 Execution 租约、
 当前授权、停止和恢复机制运行，不保存回调、signal 或私有 Key。
+
+OpenCode 恢复原 ACP 命令目录期间，受理等待可以先返回 unknown。若随后确认原命令在
+SDK 发送前被拒绝，Driver 将拒绝标记和原操作摘要一起持久化，并释放该次 Turn。Host
+在 V6 调用和 V3 原操作查询中按 Worker 请求头 `x-runtime-capabilities` 协商拒绝响应。
+值为 `native-command-refusal-v1` 时，Host 返回 HTTP 409 和不可重试的
+`RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED`。Worker 据此结束原 Execution 或取消待处理的停止请求。
+旧 Worker 回查尚无受理回执的 V6 原生命令，或命令已确认发送前被拒绝时，收到 HTTP 503 和可重试的 `RUNTIME_ACCEPTANCE_UNKNOWN`，按原操作查询直至收敛或恢复预算到期。
+Claude 重开原会话执行 `/compact` 时，若 Host 在 SDK 发送前确认原 Execution 业务授权已到期，Driver 持久记录原操作的未发送回执及原因。协商拒绝响应的 Worker 可从 HTTP 409 的 `x-runtime-native-command-refusal-reason: authorization_expired` 读取该原因，员工刷新原执行后可见「执行授权已到期，原生命令未发送」。
+两种响应均使用 ProtocolError V1。尚无受理回执时，unknown 进入原操作查询和已有的恢复时限。
+已有同一 Host 的持久受理回执时，Worker 继续读取原执行事件。已进入 SDK 发送边界的命令继续沿原操作核实结果。
 
 Driver 在发送压缩 RPC 前校验原 Session 实际模型、endpoint、reasoning、Key 绑定与冻结
 选择一致，持久保存完整命令摘要和原操作意图，并为本 Execution 建立带 fence 的短期受保护
@@ -4145,6 +4237,26 @@ Consumer 停用意图；只有 Connection 的确定回执才能确认远端停�
 `unknown`，交 Connection 负责人核实。恢复记录只保存非秘密事实。
 重新安装或恢复不自动扩大 Grant，不用新 Consumer 代替未知旧状态。
 既有已批准绑定的迁移须单独核实，不在服务启动时扫描重建所有 Consumer。
+
+**原 Host 退役后的逐安装核对。** 原登记或撤销结果仍为 `unknown`，且原安装已封闭，或仍停在准备中但原投递授权已过期或被取代时，
+Connection 负责人可核对该安装在 Connection 的生命周期记录。Platform 以独立、追加的运维回执
+归档核对结果，保留原命令的状态和投递历史。此操作归属 §13.5.1 第 6 项的受审计运维路径。
+
+- 原对象由 Platform 从已保存的安装、关联修订、Consumer、原登记键及原命令解析。
+  运维回执须由部署批准的 Connection 记录来源认证，并绑定该目标、核对时间以及
+  Connection 确定的 client、实例与撤销事实。来源的发布合同、验证方式和责任人须在启用前复核。
+  普通员工请求、管理员手填状态、无来源的附件或一个 HTTP 状态码均不能证明远端结果。
+- 只有登记、client 和实例均已确定撤销、且与原对象相符的结果才可结清。若登记响应曾丢失，
+  只有 Connection 能将同一 Consumer、原登记键唯一绑定到 client 和实例时才可采纳。
+  已兑换的一次性 client 自身处于撤销状态，不能单独证明登记和实例也已撤销。
+  活跃、未知、缺少原键、绑定不一致或无法认证的结果继续保留待核实。
+- Platform 系统管理员通过既有服务端身份及角色校验提交来源引用。应用在同一事务锁定原安装，
+  复核原投递授权、关联与安装修订，确认没有可领取命令或在途投递。对于仍停在准备中的旧安装，
+  同一事务须封闭原投递资格；原命令及其原键继续计入未决检查，单独封闭本地状态不能解除固定。
+  以原命令追加核对事实与操作者审计，只有匹配的确定撤销回执才可让该笔退出未决检查。
+  同一回执重复提交返回原结果，修订冲突或相互矛盾的回执拒绝。历史命令保留原 `unknown`。
+  解除固定时，逐个安装检查已确定的撤销事实；仍有一笔可能持有有效远端 client 即继续等待。
+  管理员沿原解除固定入口操作，核对回执本身只归档历史操作，不恢复旧安装或签发 MCP 许可。
 
 **Consumer 停用。** 只有管理员 `disable_agent` 的已接受事务写入停用意图；停止、重启、创建失败、
 Workload 观测、空闲 Session Sandbox 回收与普通工作负载重启都不写。选择只依据该 Agent 自己已持久的

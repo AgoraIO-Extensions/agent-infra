@@ -63,7 +63,7 @@ M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 
 | 标准模板 | Platform Adapter | `driver` | 补充指令 | M1 平台能力 |
 | --- | --- | --- | --- | --- |
 | Codex | Paseo SDK Codex（Native 保留为未迁移模板的回退） | `codex` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
-| Claude | Claude Native | `claude` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
+| Claude | 生产默认 Claude Native，单 Agent 验收可显式选择 Paseo SDK Pod | `claude` | Registry 按传输路径声明 | SDK Pod 提供文本会话与原生命令目录。受保护的 Connection 和 Browser 工具由 Native 路径提供。 |
 | OpenCode | Generic ACP | `acp` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
 | Pi | Pi RPC | `pi` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
 
@@ -76,11 +76,9 @@ Worker 使用 RuntimeHost HTTP/SSE 合同。RuntimeHost 将平台 Conversation�
 Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配置只可包含非敏感配置。
 各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。[实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
 
-Claude 当前仍经自研 Driver 调用 Anthropic SDK。选择 `paseo-sdk` 时 Host 在读取私有部署配置前拒绝启动。
-Paseo v0.17.4 的内置 Claude Provider 自行安装工具回调并加载 user、project、local 设置。它的公开选项无法传入
-Host 的 `PreToolUse` 工作区校验、`canUseTool`、空 `settingSources` 或 `strictMcpConfig`。
-会话创建协议的 MCP 类型仅含 stdio、HTTP 和 SSE，无法接收 Claude Connection 所需的进程内 SDK server。
-接入该 Provider 需要受保护的逐工具调用与回执接口、显式控制设置来源，以及工程 Spec 规定的进程内 MCP 通道。
+Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
+Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。SDK 路径使用 Claude 的安全模式并关闭工具。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
+ACK 的单 Agent 预检可记录此路径的源版本、镜像、执行与目标。四模板正式发布继续采用 Claude Native，生产原生工具的验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
 [Claude 选项](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/options.ts#L45-L91)、
 [原生 Query 装配](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/agent.ts#L4006-L4050)、
 [MCP 协议](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/protocol/src/messages.ts#L515-L519)、
@@ -265,7 +263,7 @@ Codex Driver 把补充指令映射为固定版本 app-server 的 [`turn/steer`](
 
 ### 5.1 命令与 Skill 目录及调用
 
-本节细化 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界) 与 [工程 Spec §11.6](SPEC-agent-infra-M1-engineering-architecture.md#116-skill-hub-版本绑定与-worker-装配)。Skill Hub 的不可变 Skill Version、Agent Version 绑定和 Worker Applied 是目录与调用的前置事实；#992 的 Web 会话 command/skill 消费这些同一修订，不建立第二套目录或绑定。固定 Driver 的能力目录是受控装配与原生实际发现的交集，不动态发现 Driver。平台控制保持既有入口，命令目录不能注册第二个停止、补充指令或重新生成实现。
+本节细化 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界) 与 [工程 Spec §11.6](SPEC-agent-infra-M1-engineering-architecture.md#116-skill-hub-版本绑定与-worker-装配)。Hub 来源的目录与调用要求不可变 Skill Version、Agent Version 绑定和 Worker Applied。Agent 自有来源遵循 [§7.1.1](#711-新会话的-agent-维护文件)；#992 的 Web 会话 command/skill 消费这些同一修订，不建立第二套目录或绑定。固定 Driver 的能力目录是受控装配与原生实际发现的交集，不动态发现 Driver。平台控制保持既有入口，命令目录不能注册第二个停止、补充指令或重新生成实现。
 
 | 契约 | 最小语义 |
 | --- | --- |
@@ -348,14 +346,14 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 
 ### 5.3 固定官方能力矩阵
 
-以下是公开接口/固定源码核查基线，**不是运行验收通过表**。每行均须由实施票补齐实际部署版本、装配摘要及正负向运行证据，才可在目录启用。版本升级重新核查，不能以最新网页替代固定版本源码；官方接口存在也不证明本仓现有 Driver 已适配。
+下表记录所列版本的接口核查结果。正式验收以当前模板实际镜像里的发行版本、有效配置及正负向运行结果为准。版本升级须重新核对原生目录。OpenCode 与 Pi 当前构建分别使用仓内的 [OpenCode 发行清单](../../packages/agent-runtime/src/opencode-release.json)和 [Pi 发行清单](../../packages/agent-runtime/src/pi-release.json)。
 
 | Runtime 与固定版本 | 公开发现及真实调用路径 | 当前接入差额与验收边界 |
 | --- | --- | --- |
 | Codex `0.153.0`，官方 commit `41e22fee981a63b3698df7ed36bad393cda24715` | [app-server](https://github.com/openai/codex/blob/41e22fee981a63b3698df7ed36bad393cda24715/codex-rs/app-server/README.md)：`skills/extraRoots/set`、`skills/list`、`skills/changed`；`turn/start` 的结构化 `skill` 输入；`thread/read` 只读查询；`thread/compact/start` 原生压缩 | 优先路径见下文。没有把 CLI 斜杠清单当作通用命令 API。压缩参数只有 threadId，须证明原 Session 模型/Key 与本次冻结选择一致及现有屏障有效；否则拒绝压缩，交公共执行 owner 保留具体缺口 |
-| Claude 官方 `@anthropic-ai/claude-agent-sdk@0.3.246` | [固定发行类型](https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.246/sdk.d.ts) 的 `supportedCommands()`/`SlashCommand`；[官方 SDK 说明](https://code.claude.com/docs/en/agent-sdk/skills) 的命令提示及 `.claude/skills/<name>/SKILL.md` 原生加载 | Driver 始终使用 `settingSources: []`、隔离 HOME/config 和显式 `additionalDirectories`。无 Host 验证的 Applied root 时仍开放固定会话控制类命令（至少 `/compact`），但把其余 `supportedCommands()` 条目按 Skill 处理并不投影为命令；仅在 root 及其只读 Skill 文件通过当前目录校验后，才开放 Applied Skill，且同名条目不重复投影。逐项验证 `/compact`/Skill 与终态，不继承个人配置；`argumentHint` 不是参数 Schema，文档新行为须对照固定 SDK |
+| Claude 官方 `@anthropic-ai/claude-agent-sdk@0.3.246` | [固定发行类型](https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.246/sdk.d.ts) 的 `supportedCommands()`/`SlashCommand`；[官方 SDK 说明](https://code.claude.com/docs/en/agent-sdk/skills) 的命令提示及 `.claude/skills/<name>/SKILL.md` 原生加载 | 当前 Driver 传入 `settingSources: []`，隔离 HOME/config 并显式指定 `additionalDirectories`。项目说明加载存在缺口。正式配置须按 SDK 的项目来源从当前会话的项目目录或该 Agent 已绑定的只读文件加载说明，并验证其他主体的配置与凭据隔离。无 Host 验证的 Applied root 时仍开放固定会话控制类命令（至少 `/compact`），但把其余 `supportedCommands()` 条目按 Skill 处理并不投影为命令；仅在 root 及其只读 Skill 文件通过当前目录校验后，才开放 Applied Skill，且同名条目不重复投影。逐项验证 `/compact`/Skill 与终态，不继承个人配置；`argumentHint` 不是参数 Schema，文档新行为须对照固定 SDK |
 | OpenCode 官方 `1.18.30`，commit `3104c1428ec91f809e5ab86631300de41eb6952e`；ACP SDK `1.4.0` | [固定 ACP service](https://github.com/anomalyco/opencode/blob/3104c1428ec91f809e5ab86631300de41eb6952e/packages/opencode/src/acp/service.ts) 的 `available_commands_update` 合并命令/Skill；`session/prompt` 解析已知名称后调用原生 `session.command`，`compact` 使用原生 summarize | 原生目录含 Skill，但 ACP 展示未必携带完整来源/版本，须由受控装配核对。未知名称必须在平台拒绝；命令、Skill 真实 I/O 仍受 [Spec §10.13](SPEC-agent-infra-M1-engineering-architecture.md#1013-opencode-原生工具回执与来源) 与 [§10.14](SPEC-agent-infra-M1-engineering-architecture.md#1014-标准模板-session-sandbox-原生工具) 约束，目录通知不证明工具事实/执行屏障通过 |
-| Pi 官方 `@earendil-works/pi-coding-agent@0.86.0`，commit `ecac0a9c4edad3dac5d9f8b40e0c7db7a56471fc` | [固定 RPC 文档](https://github.com/earendil-works/pi/blob/ecac0a9c4edad3dac5d9f8b40e0c7db7a56471fc/packages/coding-agent/docs/rpc.md)：`get_commands` 返回来源；`prompt` 展开 `/skill:name`；`compact` 是独立 RPC。TUI-only 命令不在此目录 | 当前装配始终传 `--no-skills`；有已验证 Hub Skill 时按受控绝对路径追加 `--skill <path>`，并把 `enableSkillCommands` 设为 `true`；没有 Skill 时保持单独的 `--no-skills`。后续验证受控 Skill 根及实际展开；不开放任意 extension/包安装，不以 RPC response 或低层 `agent_end` 代替完整终态 |
+| Pi 官方 `@earendil-works/pi-coding-agent@0.86.0`，commit `ecac0a9c4edad3dac5d9f8b40e0c7db7a56471fc` | [固定 RPC 文档](https://github.com/earendil-works/pi/blob/ecac0a9c4edad3dac5d9f8b40e0c7db7a56471fc/packages/coding-agent/docs/rpc.md)：`get_commands` 返回来源；`prompt` 展开 `/skill:name`；`compact` 是独立 RPC。TUI-only 命令不在此目录 | 该版本的受控装配传入 `--no-skills`。有已验证 Hub Skill 时按受控绝对路径追加 `--skill <path>`，并把 `enableSkillCommands` 设为 `true`；没有 Skill 时保持单独的 `--no-skills`。后续验证受控 Skill 根及实际展开；不开放任意 extension/包安装，不以 RPC response 或低层 `agent_end` 代替完整终态 |
 
 Codex 的首个只读原生命令定义为“查看原生会话状态”：目录显式绑定 `thread/read`，不假称 CLI `/status`。Driver 只用当前 Conversation 已持久绑定的 threadId，禁用历史正文投影，只返回映射后的状态及读取时间；原生未装载不触发 resume。它证明真实原生查询闭环，不代替产生 Turn 的命令验收。
 
@@ -388,10 +386,9 @@ assembly 已通过 Invocation V3、Native V6 和 Driver V2 接通 state-changing
 
 Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，但不再是 Skill Hub 的权威模型。Skill Hub 的运行时投影遵循工程 Spec §11.6：Platform DB 保存 Skill Version 与 Agent Version 绑定，Platform Worker 消费不可变包对象版本、manifest、digest/signature 和只读策略，异步 materialize 到 Agent project 的 `.agents/skills/<name>` 并维护 `.agents/SKILLS.md`，再随受控 workspace 挂载到 Sandbox。`.magic/skills` 不属于本平台规范路径。固定 `extraRoot` 与 Hub root 的共存、同名冲突和显式迁移以 [ADR-0019 的路径决策](ADR-0019-magic-aligned-skill-hub.md#固定-extraroot-与-hub-agentskills-共存) 为准。
 
-每个 Conversation 独立 Runtime 进程只接收当前 Agent Version 已批准且同步成功的 Skill 根；调用前以 Runtime 实际返回的目录修订、enabled 状态、来源/版本、包摘要和已验证 Applied 绑定作为准入。Host 将能力 ID 解析为受控相对路径，向固定 Driver 传递已冻结版本与有界任务文本；路径不由 Web 提供，Runtime 不能静默下载、改写或替换 Skill。初始 Prompt 只包含有界 metadata，read_skills 按需读取正文和配套资源。受控工作区样本、真实包摘要、只读挂载、跨 Conversation 文件隔离、实际 Skill 加载和工具结果必须分别验证；上游接口存在不能证明本仓已完成装配或权限门禁。
+每个 Conversation 的独立 Runtime 进程只接收已核实来源并获准的只读 Skill 根。调用前复核 Runtime 实际返回的目录修订、enabled 状态和该来源冻结的绑定。Host 将能力 ID 解析为受控相对路径，向固定 Driver 传递已选内容标识与有界任务文本。路径不由 Web 提供，Runtime 不能静默下载、改写或替换 Skill。初始 Prompt 只包含有界 metadata，read_skills 按需读取正文和配套资源。受控工作区样本、真实包摘要、只读挂载、跨 Conversation 文件隔离、实际 Skill 加载和工具结果必须分别验证。
 
-显式调用按工程 Spec 记录 Driver 字节校验、原生接受与实际加载三种事实。调用入口冻结选中的 Skill Version
-和 Applied generation。Driver 使用公开的结构化 Skill 输入提交原 native Turn，并按工程 Spec 核对原生接受关联。
+显式调用按工程 Spec 记录 Driver 字节校验、原生接受与实际加载三种事实。Driver 使用公开的结构化 Skill 输入提交原 native Turn，并核对原生接受关联。
 加载证据由执行期采集接缝提供。
 证据定义与版本约束见 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界)
 和 [§11.6.4](SPEC-agent-infra-M1-engineering-architecture.md#1164-重放故障与证据边界)。
@@ -471,6 +468,16 @@ API 默认新建提交主体在目标 Agent 下的 Conversation；显式续接�
 首次 Connection OAuth 安装以当前 Session 为边界准备空 Host 入口；会话授权入口、安装投递 Grant
 及授权后可用时机分别遵循 [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)
 和[工程 Spec §13.5.6](SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)。
+
+#### 7.1.1 新会话的 Agent 维护文件
+
+Worker 在新会话冷启动或预留实例被领取时，按 [工程 Spec §10.1.2](SPEC-agent-infra-M1-engineering-architecture.md#1012-agent-维护终端与持久目录) 绑定当前 Agent 的维护目录。
+Worker 在准备会话时按文件系统的普通读取行为装配只读视图，记录实际读入内容的标识。创建或领取时间用于分配资源。Runtime 在第一次执行前将视图提供给模板，模板按自身约定使用文件。
+已有会话恢复时沿用原视图。业务写入留在原私有工作区，维护 Pod 重建后仍使用该 Agent 的维护目录。
+
+Host 将该视图中的 Agent 自有 Skill 作为独立只读来源加入当前会话的 Driver roots，发现、调用和恢复按 [工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界) 使用同一来源绑定。与固定部署包或 Hub 绑定同名时，按名称发现或调用该 Skill 均报告来源冲突。创建者可重命名自有项供下一个新会话使用。Hub 绑定未同步或已撤销时也不能借同名本地项取得原调用权限。
+只有可核实来源、已装配且模板支持的内容才可调用。脚本仅在业务会话执行身份下运行，文件不能覆盖受保护的 Harness 配置、凭据代理或调用授权。
+首轮验证分别回读维护文件与业务调用的实际结果，覆盖冷启动、领取前已修改的预热实例、跨 Agent 拒绝和维护端读取个人记忆被拒。
 
 ### 7.2 并发
 
@@ -958,7 +965,7 @@ before hook 提供 callID 本身不证明其与实际请求的关联；同参数
 
 | Driver | 启用的原生工具 | 审批与权限应答 | 工具事实来源 |
 | --- | --- | --- | --- |
-| Codex | 官方 lane 放行原生工具的声明与事件：命令执行、补丁与文件变更、列举与搜索、原生 Skill；供应商托管的 `web_search` 不作为 Sandbox 原生工具，随模型请求执行时按平台中介调用路径保存 intent、授权及结果或 unknown | 部署配置固定为不发起审批；若仍收到审批类 server request，只可能是越出 Sandbox 的提权请求，一律拒绝，不判为协议无效；`request_user_input` 回 JSON-RPC 错误 | 原生 item 的开始与完成通知（命令执行、文件变更、搜索、MCP 调用等）；`web_search` 使用模型调用事实 |
+| Codex | 官方 lane 放行原生工具的声明与事件：命令执行、补丁与文件变更、列举与搜索、原生 Skill；供应商托管的 `web_search` 不作为 Sandbox 原生工具，随模型请求执行时按平台中介调用路径保存 intent、授权及结果或 unknown | 部署配置固定为不发起审批；若仍收到审批类 server request，只可能是越出 Sandbox 的提权请求，一律拒绝，不判为协议无效。`request_user_input` 的平台交互入口待接入，当前 Driver 回 JSON-RPC 错误，此结果记为能力缺口 | 原生 item 的开始与完成通知（命令执行、文件变更、搜索、MCP 调用等）；`web_search` 使用模型调用事实 |
 | Claude SDK0.3.246/native2.1.246 | 固定 SDK release 的完整 native tool 目录；Bash 通过固定 Landlock 子边界准入；网络 tool 沿下述独立模型传输路径启用 | 文件路径与 shell 准入沿既有策略；网络直接 GET 受部署出站约束，内容处理辅助模型与 provider 请求都须独立模型准入；未知 native identity 不因平台 allowlist 被隐藏 | 本地工具由已确认原生回报形成 `sandbox-local` 事实；实际 tool identity 原样保留 |
 | OpenCode1.19.0（ACP） | 固定 ACP release 公告的完整 native catalog；shell 通过固定子边界，网络 tool 使用部署批准的 provider；模型 id 含 `gpt-` 且非 `oss`/`gpt-4` 时用 `apply_patch` 代替 edit/write | 平台不提供 ACP `fs`/`terminal`；按实际 native tool identity 与参数校验批准本 Conversation 操作，所有 patch 路径都须通过；webfetch 是直接 GET，不携带外部账号凭证 | ACP `tool_call`/`tool_call_update` 按 call ID 保留公告身份与终态；未列入旧映射的 native tool 仍透传 |
 | Pi0.99.0 | 固定 CLI 的完整 builtin/extension native tool；Bash 由 launcher/ABI 子边界提供，当前 Linux 镜像未装 PowerShell 时不伪造该能力 | 固定工作区文件策略与 shell 子进程边界；扩展缺失不得回退未包装的 builtin Bash | `tool_execution_start`/`tool_execution_end`，显示实际 native tool identity |

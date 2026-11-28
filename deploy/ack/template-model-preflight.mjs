@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 
-import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
+import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { activeCodexTrialImage } from "./active-codex-trial.ts";
 import assert from "node:assert/strict";
 import { createHash, createHmac, createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import { workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
-import { templatePreflightValidationReceipt } from "./template-validation.mjs";
-import { templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
+import { readSingleAgentTemplateValidationInput, templatePreflightValidationReceipt } from "./template-validation.mjs";
+import { standardTemplateDefinitionsV1, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
+import { privateBytes } from "./private-input.ts";
 
 import {addPiCompanion} from "../../apps/platform-worker/src/pi-pod.ts";
 
@@ -129,9 +130,10 @@ const run = (args, input, timeout) =>
 
 export function validateTemplatePreflightJob(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("JOB_INVALID");
+	if (!validCompanionCpuLimit(value.templateId, value.transport, value.companionCpuLimitPercent)) throw new Error("PREFLIGHT_TRANSPORT_INVALID");
 	const allowed = new Set([
 		"schemaVersion", "scope", "kubeconfig", "namespace", "sourceCommit", "templateId", "driver",
-		"protocol", "transport", "operatorApprovalRef", "worktree", "outputDirectory", "imageReference", "imageDigest",
+		"protocol", "transport", "companionCpuLimitPercent", "operatorApprovalRef", "worktree", "outputDirectory", "imageReference", "imageDigest",
 		"modelId", "modelOptionId", "reasoningLevel", "configurationRevision", "runtimeConfigVersion",
 		"approvedRelayOrigin", "grantPrivateKeyFile", "runtimeServiceTokenFile", "relayKeyFile",
 		"expectedResourceLimits", "expectedNodePrefix", "expectedReply", "placement", "imagePullSecret",
@@ -391,7 +393,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 				{ name: "AGENT_INFRA_RUNTIME_NAMESPACE", valueFrom: { fieldRef: { apiVersion: "v1", fieldPath: "metadata.namespace" } } });
 		}
 		if (!job.resourceProfileRef) throw new Error("PI_POD_RESOURCE_PROFILE_REQUIRED");
-		addPiCompanion(pod.spec,"data",controlResources(job),job.templateId);
+		addPiCompanion(pod.spec,"data",controlResources(job),job.templateId,job.companionCpuLimitPercent);
 	}
 	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet")
 		pod.metadata.annotations = { "k8s.aliyun.com/eci-auto-imc": "false" };
@@ -515,8 +517,45 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	return { ...network, observedExecutorResources: structuredClone(observed.spec.containers[1].resources), observedInitResources: structuredClone(observed.spec.initContainers[0].resources), storageClassName: pvc.spec.storageClassName, pvcUidSha256: createHash("sha256").update(pvc.metadata.uid).digest("hex") };
 }
 
-async function main(inputPath, trialRequested) {
-	const job = validateTemplatePreflightJob(JSON.parse(await privateFile(inputPath, "JOB")));
+/**
+ * Run a deployment-owned job once, then read the two files produced by that run.
+ * @param {string} jobFile
+ * @param {{context: import("../../packages/model-catalog/dist/index.mjs").TemplateValidationContextV1,
+ * kubeconfig: string, templateId: string, driver: string, imageDigest: string, modelId: string,
+ * configurationRevision: string, transport?: string, companionCpuLimitPercent?: number}} expected
+ * @param {string} attemptDir Private directory owned by the publisher.
+ * @param {string} expectedJobSha256 Deployment's digest of the original job file.
+ * @param {() => Promise<boolean>} [claimPublication] Reserve the original release immediately before creating runtime resources.
+ */
+export async function runSingleAgentTemplatePreflight(jobFile, expected, attemptDir, expectedJobSha256, claimPublication) {
+	const context = templateValidationContextV1Schema.parse(expected.context);
+	const { kubeconfig, templateId, driver, imageDigest, modelId, configurationRevision, transport, companionCpuLimitPercent } = expected;
+	const bytes = await privateBytes(jobFile);
+	assert(createHash("sha256").update(bytes).digest("hex") === expectedJobSha256, "PREFLIGHT_JOB_HASH_INVALID");
+	const job = validateTemplatePreflightJob(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+	assert.deepEqual(job.validationContext, context, "PREFLIGHT_TARGET_INVALID");
+	assert(standardTemplateDefinitionsV1.some((definition) => definition.templateId === templateId && definition.driver === driver) &&
+		job.kubeconfig === kubeconfig && job.templateId === templateId && job.driver === driver &&
+		job.imageReference === `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-${templateId}@${imageDigest}` &&
+		job.imageDigest === imageDigest && job.modelId === modelId && job.configurationRevision === configurationRevision &&
+		job.transport === transport && job.companionCpuLimitPercent === companionCpuLimitPercent, "PREFLIGHT_JOB_BINDING_INVALID");
+	assert(isAbsolute(attemptDir), "PREFLIGHT_OUTPUT_NOT_PRIVATE");
+	const stat = await lstat(attemptDir);
+	assert(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, "PREFLIGHT_OUTPUT_NOT_PRIVATE");
+	const outputDirectory = await mkdtemp(join(await realpath(attemptDir), "template-run-"));
+	if (await runTemplatePreflight({ ...job, outputDirectory }, false, true, claimPublication) === false) return;
+	const validationFile = join(outputDirectory, `template-validation-${templateId}.candidate.json`);
+	const preflightFile = join(outputDirectory, "template-model-validation.receipt.json");
+	const expectations = {
+		schemaVersion: 1, sourceSha: context.sourceCommit, minValidityMs: 60_000,
+		templates: [{ templateId, driver, imageDigest, configurationRevision, modelId,
+			transport, companionCpuLimitPercent, validationFile, preflightFile }],
+	};
+	const input = await readSingleAgentTemplateValidationInput(expectations, templateId, context);
+	return { ...input, expectations, outputDirectory };
+}
+
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication) {
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	if (trialImage)
@@ -558,6 +597,7 @@ async function main(inputPath, trialRequested) {
 		.update(`agent-infra-container-boundary-v1\0${name}`)
 		.digest("base64url");
 	const attestationFile = join(job.outputDirectory, `.attestation-${owner}`);
+	const serviceTokenFile = join(job.outputDirectory, `.service-token-${owner}`);
 	const modelCredentialFile = join(job.outputDirectory, `.model-credential-${owner}`);
 	const relayOrigin = new URL(job.approvedRelayOrigin).origin;
 	const modelEndpoint = job.protocol === "openai-responses-v1" ? `${relayOrigin}/v1` : relayOrigin;
@@ -585,12 +625,14 @@ async function main(inputPath, trialRequested) {
 		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });
 		await rename(pending, identityFile);
 	};
-	if (pvc) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
+	const trackOwnedResources = pvc !== undefined || singleAgent;
+	if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
 	try {
+		await writeFile(serviceTokenFile, serviceToken, { mode: 0o600, flag: "wx" });
 		await writeFile(attestationFile, binding ? codexSessionExecutorAttestationV1(binding, serviceToken) : attestation, { mode: 0o600, flag: "wx" });
 		if (!job.transport) await writeFile(modelCredentialFile, modelCredential, { mode: 0o600, flag: "wx" });
-		const secret = run([...kubeArgs, "create", "secret", "generic", secretName, `--from-file=service-token=${job.runtimeServiceTokenFile}`, `--from-file=attestation=${attestationFile}`, ...(job.transport ? [] : [`--from-file=model-credential=${modelCredentialFile}`]), "--dry-run=client", "-o", "json"]);
-		if (pvc) {
+		const secret = run([...kubeArgs, "create", "secret", "generic", secretName, `--from-file=service-token=${serviceTokenFile}`, `--from-file=attestation=${attestationFile}`, ...(job.transport ? [] : [`--from-file=model-credential=${modelCredentialFile}`]), "--dry-run=client", "-o", "json"]);
+		if (trackOwnedResources) {
 			const createOwned = async (object) => {
 				identities.set(object.kind, { kind: object.kind, name, uid: null, state: "create-attempted" });
 				await persistIdentities();
@@ -603,13 +645,14 @@ async function main(inputPath, trialRequested) {
 			};
 			const secretObject = JSON.parse(secret);
 			secretObject.metadata = { name, namespace: job.namespace, labels: pod.metadata.labels };
+			if (claimPublication && !await claimPublication()) return false;
 			await createOwned(secretObject);
-			const createdAccount = await createOwned(serviceAccount);
-			serviceAccount.metadata.uid = createdAccount.metadata.uid;
-			const createdPolicy = await createOwned(networkPolicy);
-			networkPolicy.metadata.uid = createdPolicy.metadata.uid;
-			const createdPvc = await createOwned(pvc);
-			pvc.metadata.uid = createdPvc.metadata.uid;
+			if (pvc) {
+				for (const resource of [serviceAccount, networkPolicy, pvc]) {
+					const created = await createOwned(resource);
+					resource.metadata.uid = created.metadata.uid;
+				}
+			}
 			const createdPod = await createOwned(pod);
 			pod.metadata.uid = createdPod.metadata.uid;
 		} else {
@@ -661,16 +704,16 @@ async function main(inputPath, trialRequested) {
 			reasoningLevel: job.reasoningLevel, runtimeConfigVersion: job.runtimeConfigVersion,
 			configurationRevision: job.configurationRevision, grantIssuer: "ack-template-validation",
 			workerId: "ack-template-validator", grantKeyId: "ack-validation-v1",
-			grantPrivateKeyFile: job.grantPrivateKeyFile, runtimeServiceTokenFile: job.runtimeServiceTokenFile,
+			grantPrivateKeyFile: job.grantPrivateKeyFile, runtimeServiceTokenFile: serviceTokenFile,
 			relayKeyFile: job.relayKeyFile, outputDirectory: job.outputDirectory,
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
-			transport: job.transport, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
+			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
 			...(job.resourceProfileRef === undefined ? {} : { resources: controlResources(job) }),
 			expectedReply: job.expectedReply ?? "READY", runtimeModuleSha256: actualModuleHash,
 			...(binding ? { sessionExecutorBinding: binding, runtimeDataDirectory: "/workspace/runtime" } : {}),
 		};
 		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: "inherit" });
+		const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: singleAgent ? "ignore" : "inherit" });
 		const code = await new Promise((resolve, reject) => {
 			child.once("error", reject);
 			child.once("exit", (value) => resolve(value ?? 1));
@@ -717,13 +760,11 @@ async function main(inputPath, trialRequested) {
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
 		}) + "\n", { mode: 0o600, flag: "wx" });
-		process.stdout.write(JSON.stringify({ schemaVersion: 1, kind: "ack-template-preflight", templateId: job.templateId, status: "passed" }) + "\n");
 	} finally {
 		portForward?.kill("SIGTERM");
-		await unlink(generatedJob).catch(() => {});
-		await unlink(attestationFile).catch(() => {});
-		await unlink(modelCredentialFile).catch(() => {});
-		if (pvc) {
+		const privateFiles = [generatedJob, serviceTokenFile, attestationFile, modelCredentialFile];
+		const removed = await Promise.allSettled(privateFiles.map((file) => rm(file, { force: true })));
+		if (trackOwnedResources) {
 			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
 			// An unknown create response cannot justify removing the network boundary around a possibly running Pod.
 			const uncertainPod = identities.has("Pod") && !owned.has("Pod");
@@ -737,7 +778,7 @@ async function main(inputPath, trialRequested) {
 					assert.equal(object.metadata?.uid, owned.get(kind), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 					assert.equal(object.metadata?.labels?.["agent-infra.validation-owner"], owner, "PREFLIGHT_CLEANUP_OWNER_DRIFT");
 					run([...kubeArgs, "delete", "--raw", `${kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1"}/namespaces/${job.namespace}/${plural}/${name}`, "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion } }));
-					if (kind !== "Secret") run([...kubeArgs, "wait", "--for=delete", `${plural}/${name}`, "--timeout=60s"], undefined, 65_000);
+					if (kind !== "Secret" || singleAgent) run([...kubeArgs, "wait", "--for=delete", `${plural}/${name}`, "--timeout=60s"], undefined, 65_000);
 					identities.get(kind).state = "deleted";
 					await persistIdentities();
 				} catch {
@@ -753,6 +794,7 @@ async function main(inputPath, trialRequested) {
 			try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
 			try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
 		}
+		if (removed.some((result) => result.status === "rejected")) throw new Error("PREFLIGHT_CLEANUP_FAILED");
 	}
 }
 
@@ -761,7 +803,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	if (!path) throw new Error("JOB_REQUIRED");
 	const scope = process.argv[3];
 	assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial"), "PREFLIGHT_TRIAL_JOB_INVALID");
-	await main(path, scope === "--codex-trial");
+	const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
+	await runTemplatePreflight(job, scope === "--codex-trial");
+	process.stdout.write(JSON.stringify({ schemaVersion: 1, kind: "ack-template-preflight", templateId: job.templateId, status: "passed" }) + "\n");
 } catch (error) {
 	process.stderr.write(`${error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "ACK_TEMPLATE_PREFLIGHT_FAILED"}\n`);
 	process.exitCode = 1;

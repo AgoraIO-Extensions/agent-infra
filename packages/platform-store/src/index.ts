@@ -181,6 +181,7 @@ export { PostgresEvaluationTaskAuthorityV1 } from "./evaluation-task-authority.j
 export {
 	ExternalServiceConflict,
 	ExternalServiceStore,
+	PersonalRuntimeForbidden,
 } from "./external-services.js";
 export { PostgresFileLimitDeclarationStoreV1 } from "./file-limit-declarations.js";
 export { PostgresFileStoreV1 } from "./files.js";
@@ -322,6 +323,7 @@ export {
 	openPostgresWorkloadReconciliationStoreV1,
 	openPostgresWorkloadStateReaderV1,
 	type PostgresWorkloadStateReaderV1,
+	verifiedSessionDeploymentV1,
 } from "./workload-reconciliation.js";
 export { PostgresWorkspaceSnapshotBindingStoreV1 } from "./workspace-snapshot-bindings.ts";
 export {

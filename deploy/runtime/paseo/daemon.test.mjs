@@ -17,6 +17,7 @@ test("only the bound Pi harness receives its scoped environment", () => {
 		env: {
 			HOME: "/session/home",
 			AGENT_INFRA_PI_MODEL_TOKEN: "scoped",
+			AGENT_INFRA_PI_SKILL_READER: "http://127.0.0.1:4000/pi/skill-read",
 			AGENT_INFRA_RUNTIME_SERVICE_TOKEN: "host-only",
 			PASEO_PASSWORD: "host-only",
 		},
@@ -24,6 +25,7 @@ test("only the bound Pi harness receives its scoped environment", () => {
 	assert.deepEqual(config.providerOverrides.pi.env, {
 		HOME: "/session/home",
 		AGENT_INFRA_PI_MODEL_TOKEN: "scoped",
+		AGENT_INFRA_PI_SKILL_READER: "http://127.0.0.1:4000/pi/skill-read",
 	});
 	assert.deepEqual(config.auth, { password: "hashed" });
 	assert.equal(config.mcpInjectIntoAgents, false);
@@ -45,6 +47,35 @@ test("Codex receives only the Session proxy token and never another provider or 
 	assert.equal(config.providerOverrides.pi.enabled, false);
 	assert.equal(config.providerOverrides.claude.enabled, false);
 	assert.deepEqual(Object.keys(config.agentProviderSettings), ["codex"]);
+});
+
+test("Claude receives only its Session Messages proxy environment", () => {
+	const config = privateDaemonConfig({
+		home: "/state",
+		socketPath: "/run/private/socket",
+		passwordHash: "hashed",
+		provider: "claude",
+		model: "routed-claude",
+		levels: ["high"],
+		appendSystemPrompt: "Use the saved weekly report headings.",
+		command: ["/app/node_modules/@anthropic-ai/claude-agent-sdk/cli.js"],
+		env: {
+			CLAUDE_CONFIG_DIR: "/session/config",
+			ANTHROPIC_BASE_URL: "http://127.0.0.1:4000",
+			ANTHROPIC_AUTH_TOKEN: "local-proxy-token",
+			AGENT_INFRA_RUNTIME_SERVICE_TOKEN: "host-only",
+		},
+	});
+	assert.deepEqual(config.providerOverrides.claude.env, {
+		CLAUDE_CONFIG_DIR: "/session/config",
+		ANTHROPIC_BASE_URL: "http://127.0.0.1:4000",
+		ANTHROPIC_AUTH_TOKEN: "local-proxy-token",
+	});
+	assert.equal(config.providerOverrides.claude.enabled, true);
+	assert.equal(config.appendSystemPrompt, "Use the saved weekly report headings.");
+	assert.deepEqual(config.providerOverrides.claude.models, [{id:"routed-claude",label:"routed-claude",isDefault:true,thinkingOptions:[{id:"high",label:"high"}]}]);
+	assert.equal(config.providerOverrides.pi.enabled, false);
+	assert.deepEqual(Object.keys(config.agentProviderSettings), ["claude"]);
 });
 
 test("OpenCode runs as the only enabled provider through Generic ACP", () => {

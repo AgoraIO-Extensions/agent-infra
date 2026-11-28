@@ -101,6 +101,7 @@ import {
 	appendTurnOperationFactV1,
 	isTurnResultPublicationV1,
 	publishTurnOperationFactsV1,
+	sandboxLocalToolId,
 	settleTurnResultPublicationV1,
 	type TurnResultPublicationV1,
 } from "./turn-result-publication.js";
@@ -205,6 +206,8 @@ export interface SessionRuntimeDriverOptions {
 	) => Promise<RuntimeExternalActionAuthorizationResult | undefined>;
 }
 export interface NativeSessionOptions {
+	/** True for a normal submitted message, never an explicitly selected native capability. */
+	readonly ordinaryTurn?: true;
 	readonly openCodeReview?: {
 		onSubmit(): void;
 		command: RuntimeNativeCommandCommandV2;
@@ -256,6 +259,7 @@ export interface NativeSessionOptions {
 }
 export interface NativeSession {
 	nativeId: string;
+	assertUnambiguousSkill?(name?: string): void;
 	/**
 	 * Negotiated image input support for this Session. `false` means the native
 	 * Session explicitly refused structured image content, for example an ACP
@@ -309,6 +313,7 @@ export interface NativeSession {
 		session: NativeSessionOptions,
 		authority: RuntimeNativeMetadataReadContextV1,
 		onSubmit: () => void,
+		command?: RuntimeNativeCommandCommandV2,
 	): Promise<{ stopReason: string }>;
 }
 
@@ -327,6 +332,9 @@ interface Binding {
 	sessionGeneration: number;
 }
 interface Operation {
+	/** Older Drivers treat this digest-bound entry as unknown and cannot resend it. */
+	nativeCommandNotSubmitted?: true;
+	nativeCommandRefusalReason?: "authorization_expired";
 	key: string;
 	digest: string;
 	record?: RuntimeDriverOperationRecord;
@@ -383,25 +391,20 @@ function appendUnknownOperationFacts(
 	const now = new Date().toISOString();
 	for (const fact of facts) {
 		if (fact.phase === "unknown") continue;
-		appendTurnOperationFactV1(
-			turn,
-			RuntimeOperationFactV2Schema.parse({
-				...fact,
-				phase: "unknown",
-				finishedAt: now,
-				...(fact.startedAt
-					? {
-							durationMs: Math.max(
-								0,
-								Date.parse(now) - Date.parse(fact.startedAt),
-							),
-						}
-					: {}),
-				failureCode: "recovery_unconfirmed",
-			}),
-			journal,
-			cursorPrefix,
-		);
+		const recovery: RuntimeOperationFactV2 = {
+			...fact,
+			phase: "unknown",
+			failureCode: "recovery_unconfirmed",
+		};
+		if (!sandboxLocalToolId(fact)) {
+			recovery.finishedAt = now;
+			if (fact.startedAt)
+				recovery.durationMs = Math.max(
+					0,
+					Date.parse(now) - Date.parse(fact.startedAt),
+				);
+		}
+		appendTurnOperationFactV1(turn, recovery, journal, cursorPrefix);
 	}
 }
 function hasUnknownStatusEvent(turn: Turn) {
@@ -457,6 +460,18 @@ function conflict(): never {
 		"Runtime operation conflicts with the original request",
 		409,
 	);
+}
+function nativeCommandRefusal(
+	command: RuntimeNativeCommandCommandV2,
+	reason?: Operation["nativeCommandRefusalReason"],
+) {
+	return result(command, command.nativeSessionRef, {
+		outcome: "rejected",
+		code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+		message: "Native command was not submitted",
+		...(reason ? { reason } : {}),
+		retryable: false,
+	});
 }
 const unknownResult = {
 	outcome: "unknown",
@@ -553,6 +568,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					autoCompactionVersion: native.setAutoCompaction
 						? options.nativeCommandSourceVersion
 						: undefined,
+					compactProvider:
+						options.cursorPrefix === "claude" && native.compact
+							? "claude"
+							: undefined,
 					compactVersion: native.compact
 						? options.nativeCommandSourceVersion
 						: undefined,
@@ -600,6 +619,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	createNativeSkillCommand(command: RuntimeNativeSkillCommandV1) {
+		this.handles
+			.get(command.nativeSessionRef)
+			?.native.assertUnambiguousSkill?.(command.capabilityName);
 		if (!command.packageDigest || !command.manifestDigest)
 			nativeSkillUnsupported();
 		if (!this.options.nativeSkillPrompt || !this.options.skillDirectory)
@@ -654,6 +676,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	resolveNativeSkillBinding(input: RuntimeNativeSkillBindingRequestV1) {
+		this.handles
+			.get(input.nativeSessionRef)
+			?.native.assertUnambiguousSkill?.(input.capabilityName);
 		if (!this.options.skillDirectory) nativeSkillUnsupported();
 		const entry = this.options.skillDirectory
 			.findSkills()
@@ -686,6 +711,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		file: DurableJsonFile<Session>,
 		executionId: string,
 		input: RuntimeOperationFactV2,
+		localTool = false,
 	): Promise<void> {
 		const fact = RuntimeOperationFactV2Schema.parse(input);
 		await file.update((state) => {
@@ -698,7 +724,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					"Runtime operation fact is no longer current",
 					409,
 				);
-			appendTurnOperationFactV1(turn, fact, state, this.options.cursorPrefix);
+			appendTurnOperationFactV1(
+				turn,
+				fact,
+				state,
+				this.options.cursorPrefix,
+				localTool,
+			);
 		});
 		for (const wake of this.waiters.get(file.read().binding.ref) ?? []) wake();
 	}
@@ -998,6 +1030,20 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						!key[1]
 					)
 						unavailable();
+					if (
+						operation.nativeCommandNotSubmitted !== undefined &&
+						(operation.nativeCommandNotSubmitted !== true ||
+							key[0] !== "native-command" ||
+							operation.record !== undefined ||
+							state.turns.some((turn) => turn.operationKey === operation.key))
+					)
+						unavailable();
+					if (
+						operation.nativeCommandRefusalReason !== undefined &&
+						(!operation.nativeCommandNotSubmitted ||
+							operation.nativeCommandRefusalReason !== "authorization_expired")
+					)
+						unavailable();
 					operationKeys.add(operation.key);
 					if (operation.record) {
 						const record = (
@@ -1082,21 +1128,26 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					}
 					const operationFacts = turn.operationFacts ?? [];
 					if (!Array.isArray(operationFacts)) unavailable();
-					const factKeys = new Set<string>();
 					const latestFacts = new Map<string, RuntimeOperationFactV2>();
 					for (const rawFact of operationFacts) {
 						const fact = RuntimeOperationFactV2Schema.parse(rawFact);
 						const key = JSON.stringify([fact.operationRef, fact.attemptRef]);
-						if (factKeys.has(key)) {
-							const previous = latestFacts.get(key);
+						const previous = latestFacts.get(key);
+						const localTool = sandboxLocalToolId(fact);
+						if (previous) {
 							if (
-								!previous ||
 								(previous.phase !== "intent" && previous.phase !== "started") ||
-								(fact.phase === "intent" && previous.phase !== "intent")
+								(fact.phase === "intent" && previous.phase !== "intent") ||
+								sandboxLocalToolId(previous) !== localTool ||
+								(localTool && fact.phase === "started")
 							)
 								unavailable();
-						} else if (fact.phase !== "intent") unavailable();
-						factKeys.add(key);
+						} else if (
+							fact.phase !== "intent" &&
+							!(localTool && fact.phase === "started")
+						) {
+							unavailable();
+						}
 						latestFacts.set(key, fact);
 					}
 					if (corrected) {
@@ -1720,21 +1771,35 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		return content;
 	}
 	/**
-	 * Roll back the durable Turn admitted for an attachment request whose File
-	 * Grant lapsed before the native boundary. Nothing was dispatched, so the
-	 * request must not stay recorded as an unknown Turn that may have run.
+	 * Release an undispatched Turn. A native command may have already returned
+	 * unknown to the Host, so keep its definitive refusal for original-operation lookup.
 	 */
 	private async discardTurn(
 		file: DurableJsonFile<Session>,
 		command: Submit | RuntimeNativeCommandCommandV2,
+		refusalReason?: Operation["nativeCommandRefusalReason"],
 	) {
 		await file.update((state) => {
 			state.turns = state.turns.filter(
 				(turn) => turn.executionId !== command.executionId,
 			);
-			state.operations = state.operations.filter(
-				(entry) => entry.key !== operationKey(command),
-			);
+			if (command.kind === "native-command") {
+				const operation = state.operations.find(
+					(entry) => entry.key === operationKey(command),
+				);
+				if (
+					!operation ||
+					operation.digest !== digest(command) ||
+					operation.record
+				)
+					conflict();
+				operation.nativeCommandNotSubmitted = true;
+				if (refusalReason) operation.nativeCommandRefusalReason = refusalReason;
+			} else {
+				state.operations = state.operations.filter(
+					(entry) => entry.key !== operationKey(command),
+				);
+			}
 		});
 	}
 	private async submit(
@@ -2000,6 +2065,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			| undefined;
 		try {
 			const sessionOptions: NativeSessionOptions = {
+				...(command.kind === "submit-turn" &&
+				!("nativeSkill" in command && command.nativeSkill)
+					? { ordinaryTurn: true as const }
+					: {}),
 				...(command.kind === "native-command" && reviewAuthority
 					? {
 							openCodeReview: {
@@ -2061,7 +2130,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				...(resolveModelCredential ? { resolveModelCredential } : {}),
 				...(browser ? { browser } : {}),
 				recordOperationFact: async (fact) => {
-					await this.recordFact(file, command.executionId, fact);
+					await this.recordFact(
+						file,
+						command.executionId,
+						fact,
+						!!sandboxLocalToolId(fact),
+					);
 					if (
 						fact.kind === "model" &&
 						["intent", "started"].includes(fact.phase)
@@ -2347,11 +2421,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						);
 					admitted();
 				}
-			} catch (error) {
+			} catch {
 				if (!dispatched && command.kind === "native-command") {
-					preDispatchFailure = true;
 					await this.discardTurn(file, command);
-					preDispatchDiscarded = { error };
 					return;
 				}
 				if (!unknownHold && !unknownMarking)
@@ -2379,12 +2451,15 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			);
 		if (preDispatchFailure) unavailable();
 		if (unknownHold) return result(command, ref, unknownResult);
-		return (
-			file
-				.read()
-				.operations.find((entry) => entry.key === operationKey(command))
-				?.record ?? result(command, ref, unknownResult)
-		);
+		const previous = file
+			.read()
+			.operations.find((entry) => entry.key === operationKey(command));
+		if (
+			previous?.nativeCommandNotSubmitted &&
+			command.kind === "native-command"
+		)
+			return nativeCommandRefusal(command);
+		return previous?.record ?? result(command, ref, unknownResult);
 	}
 
 	private async executeNativeCommand(
@@ -2478,8 +2553,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								},
 							};
 							if (
+								this.options.cursorPrefix === "claude" ||
 								JSON.stringify(handle.selection) !==
-								JSON.stringify(command.selection)
+									JSON.stringify(command.selection)
 							) {
 								this.handles.delete(ref);
 								await handle.native.close();
@@ -2488,9 +2564,14 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								this.handles.set(ref, handle);
 							}
 							if (!handle.native.compact) nativeSkillUnsupported();
-							return handle.native.compact(compactSession, authority, () => {
-								submitted = true;
-							});
+							return handle.native.compact(
+								compactSession,
+								authority,
+								() => {
+									submitted = true;
+								},
+								command,
+							);
 						}
 						if (!handle.native.setAutoCompaction) nativeSkillUnsupported();
 						return handle.native.setAutoCompaction(
@@ -2563,6 +2644,33 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					(turn) => turn.executionId !== command.executionId,
 				);
 			});
+		// Only the Host's original business authority can prove expiry. A provider
+		// error or a timeout alone cannot establish that the native send was refused.
+		const beforeSendFailure = async (error: unknown) => {
+			if (
+				command.schemaVersion === 2 &&
+				command.capabilityName === "compact" &&
+				this.options.cursorPrefix === "claude" &&
+				authority
+			) {
+				try {
+					authority.assertCurrent();
+				} catch (denial) {
+					if (
+						denial instanceof Error &&
+						"code" in denial &&
+						denial.code === "RUNTIME_GRANT_INVALID" &&
+						"diagnostic" in denial &&
+						denial.diagnostic === "operation-business-expired"
+					) {
+						await this.discardTurn(file, command, "authorization_expired");
+						return nativeCommandRefusal(command, "authorization_expired");
+					}
+				}
+			}
+			await discardReservation();
+			throw error;
+		};
 		try {
 			if (command.schemaVersion === 2) {
 				if (!authority || !this.readNativeMetadataV2) nativeSkillUnsupported();
@@ -2585,8 +2693,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				authority.assertCurrent();
 			} else await this.assertNativeCommandBinding(handle, command);
 		} catch (error) {
-			await discardReservation();
-			throw error;
+			return beforeSendFailure(error);
 		}
 		const run = async () => {
 			try {
@@ -2613,10 +2720,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					status,
 				});
 			} catch (error) {
-				if (!submitted) {
-					await discardReservation();
-					throw error;
-				}
+				if (!submitted) return beforeSendFailure(error);
 				await this.status(file, command.executionId, "unknown").catch(() => {});
 				return this.resolve(file, command, unknownResult);
 			}
@@ -2627,7 +2731,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				() => {},
 				() => {},
 			);
-			await Promise.race([admission.promise, completion]);
+			const completed = await Promise.race([admission.promise, completion]);
+			if (completed) return completed;
 			return (
 				file
 					.read()
@@ -2906,6 +3011,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		previous: Operation,
 	) {
 		if (
+			previous.nativeCommandNotSubmitted &&
+			command.kind === "native-command" &&
+			command.schemaVersion === 2
+		)
+			return nativeCommandRefusal(command, previous.nativeCommandRefusalReason);
+		if (
 			(command.kind !== "submit-turn" &&
 				!(command.kind === "native-command" && command.schemaVersion === 2)) ||
 			(previous.record && previous.record.result.outcome !== "unknown")
@@ -2927,6 +3038,41 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				status: command.kind === "native-command" ? turn.status : "running",
 			});
 	}
+	async recordExpiredNativeCommand(command: RuntimeNativeCommandCommandV2) {
+		if (
+			this.options.cursorPrefix !== "claude" ||
+			!this.options.paseoCommandDiscovery ||
+			command.capabilityName !== "compact" ||
+			this.closed
+		)
+			return;
+		const binding = await this.binding(command, false);
+		if (!binding || binding.ref !== command.nativeSessionRef) return;
+		return this.exclusive(binding.ref, async () => {
+			const file = await this.file(binding);
+			return file.update(
+				(state) => {
+					const key = operationKey(command);
+					if (
+						this.closed ||
+						state.cancelled ||
+						state.operations.some((entry) => entry.key === key) ||
+						state.turns.some((turn) => turn.executionId === command.executionId)
+					)
+						return;
+					state.operations.push({
+						key,
+						digest: digest(command),
+						nativeCommandNotSubmitted: true,
+						nativeCommandRefusalReason: "authorization_expired",
+					});
+					return nativeCommandRefusal(command, "authorization_expired");
+				},
+				{ skipUnchanged: true },
+			);
+		});
+	}
+
 	async lookupOperation(
 		command: RuntimeDriverCommand,
 	): Promise<RuntimeDriverLookup> {
@@ -3057,7 +3203,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				(this.options.openCodeReviewVersion &&
 					command.capabilityName === "review" &&
 					command.parameters === "") ||
-				(this.options.cursorPrefix === "codex" &&
+				((this.options.cursorPrefix === "codex" ||
+					this.options.cursorPrefix === "claude") &&
 					command.capabilityName === "compact" &&
 					command.parameters === "") ||
 				(command.capabilityName === "autocompact" &&
@@ -3218,6 +3365,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			assertCurrent();
 		};
 		await revalidate();
+		handle.native.assertUnambiguousSkill?.();
 		const entries = directory.findSkills().map((entry) => ({ ...entry }));
 		await revalidate();
 		return { generationId, entries };
@@ -3260,6 +3408,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			throw new RuntimeSkillDirectoryErrorV1();
 		}
 		assertCurrent();
+		handle.native.assertUnambiguousSkill?.(name);
 		const bytes = await boundedRuntimeSkillRead({
 			pending: directory.readSkill(name, relativePath),
 			signal: read.signal,

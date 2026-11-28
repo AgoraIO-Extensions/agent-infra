@@ -51,6 +51,7 @@ describe("platform-store package surface", () => {
 			"LegacyTaskMigrationError",
 			"OidcBindingError",
 			"OutboxStoreError",
+			"PersonalRuntimeForbidden",
 			"PlatformAuditQueryError",
 			"PlatformUserDisableError",
 			"PostgresAgentConfigurationQueryV1",
@@ -171,6 +172,7 @@ describe("platform-store package surface", () => {
 			"runtimeSafetyEvidenceDigestV1",
 			"storeSlowQueryThresholdMs",
 			"validateWecomSetupCredentialRecordV1",
+			"verifiedSessionDeploymentV1",
 		]);
 		expect(surface.PostgresPersonalRelayKeyStoreV1).toBeTypeOf("function");
 

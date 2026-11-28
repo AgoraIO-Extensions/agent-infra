@@ -2,9 +2,12 @@ import { constants } from "node:fs";
 import {
 	access,
 	glob,
+	lstat,
 	mkdir,
+	open,
 	readdir,
 	readFile,
+	realpath,
 	stat,
 	writeFile,
 } from "node:fs/promises";
@@ -18,8 +21,10 @@ import {
 	createReadToolDefinition,
 	createWriteToolDefinition,
 	type ExtensionAPI,
+	type ReadOperations,
 } from "@earendil-works/pi-coding-agent";
 import { createPiNativeShellTool } from "./pi-shell.js";
+import { piProjectReadTitle } from "./pi-tools.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
 import {
 	workspaceDirectoryAllowed,
@@ -117,6 +122,52 @@ export function piBrowserMcpConfiguration(
 	};
 }
 
+async function guardWorkspaceFile(workspace: string, path: string) {
+	if (
+		!(await workspacePathAllowed(workspace, join(workspace, ".memory"), path))
+	)
+		throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+}
+
+/** The official Read tool invokes these operations with its resolved filesystem path. */
+export function piWorkspaceReadOperations(
+	workspace: string,
+	dispatch?: PiWorkspaceToolOptionsV1["onFileDispatch"],
+): ReadOperations {
+	return {
+		async access(path) {
+			await guardWorkspaceFile(workspace, path);
+			await dispatch?.({ operation: "access", path });
+			await access(path, constants.R_OK);
+		},
+		async readFile(path) {
+			await guardWorkspaceFile(workspace, path);
+			await dispatch?.({ operation: "read", path });
+			const file = await open(
+				path,
+				constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+			);
+			try {
+				const opened = await file.stat();
+				const current = await lstat(path);
+				if (
+					!opened.isFile() ||
+					opened.nlink !== 1 ||
+					opened.dev !== current.dev ||
+					opened.ino !== current.ino ||
+					(await realpath(path)) !== path ||
+					(process.platform === "linux" &&
+						(await realpath(`/proc/self/fd/${file.fd}`)) !== path)
+				)
+					throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+				return await file.readFile();
+			} finally {
+				await file.close();
+			}
+		},
+	};
+}
+
 /** Keep Pi's own argument parsing, mutation queue and text handling. Enforce the
  * boundary in its supported filesystem operations, after all path transformations. */
 export function createPiWorkspaceTools(
@@ -130,28 +181,23 @@ export function createPiWorkspaceTools(
 	grep: ReturnType<typeof createGrepToolDefinition>;
 	ls: ReturnType<typeof createLsToolDefinition>;
 } {
-	const memory = join(workspace, ".memory");
-	const guard = async (path: string) => {
-		if (!(await workspacePathAllowed(workspace, memory, path)))
-			throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
-	};
+	const readOperations = piWorkspaceReadOperations(
+		workspace,
+		options.onFileDispatch,
+	);
 	const dispatch = async (operation: PiFileDispatchOperationV1, path: string) =>
 		options.onFileDispatch?.({ operation, path });
 	const read = async (path: string) => {
-		await guard(path);
+		await guardWorkspaceFile(workspace, path);
 		await dispatch("read", path);
 		return readFile(path);
 	};
 	const write = async (path: string, content: string) => {
-		await guard(path);
+		await guardWorkspaceFile(workspace, path);
 		await dispatch("write", path);
 		await writeFile(path, content, "utf8");
 	};
-	const check = async (path: string) => {
-		await guard(path);
-		await dispatch("access", path);
-		await access(path, constants.R_OK);
-	};
+
 	// 列举与搜索只在本 Conversation 工作区（含 .memory）内，路径上不能有符号链接。
 	const guardListing = async (path: string) => {
 		if (!(await workspaceDirectoryAllowed([workspace], path)))
@@ -165,22 +211,24 @@ export function createPiWorkspaceTools(
 		);
 	};
 	return {
-		read: createReadToolDefinition(workspace, {
-			operations: { readFile: read, access: check },
-		}),
+		read: createReadToolDefinition(workspace, { operations: readOperations }),
 		write: createWriteToolDefinition(workspace, {
 			operations: {
 				writeFile: write,
 				mkdir: async (directory) => {
 					const marker = join(directory, ".pi-directory-access");
-					await guard(marker);
+					await guardWorkspaceFile(workspace, marker);
 					await dispatch("mkdir", directory);
 					await mkdir(directory, { recursive: true });
 				},
 			},
 		}),
 		edit: createEditToolDefinition(workspace, {
-			operations: { readFile: read, writeFile: write, access: check },
+			operations: {
+				readFile: read,
+				writeFile: write,
+				access: readOperations.access,
+			},
 		}),
 		find: createFindToolDefinition(workspace, {
 			operations: {
@@ -246,7 +294,38 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 	const shell = await createPiNativeShellTool(workspace);
 	const connectionMcp = piConnectionMcpConfiguration();
 	const browserMcp = piBrowserMcpConfiguration();
-	pi.registerTool(tools.read);
+	if (process.env.AGENT_INFRA_PI_PROJECT_INSTRUCTIONS === "true") {
+		pi.registerTool({
+			...tools.read,
+			async execute(id, input, signal, update, context) {
+				if (
+					!/^\/opt\/agent\/deployment-view\/published\/files\/\.agents\/skills\/[^/\\]+\/SKILL\.md$/.test(
+						input.path,
+					)
+				)
+					return tools.read.execute(id, input, signal, update, context);
+				if (
+					!(await context.ui.confirm(
+						piProjectReadTitle,
+						JSON.stringify([id, input.path]),
+						{ signal },
+					)) ||
+					signal?.aborted
+				)
+					throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+				// Pi may normalize Unicode or look for alternative file spellings. Its
+				// paging still runs normally, but the approved file is the only data source.
+				const path = input.path;
+				const projected = createReadToolDefinition(workspace, {
+					operations: {
+						access: () => access(path, constants.R_OK),
+						readFile: () => readFile(path),
+					},
+				});
+				return projected.execute(id, input, signal, update, context);
+			},
+		});
+	} else pi.registerTool(tools.read);
 	pi.registerTool(tools.write);
 	pi.registerTool(tools.edit);
 	pi.registerTool(tools.find);

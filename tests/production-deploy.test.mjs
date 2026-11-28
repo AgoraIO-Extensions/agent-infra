@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
 	chmodSync,
 	existsSync,
@@ -10,8 +12,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	acceptOutcome,
@@ -23,13 +28,15 @@ import {
 	imageCacheSummary,
 	imageSummary,
 	kubeconfig,
-	main,
 	parseInputs,
 	planApproval,
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
 
+const deployScript = fileURLToPath(
+	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
+);
 const helmSha = "a".repeat(40);
 const otherSha = "b".repeat(40);
 const sourceSha = "c".repeat(40);
@@ -72,24 +79,28 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		);
 });
 
-test("source checkout and build follow the command and phase", () => {
-	assert.deepEqual(sourceNeeds("status", "plan"), {
+test("source checkout and build cover the cache evaluator in plan and apply", () => {
+	assert.deepEqual(sourceNeeds("status"), {
 		checkout: false,
 		build: false,
 	});
-	assert.deepEqual(sourceNeeds("deploy", "plan"), {
+	assert.deepEqual(sourceNeeds("diff"), {
+		checkout: true,
+		build: true,
+	});
+	assert.deepEqual(sourceNeeds("deploy"), {
+		checkout: true,
+		build: true,
+	});
+	assert.deepEqual(sourceNeeds("verify"), {
+		checkout: true,
+		build: true,
+	});
+	assert.deepEqual(sourceNeeds("accept"), {
 		checkout: true,
 		build: false,
 	});
-	assert.deepEqual(sourceNeeds("deploy", "apply"), {
-		checkout: true,
-		build: true,
-	});
-	assert.deepEqual(sourceNeeds("verify", "plan"), {
-		checkout: true,
-		build: true,
-	});
-	assert.deepEqual(sourceNeeds("rollback", "apply"), {
+	assert.deepEqual(sourceNeeds("rollback"), {
 		checkout: false,
 		build: false,
 	});
@@ -175,6 +186,18 @@ test("the kubeconfig carries no token, only the OIDC exec plugin", () => {
 	});
 });
 
+test("the protected job selects only the dedicated production ServiceAccount", () => {
+	const config = (mode) =>
+		JSON.parse(kubeconfig("ack", "/credential", "/ca", "/node", mode));
+	const credentials = config("service-account").users[0].user;
+	assert.equal(
+		credentials.as,
+		"system:serviceaccount:agent-infra-deployer:production-deployer",
+	);
+	assert.deepEqual(credentials.exec, config("").users[0].user.exec);
+	assert.throws(() => config("other"), /DEPLOY_CONFIGURATION_INVALID/);
+});
+
 test("the exec credential renews a minute before the token expires", () => {
 	const now = Date.UTC(2026, 10, 25, 0, 0, 0);
 	const jwt = (claims) =>
@@ -227,17 +250,6 @@ test("public receipt fields keep counts, names and booleans only", () => {
 			"agent-infra, agent-infra-api, Deployment (apps) has changed:\n-  image: a\n+  image: b\nagent-infra, x, Secret () has been added:\n",
 		),
 		["Deployment/agent-infra-api changed", "Secret/x added"],
-	);
-	assert.deepEqual(
-		acceptOutcome({
-			passed: true,
-			origin: "https://internal.example",
-			templates: {
-				codex: { passed: true, sessionId: "s-1" },
-				pi: { passed: false },
-			},
-		}),
-		{ passed: true, templates: { codex: true, pi: false } },
 	);
 	assert.deepEqual(
 		historySummary([
@@ -310,6 +322,20 @@ function harness({
 	installed = true,
 	contract = true,
 	promotionTag,
+	acceptance = false,
+	acceptExit = 0,
+	acceptRevision = 112,
+	postAcceptRevision,
+	standardTemplateRegistry = false,
+	capacity = "{}",
+	preflightReady = true,
+	retainedReady = true,
+	measurementFails = false,
+	sameInstallation = true,
+	revisionChangesDuringMeasurement = false,
+	livePreflightMismatch = false,
+	logStorage = false,
+	racedLog = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -326,6 +352,7 @@ function harness({
 			release: "agent-infra",
 			namespace: "agent-infra",
 			source: { sha: sourceSha },
+			...(standardTemplateRegistry ? { standardTemplateRegistry: {} } : {}),
 		}),
 	);
 	if (contract) {
@@ -335,6 +362,53 @@ function harness({
 			"export const fixture=true;",
 		);
 	}
+	const lane = join(fixture, "agent-infra");
+	const files = {
+		"worker/execution-capacity-profiles.json":
+			"config/worker/execution-capacity-profiles.json",
+	};
+	const proof = `evidence/capacity/${createHash("sha256").update("{}").digest("hex")}.json`;
+	files[proof] = proof;
+	for (const id of ["codex", "claude", "opencode", "pi"]) {
+		const config = `api/template-validation-${id}.json`;
+		files[config] = `config/${config}`;
+		for (const kind of ["candidate", "preflight"]) {
+			const path = `evidence/template-validation/${id}/${kind}.json`;
+			files[path] = path;
+		}
+	}
+	for (const path of Object.values(files)) {
+		const file = join(lane, ".secrets", "prod", path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, "{}");
+	}
+	mkdirSync(join(lane, "scripts"), { recursive: true });
+	writeFileSync(
+		join(lane, "scripts", "template-preflight.mjs"),
+		`
+import { existsSync, readFileSync } from "node:fs";
+const files = ${JSON.stringify(files)};
+const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
+  Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
+  readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
+console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
+  capacityInputSha256: "${createHash("sha256").update(capacity).digest("hex")}", releaseScoped: false, files }));
+`,
+	);
+	const liveConfiguration = {
+		worker: {
+			"session-capacity.json": Buffer.from("{}").toString("base64"),
+			"execution-capacity-profiles.json": Buffer.from("{}").toString("base64"),
+		},
+		api: Object.fromEntries(
+			["claude", "codex", "opencode", "pi"].map((id) => [
+				`template-validation-${id}.json`,
+				Buffer.from(
+					livePreflightMismatch && id === "codex" ? "other" : "{}",
+				).toString("base64"),
+			]),
+		),
+	};
 	const manifests = releaseManifests();
 	const current = {
 		source: {
@@ -361,16 +435,37 @@ function harness({
 	writeFileSync(
 		join(fixture, "agent-infra", "deploy.sh"),
 		`#!/usr/bin/env bash
+set -e
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == gate ]]; then
-  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "$4"
+  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+fi
+if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
+  test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
+  ${measurementFails ? "exit 8" : ":"}
+  ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
+  if [[ "$2" == preflight ]]; then touch "$(dirname "$0")/.current"; else touch "$(dirname "$0")/.retained"; fi
 fi
 if [[ "$2" == diff || "$2" == deploy ]]; then
   printf '%s' '${JSON.stringify(imageCheck(missingImage))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"
   ${missingImage ? 'echo "missing: registry.internal.invalid/team/agent-infra/agent-runtime-codex"; exit 2' : ":"}
 fi
+if [[ "$2" == deploy ]]; then cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
+if [[ "$2" == accept ]]; then
+  test "$3" = "--task-api" && test -s "$AGENT_INFRA_TASK_ACCEPTANCE_FILE" || exit 9
+  if [[ -n "\${SIGNAL_TEST_MARKER:-}" ]]; then
+    exec node -e 'const fs=require("node:fs"),p=process.env.SIGNAL_TEST_MARKER; process.on("SIGINT",()=>{fs.writeFileSync(p+".received","cleaned");process.exit(1)}); fs.writeFileSync(p,"ready");setInterval(()=>{},1000)'
+  fi
+  [[ -d "$AGENT_INFRA_SOURCE_WORKTREE" ]] || exit 2
+  test "$AGENT_INFRA_ACCEPTANCE_REVISION" = "112"
+  node -e 'const f=require("node:fs"),r=JSON.parse(f.readFileSync(process.env.AGENT_INFRA_RELEASE_FILE)); const template={passed:true,persistedReply:true,releaseImage:true,modelCompleted:true,otherDenied:true};
+    f.writeFileSync(process.argv[1],JSON.stringify({kind:"agent-infra-hosted-task-accept",version:r.version??null,sourceSha:r.source.sha,revision:${acceptRevision},
+    run:"42",attempt:"1",passed:true,principalsActive:true,distinctPrincipals:true,oidcReceiptSha256:"a".repeat(64),templates:Object.fromEntries(["codex","claude","opencode","pi"].map(id=>[id,template]))}));' ${JSON.stringify(join(root, "accept-receipt.json"))}
+  echo 'receipt: ${join(root, "accept-receipt.json")}'
+  exit ${acceptExit}
+fi
 `,
 	);
 	chmodSync(join(fixture, "agent-infra", "deploy.sh"), 0o755);
@@ -380,29 +475,97 @@ if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps
 				"helm-repository": "ssh://git@deploy.invalid/ai/helm.git",
 				"helm-deploy-key": "KEY",
 				"known-hosts": "deploy.invalid ssh-ed25519 AAAA",
+				...(acceptance
+					? {
+							"acceptance.json": JSON.stringify({
+								owner: {},
+								other: {},
+								relayKey: "fixture",
+								...(acceptance === "legacy"
+									? {}
+									: { taskApi: { owner: "fixture-a", other: "fixture-b" } }),
+							}),
+						}
+					: {}),
 			}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
 		),
 	};
+	const logState = join(root, "log-state");
+	writeFileSync(logState, logStorage ? "ready" : "absent");
+	const logCalls = join(root, "log-calls");
+	writeFileSync(logCalls, "");
+	const kubeCalls = join(root, "kube-calls");
+	writeFileSync(kubeCalls, "");
 	const stub = (name, body) => {
 		writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`);
 		chmodSync(join(bin, name), 0o755);
 	};
 	stub(
 		"kubectl",
-		`case "$*" in
-  *"get secret production-deployer"*) printf '%s' '${JSON.stringify(secret)}' ;;
-  *"get secrets -l"*) printf '{"items":[]}' ;;
+		`echo "$*" >> ${JSON.stringify(kubeCalls)}
+case "$*" in
+  *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
+  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))} ;;
+  *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi; printf '%s' '${JSON.stringify(secret)}' ;;
+  *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
+    ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
+    quarantine) echo agent-infra-deploy-logs/production-deployer/ ;;
+    foreign) echo agent-infra-deploy-logs/other/deploy-executor-logs ;;
+    absent) true ;;
+    esac ;;
+  *"auth can-i list secrets -n agent-infra-deploy-logs"*) [[ "$LOG_LIST_ALLOWED" == yes || "$(cat ${JSON.stringify(logState)})" == ready ]] && echo yes || exit 1 ;;
+  *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
+    case "$*" in
+    *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
+    *"-n agent-infra-deployer "*) printf '%s\n' '2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77' '2026-11-01T00:00:00Z unrelated test-uid-x 88' ${racedLog ? "'2026-10-01T00:00:00Z deploy-log-41-2-plan test-uid-41 3'" : ""} ;;
+    esac ;;
+  *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)}; ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
-  *apply*) cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
+  *apply*) [[ "$FAIL_LOG_SAVE" != yes ]] || exit 1; cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
 esac`,
+	);
+	writeFileSync(
+		join(root, "initial-values.json"),
+		JSON.stringify({
+			...(legacy ? {} : { deploymentRelease: current }),
+			configuration: liveConfiguration,
+			images: {
+				web: ref(manifests["platform-amd64"].images.web),
+				api: staleApi
+					? `ghcr.io/agoraio-extensions/agent-infra/platform-api@sha256:${"0".repeat(64)}`
+					: ref(manifests["platform-amd64"].images.platformApi),
+				worker: ref(manifests["platform-amd64"].images.platformWorker),
+				directory: ref(
+					manifests["platform-amd64"].images.enterpriseDirectorySync,
+				),
+				runtimeHost: manifests["runtime-host"].images.runtimeHost,
+			},
+			imageCaches: {
+				images: [
+					...Object.values(manifests["templates-amd64"].images).map(ref),
+					ref(manifests["platform-amd64"].images.platformApi),
+				],
+			},
+		}),
 	);
 	stub(
 		"helm",
 		`if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
+if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
-if [[ "$1 $2" == "get values" ]]; then printf '%s' '${JSON.stringify({ ...(legacy ? {} : { deploymentRelease: current }), images: { web: ref(manifests["platform-amd64"].images.web), api: staleApi ? `ghcr.io/agoraio-extensions/agent-infra/platform-api@sha256:${"0".repeat(64)}` : ref(manifests["platform-amd64"].images.platformApi), worker: ref(manifests["platform-amd64"].images.platformWorker), directory: ref(manifests["platform-amd64"].images.enterpriseDirectorySync), runtimeHost: manifests["runtime-host"].images.runtimeHost }, imageCaches: { images: [...Object.values(manifests["templates-amd64"].images).map(ref), ref(manifests["platform-amd64"].images.platformApi)] } })}'; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
+if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
+if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
+if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
-	stub("pnpm", "exit 0");
+	const toolCalls = join(root, "tool-calls");
+	writeFileSync(toolCalls, "");
+	stub(
+		"pnpm",
+		`
+echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
+`,
+	);
 	const rows = Object.values(manifests).flatMap((m) => Object.values(m.images));
 	rows.push({
 		repository: "ghcr.io/agoraio-extensions/agent-infra/custom-agent-base",
@@ -438,6 +601,7 @@ if [[ "$1 $2" == "get values" ]]; then printf '%s' '${JSON.stringify({ ...(legac
 		`case "$*" in
 *"run download"*) mkdir -p "\${@: -1}"; cp ${JSON.stringify(fixture)}/*.jsonl "\${@: -1}/" ;;
 *"/artifacts"*) printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem) => ({ name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
+*"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
 *"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publicationRun()] : [] }])}' ;;
@@ -447,6 +611,7 @@ esac`,
 	stub(
 		"git",
 		`case "$1" in
+  rev-parse) echo ${sourceSha} ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' ${remoteMain} ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
@@ -464,15 +629,47 @@ esac`,
 		GITHUB_OUTPUT: join(root, "output"),
 		GITHUB_STEP_SUMMARY: join(root, "summary"),
 		KUBERNETES_OIDC_AUDIENCE: "audience-1",
+		PLANNED_DEPLOY_IDENTITY: "direct-oidc",
 		KUBERNETES_CA_FILE: join(root, "ca.crt"),
 		PLANNED_RELEASE: createHash("sha256")
 			.update(JSON.stringify({ revision: 112, release: current }))
 			.digest("hex"),
 		...extra,
 	});
+	let stdout;
 	return {
-		run: (phase, extra) => main(phase, env(extra)),
+		env,
+		run: (phase, extra) => {
+			const result = spawnSync(process.execPath, [deployScript, phase], {
+				env: env(extra),
+				encoding: "utf8",
+			});
+			stdout = result.stdout;
+			return result.status;
+		},
+		stdout: () => stdout,
+		removeRevisionArchive: () => rmSync(join(root, "current-archive")),
+		reorderStoreAfterFailedUpgrade: (keepActive = true) => {
+			const file = join(root, "cache.json");
+			const cache = JSON.parse(readFileSync(file, "utf8"));
+			const [active] = JSON.parse(
+				gunzipSync(Buffer.from(cache.data["results.gz"], "base64")),
+			);
+			const failed = structuredClone(active);
+			failed.files["api/template-validation-codex.json"] =
+				Buffer.from("new measured bytes").toString("base64");
+			cache.data["results.gz"] = gzipSync(
+				JSON.stringify(keepActive ? [failed, active] : [failed]),
+			).toString("base64");
+			writeFileSync(file, JSON.stringify(cache));
+		},
+		removeGitResults: () =>
+			rmSync(join(lane, ".secrets", "prod", "config", "api"), {
+				recursive: true,
+			}),
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
+		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
+		toolCalls: () => readFileSync(toolCalls, "utf8"),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
 		output: () =>
@@ -480,11 +677,230 @@ esac`,
 				? readFileSync(join(root, "output"), "utf8")
 				: "",
 		summary: () => readFileSync(join(root, "summary"), "utf8"),
+		logCalls: () => readFileSync(logCalls, "utf8"),
+		setLogState: (state) => writeFileSync(logState, state),
 		logSecret: () =>
 			JSON.parse(readFileSync(join(root, "log-secret.json"), "utf8")),
 		cleanup: () => rmSync(root, { recursive: true, force: true }),
 	};
 }
+
+const deployApply = {
+	DEPLOY_COMMAND: "deploy",
+	PLANNED_HELM_COMMIT: helmSha,
+	APPROVAL_RESULT: "skipped",
+};
+
+test("verified legacy results are imported in Apply and later verify uses only the cluster copy", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
+	assert.equal(h.receipt().preflight, "import");
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "import");
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
+	h.removeGitResults();
+	h.reorderStoreAfterFailedUpgrade();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "reuse");
+	assert.equal(
+		h.calls().some((call) => call.includes(" prod preflight")),
+		false,
+	);
+});
+
+test("import requires all deployed validation and capacity files to match", (t) => {
+	const h = harness({ livePreflightMismatch: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0);
+	assert.equal(h.receipt().preflight, "required");
+	assert.ok(
+		h.calls().some((call) => call.includes("gate --preflight-pending")),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("partial import compares deployed template bytes before reusing current measurements", (t) => {
+	const h = harness({
+		acceptance: true,
+		livePreflightMismatch: true,
+		retainedReady: false,
+		measurementFails: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate", "preflight"],
+	);
+});
+
+test("a concurrent Helm change during measurement stops before storing results or deploying", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		revisionChangesDuringMeasurement: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(
+		h.calls().some((call) => call.includes(" prod deploy")),
+		false,
+	);
+});
+test("a recreated installation measures all current and retained capacity with the same resources", (t) => {
+	const h = harness({ acceptance: true, sameInstallation: false });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.ok(
+		h.calls().some((call) => call.includes(" prod preflight-retained")),
+	);
+	assert.ok(h.calls().some((call) => call.endsWith(" prod preflight")));
+});
+
+test("verify can recover a rolled-back release when only another revision is stored", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	h.reorderStoreAfterFailedUpgrade(false);
+	h.removeRevisionArchive();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "import");
+});
+test("an evicted cluster-only snapshot is recovered from the rolled back Helm revision", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	h.removeGitResults();
+	h.reorderStoreAfterFailedUpgrade(false);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "reuse");
+});
+test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
+	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
+	assert.equal(h.receipt().preflight, "required");
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		[
+			"gate",
+			"gate",
+			"preflight",
+			"preflight-retained",
+			"gate",
+			"diff",
+			"deploy",
+			"verify",
+			"accept",
+		],
+	);
+	assert.equal(h.receipt().preflight, "measured");
+	assert.match(
+		h.toolCalls(),
+		/pnpm install .*--filter @agent-infra\/platform-worker\.\.\./u,
+	);
+	assert.match(
+		h.toolCalls(),
+		/pnpm --filter @agent-infra\/agent-runtime\.\.\. run build/u,
+	);
+});
+
+test("a retained-only miss that cannot be measured stops before storing or deploying", (t) => {
+	const h = harness({
+		acceptance: true,
+		retainedReady: false,
+		measurementFails: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate", "preflight-retained"],
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("active executions require approval before measuring a changed image", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		gateReasons: ["active-executions"],
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate"],
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+});
+test("an unknown production identity fails before reading deployment inputs", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "status",
+			PRODUCTION_DEPLOY_IDENTITY: "other",
+			KUBECONFIG: "/untrusted",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_CONFIGURATION_INVALID/);
+	assert.equal(h.kubeCalls(), "");
+	assert.equal(h.receipt().log, undefined);
+});
+
+test("apply rejects an identity change or missing plan before contacting Kubernetes", (t) => {
+	for (const [planned, current] of [
+		["service-account", ""],
+		["direct-oidc", "service-account"],
+		["", ""],
+	]) {
+		const h = harness();
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("apply", {
+				DEPLOY_COMMAND: "rollback",
+				DEPLOY_REVISION: "111",
+				PRODUCTION_DEPLOY_IDENTITY: current,
+				PLANNED_DEPLOY_IDENTITY: planned,
+				KUBECONFIG: "/untrusted",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_IDENTITY_CHANGED/);
+		assert.equal(h.kubeCalls(), "");
+	}
+});
 
 test("status reads the cluster and keeps command output out of the public receipt", (t) => {
 	const h = harness();
@@ -496,9 +912,128 @@ test("status reads the cluster and keeps command output out of the public receip
 	assert.equal(receipt.sourceSha, sourceSha);
 	assert.equal(receipt.log, "deploy-log-42-1-plan");
 	assert.match(h.output(), /^apply=false$/mu);
+	assert.match(h.output(), /^deploy_identity=direct-oidc$/mu);
 	for (const text of [JSON.stringify(receipt), h.summary()])
 		assert.doesNotMatch(text, /10\.0\.1|deploy\.invalid|KEY/u);
 	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deployer");
+});
+
+test("separate log storage retains 30 across locations during the transition", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+	assert.match(
+		h.summary(),
+		/Secret agent-infra-deploy-logs\/deploy-log-42-1-plan/u,
+	);
+	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deploy-logs");
+	const deletes = h
+		.logCalls()
+		.split("\n")
+		.filter((line) => line.includes("delete --raw"));
+	assert.match(
+		h.logCalls(),
+		/"preconditions":\{"uid":"test-uid-42","resourceVersion":"77"\}/u,
+	);
+	assert.deepEqual(deletes, [
+		"--request-timeout=30s delete --raw /api/v1/namespaces/agent-infra-deployer/secrets/deploy-log-42-2-plan -f -",
+	]);
+});
+
+test("a raced log deletion keeps its preconditions and continues pruning older logs", (t) => {
+	const h = harness({ logStorage: true, racedLog: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	assert.equal(h.receipt().log, "deploy-log-42-1-plan");
+	assert.match(
+		h.logCalls(),
+		/delete --raw [^\n]*deploy-log-42-2-plan.*"test-uid-42","resourceVersion":"77".*delete --raw [^\n]*deploy-log-41-2-plan.*"test-uid-41","resourceVersion":"3"/su,
+	);
+	assert.match(h.stdout(), /command output stored; log retention incomplete/u);
+	assert.doesNotMatch(h.stdout(), /could not be stored/u);
+});
+
+test("reinstall quarantine stops both identities before deployment and preserves earlier logs until recovery", (t) => {
+	for (const identity of ["", "service-account"]) {
+		const h = harness({ logStorage: true });
+		t.after(h.cleanup);
+		const env = {
+			DEPLOY_COMMAND: "status",
+			PRODUCTION_DEPLOY_IDENTITY: identity,
+		};
+		assert.equal(h.run("plan", env), 0);
+		const logged = h.logSecret();
+		const calls = h.logCalls();
+		h.setLogState("quarantine");
+		assert.equal(h.run("plan", env), 1);
+		assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+		assert.equal(h.receipt().log, undefined);
+		assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+		assert.deepEqual(h.logSecret(), logged);
+		assert.equal(h.logCalls(), calls);
+		h.setLogState("ready");
+		assert.equal(h.run("plan", env), 0);
+		assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+	}
+});
+
+test("quarantine after the command starts fails the receipt without writing a legacy log", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status", QUARANTINE_AFTER_INPUT: "yes" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	assert.equal(h.receipt().log, undefined);
+	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+	assert.throws(h.logSecret, { code: "ENOENT" });
+});
+
+test("log permissions alone do not establish ownership and readiness", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	for (const state of ["quarantine", "foreign", "absent"]) {
+		h.setLogState(state);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "status",
+				PRODUCTION_DEPLOY_IDENTITY: "service-account",
+				LOG_LIST_ALLOWED: "yes",
+			}),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	}
+	assert.deepEqual(h.calls(), []);
+});
+
+test("unconfirmed dedicated log writes fail the receipt after a completed command", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status", FAIL_LOG_SAVE: "yes" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	assert.equal(h.receipt().log, undefined);
+	assert.deepEqual(h.calls(), ["deploy.sh prod status"]);
+});
+
+test("dedicated identity enumerates log Secrets only in its log namespace", (t) => {
+	const h = harness({ logStorage: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "status",
+			PRODUCTION_DEPLOY_IDENTITY: "service-account",
+		}),
+		0,
+	);
+	assert.equal(h.receipt().logNamespace, "agent-infra-deploy-logs");
+	assert.match(h.logCalls(), /-n agent-infra-deploy-logs get secrets/u);
+	assert.doesNotMatch(h.logCalls(), /-n agent-infra-deployer |delete --raw/u);
 });
 
 test("a helm_commit that is not the current main is refused before deploy.sh runs", (t) => {
@@ -510,6 +1045,12 @@ test("a helm_commit that is not the current main is refused before deploy.sh run
 	);
 	assert.deepEqual(h.calls(), []);
 	assert.match(h.receipt().error, /DEPLOY_HELM_COMMIT_NOT_MAIN/u);
+	assert.equal(h.receipt().log, "deploy-log-42-1-plan");
+	const output = Buffer.from(h.logSecret().data["output.log.gz"], "base64");
+	assert.match(
+		gunzipSync(output).toString("utf8"),
+		/DEPLOY_HELM_COMMIT_NOT_MAIN/u,
+	);
 });
 
 test("deploy plan reports approval reasons from the gate", (t) => {
@@ -586,7 +1127,7 @@ test("rollback writes only after approval", (t) => {
 	assert.match(h.summary(), /revert the deployment repository commits/u);
 });
 
-test("an approved deploy runs deploy, verify and reports accept as skipped without accounts", (t) => {
+test("an approved deploy reports failing business acceptance after verify when credentials are missing", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
 	assert.equal(
@@ -596,13 +1137,113 @@ test("an approved deploy runs deploy, verify and reports accept as skipped witho
 			PLANNED_REASONS: "",
 			APPROVAL_RESULT: "skipped",
 		}),
-		0,
+		1,
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
 		["gate", "deploy", "verify"],
 	);
-	assert.match(h.receipt().accept.skipped, /no acceptance\.json/u);
+	assert.equal(h.receipt().accept.passed, false);
+	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
+});
+
+test("private standard template admission prepares its selected-source dependencies before the plan gate", (t) => {
+	const h = harness({ standardTemplateRegistry: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
+	assert.match(
+		h.toolCalls(),
+		/pnpm install .*--filter @agent-infra\/image-registry\.\.\./u,
+	);
+	assert.match(
+		h.toolCalls(),
+		/pnpm .*--filter @agent-infra\/image-registry\.\.\. run build/u,
+	);
+});
+
+test("the workflow entry forwards a runner cancellation to the private accept process", async (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const marker = join(h.env().RUNNER_TEMP, "signal");
+	const child = spawn(
+		"bash",
+		["-c", 'exec "$1" "$2" plan', "step", process.execPath, deployScript],
+		{
+			env: h.env({ DEPLOY_COMMAND: "accept", SIGNAL_TEST_MARKER: marker }),
+			stdio: "ignore",
+		},
+	);
+	t.after(() => child.kill());
+	const exit = once(child, "exit");
+	for (
+		let i = 0;
+		!existsSync(marker) && i < 300 && child.exitCode === null;
+		i++
+	)
+		await delay(100);
+	assert.ok(existsSync(marker));
+	child.kill("SIGINT");
+	assert.equal((await exit)[0], 1);
+	assert.equal(readFileSync(marker + ".received", "utf8"), "cleaned");
+	assert.equal(h.receipt().accept.passed, false);
+});
+
+test("a nonzero accept command overrides a passing business receipt", (t) => {
+	const h = harness({ acceptance: true, acceptExit: 1 });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 1);
+	assert.equal(h.receipt().accept.passed, false);
+	assert.match(h.receipt().error, /DEPLOY_ACCEPT_FAILED/u);
+});
+
+for (const command of ["accept", "deploy"]) {
+	test(`${command} uses the public Task API against the deployed release without a browser`, (t) => {
+		const h = harness({ acceptance: true, standardTemplateRegistry: true });
+		t.after(h.cleanup);
+		assert.equal(
+			h.run(command === "accept" ? "plan" : "apply", {
+				DEPLOY_COMMAND: command,
+				PLANNED_HELM_COMMIT: helmSha,
+				APPROVAL_RESULT: "skipped",
+			}),
+			0,
+		);
+		assert.equal(h.receipt().sourceSha, sourceSha);
+		assert.deepEqual(h.receipt().accept, {
+			passed: true,
+			templates: { codex: true, claude: true, opencode: true, pi: true },
+			revision: 112,
+			oidcReceiptSha256: "a".repeat(64),
+		});
+		assert.doesNotMatch(h.toolCalls(), /@agent-infra\/web/u);
+		if (command === "accept") assert.doesNotMatch(h.toolCalls(), /\bpnpm\b/u);
+	});
+}
+
+test("legacy browser-only input stops before the first Task", (t) => {
+	const h = harness({
+		acceptance: "legacy",
+		liveVersion: "v0.1.4",
+		standardTemplateRegistry: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 1);
+	assert.deepEqual(h.calls(), []);
+	assert.doesNotMatch(h.toolCalls(), /\bpnpm\b/u);
+	assert.equal(h.receipt().accept.passed, false);
+	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
+});
+
+test("a stale private receipt and a revision changed during the journey fail closed", (t) => {
+	for (const options of [
+		{ acceptRevision: 111 },
+		{ postAcceptRevision: 113 },
+	]) {
+		const h = harness({ acceptance: true, liveVersion: "v0.1.4", ...options });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 1);
+		assert.equal(h.receipt().accept.passed, false);
+	}
 });
 
 test("unreadable gate inputs need approval even when the gate lists no reason", () => {
@@ -695,7 +1336,7 @@ test("#4506 a digest missing from the internal registry fails plan and apply bef
 });
 
 test("#4506 an applied deploy reports ImageCache phases without waiting for Ready", (t) => {
-	const h = harness();
+	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("apply", {
@@ -867,7 +1508,7 @@ test("a failed newer attempt is refused without inferring the production version
 });
 
 test("a published tag plan binds apply to the same release and records tag and revision", (t) => {
-	const h = harness();
+	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("plan", { DEPLOY_COMMAND: "deploy", DEPLOY_VERSION: "v1.2.3" }),
@@ -958,4 +1599,52 @@ test("a publication promotion from another tag is refused before deployment plan
 	);
 	assert.match(h.receipt().error, /DEPLOY_VERSION_INVALID/u);
 	assert.deepEqual(h.calls(), []);
+});
+
+test("hosted acceptance requires four release-bound journeys from distinct principals", () => {
+	const expected = {
+		version: "v0.1.4",
+		sourceSha,
+		revision: 135,
+		run: "42",
+		attempt: "1",
+	};
+	const entry = {
+		passed: true,
+		persistedReply: true,
+		modelCompleted: true,
+		releaseImage: true,
+		otherDenied: true,
+	};
+	const templates = Object.fromEntries(
+		["codex", "claude", "opencode", "pi"].map((id) => [id, entry]),
+	);
+	const receipt = {
+		...expected,
+		kind: "agent-infra-hosted-task-accept",
+		passed: true,
+		distinctPrincipals: true,
+		principalsActive: true,
+		oidcReceiptSha256: "a".repeat(64),
+		templates,
+	};
+	assert.equal(acceptOutcome(receipt, expected).passed, true);
+	for (const patch of [
+		{ version: "v0.1.3" },
+		{ revision: 134 },
+		{ run: "41" },
+		{ attempt: "2" },
+		{ sourceSha: otherSha },
+		{ distinctPrincipals: false },
+		{ principalsActive: false },
+		{ templates: { ...templates, codex: { ...entry, modelCompleted: false } } },
+		{ oidcReceiptSha256: "" },
+		{ templates: { pi: entry } },
+		{ templates: { ...templates, pi: { ...entry, otherDenied: false } } },
+	]) {
+		assert.equal(
+			acceptOutcome({ ...receipt, ...patch }, expected).passed,
+			false,
+		);
+	}
 });

@@ -16,9 +16,9 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | 命令 | 计划（只读） | 写入 |
 | --- | --- | --- |
 | `status` | release history 与 Pod | 无 |
-| `diff` | 下一次 deploy 的变更 | 无 |
+| `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
-| `accept` | 业务验收冒烟 | 只写验收账号自己的 Agent 与会话 |
+| `accept` | 业务验收冒烟 | 验收账号的业务资源，以及托管桌面使用的临时 Namespace、Pod、Secret 和 NetworkPolicy |
 | `deploy` | 审批检查（`deploy.sh prod gate`）与 diff | 审批后 `deploy`，随后 `verify` 与 `accept` |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；部署负责人随后在部署仓库 revert 对应提交 |
 
@@ -26,6 +26,19 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 较新的 failed/pending release 尝试须先由部署 owner 处置。`helm_commit` 为空时取运行时读到的部署仓库 `main`。哪些情况需要批准、批准后的复检和并发规则见
 Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment 的审批。GitHub 只保留一个排队中的
 运行，更新的运行会替换它。
+
+`deploy` 首次使用集群内的预检结果库时，先将当前 Helm revision 中四个模板的验证记录和 Worker 容量配置与部署输入逐项核对。
+执行器在 Apply 中将核对通过的历史证据导入 `agent-infra-deployer/production-preflight-results`。
+后续 `diff`、`deploy` 与 `verify` 从该 Secret 读取并复核模板和保留镜像的测量结果。
+计划报告 `required` 时，Apply 在审批后补测，随后重新检查门禁并生成完整 diff。测量失败会终止发布。
+发布回执中的 `import`、`reuse` 和 `measured` 分别表示采用已有结果、复用集群结果和完成新测量。
+每次完整升级还将本次验证通过的结果保存在该 Helm revision 的 values 中。回滚后，
+`verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
+
+托管 `accept` 为两名绑定员工依次打开独立 Chrome。发布负责人在受控工作站运行私有部署仓库的
+`agent-infra/scripts/accept-viewer.sh <run-id> <attempt> owner`，第一名员工完成公司登录后，
+再用同一运行号和 `other` 打开第二个桌面。工作站使用现有 `AGENT_INFRA_KUBECONFIG`，
+临时口令仅在本机交互终端显示。登录身份匹配后关闭对应桌面输入，验收程序继续执行模板与隔离检查。
 
 ## 读取结果
 
@@ -36,16 +49,30 @@ ImageCache 按状态的计数；部署不等待缓存 Ready。
 部署入口的原始输出保存在集群内，用运维 kubeconfig 读取：
 
 ```bash
-kubectl -n agent-infra-deployer get secret deploy-log-<run id>-<attempt>-<plan|apply> \
+kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<plan|apply> \
   -o jsonpath='{.data.output\.log\.gz}' | base64 -d | gunzip
 ```
 
-执行器保留最近 30 份输出。
+执行器保留最近 30 份输出。部署日志专用命名空间为 `agent-infra-deploy-logs`；旧回执使用
+`agent-infra-deployer`。过渡期两个位置共用保留数量。专用命名空间已创建但日志安装未就绪时，执行与原运行重查暂停。
+执行器未确认本次专用日志保存成功时，回执标记失败。已完成的业务步骤请按原 run 和 attempt 核对。
+部署负责人恢复日志安装后，可按原 run 和 attempt 重查保留的输出。
 
 ## 一次性配置
 
 - GitHub Environment `production`：部署分支只允许 `main`，不设审批人；Environment variable
-  `KUBERNETES_OIDC_AUDIENCE` 为 API Server 信任的 OIDC client ID。
+  `KUBERNETES_OIDC_AUDIENCE` 为 API Server 信任的 OIDC client ID。集群安装专用 RBAC 后，将该
+  Environment 的 `PRODUCTION_DEPLOY_IDENTITY` 设为 `service-account`。计划与应用均使用
+  `agent-infra-deployer/production-deployer`。首次切换前留空沿用原 OIDC 身份；其他值会在访问集群前报错。
+  计划绑定本次身份。应用阶段发现变量已改变时，须重新运行计划。
+  用具名 release 验证部署、回滚权限及拒绝回执，并撤销旧绑定后才完成收窄。
 - GitHub Environment `production-approval`：部署分支只允许 `main`，审批人为部署负责人。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
   RBAC 与部署 Secret 由 Helm 部署仓库的 `agent-infra-runners/` 安装，说明见该目录的 README。
+
+执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
+执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。
+App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精确源码与干净工作树检查。
+独立 `accept` 和部署后的 `accept` 从已选版本准备 Web/Playwright 依赖；
+OIDC 验收仍需要真实员工交互登录和可用的 Chrome，不以依赖安装成功代替验收通过。
+工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。

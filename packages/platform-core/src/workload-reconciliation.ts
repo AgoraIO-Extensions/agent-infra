@@ -4,10 +4,12 @@ import {
 	type AgentManagementDecisionV1,
 	type AgentManagementStateV1,
 	type AgentManagementTransactionRequestV1,
+	type AgentManagementWorkloadObservationV1,
 	createAgentManagementV1,
 } from "./agent-management.js";
 import type { SecretActivationStorePortV1 } from "./secret-activation.js";
 import { SkillSyncErrorV1 } from "./skill-sync-failure.js";
+import type { WorkloadExecutionCapacityV1 } from "./workload-resource-configuration.js";
 import {
 	hasUnverifiedWorkloadSecretRecoveryV1,
 	syncVerifiedWorkloadSecretUidReceiptsV1,
@@ -42,56 +44,10 @@ export interface WorkloadSkillCapabilityV1 {
 	readonly readOnly: true;
 }
 
-/** Deployment-owned load evidence, private to reconciliation and Dispatch. */
-export interface WorkloadExecutionCapacityV1 {
-	readonly schemaVersion: 1;
-	readonly imageDigest: string;
-	readonly resourceProfileRef: string;
-	readonly resourceConfigurationHash: string;
-	readonly maximumConcurrentExecutions: number;
-	readonly conformanceEvidenceHash: string;
-}
-
-export function parseWorkloadExecutionCapacityV1(
-	input: unknown,
-): WorkloadExecutionCapacityV1 {
-	if (!input || typeof input !== "object" || Array.isArray(input))
-		throw new TypeError("Workload execution capacity is invalid");
-	const value = input as Record<string, unknown>;
-	const keys = [
-		"schemaVersion",
-		"imageDigest",
-		"resourceProfileRef",
-		"resourceConfigurationHash",
-		"maximumConcurrentExecutions",
-		"conformanceEvidenceHash",
-	];
-	if (
-		Object.keys(value).length !== keys.length ||
-		keys.some((key) => !Object.hasOwn(value, key)) ||
-		value.schemaVersion !== 1 ||
-		typeof value.imageDigest !== "string" ||
-		!/^sha256:[a-f0-9]{64}$/.test(value.imageDigest) ||
-		typeof value.resourceProfileRef !== "string" ||
-		!/^[\x21-\x7e]{1,256}$/.test(value.resourceProfileRef) ||
-		typeof value.resourceConfigurationHash !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.resourceConfigurationHash) ||
-		typeof value.conformanceEvidenceHash !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.conformanceEvidenceHash) ||
-		typeof value.maximumConcurrentExecutions !== "number" ||
-		!Number.isSafeInteger(value.maximumConcurrentExecutions) ||
-		value.maximumConcurrentExecutions < 1
-	)
-		throw new TypeError("Workload execution capacity is invalid");
-	return {
-		schemaVersion: 1,
-		imageDigest: value.imageDigest,
-		resourceProfileRef: value.resourceProfileRef,
-		resourceConfigurationHash: value.resourceConfigurationHash,
-		maximumConcurrentExecutions: value.maximumConcurrentExecutions,
-		conformanceEvidenceHash: value.conformanceEvidenceHash,
-	};
-}
+export {
+	parseWorkloadExecutionCapacityV1,
+	type WorkloadExecutionCapacityV1,
+} from "./workload-resource-configuration.js";
 
 export interface WorkloadVersionV1 {
 	/** Main claim observed during a successful single Workload promotion. */
@@ -1248,31 +1204,41 @@ export async function workloadManagementObservationV1(
 	const management = input.management;
 	if (management.status !== "creating" && management.status !== "available")
 		return null;
-	const observation =
-		management.status === "available" &&
-		isRejectedWorkloadRouteClosedForCertificateV1(next)
-			? "service_unavailable"
-			: next.phase === "ready" || next.phase === "rejected"
-				? management.status === "creating"
-					? "creation_succeeded"
-					: "service_ready"
-				: next.phase === "failed"
-					? management.status === "creating"
-						? "creation_failed"
-						: "service_unavailable"
-					: management.status === "available"
-						? "service_updating"
-						: null;
-	if (
-		!observation ||
-		(observation === "service_ready" &&
-			management.serviceAvailability === "ready") ||
-		(observation === "service_updating" &&
-			management.serviceAvailability === "updating") ||
-		(observation === "service_unavailable" &&
-			management.serviceAvailability === "unavailable")
-	)
-		return null;
+	const servingPhase = next.phase === "ready" || next.phase === "rejected";
+	let observation: AgentManagementWorkloadObservationV1["observation"];
+	if (management.status === "creating") {
+		if (servingPhase) observation = "creation_succeeded";
+		else if (next.phase === "failed") observation = "creation_failed";
+		else return null;
+	} else {
+		const availability = management.serviceAvailability;
+		// A stopped Agent retains its verified version and can retain its StatefulSet UID.
+		// A successful probe and promotion clear lastFailure and reset attempts.
+		const awaitingRecovery =
+			next.phase === "rejected" &&
+			availability !== "ready" &&
+			(next.lastFailure !== undefined || next.attempts > 0);
+		if (
+			next.phase === "failed" ||
+			isRejectedWorkloadRouteClosedForCertificateV1(next) ||
+			awaitingRecovery
+		) {
+			if (availability === "unavailable") return null;
+			observation = "service_unavailable";
+		} else if (servingPhase) {
+			if (availability === "ready") return null;
+			observation = "service_ready";
+		} else {
+			// Preflight validates the candidate before touching the serving workload.
+			if (
+				next.phase === "preflight" ||
+				availability === "starting" ||
+				availability === "updating"
+			)
+				return null;
+			observation = "service_updating";
+		}
+	}
 	let result: {
 		request: AgentManagementTransactionRequestV1;
 		decision: AgentManagementDecisionV1;

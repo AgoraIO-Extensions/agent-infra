@@ -10,6 +10,7 @@ import {
 	CODEX_SESSION_EXECUTOR_BINDING_ENV,
 	type CodexSessionExecutorBindingV1,
 	codexConversationKey,
+	codexDeploymentProjectDirectory,
 	codexSessionExecutorBindingDigestV1,
 	createCodexSessionExecutorBindingV1,
 	issueExecutorStartIdentityV1,
@@ -52,6 +53,7 @@ import type {
 	V1Secret,
 	V1Service,
 	V1ServiceAccount,
+	V1VolumeMount,
 } from "@kubernetes/client-node";
 import {
 	type AgentWorkloadPlacementV1,
@@ -103,6 +105,7 @@ import {
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-comparison.js";
 import { skillHubVolumeMountV1 } from "./kubernetes-runtime-skill-mount.js";
+import { maintenanceViewClaim } from "./maintenance-session-view.js";
 import { addPiCompanion, piCompanionImage, piCompanionName } from "./pi-pod.js";
 import { runtimeTextOnlyEnv } from "./sig-core-sdk-trial.js";
 import {
@@ -137,6 +140,7 @@ import { writeWorkspaceSnapshotSecretV1 } from "./workspace-snapshot-secret.js";
 export interface SessionSandboxRuntimeInputV1 {
 	readonly textOnly?: true;
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
+	readonly companionCpuLimitPercent?: 80;
 	readonly providerBinding?: import("@agent-infra/agent-runtime").ProviderDeploymentBinding;
 	readonly driver: "codex" | "claude" | "acp" | "pi";
 	/** Non-sensitive keyless V4 configuration from the verified projection. */
@@ -295,7 +299,22 @@ export interface SessionSandboxOAuthProvisioningV1 {
 	readonly apiSelector: Readonly<Record<string, string>>;
 }
 
+/** The authoritative template and image are checked before attaching a maintenance view. */
+export function nativeProjectTemplate(
+	runtime: SessionSandboxRuntimeInputV1 | null,
+) {
+	if (runtime?.driver === "acp" && runtime.transport !== "paseo-sdk")
+		return "opencode";
+	if (runtime?.driver === "claude" && runtime.transport === undefined)
+		return "claude";
+	if (runtime?.driver === "pi" && runtime.transport === undefined) return "pi";
+	if (runtime?.driver === "codex" && runtime.transport === undefined)
+		return "codex";
+	return undefined;
+}
+
 export interface SessionSandboxAllocationV1 {
+	readonly maintenanceView?: true;
 	readonly podController?: "sig-core-v1.0.12";
 	readonly corePlacement?: AgentWorkloadPlacementV1;
 	readonly piSessionPlacement?: AgentWorkloadPlacementV1;
@@ -812,6 +831,7 @@ const requiredRuntimeInputKeys = [
 const optionalRuntimeInputKeys = [
 	"textOnly",
 	"transport",
+	"companionCpuLimitPercent",
 	"providerBinding",
 	"codexContainerBoundaryEnabled",
 	"codexContainerBoundaryAttestation",
@@ -835,6 +855,10 @@ function validateRuntimeInput(runtime: SessionSandboxRuntimeInputV1) {
 					!optionalRuntimeInputKeys.includes(key),
 			) ||
 			!["codex", "claude", "acp", "pi"].includes(runtime.driver) ||
+			(runtime.companionCpuLimitPercent !== undefined &&
+				(runtime.companionCpuLimitPercent !== 80 ||
+					runtime.driver !== "acp" ||
+					runtime.transport !== "paseo-sdk-pod")) ||
 			(runtime.textOnly !== undefined &&
 				(runtime.textOnly !== true ||
 					runtime.driver !== "codex" ||
@@ -844,7 +868,9 @@ function validateRuntimeInput(runtime: SessionSandboxRuntimeInputV1) {
 					runtime.transport !== "paseo-sdk-pod") ||
 					(runtime.driver !== "pi" &&
 						!(
-							(runtime.driver === "codex" || runtime.driver === "acp") &&
+							(runtime.driver === "codex" ||
+								runtime.driver === "claude" ||
+								runtime.driver === "acp") &&
 							runtime.transport === "paseo-sdk-pod"
 						)) ||
 					(runtime.driver === "codex" &&
@@ -1324,7 +1350,7 @@ function renderSessionSandboxResourcesV1(
 					image: allocation.imageDigest,
 					imagePullPolicy: "IfNotPresent",
 					resources: structuredClone(allocation.resources),
-					ports: [{ containerPort: allocation.containerPort }],
+					ports: [{ containerPort: allocation.containerPort, protocol: "TCP" }],
 					env: [
 						...Object.entries(allocation.env ?? {}).map(([name, value]) => ({
 							name,
@@ -1413,6 +1439,8 @@ function renderSessionSandboxResourcesV1(
 			allocation.workspaceSnapshotProjection,
 		);
 	}
+	let companion: V1Container | undefined;
+	let codexProjectMount: V1VolumeMount | undefined;
 	if (allocation.runtime?.transport === "paseo-sdk-pod") {
 		if (!pod.spec) throw new WorkloadKubernetesError("policy");
 		if (!allocation.podController && allocation.piSessionPlacement)
@@ -1420,17 +1448,66 @@ function renderSessionSandboxResourcesV1(
 				pod.spec,
 				agentWorkloadPodPlacementV1(allocation.piSessionPlacement),
 			);
-		addPiCompanion(
+		companion = addPiCompanion(
 			pod.spec,
 			"workspace",
 			allocation.resources,
 			allocation.runtime.driver === "acp"
 				? "opencode"
-				: allocation.runtime.driver === "codex"
-					? "codex"
-					: "pi",
+				: allocation.runtime.driver,
+			allocation.runtime.companionCpuLimitPercent,
 		);
 	}
+	if (allocation.maintenanceView) {
+		const nativeProject = nativeProjectTemplate(allocation.runtime);
+		const host = pod.spec?.containers.find(
+			(container) => container.name === "runtime",
+		);
+		const consumer = nativeProject ? host : companion;
+		if (!consumer?.volumeMounts || !pod.spec?.volumes)
+			throw new WorkloadKubernetesError("policy");
+		pod.spec.volumes.push({
+			name: "deployment-view",
+			persistentVolumeClaim: {
+				claimName: maintenanceViewClaim(allocation.agentId),
+			},
+		});
+		const mount = {
+			name: "deployment-view",
+			mountPath: nativeProject
+				? "/opt/agent/deployment-view/published/files"
+				: "/opt/agent/deployment-view",
+			subPath: nativeProject
+				? `${allocation.sandboxId}/${nativeProject}-project`
+				: allocation.sandboxId,
+			readOnly: true,
+		};
+		if (nativeProject === "codex") {
+			mount.mountPath = codexDeploymentProjectDirectory(
+				codexConversationKey({
+					agentId: allocation.agentId,
+					conversationId: allocation.sessionId,
+					sessionGeneration: allocation.generation,
+				}),
+			);
+			codexProjectMount = mount;
+		}
+		consumer.volumeMounts.push(mount);
+		if (nativeProject === "opencode" && companion) {
+			if (!companion.volumeMounts) throw new WorkloadKubernetesError("policy");
+			companion.volumeMounts.push({ ...mount });
+		}
+		if (nativeProject && nativeProject !== "codex")
+			consumer.env?.push({
+				name: `AGENT_INFRA_${nativeProject.toUpperCase()}_PROJECT_INSTRUCTIONS`,
+				value: "true",
+			});
+		if (allocation.runtime?.driver === "pi" && companion) {
+			if (!host?.volumeMounts) throw new WorkloadKubernetesError("policy");
+			host.volumeMounts.push({ ...mount });
+		}
+	}
+
 	if (allocation.runtime?.sessionExecutor && allocation.codexSessionExecutor) {
 		if (!pod.spec) throw new WorkloadKubernetesError("policy");
 		const projection = sessionExecutorPodProjectionV1({
@@ -1439,6 +1516,7 @@ function renderSessionSandboxResourcesV1(
 		});
 		Object.assign(pod.spec, projection.placement);
 		projection.executor.volumeMounts?.push(
+			...(codexProjectMount ? [{ ...codexProjectMount }] : []),
 			...(skillMount ? [{ ...skillMount, name: "skill-hub" }] : []),
 			...[...(skillProjection?.containerMounts.values() ?? [])].flat(),
 			...[
@@ -1510,7 +1588,11 @@ function renderSessionSandboxResourcesV1(
 						},
 					]),
 		);
-		runtime.ports?.push({ name: "oauth", containerPort: oauth.port });
+		runtime.ports?.push({
+			name: "oauth",
+			containerPort: oauth.port,
+			protocol: "TCP",
+		});
 		runtime.volumeMounts?.push(
 			{
 				name: "runtime-oauth-private",
@@ -1798,9 +1880,7 @@ export function sessionSandboxImageProjectionV1(
 				allocation.imageDigest,
 				allocation.runtime.driver === "acp"
 					? "opencode"
-					: allocation.runtime.driver === "codex"
-						? "codex"
-						: "pi",
+					: allocation.runtime.driver,
 			),
 			sourceField: "imageDigest",
 		});
@@ -2031,6 +2111,7 @@ function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 		expectedSpec.containers.some(
 			(container) =>
 				container.name === piCompanionName ||
+				container.name === "claude-paseo" ||
 				container.name === "opencode-paseo",
 		)
 	) {
@@ -2050,6 +2131,7 @@ function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 			(container) =>
 				container.name === sessionExecutorContainerNameV1 ||
 				container.name === piCompanionName ||
+				container.name === "claude-paseo" ||
 				container.name === "opencode-paseo",
 		)
 	)
@@ -2620,6 +2702,28 @@ function owned(
 		sessionSandboxLabelsMatchV1(currentLabels, expectedLabels) &&
 		hasSessionSandboxIdentityV1(current, allocation) &&
 		currentFence === String(allocation.resourceFence)
+	);
+}
+
+/** A Core replacement must still belong to the recorded Sandbox and allocation fence. */
+export function isOwnedCoreSessionPodV1(
+	pod: KubernetesObject,
+	allocation: SessionSandboxAllocationV1,
+	sandbox: SessionSandboxResourceIdentityV1,
+) {
+	return (
+		sandbox.kind === "Sandbox" &&
+		!!sandbox.uid &&
+		sandbox.name === allocation.podName &&
+		sandbox.namespace === allocation.namespace &&
+		pod.metadata?.name === allocation.podName &&
+		!!pod.metadata.uid &&
+		owned(
+			pod,
+			{ metadata: metadata(allocation, allocation.podName) },
+			allocation,
+			sandbox,
+		)
 	);
 }
 

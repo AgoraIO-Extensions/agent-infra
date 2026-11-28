@@ -7,6 +7,7 @@ import {
 } from "./workspace-path.js";
 
 export type ClaudeToolOperationCallbacks = Readonly<{
+	connectionToolNames?: ReadonlySet<string>;
 	onStarted?: (toolUseId: string, toolName: string) => Promise<void>;
 	onCompleted?: (toolUseId: string, toolName: string) => Promise<void>;
 	onFailed?: (
@@ -20,9 +21,11 @@ export type ClaudeToolOperationCallbacks = Readonly<{
 		toolUseId: string,
 		tool: "WebFetch" | "WebSearch",
 	) => Promise<boolean>;
+	skillAllowed?: (name: string) => boolean;
 	resolveReadOnlyFile?: (
 		filePath: string,
 		signal: AbortSignal,
+		toolUseId?: string,
 	) => Promise<string | undefined>;
 	cleanupReadOnlyFile?: (filePath: string) => Promise<void>;
 }>;
@@ -105,6 +108,15 @@ export function claudeWorkspaceTools(
 		if (!input || typeof input !== "object" || Array.isArray(input))
 			return undefined;
 		const record = input as Record<string, unknown>;
+		// The registered Connection handler owns schema, permit and scope checks.
+		if (onToolOperation?.connectionToolNames?.has(name)) return record;
+		if (
+			name === "Skill" &&
+			onToolOperation?.skillAllowed &&
+			(typeof record.skill !== "string" ||
+				!onToolOperation.skillAllowed(record.skill))
+		)
+			return undefined;
 		if (name === "WebFetch" || name === "WebSearch") {
 			if (!toolUseId || !onToolOperation?.authorizeNetwork) return undefined;
 			if (name === "WebFetch") {
@@ -218,6 +230,7 @@ export function claudeWorkspaceTools(
 			const resolved = await onToolOperation.resolveReadOnlyFile(
 				filePath,
 				signal,
+				toolUseId,
 			);
 			if (!resolved) return undefined;
 			if (toolUseId !== undefined) {
@@ -292,7 +305,11 @@ export function claudeWorkspaceTools(
 									permissionDecision: allowed
 										? ("allow" as const)
 										: ("deny" as const),
-									permissionDecisionReason: "Conversation workspace policy",
+									permissionDecisionReason:
+										input.hook_event_name === "PreToolUse" &&
+										onToolOperation?.connectionToolNames?.has(input.tool_name)
+											? "Connection tool policy"
+											: "Conversation workspace policy",
 									...(allowed && updatedInput ? { updatedInput } : {}),
 								},
 							};

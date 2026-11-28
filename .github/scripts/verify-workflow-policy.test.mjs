@@ -28,6 +28,25 @@ test("accepts the complete trusted workflow set", async () => {
   assert.deepEqual(validateWorkflowDocuments(await actualWorkflows()), []);
 });
 
+test("preview builds require main admission, verified SHA, and isolated permissions", async () => {
+  const original = await actualWorkflows();
+  for (const mutate of [
+    (w) => { w.on.push = {}; },
+    (w) => { w.jobs.plan.steps[1].with.ref = "${{ inputs.source_sha }}"; },
+    (w) => { w.jobs.plan.steps[0]["continue-on-error"] = true; },
+    (w) => { delete w.jobs.build.needs; },
+    (w) => { w.jobs.build.steps[4].env.PREVIEW_SHA = "${{ inputs.source_sha }}"; },
+    (w) => { w.jobs.build.steps[4]["working-directory"] = "candidate"; },
+    (w) => { w.jobs.build.permissions["id-token"] = "write"; },
+    (w) => { w.jobs.build.environment = "production"; },
+    (w) => { w.jobs.build["runs-on"] = "agent-infra-deploy"; },
+  ]) {
+    const workflows = structuredClone(original);
+    mutate(workflows["prepare-preview-images.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("Preview ")));
+  }
+});
+
 test("native gates reject dispatch, extra jobs, and expanded permissions", async () => {
   for (const mutate of [
     (workflow) => { workflow.on.repository_dispatch = { types: ["pr-gates"] }; },
@@ -56,7 +75,7 @@ test("publishes repository validation through the CI workflow and check", async 
 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
-  assert.equal(Object.keys(workflows).length, 14);
+  assert.equal(Object.keys(workflows).length, 15);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -462,17 +481,34 @@ test("CI waiver only reruns CI for ci:skip changes with minimal permissions", as
   assert(validateWorkflowDocuments(workflows).some((error) => error.includes("must not execute PR head")));
 });
 
+test("image mirror rejects an input-selected or unverified startup source", async () => {
+  const workflows = await actualWorkflows();
+  workflows["mirror-images.yml"].jobs.mirror.steps[0] = {
+    name: "Download trusted mirror code", env: { EXECUTOR_SOURCE_SHA: "${{ inputs.publish_run_id }}" }, run: "echo unverified",
+  };
+  assert(validateWorkflowDocuments(workflows).some(error => error.includes("verified main archive")));
+});
+
+test("image mirror requires the pinned tool installer before copying", async () => {
+  const workflows = await actualWorkflows();
+  workflows["mirror-images.yml"].jobs.mirror.steps.splice(1, 0, {name:"Install mirror tools",run:"echo skip-checksums"});
+  assert(validateWorkflowDocuments(workflows).some(error => error.includes("verified main archive")));
+});
+
 test("image mirror keeps registry credentials in the fixed copy step of trusted runs", async () => {
   const copy = w => w.jobs.mirror.steps.find(step => step.name === "Copy manifests to the internal registry");
   for (const mutate of [
     w => { w.jobs.mirror.if += " || true"; },
+    w => { w.concurrency.group = "mirror-images"; },
+    w => { w.concurrency.group = w.concurrency.group.replace("workflow.path", "workflow_run.name"); },
+    w => { w.jobs.mirror.if = w.jobs.mirror.if.replaceAll("workflow.path", "workflow_run.name"); },
     w => { w.on.pull_request = {}; },
     w => { w.permissions.packages = "write"; },
     w => { w.jobs.mirror.permissions["id-token"] = "write"; },
     w => { w.jobs.mirror.environment = "unprotected"; },
     w => { w.jobs.mirror["runs-on"] = "ack-eci"; },
     w => { w.jobs.mirror["runs-on"] = "ubuntu-24.04"; },
-    w => { w.jobs.mirror.steps[0].with.ref = "${{ github.event.workflow_run.head_sha }}"; },
+    w => { w.jobs.mirror.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ github.event.workflow_run.head_sha }}"; },
     w => { copy(w).run += " --verbose"; },
     w => { copy(w).env.MIRROR_REGISTRY_TOKEN = "${{ secrets.MIRROR_REGISTRY_PASSWORD }}"; },
     w => { w.jobs.mirror.steps.find(step => step.name.startsWith("Plan")).env.MIRROR_REGISTRY_PASSWORD = "${{ secrets.MIRROR_REGISTRY_PASSWORD }}"; },
@@ -561,8 +597,8 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["plan permissions", (w) => { w.jobs.plan.permissions.packages = "read"; }],
     ["hosted plan", (w) => { w.jobs.plan["runs-on"] = "ubuntu-24.04"; }],
     ["plan environment", (w) => { w.jobs.plan.environment = "production-approval"; }],
-    ["caller checkout", (w) => { w.jobs.plan.steps[0].with.ref = "${{ inputs.helm_commit }}"; }],
-    ["persisted token", (w) => { w.jobs.plan.steps[0].with["persist-credentials"] = true; }],
+    ["caller checkout", (w) => { w.jobs.plan.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.helm_commit }}"; }],
+    ["persisted token", (w) => { w.jobs.plan.steps[0].run += "\ngit config credential.helper store"; }],
     ["extra plan step", (w) => { w.jobs.plan.steps.splice(3, 0, {run: "env"}); }],
     ["changed plan command", (w) => { plan(w).run += " --verbose"; }],
     ["GitHub Secret", (w) => { plan(w).env.KUBECONFIG_DATA = "${{ secrets.KUBECONFIG }}"; }],
@@ -571,7 +607,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["approval on deploy runner", (w) => { w.jobs.approve["runs-on"] = "agent-infra-deploy"; }],
     ["approval with OIDC", (w) => { w.jobs.approve.permissions = {"id-token": "write"}; }],
     ["unapproved apply", (w) => { w.jobs.apply.if = "needs.plan.result == 'success'"; }],
-    ["apply without approval result", (w) => { delete w.jobs.apply.steps[3].env.APPROVAL_RESULT; }],
+    ["apply without approval result", (w) => { delete w.jobs.apply.steps.find(step => step.name === "Apply").env.APPROVAL_RESULT; }],
     ["apply after cancel", (w) => { w.jobs.apply.if = w.jobs.apply.if.replace("!cancelled()", "always()"); }],
     ["extra job", (w) => { w.jobs.cutover = structuredClone(w.jobs.apply); }],
   ]) {

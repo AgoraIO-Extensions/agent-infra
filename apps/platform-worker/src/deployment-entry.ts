@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { RuntimeOAuthConfigurationV1Schema } from "@agent-infra/contracts/runtime";
-import type {
-	AgentDefaultRelayKeyEndpointPolicyV1,
-	StandardTemplateModelBindingV1,
-} from "@agent-infra/model-catalog";
+import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
+import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
+import type { AgentDefaultRelayKeyEndpointPolicyV1 } from "@agent-infra/model-catalog";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
 	parseSessionSandboxReserveConfigurationV1,
@@ -14,6 +13,7 @@ import {
 } from "@agent-infra/platform-core";
 import {
 	decideConnectionManualInstallationDeploymentV1,
+	PostgresAgentConfigurationQueryV1,
 	PostgresConnectionManualAssociationReaderV1,
 	PostgresEvaluationTaskAuthorityV1,
 	PostgresSessionOwnerSecretStoreV1,
@@ -57,6 +57,8 @@ import {
 	readHostnameRouteConfigurationV1,
 } from "./hostname-route-configuration.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
+import { createSessionMaintenanceViews } from "./maintenance-session-view.js";
+import { createMaintenancePty } from "./maintenance-terminal-gateway.js";
 import {
 	createPlatformNativeMetadataGatewayAssemblyV1,
 	type PlatformWorkerNativeMetadataGatewayPortsV1,
@@ -75,6 +77,10 @@ import { createWorkerSavedKeyCandidatesApp } from "./saved-key-candidates-servic
 import { isNativeMetadataWorkerOriginV1 } from "./session-workload-adapter.js";
 import { sigCoreSdkTrialImageFromDeployment } from "./sig-core-sdk-trial.js";
 import {
+	recoverWorkerTemplateReleasesV1,
+	workerTemplateBindingsForAgentV1,
+} from "./single-agent-template-binding.js";
+import {
 	type DeploymentSkillMaterializerFactoryV1,
 	resolveDeploymentSkillMaterializerV1,
 } from "./skill-materializer-assembly.js";
@@ -92,7 +98,20 @@ import {
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
 
-type DeploymentConfiguration = {
+type WorkerCredentials = {
+	readonly serviceToken: string;
+	readonly relayKeyDecryptionKeys?: readonly {
+		readonly keyVersion: string;
+		readonly privateKeyPkcs8DerBase64: string;
+	}[];
+};
+
+type DeploymentConfiguration = (
+	| WorkerCredentials
+	| {
+			readonly workerCredentialSource: "mounted";
+	  }
+) & {
 	readonly oidcEmployees?: WecomEmployeeConfiguration;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly automaticTemplatePublications?: readonly import("./template-publication-worker.js").WorkerTemplatePublicationV1[];
@@ -107,12 +126,7 @@ type DeploymentConfiguration = {
 		"workerId" | "runtimeProbe" | "databaseUrl"
 	>;
 	readonly signing: ConversationRuntimeOptionsV2["signing"];
-	readonly serviceToken: string;
 	readonly directory: ConversationRuntimeOptionsV2["directory"];
-	readonly relayKeyDecryptionKeys?: readonly {
-		readonly keyVersion: string;
-		readonly privateKeyPkcs8DerBase64: string;
-	}[];
 	readonly wecom: unknown;
 	readonly connectionConsumerProfile?: unknown;
 	readonly connectionConsumerApproval?: unknown;
@@ -269,16 +283,34 @@ function resolveConnectionInstallation(
 
 // Deployment-owned code supplies current IdentityAdapter facts and Worker-only material.
 // The adjacent configuration.mjs is mounted by the deployment, never bundled into the image.
+const configuration = (await import(
+	new URL("./configuration.mjs", import.meta.url).href
+)) as DeploymentConfiguration;
+function resolveWorkerCredentials(
+	config: DeploymentConfiguration,
+	keyring: DeploymentConfiguration["workloadInput"]["keyring"],
+): WorkerCredentials {
+	if (!("workerCredentialSource" in config)) return config;
+	const tokenFile = process.env.PLATFORM_WORKER_SERVICE_TOKEN_FILE;
+	if (config.workerCredentialSource !== "mounted" || !tokenFile)
+		throw new Error("WORKER_RUNTIME_CREDENTIALS_UNAVAILABLE");
+	try {
+		const token = readFileSync(tokenFile, "utf8");
+		if (!/^[\x21-\x7e]{1,8192}$/u.test(token))
+			throw new Error("Invalid service token");
+		return { serviceToken: token, relayKeyDecryptionKeys: keyring.keys };
+	} catch {
+		throw new Error("WORKER_RUNTIME_CREDENTIALS_UNAVAILABLE");
+	}
+}
 const {
 	sessionSandboxReserves: configuredSessionSandboxReservesFromModule,
 	automaticTemplatePublications,
 	evaluationPolicy,
 	workloadInput: configuredWorkloadInputFromModule,
 	signing,
-	serviceToken,
 	directory: configuredDirectory,
 	oidcEmployees,
-	relayKeyDecryptionKeys,
 	wecom,
 	connectionConsumerProfile,
 	connectionConsumerApproval,
@@ -301,9 +333,7 @@ const {
 	modelDirectory,
 	savedKeyCandidates,
 	savedKeyCandidatesPolicy,
-} = (await import(
-	new URL("./configuration.mjs", import.meta.url).href
-)) as DeploymentConfiguration;
+} = configuration;
 
 if (
 	ownerConnectionBindings !== undefined ||
@@ -313,8 +343,20 @@ if (
 
 // Capture one immutable declaration/byte digest for the Worker and normal RO entry.
 const hostnameRouteConfigurationSource = readHostnameRouteConfigurationV1();
+function captureWorkloadInput(config: DeploymentConfiguration) {
+	if (!("workerCredentialSource" in config)) return config.workloadInput;
+	try {
+		return { ...config.workloadInput };
+	} catch {
+		throw new Error("WORKER_RUNTIME_CREDENTIALS_UNAVAILABLE");
+	}
+}
 const configuredWorkloadInput = {
-	...configuredWorkloadInputFromModule,
+	...captureWorkloadInput(configuration),
+	registry: bindStandardTemplateRegistryDeploymentV1(
+		configuredWorkloadInputFromModule.registry,
+		process.env.AGENT_INFRA_STANDARD_TEMPLATE_REGISTRY,
+	),
 	policy: bindHostnameRouteConfigurationV1(
 		configuredWorkloadInputFromModule.policy,
 		hostnameRouteConfigurationSource?.configuration,
@@ -322,6 +364,11 @@ const configuredWorkloadInput = {
 			configuredWorkloadInputFromModule.policy.namespace,
 	),
 };
+
+const { serviceToken, relayKeyDecryptionKeys } = resolveWorkerCredentials(
+	configuration,
+	configuredWorkloadInput.keyring,
+);
 
 function reserveConfigurationFromDeploymentFile():
 	| SessionSandboxReserveConfigurationV1
@@ -960,8 +1007,38 @@ async function createPreparedOwning(
 	const sessionOwnerSecrets = new PostgresSessionOwnerSecretStoreV1({
 		databaseUrl: productionWorkload.databaseUrl,
 	});
+	const maintenanceConsumer = process.env.PLATFORM_MAINTENANCE_CONSUMER_IMAGE;
+	const maintenanceReader = new PostgresAgentConfigurationQueryV1({
+		databaseUrl: productionWorkload.databaseUrl,
+	});
 	const workload = {
 		...productionWorkload,
+		committedTemplateReleases: await recoverWorkerTemplateReleasesV1(
+			maintenanceReader,
+			productionWorkload.templateModelBindings,
+			productionWorkload.policy.namespace,
+		),
+		readMaintenanceBinding:
+			maintenanceReader.readSessionMaintenanceBinding.bind(maintenanceReader),
+		...(maintenanceConsumer
+			? {
+					maintenanceViews: createSessionMaintenanceViews(
+						productionWorkload.client,
+						{
+							namespace: productionWorkload.policy.namespace,
+							image: process.env.PLATFORM_MAINTENANCE_IMAGE ?? "",
+							storageClass:
+								process.env.PLATFORM_MAINTENANCE_STORAGE_CLASS ?? "",
+							release: process.env.PLATFORM_MAINTENANCE_RELEASE,
+							imagePullSecretName:
+								productionWorkload.policy.imagePullSecretName,
+							placement: agentWorkloadPlacement,
+						},
+						maintenanceConsumer,
+						maintenanceReader,
+					),
+				}
+			: {}),
 		...(automaticTemplatePublications === undefined
 			? {}
 			: { automaticTemplatePublications }),
@@ -1181,6 +1258,9 @@ async function createPreparedOwning(
 		},
 		conversation: {
 			databaseUrl: workload.databaseUrl,
+			maximumWaitingTasksPerAgent: (
+				wecom as { maximumWaitingTasksPerAgent?: number } | undefined
+			)?.maximumWaitingTasksPerAgent,
 			workerId: instanceId,
 			signing,
 			directory,
@@ -1194,6 +1274,7 @@ async function createPreparedOwning(
 				await manualWorker?.close();
 				await manualAssociations?.close();
 				await evaluationAuthority?.close();
+				await maintenanceReader?.close();
 				await sessionOwnerSecrets.close();
 			},
 			relayKeyDecryptor,
@@ -1505,8 +1586,14 @@ export async function createPlatformSavedKeyCandidatesOptionsV1(
 			revision: savedKeyCandidatesPolicy.catalogRevision,
 			load: (loadSignal) => workloadInput.modelCatalog.load(loadSignal),
 		},
-		templateBindings: deployment.workload
-			.templateModelBindings as readonly StandardTemplateModelBindingV1[],
+		templateBindings: deployment.workload.templateModelBindings,
+		...(deployment.workload.singleAgentTemplateRelease ||
+		deployment.workload.committedTemplateReleases.size
+			? {
+					templateBindingsForAgent: (agentId: string) =>
+						workerTemplateBindingsForAgentV1(deployment.workload, agentId),
+				}
+			: {}),
 	});
 	return {
 		app: createWorkerSavedKeyCandidatesApp({ serviceToken, reader }),
@@ -1537,6 +1624,7 @@ export async function readPlatformSessionDemandImagesV1(request: unknown) {
 			workload: {
 				policy: workloadInput.policy,
 				templateModelBindings: workloadInput.templateModelBindings,
+				singleAgentTemplateRelease: workloadInput.singleAgentTemplateRelease,
 				workspaceSnapshotResolver: workloadInput.workspaceSnapshotResolver,
 			},
 			serviceToken,
@@ -1601,4 +1689,61 @@ export async function readPlatformAgentWorkloadDemandImagesV1(
 		request,
 		process.env.PLATFORM_DATABASE_URL,
 	);
+}
+
+export async function createMaintenanceTerminalOptions() {
+	const namespace = process.env.PLATFORM_WORKER_NAMESPACE;
+	const image = process.env.PLATFORM_MAINTENANCE_IMAGE;
+	const storageClass = process.env.PLATFORM_MAINTENANCE_STORAGE_CLASS;
+	if (
+		!namespace ||
+		namespace !== workloadInput.policy.namespace ||
+		!image ||
+		!storageClass
+	)
+		throw new Error("Invalid maintenance deployment");
+	const databaseUrl = process.env.PLATFORM_DATABASE_URL ?? "";
+	const reader = new PostgresAgentConfigurationQueryV1({ databaseUrl });
+	const employees = oidcEmployees
+		? (await import("./oidc-wecom-identity.js")).openWecomEmployeeIdentity(
+				oidcEmployees,
+				databaseUrl,
+			)
+		: undefined;
+	const directory = employees?.directory ?? configuredDirectory;
+	const consumer = process.env.PLATFORM_MAINTENANCE_CONSUMER_IMAGE ?? "";
+	async function current(id: string, activate = false) {
+		const binding = await reader.readMaintenanceWorkerBinding(id);
+		if (
+			!binding ||
+			!(await reader.supportsMaintenanceConsumer(binding.agentId, consumer))
+		)
+			return false;
+		const user = await resolveCurrentTaskUserV1(directory, binding.actorId);
+		if (user?.accountStatus !== "active") return false;
+		return (
+			!activate || (await reader.activateMaintenanceDirectory(binding)) === id
+		);
+	}
+	return {
+		serviceToken: readFileSync(
+			process.env.PLATFORM_MAINTENANCE_TOKEN_FILE ?? "",
+			"utf8",
+		).trim(),
+		...createMaintenancePty(
+			{
+				namespace,
+				image,
+				storageClass,
+				placement: agentWorkloadPlacement,
+				idleMs: workloadInput.idleSandboxReclaimAfterMs,
+				release: process.env.PLATFORM_MAINTENANCE_RELEASE,
+				imagePullSecretName: workloadInput.policy.imagePullSecretName,
+			},
+			current,
+			async () => {
+				await Promise.all([reader.close(), employees?.close()]);
+			},
+		),
+	};
 }

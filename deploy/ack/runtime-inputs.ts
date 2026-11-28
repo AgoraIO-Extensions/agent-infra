@@ -9,13 +9,14 @@ import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "./bootstrap-inputs.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
-import { readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
+import { readSingleAgentTemplateValidationInput, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
+import { runSingleAgentTemplatePreflight } from "./template-model-preflight.mjs";
 import { adoptTemplateValidationV2, parseAdoptedTemplateValidationV2, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
 import { assertWorkerCapacityPolicy, parseRetainedTemplateMeasurements, validateCapacityBindings, validateRetainedTemplateCapacity } from "./workload-capacity.ts";
 import { ApiRolloutObservationError, apiReplicaTarget, apiRolloutTools, observeApiRollout } from "./api-rollout-observation.ts";
 import { prepareReserveInput, readReserveApi, readReserveWorker } from "./session-reserve-inputs.ts";
 import { sessionSandboxReserveDigestV1 } from "../../packages/platform-core/src/session-sandbox-reserves.ts";
-import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { openCodeCompanionResourceProfileRefV1, workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
 type ObjectRecord = Record<string, any>;
 type Kubectl = (args: string[], input?: string) => string;
@@ -71,6 +72,101 @@ const ownerLabel = "agent-infra.agora.io/bootstrap-id";
 const revisionAnnotation = "agent-infra.agora.io/runtime-inputs-hash";
 const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value: unknown) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+
+type SingleAgentPublicationBinding = {
+	revision: string; releaseId: string; agentId: string; expectedConfigurationRevision: number;
+	jobFile: string; jobFileSha256: string; expected: Parameters<typeof runSingleAgentTemplatePreflight>[1];
+};
+type PublicationReadback<T> = {api: Buffer; worker: Buffer; result: T};
+type SingleAgentPublicationHistory<T> =
+	| {status: "absent" | "partial" | "expired" | "unknown"}
+	| ({status: "adopted"; binding: SingleAgentPublicationBinding; recordBytes: Buffer} & PublicationReadback<T>);
+
+// Job and kubeconfig paths can change across hosts. The job digest and installed target identify their original inputs.
+function singleAgentPublicationScope({jobFile: _jobFile, expected: {kubeconfig: _kubeconfig, ...expected}, ...binding}: SingleAgentPublicationBinding) {
+	return { ...binding, expected };
+}
+
+function verifyPublicationReadback(recordBytes: Buffer, readback: PublicationReadback<unknown>) {
+	assert(Buffer.isBuffer(readback.api) && recordBytes.equals(readback.api)
+		&& Buffer.isBuffer(readback.worker) && recordBytes.equals(readback.worker), "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+}
+
+function recoveredPublication<T>(history: SingleAgentPublicationHistory<T>, binding: SingleAgentPublicationBinding): T {
+	if (history.status !== "adopted") {
+		const code = {absent: "ABSENT", partial: "PARTIAL", expired: "EXPIRED", unknown: "UNKNOWN"}[history.status];
+		throw new Error(`RUNTIME_INPUT_SINGLE_AGENT_PUBLICATION_${code ?? "UNKNOWN"}`);
+	}
+	assert(isDeepStrictEqual(singleAgentPublicationScope(history.binding), singleAgentPublicationScope(binding)),
+		"RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	assert(Buffer.isBuffer(history.recordBytes), "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+	verifyPublicationReadback(history.recordBytes, history);
+	const { expected } = binding;
+	const { candidate } = parseAdoptedTemplateValidationV2(JSON.parse(history.recordBytes.toString("utf8")), expected.context, Date.now());
+	assert(candidate.status === "passed" && candidate.evidenceKind === "real-runtime-model" &&
+		candidate.templateId === expected.templateId && candidate.driver === expected.driver &&
+		candidate.imageDigest === expected.imageDigest && candidate.configurationRevision === expected.configurationRevision &&
+		candidate.modelId === expected.modelId, "RUNTIME_INPUT_TEMPLATE_VALIDATION_FAILED");
+	return history.result;
+}
+
+/** Supplying the original approved binding selects read-only recovery, even when the deployment has no record. */
+export async function publishSingleAgentTemplateValidation<T>(deployment: {
+	readBinding(): Promise<SingleAgentPublicationBinding>;
+	/** Atomically reserve an unstarted release under current approval. Existing attempts can only be read. */
+	claimPublication(binding: SingleAgentPublicationBinding): Promise<boolean>;
+	/** Read the deployment's original committed adoption and both actual consumers under current approval. */
+	readPublication(binding: SingleAgentPublicationBinding): Promise<SingleAgentPublicationHistory<T>>;
+	publish(input: {binding: SingleAgentPublicationBinding; recordBytes: Buffer; expiresAt: number; verifyBeforeWrite: () => Promise<void>}):
+		Promise<PublicationReadback<T>>;
+}, attemptDir: string, recover?: SingleAgentPublicationBinding): Promise<T> {
+	const originalScope = recover === undefined ? undefined : structuredClone(singleAgentPublicationScope(recover));
+	const binding = structuredClone(await deployment.readBinding());
+	assert([binding.revision, binding.releaseId, binding.agentId].every(value => typeof value === "string" && value.trim().length > 0)
+		&& Number.isSafeInteger(binding.expectedConfigurationRevision) && binding.expectedConfigurationRevision > 0
+		&& /^[0-9a-f]{64}$/u.test(binding.jobFileSha256), "RUNTIME_INPUT_SINGLE_AGENT_BINDING_INVALID");
+	const { expected } = binding;
+	const verifyBinding = async () => {
+		assert(isDeepStrictEqual(binding, await deployment.readBinding()), "RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	};
+	assert(typeof deployment.readPublication === "function", "RUNTIME_INPUT_SINGLE_AGENT_RECOVERY_UNAVAILABLE");
+	if (originalScope !== undefined) {
+		assert(isDeepStrictEqual(originalScope, singleAgentPublicationScope(binding)),
+			"RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	}
+	const readHistory = async () => {
+		const history = await deployment.readPublication(structuredClone(binding));
+		await verifyBinding();
+		return history;
+	};
+	const history = await readHistory();
+	if (originalScope !== undefined || history.status !== "absent") return recoveredPublication(history, binding);
+	let claimed = false;
+	const measured = await runSingleAgentTemplatePreflight(binding.jobFile, expected, attemptDir, binding.jobFileSha256, async () => {
+		await verifyBinding();
+		claimed = await deployment.claimPublication(structuredClone(binding)) === true;
+		return claimed;
+	});
+	if (!measured) return recoveredPublication(await readHistory(), binding);
+	assert(claimed, "RUNTIME_INPUT_SINGLE_AGENT_PUBLICATION_UNKNOWN");
+	const verifyBeforeWrite = async () => {
+		await verifyBinding();
+		const observed = await readSingleAgentTemplateValidationInput(measured.expectations, expected.templateId, expected.context);
+		assert(observed.candidateBytes.equals(measured.candidateBytes) && observed.preflightBytes.equals(measured.preflightBytes),
+			"RUNTIME_INPUT_LOCAL_DRIFT");
+	};
+	await verifyBeforeWrite();
+	const recordBytes = jsonBytes(adoptTemplateValidationV2({ ...measured, context: expected.context, adoptedAt: Date.now() }));
+	let checkedAtWrite = false;
+	const published = await deployment.publish({ binding: structuredClone(binding), recordBytes: Buffer.from(recordBytes),
+		expiresAt: measured.candidate.validUntil, async verifyBeforeWrite() {
+			await verifyBeforeWrite();
+			checkedAtWrite = true;
+		} });
+	assert(checkedAtWrite, "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+	verifyPublicationReadback(recordBytes, published);
+	return published.result;
+}
 const allowedTrialNamespace = (files: Files, namespace: string) => files.externalServiceTrial
 	? namespace === "agent-infra-ext4425"
 	: namespace === "ack-community-m1-4403" || namespace === "ack-community-m1-4405";
@@ -277,13 +373,14 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	}
 	// One measured receipt either becomes the first full-key approval or re-verifies the existing one.
 	// Returns the new approval, if any.
-	const adoptMeasuredProfile = async (request: any, template: { templateId: string; imageDigest: string }, file: string, measuredBytes: Buffer) => {
+	const adoptMeasuredProfile = async (request: any, template: { templateId: string; imageDigest: string; companionCpuLimitPercent?: 80 }, file: string, measuredBytes: Buffer) => {
 		const freshProfile = {
-			schemaVersion: 1, imageDigest: template.imageDigest, resourceProfileRef: capacity.resourceProfileRef,
+			schemaVersion: 1, imageDigest: template.imageDigest,
+			resourceProfileRef: template.companionCpuLimitPercent === 80 ? openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef) : capacity.resourceProfileRef,
 			resourceConfigurationHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(measuredBytes),
 		};
 		validateCapacityBindings([request], [template], capacity, [freshProfile], new Map([[template.imageDigest, measuredBytes]]));
-		const matches = (p: any) => p.imageDigest === template.imageDigest && p.resourceProfileRef === capacity.resourceProfileRef && p.resourceConfigurationHash === resourceConfigurationHash;
+		const matches = (p: any) => p.imageDigest === template.imageDigest && (p.resourceProfileRef === capacity.resourceProfileRef || p.resourceProfileRef === openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef)) && p.resourceConfigurationHash === resourceConfigurationHash;
 		const approved = profiles.filter(matches);
 		if (files.codexTrial && !files.externalServiceTrial && profiles.length) {
 			assert(profiles.length === 1 && approved.length === 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");

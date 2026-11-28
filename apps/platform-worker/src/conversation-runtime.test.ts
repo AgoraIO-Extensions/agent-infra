@@ -31,6 +31,7 @@ import {
 	type ConversationRuntimeStateV2,
 	createConversationRuntimeV2,
 } from "./conversation-runtime.js";
+import { sessionSandboxModelProjectionFixture } from "./test-support/session-sandbox-v4.js";
 import { createWecomDeploymentCoordinatorV1 } from "./wecom-deployment.js";
 
 const keys = generateKeyPairSync("ed25519");
@@ -3147,19 +3148,76 @@ it("rejects missing per-Agent configuration instead of using another Agent or a 
 	}
 });
 
-it.each(["claude", "pi", "opencode", "custom"])(
-	"derives native observation authority from the stored Workload: %s",
-	async (template) => {
+it.each(
+	[
+		"claude",
+		"pi",
+		"pi-pod",
+		"pi-sdk",
+		"pi-foreign",
+		"pi-unverified",
+		"opencode",
+		"custom",
+	].flatMap((template) =>
+		["Bash", "Skill", "Read"].map((toolId) => [template, toolId]),
+	),
+)(
+	"derives native observation authority from the stored Workload: %s %s",
+	async (template, toolId) => {
 		const h = harness();
 		try {
 			const record = h.record();
 			if (!record?.workload) throw Error();
+			const imageDigest = `sha256:${"a".repeat(64)}`;
 			const source =
 				template === "custom"
 					? { kind: "custom", interactionMode: "platform-adapter" }
-					: { kind: "standard", templateId: template };
+					: {
+							kind: "standard",
+							templateId: template.startsWith("pi") ? "pi" : template,
+							imageDigest,
+						};
 			Object.assign(record.workload.candidate.configuration, { source });
 			Object.assign(record.workload.verified?.configuration ?? {}, { source });
+			if (
+				["pi-pod", "pi-sdk", "pi-foreign", "pi-unverified"].includes(template)
+			) {
+				const modelProjection = sessionSandboxModelProjectionFixture({
+					agentId:
+						template === "pi-foreign" ? "other-agent" : record.workload.agentId,
+					configurationRevision:
+						record.workload.candidate.configuration.revision,
+					imageDigest,
+					driver: "pi",
+					templateId: "pi",
+					transport: template === "pi-sdk" ? "paseo-sdk" : "paseo-sdk-pod",
+				});
+				const modelConfiguration = {
+					schemaVersion: 2,
+					catalogRevision: modelProjection.catalogRevision,
+					defaultOptionId: modelProjection.defaultOptionId,
+					defaultReasoningLevel: modelProjection.defaultReasoningLevel,
+					options: modelProjection.options.map(
+						({ optionId, endpoint, modelId, reasoningLevels }) => ({
+							optionId,
+							endpointId: endpoint.endpointId,
+							modelId,
+							reasoningLevels,
+						}),
+					),
+				};
+				Object.assign(record.workload.candidate.configuration, {
+					modelConfiguration,
+				});
+				Object.assign(record.workload.verified?.configuration ?? {}, {
+					modelConfiguration,
+				});
+				Object.assign(record.workload.candidate, { modelProjection });
+				Object.assign(record.workload.verified ?? {}, {
+					modelProjection:
+						template === "pi-unverified" ? undefined : modelProjection,
+				});
+			}
 			const reference = await h.authorize();
 			const event = {
 				schemaVersion: 2,
@@ -3170,7 +3228,7 @@ it.each(["claude", "pi", "opencode", "custom"])(
 				type: "operation",
 				payload: {
 					kind: "tool",
-					toolId: "Bash",
+					toolId,
 					operationRef: "local",
 					attemptRef: "attempt",
 					phase: "started",
@@ -3188,7 +3246,7 @@ it.each(["claude", "pi", "opencode", "custom"])(
 			const stream = h.runtime.runtimeHost
 				.events(h.events(reference))
 				[Symbol.asyncIterator]();
-			if (template === "claude")
+			if (template === "claude" || (template === "pi-pod" && toolId === "Read"))
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },
 				});

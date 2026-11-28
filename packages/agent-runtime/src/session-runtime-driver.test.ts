@@ -401,6 +401,7 @@ async function driver(
 		modelOptions?: SessionRuntimeDriverOptions["modelOptions"];
 		supportsAttachments?: boolean;
 		paseoCommandDiscovery?: boolean;
+		openCodeReviewVersion?: string;
 		attachmentsNegotiated?: () => boolean;
 		skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 		nativeSkillPrompt?: (name: string, parameters: string) => string;
@@ -433,8 +434,11 @@ async function driver(
 			: {}),
 		cursorPrefix: options.cursorPrefix ?? "test",
 		paseoCommandDiscovery: options.paseoCommandDiscovery,
+		openCodeReviewVersion: options.openCodeReviewVersion,
 		...(options.paseoCommandDiscovery
-			? { nativeCommandSourceVersion: "0.99.0" }
+			? {
+					nativeCommandSourceVersion: options.openCodeReviewVersion ?? "0.99.0",
+				}
 			: {}),
 		retireSession: async () => {},
 		completionStatus: options.completionStatus ?? (() => "completed"),
@@ -845,144 +849,354 @@ it("keeps terminal history readable but rejects a new Turn after configuration d
 	}
 });
 
-it("reopens the original SDK Codex selection and releases its queue while compact runs", async () => {
-	const path = await mkdtemp(join(tmpdir(), "codex-sdk-compact-"));
-	const finish = Promise.withResolvers<void>();
-	const opened: NativeSessionOptions[] = [];
-	const compact = vi.fn(
-		async (session: NativeSessionOptions, _authority, onSubmit) => {
-			onSubmit();
-			await session.admit();
-			await finish.promise;
-			return { stopReason: "stop" };
-		},
-	);
+it("recovers a review rejected before SDK send after the admission timer", async () => {
+	const path = await mkdtemp(join(tmpdir(), "opencode-review-admission-"));
+	const restoring = Promise.withResolvers<void>();
+	const restored = Promise.withResolvers<void>();
+	const send = vi.fn();
 	const open = () =>
 		driver(
 			path,
-			async (session) => {
-				opened.push(session);
-				return {
+			async (session) => ({
+				nativeId: `paseo:${session.runtimeSessionRef}`,
+				select: async () => {},
+				discoverCommands: async () => ({
 					nativeId: `paseo:${session.runtimeSessionRef}`,
-					select: async () => {},
-					prompt: async () => ({ stopReason: "stop" }),
-					discoverCommands: async () => ({
-						nativeId: `paseo:${session.runtimeSessionRef}`,
-						commands: [
-							{
-								name: "compact",
-								kind: "command",
-								argumentHint: "",
-								description: "Compact",
-							},
-						],
-					}),
-					compact,
-					cancel: async () => {
-						finish.resolve();
-					},
-					close: async () => {},
-				};
-			},
-			{
-				paseoCommandDiscovery: true,
-				cursorPrefix: "codex",
-				modelOptions: [
-					{
-						modelOptionId: "primary",
-						nativeModelId: "model-a",
-						reasoningLevels: ["high"],
-					},
-					{
-						modelOptionId: "secondary",
-						nativeModelId: "model-b",
-						reasoningLevels: ["high"],
-					},
-				],
-			},
+					commands: [
+						{
+							kind: "command",
+							name: "review",
+							description: "review changes",
+							argumentHint: "",
+						},
+					],
+				}),
+				prompt: async () => {
+					if (session.openCodeReview) {
+						restoring.resolve();
+						await restored.promise;
+						await session.openCodeReview.authority.revalidate();
+						session.openCodeReview.onSubmit();
+						send();
+					}
+					return { stopReason: "stop" };
+				},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+			{ paseoCommandDiscovery: true, openCodeReviewVersion: "1.19.0" },
 		);
 	let runtime = await open();
 	try {
-		const original = await runtime.execute(command([]));
-		const auth = {
-			principal: { kind: "user" as const, id: "u" },
+		const { nativeSessionRef } = await runtime.execute(command([]));
+		const executionId = "review-b";
+		let current = true;
+		const evidence = {
+			principal: { kind: "user" as const, id: "user-a" },
 			scope: {
 				agentId: "agent-a",
 				conversationId: "conversation-a",
-				executionId: "compact-b",
+				executionId,
 				sessionGeneration: 1,
 			},
 		};
 		const read = {
-			nativeSessionRef: original.nativeSessionRef,
-			signal: AbortSignal.timeout(10000),
-			expiresAt: Date.now() + 10000,
-			assertCurrent: () => auth,
-			revalidate: async () => auth,
+			nativeSessionRef,
+			signal: new AbortController().signal,
+			expiresAt: Date.now() + 60_000,
+			assertCurrent: () => evidence,
+			revalidate: async () => {
+				if (!current) throw new Error("Expired original business grant");
+				return evidence;
+			},
 		};
 		const directory = await runtime.readNativeMetadataV2?.("commands", read);
-		const row = directory?.capabilities[0];
-		if (!row || !directory) throw new Error("missing compact");
+		const row = directory?.capabilities.find((r) => r.name === "review");
+		if (!row || !directory) throw new Error("Missing review capability");
 		const request = runtime.createNativeCommandCommandV2({
 			schemaVersion: 2,
 			kind: "native-command",
-			operationId: "compact-b",
-			executionId: "compact-b",
 			agentId: "agent-a",
 			conversationId: "conversation-a",
+			turnId: "turn-review",
 			sessionGeneration: 1,
-			turnId: "compact-turn",
-			nativeSessionRef: original.nativeSessionRef,
+			nativeSessionRef,
+			operationId: executionId,
+			executionId,
 			capabilityId: row.id,
-			directoryRevision: directory.revision,
 			capabilityName: row.name,
 			capabilitySourceVersion: row.source.version,
+			directoryRevision: directory.revision,
 			parameters: "",
 			parametersDigest: createHash("sha256").update("").digest("hex"),
 			effect: "state_changing",
-			authorizationRecordId: "auth",
+			authorizationRecordId: "review-authorization",
 			keyBinding: {
 				purpose: "agent-default",
 				subjectId: "agent-a",
-				ciphertextRef: "key-ref",
+				ciphertextRef: "key",
 				version: 1,
 			},
 			selection: {
 				schemaVersion: 1,
-				modelOptionId: "secondary",
+				modelOptionId: "primary",
 				reasoningLevel: "high",
 			},
 		});
-		const accepted = await runtime.execute(request, { nativeCommand: read });
-		expect(accepted.result).toEqual({ outcome: "accepted", status: "running" });
-		expect(opened).toHaveLength(2);
-		expect(opened[1]).toMatchObject({
-			runtimeSessionRef: original.nativeSessionRef,
-			nativeId: `paseo:${original.nativeSessionRef}`,
-			selection: request.selection,
-		});
-		expect(await runtime.lookupOperation(request)).toMatchObject({
-			state: "found",
-			record: { result: { status: "running" } },
-		});
-		finish.resolve();
-		await vi.waitFor(async () =>
-			expect(
-				await runtime.getStatus(original.nativeSessionRef, "compact-b"),
-			).toBe("completed"),
-		);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const first = runtime.execute(request, { nativeCommand: read });
+		await restoring.promise;
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect((await first).result.outcome).toBe("unknown");
+		current = false;
+		restored.resolve();
+		vi.useRealTimers();
 		await runtime.close();
 		runtime = await open();
+		const rejected = {
+			outcome: "rejected",
+			code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+			retryable: false,
+		};
+		expect(await runtime.lookupOperation(request)).toMatchObject({
+			state: "found",
+			record: { result: rejected },
+		});
 		expect(
 			await runtime.execute(request, { nativeCommand: read }),
-		).toMatchObject({ result: { status: "completed" } });
-		expect(compact).toHaveBeenCalledOnce();
+		).toMatchObject({ result: rejected });
+		expect(send).not.toHaveBeenCalled();
 	} finally {
-		finish.resolve();
+		restored.resolve();
+		vi.useRealTimers();
 		await runtime.close();
 		await rm(path, { recursive: true, force: true });
 	}
 });
+
+it.each([
+	"codex",
+	"claude-expired",
+	"claude-sent",
+	"claude-before-driver",
+] as const)(
+	"keeps the original SDK compact receipt across reopen (%s)",
+	async (scenario) => {
+		const path = await mkdtemp(join(tmpdir(), "codex-sdk-compact-"));
+		const finish = Promise.withResolvers<void>();
+		const opened: NativeSessionOptions[] = [];
+		const startedAt = Date.now();
+		let now = startedAt;
+		const send = vi.fn();
+		const compact = vi.fn(
+			async (session: NativeSessionOptions, authority, onSubmit) => {
+				authority.assertCurrent();
+				onSubmit();
+				send();
+				if (scenario === "claude-sent") {
+					now += 31_000;
+					authority.assertCurrent();
+				}
+				await session.admit();
+				await finish.promise;
+				return { stopReason: "stop" };
+			},
+		);
+		const open = () =>
+			driver(
+				path,
+				async (session) => {
+					opened.push(session);
+					if (
+						session.executionId === "compact-b" &&
+						scenario === "claude-expired"
+					)
+						now += 31_000;
+					return {
+						nativeId: `paseo:${session.runtimeSessionRef}`,
+						select: async () => {},
+						prompt: async () => ({ stopReason: "stop" }),
+						discoverCommands: async () => ({
+							nativeId: `paseo:${session.runtimeSessionRef}`,
+							commands: [
+								{
+									name: "compact",
+									kind: "command",
+									argumentHint: "",
+									description: "Compact",
+								},
+							],
+						}),
+						compact,
+						cancel: async () => {
+							finish.resolve();
+						},
+						close: async () => {},
+					};
+				},
+				{
+					paseoCommandDiscovery: true,
+					cursorPrefix: scenario === "codex" ? "codex" : "claude",
+					modelOptions: [
+						{
+							modelOptionId: "primary",
+							nativeModelId: "model-a",
+							reasoningLevels: ["high"],
+						},
+						{
+							modelOptionId: "secondary",
+							nativeModelId: "model-b",
+							reasoningLevels: ["high"],
+						},
+					],
+				},
+			);
+		let runtime = await open();
+		try {
+			const original = await runtime.execute(command([]));
+			const auth = {
+				principal: { kind: "user" as const, id: "u" },
+				scope: {
+					agentId: "agent-a",
+					conversationId: "conversation-a",
+					executionId: "compact-b",
+					sessionGeneration: 1,
+				},
+			};
+			const read = {
+				nativeSessionRef: original.nativeSessionRef,
+				signal: AbortSignal.timeout(10000),
+				expiresAt: startedAt + 30_000,
+				assertCurrent() {
+					if (now >= this.expiresAt)
+						throw new RuntimeHostError(
+							"RUNTIME_GRANT_INVALID",
+							"Execution authorization expired",
+							403,
+							false,
+							undefined,
+							"operation-business-expired",
+						);
+					return auth;
+				},
+				revalidate: async () => auth,
+			};
+			const directory = await runtime.readNativeMetadataV2?.("commands", read);
+			const row = directory?.capabilities[0];
+			if (!row || !directory) throw new Error("missing compact");
+			const request = runtime.createNativeCommandCommandV2({
+				schemaVersion: 2,
+				kind: "native-command",
+				operationId: "compact-b",
+				executionId: "compact-b",
+				agentId: "agent-a",
+				conversationId: "conversation-a",
+				sessionGeneration: 1,
+				turnId: "compact-turn",
+				nativeSessionRef: original.nativeSessionRef,
+				capabilityId: row.id,
+				directoryRevision: directory.revision,
+				capabilityName: row.name,
+				capabilitySourceVersion: row.source.version,
+				parameters: "",
+				parametersDigest: createHash("sha256").update("").digest("hex"),
+				effect: "state_changing",
+				authorizationRecordId: "auth",
+				keyBinding: {
+					purpose: "agent-default",
+					subjectId: "agent-a",
+					ciphertextRef: "key-ref",
+					version: 1,
+				},
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "secondary",
+					reasoningLevel: "high",
+				},
+			});
+			if (scenario === "claude-before-driver") {
+				const expected = {
+					outcome: "rejected",
+					reason: "authorization_expired",
+				};
+				expect(await runtime.recordExpiredNativeCommand(request)).toMatchObject(
+					{ result: expected },
+				);
+				expect(
+					await runtime.recordExpiredNativeCommand(request),
+				).toBeUndefined();
+				await runtime.close();
+				runtime = await open();
+				expect(await runtime.lookupOperation(request)).toMatchObject({
+					state: "found",
+					record: { result: expected },
+				});
+				expect(
+					await runtime.execute(request, { nativeCommand: read }),
+				).toMatchObject({ result: expected });
+				expect(send).not.toHaveBeenCalled();
+				return;
+			}
+			const accepted = await runtime.execute(request, { nativeCommand: read });
+			expect(await runtime.recordExpiredNativeCommand(request)).toBeUndefined();
+			if (scenario !== "codex") {
+				const expected =
+					scenario === "claude-expired"
+						? {
+								outcome: "rejected",
+								code: "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+								reason: "authorization_expired",
+								retryable: false,
+							}
+						: { outcome: "unknown", code: "RUNTIME_ACCEPTANCE_UNKNOWN" };
+				expect(accepted.result).toMatchObject(expected);
+				await runtime.close();
+				runtime = await open();
+				expect(await runtime.lookupOperation(request)).toMatchObject({
+					state: "found",
+					record: { result: expected },
+				});
+				expect(
+					(await runtime.execute(request, { nativeCommand: read })).result,
+				).toMatchObject(expected);
+				expect(send).toHaveBeenCalledTimes(
+					scenario === "claude-expired" ? 0 : 1,
+				);
+				return;
+			}
+			expect(accepted.result).toEqual({
+				outcome: "accepted",
+				status: "running",
+			});
+			expect(opened).toHaveLength(2);
+			expect(opened[1]).toMatchObject({
+				runtimeSessionRef: original.nativeSessionRef,
+				nativeId: `paseo:${original.nativeSessionRef}`,
+				selection: request.selection,
+			});
+			expect(await runtime.lookupOperation(request)).toMatchObject({
+				state: "found",
+				record: { result: { status: "running" } },
+			});
+			finish.resolve();
+			await vi.waitFor(async () =>
+				expect(
+					await runtime.getStatus(original.nativeSessionRef, "compact-b"),
+				).toBe("completed"),
+			);
+			await runtime.close();
+			runtime = await open();
+			expect(
+				await runtime.execute(request, { nativeCommand: read }),
+			).toMatchObject({ result: { status: "completed" } });
+			expect(compact).toHaveBeenCalledOnce();
+		} finally {
+			finish.resolve();
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("persists exactly one authorized Pi command and reads the same receipt after restart", async () => {
 	const path = await mkdtemp(join(tmpdir(), "pi-sdk-command-"));
@@ -1400,6 +1614,111 @@ it("keeps text-only turns working without a file bridge", async () => {
 		await rm(path, { recursive: true, force: true });
 	}
 });
+
+it.each(["completed", "interrupted"] as const)(
+	"reopens the original %s sandbox-local Read without resending the Turn",
+	async (outcome) => {
+		const path = await mkdtemp(join(tmpdir(), "session-local-read-"));
+		const recorded = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const started = {
+			kind: "tool",
+			phase: "started",
+			toolId: "Read",
+			executionBoundary: "sandbox-local",
+			operationRef: randomUUID(),
+			attemptRef: randomUUID(),
+			startedAt: "2026-01-01T00:00:00.000Z",
+		} as const;
+		const prompt = vi.fn(async (options: NativeSessionOptions) => {
+			await options.admit();
+			await options.recordOperationFact?.(started);
+			if (outcome === "completed") {
+				await options.recordOperationFact?.({
+					...started,
+					phase: "completed",
+					finishedAt: "2026-01-01T00:00:01.000Z",
+				});
+			}
+			recorded.resolve();
+			await release.promise;
+			return { stopReason: "completed" };
+		});
+		const openSession = async (options: NativeSessionOptions) => ({
+			nativeId: "native-local-read",
+			select: async () => {},
+			prompt: () => prompt(options),
+			cancel: async () => {},
+			close: async () => {},
+		});
+		let runtime = await driver(path, openSession);
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			await recorded.promise;
+			const statePath = join(path, nativeSessionRef, "state.json");
+			if (outcome === "completed") {
+				release.resolve();
+				await vi.waitFor(async () =>
+					expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
+						"completed",
+					),
+				);
+			}
+			const durable = await readFile(statePath);
+			const original = await runtime.replayEvents(
+				nativeSessionRef,
+				"execution-a",
+			);
+			release.resolve();
+			await runtime.close();
+			// Reopen the bytes committed at the selected cutoff, under the original Session.
+			await writeFile(statePath, durable);
+			runtime = await driver(path, openSession);
+			const restored = await runtime.replayEvents(
+				nativeSessionRef,
+				"execution-a",
+			);
+			expect(restored.slice(0, original.length)).toEqual(original);
+			if (outcome === "completed") {
+				expect(restored).toEqual(original);
+			} else {
+				const operations = restored.filter(
+					(event) => event.type === "operation",
+				);
+				expect(operations.map((event) => event.payload)).toEqual([
+					started,
+					{ ...started, phase: "unknown", failureCode: "recovery_unconfirmed" },
+				]);
+				expect(operations[1]?.occurredAt).not.toBe(started.startedAt);
+				expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
+					"unknown",
+				);
+			}
+			await runtime.close();
+			runtime = await driver(path, openSession);
+			expect(
+				await runtime.replayEvents(nativeSessionRef, "execution-a"),
+			).toEqual(restored);
+			expect(prompt).toHaveBeenCalledOnce();
+			// The same observation without the sandbox boundary still requires an earlier intent.
+			const unbound = JSON.parse(durable.toString());
+			for (const fact of unbound.turns[0].operationFacts)
+				delete fact.executionBoundary;
+			for (const event of unbound.turns[0].events)
+				if (event.type === "operation") delete event.payload.executionBoundary;
+			await runtime.close();
+			await writeFile(statePath, JSON.stringify(unbound));
+			runtime = await driver(path, openSession);
+			await expect(
+				runtime.replayEvents(nativeSessionRef, "execution-a"),
+			).rejects.toMatchObject({ code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE" });
+		} finally {
+			release.resolve();
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("replays committed operation facts with stable cursors across restart", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-fact-replay-"));

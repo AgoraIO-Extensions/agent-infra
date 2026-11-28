@@ -5,7 +5,13 @@ import {
 	validatePlatformSecretRecordV1,
 } from "@agent-infra/contracts/workload";
 import {
+	consumesMaintenanceViewV1,
+	maintenanceConsumerDigestsV1,
+	validateRuntimeModelProjectionV4,
+} from "@agent-infra/model-catalog";
+import {
 	type AgentManagementStateV1,
+	openCodeCompanionResourceProfileRefV1,
 	parseWorkloadCapabilitiesV1,
 	parseWorkloadExecutionCapacityV1,
 	parseWorkloadSecretRecoveriesV1,
@@ -14,6 +20,7 @@ import {
 	type WorkloadReconciliationStateV1,
 	type WorkloadReconciliationStorePortV1,
 	type WorkloadSecretBindingV1,
+	type WorkloadVersionV1,
 	workloadManagementObservationV1,
 } from "@agent-infra/platform-core";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -33,6 +40,70 @@ import { PostgresSecretActivationStoreV1 } from "./secret-activation.js";
 import { persistSessionSandboxUpgradeIntents } from "./session-sandbox-upgrade.js";
 
 const defaultWorkloadLeaseMs = 300_000;
+
+/** A maintenance view can be attached only to the Agent's admitted native consumer. */
+export function supportsMaintenanceConsumerV1(
+	state: unknown,
+	agentId: string,
+	images: string,
+): boolean {
+	try {
+		const decoded = decodePersistedWorkloadStateV1(state, agentId);
+		const verified = decoded && !decoded.legacy ? decoded.state.verified : null;
+		if (
+			!verified ||
+			verified.configuration.source.kind !== "standard" ||
+			!maintenanceConsumerDigestsV1(images).has(
+				verified.configuration.source.imageDigest,
+			) ||
+			validateAgentWorkloadDesiredV1(verified.deployment).imageDigest !==
+				verified.configuration.source.imageDigest
+		)
+			return false;
+		const binding = validateRuntimeModelProjectionV4(
+			verified.modelProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		return consumesMaintenanceViewV1(binding);
+	} catch {
+		// An unverified or legacy projection cannot authorize a deployment volume.
+		return false;
+	}
+}
+
+/** The Agent control deployment keeps its original profile. Only a Session uses the
+ * companion layout approved for this exact image and verified model configuration. */
+export function verifiedSessionDeploymentV1(
+	verified: WorkloadVersionV1 | null | undefined,
+) {
+	const deployment = validateAgentWorkloadDesiredV1(verified?.deployment);
+	const capacity = verified?.executionCapacity;
+	if (
+		!verified ||
+		!capacity ||
+		capacity.resourceProfileRef !==
+			openCodeCompanionResourceProfileRefV1(deployment.resourceProfileRef)
+	)
+		return deployment;
+	const source = verified.configuration.source;
+	const projection = validateRuntimeModelProjectionV4(
+		verified.modelProjection,
+		verified.configuration,
+	);
+	const binding = projection.standardTemplateBinding;
+	if (
+		capacity.imageDigest !== deployment.imageDigest ||
+		source.kind !== "standard" ||
+		source.templateId !== "opencode" ||
+		source.imageDigest !== deployment.imageDigest ||
+		binding.templateId !== source.templateId ||
+		binding.imageDigest !== deployment.imageDigest ||
+		binding.driver !== "acp" ||
+		binding.transport !== "paseo-sdk-pod"
+	)
+		throw new TypeError("Invalid OpenCode Session capacity binding");
+	return { ...deployment, resourceProfileRef: capacity.resourceProfileRef };
+}
 
 function parsePersistedWorkloadReconciliationFailureV1(
 	input: unknown,

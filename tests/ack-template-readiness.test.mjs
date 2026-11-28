@@ -8,6 +8,7 @@ import {
 	readFile,
 	realpath,
 	rm,
+	stat,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -64,6 +65,127 @@ const baseJob = {
 	placement: { nodeSelector: { type: "virtual-kubelet" } },
 };
 
+test("single-Agent capture rejects a job outside its deployment tuple before starting an attempt", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "single-agent-preflight-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const context = {
+		sourceCommit: baseJob.sourceCommit,
+		clusterUid: "cluster-1",
+		installationId: "install-1",
+		namespace: baseJob.namespace,
+		namespaceUid: "namespace-1",
+	};
+	const job = {
+		...baseJob,
+		imageReference: `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-claude@${baseJob.imageDigest}`,
+		validationContext: context,
+	};
+	const expected = {
+		context,
+		kubeconfig: job.kubeconfig,
+		templateId: job.templateId,
+		driver: job.driver,
+		modelId: job.modelId,
+		imageDigest: job.imageDigest,
+		configurationRevision: job.configurationRevision,
+	};
+	const file = join(dir, "job.json");
+	const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+	const foreign = JSON.stringify({ ...job, validationContext: undefined });
+	await writeFile(file, `${foreign}\n`, { mode: 0o600 });
+	for (const expectedJobSha256 of [undefined, digest(foreign)]) {
+		await assert.rejects(
+			preflight.runSingleAgentTemplatePreflight(
+				file,
+				expected,
+				dir,
+				expectedJobSha256,
+			),
+			/PREFLIGHT_JOB_HASH_INVALID/,
+		);
+	}
+	for (const change of [
+		{ imageReference: baseJob.imageReference },
+		{ imageDigest: `sha256:${"d".repeat(64)}` },
+		{ sourceCommit: "c".repeat(40) },
+		{ kubeconfig: "/private/foreign" },
+		{ namespace: "foreign" },
+		{ templateId: "pi" },
+		{ driver: "pi" },
+		{ modelId: "foreign-model" },
+		{ configurationRevision: "other-revision" },
+		{ transport: "paseo-sdk-pod" },
+		{ validationContext: { ...context, installationId: "foreign" } },
+		{ validationContext: undefined },
+	]) {
+		const bytes = JSON.stringify({ ...job, ...change });
+		await writeFile(file, bytes, {
+			mode: 0o600,
+		});
+		await assert.rejects(
+			preflight.runSingleAgentTemplatePreflight(
+				file,
+				expected,
+				dir,
+				digest(bytes),
+			),
+		);
+	}
+	assert.deepEqual(await readdir(dir), ["job.json"]);
+	// Only this subprocess sees the simulated Kubernetes read. A foreign namespace UID
+	// must reject both attempts even when the job requests a directory with old evidence.
+	const stale = join(dir, "stale");
+	await mkdir(stale);
+	await writeFile(join(stale, "template-model-validation.receipt.json"), "{}");
+	const attemptJob = JSON.stringify({
+		...job,
+		outputDirectory: stale,
+		protocol: "openai-responses-v1",
+	});
+	await writeFile(file, attemptJob);
+	await writeFile(join(dir, "expected.json"), JSON.stringify(expected));
+	await writeFile(
+		join(dir, "kubectl"),
+		`#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[4] !== "get" || args[5] !== "namespace") process.exit(27);
+console.log(JSON.stringify({metadata:{uid:"other-cluster"}}));`,
+		{ mode: 0o700 },
+	);
+	const result = spawnSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import assert from "node:assert/strict";
+		import { readFile } from "node:fs/promises";
+		import { runSingleAgentTemplatePreflight } from ${JSON.stringify(new URL("../deploy/ack/template-model-preflight.mjs", import.meta.url).href)};
+		const [file, expected, root, hash] = process.argv.slice(1);
+		for (let i = 0; i < 2; i++)
+			await assert.rejects(runSingleAgentTemplatePreflight(file, JSON.parse(await readFile(expected)), root, hash), /PREFLIGHT_TARGET_INVALID/);
+	`,
+			file,
+			join(dir, "expected.json"),
+			dir,
+			digest(attemptJob),
+		],
+		{
+			encoding: "utf8",
+			env: { ...process.env, PATH: dir },
+		},
+	);
+	assert.equal(result.status, 0, result.stderr);
+	const outputs = (await readdir(dir)).filter((name) =>
+		name.startsWith("template-run-"),
+	);
+	assert.equal(outputs.length, 2);
+	for (const output of outputs) {
+		assert.equal((await stat(join(dir, output))).mode & 0o777, 0o700);
+		assert.deepEqual(await readdir(join(dir, output)), []);
+	}
+});
+
 test("Codex SDK preflight uses Responses and its private Codex companion", () => {
 	const job = {
 		...baseJob,
@@ -104,6 +226,82 @@ test("Codex SDK preflight uses Responses and its private Codex companion", () =>
 		{ ...job, transport: "paseo-sdk" },
 	])
 		assert.throws(() => validateTemplatePreflightJob(invalid));
+});
+
+test("Claude SDK Pod preflight uses Messages and its private Claude companion", () => {
+	const job = {
+		...baseJob,
+		transport: "paseo-sdk-pod",
+		resourceProfileRef: "claude-sdk-test",
+		storageClassName: "disk",
+		storageSize: "20Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	};
+	const { pod } = renderTemplatePreflightPod({
+		job: validateTemplatePreflightJob(job),
+		owner: "claude-sdk-test",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	assert.equal(pod.spec.containers.length, 2);
+	assert.equal(pod.spec.containers[1].name, "claude-paseo");
+	assert.deepEqual(pod.spec.containers[1].env, [
+		{ name: "AGENT_INFRA_PASEO_PROVIDER", value: "claude" },
+	]);
+	assert.equal(pod.spec.shareProcessNamespace, false);
+	assert.deepEqual(
+		pod.spec.containers[0].env.filter(
+			(entry) => entry.name === "AGENT_INFRA_RUNTIME_TRANSPORT",
+		),
+		[{ name: "AGENT_INFRA_RUNTIME_TRANSPORT", value: "paseo-sdk-pod" }],
+	);
+	for (const invalid of [
+		{ ...job, driver: "pi" },
+		{ ...job, protocol: "openai-responses-v1" },
+		{ ...job, transport: "paseo-sdk" },
+	])
+		assert.throws(() => validateTemplatePreflightJob(invalid));
+});
+
+test("OpenCode preflight renders the CPU split selected for that SDK image", () => {
+	const job = {
+		...baseJob,
+		templateId: "opencode",
+		driver: "acp",
+		transport: "paseo-sdk-pod",
+		companionCpuLimitPercent: 80,
+		resourceProfileRef: "opencode-sdk-test",
+		storageClassName: "disk",
+		storageSize: "20Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	};
+	const { pod } = renderTemplatePreflightPod({
+		job: validateTemplatePreflightJob(job),
+		owner: "opencode-sdk-test",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	assert.deepEqual(
+		pod.spec.containers.map((c) => [c.name, c.resources.limits.cpu]),
+		[
+			["runtime", "200m"],
+			["opencode-paseo", "800m"],
+		],
+	);
+	for (const change of [
+		{ transport: undefined },
+		{ templateId: "pi", driver: "pi" },
+		{ companionCpuLimitPercent: 50 },
+	]) {
+		assert.throws(
+			() => validateTemplatePreflightJob({ ...job, ...change }),
+			/PREFLIGHT_TRANSPORT_INVALID/u,
+		);
+	}
 });
 
 test("Pi SDK preflight selects the same transport as its session Pod and keeps the model key execution scoped", () => {
@@ -208,6 +406,7 @@ test("Codex SDK runner produces receipts from the original Codex Paseo journal a
 			modelConfig: JSON.stringify(modelConfig),
 			serviceToken: "synthetic-service-token",
 		});
+		pod.metadata.uid = "33333333-3333-4333-8333-333333333333";
 		pod.spec.nodeName = "virtual-kubelet-test";
 		pod.status = {
 			phase: "Running",
@@ -230,12 +429,23 @@ import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 const { job, pod, directory } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
 const originalExec = childProcess.execFileSync;
+const originalNow = Date.now;
+let elapsedDuringSubmit = 0;
+let elapsedInTransit = 0;
+const monotonicNow = performance.now.bind(performance);
+Object.defineProperty(performance, 'now', { value: () => monotonicNow() + elapsedInTransit });
+let renewed = false;
+let observedHostSecond;
+Date.now = () => originalNow() + elapsedDuringSubmit;
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
   if (args[4] === 'get') return JSON.stringify(pod);
   const scriptIndex = args.indexOf('-e');
   const script = args[scriptIndex + 1];
-  if (script.includes('console.log(Date.now())')) return String(Date.now());
+  if (script.includes('console.log(Date.now())')) {
+    if (elapsedDuringSubmit) throw new Error('POD_EXEC_BUSY_AFTER_ACCEPT');
+    return String(Date.now());
+  }
   if (script.includes('createHash')) return job.runtimeModuleSha256;
   const proofArgs = args.slice(scriptIndex + 2);
   fs.appendFileSync(path.join(directory, 'proof-roots.jsonl'), JSON.stringify(proofArgs[0]) + '\\n');
@@ -244,10 +454,39 @@ childProcess.execFileSync = (command, args, options) => {
 };
 syncBuiltinESMExports();
 globalThis.fetch = async (url, options) => {
-  const request = JSON.parse(options.body);
   const route = new URL(url).pathname;
+  if (route === '/healthz') {
+    if (options.redirect !== 'error' || options.headers?.authorization || options.body) throw new Error('UNEXPECTED_HEALTH_REQUEST');
+    const outcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    let hostNow = Date.now();
+    if (outcome === 'completed' && observedHostSecond === undefined) hostNow -= 1000;
+    if (outcome === 'expired-clock') hostNow += 60000;
+    if (outcome === 'delayed-clock') {
+      hostNow += 2000;
+      elapsedInTransit = 31000;
+    }
+    const date = new Date(hostNow).toUTCString();
+    observedHostSecond = Date.parse(date);
+    return new Response(null, { headers: { date } });
+  }
+  const request = JSON.parse(options.body);
+  if (route.endsWith('/authorizations/renew')) {
+    renewed = true;
+    return Response.json({ schemaVersion: 3, executionId: request.executionId, expiresAt: Date.now()+30000 });
+  }
   if (route.endsWith('/turns')) {
     const r = request.businessRequest;
+    const claims = JSON.parse(Buffer.from(r.grant.token.split('.')[1], 'base64url'));
+    if (observedHostSecond < claims.issuedAt) throw new Error('GRANT_NOT_YET_VALID');
+    if (['expired-clock', 'delayed-clock'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
+      fs.writeFileSync(path.join(directory, 'unexpected-clock-submit'), 'sent');
+    }
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'submit-error') {
+      const intentPath = path.join(directory, 'submit-error-output', 'submit-intent.json');
+      const observed = { requestId: r.requestId, executionId: r.executionId, intentPresent: fs.existsSync(intentPath) };
+      fs.appendFileSync(path.join(directory, 'submitted.jsonl'), JSON.stringify(observed) + '\\n');
+      return Response.json({ code: 'RUNTIME_DRIVER_INVALID' }, { status: 503 });
+    }
     const ref = '22222222-2222-4222-8222-222222222222';
     const binding = { ref, agentId: r.agentId, conversationId: r.conversationId, sessionGeneration: r.sessionGeneration };
     const root = path.join(directory, 'codex-paseo-driver');
@@ -257,10 +496,23 @@ globalThis.fetch = async (url, options) => {
       model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
     fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref,
       messages: ['PRIVATE-JOURNAL-SENTINEL'], turns: [{ executionId: r.executionId, turnId: r.turnId, status: 'completed', configVersion: job.runtimeConfigVersion, operationFacts: [fact] }] }));
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'completed') elapsedDuringSubmit = 16000;
     return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'completed' } });
   }
   if (route.endsWith('/events/read')) {
+    if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME !== 'completed') {
+      const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
+        failureCode: 'response_incomplete', durationMs: 37,
+        model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
+      return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', executionId: request.executionId, events: [
+        { ...base, adapterEventKey: 'text-1', cursor: 'cursor-1', type: 'text', payload: { delta: 'PRIVATE-JOURNAL-SENTINEL' } },
+        process.env.ACK_SDK_FIXTURE_OUTCOME === 'unknown'
+          ? { ...base, schemaVersion: 2, adapterEventKey: 'operation-1', cursor: 'cursor-2', type: 'operation', payload }
+          : { ...base, adapterEventKey: 'completed-1', cursor: 'cursor-2', type: 'completed', payload: { status: 'failed' } },
+      ] });
+    }
     return Response.json({ schemaVersion: 4, hostSessionRef: request.hostSessionRef, executionId: request.executionId, events: [
       { ...base, adapterEventKey: 'text-1', cursor: 'cursor-1', type: 'text', payload: { delta: 'READY' } },
       { ...base, adapterEventKey: 'completed-1', cursor: 'cursor-2', type: 'completed', payload: { status: 'completed' } },
@@ -270,24 +522,82 @@ globalThis.fetch = async (url, options) => {
 };
 `,
 		);
-		const result = spawnSync(
-			process.execPath,
-			[
-				"--import",
-				preload,
-				new URL(
-					"../deploy/ack/template-model-preflight-runner.mts",
-					import.meta.url,
-				).pathname,
-				jobFile,
-			],
-			{
-				encoding: "utf8",
-				timeout: 15_000,
-				env: { ...process.env, ACK_SDK_RUNNER_FIXTURE: fixtureFile },
-			},
-		);
+		const run = (file, outcome) =>
+			spawnSync(
+				process.execPath,
+				[
+					"--import",
+					preload,
+					new URL(
+						"../deploy/ack/template-model-preflight-runner.mts",
+						import.meta.url,
+					).pathname,
+					file,
+				],
+				{
+					encoding: "utf8",
+					timeout: 15_000,
+					env: {
+						...process.env,
+						ACK_SDK_RUNNER_FIXTURE: fixtureFile,
+						ACK_SDK_FIXTURE_OUTCOME: outcome,
+					},
+				},
+			);
+		const result = run(jobFile, "completed");
 		assert.equal(result.status, 0, result.stdout + result.stderr);
+		for (const outcome of ["expired-clock", "delayed-clock"]) {
+			const output = join(directory, outcome);
+			const clockJob = await save(
+				outcome + "-job.json",
+				JSON.stringify({ ...job, outputDirectory: output }),
+			);
+			const rejected = run(clockJob, outcome);
+			assert.equal(rejected.status, 1);
+			assert.match(rejected.stderr, /actual-runtime-submit/);
+			await assert.rejects(stat(join(output, "submit-intent.json")), {
+				code: "ENOENT",
+			});
+		}
+		await assert.rejects(stat(join(directory, "unexpected-clock-submit")), {
+			code: "ENOENT",
+		});
+		const failedOutput = join(directory, "submit-error-output");
+		const failedJob = await save(
+			"submit-error-job.json",
+			JSON.stringify({
+				...job,
+				outputDirectory: failedOutput,
+			}),
+		);
+		const firstSubmit = run(failedJob, "submit-error");
+		assert.equal(firstSubmit.status, 1);
+		assert.match(firstSubmit.stderr, /RUNTIME_DRIVER_INVALID/);
+		const attempted = JSON.parse(
+			await readFile(join(directory, "submitted.jsonl"), "utf8"),
+		);
+		const intentPath = join(failedOutput, "submit-intent.json");
+		const intentText = await readFile(intentPath, "utf8");
+		const intent = JSON.parse(intentText);
+		assert.equal(attempted.intentPresent, true);
+		assert.equal((await stat(intentPath)).mode & 0o777, 0o600);
+		assert.equal(intent.podUid, pod.metadata.uid);
+		assert.equal(intent.frozen.requestId, attempted.requestId);
+		assert.equal(intent.frozen.executionId, attempted.executionId);
+		assert.equal(intent.sourceCommit, job.sourceCommit);
+		assert.equal(intent.imageDigest, job.imageDigest);
+		assert.doesNotMatch(
+			intentText,
+			/synthetic-relay-key|synthetic-service-token|BEGIN PRIVATE KEY|Reply with the single word/,
+		);
+		const repeated = run(failedJob, "submit-error");
+		assert.equal(repeated.status, 1);
+		assert.match(repeated.stderr, /original-runtime-submit-unconfirmed/);
+		assert.deepEqual(
+			JSON.parse(await readFile(join(directory, "submitted.jsonl"), "utf8")),
+			attempted,
+		);
+		assert.equal(await readFile(intentPath, "utf8"), intentText);
 		const receipt = JSON.parse(
 			await readFile(
 				join(job.outputDirectory, "template-model-preflight.receipt.json"),
@@ -311,6 +621,35 @@ globalThis.fetch = async (url, options) => {
 			JSON.stringify(receipt).includes("PRIVATE-JOURNAL-SENTINEL"),
 			false,
 		);
+		for (const outcome of ["unknown", "failed"]) {
+			const input = await save(
+				outcome + "-job.json",
+				JSON.stringify({
+					...job,
+					outputDirectory: join(directory, outcome + "-output"),
+				}),
+			);
+			const rejected = run(input, outcome);
+			assert.equal(rejected.status, 1, rejected.stderr);
+			const expected =
+				outcome === "failed"
+					? { completedStatus: "failed" }
+					: {
+							eventType: "operation",
+							kind: "model",
+							phase: "unknown",
+							failureCode: "response_incomplete",
+							durationMs: 37,
+						};
+			assert.ok(
+				rejected.stdout.split("\n").includes(JSON.stringify(expected)),
+				rejected.stdout,
+			);
+			assert.doesNotMatch(
+				rejected.stdout + rejected.stderr,
+				/PRIVATE-JOURNAL-SENTINEL/,
+			);
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -1711,6 +2050,7 @@ for (const scenario of [
 	"ready-failed",
 	"foreign-pvc-cleanup",
 	"foreign-secret-cleanup",
+	"private-file-cleanup",
 ])
 	test(`executor CLI creates and safely cleans owned resources: ${scenario}`, async (t) => {
 		const directory = await mkdtemp(join(tmpdir(), "ack-executor-ready-"));
@@ -1728,7 +2068,8 @@ for (const scenario of [
 			privateKey.export({ type: "pkcs8", format: "pem" }),
 			{ mode: 0o600 },
 		);
-		await writeFile(token, "synthetic-service-token-0123456789", {
+		const serviceToken = "synthetic-service-token-0123456789";
+		await writeFile(token, `${serviceToken}\n`, {
 			mode: 0o600,
 		});
 		await writeFile(relayKey, "synthetic-model-token-0123456789-0123456789", {
@@ -1753,7 +2094,14 @@ for (const scenario of [
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},log=${JSON.stringify(log)},state=${JSON.stringify(state)};
 fs.appendFileSync(log,JSON.stringify(args)+'\\n');
 const plural={pods:'Pod',secrets:'Secret',pvc:'PersistentVolumeClaim',persistentvolumeclaims:'PersistentVolumeClaim',serviceaccounts:'ServiceAccount',serviceaccount:'ServiceAccount',networkpolicies:'NetworkPolicy',networkpolicy:'NetworkPolicy'};
-if(args.includes('create')&&args.includes('secret')){console.log(JSON.stringify({apiVersion:'v1',kind:'Secret',metadata:{}}));process.exit(0);}
+if(args.includes('create')&&args.includes('secret')){
+ const prefix='--from-file=service-token=';
+ const path=args.find(arg=>arg.startsWith(prefix)).slice(prefix.length);
+ const bytes=fs.readFileSync(path);
+ if(scenario==='private-file-cleanup'){fs.unlinkSync(path);fs.mkdirSync(path);}
+ console.log(JSON.stringify({apiVersion:'v1',kind:'Secret',metadata:{},data:{'service-token':bytes.toString('base64')}}));
+ process.exit(0);
+}
 if(args.includes('create')){const object=JSON.parse(fs.readFileSync(0));object.metadata.uid=object.kind+'-owned-uid';object.metadata.resourceVersion='1';const objects=fs.existsSync(state)?JSON.parse(fs.readFileSync(state)):{};objects[object.kind]=object;fs.writeFileSync(state,JSON.stringify(objects));console.log(JSON.stringify(object));process.exit(0);}
 if(args.includes('wait')){process.exit(args.includes('--for=delete')?0:1);}
 if(args.includes('get')){const kind=plural[args[args.indexOf('get')+1]],object=JSON.parse(fs.readFileSync(state))[kind];if(kind==='Pod')object.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:'ContainerCreating'}}}]};if((scenario==='foreign-pvc-cleanup'&&kind==='PersistentVolumeClaim')||(scenario==='foreign-secret-cleanup'&&kind==='Secret'))object.metadata.uid='foreign-uid';console.log(JSON.stringify(object));process.exit(0);}
@@ -1768,6 +2116,11 @@ process.exit(5);
 			env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
 		});
 		assert.equal(result.status, 1);
+		const { Secret } = JSON.parse(await readFile(state, "utf8"));
+		assert.equal(
+			Buffer.from(Secret.data["service-token"], "base64").toString(),
+			serviceToken,
+		);
 		assert.equal(
 			`${result.stdout}${result.stderr}`.includes("synthetic-service-token"),
 			false,
@@ -1824,9 +2177,10 @@ process.exit(5);
 			outputs.some(
 				(name) =>
 					name.startsWith(".attestation-") ||
+					name.startsWith(".service-token-") ||
 					name.startsWith(".model-credential-"),
 			),
-			false,
+			scenario === "private-file-cleanup",
 		);
 	});
 

@@ -1148,6 +1148,48 @@ function isAgentSummaryOpenApiAddition(previous, current) {
 }
 
 // #508 exposes only the original accepted V4 binding through a V3 control read.
+// The #4518 header changes only the representation of a verified pre-send refusal.
+function isNativeRefusalHeaderAddition(previous, current) {
+	for (const [path, id] of [
+		["/internal/runtime/v3/status", "recoverRuntimeStatusV3"],
+		["/internal/runtime/v6/native-capability", "invokeNativeCapabilityV6"],
+	]) {
+		const prior = previous.paths?.[path]?.post;
+		const post = current.paths?.[path]?.post;
+		if (prior?.operationId !== id || post?.operationId !== id) continue;
+		const restored = structuredClone(current);
+		const response = post.responses?.[409];
+		if (
+			prior.responses?.[409]?.headers === undefined &&
+			isDeepStrictEqual(response?.headers, {
+				"x-runtime-native-command-refusal-reason": {
+					required: false,
+					schema: { type: "string", enum: ["authorization_expired"] },
+				},
+			})
+		) {
+			delete restored.paths[path].post.responses[409].headers;
+		}
+		if (
+			!isDeepStrictEqual(post.parameters, [
+				{
+					in: "header",
+					name: "x-runtime-capabilities",
+					required: false,
+					schema: { type: "string", enum: ["native-command-refusal-v1"] },
+					description:
+						"Requests HTTP 409 RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED for a confirmed pre-send refusal. Without this capability, a confirmed refusal or a lookup of an unconfirmed V6 command returns retryable HTTP 503 RUNTIME_ACCEPTANCE_UNKNOWN.",
+				},
+			])
+		)
+			continue;
+		if (prior.parameters === undefined)
+			delete restored.paths[path].post.parameters;
+		if (sameValue(previous, restored)) return true;
+	}
+	return false;
+}
+
 function isRuntimeOriginalBindingV3OpenApiAddition(previous, current) {
 	const path = "/internal/runtime/v3/original-binding";
 	const responseName = "RuntimeOriginalBindingResponseV3";
@@ -7089,10 +7131,43 @@ function findBreakingChanges(previousValue, currentValue) {
 	}
 }
 
-// #4438 adds the admin-managed external-service and current-user authorization
-// endpoints together. No other rule removes these three paths. Comparing the
-// remainder once preserves unrelated failures without re-entering every rule.
-function normalizeExternalServiceOpenApiAddition(previous, current) {
+function normalizeExternalServiceOpenApiAdditions(previous, current) {
+	const runtimePaths = {
+		"/api/v2/me/external-runtime-targets":
+			"9f4ba440eb052ef88d72642c80499a6ccc8048bd419444d6590c75f83c24d2f7",
+		"/api/v2/agents/{agentId}/personal-runtime":
+			"7c143030f77e9ac68cb22b814b6a76d3bd8f777e9b25af03ba1d6cca76ac9034",
+	};
+	for (const [path, digest] of Object.entries(runtimePaths)) {
+		const operation = current.paths?.[path];
+		if (
+			previous.paths?.[path] === undefined &&
+			operation &&
+			createHash("sha256").update(JSON.stringify(operation)).digest("hex") ===
+				digest
+		) {
+			const remaining = { ...current.paths };
+			delete remaining[path];
+			return { ...current, paths: remaining };
+		}
+	}
+	const candidateProperties = (doc) =>
+		doc.paths?.["/api/v2/admin/external-services"]?.post?.requestBody
+			?.content?.["application/json"]?.schema?.properties;
+	const endpoint = candidateProperties(previous)?.modelEndpointId;
+	// #4439 also permits an explicit null on the candidate request. Preserve
+	// every constraint on existing IDs and compare the rest of the document.
+	if (
+		endpoint?.type === "string" &&
+		isDeepStrictEqual(candidateProperties(current)?.modelEndpointId, {
+			anyOf: [endpoint, { type: "null" }],
+		})
+	) {
+		const normalized = structuredClone(current);
+		candidateProperties(normalized).modelEndpointId = endpoint;
+		return normalized;
+	}
+	// #4438 introduced these three endpoints together.
 	const paths = [
 		"/api/v2/admin/external-services",
 		"/api/v2/admin/external-services/commands",
@@ -7878,13 +7953,112 @@ function normalizeNativeCapabilityLookupAddition(previous, current) {
 }
 
 function evaluateBreakingChanges(originalPrevious, originalCurrent) {
+	if (
+		originalPrevious.info?.title === "Agent Infra Pilot Browser Audit API" &&
+		originalCurrent.info?.title === originalPrevious.info.title &&
+		originalPrevious.info.version === "2.0.0" &&
+		originalCurrent.info.version === originalPrevious.info.version
+	) {
+		// #4686 adds one response to begin. Compare the rest against the original V2 guards.
+		const path = "/api/connection-installations";
+		const before = originalPrevious.paths?.[path]?.post?.responses?.["409"];
+		const after = originalCurrent.paths?.[path]?.post?.responses?.["409"];
+		if (before !== undefined || after !== undefined) {
+			const reviewed = {
+				description:
+					"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+				content: {
+					"application/json": {
+						schema: { $ref: "#/components/schemas/PilotProtocolErrorV1" },
+					},
+				},
+			};
+			if (
+				originalPrevious.openapi !== "3.1.0" ||
+				originalCurrent.openapi !== "3.1.0" ||
+				!isDeepStrictEqual(after, reviewed) ||
+				(before !== undefined && !isDeepStrictEqual(before, reviewed))
+			)
+				return [
+					"removed or changed Connection installation begin conflict response",
+				];
+			const strip = (value) => {
+				const normalized = structuredClone(value);
+				delete normalized.paths[path].post.responses["409"];
+				return normalized;
+			};
+			return findBreakingChanges(
+				before === undefined ? originalPrevious : strip(originalPrevious),
+				strip(originalCurrent),
+			);
+		}
+		const paths = { ...originalCurrent.paths };
+		for (const [endpoint, hash] of Object.entries({
+			access:
+				"03f70950b1b68c3f906128e7ada6fc75c8e5bca7f3fe792155795421a35b8dd4",
+			socket:
+				"179cbf8b907bc71ff8c24c9941dbb8712cab84c9d58670f437cd79d4f3259b97",
+			ssh: "64697247a0067d65a7b9b55e5eae54ce4c5e63039554f3545bb4d05f7002632f",
+		})) {
+			const path = `/api/v2/agents/{agentId}/maintenance-terminal/${endpoint}`;
+			if (
+				!originalPrevious.paths?.[path] &&
+				paths[path] &&
+				createHash("sha256")
+					.update(JSON.stringify(paths[path]))
+					.digest("hex") === hash
+			)
+				delete paths[path];
+		}
+		if (
+			Object.keys(paths).length !==
+			Object.keys(originalCurrent.paths ?? {}).length
+		)
+			return findBreakingChanges(originalPrevious, {
+				...originalCurrent,
+				paths,
+			});
+	}
+	// This deployment-only document has inline schemas. Preserve every existing operation exactly.
+	if (
+		originalPrevious.openapi !== undefined &&
+		originalPrevious.info?.title === "Standard template deployment release" &&
+		originalPrevious.info?.version === "1.0.0"
+	) {
+		if (isDeepStrictEqual(originalPrevious, originalCurrent)) return [];
+		const priorSurface = structuredClone(originalCurrent);
+		for (const [action, digest] of Object.entries({
+			result:
+				"280ae565756e9e6c1e083e206d436c3aa0bc4f0f4a9c7b131fe63f86e43d975d",
+			register:
+				"324326a81182eb7047e230a8c1c3b812ec18d758a4d7c3d1d51fb4ab984ca0de",
+			registration:
+				"37734d55b6b24c683580385bdfb66ba86c9dbea014fb6f929d499bf9c7476599",
+			"revoke-registration":
+				"6642d7cfc92668c197d6f11b252c3ddcc863c8d16bde5bd74101b213782f1b9f",
+			"agent-worker-ready":
+				"0553a4804f029b5d3d8dea96ef1d6474c3b2a7a6462b86471dd17c829986823d",
+		})) {
+			const path = `/internal/ops/standard-template-releases/{releaseId}/${action}`;
+			const addition = priorSurface.paths?.[path];
+			if (
+				originalPrevious.paths?.[path] === undefined &&
+				addition &&
+				createHash("sha256").update(JSON.stringify(addition)).digest("hex") ===
+					digest
+			)
+				delete priorSurface.paths[path];
+		}
+		if (isDeepStrictEqual(originalPrevious, priorSurface)) return [];
+		return ["changed single-Agent template release OpenAPI contract"];
+	}
 	const nativeLookup = normalizeNativeCapabilityLookupAddition(
 		originalPrevious,
 		originalCurrent,
 	);
 	if (nativeLookup !== originalCurrent)
 		return findBreakingChanges(originalPrevious, nativeLookup);
-	const externalService = normalizeExternalServiceOpenApiAddition(
+	const externalService = normalizeExternalServiceOpenApiAdditions(
 		originalPrevious,
 		originalCurrent,
 	);
@@ -8286,6 +8460,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 				current,
 			) &&
 			!isBrowserCommandOpenApiAddition(previous, current) &&
+			!isNativeRefusalHeaderAddition(previous, current) &&
 			!isRuntimeOriginalBindingV3OpenApiAddition(previous, current) &&
 			!isRuntimeNativeCapabilityV3OpenApiAddition(previous, current) &&
 			!isApplicationRegistrationV2OpenApiAddition(previous, current) &&

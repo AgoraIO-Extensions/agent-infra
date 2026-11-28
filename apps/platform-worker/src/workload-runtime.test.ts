@@ -25,7 +25,9 @@ import {
 	validateAgentWorkloadDesiredV1,
 	validatePlatformSecretRecordV1,
 } from "@agent-infra/contracts/workload";
+import { createOciImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
+	adoptTemplateValidationV2,
 	createDeploymentModelCatalogAdapterV1,
 	createFakeModelAccessValidatorV1,
 	createFakeModelCatalogAdapterV1,
@@ -47,6 +49,8 @@ import {
 	decideSessionSandboxDrainObservationV1,
 	decodeAgentConfigurationRecordV3,
 	immutableSecretNameV1,
+	openCodeCompanionResourceProfileRefV1,
+	parseWorkloadExecutionCapacityV1,
 	type SecretActivationCandidateV1,
 	type SecretActivationStorePortV1,
 	type WorkloadReconciliationInputV1,
@@ -54,6 +58,7 @@ import {
 	workloadManagementObservationV1,
 } from "@agent-infra/platform-core";
 import { FakeAgentManagementV1 } from "@agent-infra/platform-core/testing";
+import { verifiedSessionDeploymentV1 } from "@agent-infra/platform-store";
 import type {
 	KubernetesObject,
 	V1Deployment,
@@ -98,6 +103,7 @@ import {
 	sessionSandboxLabelsV1,
 	sessionSandboxServiceTokenV1,
 } from "./session-workload-adapter.js";
+import { readInstalledWorkerTemplateReleaseV1 } from "./single-agent-template-binding.js";
 import { runtimeV4Harness } from "./test-support/runtime-v4.js";
 import {
 	sessionSandboxModelProjectionFixture,
@@ -2555,6 +2561,275 @@ describe("assembled Workload Runtime contracts", () => {
 			).toBeNull();
 			expect(await f.client.read("Ingress", deployment.route.name)).toBeNull();
 			expect(f.state?.phase).not.toBe("ready");
+		},
+	);
+
+	it.each([
+		"current",
+		"retained",
+		"scoped",
+		"other-agent",
+		"other-installation",
+		"other-cluster",
+		"other-namespace-uid",
+		"missing-installed-record",
+		"candidate-only",
+		"worker-denied",
+	])(
+		"preflights a %s template using the real private Registry adapter",
+		async (version) => {
+			const digest = (body: string) =>
+				`sha256:${createHash("sha256").update(body).digest("hex")}`;
+			const images = ["current", "retained"].map((label) => {
+				const config = JSON.stringify({
+					os: "linux",
+					architecture: "amd64",
+					config: {
+						Labels: {
+							"io.agora.agent.runtime.manifest": JSON.stringify({
+								schemaVersion: 1,
+								interactionMode: "platform-adapter",
+								protocol: "acp",
+								service: { port: 8080 },
+								health: { path: "/healthz" },
+							}),
+						},
+						User: "10001",
+						WorkingDir: "/workspace",
+						Env: [],
+						version: label,
+					},
+				});
+				const configDigest = digest(config);
+				const manifest = JSON.stringify({
+					schemaVersion: 2,
+					mediaType: "application/vnd.oci.image.manifest.v1+json",
+					config: {
+						mediaType: "application/vnd.oci.image.config.v1+json",
+						digest: configDigest,
+						size: Buffer.byteLength(config),
+					},
+					layers: [],
+				});
+				const imageDigest = digest(manifest);
+				return { version: label, config, configDigest, manifest, imageDigest };
+			});
+			const scoped = !["current", "retained"].includes(version);
+			const selected = images.find(
+				(image) => image.version === (scoped ? "retained" : version),
+			);
+			assert(selected);
+			const { config, manifest, imageDigest } = selected;
+			const registry = createOciImageRegistryAdapterV1({
+				endpoint: "https://ghcr.io",
+				imageReferencePrefix: "ghcr.io",
+				standardTemplates: {
+					endpoint: "https://harbor.example",
+					imageReferencePrefix: "harbor.example",
+					repositories: ["agents/codex"],
+					authentication: {
+						realm: "https://auth.example/token",
+						service: "harbor",
+						loadCredentials: async () => ({
+							username: "reader",
+							password: "synthetic-private-password",
+						}),
+					},
+				},
+				policy: {
+					authorize: async (input) => {
+						expect(input).toMatchObject({
+							agentId: "agent-a",
+							subjectRef: "subject-a",
+							usage: "standard-template",
+							immutableDigest: imageDigest,
+						});
+						if (version === "worker-denied") return { status: "rejected" };
+						return {
+							status: "admitted",
+							decisionRef: "private-template",
+							evaluatedAt: "2026-11-26T00:00:00Z",
+						};
+					},
+				},
+				async fetch(input, init) {
+					const url = new URL(
+						input instanceof Request ? input.url : input.toString(),
+					);
+					const auth = new Headers(init?.headers).get("authorization");
+					if (url.origin === "https://auth.example") {
+						expect(auth).toBe(
+							`Basic ${Buffer.from("reader:synthetic-private-password").toString("base64")}`,
+						);
+						return Response.json({ token: "synthetic-private-token" });
+					}
+					expect(url.origin).toBe("https://harbor.example");
+					if (auth !== "Bearer synthetic-private-token")
+						return new Response(null, {
+							status: 401,
+							headers: {
+								"www-authenticate":
+									'Bearer realm="https://auth.example/token",service="harbor",scope="repository:agents/codex:pull"',
+							},
+						});
+					return url.pathname.includes("/manifests/")
+						? new Response(manifest, {
+								headers: {
+									"content-type": "application/vnd.oci.image.manifest.v1+json",
+									"docker-content-digest": imageDigest,
+								},
+							})
+						: new Response(config, {
+								headers: {
+									"content-type": "application/vnd.oci.image.config.v1+json",
+								},
+							});
+				},
+			});
+			const configuration = standardModelConfiguration();
+			assert(configuration.source.kind === "standard");
+			const record = pendingSecretRecord({
+				name: "model:primary",
+				secretId: "model-secret-a",
+			});
+			const models = images.map((image) => ({
+				templateId: "codex",
+				imageDigest: image.imageDigest,
+				imageRepository: "harbor.example/agents/codex",
+				driver: "codex" as const,
+				protocol: "openai-responses-v1" as const,
+			}));
+			const [base, candidate] = models;
+			assert(base && candidate);
+			const now = Date.now();
+			const installedContext = {
+				sourceCommit: "a".repeat(40),
+				clusterUid: "test-cluster",
+				namespace: workloadTestPolicy.namespace,
+				namespaceUid: "test-namespace",
+				installationId: "test-installation",
+			};
+			const context = {
+				...installedContext,
+				sourceCommit: "b".repeat(40),
+				...(version === "other-installation" && {
+					installationId: "different-install",
+				}),
+				...(version === "other-cluster" && { clusterUid: "different-cluster" }),
+				...(version === "other-namespace-uid" && {
+					namespaceUid: "recreated-namespace",
+				}),
+			};
+			const recordV2 = adoptTemplateValidationV2({
+				context,
+				adoptedAt: now,
+				candidateFileSha256: "a".repeat(64),
+				preflightFileSha256: "b".repeat(64),
+				candidate: {
+					schemaVersion: 1,
+					templateId: candidate.templateId,
+					imageDigest: candidate.imageDigest,
+					sourceCommit: context.sourceCommit,
+					driver: candidate.driver,
+					configurationRevision: "profile-2",
+					modelId: "model-a",
+					status: "passed",
+					evidenceKind: "real-runtime-model",
+					executionId: "fixture-execution",
+					validatedAt: now - 1000,
+					validUntil: now + 3000,
+				},
+			});
+			const catalog = scoped ? [base] : models;
+			const catalogReceipt = adoptTemplateValidationV2({
+				context: installedContext,
+				adoptedAt: now,
+				candidateFileSha256: "c".repeat(64),
+				preflightFileSha256: "d".repeat(64),
+				candidate: {
+					...recordV2.candidate,
+					imageDigest: base.imageDigest,
+					sourceCommit: installedContext.sourceCommit,
+					configurationRevision: "profile-1",
+				},
+			});
+			const readRecord = vi.fn(async () =>
+				JSON.stringify(
+					version === "missing-installed-record" ? null : catalogReceipt,
+				),
+			);
+			const release = await readInstalledWorkerTemplateReleaseV1(
+				scoped
+					? {
+							target: {
+								schemaVersion: 1,
+								releaseId: "release-a",
+								agentId:
+									version === "other-agent"
+										? "different-agent"
+										: configuration.agentId,
+								templateId: base.templateId,
+								expectedImageDigest: base.imageDigest,
+								targetImageDigest: candidate.imageDigest,
+								expectedConfigurationRevision: configuration.revision,
+							},
+							catalogBinding: base,
+							validationContext: context,
+							configurationRevision: "profile-2",
+							modelId: "model-a",
+							validation:
+								version === "candidate-only" ? recordV2.candidate : recordV2,
+						}
+					: undefined,
+				catalog,
+				workloadTestPolicy.namespace,
+				readRecord,
+			);
+			if (scoped)
+				expect(readRecord).toHaveBeenCalledWith(
+					"/app/deployment/template-validation-codex.json",
+				);
+			else expect(readRecord).not.toHaveBeenCalled();
+			const f = fixture(
+				{
+					registry,
+					templateModelBindings: catalog,
+					singleAgentTemplateRelease: release,
+					modelCatalog: createFakeModelCatalogAdapterV1(catalogFixture()),
+					modelAccess: { validate: async () => undefined },
+					decryptor: {
+						decrypt: async () => ({
+							outcome: "decrypted",
+							plaintext: new TextEncoder().encode(
+								"synthetic-primary-credential",
+							),
+						}),
+					},
+				},
+				{
+					configuration: {
+						...configuration,
+						source: {
+							...configuration.source,
+							templateId: base.templateId,
+							imageDigest,
+						},
+					},
+					secrets: cleanupSecrets(secretCleanupStore(record)),
+				},
+			);
+			await f.tick(2);
+			if (!["current", "retained", "scoped"].includes(version)) {
+				expect(f.state?.candidate.deployment).toBeNull();
+				expect(f.resources.size).toBe(0);
+				return;
+			}
+			expect(f.state?.candidate.deployment).toMatchObject({
+				imageDigest,
+				registryAdmission: { immutableDigest: imageDigest },
+			});
+			expect(f.resources.size).toBe(0);
+			expect(JSON.stringify(f.state)).not.toContain("synthetic-private");
 		},
 	);
 
@@ -5149,6 +5424,133 @@ describe("full-key execution capacity", () => {
 		maximumConcurrentExecutions: 1,
 	};
 
+	it("selects exactly one six-field measured approval for the original OpenCode image", () => {
+		const binding = {
+			templateId: "opencode",
+			driver: "acp",
+			protocol: "anthropic-messages-v1",
+			transport: "paseo-sdk-pod",
+			imageDigest: capacity.imageDigest,
+		} as const;
+		const weighted = {
+			...capacity,
+			resourceProfileRef: openCodeCompanionResourceProfileRefV1(
+				policy.resourceProfileRef,
+			),
+		};
+		const split = { policy, executionCapacityProfiles: [weighted] };
+		expect(parseWorkloadExecutionCapacityV1(weighted)).toEqual(weighted);
+		expect(Object.keys(weighted).sort()).toEqual(Object.keys(capacity).sort());
+		expect(
+			resolveWorkloadExecutionCapacityV1(split, capacity.imageDigest, binding),
+		).toEqual(weighted);
+		expect(
+			resolveWorkloadExecutionCapacityV1(split, capacity.imageDigest),
+		).toBeUndefined();
+		expect(
+			resolveWorkloadExecutionCapacityV1(split, capacity.imageDigest, {
+				...binding,
+				transport: undefined,
+			}),
+		).toBeUndefined();
+		expect(
+			resolveWorkloadExecutionCapacityV1(split, capacity.imageDigest, {
+				...binding,
+				imageDigest: "sha256:" + "b".repeat(64),
+			}),
+		).toBeUndefined();
+		expect(() =>
+			resolveWorkloadExecutionCapacityV1(
+				{ policy, executionCapacityProfiles: [weighted, capacity] },
+				capacity.imageDigest,
+				binding,
+			),
+		).toThrow(/ambiguous/);
+	});
+	it("promotes a measured OpenCode profile and keeps it through a persisted Workload read", async () => {
+		const original = standardModelConfiguration();
+		assert(original.source.kind === "standard" && original.modelConfiguration);
+		const configuration = decodeAgentConfigurationRecordV3({
+			...original,
+			schemaVersion: 3,
+			source: { ...original.source, templateId: "opencode" },
+			modelConfiguration: {
+				...original.modelConfiguration,
+				options: original.modelConfiguration.options.map(
+					({ credential: _, ...option }) => option,
+				),
+			},
+		});
+		const binding = {
+			templateId: "opencode",
+			imageDigest: capacity.imageDigest,
+			driver: "acp",
+			protocol: "anthropic-messages-v1",
+			transport: "paseo-sdk-pod",
+		} as const;
+		const weighted = {
+			...capacity,
+			resourceProfileRef: openCodeCompanionResourceProfileRefV1(
+				policy.resourceProfileRef,
+			),
+		};
+		const catalog = catalogFixture();
+		catalog.endpoints = catalog.endpoints.map((e) => ({
+			...e,
+			protocol: binding.protocol,
+			authentication: "api-key",
+		}));
+		const f = fixture(
+			{
+				policy,
+				templateModelBindings: [binding],
+				runtimeModelVersion: 4,
+				modelCatalog: createFakeModelCatalogAdapterV1(catalog),
+				executionCapacityProfiles: [weighted],
+			},
+			{ configuration },
+		);
+		await f.tick(8);
+		f.roundTripState();
+		assert(f.state?.verified);
+		expect(f.state.phase).toBe("ready");
+		expect(f.state.verified.executionCapacity).toEqual(weighted);
+		const sessionDeployment = verifiedSessionDeploymentV1(f.state.verified);
+		expect(sessionDeployment.resourceProfileRef).toBe(
+			weighted.resourceProfileRef,
+		);
+		expect(
+			verifiedSessionDeploymentV1({
+				...f.state.verified,
+				executionCapacity: capacity,
+			}).resourceProfileRef,
+		).toBe(policy.resourceProfileRef);
+		expect(() =>
+			verifiedSessionDeploymentV1({
+				...f.state!.verified!,
+				executionCapacity: {
+					...weighted,
+					imageDigest: "sha256:" + "b".repeat(64),
+				},
+			}),
+		).toThrow();
+
+		expect(
+			validateAgentWorkloadDesiredV1(f.state.verified.deployment)
+				.resourceProfileRef,
+		).toBe(policy.resourceProfileRef);
+		expect(
+			validateRuntimeModelProjectionV4(f.state.verified.modelProjection)
+				.standardTemplateBinding,
+		).toEqual(binding);
+		expect(isWorkloadExecutionCapacityCurrentV1(f.options, f.state)).toBe(true);
+		expect(
+			isWorkloadExecutionCapacityCurrentV1(
+				{ ...f.options, executionCapacityProfiles: [capacity] },
+				f.state,
+			),
+		).toBe(false);
+	});
 	it("retains the exact full key through candidate and verified JSON persistence", async () => {
 		const f = fixture({ policy, executionCapacityProfiles: [capacity] });
 		await f.tick(2);

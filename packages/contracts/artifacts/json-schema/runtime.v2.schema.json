@@ -655,6 +655,38 @@
                             "message"
                           ],
                           "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Native command was not submitted",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "rejected",
+                              "type": "string"
+                            },
+                            "reason": {
+                              "const": "authorization_expired",
+                              "type": "string"
+                            },
+                            "retryable": {
+                              "const": false,
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message",
+                            "retryable"
+                          ],
+                          "type": "object"
                         }
                       ]
                     },
@@ -1311,6 +1343,38 @@
                 "message"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "const": "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+                  "type": "string"
+                },
+                "message": {
+                  "const": "Native command was not submitted",
+                  "type": "string"
+                },
+                "outcome": {
+                  "const": "rejected",
+                  "type": "string"
+                },
+                "reason": {
+                  "const": "authorization_expired",
+                  "type": "string"
+                },
+                "retryable": {
+                  "const": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "outcome",
+                "code",
+                "message",
+                "retryable"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1850,6 +1914,38 @@
                     "outcome",
                     "code",
                     "message"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED",
+                      "type": "string"
+                    },
+                    "message": {
+                      "const": "Native command was not submitted",
+                      "type": "string"
+                    },
+                    "outcome": {
+                      "const": "rejected",
+                      "type": "string"
+                    },
+                    "reason": {
+                      "const": "authorization_expired",
+                      "type": "string"
+                    },
+                    "retryable": {
+                      "const": false,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "outcome",
+                    "code",
+                    "message",
+                    "retryable"
                   ],
                   "type": "object"
                 }

@@ -16,12 +16,32 @@ import {
 } from "@agentclientprotocol/sdk";
 import {
 	type AcpNativeCommandDirectoryV1,
+	type AcpNativeCommandV1,
 	createAcpNativeCommandDirectoryV1,
 } from "./acp-native-command.js";
 import { spawnAcpProcess } from "./acp-process.js";
 import { acpStream } from "./acp-stream.js";
 import type { RuntimeNativeCommandCommandV1 } from "./driver.js";
 import type { NativePromptV1 } from "./session-runtime-driver.js";
+
+const deadlineElapsed = Symbol("deadline elapsed");
+
+async function waitWithin<T>(
+	pending: Promise<T>,
+	timeoutMs: number,
+): Promise<T | typeof deadlineElapsed> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			pending,
+			new Promise<typeof deadlineElapsed>((resolve) => {
+				timer = setTimeout(() => resolve(deadlineElapsed), timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}
 
 function incompleteToolInput(value: unknown) {
 	return (
@@ -31,6 +51,11 @@ function incompleteToolInput(value: unknown) {
 			Object.keys(value).length === 0)
 	);
 }
+
+type AcpPermissionTool = Pick<
+	ToolCall,
+	"toolCallId" | "kind" | "rawInput" | "title"
+>;
 
 export interface AcpLaunch {
 	command: string;
@@ -43,9 +68,18 @@ export interface AcpLaunch {
 	beginTurn?: () => void;
 	/** A launch can retire reuse after a transport or process failure. */
 	reusable?: () => boolean;
-	authorize?: (
-		tool: Pick<ToolCall, "toolCallId" | "kind" | "rawInput" | "title">,
-	) => Promise<boolean>;
+	authorize?: (tool: AcpPermissionTool) => Promise<boolean>;
+	/** Only an unclaimed path delegates to the ordinary tool policy. */
+	authorizeDeploymentRead?: (
+		tool: AcpPermissionTool,
+		commands?: readonly AcpNativeCommandV1[],
+	) => Promise<false | (() => void) | undefined>;
+	preparePrompt?: (commands?: readonly AcpNativeCommandV1[]) => Promise<void>;
+	finishTool?: (
+		toolCallId: string,
+		status: "completed" | "failed",
+	) => Promise<void>;
+	assertUnambiguousSkill?: (name?: string) => void;
 	/** Session-scoped MCP servers assembled by the trusted Runtime adapter. */
 	mcpServers?: readonly McpServer[];
 	/** OpenCode exposes command and compaction RPCs beyond generic ACP prompt. */
@@ -108,6 +142,16 @@ export async function openAcpSession(options: {
 	>();
 	let activeSessionId: string | undefined;
 	let currentRecordOperationFact = options.recordOperationFact;
+	async function authorizePermission(
+		tool: AcpPermissionTool,
+		commands?: readonly AcpNativeCommandV1[],
+	) {
+		const decision = await options.launch.authorizeDeploymentRead?.(
+			tool,
+			commands,
+		);
+		return decision ?? options.launch.authorize?.(tool);
+	}
 	const connection = client({ name: "agent-infra" })
 		.onNotification("session/update", async ({ params }) => {
 			const update = params.update;
@@ -198,7 +242,15 @@ export async function openAcpSession(options: {
 				}
 			} else {
 				pendingText = undefined;
-				updates = updates.then(() => options.update(params));
+				updates = updates.then(async () => {
+					if (
+						(update.sessionUpdate === "tool_call" ||
+							update.sessionUpdate === "tool_call_update") &&
+						(update.status === "completed" || update.status === "failed")
+					)
+						await options.launch.finishTool?.(update.toolCallId, update.status);
+					await options.update(params);
+				});
 			}
 			await updates.catch(() => {});
 		})
@@ -248,6 +300,9 @@ export async function openAcpSession(options: {
 			const once = params.options.find(
 				(option) => option.kind === "allow_once",
 			);
+			const sourceCommands = commandDirectoryUnavailable
+				? undefined
+				: commandDirectory;
 			const authorized =
 				!processExited &&
 				!loading &&
@@ -257,7 +312,10 @@ export async function openAcpSession(options: {
 				once &&
 				inputMatches &&
 				kindMatches &&
-				(await options.launch.authorize?.(permissionTool).catch(() => false));
+				(await authorizePermission(
+					permissionTool,
+					sourceCommands?.commands,
+				).catch(() => false));
 			const current = tools.get(params.toolCall.toolCallId);
 			const allowed =
 				authorized &&
@@ -270,15 +328,29 @@ export async function openAcpSession(options: {
 				current.kind === permissionTool.kind &&
 				(isDeepStrictEqual(current.rawInput, permissionTool.rawInput) ||
 					(incompleteToolInput(current.rawInput) && incomplete));
+			let permitted = Boolean(allowed);
+			if (permitted && typeof authorized === "function") {
+				try {
+					if (
+						commandDirectoryUnavailable ||
+						commandDirectory !== sourceCommands
+					)
+						throw new Error("RUNTIME_SKILL_DIRECTORY_UNAVAILABLE");
+					authorized();
+				} catch {
+					permitted = false;
+				}
+			}
 			const rejected = params.options.find(
 				(option) => option.kind === "reject_once",
 			);
 			return {
-				outcome: allowed
-					? { outcome: "selected" as const, optionId: once.optionId }
-					: rejected
-						? { outcome: "selected" as const, optionId: rejected.optionId }
-						: { outcome: "cancelled" as const },
+				outcome:
+					permitted && once
+						? { outcome: "selected" as const, optionId: once.optionId }
+						: rejected
+							? { outcome: "selected" as const, optionId: rejected.optionId }
+							: { outcome: "cancelled" as const },
 			};
 		})
 		.connect(
@@ -347,7 +419,45 @@ export async function openAcpSession(options: {
 			pendingCommandUpdates.delete(nativeId);
 			commandDirectoryReady();
 		}
+		async function discoverCommands(input: {
+			readonly signal: AbortSignal;
+			readonly expiresAt: number;
+			readonly allowedRoots: readonly string[];
+		}) {
+			if (
+				input.signal.aborted ||
+				input.expiresAt <= Date.now() ||
+				commandDirectoryUnavailable
+			)
+				throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
+			if (!commandDirectory) {
+				const remaining = input.expiresAt - Date.now();
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				let abort: (() => void) | undefined;
+				try {
+					const interrupted = new Promise<void>((resolve) => {
+						const onAbort = () => resolve();
+						abort = onAbort;
+						input.signal.addEventListener("abort", onAbort, { once: true });
+						timer = setTimeout(onAbort, remaining);
+					});
+					await Promise.race([commandsReady, interrupted]);
+				} finally {
+					if (timer) clearTimeout(timer);
+					if (abort) input.signal.removeEventListener("abort", abort);
+				}
+			}
+			if (
+				input.signal.aborted ||
+				input.expiresAt <= Date.now() ||
+				commandDirectoryUnavailable ||
+				!commandDirectory
+			)
+				throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
+			return commandDirectory;
+		}
 		return {
+			assertUnambiguousSkill: options.launch.assertUnambiguousSkill,
 			nativeId,
 			startTurn(next: {
 				recordOperationFact?: (fact: RuntimeOperationFactV2) => Promise<void>;
@@ -356,6 +466,7 @@ export async function openAcpSession(options: {
 			},
 			supportsImagePrompt,
 			reusable: () =>
+				!closing &&
 				!processExited &&
 				child.exitCode === null &&
 				child.signalCode === null &&
@@ -424,6 +535,14 @@ export async function openAcpSession(options: {
 				prompt: NativePromptV1,
 			): Promise<{ stopReason: string; checkpoint?: string }> {
 				tools.clear();
+				if (options.launch.preparePrompt) {
+					const directory = await discoverCommands({
+						signal: AbortSignal.timeout(2000),
+						expiresAt: Date.now() + 2000,
+						allowedRoots: [],
+					}).catch(() => undefined);
+					await options.launch.preparePrompt(directory?.commands);
+				}
 				const content: ContentBlock[] =
 					typeof prompt === "string"
 						? [{ type: "text", text: prompt }]
@@ -436,6 +555,15 @@ export async function openAcpSession(options: {
 											mimeType: block.mimeType,
 										},
 							);
+				// The pinned ACP peer resolves a leading slash by name before its tool layer.
+				if (options.launch.assertUnambiguousSkill) {
+					const text = content
+						.flatMap((block) => (block.type === "text" ? [block.text] : []))
+						.join("")
+						.trim();
+					const name = /^\/([^\s]+)/.exec(text)?.[1];
+					if (name) options.launch.assertUnambiguousSkill(name);
+				}
 				if (
 					!supportsImagePrompt &&
 					content.some((block) => block.type === "image")
@@ -467,57 +595,54 @@ export async function openAcpSession(options: {
 					const timeoutMs = options.launch.promptTimeoutMs ?? 30_000;
 					if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
 						throw new Error("RUNTIME_ACP_PROMPT_TIMEOUT_INVALID");
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					let timedOut = false;
-					const timeoutError = new Error("RUNTIME_ACP_PROMPT_TIMEOUT");
-					const request = (async () => {
-						const response = await connection.agent.request("session/prompt", {
+					const nativeResult = connection.agent
+						.request("session/prompt", {
 							sessionId: nativeId,
 							prompt: content,
-						});
+						})
+						.then((response) => ({ response, finishedAt: Date.now() }));
+					const drainedResult = nativeResult.then(async (result) => {
 						await updates;
-						return response;
-					})().catch((error) => {
-						if (timedOut) throw timeoutError;
-						throw error;
+						return result;
 					});
-					const deadline = new Promise<never>((_, reject) => {
-						timer = setTimeout(() => {
-							timedOut = true;
-							void (async () => {
-								await Promise.race([
-									Promise.resolve(
-										connection.agent.notify("session/cancel", {
-											sessionId: nativeId,
-										}),
-									).catch(() => undefined),
-									new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
-								]);
-								await Promise.race([
-									close().catch(() => undefined),
-									new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
-								]);
-								reject(timeoutError);
-							})();
-						}, timeoutMs);
-					});
-					try {
-						const response = await Promise.race([request, deadline]);
-						if (fact && writeFact)
-							await writeFact({
-								kind: "model",
-								operationRef,
-								attemptRef,
-								phase: "completed",
-								startedAt: new Date(startedAt).toISOString(),
-								finishedAt: new Date().toISOString(),
-								durationMs: Math.max(0, Date.now() - startedAt),
-								model: fact,
-							});
-						return response as { stopReason: string; checkpoint?: string };
-					} finally {
-						if (timer) clearTimeout(timer);
+					let result = await waitWithin(drainedResult, timeoutMs);
+					if (result === deadlineElapsed) {
+						// The notification confirms only a write. Wait for the peer's original
+						// response, then retire the peer and drain the journal before release.
+						void Promise.resolve()
+							.then(() =>
+								connection.agent.notify("session/cancel", {
+									sessionId: nativeId,
+								}),
+							)
+							.catch(() => undefined);
+						const received = await waitWithin(nativeResult, 1_000).catch(
+							() => undefined,
+						);
+						const retired = await waitWithin(
+							close().then(() => updates),
+							5_000,
+						).catch(() => deadlineElapsed);
+						if (
+							!received ||
+							received === deadlineElapsed ||
+							retired === deadlineElapsed
+						)
+							throw new Error("RUNTIME_ACP_PROMPT_TIMEOUT");
+						result = received;
 					}
+					if (fact && writeFact)
+						await writeFact({
+							kind: "model",
+							operationRef,
+							attemptRef,
+							phase: "completed",
+							startedAt: new Date(startedAt).toISOString(),
+							finishedAt: new Date(result.finishedAt).toISOString(),
+							durationMs: Math.max(0, result.finishedAt - startedAt),
+							model: fact,
+						});
+					return result.response as { stopReason: string; checkpoint?: string };
 				} catch (error) {
 					if (fact && writeFact)
 						await writeFact({
@@ -598,43 +723,7 @@ export async function openAcpSession(options: {
 						: {}),
 				};
 			},
-			async discoverCommands(input: {
-				readonly signal: AbortSignal;
-				readonly expiresAt: number;
-				readonly allowedRoots: readonly string[];
-			}) {
-				if (
-					input.signal.aborted ||
-					input.expiresAt <= Date.now() ||
-					commandDirectoryUnavailable
-				)
-					throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
-				if (!commandDirectory) {
-					const remaining = input.expiresAt - Date.now();
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					let abort: (() => void) | undefined;
-					try {
-						const interrupted = new Promise<void>((resolve) => {
-							const onAbort = () => resolve();
-							abort = onAbort;
-							input.signal.addEventListener("abort", onAbort, { once: true });
-							timer = setTimeout(onAbort, remaining);
-						});
-						await Promise.race([commandsReady, interrupted]);
-					} finally {
-						if (timer) clearTimeout(timer);
-						if (abort) input.signal.removeEventListener("abort", abort);
-					}
-				}
-				if (
-					input.signal.aborted ||
-					input.expiresAt <= Date.now() ||
-					commandDirectoryUnavailable ||
-					!commandDirectory
-				)
-					throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
-				return commandDirectory;
-			},
+			discoverCommands,
 			cancel: () =>
 				connection.agent.notify("session/cancel", { sessionId: nativeId }),
 		};

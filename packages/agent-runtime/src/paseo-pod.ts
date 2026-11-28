@@ -6,6 +6,7 @@ import {
 	readdir,
 	readFile,
 	realpath,
+	rename,
 	rm,
 	writeFile,
 } from "node:fs/promises";
@@ -13,9 +14,19 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { verifyClaudeInstallation } from "./claude-installation.js";
+import {
+	codexModelToolConfig,
+	codexSessionMemoryConfig,
+} from "./codex-session-config.js";
 import { spawnNativeProcess } from "./native-process.js";
 import { verifyOpenCodeInstallation } from "./opencode-installation.js";
+import {
+	piDeploymentFiles,
+	piSkillFolderName,
+} from "./pi-deployment-skills.js";
 import { verifyPiInstallation } from "./pi-installation.js";
 import { writePiConfiguration } from "./pi-launch-configuration.js";
 
@@ -33,13 +44,15 @@ const requestSchema = z.strictObject({
 	effort: level,
 	levels: z.array(level).min(1).max(5),
 	textOnly: z.literal(true).optional(),
+	piSkills: z.literal(true).optional(),
+	piWorkspaceRead: z.literal(true).optional(),
+	openCodeSkills: z.literal(true).optional(),
 	proxyPort: z.number().int().min(1).max(65535),
 	proxyToken: z.string().regex(/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/),
 	password: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 const failure = () => new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 const textFlags = [
-	"--no-tools",
 	"--no-extensions",
 	"--no-skills",
 	"--no-prompt-templates",
@@ -52,6 +65,152 @@ async function directory(path: string) {
 	if ((await realpath(path)) !== path || !(await lstat(path)).isDirectory())
 		throw failure();
 	return path;
+}
+
+export async function deploymentInstructions(
+	root = piDeploymentFiles,
+	name: "AGENTS.md" | "CLAUDE.md" = "AGENTS.md",
+) {
+	const path = join(root, name);
+	try {
+		return (await lstat(path)).isFile() ? path : undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+export async function fetchPiSkillFolders(endpoint: string, token: string) {
+	return fetchSkillFolders(endpoint, token, "pi", piSkillFolderName);
+}
+
+async function fetchOpenCodeSkillFolders(endpoint: string, token: string) {
+	// The fixed external_directory patterns interpolate one folder name each.
+	return fetchSkillFolders(
+		endpoint,
+		token,
+		"opencode",
+		/^(?!\.{1,2}$)[^/\\*?[\]{}\p{Cc}]+$/u,
+	);
+}
+
+async function fetchSkillFolders(
+	endpoint: string,
+	token: string,
+	provider: string,
+	pattern: RegExp,
+) {
+	const response = await fetch(`${endpoint}/${provider}/skills`, {
+		headers: { "x-api-key": token },
+		redirect: "error",
+		signal: AbortSignal.timeout(10_000),
+	});
+	if (!response.ok) throw failure();
+	return z.array(z.string().regex(pattern)).parse(await response.json());
+}
+
+export async function piPodArguments(
+	folders: readonly string[] = [],
+	root = piDeploymentFiles,
+	workspaceRead = false,
+) {
+	const instructions = await deploymentInstructions(root);
+	return [
+		...(folders.length || workspaceRead
+			? [
+					"--no-builtin-tools",
+					"--extension",
+					fileURLToPath(new URL("../dist/pi-skill-read.mjs", import.meta.url)),
+				]
+			: ["--no-tools"]),
+		...textFlags,
+		...folders.flatMap((folder) => [
+			"--skill",
+			join(root, ".agents", "skills", folder, "SKILL.md"),
+		]),
+		...(instructions ? ["--append-system-prompt", instructions] : []),
+	];
+}
+
+export async function codexPodConfig(
+	textOnly: boolean,
+	root = piDeploymentFiles,
+) {
+	const instructions = textOnly
+		? undefined
+		: await deploymentInstructions(root);
+	return {
+		...codexModelToolConfig,
+		...(textOnly ? { "features.memories": false } : codexSessionMemoryConfig),
+		...(instructions ? { project_doc_fallback_filenames: [instructions] } : {}),
+	};
+}
+
+export async function claudePodPrompt(root = piDeploymentFiles) {
+	const path = await deploymentInstructions(root, "CLAUDE.md");
+	return path ? await readFile(path, "utf8") : undefined;
+}
+
+export async function openCodePodConfig(
+	permit: Pick<
+		z.infer<typeof requestSchema>,
+		"model" | "proxyToken" | "levels"
+	>,
+	endpoint: string,
+	root = piDeploymentFiles,
+	skills?: { folders: readonly string[]; instructions: string },
+) {
+	const instructions = await deploymentInstructions(root);
+	const files = [instructions, skills?.instructions].filter(
+		(file): file is string => file !== undefined,
+	);
+	const modelId = `anthropic/${permit.model}`;
+	return {
+		...(files.length ? { instructions: files } : {}),
+		model: modelId,
+		small_model: modelId,
+		enabled_providers: ["anthropic"],
+		provider: {
+			anthropic: {
+				whitelist: [permit.model],
+				options: { baseURL: `${endpoint}/v1`, apiKey: permit.proxyToken },
+				models: {
+					[permit.model]: {
+						name: "Configured model",
+						reasoning: true,
+						variants: Object.fromEntries(
+							permit.levels.map((effort) => [
+								effort,
+								{ thinking: { type: "adaptive" }, effort },
+							]),
+						),
+					},
+				},
+			},
+		},
+		tools: { "*": false, ...(skills ? { read: true } : {}) },
+		permission: {
+			"*": "deny",
+			...(skills
+				? {
+						read: "ask",
+						external_directory: {
+							"*": "deny",
+							...Object.fromEntries(
+								skills.folders.map((folder) => [
+									join(root, ".agents", "skills", folder, "*"),
+									"allow",
+								]),
+							),
+						},
+					}
+				: {}),
+		},
+		autoupdate: false,
+		share: "disabled",
+		agent: { title: { disable: true }, summary: { disable: true } },
+		formatter: false,
+	};
 }
 
 // Fixed-size frames on a Pod-loopback connection. Grant material never goes on this channel.
@@ -119,6 +278,9 @@ async function connectIdleCompanion() {
 
 export async function openPiPodDaemon(input: {
 	textOnly?: boolean;
+	piSkills?: boolean;
+	piWorkspaceRead?: boolean;
+	openCodeSkills?: boolean;
 	sessionRef: string;
 	model: string;
 	effort: string;
@@ -135,6 +297,9 @@ export async function openPiPodDaemon(input: {
 		effort: input.effort,
 		levels: input.levels,
 		...(input.textOnly ? { textOnly: true } : {}),
+		...(input.piSkills ? { piSkills: true } : {}),
+		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
+		...(input.openCodeSkills ? { openCodeSkills: true } : {}),
 		proxyPort: Number(endpoint.port),
 		proxyToken: input.proxyToken,
 		password,
@@ -143,17 +308,38 @@ export async function openPiPodDaemon(input: {
 	const { socket, nonce } = await connectIdleCompanion();
 	const exited = new Promise<void>((resolve) => socket.once("close", resolve));
 	let ownedPermit: string | undefined;
+	const instructions = join(piPodPaths.requests, nonce + ".skills.md");
+	let ownsInstructions = false;
 	try {
+		if (permit.openCodeSkills) {
+			await writeFile(instructions, "", { mode: 0o400, flag: "wx" });
+			ownsInstructions = true;
+		}
 		const path = join(piPodPaths.requests, nonce);
 		await writeFile(path, JSON.stringify(permit), { mode: 0o600, flag: "wx" });
 		ownedPermit = path;
 		socket.write("S");
 		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
 		return {
+			async writeOpenCodeInstructions(text: string) {
+				if (!ownsInstructions || socket.destroyed) throw failure();
+				const temporary = join(piPodPaths.requests, randomUUID() + ".tmp");
+				try {
+					await writeFile(temporary, text, { mode: 0o400, flag: "wx" });
+					if (!ownsInstructions || socket.destroyed) throw failure();
+					await rename(temporary, instructions);
+				} finally {
+					await rm(temporary, { force: true });
+				}
+			},
 			socketPath: join(piPodPaths.sockets, `${nonce}.sock`),
 			password,
 			exited,
 			close: async () => {
+				if (ownsInstructions) {
+					ownsInstructions = false;
+					await rm(instructions, { force: true });
+				}
 				if (socket.destroyed) return;
 				socket.end();
 				try {
@@ -170,6 +356,7 @@ export async function openPiPodDaemon(input: {
 		};
 	} catch {
 		socket.destroy();
+		if (ownsInstructions) await rm(instructions, { force: true });
 		throw failure();
 	} finally {
 		if (ownedPermit) await rm(ownedPermit, { force: true });
@@ -177,7 +364,9 @@ export async function openPiPodDaemon(input: {
 }
 
 /** Dedicated PID namespace, read-only Host permits, fixed Pi executable and local model proxy. */
-export async function runPiPodCompanion(template: "pi" | "opencode" = "pi") {
+export async function runPiPodCompanion(
+	template: "pi" | "codex" | "claude" | "opencode" = "pi",
+) {
 	return runPaseoPodCompanion(template);
 }
 
@@ -216,9 +405,10 @@ export async function assertTextOnlyCodexStartup(home: string, cwd: string) {
 }
 
 export async function runPaseoPodCompanion(
-	template: "pi" | "codex" | "opencode",
+	template: "pi" | "codex" | "claude" | "opencode",
 ) {
-	if (!["pi", "codex", "opencode"].includes(template)) throw failure();
+	if (!["pi", "codex", "claude", "opencode"].includes(template))
+		throw failure();
 	if (
 		process.platform !== "linux" ||
 		process.ppid !== 1 ||
@@ -231,7 +421,9 @@ export async function runPaseoPodCompanion(
 		template === "opencode"
 			? await verifyOpenCodeInstallation("/opt/opencode/bin/opencode")
 			: undefined;
-	if (!pi && !opencode && template !== "codex") throw failure();
+	const claude =
+		template === "claude" ? await verifyClaudeInstallation() : undefined;
+	if (!pi && !opencode && !claude && template !== "codex") throw failure();
 	let busy = false;
 	const server = createServer({ allowHalfOpen: true }, (socket) => {
 		socket.on("error", () => socket.destroy());
@@ -292,7 +484,17 @@ export async function runPaseoPodCompanion(
 				false,
 			);
 			provider = "pi";
-			command = [pi.executable, pi.cli, ...textFlags];
+			command = [
+				pi.executable,
+				pi.cli,
+				...(await piPodArguments(
+					permit.piSkills
+						? await fetchPiSkillFolders(endpoint, permit.proxyToken)
+						: [],
+					piDeploymentFiles,
+					permit.piWorkspaceRead,
+				)),
+			];
 			env = {
 				PATH: "/usr/local/bin:/usr/bin:/bin",
 				HOME: home,
@@ -300,6 +502,12 @@ export async function runPaseoPodCompanion(
 				PI_CODING_AGENT_DIR: config,
 				AGENT_INFRA_PI_WORKSPACE: cwd,
 				AGENT_INFRA_PI_MODEL_TOKEN: permit.proxyToken,
+				...(permit.piWorkspaceRead
+					? { AGENT_INFRA_PI_WORKSPACE_READ: "true" }
+					: {}),
+				...(permit.piSkills
+					? { AGENT_INFRA_PI_SKILL_READER: `${endpoint}/pi/skill-read` }
+					: {}),
 			};
 		} else if (template === "codex") {
 			if (permit.textOnly) await assertTextOnlyCodexStartup(home, cwd);
@@ -312,6 +520,9 @@ export async function runPaseoPodCompanion(
 					`model_reasoning_effort = ${JSON.stringify(permit.effort)}`,
 					'approval_policy = "never"',
 					'sandbox_mode = "workspace-write"',
+					...Object.entries(await codexPodConfig(Boolean(permit.textOnly))).map(
+						([name, value]) => `${name} = ${JSON.stringify(value)}`,
+					),
 					"[model_providers.agent_infra]",
 					'name = "Agent Infra Active Model"',
 					`base_url = "http://127.0.0.1:${permit.proxyPort}"`,
@@ -334,10 +545,28 @@ export async function runPaseoPodCompanion(
 				CODEX_HOME: home,
 				OPENAI_API_KEY: permit.proxyToken,
 			};
+		} else if (claude) {
+			provider = "claude";
+			command = [
+				claude.executable,
+				"--safe-mode",
+				"--strict-mcp-config",
+				"--tools=",
+			];
+			env = {
+				PATH: "/usr/local/bin:/usr/bin:/bin",
+				HOME: home,
+				TMPDIR: tmp,
+				CLAUDE_CONFIG_DIR: config,
+				ANTHROPIC_BASE_URL: endpoint,
+				ANTHROPIC_AUTH_TOKEN: permit.proxyToken,
+				CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+				ANTHROPIC_SMALL_FAST_MODEL: permit.model,
+				ANTHROPIC_DEFAULT_HAIKU_MODEL: permit.model,
+			};
 		} else if (opencode) {
 			provider = "agent-infra-opencode";
 			command = [opencode.executable, "acp", "--cwd", cwd];
-			const modelId = `anthropic/${permit.model}`;
 			env = {
 				PATH: "/usr/bin:/bin",
 				HOME: "/opt/paseo/opencode-home",
@@ -350,35 +579,22 @@ export async function runPaseoPodCompanion(
 				OPENCODE_DISABLE_MODELS_FETCH: "true",
 				OPENCODE_DISABLE_AUTOUPDATE: "true",
 				OPENCODE_DISABLE_PRUNE: "true",
-				OPENCODE_CONFIG_CONTENT: JSON.stringify({
-					model: modelId,
-					small_model: modelId,
-					enabled_providers: ["anthropic"],
-					provider: {
-						anthropic: {
-							whitelist: [permit.model],
-							options: { baseURL: `${endpoint}/v1`, apiKey: permit.proxyToken },
-							models: {
-								[permit.model]: {
-									name: "Configured model",
-									reasoning: true,
-									variants: Object.fromEntries(
-										permit.levels.map((effort) => [
-											effort,
-											{ thinking: { type: "adaptive" }, effort },
-										]),
+				OPENCODE_CONFIG_CONTENT: JSON.stringify(
+					await openCodePodConfig(
+						permit,
+						endpoint,
+						piDeploymentFiles,
+						permit.openCodeSkills
+							? {
+									folders: await fetchOpenCodeSkillFolders(
+										endpoint,
+										permit.proxyToken,
 									),
-								},
-							},
-						},
-					},
-					tools: { "*": false },
-					permission: { "*": "deny" },
-					autoupdate: false,
-					share: "disabled",
-					agent: { title: { disable: true }, summary: { disable: true } },
-					formatter: false,
-				}),
+									instructions: join(piPodPaths.requests, nonce + ".skills.md"),
+								}
+							: undefined,
+					),
+				),
 			};
 		} else throw failure();
 		if (socket.destroyed || socket.readableEnded) throw failure();
@@ -413,6 +629,13 @@ export async function runPaseoPodCompanion(
 			native.child.stdin.write(
 				`${JSON.stringify({
 					provider,
+					...(claude
+						? {
+								model: permit.model,
+								levels: permit.levels,
+								appendSystemPrompt: await claudePodPrompt(),
+							}
+						: {}),
 					home: state,
 					socketPath,
 					password: permit.password,

@@ -2,7 +2,12 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
+import {
+	type OpenCodePaseoRead,
+	openPaseoReadTurn,
+} from "./opencode-paseo-read.js";
 import type { PaseoTransport } from "./paseo-transport.js";
+import { piPaseoWorkspaceReadFacts } from "./pi-paseo-workspace-read.js";
 import type {
 	NativeSession,
 	NativeSessionOptions,
@@ -26,7 +31,10 @@ type SessionInput = {
 	close: () => Promise<void>;
 	exited?: Promise<void>;
 	beginCompact?: (session: NativeSessionOptions) => void;
+	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
+	openCodeRead?: OpenCodePaseoRead;
+	piWorkspaceRead?: { observedSkillReads?: ReadonlySet<string> };
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
@@ -63,10 +71,24 @@ export async function openPaseoNativeSession({
 	close,
 	exited,
 	beginCompact,
+	compactProvider,
 	prepareSelection,
+	openCodeRead,
+	piWorkspaceRead,
 }: SessionInput): Promise<
 	NativeSession & { handleCancellationStreamLoss(): Promise<boolean> }
 > {
+	// Claude lists skills alongside commands. A skill's free-form help may include
+	// newlines and is outside the command directory and its revision.
+	function commandRows(rows: Awaited<ReturnType<PaseoTransport["commands"]>>) {
+		if (rows.length > 128)
+			throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
+		return sdkCommands.parse(
+			compactProvider === "claude"
+				? rows.filter((row) => row.kind !== "skill")
+				: rows,
+		);
+	}
 	const id = session.runtimeSessionRef;
 	const nativeId = `paseo:${id}`;
 	if (session.nativeId !== undefined) {
@@ -93,9 +115,9 @@ export async function openPaseoNativeSession({
 	return {
 		nativeId,
 		supportsImagePrompt: false,
-		...(beginCompact
+		...(beginCompact || compactProvider
 			? ({
-					async compact(commandSession, authority, onSubmit) {
+					async compact(commandSession, authority, onSubmit, command) {
 						const signal = AbortSignal.any([
 							authority.signal,
 							lifetime.signal,
@@ -107,6 +129,37 @@ export async function openPaseoNativeSession({
 						};
 						assertCurrent();
 						if (active || !commandSession.executionId) throw unknown();
+						if (compactProvider) {
+							if (
+								!command ||
+								commandSession.executionId !== session.executionId
+							)
+								throw unknown();
+							const revalidate = async () => {
+								await authority.revalidate();
+								assertCurrent();
+							};
+							const commands = commandRows(
+								await transport.commands(id, signal, revalidate, true),
+							);
+							const catalog = projectDiscoveredPaseoCommands({
+								nativeSessionRef: id,
+								nativeId,
+								configVersion: session.modelFact?.()?.configVersion ?? "",
+								directory: { nativeId, commands },
+								compactProvider,
+								compactVersion: command.capabilitySourceVersion,
+							});
+							if (
+								catalog.revision !== command.directoryRevision ||
+								!catalog.capabilities.some(
+									(row) =>
+										row.id === command.capabilityId && row.name === "compact",
+								)
+							)
+								throw unknown();
+							await revalidate();
+						}
 						const before = await transport.timeline(id, {
 							direction: "tail",
 							limit: 1,
@@ -130,7 +183,7 @@ export async function openPaseoNativeSession({
 						};
 						active = compactRequest;
 						try {
-							beginCompact(commandSession);
+							beginCompact?.(commandSession);
 							await transport.send(
 								id,
 								commandSession.executionId,
@@ -160,7 +213,13 @@ export async function openPaseoNativeSession({
 								const rows = page.entries.filter(
 									(row) => row.seqEnd > previous,
 								);
-								const [request, ...compactions] = rows;
+								const [request, ...following] = rows;
+								// Paseo appends informational notices after a completed compaction.
+								const compactions = following.filter(
+									(row) =>
+										row.item.type !== "notification" ||
+										(row.item.level !== "info" && row.item.level !== "warning"),
+								);
 								if (
 									request &&
 									(request.seqStart !== previous + 1 ||
@@ -174,7 +233,12 @@ export async function openPaseoNativeSession({
 									compactions.some(
 										(row) =>
 											row.item.type !== "compaction" ||
-											row.item.trigger !== "manual",
+											(row.item.trigger !== "manual" &&
+												!(
+													compactProvider === "claude" &&
+													row.item.status === "loading" &&
+													row.item.trigger === undefined
+												)),
 									)
 								)
 									throw unknown();
@@ -244,7 +308,7 @@ export async function openPaseoNativeSession({
 					expiresAt,
 				});
 				current.throwIfAborted();
-				const commands = sdkCommands.parse(rows);
+				const commands = commandRows(rows);
 				if (
 					Date.now() >= expiresAt ||
 					new Set(commands.map((row) => row.name)).size !== commands.length ||
@@ -366,6 +430,13 @@ export async function openPaseoNativeSession({
 			const observation = new AbortController();
 			const events = new EventTarget();
 			const signal = AbortSignal.any([lifetime.signal, observation.signal]);
+			const reads =
+				openCodeRead && !session.openCodeReview
+					? openPaseoReadTurn(session, openCodeRead, signal)
+					: undefined;
+			const piReads = piWorkspaceRead
+				? piPaseoWorkspaceReadFacts(session, piWorkspaceRead.observedSkillReads)
+				: undefined;
 			let sent = false;
 			let textChanged = false;
 			let published = "";
@@ -373,7 +444,8 @@ export async function openPaseoNativeSession({
 			let epoch: string | undefined;
 			let unsubscribe: (() => Promise<void>) | undefined;
 			try {
-				unsubscribe = await transport.subscribe(id, ({ event }) => {
+				unsubscribe = await transport.subscribe(id, (message) => {
+					const { event } = message;
 					if (
 						event.type === "subscription_restored" ||
 						event.type === "error" ||
@@ -383,8 +455,25 @@ export async function openPaseoNativeSession({
 						return;
 					}
 					if (
+						piReads &&
 						event.type === "timeline" &&
-						event.item.type === "assistant_message"
+						event.item.type === "tool_call"
+					) {
+						piReads.observe(
+							event.turnId,
+							event.item,
+							"timestamp" in message ? message.timestamp : undefined,
+						);
+					}
+					if (reads && event.type === "permission_requested") {
+						reads.request(event.request);
+						textChanged = true;
+						events.dispatchEvent(new Event("change"));
+					}
+					if (
+						event.type === "timeline" &&
+						(event.item.type === "assistant_message" ||
+							((reads || piReads) && event.item.type === "tool_call"))
 					) {
 						textChanged = true;
 						events.dispatchEvent(new Event("change"));
@@ -411,6 +500,11 @@ export async function openPaseoNativeSession({
 				});
 				signal.throwIfAborted();
 				const review = session.openCodeReview;
+				if (reads) {
+					const rows = await transport.commands(id, signal, undefined, true);
+					await reads.prepare(rows);
+					signal.throwIfAborted();
+				}
 				if (review) {
 					const { command, authority } = review;
 					if (
@@ -428,7 +522,7 @@ export async function openPaseoNativeSession({
 						validate,
 						true,
 					);
-					const commands = sdkCommands.parse(rows);
+					const commands = commandRows(rows);
 					const catalog = projectDiscoveredPaseoCommands({
 						nativeSessionRef: id,
 						nativeId,
@@ -500,7 +594,20 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					boundTurn = turnId;
+					if (piReads) {
+						for (const row of page.entries)
+							if (row.turnId === turnId && row.item.type === "tool_call")
+								piReads.observe(turnId, row.item, row.timestamp);
+						await piReads.reconcile(turnId);
+					}
 					epoch = page.epoch;
+					if (
+						reads &&
+						(await reads.reconcile(page, turnId)) &&
+						observedTerminals.get(turnId) === "stop" &&
+						!hasConfirmedModelTurn()
+					)
+						observedTerminals.set(turnId, "error");
 					const status = observedTerminals.get(turnId);
 					if (status === "stop" && !hasConfirmedModelTurn()) throw unknown();
 					const answer = page.entries
@@ -518,16 +625,26 @@ export async function openPaseoNativeSession({
 						published = answer;
 					}
 					if (status) {
+						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
 						return { stopReason: status };
 					}
 				}
 			} catch (error) {
-				if (!session.openCodeReview || sent) await session.markUnknown?.();
+				try {
+					if (boundTurn) await piReads?.reconcile(boundTurn);
+					await piReads?.close();
+				} finally {
+					if (!session.openCodeReview || sent) await session.markUnknown?.();
+				}
 				throw error;
 			} finally {
 				active = undefined;
-				await unsubscribe?.();
+				try {
+					await unsubscribe?.();
+				} finally {
+					await reads?.close();
+				}
 			}
 		},
 		async cancel() {

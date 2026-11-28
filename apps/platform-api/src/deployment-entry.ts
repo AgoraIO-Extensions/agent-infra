@@ -6,6 +6,7 @@ import {
 	resolveActiveMemberByEmail,
 } from "@agent-infra/enterprise-directory";
 import { createWecomEmployeeIdentity } from "@agent-infra/identity";
+import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
@@ -14,6 +15,7 @@ import {
 import {
 	type ConnectionManualInstallationDeploymentV1,
 	decideConnectionManualInstallationDeploymentV1,
+	PostgresAgentConfigurationQueryV1,
 	PostgresOidcIdentityStore,
 	PostgresPlatformUserDisablesV1,
 	readConnectionManualInstallationEnvironmentV1,
@@ -24,7 +26,7 @@ import {
 } from "./connection-consumer-environment.js";
 import {
 	createProtectedConnectionInstallationForwarder,
-	isProtectedConnectionCallbackAuthFileReadyV1,
+	isProtectedConnectionCallbackTransportReadyV1,
 } from "./connection-installation-callback-forwarder.js";
 import {
 	createProductionNativeMetadataReaderFromWorkerV1,
@@ -43,21 +45,20 @@ import {
 	createPostgresOidcBrowserDeployment,
 	createProductionPlatformApiAssemblyInputV1,
 	createProductionSingleAgentTemplateReleaseAppV1,
-	type ProductionTemplateUpgradeInputV2,
 } from "./index.js";
 import { createOidcEmployeeDirectory } from "./oidc-employee-directory.js";
 import { loadPlatformApiSessionReserveDeploymentV1 } from "./session-reserve-deployment.js";
+import { readCommittedTemplateModelBindingV1 } from "./template-release.js";
 import { createTrustedProxyVerifier } from "./trusted-proxy.js";
 
-interface DeploymentStandardTemplateReleaseInputV1 {
-	readonly target: Parameters<
-		typeof createProductionSingleAgentTemplateReleaseAppV1
-	>[0]["target"];
-	readonly loadReleaseBinding: Parameters<
-		typeof createProductionSingleAgentTemplateReleaseAppV1
-	>[0]["loadReleaseBinding"];
-	readonly templateUpgrade?: ProductionTemplateUpgradeInputV2;
-}
+type DeploymentStandardTemplateReleaseInputV1 = Pick<
+	Parameters<typeof createProductionSingleAgentTemplateReleaseAppV1>[0],
+	| "target"
+	| "loadReleaseBinding"
+	| "candidate"
+	| "runtimeImagePublication"
+	| "templateUpgrade"
+>;
 
 // The mounted module supplies current directory, policy, Registry and catalog facts.
 // Credentials remain in API-only files; the proxy token is a separate Compose Secret.
@@ -84,7 +85,7 @@ const {
 	connectionRegistrationOwnerRead,
 	applicationCredentialDelivery,
 	applicationCredentialMaterialDelivery,
-	apiInput,
+	apiInput: apiInputFromModule,
 	customAgentGateway,
 	modelSelection,
 	modelDirectory,
@@ -102,6 +103,14 @@ const {
 	standardTemplateReleaseInput,
 	automaticTemplatePublication,
 } = await import(configurationModule);
+
+const apiInput = {
+	...apiInputFromModule,
+	registry: bindStandardTemplateRegistryDeploymentV1(
+		apiInputFromModule.registry,
+		process.env.AGENT_INFRA_STANDARD_TEMPLATE_REGISTRY,
+	),
+};
 
 const connectionConsumerRegistration =
 	apiInput?.connectionConsumerRegistration === undefined
@@ -305,6 +314,8 @@ const manualInstallationRequested =
 	apiInput?.connectionInstallation?.manualInstallation !== undefined;
 const connectionCallbackAuthFile =
 	process.env.PLATFORM_API_CONNECTION_CALLBACK_AUTH_FILE;
+const connectionCallbackHostCaFile =
+	process.env.PLATFORM_API_CONNECTION_CALLBACK_HOST_CA_FILE;
 // The configuration module is imported at runtime, so its callback forwarder
 // counts only with a callable `forward`; the same value decides readiness and
 // is the one handed to the assembly. A malformed export is never used.
@@ -315,13 +326,13 @@ const moduleCallbackForwarder =
 		: undefined;
 // §13.5.6: a manual installation is confirmed only through its callback, so the
 // route needs a protected delivery to the original Host: the deployment
-// module's forwarder, or a callback-only credential file that passes the
-// forwarder's protected-file checks now. Otherwise the route stays dormant.
+// module's forwarder, or the protected callback credential and Session Host CA.
 const manualCallbackDelivery =
 	manualExceptionApproval !== undefined &&
 	(moduleCallbackForwarder !== undefined ||
-		(await isProtectedConnectionCallbackAuthFileReadyV1(
+		(await isProtectedConnectionCallbackTransportReadyV1(
 			connectionCallbackAuthFile,
+			connectionCallbackHostCaFile,
 		)))
 		? "ready"
 		: "unavailable";
@@ -369,6 +380,7 @@ const callbackForwarder =
 		? {
 				forward: createProtectedConnectionInstallationForwarder({
 					authFile: connectionCallbackAuthFile,
+					hostCaFile: connectionCallbackHostCaFile,
 				}),
 			}
 		: undefined);
@@ -417,6 +429,8 @@ function assembleManualStandardTemplateReleaseApp() {
 		loadAuthorityContext: apiInput.loadAuthorityContext,
 		target: input.target,
 		loadReleaseBinding: input.loadReleaseBinding,
+		candidate: input.candidate,
+		runtimeImagePublication: input.runtimeImagePublication,
 		...(input.templateUpgrade
 			? { templateUpgrade: input.templateUpgrade }
 			: {}),
@@ -438,13 +452,17 @@ const employeeWecomAuthority =
 			)
 		: undefined;
 export const browserAuth = browser.browserAuth;
+const manualStandardTemplateRelease =
+	assembleManualStandardTemplateReleaseApp();
 function assembleStandardTemplateReleaseApp() {
-	const manual = assembleManualStandardTemplateReleaseApp();
+	const manual = manualStandardTemplateRelease;
 	if (automaticTemplatePublication === undefined) return manual;
 	if (
 		!automaticTemplatePublication ||
 		typeof automaticTemplatePublication.loadBinding !== "function" ||
-		typeof automaticTemplatePublication.resolveAdministrator !== "function" ||
+		(automaticTemplatePublication.resolveAdministrator !== undefined &&
+			typeof automaticTemplatePublication.resolveAdministrator !==
+				"function") ||
 		!(
 			typeof automaticTemplatePublication.serviceAuthentication?.currentKey ===
 				"function" ||
@@ -457,8 +475,12 @@ function assembleStandardTemplateReleaseApp() {
 		...apiInput,
 		databaseUrl: configuredDatabaseUrl,
 		identity: browser.identity,
-		automaticPublication:
-			automaticTemplatePublication as AutomaticTemplatePublicationInputV1,
+		automaticPublication: {
+			...automaticTemplatePublication,
+			resolveAdministrator:
+				automaticTemplatePublication.resolveAdministrator ??
+				browser.resolveCurrentIdentity,
+		} as AutomaticTemplatePublicationInputV1,
 	});
 	if (!manual) return automatic;
 	manual.app.route("/", automatic.app);
@@ -536,6 +558,23 @@ export function createPlatformApiAssemblyInput() {
 	});
 	return createProductionPlatformApiAssemblyInputV1({
 		...configuredApiInput,
+		committedModelBinding:
+			manualStandardTemplateRelease?.readCommittedModelBinding ??
+			(async (agentId, source) => {
+				const query = new PostgresAgentConfigurationQueryV1({
+					databaseUrl: configuredDatabaseUrl,
+				});
+				try {
+					return await readCommittedTemplateModelBindingV1(
+						query,
+						configuredApiInput.templates,
+						agentId,
+						source,
+					);
+				} finally {
+					await query.close();
+				}
+			}),
 		...(operations ? { operations } : {}),
 		...(deploymentAgentVersion !== undefined
 			? { agentVersion: deploymentAgentVersion }

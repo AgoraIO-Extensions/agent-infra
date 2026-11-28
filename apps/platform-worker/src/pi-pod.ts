@@ -9,12 +9,17 @@ export const piCompanionName = "pi-paseo";
 
 export function piCompanionImage(
 	image: string,
-	provider: "pi" | "codex" | "opencode" = "pi",
+	provider: "pi" | "codex" | "claude" | "opencode" = "pi",
 ) {
 	return {
-		name: provider === "opencode" ? "opencode-paseo" : piCompanionName,
+		name:
+			provider === "opencode"
+				? "opencode-paseo"
+				: provider === "claude"
+					? "claude-paseo"
+					: piCompanionName,
 		image,
-		...(provider === "codex"
+		...(provider === "codex" || provider === "claude"
 			? { env: [{ name: "AGENT_INFRA_PASEO_PROVIDER", value: provider }] }
 			: {}),
 		command: [
@@ -24,9 +29,21 @@ export function piCompanionImage(
 			"/usr/local/bin/node",
 			"--disable-sigusr1",
 			"/opt/paseo/companion.mjs",
-			...(provider === "opencode" ? ["opencode"] : []),
+			...(provider === "opencode" || provider === "claude" ? [provider] : []),
 		],
 	};
+}
+
+export function isOpenCodePaseoPodBinding(binding?: {
+	readonly templateId: string;
+	readonly driver: string;
+	readonly transport?: string;
+}): boolean {
+	return (
+		binding?.templateId === "opencode" &&
+		binding.driver === "acp" &&
+		binding.transport === "paseo-sdk-pod"
+	);
 }
 
 /** The provider receives its own state, session workspaces and read-only launch permits. */
@@ -34,10 +51,13 @@ export function addPiCompanion(
 	spec: V1PodSpec,
 	volume: string,
 	total: WorkloadControlResourcesV1,
-	provider: "pi" | "codex" | "opencode" = "pi",
+	provider: "pi" | "codex" | "claude" | "opencode" = "pi",
+	companionCpuLimitPercent?: 80,
 ) {
 	const host = spec.containers[0];
 	if (
+		(companionCpuLimitPercent !== undefined &&
+			(provider !== "opencode" || companionCpuLimitPercent !== 80)) ||
 		!host?.image ||
 		spec.containers.length !== 1 ||
 		!spec.volumes?.some((v) => v.name === volume)
@@ -52,7 +72,11 @@ export function addPiCompanion(
 	};
 	host.volumeMounts ??= [];
 	host.volumeMounts.push(requests, { ...sockets, readOnly: true }, workspace);
-	host.resources = piContainerResources(total, "host");
+	host.resources = piContainerResources(
+		total,
+		"host",
+		companionCpuLimitPercent,
+	);
 	for (const name of ["pi-requests", "pi-sockets", "pi-tmp"])
 		spec.volumes.push({
 			name,
@@ -73,7 +97,7 @@ export function addPiCompanion(
 			capabilities: { drop: ["ALL"] },
 			seccompProfile: { type: "RuntimeDefault" },
 		},
-		resources: piContainerResources(total, "pi"),
+		resources: piContainerResources(total, "pi", companionCpuLimitPercent),
 		readinessProbe: {
 			exec: {
 				command: [
@@ -102,4 +126,5 @@ export function addPiCompanion(
 		enableServiceLinks: false,
 	});
 	spec.containers.push(companion);
+	return companion;
 }

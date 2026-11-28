@@ -9,8 +9,13 @@
 operations:
   enabled: false
   clusterReads: false
+  namespacePrefixedRoleName: false
   configurationSecret: ""
   prometheusCredentialsSecret: ""
+  prometheusTLSSecretPrefix: ""
+# Optional standard-template Registry binding (Spec §6.3.1). Credentials are
+# {username,password} JSON in an existing Secret, mounted only by API and Worker.
+standardTemplateRegistry: {}
 images:
   web: ghcr.io/agoraio-extensions/agent-infra/web@sha256:0000000000000000000000000000000000000000000000000000000000000000
   api: ghcr.io/agoraio-extensions/agent-infra/platform-api@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -41,6 +46,18 @@ secrets:
 oidc: {}
 platformWeb:
   loginMode: build
+# API control origin and deployment-owned publication authority. Pin each changed
+# template to its prepared publication ID in the Helm revision that switches the catalog.
+automaticTemplatePublication:
+  enabled: false
+  publicationIds: {}
+  # For an internal origin of https://agent-infra-template-publication.<namespace>.svc,
+  # mount a TLS Secret (tls.crt, tls.key) and a public CA ConfigMap (ca.crt).
+  # Use versioned names during rotation so the TLS listener and clients reload together.
+  # Where external NetworkPolicies select API Pods, allow API and Worker Pods to TCP 8443.
+  # clusterTLS: {serverSecretName: publication-server-v1, caConfigMapName: publication-ca-v1}
+  # origin: https://publication-control.example.org
+  # secretRef: {name: template-publication-authority, key: publications.json}
 platformApi:
   # Approved console path; the origin remains in the Consumer profile.
   connectionWebPath: ""
@@ -308,6 +325,23 @@ imageCaches:
   pullSecret: ack-ghcr-pull
   images: []
   extraImages: []
+  # Keep these exact image combinations when the current template or Worker changes.
+  retainedGroups: []
   # image sets cached together. ECI only uses a cache that holds every image of the Pod, and a
   # Session Pod with a Skill bound runs its template image plus the Worker's skill init image.
   groups: []
+
+# Dedicated creator terminal on the private Worker listener. The RWX class
+# must provision a directory writable by uid 1000. Use an immutable Runtime Host image.
+maintenanceTerminal:
+  enabled: false
+  image: ""
+  storageClass: ""
+  publicOrigin: ""
+  tokenSecretName: ""
+  sshHost: ""
+  sshPublicPort: 2222
+  sshHostKeySecretName: ""
+  # Immutable images allowed to consume the deployment files of their verified Agent.
+  consumerImages: []
+  consumerImage: ""

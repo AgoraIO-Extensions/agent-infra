@@ -12,10 +12,17 @@ import type {
 import type { DynamicConnectionClientV1 } from "./dynamic-connection.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
 import { launchPaseoDaemon } from "./paseo-daemon.js";
-import { paseoModelRequest } from "./paseo-model-request.js";
+import {
+	createPaseoModelAuthorizer,
+	paseoModelRequest,
+} from "./paseo-model-request.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
 import { PaseoTransport } from "./paseo-transport.js";
+import {
+	openPiDeploymentSkills,
+	piSessionSkillReader,
+} from "./pi-deployment-skills.js";
 import { verifyPiInstallation } from "./pi-installation.js";
 import { writePiConfiguration } from "./pi-launch-configuration.js";
 import {
@@ -30,8 +37,12 @@ import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js
 import type { StandardMcpClientOptions } from "./standard-mcp-client.js";
 
 export interface PiRuntimeOptions {
+	readonly deploymentInstructions?: { readonly scope: string };
+	/** Worker-attested Agent and Conversation for this Pod's immutable Deployment View. */
+	readonly deploymentSkillScope?: string;
 	readonly paseoSdk?: true;
 	readonly paseoCompanion?: true;
+	readonly authorizeInitialModelAction?: PiRuntimeDriverOptions["authorizeModelAction"];
 	readonly authorizeModelAction?: PiRuntimeDriverOptions["authorizeModelAction"];
 	readonly browserCapability?:
 		| BrowserCapabilityAvailableV1
@@ -121,6 +132,9 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				session: NativeSessionOptions;
 				endTurn: () => void;
 				onUnknown: () => Promise<void>;
+				deploymentSkills?: Awaited<ReturnType<typeof openPiDeploymentSkills>>;
+				workspaceRead: boolean;
+				observedSkillReads?: Set<string>;
 			}?,
 		]
 	) => Promise<
@@ -133,6 +147,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 		admit,
 		resolveModelCredential,
 		openDiagnosticReceipt,
+		projectReads,
 		sdkSession,
 	) => {
 		const option = options.modelOptions.find(
@@ -148,16 +163,38 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			effort: selection.reasoningLevel,
 			admit,
 			openDiagnosticReceipt,
+			projectReads,
 			...(resolveModelCredential
 				? { resolveCredential: resolveModelCredential }
 				: {}),
 			client: "pi",
 			...(sdkSession && options.authorizeModelAction
 				? {
-						textOnly: true,
+						...(sdkSession.deploymentSkills?.folders.length &&
+						options.authorizeToolAction
+							? {
+									piSkills: {
+										folders: sdkSession.deploymentSkills.folders,
+										observedReads: sdkSession.observedSkillReads,
+										read: piSessionSkillReader(
+											sdkSession.deploymentSkills,
+											sdkSession.session,
+											options.authorizeToolAction,
+										),
+									},
+								}
+							: sdkSession.workspaceRead
+								? {}
+								: { textOnly: true as const }),
+						piWorkspaceRead: sdkSession.workspaceRead,
 						openRequest: paseoModelRequest(
 							sdkSession.session,
-							options.authorizeModelAction,
+							createPaseoModelAuthorizer(
+								sdkSession.session.nativeId
+									? undefined
+									: options.authorizeInitialModelAction,
+								options.authorizeModelAction,
+							),
 							sdkSession.endTurn,
 							sdkSession.onUnknown,
 						),
@@ -267,14 +304,43 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 						let markingUnknown: Promise<void> | undefined;
 						const markUnknown = () =>
 							(markingUnknown ??= session.markUnknown?.() ?? Promise.resolve());
+						const deploymentSkills =
+							options.paseoCompanion &&
+							options.deploymentSkillScope &&
+							session.connectionReference
+								? await openPiDeploymentSkills({
+										scope: options.deploymentSkillScope,
+										execution: session.connectionReference,
+										hub: options.skillDirectory,
+									})
+								: undefined;
+						if (
+							deploymentSkills?.folders.length &&
+							!options.authorizeToolAction
+						)
+							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						const workspaceRead = !!(
+							deploymentSkills &&
+							session.ordinaryTurn &&
+							session.executionId &&
+							session.recordOperationFact
+						);
+						const observedSkillReads =
+							deploymentSkills?.folders.length && workspaceRead
+								? new Set<string>()
+								: undefined;
 						const scopedLaunch = await launch(
 							session.directory,
 							session.selection,
 							session.admit,
 							undefined,
 							session.openDiagnosticReceipt,
+							undefined,
 							{
 								session,
+								deploymentSkills,
+								workspaceRead,
+								observedSkillReads,
 								onUnknown: async () => {
 									if (await native?.handleCancellationStreamLoss()) return;
 									modelUnknown.resolve();
@@ -309,6 +375,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										levels: option.reasoningLevels,
 										endpoint: scopedLaunch.modelAccess.endpoint,
 										proxyToken: scopedLaunch.modelAccess.credential,
+										piSkills: Boolean(deploymentSkills?.folders.length),
+										piWorkspaceRead: workspaceRead,
 									})
 								: await launchPaseoDaemon({
 										directory: session.directory,
@@ -332,8 +400,14 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								close,
 								exited: Promise.race([daemon.exited, modelUnknown.promise]),
 								hasConfirmedModelTurn: () => confirmed,
+								piWorkspaceRead: workspaceRead
+									? { observedSkillReads }
+									: undefined,
 							});
-							return native;
+							return {
+								...native,
+								assertUnambiguousSkill: deploymentSkills?.assertUnambiguous,
+							};
 						} catch (error) {
 							await close();
 							throw error;

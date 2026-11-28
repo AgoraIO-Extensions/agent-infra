@@ -154,6 +154,8 @@ import {
 	RuntimeSubmitTurnRequestV1Schema,
 	RuntimeSubmitTurnRequestV2Schema,
 	RuntimeSupplementRequestV1Schema,
+	runtimeNativeCommandRefusalHeader,
+	runtimeNativeCommandRefusalReasonHeader,
 	SessionInstanceEvidenceV1Schema,
 	SessionInstanceReadRequestV1Schema,
 	WorkloadReadinessRequestV1Schema,
@@ -448,8 +450,25 @@ const runtimeErrorResponses = {
 	503: protocolErrorResponse("Runtime or Driver is unavailable"),
 };
 
+const nativeCommandRefusalParameters = [
+	{
+		in: "header",
+		name: runtimeNativeCommandRefusalHeader.name,
+		required: false,
+		schema: { type: "string", enum: [runtimeNativeCommandRefusalHeader.value] },
+		description:
+			"Requests HTTP 409 RUNTIME_NATIVE_COMMAND_NOT_SUBMITTED for a confirmed pre-send refusal. Without this capability, a confirmed refusal or a lookup of an unconfirmed V6 command returns retryable HTTP 503 RUNTIME_ACCEPTANCE_UNKNOWN.",
+	},
+];
+
 function postOperation(operationId, requestSchema, responseSchema, mediaType) {
+	const reportsNativeRefusal =
+		operationId === "invokeNativeCapabilityV6" ||
+		operationId === "recoverRuntimeStatusV3";
 	return {
+		...(reportsNativeRefusal
+			? { parameters: nativeCommandRefusalParameters }
+			: {}),
 		operationId,
 		requestBody: {
 			required: true,
@@ -461,6 +480,19 @@ function postOperation(operationId, requestSchema, responseSchema, mediaType) {
 				content: { [mediaType]: { schema: responseSchema } },
 			},
 			...runtimeErrorResponses,
+			...(reportsNativeRefusal
+				? {
+						409: {
+							...runtimeErrorResponses[409],
+							headers: {
+								[runtimeNativeCommandRefusalReasonHeader]: {
+									required: false,
+									schema: { type: "string", enum: ["authorization_expired"] },
+								},
+							},
+						},
+					}
+				: {}),
 		},
 	};
 }

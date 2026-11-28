@@ -1,3 +1,6 @@
+{{- $maintenance := .Values.maintenanceTerminal | default dict -}}
+{{- if and $maintenance.enabled (not .Values.agentWorkloadScheduling.enabled) -}}{{- fail "maintenanceTerminal requires provider-enforced Agent workload placement" -}}{{- end -}}
+{{- if and $maintenance.enabled (not .Values.worker.nativeMetadataGateway.enabled) -}}{{- fail "maintenanceTerminal requires the internal Worker gateway" -}}{{- end -}}
 {{- if not .Values.bootstrap.databaseOnly }}
 {{- $skillHub := .Values.skillHub | default dict }}
 {{- $hostnameCertificates := .Values.worker.hostnameCertificates | default dict }}
@@ -25,6 +28,11 @@ kind: Role
 metadata:
   name: agent-infra-worker
 rules:
+  {{- if $maintenance.enabled }}
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get","create"]
+  {{- end }}
   {{- if ne .Values.sigCorePilot "off" }}
   {{- if or (ne .Release.Namespace "ack-community-m1-4405") (not .Values.agentWorkloadScheduling.enabled) }}
   {{- fail "sigCorePilot requires ack-community-m1-4405 and deployment-owned ECI placement" }}
@@ -130,6 +138,17 @@ spec:
           readinessProbe: {{- toYaml . | nindent 12 }}
           {{- end }}
           env:
+            {{- if and .Values.automaticTemplatePublication.enabled .Values.automaticTemplatePublication.clusterTLS }}
+            - {name: PLATFORM_PUBLICATION_CA_FILE, value: /var/run/agent-infra/publication-ca/ca.crt}
+            {{- end }}
+            {{- if $maintenance.enabled }}
+            - {name: PLATFORM_MAINTENANCE_TOKEN_FILE, value: /var/run/agent-infra/maintenance/token}
+            - {name: PLATFORM_MAINTENANCE_RELEASE, value: {{ .Release.Name | quote }}}
+            - {name: PLATFORM_MAINTENANCE_CONSUMER_IMAGE, value: {{ include "agentInfra.maintenanceConsumerImages" $maintenance | quote }}}
+            - {name: PLATFORM_MAINTENANCE_IMAGE, value: {{ required "maintenanceTerminal.image is required" $maintenance.image | quote }}}
+            - {name: PLATFORM_MAINTENANCE_STORAGE_CLASS, value: {{ required "maintenanceTerminal.storageClass is required" $maintenance.storageClass | quote }}}
+            {{- end }}
+            {{- include "agentInfra.standardTemplateRegistryEnv" . | nindent 12 }}
             {{- with .Values.sigCoreSdkTrialImage }}
             {{- if or (ne $.Values.sigCorePilot "new") (ne $.Release.Namespace "ack-community-m1-4405") (not $.Values.sessionRuntimeScheduling.enabled) }}
             {{- fail "sigCoreSdkTrialImage requires the new 4405 pilot and Session ECI placement" }}
@@ -198,8 +217,18 @@ spec:
             - {name: PLATFORM_WORKER_NATIVE_METADATA_API_REPLICA_ROUTING, value: "true"}
             {{- end }}
           volumeMounts:
+            {{- if $maintenance.enabled }}
+            - {name: maintenance-token, mountPath: /var/run/agent-infra/maintenance, readOnly: true}
+            {{- end }}
             {{- if .Values.operations.enabled }}
             - {name: operations-configuration, mountPath: /var/run/agent-infra/operations, readOnly: true}
+            {{- end }}
+            {{- if .Values.automaticTemplatePublication.enabled }}
+            {{- if .Values.automaticTemplatePublication.clusterTLS }}
+            - {name: publication-ca, mountPath: /var/run/agent-infra/publication-ca, readOnly: true}
+            {{- end }}
+            - {name: template-publication, mountPath: /var/run/agent-infra/template-publication, readOnly: true}
+            - {name: worker-configuration, mountPath: /app/dist/template-publication.mjs, subPath: template-publication.mjs, readOnly: true}
             {{- end }}
             - {name: worker-configuration, mountPath: /app/dist/configuration.mjs, subPath: configuration.mjs, readOnly: true}
             {{- if gt (len (.Values.worker.executorInstanceStartupApprovals | default list)) 0 }}
@@ -207,12 +236,13 @@ spec:
             - {name: worker-configuration, mountPath: /app/dist/executor-base-configuration.mjs, subPath: executor-base-configuration.mjs, readOnly: true}
             {{- end }}
             - {name: worker-configuration, mountPath: /var/run/agent-infra/deployment, readOnly: true}
+            {{- include "agentInfra.standardTemplateRegistryMount" . | nindent 12 }}
             - {name: runtime-auth, mountPath: /var/run/agent-infra/runtime-auth, readOnly: true}
             - {name: keyring, mountPath: /var/run/agent-infra/keyring, readOnly: true}
             - {name: directory-read, mountPath: /var/run/agent-infra/directory, readOnly: true}
             - {name: directory-ca, mountPath: /var/run/agent-infra/directory-ca, readOnly: true}
             {{- if $manualInstallEnabled }}
-            # #4199 C2: Worker-only install transport files (paths in the configuration module).
+            # Install transport files used by the Worker configuration module.
             - {name: connection-install-host-ca, mountPath: /var/run/agent-infra/connection-install/host-ca, readOnly: true}
             - {name: connection-install-readback-tls, mountPath: /var/run/agent-infra/connection-install/readback-tls, readOnly: true}
             - {name: connection-install-keyring, mountPath: /var/run/agent-infra/connection-install/keyring, readOnly: true}
@@ -222,13 +252,27 @@ spec:
             - {name: skill-assembly, mountPath: /var/lib/agent-infra/skill-assembly}
             {{- end }}
       volumes:
+        {{- if and .Values.automaticTemplatePublication.enabled .Values.automaticTemplatePublication.clusterTLS }}
+        - name: publication-ca
+          configMap: {name: {{ .Values.automaticTemplatePublication.clusterTLS.caConfigMapName | quote }}, items: [{key: ca.crt, path: ca.crt}]}
+        {{- end }}
+        {{- if .Values.automaticTemplatePublication.enabled }}
+        {{- include "agentInfra.publicationVolume" . | nindent 8 }}
+        {{- end }}
+        {{- if $maintenance.enabled }}
+        - name: maintenance-token
+          secret:
+            secretName: {{ required "maintenanceTerminal.tokenSecretName is required" $maintenance.tokenSecretName }}
+            items: [{key: token, path: token}]
+        {{- end }}
         {{- if .Values.operations.enabled }}
-        {{- include "agentInfra.operationsConfigurationVolume" . | nindent 8 }}
+        {{- include "agentInfra.operationsConfigurationVolume" (dict "operations" .Values.operations "component" "worker") | nindent 8 }}
         {{- end }}
         {{- if $skillHub.enabled }}
         - {name: skill-assembly, emptyDir: {medium: Memory, sizeLimit: 128Mi}}
         {{- end }}
         - {name: worker-configuration, secret: {secretName: {{ include "agentInfra.workerConfigurationSecret" . }}, defaultMode: 288}}
+        {{- include "agentInfra.standardTemplateRegistryVolume" . | nindent 8 }}
         - name: runtime-auth
           secret: {secretName: {{ .Values.secrets.workerRuntimeAuth }}, items: [{key: runtime-grant.pem, path: runtime-grant.pem}, {key: service-token, path: service-token}]}
         - name: keyring

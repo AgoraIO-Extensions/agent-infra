@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	mkdir,
 	mkdtemp,
@@ -70,7 +70,7 @@ beforeAll(async () => {
 				"export class PostgresConversationQueryV1 { constructor() {} close() { return Promise.resolve(); } }",
 				"export class PostgresAgentDefaultRelayKeyStoreV1 {}",
 				"export class PostgresRelayKeyVersionStoreV1 {}",
-				"export class PostgresAgentConfigurationQueryV1 {}",
+				"export class PostgresAgentConfigurationQueryV1 { async readSessionMaintenanceBinding() { return null; } async close() {} }",
 				"export class PostgresAgentConfigurationTransactionV1 {}",
 				"export class PostgresWecomConnectionsV1 {}",
 				"export class PostgresWecomSetupV1 {}",
@@ -102,6 +102,7 @@ beforeAll(async () => {
 	for (const name of [
 		"hostname-route-configuration",
 		"sig-core-sdk-trial",
+		"single-agent-template-binding",
 		"workload-resource-name",
 		"skill-sync-failure",
 	]) {
@@ -303,6 +304,19 @@ beforeAll(async () => {
 		format: "esm",
 		outfile: join(directory, "agent-workload-placement.js"),
 	});
+	for (const name of [
+		"maintenance-session-view",
+		"maintenance-terminal-gateway",
+	]) {
+		await build({
+			entryPoints: [new URL("./" + name + ".ts", import.meta.url).pathname],
+			bundle: true,
+			packages: "external",
+			platform: "node",
+			format: "esm",
+			outfile: join(directory, name + ".js"),
+		});
+	}
 	await writeFile(join(directory, "package.json"), '{"type":"module"}');
 	await writeFile(join(directory, "deployment.mjs"), code);
 	await writeFile(
@@ -497,6 +511,11 @@ export class PostgresConnectionAssociationSourceV1 {
 					);
 					builder.onLoad({ filter: /.*/, namespace: "session-store" }, () => ({
 						contents: `
+export class PostgresAgentConfigurationQueryV1 {
+ constructor(options) { (globalThis.sessionImageReaderUrls ??= []).push(options.databaseUrl); }
+ async readCommittedTemplateReleases() { return []; }
+ async close() { globalThis.sessionImageCloses = (globalThis.sessionImageCloses ?? 0) + 1; }
+}
 export function openPostgresSessionSandboxImageReaderV1(options) {
  (globalThis.sessionImageReaderUrls ??= []).push(options.databaseUrl);
  return {
@@ -646,6 +665,9 @@ export const createWecomDeploymentCoordinatorV1 = (input) => { globalThis.calls.
 		`
 globalThis.calls = [];
 try {
+ // This deployment fixture has no committed releases in its synthetic database.
+ const { PostgresAgentConfigurationQueryV1 } = await import('@agent-infra/platform-store');
+ PostgresAgentConfigurationQueryV1.prototype.readCommittedTemplateReleases = async () => [];
  const entry = await import('./deployment.mjs');
  if (process.env.RUN_MUTATE_SUPPLY === 'true') {
    const configuration = await import('./configuration.mjs');
@@ -709,6 +731,10 @@ try {
    process.exit(0);
  }
  const workload = await entry.createPlatformWorkloadWorkerOptionsV1(signal);
+ if (process.env.RUN_MOUNTED_CREDENTIALS === 'true') {
+   console.log(JSON.stringify({ tokenMatches: workload.serviceToken === 'mounted-worker-fixture' }));
+   process.exit(0);
+ }
  if (process.env.RUN_REGISTERED_BINDINGS === 'true') {
    console.log(JSON.stringify({snapshot:globalThis.snapshot ?? null,snapshots:globalThis.snapshots ?? {},installations:globalThis.installations ?? {},reads:globalThis.registrationReads ?? 0,closes:globalThis.registrationCloses ?? 0,database:globalThis.registrationDatabase ?? null,resolverCalls:globalThis.legacyResolverCalls ?? 0}));process.exit(0);
  }
@@ -1064,7 +1090,7 @@ export const resolveConnectionConsumerBindingsByAgent=async(signal)=>{
 
 it("uses the selected deployment database for all Worker consumers and prepares once", () => {
 	const result = run();
-	expect(result.status, result.stderr).toBe(0);
+	expect(result.status, result.stderr || result.stdout).toBe(0);
 	expect(JSON.parse(result.stdout)).toEqual({
 		databases: [database, database, database],
 		calls: ["readiness", "workload", "wecom", "conversation", "sandbox"],
@@ -1567,6 +1593,86 @@ it("pairs the file exchange origin with exactly one declared egress at its port 
 		await writeFile(configurationPath, configuration);
 	}
 	// 每个场景都启动一次部署图，冷 CI 上单次约 1 秒。
+}, 60_000);
+
+it("loads mounted credentials at Worker startup for the v4 workload", async () => {
+	const path = join(directory, "configuration.mjs");
+	const tokenFile = join(directory, "worker-token");
+	const keyringFile = join(directory, "worker-keyring.json");
+	const original = await readFile(path, "utf8");
+	const launch = () =>
+		run({
+			RUN_MOUNTED_CREDENTIALS: "true",
+			PLATFORM_WORKER_SERVICE_TOKEN_FILE: tokenFile,
+			AGENT_INFRA_WORKER_KEYRING_FILE: keyringFile,
+		});
+	try {
+		await writeFile(
+			path,
+			`${original}
+import { readFileSync } from 'node:fs';
+export const workerCredentialSource = "mounted";
+workloadInput.runtimeModelVersion = 4;
+let keyringRead = false;
+Object.defineProperty(workloadInput, "keyring", {
+  enumerable: true,
+  get() {
+    if (keyringRead) throw new Error("keyring read twice during startup");
+    keyringRead = true;
+    return JSON.parse(readFileSync(process.env.AGENT_INFRA_WORKER_KEYRING_FILE, "utf8"));
+  },
+});
+`,
+		);
+		const privateKey = generateKeyPairSync("rsa", {
+			modulusLength: 3072,
+		}).privateKey;
+		await writeFile(
+			keyringFile,
+			JSON.stringify({
+				keys: [
+					{
+						keyVersion: "test-wrap-v1",
+						privateKeyPkcs8DerBase64: privateKey
+							.export({ type: "pkcs8", format: "der" })
+							.toString("base64"),
+					},
+				],
+			}),
+			{ mode: 0o600 },
+		);
+		await writeFile(tokenFile, "mounted-worker-fixture", { mode: 0o600 });
+		const result = launch();
+		expect(result.status, result.stderr || result.stdout).toBe(0);
+		expect(JSON.parse(result.stdout)).toEqual({ tokenMatches: true });
+		await writeFile(tokenFile, "mounted-worker-fixture\n");
+		const malformed = launch();
+		expect(malformed.status).toBe(1);
+		expect(JSON.parse(malformed.stdout).error).toBe(
+			"WORKER_RUNTIME_CREDENTIALS_UNAVAILABLE",
+		);
+		await rm(tokenFile);
+		const missing = launch();
+		expect(missing.status).toBe(1);
+		expect(JSON.parse(missing.stdout).error).toBe(
+			"WORKER_RUNTIME_CREDENTIALS_UNAVAILABLE",
+		);
+		await writeFile(tokenFile, "mounted-worker-fixture");
+		await writeFile(keyringFile, "invalid-keyring-fixture");
+		const malformedRing = launch();
+		expect(malformedRing.status).toBe(1);
+		expect(JSON.parse(malformedRing.stdout).error).toBe(
+			"WORKER_RUNTIME_CREDENTIALS_UNAVAILABLE",
+		);
+		expect(malformedRing.stdout + malformedRing.stderr).not.toContain(
+			"invalid-keyring-fixture",
+		);
+	} finally {
+		await rm(tokenFile, { force: true });
+		await rm(keyringFile, { force: true });
+		await writeFile(path, original);
+	}
+	// This test starts four Worker processes, each with its own ten-second limit.
 }, 60_000);
 
 it("wires the deployment API origin and keeps explicit current-confirmation ports", async () => {
@@ -2727,7 +2833,9 @@ export const serviceToken = ${JSON.stringify(sessionSandboxDeploymentTokenFixtur
 		expect(output.calls).toEqual([]);
 		expect(output.registrationReads).toBe(0);
 		expect(output.reads).toEqual([namespace]);
-		expect(output.closes).toBe(1);
+		expect(output.closes).toBe(2);
+		expect(output.readerUrls).toHaveLength(2);
+		expect(output.readerUrls[1]).toBe(output.readerUrls[0]);
 		const url = new URL(output.readerUrls[0]);
 		expect(url.host).toBe("database.example.test");
 		expect(url.searchParams.get("options")).toContain(
