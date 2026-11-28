@@ -173,13 +173,11 @@ describe("creator maintenance without a Conversation", () => {
 });
 
 type SnapshotCompute = "eci" | "acs" | undefined;
+const placementKey = "agent-infra.agora.io/agent-workload-placement";
+type LegacyPolicy = "reject" | "retain-until-lifecycle";
 
-async function pendingSnapshot(
-	original: SnapshotCompute,
-	published = false,
-	kube = fakeKubernetesApi(),
-) {
-	const { client, seed, writes } = kube;
+async function snapshotFixture(original: SnapshotCompute, published: boolean) {
+	const { client, seed, writes, loseNextDelete } = fakeKubernetesApi();
 	const scope = {
 		agentId: "first-agent",
 		sessionId: "session",
@@ -189,7 +187,10 @@ async function pendingSnapshot(
 	const digest = "c".repeat(64);
 	const recordMaintenanceView = vi.fn(async () => {});
 	let receipt: { claimUid: string; digest: string } | null = null;
-	const views = (compute: SnapshotCompute) =>
+	const views = (
+		compute: SnapshotCompute,
+		legacyUnplaced: LegacyPolicy = "reject",
+	) =>
 		createSessionMaintenanceViews(
 			client,
 			{
@@ -197,7 +198,7 @@ async function pendingSnapshot(
 				image: `registry.test/runtime@sha256:${"b".repeat(64)}`,
 				storageClass: "agent-nas",
 				placement: compute
-					? { architecture: "amd64", legacyUnplaced: "reject", compute }
+					? { architecture: "amd64", legacyUnplaced, compute }
 					: undefined,
 			},
 			`sha256:${"a".repeat(64)}`,
@@ -211,19 +212,34 @@ async function pendingSnapshot(
 			claimUid: await views(original).reserve(scope.agentId),
 			digest,
 		};
-	const bind = (compute: SnapshotCompute) => views(compute).bind(scope, 1);
-	expect(await bind(original)).toBe(false);
-	const name = writes.find((object) => object.kind === "Job")?.metadata?.name;
-	if (!name) throw new Error("Missing snapshot Job name");
-	const job = await client.read<V1Job>("Job", name);
+	const bind = (compute: SnapshotCompute, policy?: LegacyPolicy) =>
+		views(compute, policy).bind(scope, 1);
+	return {
+		client,
+		seed,
+		writes,
+		loseNextDelete,
+		scope,
+		directoryId,
+		digest,
+		recordMaintenanceView,
+		bind,
+	};
+}
+function completedSnapshot(
+	job: V1Job,
+	original: SnapshotCompute,
+	digest: string,
+) {
+	const name = job.metadata?.name;
 	const uid = job?.metadata?.uid;
 	const template = job?.spec?.template;
-	if (!uid || !template?.spec) throw new Error("Missing snapshot Job");
+	if (!name || !uid || !template?.spec) throw new Error("Missing snapshot Job");
 	const pod: V1Pod = {
 		apiVersion: "v1",
 		kind: "Pod",
 		metadata: {
-			namespace: client.namespace,
+			namespace: job.metadata?.namespace,
 			name: "snapshot",
 			labels: {
 				...template.metadata?.labels,
@@ -260,20 +276,21 @@ async function pendingSnapshot(
 		},
 	};
 	job.status = { conditions: [{ type: "Complete", status: "True" }] };
-	return {
-		client,
-		seed,
-		writes,
-		scope,
-		directoryId,
-		digest,
-		recordMaintenanceView,
-		bind,
-		job,
-		uid,
-		name,
-		pod,
-	};
+	return { job, uid, name, pod };
+}
+async function pendingSnapshot(original: SnapshotCompute, published = false) {
+	const fixture = await snapshotFixture(original, published);
+	expect(await fixture.bind(original)).toBe(false);
+	const name = fixture.writes.find((object) => object.kind === "Job")?.metadata
+		?.name;
+	const job = name && (await fixture.client.read<V1Job>("Job", name));
+	if (!job) throw new Error("Missing snapshot Job");
+	return { ...fixture, ...completedSnapshot(job, original, fixture.digest) };
+}
+
+function removeLegacyPlacementRecord(job: V1Job, pod: V1Pod) {
+	for (const meta of [job.metadata, job.spec?.template.metadata, pod.metadata])
+		if (meta?.annotations) delete meta.annotations[placementKey];
 }
 
 describe.each([false, true])(
@@ -301,7 +318,7 @@ describe.each([false, true])(
 					directoryId,
 					digest,
 				} = await pendingSnapshot(original, published);
-				if (legacy) job.metadata = { ...job.metadata, annotations: {} };
+				if (legacy) removeLegacyPlacementRecord(job, pod);
 				seed(job);
 				seed(pod);
 				await expect(bind(current)).resolves.toBe(true);
@@ -320,18 +337,89 @@ describe.each([false, true])(
 	},
 );
 
-it("requires the deployment placement record when creating a new ECI Job", async () => {
-	const kube = fakeKubernetesApi();
-	const create = kube.client.create.bind(kube.client);
-	kube.client.create = async (object) => {
-		if (object.kind === "Job")
-			object.metadata = { ...object.metadata, annotations: {} };
-		return create(object);
-	};
-	await expect(pendingSnapshot("eci", false, kube)).rejects.toThrow(
-		"Invalid maintenance snapshot placement",
-	);
-});
+describe.each([false, true])(
+	"repeat snapshot reconciliation (published view %s)",
+	(published) => {
+		it.each(["acknowledged", "unknown"] as const)(
+			"rejects a new ECI Job missing its controller record across retries (delete %s)",
+			async (cleanup) => {
+				const {
+					client,
+					seed,
+					writes,
+					loseNextDelete,
+					digest,
+					bind,
+					recordMaintenanceView,
+				} = await snapshotFixture("eci", published);
+				const create = client.create.bind(client);
+				client.create = async (object) => {
+					if (object.kind !== "Job") return create(object);
+					object.metadata = { ...object.metadata, annotations: {} };
+					const stored = await create(object);
+					const { job, pod, name } = completedSnapshot(
+						structuredClone(stored) as V1Job,
+						"eci",
+						digest,
+					);
+					seed(job);
+					seed(pod);
+					if (cleanup === "unknown") loseNextDelete("Job", name);
+					return stored;
+				};
+				await expect(bind("eci")).rejects.toThrow();
+				await expect(bind("eci")).rejects.toThrow(
+					"Invalid maintenance snapshot placement",
+				);
+				await expect(bind("acs")).rejects.toThrow(
+					"Invalid maintenance snapshot placement",
+				);
+				expect(recordMaintenanceView).not.toHaveBeenCalled();
+				if (cleanup === "unknown")
+					expect(writes.filter((obj) => obj.kind === "Job")).toHaveLength(1);
+			},
+		);
+
+		it.each(["reject", "retain-until-lifecycle"] as const)(
+			"applies %s to a pending original unplaced Job across completion",
+			async (policy) => {
+				const {
+					client,
+					seed,
+					writes,
+					job,
+					uid,
+					name,
+					pod,
+					bind,
+					recordMaintenanceView,
+				} = await pendingSnapshot(undefined, published);
+				if (policy === "reject")
+					await expect(bind("acs", policy)).rejects.toThrow();
+				else await expect(bind("acs", policy)).resolves.toBe(false);
+				const live = await client.read<V1Job>("Job", name);
+				if (live?.metadata?.uid === uid) {
+					// A last status update may race the policy transition.
+					seed({ ...live, status: job.status } as V1Job);
+				}
+				seed(pod);
+				if (policy === "reject") {
+					await expect(bind("acs", policy)).rejects.toThrow();
+					await expect(bind("acs", policy)).rejects.toThrow();
+					expect(recordMaintenanceView).not.toHaveBeenCalled();
+				} else {
+					await expect(bind("acs", policy)).resolves.toBe(true);
+					expect(recordMaintenanceView).toHaveBeenCalledTimes(
+						published ? 0 : 1,
+					);
+					expect(writes.filter((object) => object.kind === "Job")).toHaveLength(
+						1,
+					);
+				}
+			},
+		);
+	},
+);
 
 it("keeps ordinary Kubernetes scheduling on a Job created without cloud placement", async () => {
 	const { job, pod, bind, seed, recordMaintenanceView } =
@@ -353,6 +441,19 @@ it("keeps ordinary Kubernetes scheduling on a Job created without cloud placemen
 	seed(pod);
 	await expect(bind(undefined)).resolves.toBe(true);
 	expect(recordMaintenanceView).toHaveBeenCalledOnce();
+});
+
+it("requires the original unscheduled template when retaining a pending unplaced Job", async () => {
+	const { client, name, seed, bind, recordMaintenanceView } =
+		await pendingSnapshot(undefined);
+	const job = await client.read<V1Job>("Job", name);
+	if (!job?.spec?.template.spec) throw new Error("Missing original Job");
+	job.spec.template.spec.nodeSelector = { nodepool: "local-workers" };
+	seed(job);
+	await expect(bind("acs", "retain-until-lifecycle")).rejects.toThrow(
+		"Invalid maintenance snapshot placement",
+	);
+	expect(recordMaintenanceView).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -390,21 +491,21 @@ it.each([
 				job.metadata.labels[agent] = "another-agent";
 				break;
 			case "unknown legacy shape":
-				job.metadata.annotations = {};
+				removeLegacyPlacementRecord(job, pod);
 				job.spec.template.spec.tolerations = [];
 				break;
 			case "missing Pod instance":
-				job.metadata.annotations = {};
+				removeLegacyPlacementRecord(job, pod);
 				pod.metadata.annotations = {};
 				break;
 			case "wrong Pod instance":
-				job.metadata.annotations = {};
+				removeLegacyPlacementRecord(job, pod);
 				pod.metadata.annotations = {
 					"alibabacloud.com/instance-id": "acs-test123",
 				};
 				break;
 			case "foreign Pod owner":
-				job.metadata.annotations = {};
+				removeLegacyPlacementRecord(job, pod);
 				pod.metadata.labels[agent] = "another-agent";
 				break;
 		}
@@ -493,10 +594,9 @@ it.each([
 		}
 		const completed: V1Job = {
 			...job,
-			metadata:
-				compute === "eci" ? { ...job.metadata, annotations: {} } : job.metadata,
 			status: { conditions: [{ type: "Complete", status: "True" }] },
 		};
+		if (compute === "eci") removeLegacyPlacementRecord(completed, pod);
 		seed(completed);
 		pod.metadata = {
 			...pod.metadata,
