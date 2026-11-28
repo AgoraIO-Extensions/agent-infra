@@ -2,6 +2,7 @@ import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { z } from "zod";
 import {
 	type openCodeDeploymentReadActions,
+	openCodeDeploymentReadPath,
 	openCodeDeploymentSkillInstructions,
 } from "./opencode-deployment-skills.js";
 import type { PaseoTransport } from "./paseo-transport.js";
@@ -90,7 +91,11 @@ export function openPaseoReadTurn(
 			calls.add(callId);
 			signal.throwIfAborted();
 			try {
-				current = await read.actions.allow(callId, file, commands);
+				current = await read.actions.allow(
+					callId,
+					openCodeDeploymentReadPath(file),
+					commands,
+				);
 			} catch {
 				// An ambiguous or withdrawn source still needs an explicit one-time refusal.
 				current = false;

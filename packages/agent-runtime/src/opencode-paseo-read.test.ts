@@ -193,7 +193,8 @@ it.each([
 
 it("settles the entry read before answering a reference request from the same timeline page", async () => {
 	let entryFinished = false;
-	const reference = path.replace("SKILL.md", "周报栏目");
+	const canonical = path.replace("SKILL.md", "guides/周报栏目");
+	const reference = path.replace("SKILL.md", "./guides/./周报栏目");
 	const replies: string[] = [];
 	const turn = openPaseoReadTurn(
 		{ runtimeSessionRef: agentId } as never,
@@ -201,7 +202,9 @@ it("settles the entry read before answering a reference request from the same ti
 			actions: {
 				entriesForPrompt: () => [],
 				allow: async (_id, file) =>
-					file === path || entryFinished ? () => {} : false,
+					file === path || (entryFinished && file === canonical)
+						? () => {}
+						: false,
 				finishTool: async (id) => {
 					if (id === "entry") entryFinished = true;
 				},

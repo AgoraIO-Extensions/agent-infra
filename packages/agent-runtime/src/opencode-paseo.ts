@@ -73,7 +73,6 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							sessionScope: `${ref.agentId}:${ref.conversationId}`,
 							root: project.root ?? piDeploymentFiles,
 							hub: options.skillDirectory,
-							includeReferences: "opencode",
 						})
 					: undefined;
 			const reads =

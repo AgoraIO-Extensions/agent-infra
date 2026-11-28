@@ -277,7 +277,6 @@ it.each([
 	["claude", "--claude-native"],
 	["codex", "--codex-native"],
 	["opencode", "--opencode-native"],
-	["opencode-paseo", "--opencode-native"],
 	["pi", "--pi-native"],
 ] as const)(
 	"checks the published view Job and its Pod on recovery (Native project %s)",
@@ -304,13 +303,7 @@ function evictedSnapshot(pod: V1Pod): V1Pod {
 }
 
 async function checkPublishedView(
-	nativeProject:
-		| "claude"
-		| "codex"
-		| "opencode"
-		| "opencode-paseo"
-		| "pi"
-		| undefined,
+	nativeProject: "claude" | "codex" | "opencode" | "pi" | undefined,
 	projectFlag: string | undefined,
 ) {
 	const namespace = "agents";
@@ -357,9 +350,7 @@ async function checkPublishedView(
 					...(references ? ["--skill-references"] : []),
 				]);
 				if (references) {
-					expect(["claude", "codex", "opencode-paseo", "pi"]).toContain(
-						nativeProject,
-					);
+					expect(nativeProject).toBeDefined();
 					expect(job.spec?.template.spec?.volumes).toContainEqual({
 						name: "source",
 						emptyDir: {},
@@ -430,9 +421,7 @@ async function checkPublishedView(
 			},
 		},
 	);
-	const references = ["claude", "codex", "opencode-paseo", "pi"].some(
-		(project) => project === nativeProject,
-	);
+	const references = nativeProject !== undefined;
 	const jobsPerFence = references ? 2 : 1;
 	if (references) {
 		await expect(views.bind(scope, 1, nativeProject)).resolves.toBe(false);
