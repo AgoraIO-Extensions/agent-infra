@@ -240,6 +240,92 @@ afterAll(async () => {
 });
 
 describe("signed Hono callback through the original WeCom acceptance transaction", () => {
+	it("admits a signed WeCom DM once on the mapped employee's personal Runtime", async () => {
+		const f = await fixture(undefined, "single");
+		const agentId = f.config.agentId;
+		const owner = "controlled-owner";
+		f.setIdentity(async (scope) =>
+			scope.senderId === f.userId ? user(owner) : null,
+		);
+		await sql`delete from platform.agent_availability where agent_id=${agentId}`;
+		await sql`insert into platform.external_services(id,revision,active) values('personal-wecom',1,1)`;
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,runtime_discovery)
+			values('personal-wecom',1,'https://example.invalid','{}',true)`;
+		await sql`insert into platform.agent_personal_runtime_bindings(agent_id,revision,owner_id,service_id,target)
+			values(${agentId},1,${owner},'personal-wecom','{"deviceRef":"owned-mac","runtimeRef":"codex"}')`;
+
+		expect((await f.app.request(f.request())).status).toBe(200);
+		expect((await f.app.request(f.request())).status).toBe(200);
+		expect(f.outcomes).toEqual(["accepted", "replayed"]);
+		const saved = await facts(agentId);
+		const receipt = saved.receipts[0]?.fact;
+		expect(receipt).toMatchObject({
+			conversation_id: expect.any(String),
+			execution_id: expect.any(String),
+		});
+		const target = {
+			ownerId: owner,
+			serviceId: "personal-wecom",
+			serviceRevision: 1,
+			bindingRevision: 1,
+			deviceRef: "owned-mac",
+			runtimeRef: "codex",
+		};
+		expect(saved).toMatchObject({
+			receipts: [
+				{
+					fact: {
+						id: f.eventKey,
+						actor_id: owner,
+						acceptance_status: "accepted",
+						scope: {
+							conversationType: "single",
+							peerId: f.userId,
+							senderId: f.userId,
+						},
+					},
+				},
+			],
+			conversations: [
+				{
+					fact: {
+						id: receipt.conversation_id,
+						actor_id: owner,
+						personal_runtime_target: target,
+					},
+				},
+			],
+			executions: [
+				{
+					fact: {
+						execution_id: receipt.execution_id,
+						conversation_id: receipt.conversation_id,
+						actor_id: owner,
+						principal_type: "user",
+						personal_runtime_target: target,
+						sandbox_id: null,
+						relay_key_id: null,
+						model_option_id: null,
+					},
+				},
+			],
+			outbox: [
+				{
+					fact: {
+						operation: "conversation.turn.submit.v1",
+						payload: {
+							executionId: receipt.execution_id,
+							conversationId: receipt.conversation_id,
+						},
+					},
+				},
+			],
+		});
+		expect(
+			await sql`select sandbox_id from platform.session_sandbox_allocations where agent_id=${agentId}`,
+		).toEqual([]);
+	});
+
 	it.each(["single", "group"] as const)(
 		"4281 replies to missing personal Key without accepting callback facts (%s)",
 		async (conversationType) => {

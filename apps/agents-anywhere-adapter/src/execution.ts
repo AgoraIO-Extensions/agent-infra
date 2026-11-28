@@ -49,7 +49,12 @@ const item = z.object({
 	source: z.object({ clientMessageId: ref.nullish() }),
 	content: z.unknown(),
 });
-const timeline = z.object({ items: z.array(item), hasMore: z.boolean() });
+const timelinePageSize = 100;
+const timeline = z.object({
+	items: z.array(item).max(timelinePageSize),
+	hasMore: z.boolean(),
+});
+const messageContent = z.object({ text: z.string() });
 const snapshot = z.object({
 	session,
 	state: z.object({ sessionId: ref, runtimeId: ref, status: ref }).nullable(),
@@ -236,7 +241,7 @@ export async function executionResult(
 	if (project.workspacePath !== row.expected_cwd) throw new AccountDenied();
 	const base = `/sessions/${encodeURIComponent(row.session)}`;
 	const current = snapshot.parse(
-		await native.request(`${base}/snapshot?limit=100`),
+		await native.request(`${base}/snapshot?limit=${timelinePageSize}`),
 	);
 	if (
 		current.session.id !== row.session ||
@@ -253,69 +258,60 @@ export async function executionResult(
 		sessionRef: row.session,
 		workspace: workspace(row.confirmed_cwd),
 	};
-	// Walk back to this execution's original user message. A later native turn must never supply its reply.
+	// Read newest to oldest. Crossing a later user message discards that turn's reply.
 	let page = current.timeline;
 	let before = Number.POSITIVE_INFINITY;
-	let messages: z.infer<typeof item>[] = [];
+	let foundOriginal = false;
+	let laterTurn = false;
+	const text: string[] = [];
 	while (true) {
 		if (
 			page.items.some(
-				(i) => i.sessionId !== row.session || i.orderSeq >= before,
+				(entry) => entry.sessionId !== row.session || entry.orderSeq >= before,
 			)
 		)
 			throw Error("Invalid native timeline");
-		messages = page.items.concat(messages);
-		if (
-			messages.some(
-				(i) =>
-					i.type === "message" &&
-					i.role === "user" &&
-					i.source.clientMessageId === request.executionId,
-			) ||
-			!page.hasMore
-		)
-			break;
-		if (page.items.length === 0) throw Error("Empty native timeline page");
-		before = Math.min(...page.items.map((i) => i.orderSeq));
+		// Sort only the current page. Equal orderSeq values keep the provider's tie order.
+		page.items.sort((a, b) => a.orderSeq - b.orderSeq);
+		const first = page.items[0];
+		for (const entry of page.items.reverse()) {
+			if (entry.type !== "message") continue;
+			if (entry.role === "user") {
+				if (entry.source.clientMessageId === request.executionId) {
+					foundOriginal = true;
+					break;
+				}
+				laterTurn = true;
+				text.length = 0;
+			} else if (entry.role === "assistant" && entry.status === "done") {
+				const content = messageContent.safeParse(entry.content);
+				if (content.success && content.data.text) text.push(content.data.text);
+			}
+		}
+		if (foundOriginal || !page.hasMore) break;
+		if (!first) throw Error("Empty native timeline page");
+		before = first.orderSeq;
 		const prior = timeline
 			.extend({ sessionId: ref })
 			.parse(
 				await native.request(
-					`${base}/timeline?mode=history&limit=100&beforeOrderSeq=${before}`,
+					`${base}/timeline?mode=history&limit=${timelinePageSize}&beforeOrderSeq=${before}`,
 				),
 			);
 		if (prior.sessionId !== row.session) throw new AccountDenied();
 		page = prior;
 	}
-	messages.sort((a, b) => a.orderSeq - b.orderSeq);
-	const index = messages.findIndex(
-		(i) =>
-			i.type === "message" &&
-			i.role === "user" &&
-			i.source.clientMessageId === request.executionId,
-	);
-	const text: string[] = [];
-	let laterTurn = false;
-	if (index >= 0) {
-		for (const entry of messages.slice(index + 1)) {
-			if (entry.type !== "message") continue;
-			if (entry.role === "user") {
-				laterTurn = true;
-				break;
-			}
-			if (entry.role === "assistant" && entry.status === "done") {
-				const content = z.object({ text: z.string() }).safeParse(entry.content);
-				if (content.success && content.data.text) text.push(content.data.text);
-			}
-		}
-	}
-	if (text.length && (laterTurn || current.state?.status === "idle"))
+	if (
+		foundOriginal &&
+		text.length &&
+		(laterTurn || current.state?.status === "idle")
+	)
 		return ExternalRuntimeResult.parse({
 			...context,
 			status: "completed",
-			text: text.join("\n"),
+			text: text.reverse().join("\n"),
 		});
-	if (index >= 0 && !laterTurn) {
+	if (foundOriginal && !laterTurn) {
 		const status = current.state?.status;
 		if (status === "error" || status === "blocked")
 			return ExternalRuntimeResult.parse({ ...context, status: "failed" });

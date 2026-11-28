@@ -129,8 +129,19 @@ function fixture() {
 				return Response.json({
 					session,
 					state,
-					timeline: { items, hasMore: false },
+					timeline: { items: items.slice(-100), hasMore: items.length > 100 },
 				});
+			case "/api/v2/sessions/native-1/timeline": {
+				expect(u.searchParams.get("mode")).toBe("history");
+				expect(u.searchParams.get("limit")).toBe("100");
+				const before = Number(u.searchParams.get("beforeOrderSeq"));
+				const older = items.filter((entry) => entry.orderSeq < before);
+				return Response.json({
+					sessionId: session.id,
+					items: older.slice(-100),
+					hasMore: older.length > 100,
+				});
+			}
 			default:
 				throw Error("unexpected request");
 		}
@@ -272,6 +283,56 @@ it.each(["running", "error", "blocked"])(
 		});
 	},
 );
+
+it("walks older pages to collect exactly the original turn in order", async () => {
+	const f = fixture();
+	const send = api(f.upstream);
+	await send("/v1/executions", { ...context, text: "input" });
+	const [original, reply, next, unrelated] = f.items;
+	if (!original || !reply || !next || !unrelated)
+		throw Error("Invalid fixture");
+	const entries = Array.from({ length: 450 }, (_, i) => ({
+		...reply,
+		type: "tool",
+		orderSeq: i + 1,
+	}));
+	entries[159] = { ...original, orderSeq: 160 };
+	entries[160] = { ...reply, orderSeq: 161, content: { text: "first" } };
+	entries[270] = { ...reply, orderSeq: 271, content: { text: "second" } };
+	entries[359] = { ...next, orderSeq: 360 };
+	entries[360] = { ...unrelated, orderSeq: 361 };
+	f.items.splice(0, f.items.length, ...entries);
+	f.state.status = "running";
+	expect(
+		await (await send("/v1/executions/result", context)).json(),
+	).toMatchObject({
+		status: "completed",
+		text: "first\nsecond",
+	});
+	const cursors = f.upstream.mock.calls
+		.map(([input]) => new URL(String(input)).searchParams.get("beforeOrderSeq"))
+		.filter((cursor) => cursor !== null);
+	expect(cursors).toEqual(["351", "251"]);
+});
+
+it("rejects a native snapshot larger than the requested page", async () => {
+	const f = fixture();
+	const send = api((input, init) => {
+		if (!String(input).includes("/snapshot?")) return f.upstream(input, init);
+		return Promise.resolve(
+			Response.json({
+				session: f.session,
+				state: f.state,
+				timeline: {
+					items: [...f.items, ...Array(97).fill(f.items[3])],
+					hasMore: false,
+				},
+			}),
+		);
+	});
+	await send("/v1/executions", { ...context, text: "input" });
+	expect((await send("/v1/executions/result", context)).status).toBe(503);
+});
 
 it("negotiates a recoverable long result in bounded pages for the original operation", async () => {
 	const f = fixture();
