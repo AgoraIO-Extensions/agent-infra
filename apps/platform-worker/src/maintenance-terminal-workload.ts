@@ -151,6 +151,7 @@ export function assertMaintenanceResourceOwnership(
 export async function ensureMaintenanceResource<T extends KubernetesObject>(
 	client: WorkerKubernetesClientV1,
 	object: T,
+	verifyCreated?: (resource: T) => void,
 ): Promise<T> {
 	const name = object.metadata?.name;
 	if (!name) throw new Error("Missing maintenance resource name");
@@ -159,6 +160,7 @@ export async function ensureMaintenanceResource<T extends KubernetesObject>(
 	if (!current) {
 		try {
 			current = await client.create(object);
+			verifyCreated?.(current);
 		} catch (error) {
 			if (
 				!(error instanceof WorkloadKubernetesError && error.code === "conflict")
