@@ -130,12 +130,19 @@ test("preview operations cluster roles belong to the release namespace", () => {
 		"operations.enabled=true,operations.clusterReads=true,operations.configurationSecret=ops-config",
 	);
 	const name = `${namespace}-operations`;
-	const role = resources.find((resource) => resource.kind === "ClusterRole");
-	const binding = resources.find(
+	const roles = resources.filter((resource) => resource.kind === "ClusterRole");
+	const bindings = resources.filter(
 		(resource) => resource.kind === "ClusterRoleBinding",
 	);
-	assert.equal(role?.metadata.name, name);
-	assert.equal(binding?.metadata.name, name);
+	assert.deepEqual(
+		roles.map((role) => role.metadata.name),
+		[name],
+	);
+	assert.deepEqual(
+		bindings.map((binding) => binding.metadata.name),
+		[name],
+	);
+	const [binding] = bindings;
 	assert.deepEqual(binding?.roleRef, {
 		apiGroup: "rbac.authorization.k8s.io",
 		kind: "ClusterRole",
