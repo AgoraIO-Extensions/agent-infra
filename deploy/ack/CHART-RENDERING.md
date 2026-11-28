@@ -62,3 +62,8 @@ JSON Schema 只校验文档形状；部署前必须执行语义验证器。
 路径，禁止 userinfo、query、fragment 和重定向。Owner 请求不能提供该地址。
 Connection GitHub E2E 使用受保护的 `connection-e2e` GitHub Environment 变量
 `CONNECTION_E2E_ENDPOINT` 指定 HTTPS `/mcp` 地址；启用工作流前须由环境负责人配置。
+
+可选值 `workloadNamespace` 指定业务对象、Hook、ServiceAccount 与集群资源引用所在的业务命名空间。
+默认沿用 Helm 的 release namespace。渲染独立历史存储方案时，将 `helm template -n` 设为历史
+namespace，将 `workloadNamespace` 设为原业务 namespace。Helm 归属注解仍指向 release namespace。
+迁移已安装的 release 还需单独处理保留历史、旧 Hook 和对象归属，见 [#4630](https://github.com/AgoraIO-Extensions/agent-infra/issues/4630)。

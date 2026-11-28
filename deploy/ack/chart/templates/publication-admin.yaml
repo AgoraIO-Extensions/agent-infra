@@ -43,7 +43,7 @@ server {
 {{- end -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-publication-admin
   labels: {{- include "ack.labels" . | nindent 4 }}
   annotations:
@@ -65,7 +65,7 @@ spec:
 ---
 apiVersion: v1
 kind: ConfigMap
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-publication-admin-{{ include "agentInfra.publicationAdminConfig" . | sha256sum | trunc 12 }}
   labels: {{- include "ack.labels" . | nindent 4 }}
 immutable: true
