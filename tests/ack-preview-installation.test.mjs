@@ -612,6 +612,17 @@ test("destroy binds an active, terminating or already gone slot to the original 
 	rmSync(f.installation);
 	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_CHANGED/);
 	assert.equal(existsSync(f.installation), false);
+	f.set({
+		namespace: terminating,
+		nextNamespace: {
+			metadata: {
+				...terminating.metadata,
+				uid: "d3be42be-af90-470b-9ad8-c61247ccab41",
+			},
+		},
+	});
+	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_CHANGED/);
+	assert.equal(existsSync(f.installation), false);
 	f.set({ namespace: undefined, nextNamespace: f.namespace });
 	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_CHANGED/);
 	assert.equal(existsSync(f.installation), false);
