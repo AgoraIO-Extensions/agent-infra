@@ -27,6 +27,10 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { z } from "zod";
 import type { BrowserHandoffRecordV1 } from "./browser-handoff.js";
+import {
+	type BrowserSessionFilesV1,
+	createBrowserSessionFilesV1,
+} from "./browser-session-files.js";
 import { createCodexBrowserToolDescriptorsV1 } from "./codex-browser-tools.js";
 import type {
 	RuntimeBrowserHandoffRequestV1,
@@ -164,6 +168,7 @@ export interface SessionRuntimeDriverOptions {
 	readonly supportsInput?: (
 		input: Submit["input"],
 		nativeId?: string,
+		browser?: import("./driver.js").RuntimeBrowserExecutionContextV1,
 	) => boolean;
 	/**
 	 * #3225：标准模板（Pi、OpenCode）把附件物化到 Conversation 工作区并在原生输入后追加清单；
@@ -231,6 +236,7 @@ export interface NativeSessionOptions {
 	resolveModelCredential?: RuntimeModelCredentialResolver;
 	/** Request-local Browser context; never persisted or selected by native input. */
 	readonly browser?: import("./driver.js").RuntimeBrowserExecutionContextV1;
+	readonly browserFiles?: BrowserSessionFilesV1;
 	/** Request-local producer seam for adapter-owned model/tool operation facts. */
 	readonly recordOperationFact?: (
 		fact: RuntimeOperationFactV2,
@@ -1857,7 +1863,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			command.kind === "submit-turn" &&
-			this.options.supportsInput?.(commandInput, before.nativeId) === false
+			this.options.supportsInput?.(commandInput, before.nativeId, browser) ===
+				false
 		)
 			declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
 				new RuntimeHostError(
@@ -2123,6 +2130,15 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				},
 				...(resolveModelCredential ? { resolveModelCredential } : {}),
 				...(browser ? { browser } : {}),
+				...(browser && fileBridge
+					? {
+							browserFiles: createBrowserSessionFilesV1(
+								fileBridge,
+								commandInput.attachments,
+								(receipt) => this.recordResultFile(command, receipt),
+							),
+						}
+					: {}),
 				recordOperationFact: async (fact) => {
 					await this.recordFact(file, command.executionId, fact);
 					if (

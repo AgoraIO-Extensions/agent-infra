@@ -22,6 +22,7 @@ import type {
 	BrowserHandoffRecordV1,
 	BrowserHandoffRuntimeSnapshotV1,
 } from "./browser-handoff.js";
+import type { BrowserSessionFilesV1 } from "./browser-session-files.js";
 import type {
 	RuntimeFileBridgePortV1,
 	RuntimeFileResultReceiptV1,
@@ -128,6 +129,7 @@ export interface RuntimeBrowserExecutionContextV1 {
 		request: RuntimeBrowserToolExecutionRequestV1,
 		signal: AbortSignal,
 		revalidate?: () => void,
+		files?: BrowserSessionFilesV1,
 	) => Promise<RuntimeBrowserToolExecutionResultV1>;
 	readonly executeSideEffect?: (
 		request: RuntimeBrowserSideEffectConfirmationRequestV1,
