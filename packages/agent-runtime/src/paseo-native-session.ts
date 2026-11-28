@@ -521,18 +521,12 @@ export async function openPaseoNativeSession({
 						throw unknown();
 					await validate();
 				}
-				await transport.send(
-					id,
-					messageId,
-					prompt,
-					review
-						? () => {
-								review.authority.assertCurrent();
-								review.onSubmit();
-								sent = true;
-							}
-						: undefined,
-				);
+				await transport.send(id, messageId, prompt, () => {
+					signal.throwIfAborted();
+					review?.authority.assertCurrent();
+					review?.onSubmit();
+					sent = true;
+				});
 				// SDK notices wake the reader. Only a timeline page containing this
 				// exact submission may supply text or identify its terminal stream event.
 				for (;;) {
