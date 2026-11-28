@@ -320,13 +320,39 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	chmodSync(log, 0o600);
 	const fifo = join(f.dir, "private-fifo");
 	assert.equal(spawnSync("mkfifo", [fifo], { timeout: 2000 }).status, 0);
-	assert.throws(
-		() =>
-			preparePreviewPreflight({
-				...inputs,
-				env: { ...env, AGENT_INFRA_PREVIEW_LOG_FILE: fifo },
-			}),
-		/PREVIEW_PREFLIGHT_PREPARATION_FAILED/,
+	const fifoReview = spawnSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			[
+				"const {preparePreviewPreflight} = await import(process.env.HELPER);",
+				"try { preparePreviewPreflight({...JSON.parse(process.env.INPUTS),env:process.env}); }",
+				'catch (error) { if (error.message === "PREVIEW_PREFLIGHT_PREPARATION_FAILED") process.exit(0); }',
+				"process.exit(1);",
+			].join("\n"),
+		],
+		{
+			env: {
+				...env,
+				AGENT_INFRA_PREVIEW_LOG_FILE: fifo,
+				HELPER: new URL(
+					"../deploy/ack/preview-installation.ts",
+					import.meta.url,
+				).href,
+				INPUTS: JSON.stringify({
+					laneRoot: f.laneRoot,
+					sourceSha: source,
+					work,
+				}),
+			},
+			timeout: 5000,
+		},
+	);
+	assert.equal(
+		fifoReview.status,
+		0,
+		String(fifoReview.error ?? fifoReview.stderr),
 	);
 	assert.throws(
 		() => verifyPreviewPreflight(f.options, 4, file),
