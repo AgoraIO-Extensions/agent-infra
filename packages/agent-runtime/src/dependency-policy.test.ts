@@ -24,6 +24,7 @@ describe("agent-runtime dependency direction", () => {
 			"@agent-infra/file-content",
 			"@agentclientprotocol/sdk",
 			"@anthropic-ai/claude-agent-sdk",
+			"@earendil-works/pi-ai",
 			"@earendil-works/pi-coding-agent",
 			"@getpaseo/client",
 			"@modelcontextprotocol/sdk",
@@ -36,6 +37,7 @@ describe("agent-runtime dependency direction", () => {
 			"yaml",
 			"zod",
 		]);
+		expect(packageJson.dependencies?.["@earendil-works/pi-ai"]).toBe("0.99.2");
 		expect(packageJson.dependencies?.["@getpaseo/client"]).toBe("0.17.4");
 		expect(packageJson.dependencies?.["@modelcontextprotocol/sdk"]).toBe(
 			"1.30.0",

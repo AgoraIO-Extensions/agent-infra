@@ -2,6 +2,10 @@ import { join } from "node:path";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { DurableJsonFile } from "./durable-json.js";
 
+export function piCatalogModel(model: string) {
+	return Object.values(ANTHROPIC_MODELS).find((entry) => entry.id === model);
+}
+
 export async function writePiConfiguration(
 	config: string,
 	model: string,
@@ -10,9 +14,7 @@ export async function writePiConfiguration(
 	endpoint: string,
 	nativeSkillEnabled: boolean,
 ) {
-	const catalogModel = Object.values(ANTHROPIC_MODELS).find(
-		(entry) => entry.id === model,
-	);
+	const catalogModel = piCatalogModel(model);
 	const write = async (name: string, value: Record<string, unknown>) => {
 		const file = await DurableJsonFile.open(
 			join(config, name),

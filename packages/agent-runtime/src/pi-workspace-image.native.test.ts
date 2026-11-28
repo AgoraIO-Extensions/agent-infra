@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import { expect, it, vi } from "vitest";
 import type { RuntimeExternalActionAuthorization } from "./driver.js";
 import { openMessagesRuntimeDriverConformanceFixture } from "./messages-runtime-driver.test-support.js";
@@ -8,18 +9,32 @@ import { openMessagesRuntimeDriverConformanceFixture } from "./messages-runtime-
 const pixel =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwa9gBAAJeAW952qnkAAAAAElFTkSuQmCC";
 const png = Buffer.from(pixel, "base64");
+const chart = makeRgbPng(768, 480);
 const model = "claude-sonnet-4-6";
-const imageBlock = {
-	type: "image",
-	source: { type: "base64", media_type: "image/png", data: pixel },
-};
+const expectedImage = (bytes: Buffer) =>
+	expect.arrayContaining([
+		{
+			type: "image",
+			source: {
+				type: "base64",
+				media_type: "image/png",
+				data: bytes.toString("base64"),
+			},
+		},
+	]);
 
 it.each([
 	{
 		file: "chart",
 		bytes: png,
 		model,
-		result: expect.arrayContaining([imageBlock]),
+		result: expectedImage(png),
+	},
+	{
+		file: "large.png",
+		bytes: chart,
+		model,
+		result: expectedImage(chart),
 	},
 	{
 		file: "notes.png",
@@ -101,6 +116,16 @@ it.each([
 					],
 				},
 			]);
+			const ref = response.nativeSessionRef;
+			const before = await fixture.driver.replayEvents(ref, "execution-image");
+			await fixture.restart();
+			expect(await fixture.driver.getStatus(ref, "execution-image")).toBe(
+				"completed",
+			);
+			expect(await fixture.driver.replayEvents(ref, "execution-image")).toEqual(
+				before,
+			);
+			expect(fixture.modelRequests()).toHaveLength(2);
 			expect(
 				authorize.mock.calls.map(([action]) => [
 					action.kind,
@@ -117,3 +142,26 @@ it.each([
 	},
 	30_000,
 );
+
+function makeRgbPng(width: number, height: number) {
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(width);
+	header.writeUInt32BE(height, 4);
+	header[8] = 8;
+	header[9] = 2;
+	const chunk = (name: string, data: Buffer) => {
+		const contents = Buffer.concat([Buffer.from(name), data]);
+		const length = Buffer.alloc(4);
+		length.writeUInt32BE(data.length);
+		const crc = Buffer.alloc(4);
+		crc.writeUInt32BE(crc32(contents));
+		return Buffer.concat([length, contents, crc]);
+	};
+	const scanlines = Buffer.alloc(height * (1 + 3 * width));
+	return Buffer.concat([
+		png.subarray(0, 8),
+		chunk("IHDR", header),
+		chunk("IDAT", deflateSync(scanlines, { level: 0 })),
+		chunk("IEND", Buffer.alloc(0)),
+	]);
+}

@@ -24,7 +24,10 @@ import {
 	piSessionSkillReader,
 } from "./pi-deployment-skills.js";
 import { verifyPiInstallation } from "./pi-installation.js";
-import { writePiConfiguration } from "./pi-launch-configuration.js";
+import {
+	piCatalogModel,
+	writePiConfiguration,
+} from "./pi-launch-configuration.js";
 import {
 	PiRuntimeDriver,
 	type PiRuntimeDriverOptions,
@@ -166,6 +169,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				? { resolveCredential: resolveModelCredential }
 				: {}),
 			client: "pi",
+			maxRequestBytes: piCatalogModel(option.model)?.inputLimits
+				?.maxRequestBytes,
 			...(sdkSession && options.authorizeModelAction
 				? {
 						...(sdkSession.deploymentSkills?.folders.length &&

@@ -52,6 +52,8 @@ export interface RuntimeMessagesTransportOptions {
 		revalidate(): void;
 	};
 	readonly client?: "claude" | "opencode" | "pi";
+	/** Request size advertised by the selected model in the pinned Pi catalog. */
+	readonly maxRequestBytes?: number;
 	readonly textOnly?: true;
 	readonly openCodeSkills?: {
 		readonly folders: readonly string[];
@@ -272,7 +274,11 @@ export async function openRuntimeMessagesTransport(
 				for await (const chunk of request) {
 					size += chunk.length;
 					// Linux pathname arguments include a NUL byte in PATH_MAX (4096).
-					if (size > (skillReader ? 4095 : 16_777_216)) throw new Error();
+					if (
+						size >
+						(skillReader ? 4095 : (options.maxRequestBytes ?? 16_777_216))
+					)
+						throw new Error();
 					chunks.push(chunk);
 				}
 				if (skillReader) {

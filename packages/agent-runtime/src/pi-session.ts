@@ -8,7 +8,8 @@ import type { RuntimeNativeCommandCommandV1 } from "./driver.js";
 import type { NativeProcessLaunch } from "./native-process.js";
 import { readPiNativeCommandsV1 } from "./pi-native-command.js";
 import type { PiNativeProject } from "./pi-native-project.js";
-import { openPiRpc, type PiFrame, piRecord } from "./pi-rpc.js";
+import { openPiRpc } from "./pi-rpc.js";
+import { type PiFrame, piImageMediaTypes, piRecord } from "./pi-rpc-frame.js";
 import { piProjectReadTitle, piToolId } from "./pi-tools.js";
 import type {
 	NativePromptV1,
@@ -30,14 +31,6 @@ interface PiUserContent {
 		readonly digest: string;
 	}[];
 }
-
-/** Image media types the pinned Pi vision path transports to its providers. */
-const piImageMediaTypes = new Set([
-	"image/png",
-	"image/jpeg",
-	"image/gif",
-	"image/webp",
-]);
 
 function piImageDigest(data: string) {
 	return createHash("sha256").update(data).digest("hex");
@@ -310,7 +303,32 @@ export async function openPiSession(
 			...options.launch,
 			args: [...options.launch.args, "--mode", "rpc", "--session", sessionFile],
 		},
-		(frame) => {
+		(event) => {
+			// Queue only the RPC fields the lifecycle consumes. The complete
+			// transcript is read and checked against durable history at agent_end.
+			let frame: PiFrame;
+			switch (event.type) {
+				case "agent_start":
+				case "agent_end":
+					frame = { type: event.type };
+					break;
+				case "tool_execution_start":
+				case "tool_execution_end":
+					frame = {
+						type: event.type,
+						toolName: event.toolName,
+						toolCallId: event.toolCallId,
+						isError: event.isError,
+						args: { path: piRecord(event.args)?.path },
+					};
+					break;
+				case "extension_ui_request":
+				case "message_update":
+					frame = event;
+					break;
+				default:
+					return;
+			}
 			if (
 				options.project &&
 				frame.toolName === "read" &&

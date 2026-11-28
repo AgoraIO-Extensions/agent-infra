@@ -1,11 +1,58 @@
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { openPiRpc } from "./pi-rpc.js";
+import { parsePiRpcFrame } from "./pi-rpc-frame.js";
 
 const { spawnNativeProcess } = vi.hoisted(() => ({
 	spawnNativeProcess: vi.fn(),
 }));
 vi.mock("./native-process.js", () => ({ spawnNativeProcess }));
+
+it("keeps the metadata limit and the original Read outcome on image-bearing RPC frames", () => {
+	const encode = (frame: unknown) => Buffer.from(JSON.stringify(frame));
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		data: "A".repeat(1_048_576),
+	};
+	const result = {
+		type: "tool_execution_end",
+		toolCallId: "read-current",
+		toolName: "read",
+		result: { content: [image] },
+		isError: true,
+	};
+	expect(parsePiRpcFrame(encode(result))).toMatchObject({
+		toolCallId: "read-current",
+		toolName: "read",
+		isError: true,
+	});
+	expect(() =>
+		parsePiRpcFrame(
+			encode({
+				...result,
+				result: { content: [{ type: "text", text: image.data }] },
+			}),
+		),
+	).toThrow("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+});
+
+it("accepts the aggregate Pi transcript when two individually small image results exceed 1 MiB together", () => {
+	const messages = ["read-first", "read-second"].map((toolCallId) => ({
+		role: "toolResult",
+		toolCallId,
+		content: [
+			{ type: "image", mimeType: "image/png", data: "A".repeat(540_652) },
+		],
+	}));
+	for (const frame of [
+		{ type: "agent_end", messages },
+		{ type: "turn_end", toolResults: messages },
+		{ type: "response", command: "get_messages", data: { messages } },
+	]) {
+		expect(parsePiRpcFrame(Buffer.from(JSON.stringify(frame)))).toEqual(frame);
+	}
+});
 
 it.each([false, true])(
 	"keeps ordinary request failures separate from invalid correlation (mismatch: %s)",
