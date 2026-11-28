@@ -11829,7 +11829,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 	/** A configuration change re-verifies the Workload at revision 7 while the
 	 * management lifecycle stays at revision 4 (#1480). */
 	async function reverify() {
-		await client`update platform.workload_reconciliations set revision = 7, state = state
+		await client`update platform.workload_reconciliations set revision = 7, registered_pod_uid = 'managed-host-revision-7', state = state
 			|| jsonb_build_object('revision', 7, 'verifiedRevision', 7)
 			|| jsonb_build_object(
 				'candidate', jsonb_set(state->'candidate', '{deployment,workloadRevision}', '7'::jsonb),
