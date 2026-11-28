@@ -5,6 +5,11 @@ export {
 	publishedDeploymentSkillInstructions as openCodeDeploymentSkillInstructions,
 } from "./published-deployment-skills.js";
 
+// Fold interior separators and "./" the way Linux Read does, preserving ".." and trailing slashes.
+export function openCodeDeploymentReadPath(path: string) {
+	return path.replace(/\/(?:\.?\/)+/g, "/");
+}
+
 export function openOpenCodeDeploymentSkills(
 	input: Omit<
 		Parameters<typeof openPublishedDeploymentSkills>[0],

@@ -29,6 +29,7 @@ import {
 } from "./native-shell-admission.js";
 import {
 	openCodeDeploymentReadActions,
+	openCodeDeploymentReadPath,
 	openCodeDeploymentSkillInstructions,
 	openOpenCodeDeploymentSkills,
 } from "./opencode-deployment-skills.js";
@@ -486,11 +487,13 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 										!input ||
 										typeof input !== "object" ||
 										!("filePath" in input) ||
-										typeof input.filePath !== "string" ||
-										(!deployment?.entries.some(
-											(entry) => entry.path === input.filePath,
-										) &&
-											!deployment?.entryForReference?.(input.filePath))
+										typeof input.filePath !== "string"
+									)
+										return undefined;
+									const path = openCodeDeploymentReadPath(input.filePath);
+									if (
+										!deployment?.entries.some((entry) => entry.path === path) &&
+										!deployment?.entryForReference?.(path)
 									)
 										return undefined;
 									if (
@@ -501,7 +504,7 @@ export async function openOpenCodeRuntime(options: OpenCodeRuntimeOptions) {
 										)
 									)
 										return false;
-									return reads.allow(tool.toolCallId, input.filePath, commands);
+									return reads.allow(tool.toolCallId, path, commands);
 								},
 							}
 						: {}),
