@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import {
-	mkdtempSync,
-	rmSync,
-	writeFileSync,
-	readFileSync,
-	statSync,
 	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
