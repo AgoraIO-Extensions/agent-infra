@@ -277,6 +277,7 @@ describe("platform-core package surface", () => {
 			"isWorkspaceSnapshotObservationValidV1",
 			"markSkillHubInstallationUpgradeV1",
 			"markSkillHubUpgradeV1",
+			"matchesComputePodMetadataV1",
 			"matchesVerifiedWorkloadVersionV1",
 			"modelOptionDisplayNameV1",
 			"nativeCapabilityAdmissionReplayDigestV6",
