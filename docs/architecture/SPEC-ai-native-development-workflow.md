@@ -340,6 +340,16 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 子 manifest 复制到部署批准的内部 Registry；也可以手动触发，补同步指定的 digest 集合，例如当前
 生产与保留模板绑定的 digest。
 
+预览槽位从受保护 main 手动运行 `Prepare preview images`。执行器先确认候选提交属于本仓具名分支，
+且包含触发时的 main HEAD。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
+`linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
+没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
+
+预览运行成功后，镜像同步 workflow 从 GitHub 核对该运行的仓库、工作流、触发方式及受保护 main
+历史中的执行器 SHA。来源回执须匹配该执行器 SHA。十个镜像回执须匹配该来源和各自的成功构建作业。
+部分重跑按各作业实际执行成功的 attempt 取件。对应回执缺失则同步失败。
+预览同步和手动补同步使用独立并发组，正式发布同步保留自己的队列。
+
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。
 身份隔离沿用该节的凭据边界，runner 不挂载 kubeconfig 或任何集群 Secret。GitHub 托管 runner 不能使用：内部 Registry

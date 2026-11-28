@@ -499,6 +499,7 @@ test("image mirror keeps registry credentials in the fixed copy step of trusted 
   const copy = w => w.jobs.mirror.steps.find(step => step.name === "Copy manifests to the internal registry");
   for (const mutate of [
     w => { w.jobs.mirror.if += " || true"; },
+    w => { w.concurrency.group = "mirror-images"; },
     w => { w.on.pull_request = {}; },
     w => { w.permissions.packages = "write"; },
     w => { w.jobs.mirror.permissions["id-token"] = "write"; },

@@ -371,7 +371,7 @@ export function validateWorkflowDocuments(workflows) {
     errors.push("Preview source must run read-only on protected main and freeze the canonical branch source");
   }
   if (previewBuild?.needs !== "plan" || previewBuild?.if || previewBuild?.["runs-on"] !== "ubuntu-24.04" ||
-      !sameObject(previewBuild?.permissions, {contents: "read", packages: "write"}) ||
+      !sameObject(previewBuild?.permissions, {contents: "read", actions: "read", packages: "write"}) ||
       !isDeepStrictEqual(previewBuild?.strategy?.matrix, {image: ["web", "platform-api", "platform-worker", "enterprise-directory-sync", "agent-runtime-host", "agent-runtime-codex", "agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi", "custom-agent-base"]}) ||
       !sameObject(previewBuild?.concurrency, {group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}", "cancel-in-progress": false}) ||
       buildStepsPreview.length !== 6 || !trustedCheckout(buildStepsPreview[0]) || !safeNode(buildStepsPreview[1]) ||
@@ -431,7 +431,7 @@ export function validateWorkflowDocuments(workflows) {
       JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images", "Prepare preview images"], types: ["completed"]}) ||
       Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references" ||
       !sameObject(mirror.permissions, {contents: "read"}) ||
-      !sameObject(mirror.concurrency, {group: "mirror-images", "cancel-in-progress": false}) ||
+      !sameObject(mirror.concurrency, {group: "${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow_run.name == 'Prepare preview images' && format('mirror-preview-{0}', github.event.workflow_run.id) || 'mirror-images' }}", "cancel-in-progress": false}) ||
       Object.keys(mirrorJobs).join() !== "mirror" ||
       mirrorJobs.mirror?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.name != 'Prepare preview images' || (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
       mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" ||

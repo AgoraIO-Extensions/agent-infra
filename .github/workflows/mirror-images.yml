@@ -23,7 +23,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: mirror-images
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow_run.name == 'Prepare preview images' && format('mirror-preview-{0}', github.event.workflow_run.id) || 'mirror-images' }}
   cancel-in-progress: false
 jobs:
   mirror:

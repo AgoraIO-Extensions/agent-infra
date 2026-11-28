@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { imageDockerfiles } from "./image-manifest.mjs";
+import { imageDockerfiles, sha256 } from "./image-manifest.mjs";
+import { priorPublishedDigest } from "./preview-image-evidence.ts";
 
 const prefix = "ghcr.io/agoraio-extensions/agent-infra";
 const templates = ["codex", "claude", "opencode", "pi"];
@@ -23,18 +23,24 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 	const archive = join(work, "image.tar");
 	const repository = `${prefix}/${image}`;
 	const tag = `${repository}:preview-${sourceSha}`;
-	const { GHCR_TOKEN: token, ...childEnv } = env;
+	const childEnv = {
+		PATH: env.PATH, HOME: env.HOME, DOCKER_CONFIG: env.DOCKER_CONFIG, DOCKER_HOST: env.DOCKER_HOST,
+		DOCKER_CONTEXT: env.DOCKER_CONTEXT, DOCKER_TLS_VERIFY: env.DOCKER_TLS_VERIFY, DOCKER_CERT_PATH: env.DOCKER_CERT_PATH,
+		BUILDX_CONFIG: env.BUILDX_CONFIG, BUILDX_BUILDER: env.BUILDX_BUILDER, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR,
+	};
 	const skopeo = (args: string[], input?: string) => spawnSync("skopeo", args, {
-		env: childEnv, encoding: "utf8", timeout: 10 * 60_000, input, stdio: ["pipe", "pipe", "pipe"],
+		env: childEnv, timeout: 10 * 60_000, input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
 	try {
-		if (skopeo(["login", "--authfile", authfile, "--username", "github-actions", "--password-stdin", "ghcr.io"], token).status !== 0)
+		if (skopeo(["login", "--authfile", authfile, "--username", "github-actions", "--password-stdin", "ghcr.io"], env.GHCR_TOKEN).status !== 0)
 			throw new Error("PREVIEW_REGISTRY_LOGIN_FAILED");
 		const inspect = (ref: string, mode: string) => skopeo(["inspect", "--authfile", authfile, mode, "docker://" + ref]);
 		let manifest = inspect(tag, "--raw");
-		let publishedDigest: string | undefined;
-		if (manifest.status !== 0) {
-			if (!/manifest unknown|manifest_unknown/i.test(manifest.stderr ?? "")) throw new Error("PREVIEW_IMAGE_LOOKUP_FAILED");
+		if (manifest.status !== 0 && (manifest.status !== 1 || manifest.error || !/\bmanifest[ _]unknown\b/iu.test(manifest.stderr?.toString() ?? "")))
+			throw new Error("PREVIEW_IMAGE_LOOKUP_FAILED");
+		let digest = manifest.status === 0 ? "sha256:" + sha256(manifest.stdout) : undefined;
+		const reuse = digest !== undefined && priorPublishedDigest(env, work, { name: image, sourceSha, repository }) === digest;
+		if (!reuse) {
 			// BuildKit gets only the public immutable Git context. Registry credentials live in
 			// skopeo's private auth file outside that context and are never passed to BuildKit.
 			const args = ["buildx", "build", "--platform", "linux/amd64", "--file", dockerfile,
@@ -50,20 +56,18 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 			const digestFile = join(work, "published-digest");
 			const copy = skopeo(["copy", "--authfile", authfile, "--digestfile", digestFile, "--preserve-digests", "oci-archive:" + archive, "docker://" + tag]);
 			if (copy.status !== 0) throw new Error("PREVIEW_IMAGE_PUBLISH_FAILED");
+			digest = readFileSync(digestFile, "utf8").trim();
 			manifest = inspect(tag, "--raw");
-			publishedDigest = readFileSync(digestFile, "utf8").trim();
+			if (manifest.status !== 0 || digest !== "sha256:" + sha256(manifest.stdout)) throw new Error("PREVIEW_IMAGE_READBACK_FAILED");
 		}
-		if (manifest.status !== 0) throw new Error("PREVIEW_IMAGE_READBACK_FAILED");
-		const digest = "sha256:" + createHash("sha256").update(manifest.stdout).digest("hex");
-		if (publishedDigest !== undefined && publishedDigest !== digest) throw new Error("PREVIEW_IMAGE_READBACK_FAILED");
 		const source = repository + "@" + digest;
 		const config = inspect(source, "--config");
-		if (config.status !== 0 || !mediaTypes.includes(JSON.parse(manifest.stdout).mediaType))
+		if (config.status !== 0 || !mediaTypes.includes(JSON.parse(manifest.stdout.toString()).mediaType))
 			throw new Error("PREVIEW_IMAGE_READBACK_FAILED");
-		const metadata = JSON.parse(config.stdout);
+		const metadata = JSON.parse(config.stdout.toString());
 		if (metadata.os !== "linux" || metadata.architecture !== "amd64" || metadata.config?.Labels?.["org.opencontainers.image.revision"] !== sourceSha)
 			throw new Error("PREVIEW_IMAGE_SOURCE_MISMATCH");
-		writeFileSync(join(env.RUNNER_TEMP, "preview-image.json"), JSON.stringify({ sourceSha, name: image, digest, source, status: publishedDigest ? "published" : "present" }) + "\n");
+		writeFileSync(join(env.RUNNER_TEMP, "preview-image.json"), JSON.stringify({ sourceSha, name: image, digest, source, status: reuse ? "present" : "published" }) + "\n");
 	} finally {
 		rmSync(work, { recursive: true, force: true });
 	}
