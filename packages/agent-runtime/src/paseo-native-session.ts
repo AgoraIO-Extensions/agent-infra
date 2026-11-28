@@ -660,6 +660,7 @@ export async function openPaseoNativeSession({
 					await validate();
 				}
 				await transport.send(id, messageId, prompt, () => {
+					signal.throwIfAborted();
 					review?.authority.assertCurrent();
 					review?.onSubmit();
 					sent = true;
