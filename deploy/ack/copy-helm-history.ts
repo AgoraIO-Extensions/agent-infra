@@ -21,6 +21,7 @@ interface Secret {
 		name: string;
 		namespace: string;
 		labels: Record<string, string>;
+		annotations?: Record<string, string>;
 		uid?: string;
 		resourceVersion?: string;
 		deletionTimestamp?: string;
@@ -290,12 +291,6 @@ export function copyHistory(
 		const pending = new Map(
 			records.map((row) => [row.secret.metadata.name, row.secret]),
 		);
-		for (const name of names(historyNamespace)) {
-			const wanted = pending.get(name);
-			requireValue(wanted, "UNEXPECTED_TARGET_SECRET");
-			verify(wanted, read(historyNamespace, name));
-			pending.delete(name);
-		}
 		const planSha256 = digest(
 			JSON.stringify([
 				target,
@@ -311,11 +306,40 @@ export function copyHistory(
 				]),
 			]),
 		);
+		const reserved = new Map<string, Secret>();
+		for (const name of names(historyNamespace)) {
+			const wanted = pending.get(name);
+			requireValue(wanted, "UNEXPECTED_TARGET_SECRET");
+			const found = read(historyNamespace, name);
+			if (isReservation(found, name, planSha256)) reserved.set(name, found);
+			else {
+				verify(wanted, found);
+				pending.delete(name);
+			}
+		}
 		return {
 			planSha256,
 			pending,
+			reserved,
+			targetUid,
 			revisions: records.map(({ revision, status }) => ({ revision, status })),
 		};
+	}
+	const marker = "agent-infra.agora.io/helm-history-copy";
+	function isReservation(record: Secret, name: string, plan: string) {
+		return (
+			record.kind === "Secret" &&
+			record.type === helmType &&
+			!record.immutable &&
+			record.metadata.name === name &&
+			record.metadata.namespace === historyNamespace &&
+			record.metadata.uid &&
+			record.metadata.resourceVersion &&
+			!record.metadata.deletionTimestamp &&
+			record.metadata.annotations?.[marker] === plan &&
+			!Object.keys(record.data ?? {}).length &&
+			!labels(record.metadata).length
+		);
 	}
 	function verify(expected: Secret, found: Secret) {
 		requireValue(
@@ -333,14 +357,46 @@ export function copyHistory(
 			"TARGET_RECORD_CONFLICT",
 		);
 	}
-	const { planSha256, pending, revisions } = inspect();
+	const { planSha256, pending, reserved, targetUid, revisions } = inspect();
 	if (approved === undefined)
 		return { planSha256, revisions, remaining: pending.size };
 	requireValue(planSha256 === approved, "PLAN_CHANGED");
 	for (const [name, secret] of pending) {
+		// Kubernetes cannot guard a Secret POST by namespace UID. Reserve the name
+		// without data, then bind the sensitive PUT to the verified object's UID/RV.
+		const markerRecord =
+			reserved.get(name) ??
+			JSON.parse(
+				kubectl(
+					["-n", historyNamespace, "create", "-f", "-", "-o", "json"],
+					JSON.stringify({
+						apiVersion: "v1",
+						kind: "Secret",
+						type: helmType,
+						metadata: {
+							name,
+							namespace: historyNamespace,
+							annotations: { [marker]: approved },
+						},
+					}),
+				),
+			);
+		requireValue(
+			isReservation(markerRecord, name, approved),
+			"TARGET_RECORD_CONFLICT",
+		);
+		requireValue(
+			namespaceUid(historyNamespace) === targetUid,
+			"TARGET_NAMESPACE_CHANGED",
+		);
+		const metadata = {
+			...secret.metadata,
+			uid: markerRecord.metadata.uid,
+			resourceVersion: markerRecord.metadata.resourceVersion,
+		};
 		kubectl(
-			["-n", historyNamespace, "create", "-f", "-", "-o", "name"],
-			JSON.stringify(secret),
+			["-n", historyNamespace, "replace", "-f", "-", "-o", "name"],
+			JSON.stringify({ ...secret, metadata }),
 		);
 		verify(secret, read(historyNamespace, name));
 	}

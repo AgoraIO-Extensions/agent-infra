@@ -97,13 +97,27 @@ function fixture() {
 				.join("\n");
 		if (args[2] === "get" && args[3] === "secret")
 			return JSON.stringify(old ? source : copies.get(args[4]));
-		assert.deepEqual(args, ["-n", "true", "create", "-f", "-", "-o", "name"]);
 		const received = JSON.parse(input ?? "");
-		assert.ok(!copies.has(received.metadata.name));
-		received.metadata.uid = "target-uid";
-		copies.set(received.metadata.name, received);
-		writes.push(received.metadata.name);
-		return "secret/created";
+		const n = received.metadata.name;
+		if (args[2] === "create") {
+			assert.deepEqual(args, ["-n", "true", "create", "-f", "-", "-o", "json"]);
+			assert.ok(!copies.has(n) && !received.data);
+			received.metadata.uid = "target-uid";
+			received.metadata.resourceVersion = "11";
+			copies.set(n, received);
+			return JSON.stringify(received);
+		}
+		assert.deepEqual(args, ["-n", "true", "replace", "-f", "-", "-o", "name"]);
+		const current = copies.get(n);
+		assert.ok(
+			current &&
+				received.metadata.uid === current.metadata.uid &&
+				received.metadata.resourceVersion === current.metadata.resourceVersion,
+		);
+		received.metadata.resourceVersion = "12";
+		copies.set(n, received);
+		writes.push(n);
+		return "secret/replaced";
 	}
 	return { source, copies, writes, kubectl };
 }
@@ -261,5 +275,39 @@ test("an immutable target cannot be resumed even when all history bytes match", 
 		() => copyHistory(kubectl, target, plan.planSha256),
 		/TARGET_RECORD_CONFLICT/,
 	);
+	assert.deepEqual(writes, [first]);
+});
+
+test("namespace recreation before reservation cannot receive confidential history", () => {
+	const { kubectl, writes, copies } = fixture();
+	const plan = copyHistory(kubectl, target);
+	let recreated = false;
+	const changed = (args: string[], input?: string) => {
+		if (args[2] === "create") recreated = true;
+		if (recreated && args[1] === "namespace" && args[2] === "true")
+			return JSON.stringify({ metadata: { name: "true", uid: "replacement" } });
+		return kubectl(args, input);
+	};
+	assert.throws(
+		() => copyHistory(changed, target, plan.planSha256),
+		/TARGET_NAMESPACE_CHANGED/,
+	);
+	assert.deepEqual(writes, []);
+	assert.equal(copies.get(first)?.data, undefined);
+});
+
+test("interrupt before conditional PUT resumes only the same empty reservation", () => {
+	const { kubectl, copies, writes } = fixture();
+	const plan = copyHistory(kubectl, target);
+	const interrupted = (args: string[], input?: string) => {
+		if (args[2] === "replace") throw Error("INTERRUPTED");
+		return kubectl(args, input);
+	};
+	assert.throws(
+		() => copyHistory(interrupted, target, plan.planSha256),
+		/INTERRUPTED/,
+	);
+	assert.equal(copies.get(first)?.data, undefined);
+	assert.equal(copyHistory(kubectl, target, plan.planSha256).created, 1);
 	assert.deepEqual(writes, [first]);
 });

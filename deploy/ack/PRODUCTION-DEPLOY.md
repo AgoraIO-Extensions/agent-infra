@@ -92,7 +92,7 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 
 第一条只读，输出 revision、状态、待复制数及 `planSha256`。审核后将该摘要填入第二条。
 工具保留源记录，为缺少显式命名空间的旧清单和 Hook 补上业务命名空间，保留已有的跨命名空间引用，
-并按 API discovery 区分集群资源。写入目标的每条记录均按原 revision 创建，并逐字节回读。
+并按 API discovery 区分集群资源。每条记录先创建空占位，复核目标命名空间 UID，再按占位的 UID 和 resourceVersion 写入并逐字节回读。
 
 复制中断后，以原参数重新运行第一条。计划摘要一致时，用原摘要继续，已核对的记录会跳过。
 内容冲突、运行中的 revision 或计划变化均须查明后再继续。工具只写目标历史 Secret。
