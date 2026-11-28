@@ -1267,7 +1267,10 @@ process.exit(1);
 		.map((doc) => stringify(doc))
 		.join("---\n");
 	const peerFile = join(directory, "atomic.yaml");
-	const peerEnv = { ACK_ATOMIC_PEER_MANIFEST_FILE: peerFile, ACK_BOOTSTRAP_INPUTS_FILE: "" };
+	const peerEnv = {
+		ACK_ATOMIC_PEER_MANIFEST_FILE: peerFile,
+		ACK_BOOTSTRAP_INPUTS_FILE: "",
+	};
 	const digest = (value) => createHash("sha256").update(value).digest("hex");
 	const bootstrapChart = (withStorage) =>
 		execFileSync(
