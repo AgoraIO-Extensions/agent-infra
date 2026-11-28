@@ -237,8 +237,10 @@ export type ConversationRuntimeBrowserSideEffectRequestV1 =
 	ConversationRuntimeEventRequestV1 &
 		Pick<
 			RuntimeBrowserSideEffectConfirmationRequestV3,
-			"command" | "binding"
+			"command" | "binding" | "verifyOnly"
 		> & {
+			readonly acceptedAt?: string;
+			readonly previous?: import("@agent-infra/platform-core").ConversationOperationFactV2;
 			readonly confirmation?: {
 				readonly requestedAt: string;
 				readonly expiresAt: string;
@@ -2196,12 +2198,14 @@ export function createConversationRuntimeV2(
 			...base,
 			hostSessionRef: state.hostSessionRef,
 			command: request.command,
+			...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 			binding: request.binding,
 			grant: signRequest(
 				{
 					...base,
 					hostSessionRef: state.hostSessionRef,
 					command: request.command,
+					...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 					binding: request.binding,
 				},
 				browserAuthority,

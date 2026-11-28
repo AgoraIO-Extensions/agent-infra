@@ -1062,6 +1062,17 @@ export class RuntimeHost {
 		);
 		if (!browser) runtimeAuthorizationDenied();
 		signal.throwIfAborted();
+		if (request.verifyOnly) {
+			if (!this.options.driver.queryBrowserSideEffect)
+				runtimeAuthorizationDenied();
+			return this.options.driver.queryBrowserSideEffect(
+				nativeSessionRef,
+				request.executionId,
+				request,
+				{ browser },
+				signal,
+			);
+		}
 		return this.options.driver.executeBrowserSideEffect(
 			nativeSessionRef,
 			request.executionId,

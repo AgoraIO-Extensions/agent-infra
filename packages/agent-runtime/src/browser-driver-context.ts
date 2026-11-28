@@ -165,6 +165,33 @@ function actionRecordResult(
 			contentItems: [],
 			success: false,
 			failureCode: record.reasonCode ?? "operation_failed",
+			...(record.reasonCode === "BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED" &&
+			record.confirmation?.expiresAt &&
+			sameActionIdentity(request, record)
+				? {
+						confirmation: {
+							confirmationId: record.confirmation.confirmationId,
+							status: "pending" as const,
+							requestedAt: record.createdAt,
+							expiresAt: record.confirmation.expiresAt,
+							operation: record.kind,
+							targetOrigin: record.confirmation.origin,
+							redactedTargetSummary:
+								record.kind === "upload"
+									? "将选中的文件提交到当前网页表单"
+									: "提交当前网页表单",
+							binding: {
+								...request.binding,
+								subjectId: record.confirmation.subjectId,
+								capabilityRevision: request.binding.capabilityVersion,
+								actionId: request.actionId,
+								confirmationId: record.confirmation.confirmationId,
+								operationRef: request.operationRef,
+								attemptRef: request.attemptRef,
+							},
+						},
+					}
+				: {}),
 		};
 	return {
 		actionId: request.actionId,
@@ -329,6 +356,9 @@ export function createBrowserSessionDriverContextV1(input: {
 				signal.removeEventListener("abort", cancel);
 			}
 		},
+		verifyFormReceipt: (receipt, signal) =>
+			input.session.verifyFormReceipt?.(receipt, signal) ??
+			Promise.resolve(false),
 		executeSideEffect: async (
 			request: RuntimeBrowserSideEffectConfirmationRequestV1,
 			signal,
@@ -348,6 +378,7 @@ export function createBrowserSessionDriverContextV1(input: {
 				throw new Error("BROWSER_SIDE_EFFECT_BINDING_MISMATCH");
 			const record = await input.session.confirmSideEffect({
 				command: request.command,
+				observeReceipt: request.observeReceipt,
 				confirmationId: request.binding.confirmationId,
 				actionId: request.binding.actionId,
 				operationRef: request.binding.operationRef,
@@ -378,7 +409,10 @@ export function createBrowserSessionDriverContextV1(input: {
 				operationRef: request.binding.operationRef,
 				attemptRef: request.binding.attemptRef,
 				phase:
-					record.status === "completed"
+					record.status === "completed" ||
+					(request.command !== "confirm" &&
+						(record.reasonCode === "BROWSER_SIDE_EFFECT_REJECTED" ||
+							record.reasonCode === "BROWSER_SIDE_EFFECT_CANCELLED"))
 						? "completed"
 						: record.status === "failed" || record.status === "rejected"
 							? "failed"

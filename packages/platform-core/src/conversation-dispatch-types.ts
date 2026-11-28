@@ -298,7 +298,11 @@ export interface ConversationDispatchStorePortV1 {
 	readBrowserSideEffectBinding?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly confirmationId: string;
-	}): Promise<unknown | null>;
+	}): Promise<{
+		event: ConversationBrowserSideEffectEventV1;
+		acceptedAt: string;
+		previous?: ConversationOperationFactV2;
+	} | null>;
 	beginGenerationIsolation?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly failureCode: "RUNTIME_SESSION_RECOVERY_FAILED";

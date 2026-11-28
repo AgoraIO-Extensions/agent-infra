@@ -126,6 +126,7 @@ export async function executeConversationBrowserActionV1(
 	input: ConversationBrowserActionExecutionInputV1,
 ): Promise<{ readonly resultRef?: string }> {
 	let started = false;
+	let startedAt: string | undefined;
 	if (input.signal.aborted)
 		throw new ConversationBrowserActionExecutionError(
 			"failed",
@@ -142,6 +143,7 @@ export async function executeConversationBrowserActionV1(
 		const decision = await persistConversationBrowserActionV1(useCase, {
 			...input,
 			phase,
+			...(startedAt ? { startedAt } : {}),
 			...fields,
 			adapterEventKey: `${input.adapterEventKeyPrefix}:${phase}`,
 			runtimeCursor: `${input.runtimeCursorPrefix}:${phase}`,
@@ -181,9 +183,8 @@ export async function executeConversationBrowserActionV1(
 				"Browser action was cancelled before start",
 				"interrupted",
 			);
-		const decision = await persistPhase("started", {
-			startedAt: input.now(),
-		});
+		startedAt = input.now();
+		const decision = await persistPhase("started", { startedAt });
 		if (decision.outcome === "replayed")
 			throw new ConversationBrowserActionExecutionError(
 				"unknown",

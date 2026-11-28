@@ -39,7 +39,8 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		(operation) =>
 			operation === "navigate" ||
 			operation === "observe" ||
-			operation === "interact",
+			operation === "interact" ||
+			(operation === "side_effects" && input.readOnlyWeb === true),
 	);
 	const verifiedAt = new Date().toISOString();
 	const evidenceHash = (verifiedOperations: typeof operations) =>
@@ -117,12 +118,44 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		input.signal.throwIfAborted();
 		const probePage = context.pages()[0] ?? (await context.newPage());
 		// 固定页面只在此临时 Context 中由 Playwright 提供；正式私网拒绝策略不变。
-		await probePage.route("**/*", async (route) => {
+		const effects = operations.includes("side_effects");
+		const actionUrl = new URL("submit", probeOrigin).href;
+		const receiptUrl = new URL("receipt", probeOrigin).href;
+		const tag = '"probe-resource"';
+		let submissions = 0;
+		let verifiedReads = 0;
+		const fixture = effects ? context : probePage;
+		await fixture.route("**/*", async (route) => {
 			const request = route.request();
-			if (request.url() === probeOrigin && request.method() === "GET")
+			if (
+				request.url() === actionUrl &&
+				request.method() === "POST" &&
+				effects
+			) {
+				submissions++;
+				await route.fulfill({
+					status: 201,
+					headers: { location: receiptUrl, etag: tag },
+					body: "",
+				});
+			} else if (
+				request.url() === receiptUrl &&
+				request.method() === "GET" &&
+				effects &&
+				request.headers()["if-match"] === tag &&
+				submissions === 1
+			) {
+				verifiedReads++;
+				await route.fulfill({ status: 200, headers: { etag: tag }, body: "" });
+			} else if (request.url() === probeOrigin && request.method() === "GET")
 				await route.fulfill({
 					contentType: "text/html; charset=utf-8",
-					body: '<html><body><main>agent-infra-browser-readiness</main><button type="button" onclick="this.textContent=\'Clicked\'">Continue</button></body></html>',
+					body:
+						'<html><body><main>agent-infra-browser-readiness</main><button type="button" onclick="this.textContent=\'Clicked\'">Continue</button>' +
+						(effects
+							? '<form method="post" action="/submit"><button type="submit">Submit</button></form>'
+							: "") +
+						"</body></html>",
 				});
 			else await route.abort("blockedbyclient");
 		});
@@ -137,7 +170,7 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		if (!observation.text.includes("agent-infra-browser-readiness"))
 			return undefined;
 		const verified = operations.filter(
-			(op) => op !== "interact",
+			(op) => op !== "interact" && op !== "side_effects",
 		) as typeof operations;
 		const target = observation.elements.find(
 			(element) => element.name === "Continue",
@@ -159,6 +192,70 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 				const clicked = await session.observe(action.page);
 				input.signal.throwIfAborted();
 				if (clicked.text.includes("Clicked")) verified.push("interact");
+			}
+		}
+		if (
+			effects &&
+			verified.includes("interact") &&
+			session.confirmSideEffect &&
+			session.verifyFormReceipt
+		) {
+			const active = await session.navigate(probeOrigin);
+			const submit = (await session.observe(active)).elements.find(
+				(element) => element.name === "Submit",
+			);
+			if (submit) {
+				const executionId = "probe-execution";
+				const authorization = {
+					subjectId: "probe-user",
+					agentId: sessionBinding.agentId,
+					conversationId: sessionBinding.conversationId,
+					executionId,
+				};
+				const executionBinding = {
+					...sessionBinding,
+					executionId,
+					capabilityVersion: capability.capabilityVersion,
+					pageRevision: active.pageRevision,
+				};
+				const action = {
+					kind: "click" as const,
+					page: active,
+					target: submit,
+					actionId: randomUUID(),
+					operationRef: randomUUID(),
+					attemptRef: randomUUID(),
+					idempotencyKey: randomUUID(),
+					executionBinding,
+					authorization,
+				};
+				const pending = await session.act(action, input.signal);
+				if (pending.confirmation && submissions === 0) {
+					let matched = false;
+					const record = await session.confirmSideEffect({
+						command: "confirm",
+						confirmationId: pending.confirmation.confirmationId,
+						actionId: action.actionId,
+						operationRef: action.operationRef,
+						attemptRef: action.attemptRef,
+						subjectId: authorization.subjectId,
+						authorization,
+						executionBinding,
+						signal: input.signal,
+						observeReceipt: async (receipt) => {
+							matched =
+								(await session.verifyFormReceipt?.(receipt, input.signal)) ??
+								false;
+						},
+					});
+					if (
+						record.status === "completed" &&
+						matched &&
+						Number(submissions) === 1 &&
+						verifiedReads === 1
+					)
+						verified.push("side_effects");
+				}
 			}
 		}
 		return {

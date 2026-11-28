@@ -8,7 +8,9 @@ import {
 	ConversationBrowserActionExecutionError,
 	type ConversationDispatchClaimV1,
 	type ConversationEventUseCaseV1,
+	type ConversationOperationFactV2,
 	executeConversationBrowserActionV1,
+	persistConversationBrowserActionV1,
 } from "@agent-infra/platform-core";
 import type { ConversationRuntimeBrowserSideEffectRequestV1 } from "./conversation-runtime.js";
 
@@ -31,6 +33,7 @@ export type BrowserSideEffectRuntimeV1 = Readonly<{
 }>;
 
 export type BrowserSideEffectOperationInputV1 = Readonly<{
+	readonly previous?: ConversationOperationFactV2;
 	readonly request: BrowserSideEffectRuntimeRequestV1;
 	readonly attempt: ConversationBrowserActionAttemptV1;
 	readonly occurredAt: string;
@@ -151,7 +154,10 @@ export function createBrowserSideEffectCommandExecutorV1(input: {
 					command.runtimeGrant as RuntimeBrowserSideEffectConfirmationRequestV3["grant"],
 				command: resolved.command,
 				binding: resolved.binding,
-			} satisfies RuntimeBrowserSideEffectConfirmationRequestV3;
+				...(resolved.confirmation
+					? { confirmation: resolved.confirmation }
+					: {}),
+			} satisfies BrowserSideEffectRuntimeRequestV1;
 			try {
 				const result = await input.operation.execute({
 					request,
@@ -159,7 +165,8 @@ export function createBrowserSideEffectCommandExecutorV1(input: {
 						operationRef: request.binding.operationRef,
 						attemptRef: request.binding.attemptRef,
 					},
-					occurredAt: now(),
+					previous: resolved.previous,
+					occurredAt: resolved.acceptedAt ?? now(),
 					adapterEventKeyPrefix: `browser-command:${command.idempotencyKey}`,
 					runtimeCursorPrefix: `browser-command:${command.idempotencyKey}`,
 					now,
@@ -250,7 +257,7 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 					return decision;
 				},
 			};
-			const result = await executeConversationBrowserActionV1(observedEvents, {
+			const original = {
 				conversationId: runtimeRequest.conversationId,
 				executionId: runtimeRequest.executionId,
 				sessionGeneration: runtimeRequest.sessionGeneration,
@@ -272,7 +279,94 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 				runtimeCursorPrefix: request.runtimeCursorPrefix,
 				now: request.now,
 				signal: request.signal,
+			} as const;
+			const prior = request.previous;
+			if (prior) {
+				if (
+					prior.kind !== "tool" ||
+					prior.operationRef !== binding.operationRef ||
+					prior.attemptRef !== binding.attemptRef ||
+					prior.toolId !== original.toolId ||
+					prior.browser?.actionId !== binding.actionId
+				)
+					throw new Error("BROWSER_ACTION_RECOVERY_INVALID");
+				if (prior.phase === "completed" || prior.phase === "failed")
+					return { outcome: "replayed" as const };
+				const verified = await input.runtime.browserSideEffect(
+					{ ...runtimeRequest, verifyOnly: true },
+					request.signal,
+				);
+				if (
+					!sameRequestIdentity(runtimeRequest, verified) ||
+					verified.phase !== "completed" ||
+					prior.phase === "intent"
+				)
+					throw new ConversationBrowserActionExecutionError(
+						"unknown",
+						"Original browser submission is unverified",
+					);
+				const phase = "completed" as const;
+				const record = await persistConversationBrowserActionV1(input.events, {
+					...original,
+					phase,
+					startedAt: prior.startedAt,
+					finishedAt: request.now(),
+					adapterEventKey: request.adapterEventKeyPrefix + ":" + phase,
+					runtimeCursor: request.runtimeCursorPrefix + ":" + phase,
+				});
+				if (record.outcome === "stale")
+					throw new Error("BROWSER_ACTION_PERSISTENCE_STALE");
+				return { outcome: "replayed" as const };
+			}
+			const persistDecision = async () => {
+				const confirmation = runtimeRequest.confirmation;
+				if (!confirmation) return;
+				const status = sideEffectStatus(runtimeRequest.command);
+				const decision = await input.events.persist({
+					schemaVersion: 1,
+					conversationId: runtimeRequest.conversationId,
+					executionId: runtimeRequest.executionId,
+					sessionGeneration: runtimeRequest.sessionGeneration,
+					deliveryFence: binding.resourceFence,
+					adapterEventKey: `${request.adapterEventKeyPrefix}:side-effect:${status}`,
+					runtimeCursor: `${request.runtimeCursorPrefix}:side-effect:${status}`,
+					occurredAt: request.occurredAt,
+					event: {
+						type: "browser.side_effect",
+						confirmationId: binding.confirmationId,
+						status,
+						...confirmation,
+						binding: {
+							...binding,
+							subjectId: runtimeRequest.principal.id,
+							capabilityRevision: binding.capabilityVersion,
+						},
+					},
+				});
+				if (decision.outcome === "stale")
+					throw new Error("BROWSER_SIDE_EFFECT_EVENT_STALE");
+			};
+			// Completing a cancellation acknowledges a user decision, without creating a site-write lifecycle.
+			if (runtimeRequest.command !== "confirm" && runtimeRequest.confirmation) {
+				await persistDecision();
+				const answer = await input.runtime.browserSideEffect(
+					runtimeRequest,
+					request.signal,
+				);
+				if (
+					!sameRequestIdentity(runtimeRequest, answer) ||
+					answer.phase !== "completed"
+				)
+					throw new ConversationBrowserActionExecutionError(
+						"unknown",
+						"The browser decision was not acknowledged",
+					);
+				return { outcome: "accepted" as const };
+			}
+			const result = await executeConversationBrowserActionV1(observedEvents, {
+				...original,
 				run: async (markStarted, signal) => {
+					await persistDecision();
 					await markStarted();
 					if (signal.aborted)
 						throw new ConversationBrowserActionExecutionError(
@@ -305,49 +399,6 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 					);
 				},
 			});
-			if (runtimeRequest.confirmation) {
-				const status = sideEffectStatus(runtimeRequest.command);
-				const decision = await input.events.persist({
-					schemaVersion: 1,
-					conversationId: runtimeRequest.conversationId,
-					executionId: runtimeRequest.executionId,
-					sessionGeneration: runtimeRequest.sessionGeneration,
-					deliveryFence: binding.resourceFence,
-					adapterEventKey: `${request.adapterEventKeyPrefix}:side-effect:${status}`,
-					runtimeCursor: `${request.runtimeCursorPrefix}:side-effect:${status}`,
-					occurredAt: request.now(),
-					event: {
-						type: "browser.side_effect",
-						confirmationId: binding.confirmationId,
-						status,
-						requestedAt: runtimeRequest.confirmation.requestedAt,
-						expiresAt: runtimeRequest.confirmation.expiresAt,
-						operation: runtimeRequest.confirmation.operation,
-						targetOrigin: runtimeRequest.confirmation.targetOrigin,
-						redactedTargetSummary:
-							runtimeRequest.confirmation.redactedTargetSummary,
-						binding: {
-							subjectId: runtimeRequest.principal.id,
-							agentId: binding.agentId,
-							conversationId: binding.conversationId,
-							executionId: binding.executionId,
-							sessionGeneration: binding.sessionGeneration,
-							resourceFence: binding.resourceFence,
-							workloadRevision: binding.workloadRevision,
-							imageDigest: binding.imageDigest,
-							capabilityVersion: binding.capabilityVersion,
-							capabilityRevision: binding.capabilityVersion,
-							pageRevision: binding.pageRevision,
-							actionId: binding.actionId,
-							confirmationId: binding.confirmationId,
-							operationRef: binding.operationRef,
-							attemptRef: binding.attemptRef,
-						},
-					},
-				});
-				if (decision.outcome === "stale")
-					throw new Error("BROWSER_SIDE_EFFECT_EVENT_STALE");
-			}
 			return {
 				...result,
 				outcome: intentOutcome === "replayed" ? "replayed" : "accepted",
