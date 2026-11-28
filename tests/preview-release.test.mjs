@@ -1190,7 +1190,12 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	}
 
 	// GitHub copies the earlier successful job's times into a new job ID on an Apply-only rerun.
-	const first = { ...run, run_attempt: 1, run_started_at: at(8), conclusion: "failure" };
+	const first = {
+		...run,
+		run_attempt: 1,
+		run_started_at: at(8),
+		conclusion: "failure",
+	};
 	const firstJob = f.job(first, "prepare", 1, 9, [upload]);
 	const firstPath = "actions/runs/87/attempts/1";
 	f.replies.set(firstPath, first);
