@@ -7,7 +7,10 @@ import {
 	openPaseoReadTurn,
 } from "./opencode-paseo-read.js";
 import type { PaseoTransport } from "./paseo-transport.js";
-import { piPaseoWorkspaceReadFacts } from "./pi-paseo-workspace-read.js";
+import {
+	piPaseoTurnText,
+	piPaseoWorkspaceReadFacts,
+} from "./pi-paseo-workspace-read.js";
 import type {
 	NativeSession,
 	NativeSessionOptions,
@@ -34,7 +37,10 @@ type SessionInput = {
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
-	piWorkspaceRead?: { observedSkillReads?: ReadonlySet<string> };
+	piWorkspaceRead?: {
+		observedSkillReads?: ReadonlySet<string>;
+		tempDirectory: string;
+	};
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
@@ -539,18 +545,12 @@ export async function openPaseoNativeSession({
 						throw unknown();
 					await validate();
 				}
-				await transport.send(
-					id,
-					messageId,
-					prompt,
-					review
-						? () => {
-								review.authority.assertCurrent();
-								review.onSubmit();
-								sent = true;
-							}
-						: undefined,
-				);
+				await transport.send(id, messageId, prompt, () => {
+					signal.throwIfAborted();
+					review?.authority.assertCurrent();
+					review?.onSubmit();
+					sent = true;
+				});
 				// SDK notices wake the reader. Only a timeline page containing this
 				// exact submission may supply text or identify its terminal stream event.
 				for (;;) {
@@ -610,12 +610,10 @@ export async function openPaseoNativeSession({
 						observedTerminals.set(turnId, "error");
 					const status = observedTerminals.get(turnId);
 					if (status === "stop" && !hasConfirmedModelTurn()) throw unknown();
-					const rows = page.entries.filter((row) => row.turnId === turnId);
-					const answer = rows
-						.map(({ item }) =>
-							item.type === "assistant_message" ? item.text : "",
-						)
-						.join("");
+					const items = page.entries
+						.filter((row) => row.turnId === turnId)
+						.map(({ item }) => item);
+					const answer = piPaseoTurnText(items, piWorkspaceRead?.tempDirectory);
 					if (!answer.startsWith(published)) throw unknown();
 					if (answer.length > published.length) {
 						await session.update({
@@ -629,15 +627,14 @@ export async function openPaseoNativeSession({
 						recordCancellationTerminal(status);
 						if (session.browser && status === "stop") {
 							// Pre-tool progress is streamed to Web but cannot publish workspace files.
-							const lastTool = rows.findLastIndex(
-								({ item }) => item.type === "tool_call",
+							const lastTool = items.findLastIndex(
+								(item) => item.type === "tool_call",
 							);
-							const resultAnswerText = rows
-								.slice(lastTool + 1)
-								.map(({ item }) =>
-									item.type === "assistant_message" ? item.text : "",
-								)
-								.join("");
+							const progress = piPaseoTurnText(
+								items.slice(0, lastTool + 1),
+								piWorkspaceRead?.tempDirectory,
+							);
+							const resultAnswerText = answer.slice(progress.length);
 							return { stopReason: status, resultAnswerText };
 						}
 						return { stopReason: status };
