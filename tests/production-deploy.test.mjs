@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -18,6 +18,10 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import {
+	restoreSecretBaseline,
+	syncSecretBaseline,
+} from "../deploy/ack/secret-baseline.ts";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	acceptOutcome,
@@ -498,7 +502,10 @@ if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
   printf '%s' '${JSON.stringify(imageCheck(missingImage))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"
   ${missingImage ? 'echo "missing: registry.internal.invalid/team/agent-infra/agent-runtime-codex"; exit 2' : ":"}
 fi
-if [[ "$2" == deploy ]]; then test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
+if [[ "$2" == deploy ]]; then
+  test -f "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" || exit 7
+  cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
+  test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
 if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
   node -e 'const f=require("node:fs"),c=require("node:crypto");process.exit(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")===process.argv[2]?0:1)' "$(dirname "$0")/.secrets/prod/material/key" "${createHash("sha256").update(syntheticSecret).digest("hex")}"
@@ -663,8 +670,8 @@ if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
 	stub(
 		"gh",
 		`case "$*" in
-*"run download"*) dest="\${@: -1}"; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
-*"/artifacts"*) printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem) => ({ name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
+*"run download"*) dest="\${@: -1}"; if [[ "\${EXECUTION_DURING_DOWNLOAD:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi; while [[ "$1" != --name ]]; do shift; done; stem="\${2%-${sourceSha}-1}"; mkdir -p "$dest"; test ! -e "$dest/$stem.jsonl" || exit 1; cp ${JSON.stringify(fixture)}/"$stem.jsonl" "$dest/" ;;
+*"/artifacts"*) printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
 *"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
@@ -701,19 +708,30 @@ esac`,
 		...extra,
 	});
 	let stdout;
+	let stderr;
 	return {
 		env,
 		baseline,
 		clusterBaseline,
+		deployedRelease: () =>
+			readFileSync(join(root, "applied-release.json"), "utf8"),
+		selectDeployedRelease: (bytes) =>
+			writeFileSync(join(root, "applied-release.json"), bytes),
+		approvalFile: () =>
+			JSON.parse(readFileSync(join(root, "private-approval.json"), "utf8")),
+		clearActiveExecution: () =>
+			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
 			const result = spawnSync(process.execPath, [deployScript, phase], {
 				env: env(extra),
 				encoding: "utf8",
 			});
 			stdout = result.stdout;
+			stderr = result.stderr;
 			return result.status;
 		},
 		stdout: () => stdout,
+		stderr: () => stderr,
 		removeRevisionArchive: () => rmSync(join(root, "current-archive")),
 		reorderStoreAfterFailedUpgrade: (keepActive = true) => {
 			const file = join(root, "cache.json");
@@ -2278,6 +2296,7 @@ test("#4562 malformed private cache-status input is absent from every log and re
 	assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED/u);
 	for (const output of [
 		h.stdout(),
+		h.stderr(),
 		h.summary(),
 		h.output(),
 		JSON.stringify(h.receipt()),
@@ -2287,4 +2306,110 @@ test("#4562 malformed private cache-status input is absent from every log and re
 	]) {
 		assert.equal(output.includes(marker), false);
 	}
+});
+
+test("#4562 tag downloads precede the final gate and only approved reasons reach the private writer", (t) => {
+	const h = harness({ acceptance: true, gateReasons: ["migrations-pending"] });
+	t.after(h.cleanup);
+	const version = { DEPLOY_VERSION: "v1.2.3", DEPLOY_COMMAND: "deploy" };
+	assert.equal(h.run("plan", version), 0, h.receipt().error);
+	const identity = h.output().match(/^release_identity=([a-f0-9]{64})$/mu)[1];
+	const env = {
+		...deployApply,
+		...version,
+		PLANNED_RELEASE: identity,
+		APPROVAL_RESULT: "success",
+		PLANNED_REASONS: "migrations-pending",
+	};
+	assert.equal(h.run("apply", { ...env, EXECUTION_DURING_DOWNLOAD: "1" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+	h.clearActiveExecution();
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(h.run("apply", env), 0, h.receipt().error);
+	assert.deepEqual(h.approvalFile(), {
+		currentRevision: 112,
+		approvalReasons: ["migrations-pending"],
+	});
+});
+
+test("#4562 active and rolled-back revisions can verify after the next baseline is adopted", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	const reset = () =>
+		rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.deepEqual(h.approvalFile(), {
+		currentRevision: 112,
+		approvalReasons: [],
+	});
+	const deployedA = h.deployedRelease();
+	writeFileSync(join(h.baseline, "material/key"), "candidate B");
+	reset();
+	assert.equal(
+		h.run("apply", { ...deployApply, EXECUTION_AFTER_PATCH: "1" }),
+		1,
+	);
+	assert.equal(h.receipt().secretBaseline.readbackVerified, true);
+	h.clearActiveExecution();
+	reset();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+		0,
+		h.receipt().error,
+	);
+	reset();
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.notEqual(h.deployedRelease(), deployedA);
+	h.selectDeployedRelease(deployedA);
+	reset();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+		0,
+		h.receipt().error,
+	);
+});
+
+test("#4562 verifies with the adopted global/scoped layout and preserves rollback history on overflow", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-history-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	const file = join(root, "material/key");
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	writeFileSync(file, randomBytes(550 * 1024));
+	let stored;
+	let writes = 0;
+	const kube = (args, body) => {
+		if (args[0] === "get") return stored ? JSON.stringify(stored) : "";
+		stored = JSON.parse(body);
+		stored.metadata.resourceVersion = String(++writes);
+		return "";
+	};
+	const sync = (hashes = []) =>
+		syncSecretBaseline(
+			root,
+			"fixture",
+			kube,
+			() => new Set(hashes),
+			() => {},
+			() => {},
+		);
+	const first = sync();
+	const old = JSON.stringify(stored);
+	writeFileSync(file, randomBytes(550 * 1024));
+	assert.throws(() => sync([first.sha256]), /size limit/u);
+	assert.equal(JSON.stringify(stored), old);
+	assert.equal(writes, 1);
+	const releaseDir = join(root, "release-config", sourceSha);
+	const adoption = join(releaseDir, "api/template-validation-codex.json");
+	mkdirSync(dirname(adoption), { recursive: true });
+	writeFileSync(adoption, "fixture");
+	restoreSecretBaseline(root, sourceSha, false, first.sha256, kube);
+	assert.equal(existsSync(releaseDir), false);
+	restoreSecretBaseline(root, sourceSha, true, first.sha256, kube);
+	assert.equal(existsSync(releaseDir), true);
 });

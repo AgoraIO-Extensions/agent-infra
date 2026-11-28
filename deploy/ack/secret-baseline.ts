@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 
 import { adoptionKeys, profileKey } from "./preflight-results.ts";
@@ -16,7 +17,7 @@ const evidence = /^(?:release-config\/[a-f0-9]{40}\/)?evidence(?:\/|$)/u;
 const managed = (path: string) => relativeFile(path) && !evidence.test(path) &&
 	!(measurementDirectory.test(path) && measured.has(path.replace(measurementDirectory, "")));
 
-function baselineFiles(root: string): Files {
+export function baselineFiles(root: string): Files {
 	if (!lstatSync(join(root, "..")).isDirectory() || !lstatSync(root).isDirectory())
 		throw new Error("secret baseline must be a directory");
 	const files: Files = Object.create(null);
@@ -64,7 +65,16 @@ function baselineHash(files: Files): string {
 
 // kubectl receives manifests on stdin. Both its output and parser diagnostics can contain data.
 type Kubectl = (args: string[], manifest?: string) => string;
-function readCluster(kubectl: Kubectl): { files: Files; resourceVersion?: string } | undefined {
+function validateFiles(value: unknown): asserts value is Files {
+	if (!value || typeof value !== "object" || Array.isArray(value) ||
+		Object.entries(value).some(([path, bytes]) => !managed(path) || typeof bytes !== "string" || Buffer.from(bytes, "base64").toString("base64") !== bytes))
+		throw new Error("invalid baseline files");
+}
+
+const secretBytes = 1024 * 1024;
+type History = Record<string, Files>;
+
+function readCluster(kubectl: Kubectl): { files: Files; history: History; resourceVersion: string } | undefined {
 	const raw = kubectl(["get", "secret", name, "--ignore-not-found", "-o", "json"]).trim();
 	if (!raw) return undefined;
 	try {
@@ -72,20 +82,27 @@ function readCluster(kubectl: Kubectl): { files: Files; resourceVersion?: string
 		const resourceVersion = secret.metadata?.resourceVersion;
 		if (secret.type !== "Opaque" || typeof resourceVersion !== "string" || !resourceVersion) throw new Error();
 		// The restricted runner installation creates only metadata, leaving ownership of data to this field manager.
-		if (!Object.keys(secret.data ?? {}).length) return { files: {}, resourceVersion };
+		if (!Object.keys(secret.data ?? {}).length) return { files: {}, history: {}, resourceVersion };
+		if (Object.keys(secret.data).some(key => key !== "files.json" && key !== "history.gz")) throw new Error();
 		const files = JSON.parse(Buffer.from(secret.data["files.json"], "base64").toString("utf8"));
-		if (!files || typeof files !== "object" || Array.isArray(files) || Object.keys(secret.data).length !== 1 ||
-			Object.entries(files).some(([path, bytes]) => !managed(path) || typeof bytes !== "string" || Buffer.from(bytes, "base64").toString("base64") !== bytes))
-			throw new Error();
-		return { files, resourceVersion };
+		validateFiles(files);
+		const encoded = secret.data["history.gz"];
+		const history = encoded === undefined ? {} : JSON.parse(gunzipSync(Buffer.from(encoded, "base64"), { maxOutputLength: 12 * secretBytes }).toString("utf8"));
+		if (!history || typeof history !== "object" || Array.isArray(history)) throw new Error();
+		for (const [hash, archived] of Object.entries(history)) {
+			validateFiles(archived);
+			if (baselineHash(archived) !== hash) throw new Error();
+		}
+		return { files, history, resourceVersion };
 	} catch {
 		throw new Error("cluster secret baseline is invalid");
 	}
 }
 
 /** Restore the baseline adopted by this Helm revision in the ephemeral deployment checkout. */
-export function restoreSecretBaseline(root: string, expectedHash: string, kubectl: Kubectl): void {
-	const files = readCluster(kubectl)?.files;
+export function restoreSecretBaseline(root: string, source: string, scoped: boolean, expectedHash: string, kubectl: Kubectl): void {
+	const store = readCluster(kubectl);
+	const files = store && (baselineHash(store.files) === expectedHash ? store.files : store.history[expectedHash]);
 	if (!files || baselineHash(files) !== expectedHash) throw new Error("deployed secret baseline does not match the cluster copy");
 	validateMaterials(files);
 	if (!lstatSync(join(root, "..")).isDirectory() || !lstatSync(root).isDirectory()) throw new Error("secret baseline must be a directory");
@@ -102,6 +119,9 @@ export function restoreSecretBaseline(root: string, expectedHash: string, kubect
 		}
 	}
 	clear("");
+	const releaseDirectory = join(root, "release-config", source);
+	if (scoped) mkdirSync(releaseDirectory, { recursive: true, mode: 0o700 });
+	else rmSync(releaseDirectory, { recursive: true, force: true });
 	for (const [path, bytes] of Object.entries(files)) {
 		const file = join(root, path);
 		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -111,7 +131,7 @@ export function restoreSecretBaseline(root: string, expectedHash: string, kubect
 
 export function syncSecretBaseline(
 	root: string, namespace: string, kubectl: Kubectl,
-	admitDeployment: () => void, record: (receipt: BaselineReceipt) => void,
+	retainedHashes: () => Set<string>, admitDeployment: () => void, record: (receipt: BaselineReceipt) => void,
 ): { sha256: string; confirm: () => void } {
 	const wanted = baselineFiles(root);
 	const stored = readCluster(kubectl);
@@ -120,20 +140,33 @@ export function syncSecretBaseline(
 	const updated = Object.keys(wanted).sort().filter(path => wanted[path] !== oldFiles[path]).map(path => digest(path, wanted[path]!));
 	const removed = Object.keys(oldFiles).sort().filter(path => !Object.hasOwn(wanted, path)).map(path => digest(path, oldFiles[path]!));
 	const changed = updated.length > 0 || removed.length > 0;
-	const packed = changed ? Buffer.from(JSON.stringify(wanted)) : undefined;
-	if (packed && packed.length > 1024 * 1024) throw new Error("secret baseline exceeds Kubernetes Secret size limit");
-	if (packed) {
+	const wantedHash = baselineHash(wanted);
+	const retained = changed ? retainedHashes() : new Set<string>();
+	if (changed) {
+		const history: History = {};
+		const oldHash = baselineHash(oldFiles);
+		for (const hash of retained) {
+			if (hash === wantedHash) continue;
+			const archived = hash === oldHash ? oldFiles : stored?.history[hash];
+			if (!archived) throw new Error("retained Helm revision lacks its secret baseline");
+			history[hash] = archived;
+		}
+		const packed = Buffer.from(JSON.stringify(wanted));
+		const archive = Object.keys(history).length ? gzipSync(JSON.stringify(history)) : undefined;
+		if (packed.length + (archive?.length ?? 0) > secretBytes) throw new Error("secret baseline and required history exceed Kubernetes Secret size limit");
 		admitDeployment();
 		kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
 			apiVersion: "v1", kind: "Secret", type: "Opaque",
 			metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },
-			data: { "files.json": packed.toString("base64") },
+			data: { "files.json": packed.toString("base64"), ...(archive ? { "history.gz": archive.toString("base64") } : {}) },
 		}));
 		// The API acknowledged the write. Keep its digests even if the following GET fails.
 		record({ updated, removed, readbackVerified: false });
 	}
 	const readVerified = () => {
-		const live = readCluster(kubectl)?.files;
+		const store = readCluster(kubectl);
+		const live = store?.files;
+		if ([...retained].some(hash => hash !== wantedHash && !store?.history[hash])) throw new Error("retained secret baseline readback failed");
 		if (!live || Object.keys(live).length !== Object.keys(wanted).length || Object.keys(wanted).some(path => wanted[path] !== live[path]))
 			throw new Error("cluster secret baseline differs from the deployment repository");
 		return live;
@@ -147,7 +180,7 @@ export function syncSecretBaseline(
 		unlinkSync(file);
 		writeFileSync(file, Buffer.from(bytes, "base64"), { mode: 0o600, flag: "wx" });
 	}
-	return { sha256: baselineHash(wanted), confirm() {
+	return { sha256: wantedHash, confirm() {
 		try {
 			readVerified();
 		} catch (error) {
