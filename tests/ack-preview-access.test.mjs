@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
 	chmodSync,
 	mkdtempSync,
@@ -55,6 +57,9 @@ if (rule.kind === "SelfSubjectReview") {
 		...process.env,
 		PATH: dir + ":" + process.env.PATH,
 		TRACE: trace,
+		RUNNER_TEMP: dir,
+		KUBERNETES_OIDC_AUDIENCE: "test-audience",
+		GITHUB_STEP_SUMMARY: join(dir, "summary"),
 		SCENARIO: scenario,
 		IDENTITY: identities.preview,
 		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
@@ -157,5 +162,27 @@ test("a grant, a missing slot grant, an evaluation error or a failed review cann
 			scenario,
 		);
 		assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
+	}
+});
+
+test("the protected status CLI writes a bound receipt and exits nonzero when a slot grant is missing", (t) => {
+	for (const scenario of ["correct", "slot-denied"]) {
+		const f = fixture(t, scenario);
+		const result = spawnSync(
+			process.execPath,
+			[
+				fileURLToPath(
+					new URL("../deploy/ack/preview-status.ts", import.meta.url),
+				),
+				"access",
+			],
+			{ env: f.env, encoding: "utf8" },
+		);
+		assert.equal(result.status, scenario === "correct" ? 0 : 1, result.stderr);
+		const receipt = JSON.parse(result.stdout);
+		assert.equal(receipt.passed, scenario === "correct");
+		assert.equal(receipt.executorSha, f.env.GITHUB_SHA);
+		assert.match(readFileSync(f.env.GITHUB_STEP_SUMMARY, "utf8"), /"checks"/);
+		assert.doesNotMatch(result.stdout + result.stderr, /DO_NOT_PRINT/);
 	}
 });
