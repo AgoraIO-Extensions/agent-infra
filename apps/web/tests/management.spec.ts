@@ -337,6 +337,9 @@ async function fixture(
 		| "ACTION_UNAVAILABLE"
 		| undefined;
 	let rejectNextWithdrawal = false;
+	await page.route("**/api/v3/deployment/configuration", (route) =>
+		route.fulfill({ status: 404 }),
+	);
 	const commands: { path: string; body: unknown; key: string | undefined }[] =
 		[];
 	await page.route(/\/api\/v[12]\//, async (route) => {

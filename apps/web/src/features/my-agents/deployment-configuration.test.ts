@@ -1,15 +1,100 @@
 import { describe, expect, it } from "vitest";
 
+import { createClient } from "../../pilot/generated-v2/client/index.js";
 import {
 	applicationTemplateChoices,
 	type DeploymentConfigurationState,
 	deploymentConfigurationUsable,
+	loadDeploymentConfiguration,
 	projectDeploymentConfiguration,
 	templateReadinessMessages,
 	unavailableDeploymentConfiguration,
 	unreadableTemplateReadinessMessage,
 } from "./deployment-configuration.js";
 import { deploymentConfiguration } from "./test-fixtures.js";
+
+describe("loadDeploymentConfiguration", () => {
+	const legacyPath = "/api/v2/deployment/configuration";
+	const path = "/api/v3/deployment/configuration";
+	function readDirectory(respond: (path: string) => Response) {
+		return loadDeploymentConfiguration(
+			createClient({
+				baseUrl: "https://platform.example.test",
+				fetch: async (input) =>
+					respond(new URL((input as Request).url).pathname),
+			}),
+		);
+	}
+
+	it("reads the current template browser result from the V3 directory", async () => {
+		const current = {
+			...deploymentConfiguration,
+			schemaVersion: 3,
+			templates: deploymentConfiguration.templates.map((template) => ({
+				...template,
+				browser: { status: "available", operations: ["observe", "files"] },
+			})),
+		};
+		expect(
+			await readDirectory((url) =>
+				Response.json(url === path ? current : deploymentConfiguration),
+			),
+		).toEqual({
+			kind: "ready",
+			configuration: current,
+		});
+	});
+
+	it("uses the legacy directory when the V3 route is absent", async () => {
+		const requests: string[] = [];
+		const result = await readDirectory((url) => {
+			requests.push(url);
+			return url === legacyPath
+				? Response.json(deploymentConfiguration)
+				: new Response("404 Not Found", { status: 404 });
+		});
+		expect(requests).toEqual([path, legacyPath]);
+		expect(result).toEqual({
+			kind: "ready",
+			configuration: deploymentConfiguration,
+		});
+	});
+
+	it.each([401, 403, 503, 200])(
+		"keeps a failed or invalid V3 read unavailable (HTTP %i)",
+		async (status) => {
+			const requests: string[] = [];
+			const result = await readDirectory((url) => {
+				requests.push(url);
+				if (url === legacyPath || status === 200)
+					return Response.json(deploymentConfiguration);
+				return Response.json({ retryable: status === 503 }, { status });
+			});
+			expect(result).toEqual({
+				kind: "unavailable",
+				retryable: status === 503,
+			});
+			expect(requests).toEqual([path]);
+		},
+	);
+	it("keeps an explicit resource denial on the current route", async () => {
+		const result = await readDirectory((url) =>
+			url === path
+				? Response.json(
+						{
+							schemaVersion: 1,
+							code: "RESOURCE_UNAVAILABLE",
+							message: "Unavailable",
+							traceId: "directory-denied",
+							retryable: false,
+						},
+						{ status: 404 },
+					)
+				: Response.json(deploymentConfiguration),
+		);
+		expect(result).toEqual({ kind: "unavailable", retryable: false });
+	});
+});
 
 describe("applicationTemplateChoices", () => {
 	// #3291 N9-2-01：部署没有登记标准模板时，就绪列表仍列出四个首发模板，显示名按 PRD §4，不外露模板 ID。

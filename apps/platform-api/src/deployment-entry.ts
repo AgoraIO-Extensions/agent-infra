@@ -6,10 +6,12 @@ import {
 	resolveActiveMemberByEmail,
 } from "@agent-infra/enterprise-directory";
 import { createWecomEmployeeIdentity } from "@agent-infra/identity";
+import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
+	createDeploymentBrowserReader,
 	parseEvaluationAnalysisPolicyV1,
 } from "@agent-infra/platform-core";
 import {
@@ -106,6 +108,11 @@ const {
 
 const apiInput = {
 	...apiInputFromModule,
+	readDeploymentBrowsers: createDeploymentBrowserReader(
+		configurationModule,
+		apiInputFromModule.templates ?? [],
+		readPublishedBrowserDeclarationV1,
+	),
 	registry: bindStandardTemplateRegistryDeploymentV1(
 		apiInputFromModule.registry,
 		process.env.AGENT_INFRA_STANDARD_TEMPLATE_REGISTRY,

@@ -37,7 +37,6 @@ import type {
 	AgentApplicationCreateRequestV2Writable,
 	AgentApplicationProjectionV2,
 	AgentApplicationUpdateRequestV2Writable,
-	DeploymentConfigurationProjectionV2,
 	DeploymentModelEndpointProjectionV2,
 	WorkspaceSnapshotBindingV1,
 } from "../../pilot/generated-v2/types.gen.js";
@@ -67,7 +66,9 @@ import {
 import { ApplicationKeylessModelEditor } from "./application-keyless-model-editor.js";
 import {
 	applicationTemplateChoices,
+	type DeploymentConfiguration,
 	deploymentConfigurationUsable,
+	templateBrowserMessage,
 	templateReadinessMessages,
 	unreadableTemplateReadinessMessage,
 } from "./deployment-configuration.js";
@@ -105,7 +106,7 @@ type AgentApplicationFormProps = {
 	| {
 			mode: "create";
 			onCheckApplicationModels?: typeof loadApplicationModelCandidates;
-			deploymentConfiguration: DeploymentConfigurationProjectionV2;
+			deploymentConfiguration: DeploymentConfiguration;
 			deploymentConfigurationRetryable?: boolean;
 			onSubmit: (body: AgentApplicationCreateRequestV2Writable) => void;
 			serverError?: AgentApplicationServerError | null;
@@ -114,7 +115,7 @@ type AgentApplicationFormProps = {
 	| {
 			action: AgentApplicationEditAction;
 			application: AgentApplicationProjectionV2;
-			deploymentConfiguration: DeploymentConfigurationProjectionV2;
+			deploymentConfiguration: DeploymentConfiguration;
 			deploymentConfigurationRetryable?: boolean;
 			mode: "update";
 			/** 模型由默认 Relay Key 管理：更换模型集合要重新提交 Key，并只能从该 Key 的候选里选。 */
@@ -426,7 +427,7 @@ function modelLabel(
 const unreadableEndpointLabel = "暂时无法读取端点名称";
 
 function templateFor(
-	configuration: DeploymentConfigurationProjectionV2,
+	configuration: DeploymentConfiguration,
 	templateId: string,
 ) {
 	return configuration.templates.find(
@@ -1558,9 +1559,21 @@ export function AgentApplicationForm(props: AgentApplicationFormProps) {
 									: templateReadinessMessages[
 											template.readiness?.state ?? "unverified"
 										]}
+								{template.browser && (
+									<span className="block">
+										{templateBrowserMessage(template.browser)}
+									</span>
+								)}
 							</li>
 						))}
 					</ul>
+					{deployment.schemaVersion === 2 ? (
+						<p className="field-help">
+							{deploymentUnreadable
+								? "暂时无法读取浏览器状态。"
+								: "当前部署目录未提供浏览器状态。"}
+						</p>
+					) : null}
 					{/* 所选模板不可申请的原因（动态出现，polite）；提交被拦下后由同一原因的字段错误说明，
 					    不再并列一条同义提示（#3328 N10-2-01）。 */}
 					{templateUnavailableMessage && !fieldErrors.templateId ? (

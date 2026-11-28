@@ -33,7 +33,7 @@ function EditAgentApplicationRoute() {
 	// 部署状态说明与提交拦截按当前读取结果（N12-01）；读取失败时模型端点与模型的显示名沿用最近一次读到的
 	// 目录（#3418 N14-06）。
 	const { query: deployment, shown: shownDeployment } =
-		useShownDeploymentConfiguration();
+		useShownDeploymentConfiguration(3);
 	// 标准模板申请的模型由默认 Key 管理时，更换模型需要重新提交 Key（#2421）。
 	const loadedApplication =
 		query.data?.kind === "ready" ? query.data.application : undefined;

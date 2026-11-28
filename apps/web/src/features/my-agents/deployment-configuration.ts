@@ -1,18 +1,31 @@
-import type {
-	Client,
-	RequestResult,
-} from "../../pilot/generated-v2/client/index.js";
-import { getDeploymentConfigurationV2 } from "../../pilot/generated-v2/sdk.gen.js";
+import {
+	DeploymentConfigurationProjectionV2Schema,
+	DeploymentConfigurationProjectionV3Schema,
+	PilotProtocolErrorV1Schema,
+} from "@agent-infra/contracts/pilot";
+import type { Client } from "../../pilot/generated-v2/client/index.js";
+import {
+	getDeploymentConfigurationV2,
+	getDeploymentConfigurationV3,
+} from "../../pilot/generated-v2/sdk.gen.js";
 import type {
 	DeploymentConfigurationProjectionV2,
-	GetDeploymentConfigurationV2Errors,
-	GetDeploymentConfigurationV2Responses,
+	DeploymentConfigurationProjectionV3,
+	DeploymentTemplateBrowserV1,
 } from "../../pilot/generated-v2/types.gen.js";
+import {
+	browserOperationLabels,
+	browserStatusLabels,
+} from "../agent-discovery/browser-capability-status.js";
+
+export type DeploymentConfiguration =
+	| DeploymentConfigurationProjectionV2
+	| DeploymentConfigurationProjectionV3;
 
 export type DeploymentConfigurationState =
 	| {
 			kind: "ready";
-			configuration: DeploymentConfigurationProjectionV2;
+			configuration: DeploymentConfiguration;
 	  }
 	| {
 			kind: "unavailable";
@@ -75,7 +88,7 @@ export function projectDeploymentConfiguration(
  * 申请，不显示部署状态说明。
  */
 export function deploymentConfigurationUsable(
-	configuration: DeploymentConfigurationProjectionV2,
+	configuration: DeploymentConfiguration,
 	keyCandidates = false,
 ) {
 	return (
@@ -86,20 +99,34 @@ export function deploymentConfigurationUsable(
 
 export async function loadDeploymentConfiguration(
 	client?: Client,
+	version: 2 | 3 = 3,
 ): Promise<DeploymentConfigurationState> {
-	const result: Awaited<
-		RequestResult<
-			GetDeploymentConfigurationV2Responses,
-			GetDeploymentConfigurationV2Errors,
-			false
-		>
-	> = await getDeploymentConfigurationV2({
+	const options = {
 		client,
-		responseStyle: "fields",
-		throwOnError: false,
-	});
-	if (!result.data) return unavailable(result.error);
-	return { kind: "ready", configuration: result.data };
+		responseStyle: "fields" as const,
+		throwOnError: false as const,
+	};
+	let result =
+		version === 3
+			? await getDeploymentConfigurationV3(options)
+			: await getDeploymentConfigurationV2(options);
+	const legacyFallback =
+		version === 3 &&
+		result.response?.status === 404 &&
+		!PilotProtocolErrorV1Schema.safeParse(result.error).success;
+	if (legacyFallback) result = await getDeploymentConfigurationV2(options);
+	const status = result.response?.status;
+	if (status === 401 || status === 403)
+		return unavailable({ retryable: false });
+	if (status !== 200) return unavailable(result.error);
+	const schema =
+		version === 3 && !legacyFallback
+			? DeploymentConfigurationProjectionV3Schema
+			: DeploymentConfigurationProjectionV2Schema;
+	const parsed = schema.safeParse(result.data);
+	return parsed.success
+		? { kind: "ready", configuration: parsed.data }
+		: unavailable({ retryable: false });
 }
 
 /**
@@ -116,6 +143,41 @@ export const templateReadinessMessages = {
 	stale: "模板验证已过期，需等待平台重新验证。",
 	unavailable: "暂时无法读取验证结果，请刷新后重试。",
 } as const;
+
+const browserReasonLabels = {
+	unregistered: "模板尚未登记",
+	missing_receipt: "尚无验收回执",
+	unreadable: "无法读取验收回执",
+	binding_mismatch: "验收回执与当前发布或配置不符",
+	expired: "验收回执已过期",
+	failed: "验收失败",
+	blocked: "验收受阻",
+	unknown: "验收结果待核实",
+};
+
+const browserCheckLabels = {
+	navigation: browserOperationLabels.navigate,
+	observation: browserOperationLabels.observe,
+	interaction: browserOperationLabels.interact,
+	approval: "外部操作确认",
+	files: browserOperationLabels.files,
+	handoff: browserOperationLabels.handoff,
+	isolation: "会话隔离",
+	recovery: "恢复",
+	securityNegative: "越权拒绝",
+};
+
+export function templateBrowserMessage(browser: DeploymentTemplateBrowserV1) {
+	const label = `浏览器${browserStatusLabels[browser.status]}`;
+	if (browser.status === "available") {
+		const operations = browser.operations.map(
+			(operation) => browserOperationLabels[operation],
+		);
+		return `${label} · ${operations.join("、")}`;
+	}
+	const check = browser.check ? `（${browserCheckLabels[browser.check]}）` : "";
+	return `${label} · ${browserReasonLabels[browser.reason]}${check}`;
+}
 
 /**
  * 部署选项读取失败（部署配置不可用）时就绪列表每一项的原因：读不到就绪状态，不按「尚未登记」说明；下一步
@@ -141,8 +203,10 @@ const fallbackStandardTemplates = [
 ] as const;
 
 export function applicationTemplateChoices(
-	configuration: DeploymentConfigurationProjectionV2,
-) {
+	configuration: DeploymentConfiguration,
+): (DeploymentConfigurationProjectionV2["templates"][number] & {
+	browser?: DeploymentTemplateBrowserV1;
+})[] {
 	return configuration.templates.length > 0
 		? configuration.templates
 		: fallbackStandardTemplates.map(({ templateId, displayName }) => ({

@@ -109,6 +109,9 @@ async function fixture(
 	const applications = input.applications ?? [application()];
 	const agents = input.agents ?? [ownedAgent];
 	const { creationFailure, defaultRelayKeyCandidates } = input;
+	await page.route("**/api/v3/deployment/configuration", (route) =>
+		route.fulfill({ status: 404 }),
+	);
 	const commands: string[] = [];
 	const server = createPilotAgentMockServerV2({
 		getCurrentSession: {
@@ -305,6 +308,32 @@ async function noHorizontalOverflow(page: Page) {
 		),
 	).toBe(true);
 }
+
+test("the application directory shows browser evidence for the matching template", async ({
+	page,
+}) => {
+	await fixture(page);
+	await page.route("**/api/v3/deployment/configuration", (route) =>
+		route.fulfill({
+			json: {
+				...deploymentConfiguration,
+				schemaVersion: 3,
+				templates: deploymentConfiguration.templates.map((template) => ({
+					...template,
+					readiness: { state: "ready", revision: "codex-r1" },
+					browser: { status: "stale", reason: "expired" },
+				})),
+			},
+		}),
+	);
+	await page.goto("/my-agents/new");
+	const directory = page.getByRole("list", { name: "模板就绪状态" });
+	await expect(directory.getByRole("listitem")).toContainText("Codex：可申请");
+	await expect(directory.getByRole("listitem")).toContainText(
+		"浏览器证据过期 · 验收回执已过期",
+	);
+	await noHorizontalOverflow(page);
+});
 
 async function rect(locator: Locator) {
 	const box = await locator.evaluate((element) => {

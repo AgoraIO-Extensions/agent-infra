@@ -8,14 +8,16 @@ import type {
 	AgentApplicationCreateRequestV2Writable,
 	AgentApplicationProjectionV2,
 	AgentApplicationUpdateRequestV2Writable,
-	DeploymentConfigurationProjectionV2,
 	DeploymentModelEndpointProjectionV2,
 } from "../../pilot/generated-v2/types.gen.js";
 import type { AgentDefaultRelayKeyCheck } from "../agent-configuration/agent-configuration.js";
 import { agentManagementStatusLabels } from "../agent-management-status.js";
 import { RecoveryButton } from "../recovery-button.js";
 import { AgentApplicationForm } from "./agent-application-form.js";
-import { deploymentConfigurationUsable } from "./deployment-configuration.js";
+import {
+	type DeploymentConfiguration,
+	deploymentConfigurationUsable,
+} from "./deployment-configuration.js";
 import {
 	type AgentApplicationEditAction,
 	agentApplicationEditActionLabels,
@@ -33,7 +35,7 @@ type AgentApplicationSubmissionScreenProps =
 	| {
 			connectionUrl?: string;
 			identityKey?: string;
-			deploymentConfiguration: DeploymentConfigurationProjectionV2;
+			deploymentConfiguration: DeploymentConfiguration;
 			error?: RequestError | null;
 			mode: "create";
 			onCheckApplicationModels?: typeof loadApplicationModelCandidates;
@@ -51,7 +53,7 @@ type AgentApplicationSubmissionScreenProps =
 			application: AgentApplicationProjectionV2;
 			connectionUrl?: string;
 			identityKey?: string;
-			deploymentConfiguration: DeploymentConfigurationProjectionV2;
+			deploymentConfiguration: DeploymentConfiguration;
 			error?: RequestError | null;
 			mode: "update";
 			/** 模型由默认 Relay Key 管理：更换模型集合要重新提交 Key，并只能从该 Key 的候选里选。 */

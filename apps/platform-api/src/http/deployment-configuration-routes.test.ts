@@ -1,7 +1,11 @@
-import { DeploymentConfigurationProjectionV2Schema } from "@agent-infra/contracts/pilot";
+import {
+	DeploymentConfigurationProjectionV2Schema,
+	DeploymentConfigurationProjectionV3Schema,
+} from "@agent-infra/contracts/pilot";
 import { EmployeeIdentityUnavailableError } from "@agent-infra/identity";
 import type { OperationalEvent } from "@agent-infra/observability";
 import { createHttpObservability } from "@agent-infra/observability/http";
+import type { ReadDeploymentBrowsers } from "@agent-infra/platform-core";
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import { createDeploymentConfigurationProjectionV2 } from "../deployment-admissions.js";
@@ -54,7 +58,10 @@ const snapshot = (validUntil: number, endpoints = true) => ({
 		: [],
 });
 
-function createApp(read: () => Promise<unknown>) {
+function createApp(
+	read: () => Promise<unknown>,
+	readBrowsers?: ReadDeploymentBrowsers,
+) {
 	const app = new Hono();
 	app.onError((error, context) =>
 		error instanceof HttpProtocolError
@@ -67,11 +74,73 @@ function createApp(read: () => Promise<unknown>) {
 			hydrateUsers: vi.fn(),
 		},
 		read,
+		readBrowsers,
 	});
 	return app;
 }
 
 describe("deployment configuration projection", () => {
+	it("returns browser release status in V3 and keeps the V2 response strict", async () => {
+		const read = createDeploymentConfigurationProjectionV2({
+			templates: [],
+			modelCatalog: { revision: "catalog-1", load: async () => ({}) },
+		});
+		const app = createApp(read);
+		const response = await app.request("/api/v3/deployment/configuration");
+		expect(response.status).toBe(200);
+		const body = DeploymentConfigurationProjectionV3Schema.parse(
+			await response.json(),
+		);
+		expect(body.schemaVersion).toBe(3);
+		expect(body.templates).toHaveLength(4);
+		for (const row of body.templates) {
+			expect(row.browser).toEqual({
+				status: "not_configured",
+				reason: "unregistered",
+			});
+		}
+		const legacy = await app.request("/api/v2/deployment/configuration");
+		expect(
+			DeploymentConfigurationProjectionV2Schema.safeParse(await legacy.json())
+				.success,
+		).toBe(true);
+	});
+	it("exposes only the available operations and reads release evidence only for V3", async () => {
+		const read = createDeploymentConfigurationProjectionV2({
+			templates: [template],
+			modelCatalog: { revision: "catalog", load: async () => ({}) },
+		});
+		const browsers: ReadDeploymentBrowsers = vi.fn(
+			async () =>
+				new Map([
+					[
+						template.templateId,
+						{
+							status: "available" as const,
+							operations: ["navigate" as const],
+							validUntil: Date.now() + 60_000,
+						},
+					],
+				]),
+		);
+		const app = createApp(read, browsers);
+		const legacy = await app.request("/api/v2/deployment/configuration");
+		expect(
+			DeploymentConfigurationProjectionV2Schema.parse(await legacy.json())
+				.templates[0],
+		).not.toHaveProperty("browser");
+		expect(browsers).not.toHaveBeenCalled();
+		const response = await app.request("/api/v3/deployment/configuration");
+		const current = DeploymentConfigurationProjectionV3Schema.parse(
+			await response.json(),
+		);
+		expect(current.templates[0]?.browser).toEqual({
+			status: "available",
+			operations: ["navigate"],
+		});
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(browsers).toHaveBeenCalledOnce();
+	});
 	it.each(["current_status", "service_bind", "identity_id"] as const)(
 		"keeps identity %s failure closed before the configuration reader",
 		async (stage) => {
@@ -107,11 +176,15 @@ describe("deployment configuration projection", () => {
 				},
 				read,
 			});
-			const response = await app.request("/api/v2/deployment/configuration");
-			expect(response.status).toBe(503);
-			expect(await response.json()).toMatchObject({
-				code: "DEPENDENCY_UNAVAILABLE",
-			});
+			for (const version of [2, 3]) {
+				const response = await app.request(
+					`/api/v${version}/deployment/configuration`,
+				);
+				expect(response.status).toBe(503);
+				expect(await response.json()).toMatchObject({
+					code: "DEPENDENCY_UNAVAILABLE",
+				});
+			}
 			expect(read).not.toHaveBeenCalled();
 			expect(events[0]).toMatchObject({
 				failureStep: "identity.resolve",

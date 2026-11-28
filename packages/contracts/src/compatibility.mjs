@@ -2185,6 +2185,35 @@ function isAgentLifecycleAcceptedResponseOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// V3 adds two projections and its own GET. Every previous path and schema still has to match.
+function isTemplateBrowserReleaseDirectoryAddition(previous, current) {
+	const path = "/api/v3/deployment/configuration";
+	const names = [
+		"DeploymentConfigurationProjectionV3",
+		"DeploymentTemplateBrowserV1",
+	];
+	if (
+		previous.paths?.[path] !== undefined ||
+		names.some((name) => previous.components?.schemas?.[name] !== undefined)
+	)
+		return false;
+	const addition = {
+		paths: { [path]: current.paths?.[path] },
+		schemas: Object.fromEntries(
+			names.map((name) => [name, current.components?.schemas?.[name]]),
+		),
+	};
+	if (
+		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
+		"aee51199eaf237f2b34b1756d6599a4bf10747ad80778fadc334d75443d6bee6"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path];
+	for (const name of names) delete normalized.components.schemas[name];
+	return sameValue(previous, normalized);
+}
+
 // #796 exposes deployment-owned, credential-free choices to the Web client.
 function isDeploymentConfigurationV2OpenApiAddition(previous, current) {
 	const path = "/api/v2/deployment/configuration";
@@ -8493,6 +8522,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isAgentLifecycleV2OpenApiAddition(previous, current) &&
 			!isCustomManifestLifecycleCommandOpenApiAddition(previous, current) &&
 			!isDeploymentConfigurationV2OpenApiAddition(previous, current) &&
+			!isTemplateBrowserReleaseDirectoryAddition(previous, current) &&
 			!isMultiServiceResourceProfileOpenApiAddition(previous, current) &&
 			!isTemplateReadinessV2OpenApiAddition(previous, current) &&
 			!isAgentOwnerScopeOpenApiAddition(previous, current) &&

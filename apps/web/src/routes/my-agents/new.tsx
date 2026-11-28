@@ -21,7 +21,7 @@ function NewAgentApplicationRoute() {
 	// 部署状态说明与提交拦截按当前读取结果（N12-01）；读取失败时模型端点与模型的显示名沿用最近一次读到的
 	// 目录（#3418 N14-06）。
 	const { query: deployment, shown: shownDeployment } =
-		useShownDeploymentConfiguration();
+		useShownDeploymentConfiguration(3);
 	if (deployment.isPending) {
 		return (
 			<main className="platform-content management-content">
