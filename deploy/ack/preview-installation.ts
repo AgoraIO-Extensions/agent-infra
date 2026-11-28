@@ -119,7 +119,7 @@ function lane(slot: Slot) {
 	);
 	return settings;
 }
-function identity(slot: Slot): Identity | undefined {
+function liveNamespace(slot: Slot) {
 	const system = json(
 		kube(slot, ["get", "namespace", "kube-system", "-o", "json"]),
 	);
@@ -137,19 +137,32 @@ function identity(slot: Slot): Identity | undefined {
 			"json",
 		]),
 	);
-	if (!live) return undefined;
-	const meta = live.metadata;
+	if (live === undefined) return undefined;
+	check(
+		live?.metadata && typeof live.metadata === "object",
+		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
+	);
+	return live.metadata;
+}
+function namespaceIdentity(
+	meta: ReturnType<typeof liveNamespace>,
+): Identity | undefined {
+	if (!meta) return undefined;
 	const installationId = meta?.labels?.[installationKey];
 	check(
 		meta?.name === namespace &&
 			uuid.test(meta.uid) &&
 			uuid.test(installationId) &&
-			!meta.deletionTimestamp &&
 			meta.labels["agent-infra.agora.io/environment"] === "p1" &&
 			Number.isFinite(Date.parse(meta.creationTimestamp)),
 		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
 	);
 	return { uid: meta.uid, installationId, createdAt: meta.creationTimestamp };
+}
+function identity(slot: Slot): Identity | undefined {
+	const meta = liveNamespace(slot);
+	check(!meta?.deletionTimestamp, "PREVIEW_INSTALLATION_NAMESPACE_MISMATCH");
+	return namespaceIdentity(meta);
 }
 function materialDir(slot: Slot) {
 	const dir = join(realpathSync(slot.laneRoot), ".secrets", "p1", "material");
@@ -577,6 +590,206 @@ export function preparePreviewPreflight({
 	} finally {
 		if (log !== undefined) closeSync(log);
 	}
+}
+
+/** The namespace's data belongs to a branch until the namespace is destroyed. */
+export function assertPreviewBranch(slot: Slot, branch: string): void {
+	const initial = liveNamespace(slot);
+	if (!initial) return;
+	const id = namespaceIdentity(initial);
+	check(
+		id && !initial.deletionTimestamp,
+		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
+	);
+	const [row] = revisions(slot);
+	if (row) {
+		const helm = (args: string[]) =>
+			json(
+				capture("helm", [
+					"--kubeconfig",
+					slot.kubeconfig,
+					...args,
+					"-n",
+					namespace,
+					"-o",
+					"json",
+				]),
+			);
+		const history = helm(["history", row.name, "--max", "10"]);
+		check(
+			Array.isArray(history) && history.length > 0 && history.length <= 10,
+			"PREVIEW_SLOT_HISTORY_INVALID",
+		);
+		for (const [i, entry] of history.entries()) {
+			check(
+				Number.isSafeInteger(entry?.revision) &&
+					entry.revision > 0 &&
+					(!i || entry.revision === history[i - 1].revision + 1) &&
+					[
+						"deployed",
+						"superseded",
+						"failed",
+						"pending-install",
+						"pending-upgrade",
+						"pending-rollback",
+						"uninstalling",
+						"uninstalled",
+					].includes(entry.status),
+				"PREVIEW_SLOT_HISTORY_INVALID",
+			);
+			const values = helm([
+				"get",
+				"values",
+				row.name,
+				"--revision",
+				String(entry.revision),
+			]);
+			const owner = values?.previewSlot;
+			check(
+				owner &&
+					owner.branch === branch &&
+					/^[0-9a-f]{40}$/u.test(owner.sourceSha) &&
+					/^[1-9]\d{0,15}$/u.test(owner.runId) &&
+					/^[1-9]\d{0,8}$/u.test(owner.attempt),
+				"PREVIEW_SLOT_OCCUPIED",
+			);
+		}
+		const latest = history.at(-1);
+		check(
+			String(latest.revision) === String(row.revision) &&
+				latest.status === row.status,
+			"PREVIEW_SLOT_HISTORY_INVALID",
+		);
+	} else {
+		const status = json(
+			kube(slot, [
+				"get",
+				"secret",
+				"preview-slot-status",
+				"-n",
+				namespace,
+				"--ignore-not-found",
+				"-o",
+				"json",
+			]),
+		);
+		const field = (name: string) =>
+			Buffer.from(status?.data?.[name] ?? "", "base64").toString("utf8");
+		check(
+			status
+				? status.metadata?.name === "preview-slot-status" &&
+						status.metadata?.namespace === namespace &&
+						!status.metadata.deletionTimestamp &&
+						["initializing", "changing"].includes(field("state")) &&
+						field("freshDestroy") === "true" &&
+						!field("revision") &&
+						field("intent") !== "destroy"
+				: initial.labels?.["agent-infra.agora.io/preview-status"] ===
+						"initializing",
+			"PREVIEW_SLOT_HISTORY_INVALID",
+		);
+	}
+	const [last] = revisions(slot);
+	check(
+		isDeepStrictEqual(id, identity(slot)) &&
+			last?.revision === row?.revision &&
+			last?.status === row?.status,
+		"PREVIEW_SLOT_HISTORY_CHANGED",
+	);
+}
+
+function recordedDestroyUid(slot: Slot): string | undefined {
+	const fields = [
+		"{{.kind}}",
+		"{{.type}}",
+		"{{.metadata.name}}",
+		"{{.metadata.namespace}}",
+		"{{.metadata.uid}}",
+		"{{.metadata.resourceVersion}}",
+		"{{if .metadata.deletionTimestamp}}deleting{{end}}",
+		'{{index .metadata.annotations "agent-infra.agora.io/certificate-backup"}}',
+		'{{with index .metadata.annotations "agent-infra.agora.io/p1-destroy-uid"}}{{.}}{{end}}',
+		'{{with index .metadata.annotations "agent-infra.agora.io/p1-destroy-certificate"}}{{.}}{{end}}',
+		"{{if .data}}populated{{end}}",
+	];
+	const control = "agent-infra-preview-control",
+		name = "p1-certificate-backup";
+	const parts = kube(slot, [
+		"get",
+		"secret",
+		name,
+		"-n",
+		control,
+		"-o",
+		"go-template=" + fields.join("|"),
+	]).split("|");
+	check(
+		parts.length === fields.length &&
+			parts[0] === "Secret" &&
+			parts[1] === "Opaque" &&
+			parts[2] === name &&
+			parts[3] === control &&
+			uuid.test(parts[4]!) &&
+			parts[5] &&
+			!parts[6] &&
+			parts[7] === "p1",
+		"PREVIEW_DESTROY_RECEIPT_INVALID",
+	);
+	const [, , , , , , , , recorded, state, data] = parts;
+	if (!recorded && !state && !data) return undefined;
+	check(
+		recorded &&
+			uuid.test(recorded) &&
+			(state === "never-issued" || (state === "saved" && data === "populated")),
+		"PREVIEW_DESTROY_RECEIPT_INVALID",
+	);
+	return recorded;
+}
+
+/** An empty slot has no destruction receipt. A resumed private destroy revalidates the recorded UID and certificate. */
+export function preparePreviewDestroy(slot: Slot): string | undefined {
+	const live = liveNamespace(slot);
+	const id = namespaceIdentity(live);
+	const dir = materialDir(slot);
+	if (id && !live.deletionTimestamp) {
+		bindInstallation(dir, id);
+		check(
+			isDeepStrictEqual(id, identity(slot)),
+			"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+		);
+		return id.uid;
+	}
+	const uid = recordedDestroyUid(slot);
+	const file = materialFile(dir, marker);
+	const installed = existsSync(file) ? json(readFileSync(file, "utf8")) : {};
+	check(
+		installed &&
+			typeof installed === "object" &&
+			!Array.isArray(installed) &&
+			(installed.namespace === undefined ||
+				installed.namespace === namespace) &&
+			(installed.environment === undefined || installed.environment === "p1") &&
+			(installed.namespaceUid === undefined ||
+				installed.namespaceUid === uid) &&
+			(!id || id.uid === uid),
+		"PREVIEW_DESTROY_UID_MISMATCH",
+	);
+	if (uid) {
+		if (id) bindInstallation(dir, id);
+		else
+			writeFileSync(
+				file,
+				JSON.stringify({ ...installed, namespaceUid: uid }) + "\n",
+				{ mode: 0o600 },
+			);
+	}
+	const last = liveNamespace(slot);
+	check(
+		last?.uid === live?.uid &&
+			last?.deletionTimestamp === live?.deletionTimestamp,
+		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+	);
+	return uid;
 }
 
 // Bind the archived bytes to the revision just deployed, including its mounted API and Worker files.

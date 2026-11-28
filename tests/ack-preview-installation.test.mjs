@@ -16,7 +16,9 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import {
+	assertPreviewBranch,
 	persistPreviewMaterial,
+	preparePreviewDestroy,
 	preparePreviewPreflight,
 	restorePreviewMaterial,
 	verifyPreviewPreflight,
@@ -69,9 +71,9 @@ function fixture(t) {
 				JSON.stringify(stateFile) +
 				";",
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
-			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('get')&&has('values')){o=s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
+			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){o=s.historyValues?.[a[a.indexOf('--revision')+1]]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('namespace'))o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;",
-			"else if(has('get')&&has('secret'))o=s.store;",
+			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status'))o=s.marker;else if(has('get')&&has('secret'))o=s.store;",
 			"else if(has('create')){if(s.store)process.exit(1);s.store=JSON.parse(fs.readFileSync(0));s.store.metadata.resourceVersion='1';fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
 			"else process.exit(1);if(o)console.log(JSON.stringify(o));",
 		];
@@ -435,4 +437,93 @@ test("a prior UID marker, terminating store and non-derived or empty files are r
 	});
 	assert.throws(() => restorePreviewMaterial(f.options), /STORE_INVALID/);
 	assert.equal(existsSync(join(f.base, "relay-key")), false);
+});
+
+test("interrupted revisions preserve their occupying branch even when status is incomplete", (t) => {
+	const f = fixture(t);
+	const fullname = "work/A";
+	const own = {
+		branch: fullname,
+		sourceSha: "a".repeat(40),
+		runId: "23",
+		attempt: "1",
+	};
+	const other = { ...own, branch: "work/B", runId: "24" };
+	const history = [
+		{ revision: 1, status: "superseded" },
+		{ revision: 2, status: "deployed" },
+		{ revision: 3, status: "failed" },
+	];
+	const values = Object.fromEntries(
+		history.map((row) => [row.revision, { previewSlot: own }]),
+	);
+	const release = {
+		name: "agent-infra",
+		namespace: slot,
+		status: "failed",
+		revision: "3",
+	};
+	f.set({ namespace: f.namespace, release, history, historyValues: values });
+	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	assert.throws(() => assertPreviewBranch(f.options, other.branch), /OCCUPIED/);
+	f.set({ historyValues: { ...values, 2: { previewSlot: other } } });
+	assert.throws(() => assertPreviewBranch(f.options, fullname), /OCCUPIED/);
+	f.set({ historyValues: { ...values, 1: {} } });
+	assert.throws(() => assertPreviewBranch(f.options, fullname), /OCCUPIED/);
+	f.set({ historyValues: values, history: history.slice(0, -1) });
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_INVALID/,
+	);
+	f.set({ release: undefined });
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_INVALID/,
+	);
+	f.set({
+		marker: {
+			metadata: { name: "preview-slot-status", namespace: slot },
+			data: {
+				state: Buffer.from("initializing").toString("base64"),
+				freshDestroy: Buffer.from("true").toString("base64"),
+			},
+		},
+	});
+	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	f.set({ namespace: undefined });
+	assert.doesNotThrow(() => assertPreviewBranch(f.options, other.branch));
+});
+
+test("destroy binds an active, terminating or already gone slot to the original UID and distinguishes an untouched slot", (t) => {
+	const f = fixture(t);
+	const backup = (record) =>
+		"Secret|Opaque|p1-certificate-backup|agent-infra-preview-control|" +
+		id +
+		"|7||p1|" +
+		record;
+	f.set({ proof: backup("||") });
+	assert.equal(preparePreviewDestroy(f.options), undefined);
+	assert.equal(existsSync(f.installation), false);
+	f.set({ namespace: f.namespace });
+	assert.equal(preparePreviewDestroy(f.options), uid);
+	const terminating = {
+		metadata: {
+			...f.namespace.metadata,
+			deletionTimestamp: "2026-01-01T00:02:00Z",
+		},
+	};
+	f.set({ namespace: terminating });
+	assert.throws(() => preparePreviewDestroy(f.options), /UID_MISMATCH/);
+	f.set({ proof: backup(uid + "|saved|populated") });
+	assert.equal(preparePreviewDestroy(f.options), uid);
+	f.set({ namespace: undefined });
+	rmSync(f.installation);
+	assert.equal(preparePreviewDestroy(f.options), uid);
+	assert.equal(JSON.parse(readFileSync(f.installation)).namespaceUid, uid);
+	f.set({ proof: backup(id + "|never-issued|") });
+	assert.throws(() => preparePreviewDestroy(f.options), /UID_MISMATCH/);
+	f.set({ proof: backup("||populated") });
+	assert.throws(() => preparePreviewDestroy(f.options), /RECEIPT_INVALID/);
+	f.set({ namespace: {} });
+	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_MISMATCH/);
 });
