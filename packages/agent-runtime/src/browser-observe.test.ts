@@ -155,7 +155,7 @@ describe("Browser observe controller", () => {
 					method: () => method,
 					frame: () => ({ page: () => page }),
 				}),
-				continue: allow,
+				fallback: allow,
 				abort: deny,
 			});
 		}

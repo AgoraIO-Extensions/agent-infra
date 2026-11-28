@@ -48,6 +48,10 @@ export type BrowserSessionControllerV1 = Readonly<{
 		readonly executionBinding: BrowserActionExecutionBindingV1;
 	}): BrowserActionRecordV1 | null;
 	cancelAction(actionId: string): boolean;
+	verifyFormReceipt?(
+		receipt: import("./browser-form-submission.js").BrowserFormReceipt,
+		signal: AbortSignal,
+	): Promise<boolean>;
 	confirmSideEffect?(
 		input: BrowserSideEffectConfirmationInputV1,
 	): Promise<BrowserActionRecordV1>;
@@ -153,6 +157,10 @@ export function createBrowserSessionControllerV1(input: {
 		readAction,
 		cancelAction,
 		confirmSideEffect,
+		async verifyFormReceipt(receipt, signal) {
+			await start();
+			return !!observe && (await observe.verifyFormReceipt(receipt, signal));
+		},
 		async close() {
 			await input.manager.close(input.binding);
 			observe = undefined;
