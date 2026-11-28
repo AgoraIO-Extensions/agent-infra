@@ -30,17 +30,28 @@ function fixture(t, scenario = "correct") {
 		`#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
-if (!args.includes("--kubeconfig") || args.includes("--as") || args.includes("get")) process.exit(1);
+if (!args.includes("--kubeconfig") || args.includes("--as")) process.exit(1);
+const fail = process.env.SCENARIO;
+if (args.includes("get")) {
+	if (args.slice(args.indexOf("get")).join(" ") !== "get namespace agent-infra-preview-p1 -o jsonpath={.metadata.uid}") process.exit(1);
+	const reread = fs.readFileSync(process.env.TRACE, "utf8").includes('"kind":"NamespaceRead"');
+	fs.appendFileSync(process.env.TRACE, JSON.stringify({kind:"NamespaceRead"}) + "\\n");
+	if (["empty","empty-grant","appeared"].includes(fail) && !(fail === "appeared" && reread)) {
+		console.error('Error from server (NotFound): namespaces "agent-infra-preview-p1" not found'); process.exit(1);
+	}
+	if (fail === "read-denied") {console.error("DO_NOT_PRINT");process.exit(1);}
+	if (fail === "unexpected-empty") process.exit(0);
+	console.log(fail === "replaced" && reread ? "replacement" : "fixture-uid"); process.exit(0);
+}
 const rule = JSON.parse(fs.readFileSync(0, "utf8"));
 fs.appendFileSync(process.env.TRACE, JSON.stringify(rule) + "\\n");
-const fail = process.env.SCENARIO;
 if (rule.kind === "SelfSubjectReview") {
 	if (!args.includes("/apis/authentication.k8s.io/v1/selfsubjectreviews")) process.exit(1);
 	console.log(JSON.stringify({...rule, status:{userInfo:{username:process.env.IDENTITY,extra:{private:["DO_NOT_PRINT"]}}}}));
 } else {
 	if (rule.kind !== "SelfSubjectAccessReview" || !args.includes("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews")) process.exit(1);
 	const a = rule.spec.resourceAttributes;
-	let allowed = a.namespace === "agent-infra-preview-p1" ||
+	let allowed = (a.namespace === "agent-infra-preview-p1" && !["empty","appeared"].includes(fail)) ||
 		(a.resource === "namespaces" && a.name === "agent-infra-preview-p1" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-deploy-input" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-certificate-backup" && ["get","update"].includes(a.verb));
@@ -81,16 +92,21 @@ if (rule.kind === "SelfSubjectReview") {
 	};
 }
 
-test("the actual preview identity confirms matching slot and production writes using only Kubernetes reviews", (t) => {
+test("the preview identity checks workload rights against the same present namespace", (t) => {
 	const f = fixture(t);
 	const evidence = f.run();
 	assert.equal(evidence.passed, true);
+	assert.equal(evidence.slotState, "present");
 	assert.equal(evidence.runId, "34");
 	assert.equal(evidence.attempt, "2");
 	assert.equal(evidence.executorSha, "a".repeat(40));
 	const requests = f.trace();
-	const reviews = requests.slice(1).map((x) => x.spec.resourceAttributes);
+	const reviews = requests
+		.filter((x) => x.kind === "SelfSubjectAccessReview")
+		.map((x) => x.spec.resourceAttributes);
 	assert.equal(requests[0].kind, "SelfSubjectReview");
+	assert.equal(requests[1].kind, "NamespaceRead");
+	assert.equal(requests.at(-1).kind, "NamespaceRead");
 	for (const [resource, name] of [
 		["deployments", "agent-infra-api"],
 		["deployments", "agent-infra-worker"],
@@ -136,6 +152,40 @@ test("the actual preview identity confirms matching slot and production writes u
 		),
 	);
 	assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
+});
+
+test("an empty slot retains its named control rights and must lack workload writes", (t) => {
+	for (const scenario of ["empty", "empty-grant"]) {
+		const evidence = fixture(t, scenario).run();
+		assert.equal(evidence.slotState, "empty");
+		assert.equal(evidence.passed, scenario === "empty");
+		const work = evidence.checks.filter(
+			(row) => row.scope === "slot" && row.verb === "patch",
+		);
+		assert.equal(work.length, 5);
+		assert(work.every((row) => row.expected === "denied"));
+		assert.equal(
+			evidence.checks.filter(
+				(row) => row.expected === "allowed" && row.outcome === "allowed",
+			).length,
+			4,
+		);
+	}
+});
+
+test("an unreadable, ambiguous or replaced namespace cannot certify slot access", (t) => {
+	for (const scenario of [
+		"read-denied",
+		"unexpected-empty",
+		"appeared",
+		"replaced",
+	]) {
+		assert.throws(
+			fixture(t, scenario).run,
+			/PREVIEW_ACCESS_SLOT_(UNAVAILABLE|CHANGED)/,
+			scenario,
+		);
+	}
 });
 
 test("an identity mismatch stops before any authorization check", (t) => {

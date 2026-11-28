@@ -68,7 +68,17 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv) {
 		throw new Error("PREVIEW_ACCESS_IDENTITY_UNVERIFIED");
 	}
 
-	const decisions = checks.map(([scope, attributes, expected]) => {
+	function readSlotUid() {
+		const result = spawnSync("kubectl", ["--kubeconfig", config, "--request-timeout=12s", "get", "namespace", slot,
+			"-o", "jsonpath={.metadata.uid}"], { env, encoding: "utf8", timeout: 15_000 });
+		if (result.status === 1 && !result.stdout.trim() && result.stderr.trim() === `Error from server (NotFound): namespaces "${slot}" not found`) return undefined;
+		const uid = result.stdout?.trim();
+		if (result.status !== 0 || !uid) throw new Error("PREVIEW_ACCESS_SLOT_UNAVAILABLE");
+		return uid;
+	}
+	const uid = readSlotUid();
+	const decisions = checks.map(([scope, attributes, presentExpectation]) => {
+		const expected = !uid && scope === "slot" && attributes.group === "apps" ? "denied" : presentExpectation;
 		let outcome: Outcome = "error";
 		try {
 			const status = review("authorization.k8s.io/v1", "SelfSubjectAccessReview", "selfsubjectaccessreviews", attributes);
@@ -80,5 +90,6 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv) {
 		const resource = attributes.subresource ? attributes.resource + "/" + attributes.subresource : attributes.resource;
 		return { scope, verb: attributes.verb, resource, name: attributes.name, expected, outcome };
 	});
-	return { slot: "p1", identity: "preview", executorSha, runId, attempt, passed: decisions.every(check => check.expected === check.outcome), checks: decisions };
+	if (readSlotUid() !== uid) throw new Error("PREVIEW_ACCESS_SLOT_CHANGED");
+	return { slot: "p1", identity: "preview", slotState: uid ? "present" : "empty", executorSha, runId, attempt, passed: decisions.every(check => check.expected === check.outcome), checks: decisions };
 }
