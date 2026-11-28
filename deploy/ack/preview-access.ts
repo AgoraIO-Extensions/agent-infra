@@ -9,8 +9,9 @@ const production = "agent-infra";
 const control = "agent-infra-preview-control";
 const backup = "p1-certificate-backup";
 const credentials = "agent-infra-deployer";
+export const previewDeployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web", "agent-infra-directory"];
 const checks: Check[] = [];
-for (const [resource, name] of [["deployments", "agent-infra-api"], ["statefulsets", "agent-infra-postgres"]]) {
+for (const [resource, name] of [...previewDeployments.map(name => ["deployments", name]), ["statefulsets", "agent-infra-postgres"]]) {
 	for (const [scope, namespace, expectation] of [
 		["slot", slot, "allowed"], ["production", production, "denied"], ["system", "kube-system", "denied"],
 	] as const) {
@@ -77,7 +78,7 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv) {
 			// Keep a failed request distinguishable from an authorization denial. Publish no arbitrary server fields or stderr.
 		}
 		const resource = attributes.subresource ? attributes.resource + "/" + attributes.subresource : attributes.resource;
-		return { scope, verb: attributes.verb, resource, expected, outcome };
+		return { scope, verb: attributes.verb, resource, name: attributes.name, expected, outcome };
 	});
 	return { slot: "p1", identity: "preview", executorSha, runId, attempt, passed: decisions.every(check => check.expected === check.outcome), checks: decisions };
 }

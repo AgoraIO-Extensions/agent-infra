@@ -5,11 +5,10 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 
-import { reviewPreviewAccess } from "./preview-access.ts";
+import { previewDeployments, reviewPreviewAccess } from "./preview-access.ts";
 
 const namespace = "agent-infra-preview-p1";
 const secretName = "preview-slot-status";
-const deployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web", "agent-infra-directory"];
 
 type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; generation?: number };
 type Resource = { metadata: ObjectMetadata; data?: Record<string, string>; spec?: { replicas?: number }; status?: { readyReplicas?: number; observedGeneration?: number } };
@@ -68,7 +67,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const workloads: Record<string, { ready: number; desired: number }> = {};
 		let complete = true;
 		try {
-			for (const name of [...deployments, "agent-infra-postgres"]) {
+			for (const name of [...previewDeployments, "agent-infra-postgres"]) {
 				const resource = name === "agent-infra-postgres" ? "statefulsets" : "deployments";
 				const live = get("--raw", "/apis/apps/v1/namespaces/" + namespace + "/" + resource + "/" + name + "/status");
 				const desired = live?.spec?.replicas;

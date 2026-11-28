@@ -44,8 +44,8 @@ if (rule.kind === "SelfSubjectReview") {
 		(a.resource === "namespaces" && a.name === "agent-infra-preview-p1" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-deploy-input" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "p1-certificate-backup" && ["get","update"].includes(a.verb));
-	if (fail === "production-grant" && a.namespace === "agent-infra" && a.resource === "deployments") allowed = true;
-	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-p1" && a.verb === "patch") allowed = false;
+	if (fail === "production-grant" && a.namespace === "agent-infra" && a.name === "agent-infra-directory") allowed = true;
+	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-p1" && a.name === "agent-infra-worker") allowed = false;
 	if (fail === "transport" && a.resource === "clusterrolebindings") { console.error("DO_NOT_PRINT");process.exit(1); }
 	const status = {allowed, reason:"DO_NOT_PRINT"};
 	if (fail === "evaluation-error" && a.resource === "clusterrolebindings") status.evaluationError = "DO_NOT_PRINT";
@@ -93,6 +93,9 @@ test("the actual preview identity confirms matching slot and production writes u
 	assert.equal(requests[0].kind, "SelfSubjectReview");
 	for (const [resource, name] of [
 		["deployments", "agent-infra-api"],
+		["deployments", "agent-infra-worker"],
+		["deployments", "agent-infra-web"],
+		["deployments", "agent-infra-directory"],
 		["statefulsets", "agent-infra-postgres"],
 	]) {
 		for (const namespace of ["agent-infra-preview-p1", "agent-infra"])
@@ -146,19 +149,31 @@ test("an identity mismatch stops before any authorization check", (t) => {
 });
 
 test("a grant, a missing slot grant, an evaluation error or a failed review cannot sign acceptance", (t) => {
-	for (const scenario of [
-		"production-grant",
-		"slot-denied",
-		"evaluation-error",
-		"transport",
+	for (const [scenario, scope, resource, name, outcome] of [
+		[
+			"production-grant",
+			"production",
+			"deployments",
+			"agent-infra-directory",
+			"allowed",
+		],
+		["slot-denied", "slot", "deployments", "agent-infra-worker", "denied"],
+		["evaluation-error", "cluster", "clusterrolebindings", undefined, "error"],
+		["transport", "cluster", "clusterrolebindings", undefined, "error"],
 	]) {
 		const f = fixture(t, scenario);
 		const evidence = f.run();
 		assert.equal(evidence.passed, false, scenario);
-		assert(
-			evidence.checks.some(
-				(r) => r.outcome === "error" || r.outcome !== r.expected,
-			),
+		assert.deepEqual(
+			evidence.checks
+				.filter((check) => check.outcome !== check.expected)
+				.map((check) => [
+					check.scope,
+					check.resource,
+					check.name,
+					check.outcome,
+				]),
+			[[scope, resource, name, outcome]],
 			scenario,
 		);
 		assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
