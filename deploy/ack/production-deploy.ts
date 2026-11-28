@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
@@ -339,14 +339,16 @@ function openStep(context: Context, name: string, args: string[]) {
 		const output = readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
+		let images: ImageCheck | undefined;
 		if (imageCheck && existsSync(imageCheck)) {
-			context.receipt.images = imageSummary(JSON.parse(readFileSync(imageCheck, "utf8")));
+			images = imageSummary(JSON.parse(readFileSync(imageCheck, "utf8")));
+			context.receipt.images = images;
 			rmSync(imageCheck);
 		}
 		const seconds = Math.round((Date.now() - started) / 1000);
 		context.receipt.steps.push({ name, exitCode, seconds });
 		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
-		return { exitCode, output };
+		return { exitCode, output, images };
 	};
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
 		options: {env: context.env, cwd: context.helm, stdio: ["ignore", fd, fd] as ["ignore", number, number]}, finish};
@@ -382,9 +384,11 @@ async function acceptanceStep(context: Context) {
 }
 
 function required(context: Context, name: string, args: string[]): string {
-	const { exitCode, output } = step(context, name, args);
+	const checksImages = name === "diff" || name === "deploy" || args.includes("--preflight-pending");
+	const { exitCode, output, images } = step(context, name, args);
+	if (checksImages && !images) delete context.receipt.images;
 	if (exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
-	if ((name === "diff" || name === "deploy") && (!context.receipt.images?.passed || context.receipt.images.checked === 0))
+	if (checksImages && (!images?.passed || images.checked === 0))
 		throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
 	return output;
 }
@@ -438,12 +442,13 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 	if (!["ahead", "identical"].includes(api(`compare/${sourceSha}...main`).status))
 		throw new DeployError("DEPLOY_VERSION_INVALID", "tag source is not on main");
 	const artifacts = api(`actions/runs/${run.id}/artifacts?per_page=100`, true).flatMap((page: { artifacts: any[] }) => page.artifacts);
+	const publicationDirectory = mkdtempSync(join(context.work, "publication-"));
 	const download = (stem: string) => {
 		const name = `${stem}-${sourceSha}-${run.run_attempt}`;
 		const matches = artifacts.filter((artifact: any) => artifact.name === name);
 		if (matches.length !== 1 || matches[0].expired || matches[0].size_in_bytes <= 0 || matches[0].size_in_bytes > 1_000_000)
 			throw new DeployError("DEPLOY_VERSION_UNPUBLISHED", "publication artifact missing, expired or invalid");
-		const directory = join(context.work, name);
+		const directory = join(publicationDirectory, name);
 		capture(context, "gh", ["run", "download", String(run.id), "--repo", "AgoraIO-Extensions/agent-infra", "--name", name, "--dir", directory]);
 		const file = join(directory, `${stem}.jsonl`);
 		const stat = lstatSync(file);
@@ -741,7 +746,11 @@ function preparation(context: Context) {
 function gate(context: Context, pending = false): string[] {
 	const file = join(context.work, "gate.json");
 	required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
-	const { reasons, summary } = gateSummary(JSON.parse(readFileSync(file, "utf8")));
+	const result = JSON.parse(readFileSync(file, "utf8"));
+	const { reasons, summary } = gateSummary(result);
+	// The private gate reads Helm again after rendering. A fresh install reports null.
+	if (context.phase === "apply" && result.currentRevision !== (context.selectedRevision === 0 ? null : context.selectedRevision))
+		throw new DeployError("DEPLOY_RELEASE_MOVED", "Helm revision changed during the approval check; start a new run");
 	context.receipt.gate = summary;
 	return failClosedReasons(reasons, summary);
 }
@@ -835,6 +844,7 @@ async function apply(context: Context): Promise<void> {
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
 	const admitWrite = (pending = false) => {
+		if (command === "deploy") prepareRelease(context, context.lane!);
 		const currentReasons = command === "deploy" ? gate(context, pending) : [];
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
@@ -848,20 +858,20 @@ async function apply(context: Context): Promise<void> {
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
 		} else {
 			const preflight = preparation(context);
+			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
 			syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
 				(args, input) => capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true }),
-				(baselineChanged) => {
-					if (!preflight.ready) {
-						admitWrite(true);
-						preflight.finish();
-					}
-					if (baselineChanged || !preflight.ready) {
-						context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
-						prepareRelease(context, context.lane!);
-					}
-					admitWrite();
+				() => {
+					if (preflight.ready) diff();
+					admitWrite(!preflight.ready);
 				},
 				(receipt) => { context.receipt.secretBaseline = receipt; });
+			if (!preflight.ready) {
+				admitWrite(true);
+				preflight.finish();
+			}
+			diff();
+			admitWrite();
 			preflight.publish();
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { isAbsolute, join, normalize, relative } from "node:path";
+
+import { adoptionKeys, profileKey } from "./preflight-results.ts";
 
 type Files = Record<string, string>;
 type ChangedFile = { path: string; sha256: string };
@@ -8,9 +10,11 @@ export type BaselineReceipt = { updated: ChangedFile[]; removed: ChangedFile[]; 
 
 const name = "production-secret-baseline";
 const filePath = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u;
-const measured = /^(?:config|release-config\/[a-f0-9]{40})\/(?:api\/template-validation-[\w-]+\.json|worker\/execution-capacity-profiles\.json)$/u;
+const measured = new Set([profileKey, ...adoptionKeys]);
+const measurementDirectory = /^(?:config|release-config\/[a-f0-9]{40})\//u;
 const evidence = /^(?:release-config\/[a-f0-9]{40}\/)?evidence(?:\/|$)/u;
-const managed = (path: string) => filePath.test(path) && !evidence.test(path) && !measured.test(path);
+const managed = (path: string) => filePath.test(path) && !evidence.test(path) &&
+	!(measurementDirectory.test(path) && measured.has(path.replace(measurementDirectory, "")));
 
 function baselineFiles(root: string): Files {
 	if (!lstatSync(join(root, "..")).isDirectory() || !lstatSync(root).isDirectory())
@@ -34,7 +38,19 @@ function baselineFiles(root: string): Files {
 		}
 	}
 	visit("");
-	if (!Object.keys(files).length) throw new Error("secret baseline is empty");
+	// The Helm renderer reads every material reference in this manifest. Each path must
+	// resolve to a file that we will replace with its verified cluster bytes.
+	try {
+		const manifest = JSON.parse(Buffer.from(files["secrets.json"]!, "base64").toString("utf8"));
+		for (const item of Object.values(manifest.items) as { keys: Record<string, unknown> }[]) {
+			for (const path of Object.values(item.keys)) {
+				if (typeof path !== "string" || isAbsolute(path) || !Object.hasOwn(files, normalize(path)))
+					throw new Error();
+			}
+		}
+	} catch {
+		throw new Error("secret baseline manifest or material reference is invalid");
+	}
 	return files;
 }
 
@@ -61,7 +77,7 @@ function readCluster(kubectl: Kubectl): { files: Files; resourceVersion?: string
 
 export function syncSecretBaseline(
 	root: string, namespace: string, kubectl: Kubectl,
-	admitDeployment: (baselineChanged: boolean) => void, record: (receipt: BaselineReceipt) => void,
+	admitDeployment: () => void, record: (receipt: BaselineReceipt) => void,
 ): void {
 	const wanted = baselineFiles(root);
 	const stored = readCluster(kubectl);
@@ -72,8 +88,8 @@ export function syncSecretBaseline(
 	const changed = updated.length > 0 || removed.length > 0;
 	const packed = changed ? Buffer.from(JSON.stringify(wanted)) : undefined;
 	if (packed && packed.length > 1024 * 1024) throw new Error("secret baseline exceeds Kubernetes Secret size limit");
-	admitDeployment(changed);
 	if (packed) {
+		admitDeployment();
 		kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
 			apiVersion: "v1", kind: "Secret", type: "Opaque",
 			metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },
