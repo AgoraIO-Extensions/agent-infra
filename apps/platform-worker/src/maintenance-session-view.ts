@@ -131,7 +131,7 @@ export function createSessionMaintenanceViews(
 				receipt ?? undefined,
 			);
 			if (!original) return false;
-			if (project === "opencode") {
+			if (project === "opencode" || project === "pi") {
 				// Add Skill resources from the immutable view after the original Job completes.
 				const references = await runSnapshotJob(
 					scope,

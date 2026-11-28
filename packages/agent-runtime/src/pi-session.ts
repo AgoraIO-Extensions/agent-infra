@@ -19,7 +19,11 @@ import {
 	piJsonLines,
 	piRecord,
 } from "./pi-rpc-frame.js";
-import { piProjectReadTitle, piToolId } from "./pi-tools.js";
+import {
+	piProjectReadTitle,
+	piPublishedReadPath,
+	piToolId,
+} from "./pi-tools.js";
 import type {
 	NativePromptV1,
 	NativeSessionOptions,
@@ -443,15 +447,14 @@ export async function openPiSession(
 									: "completed";
 						if (phases.get(frame.toolCallId) !== phase) {
 							phases.set(frame.toolCallId, phase);
-							const path = piRecord(frame.args)?.path;
+							const path = piPublishedReadPath(piRecord(frame.args)?.path);
 							if (
 								phase === "started" &&
 								frame.toolName === "read" &&
-								typeof path === "string" &&
-								options.project?.entries.some((entry) => entry.path === path)
+								path !== undefined &&
+								(await options.project?.reads?.announce(frame.toolCallId, path))
 							) {
 								projectCalls.set(frame.toolCallId, path);
-								await options.project.reads?.announce(frame.toolCallId, path);
 							}
 							if (projectCalls.has(frame.toolCallId)) {
 								if (phase !== "started") {

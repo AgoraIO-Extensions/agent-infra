@@ -146,7 +146,7 @@ async function publishedEntry(path: string) {
 	});
 }
 
-async function projectOpenCodeReferences(
+async function projectSkillReferences(
 	source: string,
 	target: string,
 	folder: string,
@@ -175,13 +175,14 @@ async function projectOpenCodeReferences(
 
 // A prewarmed Pod keeps this directory mounted while its Worker publishes the snapshot.
 const nativeProjects = ["claude", "codex", "opencode", "pi"] as const;
-type NativeProject = (typeof nativeProjects)[number] | "opencode-paseo";
-async function projectInstructions(root: string, template: NativeProject) {
-	const filename = template === "claude" ? "CLAUDE.md" : "AGENTS.md";
-	const folder = join(
-		root,
-		template === "opencode-paseo" ? "opencode-project" : `${template}-project`,
-	);
+type NativeProject =
+	| (typeof nativeProjects)[number]
+	| { withSkillReferences: "opencode" | "pi" };
+async function projectInstructions(root: string, selection: NativeProject) {
+	const project =
+		typeof selection === "string" ? selection : selection.withSkillReferences;
+	const filename = project === "claude" ? "CLAUDE.md" : "AGENTS.md";
+	const folder = join(root, `${project}-project`);
 	await mkdir(folder, { recursive: true });
 	const published = join(root, "published");
 	const files = join(published, "files");
@@ -202,8 +203,8 @@ async function projectInstructions(root: string, template: NativeProject) {
 		const target = join(folder, ".agents", "skills", entry.name);
 		await mkdir(target, { recursive: true });
 		await linkPublishedFile(path, join(target, "SKILL.md"));
-		if (template === "opencode-paseo")
-			await projectOpenCodeReferences(
+		if (typeof selection !== "string")
+			await projectSkillReferences(
 				join(source, entry.name),
 				target,
 				entry.name,
@@ -223,7 +224,10 @@ async function projectInstructions(root: string, template: NativeProject) {
 					}),
 					{ flag: "wx", mode: 0o444 },
 				);
-				await rename(temp, join(folder, ".agents", "opencode-references.json"));
+				await rename(
+					temp,
+					join(folder, ".agents", `${project}-references.json`),
+				);
 			} finally {
 				await rm(temp, { force: true });
 			}
@@ -312,8 +316,9 @@ if (
 	);
 	const [sandboxId = "", digest, option] = process.argv.slice(project ? 3 : 2);
 	const nativeProject =
-		project === "opencode" && option === "--skill-references"
-			? "opencode-paseo"
+		option === "--skill-references" &&
+		(project === "opencode" || project === "pi")
+			? { withSkillReferences: project }
 			: project;
 	await writeFile(
 		"/dev/termination-log",
