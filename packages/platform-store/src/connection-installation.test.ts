@@ -22,7 +22,10 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
-import { seedSessionSandboxFixture } from "./session-sandbox.fixture.js";
+import {
+	seedClaudeSessionDeploymentFixture,
+	seedSessionSandboxFixture,
+} from "./session-sandbox.fixture.js";
 
 let database: PostgresTestDatabase;
 let client: ReturnType<typeof postgres>;
@@ -133,6 +136,29 @@ afterAll(async () => {
 	await client?.end();
 	await database?.stop();
 });
+it("refuses a new statically configured installation for the original Claude SDK Session", async () => {
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	try {
+		const producer = createConnectionInstallationAuthorizationV1({ store });
+		await expect(
+			producer.execute({
+				...request,
+				command: "begin",
+				executionId: "execution-a",
+			}),
+		).rejects.toMatchObject({ code: "unsupported_session" });
+		expect(
+			await client`select id from platform.connection_installation_commands`,
+		).toHaveLength(0);
+	} finally {
+		await client`delete from platform.outbox_items where operation='conversation.sandbox.reconcile.v1' and scope_id='conversation-a'`;
+	}
+});
+
 it("serializes concurrent begin and confirms the same persisted revision", async () => {
 	const producer = createConnectionInstallationAuthorizationV1({ store });
 	const [a, b] = await Promise.all([
