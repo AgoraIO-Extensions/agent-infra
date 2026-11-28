@@ -2027,7 +2027,9 @@ console.log(JSON.stringify(JSON.parse(fs.readFileSync(process.env.TEST_VALUES))[
 const names=["agent-runtime-host","agent-runtime-codex","agent-runtime-claude","agent-runtime-opencode","agent-runtime-pi","custom-agent-base"];
 const platform=["web","platform-api","platform-worker","enterprise-directory-sync"], stem=["published-indexes","published-platform-indexes"];
 const output=v=>console.log(JSON.stringify(v));
-if(a[0]==="api"&&a.at(-1).includes("/attempts/"))output({id:Number(process.env.PUBLISH_RUN_ID),run_attempt:1,status:"completed",conclusion:"success",repository:{full_name:repo},head_repository:{full_name:repo},path:".github/workflows/publish-images.yml",event:"workflow_dispatch",head_branch:"main",display_title:"workflow_dispatch | publish-images | main | "+sha});
+if(a[0]==="api"&&a.at(-1).includes("/attempts/"))output({id:Number(process.env.PUBLISH_RUN_ID),workflow_id:17,run_attempt:1,status:"completed",conclusion:"success",repository:{full_name:repo},head_repository:{full_name:repo},path:".github/workflows/publish-images.yml",event:"workflow_dispatch",head_branch:"main",display_title:"workflow_dispatch | publish-images | main | "+sha});
+else if(a[0]==="api"&&a.at(-1).endsWith("/actions/workflows/publish-images.yml"))output({id:17,path:".github/workflows/publish-images.yml"});
+else if(a[0]==="api"&&a.at(-1).endsWith("/git/ref/heads/main"))output({ref:"refs/heads/main",object:{type:"commit",sha:${JSON.stringify(current)}}});
 else if(a[0]==="api"&&a.at(-1).includes("compare/"))output({status:"ahead"});
 else if(a[0]==="api"&&a.at(-1).includes("/artifacts"))output([{artifacts:stem.map(s=>({name:s+"-"+sha+"-1",expired:false,size_in_bytes:300}))}]);
 else if(a[0]==="run"&&a[1]==="download"){const s=stem.find(s=>a[a.indexOf("--name")+1]===s+"-"+sha+"-1"),dir=a[a.indexOf("--dir")+1];fs.mkdirSync(dir,{recursive:true});
