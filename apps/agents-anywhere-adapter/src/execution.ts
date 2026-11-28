@@ -249,10 +249,6 @@ export async function executionResult(
 		sessionRef: row.session,
 		workspace: workspace(row.confirmed_cwd),
 	};
-	if (current.state?.status === "error" || current.state?.status === "blocked")
-		return ExternalRuntimeResult.parse({ ...context, status: "failed" });
-	if (current.state?.status !== "idle")
-		return ExternalRuntimeResult.parse({ ...context, status: "running" });
 	// Walk back to this execution's original user message. A later native turn must never supply its reply.
 	let page = current.timeline;
 	let before = Number.POSITIVE_INFINITY;
@@ -295,21 +291,32 @@ export async function executionResult(
 			i.source.clientMessageId === request.executionId,
 	);
 	const text: string[] = [];
+	let laterTurn = false;
 	if (index >= 0) {
 		for (const entry of messages.slice(index + 1)) {
 			if (entry.type !== "message") continue;
-			if (entry.role === "user") break;
+			if (entry.role === "user") {
+				laterTurn = true;
+				break;
+			}
 			if (entry.role === "assistant" && entry.status === "done") {
 				const content = z.object({ text: z.string() }).safeParse(entry.content);
 				if (content.success && content.data.text) text.push(content.data.text);
 			}
 		}
 	}
-	return text.length
-		? ExternalRuntimeResult.parse({
-				...context,
-				status: "completed",
-				text: text.join("\n"),
-			})
-		: ExternalRuntimeResult.parse({ ...context, status: "running" });
+	if (text.length && (laterTurn || current.state?.status === "idle"))
+		return ExternalRuntimeResult.parse({
+			...context,
+			status: "completed",
+			text: text.join("\n"),
+		});
+	const failed =
+		index >= 0 &&
+		!laterTurn &&
+		(current.state?.status === "error" || current.state?.status === "blocked");
+	return ExternalRuntimeResult.parse({
+		...context,
+		status: failed ? "failed" : "running",
+	});
 }

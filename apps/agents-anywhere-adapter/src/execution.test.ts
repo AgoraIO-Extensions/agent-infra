@@ -237,3 +237,25 @@ it("preserves uncertain native writes across retries", async () => {
 		),
 	).toHaveLength(1);
 });
+
+it.each(["running", "error", "blocked"])(
+	"keeps the original reply when a later native turn is %s",
+	async (status) => {
+		const f = fixture();
+		const send = api(f.upstream);
+		expect(
+			(await send("/v1/executions", { ...context, text: "input" })).status,
+		).toBe(200);
+		f.state.status = status;
+		const read = async () =>
+			(await send("/v1/executions/result", context)).json();
+		expect(await read()).toMatchObject({ status: "completed", text: "reply" });
+		// No confirmed message in our turn. The later error or reply has no matching clientMessageId.
+		f.items.splice(1, 1);
+		expect(await read()).toMatchObject({ status: "running" });
+		f.items.splice(1);
+		expect(await read()).toMatchObject({
+			status: status === "running" ? "running" : "failed",
+		});
+	},
+);

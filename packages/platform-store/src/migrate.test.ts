@@ -3223,6 +3223,13 @@ describe("published Relay authority migration", () => {
 				"session_sandbox_executor_promotions:session_sandbox_executor_promotion_unique",
 				"session_sandbox_executor_promotions:session_sandbox_executor_promotions_pkey",
 			);
+			expectedDelta.columns.push(
+				"conversations:personal_runtime_target",
+				"conversation_executions:personal_runtime_target",
+				"conversation_executions:personal_submit_fence",
+				"conversation_executions:personal_session_ref",
+				"conversation_executions:personal_workspace_ref",
+			);
 			// 0101: provider configuration, discovery outbox and admission binding.
 			expectedDelta.columns.push(
 				"conversation_executions:external_service_id",

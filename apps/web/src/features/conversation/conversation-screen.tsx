@@ -396,7 +396,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 					conversationId: id,
 					text: draft,
 					send: intent.send && draft.trim() !== "",
-					...(model ? { model } : {}),
+					...(model && !personalRuntime ? { model } : {}),
 				});
 				setNewDraft("");
 				setNewModel(undefined);
@@ -405,7 +405,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 			setInternalHistory(false);
 			onConversationChange(id);
 		},
-		[onConversationChange],
+		[onConversationChange, personalRuntime],
 	);
 	// 页头「新会话」一步创建会话并进入可输入的 composer（设计 new-chat）。
 	const creation = useCreateConversation({
@@ -438,7 +438,19 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 		queryClient.removeQueries({ queryKey, exact: true });
 		deniedCallback.current?.();
 	}, [denied, queryClient, queryKey]);
-	const agent = agentQuery.data;
+	const observedAgent = agentQuery.data;
+	// 外接设备由供应方管理模型，平台对话不向托管 Runtime 读取模型目录或保存模型选择。
+	const agent =
+		(personalRuntime || (ownerId && binding.isPending)) &&
+		observedAgent?.capabilities.modelSelection
+			? {
+					...observedAgent,
+					capabilities: {
+						...observedAgent.capabilities,
+						modelSelection: false,
+					},
+				}
+			: observedAgent;
 	// 已显示 Agent 之后，轮询或后台重读读到不可重试的失败（404 等其余 HTTP、响应无效）同样换成读取失败卡，
 	// 与 /agents/:id 一致（#3387、#3433 N15-04）：TanStack Query 保留上一次的 Agent，不能据此继续显示工作区。
 	// 401 / 403 由上面的闭锁接手；可重试的失败（503、网络中断）继续显示工作区。「刷新 Agent 状态」的失败

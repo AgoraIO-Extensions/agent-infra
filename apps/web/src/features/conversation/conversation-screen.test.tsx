@@ -341,6 +341,68 @@ describe("functional conversation screen", () => {
 		});
 	});
 
+	it("submits a personal message through a custom Agent with an unavailable hosted model catalog", async () => {
+		const { requests } = setup(
+			(request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({
+						...agent,
+						source: {
+							kind: "custom",
+							interactionMode: "platform-adapter",
+							imageReference: "example.test/agent:v1",
+						},
+						serviceAvailability: "starting",
+						capabilities: { ...agent.capabilities, modelSelection: true },
+					});
+				if (path === "/api/v2/agents/agent-1/personal-runtime")
+					return Response.json({
+						revision: 1,
+						services: ["macs"],
+						target: {
+							serviceId: "macs",
+							deviceRef: "mac-2",
+							runtimeRef: "codex",
+							deviceName: "QA Mac",
+							runtimeName: "Codex",
+						},
+					});
+				if (path.endsWith("/messages") && request.method === "POST")
+					return receipt();
+				if (path.endsWith("/model-selection"))
+					return new Response(null, { status: 503 });
+			},
+			{
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		const input = await composer();
+		fireEvent.change(input, { target: { value: "controlled personal task" } });
+		const send = screen.getByRole("button", {
+			name: "发送",
+		}) as HTMLButtonElement;
+		await waitFor(() => expect(send.disabled).toBe(false));
+		fireEvent.click(send);
+		await waitFor(() =>
+			expect(
+				requests.filter(
+					(request) =>
+						request.method === "POST" &&
+						new URL(request.url).pathname.endsWith("/messages"),
+				),
+			).toHaveLength(1),
+		);
+		expect(
+			requests.some((request) =>
+				new URL(request.url).pathname.endsWith("/model-selection"),
+			),
+		).toBe(false);
+	});
+
 	it("keeps a discovered Pi command visible with its hint and sends zero requests on selection or submit", async () => {
 		const { requests } = setup((request) => {
 			const url = new URL(request.url);

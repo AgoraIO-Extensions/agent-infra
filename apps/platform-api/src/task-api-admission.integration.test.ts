@@ -197,6 +197,10 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 				queued: true,
 			},
 		]);
+		expect(
+			(await cancel(task, "user", "finish-personal-first-turn")).status,
+		).toBe(202);
+		expect(await submit("user", "personal-device-task")).toEqual(task);
 		const nextTurn = await request(
 			`/api/v1/agents/${configuration.agentId}/tasks`,
 			"user",
