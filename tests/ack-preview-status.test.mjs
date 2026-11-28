@@ -152,6 +152,23 @@ test("missing or pending state and terminating namespaces do not advertise avail
 		{ slot: "p1", state: "terminating" },
 	);
 });
+test("an initializing namespace is incomplete before its reader RoleBinding exists", (t) => {
+	const initializing = {
+		metadata: {
+			...namespace.metadata,
+			labels: {
+				...namespace.metadata.labels,
+				"agent-infra.agora.io/preview-status": "initializing",
+			},
+		},
+	};
+	const { result, calls } = run(t, {
+		namespace: initializing,
+		secret: "forbidden",
+	});
+	assert.deepEqual(result, { slot: "p1", state: "incomplete" });
+	assert.equal(calls.length, 1);
+});
 test("authorization errors, foreign namespaces, malformed identities and races fail closed without leaking raw stderr", (t) => {
 	for (const state of [
 		{ namespace: {} },

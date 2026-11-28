@@ -49,6 +49,8 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (current === undefined) return { slot: "p1", state: "empty" };
 		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
 		if (current.deletionTimestamp) return { slot: "p1", state: "terminating" };
+		if (current.labels["agent-infra.agora.io/preview-status"] === "initializing")
+			return { slot: "p1", state: "incomplete" };
 		const marker = readMarker();
 		if (!marker) return { slot: "p1", state: "incomplete" };
 		if (marker.metadata.name !== secretName || marker.metadata.namespace !== namespace || !marker.metadata.resourceVersion) throw new Error();

@@ -70,7 +70,9 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		const deployed = history.filter(row => row.status === "deployed");
 		if (deployed.length !== 1 || history.some(row => row.status.startsWith("pending-") || row.status === "uninstalling")) throw new Error();
 		const revision = deployed[0]!.revision;
-		if (!Number.isSafeInteger(revision) || revision < 1) throw new Error();
+		// A timed-out Helm rollback can leave newer workloads behind even when an older revision still says deployed.
+		if (!Number.isSafeInteger(revision) || revision < 1 ||
+			history.some(row => !Number.isSafeInteger(row.revision) || row.revision > revision)) throw new Error();
 		const values = JSON.parse(client("helm", ["get", "values", release, "-n", namespace, "--revision", String(revision), "-o", "json"]));
 		if (values?.bootstrap?.databaseOnly === true) throw new Error();
 		const origin = values.previewSlot;

@@ -209,18 +209,22 @@ test("GitHub main-qualified attempt paths permit recovery while other paths and 
 		}
 	}
 });
-test("failed latest attempt can leave an older deployed revision, but pending, bootstrap and unreadable history cannot establish one", (t) => {
-	const ok = fixture(
-		t,
-		[
-			{ revision: 6, status: "deployed" },
-			{ revision: 7, status: "failed" },
-		],
-		{ 6: { previewSlot: old } },
-	);
-	ok.run("reconcile");
-	assert.equal(ok.marker.revision, "6");
+test("newer failed Helm revisions, pending operations, bootstrap and unreadable history cannot establish the live source", (t) => {
 	for (const [history, values] of [
+		[
+			[
+				{ revision: 6, status: "deployed" },
+				{ revision: 7, status: "failed" },
+			],
+			{ 6: { previewSlot: old } },
+		],
+		[
+			[
+				{ revision: 7, status: "failed" },
+				{ revision: 6, status: "deployed" },
+			],
+			{ 6: { previewSlot: old } },
+		],
 		[
 			[
 				{ revision: 6, status: "deployed" },

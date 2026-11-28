@@ -260,7 +260,7 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 维护者可从受保护的 `main` 手动运行 `Preview status` 查询 `p1`。槽位 namespace 不存在时返回
 `empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
 创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
-部署写入期间或缺少槽位记录时返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
+部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
 OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
 两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
 升级时，保留已签收的版本与回执。
