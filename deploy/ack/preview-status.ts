@@ -46,15 +46,33 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			if (object && !object.metadata) throw new Error();
 			return object?.metadata;
 		};
-		const readMarker = () => get("secret", secretName, "-n", namespace, "--ignore-not-found", "-o", "json");
 		const current = readNamespace();
 		if (current === undefined) return { slot: "p1", state: "empty" };
 		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
 		if (current.deletionTimestamp) return { slot: "p1", state: "terminating" };
 		if (current.labels["agent-infra.agora.io/preview-status"] === "initializing")
 			return { slot: "p1", state: "incomplete" };
-		const marker = readMarker();
-		if (!marker) return { slot: "p1", state: "incomplete" };
+		function namespaceTransition(): "terminating" | "empty" | undefined {
+			const live = readNamespace();
+			if (!live) return "empty";
+			if (live.name !== namespace || live.uid !== current?.uid || live.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
+			if (live.deletionTimestamp) return "terminating";
+		}
+		function readMarker() {
+			let object;
+			try {
+				object = get("secret", secretName, "-n", namespace, "--ignore-not-found", "-o", "json");
+			} catch {
+				// Deletion may have removed the reader's RoleBinding between the two named reads.
+				const state = namespaceTransition();
+				if (state) return { state } as const;
+				throw new Error();
+			}
+			return object ? { object } as const : { state: namespaceTransition() ?? "incomplete" } as const;
+		}
+		const first = readMarker();
+		if (!first.object) return { slot: "p1", state: first.state };
+		const marker = first.object;
 		if (marker.metadata.name !== secretName || marker.metadata.namespace !== namespace || !marker.metadata.resourceVersion) throw new Error();
 		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
 		if (["changing", "initializing"].includes(field("state"))) return { slot: "p1", state: "incomplete" };
@@ -81,12 +99,11 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			complete = false;
 		}
 		// Reject a sample crossing a deployment, namespace recreation or destroy.
-		const finalNamespace = readNamespace();
-		if (current.uid !== finalNamespace?.uid || finalNamespace?.name !== namespace ||
-			finalNamespace.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
-		if (finalNamespace.deletionTimestamp) return { slot: "p1", state: "terminating" };
-		const finalMarker = readMarker();
-		if (!finalMarker) return { slot: "p1", state: "incomplete" };
+		const last = readMarker();
+		if (!last.object) return { slot: "p1", state: last.state };
+		const transition = namespaceTransition();
+		if (transition) return { slot: "p1", state: transition };
+		const finalMarker = last.object;
 		if (finalMarker.metadata.name !== secretName || finalMarker.metadata.namespace !== namespace) throw new Error();
 		if (marker.metadata.resourceVersion !== finalMarker.metadata.resourceVersion) {
 			const state = Buffer.from(finalMarker.data?.state ?? "", "base64").toString("utf8");
@@ -107,7 +124,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 	}
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main || (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
 	try {
 		const receipt = main(process.argv[2] ?? "", process.env);
 		console.log(JSON.stringify(receipt));
