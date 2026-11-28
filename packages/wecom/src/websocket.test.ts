@@ -546,6 +546,81 @@ it("adds a zero-width change when the final text matches the last intermediate f
 		{ content: "累计答案\u200b", finish: true },
 	]);
 });
+it.each([
+	{ accepted: "A", final: "A", expected: "A\u200b" },
+	{ accepted: null, final: "B", expected: "B" },
+])(
+	"compares final $final with the last accepted content after a rejected update",
+	async ({ accepted, final, expected }) => {
+		let instant = Date.now();
+		const s = await setup({ now: () => new Date(instant) });
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const route = { scope: message, replyHandle: message.replyHandle };
+		const contents: string[] = [];
+		s.socket.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			const { content, finish } = frame.body.stream;
+			contents.push(content);
+			instant += 2000;
+			s.socket.send(
+				JSON.stringify({
+					headers: frame.headers,
+					errcode: !finish && content === "B" ? 40008 : 0,
+				}),
+			);
+		});
+		if (accepted) {
+			expect(await s.adapter.acknowledge({ ...route, text: accepted })).toBe(
+				"sent",
+			);
+		}
+		await s.adapter.sender.update({
+			...route,
+			text: "B",
+			prepare: async () => true,
+		});
+		await expect.poll(() => contents.at(-1)).toBe("B");
+		expect(await s.adapter.sender.send({ ...route, text: final })).toBe("sent");
+		expect(contents).toEqual(
+			accepted ? [accepted, "B", expected] : ["B", expected],
+		);
+	},
+);
+it.each([0, 40008])(
+	"compares rendered progress before reserving a frame after ACK %i",
+	async (firstErrcode) => {
+		let instant = Date.now();
+		const s = await setup({ now: () => new Date(instant) });
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const route = { scope: message, replyHandle: message.replyHandle };
+		let writes = 0;
+		const frames = provider(s.socket, () => {
+			instant += 2000;
+			return { errcode: ++writes === 1 ? firstErrcode : 0 };
+		});
+		const prefix = `${"文".repeat(6825)}ab`;
+		expect(await s.adapter.acknowledge({ ...route, text: `${prefix}甲` })).toBe(
+			firstErrcode ? "failed" : "sent",
+		);
+		const prepare = vi.fn(async () => true);
+		expect(
+			await s.adapter.sender.update({ ...route, text: `${prefix}乙`, prepare }),
+		).toBe("queued");
+		expect(await s.adapter.sender.send({ ...route, text: "业务终态" })).toBe(
+			"sent",
+		);
+		expect(prepare).toHaveBeenCalledTimes(firstErrcode ? 1 : 0);
+		expect(frames).toHaveLength(firstErrcode ? 3 : 2);
+	},
+);
 it("adds a zero-width change when the final text matches the processing acknowledgement", async () => {
 	const s = await setup();
 	await s.authenticate();

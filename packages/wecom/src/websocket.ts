@@ -339,7 +339,7 @@ export function createWecomWebSocketV1(options: {
 			running: boolean;
 			sentAt: number;
 			intermediateFrames: number;
-			lastSentText: string | null;
+			lastAcceptedText: string | null;
 			acknowledgementUnknown: boolean;
 			readonly expiresAt: number;
 			readonly scope: WecomScopeV1;
@@ -383,7 +383,7 @@ export function createWecomWebSocketV1(options: {
 				running: false,
 				sentAt: 0,
 				intermediateFrames: 0,
-				lastSentText: null,
+				lastAcceptedText: null,
 				acknowledgementUnknown: false,
 				expiresAt,
 				scope: route.scope,
@@ -460,6 +460,9 @@ export function createWecomWebSocketV1(options: {
 					drop();
 					return;
 				}
+				// 保留同正文 final 的零宽字符预算；可见进度未变时无需预留持久帧序号。
+				const content = truncateUtf8V1(frame.text, 20_477);
+				if (frame.prepare && content === stream.lastAcceptedText) continue;
 				let ready = !frame.prepare;
 				if (frame.prepare)
 					try {
@@ -477,8 +480,6 @@ export function createWecomWebSocketV1(options: {
 					frame.settle?.("failed");
 					continue;
 				}
-				// Reserve a UTF-8 zero-width character for a same-content final.
-				const content = truncateUtf8V1(frame.text, 20_477);
 				let pending: ReturnType<typeof client.replyStream>;
 				try {
 					pending = client.replyStream(
@@ -496,15 +497,12 @@ export function createWecomWebSocketV1(options: {
 				try {
 					const ack = await pending;
 					frame.settle?.(ack.errcode === 0 ? "sent" : "unknown");
-					stream.lastSentText = content;
+					stream.lastAcceptedText = content;
 					if (frameCountsAgainstBudget(frame)) {
 						stream.intermediateFrames++;
 					}
 				} catch (error) {
 					frame.settle?.(providerRejected(error) ? "failed" : "unknown");
-					// A request was sent even when its ACK is unknown. Count it against
-					// the bounded intermediate budget and retain unknown semantics.
-					stream.lastSentText = content;
 					if (!providerRejected(error)) {
 						// The SDK correlates ACKs by req_id only. After an unknown ACK,
 						// a later frame could be falsely confirmed by this frame's late ACK.
@@ -894,7 +892,7 @@ export function createWecomWebSocketV1(options: {
 				(() => {
 					const stream = streams.get(ws.requestId);
 					if (
-						stream?.lastSentText === content &&
+						stream?.lastAcceptedText === content &&
 						Buffer.byteLength(content) + Buffer.byteLength("\u200b") <= 20_480
 					)
 						return `${content}\u200b`;
