@@ -81,6 +81,7 @@ import {
 	createSessionSandboxWorkloadAdapterV1,
 	hasSessionSandboxIdentityV1,
 	isNativeMetadataWorkerOriginV1,
+	isOwnedCoreSessionPodV1,
 	nativeProjectTemplate,
 	SessionExecutorStartupExpiredV1,
 	type SessionSandboxAllocationV1,
@@ -2269,6 +2270,17 @@ export function createProductionSessionSandboxReceiverV1(
 				(allocation.podController && livePod.metadata?.uid !== recordedPod.uid)
 			) {
 				signal.throwIfAborted();
+				if (livePod) {
+					const sandbox = previous.find(
+						(resource) => resource.kind === "Sandbox",
+					);
+					if (
+						!sandbox ||
+						recordedPod.controllerUid !== sandbox.uid ||
+						!isOwnedCoreSessionPodV1(livePod, allocation, sandbox)
+					)
+						throw new WorkloadKubernetesError("conflict");
+				}
 				return {
 					status: "unknown" as const,
 					failureCode: "sandbox.pod_lost" as const,
