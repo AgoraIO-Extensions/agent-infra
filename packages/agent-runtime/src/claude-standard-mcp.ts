@@ -1,6 +1,7 @@
 import {
 	createSdkMcpServer,
 	type McpSdkServerConfigWithInstance,
+	type SdkMcpToolDefinition,
 	tool as sdkTool,
 } from "@anthropic-ai/claude-agent-sdk";
 import { type ZodTypeAny, z } from "zod";
@@ -193,6 +194,21 @@ function resultToCallToolResult(result: StandardMcpResult) {
 	};
 }
 
+function registerConnectionServer(
+	tools: SdkMcpToolDefinition[],
+	queryToolNames?: Set<string>,
+) {
+	const server = createSdkMcpServer({
+		name: "agent-infra-connection",
+		version: "1",
+		tools,
+		alwaysLoad: true,
+	});
+	for (const tool of tools)
+		queryToolNames?.add(`mcp__connection__${tool.name}`);
+	return server;
+}
+
 /**
  * §13.5.6: the declared tools of an Execution that has no usable
  * installation. Every call answers the fixed refusal and sends nothing to
@@ -202,6 +218,7 @@ export function createClaudeConnectionRefusalMcpServer(options: {
 	declared: DynamicConnectionClientV1["declared"];
 	refusal: keyof typeof dynamicConnectionRefusalsV1;
 	onRefused?: (toolName: string) => Promise<void>;
+	queryToolNames?: Set<string>;
 }): McpSdkServerConfigWithInstance {
 	const namespace = declaredConnectionDefinitions(options.declared)[0];
 	if (!namespace) unavailable();
@@ -220,17 +237,13 @@ export function createClaudeConnectionRefusalMcpServer(options: {
 			{ alwaysLoad: true },
 		);
 	});
-	return createSdkMcpServer({
-		name: "agent-infra-connection",
-		version: "1",
-		tools,
-		alwaysLoad: true,
-	});
+	return registerConnectionServer(tools, options.queryToolNames);
 }
 
 export function createClaudeStandardMcpServer(options: {
 	client: StandardMcpClient;
 	operation: (toolName: string) => StandardMcpOperation;
+	queryToolNames?: Set<string>;
 }): McpSdkServerConfigWithInstance {
 	const namespace = options.client.toolDefinitions.find(
 		(entry) => entry.name === "connection",
@@ -258,10 +271,5 @@ export function createClaudeStandardMcpServer(options: {
 			{ alwaysLoad: true },
 		);
 	});
-	return createSdkMcpServer({
-		name: "agent-infra-connection",
-		version: "1",
-		tools,
-		alwaysLoad: true,
-	});
+	return registerConnectionServer(tools, options.queryToolNames);
 }
