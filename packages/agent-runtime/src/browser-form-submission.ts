@@ -1,4 +1,79 @@
+import { createHash } from "node:crypto";
+import type { FileDescriptorV1 } from "@agent-infra/contracts/files";
 import type { Locator, Page, Request } from "playwright-core";
+
+export class BrowserActionRejectedError extends Error {
+	readonly code: string;
+	constructor(code: string) {
+		super(code);
+		this.code = code;
+	}
+}
+
+export type BrowserFormFile = Readonly<{
+	field: string;
+	descriptor: FileDescriptorV1;
+	revalidate(): void;
+}>;
+
+export function revalidateFormFiles(files: readonly BrowserFormFile[]) {
+	try {
+		for (const file of files) file.revalidate();
+	} catch {
+		throw new BrowserActionRejectedError("BROWSER_UPLOAD_FILE_UNAUTHORIZED");
+	}
+}
+
+export function isMultipartForm(contentType: string): boolean {
+	return (
+		contentType.split(";", 1)[0]?.trim().toLowerCase() === "multipart/form-data"
+	);
+}
+
+/** Return the exact multipart entity checked against the file grants, so Chromium sends those same bytes. */
+export async function verifiedFormPostBody(
+	contentType: string,
+	body: Buffer | null,
+	expectedFiles: readonly BrowserFormFile[],
+	requireAll = true,
+): Promise<Buffer | undefined> {
+	const denied = () =>
+		new BrowserActionRejectedError("BROWSER_UPLOAD_FILE_UNAUTHORIZED");
+	if (!isMultipartForm(contentType)) {
+		if (requireAll && expectedFiles.length) throw denied();
+		return;
+	}
+	if (!body) throw denied();
+	const form = await new Response(new Uint8Array(body), {
+		headers: { "content-type": contentType },
+	})
+		.formData()
+		.catch(() => {
+			throw denied();
+		});
+	const remaining = [...expectedFiles];
+	const matched: BrowserFormFile[] = [];
+	for (const [field, file] of form) {
+		if (typeof file === "string" || (file.name === "" && file.size === 0))
+			continue;
+		const hash = createHash("sha256");
+		for await (const chunk of file.stream()) hash.update(chunk);
+		const digest = hash.digest("hex");
+		const index = remaining.findIndex(
+			({ field: name, descriptor }) =>
+				name === field &&
+				descriptor.name === file.name &&
+				descriptor.sizeBytes === file.size &&
+				descriptor.mediaType === file.type &&
+				descriptor.sha256 === digest,
+		);
+		if (index < 0) throw denied();
+		matched.push(...remaining.splice(index, 1));
+	}
+	if (requireAll && remaining.length) throw denied();
+	revalidateFormFiles(matched);
+	return body;
+}
 
 export type BrowserFormReceipt = Readonly<{ location: string; etag: string }>;
 /** Read only the resource identified by the observed 201, in Chromium's original network and cookie context. */
@@ -170,22 +245,51 @@ export function creationReceipt(
 /** Chromium restricts the one approved POST across its redirect boundary. */
 export function browserFormSubmissions() {
 	let permit:
-		| { page: Page; url: string; revalidate?: () => void; consumed: boolean }
+		| {
+				page: Page;
+				url: string;
+				files: readonly BrowserFormFile[];
+				revalidate?: () => void;
+				reject(error: Error): void;
+				claimed: boolean;
+				consumed: boolean;
+		  }
 		| undefined;
 	return {
-		consume(request: Request) {
+		async consume(
+			request: Request,
+		): Promise<{ postData?: Buffer } | undefined> {
+			const current = permit;
 			if (
-				!permit ||
-				permit.consumed ||
+				!current ||
+				current.claimed ||
 				request.method() !== "POST" ||
-				request.url() !== permit.url ||
+				request.url() !== current.url ||
 				!request.isNavigationRequest() ||
-				request.frame() !== permit.page.mainFrame()
+				request.frame() !== current.page.mainFrame()
 			)
-				return false;
-			permit.revalidate?.();
-			permit.consumed = true;
-			return true;
+				return;
+			current.claimed = true;
+			try {
+				const body = await verifiedFormPostBody(
+					request.headers()["content-type"] ?? "",
+					request.postDataBuffer(),
+					current.files,
+				);
+				if (permit !== current) return;
+				current.revalidate?.();
+				current.consumed = true;
+				return body ? { postData: body } : {};
+			} catch (error) {
+				current.reject(
+					error instanceof Error
+						? error
+						: new BrowserActionRejectedError(
+								"BROWSER_UPLOAD_FILE_UNAUTHORIZED",
+							),
+				);
+				return;
+			}
 		},
 		async submit(
 			page: Page,
@@ -196,6 +300,7 @@ export function browserFormSubmissions() {
 			revalidate?: () => void,
 			observed?: (receipt: BrowserFormReceipt) => Promise<void>,
 			selectedFile?: () => Promise<boolean>,
+			files: readonly BrowserFormFile[] = [],
 		) {
 			if (
 				permit ||
@@ -204,7 +309,19 @@ export function browserFormSubmissions() {
 				throw new Error("BROWSER_FORM_TARGET_STALE");
 			const session = await page.context().newCDPSession(page);
 			const response = Promise.withResolvers<BrowserFormReceipt | undefined>();
-			const current = { page, url, revalidate, consumed: false };
+			let blocked: Error | undefined;
+			const current = {
+				page,
+				url,
+				revalidate,
+				files,
+				claimed: false,
+				consumed: false,
+				reject(error: Error) {
+					blocked = error;
+					response.resolve(undefined);
+				},
+			};
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			let interceptionEnded = false;
 			let postRequested = false;
@@ -260,17 +377,31 @@ export function browserFormSubmissions() {
 				revalidate?.();
 				if (permit) throw new Error("BROWSER_ACTION_CONCURRENCY_LIMIT");
 				permit = current;
-				timer = setTimeout(() => response.resolve(undefined), timeout);
-				await activate();
-				if (selectedFile && !current.consumed && !postRequested) {
+				timer = setTimeout(() => {
+					if (permit === current) permit = undefined;
+					response.resolve(undefined);
+				}, timeout);
+				try {
+					await activate();
+				} catch (error) {
+					throw blocked ?? error;
+				}
+				if (selectedFile && !current.claimed && !postRequested) {
 					const selected = await selectedFile();
 					// Close the one POST permit at the selection boundary. A later submission needs its own confirmation.
-					if (selected && !current.consumed && !postRequested) {
+					if (
+						selected &&
+						permit === current &&
+						!current.claimed &&
+						!postRequested
+					) {
 						permit = undefined;
 						return "file_selected" as const;
 					}
 				}
-				return await response.promise;
+				const receipt = await response.promise;
+				if (blocked) throw blocked;
+				return receipt;
 			} finally {
 				if (permit === current) permit = undefined;
 				clearTimeout(timer);

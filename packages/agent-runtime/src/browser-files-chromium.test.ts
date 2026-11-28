@@ -24,6 +24,7 @@ it
 	.each([
 		"automatic",
 		"explicit",
+		"operator submit",
 		"same document",
 		"changed document",
 		"expired file",
@@ -33,6 +34,7 @@ it
 	async (submission) => {
 		const root = await mkdtemp(join(tmpdir(), "browser-files-chromium-"));
 		const uploaded: Buffer[] = [];
+		const uploadedNames: string[] = [];
 		const sample = Buffer.from("synthetic browser file\n");
 		const download = Buffer.from("site generated data\n");
 		const server = createServer(async (request, response) => {
@@ -57,7 +59,9 @@ it
 					return;
 				}
 				uploaded.push(Buffer.from(await file.arrayBuffer()));
-				if (submission === "missing receipt") response.writeHead(200);
+				uploadedNames.push(file.name);
+				if (submission === "operator submit") response.writeHead(204);
+				else if (submission === "missing receipt") response.writeHead(200);
 				else
 					response.writeHead(201, { location: "/receipt", etag: '"sample-1"' });
 				response.end();
@@ -277,6 +281,7 @@ it
 				expect(replay.phase).toBe("unknown");
 				expect(reads).toBe(1);
 				expect(uploaded).toEqual([sample]);
+				expect(uploadedNames).toEqual([descriptor.name]);
 				return;
 			}
 			expect(selectedResult.phase).toBe("completed");
@@ -284,6 +289,27 @@ it
 				selectionRequest.abort();
 				expect(localSelected).toHaveBeenCalledOnce();
 				expect(uploaded).toEqual([]);
+				if (submission === "operator submit") {
+					const frame = await session.handoffPage!({ kind: "view" }, () => {});
+					const box = await page
+						.getByRole("button", { name: "Submit attachment" })
+						.boundingBox();
+					if (!box) throw new Error("submit button missing");
+					const previousChecks = checkGrant.mock.calls.length;
+					await session.handoffPage!(
+						{
+							kind: "click",
+							frameId: frame.frameId,
+							x: Math.floor(box.x + box.width / 2),
+							y: Math.floor(box.y + box.height / 2),
+						},
+						() => {},
+					);
+					expect(checkGrant.mock.calls.length).toBeGreaterThan(previousChecks);
+					expect(uploaded).toEqual([sample]);
+					expect(uploadedNames).toEqual([descriptor.name]);
+					return;
+				}
 				if (
 					submission === "same document" ||
 					submission === "changed document"
@@ -328,6 +354,7 @@ it
 			} else expect(localSelected).not.toHaveBeenCalled();
 			expect(reads).toBe(1);
 			expect(uploaded).toEqual([sample]);
+			expect(uploadedNames).toEqual([descriptor.name]);
 			const selected = await page
 				.locator("input")
 				.evaluate(async (input) => await input.files?.[0]?.text());
