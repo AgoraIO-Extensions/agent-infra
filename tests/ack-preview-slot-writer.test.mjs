@@ -432,8 +432,14 @@ test("the confirmed destroy writer retains certificate data and CAS records only
 
 test("only a ready slot accepts normal writers; accumulated object names survive interrupted and subsequent Helm writes", (t) => {
 	const f = fixture(t, [], {});
-	f.stage = "initializing";
-	assert.throws(() => f.run("changing"), /PREVIEW_/);
+	for (const stage of [undefined, "unknown", "initializing"]) {
+		f.stage = stage;
+		assert.throws(() => f.run("changing"), /PREVIEW_/);
+	}
+	assert.equal(
+		f.actions.some(([, ...args]) => args.includes("--patch-file")),
+		false,
+	);
 	f.stage = "ready";
 	const first = f.run("helm-start", f.run("changing"));
 	assert.equal(f.marker.freshDestroy, "true");
