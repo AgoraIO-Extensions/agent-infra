@@ -25,7 +25,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPiWorkspaceReadTool } from "./pi-image-read.js";
 import { createPiNativeShellTool } from "./pi-shell.js";
-import { piProjectReadTitle, piPublishedReadPath } from "./pi-tools.js";
+import {
+	piProjectReadTitle,
+	piPublishedReadPath,
+	piSettledEntryType,
+} from "./pi-tools.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
 import {
 	workspaceDirectoryAllowed,
@@ -332,6 +336,17 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 	if (connectionMcp)
 		pi.registerMcpServer("agent-infra-connection", connectionMcp);
 	if (browserMcp) pi.registerMcpServer("agent-infra-browser", browserMcp);
+	// Pi emits this after native compaction and any context-overflow continuation.
+	if (process.env.AGENT_INFRA_PI_TRACK_SETTLED === "true") {
+		let compactionAborted = false;
+		pi.on("session_compact_failed", (event) => {
+			compactionAborted = event.reason !== "manual" && event.aborted;
+		});
+		pi.on("agent_settled", () => {
+			pi.appendEntry(piSettledEntryType, { compactionAborted });
+			compactionAborted = false;
+		});
+	}
 	pi.on("session_start", async (_event, context) => {
 		context.ui.setTitle("agent-infra-policy-v1");
 	});

@@ -6,12 +6,130 @@ import { expect, it, vi } from "vitest";
 import type { RuntimeExternalActionAuthorization } from "./driver.js";
 import { openMessagesRuntimeDriverConformanceFixture } from "./messages-runtime-driver.test-support.js";
 
+it.each(["threshold", "length"] as const)(
+	"settles and restores a native %s compaction with independently authorized model operations",
+	async (reason) => {
+		const path = await mkdtemp(join(tmpdir(), "pi-auto-compact-"));
+		const authorize = vi.fn(
+			async (action: RuntimeExternalActionAuthorization) => {
+				if (authorize.mock.calls.length === 1)
+					for (let i = 1; i <= 3; i++)
+						await writeFile(
+							join(
+								path,
+								action.nativeSessionRef,
+								"workspace",
+								`section-${i}.txt`,
+							),
+							"synthetic workspace text\n".repeat(1850),
+						);
+				return {
+					relayKey: "synthetic-primary-credential",
+					revalidate: () => {},
+				};
+			},
+		);
+		const fixture = await openMessagesRuntimeDriverConformanceFixture(
+			path,
+			false,
+			"pi",
+			authorize,
+			"claude-opus-4-6",
+		);
+		try {
+			for (let i = 1; i <= 3; i++)
+				fixture.nextTool("read", { path: `section-${i}.txt` });
+			fixture.reportTextInputTokens(reason === "threshold" ? 190_000 : 800);
+			const { nativeSessionRef: ref } = await fixture.driver.execute({
+				schemaVersion: 2,
+				kind: "submit-turn",
+				agentId: "agent-a",
+				conversationId: "conversation-a",
+				sessionGeneration: 1,
+				executionId: "execution-a",
+				turnId: "turn-a",
+				operationId: "operation-a",
+				input: {
+					text: "Review the three sections in my workspace.",
+					attachments: [],
+				},
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "model-option-primary",
+					reasoningLevel: "high",
+				},
+			});
+			await fixture.finishNextText(
+				"Original answer.",
+				reason === "length" ? "max_tokens" : "end_turn",
+			);
+			fixture.reportTextInputTokens(800);
+			await fixture.finishNextText("Bound native summary.");
+			if (reason === "length") await fixture.finishNextText(" Continued.");
+			await vi.waitFor(
+				async () =>
+					expect(await fixture.driver.getStatus(ref, "execution-a")).toBe(
+						"completed",
+					),
+				{ timeout: 10_000 },
+			);
+			const events = await fixture.driver.replayEvents(ref, "execution-a");
+			expect(
+				events
+					.filter((e) => e.type === "text")
+					.map((e) => e.payload.delta)
+					.join(""),
+			).toBe(
+				reason === "length"
+					? "Original answer. Continued."
+					: "Original answer.",
+			);
+			const facts = events.flatMap((event) =>
+				event.type === "operation" && event.payload.kind === "model"
+					? [event.payload]
+					: [],
+			);
+			const grants = authorize.mock.calls.map(([action]) => action);
+			expect(grants).toHaveLength(reason === "length" ? 6 : 5);
+			expect(new Set(grants.map((g) => g.operationRef)).size).toBe(
+				grants.length,
+			);
+			expect(new Set(grants.map((g) => g.attemptRef)).size).toBe(grants.length);
+			for (const grant of grants) {
+				expect(grant).toMatchObject({
+					executionId: "execution-a",
+					nativeSessionRef: ref,
+				});
+				expect(
+					facts
+						.filter(
+							(f) =>
+								f.operationRef === grant.operationRef &&
+								f.attemptRef === grant.attemptRef,
+						)
+						.map((f) => f.phase),
+				).toEqual(["intent", "started", "completed"]);
+			}
+			await fixture.restart();
+			expect(await fixture.driver.getStatus(ref, "execution-a")).toBe(
+				"completed",
+			);
+			expect(authorize).toHaveBeenCalledTimes(grants.length);
+		} finally {
+			await fixture.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+	25_000,
+);
+
 it.each([false, true])(
 	"runs the pinned Pi CLI and recovers without replaying model calls (keyless: %s)",
 	async (keyless) => {
 		const path = await mkdtemp(join(tmpdir(), "pi-native-"));
 		const authorizeModelAction = vi.fn(
 			async (action: RuntimeExternalActionAuthorization) => ({
+				revalidate: () => {},
 				relayKey: `synthetic-${action.executionId === "execution-b" ? "alternate" : "primary"}-credential`,
 			}),
 		);
@@ -47,6 +165,16 @@ it.each([false, true])(
 					command.executionId,
 				),
 			).toBe("completed");
+			if (keyless) {
+				const settings = JSON.parse(
+					await readFile(
+						join(path, record.nativeSessionRef, "config/settings.json"),
+						"utf8",
+					),
+				);
+				expect(settings.compaction.enabled).toBe(true);
+				expect(settings.retry.enabled).toBe(false);
+			}
 			const before = await fixture.driver.replayEvents(
 				record.nativeSessionRef,
 				command.executionId,

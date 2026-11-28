@@ -21,7 +21,8 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 	primaryModel = "claude-opus-5",
 ) {
 	let loseResult = loseFirstResult;
-	let pendingTool: { name: string; input: Record<string, unknown> } | undefined;
+	const pendingTools: { name: string; input: Record<string, unknown> }[] = [];
+	let textInputTokens = 10;
 	const requests: Record<string, unknown>[] = [];
 	let calls = 0;
 	const selections: {
@@ -49,6 +50,7 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 					return;
 				}
 				calls++;
+				const tool = pendingTools.shift();
 				selections.push({
 					schemaVersion: 1,
 					modelOptionId:
@@ -69,13 +71,14 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 							content: [],
 							stop_reason: null,
 							stop_sequence: null,
-							usage: { input_tokens: 10, output_tokens: 0 },
+							usage: {
+								input_tokens: tool ? 10 : textInputTokens,
+								output_tokens: 0,
+							},
 						},
 					}),
 				);
-				if (pendingTool) {
-					const tool = pendingTool;
-					pendingTool = undefined;
+				if (tool) {
 					for (const event of [
 						{
 							type: "content_block_start",
@@ -196,9 +199,51 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 	}
 	decorate();
 	let closed = false;
+	function finishText(text: string, reason: "end_turn" | "max_tokens") {
+		for (const response of responses) {
+			for (const event of [
+				{
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "text", text: "" },
+				},
+				{
+					type: "content_block_delta",
+					index: 0,
+					delta: { type: "text_delta", text },
+				},
+				{ type: "content_block_stop", index: 0 },
+				{
+					type: "message_delta",
+					delta: { stop_reason: reason, stop_sequence: null },
+					usage: { output_tokens: 2 },
+				},
+				{ type: "message_stop" },
+			])
+				response.write(encode(event));
+			responses.delete(response);
+			response.end();
+		}
+	}
 	const fixture = {
 		nextTool(name: string, input: Record<string, unknown>) {
-			pendingTool = { name, input };
+			pendingTools.push({ name, input });
+		},
+		reportTextInputTokens(tokens: number) {
+			textInputTokens = tokens;
+		},
+		async finishNextText(
+			text: string,
+			reason: "end_turn" | "max_tokens" = "end_turn",
+		) {
+			await vi.waitFor(
+				() => {
+					if (!responses.size)
+						throw new Error("Waiting for next native model request");
+				},
+				{ timeout: 10_000 },
+			);
+			finishText(text, reason);
 		},
 		modelRequests: () => structuredClone(requests),
 		get driver() {
@@ -209,29 +254,7 @@ export async function openMessagesRuntimeDriverConformanceFixture(
 		submitWithPreStartEvent: async <T>(submit: () => Promise<T>) => submit(),
 		completeStopAsCancelled: () => {},
 		async completeStopAsCompleted() {
-			for (const response of responses) {
-				for (const event of [
-					{
-						type: "content_block_start",
-						index: 0,
-						content_block: { type: "text", text: "" },
-					},
-					{
-						type: "content_block_delta",
-						index: 0,
-						delta: { type: "text_delta", text: "synthetic completion" },
-					},
-					{ type: "content_block_stop", index: 0 },
-					{
-						type: "message_delta",
-						delta: { stop_reason: "end_turn", stop_sequence: null },
-						usage: { output_tokens: 2 },
-					},
-					{ type: "message_stop" },
-				])
-					response.write(encode(event));
-				response.end();
-			}
+			finishText("synthetic completion", "end_turn");
 			await vi.waitFor(
 				async () => {
 					for (const { command, ref } of commands)
