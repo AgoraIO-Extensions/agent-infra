@@ -771,6 +771,35 @@ function dispatch(
 }
 
 describe("personal Runtime dispatch", () => {
+	it("keeps personal recovery unknown until the existing wall-clock budget expires", async () => {
+		const store = new MemoryDispatchStore(
+			claim({ executionStatus: "unknown", recoveryElapsedMs: 9_999 }),
+		);
+		const h = setup({ store });
+		const run = createConversationDispatchUseCaseV1(
+			{
+				store,
+				runtimeHost: h.runtimeHost,
+				events: h.events,
+				authorization: {
+					authorize: vi.fn(() => {
+						throw Error("Unexpected hosted authorization");
+					}),
+				},
+				personalRuntime: async () => "unknown",
+			},
+			{ retryDelayMs: 0, recoveryBudgetMs: 10_000 },
+		);
+		expect(await dispatch(run)).toMatchObject({
+			outcome: "unknown",
+			retryScheduled: true,
+		});
+		expect(store.current.executionStatus).toBe("unknown");
+		store.current = { ...store.current, recoveryElapsedMs: 10_000 };
+		expect(await dispatch(run)).toMatchObject({ outcome: "rejected" });
+		expect(store.errorCode).toBe("RUNTIME_RECOVERY_TIMEOUT");
+		expect(store.outboxStatus).toBe("failed");
+	});
 	it.each([
 		["completed", "accepted"],
 		["denied", "rejected"],

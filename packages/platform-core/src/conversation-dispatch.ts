@@ -1051,6 +1051,8 @@ export function createConversationDispatchUseCaseV1(
 					await lease.stop();
 				}
 				if (outcome === "stale") return { schemaVersion: 1, outcome: "stale" };
+				if (outcome === "unknown" && recoveryExhausted(claim))
+					return reject(dependencies.store, claim, "RUNTIME_RECOVERY_TIMEOUT");
 				if (outcome === "denied" || outcome === "failed")
 					return reject(
 						dependencies.store,

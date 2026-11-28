@@ -3,6 +3,7 @@ import type {
 	ConversationDispatchClaimV1,
 	ConversationEventCommandV1,
 } from "@agent-infra/platform-core";
+import { PersonalRuntimeForbidden } from "@agent-infra/platform-store";
 import { describe, expect, it, vi } from "vitest";
 import { ExternalServiceHttpError } from "./external-service-client.js";
 import { createPersonalRuntimeDispatch } from "./personal-runtime-dispatch.js";
@@ -58,8 +59,10 @@ type Workspace = { status: "verified"; cwd: string } | { status: "unverified" };
 function fixture(
 	options: {
 		loseReceipt?: boolean;
+		submitStatus?: number;
 		targetVisible?: boolean;
 		replyExecution?: string;
+		answer?: string;
 		lookupStatus?: number;
 		workspace?: Workspace;
 		resultWorkspace?: Workspace;
@@ -77,7 +80,6 @@ function fixture(
 				firstSubmit,
 				sessionRef,
 				workspaceCwd,
-				reservedAt: "2026-01-01T00:00:00.000Z",
 			};
 		}),
 		recordPersonalRuntimeSession: vi.fn(
@@ -87,6 +89,7 @@ function fixture(
 			) => {
 				sessionRef = receipt.sessionRef;
 				workspaceCwd = receipt.workspaceCwd;
+				return new Map<string, string>();
 			},
 		),
 	};
@@ -122,6 +125,8 @@ function fixture(
 							],
 			};
 		if (path === "/v1/executions") {
+			if (options.submitStatus)
+				throw new ExternalServiceHttpError(options.submitStatus);
 			if (options.loseReceipt) throw new Error("response lost after delivery");
 			return {
 				...context,
@@ -139,7 +144,7 @@ function fixture(
 					options.workspace ?? { status: "unverified" },
 				executionId: options.replyExecution ?? context.executionId,
 				status: "completed",
-				text: "fixture answer",
+				text: options.answer ?? "fixture answer",
 			};
 		throw Error("unexpected path");
 	});
@@ -265,6 +270,14 @@ describe("personal Runtime dispatch", () => {
 		expect(f.store.reservePersonalRuntimeSubmit).not.toHaveBeenCalled();
 		expect(f.persist).not.toHaveBeenCalled();
 	});
+	it.each([401, 403])(
+		"rejects an explicit HTTP %s on the first submission",
+		async (submitStatus) => {
+			const f = fixture({ submitStatus });
+			expect(await f.run(claim, signal)).toBe("denied");
+			expect(f.persist).not.toHaveBeenCalled();
+		},
+	);
 	it("retains unknown when the supplier cannot find the original operation", async () => {
 		const f = fixture({ loseReceipt: true, lookupStatus: 404 });
 		expect(await f.run(claim, signal)).toBe("unknown");
@@ -303,9 +316,60 @@ describe("personal Runtime dispatch", () => {
 			.mockResolvedValueOnce("denied");
 		expect(
 			await beforeRead.run({ ...claim, executionStatus: "processing" }, signal),
-		).toBe("denied");
+		).toBe("unknown");
 		expect(
 			beforeRead.persist.mock.calls.map(([command]) => command.event.type),
 		).not.toContain("text.delta");
+	});
+	it.each(["grant", "target", "binding", "401", "403"] as const)(
+		"withholds results and keeps the accepted operation unknown after losing %s",
+		async (lost) => {
+			const options = { targetVisible: true, lookupStatus: 0 };
+			const f = fixture(options);
+			expect(await f.run(claim, signal)).toBe("running");
+			f.get.mockClear();
+			if (lost === "grant") f.authorize.mockResolvedValueOnce("denied");
+			if (lost === "target") options.targetVisible = false;
+			if (lost === "binding")
+				f.store.personalExecutionBinding.mockRejectedValueOnce(
+					new PersonalRuntimeForbidden(),
+				);
+			if (lost === "401" || lost === "403") options.lookupStatus = Number(lost);
+			expect(
+				await f.run({ ...claim, executionStatus: "processing" }, signal),
+			).toBe("unknown");
+			expect(
+				f.get.mock.calls.filter(([path]) => path === "/v1/executions"),
+			).toEqual([]);
+			expect(
+				f.get.mock.calls.filter(([path]) => path === "/v1/executions/result"),
+			).toHaveLength(lost === "401" || lost === "403" ? 1 : 0);
+			expect(
+				f.persist.mock.calls.map(([command]) => command.event.type),
+			).toEqual(["execution.detail"]);
+		},
+	);
+	it("delivers long Unicode and escaped text in full under deterministic delta keys", async () => {
+		const answer = '回复😀"\\\n\u0001'.repeat(12_000);
+		const f = fixture({ answer });
+		expect(await f.run(claim, signal)).toBe("running");
+		expect(
+			await f.run({ ...claim, executionStatus: "processing" }, signal),
+		).toBe("completed");
+		const chunks = f.persist.mock.calls.flatMap(([command]) =>
+			command.event.type === "text.delta"
+				? [{ text: command.event.text, key: command.adapterEventKey }]
+				: [],
+		);
+		expect(chunks.length).toBeGreaterThan(1);
+		expect(
+			chunks.every(
+				({ text }) =>
+					text.isWellFormed() &&
+					Buffer.byteLength(JSON.stringify(text)) < 65_536,
+			),
+		).toBe(true);
+		expect(chunks.map(({ text }) => text).join("")).toBe(answer);
+		expect(new Set(chunks.map(({ key }) => key)).size).toBe(chunks.length);
 	});
 });

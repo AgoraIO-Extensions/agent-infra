@@ -3,6 +3,7 @@ import {
 	ExternalServiceManifest,
 	externalServiceOrigin,
 } from "@agent-infra/contracts/pilot";
+import { maximumRuntimeEventReplayPageBytesV4 } from "@agent-infra/contracts/runtime";
 import { validatePlatformSecretRecordV1 } from "@agent-infra/contracts/workload";
 import type { SecretActivationDecryptorPortV1 } from "@agent-infra/platform-core";
 
@@ -16,6 +17,11 @@ export type ExternalServiceRequest = (
 	path: string,
 	body?: unknown,
 ) => Promise<unknown>;
+
+const controlResponseBytes = 65_536;
+// A JSON escape can expand one UTF-8 byte to six; leave the control envelope its own allowance.
+const resultResponseBytes =
+	6 * maximumRuntimeEventReplayPageBytesV4 + controlResponseBytes;
 
 export class ExternalServiceHttpError extends Error {
 	constructor(readonly status: number) {
@@ -80,6 +86,8 @@ export async function withExternalServiceClient<T>(
 				throw new ExternalServiceHttpError(response.status);
 			}
 			const reader = response.body.getReader();
+			const isResult = path === "/v1/executions/result";
+			const limit = isResult ? resultResponseBytes : controlResponseBytes;
 			const chunks: Uint8Array[] = [];
 			let size = 0;
 			try {
@@ -87,7 +95,7 @@ export async function withExternalServiceClient<T>(
 					const part = await reader.read();
 					if (part.done) break;
 					size += part.value.length;
-					if (size > 65_536)
+					if (size > limit)
 						throw new Error("External service response exceeds limit");
 					chunks.push(part.value);
 				}
@@ -95,6 +103,15 @@ export async function withExternalServiceClient<T>(
 				await reader.cancel().catch(() => {});
 			}
 			const data: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			if (
+				isResult &&
+				typeof data === "object" &&
+				data !== null &&
+				"text" in data &&
+				typeof data.text === "string" &&
+				Buffer.byteLength(data.text) > maximumRuntimeEventReplayPageBytesV4
+			)
+				throw new Error("External service result exceeds limit");
 			if (
 				JSON.stringify(data).includes(JSON.stringify(credential).slice(1, -1))
 			)

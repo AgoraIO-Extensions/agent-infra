@@ -52,6 +52,28 @@ type Outcome =
 	| "terminal"
 	| "stale";
 
+// The event digest covers escaped JSON, including the original IDs and cursor. Reserve its envelope first.
+function* answerChunks(text: string) {
+	const contentBytes = 60 * 1024;
+	let start = 0;
+	let end = 0;
+	let bytes = 0;
+	for (const point of text) {
+		const size =
+			point.charCodeAt(0) > 0x7f
+				? Buffer.byteLength(point)
+				: JSON.stringify(point).length - 2;
+		if (bytes + size > contentBytes) {
+			yield text.slice(start, end);
+			start = end;
+			bytes = 0;
+		}
+		end += point.length;
+		bytes += size;
+	}
+	if (end > start) yield text.slice(start);
+}
+
 export function createPersonalRuntimeDispatch(
 	store: Store,
 	authorize: (
@@ -65,12 +87,15 @@ export function createPersonalRuntimeDispatch(
 		claim: ConversationDispatchClaimV1,
 		signal: AbortSignal,
 	): Promise<Outcome> {
-		let attempted =
+		const recovering =
 			claim.executionStatus === "unknown" ||
 			claim.executionStatus === "processing";
+		let attempted = recovering;
 		try {
 			const binding = await store.personalExecutionBinding(claim.executionId);
 			if (!binding) return "hosted";
+			if (["completed", "failed", "cancelled"].includes(claim.executionStatus))
+				return "terminal";
 			if (
 				claim.principal?.kind !== "user" ||
 				claim.principal.id !== binding.ownerId ||
@@ -78,14 +103,12 @@ export function createPersonalRuntimeDispatch(
 				claim.channelId === "api:application" ||
 				conversationExecutionSourceV1(claim.channelId) === "eval"
 			)
-				return "denied";
+				return recovering ? "unknown" : "denied";
 			if (
 				claim.operation !== "conversation.turn.submit.v1" &&
 				claim.operation !== "conversation.turn.regenerate.v1"
 			)
-				return "denied";
-			if (["completed", "failed", "cancelled"].includes(claim.executionStatus))
-				return "terminal";
+				return recovering ? "unknown" : "denied";
 			if (
 				!claim.input?.text ||
 				claim.input.attachments.length ||
@@ -93,7 +116,7 @@ export function createPersonalRuntimeDispatch(
 			)
 				return attempted ? "unknown" : "denied";
 			const current = await authorize(claim, signal);
-			if (current !== "allowed") return current;
+			if (current !== "allowed") return recovering ? "unknown" : current;
 			const text = claim.input.text;
 			const common = {
 				schemaVersion: 1 as const,
@@ -123,7 +146,7 @@ export function createPersonalRuntimeDispatch(
 						directory.instanceId !== binding.serviceId ||
 						directory.subjectId !== binding.ownerId
 					)
-						return "denied";
+						return recovering ? "unknown" : "denied";
 					const device = directory.devices.find(
 						(d) => d.ref === binding.deviceRef,
 					);
@@ -131,22 +154,32 @@ export function createPersonalRuntimeDispatch(
 						(r) => r.ref === binding.runtimeRef,
 					);
 					if (!device || !target?.capabilities.includes("execute"))
-						return "denied";
+						return recovering ? "unknown" : "denied";
 					if (
 						!attempted &&
 						(device.status !== "online" || target.status !== "available")
 					)
 						return "unavailable";
 					const beforeDelivery = await authorize(claim, signal);
-					if (beforeDelivery !== "allowed") return beforeDelivery;
+					if (beforeDelivery !== "allowed")
+						return recovering ? "unknown" : beforeDelivery;
 					signal.throwIfAborted();
 					const reservation = await store.reservePersonalRuntimeSubmit(claim);
 					attempted = true;
 					let result: Result;
 					if (reservation.firstSubmit) {
-						result = ExternalRuntimeAccepted.parse(
-							await request("/v1/executions", { ...common, text }),
-						);
+						let receipt: unknown;
+						try {
+							receipt = await request("/v1/executions", { ...common, text });
+						} catch (error) {
+							if (
+								error instanceof ExternalServiceHttpError &&
+								(error.status === 401 || error.status === 403)
+							)
+								return "denied";
+							throw error;
+						}
+						result = ExternalRuntimeAccepted.parse(receipt);
 					} else {
 						const query =
 							reservation.sessionRef === null
@@ -168,7 +201,7 @@ export function createPersonalRuntimeDispatch(
 					)
 						return "unknown";
 					const beforeRead = await authorize(claim, signal);
-					if (beforeRead !== "allowed") return beforeRead;
+					if (beforeRead !== "allowed") return "unknown";
 					const workspaceCwd =
 						result.workspace.status === "verified"
 							? result.workspace.cwd
@@ -178,10 +211,14 @@ export function createPersonalRuntimeDispatch(
 						reservation.workspaceCwd !== workspaceCwd
 					)
 						return "unknown";
-					await store.recordPersonalRuntimeSession(claim, {
-						sessionRef: result.sessionRef,
-						workspaceCwd,
-					});
+					const observedAt = new Date().toISOString();
+					const previousEvents = await store.recordPersonalRuntimeSession(
+						claim,
+						{
+							sessionRef: result.sessionRef,
+							workspaceCwd,
+						},
+					);
 					const sessionDigest = createHash("sha256")
 						.update(result.sessionRef)
 						.digest("hex");
@@ -190,15 +227,16 @@ export function createPersonalRuntimeDispatch(
 						event: ConversationEventCommandV1["event"],
 						transition?: ConversationEventCommandV1["transition"],
 					) {
+						const adapterEventKey = `${key}:${sessionDigest}`;
 						const saved = await events.persist({
 							schemaVersion: 1,
 							conversationId: claim.conversationId,
 							executionId: claim.executionId,
 							sessionGeneration: claim.sessionGeneration,
 							deliveryFence: claim.executionDeliveryFence,
-							adapterEventKey: `${key}:${sessionDigest}`,
-							runtimeCursor: `${key}:${sessionDigest}`,
-							occurredAt: reservation.reservedAt,
+							adapterEventKey,
+							runtimeCursor: adapterEventKey,
+							occurredAt: previousEvents.get(adapterEventKey) ?? observedAt,
 							event,
 							dispatchLease: {
 								schemaVersion: 1,
@@ -228,15 +266,32 @@ export function createPersonalRuntimeDispatch(
 						return "stale";
 					if (!("status" in result) || result.status === "running")
 						return "running";
-					if (
-						result.status === "completed" &&
-						result.text &&
-						!(await persist("external-answer", {
-							type: "text.delta",
-							text: result.text,
-						}))
-					)
-						return "stale";
+					if (result.status === "completed") {
+						// A previously persisted unsuffixed answer is always a complete single event.
+						const chunks = previousEvents.has(
+							`external-answer:${sessionDigest}`,
+						)
+							? [result.text]
+							: [...answerChunks(result.text)];
+						const prefix =
+							chunks.length > 1
+								? `external-answer-${createHash("sha256").update(result.text).digest("hex")}-`
+								: "external-answer";
+						const chunkPrefix = chunks.length > 1 ? prefix : null;
+						if (
+							[...previousEvents.keys()].some(
+								(key) =>
+									key.startsWith("external-answer-") &&
+									(!chunkPrefix || !key.startsWith(chunkPrefix)),
+							)
+						)
+							return "unknown";
+						for (const [index, text] of chunks.entries()) {
+							const key = chunks.length > 1 ? `${prefix}${index + 1}` : prefix;
+							if (!(await persist(key, { type: "text.delta", text })))
+								return "stale";
+						}
+					}
 					const status = result.status;
 					if (
 						!(await persist(
@@ -250,12 +305,12 @@ export function createPersonalRuntimeDispatch(
 				},
 			);
 		} catch (error) {
-			if (error instanceof PersonalRuntimeForbidden) return "denied";
 			if (
-				error instanceof ExternalServiceHttpError &&
-				(error.status === 401 || error.status === 403)
+				error instanceof PersonalRuntimeForbidden ||
+				(error instanceof ExternalServiceHttpError &&
+					(error.status === 401 || error.status === 403))
 			)
-				return "denied";
+				return attempted ? "unknown" : "denied";
 			return attempted ? "unknown" : "unavailable";
 		}
 	};

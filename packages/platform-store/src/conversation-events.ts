@@ -904,7 +904,8 @@ function personalReceiptEvent(
 		}
 		case "text.delta":
 			if (transition) return false;
-			key = "external-answer";
+			key = command.adapterEventKey.split(":", 1)[0] ?? "";
+			if (!/^external-answer(-[a-f0-9]{64}-[1-9]\d*)?$/.test(key)) return false;
 			break;
 		case "execution.status":
 			if (
@@ -1147,7 +1148,7 @@ export class PostgresConversationEventTransactionV1
 				transaction,
 				first.command.conversationId,
 			);
-			// The supplier returns a single cumulative answer. Batch delta writes belong to the streaming Host.
+			// Only the single-event path verifies the personal receipt and its original session.
 			if (conversation?.personal) {
 				const state = {
 					conversation: conversationState(conversation),

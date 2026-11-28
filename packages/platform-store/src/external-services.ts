@@ -65,10 +65,8 @@ async function lockPersonalOperation(
 		throw new PersonalRuntimeForbidden();
 	await tx`select s.id from platform.external_services s join platform.agent_personal_runtime_bindings b
 		on b.service_id=s.id where b.agent_id=${claim.agentId} for share of b,s`;
-	const [row] = await tx<
-		(PersonalReceipt & { firstSubmit: boolean; createdAt: Date })[]
-	>`
-		select e.personal_submit_fence is null as "firstSubmit", e.created_at as "createdAt",
+	const [row] = await tx<(PersonalReceipt & { firstSubmit: boolean })[]>`
+		select e.personal_submit_fence is null as "firstSubmit",
 			e.personal_session_ref as "sessionRef", e.personal_workspace_ref as "workspaceCwd"
 		from platform.conversation_executions e
 		where e.execution_id=${claim.executionId}
@@ -252,7 +250,7 @@ export class ExternalServiceStore {
 
 	async reservePersonalRuntimeSubmit(claim: ConversationDispatchClaimV1) {
 		return this.sql.begin(async (tx) => {
-			const { firstSubmit, createdAt, sessionRef, workspaceCwd, state } =
+			const { firstSubmit, sessionRef, workspaceCwd, state } =
 				await lockPersonalOperation(tx, claim);
 			if (firstSubmit) {
 				// Reserving the outbound call occupies this conversation. A lost reply
@@ -272,7 +270,6 @@ export class ExternalServiceStore {
 			}
 			return {
 				firstSubmit,
-				reservedAt: createdAt.toISOString(),
 				sessionRef,
 				workspaceCwd,
 			};
@@ -283,7 +280,7 @@ export class ExternalServiceStore {
 		claim: ConversationDispatchClaimV1,
 		receipt: { sessionRef: string; workspaceCwd: string | null },
 	) {
-		await this.sql.begin(async (tx) => {
+		return this.sql.begin(async (tx) => {
 			const existing = await lockPersonalOperation(tx, claim);
 			if (
 				existing.firstSubmit ||
@@ -296,6 +293,11 @@ export class ExternalServiceStore {
 				throw new PersonalRuntimeForbidden();
 			await tx`update platform.conversation_executions set personal_session_ref=${receipt.sessionRef},
 				personal_workspace_ref=${receipt.workspaceCwd} where execution_id=${claim.executionId}`;
+			// The supplier has no event clock. Preserve the Worker's first observation on replay.
+			const previous = await tx<{ key: string; at: Date }[]>`
+				select adapter_event_key as key, occurred_at as at from platform.conversation_events
+				where conversation_id=${claim.conversationId} and execution_id=${claim.executionId} and source='runtime'`;
+			return new Map(previous.map((row) => [row.key, row.at.toISOString()]));
 		});
 	}
 

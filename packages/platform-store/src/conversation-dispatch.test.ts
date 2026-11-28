@@ -14471,7 +14471,6 @@ it("pins the accepted personal target and only reserves one submit across duplic
 			external.reservePersonalRuntimeSubmit(original),
 		]);
 		expect(reserved.map((r) => r.firstSubmit).sort()).toEqual([false, true]);
-		expect(reserved[0]?.reservedAt).toBe(reserved[1]?.reservedAt);
 		expect(
 			await client`select status,personal_session_ref from platform.conversation_executions where execution_id=${work.executionId}`,
 		).toMatchObject([{ status: "unknown", personal_session_ref: null }]);
@@ -14496,7 +14495,6 @@ it("pins the accepted personal target and only reserves one submit across duplic
 			firstSubmit: false,
 			sessionRef: null,
 			workspaceCwd: null,
-			reservedAt: reserved[0]?.reservedAt,
 		});
 		await expect(
 			external.recordPersonalRuntimeSession(original, {
@@ -14547,6 +14545,7 @@ it("replays one personal answer in the owner's original Conversation after losin
 		conversationId,
 		executionId: work.executionId,
 	};
+	const answer = '回复😀"\\\n\u0001'.repeat(12_000);
 	const request = vi.fn(async (path: string, _body?: unknown) => {
 		switch (path) {
 			case "/.well-known/agent-infra-adapter":
@@ -14565,7 +14564,7 @@ it("replays one personal answer in the owner's original Conversation after losin
 					sessionRef: "fixture-session",
 					workspace: { status: "verified", cwd: "/fixture/workspace" },
 					status: "completed",
-					text: "personal fixture answer",
+					text: answer,
 				};
 			default:
 				throw new Error("Unexpected supplier request");
@@ -14575,6 +14574,8 @@ it("replays one personal answer in the owner's original Conversation after losin
 	const hostedAuthorization = vi.fn(() => {
 		throw new Error("Unexpected hosted dispatch");
 	});
+	let loseDeltaReceipt = true;
+	let firstDeltaTime = "";
 	const dispatcher = createConversationDispatchUseCaseV1(
 		{
 			store,
@@ -14585,10 +14586,26 @@ it("replays one personal answer in the owner's original Conversation after losin
 				external,
 				async () => "allowed",
 				async (_binding, _signal, use) => use(request),
-				events,
+				{
+					async persist(command) {
+						const saved = await events.persist(command);
+						if (
+							loseDeltaReceipt &&
+							command.event.type === "text.delta" &&
+							saved.outcome === "accepted"
+						) {
+							loseDeltaReceipt = false;
+							firstDeltaTime = saved.event.occurredAt;
+							throw new Error(
+								"Lost persistence response after the first delta committed",
+							);
+						}
+						return saved;
+					},
+				},
 			),
 		},
-		{ retryDelayMs: 0 },
+		{ retryDelayMs: 0, recoveryBudgetMs: 60_000 },
 	);
 	const dispatch = (workerId: string) =>
 		dispatcher.dispatch({
@@ -14605,7 +14622,30 @@ it("replays one personal answer in the owner's original Conversation after losin
 			execution_status: "unknown",
 		});
 		await waitForAvailableItem(work.itemId);
+		// Temporarily revoked grants cannot inspect the supplier's accepted operation.
+		await client`insert into platform.platform_user_disables (user_id) values (${actor})`;
+		const callsBeforeRevocation = request.mock.calls.length;
+		expect(await dispatch("personal-revoked")).toMatchObject({
+			outcome: "unknown",
+		});
+		expect(await dispatchState(work)).toMatchObject({
+			execution_status: "unknown",
+		});
+		expect(request.mock.calls).toHaveLength(callsBeforeRevocation);
+		await client`delete from platform.platform_user_disables where user_id=${actor}`;
+		await waitForAvailableItem(work.itemId);
+		// A queued execution can be much older than the first observed answer.
+		await client`update platform.conversation_executions set created_at=clock_timestamp()-interval '1 day' where execution_id=${work.executionId}`;
+		const answerObservedAfter = Date.now();
 		expect(await dispatch("personal-resumed")).toMatchObject({
+			outcome: "unknown",
+		});
+		expect(Date.parse(firstDeltaTime)).toBeGreaterThanOrEqual(
+			answerObservedAfter,
+		);
+		await waitForAvailableItem(work.itemId);
+		const terminalObservedAfter = Date.now();
+		expect(await dispatch("personal-after-chunk")).toMatchObject({
 			outcome: "accepted",
 		});
 		expect(await dispatch("personal-repeat")).toMatchObject({
@@ -14616,6 +14656,7 @@ it("replays one personal answer in the owner's original Conversation after losin
 		).toEqual([
 			["/v1/executions", { ...context, text: "personal dispatch fixture" }],
 			["/v1/executions/result", context],
+			["/v1/executions/result", { ...context, sessionRef: "fixture-session" }],
 		]);
 		expect(hostedAuthorization).not.toHaveBeenCalled();
 		expect(runtimeHost.sideEffectCount()).toBe(0);
@@ -14632,15 +14673,20 @@ it("replays one personal answer in the owner's original Conversation after losin
 			status: "completed",
 		});
 		for (const contents of [detail.events, replay.events]) {
+			const deltas = contents.filter((e) => e.eventType === "text.delta");
+			expect(deltas.length).toBeGreaterThan(1);
+			expect(deltas[0]?.occurredAt.toISOString()).toBe(firstDeltaTime);
 			expect(
-				contents.filter((e) => e.eventType === "text.delta"),
-			).toMatchObject([
-				{
-					conversationId,
-					executionId: work.executionId,
-					eventPayload: { type: "text.delta", text: "personal fixture answer" },
-				},
-			]);
+				deltas.map((e) => (e.eventPayload as { text: string }).text).join(""),
+			).toBe(answer);
+			const terminal = contents.find(
+				(e) =>
+					e.eventType === "execution.status" &&
+					(e.eventPayload as { status: string }).status === "completed",
+			);
+			expect(terminal?.occurredAt.getTime()).toBeGreaterThanOrEqual(
+				terminalObservedAfter,
+			);
 			expect(
 				contents.filter((e) => e.eventType === "execution.detail"),
 			).toMatchObject([
