@@ -1,5 +1,24 @@
 import type postgres from "postgres";
 
+/** The frozen prepare payload and allocation policy used by the Worker for this Session. */
+export async function seedClaudeSessionDeploymentFixture(
+	client: postgres.Sql,
+	conversationId: string,
+	transport?: "paseo-sdk-pod",
+) {
+	const imageDigest = `sha256:${"a".repeat(64)}`;
+	await client`update platform.session_sandbox_allocations
+		set resource_policy = coalesce(resource_policy, '{}'::jsonb) || ${client.json({ configurationRevision: 1, workloadRevision: 1, imageDigest })}::jsonb
+		where conversation_id = ${conversationId}`;
+	await client`insert into platform.outbox_items (id, scope_type, scope_id, operation, payload, status, trace_id)
+		select 'conversation:sandbox:' || c.id || ':' || c.session_generation, 'conversation', c.id, 'conversation.sandbox.reconcile.v1',
+			jsonb_build_object('schemaVersion', 1, 'conversationId', c.id, 'sessionGeneration', c.session_generation,
+				'deployment', jsonb_build_object('agentId', c.agent_id, 'configRevision', 1, 'workloadRevision', 1, 'imageDigest', ${imageDigest}::text),
+				'modelProjection', jsonb_build_object('schemaVersion', 4, 'agentId', c.agent_id, 'configurationRevision', 1,
+					'standardTemplateBinding', ${client.json({ templateId: "claude", driver: "claude", protocol: "anthropic-messages-v1", imageDigest, ...(transport && { transport }) })}::jsonb)),
+			'succeeded', 'trace-fixture' from platform.conversations c where c.id = ${conversationId}`;
+}
+
 // Explicit fixture admission; production reads must never backfill legacy rows.
 export async function seedSessionSandboxFixture(
 	client: postgres.Sql,

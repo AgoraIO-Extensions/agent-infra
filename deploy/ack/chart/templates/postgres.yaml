@@ -8,7 +8,7 @@
 {{- $secret := default .Values.secrets.database .Values.postgres.adminSecret }}
 apiVersion: v1
 kind: Service
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-postgres
   labels:
     app.kubernetes.io/name: agent-infra-postgres
@@ -22,7 +22,7 @@ spec:
 ---
 apiVersion: apps/v1
 kind: StatefulSet
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-postgres
   labels:
     app.kubernetes.io/name: agent-infra-postgres

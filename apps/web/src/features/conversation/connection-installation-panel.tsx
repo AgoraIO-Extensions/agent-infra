@@ -40,11 +40,13 @@ export function ConnectionInstallationPanel({
 	executionId,
 	canBegin = true,
 	sessionKey,
+	onUnsupportedExecution,
 	client,
 }: {
 	executionId: string;
 	canBegin?: boolean;
 	sessionKey?: string;
+	onUnsupportedExecution?: (executionId: string) => void;
 	client?: Client;
 }) {
 	const [state, setState] = useState<ConnectionInstallationState>({
@@ -133,6 +135,10 @@ export function ConnectionInstallationPanel({
 			if ("projection" in next) {
 				setAuthorizationId(next.projection.authorizationId);
 				beginAttempt.current = undefined;
+			}
+			if (next.kind === "unavailable" && next.unsupportedExecutionId) {
+				beginAttempt.current = undefined;
+				onUnsupportedExecution?.(next.unsupportedExecutionId);
 			}
 		} catch (error) {
 			if (!controller.signal.aborted) {
@@ -262,6 +268,14 @@ export function ConnectionInstallationPanel({
 
 	const terminal = state.kind === "revoked" || state.kind === "expired";
 	const canRead = Boolean(authorizationId) && !terminal;
+	const unsupported =
+		state.kind === "unavailable" &&
+		state.unsupportedExecutionId === executionId;
+	const unavailable =
+		state.kind === "unavailable" &&
+		(!state.unsupportedExecutionId || unsupported)
+			? state
+			: undefined;
 	return (
 		<section
 			aria-label="Connection 安装确认"
@@ -280,6 +294,7 @@ export function ConnectionInstallationPanel({
 					type="button"
 					variant="outline"
 					disabled={
+						unsupported ||
 						(!canRead && !canBegin) ||
 						state.kind === "loading" ||
 						refreshing ||
@@ -297,9 +312,11 @@ export function ConnectionInstallationPanel({
 						? refreshing
 							? "查询中"
 							: "查询状态"
-						: terminal
-							? "重新开始"
-							: "去授权"}
+						: unsupported
+							? "安装不可用"
+							: terminal
+								? "重新开始"
+								: "去授权"}
 				</Button>
 			</div>
 			{state.kind === "loading" && <p role="status">正在准备授权…</p>}
@@ -368,14 +385,16 @@ export function ConnectionInstallationPanel({
 					轮询已暂停，请稍后重新读取状态。
 				</p>
 			)}
-			{state.kind === "unavailable" && (
+			{unavailable && (
 				<Alert tone="warn" role="alert">
 					<AlertDescription>
-						{state.requiresAdminReview
-							? "请联系平台管理员核对你的 Connection 安装，再回来授权。"
-							: "Connection 安装暂不可用。"}
+						{unsupported
+							? "当前会话不支持 Connection 工具。你可以继续对话。如需使用 Connection，请联系 Agent 负责人选择支持该工具的运行方式。"
+							: unavailable.requiresAdminReview
+								? "请联系平台管理员核对你的 Connection 安装，再回来授权。"
+								: "Connection 安装暂不可用。"}
 					</AlertDescription>
-					{state.retryable && !authorizationId && (
+					{unavailable.retryable && !authorizationId && (
 						<AlertAction>
 							<Button
 								type="button"
