@@ -22,6 +22,7 @@ it.runIf(existsSync(chromium.executablePath()))(
 			await page.setContent(
 				'<label>Manual test <input type="password"></label><button type="button" onclick="document.querySelector(\'output\').textContent=\'Complete\'">Finish</button><output></output>',
 			);
+			expect(() => surface.assertScreenshotAllowed(page)).not.toThrow();
 			const view = await surface.operate(
 				page,
 				() => 7,
@@ -74,6 +75,11 @@ it.runIf(existsSync(chromium.executablePath()))(
 			await click(filled.frameId, "button");
 			expect(await page.locator("output").innerText()).toBe("Complete");
 			expect(surface.redact(marker)).toBe("[redacted]");
+			expect(() => surface.assertScreenshotAllowed(page)).toThrow(
+				"BROWSER_HANDOFF_PRIVATE_PAGE",
+			);
+			const other = await browser.newPage();
+			expect(() => surface.assertScreenshotAllowed(other)).not.toThrow();
 			authorized = false;
 			await expect(
 				surface.operate(page, () => 7, { kind: "view" }, check, 3000),

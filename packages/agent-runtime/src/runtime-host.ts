@@ -1076,6 +1076,11 @@ export class RuntimeHost {
 				runtimeAuthorizationDenied();
 			const live = () => {
 				signal.throwIfAborted();
+				if (
+					(this.options.grantValidationV2?.now ?? Date.now)() >=
+					claims.expiresAt
+				)
+					runtimeAuthorizationDenied();
 				this.controlBrowser(request);
 				const actual = readRuntime();
 				// Page revision may advance within the pinned Page while the owner is in control.
