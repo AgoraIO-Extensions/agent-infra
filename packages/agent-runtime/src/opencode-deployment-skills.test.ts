@@ -18,6 +18,7 @@ import {
 import type { RuntimeExternalActionAuthorization } from "./driver.js";
 import {
 	openCodeDeploymentReadActions,
+	openCodeDeploymentReadPath,
 	openOpenCodeDeploymentSkills,
 } from "./opencode-deployment-skills.js";
 import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
@@ -58,6 +59,24 @@ async function fixture() {
 		});
 	return { root, receipt, entry, open };
 }
+
+it.each([
+	["./guides/栏目.txt", true],
+	["guides/././栏目.txt", true],
+	["guides//./栏目.txt", true],
+	["guides/../guides/栏目.txt", false],
+	["guides/栏目.txt/", false],
+	["guides/栏目.txt/.", false],
+] as const)(
+	"matches the published OpenCode Read path for %s: %s",
+	(raw, expected) => {
+		const root = "/published/weekly";
+		expect(
+			openCodeDeploymentReadPath(`${root}/${raw}`) ===
+				`${root}/guides/栏目.txt`,
+		).toBe(expected);
+	},
+);
 
 it("discovers only trusted entry metadata and revalidates the exact Skill before each read", async () => {
 	const { root, receipt, entry, open } = await fixture();
