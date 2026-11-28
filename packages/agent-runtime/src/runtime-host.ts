@@ -876,6 +876,11 @@ export class RuntimeHost {
 		binding: BrowserCapabilityBindingV1;
 	};
 	private browserExecutionContext?: RuntimeBrowserExecutionContextV1;
+	private readonly activeBrowserExecutions = new Map<
+		string,
+		RuntimeBrowserExecutionContextV1
+	>();
+
 	private closed = false;
 
 	private projectProviderCapabilities(
@@ -996,6 +1001,48 @@ export class RuntimeHost {
 		if (this.closed) runtimeAuthorizationDenied();
 		return this.v3 ?? runtimeAuthorizationDenied();
 	}
+	private controlBrowser(
+		request:
+			| RuntimeBrowserHandoffRequestV3
+			| import("@agent-infra/contracts/runtime").RuntimeBrowserSideEffectConfirmationRequestV3,
+	) {
+		const admitted = runtimeBrowserExecutionContextForCommand(
+			this.browserExecutionContext,
+			request,
+		);
+		const browser = this.activeBrowserExecutions.get(request.executionId);
+		if (
+			!admitted ||
+			!browser ||
+			!isDeepStrictEqual(browser.principal, request.principal) ||
+			browser.capabilityVersion !== admitted.capabilityVersion ||
+			!isDeepStrictEqual(browser.binding, admitted.binding) ||
+			browser.isCurrent?.() === false
+		)
+			runtimeAuthorizationDenied();
+		return browser;
+	}
+
+	private retainBrowser(
+		executionId: string,
+		browser: RuntimeBrowserExecutionContextV1,
+	) {
+		const original = this.activeBrowserExecutions.get(executionId);
+		if (original) runtimeAuthorizationDenied();
+		let closing: Promise<void> | undefined;
+		const active: RuntimeBrowserExecutionContextV1 = Object.freeze({
+			...browser,
+			close: () => {
+				if (this.activeBrowserExecutions.get(executionId) === active)
+					this.activeBrowserExecutions.delete(executionId);
+				closing ??= Promise.resolve().then(() => browser.close?.());
+				return closing;
+			},
+		});
+		this.activeBrowserExecutions.set(executionId, active);
+		return active;
+	}
+
 	private async executeBrowserHandoffV3(
 		request: RuntimeBrowserHandoffRequestV3,
 		claims: import("@agent-infra/contracts/runtime").RuntimeExecutionGrantClaimsV2,
@@ -1013,17 +1060,7 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserHandoffV3:${nativeSessionStateCategory(session.session)}`,
 			);
-		const admitted = runtimeBrowserExecutionContextForCommand(
-			this.browserExecutionContext,
-			request,
-		);
-		const browser = await createBrowserExecutionContextForCommand(
-			this.options.createBrowserExecutionContext,
-			admitted,
-			request.executionId,
-			claims.principal,
-		);
-		if (!browser) runtimeAuthorizationDenied();
+		const browser = this.controlBrowser(request);
 		signal.throwIfAborted();
 		const record = await this.options.driver.executeBrowserHandoff(
 			nativeSessionRef,
@@ -1050,17 +1087,7 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserSideEffectV3:${nativeSessionStateCategory(session.session)}`,
 			);
-		const admitted = runtimeBrowserExecutionContextForCommand(
-			this.browserExecutionContext,
-			request,
-		);
-		const browser = await createBrowserExecutionContextForCommand(
-			this.options.createBrowserExecutionContext,
-			admitted,
-			request.executionId,
-			claims.principal,
-		);
-		if (!browser) runtimeAuthorizationDenied();
+		const browser = this.controlBrowser(request);
 		signal.throwIfAborted();
 		return this.options.driver.executeBrowserSideEffect(
 			nativeSessionRef,
@@ -1095,6 +1122,11 @@ export class RuntimeHost {
 		// A closed Host cannot authorize another request. Release its Key references
 		// without changing running/unknown receipts or claiming native drain.
 		// In-flight requests retain their own credential until Driver close drains them.
+		await Promise.allSettled(
+			[...this.activeBrowserExecutions.values()].map((browser) =>
+				browser.close?.(),
+			),
+		);
 		this.executionKeys.clear();
 	}
 	/**
@@ -3598,8 +3630,13 @@ export class RuntimeHost {
 				isTerminalRuntimeStatus(result.status)) ||
 			result.outcome === "busy" ||
 			result.outcome === "rejected"
-		)
+		) {
 			this.executionKeys.delete(operation.executionId);
+			void this.activeBrowserExecutions
+				.get(operation.executionId)
+				?.close?.()
+				.catch(() => undefined);
+		}
 	}
 
 	private async finalizeEventExecutionKey(
@@ -3796,8 +3833,12 @@ export class RuntimeHost {
 				operation.command.executionId,
 				operation.keyScopeV4?.principal,
 			);
-			const executionContext = browser
-				? { ...(driverContext ?? {}), browser }
+			const executionBrowser =
+				browser?.principal && operation.command.kind === "submit-turn"
+					? this.retainBrowser(operation.command.executionId, browser)
+					: browser;
+			const executionContext = executionBrowser
+				? { ...(driverContext ?? {}), browser: executionBrowser }
 				: driverContext;
 			const executed = await callDriverExecute(() =>
 				this.options.driver.execute(operation.command, executionContext),
