@@ -16,6 +16,7 @@ interface Secret {
 	apiVersion: string;
 	kind: string;
 	type: string;
+	immutable?: boolean;
 	metadata: {
 		name: string;
 		namespace: string;
@@ -127,9 +128,12 @@ function manifest(
 					"OWNERSHIP_INVALID",
 				);
 				const [start, end] = owner.range;
+				// A block scalar owns its terminal newline, unlike a quoted or plain scalar.
+				const ending = part.slice(start, end).match(/(?:\r?\n)+$/)?.[0] ?? "";
 				output =
 					output.slice(0, start) +
 					JSON.stringify(target.historyNamespace) +
+					ending +
 					output.slice(end);
 			}
 			if (scoped && namespace === undefined) {
@@ -317,6 +321,7 @@ export function copyHistory(
 		requireValue(
 			found.kind === expected.kind &&
 				found.type === expected.type &&
+				!found.immutable &&
 				found.metadata.name === expected.metadata.name &&
 				found.metadata.namespace === historyNamespace &&
 				found.metadata.uid &&

@@ -212,3 +212,54 @@ test("copy preserves exact numeric tokens in chart values and manifest outside m
 		manifest.replace("  name: counts", '  "namespace": "123"\n  name: counts'),
 	);
 });
+
+test("folded and literal ownership scalars preserve the following annotation", () => {
+	for (const scalar of ["|-", ">-"]) {
+		const { source, copies, kubectl } = fixture();
+		const manifest = [
+			"apiVersion: v1",
+			"kind: ConfigMap",
+			"metadata:",
+			"  name: api",
+			"  annotations:",
+			'    meta.helm.sh/release-name: "fixture"',
+			`    meta.helm.sh/release-namespace: ${scalar}`,
+			"      123",
+			"    keep: untouched",
+			"",
+		].join("\r\n");
+		source.data.release = encode({ ...release, manifest });
+		copyHistory(kubectl, target, copyHistory(kubectl, target).planSha256);
+		const copied = copies.get(first);
+		assert.ok(copied);
+		const decoded = JSON.parse(
+			gunzipSync(
+				Buffer.from(
+					Buffer.from(copied.data.release, "base64").toString(),
+					"base64",
+				),
+			).toString(),
+		);
+		const [doc] = parseAllDocuments(decoded.manifest);
+		assert.deepEqual(doc.errors, []);
+		assert.deepEqual(doc.toJS().metadata.annotations, {
+			"meta.helm.sh/release-name": "fixture",
+			"meta.helm.sh/release-namespace": "true",
+			keep: "untouched",
+		});
+	}
+});
+
+test("an immutable target cannot be resumed even when all history bytes match", () => {
+	const { copies, writes, kubectl } = fixture();
+	const plan = copyHistory(kubectl, target);
+	copyHistory(kubectl, target, plan.planSha256);
+	const copied = copies.get(first);
+	assert.ok(copied);
+	Object.assign(copied, { immutable: true });
+	assert.throws(
+		() => copyHistory(kubectl, target, plan.planSha256),
+		/TARGET_RECORD_CONFLICT/,
+	);
+	assert.deepEqual(writes, [first]);
+});
