@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -79,28 +79,28 @@ test("inputs accept only known commands, a full main commit and a rollback revis
 		);
 });
 
-test("source checkout and build follow the command and phase", () => {
-	assert.deepEqual(sourceNeeds("status", "plan"), {
+test("source checkout and build cover the cache evaluator in plan and apply", () => {
+	assert.deepEqual(sourceNeeds("status"), {
 		checkout: false,
 		build: false,
 	});
-	assert.deepEqual(sourceNeeds("deploy", "plan"), {
-		checkout: true,
-		build: false,
-	});
-	assert.deepEqual(sourceNeeds("deploy", "apply"), {
+	assert.deepEqual(sourceNeeds("diff"), {
 		checkout: true,
 		build: true,
 	});
-	assert.deepEqual(sourceNeeds("verify", "plan"), {
+	assert.deepEqual(sourceNeeds("deploy"), {
 		checkout: true,
 		build: true,
 	});
-	assert.deepEqual(sourceNeeds("accept", "plan"), {
+	assert.deepEqual(sourceNeeds("verify"), {
+		checkout: true,
+		build: true,
+	});
+	assert.deepEqual(sourceNeeds("accept"), {
 		checkout: true,
 		build: false,
 	});
-	assert.deepEqual(sourceNeeds("rollback", "apply"), {
+	assert.deepEqual(sourceNeeds("rollback"), {
 		checkout: false,
 		build: false,
 	});
@@ -327,6 +327,11 @@ function harness({
 	acceptRevision = 112,
 	postAcceptRevision,
 	standardTemplateRegistry = false,
+	capacity = "{}",
+	preflightReady = true,
+	retainedReady = true,
+	measurementFails = false,
+	livePreflightMismatch = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -353,6 +358,52 @@ function harness({
 			"export const fixture=true;",
 		);
 	}
+	const lane = join(fixture, "agent-infra");
+	const files = {
+		"worker/execution-capacity-profiles.json":
+			"config/worker/execution-capacity-profiles.json",
+	};
+	const proof = `evidence/capacity/${createHash("sha256").update("{}").digest("hex")}.json`;
+	files[proof] = proof;
+	for (const id of ["codex", "claude", "opencode", "pi"]) {
+		const config = `api/template-validation-${id}.json`;
+		files[config] = `config/${config}`;
+		for (const kind of ["candidate", "preflight"]) {
+			const path = `evidence/template-validation/${id}/${kind}.json`;
+			files[path] = path;
+		}
+	}
+	for (const path of Object.values(files)) {
+		const file = join(lane, ".secrets", "prod", path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, "{}");
+	}
+	mkdirSync(join(lane, "scripts"), { recursive: true });
+	writeFileSync(
+		join(lane, "scripts", "template-preflight.mjs"),
+		`
+import { existsSync } from "node:fs";
+const files = ${JSON.stringify(files)};
+const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
+  Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
+console.log(JSON.stringify({ current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
+  capacityInputSha256: "${createHash("sha256").update(capacity).digest("hex")}", releaseScoped: false, files }));
+`,
+	);
+	const liveConfiguration = {
+		worker: {
+			"session-capacity.json": Buffer.from("{}").toString("base64"),
+			"execution-capacity-profiles.json": Buffer.from("{}").toString("base64"),
+		},
+		api: Object.fromEntries(
+			["claude", "codex", "opencode", "pi"].map((id) => [
+				`template-validation-${id}.json`,
+				Buffer.from(
+					livePreflightMismatch && id === "codex" ? "other" : "{}",
+				).toString("base64"),
+			]),
+		),
+	};
 	const manifests = releaseManifests();
 	const current = {
 		source: {
@@ -383,7 +434,12 @@ set -e
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == gate ]]; then
-  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "$4"
+  printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
+fi
+if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
+  test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
+  ${measurementFails ? "exit 8" : ":"}
+  if [[ "$2" == preflight ]]; then touch "$(dirname "$0")/.current"; else touch "$(dirname "$0")/.retained"; fi
 fi
 if [[ "$2" == diff || "$2" == deploy ]]; then
   printf '%s' '${JSON.stringify(imageCheck(missingImage))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"
@@ -439,18 +495,44 @@ fi
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
 case "$*" in
   *"get secret production-deployer"*) printf '%s' '${JSON.stringify(secret)}' ;;
+  *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
+  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))} ;;
   *"get secrets -l"*) printf '{"items":[]}' ;;
   *"get imagecaches"*) printf '%s' '{"items":[{"status":{"phase":"Ready"}},{"status":{"phase":"Creating"}},{}]}' ;;
   *apply*) cat > ${JSON.stringify(join(root, "log-secret.json"))} ;;
 esac`,
+	);
+	writeFileSync(
+		join(root, "initial-values.json"),
+		JSON.stringify({
+			...(legacy ? {} : { deploymentRelease: current }),
+			configuration: liveConfiguration,
+			images: {
+				web: ref(manifests["platform-amd64"].images.web),
+				api: staleApi
+					? `ghcr.io/agoraio-extensions/agent-infra/platform-api@sha256:${"0".repeat(64)}`
+					: ref(manifests["platform-amd64"].images.platformApi),
+				worker: ref(manifests["platform-amd64"].images.platformWorker),
+				directory: ref(
+					manifests["platform-amd64"].images.enterpriseDirectorySync,
+				),
+				runtimeHost: manifests["runtime-host"].images.runtimeHost,
+			},
+			imageCaches: {
+				images: [
+					...Object.values(manifests["templates-amd64"].images).map(ref),
+					ref(manifests["platform-amd64"].images.platformApi),
+				],
+			},
+		}),
 	);
 	stub(
 		"helm",
 		`if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
-if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({deploymentRelease:require(process.argv[1])}))' ${JSON.stringify(join(root, "applied-release.json"))}; exit 0; fi
-if [[ "$1 $2" == "get values" ]]; then printf '%s' '${JSON.stringify({ ...(legacy ? {} : { deploymentRelease: current }), images: { web: ref(manifests["platform-amd64"].images.web), api: staleApi ? `ghcr.io/agoraio-extensions/agent-infra/platform-api@sha256:${"0".repeat(64)}` : ref(manifests["platform-amd64"].images.platformApi), worker: ref(manifests["platform-amd64"].images.platformWorker), directory: ref(manifests["platform-amd64"].images.enterpriseDirectorySync), runtimeHost: manifests["runtime-host"].images.runtimeHost }, imageCaches: { images: [...Object.values(manifests["templates-amd64"].images).map(ref), ref(manifests["platform-amd64"].images.platformApi)] } })}'; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
+if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2])}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))}; exit 0; fi
+if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
 	const toolCalls = join(root, "tool-calls");
 	writeFileSync(toolCalls, "");
@@ -536,6 +618,10 @@ esac`,
 		run: (phase, extra) =>
 			spawnSync(process.execPath, [deployScript, phase], { env: env(extra) })
 				.status,
+		removeGitResults: () =>
+			rmSync(join(lane, ".secrets", "prod", "config", "api"), {
+				recursive: true,
+			}),
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
@@ -552,6 +638,106 @@ esac`,
 	};
 }
 
+const deployApply = {
+	DEPLOY_COMMAND: "deploy",
+	PLANNED_HELM_COMMIT: helmSha,
+	APPROVAL_RESULT: "skipped",
+};
+
+test("verified legacy results are imported in Apply and later verify uses only the cluster copy", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
+	assert.equal(h.receipt().preflight, "import");
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "import");
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
+	h.removeGitResults();
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "reuse");
+	assert.equal(
+		h.calls().some((call) => call.includes(" prod preflight")),
+		false,
+	);
+});
+
+test("import requires all deployed validation and capacity files to match", (t) => {
+	const h = harness({ livePreflightMismatch: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0);
+	assert.equal(h.receipt().preflight, "required");
+	assert.ok(
+		h.calls().some((call) => call.includes("gate --preflight-pending")),
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
+	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
+	assert.equal(h.receipt().preflight, "required");
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		[
+			"gate",
+			"gate",
+			"preflight",
+			"preflight-retained",
+			"gate",
+			"diff",
+			"deploy",
+			"verify",
+			"accept",
+		],
+	);
+	assert.equal(h.receipt().preflight, "measured");
+});
+
+test("a retained-only miss that cannot be measured stops before storing or deploying", (t) => {
+	const h = harness({
+		acceptance: true,
+		retainedReady: false,
+		measurementFails: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate", "preflight-retained"],
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+});
+
+test("active executions require approval before measuring a changed image", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		gateReasons: ["active-executions"],
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate"],
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+});
 test("an unknown production identity fails before reading deployment inputs", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
