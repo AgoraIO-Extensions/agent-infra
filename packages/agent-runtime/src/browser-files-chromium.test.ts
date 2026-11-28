@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
 	browserConformanceBinding,
 	browserConformanceCapability,
@@ -91,8 +91,15 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			binding,
 			capability,
 		});
+		const screenshotAllowed = vi.fn(
+			(
+				page: Parameters<
+					NonNullable<typeof session.assertScreenshotAllowed>
+				>[0],
+			) => session.assertScreenshotAllowed?.(page),
+		);
 		const driver = createBrowserSessionDriverContextV1({
-			session,
+			session: { ...session, assertScreenshotAllowed: screenshotAllowed },
 			capability,
 			binding,
 			subjectId: "owner",
@@ -245,6 +252,7 @@ it.skipIf(!existsSync(chromium.executablePath()))(
 			await expect(invoke("screenshot")).resolves.toMatchObject({
 				phase: "completed",
 			});
+			expect(screenshotAllowed).toHaveBeenCalledTimes(2);
 			expect(published.get("site.txt")).toEqual(download);
 			const png = published.get(`screenshot-${observed.page.pageRevision}.png`);
 			expect(png?.subarray(0, 8)).toEqual(

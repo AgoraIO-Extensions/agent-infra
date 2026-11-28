@@ -7,7 +7,7 @@ import type {
 const sample = "browser file probe";
 export const probeDownloadPath = "/.agent-infra-browser-probe-download";
 export const probeDownloadBytes = Buffer.from("browser probe download\n");
-export const probeFileControls = `<form method="post" action="/.agent-infra-browser-probe-upload" enctype="multipart/form-data"><input type="file" name="sample" aria-label="Select probe file"></form><a href="${probeDownloadPath}">Download probe file</a>`;
+export const probeFileControls = `<input type="file" aria-label="Select probe file"><a href="${probeDownloadPath}">Download probe file</a>`;
 
 export async function probeBrowserFiles(
 	session: BrowserSessionControllerV1,

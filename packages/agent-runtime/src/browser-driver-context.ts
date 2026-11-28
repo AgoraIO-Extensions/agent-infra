@@ -295,6 +295,13 @@ export function createBrowserSessionDriverContextV1(input: {
 					!supportedInteractionKinds.has(kind)
 				)
 					throw new Error("BROWSER_INTERACTION_INVALID");
+				const revalidateAction =
+					fileAction && kind === "screenshot"
+						? () => {
+								revalidate?.();
+								input.session.assertScreenshotAllowed?.(page);
+							}
+						: revalidate;
 				const target: BrowserElementReferenceV1 | undefined =
 					typeof args.elementId === "string"
 						? {
@@ -357,7 +364,7 @@ export function createBrowserSessionDriverContextV1(input: {
 						},
 					},
 					signal,
-					revalidate,
+					revalidateAction,
 				);
 				signal.throwIfAborted();
 				if (record.status === "unknown")
