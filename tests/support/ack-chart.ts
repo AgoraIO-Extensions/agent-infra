@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export function renderAckChart(values?: unknown) {
+export function renderAckChart(
+	values?: unknown,
+	releaseNamespace = "agent-infra",
+) {
 	const directory = mkdtempSync(join(tmpdir(), "ack-chart-test-"));
 	try {
 		const args = [
@@ -11,7 +14,7 @@ export function renderAckChart(values?: unknown) {
 			"agent-infra",
 			new URL("../../deploy/ack/chart", import.meta.url).pathname,
 			"-n",
-			"agent-infra",
+			releaseNamespace,
 			"--kube-version",
 			"v1.36.1",
 		];

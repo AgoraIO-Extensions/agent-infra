@@ -13,10 +13,11 @@
 {{- if and .Values.sessionRuntimeScheduling.protectedRuntime.enabled (ne $runtimeClassName "") }}
 {{- fail "sessionRuntimeScheduling.protectedRuntime requires ECI placement; disable it for a RuntimeClass" }}
 {{- end }}
+{{- if .Values.sessionRuntimeScheduling.manageAdmissionPolicy }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy
 metadata:
-  name: {{ printf "%s-session-eci" .Release.Namespace }}
+  name: {{ printf "%s-session-eci" (include "ack.workloadNamespace" .) }}
   labels: {{- include "ack.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
@@ -24,7 +25,7 @@ spec:
   matchConstraints:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchLabels:
         agent-infra.agora.io/managed: session-sandbox-v1
@@ -68,17 +69,18 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicyBinding
 metadata:
-  name: {{ printf "%s-session-eci" .Release.Namespace }}
+  name: {{ printf "%s-session-eci" (include "ack.workloadNamespace" .) }}
   labels: {{- include "ack.labels" . | nindent 4 }}
 spec:
-  policyName: {{ printf "%s-session-eci" .Release.Namespace }}
+  policyName: {{ printf "%s-session-eci" (include "ack.workloadNamespace" .) }}
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchLabels:
         agent-infra.agora.io/managed: session-sandbox-v1
 {{- end }}
 
+{{- end }}
 {{- end }}

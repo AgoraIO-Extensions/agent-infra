@@ -1,6 +1,7 @@
 import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { expect, it, vi } from "vitest";
 import { openCodeDeploymentReadActions } from "./opencode-deployment-skills.js";
+import { openPaseoReadTurn } from "./opencode-paseo-read.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 
 const provider = "agent-infra-opencode";
@@ -189,3 +190,76 @@ it.each([
 			]);
 	},
 );
+
+it("settles the entry read before answering a reference request from the same timeline page", async () => {
+	let entryFinished = false;
+	const reference = path.replace("SKILL.md", "周报栏目");
+	const replies: string[] = [];
+	const turn = openPaseoReadTurn(
+		{ runtimeSessionRef: agentId } as never,
+		{
+			actions: {
+				entriesForPrompt: () => [],
+				allow: async (_id, file) =>
+					file === path || entryFinished ? () => {} : false,
+				finishTool: async (id) => {
+					if (id === "entry") entryFinished = true;
+				},
+			},
+			writeInstructions: async () => {},
+			respond: async (_session, _request, decision) => {
+				replies.push(decision().behavior);
+			},
+		},
+		new AbortController().signal,
+	);
+	const item = (id: string, file: string, status: string) => ({
+		turnId,
+		item: {
+			type: "tool_call",
+			name: "read",
+			callId: id,
+			status,
+			detail: { type: "read", filePath: file },
+		},
+	});
+	const page = (...entries: ReturnType<typeof item>[]) =>
+		({
+			agent: { id: agentId, provider, persistence: { sessionId: "native" } },
+			entries,
+		}) as never;
+	const request = (id: string, file: string) =>
+		({
+			id,
+			kind: "tool",
+			name: "read",
+			provider: "acp",
+			detail: { type: "read", filePath: file },
+			metadata: {
+				toolCallId: id,
+				rawRequest: {
+					sessionId: "native",
+					toolCall: { toolCallId: id, title: "read", kind: "read" },
+					options: [
+						{ optionId: "once", kind: "allow_once" },
+						{ optionId: "no", kind: "reject_once" },
+					],
+				},
+			},
+		}) as never;
+	turn.request(request("entry", path));
+	await turn.reconcile(page(item("entry", path, "running")), turnId);
+	turn.request(request("reference", reference));
+	await turn.reconcile(
+		page(
+			item("entry", path, "completed"),
+			item("reference", reference, "running"),
+		),
+		turnId,
+	);
+	expect(replies).toEqual(["allow", "allow"]);
+	turn.request(request("late", reference));
+	expect(
+		await turn.reconcile(page(item("late", reference, "failed")), turnId),
+	).toBe(true);
+});

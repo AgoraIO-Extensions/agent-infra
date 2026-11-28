@@ -16,7 +16,7 @@ carry it.
 {{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
 {{- fail "agentWorkloadScheduling requires Kubernetes 1.30 or later (GA ValidatingAdmissionPolicy)" }}
 {{- end }}
-{{- $name := printf "%s-agent-workload-eci" .Release.Namespace }}
+{{- $name := printf "%s-agent-workload-eci" (include "ack.workloadNamespace" .) }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -27,7 +27,7 @@ spec:
   matchConstraints:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchExpressions:
         - {key: agent-infra.agora.io/agent, operator: Exists}
@@ -72,7 +72,7 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchExpressions:
         - {key: agent-infra.agora.io/agent, operator: Exists}
