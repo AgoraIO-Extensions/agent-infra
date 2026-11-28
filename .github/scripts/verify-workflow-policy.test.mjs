@@ -677,7 +677,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["source upload action changed", w => { w.jobs.prepare.steps[3].uses = "actions/upload-artifact@" + "1".repeat(40); }],
     ["prepare prints raw release", w => { w.jobs.prepare.steps.at(-1).run += "cat preview-release.json"; }],
     ["publisher obtains apply identity", w => { w.jobs.publish_inputs.environment = "preview"; }],
-    ["unconfirmed destroy publisher", w => { w.jobs.publish_inputs.if = w.jobs.publish_inputs.if.replace("inputs.confirm_slot == 'p1'", "true"); }],
+    ["publisher silently skips invalid confirmations", w => { w.jobs.publish_inputs.if = w.jobs.publish_inputs.if.replace("inputs.command == 'destroy'", "inputs.command == 'destroy' && inputs.confirm_slot == 'p1'"); }],
     ["publisher skips image result", w => { w.jobs.publish_inputs.if = w.jobs.publish_inputs.if.replace("needs.prepare.result == 'success'", "true"); }],
     ["publisher injects credential", w => { w.jobs.publish_inputs.steps[2].env.GH_TOKEN = "${{ github.token }}"; }],
     ["publisher runs candidate code", w => { w.jobs.publish_inputs.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.source_sha }}"; }],

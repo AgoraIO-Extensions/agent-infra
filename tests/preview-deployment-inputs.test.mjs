@@ -139,11 +139,18 @@ test("publisher writes a private regular patch file and reads back the same run-
 		() => publishInputs({ ...env, GITHUB_RUN_ATTEMPT: "1" }),
 		/PREVIEW_DEPLOY_INPUT_INVALID/u,
 	);
-	writeFileSync(
-		event,
-		JSON.stringify({ inputs: { command: "destroy", confirm_slot: "P1" } }),
-	);
-	assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/u);
+	for (const confirmation of ["P1", "p2", ""]) {
+		writeFileSync(
+			event,
+			JSON.stringify({
+				inputs: { command: "destroy", confirm_slot: confirmation },
+			}),
+		);
+		assert.throws(
+			() => publishInputs(env),
+			/PREVIEW_DESTROY_CONFIRMATION_REQUIRED/u,
+		);
+	}
 	assert.deepEqual(readFileSync(secretFile), saved);
 });
 

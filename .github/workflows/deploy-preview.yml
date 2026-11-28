@@ -108,7 +108,7 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected &&
       ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
-      (inputs.command == 'destroy' && inputs.confirm_slot == 'p1' && needs.prepare.result == 'skipped'))
+      (inputs.command == 'destroy' && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
     environment: preview-inputs
     timeout-minutes: 15

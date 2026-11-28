@@ -105,7 +105,8 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
-	check(inputs?.command === "deploy" || (inputs?.command === "destroy" && inputs.confirm_slot === "p1"));
+	if (inputs?.command === "destroy" && inputs.confirm_slot !== "p1") throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
+	check(inputs?.command === "deploy" || inputs?.command === "destroy");
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);
@@ -178,8 +179,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const commit = publishInputs(process.env);
 		check(process.env.GITHUB_OUTPUT);
 		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n", { flag:"a" });
-	} catch {
-		console.error("PREVIEW_INPUT_PUBLICATION_FAILED");
+	} catch (error) {
+		console.error(error instanceof Error && error.message === "PREVIEW_DESTROY_CONFIRMATION_REQUIRED"
+			? "PREVIEW_DESTROY_CONFIRMATION_REQUIRED" : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}
 }

@@ -185,8 +185,8 @@ const DEPLOY_STEPS = {
 
 function validatePreviewDeployment(errors, preview) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
-  const deployOrDestroy = "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
-    "(inputs.command == 'destroy' && inputs.confirm_slot == 'p1' && needs.prepare.result == 'skipped'))";
+  const deployOrDestroy = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
+    "(inputs.command == 'destroy' && " + (requireConfirmation ? "inputs.confirm_slot == 'p1' && " : "") + "needs.prepare.result == 'skipped'))";
   const canWrite = "!cancelled() && " + guarded + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
@@ -229,12 +229,12 @@ function validatePreviewDeployment(errors, preview) {
     ],
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
   if (!isDeepStrictEqual(jobs?.publish_inputs, {
-    needs: "prepare", if: canWrite + deployOrDestroy, "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
+    needs: "prepare", if: canWrite + deployOrDestroy(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}"},
     steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
   if (!isDeepStrictEqual(jobs?.apply, {
-    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + deployOrDestroy,
+    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + deployOrDestroy(true),
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     steps: [...deploySetupSteps, {name: "Apply p1 command", env: {
       GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
