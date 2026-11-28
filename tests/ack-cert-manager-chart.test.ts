@@ -126,23 +126,27 @@ test("CERT-B opt-in renders the configured Issuer and Certificate without key ma
 	assert.equal(certificate.spec.issuerRef?.name, issuer.metadata.name);
 });
 
-test("the Issuer and Certificate keep numeric and boolean-like workload namespaces as strings", () => {
-	for (const namespace of ["123", "true"]) {
-		const resources = certManagerResources(
-			render(
+test("the Issuer and Certificate keep numeric and boolean-like namespaces as strings", () => {
+	for (const namespace of ["123", "true", "no", "null"]) {
+		for (const options of [
+			["--namespace", namespace],
+			[
 				"--namespace",
 				"history",
 				"--set-string",
 				`workloadNamespace=${namespace}`,
-				...certManagerArgs({ authorizationRef: "owner-decision" }),
-			),
-		);
-		assert.deepEqual(resources.map((resource) => resource.kind).sort(), [
-			"Certificate",
-			"Issuer",
-		]);
-		for (const resource of resources)
-			assert.equal(resource.metadata?.namespace, namespace);
+			],
+		]) {
+			const resources = certManagerResources(
+				render(
+					...options,
+					...certManagerArgs({ authorizationRef: "owner-decision" }),
+				),
+			);
+			assert.equal(resources.length, 2);
+			for (const object of resources)
+				assert.equal(object.metadata.namespace, namespace);
+		}
 	}
 });
 
