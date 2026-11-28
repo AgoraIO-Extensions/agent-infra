@@ -425,6 +425,80 @@ describe.each([false, true])(
 			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(1);
 		});
 
+		it("discards a late completion when the retirement delete response was lost", async () => {
+			const {
+				client,
+				name,
+				digest,
+				bind,
+				seed,
+				loseNextDelete,
+				completeDeferredDelete,
+				recordMaintenanceView,
+			} = await pendingSnapshot(undefined, published);
+			loseNextDelete("Job", name);
+			await expect(async () => {
+				await bind("acs");
+				await bind("acs");
+			}).rejects.toMatchObject({ code: "unavailable" });
+			const original = await client.read<V1Job>("Job", name);
+			if (!original) throw new Error("Missing original Job");
+			const completed = completedSnapshot(original, undefined, digest);
+			await client.replace(completed.job);
+			seed(completed.pod);
+			await expect(completeDeferredDelete()).rejects.toMatchObject({
+				code: "conflict",
+			});
+			await expect(bind("acs")).resolves.toBe(false);
+			expect(recordMaintenanceView).not.toHaveBeenCalled();
+			expect(await client.read("Job", name)).toBeNull();
+		});
+
+		it("recovers an accepted suspension after losing its response", async () => {
+			const { client, name, digest, bind, seed, recordMaintenanceView } =
+				await pendingSnapshot(undefined, published);
+			const replace = client.replace.bind(client);
+			vi.spyOn(client, "replace").mockImplementationOnce(async (object) => {
+				await replace(object);
+				throw new Error("suspend response lost");
+			});
+			await expect(bind("acs")).rejects.toThrow("suspend response lost");
+			const suspended = await client.read<V1Job>("Job", name);
+			if (!suspended) throw new Error("Missing suspended Job");
+			expect(suspended.spec?.suspend).toBe(true);
+			const completed = completedSnapshot(suspended, undefined, digest);
+			await replace(completed.job);
+			seed(completed.pod);
+			await expect(bind("eci", "retain-until-lifecycle")).resolves.toBe(false);
+			expect(recordMaintenanceView).not.toHaveBeenCalled();
+			expect(await client.read("Job", name)).toBeNull();
+		});
+
+		it.each(["Complete", "Failed"] as const)(
+			"preserves the original %s result when the Job finishes before suspension commits",
+			async (condition) => {
+				const { client, job, pod, bind, seed, recordMaintenanceView } =
+					await pendingSnapshot(undefined, published);
+				const replace = client.replace.bind(client);
+				vi.spyOn(client, "replace").mockImplementationOnce(async (request) => {
+					job.status = { conditions: [{ type: condition, status: "True" }] };
+					await replace(job);
+					if (condition === "Complete") seed(pod);
+					return replace(request);
+				});
+				await expect(bind("acs")).rejects.toMatchObject({ code: "conflict" });
+				if (condition === "Complete")
+					await expect(bind("acs")).resolves.toBe(true);
+				else
+					await expect(bind("acs")).rejects.toThrow(
+						"Maintenance view preparation failed",
+					);
+				expect(recordMaintenanceView).toHaveBeenCalledTimes(
+					condition === "Complete" && !published ? 1 : 0,
+				);
+			},
+		);
+
 		it.each([
 			["pending", "acs", "reject"],
 			["suspended", "acs", "reject"],
@@ -452,6 +526,12 @@ describe.each([false, true])(
 					if (!job.spec) throw new Error("Missing snapshot Job");
 					seed({ ...job, spec: { ...job.spec, suspend: true } } as V1Job);
 					seed(pod);
+				} else {
+					await expect(bind(compute, policy)).resolves.toBe(false);
+					expect(await client.read("Job", name)).toMatchObject({
+						metadata: { uid },
+						spec: { suspend: true },
+					});
 				}
 				await expect(bind(compute, policy)).resolves.toBe(false);
 				expect(await client.read("Job", name)).toBeNull();
@@ -469,9 +549,11 @@ describe.each([false, true])(
 				);
 				seed(confirmed.pod);
 				await expect(bind(compute, policy)).resolves.toBe(true);
-				expect(writes.filter((object) => object.kind === "Job")).toHaveLength(
-					2,
-				);
+				expect(
+					writes.filter(
+						(object) => object.kind === "Job" && object.metadata?.uid !== uid,
+					),
+				).toHaveLength(1);
 				if (published) expect(recordMaintenanceView).not.toHaveBeenCalled();
 				else
 					expect(recordMaintenanceView).toHaveBeenCalledExactlyOnceWith(
@@ -541,6 +623,7 @@ describe.each([false, true])(
 				writes,
 				recordMaintenanceView,
 			} = await pendingSnapshot(undefined, published);
+			await expect(bind("acs")).resolves.toBe(false);
 			loseNextDelete("Job", name);
 			await expect(bind("acs")).rejects.toThrow();
 			await expect(bind("acs")).resolves.toBe(false);
@@ -552,7 +635,11 @@ describe.each([false, true])(
 			expect((await client.read("Job", name))?.metadata?.uid).toBe(
 				replacement?.metadata?.uid,
 			);
-			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(2);
+			expect(
+				writes.filter(
+					(object) => object.kind === "Job" && object.metadata?.uid !== uid,
+				),
+			).toHaveLength(1);
 			expect(recordMaintenanceView).not.toHaveBeenCalled();
 		});
 	},
