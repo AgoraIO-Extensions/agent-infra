@@ -683,25 +683,25 @@ async function apply(context: Context): Promise<void> {
 	const approved = context.env.APPROVAL_RESULT === "success";
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
-	// Re-read the gate: approval covers what the plan reported, not what changed since.
-	const currentReasons = command === "deploy" ? gate(context) : [];
-	context.receipt.approval = { ...planApproval(command, currentReasons), approved };
-	const refused = admissionError({ command, approved, plannedReasons, currentReasons });
-	if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
-	const checkMain = () => {
+	const admitWrite = () => {
+		const currentReasons = command === "deploy" ? gate(context) : [];
+		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
+		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
+		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
 		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
 	};
-	checkMain();
 	try {
 		if (command === "rollback") {
+			admitWrite();
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
 		} else {
 			syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
 				(args, input) => capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true }),
-				() => {
-					required(context, "diff", ["diff"]);
-					checkMain();
+				(baselineChanged) => {
+					// A changed baseline introduces a write before deploy.sh runs its image checks.
+					if (baselineChanged) required(context, "diff", ["diff"]);
+					admitWrite();
 				},
 				(receipt) => { context.receipt.secretBaseline = receipt; });
 			required(context, "deploy", ["deploy"]);

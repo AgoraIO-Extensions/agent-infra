@@ -61,7 +61,7 @@ function readCluster(kubectl: Kubectl): { files: Files; resourceVersion?: string
 
 export function syncSecretBaseline(
 	root: string, namespace: string, kubectl: Kubectl,
-	beforeWrite: () => void, record: (receipt: BaselineReceipt) => void,
+	admitDeployment: (baselineChanged: boolean) => void, record: (receipt: BaselineReceipt) => void,
 ): void {
 	const wanted = baselineFiles(root);
 	const stored = readCluster(kubectl);
@@ -70,10 +70,10 @@ export function syncSecretBaseline(
 	const updated = Object.keys(wanted).sort().filter(path => wanted[path] !== oldFiles[path]).map(path => digest(path, wanted[path]!));
 	const removed = Object.keys(oldFiles).sort().filter(path => !Object.hasOwn(wanted, path)).map(path => digest(path, oldFiles[path]!));
 	const changed = updated.length > 0 || removed.length > 0;
-	if (changed) {
-		const packed = Buffer.from(JSON.stringify(wanted));
-		if (packed.length > 1024 * 1024) throw new Error("secret baseline exceeds Kubernetes Secret size limit");
-		beforeWrite();
+	const packed = changed ? Buffer.from(JSON.stringify(wanted)) : undefined;
+	if (packed && packed.length > 1024 * 1024) throw new Error("secret baseline exceeds Kubernetes Secret size limit");
+	admitDeployment(changed);
+	if (packed) {
 		kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
 			apiVersion: "v1", kind: "Secret", type: "Opaque",
 			metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },

@@ -397,7 +397,11 @@ echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == gate ]]; then
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "$4"
+  if [[ -f ${JSON.stringify(join(root, "new-execution"))} ]]; then
+    node -e 'const fs=require("node:fs"),p=process.argv[1],r=JSON.parse(fs.readFileSync(p));r.activeExecutions=1;r.approvalReasons.push("active-executions");fs.writeFileSync(p,JSON.stringify(r));' "$4"
+  fi
 fi
+if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
 if [[ "$2" == diff || "$2" == deploy ]]; then
   printf '%s' '${JSON.stringify(imageCheck(missingImage))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"
   ${missingImage ? 'echo "missing: registry.internal.invalid/team/agent-infra/agent-runtime-codex"; exit 2' : ":"}
@@ -647,7 +651,7 @@ test("apply refuses to write without the approval the gate needs", (t) => {
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate"],
+		["diff", "gate"],
 	);
 	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
 	assert.equal(existsSync(h.clusterBaseline), false);
@@ -708,7 +712,7 @@ test("an approved deploy reports failing business acceptance after verify when c
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "diff", "deploy", "verify"],
+		["diff", "gate", "deploy", "verify"],
 	);
 	assert.equal(h.receipt().accept.passed, false);
 	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
@@ -896,7 +900,7 @@ test("#4506 a digest missing from the internal registry fails plan and apply bef
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
-		["gate", "diff", "gate", "diff"],
+		["gate", "diff", "diff"],
 	);
 	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: diff failed/u);
 	assert.equal(existsSync(h.clusterBaseline), false);
@@ -1298,6 +1302,20 @@ test("#4562 a changed or removed file is reported once and unchanged files survi
 		readbackVerified: true,
 	});
 	assert.equal(readFileSync(h.clusterBaseline, "utf8"), prior);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		[
+			"diff",
+			"gate",
+			"deploy",
+			"verify",
+			"accept",
+			"gate",
+			"deploy",
+			"verify",
+			"accept",
+		],
+	);
 });
 
 for (const option of [
@@ -1416,4 +1434,29 @@ test("#4562 a successful patch keeps its file digests when readback fails and a 
 		firstVersion,
 	);
 	assert.equal(h.calls().includes("deploy.sh prod deploy"), true);
+});
+
+test("#4562 an execution starting during the registry diff refuses both the baseline patch and deployment", (t) => {
+	const h = harness({ gateReasons: ["migrations-pending"], acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			DEPLOY_COMMAND: "deploy",
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "success",
+			PLANNED_REASONS: "migrations-pending",
+			EXECUTION_DURING_DIFF: "1",
+		}),
+		1,
+	);
+	assert.match(
+		h.receipt().error,
+		/new approval reasons since the plan: active-executions/u,
+	);
+	assert.equal(h.receipt().gate.activeExecutions, 1);
+	assert.equal(existsSync(h.clusterBaseline), false);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["diff", "gate"],
+	);
 });
