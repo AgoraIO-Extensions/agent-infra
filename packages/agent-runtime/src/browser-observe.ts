@@ -402,6 +402,7 @@ export function createBrowserObserveControllerV1(input: {
 		| (() => BrowserCapabilityAvailableV1);
 	readonly controlledFixture?: BrowserControlledFixtureV1;
 	readonly readOnlyWeb?: true;
+	readonly authorizeOperatorRequest?: (page: Page) => boolean;
 	readonly recoveryBinding?: BrowserContextRecoveryBindingV1;
 	readonly maxTextBytes?: number;
 }) {
@@ -506,7 +507,8 @@ export function createBrowserObserveControllerV1(input: {
 				const request = route.request();
 				if (
 					input.readOnlyWeb &&
-					(!["GET", "HEAD", "OPTIONS"].includes(request.method()) ||
+					((!["GET", "HEAD", "OPTIONS"].includes(request.method()) &&
+						!input.authorizeOperatorRequest?.(request.frame().page())) ||
 						!admittedPage(request.frame().page()))
 				) {
 					await route.abort("blockedbyclient");

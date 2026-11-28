@@ -1062,13 +1062,71 @@ export class RuntimeHost {
 			);
 		const browser = this.controlBrowser(request);
 		signal.throwIfAborted();
+		const command = request.handoff;
+		const handoff = browser.handoff;
+		const readRuntime = handoff?.runtime;
+		if (command.kind === "page") {
+			if (
+				!handoff?.page ||
+				!readRuntime ||
+				request.principal.kind !== "user" ||
+				command.operatorId !== request.principal.id ||
+				command.runtime.subjectId !== request.principal.id
+			)
+				runtimeAuthorizationDenied();
+			const live = () => {
+				signal.throwIfAborted();
+				this.controlBrowser(request);
+				const actual = readRuntime();
+				// Page revision may advance within the pinned Page while the owner is in control.
+				handoff.controller.assertBinding({
+					...command.runtime,
+					pageRevision: actual.pageRevision,
+				});
+				if (
+					!command.runtime.authorized ||
+					!command.runtime.browserAlive ||
+					!actual.authorized ||
+					!actual.browserAlive
+				)
+					runtimeAuthorizationDenied();
+				return actual;
+			};
+			live();
+			const record = handoff.controller.snapshot();
+			if (!record || record.handoffId !== command.handoffId)
+				runtimeAuthorizationDenied();
+			if (command.command.kind === "view" && record.status !== "active")
+				return { record };
+			const assertOperator = () =>
+				handoff.controller.assertOperator({
+					handoffId: command.handoffId,
+					operatorId: command.operatorId,
+					runtime: live(),
+				});
+			assertOperator();
+			const view = await handoff.page(command.command, assertOperator);
+			assertOperator();
+			return { record, view };
+		}
+		const current = handoff?.runtime?.();
+		// The original request and all stored operation bindings remain immutable. A
+		// navigated revision can only be obtained from this live, pinned controller.
+		const runtime =
+			current && command.kind === "return-to-agent"
+				? { ...command.runtime, pageRevision: current.pageRevision }
+				: command.runtime;
 		const record = await this.options.driver.executeBrowserHandoff(
 			nativeSessionRef,
 			request.executionId,
-			request.handoff as import("./driver.js").RuntimeBrowserHandoffRequestV1,
+			{
+				...command,
+				runtime,
+			} as import("./driver.js").RuntimeBrowserHandoffRequestV1,
 			{ browser },
 		);
-		return record ?? null;
+		if (record?.status !== "active") handoff?.clearFrame?.();
+		return { record: record ?? null };
 	}
 	private async executeBrowserSideEffectV3(
 		request: import("@agent-infra/contracts/runtime").RuntimeBrowserSideEffectConfirmationRequestV3,

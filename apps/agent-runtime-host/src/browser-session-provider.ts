@@ -5,6 +5,7 @@ import type {
 	RuntimeBrowserExecutionContextV1,
 } from "@agent-infra/agent-runtime";
 import {
+	createBrowserHandoffControllerV1,
 	createBrowserSessionDriverContextV1,
 	createChromiumBrowserSessionControllerV1,
 } from "@agent-infra/agent-runtime";
@@ -97,6 +98,27 @@ export function createSessionBrowserExecutionContextV1(input: {
 		},
 		capability: input.capability,
 	});
+	const handoff =
+		input.handoff ??
+		(input.capability.operations.includes("handoff") &&
+		input.capability.policy.allowUserHandoff
+			? createBrowserHandoffControllerV1({
+					binding: input.binding,
+					capability: input.capability,
+					currentPage: session.currentPage,
+				})
+			: undefined);
+	const handoffRuntime = () => {
+		const page = session.currentPage?.();
+		if (!page || session.snapshot().status !== "ready")
+			throw new Error("BROWSER_HANDOFF_BROWSER_UNAVAILABLE");
+		return {
+			...input.binding,
+			pageRevision: page.pageRevision,
+			browserAlive: true,
+			authorized: true,
+		};
+	};
 	const context = createBrowserSessionDriverContextV1({
 		session,
 		capability: input.capability,
@@ -109,7 +131,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 			imageDigest: input.binding.imageDigest,
 		},
 		subjectId: input.binding.subjectId,
-		...(input.handoff ? { handoff: input.handoff } : {}),
+		...(handoff ? { handoff } : {}),
 	});
 	const profile = join(input.sandboxRoot, "browser-profile");
 	const limit = input.capability.policy.maxRetainedProfileBytes;
@@ -118,6 +140,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 	let deadline: AbortSignal | undefined;
 	const close = () =>
 		(closing ??= (async () => {
+			handoff?.markBrowserCrashed();
 			await preparing;
 			await session.close();
 			await limitRetainedProfile(profile, limit);
@@ -126,6 +149,17 @@ export function createSessionBrowserExecutionContextV1(input: {
 	if (!execute) throw new Error("RUNTIME_BROWSER_SESSION_BINDING_INVALID");
 	return {
 		...context,
+		...(handoff
+			? {
+					handoff: {
+						controller: handoff,
+						currentPage: session.currentPage,
+						runtime: handoffRuntime,
+						page: session.handoffPage,
+						clearFrame: session.clearHandoffFrame,
+					},
+				}
+			: {}),
 		async executeTool(request, signal, revalidate) {
 			if (closing) throw new Error("RUNTIME_BROWSER_SESSION_CLOSED");
 			if (!deadline) {

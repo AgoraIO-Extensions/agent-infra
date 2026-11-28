@@ -75,7 +75,12 @@ const schemas: Record<
 	handoff: {
 		type: "object",
 		additionalProperties: false,
-		properties: { reason: { type: "string", minLength: 1, maxLength: 512 } },
+		properties: {
+			reason: {
+				type: "string",
+				enum: ["login", "mfa", "captcha", "human_judgment"],
+			},
+		},
 		required: ["reason"],
 	},
 	side_effects: {

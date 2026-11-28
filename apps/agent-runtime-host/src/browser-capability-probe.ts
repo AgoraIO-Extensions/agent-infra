@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	BROWSER_NATIVE_PROVENANCE,
+	createBrowserHandoffControllerV1,
 	createBrowserSessionControllerV1,
 	createChromiumBrowserContextManagerV1,
 } from "@agent-infra/agent-runtime";
@@ -39,7 +40,8 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		(operation) =>
 			operation === "navigate" ||
 			operation === "observe" ||
-			operation === "interact",
+			operation === "interact" ||
+			(operation === "handoff" && input.declaration.policy.allowUserHandoff),
 	);
 	const verifiedAt = new Date().toISOString();
 	const evidenceHash = (verifiedOperations: typeof operations) =>
@@ -122,7 +124,7 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 			if (request.url() === probeOrigin && request.method() === "GET")
 				await route.fulfill({
 					contentType: "text/html; charset=utf-8",
-					body: '<html><body><main>agent-infra-browser-readiness</main><button type="button" onclick="this.textContent=\'Clicked\'">Continue</button></body></html>',
+					body: '<html><body><main>agent-infra-browser-readiness</main><input type="password" aria-label="Probe field"/><output></output><button type="button" onclick="this.textContent=\'Clicked\'">Continue</button></body></html>',
 				});
 			else await route.abort("blockedbyclient");
 		});
@@ -137,7 +139,7 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		if (!observation.text.includes("agent-infra-browser-readiness"))
 			return undefined;
 		const verified = operations.filter(
-			(op) => op !== "interact",
+			(op) => op !== "interact" && op !== "handoff",
 		) as typeof operations;
 		const target = observation.elements.find(
 			(element) => element.name === "Continue",
@@ -159,6 +161,69 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 				const clicked = await session.observe(action.page);
 				input.signal.throwIfAborted();
 				if (clicked.text.includes("Clicked")) verified.push("interact");
+			}
+		}
+		if (
+			operations.includes("handoff") &&
+			session.currentPage &&
+			session.handoffPage
+		) {
+			const original = session.currentPage();
+			if (original) {
+				const runtime = {
+					...sessionBinding,
+					subjectId: "probe-owner",
+					executionId: "probe-execution",
+					pageRevision: original.pageRevision,
+					capabilityVersion: capability.capabilityVersion,
+					browserAlive: true,
+					authorized: true,
+				};
+				const controller = createBrowserHandoffControllerV1({
+					binding: runtime,
+					capability,
+					currentPage: session.currentPage,
+				});
+				const record = controller.request("human_judgment", runtime);
+				const owner = {
+					handoffId: record.handoffId,
+					operatorId: runtime.subjectId,
+					subjectId: runtime.subjectId,
+					runtime,
+				};
+				controller.takeOver(owner);
+				const assertOwner = () => {
+					input.signal.throwIfAborted();
+					controller.assertOperator(owner);
+				};
+				const field = probePage.locator("input");
+				const bounds = await field.boundingBox();
+				const view = await session.handoffPage({ kind: "view" }, assertOwner);
+				if (
+					bounds &&
+					view.jpeg &&
+					controller.agentObservation().status === "paused"
+				) {
+					await session.handoffPage(
+						{
+							kind: "click",
+							frameId: view.frameId,
+							x: Math.floor(bounds.x + bounds.width / 2),
+							y: Math.floor(bounds.y + bounds.height / 2),
+						},
+						assertOwner,
+					);
+					const focused = await field.evaluate(
+						(el) => el === el.ownerDocument.activeElement,
+					);
+					const returned = controller.returnToAgent(owner);
+					if (
+						focused &&
+						returned.status === "completed" &&
+						session.currentPage()?.pageId === original.pageId
+					)
+						verified.push("handoff");
+				}
 			}
 		}
 		return {
