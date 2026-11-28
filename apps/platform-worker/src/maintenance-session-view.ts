@@ -376,22 +376,30 @@ export function createSessionMaintenanceViews(
 			};
 			checkPod(actual.spec?.template.spec, false);
 			if (actual.metadata?.deletionTimestamp) return false;
+			if (actual.spec.suspend) {
+				// A persisted suspension retires this UID even if its last Pod finished meanwhile.
+				await client.delete(actual);
+				return false;
+			}
 			if (
 				actual.status?.conditions?.some(
 					(c) => c.type === "Failed" && c.status === "True",
 				)
 			)
 				throw new Error("Maintenance view preparation failed");
-			if (
-				originalRecord === undefined &&
-				(actual.spec.suspend ||
-					(!complete && placement?.legacyUnplaced === "reject"))
-			) {
-				// Foreground deletion retires this UID and its Pods before the fixed name can be reused.
-				await client.delete(actual);
+			if (!complete) {
+				if (
+					originalRecord === undefined &&
+					placement?.legacyUnplaced === "reject"
+				) {
+					// A completion that wins the resourceVersion race keeps its original result.
+					await client.replace<V1Job>({
+						...actual,
+						spec: { ...actual.spec, suspend: true },
+					});
+				}
 				return false;
 			}
-			if (!complete) return false;
 			const jobUid = actual.metadata?.uid;
 			if (!jobUid) throw new Error("Missing maintenance Job identity");
 			const pods = await client.list<V1Pod>(
