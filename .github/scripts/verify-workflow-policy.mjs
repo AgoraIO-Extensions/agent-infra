@@ -4,7 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "prepare-preview-images.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -356,6 +356,48 @@ export function validateWorkflowDocuments(workflows) {
       !sameObject(enrollmentStep?.env, {GITHUB_TOKEN: "${{ secrets.GH_TOKEN }}"})) {
     errors.push("Auto-merge Enrollment must use the fixed repository Secret");
   }
+  const preview = workflows["prepare-preview-images.yml"];
+  const sourcePlan = preview?.jobs?.plan;
+  const previewBuild = preview?.jobs?.build;
+  const planStepsPreview = sourcePlan?.steps ?? [];
+  const buildStepsPreview = previewBuild?.steps ?? [];
+  const trustedCheckout = (step) => step?.uses?.startsWith("actions/checkout@") &&
+    sameObject(step.with, {ref: "${{ github.sha }}", "persist-credentials": false});
+  const safeNode = (step) => step?.uses?.startsWith("actions/setup-node@") &&
+    sameObject(step.with, {"node-version": 24, "package-manager-cache": false});
+  const safeUpload = (step, name, path) => step?.uses?.startsWith("actions/upload-artifact@") &&
+    sameObject(step.with, {name, path, "if-no-files-found": "error"});
+  const planInputs = preview?.on?.workflow_dispatch?.inputs ?? {};
+  if (Object.keys(preview?.on ?? {}).join() !== "workflow_dispatch" ||
+      Object.keys(planInputs).sort().join() !== "branch,source_sha" ||
+      Object.values(planInputs).some((input) => input.type !== "string" || input.required !== true) ||
+      !sameObject(preview?.permissions, {contents: "read"}) ||
+      Object.keys(preview?.jobs ?? {}).sort().join() !== "build,plan" ||
+      [preview, sourcePlan, previewBuild].some((part) => part?.env || part?.environment || part?.defaults || part?.container || part?.services || part?.["continue-on-error"]) ||
+      sourcePlan?.["runs-on"] !== "ubuntu-24.04" || sourcePlan?.permissions || sourcePlan?.if ||
+      !sameObject(sourcePlan?.outputs, {source_sha: "${{ steps.plan.outputs.source_sha }}"}) ||
+      planStepsPreview.length !== 5 || planStepsPreview[0]?.run !==
+        'test "$GITHUB_REPOSITORY" = AgoraIO-Extensions/agent-infra\ntest "$GITHUB_REF" = refs/heads/main\ntest "$GITHUB_REF_PROTECTED" = true\n' ||
+      !trustedCheckout(planStepsPreview[1]) || !safeNode(planStepsPreview[2]) ||
+      planStepsPreview[3]?.id !== "plan" || planStepsPreview[3]?.run !== "node deploy/ack/preview-source.ts plan" ||
+      !safeUpload(planStepsPreview[4], "preview-source-${{ github.run_attempt }}", "${{ runner.temp }}/preview-source.json") ||
+      planStepsPreview.some((step) => step.env || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
+    errors.push("Preview source must run read-only on protected main and freeze the canonical branch source");
+  }
+  if (previewBuild?.needs !== "plan" || previewBuild?.if || previewBuild?.["runs-on"] !== "ubuntu-24.04" ||
+      !sameObject(previewBuild?.permissions, {contents: "read", actions: "read", packages: "write"}) ||
+      !isDeepStrictEqual(previewBuild?.strategy?.matrix, {image: ["web", "platform-api", "platform-worker", "enterprise-directory-sync", "agent-runtime-host", "agent-runtime-codex", "agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi", "custom-agent-base"]}) ||
+      !sameObject(previewBuild?.concurrency, {group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}", "cancel-in-progress": false}) ||
+      buildStepsPreview.length !== 6 || !trustedCheckout(buildStepsPreview[0]) || !safeNode(buildStepsPreview[1]) ||
+      !buildStepsPreview[2]?.uses?.startsWith("docker/setup-buildx-action@") ||
+      !sameObject(buildStepsPreview[2]?.with, {"buildkitd-flags": "--debug=false"}) ||
+      buildStepsPreview[3]?.run !== "command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)" ||
+      buildStepsPreview[4]?.run !== "node deploy/release/preview-image.ts" ||
+      !sameObject(buildStepsPreview[4]?.env, {PREVIEW_IMAGE: "${{ matrix.image }}", PREVIEW_SHA: "${{ needs.plan.outputs.source_sha }}", GHCR_TOKEN: "${{ github.token }}"}) ||
+      !safeUpload(buildStepsPreview[5], "preview-${{ matrix.image }}-${{ needs.plan.outputs.source_sha }}-${{ github.run_attempt }}", "${{ runner.temp }}/preview-image.json") ||
+      buildStepsPreview.some((step, index) => (step.env && index !== 4) || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
+    errors.push("Preview image builds must consume the verified source in isolated hosted jobs without deployment authority");
+  }
   const cacheAdmission = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository))";
   const cache = workflows["ack-image-cache.yml"];
   const cacheJobs = cache?.jobs ?? {};
@@ -400,12 +442,12 @@ export function validateWorkflowDocuments(workflows) {
     errors.push("Mirror images must use the verified main archive and pinned tool installer");
   if (mirror?.name !== "Mirror images" ||
       Object.keys(mirror.on ?? {}).sort().join() !== "workflow_dispatch,workflow_run" ||
-      JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images"], types: ["completed"]}) ||
+      JSON.stringify(mirror.on?.workflow_run) !== JSON.stringify({workflows: ["Publish images", "Prepare preview images"], types: ["completed"]}) ||
       Object.keys(mirror.on?.workflow_dispatch?.inputs ?? {}).sort().join() !== "publish_attempt,publish_run_id,references" ||
       !sameObject(mirror.permissions, {contents: "read"}) ||
-      !sameObject(mirror.concurrency, {group: "mirror-images", "cancel-in-progress": false}) ||
+      !sameObject(mirror.concurrency, {group: "${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}", "cancel-in-progress": false}) ||
       Object.keys(mirrorJobs).join() !== "mirror" ||
-      mirrorJobs.mirror?.if !== cacheAdmission ||
+      mirrorJobs.mirror?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow.id == github.event.workflow_run.workflow_id && (github.event.workflow.path == '.github/workflows/publish-images.yml' || (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
       mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" ||
       mirrorJobs.mirror?.environment !== "internal-registry-mirror" ||
       !sameObject(mirrorJobs.mirror?.permissions, {contents: "read", actions: "read", packages: "read"}) ||
