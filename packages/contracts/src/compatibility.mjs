@@ -6473,29 +6473,6 @@ function isPlatformUserDisableOpenApiAddition(previous, current) {
 	const normalized = removeGovernance(structuredClone(current));
 	return findBreakingChanges(previous, normalized).length === 0;
 }
-// #4686 documents the existing v2 error envelope on this one begin response.
-function isConnectionInstallationBeginConflictAddition(previous, current) {
-	const path = "/api/connection-installations";
-	if (previous.paths?.[path]?.post?.responses?.["409"] !== undefined)
-		return false;
-	const next = current.paths?.[path]?.post?.responses?.["409"];
-	if (
-		!isDeepStrictEqual(next, {
-			description:
-				"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
-			content: {
-				"application/json": {
-					schema: { $ref: "#/components/schemas/PilotProtocolErrorV1" },
-				},
-			},
-		})
-	)
-		return false;
-	const normalized = structuredClone(current);
-	delete normalized.paths[path].post.responses["409"];
-	return isDeepStrictEqual(previous, normalized);
-}
-
 function isConnectionInstallationAuthorizationUrlAddition(previous, current) {
 	const normalized = structuredClone(current);
 	const paths = [
@@ -7982,6 +7959,39 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		originalPrevious.info.version === "2.0.0" &&
 		originalCurrent.info.version === originalPrevious.info.version
 	) {
+		// #4686 adds one response to begin. Compare the rest against the original V2 guards.
+		const path = "/api/connection-installations";
+		const before = originalPrevious.paths?.[path]?.post?.responses?.["409"];
+		const after = originalCurrent.paths?.[path]?.post?.responses?.["409"];
+		if (before !== undefined || after !== undefined) {
+			const reviewed = {
+				description:
+					"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+				content: {
+					"application/json": {
+						schema: { $ref: "#/components/schemas/PilotProtocolErrorV1" },
+					},
+				},
+			};
+			if (
+				originalPrevious.openapi !== "3.1.0" ||
+				originalCurrent.openapi !== "3.1.0" ||
+				!isDeepStrictEqual(after, reviewed) ||
+				(before !== undefined && !isDeepStrictEqual(before, reviewed))
+			)
+				return [
+					"removed or changed Connection installation begin conflict response",
+				];
+			const strip = (value) => {
+				const normalized = structuredClone(value);
+				delete normalized.paths[path].post.responses["409"];
+				return normalized;
+			};
+			return findBreakingChanges(
+				before === undefined ? originalPrevious : strip(originalPrevious),
+				strip(originalCurrent),
+			);
+		}
 		const paths = { ...originalCurrent.paths };
 		for (const [endpoint, hash] of Object.entries({
 			access:
@@ -8527,7 +8537,6 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isConnectionCapabilityWebPathAddition(previous, current) &&
 			!isPlatformUserDisableOpenApiAddition(previous, current) &&
 			!isConnectionInstallationAuthorizationUrlAddition(previous, current) &&
-			!isConnectionInstallationBeginConflictAddition(previous, current) &&
 			!isAgentCreationAuditActionOpenApiAddition(previous, current) &&
 			!isAdminAuditActionsRegistration2879OpenApiAddition(previous, current) &&
 			!isWecomAuditActionsRegistration3258OpenApiAddition(previous, current) &&

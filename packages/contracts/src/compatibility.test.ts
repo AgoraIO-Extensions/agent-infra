@@ -231,7 +231,18 @@ it("admits only the reviewed installation paths, headers and restricted response
 		await writeFile(before, JSON.stringify(previous));
 		await writeFile(after, JSON.stringify(current));
 		expect(comparePaths(after, before).status).toBe(0);
+		const withoutConflict = structuredClone(current);
+		delete withoutConflict.paths[installationPath].post.responses["409"];
+		await writeFile(before, JSON.stringify(withoutConflict));
+		expect(comparePaths(after, before).status).toBe(0);
+		expect(comparePaths(before, after).status).toBe(1);
+		await writeFile(before, JSON.stringify(previous));
 		for (const mutate of [
+			(document: typeof current) => {
+				document.paths[installationPath].post.responses["409"].content[
+					"application/json"
+				].schema.$ref = "#/components/schemas/AgentProjectionV2";
+			},
 			(document: typeof current) => {
 				document.paths[installationPath].post.security = [];
 			},
