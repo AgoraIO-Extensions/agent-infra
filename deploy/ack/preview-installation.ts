@@ -1,0 +1,911 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	adoptionKeys,
+	exportSnapshot,
+	pack,
+	parseStatus,
+	profileKey,
+	restore,
+	unpack,
+} from "./preflight-results.ts";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+const namespace = "agent-infra-preview-p1";
+const storeName = "preview-installation-material";
+const uidKey = "agent-infra.agora.io/namespace-uid";
+const installationKey = "agent-infra.agora.io/bootstrap-id";
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
+const marker = "installation.json";
+// Exact outputs of the private generate-material step. Source-provided values stay in the protected input.
+const generatedFiles = new Set([
+	"platform-database-url",
+	"directory-database-url",
+	"directory-migration-database-url",
+	"postgres-admin-password",
+	"postgres-initialization.sql",
+	"api-proxy-token",
+	"service-token",
+	"directory-read-token",
+	"worker-keyring.pem",
+	"encryption-public.pem",
+	"encryption-public.json",
+	"runtime-grant.pem",
+	"runtime-grant-public.pem",
+	"object-storage-access-key-id",
+	"object-storage-secret-access-key",
+	"object-storage-credentials.json",
+	"file-signing.pem",
+	"file-signing-public.pem",
+	"skill-signer.pem",
+	"skill-signer-public.pem",
+	"directory-ca.key",
+	"directory-ca.crt",
+	"directory-tls.key",
+	"directory-tls.crt",
+]);
+type Slot = { laneRoot: string; kubeconfig: string };
+type Identity = { uid: string; installationId: string; createdAt: string };
+type Materials = Record<string, string>;
+type Prepared = {
+	identity?: Identity;
+	projected: Set<string>;
+	stored?: Materials;
+};
+
+function check(ok: unknown, message: string): asserts ok {
+	if (!ok) throw new Error(message);
+}
+function capture(
+	command: string,
+	args: string[],
+	env = process.env,
+	input?: string,
+	cwd?: string,
+	timeout = 60_000,
+): string {
+	const result = spawnSync(command, args, {
+		env,
+		input,
+		cwd,
+		timeout,
+		encoding: "utf8",
+		maxBuffer: 16 * 1024 * 1024,
+	});
+	check(result.status === 0, "PREVIEW_INSTALLATION_COMMAND_FAILED");
+	return result.stdout.trim();
+}
+function json(raw: string) {
+	try {
+		return raw ? JSON.parse(raw) : undefined;
+	} catch {
+		throw new Error("PREVIEW_INSTALLATION_RESPONSE_INVALID");
+	}
+}
+function kube(slot: Slot, args: string[], input?: string) {
+	return capture(
+		"kubectl",
+		["--kubeconfig", slot.kubeconfig, "--request-timeout=30s", ...args],
+		process.env,
+		input,
+	);
+}
+function lane(slot: Slot) {
+	const settings = json(
+		readFileSync(
+			join(slot.laneRoot, "environments", "p1", "lane.json"),
+			"utf8",
+		),
+	);
+	check(
+		settings?.namespace === namespace &&
+			settings.release === "agent-infra" &&
+			settings.cluster?.kubeSystemUid,
+		"PREVIEW_INSTALLATION_LANE_INVALID",
+	);
+	return settings;
+}
+function liveNamespace(slot: Slot) {
+	const system = json(
+		kube(slot, ["get", "namespace", "kube-system", "-o", "json"]),
+	);
+	check(
+		system?.metadata?.uid === lane(slot).cluster.kubeSystemUid,
+		"PREVIEW_INSTALLATION_CLUSTER_MISMATCH",
+	);
+	const live = json(
+		kube(slot, [
+			"get",
+			"namespace",
+			namespace,
+			"--ignore-not-found",
+			"-o",
+			"json",
+		]),
+	);
+	if (live === undefined) return undefined;
+	check(
+		live?.metadata && typeof live.metadata === "object",
+		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
+	);
+	return live.metadata;
+}
+function namespaceIdentity(
+	meta: ReturnType<typeof liveNamespace>,
+): Identity | undefined {
+	if (!meta) return undefined;
+	const installationId = meta?.labels?.[installationKey];
+	check(
+		meta?.name === namespace &&
+			uuid.test(meta.uid) &&
+			uuid.test(installationId) &&
+			meta.labels["agent-infra.agora.io/environment"] === "p1" &&
+			Number.isFinite(Date.parse(meta.creationTimestamp)),
+		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
+	);
+	return { uid: meta.uid, installationId, createdAt: meta.creationTimestamp };
+}
+function identity(slot: Slot): Identity | undefined {
+	const meta = liveNamespace(slot);
+	check(!meta?.deletionTimestamp, "PREVIEW_INSTALLATION_NAMESPACE_MISMATCH");
+	return namespaceIdentity(meta);
+}
+function materialDir(slot: Slot) {
+	const dir = join(realpathSync(slot.laneRoot), ".secrets", "p1", "material");
+	check(realpathSync(dir) === dir, "PREVIEW_INSTALLATION_PATH_INVALID");
+	return dir;
+}
+function materialFile(dir: string, name: string) {
+	check(
+		/^[a-z0-9][a-z0-9.-]{0,127}$/u.test(name),
+		"PREVIEW_INSTALLATION_PATH_INVALID",
+	);
+	const file = join(dir, name);
+	const stat = lstatSync(file, { throwIfNoEntry: false });
+	check(
+		!stat || (stat.isFile() && stat.nlink === 1),
+		"PREVIEW_INSTALLATION_PATH_INVALID",
+	);
+	return file;
+}
+function readStore(slot: Slot, id: Identity): Materials | undefined {
+	const object = json(
+		kube(slot, [
+			"-n",
+			namespace,
+			"get",
+			"secret",
+			storeName,
+			"--ignore-not-found",
+			"-o",
+			"json",
+		]),
+	);
+	if (!object) return undefined;
+	const meta = object.metadata;
+	check(
+		meta?.namespace === namespace &&
+			meta.name === storeName &&
+			!meta.deletionTimestamp &&
+			object.type === "Opaque" &&
+			object.immutable === true &&
+			meta.annotations?.[uidKey] === id.uid &&
+			meta.annotations?.[installationKey] === id.installationId &&
+			meta.ownerReferences?.some(
+				(ref: {
+					kind: string;
+					apiVersion: string;
+					name: string;
+					uid: string;
+				}) =>
+					ref.kind === "Namespace" &&
+					ref.apiVersion === "v1" &&
+					ref.name === namespace &&
+					ref.uid === id.uid,
+			),
+		"PREVIEW_INSTALLATION_STORE_MISMATCH",
+	);
+	return validateMaterials(object.data ?? {});
+}
+function validateMaterials(data: Materials): Materials {
+	check(
+		typeof data === "object" &&
+			!Array.isArray(data) &&
+			Object.entries(data).every(
+				([name, value]) =>
+					generatedFiles.has(name) &&
+					typeof value === "string" &&
+					value.length > 0 &&
+					Buffer.from(value, "base64").toString("base64") === value,
+			),
+		"PREVIEW_INSTALLATION_STORE_INVALID",
+	);
+	return data;
+}
+function revisions(slot: Slot) {
+	const release = lane(slot).release;
+	const rows = json(
+		capture("helm", [
+			"--kubeconfig",
+			slot.kubeconfig,
+			"list",
+			"--namespace",
+			namespace,
+			"--all",
+			"--filter",
+			"^" + release + "$",
+			"-o",
+			"json",
+		]),
+	);
+	check(
+		Array.isArray(rows) &&
+			rows.length <= 1 &&
+			rows.every(
+				(row) => row?.namespace === namespace && row?.name === release,
+			),
+		"PREVIEW_INSTALLATION_RELEASE_INVALID",
+	);
+	return rows;
+}
+function bindInstallation(dir: string, id: Identity) {
+	const file = materialFile(dir, marker);
+	const value = existsSync(file)
+		? json(readFileSync(file, "utf8"))
+		: {
+				schemaVersion: 1,
+				environment: "p1",
+				namespace,
+				installationId: id.installationId,
+				createdAt: id.createdAt,
+			};
+	check(
+		value?.installationId === id.installationId &&
+			(value.namespaceUid === undefined || value.namespaceUid === id.uid) &&
+			value.namespace === namespace &&
+			value.environment === "p1" &&
+			value.schemaVersion === 1,
+		"PREVIEW_INSTALLATION_ID_MISMATCH",
+	);
+	writeFileSync(
+		file,
+		JSON.stringify({ ...value, namespaceUid: id.uid }, null, 2) + "\n",
+		{ mode: 0o600 },
+	);
+}
+
+// Call after projecting the private input and before bootstrap can generate previously missing files.
+export function restorePreviewMaterial(slot: Slot): Prepared {
+	const dir = materialDir(slot);
+	const projected = new Set(readdirSync(dir));
+	const id = identity(slot);
+	if (!id) {
+		if (projected.has(marker)) {
+			const installed = json(readFileSync(materialFile(dir, marker), "utf8"));
+			check(
+				installed?.namespaceUid === undefined,
+				"PREVIEW_INSTALLATION_ID_MISMATCH",
+			);
+		}
+		return { projected };
+	}
+	const stored = readStore(slot, id);
+	if (!stored)
+		check(revisions(slot).length === 0, "PREVIEW_INSTALLATION_STORE_MISSING");
+	bindInstallation(dir, id);
+	for (const [name, value] of Object.entries(stored ?? {})) {
+		const file = materialFile(dir, name);
+		const bytes = Buffer.from(value, "base64");
+		if (existsSync(file))
+			check(
+				readFileSync(file).equals(bytes),
+				"PREVIEW_INSTALLATION_PROJECTED_CONFLICT",
+			);
+		else writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
+	}
+	check(
+		isDeepStrictEqual(id, identity(slot)),
+		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+	);
+	return { identity: id, projected, stored };
+}
+
+// Keep the bytes generated between projection and bootstrap. Source credentials always come from the protected input.
+export function persistPreviewMaterial(slot: Slot, prepared: Prepared): void {
+	const dir = materialDir(slot);
+	const id = identity(slot);
+	check(
+		id && (!prepared.identity || isDeepStrictEqual(prepared.identity, id)),
+		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+	);
+	const file = json(readFileSync(materialFile(dir, marker), "utf8"));
+	check(
+		file?.namespaceUid === id.uid &&
+			file.installationId === id.installationId &&
+			file.namespace === namespace &&
+			file.environment === "p1" &&
+			file.schemaVersion === 1,
+		"PREVIEW_INSTALLATION_ID_MISMATCH",
+	);
+	const data: Materials = {};
+	for (const name of readdirSync(dir)) {
+		if (
+			name === marker ||
+			(prepared.projected.has(name) &&
+				!Object.hasOwn(prepared.stored ?? {}, name))
+		)
+			continue;
+		data[name] = readFileSync(materialFile(dir, name)).toString("base64");
+	}
+	validateMaterials(data);
+	if (prepared.stored)
+		check(
+			isDeepStrictEqual(prepared.stored, data),
+			"PREVIEW_INSTALLATION_MATERIAL_CHANGED",
+		);
+	else {
+		const body = {
+			apiVersion: "v1",
+			kind: "Secret",
+			type: "Opaque",
+			immutable: true,
+			metadata: {
+				name: storeName,
+				namespace,
+				annotations: { [uidKey]: id.uid, [installationKey]: id.installationId },
+				ownerReferences: [
+					{ apiVersion: "v1", kind: "Namespace", name: namespace, uid: id.uid },
+				],
+			},
+			data,
+		};
+		try {
+			kube(
+				slot,
+				["-n", namespace, "create", "-f", "-", "-o", "name"],
+				JSON.stringify(body),
+			);
+		} catch {
+			/* The API may have committed before the acknowledgement arrived. Read back the same named object. */
+		}
+	}
+	check(
+		isDeepStrictEqual(data, readStore(slot, id)) &&
+			isDeepStrictEqual(id, identity(slot)),
+		"PREVIEW_INSTALLATION_PERSIST_FAILED",
+	);
+}
+
+type Preflight = {
+	laneRoot: string;
+	sourceSha: string;
+	work: string;
+	env: NodeJS.ProcessEnv;
+};
+function activeArchive(slot: Slot) {
+	const [row] = revisions(slot);
+	if (!row) return undefined;
+	const revision = String(row.revision);
+	check(
+		row.status === "deployed" && /^[1-9]\d*$/u.test(revision),
+		"PREVIEW_INSTALLATION_RELEASE_UNSETTLED",
+	);
+	const values = json(
+		capture("helm", [
+			"--kubeconfig",
+			slot.kubeconfig,
+			"get",
+			"values",
+			row.name,
+			"--namespace",
+			namespace,
+			"--revision",
+			revision,
+			"-o",
+			"json",
+		]),
+	);
+	if (values?.deploymentPreflightResults === undefined) return undefined;
+	const snapshots = unpack(values.deploymentPreflightResults);
+	const snapshot = snapshots[0];
+	const capacity = values.configuration?.worker?.["session-capacity.json"];
+	check(
+		snapshots.length === 1 &&
+			snapshot &&
+			typeof capacity === "string" &&
+			values.previewSlot?.sourceSha === snapshot.source &&
+			createHash("sha256")
+				.update(Buffer.from(capacity, "base64"))
+				.digest("hex") === snapshot.capacity &&
+			[profileKey, ...adoptionKeys].every((key) => {
+				const [role, name] = key.split("/");
+				return values.configuration?.[role!]?.[name!] === snapshot.files[key];
+			}),
+		"PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH",
+	);
+	return { revision, snapshot, encoded: values.deploymentPreflightResults };
+}
+
+export function preparePreviewPreflight({
+	laneRoot,
+	sourceSha,
+	work,
+	env,
+}: Preflight): string {
+	let log: number | undefined;
+	let readingEvidence = false;
+	try {
+		if (env.AGENT_INFRA_PREVIEW_LOG_FILE) {
+			const file = env.AGENT_INFRA_PREVIEW_LOG_FILE;
+			check(
+				isAbsolute(file) && realpathSync(file) === file,
+				"PREVIEW_PREFLIGHT_LOG_INVALID",
+			);
+			log = openSync(
+				file,
+				constants.O_WRONLY |
+					constants.O_APPEND |
+					constants.O_NOFOLLOW |
+					constants.O_NONBLOCK,
+			);
+			const stat = fstatSync(log);
+			check(
+				stat.isFile() &&
+					stat.nlink === 1 &&
+					stat.uid === process.getuid?.() &&
+					(stat.mode & 0o077) === 0,
+				"PREVIEW_PREFLIGHT_LOG_INVALID",
+			);
+		}
+		const kubeconfig = env.AGENT_INFRA_KUBECONFIG;
+		check(
+			kubeconfig &&
+				env.AGENT_INFRA_RELEASE_FILE &&
+				/^[a-f0-9]{40}$/u.test(sourceSha) &&
+				json(readFileSync(env.AGENT_INFRA_RELEASE_FILE, "utf8"))?.source
+					?.sha === sourceSha,
+			"PREVIEW_PREFLIGHT_SOURCE_MISMATCH",
+		);
+		const slot = { laneRoot, kubeconfig };
+		const id = identity(slot);
+		check(id && readStore(slot, id), "PREVIEW_INSTALLATION_STORE_MISSING");
+		const root = join(laneRoot, ".secrets", "p1");
+		const tools = capture(
+			process.execPath,
+			[join(laneRoot, "scripts", "deployment-tools.mjs")],
+			env,
+		);
+		check(
+			env.GITHUB_WORKSPACE && tools === realpathSync(env.GITHUB_WORKSPACE),
+			"PREVIEW_PREFLIGHT_TOOLS_MISMATCH",
+		);
+		// Only install or execute tools from the private helper's protected-main checkout.
+		capture(
+			"pnpm",
+			[
+				"install",
+				"--frozen-lockfile",
+				"--ignore-scripts",
+				"--filter",
+				".",
+				"--filter",
+				"@agent-infra/platform-worker...",
+				"--filter",
+				"@agent-infra/image-registry...",
+			],
+			env,
+			undefined,
+			tools,
+			15 * 60_000,
+		);
+		capture(
+			"pnpm",
+			[
+				"--filter",
+				"@agent-infra/agent-runtime...",
+				"--filter",
+				"@agent-infra/model-catalog...",
+				"--filter",
+				"@agent-infra/image-registry...",
+				"run",
+				"build",
+			],
+			env,
+			undefined,
+			tools,
+			15 * 60_000,
+		);
+		const status = () =>
+			parseStatus(
+				capture(
+					process.execPath,
+					[
+						join(laneRoot, "scripts", "template-preflight.mjs"),
+						"--env",
+						"p1",
+						"--cache-status",
+					],
+					env,
+				),
+			);
+		readingEvidence = true;
+		let checked = status();
+		const archived = activeArchive(slot);
+		const reuse =
+			archived &&
+			archived.snapshot.source === sourceSha &&
+			archived.snapshot.capacity === checked.capacityInputSha256;
+		if (reuse) {
+			restore(root, sourceSha, checked.releaseScoped, archived.snapshot);
+			checked = status();
+		}
+		const measure = (phase: string) => {
+			const result = spawnSync(
+				"bash",
+				[join(laneRoot, "deploy.sh"), "p1", phase],
+				{
+					env: {
+						...env,
+						...(!reuse || !checked.sameInstallation
+							? { AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: "1" }
+							: {}),
+					},
+					cwd: laneRoot,
+					timeout: 120 * 60_000,
+					stdio: ["ignore", log ?? "ignore", log ?? "ignore"],
+				},
+			);
+			check(result.status === 0, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+		};
+		if (!reuse || !checked.sameInstallation || !checked.current)
+			measure("preflight");
+		if (!reuse || !checked.sameInstallation || !status().retained)
+			measure("preflight-retained");
+		checked = status();
+		const snapshot = exportSnapshot(root, sourceSha, checked);
+		if (reuse) {
+			const [current] = revisions(slot);
+			check(
+				current?.status === "deployed" &&
+					String(current.revision) === archived.revision,
+				"PREVIEW_PREFLIGHT_REVISION_MISMATCH",
+			);
+		}
+		check(
+			isDeepStrictEqual(id, identity(slot)),
+			"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+		);
+		const file = materialFile(realpathSync(work), "preview-preflight-results");
+		writeFileSync(file, pack(snapshot, []), { mode: 0o600 });
+		return file;
+	} catch {
+		if (readingEvidence && log !== undefined)
+			writeSync(log, "PREVIEW_PREFLIGHT_PREPARATION_FAILED\n");
+		throw new Error("PREVIEW_PREFLIGHT_PREPARATION_FAILED");
+	} finally {
+		if (log !== undefined) closeSync(log);
+	}
+}
+
+// Helm's Secret driver silently skips unreadable release records. Compare metadata before trusting its decoded history.
+function helmRecords(slot: Slot) {
+	const columns = [
+		"{{.metadata.name}}",
+		"{{.metadata.uid}}",
+		"{{.metadata.resourceVersion}}",
+		'{{index .metadata.labels "version"}}',
+		'{{index .metadata.labels "status"}}',
+	];
+	const output = kube(slot, [
+		"get",
+		"secrets",
+		"-n",
+		namespace,
+		"--field-selector",
+		"type=helm.sh/release.v1",
+		"-o",
+		"go-template={{range .items}}" + columns.join("|") + '{{"\\n"}}{{end}}',
+	]);
+	const prefix = "sh.helm.release.v1." + lane(slot).release + ".v";
+	return output
+		.split("\n")
+		.filter((line) => {
+			const name = line.split("|", 1)[0] ?? "";
+			return name.slice(0, name.lastIndexOf(".v") + 2) === prefix;
+		})
+		.map((line) => {
+			const [name, uid, version, revision, status, ...extra] = line.split("|");
+			check(
+				!extra.length &&
+					name === prefix + revision &&
+					/^[1-9]\d*$/u.test(revision ?? "") &&
+					uid &&
+					uuid.test(uid) &&
+					version &&
+					status,
+				"PREVIEW_SLOT_HISTORY_INVALID",
+			);
+			return { revision: Number(revision), status, uid, version };
+		})
+		.sort((a, b) => a.revision - b.revision);
+}
+
+function validWriter(runId: unknown, attempt: unknown): boolean {
+	return (
+		typeof runId === "string" &&
+		/^[1-9]\d{0,15}$/u.test(runId) &&
+		typeof attempt === "string" &&
+		/^[1-9]\d{0,8}$/u.test(attempt)
+	);
+}
+
+/** The namespace's data belongs to a branch until the namespace is destroyed. */
+export function assertPreviewBranch(slot: Slot, branch: string): void {
+	const initial = liveNamespace(slot);
+	if (!initial) return;
+	const id = namespaceIdentity(initial);
+	check(
+		id && !initial.deletionTimestamp,
+		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
+	);
+	const records = helmRecords(slot);
+	const [row] = revisions(slot);
+	const readMarker = () =>
+		json(
+			kube(slot, [
+				"get",
+				"secret",
+				"preview-slot-status",
+				"-n",
+				namespace,
+				"--ignore-not-found",
+				"-o",
+				"json",
+			]),
+		);
+	let emptyMarker;
+	if (row) {
+		const helm = (args: string[]) =>
+			json(
+				capture("helm", [
+					"--kubeconfig",
+					slot.kubeconfig,
+					...args,
+					"-n",
+					namespace,
+					"-o",
+					"json",
+				]),
+			);
+		const history = helm([
+			"history",
+			row.name,
+			"--max",
+			String(records.length),
+		]);
+		check(
+			Array.isArray(history) &&
+				history.length > 0 &&
+				history.length === records.length,
+			"PREVIEW_SLOT_HISTORY_INVALID",
+		);
+		for (const [i, entry] of history.entries()) {
+			check(
+				Number.isSafeInteger(entry?.revision) &&
+					entry.revision > 0 &&
+					(!i || entry.revision > history[i - 1].revision) &&
+					entry.revision === records[i]?.revision &&
+					entry.status === records[i]?.status &&
+					[
+						"deployed",
+						"superseded",
+						"failed",
+						"pending-install",
+						"pending-upgrade",
+						"pending-rollback",
+						"uninstalling",
+						"uninstalled",
+					].includes(entry.status),
+				"PREVIEW_SLOT_HISTORY_INVALID",
+			);
+			const values = helm([
+				"get",
+				"values",
+				row.name,
+				"--revision",
+				String(entry.revision),
+			]);
+			const owner = values?.previewSlot;
+			check(
+				owner &&
+					owner.branch === branch &&
+					typeof owner.sourceSha === "string" &&
+					/^[0-9a-f]{40}$/u.test(owner.sourceSha) &&
+					validWriter(owner.runId, owner.attempt),
+				"PREVIEW_SLOT_OCCUPIED",
+			);
+		}
+		const latest = history.at(-1);
+		check(
+			String(latest.revision) === String(row.revision) &&
+				latest.status === row.status,
+			"PREVIEW_SLOT_HISTORY_INVALID",
+		);
+	} else {
+		check(!records.length, "PREVIEW_SLOT_HISTORY_INVALID");
+		const status = readMarker();
+		emptyMarker = status;
+		const field = (name: string) =>
+			Buffer.from(status?.data?.[name] ?? "", "base64").toString("utf8");
+		check(
+			status
+				? status.metadata?.name === "preview-slot-status" &&
+						status.metadata?.namespace === namespace &&
+						!status.metadata.deletionTimestamp &&
+						(field("state") === "initializing" ||
+							(field("state") === "changing" &&
+								validWriter(field("runId"), field("attempt")))) &&
+						field("freshDestroy") === "true" &&
+						!field("revision") &&
+						field("intent") !== "destroy"
+				: initial.labels?.["agent-infra.agora.io/preview-status"] ===
+						"initializing",
+			"PREVIEW_SLOT_HISTORY_INVALID",
+		);
+	}
+	const [last] = revisions(slot);
+	check(
+		isDeepStrictEqual(id, identity(slot)) &&
+			last?.revision === row?.revision &&
+			last?.status === row?.status &&
+			isDeepStrictEqual(records, helmRecords(slot)) &&
+			(row || isDeepStrictEqual(emptyMarker, readMarker())),
+		"PREVIEW_SLOT_HISTORY_CHANGED",
+	);
+}
+
+function recordedDestroyUid(slot: Slot): string | undefined {
+	const fields = [
+		"{{.kind}}",
+		"{{.type}}",
+		"{{.metadata.name}}",
+		"{{.metadata.namespace}}",
+		"{{.metadata.uid}}",
+		"{{.metadata.resourceVersion}}",
+		"{{if .metadata.deletionTimestamp}}deleting{{end}}",
+		'{{index .metadata.annotations "agent-infra.agora.io/certificate-backup"}}',
+		'{{with index .metadata.annotations "agent-infra.agora.io/p1-destroy-uid"}}{{.}}{{end}}',
+		'{{with index .metadata.annotations "agent-infra.agora.io/p1-destroy-certificate"}}{{.}}{{end}}',
+		"{{if .data}}populated{{end}}",
+	];
+	const control = "agent-infra-preview-control",
+		name = "p1-certificate-backup";
+	const parts = kube(slot, [
+		"get",
+		"secret",
+		name,
+		"-n",
+		control,
+		"-o",
+		"go-template=" + fields.join("|"),
+	]).split("|");
+	check(
+		parts.length === fields.length &&
+			parts[0] === "Secret" &&
+			parts[1] === "Opaque" &&
+			parts[2] === name &&
+			parts[3] === control &&
+			uuid.test(parts[4]!) &&
+			parts[5] &&
+			!parts[6] &&
+			parts[7] === "p1",
+		"PREVIEW_DESTROY_RECEIPT_INVALID",
+	);
+	const [, , , , , , , , recorded, state, data] = parts;
+	if (!recorded && !state && !data) return undefined;
+	check(
+		recorded &&
+			uuid.test(recorded) &&
+			(state === "never-issued" || (state === "saved" && data === "populated")),
+		"PREVIEW_DESTROY_RECEIPT_INVALID",
+	);
+	return recorded;
+}
+
+/** An empty slot has no destruction receipt. A resumed private destroy revalidates the recorded UID and certificate. */
+export function preparePreviewDestroy(slot: Slot): string | undefined {
+	const live = liveNamespace(slot);
+	const id = namespaceIdentity(live);
+	const dir = materialDir(slot);
+	if (id && !live.deletionTimestamp) {
+		check(
+			isDeepStrictEqual(id, identity(slot)),
+			"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+		);
+		bindInstallation(dir, id);
+		return id.uid;
+	}
+	const uid = recordedDestroyUid(slot);
+	const file = materialFile(dir, marker);
+	const installed = existsSync(file) ? json(readFileSync(file, "utf8")) : {};
+	check(
+		installed &&
+			typeof installed === "object" &&
+			!Array.isArray(installed) &&
+			(installed.namespace === undefined ||
+				installed.namespace === namespace) &&
+			(installed.environment === undefined || installed.environment === "p1") &&
+			(installed.namespaceUid === undefined ||
+				installed.namespaceUid === uid) &&
+			(!id || id.uid === uid),
+		"PREVIEW_DESTROY_UID_MISMATCH",
+	);
+
+	const last = liveNamespace(slot);
+	check(
+		last?.uid === live?.uid &&
+			last?.deletionTimestamp === live?.deletionTimestamp,
+		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+	);
+	if (uid) {
+		if (id) bindInstallation(dir, id);
+		else
+			writeFileSync(
+				file,
+				JSON.stringify({ ...installed, namespaceUid: uid }) + "\n",
+				{ mode: 0o600 },
+			);
+	}
+	return uid;
+}
+
+// Bind the archived bytes to the revision just deployed, including its mounted API and Worker files.
+export function verifyPreviewPreflight(
+	slot: Slot,
+	revision: number,
+	archiveFile: string,
+): void {
+	try {
+		const id = identity(slot);
+		const bound = json(
+			readFileSync(materialFile(materialDir(slot), marker), "utf8"),
+		);
+		check(
+			id &&
+				bound?.namespace === namespace &&
+				bound?.environment === "p1" &&
+				bound?.namespaceUid === id.uid &&
+				bound.installationId === id.installationId &&
+				readStore(slot, id),
+			"PREVIEW_INSTALLATION_ID_MISMATCH",
+		);
+		const archived = activeArchive(slot);
+		const [current] = revisions(slot);
+		check(
+			isDeepStrictEqual(id, identity(slot)) &&
+				current?.status === "deployed" &&
+				String(current.revision) === String(revision) &&
+				Number.isSafeInteger(revision) &&
+				revision > 0 &&
+				archived?.revision === String(revision) &&
+				archived.encoded === readFileSync(archiveFile, "utf8"),
+			"PREVIEW_PREFLIGHT_REVISION_MISMATCH",
+		);
+	} catch {
+		throw new Error("PREVIEW_PREFLIGHT_REVISION_MISMATCH");
+	}
+}

@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { gunzipSync, gzipSync } from "node:zlib";
+import {
+	packInputs,
+	publishInputs,
+	readInputs,
+} from "../deploy/ack/preview-deployment-inputs.ts";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+function inputs(t) {
+	const dir = mkdtempSync(join(tmpdir(), "preview-package-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const git = (...args) =>
+		execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+	git("init", "-q", "-b", "main");
+	const file = (path) => join(dir, "agent-infra", path);
+	for (const path of [
+		"deploy.sh",
+		"values.schema.json",
+		"values-p1.yaml",
+		"values-generic-chart-p1.yaml",
+		"environments/p1/lane.json",
+		".secrets/p1/secrets.json",
+		".secrets/p1/material/example",
+		".secrets/prod/material/example",
+		"environments/p2/lane.json",
+	]) {
+		mkdirSync(dirname(file(path)), { recursive: true });
+		writeFileSync(file(path), path);
+	}
+	symlinkSync("material/example", file(".secrets/p1/same-material"));
+	const commit = () => {
+		git("add", "-f", "agent-infra");
+		git(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=f@example.invalid",
+			"commit",
+			"-qm",
+			"fixture",
+		);
+		return git("rev-parse", "HEAD");
+	};
+	return { dir, file, commit };
+}
+
+test("publisher writes a private regular patch file and reads back the same run-bound package", (t) => {
+	const { dir, commit } = inputs(t);
+	const sha = commit();
+	const bin = join(dir, "fake-bin");
+	mkdirSync(bin);
+	const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	const remote = "ssh://git@example.invalid/project/config.git";
+	writeFileSync(
+		join(bin, "git"),
+		"#!" +
+			process.execPath +
+			"\n" +
+			`
+		const {spawnSync}=require("node:child_process");
+		const args=process.argv.slice(2).map(arg=>arg===${JSON.stringify(remote)}?${JSON.stringify("file://" + dir)}:arg);
+		const r=spawnSync(${JSON.stringify(git)},args,{stdio:"inherit"});process.exit(r.status ?? 1);
+	`,
+		{ mode: 0o700 },
+	);
+	const secretFile = join(dir, "target.json");
+	const obj = (name, data) => ({
+		type: "Opaque",
+		metadata: {
+			name,
+			namespace: "agent-infra-preview-control",
+			resourceVersion: "7",
+		},
+		data,
+	});
+	const b64 = (str) => Buffer.from(str).toString("base64");
+	writeFileSync(
+		join(dir, "source.json"),
+		JSON.stringify(
+			obj("p1-input-source", {
+				"helm-repository": b64(remote),
+				"helm-deploy-key": b64("fixture"),
+				"known-hosts": b64("fixture"),
+			}),
+		),
+	);
+	writeFileSync(secretFile, JSON.stringify(obj("p1-deploy-input", {})));
+	writeFileSync(
+		join(bin, "kubectl"),
+		"#!" +
+			process.execPath +
+			"\n" +
+			`
+		const fs=require("node:fs"),args=process.argv.slice(2), target=${JSON.stringify(secretFile)};
+		if(args.includes("patch")){
+			const patch=args[args.indexOf("--patch-file")+1],s=fs.lstatSync(patch);
+			if(!s.isFile()||(s.mode&0o777)!==0o600)process.exit(1);
+			const v=JSON.parse(fs.readFileSync(patch)),t=JSON.parse(fs.readFileSync(target));
+			if(v.metadata.resourceVersion!==t.metadata.resourceVersion)process.exit(1);
+			t.data=v.data;fs.writeFileSync(target,JSON.stringify(t));console.log("secret/p1-deploy-input");
+		}else{process.stdout.write(fs.readFileSync(args.includes("p1-input-source")?${JSON.stringify(join(dir, "source.json"))}:target));}
+	`,
+		{ mode: 0o700 },
+	);
+	const event = join(dir, "event.json");
+	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy" } }));
+	const env = {
+		PATH: bin + ":" + process.env.PATH,
+		RUNNER_TEMP: dir,
+		GITHUB_EVENT_PATH: event,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF:
+			repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
+		GITHUB_RUN_ID: "42",
+		GITHUB_RUN_ATTEMPT: "2",
+		KUBERNETES_OIDC_AUDIENCE: "test",
+	};
+	assert.equal(publishInputs(env), sha);
+	const saved = readFileSync(secretFile);
+	assert.throws(
+		() => publishInputs({ ...env, GITHUB_RUN_ATTEMPT: "1" }),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+	);
+	for (const confirmation of ["P1", "p2", ""]) {
+		writeFileSync(
+			event,
+			JSON.stringify({
+				inputs: { command: "destroy", confirm_slot: confirmation },
+			}),
+		);
+		assert.throws(
+			() => publishInputs(env),
+			/PREVIEW_DESTROY_CONFIRMATION_REQUIRED/u,
+		);
+	}
+	assert.deepEqual(readFileSync(secretFile), saved);
+});
+
+test("the consumer receives only p1 files from the bound commit, including schema and in-slot aliases", (t) => {
+	const { dir, file, commit } = inputs(t);
+	const source = commit();
+	writeFileSync(file(".secrets/p1/material/example"), "uncommitted");
+	const bytes = packInputs(dir, source);
+	const files = JSON.parse(gunzipSync(bytes));
+	assert.ok(files["values.schema.json"]);
+	assert.equal(
+		files[".secrets/p1/same-material"],
+		files[".secrets/p1/material/example"],
+	);
+	assert.equal(
+		Buffer.from(files[".secrets/p1/same-material"], "base64").toString(),
+		".secrets/p1/material/example",
+	);
+	assert.ok(
+		Object.keys(files).every(
+			(key) => !key.includes("/prod/") && !key.includes("/p2/"),
+		),
+	);
+	const command = join(dir, "kubectl");
+	writeFileSync(command, '#!/bin/sh\ncat "$FAKE_SECRET"\n', { mode: 0o700 });
+	const env = {
+		PATH: dir + ":" + process.env.PATH,
+		FAKE_SECRET: join(dir, "secret.json"),
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF:
+			repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
+		GITHUB_RUN_ID: "42",
+		GITHUB_RUN_ATTEMPT: "2",
+	};
+	const secret = (packed, extra = {}) => {
+		const binding = {
+			commit: source,
+			run: "42",
+			attempt: "2",
+			sha256: createHash("sha256").update(packed).digest("hex"),
+			...extra,
+		};
+		writeFileSync(
+			env.FAKE_SECRET,
+			JSON.stringify({
+				type: "Opaque",
+				metadata: {
+					namespace: "agent-infra-preview-control",
+					name: "p1-deploy-input",
+					resourceVersion: "1",
+				},
+				data: {
+					"inputs.gz": packed.toString("base64"),
+					"binding.json": Buffer.from(JSON.stringify(binding)).toString(
+						"base64",
+					),
+				},
+			}),
+		);
+	};
+	const work = join(dir, "consumer");
+	mkdirSync(work);
+	for (const invalid of [
+		{ attempt: "1" },
+		{ run: "41" },
+		{ sha256: "0".repeat(64) },
+		{ commit: "f".repeat(40) },
+	]) {
+		secret(bytes, invalid);
+		assert.throws(
+			() => readInputs(work, "fake", source, env),
+			/PREVIEW_DEPLOY_INPUT_INVALID/u,
+		);
+		assert.ok(!existsSync(join(work, "agent-infra")));
+	}
+	secret(bytes);
+	const root = readInputs(work, "fake", source, env);
+	assert.equal(
+		readFileSync(join(root, ".secrets/p1/same-material"), "utf8"),
+		".secrets/p1/material/example",
+	);
+	const invalidWork = join(dir, "invalid");
+	mkdirSync(invalidWork);
+	secret(
+		gzipSync(JSON.stringify({ ...files, "../outside": files["deploy.sh"] })),
+	);
+	assert.throws(
+		() => readInputs(invalidWork, "fake", source, env),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+	);
+	assert.ok(!existsSync(join(invalidWork, "outside")));
+});
+
+test("a p1 alias pointing outside the slot fails before publication", (t) => {
+	const { dir, file, commit } = inputs(t);
+	symlinkSync("../prod/material/example", file(".secrets/p1/outside"));
+	assert.throws(
+		() => packInputs(dir, commit()),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+	);
+});
