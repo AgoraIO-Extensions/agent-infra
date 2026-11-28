@@ -10,6 +10,8 @@ import { previewArtifactReader } from "../release/preview-artifact.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha40 = /^[a-f0-9]{40}$/u;
 const parentPath = ".github/workflows/deploy-preview.yml";
+const parentWorkflow = `${repository}/${parentPath}@refs/heads/main`;
+const childWorkflow = `${repository}/.github/workflows/prepare-preview-images.yml@refs/heads/main`;
 type Wait = () => Promise<void>;
 
 function runNumber(input: unknown) {
@@ -18,7 +20,7 @@ function runNumber(input: unknown) {
 }
 
 async function parentMainSha(env: NodeJS.ProcessEnv, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait): Promise<string> {
-	assert(env.GITHUB_WORKFLOW_REF === `${repository}/.github/workflows/prepare-preview-images.yml@refs/heads/main` && env.GH_TOKEN, "PREVIEW_EXECUTOR_UNTRUSTED");
+	assert(env.GITHUB_WORKFLOW_REF === childWorkflow && env.GH_TOKEN, "PREVIEW_EXECUTOR_UNTRUSTED");
 	const childId = runNumber(env.GITHUB_RUN_ID);
 	const { json, read } = previewArtifactReader(env, env.GH_TOKEN);
 	const workflow = json("actions/workflows/deploy-preview.yml");
@@ -59,6 +61,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (phase !== "plan") throw new Error("PREVIEW_PHASE_INVALID");
 	if (env.GITHUB_EVENT_NAME !== "workflow_dispatch" || env.GITHUB_REPOSITORY !== repository ||
 		env.GITHUB_REF !== "refs/heads/main" || env.GITHUB_REF_PROTECTED !== "true" ||
+		(env.GITHUB_WORKFLOW_REF !== parentWorkflow && env.GITHUB_WORKFLOW_REF !== childWorkflow) ||
 		!sha40.test(env.GITHUB_SHA ?? "") || !env.GITHUB_WORKSPACE) throw new Error("PREVIEW_EXECUTOR_UNTRUSTED");
 	const git = (...args: string[]) => spawnSync("git", args, {
 		cwd: env.GITHUB_WORKSPACE, env: { ...env, GH_TOKEN: undefined }, encoding: "utf8", timeout: 120_000,

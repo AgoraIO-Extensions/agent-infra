@@ -471,6 +471,7 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 		["wrong attempt name", { name: "preview-parent-source-1" }],
 		["wrong run", { workflow_run: { id: 52 } }],
 		["oversized", { size_in_bytes: 65537 }],
+		["incorrect ZIP length", { size_in_bytes: 1 }],
 		[
 			"digest mismatch",
 			{ digest: "sha256:" + "0".repeat(64) },
@@ -555,6 +556,7 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 		GITHUB_REPOSITORY: "someone/agent-infra",
 		GITHUB_REF: "refs/heads/feature/p1",
 		GITHUB_REF_PROTECTED: "false",
+		GITHUB_WORKFLOW_REF: repository + "/.github/workflows/unrelated.yml@refs/heads/main",
 		GITHUB_SHA: tip,
 	})) {
 		await t.test("rejects untrusted executor context " + key, () => {

@@ -25,6 +25,7 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 			Number.isSafeInteger(artifact.id) && artifact.id > 0 && (!artifact.workflow_run || artifact.workflow_run.id === runId) &&
 			Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= receiptLimit, "PREVIEW_ARTIFACT_INVALID");
 		const zip = api(`actions/artifacts/${artifact.id}/zip`, [], receiptLimit);
+		assert(zip.length === artifact.size_in_bytes, "PREVIEW_ARTIFACT_INVALID");
 		assert(`sha256:${createHash("sha256").update(zip).digest("hex")}` === artifact.digest, "PREVIEW_ARTIFACT_DIGEST_INVALID");
 		const dir = mkdtempSync(join(temp, "preview-receipt-"));
 		try {
