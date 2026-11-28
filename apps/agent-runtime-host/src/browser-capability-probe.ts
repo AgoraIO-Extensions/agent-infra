@@ -12,6 +12,12 @@ import type {
 	BrowserCapabilityDeclarationV1,
 	RuntimeBrowserCapabilityProbeEvidenceV1,
 } from "@agent-infra/contracts/runtime";
+import {
+	probeBrowserFiles,
+	probeDownloadBytes,
+	probeDownloadPath,
+	probeFileControls,
+} from "./browser-file-probe.js";
 
 /**
  * Verify the deployment-owned Chromium and create the minimal local evidence
@@ -39,9 +45,18 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		(operation) =>
 			operation === "navigate" ||
 			operation === "observe" ||
-			operation === "interact",
+			operation === "interact" ||
+			operation === "files" ||
+			operation === "side_effects",
 	);
 	const verifiedAt = new Date().toISOString();
+	const probeFiles =
+		operations.includes("files") &&
+		operations.includes("side_effects") &&
+		input.declaration.policy.maxUploadBytes > 0 &&
+		input.declaration.policy.maxDownloads > 0 &&
+		input.declaration.policy.maxDownloadBytes > 0 &&
+		input.declaration.policy.maxScreenshotBytes > 0;
 	const evidenceHash = (verifiedOperations: typeof operations) =>
 		createHash("sha256")
 			.update(
@@ -122,7 +137,19 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 			if (request.url() === probeOrigin && request.method() === "GET")
 				await route.fulfill({
 					contentType: "text/html; charset=utf-8",
-					body: '<html><body><main>agent-infra-browser-readiness</main><button type="button" onclick="this.textContent=\'Clicked\'">Continue</button></body></html>',
+					body: `<html><body><main>agent-infra-browser-readiness</main><button type="button" onclick="this.textContent='Clicked'">Continue</button>${probeFiles ? probeFileControls : ""}</body></html>`,
+				});
+			else if (
+				probeFiles &&
+				request.url() === new URL(probeDownloadPath, probeOrigin).href &&
+				request.method() === "GET"
+			)
+				await route.fulfill({
+					headers: {
+						"content-type": "application/octet-stream",
+						"content-disposition": 'attachment; filename="download.txt"',
+					},
+					body: probeDownloadBytes,
 				});
 			else await route.abort("blockedbyclient");
 		});
@@ -137,7 +164,7 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 		if (!observation.text.includes("agent-infra-browser-readiness"))
 			return undefined;
 		const verified = operations.filter(
-			(op) => op !== "interact",
+			(op) => op === "navigate" || op === "observe",
 		) as typeof operations;
 		const target = observation.elements.find(
 			(element) => element.name === "Continue",
@@ -161,6 +188,12 @@ export async function probeRuntimeBrowserCapabilityV1(input: {
 				if (clicked.text.includes("Clicked")) verified.push("interact");
 			}
 		}
+		if (
+			probeFiles &&
+			(await probeBrowserFiles(session, observation, input.signal))
+		)
+			verified.push("files");
+		input.signal.throwIfAborted();
 		return {
 			capabilityVersion: capability.capabilityVersion,
 			operations: verified,

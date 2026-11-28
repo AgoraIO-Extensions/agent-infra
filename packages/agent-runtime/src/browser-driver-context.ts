@@ -120,6 +120,7 @@ function actionRecordSummary(record: BrowserActionRecordV1) {
 		page: record.page,
 		sideEffect: record.sideEffect,
 		...(record.reasonCode ? { reasonCode: record.reasonCode } : {}),
+		...(record.resultFile ? { resultFile: record.resultFile } : {}),
 		...(record.artifact
 			? {
 					artifact: {
@@ -237,7 +238,7 @@ export function createBrowserSessionDriverContextV1(input: {
 					))
 			);
 		},
-		executeTool: async (request, signal, revalidate) => {
+		executeTool: async (request, signal, revalidate, files) => {
 			// The Driver binds executionId, while this request-local context binds
 			// Agent/Conversation/Session and capability identity. A foreign tuple
 			// must never reach the Session controller, even in a controlled adapter.
@@ -268,26 +269,69 @@ export function createBrowserSessionDriverContextV1(input: {
 						await input.session.observe(pageReference(args), revalidate),
 					);
 				}
-				if (request.tool !== "browser_interact")
+				const fileAction = request.tool === "browser_files";
+				if (
+					fileAction &&
+					(!files || !input.capability.operations.includes("files"))
+				)
+					throw new Error("BROWSER_CAPABILITY_FILES_UNAVAILABLE");
+				if (!fileAction && request.tool !== "browser_interact")
 					throw new Error("BROWSER_TOOL_UNSUPPORTED");
 				const page = pageReference(args);
-				if (
+				const kind = args.kind as BrowserActionKindV1;
+				if (fileAction) {
+					if (
+						!["screenshot", "upload", "download"].includes(kind) ||
+						(kind === "screenshot"
+							? args.elementId !== undefined
+							: typeof args.elementId !== "string") ||
+						(kind === "upload"
+							? typeof args.attachmentRef !== "string"
+							: args.attachmentRef !== undefined)
+					)
+						throw new Error("BROWSER_FILE_ACTION_INVALID");
+				} else if (
 					typeof args.elementId !== "string" ||
-					!supportedInteractionKinds.has(args.kind as BrowserActionKindV1)
+					!supportedInteractionKinds.has(kind)
 				)
 					throw new Error("BROWSER_INTERACTION_INVALID");
-				const target: BrowserElementReferenceV1 = {
-					elementId: args.elementId,
-					pageId: page.pageId,
-					pageRevision: page.pageRevision,
-					role: "",
-					name: "",
-				};
+				const target: BrowserElementReferenceV1 | undefined =
+					typeof args.elementId === "string"
+						? {
+								elementId: args.elementId,
+								pageId: page.pageId,
+								pageRevision: page.pageRevision,
+								role: "",
+								name: "",
+							}
+						: undefined;
+				const attachmentRef = args.attachmentRef;
 				const record = await input.session.act(
 					{
-						kind: args.kind as BrowserActionKindV1,
+						kind,
 						page,
 						target,
+						...(fileAction && kind === "upload" ? { sideEffect: true } : {}),
+						...(fileAction &&
+						kind === "upload" &&
+						files &&
+						typeof attachmentRef === "string"
+							? {
+									upload: {
+										attachmentRef,
+										read: (signal?: AbortSignal) =>
+											files.readUpload(
+												attachmentRef,
+												input.capability.policy.maxUploadBytes,
+												request.operationRef,
+												signal,
+											),
+									},
+								}
+							: {}),
+						...(fileAction && kind !== "upload" && files
+							? { publishArtifact: files.publish }
+							: {}),
 						...(typeof args.value === "string" ? { value: args.value } : {}),
 						...(typeof args.key === "string" ? { key: args.key } : {}),
 						actionId: request.actionId,

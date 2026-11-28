@@ -16,6 +16,7 @@ export const piPaseoBrowserOperations = [
 	"navigate",
 	"observe",
 	"interact",
+	"files",
 ] as const;
 export type PiPaseoBrowserOperation = (typeof piPaseoBrowserOperations)[number];
 
@@ -125,8 +126,10 @@ export async function openPiPaseoBrowser(
 	) {
 		throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	}
-	const operations = piPaseoBrowserOperations.filter((op) =>
-		capability.operations.includes(op),
+	const operations = piPaseoBrowserOperations.filter(
+		(op) =>
+			capability.operations.includes(op) &&
+			(op !== "files" || session.browserFiles !== undefined),
 	);
 	if (!operations.length) throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	const assertCurrent = () => {
@@ -260,8 +263,10 @@ export async function openPiPaseoBrowser(
 					workloadRevision: binding.workloadRevision,
 					imageDigest: binding.imageDigest,
 					sideEffect:
-						request.tool === "browser_interact" &&
-						(context.observedSideEffect?.(request) ?? true),
+						(request.tool === "browser_files" &&
+							request.arguments.kind === "upload") ||
+						(request.tool === "browser_interact" &&
+							(context.observedSideEffect?.(request) ?? true)),
 				};
 				return runTool(
 					{
@@ -272,7 +277,11 @@ export async function openPiPaseoBrowser(
 					},
 					signal,
 					async (revalidate) => {
-						if (browser.sideEffect)
+						if (
+							browser.sideEffect &&
+							(request.tool !== "browser_files" ||
+								!capability.operations.includes("side_effects"))
+						)
 							return {
 								value: {
 									actionId,
@@ -287,7 +296,12 @@ export async function openPiPaseoBrowser(
 								phase: "failed",
 								failureCode: "authorization_denied",
 							};
-						const result = await execute(request, signal, revalidate);
+						const result = await execute(
+							request,
+							signal,
+							revalidate,
+							session.browserFiles,
+						);
 						if (
 							result.actionId !== actionId ||
 							result.operationRef !== operationRef ||

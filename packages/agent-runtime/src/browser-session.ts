@@ -143,7 +143,7 @@ export function createBrowserSessionControllerV1(input: {
 				if (request.actionId && pendingCancellationIds.delete(request.actionId))
 					controller.cancelAction(request.actionId);
 				signal?.throwIfAborted();
-				return controller.executeAction(request, revalidate);
+				return controller.executeAction(request, revalidate, signal);
 			} finally {
 				signal?.removeEventListener("abort", cancel);
 			}
