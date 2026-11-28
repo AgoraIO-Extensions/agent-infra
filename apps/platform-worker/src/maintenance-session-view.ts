@@ -23,7 +23,7 @@ import { workloadResourceNameV1 } from "./workload-resource-name.js";
 
 export const maintenanceViewClaim = (agentId: string) =>
 	`${workloadResourceNameV1(agentId)}-views`;
-type NativeProject = "claude" | "codex" | "opencode" | "opencode-paseo" | "pi";
+type NativeProject = "claude" | "codex" | "opencode" | "pi";
 export interface MaintenanceViewBinding {
 	agentId: string;
 	sessionId: string;
@@ -105,7 +105,7 @@ export function createSessionMaintenanceViews(
 		async bind(
 			scope: MaintenanceViewBinding,
 			resourceFence: number,
-			nativeProject?: NativeProject,
+			project?: NativeProject,
 		) {
 			if (!uuid.test(scope.sandboxId))
 				throw new Error("Invalid maintenance Sandbox");
@@ -122,8 +122,6 @@ export function createSessionMaintenanceViews(
 				.update(`${scope.sandboxId}/${resourceFence}`)
 				.digest("hex")
 				.slice(0, 40);
-			const project =
-				nativeProject === "opencode-paseo" ? "opencode" : nativeProject;
 			// Both Worker versions finish the original Job under its existing UID and argv.
 			const original = await runSnapshotJob(
 				scope,
@@ -133,8 +131,8 @@ export function createSessionMaintenanceViews(
 				receipt ?? undefined,
 			);
 			if (!original) return false;
-			if (nativeProject === "opencode-paseo" || nativeProject === "pi") {
-				// Only the immutable view is mounted when adding Skill references.
+			if (project) {
+				// Add Skill resources from the immutable view after the original Job completes.
 				const references = await runSnapshotJob(
 					scope,
 					directory,
@@ -158,7 +156,7 @@ export function createSessionMaintenanceViews(
 	async function runSnapshotJob(
 		scope: MaintenanceViewBinding,
 		directory: string,
-		project: Exclude<NativeProject, "opencode-paseo"> | undefined,
+		project: NativeProject | undefined,
 		name: string,
 		verify?: { digest: string; includeReferences?: true },
 	) {

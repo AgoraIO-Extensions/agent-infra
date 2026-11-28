@@ -4,17 +4,12 @@
  */
 export const controlledFileLimits = () => ({
 	schemaVersion: 1,
-	declaration: {
-		schemaVersion: 1,
-		scope: "agent" as const,
-		revision: 1,
-		expiresAt: "2027-01-01T00:00:00Z",
-		mediaTypes: ["text/plain", "application/pdf"],
-		maxBytes: 10 * 1024 * 1024,
-		updatedAt: "2026-01-01T00:00:00Z",
-		updatedBy: "controlled-employee",
-	},
+	revision: "web-intersection",
+	expiresAt: "2099-01-01T00:00:00Z",
+	mediaTypes: ["text/plain", "application/pdf"],
+	maxBytes: 10 * 1024 * 1024,
 });
 
 export const isFileLimitsRequest = (method: string, pathname: string) =>
-	method === "GET" && pathname.endsWith("/file-limits");
+	method === "GET" &&
+	/^\/api\/v1\/conversations\/[^/]+\/files\/limits$/.test(pathname);

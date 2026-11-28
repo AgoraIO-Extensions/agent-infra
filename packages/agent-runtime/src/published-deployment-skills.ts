@@ -71,7 +71,7 @@ const referenceInventory = z.object({
 export async function openPublishedSkillReferences(
 	skills: string,
 	viewDigest: string | undefined,
-	project: "opencode" | "pi",
+	project: "opencode" | "pi" | "claude",
 ) {
 	const references = new Map<string, { entryPath: string; digest: string }>();
 	const file = join(skills, "..", `${project}-references.json`);
@@ -111,7 +111,7 @@ export async function openPublishedDeploymentSkills(input: {
 	sessionScope: string;
 	hub?: RuntimeFilesystemSkillDirectoryV1;
 	bundledNames: Iterable<string>;
-	includeReferences?: boolean;
+	includeReferences?: "opencode" | "claude";
 }) {
 	if (input.scope !== input.sessionScope) throw denied();
 	const skills = join(input.root, ".agents", "skills");
@@ -167,7 +167,11 @@ export async function openPublishedDeploymentSkills(input: {
 		byPath.set(path, { name, description, path, digest });
 	}
 	const references = input.includeReferences
-		? await openPublishedSkillReferences(skills, frozenDigest, "opencode")
+		? await openPublishedSkillReferences(
+				skills,
+				frozenDigest,
+				input.includeReferences,
+			)
 		: undefined;
 	const assertUnambiguous = (name?: string) => {
 		if (name === undefined ? conflicts.size > 0 : conflicts.has(name))
