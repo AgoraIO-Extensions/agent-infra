@@ -153,3 +153,25 @@ test("a changed p1 revision prevents Task submission; an unsuccessful private co
 	assert.equal(acceptPreview(failed.ctx, failed.io).outcome.passed, false);
 	assert.equal(failed.store.get("preview-accept-91-1").immutable, true);
 });
+
+test("a retried run keeps its first selection across private configuration changes", (t) => {
+	const other = { run: "82", attempt: "2" };
+	for (const firstRecheck of [true, false]) {
+		const first = fixture(t);
+		const setRecheck = (f, value) =>
+			writeFileSync(
+				join(f.ctx.work, ".secrets/p1/material/task-acceptance.json"),
+				JSON.stringify({ owner: "input", recheck: value }),
+			);
+		if (firstRecheck) setRecheck(first, other);
+		acceptPreview(first.ctx, first.io);
+		const retry = fixture(t, first.store);
+		retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+		if (!firstRecheck) setRecheck(retry, other);
+		acceptPreview(retry.ctx, retry.io);
+		assert.deepEqual(
+			retry.calls[0].recheck,
+			firstRecheck ? other : { run: "91", attempt: "1" },
+		);
+	}
+});

@@ -104,37 +104,50 @@ export function acceptPreview(context: Context, io = services) {
 		});
 	const create = (body: string) =>
 		kube(["create", "-n", namespace, "-f", "-", "-o", "name"], body);
-	if (!inputs.recheck) {
-		const claim = kube([
-			"get",
-			"secret",
-			claimName,
-			"-n",
-			namespace,
-			"--ignore-not-found",
-			"-o",
-			"json",
-		]);
-		if (!claim)
-			create(
-				secret(claimName, { attempt: Buffer.from(attempt).toString("base64") }),
-			);
-		else {
-			const object = JSON.parse(claim);
-			assert(
-				object.immutable === true &&
-					object.metadata?.ownerReferences?.some(
-						(o: { uid?: string }) => o.uid === installed.uid,
-					),
-				"PREVIEW_ACCEPT_CLAIM_INVALID",
-			);
-			const saved = Buffer.from(object.data?.attempt ?? "", "base64").toString(
-				"utf8",
-			);
-			previewRun(run, saved);
-			inputs.recheck = { run, attempt: saved };
-		}
+	const claim = kube([
+		"get",
+		"secret",
+		claimName,
+		"-n",
+		namespace,
+		"--ignore-not-found",
+		"-o",
+		"json",
+	]);
+	if (claim) {
+		const saved = JSON.parse(claim);
+		const owner = saved.metadata?.ownerReferences;
+		assert(
+			saved.immutable === true &&
+				saved.type === "Opaque" &&
+				saved.metadata.name === claimName &&
+				saved.metadata.namespace === namespace &&
+				!saved.metadata.deletionTimestamp &&
+				Array.isArray(owner) &&
+				owner.length === 1 &&
+				owner[0].apiVersion === "v1" &&
+				owner[0].kind === "Namespace" &&
+				owner[0].name === namespace &&
+				owner[0].uid === installed.uid,
+			"PREVIEW_ACCEPT_CLAIM_INVALID",
+		);
+		const selected = JSON.parse(
+			Buffer.from(saved.data?.selection ?? "", "base64").toString("utf8"),
+		);
+		previewRun(selected.run, selected.attempt);
+		inputs.recheck = selected;
+	} else {
+		const selected = inputs.recheck ?? { run, attempt };
+		previewRun(selected.run, selected.attempt);
+		create(
+			secret(claimName, {
+				selection: Buffer.from(
+					JSON.stringify({ run: selected.run, attempt: selected.attempt }),
+				).toString("base64"),
+			}),
+		);
 	}
+
 	env.AGENT_INFRA_TASK_ACCEPTANCE_FILE = join(work, "task-input.json");
 	writeFileSync(env.AGENT_INFRA_TASK_ACCEPTANCE_FILE, JSON.stringify(inputs), {
 		flag: "wx",
