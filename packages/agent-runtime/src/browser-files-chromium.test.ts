@@ -21,7 +21,14 @@ import { sandboxAttachmentRefV1 } from "./sandbox-attachments.js";
 
 it
 	.skipIf(!existsSync(chromium.executablePath()))
-	.each(["automatic", "explicit", "expired file", "missing receipt"] as const)(
+	.each([
+		"automatic",
+		"explicit",
+		"same document",
+		"changed document",
+		"expired file",
+		"missing receipt",
+	] as const)(
 	"transfers a signed sample through a %s Chromium form",
 	async (submission) => {
 		const root = await mkdtemp(join(tmpdir(), "browser-files-chromium-"));
@@ -124,6 +131,9 @@ it
 		const recorded: string[] = [];
 		let reads = 0;
 		let authorized = true;
+		const checkGrant = vi.fn(() => {
+			if (!authorized) throw new Error("expired file");
+		});
 		const files = createBrowserSessionFilesV1(
 			{
 				readInput: async () => {
@@ -137,9 +147,7 @@ it
 						fileId,
 						descriptor,
 						body: new Response(sample).body!,
-						revalidate() {
-							if (!authorized) throw new Error("expired file");
-						},
+						revalidate: checkGrant,
 					};
 				},
 				async writeResult(result, body, options) {
@@ -186,9 +194,10 @@ it
 		try {
 			const browser = await manager.acquire(binding, capability);
 			const page = browser.pages()[0] ?? (await browser.newPage());
-			const observed = await session.observe(await session.navigate(origin));
+			let observed = await session.observe(await session.navigate(origin));
 			expect(observed.text).toContain("Page marker 4626");
-			const [input, button, link] = observed.elements;
+			const [input] = observed.elements;
+			let [, button, link] = observed.elements;
 			if (!input || !button || !link)
 				throw new Error("browser controls missing");
 			const invoke = (
@@ -275,13 +284,38 @@ it
 				selectionRequest.abort();
 				expect(localSelected).toHaveBeenCalledOnce();
 				expect(uploaded).toEqual([]);
+				if (
+					submission === "same document" ||
+					submission === "changed document"
+				) {
+					if (submission === "changed document") await page.reload();
+					else await page.goto(origin + "#review");
+					const current = session.currentPage?.();
+					if (!current) throw new Error("current page missing");
+					observed = await session.observe(current);
+					[, button, link] = observed.elements;
+					if (!button || !link) throw new Error("form controls missing");
+					const selectedCount = await page
+						.locator("input")
+						.evaluate((node) => node.files?.length);
+					expect(selectedCount).toBe(submission === "changed document" ? 0 : 1);
+					if (submission === "changed document") authorized = false;
+				}
 				const proposed = await invoke("click", { elementId: button.elementId });
 				expect(proposed.failureCode).toBe(
 					"BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
 				);
 				expect(uploaded).toEqual([]);
-				authorized = submission !== "expired file";
+				if (submission === "expired file") authorized = false;
+				const previousChecks = checkGrant.mock.calls.length;
 				const sent = await confirm("click");
+				if (submission === "same document")
+					expect(checkGrant.mock.calls.length).toBeGreaterThan(previousChecks);
+				if (submission === "changed document") {
+					expect(sent.phase).toBe("completed");
+					expect(uploaded).toEqual([Buffer.alloc(0)]);
+					return;
+				}
 				if (!authorized) {
 					expect(sent).toMatchObject({
 						phase: "failed",
