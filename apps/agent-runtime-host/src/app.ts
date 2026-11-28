@@ -179,6 +179,26 @@ function authorized(header: string | undefined, expectedToken: string) {
 	);
 }
 
+export function runtimeServiceVerifier(
+	options: Pick<
+		RuntimeHostAppOptions,
+		"corePod" | "registeredPodUid" | "serviceToken"
+	>,
+) {
+	const core = options.corePod;
+	if (core)
+		return (header: string | undefined) =>
+			core.accepts(header?.match(/^Bearer (.+)$/)?.[1] ?? "");
+	const token =
+		options.registeredPodUid === undefined
+			? options.serviceToken
+			: registeredSessionPodToken(
+					options.serviceToken,
+					options.registeredPodUid,
+				);
+	return (header: string | undefined) => authorized(header, token);
+}
+
 export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 	const app = new Hono();
 	if (options.validationPurpose) {
@@ -239,26 +259,9 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			return context.body(null, 204);
 		});
 	}
+	const acceptsServiceCredential = runtimeServiceVerifier(options);
 	app.use("/internal/runtime/*", async (context, next) => {
-		if (
-			!(options.corePod
-				? options.corePod.accepts(
-						context.req.header("authorization")?.match(/^Bearer (.+)$/)?.[1] ??
-							"",
-					)
-				: authorized(
-						context.req.header("authorization"),
-						options.serviceToken,
-					) ||
-					(options.registeredPodUid !== undefined &&
-						authorized(
-							context.req.header("authorization"),
-							registeredSessionPodToken(
-								options.serviceToken,
-								options.registeredPodUid,
-							),
-						)))
-		) {
+		if (!acceptsServiceCredential(context.req.header("authorization"))) {
 			return context.json(
 				{
 					schemaVersion: 1,

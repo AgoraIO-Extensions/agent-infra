@@ -11,6 +11,7 @@ import type {
 	ConversationArchiveProjectionV1,
 	ExecutionFailureFactsV1,
 	RecentPersonalConversationsQueryV1,
+	TaskRuntimeRecoveryStateV1,
 } from "@agent-infra/platform-core";
 import {
 	isSessionSandboxReadyV1,
@@ -244,6 +245,7 @@ export interface NativeMetadataRuntimeTargetScopeRequestV1 {
 }
 
 export interface NativeMetadataRuntimeTargetScopeResponseV1 {
+	readonly registeredRuntime?: TaskRuntimeRecoveryStateV1["registeredRuntime"];
 	readonly agentId: string;
 	readonly actorId: string;
 	readonly channelId: string;
@@ -456,6 +458,8 @@ interface RuntimeFileExchangeCredentialScopeRow {
 }
 
 interface NativeMetadataRuntimeTargetScopeRow {
+	readonly registered_host_pod_uid: string | null;
+	readonly registered_session_pod_uid: string | null;
 	readonly conversation_id: string;
 	readonly conversation_agent: string;
 	readonly conversation_actor: string;
@@ -1730,6 +1734,8 @@ export class PostgresConversationQueryV1 {
 								e.session_generation as execution_session_generation,
 								e.authorization_revision as execution_authorization_revision,
 								coalesce(e.accepted_original_host_session_ref, e.original_submit_host_session_ref) as execution_host_scope_ref,
+								e.managed_runtime_target#>>'{registration,podUid}' as registered_host_pod_uid,
+								e.managed_runtime_target->>'sessionPodUid' as registered_session_pod_uid,
 								e.sandbox_id as execution_sandbox_id,
 								s.sandbox_id as allocation_sandbox_id,
 								s.resource_name as allocation_resource_name,
@@ -1875,6 +1881,14 @@ export class PostgresConversationQueryV1 {
 						originalHostScopeRef: row.execution_host_scope_ref,
 						workloadState: workload,
 						sandboxResource,
+						...(row.registered_host_pod_uid && row.registered_session_pod_uid
+							? {
+									registeredRuntime: {
+										hostPodUid: row.registered_host_pod_uid,
+										sessionPodUid: row.registered_session_pod_uid,
+									},
+								}
+							: {}),
 					};
 				},
 				request.signal,

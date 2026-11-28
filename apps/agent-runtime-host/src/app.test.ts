@@ -21,7 +21,7 @@ import type {
 } from "@agent-infra/contracts/runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createRuntimeHostApp } from "./app.js";
+import { createRuntimeHostApp, runtimeServiceVerifier } from "./app.js";
 
 const directories: string[] = [];
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -885,6 +885,20 @@ it("keeps Session instance evidence default-off and wires only an explicitly con
 	expect((await issue(enabled, "wrong-worker")).status).toBe(401);
 	expect(reads).toBe(0);
 	expect((await issue(enabled)).status).toBe(400);
+});
+
+it("selects the service credential for the configured Session Pod", () => {
+	const serviceToken = "fixture-service-token";
+	const legacy = runtimeServiceVerifier({ serviceToken });
+	const registered = runtimeServiceVerifier({
+		serviceToken,
+		registeredPodUid: "pod-a",
+	});
+	expect(legacy(`Bearer ${serviceToken}`)).toBe(true);
+	expect(registered(`Bearer ${serviceToken}`)).toBe(false);
+	expect(
+		registered(`Bearer ${registeredSessionPodToken(serviceToken, "pod-a")}`),
+	).toBe(true);
 });
 
 it("rejects the original managed task at a replacement Session Pod sharing its Service", async () => {

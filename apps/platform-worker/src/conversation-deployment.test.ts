@@ -1932,6 +1932,14 @@ async function executorInstanceFixtureV2() {
 			if (path !== "/internal/runtime/v2/executor-startup/read" || !pin)
 				throw new Error("unexpected fixture destination");
 			const request = JSON.parse(String(init?.body));
+			const sandboxToken = sessionSandboxServiceTokenV1(
+				sessionSandboxDeploymentTokenFixture,
+				workload.policy.namespace,
+				claim.sandbox.sandboxId,
+			);
+			expect(new Headers(init?.headers).get("authorization")).toBe(
+				`Bearer ${runtimeIdentity.registeredSessionPodToken(sandboxToken, request.podUid)}`,
+			);
 			return Response.json(await pin.read(request.challenge));
 		});
 	return {
