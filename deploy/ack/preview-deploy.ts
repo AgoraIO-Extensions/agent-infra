@@ -115,6 +115,7 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 		} else {
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha);
 			const before = previewStatus("status", original);
+			assert("state" in before, "PREVIEW_STATUS_UNAVAILABLE");
 			const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy);
 			const prepared = restorePreviewMaterial(slot, expectedUid);
 			command("bootstrap");
@@ -124,7 +125,7 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			command("deploy");
 			command("verify");
 			const after = previewStatus("status", original);
-			assert(after.state === "deployed" && after.sourceSha === inputs.sourceSha &&
+			assert("state" in after && after.state === "deployed" && after.sourceSha === inputs.sourceSha &&
 				after.branchSha256 === branchHash(inputs.branch) && after.revision && after.sourceRun ===
 				"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
 				"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
