@@ -143,9 +143,12 @@ test("the Issuer and Certificate keep numeric and boolean-like namespaces as str
 					...certManagerArgs({ authorizationRef: "owner-decision" }),
 				),
 			);
-			assert.equal(resources.length, 2);
-			for (const object of resources)
-				assert.equal(object.metadata.namespace, namespace);
+			assert.deepEqual(resources.map((resource) => resource.kind).sort(), [
+				"Certificate",
+				"Issuer",
+			]);
+			for (const resource of resources)
+				assert.equal(resource.metadata?.namespace, namespace);
 		}
 	}
 });
