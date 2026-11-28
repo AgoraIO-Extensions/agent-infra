@@ -1,3 +1,4 @@
+import type { BrowserHandoffPageResponseV1 } from "@agent-infra/contracts/runtime";
 import {
 	Activity,
 	Check,
@@ -6,7 +7,7 @@ import {
 	TriangleAlert,
 	UserRound,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,6 +20,8 @@ import {
 	type BrowserCardPhase,
 	selectBrowserCard,
 } from "./browser-card.js";
+import { BrowserHandoffPanel } from "./browser-handoff-panel.js";
+import { browserHandoffStatusLabels } from "./browser-labels.js";
 import type { ConversationTimelineEventV2 } from "./conversation-timeline.js";
 
 const phaseIcons: Record<BrowserCardPhase, typeof Eye> = {
@@ -97,6 +100,23 @@ export function BrowserActivityCard({
 		now: now(),
 	});
 	useExpiryTick(card?.expiresAt, now);
+	const liveCommand = card?.actions.find(
+		(action) => action.command.kind === "return_to_agent",
+	)?.command;
+	const liveId =
+		liveCommand?.kind === "return_to_agent" ? liveCommand.handoffId : undefined;
+	type LiveStatus =
+		| BrowserHandoffPageResponseV1["record"]["status"]
+		| "unavailable";
+	const [runtime, setRuntime] = useState<{ id: string; status: LiveStatus }>();
+	const onState = useCallback(
+		(status: LiveStatus) => {
+			if (liveId) setRuntime({ id: liveId, status });
+		},
+		[liveId],
+	);
+	const status = runtime && runtime.id === liveId ? runtime.status : undefined;
+	const unavailable = !!status && status !== "active";
 	if (!card || (card.phase === "idle" && !includeIdle)) return null;
 	const records =
 		recordPhases.has(card.phase) &&
@@ -122,8 +142,12 @@ export function BrowserActivityCard({
 						<Icon />
 					</span>
 					<div>
-						<strong id={titleId}>{card.title}</strong>
-						<p className="browser-capability-body">{card.body}</p>
+						<strong id={titleId}>
+							{unavailable ? "浏览器接管状态" : card.title}
+						</strong>
+						{!unavailable && (
+							<p className="browser-capability-body">{card.body}</p>
+						)}
 					</div>
 				</div>
 				<div className="browser-capability-status">
@@ -157,6 +181,20 @@ export function BrowserActivityCard({
 					))}
 				</ol>
 			)}
+			{conversationId &&
+				executionId &&
+				actions.map(
+					(action) =>
+						action.command.kind === "return_to_agent" && (
+							<BrowserHandoffPanel
+								key={action.command.handoffId}
+								conversationId={conversationId}
+								executionId={executionId}
+								handoffId={action.command.handoffId}
+								onState={onState}
+							/>
+						),
+				)}
 			{(actions.length > 0 || records) && (
 				<div className="browser-capability-actions">
 					{actions.map((action) => (
@@ -167,7 +205,10 @@ export function BrowserActivityCard({
 							type="button"
 							variant={action.variant}
 							aria-label={action.accessibleName}
-							disabled={busy}
+							disabled={
+								busy ||
+								(unavailable && action.command.kind === "return_to_agent")
+							}
 							focusableWhenDisabled
 							data-browser-action={action.command.kind}
 							onClick={() => invoke(action.command)}

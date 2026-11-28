@@ -172,6 +172,20 @@ export const RuntimeBrowserHandoffResponseV3Schema = z.strictObject({
 	view: BrowserHandoffPageViewV1Schema.optional(),
 });
 
+export const BrowserHandoffPageDispatchV1Schema = z.strictObject({
+	actorId: OpaqueIdV1Schema,
+	agentId: OpaqueIdV1Schema,
+	conversationId: OpaqueIdV1Schema,
+	executionId: OpaqueIdV1Schema,
+	handoffId: OpaqueIdV1Schema,
+	requestId: OpaqueIdV1Schema,
+	traceId: OpaqueIdV1Schema,
+	command: BrowserHandoffPageInputV1Schema,
+});
+export type BrowserHandoffPageDispatchV1 = z.infer<
+	typeof BrowserHandoffPageDispatchV1Schema
+>;
+
 export const BrowserHandoffPageResponseV1Schema = z.strictObject({
 	record: RuntimeBrowserHandoffRecordV3Schema,
 	view: BrowserHandoffPageViewV1Schema.optional(),
