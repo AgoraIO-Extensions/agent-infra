@@ -70,6 +70,24 @@ test("store round-trips release-specific results and retains previous capacities
 	);
 });
 
+test("a same-source and capacity snapshot keeps the active proof until Helm finishes", () => {
+	const changed = {
+		...snapshot,
+		files: {
+			...files,
+			"api/template-validation-pi.json": Buffer.from("next").toString("base64"),
+		},
+	};
+	assert.deepEqual(unpack(pack(changed, [snapshot], snapshot)), [
+		changed,
+		snapshot,
+	]);
+	assert.deepEqual(unpack(pack(snapshot, [changed, snapshot], snapshot)), [
+		snapshot,
+		changed,
+	]);
+});
+
 test("the result store refuses unrelated Secret paths, malformed base64 and incomplete snapshots", () => {
 	const payload = (f) =>
 		gzipSync(JSON.stringify([{ ...snapshot, files: f }])).toString("base64");

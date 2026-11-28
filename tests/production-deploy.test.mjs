@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import {
 	acceptOutcome,
@@ -331,6 +331,7 @@ function harness({
 	preflightReady = true,
 	retainedReady = true,
 	measurementFails = false,
+	revisionChangesDuringMeasurement = false,
 	livePreflightMismatch = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
@@ -382,10 +383,11 @@ function harness({
 	writeFileSync(
 		join(lane, "scripts", "template-preflight.mjs"),
 		`
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
 const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
-  Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
+  Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
+  readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
 console.log(JSON.stringify({ current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
   capacityInputSha256: "${createHash("sha256").update(capacity).digest("hex")}", releaseScoped: false, files }));
 `,
@@ -439,6 +441,7 @@ fi
 if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
   ${measurementFails ? "exit 8" : ":"}
+  ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight ]]; then touch "$(dirname "$0")/.current"; else touch "$(dirname "$0")/.retained"; fi
 fi
 if [[ "$2" == diff || "$2" == deploy ]]; then
@@ -529,6 +532,7 @@ esac`,
 	stub(
 		"helm",
 		`if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
+if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2])}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))}; exit 0; fi
@@ -618,6 +622,20 @@ esac`,
 		run: (phase, extra) =>
 			spawnSync(process.execPath, [deployScript, phase], { env: env(extra) })
 				.status,
+		reorderStoreAfterFailedUpgrade: () => {
+			const file = join(root, "cache.json");
+			const cache = JSON.parse(readFileSync(file, "utf8"));
+			const [active] = JSON.parse(
+				gunzipSync(Buffer.from(cache.data["results.gz"], "base64")),
+			);
+			const failed = structuredClone(active);
+			failed.files["api/template-validation-codex.json"] =
+				Buffer.from("new measured bytes").toString("base64");
+			cache.data["results.gz"] = gzipSync(
+				JSON.stringify([failed, active]),
+			).toString("base64");
+			writeFileSync(file, JSON.stringify(cache));
+		},
 		removeGitResults: () =>
 			rmSync(join(lane, ".secrets", "prod", "config", "api"), {
 				recursive: true,
@@ -657,6 +675,7 @@ test("verified legacy results are imported in Apply and later verify uses only t
 	assert.equal(h.receipt().preflight, "import");
 	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
 	h.removeGitResults();
+	h.reorderStoreAfterFailedUpgrade();
 	assert.equal(
 		h.run("plan", { DEPLOY_COMMAND: "verify" }),
 		0,
@@ -683,6 +702,39 @@ test("import requires all deployed validation and capacity files to match", (t) 
 	);
 });
 
+test("partial import compares deployed template bytes before reusing current measurements", (t) => {
+	const h = harness({
+		acceptance: true,
+		livePreflightMismatch: true,
+		retainedReady: false,
+		measurementFails: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.deepEqual(
+		h.calls().map((call) => call.split(" ")[2]),
+		["gate", "preflight"],
+	);
+});
+
+test("a concurrent Helm change during measurement stops before storing results or deploying", (t) => {
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		revisionChangesDuringMeasurement: true,
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 1);
+	assert.match(h.receipt().error, /DEPLOY_RELEASE_MOVED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/patch secret production-preflight-results/u,
+	);
+	assert.equal(
+		h.calls().some((call) => call.includes(" prod deploy")),
+		false,
+	);
+});
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
 	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
 	t.after(h.cleanup);

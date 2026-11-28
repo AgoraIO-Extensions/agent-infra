@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { exportSnapshot, pack, parseStatus, restore, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { adoptionKeys, exportSnapshot, pack, parseStatus, profileKey, readMountedInputs, restore, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
@@ -637,36 +637,48 @@ function preparation(context: Context) {
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status",
 	]));
 	let checked = status();
-	// A release config directory may differ between tags. Restore its logical files into
-	// the selected directory, then check their actual template and capacity bindings.
-	const candidates = stored.toSorted((a, b) => score(b) - score(a));
-	function score(snapshot: ResultSnapshot) {
-		return Number(snapshot.source === source) * 2 + Number(snapshot.capacity === checked.capacityInputSha256);
-	}
+	const live = context.livePreflight ?? {};
+	const matchesLive = (files: Record<string, string>, keys: string[]) =>
+		keys.every(key => typeof live[key] === "string" && files[key] === live[key]);
+	const active = stored.find(snapshot => snapshot.source === context.liveSource &&
+		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]));
+	const verifying = context.inputs.command === "verify";
+	const isSelected = (item: ResultSnapshot) => item.source === source && item.capacity === checked.capacityInputSha256;
+	const candidates = verifying ? (active ? [active] : []) : [
+		...stored.filter(isSelected), ...stored.filter(item => !isSelected(item)),
+	];
+	let selected: ResultSnapshot | undefined;
 	let matchingCapacity = context.liveSource === source && context.liveCapacityHash === checked.capacityInputSha256;
-	if (candidates.length) {
-		const snapshot = candidates[0]!;
-		restore(root,source,checked.releaseScoped,snapshot);
+	for (const candidate of candidates) {
+		// Try all exact historical results before using an older snapshot to seed remeasurement.
+		if (selected && !isSelected(candidate)) break;
+		restore(root, source, checked.releaseScoped, candidate);
 		checked = status();
-		matchingCapacity = snapshot.capacity === checked.capacityInputSha256;
+		selected = candidate;
+		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
+		if (matchingCapacity && checked.current && checked.retained) break;
 	}
-	if (!stored.length && matchingCapacity && checked.current && checked.retained) {
-		const candidate = exportSnapshot(root, source, checked);
-		const inputs = Object.entries(candidate.files).filter(([key]) => !key.startsWith("evidence/"));
-		matchingCapacity = inputs.every(([key, value]) => context.livePreflight?.[key] === value);
+	let profilesMatch = matchingCapacity;
+	let adoptionsMatch = matchingCapacity;
+	if (!selected) {
+		if (stored.length) matchingCapacity = false;
+		// The one-time legacy import requires a byte match to this revision for each reusable part.
+		const mounted = readMountedInputs(root, source, checked);
+		profilesMatch = matchingCapacity && matchesLive(mounted, [profileKey]);
+		adoptionsMatch = matchingCapacity && matchesLive(mounted, adoptionKeys);
 	}
-	const current = matchingCapacity && checked.current;
-	const retained = matchingCapacity && checked.retained;
-	context.receipt.preflight = current && retained ? (stored.length ? "reuse" : "import") : "required";
+	const current = profilesMatch && adoptionsMatch && checked.current;
+	const retained = profilesMatch && checked.retained;
+	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	return {
 		ready: current && retained,
 		finish() {
 			if (!current || !retained) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
-				if (!matchingCapacity) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
+				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
 				if (!current) required(context, "template preflight", ["preflight"]);
-				if (!matchingCapacity || !status().retained) required(context, "retained capacity preflight", ["preflight-retained"]);
+				if (!profilesMatch || !status().retained) required(context, "retained capacity preflight", ["preflight-retained"]);
 				checked = status();
 				if (!checked.current || !checked.retained)
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");
@@ -674,7 +686,7 @@ function preparation(context: Context) {
 			}
 		},
 		publish() {
-			const payload = pack(exportSnapshot(root,source,checked),stored);
+			const payload = pack(exportSnapshot(root,source,checked),stored,active);
 			if (payload !== encoded) {
 				const patch = join(context.work,"preflight-results.patch");
 				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:version},data:{"results.gz":payload}}),{mode:0o600});
@@ -799,6 +811,7 @@ async function apply(context: Context): Promise<void> {
 				const changed = admissionError({command,approved,plannedReasons,currentReasons:gate(context)});
 				if (changed) throw new DeployError("DEPLOY_APPROVAL_REQUIRED",changed);
 				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+				prepareRelease(context, context.lane!);
 				if (capture(context,"git",["ls-remote",context.helmRepository!,"refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
 					throw new DeployError("DEPLOY_HELM_MAIN_MOVED","environment main moved during preflight; start a new run");
 			}

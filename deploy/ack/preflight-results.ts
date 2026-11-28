@@ -8,6 +8,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 type Files = Record<string, string>;
@@ -88,17 +89,21 @@ export function unpack(encoded: string | undefined): ResultSnapshot[] {
 export function pack(
 	snapshot: ResultSnapshot,
 	previous: ResultSnapshot[],
+	active?: ResultSnapshot,
 ): string {
 	validateSnapshot(snapshot);
+	const keep =
+		active && !isDeepStrictEqual(active, snapshot)
+			? [snapshot, active]
+			: [snapshot];
 	const snapshots = [
-		snapshot,
+		...keep,
 		...previous.filter(
-			(old) =>
-				old.source !== snapshot.source || old.capacity !== snapshot.capacity,
+			(old) => !keep.some((item) => isDeepStrictEqual(old, item)),
 		),
 	];
 	// Keep recent launch inputs available for rollback within the Kubernetes Secret size limit.
-	while (snapshots.length) {
+	while (snapshots.length >= keep.length) {
 		const body = Buffer.from(JSON.stringify(snapshots));
 		if (body.length <= maxUnpackedBytes) {
 			const bytes = gzipSync(body);
@@ -139,6 +144,26 @@ function fileLocation(
 			throw new Error("invalid preflight file type");
 	}
 	return file;
+}
+
+export const profileKey = "worker/execution-capacity-profiles.json";
+export const adoptionKeys = ["codex", "claude", "pi", "opencode"].map(
+	(id) => `api/template-validation-${id}.json`,
+);
+
+export function readMountedInputs(
+	root: string,
+	source: string,
+	status: ResultStatus,
+): Files {
+	const files: Files = {};
+	for (const key of [profileKey, ...adoptionKeys]) {
+		const file = fileLocation(root, source, status.releaseScoped, key);
+		if (relative(root, file) !== status.files[key])
+			throw new Error("unexpected preflight result location");
+		if (existsSync(file)) files[key] = readFileSync(file).toString("base64");
+	}
+	return files;
 }
 
 export function exportSnapshot(
