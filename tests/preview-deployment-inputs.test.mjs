@@ -16,6 +16,7 @@ import { test } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	packInputs,
+	publishInputs,
 	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
 
@@ -25,7 +26,7 @@ function inputs(t) {
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const git = (...args) =>
 		execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
-	git("init", "-q");
+	git("init", "-q", "-b", "main");
 	const file = (path) => join(dir, "agent-infra", path);
 	for (const path of [
 		"deploy.sh",
@@ -57,6 +58,94 @@ function inputs(t) {
 	};
 	return { dir, file, commit };
 }
+
+test("publisher writes a private regular patch file and reads back the same run-bound package", (t) => {
+	const { dir, commit } = inputs(t);
+	const sha = commit();
+	const bin = join(dir, "fake-bin");
+	mkdirSync(bin);
+	const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	const remote = "ssh://git@example.invalid/project/config.git";
+	writeFileSync(
+		join(bin, "git"),
+		"#!" +
+			process.execPath +
+			"\n" +
+			`
+		const {spawnSync}=require("node:child_process");
+		const args=process.argv.slice(2).map(arg=>arg===${JSON.stringify(remote)}?${JSON.stringify("file://" + dir)}:arg);
+		const r=spawnSync(${JSON.stringify(git)},args,{stdio:"inherit"});process.exit(r.status ?? 1);
+	`,
+		{ mode: 0o700 },
+	);
+	const secretFile = join(dir, "target.json");
+	const obj = (name, data) => ({
+		type: "Opaque",
+		metadata: {
+			name,
+			namespace: "agent-infra-preview-control",
+			resourceVersion: "7",
+		},
+		data,
+	});
+	const b64 = (str) => Buffer.from(str).toString("base64");
+	writeFileSync(
+		join(dir, "source.json"),
+		JSON.stringify(
+			obj("p1-input-source", {
+				"helm-repository": b64(remote),
+				"helm-deploy-key": b64("fixture"),
+				"known-hosts": b64("fixture"),
+			}),
+		),
+	);
+	writeFileSync(secretFile, JSON.stringify(obj("p1-deploy-input", {})));
+	writeFileSync(
+		join(bin, "kubectl"),
+		"#!" +
+			process.execPath +
+			"\n" +
+			`
+		const fs=require("node:fs"),args=process.argv.slice(2), target=${JSON.stringify(secretFile)};
+		if(args.includes("patch")){
+			const patch=args[args.indexOf("--patch-file")+1],s=fs.lstatSync(patch);
+			if(!s.isFile()||(s.mode&0o777)!==0o600)process.exit(1);
+			const v=JSON.parse(fs.readFileSync(patch)),t=JSON.parse(fs.readFileSync(target));
+			if(v.metadata.resourceVersion!==t.metadata.resourceVersion)process.exit(1);
+			t.data=v.data;fs.writeFileSync(target,JSON.stringify(t));console.log("secret/p1-deploy-input");
+		}else{process.stdout.write(fs.readFileSync(args.includes("p1-input-source")?${JSON.stringify(join(dir, "source.json"))}:target));}
+	`,
+		{ mode: 0o700 },
+	);
+	const event = join(dir, "event.json");
+	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy" } }));
+	const env = {
+		PATH: bin + ":" + process.env.PATH,
+		RUNNER_TEMP: dir,
+		GITHUB_EVENT_PATH: event,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF:
+			repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
+		GITHUB_RUN_ID: "42",
+		GITHUB_RUN_ATTEMPT: "2",
+		KUBERNETES_OIDC_AUDIENCE: "test",
+	};
+	assert.equal(publishInputs(env), sha);
+	const saved = readFileSync(secretFile);
+	assert.throws(
+		() => publishInputs({ ...env, GITHUB_RUN_ATTEMPT: "1" }),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+	);
+	writeFileSync(
+		event,
+		JSON.stringify({ inputs: { command: "destroy", confirm_slot: "P1" } }),
+	);
+	assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/u);
+	assert.deepEqual(readFileSync(secretFile), saved);
+});
 
 test("the consumer receives only p1 files from the bound commit, including schema and in-slot aliases", (t) => {
 	const { dir, file, commit } = inputs(t);

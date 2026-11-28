@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+	appendFileSync,
+	closeSync,
 	existsSync,
 	mkdtempSync,
 	readFileSync,
@@ -12,6 +15,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import {
+	openPreviewLog,
 	previewCommand,
 	savePreviewLog,
 	writeRelease,
@@ -101,6 +105,37 @@ test("the private release reconstructs the event branch after checking the appro
 	}
 	writeRelease(file, encode(source), branch, env.GITHUB_SHA);
 	assert.equal(JSON.parse(readFileSync(file)).source.branch, branch);
+});
+
+test("preflight output survives later deploy and verify writes through the original descriptor", (t) => {
+	const { dir } = fixture(t);
+	const path = join(dir, "command.log");
+	const fd = openPreviewLog(path);
+	try {
+		assert.throws(() => openPreviewLog(path), { code: "EEXIST" });
+		const command = (name) =>
+			execFileSync(
+				process.execPath,
+				["-e", "console.log(process.argv[1])", name],
+				{ stdio: ["ignore", fd, fd] },
+			);
+		command("bootstrap");
+		appendFileSync(path, "preflight\n");
+		command("deploy");
+		command("verify");
+	} finally {
+		closeSync(fd);
+	}
+	const chunks = [];
+	savePreviewLog(path, "99", "2", (body) =>
+		chunks.push(
+			gunzipSync(Buffer.from(JSON.parse(body).data["output.log.gz"], "base64")),
+		),
+	);
+	assert.equal(
+		Buffer.concat(chunks).toString(),
+		"bootstrap\npreflight\ndeploy\nverify\n",
+	);
 });
 
 test("all command output is retained in immutable slot-only log chunks", (t) => {

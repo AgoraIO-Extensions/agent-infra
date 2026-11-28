@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -104,6 +104,8 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
+	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+	check(inputs?.command === "deploy" || (inputs?.command === "destroy" && inputs.confirm_slot === "p1"));
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);
@@ -137,10 +139,11 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256))));
 		}
-		client(config, ["patch", "secret", name, "--type=merge", "--patch-file=/dev/stdin", "-o", "name"], env,
-			JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
+		const patch = join(work, "patch.json");
+		writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
 				"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64")
-			}}));
+			}}), { mode: 0o600, flag: "wx" });
+		client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env);
 		const live = getSecret(config, name, env);
 		check(decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind));
 		return commit;

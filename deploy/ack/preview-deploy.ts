@@ -5,7 +5,7 @@ import { appendFileSync, closeSync, mkdtempSync, openSync, readFileSync, readSyn
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
-import { persistPreviewMaterial, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
+import { assertPreviewBranch, persistPreviewMaterial, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -13,7 +13,6 @@ const repository = "AgoraIO-Extensions/agent-infra";
 const namespace = "agent-infra-preview-p1";
 const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
-const namespaceUid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
 type Inputs = { command: "deploy"; branch: string; sourceSha: string } | { command: "destroy" };
 
@@ -42,6 +41,11 @@ export function writeRelease(path: string, encoded: string, branch: string, sour
 	writeFileSync(path, JSON.stringify(release), { mode: 0o600, flag: "wx" });
 }
 
+export function openPreviewLog(file: string) {
+	// Private preflight processes also open this file. Every writer must append.
+	return openSync(file, "ax", 0o600);
+}
+
 export function savePreviewLog(file: string, run: string, attempt: string, save: (body: string) => void): number {
 	previewRun(run, attempt);
 	const fd = openSync(file, "r");
@@ -66,10 +70,10 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 	const inputs = previewCommand(original);
 	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-"));
 	const log = join(work, "command.log");
-	const fd = openSync(log, "wx", 0o600);
+	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number } = {
+	const result: { slot: "p1"; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; state?: "destroyed" | "empty" } = {
 		slot: "p1", command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -98,18 +102,18 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 				timeout: 110 * 60_000, stdio: ["ignore", fd, fd] });
 		};
 		if (inputs.command === "destroy") {
-			const uid = kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]);
+			const uid = preparePreviewDestroy(slot);
 			if (uid) {
-				assert(namespaceUid.test(uid), "PREVIEW_TARGET_INVALID");
-				restorePreviewMaterial(slot);
 				env.CONFIRM_DESTROY = namespace + "/" + uid;
 				command("destroy");
 			}
 			assert(!kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "name"]), "PREVIEW_DESTROY_INCOMPLETE");
+			result.state = uid ? "destroyed" : "empty";
 		} else {
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha);
 			const before = previewStatus("status", original);
 			assert(before.state !== "terminating" && (!before.branchSha256 || before.branchSha256 === branchHash(inputs.branch)), "PREVIEW_SLOT_OCCUPIED");
+			assertPreviewBranch(slot, inputs.branch);
 			const prepared = restorePreviewMaterial(slot);
 			command("bootstrap");
 			persistPreviewMaterial(slot, prepared);
