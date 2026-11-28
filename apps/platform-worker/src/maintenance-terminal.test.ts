@@ -231,55 +231,66 @@ describe("creator maintenance without a Conversation", () => {
 		},
 	);
 
-	it("restores ECI access after an unopened ACS maintenance Pod when idle expiry is disabled", async () => {
-		const { client, options, live } = await readyMaintenanceFixture(
-			undefined,
-			"acs-test123",
-			"acs",
-		);
-		const name = live.metadata?.name;
-		if (!name || !live.spec?.containers[0]) throw new Error("Missing Pod");
-		live.spec.containers[0].args = ["0"];
-		await client.replace(live);
-		const acs = { ...options, idleMs: null };
-		await provisionMaintenancePod(client, acs, AbortSignal.timeout(3000));
-		const claim = await client.read("PersistentVolumeClaim", name);
-		const policy = await client.read("NetworkPolicy", name);
-		const create = client.create.bind(client);
-		client.create = async (object) => {
-			if (object.kind === "Pod") {
-				const replacement = object as V1Pod;
-				if (!replacement.metadata || !replacement.spec)
-					throw new Error("Missing Pod");
-				replacement.spec.nodeName = "virtual-kubelet-zone";
-				replacement.metadata.annotations = {
-					...replacement.metadata.annotations,
-					"k8s.aliyun.com/eci-instance-id": "eci-replacement",
-				};
-				replacement.status = live.status;
+	it.each(["ready", "pending", "unready"] as const)(
+		"restores ECI access after a %s ACS maintenance Pod when idle expiry is disabled",
+		async (phase) => {
+			const { client, options, live } = await readyMaintenanceFixture(
+				undefined,
+				"acs-test123",
+				"acs",
+			);
+			const name = live.metadata?.name;
+			if (!name || !live.spec?.containers[0]) throw new Error("Missing Pod");
+			live.spec.containers[0].args = ["0"];
+			const before = structuredClone(live.status);
+			if (phase === "pending") {
+				live.status = { phase: "Pending" };
+				delete live.spec.nodeName;
+				delete live.metadata?.annotations?.["alibabacloud.com/instance-id"];
+			} else if (phase === "unready" && live.status?.containerStatuses?.[0]) {
+				live.status.containerStatuses[0].ready = false;
 			}
-			return create(object);
-		};
-		const eci = {
-			...acs,
-			placement: { ...acs.placement, compute: "eci" as const },
-		};
-		const prepared = await prepareMaintenancePod(
-			client,
-			eci,
-			AbortSignal.timeout(5000),
-		);
-		expect(prepared.metadata?.uid).not.toBe(live.metadata?.uid);
-		expect(
-			prepared.metadata?.annotations?.["k8s.aliyun.com/eci-instance-id"],
-		).toBe("eci-replacement");
-		expect(
-			(await client.read("PersistentVolumeClaim", name))?.metadata?.uid,
-		).toBe(claim?.metadata?.uid);
-		expect((await client.read("NetworkPolicy", name))?.metadata?.uid).toBe(
-			policy?.metadata?.uid,
-		);
-	});
+			await client.replace(live);
+			const acs = { ...options, idleMs: null };
+			const source = maintenanceWorkload(acs);
+			const claim = await client.create(source.claim);
+			const policy = await client.create(source.policy);
+			const create = client.create.bind(client);
+			client.create = async (object) => {
+				if (object.kind === "Pod") {
+					const replacement = object as V1Pod;
+					if (!replacement.metadata || !replacement.spec)
+						throw new Error("Missing Pod");
+					replacement.spec.nodeName = "virtual-kubelet-zone";
+					replacement.metadata.annotations = {
+						...replacement.metadata.annotations,
+						"k8s.aliyun.com/eci-instance-id": "eci-replacement",
+					};
+					replacement.status = before;
+				}
+				return create(object);
+			};
+			const eci = {
+				...acs,
+				placement: { ...acs.placement, compute: "eci" as const },
+			};
+			const prepared = await prepareMaintenancePod(
+				client,
+				eci,
+				AbortSignal.timeout(2400),
+			);
+			expect(prepared.metadata?.uid).not.toBe(live.metadata?.uid);
+			expect(
+				prepared.metadata?.annotations?.["k8s.aliyun.com/eci-instance-id"],
+			).toBe("eci-replacement");
+			expect(
+				(await client.read("PersistentVolumeClaim", name))?.metadata?.uid,
+			).toBe(claim?.metadata?.uid);
+			expect((await client.read("NetworkPolicy", name))?.metadata?.uid).toBe(
+				policy?.metadata?.uid,
+			);
+		},
+	);
 
 	it("reconnects to a retained legacy ECI shell after the new deployment selects ACS", async () => {
 		const { client, options, live } =

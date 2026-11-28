@@ -369,15 +369,20 @@ export async function provisionMaintenancePod(
 		)
 			throw new Error("Invalid maintenance Pod placement");
 		if (!current.metadata?.deletionTimestamp) {
-			if (["Succeeded", "Failed"].includes(current.status?.phase ?? ""))
-				await client.delete(current);
-			else if (
+			const ready =
 				current.status?.phase === "Running" &&
 				current.status.containerStatuses?.some(
 					(c) => c.name === "maintenance" && c.ready,
-				)
-			) {
-				if (record !== undefined) assertMaintenancePodCompute(current, compute);
+				);
+			// A candidate ACS Pod cannot have an admitted shell. ECI rollback must
+			// also release its name if scheduling or startup never finished.
+			const retireAcs =
+				compute === "acs" && options.placement?.compute !== "acs";
+			if (["Succeeded", "Failed"].includes(current.status?.phase ?? "")) {
+				await client.delete(current);
+			} else if (ready || retireAcs) {
+				if (record !== undefined && ready)
+					assertMaintenancePodCompute(current, compute);
 				const live = await client.read<V1NetworkPolicy>(
 					"NetworkPolicy",
 					policyName,
@@ -392,13 +397,8 @@ export async function provisionMaintenancePod(
 					)
 				)
 					throw new Error("Maintenance network policy mismatch");
-				// ACS maintenance has never admitted an interactive shell in this release.
-				// When ECI is reselected, retire only the verified original Pod and keep its PVC.
-				if (compute === "acs" && options.placement?.compute !== "acs") {
-					await client.delete(current);
-				} else {
-					return current;
-				}
+				if (!retireAcs) return current;
+				await client.delete(current);
 			}
 		}
 		await delay(750, undefined, { signal });
