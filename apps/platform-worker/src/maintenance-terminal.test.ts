@@ -495,8 +495,7 @@ async function snapshotFixture(
 	published: boolean,
 	project?: "opencode-paseo",
 ) {
-	const { client, seed, writes, loseNextDelete, completeDeferredDelete } =
-		fakeKubernetesApi();
+	const { client, seed, writes, loseNextDelete } = fakeKubernetesApi();
 	const scope = {
 		agentId: "first-agent",
 		sessionId: "session",
@@ -538,7 +537,6 @@ async function snapshotFixture(
 		seed,
 		writes,
 		loseNextDelete,
-		completeDeferredDelete,
 		scope,
 		directoryId,
 		digest,
@@ -743,57 +741,56 @@ describe.each([false, true])(
 			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(1);
 		});
 
-		it("discards a late completion when the retirement delete response was lost", async () => {
-			const {
-				client,
-				name,
-				digest,
-				bind,
-				seed,
-				loseNextDelete,
-				completeDeferredDelete,
-				recordMaintenanceView,
-			} = await pendingSnapshot(undefined, published);
-			loseNextDelete("Job", name);
-			await expect(async () => {
-				await bind("acs");
-				await bind("acs");
-			}).rejects.toMatchObject({ code: "unavailable" });
+		it("discards a late completion until Kubernetes removes the retired Job", async () => {
+			const { client, name, digest, bind, seed, recordMaintenanceView } =
+				await pendingSnapshot(undefined, published);
+			await expect(bind("acs")).resolves.toBe(false);
 			const original = await client.read<V1Job>("Job", name);
 			if (!original) throw new Error("Missing original Job");
 			const completed = completedSnapshot(original, undefined, digest);
-			await client.replace(completed.job);
+			const terminal = await client.replace(completed.job);
 			seed(completed.pod);
-			await expect(completeDeferredDelete()).rejects.toMatchObject({
-				code: "conflict",
-			});
-			await expect(bind("acs")).resolves.toBe(false);
+			await expect(bind("acs")).rejects.toThrow(
+				"Maintenance resource ownership mismatch",
+			);
 			expect(recordMaintenanceView).not.toHaveBeenCalled();
-			expect(await client.read("Job", name)).toBeNull();
+			expect(await client.read("Job", name)).toEqual(terminal);
+			await client.delete(terminal);
+			await expect(bind("acs")).resolves.toBe(false);
+			expect((await client.read("Job", name))?.metadata?.uid).not.toBe(
+				terminal.metadata?.uid,
+			);
 		});
 
-		it("recovers an accepted suspension after losing its response", async () => {
+		it("keeps a retired UID unusable after losing its update response", async () => {
 			const { client, name, digest, bind, seed, recordMaintenanceView } =
 				await pendingSnapshot(undefined, published);
 			const replace = client.replace.bind(client);
 			vi.spyOn(client, "replace").mockImplementationOnce(async (object) => {
 				await replace(object);
-				throw new Error("suspend response lost");
+				throw new Error("retirement response lost");
 			});
-			await expect(bind("acs")).rejects.toThrow("suspend response lost");
-			const suspended = await client.read<V1Job>("Job", name);
-			if (!suspended) throw new Error("Missing suspended Job");
-			expect(suspended.spec?.suspend).toBe(true);
-			const completed = completedSnapshot(suspended, undefined, digest);
-			await replace(completed.job);
+			await expect(bind("acs")).rejects.toThrow("retirement response lost");
+			const retired = await client.read<V1Job>("Job", name);
+			if (!retired) throw new Error("Missing retired Job");
+			expect(retired.spec).toMatchObject({
+				suspend: false,
+				parallelism: 0,
+				activeDeadlineSeconds: 1,
+				ttlSecondsAfterFinished: 0,
+			});
+			const completed = completedSnapshot(retired, undefined, digest);
+			const terminal = await replace(completed.job);
 			seed(completed.pod);
-			await expect(bind("eci", "retain-until-lifecycle")).resolves.toBe(false);
+			await expect(bind("eci", "retain-until-lifecycle")).rejects.toThrow(
+				"Maintenance resource ownership mismatch",
+			);
 			expect(recordMaintenanceView).not.toHaveBeenCalled();
-			expect(await client.read("Job", name)).toBeNull();
+			expect(await client.read("Job", name)).toEqual(terminal);
 		});
 
 		it.each(["Complete", "Failed"] as const)(
-			"preserves the original %s result when the Job finishes before suspension commits",
+			"preserves the original %s result when the Job finishes before retirement commits",
 			async (condition) => {
 				const { client, job, pod, bind, seed, recordMaintenanceView } =
 					await pendingSnapshot(undefined, published);
@@ -844,15 +841,35 @@ describe.each([false, true])(
 					if (!job.spec) throw new Error("Missing snapshot Job");
 					seed({ ...job, spec: { ...job.spec, suspend: true } } as V1Job);
 					seed(pod);
-				} else {
-					await expect(bind(compute, policy)).resolves.toBe(false);
-					expect(await client.read("Job", name)).toMatchObject({
-						metadata: { uid },
-						spec: { suspend: true },
-					});
 				}
 				await expect(bind(compute, policy)).resolves.toBe(false);
-				expect(await client.read("Job", name)).toBeNull();
+				const retired = await client.read<V1Job>("Job", name);
+				if (!retired) throw new Error("Missing retired Job");
+				expect(retired.metadata?.uid).toBe(uid);
+				expect(retired.metadata?.labels?.["app.kubernetes.io/component"]).toBe(
+					"agent-maintenance-view-retired",
+				);
+				expect(retired.spec).toMatchObject({
+					suspend: false,
+					parallelism: 0,
+					activeDeadlineSeconds: 1,
+					ttlSecondsAfterFinished: 0,
+					template: job.spec?.template,
+				});
+				await expect(bind(compute, policy)).rejects.toThrow(
+					"Maintenance resource ownership mismatch",
+				);
+				// The Job deadline and TTL controllers can finish and remove this UID without a Worker.
+				await client.delete(
+					await client.replace({
+						...retired,
+						status: {
+							conditions: [
+								{ type: "Failed", status: "True", reason: "DeadlineExceeded" },
+							],
+						},
+					} as V1Job),
+				);
 				seed(pod);
 				expect(recordMaintenanceView).not.toHaveBeenCalled();
 				await expect(bind(compute, policy)).resolves.toBe(false);
@@ -882,7 +899,7 @@ describe.each([false, true])(
 			},
 		);
 
-		it("waits for the original UID to disappear after a lost delete and before completing the same-name create", async () => {
+		it("waits for a terminating UID and recovers an unknown same-name create", async () => {
 			const {
 				client,
 				job,
@@ -892,32 +909,20 @@ describe.each([false, true])(
 				bind,
 				seed,
 				writes,
-				loseNextDelete,
-				completeDeferredDelete,
 				recordMaintenanceView,
 			} = await pendingSnapshot(undefined, published);
-			if (!job.spec) throw new Error("Missing snapshot Job");
 			seed({
 				...job,
-				status: undefined,
-				spec: { ...job.spec, suspend: true },
+				metadata: { ...job.metadata, deletionTimestamp: new Date() },
 			} as V1Job);
 			seed(pod);
-			loseNextDelete("Job", name);
-			await expect(bind("acs")).rejects.toThrow();
-			const original = await client.read<V1Job>("Job", name);
-			if (!original?.metadata || original.metadata.uid !== uid)
-				throw new Error("Missing original Job");
-			// Foreground garbage collection can outlive the acknowledged intent.
-			seed({
-				...original,
-				metadata: { ...original?.metadata, deletionTimestamp: new Date() },
-				status: job.status,
-			} as V1Job);
 			await expect(bind("acs")).resolves.toBe(false);
+			const terminating = await client.read<V1Job>("Job", name);
+			if (!terminating) throw new Error("Missing terminating Job");
+			expect(terminating.metadata?.uid).toBe(uid);
 			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(1);
 			expect(recordMaintenanceView).not.toHaveBeenCalled();
-			await completeDeferredDelete();
+			await client.delete(terminating);
 			const create = client.create.bind(client);
 			client.create = async (object) => {
 				const result = await create(object);
@@ -930,26 +935,23 @@ describe.each([false, true])(
 			expect(recordMaintenanceView).not.toHaveBeenCalled();
 		});
 
-		it("keeps a late foreground delete from touching the replacement Job", async () => {
-			const {
-				client,
-				name,
-				uid,
-				bind,
-				loseNextDelete,
-				completeDeferredDelete,
-				writes,
-				recordMaintenanceView,
-			} = await pendingSnapshot(undefined, published);
+		it("keeps stale retirement and cleanup requests from touching the replacement Job", async () => {
+			const { client, name, uid, bind, writes, recordMaintenanceView } =
+				await pendingSnapshot(undefined, published);
 			await expect(bind("acs")).resolves.toBe(false);
-			loseNextDelete("Job", name);
-			await expect(bind("acs")).rejects.toThrow();
-			await expect(bind("acs")).resolves.toBe(false);
+			const retired = await client.read<V1Job>("Job", name);
+			if (!retired) throw new Error("Missing retired Job");
+			await client.delete(retired);
 			await expect(bind("acs")).resolves.toBe(false);
 			const replacement = await client.read("Job", name);
 			expect(replacement?.metadata?.uid).toBeTruthy();
 			expect(replacement?.metadata?.uid).not.toBe(uid);
-			await expect(completeDeferredDelete()).rejects.toThrow();
+			await expect(client.replace(retired)).rejects.toMatchObject({
+				code: "conflict",
+			});
+			await expect(client.delete(retired)).rejects.toMatchObject({
+				code: "conflict",
+			});
 			expect((await client.read("Job", name))?.metadata?.uid).toBe(
 				replacement?.metadata?.uid,
 			);
@@ -1040,6 +1042,7 @@ it.each([
 	"missing Pod instance",
 	"wrong Pod instance",
 	"foreign Pod owner",
+	"Pod in another namespace",
 ] as const)(
 	"rejects an unconfirmed original ECI Job with placement disabled (%s)",
 	async (change) => {
@@ -1083,6 +1086,9 @@ it.each([
 			case "foreign Pod owner":
 				useLegacySnapshot(job, pod);
 				pod.metadata.labels[agent] = "another-agent";
+				break;
+			case "Pod in another namespace":
+				pod.metadata.namespace = "helm-history";
 				break;
 		}
 		seed(job);

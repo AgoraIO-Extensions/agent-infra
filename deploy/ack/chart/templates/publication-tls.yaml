@@ -1,10 +1,10 @@
 {{- $p := .Values.automaticTemplatePublication -}}
 {{- if and $p.enabled $p.clusterTLS (not .Values.bootstrap.databaseOnly) -}}
-{{- $origin := printf "https://agent-infra-template-publication.%s.svc" .Release.Namespace -}}
+{{- $origin := printf "https://agent-infra-template-publication.%s.svc" (include "ack.workloadNamespace" .) -}}
 {{- if ne $p.origin $origin -}}{{- fail (printf "clusterTLS requires origin %s" $origin) -}}{{- end }}
 apiVersion: v1
 kind: Service
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-template-publication
   labels: {{- include "ack.labels" . | nindent 4 }}
 spec:
@@ -16,7 +16,7 @@ spec:
 ---
 apiVersion: v1
 kind: ConfigMap
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-publication-proxy
   labels: {{- include "ack.labels" . | nindent 4 }}
 data:
