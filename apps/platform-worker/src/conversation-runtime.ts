@@ -2153,6 +2153,12 @@ export function createConversationRuntimeV2(
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		// The existing recovery control record remains the persistence authority;
 		// only the short-lived Runtime grant names the Host command explicitly.
@@ -2193,6 +2199,15 @@ export function createConversationRuntimeV2(
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending ||
+			(request.verifyOnly !== true &&
+				state.executionStatus !== "submitted" &&
+				state.executionStatus !== "processing")
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		if (request.binding.resourceFence !== state.sandboxResource?.resourceFence)
 			denied("RUNTIME_FENCE_STALE");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");

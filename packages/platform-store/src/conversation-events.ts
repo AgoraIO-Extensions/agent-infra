@@ -12,6 +12,7 @@ import {
 	type ConversationOperationFactV2,
 	type ConversationPersistedEventPayloadV1,
 	type FileRecordV1,
+	isBrowserCommandEventV1,
 	isConfirmedResultFileV1,
 	isWorkspaceReferenceV1,
 	type PersistedRuntimeConversationEventV1,
@@ -351,10 +352,16 @@ function command(value: unknown): ConversationEventCommandV1 {
 			"occurredAt",
 			"event",
 		],
-		["transition", "dispatchLease", "operationMetadataOnly"],
+		["transition", "dispatchLease", "operationMetadataOnly", "cursorSource"],
 	);
 	if (input.schemaVersion !== 1) return unavailable();
 	const event = normalizedEvent(input.event);
+	if (
+		input.cursorSource !== undefined &&
+		(input.cursorSource !== "browser-command" ||
+			!isBrowserCommandEventV1(event))
+	)
+		unavailable();
 	if (
 		input.operationMetadataOnly !== undefined &&
 		(input.operationMetadataOnly !== true ||
@@ -391,6 +398,9 @@ function command(value: unknown): ConversationEventCommandV1 {
 		runtimeCursor: text(input.runtimeCursor),
 		occurredAt: timestamp(input.occurredAt),
 		event,
+		...(input.cursorSource === "browser-command"
+			? { cursorSource: "browser-command" as const }
+			: {}),
 		...(input.operationMetadataOnly === true
 			? { operationMetadataOnly: true as const }
 			: {}),
@@ -972,7 +982,7 @@ export class PostgresConversationEventTransactionV1
 			const updatedExecution = await transaction<{ execution_id: string }[]>`
 				update platform.conversation_executions
 				set last_event_sequence = ${plan.event.sequence},
-					last_runtime_cursor = ${plan.runtimeCursor},
+					last_runtime_cursor = ${persistedRequest.command.cursorSource === "browser-command" ? transaction`last_runtime_cursor` : plan.runtimeCursor},
 					updated_at = now()
 				where execution_id = ${plan.event.executionId}
 					and conversation_id = ${plan.event.conversationId}

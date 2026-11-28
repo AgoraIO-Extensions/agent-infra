@@ -273,6 +273,7 @@ export function createBrowserHandoffEventAdapterV1(input: {
 				executionId: parsed.event.binding.executionId,
 				sessionGeneration: parsed.event.binding.sessionGeneration,
 				deliveryFence: parsed.request.operation.executionDeliveryFence,
+				cursorSource: "browser-command",
 				adapterEventKey: `${request.adapterEventKeyPrefix}:${status}`,
 				runtimeCursor: `${request.runtimeCursorPrefix}:${status}`,
 				occurredAt: request.occurredAt,

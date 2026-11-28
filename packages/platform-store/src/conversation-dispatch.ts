@@ -28,6 +28,11 @@ import {
 	type TaskUserDirectoryV1,
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import {
+	browserReceiptRequired,
+	canRecoverBrowserReceipt,
+	readBrowserSideEffect,
+} from "./conversation-browser-receipt.js";
 import { claimWork } from "./conversation-dispatch-claim.js";
 import {
 	type Client,
@@ -540,69 +545,34 @@ export class PostgresConversationDispatchStoreV1
 	}): ReturnType<
 		NonNullable<ConversationDispatchStorePortV1["readBrowserSideEffectBinding"]>
 	> {
-		if (input.claim.operation !== "conversation.browser.handoff.v1")
+		const command = input.claim.browserHandoff;
+		if (
+			input.claim.operation !== "conversation.browser.handoff.v1" ||
+			!command ||
+			!("confirmationId" in command) ||
+			command.confirmationId !== input.confirmationId
+		)
 			return null;
 		return databaseOperation(() =>
 			this.#client.begin(async (transaction) => {
 				const state = await ownedState(transaction, input.claim, true);
-				if (!state) return null;
-				const [row] = await transaction<{ event_payload: unknown }[]>`
-					select event_payload
-					from platform.conversation_events
-					where conversation_id = ${input.claim.conversationId}
-						and execution_id = ${input.claim.executionId}
-						and event_type = 'browser.side_effect'
-						and event_payload->>'confirmationId' = ${input.confirmationId}
-					order by conversation_cursor desc, event_id desc
-					limit 1
-				`;
-				if (!row) return null;
-				let event: ReturnType<typeof parseConversationPersistedEventPayloadV1>;
-				try {
-					event = parseConversationPersistedEventPayloadV1(row.event_payload);
-				} catch {
-					return null;
-				}
 				if (
-					event.type !== "browser.side_effect" ||
-					event.confirmationId !== input.confirmationId ||
-					event.binding.subjectId !== input.claim.actorId ||
-					event.binding.agentId !== input.claim.agentId ||
-					event.binding.conversationId !== input.claim.conversationId ||
-					event.binding.executionId !== input.claim.executionId ||
-					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !==
-						state.conversation.sandboxResourceFence
+					!state ||
+					state.conversation.host_session_ref !== input.claim.hostSessionRef
 				)
 					return null;
-				const [command] = await transaction<
-					{ created_at: Date }[]
-				>`select created_at from platform.outbox_items where id=${input.claim.itemId}`;
-				if (!command) return null;
-				const [original] = await transaction<{ event_payload: unknown }[]>`
-					select event_payload from platform.conversation_events where conversation_id=${input.claim.conversationId}
-					and execution_id=${input.claim.executionId} and event_type='execution.operation'
-					and event_payload->'fact'->>'operationRef'=${event.binding.operationRef}
-					and event_payload->'fact'->>'attemptRef'=${event.binding.attemptRef}
-					order by conversation_cursor desc limit 1`;
-				const previous =
-					original &&
-					parseConversationPersistedEventPayloadV1(original.event_payload);
+				const original = await readBrowserSideEffect(
+					transaction,
+					state,
+					input.confirmationId,
+				);
+				if (!original) return null;
 				if (
-					previous &&
-					(previous.type !== "execution.operation" ||
-						previous.fact.kind !== "tool" ||
-						previous.fact.browser?.actionId !== event.binding.actionId)
+					browserReceiptRequired(state, command) &&
+					!canRecoverBrowserReceipt(state, original)
 				)
 					return null;
-				return {
-					event,
-					acceptedAt: command.created_at.toISOString(),
-					previous:
-						previous?.type === "execution.operation"
-							? previous.fact
-							: undefined,
-				};
+				return original;
 			}),
 		);
 	}

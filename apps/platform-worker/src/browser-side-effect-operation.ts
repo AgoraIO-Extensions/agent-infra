@@ -7,6 +7,7 @@ import {
 	type ConversationBrowserActionAttemptV1,
 	ConversationBrowserActionExecutionError,
 	type ConversationDispatchClaimV1,
+	type ConversationEventCommandV1,
 	type ConversationEventUseCaseV1,
 	type ConversationOperationFactV2,
 	executeConversationBrowserActionV1,
@@ -33,6 +34,7 @@ export type BrowserSideEffectRuntimeV1 = Readonly<{
 }>;
 
 export type BrowserSideEffectOperationInputV1 = Readonly<{
+	readonly dispatchLease?: ConversationEventCommandV1["dispatchLease"];
 	readonly previous?: ConversationOperationFactV2;
 	readonly request: BrowserSideEffectRuntimeRequestV1;
 	readonly attempt: ConversationBrowserActionAttemptV1;
@@ -122,6 +124,12 @@ export function createBrowserSideEffectCommandExecutorV1(input: {
 				(command.hostSessionRef !== undefined &&
 					resolved.hostSessionRef !== command.hostSessionRef) ||
 				resolved.binding.confirmationId !== command.command.confirmationId ||
+				(command.claim &&
+					command.claim.executionStatus !== "processing" &&
+					command.claim.executionStatus !== "submitted" &&
+					(resolved.command !== "confirm" ||
+						!resolved.previous ||
+						resolved.previous.phase === "intent")) ||
 				!command.agentId ||
 				!command.channelId ||
 				!command.executionId ||
@@ -169,6 +177,16 @@ export function createBrowserSideEffectCommandExecutorV1(input: {
 						attemptRef: request.binding.attemptRef,
 					},
 					previous: resolved.previous,
+					...(command.claim
+						? {
+								dispatchLease: {
+									schemaVersion: 1 as const,
+									itemId: command.claim.itemId,
+									leaseOwner: command.claim.leaseOwner,
+									deliveryFence: command.claim.deliveryFence,
+								},
+							}
+						: {}),
 					occurredAt: resolved.acceptedAt ?? now(),
 					adapterEventKeyPrefix: `browser-command:${command.idempotencyKey}`,
 					runtimeCursorPrefix: `browser-command:${command.idempotencyKey}`,
@@ -226,7 +244,9 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 	readonly runtime: BrowserSideEffectRuntimeV1;
 }) {
 	return {
-		async execute(request: BrowserSideEffectOperationInputV1) {
+		async execute(
+			request: BrowserSideEffectOperationInputV1,
+		): Promise<{ outcome: "accepted" | "replayed"; resultRef?: string }> {
 			const { request: runtimeRequest } = request;
 			const binding = runtimeRequest.binding;
 			if (
@@ -249,7 +269,13 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 			let intentOutcome: "accepted" | "replayed" | undefined;
 			const observedEvents: ConversationEventUseCaseV1 = {
 				persist: async (command) => {
-					const decision = await input.events.persist(command);
+					const decision = await input.events.persist({
+						...command,
+						cursorSource: "browser-command",
+						...(request.dispatchLease
+							? { dispatchLease: request.dispatchLease }
+							: {}),
+					});
 					if (
 						command.event.type === "execution.operation" &&
 						command.event.fact.phase === "intent"
@@ -295,37 +321,53 @@ export function createBrowserSideEffectOperationAdapterV1(input: {
 					throw new Error("BROWSER_ACTION_RECOVERY_INVALID");
 				if (prior.phase === "completed" || prior.phase === "failed")
 					return { outcome: "replayed" as const };
+				if (prior.phase === "intent")
+					throw new ConversationBrowserActionExecutionError(
+						"unknown",
+						"Original browser submission did not cross the start barrier",
+					);
 				const verified = await input.runtime.browserSideEffect(
 					{ ...runtimeRequest, verifyOnly: true },
 					request.signal,
 				);
-				if (
-					!sameRequestIdentity(runtimeRequest, verified) ||
-					verified.phase !== "completed" ||
-					prior.phase === "intent"
-				)
+				const phase =
+					sameRequestIdentity(runtimeRequest, verified) &&
+					verified.phase === "completed"
+						? "completed"
+						: "unknown";
+				if (prior.phase === "unknown" && phase === "unknown")
 					throw new ConversationBrowserActionExecutionError(
 						"unknown",
 						"Original browser submission is unverified",
 					);
-				const phase = "completed" as const;
-				const record = await persistConversationBrowserActionV1(input.events, {
-					...original,
-					phase,
-					startedAt: prior.startedAt,
-					finishedAt: request.now(),
-					adapterEventKey: request.adapterEventKeyPrefix + ":" + phase,
-					runtimeCursor: request.runtimeCursorPrefix + ":" + phase,
-				});
+				const record = await persistConversationBrowserActionV1(
+					observedEvents,
+					{
+						...original,
+						phase,
+						...(phase === "unknown"
+							? { failureCode: "recovery_unconfirmed" as const }
+							: {}),
+						startedAt: prior.startedAt,
+						finishedAt: request.now(),
+						adapterEventKey: request.adapterEventKeyPrefix + ":" + phase,
+						runtimeCursor: request.runtimeCursorPrefix + ":" + phase,
+					},
+				);
 				if (record.outcome === "stale")
 					throw new Error("BROWSER_ACTION_PERSISTENCE_STALE");
+				if (phase === "unknown")
+					throw new ConversationBrowserActionExecutionError(
+						"unknown",
+						"Original browser submission is unverified",
+					);
 				return { outcome: "replayed" as const };
 			}
 			const persistDecision = async () => {
 				const confirmation = runtimeRequest.confirmation;
 				if (!confirmation) return;
 				const status = sideEffectStatus(runtimeRequest.command);
-				const decision = await input.events.persist({
+				const decision = await observedEvents.persist({
 					schemaVersion: 1,
 					conversationId: runtimeRequest.conversationId,
 					executionId: runtimeRequest.executionId,

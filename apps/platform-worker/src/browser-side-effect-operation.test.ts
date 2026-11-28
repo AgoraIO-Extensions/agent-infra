@@ -74,9 +74,14 @@ function events() {
 }
 
 describe("Browser side-effect Worker operation adapter", () => {
-	it.each([false, true])(
-		"queries the original unknown attempt without issuing another submit (verified=%s)",
-		async (verified) => {
+	it.each([
+		["unknown", false],
+		["unknown", true],
+		["started", false],
+		["started", true],
+	] as const)(
+		"queries the original %s attempt without issuing another submit (verified=%s)",
+		async (phase, verified) => {
 			const conversationEvents = events();
 			const runtimeRequest = request();
 			const response = {
@@ -103,10 +108,11 @@ describe("Browser side-effect Worker operation adapter", () => {
 				toolId: "browser.side_effect:confirm",
 				operationRef: binding.operationRef,
 				attemptRef: binding.attemptRef,
-				phase: "unknown" as const,
+				phase,
 				startedAt,
-				finishedAt: startedAt,
-				failureCode: "interrupted" as const,
+				...(phase === "unknown"
+					? { finishedAt: startedAt, failureCode: "interrupted" as const }
+					: {}),
 				browser: {
 					actionId: binding.actionId,
 					capabilityVersion: binding.capabilityVersion,
@@ -147,7 +153,21 @@ describe("Browser side-effect Worker operation adapter", () => {
 				]);
 			} else {
 				await expect(result).rejects.toMatchObject({ phase: "unknown" });
-				expect(conversationEvents.commands).toHaveLength(0);
+				if (phase === "started")
+					expect(conversationEvents.commands).toMatchObject([
+						{
+							cursorSource: "browser-command",
+							event: {
+								fact: {
+									phase: "unknown",
+									startedAt,
+									operationRef: binding.operationRef,
+									attemptRef: binding.attemptRef,
+								},
+							},
+						},
+					]);
+				else expect(conversationEvents.commands).toHaveLength(0);
 			}
 			expect(runtime.browserSideEffect).toHaveBeenCalledOnce();
 			expect(runtime.browserSideEffect.mock.calls[0]?.[0]).toMatchObject({

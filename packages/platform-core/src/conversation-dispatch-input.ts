@@ -582,10 +582,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			(parsedNativeCapability !== undefined ||
 				runtimeInput !== null ||
 				messageId !== null ||
-				stopRequestId !== null ||
-				modelConfigurationRevision !== null ||
-				modelOptionId !== null ||
-				reasoningLevel !== null)) ||
+				stopRequestId !== null)) ||
 		(isBrowserHandoff
 			? false
 			: isNativeCapability
