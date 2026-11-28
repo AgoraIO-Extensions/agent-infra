@@ -146,10 +146,18 @@ async function publishedEntry(path: string) {
 	});
 }
 
+// Codex discovers native plugin declarations in these directories when scanning extra Skill roots.
+const codexPluginDirectories = new Set([
+	".codex-plugin",
+	".claude-plugin",
+	".cursor-plugin",
+]);
+
 async function projectSkillReferences(
 	source: string,
 	target: string,
 	folder: string,
+	project: (typeof nativeProjects)[number],
 	resources: [string, string][],
 ) {
 	for (const item of await readdir(source, {
@@ -160,6 +168,15 @@ async function projectSkillReferences(
 		const path = join(item.parentPath, item.name);
 		const name = relative(source, path);
 		if (name === "SKILL.md") continue;
+		if (
+			project === "codex" &&
+			(item.name.toLowerCase() === "skill.md" ||
+				name.toLowerCase() === "agents/openai.yaml" ||
+				name
+					.split(sep)
+					.some((part) => codexPluginDirectories.has(part.toLowerCase())))
+		)
+			continue;
 		const { size } = await lstat(path);
 		const probe = createContentProbe(size);
 		for await (const chunk of createReadStream(path)) probe.write(chunk);
@@ -177,7 +194,7 @@ async function projectSkillReferences(
 const nativeProjects = ["claude", "codex", "opencode", "pi"] as const;
 type NativeProject =
 	| (typeof nativeProjects)[number]
-	| { withSkillReferences: "opencode" | "pi" };
+	| { withSkillReferences: (typeof nativeProjects)[number] };
 async function projectInstructions(root: string, selection: NativeProject) {
 	const project =
 		typeof selection === "string" ? selection : selection.withSkillReferences;
@@ -208,6 +225,7 @@ async function projectInstructions(root: string, selection: NativeProject) {
 				join(source, entry.name),
 				target,
 				entry.name,
+				project,
 				resources,
 			);
 	}
@@ -316,8 +334,7 @@ if (
 	);
 	const [sandboxId = "", digest, option] = process.argv.slice(project ? 3 : 2);
 	const nativeProject =
-		option === "--skill-references" &&
-		(project === "opencode" || project === "pi")
+		option === "--skill-references" && project
 			? { withSkillReferences: project }
 			: project;
 	await writeFile(

@@ -10,7 +10,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import {
 	publishMaintenanceView,
@@ -156,6 +156,8 @@ it.runIf(process.platform === "linux")(
 it.runIf(process.platform === "linux").each([
 	["claude", "claude"],
 	["codex", "codex"],
+	["codex", { withSkillReferences: "codex" }],
+	["claude", { withSkillReferences: "claude" }],
 	["opencode", "opencode"],
 	["opencode", { withSkillReferences: "opencode" }],
 	["pi", "pi"],
@@ -183,6 +185,17 @@ it.runIf(process.platform === "linux").each([
 			const projectDocument = native === "claude" ? "CLAUDE.md" : "AGENTS.md";
 			await writeFile(join(source, projectDocument), "Project instructions");
 			await writeFile(sourceEntry, "saved before claim");
+			if (native === "codex") {
+				for (const declaration of [
+					"nested/SKILL.md",
+					"agents/openai.yaml",
+					".codex-plugin/plugin.json",
+				]) {
+					const location = join(source, path, declaration);
+					await mkdir(dirname(location), { recursive: true });
+					await writeFile(location, "unused native metadata");
+				}
+			}
 			const reference = "周报栏目";
 			await writeFile(join(source, path, reference), "Release blockers");
 			await symlink(reference, join(source, path, "alias"));
