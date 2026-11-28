@@ -20334,7 +20334,18 @@
                 }
               }
             },
-            "description": "Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)"
+            "description": "Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+            "headers": {
+              "x-connection-installation-refusal-reason": {
+                "required": false,
+                "schema": {
+                  "enum": [
+                    "unsupported_session"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [

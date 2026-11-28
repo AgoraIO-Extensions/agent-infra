@@ -4,6 +4,7 @@ import {
 	ConnectionInstallationBeginRequestV1Schema,
 	ConnectionInstallationConfirmRequestV1Schema,
 	ConnectionInstallationProjectionV1Schema,
+	connectionInstallationRefusalReasonHeader,
 } from "@agent-infra/contracts/runtime";
 import {
 	ConnectionInstallationErrorV1,
@@ -141,6 +142,12 @@ export function registerConnectionInstallationRoutesV1(
 				command === "status" ? 200 : 202,
 			);
 		} catch (error) {
+			if (
+				command === "begin" &&
+				error instanceof ConnectionInstallationErrorV1 &&
+				error.code === "unsupported_session"
+			)
+				context.header(connectionInstallationRefusalReasonHeader, error.code);
 			const protocol =
 				error instanceof HttpProtocolError
 					? error
@@ -153,6 +160,8 @@ export function registerConnectionInstallationRoutesV1(
 											invalid_input: "INVALID_REQUEST",
 											unavailable: "DEPENDENCY_UNAVAILABLE",
 											pin_blocked: "CONNECTION_INSTALLATION_PIN_BLOCKED",
+											unsupported_session:
+												"CONNECTION_INSTALLATION_UNSUPPORTED_SESSION",
 										} as const
 									)[error.code]
 								: "DEPENDENCY_UNAVAILABLE",
