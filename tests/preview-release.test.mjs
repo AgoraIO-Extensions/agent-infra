@@ -1189,6 +1189,36 @@ test("installed p1 release restores only the selected successful deploy attempt 
 		else delete target[key];
 	}
 
+	// GitHub copies the earlier successful job's times into a new job ID on an Apply-only rerun.
+	const first = { ...run, run_attempt: 1, run_started_at: at(8), conclusion: "failure" };
+	const firstJob = f.job(first, "prepare", 1, 9, [upload]);
+	const firstPath = "actions/runs/87/attempts/1";
+	f.replies.set(firstPath, first);
+	f.replies.set(firstPath + "/jobs?per_page=100", f.jobs([firstJob]));
+	const inherited = { ...firstJob, id: job.id, run_attempt: 2 };
+	f.replies.set(runPath + "/jobs?per_page=100", f.jobs([inherited]));
+	row.name = "preview-release-1";
+	recover();
+	assert.deepEqual(JSON.parse(readFileSync(output)), release);
+	rmSync(output);
+	for (const [target, key, invalid] of [
+		[firstJob, "completed_at", at(9, 29)],
+		[firstJob, "conclusion", "failure"],
+		[first, "head_sha", sha],
+		[first, "display_title", "deploy-preview | p1 | destroy"],
+		[first, "run_started_at", at(10)],
+		[inherited, "completed_at", at(11, 1)],
+		[row, "name", "preview-release-2"],
+	]) {
+		const before = target[key];
+		target[key] = invalid;
+		assert.throws(recover);
+		assert.ok(!existsSync(output));
+		target[key] = before;
+	}
+	f.replies.set(runPath + "/jobs?per_page=100", jobs);
+	row.name = "preview-release-2";
+
 	// Exercise the archive reader against a real ZIP through a read-only GitHub API stub.
 	const temp = f.env.RUNNER_TEMP;
 	const archive = join(temp, row.id + ".zip");
