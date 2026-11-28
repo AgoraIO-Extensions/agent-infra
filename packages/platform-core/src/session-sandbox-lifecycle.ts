@@ -126,7 +126,9 @@ export function planSessionSandboxManagementTransitionV1(input: {
 			: !previous &&
 				!input.sourceSnapshot &&
 				input.status === "allocated" &&
-				input.originalIntent?.status === "pending" &&
+				// Budget deferral can schedule a retry before the first authorization.
+				(input.originalIntent?.status === "pending" ||
+					input.originalIntent?.status === "retry_scheduled") &&
 				input.originalIntent.attemptCount === 0 &&
 				input.originalIntent.deliveryFence === 0);
 	const settled = neverPrepared && plan.state.desiredState === "stopped";

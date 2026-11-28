@@ -525,8 +525,9 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
  * configurationRevision: string, transport?: string, companionCpuLimitPercent?: number}} expected
  * @param {string} attemptDir Private directory owned by the publisher.
  * @param {string} expectedJobSha256 Deployment's digest of the original job file.
+ * @param {() => Promise<boolean>} [claimPublication] Reserve the original release immediately before creating runtime resources.
  */
-export async function runSingleAgentTemplatePreflight(jobFile, expected, attemptDir, expectedJobSha256) {
+export async function runSingleAgentTemplatePreflight(jobFile, expected, attemptDir, expectedJobSha256, claimPublication) {
 	const context = templateValidationContextV1Schema.parse(expected.context);
 	const { kubeconfig, templateId, driver, imageDigest, modelId, configurationRevision, transport, companionCpuLimitPercent } = expected;
 	const bytes = await privateBytes(jobFile);
@@ -542,7 +543,7 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	const stat = await lstat(attemptDir);
 	assert(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, "PREFLIGHT_OUTPUT_NOT_PRIVATE");
 	const outputDirectory = await mkdtemp(join(await realpath(attemptDir), "template-run-"));
-	await runTemplatePreflight({ ...job, outputDirectory }, false, true);
+	if (await runTemplatePreflight({ ...job, outputDirectory }, false, true, claimPublication) === false) return;
 	const validationFile = join(outputDirectory, `template-validation-${templateId}.candidate.json`);
 	const preflightFile = join(outputDirectory, "template-model-validation.receipt.json");
 	const expectations = {
@@ -554,7 +555,7 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	return { ...input, expectations, outputDirectory };
 }
 
-async function runTemplatePreflight(job, trialRequested, singleAgent = false) {
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication) {
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	if (trialImage)
@@ -644,6 +645,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false) {
 			};
 			const secretObject = JSON.parse(secret);
 			secretObject.metadata = { name, namespace: job.namespace, labels: pod.metadata.labels };
+			if (claimPublication && !await claimPublication()) return false;
 			await createOwned(secretObject);
 			if (pvc) {
 				for (const resource of [serviceAccount, networkPolicy, pvc]) {

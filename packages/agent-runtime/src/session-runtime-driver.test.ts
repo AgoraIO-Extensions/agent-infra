@@ -1615,6 +1615,111 @@ it("keeps text-only turns working without a file bridge", async () => {
 	}
 });
 
+it.each(["completed", "interrupted"] as const)(
+	"reopens the original %s sandbox-local Read without resending the Turn",
+	async (outcome) => {
+		const path = await mkdtemp(join(tmpdir(), "session-local-read-"));
+		const recorded = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const started = {
+			kind: "tool",
+			phase: "started",
+			toolId: "Read",
+			executionBoundary: "sandbox-local",
+			operationRef: randomUUID(),
+			attemptRef: randomUUID(),
+			startedAt: "2026-01-01T00:00:00.000Z",
+		} as const;
+		const prompt = vi.fn(async (options: NativeSessionOptions) => {
+			await options.admit();
+			await options.recordOperationFact?.(started);
+			if (outcome === "completed") {
+				await options.recordOperationFact?.({
+					...started,
+					phase: "completed",
+					finishedAt: "2026-01-01T00:00:01.000Z",
+				});
+			}
+			recorded.resolve();
+			await release.promise;
+			return { stopReason: "completed" };
+		});
+		const openSession = async (options: NativeSessionOptions) => ({
+			nativeId: "native-local-read",
+			select: async () => {},
+			prompt: () => prompt(options),
+			cancel: async () => {},
+			close: async () => {},
+		});
+		let runtime = await driver(path, openSession);
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			await recorded.promise;
+			const statePath = join(path, nativeSessionRef, "state.json");
+			if (outcome === "completed") {
+				release.resolve();
+				await vi.waitFor(async () =>
+					expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
+						"completed",
+					),
+				);
+			}
+			const durable = await readFile(statePath);
+			const original = await runtime.replayEvents(
+				nativeSessionRef,
+				"execution-a",
+			);
+			release.resolve();
+			await runtime.close();
+			// Reopen the bytes committed at the selected cutoff, under the original Session.
+			await writeFile(statePath, durable);
+			runtime = await driver(path, openSession);
+			const restored = await runtime.replayEvents(
+				nativeSessionRef,
+				"execution-a",
+			);
+			expect(restored.slice(0, original.length)).toEqual(original);
+			if (outcome === "completed") {
+				expect(restored).toEqual(original);
+			} else {
+				const operations = restored.filter(
+					(event) => event.type === "operation",
+				);
+				expect(operations.map((event) => event.payload)).toEqual([
+					started,
+					{ ...started, phase: "unknown", failureCode: "recovery_unconfirmed" },
+				]);
+				expect(operations[1]?.occurredAt).not.toBe(started.startedAt);
+				expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
+					"unknown",
+				);
+			}
+			await runtime.close();
+			runtime = await driver(path, openSession);
+			expect(
+				await runtime.replayEvents(nativeSessionRef, "execution-a"),
+			).toEqual(restored);
+			expect(prompt).toHaveBeenCalledOnce();
+			// The same observation without the sandbox boundary still requires an earlier intent.
+			const unbound = JSON.parse(durable.toString());
+			for (const fact of unbound.turns[0].operationFacts)
+				delete fact.executionBoundary;
+			for (const event of unbound.turns[0].events)
+				if (event.type === "operation") delete event.payload.executionBoundary;
+			await runtime.close();
+			await writeFile(statePath, JSON.stringify(unbound));
+			runtime = await driver(path, openSession);
+			await expect(
+				runtime.replayEvents(nativeSessionRef, "execution-a"),
+			).rejects.toMatchObject({ code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE" });
+		} finally {
+			release.resolve();
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
+
 it("replays committed operation facts with stable cursors across restart", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-fact-replay-"));
 	let release = () => {};
