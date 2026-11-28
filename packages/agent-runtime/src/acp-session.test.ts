@@ -625,6 +625,98 @@ it("keeps a deadline cancellation unconfirmed when peer cleanup fails", async ()
 	}
 });
 
+it.each(["current", "foreign", "empty", "expired"])(
+	"counts only nonempty thought activity from the authorized prompt: %s",
+	async (scenario) => {
+		const directory = await mkdtemp(join(tmpdir(), "acp-thought-activity-"));
+		const cwd = join(directory, "workspace");
+		await mkdir(cwd);
+		const delivered = Promise.withResolvers<void>();
+		const update = vi.fn(async () => delivered.resolve());
+		const session = await openAcpSession({
+			directory,
+			cwd,
+			launch: {
+				command: process.execPath,
+				args: [
+					fileURLToPath(
+						new URL("./acp-peer.test-support.mjs", import.meta.url),
+					),
+				],
+				env: { ACP_TEST_MODE: "thought-activity" },
+			},
+			modelIdleMs: () => (scenario === "expired" ? undefined : 300_000),
+			update,
+		});
+		try {
+			vi.useFakeTimers({
+				toFake: ["setTimeout", "clearTimeout", "performance"],
+			});
+			const result = session.prompt(scenario);
+			await delivered.promise;
+			expect(update.mock.calls).toEqual([
+				[
+					{
+						sessionId: session.nativeId,
+						update: {
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: "" },
+						},
+					},
+				],
+			]);
+			await vi.advanceTimersByTimeAsync(30_000);
+			vi.useRealTimers();
+			if (scenario === "current") await session.cancel();
+			await expect(result).resolves.toMatchObject({ stopReason: "cancelled" });
+			expect(session.reusable()).toBe(scenario === "current");
+		} finally {
+			vi.useRealTimers();
+			await session.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+it("retires an idle OpenCode peer after its authorized model stops making progress", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "acp-idle-model-"));
+	const cwd = join(directory, "workspace");
+	await mkdir(cwd);
+	const notified = Promise.withResolvers<void>();
+	const session = await openAcpSession({
+		directory,
+		cwd,
+		launch: {
+			command: process.execPath,
+			args: [
+				fileURLToPath(new URL("./acp-peer.test-support.mjs", import.meta.url)),
+			],
+			env: { ACP_TEST_MODE: "ignore-cancel" },
+		},
+		modelIdleMs: () => performance.now(),
+		update: async () => notified.resolve(),
+	});
+	try {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		const prompt = session.prompt("wait for the original model");
+		const timedOut = expect(prompt).rejects.toThrow(
+			"RUNTIME_ACP_PROMPT_TIMEOUT",
+		);
+		await notified.promise;
+		await vi.advanceTimersByTimeAsync(299_999);
+		expect(session.reusable()).toBe(true);
+		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(1_000);
+		vi.useRealTimers();
+		await timedOut;
+		expect(session.reusable()).toBe(false);
+	} finally {
+		vi.useRealTimers();
+		await session.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 it("bounds a hanging ACP prompt and retires the native process", async () => {
 	const cwd = await mkdtemp(join(tmpdir(), "acp-prompt-timeout-"));
 	await mkdir(join(cwd, "workspace"));
@@ -640,6 +732,7 @@ it("bounds a hanging ACP prompt and retires the native process", async () => {
 			env: { ACP_TEST_MODE: "ignore-cancel" },
 			promptTimeoutMs: 25,
 		},
+		modelIdleMs: () => 0,
 		update: async () => {},
 		modelFact: () => ({
 			configVersion: "timeout-fixture",

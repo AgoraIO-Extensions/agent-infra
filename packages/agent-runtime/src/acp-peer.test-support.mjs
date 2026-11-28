@@ -125,6 +125,31 @@ const connection = new AgentSideConnection(
 					JSON.stringify(params.prompt),
 				);
 			count++;
+			if (process.env.ACP_TEST_MODE === "thought-activity") {
+				const finished = new Promise((resolve) => {
+					finishPrompt = resolve;
+				});
+				const scenario = params.prompt[0].text;
+				await connection.sessionUpdate({
+					sessionId: scenario === "foreign" ? "another-session" : sessionId,
+					update: {
+						sessionUpdate: "agent_thought_chunk",
+						content: {
+							type: "text",
+							text: scenario === "empty" ? "" : "private reasoning",
+						},
+					},
+				});
+				// Delivery barrier after the thought. An empty answer is not model progress.
+				await connection.sessionUpdate({
+					sessionId,
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "" },
+					},
+				});
+				return finished;
+			}
 			if (process.env.ACP_TEST_MODE === "permission-input") {
 				const scenario = process.env.ACP_TEST_PERMISSION_SCENARIO;
 				const rawInput =

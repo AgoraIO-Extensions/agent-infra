@@ -75,7 +75,8 @@ test("publishes repository validation through the CI workflow and check", async 
 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
-  assert.equal(Object.keys(workflows).length, 15);
+  assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
+  assert.equal(Object.keys(workflows).length, 16);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -623,4 +624,24 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     mutate(workflows["ci.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the deploy-production plan and apply jobs")), name);
   }
+});
+
+test("p1 status accepts only trusted protected main and a read-only executor on the preview identity", async () => {
+  for (const mutate of [
+    workflow => { workflow.on.push = {}; },
+    workflow => { workflow.jobs.status.if = "true"; },
+    workflow => { workflow.jobs.status.environment = "production"; },
+    workflow => { workflow.jobs.status.permissions.contents = "write"; },
+    workflow => { workflow.jobs.status.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.sha }}"; },
+    workflow => { workflow.jobs.status.env = {NODE_OPTIONS: "--inspect"}; },
+    workflow => { workflow.jobs.status.steps.at(-1).run += " --verbose"; },
+    workflow => { workflow.jobs.status.steps.push({run: "env"}); },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["deploy-preview.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("Preview status")));
+  }
+  const workflows = await actualWorkflows();
+  workflows["ci.yml"].jobs.ci.environment = {name: "preview"};
+  assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("preview Environment")));
 });

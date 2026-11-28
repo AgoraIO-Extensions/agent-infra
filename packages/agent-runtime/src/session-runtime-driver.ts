@@ -230,6 +230,8 @@ export interface NativeSessionOptions {
 	readonly notePendingCancellation?: () => Promise<void>;
 	admit: () => Promise<void>;
 	resolveModelCredential?: RuntimeModelCredentialResolver;
+	/** Time since this Turn's last model dispatch or saved output under its current grant. */
+	modelIdleMs?: () => number | undefined;
 	/** Request-local Browser context; never persisted or selected by native input. */
 	readonly browser?: import("./driver.js").RuntimeBrowserExecutionContextV1;
 	/** Request-local producer seam for adapter-owned model/tool operation facts. */
@@ -1965,6 +1967,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		let admitted: () => void = () => {};
 		const operationRef = randomUUID();
 		const attemptRef = randomUUID();
+		let modelAccess:
+			| { revalidate: () => void; lastProgress: number }
+			| undefined;
 		const resolveModelCredential = this.options.authorizeModelAction
 			? async () => {
 					const turn = file
@@ -1987,6 +1992,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					);
 					const fact = active[0];
 					if (active.length !== 1 || !fact) runtimeAuthorizationDenied();
+					modelAccess = undefined;
 					const authorized = await this.options.authorizeModelAction?.({
 						kind: "model",
 						nativeSessionRef: ref,
@@ -1997,6 +2003,11 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					});
 					if (!authorized?.relayKey)
 						throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					if (authorized.revalidate)
+						modelAccess = {
+							revalidate: authorized.revalidate,
+							lastProgress: performance.now(),
+						};
 					return authorized.relayKey;
 				}
 			: undefined;
@@ -2127,7 +2138,26 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						}
 					}
 				},
-				...(resolveModelCredential ? { resolveModelCredential } : {}),
+				...(resolveModelCredential
+					? {
+							resolveModelCredential,
+							modelIdleMs: () => {
+								if (
+									!modelAccess ||
+									this.closed ||
+									unknownHold ||
+									unknownMarking
+								)
+									return;
+								try {
+									modelAccess.revalidate();
+									return performance.now() - modelAccess.lastProgress;
+								} catch {
+									return;
+								}
+							},
+						}
+					: {}),
 				...(browser ? { browser } : {}),
 				recordOperationFact: async (fact) => {
 					await this.recordFact(
@@ -2213,7 +2243,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							?.status !== "running"
 					)
 						await this.status(file, command.executionId, "running");
-					if (event) await this.event(file, command.executionId, event);
+					if (event) {
+						await this.event(file, command.executionId, event);
+						if (modelAccess) modelAccess.lastProgress = performance.now();
+					}
 					admitted();
 				},
 				updateBatch: async (events) => {
@@ -2273,6 +2306,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							);
 						}
 					});
+					if (modelAccess) modelAccess.lastProgress = performance.now();
 					for (const wake of this.waiters.get(file.read().binding.ref) ?? [])
 						wake();
 					admitted();

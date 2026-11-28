@@ -2,7 +2,7 @@
 {{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
 {{- fail "maintenanceTerminal requires Kubernetes 1.30 or later for CONNECT admission" }}
 {{- end }}
-{{- $name := printf "maintenance-%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 24) }}
+{{- $name := printf "maintenance-%s" (printf "%s/%s" (include "ack.workloadNamespace" .) .Release.Name | sha256sum | trunc 24) }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -18,10 +18,10 @@ spec:
   matchConditions:
     - name: this-worker
       expression: >-
-        request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agent-infra-worker'
+        request.userInfo.username == 'system:serviceaccount:{{ (include "ack.workloadNamespace" .) }}:agent-infra-worker'
   validations:
     - expression: >-
-        request.namespace == '{{ .Release.Namespace }}' &&
+        request.namespace == '{{ (include "ack.workloadNamespace" .) }}' &&
         request.name.matches('^maint-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') &&
         object.container == 'maintenance' && object.stdin && object.stdout &&
         (!has(object.tty) || !object.tty) && (!has(object.stderr) || !object.stderr) &&
