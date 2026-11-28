@@ -20,7 +20,7 @@ on:
         type: string
 permissions: {}
 concurrency:
-  group: deploy-preview-p1
+  group: ${{ inputs.command == 'status' && format('status-preview-p1-{0}', github.run_id) || 'deploy-preview-p1' }}
   cancel-in-progress: false
 jobs:
   status:
@@ -85,6 +85,16 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Freeze parent source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"
+      - name: Upload parent source receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
+        with:
+          name: preview-parent-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-parent-source.json
+          if-no-files-found: error
       - name: Resolve preview images
         id: images
         env:

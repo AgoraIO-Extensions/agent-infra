@@ -204,9 +204,11 @@ function validatePreviewDeployment(errors, preview) {
   if (access) inputs.check_access = {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false};
   const {jobs, ...schedule} = preview ?? {};
   if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | p1 | ${{ inputs.command }}",
-    on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {group: "deploy-preview-p1", "cancel-in-progress": false}}) ||
+    on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
+      group: "${{ inputs.command == 'status' && format('status-preview-p1-{0}', github.run_id) || 'deploy-preview-p1' }}", "cancel-in-progress": false,
+    }}) ||
     Object.keys(jobs ?? {}).sort().join() !== "apply,prepare,publish_inputs,status")
-    errors.push("Preview status and writes require the explicit main dispatch and one p1 queue");
+    errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
   if (!isDeepStrictEqual(jobs?.status, {
     if: guarded + " && inputs.command == 'status'", "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 10,
     permissions: oidcOnly, steps: [...kubectlSetup, statusStep],
@@ -217,6 +219,9 @@ function validatePreviewDeployment(errors, preview) {
     steps: [
       {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
       {uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
+      {name: "Freeze parent source", env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN}, run: 'node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"'},
+      {name: "Upload parent source receipt", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        with: {name: "preview-parent-source-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-parent-source.json", "if-no-files-found": "error"}},
       {name: "Resolve preview images", id: "images", env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN}, run: [
         "set -euo pipefail", 'node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"',
         `node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\\n")' "$RUNNER_TEMP/preview-release.json"`, "",
