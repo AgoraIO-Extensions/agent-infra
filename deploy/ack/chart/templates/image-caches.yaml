@@ -31,15 +31,15 @@ apiVersion: eci.alibabacloud.com/v1
 kind: ImageCache
 metadata:
   {{- /* One image keeps the original name scheme, so existing caches are not rebuilt. */}}
-  name: {{ printf "%s-cache-%s" $.Release.Namespace (sha256sum (join "," $images) | trunc 20) }}
+  name: {{ printf "%s-cache-%s" (include "ack.workloadNamespace" $) (sha256sum (join "," $images) | trunc 20) }}
   labels: {{- include "ack.labels" $ | nindent 4 }}
-    agent-infra.agora.io/cache-owner: {{ $.Release.Namespace | quote }}
+    agent-infra.agora.io/cache-owner: {{ (include "ack.workloadNamespace" $) | quote }}
   annotations:
     k8s.aliyun.com/imc-enable-reuse: "true"
     k8s.aliyun.com/imc-enable-flash: "true"
 spec:
   images: [{{ range $index, $image := $images }}{{ if $index }}, {{ end }}{{ $image | quote }}{{ end }}]
-  imagePullSecrets: [{{ printf "%s:%s" $.Release.Namespace $.Values.imageCaches.pullSecret | quote }}]
+  imagePullSecrets: [{{ printf "%s:%s" (include "ack.workloadNamespace" $) $.Values.imageCaches.pullSecret | quote }}]
   imageCacheSize: {{ $.Values.imageCaches.sizeGiB }}
 {{- end }}
 {{- end }}
