@@ -184,6 +184,31 @@ test("after a confirmed completed writer, explicit recovery publishes the actual
 	f.run("reconcile");
 	assert.deepEqual(f.marker, { state: "deployed", ...old, revision: "9" });
 });
+test("GitHub main-qualified attempt paths permit recovery while other paths and refs fail closed", (t) => {
+	for (const ref of [
+		"",
+		"@main",
+		"@refs/heads/main",
+		"@feature",
+		"@refs/tags/main",
+		"@main/other",
+	]) {
+		const f = fixture(t, [{ revision: 6, status: "deployed" }], {
+			6: { previewSlot: old },
+		});
+		f.run("changing");
+		f.env.GITHUB_RUN_ID = "44";
+		f.priorAttempt.status = "completed";
+		f.priorAttempt.path = workflow + ref;
+		if (["", "@main", "@refs/heads/main"].includes(ref)) {
+			f.run("reconcile");
+			assert.equal(f.marker.revision, "6");
+		} else {
+			assert.throws(() => f.run("reconcile"), /PREVIEW_/);
+			assert.equal(f.marker.state, "changing");
+		}
+	}
+});
 test("failed latest attempt can leave an older deployed revision, but pending, bootstrap and unreadable history cannot establish one", (t) => {
 	const ok = fixture(
 		t,

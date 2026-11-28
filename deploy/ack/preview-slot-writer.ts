@@ -25,7 +25,8 @@ function completedAttempt(runId: string, attempt: string, run: Execute): boolean
 	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
 	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
 		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
-		current.path === workflow && current.event === "workflow_dispatch" && current.head_branch === "main";
+		[workflow, workflow + "@main", workflow + "@refs/heads/main"].includes(current.path) &&
+		current.event === "workflow_dispatch" && current.head_branch === "main";
 }
 
 // Called only by the private p1 deploy entry with the guarded namespace and trusted main checkout.
