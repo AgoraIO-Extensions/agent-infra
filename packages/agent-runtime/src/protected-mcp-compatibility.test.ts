@@ -24,9 +24,9 @@ describe("protected Connection MCP compatibility facts", () => {
 		});
 		expect(supportsProtectedPiMcpTransport()).toBe(true);
 		expect(OPENCODE_NATIVE_PROVENANCE).toMatchObject({
-			nativeVersion: "1.19.0",
+			nativeVersion: "1.19.6",
 			sdkVersion: "1.4.0",
-			upstreamCommit: "733b2c627e5aec39cb33cc22373bdce33053ef2c",
+			upstreamCommit: "f4e363c8295fa90a03dddc451882fffe8fbce357",
 		});
 
 		const readme = await readFile(

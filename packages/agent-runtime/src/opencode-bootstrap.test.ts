@@ -49,7 +49,7 @@ function options(
 
 it("pins OpenCode to the Generic ACP protected transport", () => {
 	expect(supportsProtectedOpenCodeMcpTransport()).toBe(true);
-	expect(OPENCODE_NATIVE_PROVENANCE.nativeVersion).toBe("1.19.0");
+	expect(OPENCODE_NATIVE_PROVENANCE.nativeVersion).toBe("1.19.6");
 	expect(OPENCODE_NATIVE_PROVENANCE.sdkVersion).toBe("1.4.0");
 });
 
