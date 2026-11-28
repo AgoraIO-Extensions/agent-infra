@@ -592,6 +592,55 @@ export function preparePreviewPreflight({
 	}
 }
 
+// Helm's Secret driver silently skips unreadable release records. Compare metadata before trusting its decoded history.
+function helmRecords(slot: Slot) {
+	const columns = [
+		"{{.metadata.name}}",
+		"{{.metadata.uid}}",
+		"{{.metadata.resourceVersion}}",
+		'{{index .metadata.labels "version"}}',
+		'{{index .metadata.labels "status"}}',
+	];
+	const output = kube(slot, [
+		"get",
+		"secrets",
+		"-n",
+		namespace,
+		"--field-selector",
+		"type=helm.sh/release.v1",
+		"-o",
+		"go-template={{range .items}}" + columns.join("|") + '{{"\\n"}}{{end}}',
+	]);
+	const prefix = "sh.helm.release.v1." + lane(slot).release + ".v";
+	return output
+		.split("\n")
+		.filter((line) => line.startsWith(prefix))
+		.map((line) => {
+			const [name, uid, version, revision, status, ...extra] = line.split("|");
+			check(
+				!extra.length &&
+					name === prefix + revision &&
+					/^[1-9]\d*$/u.test(revision ?? "") &&
+					uid &&
+					uuid.test(uid) &&
+					version &&
+					status,
+				"PREVIEW_SLOT_HISTORY_INVALID",
+			);
+			return { revision: Number(revision), status, uid, version };
+		})
+		.sort((a, b) => a.revision - b.revision);
+}
+
+function validWriter(runId: unknown, attempt: unknown): boolean {
+	return (
+		typeof runId === "string" &&
+		/^[1-9]\d{0,15}$/u.test(runId) &&
+		typeof attempt === "string" &&
+		/^[1-9]\d{0,8}$/u.test(attempt)
+	);
+}
+
 /** The namespace's data belongs to a branch until the namespace is destroyed. */
 export function assertPreviewBranch(slot: Slot, branch: string): void {
 	const initial = liveNamespace(slot);
@@ -601,7 +650,22 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 		id && !initial.deletionTimestamp,
 		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
 	);
+	const records = helmRecords(slot);
 	const [row] = revisions(slot);
+	const readMarker = () =>
+		json(
+			kube(slot, [
+				"get",
+				"secret",
+				"preview-slot-status",
+				"-n",
+				namespace,
+				"--ignore-not-found",
+				"-o",
+				"json",
+			]),
+		);
+	let emptyMarker;
 	if (row) {
 		const helm = (args: string[]) =>
 			json(
@@ -615,16 +679,25 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 					"json",
 				]),
 			);
-		const history = helm(["history", row.name, "--max", "10"]);
+		const history = helm([
+			"history",
+			row.name,
+			"--max",
+			String(records.length),
+		]);
 		check(
-			Array.isArray(history) && history.length > 0 && history.length <= 10,
+			Array.isArray(history) &&
+				history.length > 0 &&
+				history.length === records.length,
 			"PREVIEW_SLOT_HISTORY_INVALID",
 		);
 		for (const [i, entry] of history.entries()) {
 			check(
 				Number.isSafeInteger(entry?.revision) &&
 					entry.revision > 0 &&
-					(!i || entry.revision === history[i - 1].revision + 1) &&
+					(!i || entry.revision > history[i - 1].revision) &&
+					entry.revision === records[i]?.revision &&
+					entry.status === records[i]?.status &&
 					[
 						"deployed",
 						"superseded",
@@ -648,9 +721,9 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 			check(
 				owner &&
 					owner.branch === branch &&
+					typeof owner.sourceSha === "string" &&
 					/^[0-9a-f]{40}$/u.test(owner.sourceSha) &&
-					/^[1-9]\d{0,15}$/u.test(owner.runId) &&
-					/^[1-9]\d{0,8}$/u.test(owner.attempt),
+					validWriter(owner.runId, owner.attempt),
 				"PREVIEW_SLOT_OCCUPIED",
 			);
 		}
@@ -661,18 +734,9 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 			"PREVIEW_SLOT_HISTORY_INVALID",
 		);
 	} else {
-		const status = json(
-			kube(slot, [
-				"get",
-				"secret",
-				"preview-slot-status",
-				"-n",
-				namespace,
-				"--ignore-not-found",
-				"-o",
-				"json",
-			]),
-		);
+		check(!records.length, "PREVIEW_SLOT_HISTORY_INVALID");
+		const status = readMarker();
+		emptyMarker = status;
 		const field = (name: string) =>
 			Buffer.from(status?.data?.[name] ?? "", "base64").toString("utf8");
 		check(
@@ -680,7 +744,9 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 				? status.metadata?.name === "preview-slot-status" &&
 						status.metadata?.namespace === namespace &&
 						!status.metadata.deletionTimestamp &&
-						["initializing", "changing"].includes(field("state")) &&
+						(field("state") === "initializing" ||
+							(field("state") === "changing" &&
+								validWriter(field("runId"), field("attempt")))) &&
 						field("freshDestroy") === "true" &&
 						!field("revision") &&
 						field("intent") !== "destroy"
@@ -693,7 +759,9 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 	check(
 		isDeepStrictEqual(id, identity(slot)) &&
 			last?.revision === row?.revision &&
-			last?.status === row?.status,
+			last?.status === row?.status &&
+			isDeepStrictEqual(records, helmRecords(slot)) &&
+			(row || isDeepStrictEqual(emptyMarker, readMarker())),
 		"PREVIEW_SLOT_HISTORY_CHANGED",
 	);
 }
@@ -752,11 +820,11 @@ export function preparePreviewDestroy(slot: Slot): string | undefined {
 	const id = namespaceIdentity(live);
 	const dir = materialDir(slot);
 	if (id && !live.deletionTimestamp) {
-		bindInstallation(dir, id);
 		check(
 			isDeepStrictEqual(id, identity(slot)),
 			"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
 		);
+		bindInstallation(dir, id);
 		return id.uid;
 	}
 	const uid = recordedDestroyUid(slot);
@@ -774,6 +842,13 @@ export function preparePreviewDestroy(slot: Slot): string | undefined {
 			(!id || id.uid === uid),
 		"PREVIEW_DESTROY_UID_MISMATCH",
 	);
+
+	const last = liveNamespace(slot);
+	check(
+		last?.uid === live?.uid &&
+			last?.deletionTimestamp === live?.deletionTimestamp,
+		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
+	);
 	if (uid) {
 		if (id) bindInstallation(dir, id);
 		else
@@ -783,12 +858,6 @@ export function preparePreviewDestroy(slot: Slot): string | undefined {
 				{ mode: 0o600 },
 			);
 	}
-	const last = liveNamespace(slot);
-	check(
-		last?.uid === live?.uid &&
-			last?.deletionTimestamp === live?.deletionTimestamp,
-		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
-	);
 	return uid;
 }
 

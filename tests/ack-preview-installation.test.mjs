@@ -71,9 +71,10 @@ function fixture(t) {
 				JSON.stringify(stateFile) +
 				";",
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
+			"if(has('secrets')&&has('type=helm.sh/release.v1')){const rows=s.records??s.history??[]; console.log(rows.map(r=>'sh.helm.release.v1.agent-infra.v'+r.revision+'|'+(r.uid??'3d077710-0dc1-40d8-8b90-f8ec1b5f6b79')+'|'+(r.version??'123')+'|'+r.revision+'|'+r.status).join('\\n'));if(s.afterRecords){s.records=s.afterRecords;delete s.afterRecords;fs.writeFileSync(file,JSON.stringify(s));}process.exit(0);}",
 			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){o=s.historyValues?.[a[a.indexOf('--revision')+1]]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
-			"else if(has('get')&&has('namespace'))o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;",
-			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status'))o=s.marker;else if(has('get')&&has('secret'))o=s.store;",
+			"else if(has('get')&&has('namespace')){o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;if(!has('kube-system')&&s.nextNamespace){s.namespace=s.nextNamespace;delete s.nextNamespace;fs.writeFileSync(file,JSON.stringify(s));}}",
+			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status')){o=s.marker;if(s.nextMarker){s.marker=s.nextMarker;delete s.nextMarker;fs.writeFileSync(file,JSON.stringify(s));}}else if(has('get')&&has('secret'))o=s.store;",
 			"else if(has('create')){if(s.store)process.exit(1);s.store=JSON.parse(fs.readFileSync(0));s.store.metadata.resourceVersion='1';fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
 			"else process.exit(1);if(o)console.log(JSON.stringify(o));",
 		];
@@ -465,8 +466,33 @@ test("interrupted revisions preserve their occupying branch even when status is 
 	};
 	f.set({ namespace: f.namespace, release, history, historyValues: values });
 	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	const retained = [history[0], { ...history[2], revision: 4 }];
+	f.set({
+		history: retained,
+		release: { ...release, revision: "4" },
+		historyValues: { 1: { previewSlot: own }, 4: { previewSlot: own } },
+	});
+	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	f.set({
+		history,
+		release,
+		historyValues: values,
+		afterRecords: history.map((r) => ({ ...r, version: "124" })),
+	});
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_CHANGED/,
+	);
+	f.set({ records: history });
 	assert.throws(() => assertPreviewBranch(f.options, other.branch), /OCCUPIED/);
 	f.set({ historyValues: { ...values, 2: { previewSlot: other } } });
+	assert.throws(() => assertPreviewBranch(f.options, fullname), /OCCUPIED/);
+	f.set({
+		historyValues: {
+			...values,
+			1: { previewSlot: { ...own, runId: 23, attempt: 1 } },
+		},
+	});
 	assert.throws(() => assertPreviewBranch(f.options, fullname), /OCCUPIED/);
 	f.set({ historyValues: { ...values, 1: {} } });
 	assert.throws(() => assertPreviewBranch(f.options, fullname), /OCCUPIED/);
@@ -475,7 +501,7 @@ test("interrupted revisions preserve their occupying branch even when status is 
 		() => assertPreviewBranch(f.options, fullname),
 		/HISTORY_INVALID/,
 	);
-	f.set({ release: undefined });
+	f.set({ release: undefined, records: [] });
 	assert.throws(
 		() => assertPreviewBranch(f.options, fullname),
 		/HISTORY_INVALID/,
@@ -490,6 +516,37 @@ test("interrupted revisions preserve their occupying branch even when status is 
 		},
 	});
 	assert.doesNotThrow(() => assertPreviewBranch(f.options, fullname));
+	const initializing = f.state().marker;
+	f.set({
+		marker: {
+			...initializing,
+			data: {
+				...initializing.data,
+				state: Buffer.from("changing").toString("base64"),
+			},
+		},
+	});
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_INVALID/,
+	);
+	f.set({ marker: initializing });
+	f.set({ records: [history[0]] });
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_INVALID/,
+	);
+	f.set({
+		records: [],
+		nextMarker: {
+			...f.state().marker,
+			metadata: { ...f.state().marker.metadata, resourceVersion: "changed" },
+		},
+	});
+	assert.throws(
+		() => assertPreviewBranch(f.options, fullname),
+		/HISTORY_CHANGED/,
+	);
 	f.set({ namespace: undefined });
 	assert.doesNotThrow(() => assertPreviewBranch(f.options, other.branch));
 });
@@ -503,6 +560,17 @@ test("destroy binds an active, terminating or already gone slot to the original 
 		record;
 	f.set({ proof: backup("||") });
 	assert.equal(preparePreviewDestroy(f.options), undefined);
+	assert.equal(existsSync(f.installation), false);
+	f.set({
+		namespace: f.namespace,
+		nextNamespace: {
+			metadata: {
+				...f.namespace.metadata,
+				uid: "4d34a929-66cd-497a-98ad-32614583910e",
+			},
+		},
+	});
+	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_CHANGED/);
 	assert.equal(existsSync(f.installation), false);
 	f.set({ namespace: f.namespace });
 	assert.equal(preparePreviewDestroy(f.options), uid);
