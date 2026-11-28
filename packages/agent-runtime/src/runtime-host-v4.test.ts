@@ -729,6 +729,87 @@ it("injects the deployment-owned Browser controller only after Host binding admi
 	expect(contexts[0]?.principal).toMatchObject({ id: "alice" });
 });
 
+it("hands the active page back to the same Execution without creating another browser", async () => {
+	const binding = {
+		agentId: "agent-1",
+		conversationId: "conversation-1",
+		sessionGeneration: 1,
+		resourceFence: 1,
+		workloadRevision: 4,
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	};
+	const factory = vi.fn(
+		(input: RuntimeBrowserExecutionContextFactoryInputV1) => ({
+			...input,
+			close: vi.fn(async () => {}),
+		}),
+	);
+	const f = await setup(undefined, factory);
+	(
+		f.host as unknown as {
+			browserExecutionContext: RuntimeBrowserExecutionContextV1;
+		}
+	).browserExecutionContext = { binding, capabilityVersion: 3 };
+	let original: RuntimeBrowserExecutionContextV1 | undefined;
+	const execute = f.driver.execute.bind(f.driver);
+	vi.spyOn(f.driver, "execute").mockImplementation(async (command, context) => {
+		original = context?.browser;
+		return execute(command, context);
+	});
+	const control = vi.fn<NonNullable<RuntimeDriver["executeBrowserHandoff"]>>(
+		async () => undefined,
+	);
+	Object.assign(f.driver, { executeBrowserHandoff: control });
+	const accepted = await f.host.submitTurnV4(f.transport);
+	const {
+		input: _input,
+		selection: _selection,
+		executionSource: _source,
+		keyBinding: _key,
+		grant: _grant,
+		...base
+	} = submission();
+	const request = signV3Fixture(
+		{
+			...base,
+			schemaVersion: 3,
+			requestId: "handoff-1",
+			hostSessionRef: accepted.hostSessionRef,
+			handoff: {
+				kind: "request" as const,
+				reason: "human_judgment" as const,
+				runtime: {
+					...binding,
+					executionId: "execution-1",
+					subjectId: "alice",
+					authorized: true,
+					browserAlive: true,
+					capabilityVersion: 3,
+					pageRevision: 4,
+				},
+			},
+		},
+		"browser.handoff",
+		{ now, purpose: "control", reason: "browser_handoff" },
+	);
+	await f.host.browserHandoff(
+		request,
+		verifyRuntimeV2Fixture(request.grant),
+		new AbortController().signal,
+	);
+	expect(factory).toHaveBeenCalledTimes(1);
+	expect(control.mock.lastCall?.[3].browser).toBe(original);
+	await original?.close?.();
+	await expect(
+		f.host.browserHandoff(
+			request,
+			verifyRuntimeV2Fixture(request.grant),
+			new AbortController().signal,
+		),
+	).rejects.toThrow();
+	expect(control).toHaveBeenCalledTimes(1);
+});
+
 it("strips a preconfigured principal when no Browser factory is installed", async () => {
 	const f = await setup();
 	(

@@ -104,7 +104,7 @@ interface Options {
 		request: RuntimeBrowserHandoffRequestV3,
 		claims: RuntimeExecutionGrantClaimsV2,
 		signal: AbortSignal,
-	) => Promise<RuntimeBrowserHandoffResponseV3["record"]>;
+	) => Promise<Pick<RuntimeBrowserHandoffResponseV3, "record" | "view">>;
 	executeBrowserSideEffect?: (
 		request: RuntimeBrowserSideEffectConfirmationRequestV3,
 		claims: RuntimeExecutionGrantClaimsV2,
@@ -726,7 +726,7 @@ export class RuntimeHostV3 {
 			!this.options.executeBrowserHandoff
 		)
 			runtimeAuthorizationDenied();
-		const record = await abortable(
+		const result = await abortable(
 			this.options.executeBrowserHandoff(request, claims, signal),
 			signal,
 		);
@@ -735,7 +735,7 @@ export class RuntimeHostV3 {
 			hostSessionRef: request.hostSessionRef,
 			executionId: request.executionId,
 			outcome: "accepted",
-			record,
+			...result,
 		});
 	}
 

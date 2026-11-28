@@ -22,6 +22,7 @@ import type {
 	BrowserHandoffRecordV1,
 	BrowserHandoffRuntimeSnapshotV1,
 } from "./browser-handoff.js";
+import type { BrowserSessionFilesV1 } from "./browser-session-files.js";
 import type {
 	RuntimeFileBridgePortV1,
 	RuntimeFileResultReceiptV1,
@@ -128,6 +129,7 @@ export interface RuntimeBrowserExecutionContextV1 {
 		request: RuntimeBrowserToolExecutionRequestV1,
 		signal: AbortSignal,
 		revalidate?: () => void,
+		files?: BrowserSessionFilesV1,
 	) => Promise<RuntimeBrowserToolExecutionResultV1>;
 	readonly executeSideEffect?: (
 		request: RuntimeBrowserSideEffectConfirmationRequestV1,
@@ -220,6 +222,17 @@ export interface RuntimeBrowserSideEffectConfirmationResultV1 {
 
 export interface RuntimeBrowserHandoffContextV1 {
 	readonly controller: BrowserHandoffControllerV1;
+	readonly currentPage?: () =>
+		| import("./browser-observe.js").BrowserPageReferenceV1
+		| undefined;
+	readonly runtime?: () => BrowserHandoffRuntimeSnapshotV1;
+	readonly page?: (
+		command: import("@agent-infra/contracts/runtime").BrowserHandoffPageInputV1,
+		revalidate: () => void,
+	) => Promise<
+		import("@agent-infra/contracts/runtime").BrowserHandoffPageViewV1
+	>;
+	readonly clearFrame?: () => void;
 }
 
 export type RuntimeBrowserHandoffRequestV1 =

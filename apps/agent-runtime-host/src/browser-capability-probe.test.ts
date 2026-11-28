@@ -226,6 +226,75 @@ it("withholds evidence without observation support", async () => {
 	expect(f.acquire).not.toHaveBeenCalled();
 });
 
+it.each([true, false])(
+	"advertises files only when Chromium reads the selected sample (%s), downloads the expected bytes and produces a PNG",
+	async (sameSample) => {
+		const readSelected = vi
+			.fn()
+			.mockResolvedValue(sameSample ? "browser file probe" : "wrong file");
+		f.acquire.mockResolvedValue({
+			pages: () => [
+				{ route: f.route, locator: () => ({ evaluate: readSelected }) },
+			],
+		});
+		f.observe
+			.mockReset()
+			.mockResolvedValue({
+				page: initialPage,
+				text: "agent-infra-browser-readiness",
+				elements: [
+					{ name: "Select probe file" },
+					{ name: "Download probe file" },
+				],
+			});
+		f.act.mockImplementation(async ({ kind, confirmation }) => {
+			if (kind === "upload")
+				return confirmation
+					? { status: "completed", page: initialPage }
+					: { status: "rejected", confirmation: { confirmationId: "probe" } };
+			if (kind === "download")
+				return {
+					status: "completed",
+					page: initialPage,
+					artifact: { kind, bytes: Buffer.from("browser probe download\n") },
+				};
+			if (kind === "screenshot")
+				return {
+					status: "completed",
+					page: initialPage,
+					artifact: {
+						kind,
+						descriptor: { mediaType: "image/png" },
+						bytes: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+					},
+				};
+			throw new Error("unexpected probe action");
+		});
+		const evidence = await probeRuntimeBrowserCapabilityV1({
+			dataDirectory: root,
+			binding,
+			signal: new AbortController().signal,
+			declaration: {
+				...declaration,
+				operations: ["observe", "side_effects", "files"],
+				policy: {
+					...declaration.policy,
+					maxUploadBytes: 1024,
+					maxDownloadBytes: 1024,
+					maxDownloads: 1,
+				},
+			},
+		});
+		expect(evidence?.operations.includes("files")).toBe(sameSample);
+		expect(evidence?.conformance.operations).toEqual(evidence?.operations);
+		expect(f.act.mock.calls.map(([action]) => action.kind)).toEqual(
+			sameSample
+				? ["upload", "upload", "download", "screenshot"]
+				: ["upload", "upload"],
+		);
+	},
+);
+
 it("closes the context when cancellation arrives during acquisition", async () => {
 	const controller = new AbortController();
 	f.acquire.mockImplementation(async () => {

@@ -647,6 +647,209 @@
             {
               "additionalProperties": false,
               "properties": {
+                "command": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "view",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "frameId": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "kind": {
+                          "const": "click",
+                          "type": "string"
+                        },
+                        "x": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "y": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "frameId",
+                        "x",
+                        "y"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "frameId": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "key": {
+                          "enum": [
+                            "Tab",
+                            "Shift+Tab",
+                            "Enter",
+                            "Backspace",
+                            "Escape",
+                            "ArrowDown",
+                            "ArrowUp",
+                            "PageUp",
+                            "PageDown",
+                            "Space"
+                          ],
+                          "type": "string"
+                        },
+                        "kind": {
+                          "const": "key",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "frameId",
+                        "key"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "frameId": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "kind": {
+                          "const": "input",
+                          "type": "string"
+                        },
+                        "sealedText": {
+                          "pattern": "^[A-Za-z0-9+/]{342}==$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "frameId",
+                        "sealedText"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "handoffId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "page",
+                  "type": "string"
+                },
+                "operatorId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "runtime": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "agentId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "authorized": {
+                      "type": "boolean"
+                    },
+                    "browserAlive": {
+                      "type": "boolean"
+                    },
+                    "capabilityVersion": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "conversationId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "executionId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "imageDigest": {
+                      "pattern": "^(?:[^@\\s]+@)?sha256:[0-9a-f]{64}$",
+                      "type": "string"
+                    },
+                    "pageRevision": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "resourceFence": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "sessionGeneration": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "subjectId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "workloadRevision": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "browserAlive",
+                    "authorized",
+                    "subjectId",
+                    "agentId",
+                    "conversationId",
+                    "executionId",
+                    "sessionGeneration",
+                    "resourceFence",
+                    "workloadRevision",
+                    "imageDigest",
+                    "capabilityVersion",
+                    "pageRevision"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "kind",
+                "handoffId",
+                "operatorId",
+                "runtime",
+                "command"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
                 "kind": {
                   "const": "browser-crashed",
                   "type": "string"
@@ -914,6 +1117,46 @@
         "schemaVersion": {
           "const": 3,
           "type": "number"
+        },
+        "view": {
+          "additionalProperties": false,
+          "properties": {
+            "frameId": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "height": {
+              "exclusiveMinimum": 0,
+              "maximum": 4096,
+              "type": "integer"
+            },
+            "inputKey": {
+              "maxLength": 1024,
+              "minLength": 128,
+              "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+              "type": "string"
+            },
+            "jpeg": {
+              "maxLength": 2000000,
+              "minLength": 4,
+              "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+              "type": "string"
+            },
+            "width": {
+              "exclusiveMinimum": 0,
+              "maximum": 4096,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "frameId",
+            "width",
+            "height",
+            "jpeg",
+            "inputKey"
+          ],
+          "type": "object"
         }
       },
       "required": [
