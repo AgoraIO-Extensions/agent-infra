@@ -208,9 +208,9 @@ function eventType(value: unknown): unknown {
 
 function normalizedEvent(value: unknown): ConversationNormalizedEventV1 {
 	const type = eventType(value);
-	if (type === "browser.handoff") {
+	if (type === "browser.handoff" || type === "browser.side_effect") {
 		const parsed = parseConversationPersistedEventPayloadV1(value);
-		if (parsed.type !== "browser.handoff") return unavailable();
+		if (parsed.type !== type) return unavailable();
 		return parsed;
 	}
 	if (type === "execution.operation") {
@@ -888,6 +888,19 @@ export class PostgresConversationEventTransactionV1
 				: undefined;
 			// Immutable event replay may outlive a delivery lease, never its Session binding.
 			if (!conversation || !execution) unavailable();
+			const event = persistedRequest.command.event;
+			if (
+				event.type === "browser.side_effect" &&
+				(event.binding.subjectId !== execution.actor_id ||
+					event.binding.agentId !== execution.agent_id ||
+					event.binding.conversationId !== execution.conversation_id ||
+					event.binding.executionId !== execution.execution_id ||
+					event.binding.sessionGeneration !==
+						safeInteger(execution.session_generation, 1) ||
+					event.binding.resourceFence !==
+						safeInteger(execution.delivery_fence, 0))
+			)
+				unavailable();
 			const state: ConversationEventStateV1 = {
 				conversation: conversationState(conversation),
 				execution: executionState(leaseCurrent ? execution : undefined),
