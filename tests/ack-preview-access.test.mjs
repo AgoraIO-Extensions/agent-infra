@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import {
+	chmodSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { reviewPreviewAccess } from "../deploy/ack/preview-access.ts";
+
+const identities = {
+	preview:
+		"github:repo:AgoraIO-Extensions@111/agent-infra@222:environment:preview",
+	production:
+		"github:repo:AgoraIO-Extensions@111/agent-infra@222:environment:production",
+};
+function fixture(t, scenario = "correct") {
+	const dir = mkdtempSync(join(tmpdir(), "preview-access-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const trace = join(dir, "trace");
+	writeFileSync(trace, "");
+	const binary = join(dir, "kubectl");
+	writeFileSync(
+		binary,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (!args.includes("--kubeconfig") || args.includes("--as") || args.includes("get")) process.exit(1);
+const rule = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.appendFileSync(process.env.TRACE, JSON.stringify(rule) + "\\n");
+const fail = process.env.SCENARIO;
+if (rule.kind === "SelfSubjectReview") {
+	if (!args.includes("/apis/authentication.k8s.io/v1/selfsubjectreviews")) process.exit(1);
+	console.log(JSON.stringify({...rule, status:{userInfo:{username:process.env.IDENTITY,extra:{private:["DO_NOT_PRINT"]}}}}));
+} else {
+	if (rule.kind !== "SelfSubjectAccessReview" || !args.includes("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews")) process.exit(1);
+	const a = rule.spec.resourceAttributes;
+	let allowed = a.namespace === "agent-infra-preview-p1" ||
+		(a.resource === "namespaces" && a.name === "agent-infra-preview-p1" && a.verb === "get") ||
+		(a.namespace === "agent-infra-preview-control" && a.name === "p1-certificate-backup" && ["get","update"].includes(a.verb));
+	if (fail === "production-grant" && a.namespace === "agent-infra" && a.resource === "deployments") allowed = true;
+	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-p1" && a.verb === "patch") allowed = false;
+	if (fail === "transport" && a.resource === "clusterrolebindings") { console.error("DO_NOT_PRINT");process.exit(1); }
+	const status = {allowed, reason:"DO_NOT_PRINT"};
+	if (fail === "evaluation-error" && a.resource === "clusterrolebindings") status.evaluationError = "DO_NOT_PRINT";
+	console.log(JSON.stringify({...rule,status}));
+}`,
+	);
+	chmodSync(binary, 0o700);
+	const env = {
+		...process.env,
+		PATH: dir + ":" + process.env.PATH,
+		TRACE: trace,
+		SCENARIO: scenario,
+		IDENTITY: identities.preview,
+		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+		GITHUB_REPOSITORY_OWNER_ID: "111",
+		GITHUB_REPOSITORY_ID: "222",
+		GITHUB_SHA: "a".repeat(40),
+		GITHUB_RUN_ID: "34",
+		GITHUB_RUN_ATTEMPT: "2",
+	};
+	return {
+		run: () => reviewPreviewAccess(join(dir, "config"), env),
+		env,
+		trace: () =>
+			readFileSync(trace, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line)),
+	};
+}
+
+test("the actual preview identity confirms matching slot and production writes using only Kubernetes reviews", (t) => {
+	const f = fixture(t);
+	const evidence = f.run();
+	assert.equal(evidence.passed, true);
+	assert.equal(evidence.runId, "34");
+	assert.equal(evidence.attempt, "2");
+	assert.equal(evidence.executorSha, "a".repeat(40));
+	const requests = f.trace();
+	const reviews = requests.slice(1).map((x) => x.spec.resourceAttributes);
+	assert.equal(requests[0].kind, "SelfSubjectReview");
+	for (const [resource, name] of [
+		["deployments", "agent-infra-api"],
+		["statefulsets", "agent-infra-postgres"],
+	]) {
+		for (const namespace of ["agent-infra-preview-p1", "agent-infra"])
+			assert(
+				reviews.some(
+					(r) =>
+						r.group === "apps" &&
+						r.resource === resource &&
+						r.name === name &&
+						r.namespace === namespace &&
+						r.verb === "patch",
+				),
+			);
+	}
+	assert(
+		reviews.some(
+			(r) =>
+				r.resource === "clusterrolebindings" &&
+				r.verb === "create" &&
+				!r.namespace,
+		),
+	);
+	assert(
+		reviews.some(
+			(r) =>
+				r.resource === "secrets" &&
+				r.namespace === "agent-infra-deployer" &&
+				r.name === "production-deployer" &&
+				r.verb === "get",
+		),
+	);
+	assert(
+		reviews.some(
+			(r) =>
+				r.resource === "serviceaccounts" &&
+				r.verb === "impersonate" &&
+				r.name === "production-deployer",
+		),
+	);
+	assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
+});
+
+test("an identity mismatch stops before any authorization check", (t) => {
+	const f = fixture(t);
+	f.env.IDENTITY = identities.production;
+	assert.throws(f.run, /PREVIEW_ACCESS_IDENTITY_UNVERIFIED/);
+	assert.deepEqual(
+		f.trace().map((r) => r.kind),
+		["SelfSubjectReview"],
+	);
+});
+
+test("a grant, a missing slot grant, an evaluation error or a failed review cannot sign acceptance", (t) => {
+	for (const scenario of [
+		"production-grant",
+		"slot-denied",
+		"evaluation-error",
+		"transport",
+	]) {
+		const f = fixture(t, scenario);
+		const evidence = f.run();
+		assert.equal(evidence.passed, false, scenario);
+		assert(
+			evidence.checks.some(
+				(r) => r.outcome === "error" || r.outcome !== r.expected,
+			),
+			scenario,
+		);
+		assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
+	}
+});
