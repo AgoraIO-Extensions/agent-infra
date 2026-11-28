@@ -67,7 +67,7 @@ function fixture(t) {
 				JSON.stringify(stateFile) +
 				";",
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
-			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('get')&&has('values'))o=s.values;",
+			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('get')&&has('values')){o=s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('namespace'))o=has('kube-system')?{metadata:{uid:'cluster-id'}}:s.namespace;",
 			"else if(has('get')&&has('secret'))o=s.store;",
 			"else if(has('create')){if(s.store)process.exit(1);s.store=JSON.parse(fs.readFileSync(0));s.store.metadata.resourceVersion='1';fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
@@ -251,6 +251,33 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 	};
 	f.set({ values, release });
 	verifyPreviewPreflight(f.options, 3, file);
+	f.set({ afterValues: { ...release, revision: 4 } });
+	assert.throws(
+		() => verifyPreviewPreflight(f.options, 3, file),
+		/REVISION_MISMATCH/,
+	);
+	f.set({
+		release,
+		namespace: {
+			metadata: {
+				...f.namespace.metadata,
+				uid: "6f4fae4b-6149-4022-9cad-dfd644d5d559",
+			},
+		},
+	});
+	assert.throws(
+		() => verifyPreviewPreflight(f.options, 3, file),
+		/REVISION_MISMATCH/,
+	);
+	f.set({ namespace: f.namespace });
+	const originalLog = readFileSync(log, "utf8");
+	chmodSync(log, 0o644);
+	assert.throws(
+		() => preparePreviewPreflight(inputs),
+		/PREVIEW_PREFLIGHT_PREPARATION_FAILED/,
+	);
+	assert.equal(readFileSync(log, "utf8"), originalLog);
+	chmodSync(log, 0o600);
 	assert.throws(
 		() => verifyPreviewPreflight(f.options, 4, file),
 		/REVISION_MISMATCH/,
@@ -281,4 +308,55 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 		readFileSync(log, "utf8"),
 		/PRIVATE-STATUS|PRIVATE-LIVE-VALUE/,
 	);
+});
+
+test("a prior UID marker, terminating store and non-derived or empty files are rejected without creating immutable state", (t) => {
+	const f = fixture(t);
+	f.set({ namespace: f.namespace });
+	const prepared = restorePreviewMaterial(f.options);
+	const original = JSON.parse(readFileSync(f.installation));
+	for (const [name, value] of [
+		["service-token", ""],
+		["relay-key", "SOURCE-MUST-STAY-PRIVATE"],
+	]) {
+		f.write(name, value);
+		assert.throws(
+			() => persistPreviewMaterial(f.options, prepared),
+			/STORE_INVALID/,
+		);
+		assert.equal(f.state().store, undefined);
+		rmSync(join(f.base, name));
+	}
+	f.write("service-token", "generated");
+	persistPreviewMaterial(f.options, prepared);
+	const store = f.state().store;
+	rmSync(join(f.base, "service-token"));
+	f.write(
+		"installation.json",
+		JSON.stringify({
+			...original,
+			namespaceUid: "65b2832b-af76-4cbf-a398-7296ee2b26d1",
+		}),
+	);
+	assert.throws(() => restorePreviewMaterial(f.options), /ID_MISMATCH/);
+	assert.equal(existsSync(join(f.base, "service-token")), false);
+	f.write("installation.json", JSON.stringify(original));
+	f.set({
+		store: {
+			...store,
+			metadata: {
+				...store.metadata,
+				deletionTimestamp: "2026-01-01T00:00:01Z",
+			},
+		},
+	});
+	assert.throws(() => restorePreviewMaterial(f.options), /STORE_MISMATCH/);
+	f.set({
+		store: {
+			...store,
+			data: { "relay-key": Buffer.from("foreign").toString("base64") },
+		},
+	});
+	assert.throws(() => restorePreviewMaterial(f.options), /STORE_INVALID/);
+	assert.equal(existsSync(join(f.base, "relay-key")), false);
 });

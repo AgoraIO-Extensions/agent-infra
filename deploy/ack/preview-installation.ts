@@ -31,6 +31,33 @@ const uidKey = "agent-infra.agora.io/namespace-uid";
 const installationKey = "agent-infra.agora.io/bootstrap-id";
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const marker = "installation.json";
+// Exact outputs of the private generate-material step. Source-provided values stay in the protected input.
+const generatedFiles = new Set([
+	"platform-database-url",
+	"directory-database-url",
+	"directory-migration-database-url",
+	"postgres-admin-password",
+	"postgres-initialization.sql",
+	"api-proxy-token",
+	"service-token",
+	"directory-read-token",
+	"worker-keyring.pem",
+	"encryption-public.pem",
+	"encryption-public.json",
+	"runtime-grant.pem",
+	"runtime-grant-public.pem",
+	"object-storage-access-key-id",
+	"object-storage-secret-access-key",
+	"object-storage-credentials.json",
+	"file-signing.pem",
+	"file-signing-public.pem",
+	"skill-signer.pem",
+	"skill-signer-public.pem",
+	"directory-ca.key",
+	"directory-ca.crt",
+	"directory-tls.key",
+	"directory-tls.crt",
+]);
 type Slot = { laneRoot: string; kubeconfig: string };
 type Identity = { uid: string; installationId: string; createdAt: string };
 type Materials = Record<string, string>;
@@ -160,6 +187,7 @@ function readStore(slot: Slot, id: Identity): Materials | undefined {
 	check(
 		meta?.namespace === namespace &&
 			meta.name === storeName &&
+			!meta.deletionTimestamp &&
 			object.type === "Opaque" &&
 			object.immutable === true &&
 			meta.annotations?.[uidKey] === id.uid &&
@@ -178,14 +206,15 @@ function readStore(slot: Slot, id: Identity): Materials | undefined {
 			),
 		"PREVIEW_INSTALLATION_STORE_MISMATCH",
 	);
-	const data = object.data ?? {};
+	return validateMaterials(object.data ?? {});
+}
+function validateMaterials(data: Materials): Materials {
 	check(
 		typeof data === "object" &&
 			!Array.isArray(data) &&
 			Object.entries(data).every(
 				([name, value]) =>
-					name !== marker &&
-					/^[a-z0-9][a-z0-9.-]{0,127}$/u.test(name) &&
+					generatedFiles.has(name) &&
 					typeof value === "string" &&
 					value.length > 0 &&
 					Buffer.from(value, "base64").toString("base64") === value,
@@ -233,6 +262,7 @@ function bindInstallation(dir: string, id: Identity) {
 			};
 	check(
 		value?.installationId === id.installationId &&
+			(value.namespaceUid === undefined || value.namespaceUid === id.uid) &&
 			value.namespace === namespace &&
 			value.environment === "p1" &&
 			value.schemaVersion === 1,
@@ -254,6 +284,7 @@ export function restorePreviewMaterial(slot: Slot): Prepared {
 	const stored = readStore(slot, id);
 	if (!stored)
 		check(revisions(slot).length === 0, "PREVIEW_INSTALLATION_STORE_MISSING");
+	bindInstallation(dir, id);
 	for (const [name, value] of Object.entries(stored ?? {})) {
 		const file = materialFile(dir, name);
 		const bytes = Buffer.from(value, "base64");
@@ -268,7 +299,6 @@ export function restorePreviewMaterial(slot: Slot): Prepared {
 		isDeepStrictEqual(id, identity(slot)),
 		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
 	);
-	bindInstallation(dir, id);
 	return { identity: id, projected, stored };
 }
 
@@ -299,6 +329,7 @@ export function persistPreviewMaterial(slot: Slot, prepared: Prepared): void {
 			continue;
 		data[name] = readFileSync(materialFile(dir, name)).toString("base64");
 	}
+	validateMaterials(data);
 	if (prepared.stored)
 		check(
 			isDeepStrictEqual(prepared.stored, data),
@@ -394,6 +425,7 @@ export function preparePreviewPreflight({
 	env,
 }: Preflight): string {
 	let log: number | undefined;
+	let readingEvidence = false;
 	try {
 		if (env.AGENT_INFRA_PREVIEW_LOG_FILE) {
 			const file = env.AGENT_INFRA_PREVIEW_LOG_FILE;
@@ -485,6 +517,7 @@ export function preparePreviewPreflight({
 					env,
 				),
 			);
+		readingEvidence = true;
 		let checked = status();
 		const archived = activeArchive(slot);
 		const reuse =
@@ -527,7 +560,7 @@ export function preparePreviewPreflight({
 		writeFileSync(file, pack(snapshot, []), { mode: 0o600 });
 		return file;
 	} catch {
-		if (log !== undefined)
+		if (readingEvidence && log !== undefined)
 			writeSync(log, "PREVIEW_PREFLIGHT_PREPARATION_FAILED\n");
 		throw new Error("PREVIEW_PREFLIGHT_PREPARATION_FAILED");
 	} finally {
@@ -542,9 +575,26 @@ export function verifyPreviewPreflight(
 	archiveFile: string,
 ): void {
 	try {
-		const archived = activeArchive(slot);
+		const id = identity(slot);
+		const bound = json(
+			readFileSync(materialFile(materialDir(slot), marker), "utf8"),
+		);
 		check(
-			Number.isSafeInteger(revision) &&
+			id &&
+				bound?.namespace === namespace &&
+				bound?.environment === "p1" &&
+				bound?.namespaceUid === id.uid &&
+				bound.installationId === id.installationId &&
+				readStore(slot, id),
+			"PREVIEW_INSTALLATION_ID_MISMATCH",
+		);
+		const archived = activeArchive(slot);
+		const [current] = revisions(slot);
+		check(
+			isDeepStrictEqual(id, identity(slot)) &&
+				current?.status === "deployed" &&
+				String(current.revision) === String(revision) &&
+				Number.isSafeInteger(revision) &&
 				revision > 0 &&
 				archived?.revision === String(revision) &&
 				archived.encoded === readFileSync(archiveFile, "utf8"),
