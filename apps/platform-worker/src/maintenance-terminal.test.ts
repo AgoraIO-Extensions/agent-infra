@@ -71,6 +71,25 @@ describe("creator maintenance without a Conversation", () => {
 		},
 	);
 
+	it("keeps the creator terminal on the compute covered by its release", async () => {
+		const { client, options } = await readyMaintenanceFixture(
+			undefined,
+			"acs-test123",
+		);
+		await expect(
+			prepareMaintenancePod(
+				client,
+				{
+					...options,
+					placement: { ...options.placement, compute: "acs" },
+				},
+				AbortSignal.timeout(2000),
+			),
+		).rejects.toThrow(
+			"Maintenance Pod compute does not match admitted ECI placement",
+		);
+	});
+
 	it.each(["absent", "different", "additional"] as const)(
 		"matches the ready Pod to every policy selector label (%s)",
 		async (change) => {
@@ -154,19 +173,39 @@ describe("creator maintenance without a Conversation", () => {
 });
 
 it.each([
-	["ACS", { "alibabacloud.com/instance-id": "acs-test123" }],
-	["missing instance", {}],
-	["invalid ECI instance", { "k8s.aliyun.com/eci-instance-id": "invalid" }],
+	["eci", "ACS", { "alibabacloud.com/instance-id": "acs-test123" }],
+	["eci", "missing instance", {}],
 	[
+		"eci",
+		"invalid ECI instance",
+		{ "k8s.aliyun.com/eci-instance-id": "invalid" },
+	],
+	[
+		"eci",
 		"conflicting instances",
 		{
 			"k8s.aliyun.com/eci-instance-id": "eci-test123",
 			"alibabacloud.com/instance-id": "acs-test123",
 		},
 	],
+	["acs", "ECI", { "k8s.aliyun.com/eci-instance-id": "eci-test123" }],
+	["acs", "missing instance", {}],
+	[
+		"acs",
+		"invalid ACS instance",
+		{ "alibabacloud.com/instance-id": "acs-INVALID" },
+	],
+	[
+		"acs",
+		"conflicting instances",
+		{
+			"alibabacloud.com/instance-id": "acs-test123",
+			"k8s.aliyun.com/eci-instance-id": "eci-test123",
+		},
+	],
 ] as const)(
-	"requires the configured compute on the Job Pod publishing a maintenance view (%s)",
-	async (_case, annotations) => {
+	"requires the configured %s compute on the Job Pod publishing a maintenance view (%s)",
+	async (compute, _case, annotations) => {
 		const { client, seed } = fakeKubernetesApi();
 		const scope = {
 			agentId: "first-agent",
@@ -182,7 +221,11 @@ it.each([
 				namespace: client.namespace,
 				image: `registry.test/runtime@sha256:${"b".repeat(64)}`,
 				storageClass: "agent-nas",
-				placement: { architecture: "amd64", legacyUnplaced: "reject" },
+				placement: {
+					architecture: "amd64",
+					legacyUnplaced: "reject",
+					...(compute === "acs" ? { compute } : {}),
+				},
 			},
 			`sha256:${"a".repeat(64)}`,
 			{
@@ -200,21 +243,58 @@ it.each([
 		const uid = job?.metadata?.uid;
 		const spec = job?.spec?.template.spec;
 		if (!uid || !spec) throw new Error("Missing snapshot Job");
-		await client.replace({
+		const recordKey = "agent-infra.agora.io/agent-workload-placement";
+		expect(job.metadata?.annotations?.[recordKey]).toBe(
+			compute === "acs" ? "acs:amd64" : "amd64",
+		);
+		if (compute === "acs") {
+			expect(job?.spec?.template.metadata).toMatchObject({
+				labels: {
+					"alibabacloud.com/acs": "true",
+					"alibabacloud.com/compute-class": "general-purpose",
+					"alibabacloud.com/compute-qos": "default",
+				},
+				annotations: {
+					"network.alibabacloud.com/enable-network-policy-agent": "true",
+				},
+			});
+			seed({ ...job, metadata: { ...job.metadata, annotations: {} } });
+			await expect(bind()).rejects.toThrow(
+				"Invalid maintenance snapshot placement",
+			);
+			const unmarked = structuredClone(job);
+			if (!unmarked.spec?.template.metadata)
+				throw new Error("Missing Job template");
+			unmarked.spec.template.metadata.annotations = {};
+			seed(unmarked);
+			await expect(bind()).rejects.toThrow(
+				"Invalid maintenance snapshot placement",
+			);
+		}
+		const completed: V1Job = {
 			...job,
+			metadata:
+				compute === "eci" ? { ...job.metadata, annotations: {} } : job.metadata,
 			status: { conditions: [{ type: "Complete", status: "True" }] },
-		});
+		};
+		seed(completed);
 		const pod: V1Pod = {
 			apiVersion: "v1",
 			kind: "Pod",
 			metadata: {
 				namespace: client.namespace,
 				name: "snapshot",
-				labels: { "batch.kubernetes.io/controller-uid": uid },
+				labels: {
+					...job?.spec?.template.metadata?.labels,
+					"batch.kubernetes.io/controller-uid": uid,
+				},
 				ownerReferences: [
 					{ apiVersion: "batch/v1", kind: "Job", name, uid, controller: true },
 				],
-				annotations: { ...annotations },
+				annotations: {
+					...job?.spec?.template.metadata?.annotations,
+					...annotations,
+				},
 			},
 			spec: { ...spec, nodeName: "virtual-kubelet-zone" },
 			status: {
@@ -233,18 +313,23 @@ it.each([
 		};
 		seed(pod);
 		await expect(bind()).rejects.toThrow(
-			"Maintenance Pod compute does not match admitted ECI placement",
+			`Maintenance Pod compute does not match admitted ${compute.toUpperCase()} placement`,
 		);
 		expect(recordMaintenanceView).not.toHaveBeenCalled();
 		await client.delete(pod);
 
-		const eci = { "k8s.aliyun.com/eci-instance-id": "eci-test123" };
+		const confirmed = {
+			...job?.spec?.template.metadata?.annotations,
+			...(compute === "acs"
+				? { "alibabacloud.com/instance-id": "acs-test123" }
+				: { "k8s.aliyun.com/eci-instance-id": "eci-test123" }),
+		};
 		seed({
 			...pod,
 			metadata: {
 				...pod.metadata,
 				name: "foreign-snapshot",
-				annotations: eci,
+				annotations: confirmed,
 				ownerReferences: [
 					{
 						apiVersion: "batch/v1",
@@ -259,10 +344,38 @@ it.each([
 		await expect(bind()).rejects.toThrow("Missing maintenance view digest");
 		expect(recordMaintenanceView).not.toHaveBeenCalled();
 		seed(evictedSnapshot(pod));
-		seed({
+		const retry = {
 			...pod,
-			metadata: { ...pod.metadata, name: "snapshot-retry", annotations: eci },
-		});
+			metadata: {
+				...pod.metadata,
+				name: "snapshot-retry",
+				annotations: confirmed,
+			},
+		};
+		if (compute === "acs") {
+			seed({
+				...retry,
+				metadata: {
+					...retry.metadata,
+					annotations: { "alibabacloud.com/instance-id": "acs-test123" },
+				},
+			});
+			await expect(bind()).rejects.toThrow(
+				"Invalid maintenance snapshot placement",
+			);
+			seed({
+				...retry,
+				metadata: {
+					...retry.metadata,
+					labels: { "batch.kubernetes.io/controller-uid": uid },
+				},
+			});
+			await expect(bind()).rejects.toThrow(
+				"Invalid maintenance snapshot placement",
+			);
+			expect(recordMaintenanceView).not.toHaveBeenCalled();
+		}
+		seed(retry);
 		await expect(bind()).resolves.toBe(true);
 		expect(recordMaintenanceView).toHaveBeenCalledExactlyOnceWith(
 			scope,

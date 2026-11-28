@@ -110,6 +110,32 @@ export function acsPodMetadataV1(compute: "eci" | "acs" | undefined): {
 		: { labels: {}, annotations: {} };
 }
 
+export function matchesComputeLabelsV1(
+	compute: "eci" | "acs",
+	labels: Readonly<Record<string, string>> | undefined,
+): boolean {
+	return Object.entries(acsPodMetadataV1("acs").labels).every(
+		([key, value]) => labels?.[key] === (compute === "acs" ? value : undefined),
+	);
+}
+
+export function matchesComputePodMetadataV1(
+	compute: "eci" | "acs",
+	metadata:
+		| {
+				labels?: Readonly<Record<string, string>>;
+				annotations?: Readonly<Record<string, string>>;
+		  }
+		| undefined,
+): boolean {
+	return (
+		matchesComputeLabelsV1(compute, metadata?.labels) &&
+		Object.entries(acsPodMetadataV1(compute).annotations).every(
+			([key, value]) => metadata?.annotations?.[key] === value,
+		)
+	);
+}
+
 export function validateSessionRuntimePlacementV1(
 	value: unknown,
 ): asserts value is WorkloadResourceConfigurationV1["sessionRuntimePlacement"] {

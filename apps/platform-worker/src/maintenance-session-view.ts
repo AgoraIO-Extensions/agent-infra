@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import { maintenanceConsumerDigestsV1 } from "@agent-infra/model-catalog";
+import {
+	acsPodMetadataV1,
+	matchesComputePodMetadataV1,
+} from "@agent-infra/platform-core";
 import type { PostgresAgentConfigurationQueryV1 } from "@agent-infra/platform-store";
 import type {
 	V1Job,
@@ -7,6 +11,8 @@ import type {
 	V1Pod,
 } from "@kubernetes/client-node";
 import {
+	agentWorkloadPlacementAnnotationV1,
+	agentWorkloadPlacementRecordV1,
 	agentWorkloadPlacementShapeV1,
 	agentWorkloadPodPlacementV1,
 } from "./agent-workload-placement.js";
@@ -121,6 +127,10 @@ export function createSessionMaintenanceViews(
 				? `maint-check-${createHash("sha256").update(`${scope.sandboxId}/${resourceFence}`).digest("hex").slice(0, 40)}`
 				: `maint-view-${scope.sandboxId}`;
 			const meta = metadata(scope.agentId, name);
+			const placement = settings.placement;
+			const compute = placement?.compute ?? "eci";
+			const computeMetadata = acsPodMetadataV1(compute);
+			const record = agentWorkloadPlacementRecordV1(placement);
 			let sourceVolume:
 				| {
 						name: string;
@@ -161,13 +171,18 @@ export function createSessionMaintenanceViews(
 			const job: V1Job = {
 				apiVersion: "batch/v1",
 				kind: "Job",
-				metadata: meta,
+				metadata: { ...meta, ...(placement ? { annotations: record } : {}) },
 				spec: {
 					ttlSecondsAfterFinished: 300,
 					backoffLimit: 2,
 					activeDeadlineSeconds: 180,
 					template: {
-						metadata: { labels: meta.labels },
+						metadata: {
+							labels: { ...meta.labels, ...computeMetadata.labels },
+							...(compute === "acs"
+								? { annotations: computeMetadata.annotations }
+								: {}),
+						},
 						spec: {
 							automountServiceAccountToken: false,
 							enableServiceLinks: false,
@@ -214,6 +229,16 @@ export function createSessionMaintenanceViews(
 				},
 			};
 			const actual = await ensureMaintenanceResource(client, job);
+			const recorded =
+				actual.metadata?.annotations?.[agentWorkloadPlacementAnnotationV1];
+			// Existing ECI Jobs were created without a controller placement record.
+			if (
+				((recorded !== undefined || compute === "acs") &&
+					recorded !== record[agentWorkloadPlacementAnnotationV1]) ||
+				(placement &&
+					!matchesComputePodMetadataV1(compute, actual.spec?.template.metadata))
+			)
+				throw new Error("Invalid maintenance snapshot placement");
 			const checkPod = (spec: V1Pod["spec"], live: boolean) => {
 				if (
 					settings.placement &&
@@ -322,7 +347,11 @@ export function createSessionMaintenanceViews(
 					const completed = p.status.containerStatuses?.find(
 						(c) => c.name === "snapshot" && c.state?.terminated?.exitCode === 0,
 					);
-					if (completed) assertMaintenancePodCompute(p, settings.placement);
+					if (completed && placement) {
+						if (!matchesComputePodMetadataV1(compute, p.metadata))
+							throw new Error("Invalid maintenance snapshot placement");
+						assertMaintenancePodCompute(p, compute);
+					}
 					return completed;
 				})
 				.find((completed) => completed !== undefined);

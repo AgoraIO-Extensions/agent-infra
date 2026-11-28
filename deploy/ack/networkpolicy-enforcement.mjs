@@ -33,16 +33,12 @@ import {
 
 import {
 	acsPodMetadataV1,
+	matchesComputeLabelsV1,
+	matchesComputePodMetadataV1,
 	validateSessionRuntimePlacementV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-export { networkPolicySpecSha256V1 };
-
-export function matchesComputeLabelsV1(compute, labels) {
-	return Object.entries(acsPodMetadataV1("acs").labels).every(
-		([key, value]) => labels?.[key] === (compute === "acs" ? value : undefined),
-	);
-}
+export { matchesComputeLabelsV1, networkPolicySpecSha256V1 };
 
 const defaultComputes = { agent: "eci", session: "eci" };
 const computesRuntime = (computes) =>
@@ -137,13 +133,7 @@ function templateShape(item) {
 	const architecture = compute === "acs" ? "amd64" : record;
 	if (!["amd64", "arm64"].includes(architecture)) return { shape: "foreign" };
 	const metadata = item.spec?.template?.metadata;
-	if (
-		!matchesComputeLabelsV1(compute, metadata?.labels) ||
-		Object.entries(acsPodMetadataV1(compute).annotations).some(
-			([key, value]) => metadata?.annotations?.[key] !== value,
-		)
-	)
-		return { shape: "foreign" };
+	if (!matchesComputePodMetadataV1(compute, metadata)) return { shape: "foreign" };
 	const fields = eciPlacementFieldsV1(architecture);
 	return same(selector, fields.nodeSelector) &&
 		same(tolerations, fields.tolerations)
