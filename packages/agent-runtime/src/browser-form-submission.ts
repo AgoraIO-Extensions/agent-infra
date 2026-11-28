@@ -195,6 +195,7 @@ export function browserFormSubmissions() {
 			timeout: number,
 			revalidate?: () => void,
 			observed?: (receipt: BrowserFormReceipt) => Promise<void>,
+			selectedFile?: () => Promise<boolean>,
 		) {
 			if (
 				permit ||
@@ -206,7 +207,20 @@ export function browserFormSubmissions() {
 			const current = { page, url, revalidate, consumed: false };
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			let interceptionEnded = false;
+			let postRequested = false;
 			try {
+				if (selectedFile) {
+					await session.send("Page.enable");
+					const { frameTree } = await session.send("Page.getFrameTree");
+					session.on("Page.frameRequestedNavigation", (event) => {
+						if (
+							event.frameId === frameTree.frame.id &&
+							event.reason === "formSubmissionPost" &&
+							event.url === url
+						)
+							postRequested = true;
+					});
+				}
 				// Stop redirects in Chromium before they can forward a POST, including same-origin 307/308.
 				session.on("Fetch.requestPaused", (event) => {
 					void (async () => {
@@ -247,8 +261,16 @@ export function browserFormSubmissions() {
 				if (permit) throw new Error("BROWSER_ACTION_CONCURRENCY_LIMIT");
 				permit = current;
 				timer = setTimeout(() => response.resolve(undefined), timeout);
-				const [receipt] = await Promise.all([response.promise, activate()]);
-				return receipt;
+				await activate();
+				if (selectedFile && !current.consumed && !postRequested) {
+					const selected = await selectedFile();
+					// Close the one POST permit at the selection boundary. A later submission needs its own confirmation.
+					if (selected && !current.consumed && !postRequested) {
+						permit = undefined;
+						return "file_selected" as const;
+					}
+				}
+				return await response.promise;
 			} finally {
 				if (permit === current) permit = undefined;
 				clearTimeout(timer);

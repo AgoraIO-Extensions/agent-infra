@@ -1298,13 +1298,14 @@ export class RuntimeHost {
 								operationRef,
 								signal,
 							);
+							// A later confirmed form submission uses its own request signal and the original file authority.
 							const revalidate = () => {
 								this.requireLegacyHost();
 								assertOperationCurrent();
-								signal?.throwIfAborted();
 								input.revalidate();
 							};
 							try {
+								signal?.throwIfAborted();
 								revalidate();
 								return { ...input, revalidate };
 							} catch (error) {
