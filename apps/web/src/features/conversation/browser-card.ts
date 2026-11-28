@@ -348,7 +348,7 @@ export function selectBrowserCard({
 		const projected = handoffStatus(openHandoff);
 		const handoffId = openHandoff.payload.handoffId;
 		const status =
-			projected !== "returning" && liveHandoff?.id === handoffId
+			projected === "requested" && liveHandoff?.id === handoffId
 				? liveHandoff.status
 				: projected;
 		if (status === "returning")

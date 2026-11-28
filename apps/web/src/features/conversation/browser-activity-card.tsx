@@ -129,7 +129,7 @@ export function BrowserActivityCard({
 	);
 	const status = current && current.id === liveId ? current.status : undefined;
 	const unavailable = !!status && status !== "active" && status !== "requested";
-	const liveBadge = status
+	const liveBadge = unavailable
 		? browserHandoffStatusLabels[status === "unavailable" ? "unknown" : status]
 		: undefined;
 	if (!card || (card.phase === "idle" && !includeIdle)) return null;
