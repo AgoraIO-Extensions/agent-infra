@@ -639,9 +639,69 @@ test("p1 status accepts only trusted protected main and a read-only executor on 
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["deploy-preview.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("Preview status")));
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.startsWith("Preview ")));
   }
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.environment = {name: "preview"};
   assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("preview Environment")));
+});
+
+
+test("p1 protects source preparation, input publisher, cluster writes and explicit destroy confirmation", async () => {
+  const original = await actualWorkflows();
+  for (const [label, change] of [
+    ["extra workflow input", w => { w.on.workflow_dispatch.inputs.lane = {type: "string"}; }],
+    ["destructive default", w => { w.on.workflow_dispatch.inputs.command.default = "destroy"; }],
+    ["concurrent writes", w => { w.concurrency.group = "${{ github.run_id }}"; }],
+    ["status becomes apply", w => { w.jobs.status.steps.at(-1).run = "node deploy/ack/preview-deploy.ts"; }],
+    ["candidate controls checkout", w => { w.jobs.prepare.steps[0].with.ref = "${{ inputs.source_sha }}"; }],
+    ["input from arbitrary branch", w => { w.jobs.prepare.if = "inputs.command == 'deploy'"; }],
+    ["image job cluster token", w => { w.jobs.prepare.permissions["id-token"] = "write"; }],
+    ["fabricated release output", w => { w.jobs.prepare.outputs.release = "${{ inputs.source_sha }}"; }],
+    ["prepare prints raw release", w => { w.jobs.prepare.steps.at(-1).run += "cat preview-release.json"; }],
+    ["publisher obtains apply identity", w => { w.jobs.publish_inputs.environment = "preview"; }],
+    ["unconfirmed destroy publisher", w => { w.jobs.publish_inputs.if = w.jobs.publish_inputs.if.replace("inputs.confirm_slot == 'p1'", "true"); }],
+    ["publisher skips image result", w => { w.jobs.publish_inputs.if = w.jobs.publish_inputs.if.replace("needs.prepare.result == 'success'", "true"); }],
+    ["publisher injects credential", w => { w.jobs.publish_inputs.steps[2].env.GH_TOKEN = "${{ github.token }}"; }],
+    ["publisher runs candidate code", w => { w.jobs.publish_inputs.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.source_sha }}"; }],
+    ["apply skips publisher", w => { w.jobs.apply.needs = ["prepare"]; }],
+    ["apply accepts failed publisher", w => { w.jobs.apply.if = w.jobs.apply.if.replace("needs.publish_inputs.result == 'success'", "true"); }],
+    ["apply skips confirmation", w => { w.jobs.apply.if = w.jobs.apply.if.replace("inputs.confirm_slot == 'p1'", "true"); }],
+    ["wrong private commit", w => { w.jobs.apply.steps[2].env.PREVIEW_PRIVATE_SHA = "${{ github.sha }}"; }],
+    ["unverified release", w => { w.jobs.apply.steps[2].env.PREVIEW_RELEASE = "${{ inputs.branch }}"; }],
+    ["apply can edit actions", w => { w.jobs.apply.permissions.actions = "write"; }],
+    ["apply changes shell env", w => { w.jobs.apply.env = {NODE_OPTIONS: "--inspect"}; }],
+    ["extra p1 job", w => { w.jobs.foreign = structuredClone(w.jobs.apply); }],
+  ]) {
+    const workflows = structuredClone(original);
+    change(workflows["deploy-preview.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.startsWith("Preview ")), label);
+  }
+  for (const identity of ["preview", "preview-inputs"]) {
+    const workflows = structuredClone(original);
+    workflows["ci.yml"].jobs.ci.environment = {name: identity};
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes(identity + " Environment")));
+  }
+});
+
+test("p1 access checking uses the existing preview status identity and only a boolean opt-in", async () => {
+  const workflows = await actualWorkflows();
+  const w = workflows["deploy-preview.yml"];
+  w.on.workflow_dispatch.inputs.check_access = {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false};
+  const step = w.jobs.status.steps.at(-1);
+  step.name = "Read p1 status or check access";
+  step.env.PREVIEW_QUERY = "${{ inputs.check_access && 'access' || 'status' }}";
+  step.run = 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"';
+  assert.deepEqual(validateWorkflowDocuments(workflows), []);
+  for (const change of [
+    w => { w.on.workflow_dispatch.inputs.check_access.type = "string"; },
+    w => { w.on.workflow_dispatch.inputs.check_access.default = true; },
+    w => { w.jobs.status.steps.at(-1).env.PREVIEW_QUERY = "${{ inputs.branch }}"; },
+    w => { w.jobs.status.permissions.actions = "read"; },
+    w => { delete w.on.workflow_dispatch.inputs.check_access; },
+  ]) {
+    const changed = structuredClone(workflows);
+    change(changed["deploy-preview.yml"]);
+    assert.ok(validateWorkflowDocuments(changed).some(error => error.startsWith("Preview ")));
+  }
 });

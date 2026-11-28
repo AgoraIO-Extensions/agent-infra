@@ -1,0 +1,182 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { oidcKubeconfig } from "./github-oidc-credential.ts";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+const control = "agent-infra-preview-control";
+const name = "p1-deploy-input";
+const maxBytes = 12 * 1024 * 1024;
+const fixed = ["deploy.sh", "values.schema.json", "values-p1.yaml", "values-generic-chart-p1.yaml"];
+const directories = ["scripts/", "files/", "environments/p1/", ".secrets/p1/"];
+const required = [...fixed, "environments/p1/lane.json", ".secrets/p1/secrets.json"];
+const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+function check(value: unknown): asserts value {
+	if (!value) throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
+}
+
+function allowed(path: string) {
+	const parts = path.split("/");
+	return parts.every(part => part.length > 0 && part !== ".." && part !== "." &&
+		part.toLowerCase() !== ".git" && !/[\\\p{C}]/u.test(part)) &&
+		(fixed.includes(path) || directories.some(prefix => path.startsWith(prefix)));
+}
+
+function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string) {
+	return execFileSync(command, args, { env, input, timeout: 120_000, maxBuffer: maxBytes, stdio: ["pipe", "pipe", "pipe"] });
+}
+
+// Read Git blobs from one commit. Resolve aliases only inside the same delivery subtree.
+// Neither the checkout nor Git metadata are included in the slot's input.
+export function packInputs(repo: string, commit: string): Buffer {
+	check(/^[a-f0-9]{40}$/u.test(commit));
+	const git = (...args: string[]) => run("git", ["-C", repo, ...args], process.env);
+	const rows = git("ls-tree", "-r", "-z", commit, "--", ...[...fixed, ...directories].map(path => "agent-infra/" + path)).toString("utf8").split("\0").filter(Boolean);
+	const blobs = new Map<string, { mode: string; object: string }>();
+	for (const row of rows) {
+		const match = /^(100644|100755|120000) blob ([a-f0-9]{40})\tagent-infra\/(.+)$/u.exec(row);
+		check(match && allowed(match[3]!));
+		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
+	}
+	check(required.every(path => blobs.has(path)));
+	let size = 0;
+	const files: Record<string,string> = Object.create(null);
+	for (const [path, blob] of blobs) {
+		let entry = blob;
+		let current = path;
+		const seen = new Set<string>();
+		while (entry.mode === "120000") {
+			check(path.startsWith(".secrets/p1/") && !seen.has(current));
+			seen.add(current);
+			const target = git("cat-file", "blob", entry.object).toString("utf8");
+			check(target && !posix.isAbsolute(target) && !/[\\\p{C}]/u.test(target));
+			current = posix.join(posix.dirname(current), target);
+			const next = blobs.get(current);
+			check(current.startsWith(".secrets/p1/") && next);
+			entry = next;
+		}
+		const bytes = git("cat-file", "blob", entry.object);
+		size += bytes.length;
+		check(size <= maxBytes / 2);
+		files[path] = bytes.toString("base64");
+	}
+	const packed = gzipSync(JSON.stringify(files));
+	check(packed.length < 1024 * 1024 - 1024);
+	return packed;
+}
+
+function runIdentity(env: NodeJS.ProcessEnv) {
+	check(env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REPOSITORY === repository &&
+		env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true" &&
+		env.GITHUB_WORKFLOW_REF === repository + "/.github/workflows/deploy-preview.yml@refs/heads/main" &&
+		/^[1-9]\d{0,15}$/u.test(env.GITHUB_RUN_ID ?? "") && /^[1-9]\d{0,8}$/u.test(env.GITHUB_RUN_ATTEMPT ?? ""));
+	return { run: env.GITHUB_RUN_ID!, attempt: env.GITHUB_RUN_ATTEMPT! };
+}
+
+export function slotKubeconfig(work: string, env: NodeJS.ProcessEnv) {
+	check(typeof env.KUBERNETES_OIDC_AUDIENCE === "string" && /^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE));
+	const file = join(work, "kubeconfig");
+	writeFileSync(file, oidcKubeconfig(env.KUBERNETES_OIDC_AUDIENCE, fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url)),
+		"/etc/agent-infra/kube-ca/ca.crt"), {flag:"wx", mode:0o600});
+	return file;
+}
+
+const client = (config: string, args: string[], env: NodeJS.ProcessEnv, input?: string) =>
+	run("kubectl", ["--kubeconfig", config, "--request-timeout=20s", "-n", control, ...args], env, input).toString("utf8");
+
+function decode(value: unknown) {
+	check(typeof value === "string");
+	const bytes = Buffer.from(value, "base64");
+	check(bytes.toString("base64") === value);
+	return bytes;
+}
+
+function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
+	const object = JSON.parse(client(config, ["get", "secret", resource, "-o", "json"], env));
+	check(object.type === "Opaque" && object.metadata?.namespace === control && object.metadata.name === resource &&
+		typeof object.metadata.resourceVersion === "string" && object.metadata.resourceVersion.length > 0);
+	return object;
+}
+
+export function publishInputs(env: NodeJS.ProcessEnv) {
+	const id = runIdentity(env);
+	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
+	try {
+		const config = slotKubeconfig(work, env);
+		const source = getSecret(config, "p1-input-source", env).data;
+		const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
+		check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
+		const key = join(work, "id"), hosts = join(work, "known_hosts");
+		writeFileSync(key, decode(source?.["helm-deploy-key"]), {mode:0o600});
+		writeFileSync(hosts, decode(source?.["known-hosts"]), {mode:0o600});
+		const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+		const gitEnv = { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM:"1", GIT_TERMINAL_PROMPT:"0",
+			GIT_SSH_COMMAND: "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts) + " -i " + quote(key) };
+		const remoteHead = () => {
+			const row = run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], gitEnv).toString("utf8").trim();
+			const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(row);
+			check(match);
+			return match[1]!;
+		};
+		const commit = remoteHead();
+		const repo = join(work, "repo");
+		run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
+		check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
+		const bytes = packInputs(repo, commit);
+		const target = getSecret(config, name, env);
+		check(remoteHead() === commit);
+		const bind = { ...id, commit, sha256: sha(bytes) };
+		if (target.data?.["binding.json"] !== undefined) {
+			const last = JSON.parse(decode(target.data["binding.json"]).toString("utf8"));
+			check(/^[1-9]\d{0,15}$/u.test(last.run) && /^[1-9]\d{0,8}$/u.test(last.attempt));
+			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
+				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
+					last.commit === commit && last.sha256 === bind.sha256))));
+		}
+		client(config, ["patch", "secret", name, "--type=merge", "--patch-file=/dev/stdin", "-o", "name"], env,
+			JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
+				"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64")
+			}}));
+		const live = getSecret(config, name, env);
+		check(decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind));
+		return commit;
+	} finally {
+		rmSync(work, {recursive:true,force:true});
+	}
+}
+
+export function readInputs(work: string, config: string, expectedCommit: string, env: NodeJS.ProcessEnv) {
+	const id = runIdentity(env);
+	const data = getSecret(config, name, env).data;
+	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
+	check(/^[a-f0-9]{40}$/u.test(expectedCommit) && bind.commit === expectedCommit && bind.run === id.run && bind.attempt === id.attempt);
+	const packed = decode(data?.["inputs.gz"]);
+	check(sha(packed) === bind.sha256);
+	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
+	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path=>Object.hasOwn(files,path)));
+	const root = join(work, "agent-infra");
+	mkdirSync(root, {mode:0o700});
+	for (const [path, content] of Object.entries(files)) {
+		check(allowed(path));
+		const file = join(root,path);
+		mkdirSync(dirname(file), {recursive:true,mode:0o700});
+		writeFileSync(file, decode(content), {flag:"wx",mode:0o600});
+	}
+	chmodSync(join(root,"deploy.sh"),0o700);
+	return root;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		const commit = publishInputs(process.env);
+		check(process.env.GITHUB_OUTPUT);
+		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n", { flag:"a" });
+	} catch {
+		console.error("PREVIEW_INPUT_PUBLICATION_FAILED");
+		process.exitCode = 1;
+	}
+}
