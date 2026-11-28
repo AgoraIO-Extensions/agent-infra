@@ -88,6 +88,7 @@ describe("deployment configuration projection", () => {
 		const app = createApp(read);
 		const response = await app.request("/api/v3/deployment/configuration");
 		expect(response.status).toBe(200);
+		expect(response.headers.has("expires")).toBe(false);
 		const body = DeploymentConfigurationProjectionV3Schema.parse(
 			await response.json(),
 		);
@@ -100,6 +101,7 @@ describe("deployment configuration projection", () => {
 			});
 		}
 		const legacy = await app.request("/api/v2/deployment/configuration");
+		expect(legacy.headers.has("expires")).toBe(false);
 		expect(
 			DeploymentConfigurationProjectionV2Schema.safeParse(await legacy.json())
 				.success,
@@ -139,7 +141,40 @@ describe("deployment configuration projection", () => {
 			operations: ["navigate"],
 		});
 		expect(response.headers.get("cache-control")).toBe("no-store");
+		const date = Date.parse(response.headers.get("date") ?? "");
+		const expires = Date.parse(response.headers.get("expires") ?? "");
+		expect(expires - date).toBeGreaterThanOrEqual(59_000);
+		expect(expires - date).toBeLessThanOrEqual(60_000);
 		expect(browsers).toHaveBeenCalledOnce();
+	});
+	it("withdraws browser evidence that expired while reading the directory", async () => {
+		const read = createDeploymentConfigurationProjectionV2({
+			templates: [template],
+			modelCatalog: { revision: "catalog", load: async () => ({}) },
+		});
+		const app = createApp(
+			read,
+			async () =>
+				new Map([
+					[
+						template.templateId,
+						{
+							status: "available",
+							operations: ["navigate"],
+							validUntil: Date.now(),
+						},
+					],
+				]),
+		);
+		const response = await app.request("/api/v3/deployment/configuration");
+		const current = DeploymentConfigurationProjectionV3Schema.parse(
+			await response.json(),
+		);
+		expect(current.templates[0]?.browser).toEqual({
+			status: "stale",
+			reason: "expired",
+		});
+		expect(response.headers.has("expires")).toBe(false);
 	});
 	it.each(["current_status", "service_bind", "identity_id"] as const)(
 		"keeps identity %s failure closed before the configuration reader",

@@ -3083,10 +3083,24 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 		get: {
 			operationId: "getDeploymentConfigurationV3",
 			responses: {
-				"200": jsonResponse(
-					"Deployment choices with browser release status per template",
-					DeploymentConfigurationProjectionV3Schema,
-				),
+				"200": {
+					...jsonResponse(
+						"Deployment choices with browser release status per template",
+						DeploymentConfigurationProjectionV3Schema,
+					),
+					headers: {
+						Date: {
+							description:
+								"Server time when the browser release status was evaluated",
+							schema: { type: "string" },
+						},
+						Expires: {
+							description:
+								"With available browsers, the latest time to revalidate this projection, relative to Date",
+							schema: { type: "string" },
+						},
+					},
+				},
 				...errorResponses,
 			},
 		},

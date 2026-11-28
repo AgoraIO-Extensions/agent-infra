@@ -41746,7 +41746,21 @@
                 }
               }
             },
-            "description": "Deployment choices with browser release status per template"
+            "description": "Deployment choices with browser release status per template",
+            "headers": {
+              "Date": {
+                "description": "Server time when the browser release status was evaluated",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Expires": {
+                "description": "With available browsers, the latest time to revalidate this projection, relative to Date",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {

@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { BrowserCapabilityDeclarationV1Schema } from "@agent-infra/contracts/runtime";
 import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry";
-import { createDeploymentBrowserReader } from "@agent-infra/platform-core";
+import {
+	type BrowserReleaseTemplateBindingV1,
+	createDeploymentBrowserReader,
+} from "@agent-infra/platform-core";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { browserConformanceCapability } from "../../../packages/agent-runtime/src/browser-conformance.test-support.js";
 
@@ -144,6 +147,7 @@ const registered = names.map((name) => ({
 	templateId: name,
 	imageDigest: images[name].imageDigest,
 	modelBinding: {
+		templateId: name,
 		driver: name === "opencode" ? ("acp" as const) : name,
 		transport: "paseo-sdk-pod" as const,
 		imageDigest: images[name].imageDigest,
@@ -168,7 +172,9 @@ let adoptionRecord: {
 	receiptSha256: string;
 };
 
-function reader(templates = registered) {
+function reader(
+	templates: readonly BrowserReleaseTemplateBindingV1[] = registered,
+) {
 	return createDeploymentBrowserReader(
 		pathToFileURL(join(directory, "configuration.mjs")).href,
 		templates,
@@ -251,6 +257,26 @@ it("matches the installation's approved policy and expires an already-read recei
 	});
 });
 
+it("rejects a model binding for a different registered template without an image repository", async () => {
+	const current = structuredClone(registered);
+	const pi = current.find((row) => row.templateId === "pi");
+	if (!pi) throw new Error("Missing Pi fixture");
+	pi.modelBinding.templateId = "claude";
+	const rows = await reader(current)();
+	expect(rows.get("pi")).toEqual(mismatch);
+	expect(rows.get("codex")).toEqual(available);
+});
+
+it("uses an opaque registration ID shared by the template and its model binding", async () => {
+	const pi = registered.find((row) => row.templateId === "pi");
+	if (!pi) throw new Error("Missing Pi fixture");
+	const templateId = "standard-template-pi";
+	const rows = await reader([
+		{ ...pi, templateId, modelBinding: { ...pi.modelBinding, templateId } },
+	])();
+	expect(rows.get(templateId)).toEqual(available);
+});
+
 it.each([receiptFile, releaseFile, adoptionFile])(
 	"loses the positive rows when %s disappears",
 	async (name) => {
@@ -259,6 +285,10 @@ it.each([receiptFile, releaseFile, adoptionFile])(
 		await rm(join(directory, name));
 		const rows = await read();
 		for (const template of names)
-			expect(rows.get(template)?.status).not.toBe("available");
+			expect(rows.get(template)).toEqual(
+				name === releaseFile
+					? { status: "unavailable", reason: "unreadable" }
+					: missing,
+			);
 	},
 );
