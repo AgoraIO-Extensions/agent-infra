@@ -262,6 +262,14 @@ function revisions(slot: Slot) {
 	);
 	return rows;
 }
+export function deployedPreviewRevision(slot: Slot): number {
+	const [row] = revisions(slot);
+	const revision = Number(row?.revision);
+	check(row?.status === "deployed" && Number.isSafeInteger(revision) && revision > 0,
+		"PREVIEW_ACCEPT_REVISION_UNAVAILABLE");
+	return revision;
+}
+
 function bindInstallation(dir: string, id: Identity) {
 	const file = materialFile(dir, marker);
 	const value = existsSync(file)

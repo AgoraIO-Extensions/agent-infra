@@ -190,7 +190,7 @@ async function reusable(actions: Actions, definition: Workflow, { mainSha, sourc
 	return null;
 }
 
-function parentRequest(output: string, env: NodeJS.ProcessEnv) {
+function protectedExecutor(output: string, env: NodeJS.ProcessEnv) {
 	const parentRunId = Number(env.GITHUB_RUN_ID);
 	const parentAttempt = Number(env.GITHUB_RUN_ATTEMPT);
 	const mainSha = env.GITHUB_SHA;
@@ -199,6 +199,11 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 		env.GITHUB_WORKFLOW_REF === repository + "/.github/workflows/deploy-preview.yml@refs/heads/main" &&
 		positive(parentRunId) && String(parentRunId) === env.GITHUB_RUN_ID &&
 		positive(parentAttempt) && String(parentAttempt) === env.GITHUB_RUN_ATTEMPT, "PREVIEW_EXECUTOR_UNTRUSTED");
+	return { parentRunId, parentAttempt, mainSha };
+}
+
+function parentRequest(output: string, env: NodeJS.ProcessEnv) {
+	const { parentRunId, parentAttempt, mainSha } = protectedExecutor(output, env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
 	const branch: unknown = inputs.branch;
@@ -315,6 +320,77 @@ function deploymentRelease(branchSha256: string, sha: string, prepare: Run, plan
 		})),
 	}]));
 	return { source: { repository, branchSha256, sha, releaseRun: prepare.id, attempt: prepare.run_attempt }, manifests };
+}
+
+// On a partial rerun GitHub returns the original Prepare timestamps even though the job ID is new.
+function installedPrepareAttempt(run: Run, definition: Workflow, actions: Actions) {
+	let metadata = run;
+	let execution: { started_at: string; completed_at: string | null } | undefined;
+	for (let attempt = run.run_attempt; attempt > 0; attempt--) {
+		const jobs = previewAttemptJobs(run.id, attempt, actions.api).filter(job => job.name === "prepare");
+		const job = jobs[0];
+		assert(jobs.length === 1 && job && positive(job.id) && job.head_sha === run.head_sha &&
+			job.status === "completed" && job.conclusion === "success" &&
+			job.steps?.some(step => step.name === "Upload resolved preview release" && step.status === "completed" &&
+				step.conclusion === "success"), "PREVIEW_INSTALLED_PRODUCER_INVALID");
+		const started = Date.parse(job.started_at);
+		const finished = Date.parse(job.completed_at ?? "");
+		const attemptStarted = Date.parse(metadata.run_started_at);
+		assert(finished >= started && (!execution ||
+			(job.started_at === execution.started_at && job.completed_at === execution.completed_at)), "PREVIEW_INSTALLED_PRODUCER_INVALID");
+		if (started >= attemptStarted) return attempt;
+		assert(attempt > 1 && finished <= attemptStarted, "PREVIEW_INSTALLED_PRODUCER_INVALID");
+		execution = job;
+		metadata = actions.api(`actions/runs/${run.id}/attempts/${attempt - 1}`);
+		assert(trusted(metadata, definition) && metadata.id === run.id && metadata.run_attempt === attempt - 1 &&
+			metadata.head_sha === run.head_sha && metadata.status === "completed" &&
+			Date.parse(metadata.run_started_at) < attemptStarted, "PREVIEW_INSTALLED_PRODUCER_INVALID");
+	}
+	throw new Error("PREVIEW_INSTALLED_PRODUCER_INVALID");
+}
+
+// Read only the producer named by the installed p1 revision. Recovery never starts a build.
+export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
+	const { mainSha } = protectedExecutor(output, env);
+	const match = /^https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)\/attempts\/([1-9]\d*)$/u.exec(state.sourceRun);
+	assert(match && sha40.test(state.sourceSha) && /^[0-9a-f]{64}$/u.test(state.branchSha256), "PREVIEW_INSTALLED_SOURCE_INVALID");
+	const runId = Number(match[1]);
+	const attempt = Number(match[2]);
+	assert(positive(runId) && positive(attempt), "PREVIEW_INSTALLED_SOURCE_INVALID");
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | deploy");
+	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
+	assert(trusted(run, definition) && run.id === runId && run.run_attempt === attempt &&
+		run.status === "completed" && run.conclusion === "success", "PREVIEW_INSTALLED_PRODUCER_INVALID");
+	if (run.head_sha !== mainSha) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainSha}`));
+	const name = `preview-release-${installedPrepareAttempt(run, definition, actions)}`;
+	const listed = artifacts(actions, run);
+	assert(listed.some(item => item.name === name && !item.expired), "PREVIEW_INSTALLED_RELEASE_MISSING");
+	const value = jsonObject(readReceipt(actions, run, listed, name, "preview-release.json"), "PREVIEW_INSTALLED_RELEASE_INVALID");
+	function fields(object: unknown, keys: string[]): asserts object is Record<string, unknown> {
+		assert(object && typeof object === "object" && !Array.isArray(object) &&
+			Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key)), "PREVIEW_INSTALLED_RELEASE_INVALID");
+	}
+	fields(value, ["source", "manifests"]);
+	const { source, manifests } = value;
+	fields(source, ["repository", "sha", "branchSha256", "releaseRun", "attempt"]);
+	assert(source.repository === repository && source.sha === state.sourceSha && source.branchSha256 === state.branchSha256 &&
+		positive(source.releaseRun) && positive(source.attempt), "PREVIEW_INSTALLED_RELEASE_INVALID");
+	fields(manifests, Object.keys(manifestKeys));
+	for (const [manifestName, keys] of Object.entries(manifestKeys)) {
+		const manifest = manifests[manifestName];
+		fields(manifest, ["schemaVersion", "commitSha", "platform", "images"]);
+		assert(manifest.schemaVersion === 1 && manifest.commitSha === state.sourceSha &&
+			manifest.platform === "linux/amd64", "PREVIEW_INSTALLED_RELEASE_INVALID");
+		const images = manifest.images;
+		fields(images, Object.keys(keys));
+		for (const [role, imageName] of Object.entries(keys)) {
+			const image = images[role];
+			fields(image, ["repository", "digest"]);
+			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
+				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
+		}
+	}
+	writeFileSync(output, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
 }
 
 export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions = github(env), wait: Wait = waitForChild) {

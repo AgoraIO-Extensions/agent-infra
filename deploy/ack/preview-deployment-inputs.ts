@@ -106,7 +106,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	if (inputs?.command === "destroy" && inputs.confirm_slot !== "p1") throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
-	check(inputs?.command === "deploy" || inputs?.command === "destroy");
+	check(inputs?.command === "deploy" || inputs?.command === "destroy" || inputs?.command === "accept");
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);

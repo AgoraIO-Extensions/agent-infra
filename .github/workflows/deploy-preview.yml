@@ -10,7 +10,7 @@ on:
       command:
         description: Action for p1
         type: choice
-        options: [status, deploy, destroy]
+        options: [status, deploy, accept, destroy]
         default: status
         required: true
       branch:
@@ -108,12 +108,18 @@ jobs:
           set -euo pipefail
           node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"
           node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\n")' "$RUNNER_TEMP/preview-release.json"
+      - name: Upload resolved preview release
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: preview-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-release.json
+          if-no-files-found: error
   publish_inputs:
     needs: prepare
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected &&
       ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
-      (inputs.command == 'destroy' && needs.prepare.result == 'skipped'))
+      ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
     environment: preview-inputs
     timeout-minutes: 15
@@ -135,7 +141,7 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected &&
       needs.publish_inputs.result == 'success' && ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
-      (inputs.command == 'destroy' && inputs.confirm_slot == 'p1' && needs.prepare.result == 'skipped'))
+      (((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
     environment: preview
     timeout-minutes: 120
