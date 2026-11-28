@@ -298,7 +298,7 @@ export function applyRuntimeAuthority(
 		runtimeAuthorizationDenied("control-fence-stale");
 	if (isBrowserControlGrant(claims)) {
 		if (mode !== "query")
-			runtimeAuthorizationDenied("browser-control-unavailable");
+			runtimeAuthorizationDenied("browser-control-query-required");
 		assertBrowserControlAuthority(current, claims);
 		return current;
 	}

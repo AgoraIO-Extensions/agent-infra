@@ -4085,11 +4085,27 @@ describe("session context, command feedback and reply cards (design alignment)",
 	});
 
 	it("shows an active Browser card in the timeline, outside the collapsed context (NI-83, BR-01)", async () => {
+		let currentStatus: "requested" | "active" = "requested";
+		const historyResponse = conversationWith([handoff(1, "requested")]);
 		const { streams } = setup(
-			withAgent(
-				{ browser: browserCapability },
-				conversationWith([handoff(1, "requested")]),
-			),
+			withAgent({ browser: browserCapability }, (request) => {
+				if (
+					request.method === "POST" &&
+					new URL(request.url).pathname ===
+						"/api/v1/conversations/conversation-1/executions/execution-1/browser/handoffs/handoff-1/page"
+				)
+					return Response.json({
+						record: {
+							handoffId: "handoff-1",
+							status: currentStatus,
+							reason: "mfa",
+							requestedAt: timestamp,
+							expiresAt: "2099-01-01T00:00:00.000Z",
+							...(currentStatus === "active" && { operatorId: "user-chat" }),
+						},
+					});
+				return historyResponse(request);
+			}),
 		);
 		const input = await composer();
 		act(() => input.focus());
@@ -4121,7 +4137,9 @@ describe("session context, command feedback and reply cards (design alignment)",
 		fireEvent.click(trigger);
 
 		// 已接管：同一张卡更新为「交还给 Agent」，仍在时间线里，上下文条不自动展开。
+		currentStatus = "active";
 		act(() => streams.at(-1)?.send(handoff(2, "active")));
+		fireEvent(window, new Event("online"));
 		expect(
 			await within(timeline).findByRole("button", { name: "交还给 Agent" }),
 		).toBeTruthy();

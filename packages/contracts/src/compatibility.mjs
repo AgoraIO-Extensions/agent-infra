@@ -7952,33 +7952,34 @@ function normalizeNativeCapabilityLookupAddition(previous, current) {
 	return normalized;
 }
 
-// #4627/#4628 add an owner-only page route and scoped controls to existing Runtime V3 operations.
+// #4627 adds a single reviewed Pilot operation alongside earlier approved additions.
+function normalizeBrowserHandoffPageAddition(previous, current) {
+	const path =
+		"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page";
+	const operation = current.paths?.[path];
+	if (
+		current.openapi !== "3.1.0" ||
+		previous.openapi !== current.openapi ||
+		!isDeepStrictEqual(previous.info, current.info) ||
+		current.info?.title !== "Agent Infra Pilot Browser API" ||
+		current.info.version !== "1.0.0" ||
+		previous.paths?.[path] !== undefined ||
+		!operation ||
+		sandboxDigest(operation) !==
+			"8a6c3a33e4ab3edd1f7cd360e038cd24ff7da25d102c8bd090849a6d98d11864"
+	)
+		return current;
+	const paths = { ...current.paths };
+	delete paths[path];
+	return { ...current, paths };
+}
+
+// #4627/#4628 add scoped controls to existing Runtime V3 operations.
 function isSessionBrowserControlAddition(previous, current) {
 	if (
 		current.openapi !== "3.1.0" ||
 		previous.openapi !== current.openapi ||
-		!isDeepStrictEqual(previous.info, current.info)
-	)
-		return false;
-	if (
-		current.info?.title === "Agent Infra Pilot Browser API" &&
-		current.info.version === "1.0.0"
-	) {
-		const path =
-			"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page";
-		const operation = current.paths?.[path];
-		if (
-			previous.paths?.[path] ||
-			!operation ||
-			sandboxDigest(operation) !==
-				"8a6c3a33e4ab3edd1f7cd360e038cd24ff7da25d102c8bd090849a6d98d11864"
-		)
-			return false;
-		const paths = { ...current.paths };
-		delete paths[path];
-		return isDeepStrictEqual(previous, { ...current, paths });
-	}
-	if (
+		!isDeepStrictEqual(previous.info, current.info) ||
 		current.info?.title !== "Agent Infra RuntimeHost Contract" ||
 		current.info.version !== "3.0.0"
 	)
@@ -8032,6 +8033,12 @@ function isSessionBrowserControlAddition(previous, current) {
 }
 
 function evaluateBreakingChanges(originalPrevious, originalCurrent) {
+	const beforePage = normalizeBrowserHandoffPageAddition(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (beforePage !== originalCurrent)
+		return findBreakingChanges(originalPrevious, beforePage);
 	if (isSessionBrowserControlAddition(originalPrevious, originalCurrent))
 		return [];
 	if (
