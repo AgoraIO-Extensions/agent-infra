@@ -79,9 +79,30 @@ test("the private release reconstructs the event branch after checking the appro
 	);
 	assert.deepEqual(previewCommand(env), {
 		command: "deploy",
+		replace: false,
 		branch,
 		sourceSha: env.GITHUB_SHA,
 	});
+	for (const value of [true, "true", false, "false", "yes"]) {
+		writeFileSync(
+			event,
+			JSON.stringify({
+				inputs: {
+					command: "deploy",
+					branch,
+					source_sha: env.GITHUB_SHA,
+					replace: value,
+				},
+			}),
+		);
+		if (value === "yes")
+			assert.throws(() => previewCommand(env), /PREVIEW_REPLACE_INPUT_INVALID/);
+		else
+			assert.equal(
+				previewCommand(env).replace,
+				value === true || value === "true",
+			);
+	}
 	const encode = (source) =>
 		Buffer.from(JSON.stringify({ source, manifests: {} })).toString("base64");
 	const source = { repository, sha: env.GITHUB_SHA, branchSha256: hash };

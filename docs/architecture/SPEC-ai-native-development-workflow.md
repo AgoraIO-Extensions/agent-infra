@@ -263,6 +263,7 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 配置包绑定运行编号和 attempt。部署或销毁失败后，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
+同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
 维护者选择 `destroy` 并输入 `p1` 确认后，执行器按现场 namespace UID 销毁该槽位。
 
 `status` 查询 `p1`。槽位 namespace 不存在时返回

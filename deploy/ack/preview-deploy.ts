@@ -5,7 +5,7 @@ import { appendFileSync, closeSync, mkdtempSync, openSync, readFileSync, readSyn
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
-import { assertPreviewBranch, persistPreviewMaterial, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
+import { persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -14,7 +14,7 @@ const namespace = "agent-infra-preview-p1";
 const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { command: "deploy"; branch: string; sourceSha: string } | { command: "destroy" };
+type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" };
 
 export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	assert(env.GITHUB_REPOSITORY === repository && env.GITHUB_REF === "refs/heads/main" &&
@@ -29,7 +29,8 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 		return { command: "destroy" };
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
-	return { command: "deploy", ...previewSource(inputs.branch, inputs.source_sha) };
+	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
+	return { command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true" };
 }
 
 export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string) {
@@ -101,20 +102,21 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			execFileSync("bash", [join(laneRoot, "deploy.sh"), "p1", phase], { env, cwd: laneRoot,
 				timeout: 110 * 60_000, stdio: ["ignore", fd, fd] });
 		};
+		const destroy = (uid: string) => {
+			env.CONFIRM_DESTROY = namespace + "/" + uid;
+			try { command("destroy"); }
+			finally { delete env.CONFIRM_DESTROY; }
+		};
 		if (inputs.command === "destroy") {
 			const uid = preparePreviewDestroy(slot);
-			if (uid) {
-				env.CONFIRM_DESTROY = namespace + "/" + uid;
-				command("destroy");
-			}
+			if (uid) destroy(uid);
 			assert(!kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "name"]), "PREVIEW_DESTROY_INCOMPLETE");
 			result.state = uid ? "destroyed" : "empty";
 		} else {
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha);
 			const before = previewStatus("status", original);
-			assert(before.state !== "terminating" && (!before.branchSha256 || before.branchSha256 === branchHash(inputs.branch)), "PREVIEW_SLOT_OCCUPIED");
-			assertPreviewBranch(slot, inputs.branch);
-			const prepared = restorePreviewMaterial(slot);
+			const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy);
+			const prepared = restorePreviewMaterial(slot, expectedUid);
 			command("bootstrap");
 			persistPreviewMaterial(slot, prepared);
 			const archive = preparePreviewPreflight({ laneRoot, sourceSha: inputs.sourceSha, work, env });
