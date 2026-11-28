@@ -1,0 +1,239 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createAgentsAnywhereAdapter } from "./app.js";
+
+const worker = "test-worker-credential-4440";
+const origin = "https://native.example.test";
+const context = {
+	schemaVersion: 1,
+	subjectId: "owner",
+	instanceId: "aa",
+	deviceRef: "mac",
+	runtimeRef: "codex-1",
+	conversationId: "conversation",
+	executionId: "turn",
+};
+let root: string;
+let config: string;
+let operationDirectory: string;
+const account = {
+	subjectId: "owner",
+	userId: "aa-user",
+	grantFile: "",
+	projects: { mac: "project" },
+};
+beforeEach(async () => {
+	root = await mkdtemp(join(tmpdir(), "aa-execution-"));
+	operationDirectory = join(root, "ops");
+	config = join(root, "config.json");
+	account.grantFile = join(root, "grant");
+	const workerTokenFile = join(root, "worker");
+	await writeFile(workerTokenFile, worker);
+	await writeFile(
+		account.grantFile,
+		JSON.stringify({ origin, accessToken: "synthetic-employee-grant-4440" }),
+	);
+	await writeFile(
+		config,
+		JSON.stringify({
+			instanceId: "aa",
+			origin,
+			workerTokenFile,
+			operationDirectory,
+			accounts: [account],
+		}),
+	);
+});
+afterEach(async () => {
+	await rm(root, { recursive: true, force: true });
+});
+function fixture() {
+	const session = {
+		id: "native-1",
+		connectorId: "mac",
+		runtimeId: "codex-1",
+		cwd: "/owned",
+	};
+	const state = { sessionId: "native-1", runtimeId: "codex-1", status: "idle" };
+	const connectorResult: { ok: boolean; cwd?: string } = {
+		ok: true,
+		cwd: "/owned",
+	};
+	const items = ["user", "assistant", "user", "assistant"].map(
+		(role, index) => ({
+			sessionId: session.id,
+			type: "message",
+			role,
+			status: "done",
+			orderSeq: index + 1,
+			source: { clientMessageId: index === 0 ? "turn" : null },
+			content: {
+				text: ["input", "reply", "independent action", "unrelated"][index],
+			},
+		}),
+	);
+	const upstream = vi.fn<typeof fetch>(async (url, init) => {
+		const u = new URL(String(url));
+		expect(u.origin).toEqual(origin);
+		expect(init?.redirect).toEqual("error");
+		switch (u.pathname) {
+			case "/api/v2/auth/me":
+				return Response.json({ userId: "aa-user", disabled: false });
+			case "/api/v2/connectors":
+				return Response.json({
+					connectors: [
+						{ id: "mac", userId: "aa-user", name: "mac", status: "online" },
+					],
+				});
+			case "/api/v2/connectors/mac/runtimes":
+				return Response.json({
+					connectorId: "mac",
+					runtimes: [
+						{
+							connectorId: "mac",
+							runtimeId: "codex-1",
+							runtimeType: "codex",
+							name: "Codex",
+							status: "running",
+							active: true,
+							configured: true,
+							present: true,
+							available: true,
+						},
+					],
+				});
+			case "/api/v2/projects":
+				return Response.json({
+					projects: [
+						{
+							id: "project",
+							userId: "aa-user",
+							connectorId: "mac",
+							workspacePath: "/owned",
+						},
+					],
+				});
+			case "/api/v2/sessions/create-and-start":
+				expect(JSON.parse(String(init?.body))).toEqual({
+					connectorId: "mac",
+					projectId: "project",
+					runtime: "codex",
+					runtimeId: "codex-1",
+					content: "input",
+					clientMessageId: "turn",
+				});
+				return Response.json({ session, connectorResult });
+			case "/api/v2/sessions/native-1/snapshot":
+				return Response.json({
+					session,
+					state,
+					timeline: { items, hasMore: false },
+				});
+			default:
+				throw Error("unexpected request");
+		}
+	});
+	return { upstream, session, state, connectorResult, items };
+}
+function api(upstream: typeof fetch) {
+	const app = createAgentsAnywhereAdapter(config, upstream);
+	return (path: string, body?: unknown) =>
+		app.request(path, {
+			method: body ? "POST" : "GET",
+			headers: {
+				authorization: `Bearer ${worker}`,
+				"content-type": "application/json",
+			},
+			body: body === undefined ? undefined : JSON.stringify(body),
+		});
+}
+
+it("deduplicates concurrent starts and reads only the accepted operation after reopening", async () => {
+	const f = fixture();
+	const send = api(f.upstream);
+	expect(
+		await (await send("/.well-known/agent-infra-adapter")).json(),
+	).toMatchObject({ capabilities: ["discovery", "execution"] });
+	const request = { ...context, text: "input" };
+	const responses = await Promise.all([
+		send("/v1/executions", request),
+		send("/v1/executions", request),
+	]);
+	expect(responses.map((r) => r.status)).toContain(200);
+	expect(
+		f.upstream.mock.calls.filter(([u]) =>
+			String(u).endsWith("/create-and-start"),
+		),
+	).toHaveLength(1);
+	const accepted = await (
+		await api(f.upstream)("/v1/executions", request)
+	).json();
+	expect(accepted).toEqual({
+		...context,
+		sessionRef: "native-1",
+		workspace: { status: "verified", cwd: "/owned" },
+	});
+	const read = api(f.upstream);
+	expect(await (await read("/v1/executions/result", context)).json()).toEqual({
+		...context,
+		sessionRef: "native-1",
+		workspace: { status: "verified", cwd: "/owned" },
+		status: "completed",
+		text: "reply",
+	});
+	for (const key of [
+		"subjectId",
+		"runtimeRef",
+		"deviceRef",
+		"conversationId",
+		"sessionRef",
+	]) {
+		expect(
+			(await read("/v1/executions/result", { ...context, [key]: "other" }))
+				.status,
+		).toBe(403);
+	}
+	expect(
+		(
+			await read("/v1/executions/result", {
+				...context,
+				executionId: "unknown",
+			})
+		).status,
+	).toBe(404);
+	expect(
+		(await read("/v1/executions", { ...context, text: "changed" })).status,
+	).toBe(403);
+	const cfg = JSON.parse(await readFile(config, "utf8"));
+	await writeFile(config, JSON.stringify({ ...cfg, accounts: [] }));
+	expect((await read("/v1/executions/result", context)).status).toBe(403);
+});
+it("requires provider-confirmed workspace and rejects inconsistent native targets", async () => {
+	const f = fixture();
+	const send = api(f.upstream);
+	delete f.connectorResult.cwd;
+	expect(
+		await (await send("/v1/executions", { ...context, text: "input" })).json(),
+	).toMatchObject({ workspace: { status: "unverified" } });
+	f.session.connectorId = "other";
+	expect((await send("/v1/executions/result", context)).status).toBe(403);
+});
+it("preserves uncertain native writes across retries", async () => {
+	const f = fixture();
+	const uncertain = vi.fn<typeof fetch>(async (url, init) => {
+		if (String(url).endsWith("/create-and-start"))
+			throw Error("connection lost after native receipt");
+		return f.upstream(url, init);
+	});
+	const submit = () =>
+		api(uncertain)("/v1/executions", { ...context, text: "input" });
+	expect((await submit()).status).toBe(503);
+	expect((await submit()).status).toBe(409);
+	expect(
+		uncertain.mock.calls.filter(([u]) =>
+			String(u).endsWith("/create-and-start"),
+		),
+	).toHaveLength(1);
+});

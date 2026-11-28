@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 
 import {
 	type ConversationEventCommandV1,
@@ -51,6 +52,7 @@ interface ConversationRow {
 	readonly id: string;
 	readonly session_generation: string | number;
 	readonly last_conversation_cursor: string | number;
+	readonly personal: boolean;
 }
 
 interface ExecutionRow {
@@ -59,6 +61,8 @@ interface ExecutionRow {
 	readonly session_generation: string | number;
 	readonly delivery_fence: string | number;
 	readonly last_event_sequence: string | number;
+	readonly personal_session_ref: string | null;
+	readonly personal_workspace_ref: string | null;
 	readonly agent_id: string;
 	readonly actor_id: string;
 	readonly channel_id: string;
@@ -85,6 +89,8 @@ interface EventRow {
 
 interface DispatchLeaseRow {
 	readonly metadata_recovery: boolean;
+	readonly execution_id: string | null;
+	readonly operation: string;
 	readonly id: string;
 	readonly scope_type: string;
 	readonly scope_id: string;
@@ -605,13 +611,13 @@ async function lockConversation(
 	conversationId: string,
 ): Promise<ConversationRow | undefined> {
 	const rows = await transaction<ConversationRow[]>`
-		select id, session_generation, last_conversation_cursor
+		select id, session_generation, last_conversation_cursor, personal_runtime_target is not null as personal
 		from platform.conversations
 		where id = ${conversationId}
 		for update
 	`;
 	if (rows.length > 1) unavailable();
-	if (!rows[0]) return undefined;
+	if (!rows[0] || rows[0].personal) return rows[0];
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
 	return sandbox ? rows[0] : undefined;
 }
@@ -623,13 +629,14 @@ async function readExecution(
 ): Promise<ExecutionRow | undefined> {
 	const rows = await transaction<ExecutionRow[]>`
 		select e.execution_id, e.conversation_id, e.session_generation, e.delivery_fence,
-			e.last_event_sequence, e.agent_id, e.actor_id, e.channel_id,
+			e.last_event_sequence, e.agent_id, e.actor_id, e.channel_id, e.personal_session_ref, e.personal_workspace_ref,
 			e.model_option_id, e.reasoning_level, e.runtime_submit_protocol,
 			configuration.configuration as runtime_configuration,
 			a.resource_policy->>'configurationRevision' as runtime_configuration_revision,
 			a.resource_policy->>'imageDigest' as runtime_image_digest
 		from platform.conversation_executions e
-		join platform.session_sandbox_allocations a
+		join platform.conversations c on c.id=e.conversation_id
+		left join platform.session_sandbox_allocations a
 			on a.conversation_id = e.conversation_id and a.sandbox_id = e.sandbox_id
 			and a.agent_id = e.agent_id and a.actor_id = e.actor_id
 			and a.principal_type = e.principal_type and a.channel_id = e.channel_id
@@ -637,6 +644,16 @@ async function readExecution(
 			on configuration.agent_id = e.agent_id
 			and configuration.revision::text = a.resource_policy->>'configurationRevision'
 		where e.execution_id = ${executionId} and e.conversation_id = ${conversationId}
+			and ((c.personal_runtime_target is null and e.personal_runtime_target is null and a.sandbox_id is not null)
+				or (c.personal_runtime_target = e.personal_runtime_target
+					and (c.agent_id,c.actor_id,c.principal_type,c.channel_id,c.session_generation,c.authorization_revision)
+						=(e.agent_id,e.actor_id,e.principal_type,e.channel_id,e.session_generation,e.authorization_revision)
+					and platform.personal_runtime_authorized(e.personal_runtime_target,e.agent_id,e.actor_id,e.principal_type)
+					and e.sandbox_id is null and e.personal_submit_fence is not null and e.personal_session_ref is not null
+					and not exists(select 1 from platform.session_sandbox_allocations where conversation_id=c.id)
+					and not exists(select 1 from platform.task_authorization_records t where t.execution_id=e.execution_id and t.revoked_at is not null)
+					and (e.channel_id not like 'wecom%' or exists(select 1 from platform.wecom_receipts r where
+						r.execution_id=e.execution_id and r.actor_id=e.actor_id and r.scope->>'conversationType'='single'))))
 		for update of e
 	`;
 	if (rows.length > 1) unavailable();
@@ -823,10 +840,11 @@ async function insertOperationAudit(
 async function currentDispatchLease(
 	transaction: Transaction,
 	command: ConversationEventCommandV1,
+	personal: boolean,
 ): Promise<boolean> {
-	if (!command.dispatchLease) return true;
+	if (!command.dispatchLease) return !personal;
 	const rows = await transaction<DispatchLeaseRow[]>`
-		select id, scope_type, scope_id, status, lease_owner, payload ? 'metadataRecovery' as metadata_recovery,
+		select id, scope_type, scope_id, status, lease_owner, operation, payload->>'executionId' as execution_id, payload ? 'metadataRecovery' as metadata_recovery,
 			delivery_fence::text,
 			lease_expires_at > clock_timestamp() as lease_active
 		from platform.outbox_items
@@ -838,6 +856,11 @@ async function currentDispatchLease(
 		rows.length === 1 &&
 		row?.scope_type === "conversation" &&
 		row.scope_id === command.conversationId &&
+		(!personal ||
+			(row.execution_id === command.executionId &&
+				(row.operation === "conversation.turn.submit.v1" ||
+					row.operation === "conversation.turn.regenerate.v1") &&
+				command.deliveryFence === command.dispatchLease.deliveryFence)) &&
 		row.status === "processing" &&
 		(!row.metadata_recovery ||
 			(command.operationMetadataOnly === true &&
@@ -848,6 +871,57 @@ async function currentDispatchLease(
 			command.dispatchLease.deliveryFence &&
 		row.lease_active === true
 	);
+}
+
+function personalReceiptEvent(
+	command: ConversationEventCommandV1,
+	execution: ExecutionRow,
+): boolean {
+	if (
+		!execution.personal_session_ref ||
+		command.operationMetadataOnly ||
+		command.runtimeCursor !== command.adapterEventKey
+	)
+		return false;
+	const { event, transition } = command;
+	let key: string;
+	switch (event.type) {
+		case "execution.detail": {
+			const cwd = execution.personal_workspace_ref;
+			if (
+				transition ||
+				event.callId !== undefined ||
+				event.category !== "status" ||
+				event.summary !==
+					(cwd === null ? "供应方未能核实实际工作区" : `实际工作区 ${cwd}`)
+			)
+				return false;
+			key =
+				cwd === null
+					? "external-workspace-unverified"
+					: "external-workspace-verified";
+			break;
+		}
+		case "text.delta":
+			if (transition) return false;
+			key = "external-answer";
+			break;
+		case "execution.status":
+			if (
+				(event.status !== "completed" && event.status !== "failed") ||
+				transition?.executionStatus !== event.status ||
+				transition.conversationStatus !== "ready"
+			)
+				return false;
+			key = "external-terminal";
+			break;
+		default:
+			return false;
+	}
+	const session = createHash("sha256")
+		.update(execution.personal_session_ref)
+		.digest("hex");
+	return command.adapterEventKey === `${key}:${session}`;
 }
 
 export class PostgresConversationEventTransactionV1
@@ -873,6 +947,7 @@ export class PostgresConversationEventTransactionV1
 			const leaseCurrent = await currentDispatchLease(
 				transaction,
 				persistedRequest.command,
+				conversation?.personal === true,
 			);
 			const existing = await readExistingEvent(
 				transaction,
@@ -888,6 +963,18 @@ export class PostgresConversationEventTransactionV1
 				: undefined;
 			// Immutable event replay may outlive a delivery lease, never its Session binding.
 			if (!conversation || !execution) unavailable();
+			if (
+				conversation.personal &&
+				(!leaseCurrent ||
+					!personalReceiptEvent(persistedRequest.command, execution))
+			) {
+				const state = {
+					conversation: conversationState(conversation),
+					execution: undefined,
+					existingEvent: undefined,
+				};
+				return validateDecision(decide(state), state);
+			}
 			const state: ConversationEventStateV1 = {
 				conversation: conversationState(conversation),
 				execution: executionState(leaseCurrent ? execution : undefined),
@@ -1060,9 +1147,21 @@ export class PostgresConversationEventTransactionV1
 				transaction,
 				first.command.conversationId,
 			);
+			// The supplier returns a single cumulative answer. Batch delta writes belong to the streaming Host.
+			if (conversation?.personal) {
+				const state = {
+					conversation: conversationState(conversation),
+					execution: undefined,
+					existingEvent: undefined,
+				};
+				return requests.map((_item, index) =>
+					validateDecision(decide(index, state), state),
+				);
+			}
 			const leaseCurrent = await currentDispatchLease(
 				transaction,
 				first.command,
+				false,
 			);
 			const execution = conversation
 				? await readExecution(

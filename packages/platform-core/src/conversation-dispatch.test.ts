@@ -770,6 +770,36 @@ function dispatch(
 	return useCase.dispatch({ schemaVersion: 1, itemId, workerId: "worker-1" });
 }
 
+describe("personal Runtime dispatch", () => {
+	it.each([
+		["completed", "accepted"],
+		["denied", "rejected"],
+		["unknown", "unknown"],
+	] as const)(
+		"settles %s on the original outbox without an unrelated hosted dispatch",
+		async (personal, expected) => {
+			const h = setup();
+			const host = vi.spyOn(h.runtimeHost, "dispatch");
+			const hosted = vi.fn(authorization().authorize);
+			const route = vi.fn(async () => personal);
+			const run = createConversationDispatchUseCaseV1(
+				{
+					store: h.store,
+					authorization: { authorize: hosted },
+					runtimeHost: h.runtimeHost,
+					events: h.events,
+					personalRuntime: route,
+				},
+				{ leaseDurationMs: 3000, retryDelayMs: 0 },
+			);
+			expect(await dispatch(run)).toMatchObject({ outcome: expected });
+			expect(route).toHaveBeenCalledOnce();
+			expect(hosted).not.toHaveBeenCalled();
+			expect(host).not.toHaveBeenCalled();
+		},
+	);
+});
+
 describe("accepted unknown stop boundaries (#3315)", () => {
 	const acceptedStop = () =>
 		claim({

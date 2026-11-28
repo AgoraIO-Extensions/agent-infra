@@ -44,6 +44,7 @@ export interface ConversationTaskSubmitCommandV1 {
 }
 
 export interface ConversationTaskAdmissionStateV1 {
+	readonly personalRuntime?: boolean;
 	readonly newSandbox?: SessionSandboxBindingV1;
 	readonly agent: {
 		readonly status: string;
@@ -193,11 +194,15 @@ export function isConversationAgentRunnableV1(
 		readonly desiredState: string | null;
 		readonly serviceAvailability: string | null;
 	} | null,
+	personalRuntime = false,
 ): boolean {
 	return (
 		agent?.status === "available" &&
 		agent.desiredState === "running" &&
-		["ready", "starting", "updating"].includes(agent.serviceAvailability ?? "")
+		(personalRuntime ||
+			["ready", "starting", "updating"].includes(
+				agent.serviceAvailability ?? "",
+			))
 	);
 }
 
@@ -212,6 +217,7 @@ export function decideConversationTaskWaitingV1(state: {
 	} | null;
 	readonly conversationAvailable: boolean;
 	readonly sandboxReady: boolean;
+	readonly personalRuntime?: boolean;
 	readonly isolationPending: boolean;
 	readonly occupied: boolean;
 	readonly earlierWaiting: boolean;
@@ -234,12 +240,13 @@ export function decideConversationTaskWaitingV1(state: {
 	if (state.isolationPending) return { outcome: "wait" };
 	if (!state.conversationAvailable)
 		return { outcome: "fail", reason: "CONVERSATION_UNAVAILABLE" };
-	if (!isConversationAgentRunnableV1(state.agent))
+	if (!isConversationAgentRunnableV1(state.agent, state.personalRuntime))
 		return { outcome: "fail", reason: "AGENT_UNAVAILABLE" };
 	return {
 		outcome:
-			!state.sandboxReady ||
-			state.agent?.serviceAvailability !== "ready" ||
+			(!state.personalRuntime &&
+				(!state.sandboxReady ||
+					state.agent?.serviceAvailability !== "ready")) ||
 			state.occupied ||
 			state.earlierWaiting
 				? "wait"
@@ -391,21 +398,25 @@ export function createConversationTaskAdmissionUseCaseV1(
 						)
 							return { outcome: "denied", reason: "conversation_unavailable" };
 						if (
-							state.agent?.status !== "available" ||
-							state.agent.desiredState !== "running" ||
-							!["ready", "starting", "updating"].includes(
-								state.agent.serviceAvailability ?? "",
-							)
+							!isConversationAgentRunnableV1(state.agent, state.personalRuntime)
 						)
 							return { outcome: "denied", reason: "agent_unavailable" };
+						if (
+							state.personalRuntime &&
+							authority.taskBoundary?.principal.kind !== "user"
+						)
+							return { outcome: "denied", reason: "conversation_unavailable" };
 						if (state.waitingCount >= policy.maximumWaitingTasksPerAgent)
 							return { outcome: "capacity_full" };
-						const model = state.modelConfiguration;
+						const model = state.personalRuntime
+							? null
+							: state.modelConfiguration;
 						if (
-							state.sourceKind === "custom"
+							!state.personalRuntime &&
+							(state.sourceKind === "custom"
 								? model !== null ||
 									!customTaskCompatible(state, authority.agentId)
-								: state.sourceKind !== "standard" || !model
+								: state.sourceKind !== "standard" || !model)
 						)
 							return { outcome: "denied", reason: "model_unavailable" };
 						const selection = conversation
@@ -471,10 +482,11 @@ export function createConversationTaskAdmissionUseCaseV1(
 							: null;
 						return {
 							conversationId,
-							sandbox: conversation
-								? null
-								: (state.newSandbox ??
-									createSessionSandboxBindingV1(authority, conversationId)),
+							sandbox:
+								conversation || state.personalRuntime
+									? null
+									: (state.newSandbox ??
+										createSessionSandboxBindingV1(authority, conversationId)),
 							createConversation: !conversation,
 							executionId,
 							turnId,
@@ -483,7 +495,7 @@ export function createConversationTaskAdmissionUseCaseV1(
 							modelOptionId,
 							reasoningLevel,
 							executionSource:
-								state.sourceKind === "custom"
+								state.sourceKind === "custom" || state.personalRuntime
 									? null
 									: conversationExecutionSourceV1(authority.channelId),
 							relayKeyBinding: null,

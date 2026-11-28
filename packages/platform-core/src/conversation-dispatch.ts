@@ -157,6 +157,20 @@ export function createConversationDispatchUseCaseV1(
 		readonly authorization: ConversationDispatchAuthorizationPortV1;
 		readonly runtimeHost: ConversationRuntimeHostPortV1;
 		readonly browserHandoff?: ConversationBrowserHandoffExecutorV1;
+		readonly personalRuntime?: (
+			claim: ConversationDispatchClaimV1,
+			signal: AbortSignal,
+		) => Promise<
+			| "hosted"
+			| "denied"
+			| "unavailable"
+			| "unknown"
+			| "running"
+			| "completed"
+			| "failed"
+			| "terminal"
+			| "stale"
+		>;
 		readonly events: {
 			persist(
 				command: ConversationEventCommandV1 & {
@@ -1028,6 +1042,57 @@ export function createConversationDispatchUseCaseV1(
 				return unavailable();
 			}
 
+			if (dependencies.personalRuntime) {
+				const lease = heartbeat(dependencies.store, claim, leaseDurationMs);
+				let outcome: Awaited<ReturnType<typeof dependencies.personalRuntime>>;
+				try {
+					outcome = await dependencies.personalRuntime(claim, lease.signal);
+				} finally {
+					await lease.stop();
+				}
+				if (outcome === "stale") return { schemaVersion: 1, outcome: "stale" };
+				if (outcome === "denied" || outcome === "failed")
+					return reject(
+						dependencies.store,
+						claim,
+						outcome === "denied"
+							? "PERSONAL_RUNTIME_FORBIDDEN"
+							: "PERSONAL_RUNTIME_EXECUTION_FAILED",
+					);
+				if (
+					outcome === "unavailable" ||
+					outcome === "unknown" ||
+					outcome === "running"
+				) {
+					const unknown = outcome === "unknown";
+					return retry(
+						dependencies.store,
+						claim,
+						retryDelayMs,
+						unknown
+							? "PERSONAL_RUNTIME_ACCEPTANCE_UNKNOWN"
+							: outcome === "running"
+								? "PERSONAL_RUNTIME_RUNNING"
+								: "PERSONAL_RUNTIME_UNAVAILABLE",
+						unknown ? "unknown" : "retry",
+						outcome === "unavailable"
+							? {}
+							: {
+									executionStatus: unknown ? "unknown" : "processing",
+									conversationStatus: "active",
+								},
+					);
+				}
+				if (outcome === "completed" || outcome === "terminal") {
+					const finished = await dependencies.store.finish({
+						claim,
+						status: "succeeded",
+						transition: {},
+					});
+					return { schemaVersion: 1, outcome: finished ? "accepted" : "stale" };
+				}
+			}
+
 			let authorityDecision: Awaited<
 				ReturnType<ConversationDispatchAuthorizationPortV1["authorize"]>
 			>;
@@ -1188,6 +1253,7 @@ export function createConversationDispatchUseCaseV1(
 				return unavailable();
 			}
 			const authority = parseAuthority(authorization.authority, claim);
+
 			if (claim.operation === "conversation.browser.handoff.v1") {
 				const executor = dependencies.browserHandoff;
 				if (!executor || !claim.browserHandoff) {

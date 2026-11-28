@@ -1,0 +1,311 @@
+import { createHash } from "node:crypto";
+import type {
+	ConversationDispatchClaimV1,
+	ConversationEventCommandV1,
+} from "@agent-infra/platform-core";
+import { describe, expect, it, vi } from "vitest";
+import { ExternalServiceHttpError } from "./external-service-client.js";
+import { createPersonalRuntimeDispatch } from "./personal-runtime-dispatch.js";
+
+const binding = {
+	ownerId: "owner-test",
+	serviceId: "device-test",
+	serviceRevision: 3,
+	bindingRevision: 1,
+	deviceRef: "device",
+	runtimeRef: "runtime",
+};
+const claim: ConversationDispatchClaimV1 = {
+	schemaVersion: 1,
+	requestId: "request",
+	traceId: "trace",
+	agentId: "agent",
+	turnId: "turn",
+	messageId: "message",
+	stopRequestId: null,
+	authorizationRevision: "auth",
+	modelConfigurationRevision: null,
+	modelOptionId: null,
+	reasoningLevel: null,
+	hostSessionRef: null,
+	runtimeCursor: null,
+	principal: { kind: "user", id: binding.ownerId },
+	actorId: binding.ownerId,
+	operation: "conversation.turn.submit.v1",
+	itemId: "outbox",
+	leaseOwner: "worker",
+	conversationId: "conversation",
+	executionId: "execution",
+	channelId: "web",
+	sessionGeneration: 1,
+	deliveryFence: 1,
+	executionDeliveryFence: 1,
+	input: { text: "fixture", attachments: [] },
+	executionStatus: "submitted",
+	stopPending: false,
+};
+const signal = new AbortController().signal;
+const context = {
+	schemaVersion: 1 as const,
+	instanceId: binding.serviceId,
+	subjectId: binding.ownerId,
+	deviceRef: binding.deviceRef,
+	runtimeRef: binding.runtimeRef,
+	conversationId: claim.conversationId,
+	executionId: claim.executionId,
+};
+type Workspace = { status: "verified"; cwd: string } | { status: "unverified" };
+function fixture(
+	options: {
+		loseReceipt?: boolean;
+		targetVisible?: boolean;
+		replyExecution?: string;
+		lookupStatus?: number;
+		workspace?: Workspace;
+		resultWorkspace?: Workspace;
+	} = {},
+) {
+	let sessionRef: string | null = null;
+	let workspaceCwd: string | null = null;
+	let reserved = false;
+	const store = {
+		personalExecutionBinding: vi.fn(async () => binding),
+		reservePersonalRuntimeSubmit: vi.fn(async () => {
+			const firstSubmit = !reserved;
+			reserved = true;
+			return {
+				firstSubmit,
+				sessionRef,
+				workspaceCwd,
+				reservedAt: "2026-01-01T00:00:00.000Z",
+			};
+		}),
+		recordPersonalRuntimeSession: vi.fn(
+			async (
+				_claim: ConversationDispatchClaimV1,
+				receipt: { sessionRef: string; workspaceCwd: string | null },
+			) => {
+				sessionRef = receipt.sessionRef;
+				workspaceCwd = receipt.workspaceCwd;
+			},
+		),
+	};
+	const get = vi.fn(async (path: string, _body?: unknown): Promise<unknown> => {
+		if (path === "/.well-known/agent-infra-adapter")
+			return {
+				schemaVersion: 1,
+				instanceId: binding.serviceId,
+				capabilities: ["discovery", "execution"],
+			};
+		if (path === "/v1/resources/query")
+			return {
+				schemaVersion: 1,
+				instanceId: binding.serviceId,
+				subjectId: binding.ownerId,
+				devices:
+					options.targetVisible === false
+						? []
+						: [
+								{
+									ref: "device",
+									displayName: "Device",
+									status: "online",
+									runtimes: [
+										{
+											ref: "runtime",
+											displayName: "Runtime",
+											status: "available",
+											capabilities: ["execute"],
+										},
+									],
+								},
+							],
+			};
+		if (path === "/v1/executions") {
+			if (options.loseReceipt) throw new Error("response lost after delivery");
+			return {
+				...context,
+				sessionRef: "provider-session",
+				workspace: options.workspace ?? { status: "unverified" },
+			};
+		}
+		if (path === "/v1/executions/result" && options.lookupStatus)
+			throw new ExternalServiceHttpError(options.lookupStatus);
+		if (path === "/v1/executions/result")
+			return {
+				...context,
+				sessionRef: "provider-session",
+				workspace: options.resultWorkspace ??
+					options.workspace ?? { status: "unverified" },
+				executionId: options.replyExecution ?? context.executionId,
+				status: "completed",
+				text: "fixture answer",
+			};
+		throw Error("unexpected path");
+	});
+	const persist = vi.fn(async (_command: ConversationEventCommandV1) => ({
+		outcome: "accepted" as const,
+	}));
+	const authorize = vi.fn(
+		async (): Promise<"allowed" | "denied" | "unavailable"> => "allowed",
+	);
+	const run = createPersonalRuntimeDispatch(
+		store,
+		authorize,
+		async (_binding, _signal, action) => action(get),
+		{ persist },
+	);
+	return { run, store, get, persist, authorize };
+}
+
+describe("personal Runtime dispatch", () => {
+	it("recovers the original operation by execution ID after losing its submit receipt", async () => {
+		const f = fixture({ loseReceipt: true });
+		expect(await f.run(claim, signal)).toBe("unknown");
+		expect(await f.run({ ...claim, executionStatus: "unknown" }, signal)).toBe(
+			"completed",
+		);
+		expect(
+			f.get.mock.calls.filter(([p]) => p === "/v1/executions"),
+		).toHaveLength(1);
+		expect(f.get).toHaveBeenCalledWith("/v1/executions/result", context);
+		const sessionDigest = createHash("sha256")
+			.update("provider-session")
+			.digest("hex");
+		expect(
+			f.persist.mock.calls.map(([command]) => [
+				command.adapterEventKey,
+				command.runtimeCursor,
+			]),
+		).toEqual(
+			[
+				"external-workspace-unverified",
+				"external-answer",
+				"external-terminal",
+			].map((key) => Array(2).fill(`${key}:${sessionDigest}`)),
+		);
+		expect(f.persist.mock.calls).toContainEqual([
+			expect.objectContaining({
+				conversationId: claim.conversationId,
+				executionId: claim.executionId,
+				event: { type: "text.delta", text: "fixture answer" },
+			}),
+		]);
+	});
+
+	it.each(["web", "wecom_bot:authorized", "api:user"])(
+		"persists the original owner's reply and verified workspace from %s",
+		async (channelId) => {
+			const f = fixture({
+				workspace: { status: "verified", cwd: "/workspace/fixture" },
+			});
+			expect(await f.run({ ...claim, channelId }, signal)).toBe("running");
+			expect(
+				await f.run(
+					{ ...claim, channelId, executionStatus: "processing" },
+					signal,
+				),
+			).toBe("completed");
+			expect(f.get).toHaveBeenCalledWith("/v1/executions/result", {
+				...context,
+				sessionRef: "provider-session",
+			});
+			expect(
+				f.persist.mock.calls.map(([command]) => command.event),
+			).toContainEqual({
+				type: "execution.detail",
+				category: "status",
+				summary: "实际工作区 /workspace/fixture",
+			});
+		},
+	);
+	it("retains the original verified workspace if a later receipt has no workspace evidence", async () => {
+		const f = fixture({
+			workspace: { status: "verified", cwd: "/fixture/original" },
+			resultWorkspace: { status: "unverified" },
+		});
+		expect(await f.run(claim, signal)).toBe("running");
+		expect(
+			await f.run({ ...claim, executionStatus: "processing" }, signal),
+		).toBe("completed");
+		expect(f.store.recordPersonalRuntimeSession.mock.lastCall?.[1]).toEqual({
+			sessionRef: "provider-session",
+			workspaceCwd: "/fixture/original",
+		});
+	});
+	it("keeps a conflicting verified workspace unknown and withholds its result", async () => {
+		const f = fixture({
+			workspace: { status: "verified", cwd: "/fixture/original" },
+			resultWorkspace: { status: "verified", cwd: "/fixture/other" },
+		});
+		expect(await f.run(claim, signal)).toBe("running");
+		expect(
+			await f.run({ ...claim, executionStatus: "processing" }, signal),
+		).toBe("unknown");
+		expect(f.store.recordPersonalRuntimeSession).toHaveBeenCalledTimes(1);
+		expect(f.persist.mock.calls.map(([command]) => command.event.type)).toEqual(
+			["execution.detail"],
+		);
+	});
+	it("requires current ownership at both ends before submission or result access", async () => {
+		for (const attempt of [
+			{
+				...claim,
+				principal: { kind: "application" as const, id: binding.ownerId },
+			},
+			{ ...claim, actorId: "other" },
+			{ ...claim, channelId: "api:application" },
+		]) {
+			const f = fixture();
+			expect(await f.run(attempt, signal)).toBe("denied");
+			expect(f.get).not.toHaveBeenCalled();
+		}
+		const f = fixture({ targetVisible: false });
+		expect(await f.run(claim, signal)).toBe("denied");
+		expect(f.store.reservePersonalRuntimeSubmit).not.toHaveBeenCalled();
+		expect(f.persist).not.toHaveBeenCalled();
+	});
+	it("retains unknown when the supplier cannot find the original operation", async () => {
+		const f = fixture({ loseReceipt: true, lookupStatus: 404 });
+		expect(await f.run(claim, signal)).toBe("unknown");
+		expect(await f.run({ ...claim, executionStatus: "unknown" }, signal)).toBe(
+			"unknown",
+		);
+		expect(
+			f.get.mock.calls.filter(([path]) => path === "/v1/executions"),
+		).toHaveLength(1);
+		expect(f.persist).not.toHaveBeenCalled();
+	});
+	it("never persists an answer from a different execution", async () => {
+		const f = fixture({ replyExecution: "other" });
+		expect(await f.run(claim, signal)).toBe("running");
+		expect(
+			await f.run({ ...claim, executionStatus: "processing" }, signal),
+		).toBe("unknown");
+		expect(
+			f.persist.mock.calls.map(([command]) => command.event.type),
+		).not.toContain("text.delta");
+	});
+	it("rechecks the user's business grant after discovery and before reading the reply", async () => {
+		const beforeSend = fixture();
+		beforeSend.authorize
+			.mockResolvedValueOnce("allowed")
+			.mockResolvedValueOnce("denied");
+		expect(await beforeSend.run(claim, signal)).toBe("denied");
+		expect(
+			beforeSend.store.reservePersonalRuntimeSubmit,
+		).not.toHaveBeenCalled();
+		const beforeRead = fixture();
+		expect(await beforeRead.run(claim, signal)).toBe("running");
+		beforeRead.authorize
+			.mockResolvedValueOnce("allowed")
+			.mockResolvedValueOnce("allowed")
+			.mockResolvedValueOnce("denied");
+		expect(
+			await beforeRead.run({ ...claim, executionStatus: "processing" }, signal),
+		).toBe("denied");
+		expect(
+			beforeRead.persist.mock.calls.map(([command]) => command.event.type),
+		).not.toContain("text.delta");
+	});
+});

@@ -308,6 +308,39 @@ function nativeCatalog(url: URL) {
 }
 
 describe("functional conversation screen", () => {
+	it("lets an Owner with a saved personal device start a conversation while the hosted Runtime is starting", async () => {
+		setup(
+			(request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({ ...agent, serviceAvailability: "starting" });
+				if (path === "/api/v2/agents/agent-1/personal-runtime")
+					return Response.json({
+						revision: 1,
+						services: ["macs"],
+						target: {
+							serviceId: "macs",
+							deviceRef: "mac-2",
+							runtimeRef: "codex",
+							deviceName: "QA Mac",
+							runtimeName: "Codex",
+						},
+					});
+			},
+			{
+				conversationId: undefined,
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		await waitFor(() => {
+			const button = screen.getByRole("button", { name: "新会话" });
+			expect((button as HTMLButtonElement).disabled).toBe(false);
+		});
+	});
+
 	it("keeps a discovered Pi command visible with its hint and sends zero requests on selection or submit", async () => {
 		const { requests } = setup((request) => {
 			const url = new URL(request.url);

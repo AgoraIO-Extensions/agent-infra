@@ -24,6 +24,7 @@ import type { BrowserSessionProjectionV1 } from "../../pilot/generated/types.gen
 import { getAgentV2 } from "../../pilot/generated-v2/sdk.gen.js";
 import type { AgentProjectionV2 } from "../../pilot/generated-v2/types.gen.js";
 import { isAgentConfigurationOwner } from "../agent-configuration/agent-configuration.js";
+import { personalRuntimeBindingQuery } from "../agent-configuration/personal-runtime-query.js";
 import {
 	markUserRead,
 	pollWhileShown,
@@ -334,6 +335,17 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 	// 历史面板只在展开（或切换最近对话 / 全部历史）时、以及首次读到 Agent 时聚焦一次；之后 Agent 数据
 	// 后台更新（回到标签页重读、「更新中」轮询转就绪）不移动焦点，输入框与历史链接上的焦点保留（#3388 N13-07）。
 	const agentLoaded = agentQuery.data !== undefined;
+	const ownerId =
+		session &&
+		agentQuery.data &&
+		isAgentConfigurationOwner(agentQuery.data, session)
+			? session.user.userId
+			: undefined;
+	const binding = useQuery(personalRuntimeBindingQuery(ownerId, agentId));
+	const personalRuntime = Boolean(ownerId && binding.data?.target);
+	const available =
+		agentQuery.data?.managementStatus === "available" &&
+		(personalRuntime || agentQuery.data.serviceAvailability === "ready");
 	// 「刷新 Agent 状态」是用户发起的读取（#3419 N14-12）：读取中按钮可聚焦地禁用并显示读取中，失败显示
 	// 一行说明直到下一次读到 Agent；回到标签页、轮询等后台重读不算。记录按 Agent 读取范围保存。
 	const agentRefresh = useMemo(() => ({ queryKey }), [queryKey]);
@@ -371,9 +383,9 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 		if (result.isError || !result.data) return true;
 		return (
 			result.data.managementStatus === "available" &&
-			result.data.serviceAvailability === "ready"
+			(personalRuntime || result.data.serviceAvailability === "ready")
 		);
-	}, [refetchAgent]);
+	}, [refetchAgent, personalRuntime]);
 	const onCreated = useCallback(
 		(id: string) => {
 			const intent = createIntent.current;
@@ -399,9 +411,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 	const creation = useCreateConversation({
 		agentId,
 		identityKey,
-		available:
-			agentQuery.data?.managementStatus === "available" &&
-			agentQuery.data.serviceAvailability === "ready",
+		available,
 		onCreated,
 		onDenied: deny,
 		verifyAgent,
@@ -495,9 +505,6 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 				)}
 			</section>
 		);
-	const available =
-		agent.managementStatus === "available" &&
-		agent.serviceAvailability === "ready";
 	const selfManaged =
 		agent.source.kind === "custom" &&
 		agent.source.interactionMode === "self-managed";

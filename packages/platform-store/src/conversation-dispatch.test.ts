@@ -22,11 +22,20 @@ import {
 } from "@agent-infra/platform-core";
 import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import {
 	workloadDesiredFixture,
 	workloadTestPolicy,
 } from "../../../apps/platform-worker/src/kubernetes.fixture.ts";
+import { createPersonalRuntimeDispatch } from "../../../apps/platform-worker/src/personal-runtime-dispatch.ts";
 import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.ts";
 import { issueExecutorStartIdentityV1 } from "../../agent-runtime/src/codex-executor-bootstrap.js";
 import {
@@ -47,6 +56,10 @@ import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.ts"
 import { PostgresConversationEventTransactionV1 } from "./conversation-events.ts";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.ts";
 import { PostgresConversationQueryV1 } from "./conversation-query.ts";
+import {
+	ExternalServiceStore,
+	PersonalRuntimeForbidden,
+} from "./external-services.js";
 import { migratePlatformDatabase } from "./migrate.ts";
 import { PostgresOperationsResourceStoreV2 } from "./operations-resource.ts";
 import {
@@ -14287,4 +14300,371 @@ describe("terminal original Turn control authority (#4266)", () => {
 			}
 		},
 	);
+});
+
+async function acceptPersonalTurn() {
+	const agentId = "personal-dispatch";
+	const serviceId = `runtime-dispatch-${fixture++}`;
+	const actor = "actor-dispatch";
+	const configured = await seedCapacityAgent(agentId);
+	await client`insert into platform.agent_configuration_revisions(agent_id,revision,source_reference,created_at,configuration) values(${agentId},4,'personal',now(),${client.json(configured.verified.configuration)})`;
+	await client`insert into platform.agent_owners values(${agentId},${actor},now())`;
+	await client`insert into platform.external_services(id,revision,active) values(${serviceId},1,1)`;
+	await client`insert into platform.external_service_versions(id,revision,url,credential,runtime_discovery)
+		values(${serviceId},1,'https://example.invalid','{}',true)`;
+
+	const external = new ExternalServiceStore(databaseUrl);
+	const directory = {
+		async resolveUser(userId: string) {
+			return {
+				schemaVersion: 1 as const,
+				userId,
+				accountStatus: "active" as const,
+				organizationIds: [],
+				authorizationRevision: "identity-dispatch",
+			};
+		},
+	};
+	const tx = new PostgresConversationExecutionTransactionV1({
+		databaseUrl,
+		userDirectory: directory,
+	});
+	const api = createConversationExecutionUseCaseV1({
+		transaction: tx,
+		authorization: {
+			async authorize() {
+				return {
+					outcome: "allowed",
+					authority: {
+						schemaVersion: 1,
+						actorId: actor,
+						agentId,
+						channelId: "web",
+						authorizationRevision: "authorization-dispatch",
+						supportsSupplementaryInstruction: false,
+						taskBoundary: {
+							schemaVersion: 1,
+							principal: { kind: "user", id: actor },
+							agentId,
+							channelId: "web",
+							identityRevision: "identity-dispatch",
+							agentAuthorizationRevision: "authorization-dispatch",
+							accessSources: [{ kind: "owner", userId: actor }],
+						},
+					},
+				};
+			},
+		},
+	});
+	const pending = external.savePersonalBinding(
+		agentId,
+		{
+			expectedRevision: 0,
+			target: { serviceId, deviceRef: "device-a", runtimeRef: "runtime-a" },
+		},
+		{ actorId: actor, traceId: "personal-bind" },
+		AbortSignal.timeout(10000),
+	);
+	await vi.waitFor(async () => {
+		const [row] =
+			await client`select 1 from platform.external_service_queries where instance_id=${serviceId} and action='targets'`;
+		expect(row).toBeDefined();
+	});
+	const targets = {
+		revision: 1,
+		directory: {
+			schemaVersion: 1,
+			instanceId: serviceId,
+			subjectId: actor,
+			devices: [
+				{
+					ref: "device-a",
+					displayName: "Mac",
+					status: "online",
+					runtimes: [
+						{
+							ref: "runtime-a",
+							displayName: "Codex",
+							status: "available",
+							capabilities: ["execute"],
+						},
+					],
+				},
+			],
+		},
+	};
+	await external.processQuery(async () => targets);
+	expect((await pending).revision).toBe(1);
+	const accepted = await api.createConversation({
+		schemaVersion: 1,
+		agentId,
+		idempotencyKey: "personal-create",
+		requestId: "personal-create",
+		traceId: "personal",
+	});
+	if (accepted.outcome !== "accepted")
+		throw new Error(`Personal create ${accepted.outcome}`);
+	const conversationId = accepted.result.conversationId;
+	const command = {
+		schemaVersion: 1 as const,
+		command: "message" as const,
+		conversationId,
+		text: "personal dispatch fixture",
+		idempotencyKey: "personal-message",
+		requestId: "personal-message",
+		traceId: "personal",
+	};
+	const message = await api.accept(command);
+	if (message.outcome !== "accepted")
+		throw new Error(`Personal message ${message.outcome}`);
+	const executionId = message.result.executionId;
+	const work = { executionId, itemId: `conversation:turn:${executionId}` };
+	expect(await api.accept(command)).toMatchObject({
+		outcome: "replayed",
+		result: message.result,
+	});
+	expect(
+		await client`select 1 from platform.session_sandbox_allocations where conversation_id=${conversationId}`,
+	).toHaveLength(0);
+	await waitForAvailableItem(work.itemId);
+	return {
+		agentId,
+		serviceId,
+		actor,
+		conversationId,
+		work,
+		external,
+		tx,
+		directory: targets.directory,
+	};
+}
+
+it("pins the accepted personal target and only reserves one submit across duplicate and reclaimed leases", async () => {
+	const { agentId, serviceId, actor, work, external, tx } =
+		await acceptPersonalTurn();
+	const store = open();
+	try {
+		const dispatchable = await store.findDispatchable({ limit: 5 });
+		expect(dispatchable.some((item) => item.itemId === work.itemId)).toBe(true);
+		const decision = await store.claim({
+			schemaVersion: 1,
+			itemId: work.itemId,
+			workerId: "personal-first",
+			leaseDurationMs: 30000,
+		});
+		if (decision.outcome !== "claimed")
+			throw new Error(`Expected personal claim, got ${decision.outcome}`);
+		const original = decision.claim;
+		expect(original.sandbox).toBeUndefined();
+		await expect(
+			external.personalExecutionBinding(work.executionId),
+		).resolves.toEqual({
+			ownerId: actor,
+			serviceId,
+			bindingRevision: 1,
+			serviceRevision: 1,
+			deviceRef: "device-a",
+			runtimeRef: "runtime-a",
+		});
+		const reserved = await Promise.all([
+			external.reservePersonalRuntimeSubmit(original),
+			external.reservePersonalRuntimeSubmit(original),
+		]);
+		expect(reserved.map((r) => r.firstSubmit).sort()).toEqual([false, true]);
+		expect(reserved[0]?.reservedAt).toBe(reserved[1]?.reservedAt);
+		expect(
+			await client`select status,personal_session_ref from platform.conversation_executions where execution_id=${work.executionId}`,
+		).toMatchObject([{ status: "unknown", personal_session_ref: null }]);
+		// The first POST's acknowledgement was lost. A replacement Worker may only query.
+		await client`update platform.outbox_items set lease_expires_at=clock_timestamp()- interval '1 second' where id=${work.itemId}`;
+		await client`insert into platform.external_service_versions(id,revision,url,credential,runtime_discovery)
+			values(${serviceId},2,'https://new.example.invalid','{}',true)`;
+		await client`update platform.external_services set revision=2, active=2 where id=${serviceId}`;
+		const reclaimed = await store.claim({
+			schemaVersion: 1,
+			itemId: work.itemId,
+			workerId: "personal-second",
+			leaseDurationMs: 30000,
+		});
+		if (reclaimed.outcome !== "claimed")
+			throw new Error(
+				`Expected reclaimed personal execution, got ${reclaimed.outcome}`,
+			);
+		await expect(
+			external.reservePersonalRuntimeSubmit(reclaimed.claim),
+		).resolves.toEqual({
+			firstSubmit: false,
+			sessionRef: null,
+			workspaceCwd: null,
+			reservedAt: reserved[0]?.reservedAt,
+		});
+		await expect(
+			external.recordPersonalRuntimeSession(original, {
+				sessionRef: "stale",
+				workspaceCwd: null,
+			}),
+		).rejects.toThrow(PersonalRuntimeForbidden);
+		await external.recordPersonalRuntimeSession(reclaimed.claim, {
+			sessionRef: "provider-session",
+			workspaceCwd: null,
+		});
+		await external.recordPersonalRuntimeSession(reclaimed.claim, {
+			sessionRef: "provider-session",
+			workspaceCwd: "/workspace",
+		});
+		await expect(
+			external.reservePersonalRuntimeSubmit(reclaimed.claim),
+		).resolves.toMatchObject({
+			firstSubmit: false,
+			sessionRef: "provider-session",
+			workspaceCwd: "/workspace",
+		});
+		await client`update platform.agent_personal_runtime_bindings set revision=2,owner_id=null,service_id=null,target=null where agent_id=${agentId}`;
+		await expect(
+			external.personalExecutionBinding(work.executionId),
+		).rejects.toThrow(PersonalRuntimeForbidden);
+		await expect(
+			external.reservePersonalRuntimeSubmit(reclaimed.claim),
+		).rejects.toThrow(PersonalRuntimeForbidden);
+	} finally {
+		await Promise.all([store.close(), external.close(), tx.close()]);
+	}
+});
+
+it("replays one personal answer in the owner's original Conversation after losing the submit receipt", async () => {
+	const { serviceId, actor, conversationId, work, external, tx, directory } =
+		await acceptPersonalTurn();
+	const store = open();
+	const eventTx = new PostgresConversationEventTransactionV1({ databaseUrl });
+	const events = createConversationEventUseCaseV1({ transaction: eventTx });
+	const query = new PostgresConversationQueryV1({ databaseUrl });
+	const context = {
+		schemaVersion: 1,
+		instanceId: serviceId,
+		subjectId: actor,
+		deviceRef: "device-a",
+		runtimeRef: "runtime-a",
+		conversationId,
+		executionId: work.executionId,
+	};
+	const request = vi.fn(async (path: string, _body?: unknown) => {
+		switch (path) {
+			case "/.well-known/agent-infra-adapter":
+				return {
+					schemaVersion: 1,
+					instanceId: serviceId,
+					capabilities: ["discovery", "execution"],
+				};
+			case "/v1/resources/query":
+				return directory;
+			case "/v1/executions":
+				throw new Error("Lost response after supplier accepted the operation");
+			case "/v1/executions/result":
+				return {
+					...context,
+					sessionRef: "fixture-session",
+					workspace: { status: "verified", cwd: "/fixture/workspace" },
+					status: "completed",
+					text: "personal fixture answer",
+				};
+			default:
+				throw new Error("Unexpected supplier request");
+		}
+	});
+	const runtimeHost = new FakeConversationRuntimeHostV1();
+	const hostedAuthorization = vi.fn(() => {
+		throw new Error("Unexpected hosted dispatch");
+	});
+	const dispatcher = createConversationDispatchUseCaseV1(
+		{
+			store,
+			events,
+			authorization: { authorize: hostedAuthorization },
+			runtimeHost,
+			personalRuntime: createPersonalRuntimeDispatch(
+				external,
+				async () => "allowed",
+				async (_binding, _signal, use) => use(request),
+				events,
+			),
+		},
+		{ retryDelayMs: 0 },
+	);
+	const dispatch = (workerId: string) =>
+		dispatcher.dispatch({
+			schemaVersion: 1,
+			itemId: work.itemId,
+			workerId,
+		});
+	try {
+		expect(await dispatch("personal-first")).toMatchObject({
+			outcome: "unknown",
+			retryScheduled: true,
+		});
+		expect(await dispatchState(work)).toMatchObject({
+			execution_status: "unknown",
+		});
+		await waitForAvailableItem(work.itemId);
+		expect(await dispatch("personal-resumed")).toMatchObject({
+			outcome: "accepted",
+		});
+		expect(await dispatch("personal-repeat")).toMatchObject({
+			outcome: "already_completed",
+		});
+		expect(
+			request.mock.calls.filter(([path]) => path.startsWith("/v1/executions")),
+		).toEqual([
+			["/v1/executions", { ...context, text: "personal dispatch fixture" }],
+			["/v1/executions/result", context],
+		]);
+		expect(hostedAuthorization).not.toHaveBeenCalled();
+		expect(runtimeHost.sideEffectCount()).toBe(0);
+		const scope = { actorId: actor, channelId: "web" };
+		const detail = await query.getExecution(
+			scope,
+			conversationId,
+			work.executionId,
+		);
+		const replay = await query.replay(scope, conversationId, undefined);
+		if (!detail || replay?.outcome !== "events")
+			throw new Error("Expected durable Conversation result");
+		expect(projectConversationExecutionV1(detail)).toMatchObject({
+			status: "completed",
+		});
+		for (const contents of [detail.events, replay.events]) {
+			expect(
+				contents.filter((e) => e.eventType === "text.delta"),
+			).toMatchObject([
+				{
+					conversationId,
+					executionId: work.executionId,
+					eventPayload: { type: "text.delta", text: "personal fixture answer" },
+				},
+			]);
+			expect(
+				contents.filter((e) => e.eventType === "execution.detail"),
+			).toMatchObject([
+				{
+					conversationId,
+					executionId: work.executionId,
+					eventPayload: { summary: "实际工作区 /fixture/workspace" },
+				},
+			]);
+		}
+		const other = { actorId: "other-user", channelId: "web" };
+		expect(
+			await query.getExecution(other, conversationId, work.executionId),
+		).toBeUndefined();
+		expect(
+			await query.replay(other, conversationId, undefined),
+		).toBeUndefined();
+	} finally {
+		await Promise.all([
+			query.close(),
+			eventTx.close(),
+			store.close(),
+			external.close(),
+			tx.close(),
+		]);
+	}
 });

@@ -201,6 +201,7 @@ beforeAll(async () => {
 		{ idx: 103, tag: "0103_personal_runtime_bindings" },
 		{ idx: 104, tag: "0104_agent_maintenance_directory" },
 		{ idx: 105, tag: "0105_scoped_template_publication_source" },
+		{ idx: 106, tag: "0106_personal_runtime_dispatch" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -489,6 +490,12 @@ describe("personal credential disable authority append", () => {
 				/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/,
 			),
 		}));
+		if (!expectedData.conversations)
+			throw new Error("Missing historical Conversation snapshot");
+		expectedData.conversations = expectedData.conversations.map((row) => ({
+			...(row as Record<string, unknown>),
+			personal_runtime_target: null,
+		}));
 		if (!expectedData.conversation_executions)
 			throw new Error("Missing historical Execution snapshot");
 		// #3640：逐字段保留旧记录，只增加未观测的终态时间 NULL。
@@ -499,6 +506,10 @@ describe("personal credential disable authority append", () => {
 				external_service_id: null,
 				external_service_revision: null,
 				queued_supplement_message_id: null,
+				personal_runtime_target: null,
+				personal_submit_fence: null,
+				personal_session_ref: null,
+				personal_workspace_ref: null,
 			}));
 		expect(withoutTypedPrincipal(after.data)).toEqual(expectedData);
 		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });

@@ -58,6 +58,7 @@ export interface OutboxRow {
 }
 
 export interface ConversationRow {
+	personal_runtime_target: unknown;
 	sandbox?: SessionSandboxBindingV1;
 	sandbox_ready: boolean;
 	id: string;
@@ -72,6 +73,8 @@ export interface ConversationRow {
 }
 
 export interface ExecutionRow {
+	personal_runtime_target: unknown;
+	personal_submit_fence: string | null;
 	sandbox_id: string | null;
 	execution_id: string;
 	conversation_id: string;

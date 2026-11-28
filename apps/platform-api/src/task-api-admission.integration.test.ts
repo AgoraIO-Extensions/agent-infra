@@ -171,6 +171,53 @@ afterAll(async () => {
 	await database?.stop();
 });
 describe("actual Bearer Task admission and original-transaction waiting cancellation", () => {
+	it("admits and replays a personal-device API task with no hosted Sandbox or model key", async () => {
+		await sql`update platform.agent_principal_grants set revoked_at=now() where principal_type='application'`;
+		await sql`delete from platform.agent_availability where agent_id=${configuration.agentId} and (target_type <> 'user' or target_id <> 'same-id')`;
+		await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${configuration.agentId},'same-id',now())`;
+		await sql`insert into platform.external_services(id,revision,active) values('personal-api-runtime',1,1)`;
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,runtime_discovery)
+			values('personal-api-runtime',1,'https://example.invalid','{}',true)`;
+		await sql`insert into platform.agent_personal_runtime_bindings(agent_id,revision,owner_id,service_id,target)
+			values(${configuration.agentId},1,'same-id','personal-api-runtime','{"deviceRef":"test-mac","runtimeRef":"test-codex"}')`;
+		const task = await submit("user", "personal-device-task");
+		expect(await submit("user", "personal-device-task")).toEqual(task);
+		expect(
+			await sql`select e.personal_runtime_target->>'ownerId' as owner, e.personal_runtime_target=c.personal_runtime_target as pinned,
+			e.sandbox_id,e.relay_key_id,e.model_option_id,o.payload->>'executionId'=e.execution_id as queued
+			from platform.conversation_executions e join platform.conversations c on c.id=e.conversation_id
+			join platform.outbox_items o on o.id='conversation:turn:'||e.execution_id where e.execution_id=${task.executionId}`,
+		).toEqual([
+			{
+				owner: "same-id",
+				pinned: true,
+				sandbox_id: null,
+				relay_key_id: null,
+				model_option_id: null,
+				queued: true,
+			},
+		]);
+		const nextTurn = await request(
+			`/api/v1/agents/${configuration.agentId}/tasks`,
+			"user",
+			{
+				schemaVersion: 1,
+				conversationId: task.conversationId,
+				text: "second fixture turn",
+			},
+			"personal-continuation",
+		);
+		expect(nextTurn.status).toBe(404);
+		expect(
+			await sql`select execution_id from platform.conversation_executions where conversation_id=${task.conversationId}`,
+		).toEqual([{ execution_id: task.executionId }]);
+		const separate = await submit("user", "separate-personal-task");
+		expect(separate.conversationId).not.toBe(task.conversationId);
+		expect(separate.executionId).not.toBe(task.executionId);
+		expect((await request(path(task), "user")).status).toBe(200);
+		expect((await request(path(task), "application")).status).toBe(404);
+	});
+
 	it.each([
 		"current",
 		"republished",
