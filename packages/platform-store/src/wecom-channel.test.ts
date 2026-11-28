@@ -3179,6 +3179,7 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 			// 有效期只剩最后 30 秒：交给终态回复定稿，不再列出。
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '29 seconds' where id=${receipt.receiptId}`;
 			expect(await owner.progressCandidates()).toEqual([]);
+			expect(await owner.reserveStreamFrame(changed)).toBeNull();
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '5 minutes' where id=${receipt.receiptId}`;
 			// 持有者切换：旧持有者的迟到帧不被采用，新持有者重投改绑后从已持久的序号之后继续。
 			await sql`update platform.wecom_connections set holder_id='progress-other',fence=31 where bot_id=${message.providerId}`;
@@ -3202,12 +3203,31 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 			// 进入终态回复后不再发进度帧。
 			await completeWecomExecutionFixture(sql, receipt.executionId);
 			expect(await other.progressCandidates()).toEqual([]);
+			expect(await other.reserveStreamFrame(rebound)).toBeNull();
 			const terminal = await other.claim();
 			expect(terminal?.receiptId).toBe(receipt.receiptId);
 			expect(await other.reserveStreamFrame(rebound)).toBeNull();
 			const [persisted] =
 				await sql`select stream_frame_seq from platform.wecom_receipts where id=${receipt.receiptId}`;
 			expect(persisted?.stream_frame_seq).toBe(3);
+
+			const cancelled = await accepted("cancelled_progress_sender", other, {
+				...fence,
+				holderId: "progress-other",
+				fence: 31,
+			});
+			const [waiting] = await other.progressCandidates();
+			if (!waiting || waiting.executionId !== cancelled.executionId)
+				throw new Error("Expected pending progress for the second execution");
+			await sql`update platform.conversation_executions set status='cancelled' where execution_id=${cancelled.executionId}`;
+			expect(await other.reserveStreamFrame(waiting)).toBeNull();
+			expect(
+				await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${cancelled.receiptId}`,
+			).toEqual([{ delivery_status: "pending", stream_frame_seq: 0 }]);
+			expect(await other.claim()).toMatchObject({
+				receiptId: cancelled.receiptId,
+				executionStatus: "cancelled",
+			});
 		} finally {
 			await owner.close();
 			await other.close();

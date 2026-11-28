@@ -1367,17 +1367,22 @@ export class PostgresWecomChannelV1
 			...thinkingClaim(thinking),
 		};
 	}
-	/**
-	 * #3377：发送一帧之前持久化下一个帧序号（工程 Spec §14.2.4）。回执仍未进入终态回复、未过期、
-	 * 回复路由未被重投改绑，且长连接持有者租约与隔离令牌仍属于当前 Worker 时才递增；否则返回 null。
-	 */
+	/** 预留进度帧时复核原执行仍在处理、终态回复窗口尚未开始，以及回执路由和连接租约仍有效。 */
 	async reserveStreamFrame(
 		candidate: WecomProgressCandidateV1,
 	): Promise<number | null> {
 		if (!this.#connectionHolderId) return null;
 		const [row] = await this.#sql<
 			{ stream_frame_seq: number }[]
-		>`update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1 where r.id=${candidate.receiptId} and r.delivery_status='pending' and r.reply_handle=${candidate.replyHandle} and r.expires_at>now() and r.connection_bot_id is not null and exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp()) returning r.stream_frame_seq`;
+		>`update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1
+			from platform.conversation_executions e
+			where r.id=${candidate.receiptId} and r.execution_id=${candidate.executionId}
+				and e.execution_id=r.execution_id and e.status in ('submitted','processing','unknown')
+				and r.delivery_status='pending' and r.reply_handle=${candidate.replyHandle}
+				and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
+				and exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id
+					and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())
+			returning r.stream_frame_seq`;
 		return row ? row.stream_frame_seq : null;
 	}
 	async prepare(
