@@ -9,7 +9,7 @@ const workflow = "prepare-preview-images.yml";
 const sha40 = /^[a-f0-9]{40}$/u;
 const receiptLimit = 64 * 1024;
 
-type Run = { id: number; run_attempt: number; name: string; head_sha: string; run_started_at: string };
+type Run = { id: number; run_attempt: number; head_sha: string; run_started_at: string };
 type Step = { name: string; status: string; conclusion: string | null };
 type Job = Step & {
 	run_id: number; run_attempt: number; head_sha: string; started_at: string; completed_at: string; steps: Step[];
@@ -79,7 +79,7 @@ export function priorPublishedDigest(env: NodeJS.ProcessEnv, work: string, image
 		for (const run of runs) {
 			try {
 				if (!positiveInteger(run.id) || !positiveInteger(run.run_attempt) || String(run.id) === env.GITHUB_RUN_ID ||
-					run.name !== "Prepare preview images" || validatePreviewRun(run, String(run.id), String(run.run_attempt)) !== mainSha) continue;
+					validatePreviewRun(run, String(run.id), String(run.run_attempt)) !== mainSha) continue;
 				const path = `actions/runs/${run.id}`;
 				const jobs = list<Job>(path + "/jobs?filter=all&per_page=100", "jobs");
 				const plan = successfulJob(jobs, run, "plan", "Require protected main");

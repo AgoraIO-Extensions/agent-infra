@@ -47,7 +47,7 @@ function actionsHistory(root, image, edit) {
 	const history = {
 		run: {
 			id: 42,
-			name: "Prepare preview images",
+			name: "preview-images | p1",
 			display_title: "preview-images | p1",
 			path: workflow,
 			repository: { full_name: repo },
@@ -270,7 +270,7 @@ test("fresh amd64 preview uses a frozen Git context and yields a mirrorable dige
 	assert.ok(trace.every((call) => call.tool !== "gh"));
 });
 
-test("a successful protected run reuses the published digest from the image job's actual attempt", (t) => {
+test("a protected run returning its display title as name reuses the digest from the actual image job attempt", (t) => {
 	const result = run(t, "present");
 	assert.equal(result.status, 0, result.output);
 	assert.equal(result.receipt.status, "present");

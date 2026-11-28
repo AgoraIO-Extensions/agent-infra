@@ -24,7 +24,7 @@ permissions:
   contents: read
 concurrency:
   group: >-
-    ${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow_run.name == 'Prepare preview images' && format('mirror-preview-{0}', github.event.workflow_run.id) || 'mirror-images' }}
+    ${{ github.event_name == 'workflow_dispatch' && format('mirror-manual-{0}', github.run_id) || github.event.workflow_run.path == '.github/workflows/publish-images.yml' && 'mirror-images' || format('mirror-preview-{0}', github.event.workflow_run.id) }}
   cancel-in-progress: false
 jobs:
   mirror:
@@ -34,8 +34,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      (github.event.workflow_run.name != 'Prepare preview images' ||
-      (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))
+      (github.event.workflow_run.path == '.github/workflows/publish-images.yml' ||
+      (github.event.workflow_run.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))
     runs-on: agent-infra-mirror
     timeout-minutes: 90
     environment: internal-registry-mirror
