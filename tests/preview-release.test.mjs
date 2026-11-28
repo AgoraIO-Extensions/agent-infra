@@ -214,7 +214,9 @@ esac\n`,
 				return { workflow_run_id: 71 };
 			}
 			if (path.startsWith("actions/workflows/61/runs?"))
-				return paginate ? [{ workflow_runs: [] }, { workflow_runs: prior }] : { workflow_runs: [] };
+				return paginate
+					? [{ workflow_runs: [] }, { workflow_runs: prior }]
+					: { workflow_runs: [] };
 			if (path.startsWith("actions/workflows/62/runs?"))
 				return [{ workflow_runs: mirrors }];
 			assert(replies.has(path), "unexpected request: " + path);
@@ -329,8 +331,16 @@ test("a fresh runner waits for an identifiable queued child before issuing anoth
 
 test("the automatic mirror job takes its upstream identity from the workflow_run event", () => {
 	const workflow = readFileSync(".github/workflows/mirror-images.yml", "utf8");
-	assert(workflow.includes("github.event.workflow.path == '.github/workflows/prepare-preview-images.yml'"));
-	assert(workflow.includes("format('mirror preview {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'mirror'"));
+	assert(
+		workflow.includes(
+			"github.event.workflow.path == '.github/workflows/prepare-preview-images.yml'",
+		),
+	);
+	assert(
+		workflow.includes(
+			"format('mirror preview {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'mirror'",
+		),
+	);
 });
 
 for (const status of ["completed", "in_progress"]) {
@@ -414,9 +424,20 @@ test("a delayed mirror of the previous prepare attempt cannot shadow the current
 	const stale = { ...f.mirror, id: 80, conclusion: "cancelled" };
 	f.mirrors.unshift(stale);
 	f.replies.set("actions/runs/80/attempts/1", stale);
-	f.replies.set("actions/runs/80/attempts/1/jobs?per_page=100", [{
-		total_count: 1, jobs: [{ ...f.mirrorJob, run_id: 80, name: "mirror preview 71 attempt 1", conclusion: "skipped", steps: [] }],
-	}]);
+	f.replies.set("actions/runs/80/attempts/1/jobs?per_page=100", [
+		{
+			total_count: 1,
+			jobs: [
+				{
+					...f.mirrorJob,
+					run_id: 80,
+					name: "mirror preview 71 attempt 1",
+					conclusion: "skipped",
+					steps: [],
+				},
+			],
+		},
+	]);
 	await f.execute();
 	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.attempt, 2);
 });
@@ -539,8 +560,20 @@ for (const [label, change, error] of [
 		},
 		/PREVIEW_MIRROR_RECEIPT_INVALID/,
 	],
-	["other upstream run", (f) => { f.mirrorJob.name = "mirror preview 72 attempt 1"; }, /PREVIEW_MIRROR_JOB_INVALID/],
-	["other upstream attempt", (f) => { f.mirrorJob.name = "mirror preview 71 attempt 2"; }, /PREVIEW_MIRROR_JOB_INVALID/],
+	[
+		"other upstream run",
+		(f) => {
+			f.mirrorJob.name = "mirror preview 72 attempt 1";
+		},
+		/PREVIEW_MIRROR_JOB_INVALID/,
+	],
+	[
+		"other upstream attempt",
+		(f) => {
+			f.mirrorJob.name = "mirror preview 71 attempt 2";
+		},
+		/PREVIEW_MIRROR_JOB_INVALID/,
+	],
 	[
 		"wrong mirror attempt artifact",
 		(f) => {
@@ -679,7 +712,12 @@ const args = process.argv.slice(2);
 		a.size_in_bytes = bytes.length;
 	}
 	saveResponses();
-	const run = () => spawnSync(process.execPath, [...process.execArgv, "deploy/ack/preview-release.ts", f.output], { env: f.env, encoding: "utf8" });
+	const run = () =>
+		spawnSync(
+			process.execPath,
+			[...process.execArgv, "deploy/ack/preview-release.ts", f.output],
+			{ env: f.env, encoding: "utf8" },
+		);
 	const result = run();
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(JSON.parse(readFileSync(join(dir, "dispatch"), "utf8")), {
