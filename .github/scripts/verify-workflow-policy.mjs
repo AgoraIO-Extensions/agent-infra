@@ -200,12 +200,14 @@ function validateDeployProduction(errors, workflows) {
   const preview = workflows["deploy-preview.yml"];
   if (!isDeepStrictEqual(preview, {
     name: "Preview status", "run-name": "${{ github.event_name }} | deploy-preview | status",
-    on: {workflow_dispatch: null}, permissions: {}, concurrency: {group: "status-preview-p1", "cancel-in-progress": false},
+    on: {workflow_dispatch: {inputs: {check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false}}}},
+    permissions: {}, concurrency: {group: "status-preview-p1", "cancel-in-progress": false},
     jobs: {status: {
       if: DEPLOY_ADMISSION + " && github.ref_protected", "runs-on": DEPLOY_RUNNER, environment: "preview",
       "timeout-minutes": 10, permissions: {"id-token": "write"},
       steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"},
-        {name: "Read p1 status", env: {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE}, run: "exec node deploy/ack/preview-status.ts status"}],
+        {name: "Read p1 status or check access", env: {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE,
+          PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'}],
     }},
   })) errors.push("Preview status must read only named p1 objects from trusted protected main with preview OIDC");
   const deploy = workflows["deploy-production.yml"];

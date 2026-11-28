@@ -2,6 +2,11 @@ name: Preview status
 run-name: ${{ github.event_name }} | deploy-preview | status
 on:
   workflow_dispatch:
+    inputs:
+      check_access:
+        description: Check the preview identity's slot and isolation permissions
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   group: status-preview-p1
@@ -45,7 +50,8 @@ jobs:
           echo "$runner_node" >> "$GITHUB_PATH"
       - name: Install kubectl
         run: bash deploy/ack/install-deploy-tools.sh kubectl
-      - name: Read p1 status
+      - name: Read p1 status or check access
         env:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
-        run: exec node deploy/ack/preview-status.ts status
+          PREVIEW_QUERY: ${{ inputs.check_access && 'access' || 'status' }}
+        run: exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"

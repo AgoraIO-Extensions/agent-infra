@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFile,
 	chmod,
@@ -57,9 +57,30 @@ it("gives a native Skill call the exact published Read when a user asks for a de
 		});
 		await writeFile(join(root, ".agents", "sha256"), "d".repeat(64));
 		const marker = "QA_WEEKLY_BODY_4614";
+		const reference = "栏目.txt";
+		const resource = join(
+			root,
+			".agents",
+			"skills",
+			"weekly-report",
+			reference,
+		);
+		await writeFile(resource, marker);
+		await writeFile(
+			join(root, ".agents", "claude-references.json"),
+			JSON.stringify({
+				viewDigest: "d".repeat(64),
+				resources: [
+					[
+						`weekly-report/${reference}`,
+						createHash("sha256").update(marker).digest("hex"),
+					],
+				],
+			}),
+		);
 		await writeFile(
 			file,
-			`---\nname: weekly-report\ndescription: 每周周报格式\n---\n${marker}\n`,
+			`---\nname: weekly-report\ndescription: 每周周报格式\n---\nSee [report headings](${reference}).\n`,
 		);
 		const authorize = vi.fn(
 			async (action: RuntimeExternalActionAuthorization) => {
@@ -135,8 +156,9 @@ it("gives a native Skill call the exact published Read when a user asks for a de
 			"",
 			[{ id: "toolu_weekly_read", name: "Read", input: readInput }],
 		);
-		const last = await request(2);
-		expect(JSON.stringify(last.body.messages)).toContain(marker);
+		const afterEntry = await request(2);
+		expect(JSON.stringify(afterEntry.body.messages)).toContain(reference);
+		expect(JSON.stringify(afterEntry.body.messages)).not.toContain(marker);
 		expect(authorize).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({
 				kind: "tool",
@@ -144,6 +166,34 @@ it("gives a native Skill call the exact published Read when a user asks for a de
 				nativeSessionRef: result.nativeSessionRef,
 				executionId: command.executionId,
 			}),
+		);
+		completeClaudeToolUses(
+			afterEntry.response,
+			"msg_read_heading",
+			String(afterEntry.body.model),
+			"",
+			[
+				{
+					id: "toolu_weekly_reference",
+					name: "Read",
+					input: { file_path: resource },
+				},
+			],
+		);
+		const last = await request(3);
+		expect(JSON.stringify(last.body.messages)).toContain(marker);
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(authorize).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({
+				kind: "tool",
+				toolId: "Read",
+				nativeSessionRef: result.nativeSessionRef,
+				executionId: command.executionId,
+			}),
+		);
+		expect(authorize.mock.calls[1]?.[0].operationRef).not.toBe(
+			authorize.mock.calls[0]?.[0].operationRef,
 		);
 		completeClaudeResponse(
 			last.response,
@@ -171,6 +221,9 @@ it("gives a native Skill call the exact published Read when a user asks for a de
 		).toEqual([
 			["Skill", "started", "sandbox-local"],
 			["Skill", "completed", "sandbox-local"],
+			["Read", "intent", undefined],
+			["Read", "started", undefined],
+			["Read", "completed", undefined],
 			["Read", "intent", undefined],
 			["Read", "started", undefined],
 			["Read", "completed", undefined],

@@ -10,6 +10,7 @@ import {
 	event,
 	history,
 } from "../src/features/conversation/conversation-test-fixtures";
+import { controlledFileLimits, isFileLimitsRequest } from "./file-limits";
 import {
 	expectFocusableBusy,
 	expectFocusHeld,
@@ -87,22 +88,13 @@ async function artifactFixture(page: Page, { sandboxCard = false } = {}) {
 		},
 	});
 	const imageFileLimits = {
-		schemaVersion: 1,
-		declaration: {
-			schemaVersion: 1,
-			scope: "agent" as const,
-			revision: 1,
-			expiresAt: "2099-01-01T00:00:00Z",
-			mediaTypes: ["image/png", "text/plain"] as const,
-			maxBytes: 10 * 1024 * 1024,
-			updatedAt: "2026-01-01T00:00:00Z",
-			updatedBy: "controlled-employee",
-		},
+		...controlledFileLimits(),
+		mediaTypes: ["image/png", "text/plain"],
 	};
 	await page.route(/\/api\/v[12]\//, async (route) => {
 		const request = route.request();
 		const path = new URL(request.url()).pathname;
-		if (path.endsWith("/file-limits"))
+		if (isFileLimitsRequest(request.method(), path))
 			return route.fulfill({ json: imageFileLimits });
 		if (path === "/api/v1/session")
 			return route.fulfill({

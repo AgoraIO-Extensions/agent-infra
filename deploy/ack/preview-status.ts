@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 
+import { previewDeployments, reviewPreviewAccess } from "./preview-access.ts";
+
 const namespace = "agent-infra-preview-p1";
 const secretName = "preview-slot-status";
-const deployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web", "agent-infra-directory"];
 
 type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; generation?: number };
 type Resource = { metadata: ObjectMetadata; data?: Record<string, string>; spec?: { replicas?: number }; status?: { readyReplicas?: number; observedGeneration?: number } };
@@ -27,12 +28,13 @@ export function previewRun(runId: unknown, attempt: unknown): { runId: string; a
 
 export function main(phase: string, env: NodeJS.ProcessEnv) {
 	const audience = env.KUBERNETES_OIDC_AUDIENCE;
-	if (phase !== "status" || !audience || !/^[\w.:-]{1,128}$/u.test(audience) || !env.RUNNER_TEMP)
+	if ((phase !== "status" && phase !== "access") || !audience || !/^[\w.:-]{1,128}$/u.test(audience) || !env.RUNNER_TEMP)
 		throw new Error("PREVIEW_STATUS_CONFIGURATION_INVALID");
 	const dir = mkdtempSync(join(env.RUNNER_TEMP, "preview-status-"));
 	const config = join(dir, "kubeconfig");
 	try {
 		writeFileSync(config, oidcKubeconfig(audience, fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url)), "/etc/agent-infra/kube-ca/ca.crt"), { mode: 0o600 });
+		if (phase === "access") return reviewPreviewAccess(config, env);
 		function get(...args: string[]): Resource | undefined {
 			const result = spawnSync("kubectl", ["--kubeconfig", config, "--request-timeout=15s", "get", ...args], { env, timeout: 60_000, encoding: "utf8" });
 			if (result.status !== 0) throw new Error();
@@ -83,7 +85,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const workloads: Record<string, { ready: number; desired: number }> = {};
 		let complete = true;
 		try {
-			for (const name of [...deployments, "agent-infra-postgres"]) {
+			for (const name of [...previewDeployments, "agent-infra-postgres"]) {
 				const resource = name === "agent-infra-postgres" ? "statefulsets" : "deployments";
 				const live = get("--raw", "/apis/apps/v1/namespaces/" + namespace + "/" + resource + "/" + name + "/status");
 				const desired = live?.spec?.replicas;
@@ -126,9 +128,10 @@ if (import.meta.main || (process.argv[1] && import.meta.url === pathToFileURL(pr
 	try {
 		const receipt = main(process.argv[2] ?? "", process.env);
 		console.log(JSON.stringify(receipt));
+		if ("passed" in receipt && !receipt.passed) process.exitCode = 1;
 		if (process.env.GITHUB_STEP_SUMMARY) {
 			const result = JSON.stringify(receipt, null, 2).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-			const links = receipt.sourceRun && receipt.commit ? "[来源部署运行](" + receipt.sourceRun + ") · [源提交](" + receipt.commit + ")\n\n" : "";
+			const links = "sourceRun" in receipt && receipt.sourceRun && receipt.commit ? "[来源部署运行](" + receipt.sourceRun + ") · [源提交](" + receipt.commit + ")\n\n" : "";
 			appendFileSync(process.env.GITHUB_STEP_SUMMARY, links + "<pre>" + result + "</pre>\n");
 		}
 	} catch {

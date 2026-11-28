@@ -29,13 +29,23 @@ interface Secret {
 	data: { release: string };
 }
 
-type Kubectl = (args: string[], input?: string) => string;
+export type Kubectl = (args: string[], input?: string) => string;
 
-type Target = {
+export type Target = {
 	release: string;
 	workloadNamespace: string;
 	historyNamespace: string;
 };
+
+export type RetainedObject = {
+	resource: string;
+	namespace: string;
+	name: string;
+	hook: boolean;
+	deployed: boolean;
+};
+
+type VisitObject = (object: RetainedObject) => void;
 
 const digest = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
@@ -50,7 +60,10 @@ function labels(metadata: Secret["metadata"]) {
 
 // Use API discovery for the kinds actually stored, including installed CRDs.
 function discoverScopes(kubectl: Kubectl) {
-	const cache = new Map<string, Map<string, boolean>>();
+	const cache = new Map<
+		string,
+		Map<string, { namespaced: boolean; resource: string }>
+	>();
 	return (version: string, kind: string) => {
 		requireValue(
 			typeof version === "string" &&
@@ -71,7 +84,13 @@ function discoverScopes(kubectl: Kubectl) {
 					!resource.name.includes("/") &&
 					typeof resource.namespaced === "boolean"
 				) {
-					kinds.set(resource.kind, resource.namespaced);
+					const group = version.includes("/")
+						? "." + version.split("/")[0]
+						: "";
+					kinds.set(resource.kind, {
+						namespaced: resource.namespaced,
+						resource: resource.name + group,
+					});
 				}
 			}
 			cache.set(version, kinds);
@@ -86,6 +105,9 @@ function manifest(
 	text: string,
 	target: Target,
 	scope: ReturnType<typeof discoverScopes>,
+	onObject?: (
+		identity: Pick<RetainedObject, "resource" | "namespace" | "name">,
+	) => void,
 ) {
 	requireValue(typeof text === "string", "MANIFEST_INVALID");
 	// Keep untouched documents verbatim. Use the Helm/Kubernetes YAML document separator.
@@ -103,7 +125,7 @@ function manifest(
 			);
 			const meta = doc.get("metadata", true);
 			requireValue(isMap(meta) && meta.get("name"), "RESOURCE_INVALID");
-			const scoped = scope(
+			const { namespaced: scoped, resource } = scope(
 				String(doc.get("apiVersion")),
 				String(doc.get("kind")),
 			);
@@ -113,6 +135,20 @@ function manifest(
 					(typeof namespace === "string" && namespace.length > 0 && scoped),
 				"RESOURCE_NAMESPACE_INVALID",
 			);
+			if (onObject) {
+				const name = meta.get("name");
+				requireValue(
+					typeof name === "string" && name.length,
+					"RESOURCE_INVALID",
+				);
+				onObject({
+					resource,
+					namespace: scoped
+						? String(namespace ?? target.workloadNamespace)
+						: "",
+					name,
+				});
+			}
 			// Edit only the namespace scalar and insertion point. Release manifests may contain
 			// large integers, Secrets and literal blocks that must survive byte-for-byte.
 			let output = part;
@@ -161,6 +197,7 @@ function targetRecord(
 	source: Secret,
 	target: Target,
 	scope: ReturnType<typeof discoverScopes>,
+	visit?: VisitObject,
 ) {
 	const { name, namespace, labels: tags } = source.metadata;
 	const revision = Number(tags?.version);
@@ -183,7 +220,8 @@ function targetRecord(
 		"SOURCE_RECORD_INVALID",
 	);
 	requireValue(
-		["deployed", "failed", "superseded", "uninstalled"].includes(status),
+		typeof status === "string" &&
+			["deployed", "failed", "superseded", "uninstalled"].includes(status),
 		"SOURCE_REVISION_NOT_SETTLED",
 	);
 	const packed = Buffer.from(
@@ -215,9 +253,13 @@ function targetRecord(
 		"RELEASE_IDENTITY_INVALID",
 	);
 	release.namespace = target.historyNamespace;
-	release.manifest = manifest(release.manifest, target, scope);
+	const collect = (hook: boolean) =>
+		visit &&
+		((identity: Pick<RetainedObject, "resource" | "namespace" | "name">) =>
+			visit({ ...identity, hook, deployed: status === "deployed" }));
+	release.manifest = manifest(release.manifest, target, scope, collect(false));
 	for (const hook of release.hooks ?? [])
-		hook.manifest = manifest(hook.manifest, target, scope);
+		hook.manifest = manifest(hook.manifest, target, scope, collect(true));
 	const encoded = gzipSync(JSON.stringify(release)).toString("base64");
 	requireValue(
 		Buffer.byteLength(encoded) <= 1024 * 1024,
@@ -244,6 +286,7 @@ export function copyHistory(
 	kubectl: Kubectl,
 	target: Target,
 	approved?: string,
+	visit?: VisitObject,
 ) {
 	const { release, workloadNamespace, historyNamespace } = target;
 	const dnsLabel = /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/;
@@ -285,7 +328,9 @@ export function copyHistory(
 			.filter(
 				(n) => n.startsWith(prefix) && /^\d+$/.test(n.slice(prefix.length)),
 			)
-			.map((n) => targetRecord(read(workloadNamespace, n), target, scope))
+			.map((n) =>
+				targetRecord(read(workloadNamespace, n), target, scope, visit),
+			)
 			.sort((a, b) => a.revision - b.revision);
 		requireValue(records.length, "SOURCE_HISTORY_EMPTY");
 		const pending = new Map(

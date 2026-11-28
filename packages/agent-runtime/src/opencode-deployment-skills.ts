@@ -19,7 +19,7 @@ export function openOpenCodeDeploymentSkills(
 	// OpenCode 1.19.0 ships this Skill even when a disk entry shadows it in Skill.all().
 	return openPublishedDeploymentSkills({
 		...input,
-		includeReferences: true,
+		includeReferences: "opencode",
 		bundledNames: ["customize-opencode"],
 	});
 }
