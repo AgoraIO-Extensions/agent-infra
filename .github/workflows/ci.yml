@@ -40,6 +40,7 @@ jobs:
       web: ${{ steps.scope.outputs.web }}
       runtime: ${{ steps.scope.outputs.runtime }}
       workload: ${{ steps.scope.outputs.workload }}
+      codex_boundary: ${{ steps.scope.outputs.codex_boundary }}
       images: ${{ steps.scope.outputs.images }}
     steps:
       - name: Checkout repository
@@ -202,6 +203,10 @@ jobs:
                 esac
               done <<< "$files"
             fi
+          fi
+          # The release rehearsal runs when its inputs or driver change in a PR.
+          if grep -Eq '^(deploy/kind/codex-boundary-|apps/platform-worker/src/codex-boundary-render\.kind\.test\.ts$)' <<< "${files:-}"; then
+            echo 'codex_boundary=true' >> "$GITHUB_OUTPUT"
           fi
           {
             echo "source=$source"
@@ -1110,7 +1115,7 @@ jobs:
     needs: [ci-exemption, changes]
     if: ${{ !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.changes.result != 'success' || github.event_name == 'push' || needs.changes.outputs.workload == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: ${{ needs.changes.outputs.codex_boundary == 'true' && 40 || 25 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1153,6 +1158,7 @@ jobs:
         env:
           WORKLOAD_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           WORKLOAD_KIND_EVIDENCE_DIR: ${{ runner.temp }}/workload-host-evidence
+          WORKLOAD_KIND_CODEX_BOUNDARY: ${{ needs.changes.outputs.codex_boundary }}
         run: bash deploy/kind/workload.sh
       - name: Upload default Host configuration evidence
         if: always()

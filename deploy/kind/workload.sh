@@ -105,3 +105,6 @@ export WORKLOAD_KIND_TEST=1
 pnpm --filter @agent-infra/platform-worker exec vitest run src/workload.kind.test.ts
 export WORKLOAD_KIND_SESSION_TEST=1
 pnpm --filter @agent-infra/platform-worker exec vitest run src/session-workload.kind.test.ts
+if [[ ${WORKLOAD_KIND_CODEX_BOUNDARY:-} == true ]]; then
+  bash deploy/kind/codex-boundary-release.sh "$state_dir" "$cluster_name"
+fi

@@ -75,6 +75,14 @@ test("PR Web changes retain their lanes and images without main-only Worker chan
   assert.equal(result.output, "source=true\nweb=true\nruntime=false\nworkload=false\nimages=web,agent-runtime-host\n");
 });
 
+test("changes to the Codex release rehearsal run it in Workload kind", async () => {
+  for (const changedPath of ["deploy/kind/codex-boundary-release.sh", "apps/platform-worker/src/codex-boundary-render.kind.test.ts"]) {
+    const result = await runScopeStep({ changedPath });
+    assert.match(result.output, /^codex_boundary=true$/m);
+    assert.match(result.output, /^workload=true$/m);
+  }
+});
+
 test("main pushes retain full validation regardless of PR path scope", async () => {
   const result = await runScopeStep({ event: "push" });
   assert.equal(result.output, `source=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);
