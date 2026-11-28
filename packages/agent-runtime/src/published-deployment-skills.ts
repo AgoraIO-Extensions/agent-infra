@@ -4,6 +4,7 @@ import { open, readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { parseDocument } from "yaml";
+import { z } from "zod";
 import type {
 	RuntimeExternalActionAuthorization,
 	RuntimeExternalActionAuthorizer,
@@ -61,13 +62,52 @@ async function readEntry(path: string, includeMetadata = false) {
 
 type Entry = Readonly<{ name: string; description: string; path: string }>;
 
-/** Only regular entry files in the trusted Session projection can become native read targets. */
+const referenceInventory = z.object({
+	viewDigest: z.string().regex(/^[a-f0-9]{64}$/),
+	resources: z.array(z.tuple([z.string(), z.string().regex(/^[a-f0-9]{64}$/)])),
+});
+
+/** The Session publisher owns this inventory. An older projection contains only Skill entries. */
+async function openReferences(skills: string, viewDigest: string | undefined) {
+	const references = new Map<string, { entryPath: string; digest: string }>();
+	const file = join(skills, "..", "opencode-references.json");
+	const canonical = await realpath(file).catch(
+		(error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		},
+	);
+	if (!canonical) return references;
+	if (canonical !== file) throw unavailable();
+	const inventory = referenceInventory.parse(
+		JSON.parse(await readFile(file, "utf8")),
+	);
+	if (inventory.viewDigest !== viewDigest) throw unavailable();
+	for (const [relativePath, digest] of inventory.resources) {
+		const parts = relativePath.split("/");
+		const folder = parts[0];
+		if (
+			!folder ||
+			parts.length < 2 ||
+			parts.some((part) => !part || part === "." || part === "..")
+		)
+			throw unavailable();
+		const path = join(skills, relativePath);
+		const entryPath = join(skills, folder, "SKILL.md");
+		if (path === entryPath || references.has(path)) throw unavailable();
+		references.set(path, { entryPath, digest });
+	}
+	return references;
+}
+
+/** Only files bound to the trusted Session projection can become native read targets. */
 export async function openPublishedDeploymentSkills(input: {
 	root: string;
 	scope: string;
 	sessionScope: string;
 	hub?: RuntimeFilesystemSkillDirectoryV1;
 	bundledNames: Iterable<string>;
+	includeReferences?: boolean;
 }) {
 	if (input.scope !== input.sessionScope) throw denied();
 	const skills = join(input.root, ".agents", "skills");
@@ -122,6 +162,9 @@ export async function openPublishedDeploymentSkills(input: {
 			continue;
 		byPath.set(path, { name, description, path, digest });
 	}
+	const references = input.includeReferences
+		? await openReferences(skills, frozenDigest)
+		: undefined;
 	const assertUnambiguous = (name?: string) => {
 		if (name === undefined ? conflicts.size > 0 : conflicts.has(name))
 			throw new RuntimeHostError(
@@ -138,9 +181,18 @@ export async function openPublishedDeploymentSkills(input: {
 	return {
 		entries,
 		conflictingNames: [...conflicts],
+		...(references
+			? {
+					entryForReference(path: string) {
+						const ref = references.get(path);
+						return ref && byPath.get(ref.entryPath);
+					},
+				}
+			: {}),
 		assertUnambiguous,
 		async verifyRead(path: string) {
-			const entry = byPath.get(path);
+			const reference = references?.get(path);
+			const entry = byPath.get(reference?.entryPath ?? path);
 			if (!entry) throw denied();
 			assertUnambiguous(entry.name);
 			if (input.hub?.findSkills().some((skill) => skill.name === entry.name))
@@ -152,7 +204,8 @@ export async function openPublishedDeploymentSkills(input: {
 			if (
 				(await realpath(receipt)) !== receipt ||
 				(await readFile(receipt, "utf8")) !== frozenDigest ||
-				(await readEntry(path)).digest !== entry.digest
+				(await readEntry(entry.path)).digest !== entry.digest ||
+				(reference && (await readEntry(path)).digest !== reference.digest)
 			)
 				throw denied();
 		},
@@ -183,7 +236,7 @@ export function publishedDeploymentReadActions(
 		source: ReturnType<typeof session>;
 		fact: Extract<RuntimeOperationFactV2, { kind: "tool" }>;
 		revalidate: () => void;
-		finished: boolean;
+		finished?: "completed" | "failed" | "unknown";
 	};
 	const calls = new Map<string, Read>();
 	const announced = new Map<string, Read>();
@@ -225,7 +278,6 @@ export function publishedDeploymentReadActions(
 		revalidate: () => {
 			throw denied();
 		},
-		finished: false,
 	});
 	const finishTool = async (
 		id: string,
@@ -235,7 +287,7 @@ export function publishedDeploymentReadActions(
 		if (!call || call.finished) return;
 		const phase =
 			outcome === "completed" && !call.startedAt ? "unknown" : outcome;
-		call.finished = true;
+		call.finished = phase;
 		await call.source.recordOperationFact?.({
 			...call.fact,
 			phase,
@@ -281,7 +333,10 @@ export function publishedDeploymentReadActions(
 			commands?: readonly { name: string }[],
 		) {
 			const source = session();
-			const entry = directory.entries.find((entry) => entry.path === path);
+			const referenceOwner = directory.entryForReference?.(path);
+			const entry =
+				referenceOwner ??
+				directory.entries.find((entry) => entry.path === path);
 			if (
 				!source.ordinaryTurn ||
 				!source.recordOperationFact ||
@@ -293,6 +348,16 @@ export function publishedDeploymentReadActions(
 				return false;
 			assertUnambiguous(entry.name);
 			if (commands.some((command) => command.name === entry.name)) return false;
+			if (referenceOwner) {
+				const original = [...calls.values()].find(
+					(read) =>
+						read.path === referenceOwner.path &&
+						read.finished === "completed" &&
+						sameTurn(read),
+				);
+				if (!original) return false;
+				assertCurrent(original);
+			}
 			const observed = announced.get(id);
 			if (
 				observed &&

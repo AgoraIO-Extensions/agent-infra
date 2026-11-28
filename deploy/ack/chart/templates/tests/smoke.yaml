@@ -6,7 +6,7 @@ answers 401 through the same Service the Ingress uses.
 {{- if and .Values.smokeTest.enabled (not .Values.bootstrap.databaseOnly) }}
 apiVersion: v1
 kind: Pod
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-smoke
   labels: {{- include "ack.labels" . | nindent 4 }}
     app.kubernetes.io/component: smoke-test
