@@ -67,10 +67,10 @@ const req=args.slice(args.indexOf("get")+1).join(" ");
 fs.appendFileSync(process.env.RUNNER_TEMP + "/calls", req + "\\n");
 let data;
 if (req.startsWith("namespace ${ns} ")) {
-  data=state.namespace; if (state.nextNamespace) {state.namespace=state.nextNamespace; delete state.nextNamespace;fs.writeFileSync(file, JSON.stringify(state));}
+  data=state.namespace; if (Object.hasOwn(state, "nextNamespace")) {state.namespace=state.nextNamespace; delete state.nextNamespace;fs.writeFileSync(file, JSON.stringify(state));}
 }
 else if (req.includes("secret preview-slot-status")) {
-  data=state.secret; if (state.nextSecret) {state.secret=state.nextSecret; delete state.nextSecret;fs.writeFileSync(file, JSON.stringify(state));}
+  data=state.secret; if (Object.hasOwn(state, "nextSecret")) {state.secret=state.nextSecret; delete state.nextSecret;fs.writeFileSync(file, JSON.stringify(state));}
 } else if (req.startsWith("--raw /apis/apps/v1/namespaces/${ns}/")) {
  const [,kind,name]=req.match(/(deployments|statefulsets)\\/([^/]+)\\/status$/) || [];
  if (!state.names.includes(name) || state.workloadError) process.exit(8);
@@ -272,4 +272,39 @@ test("an unavailable or stale workload can still confirm a same-UID transition",
 			/PREVIEW_STATUS_UNAVAILABLE/,
 		);
 	}
+});
+
+test("missing or unreadable marker rechecks the named namespace when a destroy removes its binding", (t) => {
+	const terminating = {
+		metadata: { ...namespace.metadata, deletionTimestamp: createdAt },
+	};
+	for (const [nextNamespace, state] of [
+		[terminating, "terminating"],
+		[null, "empty"],
+	]) {
+		for (const marker of [null, "forbidden"]) {
+			for (const sequence of [
+				{ secret: marker },
+				{ secret, names, nextSecret: marker },
+			]) {
+				assert.deepEqual(
+					run(t, { namespace, nextNamespace, ...sequence }).result,
+					{ slot: "p1", state },
+				);
+			}
+		}
+	}
+	assert.deepEqual(
+		run(t, { namespace, secret, names, nextNamespace: null }).result,
+		{ slot: "p1", state: "empty" },
+	);
+	assert.throws(
+		() =>
+			run(t, {
+				namespace,
+				secret: "forbidden",
+				nextNamespace: { metadata: { ...terminating.metadata, uid: "other" } },
+			}),
+		/PREVIEW_STATUS_UNAVAILABLE/,
+	);
 });

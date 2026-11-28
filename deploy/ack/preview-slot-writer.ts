@@ -58,7 +58,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 	const client = (tool: string, args: string[]) => run(tool, ["--kubeconfig", env.AGENT_INFRA_KUBECONFIG!, ...args]);
 	const target = ["secret", "preview-slot-status", "-n", namespace];
 	const expectedUid = env.AGENT_INFRA_PREVIEW_NAMESPACE_UID;
-	function destroyReceipt(record: boolean): string {
+	function destroyReceipt(record: boolean, fresh = false): string {
 		const control = "agent-infra-preview-control";
 		const name = "p1-certificate-backup";
 		const annotation = "agent-infra.agora.io/p1-destroy-uid";
@@ -70,12 +70,21 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			return object;
 		};
 		const backup = read();
-		if (backup.metadata.annotations[annotation] === expectedUid) return "yes";
-		if (!record) return "no";
+		const archived = backup.data?.["certificate.json"] ? JSON.parse(Buffer.from(backup.data["certificate.json"], "base64").toString("utf8")) : undefined;
+		const stateAnnotation = "agent-infra.agora.io/p1-destroy-certificate";
+		if (Object.keys(backup.data ?? {}).some(key => key !== "certificate.json")) throw new Error();
+		const bound = (state: string) => state === "saved" ? !!archived && archived.sourceNamespaceUid === expectedUid :
+			state === "never-issued" && (!archived || (typeof archived.sourceNamespaceUid === "string" && archived.sourceNamespaceUid !== expectedUid));
+		if (!record) return backup.metadata.annotations[annotation] === expectedUid && bound(backup.metadata.annotations[stateAnnotation]) ? "yes" : "no";
+		// The certificate executor validated both Secrets under this destroy lock. Reuse only that exact backup version.
+		const evidence = JSON.parse(readFileSync(env.AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT ?? "", "utf8"));
+		if (evidence.sourceNamespaceUid !== expectedUid || evidence.uid !== backup.metadata.uid || evidence.resourceVersion !== backup.metadata.resourceVersion ||
+			!bound(evidence.state) || (evidence.state === "never-issued" && !fresh)) throw new Error();
+		backup.metadata.annotations[stateAnnotation] = evidence.state;
 		backup.metadata.annotations[annotation] = expectedUid;
 		withPrivateJson(backup, path => client("kubectl", ["replace", "-f", path, "-o", "name"]));
 		const saved = read();
-		if (saved.metadata.uid !== backup.metadata.uid || saved.metadata.annotations[annotation] !== expectedUid) throw new Error();
+		if (saved.metadata.uid !== backup.metadata.uid || saved.metadata.annotations[annotation] !== expectedUid || saved.metadata.annotations[stateAnnotation] !== evidence.state || saved.data?.["certificate.json"] !== backup.data?.["certificate.json"]) throw new Error();
 		return "yes";
 	}
 	try {
@@ -88,6 +97,8 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		const slot = JSON.parse(client("kubectl", ["get", "namespace", namespace, "-o", "json"])).metadata;
 		if (!slot?.uid || slot.name !== namespace || slot.deletionTimestamp ||
 			slot.uid !== expectedUid || slot.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
+		if (slot.labels["agent-infra.agora.io/preview-status"] !== "ready" &&
+			!(["destroying", "record-destroy"].includes(phase) && slot.labels["agent-infra.agora.io/preview-status"] === "initializing")) throw new Error();
 		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
 		const state = field("state");
 		if (expectedVersion !== undefined) {
@@ -102,24 +113,33 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		} else if (state !== "initializing" && state !== "deployed") {
 			throw new Error();
 		}
+		const inventory = Object.fromEntries(["plannedObjects", "inventoryComplete"].filter(key => marker.data?.[key]).map(key => [key, field(key)]));
 		function patch(stringData: Record<string, string>) {
-			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData },
+			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData } },
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
 		if (phase === "record-destroy") {
 			if (!expectedVersion || field("intent") !== "destroy") throw new Error();
-			return destroyReceipt(true);
+			return destroyReceipt(true, field("freshDestroy") === "true");
 		}
 		if (phase === "helm-start") {
 			if (!expectedVersion) throw new Error();
-			return patch({ state: "changing", ...writer, freshDestroy: "false" });
+			const next = readFileSync(env.AGENT_INFRA_PREVIEW_OBJECTS ?? "", "utf8");
+			const names = [...new Set((field("plannedObjects") + "\n" + next).split("\n").filter(Boolean))].sort();
+			const first = env.AGENT_INFRA_PREVIEW_FIRST_INSTALL;
+			if (!["true", "false"].includes(first ?? "")) throw new Error();
+			return patch({ state: "changing", ...writer, plannedObjects: names.join("\n"), freshDestroy: String(first === "true" && field("freshDestroy") === "true") });
 		}
 		if (phase === "changing" || phase === "destroying")
 			return patch({ state: "changing", ...writer, ...(phase === "destroying" ? { intent: "destroy" } : {}), freshDestroy: String(field("freshDestroy") === "true") });
 
 		const history: {revision: number; status: string}[] = JSON.parse(client("helm", ["history", release, "-n", namespace, "--max", "10", "-o", "json"]));
 		const deployed = history.filter(row => row.status === "deployed");
-		if (deployed.length !== 1) throw new Error();
+		if (deployed.length !== 1) {
+			if (expectedVersion && history.length && field("freshDestroy") === "true")
+				patch({ state: "changing", ...writer, freshDestroy: "false" });
+			throw new Error();
+		}
 		const revision = deployed[0]!.revision;
 		// A timed-out Helm rollback can leave newer workloads behind even when an older revision still says deployed.
 		if (!Number.isSafeInteger(revision) || revision < 1 ||
@@ -134,7 +154,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 	}
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main || (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
 	try {
 		const [phase = "", namespace = "", release = "", version] = process.argv.slice(2);
 		const result = updateSlot(phase, namespace, release, process.env, execute, version);

@@ -152,6 +152,7 @@ if (args.includes("get")) {
 					PATH: dir + ":" + process.env.PATH,
 					AGENT_INFRA_KUBECONFIG: join(dir, "kubeconfig"),
 					TEST_SECRET_DB: db,
+					AGENT_INFRA_PREVIEW_CERTIFICATE_RECEIPT: join(dir, "receipt.json"),
 				},
 				encoding: "utf8",
 			},
@@ -164,7 +165,15 @@ if (args.includes("get")) {
 		);
 		return result.status;
 	}
-	return { run, save, read, source, backup, data };
+	return {
+		run,
+		save,
+		read,
+		source,
+		backup,
+		data,
+		receipt: () => JSON.parse(readFileSync(join(dir, "receipt.json"), "utf8")),
+	};
 }
 
 test("saving and restoring the slot preserves the issued TLS pair and issuer annotations without the old owner", (t) => {
@@ -267,4 +276,31 @@ test("certificates that expired while down restore the original key and let cert
 	assert.equal(f.run("restore", "recreated-uid", 31), 0);
 	assert.deepEqual(f.read()[namespace].data, f.data);
 	assert.equal(f.run("restore", "recreated-uid", 31), 0);
+});
+
+test("fresh destroy distinguishes a never-issued slot, restored material and the exact verified backup version", (t) => {
+	const f = fixture(t);
+	f.save({});
+	assert.notEqual(f.run("check"), 0);
+	f.save({ [control]: f.backup });
+	assert.equal(f.run("check"), 0);
+	assert.equal(f.run("save-fresh", "new-uid"), 0);
+	assert.deepEqual(f.receipt(), {
+		uid: "backup-uid",
+		resourceVersion: "4",
+		sourceNamespaceUid: "new-uid",
+		state: "never-issued",
+	});
+	f.save({ [control]: f.backup, [namespace]: f.source });
+	assert.equal(f.run("save-fresh", "old-uid"), 0);
+	assert.equal(f.receipt().state, "saved");
+	const kept = f.read()[control];
+	f.save({ [control]: kept });
+	assert.equal(f.run("save-fresh", "new-uid"), 0);
+	assert.equal(f.receipt().state, "never-issued");
+	assert.deepEqual(f.read()[control], kept);
+	assert.equal(f.run("save-fresh", "old-uid"), 0);
+	assert.equal(f.receipt().state, "saved");
+	f.save({ [control]: { ...kept, data: { "certificate.json": "invalid" } } });
+	assert.notEqual(f.run("save-fresh", "new-uid"), 0);
 });
