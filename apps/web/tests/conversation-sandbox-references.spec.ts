@@ -268,7 +268,6 @@ test("shows sandbox: images inline and files as cards without overflow (#3228 AC
 	}
 	await expect(reply.getByText("图片未发送：未发布")).toBeVisible();
 	await expect(reply.getByText("[图片：远程]")).toBeVisible();
-	expect(limitsReads).toBe(1);
 	// 只有命中的图片经 File Grant 读取；文件卡在用户操作前不读取，其他 URL 一律不加载。
 	expect(fileRequests).toEqual([
 		"POST /api/v1/conversations/conversation-1/files/chart-1/access",
@@ -315,4 +314,5 @@ test("shows sandbox: images inline and files as cards without overflow (#3228 AC
 		"POST /api/v1/conversations/conversation-1/files/report-1/access",
 		"GET /api/v1/conversations/conversation-1/files/report-1/content",
 	]);
+	expect(limitsReads).toBe(1);
 });
