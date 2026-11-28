@@ -272,7 +272,12 @@ it.each([
 	},
 );
 
-it.each([undefined, "claude", "opencode"] as const)(
+it.each([
+	[undefined, undefined],
+	["claude", "--claude-native"],
+	["opencode", "--opencode-native"],
+	["opencode-paseo", "--opencode-paseo"],
+] as const)(
 	"checks the published view Job and its Pod on recovery (Native project %s)",
 	checkPublishedView,
 );
@@ -297,7 +302,8 @@ function evictedSnapshot(pod: V1Pod): V1Pod {
 }
 
 async function checkPublishedView(
-	nativeProject: "claude" | "opencode" | undefined,
+	nativeProject: "claude" | "opencode" | "opencode-paseo" | undefined,
+	projectFlag: string | undefined,
 ) {
 	const namespace = "agents";
 	const root = randomUUID();
@@ -334,7 +340,7 @@ async function checkPublishedView(
 				expect(job.spec?.template.spec?.containers[0]?.command).toEqual([
 					"node",
 					"/app/dist/maintenance-view.mjs",
-					...(nativeProject ? [`--${nativeProject}-native`] : []),
+					...(projectFlag ? [projectFlag] : []),
 					sandboxId,
 					...(receipt ? [digest] : []),
 				]);

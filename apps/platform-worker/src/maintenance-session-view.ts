@@ -104,7 +104,7 @@ export function createSessionMaintenanceViews(
 		async bind(
 			scope: MaintenanceViewBinding,
 			resourceFence: number,
-			nativeProject?: "claude" | "codex" | "opencode" | "pi",
+			nativeProject?: "claude" | "codex" | "opencode" | "opencode-paseo" | "pi",
 		) {
 			if (!uuid.test(scope.sandboxId))
 				throw new Error("Invalid maintenance Sandbox");
@@ -151,10 +151,14 @@ export function createSessionMaintenanceViews(
 					},
 				};
 			}
+			const projectFlag =
+				nativeProject === "opencode-paseo"
+					? "--opencode-paseo"
+					: `--${nativeProject}-native`;
 			const command = [
 				"node",
 				"/app/dist/maintenance-view.mjs",
-				...(nativeProject ? [`--${nativeProject}-native`] : []),
+				...(nativeProject ? [projectFlag] : []),
 				scope.sandboxId,
 				...(receipt ? [receipt.digest] : []),
 			];

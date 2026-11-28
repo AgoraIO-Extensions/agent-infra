@@ -111,6 +111,9 @@ importers:
       '@agent-infra/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@agent-infra/file-content':
+        specifier: workspace:*
+        version: link:../../packages/file-content
       '@agent-infra/native-metadata-transport':
         specifier: workspace:*
         version: link:../../packages/native-metadata-transport
