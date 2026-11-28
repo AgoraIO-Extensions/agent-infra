@@ -14,7 +14,15 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+	resolve,
+	sep,
+} from "node:path";
 import { pathToFileURL } from "node:url";
 import { createContentProbe } from "@agent-infra/file-content";
 
@@ -146,7 +154,7 @@ async function publishedEntry(path: string) {
 	});
 }
 
-// Codex discovers native plugin declarations in these directories when scanning extra Skill roots.
+// Codex discovers an exact plugin.json directly inside these directories.
 const codexPluginDirectories = new Set([
 	".codex-plugin",
 	".claude-plugin",
@@ -170,11 +178,10 @@ async function projectSkillReferences(
 		if (name === "SKILL.md") continue;
 		if (
 			project === "codex" &&
-			(item.name.toLowerCase() === "skill.md" ||
-				name.toLowerCase() === "agents/openai.yaml" ||
-				name
-					.split(sep)
-					.some((part) => codexPluginDirectories.has(part.toLowerCase())))
+			(item.name === "SKILL.md" ||
+				name === "agents/openai.yaml" ||
+				(item.name === "plugin.json" &&
+					codexPluginDirectories.has(basename(item.parentPath))))
 		)
 			continue;
 		const { size } = await lstat(path);

@@ -185,17 +185,6 @@ it.runIf(process.platform === "linux").each([
 			const projectDocument = native === "claude" ? "CLAUDE.md" : "AGENTS.md";
 			await writeFile(join(source, projectDocument), "Project instructions");
 			await writeFile(sourceEntry, "saved before claim");
-			if (native === "codex") {
-				for (const declaration of [
-					"nested/SKILL.md",
-					"agents/openai.yaml",
-					".codex-plugin/plugin.json",
-				]) {
-					const location = join(source, path, declaration);
-					await mkdir(dirname(location), { recursive: true });
-					await writeFile(location, "unused native metadata");
-				}
-			}
 			const reference = "周报栏目";
 			await writeFile(join(source, path, reference), "Release blockers");
 			await symlink(reference, join(source, path, "alias"));
@@ -264,6 +253,59 @@ it.runIf(process.platform === "linux").each([
 				expect(
 					await readFile(join(views, next, project, path, reference), "utf8"),
 				).toBe("Customer requests");
+		} finally {
+			await rm(base, { recursive: true, force: true });
+		}
+	},
+);
+
+it.runIf(process.platform === "linux")(
+	"publishes Codex reference documents using the native case-sensitive declaration paths",
+	async () => {
+		const base = await mkdtemp(join(tmpdir(), "codex-reference-names-"));
+		const source = join(base, "source");
+		const views = join(base, "views");
+		const sandbox = randomUUID();
+		const skill = ".agents/skills/weekly-report";
+		const references = [
+			"docs/skill.md",
+			"Agents/openai.yaml",
+			"agents/OPENAI.yaml",
+			"docs/agents/openai.yaml",
+			".codex-plugin/guide.md",
+			".CODEX-PLUGIN/plugin.json",
+			".claude-plugin/PLUGIN.json",
+			".cursor-plugin/examples/plugin.json",
+		];
+		const declarations = [
+			"docs/SKILL.md",
+			"agents/openai.yaml",
+			".codex-plugin/plugin.json",
+			".claude-plugin/plugin.json",
+			"docs/.cursor-plugin/plugin.json",
+		];
+		try {
+			for (const name of ["SKILL.md", ...references, ...declarations]) {
+				const file = join(source, skill, name);
+				await mkdir(dirname(file), { recursive: true });
+				await writeFile(file, name);
+			}
+			const digest = await publishMaintenanceView(
+				source,
+				views,
+				sandbox,
+				"codex",
+			);
+			await verifyMaintenanceView(views, sandbox, digest, {
+				withSkillReferences: "codex",
+			});
+			const project = join(views, sandbox, "codex-project", skill);
+			for (const name of references)
+				expect(await readFile(join(project, name), "utf8")).toBe(name);
+			for (const name of declarations)
+				await expect(readFile(join(project, name))).rejects.toMatchObject({
+					code: "ENOENT",
+				});
 		} finally {
 			await rm(base, { recursive: true, force: true });
 		}
