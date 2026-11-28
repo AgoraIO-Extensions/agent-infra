@@ -725,6 +725,59 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		}
 	});
 
+	it("reclaims a provably unsent managed Task on the replacement without moving an accepted Task", async () => {
+		const work = await seed();
+		const first = await claim(work.itemId);
+		try {
+			if (first.decision.outcome !== "claimed")
+				throw new Error("Expected a claim");
+			const original = first.decision.claim;
+			expect(
+				await first.store.prepareRuntimeDispatch({
+					claim: original,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			expect(
+				await first.store.releaseUnsentDispatch({
+					claim: original,
+					retryDelayMs: 0,
+					errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+				}),
+			).toBe(true);
+			await client`update platform.workload_reconciliations set registered_pod_uid='managed-host-pod-b' where agent_id='agent-dispatch'`;
+			const retry = await first.store.claim({
+				schemaVersion: 1,
+				itemId: work.itemId,
+				workerId: "replacement-worker",
+				leaseDurationMs: 30_000,
+			});
+			if (retry.outcome !== "claimed")
+				throw new Error("Expected the original Task to be reclaimed");
+			expect(
+				await first.store.prepareRuntimeDispatch({
+					claim: retry.claim,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			const target = () =>
+				client`select managed_runtime_target#>>'{registration,podUid}' as pod from platform.conversation_executions where execution_id=${work.executionId}`;
+			await expect(target()).resolves.toEqual([{ pod: "managed-host-pod-b" }]);
+			// An accepted operation on the same lease cannot be released by a late unsent result.
+			await client`update platform.conversation_executions set accepted_original_host_session_ref='accepted-host' where execution_id=${work.executionId}`;
+			expect(
+				await first.store.releaseUnsentDispatch({
+					claim: retry.claim,
+					retryDelayMs: 0,
+					errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+				}),
+			).toBe(false);
+			await expect(target()).resolves.toEqual([{ pod: "managed-host-pod-b" }]);
+		} finally {
+			await first.store.close();
+		}
+	});
+
 	it("withdraws a managed registration before a claimed task can be sent", async () => {
 		const work = await seed();
 		const { store, decision } = await claim(work.itemId);

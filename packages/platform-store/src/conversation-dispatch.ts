@@ -1472,6 +1472,7 @@ export class PostgresConversationDispatchStoreV1
 			const state = await ownedState(transaction, input.claim, true);
 			if (
 				state?.execution.status !== "unknown" ||
+				state.execution.accepted_original_host_session_ref !== null ||
 				state.execution.last_runtime_cursor !== null ||
 				state.conversation.host_session_ref !== input.claim.hostSessionRef ||
 				(input.hostSessionRef !== undefined &&
@@ -1497,7 +1498,7 @@ export class PostgresConversationDispatchStoreV1
 			}
 			const rows = await transaction<{ execution_id: string }[]>`
 				update platform.conversation_executions
-				set status = ${original}, updated_at = clock_timestamp()
+				set status = ${original}, managed_runtime_target = null, updated_at = clock_timestamp()
 				where execution_id = ${input.claim.executionId}
 					and conversation_id = ${input.claim.conversationId}
 					and session_generation = ${input.claim.sessionGeneration}
