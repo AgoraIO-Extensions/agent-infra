@@ -39,6 +39,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { executorDriverDrainFixture } from "../../../apps/agent-runtime-host/src/executor-driver-drain.test-support.js";
 
 const executorFilesystem = vi.hoisted(() => ({
+	deploymentRoot: undefined as string | undefined,
 	root: undefined as string | undefined,
 }));
 vi.mock("node:process", async (importOriginal) => ({
@@ -47,12 +48,22 @@ vi.mock("node:process", async (importOriginal) => ({
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
-	const mapped = <T>(path: T): T =>
-		executorFilesystem.root &&
-		typeof path === "string" &&
-		(path === "/workspace" || path.startsWith("/workspace/"))
+	const mapped = <T>(path: T): T => {
+		if (
+			typeof path === "string" &&
+			executorFilesystem.deploymentRoot &&
+			path.startsWith("/opt/agent/deployment-view/")
+		)
+			return path.replace(
+				"/opt/agent/deployment-view",
+				executorFilesystem.deploymentRoot,
+			) as T;
+		return executorFilesystem.root &&
+			typeof path === "string" &&
+			(path === "/workspace" || path.startsWith("/workspace/"))
 			? (path.replace("/workspace", executorFilesystem.root) as T)
 			: path;
+	};
 	const calls = Object.fromEntries(
 		(
 			[
@@ -18130,6 +18141,39 @@ describe("installed Codex Skill complete discovery (controlled behavior only)", 
 			capabilities: [{ kind: "skill" }],
 		});
 		expect(revalidate).toHaveBeenCalledTimes(2);
+	});
+
+	it("rejects a same-name mounted and fixed Skill under the original metadata authorization", async () => {
+		const f = await skillDiscoveryFixture();
+		const root = join(f.directory, "deployment-view");
+		const key = codexConversationKey(f.read.assertCurrent().scope);
+		const base = join(root, key, ".agents");
+		const owner = join(base, "skills", "weekly-format");
+		await mkdir(owner, { recursive: true });
+		await writeFile(
+			join(owner, "SKILL.md"),
+			"---\nname: workspace-summary\ndescription: Owner weekly report.\n---\nPrivate fixture.",
+		);
+		await writeFile(join(base, "sha256"), "c".repeat(64));
+		executorFilesystem.deploymentRoot = root;
+		try {
+			await expect(
+				f.driver.discoverNativeSkills(f.read),
+			).resolves.toMatchObject({ capabilities: [] });
+			expect(
+				f.bridge.requests.filter(
+					({ method }) => method === "skills/extraRoots/set",
+				),
+			).toHaveLength(1);
+			expect(
+				f.bridge.requests.some(
+					({ method }) =>
+						method === "skills/config/write" || method === "turn/start",
+				),
+			).toBe(false);
+		} finally {
+			executorFilesystem.deploymentRoot = undefined;
+		}
 	});
 
 	it.each(["command", "skill"] as const)(
