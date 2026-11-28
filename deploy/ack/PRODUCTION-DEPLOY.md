@@ -113,6 +113,16 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}"
 node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 ```
 
+生产 Session ECI 调度策略由平台接管时，将 `--platform-session-placement` 加入上述
+`history_args`，并在后续归属命令中沿用。先确认私有生产配置在本次切换使用
+`sessionRuntimeScheduling.enabled=true` 与 `manageAdmissionPolicy=false`，由运维维护
+`agent-infra-session-eci` 的 MutatingAdmissionPolicy 和同名 Binding。首次切换应在创建专用历史副本前选定此模式。
+工具逐版比对这对声明，使用服务器 dry-run 验证默认值后的实际规格与当前归属，并把对象 UID 和规格绑定到计划摘要。
+它从每个目标副本的 release manifest 移除这两项。原存储保有完整清单，平台接管沿用原对象和调度规则；
+旧 Helm 归属注解保留，以支持在新存储产生 revision 前放弃切换。运维在生产窗口内用具名只读权限复核两项规格，
+以受控 Session 的 server-side dry-run 核对调度，再启用新 release。日常身份继续只读这两项。
+后续回滚使用专用存储中的 revision，原存储中的记录供核查和切换前恢复。
+
 第一条只读，输出 revision、状态、待复制数及 `planSha256`。审核后将该摘要填入第二条。
 工具保留源记录，为缺少显式命名空间的旧清单和 Hook 补上业务命名空间，保留已有的跨命名空间引用，
 并按 API discovery 区分集群资源。每条记录先创建空占位，复核目标命名空间 UID，再按占位的 UID 和 resourceVersion 写入并逐字节回读。
