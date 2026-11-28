@@ -114,7 +114,7 @@ it("does not call the Browser controller for an already cancelled request", asyn
 	});
 });
 
-it("serves verified Browser tools and forwards calls to the request-local executor", async () => {
+it("serves the catalog and conversation independently on the same execution gateway", async () => {
 	const calls: unknown[] = [];
 	const executionId = randomUUID();
 	const gateway = await createBrowserMcpGatewayV1({
@@ -145,18 +145,37 @@ it("serves verified Browser tools and forwards calls to the request-local execut
 		},
 	});
 	gateways.push(gateway);
-	const client = new Client({ name: "browser-gateway-test", version: "1" });
-	const transport = new StreamableHTTPClientTransport(
-		new URL(gateway.server.url),
-		{
-			requestInit: {
-				headers: Object.fromEntries(
-					gateway.server.headers.map((header) => [header.name, header.value]),
-				),
+	async function connect(name: string) {
+		const client = new Client({ name, version: "1" });
+		const transport = new StreamableHTTPClientTransport(
+			new URL(gateway.server.url),
+			{
+				requestInit: {
+					headers: { Authorization: gateway.server.headers[0].value },
+				},
 			},
+		);
+		await client.connect(transport);
+		return { client, transport };
+	}
+	// Paseo's model catalog and its conversation each start a Pi RPC client.
+	const catalog = await connect("provider-catalog");
+	await catalog.client.listTools();
+	const { client, transport } = await connect("conversation");
+	expect(transport.sessionId).toBeTruthy();
+	expect(transport.sessionId).not.toEqual(catalog.transport.sessionId);
+	const catalogId = catalog.transport.sessionId;
+	expect(catalogId).toBeTruthy();
+	await catalog.transport.terminateSession();
+	await catalog.client.close();
+	const expired = await fetch(gateway.server.url, {
+		method: "DELETE",
+		headers: {
+			Authorization: gateway.server.headers[0].value,
+			"mcp-session-id": catalogId ?? "",
 		},
-	);
-	await client.connect(transport);
+	});
+	expect(expired.status).toBe(404);
 	const tools = await client.listTools();
 	expect(tools.tools.map((tool) => tool.name)).toEqual([
 		"browser_navigate",
