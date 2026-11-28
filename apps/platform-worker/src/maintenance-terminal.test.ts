@@ -177,7 +177,8 @@ const placementKey = "agent-infra.agora.io/agent-workload-placement";
 type LegacyPolicy = "reject" | "retain-until-lifecycle";
 
 async function snapshotFixture(original: SnapshotCompute, published: boolean) {
-	const { client, seed, writes, loseNextDelete } = fakeKubernetesApi();
+	const { client, seed, writes, loseNextDelete, completeDeferredDelete } =
+		fakeKubernetesApi();
 	const scope = {
 		agentId: "first-agent",
 		sessionId: "session",
@@ -219,6 +220,7 @@ async function snapshotFixture(original: SnapshotCompute, published: boolean) {
 		seed,
 		writes,
 		loseNextDelete,
+		completeDeferredDelete,
 		scope,
 		directoryId,
 		digest,
@@ -412,46 +414,163 @@ describe.each([false, true])(
 			},
 		);
 
-		it.each(["reject", "retain-until-lifecycle"] as const)(
-			"applies %s to a pending original unplaced Job across completion",
-			async (policy) => {
+		it("retains a pending original unplaced Job through completion", async () => {
+			const { job, pod, bind, seed, writes, recordMaintenanceView } =
+				await pendingSnapshot(undefined, published);
+			await expect(bind("acs", "retain-until-lifecycle")).resolves.toBe(false);
+			seed(job);
+			seed(pod);
+			await expect(bind("acs", "retain-until-lifecycle")).resolves.toBe(true);
+			expect(recordMaintenanceView).toHaveBeenCalledTimes(published ? 0 : 1);
+			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(1);
+		});
+
+		it.each([
+			["pending", "acs", "reject"],
+			["suspended", "acs", "reject"],
+			["suspended", "acs", "retain-until-lifecycle"],
+			["suspended", undefined, undefined],
+			["suspended", "eci", "reject"],
+		] as const)(
+			"retires the %s original Job before reconciling on %s (%s)",
+			async (state, compute, policy) => {
 				const {
 					client,
-					seed,
-					writes,
 					job,
 					uid,
 					name,
 					pod,
 					bind,
+					seed,
+					writes,
+					digest,
+					scope,
+					directoryId,
 					recordMaintenanceView,
 				} = await pendingSnapshot(undefined, published);
-				if (policy === "reject")
-					await expect(bind("acs", policy)).rejects.toThrow();
-				else await expect(bind("acs", policy)).resolves.toBe(false);
-				const live = await client.read<V1Job>("Job", name);
-				if (live?.metadata?.uid === uid) {
-					// A last status update may race the policy transition.
-					seed({ ...live, status: job.status } as V1Job);
+				if (state === "suspended") {
+					if (!job.spec) throw new Error("Missing snapshot Job");
+					seed({ ...job, spec: { ...job.spec, suspend: true } } as V1Job);
+					seed(pod);
 				}
+				await expect(bind(compute, policy)).resolves.toBe(false);
+				expect(await client.read("Job", name)).toBeNull();
 				seed(pod);
-				if (policy === "reject") {
-					await expect(bind("acs", policy)).rejects.toThrow();
-					await expect(bind("acs", policy)).rejects.toThrow();
-					expect(recordMaintenanceView).not.toHaveBeenCalled();
-				} else {
-					await expect(bind("acs", policy)).resolves.toBe(true);
-					expect(recordMaintenanceView).toHaveBeenCalledTimes(
-						published ? 0 : 1,
+				expect(recordMaintenanceView).not.toHaveBeenCalled();
+				await expect(bind(compute, policy)).resolves.toBe(false);
+				await expect(bind(compute, policy)).resolves.toBe(false);
+				const replacement = await client.read<V1Job>("Job", name);
+				if (!replacement) throw new Error("Missing replacement Job");
+				expect(replacement.metadata?.uid).not.toBe(uid);
+				const confirmed = completedSnapshot(replacement, compute, digest);
+				seed(confirmed.job);
+				await expect(bind(compute, policy)).rejects.toThrow(
+					"Missing maintenance view digest",
+				);
+				seed(confirmed.pod);
+				await expect(bind(compute, policy)).resolves.toBe(true);
+				expect(writes.filter((object) => object.kind === "Job")).toHaveLength(
+					2,
+				);
+				if (published) expect(recordMaintenanceView).not.toHaveBeenCalled();
+				else
+					expect(recordMaintenanceView).toHaveBeenCalledExactlyOnceWith(
+						scope,
+						directoryId,
+						{ claimUid: expect.any(String), digest },
 					);
-					expect(writes.filter((object) => object.kind === "Job")).toHaveLength(
-						1,
-					);
-				}
 			},
 		);
+
+		it("waits for the original UID to disappear after a lost delete and before completing the same-name create", async () => {
+			const {
+				client,
+				job,
+				uid,
+				name,
+				pod,
+				bind,
+				seed,
+				writes,
+				loseNextDelete,
+				completeDeferredDelete,
+				recordMaintenanceView,
+			} = await pendingSnapshot(undefined, published);
+			if (!job.spec) throw new Error("Missing snapshot Job");
+			seed({
+				...job,
+				status: undefined,
+				spec: { ...job.spec, suspend: true },
+			} as V1Job);
+			seed(pod);
+			loseNextDelete("Job", name);
+			await expect(bind("acs")).rejects.toThrow();
+			const original = await client.read<V1Job>("Job", name);
+			if (!original?.metadata || original.metadata.uid !== uid)
+				throw new Error("Missing original Job");
+			// Foreground garbage collection can outlive the acknowledged intent.
+			seed({
+				...original,
+				metadata: { ...original?.metadata, deletionTimestamp: new Date() },
+				status: job.status,
+			} as V1Job);
+			await expect(bind("acs")).resolves.toBe(false);
+			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(1);
+			expect(recordMaintenanceView).not.toHaveBeenCalled();
+			await completeDeferredDelete();
+			const create = client.create.bind(client);
+			client.create = async (object) => {
+				const result = await create(object);
+				if (object.kind === "Job") throw new Error("create response lost");
+				return result;
+			};
+			await expect(bind("acs")).rejects.toThrow("create response lost");
+			await expect(bind("acs")).resolves.toBe(false);
+			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(2);
+			expect(recordMaintenanceView).not.toHaveBeenCalled();
+		});
+
+		it("keeps a late foreground delete from touching the replacement Job", async () => {
+			const {
+				client,
+				name,
+				uid,
+				bind,
+				loseNextDelete,
+				completeDeferredDelete,
+				writes,
+				recordMaintenanceView,
+			} = await pendingSnapshot(undefined, published);
+			loseNextDelete("Job", name);
+			await expect(bind("acs")).rejects.toThrow();
+			await expect(bind("acs")).resolves.toBe(false);
+			await expect(bind("acs")).resolves.toBe(false);
+			const replacement = await client.read("Job", name);
+			expect(replacement?.metadata?.uid).toBeTruthy();
+			expect(replacement?.metadata?.uid).not.toBe(uid);
+			await expect(completeDeferredDelete()).rejects.toThrow();
+			expect((await client.read("Job", name))?.metadata?.uid).toBe(
+				replacement?.metadata?.uid,
+			);
+			expect(writes.filter((object) => object.kind === "Job")).toHaveLength(2);
+			expect(recordMaintenanceView).not.toHaveBeenCalled();
+		});
 	},
 );
+
+it("preserves the failure result of a terminal unplaced Job after a placement change", async () => {
+	const { client, name, uid, job, seed, bind, recordMaintenanceView } =
+		await pendingSnapshot(undefined);
+	seed({
+		...job,
+		status: { conditions: [{ type: "Failed", status: "True" }] },
+	} as V1Job);
+	await expect(bind("acs")).rejects.toThrow(
+		"Maintenance view preparation failed",
+	);
+	expect((await client.read("Job", name))?.metadata?.uid).toBe(uid);
+	expect(recordMaintenanceView).not.toHaveBeenCalled();
+});
 
 it("keeps ordinary Kubernetes scheduling on a Job created without cloud placement", async () => {
 	const { job, pod, bind, seed, recordMaintenanceView } =

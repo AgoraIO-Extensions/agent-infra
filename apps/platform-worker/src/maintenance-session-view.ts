@@ -273,8 +273,7 @@ export function createSessionMaintenanceViews(
 					: template?.spec?.nodeSelector?.["kubernetes.io/arch"]);
 			const originalCompute = originalRecord === "acs:amd64" ? "acs" : "eci";
 			if (
-				actual.metadata?.deletionTimestamp ||
-				actual.spec.suspend ||
+				(actual.spec.suspend && originalRecord !== undefined) ||
 				(!legacyContainer &&
 					(!recorded || receiptContainer !== `snapshot-${originalCompute}`)) ||
 				((!legacyContainer || templateRecord !== undefined) &&
@@ -376,26 +375,23 @@ export function createSessionMaintenanceViews(
 					throw new Error("Invalid maintenance snapshot Pod");
 			};
 			checkPod(actual.spec?.template.spec, false);
+			if (actual.metadata?.deletionTimestamp) return false;
 			if (
 				actual.status?.conditions?.some(
 					(c) => c.type === "Failed" && c.status === "True",
 				)
 			)
 				throw new Error("Maintenance view preparation failed");
-			if (!complete) {
-				if (
-					originalRecord === undefined &&
-					placement?.legacyUnplaced === "reject"
-				) {
-					// Preserve the fixed Job identity and stop its controller from running unplaced Pods.
-					await client.replace<V1Job>({
-						...actual,
-						spec: { ...actual.spec, suspend: true },
-					});
-					throw new Error("Invalid maintenance snapshot placement");
-				}
+			if (
+				originalRecord === undefined &&
+				(actual.spec.suspend ||
+					(!complete && placement?.legacyUnplaced === "reject"))
+			) {
+				// Foreground deletion retires this UID and its Pods before the fixed name can be reused.
+				await client.delete(actual);
 				return false;
 			}
+			if (!complete) return false;
 			const jobUid = actual.metadata?.uid;
 			if (!jobUid) throw new Error("Missing maintenance Job identity");
 			const pods = await client.list<V1Pod>(
