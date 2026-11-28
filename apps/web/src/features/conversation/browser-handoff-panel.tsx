@@ -60,7 +60,7 @@ export function BrowserHandoffPanel({
 	) => void;
 }) {
 	const [view, setView] = useState<BrowserHandoffPageViewV1>();
-	const [notice, setNotice] = useState("");
+	const [notice, setNotice] = useState("正在读取原页面…");
 	const [busy, setBusy] = useState(false);
 	const textField = useRef<HTMLInputElement>(null);
 	const operate = useRef<
@@ -95,7 +95,10 @@ export function BrowserHandoffPanel({
 					throw new Error();
 				onState?.(response.data.record.status);
 				setView(response.data.view);
-				if (response.data.record.status !== "active") {
+				if (
+					response.data.record.status !== "active" &&
+					response.data.record.status !== "requested"
+				) {
 					live = false;
 					setNotice("当前接管已结束。");
 					return;
@@ -138,6 +141,7 @@ export function BrowserHandoffPanel({
 		if (view)
 			void operate.current?.({ kind: "key", frameId: view.frameId, key: name });
 	};
+	if (!view && !notice) return null;
 	return (
 		<section className="grid gap-2" aria-label="原会话浏览器">
 			{view && (
@@ -256,7 +260,6 @@ export function BrowserHandoffPanel({
 				</>
 			)}
 			{notice && <p role="status">{notice}</p>}
-			{!view && !notice && <p role="status">正在读取原页面…</p>}
 		</section>
 	);
 }

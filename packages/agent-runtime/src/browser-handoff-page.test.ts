@@ -72,7 +72,17 @@ it.runIf(existsSync(chromium.executablePath()))(
 				3000,
 			);
 			expect(await page.locator("input").inputValue()).toBe(marker);
-			await click(filled.frameId, "button");
+			const corrected = await surface.operate(
+				page,
+				() => 7,
+				{ kind: "key", frameId: filled.frameId, key: "Backspace" },
+				check,
+				3000,
+			);
+			const editedMarker = marker.slice(0, -1);
+			expect(await page.locator("input").inputValue()).toBe(editedMarker);
+			expect(surface.redact(editedMarker)).toBe("[redacted]");
+			await click(corrected.frameId, "button");
 			expect(await page.locator("output").innerText()).toBe("Complete");
 			expect(surface.redact(marker)).toBe("[redacted]");
 			expect(() => surface.assertFileExportAllowed(page)).toThrow(

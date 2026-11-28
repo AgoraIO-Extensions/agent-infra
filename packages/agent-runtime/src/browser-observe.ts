@@ -533,6 +533,7 @@ export function createBrowserObserveControllerV1(input: {
 	readonly authorizeOperatorRequest?: (page: Page, url: string) => boolean;
 	readonly recoveryBinding?: BrowserContextRecoveryBindingV1;
 	readonly maxTextBytes?: number;
+	readonly redact?: (value: string) => string;
 }) {
 	const readCapability = (): BrowserCapabilityAvailableV1 =>
 		typeof input.capability === "function"
@@ -540,6 +541,7 @@ export function createBrowserObserveControllerV1(input: {
 			: input.capability;
 	const pages = new Map<string, PageState>();
 	const maxTextBytes = input.maxTextBytes ?? 32_768;
+	const redact = input.redact ?? ((value: string) => value);
 	let policyInstallation: Promise<void> | undefined;
 	let navigating = false;
 	let inFlightActions = 0;
@@ -740,10 +742,10 @@ export function createBrowserObserveControllerV1(input: {
 		const root = state.activeFrame ?? state.page;
 		const origin = new URL(state.page.url()).origin;
 		const body = root.locator("body");
-		const text = (
+		const text = redact(
 			await body.innerText({
 				timeout: readCapability().policy.actionTimeoutMs,
-			})
+			}),
 		).slice(0, maxTextBytes);
 		const candidates = root.locator("a,button,input,textarea,select");
 		const elements: BrowserElementReferenceV1[] = [];
@@ -758,12 +760,9 @@ export function createBrowserObserveControllerV1(input: {
 				const role =
 					(await candidate.getAttribute("role")) ??
 					(await candidate.evaluate((node) => node.tagName.toLowerCase()));
-				const name = (
+				const rawName =
 					(await candidate.getAttribute("aria-label")) ??
-					(await candidate.innerText().catch(() => ""))
-				)
-					.trim()
-					.slice(0, 256);
+					(await candidate.innerText().catch(() => ""));
 				const elementId = `element-${randomUUID()}`;
 				const form = await formActivation(candidate);
 				requirePage(reference);
@@ -777,7 +776,7 @@ export function createBrowserObserveControllerV1(input: {
 				state.elements.set(elementId, {
 					revision: reference.pageRevision,
 					handle: candidate,
-					name,
+					name: rawName.trim().slice(0, 256),
 					form,
 					frame: state.activeFrame,
 				});
@@ -785,8 +784,8 @@ export function createBrowserObserveControllerV1(input: {
 					elementId,
 					pageId: state.pageId,
 					pageRevision: state.revision,
-					role,
-					name,
+					role: redact(role),
+					name: redact(rawName).trim().slice(0, 256),
 				});
 				retained = true;
 			} finally {
@@ -799,7 +798,7 @@ export function createBrowserObserveControllerV1(input: {
 		return {
 			page: reference,
 			origin,
-			title,
+			title: redact(title),
 			text,
 			tabCount: input.context.pages().length,
 			frameCount,

@@ -92,31 +92,43 @@ export function BrowserActivityCard({
 	readonly viewer?: BrowserRecordViewer;
 }) {
 	const titleId = useId();
+	type LiveStatus =
+		| BrowserHandoffPageResponseV1["record"]["status"]
+		| "unavailable";
+	const [runtime, setRuntime] = useState<{
+		id: string;
+		conversationId: string;
+		executionId: string;
+		status: LiveStatus;
+	}>();
+	const current =
+		runtime &&
+		runtime.conversationId === conversationId &&
+		runtime.executionId === executionId
+			? runtime
+			: undefined;
 	const card = selectBrowserCard({
 		events,
 		conversationId,
 		executionId,
 		browserAvailable,
 		now: now(),
+		liveHandoff:
+			current?.status === "requested" || current?.status === "active"
+				? { id: current.id, status: current.status }
+				: undefined,
 	});
 	useExpiryTick(card?.expiresAt, now);
-	const liveCommand = card?.actions.find(
-		(action) => action.command.kind === "return_to_agent",
-	)?.command;
-	const liveId =
-		liveCommand?.kind === "return_to_agent" ? liveCommand.handoffId : undefined;
-	type LiveStatus =
-		| BrowserHandoffPageResponseV1["record"]["status"]
-		| "unavailable";
-	const [runtime, setRuntime] = useState<{ id: string; status: LiveStatus }>();
+	const liveId = card?.handoffId;
 	const onState = useCallback(
 		(status: LiveStatus) => {
-			if (liveId) setRuntime({ id: liveId, status });
+			if (liveId && conversationId && executionId)
+				setRuntime({ id: liveId, conversationId, executionId, status });
 		},
-		[liveId],
+		[liveId, conversationId, executionId],
 	);
-	const status = runtime && runtime.id === liveId ? runtime.status : undefined;
-	const unavailable = !!status && status !== "active";
+	const status = current && current.id === liveId ? current.status : undefined;
+	const unavailable = !!status && status !== "active" && status !== "requested";
 	const liveBadge = status
 		? browserHandoffStatusLabels[status === "unavailable" ? "unknown" : status]
 		: undefined;
@@ -184,20 +196,15 @@ export function BrowserActivityCard({
 					))}
 				</ol>
 			)}
-			{conversationId &&
-				executionId &&
-				actions.map(
-					(action) =>
-						action.command.kind === "return_to_agent" && (
-							<BrowserHandoffPanel
-								key={action.command.handoffId}
-								conversationId={conversationId}
-								executionId={executionId}
-								handoffId={action.command.handoffId}
-								onState={onState}
-							/>
-						),
-				)}
+			{conversationId && executionId && liveId && (
+				<BrowserHandoffPanel
+					key={liveId}
+					conversationId={conversationId}
+					executionId={executionId}
+					handoffId={liveId}
+					onState={onState}
+				/>
+			)}
 			{(actions.length > 0 || records) && (
 				<div className="browser-capability-actions">
 					{actions.map((action) => (
@@ -210,7 +217,9 @@ export function BrowserActivityCard({
 							aria-label={action.accessibleName}
 							disabled={
 								busy ||
-								(unavailable && action.command.kind === "return_to_agent")
+								(unavailable &&
+									(action.command.kind === "return_to_agent" ||
+										action.command.kind === "take_over"))
 							}
 							focusableWhenDisabled
 							data-browser-action={action.command.kind}

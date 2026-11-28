@@ -23,6 +23,7 @@ import { createConversationDispatchUseCaseV1 } from "../../../packages/platform-
 import { runtimeRequest } from "../../../packages/platform-core/src/conversation-dispatch-runtime.js";
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.js";
 import { createRuntimeOAuthGrantVerifier } from "../../agent-runtime-host/src/runtime-oauth-grant.js";
+import { createBrowserHandoffPageReader } from "./browser-handoff-page.js";
 import { resolveApprovedConnectionConsumerTargetV1 } from "./conversation-deployment.js";
 import {
 	type ConversationDrainStageObservationV1,
@@ -335,6 +336,135 @@ function harness(
 }
 
 describe("Trusted conversation Runtime adapter", () => {
+	it("reads the original Host page after an active handoff receipt was lost", async () => {
+		const h = harness();
+		const dispatch = {
+			requestId: "readback",
+			traceId: "trace",
+			agentId: "agent",
+			actorId: "user",
+			conversationId: "conversation",
+			executionId: "execution",
+			handoffId: "original-handoff",
+			command: { kind: "view" as const },
+		};
+		const record = {
+			handoffId: dispatch.handoffId,
+			reason: "login",
+			requestedAt: new Date().toISOString(),
+			expiresAt: new Date(Date.now() + 60000).toISOString(),
+		};
+		const stored = {
+			controlRecordId: "original-control",
+			authorizationRecordId: "original-authorization",
+			hostSessionRef: "host",
+			turnId: "turn",
+			authorizationRevision: "agent-7",
+			deliveryFence: 5,
+			event: {
+				...record,
+				type: "browser.handoff",
+				status: "requested",
+				binding: {
+					subjectId: "user",
+					agentId: "agent",
+					conversationId: "conversation",
+					executionId: "execution",
+					sessionGeneration: 1,
+					resourceFence: 7,
+					workloadRevision: 3,
+					imageDigest: "sha256:" + "a".repeat(64),
+					capabilityVersion: 1,
+					capabilityRevision: 1,
+					pageRevision: 2,
+				},
+			},
+		};
+		const view = {
+			frameId: crypto.randomUUID(),
+			width: 320,
+			height: 200,
+			jpeg: "/9j/",
+			inputKey: "a".repeat(160),
+		};
+		const reply = {
+			schemaVersion: 3,
+			hostSessionRef: "host",
+			executionId: "execution",
+			outcome: "accepted",
+			record: { ...record, status: "active", operatorId: "user" },
+			view,
+		};
+		const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+			Response.json(reply),
+		);
+		const binding = vi.fn().mockResolvedValue(stored);
+		const reader = createBrowserHandoffPageReader({
+			query: {
+				readBrowserHandoffPageBinding: binding,
+				readNativeMetadataRuntimeTargetScopeV1: vi.fn().mockResolvedValue({
+					authorizationRevision: "agent-7",
+					originalHostScopeRef: "host",
+					sessionGeneration: 1,
+					sandboxResource: { resourceFence: 7 },
+					workloadState: h.record()?.workload,
+				}),
+			},
+			directory: h.directory,
+			authorizations: {
+				async readExecution() {
+					const original = await h.authorizationStore.readExecution();
+					return (
+						original && { ...original, principal: original.boundary.principal }
+					);
+				},
+			},
+			resolveRuntimeHost: h.resolver,
+			sandboxPolicy: {
+				namespace: "synthetic",
+				resourceConfigurationHash: "a".repeat(64),
+			},
+			signing: {
+				issuer: "platform",
+				workerId: "transport",
+				keyId: "signing",
+				privateKey: keys.privateKey,
+			},
+			fetch,
+		});
+		const read = () => reader(dispatch, new AbortController().signal);
+		await expect(read()).resolves.toEqual({ record: reply.record, view });
+		const sent = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+		expect(sent.handoff).toMatchObject({
+			kind: "page",
+			handoffId: "original-handoff",
+			operatorId: "user",
+			command: { kind: "view" },
+		});
+		expect(fetch).toHaveBeenCalledOnce();
+		for (const wrongRecord of [
+			{ ...reply.record, operatorId: "other" },
+			{ ...reply.record, handoffId: "another" },
+		]) {
+			fetch.mockResolvedValueOnce(
+				Response.json({ ...reply, record: wrongRecord }),
+			);
+			await expect(read()).resolves.toBeUndefined();
+		}
+		fetch.mockImplementationOnce(async () => {
+			binding.mockResolvedValue({
+				...stored,
+				event: { ...stored.event, status: "revoked" },
+			});
+			return Response.json(reply);
+		});
+		await expect(read()).resolves.toBeUndefined();
+		binding.mockResolvedValue({ ...stored, controlRecordId: null });
+		await expect(read()).resolves.toMatchObject({
+			record: { status: "requested" },
+		});
+		expect(fetch).toHaveBeenCalledTimes(4);
+	});
 	it.each(["skill", "command"] as const)(
 		"accepts the Core native %s operation at the Worker boundary",
 		async (capabilityKind) => {

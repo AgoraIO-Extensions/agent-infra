@@ -76,16 +76,70 @@ export function createBrowserHandoffPageV1() {
 	let keys: ReturnType<typeof createKeys> | undefined;
 	const privateInputs = new Set<string>();
 	const privateOrigins = new WeakMap<Page, Set<string>>();
+	let suppressObservation = false;
 
 	function createKeys() {
 		return makeKey("rsa", { modulusLength: 2048 });
 	}
 
 	function redact(value: string): string {
+		if (suppressObservation) return value ? "[redacted]" : "";
 		let safe = value;
-		for (const field of privateInputs)
+		for (const field of [...privateInputs].sort((a, b) => b.length - a.length))
 			safe = safe.replaceAll(field, "[redacted]");
 		return safe;
+	}
+
+	// Read only the form control targeted by this owner gesture. The values live in this
+	// controller until close and are used only to mask text that the page renders back.
+	async function editField(
+		page: Page,
+		edit: () => Promise<void>,
+		revalidate: () => void,
+		multilineOnly = false,
+	) {
+		const multiline =
+			"textarea:focus,[contenteditable]:not([contenteditable=false]):focus";
+		const selector = multilineOnly ? multiline : "input:focus," + multiline;
+		for (const frame of page.frames()) {
+			const fields = await frame.locator(selector).elementHandles();
+			for (const field of fields) {
+				try {
+					if (!(await field.evaluate((node) => node.ownerDocument.hasFocus())))
+						continue;
+					const origins = privateOrigins.get(page) ?? new Set<string>();
+					origins.add(new URL(page.url()).origin);
+					privateOrigins.set(page, origins);
+					const remember = async () => {
+						const value = await field
+							.evaluate((node) => {
+								const text =
+									typeof node.value === "string" ? node.value : node.innerText;
+								return text.length <= 4096 ? text : null;
+							})
+							.catch(() => null);
+						if (
+							value === null ||
+							(value && !privateInputs.has(value) && privateInputs.size >= 128)
+						)
+							suppressObservation = true;
+						else if (value) privateInputs.add(value);
+					};
+					await remember();
+					revalidate();
+					try {
+						await edit();
+					} finally {
+						await remember();
+					}
+					return;
+				} finally {
+					await field.dispose();
+				}
+			}
+		}
+		revalidate();
+		await edit();
 	}
 
 	async function operate(
@@ -122,7 +176,10 @@ export function createBrowserHandoffPageV1() {
 					throw new Error("BROWSER_HANDOFF_FRAME_STALE");
 				await page.mouse.click(command.x, command.y);
 			} else if (command.kind === "key") {
-				await page.keyboard.press(command.key);
+				const press = () => page.keyboard.press(command.key);
+				if (["Backspace", "Space", "Enter"].includes(command.key))
+					await editField(page, press, revalidate, command.key === "Enter");
+				else await press();
 			} else if (command.kind === "input") {
 				const plain = privateDecrypt(
 					{
@@ -145,7 +202,11 @@ export function createBrowserHandoffPageV1() {
 					const origins = privateOrigins.get(page) ?? new Set<string>();
 					origins.add(new URL(page.url()).origin);
 					privateOrigins.set(page, origins);
-					await page.keyboard.insertText(value);
+					await editField(
+						page,
+						() => page.keyboard.insertText(value),
+						revalidate,
+					);
 				} finally {
 					plain.fill(0);
 				}

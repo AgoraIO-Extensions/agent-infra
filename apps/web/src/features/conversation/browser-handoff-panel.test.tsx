@@ -56,6 +56,47 @@ it("reads the current handoff again on reconnect and never resends an uncertain 
 	);
 });
 
+it("recovers the active viewport on reconnect when only the original request is in the timeline", async () => {
+	const handoffId = "original-handoff";
+	const record = { handoffId, status: "requested" };
+	const view = {
+		frameId: "frame",
+		width: 320,
+		height: 200,
+		jpeg: "/9j/",
+		inputKey: "key",
+	};
+	const command = vi.fn();
+	operate.mockResolvedValueOnce({ data: { record } }).mockResolvedValue({
+		data: {
+			record: { ...record, status: "active", operatorId: "owner" },
+			view,
+		},
+	});
+	render(
+		<BrowserActivityCard
+			events={[handoffEvent(1, "requested", { handoffId })]}
+			conversationId="conversation-1"
+			executionId="execution-1"
+			browserAvailable
+			now={() => browserTestNow}
+			onCommand={command}
+		/>,
+	);
+	await waitFor(() => expect(operate).toHaveBeenCalledOnce());
+	expect(screen.getByRole("button", { name: "接管浏览器" })).toBeTruthy();
+	fireEvent(window, new Event("online"));
+	await screen.findByRole("img", { name: "当前浏览器页面" });
+	expect(screen.queryByRole("button", { name: "接管浏览器" })).toBeNull();
+	expect(command).not.toHaveBeenCalled();
+	fireEvent.click(screen.getByRole("button", { name: "交还给 Agent" }));
+	expect(command).toHaveBeenCalledWith({ kind: "return_to_agent", handoffId });
+	expect(operate.mock.calls.map(([args]) => args.body)).toEqual([
+		{ kind: "view" },
+		{ kind: "view" },
+	]);
+});
+
 it.each([
 	["revoked", "已停止"],
 	["expired", "已过期"],
