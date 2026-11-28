@@ -8,8 +8,10 @@ import {
 	parseMirrorReferences,
 	parseSourcePrefixes,
 	planFromPublication,
+	planFromRun,
 	summaryMarkdown,
 	targetReference,
+	validatePreviewRun,
 	validatePublicationRun,
 } from "../deploy/release/image-mirror.ts";
 
@@ -50,6 +52,7 @@ const lines = (names, ...args) =>
 	names.map((name) => indexLine(name, ...args)).join("\n");
 const run = {
 	id: 42,
+	workflow_id: 77,
 	run_attempt: 1,
 	status: "completed",
 	conclusion: "success",
@@ -75,6 +78,366 @@ test("accepts only a successful trusted publication run", () => {
 			() => validatePublicationRun({ ...run, ...change }, "42", "1"),
 			/MIRROR_RUN_/u,
 		);
+});
+
+test("admits preview artifacts only from the exact successful canonical main dispatch", () => {
+	const preview = {
+		...run,
+		path: ".github/workflows/prepare-preview-images.yml",
+		head_sha: sha,
+		display_title: "preview-images | p1",
+	};
+	assert.equal(validatePreviewRun(preview, "42", "1"), sha);
+	for (const change of [
+		{ head_branch: "topic" },
+		{ event: "push" },
+		{ head_repository: { full_name: "fork/agent-infra" } },
+		{ path: run.path },
+		{ conclusion: "failure" },
+		{ run_attempt: 2 },
+		{ head_sha: "missing" },
+	]) {
+		assert.throws(
+			() => validatePreviewRun({ ...preview, ...change }, "42", "1"),
+			/MIRROR_RUN_/u,
+		);
+	}
+});
+
+const executorSha = "b".repeat(40);
+const mainTip = "c".repeat(40);
+const mainRef = {
+	ref: "refs/heads/main",
+	object: { type: "commit", sha: mainTip },
+};
+const runPath = `actions/runs/${run.id}`;
+const images = [...templateNames, ...platformNames];
+const jobNames = ["plan", ...images.map((image) => `build (${image})`)];
+const time = (attempt, second) =>
+	new Date(Date.UTC(2026, 0, 1, 0, attempt, second)).toISOString();
+
+function job(name, attempt) {
+	return {
+		id: attempt * 100 + jobNames.indexOf(name) + 1,
+		run_id: run.id,
+		run_attempt: attempt,
+		head_sha: executorSha,
+		name,
+		status: "completed",
+		conclusion: "success",
+		started_at: time(attempt, name === "plan" ? 1 : 10),
+		completed_at: time(attempt, name === "plan" ? 3 : 20),
+	};
+}
+const allJobs = (attempt) => jobNames.map((name) => job(name, attempt));
+
+function previewFixture(...attempts) {
+	const replies = new Map([
+		["git/ref/heads/main", mainRef],
+		[
+			"actions/workflows/prepare-preview-images.yml",
+			{ id: 77, path: ".github/workflows/prepare-preview-images.yml" },
+		],
+		[`compare/${executorSha}...${mainTip}`, { status: "ahead" }],
+	]);
+	for (const [index, jobs] of attempts.entries()) {
+		const attempt = index + 1;
+		const path = `${runPath}/attempts/${attempt}`;
+		replies.set(path, {
+			...run,
+			path: ".github/workflows/prepare-preview-images.yml",
+			display_title: "preview-images | p1",
+			head_sha: executorSha,
+			run_attempt: attempt,
+			run_started_at: time(attempt, 0),
+		});
+		const pages = jobs.length > 1 ? [jobs.slice(0, 1), jobs.slice(1)] : [jobs];
+		replies.set(
+			`${path}/jobs?per_page=100`,
+			pages.map((page) => ({ total_count: jobs.length, jobs: page })),
+		);
+	}
+	const source = {
+		slot: "p1",
+		mainSha: executorSha,
+		sourceSha: sha,
+		branchTipSha: sha,
+	};
+	const artifacts = new Map([["preview-source-1", source]]);
+	function imageReceipt(name, attempt) {
+		const digest = digestOf(`${name}-${attempt}`);
+		artifacts.set(`preview-${name}-${sha}-${attempt}`, {
+			name,
+			sourceSha: sha,
+			source: `${ghcr}/${name}@${digest}`,
+			digest,
+			status: attempt === 1 ? "published" : "present",
+		});
+	}
+	for (const image of images) imageReceipt(image, 1);
+	const downloads = [];
+	function api(path, paginate = false) {
+		assert.equal(paginate, path.endsWith("?per_page=100"));
+		if (replies.has(path)) return replies.get(path);
+		assert.equal(path, `${runPath}/artifacts?per_page=100`);
+		const listed = Array.from(artifacts.keys(), (name) => ({
+			name,
+			expired: false,
+			size_in_bytes: 500,
+		}));
+		return [{ artifacts: listed }];
+	}
+	async function download(name, file) {
+		downloads.push(name);
+		assert.equal(
+			file,
+			name.startsWith("preview-source-")
+				? "preview-source.json"
+				: "preview-image.json",
+		);
+		return JSON.stringify(artifacts.get(name));
+	}
+	const plan = () =>
+		planFromRun(String(run.id), String(attempts.length), api, download);
+	return { replies, artifacts, imageReceipt, downloads, plan };
+}
+
+test("uses the canonical workflow ID and endpoint attempt for qualified REST paths and jobs without run_attempt", async () => {
+	const first = allJobs(1);
+	const second = [{ ...first[0], id: 400 }, job("build (web)", 2)];
+	for (const job of [...first, ...second]) delete job.run_attempt;
+	const { replies, imageReceipt, plan, downloads } = previewFixture(
+		first,
+		second,
+	);
+	imageReceipt("web", 2);
+	const metadata = replies.get(runPath + "/attempts/2");
+	metadata.path += "@main";
+	await plan();
+	assert(downloads.includes("preview-source-1"));
+	assert(downloads.includes("preview-web-" + sha + "-2"));
+	metadata.workflow_id++;
+	await assert.rejects(plan, /MIRROR_RUN_UNTRUSTED/u);
+	metadata.workflow_id--;
+	metadata.path = ".github/workflows/prepare-preview-images.yml@topic";
+	await assert.rejects(plan, /MIRROR_RUN_UNTRUSTED/u);
+});
+
+test("checks the preview executor against the fully qualified main branch before consuming receipts", async () => {
+	const { replies, downloads, plan } = previewFixture(allJobs(1));
+	for (const ref of [
+		{ ...mainRef, ref: "refs/tags/main" },
+		{ ...mainRef, object: { type: "tag", sha: mainTip } },
+		{ ...mainRef, object: { type: "commit", sha: "main" } },
+	]) {
+		replies.set("git/ref/heads/main", ref);
+		await assert.rejects(plan, /MIRROR_RUN_SOURCE_NOT_ON_MAIN/u);
+	}
+	replies.set("git/ref/heads/main", mainRef);
+	for (const status of ["behind", "diverged", undefined]) {
+		replies.set(`compare/${executorSha}...${mainTip}`, { status });
+		await assert.rejects(plan, /MIRROR_RUN_SOURCE_NOT_ON_MAIN/u);
+	}
+	assert.deepEqual(downloads, []);
+});
+
+test("keeps the release source ancestry check and production index selection on a tag run", async () => {
+	const publication = {
+		...run,
+		run_attempt: 2,
+		event: "push",
+		head_branch: "v1.2.3",
+		head_sha: executorSha,
+		display_title: `push | publish-images | v1.2.3 | ${sha}`,
+	};
+	const template = `published-indexes-${sha}-2`;
+	const platform = `published-platform-indexes-${sha}-2`;
+	const listed = [{ name: template, expired: false, size_in_bytes: 500 }];
+	const replies = new Map([
+		[`${runPath}/attempts/2`, publication],
+		[
+			"actions/workflows/publish-images.yml",
+			{ id: 77, path: ".github/workflows/publish-images.yml" },
+		],
+		["git/ref/heads/main", mainRef],
+		[`compare/${sha}...${mainTip}`, { status: "identical" }],
+		[`${runPath}/artifacts?per_page=100`, [{ artifacts: listed }]],
+	]);
+	const plan = () =>
+		planFromRun(
+			"42",
+			"2",
+			(path) => {
+				assert(replies.has(path), `unexpected REST path ${path}`);
+				return replies.get(path);
+			},
+			async (name, file) => {
+				if (name === template && file === "published-indexes.jsonl")
+					return lines(templateNames);
+				assert.deepEqual(
+					[name, file],
+					[platform, "published-platform-indexes.jsonl"],
+				);
+				return lines(platformNames);
+			},
+		);
+	assert.equal((await plan()).images.length, templateNames.length);
+	listed.push({ ...listed[0], name: platform });
+	assert.equal((await plan()).images.length, images.length);
+	replies.set(`compare/${sha}...${mainTip}`, { status: "diverged" });
+	await assert.rejects(plan, /MIRROR_RUN_SOURCE_NOT_ON_MAIN/u);
+});
+
+test("binds the source and all ten digests to their actual executions across partial reruns", async () => {
+	const first = allJobs(1);
+	first.find((row) => row.name === "build (platform-api)").conclusion =
+		"failure";
+	const second = job("build (platform-api)", 2);
+	const carried = (previous) => ({
+		...previous,
+		id: previous.id + 300,
+		run_attempt: 3,
+	});
+	const { plan, replies, downloads, imageReceipt } = previewFixture(
+		first,
+		[second],
+		[carried(first[0]), carried(second), job("build (web)", 3)],
+	);
+	replies.get(`${runPath}/attempts/1`).conclusion = "failure";
+	imageReceipt("platform-api", 2);
+	imageReceipt("web", 3);
+	imageReceipt("web", 4);
+	const result = await plan();
+	assert.equal(result.sourceSha, sha);
+	assert.equal(result.status, "planned");
+	const executedAt = (name) => ({ "platform-api": 2, web: 3 })[name] ?? 1;
+	assert.deepEqual(
+		result.images.map(({ name, digest }) => [name, digest]),
+		images.map((name) => [name, digestOf(`${name}-${executedAt(name)}`)]),
+	);
+	assert.deepEqual(downloads, [
+		"preview-source-1",
+		...images.map((name) => `preview-${name}-${sha}-${executedAt(name)}`),
+	]);
+});
+
+test("rejects a missing rerun receipt while the older receipt is still available", async () => {
+	const partial = previewFixture(allJobs(1), [job("build (web)", 2)]);
+	assert(partial.artifacts.has(`preview-web-${sha}-1`));
+	await assert.rejects(partial.plan, /MIRROR_PREVIEW_ARTIFACT_MISSING/u);
+	assert(!partial.downloads.includes(`preview-web-${sha}-1`));
+
+	const { plan, artifacts, imageReceipt } = previewFixture(
+		allJobs(1),
+		allJobs(2),
+	);
+	artifacts.set("preview-source-2", artifacts.get("preview-source-1"));
+	for (const name of images) imageReceipt(name, 2);
+	assert.equal((await plan()).images.length, 10);
+	for (const prefix of [
+		"preview-source-",
+		...images.map((name) => `preview-${name}-${sha}-`),
+	]) {
+		const latest = artifacts.get(`${prefix}2`);
+		artifacts.delete(`${prefix}2`);
+		assert(artifacts.has(`${prefix}1`));
+		await assert.rejects(plan, /MIRROR_PREVIEW_ARTIFACT_MISSING/u);
+		artifacts.set(`${prefix}2`, latest);
+	}
+});
+
+test("rejects absent, unsuccessful, ambiguous and inconsistent preview job metadata", async () => {
+	for (const name of ["plan", "build (web)"]) {
+		const rows = allJobs(1);
+		rows.find((row) => row.name === name).name = `${name} extra`;
+		await assert.rejects(
+			previewFixture(rows).plan,
+			/MIRROR_PREVIEW_JOB_MISSING/u,
+		);
+	}
+	const web = job("build (web)", 2);
+	for (const change of [
+		{ conclusion: "failure" },
+		{ conclusion: "skipped" },
+		{ conclusion: "cancelled" },
+		{ status: "in_progress", conclusion: null },
+	]) {
+		await assert.rejects(
+			previewFixture(allJobs(1), [{ ...web, ...change }]).plan,
+			/MIRROR_PREVIEW_JOB_NOT_SUCCESSFUL/u,
+		);
+	}
+	for (const rows of [
+		[web, { ...web, id: web.id + 1 }],
+		[{ ...web, run_attempt: 1 }],
+		[{ ...web, run_id: 43 }],
+		[{ ...web, head_sha: sha }],
+		[{ ...web, id: job("plan", 1).id }],
+		[{ ...web, started_at: time(1, 5) }],
+		[job("plan", 2)],
+		[],
+	]) {
+		await assert.rejects(
+			previewFixture(allJobs(1), rows).plan,
+			/MIRROR_PREVIEW_JOB_INVALID/u,
+		);
+	}
+	const incomplete = previewFixture(allJobs(1), [web]);
+	incomplete.replies.get(`${runPath}/attempts/2/jobs?per_page=100`)[0]
+		.total_count++;
+	await assert.rejects(incomplete.plan, /MIRROR_PREVIEW_JOB_INVALID/u);
+});
+
+test("rejects receipts that conflict with the recorded producer attempts", async () => {
+	const { plan, artifacts, imageReceipt } = previewFixture(allJobs(1), [
+		job("build (platform-api)", 2),
+	]);
+	imageReceipt("platform-api", 2);
+	artifacts.set("preview-source-2", artifacts.get("preview-source-1"));
+	await assert.rejects(plan, /MIRROR_PREVIEW_ARTIFACT_MISMATCH/u);
+	artifacts.delete("preview-source-2");
+	imageReceipt("web", 2);
+	await assert.rejects(plan, /MIRROR_PREVIEW_ARTIFACT_MISMATCH/u);
+});
+
+test("rejects duplicate or expired artifacts for the selected producer", async () => {
+	const { plan, replies, artifacts } = previewFixture(allJobs(1));
+	const listed = Array.from(artifacts.keys(), (name) => ({
+		name,
+		expired: false,
+		size_in_bytes: 500,
+	}));
+	const web = listed.find(
+		(artifact) => artifact.name === `preview-web-${sha}-1`,
+	);
+	replies.set(`${runPath}/artifacts?per_page=100`, [
+		{ artifacts: listed },
+		{ artifacts: [web] },
+	]);
+	await assert.rejects(plan, /MIRROR_RELEASE_ARTIFACT_INVALID/u);
+	replies.set(`${runPath}/artifacts?per_page=100`, [{ artifacts: listed }]);
+	web.expired = true;
+	await assert.rejects(plan, /MIRROR_RELEASE_ARTIFACT_INVALID/u);
+});
+
+test("validates the admitted source and the contents of the selected image receipt", async () => {
+	const { plan, artifacts } = previewFixture(allJobs(1));
+	const key = `preview-web-${sha}-1`;
+	const latest = artifacts.get(key);
+	for (const change of [
+		{ name: "other" },
+		{ sourceSha: executorSha },
+		{ source: `${ghcr}/other@${latest.digest}` },
+		{ status: "failed" },
+	]) {
+		artifacts.set(key, { ...latest, ...change });
+		await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/u);
+	}
+	artifacts.set("preview-source-1", {
+		...artifacts.get("preview-source-1"),
+		mainSha: sha,
+	});
+	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/u);
 });
 
 test("plans the amd64 child manifest of every template and Platform image", () => {

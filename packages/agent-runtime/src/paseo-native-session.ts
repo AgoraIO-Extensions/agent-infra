@@ -12,6 +12,7 @@ import {
 	type PaseoTransport,
 	PaseoTransportError,
 } from "./paseo-transport.js";
+import { piPaseoWorkspaceReadFacts } from "./pi-paseo-workspace-read.js";
 import type {
 	NativeSession,
 	NativeSessionOptions,
@@ -40,6 +41,7 @@ type SessionInput = {
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
+	piWorkspaceRead?: { observedSkillReads?: ReadonlySet<string> };
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
@@ -117,6 +119,7 @@ export async function openPaseoNativeSession({
 	compactProvider,
 	prepareSelection,
 	openCodeRead,
+	piWorkspaceRead,
 }: SessionInput): Promise<
 	NativeSession & { handleCancellationStreamLoss(): Promise<boolean> }
 > {
@@ -538,6 +541,9 @@ export async function openPaseoNativeSession({
 				openCodeRead && !session.openCodeReview
 					? openPaseoReadTurn(session, openCodeRead, signal)
 					: undefined;
+			const piReads = piWorkspaceRead
+				? piPaseoWorkspaceReadFacts(session, piWorkspaceRead.observedSkillReads)
+				: undefined;
 			let sent = false;
 			let timelineChanged = false;
 			const shellPhases = new Map<
@@ -549,7 +555,8 @@ export async function openPaseoNativeSession({
 			let epoch: string | undefined;
 			let unsubscribe: (() => Promise<void>) | undefined;
 			try {
-				unsubscribe = await transport.subscribe(id, ({ event }) => {
+				unsubscribe = await transport.subscribe(id, (message) => {
+					const { event } = message;
 					if (
 						event.type === "subscription_restored" ||
 						event.type === "error" ||
@@ -557,6 +564,17 @@ export async function openPaseoNativeSession({
 					) {
 						observation.abort();
 						return;
+					}
+					if (
+						piReads &&
+						event.type === "timeline" &&
+						event.item.type === "tool_call"
+					) {
+						piReads.observe(
+							event.turnId,
+							event.item,
+							"timestamp" in message ? message.timestamp : undefined,
+						);
 					}
 					if (reads && event.type === "permission_requested") {
 						reads.request(event.request);
@@ -568,6 +586,7 @@ export async function openPaseoNativeSession({
 						(event.item.type === "assistant_message" ||
 							(event.item.type === "tool_call" &&
 								(reads ||
+									piReads ||
 									(event.provider === "codex" &&
 										event.item.detail.type === "shell"))))
 					) {
@@ -688,6 +707,12 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					boundTurn = turnId;
+					if (piReads) {
+						for (const row of page.entries)
+							if (row.turnId === turnId && row.item.type === "tool_call")
+								piReads.observe(turnId, row.item, row.timestamp);
+						await piReads.reconcile(turnId);
+					}
 					epoch = page.epoch;
 					if (
 						reads &&
@@ -749,13 +774,19 @@ export async function openPaseoNativeSession({
 						published = answer;
 					}
 					if (status) {
+						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
 						return { stopReason: status };
 					}
 				}
 			} catch (error) {
 				if (sent) {
-					await session.markUnknown?.();
+					try {
+						if (boundTurn) await piReads?.reconcile(boundTurn);
+						await piReads?.close();
+					} finally {
+						await session.markUnknown?.();
+					}
 					// A later timeline or thread conflict cannot undo an SDK submission.
 					if (isPaseoSubmissionConflict(error)) throw unknown();
 				} else if (
