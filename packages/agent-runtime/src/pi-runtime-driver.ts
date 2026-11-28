@@ -89,12 +89,25 @@ export const PiRuntimeDriver = {
 				`/skill:${name}${parameters.length > 0 ? ` ${parameters}` : ""}`,
 			browserCapability: options.browserCapability,
 			supportsAttachments: true,
-			supportsInput: (input, nativeId) =>
-				!usesPaseo(nativeId) ||
-				(input.attachments.length === 0 &&
-					"text" in input &&
-					input.text.trim().length > 0 &&
-					!input.text.trimStart().startsWith("/")),
+			supportsInput: (input, nativeId, browser) => {
+				if (!usesPaseo(nativeId)) return true;
+				const text = "text" in input ? input.text.trim() : "";
+				if (text.startsWith("/")) return false;
+				if (!input.attachments.length) return text.length > 0;
+				const capability =
+					typeof options.browserCapability === "function"
+						? options.browserCapability()
+						: options.browserCapability;
+				return (
+					!!browser &&
+					!!capability &&
+					browser.capabilityVersion === capability.capabilityVersion &&
+					browser.binding.imageDigest.split("@").at(-1) ===
+						capability.provenance.imageDigest &&
+					browser.isCurrent?.() !== false &&
+					capability.operations.includes("files")
+				);
+			},
 			// #3225：附件物化到 Conversation 工作区并追加清单，图片另外作为 RPC image 块。
 			workspaceAttachments: true,
 			supportsResultFiles: true,

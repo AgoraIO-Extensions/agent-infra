@@ -160,7 +160,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 					},
 				}
 			: {}),
-		async executeTool(request, signal, revalidate) {
+		async executeTool(request, signal, revalidate, files) {
 			if (closing) throw new Error("RUNTIME_BROWSER_SESSION_CLOSED");
 			if (!deadline) {
 				deadline = AbortSignal.timeout(
@@ -180,7 +180,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 			bounded.throwIfAborted();
 			if (closing) throw new Error("RUNTIME_BROWSER_SESSION_CLOSED");
 			revalidate?.();
-			return execute(request, bounded, revalidate);
+			return execute(request, bounded, revalidate, files);
 		},
 		close,
 	};

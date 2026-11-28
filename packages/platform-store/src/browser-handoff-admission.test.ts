@@ -23,6 +23,8 @@ const executionId = "execution-browser-handoff-store";
 const turnId = "turn-browser-handoff-store";
 const authorizationRevision = "authorization-browser-handoff-store";
 
+import { seedSessionSandboxFixture } from "./session-sandbox.fixture.ts";
+
 let databaseUrl = "";
 let client: ReturnType<typeof postgres>;
 let testDatabase: PostgresTestDatabase | undefined;
@@ -191,7 +193,81 @@ async function seed(status: "active" | "ready" = "active") {
 		 ${turnId}, 'processing', 1, 7, ${authorizationRevision}, now(), now())`;
 }
 
+async function seedConfirmation(
+	expiresAt = new Date(Date.now() + 60_000),
+	resourceFence = 1,
+) {
+	const confirmationId = "confirmation-browser-handoff-store";
+	const payload = {
+		type: "browser.side_effect",
+		status: "pending",
+		confirmationId,
+		requestedAt: new Date(Date.now() - 120_000).toISOString(),
+		expiresAt: expiresAt.toISOString(),
+		operation: "click",
+		targetOrigin: "https://example.test",
+		redactedTargetSummary: "提交表单",
+		binding: {
+			subjectId: actorId,
+			agentId,
+			conversationId,
+			executionId,
+			sessionGeneration: 1,
+			resourceFence,
+			workloadRevision: 1,
+			imageDigest: "sha256:" + "a".repeat(64),
+			capabilityVersion: 1,
+			capabilityRevision: 1,
+			pageRevision: 1,
+			actionId: "action",
+			confirmationId,
+			operationRef: "operation",
+			attemptRef: "attempt",
+		},
+	};
+	await client`insert into platform.conversation_events
+		(event_id, conversation_id, execution_id, adapter_event_key, sequence, conversation_cursor, event_type, event_payload, event_digest,source,runtime_cursor,occurred_at)
+		values ('side-effect',${conversationId},${executionId},'event',1,1,'browser.side_effect',${client.json(payload)},${createHash("sha256").update(JSON.stringify(payload)).digest("hex")},'runtime','1',now())`;
+}
+
 describe("Postgres Browser handoff admission", () => {
+	it("requires an unexpired original confirmation and accepts a single decision across idempotency keys", async () => {
+		await seed();
+		await seedSessionSandboxFixture(client, conversationId);
+		const submit = (key: string, commandValue: BrowserHandoffCommandV1) => {
+			const { input } = request(key, commandValue);
+			return transaction.admit(
+				input,
+				async (state) => plan(input, state),
+				async () => true,
+			);
+		};
+		const confirm = sideEffect("confirm_side_effect");
+		const cancel = sideEffect("cancel_side_effect");
+		await expect(submit("missing", confirm)).resolves.toMatchObject({
+			outcome: "stale",
+		});
+		await seedConfirmation(new Date(Date.now() - 1));
+		await expect(submit("expired", confirm)).resolves.toMatchObject({
+			outcome: "stale",
+		});
+		await client`delete from platform.conversation_events where conversation_id = ${conversationId}`;
+		await seedConfirmation(new Date(Date.now() + 60_000), 7);
+		await expect(submit("stale-resource", confirm)).resolves.toMatchObject({
+			outcome: "stale",
+		});
+		await client`delete from platform.conversation_events where conversation_id = ${conversationId}`;
+		await seedConfirmation();
+		const decisions = await Promise.all([
+			submit("cancelling", cancel),
+			submit("confirming", confirm),
+		]);
+		expect(decisions.map((value) => value.outcome).sort()).toEqual([
+			"accepted",
+			"stale",
+		]);
+		expect(await client`select id from platform.outbox_items`).toHaveLength(1);
+	});
 	it("commits one existing outbox/idempotency transaction and replays it", async () => {
 		await seed();
 		const { request: commandRequest, input } = request();
@@ -243,6 +319,7 @@ describe("Postgres Browser handoff admission", () => {
 		"commits and replays %s through the same outbox",
 		async (_name, commandValue) => {
 			await seed();
+			if ("confirmationId" in commandValue) await seedConfirmation();
 			const { input } = request(
 				`browser-handoff-${commandValue.command}`,
 				commandValue,

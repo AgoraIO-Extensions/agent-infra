@@ -16,6 +16,7 @@ export const piPaseoBrowserOperations = [
 	"navigate",
 	"observe",
 	"interact",
+	"files",
 	"handoff",
 ] as const;
 export type PiPaseoBrowserOperation = (typeof piPaseoBrowserOperations)[number];
@@ -129,6 +130,7 @@ export async function openPiPaseoBrowser(
 	const operations = piPaseoBrowserOperations.filter(
 		(op) =>
 			capability.operations.includes(op) &&
+			(op !== "files" || session.browserFiles !== undefined) &&
 			(op !== "handoff" ||
 				!!(
 					capability.policy.allowUserHandoff &&
@@ -139,6 +141,10 @@ export async function openPiPaseoBrowser(
 				)),
 	);
 	if (!operations.length) throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
+	const effects =
+		capability.operations.includes("side_effects") &&
+		!!session.recordBrowserEvent &&
+		!!session.waitForBrowserDecision;
 	const assertCurrent = () => {
 		const current = readCapability();
 		if (
@@ -147,6 +153,7 @@ export async function openPiPaseoBrowser(
 			current.capabilityVersion !== capability.capabilityVersion ||
 			!isDeepStrictEqual(current.provenance, capability.provenance) ||
 			!isDeepStrictEqual(current.policy, capability.policy) ||
+			(effects && !current.operations.includes("side_effects")) ||
 			!operations.every((op) => current.operations.includes(op))
 		)
 			throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
@@ -298,15 +305,21 @@ export async function openPiPaseoBrowser(
 					workloadRevision: binding.workloadRevision,
 					imageDigest: binding.imageDigest,
 					sideEffect:
-						request.tool === "browser_interact" &&
-						(context.observedSideEffect?.(request) ?? true),
+						(request.tool === "browser_files" &&
+							request.arguments.kind === "upload") ||
+						(request.tool === "browser_interact" &&
+							(context.observedSideEffect?.(request) ?? true)),
 				};
+				// The native call prepares a preview. The user's command owns the original submission attempt.
+				const preview = browser.sideEffect && effects;
 				return runTool(
 					{
-						operationRef,
-						attemptRef,
-						toolId: `browser:${request.tool}`,
-						browser,
+						operationRef: preview ? randomUUID() : operationRef,
+						attemptRef: preview ? randomUUID() : attemptRef,
+						toolId: preview
+							? "browser:prepare_submission"
+							: `browser:${request.tool}`,
+						...(preview ? {} : { browser }),
 					},
 					signal,
 					async (revalidate) => {
@@ -374,7 +387,7 @@ export async function openPiPaseoBrowser(
 								handoff.clearFrame?.();
 							}
 						}
-						if (browser.sideEffect)
+						if (browser.sideEffect && !effects)
 							return {
 								value: {
 									actionId,
@@ -389,7 +402,12 @@ export async function openPiPaseoBrowser(
 								phase: "failed",
 								failureCode: "authorization_denied",
 							};
-						const result = await execute(request, signal, revalidate);
+						const result = await execute(
+							request,
+							signal,
+							revalidate,
+							session.browserFiles,
+						);
 						if (
 							result.actionId !== actionId ||
 							result.operationRef !== operationRef ||
@@ -398,6 +416,55 @@ export async function openPiPaseoBrowser(
 							result.phase === "unknown"
 						)
 							throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
+						if (
+							result.confirmation &&
+							session.recordBrowserEvent &&
+							session.waitForBrowserDecision &&
+							effects
+						) {
+							revalidate();
+							const decision = await session.waitForBrowserDecision(
+								result.confirmation,
+								signal,
+							);
+							if (decision.phase === "unknown")
+								return {
+									phase: "completed",
+									value: {
+										...result,
+										confirmation: undefined,
+										phase: "failed" as const,
+										success: false,
+										failureCode: "BROWSER_ORIGINAL_SUBMISSION_UNCONFIRMED",
+										contentItems: [
+											{
+												type: "inputText" as const,
+												text: "原网页提交待核实。请勿重新提交。",
+											},
+										],
+									},
+								};
+							const success =
+								decision.phase === "completed" && !decision.failureCode;
+							return {
+								phase: "completed",
+								value: {
+									...result,
+									confirmation: undefined,
+									phase: success ? ("completed" as const) : ("failed" as const),
+									success,
+									failureCode: decision.failureCode,
+									contentItems: [
+										{
+											type: "inputText" as const,
+											text: success
+												? "网页提交已核实"
+												: "网页提交已取消或未执行",
+										},
+									],
+								},
+							};
+						}
 						return {
 							value: result,
 							phase: result.phase,

@@ -1532,6 +1532,10 @@
           "turnId": {
             "minLength": 1,
             "type": "string"
+          },
+          "verifyOnly": {
+            "const": true,
+            "type": "boolean"
           }
         },
         "required": [

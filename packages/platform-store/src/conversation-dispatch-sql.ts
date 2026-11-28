@@ -33,8 +33,8 @@ import {
 	terminal,
 } from "./conversation-dispatch-validation.js";
 import {
+	readReadySessionSandboxFence,
 	readSessionSandboxBinding,
-	readSessionSandboxReadiness,
 } from "./session-sandbox.js";
 import { insertTaskAuthorization } from "./task-authorization.js";
 
@@ -118,13 +118,17 @@ export async function lockConversation(
 	const row = rows[0];
 	if (!row) return undefined;
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
-	return sandbox
-		? {
-				...row,
-				sandbox,
-				sandbox_ready: await readSessionSandboxReadiness(transaction, sandbox),
-			}
-		: undefined;
+	if (!sandbox) return undefined;
+	const sandboxResourceFence = await readReadySessionSandboxFence(
+		transaction,
+		sandbox,
+	);
+	return {
+		...row,
+		sandbox,
+		sandbox_ready: sandboxResourceFence !== undefined,
+		sandboxResourceFence,
+	};
 }
 
 export async function lockExecution(

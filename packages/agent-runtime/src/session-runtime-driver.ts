@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { FileProjectionV1Schema } from "@agent-infra/contracts/files";
 import {
 	type BrowserCapabilityAvailableV1,
@@ -28,7 +29,15 @@ import {
 	RuntimeStatusV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { z } from "zod";
+import {
+	type BrowserFormReceipt,
+	creationReceipt,
+} from "./browser-form-submission.js";
 import type { BrowserHandoffRecordV1 } from "./browser-handoff.js";
+import {
+	type BrowserSessionFilesV1,
+	createBrowserSessionFilesV1,
+} from "./browser-session-files.js";
 import { createCodexBrowserToolDescriptorsV1 } from "./codex-browser-tools.js";
 import type {
 	RuntimeBrowserHandoffRequestV1,
@@ -166,6 +175,7 @@ export interface SessionRuntimeDriverOptions {
 	readonly supportsInput?: (
 		input: Submit["input"],
 		nativeId?: string,
+		browser?: import("./driver.js").RuntimeBrowserExecutionContextV1,
 	) => boolean;
 	/**
 	 * #3225：标准模板（Pi、OpenCode）把附件物化到 Conversation 工作区并在原生输入后追加清单；
@@ -233,7 +243,15 @@ export interface NativeSessionOptions {
 	resolveModelCredential?: RuntimeModelCredentialResolver;
 	/** Request-local Browser context; never persisted or selected by native input. */
 	readonly browser?: import("./driver.js").RuntimeBrowserExecutionContextV1;
+	readonly browserFiles?: BrowserSessionFilesV1;
 	/** Request-local producer seam for adapter-owned model/tool operation facts. */
+	readonly waitForBrowserDecision?: (
+		confirmation: Extract<
+			RuntimeBrowserRequestV2,
+			{ type: "browser.side_effect" }
+		>["payload"],
+		signal: AbortSignal,
+	) => Promise<RuntimeBrowserSideEffectConfirmationResultV1>;
 	readonly recordBrowserEvent?: (
 		event: RuntimeBrowserRequestV2,
 	) => Promise<void>;
@@ -367,6 +385,13 @@ interface Turn {
 	events: RuntimeEvent[];
 	/** Durable metadata-only facts emitted by shared non-Codex operation adapters. */
 	operationFacts?: RuntimeOperationFactV2[];
+	browserDecisions?: {
+		subjectId: string;
+		binding: RuntimeBrowserSideEffectConfirmationRequestV1["binding"];
+		command: "confirm" | "reject" | "cancel";
+		receipt?: BrowserFormReceipt;
+		fileSelectedLocally?: true;
+	}[];
 	operationRef?: string;
 	attemptRef?: string;
 	/**
@@ -555,6 +580,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		selector: "commands",
 		read: RuntimeNativeMetadataReadContextV1,
 	) => Promise<NativeMetadataCommandsProjectionV2>;
+	private readonly browserDecisions = new Map<
+		string,
+		(result: RuntimeBrowserSideEffectConfirmationResultV1) => void
+	>();
 	private constructor(
 		private readonly options: SessionRuntimeDriverOptions,
 		private readonly index: DurableJsonFile<Index>,
@@ -1108,6 +1137,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							!RuntimeEventSchema.safeParse(event).success ||
 							(event.schemaVersion === 2 &&
 								!RuntimeFileEventV2Schema.safeParse(event).success &&
+								!RuntimeBrowserRequestEventV2Schema.safeParse(event).success &&
 								!RuntimeEventV2Schema.safeParse(event).success) ||
 							event.executionId !== turn.executionId ||
 							event.cursor !== `${this.options.cursorPrefix}-${sequence}` ||
@@ -1862,7 +1892,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			command.kind === "submit-turn" &&
-			this.options.supportsInput?.(commandInput, before.nativeId) === false
+			this.options.supportsInput?.(commandInput, before.nativeId, browser) ===
+				false
 		)
 			declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
 				new RuntimeHostError(
@@ -2128,6 +2159,47 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				},
 				...(resolveModelCredential ? { resolveModelCredential } : {}),
 				...(browser ? { browser } : {}),
+				waitForBrowserDecision: async (confirmation, signal) => {
+					const key = confirmation.confirmationId;
+					const wait =
+						Promise.withResolvers<RuntimeBrowserSideEffectConfirmationResultV1>();
+					const timeout = Math.min(
+						Math.max(Date.parse(confirmation.expiresAt) - Date.now(), 0),
+						300_000,
+					);
+					const end = () =>
+						wait.resolve({
+							actionId: confirmation.binding.actionId,
+							operationRef: confirmation.binding.operationRef,
+							attemptRef: confirmation.binding.attemptRef,
+							phase: "failed",
+							failureCode: "BROWSER_CONFIRMATION_EXPIRED",
+						});
+					const timer = setTimeout(end, timeout);
+					this.browserDecisions.set(key, wait.resolve);
+					signal.addEventListener("abort", end, { once: true });
+					try {
+						signal.throwIfAborted();
+						await sessionOptions.recordBrowserEvent?.({
+							type: "browser.side_effect",
+							payload: confirmation,
+						});
+						return await wait.promise;
+					} finally {
+						clearTimeout(timer);
+						signal.removeEventListener("abort", end);
+						this.browserDecisions.delete(key);
+					}
+				},
+				...(browser && fileBridge
+					? {
+							browserFiles: createBrowserSessionFilesV1(
+								fileBridge,
+								commandInput.attachments,
+								(receipt) => this.recordResultFile(command, receipt),
+							),
+						}
+					: {}),
 				recordBrowserEvent: async (event) => {
 					if (
 						this.closed ||
@@ -3675,6 +3747,129 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		}
 	}
 
+	/** Only query the resource identified by the original accepted POST. */
+	async queryBrowserSideEffect(
+		ref: string,
+		executionId: string,
+		request: RuntimeBrowserSideEffectConfirmationRequestV1,
+		context: import("./driver.js").RuntimeDriverExecutionContextV1,
+		signal: AbortSignal,
+	): Promise<RuntimeBrowserSideEffectConfirmationResultV1> {
+		const { binding } = request;
+		const result = {
+			actionId: binding.actionId,
+			operationRef: binding.operationRef,
+			attemptRef: binding.attemptRef,
+		};
+		const browser = context.browser;
+		if (
+			!browser ||
+			!browser.principal ||
+			browser.isCurrent?.() === false ||
+			browser.binding.agentId !== binding.agentId ||
+			browser.binding.conversationId !== binding.conversationId ||
+			browser.binding.sessionGeneration !== binding.sessionGeneration ||
+			browser.binding.resourceFence !== binding.resourceFence ||
+			browser.binding.workloadRevision !== binding.workloadRevision ||
+			browser.binding.imageDigest !== binding.imageDigest ||
+			browser.capabilityVersion !== binding.capabilityVersion ||
+			binding.executionId !== executionId
+		)
+			unavailable();
+		const owner = this.index
+			.read()
+			.sessions.find(
+				(session) =>
+					session.ref === ref &&
+					session.agentId === binding.agentId &&
+					session.conversationId === binding.conversationId &&
+					session.sessionGeneration === binding.sessionGeneration,
+			);
+		if (!owner || this.cancelled(ref)) unavailable();
+		const existing = this.files.get(ref);
+		let state: Session;
+		if (existing) state = (await existing).read();
+		else {
+			// Read the last atomic commit without opening the native SDK or mutating the Session recovery cache.
+			const directory = join(this.options.path, ref);
+			const path = join(directory, "state.json");
+			if (
+				(await realpath(directory)) !== directory ||
+				!(await lstat(path)).isFile()
+			)
+				unavailable();
+			state = JSON.parse(await readFile(path, "utf8")) as Session;
+			if (
+				state.schemaVersion !== 1 ||
+				!isDeepStrictEqual(state.binding, owner) ||
+				!Array.isArray(state.turns)
+			)
+				unavailable();
+		}
+		const turn = state.turns.find((item) => item.executionId === executionId);
+		const original = turn?.events.find(
+			(event) =>
+				event.type === "browser.side_effect" &&
+				event.payload.confirmationId === binding.confirmationId,
+		);
+		if (
+			!original ||
+			original.type !== "browser.side_effect" ||
+			!RuntimeBrowserRequestEventV2Schema.safeParse(original).success
+		)
+			return { ...result, phase: "unknown" };
+		const {
+			subjectId,
+			capabilityRevision: _,
+			...originalBinding
+		} = original.payload.binding;
+		if (
+			subjectId !== browser.principal.id ||
+			!isDeepStrictEqual(originalBinding, binding)
+		)
+			unavailable();
+		const decision = turn?.browserDecisions?.find(
+			(item) =>
+				item.subjectId === subjectId &&
+				isDeepStrictEqual(item.binding, binding),
+		);
+		if (!decision || decision.command !== request.command || state.cancelled)
+			return { ...result, phase: "unknown" };
+		if (decision.command !== "confirm")
+			return {
+				...result,
+				phase: "completed",
+				failureCode:
+					decision.command === "cancel"
+						? "BROWSER_SIDE_EFFECT_CANCELLED"
+						: "BROWSER_SIDE_EFFECT_REJECTED",
+			};
+		signal.throwIfAborted();
+		if (
+			original.payload.operation === "upload" &&
+			decision.fileSelectedLocally &&
+			!decision.receipt
+		)
+			return { ...result, phase: "completed" };
+		request.revalidate?.();
+		const receipt = decision.receipt;
+		if (
+			!receipt ||
+			!creationReceipt(
+				original.payload.targetOrigin,
+				201,
+				receipt.location,
+				receipt.etag,
+			)
+		)
+			return { ...result, phase: "unknown" };
+		const verified =
+			decision.receipt &&
+			(await browser.verifyFormReceipt?.(decision.receipt, signal));
+		if (browser.isCurrent?.() === false || signal.aborted) unavailable();
+		return { ...result, phase: verified ? "completed" : "unknown" };
+	}
+
 	/** Execute Browser side-effect confirmation through the existing controller. */
 	async executeBrowserSideEffect(
 		nativeSessionRef: string,
@@ -3714,7 +3909,117 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		)
 			unavailable();
 		browser.handoff?.controller.assertAgentAccess();
-		return browser.executeSideEffect(request, signal);
+		// Pi issues an original request event before exposing the decision. Older adapters retain their controller contract.
+		const original = turn.events?.find(
+			(event) =>
+				event.type === "browser.side_effect" &&
+				event.payload.confirmationId === request.binding.confirmationId,
+		);
+		if (!original || original.type !== "browser.side_effect")
+			return browser.executeSideEffect(request, signal);
+		const {
+			subjectId,
+			capabilityRevision: _,
+			...originalBinding
+		} = original.payload.binding;
+		if (
+			browser.principal?.id !== subjectId ||
+			browser.isCurrent?.() === false ||
+			!isDeepStrictEqual(originalBinding, request.binding)
+		)
+			unavailable();
+		let fresh = false;
+		await file.update((current) => {
+			const active = current.turns.find(
+				(item) => item.executionId === executionId,
+			);
+			if (
+				!active ||
+				current.cancelled ||
+				terminal(active.status) ||
+				active.unknownHold
+			)
+				unavailable();
+			active.browserDecisions ??= [];
+			if (
+				active.browserDecisions.some(
+					(item) =>
+						item.binding.confirmationId === request.binding.confirmationId,
+				)
+			)
+				return;
+			if (Date.parse(original.payload.expiresAt) <= Date.now()) unavailable();
+			active.browserDecisions.push({
+				subjectId,
+				binding: request.binding,
+				command: request.command,
+			});
+			fresh = true;
+		});
+		if (!fresh)
+			return this.queryBrowserSideEffect(
+				nativeSessionRef,
+				executionId,
+				request,
+				context,
+				signal,
+			);
+		const recordEvidence = (
+			evidence: { receipt: BrowserFormReceipt } | { fileSelectedLocally: true },
+		) =>
+			file.update((current) => {
+				const active = current.turns.find(
+					(item) => item.executionId === executionId,
+				);
+				const decision = active?.browserDecisions?.find(
+					(item) =>
+						item.subjectId === subjectId &&
+						isDeepStrictEqual(item.binding, request.binding),
+				);
+				if (!decision || decision.command !== "confirm") unavailable();
+				if ("receipt" in evidence) {
+					if (
+						decision.fileSelectedLocally ||
+						(decision.receipt &&
+							!isDeepStrictEqual(decision.receipt, evidence.receipt))
+					)
+						unavailable();
+					decision.receipt = evidence.receipt;
+				} else {
+					if (original.payload.operation !== "upload" || decision.receipt)
+						unavailable();
+					decision.fileSelectedLocally = true;
+				}
+			});
+		let result: RuntimeBrowserSideEffectConfirmationResultV1;
+		try {
+			result = await browser.executeSideEffect(
+				{
+					...request,
+					observeReceipt: (receipt) => recordEvidence({ receipt }),
+					observeFileSelection: () =>
+						recordEvidence({ fileSelectedLocally: true }),
+				},
+				signal,
+			);
+			if (request.command === "confirm" && result.phase === "completed")
+				result = await this.queryBrowserSideEffect(
+					nativeSessionRef,
+					executionId,
+					request,
+					context,
+					signal,
+				);
+		} catch {
+			result = {
+				actionId: request.binding.actionId,
+				operationRef: request.binding.operationRef,
+				attemptRef: request.binding.attemptRef,
+				phase: "unknown",
+			};
+		}
+		this.browserDecisions.get(request.binding.confirmationId)?.(result);
+		return result;
 	}
 
 	/** Return bounded Browser descriptors from the deployment-owned projection. */

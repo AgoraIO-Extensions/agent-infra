@@ -515,6 +515,7 @@ export async function claimWork(
 	const claim: ConversationDispatchClaimV1 = {
 		schemaVersion: 1,
 		sandbox: conversation.sandbox,
+		sandboxResourceFence: conversation.sandboxResourceFence,
 		principal: executionPrincipalProjection(execution),
 		...executionKeyProjection(execution),
 		...(execution.task_wait_order === null

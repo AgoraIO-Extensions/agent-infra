@@ -47,7 +47,7 @@ function request(
 			sessionGeneration: 1,
 			capabilityVersion: 2,
 			pageRevision: 3,
-			resourceFence: 3,
+			resourceFence: 17,
 			workloadRevision: 4,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 		},
@@ -74,6 +74,88 @@ function events() {
 }
 
 describe("Browser side-effect Worker operation adapter", () => {
+	it.each([false, true])(
+		"queries the original unknown attempt without issuing another submit (verified=%s)",
+		async (verified) => {
+			const conversationEvents = events();
+			const runtimeRequest = request();
+			const response = {
+				schemaVersion: 3 as const,
+				hostSessionRef: runtimeRequest.hostSessionRef,
+				executionId: runtimeRequest.executionId,
+				actionId: runtimeRequest.binding.actionId,
+				operationRef: runtimeRequest.binding.operationRef,
+				attemptRef: runtimeRequest.binding.attemptRef,
+				outcome: "accepted" as const,
+				phase: verified ? ("completed" as const) : ("unknown" as const),
+			};
+			const runtime = {
+				browserSideEffect: vi.fn().mockResolvedValue(response),
+			};
+			const adapter = createBrowserSideEffectOperationAdapterV1({
+				events: conversationEvents,
+				runtime,
+			});
+			const { binding } = runtimeRequest;
+			const startedAt = "2026-10-15T00:00:00.000Z";
+			const previous = {
+				kind: "tool" as const,
+				toolId: "browser.side_effect:confirm",
+				operationRef: binding.operationRef,
+				attemptRef: binding.attemptRef,
+				phase: "unknown" as const,
+				startedAt,
+				finishedAt: startedAt,
+				failureCode: "interrupted" as const,
+				browser: {
+					actionId: binding.actionId,
+					capabilityVersion: binding.capabilityVersion,
+					pageRevision: binding.pageRevision,
+					sessionGeneration: binding.sessionGeneration,
+					resourceFence: binding.resourceFence,
+					workloadRevision: binding.workloadRevision,
+					imageDigest: binding.imageDigest,
+					sideEffect: true,
+				},
+			};
+			const result = adapter.execute({
+				request: runtimeRequest,
+				previous,
+				attempt: {
+					operationRef: binding.operationRef,
+					attemptRef: binding.attemptRef,
+				},
+				occurredAt: startedAt,
+				adapterEventKeyPrefix: "original",
+				runtimeCursorPrefix: "original",
+				now: () => "2026-10-15T00:00:01.000Z",
+				signal: new AbortController().signal,
+			});
+			if (verified) {
+				await expect(result).resolves.toMatchObject({ outcome: "replayed" });
+				expect(conversationEvents.commands).toMatchObject([
+					{
+						event: {
+							fact: {
+								phase: "completed",
+								startedAt,
+								operationRef: binding.operationRef,
+								attemptRef: binding.attemptRef,
+							},
+						},
+					},
+				]);
+			} else {
+				await expect(result).rejects.toMatchObject({ phase: "unknown" });
+				expect(conversationEvents.commands).toHaveLength(0);
+			}
+			expect(runtime.browserSideEffect).toHaveBeenCalledOnce();
+			expect(runtime.browserSideEffect.mock.calls[0]?.[0]).toMatchObject({
+				verifyOnly: true,
+				binding,
+			});
+		},
+	);
 	it("persists a completed Runtime confirmation through the existing operation authority", async () => {
 		const conversationEvents = events();
 		const runtime = {

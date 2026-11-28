@@ -186,6 +186,8 @@ export interface ConversationMetadataRecoveryV1 {
 export interface ConversationDispatchClaimV1 {
 	/** Production Store always supplies this; legacy in-memory fixtures are not a production authority. */
 	readonly sandbox?: SessionSandboxBindingV1;
+	/** Fence of the ready Session Sandbox allocation at claim time. */
+	readonly sandboxResourceFence?: number;
 	/** Durable Execution namespace; absence preserves only historical user claims. */
 	readonly principal?: import("./task-authorization.js").TaskPrincipalV1;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
@@ -298,7 +300,11 @@ export interface ConversationDispatchStorePortV1 {
 	readBrowserSideEffectBinding?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly confirmationId: string;
-	}): Promise<unknown | null>;
+	}): Promise<{
+		event: ConversationBrowserSideEffectEventV1;
+		acceptedAt: string;
+		previous?: ConversationOperationFactV2;
+	} | null>;
 	beginGenerationIsolation?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly failureCode: "RUNTIME_SESSION_RECOVERY_FAILED";

@@ -120,6 +120,7 @@ function actionRecordSummary(record: BrowserActionRecordV1) {
 		page: record.page,
 		sideEffect: record.sideEffect,
 		...(record.reasonCode ? { reasonCode: record.reasonCode } : {}),
+		...(record.resultFile ? { resultFile: record.resultFile } : {}),
 		...(record.artifact
 			? {
 					artifact: {
@@ -165,6 +166,33 @@ function actionRecordResult(
 			contentItems: [],
 			success: false,
 			failureCode: record.reasonCode ?? "operation_failed",
+			...(record.reasonCode === "BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED" &&
+			record.confirmation?.expiresAt &&
+			sameActionIdentity(request, record)
+				? {
+						confirmation: {
+							confirmationId: record.confirmation.confirmationId,
+							status: "pending" as const,
+							requestedAt: record.createdAt,
+							expiresAt: record.confirmation.expiresAt,
+							operation: record.kind,
+							targetOrigin: record.confirmation.origin,
+							redactedTargetSummary:
+								record.kind === "upload"
+									? "将选中的文件提交到当前网页表单"
+									: "提交当前网页表单",
+							binding: {
+								...request.binding,
+								subjectId: record.confirmation.subjectId,
+								capabilityRevision: request.binding.capabilityVersion,
+								actionId: request.actionId,
+								confirmationId: record.confirmation.confirmationId,
+								operationRef: request.operationRef,
+								attemptRef: request.attemptRef,
+							},
+						},
+					}
+				: {}),
 		};
 	return {
 		actionId: request.actionId,
@@ -237,7 +265,7 @@ export function createBrowserSessionDriverContextV1(input: {
 					))
 			);
 		},
-		executeTool: async (request, signal, revalidate) => {
+		executeTool: async (request, signal, revalidate, files) => {
 			// The Driver binds executionId, while this request-local context binds
 			// Agent/Conversation/Session and capability identity. A foreign tuple
 			// must never reach the Session controller, even in a controlled adapter.
@@ -268,26 +296,76 @@ export function createBrowserSessionDriverContextV1(input: {
 						await input.session.observe(pageReference(args), revalidate),
 					);
 				}
-				if (request.tool !== "browser_interact")
+				const fileAction = request.tool === "browser_files";
+				if (
+					fileAction &&
+					(!files || !input.capability.operations.includes("files"))
+				)
+					throw new Error("BROWSER_CAPABILITY_FILES_UNAVAILABLE");
+				if (!fileAction && request.tool !== "browser_interact")
 					throw new Error("BROWSER_TOOL_UNSUPPORTED");
 				const page = pageReference(args);
-				if (
+				const kind = args.kind as BrowserActionKindV1;
+				if (fileAction) {
+					if (
+						!["screenshot", "upload", "download"].includes(kind) ||
+						(kind === "screenshot"
+							? args.elementId !== undefined
+							: typeof args.elementId !== "string") ||
+						(kind === "upload"
+							? typeof args.attachmentRef !== "string"
+							: args.attachmentRef !== undefined)
+					)
+						throw new Error("BROWSER_FILE_ACTION_INVALID");
+				} else if (
 					typeof args.elementId !== "string" ||
-					!supportedInteractionKinds.has(args.kind as BrowserActionKindV1)
+					!supportedInteractionKinds.has(kind)
 				)
 					throw new Error("BROWSER_INTERACTION_INVALID");
-				const target: BrowserElementReferenceV1 = {
-					elementId: args.elementId,
-					pageId: page.pageId,
-					pageRevision: page.pageRevision,
-					role: "",
-					name: "",
-				};
+				const revalidateAction =
+					fileAction && kind === "screenshot"
+						? () => {
+								revalidate?.();
+								input.session.assertScreenshotAllowed?.(page);
+							}
+						: revalidate;
+				const target: BrowserElementReferenceV1 | undefined =
+					typeof args.elementId === "string"
+						? {
+								elementId: args.elementId,
+								pageId: page.pageId,
+								pageRevision: page.pageRevision,
+								role: "",
+								name: "",
+							}
+						: undefined;
+				const attachmentRef = args.attachmentRef;
 				const record = await input.session.act(
 					{
-						kind: args.kind as BrowserActionKindV1,
+						kind,
 						page,
 						target,
+						...(fileAction && kind === "upload" ? { sideEffect: true } : {}),
+						...(fileAction &&
+						kind === "upload" &&
+						files &&
+						typeof attachmentRef === "string"
+							? {
+									upload: {
+										attachmentRef,
+										read: (signal?: AbortSignal) =>
+											files.readUpload(
+												attachmentRef,
+												input.capability.policy.maxUploadBytes,
+												request.operationRef,
+												signal,
+											),
+									},
+								}
+							: {}),
+						...(fileAction && kind !== "upload" && files
+							? { publishArtifact: files.publish }
+							: {}),
 						...(typeof args.value === "string" ? { value: args.value } : {}),
 						...(typeof args.key === "string" ? { key: args.key } : {}),
 						actionId: request.actionId,
@@ -313,7 +391,7 @@ export function createBrowserSessionDriverContextV1(input: {
 						},
 					},
 					signal,
-					revalidate,
+					revalidateAction,
 				);
 				signal.throwIfAborted();
 				if (record.status === "unknown")
@@ -329,6 +407,9 @@ export function createBrowserSessionDriverContextV1(input: {
 				signal.removeEventListener("abort", cancel);
 			}
 		},
+		verifyFormReceipt: (receipt, signal) =>
+			input.session.verifyFormReceipt?.(receipt, signal) ??
+			Promise.resolve(false),
 		executeSideEffect: async (
 			request: RuntimeBrowserSideEffectConfirmationRequestV1,
 			signal,
@@ -348,6 +429,8 @@ export function createBrowserSessionDriverContextV1(input: {
 				throw new Error("BROWSER_SIDE_EFFECT_BINDING_MISMATCH");
 			const record = await input.session.confirmSideEffect({
 				command: request.command,
+				observeReceipt: request.observeReceipt,
+				revalidate: request.revalidate,
 				confirmationId: request.binding.confirmationId,
 				actionId: request.binding.actionId,
 				operationRef: request.binding.operationRef,
@@ -373,12 +456,16 @@ export function createBrowserSessionDriverContextV1(input: {
 				signal,
 			});
 			signal.throwIfAborted();
+			if (record.fileSelectedLocally) await request.observeFileSelection?.();
 			return {
 				actionId: record.actionId,
 				operationRef: request.binding.operationRef,
 				attemptRef: request.binding.attemptRef,
 				phase:
-					record.status === "completed"
+					record.status === "completed" ||
+					(request.command !== "confirm" &&
+						(record.reasonCode === "BROWSER_SIDE_EFFECT_REJECTED" ||
+							record.reasonCode === "BROWSER_SIDE_EFFECT_CANCELLED"))
 						? "completed"
 						: record.status === "failed" || record.status === "rejected"
 							? "failed"

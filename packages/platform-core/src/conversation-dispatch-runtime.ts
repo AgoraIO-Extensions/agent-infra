@@ -442,7 +442,7 @@ export function parseRuntimeEvent(
 				binding.conversationId !== claim.conversationId ||
 				binding.executionId !== claim.executionId ||
 				binding.sessionGeneration !== claim.sessionGeneration ||
-				binding.resourceFence !== claim.executionDeliveryFence ||
+				binding.resourceFence !== claim.sandboxResourceFence ||
 				binding.capabilityRevision !== binding.capabilityVersion ||
 				Date.parse(browser.expiresAt) <= Date.parse(browser.requestedAt)
 			)

@@ -887,6 +887,104 @@ it("hands the active page back to the same Execution without creating another br
 	expect(control).toHaveBeenCalledTimes(1);
 });
 
+it("reopens the signed original Session for receipt queries and keeps submissions bound to the live page", async () => {
+	const close = vi.fn(async () => {});
+	const factory = vi.fn(
+		(input: RuntimeBrowserExecutionContextFactoryInputV1) => ({
+			...input,
+			close,
+		}),
+	);
+	const f = await setup(undefined, factory);
+	const binding = {
+		agentId: "agent-1",
+		conversationId: "conversation-1",
+		sessionGeneration: 1,
+		resourceFence: 17,
+		workloadRevision: 4,
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	};
+	const current = (host: RuntimeHost) => {
+		(
+			host as unknown as {
+				browserExecutionContext: RuntimeBrowserExecutionContextV1;
+			}
+		).browserExecutionContext = { binding, capabilityVersion: 3 };
+	};
+	current(f.host);
+	const accepted = await f.host.submitTurnV4(f.transport);
+	const {
+		input: _input,
+		selection: _selection,
+		executionSource: _source,
+		keyBinding: _key,
+		grant: _grant,
+		...base
+	} = submission();
+	const target = {
+		...binding,
+		executionId: base.executionId,
+		capabilityVersion: 3,
+		pageRevision: 4,
+		actionId: "action-original",
+		confirmationId: "confirmation-original",
+		operationRef: "operation-original",
+		attemptRef: "attempt-original",
+	};
+	const dispatch =
+		vi.fn<NonNullable<RuntimeDriver["executeBrowserSideEffect"]>>();
+	const query = vi.fn<NonNullable<RuntimeDriver["queryBrowserSideEffect"]>>(
+		async (_ref, _id, req, context) => {
+			expect(context.browser?.binding).toEqual(binding);
+			expect(context.browser?.principal).toEqual(base.principal);
+			expect(req.binding).toEqual(target);
+			return {
+				actionId: target.actionId,
+				operationRef: target.operationRef,
+				attemptRef: target.attemptRef,
+				phase: "completed",
+			};
+		},
+	);
+	Object.assign(f.driver, {
+		executeBrowserSideEffect: dispatch,
+		queryBrowserSideEffect: query,
+	});
+	const host = await f.reopen();
+	current(host);
+	const call = (verifyOnly: boolean) => {
+		const request = signV3Fixture(
+			{
+				...base,
+				schemaVersion: 3,
+				requestId: crypto.randomUUID(),
+				hostSessionRef: accepted.hostSessionRef,
+				command: "confirm" as const,
+				binding: target,
+				...(verifyOnly ? { verifyOnly: true as const } : {}),
+			},
+			"browser.side_effect",
+			{ now, purpose: "control", reason: "browser_side_effect" },
+		);
+		return host.browserSideEffect(
+			request,
+			verifyRuntimeV2Fixture(request.grant),
+			new AbortController().signal,
+		);
+	};
+	await expect(call(false)).rejects.toThrow();
+	expect(factory).toHaveBeenCalledTimes(1);
+	close.mockClear();
+	await expect(call(true)).resolves.toMatchObject({
+		phase: "completed",
+		operationRef: target.operationRef,
+	});
+	expect(query).toHaveBeenCalledTimes(1);
+	expect(dispatch).not.toHaveBeenCalled();
+	expect(factory).toHaveBeenCalledTimes(2);
+	expect(close).toHaveBeenCalledTimes(1);
+});
+
 it("strips a preconfigured principal when no Browser factory is installed", async () => {
 	const f = await setup();
 	(

@@ -1081,6 +1081,7 @@ export class RuntimeHost {
 					claims.expiresAt
 				)
 					runtimeAuthorizationDenied();
+				this.options.store.checkRequestV3(claims);
 				this.controlBrowser(request);
 				const actual = readRuntime();
 				// Page revision may advance within the pinned Page while the owner is in control.
@@ -1150,12 +1151,50 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserSideEffectV3:${nativeSessionStateCategory(session.session)}`,
 			);
+		const revalidate = () => {
+			signal.throwIfAborted();
+			if (
+				this.closed ||
+				(this.options.grantValidationV2?.now ?? Date.now)() >= claims.expiresAt
+			)
+				runtimeAuthorizationDenied();
+			this.options.store.checkRequestV3(claims);
+		};
+		revalidate();
+		if (request.verifyOnly) {
+			if (!this.options.driver.queryBrowserSideEffect)
+				runtimeAuthorizationDenied();
+			const live = this.activeBrowserExecutions.has(request.executionId);
+			const browser = live
+				? this.controlBrowser(request)
+				: await createBrowserExecutionContextForCommand(
+						this.options.createBrowserExecutionContext,
+						runtimeBrowserExecutionContextForCommand(
+							this.browserExecutionContext,
+							request,
+						),
+						request.executionId,
+						claims.principal,
+					);
+			try {
+				if (!browser?.principal || browser.isCurrent?.() === false)
+					runtimeAuthorizationDenied();
+				return await this.options.driver.queryBrowserSideEffect(
+					nativeSessionRef,
+					request.executionId,
+					{ ...request, revalidate },
+					{ browser },
+					signal,
+				);
+			} finally {
+				if (!live) await browser?.close?.();
+			}
+		}
 		const browser = this.controlBrowser(request);
-		signal.throwIfAborted();
 		return this.options.driver.executeBrowserSideEffect(
 			nativeSessionRef,
 			request.executionId,
-			request,
+			{ ...request, revalidate },
 			{ browser },
 			signal,
 		);
@@ -1235,6 +1274,7 @@ export class RuntimeHost {
 			executionGrant: Object.freeze({ ...request.grant }),
 		});
 		const port = fileBridge(binding, evidence);
+		const readBrowserInput = port.readBrowserInput?.bind(port);
 		const operationId = request.operation.id;
 		const assertOperationCurrent = () =>
 			this.options.store.assertOperationAuthorityCurrent(
@@ -1245,6 +1285,35 @@ export class RuntimeHost {
 			);
 		return {
 			readInput: (fileId, signal) => port.readInput(fileId, signal),
+			...(readBrowserInput
+				? {
+						readBrowserInput: async (
+							fileId: string,
+							operationRef: string,
+							signal?: AbortSignal,
+						) => {
+							assertOperationCurrent();
+							const input = await readBrowserInput(
+								fileId,
+								operationRef,
+								signal,
+							);
+							const revalidate = () => {
+								this.requireLegacyHost();
+								assertOperationCurrent();
+								signal?.throwIfAborted();
+								input.revalidate();
+							};
+							try {
+								revalidate();
+								return { ...input, revalidate };
+							} catch (error) {
+								await input.body.cancel().catch(() => {});
+								throw error;
+							}
+						},
+					}
+				: {}),
 			writeResult: async (descriptor, body, options) => {
 				// #3226：结果写入以当前可续期的执行授权为准，而不是签名 Grant 的窗口；
 				// 停止、撤权或代次变化后不再发起写入。
@@ -3856,6 +3925,14 @@ export class RuntimeHost {
 								readInput(fileId: string, signal?: AbortSignal) {
 									return originalFileBridge.readInput(fileId, signal);
 								},
+								...(originalFileBridge.readBrowserInput
+									? {
+											readBrowserInput:
+												originalFileBridge.readBrowserInput.bind(
+													originalFileBridge,
+												),
+										}
+									: {}),
 								revalidate() {
 									originalFileBridge.revalidate();
 								},

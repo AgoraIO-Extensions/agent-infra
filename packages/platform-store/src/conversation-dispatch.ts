@@ -512,7 +512,8 @@ export class PostgresConversationDispatchStoreV1
 					event.binding.conversationId !== input.claim.conversationId ||
 					event.binding.executionId !== input.claim.executionId ||
 					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					event.binding.resourceFence !==
+						state.conversation.sandboxResourceFence
 				)
 					return null;
 				return {
@@ -536,7 +537,9 @@ export class PostgresConversationDispatchStoreV1
 	async readBrowserSideEffectBinding(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly confirmationId: string;
-	}): Promise<unknown | null> {
+	}): ReturnType<
+		NonNullable<ConversationDispatchStorePortV1["readBrowserSideEffectBinding"]>
+	> {
 		if (input.claim.operation !== "conversation.browser.handoff.v1")
 			return null;
 		return databaseOperation(() =>
@@ -568,10 +571,38 @@ export class PostgresConversationDispatchStoreV1
 					event.binding.conversationId !== input.claim.conversationId ||
 					event.binding.executionId !== input.claim.executionId ||
 					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					event.binding.resourceFence !==
+						state.conversation.sandboxResourceFence
 				)
 					return null;
-				return event;
+				const [command] = await transaction<
+					{ created_at: Date }[]
+				>`select created_at from platform.outbox_items where id=${input.claim.itemId}`;
+				if (!command) return null;
+				const [original] = await transaction<{ event_payload: unknown }[]>`
+					select event_payload from platform.conversation_events where conversation_id=${input.claim.conversationId}
+					and execution_id=${input.claim.executionId} and event_type='execution.operation'
+					and event_payload->'fact'->>'operationRef'=${event.binding.operationRef}
+					and event_payload->'fact'->>'attemptRef'=${event.binding.attemptRef}
+					order by conversation_cursor desc limit 1`;
+				const previous =
+					original &&
+					parseConversationPersistedEventPayloadV1(original.event_payload);
+				if (
+					previous &&
+					(previous.type !== "execution.operation" ||
+						previous.fact.kind !== "tool" ||
+						previous.fact.browser?.actionId !== event.binding.actionId)
+				)
+					return null;
+				return {
+					event,
+					acceptedAt: command.created_at.toISOString(),
+					previous:
+						previous?.type === "execution.operation"
+							? previous.fact
+							: undefined,
+				};
 			}),
 		);
 	}

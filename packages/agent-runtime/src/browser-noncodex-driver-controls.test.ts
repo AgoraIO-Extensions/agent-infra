@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { BrowserHandoffControllerV1 } from "./browser-handoff.js";
 import { ClaudeRuntimeDriver } from "./claude-runtime-driver.js";
 import type {
@@ -110,16 +110,41 @@ async function fixture(
 	return { driver, path, ref, state };
 }
 
-async function piFixture() {
-	const path = await mkdtemp(join(tmpdir(), "pi-browser-driver-controls-"));
+async function piFixture(receipt?: { location: string; etag: string }) {
+	const path = await realpath(
+		await mkdtemp(join(tmpdir(), "pi-browser-driver-controls-")),
+	);
 	const ref = "22222222-2222-4222-8222-222222222222";
 	const sessionBinding = { ref, ...binding };
 	const operationKey = JSON.stringify(["submit-turn", "operation-1"]);
+	const requestedAt = new Date().toISOString();
+	const original = {
+		schemaVersion: 2 as const,
+		type: "browser.side_effect" as const,
+		executionId: "execution-1",
+		cursor: "pi-1",
+		adapterEventKey: "event-1",
+		occurredAt: requestedAt,
+		payload: {
+			confirmationId: sideEffectRequest.binding.confirmationId,
+			status: "pending" as const,
+			requestedAt,
+			expiresAt: new Date(Date.now() + 60_000).toISOString(),
+			operation: "click",
+			targetOrigin: "https://example.test",
+			redactedTargetSummary: "提交表单",
+			binding: {
+				...sideEffectRequest.binding,
+				subjectId: "subject-1",
+				capabilityRevision: 3,
+			},
+		},
+	};
 	const state = {
 		schemaVersion: 1,
 		binding: sessionBinding,
 		cancelled: false,
-		sequence: 0,
+		sequence: receipt ? 1 : 0,
 		operations: [{ key: operationKey, digest: "a".repeat(64) }],
 		turns: [
 			{
@@ -134,7 +159,19 @@ async function piFixture() {
 					reasoningLevel: "high",
 				},
 				status: "running" as const,
-				events: [],
+				events: receipt ? [original] : [],
+				...(receipt
+					? {
+							browserDecisions: [
+								{
+									subjectId: "subject-1",
+									binding: sideEffectRequest.binding,
+									command: "confirm",
+									receipt,
+								},
+							],
+						}
+					: {}),
 			},
 		],
 	};
@@ -165,7 +202,7 @@ async function piFixture() {
 			files: Map<string, Promise<{ read: () => typeof state }>>;
 		}
 	).files;
-	files.set(ref, Promise.resolve({ read: () => state }));
+	if (!receipt) files.set(ref, Promise.resolve({ read: () => state }));
 	return { driver, path, ref };
 }
 
@@ -443,4 +480,54 @@ describe("Pi Browser control Driver", () => {
 			await rm(path, { recursive: true, force: true });
 		}
 	});
+});
+
+it("opens the original durable Pi confirmation after restart and queries only its receipt", async () => {
+	const receipt = {
+		location: "https://example.test/receipts/123",
+		etag: '"original"',
+	};
+	const { driver, ref, path } = await piFixture(receipt);
+	const executeSideEffect = vi.fn();
+	const verifyFormReceipt = vi
+		.fn()
+		.mockResolvedValueOnce(true)
+		.mockResolvedValue(false);
+	const browser = {
+		binding,
+		capabilityVersion: 3,
+		principal: { kind: "user" as const, id: "subject-1" },
+		executeSideEffect,
+		verifyFormReceipt,
+	};
+	const read = (context = browser, request = sideEffectRequest) =>
+		driver.queryBrowserSideEffect(
+			ref,
+			"execution-1",
+			request,
+			{ browser: context },
+			new AbortController().signal,
+		);
+	try {
+		await expect(read()).resolves.toMatchObject({
+			phase: "completed",
+			operationRef: sideEffectRequest.binding.operationRef,
+		});
+		await expect(read()).resolves.toMatchObject({ phase: "unknown" });
+		await expect(
+			read({ ...browser, principal: { kind: "user", id: "other" } }),
+		).rejects.toThrow();
+		await expect(
+			read(browser, {
+				...sideEffectRequest,
+				binding: { ...sideEffectRequest.binding, operationRef: "different" },
+			}),
+		).rejects.toThrow();
+		expect(verifyFormReceipt).toHaveBeenCalledTimes(2);
+		expect(verifyFormReceipt.mock.calls[0]?.[0]).toEqual(receipt);
+		expect(executeSideEffect).not.toHaveBeenCalled();
+	} finally {
+		await driver.close();
+		await rm(path, { recursive: true, force: true });
+	}
 });
