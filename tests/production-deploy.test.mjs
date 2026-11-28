@@ -423,6 +423,7 @@ function harness({
 		`
 import { existsSync, readFileSync } from "node:fs";
 const files = ${JSON.stringify(files)};
+if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
 const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
   Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
   readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
@@ -499,6 +500,10 @@ if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
 fi
 if [[ "$2" == deploy ]]; then test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
+if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
+  node -e 'const f=require("node:fs"),c=require("node:crypto");process.exit(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")===process.argv[2]?0:1)' "$(dirname "$0")/.secrets/prod/material/key" "${createHash("sha256").update(syntheticSecret).digest("hex")}"
+  test ! -e "$(dirname "$0")/.secrets/prod/material/checkout-only" || exit 1
+fi
 if [[ "$2" == accept ]]; then
   test "$3" = "--task-api" && test -s "$AGENT_INFRA_TASK_ACCEPTANCE_FILE" || exit 9
   if [[ -n "\${SIGNAL_TEST_MARKER:-}" ]]; then
@@ -2175,7 +2180,11 @@ test("#4562 an unchanged baseline disappearing during the final gate stops resul
 });
 
 test("#4562 retained measurement rechecks approval after current measurement", (t) => {
-	const h = harness({ preflightReady: false, retainedReady: false });
+	const h = harness({
+		acceptance: true,
+		preflightReady: false,
+		retainedReady: false,
+	});
 	t.after(h.cleanup);
 	assert.equal(
 		h.run("apply", { ...deployApply, EXECUTION_DURING_MEASUREMENT: "1" }),
@@ -2227,4 +2236,55 @@ test("#4562 renderer material filenames are preserved and escaped in the public 
 	assert.ok(
 		h.summary().includes("<code>material/literal&#124;pipe.pem</code>"),
 	);
+});
+
+test("#4562 standalone verify restores the deployed baseline when private main changes", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	writeFileSync(join(h.baseline, "material/key"), "next deployment");
+	writeFileSync(join(h.baseline, "material/checkout-only"), "pending file");
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
+		0,
+		h.receipt().error,
+	);
+	const stored = JSON.parse(readFileSync(h.clusterBaseline));
+	const files = JSON.parse(Buffer.from(stored.data["files.json"], "base64"));
+	files["material/key"] = Buffer.from("unaudited change").toString("base64");
+	stored.data["files.json"] = Buffer.from(JSON.stringify(files)).toString(
+		"base64",
+	);
+	writeFileSync(h.clusterBaseline, JSON.stringify(stored));
+	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
+	const initialCalls = h.calls().length;
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	assert.equal(h.calls().length, initialCalls);
+});
+
+test("#4562 malformed private cache-status input is absent from every log and receipt", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	const marker = "synthetic-cache-status-marker";
+	writeFileSync(
+		join(h.baseline, "material/installation.json"),
+		`broken ${marker}`,
+	);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy", CHECK_INSTALLATION_JSON: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED/u);
+	for (const output of [
+		h.stdout(),
+		h.summary(),
+		h.output(),
+		JSON.stringify(h.receipt()),
+		gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString("utf8"),
+	]) {
+		assert.equal(output.includes(marker), false);
+	}
 });

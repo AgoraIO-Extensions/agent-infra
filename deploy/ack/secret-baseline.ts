@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, normalize, relative } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 
 import { adoptionKeys, profileKey } from "./preflight-results.ts";
 
@@ -38,6 +38,11 @@ function baselineFiles(root: string): Files {
 		}
 	}
 	visit("");
+	validateMaterials(files);
+	return files;
+}
+
+function validateMaterials(files: Files): void {
 	// The Helm renderer reads every material reference in this manifest. Each path must
 	// resolve to a file that we will replace with its verified cluster bytes.
 	try {
@@ -51,7 +56,10 @@ function baselineFiles(root: string): Files {
 	} catch {
 		throw new Error("secret baseline manifest or material reference is invalid");
 	}
-	return files;
+}
+
+function baselineHash(files: Files): string {
+	return createHash("sha256").update(JSON.stringify(Object.keys(files).sort().map(path => [path, files[path]]))).digest("hex");
 }
 
 // kubectl receives manifests on stdin. Both its output and parser diagnostics can contain data.
@@ -75,10 +83,36 @@ function readCluster(kubectl: Kubectl): { files: Files; resourceVersion?: string
 	}
 }
 
+/** Restore the baseline adopted by this Helm revision in the ephemeral deployment checkout. */
+export function restoreSecretBaseline(root: string, expectedHash: string, kubectl: Kubectl): void {
+	const files = readCluster(kubectl)?.files;
+	if (!files || baselineHash(files) !== expectedHash) throw new Error("deployed secret baseline does not match the cluster copy");
+	validateMaterials(files);
+	if (!lstatSync(join(root, "..")).isDirectory() || !lstatSync(root).isDirectory()) throw new Error("secret baseline must be a directory");
+	// Leave the separately validated measurement and evidence files for preflight import.
+	function clear(directory: string) {
+		for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
+			const path = join(directory, entry.name);
+			if (!managed(path)) continue;
+			const file = join(root, path);
+			if (entry.isDirectory()) {
+				clear(path);
+				if (!readdirSync(file).length) rmdirSync(file);
+			} else unlinkSync(file);
+		}
+	}
+	clear("");
+	for (const [path, bytes] of Object.entries(files)) {
+		const file = join(root, path);
+		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+		writeFileSync(file, Buffer.from(bytes, "base64"), { mode: 0o600, flag: "wx" });
+	}
+}
+
 export function syncSecretBaseline(
 	root: string, namespace: string, kubectl: Kubectl,
 	admitDeployment: () => void, record: (receipt: BaselineReceipt) => void,
-): () => void {
+): { sha256: string; confirm: () => void } {
 	const wanted = baselineFiles(root);
 	const stored = readCluster(kubectl);
 	const oldFiles = stored?.files ?? {};
@@ -113,12 +147,12 @@ export function syncSecretBaseline(
 		unlinkSync(file);
 		writeFileSync(file, Buffer.from(bytes, "base64"), { mode: 0o600, flag: "wx" });
 	}
-	return () => {
+	return { sha256: baselineHash(wanted), confirm() {
 		try {
 			readVerified();
 		} catch (error) {
 			record({ updated, removed, readbackVerified: false });
 			throw error;
 		}
-	};
+	} };
 }

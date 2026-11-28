@@ -6,7 +6,7 @@ import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { adoptionKeys, exportSnapshot, pack, parseStatus, profileKey, readMountedInputs, restore, unpack, type ResultSnapshot } from "./preflight-results.ts";
-import { type BaselineReceipt, syncSecretBaseline } from "./secret-baseline.ts";
+import { type BaselineReceipt, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
@@ -314,6 +314,7 @@ type Context = {
 	liveCapacityHash?: string;
 	liveSource?: string;
 	livePreflightArchive?: string;
+	liveBaselineHash?: string;
 	livePreflight?: Record<string, string>;
 	initialLogNamespace?: string;
 	lane?: { release: string; namespace: string };
@@ -409,7 +410,7 @@ function readHistory(context: Context, max: number): Receipt["history"] {
 const currentRevision = (context: Context) => readHistory(context, 1)?.at(-1)?.revision;
 
 type ReleaseManifest = { schemaVersion: 1; commitSha: string; platform: string; images: Record<string, { repository: string; digest: string }> };
-type DeploymentRelease = { version?: string; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
+type DeploymentRelease = { version?: string; secretBaselineSha256?: string; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
 const manifestKeys: Record<string, Record<string, string>> = {
 	"platform-amd64": { web: "web", platformApi: "platform-api", platformWorker: "platform-worker", enterpriseDirectorySync: "enterprise-directory-sync" },
 	"runtime-host": { runtimeHost: "agent-runtime-host" },
@@ -419,6 +420,7 @@ const manifestKeys: Record<string, Record<string, string>> = {
 function validateDeploymentRelease(value: DeploymentRelease): DeploymentRelease {
 	if (!value?.source || value.source.repository !== "AgoraIO-Extensions/agent-infra" || !sha40.test(value.source.sha) ||
 		!Number.isSafeInteger(value.source.releaseRun) || value.source.releaseRun <= 0 || !Number.isSafeInteger(value.source.attempt) || value.source.attempt <= 0 ||
+		(value.secretBaselineSha256 !== undefined && (typeof value.secretBaselineSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.secretBaselineSha256))) ||
 		(value.version !== undefined && !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(value.version)))
 		throw new DeployError("DEPLOY_RELEASE_INVALID", "release provenance is missing or invalid");
 	for (const [name, keys] of Object.entries(manifestKeys)) {
@@ -503,6 +505,7 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	if (typeof capacity === "string") context.liveCapacityHash = createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
 	context.liveSource = live.deploymentRelease?.source?.sha;
 	context.livePreflightArchive = live.deploymentPreflightResults;
+	context.liveBaselineHash = live.deploymentRelease?.secretBaselineSha256;
 	context.livePreflight = {};
 	for (const [component, files] of Object.entries(live.configuration ?? {})) {
 		if (component !== "api" && component !== "worker") continue;
@@ -533,7 +536,8 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 			if(candidates.length!==1 || !matches(candidates[0],image)) throw new DeployError("DEPLOY_CURRENT_RELEASE_UNKNOWN", "live current template images do not match the current release receipt");
 		}
 	}
-	const identity = createHash("sha256").update(JSON.stringify({ revision: active.revision, release })).digest("hex");
+	const { secretBaselineSha256: _baseline, ...publication } = release;
+	const identity = createHash("sha256").update(JSON.stringify({ revision: active.revision, release: publication })).digest("hex");
 	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
 		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
 	output(context, "release_identity", identity);
@@ -660,6 +664,9 @@ function connect(context: Context): void {
 
 const resultSecret = "production-preflight-results";
 
+const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
+	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
+
 function preparation(context: Context) {
 	const laneRoot = join(context.helm, "agent-infra");
 	const root = join(laneRoot, ".secrets", "prod");
@@ -672,7 +679,7 @@ function preparation(context: Context) {
 	const stored = unpack(encoded);
 	const status = () => parseStatus(capture(context, process.execPath, [
 		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status",
-	]));
+	], { secret: true }));
 	let checked = status();
 	const live = context.livePreflight ?? {};
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
@@ -825,6 +832,9 @@ async function plan(context: Context): Promise<void> {
 		context.receipt.history = readHistory(context, 10);
 		readImageCaches(context);
 	}
+	// Releases predating baseline sync retain the existing live-value-checked verification path.
+	if (command === "verify" && context.liveBaselineHash)
+		restoreSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), context.liveBaselineHash, baselineKubectl(context));
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
 		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
@@ -872,8 +882,8 @@ async function apply(context: Context): Promise<void> {
 		} else {
 			const preflight = preparation(context);
 			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
-			const confirmBaseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
-				(args, input) => capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true }),
+			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
+				baselineKubectl(context),
 				() => {
 					if (preflight.ready) diff();
 					admitWrite(!preflight.ready);
@@ -881,11 +891,14 @@ async function apply(context: Context): Promise<void> {
 				(receipt) => { context.receipt.secretBaseline = receipt; });
 			const beforeWrite = (pending = false) => {
 				admitWrite(pending);
-				confirmBaseline();
+				baseline.confirm();
 			};
 			preflight.finish(() => beforeWrite(true));
 			const resultPublished = preflight.publish(() => { diff(); beforeWrite(); });
 			if (resultPublished) beforeWrite();
+			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
+			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
+			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256 }), { mode: 0o600 });
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
 			required(context, "verify", ["verify"]);
