@@ -416,30 +416,38 @@ export function createSessionMaintenanceViews(
 		};
 		checkPod(actual.spec?.template.spec, false);
 		if (actual.metadata?.deletionTimestamp) return undefined;
-		if (actual.spec.suspend) {
-			// A persisted suspension retires this UID even if its last Pod finished meanwhile.
-			await client.delete(actual);
-			return undefined;
-		}
+		const failed = actual.status?.conditions?.some(
+			(c) => c.type === "Failed" && c.status === "True",
+		);
 		if (
-			actual.status?.conditions?.some(
-				(c) => c.type === "Failed" && c.status === "True",
-			)
-		)
-			throw new Error("Maintenance view preparation failed");
-		if (!complete) {
-			if (
+			actual.spec.suspend ||
+			(!complete &&
+				!failed &&
 				originalRecord === undefined &&
-				placement?.legacyUnplaced === "reject"
-			) {
-				// A completion that wins the resourceVersion race keeps its original result.
-				await client.replace<V1Job>({
-					...actual,
-					spec: { ...actual.spec, suspend: true },
-				});
-			}
+				placement?.legacyUnplaced === "reject")
+		) {
+			// Removing this UID from the active component also fences readers rolled back to the old Worker.
+			await client.replace<V1Job>({
+				...actual,
+				metadata: {
+					...actual.metadata,
+					labels: {
+						...labels,
+						"app.kubernetes.io/component": "agent-maintenance-view-retired",
+					},
+				},
+				spec: {
+					...actual.spec,
+					suspend: false,
+					parallelism: 0,
+					activeDeadlineSeconds: 1,
+					ttlSecondsAfterFinished: 0,
+				},
+			});
 			return undefined;
 		}
+		if (failed) throw new Error("Maintenance view preparation failed");
+		if (!complete) return undefined;
 		const jobUid = actual.metadata?.uid;
 		if (!jobUid) throw new Error("Missing maintenance Job identity");
 		const pods = await client.list<V1Pod>(
