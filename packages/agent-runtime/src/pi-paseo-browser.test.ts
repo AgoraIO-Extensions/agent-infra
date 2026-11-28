@@ -20,6 +20,7 @@ import {
 	browserConformanceBinding,
 	browserConformanceCapability,
 } from "./browser-conformance.test-support.js";
+import { createBrowserHandoffControllerV1 } from "./browser-handoff.js";
 import type { RuntimeBrowserToolExecutionRequestV1 } from "./driver.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
 import { piPodArguments } from "./paseo-pod.js";
@@ -359,6 +360,150 @@ it.each([
 	35_000,
 );
 
+it("Pi publishes a bounded request and resumes on the same page after owner return", async () => {
+	const binding = {
+		...browserConformanceBinding,
+		imageDigest: browserConformanceCapability.provenance.imageDigest,
+	};
+	const page = { pageId: "page-fixture", pageRevision: 7 };
+	const runtime = {
+		...binding,
+		...page,
+		subjectId: "owner",
+		executionId: "execution-1",
+		browserAlive: true,
+		authorized: true,
+		capabilityVersion: browserConformanceCapability.capabilityVersion,
+	};
+	const controller = createBrowserHandoffControllerV1({
+		binding: runtime,
+		capability: browserConformanceCapability,
+		currentPage: () => page,
+	});
+	const phases: string[] = [];
+	const recordBrowserEvent = vi.fn();
+	let releasePage!: () => void;
+	const previousPage = new Promise<void>((resolve) => {
+		releasePage = resolve;
+	});
+	const executeTool = vi.fn(
+		async (request: RuntimeBrowserToolExecutionRequestV1) => {
+			await previousPage;
+			return {
+				...request,
+				phase: "completed" as const,
+				success: true,
+				contentItems: [],
+			};
+		},
+	);
+	const gateway = await openPiPaseoBrowser(
+		{
+			directory: "/test",
+			cwd: "/test/workspace",
+			runtimeSessionRef: "session",
+			executionId: runtime.executionId,
+			selection: {
+				schemaVersion: 1,
+				modelOptionId: "test",
+				reasoningLevel: "high",
+			},
+			admit: vi.fn(),
+			update: vi.fn(),
+			recordOperationFact: async (fact) => {
+				phases.push(fact.phase);
+			},
+			recordBrowserEvent,
+			browser: {
+				binding,
+				capabilityVersion: browserConformanceCapability.capabilityVersion,
+				executeTool,
+				handoff: {
+					controller,
+					currentPage: () => page,
+					runtime: () => runtime,
+					page: vi.fn(),
+				},
+			},
+		},
+		() => browserConformanceCapability,
+		async () => ({ revalidate: vi.fn() }),
+	);
+	const client = new Client({ name: "pi-handoff", version: "1" });
+	try {
+		await client.connect(
+			new StreamableHTTPClientTransport(
+				new URL(`http://127.0.0.1:${gateway.permit.port}/mcp`),
+				{
+					requestInit: {
+						headers: { Authorization: `Bearer ${gateway.permit.token}` },
+					},
+				},
+			),
+		);
+		const earlier = client.callTool({
+			name: "browser_observe",
+			arguments: page,
+		});
+		await vi.waitFor(() => expect(executeTool).toHaveBeenCalledOnce());
+		const pending = client.callTool({
+			name: "browser_handoff",
+			arguments: { reason: "human_judgment" },
+		});
+		await vi.waitFor(() =>
+			expect(phases.filter((phase) => phase === "started")).toHaveLength(2),
+		);
+		const prematureRequest = recordBrowserEvent.mock.calls.length;
+		releasePage();
+		await earlier;
+		expect(prematureRequest).toBe(0);
+		await vi.waitFor(() => expect(recordBrowserEvent).toHaveBeenCalledOnce());
+		const record = controller.snapshot();
+		if (!record) throw new Error("Missing handoff");
+		expect(recordBrowserEvent).toHaveBeenCalledWith({
+			type: "browser.handoff",
+			payload: {
+				...record,
+				binding: {
+					...binding,
+					capabilityVersion: browserConformanceCapability.capabilityVersion,
+					capabilityRevision: browserConformanceCapability.capabilityVersion,
+					executionId: runtime.executionId,
+					pageRevision: 7,
+					subjectId: "owner",
+				},
+			},
+		});
+		const owner = {
+			handoffId: record.handoffId,
+			operatorId: "owner",
+			subjectId: "owner",
+			runtime,
+		};
+		controller.takeOver(owner);
+		const paused = await client.callTool({
+			name: "browser_observe",
+			arguments: page,
+		});
+		expect(paused.isError).toBe(true);
+		expect(executeTool).toHaveBeenCalledOnce();
+		page.pageRevision++;
+		controller.returnToAgent({
+			...owner,
+			runtime: { ...runtime, pageRevision: 8 },
+		});
+		const result = await pending;
+		expect(result.isError).toBeFalsy();
+		expect(result.content).toEqual([
+			{ type: "text", text: JSON.stringify({ status: "completed", page }) },
+		]);
+		expect(phases.at(-1)).toBe("completed");
+	} finally {
+		await client.close();
+		await gateway.close();
+	}
+});
+
 it.each([
 	"revoked grant",
 	"stale probe",
@@ -482,5 +627,111 @@ it.each([
 			await gateway.close();
 		}
 		expect(closeBrowser).toHaveBeenCalledOnce();
+	},
+);
+
+it.each([true, false])(
+	"reports the proven upload outcome when only selected locally=%s",
+	async (selected) => {
+		const binding = {
+			...browserConformanceBinding,
+			imageDigest: browserConformanceCapability.provenance.imageDigest,
+		};
+		const gateway = await openPiPaseoBrowser(
+			{
+				directory: "/test",
+				cwd: "/test/workspace",
+				runtimeSessionRef: "session",
+				executionId: "execution",
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "test",
+					reasoningLevel: "high",
+				},
+				admit: vi.fn(),
+				update: vi.fn(),
+				recordOperationFact: vi.fn(),
+				recordBrowserEvent: vi.fn(),
+				browserFiles: { readUpload: vi.fn(), publish: vi.fn() },
+				browser: {
+					binding,
+					capabilityVersion: browserConformanceCapability.capabilityVersion,
+					executeTool: async ({
+						actionId,
+						attemptRef,
+						operationRef,
+						binding,
+					}) => ({
+						actionId,
+						attemptRef,
+						operationRef,
+						binding,
+						phase: "failed",
+						success: false,
+						contentItems: [],
+						confirmation: {
+							confirmationId: "confirmation",
+							status: "pending",
+							requestedAt: new Date().toISOString(),
+							expiresAt: new Date(Date.now() + 60000).toISOString(),
+							operation: "upload",
+							targetOrigin: "https://example.test",
+							redactedTargetSummary: "Test attachment",
+							binding: {
+								...binding,
+								subjectId: "owner",
+								capabilityRevision: binding.capabilityVersion,
+								actionId,
+								attemptRef,
+								operationRef,
+								confirmationId: "confirmation",
+							},
+						},
+					}),
+				},
+				waitForBrowserDecision: async ({ binding }) => ({
+					...binding,
+					phase: "completed",
+					...(selected ? { fileSelectedLocally: true as const } : {}),
+				}),
+			},
+			() => browserConformanceCapability,
+			async () => ({ revalidate: vi.fn() }),
+		);
+		const client = new Client({ name: "pi-upload", version: "1" });
+		try {
+			await client.connect(
+				new StreamableHTTPClientTransport(
+					new URL(`http://127.0.0.1:${gateway.permit.port}/mcp`),
+					{
+						requestInit: {
+							headers: { Authorization: `Bearer ${gateway.permit.token}` },
+						},
+					},
+				),
+			);
+			const result = await client.callTool({
+				name: "browser_files",
+				arguments: {
+					kind: "upload",
+					pageId: "page",
+					pageRevision: 1,
+					elementId: "input",
+					attachmentRef: ".agent-infra/attachments/sample/notes.txt",
+				},
+			});
+			expect(result.isError).toBeFalsy();
+			expect(result.content).toEqual([
+				{
+					type: "text",
+					text: selected
+						? "文件已选入当前表单。请观察页面，并在提交表单前请求用户确认。"
+						: "网页提交已核实",
+				},
+			]);
+		} finally {
+			await client.close();
+			await gateway.close();
+		}
 	},
 );

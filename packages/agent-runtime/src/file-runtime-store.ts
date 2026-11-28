@@ -31,7 +31,9 @@ import { DurableJsonFile } from "./durable-json.js";
 import { RuntimeHostError } from "./errors.js";
 import {
 	applyRuntimeAuthority,
+	assertBrowserControlAuthority,
 	assertSessionAuthority,
+	isBrowserControlGrant,
 	isExecutionDeliveryFenceRegressed,
 	type RuntimeExecutionAuthority,
 	type RuntimeOriginalExecutionRef,
@@ -1694,7 +1696,9 @@ export class FileRuntimeStore {
 			if (authority.authorizationRecordId !== claims.authorizationRecordId)
 				runtimeAuthorizationDenied("request-authorization-record-mismatch");
 		}
-		if (
+		if (isBrowserControlGrant(claims))
+			assertBrowserControlAuthority(authority, claims);
+		else if (
 			claims.purpose === "control" &&
 			authority.control?.controlRecordId !== claims.controlRecordId
 		)

@@ -53,6 +53,7 @@ it("accepts only a Host-owned loopback Browser MCP bridge configuration", () => 
 		url: "http://127.0.0.1:4322/mcp",
 		headers: { Authorization: "Bearer synthetic-browser-token" },
 		exposure: "direct",
+		timeout: 310,
 	});
 	for (const environment of [
 		{

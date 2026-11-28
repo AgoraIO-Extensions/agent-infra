@@ -119,6 +119,8 @@ export function piBrowserMcpConfiguration(
 		url,
 		headers: { Authorization: `Bearer ${token}` },
 		exposure: "direct",
+		// The owner may use the full five-minute handoff window.
+		timeout: 310,
 	};
 }
 

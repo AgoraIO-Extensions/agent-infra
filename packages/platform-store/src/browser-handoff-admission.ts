@@ -7,6 +7,7 @@ import type {
 	BrowserHandoffAdmissionTransactionPortV1,
 	BrowserHandoffCommandV1,
 } from "@agent-infra/platform-core";
+import { parseConversationPersistedEventPayloadV1 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-dispatch-common.js";
 import {
 	completeIdempotency,
@@ -337,6 +338,49 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 				String(conversation.session_generation)
 		)
 			return { outcome: "unavailable", reason: "conversation_unavailable" };
+		const command = request.command.command;
+		if ("confirmationId" in command) {
+			// The Conversation row serializes decisions across distinct idempotency keys.
+			const [pending] = await transaction<
+				{
+					event_payload: unknown;
+					checked_at: Date;
+					resource_fence: number | string;
+				}[]
+			>`
+				select v.event_payload, clock_timestamp() as checked_at, a.resource_fence
+				from platform.conversation_events v
+				join platform.conversation_executions e on e.execution_id=v.execution_id and e.conversation_id=v.conversation_id
+				join platform.session_sandbox_allocations a on a.sandbox_id=e.sandbox_id and a.conversation_id=e.conversation_id
+					and a.session_generation=e.session_generation and a.agent_id=e.agent_id and a.actor_id=e.actor_id
+					and a.principal_type=e.principal_type and a.channel_id=e.channel_id
+				where v.conversation_id = ${conversation.id} and v.execution_id = ${execution.execution_id}
+					and event_type = 'browser.side_effect' and event_payload->>'confirmationId' = ${command.confirmationId}
+					and not exists (select 1 from platform.outbox_items
+						where scope_type = 'conversation' and scope_id = ${conversation.id}
+							and operation = 'conversation.browser.handoff.v1'
+							and payload->>'executionId' = ${execution.execution_id}
+							and payload->'command'->>'confirmationId' = ${command.confirmationId})
+				order by conversation_cursor desc limit 1
+			`;
+			if (!pending) return { outcome: "stale" };
+			const event = parseConversationPersistedEventPayloadV1(
+				pending.event_payload,
+			);
+			if (
+				event.type !== "browser.side_effect" ||
+				event.status !== "pending" ||
+				event.binding.subjectId !== conversation.actor_id ||
+				event.binding.agentId !== conversation.agent_id ||
+				event.binding.conversationId !== conversation.id ||
+				event.binding.executionId !== execution.execution_id ||
+				event.binding.sessionGeneration !==
+					Number(execution.session_generation) ||
+				event.binding.resourceFence !== Number(pending.resource_fence) ||
+				Date.parse(event.expiresAt) <= pending.checked_at.getTime()
+			)
+				return { outcome: "stale" };
+		}
 		const state: BrowserHandoffAdmissionStateV1 = {
 			conversation: {
 				schemaVersion: 1,

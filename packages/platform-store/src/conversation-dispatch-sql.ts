@@ -33,8 +33,8 @@ import {
 	terminal,
 } from "./conversation-dispatch-validation.js";
 import {
+	readReadySessionSandboxFence,
 	readSessionSandboxBinding,
-	readSessionSandboxReadiness,
 } from "./session-sandbox.js";
 import { insertTaskAuthorization } from "./task-authorization.js";
 
@@ -118,13 +118,17 @@ export async function lockConversation(
 	const row = rows[0];
 	if (!row) return undefined;
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
-	return sandbox
-		? {
-				...row,
-				sandbox,
-				sandbox_ready: await readSessionSandboxReadiness(transaction, sandbox),
-			}
-		: undefined;
+	if (!sandbox) return undefined;
+	const sandboxResourceFence = await readReadySessionSandboxFence(
+		transaction,
+		sandbox,
+	);
+	return {
+		...row,
+		sandbox,
+		sandbox_ready: sandboxResourceFence !== undefined,
+		sandboxResourceFence,
+	};
 }
 
 export async function lockExecution(
@@ -145,7 +149,31 @@ export async function lockExecution(
 		where execution_id = ${executionId} and conversation_id = ${conversationId}
 		for update
 	`;
-	return rows[0];
+	const execution = rows[0];
+	if (!execution?.last_runtime_cursor?.startsWith("browser-command:"))
+		return execution;
+	// Before Worker control cursors were separated, an accepted command could replace the Host checkpoint.
+	// Recognize the actual outbox and timeline entry before restoring the preceding Host cursor.
+	const [checkpoint] = await transaction<{ runtime_cursor: string | null }[]>`
+		with browser_commands as (
+			select 'browser-command:' || id || ':' as prefix from platform.outbox_items
+			where scope_type='conversation' and scope_id=${conversationId} and operation='conversation.browser.handoff.v1'
+			and payload->>'executionId'=${executionId}
+		), local_events as (
+			select e.sequence from platform.conversation_events e where e.execution_id=${executionId}
+			and e.runtime_cursor=e.adapter_event_key and e.event_type in ('browser.handoff','browser.side_effect','execution.operation')
+			and exists(select 1 from browser_commands b where starts_with(e.adapter_event_key,b.prefix))
+		)
+		select (select e.runtime_cursor from platform.conversation_events e where e.execution_id=m.execution_id and e.sequence<m.sequence
+			and e.source='runtime' and not exists(select 1 from local_events l where l.sequence=e.sequence)
+			order by e.sequence desc limit 1) as runtime_cursor
+		from platform.conversation_events m where m.execution_id=${executionId} and m.runtime_cursor=${execution.last_runtime_cursor}
+			and exists(select 1 from local_events l where l.sequence=m.sequence) limit 1`;
+	if (checkpoint) {
+		await transaction`update platform.conversation_executions set last_runtime_cursor=${checkpoint.runtime_cursor} where execution_id=${executionId}`;
+		execution.last_runtime_cursor = checkpoint.runtime_cursor;
+	}
+	return execution;
 }
 
 export async function readMessage(
@@ -765,6 +793,7 @@ export function bindingMatches(
 		| "business"
 		| "waiting-cancellation"
 		| "waiting-settlement" = "business",
+	readOnlyBrowserReceipt = false,
 ) {
 	if (!conversation.sandbox) return false;
 	const waitingCancellation = purpose !== "business";
@@ -818,7 +847,10 @@ export function bindingMatches(
 				payload.actorId === execution.actor_id &&
 				payload.channelId === execution.channel_id &&
 				payload.turnId === execution.turn_id &&
-				payload.deliveryFence === safeCounter(execution.delivery_fence) &&
+				(payload.deliveryFence === safeCounter(execution.delivery_fence) ||
+					(readOnlyBrowserReceipt &&
+						payload.deliveryFence !== undefined &&
+						payload.deliveryFence < Number(execution.delivery_fence))) &&
 				payload.browserHandoff !== undefined)) &&
 		(waitingCancellation ||
 			payload.metadataRecovery !== undefined ||
