@@ -25,17 +25,25 @@ import type { RuntimeNativeCommandCommandV1 } from "./driver.js";
 import type { NativePromptV1 } from "./session-runtime-driver.js";
 
 const deadlineElapsed = Symbol("deadline elapsed");
+// OpenCode 1.19 bounds response headers and idle SSE reads to five minutes in timeoutFetch.
+const openCodeModelIdleTimeoutMs = 300_000;
 
 async function waitWithin<T>(
 	pending: Promise<T>,
 	timeoutMs: number,
+	nextWait?: () => number,
 ): Promise<T | typeof deadlineElapsed> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		return await Promise.race([
 			pending,
 			new Promise<typeof deadlineElapsed>((resolve) => {
-				timer = setTimeout(() => resolve(deadlineElapsed), timeoutMs);
+				const onTimeout = () => {
+					const remaining = nextWait?.() ?? 0;
+					if (remaining > 0) timer = setTimeout(onTimeout, remaining);
+					else resolve(deadlineElapsed);
+				};
+				timer = setTimeout(onTimeout, timeoutMs);
 			}),
 		]);
 	} finally {
@@ -61,7 +69,7 @@ export interface AcpLaunch {
 	command: string;
 	args: string[];
 	env: NodeJS.ProcessEnv;
-	/** Bound a native prompt so a stuck model transport cannot block RuntimeHost replay forever. */
+	/** Explicit absolute prompt deadline, including time spent on an active model. */
 	promptTimeoutMs?: number;
 	close?: () => Promise<void>;
 	/** Reset per-execution transport state before reusing this native session. */
@@ -90,6 +98,7 @@ export interface AcpLaunch {
 
 export async function openAcpSession(options: {
 	launch: AcpLaunch;
+	modelIdleMs?: () => number | undefined;
 	directory: string;
 	cwd: string;
 	nativeId?: string;
@@ -141,6 +150,8 @@ export async function openAcpSession(options: {
 		}
 	>();
 	let activeSessionId: string | undefined;
+	let cancelRequested = false;
+	let notePromptThought: ((sessionId: string) => void) | undefined;
 	let currentRecordOperationFact = options.recordOperationFact;
 	async function authorizePermission(
 		tool: AcpPermissionTool,
@@ -354,7 +365,11 @@ export async function openAcpSession(options: {
 			};
 		})
 		.connect(
-			acpStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)),
+			acpStream(
+				Writable.toWeb(child.stdin),
+				Readable.toWeb(child.stdout),
+				(id) => notePromptThought?.(id),
+			),
 		);
 
 	let closing: Promise<void> | undefined;
@@ -535,6 +550,7 @@ export async function openAcpSession(options: {
 				prompt: NativePromptV1,
 			): Promise<{ stopReason: string; checkpoint?: string }> {
 				tools.clear();
+				cancelRequested = false;
 				if (options.launch.preparePrompt) {
 					const directory = await discoverCommands({
 						signal: AbortSignal.timeout(2000),
@@ -595,27 +611,56 @@ export async function openAcpSession(options: {
 					const timeoutMs = options.launch.promptTimeoutMs ?? 30_000;
 					if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
 						throw new Error("RUNTIME_ACP_PROMPT_TIMEOUT_INVALID");
+					let waitingForPeer = true;
+					let lastThoughtAt: number | undefined;
+					notePromptThought = (sessionId) => {
+						if (sessionId === nativeId && waitingForPeer && !cancelRequested)
+							lastThoughtAt = performance.now();
+					};
 					const nativeResult = connection.agent
 						.request("session/prompt", {
 							sessionId: nativeId,
 							prompt: content,
 						})
-						.then((response) => ({ response, finishedAt: Date.now() }));
+						.then((response) => {
+							waitingForPeer = false;
+							return { response, finishedAt: Date.now() };
+						});
 					const drainedResult = nativeResult.then(async (result) => {
 						await updates;
 						return result;
 					});
-					let result = await waitWithin(drainedResult, timeoutMs);
+					// Poll the current grant even while OpenCode's model has idle time left.
+					let result = await waitWithin(drainedResult, timeoutMs, () => {
+						if (
+							options.launch.promptTimeoutMs !== undefined ||
+							!waitingForPeer ||
+							cancelRequested ||
+							closing
+						)
+							return 0;
+						const modelIdle = options.modelIdleMs?.();
+						if (modelIdle === undefined) return 0;
+						const idle =
+							lastThoughtAt === undefined
+								? modelIdle
+								: Math.min(modelIdle, performance.now() - lastThoughtAt);
+						return Math.min(
+							timeoutMs,
+							Math.ceil(openCodeModelIdleTimeoutMs - idle),
+						);
+					});
 					if (result === deadlineElapsed) {
 						// The notification confirms only a write. Wait for the peer's original
 						// response, then retire the peer and drain the journal before release.
-						void Promise.resolve()
-							.then(() =>
-								connection.agent.notify("session/cancel", {
-									sessionId: nativeId,
-								}),
-							)
-							.catch(() => undefined);
+						if (!cancelRequested)
+							void Promise.resolve()
+								.then(() =>
+									connection.agent.notify("session/cancel", {
+										sessionId: nativeId,
+									}),
+								)
+								.catch(() => undefined);
 						const received = await waitWithin(nativeResult, 1_000).catch(
 							() => undefined,
 						);
@@ -657,6 +702,8 @@ export async function openAcpSession(options: {
 							model: fact,
 						});
 					throw error;
+				} finally {
+					notePromptThought = undefined;
 				}
 			},
 			async executeNativeCommand(command: RuntimeNativeCommandCommandV1) {
@@ -724,8 +771,12 @@ export async function openAcpSession(options: {
 				};
 			},
 			discoverCommands,
-			cancel: () =>
-				connection.agent.notify("session/cancel", { sessionId: nativeId }),
+			cancel: () => {
+				cancelRequested = true;
+				return connection.agent.notify("session/cancel", {
+					sessionId: nativeId,
+				});
+			},
 		};
 	} catch {
 		await close();
