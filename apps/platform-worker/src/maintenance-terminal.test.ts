@@ -237,8 +237,11 @@ describe("creator maintenance without a Conversation", () => {
 		["unready", undefined, "acs-test123"],
 		["misplaced", "eci-test123", "eci-test123"],
 		["unidentified", undefined, undefined],
+		["previous image", undefined, "acs-test123"],
+		["previous idle timeout", undefined, "acs-test123"],
+		["previous image and idle timeout", undefined, "acs-test123"],
 	] as const)(
-		"restores ECI access after a %s ACS maintenance Pod when idle expiry is disabled",
+		"restores ECI access after an ACS maintenance Pod (%s)",
 		async (phase, eciInstance, providerInstance) => {
 			const { client, options, live } = await readyMaintenanceFixture(
 				eciInstance,
@@ -277,6 +280,10 @@ describe("creator maintenance without a Conversation", () => {
 			};
 			const eci = {
 				...acs,
+				image: phase.includes("previous image")
+					? `registry.example.test/maintenance@sha256:${"b".repeat(64)}`
+					: acs.image,
+				idleMs: phase.includes("idle timeout") ? 1_800_000 : acs.idleMs,
 				placement: { ...acs.placement, compute: "eci" as const },
 			};
 			const prepared = await prepareMaintenancePod(
@@ -285,6 +292,10 @@ describe("creator maintenance without a Conversation", () => {
 				AbortSignal.timeout(2400),
 			);
 			expect(prepared.metadata?.uid).not.toBe(live.metadata?.uid);
+			expect(prepared.spec?.containers[0]).toMatchObject({
+				image: eci.image,
+				args: [String(eci.idleMs ?? 0)],
+			});
 			const reconnected = await prepareMaintenancePod(
 				client,
 				eci,
@@ -302,6 +313,28 @@ describe("creator maintenance without a Conversation", () => {
 			);
 		},
 	);
+
+	it("keeps the configured image and idle timer checks on an active ECI Pod", async () => {
+		const { client, options, live } =
+			await readyMaintenanceFixture("eci-test123");
+		const name = live.metadata?.name;
+		if (!name) throw new Error("Missing Pod");
+		for (const change of [
+			{ image: `registry.example.test/maintenance@sha256:${"b".repeat(64)}` },
+			{ idleMs: null },
+		]) {
+			await expect(
+				prepareMaintenancePod(
+					client,
+					{ ...options, ...change },
+					AbortSignal.timeout(2000),
+				),
+			).rejects.toThrow("Maintenance Pod differs from its deployment");
+			expect((await client.read("Pod", name))?.metadata?.uid).toBe(
+				live.metadata?.uid,
+			);
+		}
+	});
 
 	it("reconnects to a retained legacy ECI shell after the new deployment selects ACS", async () => {
 		const { client, options, live } =

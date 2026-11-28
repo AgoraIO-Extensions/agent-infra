@@ -191,7 +191,7 @@ export async function ensureMaintenanceResource<T extends KubernetesObject>(
 }
 
 // Reject admission sidecars, credentials or alternate volumes before attaching a terminal.
-function verifyPod(pod: V1Pod, expected: V1Pod) {
+function verifyPod(pod: V1Pod, expected: V1Pod, purpose: "keep" | "retire") {
 	const spec = pod.spec;
 	const wanted = expected.spec;
 	if (!wanted) throw new Error("Missing maintenance Pod specification");
@@ -234,11 +234,12 @@ function verifyPod(pod: V1Pod, expected: V1Pod) {
 		spec.securityContext.runAsNonRoot !== true ||
 		spec.securityContext.runAsGroup !== 1000 ||
 		spec.securityContext.seccompProfile?.type !== "RuntimeDefault" ||
-		c.image !== w.image ||
+		(purpose === "keep" &&
+			(c.image !== w.image ||
+				JSON.stringify(c.args) !== JSON.stringify(w.args))) ||
 		c.name !== w.name ||
 		c.workingDir !== w.workingDir ||
 		JSON.stringify(c.command) !== JSON.stringify(w.command) ||
-		JSON.stringify(c.args) !== JSON.stringify(w.args) ||
 		c.lifecycle ||
 		c.volumeDevices?.length ||
 		c.envFrom?.length ||
@@ -338,7 +339,6 @@ export async function provisionMaintenancePod(
 				throw new Error("Invalid maintenance Pod placement");
 			},
 		);
-		verifyPod(current, pod);
 		const owner = current.metadata?.labels?.[agentLabel];
 		if (owner !== network.spec?.podSelector?.matchLabels?.[agentLabel])
 			throw new Error("Maintenance network policy mismatch");
@@ -368,16 +368,16 @@ export async function provisionMaintenancePod(
 			!matchesComputePodMetadataV1(compute, current.metadata)
 		)
 			throw new Error("Invalid maintenance Pod placement");
+		// An ACS candidate cannot have an admitted shell. A rollback may also
+		// restore an older release image and idle timeout when replacing it.
+		const retireAcs = compute === "acs" && options.placement?.compute !== "acs";
+		verifyPod(current, pod, retireAcs ? "retire" : "keep");
 		if (!current.metadata?.deletionTimestamp) {
 			const ready =
 				current.status?.phase === "Running" &&
 				current.status.containerStatuses?.some(
 					(c) => c.name === "maintenance" && c.ready,
 				);
-			// A candidate ACS Pod cannot have an admitted shell. ECI rollback must
-			// also release its name if scheduling or startup never finished.
-			const retireAcs =
-				compute === "acs" && options.placement?.compute !== "acs";
 			if (["Succeeded", "Failed"].includes(current.status?.phase ?? "")) {
 				await client.delete(current);
 			} else if (ready || retireAcs) {
