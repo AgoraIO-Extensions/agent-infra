@@ -19,6 +19,7 @@ import {
 	createWriteToolDefinition,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import { createPiWorkspaceReadTool } from "./pi-image-read.js";
 import { createPiNativeShellTool } from "./pi-shell.js";
 import { piProjectReadTitle } from "./pi-tools.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
@@ -166,8 +167,9 @@ export function createPiWorkspaceTools(
 		);
 	};
 	return {
-		read: createReadToolDefinition(workspace, {
-			operations: { readFile: read, access: check },
+		read: createPiWorkspaceReadTool(workspace, {
+			readFile: read,
+			access: check,
 		}),
 		write: createWriteToolDefinition(workspace, {
 			operations: {
