@@ -230,21 +230,34 @@ describe("Worker RuntimeHost HTTP/SSE client", () => {
 			pageRevision: 1,
 		} as const;
 		const handoff =
-			kind === "request"
-				? { kind, reason: "mfa" as const, runtime }
-				: kind === "take-over"
-					? {
-							kind,
-							handoffId: "handoff-1",
-							operatorId: "subject-1",
-							subjectId: "subject-1",
-							runtime,
-						}
-					: kind === "return-to-agent"
-						? { kind, handoffId: "handoff-1", operatorId: "subject-1", runtime }
-						: kind === "revoke"
-							? { kind, reason: "BROWSER_HANDOFF_REVOKED" as const, runtime }
-							: { kind, runtime };
+			kind === "page"
+				? {
+						kind,
+						handoffId: "handoff-1",
+						operatorId: "subject-1",
+						command: { kind: "view" as const },
+						runtime,
+					}
+				: kind === "request"
+					? { kind, reason: "mfa" as const, runtime }
+					: kind === "take-over"
+						? {
+								kind,
+								handoffId: "handoff-1",
+								operatorId: "subject-1",
+								subjectId: "subject-1",
+								runtime,
+							}
+						: kind === "return-to-agent"
+							? {
+									kind,
+									handoffId: "handoff-1",
+									operatorId: "subject-1",
+									runtime,
+								}
+							: kind === "revoke"
+								? { kind, reason: "BROWSER_HANDOFF_REVOKED" as const, runtime }
+								: { kind, runtime };
 		return {
 			schemaVersion: 3,
 			requestId: "request-handoff",
@@ -273,6 +286,7 @@ describe("Worker RuntimeHost HTTP/SSE client", () => {
 	}
 
 	it.each([
+		"page",
 		"request",
 		"take-over",
 		"return-to-agent",

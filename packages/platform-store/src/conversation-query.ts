@@ -16,6 +16,7 @@ import {
 	isSessionSandboxReadyV1,
 	isTaskApiChannelV1,
 	parseConversationOperationEventV2,
+	parseConversationPersistedEventPayloadV1,
 	parseSessionSandboxBindingV1,
 	parseTaskPrincipalV1,
 	projectConversationArchiveV1,
@@ -2412,6 +2413,72 @@ export class PostgresConversationQueryV1 {
 				signal,
 			),
 		);
+	}
+
+	/** Current browser handoff and the durable control record for this original Web turn. */
+	async readBrowserHandoffPageBinding(input: {
+		actorId: string;
+		agentId: string;
+		conversationId: string;
+		executionId: string;
+		handoffId: string;
+	}) {
+		const [row] = await this.#client<
+			{
+				event_payload: unknown;
+				turn_id: string;
+				delivery_fence: number | string;
+				session_generation: number | string;
+				authorization_revision: string;
+				authorization_id: string;
+				control_id: string | null;
+				host_session_ref: string;
+			}[]
+		>`
+			select last_event.event_payload, e.turn_id, e.delivery_fence, e.session_generation,
+				c.authorization_revision, a.id as authorization_id, control.id as control_id, c.host_session_ref
+			from platform.conversations c
+			join platform.conversation_executions e on e.conversation_id = c.id
+				and e.agent_id = c.agent_id and e.actor_id = c.actor_id and e.channel_id = c.channel_id
+				and e.principal_type = c.principal_type and e.session_generation = c.session_generation
+				and e.authorization_revision = c.authorization_revision
+			join platform.task_authorization_records a on a.execution_id = e.execution_id and a.revoked_at is null
+			left join platform.task_control_records control on control.execution_id = e.execution_id
+				and control.authorization_record_id = a.id and control.reason = 'recovery'
+			cross join lateral (
+				select event_payload from platform.conversation_events
+				where execution_id = e.execution_id and conversation_id = c.id and event_type = 'browser.handoff'
+				order by conversation_cursor desc limit 1
+			) last_event
+			where c.id = ${input.conversationId} and c.actor_id = ${input.actorId} and c.agent_id = ${input.agentId}
+				and c.channel_id = 'web' and c.principal_type = 'user' and c.status = 'active'
+				and e.execution_id = ${input.executionId} and e.status = 'processing'
+				and c.host_session_ref = coalesce(e.accepted_original_host_session_ref, e.original_submit_host_session_ref)
+				and not exists (select 1 from platform.conversation_stops where execution_id = e.execution_id)
+		`;
+		if (!row) return undefined;
+		const event = parseConversationPersistedEventPayloadV1(row.event_payload);
+		if (
+			event.type !== "browser.handoff" ||
+			event.handoffId !== input.handoffId ||
+			event.binding.subjectId !== input.actorId ||
+			event.binding.agentId !== input.agentId ||
+			event.binding.conversationId !== input.conversationId ||
+			event.binding.executionId !== input.executionId ||
+			event.binding.sessionGeneration !==
+				safeInteger(row.session_generation, 1) ||
+			event.binding.resourceFence !== safeInteger(row.delivery_fence, 1)
+		)
+			return undefined;
+		return {
+			event,
+			turnId: row.turn_id,
+			deliveryFence: event.binding.resourceFence,
+			hostSessionRef: row.host_session_ref,
+			authorizationRevision: row.authorization_revision,
+			authorizationRecordId: row.authorization_id,
+			controlRecordId: row.control_id,
+		};
 	}
 
 	async getExecution(

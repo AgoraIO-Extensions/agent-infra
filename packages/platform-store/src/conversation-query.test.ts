@@ -2661,3 +2661,63 @@ describe("aborted reads release their transaction (#2664)", () => {
 		}
 	});
 });
+
+it("reads the most recent handoff only in the original active Web execution", async () => {
+	const unique = "browser-page-query";
+	const actorId = `${unique}-owner`;
+	const agentId = `${unique}-agent`;
+	const conversationId = `${unique}-conversation`;
+	const executionId = `${unique}-execution`;
+	const handoffId = `${unique}-handoff`;
+	const input = { actorId, agentId, conversationId, executionId, handoffId };
+	const event = {
+		type: "browser.handoff",
+		handoffId,
+		status: "active",
+		reason: "mfa",
+		requestedAt: "2026-09-06T00:00:00.000Z",
+		expiresAt: "2026-09-06T00:05:00.000Z",
+		operatorId: actorId,
+		binding: {
+			subjectId: actorId,
+			agentId,
+			conversationId,
+			executionId,
+			sessionGeneration: 1,
+			resourceFence: 3,
+			workloadRevision: 1,
+			imageDigest: `sha256:${"a".repeat(64)}`,
+			capabilityVersion: 1,
+			capabilityRevision: 1,
+			pageRevision: 1,
+		},
+	};
+	await client`insert into platform.conversations (id,agent_id,actor_id,channel_id,status,session_generation,host_session_ref,authorization_revision,last_conversation_cursor,created_at,updated_at)
+		values (${conversationId},${agentId},${actorId},'web','active',1,'host-test','authorization-1',1,now(),now())`;
+	await client`insert into platform.relay_key_subjects (purpose,subject_id,last_version,current_version)
+		values ('personal',${actorId},1,1)`;
+	await client`insert into platform.relay_key_versions (purpose,subject_id,key_version,key_id,ciphertext)
+		values ('personal',${actorId},1,${unique},${client.json({ purpose: "personal", subjectId: actorId, keyVersion: 1, keyId: unique })})`;
+	await client`insert into platform.conversation_executions (execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,delivery_fence,authorization_revision,execution_source,relay_key_purpose,relay_key_subject_id,relay_key_id,relay_key_version,runtime_submit_protocol,original_operation_digest,accepted_original_host_session_ref,created_at,updated_at)
+		values (${executionId},${conversationId},${agentId},${actorId},'web','turn-test','processing',1,3,'authorization-1','web','personal',${actorId},${unique},1,'v4',${"a".repeat(43)},'host-test',now(),now())`;
+	await client`insert into platform.task_authorization_records (id,execution_id,boundary) values (${unique},${executionId},'{"schemaVersion":1}')`;
+	await client`insert into platform.task_control_records (id,execution_id,authorization_record_id,reason) values (${unique},${executionId},${unique},'recovery')`;
+	await client`insert into platform.conversation_events (event_id,conversation_id,execution_id,adapter_event_key,sequence,conversation_cursor,event_type,event_payload,event_digest,source,runtime_cursor,occurred_at) values
+		(${unique},${conversationId},${executionId},'browser-handoff-1',1,1,'browser.handoff',${client.json(event)},${"0".repeat(64)},'runtime','cursor-1',now())`;
+	expect(await query.readBrowserHandoffPageBinding(input)).toMatchObject({
+		turnId: "turn-test",
+		controlRecordId: unique,
+		event,
+	});
+	for (const change of [
+		{ actorId: "other-user" },
+		{ conversationId: "other-chat" },
+		{ executionId: "other-execution" },
+		{ handoffId: "stale-handoff" },
+	])
+		expect(
+			await query.readBrowserHandoffPageBinding({ ...input, ...change }),
+		).toBeUndefined();
+	await client`update platform.task_authorization_records set revoked_at=now() where id=${unique}`;
+	expect(await query.readBrowserHandoffPageBinding(input)).toBeUndefined();
+});
