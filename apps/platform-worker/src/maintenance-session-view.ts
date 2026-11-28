@@ -132,6 +132,7 @@ export function createSessionMaintenanceViews(
 			const compute = placement?.compute ?? "eci";
 			const computeMetadata = acsPodMetadataV1(compute);
 			const record = agentWorkloadPlacementRecordV1(placement);
+			const containerName = placement ? `snapshot-${compute}` : "snapshot";
 			let sourceVolume:
 				| {
 						name: string;
@@ -198,7 +199,7 @@ export function createSessionMaintenanceViews(
 							},
 							containers: [
 								{
-									name: "snapshot",
+									name: containerName,
 									image: settings.image,
 									command,
 									securityContext: {
@@ -238,6 +239,8 @@ export function createSessionMaintenanceViews(
 							record[placementKey] &&
 						created.spec?.template.metadata?.annotations?.[placementKey] ===
 							record[placementKey] &&
+						created.spec?.template.spec?.containers[0]?.name ===
+							containerName &&
 						created.metadata?.labels?.[agentLabel] === meta.labels[agentLabel]
 					)
 						return;
@@ -252,6 +255,9 @@ export function createSessionMaintenanceViews(
 			if (!actual.spec) throw new Error("Invalid maintenance snapshot Pod");
 			const template = actual.spec.template;
 			const templateRecord = template?.metadata?.annotations?.[placementKey];
+			// The fixed Job's container name separates new cloud Jobs from pre-record snapshots across retries.
+			const receiptContainer = template?.spec?.containers[0]?.name;
+			const legacyContainer = receiptContainer === "snapshot";
 			const matchesJobLabels = (candidate: V1Pod["metadata"]) =>
 				[
 					agentLabel,
@@ -262,14 +268,17 @@ export function createSessionMaintenanceViews(
 			// Workers before placement records wrote the Agent owner and exact ECI template.
 			const originalRecord =
 				recorded ??
-				(owner === undefined
+				(owner === undefined || !legacyContainer
 					? undefined
 					: template?.spec?.nodeSelector?.["kubernetes.io/arch"]);
 			const originalCompute = originalRecord === "acs:amd64" ? "acs" : "eci";
 			if (
 				actual.metadata?.deletionTimestamp ||
 				actual.spec.suspend ||
-				(templateRecord !== undefined && recorded !== templateRecord) ||
+				(!legacyContainer &&
+					(!recorded || receiptContainer !== `snapshot-${originalCompute}`)) ||
+				((!legacyContainer || templateRecord !== undefined) &&
+					recorded !== templateRecord) ||
 				(owner !== undefined &&
 					(owner !== workloadResourceNameV1(scope.agentId) ||
 						originalRecord === undefined)) ||
@@ -319,7 +328,7 @@ export function createSessionMaintenanceViews(
 					spec.securityContext.runAsGroup !== 1000 ||
 					!spec.securityContext.runAsNonRoot ||
 					spec.securityContext.seccompProfile?.type !== "RuntimeDefault" ||
-					container.name !== "snapshot" ||
+					container.name !== receiptContainer ||
 					container.image !== settings.image ||
 					JSON.stringify(container.command) !== JSON.stringify(command) ||
 					container.args?.length ||
@@ -409,7 +418,9 @@ export function createSessionMaintenanceViews(
 					checkPod(p.spec, true);
 					if (p.status?.phase !== "Succeeded") return undefined;
 					const completed = p.status.containerStatuses?.find(
-						(c) => c.name === "snapshot" && c.state?.terminated?.exitCode === 0,
+						(c) =>
+							c.name === receiptContainer &&
+							c.state?.terminated?.exitCode === 0,
 					);
 					if (completed) {
 						if (
