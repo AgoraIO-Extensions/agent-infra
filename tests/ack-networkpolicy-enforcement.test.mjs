@@ -2018,7 +2018,9 @@ if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))
 	);
 	await stub(
 		"helm",
-		`if(a.slice(0,5).join(" ")!=="get values agent-infra -n agent-infra")process.exit(1);
+		`if(process.env.TEST_HISTORY_DENIED)process.exit(1);
+if(a.slice(0,5).join(" ")!=="get values agent-infra -n "+(process.env.TEST_HISTORY_NAMESPACE||"agent-infra"))process.exit(1);
+if(process.env.TEST_HISTORY_UNKNOWN){console.log("{}");process.exit(0)}
 console.log(JSON.stringify(JSON.parse(fs.readFileSync(process.env.TEST_VALUES))[Number(a[a.indexOf("--revision")+1])-1]));`,
 	);
 	await stub(
@@ -2060,19 +2062,63 @@ else process.exit(1);`,
 				...extra,
 			},
 		});
-	for (const [i, paired] of [
-		[1, false],
-		[1, true],
-		[0, true],
+	for (const helmHistoryNamespace of [
+		undefined,
+		namespace,
+		"agent-infra-helm-history",
 	]) {
-		const result = verify(i, paired);
-		assert.equal(result.status, 0, result.stderr);
-		assert.deepEqual(JSON.parse(result.stdout).requiredComputes.sort(), [
-			"acs",
-			"eci",
-		]);
+		await writeFile(
+			scopeFile,
+			JSON.stringify({
+				release: namespace,
+				namespace,
+				revisions: [2, 1],
+				...(helmHistoryNamespace !== undefined && { helmHistoryNamespace }),
+			}),
+		);
+		for (const [i, paired] of [
+			[1, false],
+			[1, true],
+			[0, true],
+		]) {
+			const result = verify(i, paired, {
+				TEST_HISTORY_NAMESPACE: helmHistoryNamespace ?? namespace,
+			});
+			assert.equal(result.status, 0, result.stderr);
+			assert.deepEqual(JSON.parse(result.stdout).requiredComputes.sort(), [
+				"acs",
+				"eci",
+			]);
+		}
 	}
 	await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
+	for (const helmHistoryNamespace of ["kube-system", "", null]) {
+		await writeFile(
+			scopeFile,
+			JSON.stringify({
+				release: namespace,
+				namespace,
+				revisions: [2, 1],
+				helmHistoryNamespace,
+			}),
+		);
+		assert.equal(
+			JSON.parse(verify(0, true).stderr).code,
+			"ACS_WORKER_SOURCE_UNPROVEN",
+		);
+	}
+	await writeFile(
+		scopeFile,
+		JSON.stringify({ release: namespace, namespace, revisions: [2, 1] }),
+	);
+	for (const extra of [
+		{ TEST_HISTORY_DENIED: "1" },
+		{ TEST_HISTORY_UNKNOWN: "1" },
+	])
+		assert.equal(
+			JSON.parse(verify(0, true, extra).stderr).code,
+			"ACS_WORKER_SOURCE_UNPROVEN",
+		);
 	assert.equal(
 		JSON.parse(verify(0, true, { TEST_WRONG_DIGEST: "1" }).stderr).code,
 		"ACS_WORKER_SOURCE_UNPROVEN",

@@ -314,7 +314,7 @@ type Context = {
 	livePreflight?: Record<string, string>;
 	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
-	lane?: { release: string; namespace: string };
+	lane?: { release: string; namespace: string; helmHistoryNamespace?: string };
 	helmRepository?: string;
 };
 
@@ -497,7 +497,7 @@ function bindReleasePlan(context: Context, revision: number, release: Deployment
 	context.selectedRevision = revision;
 }
 
-function prepareRelease(context: Context, lane: { release: string; namespace: string }): void {
+function prepareRelease(context: Context, lane: { release: string; namespace: string; helmHistoryNamespace?: string }): void {
 	const command = context.inputs.command;
 
 	const history = readHistory(context, 100) ?? [];
@@ -507,7 +507,9 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 		const revisions = [...new Set([context.inputs.revision, ...history.slice().reverse().map(entry => entry.revision)]
 			.filter((revision): revision is number => Number.isSafeInteger(revision) && Number(revision) > 0))];
 		const file = join(context.work, "networkpolicy-release-revisions.json");
-		writeFileSync(file, JSON.stringify({ ...lane, revisions }), { mode: 0o600 });
+		const { helmHistoryNamespace, ...workload } = lane;
+		writeFileSync(file, JSON.stringify({ ...workload, revisions,
+			...(helmHistoryNamespace !== undefined && helmHistoryNamespace !== lane.namespace && { helmHistoryNamespace }) }), { mode: 0o600 });
 		context.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS = file;
 	}
 	let active = command === "rollback" ? history.find(entry=>entry.revision===context.inputs.revision) : history.filter((entry) => entry.status === "deployed").at(-1);
@@ -753,7 +755,7 @@ function preparation(context: Context) {
 	if (context.inputs.command === "verify") {
 		const lane = context.lane!;
 		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
-		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
+		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
 		writeFileSync(manifest, deployed, { mode: 0o600 });
 	} else {
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });

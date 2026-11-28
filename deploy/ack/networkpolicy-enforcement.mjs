@@ -1830,10 +1830,14 @@ function publishedWorkerRendererMatches(image) {
 		if (scope.namespace !== (process.env.ACK_NAMESPACE ?? "agent-infra") || !/^[a-z0-9-]{1,53}$/u.test(scope.release) ||
 			!Array.isArray(scope.revisions) || scope.revisions.length > 101 ||
 			scope.revisions.some(rev => !Number.isSafeInteger(rev) || rev < 1)) return false;
+		// Older protected receipts colocate history with workloads. A split production lane uses the same fixed location as its executor.
+		const historyNamespace = scope.helmHistoryNamespace === undefined ? scope.namespace : scope.helmHistoryNamespace;
+		if (historyNamespace !== scope.namespace && !(scope.release === "agent-infra" && scope.namespace === "agent-infra" &&
+			historyNamespace === "agent-infra-helm-history")) return false;
 		let source = process.env.AGENT_INFRA_RELEASE_FILE && releaseWorkerSource(JSON.parse(readFileSync(process.env.AGENT_INFRA_RELEASE_FILE, "utf8")), image);
 		for (const revision of scope.revisions) {
 			if (source) break;
-			const values = JSON.parse(run("helm", ["get", "values", scope.release, "-n", scope.namespace, "--revision", String(revision), "-o", "json"]));
+			const values = JSON.parse(run("helm", ["get", "values", scope.release, "-n", historyNamespace, "--revision", String(revision), "-o", "json"]));
 			if (values?.images?.worker === image) source = releaseWorkerSource(values.deploymentRelease, image);
 		}
 		if (!source) return false;

@@ -5,7 +5,8 @@
 {{- if and $acsCompatible (or $s.retainBothComputes (ne ($s.compute | default "eci") (.Values.agentWorkloadScheduling.compute | default "eci"))) }}
 {{- $computes = list "eci" "acs" }}
 {{- end }}
-{{- $name := printf "%s-session-network-compute" .Release.Namespace }}
+{{- $namespace := include "ack.workloadNamespace" . }}
+{{- $name := printf "%s-session-network-compute" $namespace }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -14,7 +15,7 @@ spec:
   failurePolicy: Fail
   matchConstraints:
     namespaceSelector:
-      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}}
+      matchLabels: {kubernetes.io/metadata.name: {{ $namespace | quote }}}
     objectSelector:
       matchExpressions: [{key: agent-infra.agora.io/sandbox-id, operator: Exists}]
     resourceRules:
@@ -34,7 +35,7 @@ spec:
   validationActions: [Deny]
   matchResources:
     namespaceSelector:
-      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}}
+      matchLabels: {kubernetes.io/metadata.name: {{ $namespace | quote }}}
     objectSelector:
       matchExpressions: [{key: agent-infra.agora.io/sandbox-id, operator: Exists}]
 {{- end }}

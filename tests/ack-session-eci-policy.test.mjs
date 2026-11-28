@@ -262,6 +262,35 @@ test("platform-owned Session placement preserves the Worker configuration", () =
 	});
 });
 
+test("Session compute admission follows workloads when Helm history is separate", () => {
+	for (const history of ["tenant-workloads", "tenant-history"]) {
+		const result = render(
+			"1.36.0",
+			"--namespace",
+			history,
+			"--set",
+			"workloadNamespace=tenant-workloads,agentWorkloadScheduling.enabled=true,agentWorkloadScheduling.compute=acs,sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.compute=acs",
+		);
+		assert.equal(result.status, 0, result.stderr);
+		const documents = parseAllDocuments(result.stdout)
+			.map((doc) => doc.toJS())
+			.filter(Boolean);
+		assert.deepEqual(admittedSessionComputes(documents, "tenant-workloads"), [
+			"acs",
+		]);
+		assert.equal(
+			documents.find(
+				(doc) =>
+					doc.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			).metadata.namespace,
+			"tenant-workloads",
+		);
+		if (history !== "tenant-workloads")
+			assert.equal(admittedSessionComputes(documents, history), undefined);
+	}
+});
+
 test("ACK can select a cluster-provided RuntimeClass instead of ECI placement", () => {
 	const result = render(
 		"1.36.0",
