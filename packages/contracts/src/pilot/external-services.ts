@@ -122,6 +122,14 @@ export const externalRuntimeResultStreamType =
 	"application/vnd.agent-infra.runtime-result.v2+ndjson";
 export const externalRuntimeResultPageUnits = 16_384;
 export const externalRuntimeResultRecordBytes = 131_072;
+export const ExternalRuntimePendingResultV2 = ExternalRuntimeAccepted.extend({
+	schemaVersion: z.literal(2),
+	status: z.literal("result_pending_unknown"),
+});
+export const ExternalRuntimeResultReceipt = z.union([
+	ExternalRuntimeResult,
+	ExternalRuntimePendingResultV2,
+]);
 export const ExternalRuntimeResultHeaderV2 = ExternalRuntimeAccepted.extend({
 	schemaVersion: z.literal(2),
 	status: z.literal("completed"),

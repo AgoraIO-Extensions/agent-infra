@@ -139,11 +139,12 @@ function fixture() {
 }
 function api(upstream: typeof fetch) {
 	const app = createAgentsAnywhereAdapter(config, upstream);
-	return (path: string, body?: unknown) =>
+	return (path: string, body?: unknown, accept = "application/json") =>
 		app.request(path, {
 			method: body ? "POST" : "GET",
 			headers: {
 				authorization: `Bearer ${worker}`,
+				accept,
 				"content-type": "application/json",
 			},
 			body: body === undefined ? undefined : JSON.stringify(body),
@@ -253,6 +254,18 @@ it.each(["running", "error", "blocked"])(
 		// No confirmed message in our turn. The later error or reply has no matching clientMessageId.
 		f.items.splice(1, 1);
 		expect(await read()).toMatchObject({ error: "outcome_unknown" });
+		const recovered = await send(
+			"/v1/executions/result",
+			context,
+			"application/vnd.agent-infra.runtime-result.v2+ndjson, application/json",
+		);
+		expect(await recovered.json()).toEqual({
+			...context,
+			schemaVersion: 2,
+			sessionRef: "native-1",
+			workspace: { status: "verified", cwd: "/owned" },
+			status: "result_pending_unknown",
+		});
 		f.items.splice(1);
 		expect(await read()).toMatchObject({
 			status: status === "running" ? "running" : "failed",

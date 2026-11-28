@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	ExternalRuntimeAccepted,
 	ExternalRuntimeDirectory,
-	ExternalRuntimeResult,
+	ExternalRuntimeResultReceipt,
 } from "@agent-infra/contracts/pilot";
 import {
 	type ConversationDispatchClaimV1,
@@ -40,7 +40,7 @@ type Persist = {
 	): Promise<{ outcome: "accepted" | "replayed" | "stale" }>;
 };
 type Result =
-	| ReturnType<typeof ExternalRuntimeResult.parse>
+	| ReturnType<typeof ExternalRuntimeResultReceipt.parse>
 	| ReturnType<typeof ExternalRuntimeAccepted.parse>;
 type Outcome =
 	| "hosted"
@@ -185,7 +185,7 @@ export function createPersonalRuntimeDispatch(
 							reservation.sessionRef === null
 								? common
 								: { ...common, sessionRef: reservation.sessionRef };
-						result = ExternalRuntimeResult.parse(
+						result = ExternalRuntimeResultReceipt.parse(
 							await request("/v1/executions/result", query),
 						);
 					}
@@ -264,6 +264,8 @@ export function createPersonalRuntimeDispatch(
 						))
 					)
 						return "stale";
+					if ("status" in result && result.status === "result_pending_unknown")
+						return "result_unknown";
 					if (!("status" in result) || result.status === "running")
 						return "running";
 					if (result.status === "completed") {

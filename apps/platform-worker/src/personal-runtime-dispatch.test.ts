@@ -59,6 +59,7 @@ type Workspace = { status: "verified"; cwd: string } | { status: "unverified" };
 function fixture(
 	options: {
 		loseReceipt?: boolean;
+		pending?: boolean;
 		submitStatus?: number;
 		targetVisible?: boolean;
 		replyExecution?: string;
@@ -146,8 +147,9 @@ function fixture(
 				workspace: options.resultWorkspace ??
 					options.workspace ?? { status: "unverified" },
 				executionId: options.replyExecution ?? context.executionId,
-				status: "completed",
-				text: options.answer ?? "fixture answer",
+				...(options.pending
+					? { schemaVersion: 2, status: "result_pending_unknown" }
+					: { status: "completed", text: options.answer ?? "fixture answer" }),
 			};
 		throw Error("unexpected path");
 	});
@@ -167,6 +169,23 @@ function fixture(
 }
 
 describe("personal Runtime dispatch", () => {
+	it("recovers the acceptance receipt when submit was lost and the original reply is still unknown", async () => {
+		const f = fixture({ loseReceipt: true, pending: true });
+		expect(await f.run(claim, signal)).toBe("unknown");
+		expect(await f.run({ ...claim, executionStatus: "unknown" }, signal)).toBe(
+			"result_unknown",
+		);
+		expect(f.store.recordPersonalRuntimeSession).toHaveBeenCalledWith(
+			expect.anything(),
+			{ sessionRef: "provider-session", workspaceCwd: null },
+		);
+		expect(f.persist.mock.calls.map(([command]) => command.event.type)).toEqual(
+			["execution.detail"],
+		);
+		expect(
+			f.get.mock.calls.filter(([path]) => path === "/v1/executions"),
+		).toHaveLength(1);
+	});
 	it("recovers the original operation by execution ID after losing its submit receipt", async () => {
 		const f = fixture({ loseReceipt: true });
 		expect(await f.run(claim, signal)).toBe("unknown");
