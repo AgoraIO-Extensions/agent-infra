@@ -37,7 +37,10 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
-import { seedSessionSandboxFixture } from "./session-sandbox.fixture.js";
+import {
+	seedClaudeSessionDeploymentFixture,
+	seedSessionSandboxFixture,
+} from "./session-sandbox.fixture.js";
 
 const system = {
 	schemaVersion: 1 as const,
@@ -224,6 +227,40 @@ async function begin(user = "alice", suffix = "a", key = randomUUID()) {
 		traceId: "trace",
 	});
 }
+
+it("refuses new installations only for the authorized original Claude SDK Session", async () => {
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	await seedClaudeSessionDeploymentFixture(client, "conversation-b");
+	await expect(begin("bob", "a")).rejects.toMatchObject({ code: "denied" });
+	await expect(begin()).rejects.toMatchObject({ code: "unsupported_session" });
+	expect(await manual.listPending(32, [])).toHaveLength(0);
+	expect(
+		await client`select id from platform.connection_installation_authorizations`,
+	).toHaveLength(0);
+	await expect(begin("alice", "b")).resolves.toMatchObject({
+		status: "awaiting_confirmation",
+	});
+});
+
+it("preserves the original begin receipt and ignores a different generation's binding", async () => {
+	const key = randomUUID();
+	const original = await begin("alice", "a", key);
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	expect(await begin("alice", "a", key)).toEqual(original);
+	await client`update platform.outbox_items set payload=jsonb_set(payload,'{sessionGeneration}','2'::jsonb)
+		where operation='conversation.sandbox.reconcile.v1' and scope_id='conversation-a'`;
+	await expect(begin()).resolves.toMatchObject({
+		status: "awaiting_confirmation",
+	});
+});
 
 it("authorizes the live Session after its original Execution and Turn lease ended", async () => {
 	await client`update platform.conversation_executions set status='completed' where execution_id='execution-a'`;
