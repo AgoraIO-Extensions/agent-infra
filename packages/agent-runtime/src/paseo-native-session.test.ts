@@ -477,6 +477,9 @@ it.each([true, false])(
 
 it("publishes only sandbox links after the last Pi browser tool in the confirmed answer", async () => {
 	const executionId = "execution-pi-report";
+	const tempDirectory = "/state/session/tmp";
+	const preview = `\n\n![Image](file://${tempDirectory}/paseo-attachments-abc123/${"a".repeat(64)}.png)\n\n`;
+	const update = vi.fn();
 	let complete = () => {};
 	const native = await openPaseoNativeSession({
 		session: {
@@ -484,8 +487,9 @@ it("publishes only sandbox links after the last Pi browser tool in the confirmed
 			executionId,
 			browser: {},
 			admit: vi.fn(),
-			update: vi.fn(),
+			update,
 		},
+		piWorkspaceRead: { tempDirectory },
 		model: "configured/test",
 		close: vi.fn(),
 		hasConfirmedModelTurn: () => true,
@@ -526,8 +530,22 @@ it("publishes only sandbox links after the last Pi browser tool in the confirmed
 					{
 						turnId: "turn",
 						item: {
+							type: "tool_call",
+							name: "read",
+							callId: "read-chart",
+							status: "completed",
+							detail: {
+								type: "read",
+								filePath: "chart.png",
+								content: "Read image file [image/png]\n[image]",
+							},
+						},
+					},
+					{
+						turnId: "turn",
+						item: {
 							type: "assistant_message",
-							text: "[Report](sandbox:report.txt)",
+							text: `${preview}[Report](sandbox:report.txt)`,
 						},
 					},
 				],
@@ -538,6 +556,13 @@ it("publishes only sandbox links after the last Pi browser tool in the confirmed
 		expect(await native.prompt("run")).toMatchObject({
 			stopReason: "stop",
 			resultAnswerText: "[Report](sandbox:report.txt)",
+		});
+		expect(update).toHaveBeenCalledWith({
+			type: "text",
+			payload: {
+				delta:
+					"I plan to write [draft](sandbox:draft.txt).[Report](sandbox:report.txt)",
+			},
 		});
 	} finally {
 		await native.close();
