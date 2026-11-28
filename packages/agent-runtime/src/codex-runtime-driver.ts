@@ -3766,7 +3766,7 @@ class CodexSessionUnavailableError extends RuntimeHostError {
 	}
 }
 
-class CodexReadRejectedError extends RuntimeHostError {
+class CodexRequestRejectedError extends RuntimeHostError {
 	constructor(unsupported: boolean) {
 		super(
 			unsupported
@@ -4876,7 +4876,7 @@ class CodexRpc {
 			}
 			if (readOnly && interruptedRead) throw timeoutError;
 			this.pending.delete(id);
-			if (error instanceof CodexReadRejectedError) throw error;
+			if (error instanceof CodexRequestRejectedError) throw error;
 			if (error instanceof CodexModelSelectionRejectedError) throw error;
 			if (error instanceof CodexSessionUnavailableError) throw error;
 			if (error instanceof CodexHistoryNotMaterializedError) throw error;
@@ -5013,7 +5013,13 @@ class CodexRpc {
 			this.fail(protocolInvalidError());
 			return;
 		}
-		if (pending.readOnly) {
+		// A matched Skill setup rejection leaves this process available for the next Turn.
+		if (
+			pending.readOnly ||
+			pending.method === "skills/list" ||
+			pending.method === "skills/extraRoots/set" ||
+			pending.method === "skills/config/write"
+		) {
 			const error = frame.error;
 			if (
 				!hasOnlyKeys(frame, ["id", "jsonrpc", "result", "error"]) ||
@@ -5033,7 +5039,7 @@ class CodexRpc {
 				return;
 			}
 			if (isPlainRecord(error)) {
-				pending.reject(new CodexReadRejectedError(error.code === -32601));
+				pending.reject(new CodexRequestRejectedError(error.code === -32601));
 				this.pending.delete(frame.id);
 				return;
 			}
@@ -6535,6 +6541,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		} catch (error) {
 			unsubscribeExecutor?.();
 			await rpc.close().catch(() => {});
+			// A rejected fixed-root assembly still fails process admission.
+			if (error instanceof CodexRequestRejectedError) protocolInvalid();
 			if (error instanceof RuntimeHostError) throw error;
 			unavailable();
 		}
@@ -9534,9 +9542,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		try {
 			session = await this.ensureThread(
 				prepared.operation.nativeSessionRef,
-				command.executionId,
+				command,
 			);
 		} catch (error) {
+			// Skill setup can discard this attempt before either native start is sent.
+			if (!this.operationRecord(command)) throw error;
 			if (hasPersistedThread) {
 				await this.discardPreparedResume(
 					command,
@@ -16716,7 +16726,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		return deployment;
 	}
 
-	private async ensureThread(nativeSessionRef: string, executionId: string) {
+	private async ensureThread(
+		nativeSessionRef: string,
+		command: CodexSubmitTurnCommand,
+	) {
+		const { executionId } = command;
 		const session = this.session(nativeSessionRef);
 		if (
 			this.heldStandardExecutions.has(executionId) ||
@@ -16727,7 +16741,20 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		const deployment = await this.prepareDeploymentSkills(
 			rpc,
 			codexConversationKey(session),
-		);
+		).catch(async (error: unknown) => {
+			if (
+				await this.discardUnsubmittedPreparedOperation(
+					command,
+					nativeSessionRef,
+				)
+			)
+				declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
+					error,
+					"session_preparation_failed",
+					command,
+				);
+			throw error;
+		});
 		// A persisted Thread retains the tool snapshot with which it started.
 		// Deployment of an installation cannot add Connection tools to a Thread started without them.
 		if (session.threadId && !session.standardMcp) {

@@ -19558,6 +19558,93 @@ describe("Codex not-submitted declarations (#3373)", () => {
 		expect(turnStarts(bridge)).toHaveLength(1);
 	});
 
+	it.each(["skills/list", "skills/extraRoots/set"] as const)(
+		"retries a first Turn after %s fails to discover a Skill saved after prewarm",
+		async (method) => {
+			const directory = await runtimeDirectory();
+			const command = submitCommandV2();
+			const key = codexConversationKey(command);
+			const root = join(directory, "deployment-view");
+			const relativeSkill = join(".agents", "skills", "weekly-report");
+			const bridge = new SkillDiscoveryBridge();
+			const cwd = join(directory, "workspace");
+			bridge.launch = Object.freeze({
+				transport: bridge,
+				processId: "prewarmed-codex",
+				conversationKey: key,
+				cwd,
+				bundledSkillsDisabled: false,
+			});
+			bridge.result = { data: [{ cwd, skills: [], errors: [] }] };
+			executorFilesystem.deploymentRoot = root;
+			try {
+				const driver = await openOfficialLaneDriver(
+					join(directory, "driver.json"),
+					bridge,
+				);
+				drivers.push(driver);
+				const requests = (name: string) =>
+					bridge.requests.filter((request) => request.method === name);
+				expect(requests("initialize")).toHaveLength(1);
+				expect(requests("skills/list")).toHaveLength(0);
+				expect(requests("skills/extraRoots/set")).toHaveLength(0);
+				const skill = join(root, key, relativeSkill);
+				await mkdir(skill, { recursive: true });
+				await writeFile(
+					join(skill, "SKILL.md"),
+					"---\nname: weekly-report\ndescription: Weekly report format\n---\nUse the weekly heading.",
+				);
+				await writeFile(join(root, key, ".agents/sha256"), "c".repeat(64));
+
+				if (method === "skills/list") bridge.listError = -32000;
+				else bridge.setError = -32000;
+				await expect(driver.execute(command)).rejects.toMatchObject({
+					code: "RUNTIME_TURN_NOT_SUBMITTED",
+					reason: "session_preparation_failed",
+				});
+				expect(requests(method)).toHaveLength(1);
+				expect(requests("thread/start")).toHaveLength(0);
+				expect(turnStarts(bridge)).toHaveLength(0);
+				expect(await driver.lookupOperation(command)).toEqual({
+					state: "missing",
+				});
+
+				bridge.listError = undefined;
+				bridge.setError = undefined;
+				const retry = await driver.execute(command);
+				expect(retry.result).toEqual({
+					outcome: "accepted",
+					status: "running",
+				});
+				expect(requests("skills/extraRoots/set").at(-1)?.params).toEqual({
+					extraRoots: [join("/opt/agent/deployment-view", key, relativeSkill)],
+				});
+				expect(await driver.execute(command)).toEqual(retry);
+				expect(requests("thread/start")).toHaveLength(1);
+				expect(turnStarts(bridge)).toHaveLength(1);
+				await bridge.emitTurnCompleted("completed");
+				await vi.waitFor(async () => {
+					expect(
+						await driver.getStatus(retry.nativeSessionRef, command.executionId),
+					).toBe("completed");
+				});
+				const next = submitCommandV2({
+					executionId: "next-report",
+					operationId: "next-report",
+					turnId: "next-turn",
+				});
+				expect((await driver.execute(next)).result).toEqual({
+					outcome: "accepted",
+					status: "running",
+				});
+				expect(requests("thread/start")).toHaveLength(1);
+				expect(turnStarts(bridge)).toHaveLength(2);
+			} finally {
+				executorFilesystem.deploymentRoot = undefined;
+			}
+		},
+	);
+
 	it("keeps a V2 Turn unknown once the native Session start is uncertain", async () => {
 		const directory = await runtimeDirectory();
 		const path = join(directory, "driver.json");
