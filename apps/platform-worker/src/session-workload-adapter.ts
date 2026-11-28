@@ -2705,6 +2705,28 @@ function owned(
 	);
 }
 
+/** A Core replacement must still belong to the recorded Sandbox and allocation fence. */
+export function isOwnedCoreSessionPodV1(
+	pod: KubernetesObject,
+	allocation: SessionSandboxAllocationV1,
+	sandbox: SessionSandboxResourceIdentityV1,
+) {
+	return (
+		sandbox.kind === "Sandbox" &&
+		!!sandbox.uid &&
+		sandbox.name === allocation.podName &&
+		sandbox.namespace === allocation.namespace &&
+		pod.metadata?.name === allocation.podName &&
+		!!pod.metadata.uid &&
+		owned(
+			pod,
+			{ metadata: metadata(allocation, allocation.podName) },
+			allocation,
+			sandbox,
+		)
+	);
+}
+
 /**
  * 与 owned() 相同，但 fence 注解与 generation 标签只要求不高于 allocation 的值。只用于已被
  * 来源记录钉住 UID 的保留 PVC：沙箱停止后 PVC 不会被改写，它的 fence 与 generation 停在
