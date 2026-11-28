@@ -119,5 +119,27 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 
 复制中断后，以原参数重新运行第一条。计划摘要一致时，用原摘要继续，已核对的记录会跳过。
 内容冲突、运行中的 revision 或计划变化均须查明后再继续。工具只写目标历史 Secret。
-切换前另行核对实际业务对象的 Helm 所有权注解、工作负载目标和执行器权限，再沿同一发布窗口执行升级和回滚检查。
-原存储在正式切换前仍是权威来源。切换后产生的新 revision 须从新的历史存储读取。
+原存储在正式切换前仍是权威来源。
+
+复制完成后，在同一暂停写入的窗口准备实际对象的 Helm 归属。部署负责人使用上述运维
+kubeconfig 和同一 release 参数，在受保护的本地目录保存原始计划。计划文件只包含
+对象定位、UID、原 Helm 归属与历史摘要。命令会核对全部保留 revision 的复制结果，
+通过 API discovery 区分集群和业务对象。仅当前仍由该 release 管理的存量对象会进入计划。
+旧 revision 中已消失的对象和未由 Helm 标注归属的临时 Hook 无须改签。
+
+```bash
+node deploy/ack/helm-object-ownership.ts "${history_args[@]}" --plan "$OWNERSHIP_PLAN"
+node deploy/ack/helm-object-ownership.ts "${history_args[@]}" --plan "$OWNERSHIP_PLAN" --apply "$OWNERSHIP_SHA256"
+```
+
+第一条输出的 `planSha256` 用于第二条。每次改签会核对原对象 UID、resourceVersion
+和当前归属，只更新 `meta.helm.sh/release-namespace`。中断后继续使用原文件和摘要，
+已改签的对象会跳过。若在发布前放弃切换，用相同文件恢复原归属，可重复执行：
+
+```bash
+node deploy/ack/helm-object-ownership.ts "${history_args[@]}" --plan "$OWNERSHIP_PLAN" --restore "$OWNERSHIP_SHA256"
+```
+
+源或目标历史已经变化、对象被替换或现有归属不符时，工具会停下并保留现场。
+确认工作负载目标和执行器权限后，在同一窗口切换部署配置。产生新 revision
+以后的发布回滚使用正式部署入口和已选历史位置。
