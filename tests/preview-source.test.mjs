@@ -556,7 +556,8 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 		GITHUB_REPOSITORY: "someone/agent-infra",
 		GITHUB_REF: "refs/heads/feature/p1",
 		GITHUB_REF_PROTECTED: "false",
-		GITHUB_WORKFLOW_REF: repository + "/.github/workflows/unrelated.yml@refs/heads/main",
+		GITHUB_WORKFLOW_REF:
+			repository + "/.github/workflows/unrelated.yml@refs/heads/main",
 		GITHUB_SHA: tip,
 	})) {
 		await t.test("rejects untrusted executor context " + key, () => {
