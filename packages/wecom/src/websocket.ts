@@ -7,6 +7,7 @@ import {
 	type WecomScopeV1,
 	type WecomSendPortV1,
 	wecomBusyTextV1,
+	wecomProgressMaximumBytesV1,
 } from "@agent-infra/platform-core";
 import {
 	WSAuthFailureError,
@@ -461,7 +462,7 @@ export function createWecomWebSocketV1(options: {
 					return;
 				}
 				// 保留同正文 final 的零宽字符预算；可见进度未变时无需预留持久帧序号。
-				const content = truncateUtf8V1(frame.text, 20_477);
+				const content = truncateUtf8V1(frame.text, wecomProgressMaximumBytesV1);
 				if (frame.prepare && content === stream.lastAcceptedText) continue;
 				let ready = !frame.prepare;
 				if (frame.prepare)
@@ -893,7 +894,7 @@ export function createWecomWebSocketV1(options: {
 					const stream = streams.get(ws.requestId);
 					if (
 						stream?.lastAcceptedText === content &&
-						Buffer.byteLength(content) + Buffer.byteLength("\u200b") <= 20_480
+						Buffer.byteLength(content) <= wecomProgressMaximumBytesV1
 					)
 						return `${content}\u200b`;
 					return content;

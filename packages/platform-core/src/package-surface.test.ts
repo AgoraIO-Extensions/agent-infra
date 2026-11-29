@@ -551,6 +551,7 @@ describe("platform-core package surface", () => {
 			"wecomInterruptUnknownTextV1",
 			"wecomMediaRejectionTextV1",
 			"wecomProcessingTextV1",
+			"wecomProgressMaximumBytesV1",
 			"wecomProgressPhaseTextV1",
 			"wecomProgressRefreshMsV1",
 			"wecomQueueFullTextV1",
