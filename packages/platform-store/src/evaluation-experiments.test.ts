@@ -41,6 +41,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
+import { PostgresRelayKeyVersionStoreV1 } from "./relay-key-versions.js";
 
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
@@ -553,6 +554,133 @@ it("checks a shorter experiment-policy expiry using fresh DB time before returni
 		await transaction.close();
 	}
 }, 30000);
+function createScoreKeyEncryptor(publicKey: Buffer) {
+	return createRelayKeyEncryptorV1({
+		encryptionKeys: {
+			schemaVersion: 1,
+			activeWrappingKeyVersion: "fixture",
+			keys: [
+				{
+					schemaVersion: 1,
+					keyVersion: "fixture",
+					wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
+					publicKeySpkiDerBase64: publicKey.toString("base64"),
+					publicKeyFingerprint: createHash("sha256")
+						.update(publicKey)
+						.digest("hex"),
+					rsaModulusBits: 3072,
+					status: "active",
+				},
+			],
+		},
+	});
+}
+it("keeps a prepared model score on its accepted Agent key across rotation and clearing while rechecking access", async () => {
+	const command = await dataset();
+	const experiment = await core.create(request("runner"), randomUUID(), {
+		...command,
+		scorerRefs: [{ scorerId: "model", version: "1" }],
+	});
+	await data.grant(request("admin"), randomUUID(), command.datasetId, {
+		expectedRevision: 4,
+		principal: { kind: "user", id: "runner" },
+		versionIds: [command.versionId],
+		operations: ["score"],
+		expiresAt: new Date(Date.now() + 50000).toISOString(),
+	});
+	const intents = await sql<
+		{ id: string }[]
+	>`select i.id from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id where s.experiment_id=${experiment.experimentId} order by i.id`;
+	await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s where s.execution_id=e.execution_id and s.experiment_id=${experiment.experimentId}`;
+
+	const outbox = createPostgresOutboxStore(database);
+	const scoring = new PostgresEvaluationScoringV1({
+		...database,
+		directory,
+		storage,
+		loadDataPolicy: async () => policy,
+		loadExperimentPolicy: async () => experimentPolicy,
+		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
+	});
+	const keys = new PostgresRelayKeyVersionStoreV1(database);
+	const subject = {
+		purpose: "agent-default" as const,
+		subjectId: configuration.agentId,
+	};
+	const original = await keys.current(subject);
+	if (!original) throw new Error("Missing fixture Agent key");
+	const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+	const encryptor = createScoreKeyEncryptor(
+		publicKey.export({ format: "der", type: "spki" }),
+	);
+	const replace = async (expectedCurrentVersion: number | null) => {
+		const result = await keys.replace({
+			...subject,
+			expectedCurrentVersion,
+			encrypt: (binding) =>
+				encryptor.encrypt({ ...binding, plaintext: "synthetic-score-key" }),
+		});
+		if (result.outcome !== "replaced")
+			throw new Error("Failed to replace fixture key");
+		return result.binding;
+	};
+	try {
+		const leases = [];
+		for (const { id } of intents) {
+			const itemId = `evaluation-score:${id}`;
+			const leaseOwner = "pinned-score";
+			const claim = await outbox.claim({
+				itemId,
+				leaseOwner,
+				leaseDurationMs: 30000,
+			});
+			if (!claim) throw new Error("Missing score lease");
+			leases.push({
+				itemId,
+				intentId: id,
+				leaseOwner,
+				deliveryFence: claim.deliveryFence.toString(),
+			});
+		}
+		const [oldScore, newScore] = leases;
+		if (!oldScore || !newScore) throw new Error("Expected two scores");
+		const first = await replace(original.keyVersion);
+		expect(await scoring.prepare(oldScore)).toMatchObject({
+			intent: { keyBinding: first },
+		});
+		const replacement = await replace(first.keyVersion);
+		expect((await scoring.readKey(oldScore)).binding).toEqual(first);
+		expect(
+			await keys.revoke({
+				...subject,
+				expectedCurrentVersion: replacement.keyVersion,
+			}),
+		).toBe("revoked");
+		expect(await scoring.prepare(oldScore)).toMatchObject({
+			intent: { keyBinding: first },
+		});
+		expect((await scoring.readKey(oldScore)).binding).toEqual(first);
+		await expect(scoring.prepare(newScore)).rejects.toMatchObject({
+			code: "denied",
+		});
+		const restored = await replace(null);
+		expect(await scoring.prepare(newScore)).toMatchObject({
+			intent: { keyBinding: restored },
+		});
+		expect((await scoring.readKey(newScore)).binding).toEqual(restored);
+		await expect(
+			scoring.readKey({ ...oldScore, leaseOwner: "stale-owner" }),
+		).rejects.toMatchObject({ code: "denied" });
+		await sql`update platform.agent_principal_grants set revoked_at=clock_timestamp() where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
+		await expect(scoring.readKey(oldScore)).rejects.toMatchObject({
+			code: "denied",
+		});
+	} finally {
+		await sql`update platform.agent_principal_grants set revoked_at=null where agent_id=${configuration.agentId} and principal_type='user' and principal_id='runner' and grant_type='use'`;
+		await sql`update platform.relay_key_subjects set current_version=${original.keyVersion} where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await Promise.all([outbox.close(), keys.close(), scoring.close()]);
+	}
+}, 30000);
 it("executes rule/human/model scorers and independent review on one terminal business result without resubmitting Tasks", async () => {
 	const command = await dataset();
 	command.scorerRefs = [
@@ -726,25 +854,7 @@ it("executes rule/human/model scorers and independent review on one terminal bus
 	}
 	const pair = generateKeyPairSync("rsa", { modulusLength: 3072 });
 	const publicKey = pair.publicKey.export({ format: "der", type: "spki" });
-	const encryptor = createRelayKeyEncryptorV1({
-		encryptionKeys: {
-			schemaVersion: 1,
-			activeWrappingKeyVersion: "fixture",
-			keys: [
-				{
-					schemaVersion: 1,
-					keyVersion: "fixture",
-					wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
-					publicKeySpkiDerBase64: publicKey.toString("base64"),
-					publicKeyFingerprint: createHash("sha256")
-						.update(publicKey)
-						.digest("hex"),
-					rsaModulusBits: 3072,
-					status: "active",
-				},
-			],
-		},
-	});
+	const encryptor = createScoreKeyEncryptor(publicKey);
 	const ciphertext = encryptor.encrypt({
 		purpose: "agent-default",
 		subjectId: configuration.agentId,
