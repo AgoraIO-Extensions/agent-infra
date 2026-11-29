@@ -119,7 +119,7 @@ function installationSessionHolds(
  where e.execution_id=${reference.executionId} and e.conversation_id=${reference.conversationId}
    and e.agent_id=${reference.agentId} and e.session_generation=${reference.sessionGeneration}
    and e.principal_type='user' and e.channel_id='web'
-   and e.original_submit_host_session_ref=c.host_session_ref and c.host_session_ref=${claim.owner}
+   and coalesce(e.accepted_original_host_session_ref,e.original_submit_host_session_ref)=c.host_session_ref and c.host_session_ref=${claim.owner}
    and s.resource_fence=${claim.fence} and s.desired_state='running' and s.status='ready'
    and s.sandbox_id=${target.sandboxId} and s.workspace_scope=s.sandbox_id
    and s.resource_observation->>'status'='ready'

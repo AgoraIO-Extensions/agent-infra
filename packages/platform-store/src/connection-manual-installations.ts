@@ -187,7 +187,7 @@ export async function readConnectionManualInstallationFactsV1(
 			and s.channel_id=e.channel_id and s.session_generation=e.session_generation
 		join platform.connection_manual_associations m on m.agent_id=a.id
 		where e.execution_id=${executionId} and e.actor_id=${userId} and e.principal_type='user' and e.channel_id='web'
-			and e.runtime_submit_protocol='v4' and e.original_submit_host_session_ref=c.host_session_ref and c.host_session_ref is not null
+			and e.runtime_submit_protocol='v4' and coalesce(e.accepted_original_host_session_ref,e.original_submit_host_session_ref)=c.host_session_ref and c.host_session_ref is not null
 			and s.status='ready' and s.desired_state='running'
 			and not exists(select 1 from platform.platform_user_disables where user_id=${userId})
 			and not exists(select 1 from platform.conversation_stops where execution_id=e.execution_id and status='submitted')
