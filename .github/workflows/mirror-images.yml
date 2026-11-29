@@ -1,7 +1,7 @@
 name: Mirror images
 run-name: >-
   ${{ github.event_name }} | mirror-images | main |
-  ${{ github.event.workflow_run.id || inputs.publish_run_id || 'references' }}
+  ${{ github.event_name == 'workflow_dispatch' && format('{0} | {1}', inputs.publish_run_id || 'references', inputs.publish_attempt || 'none') || github.event.workflow_run.id || 'references' }}
 on:
   workflow_run:
     workflows: [Publish images, Prepare preview images]

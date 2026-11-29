@@ -238,11 +238,17 @@ esac\n`,
 	const prior = [];
 	const mirrors = [mirror];
 	const dispatches = [];
+	const mirrorDispatches = [];
+	const manualMirrors = [];
 	const actions = {
 		api(path, paginate, body) {
 			if (path === "actions/workflows/61/dispatches") {
 				dispatches.push(body);
 				return { workflow_run_id: 71 };
+			}
+			if (path === "actions/workflows/62/dispatches") {
+				mirrorDispatches.push(body);
+				return undefined;
 			}
 			if (path.startsWith("actions/workflows/61/runs?")) {
 				const head = new URLSearchParams(path.split("?")[1]).get("head_sha");
@@ -258,7 +264,13 @@ esac\n`,
 					: { workflow_runs: [] };
 			}
 			if (path.startsWith("actions/workflows/62/runs?"))
-				return [{ workflow_runs: mirrors }];
+				return [
+					{
+						workflow_runs: path.includes("event=workflow_dispatch")
+							? manualMirrors
+							: mirrors,
+					},
+				];
 			assert(replies.has(path), "unexpected request: " + path);
 			return replies.get(path);
 		},
@@ -314,7 +326,9 @@ esac\n`,
 		files,
 		prior,
 		mirrors,
+		manualMirrors,
 		dispatches,
+		mirrorDispatches,
 		prepareArtifacts,
 		mirrorArtifacts,
 		mirrorJob: mirrorJobs[0].jobs[0],
@@ -761,7 +775,67 @@ test("waits for the automatic mirror and ignores unrelated, premature and lookal
 	assert.equal(polls, 1);
 });
 
-test("a missing mirror times out without posting another dispatch", async (t) => {
+test("dispatches one bound mirror fallback when workflow_run is missing", async (t) => {
+	const f = fixture(t);
+	f.mirrors.length = 0;
+	const manual = f.run(
+		82,
+		{
+			id: 62,
+			name: "Mirror images",
+			path: ".github/workflows/mirror-images.yml",
+		},
+		"workflow_dispatch",
+		"workflow_dispatch | mirror-images | main | 71 | 1",
+		5,
+	);
+	f.manualMirrors.push(manual);
+	f.replies.set("actions/runs/82/attempts/1", manual);
+	f.replies.set(
+		"actions/runs/82/attempts/1/jobs?per_page=100",
+		f.jobs([
+			f.job(manual, "mirror", 0, 5, [
+				{
+					name: "Upload mirror receipt",
+					status: "completed",
+					conclusion: "success",
+				},
+			]),
+		]),
+	);
+	f.artifacts(manual, [["mirror-receipt-1", "mirror-receipt.json", f.receipt]]);
+	await f.execute(async () => {});
+	assert.deepEqual(f.mirrorDispatches, [
+		{
+			ref: "main",
+			inputs: { publish_run_id: "71", publish_attempt: "1" },
+		},
+	]);
+	const checkpoint = JSON.parse(
+		readFileSync(join(f.env.RUNNER_TEMP, "preview-mirror-51-1.json"), "utf8"),
+	);
+	assert.deepEqual(checkpoint, {
+		previewSlot: "p1",
+		slot: "p1",
+		mainSha: main,
+		sourceSha: sha,
+		branchSha256: createHash("sha256").update("feature/p1").digest("hex"),
+		parentRunId: 51,
+		parentAttempt: 1,
+		prepareRunId: 71,
+		prepareAttempt: 1,
+		workflowId: 62,
+		dispatchedAt: checkpoint.dispatchedAt,
+	});
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
+	await f.execute(async () => {});
+	assert.equal(f.mirrorDispatches.length, 1);
+});
+
+test("a missing mirror retries polling after one fallback dispatch", async (t) => {
 	const f = fixture(t);
 	f.mirrors.length = 0;
 	let waits = 0;
@@ -773,6 +847,42 @@ test("a missing mirror times out without posting another dispatch", async (t) =>
 	);
 	assert(waits > 0);
 	assert.equal(f.dispatches.length, 1);
+	assert.deepEqual(f.mirrorDispatches, [
+		{
+			ref: "main",
+			inputs: { publish_run_id: "71", publish_attempt: "1" },
+		},
+	]);
+	assert.equal(f.mirrorDispatches.length, 1);
+	assert.equal(existsSync(f.output), false);
+});
+
+test("rejects a fallback mirror for a different prepare attempt", async (t) => {
+	const f = fixture(t);
+	f.mirrors.length = 0;
+	const manual = f.run(
+		82,
+		{
+			id: 62,
+			name: "Mirror images",
+			path: ".github/workflows/mirror-images.yml",
+		},
+		"workflow_dispatch",
+		"workflow_dispatch | mirror-images | main | 71 | 2",
+		5,
+	);
+	f.manualMirrors.push(manual);
+	f.replies.set("actions/runs/82/attempts/1", manual);
+	f.replies.set(
+		"actions/runs/82/attempts/1/jobs?per_page=100",
+		f.jobs([f.job(manual, "mirror", 0, 5)]),
+	);
+	f.artifacts(manual, [["mirror-receipt-1", "mirror-receipt.json", f.receipt]]);
+	await assert.rejects(
+		f.execute(async () => {}),
+		/PREVIEW_CHILD_TIMEOUT/,
+	);
+	assert.equal(f.mirrorDispatches.length, 1);
 	assert.equal(existsSync(f.output), false);
 });
 
