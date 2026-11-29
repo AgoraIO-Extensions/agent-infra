@@ -121,7 +121,7 @@ function jsonObject(text: string, message: string): Record<string, unknown> {
 }
 
 function matchesSource(source: Record<string, unknown>, slot: PreviewSlot, mainSha: string, sourceSha: string) {
-	return source.slot === slot && source.mainSha === mainSha && source.sourceSha === sourceSha &&
+	return source.slot === slot && source.previewSlot === (slot === "p1" ? slot : undefined) && source.mainSha === mainSha && source.sourceSha === sourceSha &&
 		typeof source.branchTipSha === "string" && sha40.test(source.branchTipSha);
 }
 
@@ -212,7 +212,8 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	assert(typeof branch === "string" && branch.length, "PREVIEW_BRANCH_INVALID");
 	assert(typeof sourceSha === "string" && sha40.test(sourceSha), "PREVIEW_SOURCE_INVALID");
 	const branchSha256 = createHash("sha256").update(branch).digest("hex");
-	return { branch, binding: { slot: previewSlot(inputs.slot), mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+	const slot = previewSlot(inputs.slot);
+	return { branch, binding: { slot, ...(slot === "p1" ? { previewSlot: slot } : {}), mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
@@ -307,7 +308,7 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 
 function deploymentRelease(branchSha256: string, sha: string, prepare: Run, plan: MirrorPlan, receipt: MirrorReceipt) {
 	assert(plan.status === "planned" && plan.sourceSha === sha && plan.images.length === 10, "PREVIEW_PLAN_INVALID");
-	assert(receipt?.schemaVersion === 1 && receipt.status === "passed" && receipt.sourceSha === sha &&
+	assert(receipt?.schemaVersion === (plan.previewSlot ? 2 : 1) && receipt.previewSlot === plan.previewSlot && receipt.status === "passed" && receipt.sourceSha === sha &&
 		Array.isArray(receipt.images) && receipt.images.length === 10, "PREVIEW_MIRROR_RECEIPT_INVALID");
 	const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, keys]) => [name, {
 		schemaVersion: 1, commitSha: sha, platform: "linux/amd64",
@@ -320,7 +321,7 @@ function deploymentRelease(branchSha256: string, sha: string, prepare: Run, plan
 			return [key, { repository: repo, digest: image.digest }];
 		})),
 	}]));
-	return { source: { repository, branchSha256, sha, releaseRun: prepare.id, attempt: prepare.run_attempt }, manifests };
+	return { source: { repository, branchSha256, sha, ...(plan.previewSlot ? { previewSlot: plan.previewSlot } : {}), releaseRun: prepare.id, attempt: prepare.run_attempt }, manifests };
 }
 
 // On a partial rerun GitHub returns the original Prepare timestamps even though the job ID is new.
@@ -389,7 +390,9 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	}
 	fields(value, ["source", "manifests"]);
 	const { source, manifests } = value;
-	fields(source, ["repository", "sha", "branchSha256", "releaseRun", "attempt"]);
+	const scoped = source && typeof source === "object" && Object.hasOwn(source, "previewSlot");
+	fields(source, ["repository", "sha", "branchSha256", "releaseRun", "attempt", ...(scoped ? ["previewSlot"] : [])]);
+	assert(!scoped || (slot === "p1" && source.previewSlot === slot), "PREVIEW_INSTALLED_RELEASE_INVALID");
 	assert(source.repository === repository && source.sha === state.sourceSha && source.branchSha256 === state.branchSha256 &&
 		positive(source.releaseRun) && positive(source.attempt), "PREVIEW_INSTALLED_RELEASE_INVALID");
 	fields(manifests, Object.keys(manifestKeys));

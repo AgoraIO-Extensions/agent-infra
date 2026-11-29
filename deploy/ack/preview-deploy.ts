@@ -36,11 +36,13 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	return { command: "deploy", ...previewSource(inputs.branch, inputs.source_sha), replace: inputs.replace === true || inputs.replace === "true" };
 }
 
-export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string) {
+export function writeRelease(path: string, encoded: string, branch: string, sourceSha: string, images: { pullPrefix?: string; releasePullPrefix?: string } | undefined) {
 	assert(encoded && encoded.length < 64 * 1024, "PREVIEW_RELEASE_INVALID");
 	const release = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
 	assert(release.source?.repository === repository && release.source.sha === sourceSha &&
 		release.source.branchSha256 === branchHash(branch) && !Object.hasOwn(release.source, "branch"), "PREVIEW_RELEASE_INVALID");
+	assert(release.source.previewSlot === "p1" && typeof images?.pullPrefix === "string" && images.pullPrefix.length > 0 &&
+		images.releasePullPrefix === images.pullPrefix + "/preview/p1", "PREVIEW_RELEASE_REPOSITORY_INVALID");
 	release.source.branch = branch;
 	writeFileSync(path, JSON.stringify(release), { mode: 0o600, flag: "wx" });
 }
@@ -122,7 +124,15 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			assert(!kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "name"]), "PREVIEW_DESTROY_INCOMPLETE");
 			result.state = uid ? "destroyed" : "empty";
 		} else {
-			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha);
+			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images);
+			appendFileSync(fd, "check release images\n");
+			try {
+				execFileSync(process.execPath, [join(laneRoot, "scripts/image-registry.mjs"), "--env", "p1", "--preview-release", releaseFile], {
+					env, cwd: laneRoot, timeout: 3 * 60_000, stdio: ["ignore", fd, fd],
+				});
+			} catch {
+				throw new Error("PREVIEW_RELEASE_IMAGES_UNAVAILABLE");
+			}
 			const before = previewStatus("status", original);
 			assert("state" in before, "PREVIEW_STATUS_UNAVAILABLE");
 			const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy,

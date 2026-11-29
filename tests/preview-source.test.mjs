@@ -232,6 +232,16 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 		},
 	);
 	await t.test(
+		"a newer child inherits its protected parent's p1 repository choice",
+		() => {
+			serve(responses({ ...attestation, previewSlot: "p1" }));
+			const result = plan(inputs, parentEnv);
+			assert.equal(result.status, 0, result.output);
+			assert.equal(result.receipt.previewSlot, "p1");
+		},
+	);
+
+	await t.test(
 		"the child binds both its parent run and source receipt to the selected slot",
 		() => {
 			const api = responses({ ...attestation, slot: "p4" });
@@ -537,6 +547,7 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 			assert.equal(result.status, 0, result.output);
 			assert.deepEqual(result.receipt, {
 				slot: "p1",
+				previewSlot: "p1",
 				mainSha: main,
 				sourceSha: source,
 				branchTipSha: tip,

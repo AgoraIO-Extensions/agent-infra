@@ -180,7 +180,8 @@ esac\n`,
 		status: "published",
 	}));
 	const receipt = {
-		schemaVersion: 1,
+		schemaVersion: 2,
+		previewSlot: "p1",
 		sourceSha: sha,
 		status: "passed",
 		images: rows.map(({ name, digest }, i) => ({
@@ -217,7 +218,13 @@ esac\n`,
 		[
 			"preview-source-1",
 			"preview-source.json",
-			{ slot: "p1", mainSha: main, sourceSha: sha, branchTipSha: sha },
+			{
+				slot: "p1",
+				previewSlot: "p1",
+				mainSha: main,
+				sourceSha: sha,
+				branchTipSha: sha,
+			},
 		],
 		...rows.map((row) => [
 			`preview-${row.name}-${sha}-1`,
@@ -320,6 +327,7 @@ test("a protected deploy dispatches one prepare run and writes three GHCR manife
 	assert.deepEqual(f.dispatches, [dispatchBody]);
 	const release = JSON.parse(readFileSync(f.output, "utf8"));
 	assert.deepEqual(release.source, {
+		previewSlot: "p1",
 		repository,
 		branchSha256: createHash("sha256").update("feature/p1").digest("hex"),
 		sha,
@@ -364,6 +372,9 @@ test("the parent selects, dispatches and verifies the build for its own slot", a
 	);
 	f.previousPrepare();
 	f.prepare.display_title = "preview-images | p3";
+	delete f.files.get(f.prepareArtifacts[0].id).value.previewSlot;
+	delete f.receipt.previewSlot;
+	f.receipt.schemaVersion = 1;
 	f.files.get(f.prepareArtifacts[0].id).value.slot = "p3";
 	await f.execute();
 	assert.deepEqual(f.dispatches, [
@@ -821,6 +832,21 @@ for (const [label, change, error] of [
 		/MIRROR_PREVIEW_IMAGE_MISMATCH/,
 	],
 	[
+		"shared mirror receipt",
+		(f) => {
+			f.receipt.schemaVersion = 1;
+			delete f.receipt.previewSlot;
+		},
+		/PREVIEW_MIRROR_RECEIPT_INVALID/,
+	],
+	[
+		"wrong mirror repository slot",
+		(f) => {
+			f.receipt.previewSlot = "p2";
+		},
+		/PREVIEW_MIRROR_RECEIPT_INVALID/,
+	],
+	[
 		"mirror SHA",
 		(f) => {
 			f.receipt.sourceSha = main;
@@ -1014,6 +1040,7 @@ const args = process.argv.slice(2);
 		dispatchBody,
 	);
 	assert.deepEqual(JSON.parse(readFileSync(parentFile, "utf8")), {
+		previewSlot: "p1",
 		slot: "p1",
 		mainSha: main,
 		sourceSha: sha,
@@ -1228,10 +1255,13 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	);
 	assert.throws(recover, /PREVIEW_INSTALLED_PRODUCER_INVALID/);
 	run.display_title = "deploy-preview | p5 | deploy";
+	assert.throws(recover, /PREVIEW_INSTALLED_RELEASE_INVALID/);
+	delete release.source.previewSlot;
 	recover();
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	rmSync(output);
 	run.display_title = "deploy-preview | p1 | deploy";
+	release.source.previewSlot = "p1";
 	writeFileSync(f.env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: f.inputs }));
 	const row = artifacts[0];
 	for (const [target, key, invalid] of [
