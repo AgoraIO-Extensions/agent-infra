@@ -22,6 +22,10 @@ vi.mock("../../pilot/generated-v2/sdk.gen.js", () => ({
 	revokePersonalRelayKeyV2: api.revoke,
 }));
 
+vi.mock("./personal-relay-authorization-section.js", () => ({
+	PersonalRelayAuthorizationSection: () => null,
+}));
+
 import { PersonalRelayKeyScreen } from "./personal-relay-key-screen";
 
 const configured = (keyVersion = 2) => ({
@@ -114,7 +118,7 @@ describe("PersonalRelayKeyScreen", () => {
 		expect(screen.getByText("我的管理 / 个人凭证")).toBeTruthy();
 		expect(
 			screen.getByText(
-				"用于 Web 对话和企微渠道。凭证值只在提交时使用，页面不会回显。",
+				"用于 Web 对话、企微和个人 API。凭证值只在提交时使用，页面不会回显。",
 			),
 		).toBeTruthy();
 		// 读取完成前不显示状态 chip，分区也只用中性标题与说明，不按未设置推断（#3269 N8-3-08）。

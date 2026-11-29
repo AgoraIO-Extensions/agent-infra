@@ -13,6 +13,7 @@ import type {
 } from "@agent-infra/platform-core";
 import {
 	conversationExecutionSourceV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 	isTaskApiChannelV1,
 	parseTaskPrincipalV1,
 	type TaskPrincipalV1,
@@ -156,9 +157,20 @@ export function executionKeyProjection(
 		ciphertextRef: execution.relay_key_id,
 		version: requireSafeCounter(execution.relay_key_version, 1),
 	});
+	const principal = executionPrincipalProjection(execution);
+	const personal = conversationExecutionUsesPersonalRelayKeyV1(
+		executionSource,
+		execution.channel_id,
+		principal,
+	);
+	const legacyApiUserDefault =
+		executionSource === "platform-api" &&
+		principal.kind === "user" &&
+		key.purpose === "agent-default" &&
+		key.subjectId === execution.agent_id;
 	if (
 		executionSource !== conversationExecutionSourceV1(execution.channel_id) ||
-		(executionSource === "web" || executionSource === "wecom"
+		(personal && !legacyApiUserDefault
 			? key.purpose !== "personal" || key.subjectId !== execution.actor_id
 			: key.purpose !== "agent-default" || key.subjectId !== execution.agent_id)
 	)

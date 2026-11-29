@@ -12,6 +12,7 @@ import { LoadingLine } from "@/components/ui/spinner";
 import { useToast } from "@/components/ui/toast";
 import type { PersonalRelayKeyStateV1 } from "../../pilot/generated-v2/types.gen.js";
 import { RecoveryButton } from "../recovery-button.js";
+import { PersonalRelayAuthorizationSection } from "./personal-relay-authorization-section.js";
 import {
 	loadPersonalRelayKey,
 	PersonalRelayKeyError,
@@ -234,7 +235,10 @@ export function PersonalRelayKeyScreen({
 						<h1 id="personal-relay-key-page-title" tabIndex={-1}>
 							个人 Relay Key
 						</h1>
-						<p>用于 Web 对话和企微渠道。凭证值只在提交时使用，页面不会回显。</p>
+						<p>
+							用于 Web 对话、企微和个人
+							API。凭证值只在提交时使用，页面不会回显。
+						</p>
 					</div>
 					{/* 读取完成前不显示状态，避免把「尚未读取」当成「未设置」。 */}
 					{projection ? (
@@ -254,6 +258,15 @@ export function PersonalRelayKeyScreen({
 						平台不会改用 Agent 默认 Key 代替个人调用。
 					</AlertDescription>
 				</Alert>
+
+				{userId && (
+					<PersonalRelayAuthorizationSection
+						key={userId}
+						userId={userId}
+						manualKeyVersion={projection?.keyVersion}
+						onSessionExpired={onSessionExpired}
+					/>
+				)}
 
 				<section
 					className="settings-surface"

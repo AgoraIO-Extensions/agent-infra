@@ -4,9 +4,11 @@ import {
 	ExternalServiceCandidate,
 	ExternalServiceCommand,
 	ExternalServiceDiscoveryRequest,
+	ExternalServiceId,
 	type ExternalServiceReceipt,
 	ExternalServiceView,
 	externalServiceOrigin,
+	PersonalRelayAuthorizationUpdate,
 	PersonalRuntimeBindingUpdate,
 } from "@agent-infra/contracts/pilot";
 import {
@@ -95,6 +97,47 @@ export function registerExternalServiceRoutes(
 			throw new HttpProtocolError("DEPENDENCY_UNAVAILABLE", traceId);
 		}
 	}
+	app.get("/api/v2/me/relay-authorization-services", async (c) => {
+		await sessionUser(c);
+		return c.json(await admin.store.relayServices());
+	});
+	app.on(
+		["GET", "PUT"],
+		"/api/v2/me/relay-authorizations/:serviceId",
+		async (c) => {
+			const { user, traceId } = await sessionUser(c);
+			const serviceId = ExternalServiceId.safeParse(c.req.param("serviceId"));
+			if (!serviceId.success)
+				throw new HttpProtocolError("INVALID_REQUEST", traceId);
+			const update =
+				c.req.method === "PUT"
+					? (
+							await parseJson(
+								c.req.raw,
+								PersonalRelayAuthorizationUpdate,
+								traceId,
+							)
+						).value
+					: undefined;
+			try {
+				return c.json(
+					await admin.store.personalRelaySelection(
+						serviceId.data,
+						{ actorId: user.userId, traceId },
+						c.req.raw.signal,
+						update,
+					),
+				);
+			} catch (error) {
+				if (error instanceof ExternalServiceConflict)
+					throw new HttpProtocolError("CONFLICT", traceId);
+				if (error instanceof PersonalRuntimeForbidden)
+					throw new HttpProtocolError("FORBIDDEN", traceId);
+				throw new HttpProtocolError("DEPENDENCY_UNAVAILABLE", traceId);
+			}
+		},
+	);
+
 	app.post("/api/v2/me/external-service-authorizations", (c) =>
 		discover(c, "discover"),
 	);

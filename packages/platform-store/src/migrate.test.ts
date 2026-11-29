@@ -779,6 +779,14 @@ describe("Platform PostgreSQL migration foundation", () => {
 							);
 						else columns.push("accepted_original_host_session_ref");
 					}
+					// 0110 appends provider-backed key metadata after the historical created_at column.
+					if (config.name === "relay_key_versions") {
+						const createdAtIndex = columns.indexOf("created_at");
+						if (createdAtIndex >= 0) {
+							columns.splice(createdAtIndex, 1);
+							columns.splice(columns.indexOf("service_id"), 0, "created_at");
+						}
+					}
 					return [config.name, columns];
 				}),
 			);
@@ -848,7 +856,13 @@ describe("Platform PostgreSQL migration foundation", () => {
 								: name ===
 										"template_publication_targets_publication_id_template_publications_id_fk"
 									? "template_publication_targets_publication_id_template_publicatio"
-									: name,
+									: name ===
+											"personal_relay_selections_service_id_service_revision_external_service_versions_id_revision_fk"
+										? "personal_relay_selections_service_id_service_revision_external_"
+										: name ===
+												"relay_key_versions_service_id_service_revision_external_service_versions_id_revision_fk"
+											? "relay_key_versions_service_id_service_revision_external_service"
+											: name,
 				)
 				.toSorted();
 			const migratedForeignKeys = await client`
@@ -2292,6 +2306,8 @@ describe("published Relay authority migration", () => {
 			106,
 			107,
 			108,
+			109,
+			110,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2469,9 +2485,17 @@ describe("published Relay authority migration", () => {
 			idx: 107,
 			tag: "0107_runtime_target_registrations",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 108)).toMatchObject({
 			idx: 108,
 			tag: "0108_connection_historical_revocation",
+		});
+		expect(journal.entries.find((entry) => entry.idx === 109)).toMatchObject({
+			idx: 109,
+			tag: "0109_personal_api_relay_key",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 110,
+			tag: "0110_personal_relay_selection",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2725,6 +2749,7 @@ describe("published Relay authority migration", () => {
 						: [
 								// 0042 admits the Platform's own cancellation event.
 								"conversation_events:conversation_event_source_binding",
+								"conversation_executions:conversation_execution_key_binding",
 								"conversation_executions:conversation_execution_original_digest_binding",
 								"conversation_executions:conversation_execution_principal_type_valid",
 								"conversation_executions:conversation_execution_task_wait_binding",
@@ -3306,6 +3331,33 @@ describe("published Relay authority migration", () => {
 				"external_service_versions:external_service_versions_id_revision_pk",
 				"external_services:external_services_model_endpoint_id_unique",
 				"external_services:external_services_pkey",
+			);
+			// 0110: provider-backed personal Relay authorization selection.
+			expectedDelta.columns.push(
+				"external_service_versions:relay_authorization",
+				...[
+					"subject_id",
+					"service_id",
+					"service_revision",
+					"revision",
+					"override_ref",
+					"manual",
+				].map((name) => `personal_relay_selections:${name}`),
+				...[
+					"ciphertext",
+					"service_id",
+					"service_revision",
+					"authorization_ref",
+					"authorization_version",
+				].map((name) => `relay_key_versions:${name}`),
+			);
+			expectedDelta.checks.push(
+				"relay_key_versions:relay_key_version_source",
+				"relay_key_versions:relay_key_version_ciphertext_binding",
+			);
+			expectedDelta.indexes.push(
+				"personal_relay_selections:personal_relay_selections_subject_id_service_id_pk",
+				"relay_key_versions:relay_key_provider_version_unique",
 			);
 			// 0103 persists personal runtime selection and discovery support.
 			expectedDelta.columns.push(

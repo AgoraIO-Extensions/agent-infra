@@ -30,10 +30,33 @@ export const externalServiceVersions = platformSchema.table(
 		url: text("url").notNull(),
 		credential: jsonb("credential").notNull(),
 		runtimeDiscovery: boolean("runtime_discovery").notNull().default(false),
+		relayAuthorization: boolean("relay_authorization").notNull().default(false),
 	},
 	(t) => [primaryKey({ columns: [t.id, t.revision] })],
 );
 
+// Scope a saved choice to its provider version. A cutover may reuse a reference for a different account.
+export const personalRelaySelections = platformSchema.table(
+	"personal_relay_selections",
+	{
+		subjectId: text("subject_id").notNull(),
+		serviceId: text("service_id").notNull(),
+		serviceRevision: integer("service_revision").notNull(),
+		revision: integer("revision").notNull(),
+		overrideRef: text("override_ref"),
+		manual: boolean("manual").notNull().default(false),
+	},
+	(t) => [
+		primaryKey({ columns: [t.subjectId, t.serviceId] }),
+		foreignKey({
+			columns: [t.serviceId, t.serviceRevision],
+			foreignColumns: [
+				externalServiceVersions.id,
+				externalServiceVersions.revision,
+			],
+		}),
+	],
+);
 export const agentPersonalRuntimeBindings = platformSchema.table(
 	"agent_personal_runtime_bindings",
 	{

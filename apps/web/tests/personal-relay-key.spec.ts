@@ -34,6 +34,8 @@ async function fixture(
 					},
 				},
 			});
+		if (path === "/api/v2/me/relay-authorization-services")
+			return route.fulfill({ json: { services: [] } });
 		if (path === "/api/v2/me/relay-key") {
 			if (request.method() !== "GET") {
 				writes.push({ method: request.method(), body: request.postDataJSON() });

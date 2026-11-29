@@ -194,6 +194,7 @@ function harness(
 						options.clocks?.[clockReads++] ?? new Date("2026-10-02T00:00:00Z"),
 				},
 			];
+		if (statement.includes("from platform.external_services")) return [];
 		if (statement.includes("from platform.relay_key_subjects"))
 			return options.missingKey
 				? []
@@ -216,7 +217,7 @@ describe("Execution Key selection on the caller's transaction", () => {
 	it.each([
 		["web", "web", "personal", identity.userId],
 		["wecom_app:binding-1", "wecom", "personal", identity.userId],
-		["api", "platform-api", "agent-default", apiAuthority.agentId],
+		["api", "platform-api", "personal", identity.userId],
 		["eval", "eval", "agent-default", apiAuthority.agentId],
 	] as const)(
 		"freezes trusted %s purpose and exact version",
@@ -252,7 +253,7 @@ describe("Execution Key selection on the caller's transaction", () => {
 
 	it.each([
 		["web", "web", "personal", identity.userId],
-		["api", "platform-api", "agent-default", apiAuthority.agentId],
+		["api", "platform-api", "personal", identity.userId],
 	] as const)(
 		"selects the %s Key for a V3 default Relay Key Agent",
 		async (channel, executionSource, purpose, subjectId) => {

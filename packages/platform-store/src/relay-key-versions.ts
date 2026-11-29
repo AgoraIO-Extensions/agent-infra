@@ -391,6 +391,63 @@ export class PostgresRelayKeyVersionStoreV1 {
 		}
 	}
 
+	// Resolve provider metadata only for the exact accepted execution and original destination.
+	async readForExecution(
+		input: RelayKeyVersionBindingV1,
+		executionId: string,
+		issue?: (source: {
+			executionId: string;
+			serviceId: string;
+			serviceRevision: number;
+			origin: string;
+			authorizationRef: string;
+			authorizationVersion: string;
+			binding: RelayKeyVersionBindingV1;
+		}) => Promise<unknown>,
+	) {
+		const expected = binding(input);
+		const [row] = await this.#client<
+			{
+				ciphertext: unknown;
+				serviceId: string | null;
+				serviceRevision: number | null;
+				origin: string | null;
+				authorizationRef: string | null;
+				authorizationVersion: string | null;
+			}[]
+		>`
+			select k.ciphertext,k.service_id as "serviceId", k.service_revision as "serviceRevision",v.url as origin,
+				k.authorization_ref as "authorizationRef",k.authorization_version as "authorizationVersion"
+			from platform.relay_key_versions k join platform.conversation_executions e on
+				(e.relay_key_purpose,e.relay_key_subject_id,e.relay_key_id,e.relay_key_version)=(k.purpose,k.subject_id,k.key_id,k.key_version)
+			left join platform.external_service_versions v on (v.id,v.revision)=(k.service_id,k.service_revision)
+			where e.execution_id=${executionId} and k.purpose=${expected.purpose} and k.subject_id=${expected.subjectId} and k.key_id=${expected.keyId} and k.key_version=${expected.keyVersion}
+			and (k.service_id is null or (e.external_service_id,e.external_service_revision)=(k.service_id,k.service_revision))`;
+		if (!row) return null;
+		if (row.ciphertext !== null)
+			return snapshotRelayKeyCiphertextV1(row.ciphertext, expected);
+		if (
+			!issue ||
+			!row.serviceId ||
+			!row.serviceRevision ||
+			!row.origin ||
+			!row.authorizationRef ||
+			!row.authorizationVersion ||
+			expected.purpose !== "personal"
+		)
+			return null;
+		const encrypted = await issue({
+			executionId,
+			serviceId: row.serviceId,
+			serviceRevision: row.serviceRevision,
+			origin: row.origin,
+			authorizationRef: row.authorizationRef,
+			authorizationVersion: row.authorizationVersion,
+			binding: expected,
+		});
+		return snapshotRelayKeyCiphertextV1(encrypted, expected);
+	}
+
 	async read(
 		input: RelayKeyVersionBindingV1,
 	): Promise<RelayKeyVersionCiphertextV1 | null> {

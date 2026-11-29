@@ -372,12 +372,15 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 					expect(restored.privateKeyField.keyDelivery.relayKey).toBe(
 						keySentinel,
 					);
-					expect(h.executionKeys.readCiphertext).toHaveBeenLastCalledWith({
-						purpose: "personal",
-						subjectId: "user",
-						keyId: "key-original",
-						keyVersion: 1,
-					});
+					expect(h.executionKeys.readCiphertext).toHaveBeenLastCalledWith(
+						{
+							purpose: "personal",
+							subjectId: "user",
+							keyId: "key-original",
+							keyVersion: 1,
+						},
+						"execution",
+					);
 				}
 				// Historical missing pins permit status reads, never Key replacement.
 				const readsBeforeMissingPin =
@@ -586,12 +589,15 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 						version: 1,
 					},
 				});
-				expect(h.executionKeys.readCiphertext).toHaveBeenCalledWith({
-					purpose: "personal",
-					subjectId: "user",
-					keyId: "key-original",
-					keyVersion: 1,
-				});
+				expect(h.executionKeys.readCiphertext).toHaveBeenCalledWith(
+					{
+						purpose: "personal",
+						subjectId: "user",
+						keyId: "key-original",
+						keyVersion: 1,
+					},
+					"execution",
+				);
 				expect(body.privateKeyField.keyDelivery.relayKey).toBe(keySentinel);
 				const claims = grantSigner.verify(body.businessRequest.grant);
 				expect(body.privateKeyField.context).toMatchObject({

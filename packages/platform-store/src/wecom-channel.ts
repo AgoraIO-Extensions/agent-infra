@@ -261,6 +261,9 @@ function thinkingClaim(
 			}
 		: {};
 }
+
+import { ExternalServiceStore } from "./external-services.js";
+
 export class PostgresWecomChannelV1
 	implements
 		WecomChannelStorePortV1,
@@ -268,6 +271,7 @@ export class PostgresWecomChannelV1
 		WecomProgressStorePortV1,
 		WecomQueueNoticeStorePortV1
 {
+	readonly #relayDirectory: ExternalServiceStore;
 	readonly #sql: ReturnType<typeof postgres>;
 	readonly #databaseUrl: string;
 	readonly #sessionSandboxReserves:
@@ -308,6 +312,7 @@ export class PostgresWecomChannelV1
 				/* Observation cannot change persisted results. */
 			}
 		};
+		this.#relayDirectory = new ExternalServiceStore(options.databaseUrl);
 		this.#sql = postgres(options.databaseUrl, { max: 5 });
 		this.#databaseUrl = options.databaseUrl;
 		this.#management = new PostgresAgentManagementTransactionV1(options);
@@ -316,6 +321,7 @@ export class PostgresWecomChannelV1
 		this.#closed = true;
 		const pools = await Promise.allSettled([
 			this.#sql.end(),
+			this.#relayDirectory.close(),
 			this.#management.close(),
 		]);
 		const cancellations = await Promise.allSettled(this.#acceptSettlements);
@@ -697,6 +703,7 @@ export class PostgresWecomChannelV1
 					{
 						transaction: new PostgresConversationExecutionTransactionV1({
 							transaction: business,
+							relayDirectory: this.#relayDirectory,
 							sessionSandboxReserves: this.#sessionSandboxReserves,
 							userDirectory: this.#userDirectory,
 							signal,

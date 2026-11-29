@@ -204,6 +204,8 @@ beforeAll(async () => {
 		{ idx: 106, tag: "0106_personal_runtime_dispatch" },
 		{ idx: 107, tag: "0107_runtime_target_registrations" },
 		{ idx: 108, tag: "0108_connection_historical_revocation" },
+		{ idx: 109, tag: "0109_personal_api_relay_key" },
+		{ idx: 110, tag: "0110_personal_relay_selection" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -454,6 +456,12 @@ describe("personal credential disable authority append", () => {
 							delete copy.creator_principal_id;
 						}
 						if (table === "outbox_items") delete copy.trace_parent;
+						if (table === "relay_key_versions") {
+							delete copy.service_id;
+							delete copy.service_revision;
+							delete copy.authorization_ref;
+							delete copy.authorization_version;
+						}
 						if (
 							table === "conversation_stops" &&
 							"executor_drain_required" in copy

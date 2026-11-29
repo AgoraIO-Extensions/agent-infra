@@ -7,6 +7,7 @@ import {
 } from "@agent-infra/platform-core";
 import { platformDatabaseUrlFromEnvironment } from "./migrate.js";
 import postgres from "./observed-postgres.js";
+import { lockPersonalRelayChoices } from "./personal-relay-selection.js";
 import {
 	currentRelayKeyVersionInTransaction,
 	replaceRelayKeyVersionInTransaction,
@@ -47,22 +48,27 @@ function operations(
 			return binding?.keyVersion ?? null;
 		},
 		async replace(userId, expectedVersion, encrypt) {
+			await lockPersonalRelayChoices(sql, userId);
 			const result = await replaceRelayKeyVersionInTransaction(sql, {
 				purpose: "personal",
 				subjectId: userId,
 				expectedCurrentVersion: expectedVersion,
 				encrypt: (binding) => encrypt({ ...binding, purpose: "personal" }),
 			});
-			return result.outcome === "replaced" ? result.binding.keyVersion : null;
+			if (result.outcome !== "replaced") return null;
+			await sql`update platform.personal_relay_selections set override_ref=null,manual=true,revision=revision+1 where subject_id=${userId}`;
+			return result.binding.keyVersion;
 		},
 		async revoke(userId, expectedVersion) {
-			return (
-				(await revokeCurrentRelayKeyInTransaction(sql, {
-					purpose: "personal",
-					subjectId: userId,
-					expectedCurrentVersion: expectedVersion,
-				})) === "revoked"
-			);
+			await lockPersonalRelayChoices(sql, userId);
+			const result = await revokeCurrentRelayKeyInTransaction(sql, {
+				purpose: "personal",
+				subjectId: userId,
+				expectedCurrentVersion: expectedVersion,
+			});
+			if (result !== "revoked") return false;
+			await sql`update platform.personal_relay_selections set manual=false,revision=revision+1 where subject_id=${userId} and manual`;
+			return true;
 		},
 		recordAudit: (event) => audit(sql, event),
 	};

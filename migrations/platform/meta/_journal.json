@@ -736,6 +736,20 @@
       "when": 1795953047020,
       "tag": "0108_connection_historical_revocation",
       "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "7",
+      "when": 1795961749375,
+      "tag": "0109_personal_api_relay_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 110,
+      "version": "7",
+      "when": 1795964655236,
+      "tag": "0110_personal_relay_selection",
+      "breakpoints": true
     }
   ]
 }

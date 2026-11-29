@@ -773,8 +773,12 @@ export function assemblePlatformApi(
 					scopes: ["agent:read"],
 				}),
 		};
+	const externalStore = input.externalServiceEncryptor
+		? new ExternalServiceStore(input.databaseUrl)
+		: undefined;
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
+			relayDirectory: externalStore,
 			sessionSandboxReserves: input.sessionSandboxReserves,
 			databaseUrl: input.databaseUrl,
 			userDirectory,
@@ -1631,9 +1635,7 @@ export function assemblePlatformApi(
 				input.operations.scope,
 			)
 		: undefined;
-	const externalStore = input.externalServiceEncryptor
-		? new ExternalServiceStore(input.databaseUrl)
-		: undefined;
+
 	if (
 		input.connectionRegistrationOwnerRead &&
 		!input.connectionConsumerRegistration

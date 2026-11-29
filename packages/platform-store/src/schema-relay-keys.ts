@@ -3,6 +3,7 @@ import {
 	bigint,
 	check,
 	foreignKey,
+	integer,
 	jsonb,
 	primaryKey,
 	text,
@@ -10,8 +11,8 @@ import {
 	unique,
 	uniqueIndex,
 } from "drizzle-orm/pg-core";
-
 import { platformSchema } from "./schema-common";
+import { externalServiceVersions } from "./schema-external-services";
 
 // The subject row serializes replacements and retains the high-water mark after
 // revocation. Clearing currentVersion must never make an old version current.
@@ -58,7 +59,11 @@ export const relayKeyVersions = platformSchema.table(
 		subjectId: text("subject_id").notNull(),
 		keyVersion: bigint("key_version", { mode: "number" }).notNull(),
 		keyId: text("key_id").notNull(),
-		ciphertext: jsonb("ciphertext").$type<Record<string, unknown>>().notNull(),
+		ciphertext: jsonb("ciphertext").$type<Record<string, unknown>>(),
+		serviceId: text("service_id"),
+		serviceRevision: integer("service_revision"),
+		authorizationRef: text("authorization_ref"),
+		authorizationVersion: text("authorization_version"),
 		createdAt: timestamp("created_at", { withTimezone: true })
 			.defaultNow()
 			.notNull(),
@@ -75,6 +80,25 @@ export const relayKeyVersions = platformSchema.table(
 			table.subjectId,
 			table.keyVersion,
 			table.keyId,
+		),
+		foreignKey({
+			columns: [table.serviceId, table.serviceRevision],
+			foreignColumns: [
+				externalServiceVersions.id,
+				externalServiceVersions.revision,
+			],
+		}),
+		unique("relay_key_provider_version_unique").on(
+			table.purpose,
+			table.subjectId,
+			table.serviceId,
+			table.serviceRevision,
+			table.authorizationRef,
+			table.authorizationVersion,
+		),
+		check(
+			"relay_key_version_source",
+			sql`(${table.ciphertext} is not null and num_nonnulls(${table.serviceId},${table.serviceRevision},${table.authorizationRef},${table.authorizationVersion})=0) or (${table.ciphertext} is null and num_nonnulls(${table.serviceId},${table.serviceRevision},${table.authorizationRef},${table.authorizationVersion})=4)`,
 		),
 		uniqueIndex("relay_key_version_key_id_unique").on(table.keyId),
 		check(
@@ -95,7 +119,7 @@ export const relayKeyVersions = platformSchema.table(
 		),
 		check(
 			"relay_key_version_ciphertext_binding",
-			sql`(${table.ciphertext}->>'purpose' = ${table.purpose}
+			sql`${table.ciphertext} is null or (${table.ciphertext}->>'purpose' = ${table.purpose}
 				and ${table.ciphertext}->>'subjectId' = ${table.subjectId}
 				and ${table.ciphertext}->>'keyId' = ${table.keyId}
 				and ${table.ciphertext}->>'keyVersion' = ${table.keyVersion}::text) is true`,

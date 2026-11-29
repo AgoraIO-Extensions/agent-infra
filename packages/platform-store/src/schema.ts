@@ -53,6 +53,7 @@ import {
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
+	personalRelaySelections,
 	runtimeTargetRegistrations,
 } from "./schema-external-services";
 import {
@@ -86,6 +87,7 @@ export {
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
+	personalRelaySelections,
 	runtimeTargetRegistrations,
 } from "./schema-external-services";
 
@@ -340,6 +342,7 @@ export const platformInfrastructureTables = [
 	workspaceSnapshotUploadAdmissions,
 	agentPersonalRuntimeBindings,
 	runtimeTargetRegistrations,
+	personalRelaySelections,
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,

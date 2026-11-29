@@ -114,6 +114,14 @@ type DeploymentConfiguration = (
 			readonly workerCredentialSource: "mounted";
 	  }
 ) & {
+	readonly relayAuthorizationIssuer?: {
+		supports(id: string, revision: number, origin: string): boolean;
+		issue: NonNullable<
+			Parameters<
+				import("@agent-infra/platform-store").PostgresRelayKeyVersionStoreV1["readForExecution"]
+			>[2]
+		>;
+	};
 	readonly oidcEmployees?: WecomEmployeeConfiguration;
 	readonly maintenanceAcsNetworkEvidence?: import("./maintenance-terminal-workload.js").MaintenanceWorkloadOptions["maintenanceAcsNetworkEvidence"];
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
@@ -1038,6 +1046,9 @@ async function createPreparedOwning(
 	});
 	const workload = {
 		...productionWorkload,
+		supportsRelayIssuer: configuration.relayAuthorizationIssuer?.supports.bind(
+			configuration.relayAuthorizationIssuer,
+		),
 		committedTemplateReleases: await recoverWorkerTemplateReleasesV1(
 			maintenanceReader,
 			productionWorkload.templateModelBindings,
@@ -1417,8 +1428,28 @@ async function createConversationPrepared(signal: AbortSignal) {
 				readAcceptedExecutionV6: (
 					request: Parameters<typeof acceptedStore.readAcceptedExecutionV6>[0],
 				) => acceptedStore.readAcceptedExecutionV6(request),
-				readCiphertext: (binding: Parameters<typeof ciphertextStore.read>[0]) =>
-					ciphertextStore.read(binding),
+				readCiphertext: (
+					binding: Parameters<typeof ciphertextStore.read>[0],
+					executionId?: string,
+				) =>
+					executionId
+						? ciphertextStore.readForExecution(
+								binding,
+								executionId,
+								(source) => {
+									const issuer = configuration.relayAuthorizationIssuer;
+									if (
+										!issuer?.supports(
+											source.serviceId,
+											source.serviceRevision,
+											source.origin,
+										)
+									)
+										throw new Error("Relay issuer unavailable");
+									return issuer.issue(source);
+								},
+							)
+						: ciphertextStore.read(binding),
 			},
 			closeDeployment() {
 				closing ??= Promise.allSettled([

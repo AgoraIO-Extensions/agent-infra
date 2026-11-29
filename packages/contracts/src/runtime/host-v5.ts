@@ -285,11 +285,19 @@ export async function validateRuntimeBusinessBindingV5(
 	} catch {
 		throw new TypeError("RuntimeHostV5 binding is invalid");
 	}
-	const expectedPurpose =
+	const personal =
 		parsedClaims.executionSource === "web" ||
-		parsedClaims.executionSource === "wecom"
-			? "personal"
-			: "agent-default";
+		parsedClaims.executionSource === "wecom" ||
+		(parsedClaims.executionSource === "platform-api" &&
+			parsedRequest.principal.kind === "user" &&
+			(parsedRequest.channelId === "api" ||
+				parsedRequest.channelId === "api:user"));
+	const expectedPurpose = personal ? "personal" : "agent-default";
+	const legacyApiUserDefault =
+		parsedRequest.executionSource === "platform-api" &&
+		parsedRequest.principal.kind === "user" &&
+		parsedRequest.keyBinding.purpose === "agent-default" &&
+		parsedRequest.keyBinding.subjectId === parsedRequest.agentId;
 	const expectedSubject =
 		parsedRequest.keyBinding.purpose === "personal"
 			? parsedRequest.principal.kind === "user"
@@ -304,9 +312,11 @@ export async function validateRuntimeBusinessBindingV5(
 	);
 	if (
 		parsedRequest.executionSource !== parsedClaims.executionSource ||
-		parsedRequest.keyBinding.purpose !== expectedPurpose ||
-		expectedSubject === null ||
-		parsedRequest.keyBinding.subjectId !== expectedSubject ||
+		(!legacyApiUserDefault &&
+			parsedRequest.keyBinding.purpose !== expectedPurpose) ||
+		(!legacyApiUserDefault &&
+			(expectedSubject === null ||
+				parsedRequest.keyBinding.subjectId !== expectedSubject)) ||
 		parsedClaims.relayKeyBinding.purpose !== parsedRequest.keyBinding.purpose ||
 		parsedClaims.relayKeyBinding.subjectId !==
 			parsedRequest.keyBinding.subjectId ||

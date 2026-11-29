@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+	ExternalRelayAuthorizationReceiptV2,
 	ExternalRuntimeDirectoryReceipt,
 	type ExternalServiceCommand,
 	ExternalServiceReceipt,
+	PersonalRelayAuthorizationServices,
+	type PersonalRelayAuthorizationUpdate,
 	type PersonalRuntimeBindingUpdate,
 	PersonalRuntimeBindingView,
 } from "@agent-infra/contracts/pilot";
@@ -15,6 +18,11 @@ import {
 	recordTaskStatus,
 } from "./conversation-dispatch-task.js";
 import postgres from "./observed-postgres.js";
+import {
+	lockPersonalRelayPreference,
+	selectedPersonalRelay,
+} from "./personal-relay-selection.js";
+import { currentRelayKeyVersionInTransaction } from "./relay-key-versions.js";
 
 type Actor = { actorId: string; traceId: string };
 export class ExternalServiceConflict extends Error {}
@@ -231,6 +239,94 @@ export class ExternalServiceStore {
 		)
 			throw new Error("Invalid runtime directory scope");
 		return receipt;
+	}
+
+	async relayAuthorizations(
+		id: string,
+		revision: number,
+		actor: Actor,
+		signal: AbortSignal,
+	) {
+		const receipt = ExternalRelayAuthorizationReceiptV2.parse(
+			await this.enqueueQuery(
+				{ action: "relay-authorizations", id, revision },
+				actor,
+				signal,
+			),
+		);
+		if (
+			receipt.revision !== revision ||
+			receipt.directory.instanceId !== id ||
+			receipt.directory.subjectId !== actor.actorId
+		)
+			throw new Error("Invalid relay authorization scope");
+		return receipt;
+	}
+
+	async relayServices() {
+		return PersonalRelayAuthorizationServices.parse({
+			services: await this
+				.sql`select s.id,s.model_endpoint_id as "modelEndpointId" from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active) where v.relay_authorization and s.model_endpoint_id is not null order by s.model_endpoint_id`,
+		});
+	}
+	async personalRelaySelection(
+		id: string,
+		actor: Actor,
+		signal: AbortSignal,
+		update?: ReturnType<typeof PersonalRelayAuthorizationUpdate.parse>,
+	) {
+		const revision = await this.activeRevision(id);
+		if (!revision) throw new ExternalServiceConflict();
+		const { directory } = await this.relayAuthorizations(
+			id,
+			revision,
+			actor,
+			signal,
+		);
+		return this.sql.begin(async (tx) => {
+			await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`platform_user_disable:${actor.actorId}`},0))`;
+			const [available] =
+				await tx`select s.id from platform.external_services s join platform.external_service_versions v on (v.id,v.revision)=(s.id,s.active) where s.id=${id} and s.active=${revision} and v.relay_authorization and not exists(select 1 from platform.platform_user_disables where user_id=${actor.actorId}) for share of s`;
+			if (!available) throw new ExternalServiceConflict();
+			let saved = await lockPersonalRelayPreference(tx, actor.actorId, id);
+			let manualActive =
+				(!saved || saved.manual) &&
+				!!(await currentRelayKeyVersionInTransaction(tx, {
+					purpose: "personal",
+					subjectId: actor.actorId,
+				}));
+			if (update) {
+				if ((saved?.revision ?? 0) !== update.expectedRevision)
+					throw new ExternalServiceConflict();
+				if (
+					update.ref !== null &&
+					!directory.items.some((item) => item.ref === update.ref)
+				)
+					throw new PersonalRuntimeForbidden();
+				if (
+					manualActive ||
+					(saved?.override_ref ?? null) !== update.ref ||
+					(update.ref !== null && saved?.service_revision !== revision)
+				) {
+					[saved] = await tx<
+						(typeof saved)[]
+					>`insert into platform.personal_relay_selections(subject_id,service_id,service_revision,revision,override_ref) values(${actor.actorId},${id},${revision},${update.expectedRevision + 1},${update.ref}) on conflict(subject_id,service_id) do update set service_revision=excluded.service_revision, revision=excluded.revision,override_ref=excluded.override_ref,manual=false returning revision,service_revision,override_ref,manual`;
+					manualActive = false;
+					await audit(
+						tx,
+						actor,
+						id,
+						revision,
+						update.ref === null
+							? "clear_relay_selection"
+							: "select_relay_authorization",
+						true,
+					);
+				}
+			}
+			return selectedPersonalRelay(directory, revision, saved, manualActive)
+				.view;
+		});
 	}
 
 	// Settlement needs only durable routing and acceptance facts, including after revocation.
@@ -478,11 +574,30 @@ export class ExternalServiceStore {
 			try {
 				if (disabled) throw new Error("EXTERNAL_SERVICE_ACTOR_REVOKED");
 				if (!version) throw new Error();
-				const result = await run(job, version);
+				let result = await run(job, version);
+				if (
+					job.action === "test" &&
+					typeof result === "object" &&
+					result !== null &&
+					"relayAuthorization" in result
+				) {
+					const { relayAuthorization, ...projection } = result;
+					const checked = ExternalServiceReceipt.parse(projection);
+					if (
+						checked.revision !== job.revision ||
+						checked.manifest?.instanceId !== job.id ||
+						typeof relayAuthorization !== "boolean"
+					)
+						throw new Error("Invalid probe");
+					await tx`update platform.external_service_versions set relay_authorization=${relayAuthorization} where id=${job.id} and revision=${job.revision}`;
+					result = checked;
+				}
 				receipt =
 					job.action === "targets"
 						? ExternalRuntimeDirectoryReceipt.parse(result)
-						: ExternalServiceReceipt.parse(result);
+						: job.action === "relay-authorizations"
+							? ExternalRelayAuthorizationReceiptV2.parse(result)
+							: ExternalServiceReceipt.parse(result);
 			} catch {
 				receipt = { failed: true };
 			}
