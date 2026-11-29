@@ -9,7 +9,8 @@ Agent Runtime 或 Connection 的运行职责。
 
 - 所有开发工作按 `Issue -> 实现与验证 -> PR` 执行。创建任务分支、修改文件或提交代码前，
   必须确认内容完整的 primary Issue；不得事后补建 Issue 或用占位 PR 追认实现。
-- 人确认范围与授权，使用本地 Agent 实现、验证和评审。AI 不能代替人工 Approve 或绕过分支保护。
+- 人确认范围与授权，使用本地 Agent 实现、验证和评审。PR 不要求人工事前评审或 Approve，
+  合并仍须满足 required checks、conversation resolution 和分支保护。
 - 维护者可按 [§7.2.1](#721-ci-豁免) 使用 `ci:skip` 明确豁免单个 PR 的 CI；AI 不能自行豁免。
 - GitHub Issues、PR、原生 Actions 结果和分支保护是交付事实来源。
 - 仓库不运行无人值守开发 Agent；Codex Worker、gh-aw Issue-to-PR、自动 repair、授权周期、
@@ -30,11 +31,11 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 
 ## 4. 身份与配置
 
-- `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners`；人工 Approve 和需要的外部验收
-  由 Team 中非 Bot 人员完成。
+- `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
+  合并前置条件，需要的外部验收由对应 owner 完成。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
-- required checks 为 `CI` 与 `Issue Gate`，最终均绑定 GitHub Actions App `15368`。保留 CODEOWNER
-  approval、旧批准失效、last-push approval 和 conversation resolution。
+- required checks 为 `CI` 与 `Issue Gate`，最终均绑定 GitHub Actions App `15368`。保留旧批准失效
+  和 conversation resolution；CODEOWNER approval 与 last-push approval 不作为合并条件。
 - 移除旧 `Issue Readiness Gate`、`Human Validation Gate` 与 Coverage required context；迁移期间
   保留 `CI` 与 `Issue Gate` 的 App 绑定，并用后续 PR 验证，不能伪造旧检查成功。
 - 删除无人值守开发和旧 Reviewer 专用 Secret、Variable、workflow 与运行配置。PR-Agent
@@ -137,7 +138,7 @@ head 正在执行的 CI，再重跑该 head 最近一次 CI。重跑时 `Check C
 旧运行也不能复用已撤销的标签。当前 head 尚无 CI 运行时不处理，由即将开始的运行自行回读。
 移除 `ci:skip` 后恢复正常检查，标签保留期间的新提交继续豁免；只操作当前 head 的运行。
 读取失败时运行原有 CI，不能因此豁免。main push、独立 Connection E2E、Issue Gate、
-CODEOWNER approval、conversation resolution 与 PR review 不受该标签影响。
+conversation resolution 与外部验收不受该标签影响。
 
 其他标签的增删不触发 CI workflow。已观察到：标签事件产生的新 CI 运行若不含 `CI` 检查，会让同一
 head 上已通过的 `CI` 不再被计入，PR 停在 BLOCKED；重跑旧运行也不能恢复，只有更新的真实运行可以
@@ -168,8 +169,8 @@ ECI 模式将桌面和移动浏览器用例分开执行。
   recorder/shadow、代理或派生镜像。原生 token 裁剪、文件过滤、分块、空结果与失败提示均由
   上游负责；评论存在不代表完整覆盖，也不保证每种超限情况都能发布“请拆分 PR”。
 - PR-Agent 是辅助评审，不提供 required Coverage Check。移除分支保护中的
-  `Automated Review Coverage` required context，不把失败改写为成功；CI、Issue Gate、
-  CODEOWNER approval 和 required conversation resolution 保持原样。
+  `Automated Review Coverage` required context，不把失败改写为成功；CI、Issue Gate 和
+  required conversation resolution 保持原样，人工 Approve 不是合并条件。
 - PR-Agent 不 Approve、不 Merge、不修改 branch/label，也不解决自己的线程。PR-Agent
   原生评论由人工处理，不接入自定义 repair 或 Workflow Outcome 通知。
 - 迁移时移除旧 required context 并回读剩余 Check 的 App 绑定。工作流替换合入后，用默认分支
@@ -179,28 +180,28 @@ ECI 模式将桌面和移动浏览器用例分开执行。
 ### 7.4 人工处理标记
 
 自动化不能覆盖真实环境、视觉、权限或外部系统验收时，在 PR 正文写清内容并添加
-`ready-for-human`。该标签只保留人工处理或验证的可见标记，不触发 workflow，不产生 required
-check，也不会因添加、移除或新 commit 阻塞合并。人工测试记录与代码 Approve 各自完成，不能
-互相替代。
+`ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
+check，也不会因添加、移除或新 commit 阻塞合并。事后复核记录不改变人工 Approve 的可选性质。
 
 ## 8. 失败处理
 
-CI 或评审失败时由负责人、本地 Agent 查看原生日志和评论，修复后重新提交或重跑。
+CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评论，修复后重新提交或重跑。
 不通过后台 Worker 自动重试、修复、创建 blocker、发布派生终态 Check 或发送专用终态通知。
 合入后发现问题由负责人创建或重开 Issue，决定修复或回退，不自动改动 Issue 生命周期。
 
 ## 9. 合并
 
-当前 head 的两个 required checks 满足（CI 可按 §7.2.1 豁免）、符合 CODEOWNER 批准要求且所有
-讨论解决后，才允许合并。同仓库、目标为默认分支的非 Draft PR 保留 GitHub 原生 Squash Auto-merge enrollment；
-它只登记 auto-merge，不直接 Merge、不绕过门禁，也不替人 Approve。登记前 Harness 通过 GraphQL
+当前 head 的两个 required checks 满足（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
+人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
+保留 GitHub 原生 Squash Auto-merge enrollment；它只登记 auto-merge，不直接 Merge、不绕过门禁，
+也不替人 Approve。登记前 Harness 通过 GraphQL
 回读当前 PR 的 review threads；存在任何未解决 thread 时不登记，并在 review/review-comment 事件
 后重新判断；已有 auto-merge request 会先取消。最终合并仍以 GitHub 的 required conversation
 resolution 为准。
 
 GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次未登记。后续受支持的事件会重新判断。
 若重新判断后仍未登记，有合并权限的维护者须确认当前 head 与已评审的提交一致，并独立核实本节要求的
-全部合并门禁，包括 required checks、CODEOWNER 批准和 conversation resolution。确认后可按常规流程
+全部合并门禁，包括 required checks 和 conversation resolution。确认后可按常规流程
 执行 Squash，例如 `gh pr merge --squash --match-head-commit <已评审的完整 head SHA>`。
 合并仍受 GitHub 分支保护约束。
 
