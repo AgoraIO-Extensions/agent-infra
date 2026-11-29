@@ -1713,6 +1713,11 @@ it("marks a Paseo turn unknown when its model request loses the upstream respons
 });
 
 it.each([
+	{
+		tools: [{ name: "read" }, { name: "browser_browser_observe" }],
+		tool_choice: { type: "auto" },
+		sent: true,
+	},
 	{ tools: [{ name: "read" }], tool_choice: { type: "auto" }, sent: true },
 	{
 		tools: [{ name: "read" }, { name: "read" }],
@@ -1742,6 +1747,7 @@ it.each([
 			endpoint: "https://model.example.test",
 			authentication: "bearer",
 			admit: async () => {},
+			permittedClientTools: ["browser_browser_observe"],
 			openCodeSkills: {
 				folders: ["weekly-report"],
 				verifySources: vi.fn(),
