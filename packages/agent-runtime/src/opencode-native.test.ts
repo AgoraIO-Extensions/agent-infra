@@ -5,6 +5,7 @@ import {
 	mkdir,
 	mkdtemp,
 	readFile,
+	realpath,
 	rm,
 	symlink,
 	writeFile,
@@ -15,18 +16,30 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { openAcpSession } from "./acp-session.js";
 import {
+	browserConformanceBinding,
+	browserConformanceCapability,
+} from "./browser-conformance.test-support.js";
+import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
+import {
 	type OpenCodeRuntimeOptions,
 	openOpenCodeRuntime,
 } from "./opencode-bootstrap.js";
 import { verifyOpenCodeInstallation } from "./opencode-installation.js";
-import { openCodePodConfig } from "./paseo-pod.js";
+import { openCodeBrowserToolNames, openCodePodConfig } from "./paseo-pod.js";
 import { openPiRuntime } from "./pi-bootstrap.js";
+import { openPiPaseoBrowser } from "./pi-paseo-browser.js";
 
 function writeNativeTextResponse(
 	res: ServerResponse,
 	model: string,
-	text = "synthetic native result",
+	text:
+		| string
+		| {
+				tool: string;
+				arguments: Record<string, unknown>;
+		  } = "synthetic native result",
 ) {
+	const tool = typeof text === "string" ? undefined : text;
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	for (const event of [
 		{
@@ -45,17 +58,27 @@ function writeNativeTextResponse(
 		{
 			type: "content_block_start",
 			index: 0,
-			content_block: { type: "text", text: "" },
+			content_block: tool
+				? { type: "tool_use", id: "call_report", name: tool.tool, input: {} }
+				: { type: "text", text: "" },
 		},
 		{
 			type: "content_block_delta",
 			index: 0,
-			delta: { type: "text_delta", text },
+			delta: tool
+				? {
+						type: "input_json_delta",
+						partial_json: JSON.stringify(tool.arguments),
+					}
+				: { type: "text_delta", text },
 		},
 		{ type: "content_block_stop", index: 0 },
 		{
 			type: "message_delta",
-			delta: { stop_reason: "end_turn", stop_sequence: null },
+			delta: {
+				stop_reason: tool ? "tool_use" : "end_turn",
+				stop_sequence: null,
+			},
 			usage: { output_tokens: 5 },
 		},
 		{ type: "message_stop" },
@@ -63,6 +86,182 @@ function writeNativeTextResponse(
 		res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 	res.end();
 }
+
+it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
+	"OpenCode ACP discovers the admitted browser and writes its report through the execution gateway",
+	async () => {
+		const { executable } = await verifyOpenCodeInstallation(
+			process.env.OPENCODE_EXECUTABLE ?? "",
+		);
+		const directory = await realpath(
+			await mkdtemp(join(tmpdir(), "opencode-browser-")),
+		);
+		const cwd = join(directory, "workspace");
+		await mkdir(cwd);
+		const facts: string[] = [];
+		const marker = "observed-opencode-value";
+		const page = { pageId: "page-1", pageRevision: 1 };
+		let current = true;
+		const gateway = await openPiPaseoBrowser(
+			{
+				directory,
+				cwd,
+				runtimeSessionRef: "opencode-session",
+				executionId: "execution-1",
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "m",
+					reasoningLevel: "high",
+				},
+				admit: async () => {},
+				update: async () => {},
+				recordOperationFact: async (fact) => {
+					if (fact.kind === "tool" && fact.phase === "completed")
+						facts.push(fact.toolId);
+				},
+				browser: {
+					binding: {
+						...browserConformanceBinding,
+						imageDigest: browserConformanceCapability.provenance.imageDigest,
+					},
+					capabilityVersion: browserConformanceCapability.capabilityVersion,
+					isCurrent: () => current,
+					executeTool: async (request) => ({
+						actionId: request.actionId,
+						binding: request.binding,
+						operationRef: request.operationRef,
+						attemptRef: request.attemptRef,
+						phase: "completed",
+						sideEffect: false,
+						success: true,
+						contentItems: [
+							{
+								type: "inputText",
+								text: JSON.stringify({ ...page, text: marker }),
+							},
+						],
+					}),
+				},
+			},
+			() => ({ ...browserConformanceCapability, operations: ["observe"] }),
+			async () => ({ revalidate() {} }),
+		);
+		const tools: string[][] = [];
+		let requests = 0;
+		const server = createServer(async (req, res) => {
+			let body = "";
+			for await (const chunk of req) body += chunk;
+			const request = JSON.parse(body);
+			tools.push((request.tools ?? []).map((t: { name: string }) => t.name));
+			const replies = [
+				{ tool: "browser_browser_observe", arguments: page },
+				{
+					tool: "browser_write_report",
+					arguments: {
+						path: "report.txt",
+						content: JSON.stringify(request.messages).includes(marker)
+							? marker
+							: "missing page",
+					},
+				},
+				"[Report](sandbox:report.txt)",
+				{
+					tool: "browser_write_report",
+					arguments: { path: "revoked.txt", content: "denied" },
+				},
+				"done",
+			];
+			const result = replies[requests++] ?? "done";
+			writeNativeTextResponse(res, request.model, result);
+		});
+		try {
+			await new Promise<void>((resolve) =>
+				server.listen(0, "127.0.0.1", resolve),
+			);
+			const address = server.address();
+			if (!address || typeof address === "string")
+				throw new Error("missing model socket");
+			const modelProxy = await openRuntimeMessagesTransport({
+				client: "opencode",
+				model: "claude-opus-4-6",
+				effort: "high",
+				authentication: "api-key",
+				endpoint: `http://127.0.0.1:${address.port}`,
+				credential: "synthetic-model-key",
+				admit: async () => {},
+				permittedClientTools: openCodeBrowserToolNames(gateway.permit),
+			});
+			try {
+				const config = await openCodePodConfig(
+					{
+						model: "claude-opus-4-6",
+						levels: ["high"],
+						proxyToken: modelProxy.modelAccess.credential,
+						browser: gateway.permit,
+					},
+					modelProxy.modelAccess.endpoint,
+					directory,
+				);
+				const acp = await openAcpSession({
+					cwd,
+					directory,
+					update: async () => {},
+					launch: {
+						command: executable,
+						args: ["acp", "--cwd", cwd],
+						env: {
+							PATH: "/usr/bin:/bin",
+							HOME: join(directory, "home"),
+							TMPDIR: directory,
+							XDG_CONFIG_HOME: join(directory, "config"),
+							XDG_DATA_HOME: join(directory, "data"),
+							XDG_CACHE_HOME: join(directory, "cache"),
+							XDG_STATE_HOME: join(directory, "state"),
+							OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+							OPENCODE_DISABLE_MODELS_FETCH: "true",
+							OPENCODE_DISABLE_AUTOUPDATE: "true",
+							OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+						},
+					},
+				});
+				try {
+					await acp.select("anthropic/claude-opus-4-6", "high");
+					await acp.prompt("Write the report");
+					expect(tools[0]?.sort()).toEqual([
+						"browser_browser_observe",
+						"browser_write_report",
+					]);
+					expect(await readFile(join(cwd, "report.txt"), "utf8")).toBe(marker);
+					expect(facts).toEqual([
+						"browser:browser_observe",
+						"workspace:write_report",
+					]);
+					current = false;
+					await acp.prompt("Write a second report");
+					await expect(
+						readFile(join(cwd, "revoked.txt")),
+					).rejects.toMatchObject({
+						code: "ENOENT",
+					});
+					expect(facts).toEqual([
+						"browser:browser_observe",
+						"workspace:write_report",
+					]);
+				} finally {
+					await acp.close();
+				}
+			} finally {
+				await modelProxy.close();
+			}
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+			await gateway.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+	90_000,
+);
 
 it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 	"reads the bound deployment instructions in the first request of a new OpenCode Pod session",

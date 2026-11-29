@@ -11,9 +11,14 @@ import {
 	paseoModelRequest,
 } from "./paseo-model-request.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
-import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
+import {
+	openCodeBrowserToolNames,
+	openPiPodDaemon,
+	piPodPaths,
+} from "./paseo-pod.js";
 import { PaseoTransport } from "./paseo-transport.js";
 import { piDeploymentFiles } from "./pi-deployment-skills.js";
+import { openPiPaseoBrowser } from "./pi-paseo-browser.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
@@ -31,6 +36,9 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 		workspaceRoot: piPodPaths.workspaces,
 		cursorPrefix: "acp",
 		paseoCommandDiscovery: true,
+		browserCapability: options.browserCapability,
+		supportsResultFiles: true,
+		sandboxReferences: true,
 		openCodeReviewVersion: OPENCODE_NATIVE_PROVENANCE.nativeVersion,
 		nativeCommandSourceVersion: OPENCODE_NATIVE_PROVENANCE.nativeVersion,
 		authorizeModelAction: authorize,
@@ -60,7 +68,6 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 			);
 			if (
 				!option ||
-				session.browser ||
 				(session.nativeId && !session.nativeId.startsWith("paseo:"))
 			)
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
@@ -93,10 +100,25 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 			let pending: Promise<void> | undefined;
 			const markUnknown = () =>
 				(pending ??= session.markUnknown?.() ?? Promise.resolve());
+			const browser =
+				session.browser && session.ordinaryTurn
+					? await openPiPaseoBrowser(
+							session,
+							() =>
+								typeof options.browserCapability === "function"
+									? options.browserCapability()
+									: options.browserCapability,
+							options.authorizeToolAction,
+						)
+					: undefined;
 			const proxy = await openRuntimeMessagesTransport({
 				...option,
 				effort: session.selection.reasoningLevel,
 				client: "opencode",
+				...(browser
+					? { permittedClientTools: openCodeBrowserToolNames(browser.permit) }
+					: {}),
+				...(!browser && !reads && { textOnly: true }),
 				...(reads && deployment
 					? {
 							openCodeSkills: {
@@ -107,7 +129,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 								revalidate: reads.revalidate,
 							},
 						}
-					: { textOnly: true }),
+					: {}),
 				admit: session.admit,
 				openDiagnosticReceipt: session.openDiagnosticReceipt,
 				openRequest: paseoModelRequest(
@@ -125,12 +147,15 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 						await markUnknown();
 					},
 				),
+			}).catch(async (error: unknown) => {
+				await browser?.close();
+				throw error;
 			});
 			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
 			let transport: PaseoTransport | undefined;
 			async function close() {
 				try {
-					await proxy.close();
+					await Promise.all([proxy.close(), browser?.close()]);
 				} finally {
 					try {
 						await transport?.close();
@@ -148,6 +173,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					endpoint: proxy.modelAccess.endpoint,
 					proxyToken: proxy.modelAccess.credential,
 					openCodeSkills: Boolean(reads),
+					...(browser ? { browser: browser.permit } : {}),
 				});
 				const model = "anthropic/" + option.model;
 				transport = new PaseoTransport({
