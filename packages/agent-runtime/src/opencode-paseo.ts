@@ -188,6 +188,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					transport,
 					model,
 					session: { ...session, markUnknown },
+					finalAnswerFiles: true,
 					...(reads
 						? {
 								openCodeRead: {
@@ -204,6 +205,12 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				const { setAutoCompaction: _piCommand, ...handle } = native;
 				return {
 					...handle,
+					...(browser
+						? {
+								prompt: (input: Parameters<typeof handle.prompt>[0]) =>
+									handle.prompt(input).finally(browser.close),
+							}
+						: {}),
 					assertUnambiguousSkill:
 						reads?.assertUnambiguous ?? deployment?.assertUnambiguous,
 				};
