@@ -13,6 +13,7 @@ export async function writePiConfiguration(
 	effort: string,
 	endpoint: string,
 	nativeSkillEnabled: boolean,
+	autoCompaction = false,
 ) {
 	const catalogModel = piCatalogModel(model);
 	const write = async (name: string, value: Record<string, unknown>) => {
@@ -29,7 +30,7 @@ export async function writePiConfiguration(
 		defaultProvider: "configured",
 		defaultModel: model,
 		defaultThinkingLevel: effort,
-		compaction: { enabled: false },
+		compaction: { enabled: autoCompaction },
 		retry: { enabled: false },
 		packages: [],
 		enableSkillCommands: nativeSkillEnabled,

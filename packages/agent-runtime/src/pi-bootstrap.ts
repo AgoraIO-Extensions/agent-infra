@@ -151,6 +151,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 		resolveModelCredential,
 		openDiagnosticReceipt,
 		projectReads,
+		openRequest,
 		sdkSession,
 	) => {
 		const option = options.modelOptions.find(
@@ -167,6 +168,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			admit,
 			openDiagnosticReceipt,
 			projectReads,
+			openRequest,
+			...(openRequest ? { piAutoCompaction: true } : {}),
 			...(resolveModelCredential
 				? { resolveCredential: resolveModelCredential }
 				: {}),
@@ -234,6 +237,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				selection.reasoningLevel,
 				transport.modelAccess.endpoint,
 				nativeSkillEnabled,
+				!!openRequest,
 			);
 			return {
 				modelAccess: transport.modelAccess,
@@ -267,6 +271,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 					TMPDIR: join(directory, "tmp"),
 					PI_CODING_AGENT_DIR: config,
 					AGENT_INFRA_PI_WORKSPACE: join(directory, "workspace"),
+					...(openRequest ? { AGENT_INFRA_PI_TRACK_SETTLED: "true" } : {}),
 					AGENT_INFRA_PI_MODEL_TOKEN: transport.modelAccess.credential,
 				},
 				close: () => transport.close(),
@@ -340,6 +345,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							session.admit,
 							undefined,
 							session.openDiagnosticReceipt,
+							undefined,
 							undefined,
 							{
 								session,
