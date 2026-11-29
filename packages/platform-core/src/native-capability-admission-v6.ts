@@ -520,7 +520,8 @@ function runtimeAuthorityMatches(
 		(personal && authority.principal.kind !== "user") ||
 		(!legacyApiUserDefault &&
 			(keyBinding.purpose !== (personal ? "personal" : "agent-default") ||
-				keyBinding.subjectId !== (personal ? authority.actorId : authority.agentId)))
+				keyBinding.subjectId !==
+					(personal ? authority.actorId : authority.agentId)))
 	)
 		return false;
 

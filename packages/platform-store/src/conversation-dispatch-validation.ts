@@ -5,11 +5,11 @@ import {
 	type ConversationDispatchOperationV1,
 	type ConversationDispatchStateTransitionV1,
 	type ConversationMetadataRecoveryV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 	type NativeCapabilityInvocationBindingV6,
 	type NativeTextInputV1,
 	nativeCapabilityParametersDigestV1,
 	parseConversationMetadataRecoveryV1,
-	conversationExecutionUsesPersonalRelayKeyV1,
 	parseNativeCapabilityAttachmentsV1,
 } from "@agent-infra/platform-core";
 import {

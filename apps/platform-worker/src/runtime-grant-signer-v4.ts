@@ -426,7 +426,9 @@ export function createWorkerRuntimeGrantSignerV4(options: SignerOptionsV4) {
 				(!legacyApiUserDefault && request.keyBinding.purpose !== purpose) ||
 				(!legacyApiUserDefault &&
 					request.keyBinding.subjectId !==
-						(purpose === "personal" ? request.principal.id : request.agentId)) ||
+						(purpose === "personal"
+							? request.principal.id
+							: request.agentId)) ||
 				(purpose === "personal" && request.principal.kind !== "user") ||
 				request.operation.kind !==
 					(submit || native ? "execution" : "message") ||

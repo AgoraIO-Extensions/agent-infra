@@ -979,8 +979,11 @@ export class FileRuntimeStore {
 			pinned.sessionGeneration !== request.sessionGeneration ||
 			(pinned.hostSessionRef !== null &&
 				pinned.hostSessionRef !== indexedHostSessionRef) ||
-			(!legacyApiUserDefault && pinned.keyBinding.purpose !== expectedPurpose) ||
-			(!legacyApiUserDefault && (expectedSubject === null || pinned.keyBinding.subjectId !== expectedSubject)) ||
+			(!legacyApiUserDefault &&
+				pinned.keyBinding.purpose !== expectedPurpose) ||
+			(!legacyApiUserDefault &&
+				(expectedSubject === null ||
+					pinned.keyBinding.subjectId !== expectedSubject)) ||
 			currentFence === undefined ||
 			request.operation.executionDeliveryFence < currentFence ||
 			request.operation.executionDeliveryFence <

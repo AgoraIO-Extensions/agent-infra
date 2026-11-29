@@ -294,7 +294,8 @@ export async function validateRuntimeBusinessBindingV6(
 			JSON.stringify(canonical(claimed)) !==
 				JSON.stringify(canonical(requested)) ||
 			(!legacyApiUserDefault && request.keyBinding.purpose !== purpose) ||
-			(!legacyApiUserDefault && (subject === null || request.keyBinding.subjectId !== subject)) ||
+			(!legacyApiUserDefault &&
+				(subject === null || request.keyBinding.subjectId !== subject)) ||
 			request.operation.kind !== "execution" ||
 			request.operation.id !== request.executionId ||
 			request.operation.deliveryFence !==
