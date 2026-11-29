@@ -24,12 +24,22 @@ afterEach(async () => {
 		await rm(root, { recursive: true, force: true });
 });
 
-it.each(["cold", "restored", "disconnect"] as const)(
+it.each([
+	"cold",
+	"restored",
+	"disconnect",
+	"retire-admit",
+	"retire-bind",
+	"retire-grant",
+] as const)(
 	"preserves Codex authorization and transport outcomes for %s",
 	async (scenario) => {
 		const nativeId = scenario === "restored" ? "paseo:session" : undefined;
 		const threadId = randomUUID();
-		const bind = vi.fn(async (_id: string) => {});
+		let retireSubmission: (() => void) | undefined;
+		const bind = vi.fn(async (_id: string) => {
+			if (scenario === "retire-bind") retireSubmission?.();
+		});
 		const controller = new AbortController();
 		const disconnected = new Error("fixture disconnected");
 		const facts: RuntimeOperationFactV2[] = [];
@@ -40,6 +50,7 @@ it.each(["cold", "restored", "disconnect"] as const)(
 		const grant = { relayKey: "fixture-only", revalidate: () => {} };
 		const initial = vi.fn(async () => {
 			if (scenario === "disconnect") controller.abort(disconnected);
+			if (scenario === "retire-grant") retireSubmission?.();
 			return grant;
 		});
 		const ordinary = vi.fn(async () => grant);
@@ -72,7 +83,7 @@ it.each(["cold", "restored", "disconnect"] as const)(
 				close: async () => {},
 			});
 			vi.spyOn(nativeSession, "openPaseoNativeSession").mockImplementation(
-				async () => {
+				async ({ beginModelExecution }) => {
 					const observer = proxy.mock.calls[0]?.[1];
 					if (!observer) throw new Error("missing Codex model observer");
 					const context = {
@@ -82,6 +93,22 @@ it.each(["cold", "restored", "disconnect"] as const)(
 						internalModel: "test",
 						reasoningLevel: "high",
 					};
+					await expect(
+						observer.beforeRequest(context, controller.signal),
+					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
+					expect(facts).toHaveLength(0);
+					expect(observer.hasSubmittedExecution?.()).toBe(false);
+					retireSubmission = beginModelExecution?.();
+					expect(observer.hasSubmittedExecution?.()).toBe(true);
+					if (scenario.startsWith("retire-")) {
+						await expect(
+							observer.beforeRequest(context, controller.signal),
+						).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
+						expect(facts.map((fact) => fact.phase)).toEqual(
+							scenario === "retire-grant" ? ["intent", "failed"] : [],
+						);
+						throw boundary;
+					}
 					if (scenario === "disconnect") {
 						await expect(
 							observer.beforeRequest(context, controller.signal),
@@ -119,6 +146,11 @@ it.each(["cold", "restored", "disconnect"] as const)(
 						"started",
 						"unknown",
 					]);
+					retireSubmission?.();
+					expect(observer.hasSubmittedExecution?.()).toBe(false);
+					await expect(
+						observer.beforeRequest(context, controller.signal),
+					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
 					expect(facts.at(-1)?.failureCode).toBe(
 						scenario === "cold"
 							? "response_incomplete"
@@ -148,17 +180,24 @@ it.each(["cold", "restored", "disconnect"] as const)(
 						modelOptionId: "primary",
 						reasoningLevel: "high",
 					}),
-					admit: async () => {},
+					admit: async () => {
+						if (scenario === "retire-admit") retireSubmission?.();
+					},
 					update: async () => {},
 					recordOperationFact: async (fact) => {
 						facts.push(fact);
 					},
 				}),
 			).rejects.toBe(boundary);
-			if (nativeId) expect(bind).not.toHaveBeenCalled();
+			if (nativeId || scenario === "retire-admit")
+				expect(bind).not.toHaveBeenCalled();
 			else expect(bind.mock.calls).toEqual([[threadId]]);
-			expect(initial).toHaveBeenCalledTimes(1);
-			expect(ordinary).toHaveBeenCalledTimes(scenario === "disconnect" ? 0 : 1);
+			expect(initial).toHaveBeenCalledTimes(
+				scenario === "retire-admit" || scenario === "retire-bind" ? 0 : 1,
+			);
+			expect(ordinary).toHaveBeenCalledTimes(
+				scenario === "cold" || scenario === "restored" ? 1 : 0,
+			);
 		} finally {
 			await driver.close();
 		}

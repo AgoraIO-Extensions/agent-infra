@@ -619,6 +619,7 @@ it("binds an exclusive SDK proxy to the Host selection and current execution cre
 			finished.push(outcome);
 		},
 	}));
+	let submitted = true;
 	const value = await openProductionModelTransport(
 		[
 			{
@@ -627,7 +628,7 @@ it("binds an exclusive SDK proxy to the Host selection and current execution cre
 				endpoint: target,
 			},
 		],
-		{ beforeRequest },
+		{ beforeRequest, hasSubmittedExecution: () => submitted },
 		{
 			sessionSelection: {
 				internalModel: "synthetic-selected",
@@ -679,7 +680,16 @@ it("binds an exclusive SDK proxy to the Host selection and current execution cre
 		expect(response.status).toBe(403);
 		await response.text();
 	}
+	submitted = false;
+	const idle = await request(access, {
+		body: JSON.stringify({ model: "synthetic-selected" }),
+	});
+	expect(idle.status).toBe(409);
+	await idle.text();
+	expect(() => value.assertSessionIdle()).not.toThrow();
 	expect(beforeRequest).not.toHaveBeenCalled();
+	expect(received).toHaveLength(0);
+	submitted = true;
 	const response = await request(access, {
 		body: JSON.stringify({ model: "synthetic-selected" }),
 	});
