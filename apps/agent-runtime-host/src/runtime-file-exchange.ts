@@ -157,7 +157,7 @@ function invalid(): never {
 
 function idempotency(
 	binding: RuntimeFileBridgeBindingV1,
-	operation: "read" | "result",
+	operation: "read" | "result" | "browser-read",
 	value: string | FileDescriptorV1,
 	options?: RuntimeFileResultOptionsV1,
 ) {
@@ -334,12 +334,15 @@ export function createRuntimeFileBridgeFactoryV1(
 		track: RuntimeFileExchangeTrackV1,
 		/** #3314：平台明确拒绝时抛出的错误；省略时保持原有的不可用错误。 */
 		rejected?: () => Error,
+		signal?: AbortSignal,
 	) {
 		const request = RuntimeFileExchangeRequestV2Schema.parse(value);
 		const response = await send(exchangeUrl, {
 			method: "POST",
 			redirect: "error",
-			signal: AbortSignal.timeout(timeoutMs),
+			signal: signal
+				? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+				: AbortSignal.timeout(timeoutMs),
 			headers: {
 				Authorization: `Bearer ${options.serviceToken}`,
 				"Content-Type": "application/json",
@@ -365,14 +368,25 @@ export function createRuntimeFileBridgeFactoryV1(
 		if (!evidence?.executionGrant?.token)
 			throw new Error("RUNTIME_FILE_EXCHANGE_EVIDENCE_INVALID");
 		const rawPort = {
-			async readInput(fileId: string): Promise<RuntimeFileInputV1> {
+			async readInput(
+				fileId: string,
+				signal?: AbortSignal,
+				operationRef?: string,
+			): Promise<RuntimeFileInputV1 & { revalidate(): void }> {
 				const track: RuntimeFileExchangeTrackV1 = { operation: "exchange" };
 				let response: Response;
 				let access: Awaited<ReturnType<typeof exchange>>;
 				try {
 					if (!binding.inputFileIds.includes(fileId))
 						throw new Error("RUNTIME_FILE_INPUT_NOT_AUTHORIZED");
-					const key = idempotency(binding, "read", fileId);
+					const key =
+						operationRef === undefined
+							? idempotency(binding, "read", fileId)
+							: idempotency(
+									binding,
+									"browser-read",
+									JSON.stringify([fileId, operationRef]),
+								);
 					access = await exchange(
 						{
 							schemaVersion: 2,
@@ -384,6 +398,7 @@ export function createRuntimeFileBridgeFactoryV1(
 						key,
 						track,
 						() => new RuntimeFileInputRejectedError(),
+						signal,
 					);
 					if (
 						access.file.fileId !== fileId ||
@@ -394,7 +409,9 @@ export function createRuntimeFileBridgeFactoryV1(
 					track.operation = "read";
 					response = await send(target(access.path), {
 						redirect: "error",
-						signal: AbortSignal.timeout(timeoutMs),
+						signal: signal
+							? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+							: AbortSignal.timeout(timeoutMs),
 						headers: dataPlaneHeaders(access.grant.token),
 					});
 					if (!response.ok || !response.body) {
@@ -440,6 +457,7 @@ export function createRuntimeFileBridgeFactoryV1(
 					fileId,
 					descriptor: access.file.descriptor,
 					body,
+					revalidate: () => assertFreshAccess(access),
 				};
 			},
 			async writeResult(
@@ -546,14 +564,22 @@ export function createRuntimeFileBridgeFactoryV1(
 				}
 			},
 		};
-		return createRuntimeFileBridgeV1({
+		const port = createRuntimeFileBridgeV1({
 			binding,
-			readInput: (context) => rawPort.readInput(context.fileId),
+			readInput: (context, signal) => rawPort.readInput(context.fileId, signal),
 			writeResult: (descriptor, body, _context, options) =>
 				rawPort.writeResult(descriptor, body, options),
 			now: () => Date.now(),
 			isRevoked: () => false,
 			isCurrent: () => true,
 		});
+		return {
+			...port,
+			readBrowserInput(fileId, operationRef, signal) {
+				if (!operationRef || operationRef.length > 256)
+					throw new Error("RUNTIME_FILE_INPUT_INVALID");
+				return rawPort.readInput(fileId, signal, operationRef);
+			},
+		};
 	};
 }

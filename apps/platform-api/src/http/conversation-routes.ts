@@ -632,25 +632,16 @@ export function eventProjection(
 				...(persisted.callId === undefined ? {} : { callId: persisted.callId }),
 			},
 		};
-	} else if (persisted.type === "browser.handoff") {
+	} else if (
+		persisted.type === "browser.handoff" ||
+		persisted.type === "browser.side_effect"
+	) {
+		const { type, ...payload } = persisted;
 		return PersistedConversationEventV2Schema.parse({
 			...base,
 			schemaVersion: 2,
-			type: "browser.handoff",
-			payload: {
-				handoffId: persisted.handoffId,
-				status: persisted.status,
-				reason: persisted.reason,
-				requestedAt: persisted.requestedAt,
-				expiresAt: persisted.expiresAt,
-				...(persisted.operatorId === undefined
-					? {}
-					: { operatorId: persisted.operatorId }),
-				...(persisted.terminalReason === undefined
-					? {}
-					: { terminalReason: persisted.terminalReason }),
-				binding: persisted.binding,
-			},
+			type,
+			payload,
 		});
 	} else if (persisted.type === "result.file") {
 		const payload = {

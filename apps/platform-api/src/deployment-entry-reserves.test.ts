@@ -6,6 +6,8 @@ import { pathToFileURL } from "node:url";
 import { connectionSystemAccessFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import { sessionSandboxReserveDigestV1 } from "@agent-infra/platform-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createPlatformApp } from "./app.js";
+import { assemblePlatformApi } from "./assembly.js";
 
 const mountedFile = vi.hoisted(() => ({
 	path: undefined as string | undefined,
@@ -27,6 +29,7 @@ vi.mock("node:fs/promises", async (original) => {
 vi.mock("@agent-infra/platform-store", async (original) => ({
 	...(await original<typeof import("@agent-infra/platform-store")>()),
 	PostgresPlatformUserDisablesV1: class {
+		async close() {}
 		async isPlatformDisabled() {
 			return false;
 		}
@@ -179,6 +182,61 @@ async function reserveFile(value: unknown, explicit = true) {
 	else mountedFile.path = file;
 	return file;
 }
+
+it.each(["default scope", "custom scope", "no Worker"])(
+	"registers the protected handoff page through the ACK deployment with %s",
+	async (mode) => {
+		const configured = mode !== "no Worker";
+		if (configured) {
+			const tokenFile = join(directory, "worker-token");
+			await writeFile(tokenFile, "fixture-service-token");
+			vi.stubEnv(
+				"PLATFORM_API_NATIVE_METADATA_WORKER_ORIGIN",
+				"http://platform-worker-native-metadata",
+			);
+			vi.stubEnv(
+				"PLATFORM_API_NATIVE_METADATA_WORKER_SERVICE_TOKEN_FILE",
+				tokenFile,
+			);
+			vi.stubEnv(
+				"PLATFORM_API_NATIVE_METADATA_INSTANCE_UID",
+				crypto.randomUUID(),
+			);
+		}
+		const entry = await load(
+			undefined,
+			undefined,
+			mode === "custom scope"
+				? `
+export const nativeMetadataResolveRequest = async () => null;
+export const nativeMetadataRequestRegistry = { register: () => "fixture", lookup: () => undefined, release() {}, clear() {} };
+export const nativeMetadataCurrent = { serviceToken: "fixture-service-token", check: async () => ({ outcome: "denied" }) };
+`
+				: "",
+		);
+		const assembly = assemblePlatformApi(
+			entry.createPlatformApiAssemblyInput(),
+		);
+		try {
+			const app = createPlatformApp(assembly.dependencies);
+			const response = await app.request(
+				"/api/v1/conversations/conversation/executions/execution/browser/handoffs/handoff/page",
+				{
+					method: "POST",
+					body: JSON.stringify({ kind: "view" }),
+					headers: { "content-type": "application/json" },
+				},
+			);
+			expect(response.status).toBe(configured ? 401 : 404);
+			if (configured)
+				expect(await response.json()).toMatchObject({
+					code: "AUTHENTICATION_REQUIRED",
+				});
+		} finally {
+			await assembly.close();
+		}
+	},
+);
 
 it("reads explicit dynamic Consumer registration policy from the production module", async () => {
 	const registration = {

@@ -67,4 +67,19 @@ describe("Codex Browser tool descriptors", () => {
 	it("fails closed without an available projection", () => {
 		expect(createCodexBrowserToolDescriptorsV1(undefined)).toEqual([]);
 	});
+
+	it("targets the observed element and current attachment manifest for browser file transfers", () => {
+		const [tool] = createCodexBrowserToolDescriptorsV1({
+			...capability,
+			operations: ["files"],
+		});
+		expect(tool?.inputSchema).toMatchObject({
+			additionalProperties: false,
+			properties: {
+				elementId: { type: "string", maxLength: 256 },
+				attachmentRef: { type: "string" },
+			},
+		});
+		expect(tool?.inputSchema.properties).not.toHaveProperty("fileId");
+	});
 });

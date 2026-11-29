@@ -362,6 +362,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			"notSubmittedResubmissions",
 			"principal",
 			"sandbox",
+			"sandboxResourceFence",
 			"executionSource",
 			"relayKeyBinding",
 			"externalServiceBinding",
@@ -581,10 +582,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			(parsedNativeCapability !== undefined ||
 				runtimeInput !== null ||
 				messageId !== null ||
-				stopRequestId !== null ||
-				modelConfigurationRevision !== null ||
-				modelOptionId !== null ||
-				reasoningLevel !== null)) ||
+				stopRequestId !== null)) ||
 		(isBrowserHandoff
 			? false
 			: isNativeCapability
@@ -611,6 +609,9 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 		schemaVersion: 1,
 		...(input.principal !== undefined ? { principal: parsedPrincipal } : {}),
 		...(sandbox ? { sandbox } : {}),
+		...(input.sandboxResourceFence === undefined
+			? {}
+			: { sandboxResourceFence: positiveInteger(input.sandboxResourceFence) }),
 		...(parsedExecutionSource
 			? { executionSource: parsedExecutionSource }
 			: {}),
