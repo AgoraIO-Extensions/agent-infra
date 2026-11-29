@@ -651,14 +651,22 @@ export function assertSessionEciAdmissionRenderedV1(
 		selector?.namespaceSelector?.matchLabels?.[
 			"kubernetes.io/metadata.name"
 		] === namespace;
+	const currentAdmissionCondition =
+		policy?.spec?.matchConditions?.length === 1 &&
+		policy.spec.matchConditions[0]?.name === "eci-session" &&
+		policy.spec.matchConditions[0]?.expression ===
+			'!has(object.metadata.labels) || !("alibabacloud.com/acs" in object.metadata.labels) || object.metadata.labels["alibabacloud.com/acs"] != "true"';
+	const admissionCondition =
+		compute === "acs"
+			? currentAdmissionCondition
+			: compute === "eci"
+				? policy?.spec?.matchConditions === undefined || currentAdmissionCondition
+				: false;
 	if (
 		policies.length !== 1 ||
 		bindings.length !== 1 ||
 		policy.spec?.failurePolicy !== "Fail" ||
-		policy.spec?.matchConditions?.length !== 1 ||
-		policy.spec.matchConditions[0]?.name !== "eci-session" ||
-		policy.spec.matchConditions[0]?.expression !==
-			'!has(object.metadata.labels) || !("alibabacloud.com/acs" in object.metadata.labels) || object.metadata.labels["alibabacloud.com/acs"] != "true"' ||
+		!admissionCondition ||
 		!scoped(policy.spec?.matchConstraints) ||
 		!scoped(bindings[0].spec?.matchResources) ||
 		expressions.length !== 1 ||
