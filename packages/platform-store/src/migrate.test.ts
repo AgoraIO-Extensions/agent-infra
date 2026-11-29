@@ -2462,9 +2462,13 @@ describe("published Relay authority migration", () => {
 			idx: 106,
 			tag: "0106_personal_runtime_dispatch",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 107)).toMatchObject({
 			idx: 107,
 			tag: "0107_runtime_target_registrations",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 108,
+			tag: "0108_connection_historical_revocation",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3245,6 +3249,26 @@ describe("published Relay authority migration", () => {
 			);
 			expectedDelta.indexes.push(
 				"runtime_target_registrations:runtime_target_registrations_agent_id_source_pk",
+			);
+			const historicalReceipts = "connection_historical_revocation_receipts";
+			expectedDelta.columns.push(
+				...[
+					"id",
+					"authorization_id",
+					"command_id",
+					"target",
+					"evidence",
+					"administrator_id",
+					"created_at",
+				].map((name) => `${historicalReceipts}:${name}`),
+			);
+			expectedDelta.checks.push(
+				`${historicalReceipts}:connection_historical_revocation_binding`,
+			);
+			expectedDelta.indexes.push(
+				`${historicalReceipts}:${historicalReceipts}_pkey`,
+				`${historicalReceipts}:connection_historical_revocation_install_unique`,
+				`${historicalReceipts}:connection_historical_revocation_source_unique`,
 			);
 			// 0101: provider configuration, discovery outbox and admission binding.
 			expectedDelta.columns.push(

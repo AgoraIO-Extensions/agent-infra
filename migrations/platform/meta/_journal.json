@@ -729,6 +729,13 @@
       "when": 1795871351383,
       "tag": "0107_runtime_target_registrations",
       "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1795953047020,
+      "tag": "0108_connection_historical_revocation",
+      "breakpoints": true
     }
   ]
 }

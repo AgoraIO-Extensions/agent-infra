@@ -84,6 +84,8 @@ export {
 } from "./browser-release-evidence.js";
 export * from "./connection-consumer-disable.js";
 export * from "./connection-consumer-registration.js";
+export * from "./connection-historical-revocation-source.js";
+export type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
 export * from "./connection-installation.js";
 export * from "./connection-principal-pin-administration.js";
 export * from "./connection-registration-owner.js";

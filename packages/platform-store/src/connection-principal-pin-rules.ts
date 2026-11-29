@@ -86,8 +86,19 @@ const userHasOutstanding = sql`exists (select 1 from platform.connection_manual_
 	join platform.connection_installation_authorizations a on a.id=m.authorization_id
 	where m.user_id=connection_principal_pins.user_id
 		and (m.revoke_state in ('pending', 'sending', 'unknown')
-			or (m.revoke_state='not_required' and m.registration_state in ('sending', 'registered', 'unknown')
-				and a.status in ('preparing', 'awaiting_confirmation', 'confirmed'))))`;
+			or (m.revoke_state='not_required' and m.registration_state in ('sending','registered','unknown')))
+		and not exists (select 1 from platform.connection_historical_revocation_receipts r
+			join platform.connection_installation_commands c on c.id=r.command_id
+				and c.authorization_id=r.authorization_id and c.status=r.target->>'commandStatus'
+			where r.authorization_id=m.authorization_id and a.status in ('revoked','expired')
+				and m.revoke_state in ('not_required','unknown')
+				and not exists (select 1 from platform.connection_installation_commands later
+					where later.authorization_id=m.authorization_id
+						and later.command in ('prepare','revoke') and later.status in ('pending','sending','unknown')
+						and later.updated_at>(r.evidence->>'observedAt')::timestamptz)
+				and r.target->>'registrationKeyHash'=m.registration_key_hash
+				and r.target->>'connectionAgentId'=m.connection_agent_id
+				and r.target->>'associationRevision'=m.association_revision::text))`;
 
 /**
  * Closes exception installations that hold a registered client and queues

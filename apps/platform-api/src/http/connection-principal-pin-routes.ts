@@ -25,6 +25,11 @@ const verificationSchema = recordSchema
 	.extend({ result: z.enum(["consistent", "inconsistent"]) })
 	.strict();
 
+const archiveSchema = z.strictObject({
+	schemaVersion: z.literal(1),
+	sourceReference: z.string(),
+});
+
 export interface ConnectionPrincipalPinRouteDependenciesV1 {
 	readonly identity: IdentityAdapter;
 	readonly pins: ConnectionPrincipalPinAdministrationUseCaseV1;
@@ -97,6 +102,25 @@ export function registerConnectionPrincipalPinRoutesV1(
 		return parsed.data;
 	}
 
+	app.post(
+		"/internal/platform/v1/connection-manual-installations/:authorizationId/revocation-receipt",
+		(context) =>
+			handle(context, async (operator, metadata) => {
+				const { value } = await parseJson(
+					context.req.raw,
+					archiveSchema,
+					metadata.traceId,
+				);
+				const { receiptId } = await dependencies.pins.archiveRevocation({
+					operator,
+					requestId: metadata.requestId,
+					traceId: metadata.traceId,
+					authorizationId: context.req.param("authorizationId"),
+					sourceReference: value.sourceReference,
+				});
+				return { schemaVersion: 1 as const, receiptId };
+			}),
+	);
 	app.get(base, (context) =>
 		handle(context, async (operator, metadata) => {
 			const query = new URL(context.req.url).searchParams;
