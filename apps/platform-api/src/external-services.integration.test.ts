@@ -9,14 +9,23 @@ import {
 	ExternalServiceStore,
 	migratePlatformDatabase,
 } from "@agent-infra/platform-store";
-import { createSecretEncryptorV1 } from "@agent-infra/secret-store";
+import {
+	createRelayKeyEncryptorV1,
+	createSecretEncryptorV1,
+} from "@agent-infra/secret-store";
 import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { Hono } from "hono";
 import { expect, it, vi } from "vitest";
+import { PostgresPersonalRelayKeyStoreV1 } from "../../../packages/platform-store/src/personal-relay-key.js";
+import { personalRelayForAdmission } from "../../../packages/platform-store/src/personal-relay-selection.js";
 import {
 	openPostgresTestClient,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import {
+	currentRelayKeyVersionInTransaction,
+	PostgresRelayKeyVersionStoreV1,
+} from "../../../packages/platform-store/src/relay-key-versions.js";
 import { streamCompletedResult } from "../../agents-anywhere-adapter/src/execution.js";
 import { withExternalServiceClient } from "../../platform-worker/src/external-service-client.js";
 import { createExternalServiceProbe } from "../../platform-worker/src/external-service-probe.js";
@@ -28,25 +37,25 @@ const { publicKey, privateKey } = generateKeyPairSync("rsa", {
 	modulusLength: 3072,
 });
 const publicDer = publicKey.export({ format: "der", type: "spki" });
-const encryptor = createSecretEncryptorV1({
-	encryptionKeys: {
-		schemaVersion: 1,
-		activeWrappingKeyVersion: "test-key",
-		keys: [
-			{
-				schemaVersion: 1,
-				keyVersion: "test-key",
-				wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
-				publicKeySpkiDerBase64: publicDer.toString("base64"),
-				publicKeyFingerprint: createHash("sha256")
-					.update(publicDer)
-					.digest("hex"),
-				rsaModulusBits: 3072,
-				status: "active",
-			},
-		],
-	},
-});
+const encryptionKeys = {
+	schemaVersion: 1,
+	activeWrappingKeyVersion: "test-key",
+	keys: [
+		{
+			schemaVersion: 1,
+			keyVersion: "test-key",
+			wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
+			publicKeySpkiDerBase64: publicDer.toString("base64"),
+			publicKeyFingerprint: createHash("sha256")
+				.update(publicDer)
+				.digest("hex"),
+			rsaModulusBits: 3072,
+			status: "active",
+		},
+	],
+} as const;
+const encryptor = createSecretEncryptorV1({ encryptionKeys });
+const relayEncryptor = createRelayKeyEncryptorV1({ encryptionKeys });
 const decryptor = createWorkloadSecretKeyringDecryptorV1({
 	keys: [
 		{
@@ -70,6 +79,7 @@ async function provider(
 	const calls: string[] = [];
 	let valid = true;
 	let foreign = false;
+	let extraRefs: string[] = [];
 	let online = true;
 	const server = createServer(async (req, res) => {
 		calls.push(req.url ?? "");
@@ -144,6 +154,13 @@ async function provider(
 						...(versioned ? { version: `issuer-${name}-1` } : {}),
 						...(options.echo ? { [options.echo]: credential } : {}),
 					},
+					...(versioned
+						? extraRefs.map((ref) => ({
+								ref,
+								displayName: ref,
+								version: `v-${ref}`,
+							}))
+						: []),
 				],
 			}),
 		);
@@ -158,6 +175,9 @@ async function provider(
 		calls,
 		origin: `https://${name}.example.test`,
 		local: `http://127.0.0.1:${address.port}`,
+		setExtraRefs: (refs: string[]) => {
+			extraRefs = refs;
+		},
 		foreign: (value: boolean) => {
 			foreign = value;
 		},
@@ -418,17 +438,24 @@ it("discovers only the current employee's devices and runtimes on a service with
 it("routes employee discovery to the verified provider across cutover and component restart", async () => {
 	const db = await startPostgresTestDatabase("external-service-cutover");
 	const sql = openPostgresTestClient(db);
+	const manual = new PostgresPersonalRelayKeyStoreV1(db);
+	const material = new PostgresRelayKeyVersionStoreV1(db);
 	const a = await provider("a");
 	const b = await provider("b");
 	let store = new ExternalServiceStore(db.databaseUrl);
 	let worker!: ReturnType<typeof createExternalServiceProbe>;
 	function assemble() {
-		worker = createExternalServiceProbe(store, decryptor, (input, init) => {
-			const url = new URL(String(input));
-			const target = [a, b].find((p) => p.origin === url.origin);
-			if (!target) throw Error("unexpected destination");
-			return fetch(new URL(url.pathname, target.local), init);
-		});
+		worker = createExternalServiceProbe(
+			store,
+			decryptor,
+			(input, init) => {
+				const url = new URL(String(input));
+				const target = [a, b].find((p) => p.origin === url.origin);
+				if (!target) throw Error("unexpected destination");
+				return fetch(new URL(url.pathname, target.local), init);
+			},
+			() => true,
+		);
 		return adminApp(store);
 	}
 	let app = assemble();
@@ -488,6 +515,136 @@ it("routes employee discovery to the verified provider across cutover and compon
 				items: [{ ref: "a", displayName: "a", version: "issuer-a-1" }],
 			},
 		});
+		const selection = (update?: object) =>
+			app.request("/api/v2/me/relay-authorizations/relay", {
+				method: update ? "PUT" : "GET",
+				headers: { "content-type": "application/json", cookie: "fixture=user" },
+				...(update ? { body: JSON.stringify(update) } : {}),
+			});
+		expect(
+			await (
+				await call("/api/v2/me/relay-authorization-services", undefined, false)
+			).json(),
+		).toEqual({
+			services: [{ id: "relay", modelEndpointId: "fixture-endpoint" }],
+		});
+		a.setExtraRefs(["second"]);
+		expect(await (await selection()).json()).toMatchObject({
+			selection: "auto",
+			effectiveRef: "a",
+			revision: 0,
+		});
+		expect(
+			(await selection({ expectedRevision: 0, ref: "other-account" })).status,
+		).toBe(403);
+		expect(
+			await (await selection({ expectedRevision: 0, ref: "second" })).json(),
+		).toMatchObject({
+			selection: "override",
+			effectiveRef: "second",
+			revision: 1,
+		});
+		a.setExtraRefs([]);
+		expect(await (await selection()).json()).toMatchObject({
+			selection: "unavailable",
+			overrideRef: "second",
+			effectiveRef: null,
+		});
+		expect((await selection({ expectedRevision: 0, ref: null })).status).toBe(
+			409,
+		);
+		expect(
+			await (await selection({ expectedRevision: 1, ref: null })).json(),
+		).toMatchObject({
+			selection: "auto",
+			effectiveRef: "a",
+			overrideRef: null,
+			revision: 2,
+		});
+		await sql`insert into platform.agents(id) values('accept-agent')`;
+		await sql`insert into platform.agent_configuration_revisions(agent_id,revision,source_reference,created_at,configuration) values('accept-agent',1,'synthetic',now(),${sql.json({ schemaVersion: 3, agentId: "accept-agent", revision: 1, modelConfiguration: { options: [{ optionId: "option", endpointId: "fixture-endpoint" }] } })})`;
+		await sql`insert into platform.conversations(id,agent_id,actor_id,channel_id,status,session_generation,authorization_revision) values ('accept-conv','accept-agent','employee','web','active',1,'auth')`;
+		let waitOrder = 0;
+		const admit = (id: string) =>
+			sql.begin(async (tx) => {
+				const key = await personalRelayForAdmission(
+					tx,
+					"employee",
+					"fixture-endpoint",
+					store,
+					() =>
+						currentRelayKeyVersionInTransaction(tx, {
+							purpose: "personal",
+							subjectId: "employee",
+						}),
+				);
+				if (!key) throw new Error("No authorized candidate");
+				await tx`insert into platform.conversation_executions(execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,authorization_revision,created_at,execution_source,relay_key_purpose,relay_key_subject_id,relay_key_id,relay_key_version,model_configuration_revision,model_option_id,reasoning_level,task_wait_order,task_wait_deadline)
+				values(${id},'accept-conv','accept-agent','employee','web',${id},'waiting',1,'auth',now(),'web','personal','employee',${key.keyId},${key.keyVersion},1,'option','low',${++waitOrder},now()+interval '1 hour')`;
+				return key;
+			});
+		const first = await admit("auto");
+		const setManual = (expected: number | null) =>
+			manual.execute((tx) =>
+				tx.replace("employee", expected, (binding) =>
+					relayEncryptor.encrypt({
+						...binding,
+						plaintext: "synthetic-owner-relay-key",
+					}),
+				),
+			);
+		const manual1 = await setManual(null);
+		expect(await (await selection()).json()).toMatchObject({
+			selection: "manual",
+			effectiveRef: null,
+			revision: 3,
+		});
+		expect((await admit("manual")).keyVersion).toBe(manual1);
+		a.setExtraRefs(["second"]);
+		expect(
+			await (await selection({ expectedRevision: 3, ref: "second" })).json(),
+		).toMatchObject({ selection: "override", revision: 4 });
+		const second = await admit("second-candidate");
+		const manual2 = await setManual(manual1);
+		expect(await (await selection()).json()).toMatchObject({
+			selection: "manual",
+			effectiveRef: null,
+			revision: 5,
+		});
+		expect((await admit("new-manual")).keyVersion).toBe(manual2);
+		expect(
+			await (await selection({ expectedRevision: 5, ref: null })).json(),
+		).toMatchObject({ selection: "auto", effectiveRef: "a", revision: 6 });
+		expect(await admit("auto-again")).toEqual(first);
+		a.setExtraRefs([]);
+		const issue = vi.fn(
+			async (
+				source: Parameters<
+					NonNullable<Parameters<typeof material.readForExecution>[2]>
+				>[0],
+			) => {
+				expect(source).toMatchObject({
+					executionId: "second-candidate",
+					serviceId: "relay",
+					serviceRevision: 1,
+					origin: a.origin,
+					authorizationRef: "second",
+					authorizationVersion: "v-second",
+					binding: second,
+				});
+				return relayEncryptor.encrypt({
+					...source.binding,
+					plaintext: "synthetic-second-relay-key",
+				});
+			},
+		);
+		expect(await material.readForExecution(second, "auto", issue)).toBeNull();
+		expect(issue).not.toHaveBeenCalled();
+		expect(
+			await material.readForExecution(second, "second-candidate", issue),
+		).toMatchObject(second);
+		expect(issue).toHaveBeenCalledOnce();
+
 		expect((await discover()).status).toBe(200);
 		expect((await save(1, b)).status).toBe(200);
 		b.valid(false);
@@ -558,7 +715,14 @@ it("routes employee discovery to the verified provider across cutover and compon
 	} finally {
 		clearInterval(timer);
 		await pending;
-		await Promise.all([a.close(), b.close(), store.close(), sql.end()]);
+		await Promise.all([
+			a.close(),
+			b.close(),
+			store.close(),
+			manual.close(),
+			material.close(),
+			sql.end(),
+		]);
 		await db.stop();
 	}
 }, 120000);

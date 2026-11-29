@@ -205,6 +205,7 @@ beforeAll(async () => {
 		{ idx: 107, tag: "0107_runtime_target_registrations" },
 		{ idx: 108, tag: "0108_connection_historical_revocation" },
 		{ idx: 109, tag: "0109_personal_api_relay_key" },
+		{ idx: 110, tag: "0110_personal_relay_selection" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({

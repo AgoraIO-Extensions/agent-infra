@@ -8262,6 +8262,22 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			);
 		}
 		const paths = { ...originalCurrent.paths };
+		// #4443 adds two browser-session routes for the employee's provider selection.
+		for (const [path, hash] of Object.entries({
+			"/api/v2/me/relay-authorization-services":
+				"c2a77ab1878c925eb5b8d36597371fd37aa9ce48359363d56feacc012d5e56fb",
+			"/api/v2/me/relay-authorizations/{serviceId}":
+				"ecb0c1d9d4e44109a80dba020afecedd3b59562982ae407181defaf6f1416fb7",
+		})) {
+			if (
+				!originalPrevious.paths?.[path] &&
+				paths[path] &&
+				createHash("sha256")
+					.update(JSON.stringify(paths[path]))
+					.digest("hex") === hash
+			)
+				delete paths[path];
+		}
 		for (const [endpoint, hash] of Object.entries({
 			access:
 				"03f70950b1b68c3f906128e7ada6fc75c8e5bca7f3fe792155795421a35b8dd4",

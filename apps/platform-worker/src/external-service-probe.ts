@@ -14,6 +14,11 @@ export function createExternalServiceProbe(
 	store: ExternalServiceStore,
 	decryptor: SecretActivationDecryptorPortV1,
 	transport: typeof fetch = fetch,
+	supportsIssuer?: (
+		serviceId: string,
+		revision: number,
+		origin: string,
+	) => boolean,
 ) {
 	return () =>
 		store.processQuery(async ({ id, revision, action, actorId }, version) =>
@@ -34,7 +39,12 @@ export function createExternalServiceProbe(
 						id,
 						capability,
 					);
-					if (action === "test") return { revision, manifest };
+					if (action === "test") {
+						const relayAuthorization =
+							version.modelEndpointId !== null &&
+							supportsIssuer?.(id, revision, version.url) === true;
+						return { revision, manifest, relayAuthorization };
+					}
 					if (action === "relay-authorizations") {
 						if (version.modelEndpointId === null)
 							throw new Error("Missing model endpoint");

@@ -10243,6 +10243,183 @@ export type DiscoverMyExternalAuthorizationsV2Responses = {
 
 export type DiscoverMyExternalAuthorizationsV2Response = DiscoverMyExternalAuthorizationsV2Responses[keyof DiscoverMyExternalAuthorizationsV2Responses];
 
+export type ListMyRelayAuthorizationServicesV2Data = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v2/me/relay-authorization-services';
+};
+
+export type ListMyRelayAuthorizationServicesV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type ListMyRelayAuthorizationServicesV2Error = ListMyRelayAuthorizationServicesV2Errors[keyof ListMyRelayAuthorizationServicesV2Errors];
+
+export type ListMyRelayAuthorizationServicesV2Responses = {
+    /**
+     * Model endpoints with personal Relay authorizations
+     */
+    200: {
+        services: Array<{
+            id: string;
+            modelEndpointId: string;
+        }>;
+    };
+};
+
+export type ListMyRelayAuthorizationServicesV2Response = ListMyRelayAuthorizationServicesV2Responses[keyof ListMyRelayAuthorizationServicesV2Responses];
+
+export type GetMyRelayAuthorizationSelectionV2Data = {
+    body?: never;
+    path: {
+        serviceId: string;
+    };
+    query?: never;
+    url: '/api/v2/me/relay-authorizations/{serviceId}';
+};
+
+export type GetMyRelayAuthorizationSelectionV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type GetMyRelayAuthorizationSelectionV2Error = GetMyRelayAuthorizationSelectionV2Errors[keyof GetMyRelayAuthorizationSelectionV2Errors];
+
+export type GetMyRelayAuthorizationSelectionV2Responses = {
+    /**
+     * Current user's Relay authorization selection
+     */
+    200: {
+        effectiveRef: string | null;
+        items: Array<{
+            displayName: string;
+            ref: string;
+        }>;
+        overrideRef: string | null;
+        revision: number | 0;
+        selection: 'auto' | 'override' | 'manual' | 'unavailable';
+    };
+};
+
+export type GetMyRelayAuthorizationSelectionV2Response = GetMyRelayAuthorizationSelectionV2Responses[keyof GetMyRelayAuthorizationSelectionV2Responses];
+
+export type SetMyRelayAuthorizationSelectionV2Data = {
+    body: {
+        expectedRevision: number | 0;
+        ref: string | null;
+    };
+    path: {
+        serviceId: string;
+    };
+    query?: never;
+    url: '/api/v2/me/relay-authorizations/{serviceId}';
+};
+
+export type SetMyRelayAuthorizationSelectionV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type SetMyRelayAuthorizationSelectionV2Error = SetMyRelayAuthorizationSelectionV2Errors[keyof SetMyRelayAuthorizationSelectionV2Errors];
+
+export type SetMyRelayAuthorizationSelectionV2Responses = {
+    /**
+     * Updated personal Relay authorization selection
+     */
+    200: {
+        effectiveRef: string | null;
+        items: Array<{
+            displayName: string;
+            ref: string;
+        }>;
+        overrideRef: string | null;
+        revision: number | 0;
+        selection: 'auto' | 'override' | 'manual' | 'unavailable';
+    };
+};
+
+export type SetMyRelayAuthorizationSelectionV2Response = SetMyRelayAuthorizationSelectionV2Responses[keyof SetMyRelayAuthorizationSelectionV2Responses];
+
 export type RevokePersonalRelayKeyV2Data = {
     body: PersonalRelayKeyRevokeRequestV1;
     path?: never;

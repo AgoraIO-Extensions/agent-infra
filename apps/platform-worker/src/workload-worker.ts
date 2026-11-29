@@ -42,6 +42,11 @@ import { createWorkspaceSnapshotObserverV1 } from "./workspace-snapshot-observat
 export interface PlatformWorkloadWorkerOptionsV1
 	extends Omit<WorkloadRuntimeOptionsV1, "workerId"> {
 	readonly databaseUrl: string;
+	readonly supportsRelayIssuer?: (
+		id: string,
+		revision: number,
+		origin: string,
+	) => boolean;
 	readonly singleAgentReadiness?: WorkerSingleAgentReadinessTransportV1;
 	readonly automaticTemplatePublications?: readonly WorkerTemplatePublicationV1[];
 	readonly connectionConsumerRegistration?: Omit<
@@ -351,6 +356,8 @@ export function createPlatformWorkloadWorkerV1(
 	const processExternalService = createExternalServiceProbe(
 		externalServices,
 		options.decryptor,
+		fetch,
+		options.supportsRelayIssuer,
 	);
 	let stopped = false;
 	let closing: Promise<void> | undefined;

@@ -127,8 +127,12 @@ import {
 	ExternalServiceCandidate,
 	ExternalServiceCommand,
 	ExternalServiceDiscoveryRequest,
+	ExternalServiceId,
 	ExternalServiceReceipt,
 	ExternalServiceView,
+	PersonalRelayAuthorizationSelection,
+	PersonalRelayAuthorizationServices,
+	PersonalRelayAuthorizationUpdate,
 	PersonalRuntimeBindingUpdate,
 	PersonalRuntimeBindingView,
 } from "./external-services.ts";
@@ -3268,6 +3272,46 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 				"200": jsonResponse(
 					"Owner's saved runtime",
 					PersonalRuntimeBindingView,
+				),
+				...errorResponses,
+			},
+		},
+	},
+	"/api/v2/me/relay-authorization-services": {
+		get: {
+			operationId: "listMyRelayAuthorizationServicesV2",
+			security: personalCredentialSecurity,
+			responses: {
+				"200": jsonResponse(
+					"Model endpoints with personal Relay authorizations",
+					PersonalRelayAuthorizationServices,
+				),
+				...errorResponses,
+			},
+		},
+	},
+	"/api/v2/me/relay-authorizations/{serviceId}": {
+		get: {
+			operationId: "getMyRelayAuthorizationSelectionV2",
+			security: personalCredentialSecurity,
+			requestParams: { path: z.object({ serviceId: ExternalServiceId }) },
+			responses: {
+				"200": jsonResponse(
+					"Current user's Relay authorization selection",
+					PersonalRelayAuthorizationSelection,
+				),
+				...errorResponses,
+			},
+		},
+		put: {
+			operationId: "setMyRelayAuthorizationSelectionV2",
+			security: personalCredentialSecurity,
+			requestParams: { path: z.object({ serviceId: ExternalServiceId }) },
+			requestBody: requiredJsonRequestBody(PersonalRelayAuthorizationUpdate),
+			responses: {
+				"200": jsonResponse(
+					"Updated personal Relay authorization selection",
+					PersonalRelayAuthorizationSelection,
 				),
 				...errorResponses,
 			},

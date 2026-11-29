@@ -79,6 +79,24 @@ export const ExternalRelayAuthorizationReceiptV2 = z.strictObject({
 	revision,
 	directory: ExternalRelayAuthorizationsV2,
 });
+export const PersonalRelayAuthorizationServices = z.strictObject({
+	services: z.array(
+		z.strictObject({ id: ExternalServiceId, modelEndpointId: resourceRef }),
+	),
+});
+export const PersonalRelayAuthorizationUpdate = z.strictObject({
+	expectedRevision: revision.or(z.literal(0)),
+	ref: resourceRef.nullable(),
+});
+export const PersonalRelayAuthorizationSelection = z.strictObject({
+	revision: revision.or(z.literal(0)),
+	overrideRef: resourceRef.nullable(),
+	items: z
+		.array(z.strictObject({ ref: resourceRef, displayName: resourceName }))
+		.max(256),
+	selection: z.enum(["auto", "override", "manual", "unavailable"]),
+	effectiveRef: resourceRef.nullable(),
+});
 const runtime = z.strictObject({
 	ref: resourceRef,
 	displayName: resourceName,

@@ -224,12 +224,15 @@ export interface WorkerExecutionKeyReaderV4 {
 	readAcceptedExecution(
 		request: RuntimeBusinessRequestV4 | RuntimeNativeCapabilityRequestV5,
 	): Promise<WorkerAcceptedExecutionV4 | null>;
-	readCiphertext(binding: {
-		readonly purpose: "personal" | "agent-default";
-		readonly subjectId: string;
-		readonly keyId: string;
-		readonly keyVersion: number;
-	}): Promise<unknown | null>;
+	readCiphertext(
+		binding: {
+			readonly purpose: "personal" | "agent-default";
+			readonly subjectId: string;
+			readonly keyId: string;
+			readonly keyVersion: number;
+		},
+		executionId?: string,
+	): Promise<unknown | null>;
 }
 
 export interface WorkerRuntimeHostClientOptionsV4
@@ -1456,7 +1459,7 @@ export function createWorkerRuntimeHostClientV6(
 					keyVersion: request.keyBinding.version,
 				};
 				const encryptedRecord = await interruptedDependency(
-					reader.readCiphertext(binding),
+					reader.readCiphertext(binding, request.executionId),
 					signal,
 				);
 				if (!encryptedRecord)
@@ -1635,7 +1638,7 @@ export function createWorkerRuntimeHostClientV4(
 				keyVersion: original.scope.keyBinding.version,
 			};
 			const encryptedRecord = await interruptedDependency(
-				reader.readCiphertext(binding),
+				reader.readCiphertext(binding, request.executionId),
 				signal,
 			);
 			signal?.throwIfAborted();
@@ -1790,7 +1793,7 @@ export function createWorkerRuntimeHostClientV4(
 				keyVersion: original.scope.keyBinding.version,
 			};
 			const encryptedRecord = await interruptedDependency(
-				reader.readCiphertext(binding),
+				reader.readCiphertext(binding, request.executionId),
 				signal,
 			);
 			signal?.throwIfAborted();
@@ -1939,12 +1942,15 @@ export function createWorkerRuntimeHostClientV4(
 					version: accepted.scope.keyBinding.version,
 				};
 				const encryptedRecord = await interruptedDependency(
-					options.executionKeys.readCiphertext({
-						purpose: binding.purpose,
-						subjectId: binding.subjectId,
-						keyId: binding.ciphertextRef,
-						keyVersion: binding.version,
-					}),
+					options.executionKeys.readCiphertext(
+						{
+							purpose: binding.purpose,
+							subjectId: binding.subjectId,
+							keyId: binding.ciphertextRef,
+							keyVersion: binding.version,
+						},
+						request.executionId,
+					),
 					signal,
 				);
 				if (!encryptedRecord)
@@ -2074,12 +2080,15 @@ export function createWorkerRuntimeHostClientV4(
 					version: accepted.scope.keyBinding.version,
 				};
 				const encryptedRecord = await interruptedDependency(
-					options.executionKeys.readCiphertext({
-						purpose: binding.purpose,
-						subjectId: binding.subjectId,
-						keyId: binding.ciphertextRef,
-						keyVersion: binding.version,
-					}),
+					options.executionKeys.readCiphertext(
+						{
+							purpose: binding.purpose,
+							subjectId: binding.subjectId,
+							keyId: binding.ciphertextRef,
+							keyVersion: binding.version,
+						},
+						request.executionId,
+					),
 					signal,
 				);
 				if (!encryptedRecord)

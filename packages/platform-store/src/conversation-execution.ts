@@ -332,7 +332,10 @@ function validateNativeAdmissionPlan(
 	nativeAdmissionPlan({ plan, result: plan.result }, request);
 }
 
+import type { PersonalRelayDirectoryReader } from "./personal-relay-selection.js";
+
 export interface PostgresConversationExecutionOptionsV1 {
+	readonly relayDirectory?: PersonalRelayDirectoryReader;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly databaseUrl: string;
@@ -345,6 +348,7 @@ export class PostgresConversationExecutionTransactionV1
 		ConversationExecutionTransactionPortV1,
 		NativeCapabilityAdmissionTransactionPortV6
 {
+	readonly #relayDirectory: PersonalRelayDirectoryReader | undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
@@ -363,6 +367,7 @@ export class PostgresConversationExecutionTransactionV1
 			| PostgresConversationExecutionOptionsV1
 			| {
 					readonly transaction: Transaction;
+					readonly relayDirectory?: PersonalRelayDirectoryReader;
 					readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 					readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 					readonly userDirectory?: TaskUserDirectoryV1;
@@ -370,6 +375,7 @@ export class PostgresConversationExecutionTransactionV1
 					readonly signal?: AbortSignal;
 			  },
 	) {
+		this.#relayDirectory = options.relayDirectory;
 		this.#sessionSandboxReserves = options.sessionSandboxReserves
 			? parseSessionSandboxReserveConfigurationV1(
 					options.sessionSandboxReserves,
@@ -521,6 +527,8 @@ export class PostgresConversationExecutionTransactionV1
 				() =>
 					currentConversationExecutionRelayKeyBindingV1(transaction, {
 						authority,
+						modelOptionId: state.modelConfiguration?.defaultOptionId,
+						relayDirectory: this.#relayDirectory,
 						userDirectory: this.#userDirectory,
 						...(authority.channelId === "web"
 							? { reportMissingPersonalKey: true as const }
@@ -859,6 +867,8 @@ export class PostgresConversationExecutionTransactionV1
 			const executionBinding =
 				await currentConversationExecutionRelayKeyBindingV1(transaction, {
 					authority: input.taskAuthority,
+					modelOptionId: input.plan.modelOptionId,
+					relayDirectory: this.#relayDirectory,
 					userDirectory: this.#userDirectory,
 					...(input.taskAuthority.channelId === "web"
 						? { reportMissingPersonalKey: true as const }
@@ -996,6 +1006,8 @@ export class PostgresConversationExecutionTransactionV1
 		const executionBinding =
 			await currentConversationExecutionRelayKeyBindingV1(transaction, {
 				authority,
+				modelOptionId: conversation.selectedModelOptionId,
+				relayDirectory: this.#relayDirectory,
 				userDirectory: this.#userDirectory,
 				...(authority.channelId === "web"
 					? { reportMissingPersonalKey: true as const }
@@ -1541,6 +1553,8 @@ export class PostgresConversationExecutionTransactionV1
 				? (legacyWebExecutionBinding(authority) ??
 					(await currentConversationExecutionRelayKeyBindingV1(transaction, {
 						authority,
+						modelOptionId: plan.execution.modelOptionId,
+						relayDirectory: this.#relayDirectory,
 						userDirectory: this.#userDirectory,
 						...(authority.channelId === "web" ||
 						authority.channelId.startsWith("wecom_bot:") ||
@@ -1966,6 +1980,8 @@ export class PostgresConversationExecutionTransactionV1
 				legacyWebExecutionBinding(authority) ??
 				(await currentConversationExecutionRelayKeyBindingV1(transaction, {
 					authority,
+					modelOptionId: plan.execution.modelOptionId,
+					relayDirectory: this.#relayDirectory,
 					userDirectory: this.#userDirectory,
 					...(authority.channelId === "web"
 						? { reportMissingPersonalKey: true as const }
@@ -2614,6 +2630,7 @@ export class PostgresConversationExecutionTransactionV1
 				this.#readRequestedModelDisplayName,
 				this.#evaluationPolicy,
 				this.#sessionSandboxReserves,
+				this.#relayDirectory,
 			),
 		);
 	}

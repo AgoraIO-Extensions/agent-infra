@@ -194,6 +194,7 @@ function harness(
 						options.clocks?.[clockReads++] ?? new Date("2026-10-02T00:00:00Z"),
 				},
 			];
+		if (statement.includes("from platform.external_services")) return [];
 		if (statement.includes("from platform.relay_key_subjects"))
 			return options.missingKey
 				? []

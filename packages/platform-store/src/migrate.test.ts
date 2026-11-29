@@ -2474,9 +2474,13 @@ describe("published Relay authority migration", () => {
 			idx: 108,
 			tag: "0108_connection_historical_revocation",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 109)).toMatchObject({
 			idx: 109,
 			tag: "0109_personal_api_relay_key",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 110,
+			tag: "0110_personal_relay_selection",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),

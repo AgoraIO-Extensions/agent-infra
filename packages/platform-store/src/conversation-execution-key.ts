@@ -22,6 +22,10 @@ import {
 	requireCurrentPersonalApiTaskAdmissionV1,
 } from "./personal-api-task-authorization.js";
 import {
+	type PersonalRelayDirectoryReader,
+	personalRelayForAdmission,
+} from "./personal-relay-selection.js";
+import {
 	currentRelayKeyVersionInTransaction,
 	type RelayKeyVersionBindingV1,
 } from "./relay-key-versions.js";
@@ -31,6 +35,8 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 	transaction: postgres.TransactionSql,
 	input: {
 		readonly authority: ConversationExecutionAuthorityV1;
+		readonly modelOptionId?: string | null;
+		readonly relayDirectory?: PersonalRelayDirectoryReader;
 		readonly userDirectory: TaskUserDirectoryV1 | undefined;
 		/** Human Web/WeCom admission callers opt in; other callers retain their refusal. */
 		readonly reportMissingPersonalKey?: true;
@@ -153,10 +159,29 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 				return null;
 			return { executionSource: null, relayKeyBinding: null };
 		}
-		const binding = await currentRelayKeyVersionInTransaction(transaction, {
-			purpose: subject.purpose,
-			subjectId: subject.subjectId,
-		});
+		const manual = () =>
+			currentRelayKeyVersionInTransaction(transaction, {
+				purpose: subject.purpose,
+				subjectId: subject.subjectId,
+			});
+		const model =
+			"modelConfiguration" in configuration
+				? configuration.modelConfiguration
+				: null;
+		const endpoint = model?.options.find(
+			(option) =>
+				option.optionId === (input.modelOptionId ?? model.defaultOptionId),
+		)?.endpointId;
+		const binding =
+			subject.purpose === "personal" && endpoint
+				? await personalRelayForAdmission(
+						transaction,
+						subject.subjectId,
+						endpoint,
+						input.relayDirectory,
+						manual,
+					)
+				: await manual();
 		if (!binding && !input.reportMissingPersonalKey) return null;
 		// Validate the exact identity conversion against the existing V4 contract.
 		if (binding)

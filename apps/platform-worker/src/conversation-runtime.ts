@@ -547,8 +547,10 @@ export function createConversationRuntimeV2(
 				originalExecutionKeys.readAcceptedExecution(request),
 			);
 		},
-		readCiphertext: (binding) =>
-			trackKeyDependency(() => originalExecutionKeys.readCiphertext(binding)),
+		readCiphertext: (binding, id) =>
+			trackKeyDependency(() =>
+				originalExecutionKeys.readCiphertext(binding, id),
+			),
 		...(originalExecutionKeys.readAcceptedExecutionV6
 			? {
 					readAcceptedExecutionV6:
