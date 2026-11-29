@@ -1348,6 +1348,7 @@ export async function assembleRuntimeHost(
 					)
 					.digest("hex");
 				const context = createSessionBrowserExecutionContextV1({
+					assertReleaseCurrent: input.assertReleaseCurrent,
 					readOnlyWeb: true,
 					sandboxRoot: join(dataDirectory, "browser", profile),
 					capability,

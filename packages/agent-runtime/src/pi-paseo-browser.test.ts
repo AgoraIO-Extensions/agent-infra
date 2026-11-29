@@ -361,6 +361,7 @@ it.each([
 
 it.each([
 	"revoked grant",
+	"revoked browser release",
 	"stale probe",
 	"unconfirmed reply",
 	"live policy denial",
@@ -373,6 +374,7 @@ it.each([
 		let current: typeof browserConformanceCapability | undefined =
 			browserConformanceCapability;
 		let revoked = false;
+		let releaseCurrent = true;
 		const markUnknown = vi.fn();
 		const closeBrowser = vi.fn();
 		const executeTool = vi.fn(
@@ -412,6 +414,7 @@ it.each([
 					if (fact.failureCode) failures.push(fact.failureCode);
 					if (fact.phase === "started") {
 						if (boundary === "revoked grant") revoked = true;
+						if (boundary === "revoked browser release") releaseCurrent = false;
 						if (boundary === "stale probe") current = undefined;
 					}
 				},
@@ -423,6 +426,10 @@ it.each([
 					capabilityVersion: browserConformanceCapability.capabilityVersion,
 					executeTool,
 					observedSideEffect: () => false,
+					assertReleaseCurrent() {
+						if (!releaseCurrent)
+							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					},
 					close: closeBrowser,
 				},
 			},

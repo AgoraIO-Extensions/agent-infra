@@ -130,6 +130,7 @@ export async function openPiPaseoBrowser(
 	);
 	if (!operations.length) throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	const assertCurrent = () => {
+		context.assertReleaseCurrent?.();
 		const current = readCapability();
 		if (
 			!current ||

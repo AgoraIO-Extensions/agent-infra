@@ -60,6 +60,7 @@ export function createBrowserSessionControllerV1(input: {
 	readonly binding: BrowserContextBindingV1;
 	readonly capability: BrowserCapabilityAvailableV1;
 	readonly controlledFixture?: BrowserControlledFixtureV1;
+	readonly assertReleaseCurrent?: () => void;
 	readonly readOnlyWeb?: true;
 }): BrowserSessionControllerV1 {
 	let observe: ReturnType<typeof createBrowserObserveControllerV1> | undefined;
@@ -67,6 +68,7 @@ export function createBrowserSessionControllerV1(input: {
 	const pendingCancellationIds = new Set<string>();
 
 	async function start(): Promise<BrowserContextManagerSnapshotV1> {
+		input.assertReleaseCurrent?.();
 		const context = await input.manager.acquire(
 			input.binding,
 			input.capability,
@@ -74,7 +76,10 @@ export function createBrowserSessionControllerV1(input: {
 		if (activeContext !== context) {
 			observe = createBrowserObserveControllerV1({
 				context,
-				capability: input.capability,
+				capability: () => {
+					input.assertReleaseCurrent?.();
+					return input.capability;
+				},
 				controlledFixture: input.controlledFixture,
 				readOnlyWeb: input.readOnlyWeb,
 				recoveryBinding: {
@@ -105,6 +110,7 @@ export function createBrowserSessionControllerV1(input: {
 		input_: BrowserSideEffectConfirmationInputV1,
 	): Promise<BrowserActionRecordV1> {
 		if (!observe) throw new Error("BROWSER_SIDE_EFFECT_CONFIRMATION_INVALID");
+		if (input_.command === "confirm") input.assertReleaseCurrent?.();
 		observe.validateSideEffectConfirmation(input_);
 		return observe.confirmSideEffect(input_);
 	}
@@ -168,6 +174,7 @@ export function createChromiumBrowserSessionControllerV1(input: {
 	readonly binding: BrowserContextBindingV1;
 	readonly capability: BrowserCapabilityAvailableV1;
 	readonly controlledFixture?: BrowserControlledFixtureV1;
+	readonly assertReleaseCurrent?: () => void;
 	readonly readOnlyWeb?: true;
 }): BrowserSessionControllerV1 {
 	return createBrowserSessionControllerV1({

@@ -50,6 +50,7 @@ import type {
 	V1Service,
 	V1ServicePort,
 } from "@kubernetes/client-node";
+import { deniedStandardBrowserRelease } from "./browser-release-admission.js";
 import {
 	sessionExecutorAttestationSecretKeyV1,
 	sessionExecutorBindingSecretKeyV1,
@@ -200,14 +201,21 @@ function usesPaseoSdkRuntime(modelProjection: unknown): boolean {
 	);
 }
 
-function piSdkBrowserDeclaration(
+function piSdkBrowserTemplate(
 	deployment: AgentWorkloadDesiredV1,
 	projection: unknown,
 ) {
 	if (!usesPaseoSdkRuntime(projection)) return undefined;
-	return validateRuntimeModelProjectionV4(projection).standardTemplateBinding
-		.driver === "pi"
-		? deployment.runtimeManifest.capabilities?.browser
+	const modelBinding =
+		validateRuntimeModelProjectionV4(projection).standardTemplateBinding;
+	const browserDeclaration = deployment.runtimeManifest.capabilities?.browser;
+	return modelBinding.driver === "pi" && browserDeclaration
+		? {
+				templateId: modelBinding.templateId,
+				imageDigest: deployment.imageDigest,
+				modelBinding,
+				browserDeclaration,
+			}
 		: undefined;
 }
 
@@ -478,7 +486,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						input.signal,
 					)),
 					workerId: signing.workerId,
-					...(piSdkBrowserDeclaration(
+					...(piSdkBrowserTemplate(
 						sourceDeployment,
 						controlSource.modelProjection,
 					)
@@ -504,7 +512,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					? state.verified?.deployment
 					: state.candidate.deployment,
 			);
-			const piBrowser = piSdkBrowserDeclaration(
+			const piBrowser = piSdkBrowserTemplate(
 				deployment,
 				input.purpose === "business"
 					? state.candidate.modelProjection
@@ -516,7 +524,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				deployment.runtimeManifest.interactionMode !== "platform-adapter"
 			)
 				throw new Error();
-			let sessionBrowserBinding: BrowserCapabilityBindingV1 | undefined;
+			let sessionBrowserBinding:
+				| (BrowserCapabilityBindingV1 & { sessionUserId?: string })
+				| undefined;
 			if (input.purpose === "business" && input.conversationId) {
 				const sandboxResource = input.sandboxResource;
 				if (
@@ -538,6 +548,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				)
 					throw new Error();
 				sessionBrowserBinding = {
+					...(sandboxResource.sandbox.principal.kind === "user"
+						? { sessionUserId: sandboxResource.sandbox.principal.id }
+						: {}),
 					agentId: input.agentId,
 					sessionId: input.conversationId,
 					sessionGeneration: sandboxResource.sandbox.generation,
@@ -755,6 +768,15 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					input.command === "turn.submit" &&
 					input.reuseSignedReadiness !== true
 				) {
+					const { sessionUserId, ...binding } = sessionBrowserBinding;
+					const browserRelease =
+						state.candidate.configuration.source.kind === "standard" &&
+						workload.readStandardBrowserRelease
+							? await workload.readStandardBrowserRelease(
+									piBrowser,
+									sessionUserId,
+								)
+							: deniedStandardBrowserRelease;
 					const probe = await workload.probeRuntime({
 						agentId: input.agentId,
 						workloadRevision: deployment.workloadRevision,
@@ -763,25 +785,27 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						baseUrl: target.baseUrl,
 						manifest: deployment.runtimeManifest,
 						sessionSandboxId: sandboxResource.sandbox.sandboxId,
-						browserBinding: sessionBrowserBinding,
+						browserBinding: binding,
+						browserRelease,
 						signal: input.signal,
 					});
 					if (probe.core !== "passed") throw new Error();
 					const evidence = RuntimeCapabilitiesV1Schema.parse(
 						probe.capabilities,
 					).browser;
-					// A healthy Host omits an unavailable browser and still serves text.
+					// Validate the returned probe. The Host enforces release expiry at dispatch,
+					// including when it expires in transit while the text runtime stays ready.
 					if (evidence) {
 						const capability = discoverRuntimeBrowserCapabilityV1(
 							{ schemaVersion: 1 },
 							{
-								declaration: piBrowser,
+								declaration: piBrowser.browserDeclaration,
 								manifestDigest: deployment.imageDigest,
 								probe: evidence,
 							},
 						);
 						if (
-							!isDeepStrictEqual(evidence.binding, sessionBrowserBinding) ||
+							!isDeepStrictEqual(evidence.binding, binding) ||
 							!("operations" in capability) ||
 							capability.provenance.imageDigest !== deployment.imageDigest ||
 							!(["navigate", "observe", "interact"] as const).some((op) =>

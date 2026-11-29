@@ -1274,7 +1274,7 @@ export function createBrowserObserveControllerV1(input: {
 					}
 					return record;
 				}
-				const timeout = capability.policy.actionTimeoutMs;
+				const timeout = readCapability().policy.actionTimeoutMs;
 				if (
 					state.revision !== request.page.pageRevision ||
 					(locator &&
@@ -1307,6 +1307,8 @@ export function createBrowserObserveControllerV1(input: {
 							throw new BrowserActionRejectedError(
 								"BROWSER_ACTION_VALUE_INVALID",
 							);
+						readCapability();
+						revalidate?.();
 						await locator?.fill(request.value, { timeout });
 						break;
 					}

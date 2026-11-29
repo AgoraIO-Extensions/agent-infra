@@ -12,7 +12,10 @@ import {
 	SchemaVersionV1Schema,
 	TraceIdV1Schema,
 } from "../index.ts";
-import { BrowserCapabilityProjectionV1Schema } from "../runtime/browser-capability.ts";
+import {
+	BrowserCapabilityOperationV1Schema,
+	BrowserCapabilityProjectionV1Schema,
+} from "../runtime/browser-capability.ts";
 import { RuntimeSkillCapabilityV1Schema } from "../runtime/events.ts";
 import {
 	AgentApiLifecycleAcceptedResponseV1Schema,
@@ -1010,6 +1013,53 @@ export const DeploymentConfigurationProjectionV2Schema = z.strictObject({
 		.enum(["deployment", "default"])
 		.optional(),
 });
+
+export const BrowserReleaseCheckV1Schema = z.enum([
+	"navigation",
+	"observation",
+	"interaction",
+	"approval",
+	"files",
+	"handoff",
+	"isolation",
+	"recovery",
+	"securityNegative",
+]);
+
+export const DeploymentTemplateBrowserV1Schema = z.union([
+	z.strictObject({
+		status: z.literal("available"),
+		operations: z.array(BrowserCapabilityOperationV1Schema).min(1),
+	}),
+	z.strictObject({
+		status: z.enum(["not_configured", "unavailable", "stale", "probe_failed"]),
+		reason: z.enum([
+			"unregistered",
+			"missing_receipt",
+			"unreadable",
+			"binding_mismatch",
+			"expired",
+			"failed",
+			"blocked",
+			"unknown",
+		]),
+		check: BrowserReleaseCheckV1Schema.optional(),
+	}),
+]);
+
+export type DeploymentTemplateBrowserV1 = z.infer<
+	typeof DeploymentTemplateBrowserV1Schema
+>;
+
+export const DeploymentConfigurationProjectionV3Schema =
+	DeploymentConfigurationProjectionV2Schema.extend({
+		schemaVersion: z.literal(3),
+		templates: z.array(
+			DeploymentTemplateProjectionV2Schema.extend({
+				browser: DeploymentTemplateBrowserV1Schema,
+			}),
+		),
+	});
 
 const applicationPage = z.strictObject({
 	items: z.array(AgentApplicationProjectionV1Schema),
@@ -3029,6 +3079,32 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 			},
 		},
 	},
+	"/api/v3/deployment/configuration": {
+		get: {
+			operationId: "getDeploymentConfigurationV3",
+			responses: {
+				"200": {
+					...jsonResponse(
+						"Deployment choices with browser release status per template",
+						DeploymentConfigurationProjectionV3Schema,
+					),
+					headers: {
+						Date: {
+							description:
+								"Server time when the browser release status was evaluated",
+							schema: { type: "string" },
+						},
+						Expires: {
+							description:
+								"With available browsers, the latest time to revalidate this projection, relative to Date",
+							schema: { type: "string" },
+						},
+					},
+				},
+				...errorResponses,
+			},
+		},
+	},
 	"/api/v2/agent-applications/model-candidates": {
 		post: {
 			operationId: "getAgentApplicationModelCandidatesV2",
@@ -3467,7 +3543,16 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 	},
 } as const;
 
-export const pilotBrowserOpenApiPathsV2 = pilotBrowserHttpOpenApiPathsV2;
+const {
+	"/api/v3/deployment/configuration": pilotBrowserDeploymentConfigurationV3,
+	...pilotBrowserOpenApiPathsV2
+} = pilotBrowserHttpOpenApiPathsV2;
+
+export { pilotBrowserOpenApiPathsV2 };
+
+export const pilotBrowserOpenApiPathsV3 = {
+	"/api/v3/deployment/configuration": pilotBrowserDeploymentConfigurationV3,
+} as const;
 
 export const pilotBrowserSchemasV1 = {
 	ActionSelectionV1: ActionSelectionV1Schema,
@@ -3597,6 +3682,9 @@ export const pilotBrowserSchemasV2 = {
 	DeploymentConfigurationStatusV2: DeploymentConfigurationStatusV2Schema,
 	DeploymentConfigurationProjectionV2:
 		DeploymentConfigurationProjectionV2Schema,
+	DeploymentConfigurationProjectionV3:
+		DeploymentConfigurationProjectionV3Schema,
+	DeploymentTemplateBrowserV1: DeploymentTemplateBrowserV1Schema,
 	DeploymentModelCatalogProjectionV2: DeploymentModelCatalogProjectionV2Schema,
 	DeploymentModelEndpointProjectionV2:
 		DeploymentModelEndpointProjectionV2Schema,

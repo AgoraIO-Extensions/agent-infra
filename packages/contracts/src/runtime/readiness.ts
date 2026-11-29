@@ -35,6 +35,16 @@ export const WorkloadReadinessRequestBindingV1Schema =
 		traceId: TraceIdV1Schema,
 		browserDeclaration: BrowserCapabilityDeclarationV1Schema.optional(),
 		browserBinding: BrowserCapabilityBindingV1Schema.optional(),
+		browserRelease: z
+			.discriminatedUnion("kind", [
+				z.strictObject({
+					kind: z.literal("standard"),
+					validUntil: z.number().int().positive().safe(),
+					candidateUserId: OpaqueIdV1Schema.optional(),
+				}),
+				z.strictObject({ kind: z.literal("custom") }),
+			])
+			.optional(),
 	});
 export const WorkloadReadinessGrantClaimsV1Schema =
 	WorkloadReadinessRequestBindingV1Schema.extend({
