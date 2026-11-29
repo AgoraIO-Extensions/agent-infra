@@ -17,7 +17,7 @@ it.each(["stop", "revoked"])(
 			session: { runtimeSessionRef: "8a09d2ce-a488-44f8-999f-431117a1d900" },
 			model: "model-a",
 			close,
-			beginCompact: () => {},
+			beginModelExecution: () => {},
 			hasConfirmedModelTurn: () => false,
 			transport: {
 				ensureAgent: vi.fn(),
@@ -96,7 +96,7 @@ it.each(["history", "send-preflight"])(
 	async (failure) => {
 		const close = vi.fn();
 		const admit = vi.fn(async () => {});
-		const beginCompact = vi.fn();
+		const beginModelExecution = vi.fn();
 		const onSubmit = vi.fn();
 		const revalidate = vi.fn(async () => {});
 		const native = await openPaseoNativeSession({
@@ -104,7 +104,7 @@ it.each(["history", "send-preflight"])(
 			model: "model-a",
 			close,
 			hasConfirmedModelTurn: () => false,
-			beginCompact,
+			beginModelExecution,
 			transport: {
 				ensureAgent: vi.fn(),
 				timeline: async (
@@ -138,7 +138,7 @@ it.each(["history", "send-preflight"])(
 				),
 			).rejects.toThrow(failure);
 			expect(admit).not.toHaveBeenCalled();
-			expect(beginCompact).not.toHaveBeenCalled();
+			expect(beginModelExecution).not.toHaveBeenCalled();
 			expect(onSubmit).not.toHaveBeenCalled();
 			expect(close).not.toHaveBeenCalled();
 			expect(revalidate).toHaveBeenCalledOnce();
@@ -162,7 +162,8 @@ it.each([
 		let sent = false;
 		const update = vi.fn();
 		const onSubmit = vi.fn();
-		const beginCompact = vi.fn();
+		const endModelExecution = vi.fn();
+		const beginModelExecution = vi.fn(() => endModelExecution);
 		const send = vi.fn(async (_id, _messageId, _text, assertCurrent) => {
 			assertCurrent();
 			sent = true;
@@ -175,7 +176,7 @@ it.each([
 			},
 			model: "configured/test",
 			close: vi.fn(),
-			beginCompact,
+			beginModelExecution,
 			hasConfirmedModelTurn: () => mode !== "unconfirmed",
 			transport: {
 				refetchAgent: async () => true,
@@ -275,7 +276,8 @@ it.each([
 		}
 		expect(send).toHaveBeenCalledOnce();
 		expect(onSubmit).toHaveBeenCalledOnce();
-		expect(beginCompact).toHaveBeenCalledOnce();
+		expect(beginModelExecution).toHaveBeenCalledOnce();
+		expect(endModelExecution).toHaveBeenCalledOnce();
 		await native.close();
 	},
 );
@@ -523,6 +525,8 @@ it.each([true, false])(
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-a";
 		const update = vi.fn();
+		const endModelExecution = vi.fn();
+		const beginModelExecution = vi.fn(() => endModelExecution);
 		let fire: (value: unknown) => void = () => {};
 		const unsubscribe = vi.fn();
 		let messageId = "";
@@ -534,7 +538,9 @@ it.each([true, false])(
 			}),
 			send: vi.fn(
 				async (_: string, msg: string, _text: string, onSubmit: () => void) => {
+					expect(beginModelExecution).not.toHaveBeenCalled();
 					onSubmit();
+					expect(beginModelExecution).toHaveBeenCalledOnce();
 					messageId = msg;
 					fire({
 						agentId: id,
@@ -576,6 +582,7 @@ it.each([true, false])(
 			session: { runtimeSessionRef: id, executionId, admit: vi.fn(), update },
 			model: "configured/test",
 			transport,
+			beginModelExecution,
 			close: vi.fn(),
 			hasConfirmedModelTurn: () => confirmed,
 		} as never);
@@ -584,6 +591,7 @@ it.each([true, false])(
 				"RUNTIME_ACCEPTANCE_UNKNOWN",
 			);
 			expect(update).not.toHaveBeenCalled();
+			expect(endModelExecution).toHaveBeenCalledOnce();
 			return;
 		}
 		expect(
@@ -598,6 +606,7 @@ it.each([true, false])(
 			payload: { delta: "unrelated" },
 		});
 		expect(unsubscribe).toHaveBeenCalled();
+		expect(endModelExecution).toHaveBeenCalledOnce();
 	},
 );
 

@@ -78,7 +78,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 						? "failed"
 						: "unknown",
 		openSession: async (session) => {
-			let currentSession = session;
+			let submission: { session: typeof session } | undefined;
 			const option = options.modelOptions.find(
 				(value) => value.modelOptionId === session.selection.modelOptionId,
 			);
@@ -90,23 +90,22 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 			let confirmed = false;
 			const modelUnknown = Promise.withResolvers<void>();
 			let markingUnknown: Promise<void> | undefined;
-			const markUnknown = () =>
-				(markingUnknown ??=
-					currentSession.markUnknown?.() ?? Promise.resolve());
+			const markUnknown = (source: typeof session) =>
+				(markingUnknown ??= source.markUnknown?.() ?? Promise.resolve());
 			const authorize = createPaseoModelAuthorizer(
 				options.authorizeInitialModelAction,
 				options.authorizeModelAction,
 			);
-			const openRequest = () =>
+			const openRequest = (source: typeof session) =>
 				paseoModelRequest(
-					currentSession,
+					source,
 					authorize,
 					() => {
 						confirmed = true;
 					},
 					async () => {
 						modelUnknown.resolve();
-						await markUnknown();
+						await markUnknown(source);
 					},
 				);
 			const model = option.model;
@@ -120,26 +119,39 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 				],
 				{
 					officialLane: options.textOnly ? "text-only" : true,
+					hasSubmittedExecution: () => submission !== undefined,
 					beforeRequest: async (context, signal) => {
-						confirmed = false;
+						const original = submission;
+						if (!original) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						const source = original.session;
+						const assertSubmitted = () => {
+							signal.throwIfAborted();
+							if (original !== submission)
+								throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						};
 						signal.throwIfAborted();
-						await currentSession.admit();
+						confirmed = false;
+						await source.admit();
+						assertSubmitted();
 						if (!transport)
 							throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 						try {
 							await transport.bindCodexModelThread(context.threadId);
 						} catch (error) {
+							assertSubmitted();
 							modelUnknown.resolve();
-							await markUnknown();
+							await markUnknown(source);
 							throw error;
 						}
-						const request = await openRequest()("main");
+						assertSubmitted();
+						const request = await openRequest(source)("main");
 						let credential: string | undefined;
 						const assertCurrent = () => {
-							signal.throwIfAborted();
+							assertSubmitted();
 							request.revalidate?.();
 						};
 						try {
+							assertSubmitted();
 							credential = await request.resolveCredential?.();
 							assertCurrent();
 						} catch (error) {
@@ -186,6 +198,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
 			let transport: PaseoTransport | undefined;
 			const close = async () => {
+				submission = undefined;
 				try {
 					await proxy.close();
 				} finally {
@@ -216,7 +229,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 					thinkingOptionId: session.selection.reasoningLevel,
 				});
 				return await openPaseoNativeSession({
-					session: { ...session, markUnknown },
+					session: { ...session, markUnknown: () => markUnknown(session) },
 					model,
 					transport,
 					close,
@@ -233,11 +246,15 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 							}
 						: {}),
 					assertModelIdle: proxy.assertSessionIdle,
-					beginCompact: (next) => {
+					beginModelExecution: (next = session) => {
 						proxy.assertSessionIdle();
-						currentSession = next;
+						const original = { session: next };
+						submission = original;
 						confirmed = false;
 						markingUnknown = undefined;
+						return () => {
+							if (submission === original) submission = undefined;
+						};
 					},
 				});
 			} catch (error) {

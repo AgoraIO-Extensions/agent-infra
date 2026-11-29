@@ -39,7 +39,7 @@ type SessionInput = {
 	close: () => Promise<void>;
 	exited?: Promise<void>;
 	turnInterrupted?: Promise<void>;
-	beginCompact?: (session: NativeSessionOptions) => void;
+	beginModelExecution?: (compactSession?: NativeSessionOptions) => () => void;
 	assertModelIdle?: () => void;
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
@@ -121,7 +121,7 @@ export async function openPaseoNativeSession({
 	close,
 	exited,
 	turnInterrupted,
-	beginCompact,
+	beginModelExecution,
 	assertModelIdle,
 	compactProvider,
 	prepareSelection,
@@ -214,7 +214,7 @@ export async function openPaseoNativeSession({
 			}
 			return exits;
 		},
-		...(beginCompact || compactProvider
+		...(beginModelExecution || compactProvider
 			? ({
 					async compact(commandSession, authority, onSubmit, command) {
 						const signal = AbortSignal.any([
@@ -283,6 +283,7 @@ export async function openPaseoNativeSession({
 						};
 						active = compactRequest;
 						let submitted = false;
+						let endModelExecution: (() => void) | undefined;
 						try {
 							await transport.send(
 								id,
@@ -290,7 +291,7 @@ export async function openPaseoNativeSession({
 								"/compact",
 								() => {
 									assertCurrent();
-									beginCompact?.(commandSession);
+									endModelExecution = beginModelExecution?.(commandSession);
 									allowColdResume = false;
 									submitted = true;
 									onSubmit();
@@ -371,6 +372,7 @@ export async function openPaseoNativeSession({
 							}
 							throw error;
 						} finally {
+							endModelExecution?.();
 							if (active === compactRequest) active = undefined;
 						}
 					},
@@ -553,6 +555,7 @@ export async function openPaseoNativeSession({
 				? piPaseoWorkspaceReadFacts(session, piWorkspaceRead.observedSkillReads)
 				: undefined;
 			let sent = false;
+			let endModelExecution: (() => void) | undefined;
 			let timelineChanged = false;
 			const shellPhases = new Map<
 				string,
@@ -671,6 +674,7 @@ export async function openPaseoNativeSession({
 					signal.throwIfAborted();
 					review?.authority.assertCurrent();
 					review?.onSubmit();
+					endModelExecution = beginModelExecution?.();
 					sent = true;
 				});
 				// SDK notices wake the reader. Only a timeline page containing this
@@ -817,6 +821,7 @@ export async function openPaseoNativeSession({
 				}
 				throw error;
 			} finally {
+				endModelExecution?.();
 				active = undefined;
 				try {
 					// A release failure cannot turn a pre-send rejection into an unknown submission.

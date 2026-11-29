@@ -139,6 +139,8 @@ export interface CodexModelTransportObserver {
 	 * （工程 Spec §10.14）。
 	 */
 	readonly officialLane?: boolean | "text-only";
+	/** Refuse idle SDK traffic before registering an in-flight request. */
+	readonly hasSubmittedExecution?: () => boolean;
 	/** Persists intent and checks current authorization before permitting fetch. */
 	beforeRequest(
 		context: CodexModelRequestContext,
@@ -1572,6 +1574,10 @@ export async function openCodexModelTransport(
 			!boundThreads.has(nativeThreadKey(conversationKey, nativeTurn.threadId))
 		) {
 			reject(response, 403);
+			return;
+		}
+		if (observer.hasSubmittedExecution?.() === false) {
+			reject(response, 409);
 			return;
 		}
 		const controller = new AbortController();
