@@ -294,7 +294,7 @@ selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保�
 
 ### ACS 维护 Shell 的部署观测
 
-部署管理方在 Worker 私有的 `configuration.mjs` 中导出可选的 `maintenanceAcsNetworkEvidence`。未配置时仍可准备 ACS Pod 采集证据。正式连接使用 §10.1.2 的维护角色准入。业务网络预检照常执行。
+部署管理方在 Worker 私有的 `configuration.mjs` 中导出可选的 `maintenanceAcsNetworkEvidence`。可以提供单条观测，或按虚拟节点提供非空观测数组，每个节点一条。预检逐条核对作用范围和节点 UID；连接时按维护 Pod 实际调度的节点取对应记录并核对有效期。未配置时仍可准备 ACS Pod 采集证据。正式连接使用 §10.1.2 的维护角色准入。业务网络预检照常执行。
 
 - `clusterUid` 取自 kube-system 的 UID，`namespace` 为工作负载命名空间名，`workerServiceAccountUid` 为其中的 agent-infra-worker UID。`nodeUid` 为实测维护 Pod 所在虚拟节点的 UID。`release`、`image` 来自实际维护部署，`expiresAt` 距观察时间至多七天。
 - `policy` 保存本次维护策略的 `uid` 和完整 `spec`。`observation` 保存采集时间 `at`、`namespaceUid`、同路径探测端口 `port`，以及 `policy.uid`、`policy.resourceVersion`。记录实际维护 Pod（`role: maintenance`）及专用对照 Pod 的 `name`、`uid`、`compute`（实际 ACS 实例 ID）、`node`、`imageId`。
