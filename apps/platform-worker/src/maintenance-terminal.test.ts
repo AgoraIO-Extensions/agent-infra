@@ -113,7 +113,7 @@ describe("creator maintenance without a Conversation", () => {
 		).toBe("acs-test123");
 		await expect(
 			prepareMaintenancePod(client, options, AbortSignal.timeout(2000)),
-		).rejects.toThrow("admitted ECI placement");
+		).resolves.toMatchObject({ metadata: { uid: expect.any(String) } });
 	});
 
 	it("admits a new ACS maintenance Pod with this deployment's measured isolation", async () => {
