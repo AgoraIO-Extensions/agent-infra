@@ -181,6 +181,33 @@ describe("task Runtime authorization Core use case", () => {
 		).toBe("denied");
 		expect(h.ports.recordControl).not.toHaveBeenCalled();
 	});
+	it("refuses new sends after the pinned managed instance is replaced but allows original reads", async () => {
+		const h = harness();
+		h.ports.resolveCurrentUser.mockImplementation(async () => {
+			h.setRecord({ ...h.record, staleManagedRegistration: true });
+			return h.user;
+		});
+		for (const command of [
+			"turn.submit",
+			"turn.supplement",
+			"native-capability.invoke",
+		] as const) {
+			await expect(
+				h.useCase.current(h.context, h.state, command, signal()),
+			).rejects.toMatchObject({ code: "RUNTIME_ROUTE_STALE" });
+		}
+		for (const command of [
+			"session.status",
+			"events.persist",
+			"events.ack",
+		] as const) {
+			await expect(
+				h.useCase.current(h.context, h.state, command, signal()),
+			).resolves.toMatchObject({
+				authority: { authorizationRecordId: h.context.authorizationRecordId },
+			});
+		}
+	});
 	it("intersects current organization membership with the original task without copying a new role", async () => {
 		const h = harness();
 		expect(

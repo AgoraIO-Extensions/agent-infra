@@ -47,6 +47,8 @@ export interface TaskRuntimeRecoveryStateV1 {
 }
 
 export interface TaskRuntimeAuthorizationRecordV1 {
+	/** The pinned managed registration has been withdrawn or replaced. */
+	readonly staleManagedRegistration?: true;
 	readonly authorizationRecordId: string;
 	readonly executionId: string;
 	readonly boundary: TaskAuthorizationBoundaryV1;
@@ -527,6 +529,13 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				authority: await control(context, "stop", signal),
 				record: latest,
 			};
+		if (
+			latest.staleManagedRegistration &&
+			["turn.submit", "turn.supplement", "native-capability.invoke"].includes(
+				command,
+			)
+		)
+			unavailable("RUNTIME_ROUTE_STALE");
 		if (command === "browser.handoff" || command === "browser.side_effect") {
 			if (state.latchedControlReason) denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 			return {
