@@ -85,7 +85,9 @@ export function CommandNotice({
 						? queueFullText(queuedCount)
 						: result.reason === "personal_relay_key_unavailable"
 							? "个人 Relay Key 不可用，请到个人设置处理。"
-							: commandFailure(result.code)}
+							: result.reason === "stop_unsupported"
+								? "此个人 Runtime 不支持按本轮停止，原回复会继续更新。"
+								: commandFailure(result.code)}
 				</AlertDescription>
 				{retry && (
 					<Button variant="outline" onClick={retry}>

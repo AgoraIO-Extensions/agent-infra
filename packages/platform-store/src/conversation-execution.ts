@@ -2109,6 +2109,15 @@ export class PostgresConversationExecutionTransactionV1
 			if (!conversation || !matchesBinding(conversation, authority)) {
 				return { outcome: "denied" };
 			}
+			if (
+				!conversation.sandbox &&
+				!(await personalRuntimeAdmissionAllowed(
+					transaction,
+					authority,
+					conversation.conversationId,
+				))
+			)
+				return { outcome: "denied" };
 			const scope = {
 				scopeType: "conversation",
 				scopeId: conversation.conversationId,
@@ -2242,6 +2251,9 @@ export class PostgresConversationExecutionTransactionV1
 				await this.#requireCurrentPersonalApiAdmission(transaction, authority);
 				return validated;
 			}
+			// External personal Sessions can also receive local desktop turns. The supplier
+			// exposes a Session-wide interrupt, with no condition on the original operation.
+			if (execution?.personal_runtime_target) return { outcome: "unsupported" };
 			const plan = validateStopPlan(decision, request, state);
 			const reservationId = await reserveIdempotency(transaction, {
 				...scope,

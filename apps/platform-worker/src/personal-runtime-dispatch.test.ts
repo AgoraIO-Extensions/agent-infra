@@ -395,3 +395,20 @@ describe("personal Runtime dispatch", () => {
 		expect(new Set(chunks.map(({ key }) => key)).size).toBe(chunks.length);
 	});
 });
+
+it("reconciles an already-sent original turn while an earlier stop request is pending", async () => {
+	const f = fixture({ loseReceipt: true });
+	expect(await f.run(claim, signal)).toBe("unknown");
+	expect(
+		await f.run(
+			{ ...claim, executionStatus: "unknown", stopPending: true },
+			signal,
+		),
+	).toBe("completed");
+	expect(
+		f.get.mock.calls.filter(([path]) => path === "/v1/executions"),
+	).toHaveLength(1);
+	expect(
+		f.get.mock.calls.filter(([path]) => path === "/v1/executions/result"),
+	).toHaveLength(1);
+});

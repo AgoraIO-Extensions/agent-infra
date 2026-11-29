@@ -333,6 +333,7 @@ export function normalizeStopDecision(
 	if (resultDecision) return resultDecision;
 	const bare = trySnapshotObject(input, ["outcome"]);
 	if (bare) {
+		if (bare.outcome === "unsupported") return { outcome: "unsupported" };
 		if (bare.outcome === "denied") return { outcome: "denied" };
 		return unavailable();
 	}

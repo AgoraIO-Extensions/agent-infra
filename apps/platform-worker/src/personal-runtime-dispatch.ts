@@ -112,7 +112,7 @@ export function createPersonalRuntimeDispatch(
 			if (
 				!claim.input?.text ||
 				claim.input.attachments.length ||
-				claim.stopPending
+				(claim.stopPending && !recovering)
 			)
 				return attempted ? "unknown" : "denied";
 			const current = await authorize(claim, signal);
@@ -168,6 +168,7 @@ export function createPersonalRuntimeDispatch(
 					attempted = true;
 					let result: Result;
 					if (reservation.firstSubmit) {
+						if (claim.stopPending) return "unknown";
 						let receipt: unknown;
 						try {
 							receipt = await request("/v1/executions", { ...common, text });
