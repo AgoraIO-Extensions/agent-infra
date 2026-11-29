@@ -115,7 +115,7 @@ type DeploymentConfiguration = (
 	  }
 ) & {
 	readonly oidcEmployees?: WecomEmployeeConfiguration;
-	readonly maintenanceAcsNetworkEvidence?: import("@agent-infra/platform-core").MaintenanceAcsNetworkEvidenceV1;
+	readonly maintenanceAcsNetworkEvidence?: import("./maintenance-terminal-workload.js").MaintenanceWorkloadOptions["maintenanceAcsNetworkEvidence"];
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly automaticTemplatePublications?: readonly import("./template-publication-worker.js").WorkerTemplatePublicationV1[];
 	readonly evaluationPolicy?: {

@@ -196,6 +196,31 @@ describe("creator maintenance without a Conversation", () => {
 		await expect(ready()).resolves.toMatchObject({
 			metadata: { uid: live.metadata?.uid },
 		});
+		const otherNode = structuredClone(evidence);
+		otherNode.nodeUid = randomUUID();
+		const otherSample = otherNode.observation.pods[0];
+		if (!otherSample) throw new Error("Missing other node sample");
+		otherSample.node = "virtual-kubelet-other";
+		otherSample.uid = randomUUID();
+		otherSample.compute = "acs-othernode";
+		const openOnActualNode = (proofs: (typeof evidence)[]) =>
+			prepareMaintenancePod(
+				client,
+				{ ...options, maintenanceAcsNetworkEvidence: proofs },
+				AbortSignal.timeout(1000),
+			);
+		await expect(
+			openOnActualNode([otherNode, evidence]),
+		).resolves.toMatchObject({
+			metadata: { uid: live.metadata?.uid },
+		});
+		for (const proofs of [[], [otherNode], [evidence, evidence]])
+			await expect(openOnActualNode(proofs)).rejects.toThrow();
+		const expired = {
+			...evidence,
+			expiresAt: new Date(now - 1000).toISOString(),
+		};
+		await expect(openOnActualNode([expired, otherNode])).rejects.toThrow();
 		for (const field of [
 			"workerServiceAccountUid",
 			"release",

@@ -37,7 +37,9 @@ export interface MaintenanceWorkloadOptions {
 	image: string;
 	storageClass: string;
 	placement?: AgentWorkloadPlacementV1;
-	maintenanceAcsNetworkEvidence?: MaintenanceAcsNetworkEvidenceV1;
+	maintenanceAcsNetworkEvidence?:
+		| MaintenanceAcsNetworkEvidenceV1
+		| MaintenanceAcsNetworkEvidenceV1[];
 	idleMs?: number | null;
 	imagePullSecretName?: string;
 	release?: string;
@@ -412,9 +414,9 @@ export async function prepareMaintenancePod(
 	signal: AbortSignal,
 ) {
 	const pod = await provisionMaintenancePod(client, options, signal);
-	const evidence = options.maintenanceAcsNetworkEvidence;
+	const evidenceInput = options.maintenanceAcsNetworkEvidence;
 	if (
-		evidence &&
+		evidenceInput !== undefined &&
 		options.placement?.compute === "acs" &&
 		observedComputeInstanceIdV1("acs", pod.metadata?.annotations)
 	) {
@@ -424,6 +426,17 @@ export async function prepareMaintenancePod(
 			client.read("ServiceAccount", "agent-infra-worker"),
 			client.list<V1NetworkPolicy>("NetworkPolicy", ""),
 		]);
+		const proofs = Array.isArray(evidenceInput)
+			? evidenceInput
+			: [evidenceInput];
+		const matching = proofs.filter((proof) =>
+			proof.observation.pods.some(
+				(p) => p.role === "maintenance" && p.node === pod.spec?.nodeName,
+			),
+		);
+		const [evidence] = matching;
+		if (!evidence || matching.length !== 1)
+			throw new Error("ACS maintenance node has no unique isolation evidence");
 		const sample = verifiedMaintenanceAcsSampleV1(evidence, Date.now());
 		const selected = policies.filter((policy) =>
 			labelsSatisfySelectorV1(
