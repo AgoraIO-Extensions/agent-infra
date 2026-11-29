@@ -347,6 +347,46 @@ async function bounded<T>(
 	}
 }
 
+function nativeToolTemplateForRoute(
+	purpose: "business" | "control",
+	workload: WorkloadReconciliationStateV1 | null,
+	original: SessionSandboxRuntimeStateV1["controlSource"],
+): "claude" | "codex" | "pi" | undefined {
+	if (purpose === "control" && original) {
+		if (!original.policy || !original.modelProjection) return;
+		// The resolver verified this original Service against its stored deployment.
+		// Old allocations without a model projection cannot attest native tool events.
+		try {
+			const projection = validateRuntimeModelProjectionV4(
+				original.modelProjection,
+			);
+			const binding = projection.standardTemplateBinding;
+			if (
+				projection.agentId === original.sandbox.agentId &&
+				projection.configurationRevision ===
+					original.policy.configurationRevision &&
+				binding.imageDigest === original.policy.imageDigest &&
+				(binding.driver === "codex" ||
+					binding.driver === "claude" ||
+					(binding.driver === "pi" && binding.transport === "paseo-sdk-pod"))
+			)
+				return binding.driver;
+		} catch {
+			// Other control operations can still use the verified route.
+		}
+		return;
+	}
+	const source = (
+		purpose === "control" ? workload?.verified : workload?.candidate
+	)?.configuration.source;
+	if (
+		source?.kind === "standard" &&
+		(source.templateId === "codex" || source.templateId === "claude")
+	)
+		return source.templateId;
+	return nativeToolTemplate(workload) === "pi" ? "pi" : undefined;
+}
+
 /** Trusted in-process authorization context is never serialized as an Execution Grant. */
 export function createConversationRuntimeV2(
 	options: ConversationRuntimeOptionsV2,
@@ -772,9 +812,14 @@ export function createConversationRuntimeV2(
 		)
 			unavailable("RUNTIME_ROUTE_STALE");
 		authority = afterTargetRoute.authority;
+		const nativeToolTemplate = nativeToolTemplateForRoute(
+			authority.purpose,
+			afterTargetRoute.record.workload,
+			state.sandboxResource?.controlSource,
+		);
 		const client = createWorkerRuntimeHostClientV3({
 			...postTarget,
-			nativeToolTemplate: nativeToolTemplate(afterTargetRoute.record.workload),
+			nativeToolTemplate,
 			fetch: options.fetch,
 		});
 		const base = {
@@ -801,6 +846,7 @@ export function createConversationRuntimeV2(
 			state: structuredClone(state) as ConversationRuntimeStateV2,
 			authority,
 			client,
+			nativeToolTemplate,
 			base,
 			target: postTarget,
 			route: structuredClone(afterTargetRoute.record),
@@ -1071,7 +1117,7 @@ export function createConversationRuntimeV2(
 						},
 					}
 				: {}),
-			nativeToolTemplate: nativeToolTemplate(prepared.route.workload),
+			nativeToolTemplate: prepared.nativeToolTemplate,
 			fetch: options.fetch,
 			verifyGrant: signV4.verify,
 			verifyGrantV5: signV4.verifyV5,

@@ -92,15 +92,27 @@ export function cluster({ enforce = true, leakNonWorker = false } = {}) {
 			},
 		});
 		const template = document.spec.template;
+		const compute =
+			template.metadata.labels["alibabacloud.com/acs"] === "true"
+				? "acs"
+				: "eci";
 		put("pod", {
 			metadata: {
 				name: `${document.metadata.name}-pod`,
 				labels: { ...template.metadata.labels, "pod-template-hash": "abc" },
+				annotations: {
+					...template.metadata.annotations,
+					[compute === "acs"
+						? "alibabacloud.com/instance-id"
+						: "k8s.aliyun.com/eci-instance-id"]: `${compute}-probe${counter}`,
+				},
 				ownerReferences: [{ kind: "ReplicaSet", uid: replicaSet.metadata.uid }],
 			},
 			spec: {
 				...template.spec,
-				nodeName: template.spec.nodeSelector["kubernetes.io/hostname"],
+				nodeName:
+					template.spec.nodeName ??
+					template.spec.nodeSelector["kubernetes.io/hostname"],
 			},
 			status: {
 				phase: "Running",
@@ -130,6 +142,23 @@ export function cluster({ enforce = true, leakNonWorker = false } = {}) {
 	const kubectl = (args) => {
 		state.calls.push(args);
 		const [verb, resource, third] = args;
+		const workerPod = state.workers?.find(
+			(item) =>
+				item.kind === "Pod" &&
+				item.metadata?.name === (verb === "exec" ? resource : third),
+		);
+		if (verb === "exec" && workerPod) {
+			assert.deepEqual(args.slice(2), [
+				"-c",
+				"platform-worker",
+				"--",
+				"sha256sum",
+				"/app/dist/configuration.mjs",
+			]);
+			return state.mountedWorkerDigest + "  /app/dist/configuration.mjs\n";
+		}
+		if (verb === "get" && resource === "pod" && workerPod)
+			return JSON.stringify(workerPod);
 		const select = (kind) =>
 			[...objects.entries()]
 				.filter(([k]) => k.startsWith(`${kind}/`))
@@ -158,6 +187,17 @@ export function cluster({ enforce = true, leakNonWorker = false } = {}) {
 				},
 			});
 		if (resource === "nodes") return JSON.stringify({ items: nodes });
+		if (
+			resource === "validatingadmissionpolicies" ||
+			resource === "validatingadmissionpolicybindings"
+		)
+			return "";
+		if (resource === "pods,statefulsets")
+			return JSON.stringify({ items: state.sessions ?? [] });
+		if (resource === "secret" && third === "np-gate-worker-config")
+			return JSON.stringify(state.workerSecret);
+		if (resource === "pods,deployments,replicasets")
+			return JSON.stringify({ items: state.workers ?? [] });
 		if (resource === "statefulsets,deployments,jobs") {
 			// Agent-level controllers carry the production owner label; probe ones never do.
 			return JSON.stringify({ items: [] });

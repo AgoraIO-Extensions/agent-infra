@@ -9,7 +9,7 @@ import {
 	type AgentWorkloadPlacementV1,
 	agentWorkloadPlacementShapeV1,
 	agentWorkloadPodPlacementV1,
-	isEciProviderPodAnnotationV1,
+	isProviderPodAnnotationV1,
 } from "./agent-workload-placement.js";
 import {
 	type WorkerKubernetesClientV1,
@@ -254,12 +254,7 @@ export function assertMaintenancePodCompute(
 	const eci = annotations?.[eciKey] ?? "";
 	const instance = annotations?.["alibabacloud.com/instance-id"];
 	if (
-		!isEciProviderPodAnnotationV1(
-			placement.architecture,
-			pod.spec,
-			eciKey,
-			eci,
-		) ||
+		!isProviderPodAnnotationV1(placement.architecture, pod.spec, eciKey, eci) ||
 		(instance !== undefined && instance !== eci)
 	)
 		throw new Error(
