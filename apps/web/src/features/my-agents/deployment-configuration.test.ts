@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createClient } from "../../pilot/generated-v2/client/index.js";
 import {
@@ -14,6 +14,7 @@ import {
 import { deploymentConfiguration } from "./test-fixtures.js";
 
 describe("loadDeploymentConfiguration", () => {
+	afterEach(() => vi.useRealTimers());
 	const legacyPath = "/api/v2/deployment/configuration";
 	const path = "/api/v3/deployment/configuration";
 	function readDirectory(respond: (path: string) => Response) {
@@ -26,24 +27,62 @@ describe("loadDeploymentConfiguration", () => {
 		);
 	}
 
-	it("reads the current template browser result from the V3 directory", async () => {
-		const current = {
-			...deploymentConfiguration,
-			schemaVersion: 3,
-			templates: deploymentConfiguration.templates.map((template) => ({
-				...template,
-				browser: { status: "available", operations: ["observe", "files"] },
-			})),
-		};
+	const current = {
+		...deploymentConfiguration,
+		schemaVersion: 3,
+		templates: deploymentConfiguration.templates.map((template) => ({
+			...template,
+			browser: { status: "available", operations: ["observe", "files"] },
+		})),
+	};
+	const serverTime = Date.UTC(2026, 1, 2);
+	const headers = {
+		Date: new Date(serverTime).toUTCString(),
+		Expires: new Date(serverTime + 10_000).toUTCString(),
+	};
+
+	it("expires browser evidence from request start even with delayed delivery and different clocks", async () => {
+		const localStart = Date.UTC(2042, 4, 6);
+		vi.useFakeTimers({ now: localStart });
 		expect(
-			await readDirectory((url) =>
-				Response.json(url === path ? current : deploymentConfiguration),
-			),
+			await readDirectory((url) => {
+				vi.advanceTimersByTime(3500);
+				return Response.json(url === path ? current : deploymentConfiguration, {
+					headers,
+				});
+			}),
 		).toEqual({
 			kind: "ready",
 			configuration: current,
+			browserRefreshAt: localStart + 10_000,
 		});
 	});
+
+	it.each([
+		{},
+		{ ...headers, Date: "0" },
+		{ ...headers, Expires: "bad date" },
+		{ ...headers, Expires: headers.Date },
+	])(
+		"withholds positive rows without a usable evidence lifetime",
+		async (invalid) => {
+			vi.useFakeTimers({ now: Date.UTC(2042, 4, 6) });
+			const state = await readDirectory(() =>
+				Response.json(current, { headers: invalid as HeadersInit }),
+			);
+			const result = projectDeploymentConfiguration(
+				state,
+				undefined,
+				false,
+			).configuration;
+			expect(result.status).toBe("populated");
+			expect(result.modelCatalog).toEqual(current.modelCatalog);
+			expect(result.templates[0]).toMatchObject({
+				templateId: "codex",
+				browser: { status: "unavailable", reason: "unknown" },
+			});
+		},
+	);
 
 	it("uses the legacy directory when the V3 route is absent", async () => {
 		const requests: string[] = [];

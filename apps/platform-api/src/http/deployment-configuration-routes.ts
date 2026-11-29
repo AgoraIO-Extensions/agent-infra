@@ -31,27 +31,48 @@ export function registerDeploymentConfigurationRoutes(
 				);
 				if (version === 2) return context.json(choices);
 				const browsers = await dependencies.readBrowsers?.();
+				const now = Date.now();
+				let earliestExpiry = Number.POSITIVE_INFINITY;
+				const templates = choices.templates.map((template) => {
+					const browser = browsers?.get(template.templateId);
+					if (browser?.status === "available") {
+						if (browser.validUntil <= now)
+							return {
+								...template,
+								browser: { status: "stale", reason: "expired" },
+							};
+						earliestExpiry = Math.min(earliestExpiry, browser.validUntil);
+						return {
+							...template,
+							browser: {
+								status: browser.status,
+								operations: browser.operations,
+							},
+						};
+					}
+					return {
+						...template,
+						browser: browser ?? {
+							status: "not_configured",
+							reason:
+								template.readiness?.state === "unregistered"
+									? "unregistered"
+									: "missing_receipt",
+						},
+					};
+				});
 				context.header("Cache-Control", "no-store");
+				if (Number.isFinite(earliestExpiry)) {
+					// HTTP dates have second precision. Round down the remaining lifetime.
+					const lifetime = Math.floor((earliestExpiry - now) / 1000) * 1000;
+					context.header("Date", new Date(now).toUTCString());
+					context.header("Expires", new Date(now + lifetime).toUTCString());
+				}
 				return context.json(
 					DeploymentConfigurationProjectionV3Schema.parse({
 						...choices,
 						schemaVersion: 3,
-						templates: choices.templates.map((template) => {
-							const browser = browsers?.get(template.templateId);
-							return {
-								...template,
-								browser:
-									browser?.status === "available"
-										? { status: browser.status, operations: browser.operations }
-										: (browser ?? {
-												status: "not_configured",
-												reason:
-													template.readiness?.state === "unregistered"
-														? "unregistered"
-														: "missing_receipt",
-											}),
-							};
-						}),
+						templates,
 					}),
 				);
 			} catch {

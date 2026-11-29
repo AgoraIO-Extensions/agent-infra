@@ -755,6 +755,11 @@ describe("authenticated Workload Runtime probe", () => {
 				fetch: async (url, init) => app.request(String(url), init),
 			});
 			const baseUrl = `http://sandbox-${sandboxId}.${workloadTestPolicy.namespace}.svc:${base.manifest.service.port}`;
+			const browserRelease = {
+				kind: "standard" as const,
+				validUntil: 4_102_444_800_000,
+				...(scope === "session" ? { candidateUserId: "user-owner" } : {}),
+			};
 			// A cold Session launch takes longer than the 10s Agent probe.
 			using deadlines = vi.spyOn(AbortSignal, "timeout");
 			await expect(
@@ -763,6 +768,7 @@ describe("authenticated Workload Runtime probe", () => {
 					...(scope === "session"
 						? { baseUrl, sessionSandboxId: sandboxId }
 						: {}),
+					browserRelease,
 					browserBinding: browserProbe.binding,
 					manifest: {
 						...base.manifest,
@@ -784,6 +790,7 @@ describe("authenticated Workload Runtime probe", () => {
 			).toHaveLength(2);
 			expect(assembled).toEqual({
 				declaration: browserDeclaration,
+				browserRelease,
 				binding: browserProbe.binding,
 				manifestDigest: base.imageDigest,
 				probe: browserProbe,

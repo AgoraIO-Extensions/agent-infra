@@ -26,6 +26,7 @@ export type DeploymentConfigurationState =
 	| {
 			kind: "ready";
 			configuration: DeploymentConfiguration;
+			browserRefreshAt?: number;
 	  }
 	| {
 			kind: "unavailable";
@@ -60,15 +61,44 @@ export const unavailableDeploymentConfiguration: DeploymentConfigurationProjecti
 		templates: [],
 	};
 
+function httpDate(value: string | null) {
+	const date = Date.parse(value ?? "");
+	return Number.isFinite(date) && new Date(date).toUTCString() === value
+		? date
+		: Number.NaN;
+}
+
+function currentBrowserConfiguration(
+	state: Extract<DeploymentConfigurationState, { kind: "ready" }>,
+): DeploymentConfiguration {
+	const configuration = state.configuration;
+	if (
+		configuration.schemaVersion !== 3 ||
+		(state.browserRefreshAt ?? 0) > Date.now()
+	)
+		return configuration;
+	return {
+		...configuration,
+		templates: configuration.templates.map((row) =>
+			row.browser.status === "available"
+				? {
+						...row,
+						browser: { status: "unavailable", reason: "unknown" } as const,
+					}
+				: row,
+		),
+	};
+}
+
 export function projectDeploymentConfiguration(
 	state: DeploymentConfigurationState | undefined,
-	error: unknown,
-	isError: boolean,
+	error?: unknown,
+	isError = false,
 ) {
 	return {
 		configuration:
 			!isError && state?.kind === "ready"
-				? state.configuration
+				? currentBrowserConfiguration(state)
 				: unavailableDeploymentConfiguration,
 		retryable: isError
 			? isRetryableDeploymentConfigurationError(error)
@@ -106,6 +136,7 @@ export async function loadDeploymentConfiguration(
 		responseStyle: "fields" as const,
 		throwOnError: false as const,
 	};
+	const startedAt = Date.now();
 	let result =
 		version === 3
 			? await getDeploymentConfigurationV3(options)
@@ -124,9 +155,24 @@ export async function loadDeploymentConfiguration(
 			? DeploymentConfigurationProjectionV3Schema
 			: DeploymentConfigurationProjectionV2Schema;
 	const parsed = schema.safeParse(result.data);
-	return parsed.success
-		? { kind: "ready", configuration: parsed.data }
-		: unavailable({ retryable: false });
+	if (!parsed.success) return unavailable({ retryable: false });
+	const configuration = parsed.data;
+	if (
+		configuration.schemaVersion === 3 &&
+		configuration.templates.some((row) => row.browser.status === "available") &&
+		result.response
+	) {
+		const ttl =
+			httpDate(result.response.headers.get("Expires")) -
+			httpDate(result.response.headers.get("Date"));
+		if (Number.isFinite(ttl))
+			return {
+				kind: "ready",
+				configuration,
+				browserRefreshAt: startedAt + Math.max(0, ttl),
+			};
+	}
+	return { kind: "ready", configuration };
 }
 
 /**

@@ -5,8 +5,10 @@ import { discoverRuntimeBrowserCapabilityV1 } from "@agent-infra/agent-runtime";
 import { MultiServiceManifestDocumentV1Schema } from "@agent-infra/contracts/pilot";
 import {
 	type BrowserCapabilityBindingV1,
+	BrowserCapabilityBindingV1Schema,
 	BrowserCapabilityProjectionV1Schema,
 	RuntimeCapabilitiesV1Schema,
+	type WorkloadReadinessRequestV1,
 } from "@agent-infra/contracts/runtime";
 import {
 	type AgentWorkloadDesiredV1,
@@ -61,6 +63,10 @@ import {
 import type { V1Secret, V1StatefulSet } from "@kubernetes/client-node";
 import { parseAllDocuments } from "yaml";
 import { composeSingleImageAgentWorkloadDesiredV1 } from "./agent-workload-desired.js";
+import {
+	type ReadStandardBrowserRelease,
+	workloadBrowserRelease,
+} from "./browser-release-admission.js";
 import { validateCodexSessionExecutorPolicyV1 } from "./codex-session-executor.js";
 import {
 	type WorkerKubernetesClientV1,
@@ -111,6 +117,10 @@ import type {
 } from "./workspace-snapshot-materializer.js";
 import type { WorkspaceSnapshotObservationCallbackV1 } from "./workspace-snapshot-observation.js";
 import { writeWorkspaceSnapshotSecretV1 } from "./workspace-snapshot-secret.js";
+
+type SessionBrowserScope = BrowserCapabilityBindingV1 & {
+	readonly sessionUserId?: string;
+};
 
 export type WorkloadBrowserBindingResolverV1 = (input: {
 	readonly agentId: string;
@@ -178,6 +188,7 @@ export interface WorkloadRuntimeOptionsV1 {
 	readonly fetch?: typeof fetch;
 	/** Deployment-owned Session binding for the current Browser Sandbox. */
 	readonly browserBinding?: WorkloadBrowserBindingResolverV1;
+	readonly readStandardBrowserRelease?: ReadStandardBrowserRelease;
 	/** Server-derived snapshot projection; request/runtime/annotation inputs are never accepted. */
 	readonly workspaceSnapshotProjection?: WorkspaceSnapshotPodProjectionV1;
 	readonly onWorkspaceSnapshot?: WorkspaceSnapshotObservationCallbackV1;
@@ -213,6 +224,7 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly manifest: AgentWorkloadDesiredV1["runtimeManifest"];
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
+		readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
 		readonly browserBinding?: {
 			readonly agentId: string;
 			readonly sessionId: string;
@@ -767,7 +779,7 @@ export function createWorkloadRuntimeV1(
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	observeSession(
 		state: WorkloadReconciliationStateV1,
-		browserBinding: BrowserCapabilityBindingV1,
+		browserBinding: SessionBrowserScope,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	/**
 	 * 排空路径轻量路由复核：缓存命中时跳过签名 readiness，仅核对 Kubernetes
@@ -781,7 +793,7 @@ export function createWorkloadRuntimeV1(
 	 */
 	observeForDrain(
 		state: WorkloadReconciliationStateV1,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 } {
 	if (!Array.isArray(options.templateModelBindings))
@@ -957,7 +969,7 @@ export function createWorkloadRuntimeV1(
 		state?: Pick<WorkloadReconciliationStateV1, "candidate">,
 		purpose: "authorize" | "cleanup" = "authorize",
 		connectionConsumerControl = false,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
 		/**
 		 * 签名 readiness 的复用与记录（#1889）：`reuse` 对本次观测到的 Pod 返回
 		 * true 时跳过签名 readiness；完整探测通过时以该 Pod 调用 `passed`。
@@ -1115,8 +1127,11 @@ export function createWorkloadRuntimeV1(
 								capabilities: { ...manifest.capabilities, browser: undefined },
 							}
 						: manifest;
+				const { sessionUserId, ...sessionBinding } = browserBinding ?? {};
 				const resolvedBrowserBinding =
-					browserBinding ??
+					(browserBinding
+						? BrowserCapabilityBindingV1Schema.parse(sessionBinding)
+						: undefined) ??
 					(probeManifest.capabilities?.browser && options.browserBinding
 						? options.browserBinding({
 								agentId: desired.agentId,
@@ -1126,6 +1141,14 @@ export function createWorkloadRuntimeV1(
 								manifest: probeManifest,
 							})
 						: undefined);
+				const browserRelease = await workloadBrowserRelease(
+					options.readStandardBrowserRelease,
+					state?.candidate.configuration.source,
+					desired.imageDigest,
+					standardTemplateBinding,
+					probeManifest.capabilities?.browser,
+					sessionUserId,
+				);
 				const timer = setTimeout(() => controller.abort(), 10_000);
 				let probe: Awaited<
 					ReturnType<WorkloadRuntimeOptionsV1["probeRuntime"]>
@@ -1139,6 +1162,7 @@ export function createWorkloadRuntimeV1(
 							imageDigest: desired.imageDigest,
 							baseUrl,
 							manifest: probeManifest,
+							...(browserRelease ? { browserRelease } : {}),
 							...(resolvedBrowserBinding
 								? { browserBinding: resolvedBrowserBinding }
 								: {}),
@@ -1654,7 +1678,7 @@ export function createWorkloadRuntimeV1(
 
 	async function observe(
 		state: WorkloadReconciliationStateV1,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
 		reconciliationObservation = false,
 		reconcileCertificateState = true,
 	) {
@@ -1795,7 +1819,7 @@ export function createWorkloadRuntimeV1(
 	 */
 	async function observeForDrain(
 		state: WorkloadReconciliationStateV1,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
 	) {
 		const binding = readinessBinding(state);
 		const pass =

@@ -18,6 +18,7 @@ export type BrowserReleaseTemplateBindingV1 = {
 	readonly templateId: string;
 	readonly imageDigest: string;
 	readonly modelBinding?: {
+		readonly templateId: string;
 		readonly driver: "codex" | "claude" | "acp" | "pi";
 		readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
 		readonly imageDigest: string;
@@ -57,6 +58,15 @@ async function roleFile(moduleUrl: string, name: string) {
 	return bytes;
 }
 
+async function optionalRoleFile(moduleUrl: string, name: string) {
+	try {
+		return await roleFile(moduleUrl, name);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
 function templateBrowserStatus(
 	template: BrowserReleaseTemplateBindingV1,
 	receipt: unknown,
@@ -67,7 +77,8 @@ function templateBrowserStatus(
 ): AdoptedTemplateBrowserV1 {
 	const binding = template.modelBinding;
 	const name = binding?.driver === "acp" ? "opencode" : binding?.driver;
-	if (!name || !binding) return mismatch;
+	if (!binding || !name || binding.templateId !== template.templateId)
+		return mismatch;
 	if (
 		browserConformanceTemplates.some(
 			(id) => id === template.templateId && id !== name,
@@ -145,28 +156,21 @@ export function createDeploymentBrowserReader(
 		const fill = (status: AdoptedTemplateBrowserV1) =>
 			new Map(templates.map((template) => [template.templateId, status]));
 		if (!templates.length) return rows;
-		let adoptionBytes: Buffer;
 		try {
-			adoptionBytes = await roleFile(
+			const adoptionBytes = await optionalRoleFile(
 				moduleUrl,
 				"browser-conformance-adoption.json",
 			);
-		} catch (error) {
-			return fill(
-				(error as NodeJS.ErrnoException).code === "ENOENT"
-					? missing
-					: unreadable,
-			);
-		}
-		try {
+			if (!adoptionBytes) return fill(missing);
 			const input = BrowserReleaseAdoptionV1Schema.safeParse(
 				JSON.parse(adoptionBytes.toString("utf8")),
 			);
 			if (!input.success) return fill(mismatch);
 			const [receiptBytes, releaseBytes] = await Promise.all([
-				roleFile(moduleUrl, "browser-conformance-receipt.json"),
+				optionalRoleFile(moduleUrl, "browser-conformance-receipt.json"),
 				roleFile(moduleUrl, "browser-deployment-release.json"),
 			]);
+			if (!receiptBytes) return fill(missing);
 			if (hash(receiptBytes) !== input.data.receiptSha256)
 				return fill(mismatch);
 			const receipt: unknown = JSON.parse(receiptBytes.toString("utf8"));

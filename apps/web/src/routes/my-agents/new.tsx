@@ -18,10 +18,12 @@ export const Route = createFileRoute("/my-agents/new")({
 function NewAgentApplicationRoute() {
 	const session = useBrowserSession();
 	const submission = useAgentApplicationSubmission();
-	// 部署状态说明与提交拦截按当前读取结果（N12-01）；读取失败时模型端点与模型的显示名沿用最近一次读到的
-	// 目录（#3418 N14-06）。
-	const { query: deployment, shown: shownDeployment } =
-		useShownDeploymentConfiguration(3);
+	// 提交按当前读取结果校验（N12-01）；已选模板与模型的显示名可沿用上次读到的目录。
+	const {
+		query: deployment,
+		shown: shownDeployment,
+		current: currentDeployment,
+	} = useShownDeploymentConfiguration(3);
 	if (deployment.isPending) {
 		return (
 			<main className="platform-content management-content">
@@ -35,11 +37,11 @@ function NewAgentApplicationRoute() {
 	const {
 		configuration: deploymentConfiguration,
 		retryable: deploymentConfigurationRetryable,
-	} = projectDeploymentConfiguration(
-		deployment.data,
-		deployment.error,
-		deployment.isError,
-	);
+	} = projectDeploymentConfiguration(currentDeployment);
+	const lastRead =
+		shownDeployment?.kind === "ready"
+			? shownDeployment.configuration
+			: undefined;
 	const error =
 		submission.isError && submission.error instanceof Error
 			? submission.error
@@ -66,11 +68,8 @@ function NewAgentApplicationRoute() {
 				submitting={submission.isPending}
 				deploymentConfiguration={deploymentConfiguration}
 				deploymentConfigurationRetryable={deploymentConfigurationRetryable}
-				lastReadModelEndpoints={
-					shownDeployment?.kind === "ready"
-						? shownDeployment.configuration.modelCatalog.endpoints
-						: undefined
-				}
+				lastReadTemplates={lastRead?.templates}
+				lastReadModelEndpoints={lastRead?.modelCatalog.endpoints}
 				onRefreshDeploymentConfiguration={() => void deployment.refetch()}
 				refreshingDeploymentConfiguration={deployment.isFetching}
 			/>

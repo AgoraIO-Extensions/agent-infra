@@ -1082,6 +1082,12 @@ async function prepareCoreSdkSession(
 	let probedOperations = declaration.operations;
 	let sessionCore: "passed" | "failed" = "passed";
 	let browserAvailable = true;
+	const candidateRelease = {
+		kind: "standard" as const,
+		validUntil: Date.now() + 60_000,
+		candidateUserId: claim.sandbox.principal.id,
+	};
+	const readStandardBrowserRelease = vi.fn(async () => candidateRelease);
 	const probeRuntime = vi.fn<WorkloadRuntimeOptionsV1["probeRuntime"]>(
 		async (input) => {
 			if (!input.sessionSandboxId)
@@ -1119,6 +1125,7 @@ async function prepareCoreSdkSession(
 		workload: {
 			...f.options,
 			probeRuntime,
+			readStandardBrowserRelease,
 			policy,
 			client: { ...f.client, namespace },
 			templateModelBindings: [projection.standardTemplateBinding],
@@ -1159,12 +1166,29 @@ async function prepareCoreSdkSession(
 	expect(businessTarget.piBrowserFacts).toBe(
 		driver === "pi" ? true : undefined,
 	);
+	expect(businessTarget.serviceToken).toBe(
+		sessionSandboxServiceTokenV1(
+			sessionSandboxDeploymentTokenFixture,
+			namespace,
+			claim.sandbox.sandboxId,
+		),
+	);
 	if (driver === "pi") {
+		expect(readStandardBrowserRelease).toHaveBeenCalledWith(
+			{
+				templateId: configuration.source.templateId,
+				imageDigest: deployment.imageDigest,
+				modelBinding: projection.standardTemplateBinding,
+				browserDeclaration: declaration,
+			},
+			claim.sandbox.principal.id,
+		);
 		expect(probeRuntime).toHaveBeenCalledWith(
 			expect.objectContaining({
 				sessionSandboxId: claim.sandbox.sandboxId,
 				baseUrl: businessTarget.baseUrl,
 				fence: claim.resourceFence,
+				browserRelease: candidateRelease,
 				browserBinding: {
 					agentId: claim.sandbox.agentId,
 					sessionId: claim.sandbox.sessionId,
@@ -1195,13 +1219,6 @@ async function prepareCoreSdkSession(
 		});
 		return;
 	}
-	expect(businessTarget.serviceToken).toBe(
-		sessionSandboxServiceTokenV1(
-			sessionSandboxDeploymentTokenFixture,
-			namespace,
-			claim.sandbox.sandboxId,
-		),
-	);
 	expect(businessTarget).not.toHaveProperty("corePodAdmission");
 	expect(legacyAdmission).not.toHaveBeenCalled();
 	const resolver = createProductionConversationRuntimeResolverV2({

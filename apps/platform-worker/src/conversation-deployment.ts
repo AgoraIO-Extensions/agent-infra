@@ -50,6 +50,7 @@ import type {
 	V1Service,
 	V1ServicePort,
 } from "@kubernetes/client-node";
+import { workloadBrowserRelease } from "./browser-release-admission.js";
 import {
 	sessionExecutorAttestationSecretKeyV1,
 	sessionExecutorBindingSecretKeyV1,
@@ -516,7 +517,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				deployment.runtimeManifest.interactionMode !== "platform-adapter"
 			)
 				throw new Error();
-			let sessionBrowserBinding: BrowserCapabilityBindingV1 | undefined;
+			let sessionBrowserBinding:
+				| (BrowserCapabilityBindingV1 & { sessionUserId?: string })
+				| undefined;
 			if (input.purpose === "business" && input.conversationId) {
 				const sandboxResource = input.sandboxResource;
 				if (
@@ -538,6 +541,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				)
 					throw new Error();
 				sessionBrowserBinding = {
+					...(sandboxResource.sandbox.principal.kind === "user"
+						? { sessionUserId: sandboxResource.sandbox.principal.id }
+						: {}),
 					agentId: input.agentId,
 					sessionId: input.conversationId,
 					sessionGeneration: sandboxResource.sandbox.generation,
@@ -755,6 +761,16 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					input.command === "turn.submit" &&
 					input.reuseSignedReadiness !== true
 				) {
+					const { sessionUserId, ...browserBinding } = sessionBrowserBinding;
+					const browserRelease = await workloadBrowserRelease(
+						workload.readStandardBrowserRelease,
+						state.candidate.configuration.source,
+						deployment.imageDigest,
+						validateRuntimeModelProjectionV4(state.candidate.modelProjection)
+							.standardTemplateBinding,
+						piBrowser,
+						sessionUserId,
+					);
 					const probe = await workload.probeRuntime({
 						agentId: input.agentId,
 						workloadRevision: deployment.workloadRevision,
@@ -763,7 +779,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						baseUrl: target.baseUrl,
 						manifest: deployment.runtimeManifest,
 						sessionSandboxId: sandboxResource.sandbox.sandboxId,
-						browserBinding: sessionBrowserBinding,
+						browserBinding,
+						...(browserRelease ? { browserRelease } : {}),
 						signal: input.signal,
 					});
 					if (probe.core !== "passed") throw new Error();
@@ -781,7 +798,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							},
 						);
 						if (
-							!isDeepStrictEqual(evidence.binding, sessionBrowserBinding) ||
+							!isDeepStrictEqual(evidence.binding, browserBinding) ||
 							!("operations" in capability) ||
 							capability.provenance.imageDigest !== deployment.imageDigest ||
 							!(["navigate", "observe", "interact"] as const).some((op) =>
