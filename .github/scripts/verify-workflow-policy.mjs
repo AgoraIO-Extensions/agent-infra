@@ -431,7 +431,10 @@ export function validateWorkflowDocuments(workflows) {
     sameObject(step.with, {name, path, "if-no-files-found": "error"});
   const planInputs = preview?.on?.workflow_dispatch?.inputs ?? {};
   if (Object.keys(preview?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,source_sha" ||
+      preview["run-name"] !== "preview-images | ${{ inputs.slot || 'p1' }}" ||
+      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,slot,source_sha" ||
+      !sameObject(planInputs.slot && { type: planInputs.slot.type, required: planInputs.slot.required, default: planInputs.slot.default, options: planInputs.slot.options },
+        { type: "choice", required: true, default: "p1", options: ["p1", "p2", "p3", "p4", "p5"] }) ||
       ["branch", "source_sha"].some((name) => planInputs[name]?.type !== "string" || planInputs[name]?.required !== true) ||
       ["parent_run_id", "parent_attempt"].some((name) => planInputs[name]?.type !== "string" || (planInputs[name]?.required ?? false) !== false || planInputs[name]?.default !== undefined) ||
       !sameObject(preview?.permissions, {contents: "read"}) ||

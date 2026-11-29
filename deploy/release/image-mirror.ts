@@ -62,7 +62,7 @@ export function validatePublicationRun(run: any, id: string, attempt: string) {
 export function validateCompletedPreviewRun(run: any, id: string, attempt: string) {
 	validateCompletedRun(run, id, attempt);
 	assert(hasWorkflowPath(run, previewWorkflow) && run.event === "workflow_dispatch" &&
-		run.head_branch === "main" && typeof run.head_sha === "string" && /^[a-f0-9]{40}$/u.test(run.head_sha) && run.display_title === "preview-images | p1",
+		run.head_branch === "main" && typeof run.head_sha === "string" && /^[a-f0-9]{40}$/u.test(run.head_sha) && typeof run.display_title === "string" && /^preview-images \| p[1-5]$/u.test(run.display_title),
 		"MIRROR_RUN_UNTRUSTED");
 	return run.head_sha as string;
 }
@@ -73,7 +73,7 @@ export function validatePreviewRun(run: any, id: string, attempt: string) {
 }
 
 type GitHubApi = (path: string, paginate?: boolean) => any;
-type PreviewRun = { id: number; run_attempt: number; head_sha: string; run_started_at: string; status: string; conclusion: string };
+type PreviewRun = { display_title: string; id: number; run_attempt: number; head_sha: string; run_started_at: string; status: string; conclusion: string };
 type PreviewJob = {
 	id: number; run_id: number; run_attempt: number; head_sha: string; name: string;
 	status: string; conclusion: string | null; started_at: string; completed_at: string | null;
@@ -157,7 +157,7 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 		return JSON.parse(await readReceipt(prefix + attempt, file));
 	}
 	const source = await producedReceipt(producers.planAttempt, "preview-source-", "preview-source.json");
-	assert(source.slot === "p1" && source.mainSha === run.head_sha && /^[a-f0-9]{40}$/u.test(source.sourceSha) &&
+	assert(typeof source.slot === "string" && run.display_title === "preview-images | " + source.slot && source.mainSha === run.head_sha && /^[a-f0-9]{40}$/u.test(source.sourceSha) &&
 		/^[a-f0-9]{40}$/u.test(source.branchTipSha), "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	const images: MirrorImage[] = [];
 	for (const { name, attempt } of producers.builds) {

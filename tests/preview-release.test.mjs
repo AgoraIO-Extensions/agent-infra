@@ -42,6 +42,7 @@ const at = (minute, second = 0) =>
 const dispatchBody = {
 	ref: "main",
 	inputs: {
+		slot: "p1",
 		branch: "feature/p1",
 		source_sha: sha,
 		parent_run_id: "51",
@@ -352,6 +353,25 @@ test("a protected deploy dispatches one prepare run and writes three GHCR manife
 			pi: image("agent-runtime-pi"),
 		}),
 	});
+});
+
+test("the parent selects, dispatches and verifies the build for its own slot", async (t) => {
+	const f = fixture(t);
+	writeFileSync(
+		f.env.GITHUB_EVENT_PATH,
+		JSON.stringify({ inputs: { ...f.inputs, slot: "p3" } }),
+	);
+	f.previousPrepare();
+	f.prepare.display_title = "preview-images | p3";
+	f.files.get(f.prepareArtifacts[0].id).value.slot = "p3";
+	await f.execute();
+	assert.deepEqual(f.dispatches, [
+		{ ...dispatchBody, inputs: { ...dispatchBody.inputs, slot: "p3" } },
+	]);
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).slot, "p3");
+	assert.equal(JSON.parse(readFileSync(f.output)).source.sha, sha);
+	f.files.get(f.prepareArtifacts[0].id).value.slot = "p1";
+	await assert.rejects(f.execute(), /PREVIEW_PLAN_INVALID/);
 });
 
 test("the parent keeps its trigger main when the selected child executes a later main", async (t) => {
@@ -1147,6 +1167,17 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	assert.equal(readPaths.length, 4);
 	assert.throws(recover, /EEXIST/);
 	rmSync(output);
+	writeFileSync(
+		f.env.GITHUB_EVENT_PATH,
+		JSON.stringify({ inputs: { command: "accept", slot: "p5" } }),
+	);
+	assert.throws(recover, /PREVIEW_INSTALLED_PRODUCER_INVALID/);
+	run.display_title = "deploy-preview | p5 | deploy";
+	recover();
+	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
+	rmSync(output);
+	run.display_title = "deploy-preview | p1 | deploy";
+	writeFileSync(f.env.GITHUB_EVENT_PATH, JSON.stringify({ inputs: f.inputs }));
 	const row = artifacts[0];
 	for (const [target, key, invalid] of [
 		[state, "sourceRun", state.sourceRun.replace(repository, "foreign/repo")],
