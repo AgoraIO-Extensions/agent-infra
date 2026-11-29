@@ -684,24 +684,21 @@ it("keeps final and control replies outside the 85 progress frame budget", async
 	expect(frames).toHaveLength(87);
 	expect(frames.at(-1)).toBe(true);
 }, 15_000);
-it.each([20_478, 20_479, 20_480])(
-	"preserves a %i-byte UTF-8 final after an equal cumulative update",
-	async (bytes) => {
-		const s = await setup();
-		await s.authenticate();
-		s.push();
-		await expect.poll(() => s.messages.length).toBe(1);
-		const message = s.messages[0];
-		if (!message) throw new Error("Missing admitted message");
-		const content = "中".repeat(6_826) + "x".repeat(bytes - 20_478);
-		const frames: string[] = [];
-		s.socket.on("message", (data) => {
-			const frame = JSON.parse(data.toString());
-			if (frame.cmd !== "aibot_respond_msg") return;
-			frames.push(frame.body.stream.content);
-			s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
-		});
-		const route = { scope: message, replyHandle: message.replyHandle };
+it.each([
+	{ tail: "ab", progressTail: "ab", finalTail: "ab\u200b" },
+	{ tail: "中", progressTail: "", finalTail: "中" },
+	{ tail: "中x", progressTail: "", finalTail: "中x" },
+	{ tail: "中xx", progressTail: "", finalTail: "中xx" },
+	{ tail: "😀", progressTail: "", finalTail: "😀" },
+])(
+	"sends exact UTF-8 progress and final frames for $tail after a 20,475-byte prefix",
+	async ({ tail, progressTail, finalTail }) => {
+		const s = await admitted();
+		const frames = provider(s.socket);
+		const prefix = "中".repeat(6_825);
+		const content = prefix + tail;
+		const route = { scope: s.message, replyHandle: s.message.replyHandle };
+		const id = JSON.parse(route.replyHandle).websocket.streamId;
 		await s.adapter.sender.update({
 			...route,
 			text: content,
@@ -711,9 +708,10 @@ it.each([20_478, 20_479, 20_480])(
 		expect(await s.adapter.sender.send({ ...route, text: content })).toBe(
 			"sent",
 		);
-		expect(frames[0]?.isWellFormed()).toBe(true);
-		expect(Buffer.byteLength(frames[0] ?? "")).toBeLessThanOrEqual(20_477);
-		expect(frames[1]).toBe(content);
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			{ id, content: prefix + progressTail, finish: false },
+			{ id, content: prefix + finalTail, finish: true },
+		]);
 	},
 );
 it("retains an ambiguous stream across context saturation and never falsely confirms final", async () => {
