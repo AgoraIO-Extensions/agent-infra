@@ -1861,6 +1861,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"packages/platform-core/package.json",
 		"packages/platform-core/tsdown.config.ts",
 		"packages/platform-core/src/index.ts",
+		"packages/contracts/src/workload/public-network-ranges.ts",
 		"deploy/release/image-mirror.ts",
 		"deploy/ack/source-checkout.ts",
 	];
