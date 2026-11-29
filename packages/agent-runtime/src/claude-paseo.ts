@@ -8,11 +8,14 @@ import {
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
 import { PaseoTransport } from "./paseo-transport.js";
+import { openPiPaseoBrowser, piPaseoBrowserTools } from "./pi-paseo-browser.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 export type PaseoClaudeRuntimeOptions = Pick<
 	ClaudeRuntimeDriverOptions,
 	| "path"
+	| "browserCapability"
+	| "authorizeToolAction"
 	| "configVersion"
 	| "defaultModelOptionId"
 	| "defaultReasoningLevel"
@@ -33,7 +36,14 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 		options.modelOptions.some((option) => option.credential !== undefined)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	const readCapability = () =>
+		typeof options.browserCapability === "function"
+			? options.browserCapability()
+			: options.browserCapability;
 	return SessionRuntimeDriver.open({
+		browserCapability: options.browserCapability,
+		supportsResultFiles: true,
+		sandboxReferences: true,
 		path: options.path,
 		configVersion: options.configVersion,
 		defaultModelOptionId: options.defaultModelOptionId,
@@ -69,7 +79,6 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 			);
 			if (
 				!option ||
-				session.browser ||
 				(session.nativeId && !session.nativeId.startsWith("paseo:"))
 			)
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
@@ -85,11 +94,24 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 				session.nativeId ? undefined : options.authorizeInitialModelAction,
 				authorize,
 			);
+			const browser = session.browser
+				? await openPiPaseoBrowser(
+						session,
+						readCapability,
+						options.authorizeToolAction,
+					)
+				: undefined;
 			const proxy = await openRuntimeMessagesTransport({
 				...option,
 				effort: session.selection.reasoningLevel,
 				client: "claude",
-				textOnly: true,
+				...(browser
+					? {
+							permittedClientTools: piPaseoBrowserTools(
+								browser.permit.operations,
+							),
+						}
+					: { textOnly: true }),
 				admit: session.admit,
 				openDiagnosticReceipt: session.openDiagnosticReceipt,
 				openRequest: paseoModelRequest(
@@ -104,12 +126,18 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 						await markUnknown();
 					},
 				),
+			}).catch(async (error: unknown) => {
+				await browser?.close();
+				throw error;
 			});
+			const endTurn = async () => {
+				await Promise.all([proxy.close(), browser?.close()]);
+			};
 			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
 			let transport: PaseoTransport | undefined;
 			async function close() {
 				try {
-					await proxy.close();
+					await endTurn();
 				} finally {
 					try {
 						await transport?.close();
@@ -126,6 +154,7 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 					levels: option.reasoningLevels,
 					endpoint: proxy.modelAccess.endpoint,
 					proxyToken: proxy.modelAccess.credential,
+					...(browser ? { browser: browser.permit } : {}),
 				});
 				const model = option.model;
 				const client = new PaseoTransport({
@@ -155,14 +184,15 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 				} = native;
 				return {
 					...handle,
+					reuseFor: (next: { browser?: unknown }) => !browser && !next.browser,
 					prompt: (input) =>
 						prompt(typeof input === "string" ? input.trim() : input).finally(
-							() => proxy.close(),
+							endTurn,
 						),
 					...(compact
 						? {
 								compact: (...args: Parameters<typeof compact>) =>
-									compact(...args).finally(() => proxy.close()),
+									compact(...args).finally(endTurn),
 							}
 						: {}),
 				};

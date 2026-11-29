@@ -63,7 +63,7 @@ M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 
 | 标准模板 | Platform Adapter | `driver` | 补充指令 | M1 平台能力 |
 | --- | --- | --- | --- | --- |
 | Codex | Paseo SDK Codex（Native 保留为未迁移模板的回退） | `codex` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
-| Claude | 生产默认 Claude Native，单 Agent 验收可显式选择 Paseo SDK Pod | `claude` | Registry 按传输路径声明 | SDK Pod 提供文本会话与原生命令目录。受保护的 Connection 和 Browser 工具由 Native 路径提供。 |
+| Claude | 生产默认 Claude Native，单 Agent 验收可显式选择 Paseo SDK Pod | `claude` | Registry 按传输路径声明 | SDK Pod 提供文本会话与原生命令目录。通过 Browser 准入的执行可使用 Host 网关并交付结果文件。受保护的 Connection 工具由 Native 路径提供。 |
 | OpenCode | Generic ACP | `acp` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
 | Pi | Pi RPC | `pi` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
 
@@ -77,7 +77,7 @@ Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配�
 各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。[实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
 
 Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
-Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。SDK 路径使用 Claude 的安全模式并关闭工具。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
+Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。普通文本执行使用 Claude 的安全模式并关闭工具。浏览器执行须满足[工程 Spec §11.5](./SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。Host 为该执行签发本地 HTTP MCP 网关凭据。Pod 在固定 Claude CLI 的最小模式下关闭内置工具，仅配置本次网关。模型请求按本次工具清单校验。网关在每次调用时检查会话绑定和外部操作授权，执行结束时关闭。最终回复中的报告沿会话结果文件链路交付。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
 ACK 的单 Agent 预检可记录此路径的源版本、镜像、执行与目标。四模板正式发布继续采用 Claude Native，生产原生工具的验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
 [Claude 选项](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/options.ts#L45-L91)、
 [原生 Query 装配](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/agent.ts#L4006-L4050)、
