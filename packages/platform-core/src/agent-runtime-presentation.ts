@@ -16,9 +16,8 @@ import {
 import { isPersonalApiAgentMetadataReadAllowedV1 } from "./personal-api-agent-read.js";
 import {
 	matchesVerifiedWorkloadVersionV1,
-	type WorkloadBrowserCapabilityProjectionV1,
+	type WorkloadCapabilitiesV1,
 	type WorkloadReconciliationStateV1,
-	type WorkloadSkillCapabilityV1,
 } from "./workload-reconciliation.js";
 
 /** Current explicit grants for the exact user/Agent, resolved by Store. */
@@ -110,12 +109,7 @@ export type AgentRuntimePresentationDecisionV1 =
 			readonly connectionAssociation?: {
 				readonly status: AgentConnectionAssociationStatusV1;
 			};
-			readonly capabilities:
-				| (Readonly<Record<string, boolean>> & {
-						readonly browser?: WorkloadBrowserCapabilityProjectionV1;
-						readonly skills?: readonly WorkloadSkillCapabilityV1[];
-				  })
-				| null;
+			readonly capabilities: WorkloadCapabilitiesV1 | null;
 			readonly interactionUrl: string | null;
 	  }
 	| { readonly outcome: "unavailable" | "stale" };
@@ -143,6 +137,8 @@ export interface AgentRuntimePresentationDeploymentV1 {
 }
 
 export interface AgentRuntimePresentationFactsV1 {
+	/** Public management reads include managed Runtime registration in the serving state. */
+	readonly managedRegistrationPending?: boolean;
 	readonly management: AgentManagementStateV1;
 	/** 当前配置修订：渠道与 expected 快照比较都以它为准。 */
 	readonly configuration: AgentConfigurationRecord;
@@ -290,10 +286,16 @@ export function decideAgentRuntimePresentationV1(input: {
 		return { outcome: "unavailable" };
 	const management = parseAgentManagementPortState(facts.management);
 	if (management.agentId !== input.agentId) return { outcome: "unavailable" };
+	const registrationPending =
+		management.serviceAvailability === "ready" &&
+		facts.managedRegistrationPending === true;
+	const presentedManagement = registrationPending
+		? { ...management, serviceAvailability: "updating" as const }
+		: management;
 	if (
 		facts.configuration.agentId !== input.agentId ||
 		facts.configuration.revision !== input.expected.configurationRevision ||
-		!isDeepStrictEqual(management, input.expected.management)
+		!isDeepStrictEqual(presentedManagement, input.expected.management)
 	)
 		return { outcome: "stale" };
 	const channels = facts.configuration.channels.map((channel) => ({
@@ -377,6 +379,25 @@ export function decideAgentRuntimePresentationV1(input: {
 			: foundWithoutRuntimeProjection;
 	if (browserDeclared && !state.capabilities.browser)
 		return { outcome: "unavailable" };
+	if (registrationPending) {
+		const browser = state.capabilities.browser;
+		if (!browserDeclared || !browser) return foundWithoutRuntimeProjection;
+		const unavailable =
+			browser.status === "available"
+				? {
+						schemaVersion: 1,
+						capabilityVersion: browser.capabilityVersion,
+						status: "unavailable",
+						errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
+						reason: "Managed Runtime registration is pending.",
+						retryable: true,
+					}
+				: browser;
+		return {
+			...foundWithoutRuntimeProjection,
+			capabilities: { browser: unavailable },
+		};
+	}
 	const path = deployment.route.interactionPath;
 	const pathMatchesAgent =
 		path === undefined ||
@@ -396,7 +417,7 @@ export function decideAgentRuntimePresentationV1(input: {
 		channels,
 		...connectionAssociation,
 		capabilities: state.capabilities
-			? ({
+			? {
 					...Object.fromEntries(
 						Object.entries(state.capabilities).filter(
 							([, value]) => typeof value === "boolean",
@@ -408,10 +429,7 @@ export function decideAgentRuntimePresentationV1(input: {
 					...(state.capabilities.skills
 						? { skills: state.capabilities.skills }
 						: {}),
-				} as Readonly<Record<string, boolean>> & {
-					browser?: WorkloadBrowserCapabilityProjectionV1;
-					skills?: readonly WorkloadSkillCapabilityV1[];
-				})
+				}
 			: null,
 		interactionUrl,
 	};

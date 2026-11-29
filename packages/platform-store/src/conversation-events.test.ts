@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -229,6 +230,7 @@ async function seedConversation(
 	agentId = "agent_event",
 	actorId = "actor_event",
 	channelId = "channel_event",
+	personal = false,
 ): Promise<{
 	readonly conversationId: string;
 	readonly executionId: string;
@@ -255,7 +257,7 @@ async function seedConversation(
 			 ${channelId}, 'turn_event', 'unknown', 3, 5,
 			 'authorization_event', now(), now())
 	`;
-	await seedSessionSandboxFixture(client, conversationId);
+	if (!personal) await seedSessionSandboxFixture(client, conversationId);
 	return { conversationId, executionId };
 }
 
@@ -1531,6 +1533,82 @@ describe("PostgreSQL actual operation facts and necessary audits", () => {
 	});
 });
 
+it("persists a browser confirmation only for its original actor, Session and Execution", async () => {
+	const { conversationId, executionId } = await seedConversation();
+	const opened = openEvents(`${executionId}-confirmation`);
+	const query = new PostgresConversationQueryV1({ databaseUrl });
+	const event = {
+		type: "browser.side_effect" as const,
+		confirmationId: "confirmation-1",
+		status: "pending" as const,
+		requestedAt: "2026-10-14T00:00:00.000Z",
+		expiresAt: "2026-10-14T00:05:00.000Z",
+		operation: "click",
+		targetOrigin: "https://example.test",
+		redactedTargetSummary: "提交表单",
+		binding: {
+			subjectId: "actor_event",
+			agentId: "agent_event",
+			conversationId,
+			executionId,
+			sessionGeneration: 3,
+			resourceFence: 1,
+			workloadRevision: 1,
+			imageDigest: `sha256:${"a".repeat(64)}`,
+			capabilityVersion: 1,
+			capabilityRevision: 1,
+			pageRevision: 2,
+			actionId: "action-1",
+			confirmationId: "confirmation-1",
+			operationRef: "operation-1",
+			attemptRef: "attempt-1",
+		},
+	};
+	try {
+		const command = eventInput(conversationId, executionId);
+		await expect(
+			opened.events.persist({ ...command, event }),
+		).resolves.toMatchObject({ outcome: "accepted" });
+		for (const changed of [
+			{ subjectId: "other" },
+			{ agentId: "other" },
+			{ conversationId: "other" },
+			{ executionId: "other" },
+			{ sessionGeneration: 4 },
+			{ resourceFence: 6 },
+		]) {
+			await expect(
+				opened.events.persist({
+					...eventInput(conversationId, executionId, "foreign_confirmation"),
+					event: { ...event, binding: { ...event.binding, ...changed } },
+				}),
+			).rejects.toThrow();
+		}
+		const owner = { actorId: "actor_event", channelId: "channel_event" };
+		await expect(
+			query.getExecution(owner, conversationId, executionId),
+		).resolves.toMatchObject({
+			events: [{ eventType: "browser.side_effect", eventPayload: event }],
+		});
+		await expect(
+			query.replay(owner, conversationId, undefined),
+		).resolves.toMatchObject({
+			outcome: "events",
+			events: [{ eventType: "browser.side_effect", eventPayload: event }],
+		});
+		await expect(
+			query.getExecution(
+				{ ...owner, actorId: "other" },
+				conversationId,
+				executionId,
+			),
+		).resolves.toBeUndefined();
+	} finally {
+		await query.close();
+		await opened.close();
+	}
+});
+
 describe("PostgreSQL reasoning deltas (#2979)", () => {
 	it("stores reasoning as Runtime content readable only by the original actor and channel", async () => {
 		const { conversationId, executionId } = await seedConversation();
@@ -2631,3 +2709,122 @@ function expectFixedPersistenceFailure(error: unknown) {
 	expect(Object.getOwnPropertySymbols(failure)).toEqual([]);
 	expect(failure.stack).not.toContain("PRIVATE_");
 }
+
+it("persists and replays only the leased personal Runtime receipt in its original conversation", async () => {
+	const agent = "personal-events-agent";
+	const owner = "personal-events-owner";
+	const service = "personal-events-service";
+	await client`insert into platform.agents (id) values (${agent})`;
+	await client`insert into platform.agent_owners (agent_id,owner_id,created_at) values (${agent},${owner},now())`;
+	await client`insert into platform.external_services(id,revision,active) values(${service},1,1)`;
+	await client`insert into platform.external_service_versions(id,revision,url,credential,runtime_discovery)
+		values(${service},1,'https://provider.example.invalid','{}',true)`;
+	await client`insert into platform.agent_personal_runtime_bindings(agent_id,revision,owner_id,service_id,target)
+		values(${agent},1,${owner},${service},'{"deviceRef":"test-device","runtimeRef":"test-runtime"}')`;
+	const { conversationId, executionId } = await seedConversation(
+		agent,
+		owner,
+		"web",
+		true,
+	);
+	const itemId = `conversation:turn:${executionId}`;
+	const sessionRef = "original-provider-session";
+	const cwd = "/fixture/workspace";
+	await client`update platform.conversation_executions set personal_session_ref=${sessionRef}, personal_workspace_ref=${cwd}, personal_submit_fence=5 where execution_id=${executionId}`;
+	await client`insert into platform.outbox_items(id,scope_type,scope_id,operation,payload,status,lease_owner,
+		lease_expires_at,delivery_fence,trace_id,request_id)
+		values(${itemId},'conversation',${conversationId},'conversation.turn.submit.v1',${client.json({ executionId })},'processing','event-worker',
+		clock_timestamp()+interval '1 minute',5,'event-trace','event-request')`;
+	const hash = createHash("sha256").update(sessionRef).digest("hex");
+	function command(key: string) {
+		const adapterEventKey = `${key}:${hash}`;
+		return {
+			...eventInput(conversationId, executionId, adapterEventKey),
+			runtimeCursor: adapterEventKey,
+			dispatchLease: {
+				schemaVersion: 1 as const,
+				itemId,
+				leaseOwner: "event-worker",
+				deliveryFence: 5,
+			},
+		};
+	}
+	const workspace = {
+		...command("external-workspace-verified"),
+		event: {
+			type: "execution.detail" as const,
+			category: "status" as const,
+			summary: `实际工作区 ${cwd}`,
+		},
+	};
+	const answer = command("external-answer");
+	const terminal = {
+		...command("external-terminal"),
+		event: { type: "execution.status" as const, status: "completed" as const },
+		transition: {
+			executionStatus: "completed" as const,
+			conversationStatus: "ready" as const,
+		},
+	};
+	const transaction = new PostgresConversationEventTransactionV1({
+		databaseUrl,
+	});
+	const events = createConversationEventUseCaseV1({ transaction });
+	const query = new PostgresConversationQueryV1({ databaseUrl });
+	try {
+		for (const forged of [
+			{ ...answer, dispatchLease: undefined },
+			{
+				...answer,
+				dispatchLease: {
+					...answer.dispatchLease,
+					leaseOwner: "another-worker",
+				},
+			},
+			{
+				...answer,
+				adapterEventKey: "external-answer:wrong-session",
+				runtimeCursor: "external-answer:wrong-session",
+			},
+			{
+				...workspace,
+				event: { ...workspace.event, summary: "unverified path" },
+			},
+			{
+				...answer,
+				event: {
+					type: "reasoning.delta" as const,
+					kind: "raw" as const,
+					text: "wrong event type",
+				},
+			},
+		])
+			expect(await events.persist(forged)).toEqual({ outcome: "stale" });
+		for (const entry of [workspace, answer, terminal]) {
+			expect((await events.persist(entry)).outcome).toBe("accepted");
+			expect((await events.persist(entry)).outcome).toBe("replayed");
+		}
+		const result = await query.replay(
+			{ actorId: owner, channelId: "web" },
+			conversationId,
+			undefined,
+		);
+		expect(result).toMatchObject({
+			outcome: "events",
+			events: [workspace, answer, terminal].map(({ event }) => ({
+				eventPayload: event,
+			})),
+		});
+		expect(
+			await client`select e.status,c.status as conversation_status from platform.conversation_executions e join platform.conversations c on c.id=e.conversation_id where e.execution_id=${executionId}`,
+		).toMatchObject([{ status: "completed", conversation_status: "ready" }]);
+		expect(
+			await query.get(
+				{ actorId: "another-owner", channelId: "web" },
+				conversationId,
+			),
+		).toBeUndefined();
+	} finally {
+		await Promise.all([transaction.close(), query.close()]);
+	}
+});

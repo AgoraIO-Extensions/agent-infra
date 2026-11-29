@@ -38,6 +38,7 @@ export type PresentPlatformAgent = (input: {
 	readonly agentId: string;
 	readonly configuration: AgentConfigurationProjectionV1;
 	readonly management: AgentManagementStateV1;
+	readonly managementView?: "presentation";
 	/** Server-authenticated personal API reader; never a browser identity. */
 	readonly apiUser?: CurrentTaskUserV1;
 }) => Promise<{
@@ -145,6 +146,7 @@ export function createPlatformProjectionReaders(
 				agent.agentId,
 				agent.management,
 				metadata,
+				"presentation",
 			);
 			const value = {
 				schemaVersion: version,
@@ -195,6 +197,7 @@ export function createPlatformProjectionReaders(
 		agentId: string,
 		management: AgentManagementStateV1,
 		metadata: ProjectionMetadata | ApiProjectionMetadata,
+		managementView?: "presentation",
 		readOwners: (
 			request: object,
 			ownerIds: readonly string[],
@@ -224,6 +227,7 @@ export function createPlatformProjectionReaders(
 				agentId,
 				configuration,
 				management,
+				managementView,
 				...(api ? { apiUser: metadata.apiUser } : {}),
 			}),
 		]);
@@ -335,6 +339,7 @@ export function createPlatformProjectionReaders(
 					agent.agentId,
 					agent.management,
 					input,
+					"presentation",
 					(_request, ownerIds, traceId) =>
 						describeBrowserOwners(dependencies.identity, ownerIds, traceId),
 				);

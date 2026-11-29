@@ -89,7 +89,8 @@ it("exchanges V4 binding for a bounded input stream without exposing the grant",
 		serviceToken: "s".repeat(32),
 		fetch: fetcher,
 	});
-	const input = await factory(binding, evidence).readInput("input-1");
+	const port = factory(binding, evidence);
+	const input = await port.readInput("input-1");
 	expect(new Uint8Array(await new Response(input.body).arrayBuffer())).toEqual(
 		new Uint8Array([1, 2, 3]),
 	);
@@ -116,6 +117,30 @@ it("exchanges V4 binding for a bounded input stream without exposing the grant",
 	])
 		expect(body).not.toHaveProperty(field);
 	expect(fetcher).toHaveBeenCalledTimes(2);
+	// The same signed delegation can issue a current, separately bound read during a later browser action.
+	const later = factory({ ...binding, expiresAt: Date.now() - 1 }, evidence);
+	await expect(later.readInput("input-1")).rejects.toThrow();
+	if (!later.readBrowserInput) throw new Error("Browser file exchange missing");
+	await expect(later.readBrowserInput("outside", "action-1")).rejects.toThrow();
+	expect(fetcher).toHaveBeenCalledTimes(2);
+	const browserInput = await later.readBrowserInput("input-1", "action-1");
+	expect(
+		JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body)).idempotencyKey,
+	).not.toBe(body.idempotencyKey);
+	expect(await new Response(browserInput.body).bytes()).toEqual(
+		new Uint8Array([1, 2, 3]),
+	);
+	expect(() => browserInput.revalidate()).not.toThrow();
+	const clock = vi
+		.spyOn(Date, "now")
+		.mockReturnValue(Date.parse("2099-01-01T00:00:00Z"));
+	try {
+		expect(() => browserInput.revalidate()).toThrow(
+			"RUNTIME_FILE_EXCHANGE_EXPIRED",
+		);
+	} finally {
+		clock.mockRestore();
+	}
 });
 
 it("rejects a file outside the execution binding before network access", async () => {

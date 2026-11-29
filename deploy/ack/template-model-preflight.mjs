@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { targetReference } from "../release/image-mirror.ts";
 import { privateBytes } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
 import { singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
@@ -581,12 +582,24 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	return { ...network, observedExecutorResources: structuredClone(observed.spec.containers[1].resources), observedInitResources: structuredClone(observed.spec.initContainers[0].resources), storageClassName: pvc.spec.storageClassName, pvcUidSha256: createHash("sha256").update(pvc.metadata.uid).digest("hex") };
 }
 
+// Only the deployment binding supplies the mirror destination and its verified linux/amd64 publication receipt.
+function matchesSingleAgentImage(reference, templateId, digest, sourceSha, mirror) {
+	const name = "agent-runtime-" + templateId;
+	if (reference === `ghcr.io/agoraio-extensions/agent-infra/${name}@${digest}`) return true;
+	const receipt = mirror?.receipt;
+	if (receipt?.schemaVersion !== 1 || receipt.status !== "passed" || receipt.sourceSha !== sourceSha || !Array.isArray(receipt.images)) return false;
+	const matches = receipt.images.filter(image => image.name === name);
+	return matches.length === 1 && matches[0].digest === digest && ["copied", "present"].includes(matches[0].status) &&
+		reference === targetReference(mirror.repositoryPrefix, { name, digest }).pinned;
+}
+
 /**
  * Run a deployment-owned job once, then read the two files produced by that run.
  * @param {string} jobFile
  * @param {{context: import("../../packages/model-catalog/dist/index.mjs").TemplateValidationContextV1,
  * kubeconfig: string, templateId: string, driver: string, imageDigest: string, modelId: string,
- * configurationRevision: string, transport?: string, companionCpuLimitPercent?: number}} expected
+ * configurationRevision: string, transport?: string, companionCpuLimitPercent?: number,
+ * mirror?: {repositoryPrefix: string, receipt: import("../release/image-mirror.ts").MirrorReceipt}}} expected
  * @param {string} attemptDir Private directory owned by the publisher.
  * @param {string} expectedJobSha256 Deployment's digest of the original job file.
  * @param {() => Promise<boolean>} [claimPublication] Reserve the original release immediately before creating runtime resources.
@@ -600,7 +613,7 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	assert.deepEqual(job.validationContext, context, "PREFLIGHT_TARGET_INVALID");
 	assert(standardTemplateDefinitionsV1.some((definition) => definition.templateId === templateId && definition.driver === driver) &&
 		job.kubeconfig === kubeconfig && job.templateId === templateId && job.driver === driver &&
-		job.imageReference === `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-${templateId}@${imageDigest}` &&
+		matchesSingleAgentImage(job.imageReference, templateId, imageDigest, context.sourceCommit, expected.mirror) &&
 		job.imageDigest === imageDigest && job.modelId === modelId && job.configurationRevision === configurationRevision &&
 		job.transport === transport && job.companionCpuLimitPercent === companionCpuLimitPercent, "PREFLIGHT_JOB_BINDING_INVALID");
 	assert(isAbsolute(attemptDir), "PREFLIGHT_OUTPUT_NOT_PRIVATE");

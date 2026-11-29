@@ -15,11 +15,16 @@ export function postOwnEntryFixture(
 			},
 			(response) => {
 				const headers = new Headers();
-				for (let index = 0; index < response.rawHeaders.length; index += 2)
-					headers.append(
-						response.rawHeaders[index]!,
-						response.rawHeaders[index + 1]!,
-					);
+				for (
+					let index = 0;
+					index + 1 < response.rawHeaders.length;
+					index += 2
+				) {
+					const name = response.rawHeaders[index];
+					const value = response.rawHeaders[index + 1];
+					if (name === undefined || value === undefined) continue;
+					headers.append(name, value);
+				}
 				response.resume();
 				response.once("end", () =>
 					resolve({ status: response.statusCode ?? 0, headers }),

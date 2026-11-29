@@ -23,7 +23,9 @@ import {
 	retireNativeProcess,
 } from "./native-process.js";
 import { retirePaseoDaemon } from "./paseo-daemon.js";
+import { paseoModelRequest } from "./paseo-model-request.js";
 import { openPiNativeProject } from "./pi-native-project.js";
+import { paseoBrowserAcceptsAttachments } from "./pi-paseo-browser.js";
 import { openPiSession } from "./pi-session.js";
 import {
 	type NativeSession,
@@ -75,6 +77,7 @@ export interface PiRuntimeDriverOptions {
 		resolveModelCredential?: () => Promise<string>,
 		openDiagnosticReceipt?: RuntimeMessagesTransportOptions["openDiagnosticReceipt"],
 		projectReads?: RuntimeMessagesTransportOptions["projectReads"],
+		openRequest?: RuntimeMessagesTransportOptions["openRequest"],
 	) => Promise<NativeProcessLaunch>;
 }
 
@@ -89,12 +92,16 @@ export const PiRuntimeDriver = {
 				`/skill:${name}${parameters.length > 0 ? ` ${parameters}` : ""}`,
 			browserCapability: options.browserCapability,
 			supportsAttachments: true,
-			supportsInput: (input, nativeId) =>
-				!usesPaseo(nativeId) ||
-				(input.attachments.length === 0 &&
-					"text" in input &&
-					input.text.trim().length > 0 &&
-					!input.text.trimStart().startsWith("/")),
+			supportsInput: (input, nativeId, browser) => {
+				if (!usesPaseo(nativeId)) return true;
+				const text = "text" in input ? input.text.trim() : "";
+				if (text.startsWith("/")) return false;
+				if (!input.attachments.length) return text.length > 0;
+				return paseoBrowserAcceptsAttachments(
+					browser,
+					options.browserCapability,
+				);
+			},
 			// #3225：附件物化到 Conversation 工作区并追加清单，图片另外作为 RPC image 块。
 			workspaceAttachments: true,
 			supportsResultFiles: true,
@@ -159,6 +166,7 @@ export const PiRuntimeDriver = {
 				let nativeCancel: (() => Promise<void>) | undefined;
 				let nativeClose: (() => Promise<void>) | undefined;
 				let currentSession = session;
+				let cancelling = false;
 				const project = options.deploymentInstructions
 					? await openPiNativeProject(
 							options.deploymentInstructions.scope,
@@ -167,6 +175,23 @@ export const PiRuntimeDriver = {
 							options.authorizeToolAction,
 						)
 					: undefined;
+				const authorize = options.authorizeModelAction;
+				const openRequest: RuntimeMessagesTransportOptions["openRequest"] =
+					authorize
+						? (purpose) => {
+								const turn = currentSession;
+								return paseoModelRequest(
+									turn,
+									authorize,
+									() => {},
+									async (diagnostic) => {
+										if (cancelling && diagnostic?.stage === "abort")
+											await turn.notePendingCancellation?.();
+										else await turn.markUnknown?.();
+									},
+								)(purpose);
+							}
+						: undefined;
 				const launch = await options.launch(
 					session.directory,
 					session.selection,
@@ -174,6 +199,7 @@ export const PiRuntimeDriver = {
 					resolveModelCredential,
 					() => callbacks.openDiagnosticReceipt?.(),
 					project?.reads,
+					openRequest,
 				);
 				try {
 					if (project) {
@@ -277,6 +303,10 @@ export const PiRuntimeDriver = {
 					nativeClose = native.close;
 					return {
 						...native,
+						cancel: async () => {
+							cancelling = true;
+							await native.cancel();
+						},
 						assertUnambiguousSkill: project?.assertUnambiguous,
 						reusable: () =>
 							options.standardConnectionClient ||
@@ -286,6 +316,7 @@ export const PiRuntimeDriver = {
 								: (native.reusable?.() ?? true),
 						startTurn: (next) => {
 							currentSession = next;
+							cancelling = false;
 							project?.reads?.beginTurn();
 							native.startTurn?.(next);
 							callbacks.admit = next.admit;

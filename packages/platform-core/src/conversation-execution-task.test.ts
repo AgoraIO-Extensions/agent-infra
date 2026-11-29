@@ -40,6 +40,36 @@ describe("never-sent task waiting decision", () => {
 			});
 	});
 
+	it("dispatches a personal target in FIFO order independent of hosted readiness", () => {
+		const state = waiting({
+			personalRuntime: true,
+			sandboxReady: false,
+			agent: {
+				status: "available",
+				desiredState: "running",
+				serviceAvailability: null,
+			},
+		});
+		expect(decideConversationTaskWaitingV1(state)).toEqual({
+			outcome: "dispatch",
+		});
+		expect(
+			decideConversationTaskWaitingV1({ ...state, earlierWaiting: true }),
+		).toEqual({
+			outcome: "wait",
+		});
+		expect(
+			decideConversationTaskWaitingV1({
+				...state,
+				agent: {
+					status: "available",
+					desiredState: "stopped",
+					serviceAvailability: null,
+				},
+			}),
+		).toEqual({ outcome: "fail", reason: "AGENT_UNAVAILABLE" });
+	});
+
 	it.each(["starting", "updating"])(
 		"retains the original deadline while %s and after a restart",
 		(serviceAvailability) => {

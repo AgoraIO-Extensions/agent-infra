@@ -69,6 +69,7 @@ export type BrowserCard = Readonly<{
 	/** 卡内时间线「请求已确认 / 页面已打开 / 结果已回读」中已激活的步数。 */
 	timeline?: 1 | 2 | 3;
 	actions: readonly BrowserCardAction[];
+	handoffId?: string;
 	/** 阶段会因到期而变化的时间点；组件据此在到期时重新计算。 */
 	expiresAt?: string;
 }>;
@@ -269,12 +270,14 @@ export function selectBrowserCard({
 	executionId,
 	browserAvailable,
 	now,
+	liveHandoff,
 }: {
 	readonly events: readonly ConversationTimelineEventV2[];
 	readonly conversationId?: string;
 	readonly executionId?: string;
 	readonly browserAvailable: boolean;
 	readonly now: number;
+	readonly liveHandoff?: { id: string; status: "requested" | "active" };
 }): BrowserCard | undefined {
 	const candidates = browserEventsForExecution(
 		events,
@@ -342,7 +345,12 @@ export function selectBrowserCard({
 		),
 	);
 	if (openHandoff) {
-		const status = handoffStatus(openHandoff);
+		const projected = handoffStatus(openHandoff);
+		const handoffId = openHandoff.payload.handoffId;
+		const status =
+			projected === "requested" && liveHandoff?.id === handoffId
+				? liveHandoff.status
+				: projected;
 		if (status === "returning")
 			return {
 				phase: "running",
@@ -359,9 +367,9 @@ export function selectBrowserCard({
 			browserHandoffReasonLabels[
 				openHandoff.payload.reason as BrowserHandoffReason
 			];
-		const handoffId = openHandoff.payload.handoffId;
 		return {
 			phase: "handoff",
+			handoffId,
 			title: "需要你接管浏览器",
 			// 中西文之间留空格：「完成 MFA 验证」「完成 CAPTCHA 验证」，中文开头的「完成登录」不加。
 			body:

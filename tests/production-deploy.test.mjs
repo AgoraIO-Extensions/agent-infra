@@ -32,6 +32,7 @@ import {
 	kubeconfig,
 	parseInputs,
 	planApproval,
+	sourceCheckoutSha,
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
@@ -109,9 +110,16 @@ test("source checkout and build cover the cache evaluator in plan and apply", ()
 		build: false,
 	});
 	assert.deepEqual(sourceNeeds("rollback"), {
-		checkout: false,
-		build: false,
+		checkout: true,
+		build: true,
 	});
+});
+
+test("rollback uses the trusted public source when the release source predates the gate", () => {
+	const publicSha = "d".repeat(40);
+	assert.equal(sourceCheckoutSha("rollback", sourceSha, publicSha), publicSha);
+	assert.equal(sourceCheckoutSha("deploy", sourceSha, publicSha), sourceSha);
+	assert.equal(sourceCheckoutSha("rollback", sourceSha), sourceSha);
 });
 
 test("approval: rollback always, deploy on gate reasons, re-checked at apply", () => {
@@ -529,6 +537,7 @@ if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
 fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
+if [[ "$2" == rollback ]]; then test -d "$AGENT_INFRA_SOURCE_WORKTREE" && test "$AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE" = "${executorTree}"; fi
 if [[ "$2" == gate ]]; then
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
@@ -739,7 +748,8 @@ if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
     touch ${JSON.stringify(join(root, "metadata-read"))}
   fi; printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
 *"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publicationRun()] })}' ;;
-*"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
+*"git/commits/${executorSha}") printf '%s' '{"sha":"${executorSha}","tree":{"sha":"${executorTree}"},"verification":{"verified":false}}' ;;
+*"git/commits/${sourceSha}") printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
 *"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publicationRun()] : [] }])}' ;;
@@ -749,11 +759,13 @@ esac`,
 	stub(
 		"git",
 		`case "$1" in
-  rev-parse) echo ${sourceSha} ;;
+  fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
+  rev-parse) cat ${JSON.stringify(join(root, "checked-out-source"))} ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}" ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
         rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
+        write-tree) echo ${sourceSha} ;;
         restore) test "$6" = "${remoteMain}" || exit 1; cp ${JSON.stringify(join(root, "deployed-lane"))} "$2/agent-infra/environments/prod/lane.json" && cp ${JSON.stringify(join(root, "deployed-settings"))} "$2/agent-infra/environments/prod/template-preflight.json" ;;
         *) exit 0 ;;
       esac ;;

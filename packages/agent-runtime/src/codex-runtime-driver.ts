@@ -7294,8 +7294,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 					runtime: request.runtime,
 				});
 			case "revoke":
-				handoff.assertBinding(request.runtime);
-				return handoff.revoke(request.reason);
+				return handoff.revokeRequest(
+					request.handoffId,
+					request.runtime,
+					request.reason,
+				);
 			case "browser-crashed":
 				handoff.assertBinding(request.runtime);
 				return handoff.markBrowserCrashed();
@@ -13562,6 +13565,16 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 		)
 			unavailable();
 		const client = workspace || refusal ? undefined : cached?.client;
+		const connection = client
+			? {
+					serviceRef: client.serviceRef,
+					consumerId: client.consumerId,
+					instanceRef: client.instanceRef,
+					credentialRevision: client.credentialRevision,
+					verification: "unverified" as const,
+					reason: "record_unavailable" as const,
+				}
+			: undefined;
 		const prepared = await this.update((state) => {
 			signal.throwIfAborted();
 			const resolved = locate(state);
@@ -13627,18 +13640,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 						? `mcp:${standardMcpDigest(client.toolName(input.tool)).slice(0, 32)}`
 						: // The declared alias is `mcp_` plus the same name digest prefix.
 							`mcp:${input.tool.slice(4)}`,
-				...(client
-					? {
-							connection: {
-								serviceRef: client.serviceRef,
-								consumerId: client.consumerId,
-								instanceRef: client.instanceRef,
-								credentialRevision: client.credentialRevision,
-								verification: "unverified" as const,
-								reason: "record_unavailable" as const,
-							},
-						}
-					: {}),
+				...(connection ? { connection } : {}),
 			});
 			return {
 				...resolved,
@@ -13866,6 +13868,15 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 						confirm: async (result) => {
 							const cursor = await save(result.phase, {
 								finishedAt: new Date().toISOString(),
+								...(connection && result.callRef
+									? {
+											connection: {
+												...connection,
+												callRef: result.callRef,
+												reason: "response_unconfirmed" as const,
+											},
+										}
+									: {}),
 								...(result.phase === "unknown"
 									? { failureCode: "response_incomplete" as const }
 									: result.phase === "failed"

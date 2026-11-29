@@ -103,6 +103,7 @@ import {
 } from "./file-assembly.js";
 import type { AgentDefaultRelayKeyRoutesDependencies } from "./http/agent-default-relay-key-routes.js";
 import { createApplicationCredentialProcessDeliveryV1 } from "./http/application-api-credential-routes.js";
+import { createBrowserHandoffPageClient } from "./http/browser-handoff-page-route.js";
 import type { ConfigurationRoutesDependencies } from "./http/configuration-routes.js";
 import type {
 	ConversationAuthorization,
@@ -324,6 +325,10 @@ export interface PlatformApiAssemblyInput {
 		readonly fetch?: typeof fetch;
 	};
 	/** Optional deployment-owned public native metadata reader. */
+	readonly browserHandoffWorker?: {
+		readonly baseUrl: string;
+		readonly serviceToken: string;
+	};
 	readonly nativeMetadata?: Pick<NativeMetadataRoutesDependenciesV1, "reader">;
 	/** Fixed API → Worker ingress; the Store scope resolver is assembled here. */
 	readonly nativeMetadataWorker?: {
@@ -919,6 +924,7 @@ export function assemblePlatformApi(
 			});
 			if (result.outcome !== "found") return null;
 			const runtime = await configurationQuery.readRuntimePresentation({
+				managementView: "presentation",
 				...actor,
 				accountStatus: currentUser.accountStatus,
 				expected: {
@@ -1094,20 +1100,31 @@ export function assemblePlatformApi(
 				agentId,
 			);
 			if (!agent) return { outcome: "denied" };
-			if (
+			const submitting =
 				request.operation === "conversation.create" ||
 				request.operation === "message" ||
-				request.operation === "regenerate"
-			) {
+				request.operation === "regenerate";
+			const personalRuntime =
+				submitting &&
+				agent.management.ownerIds.includes(identity.userId) &&
+				(await externalStore?.usesPersonalRuntime(
+					agentId,
+					identity.userId,
+					request.conversationId,
+				));
+			if (submitting) {
 				if (agent.management.status !== "available") {
 					return { outcome: "denied" };
 				}
-				if (agent.management.serviceAvailability !== "ready") {
+				if (
+					!personalRuntime &&
+					agent.management.serviceAvailability !== "ready"
+				) {
 					return { outcome: "unavailable" };
 				}
 			}
 			let supportsSupplementaryInstruction = false;
-			if (request.operation === "message") {
+			if (request.operation === "message" && !personalRuntime) {
 				const configuration = await configurationQuery.read({
 					agentId,
 					actorId: identity.userId,
@@ -1117,6 +1134,7 @@ export function assemblePlatformApi(
 				});
 				if (configuration.outcome !== "found") return { outcome: "denied" };
 				const runtime = await configurationQuery.readRuntimePresentation({
+					managementView: "presentation",
 					agentId,
 					actorId: currentUser.userId,
 					organizationIds: currentUser.organizationIds,
@@ -1547,6 +1565,7 @@ export function assemblePlatformApi(
 		// actor。不经浏览器展示投影，它会按当前 HTTP 请求重新解析浏览器会话，而 Runtime 的
 		// 执行期请求没有浏览器会话，附件读取与结果写入因此总被拒绝（#3307）。
 		const runtime = await configurationQuery.readRuntimePresentation({
+			managementView: "presentation",
 			agentId: scope.agentId,
 			actorId: identity.userId,
 			organizationIds: identity.organizationIds,
@@ -1943,6 +1962,13 @@ export function assemblePlatformApi(
 		...(input.deploymentConfiguration === undefined
 			? {}
 			: { deploymentConfiguration: input.deploymentConfiguration }),
+		...(input.browserHandoffWorker
+			? {
+					browserHandoffPage: createBrowserHandoffPageClient(
+						input.browserHandoffWorker,
+					),
+				}
+			: {}),
 		conversation: {
 			identity: input.identity,
 			authorization: conversationAuthorization,

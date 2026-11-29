@@ -18,6 +18,7 @@ import {
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
+	registeredSessionPodToken,
 } from "@agent-infra/agent-runtime";
 import { connectionConsumerProfileFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import { createConversationExecutionUseCaseV1 } from "@agent-infra/platform-core";
@@ -25,7 +26,7 @@ import {
 	PostgresConversationExecutionTransactionV1,
 	PostgresTaskAuthorizationStoreV1,
 } from "@agent-infra/platform-store";
-import { KubeConfig } from "@kubernetes/client-node";
+import { KubeConfig, type V1Pod } from "@kubernetes/client-node";
 import postgres from "postgres";
 import { expect, it } from "vitest";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
@@ -37,7 +38,10 @@ import {
 	workloadDesiredFixture,
 	workloadTestPolicy,
 } from "./kubernetes.fixture.js";
-import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
+import {
+	createKubernetesRuntimeAdapterV1,
+	workloadResourceNameV1,
+} from "./kubernetes-runtime-adapter.js";
 import { sessionSandboxServiceTokenV1 } from "./session-workload-adapter.js";
 import {
 	sessionSandboxModelProjectionFixture,
@@ -310,7 +314,7 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 			if (kind === "Pod" && writeResult) {
 				const pod = fake.resources.get(
 					`Pod/${(writeResult as { metadata: { name: string } }).metadata.name}`,
-				) as { status?: unknown } | undefined;
+				) as V1Pod | undefined;
 				if (pod) {
 					pod.status = {
 						phase: "Running",
@@ -318,12 +322,12 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 						conditions: [{ type: "Ready", status: "True" }],
 					};
 					writeResult = pod;
+					const sandboxId =
+						pod.metadata?.labels?.["agent-infra.agora.io/sandbox-id"];
+					if (sandboxId && pod.metadata?.uid)
+						registerSandboxHost(sandboxId, pod.metadata.uid);
 				}
 			}
-			const sandboxId = (
-				writeResult as { metadata?: { labels?: Record<string, string> } }
-			).metadata?.labels?.["agent-infra.agora.io/sandbox-id"];
-			if (kind === "Service" && sandboxId) registerSandboxHost(sandboxId);
 			response.writeHead(request.method === "POST" ? 201 : 200, {
 				"content-type": "application/json",
 			});
@@ -386,7 +390,7 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 		string,
 		ReturnType<typeof createRuntimeHostApp>
 	>();
-	let registerSandboxHost: (sandboxId: string) => void = () => {
+	let registerSandboxHost: (sandboxId: string, podUid: string) => void = () => {
 		throw Error("Runtime Host is not ready");
 	};
 	let execution: PostgresConversationExecutionTransactionV1 | undefined;
@@ -409,6 +413,12 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 		if (!identity || identity === "pending")
 			throw Error("Expected controlled Workload identity");
 		await adapter.promote(desired, identity);
+		const hostPod = await fake.client.read(
+			"Pod",
+			`${workloadResourceNameV1(desired.agentId)}-0`,
+		);
+		if (!hostPod?.metadata?.uid)
+			throw Error("Expected promoted Agent Host Pod UID");
 		const configuration = {
 			schemaVersion: 2,
 			agentId: desired.agentId,
@@ -467,7 +477,7 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 		await sql`insert into platform.agent_applications (id, agent_id, applicant_id, name, description, status, trace_id, request_id, submitted_at, management_revision, approval_revision, desired_state, service_availability, workload_revision, fence) values ('application-cli', ${desired.agentId}, 'user-cli', 'Controlled Agent', 'Fixture', 'available', 'trace', 'request', now(), 1, 1, 'running', 'ready', 1, 1)`;
 		await sql`insert into platform.agent_owners (agent_id, owner_id, created_at) values (${desired.agentId}, 'user-cli', now())`;
 		await sql`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, created_at, configuration) values (${desired.agentId}, 1, 'admitted', now(), ${sql.json(configuration)})`;
-		await sql`insert into platform.workload_reconciliations (agent_id, revision, state, next_attempt_at) values (${desired.agentId}, 1, ${sql.json(state)}, now() + interval '1 hour')`;
+		await sql`insert into platform.workload_reconciliations (agent_id, revision, state, registered_pod_uid, next_attempt_at) values (${desired.agentId}, 1, ${sql.json(state)}, ${hostPod.metadata.uid}, now() + interval '1 hour')`;
 		const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
 		host = await RuntimeHost.open({
 			driver: Object.assign(driver, {
@@ -505,16 +515,19 @@ it("automatically dispatches lawful Core admissions through two packaged Worker 
 			),
 		};
 		const app = createRuntimeHostApp(hostAppOptions);
-		// Each Session Sandbox Host knows only its own derived token (#1466).
-		registerSandboxHost = (sandboxId) => {
+		registerSandboxHost = (sandboxId, podUid) => {
 			const token = sessionSandboxServiceTokenV1(
 				"synthetic-runtime-token",
 				policy.namespace,
 				sandboxId,
 			);
 			sandboxApps.set(
-				token,
-				createRuntimeHostApp({ ...hostAppOptions, serviceToken: token }),
+				registeredSessionPodToken(token, podUid),
+				createRuntimeHostApp({
+					...hostAppOptions,
+					serviceToken: token,
+					registeredPodUid: podUid,
+				}),
 			);
 		};
 		let ackCount = 0;

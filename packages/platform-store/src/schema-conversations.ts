@@ -52,6 +52,7 @@ export const conversations = platformSchema.table(
 		principalType: varchar("principal_type", { length: 16 })
 			.default("user")
 			.notNull(),
+		personalRuntimeTarget: jsonb("personal_runtime_target"),
 	},
 	(table) => [
 		check("conversation_id_non_empty", sql`char_length(${table.id}) > 0`),
@@ -166,6 +167,12 @@ export const conversationExecutions = platformSchema.table(
 		externalServiceId: text("external_service_id"),
 		externalServiceRevision: integer("external_service_revision"),
 		queuedSupplementMessageId: text("queued_supplement_message_id"),
+		// The accepted personal target is resolved on the server by the admission trigger.
+		personalRuntimeTarget: jsonb("personal_runtime_target"),
+		personalSubmitFence: bigint("personal_submit_fence", { mode: "number" }),
+		personalSessionRef: text("personal_session_ref"),
+		personalWorkspaceRef: text("personal_workspace_ref"),
+		managedRuntimeTarget: jsonb("managed_runtime_target"),
 	},
 	(table) => [
 		foreignKey({

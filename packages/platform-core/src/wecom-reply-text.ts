@@ -15,6 +15,8 @@ import {
 
 /** #2982：企微单条回复的字节上限，答案与思考过程共用。 */
 export const wecomReplyMaximumBytesV1 = 20_480;
+/** 原生流为相同正文的 final 留出 U+200B 的 3 个 UTF-8 字节。 */
+export const wecomProgressMaximumBytesV1 = wecomReplyMaximumBytesV1 - 3;
 const wecomThinkingTruncatedNotice = "（思考过程较长，已截断）";
 /** #3377：已有回答超过单条回复余量时的截短提示。 */
 const wecomAnswerTruncatedNotice = "（回答较长，已截断）";
@@ -54,6 +56,7 @@ export function composeWecomThinkingReplyV1(
 		}[];
 		readonly complete: boolean;
 	},
+	maxBytes: number,
 	rewrite?: (content: string) => string | undefined,
 ) {
 	const joined = (kind: "raw" | "summary") =>
@@ -69,9 +72,7 @@ export function composeWecomThinkingReplyV1(
 	if (rewritten === undefined) return undefined;
 	const content = rewritten.replace(/<(\s*\/?\s*think\b[^<>]*)>/gi, "＜$1＞");
 	if (!content.trim()) return undefined;
-	const budget =
-		wecomReplyMaximumBytesV1 -
-		Buffer.byteLength(`<think></think>\n\n${answer}`);
+	const budget = maxBytes - Buffer.byteLength(`<think></think>\n\n${answer}`);
 	if (thinking.complete && Buffer.byteLength(content) <= budget)
 		return `<think>${content}</think>\n\n${answer}`;
 	const room = budget - Buffer.byteLength(wecomThinkingTruncatedNotice);

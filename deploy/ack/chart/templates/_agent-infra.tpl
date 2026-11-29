@@ -76,8 +76,29 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
     items: [{key: {{ required "automaticTemplatePublication requires secretRef.key" .Values.automaticTemplatePublication.secretRef.key | quote }}, path: publications.json}]
 {{- end }}
 
+{{/* The active Helm release supplies the expected images independently of the retained browser receipt. */}}
+{{- define "agentInfra.addBrowserReleaseConfiguration" -}}
+{{- $files := .files -}}
+{{- $root := .root -}}
+{{- $api := $root.Values.configuration.api | default dict -}}
+{{- if hasKey $files "browser-deployment-release.json" -}}
+{{- fail "browser-deployment-release.json is derived from deploymentRelease" -}}
+{{- end -}}
+{{- range $key := list "browser-conformance-adoption.json" "browser-conformance-receipt.json" -}}
+{{- if and (hasKey $files $key) (ne (get $files $key) (get $api $key)) -}}{{- fail (printf "%s must match the same release evidence in configuration.api" $key) -}}{{- end -}}
+{{- if hasKey $api $key -}}{{- $_ := set $files $key (get $api $key) -}}{{- end -}}
+{{- end -}}
+{{- $candidate := and (eq .role "worker") (hasKey $files "browser-conformance-candidate.json") -}}
+{{- if and (or (hasKey $api "browser-conformance-adoption.json") $candidate) $root.Values.deploymentRelease -}}
+{{- $release := pick $root.Values.deploymentRelease "source" "version" -}}
+{{- $_ := set $release "manifests" (pick ($root.Values.deploymentRelease.manifests | default dict) "templates-amd64") -}}
+{{- $_ := set $files "browser-deployment-release.json" ($release | toJson | b64enc) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "agentInfra.apiConfigurationFiles" -}}
 {{- $files := deepCopy (.Values.configuration.api | default dict) -}}
+{{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "api") -}}
 {{- $policy := .Values.applicationCredentialMaterialDelivery | default dict -}}
 {{- if $policy.enabled -}}
 {{- if not .Values.configuration.enabled -}}{{- fail "applicationCredentialMaterialDelivery needs configuration.enabled" -}}{{- end -}}
@@ -349,6 +370,7 @@ paths, and its keyring is read from the 0440 Secret mount at import, never from 
 */}}
 {{- define "agentInfra.workerConfigurationFiles" -}}
 {{- $files := deepCopy (.Values.configuration.worker | default dict) -}}
+{{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "worker") -}}
 {{- $manual := .Values.connectionManualInstallation | default dict -}}
 {{- if eq ($manual.enabled | default false) true -}}
 {{- include "agentInfra.connectionManualInstallationPreflight" . -}}

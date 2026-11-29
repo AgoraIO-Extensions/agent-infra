@@ -240,6 +240,8 @@ export interface ConversationEventCommandV1 {
 	readonly deliveryFence: number;
 	readonly adapterEventKey: string;
 	readonly runtimeCursor: string;
+	/** A Worker control event has a local event key, outside the Host replay stream. */
+	readonly cursorSource?: "browser-command";
 	readonly occurredAt: string;
 	readonly event: ConversationNormalizedEventV1;
 	readonly transition?: ConversationEventStateTransitionV1;
@@ -929,6 +931,18 @@ export function parseConversationPersistedEventPayloadV1(
 	};
 }
 
+export function isBrowserCommandEventV1(
+	event: ConversationNormalizedEventV1,
+): boolean {
+	return (
+		event.type === "browser.handoff" ||
+		event.type === "browser.side_effect" ||
+		(event.type === "execution.operation" &&
+			event.fact.kind === "tool" &&
+			event.fact.browser?.sideEffect === true)
+	);
+}
+
 function parseCommand(input: unknown): ConversationEventCommandV1 {
 	const values = snapshotObject(
 		input,
@@ -943,7 +957,7 @@ function parseCommand(input: unknown): ConversationEventCommandV1 {
 			"occurredAt",
 			"event",
 		],
-		["transition", "dispatchLease", "operationMetadataOnly"],
+		["transition", "dispatchLease", "operationMetadataOnly", "cursorSource"],
 	);
 	if (
 		values.schemaVersion !== 1 ||
@@ -957,6 +971,12 @@ function parseCommand(input: unknown): ConversationEventCommandV1 {
 		invalidInput();
 	}
 	const event = parseEvent(values.event);
+	if (
+		values.cursorSource !== undefined &&
+		(values.cursorSource !== "browser-command" ||
+			!isBrowserCommandEventV1(event))
+	)
+		invalidInput();
 	if (
 		values.operationMetadataOnly !== undefined &&
 		(values.operationMetadataOnly !== true ||
@@ -997,6 +1017,9 @@ function parseCommand(input: unknown): ConversationEventCommandV1 {
 		runtimeCursor: values.runtimeCursor,
 		occurredAt: validOccurredAt(values.occurredAt),
 		event,
+		...(values.cursorSource === "browser-command"
+			? { cursorSource: "browser-command" as const }
+			: {}),
 		...(values.operationMetadataOnly === true
 			? { operationMetadataOnly: true as const }
 			: {}),

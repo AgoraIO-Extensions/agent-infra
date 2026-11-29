@@ -2287,6 +2287,8 @@ describe("published Relay authority migration", () => {
 			103,
 			104,
 			105,
+			106,
+			107,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2452,9 +2454,17 @@ describe("published Relay authority migration", () => {
 			idx: 104,
 			tag: "0104_agent_maintenance_directory",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 105)).toMatchObject({
 			idx: 105,
 			tag: "0105_scoped_template_publication_source",
+		});
+		expect(journal.entries.find((entry) => entry.idx === 106)).toMatchObject({
+			idx: 106,
+			tag: "0106_personal_runtime_dispatch",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 107,
+			tag: "0107_runtime_target_registrations",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3217,6 +3227,24 @@ describe("published Relay authority migration", () => {
 			expectedDelta.indexes.push(
 				"session_sandbox_executor_promotions:session_sandbox_executor_promotion_unique",
 				"session_sandbox_executor_promotions:session_sandbox_executor_promotions_pkey",
+			);
+			expectedDelta.columns.push(
+				"conversations:personal_runtime_target",
+				"conversation_executions:personal_runtime_target",
+				"conversation_executions:personal_submit_fence",
+				"conversation_executions:personal_session_ref",
+				"conversation_executions:personal_workspace_ref",
+				"conversation_executions:managed_runtime_target",
+				"workload_reconciliations:registered_pod_uid",
+				...["agent_id", "source", "registration"].map(
+					(name) => `runtime_target_registrations:${name}`,
+				),
+			);
+			expectedDelta.checks.push(
+				"runtime_target_registrations:runtime_target_registration_source",
+			);
+			expectedDelta.indexes.push(
+				"runtime_target_registrations:runtime_target_registrations_agent_id_source_pk",
 			);
 			// 0101: provider configuration, discovery outbox and admission binding.
 			expectedDelta.columns.push(

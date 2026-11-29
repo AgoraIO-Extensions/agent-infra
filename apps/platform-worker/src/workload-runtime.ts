@@ -5,8 +5,10 @@ import { discoverRuntimeBrowserCapabilityV1 } from "@agent-infra/agent-runtime";
 import { MultiServiceManifestDocumentV1Schema } from "@agent-infra/contracts/pilot";
 import {
 	type BrowserCapabilityBindingV1,
+	BrowserCapabilityBindingV1Schema,
 	BrowserCapabilityProjectionV1Schema,
 	RuntimeCapabilitiesV1Schema,
+	type WorkloadReadinessRequestV1,
 } from "@agent-infra/contracts/runtime";
 import {
 	type AgentWorkloadDesiredV1,
@@ -61,6 +63,10 @@ import {
 import type { V1Secret, V1StatefulSet } from "@kubernetes/client-node";
 import { parseAllDocuments } from "yaml";
 import { composeSingleImageAgentWorkloadDesiredV1 } from "./agent-workload-desired.js";
+import {
+	deniedStandardBrowserRelease,
+	type ReadStandardBrowserRelease,
+} from "./browser-release-admission.js";
 import { validateCodexSessionExecutorPolicyV1 } from "./codex-session-executor.js";
 import {
 	type WorkerKubernetesClientV1,
@@ -111,6 +117,10 @@ import type {
 } from "./workspace-snapshot-materializer.js";
 import type { WorkspaceSnapshotObservationCallbackV1 } from "./workspace-snapshot-observation.js";
 import { writeWorkspaceSnapshotSecretV1 } from "./workspace-snapshot-secret.js";
+
+type SessionBrowserScope = BrowserCapabilityBindingV1 & {
+	readonly sessionUserId?: string;
+};
 
 export type WorkloadBrowserBindingResolverV1 = (input: {
 	readonly agentId: string;
@@ -178,6 +188,7 @@ export interface WorkloadRuntimeOptionsV1 {
 	readonly fetch?: typeof fetch;
 	/** Deployment-owned Session binding for the current Browser Sandbox. */
 	readonly browserBinding?: WorkloadBrowserBindingResolverV1;
+	readonly readStandardBrowserRelease?: ReadStandardBrowserRelease;
 	/** Server-derived snapshot projection; request/runtime/annotation inputs are never accepted. */
 	readonly workspaceSnapshotProjection?: WorkspaceSnapshotPodProjectionV1;
 	readonly onWorkspaceSnapshot?: WorkspaceSnapshotObservationCallbackV1;
@@ -211,6 +222,9 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly fence: number;
 		readonly imageDigest: string;
 		readonly manifest: AgentWorkloadDesiredV1["runtimeManifest"];
+		readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
+		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
+		readonly sessionSandboxId?: string;
 		readonly browserBinding?: {
 			readonly agentId: string;
 			readonly sessionId: string;
@@ -755,6 +769,7 @@ export function createWorkloadRuntimeV1(
 	runReconciliationStep<T>(
 		state: WorkloadReconciliationStateV1 | null,
 		step: () => Promise<T>,
+		onRegisteredPod?: (uid: string) => void,
 	): Promise<T>;
 	observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
@@ -765,7 +780,8 @@ export function createWorkloadRuntimeV1(
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	observeSession(
 		state: WorkloadReconciliationStateV1,
-		browserBinding: BrowserCapabilityBindingV1,
+		browserBinding: SessionBrowserScope,
+		expectedPodUid?: string,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	/**
 	 * 排空路径轻量路由复核：缓存命中时跳过签名 readiness，仅核对 Kubernetes
@@ -779,7 +795,8 @@ export function createWorkloadRuntimeV1(
 	 */
 	observeForDrain(
 		state: WorkloadReconciliationStateV1,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
+		expectedPodUid?: string,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 } {
 	if (!Array.isArray(options.templateModelBindings))
@@ -882,6 +899,7 @@ export function createWorkloadRuntimeV1(
 		sequence: number;
 		observing: number;
 		promoted: boolean;
+		registeredPodUid?: string;
 		pass?: ReadinessPass;
 	};
 	const stepScope = new AsyncLocalStorage<StepScope>();
@@ -955,7 +973,7 @@ export function createWorkloadRuntimeV1(
 		state?: Pick<WorkloadReconciliationStateV1, "candidate">,
 		purpose: "authorize" | "cleanup" = "authorize",
 		connectionConsumerControl = false,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
 		/**
 		 * 签名 readiness 的复用与记录（#1889）：`reuse` 对本次观测到的 Pod 返回
 		 * true 时跳过签名 readiness；完整探测通过时以该 Pod 调用 `passed`。
@@ -1102,18 +1120,50 @@ export function createWorkloadRuntimeV1(
 					return true;
 				}
 				const controller = new AbortController();
+				// A standard SDK template exposes browser operations only after probing the actual Session.
+				const manifest = desired.runtimeManifest;
+				const probeManifest =
+					manifest.capabilities?.browser &&
+					modelProjection?.standardTemplateBinding?.transport !== undefined
+						? {
+								...manifest,
+								capabilities: { ...manifest.capabilities, browser: undefined },
+							}
+						: manifest;
+				const { sessionUserId, ...sessionBinding } = browserBinding ?? {};
 				const resolvedBrowserBinding =
-					browserBinding ??
-					(desired.runtimeManifest.capabilities?.browser &&
-					options.browserBinding
+					(browserBinding
+						? BrowserCapabilityBindingV1Schema.parse(sessionBinding)
+						: undefined) ??
+					(probeManifest.capabilities?.browser && options.browserBinding
 						? options.browserBinding({
 								agentId: desired.agentId,
 								workloadRevision: desired.workloadRevision,
 								fence: desired.fence,
 								imageDigest: desired.imageDigest,
-								manifest: desired.runtimeManifest,
+								manifest: probeManifest,
 							})
 						: undefined);
+				const declaration = probeManifest.capabilities?.browser;
+				const source = state?.candidate.configuration.source;
+				let browserRelease: WorkloadReadinessRequestV1["browserRelease"];
+				if (declaration && source) {
+					if (source.kind === "custom") browserRelease = { kind: "custom" };
+					else if (
+						standardTemplateBinding &&
+						options.readStandardBrowserRelease
+					) {
+						browserRelease = await options.readStandardBrowserRelease(
+							{
+								templateId: source.templateId,
+								imageDigest: desired.imageDigest,
+								modelBinding: standardTemplateBinding,
+								browserDeclaration: declaration,
+							},
+							sessionUserId,
+						);
+					} else browserRelease = deniedStandardBrowserRelease;
+				}
 				const timer = setTimeout(() => controller.abort(), 10_000);
 				let probe: Awaited<
 					ReturnType<WorkloadRuntimeOptionsV1["probeRuntime"]>
@@ -1126,7 +1176,8 @@ export function createWorkloadRuntimeV1(
 							fence: desired.fence,
 							imageDigest: desired.imageDigest,
 							baseUrl,
-							manifest: desired.runtimeManifest,
+							manifest: probeManifest,
+							...(browserRelease ? { browserRelease } : {}),
 							...(resolvedBrowserBinding
 								? { browserBinding: resolvedBrowserBinding }
 								: {}),
@@ -1169,28 +1220,29 @@ export function createWorkloadRuntimeV1(
 				const declared = resolveRuntimeManifestCapabilitiesV1(
 					desired.runtimeManifest,
 				);
-				const browserResult =
-					desired.runtimeManifest.capabilities?.browser &&
-					runtimeCapabilities.success &&
-					runtimeCapabilities.data.browser
-						? discoverRuntimeBrowserCapabilityV1(
-								{ schemaVersion: 1 },
-								{
-									declaration: desired.runtimeManifest.capabilities.browser,
-									manifestDigest: desired.imageDigest,
-									probe: runtimeCapabilities.data.browser,
-								},
-							)
-						: desired.runtimeManifest.capabilities?.browser
-							? discoverRuntimeBrowserCapabilityV1(
-									{ schemaVersion: 1 },
-									{
-										declaration: desired.runtimeManifest.capabilities.browser,
+				const browserDeclaration = manifest.capabilities?.browser;
+				const browserResult = browserDeclaration
+					? discoverRuntimeBrowserCapabilityV1(
+							{ schemaVersion: 1 },
+							probeManifest.capabilities?.browser
+								? {
+										declaration: browserDeclaration,
 										manifestDigest: desired.imageDigest,
-										probe: undefined,
+										probe: runtimeCapabilities.success
+											? runtimeCapabilities.data.browser
+											: undefined,
+									}
+								: {
+										failure: {
+											status: "unavailable",
+											errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
+											reason:
+												"Browser readiness is checked in the current Session",
+											retryable: true,
+										},
 									},
-								)
-							: undefined;
+						)
+					: undefined;
 				const browser = browserResult
 					? BrowserCapabilityProjectionV1Schema.parse(browserResult)
 					: undefined;
@@ -1641,9 +1693,10 @@ export function createWorkloadRuntimeV1(
 
 	async function observe(
 		state: WorkloadReconciliationStateV1,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
 		reconciliationObservation = false,
 		reconcileCertificateState = true,
+		expectedPodUid?: string,
 	) {
 		const scope = stepScope.getStore();
 		const sequence = scope ? ++scope.sequence : 0;
@@ -1769,7 +1822,9 @@ export function createWorkloadRuntimeV1(
 				matchesStep(scope, state)
 			)
 				scope.pass = passed;
-			return health;
+			return expectedPodUid && expectedPodUid !== passedPodUid
+				? ("drifted" as const)
+				: health;
 		} finally {
 			if (scope) scope.observing--;
 		}
@@ -1782,7 +1837,8 @@ export function createWorkloadRuntimeV1(
 	 */
 	async function observeForDrain(
 		state: WorkloadReconciliationStateV1,
-		browserBinding?: BrowserCapabilityBindingV1,
+		browserBinding?: SessionBrowserScope,
+		expectedPodUid?: string,
 	) {
 		const binding = readinessBinding(state);
 		const pass =
@@ -1791,7 +1847,7 @@ export function createWorkloadRuntimeV1(
 				: undefined;
 		const age = pass ? Date.now() - pass.passedAt : -1;
 		if (!binding || !pass || age < 0 || age >= drainReadinessMaxAgeMs)
-			return observe(state, browserBinding);
+			return observe(state, browserBinding, false, true, expectedPodUid);
 		observedCapabilities.delete(state);
 		let capabilities: WorkloadCapabilitiesV1 | undefined;
 		let passedPodUid: string | undefined;
@@ -1806,7 +1862,9 @@ export function createWorkloadRuntimeV1(
 			false,
 			browserBinding,
 			{
-				reuse: (podUid) => podUid === pass.podUid,
+				reuse: (podUid) =>
+					podUid === pass.podUid &&
+					(!expectedPodUid || expectedPodUid === podUid),
 				passed(podUid) {
 					passedPodUid = podUid;
 				},
@@ -1823,7 +1881,9 @@ export function createWorkloadRuntimeV1(
 				podUid: passedPodUid,
 				passedAt: Date.now(),
 			});
-		return health;
+		return expectedPodUid && expectedPodUid !== (passedPodUid ?? pass.podUid)
+			? ("drifted" as const)
+			: health;
 	}
 	async function observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
@@ -1875,7 +1935,7 @@ export function createWorkloadRuntimeV1(
 			: health;
 	}
 	return {
-		async runReconciliationStep(state, step) {
+		async runReconciliationStep(state, step, onRegisteredPod) {
 			const scope: StepScope = {
 				state,
 				snapshot: structuredClone(state),
@@ -1885,7 +1945,10 @@ export function createWorkloadRuntimeV1(
 				promoted: false,
 			};
 			try {
-				return await stepScope.run(scope, step);
+				const result = await stepScope.run(scope, step);
+				if (scope.active && scope.observing === 0 && scope.registeredPodUid)
+					onRegisteredPod?.(scope.registeredPodUid);
+				return result;
 			} finally {
 				// Async children inherit ALS after the callback returns; invalidate them too.
 				if (scope.active && scope.observing > 0 && scope.state)
@@ -2665,19 +2728,27 @@ export function createWorkloadRuntimeV1(
 		async observeVerifiedControlRoute(state) {
 			return observeVerifiedControl(state, false);
 		},
-		async observeSession(state, browserBinding) {
+		async observeSession(state, browserBinding, expectedPodUid) {
 			// A newly started Runtime Host can miss the first bounded /healthz
 			// window while its bridge is still starting. Retry one incomplete probe
 			// for Session delivery; any second timeout remains fail-closed and is
 			// handled by the existing reconciliation retry/route closure policy.
-			const health = await observe(state, browserBinding);
-			return health === "unreachable" ? observe(state, browserBinding) : health;
+			const health = await observe(
+				state,
+				browserBinding,
+				false,
+				true,
+				expectedPodUid,
+			);
+			return health === "unreachable"
+				? observe(state, browserBinding, false, true, expectedPodUid)
+				: health;
 		},
 		async observe(state, reconcileCertificateState) {
 			return observe(state, undefined, true, reconcileCertificateState);
 		},
-		async observeForDrain(state, browserBinding) {
-			return observeForDrain(state, browserBinding);
+		async observeForDrain(state, browserBinding, expectedPodUid) {
+			return observeForDrain(state, browserBinding, expectedPodUid);
 		},
 		async activateSecrets(state, input) {
 			assertCandidateMaterializationAllowed(state);
@@ -2868,6 +2939,15 @@ export function createWorkloadRuntimeV1(
 				!(await adapter.closeAgent(state.agentId, state.revision, state.fence))
 			)
 				throw new Error("Workload route is closing");
+			const rememberPod = () => {
+				if (
+					scope?.active &&
+					scope.sequence === sequence &&
+					matchesStep(scope, state) &&
+					pass
+				)
+					scope.registeredPodUid = pass.podUid;
+			};
 			const workload = desiredForRecovery(state);
 			if (options.policy.sigCoreSdkTrialImage) {
 				await adapter.promote(
@@ -2876,6 +2956,7 @@ export function createWorkloadRuntimeV1(
 					"closed",
 					reconcileCertificateState,
 				);
+				rememberPod();
 				return;
 			}
 			const result = await adapter.switchRoute(
@@ -2900,6 +2981,7 @@ export function createWorkloadRuntimeV1(
 			);
 			if (result.status !== "completed")
 				throw new Error("Workload route is unavailable");
+			rememberPod();
 		},
 		async cleanup(state, deleteNewVolume, input) {
 			if (

@@ -132,6 +132,8 @@ export interface WorkerRuntimeHostClientOptionsV1 {
 	readonly fetch?: typeof fetch;
 	/** Resolved from the authorized Workload, never the event or request body. */
 	readonly nativeToolTemplate?: "claude" | "codex" | "pi";
+	/** Only an admitted SDK browser route starts operations with projected browser metadata. */
+	readonly sessionBrowserFacts?: true;
 }
 
 /** Projection of the original accepted Execution, never a subject's current Key alias. */
@@ -1033,16 +1035,18 @@ export function createWorkerRuntimeHostClientV1(
 // #2979：只有操作事实需要转换为平台形状；思考过程等其他 V2 事件原样交给 Core 精确校验。
 function workerRuntimeEvent(
 	event: RuntimeEvent,
-	nativeToolTemplate?: WorkerRuntimeHostClientOptionsV1["nativeToolTemplate"],
+	options: WorkerRuntimeHostClientOptionsV1,
 ) {
 	if (
 		event.schemaVersion === 2 &&
 		event.type === "operation" &&
 		event.payload.kind === "tool" &&
 		event.payload.executionBoundary !== undefined &&
-		!(nativeToolTemplate === "codex" && event.payload.toolId === "shell") &&
-		!(nativeToolTemplate === "pi" && event.payload.toolId === "Read") &&
-		(nativeToolTemplate !== "claude" ||
+		!(
+			options.nativeToolTemplate === "codex" && event.payload.toolId === "shell"
+		) &&
+		!(options.nativeToolTemplate === "pi" && event.payload.toolId === "Read") &&
+		(options.nativeToolTemplate !== "claude" ||
 			![
 				"Bash",
 				"Read",
@@ -1056,12 +1060,13 @@ function workerRuntimeEvent(
 	)
 		return failure("RUNTIME_EVENT_INVALID", true);
 	return event.schemaVersion === 2 && event.type === "operation"
-		? operationEvent(event)
+		? operationEvent(event, options.sessionBrowserFacts === true)
 		: event;
 }
 
 function operationEvent(
 	event: RuntimeEventV2,
+	sessionBrowserFacts: boolean,
 ): ConversationRuntimeOperationEventV2 {
 	const fact = event.payload;
 	const base = {
@@ -1085,6 +1090,18 @@ function operationEvent(
 			...base,
 			kind: "tool",
 			toolId: fact.toolId,
+			// Older Host journals lack the revision/digest pair. Only a complete binding is authoritative.
+			...(sessionBrowserFacts &&
+			fact.browser?.workloadRevision &&
+			fact.browser.imageDigest
+				? {
+						browser: {
+							...fact.browser,
+							workloadRevision: fact.browser.workloadRevision,
+							imageDigest: fact.browser.imageDigest,
+						},
+					}
+				: {}),
 			...(fact.executionBoundary === undefined
 				? {}
 				: { executionBoundary: fact.executionBoundary }),
@@ -1169,6 +1186,7 @@ export function createWorkerRuntimeHostClientV3(
 		schema: { parse(input: unknown): T },
 		responseSchema: { parse(input: unknown): R },
 		signal?: AbortSignal,
+		responseLimit = maximumResponseBytes,
 	): Promise<R> {
 		let body: T;
 		try {
@@ -1186,7 +1204,7 @@ export function createWorkerRuntimeHostClientV3(
 		);
 		try {
 			return responseSchema.parse(
-				JSON.parse(await boundedResponseText(response)),
+				JSON.parse(await boundedResponseText(response, responseLimit)),
 			);
 		} catch {
 			return failure("RUNTIME_RESPONSE_INVALID", true);
@@ -1276,6 +1294,7 @@ export function createWorkerRuntimeHostClientV3(
 				RuntimeBrowserHandoffRequestV3Schema,
 				RuntimeBrowserHandoffResponseV3Schema,
 				signal,
+				value.handoff.kind === "page" ? 2_016_384 : maximumResponseBytes,
 			),
 		browserSideEffect: (
 			value: RuntimeBrowserSideEffectConfirmationRequestV3,
@@ -1328,7 +1347,7 @@ export function createWorkerRuntimeHostClientV3(
 			for await (const event of eventStream(response, RuntimeEventSchema)) {
 				if (event.executionId !== body.executionId)
 					return failure("RUNTIME_EVENT_INVALID", true);
-				yield workerRuntimeEvent(event, options.nativeToolTemplate);
+				yield workerRuntimeEvent(event, options);
 			}
 		},
 	};
@@ -2180,7 +2199,7 @@ export function createWorkerRuntimeHostClientV4(
 				return {
 					...replay,
 					events: replay.events.map((event) =>
-						workerRuntimeEvent(event, options.nativeToolTemplate),
+						workerRuntimeEvent(event, options),
 					),
 				};
 			} catch {

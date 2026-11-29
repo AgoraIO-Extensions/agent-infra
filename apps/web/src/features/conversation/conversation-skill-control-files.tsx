@@ -16,12 +16,15 @@ import { client as defaultClient } from "../../pilot/generated/client.gen.js";
 import type { FileLimitsV1 } from "../../pilot/generated/index.js";
 import {
 	describeConversationFile,
+	hasCurrentFileLimits,
 	uploadConversationFile,
 } from "./conversation-file-transfer.js";
 import {
 	type SkillControlFileEntry,
+	skillControlFileError,
 	skillControlFileIds,
 	skillControlFileLimitV1,
+	skillControlFileMaxBytes,
 	skillControlFileSelectionError,
 	skillControlFilesReady,
 } from "./conversation-skill-control-file-model.js";
@@ -53,9 +56,22 @@ export function useSkillControlFiles({
 	enabled: boolean;
 	client?: Client;
 }) {
-	const [entries, setEntries] = useState<SkillControlFileEntry[]>([]);
+	const [uploads, setUploads] = useState<SkillControlFileEntry[]>([]);
 	const [error, setError] = useState<string>();
 	const controllers = useRef(new Map<string, AbortController>());
+	const entries = useMemo(
+		() =>
+			uploads.map((entry) => {
+				if (!uploadRowRetryable(entry)) return entry;
+				if (!limits || !acceptsControlFiles(limits))
+					return { ...entry, retryable: false };
+				const rejection = skillControlFileError(entry.file, limits.maxBytes);
+				return rejection
+					? { ...entry, error: rejection, retryable: false }
+					: entry;
+			}),
+		[limits, uploads],
+	);
 
 	useEffect(
 		() => () => {
@@ -67,7 +83,7 @@ export function useSkillControlFiles({
 
 	const update = useCallback(
 		(localId: string, patch: Partial<SkillControlFileEntry>) => {
-			setEntries((current) =>
+			setUploads((current) =>
 				current.map((entry) =>
 					entry.localId === localId ? { ...entry, ...patch } : entry,
 				),
@@ -116,16 +132,16 @@ export function useSkillControlFiles({
 	const addFiles = useCallback(
 		(selected: readonly File[]) => {
 			if (!enabled || !conversationId || selected.length === 0) return;
+			if (!hasCurrentFileLimits(limits) || !acceptsControlFiles(limits)) return;
 			const rejection = skillControlFileSelectionError(
 				entries.length,
 				selected,
+				limits.maxBytes,
 			);
 			if (rejection) {
 				setError(rejection);
 				return;
 			}
-			// 区块在限制不接受 text/plain 时不提供入口；这里仍按同一条件拒绝，不创建上传。
-			if (!limits || !acceptsControlFiles(limits)) return;
 			setError(undefined);
 			for (const file of selected) {
 				const entry: SkillControlFileEntry = {
@@ -133,7 +149,7 @@ export function useSkillControlFiles({
 					file,
 					status: "uploading",
 				};
-				setEntries((current) => [...current, entry]);
+				setUploads((current) => [...current, entry]);
 				void transfer(entry, limits);
 			}
 		},
@@ -143,7 +159,7 @@ export function useSkillControlFiles({
 	const remove = useCallback((localId: string) => {
 		controllers.current.get(localId)?.abort();
 		controllers.current.delete(localId);
-		setEntries((current) =>
+		setUploads((current) =>
 			current.filter((entry) => entry.localId !== localId),
 		);
 		setError(undefined);
@@ -152,7 +168,13 @@ export function useSkillControlFiles({
 	const retry = useCallback(
 		(localId: string) => {
 			const entry = entries.find((item) => item.localId === localId);
-			if (!entry || !limits || !uploadRowRetryable(entry)) return;
+			if (
+				!entry ||
+				!hasCurrentFileLimits(limits) ||
+				!acceptsControlFiles(limits) ||
+				!uploadRowRetryable(entry)
+			)
+				return;
 			void transfer(entry, limits);
 		},
 		[entries, limits, transfer],
@@ -161,7 +183,7 @@ export function useSkillControlFiles({
 	const clear = useCallback(() => {
 		for (const controller of controllers.current.values()) controller.abort();
 		controllers.current.clear();
-		setEntries([]);
+		setUploads([]);
 		setError(undefined);
 	}, []);
 
@@ -247,7 +269,7 @@ export function SkillControlFilePicker({
 						<small id={limitId}>
 							仅支持 {skillControlFileLimitV1.mediaType} 文本文件，最多{" "}
 							{skillControlFileLimitV1.maxFiles} 个，单个文件不超过{" "}
-							{skillControlFileLimitV1.maxBytes} 字节。
+							{skillControlFileMaxBytes(limits?.maxBytes)} 字节。
 						</small>
 					</div>
 					<Button

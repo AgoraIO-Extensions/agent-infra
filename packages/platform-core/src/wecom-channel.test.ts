@@ -1197,6 +1197,7 @@ it("requires the current company identity, active Owner, binding and Agent avail
 		channelRevision: "v1",
 	};
 	let active = true;
+	let personalRuntime = false;
 	let organizations = ["org-1"];
 	let owners = ["owner"];
 	let channelEnabled = true;
@@ -1226,7 +1227,14 @@ it("requires the current company identity, active Owner, binding and Agent avail
 		state: {
 			async readAuthorityState() {
 				return {
-					management,
+					personalRuntime,
+					management: personalRuntime
+						? {
+								...management,
+								ownerIds: owners,
+								serviceAvailability: "starting" as const,
+							}
+						: management,
 					configuration: channelEnabled
 						? configuration
 						: {
@@ -1283,6 +1291,21 @@ it("requires the current company identity, active Owner, binding and Agent avail
 	active = true;
 	owners = [];
 	expect(await auth.authorize(message)).toMatchObject({ outcome: "denied" });
+	personalRuntime = true;
+	owners = ["company-user"];
+	const privateMessage = {
+		...message,
+		conversationType: "single" as const,
+		peerId: message.senderId,
+	};
+	expect(await auth.authorize(privateMessage)).toMatchObject({
+		outcome: "allowed",
+	});
+	expect(await auth.authorize(message)).toMatchObject({ outcome: "denied" });
+	owners = ["another-user"];
+	expect(await auth.authorize(privateMessage)).toMatchObject({
+		outcome: "denied",
+	});
 });
 
 it("rejects replay through a replacement binding without starting another execution", async () => {

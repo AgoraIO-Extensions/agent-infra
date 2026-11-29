@@ -5,6 +5,7 @@ import {
 	PROVIDER_REGISTRY,
 	projectProviderCapabilities,
 	resolveProviderRegistration,
+	selectProviderDeploymentBinding,
 } from "./provider-registry.js";
 
 describe("fixed Provider Registry", () => {
@@ -217,9 +218,6 @@ describe("fixed Provider Registry", () => {
 });
 
 it("selects only reviewed evidence for the exact deployed driver, image and configuration", async () => {
-	const { selectProviderDeploymentBinding } = await import(
-		"./provider-registry.js"
-	);
 	const driver = PROVIDER_REGISTRY.claude.runtimeDriverBinding;
 	const image = "sha256:" + "a".repeat(64);
 	const evidence = {
@@ -243,3 +241,87 @@ it("selects only reviewed evidence for the exact deployed driver, image and conf
 	expect(select([evidence, evidence])).toBeUndefined();
 	expect(select([])).toBeUndefined();
 });
+
+it.each(["pi", "codex", "claude", "opencode"] as const)(
+	"projects only the separately confirmed report capability on the admitted %s SDK release",
+	(template) => {
+		const driver = resolveProviderRegistration(
+			template,
+			"paseo-sdk-pod",
+		).runtimeDriverBinding;
+		const digest = "sha256:" + "d".repeat(64);
+		const version = "configuration-2-" + "f".repeat(64);
+		const row = {
+			runtimeDriverBinding: driver,
+			imageDigest: digest,
+			configVersion: version,
+			configurationRevision: 2,
+			conformance: "passed",
+			probe: "passed",
+			recovery: "supported",
+			result: "confirmed",
+			resultFiles: "passed",
+		} as const;
+		const declared = {
+			resultFiles: true,
+			attachments: true,
+			modelSelection: true,
+			connection: true,
+			supplementaryInstruction: true,
+		};
+		const select = (
+			rows: Parameters<typeof selectProviderDeploymentBinding>[0],
+		) =>
+			selectProviderDeploymentBinding(
+				rows,
+				template === "opencode" ? "acp" : template,
+				digest,
+				version,
+				"paseo-sdk-pod",
+			);
+		expect(
+			projectProviderCapabilities(select([row]), declared, driver),
+		).toEqual({
+			resultFiles: template !== "codex",
+			attachments: false,
+			modelSelection: false,
+			connection: false,
+			supplementaryInstruction: false,
+		});
+		const withAttachments = { ...row, attachments: "passed" as const };
+		expect(
+			projectProviderCapabilities(select([withAttachments]), declared, driver)
+				.attachments,
+		).toBe(template !== "codex");
+		expect(
+			projectProviderCapabilities(
+				select([withAttachments]),
+				{ ...declared, attachments: false },
+				driver,
+			).attachments,
+		).toBe(false);
+		expect(
+			projectProviderCapabilities(
+				select([{ ...withAttachments, probe: "failed" }]),
+				declared,
+				driver,
+			).attachments,
+		).toBe(false);
+		for (const rows of [
+			[{ ...row, resultFiles: undefined }],
+			[{ ...row, imageDigest: "sha256:" + "e".repeat(64) }],
+			[
+				{
+					...row,
+					runtimeDriverBinding:
+						PROVIDER_REGISTRY[template].runtimeDriverBinding,
+				},
+			],
+			[row, row],
+		]) {
+			expect(
+				projectProviderCapabilities(select(rows), declared, driver).resultFiles,
+			).toBe(false);
+		}
+	},
+);

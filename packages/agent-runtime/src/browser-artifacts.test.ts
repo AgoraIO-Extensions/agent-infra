@@ -54,6 +54,10 @@ class FakeLocator {
 		return this.name;
 	}
 
+	async elementHandle() {
+		return this;
+	}
+	async dispose() {}
 	async isVisible() {
 		return true;
 	}
@@ -89,6 +93,7 @@ class FakePage {
 		suggestedFilename: () => "invoice.pdf",
 		createReadStream: async () => Readable.from(Buffer.from("pdf")),
 		failure: async () => null,
+		delete: async () => {},
 	};
 
 	on(event: string, handler: (value: unknown) => void) {
@@ -182,15 +187,19 @@ describe("Browser artifact producer", () => {
 			kind: "upload" as const,
 			page: reference,
 			target: uploadTarget,
-			file: {
-				descriptor: {
-					name: "input.txt",
-					mediaType: "text/plain",
-					sizeBytes: uploadBytes.byteLength,
-					sha256:
-						"c96c6d5be8d08a12e7b5cdc1b207fa6b2430974c86803d8891675e76fd992c20",
-				},
-				bytes: uploadBytes,
+			upload: {
+				attachmentRef: ".agent-infra/attachments/synthetic/input.txt",
+				read: vi.fn(async () => ({
+					descriptor: {
+						name: "input.txt",
+						mediaType: "text/plain",
+						sizeBytes: uploadBytes.byteLength,
+						sha256:
+							"c96c6d5be8d08a12e7b5cdc1b207fa6b2430974c86803d8891675e76fd992c20",
+					},
+					bytes: uploadBytes,
+					revalidate: vi.fn(),
+				})),
 			},
 			idempotencyKey: "upload-1",
 			operationRef: "browser-operation-upload",
@@ -203,6 +212,7 @@ describe("Browser artifact producer", () => {
 			},
 		};
 		const preview = await controller.executeAction(uploadRequest);
+		expect(uploadRequest.upload.read).not.toHaveBeenCalled();
 		expect(preview.reasonCode).toBe(
 			"BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
 		);
@@ -215,5 +225,6 @@ describe("Browser artifact producer", () => {
 			}),
 		).resolves.toMatchObject({ status: "completed" });
 		expect(page.calls.upload).toHaveLength(1);
+		expect(uploadRequest.upload.read).toHaveBeenCalledOnce();
 	});
 });

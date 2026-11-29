@@ -538,6 +538,7 @@ export const workloadReconciliations = platformSchema.table(
 			.defaultNow()
 			.notNull(),
 		certificateReconciliation: jsonb("certificate_reconciliation"),
+		registeredPodUid: text("registered_pod_uid"),
 	},
 	(table) => [
 		check(

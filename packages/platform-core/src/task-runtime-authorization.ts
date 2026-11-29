@@ -22,6 +22,11 @@ import {
 import type { WorkloadReconciliationStateV1 } from "./workload-reconciliation.js";
 
 export interface TaskRuntimeRecoveryStateV1 {
+	/** Store-persisted managed target binding for already dispatched work. */
+	readonly registeredRuntime?: {
+		readonly hostPodUid: string;
+		readonly sessionPodUid: string;
+	};
 	/** Production Store supplies this under the original claim lease; absence never permits routing. */
 	readonly sandboxResource?: SessionSandboxRuntimeStateV1 | null;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
@@ -42,6 +47,8 @@ export interface TaskRuntimeRecoveryStateV1 {
 }
 
 export interface TaskRuntimeAuthorizationRecordV1 {
+	/** The pinned managed registration has been withdrawn or replaced. */
+	readonly staleManagedRegistration?: true;
 	readonly authorizationRecordId: string;
 	readonly executionId: string;
 	readonly boundary: TaskAuthorizationBoundaryV1;
@@ -339,6 +346,102 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 		);
 	}
 
+	async function currentPrincipal(
+		claim: ConversationDispatchClaimV1,
+		record: Awaited<ReturnType<typeof recordFor>>,
+		signal: AbortSignal,
+	) {
+		let application: CurrentTaskApplicationV1 | null = null;
+		let user: CurrentTaskUserV1 | null = null;
+		let useGrant: CurrentTaskApiUseGrantV1 | null = null;
+		if (record.boundary.principal.kind === "application") {
+			if (!options.resolveCurrentApplication) unavailable();
+			application = await options.resolveCurrentApplication(
+				record.boundary.principal.id,
+				record.boundary.agentId,
+				signal,
+			);
+		} else {
+			user = await options.resolveCurrentUser(
+				record.boundary.principal.id,
+				signal,
+			);
+			if (
+				isTaskApiChannelV1(
+					record.boundary.channelId,
+					record.boundary.principal,
+				) ||
+				record.boundary.channelId === "eval"
+			) {
+				if (!options.resolveCurrentApiUseGrant) unavailable();
+				useGrant = await options.resolveCurrentApiUseGrant(
+					record.boundary.principal,
+					record.boundary.agentId,
+					signal,
+				);
+			}
+		}
+		const latest = await recordFor(claim, signal);
+		if (
+			latest.authorizationRecordId !== record.authorizationRecordId ||
+			latest.boundary.principal.kind !== record.boundary.principal.kind ||
+			latest.boundary.principal.id !== record.boundary.principal.id
+		)
+			denied("TASK_AUTHORIZATION_BINDING_INVALID");
+		const revoked =
+			latest.revokedAt ||
+			(options.channelAuthorizationCurrent &&
+				!(await options.channelAuthorizationCurrent(latest, signal))) ||
+			!(latest.boundary.principal.kind === "application"
+				? application &&
+					isTaskApplicationAuthorizationCurrentV1({
+						boundary: latest.boundary,
+						application,
+						agent: latest.agent,
+					})
+				: user &&
+					isTaskAuthorizationCurrentV1({
+						boundary: latest.boundary,
+						user,
+						useGrant,
+						agent: latest.agent,
+					}));
+		return { latest, allowed: !revoked };
+	}
+
+	// External runtimes own their workload. Only a current user business authorization
+	// may send or read their operation; a hosted recovery/control grant is insufficient.
+	async function authorizePersonalRuntime(
+		claim: ConversationDispatchClaimV1,
+		signal: AbortSignal,
+	): Promise<"allowed" | "denied" | "unavailable"> {
+		try {
+			if (
+				claim.leaseOwner !== options.workerId ||
+				claim.principal?.kind !== "user"
+			)
+				return "denied";
+			const record = await readBusinessRecord(claim, signal);
+			if (
+				!record ||
+				record.revokedAt ||
+				record.boundary.principal.kind !== "user"
+			)
+				return "denied";
+			const { allowed, latest } = await currentPrincipal(claim, record, signal);
+			return allowed &&
+				latest.agent.status === "available" &&
+				latest.agent.desiredState === "running"
+				? "allowed"
+				: "denied";
+		} catch (error) {
+			return error instanceof ConversationRuntimeHostError &&
+				error.code.startsWith("TASK_AUTHORIZATION_")
+				? "denied"
+				: "unavailable";
+		}
+	}
+
 	async function current(
 		context: Context,
 		state: TaskRuntimeRecoveryStateV1,
@@ -358,8 +461,6 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 					"events.persist",
 					"events.ack",
 					...(state.generationIsolation ? ["generation.cancel"] : []),
-					"browser.handoff",
-					"browser.side_effect",
 				].includes(command)
 			)
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
@@ -394,11 +495,6 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 			denied("TASK_AUTHORIZATION_BINDING_INVALID");
 		const isolation = isolationAuthority(context, state);
 		if (isolation) return { authority: isolation, record };
-		if (command === "browser.handoff" || command === "browser.side_effect")
-			return {
-				authority: await control(context, "recovery", signal),
-				record,
-			};
 		if (terminalEventRecovery(context.claim, state)) {
 			if (!["session.status", "events.persist", "events.ack"].includes(command))
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
@@ -418,62 +514,12 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				authority: await control(context, "authorization_revoked", signal),
 				record,
 			};
-		let application: CurrentTaskApplicationV1 | null = null;
-		let user: CurrentTaskUserV1 | null = null;
-		let useGrant: CurrentTaskApiUseGrantV1 | null = null;
-		if (record.boundary.principal.kind === "application") {
-			if (!options.resolveCurrentApplication) unavailable();
-			application = await options.resolveCurrentApplication(
-				record.boundary.principal.id,
-				record.boundary.agentId,
-				signal,
-			);
-		} else {
-			user = await options.resolveCurrentUser(
-				record.boundary.principal.id,
-				signal,
-			);
-			if (
-				isTaskApiChannelV1(
-					record.boundary.channelId,
-					record.boundary.principal,
-				) ||
-				record.boundary.channelId === "eval"
-			) {
-				if (!options.resolveCurrentApiUseGrant) unavailable();
-				useGrant = await options.resolveCurrentApiUseGrant(
-					record.boundary.principal,
-					record.boundary.agentId,
-					signal,
-				);
-			}
-		}
-		const latest = await recordFor(context.claim, signal);
-		if (
-			latest.authorizationRecordId !== context.authorizationRecordId ||
-			latest.boundary.principal.kind !== context.principal.kind ||
-			latest.boundary.principal.id !== context.principal.id
-		)
-			denied("TASK_AUTHORIZATION_BINDING_INVALID");
-		if (
-			latest.revokedAt ||
-			(options.channelAuthorizationCurrent &&
-				!(await options.channelAuthorizationCurrent(latest, signal))) ||
-			!(latest.boundary.principal.kind === "application"
-				? application &&
-					isTaskApplicationAuthorizationCurrentV1({
-						boundary: latest.boundary,
-						application,
-						agent: latest.agent,
-					})
-				: user &&
-					isTaskAuthorizationCurrentV1({
-						boundary: latest.boundary,
-						user,
-						useGrant,
-						agent: latest.agent,
-					}))
-		)
+		const { latest, allowed } = await currentPrincipal(
+			context.claim,
+			record,
+			signal,
+		);
+		if (!allowed)
 			return {
 				authority: await control(context, "authorization_revoked", signal),
 				record: latest,
@@ -483,6 +529,20 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				authority: await control(context, "stop", signal),
 				record: latest,
 			};
+		if (
+			latest.staleManagedRegistration &&
+			["turn.submit", "turn.supplement", "native-capability.invoke"].includes(
+				command,
+			)
+		)
+			unavailable("RUNTIME_ROUTE_STALE");
+		if (command === "browser.handoff" || command === "browser.side_effect") {
+			if (state.latchedControlReason) denied("TASK_AUTHORIZATION_CONTROL_ONLY");
+			return {
+				authority: await control(context, "recovery", signal),
+				record: latest,
+			};
+		}
 		const workload = latest.workload;
 		const nativeCapability =
 			context.claim.operation === "conversation.native-capability.invoke.v1";
@@ -574,6 +634,11 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				signal,
 			);
 			if (
+				claim.operation === "conversation.browser.handoff.v1" &&
+				(result.purpose !== "control" || result.reason !== "recovery")
+			)
+				return { outcome: "denied" };
+			if (
 				context.kind === "business" &&
 				!state.generationIsolation &&
 				result.purpose === "control" &&
@@ -600,6 +665,7 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 	}
 	return {
 		authorizeClaim,
+		authorizePersonalRuntime,
 		current,
 		recordSystemControl: control,
 		readRuntimeState: stateFor,

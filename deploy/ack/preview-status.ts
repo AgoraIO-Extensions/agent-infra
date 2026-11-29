@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 
-const namespace = "agent-infra-preview-p1";
+import { previewDeployments, reviewPreviewAccess } from "./preview-access.ts";
+
+import { previewSlot } from "./preview-slot.ts";
 const secretName = "preview-slot-status";
-const deployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web", "agent-infra-directory"];
 
 type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; generation?: number };
 type Resource = { metadata: ObjectMetadata; data?: Record<string, string>; spec?: { replicas?: number }; status?: { readyReplicas?: number; observedGeneration?: number } };
@@ -26,13 +27,16 @@ export function previewRun(runId: unknown, attempt: unknown): { runId: string; a
 }
 
 export function main(phase: string, env: NodeJS.ProcessEnv) {
+	const slot = previewSlot(env.PREVIEW_SLOT);
+	const namespace = "agent-infra-preview-" + slot;
 	const audience = env.KUBERNETES_OIDC_AUDIENCE;
-	if (phase !== "status" || !audience || !/^[\w.:-]{1,128}$/u.test(audience) || !env.RUNNER_TEMP)
+	if ((phase !== "status" && phase !== "access") || !audience || !/^[\w.:-]{1,128}$/u.test(audience) || !env.RUNNER_TEMP)
 		throw new Error("PREVIEW_STATUS_CONFIGURATION_INVALID");
 	const dir = mkdtempSync(join(env.RUNNER_TEMP, "preview-status-"));
 	const config = join(dir, "kubeconfig");
 	try {
 		writeFileSync(config, oidcKubeconfig(audience, fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url)), "/etc/agent-infra/kube-ca/ca.crt"), { mode: 0o600 });
+		if (phase === "access") return reviewPreviewAccess(config, env, slot);
 		function get(...args: string[]): Resource | undefined {
 			const result = spawnSync("kubectl", ["--kubeconfig", config, "--request-timeout=15s", "get", ...args], { env, timeout: 60_000, encoding: "utf8" });
 			if (result.status !== 0) throw new Error();
@@ -44,15 +48,15 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			return object?.metadata;
 		};
 		const current = readNamespace();
-		if (current === undefined) return { slot: "p1", state: "empty" };
-		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
-		if (current.deletionTimestamp) return { slot: "p1", state: "terminating" };
+		if (current === undefined) return { slot, state: "empty" };
+		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== slot) throw new Error();
+		if (current.deletionTimestamp) return { slot, state: "terminating" };
 		if (current.labels["agent-infra.agora.io/preview-status"] !== "ready")
-			return { slot: "p1", state: "incomplete" };
+			return { slot, state: "incomplete" };
 		function namespaceTransition(): "terminating" | "empty" | "incomplete" | undefined {
 			const live = readNamespace();
 			if (!live) return "empty";
-			if (live.name !== namespace || live.uid !== current?.uid || live.labels?.["agent-infra.agora.io/environment"] !== "p1") throw new Error();
+			if (live.name !== namespace || live.uid !== current?.uid || live.labels?.["agent-infra.agora.io/environment"] !== slot) throw new Error();
 			if (live.deletionTimestamp) return "terminating";
 			if (live.labels["agent-infra.agora.io/preview-status"] !== "ready") return "incomplete";
 		}
@@ -69,11 +73,11 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			return object ? { object } as const : { state: namespaceTransition() ?? "incomplete" } as const;
 		}
 		const first = readMarker();
-		if (!first.object) return { slot: "p1", state: first.state };
+		if (!first.object) return { slot, state: first.state };
 		const marker = first.object;
 		if (marker.metadata.name !== secretName || marker.metadata.namespace !== namespace || !marker.metadata.resourceVersion) throw new Error();
 		const field = (key: string) => Buffer.from(marker.data?.[key] ?? "", "base64").toString("utf8");
-		if (["changing", "initializing"].includes(field("state"))) return { slot: "p1", state: "incomplete" };
+		if (["changing", "initializing"].includes(field("state"))) return { slot, state: "incomplete" };
 		const revision = Number(field("revision"));
 		const createdAt = current.creationTimestamp;
 		if (field("state") !== "deployed" || !Number.isSafeInteger(revision) || revision < 1 ||
@@ -83,7 +87,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const workloads: Record<string, { ready: number; desired: number }> = {};
 		let complete = true;
 		try {
-			for (const name of [...deployments, "agent-infra-postgres"]) {
+			for (const name of [...previewDeployments, "agent-infra-postgres"]) {
 				const resource = name === "agent-infra-postgres" ? "statefulsets" : "deployments";
 				const live = get("--raw", "/apis/apps/v1/namespaces/" + namespace + "/" + resource + "/" + name + "/status");
 				const desired = live?.spec?.replicas;
@@ -98,20 +102,20 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		}
 		// Reject a sample crossing a deployment, namespace recreation or destroy.
 		const last = readMarker();
-		if (!last.object) return { slot: "p1", state: last.state };
+		if (!last.object) return { slot, state: last.state };
 		const transition = namespaceTransition();
-		if (transition) return { slot: "p1", state: transition };
+		if (transition) return { slot, state: transition };
 		const finalMarker = last.object;
 		if (finalMarker.metadata.name !== secretName || finalMarker.metadata.namespace !== namespace) throw new Error();
 		if (marker.metadata.resourceVersion !== finalMarker.metadata.resourceVersion) {
 			const state = Buffer.from(finalMarker.data?.state ?? "", "base64").toString("utf8");
-			if (["initializing", "changing"].includes(state)) return { slot: "p1", state: "incomplete" };
+			if (["initializing", "changing"].includes(state)) return { slot, state: "incomplete" };
 			throw new Error();
 		}
 		if (!complete) throw new Error();
 		const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
 		return {
-			slot: "p1", state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
+			slot, state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
 			sourceSha, commit: repository + "/commit/" + sourceSha, sourceRun: repository + "/actions/runs/" + runId + "/attempts/" + attempt,
 			revision, createdAt, workloads,
 		};
@@ -126,9 +130,10 @@ if (import.meta.main || (process.argv[1] && import.meta.url === pathToFileURL(pr
 	try {
 		const receipt = main(process.argv[2] ?? "", process.env);
 		console.log(JSON.stringify(receipt));
+		if ("passed" in receipt && !receipt.passed) process.exitCode = 1;
 		if (process.env.GITHUB_STEP_SUMMARY) {
 			const result = JSON.stringify(receipt, null, 2).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-			const links = receipt.sourceRun && receipt.commit ? "[来源部署运行](" + receipt.sourceRun + ") · [源提交](" + receipt.commit + ")\n\n" : "";
+			const links = "sourceRun" in receipt && receipt.sourceRun && receipt.commit ? "[来源部署运行](" + receipt.sourceRun + ") · [源提交](" + receipt.commit + ")\n\n" : "";
 			appendFileSync(process.env.GITHUB_STEP_SUMMARY, links + "<pre>" + result + "</pre>\n");
 		}
 	} catch {

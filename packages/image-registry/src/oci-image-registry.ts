@@ -927,6 +927,43 @@ function hasIdentityContentEncoding(
 	);
 }
 
+/** Read the browser declaration from the published linux/amd64 OCI bytes already retained for release acceptance. */
+export function readPublishedBrowserDeclarationV1(
+	imageDigest: string,
+	manifestBytes: Uint8Array,
+	configBytes: Uint8Array,
+) {
+	if (
+		manifestBytes.length > maxOciResponseBytes ||
+		configBytes.length > maxOciResponseBytes ||
+		digestBytes(manifestBytes) !== imageDigest
+	)
+		return undefined;
+	const manifest = parseOciImageManifest(manifestBytes);
+	if (
+		!manifest ||
+		manifest.configSize !== configBytes.length ||
+		digestBytes(configBytes) !== manifest.configDigest
+	)
+		return undefined;
+	const config = parseOciConfig(
+		parseStrictOciJson(configBytes),
+		manifest.configDigest,
+	);
+	if (
+		config?.ociConfig.operatingSystem !== "linux" ||
+		config.ociConfig.architecture !== "amd64" ||
+		!config.runtimeManifestLabel
+	)
+		return undefined;
+	const { runtimeManifest } = parseRuntimeManifestLabelV1(
+		config.runtimeManifestLabel,
+	);
+	return runtimeManifest.interactionMode === "platform-adapter"
+		? runtimeManifest.capabilities?.browser
+		: undefined;
+}
+
 function parseOciImageManifest(
 	input: Uint8Array,
 ): { readonly configDigest: string; readonly configSize: number } | undefined {

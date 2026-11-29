@@ -43,6 +43,69 @@ function messages(text: string[], initial = "") {
 		.join("");
 }
 
+it.each([
+	["prompt is too long: 202500 tokens > 200000 maximum", 400, true],
+	["prompt is too long: 2 tokens > 200000 maximum", 400, false],
+	["synthetic provider error", 400, false],
+	["prompt is too long: 202500 tokens > 200000 maximum", 503, false],
+] as const)(
+	"preserves only the proven Pi context rejection (%s, %i)",
+	async (message, status, recoverable) => {
+		const transport = await openRuntimeMessagesTransport({
+			client: "pi",
+			piAutoCompaction: true,
+			endpoint: "https://model.example.test",
+			model: "claude-opus-5",
+			effort: "high",
+			authentication: "bearer",
+			credential: "synthetic-model-key",
+			admit: async () => {},
+			fetch: async () =>
+				Response.json(
+					{
+						type: "error",
+						error: { type: "invalid_request_error", message },
+						request_id: "synthetic-private-id",
+					},
+					{ status },
+				),
+		});
+		try {
+			const reply = await fetch(
+				`${transport.modelAccess.endpoint}/v1/messages`,
+				{
+					method: "POST",
+					headers: {
+						"x-api-key": transport.modelAccess.credential,
+					},
+					body: JSON.stringify({
+						model: "claude-opus-5",
+						output_config: { effort: "high" },
+						thinking: { type: "adaptive" },
+						stream: true,
+						messages: [],
+					}),
+				},
+			);
+			expect(reply.status).toBe(400);
+			expect(await reply.json()).toEqual({
+				type: "error",
+				error: {
+					type: "invalid_request_error",
+					message: recoverable
+						? "prompt is too long"
+						: "Runtime model request failed",
+				},
+			});
+			expect(transport.failure()).toBe(
+				recoverable ? undefined : status === 503 ? "unknown" : "failed",
+			);
+		} finally {
+			await transport.close();
+		}
+	},
+);
+
 it.each(["valid", "credential", "late-error", "incomplete"])(
 	"forwards a %s Messages stream with errors contained before native persistence",
 	async (scenario) => {
@@ -1650,6 +1713,11 @@ it("marks a Paseo turn unknown when its model request loses the upstream respons
 });
 
 it.each([
+	{
+		tools: [{ name: "read" }, { name: "browser_browser_observe" }],
+		tool_choice: { type: "auto" },
+		sent: true,
+	},
 	{ tools: [{ name: "read" }], tool_choice: { type: "auto" }, sent: true },
 	{
 		tools: [{ name: "read" }, { name: "read" }],
@@ -1679,6 +1747,7 @@ it.each([
 			endpoint: "https://model.example.test",
 			authentication: "bearer",
 			admit: async () => {},
+			permittedClientTools: ["browser_browser_observe"],
 			openCodeSkills: {
 				folders: ["weekly-report"],
 				verifySources: vi.fn(),

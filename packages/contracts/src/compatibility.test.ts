@@ -49,6 +49,53 @@ function comparePaths(current: string, previous: string) {
 	);
 }
 
+it("admits the reviewed browser page and scoped revoke while preserving prior operations", async () => {
+	const pilot = JSON.parse(await readFile(pilotBrowserArtifactPath, "utf8"));
+	const page =
+		"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page";
+	const pilotBefore = structuredClone(pilot);
+	delete pilotBefore.paths[page];
+	const runtime = JSON.parse(
+		await readFile(
+			new URL(
+				"../artifacts/openapi/runtime-host.v3.openapi.json",
+				import.meta.url,
+			),
+			"utf8",
+		),
+	);
+	const revoke = (document: typeof runtime) =>
+		document.components.schemas.RuntimeBrowserHandoffRequestV3.properties.handoff.oneOf.find(
+			(option: { properties: { kind: { const: string } } }) =>
+				option.properties.kind.const === "revoke",
+		);
+	const legacy = structuredClone(runtime);
+	delete revoke(legacy).properties.handoffId;
+	const directory = await mkdtemp(resolve(tmpdir(), "handoff-revoke-compat-"));
+	const previousPath = resolve(directory, "previous.json");
+	const currentPath = resolve(directory, "current.json");
+	const compare = async (previous: unknown, current: unknown) => {
+		await writeFile(previousPath, JSON.stringify(previous));
+		await writeFile(currentPath, JSON.stringify(current));
+		return comparePaths(currentPath, previousPath).status;
+	};
+	try {
+		expect(await compare(pilotBefore, pilot)).toBe(0);
+		expect(await compare(legacy, runtime)).toBe(0);
+		const weakened = structuredClone(pilot);
+		delete weakened.paths[page].post.responses["403"];
+		expect(await compare(pilotBefore, weakened)).toBe(1);
+		const requiredId = structuredClone(runtime);
+		revoke(requiredId).required.push("handoffId");
+		expect(await compare(legacy, requiredId)).toBe(1);
+		const removedRoute = structuredClone(runtime);
+		delete removedRoute.paths["/internal/runtime/v3/browser/side-effect"];
+		expect(await compare(legacy, removedRoute)).toBe(1);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 /** Build a baseline before Platform task facts were published to Web readers. */
 function removeConversationTaskStatus(document: {
 	components: { schemas: Record<string, unknown> };
@@ -85,33 +132,27 @@ function removeConversationTaskStatus(document: {
 		if (schemas[host] !== undefined) schemas[host] = remove(schemas[host]);
 }
 
-/** #3184 之前的企微回执状态枚举：去掉末尾追加的 `new_conversation`。 */
+/** #3184 / #3227 extend the historical message status enum. */
 function wecomReceiptStatusEnums(value: {
 	paths: Record<string, Record<string, unknown>>;
 }): unknown[][] {
+	type Receipt = { properties: { status: { enum: unknown[] } } };
+	type Projection = Receipt & { oneOf?: [Receipt, Receipt] };
+	type Response = {
+		content: Record<
+			string,
+			{ schema: Projection & { properties: { items?: { items: Projection } } } }
+		>;
+	};
 	const schemaOf = (path: string) =>
-		(
-			value.paths[path]?.get as {
-				responses: Record<
-					string,
-					{ content: Record<string, { schema: Record<string, unknown> }> }
-				>;
-			}
-		)?.responses?.["200"]?.content?.["application/json"]?.schema as
-			| {
-					properties: {
-						items?: { items: { properties: { status: { enum: unknown[] } } } };
-						status?: { enum: unknown[] };
-					};
-			  }
-			| undefined;
-	const list = schemaOf("/api/v1/wecom/receipts")?.properties.items?.items
-		.properties.status.enum;
-	const single = schemaOf("/api/v1/wecom/receipts/{receiptId}")?.properties
-		.status?.enum;
-	return [list, single].filter((values): values is unknown[] =>
-		Array.isArray(values),
-	);
+		(value.paths[path]?.get as { responses: Record<string, Response> })
+			?.responses?.["200"]?.content["application/json"]?.schema;
+	const list = schemaOf("/api/v1/wecom/receipts")?.properties.items?.items;
+	const detail = schemaOf("/api/v1/wecom/receipts/{receiptId}");
+	return [list, detail].map((schema) => {
+		if (!schema) throw new Error("Missing WeCom receipt projection");
+		return (schema.oneOf?.[0] ?? schema).properties.status.enum;
+	});
 }
 function restorePreWecomNewConversationContract(value: {
 	paths: Record<string, Record<string, unknown>>;
@@ -4873,6 +4914,16 @@ describe("contract compatibility command", () => {
 		const current = JSON.parse(
 			await readFile(pilotBrowserArtifactPath, "utf8"),
 		);
+		// #440 predates /busy. Restore the original message-only projections.
+		const list =
+			current.paths["/api/v1/wecom/receipts"].get.responses["200"].content[
+				"application/json"
+			].schema.properties.items;
+		list.items = list.items.oneOf[0];
+		const detail =
+			current.paths["/api/v1/wecom/receipts/{receiptId}"].get.responses["200"]
+				.content["application/json"];
+		detail.schema = detail.schema.oneOf[0];
 		// #440 的历史新增按 #3184 之前的回执状态枚举核对。
 		restorePreWecomMediaRejectionContract(current);
 		restorePreWecomNewConversationContract(current);

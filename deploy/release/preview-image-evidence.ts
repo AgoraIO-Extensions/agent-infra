@@ -1,13 +1,9 @@
-import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { sha256 } from "./image-manifest.mjs";
 import { assertSourceOnMain, previewAttemptJobs, validateCompletedPreviewRun } from "./image-mirror.ts";
+import { previewArtifactReader } from "./preview-artifact.ts";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = "prepare-preview-images.yml";
 const sha40 = /^[a-f0-9]{40}$/u;
-const receiptLimit = 64 * 1024;
 
 type Run = { id: number; run_attempt: number; head_sha: string; run_started_at: string };
 type Step = { name: string; status: string; conclusion: string | null };
@@ -26,24 +22,13 @@ function successfulJob(jobs: Job[], run: Run, name: string, step: string) {
 	if (original && succeeded(original) && original.steps?.some((s) => s.name === step && succeeded(s))) return original;
 }
 
-type Api = (path: string, flags?: string[], maxBuffer?: number) => Buffer;
 type Image = { name: string; sourceSha: string; repository: string };
 
-function readPublishedDigest(api: Api, work: string, toolPath: string | undefined, runId: number, attempt: number,
-	image: Image) {
+function readPublishedDigest(read: ReturnType<typeof previewArtifactReader>["read"], runId: number, attempt: number, image: Image) {
 	const name = `preview-${image.name}-${image.sourceSha}-${attempt}`;
-	const { artifacts } = JSON.parse(api(`actions/runs/${runId}/artifacts?name=${name}&per_page=2`).toString());
-	const [artifact] = artifacts;
-	if (artifacts.length !== 1 || artifact.name !== name || artifact.expired !== false || !positiveInteger(artifact.id) ||
-		(artifact.workflow_run && artifact.workflow_run.id !== runId) ||
-		!positiveInteger(artifact.size_in_bytes) || artifact.size_in_bytes > receiptLimit) return;
-	const zip = api(`actions/artifacts/${artifact.id}/zip`, [], receiptLimit);
-	if (`sha256:${sha256(zip)}` !== artifact.digest) return;
-	const file = join(work, "receipt.zip");
-	writeFileSync(file, zip);
-	const row = JSON.parse(execFileSync("unzip", ["-p", file, "preview-image.json"], {
-		env: { PATH: toolPath }, timeout: 10_000, maxBuffer: receiptLimit, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-	}));
+	const receipt = read(runId, name, "preview-image.json");
+	if (receipt === undefined) return;
+	const row = JSON.parse(receipt);
 	if (row.status === "published" && row.name === image.name && row.sourceSha === image.sourceSha &&
 		typeof row.digest === "string" && /^sha256:[a-f0-9]{64}$/u.test(row.digest) && row.source === image.repository + "@" + row.digest)
 		return row.digest;
@@ -55,12 +40,7 @@ export function priorPublishedDigest(env: NodeJS.ProcessEnv, work: string, image
 		env.GITHUB_EVENT_NAME !== "workflow_dispatch" || !sha40.test(mainSha) || !env.GITHUB_RUN_ID ||
 		env.GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/${workflow}@refs/heads/main`) return;
 
-	const api: Api = (path, flags = [], maxBuffer = 16 * 1024 * 1024) =>
-		execFileSync("gh", ["api", ...flags, `repos/${repo}/${path}`], {
-			env: { PATH: env.PATH, HOME: env.HOME, GH_TOKEN: env.GHCR_TOKEN, GH_HOST: "github.com" },
-			timeout: 60_000, maxBuffer, stdio: ["ignore", "pipe", "pipe"],
-		});
-	const json = (path: string, paginate = false) => JSON.parse(api(path, paginate ? ["--paginate", "--slurp"] : []).toString());
+	const { json, read } = previewArtifactReader(env, env.GHCR_TOKEN, work);
 	try {
 		const pages = json(`actions/workflows/${workflow}/runs?branch=main&event=workflow_dispatch&status=completed&head_sha=${mainSha}&per_page=100`, true);
 		const runs: Run[] = pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
@@ -82,7 +62,7 @@ export function priorPublishedDigest(env: NodeJS.ProcessEnv, work: string, image
 				const attempt = build.run_attempt === run.run_attempt ? run : json(`${path}/attempts/${build.run_attempt}`);
 				if (attempt.id !== run.id || attempt.run_attempt !== build.run_attempt || attempt.head_sha !== mainSha ||
 					!(Date.parse(attempt.run_started_at) <= Date.parse(build.started_at))) continue;
-				const digest = readPublishedDigest(api, work, env.PATH, run.id, build.run_attempt, image);
+				const digest = readPublishedDigest(read, run.id, build.run_attempt, image);
 				if (digest === registryDigest) return digest;
 			} catch {
 				// A run without readable, trusted build evidence cannot authorize reuse.

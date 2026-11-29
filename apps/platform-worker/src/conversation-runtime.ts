@@ -200,6 +200,8 @@ export interface ConversationRuntimeOptionsV2 {
 		}): Promise<ConversationRuntimeStateV2 | null>;
 	};
 	readonly resolveRuntimeHost: (input: {
+		readonly registeredRuntime?: ConversationRuntimeStateV2["registeredRuntime"];
+		readonly recoverPreRegistrationPod?: true;
 		readonly agentId: string;
 		readonly conversationId?: string;
 		readonly actorId?: string;
@@ -224,6 +226,8 @@ export interface ConversationRuntimeOptionsV2 {
 	}) => Promise<{
 		readonly baseUrl: string;
 		readonly corePodAdmission?: true;
+		readonly sessionBrowserFacts?: true;
+		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
 		readonly workerId: string;
 		readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
@@ -266,8 +270,10 @@ export type ConversationRuntimeBrowserSideEffectRequestV1 =
 	ConversationRuntimeEventRequestV1 &
 		Pick<
 			RuntimeBrowserSideEffectConfirmationRequestV3,
-			"command" | "binding"
+			"command" | "binding" | "verifyOnly"
 		> & {
+			readonly acceptedAt?: string;
+			readonly previous?: import("@agent-infra/platform-core").ConversationOperationFactV2;
 			readonly confirmation?: {
 				readonly requestedAt: string;
 				readonly expiresAt: string;
@@ -289,6 +295,33 @@ export type ConversationRuntimeBrowserHandoffDispatchV1 = Readonly<{
 // Browser handoff is a Host-only V3 control command. It is admitted only by
 // the explicit browserHandoff receiver below, never by turn dispatch.
 type Command = RuntimeBusinessCommandV2 | RuntimeControlCommandV2;
+
+/** The Store pinned new submissions before sending. Only a previously dispatched
+ * Execution can recover an unregistered Pod using the pre-rollout layout. */
+function executionPodBinding(
+	state: ConversationRuntimeStateV2,
+	command: Command,
+) {
+	if (state.registeredRuntime)
+		return { registeredRuntime: state.registeredRuntime };
+	const dispatched =
+		state.runtimeSubmitProtocol !== undefined ||
+		(state.executionStatus === "processing" && state.hostSessionRef !== null) ||
+		state.metadataRecovery !== undefined;
+	if (
+		dispatched &&
+		[
+			"session.status",
+			"events.persist",
+			"events.ack",
+			"execution.renew",
+			"turn.stop",
+			"generation.cancel",
+		].includes(command)
+	)
+		return { recoverPreRegistrationPod: true as const };
+	return {};
+}
 
 /** Bounded reuse of one drain's live Kubernetes route observation (#1611). */
 const eventRouteProofMaxAgeMs = 2_000;
@@ -648,6 +681,7 @@ export function createConversationRuntimeV2(
 				signal,
 				workload: beforeRoute.record.workload,
 				sandboxResource: state.sandboxResource,
+				...executionPodBinding(state, command),
 				purpose: authority.purpose,
 				command,
 				// 签名 readiness 只要求在发送前最后一次解析执行（#2134）：通常是 postTarget，
@@ -705,6 +739,7 @@ export function createConversationRuntimeV2(
 				signal,
 				workload: finalRoute.record.workload,
 				sandboxResource: state.sandboxResource,
+				...executionPodBinding(state, command),
 				purpose: finalRoute.authority.purpose,
 				command,
 				...(reusableFinalTarget ? {} : { reuseSignedReadiness: true as const }),
@@ -767,6 +802,7 @@ export function createConversationRuntimeV2(
 					signal,
 					workload: postTargetRoute.record.workload,
 					sandboxResource: state.sandboxResource,
+					...executionPodBinding(state, command),
 					purpose: postTargetRoute.authority.purpose,
 					command,
 				}),
@@ -948,6 +984,7 @@ export function createConversationRuntimeV2(
 					signal,
 					workload: decision.record.workload,
 					sandboxResource: state.sandboxResource,
+					...executionPodBinding(state, command),
 					purpose: decision.authority.purpose,
 					command,
 					// 准备阶段最后一次解析已对同一 Pod 完成签名 readiness，发送前复核沿用（#2134）。
@@ -2207,10 +2244,21 @@ export function createConversationRuntimeV2(
 			denied("RUNTIME_FENCE_STALE");
 		const prepared = await prepare(request, "browser.handoff", active);
 		const { state, authority, client, base } = prepared;
+		if (
+			state.sandboxResource?.resourceFence !==
+			request.handoff.runtime.resourceFence
+		)
+			denied("RUNTIME_FENCE_STALE");
 		if (authority.purpose !== "control") {
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		// The existing recovery control record remains the persistence authority;
 		// only the short-lived Runtime grant names the Host command explicitly.
@@ -2251,6 +2299,17 @@ export function createConversationRuntimeV2(
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending ||
+			(request.verifyOnly !== true &&
+				state.executionStatus !== "submitted" &&
+				state.executionStatus !== "processing")
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
+		if (request.binding.resourceFence !== state.sandboxResource?.resourceFence)
+			denied("RUNTIME_FENCE_STALE");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		const browserAuthority = {
 			...authority,
@@ -2261,12 +2320,14 @@ export function createConversationRuntimeV2(
 			...base,
 			hostSessionRef: state.hostSessionRef,
 			command: request.command,
+			...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 			binding: request.binding,
 			grant: signRequest(
 				{
 					...base,
 					hostSessionRef: state.hostSessionRef,
 					command: request.command,
+					...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 					binding: request.binding,
 				},
 				browserAuthority,
@@ -2594,7 +2655,8 @@ export function createConversationRuntimeV2(
 					request,
 					principal: context.principal,
 					configuration,
-					serviceToken: prepared.target.serviceToken,
+					serviceToken:
+						prepared.target.oauthServiceToken ?? prepared.target.serviceToken,
 					signing: installationSigning,
 					signal: active,
 					fetch: options.fetch,
@@ -2639,6 +2701,7 @@ export function createConversationRuntimeV2(
 	return {
 		connectionInstallation,
 		authorization,
+		authorizePersonalRuntime: taskAuthorization.authorizePersonalRuntime,
 		runtimeHost,
 		browserHandoff,
 		browserSideEffect,

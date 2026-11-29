@@ -353,7 +353,7 @@ export async function startEvaluationWorkflowBrowserFixture() {
 				conformanceEvidenceHash: "c".repeat(64),
 			},
 		};
-		await sql`insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at)values(${agentId},1,${sql.json(json({ schemaVersion: 1, agentId, sourceConfigurationRevision: 1, sourceLifecycleRevision: 1, revision: 1, fence: 1, phase: "ready", candidate: version, verified: version, verifiedRevision: 1, identity: { uid: "browser-fixture-workload", generation: 1 }, rollback: false, failureCode: null, attempts: 0, capabilities: { attachments: false, resultFiles: false } }))},clock_timestamp())`;
+		await sql`insert into platform.workload_reconciliations(agent_id,revision,state,registered_pod_uid,next_attempt_at)values(${agentId},1,${sql.json(json({ schemaVersion: 1, agentId, sourceConfigurationRevision: 1, sourceLifecycleRevision: 1, revision: 1, fence: 1, phase: "ready", candidate: version, verified: version, verifiedRevision: 1, identity: { uid: "browser-fixture-workload", generation: 1 }, rollback: false, failureCode: null, attempts: 0, capabilities: { attachments: false, resultFiles: false } }))},'browser-fixture-host-pod',clock_timestamp())`;
 		const unused = async (): Promise<never> => {
 			throw new Error("Unconfigured fixture operation");
 		};
