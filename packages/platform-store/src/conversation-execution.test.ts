@@ -106,6 +106,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
 	await client`truncate platform.task_feedback, platform.conversation_generation_tombstones,
+		platform.connection_historical_revocation_receipts,
 		platform.connection_manual_installations,
 		platform.connection_installation_commands,
 		platform.connection_manual_install_permits,
