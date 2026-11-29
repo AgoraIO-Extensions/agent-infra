@@ -11,6 +11,7 @@ import {
 	composeWecomBoundedTextV1,
 	composeWecomThinkingReplyV1,
 	partialWecomAnswerV1,
+	wecomProgressMaximumBytesV1,
 } from "./wecom-reply-text.js";
 
 /**
@@ -109,9 +110,14 @@ export function composeWecomProgressTextV1(input: {
 			input.answerReferences,
 		),
 		answerComplete: input.snapshot.answerComplete,
+		maxBytes: wecomProgressMaximumBytesV1,
 	});
 	return input.snapshot.thinking
-		? (composeWecomThinkingReplyV1(body, input.snapshot.thinking) ?? body)
+		? (composeWecomThinkingReplyV1(
+				body,
+				input.snapshot.thinking,
+				wecomProgressMaximumBytesV1,
+			) ?? body)
 		: body;
 }
 

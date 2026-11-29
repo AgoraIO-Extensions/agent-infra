@@ -168,20 +168,36 @@ describe("composeWecomProgressTextV1", () => {
 		);
 	});
 
-	it("keeps a long answer within one WeCom reply", () => {
-		const text = composeWecomProgressTextV1({
-			snapshot: {
-				phase: { kind: "running" },
-				textDeltas: ["答".repeat(9000)],
-				answerComplete: false,
+	it.each([
+		{
+			part: "answer",
+			textDeltas: ["答🙂".repeat(4000)],
+			answerComplete: false,
+			ending: "（回答较长，已截断）",
+		},
+		{
+			part: "thinking",
+			textDeltas: ["答🙂"],
+			answerComplete: true,
+			thinking: {
+				parts: [{ kind: "raw" as const, text: "想🙂".repeat(4000) }],
+				complete: false,
 			},
-			elapsedSeconds: 30,
-			answerReferences,
-		});
-		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(20480);
-		expect(text.startsWith("执行中 · 已用 30 秒\n\n答")).toBe(true);
-		expect(text.endsWith("（回答较长，已截断）")).toBe(true);
-	});
+			ending: "（思考过程较长，已截断）</think>\n\n执行中 · 已用 30 秒\n\n答🙂",
+		},
+	])(
+		"keeps the full $part ending within the native progress frame",
+		(example) => {
+			const text = composeWecomProgressTextV1({
+				snapshot: { ...example, phase: { kind: "running" } },
+				elapsedSeconds: 30,
+				answerReferences,
+			});
+			expect(Buffer.byteLength(text)).toBeLessThanOrEqual(20_477);
+			expect(text).toContain("执行中 · 已用 30 秒\n\n答");
+			expect(text.endsWith(example.ending)).toBe(true);
+		},
+	);
 });
 
 describe("createWecomProgressV1", () => {
