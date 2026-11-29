@@ -855,6 +855,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						baseUrl: target.baseUrl,
 						manifest: deployment.runtimeManifest,
 						sessionSandboxId: sandboxResource.sandbox.sandboxId,
+						registeredSessionPodUid: input.registeredRuntime?.sessionPodUid,
 						browserBinding: binding,
 						browserRelease,
 						signal: input.signal,

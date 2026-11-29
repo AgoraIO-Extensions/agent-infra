@@ -6,6 +6,7 @@ import {
 } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
 	PI_BROWSER_SESSION_READINESS_TIMEOUT_MS,
 	WorkloadReadinessGrantClaimsV1Schema,
@@ -437,6 +438,19 @@ export function createWorkloadRuntimeProbeV1(options: {
 						)
 					)
 						throw new Error();
+					let token = authorization.serviceToken;
+					if (sandboxId) {
+						token = sessionSandboxServiceTokenV1(
+							token,
+							options.namespace,
+							sandboxId,
+						);
+						if (input.registeredSessionPodUid)
+							token = registeredSessionPodToken(
+								token,
+								input.registeredSessionPodUid,
+							);
+					}
 					const response = await (options.fetch ?? inClusterRuntimeFetch)(
 						`${origin}/internal/runtime/v1/readiness`,
 						{
@@ -444,7 +458,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 							redirect: "error",
 							signal,
 							headers: {
-								authorization: `Bearer ${sandboxId ? sessionSandboxServiceTokenV1(authorization.serviceToken, options.namespace, sandboxId) : authorization.serviceToken}`,
+								authorization: `Bearer ${token}`,
 								"content-type": "application/json",
 								"x-trace-id": request.traceId,
 							},
