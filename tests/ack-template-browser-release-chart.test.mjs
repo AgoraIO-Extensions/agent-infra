@@ -64,9 +64,14 @@ test("mounts the same browser acceptance bytes and independent publication in bo
 				obj.metadata.name === `agent-infra-${role}`,
 		).spec.template.spec;
 		const name = `${role}-configuration`;
-		const mount = pod.containers
+		const mounts = pod.containers
 			.find((item) => item.name === `platform-${role}`)
-			.volumeMounts.find((item) => item.name === name);
+			.volumeMounts.filter((item) => item.name === name);
+		const mount = mounts.find((item) => !item.subPath);
+		assert.equal(
+			mount.mountPath,
+			role === "worker" ? "/var/run/agent-infra/deployment" : "/app/deployment",
+		);
 		assert.equal(mount.readOnly, true);
 		const secretName = pod.volumes.find((item) => item.name === name).secret
 			.secretName;

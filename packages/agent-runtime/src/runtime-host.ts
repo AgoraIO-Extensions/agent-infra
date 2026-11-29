@@ -161,6 +161,7 @@ import {
 	type ProviderDeploymentBinding,
 	projectProviderCapabilities,
 	type RuntimeDriverBinding,
+	supportsPaseoSessionBrowser,
 } from "./provider-registry.js";
 import type { createWorkloadReadinessVerifierV1 } from "./readiness.js";
 import {
@@ -3044,9 +3045,12 @@ export class RuntimeHost {
 					: undefined,
 			);
 		if (!this.options.driver.probeReadiness) driverInvalid();
-		const piSdk = this.options.runtimeDriverBinding?.adapter === "pi-paseo-sdk";
+		const sdkSession = this.options.runtimeDriverBinding?.path === "paseo-sdk";
+		const sdkBrowser =
+			sdkSession &&
+			supportsPaseoSessionBrowser(this.options.runtimeDriverBinding?.template);
 		const timeoutMs =
-			piSdk && claims.browserDeclaration && claims.browserBinding
+			sdkBrowser && claims.browserDeclaration && claims.browserBinding
 				? PI_BROWSER_SESSION_READINESS_TIMEOUT_MS
 				: 10_000;
 		const controller = new AbortController();
@@ -3138,8 +3142,9 @@ export class RuntimeHost {
 			const browserBinding = claims.browserBinding;
 
 			// SDK browser readiness is established by this Host's local, signed Session probe.
-			let browserProbe = piSdk ? undefined : capabilities.browser;
+			let browserProbe = sdkSession ? undefined : capabilities.browser;
 			if (
+				(!sdkSession || sdkBrowser) &&
 				!browserProbe?.binding &&
 				claims.browserDeclaration &&
 				browserBinding &&
@@ -3211,7 +3216,7 @@ export class RuntimeHost {
 				core: "passed",
 				capabilities: {
 					...projectedReadinessCapabilities,
-					...(piSdk && capabilities.browser
+					...(sdkBrowser && capabilities.browser
 						? { browser: capabilities.browser }
 						: {}),
 				},

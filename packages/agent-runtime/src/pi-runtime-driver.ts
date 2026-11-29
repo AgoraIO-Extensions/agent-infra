@@ -25,6 +25,7 @@ import {
 import { retirePaseoDaemon } from "./paseo-daemon.js";
 import { paseoModelRequest } from "./paseo-model-request.js";
 import { openPiNativeProject } from "./pi-native-project.js";
+import { paseoBrowserAcceptsAttachments } from "./pi-paseo-browser.js";
 import { openPiSession } from "./pi-session.js";
 import {
 	type NativeSession,
@@ -96,18 +97,9 @@ export const PiRuntimeDriver = {
 				const text = "text" in input ? input.text.trim() : "";
 				if (text.startsWith("/")) return false;
 				if (!input.attachments.length) return text.length > 0;
-				const capability =
-					typeof options.browserCapability === "function"
-						? options.browserCapability()
-						: options.browserCapability;
-				return (
-					!!browser &&
-					!!capability &&
-					browser.capabilityVersion === capability.capabilityVersion &&
-					browser.binding.imageDigest.split("@").at(-1) ===
-						capability.provenance.imageDigest &&
-					browser.isCurrent?.() !== false &&
-					capability.operations.includes("files")
+				return paseoBrowserAcceptsAttachments(
+					browser,
+					options.browserCapability,
 				);
 			},
 			// #3225：附件物化到 Conversation 工作区并追加清单，图片另外作为 RPC image 块。

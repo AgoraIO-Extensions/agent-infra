@@ -1116,12 +1116,11 @@ export function createWorkloadRuntimeV1(
 					return true;
 				}
 				const controller = new AbortController();
-				// Pi SDK exposes browser operations only after probing the actual Session.
+				// A standard SDK template exposes browser operations only after probing the actual Session.
 				const manifest = desired.runtimeManifest;
 				const probeManifest =
 					manifest.capabilities?.browser &&
-					modelProjection?.standardTemplateBinding?.driver === "pi" &&
-					modelProjection.standardTemplateBinding.transport !== undefined
+					modelProjection?.standardTemplateBinding?.transport !== undefined
 						? {
 								...manifest,
 								capabilities: { ...manifest.capabilities, browser: undefined },
@@ -1234,7 +1233,7 @@ export function createWorkloadRuntimeV1(
 											status: "unavailable",
 											errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
 											reason:
-												"Browser readiness is checked in the current Pi Session",
+												"Browser readiness is checked in the current Session",
 											retryable: true,
 										},
 									},

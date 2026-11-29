@@ -2,6 +2,7 @@ import {
 	providerEvidenceEnv,
 	providerImageEnv,
 	selectProviderDeploymentBinding,
+	supportsPaseoSessionBrowser,
 } from "@agent-infra/agent-runtime";
 import { runtimeSkillHubBindingEnvironmentNameV1 } from "@agent-infra/contracts/runtime";
 import {
@@ -189,7 +190,8 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 			throw new WorkloadKubernetesError("policy");
 		const providerBinding =
 			templateBinding &&
-			(!templateBinding.transport || templateBinding.driver === "pi") &&
+			(!templateBinding.transport ||
+				supportsPaseoSessionBrowser(templateBinding.driver)) &&
 			modelProjection &&
 			selectProviderDeploymentBinding(
 				policy.providerCapabilityEvidence,

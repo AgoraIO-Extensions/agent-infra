@@ -5,6 +5,7 @@ import {
 	randomUUID,
 } from "node:crypto";
 import { posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	CODEX_SESSION_EXECUTOR_ATTESTATION_ENV,
 	CODEX_SESSION_EXECUTOR_BINDING_ENV,
@@ -17,6 +18,8 @@ import {
 	providerEvidenceEnv,
 	providerImageEnv,
 	requestCorePodAdmission,
+	resolveProviderRegistration,
+	supportsPaseoSessionBrowser,
 	verifyCodexSessionExecutorBindingV1,
 } from "@agent-infra/agent-runtime";
 import type { ExecutorInstanceStateV2 } from "@agent-infra/contracts/runtime";
@@ -775,8 +778,9 @@ function validateResourceInput(value: SessionSandboxResourceInputV1) {
 		throw new WorkloadKubernetesError("policy");
 	if (
 		value.egress.nativeEgress?.mode === "public-web" &&
-		(value.runtime?.driver !== "pi" ||
-			!value.runtime.transport ||
+		(!value.runtime?.transport ||
+			!supportsPaseoSessionBrowser(value.runtime.driver) ||
+			value.runtime.textOnly ||
 			value.workspaceSnapshotProjection ||
 			!value.runtime.browserWorkloadRevision ||
 			!value.runtime.sessionScopeAttestation)
@@ -891,7 +895,8 @@ function validateRuntimeInput(runtime: SessionSandboxRuntimeInputV1) {
 			(runtime.browserWorkloadRevision !== undefined &&
 				(!Number.isSafeInteger(runtime.browserWorkloadRevision) ||
 					runtime.browserWorkloadRevision < 1 ||
-					runtime.driver !== "pi" ||
+					!supportsPaseoSessionBrowser(runtime.driver) ||
+					runtime.textOnly ||
 					!runtime.transport ||
 					!runtime.sessionScopeAttestation)) ||
 			(runtime.companionCpuLimitPercent !== undefined &&
@@ -918,11 +923,14 @@ function validateRuntimeInput(runtime: SessionSandboxRuntimeInputV1) {
 							runtime.codexContainerBoundaryAttestation !== undefined)) ||
 					runtime.custom !== undefined ||
 					(runtime.providerBinding !== undefined &&
-						!(
-							runtime.driver === "pi" &&
-							runtime.providerBinding.runtimeDriverBinding.adapter ===
-								"pi-paseo-sdk"
-						)))) ||
+						(!supportsPaseoSessionBrowser(runtime.driver) ||
+							!isDeepStrictEqual(
+								runtime.providerBinding.runtimeDriverBinding,
+								resolveProviderRegistration(
+									runtime.driver === "acp" ? "opencode" : runtime.driver,
+									"paseo-sdk-pod",
+								).runtimeDriverBinding,
+							))))) ||
 			![runtime.workerId, runtime.grantKeyId, runtime.grantIssuer].every(
 				(item) => typeof item === "string" && runtimeTextPattern.test(item),
 			) ||

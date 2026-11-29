@@ -36,6 +36,7 @@ import {
 	piPaseoBrowserOperations,
 	piPaseoBrowserTools,
 } from "./pi-paseo-browser.js";
+import { supportsPaseoSessionBrowser } from "./provider-registry.js";
 
 export const piPodPaths = {
 	requests: "/run/pi-requests",
@@ -78,7 +79,7 @@ export function parsePaseoPodPermit(
 	if (
 		!permit.levels.includes(permit.effort) ||
 		(permit.browser &&
-			((template !== "pi" && template !== "claude") || permit.textOnly))
+			(!supportsPaseoSessionBrowser(template) || permit.textOnly))
 	)
 		throw failure();
 	return permit;

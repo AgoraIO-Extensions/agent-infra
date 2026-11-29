@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
 	access,
@@ -25,7 +26,11 @@ import {
 	openOpenCodeRuntime,
 } from "./opencode-bootstrap.js";
 import { verifyOpenCodeInstallation } from "./opencode-installation.js";
-import { openCodeBrowserToolNames, openCodePodConfig } from "./paseo-pod.js";
+import {
+	openCodeBrowserToolNames,
+	openCodePodConfig,
+	parsePaseoPodPermit,
+} from "./paseo-pod.js";
 import { openPiRuntime } from "./pi-bootstrap.js";
 import { openPiPaseoBrowser } from "./pi-paseo-browser.js";
 
@@ -195,12 +200,16 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 			});
 			try {
 				const config = await openCodePodConfig(
-					{
+					parsePaseoPodPermit("opencode", {
+						sessionRef: randomUUID(),
 						model: "claude-opus-4-6",
+						effort: "high",
 						levels: ["high"],
+						proxyPort: Number(new URL(modelProxy.modelAccess.endpoint).port),
 						proxyToken: modelProxy.modelAccess.credential,
+						password: "p".repeat(43),
 						browser: gateway.permit,
-					},
+					}),
 					modelProxy.modelAccess.endpoint,
 					directory,
 				);
