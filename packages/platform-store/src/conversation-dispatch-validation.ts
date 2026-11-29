@@ -407,6 +407,11 @@ export function requireClaim(claim: ConversationDispatchClaimV1) {
 						claim.principal,
 					)
 				: claim.executionSource === "web" || claim.executionSource === "wecom";
+		const legacyApiUserDefault =
+			claim.executionSource === "platform-api" &&
+			claim.principal?.kind === "user" &&
+			purpose === "agent-default" &&
+			subjectId === claim.agentId;
 		if (
 			(claim.executionSource !== "web" &&
 				claim.executionSource !== "wecom" &&
@@ -416,7 +421,7 @@ export function requireClaim(claim: ConversationDispatchClaimV1) {
 			!validText(keyId) ||
 			!Number.isSafeInteger(keyVersion) ||
 			keyVersion < 1 ||
-			(personal
+			(personal && !legacyApiUserDefault
 				? purpose !== "personal" || subjectId !== claim.actorId
 				: purpose !== "agent-default" || subjectId !== claim.agentId)
 		) {

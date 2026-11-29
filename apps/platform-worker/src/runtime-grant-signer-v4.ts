@@ -417,10 +417,16 @@ export function createWorkerRuntimeGrantSignerV4(options: SignerOptionsV4) {
 					request.principal.kind === "user" &&
 					(request.channelId === "api" || request.channelId === "api:user"));
 			const purpose = personal ? "personal" : "agent-default";
+			const legacyApiUserDefault =
+				request.executionSource === "platform-api" &&
+				request.principal.kind === "user" &&
+				request.keyBinding.purpose === "agent-default" &&
+				request.keyBinding.subjectId === request.agentId;
 			if (
-				request.keyBinding.purpose !== purpose ||
-				request.keyBinding.subjectId !==
-					(purpose === "personal" ? request.principal.id : request.agentId) ||
+				(!legacyApiUserDefault && request.keyBinding.purpose !== purpose) ||
+				(!legacyApiUserDefault &&
+					request.keyBinding.subjectId !==
+						(purpose === "personal" ? request.principal.id : request.agentId)) ||
 				(purpose === "personal" && request.principal.kind !== "user") ||
 				request.operation.kind !==
 					(submit || native ? "execution" : "message") ||

@@ -163,9 +163,14 @@ export function executionKeyProjection(
 		execution.channel_id,
 		principal,
 	);
+	const legacyApiUserDefault =
+		executionSource === "platform-api" &&
+		principal.kind === "user" &&
+		key.purpose === "agent-default" &&
+		key.subjectId === execution.agent_id;
 	if (
 		executionSource !== conversationExecutionSourceV1(execution.channel_id) ||
-		(personal
+		(personal && !legacyApiUserDefault
 			? key.purpose !== "personal" || key.subjectId !== execution.actor_id
 			: key.purpose !== "agent-default" || key.subjectId !== execution.agent_id)
 	)

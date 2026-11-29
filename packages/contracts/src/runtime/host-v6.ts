@@ -251,6 +251,11 @@ export async function validateRuntimeBusinessBindingV6(
 				request.principal.kind === "user" &&
 				(request.channelId === "api" || request.channelId === "api:user"));
 		const purpose = personal ? "personal" : "agent-default";
+		const legacyApiUserDefault =
+			request.executionSource === "platform-api" &&
+			request.principal.kind === "user" &&
+			request.keyBinding.purpose === "agent-default" &&
+			request.keyBinding.subjectId === request.agentId;
 		const subject =
 			purpose === "personal"
 				? request.principal.kind === "user"
@@ -288,9 +293,8 @@ export async function validateRuntimeBusinessBindingV6(
 		if (
 			JSON.stringify(canonical(claimed)) !==
 				JSON.stringify(canonical(requested)) ||
-			request.keyBinding.purpose !== purpose ||
-			subject === null ||
-			request.keyBinding.subjectId !== subject ||
+			(!legacyApiUserDefault && request.keyBinding.purpose !== purpose) ||
+			(!legacyApiUserDefault && (subject === null || request.keyBinding.subjectId !== subject)) ||
 			request.operation.kind !== "execution" ||
 			request.operation.id !== request.executionId ||
 			request.operation.deliveryFence !==

@@ -462,10 +462,18 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			text(input.channelId),
 			parsedPrincipal,
 		);
+		const legacyApiUserDefault =
+			parsedExecutionSource === "platform-api" &&
+			parsedPrincipal.kind === "user" &&
+			parsedRelayKeyBinding.purpose === "agent-default" &&
+			parsedRelayKeyBinding.subjectId === text(input.agentId);
 		if (
-			(parsedRelayKeyBinding.purpose === "personal") !== personalSource ||
-			(parsedRelayKeyBinding.purpose === "personal" &&
-				parsedPrincipal.kind !== "user")
+			(!legacyApiUserDefault &&
+				(parsedRelayKeyBinding.purpose === "personal") !== personalSource) ||
+			(!legacyApiUserDefault &&
+				parsedRelayKeyBinding.purpose === "personal" &&
+				parsedPrincipal.kind !== "user") ||
+			(!personalSource && !legacyApiUserDefault)
 		)
 			return unavailable();
 	}
