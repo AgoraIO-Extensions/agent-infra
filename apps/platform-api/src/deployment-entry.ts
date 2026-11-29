@@ -6,12 +6,14 @@ import {
 	resolveActiveMemberByEmail,
 } from "@agent-infra/enterprise-directory";
 import { createWecomEmployeeIdentity } from "@agent-infra/identity";
-import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry";
-import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
+import {
+	bindStandardTemplateRegistryDeploymentV1,
+	readPublishedBrowserDeclarationV1,
+} from "@agent-infra/image-registry/deployment";
+import { createDeploymentBrowserReader } from "@agent-infra/model-catalog";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
-	createDeploymentBrowserReader,
 	parseEvaluationAnalysisPolicyV1,
 } from "@agent-infra/platform-core";
 import {

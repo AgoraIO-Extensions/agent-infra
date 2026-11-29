@@ -166,7 +166,6 @@ describe("platform-core package surface", () => {
 			"createConversationEventUseCaseV1",
 			"createConversationExecutionUseCaseV1",
 			"createConversationTaskAdmissionUseCaseV1",
-			"createDeploymentBrowserReader",
 			"createEvaluationDataV1",
 			"createEvaluationDerivedContentV1",
 			"createEvaluationExperimentsV1",

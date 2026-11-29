@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { BrowserCapabilityDeclarationV1Schema } from "@agent-infra/contracts/runtime";
-import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry";
+import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry/deployment";
 import {
 	type BrowserReleaseTemplateBindingV1,
 	createDeploymentBrowserReader,
-} from "@agent-infra/platform-core";
+} from "@agent-infra/model-catalog";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { browserConformanceCapability } from "../../../packages/agent-runtime/src/browser-conformance.test-support.js";
 
