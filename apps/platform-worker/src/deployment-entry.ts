@@ -1278,6 +1278,7 @@ async function createPreparedOwning(
 		},
 		conversation: {
 			databaseUrl: workload.databaseUrl,
+			externalServiceDecryptor: workload.decryptor,
 			maximumWaitingTasksPerAgent: (
 				wecom as { maximumWaitingTasksPerAgent?: number } | undefined
 			)?.maximumWaitingTasksPerAgent,

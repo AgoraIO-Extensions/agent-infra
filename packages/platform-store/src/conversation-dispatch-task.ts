@@ -234,6 +234,7 @@ export async function waitingDecision(
 			: null,
 		conversationAvailable: state.conversation.status !== "unavailable",
 		sandboxReady: state.conversation.sandbox_ready,
+		personalRuntime: state.execution.personal_runtime_target != null,
 		isolationPending,
 		occupied: snapshot.occupied,
 		earlierWaiting: snapshot.earlier_waiting,

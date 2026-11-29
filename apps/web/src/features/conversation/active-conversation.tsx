@@ -146,6 +146,7 @@ export function ActiveConversation({
 	conversationId = "",
 	agent,
 	available,
+	checkingModelSelection,
 	onDenied,
 	refreshAgent,
 	verifyAgent,
@@ -160,6 +161,7 @@ export function ActiveConversation({
 	conversationId?: string;
 	agent: AgentProjectionV2;
 	available: boolean;
+	checkingModelSelection: boolean;
 	onDenied: () => void;
 	refreshAgent: () => void;
 	/** 重新读取 Agent；返回 true 表示 Agent 仍然可用，命令被拒绝就是真的失去了访问权限。 */
@@ -411,7 +413,6 @@ export function ActiveConversation({
 		},
 	});
 	const files = useConversationFiles({
-		agentId,
 		conversationId,
 		attachmentsEnabled: agent.capabilities.attachments,
 		resultFilesEnabled: agent.capabilities.resultFiles,
@@ -647,6 +648,7 @@ export function ActiveConversation({
 	const refreshing = timeline.status === "loading" && Boolean(timeline.history);
 	const blocked =
 		!available ||
+		checkingModelSelection ||
 		!timeline.history ||
 		denied ||
 		runtimeSelectionUnavailable ||

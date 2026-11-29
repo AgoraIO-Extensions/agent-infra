@@ -14,7 +14,15 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+	relative,
+	resolve,
+	sep,
+} from "node:path";
 import { pathToFileURL } from "node:url";
 import { createContentProbe } from "@agent-infra/file-content";
 
@@ -146,10 +154,18 @@ async function publishedEntry(path: string) {
 	});
 }
 
-async function projectOpenCodeReferences(
+// Codex discovers an exact plugin.json directly inside these directories.
+const codexPluginDirectories = new Set([
+	".codex-plugin",
+	".claude-plugin",
+	".cursor-plugin",
+]);
+
+async function projectSkillReferences(
 	source: string,
 	target: string,
 	folder: string,
+	project: (typeof nativeProjects)[number],
 	resources: [string, string][],
 ) {
 	for (const item of await readdir(source, {
@@ -160,6 +176,14 @@ async function projectOpenCodeReferences(
 		const path = join(item.parentPath, item.name);
 		const name = relative(source, path);
 		if (name === "SKILL.md") continue;
+		if (
+			project === "codex" &&
+			(item.name === "SKILL.md" ||
+				name === "agents/openai.yaml" ||
+				(item.name === "plugin.json" &&
+					codexPluginDirectories.has(basename(item.parentPath))))
+		)
+			continue;
 		const { size } = await lstat(path);
 		const probe = createContentProbe(size);
 		for await (const chunk of createReadStream(path)) probe.write(chunk);
@@ -175,13 +199,14 @@ async function projectOpenCodeReferences(
 
 // A prewarmed Pod keeps this directory mounted while its Worker publishes the snapshot.
 const nativeProjects = ["claude", "codex", "opencode", "pi"] as const;
-type NativeProject = (typeof nativeProjects)[number] | "opencode-paseo";
-async function projectInstructions(root: string, template: NativeProject) {
-	const filename = template === "claude" ? "CLAUDE.md" : "AGENTS.md";
-	const folder = join(
-		root,
-		template === "opencode-paseo" ? "opencode-project" : `${template}-project`,
-	);
+type NativeProject =
+	| (typeof nativeProjects)[number]
+	| { withSkillReferences: (typeof nativeProjects)[number] };
+async function projectInstructions(root: string, selection: NativeProject) {
+	const project =
+		typeof selection === "string" ? selection : selection.withSkillReferences;
+	const filename = project === "claude" ? "CLAUDE.md" : "AGENTS.md";
+	const folder = join(root, `${project}-project`);
 	await mkdir(folder, { recursive: true });
 	const published = join(root, "published");
 	const files = join(published, "files");
@@ -202,11 +227,12 @@ async function projectInstructions(root: string, template: NativeProject) {
 		const target = join(folder, ".agents", "skills", entry.name);
 		await mkdir(target, { recursive: true });
 		await linkPublishedFile(path, join(target, "SKILL.md"));
-		if (template === "opencode-paseo")
-			await projectOpenCodeReferences(
+		if (typeof selection !== "string")
+			await projectSkillReferences(
 				join(source, entry.name),
 				target,
 				entry.name,
+				project,
 				resources,
 			);
 	}
@@ -223,7 +249,10 @@ async function projectInstructions(root: string, template: NativeProject) {
 					}),
 					{ flag: "wx", mode: 0o444 },
 				);
-				await rename(temp, join(folder, ".agents", "opencode-references.json"));
+				await rename(
+					temp,
+					join(folder, ".agents", `${project}-references.json`),
+				);
 			} finally {
 				await rm(temp, { force: true });
 			}
@@ -312,8 +341,8 @@ if (
 	);
 	const [sandboxId = "", digest, option] = process.argv.slice(project ? 3 : 2);
 	const nativeProject =
-		project === "opencode" && option === "--skill-references"
-			? "opencode-paseo"
+		option === "--skill-references" && project
+			? { withSkillReferences: project }
 			: project;
 	await writeFile(
 		"/dev/termination-log",

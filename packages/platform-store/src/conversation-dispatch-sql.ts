@@ -112,11 +112,16 @@ export async function lockConversation(
 ): Promise<ConversationRow | undefined> {
 	const rows = await transaction<ConversationRow[]>`
 		select id, agent_id, actor_id, principal_type, channel_id, status, session_generation::text,
-			host_session_ref, authorization_revision
+			host_session_ref, authorization_revision, personal_runtime_target
 		from platform.conversations where id = ${conversationId} for update
 	`;
 	const row = rows[0];
 	if (!row) return undefined;
+	if (row.personal_runtime_target !== null) {
+		const allocations =
+			await transaction`select 1 from platform.session_sandbox_allocations where conversation_id = ${conversationId}`;
+		return allocations.length ? undefined : { ...row, sandbox_ready: false };
+	}
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
 	return sandbox
 		? {
@@ -140,7 +145,7 @@ export async function lockExecution(
 			external_service_id, external_service_revision, execution_source, relay_key_purpose, relay_key_subject_id, relay_key_id,
 			relay_key_version::text, runtime_submit_protocol, original_operation_digest,
 			original_submit_host_session_ref, accepted_original_host_session_ref,
-			task_wait_order::text, task_wait_deadline
+			task_wait_order::text, task_wait_deadline, personal_runtime_target, personal_submit_fence::text
 		from platform.conversation_executions
 		where execution_id = ${executionId} and conversation_id = ${conversationId}
 		for update
@@ -741,6 +746,7 @@ function executionUnsent(
 	conversation: ConversationRow,
 ) {
 	if (
+		execution.personal_submit_fence != null ||
 		(execution.original_submit_host_session_ref !== null &&
 			execution.original_submit_host_session_ref !==
 				conversation.host_session_ref) ||
@@ -756,6 +762,46 @@ function executionUnsent(
 				validText(execution.original_operation_digest);
 }
 
+function dispatchTargetMatches(
+	conversation: ConversationRow,
+	execution: ExecutionRow,
+	operation: string,
+	payload: ConversationPayload,
+) {
+	const target = conversation.personal_runtime_target;
+	if (target == null && execution.personal_runtime_target == null)
+		return (
+			!!conversation.sandbox &&
+			execution.sandbox_id === conversation.sandbox.sandboxId
+		);
+	if (!target || typeof target !== "object" || Array.isArray(target))
+		return false;
+	const fields = target as Record<string, unknown>;
+	return (
+		(operation === "conversation.turn.submit.v1" ||
+			operation === "conversation.turn.regenerate.v1") &&
+		payload.metadataRecovery === undefined &&
+		payload.turnId === execution.turn_id &&
+		payload.conversationId === conversation.id &&
+		payload.executionId === execution.execution_id &&
+		conversation.sandbox === undefined &&
+		execution.sandbox_id === null &&
+		conversation.principal_type === "user" &&
+		fields.ownerId === conversation.actor_id &&
+		(["web", "api", "api:user"].includes(conversation.channel_id) ||
+			conversation.channel_id.startsWith("wecom_app:") ||
+			conversation.channel_id.startsWith("wecom_bot:")) &&
+		[fields.serviceId, fields.deviceRef, fields.runtimeRef].every((ref) =>
+			validText(ref),
+		) &&
+		[fields.serviceRevision, fields.bindingRevision].every(
+			(value) =>
+				typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+		) &&
+		isDeepStrictEqual(target, execution.personal_runtime_target)
+	);
+}
+
 export function bindingMatches(
 	outbox: OutboxRow,
 	payload: ConversationPayload,
@@ -766,7 +812,10 @@ export function bindingMatches(
 		| "waiting-cancellation"
 		| "waiting-settlement" = "business",
 ) {
-	if (!conversation.sandbox) return false;
+	if (
+		!dispatchTargetMatches(conversation, execution, outbox.operation, payload)
+	)
+		return false;
 	const waitingCancellation = purpose !== "business";
 	if (
 		waitingCancellation &&
@@ -808,7 +857,6 @@ export function bindingMatches(
 		conversation.id === payload.conversationId &&
 		execution.execution_id === payload.executionId &&
 		execution.conversation_id === conversation.id &&
-		execution.sandbox_id === conversation.sandbox.sandboxId &&
 		conversation.agent_id === execution.agent_id &&
 		conversation.actor_id === execution.actor_id &&
 		conversation.principal_type === execution.principal_type &&
@@ -853,10 +901,13 @@ function claimMatchesState(
 	const principal = executionPrincipalProjection(state.execution);
 	if (
 		!payload ||
-		!claim.sandbox ||
-		!state.conversation.sandbox ||
+		!dispatchTargetMatches(
+			state.conversation,
+			state.execution,
+			claim.operation,
+			payload,
+		) ||
 		!isDeepStrictEqual(claim.sandbox, state.conversation.sandbox) ||
-		state.execution.sandbox_id !== claim.sandbox.sandboxId ||
 		principal.kind !== (claim.principal?.kind ?? "user") ||
 		principal.id !== (claim.principal?.id ?? claim.actorId) ||
 		state.conversation.principal_type !== principal.kind ||

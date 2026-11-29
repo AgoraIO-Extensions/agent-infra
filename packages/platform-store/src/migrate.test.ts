@@ -2287,6 +2287,7 @@ describe("published Relay authority migration", () => {
 			103,
 			104,
 			105,
+			106,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2452,9 +2453,13 @@ describe("published Relay authority migration", () => {
 			idx: 104,
 			tag: "0104_agent_maintenance_directory",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 105)).toMatchObject({
 			idx: 105,
 			tag: "0105_scoped_template_publication_source",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 106,
+			tag: "0106_personal_runtime_dispatch",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3217,6 +3222,13 @@ describe("published Relay authority migration", () => {
 			expectedDelta.indexes.push(
 				"session_sandbox_executor_promotions:session_sandbox_executor_promotion_unique",
 				"session_sandbox_executor_promotions:session_sandbox_executor_promotions_pkey",
+			);
+			expectedDelta.columns.push(
+				"conversations:personal_runtime_target",
+				"conversation_executions:personal_runtime_target",
+				"conversation_executions:personal_submit_fence",
+				"conversation_executions:personal_session_ref",
+				"conversation_executions:personal_workspace_ref",
 			);
 			// 0101: provider configuration, discovery outbox and admission binding.
 			expectedDelta.columns.push(

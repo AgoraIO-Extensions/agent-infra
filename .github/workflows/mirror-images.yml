@@ -28,6 +28,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mirror:
+    name: >-
+      ${{ github.event_name == 'workflow_run' && github.event.workflow.path == '.github/workflows/prepare-preview-images.yml'
+      && format('mirror preview {0} attempt {1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'mirror' }}
     if: >-
       github.repository == 'AgoraIO-Extensions/agent-infra' &&
       github.ref == 'refs/heads/main' &&

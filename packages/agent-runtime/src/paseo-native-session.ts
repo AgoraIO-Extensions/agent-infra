@@ -766,12 +766,10 @@ export async function openPaseoNativeSession({
 						}
 					}
 					if (status === "stop" && !hasConfirmedModelTurn()) throw unknown();
-					const answer = piPaseoTurnText(
-						page.entries
-							.filter((row) => row.turnId === turnId)
-							.map(({ item }) => item),
-						piWorkspaceRead?.tempDirectory,
-					);
+					const items = page.entries
+						.filter((row) => row.turnId === turnId)
+						.map(({ item }) => item);
+					const answer = piPaseoTurnText(items, piWorkspaceRead?.tempDirectory);
 					if (!answer.startsWith(published)) throw unknown();
 					if (answer.length > published.length) {
 						await session.update({
@@ -783,6 +781,18 @@ export async function openPaseoNativeSession({
 					if (status) {
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
+						if (session.browser && status === "stop") {
+							// Pre-tool progress is streamed to Web but cannot publish workspace files.
+							const lastTool = items.findLastIndex(
+								(item) => item.type === "tool_call",
+							);
+							const progress = piPaseoTurnText(
+								items.slice(0, lastTool + 1),
+								piWorkspaceRead?.tempDirectory,
+							);
+							const resultAnswerText = answer.slice(progress.length);
+							return { stopReason: status, resultAnswerText };
+						}
 						return { stopReason: status };
 					}
 				}

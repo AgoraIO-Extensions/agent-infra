@@ -35,6 +35,9 @@ const mocks = vi.hoisted(() => ({
 	wakeClose: vi.fn(async () => {}),
 }));
 vi.mock("@agent-infra/platform-store", () => ({
+	ExternalServiceStore: class {
+		async close() {}
+	},
 	openPostgresConversationDispatchStoreV1: () => ({
 		findDispatchable: mocks.find,
 		claimSandboxReconciliation: mocks.claimSandbox,

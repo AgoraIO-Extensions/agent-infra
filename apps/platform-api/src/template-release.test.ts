@@ -648,7 +648,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		registryMode = "normal";
 		seenRequests.length = 0;
 		await db.unsafe(
-			"truncate platform.audit_events,platform.outbox_items,platform.idempotency_records,platform.agent_management_history,platform.agent_availability,platform.agent_owners,platform.agent_configuration_revisions,platform.agent_applications,platform.agents cascade",
+			"truncate platform.audit_events,platform.outbox_items,platform.idempotency_records,platform.conversations,platform.agent_management_history,platform.agent_availability,platform.agent_owners,platform.agent_configuration_revisions,platform.agent_applications,platform.agents cascade",
 		);
 		await db.unsafe(
 			"insert into platform.agents(id,current_configuration_revision,authorization_revision,created_at) values($1,7,'authorization_9',now())",
@@ -1858,6 +1858,46 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			await outbox.close();
 		}
 	});
+	async function seedPriorHistory() {
+		await db.unsafe(
+			`insert into platform.agent_management_history
+				(agent_id, revision, application_id, subject_type, subject_id, operation, from_status, to_status, occurred_at)
+			 values ($1, 11, 'application_01', 'agent', $1, 'observe_creation_succeeded', 'creating', 'available', now())`,
+			[original.agentId],
+		);
+		await db.unsafe(
+			`insert into platform.conversations
+				(id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision)
+			 values ('prior-session', $1, 'owner_01', 'web', 'ready', 1, 'authorization_9')`,
+			[original.agentId],
+		);
+		await db.unsafe(
+			`insert into platform.conversation_executions
+				(execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status, session_generation,
+				 authorization_revision, model_configuration_revision, model_option_id, reasoning_level, created_at)
+			 values ('prior-execution', 'prior-session', $1, 'owner_01', 'web', 'prior-turn', 'completed', 1,
+			         'authorization_9', 7, 'model_primary', 'medium', now())`,
+			[original.agentId],
+		);
+		await db.unsafe(
+			`insert into platform.conversation_messages
+				(message_id, conversation_id, actor_id, role, text, execution_id, status, created_at)
+			 values ('prior-message', 'prior-session', 'owner_01', 'user', 'Synthetic history', 'prior-execution', 'submitted', now())`,
+		);
+	}
+	function readPriorHistory() {
+		return db.unsafe(
+			`select to_jsonb(r) as configuration, to_jsonb(h) as management,
+				to_jsonb(c) as conversation, to_jsonb(e) as execution, to_jsonb(m) as message
+			 from platform.agent_configuration_revisions r
+			 join platform.agent_management_history h on h.agent_id = r.agent_id
+			 join platform.conversations c on c.agent_id = r.agent_id
+			 join platform.conversation_executions e on e.conversation_id = c.id and e.agent_id = c.agent_id
+			 join platform.conversation_messages m on m.conversation_id = c.id and m.execution_id = e.execution_id
+			 where r.agent_id = $1 and r.revision = 7 and h.revision = 11 and m.message_id = 'prior-message'`,
+			[original.agentId],
+		);
+	}
 	async function publishAndVerifyCapacity(state: "running" | "stopped") {
 		const catalog = catalogFixture();
 		const configuration = {
@@ -2053,6 +2093,9 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				{ timeout: 8_000, interval: 25 },
 			);
 		try {
+			await seedPriorHistory();
+			const priorHistory = await readPriorHistory();
+			expect(priorHistory).toHaveLength(1);
 			expect((await automaticRequest(app, "prepare-automatic")).status).toBe(
 				202,
 			);
@@ -2101,6 +2144,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 			expect(completed).toBe(true);
+			expect(await readPriorHistory()).toEqual(priorHistory);
 			expect((await snapshot()).agent?.current_configuration_revision).toBe(
 				"8",
 			);
@@ -2124,6 +2168,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				{ timeout: 8_000, interval: 25 },
 			);
 			expect((await volume())?.metadata?.uid).toBe(uid);
+			expect(await readPriorHistory()).toEqual(priorHistory);
 			expect(await pod()).toMatchObject({
 				spec: {
 					volumes: expect.arrayContaining([
@@ -2141,7 +2186,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		}
 	}
 	it.each(["running", "stopped"] as const)(
-		"publishes the new digest and dispatch capacity to a %s Agent using its original PVC",
+		"publishes the new digest and dispatch capacity to a %s Agent while retaining its PVC and history",
 		publishAndVerifyCapacity,
 		35_000,
 	);

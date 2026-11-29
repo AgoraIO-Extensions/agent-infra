@@ -2,6 +2,10 @@ import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import {
+	ExternalRuntimeResult,
+	externalRuntimeResultStreamType,
+} from "@agent-infra/contracts/pilot";
+import {
 	ExternalServiceStore,
 	migratePlatformDatabase,
 } from "@agent-infra/platform-store";
@@ -13,6 +17,8 @@ import {
 	openPostgresTestClient,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { streamCompletedResult } from "../../agents-anywhere-adapter/src/execution.js";
+import { withExternalServiceClient } from "../../platform-worker/src/external-service-client.js";
 import { createExternalServiceProbe } from "../../platform-worker/src/external-service-probe.js";
 
 import { HttpProtocolError } from "./http/common.js";
@@ -57,6 +63,7 @@ async function provider(
 		credential?: string;
 		echo?: "ref" | "displayName";
 		manifest?: { instanceId: string; capabilities: string[] };
+		responseBody?: () => string;
 	} = {},
 ) {
 	const credential = options.credential ?? randomUUID();
@@ -71,6 +78,10 @@ async function provider(
 			return;
 		}
 		res.setHeader("content-type", "application/json");
+		if (options.responseBody) {
+			res.end(options.responseBody());
+			return;
+		}
 		if (req.url === "/.well-known/agent-infra-adapter") {
 			res.end(
 				JSON.stringify({
@@ -598,3 +609,129 @@ it.each([
 	},
 	120000,
 );
+
+it("reads the complete bounded personal Runtime result while keeping control-plane HTTP responses small", async () => {
+	const db = await startPostgresTestDatabase("personal-runtime-http-result");
+	const store = new ExternalServiceStore(db.databaseUrl);
+	const request = {
+		schemaVersion: 1 as const,
+		instanceId: "workstations",
+		subjectId: "employee",
+		deviceRef: "mac",
+		runtimeRef: "runtime",
+		conversationId: "conversation",
+		executionId: "turn",
+		sessionRef: "native-session",
+	};
+	const text = '中文运行结果 "确认"\\日志\n'.repeat(4096);
+	const result = {
+		...request,
+		workspace: { status: "unverified" },
+		status: "completed",
+		text,
+	};
+	let body = JSON.stringify(result);
+	const endpoint = await provider("runtime-result", {
+		responseBody: () => body,
+	});
+	const transport: typeof fetch = (input, init) => {
+		const url = new URL(String(input));
+		expect(url.origin).toBe(endpoint.origin);
+		return fetch(new URL(url.pathname, endpoint.local), init);
+	};
+	try {
+		await migratePlatformDatabase({ databaseUrl: db.databaseUrl });
+		const saved = await adminApp(store).request(
+			"/api/v2/admin/external-services",
+			{
+				method: "POST",
+				headers: {
+					cookie: "fixture=admin",
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({
+					id: request.instanceId,
+					expectedRevision: 0,
+					modelEndpointId: null,
+					url: endpoint.origin,
+					credential: endpoint.credential,
+				}),
+			},
+		);
+		expect(saved.status).toBe(200);
+		const version = await store.version(request.instanceId, 1);
+		if (!version) throw Error("Missing registered supplier");
+		const read = (path: string) =>
+			withExternalServiceClient(
+				version,
+				decryptor,
+				transport,
+				AbortSignal.timeout(5000),
+				(call) =>
+					call(path, path === "/v1/executions/result" ? request : undefined),
+			);
+		expect(Buffer.byteLength(body)).toBeGreaterThan(64 * 1024);
+		await expect(read("/.well-known/agent-infra-adapter")).rejects.toThrow(
+			"External service response exceeds limit",
+		);
+		expect(
+			ExternalRuntimeResult.parse(await read("/v1/executions/result")),
+		).toEqual(result);
+		// JSON whitespace counts on the wire without changing the employee's answer.
+		const resultWireLimit = 6 * 1024 * 1024 + 65_536;
+		body += " ".repeat(resultWireLimit - Buffer.byteLength(body));
+		expect(
+			ExternalRuntimeResult.parse(await read("/v1/executions/result")),
+		).toEqual(result);
+		body += " ";
+		await expect(read("/v1/executions/result")).rejects.toThrow(
+			"External service response exceeds limit",
+		);
+
+		const answer = "回复😀\t\n\u0001".repeat(120_000);
+		expect(Buffer.byteLength(answer)).toBeGreaterThan(1_048_576);
+		const original = {
+			...result,
+			workspace: { status: "unverified" as const },
+			status: "completed" as const,
+			text: answer,
+		};
+		const readStream = (stream: ReadableStream<Uint8Array> | string) =>
+			withExternalServiceClient(
+				version,
+				decryptor,
+				async (_input, init) => {
+					expect(new Headers(init?.headers).get("accept")).toContain(
+						externalRuntimeResultStreamType,
+					);
+					return new Response(stream, {
+						headers: { "content-type": externalRuntimeResultStreamType },
+					});
+				},
+				AbortSignal.timeout(5000),
+				(call) => call("/v1/executions/result", request),
+			);
+		await expect(readStream(streamCompletedResult(original))).resolves.toEqual(
+			original,
+		);
+		await expect(
+			readStream(streamCompletedResult({ ...original, executionId: "other" })),
+		).rejects.toThrow("scope");
+		const encoded = await new Response(streamCompletedResult(original)).text();
+		await expect(
+			readStream(
+				encoded.slice(0, encoded.lastIndexOf("\n", encoded.length - 2) + 1),
+			),
+		).rejects.toThrow("Incomplete");
+		await expect(readStream(encoded.replace("回复", "复回"))).rejects.toThrow(
+			"Incomplete",
+		);
+		const splitCredential = "a".repeat(16380) + endpoint.credential;
+		await expect(
+			readStream(streamCompletedResult({ ...original, text: splitCredential })),
+		).rejects.toThrow("Invalid external service response");
+	} finally {
+		await Promise.all([store.close(), endpoint.close()]);
+		await db.stop();
+	}
+}, 120000);

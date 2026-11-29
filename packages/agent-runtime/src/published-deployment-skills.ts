@@ -68,9 +68,13 @@ const referenceInventory = z.object({
 });
 
 /** The Session publisher owns this inventory. An older projection contains only Skill entries. */
-async function openReferences(skills: string, viewDigest: string | undefined) {
+export async function openPublishedSkillReferences(
+	skills: string,
+	viewDigest: string | undefined,
+	project: "opencode" | "pi" | "claude",
+) {
 	const references = new Map<string, { entryPath: string; digest: string }>();
-	const file = join(skills, "..", "opencode-references.json");
+	const file = join(skills, "..", `${project}-references.json`);
 	const canonical = await realpath(file).catch(
 		(error: NodeJS.ErrnoException) => {
 			if (error.code === "ENOENT") return undefined;
@@ -107,7 +111,7 @@ export async function openPublishedDeploymentSkills(input: {
 	sessionScope: string;
 	hub?: RuntimeFilesystemSkillDirectoryV1;
 	bundledNames: Iterable<string>;
-	includeReferences?: boolean;
+	includeReferences?: "opencode" | "claude";
 }) {
 	if (input.scope !== input.sessionScope) throw denied();
 	const skills = join(input.root, ".agents", "skills");
@@ -163,7 +167,11 @@ export async function openPublishedDeploymentSkills(input: {
 		byPath.set(path, { name, description, path, digest });
 	}
 	const references = input.includeReferences
-		? await openReferences(skills, frozenDigest)
+		? await openPublishedSkillReferences(
+				skills,
+				frozenDigest,
+				input.includeReferences,
+			)
 		: undefined;
 	const assertUnambiguous = (name?: string) => {
 		if (name === undefined ? conflicts.size > 0 : conflicts.has(name))
@@ -183,7 +191,7 @@ export async function openPublishedDeploymentSkills(input: {
 		conflictingNames: [...conflicts],
 		...(references
 			? {
-					entryForReference(path: string) {
+					entryForReference(path: string): Entry | undefined {
 						const ref = references.get(path);
 						return ref && byPath.get(ref.entryPath);
 					},
@@ -320,12 +328,14 @@ export function publishedDeploymentReadActions(
 				!source.recordOperationFact ||
 				calls.has(id) ||
 				announced.has(id) ||
-				!directory.entries.some((entry) => entry.path === path)
+				(!directory.entries.some((entry) => entry.path === path) &&
+					!directory.entryForReference?.(path))
 			)
-				return;
+				return false;
 			const call = createRead(id, path, source);
 			announced.set(id, call);
 			await source.recordOperationFact(call.fact);
+			return true;
 		},
 		async allow(
 			id: string,

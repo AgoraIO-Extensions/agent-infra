@@ -25,7 +25,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPiWorkspaceReadTool } from "./pi-image-read.js";
 import { createPiNativeShellTool } from "./pi-shell.js";
-import { piProjectReadTitle } from "./pi-tools.js";
+import {
+	piProjectReadTitle,
+	piPublishedReadPath,
+	piSettledEntryType,
+} from "./pi-tools.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
 import {
 	workspaceDirectoryAllowed,
@@ -299,16 +303,13 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 		pi.registerTool({
 			...tools.read,
 			async execute(id, input, signal, update, context) {
-				if (
-					!/^\/opt\/agent\/deployment-view\/published\/files\/\.agents\/skills\/[^/\\]+\/SKILL\.md$/.test(
-						input.path,
-					)
-				)
+				const path = piPublishedReadPath(input.path);
+				if (!path)
 					return tools.read.execute(id, input, signal, update, context);
 				if (
 					!(await context.ui.confirm(
 						piProjectReadTitle,
-						JSON.stringify([id, input.path]),
+						JSON.stringify([id, path]),
 						{ signal },
 					)) ||
 					signal?.aborted
@@ -316,7 +317,6 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 					throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
 				// Pi may normalize Unicode or look for alternative file spellings. Its
 				// paging still runs normally, but the approved file is the only data source.
-				const path = input.path;
 				const projected = createReadToolDefinition(workspace, {
 					operations: {
 						access: () => access(path, constants.R_OK),
@@ -336,6 +336,17 @@ export default async function piWorkspacePolicy(pi: ExtensionAPI) {
 	if (connectionMcp)
 		pi.registerMcpServer("agent-infra-connection", connectionMcp);
 	if (browserMcp) pi.registerMcpServer("agent-infra-browser", browserMcp);
+	// Pi emits this after native compaction and any context-overflow continuation.
+	if (process.env.AGENT_INFRA_PI_TRACK_SETTLED === "true") {
+		let compactionAborted = false;
+		pi.on("session_compact_failed", (event) => {
+			compactionAborted = event.reason !== "manual" && event.aborted;
+		});
+		pi.on("agent_settled", () => {
+			pi.appendEntry(piSettledEntryType, { compactionAborted });
+			compactionAborted = false;
+		});
+	}
 	pi.on("session_start", async (_event, context) => {
 		context.ui.setTitle("agent-infra-policy-v1");
 	});

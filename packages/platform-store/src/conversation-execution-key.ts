@@ -63,10 +63,11 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 				current_configuration_revision: string;
 				authorization_revision: string | null;
 				configuration: unknown;
+				personal: boolean;
 			}[]
 		>`
 			select agent.current_configuration_revision, agent.authorization_revision,
-				configuration.configuration
+				configuration.configuration, platform.current_personal_runtime(agent.id) is not null as personal
 			from platform.agents agent
 			join platform.agent_configuration_revisions configuration
 				on configuration.agent_id = agent.id
@@ -141,6 +142,16 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 			firstPrincipal,
 		);
 		if (!subject) return null;
+		if (agent.personal) {
+			// The provider runs its own model. Preserve the authenticated employee
+			// and API grant checks without looking up a platform model credential.
+			if (
+				boundary.principal.kind !== "user" ||
+				!(await hasCurrentApiAdmission())
+			)
+				return null;
+			return { executionSource: null, relayKeyBinding: null };
+		}
 		const binding = await currentRelayKeyVersionInTransaction(transaction, {
 			purpose: subject.purpose,
 			subjectId: subject.subjectId,

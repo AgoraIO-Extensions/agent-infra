@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import { copyHistory } from "../deploy/ack/copy-helm-history.ts";
+import {
+	planOwnership,
+	setOwnership,
+} from "../deploy/ack/helm-object-ownership.ts";
 
 const target = {
 	release: "fixture",
@@ -310,4 +315,258 @@ test("interrupt before conditional PUT resumes only the same empty reservation",
 	assert.equal(copies.get(first)?.data, undefined);
 	assert.equal(copyHistory(kubectl, target, plan.planSha256).created, 1);
 	assert.deepEqual(writes, [first]);
+});
+
+test("live ownership preserves original owners across interrupted preparation and restore", () => {
+	const f = fixture();
+	f.source.metadata.labels.status = "deployed";
+	f.source.data.release = encode({
+		...release,
+		info: { status: "deployed" },
+		manifest: [documents[0], documents[2]]
+			.map((doc) => JSON.stringify(doc))
+			.join("\n---\n"),
+	});
+	const copy = copyHistory(f.kubectl, target);
+	assert.throws(() => planOwnership(f.kubectl, target), /COPY_HISTORY_FIRST/u);
+	copyHistory(f.kubectl, target, copy.planSha256);
+	const owners = new Map([
+		["namespaces/pool", { uid: "pool-1", rv: 1, owner: "123" }],
+		["secrets/operations-hash", { uid: "secret-1", rv: 2, owner: "true" }],
+	]);
+	let drop = false;
+	const writes: string[] = [];
+	const kubectl = (args: string[], input?: string) => {
+		const resource = args.find((arg) => owners.has(arg));
+		if (!resource) {
+			if (args.includes("--ignore-not-found")) return "";
+			return f.kubectl(args, input);
+		}
+		const obj = owners.get(resource)!;
+		if (args.includes("get"))
+			return [obj.uid, obj.rv, "Helm", "fixture", obj.owner, ""].join("|");
+		assert.ok(args.includes("patch"));
+		const patch = JSON.parse(args[args.indexOf("-p") + 1]!);
+		assert.deepEqual(
+			patch.map((op: { op: string }) => op.op),
+			["test", "test", "test", "replace"],
+		);
+		assert.deepEqual(patch[0], {
+			op: "test",
+			path: "/metadata/uid",
+			value: obj.uid,
+		});
+		assert.deepEqual(patch[1], {
+			op: "test",
+			path: "/metadata/resourceVersion",
+			value: String(obj.rv),
+		});
+		assert.deepEqual(patch[2], {
+			op: "test",
+			path: "/metadata/annotations/meta.helm.sh~1release-namespace",
+			value: obj.owner,
+		});
+		assert.equal(patch[3].path, patch[2].path);
+		obj.owner = patch[3].value;
+		obj.rv++;
+		writes.push(resource);
+		if (drop) {
+			drop = false;
+			throw new Error("lost synthetic reply");
+		}
+		return resource;
+	};
+	const plan = planOwnership(kubectl, target);
+	const digest = createHash("sha256")
+		.update(JSON.stringify(plan))
+		.digest("hex");
+	assert.equal(plan.objects.length, 2);
+	drop = true;
+	assert.throws(
+		() => setOwnership(kubectl, target, plan, digest, false),
+		/lost synthetic reply/u,
+	);
+	assert.equal(setOwnership(kubectl, target, plan, digest, false).changed, 0);
+	const tampered = structuredClone(plan);
+	tampered.objects[0]!.owner = "outside";
+	const bad = createHash("sha256")
+		.update(JSON.stringify(tampered))
+		.digest("hex");
+	assert.throws(
+		() => setOwnership(kubectl, target, tampered, bad, true),
+		/INVALID_ORIGINAL_OWNER/u,
+	);
+	assert.equal(setOwnership(kubectl, target, plan, digest, true).changed, 1);
+	assert.equal(setOwnership(kubectl, target, plan, digest, true).changed, 0);
+	assert.deepEqual(writes, ["namespaces/pool", "namespaces/pool"]);
+	owners.get("namespaces/pool")!.uid = "replacement";
+	assert.throws(
+		() => setOwnership(kubectl, target, plan, digest, false),
+		/OBJECT_CHANGED/u,
+	);
+	assert.equal(writes.length, 2);
+});
+
+test("production handoff omits the named pair only after checking every retained revision against live placement", () => {
+	const releaseName = "agent-infra";
+	const production = {
+		release: releaseName,
+		workloadNamespace: releaseName,
+		historyNamespace: "agent-infra-helm-history",
+		platformSessionPlacement: true as const,
+	};
+	const apiVersion = "admissionregistration.k8s.io/v1";
+	const name = "agent-infra-session-eci";
+	const labels = {
+		"app.kubernetes.io/name": releaseName,
+		"app.kubernetes.io/managed-by": "Helm",
+	};
+	const policy = {
+		apiVersion,
+		kind: "MutatingAdmissionPolicy",
+		metadata: { name, labels },
+		spec: { failurePolicy: "Fail" },
+	};
+	const binding = {
+		apiVersion,
+		kind: "MutatingAdmissionPolicyBinding",
+		metadata: { name, labels },
+		spec: { policyName: name },
+	};
+	const config = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: { name: "retained" },
+	};
+	const old: Array<typeof policy | typeof binding | typeof config> = [
+		policy,
+		binding,
+		config,
+	];
+	const previous = [...old];
+	let liveUid = "original";
+	let failurePolicy = "Fail";
+	const visited: string[] = [];
+	let dryRuns = 0;
+	const kubectl = (args: string[], input?: string) => {
+		if (args[1] === "namespace")
+			return JSON.stringify({ metadata: { name: args[2], uid: args[2] } });
+		if (args[3] === "secrets")
+			return args[1] === releaseName
+				? [1, 2]
+						.map((i) => "secret/sh.helm.release.v1.agent-infra.v" + i)
+						.join("\n")
+				: "";
+		if (args[3] === "secret") {
+			const revision = args[4]?.endsWith(".v1") ? 1 : 2;
+			const docs = revision === 1 ? previous : old;
+			return JSON.stringify({
+				...record,
+				metadata: {
+					...metadata,
+					name: args[4],
+					namespace: releaseName,
+					labels: {
+						...metadata.labels,
+						name: releaseName,
+						version: String(revision),
+					},
+				},
+				data: {
+					release: encode({
+						...release,
+						name: releaseName,
+						namespace: releaseName,
+						version: revision,
+						manifest: docs.map((doc) => JSON.stringify(doc)).join("\n---\n"),
+						hooks: [],
+					}),
+				},
+			});
+		}
+		if (args[1] === "--raw=/api/v1")
+			return JSON.stringify({
+				groupVersion: "v1",
+				resources: [
+					{ name: "configmaps", kind: "ConfigMap", namespaced: true },
+				],
+			});
+		if (args[1]?.startsWith("--raw="))
+			return JSON.stringify({
+				groupVersion: apiVersion,
+				resources: [
+					{
+						name: "mutatingadmissionpolicies",
+						kind: policy.kind,
+						namespaced: false,
+					},
+					{
+						name: "mutatingadmissionpolicybindings",
+						kind: binding.kind,
+						namespaced: false,
+					},
+				],
+			});
+		if (args[0] === "replace") {
+			assert.deepEqual(args, [
+				"replace",
+				"--dry-run=server",
+				"-f",
+				"-",
+				"-o",
+				"json",
+			]);
+			dryRuns++;
+			const candidate = JSON.parse(input!);
+			return JSON.stringify(candidate);
+		}
+		assert.deepEqual(args, ["get", args[1], name, "-o", "json"]);
+		const isPolicy = args[1] === policy.kind;
+		assert.ok(isPolicy || args[1] === binding.kind);
+		return JSON.stringify({
+			...(isPolicy ? policy : binding),
+			metadata: {
+				name,
+				labels,
+				uid: liveUid,
+				resourceVersion: "23",
+				annotations: {
+					"meta.helm.sh/release-name": releaseName,
+					"meta.helm.sh/release-namespace": releaseName,
+				},
+			},
+			spec: isPolicy ? { failurePolicy } : binding.spec,
+		});
+	};
+	const plan = copyHistory(kubectl, production, undefined, (obj) =>
+		visited.push(obj.name),
+	);
+	assert.deepEqual(visited, ["retained", "retained"]);
+	assert.equal(dryRuns, 2);
+	liveUid = "recreated";
+	assert.throws(
+		() => copyHistory(kubectl, production, plan.planSha256),
+		/PLAN_CHANGED/,
+	);
+	failurePolicy = "Ignore";
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/PLACEMENT_LIVE_DIFFERS/,
+	);
+	failurePolicy = "Fail";
+	old[0] = { ...policy, spec: { failurePolicy: "Ignore" } };
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/RETAINED_PLACEMENT_DIFFERS/,
+	);
+	old[0] = policy;
+	old.splice(1, 1);
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/RETAINED_PLACEMENT_PAIR_MISSING/,
+	);
+	assert.throws(
+		() => copyHistory(kubectl, { ...production, release: "different" }),
+		/PLACEMENT_TARGET_INVALID/,
+	);
 });
