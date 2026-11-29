@@ -179,6 +179,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 					sdkSession.workspaceRead ||
 					sdkSession.deploymentSkills?.folders.length
 				),
+				sdkSession.workspaceRead,
 			);
 		const transport = await openRuntimeMessagesTransport({
 			...option,
@@ -223,6 +224,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								}
 							: {}),
 						piWorkspaceRead: sdkSession.workspaceRead,
+						piWorkspaceFiles: sdkSession.workspaceRead,
 						openRequest: paseoModelRequest(
 							sdkSession.session,
 							createPaseoModelAuthorizer(
@@ -429,6 +431,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										...(browser ? { browser: browser.permit } : {}),
 										piSkills: Boolean(deploymentSkills?.folders.length),
 										piWorkspaceRead: workspaceRead,
+										piWorkspaceFiles: workspaceRead,
 									})
 								: await launchPaseoDaemon({
 										directory: session.directory,

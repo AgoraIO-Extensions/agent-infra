@@ -232,7 +232,7 @@ interface DirectoryCursor {
 }
 
 /** 在目录内操作时使用的路径前缀。 */
-function inside(directory: DirectoryCursor) {
+export function sandboxDirectoryPath(directory: DirectoryCursor) {
 	return directoryHandles
 		? `/proc/self/fd/${directory.handle.fd}`
 		: directory.path;
@@ -261,7 +261,7 @@ async function openChild(
 	segment: string,
 	create: boolean,
 ): Promise<DirectoryCursor> {
-	const via = join(inside(parent), segment);
+	const via = join(sandboxDirectoryPath(parent), segment);
 	if (create)
 		try {
 			await mkdir(via, { mode: 0o700 });
@@ -287,16 +287,29 @@ async function platformDirectory(
 		parts.some((part) => part === "" || part === "." || part === "..")
 	)
 		rejected();
-	const base = await realpath(root);
-	let current = await openDirectory(base, base);
+	return openWorkspaceDirectory(
+		await realpath(root),
+		[...parts, ".agent-infra", "attachments", ref],
+		parts.length,
+	);
+}
+
+/** Open each real directory relative to its parent handle; create only the requested descendants. */
+export async function openWorkspaceDirectory(
+	root: string,
+	parts: string[],
+	createFrom: number,
+) {
+	if (
+		parts.some(
+			(part) => !part || part === "." || part === ".." || part.includes(sep),
+		)
+	)
+		rejected();
+	let current = await openDirectory(root, root);
 	try {
-		for (const [index, segment] of [
-			...parts,
-			".agent-infra",
-			"attachments",
-			ref,
-		].entries()) {
-			const next = await openChild(current, segment, index >= parts.length);
+		for (const [index, segment] of parts.entries()) {
+			const next = await openChild(current, segment, index >= createFrom);
 			await current.handle.close().catch(() => {});
 			current = next;
 		}
@@ -391,7 +404,10 @@ async function writeRestored(
 	expected: { readonly sizeBytes: number; readonly sha256: string },
 	keep: boolean,
 ): Promise<Uint8Array | undefined> {
-	const temporary = join(inside(directory), `.${randomUUID()}.partial`);
+	const temporary = join(
+		sandboxDirectoryPath(directory),
+		`.${randomUUID()}.partial`,
+	);
 	let handle: FileHandle | undefined = await open(
 		temporary,
 		fsConstants.O_WRONLY |
@@ -436,7 +452,7 @@ async function writeRestored(
 			(await realpath(directory.path)) !== directory.path
 		)
 			rejected();
-		await rename(temporary, join(inside(directory), name));
+		await rename(temporary, join(sandboxDirectoryPath(directory), name));
 		renamed = true;
 		return keep ? Buffer.concat(chunks, total) : undefined;
 	} finally {
@@ -497,7 +513,7 @@ export async function materializeSandboxAttachmentsV1(input: {
 				SANDBOX_ATTACHMENT_NATIVE_IMAGE_TYPES_V1.has(descriptor.mediaType);
 			directory = await platformDirectory(input.root, input.workspace, ref);
 			const existing = await readExisting(
-				join(inside(directory), name),
+				join(sandboxDirectoryPath(directory), name),
 				descriptor,
 				keep,
 			);

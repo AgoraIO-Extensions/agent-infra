@@ -74,7 +74,7 @@ export type ConversationRuntimeStateV2 = TaskRuntimeRecoveryStateV1 & {
 	readonly originalSubmitHostSessionRef?: string | null;
 };
 
-/** The Pi sandbox-local Read is produced only by an admitted, keyless Paseo Pod. */
+/** Pi sandbox-local file operations are produced only by an admitted, keyless Paseo Pod. */
 function nativeToolTemplate(
 	workload: WorkloadReconciliationStateV1 | null | undefined,
 ) {

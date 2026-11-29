@@ -64,6 +64,7 @@ export function piPaseoBrowserTools(
 export function piPaseoBrowserLaunch(
 	permit: PiPaseoBrowserPermit,
 	skillRead = false,
+	workspaceFiles = false,
 ) {
 	return {
 		args: [
@@ -71,6 +72,7 @@ export function piPaseoBrowserLaunch(
 			[
 				...piPaseoBrowserTools(permit.operations),
 				...(skillRead ? ["read"] : []),
+				...(workspaceFiles ? ["write", "edit"] : []),
 			].join(","),
 			"--extension",
 			fileURLToPath(
