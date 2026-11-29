@@ -1042,7 +1042,9 @@ function workerRuntimeEvent(
 		event.type === "operation" &&
 		event.payload.kind === "tool" &&
 		event.payload.executionBoundary !== undefined &&
-		!(options.nativeToolTemplate === "codex" && event.payload.toolId === "shell") &&
+		!(
+			options.nativeToolTemplate === "codex" && event.payload.toolId === "shell"
+		) &&
 		!(options.nativeToolTemplate === "pi" && event.payload.toolId === "Read") &&
 		(options.nativeToolTemplate !== "claude" ||
 			![
