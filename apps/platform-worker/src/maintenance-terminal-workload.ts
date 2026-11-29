@@ -476,7 +476,14 @@ export async function prepareMaintenancePod(
 			);
 		return pod;
 	}
-	if (options.placement || pod.metadata?.labels?.[agentLabel])
-		assertMaintenancePodCompute(pod, "eci");
+	if (options.placement || pod.metadata?.labels?.[agentLabel]) {
+		const compute = observedComputeInstanceIdV1(
+			"acs",
+			pod.metadata?.annotations,
+		)
+			? "acs"
+			: "eci";
+		assertMaintenancePodCompute(pod, compute);
+	}
 	return pod;
 }
