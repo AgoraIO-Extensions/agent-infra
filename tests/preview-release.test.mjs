@@ -854,6 +854,42 @@ test("dispatches one bound mirror fallback when workflow_run is missing", async 
 	assert.equal(f.mirrorDispatches.length, 1);
 });
 
+test("uses the validated manual mirror attempt when a later attempt has no mirror job", async (t) => {
+	const f = fixture(t);
+	f.mirrors.length = 0;
+	const manual = f.run(
+		82,
+		{
+			id: 62,
+			name: "Mirror images",
+			path: ".github/workflows/mirror-images.yml",
+		},
+		"workflow_dispatch",
+		"workflow_dispatch | mirror-images | main | 71 | 1",
+		5,
+	);
+	manual.run_attempt = 2;
+	f.manualMirrors.push(manual);
+	f.replies.set("actions/runs/82/attempts/2", manual);
+	f.replies.set("actions/runs/82/attempts/1", { ...manual, run_attempt: 1 });
+	f.replies.set("actions/runs/82/attempts/2/jobs?per_page=100", f.jobs([]));
+	f.replies.set(
+		"actions/runs/82/attempts/1/jobs?per_page=100",
+		f.jobs([
+			f.job({ ...manual, run_attempt: 1 }, "mirror", 0, 5, [
+				{
+					name: "Upload mirror receipt",
+					status: "completed",
+					conclusion: "success",
+				},
+			]),
+		]),
+	);
+	f.artifacts({ ...manual, run_attempt: 1 }, [["mirror-receipt-1", "mirror-receipt.json", f.receipt]]);
+	await f.execute(async () => {});
+	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun, 71);
+});
+
 test("a missing mirror retries polling after one fallback dispatch", async (t) => {
 	const f = fixture(t);
 	f.mirrors.length = 0;
