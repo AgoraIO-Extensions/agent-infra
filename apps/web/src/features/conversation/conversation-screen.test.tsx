@@ -302,6 +302,184 @@ function nativeCatalog(url: URL) {
 }
 
 describe("functional conversation screen", () => {
+	it("lets an Owner with a saved personal device start a conversation while the hosted Runtime is starting", async () => {
+		setup(
+			(request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({ ...agent, serviceAvailability: "starting" });
+				if (path === "/api/v2/agents/agent-1/personal-runtime")
+					return Response.json({
+						revision: 1,
+						services: ["macs"],
+						target: {
+							serviceId: "macs",
+							deviceRef: "mac-2",
+							runtimeRef: "codex",
+							deviceName: "QA Mac",
+							runtimeName: "Codex",
+						},
+					});
+			},
+			{
+				conversationId: undefined,
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		await waitFor(() => {
+			const button = screen.getByRole("button", { name: "新会话" });
+			expect((button as HTMLButtonElement).disabled).toBe(false);
+		});
+	});
+
+	it("keeps the first draft editable while checking the owner's binding before creation", async () => {
+		const pending = deferred<Response>();
+		const { requests } = setup(
+			(request) => {
+				if (request.url.endsWith("/personal-runtime")) return pending.promise;
+				if (request.url.endsWith("/api/v2/agents/agent-1"))
+					return Response.json({
+						...agent,
+						capabilities: { ...agent.capabilities, modelSelection: true },
+					});
+			},
+			{
+				conversationId: undefined,
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		const input = await composer();
+		expect(input.disabled).toBe(false);
+		input.focus();
+		fireEvent.change(input, { target: { value: "first draft" } });
+		const send = screen.getByRole("button", {
+			name: "发送",
+		}) as HTMLButtonElement;
+		expect(send.disabled).toBe(true);
+		fireEvent.submit(input.closest("form")!);
+		expect(requests.some((request) => request.method === "POST")).toBe(false);
+		pending.resolve(Response.json({ revision: 0, services: [], target: null }));
+		await waitFor(() => expect(send.disabled).toBe(false));
+		expect(input.value).toBe("first draft");
+		expect(document.activeElement).toBe(input);
+	});
+
+	it("submits a personal message through a custom Agent with an unavailable hosted model catalog", async () => {
+		const { requests } = setup(
+			(request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({
+						...agent,
+						source: {
+							kind: "custom",
+							interactionMode: "platform-adapter",
+							imageReference: "example.test/agent:v1",
+						},
+						serviceAvailability: "starting",
+						capabilities: { ...agent.capabilities, modelSelection: true },
+					});
+				if (path === "/api/v2/agents/agent-1/personal-runtime")
+					return Response.json({
+						revision: 1,
+						services: ["macs"],
+						target: {
+							serviceId: "macs",
+							deviceRef: "mac-2",
+							runtimeRef: "codex",
+							deviceName: "QA Mac",
+							runtimeName: "Codex",
+						},
+					});
+				if (path.endsWith("/messages") && request.method === "POST")
+					return receipt();
+				if (path.endsWith("/model-selection"))
+					return new Response(null, { status: 503 });
+			},
+			{
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		const input = await composer();
+		fireEvent.change(input, { target: { value: "controlled personal task" } });
+		const send = screen.getByRole("button", {
+			name: "发送",
+		}) as HTMLButtonElement;
+		await waitFor(() => expect(send.disabled).toBe(false));
+		fireEvent.click(send);
+		await waitFor(() =>
+			expect(
+				requests.filter(
+					(request) =>
+						request.method === "POST" &&
+						new URL(request.url).pathname.endsWith("/messages"),
+				),
+			).toHaveLength(1),
+		);
+		expect(
+			requests.some((request) =>
+				new URL(request.url).pathname.endsWith("/model-selection"),
+			),
+		).toBe(false);
+	});
+
+	it("waits for the owner's binding and checks a hosted custom Agent's model before sending", async () => {
+		const pending = deferred<Response>();
+		const { requests } = setup(
+			(request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({
+						...agent,
+						source: {
+							kind: "custom",
+							interactionMode: "platform-adapter",
+							imageReference: "example.test/agent:v1",
+						},
+						capabilities: { ...agent.capabilities, modelSelection: true },
+					});
+				if (path.endsWith("/personal-runtime")) return pending.promise;
+				if (path.endsWith("/model-selection"))
+					return new Response(null, { status: 503 });
+			},
+			{
+				session: {
+					...currentUser,
+					user: { ...currentUser.user, userId: "user-owner-1" },
+				},
+			},
+		);
+		const input = await composer();
+		fireEvent.change(input, { target: { value: "check the hosted model" } });
+		const send = screen.getByRole("button", {
+			name: "发送",
+		}) as HTMLButtonElement;
+		expect(send.disabled).toBe(true);
+		fireEvent.submit(input.closest("form")!);
+		expect(requests.some((request) => request.method === "POST")).toBe(false);
+		expect(
+			requests.some((request) => request.url.endsWith("/model-selection")),
+		).toBe(false);
+
+		pending.resolve(Response.json({ revision: 0, services: [], target: null }));
+		await waitFor(() =>
+			expect(
+				requests.some((request) => request.url.endsWith("/model-selection")),
+			).toBe(true),
+		);
+		fireEvent.submit(input.closest("form")!);
+		expect(requests.some((request) => request.method === "POST")).toBe(false);
+	});
+
 	it("keeps a discovered Pi command visible with its hint and sends zero requests on selection or submit", async () => {
 		const { requests } = setup((request) => {
 			const url = new URL(request.url);

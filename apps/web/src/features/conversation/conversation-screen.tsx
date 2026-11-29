@@ -24,6 +24,7 @@ import type { BrowserSessionProjectionV1 } from "../../pilot/generated/types.gen
 import { getAgentV2 } from "../../pilot/generated-v2/sdk.gen.js";
 import type { AgentProjectionV2 } from "../../pilot/generated-v2/types.gen.js";
 import { isAgentConfigurationOwner } from "../agent-configuration/agent-configuration.js";
+import { personalRuntimeBindingQuery } from "../agent-configuration/personal-runtime-query.js";
 import {
 	markUserRead,
 	pollWhileShown,
@@ -334,6 +335,23 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 	// 历史面板只在展开（或切换最近对话 / 全部历史）时、以及首次读到 Agent 时聚焦一次；之后 Agent 数据
 	// 后台更新（回到标签页重读、「更新中」轮询转就绪）不移动焦点，输入框与历史链接上的焦点保留（#3388 N13-07）。
 	const agentLoaded = agentQuery.data !== undefined;
+	const ownerId =
+		session &&
+		agentQuery.data &&
+		isAgentConfigurationOwner(agentQuery.data, session)
+			? session.user.userId
+			: undefined;
+	const binding = useQuery(personalRuntimeBindingQuery(ownerId, agentId));
+	const personalRuntime = Boolean(ownerId && binding.data?.target);
+	const checkingModelSelection = Boolean(
+		ownerId &&
+			binding.isPending &&
+			agentQuery.data?.capabilities.modelSelection,
+	);
+	const available =
+		agentQuery.data?.managementStatus === "available" &&
+		(personalRuntime || agentQuery.data.serviceAvailability === "ready");
+	const canCreate = available && !checkingModelSelection;
 	// 「刷新 Agent 状态」是用户发起的读取（#3419 N14-12）：读取中按钮可聚焦地禁用并显示读取中，失败显示
 	// 一行说明直到下一次读到 Agent；回到标签页、轮询等后台重读不算。记录按 Agent 读取范围保存。
 	const agentRefresh = useMemo(() => ({ queryKey }), [queryKey]);
@@ -371,9 +389,9 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 		if (result.isError || !result.data) return true;
 		return (
 			result.data.managementStatus === "available" &&
-			result.data.serviceAvailability === "ready"
+			(personalRuntime || result.data.serviceAvailability === "ready")
 		);
-	}, [refetchAgent]);
+	}, [refetchAgent, personalRuntime]);
 	const onCreated = useCallback(
 		(id: string) => {
 			const intent = createIntent.current;
@@ -384,7 +402,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 					conversationId: id,
 					text: draft,
 					send: intent.send && draft.trim() !== "",
-					...(model ? { model } : {}),
+					...(model && !personalRuntime ? { model } : {}),
 				});
 				setNewDraft("");
 				setNewModel(undefined);
@@ -393,22 +411,20 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 			setInternalHistory(false);
 			onConversationChange(id);
 		},
-		[onConversationChange],
+		[onConversationChange, personalRuntime],
 	);
 	// 页头「新会话」一步创建会话并进入可输入的 composer（设计 new-chat）。
 	const creation = useCreateConversation({
 		agentId,
 		identityKey,
-		available:
-			agentQuery.data?.managementStatus === "available" &&
-			agentQuery.data.serviceAvailability === "ready",
+		available,
 		onCreated,
 		onDenied: deny,
 		verifyAgent,
 	});
 	/** send=true 表示由新会话页的 composer 提交：创建成功后用原草稿发送首条消息。 */
 	function startCreate(send: boolean) {
-		if (creation.create())
+		if (canCreate && creation.create())
 			createIntent.current =
 				conversationId === undefined ? { send } : undefined;
 	}
@@ -428,7 +444,19 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 		queryClient.removeQueries({ queryKey, exact: true });
 		deniedCallback.current?.();
 	}, [denied, queryClient, queryKey]);
-	const agent = agentQuery.data;
+	const observedAgent = agentQuery.data;
+	// 外接设备由供应方管理模型，平台对话不向托管 Runtime 读取模型目录或保存模型选择。
+	const agent =
+		(personalRuntime || checkingModelSelection) &&
+		observedAgent?.capabilities.modelSelection
+			? {
+					...observedAgent,
+					capabilities: {
+						...observedAgent.capabilities,
+						modelSelection: false,
+					},
+				}
+			: observedAgent;
 	// 已显示 Agent 之后，轮询或后台重读读到不可重试的失败（404 等其余 HTTP、响应无效）同样换成读取失败卡，
 	// 与 /agents/:id 一致（#3387、#3433 N15-04）：TanStack Query 保留上一次的 Agent，不能据此继续显示工作区。
 	// 401 / 403 由上面的闭锁接手；可重试的失败（503、网络中断）继续显示工作区。「刷新 Agent 状态」的失败
@@ -495,9 +523,6 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 				)}
 			</section>
 		);
-	const available =
-		agent.managementStatus === "available" &&
-		agent.serviceAvailability === "ready";
 	const selfManaged =
 		agent.source.kind === "custom" &&
 		agent.source.interactionMode === "self-managed";
@@ -538,7 +563,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 						<Button
 							ref={newConversationButton}
 							variant="outline"
-							disabled={!available || selfManaged || creation.busy}
+							disabled={!canCreate || selfManaged || creation.busy}
 							// 创建进行中是可聚焦的禁用，焦点留在「新会话」上（#3242 K7-02）。
 							focusableWhenDisabled={creation.busy}
 							onClick={() => startCreate(false)}
@@ -549,7 +574,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 					</>
 				}
 			/>
-			{!available && (
+			{!available && !checkingModelSelection && (
 				<AgentUnavailableNotice
 					agent={agent}
 					canManage={canManage}
@@ -574,6 +599,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 							{...props}
 							agent={agent}
 							available={available}
+							checkingModelSelection={checkingModelSelection}
 							onDenied={deny}
 							refreshAgent={() => void agentQuery.refetch()}
 							verifyAgent={verifyAgent}
@@ -601,6 +627,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 							<NewConversationComposer
 								agent={agent}
 								available={available}
+								canCreate={canCreate}
 								creation={creation}
 								draft={newDraft}
 								onDraftChange={setNewDraft}

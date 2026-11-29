@@ -213,6 +213,15 @@ async function routingFixture(
 			});
 		if (isFileLimitsRequest(request.method(), url.pathname))
 			return route.fulfill({ json: controlledFileLimits() });
+		if (
+			owner &&
+			request.method() === "GET" &&
+			url.pathname ===
+				`/api/v2/agents/${encodeURIComponent(agentId)}/personal-runtime`
+		)
+			return route.fulfill({
+				json: { revision: 0, target: null, services: [] },
+			});
 		// Agent 目录与详情读取模板显示名（F-02）。
 		if (
 			request.method() === "GET" &&
@@ -1954,6 +1963,7 @@ test("offers Owners the configuration entry from the stopped banner", async ({
 	expect((await entry.boundingBox())?.height).toBeGreaterThanOrEqual(44);
 	await entry.focus();
 	await expect(entry).toBeFocused();
+	expect(fixture.unexpected).toEqual([]);
 	await page.route(
 		`**/api/v2/agents/${fixture.agentId}/configuration**`,
 		(route) => route.abort(),

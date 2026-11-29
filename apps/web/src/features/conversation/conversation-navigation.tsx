@@ -201,6 +201,7 @@ export function CreateConversationNotice({
 export function NewConversationComposer({
 	agent,
 	available,
+	canCreate,
 	creation,
 	draft,
 	onDraftChange,
@@ -210,6 +211,7 @@ export function NewConversationComposer({
 }: {
 	agent: AgentProjectionV2;
 	available: boolean;
+	canCreate: boolean;
 	creation: CreateConversation;
 	draft: string;
 	onDraftChange: (value: string) => void;
@@ -263,7 +265,7 @@ export function NewConversationComposer({
 				draftDisabled={draftLocked}
 				draftBusy={creation.busy && !draftLocked}
 				submitReady={
-					available && !creation.busy && creation.denial !== "verifying"
+					canCreate && !creation.busy && creation.denial !== "verifying"
 				}
 				invokeReady
 				sendLabel="发送"
