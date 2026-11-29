@@ -9,6 +9,9 @@ on:
         required: true
         default: p1
         options: [p1, p2, p3, p4, p5]
+      browser_declaration:
+        description: Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images
+        type: string
       branch:
         description: Branch name in this repository
         type: string
@@ -88,6 +91,14 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Set up pnpm for browser manifest validation
+        if: inputs.browser_declaration != '' && startsWith(matrix.image, 'agent-runtime-') && matrix.image != 'agent-runtime-host' && matrix.image != 'agent-runtime-codex'
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: 11.20.0
+      - name: Install trusted browser manifest schema dependencies
+        if: inputs.browser_declaration != '' && startsWith(matrix.image, 'agent-runtime-') && matrix.image != 'agent-runtime-host' && matrix.image != 'agent-runtime-codex'
+        run: pnpm --filter @agent-infra/contracts install --prod --frozen-lockfile --ignore-scripts
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.11.1
         with:
@@ -96,6 +107,7 @@ jobs:
         run: command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)
       - name: Build or reuse the exact preview image
         env:
+          STANDARD_BROWSER_DECLARATION: ${{ inputs.browser_declaration }}
           PREVIEW_IMAGE: ${{ matrix.image }}
           PREVIEW_SHA: ${{ needs.plan.outputs.source_sha }}
           GHCR_TOKEN: ${{ github.token }}

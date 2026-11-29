@@ -1,3 +1,4 @@
+import { supportsStandardBrowser } from "./standard-browser.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -160,10 +161,13 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 	assert(typeof source.slot === "string" && run.display_title === "preview-images | " + source.slot && source.mainSha === run.head_sha && /^[a-f0-9]{40}$/u.test(source.sourceSha) &&
 		/^[a-f0-9]{40}$/u.test(source.branchTipSha), "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	assert(source.previewSlot === undefined || (source.slot === "p1" && source.previewSlot === source.slot), "MIRROR_PREVIEW_SOURCE_MISMATCH");
+	assert(source.browserDeclarationSha256 === undefined || (source.slot === "p1" && typeof source.browserDeclarationSha256 === "string" &&
+		/^[a-f0-9]{64}$/u.test(source.browserDeclarationSha256)), "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	const images: MirrorImage[] = [];
 	for (const { name, attempt } of producers.builds) {
 		const row = await producedReceipt(attempt, `preview-${name}-${source.sourceSha}-`, "preview-image.json");
-		assert(row.name === name && row.sourceSha === source.sourceSha && digestPattern.test(row.digest) &&
+		const expectedBrowser = supportsStandardBrowser(name.replace(/^agent-runtime-/u, "")) ? source.browserDeclarationSha256 : undefined;
+		assert(row.browserDeclarationSha256 === expectedBrowser && row.name === name && row.sourceSha === source.sourceSha && digestPattern.test(row.digest) &&
 			row.source === `${sourcePrefix}/${name}@${row.digest}` && ["present", "published"].includes(row.status),
 			"MIRROR_PREVIEW_IMAGE_MISMATCH");
 		images.push({ name, digest: row.digest, source: row.source });

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { browserBuildArgs, readBrowserDeclaration, supportsStandardBrowser } from "./standard-browser.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +11,7 @@ const prefix = "ghcr.io/agoraio-extensions/agent-infra";
 const templates = ["codex", "claude", "opencode", "pi"];
 const mediaTypes = ["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"];
 
-export function preparePreviewImage(env: NodeJS.ProcessEnv) {
+export async function preparePreviewImage(env: NodeJS.ProcessEnv) {
 	const sourceSha = env.PREVIEW_SHA;
 	const image = env.PREVIEW_IMAGE ?? "";
 	const template = templates.find((id) => image === "agent-runtime-" + id);
@@ -18,11 +20,21 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 	if (!dockerfile || !sourceSha || !/^[a-f0-9]{40}$/u.test(sourceSha)) throw new Error("PREVIEW_IMAGE_INPUT_INVALID");
 	if (!env.RUNNER_TEMP || !env.GHCR_TOKEN) throw new Error("PREVIEW_IMAGE_CONTEXT_INVALID");
 
+	const declaration = supportsStandardBrowser(template) ? readBrowserDeclaration(env.STANDARD_BROWSER_DECLARATION) : undefined;
+	const browser = declaration ? JSON.parse(declaration) : undefined;
+	const browserDeclarationSha256 = declaration ? sha256(declaration) : undefined;
+	// Only the protected executor's schema is imported; the candidate image is inspected as data.
+	const admission = declaration ? (await import("../../packages/contracts/src/workload/runtime-manifest.ts")).RuntimeManifestBrowserAdmissionV1Schema : undefined;
+	if (declaration) {
+		const { BrowserCapabilityDeclarationV1Schema } = await import("../../packages/contracts/src/runtime/browser-capability.ts");
+		if (!BrowserCapabilityDeclarationV1Schema.safeParse(browser).success) throw new Error("PREVIEW_BROWSER_DECLARATION_INVALID");
+	}
+
 	const work = mkdtempSync(join(env.RUNNER_TEMP, "preview-image-"));
 	const authfile = join(work, "auth.json");
 	const archive = join(work, "image.tar");
 	const repository = `${prefix}/${image}`;
-	const tag = `${repository}:preview-${sourceSha}`;
+	const tag = `${repository}:preview-${sourceSha}${browserDeclarationSha256 ? "-" + browserDeclarationSha256 : ""}`;
 	const childEnv = {
 		PATH: env.PATH, HOME: env.HOME, DOCKER_CONFIG: env.DOCKER_CONFIG, DOCKER_HOST: env.DOCKER_HOST,
 		DOCKER_CONTEXT: env.DOCKER_CONTEXT, DOCKER_TLS_VERIFY: env.DOCKER_TLS_VERIFY, DOCKER_CERT_PATH: env.DOCKER_CERT_PATH,
@@ -47,7 +59,7 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 			if (lock.status !== 0 || !lock.stdout.length) throw new Error("PREVIEW_LOCKFILE_LOOKUP_FAILED");
 			lockHash = sha256(lock.stdout);
 		}
-		const reuse = digest !== undefined && priorPublishedDigest(env, work, { name: image, sourceSha, repository }, digest) === digest;
+		const reuse = digest !== undefined && priorPublishedDigest(env, work, { name: image, sourceSha, repository, browserDeclarationSha256 }, digest) === digest;
 		if (!reuse) {
 			// BuildKit gets only the public immutable Git context. Registry credentials live in
 			// skopeo's private auth file outside that context and are never passed to BuildKit.
@@ -56,6 +68,7 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 				"--label", `org.opencontainers.image.revision=${sourceSha}`,
 				"--build-arg", `SOURCE_COMMIT=${sourceSha}`, "--build-arg", "SOURCE_DATE_EPOCH=0",
 				...(lockHash ? ["--label", `agent-infra.lockfile-sha256=${lockHash}`] : []),
+				...browserBuildArgs(declaration),
 				...(template ? ["--target", template] : []),
 				...(image === "web" ? ["--build-arg", "VITE_PLATFORM_LOGOUT_URL=/auth/logout"] : []),
 				"--output", `type=oci,dest=${archive},rewrite-timestamp=true`,
@@ -77,7 +90,14 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 		if (metadata.os !== "linux" || metadata.architecture !== "amd64" || metadata.config?.Labels?.["org.opencontainers.image.revision"] !== sourceSha ||
 			(lockHash && metadata.config?.Labels?.["agent-infra.lockfile-sha256"] !== lockHash))
 			throw new Error("PREVIEW_IMAGE_SOURCE_MISMATCH");
-		writeFileSync(join(env.RUNNER_TEMP, "preview-image.json"), JSON.stringify({ sourceSha, name: image, digest, source, status: reuse ? "present" : "published" }) + "\n");
+		if (template) {
+			const labels = metadata.config?.Labels;
+			const manifest = JSON.parse(labels?.["io.agora.agent.runtime.manifest"] ?? "null");
+			if (!manifest || labels["io.agora.agent.standard-template"] !== template ||
+				!isDeepStrictEqual(manifest.capabilities?.browser, browser) || (admission && !admission.safeParse(manifest).success))
+				throw new Error("PREVIEW_BROWSER_MANIFEST_MISMATCH");
+		}
+		writeFileSync(join(env.RUNNER_TEMP, "preview-image.json"), JSON.stringify({ sourceSha, name: image, digest, source, browserDeclarationSha256, status: reuse ? "present" : "published" }) + "\n");
 	} finally {
 		rmSync(work, { recursive: true, force: true });
 	}
@@ -85,7 +105,7 @@ export function preparePreviewImage(env: NodeJS.ProcessEnv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		preparePreviewImage(process.env);
+		await preparePreviewImage(process.env);
 	} catch (error) {
 		console.error(error instanceof Error && /^PREVIEW_[A-Z_]+$/u.test(error.message) ? error.message : "PREVIEW_IMAGE_FAILED");
 		process.exitCode = 1;

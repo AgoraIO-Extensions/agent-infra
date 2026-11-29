@@ -138,7 +138,11 @@ function actionsHistory(root, image, edit, runId = 42) {
 	return responses;
 }
 
-function run(t, scenario, { image = "web", editHistory, context } = {}) {
+function run(
+	t,
+	scenario,
+	{ image = "web", editHistory, context, manifestBrowser } = {},
+) {
 	const root = mkdtempSync(join(tmpdir(), "preview-build-test-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const raw =
@@ -170,7 +174,16 @@ function run(t, scenario, { image = "web", editHistory, context } = {}) {
 	}
 	writeFileSync(
 		join(root, "fixture.json"),
-		JSON.stringify({ scenario, sha, raw, tag, digest: hash(raw), responses }),
+		JSON.stringify({
+			scenario,
+			sha,
+			raw,
+			tag,
+			digest: hash(raw),
+			responses,
+			image,
+			manifestBrowser,
+		}),
 	);
 	for (const tool of ["docker", "skopeo", "gh", "curl"]) {
 		const file = join(root, tool);
@@ -182,9 +195,11 @@ const path = require("node:path");
 const args = process.argv.slice(2);
 const env = process.env;
 const tool = path.basename(process.argv[1]);
-const {scenario, sha, raw, tag, digest, responses} = JSON.parse(fs.readFileSync(path.join(__dirname, "fixture.json")));
+const {scenario, sha, raw, tag, digest, responses, image, manifestBrowser} = JSON.parse(fs.readFileSync(path.join(__dirname, "fixture.json")));
 const config = {os: "linux", architecture: scenario === "wrong-platform" ? "arm64" : "amd64", config: {
-  Labels: {"agent-infra.lockfile-sha256": scenario === "wrong lock label" ? "other" : "${hash("candidate lock bytes").slice(7)}", "org.opencontainers.image.revision": scenario === "wrong-sha" ? "b".repeat(40) : sha}
+  Labels: {"io.agora.agent.standard-template": image.replace("agent-runtime-",""), "io.agora.agent.runtime.manifest": JSON.stringify({
+    schemaVersion:1, interactionMode:"platform-adapter", protocol:"acp", service:{port:8080}, health:{path:"/healthz"}, capabilities:{browser:manifestBrowser}
+  }), "agent-infra.lockfile-sha256": scenario === "wrong lock label" ? "other" : "${hash("candidate lock bytes").slice(7)}", "org.opencontainers.image.revision": scenario === "wrong-sha" ? "b".repeat(40) : sha}
 }};
 const built = path.join(__dirname, "published");
 const stdin = fs.readFileSync(0, "utf8");
@@ -302,6 +317,78 @@ test("fresh amd64 preview uses a frozen Git context and yields a mirrorable dige
 	assert.ok(trace.every((call) => call.tool !== "gh"));
 });
 
+const browser = {
+	schemaVersion: 1,
+	capabilityVersion: 1,
+	operations: ["navigate"],
+	policy: {
+		allowedOrigins: ["https://example.test/"],
+		maxContexts: 1,
+		maxTabs: 1,
+		maxPages: 1,
+		maxViewportWidth: 1280,
+		maxViewportHeight: 720,
+		maxConcurrentActions: 1,
+		maxDownloads: 1,
+		maxDownloadBytes: 1024,
+		maxUploadBytes: 1024,
+		maxScreenshotBytes: 1024,
+		maxBrowserDurationMs: 60_000,
+		maxRetainedProfileBytes: 1_000_000,
+		navigationTimeoutMs: 15_000,
+		actionTimeoutMs: 5_000,
+		requireSideEffectConfirmation: true,
+		allowUserHandoff: false,
+	},
+};
+
+for (const template of ["pi", "claude", "opencode"]) {
+	test(`a ${template} browser preview publishes the matching declaration and digest receipt`, (t) => {
+		const declaration = JSON.stringify(browser);
+		const result = run(t, "fresh", {
+			image: "agent-runtime-" + template,
+			context: { STANDARD_BROWSER_DECLARATION: declaration },
+			manifestBrowser: browser,
+		});
+		assert.equal(result.status, 0, result.output);
+		assert.equal(
+			result.receipt.browserDeclarationSha256,
+			hash(declaration).slice(7),
+		);
+		assert(
+			result.trace
+				.find((call) => call.tool === "docker")
+				.args.includes('STANDARD_BROWSER_FRAGMENT=,"browser":' + declaration),
+		);
+	});
+}
+test("an omitted declaration or a Codex image rejects an unexpected OCI browser capability", (t) => {
+	for (const image of ["agent-runtime-pi", "agent-runtime-codex"]) {
+		const result = run(t, "fresh", {
+			image,
+			manifestBrowser: browser,
+			context: image.endsWith("codex")
+				? { STANDARD_BROWSER_DECLARATION: JSON.stringify(browser) }
+				: {},
+		});
+		assert.notEqual(result.status, 0);
+		assert.match(result.output, /PREVIEW_BROWSER_MANIFEST_MISMATCH/);
+	}
+});
+test("a changed declaration cannot reuse a different published receipt at the same source", (t) => {
+	const declaration = JSON.stringify(browser);
+	const r = run(t, "present", {
+		image: "agent-runtime-pi",
+		context: { STANDARD_BROWSER_DECLARATION: declaration },
+		manifestBrowser: browser,
+		editHistory: (h) => {
+			h.row.browserDeclarationSha256 = "f".repeat(64);
+		},
+	});
+	assert.equal(r.status, 0, r.output);
+	assert.equal(r.receipt.status, "published");
+	assert(r.trace.some((c) => c.tool === "docker"));
+});
 test("a protected run returning its display title as name reuses the digest from the actual image job attempt", (t) => {
 	const result = run(t, "present");
 	assert.equal(result.status, 0, result.output);

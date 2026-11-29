@@ -22,14 +22,14 @@ function successfulJob(jobs: Job[], run: Run, name: string, step: string) {
 	if (original && succeeded(original) && original.steps?.some((s) => s.name === step && succeeded(s))) return original;
 }
 
-type Image = { name: string; sourceSha: string; repository: string };
+type Image = { name: string; sourceSha: string; repository: string; browserDeclarationSha256?: string };
 
 function readPublishedDigest(read: ReturnType<typeof previewArtifactReader>["read"], runId: number, attempt: number, image: Image) {
 	const name = `preview-${image.name}-${image.sourceSha}-${attempt}`;
 	const receipt = read(runId, name, "preview-image.json");
 	if (receipt === undefined) return;
 	const row = JSON.parse(receipt);
-	if (row.status === "published" && row.name === image.name && row.sourceSha === image.sourceSha &&
+	if (row.status === "published" && row.name === image.name && row.browserDeclarationSha256 === image.browserDeclarationSha256 && row.sourceSha === image.sourceSha &&
 		typeof row.digest === "string" && /^sha256:[a-f0-9]{64}$/u.test(row.digest) && row.source === image.repository + "@" + row.digest)
 		return row.digest;
 }

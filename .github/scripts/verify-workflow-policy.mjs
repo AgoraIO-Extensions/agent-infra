@@ -196,6 +196,7 @@ function validatePreviewDeployment(errors, preview) {
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
     command: {description: "Preview action", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
+    browser_declaration: {description: "Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images", type: "string"},
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},
     confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
@@ -429,14 +430,15 @@ export function validateWorkflowDocuments(workflows) {
     sameObject(step.with, {"node-version": 24, "package-manager-cache": false});
   const safeUpload = (step, name, path) => step?.uses?.startsWith("actions/upload-artifact@") &&
     sameObject(step.with, {name, path, "if-no-files-found": "error"});
+  const browserSchemaCondition = "inputs.browser_declaration != '' && startsWith(matrix.image, 'agent-runtime-') && matrix.image != 'agent-runtime-host' && matrix.image != 'agent-runtime-codex'";
   const planInputs = preview?.on?.workflow_dispatch?.inputs ?? {};
   if (Object.keys(preview?.on ?? {}).join() !== "workflow_dispatch" ||
       preview["run-name"] !== "preview-images | ${{ inputs.slot || 'p1' }}" ||
-      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,slot,source_sha" ||
+      Object.keys(planInputs).sort().join() !== "branch,browser_declaration,parent_attempt,parent_run_id,slot,source_sha" ||
       !sameObject(planInputs.slot && { type: planInputs.slot.type, required: planInputs.slot.required, default: planInputs.slot.default, options: planInputs.slot.options },
         { type: "choice", required: true, default: "p1", options: ["p1", "p2", "p3", "p4", "p5"] }) ||
       ["branch", "source_sha"].some((name) => planInputs[name]?.type !== "string" || planInputs[name]?.required !== true) ||
-      ["parent_run_id", "parent_attempt"].some((name) => planInputs[name]?.type !== "string" || (planInputs[name]?.required ?? false) !== false || planInputs[name]?.default !== undefined) ||
+      ["parent_run_id", "parent_attempt", "browser_declaration"].some((name) => planInputs[name]?.type !== "string" || (planInputs[name]?.required ?? false) !== false || planInputs[name]?.default !== undefined) ||
       !sameObject(preview?.permissions, {contents: "read"}) ||
       Object.keys(preview?.jobs ?? {}).sort().join() !== "build,plan" ||
       [preview, sourcePlan, previewBuild].some((part) => part?.env || part?.environment || part?.defaults || part?.container || part?.services || part?.["continue-on-error"]) ||
@@ -455,14 +457,16 @@ export function validateWorkflowDocuments(workflows) {
       !sameObject(previewBuild?.permissions, {contents: "read", actions: "read", packages: "write"}) ||
       !isDeepStrictEqual(previewBuild?.strategy?.matrix, {image: ["web", "platform-api", "platform-worker", "enterprise-directory-sync", "agent-runtime-host", "agent-runtime-codex", "agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi", "custom-agent-base"]}) ||
       !sameObject(previewBuild?.concurrency, {group: "preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}", "cancel-in-progress": false}) ||
-      buildStepsPreview.length !== 6 || !trustedCheckout(buildStepsPreview[0]) || !safeNode(buildStepsPreview[1]) ||
-      !buildStepsPreview[2]?.uses?.startsWith("docker/setup-buildx-action@") ||
-      !sameObject(buildStepsPreview[2]?.with, {"buildkitd-flags": "--debug=false"}) ||
-      buildStepsPreview[3]?.run !== "command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)" ||
-      buildStepsPreview[4]?.run !== "node deploy/release/preview-image.ts" ||
-      !sameObject(buildStepsPreview[4]?.env, {PREVIEW_IMAGE: "${{ matrix.image }}", PREVIEW_SHA: "${{ needs.plan.outputs.source_sha }}", GHCR_TOKEN: "${{ github.token }}"}) ||
-      !safeUpload(buildStepsPreview[5], "preview-${{ matrix.image }}-${{ needs.plan.outputs.source_sha }}-${{ github.run_attempt }}", "${{ runner.temp }}/preview-image.json") ||
-      buildStepsPreview.some((step, index) => (step.env && index !== 4) || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
+      buildStepsPreview.length !== 8 || !trustedCheckout(buildStepsPreview[0]) || !safeNode(buildStepsPreview[1]) ||
+      !sameObject(buildStepsPreview[2], {name:"Set up pnpm for browser manifest validation", if:browserSchemaCondition, uses:"pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda", with:{version:"11.20.0"}}) ||
+      !sameObject(buildStepsPreview[3], {name:"Install trusted browser manifest schema dependencies", if:browserSchemaCondition, run:"pnpm --filter @agent-infra/contracts install --prod --frozen-lockfile --ignore-scripts"}) ||
+      !buildStepsPreview[4]?.uses?.startsWith("docker/setup-buildx-action@") ||
+      !sameObject(buildStepsPreview[4]?.with, {"buildkitd-flags": "--debug=false"}) ||
+      buildStepsPreview[5]?.run !== "command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)" ||
+      buildStepsPreview[6]?.run !== "node deploy/release/preview-image.ts" ||
+      !sameObject(buildStepsPreview[6]?.env, {STANDARD_BROWSER_DECLARATION: "${{ inputs.browser_declaration }}", PREVIEW_IMAGE: "${{ matrix.image }}", PREVIEW_SHA: "${{ needs.plan.outputs.source_sha }}", GHCR_TOKEN: "${{ github.token }}"}) ||
+      !safeUpload(buildStepsPreview[7], "preview-${{ matrix.image }}-${{ needs.plan.outputs.source_sha }}-${{ github.run_attempt }}", "${{ runner.temp }}/preview-image.json") ||
+      buildStepsPreview.some((step, index) => (step.env && index !== 6) || (step.if && index !== 2 && index !== 3) || step.shell || step["working-directory"] || step["continue-on-error"])) {
     errors.push("Preview image builds must consume the verified source in isolated hosted jobs without deployment authority");
   }
   const cacheAdmission = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository))";
