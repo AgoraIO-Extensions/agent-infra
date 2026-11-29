@@ -98,19 +98,13 @@ function setup(
 				revision: "c".repeat(64),
 				capabilities: [],
 			});
-		if (path === "/api/v2/agents/agent-1/file-limits")
+		if (path === "/api/v1/conversations/conversation-1/files/limits")
 			return Response.json({
 				schemaVersion: 1,
-				declaration: {
-					schemaVersion: 1,
-					scope: "agent",
-					revision: 1,
-					expiresAt: "2027-01-01T00:00:00Z",
-					mediaTypes: ["text/plain", "application/pdf"],
-					maxBytes: 10 * 1024 * 1024,
-					updatedAt: "2026-01-01T00:00:00Z",
-					updatedBy: "user-chat",
-				},
+				revision: "web-intersection",
+				expiresAt: "2099-01-01T00:00:00Z",
+				mediaTypes: ["text/plain", "application/pdf"],
+				maxBytes: 10 * 1024 * 1024,
 			});
 		if (path.endsWith("/events")) {
 			const stream = sse();
@@ -1257,7 +1251,8 @@ describe("functional conversation screen", () => {
 
 	it("closes the attachment entry when the limits response is not the contract shape", async () => {
 		setup((request) =>
-			new URL(request.url).pathname === "/api/v2/agents/agent-1/file-limits"
+			new URL(request.url).pathname ===
+			"/api/v1/conversations/conversation-1/files/limits"
 				? Response.json({ items: [], nextCursor: null })
 				: undefined,
 		);
@@ -1272,16 +1267,29 @@ describe("functional conversation screen", () => {
 		expect(screen.queryByRole("button", { name: "添加附件" })).toBeNull();
 	});
 
-	it("reads the read-only file limits before the attachment entry opens", async () => {
-		const { requests } = setup();
-		await screen.findByText(/支持 text\/plain/);
+	it("offers the conversation's effective upload limits to a user without Agent management access", async () => {
+		const path = "/api/v1/conversations/conversation-1/files/limits";
+		const { requests } = setup((request) => {
+			const pathname = new URL(request.url).pathname;
+			if (pathname === "/api/v2/agents/agent-1/file-limits")
+				return new Response(null, { status: 403 });
+			if (pathname === path)
+				return Response.json({
+					schemaVersion: 1,
+					revision: "web-intersection",
+					expiresAt: "2099-01-01T00:00:00Z",
+					mediaTypes: ["image/png"],
+					maxBytes: 1024,
+				});
+		});
+		await screen.findByText("支持 image/png，单文件最大 1 KB");
 		openFiles();
 		expect(
 			(screen.getByRole("button", { name: "添加附件" }) as HTMLButtonElement)
 				.disabled,
 		).toBe(false);
-		const limits = requests.filter((request) =>
-			new URL(request.url).pathname.endsWith("/file-limits"),
+		const limits = requests.filter(
+			(request) => new URL(request.url).pathname === path,
 		);
 		expect(limits).toHaveLength(1);
 		expect(limits[0]?.method).toBe("GET");
@@ -4153,6 +4161,52 @@ describe("session context, command feedback and reply cards (design alignment)",
 		expect(installations()).toHaveLength(1);
 	});
 
+	it.each([true, false])(
+		"shows the original Session refusal despite Agent-level Connection capability %s",
+		async (connection) => {
+			setup((request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/agents/agent-1")
+					return Response.json({
+						...installationAgent("associated"),
+						capabilities: { ...agent.capabilities, connection },
+					});
+				if (path === "/api/v2/conversations/conversation-1")
+					return Response.json({
+						...idleHistory(),
+						sessionAvailability: "ready",
+					});
+				if (path === "/api/connection-installations")
+					return Response.json(
+						{
+							schemaVersion: 1,
+							code: "ACTION_UNAVAILABLE",
+							retryable: false,
+							message: "Unsupported",
+							traceId: "trace",
+						},
+						{
+							status: 409,
+							headers: {
+								"x-connection-installation-refusal-reason":
+									"unsupported_session",
+							},
+						},
+					);
+			});
+			fireEvent.click(await screen.findByRole("button", { name: "去授权" }));
+			expect(
+				await screen.findByText(/当前会话不支持 Connection 工具/),
+			).toBeTruthy();
+			expect(
+				screen.queryByText(
+					/需要 Connection 授权|新开会话|等待 Connection 确认/,
+				),
+			).toBeNull();
+			expect(screen.queryByRole("button", { name: "去授权" })).toBeNull();
+		},
+	);
+
 	it("explains when an older session needs a new conversation even if the Agent probe reports Connection", async () => {
 		setup((request) => {
 			const path = new URL(request.url).pathname;
@@ -5684,11 +5738,13 @@ describe("sandbox: references and result files on the conversation page (#3228)"
 		});
 	}
 	const fileRequests = (requests: Request[], fileId?: string) =>
-		requests.filter((request) =>
-			new URL(request.url).pathname.includes(
-				fileId ? `/files/${fileId}/` : "/files/",
-			),
-		);
+		requests.filter((request) => {
+			const path = new URL(request.url).pathname;
+			return (
+				path.includes(fileId ? `/files/${fileId}/` : "/files/") &&
+				!path.endsWith("/files/limits")
+			);
+		});
 	const originalCreateObjectUrl = URL.createObjectURL;
 	const originalRevokeObjectUrl = URL.revokeObjectURL;
 	function stubObjectUrls() {
@@ -5862,24 +5918,18 @@ describe("sandbox: references and result files on the conversation page (#3228)"
 		try {
 			const { requests } = setup((request) => {
 				const path = new URL(request.url).pathname;
-				if (path === "/api/v2/agents/agent-1/file-limits")
+				if (path === "/api/v1/conversations/conversation-1/files/limits")
 					return Response.json({
 						schemaVersion: 1,
-						declaration: {
-							schemaVersion: 1,
-							scope: "agent",
-							revision: 2,
-							expiresAt: "2027-01-01T00:00:00Z",
-							mediaTypes: [
-								"application/pdf",
-								"text/csv",
-								"text/plain",
-								"application/zip",
-							],
-							maxBytes: 1024,
-							updatedAt: "2026-01-01T00:00:00Z",
-							updatedBy: "user-chat",
-						},
+						revision: "web-limits-2",
+						expiresAt: "2099-01-01T00:00:00Z",
+						mediaTypes: [
+							"application/pdf",
+							"text/csv",
+							"text/plain",
+							"application/zip",
+						],
+						maxBytes: 1024,
 					});
 				// 本用例只验证上传前的放行与拒绝；创建失败即结束传输。
 				if (request.method === "POST" && path.endsWith("/files"))

@@ -4,7 +4,7 @@
 {{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-operations
 rules:
   - apiGroups: [""]
@@ -19,12 +19,15 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-operations
-subjects: [{kind: ServiceAccount, name: agent-infra-worker, namespace: {{ .Release.Namespace | quote }}}]
+subjects: [{kind: ServiceAccount, name: agent-infra-worker, namespace: {{ (include "ack.workloadNamespace" .) | quote }}}]
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: agent-infra-operations}
 {{- if .Values.operations.clusterReads }}
-{{- $name := printf "agent-infra-operations-%s" (sha256sum .Release.Namespace | trunc 12) }}
+{{- $name := printf "agent-infra-operations-%s" (sha256sum (include "ack.workloadNamespace" .) | trunc 12) }}
+{{- if .Values.operations.namespacePrefixedRoleName }}
+{{- $name = printf "%s-operations" (include "ack.workloadNamespace" .) }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -45,7 +48,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: {{ $name }}
-subjects: [{kind: ServiceAccount, name: agent-infra-worker, namespace: {{ .Release.Namespace | quote }}}]
+subjects: [{kind: ServiceAccount, name: agent-infra-worker, namespace: {{ (include "ack.workloadNamespace" .) | quote }}}]
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
 {{- end }}
 {{- end }}

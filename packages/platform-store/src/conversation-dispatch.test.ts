@@ -2689,9 +2689,16 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		}
 	});
 
-	it.each(["stop-first", "claim-first"] as const)(
-		"serializes never-prepared stop with first resource authorization (%s)",
-		async (order) => {
+	it.each([
+		["stop-first", false],
+		["claim-first", false],
+		["stop-first", true],
+		["claim-first", true],
+		["budget-deferred", true],
+		["authorized-retry", true],
+	] as const)(
+		"serializes never-prepared stop with first resource authorization (%s, Core %s)",
+		async (order, core) => {
 			const verified = await seedCapacityAgent("agent-dispatch", 8, "custom");
 			await client`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, created_at, configuration)
 			values ('agent-dispatch',4,'never-prepared',now(),${client.json(verified.verified.configuration)})`;
@@ -2725,7 +2732,9 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const store = new PostgresConversationDispatchStoreV1({
 				databaseUrl,
 				sandboxPolicy: {
-					namespace: workloadTestPolicy.namespace,
+					namespace: core
+						? "ack-community-m1-4405"
+						: workloadTestPolicy.namespace,
 					resourceConfigurationHash:
 						workloadResourceConfigurationHashV1(workloadTestPolicy),
 				},
@@ -2749,6 +2758,10 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				isAdministrator: false,
 			};
 			try {
+				vi.stubEnv(
+					"PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
+					core ? "ack-community-m1-4405" : "",
+				);
 				const created = await api.createConversation({
 					schemaVersion: 1,
 					agentId: "agent-dispatch",
@@ -2756,6 +2769,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					requestId: "unprepared-create",
 					traceId: "unprepared-create",
 				});
+				vi.stubEnv("PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE", "");
 				if (created.outcome !== "accepted") throw new Error("Expected Session");
 				const conversationId = created.result.conversationId;
 				const request = {
@@ -2764,6 +2778,47 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					workerId: "first-resource-worker",
 					leaseDurationMs: 30_000,
 				};
+				if (order === "budget-deferred") {
+					const resources = { cpuMillis: 1, memoryBytes: 1, storageBytes: 1 };
+					const budget = {
+						schemaVersion: 1,
+						enabled: true,
+						namespace: "previous-namespace",
+						revision: 1,
+						totalBudget: resources,
+						resourceCosts: [
+							{ resourceConfigurationHash: "b".repeat(64), resources },
+						],
+						profiles: [],
+						maximumReserves: 1,
+						maximumConcurrentCreates: 1,
+						ttlMs: 1000,
+						cooldownMs: 1000,
+						failureBackoffMs: 60000,
+					};
+					await client`insert into platform.session_sandbox_budgets (namespace, revision, configuration, updated_at)
+						values (${budget.namespace}, 1, ${client.json(budget)}, now())`;
+					try {
+						const reasons: SessionSandboxClaimWaitReasonV1[] = [];
+						expect(
+							await store.claimSandboxReconciliation(request, (reason) =>
+								reasons.push(reason),
+							),
+						).toBeNull();
+						expect(reasons).toEqual(["budget_configuration_unavailable"]);
+						expect(
+							await client`select status, attempt_count, delivery_fence::int from platform.outbox_items where id=${request.itemId}`,
+						).toEqual([
+							{
+								status: "retry_scheduled",
+								attempt_count: 0,
+								delivery_fence: 0,
+							},
+						]);
+					} finally {
+						await client`delete from platform.session_sandbox_budgets where namespace=${budget.namespace}`;
+					}
+				}
 				const stopCommand = {
 					schemaVersion: 1 as const,
 					command: "stop_agent" as const,
@@ -2773,6 +2828,31 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					requestId: "first-stop",
 					traceId: "first-stop",
 				};
+				if (order === "authorized-retry") {
+					const claim = await store.claimSandboxReconciliation(request);
+					if (!claim) throw new Error("Expected original authorization");
+					await store.recordSandboxObservation({
+						claim,
+						observation: { status: "unknown", resources: [] },
+					});
+					expect(
+						await client`select status, attempt_count, delivery_fence::int from platform.outbox_items where id=${request.itemId}`,
+					).toEqual([
+						{ status: "retry_scheduled", attempt_count: 1, delivery_fence: 1 },
+					]);
+					expect(
+						await management.executeManagementCommand(stopCommand, actor),
+					).toMatchObject({ outcome: "accepted" });
+					const [intent] =
+						await client`select status, payload from platform.outbox_items where id=${request.itemId}`;
+					expect(intent?.status).toBe("pending");
+					expect(intent?.payload.lifecycle.sourceState).toBeUndefined();
+					expect(intent?.payload.lifecycle.source).toMatchObject({
+						policy: claim.policy,
+						resourceFence: claim.resourceFence,
+					});
+					return;
+				}
 				if (order === "stop-first") {
 					await client.unsafe(`create function platform.fail_never_prepared_audit() returns trigger language plpgsql as $$
 					begin if new.action = 'conversation.sandbox.never_prepared_stopped' then raise exception 'controlled audit failure'; end if; return new; end $$`);
@@ -2811,7 +2891,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					>`select pg_backend_pid() as pid`;
 					if (!owner) throw new Error("Expected blocker");
 					await blocker`select id from platform.conversations where id = ${conversationId} for update`;
-					if (order === "stop-first")
+					if (order !== "claim-first")
 						stopPromise = management.executeManagementCommand(
 							stopCommand,
 							actor,
@@ -2831,7 +2911,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 							},
 						)
 						.toBeGreaterThan(0);
-					if (order === "stop-first")
+					if (order !== "claim-first")
 						claimPromise = store.claimSandboxReconciliation(request);
 					else
 						stopPromise = management.executeManagementCommand(
@@ -2845,6 +2925,9 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					await client`select status,payload from platform.outbox_items where id=${request.itemId}`;
 				if (order === "claim-first") {
 					if (!first) throw new Error("Expected first preparation");
+					expect(first.policy.podController).toBe(
+						core ? "sig-core-v1.0.12" : undefined,
+					);
 					expect(stopped?.status).toBe("pending");
 					expect(stopped?.payload.lifecycle.sourceState).toBeUndefined();
 					expect(stopped?.payload.lifecycle.source).toMatchObject({
@@ -2924,6 +3007,9 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				const prepared = await store.claimSandboxReconciliation(request);
 				if (!prepared)
 					throw new Error("Expected first authorization after restart");
+				expect(prepared.policy.podController).toBe(
+					core ? "sig-core-v1.0.12" : undefined,
+				);
 				expect(prepared).toMatchObject({
 					purpose: "prepare",
 					resourceFence: 2,
@@ -2969,6 +3055,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					await client`select count(*)::int as count from platform.conversation_executions`,
 				).toEqual([{ count: 0 }]);
 			} finally {
+				vi.unstubAllEnvs();
 				await Promise.all([
 					transaction.close(),
 					managementStore.close(),

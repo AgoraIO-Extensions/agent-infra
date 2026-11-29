@@ -135,7 +135,13 @@ function identifier(value: unknown) {
 
 export class ConnectionInstallationErrorV1 extends Error {
 	constructor(
-		readonly code: "invalid_input" | "denied" | "conflict" | "unavailable",
+		readonly code:
+			| "invalid_input"
+			| "denied"
+			| "conflict"
+			| "unavailable"
+			| "pin_blocked"
+			| "unsupported_session",
 	) {
 		super("Connection installation authorization is unavailable");
 	}
