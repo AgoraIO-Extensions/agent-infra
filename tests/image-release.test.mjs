@@ -93,7 +93,8 @@ if (args[0] === "buildx" && args[1] === "build") {
 }
 if (args[0] === "image" && args[1] === "inspect") {
   if (args.some((arg) => arg.includes(".Config.Labels")) && args.some((arg) => arg.includes("runtime.manifest"))) {
-    console.log(JSON.stringify({ schemaVersion: 1, interactionMode: "platform-adapter", protocol: "acp", service: { port: 3003 }, health: { path: "/healthz" }, capabilities: { modelSelection: true, attachments: true, resultFiles: true, connection: false, supplementaryInstruction: false } }));
+    const browser = process.env.STANDARD_BROWSER_DECLARATION ? JSON.parse(process.env.STANDARD_BROWSER_DECLARATION) : undefined;
+    console.log(JSON.stringify({ schemaVersion: 1, interactionMode: "platform-adapter", protocol: "acp", service: { port: 3003 }, health: { path: "/healthz" }, capabilities: { modelSelection: true, attachments: true, resultFiles: true, connection: false, supplementaryInstruction: false, ...(browser ? { browser } : {}) } }));
     process.exit(0);
   }
   if (args.includes("{{json .}}")) {
