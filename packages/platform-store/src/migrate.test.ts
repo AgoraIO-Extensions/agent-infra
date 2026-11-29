@@ -3344,6 +3344,7 @@ describe("published Relay authority migration", () => {
 					"manual",
 				].map((name) => `personal_relay_selections:${name}`),
 				...[
+					"ciphertext",
 					"service_id",
 					"service_revision",
 					"authorization_ref",
@@ -3510,33 +3511,6 @@ describe("published Relay authority migration", () => {
 				"template_publication_nonces:template_publication_nonces_pkey",
 				"template_publications:template_publication_template",
 				"template_publications:template_publications_pkey",
-			);
-			// 0110: personal Relay selection and provider-backed key metadata.
-			expectedDelta.columns.push(
-				"external_service_versions:relay_authorization",
-				...[
-					"subject_id",
-					"service_id",
-					"service_revision",
-					"revision",
-					"override_ref",
-					"manual",
-				].map((name) => `personal_relay_selections:${name}`),
-				...[
-					"ciphertext",
-					"service_id",
-					"service_revision",
-					"authorization_ref",
-					"authorization_version",
-				].map((name) => `relay_key_versions:${name}`),
-			);
-			expectedDelta.checks.push(
-				"relay_key_versions:relay_key_version_ciphertext_binding",
-				"relay_key_versions:relay_key_version_source",
-			);
-			expectedDelta.indexes.push(
-				"personal_relay_selections:personal_relay_selections_subject_id_service_id_pk",
-				"relay_key_versions:relay_key_provider_version_unique",
 			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,

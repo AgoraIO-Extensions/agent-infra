@@ -400,6 +400,8 @@ describe("standard contract artifacts", () => {
 			"/api/v2/me/conversations/recent",
 			"/api/v2/me/external-runtime-targets",
 			"/api/v2/me/external-service-authorizations",
+			"/api/v2/me/relay-authorization-services",
+			"/api/v2/me/relay-authorizations/{serviceId}",
 			"/api/v2/me/relay-key",
 			"/api/v2/me/workspace-snapshots",
 			"/api/v2/ops/history",

@@ -221,12 +221,15 @@ it("sends a signed V6 request with the original Key and validates the exact resp
 		result: { outcome: "accepted", status: "running" },
 	});
 	expect(f.fetcher).toHaveBeenCalledOnce();
-	expect(f.executionKeys.readCiphertext).toHaveBeenCalledWith({
-		purpose: "personal",
-		subjectId: "alice",
-		keyId: "key-1",
-		keyVersion: 1,
-	});
+	expect(f.executionKeys.readCiphertext).toHaveBeenCalledWith(
+		{
+			purpose: "personal",
+			subjectId: "alice",
+			keyId: "key-1",
+			keyVersion: 1,
+		},
+		"execution-1",
+	);
 	const [url, init] = f.fetcher.mock.calls[0] as [URL, RequestInit];
 	expect(String(url)).toBe(
 		"http://runtime.test/internal/runtime/v6/native-capability",

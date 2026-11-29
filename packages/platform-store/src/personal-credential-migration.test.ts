@@ -456,6 +456,12 @@ describe("personal credential disable authority append", () => {
 							delete copy.creator_principal_id;
 						}
 						if (table === "outbox_items") delete copy.trace_parent;
+						if (table === "relay_key_versions") {
+							delete copy.service_id;
+							delete copy.service_revision;
+							delete copy.authorization_ref;
+							delete copy.authorization_version;
+						}
 						if (
 							table === "conversation_stops" &&
 							"executor_drain_required" in copy
