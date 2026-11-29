@@ -1298,6 +1298,7 @@ describe("bounded unknown recovery", () => {
 				claim({
 					executionStatus: "unknown",
 					hostSessionRef,
+					acceptedOriginalHostSessionRef: hostSessionRef,
 					recoveryElapsedMs: 1_000,
 				}),
 			);
@@ -4076,6 +4077,64 @@ describe("Conversation Worker dispatch", () => {
 		},
 	);
 
+	it.each([
+		["conversation.turn.submit.v1", "none"],
+		["conversation.turn.regenerate.v1", "none"],
+		["conversation.turn.submit.v1", "receipt"],
+		["conversation.turn.regenerate.v1", "receipt"],
+		["conversation.turn.submit.v1", "cursor"],
+		["conversation.turn.submit.v1", "processing"],
+	] as const)(
+		"recovers %s found/unknown with prior evidence %s",
+		async (operation, evidence) => {
+			const hostSessionRef = "original-host";
+			const store = new MemoryDispatchStore(
+				claim({
+					operation,
+					hostSessionRef,
+					executionStatus: evidence === "processing" ? "processing" : "unknown",
+					runtimeCursor: evidence === "cursor" ? "cursor-old" : null,
+					...(evidence === "receipt"
+						? { acceptedOriginalHostSessionRef: hostSessionRef }
+						: {}),
+				}),
+			);
+			const runtimeHost = new FakeConversationRuntimeHostV1();
+			runtimeHost.setEvents([runtimeEvent(1, "completed")]);
+			const recoverOriginalStatus = vi.fn(async () => ({
+				schemaVersion: 2 as const,
+				outcome: "found" as const,
+				status: "unknown" as const,
+				executionId: store.current.executionId,
+				hostSessionRef,
+			}));
+			const record = vi.spyOn(store, "recordRuntimeResponse");
+			const submit = vi.spyOn(runtimeHost, "dispatch");
+			const events = vi.spyOn(runtimeHost, "events");
+			const { useCase } = setup({
+				store,
+				runtimeHost: Object.assign(runtimeHost, { recoverOriginalStatus }),
+			});
+			await dispatch(useCase);
+			expect(recoverOriginalStatus).toHaveBeenCalledOnce();
+			expect(submit).not.toHaveBeenCalled();
+			if (evidence !== "none") {
+				if (evidence === "processing") expect(record).not.toHaveBeenCalled();
+				if (evidence === "cursor") {
+					expect(events.mock.calls[0]?.[0].afterCursor).toBe("cursor-old");
+					expect(record).not.toHaveBeenCalled();
+				}
+				expect(events).toHaveBeenCalled();
+				expect(store.current.executionStatus).toBe("completed");
+			} else {
+				expect(record).not.toHaveBeenCalled();
+				expect(events).not.toHaveBeenCalled();
+				expect(store.current.executionStatus).toBe("unknown");
+				expect(store.errorCode).toBe("RUNTIME_ACCEPTANCE_UNKNOWN");
+			}
+		},
+	);
+
 	it("maps a Runtime-ended supplement to the product failure reason", async () => {
 		const runtimeHost = new FakeConversationRuntimeHostV1();
 		runtimeHost.setResult({
@@ -5203,7 +5262,11 @@ it.each([false, true])(
 				attemptCount: 999,
 				recoveryElapsedMs: 300_001,
 				...(executor
-					? { executorDrainPending: true as const, stopPending: true }
+					? {
+							executorDrainPending: true as const,
+							stopPending: true,
+							acceptedOriginalHostSessionRef: "host-original",
+						}
 					: {}),
 			}),
 		);

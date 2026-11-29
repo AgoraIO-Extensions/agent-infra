@@ -577,8 +577,10 @@ export async function claimWork(
 		execution.accepted_original_host_session_ref !== null &&
 		conversation.host_session_ref ===
 			execution.accepted_original_host_session_ref &&
-		((selectedOperation === "conversation.turn.stop.v1" &&
-			stop?.status === "submitted") ||
+		((isTurn(selectedOperation) &&
+			(execution.status === "unknown" || execution.status === "processing")) ||
+			(selectedOperation === "conversation.turn.stop.v1" &&
+				stop?.status === "submitted") ||
 			selectedOperation === "conversation.native-capability.invoke.v2")
 			? {
 					acceptedOriginalHostSessionRef:
