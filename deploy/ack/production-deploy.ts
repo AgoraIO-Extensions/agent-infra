@@ -6,7 +6,7 @@ import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { adoptionKeys, exportSnapshot, pack, parseStatus, profileKey, readMountedInputs, restore, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 
@@ -76,6 +76,10 @@ const secretName = "production-deployer";
 const caFile = "/etc/agent-infra/kube-ca/ca.crt";
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
+const networkEvidenceFiles = {
+	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "evidence.json",
+	AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "rollback-evidence.json",
+};
 
 export class DeployError extends Error {
 	readonly code: string;
@@ -308,6 +312,7 @@ type Context = {
 	source: string;
 	selectedRevision?: number;
 	liveCapacityHash?: string;
+	legacyCapacityHash?: string;
 	liveSource?: string;
 	livePreflightArchive?: string;
 	liveBaselineHash?: string;
@@ -315,6 +320,7 @@ type Context = {
 	liveEnvironmentCommit?: string;
 	tagPublication?: { proof: string; release: DeploymentRelease };
 	livePreflight?: Record<string, string>;
+	networkEvidence?: Record<string, string | undefined>;
 	initialLogNamespace?: string;
 	lane?: ProductionLane;
 	helmRepository?: string;
@@ -506,6 +512,17 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
 	const history = readHistory(context, 100) ?? [];
+	delete context.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS;
+	if (writes(command) || command === "diff") {
+		// Resolve individual historical image receipts only if an ACS gate needs them.
+		const revisions = [...new Set([context.inputs.revision, ...history.slice().reverse().map(entry => entry.revision)]
+			.filter((revision): revision is number => Number.isSafeInteger(revision) && Number(revision) > 0))];
+		const file = join(context.work, "networkpolicy-release-revisions.json");
+		const { helmHistoryNamespace, ...workload } = lane;
+		writeFileSync(file, JSON.stringify({ ...workload, revisions,
+			...(helmHistoryNamespace !== undefined && helmHistoryNamespace !== lane.namespace && { helmHistoryNamespace }) }), { mode: 0o600 });
+		context.env.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS = file;
+	}
 	let active = command === "rollback" ? history.find(entry=>entry.revision===context.inputs.revision) : history.filter((entry) => entry.status === "deployed").at(-1);
 	if (!active && lane.helmHistoryNamespace === dedicatedHistoryNamespace)
 		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production Helm history lacks the requested revision");
@@ -542,7 +559,14 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
 	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
 	const capacity = live.configuration?.worker?.["session-capacity.json"];
-	if (typeof capacity === "string") context.liveCapacityHash = createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
+	if (typeof capacity === "string") {
+		const selected = (setting?: {enabled?: boolean; compute?: string}) => setting?.enabled === true && setting.compute === "acs" ? "acs" : "eci";
+		const agent = selected(live.agentWorkloadScheduling);
+		const session = selected(live.sessionRuntimeScheduling);
+		const bytes = Buffer.from(capacity, "base64");
+		context.legacyCapacityHash = preflightCapacityInputSha256(bytes);
+		context.liveCapacityHash = preflightCapacityInputSha256(bytes, {agent, session});
+	}
 	context.liveSource = live.deploymentRelease?.source?.sha;
 	context.livePreflightArchive = live.deploymentPreflightResults;
 	context.liveBaselineHash = live.deploymentRelease?.secretBaselineSha256;
@@ -603,6 +627,31 @@ function resolveLogNamespace(context: Context): string {
 	throw new DeployError("DEPLOY_LOG_STORAGE_UNAVAILABLE", "restore the dedicated log installation before continuing");
 }
 
+function prepareNetworkPolicyVerifier(context: Context): void {
+	// Both jobs have verified this archive against github.sha before they run the executor.
+	const workspace = context.env.GITHUB_WORKSPACE;
+	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
+	if (!workspace?.startsWith("/") || !sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA || !sha40.test(metadata.tree?.sha ?? ""))
+		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the protected executor source tree is unavailable");
+	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = metadata.tree.sha;
+	const yamlPackage = join(workspace, "node_modules", "yaml");
+	const archive = join(context.work, "yaml.tgz");
+	// This is the root lockfile's yaml@2.8.3 tarball, the verifier's only external dependency.
+	capture(context, "bash", ["-ec", 'source "$1"; fetch "$2" "$3" "$4"', "yaml",
+		join(workspace, "deploy", "ack", "fetch-deploy-tool.sh"),
+		"https://registry.npmmirror.com/yaml/-/yaml-2.8.3.tgz", "9539805d7447def2bed5c5b4acacc283362c5e80abc5d93472b2f35f0cbf85ad", archive]);
+	mkdirSync(yamlPackage, { recursive: true });
+	capture(context, "tar", ["-xzf", archive, "--strip-components=1", "-C", yamlPackage]);
+	for (const [name, key] of Object.entries(networkEvidenceFiles)) {
+		const evidence = context.networkEvidence?.[key];
+		if (evidence !== undefined) {
+			const file = join(context.work, key);
+			writeFileSync(file, evidence, { mode: 0o600, flag: "wx" });
+			context.env[name] = file;
+		}
+	}
+}
+
 function connect(context: Context): void {
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
@@ -632,6 +681,11 @@ function connect(context: Context): void {
 	const knownHostsFile = join(context.work, "known_hosts");
 	writeFileSync(keyFile, deployKey.endsWith("\n") ? deployKey : `${deployKey}\n`, { mode: 0o600 });
 	writeFileSync(knownHostsFile, knownHosts, { mode: 0o600 });
+	delete context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+	for (const name of Object.keys(networkEvidenceFiles)) delete context.env[name];
+	if (writes(context.inputs.command) || context.inputs.command === "diff")
+		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
+	if (writes(context.inputs.command)) prepareNetworkPolicyVerifier(context);
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
@@ -697,10 +751,6 @@ function connect(context: Context): void {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
-	if (context.inputs.command === "rollback") context.env.GITHUB_WORKSPACE = context.source;
-	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = capture(context, "git", ["-C", context.source, "write-tree"]).trim();
-	if (!sha40.test(context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE))
-		throw new DeployError("DEPLOY_SOURCE_TREE_UNREADABLE", "cannot read the checked-out source tree");
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
 	const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
@@ -728,8 +778,18 @@ function preparation(context: Context) {
 	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
 	const encoded = secret.data?.["results.gz"];
 	const stored = unpack(encoded);
+	// Use the selected release's actual Worker manifest for both cache selection and measurement.
+	const manifest = join(context.work, "preflight-worker.yaml");
+	if (context.inputs.command === "verify") {
+		const lane = context.lane!;
+		if (!context.selectedRevision) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "no deployed revision to verify");
+		const deployed = capture(context, "helm", ["get", "manifest", lane.release, "-n", lane.helmHistoryNamespace ?? lane.namespace, "--revision", String(context.selectedRevision)], { secret: true });
+		writeFileSync(manifest, deployed, { mode: 0o600 });
+	} else {
+		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true });
+	}
 	const status = () => parseStatus(capture(context, process.execPath, [
-		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status",
+		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
 	], { secret: true }));
 	const verifying = context.inputs.command === "verify";
 	const archived = unpack(context.livePreflightArchive);
@@ -737,7 +797,8 @@ function preparation(context: Context) {
 	const matchesLive = (files: Record<string, string>, keys: string[]) =>
 		keys.every(key => typeof live[key] === "string" && files[key] === live[key]);
 	const matchesActive = (snapshot: ResultSnapshot) => snapshot.source === context.liveSource &&
-		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]);
+		(snapshot.capacity === context.liveCapacityHash || (!snapshot.codexOnly && snapshot.capacity === context.legacyCapacityHash)) &&
+		matchesLive(snapshot.files, [profileKey, ...snapshotAdoptionKeys(snapshot)]);
 	if (context.livePreflightArchive && (archived.length !== 1 || !matchesActive(archived[0]!)))
 		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "current Helm revision does not match its archived results");
 	const active = archived[0] ?? stored.find(matchesActive);
@@ -755,7 +816,7 @@ function preparation(context: Context) {
 	for (const candidate of candidates) {
 		// Try all exact historical results before using an older snapshot to seed remeasurement.
 		if (selected && !isSelected(candidate)) break;
-		restore(root, source, checked.releaseScoped, candidate);
+		restore(root, source, checked.releaseScoped, candidate, checked.codexOnly);
 		checked = status();
 		selected = candidate;
 		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
@@ -767,7 +828,7 @@ function preparation(context: Context) {
 		// The one-time legacy import requires a byte match to this revision for each reusable part.
 		const mounted = readMountedInputs(root, source, checked);
 		profilesMatch = matchingCapacity && checked.sameInstallation && matchesLive(mounted, [profileKey]);
-		adoptionsMatch = matchingCapacity && matchesLive(mounted, adoptionKeys);
+		adoptionsMatch = matchingCapacity && matchesLive(mounted, snapshotAdoptionKeys(checked));
 	}
 	const current = profilesMatch && adoptionsMatch && checked.current;
 	const retained = profilesMatch && checked.retained;
@@ -896,7 +957,10 @@ async function plan(context: Context): Promise<void> {
 	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
 	if (command === "diff") {
 		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
-		else gate(context, true);
+		else {
+			prepareNetworkPolicyVerifier(context);
+			gate(context, true);
+		}
 	}
 	if (command === "verify") {
 		if (!preflight?.ready) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "deployed release lacks verified preflight results");
@@ -1114,6 +1178,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		appendFileSync(context.log, `\n${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 		console.error(receipt.error);
 	} finally {
+		for (const file of Object.values(networkEvidenceFiles)) rmSync(join(work, file), { force: true });
 		storeLog(context);
 		writeFileSync(join(temp, "deploy-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 		if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, summaryMarkdown(receipt));

@@ -412,6 +412,12 @@ paths, and its keyring is read from the 0440 Secret mount at import, never from 
 -}}
 {{- $_ := set $files "configuration.mjs" (printf "%s\n" (join "\n" $wrapper) | b64enc) -}}
 {{- end -}}
+{{- if hasKey $files "worker-network.mjs" -}}
+{{- if hasKey $files "worker-network-fields.mjs" -}}{{- fail "worker network configuration conflicts with a reserved chart module" -}}{{- end -}}
+{{- $module := required "worker-network.mjs requires configuration.mjs" (index $files "configuration.mjs") | b64dec -}}
+{{- $_ := set $files "worker-network-fields.mjs" ($.Files.Get "files/worker-network-fields.mjs" | b64enc) -}}
+{{- $_ := set $files "configuration.mjs" (printf "%s\n%s" $module ($.Files.Get "files/worker-network-assertion.mjs") | b64enc) -}}
+{{- end -}}
 {{- toJson $files -}}
 {{- end }}
 

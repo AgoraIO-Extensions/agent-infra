@@ -16,7 +16,9 @@ import { gzipSync } from "node:zlib";
 import {
 	exportSnapshot,
 	pack,
+	preflightCapacityInputSha256,
 	restore,
+	snapshotAdoptionKeys,
 	unpack,
 } from "../deploy/ack/preflight-results.ts";
 
@@ -87,6 +89,72 @@ test("a same-source and capacity snapshot keeps the active proof until Helm fini
 		snapshot,
 		changed,
 	]);
+});
+
+test("Codex-only revisions require the Codex proof and carry available same-release sibling adoptions", (t) => {
+	const root = rootDir(t);
+	const scopedFiles = Object.fromEntries(
+		Object.entries(files).filter(
+			([key]) =>
+				key === evidence ||
+				key.includes("codex") ||
+				key === "worker/execution-capacity-profiles.json",
+		),
+	);
+	const scoped = { ...snapshot, files: scopedFiles, codexOnly: true };
+	assert.deepEqual(unpack(pack(scoped, [])), [scoped]);
+	assert.throws(
+		() => pack({ ...snapshot, files: scopedFiles }, []),
+		/incomplete/u,
+	);
+	const {
+		"evidence/template-validation/codex/candidate.json": _candidate,
+		...missing
+	} = scopedFiles;
+	assert.throws(() => pack({ ...scoped, files: missing }, []), /incomplete/u);
+	assert.deepEqual(snapshotAdoptionKeys(scoped), [
+		"api/template-validation-codex.json",
+	]);
+	assert.equal(snapshotAdoptionKeys({ ...scoped, files }).length, 4);
+	restore(root, "c".repeat(40), true, snapshot, true);
+	assert.throws(
+		() =>
+			readFileSync(
+				join(
+					root,
+					"release-config",
+					"c".repeat(40),
+					"api/template-validation-pi.json",
+				),
+			),
+		/ENOENT/u,
+	);
+	restore(root, source, true, snapshot, true);
+	assert.deepEqual(
+		readFileSync(
+			join(root, "release-config", source, "api/template-validation-pi.json"),
+		),
+		bytes,
+	);
+	const legacy = preflightCapacityInputSha256(bytes);
+	assert.equal(
+		preflightCapacityInputSha256(bytes, { agent: "eci", session: "eci" }),
+		legacy,
+	);
+	const pairs = [
+		["acs", "eci"],
+		["eci", "acs"],
+		["acs", "acs"],
+	];
+	assert.equal(
+		new Set([
+			legacy,
+			...pairs.map(([agent, session]) =>
+				preflightCapacityInputSha256(bytes, { agent, session }),
+			),
+		]).size,
+		4,
+	);
 });
 
 test("the result store refuses unrelated Secret paths, malformed base64 and incomplete snapshots", () => {
