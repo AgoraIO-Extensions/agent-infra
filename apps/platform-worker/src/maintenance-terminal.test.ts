@@ -953,11 +953,7 @@ it.each([
 ] as const)(
 	"verifies each Job's actual compute when publishing Skill references across a %s to %s rollout",
 	async (originalCompute, nextCompute) => {
-		const fixture = await snapshotFixture(
-			originalCompute,
-			false,
-			"opencode",
-		);
+		const fixture = await snapshotFixture(originalCompute, false, "opencode");
 		const { bind, client, digest, recordMaintenanceView, scope, seed } =
 			fixture;
 		await expect(bind(originalCompute)).resolves.toBe(false);
