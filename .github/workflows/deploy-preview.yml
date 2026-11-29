@@ -19,6 +19,10 @@ on:
       source_sha:
         description: Exact commit for deploy
         type: string
+      replace:
+        description: Clear p1 data before deploying a different branch
+        type: boolean
+        default: false
       confirm_slot:
         description: Type p1 to destroy this slot
         type: string

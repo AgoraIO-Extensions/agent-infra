@@ -657,6 +657,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
   for (const [label, change] of [
     ["extra workflow input", w => { w.on.workflow_dispatch.inputs.lane = {type: "string"}; }],
     ["destructive default", w => { w.on.workflow_dispatch.inputs.command.default = "destroy"; }],
+    ["replace requires explicit consent", w => { w.on.workflow_dispatch.inputs.replace.default = true; }],
     ["status blocks pending changes", w => { w.concurrency.group = "deploy-preview-p1"; }],
     ["every status shares one queue", w => { w.concurrency.group = w.concurrency.group.replace("format('status-preview-p1-{0}', github.run_id)", "'status-preview-p1'"); }],
     ["destructive changes use separate queues", w => { w.concurrency.group = w.concurrency.group.replace("'deploy-preview-p1'", "github.run_id"); }],
