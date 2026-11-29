@@ -1298,6 +1298,13 @@ async function createPreparedOwning(
 					workload.policy,
 				),
 			},
+			isCoreSandboxPodReplaced: (
+				binding: import("@agent-infra/platform-store").CoreSandboxPodProbeV1,
+			) =>
+				conversationDeployment.isCoreSandboxPodReplacedV1(
+					workload.client,
+					binding,
+				),
 			receiveSandbox:
 				conversationDeployment.createProductionSessionSandboxReceiverV1(
 					{

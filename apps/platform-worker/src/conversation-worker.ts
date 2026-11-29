@@ -21,6 +21,7 @@ import {
 	sessionSandboxRetryDelayMsV1,
 } from "@agent-infra/platform-core";
 import {
+	type CoreSandboxPodProbeV1,
 	ExternalServiceStore,
 	openPostgresConversationDispatchStoreV1,
 	outboxWakeChannelV1,
@@ -74,6 +75,9 @@ export interface PlatformConversationWorkerOptionsV2
 	/** Closes deployment-owned stores assembled outside the Worker process. */
 	readonly closeDeployment?: () => Promise<void>;
 	readonly sandboxPolicy: SessionSandboxPolicyV1;
+	readonly isCoreSandboxPodReplaced?: (
+		binding: CoreSandboxPodProbeV1,
+	) => Promise<boolean>;
 	readonly receiveSandbox: (
 		claim: SessionSandboxReconciliationClaimV1,
 		signal: AbortSignal,
@@ -775,6 +779,8 @@ export function createPlatformConversationWorkerV2(
 	}
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let polling: Promise<number> | undefined;
+	let probing: Promise<void> | undefined;
+	let nextProbe = 0;
 	let resourceTimer: ReturnType<typeof setTimeout> | undefined;
 	let sampling: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
@@ -1360,6 +1366,26 @@ export function createPlatformConversationWorkerV2(
 	}
 	function poll() {
 		if (stopped || signal.aborted) return;
+		const read = options.isCoreSandboxPodReplaced;
+		if (read && !probing && performance.now() >= nextProbe) {
+			nextProbe = performance.now() + 5000;
+			probing = store
+				.probeReadyCoreSandboxPod(async (binding) => {
+					signal.throwIfAborted();
+					const replaced = await read(binding);
+					signal.throwIfAborted();
+					return replaced;
+				})
+				.then((reopened) => {
+					if (reopened) wake();
+				})
+				.catch(() => {
+					if (!signal.aborted) log("CORE_SANDBOX_POD_PROBE_UNAVAILABLE");
+				})
+				.finally(() => {
+					probing = undefined;
+				});
+		}
 		if (!polling)
 			void tick().catch(() => log("CONVERSATION_DISCOVERY_UNAVAILABLE"));
 		if (!stopped && !signal.aborted)
@@ -1411,6 +1437,7 @@ export function createPlatformConversationWorkerV2(
 				const runningResults = await Promise.allSettled([
 					runtimeClose,
 					polling,
+					probing,
 					sampling,
 					...[...running.values()].map((entry) => entry.promise),
 				]);

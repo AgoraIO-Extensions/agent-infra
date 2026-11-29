@@ -126,6 +126,7 @@ export {
 } from "./connection-principal-pin-administration.js";
 export {
 	ConversationDispatchStoreError,
+	type CoreSandboxPodProbeV1,
 	openPostgresConversationDispatchStoreV1,
 	type PostgresConversationDispatchOptionsV1,
 	PostgresConversationDispatchStoreV1,
