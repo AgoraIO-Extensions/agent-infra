@@ -265,6 +265,7 @@ const reloginResponses = {
 				resources: [],
 			},
 		}),
+	"/api/v2/me/relay-authorization-services": { services: [] },
 	"/api/v2/me/relay-key": PersonalRelayKeyStateV1Schema.parse({
 		schemaVersion: 1,
 		isSet: false,
