@@ -285,11 +285,14 @@ export async function validateRuntimeBusinessBindingV5(
 	} catch {
 		throw new TypeError("RuntimeHostV5 binding is invalid");
 	}
-	const expectedPurpose =
+	const personal =
 		parsedClaims.executionSource === "web" ||
-		parsedClaims.executionSource === "wecom"
-			? "personal"
-			: "agent-default";
+		parsedClaims.executionSource === "wecom" ||
+		(parsedClaims.executionSource === "platform-api" &&
+			parsedRequest.principal.kind === "user" &&
+			(parsedRequest.channelId === "api" ||
+				parsedRequest.channelId === "api:user"));
+	const expectedPurpose = personal ? "personal" : "agent-default";
 	const expectedSubject =
 		parsedRequest.keyBinding.purpose === "personal"
 			? parsedRequest.principal.kind === "user"

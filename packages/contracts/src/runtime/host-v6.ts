@@ -244,10 +244,13 @@ export async function validateRuntimeBusinessBindingV6(
 	try {
 		const request = RuntimeNativeCapabilityRequestV6Schema.parse(input);
 		const claims = RuntimeBusinessGrantClaimsV6Schema.parse(verification);
-		const purpose =
-			request.executionSource === "web" || request.executionSource === "wecom"
-				? "personal"
-				: "agent-default";
+		const personal =
+			request.executionSource === "web" ||
+			request.executionSource === "wecom" ||
+			(request.executionSource === "platform-api" &&
+				request.principal.kind === "user" &&
+				(request.channelId === "api" || request.channelId === "api:user"));
+		const purpose = personal ? "personal" : "agent-default";
 		const subject =
 			purpose === "personal"
 				? request.principal.kind === "user"

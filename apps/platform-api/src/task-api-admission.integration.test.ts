@@ -156,6 +156,8 @@ beforeEach(async () => {
 	await sql`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence) values('agent-application',${configuration.agentId},'owner','Agent','Synthetic fixture','available','seed','seed',now(),1,1,'ready','running',1,1)`;
 	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('agent-default',${configuration.agentId},1,1)`;
 	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('agent-default',${configuration.agentId},1,'original-key',${sql.json({ schemaVersion: 1, purpose: "agent-default", subjectId: configuration.agentId, keyId: "original-key", keyVersion: 1 })})`;
+	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('personal','same-id',1,1)`;
+	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('personal','same-id',1,'original-key',${sql.json({ schemaVersion: 1, purpose: "personal", subjectId: "same-id", keyId: "original-key", keyVersion: 1 })})`;
 	await sql`insert into platform.platform_applications(id,name,responsible_user_id,authorization_revision) values('same-id','Application','owner','app-1')`;
 	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${configuration.agentId},'user','same-id')`;
 	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${configuration.agentId},'application','same-id') on conflict do nothing`;
@@ -639,7 +641,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 					expect(
 						(await send(path(task), undefined, "", replacement)).status,
 					).toBe(200);
-					await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
+					await sql`update platform.relay_key_subjects set current_version=null where (purpose='personal' and subject_id='same-id') or (purpose='agent-default' and subject_id=${configuration.agentId})`;
 					const cancelled = await cancelAgentTask({
 						client,
 						path: {
@@ -867,7 +869,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 			const opposite = kind === "user" ? "application" : "user";
 			expect((await request(path(task), opposite)).status).toBe(404);
 			expect((await cancel(task, opposite)).status).toBe(404);
-			await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
+			await sql`update platform.relay_key_subjects set current_version=null where (purpose='personal' and subject_id='same-id') or (purpose='agent-default' and subject_id=${configuration.agentId})`;
 			expect((await cancel(task, kind)).status).toBe(202);
 			expect((await cancel(task, kind)).status).toBe(202);
 			expect(
@@ -1012,6 +1014,8 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 		for (const userId of ["user_alice", "user_bob"]) {
 			await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${configuration.agentId},'user',${userId})`;
 			await sql`insert into platform.agent_principal_grants(agent_id,principal_type,principal_id,grant_type,authorization_revision) values(${configuration.agentId},'user',${userId},'use','formal-use-1')`;
+			await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('personal',${userId},1,1)`;
+			await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('personal',${userId},1,${`${userId}-key`},${sql.json({ schemaVersion: 1, purpose: "personal", subjectId: userId, keyId: `${userId}-key`, keyVersion: 1 })})`;
 		}
 		const moduleSpecifier = new URL(
 			"../../../tests/fixtures/personal-credential-deployment.ts",
@@ -1140,8 +1144,8 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 				model_option_id: "model_primary",
 				model_configuration_revision: configuration.revision,
 				reasoning_level: "low",
-				relay_key_purpose: "agent-default",
-				relay_key_subject_id: configuration.agentId,
+				relay_key_purpose: "personal",
+				relay_key_subject_id: "user_alice",
 				relay_key_id: "original-key",
 				relay_key_version: 1,
 			});

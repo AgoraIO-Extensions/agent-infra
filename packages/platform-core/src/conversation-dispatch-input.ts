@@ -21,6 +21,7 @@ import {
 import {
 	type ConversationExecutionSourceV1,
 	conversationExecutionSourceV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 } from "./conversation-execution-types.js";
 import type { ConversationGenerationIsolationV1 } from "./conversation-generation-isolation.js";
 import {
@@ -456,8 +457,11 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 	)
 		return unavailable();
 	if (parsedExecutionSource && parsedRelayKeyBinding) {
-		const personalSource =
-			parsedExecutionSource === "web" || parsedExecutionSource === "wecom";
+		const personalSource = conversationExecutionUsesPersonalRelayKeyV1(
+			parsedExecutionSource,
+			text(input.channelId),
+			parsedPrincipal,
+		);
 		if (
 			(parsedRelayKeyBinding.purpose === "personal") !== personalSource ||
 			(parsedRelayKeyBinding.purpose === "personal" &&

@@ -7,6 +7,7 @@ import {
 	type ConversationExecutionSourceV1,
 	type ConversationModelConfigurationV1,
 	conversationExecutionSourceV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 } from "./conversation-execution-types.js";
 import {
 	isPositiveSafeInteger,
@@ -504,7 +505,11 @@ function runtimeAuthorityMatches(
 	} catch {
 		return false;
 	}
-	const personal = source === "web" || source === "wecom";
+	const personal = conversationExecutionUsesPersonalRelayKeyV1(
+		source,
+		authority.channelId,
+		authority.principal,
+	);
 	if (
 		source !== authority.executionSource ||
 		(personal && authority.principal.kind !== "user") ||

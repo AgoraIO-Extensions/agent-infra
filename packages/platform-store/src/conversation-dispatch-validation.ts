@@ -9,6 +9,7 @@ import {
 	type NativeTextInputV1,
 	nativeCapabilityParametersDigestV1,
 	parseConversationMetadataRecoveryV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 	parseNativeCapabilityAttachmentsV1,
 } from "@agent-infra/platform-core";
 import {
@@ -398,6 +399,14 @@ export function requireClaim(claim: ConversationDispatchClaimV1) {
 	}
 	if (claim.relayKeyBinding) {
 		const { purpose, subjectId, keyId, keyVersion } = claim.relayKeyBinding;
+		const personal =
+			claim.principal !== undefined && claim.executionSource !== undefined
+				? conversationExecutionUsesPersonalRelayKeyV1(
+						claim.executionSource,
+						claim.channelId,
+						claim.principal,
+					)
+				: claim.executionSource === "web" || claim.executionSource === "wecom";
 		if (
 			(claim.executionSource !== "web" &&
 				claim.executionSource !== "wecom" &&
@@ -407,7 +416,7 @@ export function requireClaim(claim: ConversationDispatchClaimV1) {
 			!validText(keyId) ||
 			!Number.isSafeInteger(keyVersion) ||
 			keyVersion < 1 ||
-			(claim.executionSource === "web" || claim.executionSource === "wecom"
+			(personal
 				? purpose !== "personal" || subjectId !== claim.actorId
 				: purpose !== "agent-default" || subjectId !== claim.agentId)
 		) {

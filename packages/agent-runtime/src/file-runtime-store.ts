@@ -939,10 +939,13 @@ export class FileRuntimeStore {
 		);
 		if (!scope.success) originalBindingUnknown();
 		const pinned = scope.data;
-		const expectedPurpose =
-			pinned.executionSource === "web" || pinned.executionSource === "wecom"
-				? "personal"
-				: "agent-default";
+		const personal =
+			pinned.executionSource === "web" ||
+			pinned.executionSource === "wecom" ||
+			(pinned.executionSource === "platform-api" &&
+				pinned.principal.kind === "user" &&
+				(pinned.channelId === "api" || pinned.channelId === "api:user"));
+		const expectedPurpose = personal ? "personal" : "agent-default";
 		const expectedSubject =
 			expectedPurpose === "personal"
 				? pinned.principal.kind === "user"

@@ -65,8 +65,8 @@ describe("conversation execution Key subject", () => {
 		["wecom", "wecom", "personal", "user-1"],
 		["wecom_bot:service-1", "wecom", "personal", "user-1"],
 		["wecom_app:service-1", "wecom", "personal", "user-1"],
-		["api", "platform-api", "agent-default", "agent-1"],
-		["api:user", "platform-api", "agent-default", "agent-1"],
+		["api", "platform-api", "personal", "user-1"],
+		["api:user", "platform-api", "personal", "user-1"],
 		["eval", "eval", "agent-default", "agent-1"],
 	] as const)(
 		"binds trusted %s to its own Key subject",
