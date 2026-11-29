@@ -237,6 +237,11 @@ export function publishedDeploymentReadActions(
 	>,
 	authorize: RuntimeExternalActionAuthorizer,
 	workspaceRead?: (id: string, path: string) => Promise<boolean>,
+	workspaceMutation?: (
+		id: string,
+		path: string,
+		staged?: string,
+	) => Promise<"Write" | "Edit" | undefined>,
 ) {
 	type Read = {
 		id: string;
@@ -274,13 +279,14 @@ export function publishedDeploymentReadActions(
 		id: string,
 		path: string,
 		source: ReturnType<typeof session>,
+		toolId = "Read",
 	): Read => ({
 		id,
 		path,
 		source,
 		fact: {
 			kind: "tool",
-			toolId: "Read",
+			toolId,
 			operationRef: randomUUID(),
 			attemptRef: randomUUID(),
 			phase: "intent",
@@ -343,6 +349,8 @@ export function publishedDeploymentReadActions(
 			id: string,
 			path: string,
 			commands?: readonly { name: string }[],
+			kind: "read" | "edit" = "read",
+			staged?: string,
 		) {
 			const source = session();
 			const referenceOwner = directory.entryForReference?.(path);
@@ -358,6 +366,7 @@ export function publishedDeploymentReadActions(
 			)
 				return false;
 			if (entry) {
+				if (kind !== "read") return false;
 				assertUnambiguous(entry.name);
 				if (commands.some((command) => command.name === entry.name))
 					return false;
@@ -372,7 +381,13 @@ export function publishedDeploymentReadActions(
 				if (!original) return false;
 				assertCurrent(original);
 			}
-			const local = !entry && (await workspaceRead?.(id, path));
+			const mutation =
+				kind === "edit"
+					? await workspaceMutation?.(id, path, staged)
+					: undefined;
+			const local =
+				!!mutation ||
+				(kind === "read" && !entry && (await workspaceRead?.(id, path)));
 			if (!entry && !local) return false;
 			if (calls.has(id)) return false;
 			const observed = announced.get(id);
@@ -382,7 +397,7 @@ export function publishedDeploymentReadActions(
 			)
 				return false;
 			// Reserve before starting authorization. ACP may request permission more than once.
-			const call = observed ?? createRead(id, path, source);
+			const call = observed ?? createRead(id, path, source, mutation);
 			call.workspace = local;
 			calls.set(id, call);
 			announced.delete(id);
@@ -413,6 +428,17 @@ export function publishedDeploymentReadActions(
 				await finishTool(id, "failed");
 				return false;
 			}
+		},
+		checkMutation(id: string, tool: string) {
+			const call = calls.get(id);
+			if (
+				!call?.startedAt ||
+				call.finished ||
+				call.fact.toolId !== tool ||
+				!call.workspace
+			)
+				throw denied();
+			assertCurrent(call);
 		},
 		ownsToolUse: (id: string) => calls.has(id),
 		ownsAction: (action: RuntimeExternalActionAuthorization) =>

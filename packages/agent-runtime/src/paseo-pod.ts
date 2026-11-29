@@ -274,6 +274,7 @@ export async function openCodePodConfig(
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
 	workspaceReadRoot?: string,
+	mutations?: string,
 ) {
 	const instructions = await deploymentInstructions(root);
 	const files = [instructions, skills?.instructions].filter(
@@ -333,6 +334,7 @@ export async function openCodePodConfig(
 			"*": false,
 			...Object.fromEntries(browserTools.map((name) => [name, true])),
 			...(skills ? { read: true } : {}),
+			...(mutations ? { write: true, edit: true } : {}),
 		},
 		permission: {
 			"*": "deny",
@@ -340,8 +342,10 @@ export async function openCodePodConfig(
 			...(skills
 				? {
 						read: "ask",
+						...(mutations ? { edit: "ask" } : {}),
 						external_directory: {
 							"*": "deny",
+							...(mutations ? { [join(mutations, "**")]: "allow" } : {}),
 							...(workspaceReadRoot
 								? { [join(workspaceReadRoot, "**")]: "allow" }
 								: {}),
@@ -658,6 +662,11 @@ export async function runPaseoPodCompanion(
 		} finally {
 			if (ephemeral) await rm(ephemeral, { recursive: true, force: true });
 			if (permit.openCodeWorkspaceRead)
+				await rm(join("/tmp", `opencode-${nonce}`), {
+					recursive: true,
+					force: true,
+				});
+			if (permit.openCodeWorkspaceRead)
 				await rm(join(piPodPaths.sockets, nonce + ".reads"), {
 					recursive: true,
 					force: true,
@@ -810,6 +819,9 @@ export async function runPaseoPodCompanion(
 			const readRoot = permit.openCodeWorkspaceRead
 				? await directory(join(piPodPaths.sockets, nonce + ".reads"))
 				: undefined;
+			const mutations = readRoot
+				? await directory(join("/tmp", `opencode-${nonce}`))
+				: undefined;
 			provider = "agent-infra-opencode";
 			command = [opencode.executable, "acp", "--cwd", cwd];
 			env = {
@@ -818,6 +830,14 @@ export async function runPaseoPodCompanion(
 				...(readRoot
 					? {
 							AGENT_INFRA_OPENCODE_READ_ROOT: readRoot,
+							...(mutations
+								? {
+										AGENT_INFRA_OPENCODE_MUTATIONS: mutations,
+										AGENT_INFRA_OPENCODE_COMMIT:
+											endpoint + "/opencode/workspace-commit",
+										AGENT_INFRA_OPENCODE_COMMIT_TOKEN: permit.proxyToken,
+									}
+								: {}),
 							AGENT_INFRA_OPENCODE_WORKSPACE: cwd,
 						}
 					: {}),
@@ -845,6 +865,7 @@ export async function runPaseoPodCompanion(
 								}
 							: undefined,
 						readRoot,
+						mutations,
 					),
 				),
 			};

@@ -25,8 +25,9 @@ const metadata = z.object({
 		sessionId: z.string().min(1),
 		toolCall: z.object({
 			toolCallId: z.string(),
-			title: z.literal("read"),
-			kind: z.literal("read"),
+			title: z.string(),
+			kind: z.enum(["read", "edit"]),
+			rawInput: z.unknown().optional(),
 		}),
 		options: z.array(
 			z.object({ optionId: z.string().min(1), kind: z.string() }),
@@ -64,8 +65,21 @@ export function openPaseoReadTurn(
 		);
 		const row = rows[0];
 		const original = rows.length === 1 && row?.turnId === turnId;
+		const kind = meta?.rawRequest.toolCall.kind;
 		const file =
-			request.detail?.type === "read" ? request.detail.filePath : undefined;
+			(request.detail?.type === "read" || request.detail?.type === "edit") &&
+			request.detail.type === kind
+				? request.detail.filePath
+				: undefined;
+		const native = meta?.rawRequest.toolCall;
+		const staged =
+			kind === "edit" &&
+			native &&
+			z.object({ filepath: z.literal(native.title) }).safeParse(native.rawInput)
+				.success
+				? native.title
+				: undefined;
+		const matches = kind === "read" ? native?.title === "read" : !!staged;
 		let current: false | (() => void) = false;
 		if (
 			meta &&
@@ -74,14 +88,17 @@ export function openPaseoReadTurn(
 			deny &&
 			original &&
 			row.item.type === "tool_call" &&
-			row.item.name === "read" &&
+			matches &&
+			kind &&
+			row.item.name === kind &&
 			row.item.status === "running" &&
-			row.item.detail.type === "read" &&
+			(row.item.detail.type === "read" || row.item.detail.type === "edit") &&
+			row.item.detail.type === kind &&
 			row.item.detail.filePath === file &&
 			file &&
 			request.provider === "acp" &&
 			request.kind === "tool" &&
-			request.name === "read" &&
+			request.name === kind &&
 			page.agent?.id === id &&
 			page.agent.provider === "agent-infra-opencode" &&
 			page.agent.persistence?.sessionId === meta.rawRequest.sessionId &&
@@ -91,11 +108,11 @@ export function openPaseoReadTurn(
 			calls.add(callId);
 			signal.throwIfAborted();
 			try {
-				current = await read.actions.allow(
-					callId,
-					openCodeDeploymentReadPath(file),
-					commands,
-				);
+				const path = openCodeDeploymentReadPath(file);
+				current =
+					kind === "edit"
+						? await read.actions.allow(callId, path, commands, kind, staged)
+						: await read.actions.allow(callId, path, commands);
 			} catch {
 				// An ambiguous or withdrawn source still needs an explicit one-time refusal.
 				current = false;

@@ -5,6 +5,9 @@ import { basename, join, sep } from "node:path";
 const hash = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 
+export const openCodeMutationMarker = (root: string, id: string) =>
+	join(root, hash(id) + ".mutation");
+
 export function openCodeWorkspaceReadView(
 	root: string,
 	id: string,
