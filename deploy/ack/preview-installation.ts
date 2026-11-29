@@ -19,6 +19,7 @@ import {
 	readFileSync,
 	readdirSync,
 	realpathSync,
+	rmSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -297,10 +298,11 @@ function bindInstallation(dir: string, id: Identity) {
 }
 
 // Call after projecting the private input and before bootstrap can generate previously missing files.
-export function restorePreviewMaterial(slot: Slot): Prepared {
+export function restorePreviewMaterial(slot: Slot, expectedUid?: string | null): Prepared {
 	const dir = materialDir(slot);
 	const projected = new Set(readdirSync(dir));
 	const id = identity(slot);
+	check(expectedUid === undefined || (id?.uid ?? null) === expectedUid, "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
 	if (!id) {
 		if (projected.has(marker)) {
 			const installed = json(readFileSync(materialFile(dir, marker), "utf8"));
@@ -662,8 +664,7 @@ function validWriter(runId: unknown, attempt: unknown): boolean {
 }
 
 /** The namespace's data belongs to a branch until the namespace is destroyed. */
-export function assertPreviewBranch(slot: Slot, branch: string): void {
-	const initial = liveNamespace(slot);
+export function assertPreviewBranch(slot: Slot, expected?: string, initial = liveNamespace(slot)): string | undefined {
 	if (!initial) return;
 	const id = namespaceIdentity(initial);
 	check(
@@ -686,6 +687,7 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 			]),
 		);
 	let emptyMarker;
+	let branch: string | undefined;
 	if (row) {
 		const helm = (args: string[]) =>
 			json(
@@ -740,12 +742,15 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 			const owner = values?.previewSlot;
 			check(
 				owner &&
-					owner.branch === branch &&
+					typeof owner.branch === "string" && owner.branch.length > 0 &&
+					(expected === undefined || owner.branch === expected) &&
+					(branch === undefined || owner.branch === branch) &&
 					typeof owner.sourceSha === "string" &&
 					/^[0-9a-f]{40}$/u.test(owner.sourceSha) &&
 					validWriter(owner.runId, owner.attempt),
 				"PREVIEW_SLOT_OCCUPIED",
 			);
+			branch = owner.branch;
 		}
 		const latest = history.at(-1);
 		check(
@@ -784,6 +789,64 @@ export function assertPreviewBranch(slot: Slot, branch: string): void {
 			(row || isDeepStrictEqual(emptyMarker, readMarker())),
 		"PREVIEW_SLOT_HISTORY_CHANGED",
 	);
+	return branch;
+}
+
+const replaceRun = "agent-infra.agora.io/preview-replace-run";
+
+/** Select the occupied installation before entering the private UID-confirmed destroy. */
+export function preparePreviewDeployment(
+	slot: Slot,
+	branch: string,
+	status: { state?: string; branchSha256?: string },
+	replace: boolean,
+	writer: { runId: string; attempt: string },
+	destroy: (uid: string) => void,
+): string | null {
+	const meta = liveNamespace(slot);
+	if (!meta) {
+		check(status.state === "empty", "PREVIEW_SLOT_HISTORY_CHANGED");
+		return null;
+	}
+	const id = namespaceIdentity(meta);
+	check(id && validWriter(writer.runId, writer.attempt), "PREVIEW_REPLACE_TARGET_INVALID");
+	const reserved = meta.annotations?.[replaceRun] === writer.runId + "/" + id.uid;
+	if (!reserved || !replace) {
+		check(!meta.deletionTimestamp && status.state !== "terminating", "PREVIEW_SLOT_OCCUPIED");
+		const owner = assertPreviewBranch(slot, replace ? undefined : branch, meta);
+		check(!status.branchSha256 || (owner && createHash("sha256").update(owner).digest("hex") === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
+		if (!owner || owner === branch) return id.uid;
+		check(replace, "PREVIEW_SLOT_OCCUPIED");
+		check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
+		check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
+	}
+	const file = materialFile(materialDir(slot), marker);
+	const input = existsSync(file) ? readFileSync(file) : undefined;
+	if (input) check(json(input.toString("utf8"))?.namespaceUid === undefined, "PREVIEW_INSTALLATION_ID_MISMATCH");
+	if (!reserved) {
+		// The run may resume only on this namespace. A new occupant cannot inherit its UID.
+		check(typeof meta.resourceVersion === "string" && meta.resourceVersion, "PREVIEW_REPLACE_TARGET_INVALID");
+		const value = writer.runId + "/" + id.uid;
+		const patch = [
+			{ op: "test", path: "/metadata/uid", value: id.uid },
+			{ op: "test", path: "/metadata/resourceVersion", value: meta.resourceVersion },
+			meta.annotations
+				? { op: "add", path: "/metadata/annotations/" + replaceRun.replace("/", "~1"), value }
+				: { op: "add", path: "/metadata/annotations", value: { [replaceRun]: value } },
+		];
+		const updated = json(kube(slot, ["patch", "namespace", namespace, "--type=json", "-p", JSON.stringify(patch), "-o", "json"]));
+		check(updated?.metadata?.uid === id.uid && updated.metadata.annotations?.[replaceRun] === value, "PREVIEW_REPLACE_TARGET_CHANGED");
+	}
+	try {
+		check(preparePreviewDestroy(slot) === id.uid, "PREVIEW_REPLACE_TARGET_CHANGED");
+		destroy(id.uid);
+		check(!liveNamespace(slot), "PREVIEW_DESTROY_INCOMPLETE");
+	} finally {
+		// Destroy pins the old UID locally. Bootstrap must see the original protected input.
+		if (input) writeFileSync(file, input, { mode: 0o600 });
+		else rmSync(file, { force: true });
+	}
+	return null;
 }
 
 function recordedDestroyUid(slot: Slot): string | undefined {
