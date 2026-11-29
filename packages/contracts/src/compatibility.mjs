@@ -4742,30 +4742,28 @@ function isWecomMediaRejectedReceiptOpenApiAddition(previous, current) {
 	);
 }
 
-// #4583 adds one strict /busy command variant to both receipt projections.
-function isWecomBusyCommandReceiptOpenApiAddition(previous, current) {
-	const expected = structuredClone(previous);
-	for (const schema of wecomReceiptSchemas(expected)) {
-		if (
-			!Array.isArray(schema?.properties?.status?.enum) ||
-			!Array.isArray(schema.required)
-		)
-			return false;
-		const old = { ...schema };
-		const busy = {
-			...old,
-			properties: {
-				...old.properties,
-				status: { const: "busy_mode", type: "string" },
-				busyMode: { enum: ["interrupt", "steer", "queue"], type: "string" },
-				busyCommand: { enum: ["query", "set", "invalid"], type: "string" },
-			},
-			required: [...old.required, "busyMode", "busyCommand"],
-		};
-		for (const key of Object.keys(schema)) delete schema[key];
-		Object.assign(schema, { type: "object", oneOf: [old, busy] });
+// #4583: compare older Pilot contracts against the preserved message branch. Only
+// the two reviewed complete unions may be unwrapped; later edits are checked normally.
+function normalizeWecomBusyCommandReceiptAddition(previous, current) {
+	if (
+		current.openapi !== "3.1.0" ||
+		previous.openapi !== current.openapi ||
+		current.info?.title !== "Agent Infra Pilot Browser API" ||
+		current.info.version !== "1.0.0" ||
+		!isDeepStrictEqual(previous.info, current.info) ||
+		wecomReceiptSchemas(previous).some((schema) => schema?.oneOf) ||
+		sandboxDigest(wecomReceiptSchemas(current)) !==
+			"777e929b8c9f622265666d045deeef3d10fd1672223c2dadf8c6a75b06d422e4"
+	)
+		return current;
+	const normalized = structuredClone(current);
+	for (const schema of wecomReceiptSchemas(normalized)) {
+		const message = schema.oneOf[0];
+		delete schema.type;
+		delete schema.oneOf;
+		Object.assign(schema, message);
 	}
-	return isDeepStrictEqual(expected, current);
+	return normalized;
 }
 
 // #440 publishes Owner-managed application setup on the existing browser API.
@@ -8191,6 +8189,12 @@ function isSessionBrowserControlAddition(previous, current) {
 }
 
 function evaluateBreakingChanges(originalPrevious, originalCurrent) {
+	const beforeBusy = normalizeWecomBusyCommandReceiptAddition(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (beforeBusy !== originalCurrent)
+		return findBreakingChanges(originalPrevious, beforeBusy);
 	const beforePage = normalizeBrowserHandoffPageAddition(
 		originalPrevious,
 		originalCurrent,
@@ -8793,7 +8797,6 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isWecomReceiptOpenApiAddition(previous, current) &&
 			!isWecomNewConversationReceiptOpenApiAddition(previous, current) &&
 			!isWecomMediaRejectedReceiptOpenApiAddition(previous, current) &&
-			!isWecomBusyCommandReceiptOpenApiAddition(previous, current) &&
 			!isWecomQrAuthorizationOpenApiAddition(previous, current) &&
 			!isWecomBotQrAvailabilityOpenApiAddition(previous, current) &&
 			!isDirectorySearchV2OpenApiAddition(previous, current) &&
