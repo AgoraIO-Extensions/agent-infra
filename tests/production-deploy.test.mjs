@@ -31,6 +31,7 @@ import {
 	kubeconfig,
 	parseInputs,
 	planApproval,
+	sourceCheckoutSha,
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
@@ -107,8 +108,15 @@ test("source checkout and build cover the cache evaluator in plan and apply", ()
 	});
 	assert.deepEqual(sourceNeeds("rollback"), {
 		checkout: true,
-		build: false,
+		build: true,
 	});
+});
+
+test("rollback uses the trusted public source when the release source predates the gate", () => {
+	const publicSha = "d".repeat(40);
+	assert.equal(sourceCheckoutSha("rollback", sourceSha, publicSha), publicSha);
+	assert.equal(sourceCheckoutSha("deploy", sourceSha, publicSha), sourceSha);
+	assert.equal(sourceCheckoutSha("rollback", sourceSha), sourceSha);
 });
 
 test("approval: rollback always, deploy on gate reasons, re-checked at apply", () => {

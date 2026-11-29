@@ -55,7 +55,7 @@ export interface RuntimeMessagesTransportOptions {
 	/** Request size advertised by the selected model in the pinned Pi catalog. */
 	readonly maxRequestBytes?: number;
 	readonly textOnly?: true;
-	/** Tool names admitted for a Pi SDK browser execution. Only client-defined tools are accepted. */
+	/** Tool names admitted for this browser execution. Only client-defined tools are accepted. */
 	readonly permittedClientTools?: readonly string[];
 	readonly piWorkspaceRead?: boolean;
 	/** The pinned native Pi owns recovery from a confirmed rejected context. */
@@ -197,10 +197,17 @@ export async function openRuntimeMessagesTransport(
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	const permittedTools =
-		options.permittedClientTools || options.piSkills || options.piWorkspaceRead
+		options.permittedClientTools ||
+		options.openCodeSkills ||
+		options.piSkills ||
+		options.piWorkspaceRead
 			? new Set([
 					...(options.permittedClientTools ?? []),
-					...(options.piSkills || options.piWorkspaceRead ? ["read"] : []),
+					...(options.piSkills ||
+					options.piWorkspaceRead ||
+					options.openCodeSkills
+						? ["read"]
+						: []),
 				])
 			: undefined;
 	const token = randomBytes(32).toString("hex");
@@ -377,34 +384,30 @@ export async function openRuntimeMessagesTransport(
 							(!Array.isArray(body.tools) || body.tools.length)))
 				)
 					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
-				if (
-					options.openCodeSkills &&
-					((body.tool_choice !== undefined &&
-						(body.tool_choice?.type !== "auto" ||
-							Object.keys(body.tool_choice).length !== 1)) ||
-						(body.tools !== undefined &&
-							(!Array.isArray(body.tools) ||
-								body.tools.length > 1 ||
-								body.tools.some(
-									(tool: { name?: unknown; type?: unknown }) =>
-										tool?.name !== "read" || tool.type !== undefined,
-								))))
-				)
-					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
-				if (
-					permittedTools &&
-					(body.tool_choice !== undefined ||
-						(body.tools !== undefined &&
-							(!Array.isArray(body.tools) ||
-								body.tools.some(
+				if (permittedTools) {
+					const tools = body.tools;
+					const autoChoice =
+						options.client === "opencode" &&
+						body.tool_choice?.type === "auto" &&
+						Object.keys(body.tool_choice).length === 1;
+					if (
+						(body.tool_choice !== undefined && !autoChoice) ||
+						(tools !== undefined &&
+							(!Array.isArray(tools) ||
+								(options.client === "opencode" &&
+									new Set(
+										tools.map((tool: { name?: unknown } | null) => tool?.name),
+									).size !== tools.length) ||
+								tools.some(
 									(tool: { name?: unknown; type?: unknown } | null) =>
 										!tool ||
 										typeof tool.name !== "string" ||
 										!permittedTools.has(tool.name) ||
 										tool.type !== undefined,
-								))))
-				)
-					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
+								)))
+					)
+						throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
+				}
 				const counting = request.url?.includes("/count_tokens");
 				const auxiliary =
 					options.client !== "opencode" &&
