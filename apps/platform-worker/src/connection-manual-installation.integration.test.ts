@@ -649,7 +649,7 @@ beforeEach(async () => {
 	await client`delete from platform.idempotency_records where scope_type='connection_installation'`;
 	await client`update platform.conversation_executions set delivery_fence=3 where execution_id='execution-a'`;
 	await client`update platform.session_sandbox_allocations set resource_fence=1 where conversation_id='conversation-a'`;
-	await client`update platform.conversation_executions set status='processing' where execution_id='execution-a'`;
+	await client`update platform.conversation_executions set status='processing',original_submit_host_session_ref='host-a',accepted_original_host_session_ref=null where execution_id='execution-a'`;
 	await client`update platform.outbox_items set status='processing',lease_owner='worker-a',lease_expires_at=now()+interval '1 hour' where id='item-a'`;
 	await associate(1);
 	await associate(1, "agent-b", credentialB);
@@ -2207,11 +2207,14 @@ describe("first manual Owner EP-1060 install over real TLS, Store and Host (§13
 	const permitReadbacks = () =>
 		readbacks.filter((entry) => entry.startsWith("permit:"));
 
-	it(
-		"finishes begin and confirm after the original Execution ended, then serves the same Session retry",
-		async () => {
+	it.each([
+		{ source: "acceptance", submitted: null, accepted: "host-a" },
+		{ source: "submission", submitted: "host-a", accepted: null },
+	])(
+		"uses the original Host from $source after the Execution ends to install and serve the same Session retry",
+		async ({ submitted, accepted }) => {
 			await withDynamicPublication(publicationContract, async () => {
-				await client`update platform.conversation_executions set status='completed' where execution_id='execution-a'`;
+				await client`update platform.conversation_executions set status='completed',original_submit_host_session_ref=${submitted},accepted_original_host_session_ref=${accepted} where execution_id='execution-a'`;
 				await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id='item-a'`;
 				const installed = await permittedInstall();
 				expect(tokenRequests()).toHaveLength(1);
@@ -2220,7 +2223,7 @@ describe("first manual Owner EP-1060 install over real TLS, Store and Host (§13
 				expect(original?.status).toBe("completed");
 				// A later business Turn is independently accepted; it does not renew the installation.
 				await client`insert into platform.conversation_executions(execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,authorization_revision,runtime_submit_protocol,original_operation_digest,original_submit_host_session_ref,execution_source,relay_key_purpose,relay_key_subject_id,relay_key_id,relay_key_version,delivery_fence,sandbox_id,created_at)
-    select 'execution-next',conversation_id,agent_id,actor_id,channel_id,'turn-next','processing',session_generation,authorization_revision,runtime_submit_protocol,original_operation_digest,original_submit_host_session_ref,execution_source,relay_key_purpose,relay_key_subject_id,relay_key_id,relay_key_version,delivery_fence,sandbox_id,now() from platform.conversation_executions where execution_id='execution-a'`;
+    select 'execution-next',conversation_id,agent_id,actor_id,channel_id,'turn-next','processing',session_generation,authorization_revision,runtime_submit_protocol,original_operation_digest,'host-a',execution_source,relay_key_purpose,relay_key_subject_id,relay_key_id,relay_key_version,delivery_fence,sandbox_id,now() from platform.conversation_executions where execution_id='execution-a'`;
 				await client`insert into platform.task_authorization_records(id,execution_id,boundary) select 'task-next','execution-next',boundary from platform.task_authorization_records where execution_id='execution-a'`;
 				await client`insert into platform.outbox_items(id,scope_type,scope_id,operation,payload,status,lease_owner,lease_expires_at,delivery_fence,trace_id) values ('item-next','conversation','conversation-a','conversation.turn.submit.v1',${client.json({ executionId: "execution-next" })},'processing','worker-next',now()+interval '1 minute',3,'trace')`;
 				try {
@@ -2246,6 +2249,14 @@ describe("first manual Owner EP-1060 install over real TLS, Store and Host (§13
 			});
 		},
 		confirmTimeout * 2,
+	);
+
+	it.each([null, "other-host"])(
+		"refuses a first-turn installation when its accepted Host is %s",
+		async (accepted) => {
+			await client`update platform.conversation_executions set status='completed',original_submit_host_session_ref=null,accepted_original_host_session_ref=${accepted} where execution_id='execution-a'`;
+			await expect(begin()).rejects.toMatchObject({ code: "denied" });
+		},
 	);
 
 	it(
