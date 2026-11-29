@@ -6,6 +6,7 @@ export default defineConfig({
 		"./src/pi-policy.ts",
 		"./src/pi-paseo-browser-policy.ts",
 		"./src/pi-skill-read.ts",
+		"./src/opencode-workspace-read-plugin.ts",
 		"./src/native-shell.ts",
 	],
 	format: "esm",

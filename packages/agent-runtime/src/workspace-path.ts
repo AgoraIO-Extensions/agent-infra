@@ -1,4 +1,5 @@
-import { lstat, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export async function workspacePathAllowed(
@@ -91,4 +92,30 @@ export function workspaceGlobAllowed(pattern: string) {
 		!pattern.startsWith("~") &&
 		!pattern.split(/[\\/]+/).includes("..")
 	);
+}
+
+/** Pin the already scoped regular file. Native readers must consume this descriptor. */
+export async function openWorkspaceReadFile(path: string) {
+	const file = await open(
+		path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	);
+	try {
+		const opened = await file.stat();
+		const current = await lstat(path);
+		if (
+			!opened.isFile() ||
+			opened.nlink !== 1 ||
+			opened.dev !== current.dev ||
+			opened.ino !== current.ino ||
+			(await realpath(path)) !== path ||
+			(process.platform === "linux" &&
+				(await realpath(`/proc/self/fd/${file.fd}`)) !== path)
+		)
+			throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+		return file;
+	} catch (error) {
+		await file.close();
+		throw error;
+	}
 }

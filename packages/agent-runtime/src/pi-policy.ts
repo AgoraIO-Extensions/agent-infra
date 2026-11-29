@@ -37,6 +37,7 @@ import {
 } from "./sandbox-attachments.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
 import {
+	openWorkspaceReadFile,
 	workspaceDirectoryAllowed,
 	workspaceGlobAllowed,
 	workspacePathAllowed,
@@ -155,23 +156,8 @@ export function piWorkspaceReadOperations(
 		async readFile(path) {
 			await guardWorkspaceFile(workspace, path);
 			await dispatch?.({ operation: "read", path });
-			const file = await open(
-				path,
-				constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-			);
+			const file = await openWorkspaceReadFile(path);
 			try {
-				const opened = await file.stat();
-				const current = await lstat(path);
-				if (
-					!opened.isFile() ||
-					opened.nlink !== 1 ||
-					opened.dev !== current.dev ||
-					opened.ino !== current.ino ||
-					(await realpath(path)) !== path ||
-					(process.platform === "linux" &&
-						(await realpath(`/proc/self/fd/${file.fd}`)) !== path)
-				)
-					throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
 				return await file.readFile();
 			} finally {
 				await file.close();
