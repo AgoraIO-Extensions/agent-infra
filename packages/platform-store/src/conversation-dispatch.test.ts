@@ -380,8 +380,9 @@ async function seed(
 			channel === "api:user" ||
 			channel === "api:application")
 	) {
-		const purpose = channel === "web" ? "personal" : "agent-default";
-		const subjectId = channel === "web" ? "actor-dispatch" : agentId;
+		const personal = channel === "web" || channel === "api:user";
+		const purpose = personal ? "personal" : "agent-default";
+		const subjectId = personal ? "actor-dispatch" : agentId;
 		const keyId = `seed-key:${purpose}:${subjectId}`;
 		await client`insert into platform.relay_key_subjects
 			(purpose, subject_id, last_version, current_version)
@@ -10688,8 +10689,9 @@ async function acceptedKeyWork(
 ) {
 	const kind = channel === "api:application" ? "application" : "user";
 	const source = channel === "web" ? "web" : "platform-api";
-	const purpose = channel === "web" ? "personal" : "agent-default";
-	const subjectId = channel === "web" ? "actor-dispatch" : "agent-dispatch";
+	const personal = channel === "web" || channel === "api:user";
+	const purpose = personal ? "personal" : "agent-default";
+	const subjectId = personal ? "actor-dispatch" : "agent-dispatch";
 	const keyId = `accepted-key:${purpose}:${subjectId}`;
 	await client`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version)
 	 values (${purpose},${subjectId},1,1) on conflict do nothing`;
