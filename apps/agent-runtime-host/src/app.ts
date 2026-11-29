@@ -6,6 +6,7 @@ import {
 	type RuntimeBrowserCapabilityAssemblyV1,
 	type RuntimeHost,
 	RuntimeHostError,
+	registeredSessionPodToken,
 	runtimeControlRejectionReasonV1,
 	runtimeHostErrorDiagnostic,
 } from "@agent-infra/agent-runtime";
@@ -126,6 +127,7 @@ interface RuntimeHostAppOptions {
 	logDiagnostic?: (entry: Record<string, string>) => void;
 	serviceToken: string;
 	corePod?: ReturnType<typeof admittedCorePod>;
+	registeredPodUid?: string;
 	/**
 	 * Safety evidence log of an enabled acceptance window (Spec §18.5.1); absent by default,
 	 * in which case no evidence route exists.
@@ -175,6 +177,26 @@ function authorized(header: string | undefined, expectedToken: string) {
 	return (
 		supplied.length === expected.length && timingSafeEqual(supplied, expected)
 	);
+}
+
+export function runtimeServiceVerifier(
+	options: Pick<
+		RuntimeHostAppOptions,
+		"corePod" | "registeredPodUid" | "serviceToken"
+	>,
+) {
+	const core = options.corePod;
+	if (core)
+		return (header: string | undefined) =>
+			core.accepts(header?.match(/^Bearer (.+)$/)?.[1] ?? "");
+	const token =
+		options.registeredPodUid === undefined
+			? options.serviceToken
+			: registeredSessionPodToken(
+					options.serviceToken,
+					options.registeredPodUid,
+				);
+	return (header: string | undefined) => authorized(header, token);
 }
 
 export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
@@ -237,15 +259,9 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			return context.body(null, 204);
 		});
 	}
+	const acceptsServiceCredential = runtimeServiceVerifier(options);
 	app.use("/internal/runtime/*", async (context, next) => {
-		if (
-			!(options.corePod
-				? options.corePod.accepts(
-						context.req.header("authorization")?.match(/^Bearer (.+)$/)?.[1] ??
-							"",
-					)
-				: authorized(context.req.header("authorization"), options.serviceToken))
-		) {
+		if (!acceptsServiceCredential(context.req.header("authorization"))) {
 			return context.json(
 				{
 					schemaVersion: 1,

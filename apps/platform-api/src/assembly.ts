@@ -924,6 +924,7 @@ export function assemblePlatformApi(
 			});
 			if (result.outcome !== "found") return null;
 			const runtime = await configurationQuery.readRuntimePresentation({
+				managementView: "presentation",
 				...actor,
 				accountStatus: currentUser.accountStatus,
 				expected: {
@@ -1133,6 +1134,7 @@ export function assemblePlatformApi(
 				});
 				if (configuration.outcome !== "found") return { outcome: "denied" };
 				const runtime = await configurationQuery.readRuntimePresentation({
+					managementView: "presentation",
 					agentId,
 					actorId: currentUser.userId,
 					organizationIds: currentUser.organizationIds,
@@ -1563,6 +1565,7 @@ export function assemblePlatformApi(
 		// actor。不经浏览器展示投影，它会按当前 HTTP 请求重新解析浏览器会话，而 Runtime 的
 		// 执行期请求没有浏览器会话，附件读取与结果写入因此总被拒绝（#3307）。
 		const runtime = await configurationQuery.readRuntimePresentation({
+			managementView: "presentation",
 			agentId: scope.agentId,
 			actorId: identity.userId,
 			organizationIds: identity.organizationIds,

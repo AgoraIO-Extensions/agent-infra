@@ -1204,7 +1204,7 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 				};
 				// Kubernetes, Registry and probe I/O run here without an open
 				// transaction or Agent row lock; only the step lock is held.
-				const next = await step(input);
+				const { registeredPodUid, ...next } = await step(input);
 				if (
 					next.agentId !== agentId ||
 					next.sourceConfigurationRevision !== configuration.revision ||
@@ -1324,9 +1324,9 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 						certificateReconciliation !== null && !continuingStop;
 					await sql`
 						insert into platform.workload_reconciliations
-							(agent_id, revision, state, next_attempt_at, updated_at, certificate_reconciliation)
+							(agent_id, revision, state, registered_pod_uid, next_attempt_at, updated_at, certificate_reconciliation)
 						values (
-							${agentId}, ${next.revision}, ${sql.json(baseState as unknown as postgres.JSONValue)},
+							${agentId}, ${next.revision}, ${sql.json(baseState as unknown as postgres.JSONValue)}, ${registeredPodUid ?? null},
 							case when ${parkLegacyWorker} then 'infinity'::timestamptz
 								else statement_timestamp() + ${delay} * interval '1 millisecond' end,
 							statement_timestamp(),
@@ -1338,7 +1338,7 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 							) end
 						)
 						on conflict (agent_id) do update set revision = excluded.revision,
-							state = excluded.state, next_attempt_at = excluded.next_attempt_at,
+							state = excluded.state, registered_pod_uid = excluded.registered_pod_uid, next_attempt_at = excluded.next_attempt_at,
 							updated_at = excluded.updated_at, certificate_reconciliation = excluded.certificate_reconciliation
 					`;
 					// Idle Session Sandboxes follow a ready verified deployment in

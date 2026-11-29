@@ -332,10 +332,13 @@ export function createPlatformNativeMetadataRuntimeTargetResolverV1(options: {
 					signal: input.signal,
 					workload: current.workloadState,
 					...(current.sandboxResource
-						? { sandboxResource: current.sandboxResource }
-						: {}),
-					...(current.sandboxResource
-						? { requireSandboxObservation: true as const }
+						? {
+								sandboxResource: current.sandboxResource,
+								requireSandboxObservation: true as const,
+								...(current.registeredRuntime
+									? { registeredRuntime: current.registeredRuntime }
+									: { recoverPreRegistrationPod: true as const }),
+							}
 						: {}),
 					purpose: "control",
 					command: "session.status",

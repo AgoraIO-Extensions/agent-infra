@@ -1271,7 +1271,7 @@ async function prepareCoreSdkSession(
 		signing,
 		serviceToken: sessionSandboxDeploymentTokenFixture,
 	});
-	const target = await resolver({
+	const originalControl: Parameters<typeof resolver>[0] = {
 		agentId: claim.sandbox.agentId,
 		conversationId: claim.sandbox.sessionId,
 		sessionGeneration: claim.sandbox.generation,
@@ -1295,7 +1295,8 @@ async function prepareCoreSdkSession(
 				modelProjection: projection,
 			},
 		},
-	});
+	};
+	const target = await resolver(originalControl);
 	expect(target).toMatchObject({
 		baseUrl: `http://${name}.${namespace}.svc:8080`,
 		serviceToken: sessionSandboxServiceTokenV1(
@@ -1306,6 +1307,26 @@ async function prepareCoreSdkSession(
 	});
 	expect(target).not.toHaveProperty("corePodAdmission");
 	expect(legacyAdmission).not.toHaveBeenCalled();
+	const sessionPodUid = ready.resources.find((r) => r.kind === "Pod")?.uid;
+	if (!sessionPodUid) throw new Error("Missing observed Session Pod");
+	const registeredRuntime = { hostPodUid: "original-host", sessionPodUid };
+	const sourceTarget = await resolver({
+		...originalControl,
+		registeredRuntime,
+	});
+	expect(sourceTarget.oauthServiceToken).toBe(target.serviceToken);
+	expect(sourceTarget.serviceToken).toBe(
+		runtimeIdentity.registeredSessionPodToken(
+			target.serviceToken,
+			sessionPodUid,
+		),
+	);
+	await expect(
+		resolver({
+			...originalControl,
+			registeredRuntime: { ...registeredRuntime, sessionPodUid: "replacement" },
+		}),
+	).rejects.toThrow();
 	const livePod = f.resources.get(`Pod/${name}`) as V1Pod;
 	if (!livePod.metadata) throw new Error("Missing SDK Pod metadata");
 	livePod.metadata.uid = "sdk-rebuilt-pod";
@@ -2233,6 +2254,14 @@ async function executorInstanceFixtureV2() {
 			if (path !== "/internal/runtime/v2/executor-startup/read" || !pin)
 				throw new Error("unexpected fixture destination");
 			const request = JSON.parse(String(init?.body));
+			const sandboxToken = sessionSandboxServiceTokenV1(
+				sessionSandboxDeploymentTokenFixture,
+				workload.policy.namespace,
+				claim.sandbox.sandboxId,
+			);
+			expect(new Headers(init?.headers).get("authorization")).toBe(
+				`Bearer ${runtimeIdentity.registeredSessionPodToken(sandboxToken, request.podUid)}`,
+			);
 			return Response.json(await pin.read(request.challenge));
 		});
 	return {

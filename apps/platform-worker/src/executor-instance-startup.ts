@@ -8,6 +8,7 @@ import {
 import {
 	codexSessionExecutorBindingDigestV1,
 	issueExecutorStartIdentityV1,
+	registeredSessionPodToken,
 } from "@agent-infra/agent-runtime";
 import {
 	ExecutorInstanceAdoptionV2Schema,
@@ -43,11 +44,12 @@ export function createExecutorInstanceControlV2(options: {
 	signal: AbortSignal;
 }) {
 	const { client, allocation, ledger, signal } = options;
+	const serviceToken = allocation.runtime?.serviceToken;
 	if (
 		client.namespace !== allocation.namespace ||
-		!allocation.runtime?.serviceToken ||
+		!serviceToken ||
 		!allocation.executorInstance ||
-		!allocation.runtime.sessionExecutor ||
+		!allocation.runtime?.sessionExecutor ||
 		allocation.executorInstance.bindingDigest !==
 			codexSessionExecutorBindingDigestV1(
 				allocation.runtime.sessionExecutor.binding,
@@ -158,7 +160,7 @@ export function createExecutorInstanceControlV2(options: {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
-					authorization: `Bearer ${allocation.runtime?.serviceToken}`,
+					authorization: `Bearer ${registeredSessionPodToken(serviceToken, state.podUid)}`,
 				},
 				body: JSON.stringify({
 					schemaVersion: 2,

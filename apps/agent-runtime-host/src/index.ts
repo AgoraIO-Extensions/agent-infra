@@ -157,6 +157,7 @@ export { createRuntimeNativeMetadataProofVerifierV1 } from "./native-metadata-pr
 interface StartOptions {
 	capacityEvidence?: RuntimeCapacityEvidenceV1;
 	corePod?: ReturnType<typeof admittedCorePod>;
+	registeredPodUid?: string;
 	sessionInstanceRead?: ReturnType<typeof createSessionInstanceReaderV1>;
 	executorInstanceRead?: (
 		request: import("@agent-infra/contracts/runtime").ExecutorInstanceAdoptionReadV2,
@@ -1626,6 +1627,12 @@ export async function assembleRuntimeHost(
 		return {
 			host,
 			...(validationPurpose ? { validationPurpose } : {}),
+			...(environment.AGENT_INFRA_REGISTERED_SESSION_POD_UID
+				? {
+						registeredPodUid:
+							environment.AGENT_INFRA_REGISTERED_SESSION_POD_UID,
+					}
+				: {}),
 			...(coreUid && driver instanceof CodexRuntimeDriver
 				? {
 						corePod: admittedCorePod(

@@ -1623,10 +1623,14 @@ describe("PostgreSQL native metadata current Runtime target scope", () => {
 	it("returns the complete ready Session Sandbox receipt", async () => {
 		await seedCurrentRuntimeTargetFixture();
 		try {
+			await client`update platform.conversation_executions
+				set managed_runtime_target='{"registration":{"podUid":"host-a"},"sessionPodUid":"session-a"}'::jsonb
+				where execution_id='execution-conversation-1'`;
 			const result =
 				await query.readNativeMetadataRuntimeTargetScopeV1(request);
 			expect(result).toMatchObject({
 				originalHostScopeRef: "native-runtime-target-host",
+				registeredRuntime: { hostPodUid: "host-a", sessionPodUid: "session-a" },
 				workloadState: { phase: "ready", agentId: "agent-1" },
 				sandboxResource: {
 					status: "ready",
@@ -1646,7 +1650,7 @@ describe("PostgreSQL native metadata current Runtime target scope", () => {
 			await client`update platform.conversations set host_session_ref=null
 				where id='conversation-1'`;
 			await client`update platform.conversation_executions
-				set runtime_submit_protocol=null, original_operation_digest=null,
+				set managed_runtime_target=null, runtime_submit_protocol=null, original_operation_digest=null,
 					execution_source=null, relay_key_purpose=null, relay_key_subject_id=null,
 					relay_key_id=null, relay_key_version=null, original_submit_host_session_ref=null
 				where execution_id='execution-conversation-1'`;

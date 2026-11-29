@@ -213,8 +213,8 @@ async function seedCapacityAgent(
 		management_revision, approval_revision, desired_state, service_availability, workload_revision, fence)
 		values (${`application-${agentId}`}, ${agentId}, 'owner-a', 'Agent', 'Fixture', 'available',
 		'trace-a', 'request-a', now(), 1, 1, 'running', 'ready', 4, 4) on conflict do nothing`;
-	await client`insert into platform.workload_reconciliations (agent_id, revision, state, next_attempt_at)
-		values (${agentId}, 4, ${client.json(state)}, now()) on conflict do nothing`;
+	await client`insert into platform.workload_reconciliations (agent_id, revision, state, registered_pod_uid, next_attempt_at)
+		values (${agentId}, 4, ${client.json(state)}, 'managed-host-pod-a', now()) on conflict do nothing`;
 	return state;
 }
 
@@ -657,6 +657,148 @@ async function dispatchState(work: { itemId: string; executionId: string }) {
 }
 
 describe("PostgreSQL Conversation dispatch Store", () => {
+	it("pins the registered managed instance on first dispatch and rejects a late registration after replacement", async () => {
+		const work = await seed();
+		const { store, decision } = await claim(work.itemId);
+		const authority = new PostgresTaskAuthorizationStoreV1({ databaseUrl });
+		try {
+			if (decision.outcome !== "claimed") throw new Error("Expected claim");
+			const [target] =
+				await client`select registration, xmin::text as version from platform.runtime_target_registrations where agent_id='agent-dispatch' and source='managed'`;
+			if (!target) throw new Error("Expected a managed registration");
+			expect(target.registration).toMatchObject({
+				schemaVersion: 1,
+				deviceRef: "agent-dispatch",
+				runtimeRef: "agent-dispatch",
+				instance: { uid: "workload-agent-dispatch", generation: 1 },
+			});
+			const publish = () =>
+				client`select platform.register_runtime_target_v1('agent-dispatch','managed',${client.json(target.registration)}) as accepted`;
+			await expect(Promise.all([publish(), publish()])).resolves.toEqual([
+				[{ accepted: true }],
+				[{ accepted: true }],
+			]);
+			await expect(
+				client`select xmin::text as version from platform.runtime_target_registrations where agent_id='agent-dispatch' and source='managed'`,
+			).resolves.toEqual([{ version: target.version }]);
+			expect(
+				await store.prepareRuntimeDispatch({
+					claim: decision.claim,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			await expect(
+				client`select managed_runtime_target from platform.conversation_executions where execution_id=${work.executionId}`,
+			).resolves.toEqual([
+				{
+					managed_runtime_target: {
+						registration: target.registration,
+						sessionPodUid: expect.stringContaining("Pod"),
+					},
+				},
+			]);
+			await client`update platform.workload_reconciliations set registered_pod_uid='managed-host-pod-b' where agent_id='agent-dispatch'`;
+			await expect(publish()).resolves.toEqual([{ accepted: false }]);
+			await expect(
+				authority.readExecution(work.executionId),
+			).resolves.toMatchObject({ staleManagedRegistration: true });
+			const next = await seed();
+			const second = await claim(next.itemId);
+			try {
+				if (second.decision.outcome !== "claimed")
+					throw new Error("Expected a claim on the replacement");
+				expect(
+					await second.store.prepareRuntimeDispatch({
+						claim: second.decision.claim,
+						leaseDurationMs: 30_000,
+					}),
+				).toBe(true);
+				await expect(
+					client`select managed_runtime_target#>>'{registration,podUid}' as pod from platform.conversation_executions where execution_id=${next.executionId}`,
+				).resolves.toEqual([{ pod: "managed-host-pod-b" }]);
+			} finally {
+				await second.store.close();
+			}
+		} finally {
+			await authority.close();
+			await store.close();
+		}
+	});
+
+	it("reclaims a provably unsent managed Task on the replacement without moving an accepted Task", async () => {
+		const work = await seed();
+		const first = await claim(work.itemId);
+		try {
+			if (first.decision.outcome !== "claimed")
+				throw new Error("Expected a claim");
+			const original = first.decision.claim;
+			expect(
+				await first.store.prepareRuntimeDispatch({
+					claim: original,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			expect(
+				await first.store.releaseUnsentDispatch({
+					claim: original,
+					retryDelayMs: 0,
+					errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+				}),
+			).toBe(true);
+			await client`update platform.workload_reconciliations set registered_pod_uid='managed-host-pod-b' where agent_id='agent-dispatch'`;
+			const retry = await first.store.claim({
+				schemaVersion: 1,
+				itemId: work.itemId,
+				workerId: "replacement-worker",
+				leaseDurationMs: 30_000,
+			});
+			if (retry.outcome !== "claimed")
+				throw new Error("Expected the original Task to be reclaimed");
+			expect(
+				await first.store.prepareRuntimeDispatch({
+					claim: retry.claim,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			const target = () =>
+				client`select managed_runtime_target#>>'{registration,podUid}' as pod from platform.conversation_executions where execution_id=${work.executionId}`;
+			await expect(target()).resolves.toEqual([{ pod: "managed-host-pod-b" }]);
+			// An accepted operation on the same lease cannot be released by a late unsent result.
+			await client`update platform.conversation_executions set accepted_original_host_session_ref='accepted-host' where execution_id=${work.executionId}`;
+			expect(
+				await first.store.releaseUnsentDispatch({
+					claim: retry.claim,
+					retryDelayMs: 0,
+					errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+				}),
+			).toBe(false);
+			await expect(target()).resolves.toEqual([{ pod: "managed-host-pod-b" }]);
+		} finally {
+			await first.store.close();
+		}
+	});
+
+	it("withdraws a managed registration before a claimed task can be sent", async () => {
+		const work = await seed();
+		const { store, decision } = await claim(work.itemId);
+		try {
+			if (decision.outcome !== "claimed") throw new Error("Expected claim");
+			await client`update platform.workload_reconciliations set state=jsonb_set(state,'{phase}','"observing"') where agent_id='agent-dispatch'`;
+			await expect(
+				client`select registration from platform.runtime_target_registrations where agent_id='agent-dispatch'`,
+			).resolves.toEqual([]);
+			expect(
+				await store.prepareRuntimeDispatch({
+					claim: decision.claim,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe("capacity_unavailable");
+			expect((await dispatchState(work))?.execution_status).toBe("submitted");
+		} finally {
+			await store.close();
+		}
+	});
+
 	it.each([
 		{ label: "empty command", kind: "command" as const, parameters: "" },
 		{
@@ -11780,7 +11922,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 	/** A configuration change re-verifies the Workload at revision 7 while the
 	 * management lifecycle stays at revision 4 (#1480). */
 	async function reverify() {
-		await client`update platform.workload_reconciliations set revision = 7, state = state
+		await client`update platform.workload_reconciliations set revision = 7, registered_pod_uid = 'managed-host-revision-7', state = state
 			|| jsonb_build_object('revision', 7, 'verifiedRevision', 7)
 			|| jsonb_build_object(
 				'candidate', jsonb_set(state->'candidate', '{deployment,workloadRevision}', '7'::jsonb),
@@ -14634,6 +14776,22 @@ it("pins the accepted personal target and only reserves one submit across duplic
 		await acceptPersonalTurn();
 	const store = open();
 	try {
+		const [published] =
+			await client`select registration,platform.current_personal_runtime(${agentId}) as admitted from platform.runtime_target_registrations where agent_id=${agentId} and source='personal'`;
+		expect(published?.registration).toMatchObject({
+			schemaVersion: 1,
+			ownerId: actor,
+			deviceRef: "device-a",
+			runtimeRef: "runtime-a",
+			serviceId,
+		});
+		expect(published?.admitted).toMatchObject({
+			ownerId: actor,
+			serviceId,
+			serviceRevision: 1,
+			deviceRef: "device-a",
+			runtimeRef: "runtime-a",
+		});
 		const dispatchable = await store.findDispatchable({ limit: 5 });
 		expect(dispatchable.some((item) => item.itemId === work.itemId)).toBe(true);
 		const decision = await store.claim({

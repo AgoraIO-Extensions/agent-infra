@@ -1266,6 +1266,8 @@ function runtimeEnvironment(
 	];
 }
 
+const registeredPodUidEnvironment = "AGENT_INFRA_REGISTERED_SESSION_POD_UID";
+
 function renderSessionSandboxResourcesV1(
 	allocation: SessionSandboxResourceInputV1,
 ): SessionSandboxResourceSetV1 {
@@ -1422,6 +1424,16 @@ function renderSessionSandboxResourcesV1(
 							name,
 							value,
 						})),
+						...(allocation.runtime
+							? [
+									{
+										name: registeredPodUidEnvironment,
+										valueFrom: {
+											fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" },
+										},
+									},
+								]
+							: []),
 						...runtimeEnv,
 						...connection.env,
 					],
@@ -3708,8 +3720,9 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		async observe(
 			allocation: SessionSandboxAllocationV1,
 			previous: readonly SessionSandboxResourceIdentityV1[] = [],
-			purpose: "business" | "control" = "business",
+			operation: "business" | "control" | "recover-original" = "business",
 		): Promise<SessionSandboxObservationV1> {
+			const purpose = operation === "recover-original" ? "business" : operation;
 			if (options.client.namespace !== allocation.namespace)
 				throw new WorkloadKubernetesError("policy");
 			validateAllocation(
@@ -3750,6 +3763,27 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					expectedResources,
 					observed.find(({ kind }) => kind === "Pod")?.current,
 				);
+			if (operation === "recover-original") {
+				// Reconstruct the original Pod spec only when the recorded Pod still exists.
+				// Core Sandbox podTemplate and every other field retain their strict checks.
+				const live = observed.find(({ kind }) => kind === "Pod")
+					?.current as V1Pod | null;
+				const prior = previous.find((resource) => resource.kind === "Pod");
+				const host = expectedResources[5].spec?.containers[0];
+				if (
+					prior?.uid &&
+					live?.metadata?.uid === prior.uid &&
+					prior.namespace === allocation.namespace &&
+					prior.name === allocation.podName &&
+					host?.env &&
+					!live.spec?.containers[0]?.env?.some(
+						(e) => e.name === registeredPodUidEnvironment,
+					)
+				)
+					host.env = host.env.filter(
+						(e) => e.name !== registeredPodUidEnvironment,
+					);
+			}
 			const needsCoreBinding =
 				allocation.podController &&
 				allocation.desiredState === "running" &&

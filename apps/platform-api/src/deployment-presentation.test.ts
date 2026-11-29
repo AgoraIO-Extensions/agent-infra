@@ -895,10 +895,18 @@ it("keeps personal API presentation separate from browser identity and custom We
 		new Request("https://platform.test/api/v2/agents", {
 			headers: { Authorization: "Bearer controlled-api-material" },
 		}),
-		() => present({ agentId: "agent_01", configuration, management, apiUser }),
+		() =>
+			present({
+				agentId: "agent_01",
+				configuration,
+				management,
+				managementView: "presentation",
+				apiUser,
+			}),
 	);
 	expect(resolve).not.toHaveBeenCalled();
 	expect(readRuntimePresentation).toHaveBeenCalledWith({
+		managementView: "presentation",
 		agentId: "agent_01",
 		actorId: apiUser.userId,
 		accountStatus: apiUser.accountStatus,

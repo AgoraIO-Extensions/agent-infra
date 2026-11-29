@@ -2720,6 +2720,35 @@ describe("session sandbox workload adapter", () => {
 			before,
 		);
 	});
+	it("recovers the recorded pre-registration Pod without admitting it for new work", async () => {
+		const client = api();
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		await adapter.apply(allocation);
+		const pod = required(await client.read<V1Pod>("Pod", allocation.podName));
+		const host = required(pod.spec?.containers[0]);
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const { resources } = await adapter.observe(allocation);
+		host.env = required(host.env).filter(
+			(e) => e.name !== "AGENT_INFRA_REGISTERED_SESSION_POD_UID",
+		);
+		const recover = () =>
+			adapter.observe(allocation, resources, "recover-original");
+		expect((await adapter.observe(allocation, resources)).status).toBe(
+			"unknown",
+		);
+		expect((await recover()).status).toBe("ready");
+		host.env.push({
+			name: "AGENT_INFRA_REGISTERED_SESSION_POD_UID",
+			value: "drift",
+		});
+		expect((await recover()).status).toBe("unknown");
+		host.env.pop();
+		required(pod.metadata).uid = "replacement";
+		expect((await recover()).status).toBe("unknown");
+	});
 	it("accepts the previous five-second readiness probe during rollout", async () => {
 		const client = api();
 		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
@@ -3545,6 +3574,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 		);
 		expect([...env.keys()].sort()).toEqual(
 			[
+				"AGENT_INFRA_REGISTERED_SESSION_POD_UID",
 				"AGENT_INFRA_RUNTIME_PROVIDER_EVIDENCE",
 				"AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST",
 				"SESSION_ID",
@@ -3566,6 +3596,9 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 				"AGENT_INFRA_RUNTIME_NATIVE_METADATA_WORKER_SERVICE_TOKEN",
 			].sort(),
 		);
+		expect(
+			env.get("AGENT_INFRA_REGISTERED_SESSION_POD_UID")?.valueFrom,
+		).toEqual({ fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" } });
 		expect(env.get("AGENT_INFRA_RUNTIME_DATA_DIR")?.value).toBe(
 			"/workspace/runtime",
 		);

@@ -15,6 +15,10 @@ function mac(key: string, ...parts: string[]) {
 		.update(JSON.stringify(parts))
 		.digest("base64url");
 }
+/** A registered Session operation uses a bearer accepted only by its receiving Pod. */
+export function registeredSessionPodToken(key: string, uid: string) {
+	return mac(key, "registered-session-pod-v1", uid);
+}
 export function coreProbeToken(key: string, uid: string, nonce: string) {
 	return mac(key, "core-probe-v1", uid, nonce);
 }

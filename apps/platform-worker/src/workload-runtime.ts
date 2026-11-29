@@ -769,6 +769,7 @@ export function createWorkloadRuntimeV1(
 	runReconciliationStep<T>(
 		state: WorkloadReconciliationStateV1 | null,
 		step: () => Promise<T>,
+		onRegisteredPod?: (uid: string) => void,
 	): Promise<T>;
 	observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
@@ -780,6 +781,7 @@ export function createWorkloadRuntimeV1(
 	observeSession(
 		state: WorkloadReconciliationStateV1,
 		browserBinding: SessionBrowserScope,
+		expectedPodUid?: string,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	/**
 	 * 排空路径轻量路由复核：缓存命中时跳过签名 readiness，仅核对 Kubernetes
@@ -794,6 +796,7 @@ export function createWorkloadRuntimeV1(
 	observeForDrain(
 		state: WorkloadReconciliationStateV1,
 		browserBinding?: SessionBrowserScope,
+		expectedPodUid?: string,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 } {
 	if (!Array.isArray(options.templateModelBindings))
@@ -896,6 +899,7 @@ export function createWorkloadRuntimeV1(
 		sequence: number;
 		observing: number;
 		promoted: boolean;
+		registeredPodUid?: string;
 		pass?: ReadinessPass;
 	};
 	const stepScope = new AsyncLocalStorage<StepScope>();
@@ -1692,6 +1696,7 @@ export function createWorkloadRuntimeV1(
 		browserBinding?: SessionBrowserScope,
 		reconciliationObservation = false,
 		reconcileCertificateState = true,
+		expectedPodUid?: string,
 	) {
 		const scope = stepScope.getStore();
 		const sequence = scope ? ++scope.sequence : 0;
@@ -1817,7 +1822,9 @@ export function createWorkloadRuntimeV1(
 				matchesStep(scope, state)
 			)
 				scope.pass = passed;
-			return health;
+			return expectedPodUid && expectedPodUid !== passedPodUid
+				? ("drifted" as const)
+				: health;
 		} finally {
 			if (scope) scope.observing--;
 		}
@@ -1831,6 +1838,7 @@ export function createWorkloadRuntimeV1(
 	async function observeForDrain(
 		state: WorkloadReconciliationStateV1,
 		browserBinding?: SessionBrowserScope,
+		expectedPodUid?: string,
 	) {
 		const binding = readinessBinding(state);
 		const pass =
@@ -1839,7 +1847,7 @@ export function createWorkloadRuntimeV1(
 				: undefined;
 		const age = pass ? Date.now() - pass.passedAt : -1;
 		if (!binding || !pass || age < 0 || age >= drainReadinessMaxAgeMs)
-			return observe(state, browserBinding);
+			return observe(state, browserBinding, false, true, expectedPodUid);
 		observedCapabilities.delete(state);
 		let capabilities: WorkloadCapabilitiesV1 | undefined;
 		let passedPodUid: string | undefined;
@@ -1854,7 +1862,9 @@ export function createWorkloadRuntimeV1(
 			false,
 			browserBinding,
 			{
-				reuse: (podUid) => podUid === pass.podUid,
+				reuse: (podUid) =>
+					podUid === pass.podUid &&
+					(!expectedPodUid || expectedPodUid === podUid),
 				passed(podUid) {
 					passedPodUid = podUid;
 				},
@@ -1871,7 +1881,9 @@ export function createWorkloadRuntimeV1(
 				podUid: passedPodUid,
 				passedAt: Date.now(),
 			});
-		return health;
+		return expectedPodUid && expectedPodUid !== (passedPodUid ?? pass.podUid)
+			? ("drifted" as const)
+			: health;
 	}
 	async function observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
@@ -1923,7 +1935,7 @@ export function createWorkloadRuntimeV1(
 			: health;
 	}
 	return {
-		async runReconciliationStep(state, step) {
+		async runReconciliationStep(state, step, onRegisteredPod) {
 			const scope: StepScope = {
 				state,
 				snapshot: structuredClone(state),
@@ -1933,7 +1945,10 @@ export function createWorkloadRuntimeV1(
 				promoted: false,
 			};
 			try {
-				return await stepScope.run(scope, step);
+				const result = await stepScope.run(scope, step);
+				if (scope.active && scope.observing === 0 && scope.registeredPodUid)
+					onRegisteredPod?.(scope.registeredPodUid);
+				return result;
 			} finally {
 				// Async children inherit ALS after the callback returns; invalidate them too.
 				if (scope.active && scope.observing > 0 && scope.state)
@@ -2713,19 +2728,27 @@ export function createWorkloadRuntimeV1(
 		async observeVerifiedControlRoute(state) {
 			return observeVerifiedControl(state, false);
 		},
-		async observeSession(state, browserBinding) {
+		async observeSession(state, browserBinding, expectedPodUid) {
 			// A newly started Runtime Host can miss the first bounded /healthz
 			// window while its bridge is still starting. Retry one incomplete probe
 			// for Session delivery; any second timeout remains fail-closed and is
 			// handled by the existing reconciliation retry/route closure policy.
-			const health = await observe(state, browserBinding);
-			return health === "unreachable" ? observe(state, browserBinding) : health;
+			const health = await observe(
+				state,
+				browserBinding,
+				false,
+				true,
+				expectedPodUid,
+			);
+			return health === "unreachable"
+				? observe(state, browserBinding, false, true, expectedPodUid)
+				: health;
 		},
 		async observe(state, reconcileCertificateState) {
 			return observe(state, undefined, true, reconcileCertificateState);
 		},
-		async observeForDrain(state, browserBinding) {
-			return observeForDrain(state, browserBinding);
+		async observeForDrain(state, browserBinding, expectedPodUid) {
+			return observeForDrain(state, browserBinding, expectedPodUid);
 		},
 		async activateSecrets(state, input) {
 			assertCandidateMaterializationAllowed(state);
@@ -2916,6 +2939,15 @@ export function createWorkloadRuntimeV1(
 				!(await adapter.closeAgent(state.agentId, state.revision, state.fence))
 			)
 				throw new Error("Workload route is closing");
+			const rememberPod = () => {
+				if (
+					scope?.active &&
+					scope.sequence === sequence &&
+					matchesStep(scope, state) &&
+					pass
+				)
+					scope.registeredPodUid = pass.podUid;
+			};
 			const workload = desiredForRecovery(state);
 			if (options.policy.sigCoreSdkTrialImage) {
 				await adapter.promote(
@@ -2924,6 +2956,7 @@ export function createWorkloadRuntimeV1(
 					"closed",
 					reconcileCertificateState,
 				);
+				rememberPod();
 				return;
 			}
 			const result = await adapter.switchRoute(
@@ -2948,6 +2981,7 @@ export function createWorkloadRuntimeV1(
 			);
 			if (result.status !== "completed")
 				throw new Error("Workload route is unavailable");
+			rememberPod();
 		},
 		async cleanup(state, deleteNewVolume, input) {
 			if (

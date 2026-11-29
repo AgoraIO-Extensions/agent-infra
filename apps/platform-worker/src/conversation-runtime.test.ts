@@ -1106,6 +1106,52 @@ describe("Trusted conversation Runtime adapter", () => {
 		expect(h.directory.resolveUser).not.toHaveBeenCalled();
 		h.runtime.close();
 	});
+	it("uses the original Pod layout only for an already dispatched, unregistered Execution", async () => {
+		const h = harness();
+		Object.assign(h.state, {
+			runtimeSubmitProtocol: "v2",
+			originalSubmitHostSessionRef: "host",
+		});
+		const context = await h.authorize();
+		const status = () =>
+			h.runtime.runtimeHost.recoverOriginalStatus?.({
+				...h.events(context),
+				schemaVersion: 2,
+				hostSessionRef: "host",
+			});
+		await status();
+		expect(h.resolver.mock.calls.length).toBeGreaterThan(0);
+		expect(
+			h.resolver.mock.calls.every(([input]) => input.recoverPreRegistrationPod),
+		).toBe(true);
+		h.resolver.mockClear();
+		await expect(
+			h.runtime.runtimeHost.dispatch(h.request(context)),
+		).rejects.toMatchObject({ code: "RELAY_KEY_UNAVAILABLE" });
+		expect(h.resolver.mock.calls.length).toBeGreaterThan(0);
+		expect(
+			h.resolver.mock.calls.every(
+				([input]) => !input.recoverPreRegistrationPod,
+			),
+		).toBe(true);
+		h.resolver.mockClear();
+		Object.assign(h.state, {
+			registeredRuntime: {
+				hostPodUid: "host-pod",
+				sessionPodUid: "session-pod",
+			},
+		});
+		await status();
+		expect(h.resolver.mock.calls.length).toBeGreaterThan(0);
+		expect(
+			h.resolver.mock.calls.every(
+				([input]) =>
+					!input.recoverPreRegistrationPod &&
+					input.registeredRuntime?.sessionPodUid === "session-pod",
+			),
+		).toBe(true);
+		h.runtime.close();
+	});
 	it("does not send control after its database lease is lost during persistence", async () => {
 		const h = harness();
 		const context = await h.authorize();
