@@ -1107,7 +1107,7 @@ export const CreateConversationRequestV1Schema = z.strictObject({
 	schemaVersion: SchemaVersionV1Schema,
 });
 
-export const WecomReceiptProjectionV1Schema = z.strictObject({
+const wecomMessageReceipt = z.strictObject({
 	receiptId: OpaqueIdV1Schema,
 	status: z.enum([
 		"accepted",
@@ -1130,6 +1130,22 @@ export const WecomReceiptProjectionV1Schema = z.strictObject({
 		"abandoned",
 	]),
 });
+const wecomBusyCommandFields = {
+	status: z.literal("busy_mode"),
+	busyMode: z.enum(["interrupt", "steer", "queue"]),
+	busyCommand: z.enum(["query", "set", "invalid"]),
+};
+export const WecomReceiptProjectionV1Schema = z.discriminatedUnion("status", [
+	wecomMessageReceipt,
+	wecomMessageReceipt.extend(wecomBusyCommandFields),
+]);
+const versionedWecomReceipt = wecomMessageReceipt.extend({
+	schemaVersion: SchemaVersionV1Schema,
+});
+const wecomReceiptDetail = z.discriminatedUnion("status", [
+	versionedWecomReceipt,
+	versionedWecomReceipt.extend(wecomBusyCommandFields),
+]);
 const wecomReceiptPath = z.strictObject({ receiptId: pathId() });
 export const WecomSetupProjectionV1Schema = z.strictObject({
 	sessionId: OpaqueIdV1Schema,
@@ -1357,9 +1373,7 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 			responses: {
 				"200": jsonResponse(
 					"Current sender's delivery status",
-					WecomReceiptProjectionV1Schema.extend({
-						schemaVersion: SchemaVersionV1Schema,
-					}),
+					wecomReceiptDetail,
 				),
 				...errorResponses,
 			},

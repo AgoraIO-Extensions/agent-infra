@@ -132,33 +132,27 @@ function removeConversationTaskStatus(document: {
 		if (schemas[host] !== undefined) schemas[host] = remove(schemas[host]);
 }
 
-/** #3184 之前的企微回执状态枚举：去掉末尾追加的 `new_conversation`。 */
+/** #3184 / #3227 extend the historical message status enum. */
 function wecomReceiptStatusEnums(value: {
 	paths: Record<string, Record<string, unknown>>;
 }): unknown[][] {
+	type Receipt = { properties: { status: { enum: unknown[] } } };
+	type Projection = Receipt & { oneOf?: [Receipt, Receipt] };
+	type Response = {
+		content: Record<
+			string,
+			{ schema: Projection & { properties: { items?: { items: Projection } } } }
+		>;
+	};
 	const schemaOf = (path: string) =>
-		(
-			value.paths[path]?.get as {
-				responses: Record<
-					string,
-					{ content: Record<string, { schema: Record<string, unknown> }> }
-				>;
-			}
-		)?.responses?.["200"]?.content?.["application/json"]?.schema as
-			| {
-					properties: {
-						items?: { items: { properties: { status: { enum: unknown[] } } } };
-						status?: { enum: unknown[] };
-					};
-			  }
-			| undefined;
-	const list = schemaOf("/api/v1/wecom/receipts")?.properties.items?.items
-		.properties.status.enum;
-	const single = schemaOf("/api/v1/wecom/receipts/{receiptId}")?.properties
-		.status?.enum;
-	return [list, single].filter((values): values is unknown[] =>
-		Array.isArray(values),
-	);
+		(value.paths[path]?.get as { responses: Record<string, Response> })
+			?.responses?.["200"]?.content["application/json"]?.schema;
+	const list = schemaOf("/api/v1/wecom/receipts")?.properties.items?.items;
+	const detail = schemaOf("/api/v1/wecom/receipts/{receiptId}");
+	return [list, detail].map((schema) => {
+		if (!schema) throw new Error("Missing WeCom receipt projection");
+		return (schema.oneOf?.[0] ?? schema).properties.status.enum;
+	});
 }
 function restorePreWecomNewConversationContract(value: {
 	paths: Record<string, Record<string, unknown>>;
@@ -4920,6 +4914,16 @@ describe("contract compatibility command", () => {
 		const current = JSON.parse(
 			await readFile(pilotBrowserArtifactPath, "utf8"),
 		);
+		// #440 predates /busy. Restore the original message-only projections.
+		const list =
+			current.paths["/api/v1/wecom/receipts"].get.responses["200"].content[
+				"application/json"
+			].schema.properties.items;
+		list.items = list.items.oneOf[0];
+		const detail =
+			current.paths["/api/v1/wecom/receipts/{receiptId}"].get.responses["200"]
+				.content["application/json"];
+		detail.schema = detail.schema.oneOf[0];
 		// #440 的历史新增按 #3184 之前的回执状态枚举核对。
 		restorePreWecomMediaRejectionContract(current);
 		restorePreWecomNewConversationContract(current);
