@@ -69,6 +69,7 @@ import {
 	maximumRuntimeEventReplayPageBytesV4,
 	NativeMetadataCommandsProjectionV2Schema,
 	NativeMetadataProjectionV1OrV2Schema,
+	PI_BROWSER_SESSION_READINESS_TIMEOUT_MS,
 	RuntimeBusinessGrantClaimsV2Schema,
 	RuntimeCapabilitiesRequestV1Schema,
 	RuntimeCapabilitiesV1Schema,
@@ -2235,7 +2236,7 @@ export class RuntimeHost {
 			verification,
 			received,
 		);
-		this.authorityChanges.emit("execution:" + value.executionId);
+		this.authorityChanges.emit(`execution:${value.executionId}`);
 		return stopped;
 	}
 	browserHandoff(
@@ -2282,7 +2283,7 @@ export class RuntimeHost {
 			value,
 			verification,
 		);
-		this.authorityChanges.emit("execution:" + renewed.executionId);
+		this.authorityChanges.emit(`execution:${renewed.executionId}`);
 		return renewed;
 	}
 	streamEventsV3(
@@ -2311,7 +2312,7 @@ export class RuntimeHost {
 				this.lifetime.signal,
 				AbortSignal.timeout(30_000),
 			]);
-			await once(this.authorityChanges, "execution:" + action.executionId, {
+			await once(this.authorityChanges, `execution:${action.executionId}`, {
 				signal,
 			}).catch(() => runtimeAuthorizationDenied());
 		}
@@ -2791,25 +2792,38 @@ export class RuntimeHost {
 					: input,
 			);
 		};
-		publishBrowserAssembly(
-			claims.browserDeclaration
-				? {
-						failure: {
-							status: "unavailable",
-							errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
-							reason: "Browser capability readiness is pending",
-							retryable: true,
-						},
-					}
-				: undefined,
-		);
+		// Keep an unexpired receipt usable only while an equivalent signed scope is refreshed.
+		const current = this.currentBrowserAssembly;
+		if (
+			!current ||
+			!isDeepStrictEqual(claims.browserDeclaration, current.declaration) ||
+			!isDeepStrictEqual(claims.browserBinding, current.binding) ||
+			!isDeepStrictEqual(claims.browserRelease, current.browserRelease)
+		)
+			publishBrowserAssembly(
+				claims.browserDeclaration
+					? {
+							failure: {
+								status: "unavailable",
+								errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
+								reason: "Browser capability readiness is pending",
+								retryable: true,
+							},
+						}
+					: undefined,
+			);
 		if (!this.options.driver.probeReadiness) driverInvalid();
+		const piSdk = this.options.runtimeDriverBinding?.adapter === "pi-paseo-sdk";
+		const timeoutMs =
+			piSdk && claims.browserDeclaration && claims.browserBinding
+				? PI_BROWSER_SESSION_READINESS_TIMEOUT_MS
+				: 10_000;
 		const controller = new AbortController();
 		const bounded = AbortSignal.any([
 			signal,
 			this.lifetime.signal,
 			controller.signal,
-			AbortSignal.timeout(10_000),
+			AbortSignal.timeout(timeoutMs),
 		]);
 		const interrupted = () =>
 			new RuntimeHostError(
@@ -2889,8 +2903,11 @@ export class RuntimeHost {
 					503,
 					true,
 				);
+			verify(request, authenticatedWorkerId);
 			const browserBinding = claims.browserBinding;
-			let browserProbe = capabilities.browser;
+
+			// SDK browser readiness is established by this Host's local, signed Session probe.
+			let browserProbe = piSdk ? undefined : capabilities.browser;
 			if (
 				!browserProbe?.binding &&
 				claims.browserDeclaration &&
@@ -2961,7 +2978,12 @@ export class RuntimeHost {
 			return WorkloadReadinessResponseV1Schema.parse({
 				...binding,
 				core: "passed",
-				capabilities: projectedReadinessCapabilities,
+				capabilities: {
+					...projectedReadinessCapabilities,
+					...(piSdk && capabilities.browser
+						? { browser: capabilities.browser }
+						: {}),
+				},
 			});
 		} catch (error) {
 			publishBrowserAssembly(

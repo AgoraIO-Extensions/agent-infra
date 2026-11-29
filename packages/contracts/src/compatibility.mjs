@@ -8567,7 +8567,10 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		}
 		if (isA2ParallelModelConfigurationOpenApiAddition(previous, current))
 			return changes;
-		current = normalizeTemplateBrowserReleaseDirectoryAddition(previous, current);
+		current = normalizeTemplateBrowserReleaseDirectoryAddition(
+			previous,
+			current,
+		);
 		if (isApplicationModelCandidates3146OpenApiAddition(previous, current)) {
 			current = structuredClone(current);
 			delete current.paths["/api/v2/agent-applications/model-candidates"];

@@ -14,9 +14,10 @@ import {
 } from "../../components/ui/native-select";
 import {
 	discoverMyExternalRuntimeTargetsV2,
-	getAgentPersonalRuntimeV2,
 	setAgentPersonalRuntimeV2,
 } from "../../pilot/generated-v2";
+
+import { personalRuntimeBindingQuery } from "./personal-runtime-query.js";
 
 type Selection = NonNullable<
 	ReturnType<typeof PersonalRuntimeBindingUpdate.parse>["target"]
@@ -37,20 +38,9 @@ export function PersonalRuntimeSection({
 	userId: string;
 }) {
 	const client = useQueryClient();
-	const key = ["personal-runtime", userId, agentId];
+	const options = personalRuntimeBindingQuery(userId, agentId);
 	const [draft, setDraft] = useState<Selection>();
-	const binding = useQuery({
-		queryKey: key,
-		retry: false,
-		queryFn: async ({ signal }) => {
-			const { data, response } = await getAgentPersonalRuntimeV2({
-				path: { agentId },
-				signal,
-			});
-			if (!response?.ok) throw Error("无法读取个人 Runtime 绑定。");
-			return PersonalRuntimeBindingView.parse(data);
-		},
-	});
+	const binding = useQuery(options);
 	const saved = binding.data?.target;
 	const serviceId =
 		draft?.serviceId ??
@@ -100,7 +90,7 @@ export function PersonalRuntimeSection({
 			return PersonalRuntimeBindingView.parse(data);
 		},
 		onSuccess: (data) => {
-			client.setQueryData(key, data);
+			client.setQueryData(options.queryKey, data);
 			setDraft(undefined);
 		},
 		onError: () => void binding.refetch(),

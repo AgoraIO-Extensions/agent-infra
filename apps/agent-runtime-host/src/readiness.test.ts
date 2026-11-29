@@ -21,7 +21,10 @@ import type {
 	RuntimeCapabilitiesV1,
 	WorkloadReadinessRequestV1,
 } from "@agent-infra/contracts/runtime";
-import { BrowserCapabilityProjectionV1Schema } from "@agent-infra/contracts/runtime";
+import {
+	BrowserCapabilityProjectionV1Schema,
+	WorkloadReadinessResponseV1Schema,
+} from "@agent-infra/contracts/runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRuntimeHostApp } from "./app.js";
 import { readWorkloadReadinessBindingV1 } from "./configuration.js";
@@ -94,6 +97,7 @@ async function harness(
 	probeBrowserCapability?: NonNullable<
 		RuntimeHostOptions["probeBrowserCapability"]
 	>,
+	runtimeDriverBinding?: RuntimeHostOptions["runtimeDriverBinding"],
 ) {
 	const dir = await mkdtemp(join(tmpdir(), "readiness-host-"));
 	dirs.push(dir);
@@ -103,6 +107,7 @@ async function harness(
 	const store = await FileRuntimeStore.open(join(dir, "host.json"));
 	let browserCapabilityAssembly: RuntimeBrowserCapabilityAssemblyV1 | undefined;
 	const host = await RuntimeHost.open({
+		runtimeDriverBinding,
 		store,
 		driver: Object.assign(driver, probe ? { probeReadiness: probe } : {}),
 		grantValidation: { expectedIssuer: "platform" },
@@ -328,6 +333,35 @@ describe("HTTP Workload readiness", () => {
 			clock.mockRestore();
 		}
 	});
+	it("omits Pi SDK local Browser evidence when the signed release expires or is missing", async () => {
+		const h = await harness(
+			async () => caps,
+			undefined,
+			async () => browserProbe,
+			{ template: "pi", path: "paseo-sdk", adapter: "pi-paseo-sdk" },
+		);
+		const validUntil = Date.now() + 1_000;
+		using clock = vi.spyOn(Date, "now").mockReturnValue(validUntil - 1);
+		const release = { kind: "standard", validUntil } as const;
+		const readiness = async (
+			scope?: WorkloadReadinessRequestV1["browserRelease"],
+		) => {
+			const response = await h.app.request(
+				"/internal/runtime/v1/readiness",
+				post(request(browserDeclaration, browserBinding, scope)),
+			);
+			expect(response.status).toBe(200);
+			const body = WorkloadReadinessResponseV1Schema.parse(
+				await response.json(),
+			);
+			expect(body.core).toBe("passed");
+			return body.capabilities;
+		};
+		expect(await readiness(release)).toHaveProperty("browser", browserProbe);
+		clock.mockReturnValue(validUntil);
+		expect(await readiness(release)).not.toHaveProperty("browser");
+		expect(await readiness()).not.toHaveProperty("browser");
+	});
 	it("binds the candidate subject and refreshes authority for an admitted browser session", async () => {
 		const h = await harness(async () => ({ ...caps, browser: browserProbe }));
 		const validUntil = Date.now() + 5_000;
@@ -470,58 +504,77 @@ describe("HTTP Workload readiness", () => {
 			errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
 		});
 	});
-	it("revokes prior Browser availability while replacement readiness is pending", async () => {
-		let calls = 0;
-		let release: ((value: RuntimeCapabilitiesV1) => void) | undefined;
-		const probe = vi.fn(() => {
-			calls += 1;
-			if (calls === 1)
-				return Promise.resolve({ ...caps, browser: browserProbe });
-			return new Promise<RuntimeCapabilitiesV1>((resolve) => {
-				release = resolve;
+	it.each([
+		{
+			refresh: "equivalent",
+			sessionId: browserBinding.sessionId,
+			scope: customRelease,
+			expectedStatus: "available",
+		},
+		{
+			refresh: "rebound",
+			sessionId: "session-b",
+			scope: customRelease,
+			expectedStatus: "unavailable",
+		},
+		{
+			refresh: "re-scoped",
+			sessionId: browserBinding.sessionId,
+			scope: { kind: "standard", validUntil: 1 } as const,
+			expectedStatus: "unavailable",
+		},
+	])(
+		"projects $expectedStatus during a $refresh Browser readiness refresh",
+		async ({ sessionId, scope, expectedStatus }) => {
+			let calls = 0;
+			let release: ((value: RuntimeCapabilitiesV1) => void) | undefined;
+			const probe = vi.fn(() => {
+				calls += 1;
+				if (calls === 1)
+					return Promise.resolve({ ...caps, browser: browserProbe });
+				return new Promise<RuntimeCapabilitiesV1>((resolve) => {
+					release = resolve;
+				});
 			});
-		});
-		const h = await harness(probe);
-		const first = await h.app.request(
-			"/internal/runtime/v1/readiness",
-			post(request(browserDeclaration, browserBinding, customRelease)),
-		);
-		expect(first.status).toBe(200);
-		const available = await h.app.request(
-			"/internal/runtime/v1/browser-capability?schemaVersion=1",
-			{ headers: { authorization: "Bearer transport-a" } },
-		);
-		expect(
-			BrowserCapabilityProjectionV1Schema.parse(await available.json()).status,
-		).toBe("available");
-		const replacement = h.app.request(
-			"/internal/runtime/v1/readiness",
-			post(
-				request(
-					browserDeclaration,
-					{
-						...browserBinding,
-						sessionId: "session-b",
-					},
-					customRelease,
+			const h = await harness(probe);
+			const first = await h.app.request(
+				"/internal/runtime/v1/readiness",
+				post(request(browserDeclaration, browserBinding, customRelease)),
+			);
+			expect(first.status).toBe(200);
+			const available = await h.app.request(
+				"/internal/runtime/v1/browser-capability?schemaVersion=1",
+				{ headers: { authorization: "Bearer transport-a" } },
+			);
+			expect(
+				BrowserCapabilityProjectionV1Schema.parse(await available.json())
+					.status,
+			).toBe("available");
+			const replacement = h.app.request(
+				"/internal/runtime/v1/readiness",
+				post(
+					request(
+						browserDeclaration,
+						{
+							...browserBinding,
+							sessionId,
+						},
+						scope,
+					),
 				),
-			),
-		);
-		await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
-		const during = await h.app.request(
-			"/internal/runtime/v1/browser-capability?schemaVersion=1",
-			{ headers: { authorization: "Bearer transport-a" } },
-		);
-		expect(
-			BrowserCapabilityProjectionV1Schema.parse(await during.json()),
-		).toMatchObject({
-			status: "unavailable",
-			errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
-			retryable: true,
-		});
-		release?.({ ...caps, browser: browserProbe });
-		expect((await replacement).status).toBe(200);
-	});
+			);
+			await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+			const during = await h.app.request(
+				"/internal/runtime/v1/browser-capability?schemaVersion=1",
+				{ headers: { authorization: "Bearer transport-a" } },
+			);
+			expect(
+				BrowserCapabilityProjectionV1Schema.parse(await during.json()).status,
+			).toBe(expectedStatus);
+			release?.({ ...caps, browser: browserProbe });
+			expect((await replacement).status).toBe(200);
+		},
+	);
 	it("calls only the dedicated probe and leaves durable business state unchanged", async () => {
 		const probe = vi.fn(async () => caps);
 		const h = await harness(probe);

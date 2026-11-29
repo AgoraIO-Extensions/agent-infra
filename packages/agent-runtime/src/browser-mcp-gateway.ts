@@ -10,6 +10,7 @@ import type {
 } from "@modelcontextprotocol/sdk/types.js";
 import {
 	CallToolRequestSchema,
+	isInitializeRequest,
 	ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import {
@@ -25,11 +26,18 @@ import type {
 const maximumBodyBytes = 1_048_576;
 const maximumContentBytes = 16_384;
 const maximumContentItems = 64;
+// A client that exits without sending DELETE holds a slot until this execution finishes.
+const maximumSessionsPerExecution = 8;
 
 export interface BrowserMcpGatewayInputV1 {
 	readonly capability: BrowserCapabilityAvailableV1;
 	readonly context: RuntimeBrowserExecutionContextV1;
 	readonly executionId: string;
+	/** Only the Pi report workflow registers a workspace writer on this execution's listener. */
+	readonly writeReport?: (
+		args: Record<string, unknown>,
+		signal: AbortSignal,
+	) => Promise<string>;
 }
 
 export interface BrowserMcpGatewayV1 {
@@ -182,56 +190,97 @@ export async function createBrowserMcpGatewayV1(
 	if (!executeTool) throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	const descriptors = createCodexBrowserToolDescriptorsV1(input.capability);
 	if (!descriptors.length) throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
+	const tools = descriptors.map(mcpTool);
+	if (input.writeReport)
+		tools.push({
+			name: "write_report",
+			description:
+				"Create a new UTF-8 report in this conversation's workspace. Use a simple unique .txt filename and link it in the final answer using sandbox:filename.txt.",
+			inputSchema: {
+				type: "object",
+				required: ["path", "content"],
+				additionalProperties: false,
+				properties: {
+					path: {
+						type: "string",
+						pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\.txt$",
+					},
+					content: { type: "string", maxLength: 65536 },
+				},
+			},
+		});
 	const descriptorMap = new Map(
 		descriptors.map((descriptor) => [descriptor.name, descriptor]),
 	);
 	const token = randomBytes(32).toString("base64url");
-	const mcp = new Server(
-		{ name: "agent-infra-browser", version: "1" },
-		{ capabilities: { tools: {} } },
-	);
-	mcp.setRequestHandler(
-		ListToolsRequestSchema,
-		() =>
-			({
-				tools: descriptors.map(mcpTool),
-			}) satisfies ListToolsResult,
-	);
-	mcp.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-		const name = request.params.name;
-		const descriptor = descriptorMap.get(
-			name as CodexBrowserToolDescriptorV1["name"],
+	// Paseo starts independent Pi clients for its model catalog and its conversation.
+	// Each connection keeps its own MCP request IDs and cancellation state.
+	const sessions = new Map<string, StreamableHTTPServerTransport>();
+	let closed = false;
+	async function openSession() {
+		const id = randomUUID();
+		const transport = new StreamableHTTPServerTransport({
+			sessionIdGenerator: () => id,
+		});
+		const mcp = new Server(
+			{ name: "agent-infra-browser", version: "1" },
+			{ capabilities: { tools: {} } },
 		);
-		const args = request.params.arguments;
-		if (!descriptor || !isRecord(args)) return invalidResult();
+		mcp.setRequestHandler(
+			ListToolsRequestSchema,
+			() =>
+				({
+					tools,
+				}) satisfies ListToolsResult,
+		);
+		mcp.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+			const name = request.params.name;
+			const descriptor = descriptorMap.get(
+				name as CodexBrowserToolDescriptorV1["name"],
+			);
+			const args = request.params.arguments;
+			if (!isRecord(args)) return invalidResult();
+			try {
+				if (name === "write_report" && input.writeReport) {
+					const path = await input.writeReport(args, extra.signal);
+					return { content: [{ type: "text", text: path }] };
+				}
+				if (!descriptor) return invalidResult();
+				const revision = pageRevision(descriptor, args);
+				const toolRequest = {
+					tool: name,
+					arguments: args,
+					actionId: randomUUID(),
+					operationRef: randomUUID(),
+					attemptRef: randomUUID(),
+					binding: {
+						...input.context.binding,
+						executionId: input.executionId,
+						capabilityVersion: input.context.capabilityVersion,
+						pageRevision: revision,
+					},
+				};
+				return await executeBrowserMcpToolV1({
+					request: toolRequest,
+					signal: extra.signal,
+					executeTool,
+				});
+			} catch {
+				return invalidResult();
+			}
+		});
+		mcp.onclose = () => {
+			sessions.delete(id);
+		};
+		sessions.set(id, transport);
 		try {
-			const revision = pageRevision(descriptor, args);
-			const toolRequest = {
-				tool: name,
-				arguments: args,
-				actionId: randomUUID(),
-				operationRef: randomUUID(),
-				attemptRef: randomUUID(),
-				binding: {
-					...input.context.binding,
-					executionId: input.executionId,
-					capabilityVersion: input.context.capabilityVersion,
-					pageRevision: revision,
-				},
-			};
-			return await executeBrowserMcpToolV1({
-				request: toolRequest,
-				signal: extra.signal,
-				executeTool,
-			});
-		} catch {
-			return invalidResult();
+			await mcp.connect(transport);
+		} catch (error) {
+			sessions.delete(id);
+			throw error;
 		}
-	});
-	const transport = new StreamableHTTPServerTransport({
-		sessionIdGenerator: () => randomUUID(),
-	});
-	await mcp.connect(transport);
+		return transport;
+	}
 	const server = createServer(async (request, response) => {
 		if (request.url !== "/mcp") {
 			response.writeHead(404).end();
@@ -241,16 +290,53 @@ export async function createBrowserMcpGatewayV1(
 			response.writeHead(401).end();
 			return;
 		}
-		if (request.method === "POST") {
-			try {
-				const body = await readJsonBody(request);
-				await transport.handleRequest(request, response, body);
-			} catch {
-				if (!response.headersSent) response.writeHead(400).end();
+		try {
+			const body =
+				request.method === "POST" ? await readJsonBody(request) : undefined;
+			if (closed) {
+				response.writeHead(503).end();
+				return;
 			}
-			return;
+			const id = request.headers["mcp-session-id"];
+			if (id === undefined && isInitializeRequest(body)) {
+				if (sessions.size >= maximumSessionsPerExecution) {
+					response.writeHead(429).end();
+					return;
+				}
+				const transport = await openSession();
+				try {
+					await transport.handleRequest(request, response, body);
+				} finally {
+					// An invalid initialization never hands a session ID to its client.
+					if (!transport.sessionId) await transport.close();
+				}
+				return;
+			}
+			const transport = typeof id === "string" ? sessions.get(id) : undefined;
+			if (!transport) {
+				const missing = id === undefined;
+				response
+					.writeHead(missing ? 400 : 404, {
+						"content-type": "application/json",
+					})
+					.end(
+						JSON.stringify({
+							jsonrpc: "2.0",
+							id: null,
+							error: {
+								code: missing ? -32000 : -32001,
+								message: missing
+									? "A session ID is required"
+									: "Session not found",
+							},
+						}),
+					);
+				return;
+			}
+			await transport.handleRequest(request, response, body);
+		} catch {
+			if (!response.headersSent) response.writeHead(400).end();
 		}
-		await transport.handleRequest(request, response);
 	});
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", reject);
@@ -258,12 +344,9 @@ export async function createBrowserMcpGatewayV1(
 	});
 	const address = server.address();
 	if (!address || typeof address === "string") {
-		await transport.close().catch(() => {});
-		await mcp.close().catch(() => {});
 		server.close();
 		throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
 	}
-	let closed = false;
 	return {
 		server: {
 			type: "http",
@@ -274,9 +357,13 @@ export async function createBrowserMcpGatewayV1(
 		async close() {
 			if (closed) return;
 			closed = true;
-			await transport.close().catch(() => {});
-			await mcp.close().catch(() => {});
-			await new Promise<void>((resolve) => server.close(() => resolve()));
+			const closing = new Promise<void>((resolve) =>
+				server.close(() => resolve()),
+			);
+			await Promise.allSettled(
+				[...sessions.values()].map((peer) => peer.close()),
+			);
+			await closing;
 		},
 	};
 }

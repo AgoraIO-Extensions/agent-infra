@@ -206,6 +206,7 @@ if (
 				release: { type: "string" },
 				"workload-namespace": { type: "string" },
 				"history-namespace": { type: "string" },
+				"platform-session-placement": { type: "boolean" },
 				plan: { type: "string" },
 				apply: { type: "string" },
 				restore: { type: "string" },
@@ -230,7 +231,14 @@ if (
 				!(apply !== undefined && restore !== undefined),
 			"INVALID_ARGUMENTS",
 		);
-		const target = { release, workloadNamespace, historyNamespace };
+		const target: Target = {
+			release,
+			workloadNamespace,
+			historyNamespace,
+			...(values["platform-session-placement"]
+				? { platformSessionPlacement: true }
+				: {}),
+		};
 		const kubectl: Kubectl = (argv, input) => {
 			const result = spawnSync(
 				"kubectl",

@@ -216,3 +216,21 @@ export type WithdrawRequest = Parameters<
 export type WithdrawDecide = Parameters<
 	NonNullable<ConversationExecutionTransactionPortV1["executeWithdrawal"]>
 >[1];
+
+export async function personalRuntimeAdmissionAllowed(
+	tx: Transaction,
+	authority: {
+		agentId: string;
+		actorId: string;
+		channelId: string;
+		taskBoundary?: { principal: { kind: string } };
+	},
+	conversationId: string | undefined,
+	newExecution = false,
+) {
+	const [row] = await tx<{ allowed: boolean }[]>`
+		select platform.personal_runtime_admission_allowed(platform.current_personal_runtime(${authority.agentId}),
+			${authority.agentId},${authority.actorId},${authority.taskBoundary?.principal.kind ?? "user"},
+			${authority.channelId},${conversationId ?? null},${newExecution}) as allowed`;
+	return row?.allowed === true;
+}

@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { acceptOutcome } from "./production-deploy.ts";
+import {
+	deployedPreviewRevision,
+	restorePreviewMaterial,
+} from "./preview-installation.ts";
+import { installedPreviewRelease } from "./preview-release.ts";
+import { main as previewStatus, previewRun } from "./preview-status.ts";
+
+const namespace = "agent-infra-preview-p1";
+type Context = {
+	slot: { laneRoot: string; kubeconfig: string };
+	work: string;
+	env: NodeJS.ProcessEnv;
+	releaseFile: string;
+	kube: (args: string[], input?: string) => string;
+	command: (phase: string, ...args: string[]) => void;
+};
+export type PreviewAcceptance = ReturnType<typeof acceptOutcome>;
+
+function deployed(context: Context) {
+	const state = previewStatus("status", context.env);
+	assert(
+		"state" in state &&
+			state.state === "deployed" &&
+			state.revision &&
+			state.sourceSha &&
+			state.branchSha256 &&
+			state.sourceRun,
+		"PREVIEW_ACCEPT_SLOT_UNAVAILABLE",
+	);
+	assert(
+		deployedPreviewRevision(context.slot) === state.revision,
+		"PREVIEW_ACCEPT_REVISION_CHANGED",
+	);
+	return {
+		revision: state.revision,
+		sourceSha: state.sourceSha,
+		branchSha256: state.branchSha256,
+		sourceRun: state.sourceRun,
+	};
+}
+
+function receiptFrom(work: string) {
+	const dir = join(work, "state", "acceptance");
+	const entries = existsSync(dir)
+		? readdirSync(dir, { withFileTypes: true }).filter(
+				(e) => e.isDirectory() && e.name.startsWith("p1-task-"),
+			)
+		: [];
+	assert(entries.length === 1, "PREVIEW_ACCEPT_RECEIPT_UNAVAILABLE");
+	return readFileSync(join(dir, entries[0]!.name, "receipt.json"), "utf8");
+}
+
+const services = { deployed, restorePreviewMaterial, installedPreviewRelease };
+
+export function acceptPreview(context: Context, io = services) {
+	const { slot, work, env, releaseFile, kube, command } = context;
+	const state = io.deployed(context);
+	const installed = io.restorePreviewMaterial(slot).identity;
+	assert(installed, "PREVIEW_ACCEPT_INSTALLATION_MISSING");
+	const { runId: run, attempt } = previewRun(
+		env.GITHUB_RUN_ID,
+		env.GITHUB_RUN_ATTEMPT,
+	);
+	const expected = {
+		version: null,
+		sourceSha: state.sourceSha,
+		revision: state.revision,
+		run,
+		attempt,
+	};
+	io.installedPreviewRelease(releaseFile, state, env);
+	const inputs = JSON.parse(
+		readFileSync(
+			join(slot.laneRoot, ".secrets/p1/material/task-acceptance.json"),
+			"utf8",
+		),
+	);
+	assert(
+		inputs && typeof inputs === "object" && !Array.isArray(inputs),
+		"PREVIEW_ACCEPT_INPUT_REQUIRED",
+	);
+
+	// Reserve a fresh admission before POST. A failed runner can only resume the original Tasks.
+	const claimName = "preview-accept-" + run + "-started";
+	const ownerReferences = [
+		{
+			apiVersion: "v1",
+			kind: "Namespace",
+			name: namespace,
+			uid: installed.uid,
+		},
+	];
+	const secret = (name: string, data: Record<string, string>) =>
+		JSON.stringify({
+			apiVersion: "v1",
+			kind: "Secret",
+			metadata: { name, namespace, ownerReferences },
+			type: "Opaque",
+			immutable: true,
+			data,
+		});
+	const create = (body: string) =>
+		kube(["create", "-n", namespace, "-f", "-", "-o", "name"], body);
+	const claim = kube([
+		"get",
+		"secret",
+		claimName,
+		"-n",
+		namespace,
+		"--ignore-not-found",
+		"-o",
+		"json",
+	]);
+	if (claim) {
+		const saved = JSON.parse(claim);
+		const owner = saved.metadata?.ownerReferences;
+		assert(
+			saved.immutable === true &&
+				saved.type === "Opaque" &&
+				saved.metadata.name === claimName &&
+				saved.metadata.namespace === namespace &&
+				!saved.metadata.deletionTimestamp &&
+				Array.isArray(owner) &&
+				owner.length === 1 &&
+				owner[0].apiVersion === "v1" &&
+				owner[0].kind === "Namespace" &&
+				owner[0].name === namespace &&
+				owner[0].uid === installed.uid,
+			"PREVIEW_ACCEPT_CLAIM_INVALID",
+		);
+		const selected = JSON.parse(
+			Buffer.from(saved.data?.selection ?? "", "base64").toString("utf8"),
+		);
+		previewRun(selected.run, selected.attempt);
+		inputs.recheck = selected;
+	} else {
+		const selected = inputs.recheck ?? { run, attempt };
+		previewRun(selected.run, selected.attempt);
+		create(
+			secret(claimName, {
+				selection: Buffer.from(
+					JSON.stringify({ run: selected.run, attempt: selected.attempt }),
+				).toString("base64"),
+			}),
+		);
+	}
+
+	env.AGENT_INFRA_TASK_ACCEPTANCE_FILE = join(work, "task-input.json");
+	writeFileSync(env.AGENT_INFRA_TASK_ACCEPTANCE_FILE, JSON.stringify(inputs), {
+		flag: "wx",
+		mode: 0o600,
+	});
+	env.DEPLOY_COMMAND = "accept";
+	env.AGENT_INFRA_ACCEPTANCE_REVISION = String(state.revision);
+	env.AGENT_INFRA_PREVIEW_NAMESPACE_UID = installed.uid;
+	env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE = join(work, "admissions.json");
+	assert.deepEqual(
+		io.deployed(context),
+		state,
+		"PREVIEW_ACCEPT_REVISION_CHANGED",
+	);
+	const name = "preview-accept-" + run + "-" + attempt;
+	let evidenceUid: string | undefined;
+	if (!inputs.recheck) {
+		const pending = JSON.stringify({
+			apiVersion: "v1",
+			kind: "Secret",
+			type: "Opaque",
+			metadata: { name, namespace, ownerReferences },
+		});
+		const object = JSON.parse(
+			kube(["create", "-n", namespace, "-f", "-", "-o", "json"], pending),
+		);
+		assert(
+			typeof object.metadata?.uid === "string" &&
+				object.metadata.uid &&
+				kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === installed.uid,
+			"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
+		);
+		evidenceUid = object.metadata.uid;
+		env.AGENT_INFRA_PREVIEW_ADMISSION_CHECKPOINT = "true";
+		env.AGENT_INFRA_PREVIEW_ADMISSION_SECRET_UID = evidenceUid;
+	}
+	let succeeded = false;
+	try {
+		command("accept", "--task-api");
+		succeeded = true;
+	} catch {
+		// The private harness also writes a bounded receipt for business failures.
+	}
+	const raw = receiptFrom(work);
+	const receipt = JSON.parse(raw);
+	const outcome = acceptOutcome(receipt, expected);
+	assert.deepEqual(
+		io.deployed(context),
+		state,
+		"PREVIEW_ACCEPT_REVISION_CHANGED",
+	);
+	assert(
+		kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) ===
+			installed.uid,
+		"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
+	);
+	if (!inputs.recheck) {
+		assert(
+			receipt.kind === "agent-infra-hosted-task-accept" &&
+				receipt.sourceSha === expected.sourceSha &&
+				receipt.revision === expected.revision &&
+				receipt.run === run &&
+				receipt.attempt === attempt,
+			"PREVIEW_ACCEPT_RECEIPT_INVALID",
+		);
+		assert(
+			existsSync(env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE),
+			"PREVIEW_ACCEPT_ADMISSIONS_UNAVAILABLE",
+		);
+		// The harness updates this object after each admission. Seal the same UID at its latest version.
+		const object = JSON.parse(
+			kube(["get", "secret", name, "-n", namespace, "-o", "json"]),
+		);
+		assert(
+			evidenceUid &&
+				object.metadata?.uid === evidenceUid &&
+				object.metadata.resourceVersion &&
+				!object.metadata.deletionTimestamp,
+			"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
+		);
+		const sealed = {
+			apiVersion: "v1",
+			kind: "Secret",
+			type: "Opaque",
+			immutable: true,
+			metadata: {
+				name,
+				namespace,
+				ownerReferences,
+				uid: object.metadata.uid,
+				resourceVersion: object.metadata.resourceVersion,
+			},
+			data: {
+				...(object.data?.["checkpoint.json"] && {
+					"checkpoint.json": object.data["checkpoint.json"],
+				}),
+				"receipt.json": Buffer.from(raw).toString("base64"),
+				"tasks.json": readFileSync(
+					env.AGENT_INFRA_PREVIEW_ADMISSIONS_FILE,
+				).toString("base64"),
+			},
+		};
+		kube(
+			["replace", "-n", namespace, "-f", "-", "-o", "name"],
+			JSON.stringify(sealed),
+		);
+	}
+
+	outcome.passed = succeeded && outcome.passed;
+	return { revision: state.revision, sourceSha: state.sourceSha, outcome };
+}

@@ -16,7 +16,10 @@ export type ReadStandardBrowserRelease = (
 	sessionUserId?: string,
 ) => Promise<Extract<BrowserRelease, { kind: "standard" }>>;
 
-const denied = { kind: "standard", validUntil: 1 } as const;
+export const deniedStandardBrowserRelease = {
+	kind: "standard",
+	validUntil: 1,
+} as const;
 
 /** The deployment owns the role files. The Session owner comes from the persisted Sandbox. */
 export function createStandardBrowserReleaseAdmission(
@@ -41,7 +44,7 @@ export function createStandardBrowserReleaseAdmission(
 			namespace === "agent-infra" ||
 			!template.browserDeclaration
 		)
-			return denied;
+			return deniedStandardBrowserRelease;
 		try {
 			const scope = BrowserReleaseCandidateV1Schema.parse(
 				JSON.parse(
@@ -56,7 +59,7 @@ export function createStandardBrowserReleaseAdmission(
 				scope.validUntil <= now() ||
 				!scope.userIds.includes(sessionUserId)
 			)
-				return denied;
+				return deniedStandardBrowserRelease;
 			const release = browserConformanceRelease(
 				JSON.parse(
 					await readFile(
@@ -74,7 +77,7 @@ export function createStandardBrowserReleaseAdmission(
 				release.release.source.releaseRun !== scope.releaseRun ||
 				release.release.source.attempt !== scope.attempt
 			)
-				return denied;
+				return deniedStandardBrowserRelease;
 			const templateName =
 				binding.driver === "acp" ? "opencode" : binding.driver;
 			if (
@@ -82,14 +85,14 @@ export function createStandardBrowserReleaseAdmission(
 					templateName !== template.templateId) ||
 				release.imageDigests[templateName] !== template.imageDigest
 			)
-				return denied;
+				return deniedStandardBrowserRelease;
 			return {
 				kind: "standard",
 				validUntil: scope.validUntil,
 				candidateUserId: sessionUserId,
 			};
 		} catch {
-			return denied;
+			return deniedStandardBrowserRelease;
 		}
 	};
 }
