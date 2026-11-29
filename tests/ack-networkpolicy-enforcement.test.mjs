@@ -1189,7 +1189,8 @@ test("requires the rendered Session ECI admission rather than a RuntimeClass bra
 		"amd64",
 	);
 	assert.throws(
-		() => assertSessionEciAdmissionRenderedV1(historicalEci, "agent-infra", "acs"),
+		() =>
+			assertSessionEciAdmissionRenderedV1(historicalEci, "agent-infra", "acs"),
 		(error) => error.code === "SESSION_PLACEMENT_UNPROVEN",
 	);
 });
