@@ -7,6 +7,7 @@ import {
 	discoverRuntimeBrowserCapabilityV1,
 	requestCorePodAdmission,
 	selectProviderDeploymentBinding,
+	supportsPaseoSessionBrowser,
 } from "@agent-infra/agent-runtime";
 import {
 	type ApprovedConnectionConsumerTargetV1,
@@ -204,7 +205,7 @@ function usesPaseoSdkRuntime(modelProjection: unknown): boolean {
 	);
 }
 
-function piSdkBrowserTemplate(
+function sdkBrowserTemplate(
 	deployment: AgentWorkloadDesiredV1,
 	projection: unknown,
 ) {
@@ -212,7 +213,7 @@ function piSdkBrowserTemplate(
 	const modelBinding =
 		validateRuntimeModelProjectionV4(projection).standardTemplateBinding;
 	const browserDeclaration = deployment.runtimeManifest.capabilities?.browser;
-	return modelBinding.driver === "pi" && browserDeclaration
+	return supportsPaseoSessionBrowser(modelBinding.driver) && browserDeclaration
 		? {
 				templateId: modelBinding.templateId,
 				imageDigest: deployment.imageDigest,
@@ -489,11 +490,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						input.signal,
 					)),
 					workerId: signing.workerId,
-					...(piSdkBrowserTemplate(
+					...(sdkBrowserTemplate(
 						sourceDeployment,
 						controlSource.modelProjection,
 					)
-						? { piBrowserFacts: true as const }
+						? { sessionBrowserFacts: true as const }
 						: {}),
 					connectionConsumer,
 				};
@@ -515,7 +516,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					? state.verified?.deployment
 					: state.candidate.deployment,
 			);
-			const piBrowser = piSdkBrowserTemplate(
+			const sessionBrowser = sdkBrowserTemplate(
 				deployment,
 				input.purpose === "business"
 					? state.candidate.modelProjection
@@ -673,7 +674,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					(input.purpose === "business" &&
 						(maintenanceBinding ||
 							connectionDeliveryConfigured ||
-							piBrowser ||
+							sessionBrowser ||
 							sandboxResource.policy.podController !== undefined ||
 							sandboxResource.executorInstance !== undefined)) ||
 					requireSandboxObservation
@@ -765,7 +766,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					input.signal,
 				);
 				if (
-					piBrowser &&
+					sessionBrowser &&
 					input.purpose === "business" &&
 					sessionBrowserBinding &&
 					input.command === "turn.submit" &&
@@ -776,7 +777,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						state.candidate.configuration.source.kind === "standard" &&
 						workload.readStandardBrowserRelease
 							? await workload.readStandardBrowserRelease(
-									piBrowser,
+									sessionBrowser,
 									sessionUserId,
 								)
 							: deniedStandardBrowserRelease;
@@ -802,7 +803,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						const capability = discoverRuntimeBrowserCapabilityV1(
 							{ schemaVersion: 1 },
 							{
-								declaration: piBrowser.browserDeclaration,
+								declaration: sessionBrowser.browserDeclaration,
 								manifestDigest: deployment.imageDigest,
 								probe: evidence,
 							},
@@ -820,7 +821,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				}
 				return {
 					...target,
-					...(piBrowser ? { piBrowserFacts: true as const } : {}),
+					...(sessionBrowser ? { sessionBrowserFacts: true as const } : {}),
 					workerId: signing.workerId,
 					connectionConsumer,
 				};
@@ -1066,12 +1067,13 @@ export function createSessionSandboxResourceInputResolverV1(
 					}
 				: {}),
 			...(providerBinding &&
-			(!templateBinding.transport || templateBinding.driver === "pi")
+			(!templateBinding.transport ||
+				supportsPaseoSessionBrowser(templateBinding.driver))
 				? { providerBinding }
 				: {}),
 			driver: templateBinding.driver,
-			...(templateBinding.driver === "pi" &&
-			templateBinding.transport &&
+			...(templateBinding.transport &&
+			supportsPaseoSessionBrowser(templateBinding.driver) &&
 			deployment.runtimeManifest.capabilities?.browser
 				? { browserWorkloadRevision: deployment.workloadRevision }
 				: {}),
@@ -1273,6 +1275,7 @@ export function createSessionSandboxResourceInputResolverV1(
 				"principal" in binding &&
 					"channelId" in binding &&
 					desiredState === "running" &&
+					!trialBinding &&
 					runtime?.browserWorkloadRevision !== undefined &&
 					!deployment.workspaceSnapshots?.length,
 				Boolean(deployment.workspaceSnapshots?.length),
@@ -1286,7 +1289,7 @@ export function createSessionSandboxResourceInputResolverV1(
 			// V4-only: a static-key or missing projection fails before any write.
 			runtime:
 				runtime?.transport === "paseo-sdk-pod" && trialBinding
-					? { ...runtime, textOnly: true }
+					? { ...runtime, browserWorkloadRevision: undefined, textOnly: true }
 					: runtime,
 			connectionConsumerSnapshot: runtimeConnectionConsumerSnapshotForAgentV1(
 				connection.snapshot,
