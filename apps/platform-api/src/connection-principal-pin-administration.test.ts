@@ -200,7 +200,10 @@ async function seedInstallation(id: string, userId: string, agentId: string) {
 async function settleRevoke(id: string, outcome: "revoked" | "unknown") {
 	await sql`update platform.connection_manual_installations set revoke_state=${outcome}
 		where authorization_id=${id} and revoke_state='pending'`;
-	await sql`update platform.connection_installation_commands set status=${outcome === "revoked" ? "completed" : "unknown"}
+	// The synthetic historical delivery predates the Connection reader's observation.
+	await sql`update platform.connection_installation_commands
+		set status=${outcome === "revoked" ? "completed" : "unknown"},
+		created_at=clock_timestamp() - interval '2 minutes', updated_at=clock_timestamp() - interval '1 minute'
 		where authorization_id=${id} and command='revoke' and status='pending'`;
 }
 
@@ -548,11 +551,14 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 				// The callback acquired its lease after target selection and before the archive transaction.
 				await sql`update platform.connection_installation_authorizations
 				set binding=jsonb_set(binding,'{callback}',jsonb_build_object(
-					'status','sending','attemptId','original-callback',
+					'status','sending','attemptId','f33e54fb-41aa-44b8-80a5-7bb536178ad7',
 					'attemptExpiresAt',floor(extract(epoch from (clock_timestamp() + interval '1 minute'))*1000)::bigint))
 				where id='alice-on-a'`;
 				return verifiedRevocation(input, new Date().toISOString());
 			})
+			.mockImplementationOnce(async (input) =>
+				verifiedRevocation(input, new Date(Date.now() - 30_000).toISOString()),
+			)
 			.mockImplementation(async (input) =>
 				verifiedRevocation(input, new Date().toISOString()),
 			);
@@ -568,8 +574,10 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 				set binding=jsonb_set(binding,'{callback,attemptExpiresAt}',
 					to_jsonb(floor(extract(epoch from (clock_timestamp() - interval '1 second'))*1000)::bigint))
 				where id='alice-on-a'`;
+			// Even after expiry, a source observation from before the last possible callback is stale.
+			expect((await submit()).status).toBe(409);
 			expect((await submit()).status).toBe(200);
-			expect(source).toHaveBeenCalledTimes(2);
+			expect(source).toHaveBeenCalledTimes(3);
 			expect(
 				await sql`select authorization_id from platform.connection_historical_revocation_receipts`,
 			).toEqual([{ authorization_id: "alice-on-a" }]);
