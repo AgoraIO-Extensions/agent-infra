@@ -57,7 +57,6 @@ async function lockPersonalOperation(
 	const state = await ownedState(tx, claim);
 	if (
 		!state ||
-		claim.stopPending ||
 		claim.metadataRecovery ||
 		(claim.operation !== "conversation.turn.submit.v1" &&
 			claim.operation !== "conversation.turn.regenerate.v1")
@@ -265,6 +264,7 @@ export class ExternalServiceStore {
 			const { firstSubmit, sessionRef, workspaceCwd, state } =
 				await lockPersonalOperation(tx, claim);
 			if (firstSubmit) {
+				if (claim.stopPending) throw new PersonalRuntimeForbidden();
 				// Reserving the outbound call occupies this conversation. A lost reply
 				// leaves the same Execution unknown, so a reclaimed lease only queries.
 				const [reserved] = await tx`update platform.conversation_executions e

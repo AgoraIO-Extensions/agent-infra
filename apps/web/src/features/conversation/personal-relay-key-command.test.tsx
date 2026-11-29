@@ -117,3 +117,39 @@ it.each(
 		expect(result).not.toHaveProperty("message");
 	},
 );
+
+it("shows the supplier's scoped stop refusal without waiting for a cancellation", async () => {
+	const client = createClient({
+		baseUrl: "https://platform.example.test",
+		fetch: async () =>
+			Response.json(
+				{
+					schemaVersion: 1,
+					code: "ACTION_UNAVAILABLE",
+					retryable: false,
+					traceId: "trace-4442",
+					message: "The personal runtime cannot cancel an individual turn.",
+				},
+				{ status: 409 },
+			),
+	});
+	const result = await performConversationCommand(
+		{ kind: "stop", body: { schemaVersion: 1, targetExecutionId: "original" } },
+		{
+			agentId: "agent",
+			conversationId: "conversation",
+			executionId: "original",
+		},
+		"stop-4442",
+		client,
+		new AbortController().signal,
+	);
+	expect(result).toEqual({
+		kind: "rejected",
+		code: "ACTION_UNAVAILABLE",
+		retryable: false,
+		reason: "stop_unsupported",
+	});
+	render(<CommandNotice pending={false} result={result} />);
+	expect(screen.getByRole("alert").textContent).toContain("不支持按本轮停止");
+});

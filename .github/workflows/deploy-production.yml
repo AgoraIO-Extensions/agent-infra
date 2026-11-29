@@ -123,7 +123,7 @@ jobs:
       (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))
     runs-on: agent-infra-deploy
     environment: production
-    timeout-minutes: 120
+    timeout-minutes: 300
     env:
       # Abort a GitHub fetch that stalls below 100 KiB/s for 20 s so it is retried, instead of
       # hanging until the connection resets (observed from the cluster).

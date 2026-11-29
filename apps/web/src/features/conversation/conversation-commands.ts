@@ -99,7 +99,7 @@ export type ConversationCommandResult =
 	  }
 	| {
 			kind: "rejected";
-			reason?: "personal_relay_key_unavailable";
+			reason?: "personal_relay_key_unavailable" | "stop_unsupported";
 			code: PilotProtocolErrorV1["code"];
 			retryable: boolean;
 	  };
@@ -108,6 +108,7 @@ function failure(
 	status?: number,
 	error?: unknown,
 	messageCommand = false,
+	stopCommand = false,
 ): ConversationCommandResult {
 	const parsed = PilotProtocolErrorV1Schema.safeParse(error);
 	const code = parsed.success ? parsed.data.code : undefined;
@@ -130,6 +131,11 @@ function failure(
 		kind: "rejected",
 		code: parsed.data.code,
 		retryable: parsed.data.retryable,
+		...(stopCommand &&
+		status === 409 &&
+		parsed.data.code === "ACTION_UNAVAILABLE"
+			? { reason: "stop_unsupported" as const }
+			: {}),
 		...(messageCommand &&
 		status === 409 &&
 		parsed.data.code === "ACTION_UNAVAILABLE"
@@ -348,6 +354,7 @@ export async function performConversationCommand(
 				result.response?.status,
 				result.error,
 				command.kind === "message" || command.kind === "regenerate",
+				command.kind === "stop",
 			);
 		const expectedStatus =
 			command.kind === "create"
