@@ -256,3 +256,24 @@ it("gives the formal Codex SDK its fixed model policy and published AGENTS.md fa
 		"project_doc_fallback_filenames",
 	);
 });
+
+it("registers only selected read-only deployment folders in the native Codex catalog", async () => {
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "codex-skill-scan-")),
+	);
+	roots.push(root);
+	const home = join(root, "home");
+	const selected = join(root, "requests", randomUUID() + ".codex-skills");
+	await mkdir(home);
+	await mkdir(selected, { recursive: true });
+	await pod.selectCodexSkillRoot(home, selected, join(root, "requests"));
+	const managed = join(home, ".agents", "skills", "agent-infra-deployment");
+	expect(await realpath(managed)).toBe(selected);
+	await pod.selectCodexSkillRoot(home, undefined, join(root, "requests"));
+	await expect(realpath(managed)).rejects.toMatchObject({ code: "ENOENT" });
+	await mkdir(managed);
+	await expect(
+		pod.selectCodexSkillRoot(home, selected, join(root, "requests")),
+	).rejects.toThrow();
+	expect(await realpath(managed)).toBe(managed);
+});

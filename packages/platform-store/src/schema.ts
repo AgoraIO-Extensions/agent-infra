@@ -24,6 +24,7 @@ import {
 	wecomSetupSessions,
 } from "./schema-channels-files";
 import {
+	connectionHistoricalRevocationReceipts,
 	connectionInstallationAuthorizations,
 	connectionInstallationCommands,
 	connectionManualInstallations,
@@ -118,6 +119,7 @@ import {
 } from "./schema-workspace-snapshots";
 
 export {
+	connectionHistoricalRevocationReceipts,
 	connectionInstallationAuthorizations,
 	connectionInstallationCommands,
 	connectionManualInstallations,
@@ -266,6 +268,7 @@ export const platformInfrastructureTables = [
 	evaluationPolicies,
 	evaluationVersions,
 	taskFeedback,
+	connectionHistoricalRevocationReceipts,
 	connectionInstallationAuthorizations,
 	connectionInstallationCommands,
 	connectionManualInstallations,

@@ -22,6 +22,7 @@ import {
 	type ConnectionInstallationStoreV1,
 	type ConnectionInstallationTransactionV1,
 	captureConnectionConsumerRegistrationPolicyV1,
+	connectionInstallationCallbackLeaseMs,
 	isAgentAccessAllowedV1,
 	isTaskAuthorizationCurrentV1,
 	parseCurrentTaskUserV1,
@@ -680,7 +681,7 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 							'{callback,attemptId}', to_jsonb(${attemptId}::text), true
 						),
 						'{callback,attemptExpiresAt}',
-						to_jsonb(${manual ? sql`${databaseMilliseconds} + 15000` : sql`${now + 15_000}::bigint`}), true
+						to_jsonb(${manual ? sql`${databaseMilliseconds} + ${connectionInstallationCallbackLeaseMs}::bigint` : sql`${now + connectionInstallationCallbackLeaseMs}::bigint`}), true
 					), revision=revision+1, updated_at=clock_timestamp()
 					where id=${row.id}${
 						manual

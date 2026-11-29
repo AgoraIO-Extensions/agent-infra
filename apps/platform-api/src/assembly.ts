@@ -207,6 +207,7 @@ export interface PlatformApiAssemblyInput {
 			readonly gc?: WorkspaceSnapshotGcDeploymentV1;
 		};
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
+	readonly connectionHistoricalRevocationSource?: import("@agent-infra/platform-core").ConnectionHistoricalRevocationSourceV1;
 	readonly connectionInstallation?: {
 		readonly publicOrigin: string;
 		readonly manualInstallation?: import("@agent-infra/platform-store").ConnectionManualInstallationPolicyInputV1;
@@ -1738,6 +1739,8 @@ export function assemblePlatformApi(
 						identity: input.identity,
 						pins: createConnectionPrincipalPinAdministrationV1({
 							store: principalPinStore,
+							historicalRevocationSource:
+								input.connectionHistoricalRevocationSource,
 							resolveCurrentOperator: (userId) =>
 								resolveCurrentMaterialGrantActor(
 									input.identity,

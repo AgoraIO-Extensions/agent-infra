@@ -6,13 +6,15 @@ import {
 	mkdtemp,
 	readdir,
 	readFile,
+	readlink,
 	realpath,
 	rename,
 	rm,
+	symlink,
 	writeFile,
 } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -40,6 +42,7 @@ import { supportsPaseoSessionBrowser } from "./provider-registry.js";
 
 export const piPodPaths = {
 	requests: "/run/pi-requests",
+	codexSkills: "/run/codex-skill-catalog",
 	sockets: "/run/pi-sockets",
 	workspaces: "/var/lib/pi-workspaces",
 	state: "/var/lib/pi-state",
@@ -62,6 +65,7 @@ const requestSchema = z.strictObject({
 				.max(piPaseoBrowserOperations.length),
 		})
 		.optional(),
+	codexSkills: z.literal(true).optional(),
 	piSkills: z.literal(true).optional(),
 	piWorkspaceRead: z.literal(true).optional(),
 	piWorkspaceFiles: z.literal(true).optional(),
@@ -79,6 +83,7 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
+		(permit.codexSkills && (template !== "codex" || permit.textOnly)) ||
 		(permit.browser &&
 			(!supportsPaseoSessionBrowser(template) || permit.textOnly))
 	)
@@ -167,6 +172,35 @@ export async function piPodArguments(
 		]),
 		...(instructions ? ["--append-system-prompt", instructions] : []),
 	];
+}
+
+/** The private daemon can see only the Host-selected leaves in its separate, read-only catalog volume. */
+export async function selectCodexSkillRoot(
+	home: string,
+	selected: string | undefined,
+	catalog: string,
+) {
+	const parent = join(home, ".agents", "skills");
+	const link = join(parent, "agent-infra-deployment");
+	const allowed = (path: string) =>
+		dirname(path) === catalog &&
+		z.uuid().safeParse(basename(path, ".codex-skills")).success &&
+		path.endsWith(".codex-skills");
+	if (selected && !allowed(selected)) throw failure();
+	const existing = await lstat(link).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+	if (!selected && !existing) return;
+	await directory(join(home, ".agents"));
+	await directory(parent);
+	if (existing) {
+		if (!existing.isSymbolicLink() || !allowed(await readlink(link))) {
+			if (selected) throw failure();
+			return;
+		}
+		await rm(link);
+	}
+	if (selected) await symlink(selected, link, "dir");
 }
 
 export async function codexPodConfig(
@@ -377,6 +411,10 @@ async function connectIdleCompanion() {
 export async function openPiPodDaemon(input: {
 	textOnly?: boolean;
 	browser?: PiPaseoBrowserPermit;
+	codexSkills?: {
+		readonly ownerEntries: readonly { readonly path: string }[];
+		readonly conflictingNames: readonly string[];
+	};
 	piSkills?: boolean;
 	piWorkspaceRead?: boolean;
 	piWorkspaceFiles?: boolean;
@@ -398,6 +436,7 @@ export async function openPiPodDaemon(input: {
 		levels: input.levels,
 		...(input.textOnly ? { textOnly: true } : {}),
 		...(input.browser ? { browser: input.browser } : {}),
+		...(input.codexSkills ? { codexSkills: true } : {}),
 		...(input.piSkills ? { piSkills: true } : {}),
 		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
 		...(input.piWorkspaceFiles ? { piWorkspaceFiles: true } : {}),
@@ -412,7 +451,29 @@ export async function openPiPodDaemon(input: {
 	let ownedPermit: string | undefined;
 	const instructions = join(piPodPaths.requests, nonce + ".skills.md");
 	let ownsInstructions = false;
+	const codexDirectory = join(piPodPaths.codexSkills, nonce + ".codex-skills");
+	let ownsCodexDirectory = false;
+	const clearCodexDirectory = async () => {
+		if (ownsCodexDirectory)
+			await rm(codexDirectory, { recursive: true, force: true });
+	};
 	try {
+		if (input.codexSkills) {
+			await mkdir(codexDirectory, { mode: 0o700 });
+			ownsCodexDirectory = true;
+			for (const [index, entry] of input.codexSkills.ownerEntries.entries()) {
+				await symlink(
+					dirname(entry.path),
+					join(codexDirectory, String(index)),
+					"dir",
+				);
+			}
+			await writeFile(
+				join(codexDirectory, "conflicts.json"),
+				JSON.stringify(input.codexSkills.conflictingNames),
+				{ mode: 0o400, flag: "wx" },
+			);
+		}
 		if (permit.openCodeSkills) {
 			await writeFile(instructions, "", { mode: 0o400, flag: "wx" });
 			ownsInstructions = true;
@@ -438,6 +499,7 @@ export async function openPiPodDaemon(input: {
 			password,
 			exited,
 			close: async () => {
+				await clearCodexDirectory();
 				if (ownsInstructions) {
 					ownsInstructions = false;
 					await rm(instructions, { force: true });
@@ -458,6 +520,7 @@ export async function openPiPodDaemon(input: {
 		};
 	} catch {
 		socket.destroy();
+		await clearCodexDirectory();
 		if (ownsInstructions) await rm(instructions, { force: true });
 		throw failure();
 	} finally {
@@ -641,6 +704,19 @@ export async function runPaseoPodCompanion(
 					: {}),
 			};
 		} else if (template === "codex") {
+			const selected = permit.codexSkills
+				? join(piPodPaths.codexSkills, nonce + ".codex-skills")
+				: undefined;
+			await selectCodexSkillRoot(home, selected, piPodPaths.codexSkills);
+			const conflicts = selected
+				? z
+						.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,62}$/))
+						.parse(
+							JSON.parse(
+								await readFile(join(selected, "conflicts.json"), "utf8"),
+							),
+						)
+				: [];
 			if (permit.textOnly) await assertTextOnlyCodexStartup(home, cwd);
 			await writeFile(
 				join(home, "config.toml"),
@@ -654,6 +730,12 @@ export async function runPaseoPodCompanion(
 					...Object.entries(await codexPodConfig(Boolean(permit.textOnly))).map(
 						([name, value]) => `${name} = ${JSON.stringify(value)}`,
 					),
+					...(conflicts.length
+						? [
+								`skills.config = [${conflicts.map((name) => `{ name = ${JSON.stringify(name)}, enabled = false }`).join(", ")}]`,
+								`developer_instructions = ${JSON.stringify("Skill source conflicts: " + JSON.stringify(conflicts) + ". Report the source conflict when one of these Skills is requested.")}`,
+							]
+						: []),
 					"[model_providers.agent_infra]",
 					'name = "Agent Infra Active Model"',
 					`base_url = "http://127.0.0.1:${permit.proxyPort}"`,

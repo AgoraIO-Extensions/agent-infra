@@ -1,6 +1,13 @@
-import { ConnectionInstallationErrorV1 } from "@agent-infra/platform-core";
+import {
+	ConnectionInstallationErrorV1,
+	type ConnectionPrincipalPinAdministrationStoreV1,
+} from "@agent-infra/platform-core";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
+import {
+	archiveHistoricalRevocation,
+	readHistoricalRevocationTarget,
+} from "./connection-historical-revocation.js";
 import {
 	type ConnectionManualInstallationPolicyInputV1,
 	type ConnectionManualInstallationPolicyV1,
@@ -132,13 +139,43 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 		}
 	}
 
-	async #beforeCommit(input: ConnectionPrincipalPinAdministrationInputV1) {
+	async #beforeCommit(
+		input: Pick<ConnectionPrincipalPinAdministrationInputV1, "beforeCommit">,
+	) {
 		if (!input.beforeCommit) return;
 		try {
 			await input.beforeCommit();
 		} catch (error) {
 			throw new CommitVetoed(error);
 		}
+	}
+
+	async readRevocationTarget(authorizationId: string) {
+		if (!text(authorizationId))
+			throw new ConnectionInstallationErrorV1("invalid_input");
+		return this.#transaction((tx) =>
+			readHistoricalRevocationTarget(tx, authorizationId),
+		);
+	}
+
+	async archiveRevocation(
+		input: Parameters<
+			ConnectionPrincipalPinAdministrationStoreV1["archiveRevocation"]
+		>[0],
+	) {
+		if (
+			!text(input?.administratorId) ||
+			!text(input.requestId) ||
+			!text(input.traceId) ||
+			!text(input.target?.authorizationId) ||
+			typeof input.beforeCommit !== "function"
+		)
+			throw new ConnectionInstallationErrorV1("invalid_input");
+		return this.#transaction(async (tx) => {
+			const result = await archiveHistoricalRevocation(tx, input);
+			await this.#beforeCommit(input);
+			return result;
+		});
 	}
 
 	/** The user's pins, newest first, including released ones. */

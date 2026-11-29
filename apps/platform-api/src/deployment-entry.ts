@@ -87,6 +87,7 @@ const {
 	connectionInstallationsByAgent,
 	connectionInstallationsByAgentAndPrincipal,
 	connectionInstallationCallback,
+	connectionHistoricalRevocationSource,
 	connectionRegistrationOwnerRead,
 	applicationCredentialDelivery,
 	applicationCredentialMaterialDelivery,
@@ -111,6 +112,8 @@ const {
 
 const apiInput = {
 	...apiInputFromModule,
+	// §13.5.7: only the deployment's named record source can authenticate history.
+	connectionHistoricalRevocationSource,
 	readDeploymentBrowsers: createDeploymentBrowserReader(
 		configurationModule,
 		apiInputFromModule.templates ?? [],

@@ -1,5 +1,5 @@
 {
-  "id": "afb70a63-81b4-4e88-97db-368afc0304de",
+  "id": "b3d6c066-1730-493b-b672-86e645dfc421",
   "prevId": "d9c0309f-f434-4c3e-a1e3-fe279aadcb0c",
   "version": "7",
   "dialect": "postgresql",
@@ -1899,6 +1899,133 @@
         "connection_consumer_registration_failure": {
           "name": "connection_consumer_registration_failure",
           "value": "\"platform\".\"connection_consumer_registrations\".\"failure_code\" is null or \"platform\".\"connection_consumer_registrations\".\"failure_code\" ~ '^[A-Z][A-Z0-9_]{0,63}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.connection_historical_revocation_receipts": {
+      "name": "connection_historical_revocation_receipts",
+      "schema": "platform",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "authorization_id": {
+          "name": "authorization_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "command_id": {
+          "name": "command_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target": {
+          "name": "target",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence": {
+          "name": "evidence",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "administrator_id": {
+          "name": "administrator_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "connection_historical_revocation_install_unique": {
+          "name": "connection_historical_revocation_install_unique",
+          "columns": [
+            {
+              "expression": "authorization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "connection_historical_revocation_source_unique": {
+          "name": "connection_historical_revocation_source_unique",
+          "columns": [
+            {
+              "expression": "(\"evidence\"->>'sourceContract')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"evidence\"->>'sourceReference')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "connection_historical_revocation_install_fk": {
+          "name": "connection_historical_revocation_install_fk",
+          "tableFrom": "connection_historical_revocation_receipts",
+          "tableTo": "connection_manual_installations",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "authorization_id"
+          ],
+          "columnsTo": [
+            "authorization_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "connection_historical_revocation_command_fk": {
+          "name": "connection_historical_revocation_command_fk",
+          "tableFrom": "connection_historical_revocation_receipts",
+          "tableTo": "connection_installation_commands",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "command_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "connection_historical_revocation_binding": {
+          "name": "connection_historical_revocation_binding",
+          "value": "(\"platform\".\"connection_historical_revocation_receipts\".\"target\"->>'authorizationId'=\"platform\".\"connection_historical_revocation_receipts\".\"authorization_id\"\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"target\"->>'commandId'=\"platform\".\"connection_historical_revocation_receipts\".\"command_id\"\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"evidence\"->>'connectionAgentId'=\"platform\".\"connection_historical_revocation_receipts\".\"target\"->>'connectionAgentId'\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"evidence\"->>'registrationKeyHash'=\"platform\".\"connection_historical_revocation_receipts\".\"target\"->>'registrationKeyHash'\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"evidence\"->>'registrationState'='revoked'\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"evidence\"->>'clientState'='revoked'\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"evidence\"->>'instanceState'='revoked'\n\t\t\t\tand \"platform\".\"connection_historical_revocation_receipts\".\"evidence\"->'uniqueRegistrationBinding'='true'::jsonb) is true"
         }
       },
       "isRLSEnabled": false
@@ -4446,7 +4573,7 @@
         },
         "conversation_execution_key_binding": {
           "name": "conversation_execution_key_binding",
-          "value": "(\n\t\t\t\t\"platform\".\"conversation_executions\".\"execution_source\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_id\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_version\" IS NULL\n\t\t\t) OR (\n\t\t\t\t\"platform\".\"conversation_executions\".\"execution_source\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_id\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_version\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"execution_source\" in ('web', 'wecom', 'platform-api', 'eval')\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" in ('personal', 'agent-default')\n\t\t\t\tAND char_length(\"platform\".\"conversation_executions\".\"relay_key_subject_id\") > 0\n\t\t\t\tAND char_length(\"platform\".\"conversation_executions\".\"relay_key_id\") > 0\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_version\" between 1 and 9007199254740991\n\t\t\t\tAND ((\"platform\".\"conversation_executions\".\"execution_source\" = 'web' AND \"platform\".\"conversation_executions\".\"channel_id\" = 'web')\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'wecom' AND (\"platform\".\"conversation_executions\".\"channel_id\" = 'wecom'\n\t\t\t\t\t\tOR left(\"platform\".\"conversation_executions\".\"channel_id\", 10) = 'wecom_bot:'\n\t\t\t\t\t\tOR left(\"platform\".\"conversation_executions\".\"channel_id\", 10) = 'wecom_app:'))\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'platform-api' AND (\"platform\".\"conversation_executions\".\"channel_id\" = 'api'\n\t\t\t\t\t\tOR \"platform\".\"conversation_executions\".\"channel_id\" LIKE 'api:%'))\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'eval' AND \"platform\".\"conversation_executions\".\"channel_id\" = 'eval'))\n\t\t\t\tAND ((\"platform\".\"conversation_executions\".\"execution_source\" in ('web', 'wecom')\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" = 'personal'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" = \"platform\".\"conversation_executions\".\"actor_id\")\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'platform-api'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"principal_type\" = 'user'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" = 'personal'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" = \"platform\".\"conversation_executions\".\"actor_id\")\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" in ('platform-api', 'eval')\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" = 'agent-default'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" = \"platform\".\"conversation_executions\".\"agent_id\"))\n\t\t\t)"
+          "value": "(\n\t\t\t\t\"platform\".\"conversation_executions\".\"execution_source\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_id\" IS NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_version\" IS NULL\n\t\t\t) OR (\n\t\t\t\t\"platform\".\"conversation_executions\".\"execution_source\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_id\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_version\" IS NOT NULL\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"execution_source\" in ('web', 'wecom', 'platform-api', 'eval')\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" in ('personal', 'agent-default')\n\t\t\t\tAND char_length(\"platform\".\"conversation_executions\".\"relay_key_subject_id\") > 0\n\t\t\t\tAND char_length(\"platform\".\"conversation_executions\".\"relay_key_id\") > 0\n\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_version\" between 1 and 9007199254740991\n\t\t\t\tAND ((\"platform\".\"conversation_executions\".\"execution_source\" = 'web' AND \"platform\".\"conversation_executions\".\"channel_id\" = 'web')\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'wecom' AND (\"platform\".\"conversation_executions\".\"channel_id\" = 'wecom'\n\t\t\t\t\t\tOR left(\"platform\".\"conversation_executions\".\"channel_id\", 10) = 'wecom_bot:'\n\t\t\t\t\t\tOR left(\"platform\".\"conversation_executions\".\"channel_id\", 10) = 'wecom_app:'))\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'platform-api' AND (\"platform\".\"conversation_executions\".\"channel_id\" = 'api'\n\t\t\t\t\t\tOR \"platform\".\"conversation_executions\".\"channel_id\" LIKE 'api:%'))\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" = 'eval' AND \"platform\".\"conversation_executions\".\"channel_id\" = 'eval'))\n\t\t\t\tAND ((\"platform\".\"conversation_executions\".\"execution_source\" in ('web', 'wecom')\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" = 'personal'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" = \"platform\".\"conversation_executions\".\"actor_id\")\n\t\t\t\t\tOR (\"platform\".\"conversation_executions\".\"execution_source\" in ('platform-api', 'eval')\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_purpose\" = 'agent-default'\n\t\t\t\t\tAND \"platform\".\"conversation_executions\".\"relay_key_subject_id\" = \"platform\".\"conversation_executions\".\"agent_id\"))\n\t\t\t)"
         }
       },
       "isRLSEnabled": false

@@ -48,6 +48,7 @@ import {
 	lockConnectionManualAssociationForInstallationV1,
 	manualTemplateMatchesCurrentV1,
 	readConnectionManualInstallationFactsV1,
+	readLockedManualConsumers,
 } from "./connection-manual-installations.js";
 import {
 	connectionEmployeePinAllowsInstallationSql,
@@ -133,14 +134,14 @@ function installationSessionHolds(
 }
 
 /** The fixed template's Session binding, or a predicate that never holds. */
-function templateSessionHolds(template: unknown) {
+export function templateSessionHolds(template: unknown) {
 	if (!template) return sql`false`;
 	const fixed = ConnectionRegistrationTemplateV1Schema.parse(template);
 	return installationSessionHolds(fixed.reference, fixed.claim, fixed.target);
 }
 
 /** SQL predicate for when a manual command may be claimed, by its kind. */
-const eligible = sql`(
+export const connectionManualCommandEligibleSql = sql`(
 	(c.command = 'prepare' and a.status = 'preparing' and m.registration_state = 'pending' and m.supply_state in ('pending','confirmed'))
 	or (c.command = 'status' and a.status = 'preparing' and ((m.registration_state = 'unknown' and m.supply_state = 'confirmed')
 		or (m.registration_state = 'pending' and m.supply_state = 'unknown')))
@@ -414,7 +415,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				from platform.connection_installation_commands c
 				join platform.connection_installation_authorizations a on a.id = c.authorization_id
 				join platform.connection_manual_installations m on m.authorization_id = a.id
-				where c.status = 'pending' and c.attempt_id is null and ${eligible}
+				where c.status = 'pending' and c.attempt_id is null and ${connectionManualCommandEligibleSql}
 					and ${
 						executionIds.length === 0
 							? sql`true`
@@ -577,7 +578,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					updated_at=clock_timestamp()
 				from platform.connection_installation_authorizations a, platform.connection_manual_installations m
 				where c.id=${input.commandId} and c.status='pending' and c.attempt_id is null
-					and a.id=c.authorization_id and m.authorization_id=a.id and ${eligible}
+					and a.id=c.authorization_id and m.authorization_id=a.id and ${connectionManualCommandEligibleSql}
 					and ${installationSessionHolds(current.reference, current.claim, current.preparation)}
 					and not exists (select 1 from platform.connection_installation_commands prior
 						where prior.authorization_id = c.authorization_id and prior.created_at < c.created_at
@@ -1810,7 +1811,12 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				template,
 				row.registration_key as string,
 			);
-			await this.#lockConsumerSettlement(tx, row);
+			const verifiedConsumers = await readLockedManualConsumers(
+				tx,
+				row.agent_id as string,
+				Number(row.association_revision),
+				row.id as string,
+			);
 			const authorization = this.#authorization(row);
 			const current = row.associationLocked
 				? await this.#facts(
@@ -1838,7 +1844,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				row.status === "preparing" &&
 				row.registration_state === expectedState &&
 				command.delivery_digest !== null &&
-				(await this.#consumerConsistent(tx, row, receipt));
+				verifiedConsumers.every((consumer) => consumer === receipt.consumerId);
 			await lockEmployeeConnectionPins(tx, authorization.principal.id);
 			// Settle the original attempt once. Eligibility at this write decides whether
 			// to bind its known client or compensate it with the original key.
@@ -1923,32 +1929,6 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			`);
 			return "registered";
 		});
-	}
-
-	async #lockConsumerSettlement(tx: Transaction, row: Row) {
-		// Hold the association-wide lock until the receipt and its next command commit.
-		const lockScope = JSON.stringify([
-			"connection-manual-consumer",
-			row.agent_id,
-			Number(row.association_revision),
-		]);
-		await tx.execute(
-			sql`select pg_advisory_xact_lock(hashtextextended(${lockScope}, 0))`,
-		);
-	}
-
-	/** The actual Consumer is pinned by the first verified receipt of an association. */
-	async #consumerConsistent(
-		tx: Transaction,
-		row: Row,
-		receipt: ConnectionRegistrationReceiptV1,
-	) {
-		const others = await tx.execute(sql`
-			select distinct consumer_id from platform.connection_manual_installations
-			where agent_id=${row.agent_id as string} and association_revision=${Number(row.association_revision)}
-				and consumer_id is not null and authorization_id <> ${row.id as string}
-		`);
-		return others.every((entry) => entry.consumer_id === receipt.consumerId);
 	}
 
 	async #closeForCompensation(

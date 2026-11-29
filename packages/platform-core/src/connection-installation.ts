@@ -47,6 +47,8 @@ export interface ConnectionInstallationAuthorizationFactV1 {
 	readonly authorizationUrl?: string;
 	readonly callback?: ConnectionInstallationCallbackV1;
 }
+export const connectionInstallationCallbackLeaseMs = 15_000;
+
 export interface ConnectionInstallationCallbackV1 {
 	readonly stateHash: string;
 	readonly runtimeOrigin: string;

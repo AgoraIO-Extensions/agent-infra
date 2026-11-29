@@ -1,10 +1,18 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { connectionSystemAccessFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
+import {
+	connectionSystemAccessFingerprintV1,
+	resolveApprovedConnectionSystemAccessV1,
+} from "@agent-infra/contracts/connection-consumer-profile";
+import {
+	buildConnectionRegistrationTemplateV1,
+	connectionRegistrationTemplateDigestV1,
+} from "@agent-infra/contracts/runtime/connection-install-node";
 import type {
 	EmployeeAccount,
 	EmployeeIdentityDirectory,
 } from "@agent-infra/identity";
+import type { ConnectionHistoricalRevocationSourceV1 } from "@agent-infra/platform-core";
 import {
 	migratePlatformDatabase,
 	PostgresConnectionPrincipalPinAdministrationV1,
@@ -93,6 +101,7 @@ let rules: PostgresConnectionPrincipalPinAdministrationV1;
 /** The API assembled with or without the approved exception. */
 let assemble: (
 	manualInstallation: typeof policy | undefined,
+	historicalSource?: ConnectionHistoricalRevocationSourceV1,
 ) => PlatformApiAssembly;
 let account: EmployeeAccount | null;
 let disabled: boolean;
@@ -119,11 +128,61 @@ async function seedPin(id: string, userId: string, principalId: string) {
 
 /** A confirmed exception installation that holds a Connection client. */
 async function seedInstallation(id: string, userId: string, agentId: string) {
+	const registrationKey = `mi-${randomBytes(16).toString("hex")}`;
+	const access = resolveApprovedConnectionSystemAccessV1(
+		system,
+		systemApproval,
+	);
+	if (access.status !== "available") throw new Error("Invalid fixture");
+	const template = buildConnectionRegistrationTemplateV1({
+		access,
+		clientName: policy.clientName,
+		principal: { kind: "user", id: userId },
+		reference: {
+			executionId: "execution-a",
+			conversationId: "conversation-a",
+			agentId,
+			sessionGeneration: 1,
+		},
+		authorizationId: id,
+		confirmationRevision: "confirmation-r1",
+		expiresAt: Date.now() + 3_600_000,
+		association: { connectionAgentId: `connection-${agentId}`, revision: 1 },
+		claim: { owner: "worker-a", fence: 3 },
+		target: {
+			deploymentIdentity: "session-sandbox-v1/sandboxes/worker-a",
+			hostRef: "host-a",
+			sandboxId: "sandbox-a",
+			podUid: "pod-a",
+			sessionGeneration: 1,
+			resourceFence: 1,
+			runtimeOrigin: "https://sandbox-a.sandboxes.svc:3443/",
+		},
+		registrationKey,
+	});
+	const registration = template.registration;
+	const receipt = {
+		registrationKey,
+		clientName: registration.clientName,
+		status: "ACTIVE",
+		instanceStatus: "ACTIVE",
+		clientStatus: "ACTIVE",
+		consumerId: `consumer-${id}`,
+		clientId: `client-${id}`,
+		instanceId: `instance-${id}`,
+		principalId: null,
+		createdAt: new Date().toISOString(),
+		configFingerprint: registration.configFingerprint,
+		redirectUri: registration.redirectUri,
+		resource: registration.resource,
+		scope: registration.scope,
+		source: registration.source,
+	};
 	await sql`insert into platform.connection_installation_authorizations
 		(id, execution_id, user_id, confirmation_revision, binding, identity_revision,
 		 agent_authorization_revision, status, expires_at)
 		values (${id}, 'execution-a', ${userId}, 'confirmation-r1',
-			${sql.json({ principal: { kind: "user", id: userId }, reference: { executionId: "execution-a" } })},
+			${sql.json({ principal: template.principal, reference: template.reference })},
 			'identity-r1', 'agent-r1', 'confirmed', clock_timestamp() + interval '1 hour')`;
 	await sql`insert into platform.connection_manual_installations
 		(authorization_id, agent_id, user_id, execution_id, association_revision, connection_agent_id,
@@ -131,8 +190,8 @@ async function seedInstallation(id: string, userId: string, agentId: string) {
 		 supply_state, registration_state, receipt, consumer_id, client_id, instance_id, configuration,
 		 revoke_state, descriptor, descriptor_digest)
 		values (${id}, ${agentId}, ${userId}, 'execution-a', 1, ${`connection-${agentId}`},
-			${sql.json({})}, ${sql.json({})}, ${randomBytes(32).toString("hex")}, ${`mi-${randomBytes(16).toString("hex")}`},
-			${randomBytes(32).toString("hex")}, ${`supply-${id}`}, 'confirmed', 'registered', ${sql.json({})},
+			${sql.json({})}, ${sql.json(template)}, ${connectionRegistrationTemplateDigestV1(template)}, ${registrationKey},
+			${registration.registrationKeyHash}, ${`supply-${id}`}, 'confirmed', 'registered', ${sql.json(receipt)},
 			${`consumer-${id}`}, ${`client-${id}`}, ${`instance-${id}`}, ${sql.json({})}, 'not_required',
 			${sql.json({})}, ${randomBytes(32).toString("hex")})`;
 }
@@ -141,7 +200,10 @@ async function seedInstallation(id: string, userId: string, agentId: string) {
 async function settleRevoke(id: string, outcome: "revoked" | "unknown") {
 	await sql`update platform.connection_manual_installations set revoke_state=${outcome}
 		where authorization_id=${id} and revoke_state='pending'`;
-	await sql`update platform.connection_installation_commands set status=${outcome === "revoked" ? "completed" : "unknown"}
+	// The synthetic historical delivery predates the Connection reader's observation.
+	await sql`update platform.connection_installation_commands
+		set status=${outcome === "revoked" ? "completed" : "unknown"},
+		created_at=clock_timestamp() - interval '2 minutes', updated_at=clock_timestamp() - interval '1 minute'
 		where authorization_id=${id} and command='revoke' and status='pending'`;
 }
 
@@ -161,6 +223,7 @@ beforeEach(async () => {
 	disabled = false;
 	sessionLive = true;
 	currentByUserId.mockReset().mockImplementation(async () => account);
+	await sql`delete from platform.connection_historical_revocation_receipts`;
 	await sql`delete from platform.connection_principal_pin_receipts`;
 	await sql`delete from platform.connection_principal_pins`;
 	await sql`delete from platform.connection_manual_installations`;
@@ -199,7 +262,7 @@ beforeEach(async () => {
 	const unused = async (): Promise<never> => {
 		throw new Error("Unrelated adapter called");
 	};
-	assemble = (manualInstallation) =>
+	assemble = (manualInstallation, historicalSource) =>
 		assemblePlatformApi({
 			taskAdmissionPolicy: {
 				maximumWaitingTasksPerAgent: 2,
@@ -207,6 +270,7 @@ beforeEach(async () => {
 			},
 			databaseUrl: database.databaseUrl,
 			identity: browser.identityAdapter,
+			connectionHistoricalRevocationSource: historicalSource,
 			admissions: {
 				authorizationAdmission: { authorize: unused },
 				imageAdmission: { admitImage: unused },
@@ -260,8 +324,9 @@ function call(
 	path: string,
 	body?: unknown,
 	headers: Record<string, string> = {},
+	basePath = base,
 ) {
-	return fetch(`${baseUrl}${base}${path}`, {
+	return fetch(`${baseUrl}${basePath}${path}`, {
 		method: body === undefined ? "GET" : "POST",
 		headers: {
 			Cookie: `__Host-platform-session=${"a".repeat(43)}`,
@@ -271,6 +336,58 @@ function call(
 		},
 		...(body === undefined ? {} : { body: JSON.stringify(body) }),
 	});
+}
+
+function archive(sourceReference = "receipt-1", extra = {}, headers = {}) {
+	return call(
+		"/alice-on-a/revocation-receipt",
+		{ schemaVersion: 1, sourceReference, ...extra },
+		headers,
+		"/internal/platform/v1/connection-manual-installations",
+	);
+}
+
+function historicalReceiptEndpoint(
+	source: ConnectionHistoricalRevocationSourceV1,
+) {
+	const trusted = assemble(policy, source);
+	const app = createPlatformApp(trusted.dependencies);
+	const submit = () =>
+		app.request(
+			"/internal/platform/v1/connection-manual-installations/alice-on-a/revocation-receipt",
+			{
+				method: "POST",
+				headers: {
+					Cookie: `__Host-platform-session=${"a".repeat(43)}`,
+					Origin: origin,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					schemaVersion: 1,
+					sourceReference: "fixture-record-1",
+				}),
+			},
+		);
+	return { submit, close: () => trusted.close() };
+}
+
+function verifiedRevocation(
+	{
+		sourceReference,
+		target,
+	}: Parameters<ConnectionHistoricalRevocationSourceV1>[0],
+	observedAt: string,
+) {
+	return {
+		...target,
+		sourceReference,
+		sourceContract: "fixture-lifecycle-v1",
+		observedAt,
+		registrationState: "revoked",
+		clientState: "revoked",
+		instanceState: "revoked",
+		uniqueRegistrationBinding: true,
+	};
 }
 
 function release(pinId: string, expectedRuleRevision: number, extra = {}) {
@@ -363,6 +480,111 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 		expect((await state())[0]).toMatchObject({ releasing: false, audits: 0 });
 	});
 
+	it("requires a configured Connection record source for historical revocation", async () => {
+		const before = await state();
+		expect((await archive()).status).toBe(503);
+		expect(await state()).toEqual(before);
+	});
+
+	it("accepts only a source reference from a current administrator's own session", async () => {
+		const before = await state();
+		expect(
+			(await archive("https://connection.example.test/lifecycle")).status,
+		).toBe(400);
+		expect(
+			(await archive("receipt-1", { registrationState: "revoked" })).status,
+		).toBe(400);
+		expect((await archive("receipt-1", { userId: "alice" })).status).toBe(400);
+		expect(
+			(await archive("receipt-1", {}, { Authorization: "Bearer fixture" }))
+				.status,
+		).toBe(401);
+		expect(
+			(await archive("receipt-1", {}, { Origin: "https://other.example.test" }))
+				.status,
+		).toBe(401);
+		account = { ...admin, roles: ["employee"] };
+		expect((await archive()).status).toBe(403);
+		expect(await state()).toEqual(before);
+	});
+
+	it("archives one verified receipt once and vetoes writes when the operator changes during lookup", async () => {
+		expect((await release("pin-alice", 1)).status).toBe(200);
+		await settleRevoke("alice-on-a", "unknown");
+		const observedAt = new Date().toISOString();
+		let loseRole = true;
+		const { submit, close } = historicalReceiptEndpoint(async (input) => {
+			if (loseRole) account = { ...admin, roles: ["employee"] };
+			return verifiedRevocation(input, observedAt);
+		});
+		try {
+			expect((await submit()).status).toBe(401);
+			expect(
+				await sql`select id from platform.connection_historical_revocation_receipts`,
+			).toEqual([]);
+			account = admin;
+			loseRole = false;
+			const confirmed = await submit();
+			expect(confirmed.status).toBe(200);
+			const receipt = await confirmed.json();
+			expect(receipt).toEqual({
+				schemaVersion: 1,
+				receiptId: expect.any(String),
+			});
+			expect(await (await submit()).json()).toEqual(receipt);
+			expect(
+				await sql`select actor_id, target_id from platform.audit_events
+				where action='connection.installation.historical_revocation_archived'`,
+			).toEqual([{ actor_id: admin.userId, target_id: "alice-on-a" }]);
+			expect((await pins("alice"))[0]).toMatchObject({ released: false });
+		} finally {
+			await close();
+		}
+	});
+
+	it("waits for an in-flight OAuth callback before archiving the same historical receipt", async () => {
+		expect((await release("pin-alice", 1)).status).toBe(200);
+		await settleRevoke("alice-on-a", "unknown");
+		const source = vi.fn<ConnectionHistoricalRevocationSourceV1>();
+		source
+			.mockImplementationOnce(async (input) => {
+				// The callback acquired its lease after target selection and before the archive transaction.
+				await sql`update platform.connection_installation_authorizations
+				set binding=jsonb_set(binding,'{callback}',jsonb_build_object(
+					'status','sending','attemptId','f33e54fb-41aa-44b8-80a5-7bb536178ad7',
+					'attemptExpiresAt',floor(extract(epoch from (clock_timestamp() + interval '1 minute'))*1000)::bigint))
+				where id='alice-on-a'`;
+				return verifiedRevocation(input, new Date().toISOString());
+			})
+			.mockImplementationOnce(async (input) =>
+				verifiedRevocation(input, new Date(Date.now() - 30_000).toISOString()),
+			)
+			.mockImplementation(async (input) =>
+				verifiedRevocation(input, new Date().toISOString()),
+			);
+		const { submit, close } = historicalReceiptEndpoint(source);
+		try {
+			expect((await submit()).status).toBe(404);
+			expect((await submit()).status).toBe(404);
+			expect(source).toHaveBeenCalledTimes(1);
+			expect(
+				await sql`select id from platform.connection_historical_revocation_receipts`,
+			).toEqual([]);
+			await sql`update platform.connection_installation_authorizations
+				set binding=jsonb_set(binding,'{callback,attemptExpiresAt}',
+					to_jsonb(floor(extract(epoch from (clock_timestamp() - interval '1 second'))*1000)::bigint))
+				where id='alice-on-a'`;
+			// Even after expiry, a source observation from before the last possible callback is stale.
+			expect((await submit()).status).toBe(409);
+			expect((await submit()).status).toBe(200);
+			expect(source).toHaveBeenCalledTimes(3);
+			expect(
+				await sql`select authorization_id from platform.connection_historical_revocation_receipts`,
+			).toEqual([{ authorization_id: "alice-on-a" }]);
+		} finally {
+			await close();
+		}
+	});
 	it("records a verification and unpins only after every revoke of the user settles", async () => {
 		expect(await pins("alice")).toEqual([
 			{

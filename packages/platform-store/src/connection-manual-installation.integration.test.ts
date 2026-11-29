@@ -204,6 +204,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+	await client`delete from platform.connection_historical_revocation_receipts`;
 	await client`delete from platform.connection_manual_install_permits`;
 	await client`delete from platform.connection_principal_pin_receipts`;
 	await client`delete from platform.connection_principal_pins`;
@@ -5209,6 +5210,355 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 			),
 		).toEqual([]);
 	});
+
+	async function archiveRequest(
+		target: NonNullable<Awaited<ReturnType<typeof admin.readRevocationTarget>>>,
+	) {
+		const [clock] =
+			await client`select ceil(extract(epoch from clock_timestamp()) * 1000)::bigint as milliseconds`;
+		await vi.waitFor(() =>
+			expect(Date.now()).toBeGreaterThanOrEqual(Number(clock?.milliseconds)),
+		);
+		return {
+			target,
+			administratorId: "admin-1",
+			requestId: "request-archive",
+			traceId: "trace-archive",
+			beforeCommit: async () => {},
+			receipt: {
+				sourceReference: randomUUID(),
+				sourceContract: "lifecycle-v1",
+				observedAt: new Date().toISOString(),
+				connectionAgentId: target.connectionAgentId,
+				registrationKeyHash: target.registrationKeyHash,
+				consumerId: target.consumerId ?? "consumer-proven",
+				clientId: target.clientId ?? "client-proven",
+				instanceId: target.instanceId ?? "instance-proven",
+				registrationState: "revoked" as const,
+				clientState: "revoked" as const,
+				instanceState: "revoked" as const,
+				uniqueRegistrationBinding: true as const,
+			},
+		};
+	}
+
+	it.each(["delivered", "unknown"] as const)(
+		"archives only observations after the last possible settled or reclaimed callback (%s)",
+		async (status) => {
+			const { run, stateHash } = await mapFirstBegin();
+			const callback = await use.callback.claim({ stateHash, now: Date.now() });
+			if (!callback) throw new Error("missing original callback");
+			if (status === "delivered") {
+				expect(
+					await use.callback.settle({
+						stateHash,
+						attemptId: callback.attemptId,
+						now: Date.now(),
+						status,
+					}),
+				).toBe(true);
+			} else {
+				await client`update platform.connection_installation_authorizations
+					set binding=jsonb_set(binding,'{callback,attemptExpiresAt}',to_jsonb(1::bigint))
+					where id=${run.authorizationId}`;
+				expect(
+					await use.callback.claim({ stateHash, now: Date.now() }),
+				).toBeNull();
+			}
+			const [settled] =
+				await client`select binding #>> '{callback,status}' as status,
+				binding #>> '{callback,attemptExpiresAt}' as deadline, binding #>> '{callback,attemptId}' as attempt
+				from platform.connection_installation_authorizations where id=${run.authorizationId}`;
+			expect(settled).toEqual({ status, deadline: null, attempt: null });
+			await expireAlicePin();
+			await admin.requestRelease(record("overdue-fixture", 1));
+			await revoke({ flow: { run, suffix: "a", worker: "worker-a" } }, false);
+			// Older command history cannot establish the callback's last delivery.
+			await client`update platform.connection_installation_commands set
+				created_at=clock_timestamp()-interval '3 minutes', updated_at=clock_timestamp()-interval '2 minutes',
+				attempt_expires_at=case when attempt_expires_at is not null then clock_timestamp()-interval '1 minute' end
+				where authorization_id=${run.authorizationId}`;
+			const target = await admin.readRevocationTarget(run.authorizationId);
+			if (!target) throw new Error("missing original installation");
+			const request = await archiveRequest(target);
+			const [row] =
+				await client`select ceil(extract(epoch from updated_at)*1000)::bigint as updated
+				from platform.connection_installation_authorizations where id=${run.authorizationId}`;
+			const updated = Number(row?.updated);
+			const archiveAt = (millis: number) =>
+				admin.archiveRevocation({
+					...request,
+					receipt: {
+						...request.receipt,
+						observedAt: new Date(millis).toISOString(),
+					},
+				});
+			expect(await archiveAt(updated - 1)).toEqual({ outcome: "stale" });
+			const cutoff = status === "unknown" ? updated + 15_000 : updated;
+			if (status === "unknown")
+				expect(await archiveAt(updated)).toEqual({ outcome: "stale" });
+			await vi.waitFor(
+				() => expect(Date.now()).toBeGreaterThanOrEqual(cutoff),
+				{ timeout: 20_000, interval: 100 },
+			);
+			expect(await archiveAt(cutoff)).toMatchObject({ outcome: "recorded" });
+		},
+		30_000,
+	);
+
+	it.each(["superseded", "expired", "already closed"])(
+		"archives the lost registration only after its authority is gone (%s)",
+		async (mode) => {
+			const run = await prepareDelivered();
+			const id = run.authorizationId;
+			await manual.settleRegistration({
+				commandId: run.prepare.item.commandId,
+				attemptId: run.prepare.attemptId,
+				attemptOwner: "worker-a",
+				authorizationId: id,
+				command: "prepare",
+			});
+			expect(await admin.readRevocationTarget(id)).toBeNull();
+			await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where authorization_id=${id}`;
+			expect(await admin.readRevocationTarget(id)).toBeNull();
+			if (mode === "superseded") await reclaim();
+			if (mode === "expired")
+				await client`update platform.connection_installation_authorizations set expires_at=clock_timestamp() where id=${id}`;
+			if (mode === "already closed")
+				await client`update platform.connection_installation_authorizations set status='revoked' where id=${id}`;
+			const target = await admin.readRevocationTarget(id);
+			if (!target) throw new Error("missing original registration");
+			expect(target).toMatchObject({
+				command: "prepare",
+				commandId: run.prepare.item.commandId,
+				clientId: null,
+				instanceId: null,
+			});
+			await expireAlicePin();
+			await admin.requestRelease(record("overdue-fixture", 1));
+			await admin.sweep();
+			expect((await pinOf("alice"))?.released).toBe(false);
+			const request = await archiveRequest(target);
+			expect(
+				await admin.archiveRevocation({
+					...request,
+					target: {
+						...target,
+						installationRevision: target.installationRevision + 1,
+					},
+				}),
+			).toEqual({ outcome: "stale" });
+			expect(
+				await admin.archiveRevocation({
+					...request,
+					receipt: { ...request.receipt, registrationKeyHash: "0".repeat(64) },
+				}),
+			).toEqual({ outcome: "stale" });
+			expect(
+				await admin.archiveRevocation({
+					...request,
+					receipt: {
+						...request.receipt,
+						observedAt: "2001-01-01T00:00:00.000Z",
+					},
+				}),
+			).toEqual({ outcome: "stale" });
+			await expect(
+				admin.archiveRevocation({
+					...request,
+					beforeCommit: async () => {
+						throw new Error("role revoked");
+					},
+				}),
+			).rejects.toThrow("role revoked");
+			expect(
+				await client`select id from platform.connection_historical_revocation_receipts where authorization_id=${id}`,
+			).toHaveLength(0);
+			expect(await admin.readRevocationTarget(id)).toEqual(target);
+			const results = await Promise.all([
+				admin.archiveRevocation(request),
+				admin.archiveRevocation(request),
+			]);
+			expect(results[0]?.outcome).toBe("recorded");
+			expect(results[1]).toEqual(results[0]);
+			expect(
+				await admin.archiveRevocation({
+					...request,
+					receipt: { ...request.receipt, instanceId: "different-instance" },
+				}),
+			).toEqual({ outcome: "stale" });
+			expect(
+				await client`select status from platform.connection_installation_commands where id=${target.commandId}`,
+			).toEqual([{ status: "unknown" }]);
+			expect(
+				await client`select actor_id from platform.audit_events where action='connection.installation.historical_revocation_archived' and target_id=${id}`,
+			).toEqual([{ actor_id: "admin-1" }]);
+			expect(await manual.listPending(16, ["execution-a"])).toHaveLength(0);
+			await admin.sweep();
+			expect((await pinOf("alice"))?.released).toBe(true);
+		},
+		60_000,
+	);
+
+	it("keeps a closed unknown registration pending during another claimable or in-flight delivery", async () => {
+		const run = await prepareDelivered();
+		await manual.settleRegistration({
+			commandId: run.prepare.item.commandId,
+			attemptId: run.prepare.attemptId,
+			attemptOwner: "worker-a",
+			authorizationId: run.authorizationId,
+			command: "prepare",
+		});
+		await client`update platform.connection_installation_commands set attempt_expires_at=now()-interval '1 second' where id=${run.prepare.item.commandId}`;
+		await client`update platform.connection_installation_authorizations set status='revoked' where id=${run.authorizationId}`;
+		const target = await admin.readRevocationTarget(run.authorizationId);
+		if (!target) throw new Error("missing historical registration");
+		const request = await archiveRequest(target);
+		await client`insert into platform.connection_installation_commands (id, authorization_id, command, idempotency_key, request_digest, status)
+			values ('pending-revoke', ${target.authorizationId}, 'revoke', ${`manual-revoke:${target.authorizationId}`}, ${"a".repeat(64)}, 'pending')`;
+		await client`update platform.connection_manual_installations set revoke_state='pending' where authorization_id=${target.authorizationId}`;
+		expect(await manual.listPending(1, ["execution-a"])).toMatchObject([
+			{ commandId: "pending-revoke" },
+		]);
+		expect(await admin.archiveRevocation(request)).toEqual({
+			outcome: "not_found",
+		});
+		const claimed = await manual.claim({
+			commandId: "pending-revoke",
+			attemptId: "other-attempt",
+			attemptOwner: "worker-a",
+		});
+		expect(claimed).not.toBeNull();
+		expect(await admin.archiveRevocation(request)).toEqual({
+			outcome: "not_found",
+		});
+		expect(
+			await client`select id from platform.connection_historical_revocation_receipts`,
+		).toHaveLength(0);
+	});
+
+	it("binds a lost registration to the Consumer already settled for that association", async () => {
+		const lost = await prepareDelivered();
+		await manual.settleRegistration({
+			commandId: lost.prepare.item.commandId,
+			attemptId: lost.prepare.attemptId,
+			attemptOwner: "worker-a",
+			authorizationId: lost.authorizationId,
+			command: "prepare",
+		});
+		await reclaim();
+		await client`update platform.connection_installation_commands set attempt_expires_at=now()-interval '1 second' where id=${lost.prepare.item.commandId}`;
+		const previous = await admin.readRevocationTarget(lost.authorizationId);
+		if (!previous) throw new Error("missing lost registration");
+		expect(previous.consumerId).toBeNull();
+		const other = await prepareDelivered("bob", "bob", "worker-b");
+		expect(
+			await settlePrepared(other, { consumerId: "settled-consumer" }),
+		).toBe("registered");
+		const stale = await archiveRequest(previous);
+		expect(await admin.archiveRevocation(stale)).toEqual({ outcome: "stale" });
+		const target = await admin.readRevocationTarget(lost.authorizationId);
+		if (!target) throw new Error("missing Consumer binding");
+		expect(target.consumerId).toBe("settled-consumer");
+		const request = await archiveRequest(target);
+		expect(
+			await admin.archiveRevocation({
+				...request,
+				receipt: { ...request.receipt, consumerId: "different-consumer" },
+			}),
+		).toEqual({ outcome: "stale" });
+		expect(await admin.archiveRevocation(request)).toMatchObject({
+			outcome: "recorded",
+		});
+	});
+
+	it("archives an Owner-disconnected registered installation against its completed prepare without sending a revoke", async () => {
+		const first = await pinned();
+		const second = await pinned("alice", "b");
+		await finish(first);
+		await finish(second);
+		const original = first.flow.run;
+		expect(
+			await associations.execute((tx) => tx.deleteManual("agent-a", 1)),
+		).toBe(true);
+		expect(await installation(first)).toMatchObject({
+			status: "revoked",
+			revoke_state: "unknown",
+			revoke: null,
+		});
+		const target = await admin.readRevocationTarget(original.authorizationId);
+		if (!target) throw new Error("missing original registration");
+		expect(target).toMatchObject({
+			command: "prepare",
+			commandStatus: "completed",
+			commandId: original.prepare.item.commandId,
+		});
+		const request = await archiveRequest(target);
+		const pin = await pinOf("alice");
+		await admin.requestRelease(record(pin?.id, 1));
+		expect(await admin.archiveRevocation(request)).toMatchObject({
+			outcome: "recorded",
+		});
+		expect(await installation(first)).toMatchObject({
+			status: "revoked",
+			revoke_state: "unknown",
+			revoke: null,
+		});
+		expect(
+			await client`select status from platform.connection_installation_commands where id=${target.commandId}`,
+		).toEqual([{ status: "completed" }]);
+		await admin.sweep();
+		expect((await pinOf("alice"))?.released).toBe(false);
+		expect(await revoke(second)).toBe("revoked");
+		await admin.sweep();
+		expect((await pinOf("alice"))?.released).toBe(true);
+	}, 60_000);
+
+	it("archives the retired installation once and releases only after every original revoke is settled", async () => {
+		const aliceA = await pinned();
+		const aliceB = await pinned("alice", "b");
+		await finish(aliceA);
+		await finish(aliceB);
+		const pin = await pinOf("alice");
+		await admin.requestRelease(record(pin?.id, 1));
+		await revoke(aliceA, false);
+		await revoke(aliceB, false);
+		await client`update platform.connection_installation_commands set attempt_expires_at=clock_timestamp()-interval '1 second' where command='revoke'`;
+		const firstSource = randomUUID();
+		for (const installed of [aliceA, aliceB]) {
+			const target = await admin.readRevocationTarget(
+				installed.flow.run.authorizationId,
+			);
+			if (!target?.consumerId || !target.clientId || !target.instanceId)
+				throw new Error("missing retirement target");
+			const request = await archiveRequest(target);
+			if (installed === aliceA) request.receipt.sourceReference = firstSource;
+			else
+				expect(
+					await admin.archiveRevocation({
+						...request,
+						receipt: { ...request.receipt, sourceReference: firstSource },
+					}),
+				).toEqual({ outcome: "stale" });
+			expect(
+				await admin.archiveRevocation({
+					...request,
+					receipt: {
+						...request.receipt,
+						consumerId: "different-user-consumer",
+					},
+				}),
+			).toEqual({ outcome: "stale" });
+			const first = await admin.archiveRevocation(request);
+			expect(first.outcome).toBe("recorded");
+			expect(await admin.archiveRevocation(request)).toEqual(first);
+			expect(await installation(installed)).toMatchObject({
+				revoke_state: "unknown",
+			});
+			await admin.sweep();
+			expect((await pinOf("alice"))?.released).toBe(installed === aliceB);
+		}
+	}, 60_000);
 
 	it("suspends the holder on a uniqueness conflict and resumes it on a consistent record (item 4)", async () => {
 		const alice = await pinned();

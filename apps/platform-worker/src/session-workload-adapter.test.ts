@@ -540,6 +540,7 @@ it("isolates the SDK Codex companion from Host Secrets and native executor bindi
 	const serviceToken = required(allocation.runtime).serviceToken;
 	const target: SessionSandboxAllocationV1 = {
 		...allocation,
+		maintenanceView: true,
 		runtime: {
 			...required(allocation.runtime),
 			transport: "paseo-sdk-pod",
@@ -557,6 +558,23 @@ it("isolates the SDK Codex companion from Host Secrets and native executor bindi
 	const pod = required(await client.read<V1Pod>("Pod", target.podName));
 	const host = required(pod.spec?.containers[0]);
 	const companion = required(pod.spec?.containers[1]);
+	const view = {
+		name: "deployment-view",
+		mountPath: "/opt/agent/deployment-view/published/files",
+		subPath: target.sandboxId + "/codex-project",
+		readOnly: true,
+	};
+	expect(host.volumeMounts).toContainEqual(view);
+	expect(companion.volumeMounts).toContainEqual(view);
+	expect(host.env).toContainEqual({
+		name: "AGENT_INFRA_CODEX_PROJECT_INSTRUCTIONS",
+		value: "true",
+	});
+	expect(companion.volumeMounts).toContainEqual({
+		name: "codex-skill-catalog",
+		mountPath: "/run/codex-skill-catalog",
+		readOnly: true,
+	});
 	expect(companion.env).toEqual([
 		{ name: "AGENT_INFRA_PASEO_PROVIDER", value: "codex" },
 	]);
