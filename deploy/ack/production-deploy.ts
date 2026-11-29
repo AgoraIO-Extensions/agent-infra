@@ -116,7 +116,11 @@ export const writes = (command: Command) => command === "deploy" || command === 
 /** Selected App source supplies migration journals and release verification packages. */
 export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
 	const build = ["diff", "deploy", "verify"].includes(command);
-	return { checkout: build || ["accept", "rollback"].includes(command), build };
+	return { checkout: build || ["accept", "rollback"].includes(command), build: build || command === "rollback" };
+}
+
+export function sourceCheckoutSha(command: Command, releaseSha: string, publicSha?: string): string {
+	return command === "rollback" && sha40.test(publicSha ?? "") ? publicSha ?? releaseSha : releaseSha;
 }
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
@@ -743,7 +747,9 @@ function connect(context: Context): void {
 
 	const needs = sourceNeeds(context.inputs.command);
 	if (!needs.checkout) return;
-	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), sourceSha, context.source]);
+	// Rollback gates validate the currently trusted enforcement code even when the target release predates it.
+	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
+	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.

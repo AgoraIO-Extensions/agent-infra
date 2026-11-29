@@ -19,8 +19,12 @@ afterEach(async () => {
 	vi.useRealTimers();
 });
 
-it("keeps Connection credentials in Host while serving an ACP MCP bridge", async () => {
-	const fixture = await standardMcpFixture();
+it("keeps credentials in Host and binds each ACP call to its own Connection response", async () => {
+	let callId: string | undefined = "connection-call-first";
+	const fixture = await standardMcpFixture(undefined, "execute_action", () => ({
+		content: [{ type: "text", text: "written" }],
+		structuredContent: { status: "COMPLETED", callId },
+	}));
 	const facts: Extract<RuntimeOperationFactV2, { kind: "tool" }>[] = [];
 	const client = await StandardMcpClient.open(
 		{
@@ -61,48 +65,55 @@ it("keeps Connection credentials in Host while serving an ACP MCP bridge", async
 		isError: false,
 		content: [{ type: "text", text: expect.stringContaining("written") }],
 	});
-	expect(facts.map((fact) => fact.phase)).toEqual([
-		"intent",
-		"started",
-		"completed",
-	]);
-	expect(
-		facts.every(
-			(fact) =>
-				(typeof fact.rpcRequestId === "string" ||
-					typeof fact.rpcRequestId === "number") &&
-				/^[a-f0-9]{64}$/.test(fact.requestDigest ?? ""),
-		),
-	).toBe(true);
+	callId = undefined;
+	await peer.callTool({
+		name,
+		arguments: { text: "connection-call-first" },
+	});
+	const missing = {
+		serviceRef: "connection-fixture",
+		verification: "unverified",
+		consumerId: "platform",
+		instanceRef: "instance-a",
+		credentialRevision: "r1",
+		reason: "record_unavailable",
+	};
 	expect(facts.map((fact) => fact.connection)).toEqual([
+		missing,
+		missing,
 		{
-			serviceRef: "connection-fixture",
-			verification: "unverified",
-			consumerId: "platform",
-			instanceRef: "instance-a",
-			credentialRevision: "r1",
-			reason: "record_unavailable",
+			...missing,
+			reason: "response_unconfirmed",
+			callRef: "connection-call-first",
 		},
-		{
-			serviceRef: "connection-fixture",
-			verification: "unverified",
-			consumerId: "platform",
-			instanceRef: "instance-a",
-			credentialRevision: "r1",
-			reason: "record_unavailable",
-		},
-		{
-			serviceRef: "connection-fixture",
-			verification: "unverified",
-			consumerId: "platform",
-			instanceRef: "instance-a",
-			credentialRevision: "r1",
-			reason: "record_unavailable",
-		},
+		missing,
+		missing,
+		missing,
 	]);
+	expect(facts[0]?.attemptRef).not.toBe(facts[3]?.attemptRef);
+	expect(facts[0]?.operationRef).not.toBe(facts[3]?.operationRef);
+	for (const attempt of [facts.slice(0, 3), facts.slice(3)]) {
+		expect(attempt.map((fact) => fact.phase)).toEqual([
+			"intent",
+			"started",
+			"completed",
+		]);
+		const [intent] = attempt;
+		if (!intent) throw new Error("missing tool intent");
+		expect(typeof intent.rpcRequestId).toMatch(/^(string|number)$/);
+		expect(intent.requestDigest).toMatch(/^[a-f0-9]{64}$/);
+		for (const fact of attempt.slice(1)) {
+			expect(fact).toMatchObject({
+				operationRef: intent.operationRef,
+				attemptRef: intent.attemptRef,
+				requestDigest: intent.requestDigest,
+				rpcRequestId: intent.rpcRequestId,
+			});
+		}
+	}
 	expect(
 		fixture.trace.filter((entry) => entry.method === "tools/call"),
-	).toHaveLength(1);
+	).toHaveLength(2);
 	expect(JSON.stringify(result)).not.toContain(token);
 	await peer.close();
 });

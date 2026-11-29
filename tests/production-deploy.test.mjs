@@ -32,6 +32,7 @@ import {
 	kubeconfig,
 	parseInputs,
 	planApproval,
+	sourceCheckoutSha,
 	sourceNeeds,
 	summaryMarkdown,
 } from "../deploy/ack/production-deploy.ts";
@@ -110,8 +111,15 @@ test("source checkout and build cover the cache evaluator in plan and apply", ()
 	});
 	assert.deepEqual(sourceNeeds("rollback"), {
 		checkout: true,
-		build: false,
+		build: true,
 	});
+});
+
+test("rollback uses the trusted public source when the release source predates the gate", () => {
+	const publicSha = "d".repeat(40);
+	assert.equal(sourceCheckoutSha("rollback", sourceSha, publicSha), publicSha);
+	assert.equal(sourceCheckoutSha("deploy", sourceSha, publicSha), sourceSha);
+	assert.equal(sourceCheckoutSha("rollback", sourceSha), sourceSha);
 });
 
 test("approval: rollback always, deploy on gate reasons, re-checked at apply", () => {
@@ -740,7 +748,8 @@ if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
     touch ${JSON.stringify(join(root, "metadata-read"))}
   fi; printf '%s' '${JSON.stringify([{ artifacts: ["published-indexes", "published-platform-indexes"].map((stem, index) => ({ id: index + 1, name: `${stem}-${sourceSha}-1`, expired: false, size_in_bytes: 1000 })) }])}' ;;
 *"per_page=1") printf '%s' '${JSON.stringify({ workflow_runs: [publicationRun()] })}' ;;
-*"git/commits/"*) printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
+*"git/commits/${executorSha}") printf '%s' '{"sha":"${executorSha}","tree":{"sha":"${executorTree}"},"verification":{"verified":false}}' ;;
+*"git/commits/${sourceSha}") printf '%s' '{"sha":"${sourceSha}","tree":{"sha":"${sourceSha}"},"verification":{"verified":false}}' ;;
 *"git/ref/tags/"*) printf '%s' '{"object":{"type":"commit","sha":"${sourceSha}"}}' ;;
 *"compare/"*) printf '%s' '{"status":"ahead"}' ;;
 *"workflows/publish-images.yml/runs"*) printf '%s' '${JSON.stringify([{ workflow_runs: publication ? [publicationRun()] : [] }])}' ;;
@@ -750,7 +759,8 @@ esac`,
 	stub(
 		"git",
 		`case "$1" in
-  rev-parse) echo ${sourceSha} ;;
+  fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
+  rev-parse) cat ${JSON.stringify(join(root, "checked-out-source"))} ;;
   ls-remote) printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}" ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
