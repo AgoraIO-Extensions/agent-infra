@@ -201,6 +201,11 @@ const config = {os: "linux", architecture: scenario === "wrong-platform" ? "arm6
     schemaVersion:1, interactionMode:"platform-adapter", protocol:"acp", service:{port:8080}, health:{path:"/healthz"}, capabilities:{browser:manifestBrowser}
   }), "agent-infra.lockfile-sha256": scenario === "wrong lock label" ? "other" : "${hash("candidate lock bytes").slice(7)}", "org.opencontainers.image.revision": scenario === "wrong-sha" ? "b".repeat(40) : sha}
 }};
+if (scenario === "duplicate manifest metadata") {
+  const labels = config.config.Labels;
+  const label = "io.agora.agent.runtime.manifest";
+  labels[label] = labels[label].replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1');
+}
 const built = path.join(__dirname, "published");
 const stdin = fs.readFileSync(0, "utf8");
 const tokenKeys = Object.keys(env).filter(key => /TOKEN/.test(key) || env[key].includes("synthetic-"));
@@ -362,6 +367,16 @@ for (const template of ["pi", "claude", "opencode"]) {
 		);
 	});
 }
+test("a browser preview requires an unambiguous raw OCI manifest label", (t) => {
+	const result = run(t, "duplicate manifest metadata", {
+		image: "agent-runtime-pi",
+		context: { STANDARD_BROWSER_DECLARATION: JSON.stringify(browser) },
+		manifestBrowser: browser,
+	});
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /PREVIEW_BROWSER_MANIFEST_MISMATCH/);
+});
+
 test("an omitted declaration or a Codex image rejects an unexpected OCI browser capability", (t) => {
 	for (const image of ["agent-runtime-pi", "agent-runtime-codex"]) {
 		const result = run(t, "fresh", {

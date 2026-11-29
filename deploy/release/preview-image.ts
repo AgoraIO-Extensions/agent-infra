@@ -24,7 +24,6 @@ export async function preparePreviewImage(env: NodeJS.ProcessEnv) {
 	const browser = declaration ? JSON.parse(declaration) : undefined;
 	const browserDeclarationSha256 = declaration ? sha256(declaration) : undefined;
 	// Only the protected executor's schema is imported; the candidate image is inspected as data.
-	const admission = declaration ? (await import("../../packages/contracts/src/workload/runtime-manifest.ts")).RuntimeManifestBrowserAdmissionV1Schema : undefined;
 	if (declaration) {
 		const { BrowserCapabilityDeclarationV1Schema } = await import("../../packages/contracts/src/runtime/browser-capability.ts");
 		if (!BrowserCapabilityDeclarationV1Schema.safeParse(browser).success) throw new Error("PREVIEW_BROWSER_DECLARATION_INVALID");
@@ -92,9 +91,16 @@ export async function preparePreviewImage(env: NodeJS.ProcessEnv) {
 			throw new Error("PREVIEW_IMAGE_SOURCE_MISMATCH");
 		if (template) {
 			const labels = metadata.config?.Labels;
-			const manifest = JSON.parse(labels?.["io.agora.agent.runtime.manifest"] ?? "null");
-			if (!manifest || labels["io.agora.agent.standard-template"] !== template ||
-				!isDeepStrictEqual(manifest.capabilities?.browser, browser) || (admission && !admission.safeParse(manifest).success))
+			const raw = labels?.["io.agora.agent.runtime.manifest"];
+			let manifest;
+			try {
+				manifest = declaration
+					? (await import("../../packages/contracts/src/workload/registry.ts")).parseRuntimeManifestLabelV1(raw).runtimeManifest
+					: JSON.parse(raw);
+			} catch {
+				throw new Error("PREVIEW_BROWSER_MANIFEST_MISMATCH");
+			}
+			if (!manifest || labels["io.agora.agent.standard-template"] !== template || !isDeepStrictEqual(manifest.capabilities?.browser, browser))
 				throw new Error("PREVIEW_BROWSER_MANIFEST_MISMATCH");
 		}
 		writeFileSync(join(env.RUNNER_TEMP, "preview-image.json"), JSON.stringify({ sourceSha, name: image, digest, source, browserDeclarationSha256, status: reuse ? "present" : "published" }) + "\n");

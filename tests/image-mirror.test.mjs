@@ -226,11 +226,15 @@ test("mirror requires the declaration from the plan on each eligible template", 
 	const image = (template) =>
 		artifacts.get(`preview-agent-runtime-${template}-${sha}-1`);
 	source.browserDeclarationSha256 = binding;
+	source.previewSlot = "p1";
 	await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/);
 	for (const template of ["pi", "claude", "opencode"]) {
 		image(template).browserDeclarationSha256 = binding;
 	}
-	assert.equal((await plan()).sourceSha, sha);
+	assert.equal((await plan()).previewSlot, "p1");
+	delete source.previewSlot;
+	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/);
+	source.previewSlot = "p1";
 	image("codex").browserDeclarationSha256 = binding;
 	await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/);
 	delete image("codex").browserDeclarationSha256;
