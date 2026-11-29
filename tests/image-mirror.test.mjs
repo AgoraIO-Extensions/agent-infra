@@ -202,6 +202,23 @@ function previewFixture(...attempts) {
 	return { replies, artifacts, imageReceipt, downloads, plan };
 }
 
+test("mirror requires a supported slot title and a source receipt for precisely that slot", async () => {
+	const { replies, artifacts, plan } = previewFixture(allJobs(1));
+	const metadata = replies.get(runPath + "/attempts/1");
+	const source = artifacts.get("preview-source-1");
+	for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
+		metadata.display_title = "preview-images | " + slot;
+		source.slot = slot;
+		assert.equal((await plan()).sourceSha, sha);
+	}
+	for (const invalid of ["p1", ["p5"]]) {
+		source.slot = invalid;
+		await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/);
+	}
+	metadata.display_title = "preview-images | p6";
+	await assert.rejects(plan, /MIRROR_RUN_UNTRUSTED/);
+});
+
 test("uses the canonical workflow ID and endpoint attempt for qualified REST paths and jobs without run_attempt", async () => {
 	const first = allJobs(1);
 	const second = [{ ...first[0], id: 400 }, job("build (web)", 2)];
