@@ -12,7 +12,10 @@ import {
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
 import { PaseoTransport } from "./paseo-transport.js";
+import { piDeploymentFiles } from "./pi-tools.js";
+import { openPublishedDeploymentSkills } from "./published-deployment-skills.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
+import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
 
 export interface PaseoCodexRuntimeOption {
 	readonly modelOptionId: string;
@@ -24,6 +27,8 @@ export interface PaseoCodexRuntimeOption {
 
 export interface PaseoCodexRuntimeOptions {
 	readonly textOnly?: boolean;
+	readonly deploymentSkillScope?: string;
+	readonly skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 	readonly authorizeInitialModelAction?: RuntimeExternalActionAuthorizer;
 	readonly authorizeModelAction: RuntimeExternalActionAuthorizer;
 	readonly path: string;
@@ -210,7 +215,35 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 				}
 			};
 			try {
+				const reference = session.connectionReference;
+				const selected =
+					options.deploymentSkillScope && reference && !options.textOnly
+						? await openPublishedDeploymentSkills({
+								root: piDeploymentFiles,
+								scope: options.deploymentSkillScope,
+								sessionScope: `${reference.agentId}:${reference.conversationId}`,
+								hub: options.skillDirectory,
+								// System entries shipped by the pinned Codex 0.153.0 binary (skills/list).
+								bundledNames: [
+									"imagegen",
+									"openai-docs",
+									"plugin-creator",
+									"review-agent",
+									"skill-creator",
+									"skill-installer",
+								],
+							})
+						: undefined;
 				daemon = await openPiPodDaemon({
+					...(selected &&
+					(selected.entries.length || selected.conflictingNames.length)
+						? {
+								codexSkills: {
+									ownerEntries: selected.entries,
+									conflictingNames: selected.conflictingNames,
+								},
+							}
+						: {}),
 					textOnly: options.textOnly,
 					sessionRef: session.runtimeSessionRef,
 					model,

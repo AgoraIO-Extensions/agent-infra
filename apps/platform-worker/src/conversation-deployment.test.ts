@@ -295,7 +295,8 @@ it.each([
 		const pod = f.resources.get(`Pod/${f.claim.sandbox.resourceName}`) as
 			| V1Pod
 			| undefined;
-		const projected = native || templateId === "opencode";
+		const projected =
+			native || templateId === "opencode" || templateId === "codex";
 		const nativeCodex = native && templateId === "codex";
 		expect(nativeProject).toBe(projected ? templateId : undefined);
 		expect(
@@ -343,7 +344,7 @@ it.each([
 				? "/opt/agent/deployment-view/published/files"
 				: "/opt/agent/deployment-view",
 			subPath: projected
-				? `${f.claim.sandbox.sandboxId}/opencode-project`
+				? `${f.claim.sandbox.sandboxId}/${templateId}-project`
 				: f.claim.sandbox.sandboxId,
 			readOnly: true,
 		};

@@ -15,6 +15,7 @@ import {
 	codexSessionExecutorBindingDigestV1,
 	createCodexSessionExecutorBindingV1,
 	issueExecutorStartIdentityV1,
+	piPodPaths,
 	providerEvidenceEnv,
 	providerImageEnv,
 	requestCorePodAdmission,
@@ -318,7 +319,10 @@ export function nativeProjectTemplate(
 	if (runtime?.driver === "claude" && runtime.transport === undefined)
 		return "claude";
 	if (runtime?.driver === "pi" && runtime.transport === undefined) return "pi";
-	if (runtime?.driver === "codex" && runtime.transport === undefined)
+	if (
+		runtime?.driver === "codex" &&
+		(runtime.transport === undefined || runtime.transport === "paseo-sdk-pod")
+	)
 		return "codex";
 	return undefined;
 }
@@ -1560,7 +1564,7 @@ function renderSessionSandboxResourcesV1(
 				: allocation.sandboxId,
 			readOnly: true,
 		};
-		if (nativeProject === "codex") {
+		if (nativeProject === "codex" && !companion) {
 			mount.mountPath = codexDeploymentProjectDirectory(
 				codexConversationKey({
 					agentId: allocation.agentId,
@@ -1571,15 +1575,33 @@ function renderSessionSandboxResourcesV1(
 			codexProjectMount = mount;
 		}
 		consumer.volumeMounts.push(mount);
-		if (nativeProject === "opencode" && companion) {
+		if (
+			(nativeProject === "opencode" || nativeProject === "codex") &&
+			companion
+		) {
 			if (!companion.volumeMounts) throw new WorkloadKubernetesError("policy");
 			companion.volumeMounts.push({ ...mount });
 		}
-		if (nativeProject && nativeProject !== "codex")
+		if (nativeProject && (nativeProject !== "codex" || companion))
 			consumer.env?.push({
 				name: `AGENT_INFRA_${nativeProject.toUpperCase()}_PROJECT_INSTRUCTIONS`,
 				value: "true",
 			});
+		if (nativeProject === "codex" && companion) {
+			if (!host?.volumeMounts || !companion.volumeMounts)
+				throw new WorkloadKubernetesError("policy");
+			// The native scanner sees this private catalog separately from the launch credentials.
+			const catalog = {
+				name: "codex-skill-catalog",
+				mountPath: piPodPaths.codexSkills,
+			};
+			host.volumeMounts.push(catalog);
+			companion.volumeMounts.push({ ...catalog, readOnly: true });
+			pod.spec.volumes.push({
+				name: catalog.name,
+				emptyDir: { medium: "Memory", sizeLimit: "1Mi" },
+			});
+		}
 		if (allocation.runtime?.driver === "pi" && companion) {
 			if (!host?.volumeMounts) throw new WorkloadKubernetesError("policy");
 			host.volumeMounts.push({ ...mount });
