@@ -136,10 +136,8 @@ it.each(["cold", "restored", "disconnect"] as const)(
 					},
 				}),
 			).rejects.toBe(boundary);
-			expect(initial).toHaveBeenCalledTimes(nativeId ? 0 : 1);
-			expect(ordinary).toHaveBeenCalledTimes(
-				{ cold: 1, restored: 2, disconnect: 0 }[scenario],
-			);
+			expect(initial).toHaveBeenCalledTimes(1);
+			expect(ordinary).toHaveBeenCalledTimes(scenario === "disconnect" ? 0 : 1);
 		} finally {
 			await driver.close();
 		}

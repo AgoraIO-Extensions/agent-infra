@@ -187,31 +187,38 @@ function validatePreviewDeployment(errors, preview) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
   const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
     (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped'))";
-  const canWrite = "!cancelled() && " + guarded + " && ";
+  const enabled = "(inputs.slot || 'p1') == 'p1'";
+  const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
   const oidcOnly = {"id-token": "write"};
   const kubectlSetup = [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
-  const statusStep = {name: "Read p1 status or check access", env: {...oidcEnv, PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
+  const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
-    command: {description: "Action for p1", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
+    slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
+    command: {description: "Preview action", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},
     confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
+    replace: {description: "Clear p1 data before deploying a different branch", type: "boolean", default: false},
     check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false},
   };
   const {jobs, ...schedule} = preview ?? {};
-  if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | p1 | ${{ inputs.command }}",
+  if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}",
     on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
-      group: "${{ inputs.command == 'status' && format('status-preview-p1-{0}', github.run_id) || 'deploy-preview-p1' }}", "cancel-in-progress": false,
+      group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}", "cancel-in-progress": false,
     }}) ||
-    Object.keys(jobs ?? {}).sort().join() !== "apply,prepare,publish_inputs,status")
+    Object.keys(jobs ?? {}).sort().join() !== "apply,prepare,publish_inputs,status,unavailable")
     errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
+  if (!isDeepStrictEqual(jobs?.unavailable, {
+    if: guarded + " && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'", "runs-on": "ubuntu-24.04", permissions: {},
+    steps: [{name: "Reject writes to a slot pending activation", run: "echo 'Preview slot is not enabled for deployment, acceptance or destruction.' >&2\nexit 1\n"}],
+  })) errors.push("Preview writes to an inactive slot must fail without credentials");
   if (!isDeepStrictEqual(jobs?.status, {
     if: guarded + " && inputs.command == 'status'", "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 10,
     permissions: oidcOnly, steps: [...kubectlSetup, statusStep],
   })) errors.push("Preview status must use the fixed read-only entry from trusted protected main");
   if (!isDeepStrictEqual(jobs?.prepare, {
-    if: guarded + " && inputs.command == 'deploy'", "runs-on": "ubuntu-24.04", "timeout-minutes": 110,
+    if: guarded + " && " + enabled + " && inputs.command == 'deploy'", "runs-on": "ubuntu-24.04", "timeout-minutes": 110,
     permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}"},
     steps: [
       {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
@@ -424,7 +431,10 @@ export function validateWorkflowDocuments(workflows) {
     sameObject(step.with, {name, path, "if-no-files-found": "error"});
   const planInputs = preview?.on?.workflow_dispatch?.inputs ?? {};
   if (Object.keys(preview?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,source_sha" ||
+      preview["run-name"] !== "preview-images | ${{ inputs.slot || 'p1' }}" ||
+      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,slot,source_sha" ||
+      !sameObject(planInputs.slot && { type: planInputs.slot.type, required: planInputs.slot.required, default: planInputs.slot.default, options: planInputs.slot.options },
+        { type: "choice", required: true, default: "p1", options: ["p1", "p2", "p3", "p4", "p5"] }) ||
       ["branch", "source_sha"].some((name) => planInputs[name]?.type !== "string" || planInputs[name]?.required !== true) ||
       ["parent_run_id", "parent_attempt"].some((name) => planInputs[name]?.type !== "string" || (planInputs[name]?.required ?? false) !== false || planInputs[name]?.default !== undefined) ||
       !sameObject(preview?.permissions, {contents: "read"}) ||

@@ -1,8 +1,14 @@
 name: Prepare preview images
-run-name: preview-images | p1
+run-name: preview-images | ${{ inputs.slot || 'p1' }}
 on:
   workflow_dispatch:
     inputs:
+      slot:
+        description: Preview slot for the source receipt
+        type: choice
+        required: true
+        default: p1
+        options: [p1, p2, p3, p4, p5]
       branch:
         description: Branch name in this repository
         type: string

@@ -52,7 +52,8 @@ const names = [
 	"agent-infra-directory",
 	"agent-infra-postgres",
 ];
-function run(t, state, cli = false) {
+function run(t, state, cli = false, slot = undefined) {
+	const target = slot ? "agent-infra-preview-" + slot : ns;
 	const dir = mkdtempSync(join(tmpdir(), "preview-status-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const bin = join(dir, "kubectl");
@@ -69,15 +70,15 @@ if (cfg.users[0].user.as || !cfg.users[0].user.exec.args[0].endsWith("github-oid
 const req=args.slice(args.indexOf("get")+1).join(" ");
 fs.appendFileSync(process.env.RUNNER_TEMP + "/calls", req + "\\n");
 let data;
-if (req.startsWith("namespace ${ns} ")) {
+if (req.startsWith("namespace ${target} ")) {
   data=state.namespace; if (Object.hasOwn(state, "nextNamespace")) {state.namespace=state.nextNamespace; delete state.nextNamespace;fs.writeFileSync(file, JSON.stringify(state));}
 }
 else if (req.includes("secret preview-slot-status")) {
   data=state.secret; if (Object.hasOwn(state, "nextSecret")) {state.secret=state.nextSecret; delete state.nextSecret;fs.writeFileSync(file, JSON.stringify(state));}
-} else if (req.startsWith("--raw /apis/apps/v1/namespaces/${ns}/")) {
+} else if (req.startsWith("--raw /apis/apps/v1/namespaces/${target}/")) {
  const [,kind,name]=req.match(/(deployments|statefulsets)\\/([^/]+)\\/status$/) || [];
  if (!state.names.includes(name) || state.workloadError) process.exit(8);
- data={metadata:{name,namespace:"${ns}",generation:2},spec:{replicas:2},status:{observedGeneration:state.stale ? 1 : 2,readyReplicas:1},internal:"PRIVATE-CANARY"};
+ data={metadata:{name,namespace:"${target}",generation:2},spec:{replicas:2},status:{observedGeneration:state.stale ? 1 : 2,readyReplicas:1},internal:"PRIVATE-CANARY"};
 } else process.exit(9);
 if (data === "forbidden") {console.error("PRIVATE-CANARY"); process.exit(1);}
 if (data) console.log(JSON.stringify(data));
@@ -89,6 +90,7 @@ if (data) console.log(JSON.stringify(data));
 		PATH: `${dir}:${process.env.PATH}`,
 		RUNNER_TEMP: dir,
 		KUBERNETES_OIDC_AUDIENCE: "test-audience",
+		...(slot ? { PREVIEW_SLOT: slot } : {}),
 		GITHUB_STEP_SUMMARY: join(dir, "summary"),
 	};
 	if (cli) {
@@ -119,6 +121,31 @@ test("a missing p1 namespace is the only empty slot and needs one named read", (
 	const { result, calls } = run(t, {});
 	assert.deepEqual(result, { slot: "p1", state: "empty" });
 	assert.equal(calls.length, 1);
+});
+test("status reads only the selected slot and rejects a differently labelled namespace", (t) => {
+	for (const slot of ["p2", "p3", "p4", "p5"]) {
+		const target = "agent-infra-preview-" + slot;
+		const live = structuredClone(namespace);
+		live.metadata.name = target;
+		live.metadata.labels["agent-infra.agora.io/environment"] = slot;
+		const marker = structuredClone(secret);
+		marker.metadata.namespace = target;
+		const { result, calls } = run(
+			t,
+			{ namespace: live, secret: marker, names },
+			false,
+			slot,
+		);
+		assert.equal(result.slot, slot);
+		assert.equal(result.state, "deployed");
+		assert.equal(result.revision, 6);
+		assert(calls.every((call) => call.includes(target)));
+	}
+	assert.throws(
+		() => run(t, { namespace, secret, names }, false, "p2"),
+		/STATUS_UNAVAILABLE/,
+	);
+	assert.throws(() => run(t, {}, false, "prod"), /PREVIEW_SLOT_INVALID/);
 });
 test("status reports the deployed source, active revision and live ready replica counts without raw data", (t) => {
 	const { result, calls } = run(t, { namespace, secret, names });

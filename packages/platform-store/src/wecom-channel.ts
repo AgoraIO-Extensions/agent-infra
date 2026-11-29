@@ -200,6 +200,7 @@ function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
 	return sql`r.delivery_status='pending' and r.acceptance_status='accepted'
       and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
       and e.status in ('submitted','processing','unknown')
+      and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
       and not exists (
         select 1 from platform.wecom_receipts later
         where later.execution_id=r.execution_id and later.acceptance_status='accepted'
@@ -1516,6 +1517,7 @@ export class PostgresWecomChannelV1
 				update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1
 				from platform.conversation_executions e, platform.wecom_connections w
 				where r.id=${candidate.receiptId} and r.reply_handle=${candidate.replyHandle}
+					and r.actor_id=${candidate.actorId} and r.scope=${sql.json({ ...candidate.scope })}
 					and e.execution_id=r.execution_id and w.bot_id=r.connection_bot_id
         and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
         and ${progressReceiptEligible(sql, holderId)}
@@ -1552,7 +1554,7 @@ export class PostgresWecomChannelV1
 			const rows =
 				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and exists (
     select 1 from platform.agents a join platform.agent_applications m on m.agent_id=a.id join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
-    where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and m.service_availability='ready' and c.configuration->>'channelRevision'=${claim.channelRevision}
+    where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=wecom_receipts.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
    ) returning id`;
 			if (rows.length) {
 				for (const [ordinal, file] of media.entries())

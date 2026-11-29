@@ -406,3 +406,167 @@ test("live ownership preserves original owners across interrupted preparation an
 	);
 	assert.equal(writes.length, 2);
 });
+
+test("production handoff omits the named pair only after checking every retained revision against live placement", () => {
+	const releaseName = "agent-infra";
+	const production = {
+		release: releaseName,
+		workloadNamespace: releaseName,
+		historyNamespace: "agent-infra-helm-history",
+		platformSessionPlacement: true as const,
+	};
+	const apiVersion = "admissionregistration.k8s.io/v1";
+	const name = "agent-infra-session-eci";
+	const labels = {
+		"app.kubernetes.io/name": releaseName,
+		"app.kubernetes.io/managed-by": "Helm",
+	};
+	const policy = {
+		apiVersion,
+		kind: "MutatingAdmissionPolicy",
+		metadata: { name, labels },
+		spec: { failurePolicy: "Fail" },
+	};
+	const binding = {
+		apiVersion,
+		kind: "MutatingAdmissionPolicyBinding",
+		metadata: { name, labels },
+		spec: { policyName: name },
+	};
+	const config = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: { name: "retained" },
+	};
+	const old: Array<typeof policy | typeof binding | typeof config> = [
+		policy,
+		binding,
+		config,
+	];
+	const previous = [...old];
+	let liveUid = "original";
+	let failurePolicy = "Fail";
+	const visited: string[] = [];
+	let dryRuns = 0;
+	const kubectl = (args: string[], input?: string) => {
+		if (args[1] === "namespace")
+			return JSON.stringify({ metadata: { name: args[2], uid: args[2] } });
+		if (args[3] === "secrets")
+			return args[1] === releaseName
+				? [1, 2]
+						.map((i) => "secret/sh.helm.release.v1.agent-infra.v" + i)
+						.join("\n")
+				: "";
+		if (args[3] === "secret") {
+			const revision = args[4]?.endsWith(".v1") ? 1 : 2;
+			const docs = revision === 1 ? previous : old;
+			return JSON.stringify({
+				...record,
+				metadata: {
+					...metadata,
+					name: args[4],
+					namespace: releaseName,
+					labels: {
+						...metadata.labels,
+						name: releaseName,
+						version: String(revision),
+					},
+				},
+				data: {
+					release: encode({
+						...release,
+						name: releaseName,
+						namespace: releaseName,
+						version: revision,
+						manifest: docs.map((doc) => JSON.stringify(doc)).join("\n---\n"),
+						hooks: [],
+					}),
+				},
+			});
+		}
+		if (args[1] === "--raw=/api/v1")
+			return JSON.stringify({
+				groupVersion: "v1",
+				resources: [
+					{ name: "configmaps", kind: "ConfigMap", namespaced: true },
+				],
+			});
+		if (args[1]?.startsWith("--raw="))
+			return JSON.stringify({
+				groupVersion: apiVersion,
+				resources: [
+					{
+						name: "mutatingadmissionpolicies",
+						kind: policy.kind,
+						namespaced: false,
+					},
+					{
+						name: "mutatingadmissionpolicybindings",
+						kind: binding.kind,
+						namespaced: false,
+					},
+				],
+			});
+		if (args[0] === "replace") {
+			assert.deepEqual(args, [
+				"replace",
+				"--dry-run=server",
+				"-f",
+				"-",
+				"-o",
+				"json",
+			]);
+			dryRuns++;
+			const candidate = JSON.parse(input!);
+			return JSON.stringify(candidate);
+		}
+		assert.deepEqual(args, ["get", args[1], name, "-o", "json"]);
+		const isPolicy = args[1] === policy.kind;
+		assert.ok(isPolicy || args[1] === binding.kind);
+		return JSON.stringify({
+			...(isPolicy ? policy : binding),
+			metadata: {
+				name,
+				labels,
+				uid: liveUid,
+				resourceVersion: "23",
+				annotations: {
+					"meta.helm.sh/release-name": releaseName,
+					"meta.helm.sh/release-namespace": releaseName,
+				},
+			},
+			spec: isPolicy ? { failurePolicy } : binding.spec,
+		});
+	};
+	const plan = copyHistory(kubectl, production, undefined, (obj) =>
+		visited.push(obj.name),
+	);
+	assert.deepEqual(visited, ["retained", "retained"]);
+	assert.equal(dryRuns, 2);
+	liveUid = "recreated";
+	assert.throws(
+		() => copyHistory(kubectl, production, plan.planSha256),
+		/PLAN_CHANGED/,
+	);
+	failurePolicy = "Ignore";
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/PLACEMENT_LIVE_DIFFERS/,
+	);
+	failurePolicy = "Fail";
+	old[0] = { ...policy, spec: { failurePolicy: "Ignore" } };
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/RETAINED_PLACEMENT_DIFFERS/,
+	);
+	old[0] = policy;
+	old.splice(1, 1);
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/RETAINED_PLACEMENT_PAIR_MISSING/,
+	);
+	assert.throws(
+		() => copyHistory(kubectl, { ...production, release: "different" }),
+		/PLACEMENT_TARGET_INVALID/,
+	);
+});
