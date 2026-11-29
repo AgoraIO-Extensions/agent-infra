@@ -242,61 +242,67 @@ it("selects only reviewed evidence for the exact deployed driver, image and conf
 	expect(select([])).toBeUndefined();
 });
 
-it("projects only the separately confirmed report capability on the admitted Pi SDK release", () => {
-	const driver = resolveProviderRegistration(
-		"pi",
-		"paseo-sdk-pod",
-	).runtimeDriverBinding;
-	const digest = "sha256:" + "d".repeat(64);
-	const version = "configuration-2-" + "f".repeat(64);
-	const row = {
-		runtimeDriverBinding: driver,
-		imageDigest: digest,
-		configVersion: version,
-		configurationRevision: 2,
-		conformance: "passed",
-		probe: "passed",
-		recovery: "supported",
-		result: "confirmed",
-		resultFiles: "passed",
-	} as const;
-	const declared = {
-		resultFiles: true,
-		attachments: true,
-		modelSelection: true,
-		connection: true,
-		supplementaryInstruction: true,
-	};
-	const select = (
-		rows: Parameters<typeof selectProviderDeploymentBinding>[0],
-	) =>
-		selectProviderDeploymentBinding(
-			rows,
-			"pi",
-			digest,
-			version,
+it.each(["pi", "codex", "claude", "opencode"] as const)(
+	"projects only the separately confirmed report capability on the admitted %s SDK release",
+	(template) => {
+		const driver = resolveProviderRegistration(
+			template,
 			"paseo-sdk-pod",
-		);
-	expect(projectProviderCapabilities(select([row]), declared, driver)).toEqual({
-		resultFiles: true,
-		attachments: false,
-		modelSelection: false,
-		connection: false,
-		supplementaryInstruction: false,
-	});
-	for (const rows of [
-		[{ ...row, resultFiles: undefined }],
-		[{ ...row, imageDigest: "sha256:" + "e".repeat(64) }],
-		[
-			{
-				...row,
-				runtimeDriverBinding: PROVIDER_REGISTRY.pi.runtimeDriverBinding,
-			},
-		],
-		[row, row],
-	]) {
+		).runtimeDriverBinding;
+		const digest = "sha256:" + "d".repeat(64);
+		const version = "configuration-2-" + "f".repeat(64);
+		const row = {
+			runtimeDriverBinding: driver,
+			imageDigest: digest,
+			configVersion: version,
+			configurationRevision: 2,
+			conformance: "passed",
+			probe: "passed",
+			recovery: "supported",
+			result: "confirmed",
+			resultFiles: "passed",
+		} as const;
+		const declared = {
+			resultFiles: true,
+			attachments: true,
+			modelSelection: true,
+			connection: true,
+			supplementaryInstruction: true,
+		};
+		const select = (
+			rows: Parameters<typeof selectProviderDeploymentBinding>[0],
+		) =>
+			selectProviderDeploymentBinding(
+				rows,
+				template === "opencode" ? "acp" : template,
+				digest,
+				version,
+				"paseo-sdk-pod",
+			);
 		expect(
-			projectProviderCapabilities(select(rows), declared, driver).resultFiles,
-		).toBe(false);
-	}
-});
+			projectProviderCapabilities(select([row]), declared, driver),
+		).toEqual({
+			resultFiles: template !== "codex",
+			attachments: false,
+			modelSelection: false,
+			connection: false,
+			supplementaryInstruction: false,
+		});
+		for (const rows of [
+			[{ ...row, resultFiles: undefined }],
+			[{ ...row, imageDigest: "sha256:" + "e".repeat(64) }],
+			[
+				{
+					...row,
+					runtimeDriverBinding:
+						PROVIDER_REGISTRY[template].runtimeDriverBinding,
+				},
+			],
+			[row, row],
+		]) {
+			expect(
+				projectProviderCapabilities(select(rows), declared, driver).resultFiles,
+			).toBe(false);
+		}
+	},
+);

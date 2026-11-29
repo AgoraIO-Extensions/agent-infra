@@ -26,11 +26,11 @@ const base = {
 		token: "header.payload.signature",
 	},
 };
-function client(fetcher: typeof fetch, piBrowserFacts?: true) {
+function client(fetcher: typeof fetch, sessionBrowserFacts?: true) {
 	return createWorkerRuntimeHostClientV3({
 		baseUrl: "http://runtime.local",
 		serviceToken: "synthetic-service-proof",
-		piBrowserFacts,
+		sessionBrowserFacts,
 		fetch: fetcher,
 	});
 }
@@ -183,7 +183,7 @@ describe("Worker V3 Runtime Client", () => {
 
 	it.each([true, undefined] as const)(
 		"preserves original browser operation bindings across Worker upgrades (Pi candidate %s)",
-		async (piBrowserFacts) => {
+		async (sessionBrowserFacts) => {
 			const browser = {
 				actionId: "click",
 				capabilityVersion: 1,
@@ -230,13 +230,14 @@ describe("Worker V3 Runtime Client", () => {
 					),
 				);
 			const facts = [];
-			for await (const event of client(fetcher, piBrowserFacts).events({
+			for await (const event of client(fetcher, sessionBrowserFacts).events({
 				...base,
 				consumer: "platform_worker_persistence",
 				afterCursor: null,
 			})) {
 				if (event.type !== "operation") throw new Error("expected operation");
-				if (piBrowserFacts) expect(event.payload).toMatchObject({ browser });
+				if (sessionBrowserFacts)
+					expect(event.payload).toMatchObject({ browser });
 				else expect(event.payload).not.toHaveProperty("browser");
 				requireConversationOperationSuccessorV2(facts, event.payload);
 				facts.push(event.payload);

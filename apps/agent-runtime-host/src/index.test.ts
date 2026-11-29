@@ -1187,7 +1187,12 @@ describe("RuntimeHost environment assembly", () => {
 			expect(openedWith?.authorizeInitialModelAction).toBeTypeOf("function");
 			expect(prepare).not.toHaveBeenCalled();
 			expect(openedWith).not.toHaveProperty("standardConnectionClient");
-			expect(openedWith).not.toHaveProperty("authorizeToolAction");
+			expect(openedWith?.authorizeToolAction).toBeTypeOf("function");
+			expect(openedWith?.browserCapability).toBeTypeOf("function");
+			const capability = openedWith?.browserCapability;
+			if (typeof capability !== "function")
+				throw new Error("Missing browser capability reader");
+			expect(capability()).toBeUndefined();
 			const { schemaVersion: _version, input, ...original } = submitV3Fixture();
 			const scope = {
 				...original,

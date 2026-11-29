@@ -13,6 +13,7 @@ import {
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
+	resolveProviderRegistration,
 } from "@agent-infra/agent-runtime";
 import type {
 	BrowserCapabilityBindingV1,
@@ -333,35 +334,45 @@ describe("HTTP Workload readiness", () => {
 			clock.mockRestore();
 		}
 	});
-	it("omits Pi SDK local Browser evidence when the signed release expires or is missing", async () => {
-		const h = await harness(
-			async () => caps,
-			undefined,
-			async () => browserProbe,
-			{ template: "pi", path: "paseo-sdk", adapter: "pi-paseo-sdk" },
-		);
-		const validUntil = Date.now() + 1_000;
-		using clock = vi.spyOn(Date, "now").mockReturnValue(validUntil - 1);
-		const release = { kind: "standard", validUntil } as const;
-		const readiness = async (
-			scope?: WorkloadReadinessRequestV1["browserRelease"],
-		) => {
-			const response = await h.app.request(
-				"/internal/runtime/v1/readiness",
-				post(request(browserDeclaration, browserBinding, scope)),
+	it.each(["codex", "claude", "opencode", "pi"] as const)(
+		"omits %s SDK local Browser evidence when the signed release expires or is missing",
+		async (template) => {
+			const h = await harness(
+				async () => caps,
+				undefined,
+				async () => browserProbe,
+				resolveProviderRegistration(template, "paseo-sdk-pod")
+					.runtimeDriverBinding,
 			);
-			expect(response.status).toBe(200);
-			const body = WorkloadReadinessResponseV1Schema.parse(
-				await response.json(),
-			);
-			expect(body.core).toBe("passed");
-			return body.capabilities;
-		};
-		expect(await readiness(release)).toHaveProperty("browser", browserProbe);
-		clock.mockReturnValue(validUntil);
-		expect(await readiness(release)).not.toHaveProperty("browser");
-		expect(await readiness()).not.toHaveProperty("browser");
-	});
+			const validUntil = Date.now() + 1_000;
+			using clock = vi.spyOn(Date, "now").mockReturnValue(validUntil - 1);
+			const release = { kind: "standard", validUntil } as const;
+			const readiness = async (
+				scope?: WorkloadReadinessRequestV1["browserRelease"],
+			) => {
+				const response = await h.app.request(
+					"/internal/runtime/v1/readiness",
+					post(request(browserDeclaration, browserBinding, scope)),
+				);
+				expect(response.status).toBe(200);
+				const body = WorkloadReadinessResponseV1Schema.parse(
+					await response.json(),
+				);
+				expect(body.core).toBe("passed");
+				return body.capabilities;
+			};
+			if (template === "codex")
+				expect(await readiness(release)).not.toHaveProperty("browser");
+			else
+				expect(await readiness(release)).toHaveProperty(
+					"browser",
+					browserProbe,
+				);
+			clock.mockReturnValue(validUntil);
+			expect(await readiness(release)).not.toHaveProperty("browser");
+			expect(await readiness()).not.toHaveProperty("browser");
+		},
+	);
 	it("binds the candidate subject and refreshes authority for an admitted browser session", async () => {
 		const h = await harness(async () => ({ ...caps, browser: browserProbe }));
 		const validUntil = Date.now() + 5_000;

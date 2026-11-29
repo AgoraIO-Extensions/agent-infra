@@ -34,6 +34,7 @@ import {
 	piPaseoBrowserLaunch,
 	piPaseoBrowserOperations,
 } from "./pi-paseo-browser.js";
+import { supportsPaseoSessionBrowser } from "./provider-registry.js";
 
 export const piPodPaths = {
 	requests: "/run/pi-requests",
@@ -479,7 +480,10 @@ export async function runPaseoPodCompanion(
 			JSON.parse(await readFile(permitFile, "utf8")),
 		);
 		if (!permit.levels.includes(permit.effort)) throw failure();
-		if (permit.browser && (template !== "pi" || permit.textOnly))
+		if (
+			permit.browser &&
+			(!supportsPaseoSessionBrowser(template) || permit.textOnly)
+		)
 			throw failure();
 		const base = await directory(join(piPodPaths.state, permit.sessionRef));
 		const cwd = join(piPodPaths.workspaces, permit.sessionRef, "workspace");
