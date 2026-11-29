@@ -454,8 +454,6 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 					"events.persist",
 					"events.ack",
 					...(state.generationIsolation ? ["generation.cancel"] : []),
-					"browser.handoff",
-					"browser.side_effect",
 				].includes(command)
 			)
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
@@ -490,11 +488,6 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 			denied("TASK_AUTHORIZATION_BINDING_INVALID");
 		const isolation = isolationAuthority(context, state);
 		if (isolation) return { authority: isolation, record };
-		if (command === "browser.handoff" || command === "browser.side_effect")
-			return {
-				authority: await control(context, "recovery", signal),
-				record,
-			};
 		if (terminalEventRecovery(context.claim, state)) {
 			if (!["session.status", "events.persist", "events.ack"].includes(command))
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
@@ -529,6 +522,13 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				authority: await control(context, "stop", signal),
 				record: latest,
 			};
+		if (command === "browser.handoff" || command === "browser.side_effect") {
+			if (state.latchedControlReason) denied("TASK_AUTHORIZATION_CONTROL_ONLY");
+			return {
+				authority: await control(context, "recovery", signal),
+				record: latest,
+			};
+		}
 		const workload = latest.workload;
 		const nativeCapability =
 			context.claim.operation === "conversation.native-capability.invoke.v1";
@@ -619,6 +619,11 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 							: "session.status",
 				signal,
 			);
+			if (
+				claim.operation === "conversation.browser.handoff.v1" &&
+				(result.purpose !== "control" || result.reason !== "recovery")
+			)
+				return { outcome: "denied" };
 			if (
 				context.kind === "business" &&
 				!state.generationIsolation &&

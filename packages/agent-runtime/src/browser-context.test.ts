@@ -96,6 +96,7 @@ describe("Session BrowserContext manager", () => {
 			throw new Error("Expected available test capability");
 		await manager.acquire(binding, {
 			...availableCapability,
+			operations: ["navigate", "observe", "interact"],
 			policy: {
 				...availableCapability.policy,
 				allowedOrigins: ["https://example.test/", "http://site.test:8080/"],
@@ -112,6 +113,11 @@ describe("Session BrowserContext manager", () => {
 			},
 		});
 		await manager.close(binding);
+		await manager.acquire(binding, availableCapability);
+		expect(fake.launchPersistentContext.mock.calls.at(-1)?.[1]).toMatchObject({
+			acceptDownloads: true,
+		});
+		await manager.close(binding);
 		lookup.mockResolvedValue([{ address: "127.0.0.1", family: 4 }]);
 		await expect(
 			manager.acquire(binding, {
@@ -122,7 +128,7 @@ describe("Session BrowserContext manager", () => {
 				},
 			}),
 		).rejects.toThrow("BROWSER_NAVIGATION_PRIVATE_TARGET_DENIED");
-		expect(fake.launchPersistentContext).toHaveBeenCalledTimes(1);
+		expect(fake.launchPersistentContext).toHaveBeenCalledTimes(2);
 	});
 
 	it("rejects foreign pending requests and shares one launch for the original binding", async () => {

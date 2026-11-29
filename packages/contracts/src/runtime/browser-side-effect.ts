@@ -42,6 +42,7 @@ export const RuntimeBrowserSideEffectConfirmationRequestV3Schema =
 	z.strictObject({
 		...context,
 		command: z.enum(["confirm", "reject", "cancel"]),
+		verifyOnly: z.literal(true).optional(),
 		binding,
 	});
 

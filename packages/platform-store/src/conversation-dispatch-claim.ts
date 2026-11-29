@@ -8,6 +8,11 @@ import {
 	isConversationTerminalControlDrainV1,
 } from "@agent-infra/platform-core";
 import {
+	browserReceiptRequired,
+	canRecoverBrowserReceipt,
+	readBrowserSideEffect,
+} from "./conversation-browser-receipt.js";
+import {
 	executionKeyProjection,
 	executionPrincipalProjection,
 	maximumSafeCounter,
@@ -189,6 +194,23 @@ export async function claimWork(
 		)
 	)
 		return { outcome: "busy" };
+	const state = execution ? { outbox, conversation, execution } : undefined;
+	const browserReceipt =
+		state &&
+		payload.browserHandoff &&
+		browserReceiptRequired(state, payload.browserHandoff);
+	if (browserReceipt) {
+		const command = payload.browserHandoff;
+		if (
+			command?.command !== "confirm_side_effect" ||
+			Number(outbox.attempt_count) < 1 ||
+			!canRecoverBrowserReceipt(
+				state,
+				await readBrowserSideEffect(transaction, state, command.confirmationId),
+			)
+		)
+			return { outcome: "stale" };
+	}
 	if (
 		!conversation ||
 		!execution ||
@@ -198,6 +220,7 @@ export async function claimWork(
 			conversation,
 			execution,
 			execution.status === "waiting" ? "waiting-settlement" : "business",
+			Boolean(browserReceipt),
 		)
 	) {
 		return { outcome: "stale" };
@@ -225,6 +248,7 @@ export async function claimWork(
 
 	if (
 		isBrowserHandoff(selectedOperation) &&
+		!browserReceipt &&
 		execution.status !== "submitted" &&
 		execution.status !== "processing"
 	)
@@ -517,6 +541,7 @@ export async function claimWork(
 	const claim: ConversationDispatchClaimV1 = {
 		schemaVersion: 1,
 		sandbox: conversation.sandbox,
+		sandboxResourceFence: conversation.sandboxResourceFence,
 		principal: executionPrincipalProjection(execution),
 		...executionKeyProjection(execution),
 		...(execution.task_wait_order === null

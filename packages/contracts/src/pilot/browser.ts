@@ -16,6 +16,10 @@ import {
 	BrowserCapabilityOperationV1Schema,
 	BrowserCapabilityProjectionV1Schema,
 } from "../runtime/browser-capability.ts";
+import {
+	BrowserHandoffPageInputV1Schema,
+	BrowserHandoffPageResponseV1Schema,
+} from "../runtime/browser-handoff.ts";
 import { RuntimeSkillCapabilityV1Schema } from "../runtime/events.ts";
 import {
 	AgentApiLifecycleAcceptedResponseV1Schema,
@@ -1627,6 +1631,21 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 			},
 		},
 	},
+	"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page":
+		{
+			post: {
+				operationId: "operateBrowserHandoffPage",
+				requestParams: { path: executionPath.extend({ handoffId: pathId() }) },
+				requestBody: requiredJsonRequestBody(BrowserHandoffPageInputV1Schema),
+				responses: {
+					"200": jsonResponse(
+						"Current owner browser view",
+						BrowserHandoffPageResponseV1Schema,
+					),
+					...errorResponses,
+				},
+			},
+		},
 	"/api/v1/conversations/{conversationId}/browser/commands": {
 		post: {
 			operationId: "commandBrowserHandoffOrSideEffect",

@@ -46,6 +46,10 @@ import {
 	type ApplicationRegistrationRouteDependencies,
 	registerApplicationRegistrationRoutes,
 } from "./http/application-registration-routes.js";
+import {
+	type createBrowserHandoffPageClient,
+	registerBrowserHandoffPageRoute,
+} from "./http/browser-handoff-page-route.js";
 import { HttpProtocolError, requestMetadata } from "./http/common.js";
 import {
 	type ConnectionInstallationCallbackRouteDependenciesV1,
@@ -256,6 +260,9 @@ export interface PlatformAppDependencies {
 	readonly externalServices?: ExternalServiceAdmin;
 	readonly deploymentConfiguration?: DeploymentConfigurationRoutesDependencies;
 	readonly conversation: ConversationRoutesDependencies;
+	readonly browserHandoffPage?: ReturnType<
+		typeof createBrowserHandoffPageClient
+	>;
 	readonly nativeMetadata?: NativeMetadataRoutesDependenciesV1;
 	readonly nativeMetadataCurrent?: NativeMetadataCurrentRouteDependenciesV1;
 	readonly nativeCapabilityInvocation?: NativeCapabilityInvocationRouteDependenciesV1;
@@ -453,6 +460,12 @@ export function createPlatformApp(
 		);
 	if (dependencies.fileLimits)
 		registerFileLimitRoutesV2(app, dependencies.fileLimits);
+	if (dependencies.browserHandoffPage)
+		registerBrowserHandoffPageRoute(app, {
+			page: dependencies.browserHandoffPage,
+			identity: dependencies.conversation.identity,
+			authorization: dependencies.conversation.authorization,
+		});
 	registerConversationRoutes(app, {
 		...dependencies.conversation,
 		files: dependencies.files,
