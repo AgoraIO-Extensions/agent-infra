@@ -61,14 +61,14 @@ it("chooses a supplier authorization, clears a revoked override, and uses the su
 			<QueryClientProvider client={new QueryClient()}>
 				<PersonalRelayAuthorizationSection
 					userId="qa-owner"
-					manualKeySet={false}
+					manualKeyVersion={null}
 				/>
 			</QueryClientProvider>,
 		);
 	const view = open();
 	await screen.findByText("自动使用工作账号");
 	fireEvent.change(screen.getByLabelText("本人授权"), {
-		target: { value: "a-second" },
+		target: { value: "ref:a-second" },
 	});
 	fireEvent.click(screen.getByRole("button", { name: "保存授权选择" }));
 	await screen.findByText("已选择项目账号");
@@ -111,12 +111,12 @@ it("discards a draft when another tab changes the saved revision", async () => {
 	});
 	render(
 		<QueryClientProvider client={queries}>
-			<PersonalRelayAuthorizationSection userId="qa" manualKeySet={false} />
+			<PersonalRelayAuthorizationSection userId="qa" manualKeyVersion={null} />
 		</QueryClientProvider>,
 	);
 	await screen.findByText("自动使用工作账号");
 	const select = screen.getByLabelText("本人授权") as HTMLSelectElement;
-	fireEvent.change(select, { target: { value: "second" } });
+	fireEvent.change(select, { target: { value: "ref:second" } });
 	revision++;
 	await act(async () => {
 		await queries.invalidateQueries({
@@ -156,7 +156,7 @@ it("rechecks the employee session before rereading a selection rejected with 401
 		<QueryClientProvider client={new QueryClient()}>
 			<PersonalRelayAuthorizationSection
 				userId="qa"
-				manualKeySet={false}
+				manualKeyVersion={null}
 				onSessionExpired={login}
 			/>
 		</QueryClientProvider>,

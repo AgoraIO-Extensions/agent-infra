@@ -263,7 +263,7 @@ export function PersonalRelayKeyScreen({
 					<PersonalRelayAuthorizationSection
 						key={userId}
 						userId={userId}
-						manualKeySet={projection?.isSet}
+						manualKeyVersion={projection?.keyVersion}
 						onSessionExpired={onSessionExpired}
 					/>
 				)}

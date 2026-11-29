@@ -18,7 +18,7 @@ import {
 
 type SettingsScope = {
 	userId: string;
-	manualKeySet?: boolean;
+	manualKeyVersion?: number | null;
 	onSessionExpired?: () => Promise<unknown> | unknown;
 };
 
@@ -60,7 +60,7 @@ function ReadFailure({
 
 export function PersonalRelayAuthorizationSection({
 	userId,
-	manualKeySet,
+	manualKeyVersion,
 	onSessionExpired,
 }: SettingsScope) {
 	const [chosen, setChosen] = useState("");
@@ -109,7 +109,7 @@ export function PersonalRelayAuthorizationSection({
 					<ServiceSelection
 						key={service.id}
 						userId={userId}
-						manualKeySet={manualKeySet}
+						manualKeyVersion={manualKeyVersion}
 						onSessionExpired={onSessionExpired}
 						serviceId={service.id}
 					/>
@@ -122,11 +122,16 @@ export function PersonalRelayAuthorizationSection({
 function ServiceSelection({
 	userId,
 	serviceId,
-	manualKeySet,
+	manualKeyVersion,
 	onSessionExpired,
 }: SettingsScope & { serviceId: string }) {
 	const client = useQueryClient();
-	const key = ["personal-relay-authorization", userId, serviceId];
+	const key = [
+		"personal-relay-authorization",
+		userId,
+		serviceId,
+		manualKeyVersion,
+	];
 	const [draft, setDraft] = useState<{ ref: string; revision: number }>();
 	const read = useQuery({
 		queryKey: key,
@@ -182,10 +187,11 @@ function ServiceSelection({
 	const effective = items.find((item) => item.ref === effectiveRef);
 	const unavailable =
 		overrideRef !== null && !items.some((item) => item.ref === overrideRef);
-	const saved = overrideRef ?? "";
+	const saved =
+		selection === "manual" ? "manual" : overrideRef ? `ref:${overrideRef}` : "";
 	const currentDraft =
 		draft?.revision === revision &&
-		(draft.ref === "" || items.some((item) => item.ref === draft.ref))
+		(draft.ref === "" || items.some((item) => `ref:${item.ref}` === draft.ref))
 			? draft
 			: undefined;
 	const value = currentDraft?.ref ?? saved;
@@ -193,8 +199,7 @@ function ServiceSelection({
 		selection === "unavailable" && !unavailable && overrideRef !== null;
 
 	let status: string;
-	if (manualKeySet === true) status = "当前使用手动录入的个人 Key。";
-	else if (manualKeySet === undefined) status = "个人 Key 状态尚未确认。";
+	if (selection === "manual") status = "当前使用手动录入的个人 Key。";
 	else if (!effective || selection === "unavailable") {
 		if (reconfirm) status = "服务已更新，请重新确认本人授权。";
 		else if (overrideRef)
@@ -219,6 +224,11 @@ function ServiceSelection({
 					save.reset();
 				}}
 			>
+				{selection === "manual" && (
+					<NativeSelectOption value="manual" disabled>
+						使用手动 Key
+					</NativeSelectOption>
+				)}
 				<NativeSelectOption value="">自动选择第一项可用授权</NativeSelectOption>
 				{unavailable && (
 					<NativeSelectOption value={saved} disabled>
@@ -226,7 +236,7 @@ function ServiceSelection({
 					</NativeSelectOption>
 				)}
 				{items.map((item) => (
-					<NativeSelectOption key={item.ref} value={item.ref}>
+					<NativeSelectOption key={item.ref} value={`ref:${item.ref}`}>
 						{item.displayName}
 					</NativeSelectOption>
 				))}
@@ -237,7 +247,10 @@ function ServiceSelection({
 					save.isPending || read.isFetching || (value === saved && !reconfirm)
 				}
 				onClick={() =>
-					save.mutate({ expectedRevision: revision, ref: value || null })
+					save.mutate({
+						expectedRevision: revision,
+						ref: value ? value.slice(4) : null,
+					})
 				}
 			>
 				保存授权选择

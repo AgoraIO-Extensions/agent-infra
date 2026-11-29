@@ -31,14 +31,19 @@ function openSettings(handle: (req: Request) => Promise<Response>) {
 	);
 }
 
-it("shows the manual payer until the user revokes the key, then shows the supplier's automatic selection", async () => {
+it("reads the effective payer after switching between a manual key, a candidate, and automatic selection", async () => {
 	let keyVersion: number | null = 2;
-	const revoked: unknown[] = [];
+	let mode: "auto" | "manual" | "override" = "manual";
+	let revision = 0;
+	const writes: unknown[] = [];
 	openSettings(async (req) => {
-		if (new URL(req.url).pathname === "/api/v2/me/relay-key") {
-			if (req.method === "DELETE") {
-				revoked.push(await req.json());
-				keyVersion = null;
+		if (new URL(req.url).pathname.endsWith("/relay-key")) {
+			if (req.method === "PUT" || req.method === "DELETE") {
+				const body = await req.json();
+				expect(body.expectedVersion).toBe(keyVersion);
+				keyVersion = req.method === "PUT" ? 3 : null;
+				mode = keyVersion === null ? "auto" : "manual";
+				revision++;
 			}
 			return Response.json({
 				schemaVersion: 1,
@@ -49,22 +54,41 @@ it("shows the manual payer until the user revokes the key, then shows the suppli
 		expect(new URL(req.url).pathname).toBe(
 			"/api/v2/me/relay-authorizations/relay",
 		);
-		expect(req.method).toBe("GET");
+		if (req.method === "PUT") {
+			const body = await req.json();
+			expect(body.expectedRevision).toBe(revision);
+			mode = body.ref === null ? "auto" : "override";
+			revision++;
+			writes.push(body.ref);
+		}
 		return Response.json({
-			revision: 0,
-			selection: "auto",
-			overrideRef: null,
-			effectiveRef: account.ref,
+			revision,
+			selection: mode,
+			overrideRef: mode === "override" ? account.ref : null,
+			effectiveRef: mode === "manual" ? null : account.ref,
 			items: [account],
 		});
 	});
-
 	await screen.findByText("当前使用手动录入的个人 Key。");
-	expect(screen.queryByText("自动使用工作账号")).toBeNull();
-	fireEvent.click(screen.getByRole("button", { name: "撤销 Key" }));
+	fireEvent.change(screen.getByLabelText("本人授权"), {
+		target: { value: "ref:work" },
+	});
+	fireEvent.click(screen.getByRole("button", { name: "保存授权选择" }));
+	await screen.findByText("已选择工作账号");
+	fireEvent.change(screen.getByLabelText("Relay Key"), {
+		target: { value: "synthetic-replacement-key" },
+	});
+	fireEvent.click(screen.getByRole("button", { name: "替换 Key" }));
+	await screen.findByText("当前使用手动录入的个人 Key。");
+	fireEvent.change(screen.getByLabelText("本人授权"), {
+		target: { value: "" },
+	});
+	fireEvent.click(screen.getByRole("button", { name: "保存授权选择" }));
 	await screen.findByText("自动使用工作账号");
-	expect(screen.queryByText("当前使用手动录入的个人 Key。")).toBeNull();
-	expect(revoked).toEqual([{ expectedVersion: 2 }]);
+	expect(writes).toEqual(["work", null]);
+	fireEvent.click(screen.getByRole("button", { name: "撤销 Key" }));
+	await screen.findByText("未设置");
+	expect(await screen.findByText("自动使用工作账号")).toBeTruthy();
 });
 
 it("reconfirms the same account ref after the supplier service revision changes", async () => {
@@ -93,7 +117,7 @@ it("reconfirms the same account ref after the supplier service revision changes"
 	const select = (await screen.findByLabelText(
 		"本人授权",
 	)) as HTMLSelectElement;
-	expect(select.value).toBe(account.ref);
+	expect(select.value).toBe(`ref:${account.ref}`);
 	const save = screen.getByRole("button", { name: "保存授权选择" });
 	fireEvent.click(save);
 	await screen.findByText("已选择工作账号");
