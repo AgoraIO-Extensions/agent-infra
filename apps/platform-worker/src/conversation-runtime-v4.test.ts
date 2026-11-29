@@ -71,6 +71,36 @@ const terminal = {
 	payload: { status: "completed" },
 } as const;
 
+const sandboxResource = () => ({
+	sandbox: {
+		schemaVersion: 1,
+		sandboxId: "sandbox",
+		agentId: "agent",
+		sessionId: "conversation",
+		principal: { kind: "user", id: "user" },
+		channelId: "web",
+		generation: 1,
+		resourceName: "runtime",
+		workspaceScope: "sandbox",
+	},
+	resourceFence: 1,
+	desiredState: "running",
+	status: "ready",
+	policy: null,
+	observation: {
+		status: "ready",
+		resources: [
+			{
+				kind: "Pod",
+				namespace: "test",
+				name: "runtime",
+				uid: "pod-current",
+				resourceVersion: "1",
+			},
+		],
+	},
+});
+
 describe("Execution-bound V4 in the production conversation adapter", () => {
 	it("dispatches and restores an Invocation V2 Skill plan over Native V5", async () => {
 		const h = runtimeV4Harness();
@@ -452,6 +482,9 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 	it("routes Browser handoff through the existing control grant and V3 client", async () => {
 		const h = runtimeV4Harness();
 		try {
+			Object.assign(h.state, {
+				sandboxResource: { ...sandboxResource(), resourceFence: 11 },
+			});
 			const reference = await h.authorize();
 			h.fetcher.mockImplementationOnce(async (_input, init) => {
 				const body = JSON.parse(init?.body as string) as {
@@ -484,7 +517,7 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 						conversationId: "conversation",
 						executionId: "execution",
 						sessionGeneration: 1,
-						resourceFence: 2,
+						resourceFence: 11,
 						workloadRevision: 1,
 						imageDigest: `sha256:${"a".repeat(64)}`,
 						capabilityVersion: 1,
@@ -492,6 +525,15 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 					},
 				},
 			});
+			await expect(
+				h.runtime.browserHandoff({
+					...h.events(reference),
+					handoff: {
+						...result.request.handoff,
+						runtime: { ...result.request.handoff.runtime, resourceFence: 12 },
+					},
+				}),
+			).rejects.toMatchObject({ code: "RUNTIME_FENCE_STALE" });
 			expect(result.response.record?.status).toBe("requested");
 			const sent = h.sent();
 			expect(sent.url).toContain("/internal/runtime/v3/browser/handoff");
@@ -850,35 +892,6 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 	});
 
 	describe("Session Sandbox route reuse (#3347, #3966)", () => {
-		const sandboxResource = () => ({
-			sandbox: {
-				schemaVersion: 1,
-				sandboxId: "sandbox",
-				agentId: "agent",
-				sessionId: "conversation",
-				principal: { kind: "user", id: "user" },
-				channelId: "web",
-				generation: 1,
-				resourceName: "runtime",
-				workspaceScope: "sandbox",
-			},
-			resourceFence: 1,
-			desiredState: "running",
-			status: "ready",
-			policy: null,
-			observation: {
-				status: "ready",
-				resources: [
-					{
-						kind: "Pod",
-						namespace: "test",
-						name: "runtime",
-						uid: "pod-current",
-						resourceVersion: "1",
-					},
-				],
-			},
-		});
 		const resolutions = (
 			h: ReturnType<typeof runtimeV4Harness>,
 			from: number,

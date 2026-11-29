@@ -1,4 +1,8 @@
-import type { BrowserCapabilityAvailableV1 } from "@agent-infra/contracts/runtime";
+import type {
+	BrowserCapabilityAvailableV1,
+	BrowserHandoffPageInputV1,
+	BrowserHandoffPageViewV1,
+} from "@agent-infra/contracts/runtime";
 import type { BrowserContext } from "playwright-core";
 import {
 	type BrowserContextBindingV1,
@@ -6,6 +10,7 @@ import {
 	type BrowserContextManagerV1,
 	createChromiumBrowserContextManagerV1,
 } from "./browser-context.js";
+import { createBrowserHandoffPageV1 } from "./browser-handoff-page.js";
 import type {
 	BrowserActionExecutionBindingV1,
 	BrowserActionRecordV1,
@@ -17,9 +22,17 @@ import type {
 	BrowserSideEffectConfirmationInputV1,
 } from "./browser-observe.js";
 import { createBrowserObserveControllerV1 } from "./browser-observe.js";
+import { assertAllowedUrl, normalizeOrigin } from "./browser-origin.js";
 
 export type BrowserSessionControllerV1 = Readonly<{
 	start(): Promise<BrowserContextManagerSnapshotV1>;
+	currentPage?(): BrowserPageReferenceV1 | undefined;
+	handoffPage?(
+		input: BrowserHandoffPageInputV1,
+		revalidate: () => void,
+	): Promise<BrowserHandoffPageViewV1>;
+	clearHandoffFrame?(): void;
+	assertFileExportAllowed?(page: BrowserPageReferenceV1): void;
 	navigate(
 		url: string,
 		revalidate?: () => void,
@@ -48,6 +61,10 @@ export type BrowserSessionControllerV1 = Readonly<{
 		readonly executionBinding: BrowserActionExecutionBindingV1;
 	}): BrowserActionRecordV1 | null;
 	cancelAction(actionId: string): boolean;
+	verifyFormReceipt?(
+		receipt: import("./browser-form-submission.js").BrowserFormReceipt,
+		signal: AbortSignal,
+	): Promise<boolean>;
 	confirmSideEffect?(
 		input: BrowserSideEffectConfirmationInputV1,
 	): Promise<BrowserActionRecordV1>;
@@ -65,6 +82,12 @@ export function createBrowserSessionControllerV1(input: {
 }): BrowserSessionControllerV1 {
 	let observe: ReturnType<typeof createBrowserObserveControllerV1> | undefined;
 	let activeContext: BrowserContext | undefined;
+	const operator = createBrowserHandoffPageV1();
+	let lastPage: BrowserPageReferenceV1 | undefined;
+	let inOperatorAction: (() => void) | undefined;
+	const currentPage = () =>
+		lastPage &&
+		observe?.listPages().find((page) => page.pageId === lastPage?.pageId);
 	const pendingCancellationIds = new Set<string>();
 
 	async function start(): Promise<BrowserContextManagerSnapshotV1> {
@@ -80,8 +103,20 @@ export function createBrowserSessionControllerV1(input: {
 					input.assertReleaseCurrent?.();
 					return input.capability;
 				},
+				redact: operator.redact,
 				controlledFixture: input.controlledFixture,
 				readOnlyWeb: input.readOnlyWeb,
+				authorizeOperatorRequest(page, url) {
+					if (
+						!inOperatorAction ||
+						!lastPage ||
+						page !== observe?.activePage(lastPage.pageId) ||
+						new URL(url).origin !== new URL(page.url()).origin
+					)
+						return false;
+					inOperatorAction();
+					return true;
+				},
 				recoveryBinding: {
 					sessionGeneration: input.binding.sessionGeneration,
 					resourceFence: input.binding.resourceFence,
@@ -117,24 +152,73 @@ export function createBrowserSessionControllerV1(input: {
 
 	return {
 		start,
+		currentPage,
+		clearHandoffFrame: operator.clearFrame,
+		assertFileExportAllowed(reference) {
+			const page = observe?.activePage(reference.pageId);
+			if (!page) throw new Error("BROWSER_PAGE_REFERENCE_STALE");
+			operator.assertFileExportAllowed(page);
+		},
+		async handoffPage(command, revalidate) {
+			const original = currentPage();
+			const page = original && observe?.activePage(original.pageId);
+			if (
+				!page ||
+				!original ||
+				!input.capability.operations.includes("handoff") ||
+				!input.capability.policy.allowUserHandoff
+			)
+				throw new Error("BROWSER_HANDOFF_UNAVAILABLE");
+			const check = () => {
+				revalidate();
+				if (
+					page.isClosed() ||
+					observe?.activePage(original.pageId) !== page ||
+					currentPage()?.pageId !== original.pageId
+				)
+					throw new Error("BROWSER_HANDOFF_PAGE_REVISION_STALE");
+				assertAllowedUrl(
+					page.url(),
+					new Set(input.capability.policy.allowedOrigins.map(normalizeOrigin)),
+				);
+			};
+			if (inOperatorAction) throw new Error("BROWSER_HANDOFF_BUSY");
+			check();
+			if (command.kind !== "view") inOperatorAction = check;
+			try {
+				return await operator.operate(
+					page,
+					() => currentPage()?.pageRevision ?? -1,
+					command,
+					check,
+					input.capability.policy.actionTimeoutMs,
+				);
+			} finally {
+				if (inOperatorAction === check) inOperatorAction = undefined;
+			}
+		},
 		async navigate(url, revalidate) {
 			await start();
 			const controller = observe;
 			if (!controller) throw new Error("BROWSER_SESSION_UNAVAILABLE");
-			return controller.navigate(url, revalidate);
+			lastPage = await controller.navigate(url, revalidate);
+			return lastPage;
 		},
 		async observe(reference, revalidate) {
 			await start();
 			const controller = observe;
 			if (!controller) throw new Error("BROWSER_SESSION_UNAVAILABLE");
 			revalidate?.();
-			return controller.observe(reference);
+			const observation = await controller.observe(reference);
+			revalidate?.();
+			return observation;
 		},
 		async recoverPage(recovery) {
 			await start();
 			const controller = observe;
 			if (!controller) throw new Error("BROWSER_SESSION_UNAVAILABLE");
-			return controller.recoverPage(recovery);
+			lastPage = await controller.recoverPage(recovery);
+			return lastPage;
 		},
 		async act(request, signal, revalidate) {
 			const cancel = () => {
@@ -149,7 +233,7 @@ export function createBrowserSessionControllerV1(input: {
 				if (request.actionId && pendingCancellationIds.delete(request.actionId))
 					controller.cancelAction(request.actionId);
 				signal?.throwIfAborted();
-				return controller.executeAction(request, revalidate);
+				return controller.executeAction(request, revalidate, signal);
 			} finally {
 				signal?.removeEventListener("abort", cancel);
 			}
@@ -159,7 +243,13 @@ export function createBrowserSessionControllerV1(input: {
 		readAction,
 		cancelAction,
 		confirmSideEffect,
+		async verifyFormReceipt(receipt, signal) {
+			await start();
+			return !!observe && (await observe.verifyFormReceipt(receipt, signal));
+		},
 		async close() {
+			operator.close();
+			lastPage = undefined;
 			await input.manager.close(input.binding);
 			observe = undefined;
 			activeContext = undefined;

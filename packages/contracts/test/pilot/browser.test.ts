@@ -46,6 +46,7 @@ const requiredOperations = [
 	// #3376：Web 发送者撤回自己仍在排队的消息。
 	"withdrawQueuedMessage",
 	"commandBrowserHandoffOrSideEffect",
+	"operateBrowserHandoffPage",
 	"updateConversationModelSelection",
 	"getExecutionDetail",
 	"listPlatformAudit",
