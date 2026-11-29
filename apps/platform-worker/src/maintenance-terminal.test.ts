@@ -116,6 +116,145 @@ describe("creator maintenance without a Conversation", () => {
 		).rejects.toThrow("admitted ECI placement");
 	});
 
+	it("admits a new ACS maintenance Pod with this deployment's measured isolation", async () => {
+		const { client, options, live, resources } = await readyMaintenanceFixture(
+			undefined,
+			"acs-newcase",
+			"acs",
+		);
+		const workerServiceAccountUid = randomUUID();
+		resources.set("ServiceAccount/agent-infra-worker", {
+			apiVersion: "v1",
+			kind: "ServiceAccount",
+			metadata: {
+				namespace: options.namespace,
+				name: "agent-infra-worker",
+				uid: workerServiceAccountUid,
+			},
+		});
+		const pod = `maint-${randomUUID()}`;
+		const names = [pod, "qa-peer"];
+		const now = Date.now();
+		const at = new Date(now).toISOString();
+		const evidence = {
+			clusterUid: randomUUID(),
+			namespace: options.namespace,
+			workerServiceAccountUid,
+			nodeUid: randomUUID(),
+			release: "agent-infra",
+			image: options.image,
+			expiresAt: new Date(Date.now() + 60_000).toISOString(),
+			policy: {
+				uid: randomUUID(),
+				spec: maintenanceWorkload({ ...options, directoryId: pod.slice(6) })
+					.policy.spec,
+			},
+			observation: {
+				namespaceUid: randomUUID(),
+				at,
+				pods: names.map((name, i) => ({
+					name,
+					role: i === 0 ? "maintenance" : "control",
+					uid: randomUUID(),
+					compute: `acs-case${i}`,
+					node: "virtual-kubelet-zone",
+					imageId: options.image,
+				})),
+				policy: { uid: "", resourceVersion: "1" },
+				port: 8080,
+				final: { at, policyUid: "", temporaryPolicyAbsent: true },
+				trials: (["allow", "deny", "recovery"] as const).map(
+					(phase, index) => ({
+						phase,
+						at: new Date(now - 3000 + 1000 * index).toISOString(),
+						temporaryPolicyUid: phase === "deny" ? null : randomUUID(),
+						checks: names.flatMap((from) =>
+							names.map((to) => ({
+								from,
+								to,
+								clientExit: 0,
+								observed:
+									phase === "deny" &&
+									from !== to &&
+									(from === pod || to === pod)
+										? "QA_TIMEOUT"
+										: "reachable",
+							})),
+						),
+					}),
+				),
+			},
+		};
+		evidence.observation.policy.uid = evidence.policy.uid;
+		evidence.observation.final.policyUid = evidence.policy.uid;
+		const ready = () =>
+			prepareMaintenancePod(
+				client,
+				{ ...options, maintenanceAcsNetworkEvidence: evidence },
+				AbortSignal.timeout(1000),
+			);
+		await expect(ready()).resolves.toMatchObject({
+			metadata: { uid: live.metadata?.uid },
+		});
+		for (const field of [
+			"workerServiceAccountUid",
+			"release",
+			"namespace",
+			"image",
+			"expiresAt",
+		] as const) {
+			const original = evidence[field];
+			Object.assign(evidence, {
+				[field]:
+					field === "expiresAt"
+						? new Date(now - 1000).toISOString()
+						: randomUUID(),
+			});
+			await expect(ready()).rejects.toThrow();
+			Object.assign(evidence, { [field]: original });
+		}
+		const sample = evidence.observation.pods[0];
+		if (!sample) throw new Error("Missing maintenance sample");
+		for (const field of ["role", "node", "imageId"] as const) {
+			const original = sample[field];
+			sample[field] = "different";
+			await expect(ready()).rejects.toThrow();
+			sample[field] = original;
+		}
+		await client.create({
+			apiVersion: "networking.k8s.io/v1",
+			kind: "NetworkPolicy",
+			metadata: { namespace: options.namespace, name: "overlap" },
+			spec: {
+				podSelector: {
+					matchExpressions: [
+						{
+							key: "app.kubernetes.io/component",
+							operator: "In",
+							values: ["agent-maintenance"],
+						},
+					],
+				},
+				ingress: [{}],
+			},
+		} as import("@kubernetes/client-node").V1NetworkPolicy);
+		await expect(ready()).rejects.toThrow("network policy mismatch");
+		resources.delete("NetworkPolicy/overlap");
+		for (const trial of evidence.observation.trials) {
+			const inbound = trial.checks.find((c) => c.to === pod && c.from !== pod);
+			const outbound = trial.checks.find((c) => c.from === pod && c.to !== pod);
+			if (!inbound || !outbound) throw new Error("Missing maintenance path");
+			for (const check of [inbound, outbound]) {
+				const original = check.observed;
+				check.observed = original === "reachable" ? "QA_TIMEOUT" : "reachable";
+				await expect(ready()).rejects.toThrow();
+				check.observed = original;
+			}
+		}
+		evidence.observation.final.temporaryPolicyAbsent = false;
+		await expect(ready()).rejects.toThrow();
+	});
+
 	it("rejects a new ACS maintenance request when the cloud assigned ECI", async () => {
 		const { client, options } = await readyMaintenanceFixture(
 			"eci-test123",

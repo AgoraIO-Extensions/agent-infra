@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Read-only NetworkPolicy enforcement gate (Engineering Spec §10.1, ADR-0049, #4351).
 // It never creates probes or writes to the cluster; it only checks approved evidence.
+import { networkEvidenceMaxAgeMsV1 as maxEvidenceAgeMs, verifiedMaintenanceAcsSampleV1 } from "../../packages/platform-core/src/maintenance-network-evidence.ts";
 import { activeWorkerSpecs } from "./active-codex-trial.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -21,6 +22,7 @@ import { configurationMount, workerConfigurationSource, workerNetworkFiles } fro
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
 import {
 	agentNetworkPolicyOwnerLabelV1,
+	labelsSatisfySelectorV1,
 	canonicalJsonValueV1,
 	networkPolicyEvidenceSha256V1,
 	networkPolicySpecSha256V1,
@@ -40,7 +42,7 @@ import {
 	validateSessionRuntimePlacementV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-export { matchesComputeLabelsV1, networkPolicySpecSha256V1 };
+export { labelsSatisfySelectorV1, matchesComputeLabelsV1, networkPolicySpecSha256V1 };
 
 const defaultComputes = { agent: "eci", session: "eci" };
 export function probedRuntime(probes) {
@@ -54,7 +56,7 @@ function validateComputes(value) {
 	return value;
 }
 
-export const maxEvidenceAgeMs = 7 * 24 * 60 * 60 * 1000;
+export { maxEvidenceAgeMs };
 const ownerLabel = agentNetworkPolicyOwnerLabelV1;
 // Written by the Worker with the placement it injected (apps/platform-worker agent-workload-placement.ts).
 const placementAnnotation = "agent-infra.agora.io/agent-workload-placement";
@@ -561,7 +563,7 @@ function imageNetworkTemplates(image, projected, environment) {
 	const script = `
 		const { networkPolicyTemplateDigestsV1, resolveWorkerEffectiveEgressV1 } = await import("@agent-infra/platform-core");
 		const { projected, environment } = JSON.parse((await import("node:fs")).readFileSync(0, "utf8"));
-		const { runtimeAuth, nativeMetadataGateway, ...base } = projected;
+		const { runtimeAuth, nativeMetadataGateway, maintenanceAcsNetworkEvidence: _maintenance, ...base } = projected;
 		const { policy } = resolveWorkerEffectiveEgressV1({
 			policy: { ...base.egress, ...(runtimeAuth ? { runtimeAuth } : {}) }, nativeMetadataGateway, environment,
 		});
@@ -720,49 +722,6 @@ export function placementSelectorSha256V1(
 			}),
 		),
 	);
-}
-
-/**
- * Full Kubernetes LabelSelector semantics (matchLabels and matchExpressions) over a
- * label set. A selector this code cannot judge counts as satisfied, so the probe
- * labels are rejected rather than waved through (#4383 R4 S3).
- */
-export function labelsSatisfySelectorV1(labels, selector) {
-	if (!selector || typeof selector !== "object") return true;
-	const hasShape = "matchLabels" in selector || "matchExpressions" in selector;
-	const matchLabels = hasShape ? selector.matchLabels : selector;
-	const expressions = hasShape ? selector.matchExpressions : undefined;
-	if (matchLabels !== undefined) {
-		if (
-			!matchLabels ||
-			typeof matchLabels !== "object" ||
-			Array.isArray(matchLabels)
-		)
-			return true;
-		for (const [key, value] of Object.entries(matchLabels))
-			if (labels[key] !== value) return false;
-	}
-	for (const expression of expressions ?? []) {
-		const values = Array.isArray(expression?.values) ? expression.values : [];
-		const present = Object.hasOwn(labels, expression?.key);
-		switch (expression?.operator) {
-			case "In":
-				if (!present || !values.includes(labels[expression.key])) return false;
-				break;
-			case "NotIn":
-				if (present && values.includes(labels[expression.key])) return false;
-				break;
-			case "Exists":
-				if (!present) return false;
-				break;
-			case "DoesNotExist":
-				if (present) return false;
-				break;
-			default:
-				return true;
-		}
-	}
-	return true;
 }
 
 const variantSubstitutionKeys = (variant) => {
@@ -1235,7 +1194,7 @@ function effectiveWorkerNetworkConfig(projected, environment) {
 	// does: same function, and the rendered Worker container environment.
 	let config;
 	try {
-		const { runtimeAuth, nativeMetadataGateway, ...base } = projected;
+		const { runtimeAuth, nativeMetadataGateway, maintenanceAcsNetworkEvidence: _maintenance, ...base } = projected;
 		const effective = resolveWorkerEffectiveEgressV1({
 			policy: { ...base.egress, ...(runtimeAuth ? { runtimeAuth } : {}) },
 			nativeMetadataGateway,
@@ -1277,6 +1236,7 @@ function workerSelectors(rendered) {
 export function validateNetworkPolicyEnforcementV1({
 	evidence: input,
 	deploymentConfig: configInput,
+	maintenanceAcsNetworkEvidence,
 	workerConfigurationSha256,
 	targetMatchesSource = true,
 	renderedManifest,
@@ -1326,6 +1286,21 @@ export function validateNetworkPolicyEnforcementV1({
 		observed.namespace?.uid !== evidence.namespace.uid
 	)
 		fail("EVIDENCE_SCOPE_MISMATCH");
+
+	if (maintenanceAcsNetworkEvidence !== undefined) {
+		let sample;
+		try { sample = verifiedMaintenanceAcsSampleV1(maintenanceAcsNetworkEvidence, now); }
+		catch { fail("MAINTENANCE_ISOLATION_UNPROVEN"); }
+		const proof = maintenanceAcsNetworkEvidence;
+		const worker = rendered.worker.spec.template.spec.containers.find(c => c.name === "platform-worker");
+		const env = name => worker?.env?.find(e => e.name === name)?.value;
+		if (rendered.computes.agent !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
+			proof.namespace !== observed.namespace.name || proof.observation.namespaceUid !== observed.namespace.uid ||
+			proof.workerServiceAccountUid !== observed.maintenanceWorkerServiceAccountUid ||
+			!env("PLATFORM_MAINTENANCE_TOKEN_FILE") || proof.release !== env("PLATFORM_MAINTENANCE_RELEASE") || proof.image !== env("PLATFORM_MAINTENANCE_IMAGE") ||
+			!observed.nodes?.some(n => n.metadata.name === sample.node && n.metadata.uid === proof.nodeUid))
+			fail("MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+	}
 
 	const candidates = eciCandidateNodesV1(
 		observed.nodes ?? [],
@@ -1962,17 +1937,26 @@ async function runGate() {
 		});
 
 	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
+	if (scope && projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
 	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);
+	const observed = scope ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
+	if (observed && projected.maintenanceAcsNetworkEvidence !== undefined) {
+		const account = JSON.parse(kubectl(["get", "serviceaccount", "agent-infra-worker", "-n", namespace, "-o", "json"]));
+		if (account.metadata?.namespace !== namespace || account.metadata?.name !== "agent-infra-worker" || account.metadata.deletionTimestamp)
+			fail("MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+		observed.maintenanceWorkerServiceAccountUid = account.metadata.uid;
+	}
 	const summary = !evidenceFile && scope ? scope : validateNetworkPolicyEnforcementV1({
 		evidence,
 		deploymentConfig,
+		maintenanceAcsNetworkEvidence: projected.maintenanceAcsNetworkEvidence,
 		renderedManifest: workloadManifest,
 		workerConfigurationSha256,
 		targetMatchesSource,
 		atomicPeer,
-		observed: collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer),
+		observed,
 	});
 	if (rollout) {
 		workerNetworkSource(target.worker.spec.template.spec, candidate);

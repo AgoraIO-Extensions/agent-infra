@@ -1194,3 +1194,64 @@ export function resolveWorkerEffectiveEgressV1(input: {
 		nativeMetadataGatewayPort,
 	};
 }
+
+/**
+ * Full Kubernetes LabelSelector semantics (matchLabels and matchExpressions) over a
+ * label set. A selector this code cannot judge counts as satisfied, so the probe
+ * labels are rejected rather than waved through (#4383 R4 S3).
+ */
+interface KubernetesLabelSelector {
+	matchLabels?: Record<string, string>;
+	matchExpressions?: { key: string; operator: string; values?: string[] }[];
+}
+export function labelsSatisfySelectorV1(
+	labels: Record<string, string>,
+	selector?: KubernetesLabelSelector | Record<string, string>,
+) {
+	if (!selector || typeof selector !== "object") return true;
+	const hasShape = "matchLabels" in selector || "matchExpressions" in selector;
+	const matchLabels = hasShape
+		? (selector as KubernetesLabelSelector).matchLabels
+		: selector;
+	const expressions = hasShape
+		? (selector as KubernetesLabelSelector).matchExpressions
+		: undefined;
+	if (matchLabels !== undefined) {
+		if (
+			!matchLabels ||
+			typeof matchLabels !== "object" ||
+			Array.isArray(matchLabels)
+		)
+			return true;
+		for (const [key, value] of Object.entries(matchLabels))
+			if (labels[key] !== value) return false;
+	}
+	for (const expression of expressions ?? []) {
+		const values = Array.isArray(expression?.values) ? expression.values : [];
+		const labelValue = labels[expression?.key];
+		const present = Object.hasOwn(labels, expression?.key);
+		switch (expression?.operator) {
+			case "In":
+				if (
+					!present ||
+					labelValue === undefined ||
+					!values.includes(labelValue)
+				)
+					return false;
+				break;
+			case "NotIn":
+				if (present && labelValue !== undefined && values.includes(labelValue))
+					return false;
+				break;
+			case "Exists":
+				if (!present) return false;
+				break;
+			case "DoesNotExist":
+				if (present) return false;
+				break;
+			default:
+				return true;
+		}
+	}
+	return true;
+}

@@ -1,8 +1,12 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	acsPodMetadataV1,
+	labelsSatisfySelectorV1,
+	type MaintenanceAcsNetworkEvidenceV1,
+	maintenanceNetworkPolicySpecV1,
 	matchesComputePodMetadataV1,
 	observedComputeInstanceIdV1,
+	verifiedMaintenanceAcsSampleV1,
 } from "@agent-infra/platform-core";
 import type {
 	KubernetesObject,
@@ -33,6 +37,7 @@ export interface MaintenanceWorkloadOptions {
 	image: string;
 	storageClass: string;
 	placement?: AgentWorkloadPlacementV1;
+	maintenanceAcsNetworkEvidence?: MaintenanceAcsNetworkEvidenceV1;
 	idleMs?: number | null;
 	imagePullSecretName?: string;
 	release?: string;
@@ -74,12 +79,7 @@ export function maintenanceWorkload(options: MaintenanceWorkloadOptions) {
 		apiVersion: "networking.k8s.io/v1",
 		kind: "NetworkPolicy",
 		metadata,
-		spec: {
-			podSelector: { matchLabels: labels },
-			policyTypes: ["Ingress", "Egress"],
-			ingress: [],
-			egress: [],
-		},
+		spec: maintenanceNetworkPolicySpecV1(labels),
 	};
 	const compute = acsPodMetadataV1(options.placement?.compute);
 	const pod: V1Pod = {
@@ -368,8 +368,7 @@ export async function provisionMaintenancePod(
 			!matchesComputePodMetadataV1(compute, current.metadata)
 		)
 			throw new Error("Invalid maintenance Pod placement");
-		// An ACS candidate cannot have an admitted shell. A rollback may also
-		// restore an older release image and idle timeout when replacing it.
+		// Rolling back the placement can also restore the previous image and idle timeout.
 		const retireAcs = compute === "acs" && options.placement?.compute !== "acs";
 		verifyPod(current, pod, retireAcs ? "retire" : "keep");
 		if (!current.metadata?.deletionTimestamp) {
@@ -413,7 +412,57 @@ export async function prepareMaintenancePod(
 	signal: AbortSignal,
 ) {
 	const pod = await provisionMaintenancePod(client, options, signal);
-	// The release currently admits the interactive maintenance role on ECI.
+	const evidence = options.maintenanceAcsNetworkEvidence;
+	if (
+		evidence &&
+		options.placement?.compute === "acs" &&
+		observedComputeInstanceIdV1("acs", pod.metadata?.annotations)
+	) {
+		// NetworkPolicies are additive. An overlapping allow policy invalidates
+		// the default-deny result, including a preflight control left behind.
+		const [serviceAccount, policies] = await Promise.all([
+			client.read("ServiceAccount", "agent-infra-worker"),
+			client.list<V1NetworkPolicy>("NetworkPolicy", ""),
+		]);
+		const sample = verifiedMaintenanceAcsSampleV1(evidence, Date.now());
+		const selected = policies.filter((policy) =>
+			labelsSatisfySelectorV1(
+				pod.metadata?.labels ?? {},
+				policy.spec?.podSelector,
+			),
+		);
+		const own = selected.find(
+			(policy) => policy.metadata?.name === pod.metadata?.name,
+		);
+		if (
+			!own ||
+			selected.some(
+				(policy) =>
+					!policy.spec ||
+					policy.spec.ingress?.length ||
+					policy.spec.egress?.length,
+			)
+		)
+			throw new Error("ACS maintenance network policy mismatch");
+		const expected = maintenanceWorkload(options).policy;
+		assertMaintenanceResourceOwnership(own, expected);
+		maintenancePolicySelector(own, expected);
+		if (
+			serviceAccount?.metadata?.uid !== evidence.workerServiceAccountUid ||
+			serviceAccount.metadata.namespace !== options.namespace ||
+			serviceAccount.metadata.deletionTimestamp ||
+			options.namespace !== evidence.namespace ||
+			(options.release ?? "agent-infra") !== evidence.release ||
+			options.image !== evidence.image ||
+			pod.spec?.nodeName !== sample.node ||
+			pod.status?.containerStatuses?.find((c) => c.name === "maintenance")
+				?.imageID !== sample.imageId
+		)
+			throw new Error(
+				"ACS maintenance deployment differs from its isolation evidence",
+			);
+		return pod;
+	}
 	if (options.placement || pod.metadata?.labels?.[agentLabel])
 		assertMaintenancePodCompute(pod, "eci");
 	return pod;

@@ -10,6 +10,7 @@ export function workerNetworkFields(module) {
 	}
 	const gateway = module.nativeMetadataGateway;
 	return {
+		...(module.maintenanceAcsNetworkEvidence === undefined ? {} : { maintenanceAcsNetworkEvidence: module.maintenanceAcsNetworkEvidence }),
 		workerSelector: policy.workerSelector,
 		routeNamespace: policy.routeNamespace,
 		routeSelector: policy.routeSelector,

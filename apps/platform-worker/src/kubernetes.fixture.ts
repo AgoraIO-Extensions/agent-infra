@@ -345,8 +345,7 @@ export function fakeKubernetesApi() {
 				[...resources.values()].filter(
 					(object) =>
 						object.kind === kind &&
-						key &&
-						object.metadata?.labels?.[key] === value,
+						(!selector || object.metadata?.labels?.[key ?? ""] === value),
 				),
 			) as T[];
 		},

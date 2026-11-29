@@ -115,6 +115,7 @@ type DeploymentConfiguration = (
 	  }
 ) & {
 	readonly oidcEmployees?: WecomEmployeeConfiguration;
+	readonly maintenanceAcsNetworkEvidence?: import("@agent-infra/platform-core").MaintenanceAcsNetworkEvidenceV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly automaticTemplatePublications?: readonly import("./template-publication-worker.js").WorkerTemplatePublicationV1[];
 	readonly evaluationPolicy?: {
@@ -1765,6 +1766,8 @@ export async function createMaintenanceTerminalOptions() {
 				image,
 				storageClass,
 				placement: agentWorkloadPlacement,
+				maintenanceAcsNetworkEvidence:
+					configuration.maintenanceAcsNetworkEvidence,
 				idleMs: workloadInput.idleSandboxReclaimAfterMs,
 				release: process.env.PLATFORM_MAINTENANCE_RELEASE,
 				imagePullSecretName: workloadInput.policy.imagePullSecretName,
