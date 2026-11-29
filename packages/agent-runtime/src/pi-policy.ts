@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, glob, readdir, readFile, stat } from "node:fs/promises";
+import { access, glob, lstat, readdir, readFile, stat } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
 import {
@@ -19,7 +19,10 @@ import {
 	piPublishedReadPath,
 	piSettledEntryType,
 } from "./pi-tools.js";
-import { openWorkspaceDirectory } from "./sandbox-attachments.js";
+import {
+	openWorkspaceDirectory,
+	sandboxDirectoryPath,
+} from "./sandbox-attachments.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
 import { replaceWorkspaceFile } from "./workspace-file-write.js";
 import {
