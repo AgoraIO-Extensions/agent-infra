@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import { maintenanceConsumerDigestsV1 } from "@agent-infra/model-catalog";
+import {
+	acsPodMetadataV1,
+	matchesComputePodMetadataV1,
+} from "@agent-infra/platform-core";
 import type { PostgresAgentConfigurationQueryV1 } from "@agent-infra/platform-store";
 import type {
 	V1Job,
@@ -7,8 +11,10 @@ import type {
 	V1Pod,
 } from "@kubernetes/client-node";
 import {
-	agentWorkloadPlacementShapeV1,
+	acceptsAdoptedAgentWorkloadPlacementV1,
+	agentWorkloadPlacementRecordV1,
 	agentWorkloadPodPlacementV1,
+	agentWorkloadPlacementAnnotationV1 as placementKey,
 } from "./agent-workload-placement.js";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import { workloadImagePullSpecV1 } from "./kubernetes-runtime-comparison.js";
@@ -21,6 +27,7 @@ import {
 } from "./maintenance-terminal-workload.js";
 import { workloadResourceNameV1 } from "./workload-resource-name.js";
 
+const agentLabel = "agent-infra.agora.io/agent";
 export const maintenanceViewClaim = (agentId: string) =>
 	`${workloadResourceNameV1(agentId)}-views`;
 type NativeProject = "claude" | "codex" | "opencode" | "pi";
@@ -46,7 +53,7 @@ export function createSessionMaintenanceViews(
 			labels: {
 				"app.kubernetes.io/component": "agent-maintenance-view",
 				...(settings.placement
-					? { "agent-infra.agora.io/agent": workloadResourceNameV1(agentId) }
+					? { [agentLabel]: workloadResourceNameV1(agentId) }
 					: {}),
 				"app.kubernetes.io/instance": settings.release ?? "agent-infra",
 				"agent-infra.agora.io/maintenance-directory":
@@ -161,6 +168,11 @@ export function createSessionMaintenanceViews(
 		verify?: { digest: string; includeReferences?: true },
 	) {
 		const meta = metadata(scope.agentId, name);
+		const placement = settings.placement;
+		const compute = placement?.compute ?? "eci";
+		const computeMetadata = acsPodMetadataV1(compute);
+		const record = agentWorkloadPlacementRecordV1(placement);
+		const containerName = placement ? `snapshot-${compute}` : "snapshot";
 		let sourceVolume:
 			| {
 					name: string;
@@ -202,13 +214,18 @@ export function createSessionMaintenanceViews(
 		const job: V1Job = {
 			apiVersion: "batch/v1",
 			kind: "Job",
-			metadata: meta,
+			metadata: { ...meta, ...(placement ? { annotations: record } : {}) },
 			spec: {
 				ttlSecondsAfterFinished: 300,
 				backoffLimit: 2,
 				activeDeadlineSeconds: 180,
 				template: {
-					metadata: { labels: meta.labels },
+					metadata: {
+						labels: { ...meta.labels, ...computeMetadata.labels },
+						...(placement
+							? { annotations: { ...record, ...computeMetadata.annotations } }
+							: {}),
+					},
 					spec: {
 						automountServiceAccountToken: false,
 						enableServiceLinks: false,
@@ -223,7 +240,7 @@ export function createSessionMaintenanceViews(
 						},
 						containers: [
 							{
-								name: "snapshot",
+								name: containerName,
 								image: settings.image,
 								command,
 								securityContext: {
@@ -254,12 +271,83 @@ export function createSessionMaintenanceViews(
 				},
 			},
 		};
-		const actual = await ensureMaintenanceResource(client, job);
+		const actual = await ensureMaintenanceResource(
+			client,
+			job,
+			async (created) => {
+				if (
+					created.metadata?.annotations?.[placementKey] ===
+						record[placementKey] &&
+					created.spec?.template.metadata?.annotations?.[placementKey] ===
+						record[placementKey] &&
+					created.spec?.template.spec?.containers[0]?.name === containerName &&
+					created.metadata?.labels?.[agentLabel] === meta.labels[agentLabel]
+				)
+					return;
+				// Only remove the rejected create response, with its UID/resourceVersion preconditions.
+				await client.delete(created);
+				throw new Error("Invalid maintenance snapshot placement");
+			},
+		);
+		const recorded = actual.metadata?.annotations?.[placementKey];
+		const labels = actual.metadata?.labels;
+		const owner = labels?.[agentLabel];
+		if (!actual.spec) throw new Error("Invalid maintenance snapshot Pod");
+		const template = actual.spec.template;
+		const templateRecord = template?.metadata?.annotations?.[placementKey];
+		// The fixed Job's container name separates new cloud Jobs from pre-record snapshots across retries.
+		const receiptContainer = template?.spec?.containers[0]?.name;
+		const legacyContainer = receiptContainer === "snapshot";
+		const matchesJobLabels = (candidate: V1Pod["metadata"]) =>
+			[
+				agentLabel,
+				"agent-infra.agora.io/maintenance-directory",
+				"app.kubernetes.io/instance",
+				"app.kubernetes.io/component",
+			].every((key) => candidate?.labels?.[key] === labels?.[key]);
+		// Workers before placement records wrote the Agent owner and exact ECI template.
+		const originalRecord =
+			recorded ??
+			(owner === undefined || !legacyContainer
+				? undefined
+				: template?.spec?.nodeSelector?.["kubernetes.io/arch"]);
+		const originalCompute = originalRecord === "acs:amd64" ? "acs" : "eci";
+		if (
+			(actual.spec.suspend && originalRecord !== undefined) ||
+			(!legacyContainer &&
+				(!recorded || receiptContainer !== `snapshot-${originalCompute}`)) ||
+			((!legacyContainer || templateRecord !== undefined) &&
+				recorded !== templateRecord) ||
+			(owner !== undefined &&
+				(owner !== workloadResourceNameV1(scope.agentId) ||
+					originalRecord === undefined)) ||
+			(owner === undefined && recorded !== undefined) ||
+			!matchesJobLabels(template?.metadata) ||
+			!matchesComputePodMetadataV1(originalCompute, template?.metadata) ||
+			(recorded === undefined &&
+				Object.keys(acsPodMetadataV1("acs").annotations).some((key) =>
+					Object.hasOwn(template?.metadata?.annotations ?? {}, key),
+				))
+		)
+			throw new Error("Invalid maintenance snapshot placement");
+		const complete = actual.status?.conditions?.some(
+			(c) => c.type === "Complete" && c.status === "True",
+		);
 		const checkPod = (spec: V1Pod["spec"], live: boolean) => {
 			if (
-				settings.placement &&
-				agentWorkloadPlacementShapeV1(settings.placement, spec, live) !==
-					"placed"
+				originalRecord !== undefined || placement !== undefined
+					? !acceptsAdoptedAgentWorkloadPlacementV1(
+							undefined,
+							originalRecord,
+							spec,
+							live,
+						)
+					: spec?.nodeSelector?.type === "virtual-kubelet" ||
+						spec?.tolerations?.some(
+							(t) =>
+								t.key === "virtual-kubelet.io/provider" &&
+								t.value === "alibabacloud",
+						)
 			)
 				throw new Error("Invalid maintenance snapshot placement");
 			const container = spec?.containers[0];
@@ -279,7 +367,7 @@ export function createSessionMaintenanceViews(
 				spec.securityContext.runAsGroup !== 1000 ||
 				!spec.securityContext.runAsNonRoot ||
 				spec.securityContext.seccompProfile?.type !== "RuntimeDefault" ||
-				container.name !== "snapshot" ||
+				container.name !== receiptContainer ||
 				container.image !== settings.image ||
 				JSON.stringify(container.command) !== JSON.stringify(command) ||
 				container.args?.length ||
@@ -325,18 +413,39 @@ export function createSessionMaintenanceViews(
 				throw new Error("Invalid maintenance snapshot Pod");
 		};
 		checkPod(actual.spec?.template.spec, false);
+		if (actual.metadata?.deletionTimestamp) return undefined;
+		const failed = actual.status?.conditions?.some(
+			(c) => c.type === "Failed" && c.status === "True",
+		);
 		if (
-			actual.status?.conditions?.some(
-				(c) => c.type === "Failed" && c.status === "True",
-			)
-		)
-			throw new Error("Maintenance view preparation failed");
-		if (
-			!actual.status?.conditions?.some(
-				(c) => c.type === "Complete" && c.status === "True",
-			)
-		)
+			actual.spec.suspend ||
+			(!complete &&
+				!failed &&
+				originalRecord === undefined &&
+				placement?.legacyUnplaced === "reject")
+		) {
+			// Removing this UID from the active component also fences readers rolled back to the old Worker.
+			await client.replace<V1Job>({
+				...actual,
+				metadata: {
+					...actual.metadata,
+					labels: {
+						...labels,
+						"app.kubernetes.io/component": "agent-maintenance-view-retired",
+					},
+				},
+				spec: {
+					...actual.spec,
+					suspend: false,
+					parallelism: 0,
+					activeDeadlineSeconds: 1,
+					ttlSecondsAfterFinished: 0,
+				},
+			});
 			return undefined;
+		}
+		if (failed) throw new Error("Maintenance view preparation failed");
+		if (!complete) return undefined;
 		const jobUid = actual.metadata?.uid;
 		if (!jobUid) throw new Error("Missing maintenance Job identity");
 		const pods = await client.list<V1Pod>(
@@ -359,9 +468,19 @@ export function createSessionMaintenanceViews(
 				checkPod(p.spec, true);
 				if (p.status?.phase !== "Succeeded") return undefined;
 				const completed = p.status.containerStatuses?.find(
-					(c) => c.name === "snapshot" && c.state?.terminated?.exitCode === 0,
+					(c) =>
+						c.name === receiptContainer && c.state?.terminated?.exitCode === 0,
 				);
-				if (completed) assertMaintenancePodCompute(p, settings.placement);
+				if (completed) {
+					if (
+						!matchesJobLabels(p.metadata) ||
+						p.metadata?.annotations?.[placementKey] !== templateRecord ||
+						!matchesComputePodMetadataV1(originalCompute, p.metadata)
+					)
+						throw new Error("Invalid maintenance snapshot placement");
+					if (originalRecord !== undefined)
+						assertMaintenancePodCompute(p, originalCompute);
+				}
 				return completed;
 			})
 			.find((completed) => completed !== undefined);

@@ -263,7 +263,7 @@ test("a drained Session writer still identifies recoverable ACS allocations in u
 	assert.deepEqual(acsRolloutBackends(target, [drained]), ["eci"]);
 });
 
-test("retained maintenance view and check Jobs require the original ECI placement", () => {
+test("retained maintenance view, check and reference Jobs require the original ECI placement", () => {
 	const agent = "agent-" + "a".repeat(32);
 	const sandbox = uid(31);
 	const labels = {
@@ -272,9 +272,15 @@ test("retained maintenance view and check Jobs require the original ECI placemen
 		"agent-infra.agora.io/maintenance-directory": agent,
 		"agent-infra.agora.io/agent": agent,
 	};
-	for (const [name, status] of [
-		["maint-view-" + sandbox, { active: 1 }],
-		["maint-check-" + "e".repeat(40), { succeeded: 1 }],
+	const digest = "d".repeat(64);
+	for (const [name, status, args] of [
+		["maint-view-" + sandbox, { active: 1 }, [sandbox]],
+		["maint-check-" + "e".repeat(40), { succeeded: 1 }, [sandbox, digest]],
+		[
+			"maint-refs-" + "e".repeat(40),
+			{ active: 1 },
+			["--opencode-native", sandbox, digest, "--skill-references"],
+		],
 	]) {
 		const f = fixture();
 		const job = {
@@ -290,7 +296,7 @@ test("retained maintenance view and check Jobs require the original ECI placemen
 						containers: [
 							{
 								name: "snapshot",
-								command: ["node", "/app/dist/maintenance-view.mjs", sandbox],
+								command: ["node", "/app/dist/maintenance-view.mjs", ...args],
 							},
 						],
 					},
@@ -305,6 +311,15 @@ test("retained maintenance view and check Jobs require the original ECI placemen
 			new Set(acsRolloutBackends(acsOnly, [], [], ["acs"], [job])),
 			new Set(["acs", "eci"]),
 		);
+		if (name.startsWith("maint-refs-")) {
+			const snapshot = job.spec.template.spec.containers[0];
+			const validCommand = snapshot.command;
+			snapshot.command = validCommand.slice(0, -1);
+			rejects(f, "FOREIGN_PLACEMENT");
+			snapshot.command = [...validCommand.slice(0, -2), "--skill-references"];
+			rejects(f, "FOREIGN_PLACEMENT");
+			snapshot.command = validCommand;
+		}
 		const live = job.spec.template.metadata.labels;
 		live["alibabacloud.com/acs"] = "true";
 		rejects(f, "FOREIGN_PLACEMENT");

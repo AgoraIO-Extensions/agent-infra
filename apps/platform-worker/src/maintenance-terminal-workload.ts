@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { observedComputeInstanceIdV1 } from "@agent-infra/platform-core";
 import type {
 	KubernetesObject,
 	V1NetworkPolicy,
@@ -9,7 +10,6 @@ import {
 	type AgentWorkloadPlacementV1,
 	agentWorkloadPlacementShapeV1,
 	agentWorkloadPodPlacementV1,
-	isProviderPodAnnotationV1,
 } from "./agent-workload-placement.js";
 import {
 	type WorkerKubernetesClientV1,
@@ -151,14 +151,17 @@ export function assertMaintenanceResourceOwnership(
 export async function ensureMaintenanceResource<T extends KubernetesObject>(
 	client: WorkerKubernetesClientV1,
 	object: T,
+	verifyCreated?: (resource: T) => Promise<void>,
 ): Promise<T> {
 	const name = object.metadata?.name;
 	if (!name) throw new Error("Missing maintenance resource name");
 	const read = () => client.read<T>(object.kind as WorkloadResourceKind, name);
 	let current = await read();
+	let created = false;
 	if (!current) {
 		try {
 			current = await client.create(object);
+			created = true;
 		} catch (error) {
 			if (
 				!(error instanceof WorkloadKubernetesError && error.code === "conflict")
@@ -169,6 +172,7 @@ export async function ensureMaintenanceResource<T extends KubernetesObject>(
 	}
 	if (!current) throw new Error("Maintenance resource unavailable");
 	assertMaintenanceResourceOwnership(current, object);
+	if (created) await verifyCreated?.(current);
 	return current;
 }
 
@@ -246,19 +250,11 @@ function verifyPod(pod: V1Pod, expected: V1Pod) {
 /** ACK virtual nodes can host both ECI and ACS. Verify the allocated instance. */
 export function assertMaintenancePodCompute(
 	pod: V1Pod,
-	placement: AgentWorkloadPlacementV1 | undefined,
+	compute: "eci" | "acs",
 ) {
-	if (!placement) return;
-	const annotations = pod.metadata?.annotations;
-	const eciKey = "k8s.aliyun.com/eci-instance-id";
-	const eci = annotations?.[eciKey] ?? "";
-	const instance = annotations?.["alibabacloud.com/instance-id"];
-	if (
-		!isProviderPodAnnotationV1(placement.architecture, pod.spec, eciKey, eci) ||
-		(instance !== undefined && instance !== eci)
-	)
+	if (!observedComputeInstanceIdV1(compute, pod.metadata?.annotations))
 		throw new Error(
-			"Maintenance Pod compute does not match admitted ECI placement",
+			`Maintenance Pod compute does not match admitted ${compute.toUpperCase()} placement`,
 		);
 }
 
@@ -323,7 +319,8 @@ export async function prepareMaintenancePod(
 					(c) => c.name === "maintenance" && c.ready,
 				)
 			) {
-				assertMaintenancePodCompute(current, options.placement);
+				// The release admits interactive maintenance on ECI.
+				if (options.placement) assertMaintenancePodCompute(current, "eci");
 				const live = await client.read<V1NetworkPolicy>(
 					"NetworkPolicy",
 					policyName,

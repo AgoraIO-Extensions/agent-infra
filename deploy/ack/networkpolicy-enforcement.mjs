@@ -34,17 +34,13 @@ import {
 
 import {
 	acsPodMetadataV1,
+	matchesComputeLabelsV1,
+	matchesComputePodMetadataV1,
 	observedComputeInstanceIdV1,
 	validateSessionRuntimePlacementV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-export { networkPolicySpecSha256V1 };
-
-export function matchesComputeLabelsV1(compute, labels) {
-	return Object.entries(acsPodMetadataV1("acs").labels).every(
-		([key, value]) => labels?.[key] === (compute === "acs" ? value : undefined),
-	);
-}
+export { matchesComputeLabelsV1, networkPolicySpecSha256V1 };
 
 const defaultComputes = { agent: "eci", session: "eci" };
 export function probedRuntime(probes) {
@@ -135,7 +131,7 @@ function controllerPlacementRecord(item) {
 		!/^agent-[a-f0-9]{32}$/.test(agent ?? "") || labels[directory] !== agent ||
 		!labels[release] || ![component, release, ownerLabel, directory].every((key) => podLabels?.[key] === labels[key]))
 		return undefined;
-	const snapshotName = /^maint-(?:view-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|check-[a-f0-9]{40})$/;
+	const snapshotName = /^maint-(?:view-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|(?:check|refs)-[a-f0-9]{40})$/;
 	if (!snapshotName.test(item.metadata.name) || !matchesComputeLabelsV1("eci", podLabels) ||
 		Object.keys(acsPodMetadataV1("acs").annotations).some((key) => Object.hasOwn(template.metadata.annotations ?? {}, key)))
 		return undefined;
@@ -144,6 +140,12 @@ function controllerPlacementRecord(item) {
 	if (containers?.length !== 1 || snapshot?.name !== "snapshot" ||
 		snapshot.command?.[0] !== "node" || snapshot.command?.[1] !== "/app/dist/maintenance-view.mjs")
 		return undefined;
+	if (item.metadata.name.startsWith("maint-refs-")) {
+		const [, , project, sandbox, digest, flag] = snapshot.command;
+		if (snapshot.command.length !== 6 || !/^--(?:claude|codex|opencode|pi)-native$/.test(project) ||
+			!uidPattern.test(sandbox) || !/^[a-f0-9]{64}$/.test(digest) || flag !== "--skill-references")
+			return undefined;
+	}
 	return template.spec?.nodeSelector?.["kubernetes.io/arch"];
 }
 
@@ -170,13 +172,7 @@ function templateShape(item) {
 	const architecture = compute === "acs" ? "amd64" : record;
 	if (!["amd64", "arm64"].includes(architecture)) return { shape: "foreign" };
 	const metadata = item.spec?.template?.metadata;
-	if (
-		!matchesComputeLabelsV1(compute, metadata?.labels) ||
-		Object.entries(acsPodMetadataV1(compute).annotations).some(
-			([key, value]) => metadata?.annotations?.[key] !== value,
-		)
-	)
-		return { shape: "foreign" };
+	if (!matchesComputePodMetadataV1(compute, metadata)) return { shape: "foreign" };
 	const fields = eciPlacementFieldsV1(architecture);
 	return same(selector, fields.nodeSelector) &&
 		same(tolerations, fields.tolerations)
