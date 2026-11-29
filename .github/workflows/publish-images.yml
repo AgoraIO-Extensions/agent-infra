@@ -45,7 +45,7 @@ concurrency:
 env:
   IMAGE_REPOSITORY_PREFIX: ghcr.io/agoraio-extensions/agent-infra
   RELEASE_SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.full_release && inputs.source_sha || github.sha }}
-  IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke && format('smoke-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && inputs.full_release && format('release-{0}', inputs.source_sha) || github.ref_name }}
+  IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && (inputs.smoke || inputs.browser_declaration != '') && format('smoke-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && inputs.full_release && format('release-{0}', inputs.source_sha) || github.ref_name }}
 
 jobs:
   own-entry-fixture:

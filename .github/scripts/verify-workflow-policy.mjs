@@ -551,7 +551,7 @@ export function validateWorkflowDocuments(workflows) {
     .flatMap((job) => (job.steps ?? []).filter((step) => step.uses?.startsWith("actions/checkout@")));
   if (publish?.on?.push?.branches ||
       publish?.env?.RELEASE_SOURCE_SHA !== sourceSha ||
-      publish?.env?.IMAGE_TAG !== "${{ github.event_name == 'workflow_dispatch' && inputs.smoke && format('smoke-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && inputs.full_release && format('release-{0}', inputs.source_sha) || github.ref_name }}" ||
+      publish?.env?.IMAGE_TAG !== "${{ github.event_name == 'workflow_dispatch' && (inputs.smoke || inputs.browser_declaration != '') && format('smoke-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && inputs.full_release && format('release-{0}', inputs.source_sha) || github.ref_name }}" ||
       fullReleaseInput?.type !== "boolean" ||
       fullReleaseInput?.default !== false ||
       sourceShaInput?.type !== "string" ||

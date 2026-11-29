@@ -8,6 +8,9 @@ const supplementTemplates = new Set(["codex"]);
 
 /** Effective `io.agora.agent.runtime.manifest` label of each Dockerfile stage. */
 function stageManifests(dockerfile) {
+	const fragment = /^ARG STANDARD_BROWSER_FRAGMENT=(.*)$/m.exec(
+		dockerfile,
+	)?.[1];
 	const stages = new Map();
 	let current;
 	for (const line of dockerfile.split("\n")) {
@@ -18,10 +21,16 @@ function stageManifests(dockerfile) {
 			if (from[2]) stages.set(from[2], current);
 			continue;
 		}
-		const label = /^LABEL io\.agora\.agent\.runtime\.manifest='(.+)'\s*$/.exec(
-			line,
-		);
-		if (label && current) current.manifest = JSON.parse(label[1]);
+		const label = /^LABEL io\.agora\.agent\.runtime\.manifest=(.+)$/.exec(line);
+		if (!label || !current) continue;
+		const value = label[1];
+		const json = value.startsWith("'")
+			? value.slice(1, -1)
+			: JSON.parse(value).replace(
+					"${STANDARD_BROWSER_FRAGMENT}",
+					() => fragment,
+				);
+		current.manifest = JSON.parse(json);
 	}
 	return new Map([...stages].map(([name, stage]) => [name, stage.manifest]));
 }
@@ -33,6 +42,7 @@ test("standard templates declare supplementary instructions only after Driver co
 	const runtime = manifests.get("runtime");
 	assert.ok(runtime, "runtime stage must declare the shared manifest");
 	assert.equal(runtime.capabilities.supplementaryInstruction, false);
+	assert.equal(runtime.capabilities.browser, undefined);
 	for (const template of ["codex", "claude", "opencode", "pi", "runner"]) {
 		const manifest = manifests.get(template);
 		assert.ok(manifest, `${template} must inherit or declare a manifest`);
