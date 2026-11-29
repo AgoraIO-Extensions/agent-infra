@@ -113,7 +113,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				openRequest: paseoModelRequest(
 					session,
 					createPaseoModelAuthorizer(
-						session.nativeId ? undefined : options.authorizeInitialModelAction,
+						options.authorizeInitialModelAction,
 						authorize,
 					),
 					() => {
