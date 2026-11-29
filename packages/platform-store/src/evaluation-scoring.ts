@@ -531,12 +531,7 @@ export class PostgresEvaluationScoringV1
 		return this.#transaction(async (tx) => {
 			const intent = await this.#lock(tx, lease);
 			await this.#current(tx, request(lease), intent);
-			if (!intent.keyBinding) throw new EvaluationDataErrorV1("denied");
-			const current = await currentRelayKeyVersionInTransaction(tx, {
-				purpose: "agent-default",
-				subjectId: intent.agentId,
-			});
-			if (!current || !isDeepStrictEqual(current, intent.keyBinding))
+			if (intent.scorer.implementation.kind !== "model" || !intent.keyBinding)
 				throw new EvaluationDataErrorV1("denied");
 			const ciphertext = await readRelayKeyVersionInTransaction(
 				tx,
