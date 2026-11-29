@@ -8,7 +8,11 @@ import {
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
 import { PaseoTransport } from "./paseo-transport.js";
-import { openPiPaseoBrowser, piPaseoBrowserTools } from "./pi-paseo-browser.js";
+import {
+	openPiPaseoBrowser,
+	paseoBrowserAcceptsAttachments,
+	piPaseoBrowserTools,
+} from "./pi-paseo-browser.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 export type PaseoClaudeRuntimeOptions = Pick<
@@ -42,6 +46,8 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 			: options.browserCapability;
 	return SessionRuntimeDriver.open({
 		browserCapability: options.browserCapability,
+		supportsAttachments: true,
+		workspaceAttachments: true,
 		supportsResultFiles: true,
 		sandboxReferences: true,
 		path: options.path,
@@ -58,11 +64,13 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 			nativeModelId: option.model,
 			reasoningLevels: option.reasoningLevels,
 		})),
-		supportsInput: (input) =>
-			"text" in input &&
-			input.attachments.length === 0 &&
-			input.text.trim().length > 0 &&
-			!input.text.trimStart().startsWith("/"),
+		supportsInput: (input, _nativeId, browser) => {
+			const text = "text" in input ? input.text.trim() : "";
+			if (text.startsWith("/")) return false;
+			return input.attachments.length
+				? paseoBrowserAcceptsAttachments(browser, options.browserCapability)
+				: text.length > 0;
+		},
 		// The companion binds daemon lifetime to the Host's connection.
 		retireSession: async () => {},
 		completionStatus: (reason) =>

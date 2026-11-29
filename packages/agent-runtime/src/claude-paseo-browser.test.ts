@@ -15,9 +15,11 @@ import {
 	completeClaudeToolUses,
 	readClaudeFixtureMessage,
 } from "./claude-native.test-support.js";
+import { openPaseoClaudeRuntime } from "./claude-paseo.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
 import { claudePodBrowserLaunch } from "./paseo-pod.js";
 import { openPiPaseoBrowser, piPaseoBrowserTools } from "./pi-paseo-browser.js";
+import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 it.each([true, false])(
 	"delivers only bound browser tools to Claude Query and requires a current report grant (granted=%s)",
@@ -207,3 +209,55 @@ it.each([true, false])(
 	},
 	30000,
 );
+
+it("checks the actual Claude execution files grant before accepting attachments", async () => {
+	const home = await mkdtemp(join(tmpdir(), "claude-attachments-"));
+	const sessions = vi.spyOn(SessionRuntimeDriver, "open");
+	let current = true;
+	const capability = { ...browserConformanceCapability };
+	const driver = await openPaseoClaudeRuntime({
+		paseoCompanion: true,
+		path: home,
+		configVersion: "v1",
+		defaultReasoningLevel: "high",
+		defaultModelOptionId: "test",
+		modelOptions: [
+			{
+				modelOptionId: "test",
+				model: "test",
+				reasoningLevels: ["high"],
+				endpoint: "https://model.example.test",
+				authentication: "bearer",
+			},
+		],
+		authorizeModelAction: vi.fn(),
+		browserCapability: () => capability,
+	});
+	try {
+		const accepts = sessions.mock.calls[0]?.[0].supportsInput;
+		const input = { text: "Upload", attachments: ["file-1"] };
+		const bound = {
+			binding: {
+				...browserConformanceBinding,
+				imageDigest: capability.provenance.imageDigest,
+			},
+			capabilityVersion: capability.capabilityVersion,
+			isCurrent: () => current,
+		};
+		expect(accepts?.(input)).toBe(false);
+		expect(accepts?.(input, undefined, bound)).toBe(true);
+		expect(
+			accepts?.(input, undefined, {
+				...bound,
+				capabilityVersion: bound.capabilityVersion + 1,
+			}),
+		).toBe(false);
+		current = false;
+		expect(accepts?.(input, undefined, bound)).toBe(false);
+		expect(accepts?.({ text: "hello", attachments: [] })).toBe(true);
+	} finally {
+		sessions.mockRestore();
+		await driver.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
