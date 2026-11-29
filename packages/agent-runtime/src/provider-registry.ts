@@ -28,6 +28,8 @@ export type ProviderCapabilityEvidence = Readonly<{
 	result: "confirmed" | "unknown";
 	/** Qualified Pi SDK report creation and publication on this digest and configuration. */
 	resultFiles?: "passed";
+	/** Qualified authorized attachment input on this Pi SDK release. */
+	attachments?: "passed";
 }>;
 
 /** Complete deployment binding assembled by Platform and injected into Host. */
@@ -399,6 +401,10 @@ export function projectProviderCapabilities(
 	if (expected.adapter === "pi-paseo-sdk")
 		return {
 			...disabledCapabilities(),
+			attachments:
+				enabled &&
+				binding.evidence.attachments === "passed" &&
+				declared.attachments,
 			resultFiles:
 				enabled &&
 				binding.evidence.resultFiles === "passed" &&

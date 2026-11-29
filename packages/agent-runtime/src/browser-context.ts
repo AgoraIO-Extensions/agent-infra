@@ -141,7 +141,11 @@ export function createBrowserContextManagerV1(
 		pending = (async () =>
 			options.browserType.launchPersistentContext(profileRoot, {
 				headless: true,
-				acceptDownloads: !options.readOnlyWeb,
+				acceptDownloads:
+					!options.readOnlyWeb ||
+					(capability.operations.includes("files") &&
+						capability.policy.maxDownloads > 0 &&
+						capability.policy.maxDownloadBytes > 0),
 				...(options.readOnlyWeb
 					? await readOnlyBrowserNetwork(capability.policy.allowedOrigins)
 					: {}),

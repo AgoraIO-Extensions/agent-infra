@@ -6,6 +6,7 @@ import {
 	mkdtemp,
 	readdir,
 	readFile,
+	realpath,
 	rm,
 	symlink,
 	writeFile,
@@ -15,6 +16,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FileDescriptorV1 } from "@agent-infra/contracts/files";
 import { expect, it, vi } from "vitest";
+import {
+	browserConformanceBinding,
+	browserConformanceCapability,
+} from "./browser-conformance.test-support.js";
 import { DynamicConnectionRefusalV1 } from "./dynamic-connection.js";
 import {
 	PiRuntimeDriver,
@@ -103,7 +108,9 @@ async function fixture(mode = "normal", withExecutionKeys = false) {
 	};
 }
 
-function resultFileBridge() {
+function resultFileBridge(
+	fileIdFor: (descriptor: FileDescriptorV1) => string = () => "result-file-pi",
+) {
 	const writeResult = vi.fn(
 		async (
 			descriptor: FileDescriptorV1,
@@ -125,7 +132,7 @@ function resultFileBridge() {
 				},
 				{
 					schemaVersion: 1,
-					fileId: "result-file-pi",
+					fileId: fileIdFor(descriptor),
 					kind: "result",
 					descriptor,
 					status: "available",
@@ -442,6 +449,142 @@ function imageBridge(
 
 const piAttachmentRef = (fileId: string) =>
 	createHash("sha256").update(fileId).digest("hex").slice(0, 16);
+
+it("opens the ordinary Pi Paseo browser turn with only its signed attachment and records both of its browser results", async () => {
+	const pod = await realpath(
+		await mkdtemp(join(tmpdir(), "pi-browser-files-")),
+	);
+	const workspaceRoot = join(pod, "var/lib/pi-workspaces");
+	const { fileBridge: resultBridge } = resultFileBridge(
+		(descriptor) => `result-${descriptor.name}`,
+	);
+	const { readInput } = piAttachmentBridge();
+	const browser = {
+		binding: {
+			...browserConformanceBinding,
+			agentId: command.agentId,
+			conversationId: command.conversationId,
+			sessionGeneration: command.sessionGeneration,
+			imageDigest: browserConformanceCapability.provenance.imageDigest,
+		},
+		capabilityVersion: browserConformanceCapability.capabilityVersion,
+	};
+	const uploadRef = `.agent-infra/attachments/${piAttachmentRef("file-txt")}/notes.txt`;
+	const sample = Buffer.from("pi-attachment-text\n");
+	const artifacts = [
+		{
+			kind: "download",
+			name: "page.txt",
+			mediaType: "text/plain",
+			bytes: Buffer.from("site sample"),
+		},
+		{
+			kind: "screenshot",
+			name: "page.png",
+			mediaType: "image/png",
+			bytes: Buffer.from(imageBytes),
+		},
+	] as const;
+	const driver = await PiRuntimeDriver.open({
+		path: join(pod, "var/lib/agent-runtime/pi-driver"),
+		workspaceRoot,
+		configVersion: "configuration-a",
+		defaultModelOptionId: "primary",
+		defaultReasoningLevel: "high",
+		modelOptions: [
+			{
+				modelOptionId: "primary",
+				nativeModelId: "configured/model",
+				reasoningLevels: ["high"],
+			},
+		],
+		paseoSdk: true,
+		browserCapability: browserConformanceCapability,
+		launch: async () => {
+			throw new Error("unexpected fallback");
+		},
+		openPaseoSession: async (session) => ({
+			nativeId: `paseo:${session.runtimeSessionRef}`,
+			supportsImagePrompt: false,
+			select: async () => {},
+			cancel: async () => {},
+			close: async () => {},
+			async prompt(prompt) {
+				await session.admit();
+				expect(prompt).toEqual([
+					{ type: "text", text: expect.stringContaining(uploadRef) },
+				]);
+				if (!session.browserFiles)
+					throw new Error("browser file bridge missing");
+				const upload = await session.browserFiles.readUpload(
+					uploadRef,
+					1024,
+					"browser-upload",
+				);
+				expect(Buffer.from(upload.bytes)).toEqual(sample);
+				for (const { kind, name, mediaType, bytes } of artifacts) {
+					await session.browserFiles.publish({
+						kind,
+						bytes,
+						page: { pageId: "p1", pageRevision: 1 },
+						descriptor: {
+							name,
+							mediaType,
+							sizeBytes: bytes.length,
+							sha256: createHash("sha256").update(bytes).digest("hex"),
+						},
+					});
+				}
+				return { stopReason: "stop" };
+			},
+		}),
+	});
+	try {
+		const submit = {
+			...command,
+			input: {
+				text: "Upload notes.txt to this page and return the download and screenshot",
+				attachments: ["file-txt"],
+			},
+		};
+		const fileBridge = {
+			...resultBridge,
+			readInput,
+			readBrowserInput: async (id: string) => ({
+				...(await readInput(id)),
+				revalidate: () => {},
+			}),
+		};
+		await expect(driver.execute(submit, { fileBridge })).rejects.toMatchObject({
+			code: "RUNTIME_TURN_NOT_SUBMITTED",
+		});
+		const result = await driver.execute(submit, { browser, fileBridge });
+		expect(result.result.outcome).toBe("accepted");
+		expect(
+			await readFile(
+				join(workspaceRoot, result.nativeSessionRef, "workspace", uploadRef),
+			),
+		).toEqual(sample);
+		await vi.waitFor(async () =>
+			expect(
+				await driver.getStatus(result.nativeSessionRef, command.executionId),
+			).toBe("completed"),
+		);
+		const events = await driver.replayEvents(
+			result.nativeSessionRef,
+			command.executionId,
+		);
+		expect(events.filter((event) => event.type === "file")).toMatchObject(
+			artifacts.map(({ name, mediaType }) => ({
+				executionId: command.executionId,
+				payload: { name, mimeType: mediaType, workspaceReference: null },
+			})),
+		);
+	} finally {
+		await driver.close();
+		await rm(pod, { recursive: true, force: true });
+	}
+});
 
 /** #3225：四种常见附件；只有 PNG 另外作为原生图片。 */
 const piAttachments: Record<

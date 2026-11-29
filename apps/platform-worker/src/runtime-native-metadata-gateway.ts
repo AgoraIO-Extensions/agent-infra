@@ -1,5 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import {
+	type BrowserHandoffPageDispatchV1,
+	BrowserHandoffPageDispatchV1Schema,
+	type BrowserHandoffPageResponseV1,
 	type NativeMetadataCurrentRequestV1,
 	NativeMetadataCurrentRequestV1Schema,
 	type NativeMetadataCurrentResponseV1,
@@ -14,6 +17,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { logNativeMetadataHop } from "@agent-infra/native-metadata-transport";
 
+const handoffPagePath = "/internal/platform-worker/v1/browser-handoff-page";
 const gatewayPath = "/internal/platform-worker/v1/native-metadata";
 const currentPath = "/internal/platform-worker/v1/native-metadata/current";
 const maximumRequestBytes = 1_048_576;
@@ -358,6 +362,10 @@ export function createWorkerRuntimeNativeMetadataGatewayAppV1(options: {
 		ReturnType<typeof createWorkerRuntimeNativeMetadataGatewayV1>,
 		"read" | "checkHostCurrent"
 	>;
+	readonly handoffPage?: (
+		input: BrowserHandoffPageDispatchV1,
+		signal: AbortSignal,
+	) => Promise<BrowserHandoffPageResponseV1 | undefined>;
 	/** Store-backed resolver used only by the Runtime Host current callback. */
 	readonly binding?: WorkerRuntimeNativeMetadataBindingResolverV1;
 	readonly callbackCredential?: WorkerRuntimeNativeMetadataCallbackCredentialResolverV1;
@@ -420,6 +428,36 @@ export function createWorkerRuntimeNativeMetadataGatewayAppV1(options: {
 	return {
 		async fetch(request: Request): Promise<Response> {
 			const path = new URL(request.url).pathname;
+			if (
+				path === handoffPagePath &&
+				request.method === "POST" &&
+				options.handoffPage
+			) {
+				const headers = { "Cache-Control": "private, no-store" };
+				if (
+					!authorized(
+						request.headers.get("authorization"),
+						options.serviceToken,
+					)
+				)
+					return new Response(null, { status: 401, headers });
+				let input: BrowserHandoffPageDispatchV1;
+				try {
+					input = BrowserHandoffPageDispatchV1Schema.parse(
+						JSON.parse(await boundedRequestBody(request)),
+					);
+				} catch {
+					return new Response(null, { status: 400, headers });
+				}
+				try {
+					const result = await options.handoffPage(input, request.signal);
+					return result
+						? Response.json(result, { headers })
+						: new Response(null, { status: 404, headers });
+				} catch {
+					return new Response(null, { status: 503, headers });
+				}
+			}
 			if (
 				request.method !== "POST" ||
 				![gatewayPath, currentPath].includes(path)

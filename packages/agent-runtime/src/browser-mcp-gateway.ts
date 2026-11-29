@@ -90,8 +90,7 @@ function pageRevision(
 	descriptor: CodexBrowserToolDescriptorV1,
 	input: Record<string, unknown>,
 ): number {
-	if (descriptor.operation === "navigate" || descriptor.operation === "handoff")
-		return 1;
+	if (descriptor.operation === "navigate") return 1;
 	const revision = input.pageRevision;
 	if (!Number.isSafeInteger(revision) || (revision as number) < 1)
 		throw new Error("BROWSER_PAGE_REFERENCE_INVALID");
@@ -246,7 +245,11 @@ export async function createBrowserMcpGatewayV1(
 					return { content: [{ type: "text", text: path }] };
 				}
 				if (!descriptor) return invalidResult();
-				const revision = pageRevision(descriptor, args);
+				const revision =
+					descriptor.operation === "handoff"
+						? input.context.handoff?.currentPage?.()?.pageRevision
+						: pageRevision(descriptor, args);
+				if (!revision) return invalidResult();
 				const toolRequest = {
 					tool: name,
 					arguments: args,

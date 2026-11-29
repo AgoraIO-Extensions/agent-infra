@@ -285,6 +285,7 @@ export type RuntimeBrowserExecutionContextFactoryInputV1 =
 		readonly executionId: string;
 		/** Initial page revision for the newly assembled request-local context. */
 		readonly pageRevision: number;
+		readonly originalReceiptOnly?: true;
 	};
 
 function invalidRequest(): never {
@@ -439,6 +440,7 @@ async function createBrowserExecutionContextForCommand(
 	browser: AdmittedBrowserContext | undefined,
 	executionId: string,
 	principal: RuntimeBrowserExecutionContextV1["principal"] = undefined,
+	originalReceiptOnly?: true,
 ): Promise<RuntimeBrowserExecutionContextV1 | undefined> {
 	if (!browser) return undefined;
 	const admittedVersion = browser.capabilityVersion;
@@ -450,7 +452,7 @@ async function createBrowserExecutionContextForCommand(
 	const assertCurrent = authorizeRelease
 		? () => authorizeRelease(admittedPrincipal)
 		: undefined;
-	if (assertCurrent) {
+	if (assertCurrent && !originalReceiptOnly) {
 		try {
 			assertCurrent();
 		} catch (error) {
@@ -476,6 +478,7 @@ async function createBrowserExecutionContextForCommand(
 		binding: structuredClone(admittedBinding),
 		executionId,
 		pageRevision: 1,
+		...(originalReceiptOnly ? { originalReceiptOnly } : {}),
 	});
 	if (
 		!created ||
@@ -484,6 +487,15 @@ async function createBrowserExecutionContextForCommand(
 		!isDeepStrictEqual(created.principal, admittedPrincipal)
 	)
 		return undefined;
+	if (originalReceiptOnly)
+		return Object.freeze({
+			binding: Object.freeze(admittedBinding),
+			capabilityVersion: admittedVersion,
+			principal: admittedPrincipal,
+			isCurrent: created.isCurrent,
+			verifyFormReceipt: created.verifyFormReceipt,
+			close: created.close,
+		});
 	const { executeTool, executeSideEffect, handoff } = created;
 	const guarded: RuntimeBrowserExecutionContextV1 = {
 		...created,
@@ -1094,6 +1106,26 @@ export class RuntimeHost {
 			runtimeAuthorizationDenied();
 		return browser;
 	}
+	private retainBrowser(
+		executionId: string,
+		browser: RuntimeBrowserExecutionContextV1,
+	) {
+		const original = this.activeBrowserExecutions.get(executionId);
+		if (original) runtimeAuthorizationDenied();
+		let closing: Promise<void> | undefined;
+		const active: RuntimeBrowserExecutionContextV1 = Object.freeze({
+			...browser,
+			close: () => {
+				if (this.activeBrowserExecutions.get(executionId) === active)
+					this.activeBrowserExecutions.delete(executionId);
+				closing ??= Promise.resolve().then(() => browser.close?.());
+				return closing;
+			},
+		});
+		this.activeBrowserExecutions.set(executionId, active);
+		return active;
+	}
+
 	private async executeBrowserHandoffV3(
 		request: RuntimeBrowserHandoffRequestV3,
 		claims: import("@agent-infra/contracts/runtime").RuntimeExecutionGrantClaimsV2,
@@ -1118,13 +1150,78 @@ export class RuntimeHost {
 			request.handoff.kind === "take-over"
 		)
 			browser.assertReleaseCurrent?.();
+		const command = request.handoff;
+		const handoff = browser.handoff;
+		const readRuntime = handoff?.runtime;
+		if (command.kind === "page") {
+			if (
+				!handoff?.page ||
+				!readRuntime ||
+				request.principal.kind !== "user" ||
+				command.operatorId !== request.principal.id ||
+				command.runtime.subjectId !== request.principal.id
+			)
+				runtimeAuthorizationDenied();
+			const live = () => {
+				signal.throwIfAborted();
+				if (
+					(this.options.grantValidationV2?.now ?? Date.now)() >=
+					claims.expiresAt
+				)
+					runtimeAuthorizationDenied();
+				this.options.store.checkRequestV3(claims);
+				this.browserForControl(request, claims.principal);
+				if (command.command.kind !== "view") browser.assertReleaseCurrent?.();
+				const actual = readRuntime();
+				// Page revision may advance within the pinned Page while the owner is in control.
+				handoff.controller.assertBinding({
+					...command.runtime,
+					pageRevision: actual.pageRevision,
+				});
+				if (
+					!command.runtime.authorized ||
+					!command.runtime.browserAlive ||
+					!actual.authorized ||
+					!actual.browserAlive
+				)
+					runtimeAuthorizationDenied();
+				return actual;
+			};
+			live();
+			const record = handoff.controller.snapshot();
+			if (!record || record.handoffId !== command.handoffId)
+				runtimeAuthorizationDenied();
+			if (command.command.kind === "view" && record.status !== "active")
+				return { record };
+			const assertOperator = () =>
+				handoff.controller.assertOperator({
+					handoffId: command.handoffId,
+					operatorId: command.operatorId,
+					runtime: live(),
+				});
+			assertOperator();
+			const view = await handoff.page(command.command, assertOperator);
+			assertOperator();
+			return { record, view };
+		}
+		const current = handoff?.runtime?.();
+		// The original request and all stored operation bindings remain immutable. A
+		// navigated revision can only be obtained from this live, pinned controller.
+		const runtime =
+			current && command.kind === "return-to-agent"
+				? { ...command.runtime, pageRevision: current.pageRevision }
+				: command.runtime;
 		const record = await this.options.driver.executeBrowserHandoff(
 			nativeSessionRef,
 			request.executionId,
-			request.handoff as import("./driver.js").RuntimeBrowserHandoffRequestV1,
+			{
+				...command,
+				runtime,
+			} as import("./driver.js").RuntimeBrowserHandoffRequestV1,
 			{ browser },
 		);
-		return record ?? null;
+		if (record?.status !== "active") handoff?.clearFrame?.();
+		return { record: record ?? null };
 	}
 	private async executeBrowserSideEffectV3(
 		request: import("@agent-infra/contracts/runtime").RuntimeBrowserSideEffectConfirmationRequestV3,
@@ -1143,13 +1240,56 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserSideEffectV3:${nativeSessionStateCategory(session.session)}`,
 			);
+		const revalidate = () => {
+			signal.throwIfAborted();
+			if (
+				this.closed ||
+				(this.options.grantValidationV2?.now ?? Date.now)() >= claims.expiresAt
+			)
+				runtimeAuthorizationDenied();
+			this.options.store.checkRequestV3(claims);
+		};
+		revalidate();
+		if (request.verifyOnly) {
+			if (!this.options.driver.queryBrowserSideEffect)
+				runtimeAuthorizationDenied();
+			const live = this.activeBrowserExecutions.has(request.executionId);
+			const browser = live
+				? this.browserForControl(request, claims.principal)
+				: await createBrowserExecutionContextForCommand(
+						this.options.createBrowserExecutionContext,
+						runtimeBrowserExecutionContextForCommand(
+							this.browserExecutionContext,
+							request,
+						),
+						request.executionId,
+						claims.principal,
+						true,
+					);
+			try {
+				if (!browser?.principal || browser.isCurrent?.() === false)
+					runtimeAuthorizationDenied();
+				return await this.options.driver.queryBrowserSideEffect(
+					nativeSessionRef,
+					request.executionId,
+					{ ...request, revalidate },
+					{ browser },
+					signal,
+				);
+			} finally {
+				if (!live) await browser?.close?.();
+			}
+		}
 		const browser = this.browserForControl(request, claims.principal);
-		signal.throwIfAborted();
-		if (request.command === "confirm") browser.assertReleaseCurrent?.();
+		const authorizeDecision = () => {
+			revalidate();
+			if (request.command === "confirm") browser.assertReleaseCurrent?.();
+		};
+		authorizeDecision();
 		return this.options.driver.executeBrowserSideEffect(
 			nativeSessionRef,
 			request.executionId,
-			request,
+			{ ...request, revalidate: authorizeDecision },
 			{ browser },
 			signal,
 		);
@@ -1179,6 +1319,11 @@ export class RuntimeHost {
 		// A closed Host cannot authorize another request. Release its Key references
 		// without changing running/unknown receipts or claiming native drain.
 		// In-flight requests retain their own credential until Driver close drains them.
+		await Promise.allSettled(
+			[...this.activeBrowserExecutions.values()].map((browser) =>
+				browser.close?.(),
+			),
+		);
 		this.executionKeys.clear();
 		this.activeBrowserExecutions.clear();
 	}
@@ -1225,6 +1370,7 @@ export class RuntimeHost {
 			executionGrant: Object.freeze({ ...request.grant }),
 		});
 		const port = fileBridge(binding, evidence);
+		const readBrowserInput = port.readBrowserInput?.bind(port);
 		const operationId = request.operation.id;
 		const assertOperationCurrent = () =>
 			this.options.store.assertOperationAuthorityCurrent(
@@ -1235,6 +1381,36 @@ export class RuntimeHost {
 			);
 		return {
 			readInput: (fileId, signal) => port.readInput(fileId, signal),
+			...(readBrowserInput
+				? {
+						readBrowserInput: async (
+							fileId: string,
+							operationRef: string,
+							signal?: AbortSignal,
+						) => {
+							assertOperationCurrent();
+							const input = await readBrowserInput(
+								fileId,
+								operationRef,
+								signal,
+							);
+							// A later confirmed form submission uses its own request signal and the original file authority.
+							const revalidate = () => {
+								this.requireLegacyHost();
+								assertOperationCurrent();
+								input.revalidate();
+							};
+							try {
+								signal?.throwIfAborted();
+								revalidate();
+								return { ...input, revalidate };
+							} catch (error) {
+								await input.body.cancel().catch(() => {});
+								throw error;
+							}
+						},
+					}
+				: {}),
 			writeResult: async (descriptor, body, options) => {
 				// #3226：结果写入以当前可续期的执行授权为准，而不是签名 Grant 的窗口；
 				// 停止、撤权或代次变化后不再发起写入。
@@ -3711,7 +3887,10 @@ export class RuntimeHost {
 			result.outcome === "rejected"
 		) {
 			this.executionKeys.delete(operation.executionId);
-			this.activeBrowserExecutions.delete(operation.executionId);
+			void this.activeBrowserExecutions
+				.get(operation.executionId)
+				?.close?.()
+				.catch(() => undefined);
 		}
 	}
 
@@ -3869,6 +4048,14 @@ export class RuntimeHost {
 								readInput(fileId: string, signal?: AbortSignal) {
 									return originalFileBridge.readInput(fileId, signal);
 								},
+								...(originalFileBridge.readBrowserInput
+									? {
+											readBrowserInput:
+												originalFileBridge.readBrowserInput.bind(
+													originalFileBridge,
+												),
+										}
+									: {}),
 								revalidate() {
 									originalFileBridge.revalidate();
 								},
@@ -3909,14 +4096,14 @@ export class RuntimeHost {
 				operation.command.executionId,
 				operation.keyScopeV4?.principal,
 			);
-			if (
-				browser &&
-				(operation.kind === "submit-turn" ||
-					operation.kind === "native-command")
-			)
-				this.activeBrowserExecutions.set(operation.executionId, browser);
-			const executionContext = browser
-				? { ...(driverContext ?? {}), browser }
+			const executionBrowser =
+				browser?.principal &&
+				(operation.command.kind === "submit-turn" ||
+					operation.command.kind === "native-command")
+					? this.retainBrowser(operation.command.executionId, browser)
+					: browser;
+			const executionContext = executionBrowser
+				? { ...(driverContext ?? {}), browser: executionBrowser }
 				: driverContext;
 			const executed = await callDriverExecute(() =>
 				this.options.driver.execute(operation.command, executionContext),

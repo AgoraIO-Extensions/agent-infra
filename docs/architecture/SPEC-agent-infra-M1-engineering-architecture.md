@@ -2567,7 +2567,7 @@ unknown、终态、停止和只读查询不能取得该恢复权。历史事件�
 
 Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox、RuntimeHost、Execution 事件和 File Grant，不新增浏览器调度器、共享浏览器服务或第二套 Session 权威。共享契约位于 `packages/contracts/src/runtime/browser-capability.ts`，同时作为 Runtime Manifest declaration、Runtime capability projection 和 Platform/API projection 的唯一来源。
 
-- 部署可在 Worker 的 `nativeEgress` 选择 `mode: public-web`。Worker 为有已准入浏览器声明的标准 Pi SDK Session 配置公网 HTTP/HTTPS（TCP 80、443），覆盖公网 IPv4 和全球单播 IPv6。公网地址和 CDN 轮换无需更新站点 IP 清单。编译器排除特殊用途地址与部署声明的数据库、Kubernetes API 和 Pod 网段。已声明浏览器的 Pi SDK 会话冷启动，领取后按当前绑定建立 Pod 与网络策略。Agent 详情将浏览器标为待会话探测。该策略覆盖该 Pod 内的进程。Worker 仅向已领取、具有服务端浏览器绑定的 Pi SDK 业务会话分配此策略。带工作区快照物化的 Pod 沿 §15 的专用目标出站。此路径提供的工具见 §11.5 的浏览器动作约束。现场回执绑定实际 Session NetworkPolicy、镜像、generation 和 fence，并记录公网访问、受保护网段内合成端点和普通会话对照的实测结果。有路由的地址族分别验证。基础浏览器在 Chromium 建连前按本次声明的 origin 限定目标，页面可使用 HTTP 读取、导航和本地交互。对外写入需要副作用能力与确认。编译器同时从公网规则中排除部署声明的专用服务 IP，文件交换沿 §10.1.1 的独立目的地。
+- 部署可在 Worker 的 `nativeEgress` 选择 `mode: public-web`。Worker 为标准 Codex、Claude Code、OpenCode 和 Pi 模板中具有已准入浏览器声明的 Paseo Session 配置公网 HTTP/HTTPS（TCP 80、443），覆盖公网 IPv4 和全球单播 IPv6。公网地址和 CDN 轮换无需更新站点 IP 清单。编译器排除特殊用途地址与部署声明的数据库、Kubernetes API 和 Pod 网段。已声明浏览器的标准 Paseo 会话冷启动，领取后按当前绑定建立 Pod 与网络策略。Agent 详情将浏览器标为待会话探测。该策略覆盖该 Pod 内的进程。Worker 仅向已领取、具有服务端浏览器绑定的上述标准模板业务会话分配此策略。带工作区快照物化的 Pod 沿 §15 的专用目标出站。此路径提供的工具见 §11.5 的浏览器动作约束。现场回执绑定实际 Session NetworkPolicy、镜像、generation 和 fence，并记录公网访问、受保护网段内合成端点和普通会话对照的实测结果。有路由的地址族分别验证。基础浏览器在 Chromium 建连前按本次声明的 origin 限定目标，页面可使用 HTTP 读取、导航和本地交互。对外写入需要副作用能力与确认。编译器同时从公网规则中排除部署声明的专用服务 IP，文件交换沿 §10.1.1 的独立目的地。
 - Worker 创建公网浏览器 Session Pod 时设置 Kubernetes 调度门。在解除调度门前，核对准入后的 Pod 标签、选中该 Pod 的 Session NetworkPolicy 及命名空间中的额外出站策略，并在业务回读时再次核对。Session Pod 使用 `agent-ref`，若携带 Agent Workload 专属的 `agent-infra.agora.io/agent` 标签，拒绝接收业务。只有要求此专属标签的策略可按两个 Pod 的归属判定互斥。其余可能选中会话的额外出站策略仍阻止执行。
 - Manifest declaration 只声明 capability version、操作类别和 policy limits；它不能证明 Chromium/Playwright 已安装或可用。只有当前 Sandbox 内固定 Browser Runtime probe 通过后，Runtime 才能返回 `available`。
 - `available` projection 必须绑定 Chromium/Playwright provenance、不可变镜像 Digest、操作类别、域/资源 policy 和 conformance receipt。`not_configured`、`probe_failed`、`unavailable`、`stale` 和版本不支持必须返回稳定脱敏错误码；调用方不能把缺少投影解释为可用。
@@ -2581,6 +2581,8 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 - Browser Runtime 不把 Cookie、Storage、BrowserContext、页面原生标识、凭证或无关页面内容带出 RuntimeHost。浏览器动作继续绑定当前 Agent、Conversation、Execution、Session generation 和 fence。
 - Browser action request 与 terminal record 必须携带同一不可变 execution binding：Agent、Conversation、Execution、capability version、page revision、Session generation 和 resource fence；Runtime 的 readback 只接受与当前 binding 逐字段一致的记录，不能用 JSON 文本顺序或调用方重新推断替代核对。该 binding 透传与 record 归属见 [ADR-0021](ADR-0021-browser-action-record-binding.md)。
 - 导航和观察属于普通 Browser operation；提交、发布、删除、购买、权限变更等动作必须进入现有持久确认与审计协议。超时、连接中断、进程退出或 ACK 丢失时沿原 operation 查询，不自动重放副作用。
+- Runtime V2 事件流可从已授权执行发布浏览器接管请求或待确认动作。Host 将脱敏请求写入原 Session 日志，Worker 核对主体、Agent、Conversation、Execution、generation 和 fence 后持久化。决定来自原用户当前授权下的 Conversation 命令。
+- 用户从原 Web 会话接管同一 Chromium 页面。实时视口经固定 API、Worker 和原 Host 的短时控制 Grant 交付；Host 复验当前本人、Execution、页面和接管状态。每帧只接受一次人工操作，文本在本人浏览器中加密，仅原 Host 解密。画面和人工输入不写入事件、审计、文件或模型上下文。刷新时从原 Host 重新读取控制状态。
 - 截图、下载和上传只能经现有 File Grant。Runtime 不能读取任意 Sandbox 路径、枚举对象或取得长期对象存储凭证；File Grant 的对象、主体、Execution、generation 和 operation 绑定保持不变。
 - Web/API 只消费版本化 projection；能力状态读取失败必须明确报错，不能返回空能力或由 prompt、env、Skill、Owner 配置伪造。四个标准模板和 `platform-adapter` 的实际可用能力取 Manifest、probe 和启动 conformance 的交集。
 

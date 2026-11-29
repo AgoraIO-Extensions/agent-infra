@@ -219,6 +219,12 @@ export interface RuntimeFileInputV1 {
 
 export interface RuntimeFileBridgePortV1 {
 	readInput(fileId: string, signal?: AbortSignal): Promise<RuntimeFileInputV1>;
+	/** Re-exchanges the signed input for the original browser action using its current File Grant. */
+	readBrowserInput?(
+		fileId: string,
+		operationRef: string,
+		signal?: AbortSignal,
+	): Promise<RuntimeFileInputV1 & { revalidate(): void }>;
 	writeResult(
 		descriptor: FileDescriptorV1,
 		body: ReadableStream<Uint8Array>,
@@ -596,16 +602,21 @@ export function createRuntimeNativeTextInputPortV1(input: {
 	};
 }
 
-async function readBoundedInput(
+export async function readBoundedInput(
 	body: ReadableStream<Uint8Array>,
 	limit: number,
+	signal?: AbortSignal,
 ): Promise<Uint8Array> {
 	const reader = body.getReader();
+	const cancel = () => void reader.cancel().catch(() => {});
+	signal?.addEventListener("abort", cancel, { once: true });
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	try {
+		signal?.throwIfAborted();
 		while (true) {
 			const next = await reader.read();
+			signal?.throwIfAborted();
 			if (next.done) break;
 			if (!(next.value instanceof Uint8Array))
 				throw new Error("RUNTIME_FILE_INPUT_INVALID");
@@ -613,7 +624,11 @@ async function readBoundedInput(
 			if (total > limit) throw new Error("RUNTIME_FILE_INPUT_INVALID");
 			chunks.push(next.value);
 		}
+	} catch (error) {
+		cancel();
+		throw error;
 	} finally {
+		signal?.removeEventListener("abort", cancel);
 		reader.releaseLock();
 	}
 	if (total !== limit) throw new Error("RUNTIME_FILE_INPUT_INVALID");

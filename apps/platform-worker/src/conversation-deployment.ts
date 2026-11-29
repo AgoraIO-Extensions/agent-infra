@@ -43,7 +43,10 @@ import {
 	type SessionSandboxReconciliationClaimV1,
 	sessionSandboxFileExchangeTokenV1,
 } from "@agent-infra/platform-core";
-import { verifiedSessionDeploymentV1 } from "@agent-infra/platform-store";
+import {
+	type CoreSandboxPodProbeV1,
+	verifiedSessionDeploymentV1,
+} from "@agent-infra/platform-store";
 import type {
 	V1Pod,
 	V1Secret,
@@ -1716,6 +1719,23 @@ function retainedResources(receipt: SessionSandboxStopReceiptV1) {
 }
 
 /** Production resource receiver; invoked only under the original Store lease. */
+export async function isCoreSandboxPodReplacedV1(
+	client: WorkloadRuntimeOptionsV1["client"],
+	binding: CoreSandboxPodProbeV1,
+) {
+	if (client.namespace !== binding.pod.namespace) return false;
+	const live = await client.read("Pod", binding.pod.name);
+	return (
+		!!live &&
+		live.metadata?.uid !== binding.pod.uid &&
+		isOwnedCoreSessionPodV1(
+			live,
+			{ ...binding, namespace: client.namespace, podName: binding.pod.name },
+			binding.sandbox,
+		)
+	);
+}
+
 export function createProductionSessionSandboxReceiverV1(
 	workload: WorkloadRuntimeOptionsV1,
 	options: {

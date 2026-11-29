@@ -13,6 +13,7 @@ import {
 	ConversationRuntimeHostError,
 	createConversationDispatchUseCaseV1,
 	createConversationEventUseCaseV1,
+	parseConversationPersistedEventPayloadV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
 	type SessionSandboxPolicyV1,
@@ -21,6 +22,7 @@ import {
 	sessionSandboxRetryDelayMsV1,
 } from "@agent-infra/platform-core";
 import {
+	type CoreSandboxPodProbeV1,
 	ExternalServiceStore,
 	openPostgresConversationDispatchStoreV1,
 	outboxWakeChannelV1,
@@ -74,6 +76,9 @@ export interface PlatformConversationWorkerOptionsV2
 	/** Closes deployment-owned stores assembled outside the Worker process. */
 	readonly closeDeployment?: () => Promise<void>;
 	readonly sandboxPolicy: SessionSandboxPolicyV1;
+	readonly isCoreSandboxPodReplaced?: (
+		binding: CoreSandboxPodProbeV1,
+	) => Promise<boolean>;
 	readonly receiveSandbox: (
 		claim: SessionSandboxReconciliationClaimV1,
 		signal: AbortSignal,
@@ -528,6 +533,7 @@ export function createPlatformConversationWorkerV2(
 								hostSessionRef: request.hostSessionRef,
 								runtimeGrant: request.grant,
 								command: request.command,
+								...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 								binding: request.binding,
 								...(request.confirmation
 									? { confirmation: request.confirmation }
@@ -565,37 +571,27 @@ export function createPlatformConversationWorkerV2(
 						claim: invocation.claim,
 						confirmationId: invocation.command.confirmationId,
 					});
-					const sideEffectEvent = event as {
-						type: "browser.side_effect";
-						binding: ConversationRuntimeBrowserSideEffectRequestV1["binding"] & {
-							capabilityRevision: number;
-						};
-						requestedAt: string;
-						expiresAt: string;
-						operation: string;
-						targetOrigin: string;
-						redactedTargetSummary: string;
-					} | null;
-					if (sideEffectEvent?.type !== "browser.side_effect") return null;
-					const binding = sideEffectEvent.binding;
-					if (!binding || typeof binding !== "object") return null;
+					if (!event) return null;
+					const sideEffectEvent = parseConversationPersistedEventPayloadV1(
+						event.event,
+					);
+					if (
+						sideEffectEvent.type !== "browser.side_effect" ||
+						sideEffectEvent.binding.subjectId !== invocation.identity.userId
+					)
+						return null;
+					const {
+						subjectId: _,
+						capabilityRevision: __,
+						...runtimeBinding
+					} = sideEffectEvent.binding;
+					const confirmation = sideEffectEvent;
 					const command =
 						invocation.command.command === "confirm_side_effect"
 							? ("confirm" as const)
 							: invocation.command.command === "reject_side_effect"
 								? ("reject" as const)
 								: ("cancel" as const);
-					const { capabilityRevision: _capabilityRevision, ...runtimeBinding } =
-						binding as Record<string, unknown>;
-					const confirmation = sideEffectEvent;
-					if (
-						typeof confirmation.requestedAt !== "string" ||
-						typeof confirmation.expiresAt !== "string" ||
-						typeof confirmation.operation !== "string" ||
-						typeof confirmation.targetOrigin !== "string" ||
-						typeof confirmation.redactedTargetSummary !== "string"
-					)
-						return null;
 					return {
 						schemaVersion: 1,
 						requestId: invocation.requestId,
@@ -611,8 +607,9 @@ export function createPlatformConversationWorkerV2(
 						hostSessionRef: invocation.hostSessionRef,
 						runtimeGrant: invocation.runtimeGrant,
 						command,
-						binding:
-							runtimeBinding as unknown as ConversationRuntimeBrowserSideEffectRequestV1["binding"],
+						binding: runtimeBinding,
+						acceptedAt: event.acceptedAt,
+						previous: event.previous,
 						confirmation: {
 							requestedAt: confirmation.requestedAt,
 							expiresAt: confirmation.expiresAt,
@@ -775,6 +772,8 @@ export function createPlatformConversationWorkerV2(
 	}
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let polling: Promise<number> | undefined;
+	let probing: Promise<void> | undefined;
+	let nextProbe = 0;
 	let resourceTimer: ReturnType<typeof setTimeout> | undefined;
 	let sampling: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
@@ -1360,6 +1359,26 @@ export function createPlatformConversationWorkerV2(
 	}
 	function poll() {
 		if (stopped || signal.aborted) return;
+		const read = options.isCoreSandboxPodReplaced;
+		if (read && !probing && performance.now() >= nextProbe) {
+			nextProbe = performance.now() + 5000;
+			probing = store
+				.probeReadyCoreSandboxPod(async (binding) => {
+					signal.throwIfAborted();
+					const replaced = await read(binding);
+					signal.throwIfAborted();
+					return replaced;
+				})
+				.then((reopened) => {
+					if (reopened) wake();
+				})
+				.catch(() => {
+					if (!signal.aborted) log("CORE_SANDBOX_POD_PROBE_UNAVAILABLE");
+				})
+				.finally(() => {
+					probing = undefined;
+				});
+		}
 		if (!polling)
 			void tick().catch(() => log("CONVERSATION_DISCOVERY_UNAVAILABLE"));
 		if (!stopped && !signal.aborted)
@@ -1411,6 +1430,7 @@ export function createPlatformConversationWorkerV2(
 				const runningResults = await Promise.allSettled([
 					runtimeClose,
 					polling,
+					probing,
 					sampling,
 					...[...running.values()].map((entry) => entry.promise),
 				]);
