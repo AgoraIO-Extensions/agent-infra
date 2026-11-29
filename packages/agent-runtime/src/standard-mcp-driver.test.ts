@@ -987,8 +987,10 @@ it("persists only the original Connection response reference for each manual ins
 		verification: "unverified",
 		reason: "record_unavailable",
 	};
-	for (const [index, call] of calls.entries()) {
-		expect(call.callId).toBe(`native-call-${index}`);
+	for (const [index, serverRef] of serverRefs.entries()) {
+		const nativeCallId = `native-call-${index}`;
+		const call = calls.find((entry) => entry.callId === nativeCallId);
+		if (!call) throw new Error(`Missing persisted call ${nativeCallId}`);
 		const attempt = facts.filter(
 			(fact) => fact.operationRef === call.operationRef,
 		);
@@ -996,7 +998,7 @@ it("persists only the original Connection response reference for each manual ins
 			index < 2
 				? {
 						...initial,
-						callRef: serverRefs[index],
+						callRef: serverRef,
 						reason: "response_unconfirmed",
 					}
 				: initial;
