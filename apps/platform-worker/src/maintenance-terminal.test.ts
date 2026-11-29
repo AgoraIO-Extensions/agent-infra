@@ -72,7 +72,7 @@ describe("creator maintenance without a Conversation", () => {
 	);
 
 	it("keeps the creator terminal on the compute covered by its release", async () => {
-		const { client, options } = await readyMaintenanceFixture(
+		const { client, options, live } = await readyMaintenanceFixture(
 			undefined,
 			"acs-test123",
 		);
@@ -85,9 +85,7 @@ describe("creator maintenance without a Conversation", () => {
 				},
 				AbortSignal.timeout(2000),
 			),
-		).rejects.toThrow(
-			"Maintenance Pod compute does not match admitted ECI placement",
-		);
+		).resolves.toMatchObject({ metadata: { uid: live.metadata?.uid } });
 	});
 
 	it.each(["absent", "different", "additional"] as const)(

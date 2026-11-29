@@ -319,8 +319,11 @@ export async function prepareMaintenancePod(
 					(c) => c.name === "maintenance" && c.ready,
 				)
 			) {
-				// The release admits interactive maintenance on ECI.
-				if (options.placement) assertMaintenancePodCompute(current, "eci");
+				if (options.placement)
+					assertMaintenancePodCompute(
+						current,
+						options.placement.compute ?? "eci",
+					);
 				const live = await client.read<V1NetworkPolicy>(
 					"NetworkPolicy",
 					policyName,
