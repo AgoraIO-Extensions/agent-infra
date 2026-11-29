@@ -1173,6 +1173,10 @@ export async function assembleRuntimeHost(
 							})
 						: binding === "codex"
 							? await openPaseoCodexRuntime({
+									...(sessionScope &&
+									environment.AGENT_INFRA_CODEX_PROJECT_INSTRUCTIONS === "true"
+										? { deploymentSkillScope: sessionScope, skillDirectory }
+										: {}),
 									textOnly:
 										environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true",
 									...messagesConfiguration,
