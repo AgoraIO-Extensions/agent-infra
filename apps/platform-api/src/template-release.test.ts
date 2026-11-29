@@ -753,7 +753,13 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		expect((await scopedRequest(deployment, "registration")).status).toBe(404);
 		expect(await snapshot()).toEqual(before);
 	});
-	it("keeps a scoped Agent on its adopted digest until the next catalog publication", async () => {
+	it.each(["registered", "revoked"] as const)(
+		"updates a scoped Agent on the next catalog publication with the old registration %s",
+		verifyScopedCatalogReplacement,
+	);
+	async function verifyScopedCatalogReplacement(
+		registration: "registered" | "revoked",
+	) {
 		const deployedTarget = { ...target, templateId: "codex" };
 		const deployment = await scopedDeployment(deployedTarget);
 		await db.unsafe(
@@ -1103,6 +1109,12 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 						await allowed({ ...issued, revision: issued.revision + 1 }),
 					).toBe(false);
 					expect((await scopedRequest(enabled)).status).toBe(404);
+					expect((await scopedRequest(enabled, "result")).status).toBe(200);
+					if (registration === "revoked") {
+						expect(
+							(await scopedRequest(enabled, "revoke-registration")).status,
+						).toBe(202);
+					}
 					const response = await automaticRequest(
 						app,
 						"run-automatic",
@@ -1125,17 +1137,13 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				} finally {
 					await outbox.close();
 				}
-				expect((await scopedRequest(enabled, "result")).status).toBe(200);
-				expect(
-					(await scopedRequest(enabled, "revoke-registration")).status,
-				).toBe(202);
 			} finally {
 				await app.close();
 			}
 		} finally {
 			await publications.close();
 		}
-	});
+	}
 
 	it("rolls back the scoped release when its Worker receipt expires while the outbox write waits", async () => {
 		const deployment = await scopedDeployment();
