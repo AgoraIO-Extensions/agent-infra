@@ -13,7 +13,10 @@ import type {
 	RuntimeBrowserToolExecutionResultV1,
 	RuntimeExternalActionAuthorizer,
 } from "./driver.js";
-import type { NativeSessionOptions } from "./session-runtime-driver.js";
+import type {
+	NativeSessionOptions,
+	SessionRuntimeDriverOptions,
+} from "./session-runtime-driver.js";
 
 export const piPaseoBrowserOperations = [
 	"navigate",
@@ -28,6 +31,23 @@ export interface PiPaseoBrowserPermit {
 	readonly port: number;
 	readonly token: string;
 	readonly operations: readonly PiPaseoBrowserOperation[];
+}
+
+export function paseoBrowserAcceptsAttachments(
+	browser: NativeSessionOptions["browser"],
+	projection: SessionRuntimeDriverOptions["browserCapability"],
+): boolean {
+	const capability =
+		typeof projection === "function" ? projection() : projection;
+	return (
+		!!browser &&
+		!!capability &&
+		browser.capabilityVersion === capability.capabilityVersion &&
+		browser.binding.imageDigest.split("@").at(-1) ===
+			capability.provenance.imageDigest &&
+		browser.isCurrent?.() !== false &&
+		capability.operations.includes("files")
+	);
 }
 
 export function piPaseoBrowserTools(

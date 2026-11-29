@@ -12001,6 +12001,33 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		}
 	});
 
+	it("ignores a late Core Pod read after another probe takes over (#4520)", async () => {
+		const work = await seed("conversation.turn.submit.v1", {
+			executionStatus: "completed",
+		});
+		const { itemId } = await prepared(work, true);
+		const store = new PostgresConversationDispatchStoreV1({
+			databaseUrl,
+			sandboxPolicy: { ...sandboxPolicy, namespace: "ack-community-m1-4405" },
+		});
+		try {
+			const currentRead = vi.fn(async () => false);
+			const reopened = await store.probeReadyCoreSandboxPod(async () => {
+				// Expire the appointment while the first Pod read is still outstanding.
+				await client`update platform.outbox_items set available_at = now() where id = ${itemId}`;
+				await store.probeReadyCoreSandboxPod(currentRead);
+				return true;
+			});
+			expect(currentRead).toHaveBeenCalledTimes(1);
+			expect(reopened).toBe(false);
+			expect(await sandboxState(work.conversationId)).toMatchObject({
+				intent_status: "succeeded",
+			});
+		} finally {
+			await store.close();
+		}
+	});
+
 	it("does not reopen a Core intent after a newer resource observation wins (#4520)", async () => {
 		const work = await seed("conversation.turn.submit.v1", {
 			executionStatus: "completed",

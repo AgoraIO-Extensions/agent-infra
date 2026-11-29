@@ -293,7 +293,8 @@ export class PostgresConversationDispatchStoreV1
 				where o.available_at <= now()
 				order by o.available_at, o.id limit 1 for update of o skip locked
 			)
-			update platform.outbox_items o set available_at = clock_timestamp() + interval '1 minute'
+			update platform.outbox_items o set available_at = clock_timestamp() + interval '1 minute',
+				updated_at = clock_timestamp()
 			from due where o.id = due.id
 			returning due.*, o.updated_at::text as probe_token, o.delivery_fence`,
 		);

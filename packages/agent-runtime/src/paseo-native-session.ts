@@ -37,6 +37,7 @@ type SessionInput = {
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
+	finalAnswerFiles?: true;
 	piWorkspaceRead?: {
 		observedSkillReads?: ReadonlySet<string>;
 		tempDirectory: string;
@@ -80,6 +81,7 @@ export async function openPaseoNativeSession({
 	compactProvider,
 	prepareSelection,
 	openCodeRead,
+	finalAnswerFiles,
 	piWorkspaceRead,
 }: SessionInput): Promise<
 	NativeSession & { handleCancellationStreamLoss(): Promise<boolean> }
@@ -625,7 +627,7 @@ export async function openPaseoNativeSession({
 					if (status) {
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
-						if (session.browser && status === "stop") {
+						if ((session.browser || finalAnswerFiles) && status === "stop") {
 							// Pre-tool progress is streamed to Web but cannot publish workspace files.
 							const lastTool = items.findLastIndex(
 								(item) => item.type === "tool_call",
