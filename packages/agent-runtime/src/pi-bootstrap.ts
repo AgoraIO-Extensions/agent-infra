@@ -226,9 +226,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 						openRequest: paseoModelRequest(
 							sdkSession.session,
 							createPaseoModelAuthorizer(
-								sdkSession.session.nativeId
-									? undefined
-									: options.authorizeInitialModelAction,
+								options.authorizeInitialModelAction,
 								options.authorizeModelAction,
 							),
 							sdkSession.endTurn,

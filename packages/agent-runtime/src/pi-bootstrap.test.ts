@@ -153,9 +153,7 @@ it("prepares a text-only SDK launch without enumerating native Skills or probing
 				);
 				const openRequest = proxy.mock.lastCall![0].openRequest!;
 				const first = await openRequest("main");
-				expect(await first.resolveCredential?.()).toBe(
-					nativeId ? "ordinary-test-key" : "initial-test-key",
-				);
+				expect(await first.resolveCredential?.()).toBe("initial-test-key");
 				const second = await openRequest("main");
 				expect(await second.resolveCredential?.()).toBe("ordinary-test-key");
 			}
