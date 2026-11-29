@@ -136,6 +136,21 @@ afterAll(async () => {
 	await client?.end();
 	await database?.stop();
 });
+it("requires a submitted Host for a statically configured installation", async () => {
+	await client`update platform.conversation_executions set original_submit_host_session_ref=null,accepted_original_host_session_ref='host-a' where execution_id='execution-a'`;
+	try {
+		const producer = createConnectionInstallationAuthorizationV1({ store });
+		await expect(
+			producer.execute({
+				...request,
+				command: "begin",
+				executionId: "execution-a",
+			}),
+		).rejects.toMatchObject({ code: "denied" });
+	} finally {
+		await client`update platform.conversation_executions set original_submit_host_session_ref='host-a',accepted_original_host_session_ref=null where execution_id='execution-a'`;
+	}
+});
 it("refuses a new statically configured installation for the original Claude SDK Session", async () => {
 	await seedClaudeSessionDeploymentFixture(
 		client,

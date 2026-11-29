@@ -159,3 +159,57 @@ test("scanner projection copies signature files without image home-directory fil
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("bucket and migration Jobs can use slot placement independently of the persistent MinIO Pod", () => {
+	const args = [
+		"--set",
+		"skillHub.enabled=true,skillHub.objectStorage.enabled=true,agentVersion=v1,migrations.enabled=true",
+		"--set-json",
+		'scheduling.skillObjectStorage={"nodeSelector":{"storage":"disk"}}',
+	];
+	const placement = {
+		nodeSelector: {
+			"kubernetes.io/arch": "amd64",
+			"kubernetes.io/os": "linux",
+			type: "virtual-kubelet",
+		},
+		tolerations: [
+			{
+				key: "virtual-kubelet.io/provider",
+				operator: "Equal",
+				value: "alibabacloud",
+				effect: "NoSchedule",
+			},
+		],
+	};
+	for (const scoped of [false, true]) {
+		const result = render(
+			...args,
+			...(scoped
+				? ["--set-json", `scheduling.hooks=${JSON.stringify(placement)}`]
+				: []),
+		);
+		assert.equal(result.status, 0, result.stderr);
+		const docs = parseAllDocuments(result.stdout).map((doc) => doc.toJSON());
+		for (const [kind, name, expected] of [
+			[
+				"Deployment",
+				"agent-infra-minio",
+				{ nodeSelector: { storage: "disk" } },
+			],
+			[
+				"Job",
+				"agent-infra-minio-bucket",
+				scoped ? placement : { nodeSelector: { storage: "disk" } },
+			],
+			["Job", "agent-infra-platform-migration", scoped ? placement : {}],
+			["Job", "agent-infra-directory-migration", scoped ? placement : {}],
+		]) {
+			const pod = docs.find(
+				(resource) => resource.kind === kind && resource.metadata.name === name,
+			).spec.template.spec;
+			assert.deepEqual(pod.nodeSelector, expected.nodeSelector, name);
+			assert.deepEqual(pod.tolerations, expected.tolerations, name);
+		}
+	}
+});
