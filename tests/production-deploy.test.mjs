@@ -529,7 +529,7 @@ if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
 fi
 echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
-if [[ "$2" == rollback ]]; then test -d "$AGENT_INFRA_SOURCE_WORKTREE" && test "$AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE" = "${sourceSha}"; fi
+if [[ "$2" == rollback ]]; then test -d "$AGENT_INFRA_SOURCE_WORKTREE" && test "$AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE" = "${executorTree}"; fi
 if [[ "$2" == gate ]]; then
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi

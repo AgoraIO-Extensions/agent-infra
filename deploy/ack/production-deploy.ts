@@ -745,9 +745,6 @@ function connect(context: Context): void {
 	if (!needs.checkout) return;
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), sourceSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
-	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = capture(context, "git", ["-C", context.source, "write-tree"]).trim();
-	if (!sha40.test(context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE))
-		throw new DeployError("DEPLOY_SOURCE_TREE_UNREADABLE", "cannot read the checked-out source tree");
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
 	const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
