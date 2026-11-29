@@ -86,6 +86,8 @@ export interface StandardMcpOperation {
 }
 
 export type StandardMcpResult = {
+	/** Ledger reference from the authenticated execute_action response. */
+	callRef?: string;
 	phase: "completed" | "failed" | "unknown";
 	contentItems: { type: "inputText"; text: string }[];
 	/** MCP status is distinct from independently verified Connection effects. */
@@ -757,7 +759,13 @@ export class StandardMcpClient {
 			boundedJson(projected);
 			if (containsCredential(projected, this.#input.token))
 				return this.unknown(operation);
+			const callId = result.structuredContent?.callId;
 			return {
+				...(tool.name === "execute_action" &&
+				typeof callId === "string" &&
+				metadataId.test(callId)
+					? { callRef: callId }
+					: {}),
 				phase: completed ? "completed" : "failed",
 				contentItems: projected,
 				success: completed,
