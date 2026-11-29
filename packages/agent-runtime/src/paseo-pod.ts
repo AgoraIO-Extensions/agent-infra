@@ -69,6 +69,20 @@ const requestSchema = z.strictObject({
 	password: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 const failure = () => new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+
+export function parsePaseoPodPermit(
+	template: "pi" | "claude" | "codex" | "opencode",
+	raw: unknown,
+) {
+	const permit = requestSchema.parse(raw);
+	if (
+		!permit.levels.includes(permit.effort) ||
+		(permit.browser &&
+			((template !== "pi" && template !== "claude") || permit.textOnly))
+	)
+		throw failure();
+	return permit;
+}
 const textFlags = [
 	"--no-extensions",
 	"--no-skills",
@@ -506,12 +520,10 @@ export async function runPaseoPodCompanion(
 			stat.size > 4096
 		)
 			throw failure();
-		const permit = requestSchema.parse(
+		const permit = parsePaseoPodPermit(
+			template,
 			JSON.parse(await readFile(permitFile, "utf8")),
 		);
-		if (!permit.levels.includes(permit.effort)) throw failure();
-		if (permit.browser && (template !== "pi" || permit.textOnly))
-			throw failure();
 		// The sockets volume is memory-backed and separate from the session PVC.
 		const ephemeral =
 			claude && permit.browser

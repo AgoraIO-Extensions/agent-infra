@@ -17,7 +17,7 @@ import {
 } from "./claude-native.test-support.js";
 import { openPaseoClaudeRuntime } from "./claude-paseo.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
-import { claudePodBrowserLaunch } from "./paseo-pod.js";
+import { claudePodBrowserLaunch, parsePaseoPodPermit } from "./paseo-pod.js";
 import { openPiPaseoBrowser, piPaseoBrowserTools } from "./pi-paseo-browser.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
@@ -130,7 +130,22 @@ it.each([true, false])(
 			const addr = server.address();
 			if (!addr || typeof addr === "string") throw new Error("missing fixture");
 			const configPath = join(home, "private.mcp.json");
-			const args = await claudePodBrowserLaunch(gateway.permit, configPath);
+			const rawPermit = {
+				sessionRef: randomUUID(),
+				model: "claude-sonnet-4-6",
+				effort: "high",
+				levels: ["high"],
+				proxyPort: 3456,
+				proxyToken: "a".repeat(64),
+				password: "b".repeat(43),
+				browser: gateway.permit,
+			};
+			expect(() =>
+				parsePaseoPodPermit("claude", { ...rawPermit, textOnly: true }),
+			).toThrow();
+			const { browser } = parsePaseoPodPermit("claude", rawPermit);
+			if (!browser) throw new Error("Missing Claude browser permit");
+			const args = await claudePodBrowserLaunch(browser, configPath);
 			expect(args.join(" ")).not.toContain(gateway.permit.token);
 			expect((await stat(configPath)).mode & 0o777).toBe(0o400);
 			const proxy = await openRuntimeMessagesTransport({
