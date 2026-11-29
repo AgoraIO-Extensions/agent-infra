@@ -1287,6 +1287,7 @@ export function validateNetworkPolicyEnforcementV1({
 	)
 		fail("EVIDENCE_SCOPE_MISMATCH");
 
+	const candidates = eciCandidateNodesV1(observed.nodes ?? [], evidence.placement.architecture);
 	if (maintenanceAcsNetworkEvidence !== undefined) {
 		let sample;
 		try { sample = verifiedMaintenanceAcsSampleV1(maintenanceAcsNetworkEvidence, now); }
@@ -1298,14 +1299,11 @@ export function validateNetworkPolicyEnforcementV1({
 			proof.namespace !== observed.namespace.name || proof.observation.namespaceUid !== observed.namespace.uid ||
 			proof.workerServiceAccountUid !== observed.maintenanceWorkerServiceAccountUid ||
 			!env("PLATFORM_MAINTENANCE_TOKEN_FILE") || proof.release !== env("PLATFORM_MAINTENANCE_RELEASE") || proof.image !== env("PLATFORM_MAINTENANCE_IMAGE") ||
-			!observed.nodes?.some(n => n.metadata.name === sample.node && n.metadata.uid === proof.nodeUid))
+			!candidates.some(node => node.metadata.name === sample.node &&
+				node.metadata.uid === proof.nodeUid && !node.metadata.deletionTimestamp))
 			fail("MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
 	}
 
-	const candidates = eciCandidateNodesV1(
-		observed.nodes ?? [],
-		evidence.placement.architecture,
-	);
 	if (candidates.length === 0) fail("NO_CANDIDATE_NODE");
 	const proven = new Map(evidence.nodes.map((node) => [node.name, node.uid]));
 	for (const node of candidates) {

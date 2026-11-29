@@ -325,6 +325,13 @@ test("maintenance admission requires the measured deployment's cluster, namespac
 		change(other.maintenanceAcsNetworkEvidence);
 		rejects(other, "MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
 	}
+	// Release preflight reads the Node again, including same-name replacements.
+	const replaced = structuredClone(f);
+	replaced.observed.nodes[0].metadata.uid = uid(82);
+	rejects(replaced, "MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+	const terminating = structuredClone(f);
+	terminating.observed.nodes[0].metadata.deletionTimestamp = at(1);
+	rejects(terminating, "MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
 	f.maintenanceAcsNetworkEvidence = f.evidence;
 	rejects(f, "MAINTENANCE_ISOLATION_UNPROVEN");
 });
