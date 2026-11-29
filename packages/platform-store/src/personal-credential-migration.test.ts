@@ -203,6 +203,7 @@ beforeAll(async () => {
 		{ idx: 105, tag: "0105_scoped_template_publication_source" },
 		{ idx: 106, tag: "0106_personal_runtime_dispatch" },
 		{ idx: 107, tag: "0107_runtime_target_registrations" },
+		{ idx: 108, tag: "0108_personal_api_relay_key" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({

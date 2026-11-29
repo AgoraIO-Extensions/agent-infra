@@ -157,7 +157,7 @@ beforeEach(async () => {
 	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('agent-default',${configuration.agentId},1,1)`;
 	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('agent-default',${configuration.agentId},1,'original-key',${sql.json({ schemaVersion: 1, purpose: "agent-default", subjectId: configuration.agentId, keyId: "original-key", keyVersion: 1 })})`;
 	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('personal','same-id',1,1)`;
-	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('personal','same-id',1,'original-key',${sql.json({ schemaVersion: 1, purpose: "personal", subjectId: "same-id", keyId: "original-key", keyVersion: 1 })})`;
+	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values('personal','same-id',1,'personal-original-key',${sql.json({ schemaVersion: 1, purpose: "personal", subjectId: "same-id", keyId: "personal-original-key", keyVersion: 1 })})`;
 	await sql`insert into platform.platform_applications(id,name,responsible_user_id,authorization_revision) values('same-id','Application','owner','app-1')`;
 	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${configuration.agentId},'user','same-id')`;
 	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${configuration.agentId},'application','same-id') on conflict do nothing`;
@@ -588,7 +588,8 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 							actor_id: "same-id",
 							channel_id: "api",
 							delivery_fence: 0,
-							relay_key_id: "original-key",
+							relay_key_id:
+								kind === "user" ? "personal-original-key" : "original-key",
 							relay_key_version: 1,
 						},
 						outbox: { status: "pending", lease_owner: null },
@@ -682,7 +683,8 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 						execution: {
 							status: "cancelled",
 							delivery_fence: 0,
-							relay_key_id: "original-key",
+							relay_key_id:
+								kind === "user" ? "personal-original-key" : "original-key",
 							relay_key_version: 1,
 						},
 						message: { status: "failed", failure_code: "TASK_CANCELLED" },
@@ -883,7 +885,8 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 				execution: {
 					status: "cancelled",
 					delivery_fence: 0,
-					relay_key_id: "original-key",
+					relay_key_id:
+						kind === "user" ? "personal-original-key" : "original-key",
 					relay_key_version: 1,
 				},
 				message: { status: "failed", failure_code: "TASK_CANCELLED" },
@@ -1146,7 +1149,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 				reasoning_level: "low",
 				relay_key_purpose: "personal",
 				relay_key_subject_id: "user_alice",
-				relay_key_id: "original-key",
+				relay_key_id: "user_alice-key",
 				relay_key_version: 1,
 			});
 			const originalAudits = await sql<

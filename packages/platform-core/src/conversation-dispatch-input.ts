@@ -472,8 +472,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 				(parsedRelayKeyBinding.purpose === "personal") !== personalSource) ||
 			(!legacyApiUserDefault &&
 				parsedRelayKeyBinding.purpose === "personal" &&
-				parsedPrincipal.kind !== "user") ||
-			(!personalSource && !legacyApiUserDefault)
+				parsedPrincipal.kind !== "user")
 		)
 			return unavailable();
 	}
