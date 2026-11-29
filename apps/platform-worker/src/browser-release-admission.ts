@@ -5,11 +5,13 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry/deployment";
 import {
-	type AgentConfigurationSourceV1,
 	type BrowserReleaseTemplateBindingV1,
 	createDeploymentBrowserReader,
 } from "@agent-infra/model-catalog";
-import { browserConformanceRelease } from "@agent-infra/platform-core";
+import {
+	type AgentConfigurationSourceV1,
+	browserConformanceRelease,
+} from "@agent-infra/platform-core";
 
 type BrowserRelease = NonNullable<WorkloadReadinessRequestV1["browserRelease"]>;
 export type ReadStandardBrowserRelease = (
