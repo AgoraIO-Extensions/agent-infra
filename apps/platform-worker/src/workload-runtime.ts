@@ -2734,7 +2734,13 @@ export function createWorkloadRuntimeV1(
 			// window while its bridge is still starting. Retry one incomplete probe
 			// for Session delivery; any second timeout remains fail-closed and is
 			// handled by the existing reconciliation retry/route closure policy.
-			const health = await observe(state, browserBinding, false, true, expectedPodUid);
+			const health = await observe(
+				state,
+				browserBinding,
+				false,
+				true,
+				expectedPodUid,
+			);
 			return health === "unreachable"
 				? observe(state, browserBinding, false, true, expectedPodUid)
 				: health;

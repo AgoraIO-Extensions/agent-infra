@@ -226,6 +226,7 @@ export interface ConversationRuntimeOptionsV2 {
 	}) => Promise<{
 		readonly baseUrl: string;
 		readonly corePodAdmission?: true;
+		readonly piBrowserFacts?: true;
 		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
 		readonly workerId: string;

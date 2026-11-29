@@ -334,6 +334,37 @@ it("rejects a native snapshot larger than the requested page", async () => {
 	expect((await send("/v1/executions/result", context)).status).toBe(503);
 });
 
+it("rejects an unbounded native timeline", async () => {
+	const f = fixture();
+	const page = (offset: number) =>
+		Array.from({ length: 100 }, (_, index) => ({
+			...f.items[3],
+			type: "tool",
+			orderSeq: offset - index,
+		}));
+	let historyPage = 0;
+	const unbounded = vi.fn<typeof fetch>(async (input, init) => {
+		const path = new URL(String(input)).pathname;
+		if (path.endsWith("/snapshot"))
+			return Response.json({
+				session: f.session,
+				state: { ...f.state, status: "running" },
+				timeline: { items: page(0), hasMore: true },
+			});
+		if (path.endsWith("/timeline"))
+			return Response.json({
+				sessionId: f.session.id,
+				items: page(-++historyPage * 100),
+				hasMore: true,
+			});
+		return f.upstream(input, init);
+	});
+	const send = api(unbounded);
+	await send("/v1/executions", { ...context, text: "input" });
+	expect((await send("/v1/executions/result", context)).status).toBe(503);
+	expect(historyPage).toBe(16);
+});
+
 it("negotiates a recoverable long result in bounded pages for the original operation", async () => {
 	const f = fixture();
 	const answer = '答😀\n"\\\u0001'.repeat(145000);

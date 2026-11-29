@@ -850,24 +850,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					}
 				}
 				return {
-					// Session sandboxes use their own Service contract; the bound Service
-					// is consumed in-cluster over plaintext HTTP (ADR-0020).
-					...(await sessionTransport(
-						service.name,
-						service.namespace,
-						deployment.service.port,
-						sandboxResource.sandbox.sandboxId,
-						!!sandboxResource.policy.podController &&
-							!usesPaseoSdkRuntime(
-								input.purpose === "control"
-									? state.verified?.modelProjection
-									: state.candidate.modelProjection,
-							),
-						sandboxResource.observation?.resources.find((r) => r.kind === "Pod")
-							?.uid,
-						input.registeredRuntime?.sessionPodUid,
-						input.signal,
-					)),
+					...target,
+					...(piBrowser ? { piBrowserFacts: true as const } : {}),
 					workerId: signing.workerId,
 					connectionConsumer,
 				};
