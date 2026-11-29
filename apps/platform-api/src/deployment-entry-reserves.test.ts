@@ -253,6 +253,42 @@ it("reads explicit dynamic Consumer registration policy from the production modu
 	).toEqual(registration);
 });
 
+it("binds the historical revocation source exported by the mounted deployment module", async () => {
+	const entry = await load(
+		undefined,
+		undefined,
+		`export async function connectionHistoricalRevocationSource() {}
+apiInput.connectionHistoricalRevocationSource = async function nestedSource() {};`,
+	);
+	const mounted = await import(
+		String(process.env.PLATFORM_API_CONFIGURATION_MODULE)
+	);
+	expect(
+		entry.createPlatformApiAssemblyInput().connectionHistoricalRevocationSource,
+	).toBe(mounted.connectionHistoricalRevocationSource);
+});
+
+it.each([
+	["missing", ""],
+	[
+		"provided only in apiInput",
+		"apiInput.connectionHistoricalRevocationSource = async () => null;",
+	],
+	[
+		"a static record",
+		'export const connectionHistoricalRevocationSource = { registrationStatus: "revoked" };',
+	],
+])(
+	"keeps historical revocation disabled when its deployment source is %s",
+	async (_case, configuration) => {
+		const entry = await load(undefined, undefined, configuration);
+		expect(
+			entry.createPlatformApiAssemblyInput()
+				.connectionHistoricalRevocationSource,
+		).toBeUndefined();
+	},
+);
+
 it("keeps registration disabled when its production module policy is absent", async () => {
 	const entry = await load();
 	expect(

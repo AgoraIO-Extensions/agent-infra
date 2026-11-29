@@ -250,6 +250,52 @@ export const connectionManualInstallations = platformSchema.table(
 	],
 );
 
+/** §13.5.7 authenticated lifecycle supplement, separate from Worker command history. */
+export const connectionHistoricalRevocationReceipts = platformSchema.table(
+	"connection_historical_revocation_receipts",
+	{
+		id: text("id").primaryKey(),
+		authorizationId: text("authorization_id").notNull(),
+		commandId: text("command_id").notNull(),
+		target: jsonb("target").notNull(),
+		evidence: jsonb("evidence").notNull(),
+		administratorId: text("administrator_id").notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.defaultNow()
+			.notNull(),
+	},
+	(table) => [
+		foreignKey({
+			name: "connection_historical_revocation_install_fk",
+			columns: [table.authorizationId],
+			foreignColumns: [connectionManualInstallations.authorizationId],
+		}),
+		foreignKey({
+			name: "connection_historical_revocation_command_fk",
+			columns: [table.commandId],
+			foreignColumns: [connectionInstallationCommands.id],
+		}),
+		uniqueIndex("connection_historical_revocation_install_unique").on(
+			table.authorizationId,
+		),
+		uniqueIndex("connection_historical_revocation_source_unique").on(
+			sql`(${table.evidence}->>'sourceContract')`,
+			sql`(${table.evidence}->>'sourceReference')`,
+		),
+		check(
+			"connection_historical_revocation_binding",
+			sql`(${table.target}->>'authorizationId'=${table.authorizationId}
+				and ${table.target}->>'commandId'=${table.commandId}
+				and ${table.evidence}->>'connectionAgentId'=${table.target}->>'connectionAgentId'
+				and ${table.evidence}->>'registrationKeyHash'=${table.target}->>'registrationKeyHash'
+				and ${table.evidence}->>'registrationState'='revoked'
+				and ${table.evidence}->>'clientState'='revoked'
+				and ${table.evidence}->>'instanceState'='revoked'
+				and ${table.evidence}->'uniqueRegistrationBinding'='true'::jsonb) is true`,
+		),
+	],
+);
+
 /**
  * §13.5.1 exception item 3: one Platform user per Connection issuer and
  * `principalId`, and one pinned `principalId` per user, across every Agent.

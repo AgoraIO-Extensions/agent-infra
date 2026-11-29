@@ -140,6 +140,31 @@ export function captureConnectionManualInstallationPolicyV1(
 	};
 }
 
+/** The first verified Consumer is fixed across installations of one association revision. */
+export async function readLockedManualConsumers(
+	tx: Pick<Transaction, "execute">,
+	agentId: string,
+	revision: number,
+	authorizationId: string,
+) {
+	const lock = JSON.stringify([
+		"connection-manual-consumer",
+		agentId,
+		revision,
+	]);
+	await tx.execute(
+		sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`,
+	);
+	const rows = await tx.execute(sql`
+		select consumer_id from platform.connection_manual_installations
+		where agent_id=${agentId} and association_revision=${revision} and authorization_id<>${authorizationId} and consumer_id is not null
+		union select r.evidence->>'consumerId' from platform.connection_historical_revocation_receipts r
+		join platform.connection_manual_installations m on m.authorization_id=r.authorization_id
+		where m.agent_id=${agentId} and m.association_revision=${revision} and m.authorization_id<>${authorizationId}
+			and r.target->>'clientId' is null`);
+	return rows.map((row) => row.consumer_id as string);
+}
+
 /** Association first, then authorization, installation and command. Owner writers hold the association exclusively. */
 export async function lockConnectionManualAssociationForInstallationV1(
 	tx: Pick<Transaction, "execute">,

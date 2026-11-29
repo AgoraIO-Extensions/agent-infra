@@ -1,4 +1,11 @@
 import type { ApplicationMaterialGrantActorV1 } from "./application-material-grant.js";
+import {
+	type ConnectionHistoricalRevocationReceiptV1,
+	type ConnectionHistoricalRevocationSourceV1,
+	isConnectionHistoricalRevocationReferenceV1,
+	resolveConnectionHistoricalRevocationReceiptV1,
+} from "./connection-historical-revocation-source.js";
+import type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
 import { ConnectionInstallationErrorV1 } from "./connection-installation.js";
 
 export type ConnectionPrincipalPinAdministrationErrorCodeV1 =
@@ -59,6 +66,21 @@ type StoreRecordResult =
 /** The exception pin Store (§13.5.1 items 4 and 6); it owns the transaction. */
 export interface ConnectionPrincipalPinAdministrationStoreV1 {
 	read(userId: string): Promise<readonly ConnectionPrincipalPinViewV1[]>;
+	readRevocationTarget(
+		authorizationId: string,
+	): Promise<ConnectionHistoricalRevocationTargetV1 | null>;
+	archiveRevocation(input: {
+		readonly target: ConnectionHistoricalRevocationTargetV1;
+		readonly receipt: ConnectionHistoricalRevocationReceiptV1;
+		readonly administratorId: string;
+		readonly requestId: string;
+		readonly traceId: string;
+		readonly beforeCommit: () => Promise<void>;
+	}): Promise<
+		| { readonly outcome: "recorded"; readonly receiptId: string }
+		| { readonly outcome: "stale" | "not_found" }
+	>;
+
 	requestRelease(input: StoreRecordInput): Promise<StoreRecordResult>;
 	recordVerification(
 		input: StoreRecordInput & {
@@ -89,6 +111,12 @@ export interface ConnectionPrincipalPinRecordResultV1 {
 }
 
 export interface ConnectionPrincipalPinAdministrationUseCaseV1 {
+	archiveRevocation(
+		request: OperatorRequestV1 & {
+			readonly authorizationId: string;
+			readonly sourceReference: string;
+		},
+	): Promise<{ readonly receiptId: string }>;
 	read(
 		request: OperatorRequestV1 & { readonly userId: string },
 	): Promise<readonly ConnectionPrincipalPinViewV1[]>;
@@ -156,6 +184,7 @@ function assertOperator(request: OperatorRequestV1): void {
  */
 export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 	readonly store: ConnectionPrincipalPinAdministrationStoreV1;
+	readonly historicalRevocationSource?: ConnectionHistoricalRevocationSourceV1;
 	/** Current first-party operator facts; missing verification fails closed. */
 	readonly resolveCurrentOperator: (
 		userId: string,
@@ -227,6 +256,40 @@ export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 		};
 	};
 	return {
+		async archiveRevocation(request) {
+			assertOperator(request);
+			if (
+				!text(request.authorizationId) ||
+				!isConnectionHistoricalRevocationReferenceV1(request.sourceReference)
+			)
+				fail("invalid_input");
+			await assertCurrent(request.operator);
+			const source = dependencies.historicalRevocationSource;
+			if (!source) fail("unavailable");
+			const target = await store(() =>
+				dependencies.store.readRevocationTarget(request.authorizationId),
+			);
+			if (!target) fail("not_found");
+			const receipt = await resolveConnectionHistoricalRevocationReceiptV1({
+				source,
+				sourceReference: request.sourceReference,
+				target,
+			});
+			if (!receipt) fail("unavailable");
+			const result = await store(() =>
+				dependencies.store.archiveRevocation({
+					target,
+					receipt,
+					administratorId: request.operator.userId,
+					requestId: request.requestId,
+					traceId: request.traceId,
+					beforeCommit: () => assertCurrent(request.operator),
+				}),
+			);
+			if (result.outcome !== "recorded")
+				fail(result.outcome === "stale" ? "conflict" : "not_found");
+			return { receiptId: result.receiptId };
+		},
 		async read(request) {
 			assertOperator(request);
 			if (!text(request.userId)) fail("invalid_input");
