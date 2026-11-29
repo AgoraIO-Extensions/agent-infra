@@ -199,6 +199,7 @@ test("CI runs only for source events and keeps one validation group per PR (#393
 	assert.match(classifier, /all_images=\$\(node --input-type=module -e/);
 	assert.match(classifier, /add_image web agent-runtime-host/);
 	assert.match(classifier, /add_image agent-runtime-host custom-agent-base platform-worker/);
+	assert.match(classifier, /add_image agents-anywhere-adapter/);
 	const imageBuild = workflow.jobs["ci_heavy"].steps.find((value) => value.id === "images");
 	assert.equal(imageBuild.if, "${{ needs.changes.outputs.images != '' }}");
 	assert.equal(imageBuild.env.IMAGE_NAMES, "${{ needs.changes.outputs.images }}");

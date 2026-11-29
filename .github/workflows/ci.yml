@@ -160,6 +160,10 @@ jobs:
                     source=true
                     add_image enterprise-directory-sync
                     ;;
+                  apps/agents-anywhere-adapter/*)
+                    source=true
+                    add_image agents-anywhere-adapter
+                    ;;
                   deploy/images/*|deploy/release/*)
                     # Release/image tooling changes can affect every image surface.
                     source=true

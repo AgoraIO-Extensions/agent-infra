@@ -7,6 +7,7 @@ export const imageDockerfiles = {
   "enterprise-directory-sync": "apps/enterprise-directory-sync/Dockerfile",
   "agent-runtime-host": "apps/agent-runtime-host/Dockerfile",
   "custom-agent-base": "deploy/images/custom-agent-base/Dockerfile",
+  "agents-anywhere-adapter": "apps/agents-anywhere-adapter/Dockerfile",
 };
 
 export const imageNames = Object.keys(imageDockerfiles);
