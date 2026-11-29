@@ -131,7 +131,7 @@ export interface WorkerRuntimeHostClientOptionsV1 {
 	readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
 	readonly fetch?: typeof fetch;
 	/** Resolved from the authorized Workload, never the event or request body. */
-	readonly nativeToolTemplate?: "claude" | "pi";
+	readonly nativeToolTemplate?: "claude" | "codex" | "pi";
 	/** Only the admitted Pi SDK browser route starts operations with projected browser metadata. */
 	readonly piBrowserFacts?: true;
 }
@@ -1042,6 +1042,9 @@ function workerRuntimeEvent(
 		event.type === "operation" &&
 		event.payload.kind === "tool" &&
 		event.payload.executionBoundary !== undefined &&
+		!(
+			options.nativeToolTemplate === "codex" && event.payload.toolId === "shell"
+		) &&
 		!(options.nativeToolTemplate === "pi" && event.payload.toolId === "Read") &&
 		(options.nativeToolTemplate !== "claude" ||
 			![
