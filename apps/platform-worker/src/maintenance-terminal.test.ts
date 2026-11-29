@@ -493,7 +493,7 @@ type LegacyPolicy = "reject" | "retain-until-lifecycle";
 async function snapshotFixture(
 	original: SnapshotCompute,
 	published: boolean,
-	project?: "opencode-paseo",
+	project?: "opencode",
 ) {
 	const { client, seed, writes, loseNextDelete } = fakeKubernetesApi();
 	const scope = {
@@ -1270,7 +1270,7 @@ it.each([
 		const fixture = await snapshotFixture(
 			originalCompute,
 			false,
-			"opencode-paseo",
+			"opencode",
 		);
 		const { bind, client, digest, recordMaintenanceView, scope, seed } =
 			fixture;
