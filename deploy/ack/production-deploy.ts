@@ -112,7 +112,7 @@ export const writes = (command: Command) => command === "deploy" || command === 
 /** Selected App source supplies migration journals and release verification packages. */
 export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
 	const build = ["diff", "deploy", "verify"].includes(command);
-	return { checkout: build || command === "accept", build };
+	return { checkout: build || command === "accept" || command === "rollback", build };
 }
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
@@ -684,6 +684,7 @@ function connect(context: Context): void {
 	if (!needs.checkout) return;
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), sourceSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
+	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = capture(context, "git", ["-C", context.source, "write-tree"]).trim();
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
 	const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };

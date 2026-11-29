@@ -106,7 +106,7 @@ test("source checkout and build cover the cache evaluator in plan and apply", ()
 		build: false,
 	});
 	assert.deepEqual(sourceNeeds("rollback"), {
-		checkout: false,
+		checkout: true,
 		build: false,
 	});
 });
