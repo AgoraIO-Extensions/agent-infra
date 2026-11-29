@@ -753,7 +753,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		expect((await scopedRequest(deployment, "registration")).status).toBe(404);
 		expect(await snapshot()).toEqual(before);
 	});
-	it("holds the active catalog while a signed Worker and the named operator release one Agent", async () => {
+	it("keeps a scoped Agent on its adopted digest until the next catalog publication", async () => {
 		const deployedTarget = { ...target, templateId: "codex" };
 		const deployment = await scopedDeployment(deployedTarget);
 		await db.unsafe(
@@ -808,8 +808,17 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				publicationId: target.releaseId,
 				key: randomBytes(32),
 			};
+			const replacement = {
+				...baseline,
+				publicationId: automaticPublicationId,
+				expectedPreviousPublicationId: baseline.publicationId,
+			};
 			const enabled = {
 				...current,
+				automaticPublication: {
+					...automaticInput(),
+					loadBinding: async () => replacement,
+				},
 				candidate: {
 					...current.candidate,
 					workerAuthentication: { currentKey: async () => workerKey },
@@ -1052,38 +1061,70 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				const outbox = createPostgresOutboxStore({
 					databaseUrl: testDatabase.databaseUrl,
 				});
-				try {
+				const claimLease = async (publicationId: string) => {
 					const claim = await outbox.claim({
-						itemId: "publication-" + baseline.publicationId,
-						leaseOwner: "baseline-worker",
+						itemId: "publication-" + publicationId,
+						leaseOwner: "publication-worker",
 						leaseDurationMs: 60_000,
 					});
 					if (!claim) throw new Error("Expected a real publication lease");
-					const lease = {
+					return {
 						schemaVersion: 1 as const,
 						itemId: claim.itemId,
 						leaseOwner: claim.leaseOwner,
 						deliveryFence: String(claim.deliveryFence),
 					};
-					expect(await publications.batch(baseline, lease)).toEqual([]);
-					expect(await publications.finish(baseline, lease)).toMatchObject({
+				};
+				try {
+					const baselineLease = await claimLease(baseline.publicationId);
+					expect(await publications.batch(baseline, baselineLease)).toEqual([]);
+					expect(
+						await publications.finish(baseline, baselineLease),
+					).toMatchObject({
 						status: "completed",
+					});
+					expect(
+						(await automaticRequest(app, "prepare-automatic")).status,
+					).toBe(202);
+					expect(
+						(
+							await automaticRequest(app, "worker-ready", {
+								schemaVersion: 1,
+								catalogRevision: replacement.catalogRevision,
+								templateId: replacement.templateId,
+								targetImageDigest: replacement.targetImageDigest,
+							})
+						).status,
+					).toBe(202);
+					expect(
+						(await automaticRequest(app, "activate-automatic")).status,
+					).toBe(202);
+					expect(
+						await allowed({ ...issued, revision: issued.revision + 1 }),
+					).toBe(false);
+					expect((await scopedRequest(enabled)).status).toBe(404);
+					const response = await automaticRequest(
+						app,
+						"run-automatic",
+						await claimLease(replacement.publicationId),
+					);
+					expect(response.status).toBe(202);
+					expect(await response.json()).toMatchObject({
+						status: "completed",
+						counts: { applied: 1, rejected: 0 },
+					});
+					const updated = await snapshot();
+					expect(updated.agent?.current_configuration_revision).toBe(
+						String(issued.revision + 1),
+					);
+					expect(updated.revisions.at(-1)?.configuration).toMatchObject({
+						agentId: deployedTarget.agentId,
+						revision: issued.revision + 1,
+						source: { imageDigest: replacement.targetImageDigest },
 					});
 				} finally {
 					await outbox.close();
 				}
-				const replacement = {
-					...baseline,
-					publicationId: "next-official",
-					expectedPreviousPublicationId: baseline.publicationId,
-				};
-				await publications.prepare(replacement, administrator.userId);
-				await publications.ready(replacement);
-				await publications.activate(replacement);
-				expect(
-					await allowed({ ...issued, revision: issued.revision + 1 }),
-				).toBe(false);
-				expect((await scopedRequest(enabled)).status).toBe(404);
 				expect((await scopedRequest(enabled, "result")).status).toBe(200);
 				expect(
 					(await scopedRequest(enabled, "revoke-registration")).status,
