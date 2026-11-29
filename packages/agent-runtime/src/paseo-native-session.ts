@@ -7,6 +7,10 @@ import {
 	openPaseoReadTurn,
 } from "./opencode-paseo-read.js";
 import type { PaseoTransport } from "./paseo-transport.js";
+import {
+	piPaseoTurnText,
+	piPaseoWorkspaceReadFacts,
+} from "./pi-paseo-workspace-read.js";
 import type {
 	NativeSession,
 	NativeSessionOptions,
@@ -33,6 +37,10 @@ type SessionInput = {
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
+	piWorkspaceRead?: {
+		observedSkillReads?: ReadonlySet<string>;
+		tempDirectory: string;
+	};
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
@@ -72,6 +80,7 @@ export async function openPaseoNativeSession({
 	compactProvider,
 	prepareSelection,
 	openCodeRead,
+	piWorkspaceRead,
 }: SessionInput): Promise<
 	NativeSession & { handleCancellationStreamLoss(): Promise<boolean> }
 > {
@@ -431,6 +440,9 @@ export async function openPaseoNativeSession({
 				openCodeRead && !session.openCodeReview
 					? openPaseoReadTurn(session, openCodeRead, signal)
 					: undefined;
+			const piReads = piWorkspaceRead
+				? piPaseoWorkspaceReadFacts(session, piWorkspaceRead.observedSkillReads)
+				: undefined;
 			let sent = false;
 			let textChanged = false;
 			let published = "";
@@ -438,7 +450,8 @@ export async function openPaseoNativeSession({
 			let epoch: string | undefined;
 			let unsubscribe: (() => Promise<void>) | undefined;
 			try {
-				unsubscribe = await transport.subscribe(id, ({ event }) => {
+				unsubscribe = await transport.subscribe(id, (message) => {
+					const { event } = message;
 					if (
 						event.type === "subscription_restored" ||
 						event.type === "error" ||
@@ -446,6 +459,17 @@ export async function openPaseoNativeSession({
 					) {
 						observation.abort();
 						return;
+					}
+					if (
+						piReads &&
+						event.type === "timeline" &&
+						event.item.type === "tool_call"
+					) {
+						piReads.observe(
+							event.turnId,
+							event.item,
+							"timestamp" in message ? message.timestamp : undefined,
+						);
 					}
 					if (reads && event.type === "permission_requested") {
 						reads.request(event.request);
@@ -455,7 +479,7 @@ export async function openPaseoNativeSession({
 					if (
 						event.type === "timeline" &&
 						(event.item.type === "assistant_message" ||
-							(reads && event.item.type === "tool_call"))
+							((reads || piReads) && event.item.type === "tool_call"))
 					) {
 						textChanged = true;
 						events.dispatchEvent(new Event("change"));
@@ -521,18 +545,12 @@ export async function openPaseoNativeSession({
 						throw unknown();
 					await validate();
 				}
-				await transport.send(
-					id,
-					messageId,
-					prompt,
-					review
-						? () => {
-								review.authority.assertCurrent();
-								review.onSubmit();
-								sent = true;
-							}
-						: undefined,
-				);
+				await transport.send(id, messageId, prompt, () => {
+					signal.throwIfAborted();
+					review?.authority.assertCurrent();
+					review?.onSubmit();
+					sent = true;
+				});
 				// SDK notices wake the reader. Only a timeline page containing this
 				// exact submission may supply text or identify its terminal stream event.
 				for (;;) {
@@ -576,6 +594,12 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					boundTurn = turnId;
+					if (piReads) {
+						for (const row of page.entries)
+							if (row.turnId === turnId && row.item.type === "tool_call")
+								piReads.observe(turnId, row.item, row.timestamp);
+						await piReads.reconcile(turnId);
+					}
 					epoch = page.epoch;
 					if (
 						reads &&
@@ -586,12 +610,12 @@ export async function openPaseoNativeSession({
 						observedTerminals.set(turnId, "error");
 					const status = observedTerminals.get(turnId);
 					if (status === "stop" && !hasConfirmedModelTurn()) throw unknown();
-					const answer = page.entries
-						.filter((row) => row.turnId === turnId)
-						.map(({ item }) =>
-							item.type === "assistant_message" ? item.text : "",
-						)
-						.join("");
+					const answer = piPaseoTurnText(
+						page.entries
+							.filter((row) => row.turnId === turnId)
+							.map(({ item }) => item),
+						piWorkspaceRead?.tempDirectory,
+					);
 					if (!answer.startsWith(published)) throw unknown();
 					if (answer.length > published.length) {
 						await session.update({
@@ -601,12 +625,18 @@ export async function openPaseoNativeSession({
 						published = answer;
 					}
 					if (status) {
+						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
 						return { stopReason: status };
 					}
 				}
 			} catch (error) {
-				if (!session.openCodeReview || sent) await session.markUnknown?.();
+				try {
+					if (boundTurn) await piReads?.reconcile(boundTurn);
+					await piReads?.close();
+				} finally {
+					if (!session.openCodeReview || sent) await session.markUnknown?.();
+				}
 				throw error;
 			} finally {
 				active = undefined;

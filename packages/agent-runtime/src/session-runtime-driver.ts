@@ -101,6 +101,7 @@ import {
 	appendTurnOperationFactV1,
 	isTurnResultPublicationV1,
 	publishTurnOperationFactsV1,
+	sandboxLocalToolId,
 	settleTurnResultPublicationV1,
 	type TurnResultPublicationV1,
 } from "./turn-result-publication.js";
@@ -229,6 +230,8 @@ export interface NativeSessionOptions {
 	readonly notePendingCancellation?: () => Promise<void>;
 	admit: () => Promise<void>;
 	resolveModelCredential?: RuntimeModelCredentialResolver;
+	/** Time since this Turn's last model dispatch or saved output under its current grant. */
+	modelIdleMs?: () => number | undefined;
 	/** Request-local Browser context; never persisted or selected by native input. */
 	readonly browser?: import("./driver.js").RuntimeBrowserExecutionContextV1;
 	/** Request-local producer seam for adapter-owned model/tool operation facts. */
@@ -390,25 +393,20 @@ function appendUnknownOperationFacts(
 	const now = new Date().toISOString();
 	for (const fact of facts) {
 		if (fact.phase === "unknown") continue;
-		appendTurnOperationFactV1(
-			turn,
-			RuntimeOperationFactV2Schema.parse({
-				...fact,
-				phase: "unknown",
-				finishedAt: now,
-				...(fact.startedAt
-					? {
-							durationMs: Math.max(
-								0,
-								Date.parse(now) - Date.parse(fact.startedAt),
-							),
-						}
-					: {}),
-				failureCode: "recovery_unconfirmed",
-			}),
-			journal,
-			cursorPrefix,
-		);
+		const recovery: RuntimeOperationFactV2 = {
+			...fact,
+			phase: "unknown",
+			failureCode: "recovery_unconfirmed",
+		};
+		if (!sandboxLocalToolId(fact)) {
+			recovery.finishedAt = now;
+			if (fact.startedAt)
+				recovery.durationMs = Math.max(
+					0,
+					Date.parse(now) - Date.parse(fact.startedAt),
+				);
+		}
+		appendTurnOperationFactV1(turn, recovery, journal, cursorPrefix);
 	}
 }
 function hasUnknownStatusEvent(turn: Turn) {
@@ -715,6 +713,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		file: DurableJsonFile<Session>,
 		executionId: string,
 		input: RuntimeOperationFactV2,
+		localTool = false,
 	): Promise<void> {
 		const fact = RuntimeOperationFactV2Schema.parse(input);
 		await file.update((state) => {
@@ -727,7 +726,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					"Runtime operation fact is no longer current",
 					409,
 				);
-			appendTurnOperationFactV1(turn, fact, state, this.options.cursorPrefix);
+			appendTurnOperationFactV1(
+				turn,
+				fact,
+				state,
+				this.options.cursorPrefix,
+				localTool,
+			);
 		});
 		for (const wake of this.waiters.get(file.read().binding.ref) ?? []) wake();
 	}
@@ -1125,21 +1130,26 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					}
 					const operationFacts = turn.operationFacts ?? [];
 					if (!Array.isArray(operationFacts)) unavailable();
-					const factKeys = new Set<string>();
 					const latestFacts = new Map<string, RuntimeOperationFactV2>();
 					for (const rawFact of operationFacts) {
 						const fact = RuntimeOperationFactV2Schema.parse(rawFact);
 						const key = JSON.stringify([fact.operationRef, fact.attemptRef]);
-						if (factKeys.has(key)) {
-							const previous = latestFacts.get(key);
+						const previous = latestFacts.get(key);
+						const localTool = sandboxLocalToolId(fact);
+						if (previous) {
 							if (
-								!previous ||
 								(previous.phase !== "intent" && previous.phase !== "started") ||
-								(fact.phase === "intent" && previous.phase !== "intent")
+								(fact.phase === "intent" && previous.phase !== "intent") ||
+								sandboxLocalToolId(previous) !== localTool ||
+								(localTool && fact.phase === "started")
 							)
 								unavailable();
-						} else if (fact.phase !== "intent") unavailable();
-						factKeys.add(key);
+						} else if (
+							fact.phase !== "intent" &&
+							!(localTool && fact.phase === "started")
+						) {
+							unavailable();
+						}
 						latestFacts.set(key, fact);
 					}
 					if (corrected) {
@@ -1957,6 +1967,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		let admitted: () => void = () => {};
 		const operationRef = randomUUID();
 		const attemptRef = randomUUID();
+		let modelAccess:
+			| { revalidate: () => void; lastProgress: number }
+			| undefined;
 		const resolveModelCredential = this.options.authorizeModelAction
 			? async () => {
 					const turn = file
@@ -1979,6 +1992,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					);
 					const fact = active[0];
 					if (active.length !== 1 || !fact) runtimeAuthorizationDenied();
+					modelAccess = undefined;
 					const authorized = await this.options.authorizeModelAction?.({
 						kind: "model",
 						nativeSessionRef: ref,
@@ -1989,6 +2003,11 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					});
 					if (!authorized?.relayKey)
 						throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					if (authorized.revalidate)
+						modelAccess = {
+							revalidate: authorized.revalidate,
+							lastProgress: performance.now(),
+						};
 					return authorized.relayKey;
 				}
 			: undefined;
@@ -2119,10 +2138,34 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						}
 					}
 				},
-				...(resolveModelCredential ? { resolveModelCredential } : {}),
+				...(resolveModelCredential
+					? {
+							resolveModelCredential,
+							modelIdleMs: () => {
+								if (
+									!modelAccess ||
+									this.closed ||
+									unknownHold ||
+									unknownMarking
+								)
+									return;
+								try {
+									modelAccess.revalidate();
+									return performance.now() - modelAccess.lastProgress;
+								} catch {
+									return;
+								}
+							},
+						}
+					: {}),
 				...(browser ? { browser } : {}),
 				recordOperationFact: async (fact) => {
-					await this.recordFact(file, command.executionId, fact);
+					await this.recordFact(
+						file,
+						command.executionId,
+						fact,
+						!!sandboxLocalToolId(fact),
+					);
 					if (
 						fact.kind === "model" &&
 						["intent", "started"].includes(fact.phase)
@@ -2200,7 +2243,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							?.status !== "running"
 					)
 						await this.status(file, command.executionId, "running");
-					if (event) await this.event(file, command.executionId, event);
+					if (event) {
+						await this.event(file, command.executionId, event);
+						if (modelAccess) modelAccess.lastProgress = performance.now();
+					}
 					admitted();
 				},
 				updateBatch: async (events) => {
@@ -2260,6 +2306,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							);
 						}
 					});
+					if (modelAccess) modelAccess.lastProgress = performance.now();
 					for (const wake of this.waiters.get(file.read().binding.ref) ?? [])
 						wake();
 					admitted();

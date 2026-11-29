@@ -17,6 +17,7 @@
 	"dependencies": {
 		"@agent-infra/agent-runtime": "workspace:*",
 		"@agent-infra/contracts": "workspace:*",
+		"@agent-infra/file-content": "workspace:*",
 		"@agent-infra/native-metadata-transport": "workspace:*",
 		"@agent-infra/observability": "workspace:*",
 		"@hono/node-server": "^2.0.12",

@@ -1,13 +1,22 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { TemplatePublicationStatusV1Schema } from "@agent-infra/contracts/pilot";
-import { adoptTemplateValidationV2 } from "@agent-infra/model-catalog";
-import { createTemplatePublicationServiceTransportV1 } from "@agent-infra/platform-core";
+import {
+	adoptTemplateValidationV2,
+	createFakeModelCatalogAdapterV1,
+} from "@agent-infra/model-catalog";
+import {
+	createAgentManagementV1,
+	createTemplatePublicationServiceTransportV1,
+	type WorkloadReconciliationStateV1,
+} from "@agent-infra/platform-core";
 import {
 	createPostgresOutboxStore,
 	migratePlatformDatabase,
+	openPostgresWorkloadStateReaderV1,
 	PostgresAgentConfigurationQueryV1,
+	PostgresAgentManagementTransactionV1,
 	PostgresTemplatePublicationsV1,
 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
@@ -20,11 +29,13 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { catalogFixture } from "../../../packages/model-catalog/src/catalog.fixture.js";
 import { agentConfigurationConformanceRecordV1 } from "../../../packages/platform-core/src/agent-configuration.conformance.ts";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.ts";
+import { createProductionConversationRuntimeResolverV2 } from "../../platform-worker/src/conversation-deployment.js";
 import {
 	fakeKubernetesApi,
 	workloadRegistryFixture,
@@ -36,7 +47,12 @@ import {
 	recoverWorkerTemplateReleasesV1,
 	workerTemplateBindingsForAgentV1,
 } from "../../platform-worker/src/single-agent-template-binding.js";
-import { createPlatformWorkloadWorkerV1 } from "../../platform-worker/src/workload-worker.js";
+import { workloadResourceNameV1 } from "../../platform-worker/src/workload-resource-name.js";
+import { workloadResourceConfigurationHashV1 } from "../../platform-worker/src/workload-runtime.js";
+import {
+	createPlatformWorkloadWorkerV1,
+	type PlatformWorkloadWorkerOptionsV1,
+} from "../../platform-worker/src/workload-worker.js";
 import {
 	createDeploymentAdmissionsV1,
 	readTemplateReadiness,
@@ -632,7 +648,7 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		registryMode = "normal";
 		seenRequests.length = 0;
 		await db.unsafe(
-			"truncate platform.audit_events,platform.outbox_items,platform.idempotency_records,platform.agent_management_history,platform.agent_availability,platform.agent_owners,platform.agent_configuration_revisions,platform.agent_applications,platform.agents cascade",
+			"truncate platform.audit_events,platform.outbox_items,platform.idempotency_records,platform.conversations,platform.agent_management_history,platform.agent_availability,platform.agent_owners,platform.agent_configuration_revisions,platform.agent_applications,platform.agents cascade",
 		);
 		await db.unsafe(
 			"insert into platform.agents(id,current_configuration_revision,authorization_revision,created_at) values($1,7,'authorization_9',now())",
@@ -1510,9 +1526,9 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			expect((await automaticRequest(app, "prepare-automatic")).status).toBe(
 				202,
 			);
-			expect((await automaticRequest(app, "activate-automatic")).status).toBe(
-				409,
-			);
+			const waiting = await automaticRequest(app, "activate-automatic");
+			expect(waiting.status).toBe(409);
+			expect(waiting.headers.get("retry-after")).toBe("5");
 			expect(
 				(
 					await automaticRequest(app, "worker-ready", {
@@ -1842,26 +1858,164 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			await outbox.close();
 		}
 	});
-	it("runs the persisted publication from the actual Worker with deployment-bound template configuration", async () => {
+	async function seedPriorHistory() {
 		await db.unsafe(
-			"update platform.agent_applications set status='stopped',desired_state='stopped',service_availability=null where agent_id=$1",
+			`insert into platform.agent_management_history
+				(agent_id, revision, application_id, subject_type, subject_id, operation, from_status, to_status, occurred_at)
+			 values ($1, 11, 'application_01', 'agent', $1, 'observe_creation_succeeded', 'creating', 'available', now())`,
 			[original.agentId],
 		);
-		const app = automaticApp();
-		const worker = createPlatformWorkloadWorkerV1({
+		await db.unsafe(
+			`insert into platform.conversations
+				(id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision)
+			 values ('prior-session', $1, 'owner_01', 'web', 'ready', 1, 'authorization_9')`,
+			[original.agentId],
+		);
+		await db.unsafe(
+			`insert into platform.conversation_executions
+				(execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status, session_generation,
+				 authorization_revision, model_configuration_revision, model_option_id, reasoning_level, created_at)
+			 values ('prior-execution', 'prior-session', $1, 'owner_01', 'web', 'prior-turn', 'completed', 1,
+			         'authorization_9', 7, 'model_primary', 'medium', now())`,
+			[original.agentId],
+		);
+		await db.unsafe(
+			`insert into platform.conversation_messages
+				(message_id, conversation_id, actor_id, role, text, execution_id, status, created_at)
+			 values ('prior-message', 'prior-session', 'owner_01', 'user', 'Synthetic history', 'prior-execution', 'submitted', now())`,
+		);
+	}
+	function readPriorHistory() {
+		return db.unsafe(
+			`select to_jsonb(r) as configuration, to_jsonb(h) as management,
+				to_jsonb(c) as conversation, to_jsonb(e) as execution, to_jsonb(m) as message
+			 from platform.agent_configuration_revisions r
+			 join platform.agent_management_history h on h.agent_id = r.agent_id
+			 join platform.conversations c on c.agent_id = r.agent_id
+			 join platform.conversation_executions e on e.conversation_id = c.id and e.agent_id = c.agent_id
+			 join platform.conversation_messages m on m.conversation_id = c.id and m.execution_id = e.execution_id
+			 where r.agent_id = $1 and r.revision = 7 and h.revision = 11 and m.message_id = 'prior-message'`,
+			[original.agentId],
+		);
+	}
+	async function publishAndVerifyCapacity(state: "running" | "stopped") {
+		const catalog = catalogFixture();
+		const configuration = {
+			...original,
+			secrets: [],
+			modelConfiguration: {
+				...original.modelConfiguration!,
+				catalogRevision: catalog.revision,
+				options: original.modelConfiguration!.options.map((option) => ({
+					...option,
+					endpointId: catalog.endpoints[0]!.endpointId,
+				})),
+			},
+		};
+		await db.unsafe(
+			"update platform.agent_configuration_revisions set configuration=$2::text::jsonb where agent_id=$1 and revision=7",
+			[original.agentId, JSON.stringify(configuration)],
+		);
+		const kubernetes = fakeKubernetesApi();
+		const name = workloadResourceNameV1(original.agentId);
+		const volume = () =>
+			kubernetes.client.read("PersistentVolumeClaim", name + "-data");
+		const pod = () => kubernetes.client.read("Pod", name + "-0");
+		const transaction = new PostgresAgentManagementTransactionV1({
 			databaseUrl: testDatabase.databaseUrl,
-			workerId: "publisher-workload",
-			client: fakeKubernetesApi().client,
-			policy: workloadTestPolicy,
-			templateModelBindings: [
+		});
+		const management = createAgentManagementV1(transaction);
+		const lifecycle = async (command: "stop_agent" | "restart_agent") => {
+			const [application] = await db.unsafe(
+				"select management_revision from platform.agent_applications where agent_id=$1",
+				[original.agentId],
+			);
+			const result = await management.executeManagementCommand(
 				{
-					templateId: target.templateId,
-					imageDigest: target.targetImageDigest,
-					driver: "codex",
-					protocol: "openai-responses-v1",
+					schemaVersion: 1,
+					command,
+					agentId: original.agentId,
+					expectedRevision: Number(application?.management_revision),
+					idempotencyKey: command,
+					requestId: command,
+					traceId: "trace-lifecycle",
 				},
+				{
+					schemaVersion: 1,
+					userId: "owner_01",
+					accountStatus: "active",
+					organizationIds: [],
+					isAdministrator: false,
+				},
+			);
+			expect(result.outcome).toBe("accepted");
+		};
+		const app = automaticApp();
+		const keys = generateKeyPairSync("ed25519");
+		const signing = {
+			workerId: "publisher-workload",
+			issuer: "platform",
+			keyId: "publisher-key",
+			privateKey: keys.privateKey,
+		};
+		const runtimeAuth = {
+			workerId: signing.workerId,
+			grantIssuer: signing.issuer,
+			grantKeyId: signing.keyId,
+			grantPublicKey: keys.publicKey
+				.export({ type: "spki", format: "pem" })
+				.toString(),
+			serviceTokenSecret: { name: "publisher-transport", key: "token" },
+		};
+		const basePolicy = { ...workloadTestPolicy, runtimeAuth };
+		const targetPolicy = {
+			...basePolicy,
+			resources: {
+				...workloadTestPolicy.resources,
+				limits: { cpu: "200m", memory: "256Mi" },
+			},
+		};
+		const oldCapacity = {
+			schemaVersion: 1 as const,
+			imageDigest: target.expectedImageDigest,
+			resourceProfileRef: workloadTestPolicy.resourceProfileRef,
+			resourceConfigurationHash:
+				workloadResourceConfigurationHashV1(basePolicy),
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash: "a".repeat(64),
+		};
+		const targetCapacity = {
+			...oldCapacity,
+			imageDigest: target.targetImageDigest,
+			resourceConfigurationHash:
+				workloadResourceConfigurationHashV1(targetPolicy),
+			maximumConcurrentExecutions: 2,
+			conformanceEvidenceHash: "b".repeat(64),
+		};
+		const reader = openPostgresWorkloadStateReaderV1(testDatabase);
+		const workerOptions = {
+			databaseUrl: testDatabase.databaseUrl,
+			workerId: signing.workerId,
+			client: kubernetes.client,
+			policy: targetPolicy,
+			executionCapacityProfiles: [targetCapacity],
+			runtimeModelVersion: 4,
+			modelCatalog: createFakeModelCatalogAdapterV1(catalog),
+			templateModelBindings: [
+				...[target.expectedImageDigest, target.targetImageDigest].map(
+					(imageDigest) => ({
+						templateId: target.templateId,
+						imageDigest,
+						driver: "codex" as const,
+						protocol: "openai-responses-v1" as const,
+					}),
+				),
 			],
-			registry: workloadRegistryFixture(),
+			registry: workloadRegistryFixture(
+				JSON.parse(
+					JSON.parse(config).config.Labels["io.agora.agent.runtime.manifest"],
+				),
+			),
 			admissionPolicyRef: "policy-a",
 			registrySubjectRef: "subject-a",
 			decryptor: {
@@ -1870,7 +2024,11 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 					code: "SECRET_KEY_UNAVAILABLE" as const,
 				}),
 			},
-			probeRuntime: async () => ({ core: "passed" as const, capabilities: {} }),
+			fetch: async () => new Response("ok"),
+			probeRuntime: async () => ({
+				core: "passed" as const,
+				capabilities: {},
+			}),
 			pollIntervalMs: 20,
 			log: () => {},
 			...{
@@ -1889,11 +2047,78 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 					},
 				],
 			},
+		} satisfies PlatformWorkloadWorkerOptionsV1;
+		let worker = createPlatformWorkloadWorkerV1({
+			...workerOptions,
+			policy: basePolicy,
+			executionCapacityProfiles: [oldCapacity],
+			automaticTemplatePublications: [],
 		});
+		const resolveBusiness = createProductionConversationRuntimeResolverV2({
+			workload: workerOptions,
+			signing,
+			serviceToken: "synthetic-transport-token",
+		});
+		const submitTarget = (workload: WorkloadReconciliationStateV1) =>
+			resolveBusiness({
+				agentId: original.agentId,
+				workload,
+				purpose: "business",
+				command: "turn.submit",
+				signal: new AbortController().signal,
+			});
+		const waitForPhase = (phase: "ready" | "stopped") =>
+			vi.waitFor(
+				async () => {
+					const current = await reader.readCurrentState(original.agentId);
+					expect.assert(current);
+					expect(current.phase).toBe(phase);
+					return current;
+				},
+				{ timeout: 8_000, interval: 25 },
+			);
+		const waitForImage = (digest: string) =>
+			vi.waitFor(
+				async () => {
+					expect(await pod()).toMatchObject({
+						spec: {
+							containers: [
+								expect.objectContaining({
+									image: workloadTestPolicy.imageRepository + "@" + digest,
+								}),
+							],
+						},
+					});
+				},
+				{ timeout: 8_000, interval: 25 },
+			);
 		try {
+			await seedPriorHistory();
+			const priorHistory = await readPriorHistory();
+			expect(priorHistory).toHaveLength(1);
 			expect((await automaticRequest(app, "prepare-automatic")).status).toBe(
 				202,
 			);
+			worker.start();
+			const oldWorkload = await waitForPhase("ready");
+			await waitForImage(target.expectedImageDigest);
+			const uid = (await volume())?.metadata?.uid;
+			expect(uid).toBeTruthy();
+			expect(oldWorkload.verified?.executionCapacity).toEqual(oldCapacity);
+			await expect(submitTarget(oldWorkload)).rejects.toMatchObject({
+				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+			});
+			if (state === "stopped") {
+				await lifecycle("stop_agent");
+				await waitForPhase("stopped");
+				await vi.waitFor(async () => expect(await pod()).toBeNull(), {
+					timeout: 8_000,
+					interval: 25,
+				});
+				expect((await volume())?.metadata?.uid).toBe(uid);
+			}
+			await worker.stop();
+			worker = createPlatformWorkloadWorkerV1(workerOptions);
 			worker.start();
 			let activated = false;
 			for (let i = 0; i < 40; i++) {
@@ -1919,14 +2144,52 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 			expect(completed).toBe(true);
+			expect(await readPriorHistory()).toEqual(priorHistory);
 			expect((await snapshot()).agent?.current_configuration_revision).toBe(
 				"8",
 			);
+			if (state === "stopped") {
+				await waitForPhase("stopped");
+				expect(await pod()).toBeNull();
+				await lifecycle("restart_agent");
+			}
+			await waitForImage(target.targetImageDigest);
+			await vi.waitFor(
+				async () => {
+					const promoted = await reader.readCurrentState(original.agentId);
+					expect.assert(promoted);
+					expect(promoted.phase).toBe("ready");
+					expect(promoted.verified?.executionCapacity).toEqual(targetCapacity);
+					await expect(submitTarget(promoted)).resolves.toMatchObject({
+						workerId: signing.workerId,
+						baseUrl: `http://${name}.${targetPolicy.namespace}.svc:8080`,
+					});
+				},
+				{ timeout: 8_000, interval: 25 },
+			);
+			expect((await volume())?.metadata?.uid).toBe(uid);
+			expect(await readPriorHistory()).toEqual(priorHistory);
+			expect(await pod()).toMatchObject({
+				spec: {
+					volumes: expect.arrayContaining([
+						expect.objectContaining({
+							persistentVolumeClaim: { claimName: name + "-data" },
+						}),
+					]),
+				},
+			});
 		} finally {
 			await worker.stop();
+			await reader.close();
+			await transaction.close();
 			await app.close();
 		}
-	}, 15_000);
+	}
+	it.each(["running", "stopped"] as const)(
+		"publishes the new digest and dispatch capacity to a %s Agent while retaining its PVC and history",
+		publishAndVerifyCapacity,
+		35_000,
+	);
 	it("rebases a determinate configuration CAS refusal while retaining the original target history", async () => {
 		const app = automaticApp();
 		const outbox = createPostgresOutboxStore({
@@ -2056,6 +2319,199 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 		} finally {
 			await app.close();
 			await outbox.close();
+		}
+	});
+	it("selects the binding and signing key for each publication in the same release", async () => {
+		const base = await automaticInput().loadBinding();
+		const bindings = [
+			base,
+			{
+				...base,
+				publicationId: "second-publication",
+				templateId: "second-template",
+			},
+		];
+		const entries = bindings.map((binding) => ({
+			binding,
+			material: {
+				publicationId: binding.publicationId,
+				deploymentRef: binding.deploymentRef,
+				principalRef: binding.servicePrincipalRef,
+				issuer: "test-issuer",
+				keyVersion: "test-1",
+				key: randomBytes(32),
+			},
+		}));
+		const app = createProductionSingleAgentTemplateReleaseAppV1({
+			...input,
+			automaticPublication: {
+				loadBinding: async (id: string) => {
+					const binding = bindings.find((item) => item.publicationId === id);
+					if (!binding) throw new Error("unknown binding");
+					return binding;
+				},
+				resolveAdministrator: automaticInput().resolveAdministrator,
+				serviceAuthentication: {
+					currentKey: async (id: string) => {
+						const key = entries.find(
+							({ binding }) => binding.publicationId === id,
+						)?.material;
+						if (!key) throw new Error("unknown key");
+						return key;
+					},
+				},
+			},
+		});
+		try {
+			for (const { binding, material } of entries) {
+				const path = `https://publication.test/internal/ops/standard-template-releases/${binding.publicationId}`;
+				const prepared = await app.app.request(`${path}/prepare-automatic`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ schemaVersion: 1 }),
+				});
+				expect(prepared.status).toBe(202);
+				const read = (key: Uint8Array) =>
+					createTemplatePublicationServiceTransportV1({
+						currentKey: async () => ({ ...material, key }),
+						fetch: async (request) => app.app.fetch(request as Request),
+					}).request(new Request(`${path}/status-automatic`));
+				const other = entries.find((entry) => entry.binding !== binding);
+				if (!other) throw new Error("Expected another publication");
+				expect((await read(other.material.key)).status).toBe(403);
+				const status = await read(material.key);
+				expect(status.status).toBe(200);
+				expect(await status.json()).toMatchObject({
+					publicationId: binding.publicationId,
+					status: "prepared",
+				});
+			}
+		} finally {
+			await app.close();
+		}
+	});
+	it("requires separate current read authority for an expired completed publication", async () => {
+		const original = await automaticInput().loadBinding();
+		const expired = new Date(Date.now() - 60_000).toISOString();
+		// This represents a publication after the original binding window has elapsed.
+		let binding = { ...original, expiresAt: expired };
+		const publisher = {
+			publicationId: binding.publicationId,
+			deploymentRef: binding.deploymentRef,
+			principalRef: binding.servicePrincipalRef,
+			issuer: "fixture",
+			keyVersion: "pub-1",
+			key: randomBytes(32),
+		};
+		const reader = {
+			...publisher,
+			principalRef: "completion-reader",
+			keyVersion: "reader-1",
+			key: randomBytes(32),
+		};
+		let grant = {
+			material: reader,
+			expiresAt: new Date(Date.now() + 60_000).toISOString(),
+		};
+		const app = createProductionSingleAgentTemplateReleaseAppV1({
+			...input,
+			automaticPublication: {
+				loadBinding: async () => binding,
+				resolveAdministrator: automaticInput().resolveAdministrator,
+				serviceAuthentication: {
+					currentKey: async () => publisher,
+					completedStatusReader: async () => grant,
+				},
+			},
+		});
+		const get = (key: typeof publisher, completion = true, query = "") =>
+			createTemplatePublicationServiceTransportV1({
+				currentKey: async () => key,
+				fetch: async (request) => app.app.fetch(request as Request),
+			}).request(
+				new Request(
+					`https://publication.test/internal/ops/standard-template-releases/${binding.publicationId}/status-automatic${query}`,
+					{
+						headers: completion
+							? { "x-platform-template-publication-completion": "1" }
+							: {},
+					},
+				),
+			);
+		try {
+			await db.unsafe(
+				"insert into platform.template_publications(id,template_id,binding,request_digest,approved_by,status) values($1,$2,$3::text::jsonb,$4,$5,'prepared')",
+				[
+					binding.publicationId,
+					binding.templateId,
+					JSON.stringify(binding),
+					digest("fixture").slice(7),
+					automaticApprover!.userId,
+				],
+			);
+			expect((await get(reader)).status).toBe(403);
+			await db.unsafe(
+				"update platform.template_publications set status='completed' where id=$1",
+				[binding.publicationId],
+			);
+			await db.unsafe(
+				"insert into platform.template_publication_targets(id,publication_id,batch_ref,agent_id,target,status,configuration_revision) values($1,$2,$3,$4,'{}'::jsonb,'applied',2)",
+				[
+					"target-" + "a".repeat(64),
+					binding.publicationId,
+					"private-batch",
+					target.agentId,
+				],
+			);
+			expect((await get(publisher, false)).status).toBe(403);
+			expect((await get(publisher)).status).toBe(403);
+			expect((await get(reader, false)).status).toBe(403);
+			expect(
+				(await get(reader, true, "?cursor=target-" + "a".repeat(64))).status,
+			).toBe(403);
+			const attemptedActivation =
+				await createTemplatePublicationServiceTransportV1({
+					currentKey: async () => reader,
+					fetch: async (request) => app.app.fetch(request as Request),
+				}).request(
+					new Request(
+						`https://publication.test/internal/ops/standard-template-releases/${binding.publicationId}/activate-automatic`,
+						{
+							method: "POST",
+							headers: {
+								"x-platform-template-publication-completion": "1",
+								"content-type": "application/json",
+							},
+							body: JSON.stringify({ schemaVersion: 1 }),
+						},
+					),
+				);
+			expect(attemptedActivation.status).toBe(403);
+			const summary = await get(reader);
+			expect(summary.status).toBe(200);
+			expect(await summary.json()).toEqual({
+				schemaVersion: 1,
+				publicationId: binding.publicationId,
+				status: "completed",
+				counts: { pending: 0, unknown: 0, applied: 1, rejected: 0 },
+				targets: [],
+				nextCursor: null,
+			});
+			binding = { ...binding, validationRef: "changed" };
+			expect((await get(reader)).status).toBe(403);
+			binding = { ...binding, validationRef: original.validationRef };
+			grant = { ...grant, expiresAt: expired };
+			expect((await get(reader)).status).toBe(403);
+			grant = {
+				material: { ...reader, key: publisher.key },
+				expiresAt: new Date(Date.now() + 60_000).toISOString(),
+			};
+			expect((await get(grant.material)).status).toBe(403);
+			grant = { ...grant, material: reader };
+			automaticApprover = null;
+			expect((await get(reader)).status).toBe(403);
+		} finally {
+			await app.close();
 		}
 	});
 	it("authenticates the actual signed service request and rejects nonce replay or body tampering", async () => {

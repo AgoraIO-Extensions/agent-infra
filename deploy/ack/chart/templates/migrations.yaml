@@ -2,7 +2,7 @@
 {{- if .Values.migrations.enabled }}
 apiVersion: batch/v1
 kind: Job
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-platform-migration
   annotations: {helm.sh/hook: "pre-install,pre-upgrade", helm.sh/hook-delete-policy: before-hook-creation}
 spec:
@@ -28,7 +28,7 @@ spec:
 ---
 apiVersion: batch/v1
 kind: Job
-metadata:
+metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-directory-migration
   annotations: {helm.sh/hook: "pre-install,pre-upgrade", helm.sh/hook-delete-policy: before-hook-creation}
 spec:

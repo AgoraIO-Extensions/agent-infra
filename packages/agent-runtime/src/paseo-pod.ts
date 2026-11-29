@@ -45,6 +45,7 @@ const requestSchema = z.strictObject({
 	levels: z.array(level).min(1).max(5),
 	textOnly: z.literal(true).optional(),
 	piSkills: z.literal(true).optional(),
+	piWorkspaceRead: z.literal(true).optional(),
 	openCodeSkills: z.literal(true).optional(),
 	proxyPort: z.number().int().min(1).max(65535),
 	proxyToken: z.string().regex(/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/),
@@ -111,10 +112,11 @@ async function fetchSkillFolders(
 export async function piPodArguments(
 	folders: readonly string[] = [],
 	root = piDeploymentFiles,
+	workspaceRead = false,
 ) {
 	const instructions = await deploymentInstructions(root);
 	return [
-		...(folders.length
+		...(folders.length || workspaceRead
 			? [
 					"--no-builtin-tools",
 					"--extension",
@@ -277,6 +279,7 @@ async function connectIdleCompanion() {
 export async function openPiPodDaemon(input: {
 	textOnly?: boolean;
 	piSkills?: boolean;
+	piWorkspaceRead?: boolean;
 	openCodeSkills?: boolean;
 	sessionRef: string;
 	model: string;
@@ -295,6 +298,7 @@ export async function openPiPodDaemon(input: {
 		levels: input.levels,
 		...(input.textOnly ? { textOnly: true } : {}),
 		...(input.piSkills ? { piSkills: true } : {}),
+		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
 		...(input.openCodeSkills ? { openCodeSkills: true } : {}),
 		proxyPort: Number(endpoint.port),
 		proxyToken: input.proxyToken,
@@ -487,6 +491,8 @@ export async function runPaseoPodCompanion(
 					permit.piSkills
 						? await fetchPiSkillFolders(endpoint, permit.proxyToken)
 						: [],
+					piDeploymentFiles,
+					permit.piWorkspaceRead,
 				)),
 			];
 			env = {
@@ -496,6 +502,9 @@ export async function runPaseoPodCompanion(
 				PI_CODING_AGENT_DIR: config,
 				AGENT_INFRA_PI_WORKSPACE: cwd,
 				AGENT_INFRA_PI_MODEL_TOKEN: permit.proxyToken,
+				...(permit.piWorkspaceRead
+					? { AGENT_INFRA_PI_WORKSPACE_READ: "true" }
+					: {}),
 				...(permit.piSkills
 					? { AGENT_INFRA_PI_SKILL_READER: `${endpoint}/pi/skill-read` }
 					: {}),

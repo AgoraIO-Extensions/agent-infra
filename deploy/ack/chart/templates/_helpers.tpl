@@ -38,3 +38,15 @@ tolerations:
 {{- $images := concat (list .consumerImage) (.consumerImages | default (list)) | compact | uniq -}}
 {{- required "maintenanceTerminal requires at least one consumer image" (join "," $images) -}}
 {{- end -}}
+
+{{/* Workload references follow the business namespace. Helm ownership follows .Release.Namespace. */}}
+{{- define "ack.workloadNamespace" -}}
+{{- default .Release.Namespace .Values.workloadNamespace -}}
+{{- end -}}
+
+{{/* Preserve the default manifest bytes, relying on Helm's release namespace unless overridden. */}}
+{{- define "ack.workloadNamespaceField" -}}
+{{- with .Values.workloadNamespace -}}
+{{- printf "\n  namespace: %s" (. | quote) -}}
+{{- end -}}
+{{- end -}}

@@ -62,6 +62,111 @@ function render(values?: unknown) {
 		.filter(Boolean);
 }
 
+test("a separate Helm history namespace preserves workload identities, hooks and references", () => {
+	const workload = "agent-infra";
+	const history = "release-history";
+	const fixture = productionChartValues();
+	const values = {
+		...fixture,
+		configuration: {
+			...fixture.configuration,
+			operations: { "configuration.json": b64("{}") },
+		},
+		operations: {
+			enabled: true,
+			clusterReads: true,
+			configurationSecret: "agent-infra-operations-a1b2c3",
+		},
+		sessionRuntimeScheduling: {
+			enabled: true,
+			architecture: "amd64",
+			imageCache: {
+				required: true,
+				entries: [
+					{
+						images: [
+							`ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:${"a".repeat(64)}`,
+						],
+						cacheId: "imc-test1",
+					},
+				],
+			},
+		},
+		imageCaches: { enabled: true, images: [image], pullSecret: "pull-secret" },
+		postgres: {
+			enabled: true,
+			adminUser: "bootstrap_admin",
+			initialDatabase: "postgres",
+			adminSecret: "db-admin",
+			initializationSecret: "db-init",
+			bootstrapInstallationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		},
+		images: { postgres: image },
+		migrations: { enabled: true },
+		directory: { runtimeDatabaseRole: "directory_runtime" },
+		smokeTest: { enabled: true },
+		chartSecrets: {
+			enabled: true,
+			items: { "db-admin": { data: { password: b64("fixture") } } },
+		},
+	};
+	const clusterKinds = new Set([
+		"ClusterRole",
+		"ClusterRoleBinding",
+		"ImageCache",
+		"MutatingAdmissionPolicy",
+		"MutatingAdmissionPolicyBinding",
+		"ValidatingAdmissionPolicy",
+		"ValidatingAdmissionPolicyBinding",
+	]);
+	for (const databaseOnly of [false, true]) {
+		const input = { ...values, bootstrap: { databaseOnly } };
+		const normal = renderAckChart(input);
+		const separated = renderAckChart(
+			{ ...input, workloadNamespace: workload },
+			history,
+		);
+		assert.equal(normal.status, 0, normal.stderr);
+		assert.equal(separated.status, 0, separated.stderr);
+		const parse = (text: string) =>
+			parseAllDocuments(text)
+				.map((item) => item.toJSON())
+				.filter(Boolean);
+		const original = parse(normal.stdout);
+		const moved = parse(separated.stdout);
+		assert(original.some((item) => item.kind === "StatefulSet"));
+		if (!databaseOnly) {
+			assert(
+				original.some(
+					(item) =>
+						item.kind === "Job" && item.metadata.annotations?.["helm.sh/hook"],
+				),
+			);
+			assert(original.some((item) => item.kind === "ImageCache"));
+			assert(
+				original.some(
+					(item) =>
+						item.metadata.annotations?.["meta.helm.sh/release-namespace"] ===
+						workload,
+				),
+			);
+			assert(original.some((item) => item.kind === "ClusterRoleBinding"));
+		}
+		for (const resource of original) {
+			if (!clusterKinds.has(resource.kind))
+				resource.metadata.namespace ??= workload;
+			if (resource.metadata.annotations?.["meta.helm.sh/release-namespace"])
+				resource.metadata.annotations["meta.helm.sh/release-namespace"] =
+					history;
+		}
+		assert.deepEqual(moved, original);
+	}
+	assert.notEqual(
+		renderAckChart({ workloadNamespace: "not_a_namespace" }, history).status,
+		0,
+	);
+});
+
 test("defaults use external configuration and render no environment-owned resources", () => {
 	const documents = render();
 	for (const kind of [
@@ -236,7 +341,7 @@ test("executor approvals require an explicit environment allowlist", () => {
 
 for (const [key, limit] of [
 	["extraImages", 25],
-	["groups", 86],
+	["groups", 90],
 ] as const) {
 	test(`ImageCache ${key} supports the retained production set and rejects overflow`, () => {
 		const references = Array.from(

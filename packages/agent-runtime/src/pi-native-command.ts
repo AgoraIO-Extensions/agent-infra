@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve } from "node:path";
-import { piRecord } from "./pi-rpc.js";
+import { piRecord } from "./pi-rpc-frame.js";
 
 const unavailable = () =>
 	new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");

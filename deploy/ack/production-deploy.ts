@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { adoptionKeys, exportSnapshot, pack, parseStatus, profileKey, readMountedInputs, restore, unpack, type ResultSnapshot } from "./preflight-results.ts";
+import { type BaselineReceipt, baselineFiles, restoreSecretBaseline, syncSecretBaseline } from "./secret-baseline.ts";
 import { planFromPublication, validatePublicationRun } from "../release/image-mirror.ts";
 
 // In-cluster deploy executor of the production lane (workflow Spec §10.3). It runs the Helm
@@ -15,7 +18,7 @@ import { planFromPublication, validatePublicationRun } from "../release/image-mi
 //
 // Workflow logs, the Summary and artifacts of this public repository are public. Command output
 // (manifests, diffs, Pod and node addresses, internal hosts) therefore goes to a log Secret in the
-// deployer namespace; GitHub only gets the receipt: commits, revisions, counts and pass/fail.
+// deployer namespace; GitHub only gets the receipt: release provenance, counts, outcomes and changed baseline paths and hashes.
 //
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
@@ -49,23 +52,28 @@ export type Receipt = {
 	revisionAfter?: number;
 	history?: Array<{ revision: number; status: string; updated: string }>;
 	changes?: string[];
+	secretBaseline?: BaselineReceipt;
 	approval?: { required: boolean; reasons: string[]; approved?: boolean };
 	gate?: { rolls: string[]; activeExecutions: number | null; migrations: Record<string, MigrationState> };
 	accept?: AcceptanceResult;
+	preflight?: "reuse" | "import" | "required" | "measured";
 	images?: ImageCheck;
 	imageCaches?: ImageCaches;
 	log?: string;
+	logNamespace?: string;
 	steps: Step[];
 	passed?: boolean;
 	error?: string;
 };
 
 const repository = "https://github.com/AgoraIO-Extensions/agent-infra";
+const productionNamespace = "agent-infra";
+const dedicatedHistoryNamespace = "agent-infra-helm-history";
 const secretNamespace = "agent-infra-deployer";
+const logNamespace = "agent-infra-deploy-logs";
 const secretName = "production-deployer";
 // Mounted from the kube-root-ca.crt ConfigMap by the runner Pod template.
 const caFile = "/etc/agent-infra/kube-ca/ca.crt";
-const apiServer = "https://kubernetes.default.svc";
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
 
@@ -102,12 +110,9 @@ export function parseInputs(env: Record<string, string | undefined>): Inputs {
 export const writes = (command: Command) => command === "deploy" || command === "rollback";
 
 /** Selected App source supplies migration journals and release verification packages. */
-export function sourceNeeds(command: Command, phase: Phase, privateStandardTemplates = false): { checkout: boolean; build: boolean } {
-	if (privateStandardTemplates && ["diff", "deploy", "verify"].includes(command)) return { checkout: true, build: true };
-	if (command === "verify") return { checkout: true, build: true };
-	if (command === "deploy") return { checkout: true, build: phase === "apply" };
-	if (command === "accept") return { checkout: true, build: false };
-	return { checkout: false, build: false };
+export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
+	const build = ["diff", "deploy", "verify"].includes(command);
+	return { checkout: build || command === "accept", build };
 }
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
@@ -124,18 +129,10 @@ export function admissionError(input: { command: Command; approved: boolean; pla
 	return unapproved.length ? `new approval reasons since the plan: ${unapproved.join(", ")}; start a new run` : undefined;
 }
 
-export function kubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath): string {
-	return JSON.stringify({
-		apiVersion: "v1",
-		kind: "Config",
-		clusters: [{ name: "ack", cluster: { server: apiServer, "certificate-authority": ca } }],
-		users: [{
-			name: "github-actions-oidc",
-			user: { exec: { apiVersion: "client.authentication.k8s.io/v1", command: node, args: [credentialScript, audience], interactiveMode: "Never" } },
-		}],
-		contexts: [{ name: "ack", context: { cluster: "ack", user: "github-actions-oidc" } }],
-		"current-context": "ack",
-	});
+export function kubeconfig(audience: string, credentialScript: string, ca: string, node = process.execPath, identity = ""): string {
+	if (identity !== "" && identity !== "service-account")
+		throw new DeployError("DEPLOY_CONFIGURATION_INVALID", "unknown production deploy identity");
+	return oidcKubeconfig(audience, credentialScript, ca, node, identity === "service-account" ? "system:serviceaccount:agent-infra-deployer:production-deployer" : undefined);
 }
 
 /** Keeps only the gate's counts, object kinds and booleans. */
@@ -258,6 +255,16 @@ export function summaryMarkdown(receipt: Receipt): string {
 		lines.push(`| Gate | rolls: ${receipt.gate.rolls.join(", ") || "none"}; in-flight executions: ${receipt.gate.activeExecutions ?? "unreadable"}; migrations: ${migrations.join("; ")} |`);
 	}
 	if (receipt.changes) lines.push(`| Changes | ${receipt.changes.join("<br>") || "none"} |`);
+	if (receipt.secretBaseline) {
+		if (receipt.secretBaseline.writeOutcome === "unknown") lines.push("| Secret baseline write | unknown; paths and hashes show the attempted update |");
+		lines.push(`| Secret baseline readback | ${receipt.secretBaseline.readbackVerified ? "verified" : "unverified"} |`);
+		for (const action of ["updated", "removed"] as const) {
+			for (const entry of receipt.secretBaseline[action]) {
+				const path = entry.path.replace(/[^a-zA-Z0-9./ _-]/gu, char => `&#${char.codePointAt(0)};`);
+				lines.push(`| Secret file ${action} | <code>${path}</code> \`${entry.sha256}\` |`);
+			}
+		}
+	}
 	if (receipt.images) {
 		const counts = Object.entries(receipt.images.counts).map(([status, count]) => `${count} ${status}`).join(", ");
 		const failed = receipt.images.images.filter((image) => image.status !== "present").map((image) => `${image.status} ${image.name}@${image.digest}`);
@@ -278,10 +285,13 @@ export function summaryMarkdown(receipt: Receipt): string {
 	for (const step of receipt.steps) lines.push(`| Step ${step.name} | exit ${step.exitCode}, ${step.seconds}s |`);
 	if (receipt.command === "rollback" && receipt.phase === "apply" && receipt.passed)
 		lines.push(`| Next | revert the deployment repository commits made after revision ${receipt.revisionAfter ?? "unknown"}, then run diff |`);
-	if (receipt.log) lines.push(`| Command output | Secret ${secretNamespace}/${receipt.log} |`);
+	if (receipt.preflight) lines.push(`| Template preflight | ${receipt.preflight === "required" ? "required; final diff follows measurement" : receipt.preflight} |`);
+	if (receipt.log) lines.push(`| Command output | Secret ${receipt.logNamespace ?? secretNamespace}/${receipt.log} |`);
 	if (receipt.error) lines.push(`| Error | ${receipt.error.replaceAll("|", "\\|")} |`);
 	return `${lines.join("\n")}\n`;
 }
+
+type ProductionLane = { release: string; namespace: string; helmHistoryNamespace: string };
 
 type Context = {
 	inputs: Inputs;
@@ -293,18 +303,27 @@ type Context = {
 	helm: string;
 	source: string;
 	selectedRevision?: number;
-	lane?: { release: string; namespace: string };
+	liveCapacityHash?: string;
+	liveSource?: string;
+	livePreflightArchive?: string;
+	liveBaselineHash?: string;
+	liveBaselineScoped?: boolean;
+	liveEnvironmentCommit?: string;
+	tagPublication?: { proof: string; release: DeploymentRelease };
+	livePreflight?: Record<string, string>;
+	initialLogNamespace?: string;
+	lane?: ProductionLane;
 	helmRepository?: string;
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
-function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string } = {}): string {
+function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean } = {}): string {
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
 	const result = spawnSync(command, args, {
 		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
-	appendFileSync(context.log, result.stderr ?? "");
+	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
 	if (result.status !== 0) throw new DeployError("DEPLOY_COMMAND_FAILED", `${command} ${args[0] ?? ""} exited ${result.status ?? result.signal}`);
 	return result.stdout;
 }
@@ -320,14 +339,16 @@ function openStep(context: Context, name: string, args: string[]) {
 		const output = readFileSync(file, "utf8");
 		appendFileSync(context.log, `\n$ deploy.sh prod ${args.join(" ")}\n${output}`);
 		const imageCheck = context.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT;
+		let images: ImageCheck | undefined;
 		if (imageCheck && existsSync(imageCheck)) {
-			context.receipt.images = imageSummary(JSON.parse(readFileSync(imageCheck, "utf8")));
+			images = imageSummary(JSON.parse(readFileSync(imageCheck, "utf8")));
+			context.receipt.images = images;
 			rmSync(imageCheck);
 		}
 		const seconds = Math.round((Date.now() - started) / 1000);
 		context.receipt.steps.push({ name, exitCode, seconds });
 		console.log(`${name}: exit ${exitCode} after ${seconds}s`);
-		return { exitCode, output };
+		return { exitCode, output, images };
 	};
 	return {command: join(context.helm, "agent-infra", "deploy.sh"), args: ["prod", ...args],
 		options: {env: context.env, cwd: context.helm, stdio: ["ignore", fd, fd] as ["ignore", number, number]}, finish};
@@ -363,26 +384,31 @@ async function acceptanceStep(context: Context) {
 }
 
 function required(context: Context, name: string, args: string[]): string {
-	const { exitCode, output } = step(context, name, args);
+	const checksImages = name === "diff" || name === "deploy" || args.includes("--preflight-pending");
+	const { exitCode, output, images } = step(context, name, args);
+	if (checksImages && !images) delete context.receipt.images;
 	if (exitCode !== 0) throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
-	if ((name === "diff" || name === "deploy") && (!context.receipt.images?.passed || context.receipt.images.checked === 0))
+	if (checksImages && (!images?.passed || images.checked === 0))
 		throw new DeployError("DEPLOY_IMAGE_CHECK_REQUIRED", "a successful internal registry check is required");
 	return output;
 }
 
 function readHistory(context: Context, max: number): Receipt["history"] {
+	const lane = context.lane;
+	if (!lane) return undefined;
+	let history: Receipt["history"];
 	try {
-		if (!context.lane) return undefined;
-		return historySummary(JSON.parse(capture(context, "helm", ["history", context.lane.release, "-n", context.lane.namespace, "--max", String(max), "-o", "json"])));
-	} catch {
-		return undefined;
-	}
+		history = historySummary(JSON.parse(capture(context, "helm", ["history", lane.release, "-n", lane.helmHistoryNamespace, "--max", String(max), "-o", "json"])));
+	} catch { /* Only the original namespace can represent a fresh installation. */ }
+	if (lane.helmHistoryNamespace === dedicatedHistoryNamespace && (!history?.length || history.some(entry => entry.revision < 1)))
+		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot read the migrated production Helm history");
+	return history;
 }
 
 const currentRevision = (context: Context) => readHistory(context, 1)?.at(-1)?.revision;
 
 type ReleaseManifest = { schemaVersion: 1; commitSha: string; platform: string; images: Record<string, { repository: string; digest: string }> };
-type DeploymentRelease = { version?: string; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
+type DeploymentRelease = { version?: string; secretBaselineSha256?: string; secretBaselineReleaseScoped?: boolean; environmentCommit?: string; source: { repository: string; sha: string; releaseRun: number; attempt: number }; manifests: Record<string, ReleaseManifest> };
 const manifestKeys: Record<string, Record<string, string>> = {
 	"platform-amd64": { web: "web", platformApi: "platform-api", platformWorker: "platform-worker", enterpriseDirectorySync: "enterprise-directory-sync" },
 	"runtime-host": { runtimeHost: "agent-runtime-host" },
@@ -390,8 +416,11 @@ const manifestKeys: Record<string, Record<string, string>> = {
 };
 
 function validateDeploymentRelease(value: DeploymentRelease): DeploymentRelease {
+	const hasBaseline = value?.secretBaselineSha256 !== undefined || value?.secretBaselineReleaseScoped !== undefined || value?.environmentCommit !== undefined;
 	if (!value?.source || value.source.repository !== "AgoraIO-Extensions/agent-infra" || !sha40.test(value.source.sha) ||
 		!Number.isSafeInteger(value.source.releaseRun) || value.source.releaseRun <= 0 || !Number.isSafeInteger(value.source.attempt) || value.source.attempt <= 0 ||
+		(hasBaseline && (typeof value.secretBaselineReleaseScoped !== "boolean" || typeof value.environmentCommit !== "string" ||
+			!sha40.test(value.environmentCommit) || typeof value.secretBaselineSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.secretBaselineSha256))) ||
 		(value.version !== undefined && !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(value.version)))
 		throw new DeployError("DEPLOY_RELEASE_INVALID", "release provenance is missing or invalid");
 	for (const [name, keys] of Object.entries(manifestKeys)) {
@@ -419,12 +448,24 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 	if (!["ahead", "identical"].includes(api(`compare/${sourceSha}...main`).status))
 		throw new DeployError("DEPLOY_VERSION_INVALID", "tag source is not on main");
 	const artifacts = api(`actions/runs/${run.id}/artifacts?per_page=100`, true).flatMap((page: { artifacts: any[] }) => page.artifacts);
-	const download = (stem: string) => {
+	const identity = (stem: string) => {
 		const name = `${stem}-${sourceSha}-${run.run_attempt}`;
 		const matches = artifacts.filter((artifact: any) => artifact.name === name);
 		if (matches.length !== 1 || matches[0].expired || matches[0].size_in_bytes <= 0 || matches[0].size_in_bytes > 1_000_000)
 			throw new DeployError("DEPLOY_VERSION_UNPUBLISHED", "publication artifact missing, expired or invalid");
-		const directory = join(context.work, name);
+		const artifact = matches[0];
+		if (!Number.isSafeInteger(artifact.id) || artifact.id <= 0) throw new DeployError("DEPLOY_VERSION_INVALID", "publication artifact lacks an immutable ID");
+		return [name, artifact.id, artifact.size_in_bytes, artifact.digest ?? null];
+	};
+	const proof = JSON.stringify([version, sourceSha, run.id, run.run_attempt, identity("published-indexes"), identity("published-platform-indexes")]);
+	if (context.tagPublication) {
+		if (proof !== context.tagPublication.proof) throw new DeployError("DEPLOY_RELEASE_MOVED", "selected publication changed after plan; start a new run");
+		return context.tagPublication.release;
+	}
+	const publicationDirectory = mkdtempSync(join(context.work, "publication-"));
+	const download = (stem: string) => {
+		const name = `${stem}-${sourceSha}-${run.run_attempt}`;
+		const directory = join(publicationDirectory, name);
 		capture(context, "gh", ["run", "download", String(run.id), "--repo", "AgoraIO-Extensions/agent-infra", "--name", name, "--dir", directory]);
 		const file = join(directory, `${stem}.jsonl`);
 		const stat = lstatSync(file);
@@ -444,17 +485,35 @@ function tagRelease(context: Context, version: string): DeploymentRelease {
 			return [key, { repository: image.source.split("@")[0] as string, digest: image.digest }];
 		})),
 	}]));
-	return validateDeploymentRelease({ version, source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha, releaseRun: run.id, attempt: run.run_attempt }, manifests });
+	const release = validateDeploymentRelease({ version, source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha, releaseRun: run.id, attempt: run.run_attempt }, manifests });
+	context.tagPublication = { proof, release };
+	return release;
 }
 
-function prepareRelease(context: Context, lane: { release: string; namespace: string }): void {
+function bindReleasePlan(context: Context, revision: number, release: DeploymentRelease | { rollbackTo: number }): void {
+	const identity = createHash("sha256").update(JSON.stringify({ revision, release })).digest("hex");
+	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
+		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
+	output(context, "release_identity", identity);
+	context.selectedRevision = revision;
+}
+
+function prepareRelease(context: Context, lane: ProductionLane): void {
 	const command = context.inputs.command;
 
 	const history = readHistory(context, 100) ?? [];
 	let active = command === "rollback" ? history.find(entry=>entry.revision===context.inputs.revision) : history.filter((entry) => entry.status === "deployed").at(-1);
+	if (!active && lane.helmHistoryNamespace === dedicatedHistoryNamespace)
+		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production Helm history lacks the requested revision");
 	if (command === "status" || command === "rollback") {
+		if (command === "rollback") {
+			const revision = history.at(-1)?.revision;
+			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
+			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
+		}
 		if (active) {
-			const values = JSON.parse(capture(context,"helm",["get","values",lane.release,"-n",lane.namespace,"--revision",String(active.revision),"-o","json"]));
+			if (command === "status") context.selectedRevision = active.revision;
+			const values = JSON.parse(capture(context,"helm",["get","values",lane.release,"-n",lane.helmHistoryNamespace,"--revision",String(active.revision),"-o","json"]));
 			if (values.deploymentRelease) {
 				const release=validateDeploymentRelease(values.deploymentRelease);
 				context.receipt.sourceSha=release.source.sha;context.receipt.version=release.version;context.receipt.publication={runId:release.source.releaseRun,attempt:release.source.attempt};
@@ -464,13 +523,30 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	}
 	// A successful empty release inventory proves absence; an unreadable history never does.
 	if (!active && history.length === 0 && context.inputs.version) {
-		const inventory=JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.namespace,"-o","json"]));
+		const inventory=JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.helmHistoryNamespace,"-o","json"]));
 		if (Array.isArray(inventory) && inventory.length === 0) active={revision:0,status:"absent",updated:""};
 	}
 	// A failed/pending newer revision needs its owner's disposition before a new deployment.
 	if (!active || (active.revision !== 0 && active.revision !== history.at(-1)?.revision))
 		throw new DeployError("DEPLOY_RELEASE_NOT_SETTLED", "production release needs its deployment owner's disposition");
-	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.namespace, "--revision", String(active.revision), "-o", "json"])) : {};
+	const live = active.revision > 0 ? JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(active.revision), "-o", "json"])) : {};
+	const capacity = live.configuration?.worker?.["session-capacity.json"];
+	if (typeof capacity === "string") context.liveCapacityHash = createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
+	context.liveSource = live.deploymentRelease?.source?.sha;
+	context.livePreflightArchive = live.deploymentPreflightResults;
+	context.liveBaselineHash = live.deploymentRelease?.secretBaselineSha256;
+	context.liveBaselineScoped = live.deploymentRelease?.secretBaselineReleaseScoped;
+	context.liveEnvironmentCommit = live.deploymentRelease?.environmentCommit;
+	context.livePreflight = {};
+	for (const [component, files] of Object.entries(live.configuration ?? {})) {
+		if (component !== "api" && component !== "worker") continue;
+		for (const [name, value] of Object.entries(files ?? {})) {
+			if ((component === "api" && /^template-validation-(codex|claude|opencode|pi)\.json$/u.test(name)) ||
+				(component === "worker" && name === "execution-capacity-profiles.json")) {
+				if (typeof value === "string") context.livePreflight[`${component}/${name}`] = value;
+			}
+		}
+	}
 	let release: DeploymentRelease;
 	if (context.inputs.version) release = tagRelease(context, context.inputs.version);
 	else if (live.deploymentRelease) release = validateDeploymentRelease(live.deploymentRelease);
@@ -491,11 +567,8 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 			if(candidates.length!==1 || !matches(candidates[0],image)) throw new DeployError("DEPLOY_CURRENT_RELEASE_UNKNOWN", "live current template images do not match the current release receipt");
 		}
 	}
-	const identity = createHash("sha256").update(JSON.stringify({ revision: active.revision, release })).digest("hex");
-	if (context.phase === "apply" && context.env.PLANNED_RELEASE !== identity)
-		throw new DeployError("DEPLOY_RELEASE_MOVED", "production revision or selected publication changed after plan; start a new run");
-	output(context, "release_identity", identity);
-	context.selectedRevision = active.revision;
+	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
+	bindReleasePlan(context, active.revision, publication);
 	context.receipt.sourceSha = release.source.sha;
 	context.receipt.version = release.version;
 	context.receipt.publication = { runId: release.source.releaseRun, attempt: release.source.attempt };
@@ -505,6 +578,20 @@ function prepareRelease(context: Context, lane: { release: string; namespace: st
 	context.env.AGENT_INFRA_CHART_DIR = fileURLToPath(new URL("./chart", import.meta.url));
 }
 
+function resolveLogNamespace(context: Context): string {
+	try {
+		const dedicated = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
+		const state = capture(context, "kubectl", ["--request-timeout=30s", "get", "namespace", logNamespace, "--ignore-not-found",
+			"-o", 'go-template={{.metadata.name}}/{{index .metadata.labels "agent-infra.agora.io/log-owner"}}/{{index .metadata.labels "agent-infra.agora.io/role"}}',
+		]).trim();
+		if (!state && !dedicated && context.initialLogNamespace !== logNamespace) return secretNamespace;
+		if (state === logNamespace + "/production-deployer/deploy-executor-logs") {
+			if (!dedicated || capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]).trim() === "yes") return logNamespace;
+		}
+	} catch { /* Failed state reads also stop the run. */ }
+	throw new DeployError("DEPLOY_LOG_STORAGE_UNAVAILABLE", "restore the dedicated log installation before continuing");
+}
+
 function connect(context: Context): void {
 	const audience = context.env.KUBERNETES_OIDC_AUDIENCE ?? "";
 	if (!/^[\w.:-]{1,128}$/u.test(audience)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", "Environment variable KUBERNETES_OIDC_AUDIENCE is not set");
@@ -512,9 +599,16 @@ function connect(context: Context): void {
 	if (!existsSync(ca)) throw new DeployError("DEPLOY_CONFIGURATION_MISSING", `${ca} is not mounted; is this the agent-infra-deploy runner?`);
 	const kubeconfigFile = join(context.work, "kubeconfig");
 	const credential = fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url));
-	writeFileSync(kubeconfigFile, kubeconfig(audience, credential, ca), { mode: 0o600 });
+	const mode = context.env.PRODUCTION_DEPLOY_IDENTITY ?? "";
+	const config = kubeconfig(audience, credential, ca, process.execPath, mode);
+	const identity = mode || "direct-oidc";
+	if (context.phase === "apply" && context.env.PLANNED_DEPLOY_IDENTITY !== identity)
+		throw new DeployError("DEPLOY_IDENTITY_CHANGED", "executor identity differs from the plan; start a new run");
+	if (context.phase === "plan") output(context, "deploy_identity", identity);
+	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
+	context.initialLogNamespace = resolveLogNamespace(context);
 
 	const secret = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, "get", "secret", secretName, "-o", "json"])) as { data?: Record<string, string> };
 	const value = (key: string) => (secret.data?.[key] ? Buffer.from(secret.data[key], "base64").toString("utf8") : undefined);
@@ -528,11 +622,19 @@ function connect(context: Context): void {
 	writeFileSync(keyFile, deployKey.endsWith("\n") ? deployKey : `${deployKey}\n`, { mode: 0o600 });
 	writeFileSync(knownHostsFile, knownHosts, { mode: 0o600 });
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
+	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
+	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
 	if (context.inputs.command === "accept" || (context.inputs.command === "deploy" && context.phase === "apply")) {
 		const acceptance = value("acceptance.json");
 		if (acceptance) {
 			let taskApi: unknown;
-			try { taskApi = JSON.parse(acceptance)?.taskApi; } catch { /* Report the missing input at the acceptance step. */ }
+			let relayKey: unknown;
+			try { ({ taskApi, relayKey } = JSON.parse(acceptance)); } catch { /* Report the missing input at the acceptance step. */ }
+			if (context.inputs.command === "deploy" && typeof relayKey === "string" && relayKey.trim()) {
+				const file = join(context.work, "preflight-relay-key");
+				writeFileSync(file, relayKey, { mode: 0o600 });
+				context.env.AGENT_INFRA_RELAY_KEY_FILE = file;
+			}
 			if (taskApi) {
 				const file = join(context.work, "task-acceptance.json");
 				writeFileSync(file, JSON.stringify(taskApi), { mode: 0o600 });
@@ -560,18 +662,25 @@ function connect(context: Context): void {
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
 	context.receipt.helmCommit = main;
 	context.helmRepository = helmRepository;
-	const lane = JSON.parse(readFileSync(join(context.helm, "agent-infra", "environments", "prod", "lane.json"), "utf8")) as {
-		release?: unknown; namespace?: unknown; source?: { sha?: string }; standardTemplateRegistry?: unknown;
-	};
-
-	const name = /^[a-z0-9-]{1,53}$/u;
-	if (typeof lane.release !== "string" || !name.test(lane.release) || typeof lane.namespace !== "string" || !name.test(lane.namespace))
-		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json needs release and namespace");
-	context.lane = { release: lane.release, namespace: lane.namespace };
+	// History follows current private main even when verify restores an older deployment's inputs.
+	const laneFile = join(context.helm, "agent-infra", "environments", "prod", "lane.json");
+	let lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	const { helmHistoryNamespace = productionNamespace } = lane;
+	if (helmHistoryNamespace !== productionNamespace && helmHistoryNamespace !== dedicatedHistoryNamespace)
+		throw new DeployError("DEPLOY_LANE_INVALID", "unsupported production Helm history namespace");
+	context.lane = { release: productionNamespace, namespace: productionNamespace, helmHistoryNamespace };
+	context.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = helmHistoryNamespace;
 	prepareRelease(context, context.lane);
+	if (context.inputs.command === "verify" && context.liveEnvironmentCommit && context.liveEnvironmentCommit !== main) {
+		capture(context, "git", ["-C", context.helm, "fetch", "--quiet", "--depth", "1", "origin", context.liveEnvironmentCommit]);
+		capture(context, "git", ["-C", context.helm, "restore", "--worktree", "--source", context.liveEnvironmentCommit, "--", "agent-infra/environments/prod"]);
+		lane = JSON.parse(readFileSync(laneFile, "utf8"));
+	}
+	if (lane.release !== context.lane.release || lane.namespace !== context.lane.namespace)
+		throw new DeployError("DEPLOY_LANE_INVALID", "lane.json must target the agent-infra production release and namespace");
 	const sourceSha = context.receipt.sourceSha ?? "";
 
-	const needs = sourceNeeds(context.inputs.command, context.phase, lane.standardTemplateRegistry !== undefined);
+	const needs = sourceNeeds(context.inputs.command);
 	if (!needs.checkout) return;
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), sourceSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
@@ -581,16 +690,126 @@ function connect(context: Context): void {
 	if (needs.build) {
 		const filters = ["--filter", "@agent-infra/model-catalog..."];
 		if (lane.standardTemplateRegistry !== undefined) filters.push("--filter", "@agent-infra/image-registry...");
-		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", ...filters], { env, cwd: context.source });
+		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...filters], { env, cwd: context.source });
 		capture(context, "pnpm", [...filters, "run", "build"], { env, cwd: context.source });
 	}
 
 }
 
-function gate(context: Context): string[] {
+const resultSecret = "production-preflight-results";
+
+const baselineKubectl = (context: Context) => (args: string[], input?: string) =>
+	capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, ...args], { input, secret: true });
+
+function preparation(context: Context) {
+	const laneRoot = join(context.helm, "agent-infra");
+	const root = join(laneRoot, ".secrets", "prod");
+	const source = context.receipt.sourceSha!;
+	const kubectl = ["--request-timeout=30s", "-n", secretNamespace];
+	const secret = JSON.parse(capture(context, "kubectl", [...kubectl, "get", "secret", resultSecret, "-o", "json"], { secret: true }));
+	const version = secret.metadata?.resourceVersion;
+	if (typeof version !== "string" || !version) throw new DeployError("DEPLOY_PREFLIGHT_STORE_INVALID", "missing result Secret version");
+	const encoded = secret.data?.["results.gz"];
+	const stored = unpack(encoded);
+	const status = () => parseStatus(capture(context, process.execPath, [
+		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status",
+	], { secret: true }));
+	const verifying = context.inputs.command === "verify";
+	const archived = unpack(context.livePreflightArchive);
+	const live = context.livePreflight ?? {};
+	const matchesLive = (files: Record<string, string>, keys: string[]) =>
+		keys.every(key => typeof live[key] === "string" && files[key] === live[key]);
+	const matchesActive = (snapshot: ResultSnapshot) => snapshot.source === context.liveSource &&
+		snapshot.capacity === context.liveCapacityHash && matchesLive(snapshot.files, [profileKey, ...adoptionKeys]);
+	if (context.livePreflightArchive && (archived.length !== 1 || !matchesActive(archived[0]!)))
+		throw new DeployError("DEPLOY_PREFLIGHT_ARCHIVE_INVALID", "current Helm revision does not match its archived results");
+	const active = archived[0] ?? stored.find(matchesActive);
+	if (verifying && context.liveBaselineHash) {
+		restoreSecretBaseline(root, source, context.liveBaselineScoped === true, context.liveBaselineHash, baselineKubectl(context), !!active);
+		if (active) restore(root, source, context.liveBaselineScoped === true, active);
+	}
+	let checked = status();
+	const isSelected = (item: ResultSnapshot) => item.source === source && item.capacity === checked.capacityInputSha256;
+	const candidates = verifying ? (active ? [active] : []) : [
+		...[...archived, ...stored].filter(isSelected), ...[...archived, ...stored].filter(item => !isSelected(item)),
+	];
+	let selected: ResultSnapshot | undefined;
+	let matchingCapacity = context.liveSource === source && context.liveCapacityHash === checked.capacityInputSha256;
+	for (const candidate of candidates) {
+		// Try all exact historical results before using an older snapshot to seed remeasurement.
+		if (selected && !isSelected(candidate)) break;
+		restore(root, source, checked.releaseScoped, candidate);
+		checked = status();
+		selected = candidate;
+		matchingCapacity = candidate.capacity === checked.capacityInputSha256;
+		if (matchingCapacity && checked.current && checked.retained) break;
+	}
+	let profilesMatch = matchingCapacity && checked.sameInstallation;
+	let adoptionsMatch = matchingCapacity;
+	if (!selected) {
+		// The one-time legacy import requires a byte match to this revision for each reusable part.
+		const mounted = readMountedInputs(root, source, checked);
+		profilesMatch = matchingCapacity && checked.sameInstallation && matchesLive(mounted, [profileKey]);
+		adoptionsMatch = matchingCapacity && matchesLive(mounted, adoptionKeys);
+	}
+	const current = profilesMatch && adoptionsMatch && checked.current;
+	const retained = profilesMatch && checked.retained;
+	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
+	return {
+		ready: current && retained,
+		releaseScoped: checked.releaseScoped,
+		finish(admitMeasurement: () => void) {
+			if (!current || !retained) {
+				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
+					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
+				// The real-model runner imports the selected Worker's pod builders and the built runtime.
+				const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
+				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
+					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
+				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
+				if (!profilesMatch) context.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED = "1";
+				if (!current) {
+					admitMeasurement();
+					required(context, "template preflight", ["preflight"]);
+				}
+				if (!profilesMatch || !status().retained) {
+					admitMeasurement();
+					required(context, "retained capacity preflight", ["preflight-retained"]);
+				}
+				checked = status();
+				if (!checked.sameInstallation || !checked.current || !checked.retained)
+					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");
+				context.receipt.preflight = "measured";
+			}
+		},
+		publish(admitPublication: () => void): boolean {
+			const snapshot = exportSnapshot(root, source, checked);
+			const archiveFile = join(context.work, "revision-preflight-results");
+			writeFileSync(archiveFile, pack(snapshot, []), { mode: 0o600 });
+			context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archiveFile;
+			const payload = pack(snapshot, stored, archived.length ? undefined : active);
+			admitPublication();
+			if (payload !== encoded) {
+				const patch = join(context.work,"preflight-results.patch");
+				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:version},data:{"results.gz":payload}}),{mode:0o600});
+				try {
+					capture(context,"kubectl",[...kubectl,"patch","secret",resultSecret,"--type=merge","--patch-file",patch,"-o","name"], { secret: true });
+				} finally { rmSync(patch,{force:true}); }
+				return true;
+			}
+			return false;
+		},
+	};
+}
+
+function gate(context: Context, pending = false): string[] {
 	const file = join(context.work, "gate.json");
-	required(context, "gate", ["gate", "--output", file]);
-	const { reasons, summary } = gateSummary(JSON.parse(readFileSync(file, "utf8")));
+	required(context, "gate", ["gate", ...(pending ? ["--preflight-pending"] : []), "--output", file]);
+	const result = JSON.parse(readFileSync(file, "utf8"));
+	const { reasons, summary } = gateSummary(result);
+	// The private gate reads Helm again after rendering. A fresh install reports null.
+	if (context.phase === "apply" && result.currentRevision !== (context.selectedRevision === 0 ? null : context.selectedRevision))
+		throw new DeployError("DEPLOY_RELEASE_MOVED", "Helm revision changed during the approval check; start a new run");
 	context.receipt.gate = summary;
 	return failClosedReasons(reasons, summary);
 }
@@ -601,7 +820,7 @@ function deployedAcceptanceRevision(context: Context): number {
 	if (!lane || latest?.status !== "deployed" || !latest.revision ||
 		(context.inputs.command === "accept" && latest.revision !== context.selectedRevision))
 		throw new DeployError("DEPLOY_ACCEPT_RELEASE_CHANGED", "accept requires the selected deployed Helm revision");
-	const live = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.namespace, "--revision", String(latest.revision), "-o", "json"]));
+	const live = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(latest.revision), "-o", "json"]));
 	const selected = JSON.parse(readFileSync(context.env.AGENT_INFRA_RELEASE_FILE!, "utf8"));
 	// Legacy standalone acceptance already checked all live images against the migration receipt at this revision.
 	const legacy = !live.deploymentRelease && !selected.version && context.inputs.command === "accept";
@@ -649,15 +868,27 @@ async function plan(context: Context): Promise<void> {
 	let reasons: string[] = [];
 	if (command === "status") {
 		required(context, "status", ["status"]);
-		context.receipt.history = readHistory(context, 10);
+		const dedicated = context.lane?.helmHistoryNamespace === dedicatedHistoryNamespace;
+		const history = readHistory(context, dedicated ? 100 : 10);
+		if (dedicated && !history?.some(entry => entry.revision === context.selectedRevision && entry.status === "deployed"))
+			throw new DeployError("DEPLOY_RELEASE_MOVED", "the selected production Helm revision is no longer deployed");
+		context.receipt.history = history?.slice(-10);
 		readImageCaches(context);
 	}
-	if (command === "diff") context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
-	if (command === "verify") required(context, "verify", ["verify"]);
+	if (command === "diff" || command === "deploy") baselineFiles(join(context.helm, "agent-infra", ".secrets", "prod"));
+	const preflight = ["deploy","diff","verify"].includes(command) ? preparation(context) : undefined;
+	if (command === "diff") {
+		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+		else gate(context, true);
+	}
+	if (command === "verify") {
+		if (!preflight?.ready) throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "deployed release lacks verified preflight results");
+		required(context, "verify", ["verify"]);
+	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
-		reasons = gate(context);
-		context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+		reasons = gate(context,!preflight?.ready);
+		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
 	}
 	if (command === "rollback") {
 		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
@@ -670,31 +901,97 @@ async function plan(context: Context): Promise<void> {
 	output(context, "approval_reasons", context.receipt.approval.reasons.join(","));
 }
 
+/** The private rollback command permits deployed and superseded revisions among the last ten. */
+function retainedBaselineHashes(context: Context): Set<string> {
+	const hashes = new Set<string>();
+	if (context.selectedRevision === 0) return hashes;
+	const history = readHistory(context, 10);
+	if (!history?.length) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot preserve rollback baselines");
+	const lane = context.lane!;
+	for (const entry of history.filter(item => item.status === "deployed" || item.status === "superseded")) {
+		const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(entry.revision), "-o", "json"], { secret: true }));
+		const hash = values.deploymentRelease?.secretBaselineSha256;
+		if (hash === undefined) continue;
+		if (typeof hash !== "string" || !/^[a-f0-9]{64}$/u.test(hash)) throw new DeployError("DEPLOY_RELEASE_INVALID", "retained baseline digest is invalid");
+		hashes.add(hash);
+	}
+	return hashes;
+}
+
 async function apply(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	if (!writes(command)) throw new DeployError("DEPLOY_INPUT_INVALID", `${command} has no apply phase`);
 	const approved = context.env.APPROVAL_RESULT === "success";
 	const plannedReasons = (context.env.PLANNED_REASONS ?? "").split(",").filter(Boolean);
 	context.receipt.revisionBefore = currentRevision(context);
-	// Re-read the gate: approval covers what the plan reported, not what changed since.
-	const currentReasons = command === "deploy" ? gate(context) : [];
-	context.receipt.approval = { ...planApproval(command, currentReasons), approved };
-	const refused = admissionError({ command, approved, plannedReasons, currentReasons });
-	if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
-	if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
-		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+	const admitWrite = (pending = false) => {
+		if (command === "deploy") prepareRelease(context, context.lane!);
+		const currentReasons = command === "deploy" ? gate(context, pending) : [];
+		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
+		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
+		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
+		if (command === "deploy") {
+			const revision = context.selectedRevision!;
+			const lane = context.lane!;
+			const settled = revision === 0 ? JSON.parse(capture(context,"helm",["list","--all","--filter",`^${lane.release}$`,"-n",lane.helmHistoryNamespace,"-o","json"])) : readHistory(context,1);
+			if (!Array.isArray(settled) || (revision === 0 ? settled.length !== 0 : settled.at(-1)?.revision !== revision || settled.at(-1)?.status !== "deployed"))
+				throw new DeployError("DEPLOY_RELEASE_MOVED","Helm revision changed after the approval check; start a new run");
+			if (context.tagPublication) {
+				const release = context.tagPublication.release;
+				const path = `repos/AgoraIO-Extensions/agent-infra/actions/workflows/publish-images.yml/runs?branch=${release.version}&event=push&status=success&per_page=1`;
+				const current = JSON.parse(capture(context, "gh", ["api", path])).workflow_runs?.[0];
+				if (current?.id !== release.source.releaseRun || current.head_sha !== release.source.sha || current.head_branch !== release.version || current.run_attempt !== release.source.attempt || current.conclusion !== "success")
+					throw new DeployError("DEPLOY_RELEASE_MOVED","publication changed after the approval check; start a new run");
+			}
+		}
+		if (capture(context, "git", ["ls-remote", context.helmRepository ?? "", "refs/heads/main"]).split(/\s+/u)[0] !== context.receipt.helmCommit)
+			throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "environment main moved before writing; start a new run");
+	};
 	try {
 		if (command === "rollback") {
+			admitWrite();
+			context.env.AGENT_INFRA_ROLLBACK_FROM = String(context.selectedRevision);
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
 		} else {
+			const approvalFile = join(mkdtempSync(join(context.work, "approval-")), "plan.json");
+			writeFileSync(approvalFile, JSON.stringify({
+				currentRevision: context.selectedRevision === 0 ? null : context.selectedRevision,
+				approvalReasons: approved ? plannedReasons : [],
+			}), { mode: 0o400, flag: "wx" });
+			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
+			const preflight = preparation(context);
+			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
+			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
+				baselineKubectl(context), () => retainedBaselineHashes(context),
+				() => {
+					if (preflight.ready) diff();
+					admitWrite(!preflight.ready);
+				},
+				(receipt) => { context.receipt.secretBaseline = receipt; });
+			const beforeWrite = (pending = false) => {
+				admitWrite(pending);
+				baseline.confirm();
+			};
+			preflight.finish(() => beforeWrite(true));
+			const resultPublished = preflight.publish(() => { diff(); beforeWrite(); });
+			if (resultPublished) beforeWrite();
+			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
+			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
+			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
 			required(context, "verify", ["verify"]);
 			await accept(context);
 		}
-	} finally {
-		context.receipt.revisionAfter = currentRevision(context);
+	} catch (error) {
+		try {
+			context.receipt.revisionAfter = currentRevision(context);
+		} catch {
+			appendFileSync(context.log, "\nFinal production Helm revision readback also failed.\n");
+		}
+		throw error;
 	}
+	context.receipt.revisionAfter = currentRevision(context);
 }
 
 function output(context: Context, name: string, value: string): void {
@@ -705,30 +1002,56 @@ function output(context: Context, name: string, value: string): void {
 /** Keeps the command output in the cluster, readable with the operator kubeconfig; prunes old logs. */
 function storeLog(context: Context): void {
 	const run = context.receipt.run;
-	if (!run || !context.env.KUBECONFIG) return;
+	if (!run || !context.initialLogNamespace) return;
 	const name = `deploy-log-${run.id}-${run.attempt}-${context.phase}`;
-	// A Secret holds at most 1 MiB; keep the tail of the output that fits.
-	const full = readFileSync(context.log);
-	let compressed = gzipSync(full);
-	for (let keep = 2 * 1024 * 1024; compressed.length > 700 * 1024 && keep >= 64 * 1024; keep /= 2)
-		compressed = gzipSync(full.subarray(Math.max(0, full.length - keep)));
-	const manifest = {
-		apiVersion: "v1",
-		kind: "Secret",
-		metadata: { name, namespace: secretNamespace, labels: { "agent-infra.agora.io/deploy-log": "true" } },
-		type: "Opaque",
-		data: { "output.log.gz": compressed.toString("base64") },
-	};
+	let target = context.initialLogNamespace;
 	try {
+		const dedicatedIdentity = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
+		target = resolveLogNamespace(context);
+		// A Secret holds at most 1 MiB; keep the tail of the output that fits.
+		const full = readFileSync(context.log);
+		let compressed = gzipSync(full);
+		for (let keep = 2 * 1024 * 1024; compressed.length > 700 * 1024 && keep >= 64 * 1024; keep /= 2)
+			compressed = gzipSync(full.subarray(Math.max(0, full.length - keep)));
+		const manifest = {
+			apiVersion: "v1", kind: "Secret", type: "Opaque",
+			metadata: { name, namespace: target, labels: { "agent-infra.agora.io/deploy-log": "true" } },
+			data: { "output.log.gz": compressed.toString("base64") },
+		};
 		capture(context, "kubectl", ["--request-timeout=30s", "apply", "--server-side", "--field-manager=deploy-executor", "-f", "-"], { input: JSON.stringify(manifest) });
 		context.receipt.log = name;
-		const logs = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, "get", "secrets", "-l", "agent-infra.agora.io/deploy-log=true", "-o", "json"])) as {
-			items: Array<{ metadata: { name: string; creationTimestamp: string } }>;
-		};
-		const old = logs.items.sort((a, b) => b.metadata.creationTimestamp.localeCompare(a.metadata.creationTimestamp)).slice(keptLogs);
-		for (const item of old) capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, "delete", "secret", item.metadata.name, "--ignore-not-found"]);
-	} catch {
-		console.log("command output could not be stored in the cluster");
+		context.receipt.logNamespace = target;
+		const locations = target === logNamespace && !dedicatedIdentity ? [target, secretNamespace] : [target];
+		const logs = locations.flatMap(namespace => {
+			const output = capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, "get", "secrets", "-l", "agent-infra.agora.io/deploy-log=true",
+				"--no-headers", "-o", "custom-columns=CREATED:.metadata.creationTimestamp,NAME:.metadata.name,UID:.metadata.uid,VERSION:.metadata.resourceVersion"]);
+			return output.trim().split("\n").flatMap(line => {
+				const [created, log, uid, resourceVersion] = line.trim().split(/\s+/u);
+				return /^deploy-log-\d+-\d+-(?:plan|apply)$/u.test(log) && uid && resourceVersion ? [{ created, log, namespace, uid, resourceVersion }] : [];
+			});
+		});
+		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
+		let incomplete = false;
+		for (const old of logs.slice(keptLogs)) {
+			const path = `/api/v1/namespaces/${old.namespace}/secrets/${old.log}`;
+			const preconditions = { uid: old.uid, resourceVersion: old.resourceVersion };
+			try {
+				capture(context, "kubectl", ["--request-timeout=30s", "delete", "--raw", path, "-f", "-"], {
+					input: JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions }),
+				});
+			} catch { incomplete = true; }
+		}
+		if (incomplete) console.log("command output stored; log retention incomplete");
+	} catch (error) {
+		const unavailable = error instanceof DeployError && error.code === "DEPLOY_LOG_STORAGE_UNAVAILABLE";
+		if (unavailable || (!context.receipt.log && target === logNamespace)) {
+			const message = unavailable ? error.message : "DEPLOY_LOG_STORAGE_UNAVAILABLE: dedicated run log write was not confirmed";
+			context.receipt.passed = false;
+			context.receipt.error ??= message;
+			console.error(message);
+			return;
+		}
+		console.log(context.receipt.log ? "command output stored; log retention incomplete" : "command output could not be stored in the cluster");
 	}
 }
 
@@ -758,6 +1081,9 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 		source: join(work, "source"),
 	};
 	writeFileSync(context.log, "", { mode: 0o600 });
+	// Only the kubeconfig generated and bound by this invocation can authorize cluster logging.
+	delete context.env.KUBECONFIG;
+	delete context.env.AGENT_INFRA_KUBECONFIG;
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
