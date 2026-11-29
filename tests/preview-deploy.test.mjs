@@ -105,7 +105,16 @@ test("the private release reconstructs the event branch after checking the appro
 	}
 	const encode = (source) =>
 		Buffer.from(JSON.stringify({ source, manifests: {} })).toString("base64");
-	const source = { repository, sha: env.GITHUB_SHA, branchSha256: hash };
+	const profile = {
+		pullPrefix: "registry.test/server/apps",
+		releasePullPrefix: "registry.test/server/apps/preview/p1",
+	};
+	const source = {
+		previewSlot: "p1",
+		repository,
+		sha: env.GITHUB_SHA,
+		branchSha256: hash,
+	};
 	for (const change of [
 		{ sha: "c".repeat(40) },
 		{ repository: "fork/agent-infra" },
@@ -119,12 +128,36 @@ test("the private release reconstructs the event branch after checking the appro
 					encode({ ...source, ...change }),
 					branch,
 					env.GITHUB_SHA,
+					profile,
 				),
 			/PREVIEW_RELEASE_INVALID/u,
 		);
 		assert.ok(!existsSync(file));
 	}
-	writeRelease(file, encode(source), branch, env.GITHUB_SHA);
+	for (const images of [
+		undefined,
+		{},
+		{ pullPrefix: profile.pullPrefix },
+		{ ...profile, releasePullPrefix: profile.pullPrefix + "/preview/p2" },
+	]) {
+		assert.throws(
+			() => writeRelease(file, encode(source), branch, env.GITHUB_SHA, images),
+			/PREVIEW_RELEASE_REPOSITORY_INVALID/,
+		);
+		assert.ok(!existsSync(file));
+	}
+	assert.throws(
+		() =>
+			writeRelease(
+				file,
+				encode({ ...source, previewSlot: undefined }),
+				branch,
+				env.GITHUB_SHA,
+				profile,
+			),
+		/PREVIEW_RELEASE_REPOSITORY_INVALID/,
+	);
+	writeRelease(file, encode(source), branch, env.GITHUB_SHA, profile);
 	assert.equal(JSON.parse(readFileSync(file)).source.branch, branch);
 });
 

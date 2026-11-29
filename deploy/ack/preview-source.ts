@@ -20,7 +20,7 @@ function runNumber(input: unknown) {
 	return Number(input);
 }
 
-async function parentMainSha(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait): Promise<string> {
+async function parentSource(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait) {
 	assert(env.GITHUB_WORKFLOW_REF === childWorkflow && env.GH_TOKEN, "PREVIEW_EXECUTOR_UNTRUSTED");
 	const childId = runNumber(env.GITHUB_RUN_ID);
 	const { json, read } = previewArtifactReader(env, env.GH_TOKEN);
@@ -50,7 +50,8 @@ async function parentMainSha(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRu
 				claim.prepareRunId === childId && claim.mainSha === parent.head_sha && claim.sourceSha === sourceSha &&
 				claim.branchSha256 === branchHash && typeof claim.branchTipSha === "string" && sha40.test(claim.branchTipSha), "PREVIEW_PARENT_SOURCE_MISMATCH");
 			requireAncestor(sourceSha, claim.branchTipSha);
-			return parent.head_sha;
+			assert(claim.previewSlot === undefined || (slot === "p1" && claim.previewSlot === slot), "PREVIEW_PARENT_SOURCE_MISMATCH");
+			return { mainSha: parent.head_sha as string, previewSlot: claim.previewSlot };
 		}
 		if (current.status === "completed" || poll === maxPolls) break;
 		await wait();
@@ -81,9 +82,9 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 		throw new Error("PREVIEW_BRANCH_INVALID");
 	const { parent_run_id: parentId = "", parent_attempt: parentAttempt = "" } = inputs;
 	const delegated = parentId !== "" || parentAttempt !== "";
-	const admissionSha = delegated
-		? await parentMainSha(env, slot, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, wait)
-		: mainSha;
+	const admission = delegated
+		? await parentSource(env, slot, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, wait)
+		: { mainSha, previewSlot: slot === "p1" ? slot : undefined };
 
 	// A commit can be visible through the shared fork network. Require reachability
 	// from the explicit heads ref fetched from the canonical public repository.
@@ -98,10 +99,10 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (git("cat-file", "-t", sourceSha).stdout.trim() !== "commit" ||
 		git("merge-base", "--is-ancestor", sourceSha, branchTipSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_OUTSIDE_BRANCH");
-	if (git("merge-base", "--is-ancestor", admissionSha, sourceSha).status !== 0)
+	if (git("merge-base", "--is-ancestor", admission.mainSha, sourceSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_REBASE_REQUIRED");
 
-	const plan = { slot, mainSha, sourceSha, branchTipSha };
+	const plan = { slot, mainSha, sourceSha, branchTipSha, previewSlot: admission.previewSlot };
 	writeFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), JSON.stringify(plan) + "\n");
 	if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `source_sha=${sourceSha}\n`);
 }

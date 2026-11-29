@@ -611,6 +611,43 @@ function fakeRegistry(initial = {}, overrides = {}) {
 	};
 }
 
+test("a scoped p1 build copies into p1 even when its exact manifest already exists in production", async () => {
+	const { artifacts, plan } = previewFixture(allJobs(1));
+	const source = artifacts.get("preview-source-1");
+	const prefix = "registry.example/server/agent-infra";
+	const legacy = await plan();
+	assert.equal(legacy.previewSlot, undefined);
+	source.previewSlot = "p1";
+	const scoped = await plan();
+	assert.equal(scoped.previewSlot, "p1");
+	const registry = fakeRegistry({}, { copied: "web-1" });
+	const web = scoped.images.find((image) => image.name === "web");
+	const run = (p) =>
+		mirrorImages({ ...p, images: [web] }, prefix, registry, () => 0);
+	assert.equal(run(legacy).images[0].status, "copied");
+	const first = run(scoped);
+	assert.equal(first.schemaVersion, 2);
+	assert.equal(first.previewSlot, "p1");
+	assert.equal(first.images[0].status, "copied");
+	assert.equal(run(scoped).images[0].status, "present");
+	assert.equal(run(legacy).images[0].status, "present");
+	assert.deepEqual(
+		registry.calls
+			.filter(([verb]) => verb === "copy")
+			.map(([, , tag]) => tag.split(":")[0]),
+		[prefix + "/web", prefix + "/preview/p1/web"],
+	);
+	assert.ok(!JSON.stringify(first).includes(prefix));
+	for (const value of ["p2", "../prod", null]) {
+		source.previewSlot = value;
+		await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/);
+		assert.throws(
+			() => run({ ...scoped, previewSlot: value }),
+			/MIRROR_PLAN_INVALID/,
+		);
+	}
+});
+
 test("copies missing manifests, keeps present ones, and verifies the exact bytes", () => {
 	const images = [
 		{

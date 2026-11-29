@@ -19,10 +19,10 @@ const maximumReferences = 200;
 
 export type MirrorImage = { name: string; digest: string; source: string };
 export type MirrorPlan =
-	| { schemaVersion: 1; status: "planned"; sourceSha?: string; images: MirrorImage[] }
+	| { schemaVersion: 1; status: "planned"; previewSlot?: "p1"; sourceSha?: string; images: MirrorImage[] }
 	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] };
 export type MirrorResult = { name: string; digest: string; status: "copied" | "present" | "failed"; reason?: string; durationSeconds: number };
-export type MirrorReceipt = { schemaVersion: 1; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; durationSeconds?: number; images: MirrorResult[] | [] };
+export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: "p1"; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; durationSeconds?: number; images: MirrorResult[] | [] };
 export type MirrorRegistry = {
 	/** Raw manifest bytes for a digest-pinned reference, or undefined when the registry does not have it. */
 	manifest(reference: string): Buffer | string | undefined;
@@ -159,6 +159,7 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 	const source = await producedReceipt(producers.planAttempt, "preview-source-", "preview-source.json");
 	assert(typeof source.slot === "string" && run.display_title === "preview-images | " + source.slot && source.mainSha === run.head_sha && /^[a-f0-9]{40}$/u.test(source.sourceSha) &&
 		/^[a-f0-9]{40}$/u.test(source.branchTipSha), "MIRROR_PREVIEW_SOURCE_MISMATCH");
+	assert(source.previewSlot === undefined || (source.slot === "p1" && source.previewSlot === source.slot), "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	const images: MirrorImage[] = [];
 	for (const { name, attempt } of producers.builds) {
 		const row = await producedReceipt(attempt, `preview-${name}-${source.sourceSha}-`, "preview-image.json");
@@ -167,7 +168,7 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 			"MIRROR_PREVIEW_IMAGE_MISMATCH");
 		images.push({ name, digest: row.digest, source: row.source });
 	}
-	return { schemaVersion: 1, status: "planned", sourceSha: source.sourceSha, images };
+	return { schemaVersion: 1, status: "planned", sourceSha: source.sourceSha, ...(source.previewSlot ? { previewSlot: source.previewSlot } : {}), images };
 }
 
 /** The comparison uses the admitted commit as base and the main branch tip as head. */
@@ -238,12 +239,14 @@ export function parseSourcePrefixes(text: string | undefined) {
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
 export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix]): MirrorReceipt {
 	if (plan.status === "skipped") return { schemaVersion: 1, status: "skipped", reason: plan.reason, sourceSha: plan.sourceSha, images: [] };
+	assert(plan.previewSlot === undefined || plan.previewSlot === "p1", "MIRROR_PLAN_INVALID");
+	const destination = plan.previewSlot ? prefix + "/preview/" + plan.previewSlot : prefix;
 	const started = now();
 	const images: MirrorResult[] = plan.images.map((image) => {
 		const begin = now();
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
-		const target = targetReference(prefix, image);
+		const target = targetReference(destination, image);
 		const existing = registry.manifest(target.pinned);
 		if (existing !== undefined) return sha256(existing) === image.digest ? result("present") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		let reason = "MIRROR_SOURCE_UNREADABLE";
@@ -268,7 +271,7 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 		}
 		return result("failed", reason);
 	});
-	return { schemaVersion: 1, status: images.every((image) => image.status !== "failed") ? "passed" : "failed", sourceSha: plan.sourceSha, durationSeconds: (now() - started) / 1000, images };
+	return { schemaVersion: plan.previewSlot ? 2 : 1, ...(plan.previewSlot ? { previewSlot: plan.previewSlot } : {}), status: images.every((image) => image.status !== "failed") ? "passed" : "failed", sourceSha: plan.sourceSha, durationSeconds: (now() - started) / 1000, images };
 }
 
 const failureClasses: [RegExp, string][] = [
