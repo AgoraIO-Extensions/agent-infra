@@ -219,6 +219,29 @@ test("mirror requires a supported slot title and a source receipt for precisely 
 	await assert.rejects(plan, /MIRROR_RUN_UNTRUSTED/);
 });
 
+test("mirror requires the declaration from the plan on each eligible template", async () => {
+	const { artifacts, plan } = previewFixture(allJobs(1));
+	const binding = digestOf("p1 browser declaration").slice("sha256:".length);
+	const source = artifacts.get("preview-source-1");
+	const image = (template) =>
+		artifacts.get(`preview-agent-runtime-${template}-${sha}-1`);
+	source.browserDeclarationSha256 = binding;
+	source.previewSlot = "p1";
+	await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/);
+	for (const template of ["pi", "claude", "opencode"]) {
+		image(template).browserDeclarationSha256 = binding;
+	}
+	assert.equal((await plan()).previewSlot, "p1");
+	delete source.previewSlot;
+	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/);
+	source.previewSlot = "p1";
+	image("codex").browserDeclarationSha256 = binding;
+	await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/);
+	delete image("codex").browserDeclarationSha256;
+	delete source.browserDeclarationSha256;
+	await assert.rejects(plan, /MIRROR_PREVIEW_IMAGE_MISMATCH/);
+});
+
 test("uses the canonical workflow ID and endpoint attempt for qualified REST paths and jobs without run_attempt", async () => {
 	const first = allJobs(1);
 	const second = [{ ...first[0], id: 400 }, job("build (web)", 2)];

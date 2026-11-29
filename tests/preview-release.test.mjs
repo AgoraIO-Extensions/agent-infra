@@ -364,6 +364,25 @@ test("a protected deploy dispatches one prepare run and writes three GHCR manife
 	});
 });
 
+test("a changed Browser declaration dispatches a new Prepare and binds its parent receipt", async (t) => {
+	const x = fixture(t);
+	x.previousPrepare();
+	const declaration = JSON.stringify({ capabilityVersion: 1 });
+	writeFileSync(
+		x.env.GITHUB_EVENT_PATH,
+		JSON.stringify({
+			inputs: { ...x.inputs, browser_declaration: declaration },
+		}),
+	);
+	await x.select();
+	assert.equal(x.dispatches.length, 1);
+	assert.equal(x.dispatches[0].inputs.browser_declaration, declaration);
+	assert.equal(
+		JSON.parse(readFileSync(x.parentFile)).browserDeclarationSha256,
+		createHash("sha256").update(declaration).digest("hex"),
+	);
+});
+
 test("the parent selects, dispatches and verifies the build for its own slot", async (t) => {
 	const f = fixture(t);
 	writeFileSync(

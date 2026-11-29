@@ -398,6 +398,7 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 		sourceSha: tip,
 		branchTipSha: "short",
 		branchSha256: sha256("another-branch"),
+		browserDeclarationSha256: sha256("another-declaration"),
 		parentRunId: "51",
 		parentAttempt: 1,
 		prepareRunId: 72,

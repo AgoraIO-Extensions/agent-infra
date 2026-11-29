@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+import { browserBuildArgs, readBrowserDeclaration, supportsStandardBrowser } from "./standard-browser.mjs";
 import { imageDockerfiles, sha256 } from "./image-manifest.mjs";
 import { verifyCustomBaseImage } from "./custom-base-image.mjs";
 import { describeOciArchiveDifference } from "./oci-archive-diff.mjs";
@@ -304,12 +305,7 @@ async function buildImage({
 		"--label", `org.opencontainers.image.revision=${commitSha}`,
 		"--label", `agent-infra.lockfile-sha256=${sha256(await readFile(join(contextPath, "pnpm-lock.yaml")))}`,
 	] : [];
-	const browserInput = process.env.STANDARD_BROWSER_DECLARATION;
-	const browser = browserInput && ["pi", "claude", "opencode"].includes(image.key)
-		? JSON.parse(browserInput) : undefined;
-	if (browserInput && ["pi", "claude", "opencode"].includes(image.key) &&
-		(!browser || typeof browser !== "object" || Array.isArray(browser)))
-		fail("Standard Browser declaration must be a JSON object");
+	const browser = supportsStandardBrowser(image.key) ? readBrowserDeclaration(process.env.STANDARD_BROWSER_DECLARATION) : undefined;
 	const digests = [];
 	const archivePaths = [];
 	let archivePath;
@@ -330,7 +326,7 @@ async function buildImage({
 				platform,
 				"--build-arg",
 				`SOURCE_DATE_EPOCH=${epoch}`,
-				...(browser ? ["--build-arg", `STANDARD_BROWSER_FRAGMENT=,"browser":${JSON.stringify(browser)}`] : []),
+				...browserBuildArgs(browser),
 				...(image.buildArgs ?? []).flatMap((value) => ["--build-arg", value]),
 				...([
 					"apps/agent-runtime-host/Dockerfile",
@@ -407,7 +403,7 @@ async function buildImage({
 		const manifest = runCommand(docker, [
 			"image", "inspect", "--format", '{{index .Config.Labels "io.agora.agent.runtime.manifest"}}', reference,
 		], { cwd: repositoryRoot, name: `${image.key} Browser manifest inspection`, timeoutMs: timeoutMs.inspect });
-		if (JSON.stringify(JSON.parse(manifest).capabilities?.browser) !== JSON.stringify(browser))
+		if (JSON.stringify(JSON.parse(manifest).capabilities?.browser) !== browser)
 			fail(`${image.key} Browser declaration differs from build input`);
 		runCommand(docker, [
 			"run", "--rm", "--read-only", "--entrypoint", "node", reference,

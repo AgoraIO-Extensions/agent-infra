@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
+import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as planSource } from "./preview-source.ts";
 
@@ -120,16 +121,16 @@ function jsonObject(text: string, message: string): Record<string, unknown> {
 	return value;
 }
 
-function matchesSource(source: Record<string, unknown>, slot: PreviewSlot, mainSha: string, sourceSha: string) {
-	return source.slot === slot && source.previewSlot === (slot === "p1" ? slot : undefined) && source.mainSha === mainSha && source.sourceSha === sourceSha &&
+function matchesSource(source: Record<string, unknown>, slot: PreviewSlot, mainSha: string, sourceSha: string, browserDeclarationSha256?: string) {
+	return source.browserDeclarationSha256 === browserDeclarationSha256 && source.slot === slot && source.previewSlot === (slot === "p1" ? slot : undefined) && source.mainSha === mainSha && source.sourceSha === sourceSha &&
 		typeof source.branchTipSha === "string" && sha40.test(source.branchTipSha);
 }
 
-async function preparePlan(actions: Actions, run: Run, listed: Artifact[], slot: PreviewSlot, sourceSha: string) {
+async function preparePlan(actions: Actions, run: Run, listed: Artifact[], slot: PreviewSlot, sourceSha: string, browserDeclarationSha256?: string) {
 	const plan = await planFromRun(String(run.id), String(run.run_attempt), actions.api, async (name, file) => {
 		const text = readReceipt(actions, run, listed, name, file);
 		const row = jsonObject(text, "PREVIEW_ARTIFACT_INVALID");
-		if (file === "preview-source.json") assert(matchesSource(row, slot, run.head_sha, sourceSha), "PREVIEW_PLAN_INVALID");
+		if (file === "preview-source.json") assert(matchesSource(row, slot, run.head_sha, sourceSha, browserDeclarationSha256), "PREVIEW_PLAN_INVALID");
 		else assert(file === "preview-image.json" && typeof row.digest === "string", "PREVIEW_PLAN_INVALID");
 		return text;
 	});
@@ -144,7 +145,7 @@ function mainHead(actions: Actions): string {
 	return ref.object.sha;
 }
 
-async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId }: ParentRequest["binding"]) {
+async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId, browserDeclarationSha256 }: ParentRequest["binding"]) {
 	const list = (filter: string): Run[] => {
 		const pages = actions.api(`actions/workflows/${definition.id}/runs?event=workflow_dispatch&branch=main&${filter}&per_page=100`, true);
 		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
@@ -174,8 +175,8 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 				continue;
 			}
 			const source = jsonObject(readReceipt(actions, run, listed, hint.name, "preview-source.json"), "PREVIEW_ARTIFACT_INVALID");
-			if (!matchesSource(source, slot, run.head_sha, sourceSha)) continue;
-			if (completed(run)) await preparePlan(actions, run, listed, slot, sourceSha);
+			if (!matchesSource(source, slot, run.head_sha, sourceSha, browserDeclarationSha256)) continue;
+			if (completed(run)) await preparePlan(actions, run, listed, slot, sourceSha, browserDeclarationSha256);
 			return run.id;
 		} catch (error) {
 			if (!(error instanceof Error && /^(?:MIRROR_[A-Z_]+|PREVIEW_(?:PLAN_INVALID|ARTIFACT_(?:INVALID|DIGEST_INVALID|MISSING)))$/u.test(error.message))) {
@@ -213,12 +214,13 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	assert(typeof sourceSha === "string" && sha40.test(sourceSha), "PREVIEW_SOURCE_INVALID");
 	const branchSha256 = createHash("sha256").update(branch).digest("hex");
 	const slot = previewSlot(inputs.slot);
-	return { branch, binding: { slot, ...(slot === "p1" ? { previewSlot: slot } : {}), mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+	const browserDeclarationSha256 = previewBrowserBinding(inputs.browser_declaration, slot);
+	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, binding: { slot, ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), ...(slot === "p1" ? { previewSlot: slot } : {}), mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
 function matchesParent(record: Record<string, unknown>, binding: ParentRequest["binding"]) {
-	return Object.entries(binding).every(([key, expected]) => record[key] === expected);
+	return record.browserDeclarationSha256 === binding.browserDeclarationSha256 && Object.entries(binding).every(([key, expected]) => record[key] === expected);
 }
 
 function writeJson(path: string, value: object) {
@@ -226,7 +228,7 @@ function writeJson(path: string, value: object) {
 	renameSync(path + ".tmp", path);
 }
 
-async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding }: ParentRequest, wait: Wait) {
+async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration }: ParentRequest, wait: Wait) {
 	const checkpoint = join(env.RUNNER_TEMP!, `preview-prepare-${binding.parentRunId}-${binding.parentAttempt}.json`);
 	if (existsSync(checkpoint)) {
 		const saved = jsonObject(readFileSync(checkpoint, "utf8"), "PREVIEW_DISPATCH_UNCONFIRMED");
@@ -240,7 +242,8 @@ async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, bin
 	if (id === null) {
 		try {
 			id = actions.api(`actions/workflows/${workflow.id}/dispatches`, false, { ref: "main", inputs: {
-				branch, slot: binding.slot, source_sha: binding.sourceSha, parent_run_id: String(binding.parentRunId), parent_attempt: String(binding.parentAttempt),
+				...(browserDeclaration ? { browser_declaration: browserDeclaration } : {}),
+					branch, slot: binding.slot, source_sha: binding.sourceSha, parent_run_id: String(binding.parentRunId), parent_attempt: String(binding.parentAttempt),
 			} })?.workflow_run_id;
 		} catch {
 			throw new Error("PREVIEW_DISPATCH_UNCONFIRMED");
@@ -417,7 +420,7 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 	const request = parentRequest(output, env);
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
-	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha), "PREVIEW_SOURCE_INVALID");
+	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
 	const id = await prepareId(actions, env, request, wait);
 	writeJson(output, { ...request.binding, branchTipSha: source.branchTipSha, prepareRunId: id });
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
@@ -440,7 +443,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		return completed(run) ? run : undefined;
 	}, wait);
 	const listed = artifacts(actions, prepare);
-	const plan = await preparePlan(actions, prepare, listed, binding.slot, sourceSha);
+	const plan = await preparePlan(actions, prepare, listed, binding.slot, sourceSha, binding.browserDeclarationSha256);
 	const jobs = previewAttemptJobs(id, prepare.run_attempt, actions.api);
 	const finished = Math.max(...jobs.map((job) => Date.parse(job.completed_at ?? "")));
 	assert(Number.isFinite(finished) && finished >= Date.parse(prepare.run_started_at), "PREVIEW_PREPARE_TIME_INVALID");

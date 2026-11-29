@@ -12,7 +12,8 @@ const sourcePrefix = "ghcr.io/agoraio-extensions/agent-infra";
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const namePattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
 const versionTag = /^v\d+\.\d+\.\d+(?:[-.][a-zA-Z0-9.-]+)?$/u;
-const templateNames = ["agent-runtime-host", "agent-runtime-codex", "agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi", "custom-agent-base"];
+const browserImageNames = ["agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi"];
+const templateNames = ["agent-runtime-host", "agent-runtime-codex", ...browserImageNames, "custom-agent-base"];
 const platformNames = ["web", "platform-api", "platform-worker", "enterprise-directory-sync"];
 const previewBuildJobs = new Map([...templateNames, ...platformNames].map((image) => [`build (${image})`, image]));
 const maximumReferences = 200;
@@ -160,10 +161,13 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 	assert(typeof source.slot === "string" && run.display_title === "preview-images | " + source.slot && source.mainSha === run.head_sha && /^[a-f0-9]{40}$/u.test(source.sourceSha) &&
 		/^[a-f0-9]{40}$/u.test(source.branchTipSha), "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	assert(source.previewSlot === undefined || (source.slot === "p1" && source.previewSlot === source.slot), "MIRROR_PREVIEW_SOURCE_MISMATCH");
+	assert(source.browserDeclarationSha256 === undefined || (source.previewSlot === "p1" && typeof source.browserDeclarationSha256 === "string" &&
+		/^[a-f0-9]{64}$/u.test(source.browserDeclarationSha256)), "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	const images: MirrorImage[] = [];
 	for (const { name, attempt } of producers.builds) {
 		const row = await producedReceipt(attempt, `preview-${name}-${source.sourceSha}-`, "preview-image.json");
-		assert(row.name === name && row.sourceSha === source.sourceSha && digestPattern.test(row.digest) &&
+		const expectedBrowser = browserImageNames.includes(name) ? source.browserDeclarationSha256 : undefined;
+		assert(row.browserDeclarationSha256 === expectedBrowser && row.name === name && row.sourceSha === source.sourceSha && digestPattern.test(row.digest) &&
 			row.source === `${sourcePrefix}/${name}@${row.digest}` && ["present", "published"].includes(row.status),
 			"MIRROR_PREVIEW_IMAGE_MISMATCH");
 		images.push({ name, digest: row.digest, source: row.source });

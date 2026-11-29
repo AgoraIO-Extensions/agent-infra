@@ -18,6 +18,9 @@ on:
         options: [status, deploy, accept, destroy]
         default: status
         required: true
+      browser_declaration:
+        description: Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images
+        type: string
       branch:
         description: Repository branch for deploy
         type: string

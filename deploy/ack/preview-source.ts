@@ -5,6 +5,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
@@ -20,7 +21,7 @@ function runNumber(input: unknown) {
 	return Number(input);
 }
 
-async function parentSource(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait) {
+async function parentSource(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, browserDeclarationSha256: string | undefined, wait: Wait) {
 	assert(env.GITHUB_WORKFLOW_REF === childWorkflow && env.GH_TOKEN, "PREVIEW_EXECUTOR_UNTRUSTED");
 	const childId = runNumber(env.GITHUB_RUN_ID);
 	const { json, read } = previewArtifactReader(env, env.GH_TOKEN);
@@ -47,7 +48,7 @@ async function parentSource(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRun
 		if (receipt !== undefined) {
 			const claim = JSON.parse(receipt);
 			assert(claim?.slot === slot && claim.parentRunId === parentRunId && claim.parentAttempt === parentAttempt &&
-				claim.prepareRunId === childId && claim.mainSha === parent.head_sha && claim.sourceSha === sourceSha &&
+				claim.browserDeclarationSha256 === browserDeclarationSha256 && claim.prepareRunId === childId && claim.mainSha === parent.head_sha && claim.sourceSha === sourceSha &&
 				claim.branchSha256 === branchHash && typeof claim.branchTipSha === "string" && sha40.test(claim.branchTipSha), "PREVIEW_PARENT_SOURCE_MISMATCH");
 			requireAncestor(sourceSha, claim.branchTipSha);
 			assert(claim.previewSlot === undefined || (slot === "p1" && claim.previewSlot === slot), "PREVIEW_PARENT_SOURCE_MISMATCH");
@@ -75,6 +76,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
 	const slot = previewSlot(inputs?.slot);
+	const browserDeclarationSha256 = previewBrowserBinding(inputs.browser_declaration, slot);
 	const branch: unknown = inputs?.branch;
 	const sourceSha: unknown = inputs?.source_sha;
 	if (typeof sourceSha !== "string" || !sha40.test(sourceSha)) throw new Error("PREVIEW_SOURCE_INVALID");
@@ -83,7 +85,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	const { parent_run_id: parentId = "", parent_attempt: parentAttempt = "" } = inputs;
 	const delegated = parentId !== "" || parentAttempt !== "";
 	const admission = delegated
-		? await parentSource(env, slot, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, wait)
+		? await parentSource(env, slot, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, browserDeclarationSha256, wait)
 		: { mainSha, previewSlot: slot === "p1" ? slot : undefined };
 
 	// A commit can be visible through the shared fork network. Require reachability
@@ -102,7 +104,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (git("merge-base", "--is-ancestor", admission.mainSha, sourceSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_REBASE_REQUIRED");
 
-	const plan = { slot, mainSha, sourceSha, branchTipSha, previewSlot: admission.previewSlot };
+	const plan = { slot, mainSha, sourceSha, branchTipSha, browserDeclarationSha256, previewSlot: admission.previewSlot };
 	writeFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), JSON.stringify(plan) + "\n");
 	if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `source_sha=${sourceSha}\n`);
 }
