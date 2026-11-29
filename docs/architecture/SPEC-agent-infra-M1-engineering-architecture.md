@@ -1277,6 +1277,10 @@ Platform DB 保存 Agent 与维护目录的归属，持久存储保存文件。W
 终端以受限执行身份写本 Agent 的目录，业务会话只读该来源，各自在原 Sandbox 中写个人数据。维护端无法读取其他 Agent 或会话的卷、平台或模型凭据、Connection 原始凭据及业务 Paseo 控制接口。
 创建者直接保存文件。新会话通过普通文件读取装配启动内容，并发保存沿用文件系统的行为。会话恢复和同名 Skill 规则见 [Runtime HLD §7.1.1](HLD-agent-runtime-M1.md#711-新会话的-agent-维护文件)。
 
+ACS 可先准备维护 Pod。开放交互前，受信部署须在同集群、同工作负载命名空间、发布、镜像与节点上，用真实维护角色及其双向默认拒绝策略验证入站、出站均受控。
+每个方向对同一来源、目的及端口取得可达、阻断、恢复可达的结果，撤回临时放行后复核原策略。部署私有输入提供限期有效的观测，预检核对集群、命名空间和节点 UID。
+连接时 Worker 复核本部署 ServiceAccount、当前维护实例、镜像与有效策略。符合相同条件的新 Pod 可复用该部署观测。输入与回读字段见 [ACK Runtime 隔离预检](../../deploy/ack/RUNTIME-PREFLIGHT.md)。
+
 SSH 和浏览器终端由平台入口核验身份后接入同一 Agent 的维护 Shell。集群凭据留在 Worker 边界。
 终端后端优先评估固定版本 Paseo 的工作区伪终端（PTY）。`@getpaseo/client@0.17.4` 可创建终端，公开句柄支持输入、按键及抓取屏幕，缺少实时输出订阅和运行中调整窗口大小的方法。
 SSH 接入、工作区绑定与撤权由 infra 负责，业务 daemon 接口保持内部使用。后端选型须通过维护环境中的交互验证，覆盖连续输出、调整窗口及断线接回原 Shell。[上游公开终端接口](https://github.com/getpaseo/paseo/blob/2b3559b107243306986176b80beb0e779f9fe53e/packages/client/src/terminals/index.ts#L46-L63) · [现有 Paseo 边界](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)

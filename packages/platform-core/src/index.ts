@@ -169,6 +169,11 @@ export {
 } from "./file-limits.js";
 export * from "./file-reconciliation.js";
 export * from "./idempotency.js";
+export {
+	type MaintenanceAcsNetworkEvidenceV1,
+	maintenanceNetworkPolicySpecV1,
+	verifiedMaintenanceAcsSampleV1,
+} from "./maintenance-network-evidence.js";
 export * from "./native-admission-observation.js";
 export * from "./native-capability-admission.js";
 export * from "./native-capability-admission-v6.js";
@@ -257,6 +262,7 @@ export {
 	fileExchangeOriginPortV1,
 	isFileExchangeOriginV1,
 	isWorkloadFileExchangeEgressCurrentV1,
+	labelsSatisfySelectorV1,
 	type NativeEgressPolicyV1,
 	type NetworkPolicyDeploymentConfigV1,
 	type NetworkPolicyEgressRuleV1,

@@ -206,6 +206,136 @@ const rejects = (input, code) =>
 		(error) => error.code === code,
 	);
 
+function mixedComputeEvidence(f) {
+	const mixed = structuredClone(f.evidence);
+	const computes = { agent: "acs", session: "eci" };
+	mixed.placement.computes = computes;
+	mixed.placement.selectorSha256 = placementSelectorSha256V1("amd64", computes);
+	mixed.enforcer.runtime = "mixed";
+	for (const probe of mixed.probes)
+		Object.assign(probe.destination, {
+			compute: "eci",
+			instanceId: "eci-fixture",
+		});
+	mixed.probes.push(
+		...structuredClone(mixed.probes).map((probe) => {
+			Object.assign(probe.destination, {
+				compute: "acs",
+				instanceId: "acs-fixture",
+			});
+			Object.assign(
+				probe.policy.podLabels.target,
+				acsPodMetadataV1("acs").labels,
+			);
+			return probe;
+		}),
+	);
+	return mixed;
+}
+
+test("maintenance admission requires the measured deployment's cluster, namespace, worker and node UIDs", () => {
+	const f = fixture();
+	const image = "example.test/maintenance@sha256:" + "a".repeat(64);
+	const name = "maint-" + uid(71);
+	const peer = "qa-peer";
+	const release = "test-release";
+	const sample = {
+		clusterUid: uid(1),
+		namespace: "agent-infra",
+		workerServiceAccountUid: uid(70),
+		nodeUid: uid(20),
+		release,
+		image,
+		expiresAt: f.evidence.expiresAt,
+		policy: {
+			uid: uid(72),
+			spec: {
+				policyTypes: ["Ingress", "Egress"],
+				podSelector: {
+					matchLabels: {
+						"agent-infra.agora.io/agent": uid(71),
+						"agent-infra.agora.io/maintenance-directory": uid(71),
+						"app.kubernetes.io/component": "agent-maintenance",
+						"app.kubernetes.io/instance": release,
+					},
+				},
+			},
+		},
+		observation: {
+			at: at(10),
+			namespaceUid: uid(2),
+			policy: { uid: uid(72), resourceVersion: "5" },
+			port: 8080,
+			final: { at: at(11), policyUid: uid(72), temporaryPolicyAbsent: true },
+			pods: [name, peer].map((pod, i) => ({
+				name: pod,
+				uid: uid(73 + i),
+				compute: "acs-test" + i,
+				node: f.observed.nodes[0].metadata.name,
+				role: i === 0 ? "maintenance" : "peer",
+				imageId: image,
+			})),
+			trials: ["allow", "deny", "recovery"].map((phase, i) => ({
+				phase,
+				at: at(15 - i),
+				temporaryPolicyUid: phase === "deny" ? null : uid(76 + i),
+				checks: [
+					[name, peer],
+					[peer, name],
+				].map(([from, to]) => ({
+					from,
+					to,
+					clientExit: 0,
+					observed: phase === "deny" ? "QA_TIMEOUT" : "reachable",
+				})),
+			})),
+		},
+	};
+	f.maintenanceAcsNetworkEvidence = sample;
+	f.observed.maintenanceWorkerServiceAccountUid = uid(70);
+	f.evidence = mixedComputeEvidence(f);
+	f.renderedManifest = renderedEnforcementManifest(
+		"agent-infra",
+		{ architecture: "amd64", legacyUnplaced: "reject", compute: "acs" },
+		"amd64",
+		[
+			{
+				name: "PLATFORM_MAINTENANCE_TOKEN_FILE",
+				value: "/run/maintenance/token",
+			},
+			{ name: "PLATFORM_MAINTENANCE_IMAGE", value: image },
+			{ name: "PLATFORM_MAINTENANCE_RELEASE", value: release },
+		],
+	);
+	assert.equal(run(f).status, "passed");
+	for (const change of [
+		(v) => (v.clusterUid = uid(80)),
+		(v) => (v.observation.namespaceUid = uid(80)),
+		(v) => (v.workerServiceAccountUid = uid(80)),
+		(v) => (v.nodeUid = uid(80)),
+		(v) => (v.namespace = "another"),
+		(v) => {
+			v.release = "another";
+			v.policy.spec.podSelector.matchLabels["app.kubernetes.io/instance"] =
+				v.release;
+		},
+		(v) => (v.image = "other.example/release@sha256:" + "b".repeat(64)),
+	]) {
+		const other = structuredClone(f);
+		change(other.maintenanceAcsNetworkEvidence);
+		rejects(other, "MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+	}
+	// Release preflight reads the Node again, including same-name replacements.
+	const replaced = structuredClone(f);
+	replaced.observed.nodes[0].metadata.uid = uid(82);
+	rejects(replaced, "MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+	const terminating = structuredClone(f);
+	terminating.observed.nodes[0].metadata.deletionTimestamp = at(1);
+	rejects(terminating, "MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+	f.maintenanceAcsNetworkEvidence = f.evidence;
+	rejects(f, "MAINTENANCE_ISOLATION_UNPROVEN");
+});
+
 test("complete current evidence passes without signing field acceptance", () => {
 	const summary = run(fixture());
 	assert.equal(summary.status, "passed");
@@ -1529,29 +1659,7 @@ process.exit(1);
 		),
 		"SESSION_PLACEMENT_UNPROVEN",
 	);
-	const mixed = structuredClone(f.evidence);
-	const computes = { agent: "acs", session: "eci" };
-	mixed.placement.computes = computes;
-	mixed.placement.selectorSha256 = placementSelectorSha256V1("amd64", computes);
-	mixed.enforcer.runtime = "mixed";
-	for (const probe of mixed.probes)
-		Object.assign(probe.destination, {
-			compute: "eci",
-			instanceId: "eci-fixture",
-		});
-	mixed.probes.push(
-		...structuredClone(mixed.probes).map((probe) => {
-			Object.assign(probe.destination, {
-				compute: "acs",
-				instanceId: "acs-fixture",
-			});
-			Object.assign(
-				probe.policy.podLabels.target,
-				acsPodMetadataV1("acs").labels,
-			);
-			return probe;
-		}),
-	);
+	const mixed = mixedComputeEvidence(f);
 	const mixedEvidence = join(directory, "mixed.json");
 	await writeFile(mixedEvidence, JSON.stringify(mixed));
 	const mixedManifest = render({
@@ -1865,6 +1973,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const real = [
 		gate,
 		policy,
+		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
 		"apps/platform-worker/package.json",
 		"apps/platform-worker/tsdown.config.ts",

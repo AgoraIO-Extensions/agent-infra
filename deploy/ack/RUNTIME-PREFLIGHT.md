@@ -290,3 +290,13 @@ selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保�
 `probes[].destination` 同时记录 `compute` 和云端回读的 `instanceId`。selector digest 绑定算力
 组合与固定 ACS metadata。缺少任一节点 / 后端的执行证据、实例类型不符、配置变化或过期均停止。
 旧格式只证明 ECI，不能授权 ACS；网络探针仍不代替原生隔离、模型 / 工具、PVC 与恢复验收。
+
+
+### ACS 维护 Shell 的部署观测
+
+部署管理方在 Worker 私有的 `configuration.mjs` 中导出可选的 `maintenanceAcsNetworkEvidence`。未配置时仍可准备 ACS Pod 采集证据。正式连接使用 §10.1.2 的维护角色准入。业务网络预检照常执行。
+
+- `clusterUid` 取自 kube-system 的 UID，`namespace` 为工作负载命名空间名，`workerServiceAccountUid` 为其中的 agent-infra-worker UID。`nodeUid` 为实测维护 Pod 所在虚拟节点的 UID。`release`、`image` 来自实际维护部署，`expiresAt` 距观察时间至多七天。
+- `policy` 保存本次维护策略的 `uid` 和完整 `spec`。`observation` 保存采集时间 `at`、`namespaceUid`、同路径探测端口 `port`，以及 `policy.uid`、`policy.resourceVersion`。记录实际维护 Pod（`role: maintenance`）及专用对照 Pod 的 `name`、`uid`、`compute`（实际 ACS 实例 ID）、`node`、`imageId`。
+- 三组 `trials` 依次记录 `allow`、`deny`、`recovery` 阶段的 `phase`、`at` 和 `temporaryPolicyUid`。只在专用、无业务数据和终端连接的样本上，对指定 peer 和端口临时放行并回读；阻断阶段该字段为 null。同一批 Pod 的每个方向在 `checks` 中记录 `from`、`to`、`clientExit` 和 `observed`。客户端正常退出且 HTTP 响应成功记为 `reachable`，客户端明确报告传输截止记为 `QA_TIMEOUT`。
+- 撤回恢复阶段的临时放行后，在 `observation.final` 记录 `at`、原 `policyUid` 和实地复核的 `temporaryPolicyAbsent`。发布预检以集群 API 回读可调度节点的名称和 UID。同名节点更换或开始删除时，当前观测失效，须重新探测。Worker 每次连接以命名空间内的 Pod 回读核对节点名、镜像和选中该 Pod 的策略集合。两次发布预检之间更换同名节点的发现窗口沿用工程 Spec §10.1。部署更换、证据到期或目标落在未验证节点时，该入口拒绝连接。
