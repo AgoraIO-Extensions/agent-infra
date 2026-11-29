@@ -712,8 +712,13 @@ export async function readStopState(
 	const target = rows[0];
 	if (!target) return state;
 	if (
-		!conversation.sandbox ||
-		target.sandbox_id !== conversation.sandbox.sandboxId ||
+		(conversation.sandbox
+			? target.sandbox_id !== conversation.sandbox.sandboxId
+			: !(await personalConversation(
+					transaction,
+					conversation.conversationId,
+					targetExecutionId,
+				))) ||
 		target.actor_id !== conversation.actorId ||
 		target.agent_id !== conversation.agentId ||
 		target.channel_id !== conversation.channelId ||
@@ -912,8 +917,13 @@ export async function requireStopReplay(
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
 	if (
 		!execution ||
-		!sandbox ||
-		execution.sandbox_id !== sandbox.sandboxId ||
+		(sandbox
+			? execution.sandbox_id !== sandbox.sandboxId
+			: !(await personalConversation(
+					transaction,
+					conversationId,
+					result.executionId,
+				))) ||
 		execution.conversation_id !== conversationId ||
 		execution.actor_id !== authority.actorId ||
 		(result.status === "submitted" && execution.stop_request_id === null) ||

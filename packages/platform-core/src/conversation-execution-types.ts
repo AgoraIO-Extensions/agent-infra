@@ -521,6 +521,7 @@ export type ConversationStopDecisionV1 =
 			readonly outcome: "accepted" | "replayed";
 			readonly result: ConversationStopResultV1;
 	  }
+	| { readonly outcome: "unsupported" }
 	| { readonly outcome: "denied" }
 	| { readonly outcome: "conflict"; readonly reason: "idempotency_conflict" };
 

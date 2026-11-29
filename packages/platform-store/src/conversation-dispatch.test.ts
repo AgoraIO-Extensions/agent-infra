@@ -14792,6 +14792,16 @@ async function acceptPersonalTurn() {
 		external,
 		tx,
 		directory: targets.directory,
+		stop: (key: string) =>
+			api.stop({
+				schemaVersion: 1,
+				command: "stop",
+				conversationId,
+				targetExecutionId: work.executionId,
+				idempotencyKey: key,
+				requestId: key,
+				traceId: "personal-stop",
+			}),
 	};
 }
 
@@ -15115,5 +15125,34 @@ it("replays one personal answer in the owner's original Conversation after losin
 			external.close(),
 			tx.close(),
 		]);
+	}
+});
+
+it("reports an unsupported scoped stop on an admitted personal turn and preserves its original result path", async () => {
+	const { work, external, tx, stop } = await acceptPersonalTurn();
+	const store = open();
+	try {
+		const claimed = await store.claim({
+			schemaVersion: 1,
+			itemId: work.itemId,
+			workerId: "personal-stop-test",
+			leaseDurationMs: 30000,
+		});
+		if (claimed.outcome !== "claimed") throw Error("missing personal claim");
+		await external.reservePersonalRuntimeSubmit(claimed.claim);
+		await external.recordPersonalRuntimeSession(claimed.claim, {
+			sessionRef: "supplier",
+			workspaceCwd: "/original",
+		});
+		await expect(stop("stop-1")).resolves.toEqual({ outcome: "unsupported" });
+		await expect(stop("stop-1")).resolves.toEqual({ outcome: "unsupported" });
+		expect(
+			await client`select status from platform.conversation_stops where execution_id=${work.executionId}`,
+		).toHaveLength(0);
+		expect(
+			await client`select status,personal_session_ref from platform.conversation_executions where execution_id=${work.executionId}`,
+		).toMatchObject([{ status: "unknown", personal_session_ref: "supplier" }]);
+	} finally {
+		await Promise.all([external.close(), tx.close(), store.close()]);
 	}
 });

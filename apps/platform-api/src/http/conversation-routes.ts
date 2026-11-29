@@ -1539,6 +1539,11 @@ export function registerConversationRoutes(
 					? {}
 					: { traceParent: metadata.traceParent }),
 			});
+			if (decision.outcome === "unsupported")
+				throw new HttpProtocolError(
+					"PERSONAL_RUNTIME_STOP_UNSUPPORTED",
+					metadata.traceId,
+				);
 			if (decision.outcome === "denied")
 				return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
 			if (decision.outcome === "conflict")
