@@ -7,6 +7,7 @@ import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
+import { bootstrapBranchHash } from "./preview-release.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -124,7 +125,8 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha);
 			const before = previewStatus("status", original);
 			assert("state" in before, "PREVIEW_STATUS_UNAVAILABLE");
-			const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy);
+			const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy,
+				(runId, attempt) => bootstrapBranchHash(runId, attempt, original));
 			const prepared = restorePreviewMaterial(slot, expectedUid);
 			command("bootstrap");
 			persistPreviewMaterial(slot, prepared);

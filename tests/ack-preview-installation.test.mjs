@@ -705,6 +705,79 @@ test("replace clears only the verified foreign installation, then bootstrap rece
 	assert.throws(() => select("work/B", true, finish), /NAMESPACE_MISMATCH/);
 });
 
+test("an unfinished first install retains the creator branch before Helm records a revision", (t) => {
+	const f = fixture(t);
+	const key = "agent-infra.agora.io/p1-created-attempt";
+	const branch = "work/first";
+	const original = JSON.stringify({
+		schemaVersion: 1,
+		environment: "p1",
+		namespace: slot,
+		installationId: id,
+	});
+	f.write("installation.json", original);
+	function incomplete(creator, branchSha256) {
+		const ns = structuredClone(f.namespace);
+		ns.metadata.labels["agent-infra.agora.io/preview-status"] = "initializing";
+		ns.metadata.annotations = {
+			[key]: creator,
+			"agent-infra.agora.io/p1-created-branch-sha256": branchSha256,
+		};
+		f.set({ namespace: ns });
+	}
+	const lookup = (run, attempt) => {
+		assert.equal(run, "49");
+		assert.equal(attempt, "1");
+		return createHash("sha256").update(branch).digest("hex");
+	};
+	const destroyed = [];
+	const deploy = (source, replace, readOwner = lookup) =>
+		preparePreviewDeployment(
+			f.options,
+			source,
+			{ state: "incomplete" },
+			replace,
+			{ runId: "50", attempt: "1" },
+			(target) => {
+				destroyed.push(target);
+				f.set({ namespace: undefined });
+			},
+			readOwner,
+		);
+	incomplete("49/1");
+	assert.throws(() => deploy("work/other", false), /PREVIEW_SLOT_OCCUPIED/);
+	assert.equal(deploy(branch, false), uid);
+	assert.throws(
+		() =>
+			deploy(branch, true, () => {
+				throw Error("receipt unavailable");
+			}),
+		/receipt unavailable/,
+	);
+	incomplete("49/1", lookup("49", "1"));
+	assert.equal(
+		deploy(branch, false, () => assert.fail("durable branch hash")),
+		uid,
+	);
+	incomplete("49/1", "invalid");
+	assert.throws(() => deploy(branch, true), /PREVIEW_SLOT_HISTORY_INVALID/);
+	incomplete("50/1", "f".repeat(64));
+	assert.throws(() => deploy(branch, true), /PREVIEW_SLOT_HISTORY_CHANGED/);
+	incomplete("unbound");
+	assert.throws(() => deploy(branch, true), /PREVIEW_SLOT_HISTORY_INVALID/);
+	assert.deepEqual(destroyed, []);
+	incomplete("50/2");
+	assert.throws(() => deploy(branch, false), /PREVIEW_SLOT_HISTORY_INVALID/);
+	incomplete("50/1");
+	assert.equal(
+		deploy(branch, false, () => assert.fail("same run")),
+		uid,
+	);
+	incomplete("49/1");
+	assert.equal(deploy("work/other", true), null);
+	assert.deepEqual(destroyed, [uid]);
+});
+
 test("destroy binds an active, terminating or already gone slot to the original UID and distinguishes an untouched slot", (t) => {
 	const f = fixture(t);
 	const backup = (record) =>

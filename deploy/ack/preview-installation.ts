@@ -802,6 +802,7 @@ export function preparePreviewDeployment(
 	replace: boolean,
 	writer: { runId: string; attempt: string },
 	destroy: (uid: string) => void,
+	creatorBranchHash: (runId: string, attempt: string) => string,
 ): string | null {
 	const meta = liveNamespace(slot);
 	if (!meta) {
@@ -814,10 +815,27 @@ export function preparePreviewDeployment(
 	if (!reserved || !replace) {
 		check(!meta.deletionTimestamp && status.state !== "terminating", "PREVIEW_SLOT_OCCUPIED");
 		const owner = assertPreviewBranch(slot, replace ? undefined : branch, meta);
-		check(!status.branchSha256 || (owner && createHash("sha256").update(owner).digest("hex") === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
-		if (!owner || owner === branch) return id.uid;
+		const requestedHash = createHash("sha256").update(branch).digest("hex");
+		let ownerHash: string;
+		if (owner) {
+			check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
+			ownerHash = createHash("sha256").update(owner).digest("hex");
+		} else {
+			// The namespace is already occupied if bootstrap stopped before the first Helm revision.
+			const creator = /^([1-9]\d{0,15})\/([1-9]\d{0,8})$/u.exec(meta.annotations?.["agent-infra.agora.io/p1-created-attempt"] ?? "");
+			check(creator && (creator[1] !== writer.runId || Number(creator[2]) <= Number(writer.attempt)), "PREVIEW_SLOT_HISTORY_INVALID");
+			const recorded = meta.annotations?.["agent-infra.agora.io/p1-created-branch-sha256"];
+			if (recorded !== undefined) {
+				check(typeof recorded === "string" && /^[0-9a-f]{64}$/u.test(recorded), "PREVIEW_SLOT_HISTORY_INVALID");
+				check(creator[1] !== writer.runId || recorded === requestedHash, "PREVIEW_SLOT_HISTORY_CHANGED");
+				ownerHash = recorded;
+			} else {
+				ownerHash = creator[1] === writer.runId ? requestedHash : creatorBranchHash(creator[1]!, creator[2]!);
+			}
+		}
+		check(!status.branchSha256 || ownerHash === status.branchSha256, "PREVIEW_SLOT_HISTORY_CHANGED");
+		if (ownerHash === requestedHash) return id.uid;
 		check(replace, "PREVIEW_SLOT_OCCUPIED");
-		check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
 		check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
 	}
 	const file = materialFile(materialDir(slot), marker);
