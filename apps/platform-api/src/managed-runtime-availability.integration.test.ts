@@ -3,12 +3,14 @@ import {
 	AgentApiStateResponseV1Schema,
 	TaskAcceptedV1Schema,
 } from "@agent-infra/contracts/pilot";
+import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
 	migratePlatformDatabase,
 	PostgresConversationDispatchStoreV1,
 } from "@agent-infra/platform-store";
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import { browserConformanceCapability } from "../../../packages/agent-runtime/src/browser-conformance.test-support.ts";
 import { agentConfigurationConformanceRecordV1 } from "../../../packages/platform-core/src/agent-configuration.conformance.ts";
 import {
 	createWorkloadReconciliationV1,
@@ -29,7 +31,34 @@ import type { IdentityAdapter } from "./http/identity.ts";
 
 const agentId = "managed-availability";
 const material = `papi_${"M".repeat(43)}`;
-const deployment = workloadDesiredFixture(1, agentId, "internal-only");
+const baseDeployment = workloadDesiredFixture(1, agentId, "internal-only");
+const browser = {
+	...browserConformanceCapability,
+	provenance: {
+		...browserConformanceCapability.provenance,
+		imageDigest: baseDeployment.imageDigest,
+	},
+	conformance: {
+		...browserConformanceCapability.conformance,
+		manifestDigest: baseDeployment.imageDigest,
+	},
+};
+const runtimeManifest = {
+	...baseDeployment.runtimeManifest,
+	capabilities: {
+		browser: {
+			schemaVersion: browser.schemaVersion,
+			capabilityVersion: browser.capabilityVersion,
+			operations: browser.operations,
+			policy: browser.policy,
+		},
+	},
+};
+const deployment = validateAgentWorkloadDesiredV1({
+	...baseDeployment,
+	runtimeManifest,
+	registryAdmission: { ...baseDeployment.registryAdmission, runtimeManifest },
+});
 const configuration = {
 	...agentConfigurationConformanceRecordV1,
 	agentId,
@@ -91,7 +120,7 @@ beforeAll(async () => {
 			observe: async () => health,
 			closeRoute: async () => {},
 			promote: async () => {},
-			capabilities: async () => ({}),
+			capabilities: async () => ({ browser }),
 			activateSecrets: async () => "active",
 			discardUnactivatedSecrets: async () => true,
 			cleanup: async () => true,
@@ -254,6 +283,29 @@ function deliveries() {
 		where e.agent_id=${agentId} order by e.execution_id`;
 }
 
+async function expectDispatchHeld() {
+	const task = await accepted();
+	await markSessionSandboxReadyFixture(sql, task.conversationId);
+	const decision = await claim(task.executionId);
+	if (decision.outcome === "claimed") {
+		expect(
+			await dispatch.prepareRuntimeDispatch({
+				claim: decision.claim,
+				leaseDurationMs: 30_000,
+			}),
+		).toBe("capacity_unavailable");
+	} else {
+		expect(decision.outcome).toBe("busy");
+	}
+	expect(await deliveries()).toMatchObject([
+		{
+			execution_id: task.executionId,
+			status: "waiting",
+			managed_runtime_target: null,
+		},
+	]);
+}
+
 it.each(["stop", "disable"] as const)(
 	"projects %s and rejects new Tasks without enqueueing a delivery",
 	async (command) => {
@@ -319,26 +371,7 @@ it("holds dispatch and reports updating when a ready monitor loses the verified 
 	podUid = undefined;
 	expect(await worker.tick("worker")).toBe("advanced");
 	expect(await registration()).toHaveLength(0);
-	const task = await accepted();
-	await markSessionSandboxReadyFixture(sql, task.conversationId);
-	const decision = await claim(task.executionId);
-	if (decision.outcome === "claimed") {
-		expect(
-			await dispatch.prepareRuntimeDispatch({
-				claim: decision.claim,
-				leaseDurationMs: 30_000,
-			}),
-		).toBe("capacity_unavailable");
-	} else {
-		expect(decision.outcome).toBe("busy");
-	}
-	expect(await deliveries()).toMatchObject([
-		{
-			execution_id: task.executionId,
-			status: "waiting",
-			managed_runtime_target: null,
-		},
-	]);
+	await expectDispatchHeld();
 	expect(await publicState()).toMatchObject({
 		agentId,
 		status: "available",
@@ -354,12 +387,25 @@ it("holds dispatch and reports updating when a ready monitor loses the verified 
 	});
 });
 
-it("shows the registered availability in the Agent list and detail", async () => {
+it("shows Browser availability in the Agent list and detail when registration changes", async () => {
 	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${agentId},'user','admin')`;
-	async function expectAvailability(value: string) {
+	async function expectAvailability(value: "ready" | "updating") {
 		const list = await request("/api/v2/agents", undefined, true);
 		const detail = await request(`/api/v2/agents/${agentId}`, undefined, true);
-		const expected = { agentId, serviceAvailability: value };
+		const expected = {
+			agentId,
+			serviceAvailability: value,
+			capabilities: {
+				browser:
+					value === "ready"
+						? browser
+						: {
+								status: "unavailable",
+								errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
+								retryable: true,
+							},
+			},
+		};
 		expect({ status: list.status, body: await list.json() }).toMatchObject({
 			status: 200,
 			body: { items: [expected] },
@@ -372,6 +418,17 @@ it("shows the registered availability in the Agent list and detail", async () =>
 	await expectAvailability("ready");
 	await sql`update platform.workload_reconciliations set registered_pod_uid = null where agent_id = ${agentId}`;
 	await expectAvailability("updating");
+	await expectDispatchHeld();
 	await sql`update platform.workload_reconciliations set registered_pod_uid = 'replacement-pod' where agent_id = ${agentId}`;
 	await expectAvailability("ready");
+});
+
+it("keeps an invalid Browser receipt unavailable after registration is withdrawn", async () => {
+	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${agentId},'user','admin')`;
+	await sql`update platform.workload_reconciliations set registered_pod_uid = null,
+		state = state #- '{capabilities,browser,conformance}' where agent_id = ${agentId}`;
+	for (const path of ["/api/v2/agents", `/api/v2/agents/${agentId}`]) {
+		const response = await request(path, undefined, true);
+		expect(response.ok).toBe(false);
+	}
 });

@@ -257,7 +257,6 @@ const projectedServiceAvailability = sql<
 export async function readAgentManagementState(
 	database: PostgresJsDatabase | Transaction,
 	agentId: string,
-	view: "authority" | "presentation" = "authority",
 ): Promise<AgentManagementStateV1 | undefined> {
 	const [application] = await database
 		.select({
@@ -272,10 +271,7 @@ export async function readAgentManagementState(
 			revision: agentApplications.managementRevision,
 			approvalRevision: agentApplications.approvalRevision,
 			decisionReason: agentApplications.decisionReason,
-			serviceAvailability:
-				view === "presentation"
-					? projectedServiceAvailability
-					: agentApplications.serviceAvailability,
+			serviceAvailability: agentApplications.serviceAvailability,
 			desiredState: agentApplications.desiredState,
 			workloadRevision: agentApplications.workloadRevision,
 			fence: agentApplications.fence,
@@ -2133,9 +2129,10 @@ const applicationSelection = {
 };
 
 /** An otherwise serving managed Workload waits for its authenticated Pod registration. */
-function managedRegistrationPending(
+export function managedRegistrationPending(
 	agentId:
 		| typeof agentApplications.agentId
+		| typeof agents.id
 		| typeof workloadReconciliations.agentId,
 ) {
 	return sql<boolean>`exists (select 1 from platform.workload_reconciliations w where w.agent_id=${agentId}

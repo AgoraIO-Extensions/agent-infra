@@ -1,3 +1,4 @@
+import { BrowserCapabilityProjectionV1Schema } from "@agent-infra/contracts/runtime";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
 	templateValidationContextV1Schema,
@@ -40,6 +41,7 @@ import {
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
 import {
 	managedAgentStatusCondition,
+	managedRegistrationPending,
 	readAgentManagementState,
 } from "./agent-management.js";
 import { withPlatformPoolDefaults } from "./observed-postgres.js";
@@ -845,7 +847,6 @@ export class PostgresAgentConfigurationQueryV1 {
 					const management = await readAgentManagementState(
 						transaction,
 						input.agentId,
-						input.managementView,
 					);
 					if (!management) return { outcome: "unavailable" };
 					const apiMetadata = apiMetadataRequested
@@ -869,6 +870,9 @@ export class PostgresAgentConfigurationQueryV1 {
 							revision: agents.currentConfigurationRevision,
 							runtimeRevision: agentConfigurationRevisions.runtimeRevision,
 							sourceReference: agentConfigurationRevisions.sourceReference,
+							...(input.managementView === "presentation"
+								? { registrationPending: managedRegistrationPending(agents.id) }
+								: {}),
 						})
 						.from(agents)
 						.innerJoin(
@@ -1030,6 +1034,14 @@ export class PostgresAgentConfigurationQueryV1 {
 							}
 						}
 					}
+					if (
+						current.registrationPending &&
+						runtime?.deployment.runtimeManifest.capabilities?.browser &&
+						!BrowserCapabilityProjectionV1Schema.safeParse(
+							runtime.state.capabilities?.browser,
+						).success
+					)
+						return { outcome: "unavailable" };
 					// 自动登记与 Consumer 停用状态与可见性检查同一快照（PRD §9.1、Spec §13.5.7），只取状态。
 					// Owner 手工关联只在核实通过后写入，因此等同已登记（registered → associated）。
 					const [manualAssociation] = await transaction
@@ -1059,6 +1071,7 @@ export class PostgresAgentConfigurationQueryV1 {
 						expected,
 						facts: {
 							management,
+							managedRegistrationPending: current.registrationPending,
 							configuration,
 							runtimeConfiguration,
 							sourceReference: current.sourceReference,
