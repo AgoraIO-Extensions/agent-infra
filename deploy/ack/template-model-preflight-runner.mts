@@ -142,10 +142,12 @@ async function run() {
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
 	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
 	const agentId = c.agentId;
+	// The SDK Pod attests its name as the preflight conversation.
+	const boundConversationId = executorBinding?.conversationId ?? (companionMode ? c.containerName : undefined);
 	const frozen = resume?.frozen ?? {
 		requestId: randomUUID(), traceId: randomUUID(), principal,
 		executionSource: "eval", channelId: "isolated-template-validation",
-		agentId, conversationId: executorBinding?.conversationId ?? `validation-conversation-${randomUUID()}`,
+		agentId, conversationId: boundConversationId ?? `validation-conversation-${randomUUID()}`,
 		executionId: id, turnId: `validation-turn-${randomUUID()}`,
 		sessionGeneration: 1, hostSessionRef: null,
 		operation: { kind: "execution", id, deliveryFence: 1, executionDeliveryFence: 1 },

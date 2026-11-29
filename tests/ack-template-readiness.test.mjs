@@ -434,9 +434,16 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 	);
 });
 
-test("Codex SDK runner produces receipts from the original Codex Paseo journal after a V1 reply", async () => {
+test("Codex SDK runner produces receipts from the original Codex Paseo journal after a V1 reply", () =>
+	verifySdkRunner("codex"));
+test("Pi SDK runner signs its attested conversation and reads the original Pi journal", () =>
+	verifySdkRunner("pi"));
+
+async function verifySdkRunner(templateId) {
+	const isCodex = templateId === "codex";
+	const journalDirectory = isCodex ? "codex-paseo-driver" : "pi-driver";
 	const directory = await realpath(
-		await mkdtemp(join(tmpdir(), "codex-sdk-runner-")),
+		await mkdtemp(join(tmpdir(), templateId + "-sdk-runner-")),
 	);
 	try {
 		const save = async (name, value) => {
@@ -447,11 +454,11 @@ test("Codex SDK runner produces receipts from the original Codex Paseo journal a
 		const owner = "11111111-1111-4111-8111-111111111111";
 		const preflightJob = {
 			...baseJob,
-			templateId: "codex",
-			driver: "codex",
-			protocol: "openai-responses-v1",
+			templateId,
+			driver: templateId,
+			protocol: isCodex ? "openai-responses-v1" : "anthropic-messages-v1",
 			transport: "paseo-sdk-pod",
-			resourceProfileRef: "codex-sdk-test",
+			resourceProfileRef: templateId + "-sdk-test",
 			storageSize: "20Gi",
 			storageClassName: "disk",
 			modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
@@ -461,8 +468,8 @@ test("Codex SDK runner produces receipts from the original Codex Paseo journal a
 			...preflightJob,
 			worktree: process.cwd(),
 			outputDirectory: join(directory, "output"),
-			containerName: "ack-preflight-codex-11111111",
-			agentId: "template-validation-agent-codex-11111111",
+			containerName: `ack-preflight-${templateId}-11111111`,
+			agentId: `template-validation-agent-${templateId}-11111111`,
 			runtimeBaseUrl: "http://127.0.0.1:3003/",
 			runtimeModuleSha256: "c".repeat(64),
 			grantIssuer: "ack-template-validation",
@@ -490,8 +497,10 @@ test("Codex SDK runner produces receipts from the original Codex Paseo journal a
 				{
 					modelOptionId: job.modelOptionId,
 					protocol: job.protocol,
-					authentication: "bearer",
-					endpoint: job.approvedRelayOrigin + "/v1",
+					authentication: isCodex ? "bearer" : "api-key",
+					endpoint: isCodex
+						? job.approvedRelayOrigin + "/v1"
+						: job.approvedRelayOrigin,
 					model: job.modelId,
 					reasoningLevels: [job.reasoningLevel],
 				},
@@ -515,7 +524,7 @@ test("Codex SDK runner produces receipts from the original Codex Paseo journal a
 		const jobFile = await save("job.json", JSON.stringify(job));
 		const fixtureFile = await save(
 			"fixture.json",
-			JSON.stringify({ job, pod, directory }),
+			JSON.stringify({ job, pod, directory, journalDirectory }),
 		);
 		// Only this subprocess replaces kubectl/HTTP. The real proof CLI reads an actual protected journal.
 		const preload = await save(
@@ -525,7 +534,7 @@ import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
-const { job, pod, directory } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
+const { job, pod, directory, journalDirectory } = JSON.parse(fs.readFileSync(process.env.ACK_SDK_RUNNER_FIXTURE, 'utf8'));
 const originalExec = childProcess.execFileSync;
 const originalNow = Date.now;
 let elapsedDuringSubmit = 0;
@@ -574,6 +583,8 @@ globalThis.fetch = async (url, options) => {
   }
   if (route.endsWith('/turns')) {
     const r = request.businessRequest;
+    const scope = pod.spec.containers[0].env.find(entry => entry.name === 'AGENT_INFRA_RUNTIME_SESSION_SCOPE');
+    if (scope.value !== r.agentId + ':' + r.conversationId) return Response.json({ code: 'SESSION_SCOPE_MISMATCH' }, { status: 503 });
     const claims = JSON.parse(Buffer.from(r.grant.token.split('.')[1], 'base64url'));
     if (observedHostSecond < claims.issuedAt) throw new Error('GRANT_NOT_YET_VALID');
     if (['expired-clock', 'delayed-clock'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
@@ -587,7 +598,7 @@ globalThis.fetch = async (url, options) => {
     }
     const ref = '22222222-2222-4222-8222-222222222222';
     const binding = { ref, agentId: r.agentId, conversationId: r.conversationId, sessionGeneration: r.sessionGeneration };
-    const root = path.join(directory, 'codex-paseo-driver');
+    const root = path.join(directory, journalDirectory);
     fs.mkdirSync(path.join(root, ref), { recursive: true });
     fs.writeFileSync(path.join(root, 'index.json'), JSON.stringify({ sessions: [binding] }));
     const fact = { kind: 'model', phase: 'completed', operationRef: 'model-1', attemptRef: 'attempt-1',
@@ -688,6 +699,26 @@ globalThis.fetch = async (url, options) => {
 			intentText,
 			/synthetic-relay-key|synthetic-service-token|BEGIN PRIVATE KEY|Reply with the single word/,
 		);
+		// A pre-fix attempt already submitted with an unrelated conversation.
+		const previousIntent = JSON.stringify({
+			...intent,
+			frozen: {
+				...intent.frozen,
+				conversationId: "validation-conversation-before-fix",
+			},
+		});
+		const previousOutput = join(directory, "previous-output");
+		await mkdir(previousOutput, { mode: 0o700 });
+		const previousPath = join(previousOutput, "submit-intent.json");
+		await writeFile(previousPath, previousIntent, { mode: 0o600 });
+		const previousJob = await save(
+			"previous-job.json",
+			JSON.stringify({ ...job, outputDirectory: previousOutput }),
+		);
+		const previous = run(previousJob, "submit-error");
+		assert.equal(previous.status, 1);
+		assert.match(previous.stderr, /original-runtime-submit-unconfirmed/);
+		assert.equal(await readFile(previousPath, "utf8"), previousIntent);
 		const repeated = run(failedJob, "submit-error");
 		assert.equal(repeated.status, 1);
 		assert.match(repeated.stderr, /original-runtime-submit-unconfirmed/);
@@ -703,7 +734,10 @@ globalThis.fetch = async (url, options) => {
 			),
 		);
 		assert.equal(receipt.modelOperationCount, 1);
-		assert.equal(receipt.transportEvidence, "original-codex-driver-session");
+		assert.equal(
+			receipt.transportEvidence,
+			isCodex ? "original-codex-driver-session" : "original-pi-driver-session",
+		);
 		assert.equal(receipt.terminalStatus, "completed");
 		assert.deepEqual(
 			(await readFile(join(directory, "proof-roots.jsonl"), "utf8"))
@@ -711,8 +745,8 @@ globalThis.fetch = async (url, options) => {
 				.split("\n")
 				.map(JSON.parse),
 			[
-				"/var/lib/agent-runtime/codex-paseo-driver",
-				"/var/lib/agent-runtime/codex-paseo-driver",
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
 			],
 		);
 		assert.equal(
@@ -751,7 +785,7 @@ globalThis.fetch = async (url, options) => {
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
-});
+}
 
 test("Pi SDK container mounts only its workspace, state and scoped launch channel", () => {
 	const job = {
