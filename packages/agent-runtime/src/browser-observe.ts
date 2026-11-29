@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import type { FileDescriptorV1 } from "@agent-infra/contracts/files";
 import type { BrowserCapabilityAvailableV1 } from "@agent-infra/contracts/runtime";
+import { inspectFileContentV1 } from "@agent-infra/file-content";
 import type {
 	BrowserContext,
 	Frame,
@@ -9,6 +9,19 @@ import type {
 	Page,
 	Route,
 } from "playwright-core";
+import {
+	BrowserActionRejectedError,
+	type BrowserFormFile,
+	type BrowserFormReceipt,
+	browserFormSubmissions,
+	formPostTarget,
+	isMultipartForm,
+	revalidateFormFiles,
+	verifiedFormPostBody,
+	verifyFormReceipt,
+} from "./browser-form-submission.js";
+import { assertAllowedUrl, normalizeOrigin } from "./browser-origin.js";
+import { RuntimeFileResultUnconfirmedError } from "./runtime-file-bridge.js";
 
 export type BrowserPageReferenceV1 = Readonly<{
 	pageId: string;
@@ -78,6 +91,7 @@ export type BrowserSideEffectConfirmationV1 = Readonly<{
 	elementId?: string;
 	parameterDigest: string;
 	capabilityVersion: number;
+	expiresAt?: string;
 	preview: Readonly<{ kind: BrowserActionKindV1; name: string }>;
 }>;
 
@@ -108,6 +122,18 @@ export type BrowserActionRequestV1 = Readonly<{
 	key?: string;
 	durationMs?: number;
 	file?: Readonly<{ descriptor: FileDescriptorV1; bytes: Uint8Array }>;
+	/** Only the manifest reference is retained while an upload awaits user confirmation. */
+	upload?: {
+		attachmentRef: string;
+		read(signal?: AbortSignal): Promise<{
+			descriptor: FileDescriptorV1;
+			bytes: Uint8Array;
+			revalidate(): void;
+		}>;
+	};
+	publishArtifact?: (
+		artifact: BrowserArtifactV1,
+	) => Promise<Pick<FileDescriptorV1, "name" | "mediaType" | "sizeBytes">>;
 	sideEffect?: boolean;
 	executionBinding?: BrowserActionExecutionBindingV1;
 	authorization?: BrowserActionAuthorizationV1;
@@ -116,6 +142,8 @@ export type BrowserActionRequestV1 = Readonly<{
 
 export type BrowserSideEffectConfirmationInputV1 = Readonly<{
 	readonly command: "confirm" | "reject" | "cancel";
+	readonly observeReceipt?: (receipt: BrowserFormReceipt) => Promise<void>;
+	readonly revalidate?: () => void;
 	readonly confirmationId: string;
 	readonly actionId: string;
 	readonly operationRef: string;
@@ -140,12 +168,14 @@ export type BrowserActionRecordV1 = Readonly<{
 		| "unknown";
 	page: BrowserPageReferenceV1;
 	sideEffect: boolean;
+	fileSelectedLocally?: true;
 	executionBinding?: BrowserActionExecutionBindingV1;
 	createdAt: string;
 	completedAt?: string;
 	reasonCode?: string;
 	confirmation?: BrowserSideEffectConfirmationV1;
 	artifact?: BrowserArtifactV1;
+	resultFile?: Pick<FileDescriptorV1, "name" | "mediaType" | "sizeBytes">;
 }>;
 
 export type BrowserObservationV1 = Readonly<{
@@ -181,23 +211,138 @@ export type BrowserUploadRequestV1 = Readonly<{
 	confirmation?: BrowserSideEffectConfirmationV1;
 }>;
 
+type ObservedElement = Awaited<ReturnType<Locator["elementHandle"]>>;
+
+type SelectedFormFile = BrowserFormFile & {
+	url: string;
+	selection: Awaited<ReturnType<typeof captureSelectedFile>>;
+};
+
 type PageState = {
 	readonly pageId: string;
 	readonly page: Page;
 	revision: number;
 	readonly elements: Map<
 		string,
-		{ revision: number; index: number; frame?: Frame }
+		{
+			revision: number;
+			handle: ObservedElement;
+			name: string;
+			form: string;
+			frame?: Frame;
+		}
 	>;
 	activeFrame?: Frame;
+	selectedFiles: Set<SelectedFormFile>;
+	selectedDocument?: string;
+	documentObserver?: Promise<void>;
 };
 
-class BrowserActionRejectedError extends Error {
-	readonly code: string;
-	constructor(code: string) {
-		super(code);
-		this.code = code;
-	}
+function releaseSelectedFiles(state: PageState) {
+	for (const { selection } of state.selectedFiles)
+		void selection.dispose().catch(() => {});
+	state.selectedFiles.clear();
+}
+
+function captureSelectedFile(
+	input: ObservedElement,
+	descriptor: FileDescriptorV1,
+) {
+	return input.evaluateHandle((node, d) => {
+		const files = "files" in node ? node.files : null;
+		const file = files?.[0];
+		if (
+			!file ||
+			files?.length !== 1 ||
+			file.name !== d.name ||
+			file.size !== d.sizeBytes ||
+			file.type !== d.mediaType
+		)
+			return null;
+		return { input: node, file };
+	}, descriptor);
+}
+
+async function syncFormDocument(state: PageState) {
+	const update = (id: string | undefined) => {
+		if (state.selectedDocument !== id) {
+			releaseSelectedFiles(state);
+			state.selectedDocument = id;
+		}
+	};
+	state.documentObserver ??= (async () => {
+		const session = await state.page.context().newCDPSession(state.page);
+		session.on("Page.frameNavigated", ({ frame }) => {
+			if (!frame.parentId) update(frame.loaderId);
+		});
+		session.once("close", () => {
+			update(undefined);
+			state.documentObserver = undefined;
+		});
+		try {
+			await session.send("Page.enable");
+			const { frameTree } = await session.send("Page.getFrameTree");
+			if (!frameTree.frame.loaderId)
+				throw new BrowserActionRejectedError("BROWSER_ELEMENT_REFERENCE_STALE");
+			update(frameTree.frame.loaderId);
+		} catch (error) {
+			await session.detach().catch(() => {});
+			throw error;
+		}
+	})().catch((error) => {
+		state.documentObserver = undefined;
+		throw error;
+	});
+	await state.documentObserver;
+}
+
+/** Every populated file control in the submitted form must still contain its authorized native File. */
+async function formFileAuthority(
+	state: PageState,
+	target: ObservedElement,
+	selecting: boolean,
+) {
+	const records = [...state.selectedFiles];
+	const selected = await target.evaluate(
+		(node, { selections, selecting }) => {
+			if (!("form" in node) || !node.form) return null;
+			const selectedFiles: Array<{ index: number; field: string }> = [];
+			for (let i = 0; i < node.form.elements.length; i++) {
+				const input = node.form.elements.item(i);
+				if (
+					!input ||
+					input.tagName !== "INPUT" ||
+					input.type !== "file" ||
+					!input.name ||
+					input.matches(":disabled") ||
+					!input.files ||
+					(selecting && input === node)
+				)
+					continue;
+				for (const file of Array.from(input.files)) {
+					const index = selections.findIndex(
+						(s) => !!s && s.input === input && s.file === file,
+					);
+					if (index < 0) return null;
+					selectedFiles.push({ index, field: input.name });
+				}
+			}
+			return selectedFiles;
+		},
+		{ selections: records.map((r) => r.selection), selecting },
+	);
+	if (!selected)
+		throw new BrowserActionRejectedError("BROWSER_UPLOAD_FILE_UNAUTHORIZED");
+	const matched: BrowserFormFile[] = selected.map(({ index, field }) => {
+		const record = records[index];
+		if (!record || record.field !== field)
+			throw new BrowserActionRejectedError("BROWSER_UPLOAD_FILE_UNAUTHORIZED");
+		return record;
+	});
+	return {
+		files: matched,
+		revalidate: () => revalidateFormFiles(matched),
+	};
 }
 
 function sameExecutionBinding(
@@ -265,6 +410,46 @@ function sideEffectName(name: string): boolean {
 	);
 }
 
+function formActivation(locator: ObservedElement) {
+	return locator.evaluate((node) => {
+		if (node.matches('select,input[type="checkbox"],input[type="radio"]'))
+			return "choice";
+		if (!("form" in node) || !node.form) return "";
+		if (
+			node.matches(
+				'button:not([type]),button[type="submit"],input[type="submit"],input[type="image"]',
+			)
+		)
+			return "submit";
+		return node.matches("input") ? "input" : "";
+	});
+}
+
+function changesControl(kind: string) {
+	return ["click", "press", "check", "uncheck", "select", "fill"].includes(
+		kind,
+	);
+}
+
+function restrictedActivation(
+	readOnlyWeb: boolean,
+	name: string,
+	form: string,
+	kind: string,
+	key: unknown,
+) {
+	if (!changesControl(kind)) return false;
+	if (sideEffectName(name)) return true;
+	if (["check", "uncheck", "select"].includes(kind) || form === "choice")
+		return readOnlyWeb;
+	if (kind === "press" && key === "Enter" && form === "input") return true;
+	return (
+		form === "submit" &&
+		(kind === "click" ||
+			(kind === "press" && (key === "Enter" || key === "Space" || key === " ")))
+	);
+}
+
 function isPrintableKey(value: string): boolean {
 	return (
 		/^[\x20-\x7e]$/u.test(value) ||
@@ -315,70 +500,10 @@ function descriptorForBytes(
 	};
 }
 
-function normalizeOrigin(value: string): string {
-	const url = new URL(value);
-	if (
-		url.username ||
-		url.password ||
-		url.pathname !== "/" ||
-		url.search ||
-		url.hash
-	)
-		throw new Error("BROWSER_POLICY_ORIGIN_INVALID");
-	return url.origin;
-}
-
-function isPrivateHostname(hostname: string): boolean {
-	const host = hostname
-		.toLowerCase()
-		.replace(/^\[|\]$/gu, "")
-		.replace(/\.$/u, "");
-	if (
-		host === "localhost" ||
-		host === "metadata.google.internal" ||
-		host === "metadata.google" ||
-		host === "instance-data.ec2.internal"
-	)
-		return true;
-	const kind = isIP(host);
-	if (kind === 4) {
-		const [a, b] = host.split(".").map(Number);
-		return (
-			a === 10 ||
-			a === 127 ||
-			(a === 169 && b === 254) ||
-			(a === 172 && b !== undefined && b >= 16 && b <= 31) ||
-			(a === 192 && b === 168)
-		);
-	}
-	if (kind === 6) {
-		return (
-			host === "::1" ||
-			host.startsWith("fc") ||
-			host.startsWith("fd") ||
-			host.startsWith("fe8")
-		);
-	}
-	return false;
-}
-
-function assertAllowedUrl(
-	value: string,
-	allowedOrigins: ReadonlySet<string>,
-): URL {
-	let url: URL;
-	try {
-		url = new URL(value);
-	} catch {
-		throw new Error("BROWSER_NAVIGATION_URL_INVALID");
-	}
-	if (!new Set(["http:", "https:"]).has(url.protocol))
-		throw new Error("BROWSER_NAVIGATION_SCHEME_DENIED");
-	if (url.username || url.password || isPrivateHostname(url.hostname))
-		throw new Error("BROWSER_NAVIGATION_PRIVATE_TARGET_DENIED");
-	if (!allowedOrigins.has(url.origin))
-		throw new Error("BROWSER_NAVIGATION_ORIGIN_DENIED");
-	return url;
+function releaseElements(state: PageState) {
+	for (const { handle } of state.elements.values())
+		void handle.dispose().catch(() => {});
+	state.elements.clear();
 }
 
 function pageStateFor(
@@ -393,13 +518,18 @@ function pageStateFor(
 		page,
 		revision: recovery?.pageRevision ?? 1,
 		elements: new Map(),
+		selectedFiles: new Set(),
 	};
 	page.on("framenavigated", (frame: Frame) => {
 		state.revision += 1;
-		state.elements.clear();
+		releaseElements(state);
 		if (frame === page.mainFrame()) state.activeFrame = undefined;
 	});
-	page.on("close", () => pages.delete(state.pageId));
+	page.on("close", () => {
+		releaseElements(state);
+		releaseSelectedFiles(state);
+		pages.delete(state.pageId);
+	});
 	pages.set(state.pageId, state);
 	return state;
 }
@@ -410,8 +540,11 @@ export function createBrowserObserveControllerV1(input: {
 		| BrowserCapabilityAvailableV1
 		| (() => BrowserCapabilityAvailableV1);
 	readonly controlledFixture?: BrowserControlledFixtureV1;
+	readonly readOnlyWeb?: true;
+	readonly authorizeOperatorRequest?: (page: Page, url: string) => boolean;
 	readonly recoveryBinding?: BrowserContextRecoveryBindingV1;
 	readonly maxTextBytes?: number;
+	readonly redact?: (value: string) => string;
 }) {
 	const readCapability = (): BrowserCapabilityAvailableV1 =>
 		typeof input.capability === "function"
@@ -419,7 +552,9 @@ export function createBrowserObserveControllerV1(input: {
 			: input.capability;
 	const pages = new Map<string, PageState>();
 	const maxTextBytes = input.maxTextBytes ?? 32_768;
-	let policyInstalled = false;
+	const redact = input.redact ?? ((value: string) => value);
+	let policyInstallation: Promise<void> | undefined;
+	let navigating = false;
 	let inFlightActions = 0;
 	const actions = new Map<string, BrowserActionRecordV1>();
 	const actionsById = new Map<string, BrowserActionRecordV1>();
@@ -433,9 +568,32 @@ export function createBrowserObserveControllerV1(input: {
 		{
 			confirmation: BrowserSideEffectConfirmationV1;
 			digest: string;
+			formUrl?: string;
 			request: BrowserActionRequestV1;
 		}
 	>();
+	const submissions = browserFormSubmissions();
+	const withFormSubmission = (
+		state: PageState,
+		target: ObservedElement,
+		url: string,
+		activate: () => Promise<void>,
+		files: readonly BrowserFormFile[],
+		revalidate?: () => void,
+		observed?: (receipt: BrowserFormReceipt) => Promise<void>,
+		selectedFile?: () => Promise<boolean>,
+	) =>
+		submissions.submit(
+			state.page,
+			target,
+			url,
+			activate,
+			readCapability().policy.actionTimeoutMs,
+			revalidate,
+			observed,
+			selectedFile,
+			files,
+		);
 	const confirmationInFlight = new Set<string>();
 
 	function allowedOrigins(): ReadonlySet<string> {
@@ -448,6 +606,9 @@ export function createBrowserObserveControllerV1(input: {
 		const pending = confirmations.get(input_.confirmationId);
 		if (
 			!pending ||
+			(input_.command === "confirm" &&
+				pending.confirmation.expiresAt !== undefined &&
+				Date.parse(pending.confirmation.expiresAt) <= Date.now()) ||
 			pending.confirmation.actionId !== input_.actionId ||
 			pending.request.operationRef !== input_.operationRef ||
 			pending.request.attemptRef !== input_.attemptRef ||
@@ -485,11 +646,69 @@ export function createBrowserObserveControllerV1(input: {
 		page.setDefaultTimeout?.(readCapability().policy.actionTimeoutMs);
 	}
 
-	async function installPolicy() {
-		if (policyInstalled) return;
+	function admittedPage(page: Page) {
+		const { maxPages, maxTabs } = readCapability().policy;
+		return input.context
+			.pages()
+			.slice(0, Math.min(maxPages, maxTabs))
+			.includes(page);
+	}
+	function installPolicy() {
+		policyInstallation ??= registerPolicy().catch((error: unknown) => {
+			policyInstallation = undefined;
+			throw error;
+		});
+		return policyInstallation;
+	}
+	async function registerPolicy() {
+		if (input.readOnlyWeb) {
+			await input.context.routeWebSocket("**/*", (socket) => socket.close());
+			const enforceLimit = (page: Page) => {
+				if (!admittedPage(page)) void page.close().catch(() => {});
+			};
+			input.context.on("page", enforceLimit);
+			for (const page of input.context.pages()) enforceLimit(page);
+		}
 		await input.context.route("**/*", async (route: Route) => {
 			try {
-				const requestUrl = route.request().url();
+				const request = route.request();
+				let inspected: { postData?: Buffer } | undefined;
+				if (input.readOnlyWeb) {
+					const page = request.frame().page();
+					if (!admittedPage(page)) return route.abort("blockedbyclient");
+					if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) {
+						const operatorAllowed = () =>
+							input.authorizeOperatorRequest?.(page, request.url());
+						const type = request.headers()["content-type"] ?? "";
+						if (!operatorAllowed()) {
+							inspected = await submissions.consume(request);
+							if (!inspected) return route.abort("blockedbyclient");
+						} else if (isMultipartForm(type)) {
+							const state = [...pages.values()].find(
+								(entry) => entry.page === page,
+							);
+							let files: SelectedFormFile[] = [];
+							if (
+								state?.selectedFiles.size &&
+								request.frame() === page.mainFrame()
+							) {
+								files = [...state.selectedFiles].filter(
+									(file) => file.url === request.url(),
+								);
+							}
+							const body = await verifiedFormPostBody(
+								type,
+								request.postDataBuffer(),
+								files,
+								false,
+							);
+							if (!body || !operatorAllowed())
+								return route.abort("blockedbyclient");
+							inspected = { postData: body };
+						}
+					}
+				}
+				const requestUrl = request.url();
 				assertAllowedUrl(requestUrl, allowedOrigins());
 				if (input.controlledFixture) {
 					if (input.controlledFixture.url === requestUrl) {
@@ -502,12 +721,11 @@ export function createBrowserObserveControllerV1(input: {
 					}
 					return;
 				}
-				await route.continue();
+				await route.fallback(inspected);
 			} catch {
 				await route.abort("blockedbyclient");
 			}
 		});
-		policyInstalled = true;
 	}
 
 	function requirePage(reference: BrowserPageReferenceV1): PageState {
@@ -517,28 +735,39 @@ export function createBrowserObserveControllerV1(input: {
 		return state;
 	}
 
-	async function navigate(url: string): Promise<BrowserPageReferenceV1> {
-		await installPolicy();
-		const capability = readCapability();
-		assertAllowedUrl(url, allowedOrigins());
-		if (input.context.pages().length > capability.policy.maxPages)
-			throw new Error("BROWSER_PAGE_LIMIT_EXCEEDED");
-		const page = input.context.pages()[0] ?? (await input.context.newPage());
-		applyActionTimeout(page);
-		const state = pageStateFor(page, pages);
-		const isControlledFixture = input.controlledFixture?.url === url;
-		if (isControlledFixture) {
-			await page.setContent(input.controlledFixture?.body ?? "", {
+	async function navigate(
+		url: string,
+		revalidate?: () => void,
+	): Promise<BrowserPageReferenceV1> {
+		if (navigating || inFlightActions)
+			throw new Error("BROWSER_ACTION_CONCURRENCY_LIMIT");
+		navigating = true;
+		try {
+			await installPolicy();
+			const capability = readCapability();
+			assertAllowedUrl(url, allowedOrigins());
+			if (input.context.pages().length > capability.policy.maxPages)
+				throw new Error("BROWSER_PAGE_LIMIT_EXCEEDED");
+			const page = input.context.pages()[0] ?? (await input.context.newPage());
+			applyActionTimeout(page);
+			const state = pageStateFor(page, pages);
+			revalidate?.();
+			const isControlledFixture = input.controlledFixture?.url === url;
+			if (isControlledFixture) {
+				await page.setContent(input.controlledFixture?.body ?? "", {
+					waitUntil: "domcontentloaded",
+				});
+				return { pageId: state.pageId, pageRevision: state.revision };
+			}
+			await page.goto(url, {
 				waitUntil: "domcontentloaded",
+				timeout: capability.policy.navigationTimeoutMs,
 			});
+			assertAllowedUrl(page.url(), allowedOrigins());
 			return { pageId: state.pageId, pageRevision: state.revision };
+		} finally {
+			navigating = false;
 		}
-		await page.goto(url, {
-			waitUntil: "domcontentloaded",
-			timeout: capability.policy.navigationTimeoutMs,
-		});
-		assertAllowedUrl(page.url(), allowedOrigins());
-		return { pageId: state.pageId, pageRevision: state.revision };
 	}
 
 	async function observe(
@@ -549,50 +778,66 @@ export function createBrowserObserveControllerV1(input: {
 		const root = state.activeFrame ?? state.page;
 		const origin = new URL(state.page.url()).origin;
 		const body = root.locator("body");
-		const text = (
+		const text = redact(
 			await body.innerText({
 				timeout: readCapability().policy.actionTimeoutMs,
-			})
+			}),
 		).slice(0, maxTextBytes);
 		const candidates = root.locator("a,button,input,textarea,select");
 		const elements: BrowserElementReferenceV1[] = [];
-		for (
-			let index = 0;
-			index < Math.min(await candidates.count(), 100);
-			index += 1
-		) {
-			const candidate = candidates.nth(index);
-			if (!(await candidate.isVisible())) continue;
-			const role =
-				(await candidate.getAttribute("role")) ??
-				(await candidate.evaluate((node) => node.tagName.toLowerCase()));
-			const name = (
-				(await candidate.getAttribute("aria-label")) ??
-				(await candidate.innerText().catch(() => ""))
-			)
-				.trim()
-				.slice(0, 256);
-			const elementId = `element-${randomUUID()}`;
-			state.elements.set(elementId, {
-				revision: state.revision,
-				index,
-				frame: state.activeFrame,
-			});
-			elements.push({
-				elementId,
-				pageId: state.pageId,
-				pageRevision: state.revision,
-				role,
-				name,
-			});
+		const count = Math.min(await candidates.count(), 100);
+		for (let index = 0; index < count; index += 1) {
+			const candidate = await candidates
+				.nth(index)
+				.elementHandle({ timeout: readCapability().policy.actionTimeoutMs });
+			let retained = false;
+			try {
+				if (!(await candidate.isVisible())) continue;
+				const role =
+					(await candidate.getAttribute("role")) ??
+					(await candidate.evaluate((node) => node.tagName.toLowerCase()));
+				const rawName =
+					(await candidate.getAttribute("aria-label")) ??
+					(await candidate.innerText().catch(() => ""));
+				const elementId = `element-${randomUUID()}`;
+				const form = await formActivation(candidate);
+				requirePage(reference);
+				if (state.elements.size >= 200) {
+					const oldest = state.elements.entries().next().value;
+					if (oldest) {
+						state.elements.delete(oldest[0]);
+						void oldest[1].handle.dispose().catch(() => {});
+					}
+				}
+				state.elements.set(elementId, {
+					revision: reference.pageRevision,
+					handle: candidate,
+					name: rawName.trim().slice(0, 256),
+					form,
+					frame: state.activeFrame,
+				});
+				elements.push({
+					elementId,
+					pageId: state.pageId,
+					pageRevision: state.revision,
+					role: redact(role),
+					name: redact(rawName).trim().slice(0, 256),
+				});
+				retained = true;
+			} finally {
+				if (!retained) await candidate.dispose().catch(() => {});
+			}
 		}
+		const title = await state.page.title();
+		const frameCount = (await state.page.locator("iframe").count()) + 1;
+		requirePage(reference);
 		return {
-			page: { pageId: state.pageId, pageRevision: state.revision },
+			page: reference,
 			origin,
-			title: await state.page.title(),
+			title: redact(title),
 			text,
 			tabCount: input.context.pages().length,
-			frameCount: (await state.page.locator("iframe").count()) + 1,
+			frameCount,
 			elements,
 		};
 	}
@@ -649,7 +894,7 @@ export function createBrowserObserveControllerV1(input: {
 		if (origin !== normalizeOrigin(recovery.origin))
 			throw new Error("BROWSER_PAGE_RECOVERY_ORIGIN_MISMATCH");
 		assertAllowedUrl(page.url(), allowedOrigins());
-		for (const state of pages.values()) state.elements.clear();
+		for (const state of pages.values()) releaseElements(state);
 		const existingByPage = [...pages.values()].find(
 			(state) => state.page === page,
 		);
@@ -665,12 +910,39 @@ export function createBrowserObserveControllerV1(input: {
 		if (existing && existing.page !== page)
 			throw new Error("BROWSER_PAGE_RECOVERY_PAGE_CONFLICT");
 		const state = pageStateFor(page, pages, recovery);
-		state.elements.clear();
+		releaseElements(state);
 		state.activeFrame = undefined;
 		return { pageId: state.pageId, pageRevision: state.revision };
 	}
 
-	function resolveElement(reference: BrowserElementReferenceV1): Locator {
+	function observedSideEffect(
+		page: BrowserPageReferenceV1,
+		elementId: string,
+		kind: string,
+		key: unknown,
+	) {
+		const state = pages.get(page.pageId);
+		const element = state?.elements.get(elementId);
+		if (
+			!state ||
+			!element ||
+			state.revision !== page.pageRevision ||
+			element.revision !== page.pageRevision ||
+			element.frame !== state.activeFrame
+		)
+			return true;
+		return restrictedActivation(
+			input.readOnlyWeb === true,
+			element.name,
+			element.form,
+			kind,
+			key,
+		);
+	}
+
+	function resolveElement(
+		reference: BrowserElementReferenceV1,
+	): ObservedElement {
 		const state = pages.get(reference.pageId);
 		if (!state || state.revision !== reference.pageRevision)
 			throw new Error("BROWSER_ELEMENT_REFERENCE_STALE");
@@ -681,9 +953,7 @@ export function createBrowserObserveControllerV1(input: {
 			stored.frame !== state.activeFrame
 		)
 			throw new Error("BROWSER_ELEMENT_REFERENCE_STALE");
-		return (state.activeFrame ?? state.page)
-			.locator("a,button,input,textarea,select")
-			.nth(stored.index);
+		return stored.handle;
 	}
 
 	function pageReference(state: PageState): BrowserPageReferenceV1 {
@@ -699,6 +969,7 @@ export function createBrowserObserveControllerV1(input: {
 			value: request.value,
 			key: request.key,
 			durationMs: request.durationMs,
+			attachmentRef: request.upload?.attachmentRef,
 			file: request.file
 				? {
 						descriptor: request.file.descriptor,
@@ -802,6 +1073,9 @@ export function createBrowserObserveControllerV1(input: {
 
 	async function executeAction(
 		input_: BrowserActionRequestV1,
+		revalidate?: () => void,
+		signal?: AbortSignal,
+		observeReceipt?: (receipt: BrowserFormReceipt) => Promise<void>,
 	): Promise<BrowserActionRecordV1> {
 		const supplied = input_.executionBinding;
 		const binding =
@@ -904,19 +1178,8 @@ export function createBrowserObserveControllerV1(input: {
 						: "BROWSER_CAPABILITY_INTERACT_UNAVAILABLE",
 				},
 			);
-		if (inFlightActions >= capability.policy.maxConcurrentActions)
-			return actionRecord(
-				request,
-				"rejected",
-				pageReference(state),
-				createdAt,
-				{
-					actionId,
-					reasonCode: "BROWSER_ACTION_CONCURRENCY_LIMIT",
-				},
-			);
 
-		let locator: Locator | undefined;
+		let locator: ObservedElement | undefined;
 		if (request.target) {
 			if (
 				request.target.pageId !== request.page.pageId ||
@@ -950,10 +1213,6 @@ export function createBrowserObserveControllerV1(input: {
 				);
 			}
 		}
-		const inferredSideEffect =
-			request.sideEffect === true ||
-			request.kind === "upload" ||
-			(request.kind === "click" && sideEffectName(request.target?.name ?? ""));
 		const alreadyActive =
 			activeActionIds.has(actionId) ||
 			(request.idempotencyKey !== undefined &&
@@ -966,33 +1225,12 @@ export function createBrowserObserveControllerV1(input: {
 				createdAt,
 				{
 					actionId,
-					sideEffect: inferredSideEffect,
+					sideEffect: request.sideEffect === true || request.kind === "upload",
 					reasonCode: "BROWSER_ACTION_IN_FLIGHT",
 				},
 				{ index: false },
 			);
-		let authorization: BrowserActionAuthorizationV1 | undefined;
-		if (inferredSideEffect) {
-			try {
-				authorization = requireAuthorization(request);
-			} catch (error) {
-				return actionRecord(
-					request,
-					"rejected",
-					pageReference(state),
-					createdAt,
-					{
-						actionId,
-						sideEffect: true,
-						reasonCode:
-							error instanceof BrowserActionRejectedError
-								? error.code
-								: "BROWSER_ACTION_AUTHORIZATION_REQUIRED",
-					},
-				);
-			}
-		}
-		if (inferredSideEffect && !capability.operations.includes("side_effects"))
+		if (navigating || inFlightActions >= capability.policy.maxConcurrentActions)
 			return actionRecord(
 				request,
 				"rejected",
@@ -1000,157 +1238,576 @@ export function createBrowserObserveControllerV1(input: {
 				createdAt,
 				{
 					actionId,
-					sideEffect: true,
-					reasonCode: "BROWSER_SIDE_EFFECTS_UNAVAILABLE",
+					reasonCode: "BROWSER_ACTION_CONCURRENCY_LIMIT",
 				},
 			);
-		if (inferredSideEffect && capability.policy.requireSideEffectConfirmation) {
-			if (!authorization)
-				return actionRecord(
-					request,
-					"rejected",
-					pageReference(state),
-					createdAt,
-					{
-						actionId,
-						sideEffect: true,
-						reasonCode: "BROWSER_ACTION_AUTHORIZATION_REQUIRED",
-					},
-				);
-			const currentOrigin = new URL(state.page.url()).origin;
-			const confirmation = request.confirmation;
-			if (!confirmation) {
-				const preview: BrowserSideEffectConfirmationV1 = Object.freeze({
-					confirmationId: `confirmation-${randomUUID()}`,
-					actionId,
-					subjectId: authorization.subjectId,
-					agentId: authorization.agentId,
-					conversationId: authorization.conversationId,
-					executionId: authorization.executionId,
-					origin: currentOrigin,
-					pageRevision: state.revision,
-					...(request.target ? { elementId: request.target.elementId } : {}),
-					parameterDigest: requestDigest,
-					capabilityVersion: capability.capabilityVersion,
-					preview: { kind: request.kind, name: request.target?.name ?? "" },
-				});
-				confirmations.set(preview.confirmationId, {
-					confirmation: preview,
-					digest: requestDigest,
-					request,
-				});
-				const record = actionRecord(
-					request,
-					"rejected",
-					pageReference(state),
-					createdAt,
-					{
-						actionId,
-						sideEffect: true,
-						reasonCode: "BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
-						confirmation: preview,
-					},
-				);
-				if (request.idempotencyKey) {
-					actions.set(request.idempotencyKey, record);
-					actionsById.set(record.actionId, record);
-					actionDigests.set(request.idempotencyKey, requestDigest);
-				}
-				return record;
-			}
-			const pending = confirmations.get(confirmation.confirmationId);
-			if (
-				!pending ||
-				pending.digest !== requestDigest ||
-				confirmation.actionId !== actionId ||
-				confirmation.parameterDigest !== pending.digest ||
-				confirmation.capabilityVersion !== capability.capabilityVersion ||
-				confirmation.origin !== currentOrigin ||
-				confirmation.pageRevision !== state.revision ||
-				confirmation.subjectId !== authorization.subjectId ||
-				confirmation.agentId !== authorization.agentId ||
-				confirmation.conversationId !== authorization.conversationId ||
-				confirmation.executionId !== authorization.executionId ||
-				confirmation.elementId !== request.target?.elementId ||
-				confirmation.preview.kind !== pending.confirmation.preview.kind ||
-				confirmation.preview.name !== pending.confirmation.preview.name
-			)
-				return actionRecord(
-					request,
-					"rejected",
-					pageReference(state),
-					createdAt,
-					{
-						actionId,
-						sideEffect: true,
-						reasonCode: "BROWSER_SIDE_EFFECT_CONFIRMATION_INVALID",
-					},
-				);
-			confirmations.delete(confirmation.confirmationId);
-		}
-
-		const targetPageState = request.targetPage
-			? pages.get(request.targetPage.pageId)
-			: undefined;
-		if (request.kind === "switch_tab") {
-			if (
-				!targetPageState ||
-				targetPageState.revision !== request.targetPage?.pageRevision
-			)
-				return actionRecord(
-					request,
-					"rejected",
-					pageReference(state),
-					createdAt,
-					{
-						actionId,
-						reasonCode: "BROWSER_TAB_REFERENCE_STALE",
-					},
-				);
-		}
-		if (
-			[
-				"click",
-				"fill",
-				"select",
-				"check",
-				"uncheck",
-				"press",
-				"hover",
-				"scroll",
-				"switch_frame",
-				"download",
-				"upload",
-			].includes(request.kind) &&
-			!locator
-		)
-			return actionRecord(
-				request,
-				"rejected",
-				pageReference(state),
-				createdAt,
-				{
-					actionId,
-					reasonCode: "BROWSER_ACTION_TARGET_REQUIRED",
-				},
-			);
-
 		activeActionIds.add(actionId);
 		if (request.idempotencyKey !== undefined)
 			activeIdempotencyKeys.add(request.idempotencyKey);
 		inFlightActions += 1;
-		let artifact: BrowserArtifactV1 | undefined;
 		try {
-			await installPolicy();
-			if (cancelledActionIds.delete(actionId)) {
-				const record = actionRecord(
+			if (
+				locator &&
+				!(await locator.evaluate((node) => node.isConnected).catch(() => false))
+			)
+				return actionRecord(
+					request,
+					"rejected",
+					pageReference(state),
+					createdAt,
+					{ actionId, reasonCode: "BROWSER_ELEMENT_REFERENCE_STALE" },
+				);
+			let restrictedControl = false;
+			if (changesControl(request.kind) && locator && request.target) {
+				const liveName =
+					(await locator.getAttribute("aria-label")) ??
+					(await locator.innerText());
+				restrictedControl =
+					observedSideEffect(
+						request.page,
+						request.target.elementId,
+						request.kind,
+						request.key,
+					) ||
+					sideEffectName(request.target.name) ||
+					restrictedActivation(
+						input.readOnlyWeb === true,
+						liveName,
+						await formActivation(locator),
+						request.kind,
+						request.key,
+					);
+			}
+			const inferredSideEffect =
+				request.sideEffect === true ||
+				request.confirmation !== undefined ||
+				request.kind === "upload" ||
+				restrictedControl;
+			let authorizedFormUrl: string | undefined;
+			let authorization: BrowserActionAuthorizationV1 | undefined;
+			if (inferredSideEffect) {
+				try {
+					authorization = requireAuthorization(request);
+				} catch (error) {
+					return actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{
+							actionId,
+							sideEffect: true,
+							reasonCode:
+								error instanceof BrowserActionRejectedError
+									? error.code
+									: "BROWSER_ACTION_AUTHORIZATION_REQUIRED",
+						},
+					);
+				}
+			}
+			if (inferredSideEffect && !capability.operations.includes("side_effects"))
+				return actionRecord(
 					request,
 					"rejected",
 					pageReference(state),
 					createdAt,
 					{
 						actionId,
-						reasonCode: "BROWSER_ACTION_CANCELLED_BEFORE_START",
+						sideEffect: true,
+						reasonCode: "BROWSER_SIDE_EFFECTS_UNAVAILABLE",
+					},
+				);
+			if (
+				inferredSideEffect &&
+				(input.readOnlyWeb || capability.policy.requireSideEffectConfirmation)
+			) {
+				if (!authorization)
+					return actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{
+							actionId,
+							sideEffect: true,
+							reasonCode: "BROWSER_ACTION_AUTHORIZATION_REQUIRED",
+						},
+					);
+				const currentOrigin = new URL(state.page.url()).origin;
+				const confirmation = request.confirmation;
+				if (!confirmation) {
+					const formUrl =
+						input.readOnlyWeb &&
+						locator &&
+						["click", "press", "upload"].includes(request.kind)
+							? await formPostTarget(locator, currentOrigin)
+							: undefined;
+					if (input.readOnlyWeb && !formUrl && request.kind !== "upload")
+						return actionRecord(
+							request,
+							"rejected",
+							pageReference(state),
+							createdAt,
+							{
+								actionId,
+								sideEffect: true,
+								reasonCode: "BROWSER_FORM_TARGET_UNAVAILABLE",
+							},
+						);
+					const preview: BrowserSideEffectConfirmationV1 = Object.freeze({
+						confirmationId: `confirmation-${randomUUID()}`,
+						actionId,
+						subjectId: authorization.subjectId,
+						agentId: authorization.agentId,
+						conversationId: authorization.conversationId,
+						executionId: authorization.executionId,
+						origin: currentOrigin,
+						pageRevision: state.revision,
+						...(request.target ? { elementId: request.target.elementId } : {}),
+						expiresAt: new Date(
+							Date.now() +
+								Math.min(capability.policy.maxBrowserDurationMs, 300_000),
+						).toISOString(),
+						parameterDigest: requestDigest,
+						capabilityVersion: capability.capabilityVersion,
+						preview: { kind: request.kind, name: request.target?.name ?? "" },
+					});
+					confirmations.set(preview.confirmationId, {
+						confirmation: preview,
+						digest: requestDigest,
+						formUrl,
+						request,
+					});
+					const record = actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{
+							actionId,
+							sideEffect: true,
+							reasonCode: "BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
+							confirmation: preview,
+						},
+					);
+					if (request.idempotencyKey) {
+						actions.set(request.idempotencyKey, record);
+						actionsById.set(record.actionId, record);
+						actionDigests.set(request.idempotencyKey, requestDigest);
+					}
+					return record;
+				}
+				const pending = confirmations.get(confirmation.confirmationId);
+				if (
+					!pending ||
+					pending.digest !== requestDigest ||
+					confirmation.actionId !== actionId ||
+					confirmation.parameterDigest !== pending.digest ||
+					confirmation.capabilityVersion !== capability.capabilityVersion ||
+					confirmation.origin !== currentOrigin ||
+					confirmation.pageRevision !== state.revision ||
+					confirmation.subjectId !== authorization.subjectId ||
+					confirmation.agentId !== authorization.agentId ||
+					confirmation.conversationId !== authorization.conversationId ||
+					confirmation.executionId !== authorization.executionId ||
+					confirmation.elementId !== request.target?.elementId ||
+					confirmation.preview.kind !== pending.confirmation.preview.kind ||
+					confirmation.preview.name !== pending.confirmation.preview.name
+				)
+					return actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{
+							actionId,
+							sideEffect: true,
+							reasonCode: "BROWSER_SIDE_EFFECT_CONFIRMATION_INVALID",
+						},
+					);
+				if (
+					input.readOnlyWeb &&
+					(!locator ||
+						(!pending.formUrl && request.kind !== "upload") ||
+						(await formPostTarget(locator, currentOrigin)) !== pending.formUrl)
+				)
+					return actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{ actionId, reasonCode: "BROWSER_FORM_TARGET_STALE" },
+					);
+				authorizedFormUrl = pending.formUrl;
+				confirmations.delete(confirmation.confirmationId);
+			}
+
+			const targetPageState = request.targetPage
+				? pages.get(request.targetPage.pageId)
+				: undefined;
+			if (request.kind === "switch_tab") {
+				if (
+					!targetPageState ||
+					targetPageState.revision !== request.targetPage?.pageRevision
+				)
+					return actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{
+							actionId,
+							reasonCode: "BROWSER_TAB_REFERENCE_STALE",
+						},
+					);
+			}
+			if (
+				[
+					"click",
+					"fill",
+					"select",
+					"check",
+					"uncheck",
+					"press",
+					"hover",
+					"scroll",
+					"switch_frame",
+					"download",
+					"upload",
+				].includes(request.kind) &&
+				!locator
+			)
+				return actionRecord(
+					request,
+					"rejected",
+					pageReference(state),
+					createdAt,
+					{
+						actionId,
+						reasonCode: "BROWSER_ACTION_TARGET_REQUIRED",
+					},
+				);
+
+			let artifact: BrowserArtifactV1 | undefined;
+			let fileSelectedLocally = false;
+			try {
+				await installPolicy();
+				if (cancelledActionIds.delete(actionId)) {
+					const record = actionRecord(
+						request,
+						"rejected",
+						pageReference(state),
+						createdAt,
+						{
+							actionId,
+							reasonCode: "BROWSER_ACTION_CANCELLED_BEFORE_START",
+						},
+					);
+					if (request.idempotencyKey) {
+						actions.set(request.idempotencyKey, record);
+						actionsById.set(record.actionId, record);
+						actionDigests.set(request.idempotencyKey, requestDigest);
+					}
+					return record;
+				}
+				const timeout = readCapability().policy.actionTimeoutMs;
+				if (
+					state.revision !== request.page.pageRevision ||
+					(locator &&
+						request.target &&
+						state.elements.get(request.target.elementId)?.handle !== locator)
+				)
+					throw new BrowserActionRejectedError(
+						"BROWSER_ELEMENT_REFERENCE_STALE",
+					);
+				revalidate?.();
+				if (
+					authorizedFormUrl &&
+					locator &&
+					(request.kind === "click" || request.kind === "press")
+				) {
+					await syncFormDocument(state);
+					const authorizedFiles = await formFileAuthority(
+						state,
+						locator,
+						false,
+					);
+					const validateSubmission = () => {
+						revalidate?.();
+						authorizedFiles.revalidate();
+					};
+					const receipt = await withFormSubmission(
+						state,
+						locator,
+						authorizedFormUrl,
+						async () => {
+							if (request.kind === "click") await locator.click({ timeout });
+							else await locator.press(request.key ?? "Enter", { timeout });
+						},
+						authorizedFiles.files,
+						validateSubmission,
+						observeReceipt,
+					);
+					if (!receipt) throw new Error("BROWSER_ACTION_RESULT_UNCONFIRMED");
+				} else
+					switch (request.kind) {
+						case "click":
+							await locator?.click({ timeout });
+							break;
+						case "fill": {
+							const type = await locator?.getAttribute("type");
+							const name = await locator?.getAttribute("name");
+							if (
+								type === "hidden" ||
+								type === "password" ||
+								/(password|token|secret|key)/iu.test(name ?? "")
+							)
+								throw new BrowserActionRejectedError(
+									"BROWSER_SENSITIVE_FIELD_DENIED",
+								);
+							if (
+								typeof request.value !== "string" ||
+								request.value.length > 4096
+							)
+								throw new BrowserActionRejectedError(
+									"BROWSER_ACTION_VALUE_INVALID",
+								);
+							readCapability();
+							revalidate?.();
+							await locator?.fill(request.value, { timeout });
+							break;
+						}
+						case "select":
+							if (
+								typeof request.value !== "string" ||
+								request.value.length > 256
+							)
+								throw new BrowserActionRejectedError(
+									"BROWSER_ACTION_VALUE_INVALID",
+								);
+							await locator?.selectOption(request.value, { timeout });
+							break;
+						case "check":
+							await locator?.check({ timeout });
+							break;
+						case "uncheck":
+							await locator?.uncheck({ timeout });
+							break;
+						case "press":
+							if (
+								typeof request.key !== "string" ||
+								!isPrintableKey(request.key)
+							)
+								throw new BrowserActionRejectedError(
+									"BROWSER_ACTION_KEY_INVALID",
+								);
+							await locator?.press(request.key, { timeout });
+							break;
+						case "hover":
+							await locator?.hover({ timeout });
+							break;
+						case "scroll":
+							await locator?.scrollIntoViewIfNeeded({ timeout });
+							break;
+						case "wait": {
+							const durationMs = request.durationMs ?? 0;
+							if (
+								!Number.isSafeInteger(durationMs) ||
+								durationMs < 0 ||
+								durationMs > timeout
+							)
+								throw new BrowserActionRejectedError(
+									"BROWSER_ACTION_WAIT_INVALID",
+								);
+							await new Promise<void>((resolve) =>
+								setTimeout(resolve, durationMs),
+							);
+							break;
+						}
+						case "switch_tab":
+							break;
+						case "switch_frame": {
+							const frame = await locator?.contentFrame();
+							if (!frame)
+								throw new BrowserActionRejectedError(
+									"BROWSER_FRAME_UNAVAILABLE",
+								);
+							state.activeFrame = frame;
+							releaseElements(state);
+							break;
+						}
+						case "screenshot":
+							artifact = await screenshotForState(state, capability);
+							break;
+						case "download":
+							artifact = await downloadForState(state, locator, capability);
+							break;
+						case "upload": {
+							let file = request.file;
+							let revalidateFile = revalidate;
+							let fileGrant: (() => void) | undefined;
+							if (request.upload) {
+								try {
+									const source = await request.upload.read(signal);
+									fileGrant = source.revalidate;
+									revalidateFile = () => {
+										signal?.throwIfAborted();
+										requirePage(request.page);
+										source.revalidate();
+										revalidate?.();
+									};
+									revalidateFile();
+									file = source;
+								} catch {
+									throw new BrowserActionRejectedError(
+										"BROWSER_UPLOAD_FILE_UNAUTHORIZED",
+									);
+								}
+							}
+							const selectFile = () =>
+								uploadForState(state, locator, file, capability);
+							if (authorizedFormUrl && locator) {
+								if (!file)
+									throw new BrowserActionRejectedError(
+										"BROWSER_UPLOAD_FILE_REQUIRED",
+									);
+								await syncFormDocument(state);
+								const authorizedFiles = await formFileAuthority(
+									state,
+									locator,
+									true,
+								);
+								const validateUpload = () => {
+									revalidateFile?.();
+									authorizedFiles.revalidate();
+								};
+								const descriptor = file.descriptor;
+								const field = (await locator.getAttribute("name")) ?? "";
+								const granted = fileGrant && {
+									field,
+									descriptor,
+									revalidate: fileGrant,
+								};
+								if (granted && field) authorizedFiles.files.push(granted);
+								let selection: SelectedFormFile["selection"] | undefined;
+								try {
+									const receipt = await withFormSubmission(
+										state,
+										locator,
+										authorizedFormUrl,
+										selectFile,
+										authorizedFiles.files,
+										validateUpload,
+										observeReceipt,
+										async () => {
+											selection = await captureSelectedFile(
+												locator,
+												descriptor,
+											);
+											return selection.evaluate((value) => value !== null);
+										},
+									);
+									if (!receipt)
+										throw new Error("BROWSER_ACTION_RESULT_UNCONFIRMED");
+									if (receipt === "file_selected" && selection) {
+										revalidateFile?.();
+										for (const previous of state.selectedFiles) {
+											if (
+												await locator.evaluate(
+													(node, prior) => node === prior?.input,
+													previous.selection,
+												)
+											) {
+												state.selectedFiles.delete(previous);
+												await previous.selection.dispose();
+											}
+										}
+										if (granted) {
+											state.selectedFiles.add({
+												...granted,
+												url: authorizedFormUrl,
+												selection,
+											});
+											selection = undefined;
+										}
+										fileSelectedLocally = true;
+									}
+								} finally {
+									await selection?.dispose().catch(() => {});
+								}
+							} else {
+								await selectFile();
+								fileSelectedLocally = !!input.readOnlyWeb;
+							}
+							break;
+						}
+					}
+				if (artifact && request.publishArtifact) {
+					signal?.throwIfAborted();
+					revalidate?.();
+				}
+				const resultFile =
+					artifact && request.publishArtifact
+						? await request.publishArtifact(artifact)
+						: undefined;
+				const resultPage = targetPageState
+					? pageReference(targetPageState)
+					: pageReference(state);
+				const cancelled = cancelledActionIds.delete(actionId);
+				const record = actionRecord(
+					request,
+					cancelled ? "unknown" : "completed",
+					resultPage,
+					createdAt,
+					{
+						actionId,
+						sideEffect: inferredSideEffect,
+						reasonCode: cancelled
+							? "BROWSER_ACTION_CANCELLED_UNCONFIRMED"
+							: undefined,
+						completedAt: new Date().toISOString(),
+						...(fileSelectedLocally && !cancelled
+							? { fileSelectedLocally: true as const }
+							: {}),
+						artifact: cancelled || resultFile ? undefined : artifact,
+						...(resultFile ? { resultFile } : {}),
+					},
+				);
+				if (request.idempotencyKey) {
+					actions.set(request.idempotencyKey, record);
+					actionsById.set(record.actionId, record);
+					actionDigests.set(request.idempotencyKey, requestDigest);
+				}
+				return record;
+			} catch (error) {
+				const cancelled = cancelledActionIds.delete(actionId);
+				const rejected = error instanceof BrowserActionRejectedError;
+				const unconfirmedFile =
+					error instanceof RuntimeFileResultUnconfirmedError;
+				const record = actionRecord(
+					request,
+					cancelled || unconfirmedFile
+						? "unknown"
+						: rejected
+							? "rejected"
+							: inferredSideEffect
+								? "unknown"
+								: "failed",
+					pageReference(state),
+					createdAt,
+					{
+						actionId,
+						sideEffect: inferredSideEffect,
+						reasonCode: unconfirmedFile
+							? "BROWSER_FILE_RESULT_UNCONFIRMED"
+							: cancelled
+								? "BROWSER_ACTION_CANCELLED_UNCONFIRMED"
+								: rejected
+									? error.code
+									: inferredSideEffect
+										? "BROWSER_ACTION_RESULT_UNCONFIRMED"
+										: "BROWSER_ACTION_FAILED",
+						completedAt: new Date().toISOString(),
 					},
 				);
 				if (request.idempotencyKey) {
@@ -1160,149 +1817,12 @@ export function createBrowserObserveControllerV1(input: {
 				}
 				return record;
 			}
-			const timeout = capability.policy.actionTimeoutMs;
-			switch (request.kind) {
-				case "click":
-					await locator?.click({ timeout });
-					break;
-				case "fill": {
-					const type = await locator?.getAttribute("type");
-					const name = await locator?.getAttribute("name");
-					if (
-						type === "hidden" ||
-						type === "password" ||
-						/(password|token|secret|key)/iu.test(name ?? "")
-					)
-						throw new BrowserActionRejectedError(
-							"BROWSER_SENSITIVE_FIELD_DENIED",
-						);
-					if (typeof request.value !== "string" || request.value.length > 4096)
-						throw new BrowserActionRejectedError(
-							"BROWSER_ACTION_VALUE_INVALID",
-						);
-					await locator?.fill(request.value, { timeout });
-					break;
-				}
-				case "select":
-					if (typeof request.value !== "string" || request.value.length > 256)
-						throw new BrowserActionRejectedError(
-							"BROWSER_ACTION_VALUE_INVALID",
-						);
-					await locator?.selectOption(request.value, { timeout });
-					break;
-				case "check":
-					await locator?.check({ timeout });
-					break;
-				case "uncheck":
-					await locator?.uncheck({ timeout });
-					break;
-				case "press":
-					if (typeof request.key !== "string" || !isPrintableKey(request.key))
-						throw new BrowserActionRejectedError("BROWSER_ACTION_KEY_INVALID");
-					await locator?.press(request.key, { timeout });
-					break;
-				case "hover":
-					await locator?.hover({ timeout });
-					break;
-				case "scroll":
-					await locator?.scrollIntoViewIfNeeded({ timeout });
-					break;
-				case "wait": {
-					const durationMs = request.durationMs ?? 0;
-					if (
-						!Number.isSafeInteger(durationMs) ||
-						durationMs < 0 ||
-						durationMs > timeout
-					)
-						throw new BrowserActionRejectedError("BROWSER_ACTION_WAIT_INVALID");
-					await new Promise<void>((resolve) => setTimeout(resolve, durationMs));
-					break;
-				}
-				case "switch_tab":
-					break;
-				case "switch_frame": {
-					const handle = await locator?.elementHandle({ timeout });
-					const frame = await handle?.contentFrame();
-					if (!frame)
-						throw new BrowserActionRejectedError("BROWSER_FRAME_UNAVAILABLE");
-					state.activeFrame = frame;
-					state.elements.clear();
-					break;
-				}
-				case "screenshot":
-					artifact = await screenshotForState(state, capability);
-					break;
-				case "download":
-					artifact = await downloadForState(state, locator, capability);
-					break;
-				case "upload":
-					await uploadForState(state, locator, request.file, capability);
-					break;
-			}
-			const resultPage = targetPageState
-				? pageReference(targetPageState)
-				: pageReference(state);
-			const cancelled = cancelledActionIds.delete(actionId);
-			const record = actionRecord(
-				request,
-				cancelled ? "unknown" : "completed",
-				resultPage,
-				createdAt,
-				{
-					actionId,
-					sideEffect: inferredSideEffect,
-					reasonCode: cancelled
-						? "BROWSER_ACTION_CANCELLED_UNCONFIRMED"
-						: undefined,
-					completedAt: new Date().toISOString(),
-					artifact: cancelled ? undefined : artifact,
-				},
-			);
-			if (request.idempotencyKey) {
-				actions.set(request.idempotencyKey, record);
-				actionsById.set(record.actionId, record);
-				actionDigests.set(request.idempotencyKey, requestDigest);
-			}
-			return record;
-		} catch (error) {
-			const cancelled = cancelledActionIds.delete(actionId);
-			const rejected = error instanceof BrowserActionRejectedError;
-			const record = actionRecord(
-				request,
-				cancelled
-					? "unknown"
-					: rejected
-						? "rejected"
-						: inferredSideEffect
-							? "unknown"
-							: "failed",
-				pageReference(state),
-				createdAt,
-				{
-					actionId,
-					sideEffect: inferredSideEffect,
-					reasonCode: cancelled
-						? "BROWSER_ACTION_CANCELLED_UNCONFIRMED"
-						: rejected
-							? error.code
-							: inferredSideEffect
-								? "BROWSER_ACTION_RESULT_UNCONFIRMED"
-								: "BROWSER_ACTION_FAILED",
-					completedAt: new Date().toISOString(),
-				},
-			);
-			if (request.idempotencyKey) {
-				actions.set(request.idempotencyKey, record);
-				actionsById.set(record.actionId, record);
-				actionDigests.set(request.idempotencyKey, requestDigest);
-			}
-			return record;
 		} finally {
+			cancelledActionIds.delete(actionId);
 			inFlightActions -= 1;
 			activeActionIds.delete(actionId);
 			if (request.idempotencyKey !== undefined)
 				activeIdempotencyKeys.delete(request.idempotencyKey);
-			cancelledActionIds.delete(actionId);
 		}
 	}
 
@@ -1331,7 +1851,7 @@ export function createBrowserObserveControllerV1(input: {
 
 	async function downloadForState(
 		state: PageState,
-		locator: Locator | undefined,
+		locator: ObservedElement | undefined,
 		capability: BrowserCapabilityAvailableV1,
 	): Promise<BrowserArtifactV1> {
 		if (downloadCount >= capability.policy.maxDownloads)
@@ -1367,17 +1887,21 @@ export function createBrowserObserveControllerV1(input: {
 			throw new Error("BROWSER_DOWNLOAD_FAILED");
 		}
 		const bytes = Buffer.concat(chunks);
-		const descriptor = descriptorForBytes(
-			download.suggestedFilename(),
-			"application/octet-stream",
-			bytes,
-		);
+		await download.delete().catch(() => undefined);
+		const descriptor = {
+			name: download.suggestedFilename(),
+			...(await inspectFileContentV1(
+				bytes,
+				capability.policy.maxDownloadBytes,
+			)),
+		};
+		assertArtifactDescriptor(descriptor);
 		return { page: pageReference(state), descriptor, bytes, kind: "download" };
 	}
 
 	async function uploadForState(
 		_state: PageState,
-		locator: Locator | undefined,
+		locator: ObservedElement | undefined,
 		file: BrowserUploadRequestV1["file"] | undefined,
 		capability: BrowserCapabilityAvailableV1,
 	): Promise<void> {
@@ -1469,14 +1993,21 @@ export function createBrowserObserveControllerV1(input: {
 		if (input_.command === "confirm") {
 			confirmationInFlight.add(input_.confirmationId);
 			try {
-				const record = await executeAction({
-					...pending.request,
-					actionId: input_.actionId,
-					executionBinding: input_.executionBinding,
-					authorization: input_.authorization,
-					confirmation: pending.confirmation,
-					sideEffect: true,
-				});
+				const record = await executeAction(
+					{
+						...pending.request,
+						actionId: input_.actionId,
+						executionBinding: input_.executionBinding,
+						authorization: input_.authorization,
+						confirmation: pending.confirmation,
+					},
+					() => {
+						input_.signal?.throwIfAborted();
+						input_.revalidate?.();
+					},
+					input_.signal,
+					input_.observeReceipt,
+				);
 				input_.signal?.throwIfAborted();
 				return record;
 			} finally {
@@ -1520,7 +2051,9 @@ export function createBrowserObserveControllerV1(input: {
 		navigate,
 		observe,
 		resolveElement,
+		observedSideEffect,
 		listPages,
+		activePage: (pageId: string) => pages.get(pageId)?.page,
 		recoverPage,
 		act: executeAction,
 		executeAction,
@@ -1531,5 +2064,15 @@ export function createBrowserObserveControllerV1(input: {
 		upload,
 		confirmSideEffect,
 		validateSideEffectConfirmation,
+		async verifyFormReceipt(receipt: BrowserFormReceipt, signal: AbortSignal) {
+			await installPolicy();
+			assertAllowedUrl(receipt.location, allowedOrigins());
+			return verifyFormReceipt(
+				input.context,
+				receipt,
+				signal,
+				readCapability().policy.navigationTimeoutMs,
+			);
+		},
 	};
 }

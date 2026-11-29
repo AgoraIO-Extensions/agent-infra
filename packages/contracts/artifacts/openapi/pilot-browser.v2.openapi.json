@@ -5951,6 +5951,196 @@
         ],
         "type": "object"
       },
+      "DeploymentConfigurationProjectionV3": {
+        "additionalProperties": false,
+        "properties": {
+          "modelCatalog": {
+            "$ref": "#/components/schemas/DeploymentModelCatalogProjectionV2"
+          },
+          "multiServiceResourceCap": {
+            "additionalProperties": false,
+            "properties": {
+              "cpuMillicores": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "memoryMiB": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "storageGiB": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cpuMillicores",
+              "memoryMiB",
+              "storageGiB"
+            ],
+            "type": "object"
+          },
+          "multiServiceResourceDefaultProfileRef": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "multiServiceResourceProfiles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "displayName": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "estimatedResources": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cpuMillicores": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "memoryMiB": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "storageGiB": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "cpuMillicores",
+                    "memoryMiB",
+                    "storageGiB"
+                  ],
+                  "type": "object"
+                },
+                "profileId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "storageSize": {
+                  "pattern": "^[1-9][0-9]*(Mi|Gi)$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "profileId",
+                "displayName",
+                "estimatedResources"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "multiServiceResourceProfilesSource": {
+            "enum": [
+              "deployment",
+              "default"
+            ],
+            "type": "string"
+          },
+          "schemaVersion": {
+            "const": 3,
+            "type": "number"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeploymentConfigurationStatusV2"
+          },
+          "templates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "allowedEnvironmentKeys": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "allowedSecretKeys": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "browser": {
+                  "$ref": "#/components/schemas/DeploymentTemplateBrowserV1"
+                },
+                "connectionEnabled": {
+                  "type": "boolean"
+                },
+                "displayName": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "readiness": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "revision": {
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "state": {
+                      "enum": [
+                        "ready",
+                        "unregistered",
+                        "unverified",
+                        "failed",
+                        "disabled",
+                        "stale",
+                        "unavailable"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "revision"
+                  ],
+                  "type": "object"
+                },
+                "templateId": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "templateId",
+                "displayName",
+                "connectionEnabled",
+                "allowedEnvironmentKeys",
+                "allowedSecretKeys",
+                "browser"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "status",
+          "templates",
+          "modelCatalog"
+        ],
+        "type": "object"
+      },
       "DeploymentConfigurationStatusV2": {
         "enum": [
           "populated",
@@ -6036,6 +6226,85 @@
           "reasoningLevels"
         ],
         "type": "object"
+      },
+      "DeploymentTemplateBrowserV1": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operations": {
+                "items": {
+                  "enum": [
+                    "navigate",
+                    "observe",
+                    "interact",
+                    "files",
+                    "handoff",
+                    "side_effects"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "status": {
+                "const": "available",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "operations"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "check": {
+                "enum": [
+                  "navigation",
+                  "observation",
+                  "interaction",
+                  "approval",
+                  "files",
+                  "handoff",
+                  "isolation",
+                  "recovery",
+                  "securityNegative"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "enum": [
+                  "unregistered",
+                  "missing_receipt",
+                  "unreadable",
+                  "binding_mismatch",
+                  "expired",
+                  "failed",
+                  "blocked",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "not_configured",
+                  "unavailable",
+                  "stale",
+                  "probe_failed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "DeploymentTemplateProjectionV2": {
         "additionalProperties": false,
@@ -20334,7 +20603,18 @@
                 }
               }
             },
-            "description": "Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)"
+            "description": "Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+            "headers": {
+              "x-connection-installation-refusal-reason": {
+                "required": false,
+                "schema": {
+                  "enum": [
+                    "unsupported_session"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -41452,6 +41732,107 @@
             ]
           }
         ]
+      }
+    },
+    "/api/v3/deployment/configuration": {
+      "get": {
+        "operationId": "getDeploymentConfigurationV3",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentConfigurationProjectionV3"
+                }
+              }
+            },
+            "description": "Deployment choices with browser release status per template",
+            "headers": {
+              "Date": {
+                "description": "Server time when the browser release status was evaluated",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Expires": {
+                "description": "With available browsers, the latest time to revalidate this projection, relative to Date",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Request is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Resource is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Request conflicts with current state"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotInternalErrorV1"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Dependency is temporarily unavailable"
+          }
+        }
       }
     }
   }

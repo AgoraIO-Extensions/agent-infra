@@ -3,6 +3,7 @@ import { once } from "node:events";
 import {
 	lstat,
 	mkdir,
+	mkdtemp,
 	readdir,
 	readFile,
 	realpath,
@@ -29,6 +30,12 @@ import {
 } from "./pi-deployment-skills.js";
 import { verifyPiInstallation } from "./pi-installation.js";
 import { writePiConfiguration } from "./pi-launch-configuration.js";
+import {
+	type PiPaseoBrowserPermit,
+	piPaseoBrowserLaunch,
+	piPaseoBrowserOperations,
+	piPaseoBrowserTools,
+} from "./pi-paseo-browser.js";
 
 export const piPodPaths = {
 	requests: "/run/pi-requests",
@@ -44,13 +51,38 @@ const requestSchema = z.strictObject({
 	effort: level,
 	levels: z.array(level).min(1).max(5),
 	textOnly: z.literal(true).optional(),
+	browser: z
+		.strictObject({
+			port: z.number().int().min(1).max(65535),
+			token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+			operations: z
+				.array(z.enum(piPaseoBrowserOperations))
+				.min(1)
+				.max(piPaseoBrowserOperations.length),
+		})
+		.optional(),
 	piSkills: z.literal(true).optional(),
+	piWorkspaceRead: z.literal(true).optional(),
 	openCodeSkills: z.literal(true).optional(),
 	proxyPort: z.number().int().min(1).max(65535),
 	proxyToken: z.string().regex(/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/),
 	password: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 const failure = () => new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+
+export function parsePaseoPodPermit(
+	template: "pi" | "claude" | "codex" | "opencode",
+	raw: unknown,
+) {
+	const permit = requestSchema.parse(raw);
+	if (
+		!permit.levels.includes(permit.effort) ||
+		(permit.browser &&
+			((template !== "pi" && template !== "claude") || permit.textOnly))
+	)
+		throw failure();
+	return permit;
+}
 const textFlags = [
 	"--no-extensions",
 	"--no-skills",
@@ -111,16 +143,21 @@ async function fetchSkillFolders(
 export async function piPodArguments(
 	folders: readonly string[] = [],
 	root = piDeploymentFiles,
+	workspaceRead = false,
+	browserArgs?: readonly string[],
 ) {
 	const instructions = await deploymentInstructions(root);
 	return [
-		...(folders.length
+		...(browserArgs ??
+			(folders.length || workspaceRead
+				? ["--no-builtin-tools"]
+				: ["--no-tools"])),
+		...(folders.length || workspaceRead
 			? [
-					"--no-builtin-tools",
 					"--extension",
 					fileURLToPath(new URL("../dist/pi-skill-read.mjs", import.meta.url)),
 				]
-			: ["--no-tools"]),
+			: []),
 		...textFlags,
 		...folders.flatMap((folder) => [
 			"--skill",
@@ -144,16 +181,49 @@ export async function codexPodConfig(
 	};
 }
 
+export async function claudePodBrowserLaunch(
+	browser: PiPaseoBrowserPermit,
+	configPath: string,
+) {
+	const server = {
+		type: "http",
+		url: `http://127.0.0.1:${browser.port}/mcp`,
+		headers: { Authorization: `Bearer ${browser.token}` },
+	};
+	await writeFile(
+		configPath,
+		JSON.stringify({ mcpServers: { "agent-infra-browser": server } }),
+		{ mode: 0o400, flag: "wx" },
+	);
+	return [
+		"--bare",
+		"--setting-sources=",
+		"--strict-mcp-config",
+		"--tools=",
+		"--mcp-config",
+		configPath,
+		"--allowedTools",
+		piPaseoBrowserTools(browser.operations).join(","),
+	];
+}
+
 export async function claudePodPrompt(root = piDeploymentFiles) {
 	const path = await deploymentInstructions(root, "CLAUDE.md");
 	return path ? await readFile(path, "utf8") : undefined;
+}
+
+export function openCodeBrowserToolNames(permit: PiPaseoBrowserPermit) {
+	return [
+		...permit.operations.map((operation) => `browser_browser_${operation}`),
+		"browser_write_report",
+	];
 }
 
 export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
 		"model" | "proxyToken" | "levels"
-	>,
+	> & { readonly browser?: PiPaseoBrowserPermit },
 	endpoint: string,
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
@@ -163,6 +233,10 @@ export async function openCodePodConfig(
 		(file): file is string => file !== undefined,
 	);
 	const modelId = `anthropic/${permit.model}`;
+	const browserTools = permit.browser
+		? openCodeBrowserToolNames(permit.browser)
+		: [];
+
 	return {
 		...(files.length ? { instructions: files } : {}),
 		model: modelId,
@@ -186,9 +260,26 @@ export async function openCodePodConfig(
 				},
 			},
 		},
-		tools: { "*": false, ...(skills ? { read: true } : {}) },
+		...(permit.browser
+			? {
+					mcp: {
+						browser: {
+							type: "remote",
+							url: `http://127.0.0.1:${permit.browser.port}/mcp`,
+							headers: { Authorization: `Bearer ${permit.browser.token}` },
+							oauth: false,
+						},
+					},
+				}
+			: {}),
+		tools: {
+			"*": false,
+			...Object.fromEntries(browserTools.map((name) => [name, true])),
+			...(skills ? { read: true } : {}),
+		},
 		permission: {
 			"*": "deny",
+			...Object.fromEntries(browserTools.map((name) => [name, "allow"])),
 			...(skills
 				? {
 						read: "ask",
@@ -276,7 +367,9 @@ async function connectIdleCompanion() {
 
 export async function openPiPodDaemon(input: {
 	textOnly?: boolean;
+	browser?: PiPaseoBrowserPermit;
 	piSkills?: boolean;
+	piWorkspaceRead?: boolean;
 	openCodeSkills?: boolean;
 	sessionRef: string;
 	model: string;
@@ -294,7 +387,9 @@ export async function openPiPodDaemon(input: {
 		effort: input.effort,
 		levels: input.levels,
 		...(input.textOnly ? { textOnly: true } : {}),
+		...(input.browser ? { browser: input.browser } : {}),
 		...(input.piSkills ? { piSkills: true } : {}),
+		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
 		...(input.openCodeSkills ? { openCodeSkills: true } : {}),
 		proxyPort: Number(endpoint.port),
 		proxyToken: input.proxyToken,
@@ -453,10 +548,27 @@ export async function runPaseoPodCompanion(
 			stat.size > 4096
 		)
 			throw failure();
-		const permit = requestSchema.parse(
+		const permit = parsePaseoPodPermit(
+			template,
 			JSON.parse(await readFile(permitFile, "utf8")),
 		);
-		if (!permit.levels.includes(permit.effort)) throw failure();
+		// The sockets volume is memory-backed and separate from the session PVC.
+		const ephemeral =
+			claude && permit.browser
+				? await mkdtemp(join(piPodPaths.sockets, "claude-"))
+				: undefined;
+		try {
+			await launch(permit, nonce, socket, ephemeral);
+		} finally {
+			if (ephemeral) await rm(ephemeral, { recursive: true, force: true });
+		}
+	}
+	async function launch(
+		permit: z.infer<typeof requestSchema>,
+		nonce: string,
+		socket: Socket,
+		ephemeral?: string,
+	) {
 		const base = await directory(join(piPodPaths.state, permit.sessionRef));
 		const cwd = join(piPodPaths.workspaces, permit.sessionRef, "workspace");
 		if ((await realpath(cwd)) !== cwd) throw failure();
@@ -480,6 +592,12 @@ export async function runPaseoPodCompanion(
 				false,
 			);
 			provider = "pi";
+			const browser =
+				permit.browser &&
+				piPaseoBrowserLaunch(
+					permit.browser,
+					Boolean(permit.piSkills || permit.piWorkspaceRead),
+				);
 			command = [
 				pi.executable,
 				pi.cli,
@@ -487,6 +605,9 @@ export async function runPaseoPodCompanion(
 					permit.piSkills
 						? await fetchPiSkillFolders(endpoint, permit.proxyToken)
 						: [],
+					piDeploymentFiles,
+					permit.piWorkspaceRead,
+					browser?.args,
 				)),
 			];
 			env = {
@@ -496,6 +617,10 @@ export async function runPaseoPodCompanion(
 				PI_CODING_AGENT_DIR: config,
 				AGENT_INFRA_PI_WORKSPACE: cwd,
 				AGENT_INFRA_PI_MODEL_TOKEN: permit.proxyToken,
+				...browser?.env,
+				...(permit.piWorkspaceRead
+					? { AGENT_INFRA_PI_WORKSPACE_READ: "true" }
+					: {}),
 				...(permit.piSkills
 					? { AGENT_INFRA_PI_SKILL_READER: `${endpoint}/pi/skill-read` }
 					: {}),
@@ -538,12 +663,14 @@ export async function runPaseoPodCompanion(
 			};
 		} else if (claude) {
 			provider = "claude";
-			command = [
-				claude.executable,
-				"--safe-mode",
-				"--strict-mcp-config",
-				"--tools=",
-			];
+			const args =
+				permit.browser && ephemeral
+					? await claudePodBrowserLaunch(
+							permit.browser,
+							join(ephemeral, "mcp.json"),
+						)
+					: ["--safe-mode", "--strict-mcp-config", "--tools="];
+			command = [claude.executable, ...args];
 			env = {
 				PATH: "/usr/local/bin:/usr/bin:/bin",
 				HOME: home,

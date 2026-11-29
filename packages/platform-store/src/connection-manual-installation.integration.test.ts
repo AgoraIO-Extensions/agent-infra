@@ -17,7 +17,10 @@ import {
 	connectionRegistrationReceiptDigestV1,
 	connectionRegistrationTemplateDigestV1,
 } from "@agent-infra/contracts/runtime/connection-install-node";
-import { createConnectionInstallationAuthorizationV1 } from "@agent-infra/platform-core";
+import {
+	createAgentManagementV1,
+	createConnectionInstallationAuthorizationV1,
+} from "@agent-infra/platform-core";
 import postgres from "postgres";
 import {
 	afterAll,
@@ -29,6 +32,7 @@ import {
 	vi,
 } from "vitest";
 import { PostgresAgentConnectionAssociationStoreV1 } from "./agent-connection-association.js";
+import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConnectionInstallationAuthorizationTransactionV1 } from "./connection-installation.js";
 import { PostgresConnectionManualInstallationStoreV1 } from "./connection-manual-installation-store.js";
 import { PostgresConnectionPrincipalPinAdministrationV1 } from "./connection-principal-pin-administration.js";
@@ -37,7 +41,10 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
-import { seedSessionSandboxFixture } from "./session-sandbox.fixture.js";
+import {
+	seedClaudeSessionDeploymentFixture,
+	seedSessionSandboxFixture,
+} from "./session-sandbox.fixture.js";
 
 const system = {
 	schemaVersion: 1 as const,
@@ -225,9 +232,47 @@ async function begin(user = "alice", suffix = "a", key = randomUUID()) {
 	});
 }
 
+async function completeOriginalTurn(suffix: string) {
+	await client`update platform.conversation_executions set status='completed' where execution_id=${`execution-${suffix}`}`;
+	await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id=${`item-${suffix}`}`;
+}
+
+it("refuses new installations only for the authorized original Claude SDK Session", async () => {
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	await seedClaudeSessionDeploymentFixture(client, "conversation-b");
+	await expect(begin("bob", "a")).rejects.toMatchObject({ code: "denied" });
+	await expect(begin()).rejects.toMatchObject({ code: "unsupported_session" });
+	expect(await manual.listPending(32, [])).toHaveLength(0);
+	expect(
+		await client`select id from platform.connection_installation_authorizations`,
+	).toHaveLength(0);
+	await expect(begin("alice", "b")).resolves.toMatchObject({
+		status: "awaiting_confirmation",
+	});
+});
+
+it("preserves the original begin receipt and ignores a different generation's binding", async () => {
+	const key = randomUUID();
+	const original = await begin("alice", "a", key);
+	await seedClaudeSessionDeploymentFixture(
+		client,
+		"conversation-a",
+		"paseo-sdk-pod",
+	);
+	expect(await begin("alice", "a", key)).toEqual(original);
+	await client`update platform.outbox_items set payload=jsonb_set(payload,'{sessionGeneration}','2'::jsonb)
+		where operation='conversation.sandbox.reconcile.v1' and scope_id='conversation-a'`;
+	await expect(begin()).resolves.toMatchObject({
+		status: "awaiting_confirmation",
+	});
+});
+
 it("authorizes the live Session after its original Execution and Turn lease ended", async () => {
-	await client`update platform.conversation_executions set status='completed' where execution_id='execution-a'`;
-	await client`update platform.outbox_items set status='succeeded',lease_owner=null,lease_expires_at=null where id='item-a'`;
+	await completeOriginalTurn("a");
 	const projection = await begin();
 	expect(projection.status).toBe("awaiting_confirmation");
 	const pending = await manual.listPending(32, []);
@@ -247,6 +292,79 @@ it("authorizes the live Session after its original Execution and Turn lease ende
 		await client`select count(*)::int as n from platform.outbox_items where payload->>'executionId'='execution-a'`;
 	expect(turns?.n).toBe(1);
 });
+
+it.each([
+	["stop_agent", "owner", "stopped"],
+	["disable_agent", "administrator", "disabled"],
+] as const)(
+	"rejects new and queued Session installations after %s",
+	async (command, actor, status) => {
+		const agentId = `agent-${status}`;
+		const user = `employee-${status}`;
+		const executionId = `execution-${status}`;
+		await seedAgent(agentId);
+		await associate(agentId, `connection-${agentId}`, 1);
+		await seedExecution({ agentId, user, suffix: status, worker: "worker-a" });
+		await completeOriginalTurn(status);
+		const original = await begin(user, status);
+		const [prepare] = await manual.listPending(1, [executionId]);
+		if (prepare?.command !== "prepare")
+			throw new Error("missing queued prepare");
+
+		const management = new PostgresAgentManagementTransactionV1({
+			databaseUrl: database.databaseUrl,
+		});
+		try {
+			await expect(
+				createAgentManagementV1(management).executeManagementCommand(
+					{
+						schemaVersion: 1,
+						command,
+						agentId,
+						expectedRevision: 1,
+						idempotencyKey: randomUUID(),
+						requestId: "request",
+						traceId: "trace",
+					},
+					{
+						schemaVersion: 1,
+						userId: actor,
+						isAdministrator: actor === "administrator",
+						accountStatus: "active",
+						organizationIds: [],
+					},
+				),
+			).resolves.toMatchObject({ outcome: "accepted", result: { status } });
+		} finally {
+			await management.close();
+		}
+
+		await expect(begin(user, status)).rejects.toMatchObject({
+			code: "denied",
+		});
+		expect(
+			await manual.claim({
+				commandId: prepare.commandId,
+				attemptId: randomUUID(),
+				attemptOwner: "worker-a",
+			}),
+		).toBeNull();
+		const rows = await client`
+		select a.id as authorization_id, c.id as command_id, c.status, c.attempt_id, c.delivery_digest
+		from platform.connection_installation_authorizations a
+		left join platform.connection_installation_commands c on c.authorization_id=a.id and c.command='prepare'
+		where a.execution_id=${executionId}`;
+		expect(rows).toEqual([
+			{
+				authorization_id: original.authorizationId,
+				command_id: prepare.commandId,
+				status: "rejected",
+				attempt_id: null,
+				delivery_digest: null,
+			},
+		]);
+	},
+);
 
 it.each(["pod", "fence"] as const)(
 	"rejects a %s replacement between authorization and its first command claim",

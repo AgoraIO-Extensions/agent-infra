@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { FileProjectionV1Schema } from "@agent-infra/contracts/files";
 import {
 	type BrowserCapabilityAvailableV1,
 	type NativeMetadataCommandsProjectionV2,
 	type NativeMetadataProjectionV1,
 	type NativeMetadataSelectorV1,
+	RuntimeBrowserRequestEventV2Schema,
+	type RuntimeBrowserRequestV2,
 	RuntimeCapabilitiesV1Schema,
 	RuntimeDriverCommandV1Schema,
 	RuntimeDriverCommandV2Schema,
@@ -26,7 +29,15 @@ import {
 	RuntimeStatusV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { z } from "zod";
+import {
+	type BrowserFormReceipt,
+	creationReceipt,
+} from "./browser-form-submission.js";
 import type { BrowserHandoffRecordV1 } from "./browser-handoff.js";
+import {
+	type BrowserSessionFilesV1,
+	createBrowserSessionFilesV1,
+} from "./browser-session-files.js";
 import { createCodexBrowserToolDescriptorsV1 } from "./codex-browser-tools.js";
 import type {
 	RuntimeBrowserHandoffRequestV1,
@@ -101,6 +112,7 @@ import {
 	appendTurnOperationFactV1,
 	isTurnResultPublicationV1,
 	publishTurnOperationFactsV1,
+	sandboxLocalToolId,
 	settleTurnResultPublicationV1,
 	type TurnResultPublicationV1,
 } from "./turn-result-publication.js";
@@ -164,6 +176,7 @@ export interface SessionRuntimeDriverOptions {
 	readonly supportsInput?: (
 		input: Submit["input"],
 		nativeId?: string,
+		browser?: import("./driver.js").RuntimeBrowserExecutionContextV1,
 	) => boolean;
 	/**
 	 * #3225：标准模板（Pi、OpenCode）把附件物化到 Conversation 工作区并在原生输入后追加清单；
@@ -229,9 +242,26 @@ export interface NativeSessionOptions {
 	readonly notePendingCancellation?: () => Promise<void>;
 	admit: () => Promise<void>;
 	resolveModelCredential?: RuntimeModelCredentialResolver;
+	/** Time since this Turn's last model dispatch or saved output under its current grant. */
+	modelIdleMs?: () => number | undefined;
 	/** Request-local Browser context; never persisted or selected by native input. */
 	readonly browser?: import("./driver.js").RuntimeBrowserExecutionContextV1;
+	readonly browserFiles?: BrowserSessionFilesV1;
 	/** Request-local producer seam for adapter-owned model/tool operation facts. */
+	readonly waitForBrowserDecision?: (
+		confirmation: Extract<
+			RuntimeBrowserRequestV2,
+			{ type: "browser.side_effect" }
+		>["payload"],
+		signal: AbortSignal,
+	) => Promise<
+		RuntimeBrowserSideEffectConfirmationResultV1 & {
+			readonly fileSelectedLocally?: true;
+		}
+	>;
+	readonly recordBrowserEvent?: (
+		event: RuntimeBrowserRequestV2,
+	) => Promise<void>;
 	readonly recordOperationFact?: (
 		fact: RuntimeOperationFactV2,
 	) => Promise<void>;
@@ -267,9 +297,11 @@ export interface NativeSession {
 	 */
 	supportsImagePrompt?: boolean;
 	select(model: string, effort: string): Promise<void>;
-	prompt(
-		prompt: NativePromptV1,
-	): Promise<{ stopReason: string; checkpoint?: string }>;
+	prompt(prompt: NativePromptV1): Promise<{
+		stopReason: string;
+		checkpoint?: string;
+		resultAnswerText?: string;
+	}>;
 	reusable?(): boolean;
 	startTurn?(options: NativeSessionOptions): void;
 	/** Whether this native Session can be reused for the next request-local context. */
@@ -360,6 +392,13 @@ interface Turn {
 	events: RuntimeEvent[];
 	/** Durable metadata-only facts emitted by shared non-Codex operation adapters. */
 	operationFacts?: RuntimeOperationFactV2[];
+	browserDecisions?: {
+		subjectId: string;
+		binding: RuntimeBrowserSideEffectConfirmationRequestV1["binding"];
+		command: "confirm" | "reject" | "cancel";
+		receipt?: BrowserFormReceipt;
+		fileSelectedLocally?: true;
+	}[];
 	operationRef?: string;
 	attemptRef?: string;
 	/**
@@ -390,25 +429,20 @@ function appendUnknownOperationFacts(
 	const now = new Date().toISOString();
 	for (const fact of facts) {
 		if (fact.phase === "unknown") continue;
-		appendTurnOperationFactV1(
-			turn,
-			RuntimeOperationFactV2Schema.parse({
-				...fact,
-				phase: "unknown",
-				finishedAt: now,
-				...(fact.startedAt
-					? {
-							durationMs: Math.max(
-								0,
-								Date.parse(now) - Date.parse(fact.startedAt),
-							),
-						}
-					: {}),
-				failureCode: "recovery_unconfirmed",
-			}),
-			journal,
-			cursorPrefix,
-		);
+		const recovery: RuntimeOperationFactV2 = {
+			...fact,
+			phase: "unknown",
+			failureCode: "recovery_unconfirmed",
+		};
+		if (!sandboxLocalToolId(fact)) {
+			recovery.finishedAt = now;
+			if (fact.startedAt)
+				recovery.durationMs = Math.max(
+					0,
+					Date.parse(now) - Date.parse(fact.startedAt),
+				);
+		}
+		appendTurnOperationFactV1(turn, recovery, journal, cursorPrefix);
 	}
 }
 function hasUnknownStatusEvent(turn: Turn) {
@@ -548,6 +582,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		selector: "commands",
 		read: RuntimeNativeMetadataReadContextV1,
 	) => Promise<NativeMetadataCommandsProjectionV2>;
+	private readonly browserDecisions = new Map<
+		string,
+		(result: RuntimeBrowserSideEffectConfirmationResultV1) => void
+	>();
 	private constructor(
 		private readonly options: SessionRuntimeDriverOptions,
 		private readonly index: DurableJsonFile<Index>,
@@ -715,6 +753,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		file: DurableJsonFile<Session>,
 		executionId: string,
 		input: RuntimeOperationFactV2,
+		localTool = false,
 	): Promise<void> {
 		const fact = RuntimeOperationFactV2Schema.parse(input);
 		await file.update((state) => {
@@ -727,7 +766,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					"Runtime operation fact is no longer current",
 					409,
 				);
-			appendTurnOperationFactV1(turn, fact, state, this.options.cursorPrefix);
+			appendTurnOperationFactV1(
+				turn,
+				fact,
+				state,
+				this.options.cursorPrefix,
+				localTool,
+			);
 		});
 		for (const wake of this.waiters.get(file.read().binding.ref) ?? []) wake();
 	}
@@ -1101,6 +1146,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							!RuntimeEventSchema.safeParse(event).success ||
 							(event.schemaVersion === 2 &&
 								!RuntimeFileEventV2Schema.safeParse(event).success &&
+								!RuntimeBrowserRequestEventV2Schema.safeParse(event).success &&
 								!RuntimeEventV2Schema.safeParse(event).success) ||
 							event.executionId !== turn.executionId ||
 							event.cursor !== `${this.options.cursorPrefix}-${sequence}` ||
@@ -1125,21 +1171,26 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					}
 					const operationFacts = turn.operationFacts ?? [];
 					if (!Array.isArray(operationFacts)) unavailable();
-					const factKeys = new Set<string>();
 					const latestFacts = new Map<string, RuntimeOperationFactV2>();
 					for (const rawFact of operationFacts) {
 						const fact = RuntimeOperationFactV2Schema.parse(rawFact);
 						const key = JSON.stringify([fact.operationRef, fact.attemptRef]);
-						if (factKeys.has(key)) {
-							const previous = latestFacts.get(key);
+						const previous = latestFacts.get(key);
+						const localTool = sandboxLocalToolId(fact);
+						if (previous) {
 							if (
-								!previous ||
 								(previous.phase !== "intent" && previous.phase !== "started") ||
-								(fact.phase === "intent" && previous.phase !== "intent")
+								(fact.phase === "intent" && previous.phase !== "intent") ||
+								sandboxLocalToolId(previous) !== localTool ||
+								(localTool && fact.phase === "started")
 							)
 								unavailable();
-						} else if (fact.phase !== "intent") unavailable();
-						factKeys.add(key);
+						} else if (
+							fact.phase !== "intent" &&
+							!(localTool && fact.phase === "started")
+						) {
+							unavailable();
+						}
 						latestFacts.set(key, fact);
 					}
 					if (corrected) {
@@ -1688,7 +1739,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		await mkdir(workspace, { recursive: true, mode: 0o700 });
 		if ((await realpath(workspace)) !== workspace) unavailable();
 		const placed = await materializeSandboxAttachmentsV1({
-			root: this.options.path,
+			root: this.options.workspaceRoot ?? this.options.path,
 			workspace,
 			fileIds,
 			read: (fileId) => fileBridge.readInput(fileId),
@@ -1855,7 +1906,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			command.kind === "submit-turn" &&
-			this.options.supportsInput?.(commandInput, before.nativeId) === false
+			this.options.supportsInput?.(commandInput, before.nativeId, browser) ===
+				false
 		)
 			declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
 				new RuntimeHostError(
@@ -1957,6 +2009,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		let admitted: () => void = () => {};
 		const operationRef = randomUUID();
 		const attemptRef = randomUUID();
+		let modelAccess:
+			| { revalidate: () => void; lastProgress: number }
+			| undefined;
 		const resolveModelCredential = this.options.authorizeModelAction
 			? async () => {
 					const turn = file
@@ -1979,6 +2034,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					);
 					const fact = active[0];
 					if (active.length !== 1 || !fact) runtimeAuthorizationDenied();
+					modelAccess = undefined;
 					const authorized = await this.options.authorizeModelAction?.({
 						kind: "model",
 						nativeSessionRef: ref,
@@ -1989,6 +2045,11 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					});
 					if (!authorized?.relayKey)
 						throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					if (authorized.revalidate)
+						modelAccess = {
+							revalidate: authorized.revalidate,
+							lastProgress: performance.now(),
+						};
 					return authorized.relayKey;
 				}
 			: undefined;
@@ -2119,10 +2180,135 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						}
 					}
 				},
-				...(resolveModelCredential ? { resolveModelCredential } : {}),
+				...(resolveModelCredential
+					? {
+							resolveModelCredential,
+							modelIdleMs: () => {
+								if (
+									!modelAccess ||
+									this.closed ||
+									unknownHold ||
+									unknownMarking
+								)
+									return;
+								try {
+									modelAccess.revalidate();
+									return performance.now() - modelAccess.lastProgress;
+								} catch {
+									return;
+								}
+							},
+						}
+					: {}),
 				...(browser ? { browser } : {}),
+				waitForBrowserDecision: async (confirmation, signal) => {
+					const key = confirmation.confirmationId;
+					const wait =
+						Promise.withResolvers<RuntimeBrowserSideEffectConfirmationResultV1>();
+					const timeout = Math.min(
+						Math.max(Date.parse(confirmation.expiresAt) - Date.now(), 0),
+						300_000,
+					);
+					const end = () =>
+						wait.resolve({
+							actionId: confirmation.binding.actionId,
+							operationRef: confirmation.binding.operationRef,
+							attemptRef: confirmation.binding.attemptRef,
+							phase: "failed",
+							failureCode: "BROWSER_CONFIRMATION_EXPIRED",
+						});
+					const timer = setTimeout(end, timeout);
+					this.browserDecisions.set(key, wait.resolve);
+					signal.addEventListener("abort", end, { once: true });
+					try {
+						signal.throwIfAborted();
+						await sessionOptions.recordBrowserEvent?.({
+							type: "browser.side_effect",
+							payload: confirmation,
+						});
+						const decision = await wait.promise;
+						if (
+							confirmation.operation !== "upload" ||
+							decision.phase !== "completed" ||
+							decision.failureCode
+						)
+							return decision;
+						const selection = file
+							.read()
+							.turns.find((turn) => turn.executionId === command.executionId)
+							?.browserDecisions?.find(
+								(item) => item.binding.confirmationId === key,
+							);
+						return selection?.fileSelectedLocally
+							? { ...decision, fileSelectedLocally: true }
+							: decision;
+					} finally {
+						clearTimeout(timer);
+						signal.removeEventListener("abort", end);
+						this.browserDecisions.delete(key);
+					}
+				},
+				...(browser && fileBridge
+					? {
+							browserFiles: createBrowserSessionFilesV1(
+								fileBridge,
+								commandInput.attachments,
+								(receipt) => this.recordResultFile(command, receipt),
+							),
+						}
+					: {}),
+				recordBrowserEvent: async (event) => {
+					if (
+						this.closed ||
+						!dispatched ||
+						unknownHold ||
+						unknownMarking ||
+						!browser ||
+						browser.isCurrent?.() === false
+					)
+						unavailable();
+					await file.update((state) => {
+						const turn = state.turns.find(
+							(entry) => entry.executionId === command.executionId,
+						);
+						if (!turn || terminal(turn.status) || turn.unknownHold)
+							unavailable();
+						const binding = event.payload.binding;
+						if (
+							!browser.principal ||
+							binding.subjectId !== browser.principal.id ||
+							binding.agentId !== browser.binding.agentId ||
+							binding.conversationId !== browser.binding.conversationId ||
+							binding.executionId !== command.executionId ||
+							binding.capabilityVersion !== browser.capabilityVersion ||
+							binding.capabilityRevision !== browser.capabilityVersion ||
+							binding.sessionGeneration !== browser.binding.sessionGeneration ||
+							binding.resourceFence !== browser.binding.resourceFence ||
+							binding.workloadRevision !== browser.binding.workloadRevision ||
+							binding.imageDigest !== browser.binding.imageDigest
+						)
+							unavailable();
+						const next = RuntimeBrowserRequestEventV2Schema.parse({
+							...event,
+							schemaVersion: 2,
+							adapterEventKey: randomUUID(),
+							executionId: command.executionId,
+							cursor: this.options.cursorPrefix + "-" + (state.sequence + 1),
+							occurredAt: new Date().toISOString(),
+						});
+						state.sequence++;
+						turn.events.push(next);
+					});
+					for (const wake of this.waiters.get(file.read().binding.ref) ?? [])
+						wake();
+				},
 				recordOperationFact: async (fact) => {
-					await this.recordFact(file, command.executionId, fact);
+					await this.recordFact(
+						file,
+						command.executionId,
+						fact,
+						!!sandboxLocalToolId(fact),
+					);
 					if (
 						fact.kind === "model" &&
 						["intent", "started"].includes(fact.phase)
@@ -2200,7 +2386,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							?.status !== "running"
 					)
 						await this.status(file, command.executionId, "running");
-					if (event) await this.event(file, command.executionId, event);
+					if (event) {
+						await this.event(file, command.executionId, event);
+						if (modelAccess) modelAccess.lastProgress = performance.now();
+					}
 					admitted();
 				},
 				updateBatch: async (events) => {
@@ -2260,6 +2449,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							);
 						}
 					});
+					if (modelAccess) modelAccess.lastProgress = performance.now();
 					for (const wake of this.waiters.get(file.read().binding.ref) ?? [])
 						wake();
 					admitted();
@@ -2771,7 +2961,11 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			| undefined,
 		workspace: string,
 		blocks: readonly SandboxResultBlockV1[],
-		response: { readonly stopReason: string; readonly checkpoint?: string },
+		response: {
+			readonly stopReason: string;
+			readonly checkpoint?: string;
+			readonly resultAnswerText?: string;
+		},
 	) {
 		const current = () =>
 			file
@@ -2781,7 +2975,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		if (turn?.status !== "running" || turn.unknownHold) return;
 		const { plan, images } = planSandboxResultsV1({
 			...(this.options.sandboxReferences
-				? { text: sandboxResultAnswerText(turn.events) }
+				? {
+						text:
+							response.resultAnswerText ?? sandboxResultAnswerText(turn.events),
+					}
 				: {}),
 			blocks,
 			workspaceRoot: workspace,
@@ -3608,12 +3805,138 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					runtime: request.runtime,
 				});
 			case "revoke":
-				handoff.assertBinding(request.runtime);
-				return handoff.revoke(request.reason);
+				return handoff.revokeRequest(
+					request.handoffId,
+					request.runtime,
+					request.reason,
+				);
 			case "browser-crashed":
 				handoff.assertBinding(request.runtime);
 				return handoff.markBrowserCrashed();
 		}
+	}
+
+	/** Only query the resource identified by the original accepted POST. */
+	async queryBrowserSideEffect(
+		ref: string,
+		executionId: string,
+		request: RuntimeBrowserSideEffectConfirmationRequestV1,
+		context: import("./driver.js").RuntimeDriverExecutionContextV1,
+		signal: AbortSignal,
+	): Promise<RuntimeBrowserSideEffectConfirmationResultV1> {
+		const { binding } = request;
+		const result = {
+			actionId: binding.actionId,
+			operationRef: binding.operationRef,
+			attemptRef: binding.attemptRef,
+		};
+		const browser = context.browser;
+		if (
+			!browser ||
+			!browser.principal ||
+			browser.isCurrent?.() === false ||
+			browser.binding.agentId !== binding.agentId ||
+			browser.binding.conversationId !== binding.conversationId ||
+			browser.binding.sessionGeneration !== binding.sessionGeneration ||
+			browser.binding.resourceFence !== binding.resourceFence ||
+			browser.binding.workloadRevision !== binding.workloadRevision ||
+			browser.binding.imageDigest !== binding.imageDigest ||
+			browser.capabilityVersion !== binding.capabilityVersion ||
+			binding.executionId !== executionId
+		)
+			unavailable();
+		const owner = this.index
+			.read()
+			.sessions.find(
+				(session) =>
+					session.ref === ref &&
+					session.agentId === binding.agentId &&
+					session.conversationId === binding.conversationId &&
+					session.sessionGeneration === binding.sessionGeneration,
+			);
+		if (!owner || this.cancelled(ref)) unavailable();
+		const existing = this.files.get(ref);
+		let state: Session;
+		if (existing) state = (await existing).read();
+		else {
+			// Read the last atomic commit without opening the native SDK or mutating the Session recovery cache.
+			const directory = join(this.options.path, ref);
+			const path = join(directory, "state.json");
+			if (
+				(await realpath(directory)) !== directory ||
+				!(await lstat(path)).isFile()
+			)
+				unavailable();
+			state = JSON.parse(await readFile(path, "utf8")) as Session;
+			if (
+				state.schemaVersion !== 1 ||
+				!isDeepStrictEqual(state.binding, owner) ||
+				!Array.isArray(state.turns)
+			)
+				unavailable();
+		}
+		const turn = state.turns.find((item) => item.executionId === executionId);
+		const original = turn?.events.find(
+			(event) =>
+				event.type === "browser.side_effect" &&
+				event.payload.confirmationId === binding.confirmationId,
+		);
+		if (
+			!original ||
+			original.type !== "browser.side_effect" ||
+			!RuntimeBrowserRequestEventV2Schema.safeParse(original).success
+		)
+			return { ...result, phase: "unknown" };
+		const {
+			subjectId,
+			capabilityRevision: _,
+			...originalBinding
+		} = original.payload.binding;
+		if (
+			subjectId !== browser.principal.id ||
+			!isDeepStrictEqual(originalBinding, binding)
+		)
+			unavailable();
+		const decision = turn?.browserDecisions?.find(
+			(item) =>
+				item.subjectId === subjectId &&
+				isDeepStrictEqual(item.binding, binding),
+		);
+		if (!decision || decision.command !== request.command || state.cancelled)
+			return { ...result, phase: "unknown" };
+		if (decision.command !== "confirm")
+			return {
+				...result,
+				phase: "completed",
+				failureCode:
+					decision.command === "cancel"
+						? "BROWSER_SIDE_EFFECT_CANCELLED"
+						: "BROWSER_SIDE_EFFECT_REJECTED",
+			};
+		signal.throwIfAborted();
+		if (
+			original.payload.operation === "upload" &&
+			decision.fileSelectedLocally &&
+			!decision.receipt
+		)
+			return { ...result, phase: "completed" };
+		request.revalidate?.();
+		const receipt = decision.receipt;
+		if (
+			!receipt ||
+			!creationReceipt(
+				original.payload.targetOrigin,
+				201,
+				receipt.location,
+				receipt.etag,
+			)
+		)
+			return { ...result, phase: "unknown" };
+		const verified =
+			decision.receipt &&
+			(await browser.verifyFormReceipt?.(decision.receipt, signal));
+		if (browser.isCurrent?.() === false || signal.aborted) unavailable();
+		return { ...result, phase: verified ? "completed" : "unknown" };
 	}
 
 	/** Execute Browser side-effect confirmation through the existing controller. */
@@ -3655,7 +3978,117 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		)
 			unavailable();
 		browser.handoff?.controller.assertAgentAccess();
-		return browser.executeSideEffect(request, signal);
+		// Pi issues an original request event before exposing the decision. Older adapters retain their controller contract.
+		const original = turn.events?.find(
+			(event) =>
+				event.type === "browser.side_effect" &&
+				event.payload.confirmationId === request.binding.confirmationId,
+		);
+		if (!original || original.type !== "browser.side_effect")
+			return browser.executeSideEffect(request, signal);
+		const {
+			subjectId,
+			capabilityRevision: _,
+			...originalBinding
+		} = original.payload.binding;
+		if (
+			browser.principal?.id !== subjectId ||
+			browser.isCurrent?.() === false ||
+			!isDeepStrictEqual(originalBinding, request.binding)
+		)
+			unavailable();
+		let fresh = false;
+		await file.update((current) => {
+			const active = current.turns.find(
+				(item) => item.executionId === executionId,
+			);
+			if (
+				!active ||
+				current.cancelled ||
+				terminal(active.status) ||
+				active.unknownHold
+			)
+				unavailable();
+			active.browserDecisions ??= [];
+			if (
+				active.browserDecisions.some(
+					(item) =>
+						item.binding.confirmationId === request.binding.confirmationId,
+				)
+			)
+				return;
+			if (Date.parse(original.payload.expiresAt) <= Date.now()) unavailable();
+			active.browserDecisions.push({
+				subjectId,
+				binding: request.binding,
+				command: request.command,
+			});
+			fresh = true;
+		});
+		if (!fresh)
+			return this.queryBrowserSideEffect(
+				nativeSessionRef,
+				executionId,
+				request,
+				context,
+				signal,
+			);
+		const recordEvidence = (
+			evidence: { receipt: BrowserFormReceipt } | { fileSelectedLocally: true },
+		) =>
+			file.update((current) => {
+				const active = current.turns.find(
+					(item) => item.executionId === executionId,
+				);
+				const decision = active?.browserDecisions?.find(
+					(item) =>
+						item.subjectId === subjectId &&
+						isDeepStrictEqual(item.binding, request.binding),
+				);
+				if (!decision || decision.command !== "confirm") unavailable();
+				if ("receipt" in evidence) {
+					if (
+						decision.fileSelectedLocally ||
+						(decision.receipt &&
+							!isDeepStrictEqual(decision.receipt, evidence.receipt))
+					)
+						unavailable();
+					decision.receipt = evidence.receipt;
+				} else {
+					if (original.payload.operation !== "upload" || decision.receipt)
+						unavailable();
+					decision.fileSelectedLocally = true;
+				}
+			});
+		let result: RuntimeBrowserSideEffectConfirmationResultV1;
+		try {
+			result = await browser.executeSideEffect(
+				{
+					...request,
+					observeReceipt: (receipt) => recordEvidence({ receipt }),
+					observeFileSelection: () =>
+						recordEvidence({ fileSelectedLocally: true }),
+				},
+				signal,
+			);
+			if (request.command === "confirm" && result.phase === "completed")
+				result = await this.queryBrowserSideEffect(
+					nativeSessionRef,
+					executionId,
+					request,
+					context,
+					signal,
+				);
+		} catch {
+			result = {
+				actionId: request.binding.actionId,
+				operationRef: request.binding.operationRef,
+				attemptRef: request.binding.attemptRef,
+				phase: "unknown",
+			};
+		}
+		this.browserDecisions.get(request.binding.confirmationId)?.(result);
+		return result;
 	}
 
 	/** Return bounded Browser descriptors from the deployment-owned projection. */

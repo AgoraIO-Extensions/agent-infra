@@ -2185,6 +2185,97 @@ function isAgentLifecycleAcceptedResponseOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// V3 adds two projections and its own GET. Every previous path and schema still has to match.
+function isTemplateBrowserReleaseDirectoryAddition(previous, current) {
+	const path = "/api/v3/deployment/configuration";
+	const names = [
+		"DeploymentConfigurationProjectionV3",
+		"DeploymentTemplateBrowserV1",
+	];
+	if (
+		previous.paths?.[path] !== undefined ||
+		names.some((name) => previous.components?.schemas?.[name] !== undefined)
+	)
+		return false;
+	const addition = {
+		paths: { [path]: current.paths?.[path] },
+		schemas: Object.fromEntries(
+			names.map((name) => [name, current.components?.schemas?.[name]]),
+		),
+	};
+	if (
+		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
+		"10e98dac8ce081c4b6fb44d8b572fed35717ee465920cf12463a5ef11f663aa0"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path];
+	for (const name of names) delete normalized.components.schemas[name];
+	return sameValue(previous, normalized);
+}
+
+function normalizeTemplateBrowserReleaseDirectoryAddition(previous, current) {
+	const path = "/api/v3/deployment/configuration";
+	const names = [
+		"DeploymentConfigurationProjectionV3",
+		"DeploymentTemplateBrowserV1",
+	];
+	if (
+		previous.paths?.[path] === undefined &&
+		current.paths?.[path] !== undefined &&
+		names.every((name) =>
+			sameValue(
+				previous.components?.schemas?.[name],
+				current.components?.schemas?.[name],
+			),
+		) &&
+		createHash("sha256")
+			.update(JSON.stringify(current.paths[path]))
+			.digest("hex") ===
+			"88512782a4a9e3bedddcfad344563a96bdc315163a01a4420887c3256e3c5af7"
+	) {
+		const normalized = structuredClone(current);
+		delete normalized.paths[path];
+		const previousSchema = previous.components?.schemas?.[names[0]];
+		const normalizedSchema = normalized.components?.schemas?.[names[0]];
+		for (const property of [
+			"multiServiceResourceCap",
+			"multiServiceResourceDefaultProfileRef",
+			"multiServiceResourceProfiles",
+			"multiServiceResourceProfilesSource",
+		]) {
+			if (
+				previousSchema?.properties?.[property] === undefined &&
+				normalizedSchema?.properties?.[property] !== undefined
+			)
+				delete normalizedSchema.properties[property];
+		}
+		return normalized;
+	}
+	if (
+		previous.paths?.[path] !== undefined ||
+		names.some((name) => previous.components?.schemas?.[name] !== undefined) ||
+		current.paths?.[path] === undefined ||
+		names.some((name) => current.components?.schemas?.[name] === undefined)
+	)
+		return current;
+	const addition = {
+		paths: { [path]: current.paths[path] },
+		schemas: Object.fromEntries(
+			names.map((name) => [name, current.components.schemas[name]]),
+		),
+	};
+	if (
+		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
+		"10e98dac8ce081c4b6fb44d8b572fed35717ee465920cf12463a5ef11f663aa0"
+	)
+		return current;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path];
+	for (const name of names) delete normalized.components.schemas[name];
+	return normalized;
+}
+
 // #796 exposes deployment-owned, credential-free choices to the Web client.
 function isDeploymentConfigurationV2OpenApiAddition(previous, current) {
 	const path = "/api/v2/deployment/configuration";
@@ -2226,17 +2317,28 @@ function isMultiServiceResourceProfileOpenApiAddition(previous, current) {
 	const normalized = structuredClone(current);
 	let changed = false;
 	const schemas = normalized.components?.schemas ?? {};
-	for (const schema of Object.values(schemas)) {
-		if (schema?.properties?.services !== undefined) {
+	for (const [name, schema] of Object.entries(schemas)) {
+		const previousSchema = previous.components?.schemas?.[name];
+		if (
+			schema?.properties?.services !== undefined &&
+			previousSchema?.properties?.services === undefined
+		) {
 			delete schema.properties.services;
 			changed = true;
 		}
-		if (schema?.properties?.multiServiceResourceCap !== undefined) {
-			delete schema.properties.multiServiceResourceCap;
-			delete schema.properties.multiServiceResourceDefaultProfileRef;
-			delete schema.properties.multiServiceResourceProfiles;
-			delete schema.properties.multiServiceResourceProfilesSource;
-			changed = true;
+		for (const property of [
+			"multiServiceResourceCap",
+			"multiServiceResourceDefaultProfileRef",
+			"multiServiceResourceProfiles",
+			"multiServiceResourceProfilesSource",
+		]) {
+			if (
+				schema?.properties?.[property] !== undefined &&
+				previousSchema?.properties?.[property] === undefined
+			) {
+				delete schema.properties[property];
+				changed = true;
+			}
 		}
 	}
 	return (
@@ -6113,6 +6215,34 @@ function isCorePodAdmissionOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// #4629 adds the same optional release scope to the readiness request, claims and response.
+function isBrowserReleaseReadinessAddition(previous, current) {
+	const normalized = structuredClone(current);
+	for (const name of [
+		"WorkloadReadinessRequestV1",
+		"WorkloadReadinessGrantClaimsV1",
+		"WorkloadReadinessResponseV1",
+	]) {
+		const properties = normalized.components?.schemas?.[name]?.properties;
+		if (
+			!properties?.browserRelease ||
+			previous.components?.schemas?.[name]?.properties?.browserRelease !==
+				undefined
+		)
+			return false;
+		const digest = createHash("sha256")
+			.update(JSON.stringify(properties.browserRelease))
+			.digest("hex");
+		if (
+			digest !==
+			"9e27dada3e9195b830fa74cdf520f1d5866ebb04decb88b68b8ba08731f316e2"
+		)
+			return false;
+		delete properties.browserRelease;
+	}
+	return sameValue(previous, normalized);
+}
+
 // #1717 delivers the optional, signed Browser declaration/probe facts through
 // the existing readiness and Runtime capability contracts. The fields are
 // additive and remain optional when Browser is absent; no existing operation,
@@ -7952,7 +8082,95 @@ function normalizeNativeCapabilityLookupAddition(previous, current) {
 	return normalized;
 }
 
+// #4627 adds a single reviewed Pilot operation alongside earlier approved additions.
+function normalizeBrowserHandoffPageAddition(previous, current) {
+	const path =
+		"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page";
+	const operation = current.paths?.[path];
+	if (
+		current.openapi !== "3.1.0" ||
+		previous.openapi !== current.openapi ||
+		!isDeepStrictEqual(previous.info, current.info) ||
+		current.info?.title !== "Agent Infra Pilot Browser API" ||
+		current.info.version !== "1.0.0" ||
+		previous.paths?.[path] !== undefined ||
+		!operation ||
+		sandboxDigest(operation) !==
+			"8a6c3a33e4ab3edd1f7cd360e038cd24ff7da25d102c8bd090849a6d98d11864"
+	)
+		return current;
+	const paths = { ...current.paths };
+	delete paths[path];
+	return { ...current, paths };
+}
+
+// #4627/#4628 add scoped controls to existing Runtime V3 operations.
+function isSessionBrowserControlAddition(previous, current) {
+	if (
+		current.openapi !== "3.1.0" ||
+		previous.openapi !== current.openapi ||
+		!isDeepStrictEqual(previous.info, current.info) ||
+		current.info?.title !== "Agent Infra RuntimeHost Contract" ||
+		current.info.version !== "3.0.0"
+	)
+		return false;
+	const schemas = { ...current.components?.schemas };
+	for (const group of [
+		{
+			// The original V3 form and the page-capable form both allow legacy unscoped revoke data.
+			names: [
+				"RuntimeBrowserHandoffRequestV3",
+				"RuntimeBrowserHandoffResponseV3",
+			],
+			before: [
+				"2d05da302f1cd70368399ddd0c876349056208c691e0966cd503b143c998b6fe",
+				"c08c6b93473109c31c745d3805e1312b4cbe168cc828b2e0a629c7428e1f493b",
+			],
+			after: "67cac5d21c6ca73f21b9ebbcdb626ca0ef5cda964ace7c93bd715b6750fcd8fa",
+		},
+		{
+			// Pin the event union together with its referenced component and the optional verifyOnly command.
+			names: [
+				"RuntimeEvent",
+				"RuntimeBrowserRequestEventV2",
+				"RuntimeBrowserSideEffectConfirmationRequestV3",
+			],
+			before: [
+				"d7a0bec5aec9e7df0e817128c3b59ee4801410de8265eadf6181520bbc069f9b",
+			],
+			after: "0a308bf2b41e1d11ca556310fb36136128926d5913a48b0501a8be65070b1370",
+		},
+	]) {
+		const before = group.names.map(
+			(name) => previous.components?.schemas?.[name],
+		);
+		const after = group.names.map((name) => schemas[name]);
+		if (isDeepStrictEqual(before, after)) continue;
+		if (
+			!group.before.includes(sandboxDigest(before)) ||
+			sandboxDigest(after) !== group.after
+		)
+			return false;
+		for (const [index, name] of group.names.entries()) {
+			if (before[index] === undefined) delete schemas[name];
+			else schemas[name] = before[index];
+		}
+	}
+	return isDeepStrictEqual(previous, {
+		...current,
+		components: { ...current.components, schemas },
+	});
+}
+
 function evaluateBreakingChanges(originalPrevious, originalCurrent) {
+	const beforePage = normalizeBrowserHandoffPageAddition(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (beforePage !== originalCurrent)
+		return findBreakingChanges(originalPrevious, beforePage);
+	if (isSessionBrowserControlAddition(originalPrevious, originalCurrent))
+		return [];
 	if (
 		originalPrevious.info?.title === "Agent Infra Pilot Browser Audit API" &&
 		originalCurrent.info?.title === originalPrevious.info.title &&
@@ -7964,7 +8182,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		const before = originalPrevious.paths?.[path]?.post?.responses?.["409"];
 		const after = originalCurrent.paths?.[path]?.post?.responses?.["409"];
 		if (before !== undefined || after !== undefined) {
-			const reviewed = {
+			const original = {
 				description:
 					"Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
 				content: {
@@ -7973,11 +8191,30 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 					},
 				},
 			};
+			const reviewed = {
+				...original,
+				description:
+					"Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)",
+				headers: {
+					"x-connection-installation-refusal-reason": {
+						required: false,
+						schema: { type: "string", enum: ["unsupported_session"] },
+					},
+				},
+			};
+			const revisions = [undefined, original, reviewed];
+			const previousRevision = revisions.findIndex((value) =>
+				isDeepStrictEqual(before, value),
+			);
+			const currentRevision = revisions.findIndex((value) =>
+				isDeepStrictEqual(after, value),
+			);
 			if (
 				originalPrevious.openapi !== "3.1.0" ||
 				originalCurrent.openapi !== "3.1.0" ||
-				!isDeepStrictEqual(after, reviewed) ||
-				(before !== undefined && !isDeepStrictEqual(before, reviewed))
+				previousRevision < 0 ||
+				currentRevision < 1 ||
+				currentRevision < previousRevision
 			)
 				return [
 					"removed or changed Connection installation begin conflict response",
@@ -8418,6 +8655,10 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		}
 		if (isA2ParallelModelConfigurationOpenApiAddition(previous, current))
 			return changes;
+		current = normalizeTemplateBrowserReleaseDirectoryAddition(
+			previous,
+			current,
+		);
 		if (isApplicationModelCandidates3146OpenApiAddition(previous, current)) {
 			current = structuredClone(current);
 			delete current.paths["/api/v2/agent-applications/model-candidates"];
@@ -8451,6 +8692,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isRuntimeSkillReadGrantCommandOpenApiAddition(previous, current) &&
 			!isCorePodAdmissionOpenApiAddition(previous, current) &&
 			!isRuntimeBrowserEvidenceOpenApiAddition(previous, current) &&
+			!isBrowserReleaseReadinessAddition(previous, current) &&
 			!isRuntimeBrowserOperationFactOpenApiAddition(previous, current) &&
 			!isLocalToolBoundaryOpenApiAddition(previous, current) &&
 			!isRuntimeBrowserWorkloadIdentityOpenApiAddition(previous, current) &&
@@ -8474,6 +8716,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isAgentLifecycleV2OpenApiAddition(previous, current) &&
 			!isCustomManifestLifecycleCommandOpenApiAddition(previous, current) &&
 			!isDeploymentConfigurationV2OpenApiAddition(previous, current) &&
+			!isTemplateBrowserReleaseDirectoryAddition(previous, current) &&
 			!isMultiServiceResourceProfileOpenApiAddition(previous, current) &&
 			!isTemplateReadinessV2OpenApiAddition(previous, current) &&
 			!isAgentOwnerScopeOpenApiAddition(previous, current) &&

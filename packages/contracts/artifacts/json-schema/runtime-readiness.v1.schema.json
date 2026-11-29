@@ -233,6 +233,46 @@
           ],
           "type": "object"
         },
+        "browserRelease": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "candidateUserId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "standard",
+                  "type": "string"
+                },
+                "validUntil": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "validUntil"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "custom",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "expiresAt": {
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991,
@@ -523,6 +563,46 @@
           ],
           "type": "object"
         },
+        "browserRelease": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "candidateUserId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "standard",
+                  "type": "string"
+                },
+                "validUntil": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "validUntil"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "custom",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "fence": {
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991,
@@ -784,6 +864,46 @@
             "policy"
           ],
           "type": "object"
+        },
+        "browserRelease": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "candidateUserId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "standard",
+                  "type": "string"
+                },
+                "validUntil": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "validUntil"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "custom",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "capabilities": {
           "additionalProperties": false,

@@ -205,6 +205,177 @@ afterAll(async () => {
 	await db?.stop();
 });
 
+it("preserves personal WeCom authority and hides revoked replies", async () => {
+	const agentId = "personal_wecom_gate_agent";
+	const ownerId = "personal_wecom_gate_owner";
+	const serviceId = "personal_wecom_gate_service";
+	const botId = "personal_wecom_gate_bot";
+	const holderId = "personal_wecom_gate_worker";
+	const personalConfiguration = { ...configuration, agentId };
+	await sql`insert into platform.agents (id,current_configuration_revision,authorization_revision)
+		values (${agentId},1,'personal-authorization-1')`;
+	await sql`insert into platform.agent_applications
+		(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence)
+		values (${`${agentId}-application`},${agentId},${ownerId},'Personal fixture','Personal fixture','available','personal-trace','personal-request',now(),1,1,'starting','running',1,1)`;
+	await sql`insert into platform.agent_owners (agent_id,owner_id,created_at)
+		values (${agentId},${ownerId},now())`;
+	await sql`insert into platform.agent_availability (agent_id,target_type,target_id)
+		values (${agentId},'user',${ownerId})`;
+	await sql`insert into platform.agent_configuration_revisions
+		(agent_id,revision,source_reference,configuration,created_at)
+		values (${agentId},1,'personal-fixture',${sql.json(personalConfiguration)},now())`;
+	await sql`insert into platform.external_services (id,revision,active,verified)
+		values (${serviceId},1,1,1)`;
+	await sql`insert into platform.external_service_versions
+		(id,revision,url,credential,runtime_discovery)
+		values (${serviceId},1,'https://personal-fixture.invalid','{}',true)`;
+	await sql`insert into platform.agent_personal_runtime_bindings
+		(agent_id,revision,owner_id,service_id,target)
+		values (${agentId},1,${ownerId},${serviceId},${sql.json({ deviceRef: "personal-device", runtimeRef: "personal-runtime" })})`;
+	await sql`insert into platform.wecom_connections
+		(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+		values (${botId},${agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+	const personalStore = new PostgresWecomChannelV1({
+		...db,
+		userDirectory: fixtureUserDirectory,
+		identity: fixtureIdentity,
+		connectionHolderId: holderId,
+	});
+	try {
+		await expect(
+			personalStore.readAuthorityState(agentId),
+		).resolves.toMatchObject({
+			personalRuntime: true,
+			management: { serviceAvailability: "starting", desiredState: "running" },
+		});
+		const authorization = createWecomAuthorizationV1({
+			identity: fixtureIdentity,
+			state: personalStore,
+		});
+		const dm = {
+			...message,
+			agentId,
+			providerId: botId,
+			senderId: ownerId,
+			peerId: ownerId,
+			conversationType: "single" as const,
+		};
+		const producer = createWecomChannelV1({
+			store: personalStore,
+			authorization,
+		});
+		const fence = { botId, holderId, fence: 1 };
+		await expect(
+			producer.receive({ ...dm, conversationType: "group" }, fence),
+		).resolves.toMatchObject({ outcome: "denied" });
+		await expect(
+			producer.receive({ ...dm, senderId: "another_employee" }, fence),
+		).resolves.toMatchObject({ outcome: "denied" });
+		const auth = await authorization.authorize(dm);
+		if (auth.outcome !== "allowed") throw new Error("Expected owner authority");
+
+		async function accept(threadId: string) {
+			const result = await producer.receive(
+				{ ...dm, threadId, eventId: threadId },
+				fence,
+			);
+			if (result.outcome !== "accepted" || !result.receipt.executionId)
+				throw new Error("Expected personal execution");
+			return result.receipt;
+		}
+		const pending = await accept("personal-progress");
+		await sql`update platform.conversation_executions set status='processing',task_wait_order=1,
+			task_wait_deadline=now()+interval '5 minutes' where execution_id=${pending.executionId}`;
+		const [candidate] = await personalStore.progressCandidates();
+		if (candidate?.receiptId !== pending.receiptId)
+			throw new Error("Expected progress");
+		expect(await personalStore.progressSnapshot(candidate)).not.toBeNull();
+		expect(await personalStore.reserveStreamFrame(candidate)).toBe(1);
+		const otherScope = { ...candidate.scope, peerId: "another_peer" };
+		expect(
+			await personalStore.reserveStreamFrame({
+				...candidate,
+				scope: otherScope,
+			}),
+		).toBeNull();
+		expect(
+			await personalStore.reserveStreamFrame({
+				...candidate,
+				actorId: "another_employee",
+			}),
+		).toBeNull();
+		expect(await personalStore.listQueueNotices()).toContainEqual(
+			expect.objectContaining({ receiptId: pending.receiptId }),
+		);
+
+		async function claimCompleted(threadId: string) {
+			const receipt = await accept(threadId);
+			await completeWecomExecutionFixture(sql, receipt.executionId);
+			const claim = await personalStore.claim();
+			if (claim?.receiptId !== receipt.receiptId)
+				throw new Error("Expected completed owner receipt");
+			return claim;
+		}
+		const sending = await claimCompleted("personal-media");
+		expect(
+			await personalStore.prepare(
+				{ ...sending, scope: otherScope },
+				auth.authority,
+			),
+		).toBe(false);
+		expect(
+			await personalStore.prepare(sending, {
+				...auth.authority,
+				actor: { ...auth.authority.actor, actorId: "another_employee" },
+			}),
+		).toBe(false);
+		expect(await personalStore.prepare(sending, auth.authority)).toBe(true);
+		// Seed the durable file intents that the send worker resumes after preparation.
+		await sql`insert into platform.wecom_receipt_media(receipt_id,ordinal,file_id,kind,status,created_at,updated_at)
+			values (${sending.receiptId},0,'personal-file-0','file','pending',now(),now()),
+				(${sending.receiptId},1,'personal-file-1','file','pending',now(),now())`;
+		expect(
+			await personalStore.progressMedia(
+				{ ...sending, actorId: "another_employee" },
+				0,
+				"sending",
+			),
+		).toBe(false);
+		expect(
+			await personalStore.progressMedia(
+				{ ...sending, scope: otherScope },
+				0,
+				"sending",
+			),
+		).toBe(false);
+		expect(await personalStore.progressMedia(sending, 0, "sending")).toBe(true);
+		const awaitingSend = await claimCompleted("personal-awaiting-send");
+
+		await sql`update platform.agent_personal_runtime_bindings
+			set revision=2,owner_id=null,service_id=null,target=null where agent_id=${agentId}`;
+		expect(await personalStore.progressCandidates()).toEqual([]);
+		expect(await personalStore.progressSnapshot(candidate)).toBeNull();
+		expect(await personalStore.reserveStreamFrame(candidate)).toBeNull();
+		expect(await personalStore.listQueueNotices()).toEqual([]);
+		expect(await personalStore.prepare(awaitingSend, auth.authority)).toBe(
+			false,
+		);
+		expect(await personalStore.progressMedia(sending, 1, "sending")).toBe(
+			false,
+		);
+		expect(await mediaRows(sending.receiptId)).toMatchObject([
+			{ status: "sending" },
+			{ status: "pending" },
+		]);
+		await completeWecomExecutionFixture(sql, pending.executionId);
+		expect(await personalStore.claim()).toBeNull();
+	} finally {
+		await personalStore.close();
+		await sql`update platform.wecom_receipts set delivery_status='abandoned',lease_until=null
+			where scope->>'agentId'=${agentId}`;
+	}
+});
+
 it("requires a trusted identity provider before opening the WeCom Store", () => {
 	expect(
 		() =>
@@ -3287,6 +3458,7 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 			// 有效期只剩最后 30 秒：交给终态回复定稿，不再列出。
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '29 seconds' where id=${receipt.receiptId}`;
 			expect(await owner.progressCandidates()).toEqual([]);
+			expect(await owner.reserveStreamFrame(changed)).toBeNull();
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '5 minutes' where id=${receipt.receiptId}`;
 			// 持有者切换：旧持有者的迟到帧不被采用，新持有者重投改绑后从已持久的序号之后继续。
 			await sql`update platform.wecom_connections set holder_id='progress-other',fence=31 where bot_id=${message.providerId}`;
@@ -3310,12 +3482,40 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 			// 进入终态回复后不再发进度帧。
 			await completeWecomExecutionFixture(sql, receipt.executionId);
 			expect(await other.progressCandidates()).toEqual([]);
+			expect(await other.reserveStreamFrame(rebound)).toBeNull();
 			const terminal = await other.claim();
 			expect(terminal?.receiptId).toBe(receipt.receiptId);
 			expect(await other.reserveStreamFrame(rebound)).toBeNull();
 			const [persisted] =
 				await sql`select stream_frame_seq from platform.wecom_receipts where id=${receipt.receiptId}`;
 			expect(persisted?.stream_frame_seq).toBe(3);
+
+			const cancelled = await accepted("cancelled_progress_sender", other, {
+				...fence,
+				holderId: "progress-other",
+				fence: 31,
+			});
+			const [waiting] = await other.progressCandidates();
+			if (!waiting || waiting.executionId !== cancelled.executionId)
+				throw new Error("Expected pending progress for the second execution");
+			// 另一事务占用回执行时应跳过，避免等待期间继续使用先前的执行状态。
+			await sql.begin(async (tx) => {
+				await tx`select id from platform.wecom_receipts where id=${cancelled.receiptId} for update`;
+				await tx`set local idle_in_transaction_session_timeout='3s'`;
+				expect(await other.reserveStreamFrame(waiting)).toBeNull();
+			});
+			await sql.begin(async (tx) => {
+				await tx`update platform.conversation_executions set status='cancelled' where execution_id=${cancelled.executionId}`;
+				expect(await other.reserveStreamFrame(waiting)).toBeNull();
+			});
+			expect(await other.reserveStreamFrame(waiting)).toBeNull();
+			expect(
+				await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${cancelled.receiptId}`,
+			).toEqual([{ delivery_status: "pending", stream_frame_seq: 0 }]);
+			expect(await other.claim()).toMatchObject({
+				receiptId: cancelled.receiptId,
+				executionStatus: "cancelled",
+			});
 		} finally {
 			await owner.close();
 			await other.close();
@@ -3390,14 +3590,18 @@ describe("WeCom attachment merge window (#3374)", () => {
 			return { outcome: "resolved" as const, attachments };
 		},
 	};
-	function mergeChannel(authorization = mergeAuthorization) {
+	function mergeChannel(
+		authorization = mergeAuthorization,
+		supplementaryInstruction?: () => Promise<boolean>,
+	) {
 		const base = createWecomChannelV1({
 			store,
 			authorization,
 			media,
+			supplementaryInstruction,
 		});
 		return {
-			async receive(input: WecomMessageV1) {
+			async receive(input: WecomMessageV1, fence?: WecomConnectionFenceV1) {
 				const keyId = `fixture-key:personal:${input.senderId}`;
 				await sql`insert into platform.relay_key_subjects
 					(purpose, subject_id, last_version, current_version)
@@ -3408,7 +3612,7 @@ describe("WeCom attachment merge window (#3374)", () => {
 					values ('personal', ${input.senderId}, 1, ${keyId},
 						${sql.json({ purpose: "personal", subjectId: input.senderId, keyId, keyVersion: 1 })})
 					on conflict do nothing`;
-				const result = await base.receive(input);
+				const result = await base.receive(input, fence);
 				if (result.outcome !== "accepted" && result.outcome !== "replayed")
 					throw new Error(`Expected a receipt, got ${result.outcome}`);
 				return result.receipt;
@@ -3713,6 +3917,69 @@ describe("WeCom attachment merge window (#3374)", () => {
 				});
 				await completeWecomExecutionFixture(sql, image.executionId);
 			}
+		},
+	);
+
+	it(
+		"moves progress from a merged attachment to the text and keeps it there after a supplement",
+		mergeTimeout,
+		async ({ onTestFinished }) => {
+			const sender = "merged_progress_sender";
+			const botId = "merged_progress_bot";
+			const holderId = "merged_progress_worker";
+			const fence = { botId, holderId, fence: 1 };
+			await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+			values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '1 minute','connected')`;
+			const owner = new PostgresWecomChannelV1({
+				...db,
+				identity: fixtureIdentity,
+				connectionHolderId: holderId,
+			});
+			onTestFinished(() => owner.close());
+			const receive = (id: string, input: Parameters<typeof event>[2]) =>
+				mergeChannel(mergeAuthorization, async () => true).receive(
+					{
+						...event(sender, id, input),
+						providerId: botId,
+						replyHandle: id,
+					},
+					fence,
+				);
+			await receive("progress_steer", { text: "/busy steer", images: 0 });
+			const image = await receive("progress_image", {});
+			const [old] = await owner.progressCandidates();
+			if (!old || old.receiptId !== image.receiptId)
+				throw new Error("Expected attachment progress");
+			const text = await receive("progress_text", {
+				text: "描述这张图",
+				images: 0,
+			});
+			expect(text.executionId).toBe(image.executionId);
+			const [current] = await owner.progressCandidates();
+			if (!current || current.receiptId !== text.receiptId)
+				throw new Error("Expected merged text progress");
+			expect(await owner.reserveStreamFrame(old)).toBeNull();
+			expect(await owner.reserveStreamFrame(current)).toBe(1);
+			await sql`update platform.conversation_executions set status='processing' where execution_id=${text.executionId}`;
+			const extra = await receive("progress_supplement", {
+				text: "补充细节",
+				images: 0,
+			});
+			expect(extra).toMatchObject({
+				executionId: text.executionId,
+				supplement: true,
+			});
+			expect(
+				(await owner.progressCandidates()).map((row) => row.receiptId),
+			).toEqual([text.receiptId]);
+			expect(await owner.reserveStreamFrame(current)).toBe(2);
+			expect(
+				await owner.reserveStreamFrame({
+					...current,
+					receiptId: extra.receiptId,
+					replyHandle: "progress_supplement",
+				}),
+			).toBeNull();
 		},
 	);
 

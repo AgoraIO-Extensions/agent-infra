@@ -7,6 +7,7 @@ import {
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import {
+	PI_BROWSER_SESSION_READINESS_TIMEOUT_MS,
 	WorkloadReadinessGrantClaimsV1Schema,
 	type WorkloadReadinessGrantV1,
 	WorkloadReadinessRequestBindingV1Schema,
@@ -26,12 +27,14 @@ import {
 } from "@agent-infra/platform-core";
 import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { KubeConfig } from "@kubernetes/client-node";
+import { createStandardBrowserReleaseAdmission } from "./browser-release-admission.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	createKubernetesRuntimeAdapterV1,
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-adapter.js";
 import { runtimeFetch as inClusterRuntimeFetch } from "./runtime-transport.js";
+import { sessionSandboxServiceTokenV1 } from "./session-workload-adapter.js";
 import {
 	readInstalledWorkerTemplateReleaseV1,
 	type WorkerSingleAgentReadinessTransportV1,
@@ -283,6 +286,10 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			modelCatalog,
 			modelAccess,
 			probeRuntime,
+			readStandardBrowserRelease: createStandardBrowserReleaseAdmission(
+				new URL("./configuration.mjs", import.meta.url).href,
+				input.policy.namespace,
+			),
 			admissionPolicyRef: input.admissionPolicyRef,
 			registrySubjectRef: input.registrySubjectRef,
 			templateModelBindings,
@@ -332,7 +339,13 @@ export function createWorkloadRuntimeProbeV1(options: {
 	readonly fetch?: typeof fetch;
 }): PlatformWorkloadWorkerOptionsV1["probeRuntime"] {
 	return async (input) => {
-		const signal = AbortSignal.any([input.signal, AbortSignal.timeout(10_000)]);
+		const timeoutMs = input.sessionSandboxId
+			? PI_BROWSER_SESSION_READINESS_TIMEOUT_MS
+			: 10_000;
+		const signal = AbortSignal.any([
+			input.signal,
+			AbortSignal.timeout(timeoutMs),
+		]);
 		let abort = () => {};
 		try {
 			signal.throwIfAborted();
@@ -342,7 +355,18 @@ export function createWorkloadRuntimeProbeV1(options: {
 					signal.addEventListener("abort", abort, { once: true });
 				}),
 				(async () => {
-					const origin = `http://${workloadResourceNameV1(input.agentId)}-probe.${options.namespace}.svc:${input.manifest.service.port}`;
+					const sandboxId = input.sessionSandboxId;
+					if (
+						sandboxId !== undefined &&
+						(!/^[a-z0-9](?:[a-z0-9-]{0,53}[a-z0-9])?$/.test(sandboxId) ||
+							!input.browserBinding ||
+							!input.manifest.capabilities?.browser)
+					)
+						throw new Error();
+					const service = sandboxId
+						? `sandbox-${sandboxId}`
+						: `${workloadResourceNameV1(input.agentId)}-probe`;
+					const origin = `http://${service}.${options.namespace}.svc:${input.manifest.service.port}`;
 					if (
 						input.baseUrl !== origin ||
 						!Number.isSafeInteger(input.workloadRevision) ||
@@ -360,6 +384,9 @@ export function createWorkloadRuntimeProbeV1(options: {
 						imageDigest: input.imageDigest,
 						...(input.manifest.capabilities?.browser
 							? { browserDeclaration: input.manifest.capabilities.browser }
+							: {}),
+						...(input.manifest.capabilities?.browser && input.browserRelease
+							? { browserRelease: input.browserRelease }
 							: {}),
 						...(input.manifest.capabilities?.browser && input.browserBinding
 							? { browserBinding: input.browserBinding }
@@ -417,7 +444,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 							redirect: "error",
 							signal,
 							headers: {
-								authorization: `Bearer ${authorization.serviceToken}`,
+								authorization: `Bearer ${sandboxId ? sessionSandboxServiceTokenV1(authorization.serviceToken, options.namespace, sandboxId) : authorization.serviceToken}`,
 								"content-type": "application/json",
 								"x-trace-id": request.traceId,
 							},

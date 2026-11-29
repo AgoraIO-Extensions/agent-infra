@@ -94,7 +94,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 				(markingUnknown ??=
 					currentSession.markUnknown?.() ?? Promise.resolve());
 			const authorize = createPaseoModelAuthorizer(
-				session.nativeId ? undefined : options.authorizeInitialModelAction,
+				options.authorizeInitialModelAction,
 				options.authorizeModelAction,
 			);
 			const openRequest = () =>

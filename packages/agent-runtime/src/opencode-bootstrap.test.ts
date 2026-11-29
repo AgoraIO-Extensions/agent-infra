@@ -3,6 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import {
+	browserConformanceBinding,
+	browserConformanceCapability,
+} from "./browser-conformance.test-support.js";
+import * as messages from "./messages-model-transport.js";
+import {
 	type OpenCodeRuntimeOptions,
 	openCodeNativeSkillPrompt,
 	openCodeSearchAllowed,
@@ -14,7 +19,11 @@ import {
 	OPENCODE_NATIVE_PROVENANCE,
 	supportsProtectedOpenCodeMcpTransport,
 } from "./opencode-installation.js";
+import { openOpenCodePaseoRuntime } from "./opencode-paseo.js";
 import { createPaseoModelAuthorizer } from "./paseo-model-request.js";
+import * as native from "./paseo-native-session.js";
+import * as pod from "./paseo-pod.js";
+import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 const option = {
 	modelOptionId: "primary",
@@ -177,6 +186,181 @@ it("authorizes OpenCode search only inside the Conversation workspace", async ()
 		])
 			expect(await openCodeSearchAllowed(workspace, input)).toBe(false);
 	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+it.each([true, false])(
+	"the OpenCode Paseo launch closes its execution gateway when its prompt settles (success=%s)",
+	async (success) => {
+		const root = await realpath(
+			await mkdtemp(join(tmpdir(), "opencode-gateway-lifetime-")),
+		);
+		const getOptions = vi.spyOn(SessionRuntimeDriver, "open");
+		const companion = vi.spyOn(pod, "openPiPodDaemon").mockResolvedValue({
+			close: async () => {},
+			exited: new Promise<void>(() => {}),
+			socketPath: join(root, "test.sock"),
+			password: "test",
+			writeOpenCodeInstructions: async () => {},
+		});
+		const model = vi
+			.spyOn(native, "openPaseoNativeSession")
+			.mockImplementation(async ({ close }) => ({
+				nativeId: "paseo:test",
+				select: async () => {},
+				cancel: async () => {},
+				close,
+				handleCancellationStreamLoss: async () => false,
+				prompt: async () => {
+					if (!success) throw new Error("cancelled");
+					return { stopReason: "stop" };
+				},
+			}));
+		const closeBrowser = vi.fn(async () => {});
+		const driver = await openOpenCodePaseoRuntime(
+			options({
+				path: root,
+				authorizeModelAction: async () => ({
+					relayKey: "synthetic",
+					revalidate() {},
+				}),
+				authorizeToolAction: async () => ({ revalidate() {} }),
+				browserCapability: browserConformanceCapability,
+			}),
+		);
+		try {
+			const open = getOptions.mock.calls[0]?.[0].openSession;
+			if (!open) throw new Error("missing native session");
+			const browser = {
+				binding: {
+					...browserConformanceBinding,
+					imageDigest: browserConformanceCapability.provenance.imageDigest,
+				},
+				capabilityVersion: browserConformanceCapability.capabilityVersion,
+				close: closeBrowser,
+				executeTool: async () => {
+					throw new Error("unused");
+				},
+			};
+			const supportsInput = getOptions.mock.calls[0]?.[0].supportsInput;
+			const attachment = { attachments: ["file-1"] };
+			expect(supportsInput?.(attachment, undefined, browser)).toBe(true);
+			expect(supportsInput?.(attachment, undefined)).toBe(false);
+			expect(
+				supportsInput?.(attachment, undefined, {
+					...browser,
+					isCurrent: () => false,
+				}),
+			).toBe(false);
+			expect(
+				supportsInput?.({ text: "hello", attachments: [] }, undefined),
+			).toBe(true);
+			const handle = await open({
+				directory: root,
+				cwd: root,
+				executionId: "e1",
+				runtimeSessionRef: "test",
+				ordinaryTurn: true,
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "primary",
+					reasoningLevel: "high",
+				},
+				admit: async () => {},
+				update: async () => {},
+				recordOperationFact: async () => {},
+				browser,
+			});
+			try {
+				const permit = companion.mock.calls[0]?.[0].browser;
+				if (!permit) throw new Error("missing permit");
+				const endpoint = `http://127.0.0.1:${permit.port}/mcp`;
+				expect((await fetch(endpoint)).status).toBe(401);
+				if (success) await handle.prompt("ready");
+				else await expect(handle.prompt("ready")).rejects.toThrow("cancelled");
+				await expect(fetch(endpoint)).rejects.toThrow();
+				expect(closeBrowser).toHaveBeenCalledOnce();
+			} finally {
+				await handle.close();
+			}
+		} finally {
+			model.mockRestore();
+			companion.mockRestore();
+			getOptions.mockRestore();
+			await driver.close();
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
+
+it("uses the first-request authorization when reopening an OpenCode companion", async () => {
+	const root = await mkdtemp(join(tmpdir(), "opencode-paseo-reopen-"));
+	const initial = vi.fn(async () => ({
+		relayKey: "renewed",
+		revalidate: vi.fn(),
+	}));
+	const ordinary = vi.fn(async () => ({
+		relayKey: "current",
+		revalidate: vi.fn(),
+	}));
+	const sessions = vi.spyOn(SessionRuntimeDriver, "open");
+	const boundary = new Error("transport captured");
+	const transport = vi
+		.spyOn(messages, "openRuntimeMessagesTransport")
+		.mockRejectedValueOnce(boundary);
+	const driver = await openOpenCodePaseoRuntime(
+		options({
+			path: root,
+			authorizeInitialModelAction: initial,
+			authorizeModelAction: ordinary,
+		}),
+	);
+	try {
+		const open = sessions.mock.calls[0]?.[0].openSession;
+		if (!open) throw new Error("missing session factory");
+		await expect(
+			open({
+				nativeId: "paseo:session",
+				runtimeSessionRef: "session",
+				executionId: "resumed-execution",
+				selection: {
+					schemaVersion: 1,
+					modelOptionId: "primary",
+					reasoningLevel: "high",
+				},
+				cwd: root,
+				directory: root,
+				admit: async () => {},
+				update: async () => {},
+				recordOperationFact: async () => {},
+				modelFact: () => ({
+					configVersion: "v4",
+					modelId: option.model,
+					modelOptionId: "primary",
+					reasoningLevel: "high",
+				}),
+			}),
+		).rejects.toBe(boundary);
+		const request = transport.mock.calls[0]?.[0].openRequest;
+		if (!request) throw new Error("missing model requests");
+		await expect((await request("main")).resolveCredential?.()).resolves.toBe(
+			"renewed",
+		);
+		await expect((await request("main")).resolveCredential?.()).resolves.toBe(
+			"current",
+		);
+		const original = expect.objectContaining({
+			kind: "model",
+			nativeSessionRef: "session",
+			executionId: "resumed-execution",
+		});
+		expect(initial).toHaveBeenCalledExactlyOnceWith(original);
+		expect(ordinary).toHaveBeenCalledExactlyOnceWith(original);
+	} finally {
+		transport.mockRestore();
+		sessions.mockRestore();
+		await driver.close();
 		await rm(root, { recursive: true, force: true });
 	}
 });

@@ -27,11 +27,20 @@ export type SkillControlFileEntry = Readonly<{
 
 type SelectableFile = Pick<File, "type" | "size">;
 
-export function skillControlFileError(file: SelectableFile) {
+export function skillControlFileMaxBytes(
+	sessionMaxBytes: number = skillControlFileLimitV1.maxBytes,
+) {
+	return Math.min(skillControlFileLimitV1.maxBytes, sessionMaxBytes);
+}
+
+export function skillControlFileError(
+	file: SelectableFile,
+	sessionMaxBytes?: number,
+) {
 	if (file.type !== skillControlFileLimitV1.mediaType)
 		return `仅支持 ${skillControlFileLimitV1.mediaType} 文本文件。`;
-	if (file.size > skillControlFileLimitV1.maxBytes)
-		return `单个控制文件不能超过 ${skillControlFileLimitV1.maxBytes} 字节。`;
+	const maxBytes = skillControlFileMaxBytes(sessionMaxBytes);
+	if (file.size > maxBytes) return `单个控制文件不能超过 ${maxBytes} 字节。`;
 	return undefined;
 }
 
@@ -39,11 +48,12 @@ export function skillControlFileError(file: SelectableFile) {
 export function skillControlFileSelectionError(
 	existing: number,
 	selected: readonly SelectableFile[],
+	sessionMaxBytes?: number,
 ) {
 	if (existing + selected.length > skillControlFileLimitV1.maxFiles)
 		return `最多只能附加 ${skillControlFileLimitV1.maxFiles} 个控制文件。`;
 	for (const file of selected) {
-		const error = skillControlFileError(file);
+		const error = skillControlFileError(file, sessionMaxBytes);
 		if (error) return error;
 	}
 	return undefined;

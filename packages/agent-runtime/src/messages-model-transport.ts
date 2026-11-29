@@ -52,7 +52,14 @@ export interface RuntimeMessagesTransportOptions {
 		revalidate(): void;
 	};
 	readonly client?: "claude" | "opencode" | "pi";
+	/** Request size advertised by the selected model in the pinned Pi catalog. */
+	readonly maxRequestBytes?: number;
 	readonly textOnly?: true;
+	/** Tool names admitted for this browser execution. Only client-defined tools are accepted. */
+	readonly permittedClientTools?: readonly string[];
+	readonly piWorkspaceRead?: boolean;
+	/** The pinned native Pi owns recovery from a confirmed rejected context. */
+	readonly piAutoCompaction?: true;
 	readonly openCodeSkills?: {
 		readonly folders: readonly string[];
 		verifySources(): Promise<void>;
@@ -61,6 +68,7 @@ export interface RuntimeMessagesTransportOptions {
 	/** Pod-scoped Pi reader. Its paths and tool grant are resolved by Host. */
 	readonly piSkills?: {
 		readonly folders: readonly string[];
+		readonly observedReads?: Set<string>;
 		readonly read: (
 			path: string,
 			send: (chunk: Buffer) => Promise<void>,
@@ -103,6 +111,50 @@ const failureBody = JSON.stringify({
 		message: "Runtime model request failed",
 	},
 });
+/** Only a recognized Anthropic rejection can let native Pi shorten and resubmit the context. */
+async function knownPiContextOverflow(response: Response) {
+	if (
+		response.status !== 400 ||
+		!response.body ||
+		response.headers
+			.get("content-type")
+			?.split(";")[0]
+			?.trim()
+			.toLowerCase() !== "application/json"
+	)
+		return false;
+	try {
+		const chunks: Uint8Array[] = [];
+		let bytes = 0;
+		// A short error body can still stall. Preserve the known HTTP failure
+		// when its optional classification cannot finish promptly.
+		const errorBody = response.body.pipeThrough(
+			new TransformStream<Uint8Array, Uint8Array>(),
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		for await (const chunk of errorBody) {
+			bytes += chunk.length;
+			if (bytes > 16_384) return false;
+			chunks.push(chunk);
+		}
+		const body = JSON.parse(
+			new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+		);
+		if (
+			body?.type !== "error" ||
+			body.error?.type !== "invalid_request_error" ||
+			typeof body.error.message !== "string"
+		)
+			return false;
+		const limit =
+			/^prompt is too long: ([1-9]\d{0,9}) tokens > ([1-9]\d{0,9}) maximum$/.exec(
+				body.error.message,
+			);
+		return !!limit && Number(limit[1]) > Number(limit[2]);
+	} catch {
+		return false;
+	}
+}
 function reject(
 	response: ServerResponse,
 	status = 400,
@@ -144,6 +196,20 @@ export async function openRuntimeMessagesTransport(
 		!["low", "medium", "high", "xhigh", "max"].includes(options.effort)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	const permittedTools =
+		options.permittedClientTools ||
+		options.openCodeSkills ||
+		options.piSkills ||
+		options.piWorkspaceRead
+			? new Set([
+					...(options.permittedClientTools ?? []),
+					...(options.piSkills ||
+					options.piWorkspaceRead ||
+					options.openCodeSkills
+						? ["read"]
+						: []),
+				])
+			: undefined;
 	const token = randomBytes(32).toString("hex");
 	const controllers = new Set<AbortController>();
 	const pending = new Set<Promise<void>>();
@@ -203,12 +269,15 @@ export async function openRuntimeMessagesTransport(
 			}
 			active++;
 			let diagnosticReceipt: RuntimeMessagesDiagnosticReceipt | undefined;
-			try {
-				if (!skillReader && !request.url?.includes("/count_tokens"))
-					diagnosticReceipt = options.openDiagnosticReceipt?.();
-			} catch {
-				// Diagnostics cannot authorize, retry, or fail a model request.
-			}
+			const bindDiagnostic = () => {
+				try {
+					if (!skillReader && !request.url?.includes("/count_tokens"))
+						diagnosticReceipt = options.openDiagnosticReceipt?.();
+				} catch {
+					// Diagnostics cannot authorize, retry, or fail a model request.
+				}
+			};
+			if (!options.openRequest) bindDiagnostic();
 			const controller = new AbortController();
 			controllers.add(controller);
 			response.once("close", () => {
@@ -272,7 +341,11 @@ export async function openRuntimeMessagesTransport(
 				for await (const chunk of request) {
 					size += chunk.length;
 					// Linux pathname arguments include a NUL byte in PATH_MAX (4096).
-					if (size > (skillReader ? 4095 : 16_777_216)) throw new Error();
+					if (
+						size >
+						(skillReader ? 4095 : (options.maxRequestBytes ?? 16_777_216))
+					)
+						throw new Error();
 					chunks.push(chunk);
 				}
 				if (skillReader) {
@@ -282,6 +355,13 @@ export async function openRuntimeMessagesTransport(
 					);
 					response.setHeader("content-type", "application/octet-stream");
 					response.setHeader("cache-control", "no-store");
+					const call = request.headers["x-agent-infra-pi-read-call"];
+					const observed = options.piSkills?.observedReads;
+					if (observed) {
+						if (typeof call !== "string" || !/^[a-f0-9]{64}$/.test(call))
+							throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
+						observed.add(call);
+					}
 					await skillReader(path, async (chunk) => {
 						assertOpen();
 						if (!response.write(chunk))
@@ -304,31 +384,30 @@ export async function openRuntimeMessagesTransport(
 							(!Array.isArray(body.tools) || body.tools.length)))
 				)
 					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
-				if (
-					options.openCodeSkills &&
-					((body.tool_choice !== undefined &&
-						(body.tool_choice?.type !== "auto" ||
-							Object.keys(body.tool_choice).length !== 1)) ||
-						(body.tools !== undefined &&
-							(!Array.isArray(body.tools) ||
-								body.tools.length > 1 ||
-								body.tools.some(
-									(tool: { name?: unknown; type?: unknown }) =>
-										tool?.name !== "read" || tool.type !== undefined,
-								))))
-				)
-					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
-				if (
-					options.piSkills &&
-					(body.tool_choice !== undefined ||
-						(body.tools !== undefined &&
-							(!Array.isArray(body.tools) ||
-								body.tools.some(
-									(tool: { name?: unknown; type?: unknown }) =>
-										tool?.name !== "read" || tool.type !== undefined,
-								))))
-				)
-					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
+				if (permittedTools) {
+					const tools = body.tools;
+					const autoChoice =
+						options.client === "opencode" &&
+						body.tool_choice?.type === "auto" &&
+						Object.keys(body.tool_choice).length === 1;
+					if (
+						(body.tool_choice !== undefined && !autoChoice) ||
+						(tools !== undefined &&
+							(!Array.isArray(tools) ||
+								(options.client === "opencode" &&
+									new Set(
+										tools.map((tool: { name?: unknown } | null) => tool?.name),
+									).size !== tools.length) ||
+								tools.some(
+									(tool: { name?: unknown; type?: unknown } | null) =>
+										!tool ||
+										typeof tool.name !== "string" ||
+										!permittedTools.has(tool.name) ||
+										tool.type !== undefined,
+								)))
+					)
+						throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
+				}
 				const counting = request.url?.includes("/count_tokens");
 				const auxiliary =
 					options.client !== "opencode" &&
@@ -403,6 +482,8 @@ export async function openRuntimeMessagesTransport(
 				}
 				assertOpen();
 				requestContext = await options.openRequest?.(purpose);
+				// Per-request model intent now exists, including native compaction.
+				if (requestContext) bindDiagnostic();
 				assertOpen();
 				stage = "credential";
 				const resolveCredential =
@@ -455,8 +536,26 @@ export async function openRuntimeMessagesTransport(
 				);
 
 				if (!upstream.ok) {
-					void upstream.body?.cancel().catch(() => {});
 					statusCode = upstream.status;
+					if (
+						options.piAutoCompaction &&
+						purpose === "main" &&
+						(await knownPiContextOverflow(upstream))
+					) {
+						await receipt("failed", false, diagnostic());
+						response.writeHead(400, { "content-type": "application/json" });
+						response.end(
+							JSON.stringify({
+								type: "error",
+								error: {
+									type: "invalid_request_error",
+									message: "prompt is too long",
+								},
+							}),
+						);
+						return;
+					}
+					void upstream.body?.cancel().catch(() => {});
 					const outcome = upstream.status >= 500 ? "unknown" : "failed";
 					// A known auxiliary rejection is an ordinary tool failure. An
 					// uncertain send still seals the entire Query against replay.

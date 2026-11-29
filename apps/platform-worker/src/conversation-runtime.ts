@@ -29,6 +29,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
+import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
 	type ConversationDispatchAuthorizationPortV1,
 	type ConversationDispatchClaimV1,
@@ -41,6 +42,7 @@ import {
 	type CurrentTaskApplicationV1,
 	createTaskRuntimeAuthorizationUseCaseV1,
 	type LegacyTaskControlRecoveryV1,
+	matchesVerifiedWorkloadVersionV1,
 	type SessionSandboxRuntimeStateV1,
 	type TaskPrincipalV1,
 	type TaskRuntimeAuthorizationContextV1,
@@ -71,6 +73,34 @@ export type ConversationRuntimeStateV2 = TaskRuntimeRecoveryStateV1 & {
 	readonly runtimeSubmitProtocol?: string;
 	readonly originalSubmitHostSessionRef?: string | null;
 };
+
+/** The Pi sandbox-local Read is produced only by an admitted, keyless Paseo Pod. */
+function nativeToolTemplate(
+	workload: WorkloadReconciliationStateV1 | null | undefined,
+) {
+	const version = workload?.candidate;
+	if (version?.configuration.source.kind !== "standard") return undefined;
+	const template = version.configuration.source.templateId;
+	if (template === "claude") return template;
+	if (
+		template !== "pi" ||
+		!workload?.verified?.modelProjection ||
+		!matchesVerifiedWorkloadVersionV1(version, workload.verified)
+	)
+		return undefined;
+	try {
+		const { standardTemplateBinding } = validateRuntimeModelProjectionV4(
+			workload.verified.modelProjection,
+			workload.verified.configuration,
+		);
+		return standardTemplateBinding.driver === "pi" &&
+			standardTemplateBinding.transport === "paseo-sdk-pod"
+			? template
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 function executionStatusTerminal(
 	status: ConversationRuntimeStateV2["executionStatus"],
@@ -194,6 +224,7 @@ export interface ConversationRuntimeOptionsV2 {
 	}) => Promise<{
 		readonly baseUrl: string;
 		readonly corePodAdmission?: true;
+		readonly piBrowserFacts?: true;
 		readonly serviceToken: string;
 		readonly workerId: string;
 		readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
@@ -236,8 +267,10 @@ export type ConversationRuntimeBrowserSideEffectRequestV1 =
 	ConversationRuntimeEventRequestV1 &
 		Pick<
 			RuntimeBrowserSideEffectConfirmationRequestV3,
-			"command" | "binding"
+			"command" | "binding" | "verifyOnly"
 		> & {
+			readonly acceptedAt?: string;
+			readonly previous?: import("@agent-infra/platform-core").ConversationOperationFactV2;
 			readonly confirmation?: {
 				readonly requestedAt: string;
 				readonly expiresAt: string;
@@ -741,12 +774,7 @@ export function createConversationRuntimeV2(
 		authority = afterTargetRoute.authority;
 		const client = createWorkerRuntimeHostClientV3({
 			...postTarget,
-			...(afterTargetRoute.record.workload?.candidate.configuration.source
-				.kind === "standard" &&
-			afterTargetRoute.record.workload.candidate.configuration.source
-				.templateId === "claude"
-				? { nativeToolTemplate: "claude" as const }
-				: {}),
+			nativeToolTemplate: nativeToolTemplate(afterTargetRoute.record.workload),
 			fetch: options.fetch,
 		});
 		const base = {
@@ -1043,12 +1071,7 @@ export function createConversationRuntimeV2(
 						},
 					}
 				: {}),
-			...(prepared.route.workload?.candidate.configuration.source.kind ===
-				"standard" &&
-			prepared.route.workload.candidate.configuration.source.templateId ===
-				"claude"
-				? { nativeToolTemplate: "claude" as const }
-				: {}),
+			nativeToolTemplate: nativeToolTemplate(prepared.route.workload),
 			fetch: options.fetch,
 			verifyGrant: signV4.verify,
 			verifyGrantV5: signV4.verifyV5,
@@ -2141,10 +2164,21 @@ export function createConversationRuntimeV2(
 			denied("RUNTIME_FENCE_STALE");
 		const prepared = await prepare(request, "browser.handoff", active);
 		const { state, authority, client, base } = prepared;
+		if (
+			state.sandboxResource?.resourceFence !==
+			request.handoff.runtime.resourceFence
+		)
+			denied("RUNTIME_FENCE_STALE");
 		if (authority.purpose !== "control") {
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		// The existing recovery control record remains the persistence authority;
 		// only the short-lived Runtime grant names the Host command explicitly.
@@ -2185,6 +2219,17 @@ export function createConversationRuntimeV2(
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending ||
+			(request.verifyOnly !== true &&
+				state.executionStatus !== "submitted" &&
+				state.executionStatus !== "processing")
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
+		if (request.binding.resourceFence !== state.sandboxResource?.resourceFence)
+			denied("RUNTIME_FENCE_STALE");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		const browserAuthority = {
 			...authority,
@@ -2195,12 +2240,14 @@ export function createConversationRuntimeV2(
 			...base,
 			hostSessionRef: state.hostSessionRef,
 			command: request.command,
+			...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 			binding: request.binding,
 			grant: signRequest(
 				{
 					...base,
 					hostSessionRef: state.hostSessionRef,
 					command: request.command,
+					...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 					binding: request.binding,
 				},
 				browserAuthority,
@@ -2573,6 +2620,7 @@ export function createConversationRuntimeV2(
 	return {
 		connectionInstallation,
 		authorization,
+		authorizePersonalRuntime: taskAuthorization.authorizePersonalRuntime,
 		runtimeHost,
 		browserHandoff,
 		browserSideEffect,

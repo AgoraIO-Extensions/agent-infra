@@ -7,7 +7,9 @@ import { logNativeMetadataHop } from "@agent-infra/native-metadata-transport";
 import {
 	type NativeMetadataRuntimeTargetScopeResponseV1,
 	PostgresConversationQueryV1,
+	PostgresTaskAuthorizationStoreV1,
 } from "@agent-infra/platform-store";
+import { createBrowserHandoffPageReader } from "./browser-handoff-page.js";
 import type { ConversationRuntimeOptionsV2 } from "./conversation-runtime.js";
 import { createWorkerRuntimeNativeMetadataClientV1 } from "./runtime-native-metadata-client.js";
 import {
@@ -370,6 +372,10 @@ function sameRuntimeTargetScope(
 }
 
 export function createPlatformNativeMetadataGatewayAssemblyV1(options: {
+	readonly browserPage?: Pick<
+		Parameters<typeof createBrowserHandoffPageReader>[0],
+		"directory" | "signing"
+	>;
 	readonly serviceToken: string;
 	/** Fixed Kubernetes namespace for current callback credential derivation. */
 	readonly namespace?: string;
@@ -414,9 +420,11 @@ export function createPlatformNativeMetadataGatewayAssemblyV1(options: {
 				)
 			: { check: async () => ({ outcome: "unavailable" as const }) });
 	let defaultQuery: PostgresConversationQueryV1 | undefined;
+	let pageAuthorization: PostgresTaskAuthorizationStoreV1 | undefined;
 	const needsDefaultQuery =
 		options.databaseUrl !== undefined &&
-		(options.ports.binding === undefined ||
+		(options.browserPage !== undefined ||
+			options.ports.binding === undefined ||
 			(options.namespace !== undefined &&
 				options.ports.callbackCredential === undefined) ||
 			(!options.ports.transport &&
@@ -480,17 +488,57 @@ export function createPlatformNativeMetadataGatewayAssemblyV1(options: {
 			proofIssuer,
 			transport,
 		});
+		const pageTarget = options.defaultRuntimeTarget;
+		let handoffPage:
+			| ReturnType<typeof createBrowserHandoffPageReader>
+			| undefined;
+		if (
+			options.browserPage &&
+			options.databaseUrl &&
+			defaultQuery &&
+			pageTarget
+		) {
+			pageAuthorization = new PostgresTaskAuthorizationStoreV1({
+				databaseUrl: options.databaseUrl,
+			});
+			handoffPage = createBrowserHandoffPageReader({
+				query: defaultQuery,
+				authorizations: pageAuthorization,
+				directory: options.browserPage.directory,
+				signing: options.browserPage.signing,
+				sandboxPolicy: {
+					namespace: pageTarget.workload.policy.namespace,
+					resourceConfigurationHash: workloadResourceConfigurationHashV1(
+						pageTarget.workload.policy,
+					),
+				},
+				resolveRuntimeHost: pageTarget.resolveConversationRuntimeHost,
+			});
+		}
 		return {
 			app: createWorkerRuntimeNativeMetadataGatewayAppV1({
 				serviceToken: options.serviceToken,
 				gateway,
+				...(handoffPage ? { handoffPage } : {}),
 				...(callbackCredential ? { binding, callbackCredential } : {}),
 			}),
 			...(options.ports.port === undefined ? {} : { port: options.ports.port }),
-			...(defaultQuery ? { close: () => defaultQuery.close() } : {}),
+			...(defaultQuery
+				? {
+						close: async () => {
+							await Promise.all([
+								defaultQuery.close(),
+								pageAuthorization?.close(),
+							]);
+						},
+					}
+				: {}),
 		};
 	} catch (error) {
-		void defaultQuery?.close().catch(() => undefined);
+		void Promise.allSettled([
+			defaultQuery?.close(),
+			pageAuthorization?.close(),
+		]);
 		throw error;
 	}
 }

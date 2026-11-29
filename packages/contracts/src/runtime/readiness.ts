@@ -10,6 +10,9 @@ import {
 } from "./browser-capability.ts";
 import { RuntimeCapabilitiesV1Schema } from "./events.ts";
 
+/** A cold Chromium launch on a 500m Pi Session must fit the signed 30s grant. */
+export const PI_BROWSER_SESSION_READINESS_TIMEOUT_MS = 25_000;
+
 export const WorkloadReadinessBindingV1Schema = z.strictObject({
 	workerId: OpaqueIdV1Schema,
 	agentId: OpaqueIdV1Schema,
@@ -32,6 +35,16 @@ export const WorkloadReadinessRequestBindingV1Schema =
 		traceId: TraceIdV1Schema,
 		browserDeclaration: BrowserCapabilityDeclarationV1Schema.optional(),
 		browserBinding: BrowserCapabilityBindingV1Schema.optional(),
+		browserRelease: z
+			.discriminatedUnion("kind", [
+				z.strictObject({
+					kind: z.literal("standard"),
+					validUntil: z.number().int().positive().safe(),
+					candidateUserId: OpaqueIdV1Schema.optional(),
+				}),
+				z.strictObject({ kind: z.literal("custom") }),
+			])
+			.optional(),
 	});
 export const WorkloadReadinessGrantClaimsV1Schema =
 	WorkloadReadinessRequestBindingV1Schema.extend({

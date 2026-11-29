@@ -1,0 +1,108 @@
+name: Prepare preview images
+run-name: preview-images | ${{ inputs.slot || 'p1' }}
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Preview slot for the source receipt
+        type: choice
+        required: true
+        default: p1
+        options: [p1, p2, p3, p4, p5]
+      branch:
+        description: Branch name in this repository
+        type: string
+        required: true
+      source_sha:
+        description: Exact 40-character commit SHA on that branch containing the triggering Deploy or Prepare main HEAD
+        type: string
+        required: true
+      parent_run_id:
+        description: Deploy preview run ID for a parent dispatch
+        type: string
+      parent_attempt:
+        description: Deploy preview attempt for that run
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+    steps:
+      - name: Require protected main
+        run: |
+          test "$GITHUB_REPOSITORY" = AgoraIO-Extensions/agent-infra
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_PROTECTED" = true
+      - name: Checkout trusted executor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify branch and source ancestry
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node deploy/ack/preview-source.ts plan
+      - name: Upload source receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
+        with:
+          name: preview-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-source.json
+          if-no-files-found: error
+  build:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [web, platform-api, platform-worker, enterprise-directory-sync, agent-runtime-host, agent-runtime-codex, agent-runtime-claude, agent-runtime-opencode, agent-runtime-pi, custom-agent-base]
+    concurrency:
+      group: preview-image-${{ needs.plan.outputs.source_sha }}-${{ matrix.image }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout trusted build driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.11.1
+        with:
+          buildkitd-flags: --debug=false
+      - name: Ensure Skopeo is available
+        run: command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)
+      - name: Build or reuse the exact preview image
+        env:
+          PREVIEW_IMAGE: ${{ matrix.image }}
+          PREVIEW_SHA: ${{ needs.plan.outputs.source_sha }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: node deploy/release/preview-image.ts
+      - name: Upload digest receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
+        with:
+          name: preview-${{ matrix.image }}-${{ needs.plan.outputs.source_sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-image.json
+          if-no-files-found: error

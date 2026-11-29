@@ -1,5 +1,10 @@
 import { join } from "node:path";
+import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { DurableJsonFile } from "./durable-json.js";
+
+export function piCatalogModel(model: string) {
+	return Object.values(ANTHROPIC_MODELS).find((entry) => entry.id === model);
+}
 
 export async function writePiConfiguration(
 	config: string,
@@ -8,7 +13,9 @@ export async function writePiConfiguration(
 	effort: string,
 	endpoint: string,
 	nativeSkillEnabled: boolean,
+	autoCompaction = false,
 ) {
+	const catalogModel = piCatalogModel(model);
 	const write = async (name: string, value: Record<string, unknown>) => {
 		const file = await DurableJsonFile.open(
 			join(config, name),
@@ -23,7 +30,7 @@ export async function writePiConfiguration(
 		defaultProvider: "configured",
 		defaultModel: model,
 		defaultThinkingLevel: effort,
-		compaction: { enabled: false },
+		compaction: { enabled: autoCompaction },
 		retry: { enabled: false },
 		packages: [],
 		enableSkillCommands: nativeSkillEnabled,
@@ -38,7 +45,8 @@ export async function writePiConfiguration(
 					{
 						id: model,
 						name: "Configured model",
-						input: ["text"],
+						input: catalogModel?.input ?? ["text"],
+						inputLimits: catalogModel?.inputLimits,
 						reasoning: true,
 						contextWindow: 200000,
 						maxTokens: 16384,

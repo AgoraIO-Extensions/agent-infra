@@ -1258,6 +1258,7 @@ async function createPreparedOwning(
 		},
 		conversation: {
 			databaseUrl: workload.databaseUrl,
+			externalServiceDecryptor: workload.decryptor,
 			maximumWaitingTasksPerAgent: (
 				wecom as { maximumWaitingTasksPerAgent?: number } | undefined
 			)?.maximumWaitingTasksPerAgent,
@@ -1297,6 +1298,13 @@ async function createPreparedOwning(
 					workload.policy,
 				),
 			},
+			isCoreSandboxPodReplaced: (
+				binding: import("@agent-infra/platform-store").CoreSandboxPodProbeV1,
+			) =>
+				conversationDeployment.isCoreSandboxPodReplacedV1(
+					workload.client,
+					binding,
+				),
 			receiveSandbox:
 				conversationDeployment.createProductionSessionSandboxReceiverV1(
 					{
@@ -1470,17 +1478,15 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 ) {
 	signal.throwIfAborted();
 	if (!nativeMetadataGateway) return undefined;
+	let pageDirectory: ConversationRuntimeOptionsV2["directory"] | undefined;
 	let defaultRuntimeTarget:
 		| Parameters<
 				typeof createPlatformNativeMetadataGatewayAssemblyV1
 		  >[0]["defaultRuntimeTarget"]
 		| undefined;
-	if (
-		!nativeMetadataGateway.transport &&
-		!nativeMetadataGateway.runtimeTarget &&
-		process.env.PLATFORM_DATABASE_URL
-	) {
+	if (process.env.PLATFORM_DATABASE_URL) {
 		const deployment = await prepare(signal);
+		pageDirectory = deployment.conversation.directory;
 		defaultRuntimeTarget = {
 			workload: deployment.workload,
 			resolveConversationRuntimeHost:
@@ -1500,6 +1506,9 @@ export async function createPlatformNativeMetadataGatewayOptionsV1(
 		serviceToken,
 		namespace: process.env.PLATFORM_WORKER_NAMESPACE,
 		signing,
+		...(pageDirectory
+			? { browserPage: { directory: pageDirectory, signing } }
+			: {}),
 		...(defaultRuntimeTarget ? { defaultRuntimeTarget } : {}),
 		...(process.env.PLATFORM_DATABASE_URL
 			? { databaseUrl: process.env.PLATFORM_DATABASE_URL }

@@ -30,7 +30,10 @@ import { BrowserActivityCard } from "./browser-activity-card.js";
 import {
 	type BrowserCard,
 	type BrowserCardCommand,
+	browserEventsForExecution,
 	selectBrowserCard,
+	validBrowserHandoffEvent,
+	validBrowserSideEffectEvent,
 } from "./browser-card.js";
 import {
 	type CapabilityInvocation,
@@ -146,6 +149,7 @@ export function ActiveConversation({
 	conversationId = "",
 	agent,
 	available,
+	checkingModelSelection,
 	onDenied,
 	refreshAgent,
 	verifyAgent,
@@ -160,6 +164,7 @@ export function ActiveConversation({
 	conversationId?: string;
 	agent: AgentProjectionV2;
 	available: boolean;
+	checkingModelSelection: boolean;
 	onDenied: () => void;
 	refreshAgent: () => void;
 	/** 重新读取 Agent；返回 true 表示 Agent 仍然可用，命令被拒绝就是真的失去了访问权限。 */
@@ -229,6 +234,8 @@ export function ActiveConversation({
 	// 会话级 Connection 提示状态，不随上下文条收起丢失（BR-04、NI-87）。
 	const [connectionNotice, setConnectionNotice] =
 		useState<ConnectionNoticeState>("needs-auth");
+	const [unsupportedConnectionExecution, setUnsupportedConnectionExecution] =
+		useState<string>();
 	const [acceptedExecution, setAcceptedExecution] = useState<string>();
 	const [stopping, setStopping] = useState<string>();
 	// 撤回请求进行中的排队消息（#3376）：它的「撤回」保持可聚焦的禁用。
@@ -409,7 +416,6 @@ export function ActiveConversation({
 		},
 	});
 	const files = useConversationFiles({
-		agentId,
 		conversationId,
 		attachmentsEnabled: agent.capabilities.attachments,
 		resultFilesEnabled: agent.capabilities.resultFiles,
@@ -645,6 +651,7 @@ export function ActiveConversation({
 	const refreshing = timeline.status === "loading" && Boolean(timeline.history);
 	const blocked =
 		!available ||
+		checkingModelSelection ||
 		!timeline.history ||
 		denied ||
 		runtimeSelectionUnavailable ||
@@ -826,17 +833,27 @@ export function ActiveConversation({
 	// 有浏览器活动（请求、接管、执行中与终态），卡片移到会话时间线末尾，不会被折叠隐藏（NI-83）。
 	// 空闲只取决于当前 Execution 有没有浏览器事件，与时间无关，两处判断不会错开。
 	const browserCapability = agent.capabilities.browser;
-	const browserAvailable = browserCapability?.status === "available";
-	const browserCard =
-		browserCapability === undefined
-			? undefined
-			: selectBrowserCard({
-					events: timeline.events,
-					conversationId,
-					executionId: latestExecution,
-					browserAvailable,
-					now: Date.now(),
-				});
+	const sessionBrowserRequest = browserEventsForExecution(
+		timeline.events,
+		conversationId,
+		latestExecution,
+	).some(
+		(event) =>
+			((event.type === "browser.handoff" && validBrowserHandoffEvent(event)) ||
+				(event.type === "browser.side_effect" &&
+					validBrowserSideEffectEvent(event))) &&
+			event.payload.binding.subjectId === session?.user.userId &&
+			event.payload.binding.agentId === agentId,
+	);
+	const browserAvailable =
+		browserCapability?.status === "available" || sessionBrowserRequest;
+	const browserCard = selectBrowserCard({
+		events: timeline.events,
+		conversationId,
+		executionId: latestExecution,
+		browserAvailable,
+		now: Date.now(),
+	});
 	const browserIdle = browserCard?.phase === "idle";
 	const browserStage = browserCardStage(browserCard);
 	// G5-04：「接管浏览器」「交还给 Agent」「允许这次操作」「拒绝」「停止接管」受理并回读到下一阶段后，
@@ -965,6 +982,9 @@ export function ActiveConversation({
 		!preparing &&
 		conversation?.status !== "unavailable" &&
 		timeline.history?.sessionAvailability !== "unavailable";
+	const installationUnsupported =
+		Boolean(installationExecution) &&
+		unsupportedConnectionExecution === installationExecution;
 	return (
 		<ConnectionEntryContext.Provider
 			value={
@@ -981,7 +1001,7 @@ export function ActiveConversation({
 					}
 					browser={browserCapability !== undefined}
 				>
-					{agent.capabilities.connection && (
+					{agent.capabilities.connection && !installationUnsupported && (
 						<ConversationConnectionNotice
 							url={connectionUrl}
 							state={connectionNotice}
@@ -999,7 +1019,7 @@ export function ActiveConversation({
 						))}
 					{installationExecution && (
 						<section key={identityKey} aria-label="会话 Connection 授权">
-							{associatedStandard && (
+							{associatedStandard && !installationUnsupported && (
 								<p className="text-muted-foreground text-sm">
 									如果这个会话开始时还未启用 Connection，请新开会话。
 								</p>
@@ -1009,6 +1029,7 @@ export function ActiveConversation({
 								canBegin={canBeginInstallation}
 								conversationId={conversationId}
 								executionId={installationExecution}
+								onUnsupportedExecution={setUnsupportedConnectionExecution}
 							/>
 						</section>
 					)}
@@ -1136,9 +1157,7 @@ export function ActiveConversation({
 									</div>
 								)}
 								{/* 有活动的浏览器卡在时间线末尾，不放进可收起的上下文条（NI-83）；空闲时不渲染。 */}
-								{browserCapability && (
-									<BrowserActivityCard {...browserCardProps} />
-								)}
+								{browserCard && <BrowserActivityCard {...browserCardProps} />}
 							</>
 						}
 					/>

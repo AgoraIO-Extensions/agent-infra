@@ -3478,6 +3478,91 @@ export type GetExecutionDetailResponses = {
 
 export type GetExecutionDetailResponse = GetExecutionDetailResponses[keyof GetExecutionDetailResponses];
 
+export type OperateBrowserHandoffPageData = {
+    body: {
+        kind: 'view';
+    } | {
+        frameId: string;
+        kind: 'click';
+        x: number;
+        y: number;
+    } | {
+        frameId: string;
+        key: 'Tab' | 'Shift+Tab' | 'Enter' | 'Backspace' | 'Escape' | 'ArrowDown' | 'ArrowUp' | 'PageUp' | 'PageDown' | 'Space';
+        kind: 'key';
+    } | {
+        frameId: string;
+        kind: 'input';
+        sealedText: string;
+    };
+    path: {
+        conversationId: string;
+        executionId: string;
+        handoffId: string;
+    };
+    query?: never;
+    url: '/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page';
+};
+
+export type OperateBrowserHandoffPageErrors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type OperateBrowserHandoffPageError = OperateBrowserHandoffPageErrors[keyof OperateBrowserHandoffPageErrors];
+
+export type OperateBrowserHandoffPageResponses = {
+    /**
+     * Current owner browser view
+     */
+    200: {
+        record: {
+            expiresAt: string;
+            handoffId: string;
+            operatorId?: string;
+            reason: 'login' | 'mfa' | 'captcha' | 'human_judgment';
+            requestedAt: string;
+            status: 'requested' | 'active' | 'returning' | 'completed' | 'revoked' | 'expired' | 'crashed' | 'unknown';
+            terminalReason?: string;
+        };
+        view?: {
+            frameId: string;
+            height: number;
+            inputKey: string;
+            jpeg: string;
+            width: number;
+        };
+    };
+};
+
+export type OperateBrowserHandoffPageResponse = OperateBrowserHandoffPageResponses[keyof OperateBrowserHandoffPageResponses];
+
 export type CreateFileUploadData = {
     body: FileIntentRequestV1;
     headers: {

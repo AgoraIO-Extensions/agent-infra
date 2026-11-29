@@ -91,6 +91,7 @@ import {
 	type MessageRequest,
 	type ModelSelectionDecide,
 	type ModelSelectionRequest,
+	personalRuntimeAdmissionAllowed,
 	type RegenerationDecide,
 	type RegenerationRequest,
 	type StopDecide,
@@ -1320,6 +1321,18 @@ export class PostgresConversationExecutionTransactionV1
 				await requireCreateReplay(transaction, result, authority);
 				return { outcome: "replayed", result };
 			}
+			await transaction`select id from platform.agents where id=${authority.agentId} for share`;
+			if (
+				!(await personalRuntimeAdmissionAllowed(
+					transaction,
+					authority,
+					undefined,
+				))
+			)
+				return { outcome: "denied" };
+			const [placement] = await transaction<
+				{ personal: boolean }[]
+			>`select platform.current_personal_runtime(${authority.agentId}) is not null as personal`;
 			let plan = validateCreatePlan(decide(), request);
 			const occurredAt = plan.conversation.createdAt;
 			const reservationId = await reserveIdempotency(transaction, {
@@ -1338,13 +1351,15 @@ export class PostgresConversationExecutionTransactionV1
 				await requireCreateReplay(transaction, result, authority);
 				return { outcome: "replayed", result };
 			}
-			const admission = await admitNewSessionSandboxV1(
-				transaction,
-				authority,
-				plan.sandbox,
-				this.#sessionSandboxReserves,
-			);
-			if (admission.binding.sandboxId !== plan.sandbox.sandboxId)
+			const admission = placement?.personal
+				? null
+				: await admitNewSessionSandboxV1(
+						transaction,
+						authority,
+						plan.sandbox,
+						this.#sessionSandboxReserves,
+					);
+			if (admission && admission.binding.sandboxId !== plan.sandbox.sandboxId)
 				plan = validateCreatePlan(
 					decide(admission.binding),
 					request,
@@ -1370,16 +1385,18 @@ export class PostgresConversationExecutionTransactionV1
 						 ${plan.conversation.selectedReasoningLevel}, ${occurredAt}, ${occurredAt})
 			`,
 			);
-			await insertSessionSandboxBinding(transaction, plan.sandbox, {
-				cold: admission.profile === null,
-				requestId: request.command.requestId,
-				traceId: request.command.traceId,
-				occurredAt,
-			});
-			await adoptSessionSandboxReserveV1(transaction, admission, {
-				requestId: request.command.requestId,
-				traceId: request.command.traceId,
-			});
+			if (admission) {
+				await insertSessionSandboxBinding(transaction, plan.sandbox, {
+					cold: admission.profile === null,
+					requestId: request.command.requestId,
+					traceId: request.command.traceId,
+					occurredAt,
+				});
+				await adoptSessionSandboxReserveV1(transaction, admission, {
+					requestId: request.command.requestId,
+					traceId: request.command.traceId,
+				});
+			}
 			await completeIdempotency(
 				transaction,
 				reservationId,
@@ -1403,9 +1420,8 @@ export class PostgresConversationExecutionTransactionV1
 				transaction,
 				text(request.command.conversationId),
 			);
-			if (!conversation || !matchesBinding(conversation, authority)) {
+			if (!conversation || !matchesBinding(conversation, authority))
 				return { outcome: "denied" };
-			}
 			const scope = {
 				scopeType: "conversation",
 				scopeId: conversation.conversationId,
@@ -1414,6 +1430,15 @@ export class PostgresConversationExecutionTransactionV1
 				key: text(request.command.idempotencyKey, 128),
 			};
 			const existing = await readIdempotency(transaction, scope);
+			if (
+				!(await personalRuntimeAdmissionAllowed(
+					transaction,
+					authority,
+					conversation.conversationId,
+					!existing,
+				))
+			)
+				return { outcome: "denied" };
 			if (existing) {
 				if (existing.request_digest !== request.requestDigest) {
 					return { outcome: "conflict", reason: "idempotency_conflict" };
@@ -1894,9 +1919,8 @@ export class PostgresConversationExecutionTransactionV1
 				transaction,
 				text(request.command.conversationId),
 			);
-			if (!conversation || !matchesBinding(conversation, authority)) {
+			if (!conversation || !matchesBinding(conversation, authority))
 				return { outcome: "denied" };
-			}
 			const scope = {
 				scopeType: "conversation",
 				scopeId: conversation.conversationId,
@@ -1905,6 +1929,15 @@ export class PostgresConversationExecutionTransactionV1
 				key: text(request.command.idempotencyKey, 128),
 			};
 			const existing = await readIdempotency(transaction, scope);
+			if (
+				!(await personalRuntimeAdmissionAllowed(
+					transaction,
+					authority,
+					conversation.conversationId,
+					!existing,
+				))
+			)
+				return { outcome: "denied" };
 			if (existing) {
 				if (existing.request_digest !== request.requestDigest) {
 					return { outcome: "conflict", reason: "idempotency_conflict" };

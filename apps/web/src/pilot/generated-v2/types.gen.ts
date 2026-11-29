@@ -1032,6 +1032,41 @@ export type DeploymentConfigurationProjectionV2 = {
     templates: Array<DeploymentTemplateProjectionV2>;
 };
 
+export type DeploymentConfigurationProjectionV3 = {
+    modelCatalog: DeploymentModelCatalogProjectionV2;
+    multiServiceResourceCap?: {
+        cpuMillicores: number;
+        memoryMiB: number;
+        storageGiB: number;
+    };
+    multiServiceResourceDefaultProfileRef?: string;
+    multiServiceResourceProfiles?: Array<{
+        displayName: string;
+        estimatedResources: {
+            cpuMillicores: number;
+            memoryMiB: number;
+            storageGiB: number;
+        };
+        profileId: string;
+        storageSize?: string;
+    }>;
+    multiServiceResourceProfilesSource?: 'deployment' | 'default';
+    schemaVersion: 3;
+    status: DeploymentConfigurationStatusV2;
+    templates: Array<{
+        allowedEnvironmentKeys: Array<string>;
+        allowedSecretKeys: Array<string>;
+        browser: DeploymentTemplateBrowserV1;
+        connectionEnabled: boolean;
+        displayName: string;
+        readiness?: {
+            revision: string | null;
+            state: 'ready' | 'unregistered' | 'unverified' | 'failed' | 'disabled' | 'stale' | 'unavailable';
+        };
+        templateId: string;
+    }>;
+};
+
 export type DeploymentConfigurationStatusV2 = 'populated' | 'empty' | 'unavailable' | 'stale';
 
 export type DeploymentModelCatalogProjectionV2 = {
@@ -1049,6 +1084,15 @@ export type DeploymentModelEndpointProjectionV2 = {
 export type DeploymentModelProjectionV2 = {
     modelId: string;
     reasoningLevels: Array<string>;
+};
+
+export type DeploymentTemplateBrowserV1 = {
+    operations: Array<'navigate' | 'observe' | 'interact' | 'files' | 'handoff' | 'side_effects'>;
+    status: 'available';
+} | {
+    check?: 'navigation' | 'observation' | 'interaction' | 'approval' | 'files' | 'handoff' | 'isolation' | 'recovery' | 'securityNegative';
+    reason: 'unregistered' | 'missing_receipt' | 'unreadable' | 'binding_mismatch' | 'expired' | 'failed' | 'blocked' | 'unknown';
+    status: 'not_configured' | 'unavailable' | 'stale' | 'probe_failed';
 };
 
 export type DeploymentTemplateProjectionV2 = {
@@ -3704,7 +3748,7 @@ export type BeginPlatformConnectionInstallationV1Data = {
 
 export type BeginPlatformConnectionInstallationV1Errors = {
     /**
-     * Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)
+     * Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)
      */
     409: PilotProtocolErrorV1;
 };
@@ -11895,3 +11939,52 @@ export type GetWorkspaceSnapshotV1Responses = {
 };
 
 export type GetWorkspaceSnapshotV1Response = GetWorkspaceSnapshotV1Responses[keyof GetWorkspaceSnapshotV1Responses];
+
+export type GetDeploymentConfigurationV3Data = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v3/deployment/configuration';
+};
+
+export type GetDeploymentConfigurationV3Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type GetDeploymentConfigurationV3Error = GetDeploymentConfigurationV3Errors[keyof GetDeploymentConfigurationV3Errors];
+
+export type GetDeploymentConfigurationV3Responses = {
+    /**
+     * Deployment choices with browser release status per template
+     */
+    200: DeploymentConfigurationProjectionV3;
+};
+
+export type GetDeploymentConfigurationV3Response = GetDeploymentConfigurationV3Responses[keyof GetDeploymentConfigurationV3Responses];

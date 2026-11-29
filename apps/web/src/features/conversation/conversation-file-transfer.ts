@@ -32,6 +32,12 @@ export class ConversationFileTransferError extends Error {
 	}
 }
 
+export function hasCurrentFileLimits(
+	limits: FileLimitsV1 | undefined,
+): limits is FileLimitsV1 {
+	return limits !== undefined && Date.parse(limits.expiresAt) > Date.now();
+}
+
 export function isExpiredFileStatus(status?: number) {
 	return status === 401 || status === 403 || status === 404;
 }

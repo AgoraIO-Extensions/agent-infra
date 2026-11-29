@@ -109,6 +109,9 @@ async function fixture(
 	const applications = input.applications ?? [application()];
 	const agents = input.agents ?? [ownedAgent];
 	const { creationFailure, defaultRelayKeyCandidates } = input;
+	await page.route("**/api/v3/deployment/configuration", (route) =>
+		route.fulfill({ status: 404 }),
+	);
 	const commands: string[] = [];
 	const server = createPilotAgentMockServerV2({
 		getCurrentSession: {
@@ -305,6 +308,242 @@ async function noHorizontalOverflow(page: Page) {
 		),
 	).toBe(true);
 }
+
+test("the application directory shows browser evidence for the matching template", async ({
+	page,
+}) => {
+	await fixture(page);
+	await page.route("**/api/v3/deployment/configuration", (route) =>
+		route.fulfill({
+			json: {
+				...deploymentConfiguration,
+				schemaVersion: 3,
+				templates: deploymentConfiguration.templates.map((template) => ({
+					...template,
+					readiness: { state: "ready", revision: "codex-r1" },
+					browser: { status: "stale", reason: "expired" },
+				})),
+			},
+		}),
+	);
+	await page.goto("/my-agents/new");
+	const directory = page.getByRole("list", { name: "模板就绪状态" });
+	await expect(directory.getByRole("listitem")).toContainText("Codex：可申请");
+	await expect(directory.getByRole("listitem")).toContainText(
+		"浏览器证据过期 · 验收回执已过期",
+	);
+	await noHorizontalOverflow(page);
+});
+
+test("an open application hides expired browser evidence while refreshing only the directory", async ({
+	page,
+}) => {
+	await page.clock.install({ time: new Date("2040-01-01T00:00:00Z") });
+	await fixture(page);
+	const serverTime = Date.UTC(2026, 0, 1);
+	let requests = 0;
+	let allowRefresh = () => {};
+	const waitForRefresh = new Promise<void>((resolve) => {
+		allowRefresh = resolve;
+	});
+	await page.route("**/api/v3/deployment/configuration", async (route) => {
+		const renewed = ++requests > 1;
+		if (renewed) await waitForRefresh;
+		const template = deploymentConfiguration.templates[0];
+		if (!template) throw new Error("Missing registered template");
+		await route.fulfill({
+			headers: {
+				Date: new Date(serverTime).toUTCString(),
+				Expires: new Date(
+					serverTime + (renewed ? 60_000 : 15_000),
+				).toUTCString(),
+			},
+			json: {
+				...deploymentConfiguration,
+				schemaVersion: 3,
+				templates: ["Codex", "Claude"].map((displayName) => ({
+					...template,
+					templateId: displayName.toLowerCase(),
+					displayName,
+					readiness: { state: "ready", revision: "ready-1" },
+					browser:
+						renewed && displayName === "Codex"
+							? { status: "stale", reason: "expired" }
+							: { status: "available", operations: ["observe"] },
+				})),
+			},
+		});
+	});
+	await page.goto("/my-agents/new");
+	const directory = page.getByRole("list", { name: "模板就绪状态" });
+	const codex = directory.getByRole("listitem").filter({ hasText: "Codex" });
+	const claude = directory.getByRole("listitem").filter({ hasText: "Claude" });
+	await expect(codex).toContainText("浏览器可用 · 页面观察");
+	await expect(claude).toContainText("浏览器可用 · 页面观察");
+	await page.getByLabel("Agent 名称", { exact: true }).fill("验收助手");
+	await page.clock.fastForward(16_000);
+	try {
+		await expect(directory).not.toContainText("浏览器可用");
+		await expect(codex).toContainText("可申请");
+		await expect(page.getByLabel("Agent 名称", { exact: true })).toHaveValue(
+			"验收助手",
+		);
+		await page.clock.fastForward(45_000);
+		expect(requests).toBe(2);
+	} finally {
+		allowRefresh();
+	}
+	await expect(codex).toContainText("验收回执已过期");
+	await expect(claude).toContainText("浏览器可用 · 页面观察");
+});
+
+test("short browser evidence lifetimes bound directory renewals until a read fails", async ({
+	page,
+}) => {
+	await page.clock.install({ time: new Date("2040-01-01T00:00:00Z") });
+	await fixture(page);
+	let reads = 0;
+	const date = new Date("2026-01-01T00:00:00Z").toUTCString();
+	await page.route("**/api/v3/deployment/configuration", async (route) => {
+		if (++reads === 3)
+			return route.fulfill({ status: 503, json: { retryable: true } });
+		await route.fulfill({
+			headers: { Date: date, Expires: date },
+			json: {
+				...deploymentConfiguration,
+				schemaVersion: 3,
+				templates: deploymentConfiguration.templates.map((template) => ({
+					...template,
+					readiness: { state: "ready", revision: "ready-1" },
+					browser: { status: "available", operations: ["navigate"] },
+				})),
+			},
+		});
+	});
+	await page.goto("/my-agents/new");
+	const directory = page.getByRole("list", { name: "模板就绪状态" });
+	await expect(directory).toContainText("Codex：可申请");
+	await expect(directory).not.toContainText("浏览器可用");
+	await expect.poll(() => reads).toBe(2);
+	await page.clock.fastForward(1_000);
+	expect(reads).toBe(2);
+	const failed = page.waitForResponse(
+		(response) =>
+			response.url().endsWith("/api/v3/deployment/configuration") &&
+			response.status() === 503,
+	);
+	await page.clock.fastForward(5_000);
+	await failed;
+	await expect(directory).toContainText("暂时无法读取就绪状态");
+	await expect(directory).not.toContainText("浏览器可用");
+	await expect(page.getByRole("combobox", { name: "标准模板" })).toBeDisabled();
+});
+
+for (const mode of ["create", "edit"] as const)
+	test(`a failed browser renewal blocks a completed ${mode} application until the directory recovers`, async ({
+		page,
+	}) => {
+		await page.clock.install({ time: new Date("2040-01-01T00:00:00Z") });
+		const existing = modelOptionApplication();
+		await fixture(page, { applications: [existing] });
+		let failRenewal = false;
+		let writes = 0;
+		const id = "application-browser-1";
+		const route =
+			mode === "create"
+				? "/api/v2/agent-applications"
+				: `/api/v2/agent-applications/${id}`;
+		await page.route(
+			(url) => url.pathname === route,
+			(request) => {
+				if (request.request().method() !== (mode === "create" ? "POST" : "PUT"))
+					return request.fallback();
+				writes++;
+				return request.fulfill({
+					status: mode === "create" ? 201 : 200,
+					json: application(),
+				});
+			},
+		);
+		const templateName = "Codex 研发";
+		const serverTime = Date.UTC(2026, 0, 1);
+		await page.route("**/api/v3/deployment/configuration", (request) => {
+			if (failRenewal)
+				return request.fulfill({ status: 503, json: { retryable: true } });
+			return request.fulfill({
+				headers: {
+					Date: new Date(serverTime).toUTCString(),
+					Expires: new Date(serverTime + 60_000).toUTCString(),
+				},
+				json: {
+					...deploymentConfiguration,
+					schemaVersion: 3,
+					templates: deploymentConfiguration.templates.map((template) => ({
+						...template,
+						displayName: templateName,
+						readiness: { state: "ready", revision: "ready-1" },
+						browser: { status: "available", operations: ["navigate"] },
+					})),
+				},
+			});
+		});
+		await page.goto(
+			mode === "create" ? "/my-agents/new" : `/my-agents/${id}/edit`,
+		);
+		if (mode === "create") {
+			await pick(page, "标准模板", templateName);
+			await page.getByLabel("Agent 名称", { exact: true }).fill("客户支持助理");
+			await page
+				.getByLabel("用途说明", { exact: true })
+				.fill("面向支持团队的内部知识问答。");
+			await selectCreateModel(page);
+		} else {
+			await expect(page.getByLabel("Agent 名称", { exact: true })).toHaveValue(
+				existing.name,
+			);
+			await page.getByRole("checkbox", { name: "修改模型配置" }).check();
+		}
+		failRenewal = true;
+		const failed = page.waitForResponse(
+			(response) =>
+				response.url().endsWith("/api/v3/deployment/configuration") &&
+				response.status() === 503,
+		);
+		await page.clock.fastForward(61_000);
+		await failed;
+		const submit = page.getByRole("button", {
+			name: mode === "create" ? "提交审批" : "修改并重新提交",
+			exact: true,
+		});
+		await submit.click();
+		await expect(
+			page.locator("#application-deployment-status-message"),
+		).toHaveText("部署选项需要刷新后才能提交标准模板申请。");
+		await expect(
+			page.getByRole("combobox", { name: "标准模板" }),
+		).toContainText(templateName);
+		if (mode === "create")
+			await expect(
+				page.getByRole("checkbox", {
+					name: "Primary endpoint · gpt-5",
+					exact: true,
+				}),
+			).toBeChecked();
+		else
+			await expect(
+				page.getByRole("combobox", { name: "默认模型", exact: true }),
+			).toContainText("Primary endpoint · gpt-5");
+		expect(writes).toBe(0);
+
+		failRenewal = false;
+		await page.getByRole("button", { name: "重新加载部署选项" }).click();
+		await expect(page.locator("#application-deployment-status")).toHaveCount(0);
+		await submit.click();
+		await expect(
+			page.getByText("申请已提交：待审批。", { exact: true }),
+		).toBeVisible();
+		expect(writes).toBe(1);
+	});
 
 async function rect(locator: Locator) {
 	const box = await locator.evaluate((element) => {

@@ -32,7 +32,7 @@ const messageId = "client-turn-1";
 
 async function sdkServer(
 	template: "pi" | "codex" | "opencode" | "claude",
-	beforeCommandsReply?: () => Promise<void>,
+	beforeReply?: (requestType: string) => void | Promise<void>,
 ) {
 	const http = createServer();
 	const server = new WebSocketServer({ server: http });
@@ -99,6 +99,7 @@ async function sdkServer(
 				return socket.send(JSON.stringify({ type: "pong" }));
 			if (!msg) return;
 			requests.push(msg);
+			await beforeReply?.(msg.type);
 			const agentId = msg.agentId ?? agent.id;
 			const payload = { requestId: msg.requestId, agentId, error: null };
 			switch (msg.type) {
@@ -137,7 +138,6 @@ async function sdkServer(
 					agent.id = msg.agentId;
 					return reply("agent.create.response", { ...payload, agent });
 				case "list_commands_request":
-					await beforeCommandsReply?.();
 					return reply("list_commands_response", {
 						...payload,
 						commands: [
@@ -185,7 +185,8 @@ async function sdkServer(
 it("waits for cold ACP restoration when verifying a command on the original OpenCode agent", async () => {
 	const listing = Promise.withResolvers<void>();
 	const restored = Promise.withResolvers<void>();
-	const server = await sdkServer("opencode", async () => {
+	const server = await sdkServer("opencode", async (requestType) => {
+		if (requestType !== "list_commands_request") return;
 		listing.resolve();
 		await restored.promise;
 	});
@@ -432,3 +433,55 @@ it("rejects unsupported Pi input before submission and retains an acknowledged t
 		await rm(path, { recursive: true, force: true });
 	}
 });
+
+it.each([
+	["fetch_agent_request", 0],
+	["send_agent_message_request", 1],
+] as const)(
+	"handles companion loss during %s at the SDK submission boundary",
+	async (disconnectAt, expectedSubmissions) => {
+		const exited = Promise.withResolvers<void>();
+		let subscribed = false;
+		const server = await sdkServer("codex", (requestType) => {
+			if (requestType === "agent.timeline.set_subscription.request")
+				subscribed = true;
+			if (subscribed && requestType === disconnectAt) exited.resolve();
+		});
+		const transport = server.connect();
+		const markUnknown = vi.fn(async () => {});
+		try {
+			const native = await openPaseoNativeSession({
+				session: {
+					runtimeSessionRef: randomUUID(),
+					executionId: messageId,
+					cwd: options.cwd,
+					directory: options.cwd,
+					selection: {
+						schemaVersion: 1,
+						modelOptionId: "primary",
+						reasoningLevel: "high",
+					},
+					admit: vi.fn(),
+					update: vi.fn(),
+					markUnknown,
+				},
+				model: options.model,
+				transport,
+				close: () => transport.close(),
+				hasConfirmedModelTurn: () => false,
+				exited: exited.promise,
+			});
+			await expect(native.prompt("hello")).rejects.toThrow();
+			await exited.promise;
+			expect(
+				server.requests.filter(
+					(request) => request.type === "send_agent_message_request",
+				),
+			).toHaveLength(expectedSubmissions);
+			if (expectedSubmissions) expect(markUnknown).toHaveBeenCalledOnce();
+		} finally {
+			await transport.close();
+			server.close();
+		}
+	},
+);

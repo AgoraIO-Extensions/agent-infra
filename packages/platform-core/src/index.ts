@@ -78,6 +78,10 @@ export * from "./application-registration.js";
 export * from "./application-revision.js";
 export * from "./audit-query.js";
 export * from "./browser-handoff-admission.js";
+export {
+	browserConformanceRelease,
+	readBrowserTemplateConformanceV2,
+} from "./browser-release-evidence.js";
 export * from "./connection-consumer-disable.js";
 export * from "./connection-consumer-registration.js";
 export * from "./connection-installation.js";

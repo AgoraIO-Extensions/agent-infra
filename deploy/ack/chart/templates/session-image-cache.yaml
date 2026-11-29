@@ -2,7 +2,7 @@
 {{- if or (not .Values.sessionRuntimeScheduling.enabled) (ne .Values.sessionRuntimeScheduling.architecture "amd64") (ne (.Values.sessionRuntimeScheduling.runtimeClassName | default "") "") (empty .Values.sessionRuntimeScheduling.imageCache.entries) }}
 {{- fail "required image cache needs ECI Session scheduling, amd64, no RuntimeClass and verified cache entries" }}
 {{- end }}
-{{- $name := printf "%s-session-image-cache" .Release.Namespace }}
+{{- $name := printf "%s-session-image-cache" (include "ack.workloadNamespace" .) }}
 {{- $cacheMap := dict }}
 {{- range .Values.sessionRuntimeScheduling.imageCache.entries }}
 {{- $_ := set $cacheMap .cacheId .images }}
@@ -21,7 +21,7 @@ spec:
   matchConstraints:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchLabels:
         agent-infra.agora.io/managed: session-sandbox-v1
@@ -65,7 +65,7 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchLabels:
         agent-infra.agora.io/managed: session-sandbox-v1
@@ -83,7 +83,7 @@ spec:
   matchConstraints:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchLabels:
         agent-infra.agora.io/managed: session-sandbox-v1
@@ -125,7 +125,7 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ (include "ack.workloadNamespace" .) | quote }}
     objectSelector:
       matchLabels:
         agent-infra.agora.io/managed: session-sandbox-v1

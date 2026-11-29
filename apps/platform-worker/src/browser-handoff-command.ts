@@ -79,7 +79,7 @@ export function browserHandoffFromRuntimeSnapshotV1(input: {
 			operatorId: input.operatorId,
 			runtime,
 		};
-	return { kind: "revoke", runtime };
+	return { kind: "revoke", handoffId: input.command.handoffId, runtime };
 }
 
 function bindingMatchesInvocation(
@@ -112,7 +112,6 @@ function bindingMatchesInvocation(
 		runtime.conversationId === request.conversationId &&
 		runtime.executionId === request.executionId &&
 		runtime.sessionGeneration === request.sessionGeneration &&
-		runtime.resourceFence === request.deliveryFence &&
 		((request.handoff.kind === "take-over" &&
 			request.handoff.operatorId === request.actorId &&
 			request.handoff.subjectId === request.actorId) ||
@@ -155,7 +154,6 @@ export function createBrowserHandoffCommandExecutorV1(input: {
 									? "return-to-agent"
 									: "revoke") &&
 					(request.command.command === "pause" ||
-						request.command.command === "revoke" ||
 						("handoffId" in resolved.handoff &&
 							"handoffId" in request.command &&
 							resolved.handoff.handoffId === request.command.handoffId));
