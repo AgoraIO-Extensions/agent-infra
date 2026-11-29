@@ -1167,9 +1167,6 @@ test("requires the rendered Session ECI admission rather than a RuntimeClass bra
 			policy.spec.failurePolicy = "Ignore";
 		}),
 		variant((policy) => {
-			delete policy.spec.matchConditions;
-		}),
-		variant((policy) => {
 			policy.spec.matchConditions[0].expression = "true";
 		}),
 		variant((policy) => {
@@ -1184,6 +1181,17 @@ test("requires the rendered Session ECI admission rather than a RuntimeClass bra
 			() => assertSessionEciAdmissionRenderedV1(rendered, "agent-infra"),
 			(error) => error.code === "SESSION_PLACEMENT_UNPROVEN",
 		);
+	const historicalEci = variant((policy) => {
+		delete policy.spec.matchConditions;
+	});
+	assert.equal(
+		assertSessionEciAdmissionRenderedV1(historicalEci, "agent-infra", "eci"),
+		"amd64",
+	);
+	assert.throws(
+		() => assertSessionEciAdmissionRenderedV1(historicalEci, "agent-infra", "acs"),
+		(error) => error.code === "SESSION_PLACEMENT_UNPROVEN",
+	);
 });
 
 test("the entry reads only with get and fails closed on missing input or read failure", async () => {
