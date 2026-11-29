@@ -50,6 +50,9 @@ const item = z.object({
 	content: z.unknown(),
 });
 const timelinePageSize = 100;
+// shortcut: 16 pages, bounded by the 30-second provider request deadline; raise with a paged result contract.
+const maximumTimelinePages = 16;
+const maximumTimelineItems = maximumTimelinePages * timelinePageSize;
 const timeline = z.object({
 	items: z.array(item).max(timelinePageSize),
 	hasMore: z.boolean(),
@@ -263,8 +266,14 @@ export async function executionResult(
 	let before = Number.POSITIVE_INFINITY;
 	let foundOriginal = false;
 	let laterTurn = false;
+	let pagesRead = 0;
+	let itemsRead = 0;
 	const text: string[] = [];
 	while (true) {
+		pagesRead++;
+		itemsRead += page.items.length;
+		if (pagesRead > maximumTimelinePages || itemsRead > maximumTimelineItems)
+			throw Error("Native timeline exceeds limit");
 		if (
 			page.items.some(
 				(entry) => entry.sessionId !== row.session || entry.orderSeq >= before,
