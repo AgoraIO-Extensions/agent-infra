@@ -511,13 +511,13 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
 			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
 		}
-		if (active) {
-			if (command === "status") context.selectedRevision = active.revision;
-			const values = JSON.parse(capture(context,"helm",["get","values",lane.release,"-n",lane.helmHistoryNamespace,"--revision",String(active.revision),"-o","json"]));
-			if (values.deploymentRelease) {
-				const release=validateDeploymentRelease(values.deploymentRelease);
-				context.receipt.sourceSha=release.source.sha;context.receipt.version=release.version;context.receipt.publication={runId:release.source.releaseRun,attempt:release.source.attempt};
-			}
+		if (command === "status" && active) context.selectedRevision = active.revision;
+		const sourceRevision = command === "rollback" ? history.at(-1)?.revision : active?.revision;
+		if (!sourceRevision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
+		const values = JSON.parse(capture(context,"helm",["get","values",lane.release,"-n",lane.helmHistoryNamespace,"--revision",String(sourceRevision),"-o","json"]));
+		if (values.deploymentRelease) {
+			const release=validateDeploymentRelease(values.deploymentRelease);
+			context.receipt.sourceSha=release.source.sha;context.receipt.version=release.version;context.receipt.publication={runId:release.source.releaseRun,attempt:release.source.attempt};
 		}
 		return;
 	}
