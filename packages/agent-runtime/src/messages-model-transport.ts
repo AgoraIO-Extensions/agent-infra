@@ -349,6 +349,14 @@ export async function openRuntimeMessagesTransport(
 				};
 			};
 			try {
+				if (mutation) {
+					const call = request.headers["x-agent-infra-tool-call"];
+					if (typeof call !== "string" || !call) throw new Error();
+					assertOpen();
+					await mutation(decodeURIComponent(call), request);
+					response.writeHead(204, { "cache-control": "no-store" }).end();
+					return;
+				}
 				const chunks: Buffer[] = [];
 				let size = 0;
 				for await (const chunk of request) {
@@ -382,14 +390,6 @@ export async function openRuntimeMessagesTransport(
 					});
 					assertOpen();
 					response.end();
-					return;
-				}
-				if (mutation) {
-					const call = request.headers["x-agent-infra-tool-call"];
-					if (typeof call !== "string" || !call) throw new Error();
-					assertOpen();
-					await mutation(decodeURIComponent(call), request);
-					response.writeHead(204, { "cache-control": "no-store" }).end();
 					return;
 				}
 				const body = JSON.parse(
