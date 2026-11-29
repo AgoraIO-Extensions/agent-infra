@@ -63,6 +63,10 @@ export interface RuntimeMessagesTransportOptions {
 	readonly piAutoCompaction?: true;
 	readonly openCodeSkills?: {
 		readonly folders: readonly string[];
+		commitMutation?(
+			id: string,
+			bytes: AsyncIterable<Uint8Array>,
+		): Promise<void>;
 		verifySources(): Promise<void>;
 		revalidate(): void;
 	};
@@ -233,6 +237,11 @@ export async function openRuntimeMessagesTransport(
 					: options.client === "opencode" && request.url === "/opencode/skills"
 						? options.openCodeSkills?.folders
 						: undefined;
+			const mutation =
+				options.client === "opencode" &&
+				request.url === "/opencode/workspace-commit"
+					? options.openCodeSkills?.commitMutation
+					: undefined;
 			const skillReader =
 				options.client === "pi" && request.url === "/pi/skill-read"
 					? options.piSkills?.read
@@ -373,6 +382,14 @@ export async function openRuntimeMessagesTransport(
 					});
 					assertOpen();
 					response.end();
+					return;
+				}
+				if (mutation) {
+					const call = request.headers["x-agent-infra-tool-call"];
+					if (typeof call !== "string" || !call) throw new Error();
+					assertOpen();
+					await mutation(decodeURIComponent(call), request);
+					response.writeHead(204, { "cache-control": "no-store" }).end();
 					return;
 				}
 				const body = JSON.parse(
