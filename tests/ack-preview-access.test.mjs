@@ -36,7 +36,7 @@ if (args.includes("get")) {
 	if (args.slice(args.indexOf("get")).join(" ") !== "get namespace agent-infra-preview-${slot} -o jsonpath={.metadata.uid}") process.exit(1);
 	const reread = fs.readFileSync(process.env.TRACE, "utf8").includes('"kind":"NamespaceRead"');
 	fs.appendFileSync(process.env.TRACE, JSON.stringify({kind:"NamespaceRead"}) + "\\n");
-	if (["empty","empty-grant","appeared","disabled","disabled-grant"].includes(fail) && !(fail === "appeared" && reread)) {
+	if (["empty","empty-grant","appeared","disabled","disabled-grant","disabled-update","disabled-delete"].includes(fail) && !(fail === "appeared" && reread)) {
 		console.error('Error from server (NotFound): namespaces "agent-infra-preview-${slot}" not found'); process.exit(1);
 	}
 	if (fail === "read-denied") {console.error("DO_NOT_PRINT");process.exit(1);}
@@ -55,9 +55,10 @@ if (rule.kind === "SelfSubjectReview") {
 		(a.resource === "namespaces" && a.name === "agent-infra-preview-${slot}" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "${slot}-deploy-input" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "${slot}-certificate-backup" && ["get","update"].includes(a.verb));
-	if (["disabled","disabled-grant"].includes(fail))
+	if (["disabled","disabled-grant","disabled-update","disabled-delete"].includes(fail))
 		allowed = a.resource === "namespaces" && a.verb === "get" && a.name === "agent-infra-preview-${slot}" ||
-			(fail === "disabled-grant" && a.name === "${slot}-certificate-backup" && a.verb === "update");
+			(fail === "disabled-grant" && a.name === "${slot}-certificate-backup" && a.verb === "update") ||
+			(fail === "disabled-" + a.verb && a.resource === "deployments" && a.name === "agent-infra-api" && a.namespace === "agent-infra-preview-${slot}");
 	if (a.namespace === "agent-infra" && a.name === "agent-infra-directory" && fail === "production-" + a.verb) allowed = true;
 	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-${slot}" && a.name === "agent-infra-worker") allowed = false;
 	if (fail === "transport" && a.resource === "clusterrolebindings") { console.error("DO_NOT_PRINT");process.exit(1); }
@@ -174,7 +175,12 @@ test("an inactive slot requires its named namespace read and denies its workload
 			.map((row) => [row.verb, row.resource, row.name]),
 		[["get", "namespaces", "agent-infra-preview-p2"]],
 	);
-	assert.equal(fixture(t, "disabled-grant", "p2").run().passed, false);
+	for (const scenario of [
+		"disabled-grant",
+		"disabled-update",
+		"disabled-delete",
+	])
+		assert.equal(fixture(t, scenario, "p2").run().passed, false, scenario);
 	const requests = f
 		.trace()
 		.filter((r) => r.kind === "SelfSubjectAccessReview")

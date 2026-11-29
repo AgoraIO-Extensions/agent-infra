@@ -17,7 +17,7 @@ function accessChecks(id: PreviewSlot, slot: string, present: boolean) {
 		for (const [scope, namespace, expectation] of [
 			["slot", slot, workloadAccess], ["production", production, "denied"], ["system", "kube-system", "denied"],
 		] as const) {
-			for (const verb of scope === "slot" ? ["patch"] : ["patch", "update", "delete"]) {
+			for (const verb of scope === "slot" && id === "p1" ? ["patch"] : ["patch", "update", "delete"]) {
 				checks.push([scope, { namespace, group: "apps", resource, name, verb }, expectation]);
 			}
 		}
