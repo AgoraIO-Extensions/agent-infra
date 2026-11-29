@@ -510,7 +510,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 			for (const run of fallbackRuns) {
 				if (!trusted(run, manualMirror) || stale.has(run.id) || run.status !== "completed") continue;
 				assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-				const attempt = mirrorProducer(actions, run, manualMirror, prepare, dispatchedAt);
+				const attempt = mirrorProducer(actions, run, manualMirror, prepare);
 				if (!attempt) {
 					stale.add(run.id);
 					continue;
