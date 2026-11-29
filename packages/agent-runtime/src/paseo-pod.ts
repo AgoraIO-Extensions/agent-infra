@@ -70,6 +70,7 @@ const requestSchema = z.strictObject({
 	piWorkspaceRead: z.literal(true).optional(),
 	piWorkspaceFiles: z.literal(true).optional(),
 	openCodeSkills: z.literal(true).optional(),
+	openCodeWorkspaceRead: z.literal(true).optional(),
 	proxyPort: z.number().int().min(1).max(65535),
 	proxyToken: z.string().regex(/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/),
 	password: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
@@ -83,6 +84,8 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
+		(permit.openCodeWorkspaceRead &&
+			(template !== "opencode" || !permit.openCodeSkills || permit.textOnly)) ||
 		(permit.codexSkills && (template !== "codex" || permit.textOnly)) ||
 		(permit.browser &&
 			(!supportsPaseoSessionBrowser(template) || permit.textOnly))
@@ -270,6 +273,7 @@ export async function openCodePodConfig(
 	endpoint: string,
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
+	workspaceReadRoot?: string,
 ) {
 	const instructions = await deploymentInstructions(root);
 	const files = [instructions, skills?.instructions].filter(
@@ -282,6 +286,16 @@ export async function openCodePodConfig(
 
 	return {
 		...(files.length ? { instructions: files } : {}),
+		...(workspaceReadRoot
+			? {
+					plugin: [
+						new URL(
+							"../dist/opencode-workspace-read-plugin.mjs",
+							import.meta.url,
+						).href,
+					],
+				}
+			: {}),
 		model: modelId,
 		small_model: modelId,
 		enabled_providers: ["anthropic"],
@@ -328,6 +342,9 @@ export async function openCodePodConfig(
 						read: "ask",
 						external_directory: {
 							"*": "deny",
+							...(workspaceReadRoot
+								? { [join(workspaceReadRoot, "**")]: "allow" }
+								: {}),
 							...Object.fromEntries(
 								skills.folders.map((folder) => [
 									join(root, ".agents", "skills", folder, "*"),
@@ -419,6 +436,7 @@ export async function openPiPodDaemon(input: {
 	piWorkspaceRead?: boolean;
 	piWorkspaceFiles?: boolean;
 	openCodeSkills?: boolean;
+	openCodeWorkspaceRead?: boolean;
 	sessionRef: string;
 	model: string;
 	effort: string;
@@ -441,6 +459,7 @@ export async function openPiPodDaemon(input: {
 		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
 		...(input.piWorkspaceFiles ? { piWorkspaceFiles: true } : {}),
 		...(input.openCodeSkills ? { openCodeSkills: true } : {}),
+		...(input.openCodeWorkspaceRead ? { openCodeWorkspaceRead: true } : {}),
 		proxyPort: Number(endpoint.port),
 		proxyToken: input.proxyToken,
 		password,
@@ -484,6 +503,9 @@ export async function openPiPodDaemon(input: {
 		socket.write("S");
 		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
 		return {
+			...(permit.openCodeWorkspaceRead
+				? { openCodeReadRoot: join(piPodPaths.sockets, nonce + ".reads") }
+				: {}),
 			async writeOpenCodeInstructions(text: string) {
 				if (!ownsInstructions || socket.destroyed) throw failure();
 				const temporary = join(piPodPaths.requests, randomUUID() + ".tmp");
@@ -635,6 +657,11 @@ export async function runPaseoPodCompanion(
 			await launch(permit, nonce, socket, ephemeral);
 		} finally {
 			if (ephemeral) await rm(ephemeral, { recursive: true, force: true });
+			if (permit.openCodeWorkspaceRead)
+				await rm(join(piPodPaths.sockets, nonce + ".reads"), {
+					recursive: true,
+					force: true,
+				});
 		}
 	}
 	async function launch(
@@ -780,11 +807,20 @@ export async function runPaseoPodCompanion(
 				ANTHROPIC_DEFAULT_HAIKU_MODEL: permit.model,
 			};
 		} else if (opencode) {
+			const readRoot = permit.openCodeWorkspaceRead
+				? await directory(join(piPodPaths.sockets, nonce + ".reads"))
+				: undefined;
 			provider = "agent-infra-opencode";
 			command = [opencode.executable, "acp", "--cwd", cwd];
 			env = {
 				PATH: "/usr/bin:/bin",
 				HOME: "/opt/paseo/opencode-home",
+				...(readRoot
+					? {
+							AGENT_INFRA_OPENCODE_READ_ROOT: readRoot,
+							AGENT_INFRA_OPENCODE_WORKSPACE: cwd,
+						}
+					: {}),
 				TMPDIR: tmp,
 				XDG_CONFIG_HOME: "/opt/paseo/opencode-config",
 				XDG_DATA_HOME: await directory(join(base, "data")),
@@ -808,6 +844,7 @@ export async function runPaseoPodCompanion(
 									instructions: join(piPodPaths.requests, nonce + ".skills.md"),
 								}
 							: undefined,
+						readRoot,
 					),
 				),
 			};
