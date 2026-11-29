@@ -2205,7 +2205,7 @@ function isTemplateBrowserReleaseDirectoryAddition(previous, current) {
 	};
 	if (
 		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
-		"aee51199eaf237f2b34b1756d6599a4bf10747ad80778fadc334d75443d6bee6"
+		"10e98dac8ce081c4b6fb44d8b572fed35717ee465920cf12463a5ef11f663aa0"
 	)
 		return false;
 	const normalized = structuredClone(current);
@@ -6142,6 +6142,34 @@ function isCorePodAdmissionOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// #4629 adds the same optional release scope to the readiness request, claims and response.
+function isBrowserReleaseReadinessAddition(previous, current) {
+	const normalized = structuredClone(current);
+	for (const name of [
+		"WorkloadReadinessRequestV1",
+		"WorkloadReadinessGrantClaimsV1",
+		"WorkloadReadinessResponseV1",
+	]) {
+		const properties = normalized.components?.schemas?.[name]?.properties;
+		if (
+			!properties?.browserRelease ||
+			previous.components?.schemas?.[name]?.properties?.browserRelease !==
+				undefined
+		)
+			return false;
+		const digest = createHash("sha256")
+			.update(JSON.stringify(properties.browserRelease))
+			.digest("hex");
+		if (
+			digest !==
+			"9e27dada3e9195b830fa74cdf520f1d5866ebb04decb88b68b8ba08731f316e2"
+		)
+			return false;
+		delete properties.browserRelease;
+	}
+	return sameValue(previous, normalized);
+}
+
 // #1717 delivers the optional, signed Browser declaration/probe facts through
 // the existing readiness and Runtime capability contracts. The fields are
 // additive and remain optional when Browser is absent; no existing operation,
@@ -8499,6 +8527,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isRuntimeSkillReadGrantCommandOpenApiAddition(previous, current) &&
 			!isCorePodAdmissionOpenApiAddition(previous, current) &&
 			!isRuntimeBrowserEvidenceOpenApiAddition(previous, current) &&
+			!isBrowserReleaseReadinessAddition(previous, current) &&
 			!isRuntimeBrowserOperationFactOpenApiAddition(previous, current) &&
 			!isLocalToolBoundaryOpenApiAddition(previous, current) &&
 			!isRuntimeBrowserWorkloadIdentityOpenApiAddition(previous, current) &&

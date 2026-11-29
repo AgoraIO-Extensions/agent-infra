@@ -490,7 +490,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				deployment.runtimeManifest.interactionMode !== "platform-adapter"
 			)
 				throw new Error();
-			let sessionBrowserBinding: BrowserCapabilityBindingV1 | undefined;
+			let sessionBrowserBinding:
+				| (BrowserCapabilityBindingV1 & { sessionUserId?: string })
+				| undefined;
 			if (input.purpose === "business" && input.conversationId) {
 				const sandboxResource = input.sandboxResource;
 				if (
@@ -512,6 +514,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				)
 					throw new Error();
 				sessionBrowserBinding = {
+					...(sandboxResource.sandbox.principal.kind === "user"
+						? { sessionUserId: sandboxResource.sandbox.principal.id }
+						: {}),
 					agentId: input.agentId,
 					sessionId: input.conversationId,
 					sessionGeneration: sandboxResource.sandbox.generation,

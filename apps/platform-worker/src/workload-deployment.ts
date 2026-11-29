@@ -26,6 +26,7 @@ import {
 } from "@agent-infra/platform-core";
 import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { KubeConfig } from "@kubernetes/client-node";
+import { createStandardBrowserReleaseAdmission } from "./browser-release-admission.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	createKubernetesRuntimeAdapterV1,
@@ -283,6 +284,10 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			modelCatalog,
 			modelAccess,
 			probeRuntime,
+			readStandardBrowserRelease: createStandardBrowserReleaseAdmission(
+				new URL("./configuration.mjs", import.meta.url).href,
+				input.policy.namespace,
+			),
 			admissionPolicyRef: input.admissionPolicyRef,
 			registrySubjectRef: input.registrySubjectRef,
 			templateModelBindings,
@@ -360,6 +365,9 @@ export function createWorkloadRuntimeProbeV1(options: {
 						imageDigest: input.imageDigest,
 						...(input.manifest.capabilities?.browser
 							? { browserDeclaration: input.manifest.capabilities.browser }
+							: {}),
+						...(input.manifest.capabilities?.browser && input.browserRelease
+							? { browserRelease: input.browserRelease }
 							: {}),
 						...(input.manifest.capabilities?.browser && input.browserBinding
 							? { browserBinding: input.browserBinding }
