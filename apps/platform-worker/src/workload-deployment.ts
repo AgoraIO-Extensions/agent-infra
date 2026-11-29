@@ -287,7 +287,7 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			modelAccess,
 			probeRuntime,
 			readStandardBrowserRelease: createStandardBrowserReleaseAdmission(
-				new URL("./configuration.mjs", import.meta.url).href,
+				"file:///var/run/agent-infra/deployment/",
 				input.policy.namespace,
 			),
 			admissionPolicyRef: input.admissionPolicyRef,

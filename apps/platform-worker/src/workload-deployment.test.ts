@@ -20,6 +20,7 @@ import { createExecutionGrantVerifier } from "../../../packages/agent-runtime/sr
 import { createWorkloadReadinessVerifierV1 } from "../../../packages/agent-runtime/src/readiness.js";
 import { catalogFixture } from "../../../packages/model-catalog/src/catalog.fixture.js";
 import { createRuntimeHostApp } from "../../agent-runtime-host/src/app.js";
+import * as browserReleaseAdmission from "./browser-release-admission.js";
 import {
 	workloadDesiredFixture,
 	workloadTestPolicy,
@@ -257,6 +258,25 @@ describe("production Worker deployment", () => {
 			files,
 		});
 		expect(options.files).toBe(files);
+	});
+	it("resolves browser release files inside the mounted Worker role", async () => {
+		const admission = vi.spyOn(
+			browserReleaseAdmission,
+			"createStandardBrowserReleaseAdmission",
+		);
+		try {
+			const deployment = await input();
+			const options = await createProductionWorkloadWorkerOptionsV1(deployment);
+			expect(admission).toHaveBeenCalledWith(
+				"file:///var/run/agent-infra/deployment/",
+				deployment.policy.namespace,
+			);
+			expect(options.readStandardBrowserRelease).toBe(
+				admission.mock.results[0]?.value,
+			);
+		} finally {
+			admission.mockRestore();
+		}
 	});
 	it("passes only explicit validated dynamic registration policy and the approved adapter", async () => {
 		const deployment = await input();
