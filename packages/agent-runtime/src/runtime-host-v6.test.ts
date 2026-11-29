@@ -236,8 +236,9 @@ it.each([
 
 		const originalExecute = driver.execute.bind(driver);
 		const readNativeMetadata = vi.spyOn(driver, "readNativeMetadataV2");
+		const execute = vi.spyOn(driver, "execute");
 		if (mode !== "normal")
-			vi.spyOn(driver, "execute").mockImplementation(
+			execute.mockImplementation(
 				async (command, context) => {
 					if (mode === "accepted-unknown") {
 						if (command.kind !== "native-command")
@@ -454,6 +455,12 @@ it.each([
 						return first;
 					})
 				: await host.nativeCapabilityV6(delivery);
+		if (mode === "normal") {
+			const sequentialReplay = await host.nativeCapabilityV6(delivery);
+			expect(sequentialReplay).toEqual(response);
+			expect(readNativeMetadata).toHaveBeenCalledOnce();
+			expect(driver.execute).toHaveBeenCalledTimes(1);
+		}
 		if (mode === "accepted-unknown") {
 			expect(response.result).toEqual({
 				outcome: "accepted",

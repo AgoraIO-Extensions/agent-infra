@@ -1655,6 +1655,11 @@ export class RuntimeHost {
 					);
 					const original = current.operations[request.executionId];
 					let capabilityName: string | undefined;
+					if (
+						original?.command.schemaVersion === 2 &&
+						original.command.kind === "native-command"
+					)
+						capabilityName = original.command.capabilityName;
 					if (!original) {
 						read.assertCurrent();
 						const projection = NativeMetadataCommandsProjectionV2Schema.parse(
