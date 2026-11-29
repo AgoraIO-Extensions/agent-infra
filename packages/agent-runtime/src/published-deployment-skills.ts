@@ -236,10 +236,12 @@ export function publishedDeploymentReadActions(
 		"runtimeSessionRef" | "executionId" | "ordinaryTurn" | "recordOperationFact"
 	>,
 	authorize: RuntimeExternalActionAuthorizer,
+	workspaceRead?: (id: string, path: string) => Promise<boolean>,
 ) {
 	type Read = {
 		id: string;
 		path: string;
+		workspace?: boolean;
 		startedAt?: string;
 		source: ReturnType<typeof session>;
 		fact: Extract<RuntimeOperationFactV2, { kind: "tool" }>;
@@ -344,6 +346,7 @@ export function publishedDeploymentReadActions(
 		) {
 			const source = session();
 			const referenceOwner = directory.entryForReference?.(path);
+
 			const entry =
 				referenceOwner ??
 				directory.entries.find((entry) => entry.path === path);
@@ -351,13 +354,14 @@ export function publishedDeploymentReadActions(
 				!source.ordinaryTurn ||
 				!source.recordOperationFact ||
 				!source.executionId ||
-				!entry ||
-				!commands ||
-				calls.has(id)
+				!commands
 			)
 				return false;
-			assertUnambiguous(entry.name);
-			if (commands.some((command) => command.name === entry.name)) return false;
+			if (entry) {
+				assertUnambiguous(entry.name);
+				if (commands.some((command) => command.name === entry.name))
+					return false;
+			}
 			if (referenceOwner) {
 				const original = [...calls.values()].find(
 					(read) =>
@@ -368,14 +372,18 @@ export function publishedDeploymentReadActions(
 				if (!original) return false;
 				assertCurrent(original);
 			}
+			const local = !entry && (await workspaceRead?.(id, path));
+			if (!entry && !local) return false;
+			if (calls.has(id)) return false;
 			const observed = announced.get(id);
 			if (
 				observed &&
 				(observed.finished || observed.path !== path || !sameTurn(observed))
 			)
 				return false;
-			// Reserve before the first await. ACP may request permission more than once.
+			// Reserve before starting authorization. ACP may request permission more than once.
 			const call = observed ?? createRead(id, path, source);
+			call.workspace = local;
 			calls.set(id, call);
 			announced.delete(id);
 			const { fact } = call;
@@ -390,7 +398,7 @@ export function publishedDeploymentReadActions(
 				if (!grant?.revalidate) throw denied();
 				call.revalidate = grant.revalidate;
 				assertCurrent(call);
-				await directory.verifyRead(path);
+				if (!local) await directory.verifyRead(path);
 				assertCurrent(call);
 				const startedAt = new Date().toISOString();
 				await source.recordOperationFact({
@@ -429,7 +437,7 @@ export function publishedDeploymentReadActions(
 		async verifySources() {
 			for (const read of calls.values()) {
 				assertCurrent(read);
-				await directory.verifyRead(read.path);
+				if (!read.workspace) await directory.verifyRead(read.path);
 				assertCurrent(read);
 			}
 		},

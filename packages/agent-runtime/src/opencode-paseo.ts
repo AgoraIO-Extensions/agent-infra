@@ -6,6 +6,7 @@ import {
 	openOpenCodeDeploymentSkills,
 } from "./opencode-deployment-skills.js";
 import { OPENCODE_NATIVE_PROVENANCE } from "./opencode-installation.js";
+import { preparedOpenCodeWorkspaceRead } from "./opencode-workspace-read-path.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -89,14 +90,35 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							hub: options.skillDirectory,
 						})
 					: undefined;
+			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
+			const workspaceRead = Boolean(
+				deployment &&
+					ref?.executionId === session.executionId &&
+					session.executionId &&
+					session.ordinaryTurn &&
+					session.recordOperationFact &&
+					options.authorizeToolAction,
+			);
 			const reads =
-				deployment?.entries.length &&
+				deployment &&
+				(deployment.entries.length || workspaceRead) &&
 				options.authorizeToolAction &&
 				session.ordinaryTurn
 					? openCodeDeploymentReadActions(
 							deployment,
 							() => session,
 							options.authorizeToolAction,
+							workspaceRead
+								? (id, file) =>
+										daemon?.openCodeReadRoot
+											? preparedOpenCodeWorkspaceRead(
+													daemon.openCodeReadRoot,
+													session.cwd,
+													id,
+													file,
+												)
+											: Promise.resolve(false)
+								: undefined,
 						)
 					: undefined;
 			let confirmed = false;
@@ -158,7 +180,6 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				await browser?.close();
 				throw error;
 			});
-			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
 			let transport: PaseoTransport | undefined;
 			async function close() {
 				try {
@@ -180,6 +201,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					endpoint: proxy.modelAccess.endpoint,
 					proxyToken: proxy.modelAccess.credential,
 					openCodeSkills: Boolean(reads),
+					...(workspaceRead && { openCodeWorkspaceRead: true }),
 					...(browser ? { browser: browser.permit } : {}),
 				});
 				const model = "anthropic/" + option.model;
