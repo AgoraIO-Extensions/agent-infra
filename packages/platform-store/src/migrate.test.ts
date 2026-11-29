@@ -968,6 +968,8 @@ describe("Platform PostgreSQL migration foundation", () => {
 				"connection_association_generations",
 				"connection_consumer_disables",
 				"connection_consumer_registrations",
+				// §13.5.7 archives authenticated revocation facts for the original installation.
+				"connection_historical_revocation_receipts",
 				"connection_host_supplies",
 				"connection_installation_authorizations",
 				"connection_installation_commands",
@@ -2289,6 +2291,7 @@ describe("published Relay authority migration", () => {
 			105,
 			106,
 			107,
+			108,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,

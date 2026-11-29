@@ -255,12 +255,8 @@ export const connectionHistoricalRevocationReceipts = platformSchema.table(
 	"connection_historical_revocation_receipts",
 	{
 		id: text("id").primaryKey(),
-		authorizationId: text("authorization_id")
-			.notNull()
-			.references(() => connectionManualInstallations.authorizationId),
-		commandId: text("command_id")
-			.notNull()
-			.references(() => connectionInstallationCommands.id),
+		authorizationId: text("authorization_id").notNull(),
+		commandId: text("command_id").notNull(),
 		target: jsonb("target").notNull(),
 		evidence: jsonb("evidence").notNull(),
 		administratorId: text("administrator_id").notNull(),
@@ -269,6 +265,16 @@ export const connectionHistoricalRevocationReceipts = platformSchema.table(
 			.notNull(),
 	},
 	(table) => [
+		foreignKey({
+			name: "connection_historical_revocation_install_fk",
+			columns: [table.authorizationId],
+			foreignColumns: [connectionManualInstallations.authorizationId],
+		}),
+		foreignKey({
+			name: "connection_historical_revocation_command_fk",
+			columns: [table.commandId],
+			foreignColumns: [connectionInstallationCommands.id],
+		}),
 		uniqueIndex("connection_historical_revocation_install_unique").on(
 			table.authorizationId,
 		),

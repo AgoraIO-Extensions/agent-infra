@@ -1990,8 +1990,8 @@
         }
       },
       "foreignKeys": {
-        "connection_historical_revocation_receipts_authorization_id_connection_manual_installations_authorization_id_fk": {
-          "name": "connection_historical_revocation_receipts_authorization_id_connection_manual_installations_authorization_id_fk",
+        "connection_historical_revocation_install_fk": {
+          "name": "connection_historical_revocation_install_fk",
           "tableFrom": "connection_historical_revocation_receipts",
           "tableTo": "connection_manual_installations",
           "schemaTo": "platform",
@@ -2004,8 +2004,8 @@
           "onDelete": "no action",
           "onUpdate": "no action"
         },
-        "connection_historical_revocation_receipts_command_id_connection_installation_commands_id_fk": {
-          "name": "connection_historical_revocation_receipts_command_id_connection_installation_commands_id_fk",
+        "connection_historical_revocation_command_fk": {
+          "name": "connection_historical_revocation_command_fk",
           "tableFrom": "connection_historical_revocation_receipts",
           "tableTo": "connection_installation_commands",
           "schemaTo": "platform",
