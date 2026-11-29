@@ -23,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      browser_declaration:
+        description: Optional Browser declaration JSON for standard Pi, Claude and OpenCode acceptance images
+        required: false
+        type: string
+        default: ""
       smoke:
         description: Run the two-architecture release smoke with an isolated tag
         required: false
@@ -157,6 +162,7 @@ jobs:
       - name: Build and publish standard templates and custom base
         env:
           PLATFORM: ${{ matrix.platform }}
+          STANDARD_BROWSER_DECLARATION: ${{ inputs.smoke && inputs.browser_declaration || '' }}
           RELEASE_SOURCE_SHA: ${{ env.RELEASE_SOURCE_SHA }}
         run: |
           test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
