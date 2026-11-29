@@ -271,8 +271,7 @@ export function deployedPreviewRevision(slot: Slot): number {
 	return revision;
 }
 
-function bindInstallation(dir: string, id: Identity) {
-	const file = materialFile(dir, marker);
+function installationMarker(file: string, id: Identity) {
 	const value = existsSync(file)
 		? json(readFileSync(file, "utf8"))
 		: {
@@ -290,6 +289,11 @@ function bindInstallation(dir: string, id: Identity) {
 			value.schemaVersion === 1,
 		"PREVIEW_INSTALLATION_ID_MISMATCH",
 	);
+	return value;
+}
+function bindInstallation(dir: string, id: Identity) {
+	const file = materialFile(dir, marker);
+	const value = installationMarker(file, id);
 	writeFileSync(
 		file,
 		JSON.stringify({ ...value, namespaceUid: id.uid }, null, 2) + "\n",
@@ -663,6 +667,10 @@ function validWriter(runId: unknown, attempt: unknown): boolean {
 	);
 }
 
+function readStatusMarker(slot: Slot) {
+	return json(kube(slot, ["get", "secret", "preview-slot-status", "-n", namespace, "--ignore-not-found", "-o", "json"]));
+}
+
 /** The namespace's data belongs to a branch until the namespace is destroyed. */
 export function assertPreviewBranch(slot: Slot, expected?: string, initial = liveNamespace(slot)): string | undefined {
 	if (!initial) return;
@@ -673,19 +681,6 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 	);
 	const records = helmRecords(slot);
 	const [row] = revisions(slot);
-	const readMarker = () =>
-		json(
-			kube(slot, [
-				"get",
-				"secret",
-				"preview-slot-status",
-				"-n",
-				namespace,
-				"--ignore-not-found",
-				"-o",
-				"json",
-			]),
-		);
 	let emptyMarker;
 	let branch: string | undefined;
 	if (row) {
@@ -760,7 +755,7 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 		);
 	} else {
 		check(!records.length, "PREVIEW_SLOT_HISTORY_INVALID");
-		const status = readMarker();
+		const status = readStatusMarker(slot);
 		emptyMarker = status;
 		const field = (name: string) =>
 			Buffer.from(status?.data?.[name] ?? "", "base64").toString("utf8");
@@ -786,13 +781,28 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 			last?.revision === row?.revision &&
 			last?.status === row?.status &&
 			isDeepStrictEqual(records, helmRecords(slot)) &&
-			(row || isDeepStrictEqual(emptyMarker, readMarker())),
+			(row || isDeepStrictEqual(emptyMarker, readStatusMarker(slot))),
 		"PREVIEW_SLOT_HISTORY_CHANGED",
 	);
 	return branch;
 }
 
 const replaceRun = "agent-infra.agora.io/preview-replace-run";
+
+function initialBranchHash(
+	meta: ReturnType<typeof liveNamespace>,
+	writer: { runId: string; attempt: string },
+	requestedHash: string,
+	lookup: (runId: string, attempt: string) => string,
+): string {
+	const creator = /^([1-9]\d{0,15})\/([1-9]\d{0,8})$/u.exec(meta.annotations?.["agent-infra.agora.io/p1-created-attempt"] ?? "");
+	check(creator && (creator[1] !== writer.runId || Number(creator[2]) <= Number(writer.attempt)), "PREVIEW_SLOT_HISTORY_INVALID");
+	const recorded = meta.annotations?.["agent-infra.agora.io/p1-created-branch-sha256"];
+	if (recorded === undefined) return creator[1] === writer.runId ? requestedHash : lookup(creator[1]!, creator[2]!);
+	check(typeof recorded === "string" && /^[0-9a-f]{64}$/u.test(recorded), "PREVIEW_SLOT_HISTORY_INVALID");
+	check(creator[1] !== writer.runId || recorded === requestedHash, "PREVIEW_SLOT_HISTORY_CHANGED");
+	return recorded;
+}
 
 /** Select the occupied installation before entering the private UID-confirmed destroy. */
 export function preparePreviewDeployment(
@@ -812,34 +822,49 @@ export function preparePreviewDeployment(
 	const id = namespaceIdentity(meta);
 	check(id && validWriter(writer.runId, writer.attempt), "PREVIEW_REPLACE_TARGET_INVALID");
 	const reserved = meta.annotations?.[replaceRun] === writer.runId + "/" + id.uid;
+	const file = materialFile(materialDir(slot), marker);
+	const input = existsSync(file) ? readFileSync(file) : undefined;
 	if (!reserved || !replace) {
 		check(!meta.deletionTimestamp && status.state !== "terminating", "PREVIEW_SLOT_OCCUPIED");
-		const owner = assertPreviewBranch(slot, replace ? undefined : branch, meta);
 		const requestedHash = createHash("sha256").update(branch).digest("hex");
-		let ownerHash: string;
-		if (owner) {
-			check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
-			ownerHash = createHash("sha256").update(owner).digest("hex");
-		} else {
-			// The namespace is already occupied if bootstrap stopped before the first Helm revision.
-			const creator = /^([1-9]\d{0,15})\/([1-9]\d{0,8})$/u.exec(meta.annotations?.["agent-infra.agora.io/p1-created-attempt"] ?? "");
-			check(creator && (creator[1] !== writer.runId || Number(creator[2]) <= Number(writer.attempt)), "PREVIEW_SLOT_HISTORY_INVALID");
-			const recorded = meta.annotations?.["agent-infra.agora.io/p1-created-branch-sha256"];
-			if (recorded !== undefined) {
-				check(typeof recorded === "string" && /^[0-9a-f]{64}$/u.test(recorded), "PREVIEW_SLOT_HISTORY_INVALID");
-				check(creator[1] !== writer.runId || recorded === requestedHash, "PREVIEW_SLOT_HISTORY_CHANGED");
-				ownerHash = recorded;
-			} else {
-				ownerHash = creator[1] === writer.runId ? requestedHash : creatorBranchHash(creator[1]!, creator[2]!);
+		const initializing = meta.labels["agent-infra.agora.io/preview-status"] === "initializing";
+		let creatorHash: string | undefined;
+		if (initializing) {
+			creatorHash = initialBranchHash(meta, writer, requestedHash, creatorBranchHash);
+			check(!status.branchSha256 || status.branchSha256 === creatorHash, "PREVIEW_SLOT_HISTORY_CHANGED");
+			const installed = installationMarker(file, id);
+			if (creatorHash !== requestedHash) {
+				check(replace, "PREVIEW_SLOT_OCCUPIED");
+				check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
+				check(installed.namespaceUid === undefined, "PREVIEW_INSTALLATION_ID_MISMATCH");
 			}
+			// Namespace creation precedes the RoleBinding needed to read Helm history.
+			check(meta.finalizers?.includes("agent-infra.agora.io/p1-bootstrap") &&
+				!meta.annotations?.["agent-infra.agora.io/p1-destroy-uid"] &&
+				isDeepStrictEqual(meta, liveNamespace(slot)), "PREVIEW_SLOT_HISTORY_CHANGED");
+			kube(slot, ["apply", "--server-side", "--field-manager=agent-infra-preview-deploy", "-f",
+				join(slot.laneRoot, "environments", "p1", "deploy-access.yaml")]);
 		}
-		check(!status.branchSha256 || ownerHash === status.branchSha256, "PREVIEW_SLOT_HISTORY_CHANGED");
+		const owner = assertPreviewBranch(slot, replace ? undefined : branch, meta);
+		if (owner) check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
+		const ownerHash = owner ? createHash("sha256").update(owner).digest("hex") :
+			(creatorHash ?? initialBranchHash(meta, writer, requestedHash, creatorBranchHash));
+		check((!creatorHash || ownerHash === creatorHash) && (!status.branchSha256 || ownerHash === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
 		if (ownerHash === requestedHash) return id.uid;
 		check(replace, "PREVIEW_SLOT_OCCUPIED");
 		check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
+		if (initializing && !owner && !readStatusMarker(slot)) {
+			// Private destroy requires bootstrap's fresh-slot marker even when the first install stopped before creating it.
+			check(isDeepStrictEqual(meta, liveNamespace(slot)), "PREVIEW_SLOT_HISTORY_CHANGED");
+			kube(slot, ["create", "-f", "-", "-o", "name"], JSON.stringify({
+				apiVersion: "v1", kind: "Secret", metadata: {
+					name: "preview-slot-status", namespace,
+					ownerReferences: [{ apiVersion: "v1", kind: "Namespace", name: namespace, uid: id.uid }],
+				},
+				stringData: { state: "initializing", freshDestroy: "true", inventoryComplete: "true" },
+			}));
+		}
 	}
-	const file = materialFile(materialDir(slot), marker);
-	const input = existsSync(file) ? readFileSync(file) : undefined;
 	if (input) check(json(input.toString("utf8"))?.namespaceUid === undefined, "PREVIEW_INSTALLATION_ID_MISMATCH");
 	if (!reserved) {
 		// The run may resume only on this namespace. A new occupant cannot inherit its UID.
