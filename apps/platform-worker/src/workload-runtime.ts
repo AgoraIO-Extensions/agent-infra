@@ -769,6 +769,7 @@ export function createWorkloadRuntimeV1(
 	runReconciliationStep<T>(
 		state: WorkloadReconciliationStateV1 | null,
 		step: () => Promise<T>,
+		onRegisteredPod?: (uid: string) => void,
 	): Promise<T>;
 	observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
@@ -898,6 +899,7 @@ export function createWorkloadRuntimeV1(
 		sequence: number;
 		observing: number;
 		promoted: boolean;
+		registeredPodUid?: string;
 		pass?: ReadinessPass;
 	};
 	const stepScope = new AsyncLocalStorage<StepScope>();
@@ -1821,7 +1823,9 @@ export function createWorkloadRuntimeV1(
 				matchesStep(scope, state)
 			)
 				scope.pass = passed;
-			return health;
+			return expectedPodUid && expectedPodUid !== passedPodUid
+				? ("drifted" as const)
+				: health;
 		} finally {
 			if (scope) scope.observing--;
 		}
@@ -1878,7 +1882,9 @@ export function createWorkloadRuntimeV1(
 				podUid: passedPodUid,
 				passedAt: Date.now(),
 			});
-		return health;
+		return expectedPodUid && expectedPodUid !== (passedPodUid ?? pass.podUid)
+			? ("drifted" as const)
+			: health;
 	}
 	async function observeVerifiedControl(
 		state: WorkloadReconciliationStateV1,
@@ -1930,7 +1936,7 @@ export function createWorkloadRuntimeV1(
 			: health;
 	}
 	return {
-		async runReconciliationStep(state, step) {
+		async runReconciliationStep(state, step, onRegisteredPod) {
 			const scope: StepScope = {
 				state,
 				snapshot: structuredClone(state),
@@ -1940,7 +1946,10 @@ export function createWorkloadRuntimeV1(
 				promoted: false,
 			};
 			try {
-				return await stepScope.run(scope, step);
+				const result = await stepScope.run(scope, step);
+				if (scope.active && scope.observing === 0 && scope.registeredPodUid)
+					onRegisteredPod?.(scope.registeredPodUid);
+				return result;
 			} finally {
 				// Async children inherit ALS after the callback returns; invalidate them too.
 				if (scope.active && scope.observing > 0 && scope.state)
@@ -2925,6 +2934,15 @@ export function createWorkloadRuntimeV1(
 				!(await adapter.closeAgent(state.agentId, state.revision, state.fence))
 			)
 				throw new Error("Workload route is closing");
+			const rememberPod = () => {
+				if (
+					scope?.active &&
+					scope.sequence === sequence &&
+					matchesStep(scope, state) &&
+					pass
+				)
+					scope.registeredPodUid = pass.podUid;
+			};
 			const workload = desiredForRecovery(state);
 			if (options.policy.sigCoreSdkTrialImage) {
 				await adapter.promote(
@@ -2933,6 +2951,7 @@ export function createWorkloadRuntimeV1(
 					"closed",
 					reconcileCertificateState,
 				);
+				rememberPod();
 				return;
 			}
 			const result = await adapter.switchRoute(
@@ -2957,6 +2976,7 @@ export function createWorkloadRuntimeV1(
 			);
 			if (result.status !== "completed")
 				throw new Error("Workload route is unavailable");
+			rememberPod();
 		},
 		async cleanup(state, deleteNewVolume, input) {
 			if (

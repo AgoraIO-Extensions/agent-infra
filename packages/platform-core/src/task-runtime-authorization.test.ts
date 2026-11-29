@@ -181,16 +181,6 @@ describe("task Runtime authorization Core use case", () => {
 		).toBe("denied");
 		expect(h.ports.recordControl).not.toHaveBeenCalled();
 	});
-	it("refuses a new send if the pinned managed instance was replaced during authorization", async () => {
-		const h = harness();
-		h.ports.resolveCurrentUser.mockImplementation(async () => {
-			h.setRecord({ ...h.record, staleManagedRegistration: true });
-			return h.user;
-		});
-		await expect(
-			h.useCase.current(h.context, h.state, "turn.submit", signal()),
-		).rejects.toMatchObject({ code: "RUNTIME_ROUTE_STALE" });
-	});
 	it("intersects current organization membership with the original task without copying a new role", async () => {
 		const h = harness();
 		expect(

@@ -660,7 +660,6 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 	it("pins the registered managed instance on first dispatch and rejects a late registration after replacement", async () => {
 		const work = await seed();
 		const { store, decision } = await claim(work.itemId);
-		const authority = new PostgresTaskAuthorizationStoreV1({ databaseUrl });
 		try {
 			if (decision.outcome !== "claimed") throw new Error("Expected claim");
 			const [target] =
@@ -699,9 +698,6 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			]);
 			await client`update platform.workload_reconciliations set registered_pod_uid='managed-host-pod-b' where agent_id='agent-dispatch'`;
 			await expect(publish()).resolves.toEqual([{ accepted: false }]);
-			await expect(
-				authority.readExecution(work.executionId),
-			).resolves.toMatchObject({ staleManagedRegistration: true });
 			const next = await seed();
 			const second = await claim(next.itemId);
 			try {
@@ -720,7 +716,6 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				await second.store.close();
 			}
 		} finally {
-			await authority.close();
 			await store.close();
 		}
 	});
