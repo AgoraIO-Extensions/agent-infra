@@ -200,6 +200,7 @@ function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
 	return sql`r.delivery_status='pending' and r.acceptance_status='accepted'
       and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
       and e.status in ('submitted','processing','unknown')
+      and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
       and not exists (
         select 1 from platform.wecom_receipts later
         where later.execution_id=r.execution_id and later.acceptance_status='accepted'
@@ -379,8 +380,7 @@ export class PostgresWecomChannelV1
 					personal: boolean;
 				}[]
 			>`
-					select c.configuration, a.authorization_revision,
-						platform.current_personal_runtime(a.id) is not null as personal,
+				select c.configuration, a.authorization_revision, platform.current_personal_runtime(a.id) is not null as personal,
 					${transaction.unsafe(agentManagementStateJsonSql("app"))} as management
 				from platform.agents a
 				join platform.agent_applications app on app.agent_id = a.id
@@ -1208,7 +1208,7 @@ export class PostgresWecomChannelV1
     cross join lateral (select coalesce(e.status in ('failed','cancelled') or (e.status='completed' and exists (select 1 from platform.conversation_events t where t.conversation_id=e.conversation_id and t.execution_id=e.execution_id and t.source='runtime' and t.event_type='execution.status' and t.event_payload->>'status'='completed' and t.runtime_cursor is not null)),false) as answer_ready) ready
     cross join lateral (select r.acceptance_status='accepted' and r.execution_id is not null and exists (select 1 from platform.wecom_receipts later where later.execution_id=r.execution_id and later.acceptance_status='accepted' and (later.created_at,later.id)>(r.created_at,r.id) and not exists (select 1 from platform.outbox_items s where s.request_id=later.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=later.execution_id)) as merged) merging
     left join lateral (select case when m.status='failed' or s.status='failed' then 'failed' when s.status='succeeded' then 'accepted' else 'pending' end as supplement_state,m.failure_code as supplement_failure_code from platform.outbox_items s left join platform.conversation_messages m on m.message_id=s.payload->>'messageId' and m.conversation_id=r.conversation_id where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id limit 1) supplementing on true
-			where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and (merging.merged or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
+    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and (merging.merged or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
 			if (!row) return null;
 			await sql`update platform.wecom_receipts set delivery_status='claimed',fence=fence+1,lease_until=now()+interval '30 seconds',updated_at=now() where id=${row.id}`;
 			// 已合并的回执只发固定说明，不读取答案、结果文件或思考过程。
@@ -1430,7 +1430,7 @@ export class PostgresWecomChannelV1
 		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.created_at,e.status as execution_status,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id)::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
     join platform.wecom_connections w on w.bot_id=r.connection_bot_id
-    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
+    where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
     order by r.created_at limit 64`;
 		return rows.map((row) => ({
 			receiptId: row.id,
@@ -1516,9 +1516,9 @@ export class PostgresWecomChannelV1
 				update platform.wecom_receipts r set stream_frame_seq=r.stream_frame_seq+1
 				from platform.conversation_executions e, platform.wecom_connections w
 				where r.id=${candidate.receiptId} and r.reply_handle=${candidate.replyHandle}
+					and r.actor_id=${candidate.actorId} and r.scope=${sql.json({ ...candidate.scope })}
 					and e.execution_id=r.execution_id and w.bot_id=r.connection_bot_id
-        and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
-        and ${progressReceiptEligible(sql, holderId)}
+					and ${progressReceiptEligible(sql, holderId)}
 				returning r.stream_frame_seq`;
 			return row ? row.stream_frame_seq : null;
 		});
@@ -1550,9 +1550,9 @@ export class PostgresWecomChannelV1
 		return this.#sql.begin(async (sql) => {
 			// 20,480 bytes can need eleven UTF-8 parts with 10-second sends.
 			const rows =
-				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and exists (
+				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and exists (
     select 1 from platform.agents a join platform.agent_applications m on m.agent_id=a.id join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
-    where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and m.service_availability='ready' and c.configuration->>'channelRevision'=${claim.channelRevision}
+    where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=wecom_receipts.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
    ) returning id`;
 			if (rows.length) {
 				for (const [ordinal, file] of media.entries())
@@ -1588,7 +1588,7 @@ export class PostgresWecomChannelV1
 		const starting = status === "sending";
 		return this.#sql.begin(async (sql) => {
 			const [receipt] = starting
-				? await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and delivery_status='sending' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update`
+				? await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${claim.actorId} and scope=${sql.json({ ...claim.scope })} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and delivery_status='sending' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update`
 				: await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='sending' for update`;
 			if (!receipt) return false;
 			const changed =
