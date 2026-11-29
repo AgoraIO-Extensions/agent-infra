@@ -195,6 +195,8 @@ scheduling:
   directory: {}
   postgres: {}
   skillObjectStorage: {}
+  # Bucket creation and database migrations. The bucket falls back to skillObjectStorage.
+  hooks: {}
   worker:
     nodeSelector:
       kubernetes.io/arch: amd64

@@ -7,6 +7,6 @@ if (!config)
 const port = Number(process.env.PORT ?? 8080);
 serve({
 	fetch: createAgentsAnywhereAdapter(config).fetch,
-	hostname: "127.0.0.1",
+	hostname: process.env.BIND_HOST || "127.0.0.1",
 	port,
 });
