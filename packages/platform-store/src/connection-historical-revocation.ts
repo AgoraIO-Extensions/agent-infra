@@ -9,6 +9,7 @@ import {
 import {
 	type ConnectionHistoricalRevocationTargetV1,
 	type ConnectionPrincipalPinAdministrationStoreV1,
+	connectionInstallationCallbackLeaseMs,
 	parseConnectionHistoricalRevocationReceiptV1,
 } from "@agent-infra/platform-core";
 import { sql } from "drizzle-orm";
@@ -45,8 +46,12 @@ async function original(tx: Transaction, authorizationId: string) {
 	const [row] = await tx.execute(sql`
 		select a.id, a.revision as authorization_revision, a.status, a.confirmation_revision,
 			a.expires_at <= clock_timestamp() as expired, a.binding, m.revision, m.agent_id, m.user_id,
-			case when a.binding #>> '{callback,status}' = 'sending'
-				then (a.binding #>> '{callback,attemptExpiresAt}')::numeric end as callback_deadline_ms,
+			case a.binding #>> '{callback,status}'
+				when 'sending' then (a.binding #>> '{callback,attemptExpiresAt}')::numeric
+				when 'delivered' then ceil(extract(epoch from a.updated_at) * 1000)
+				-- Settlement removes the attempt deadline. An unknown forward may have used its full lease.
+				when 'unknown' then ceil(extract(epoch from a.updated_at) * 1000) + ${connectionInstallationCallbackLeaseMs}::bigint
+			end as callback_deadline_ms,
 			m.execution_id, m.connection_agent_id, m.association_revision, m.template, m.template_digest,
 			m.registration_key, m.registration_key_hash, m.registration_state, m.revoke_state,
 			m.receipt, m.consumer_id, m.client_id, m.instance_id, m.supply_state

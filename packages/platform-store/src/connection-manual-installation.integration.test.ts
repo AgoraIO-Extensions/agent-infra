@@ -5242,6 +5242,70 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		};
 	}
 
+	it.each(["delivered", "unknown"] as const)(
+		"archives only observations after the last possible settled or reclaimed callback (%s)",
+		async (status) => {
+			const { run, stateHash } = await mapFirstBegin();
+			const callback = await use.callback.claim({ stateHash, now: Date.now() });
+			if (!callback) throw new Error("missing original callback");
+			if (status === "delivered") {
+				expect(
+					await use.callback.settle({
+						stateHash,
+						attemptId: callback.attemptId,
+						now: Date.now(),
+						status,
+					}),
+				).toBe(true);
+			} else {
+				await client`update platform.connection_installation_authorizations
+					set binding=jsonb_set(binding,'{callback,attemptExpiresAt}',to_jsonb(1::bigint))
+					where id=${run.authorizationId}`;
+				expect(
+					await use.callback.claim({ stateHash, now: Date.now() }),
+				).toBeNull();
+			}
+			const [settled] =
+				await client`select binding #>> '{callback,status}' as status,
+				binding #>> '{callback,attemptExpiresAt}' as deadline, binding #>> '{callback,attemptId}' as attempt
+				from platform.connection_installation_authorizations where id=${run.authorizationId}`;
+			expect(settled).toEqual({ status, deadline: null, attempt: null });
+			await expireAlicePin();
+			await admin.requestRelease(record("overdue-fixture", 1));
+			await revoke({ flow: { run, suffix: "a", worker: "worker-a" } }, false);
+			// Older command history cannot establish the callback's last delivery.
+			await client`update platform.connection_installation_commands set
+				created_at=clock_timestamp()-interval '3 minutes', updated_at=clock_timestamp()-interval '2 minutes',
+				attempt_expires_at=case when attempt_expires_at is not null then clock_timestamp()-interval '1 minute' end
+				where authorization_id=${run.authorizationId}`;
+			const target = await admin.readRevocationTarget(run.authorizationId);
+			if (!target) throw new Error("missing original installation");
+			const request = await archiveRequest(target);
+			const [row] =
+				await client`select ceil(extract(epoch from updated_at)*1000)::bigint as updated
+				from platform.connection_installation_authorizations where id=${run.authorizationId}`;
+			const updated = Number(row?.updated);
+			const archiveAt = (millis: number) =>
+				admin.archiveRevocation({
+					...request,
+					receipt: {
+						...request.receipt,
+						observedAt: new Date(millis).toISOString(),
+					},
+				});
+			expect(await archiveAt(updated - 1)).toEqual({ outcome: "stale" });
+			const cutoff = status === "unknown" ? updated + 15_000 : updated;
+			if (status === "unknown")
+				expect(await archiveAt(updated)).toEqual({ outcome: "stale" });
+			await vi.waitFor(
+				() => expect(Date.now()).toBeGreaterThanOrEqual(cutoff),
+				{ timeout: 20_000, interval: 100 },
+			);
+			expect(await archiveAt(cutoff)).toMatchObject({ outcome: "recorded" });
+		},
+		30_000,
+	);
+
 	it.each(["superseded", "expired", "already closed"])(
 		"archives the lost registration only after its authority is gone (%s)",
 		async (mode) => {
