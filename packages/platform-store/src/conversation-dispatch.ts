@@ -28,6 +28,11 @@ import {
 	type TaskUserDirectoryV1,
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import {
+	browserReceiptRequired,
+	canRecoverBrowserReceipt,
+	readBrowserSideEffect,
+} from "./conversation-browser-receipt.js";
 import { claimWork } from "./conversation-dispatch-claim.js";
 import {
 	type Client,
@@ -114,6 +119,16 @@ export interface PostgresConversationDispatchOptionsV1 {
 	readonly sandboxPolicy?: SessionSandboxPolicyV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
 	readonly databaseUrl: string;
+}
+
+export interface CoreSandboxPodProbeV1 {
+	readonly agentId: string;
+	readonly sessionId: string;
+	readonly sandboxId: string;
+	readonly generation: number;
+	readonly resourceFence: number;
+	readonly pod: SessionSandboxResourceIdentityV1;
+	readonly sandbox: SessionSandboxResourceIdentityV1;
 }
 
 /**
@@ -236,6 +251,95 @@ export class PostgresConversationDispatchStoreV1
 		signal: AbortSignal,
 	): Promise<PlatformQueueResourceSnapshot> {
 		return readPlatformQueueResourceSnapshot(this.#client, signal);
+	}
+
+	/** Observe one settled Core allocation. Its succeeded intent remains eligible for management and idle reclaim during the GET. */
+	async probeReadyCoreSandboxPod(
+		isReplaced: (binding: CoreSandboxPodProbeV1) => Promise<boolean>,
+	): Promise<boolean> {
+		const namespace = this.#sandboxPolicy?.namespace;
+		if (!namespace) return false;
+		const sql = this.#client;
+		const eligible = sql`
+			o.id = 'conversation:sandbox:' || s.conversation_id || ':' || s.session_generation
+			and o.scope_type = 'conversation' and o.scope_id = s.conversation_id
+			and o.operation = 'conversation.sandbox.reconcile.v1' and o.status = 'succeeded'
+			and s.desired_state = 'running' and s.status = 'ready' and s.resource_fence > 0
+			and s.resource_policy->>'podController' = 'sig-core-v1.0.12'
+			and s.resource_policy->>'namespace' = ${namespace} and s.resource_observation->>'status' = 'ready'
+			and exists (select 1 from platform.conversation_executions e
+				where e.conversation_id = s.conversation_id and e.status = 'completed')
+			and not exists (select 1 from platform.conversation_executions e
+				where e.conversation_id = s.conversation_id and e.status not in ('completed', 'failed', 'cancelled'))`;
+		const [row] = await databaseOperation(
+			() => sql<
+				{
+					id: string;
+					probe_token: string;
+					delivery_fence: string;
+					agent_id: string;
+					conversation_id: string;
+					sandbox_id: string;
+					session_generation: string;
+					resource_fence: string;
+					resource_name: string;
+					resource_observation: SessionSandboxObservationV1;
+				}[]
+			>`
+			with due as (
+				select o.id, s.agent_id, s.conversation_id, s.sandbox_id, s.session_generation,
+					s.resource_fence, s.resource_name, s.resource_observation
+				from platform.session_sandbox_allocations s join platform.outbox_items o on ${eligible}
+				where o.available_at <= now()
+				order by o.available_at, o.id limit 1 for update of o skip locked
+			)
+			update platform.outbox_items o set available_at = clock_timestamp() + interval '1 minute'
+			from due where o.id = due.id
+			returning due.*, o.updated_at::text as probe_token, o.delivery_fence`,
+		);
+		if (!row) return false;
+		const resources = row.resource_observation.resources;
+		const pod = resources.find((resource) => resource.kind === "Pod");
+		const sandbox = resources.find((resource) => resource.kind === "Sandbox");
+		if (
+			!pod?.uid ||
+			!sandbox?.uid ||
+			pod.name !== row.resource_name ||
+			sandbox.name !== pod.name ||
+			pod.namespace !== namespace ||
+			sandbox.namespace !== namespace ||
+			pod.controllerUid !== sandbox.uid
+		)
+			return false;
+		const podControllerUid = pod.controllerUid;
+		if (!podControllerUid) return false;
+		const replaced = await isReplaced({
+			agentId: row.agent_id,
+			sessionId: row.conversation_id,
+			sandboxId: row.sandbox_id,
+			generation: Number(row.session_generation),
+			resourceFence: Number(row.resource_fence),
+			pod,
+			sandbox,
+		});
+		if (!replaced) return false;
+		// The GET ran outside the transaction. A newer appointment, claim or binding supersedes it.
+		const reopened = await databaseOperation(
+			() => sql`
+			update platform.outbox_items o set status = 'pending', available_at = clock_timestamp(), updated_at = clock_timestamp()
+			from platform.session_sandbox_allocations s
+			where ${eligible} and o.id = ${row.id} and o.delivery_fence = ${row.delivery_fence}
+				and o.updated_at::text = ${row.probe_token}
+				and s.sandbox_id = ${row.sandbox_id} and s.resource_fence = ${row.resource_fence}
+				and exists (select 1 from jsonb_array_elements(case when jsonb_typeof(s.resource_observation->'resources') = 'array' then s.resource_observation->'resources' else '[]'::jsonb end) r
+					where r->>'kind' = 'Pod' and r->>'name' = ${pod.name} and r->>'namespace' = ${pod.namespace}
+						and r->>'uid' = ${pod.uid} and r->>'controllerUid' = ${podControllerUid})
+				and exists (select 1 from jsonb_array_elements(case when jsonb_typeof(s.resource_observation->'resources') = 'array' then s.resource_observation->'resources' else '[]'::jsonb end) r
+					where r->>'kind' = 'Sandbox' and r->>'name' = ${sandbox.name} and r->>'namespace' = ${sandbox.namespace}
+						and r->>'uid' = ${sandbox.uid})
+			returning o.id`,
+		);
+		return reopened.length === 1;
 	}
 
 	/** #3089：`onWait` 在认领返回 null 时报告固定原因码，只用于观测。 */
@@ -512,7 +616,8 @@ export class PostgresConversationDispatchStoreV1
 					event.binding.conversationId !== input.claim.conversationId ||
 					event.binding.executionId !== input.claim.executionId ||
 					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					event.binding.resourceFence !==
+						state.conversation.sandboxResourceFence
 				)
 					return null;
 				return {
@@ -536,42 +641,37 @@ export class PostgresConversationDispatchStoreV1
 	async readBrowserSideEffectBinding(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly confirmationId: string;
-	}): Promise<unknown | null> {
-		if (input.claim.operation !== "conversation.browser.handoff.v1")
+	}): ReturnType<
+		NonNullable<ConversationDispatchStorePortV1["readBrowserSideEffectBinding"]>
+	> {
+		const command = input.claim.browserHandoff;
+		if (
+			input.claim.operation !== "conversation.browser.handoff.v1" ||
+			!command ||
+			!("confirmationId" in command) ||
+			command.confirmationId !== input.confirmationId
+		)
 			return null;
 		return databaseOperation(() =>
 			this.#client.begin(async (transaction) => {
 				const state = await ownedState(transaction, input.claim, true);
-				if (!state) return null;
-				const [row] = await transaction<{ event_payload: unknown }[]>`
-					select event_payload
-					from platform.conversation_events
-					where conversation_id = ${input.claim.conversationId}
-						and execution_id = ${input.claim.executionId}
-						and event_type = 'browser.side_effect'
-						and event_payload->>'confirmationId' = ${input.confirmationId}
-					order by conversation_cursor desc, event_id desc
-					limit 1
-				`;
-				if (!row) return null;
-				let event: ReturnType<typeof parseConversationPersistedEventPayloadV1>;
-				try {
-					event = parseConversationPersistedEventPayloadV1(row.event_payload);
-				} catch {
-					return null;
-				}
 				if (
-					event.type !== "browser.side_effect" ||
-					event.confirmationId !== input.confirmationId ||
-					event.binding.subjectId !== input.claim.actorId ||
-					event.binding.agentId !== input.claim.agentId ||
-					event.binding.conversationId !== input.claim.conversationId ||
-					event.binding.executionId !== input.claim.executionId ||
-					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					!state ||
+					state.conversation.host_session_ref !== input.claim.hostSessionRef
 				)
 					return null;
-				return event;
+				const original = await readBrowserSideEffect(
+					transaction,
+					state,
+					input.confirmationId,
+				);
+				if (!original) return null;
+				if (
+					browserReceiptRequired(state, command) &&
+					!canRecoverBrowserReceipt(state, original)
+				)
+					return null;
+				return original;
 			}),
 		);
 	}

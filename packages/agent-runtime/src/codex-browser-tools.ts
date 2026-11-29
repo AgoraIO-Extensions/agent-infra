@@ -68,14 +68,31 @@ const schemas: Record<
 		properties: {
 			...pageReferenceProperties,
 			kind: { type: "string", enum: ["screenshot", "download", "upload"] },
-			fileId: { type: "string", minLength: 1, maxLength: 256 },
+			elementId: {
+				type: "string",
+				minLength: 1,
+				maxLength: 256,
+				description: "Current observed element for download or upload.",
+			},
+			attachmentRef: {
+				type: "string",
+				minLength: 1,
+				maxLength: 512,
+				description:
+					"For upload, copy the exact relative path from this turn's attachment manifest.",
+			},
 		},
 		required: ["pageId", "pageRevision", "kind"],
 	},
 	handoff: {
 		type: "object",
 		additionalProperties: false,
-		properties: { reason: { type: "string", minLength: 1, maxLength: 512 } },
+		properties: {
+			reason: {
+				type: "string",
+				enum: ["login", "mfa", "captcha", "human_judgment"],
+			},
+		},
 		required: ["reason"],
 	},
 	side_effects: {

@@ -345,3 +345,46 @@ describe("Worker native metadata gateway", () => {
 		await f.gateway.read(request, new AbortController().signal);
 	});
 });
+
+it("allows only the service-authenticated handoff request and keeps every frame uncached", async () => {
+	const handoffPage = vi.fn(async () => undefined);
+	const app = createWorkerRuntimeNativeMetadataGatewayAppV1({
+		serviceToken: "test-page-service",
+		gateway: { read: vi.fn(), checkHostCurrent: vi.fn() },
+		handoffPage,
+	});
+	const input = {
+		actorId: "user",
+		agentId: "agent",
+		conversationId: "conversation",
+		executionId: "execution",
+		handoffId: "handoff",
+		requestId: "page-request",
+		traceId: "page-trace",
+		command: { kind: "view" },
+	};
+	const post = (body: unknown, token: string) =>
+		app.fetch(
+			new Request(
+				"http://worker/internal/platform-worker/v1/browser-handoff-page",
+				{
+					method: "POST",
+					headers: { authorization: `Bearer ${token}` },
+					body: JSON.stringify(body),
+				},
+			),
+		);
+	expect((await post(input, "foreign-service")).status).toBe(401);
+	expect(
+		(await post({ ...input, host: "http://foreign.test" }, "test-page-service"))
+			.status,
+	).toBe(400);
+	expect(handoffPage).not.toHaveBeenCalled();
+	const denied = await post(input, "test-page-service");
+	expect(denied.status).toBe(404);
+	expect(denied.headers.get("cache-control")).toContain("no-store");
+	expect(handoffPage).toHaveBeenCalledExactlyOnceWith(
+		input,
+		expect.any(AbortSignal),
+	);
+});

@@ -50,8 +50,7 @@ function bindingFromRequest(
 		runtime.sessionGeneration !== request.sessionGeneration ||
 		request.operation.kind !== "execution" ||
 		request.operation.id !== request.executionId ||
-		request.operation.deliveryFence !== runtime.resourceFence ||
-		request.operation.executionDeliveryFence !== runtime.resourceFence
+		request.operation.deliveryFence !== request.operation.executionDeliveryFence
 	) {
 		throw new Error("BROWSER_HANDOFF_BINDING_CONFLICT");
 	}
@@ -100,7 +99,7 @@ function unknownEventFromRequest(
 	const runtime = request.handoff.runtime;
 	const handoffId =
 		"handoffId" in request.handoff
-			? request.handoff.handoffId
+			? (request.handoff.handoffId ?? request.requestId)
 			: request.requestId;
 	const handoffReason =
 		request.handoff.kind === "request"
@@ -123,7 +122,7 @@ function unknownEventFromRequest(
 			conversationId: request.conversationId,
 			executionId: request.executionId,
 			sessionGeneration: request.sessionGeneration,
-			resourceFence: request.operation.deliveryFence,
+			resourceFence: runtime.resourceFence,
 			workloadRevision: runtime.workloadRevision,
 			imageDigest: runtime.imageDigest,
 			capabilityVersion: runtime.capabilityVersion,
@@ -162,7 +161,7 @@ function eventFromResponse(
 	const handoffId =
 		response.record?.handoffId ??
 		("handoffId" in request.handoff
-			? request.handoff.handoffId
+			? (request.handoff.handoffId ?? request.requestId)
 			: request.requestId);
 	const reason =
 		response.record?.reason ??
@@ -187,6 +186,12 @@ function eventFromResponse(
 			? request.handoff
 			: undefined;
 	if (
+		(request.handoff.kind === "revoke" &&
+			(!request.handoff.handoffId ||
+				request.handoff.handoffId !== handoffId ||
+				status === "requested" ||
+				status === "active" ||
+				status === "returning")) ||
 		(addressedHandoff !== undefined &&
 			handoffId !== addressedHandoff.handoffId) ||
 		(operatorId !== undefined &&
@@ -273,7 +278,8 @@ export function createBrowserHandoffEventAdapterV1(input: {
 				conversationId: parsed.event.binding.conversationId,
 				executionId: parsed.event.binding.executionId,
 				sessionGeneration: parsed.event.binding.sessionGeneration,
-				deliveryFence: parsed.event.binding.resourceFence,
+				deliveryFence: parsed.request.operation.executionDeliveryFence,
+				cursorSource: "browser-command",
 				adapterEventKey: `${request.adapterEventKeyPrefix}:${status}`,
 				runtimeCursor: `${request.runtimeCursorPrefix}:${status}`,
 				occurredAt: request.occurredAt,

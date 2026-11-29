@@ -54,7 +54,10 @@ const requestSchema = z.strictObject({
 		.strictObject({
 			port: z.number().int().min(1).max(65535),
 			token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
-			operations: z.array(z.enum(piPaseoBrowserOperations)).min(1).max(3),
+			operations: z
+				.array(z.enum(piPaseoBrowserOperations))
+				.min(1)
+				.max(piPaseoBrowserOperations.length),
 		})
 		.optional(),
 	piSkills: z.literal(true).optional(),

@@ -103,6 +103,7 @@ import {
 } from "./file-assembly.js";
 import type { AgentDefaultRelayKeyRoutesDependencies } from "./http/agent-default-relay-key-routes.js";
 import { createApplicationCredentialProcessDeliveryV1 } from "./http/application-api-credential-routes.js";
+import { createBrowserHandoffPageClient } from "./http/browser-handoff-page-route.js";
 import type { ConfigurationRoutesDependencies } from "./http/configuration-routes.js";
 import type {
 	ConversationAuthorization,
@@ -324,6 +325,10 @@ export interface PlatformApiAssemblyInput {
 		readonly fetch?: typeof fetch;
 	};
 	/** Optional deployment-owned public native metadata reader. */
+	readonly browserHandoffWorker?: {
+		readonly baseUrl: string;
+		readonly serviceToken: string;
+	};
 	readonly nativeMetadata?: Pick<NativeMetadataRoutesDependenciesV1, "reader">;
 	/** Fixed API → Worker ingress; the Store scope resolver is assembled here. */
 	readonly nativeMetadataWorker?: {
@@ -1954,6 +1959,13 @@ export function assemblePlatformApi(
 		...(input.deploymentConfiguration === undefined
 			? {}
 			: { deploymentConfiguration: input.deploymentConfiguration }),
+		...(input.browserHandoffWorker
+			? {
+					browserHandoffPage: createBrowserHandoffPageClient(
+						input.browserHandoffWorker,
+					),
+				}
+			: {}),
 		conversation: {
 			identity: input.identity,
 			authorization: conversationAuthorization,

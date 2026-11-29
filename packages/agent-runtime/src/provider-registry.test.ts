@@ -288,6 +288,25 @@ it.each(["pi", "codex", "claude", "opencode"] as const)(
 			connection: false,
 			supplementaryInstruction: false,
 		});
+		const withAttachments = { ...row, attachments: "passed" as const };
+		expect(
+			projectProviderCapabilities(select([withAttachments]), declared, driver)
+				.attachments,
+		).toBe(template !== "codex");
+		expect(
+			projectProviderCapabilities(
+				select([withAttachments]),
+				{ ...declared, attachments: false },
+				driver,
+			).attachments,
+		).toBe(false);
+		expect(
+			projectProviderCapabilities(
+				select([{ ...withAttachments, probe: "failed" }]),
+				declared,
+				driver,
+			).attachments,
+		).toBe(false);
 		for (const rows of [
 			[{ ...row, resultFiles: undefined }],
 			[{ ...row, imageDigest: "sha256:" + "e".repeat(64) }],
