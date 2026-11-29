@@ -4,6 +4,7 @@ import {
 	codexSessionExecutorAttestationV1,
 	codexSessionExecutorBindingDigestV1,
 	createCodexSessionExecutorBindingV1,
+	discoverRuntimeBrowserCapabilityV1,
 	registeredSessionPodToken,
 	requestCorePodAdmission,
 	selectProviderDeploymentBinding,
@@ -775,6 +776,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						),
 					sandboxResource.observation?.resources.find((r) => r.kind === "Pod")
 						?.uid,
+					input.registeredRuntime?.sessionPodUid,
 					input.signal,
 				);
 				if (
