@@ -194,8 +194,11 @@ const command: RuntimeDriverSubmitTurnCommandV2 = {
 	},
 };
 
-async function setup(standardInstalled = true) {
-	const fixture = await standardMcpFixture();
+async function setup(
+	standardInstalled = true,
+	fixtureOptions: Parameters<typeof standardMcpFixture> = [],
+) {
+	const fixture = await standardMcpFixture(...fixtureOptions);
 	const directory = await mkdtemp(join(tmpdir(), "standard-mcp-driver-"));
 	closes.push(() => rm(directory, { recursive: true, force: true }));
 	const path = join(directory, "driver.json");
@@ -715,8 +718,9 @@ const declaredTools = {
 
 async function setupDynamic(
 	declared: CodexDynamicConnectionClientV1["declared"] = declaredTools,
+	fixtureOptions: Parameters<typeof standardMcpFixture> = [],
 ) {
-	const env = await setup(false);
+	const env = await setup(false, fixtureOptions);
 	await env.driver.close();
 	closes.pop();
 	const reader = {
@@ -904,6 +908,111 @@ it("serves a later call in the same session after the permit is written, then re
 	expect(await env.driver.getStatus(env.ref, reference.executionId)).toBe(
 		"running",
 	);
+});
+
+it("persists only the original Connection response reference for each manual installation call", async () => {
+	const serverRefs = [
+		"server-call-a",
+		"server-call-b",
+		"invalid/ref",
+		undefined,
+	];
+	let response = 0;
+	const env = await setupDynamic(
+		{
+			...declaredTools,
+			tools: declaredTools.tools.map((tool) => ({
+				...tool,
+				name: "execute_action",
+			})),
+		},
+		[
+			undefined,
+			"execute_action",
+			() => ({
+				content: [{ type: "text", text: "call-from-text" }],
+				structuredContent: {
+					status: "COMPLETED",
+					callId: serverRefs[response++],
+				},
+			}),
+		],
+	);
+	env.reader.refusal = undefined;
+	const send = (index: number, request: string) =>
+		env.native.call(request, {
+			callId: `native-call-${index}`,
+			arguments: { text: "call-from-model" },
+		});
+	for (const index of serverRefs.keys()) {
+		send(index, `request-${index}`);
+		expect((await settleCall(env, index + 1)).success).toBe(true);
+	}
+	send(0, "duplicate-request");
+	await settleCall(env, serverRefs.length + 1);
+	expect(toolCalls(env)).toBe(serverRefs.length);
+
+	await completeTurn(env);
+	const journal = JSON.parse(await readFile(env.path, "utf8")).sessions[env.ref]
+		.journals["fixture-turn"];
+	const reopened = await openCodexRuntimeDriverForTest(
+		env.options,
+		async (options) => {
+			const native = new StandardToolNativeFixture();
+			native.options = options;
+			return native;
+		},
+	);
+	closes.push(() => reopened.close());
+	const facts = (await operationEvents(reopened, env.ref))
+		.map((event) => event.payload)
+		.filter((fact) => fact.kind === "tool");
+	const calls = Object.values(journal.standardMcpCalls) as {
+		callId: string;
+		operationRef: string;
+		attemptRef: string;
+	}[];
+	expect(calls).toHaveLength(serverRefs.length);
+	expect(new Set(calls.map((call) => call.operationRef)).size).toBe(
+		serverRefs.length,
+	);
+	expect(new Set(calls.map((call) => call.attemptRef)).size).toBe(
+		serverRefs.length,
+	);
+	const initial = {
+		serviceRef: env.fixture.input.serviceRef,
+		consumerId: "platform",
+		instanceRef: "instance-a",
+		credentialRevision: "r1",
+		verification: "unverified",
+		reason: "record_unavailable",
+	};
+	for (const [index, call] of calls.entries()) {
+		expect(call.callId).toBe(`native-call-${index}`);
+		const attempt = facts.filter(
+			(fact) => fact.operationRef === call.operationRef,
+		);
+		const terminal =
+			index < 2
+				? {
+						...initial,
+						callRef: serverRefs[index],
+						reason: "response_unconfirmed",
+					}
+				: initial;
+		expect(attempt.map((fact) => fact.connection)).toEqual([
+			initial,
+			initial,
+			terminal,
+		]);
+		expect(attempt).toMatchObject(
+			["intent", "started", "completed"].map((phase) => ({
+				phase,
+				attemptRef: call.attemptRef,
+			})),
+		);
+	}
+	expect(toolCalls(env)).toBe(serverRefs.length);
 });
 
 it("refuses a discovery that differs from the declaration and keeps the declaration", async () => {
