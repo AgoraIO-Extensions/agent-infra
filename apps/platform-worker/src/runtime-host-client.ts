@@ -131,9 +131,9 @@ export interface WorkerRuntimeHostClientOptionsV1 {
 	readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
 	readonly fetch?: typeof fetch;
 	/** Resolved from the authorized Workload, never the event or request body. */
-	readonly nativeToolTemplate?: "claude" | "pi";
-	/** Only the admitted Pi SDK browser route starts operations with projected browser metadata. */
-	readonly piBrowserFacts?: true;
+	readonly nativeToolTemplate?: "claude" | "codex" | "pi";
+	/** Only an admitted SDK browser route starts operations with projected browser metadata. */
+	readonly sessionBrowserFacts?: true;
 }
 
 /** Projection of the original accepted Execution, never a subject's current Key alias. */
@@ -1042,6 +1042,9 @@ function workerRuntimeEvent(
 		event.type === "operation" &&
 		event.payload.kind === "tool" &&
 		event.payload.executionBoundary !== undefined &&
+		!(
+			options.nativeToolTemplate === "codex" && event.payload.toolId === "shell"
+		) &&
 		!(options.nativeToolTemplate === "pi" && event.payload.toolId === "Read") &&
 		(options.nativeToolTemplate !== "claude" ||
 			![
@@ -1057,13 +1060,13 @@ function workerRuntimeEvent(
 	)
 		return failure("RUNTIME_EVENT_INVALID", true);
 	return event.schemaVersion === 2 && event.type === "operation"
-		? operationEvent(event, options.piBrowserFacts === true)
+		? operationEvent(event, options.sessionBrowserFacts === true)
 		: event;
 }
 
 function operationEvent(
 	event: RuntimeEventV2,
-	piBrowserFacts: boolean,
+	sessionBrowserFacts: boolean,
 ): ConversationRuntimeOperationEventV2 {
 	const fact = event.payload;
 	const base = {
@@ -1088,7 +1091,7 @@ function operationEvent(
 			kind: "tool",
 			toolId: fact.toolId,
 			// Older Host journals lack the revision/digest pair. Only a complete binding is authoritative.
-			...(piBrowserFacts &&
+			...(sessionBrowserFacts &&
 			fact.browser?.workloadRevision &&
 			fact.browser.imageDigest
 				? {

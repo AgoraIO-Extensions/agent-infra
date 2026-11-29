@@ -8,6 +8,7 @@ import {
 	registeredSessionPodToken,
 	requestCorePodAdmission,
 	selectProviderDeploymentBinding,
+	supportsPaseoSessionBrowser,
 } from "@agent-infra/agent-runtime";
 import {
 	type ApprovedConnectionConsumerTargetV1,
@@ -118,6 +119,7 @@ import {
 	createWorkloadRuntimeV1,
 	drainCacheableCommands,
 	isWorkloadExecutionCapacityCurrentV1,
+	resolveWorkloadExecutionCapacityV1,
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
@@ -205,7 +207,7 @@ function usesPaseoSdkRuntime(modelProjection: unknown): boolean {
 	);
 }
 
-function piSdkBrowserTemplate(
+function sdkBrowserTemplate(
 	deployment: AgentWorkloadDesiredV1,
 	projection: unknown,
 ) {
@@ -213,7 +215,7 @@ function piSdkBrowserTemplate(
 	const modelBinding =
 		validateRuntimeModelProjectionV4(projection).standardTemplateBinding;
 	const browserDeclaration = deployment.runtimeManifest.capabilities?.browser;
-	return modelBinding.driver === "pi" && browserDeclaration
+	return supportsPaseoSessionBrowser(modelBinding.driver) && browserDeclaration
 		? {
 				templateId: modelBinding.templateId,
 				imageDigest: deployment.imageDigest,
@@ -502,11 +504,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						input.signal,
 					)),
 					workerId: signing.workerId,
-					...(piSdkBrowserTemplate(
+					...(sdkBrowserTemplate(
 						sourceDeployment,
 						controlSource.modelProjection,
 					)
-						? { piBrowserFacts: true as const }
+						? { sessionBrowserFacts: true as const }
 						: {}),
 					connectionConsumer,
 				};
@@ -528,7 +530,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					? state.verified?.deployment
 					: state.candidate.deployment,
 			);
-			const piBrowser = piSdkBrowserTemplate(
+			const sessionBrowser = sdkBrowserTemplate(
 				deployment,
 				input.purpose === "business"
 					? state.candidate.modelProjection
@@ -543,6 +545,13 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			let sessionBrowserBinding:
 				| (BrowserCapabilityBindingV1 & { sessionUserId?: string })
 				| undefined;
+			const sessionResourcePolicy =
+				input.conversationId && input.sandboxResource?.policy
+					? originalSessionResourcePolicy(
+							workload.policy,
+							input.sandboxResource.policy.resourceConfigurationHash,
+						)
+					: undefined;
 			if (input.purpose === "business" && input.conversationId) {
 				const sandboxResource = input.sandboxResource;
 				if (
@@ -559,8 +568,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						state.sourceConfigurationRevision ||
 					sandboxResource.policy.workloadRevision !==
 						deployment.workloadRevision ||
-					sandboxResource.policy.resourceConfigurationHash !==
-						workloadResourceConfigurationHashV1(workload.policy)
+					!sessionResourcePolicy
 				)
 					throw new Error();
 				sessionBrowserBinding = {
@@ -611,12 +619,41 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							)
 						: runtime.observe(state));
 			if (health !== "healthy") throw new Error();
-			if (
-				input.purpose === "business" &&
-				input.command === "turn.submit" &&
-				!isWorkloadExecutionCapacityCurrentV1(workload, state)
-			)
-				throw new Error();
+			if (input.purpose === "business" && input.command === "turn.submit") {
+				const capacity = state.verified?.executionCapacity;
+				const agentPolicy =
+					capacity &&
+					originalSessionResourcePolicy(
+						workload.policy,
+						capacity.resourceConfigurationHash,
+					);
+				if (
+					!agentPolicy ||
+					!isWorkloadExecutionCapacityCurrentV1(
+						{ ...workload, policy: agentPolicy },
+						state,
+					)
+				)
+					throw new Error();
+				// Admission reserves against the verified Agent's limit. A retained Session
+				// on the other compute must still have an approval covering that many slots.
+				if (
+					sessionResourcePolicy &&
+					input.sandboxResource?.policy?.resourceConfigurationHash !==
+						capacity.resourceConfigurationHash
+				) {
+					const original = resolveWorkloadExecutionCapacityV1(
+						{ ...workload, policy: sessionResourcePolicy },
+						deployment.imageDigest,
+					);
+					if (
+						!original ||
+						original.maximumConcurrentExecutions <
+							capacity.maximumConcurrentExecutions
+					)
+						throw new Error();
+				}
+			}
 			// Session runtime routing consumes the Store's locked, ready resource
 			// receipt. This resolver never mutates Kubernetes or trusts request fields.
 			const sandboxResource = input.sandboxResource;
@@ -642,8 +679,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					// The verified Workload revision, not the lifecycle revision (#1480).
 					sandboxResource.policy.workloadRevision !==
 						deployment.workloadRevision ||
-					sandboxResource.policy.resourceConfigurationHash !==
-						workloadResourceConfigurationHashV1(workload.policy)
+					!sessionResourcePolicy
 				)
 					throw new Error();
 				const liveService = await workload.client.read<V1Service>(
@@ -702,7 +738,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					(input.purpose === "business" &&
 						(maintenanceBinding ||
 							connectionDeliveryConfigured ||
-							piBrowser ||
+							sessionBrowser ||
 							sandboxResource.policy.podController !== undefined ||
 							sandboxResource.executorInstance !== undefined)) ||
 					requireSandboxObservation
@@ -796,7 +832,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					input.signal,
 				);
 				if (
-					piBrowser &&
+					sessionBrowser &&
 					input.purpose === "business" &&
 					sessionBrowserBinding &&
 					input.command === "turn.submit" &&
@@ -807,7 +843,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						state.candidate.configuration.source.kind === "standard" &&
 						workload.readStandardBrowserRelease
 							? await workload.readStandardBrowserRelease(
-									piBrowser,
+									sessionBrowser,
 									sessionUserId,
 								)
 							: deniedStandardBrowserRelease;
@@ -833,7 +869,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						const capability = discoverRuntimeBrowserCapabilityV1(
 							{ schemaVersion: 1 },
 							{
-								declaration: piBrowser.browserDeclaration,
+								declaration: sessionBrowser.browserDeclaration,
 								manifestDigest: deployment.imageDigest,
 								probe: evidence,
 							},
@@ -851,7 +887,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				}
 				return {
 					...target,
-					...(piBrowser ? { piBrowserFacts: true as const } : {}),
+					...(sessionBrowser ? { sessionBrowserFacts: true as const } : {}),
 					workerId: signing.workerId,
 					connectionConsumer,
 				};
@@ -903,6 +939,27 @@ function sessionSandboxEgressPolicyV1(
 			: {}),
 		...(policy.dnsEgress ? { dnsEgress: policy.dnsEgress } : {}),
 	};
+}
+
+/** A compute default changes new allocations; the verified hash retains old placement. */
+function originalSessionResourcePolicy(
+	policy: WorkloadRuntimeOptionsV1["policy"],
+	hash: string,
+): WorkloadRuntimeOptionsV1["policy"] | undefined {
+	if (workloadResourceConfigurationHashV1(policy) === hash) return policy;
+	const { sessionRuntimePlacement: _placement, ...base } = policy;
+	for (const placement of [
+		undefined,
+		{ architecture: "amd64", compute: "acs" },
+	] as const) {
+		const candidate = {
+			...base,
+			...(placement ? { sessionRuntimePlacement: placement } : {}),
+		};
+		if (workloadResourceConfigurationHashV1(candidate) === hash)
+			return candidate;
+	}
+	return undefined;
 }
 
 /** Shared immutable resource inputs for real Sessions and unclaimed reserves. */
@@ -1097,12 +1154,13 @@ export function createSessionSandboxResourceInputResolverV1(
 					}
 				: {}),
 			...(providerBinding &&
-			(!templateBinding.transport || templateBinding.driver === "pi")
+			(!templateBinding.transport ||
+				supportsPaseoSessionBrowser(templateBinding.driver))
 				? { providerBinding }
 				: {}),
 			driver: templateBinding.driver,
-			...(templateBinding.driver === "pi" &&
-			templateBinding.transport &&
+			...(templateBinding.transport &&
+			supportsPaseoSessionBrowser(templateBinding.driver) &&
 			deployment.runtimeManifest.capabilities?.browser
 				? { browserWorkloadRevision: deployment.workloadRevision }
 				: {}),
@@ -1221,7 +1279,20 @@ export function createSessionSandboxResourceInputResolverV1(
 			generation,
 			resourceFence,
 		);
+		const originalPolicy = originalSessionResourcePolicy(
+			workload.policy,
+			policy.resourceConfigurationHash,
+		);
+		if (
+			!originalPolicy &&
+			desiredState === "running" &&
+			requireCurrentTemplateTrust
+		)
+			throw new Error("SessionSandbox verified policy is unavailable");
 		const allocation: SessionSandboxResourceInputV1 = {
+			...(originalPolicy?.sessionRuntimePlacement
+				? { sessionRuntimePlacement: originalPolicy.sessionRuntimePlacement }
+				: {}),
 			...(runtime &&
 			!runtime.custom &&
 			runtime.transport === "paseo-sdk-pod" &&
@@ -1304,6 +1375,7 @@ export function createSessionSandboxResourceInputResolverV1(
 				"principal" in binding &&
 					"channelId" in binding &&
 					desiredState === "running" &&
+					!trialBinding &&
 					runtime?.browserWorkloadRevision !== undefined &&
 					!deployment.workspaceSnapshots?.length,
 				Boolean(deployment.workspaceSnapshots?.length),
@@ -1317,7 +1389,7 @@ export function createSessionSandboxResourceInputResolverV1(
 			// V4-only: a static-key or missing projection fails before any write.
 			runtime:
 				runtime?.transport === "paseo-sdk-pod" && trialBinding
-					? { ...runtime, textOnly: true }
+					? { ...runtime, browserWorkloadRevision: undefined, textOnly: true }
 					: runtime,
 			connectionConsumerSnapshot: runtimeConnectionConsumerSnapshotForAgentV1(
 				connection.snapshot,
@@ -2199,8 +2271,10 @@ export function createProductionSessionSandboxReceiverV1(
 			deployment.workloadRevision !== claim.policy.workloadRevision ||
 			deployment.imageDigest !== claim.policy.imageDigest ||
 			claim.policy.namespace !== workload.policy.namespace ||
-			claim.policy.resourceConfigurationHash !==
-				workloadResourceConfigurationHashV1(workload.policy)
+			!originalSessionResourcePolicy(
+				workload.policy,
+				claim.policy.resourceConfigurationHash,
+			)
 		)
 			throw new Error("SessionSandbox verified policy is unavailable");
 		const previous = claim.previousObservation?.resources ?? [];

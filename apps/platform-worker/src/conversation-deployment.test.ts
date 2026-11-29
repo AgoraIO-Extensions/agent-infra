@@ -561,14 +561,18 @@ it.each([false, true])(
 	(trial) => prepareCoreSdkSession(trial),
 );
 
-it("probes the observed Pi Session service before ordinary Web submit and rejects an expired receipt", async () => {
-	await prepareCoreSdkSession(false, "pi");
-});
+it.each(["pi", "codex", "claude", "acp"] as const)(
+	"probes the observed %s browser Session before ordinary Web submit and rejects expired evidence",
+	(driver) => prepareCoreSdkSession(false, driver, true),
+);
 
 async function prepareCoreSdkSession(
 	trial: boolean,
-	driver: "codex" | "pi" = "codex",
+	driver: "codex" | "pi" | "claude" | "acp" = "codex",
+	browser = false,
 ) {
+	const browserAvailableForDriver = browser && driver !== "codex";
+	const template = driver === "acp" ? "opencode" : driver;
 	const f = fixture();
 	const namespace = "ack-community-m1-4405";
 	const base = workloadDesiredFixture(1, "agent-a", "internal-only");
@@ -611,25 +615,24 @@ async function prepareCoreSdkSession(
 		...base.runtimeManifest,
 		capabilities: { ...flags, browser: declaration },
 	};
-	const deployment =
-		driver === "pi"
-			? {
-					...base,
-					runtimeManifest,
-					registryAdmission: { ...base.registryAdmission, runtimeManifest },
-				}
-			: base;
+	const deployment = browser
+		? {
+				...base,
+				runtimeManifest,
+				registryAdmission: { ...base.registryAdmission, runtimeManifest },
+			}
+		: base;
 	const projection = sessionSandboxModelProjectionFixture({
 		agentId: deployment.agentId,
 		configurationRevision: deployment.configRevision,
 		imageDigest: deployment.imageDigest,
 		transport: "paseo-sdk-pod",
 		driver,
-		templateId: driver,
+		templateId: template,
 	});
 	const reportEvidence = {
 		runtimeDriverBinding: runtimeIdentity.resolveProviderRegistration(
-			"pi",
+			template,
 			"paseo-sdk-pod",
 		).runtimeDriverBinding,
 		imageDigest: deployment.imageDigest,
@@ -647,16 +650,14 @@ async function prepareCoreSdkSession(
 			mode: "public-web" as const,
 			protectedNetworks: nativeEgressFixture().protectedNetworks,
 		},
-		...(driver === "pi"
-			? { providerCapabilityEvidence: [reportEvidence] }
-			: {}),
+		...(browser ? { providerCapabilityEvidence: [reportEvidence] } : {}),
 		resources: {
 			requests: { cpu: "1", memory: "2Gi" },
 			limits: { cpu: "1", memory: "2Gi" },
 		},
 		codexContainerBoundaryEnabled: trial,
 		imageRepository:
-			"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-" + driver,
+			"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-" + template,
 		...(trial
 			? {
 					sigCoreSdkTrialImage: `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${deployment.imageDigest}`,
@@ -701,13 +702,13 @@ async function prepareCoreSdkSession(
 		policy: {
 			...f.claim.policy,
 			namespace,
-			...(driver === "codex"
+			...(!browser && driver === "codex"
 				? { podController: "sig-core-v1.0.12" as const }
 				: {}),
 			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
 		},
 	};
-	if (driver === "pi") {
+	if (browser) {
 		const resourceFor = createSessionSandboxResourceInputResolverV1(
 			{ policy, templateModelBindings: [projection.standardTemplateBinding!] },
 			{ serviceToken: sessionSandboxDeploymentTokenFixture },
@@ -758,10 +759,10 @@ async function prepareCoreSdkSession(
 		network.spec?.egress?.some((rule) =>
 			rule.to?.some((peer) => peer.ipBlock?.cidr === "0.0.0.0/0"),
 		),
-	).toBe(driver === "pi");
+	).toBe(browserAvailableForDriver);
 	let controllerUid: string | undefined;
 	let corePort: V1ContainerPort | undefined;
-	if (driver === "pi") {
+	if (browser) {
 		pod = f.resources.get("Pod/" + name) as V1Pod;
 		pod.status = {
 			phase: "Running",
@@ -830,9 +831,9 @@ async function prepareCoreSdkSession(
 	);
 	expect(pod.spec?.containers).toHaveLength(2);
 	expect(pod.spec?.containers[1]?.env).toEqual(
-		driver === "pi"
-			? undefined
-			: [{ name: "AGENT_INFRA_PASEO_PROVIDER", value: "codex" }],
+		driver === "codex" || driver === "claude"
+			? [{ name: "AGENT_INFRA_PASEO_PROVIDER", value: template }]
+			: undefined,
 	);
 	expect(env).toContainEqual({
 		name: "AGENT_INFRA_RUNTIME_SESSION_SCOPE",
@@ -859,9 +860,11 @@ async function prepareCoreSdkSession(
 			(e) => e.name === "AGENT_INFRA_RUNTIME_TEXT_ONLY",
 		),
 	).toEqual(
-		trial ? [{ name: "AGENT_INFRA_RUNTIME_TEXT_ONLY", value: "true" }] : [],
+		driver === "codex" || trial
+			? [{ name: "AGENT_INFRA_RUNTIME_TEXT_ONLY", value: "true" }]
+			: [],
 	);
-	if (driver === "pi") {
+	if (browserAvailableForDriver) {
 		for (const variables of [
 			env,
 			agentSet.spec?.template.spec?.containers[0]?.env,
@@ -1150,25 +1153,46 @@ async function prepareCoreSdkSession(
 		agentId: claim.sandbox.agentId,
 		conversationId: claim.sandbox.sessionId,
 		sessionGeneration: claim.sandbox.generation,
-		purpose: "business",
-		command: "turn.submit",
+		purpose: "business" as const,
+		command: "turn.submit" as const,
 		principal: claim.sandbox.principal,
 		workload: state,
 		signal,
 		sandboxResource: {
 			sandbox: claim.sandbox,
 			resourceFence: claim.resourceFence,
-			desiredState: "running",
-			status: "ready",
+			desiredState: "running" as const,
+			status: "ready" as const,
 			policy: claim.policy,
 			observation: ready,
 		},
 	};
 	const businessTarget = await businessResolver(businessRequest);
-	expect(businessTarget.piBrowserFacts).toBe(
-		driver === "pi" ? true : undefined,
+	for (const previous of [
+		{ ...capacity, maximumConcurrentExecutions: 4 },
+		{ ...capacity, conformanceEvidenceHash: "d".repeat(64) },
+	]) {
+		await expect(
+			businessResolver({
+				...businessRequest,
+				workload: {
+					...state,
+					verified: { ...version, executionCapacity: previous },
+				},
+			}),
+		).rejects.toThrow();
+	}
+	expect(businessTarget.sessionBrowserFacts).toBe(
+		browserAvailableForDriver ? true : undefined,
 	);
-	if (driver === "pi") {
+	if (browser && !browserAvailableForDriver) {
+		expect(readStandardBrowserRelease).not.toHaveBeenCalled();
+		expect(probeRuntime).not.toHaveBeenCalledWith(
+			expect.objectContaining({ browserDeclaration: declaration }),
+		);
+		return;
+	}
+	if (browserAvailableForDriver) {
 		expect(readStandardBrowserRelease).toHaveBeenCalledTimes(1);
 		expect(readStandardBrowserRelease).toHaveBeenCalledWith(
 			{
@@ -4091,6 +4115,92 @@ describe("production SessionSandbox resource receiver", () => {
 		).rejects.toThrow("verified policy");
 		expect(f.writes).toHaveLength(0);
 	});
+
+	it.each(["eci", "acs"] as const)(
+		"keeps an existing %s Session on its original compute after the default changes",
+		async (original) => {
+			const f = fixture();
+			const projection = sessionSandboxModelProjectionFixture({
+				agentId: "agent-a",
+				configurationRevision: 1,
+				imageDigest: f.claim.policy.imageDigest,
+				transport: "paseo-sdk-pod",
+			});
+			const originalPolicy = {
+				...f.options.policy,
+				...(original === "acs"
+					? {
+							sessionRuntimePlacement: {
+								architecture: "amd64" as const,
+								compute: "acs" as const,
+							},
+						}
+					: {}),
+			};
+			const claim = {
+				...f.claim,
+				modelProjection: projection,
+				policy: {
+					...f.claim.policy,
+					resourceConfigurationHash:
+						workloadResourceConfigurationHashV1(originalPolicy),
+				},
+			};
+			const input = {
+				...f.options,
+				policy: originalPolicy,
+				templateModelBindings: [projection.standardTemplateBinding],
+			};
+			const signal = new AbortController().signal;
+			const first = await createProductionSessionSandboxReceiverV1(input, {
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			})(claim, signal);
+			const next = {
+				...input,
+				policy: {
+					...f.options.policy,
+					...(original === "eci"
+						? {
+								sessionRuntimePlacement: {
+									architecture: "amd64" as const,
+									compute: "acs" as const,
+								},
+							}
+						: {}),
+				},
+			};
+			const receive = createProductionSessionSandboxReceiverV1(next, {
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			});
+			const second = await receive(
+				{ ...claim, previousObservation: first },
+				signal,
+			);
+			expect(second.resources.map(({ uid }) => uid)).toEqual(
+				first.resources.map(({ uid }) => uid),
+			);
+			const pod = f.resources.get("Pod/sandbox-allocation-a") as V1Pod;
+			expect(pod.metadata?.labels?.["alibabacloud.com/acs"]).toBe(
+				original === "acs" ? "true" : undefined,
+			);
+			const changedResources = createProductionSessionSandboxReceiverV1(
+				{
+					...next,
+					policy: {
+						...next.policy,
+						resources: {
+							...next.policy.resources,
+							limits: { cpu: "19", memory: "19Gi" },
+						},
+					},
+				},
+				{ serviceToken: sessionSandboxDeploymentTokenFixture },
+			);
+			await expect(changedResources(claim, signal)).rejects.toThrow(
+				"verified policy",
+			);
+		},
+	);
 
 	it("prepares Session resources without any Session TLS input (ADR-0020)", async () => {
 		const f = fixture();

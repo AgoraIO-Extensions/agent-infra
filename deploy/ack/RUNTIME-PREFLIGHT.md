@@ -1,5 +1,10 @@
 # ACK Runtime 隔离预检
 
+M1 的 Paseo SDK 轻量路径遵循 [ADR-0056](../../docs/adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)。
+Shell、Landlock、NetworkPolicy 分别报告能力；以下 Native/隔离预检只约束适用模式，
+不能作为全部 SDK 对话或原生命令的共同前置。ACS 的 SDK 部署选择见
+[ADR-0058](../../docs/adr/0058-add-explicit-acs-placement-for-codex.md)。
+
 Worker 可运行在 ECI。Runtime 的系统要求按 Driver 单独确认；Codex 默认需要镜像中包含新版
 `setpriv`，并由目标内核实际安装 Landlock ABI 5 的 `ioctl-dev` 规则。容器镜像不能补齐
 宿主内核缺失的能力。经 ADR-0035 评审的标准 Runtime Pod 可使用 Worker-owned
@@ -155,10 +160,34 @@ ECI 的 NetworkPolicy 需要 ACK 的 Poseidon 支持，ECS 的 Terway 配置不�
 `deploy/ack/networkpolicy-enforcement.mjs`；`redeploy.sh template-preflight` 在创建模板 Pod 之前
 先渲染 chart 再运行它。规则见
 [工程 Spec §10.1“运行形态与调度”](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
-它只读：读取证据文件和本次渲染结果，执行 `kubectl get` 读取 namespace、`kube-system`、
+预检读取证据文件和本次渲染结果，用 `kubectl get` 核对 namespace、`kube-system`、
 Node 与带 `agent-infra.agora.io/agent` 标签的 StatefulSet/Deployment/Job。它不读取探针目标
 Pod 或原 NetworkPolicy（探针对象已删除），不创建探针，也不写集群。
-任一输入缺失或不符都以退出码 2 失败，stderr 只输出固定原因码，不输出凭据或对象正文。
+旧 Native 模式任一输入缺失或不符都以退出码 2 失败，stderr 只输出固定原因码，不输出凭据或对象正文。
+混合部署保留适用的 Native 门禁。Helm 选用 ACS 时，独立 Codex SDK 预检先核对唯一 Job 的
+算力、transport、镜像和安装目标。未提供网络探针回执时，该次测量记录网络能力为 `unknown`；
+提供回执时继续校验。独立 SDK 预检根据实际 Job 的 transport 渲染轻量模式，
+不能用期望文件替实际部署选择放宽门禁。
+
+普通 ACS 发布的 `deploy.sh` 和 `redeploy.sh deploy` 使用本次升级的 Helm 参数渲染，再将该清单交给预检。
+预检读取仍能写入的 Worker，以及现存的 Agent 控制器和 Session Pod、StatefulSet。每个候选节点须有上述资源可使用的每种算力的回执。
+ACS 切换时，预检读取目标配置 Secret。对仍可接单的 Worker Pod，部署账号使用已有的 `pods/exec` 权限在指定容器内用 `sha256sum` 核对 `/app/dist/configuration.mjs`。启用模板自动发布时，同一次回读还核对 `/app/dist/template-publication.mjs`。预检只接收摘要，并在回读后核对 Pod UID、容器 ID 和 Secret 版本。可变 bootstrap Secret 与不可变 Secret 均按实际挂载核验。配置不一致或 Pod 暂时无法回读时返回 `ACS_WORKER_MOUNT_UNPROVEN`。旧镜像变更时，本地 Docker 在关闭网络的只读容器中调用该镜像的网络策略函数，核对实际模板摘要。
+
+生产 Worker 的业务模块需要运行包或凭据时，可在同一配置 Secret 提供独立的 `worker-network.mjs`。
+Helm 将网络字段核对附在原业务配置末尾。实际 Worker 在开始接单前核对两者的选择器、出站、快照和网关字段，差异返回 `WORKER_NETWORK_CONFIGURATION_MISMATCH`。
+预检核对 chart 的校验代码和只读挂载，在隔离进程中加载同一份网络模块。回执绑定业务配置、网络模块和已挂载的依赖摘要。
+
+生产发布执行器使用 `--acs-rollout` 对目标清单和现存写入方重新核对。显式回滚使用指定 Helm revision。
+升级使用 `--atomic` 时，还须读取 Helm 失败后会恢复的最近一次成功 revision。在写入前分别核对升级与恢复所需的算力、网络策略和逐节点回执，每次结果绑定两份清单的摘要。
+部署执行器从现有发布 Secret 的 `evidence.json` 读取升级回执。如果自动恢复需要不同的回执，可由同一 Secret 的 `rollback-evidence.json` 提供。
+目标、恢复版本和现场均已证实没有 ACS 时，ACS 预检返回 `NO_ACS_ROLLOUT`。
+
+Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kubernetes 准入策略在重新创建 Pod 时核对原算力。
+需要保留另一种算力恢复能力时，可在探针计划的 Helm values 设置 `sessionRuntimeScheduling.retainBothComputes=true`。
+两个发布入口读到两种算力的回执时会按 Session 的架构、缓存和保护配置保留可用后端，并逐节点验证。单一算力回执仅允许对应算力创建 Session Pod；
+另一算力上的原 allocation 和 PVC 可在覆盖其算力的发布后继续恢复。Helm 可能先启动新 Worker，再安装新的 Session 准入策略。现场尚未限定恢复算力时，即使旧副本已排空，切换窗口也须有两种算力的逐节点回执。缺少回执时返回 `EVIDENCE_REQUIRED`、
+`networkPolicy: unknown`、渲染摘要和现场资源数。普通 SDK 业务操作的准入由
+[#4646](https://github.com/AgoraIO-Extensions/agent-infra/issues/4646) 跟踪。
 
 在 [#4405 隔离 SDK 试验](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#隔离环境的-sig-core-冷启动试验)中，
 使用 `sigCorePilot: new` 并将 `sigCoreSdkTrialImage` 设为该次发布的官方 Codex 完整镜像引用。
@@ -174,7 +203,7 @@ Pod 或原 NetworkPolicy（探针对象已删除），不创建探针，也不�
 | 环境变量 | 内容 |
 | --- | --- |
 | `ACK_NETWORKPOLICY_EVIDENCE_FILE` | 已批准的执行证据，`kind: agent-infra-networkpolicy-enforcement-evidence` |
-| `ACK_BOOTSTRAP_INPUTS_FILE` | 私有 Secret/ConfigMap 文件引用包（与 `redeploy.sh` 相同的输入）。预检按渲染结果里 Worker 的 `PLATFORM_WORKER_DEPLOYMENT_MODULE` 与 `configuration.mjs` 只读挂载找到本次要部署的 Worker `configuration.mjs`，在只能读该文件副本、无子进程、无原生扩展的隔离子进程里加载它（Node 24 权限模型没有网络开关，加载前锁死 `net`、`tls`、`http2`、`dgram`（含不能创建任何 UDP socket，因此拿不到原生 handle）、`dns`、`fetch`、`WebSocket` 的入口，模块只能看到下列 Worker 网络环境变量（来自渲染结果，不传入运维进程环境），读取（含反射读取）其他环境变量、写入/删除/重定义任何环境变量（即使模块捕获了错误）一律拒绝，负例用可达的本机监听器验证连接数为零），只取 `workloadInput.policy` 的 `workerSelector`、`routeNamespace`、`routeSelector`、`platformApiSelector` 与模型、Connection、原生元数据回调、文件交换、快照、DNS 和原生工具出站字段，`runtimeAuth.fileExchangeOrigin`、模块顶层 `nativeMetadataGateway.port`、是否配置了 `workloadInput.workspaceSnapshotResolver.project`；再用渲染结果里 Worker 容器的 `PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN`、`PLATFORM_WORKER_FILE_EXCHANGE_EGRESS`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT`、`PLATFORM_WORKER_NAMESPACE`（`fieldRef: metadata.namespace` 取部署 namespace）与 `PLATFORM_WORKER_RELEASE_NAME`，调用 Worker 同一函数合并最终出站；这些变量用 `secretKeyRef` 等无法读取的来源、容器有 `envFrom`、或合并被 Worker 规则拒绝，一律拒绝；没有独立维护的副本，通过时摘要里记录该文件的 `workerConfigurationSha256`。读取、加载或字段校验失败一律拒绝（模块依赖了隔离环境读不到的文件或包也属于此类） |
+| `ACK_BOOTSTRAP_INPUTS_FILE` | Worker 配置 Secret 随 Helm 清单发布时可直接读取。单独管理的 Secret 需要此私有引用包。两个来源同时提供时逐字节核对。预检按渲染结果里 Worker 的 `PLATFORM_WORKER_DEPLOYMENT_MODULE` 与 `configuration.mjs` 只读挂载找到本次要部署的 Worker `configuration.mjs`，在只能读该文件副本、无子进程、无原生扩展的隔离子进程里加载它（Node 24 权限模型没有网络开关，加载前锁死 `net`、`tls`、`http2`、`dgram`（含不能创建任何 UDP socket，因此拿不到原生 handle）、`dns`、`fetch`、`WebSocket` 的入口，模块只能看到下列 Worker 网络环境变量（来自渲染结果，不传入运维进程环境），读取（含反射读取）其他环境变量、写入/删除/重定义任何环境变量（即使模块捕获了错误）一律拒绝，负例用可达的本机监听器验证连接数为零），只取 `workloadInput.policy` 的 `workerSelector`、`routeNamespace`、`routeSelector`、`platformApiSelector` 与模型、Connection、原生元数据回调、文件交换、快照、DNS 和原生工具出站字段，`runtimeAuth.fileExchangeOrigin`、模块顶层 `nativeMetadataGateway.port`、是否配置了 `workloadInput.workspaceSnapshotResolver.project`；再用渲染结果里 Worker 容器的 `PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN`、`PLATFORM_WORKER_FILE_EXCHANGE_EGRESS`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_ENABLED`、`PLATFORM_WORKER_NATIVE_METADATA_GATEWAY_PORT`、`PLATFORM_WORKER_NAMESPACE`（`fieldRef: metadata.namespace` 取部署 namespace）与 `PLATFORM_WORKER_RELEASE_NAME`，调用 Worker 同一函数合并最终出站；这些变量用 `secretKeyRef` 等无法读取的来源、容器有 `envFrom`、或合并被 Worker 规则拒绝，一律拒绝；没有独立维护的副本，单文件模式的 `workerConfigurationSha256` 取完整配置文件的 SHA-256。模板自动发布模式同时绑定配置和 chart 适配器的原始字节，网络预检只计算独立的网络配置。发布凭据继续由实际 Worker 读取。读取、加载或字段校验失败一律拒绝（模块依赖了隔离环境读不到的文件或包也属于此类） |
 | `ACK_RENDERED_MANIFEST_FILE` | 本次 `helm template` 结果；`preflight.sh` 与 `template-preflight` 自动传入 |
 
 证据文件字段（时间都用 UTC `Date#toISOString()` 格式）：
@@ -205,13 +234,13 @@ Pod 或原 NetworkPolicy（探针对象已删除），不创建探针，也不�
 
 - 探针所选变体的策略没有任何入站来源（迁移），`PROBE_VARIANT_NO_INGRESS`。
 
-- 执行组件不是 ECI 上的 Poseidon（包括 ECS 的 flannel），或证据的 `enforcer` 字段不符。
+- 执行组件不是所选 ECI / ACS 上的 Poseidon（包括 ECS 的 flannel），或证据的 `enforcer` 字段不符。
 - 证据超过 7 天、已过期或时间在未来；cluster、namespace 名称或 UID 与现场不符。
 - 按 placement 的 selector 与 toleration 可落的节点中，有节点不在证据里、UID 变化、缺少
   `virtual-kubelet.io/provider=alibabacloud:NoSchedule` 污点，证据节点已不存在，或没有可落节点。
 - 探针缺少 allow 或 recovery 的连通结果（只有 timeout 不算），deny 后仍连通，非 Worker
   来源可达，探针目标不在可落节点上，或时间顺序不对；任一可落节点没有自己的探针结果。
-- 证据自相矛盾：探针记录的 Pod 的 `nodeName` 不是该探针所属的可落节点，或替换表的端口不是探针的 `destination.port`；缺少 `ACK_BOOTSTRAP_INPUTS_FILE`（`WORKER_CONFIGURATION_REQUIRED`），Worker `configuration.mjs` 不可读取、不可加载或缺少 `workloadInput.policy`（`WORKER_CONFIGURATION_UNVERIFIABLE`），派生或合并出的部署配置不合法（`NETWORKPOLICY_CONFIG_INVALID`），或其 `workerSelector` 不被渲染结果中的 Worker Pod 满足；预检用部署配置
+- 证据自相矛盾：探针记录的 Pod 的 `nodeName` 不是该探针所属的可落节点，或替换表的端口不是探针的 `destination.port`；渲染清单与私有 bootstrap 均未提供 Worker 配置（`WORKER_CONFIGURATION_REQUIRED`），Worker `configuration.mjs` 不可读取、不可加载或缺少 `workloadInput.policy`（`WORKER_CONFIGURATION_UNVERIFIABLE`），派生或合并出的部署配置不合法（`NETWORKPOLICY_CONFIG_INVALID`），或其 `workerSelector` 不被渲染结果中的 Worker Pod 满足；预检用部署配置
   重新计算的全部规范化模板摘要，与证据 `networkPolicy.templateSha256` 的变体集合或任一摘要不一致；探针记录的
   `policy.instantiatedSha256` 与预检按其 `variant` 和 `substitutions` 复算的结果不同，或任一探针 Pod 的 `podLabels` 不满足 Spec 同条的标签条件；Worker placement 的 selector
   与 toleration 摘要与证据 `placement.selectorSha256` 不一致。
@@ -245,3 +274,19 @@ Pod 或原 NetworkPolicy（探针对象已删除），不创建探针，也不�
 完整验收顺序：目标节点隔离与网络检查、同一不可变镜像的真实模型验证、浏览器申请/审批、
 Worker 创建 Session Pod/PVC、实际回复和 SSE 回读。组件 readiness 与受控 fixture 均不能
 替代后续步骤。
+
+## ACS 证据绑定
+
+以下网络成功证据流程约束需要该能力的旧 Native 模式。SDK 轻量模式报告实际探针状态，
+不以网络或 Landlock 成功作为全部业务的共同前置；容量与算力身份仍须精确绑定。
+
+ACS 的配置和采用顺序见 [部署说明](ACK-E2E-DEPLOYMENT.md#codex-的-acs-算力配置)。
+为 `--atomic` 升级取证时，`render` 和 `assemble` 均通过 `ACK_ATOMIC_PEER_MANIFEST_FILE` 读取同一份恢复清单。探针计划涵盖恢复版本可能使用的算力，组装回执时再次核对清单摘要。
+`networkpolicy-probe.mjs` 从渲染的 Worker env 与 Session admission 读取两个算力选择，在每个
+候选虚拟节点为实际需要的 ECI / ACS 分别生成探针。ACS 标签调度可能忽略虚拟节点 hostname
+selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保持 hostname selector。两者
+都核对实际 Pod 的节点与实例，错节点结果不生成成功证据。含 ACS 时，证据增加
+`placement.computes: {agent, session}`，`enforcer.runtime` 为 `acs` 或 `mixed`；每个
+`probes[].destination` 同时记录 `compute` 和云端回读的 `instanceId`。selector digest 绑定算力
+组合与固定 ACS metadata。缺少任一节点 / 后端的执行证据、实例类型不符、配置变化或过期均停止。
+旧格式只证明 ECI，不能授权 ACS；网络探针仍不代替原生隔离、模型 / 工具、PVC 与恢复验收。

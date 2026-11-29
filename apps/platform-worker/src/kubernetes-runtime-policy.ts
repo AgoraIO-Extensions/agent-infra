@@ -2,6 +2,7 @@ import {
 	providerEvidenceEnv,
 	providerImageEnv,
 	selectProviderDeploymentBinding,
+	supportsPaseoSessionBrowser,
 } from "@agent-infra/agent-runtime";
 import { runtimeSkillHubBindingEnvironmentNameV1 } from "@agent-infra/contracts/runtime";
 import {
@@ -189,7 +190,8 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 			throw new WorkloadKubernetesError("policy");
 		const providerBinding =
 			templateBinding &&
-			(!templateBinding.transport || templateBinding.driver === "pi") &&
+			(!templateBinding.transport ||
+				supportsPaseoSessionBrowser(templateBinding.driver)) &&
 			modelProjection &&
 			selectProviderDeploymentBinding(
 				policy.providerCapabilityEvidence,
@@ -249,7 +251,8 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 				)
 				.map(([name, value]) => ({ name, value })),
 			...(injection?.env ?? []),
-			...(policy.sigCoreSdkTrialImage
+			...(policy.sigCoreSdkTrialImage ||
+			(runtimeDriver === "codex" && binding?.transport === "paseo-sdk-pod")
 				? [{ name: runtimeTextOnlyEnv, value: "true" }]
 				: []),
 			...(runtimeDriver
@@ -272,6 +275,7 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 					injection !== undefined &&
 					!policy.sigCoreSdkTrialImage &&
 					runtimeDriver === "codex" &&
+					!templateBinding?.transport &&
 					policy.codexContainerBoundaryEnabled === true,
 				serviceToken: dependencies.containerBoundaryServiceToken,
 				scope: value.agentId,

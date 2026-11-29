@@ -1477,7 +1477,12 @@ export function createWecomDeliveryV1(dependencies: {
 			// #2982：只有完成且有答案的回复组合思考过程；固定文案与只有文件的回复不附带。
 			const textWithThinking =
 				answered && claim.textDeltas.join("") && claim.thinking
-					? composeWecomThinkingReplyV1(text, claim.thinking, rewriteThinking)
+					? composeWecomThinkingReplyV1(
+							text,
+							claim.thinking,
+							wecomReplyMaximumBytesV1,
+							rewriteThinking,
+						)
 					: undefined;
 			if (!(await dependencies.store.prepare(claim, current.authority, media)))
 				return true;

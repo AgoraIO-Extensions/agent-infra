@@ -235,44 +235,43 @@ it.each([
 		});
 
 		const originalExecute = driver.execute.bind(driver);
+		const readNativeMetadata = vi.spyOn(driver, "readNativeMetadataV2");
+		const execute = vi.spyOn(driver, "execute");
 		if (mode !== "normal")
-			vi.spyOn(driver, "execute").mockImplementation(
-				async (command, context) => {
-					if (mode === "accepted-unknown") {
-						if (command.kind !== "native-command")
-							throw new Error("Expected native command");
-						return driverOperationResult(command, command.nativeSessionRef, {
-							outcome: "accepted",
-							status: "running",
-						});
-					}
-					if (mode === "late-unsubmitted") {
-						if (command.kind !== "native-command")
-							throw new Error("Expected native command");
-						return driverOperationResult(command, command.nativeSessionRef, {
-							outcome: "unknown",
-							code: "RUNTIME_ACCEPTANCE_UNKNOWN",
-							message: "Runtime command acceptance could not be confirmed",
-						});
-					}
-					if (mode === "driver-invalid")
-						throw new RuntimeHostError(
-							"RUNTIME_DRIVER_INVALID",
-							"Runtime driver returned an invalid result",
-							503,
-							true,
-						);
-					if (mode === "same-code-untyped")
-						throw new RuntimeHostError(
-							"RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
-							"Native command execution is unavailable for this runtime",
-							409,
-						);
-					if (mode === "existing-record")
-						await originalExecute(command, context);
-					throw new RuntimeNativeCommandNotSubmittedError();
-				},
-			);
+			execute.mockImplementation(async (command, context) => {
+				if (mode === "accepted-unknown") {
+					if (command.kind !== "native-command")
+						throw new Error("Expected native command");
+					return driverOperationResult(command, command.nativeSessionRef, {
+						outcome: "accepted",
+						status: "running",
+					});
+				}
+				if (mode === "late-unsubmitted") {
+					if (command.kind !== "native-command")
+						throw new Error("Expected native command");
+					return driverOperationResult(command, command.nativeSessionRef, {
+						outcome: "unknown",
+						code: "RUNTIME_ACCEPTANCE_UNKNOWN",
+						message: "Runtime command acceptance could not be confirmed",
+					});
+				}
+				if (mode === "driver-invalid")
+					throw new RuntimeHostError(
+						"RUNTIME_DRIVER_INVALID",
+						"Runtime driver returned an invalid result",
+						503,
+						true,
+					);
+				if (mode === "same-code-untyped")
+					throw new RuntimeHostError(
+						"RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
+						"Native command execution is unavailable for this runtime",
+						409,
+					);
+				if (mode === "existing-record") await originalExecute(command, context);
+				throw new RuntimeNativeCommandNotSubmittedError();
+			});
 		if (mode === "lookup-uncertain") {
 			const lookup = driver.lookupOperation.bind(driver);
 			let lookups = 0;
@@ -361,6 +360,35 @@ it.each([
 					claims: { workerId: claims.workerId },
 				},
 			);
+		const revoke = async () => {
+			const signed = signV3Fixture(
+				{
+					...request,
+					schemaVersion: 3,
+					operation: {
+						...request.operation,
+						kind: "stop",
+						id: "stop-revoked",
+						deliveryFence: 2,
+					},
+				},
+				"turn.stop",
+				{
+					purpose: "control",
+					reason: "authorization_revoked",
+					now: currentTime,
+					claims: {
+						workerId: claims.workerId,
+						controlRecordId: "revoked-fixture",
+					},
+				},
+			);
+			await store.authorizeRequestV3(
+				verifyRuntimeV2Fixture(signed.grant).claims,
+				"query",
+				currentTime,
+			);
+		};
 		if (isEarlyExpiry) {
 			if (mode === "expired-on-prepared-replay") {
 				await expect(host.nativeCapabilityV6(delivery)).rejects.toMatchObject({
@@ -414,7 +442,22 @@ it.each([
 			vi.spyOn(driver, "getStatus")
 				.mockResolvedValueOnce("running")
 				.mockResolvedValue("unknown");
-		const response = await host.nativeCapabilityV6(delivery);
+		const response =
+			mode === "normal"
+				? await Promise.all([
+						host.nativeCapabilityV6(delivery),
+						host.nativeCapabilityV6(delivery),
+					]).then(([first, replay]) => {
+						expect(replay).toEqual(first);
+						return first;
+					})
+				: await host.nativeCapabilityV6(delivery);
+		if (mode === "normal") {
+			const sequentialReplay = await host.nativeCapabilityV6(delivery);
+			expect(sequentialReplay).toEqual(response);
+			expect(readNativeMetadata).toHaveBeenCalledOnce();
+			expect(driver.execute).toHaveBeenCalledTimes(1);
+		}
 		if (mode === "accepted-unknown") {
 			expect(response.result).toEqual({
 				outcome: "accepted",
@@ -440,7 +483,7 @@ it.each([
 				grantValidationV2: {
 					expectedIssuer: "platform-fixture",
 					expectedWorkerId: claims.workerId,
-					now: () => clock,
+					now: () => currentTime,
 				},
 			});
 			try {
@@ -505,6 +548,30 @@ it.each([
 			await expect(host.nativeCapabilityV6(delivery)).rejects.toMatchObject(
 				error,
 			);
+			const pending = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const lookup = vi.mocked(driver.lookupOperation);
+			lookup.mockImplementationOnce(async () => {
+				pending.resolve();
+				await release.promise;
+				return { state: "unknown" };
+			});
+			const inFlight = host.nativeCapabilityV6(delivery);
+			await pending.promise;
+			try {
+				await revoke();
+			} finally {
+				release.resolve();
+			}
+			await expect(inFlight).rejects.toMatchObject({
+				code: "RUNTIME_GRANT_INVALID",
+			});
+			lookup.mockClear();
+			await expect(host.nativeCapabilityV6(delivery)).rejects.toMatchObject({
+				code: "RUNTIME_GRANT_INVALID",
+			});
+			expect(lookup).not.toHaveBeenCalled();
+
 			const saved = JSON.parse(
 				await readFile(join(directory, "host.json"), "utf8"),
 			);
@@ -526,6 +593,7 @@ it.each([
 				},
 			});
 			expect(await host.nativeCapabilityV6(delivery)).toEqual(response);
+			expect(readNativeMetadata).toHaveBeenCalledOnce();
 			expect(driver.execute).toHaveBeenCalledTimes(1);
 			await host.close();
 			const reopened = await RuntimeHost.open({
@@ -536,12 +604,23 @@ it.each([
 			});
 			try {
 				expect(await reopened.nativeCapabilityV6(delivery)).toEqual(response);
+				expect(readNativeMetadata).toHaveBeenCalledOnce();
 				expect(driver.execute).toHaveBeenCalledTimes(1);
 			} finally {
 				await reopened.close();
 			}
 			return;
 		}
+		expect(await host.nativeCapabilityV6(delivery)).toEqual(response);
+		await revoke();
+		await expect(host.nativeCapabilityV6(delivery)).rejects.toMatchObject({
+			code: "RUNTIME_GRANT_INVALID",
+		});
+		currentTime = claims.expiresAt;
+		await expect(host.nativeCapabilityV6(delivery)).rejects.toMatchObject({
+			code: "RUNTIME_SESSION_UNAVAILABLE",
+		});
+		expect(readNativeMetadata).toHaveBeenCalledOnce();
 
 		expect(response).toMatchObject({
 			schemaVersion: 6,

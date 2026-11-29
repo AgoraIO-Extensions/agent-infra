@@ -26,7 +26,7 @@ export type ProviderCapabilityEvidence = Readonly<{
 	probe: "passed" | "failed" | "unknown";
 	recovery: "supported" | "unsupported" | "unknown";
 	result: "confirmed" | "unknown";
-	/** Qualified Pi SDK report creation and publication on this digest and configuration. */
+	/** Qualified SDK report creation and publication on this digest and configuration. */
 	resultFiles?: "passed";
 	/** Qualified authorized attachment input on this Pi SDK release. */
 	attachments?: "passed";
@@ -236,10 +236,24 @@ export function assertRegisteredProvider(
 	);
 }
 
+/** Standard Paseo Providers that consume a Host-bound Browser execution context. */
+export function supportsPaseoSessionBrowser(
+	driver: string | undefined,
+): boolean {
+	return (
+		driver === "pi" ||
+		driver === "claude" ||
+		driver === "acp" ||
+		driver === "opencode"
+	);
+}
+
 export function resolveProviderRegistration(
 	template: ProviderTemplate,
 	transport?: "paseo-sdk-pod",
 ): ProviderRegistration {
+	if (template === "opencode" && transport === "paseo-sdk-pod")
+		return openCodeSdkRegistration;
 	if (template === "pi" && transport === "paseo-sdk-pod")
 		return piSdkRegistration;
 	if (template === "codex" && transport === "paseo-sdk-pod")
@@ -312,6 +326,25 @@ const codexSdkRegistration: ProviderRegistration = {
 			"src/paseo-transport.test.ts",
 			"src/paseo-native-session.test.ts",
 			"src/codex-model-transport.test.ts",
+		],
+	},
+};
+
+const openCodeSdkRegistration: ProviderRegistration = {
+	...PROVIDER_REGISTRY.opencode,
+	path: "paseo-sdk",
+	runtimeDriverBinding: {
+		template: "opencode",
+		path: "paseo-sdk",
+		adapter: "generic-acp",
+	},
+	provenance: {
+		...codexSdkRegistration.provenance,
+		file: "packages/server/src/server/agent/providers/generic-acp-agent.ts",
+		symbol: "GenericACPAgentClient",
+		regressionEvidence: [
+			"src/paseo-native-session.test.ts",
+			"src/opencode-bootstrap.test.ts",
 		],
 	},
 };
@@ -398,7 +431,9 @@ export function projectProviderCapabilities(
 		binding.evidence.probe === "passed" &&
 		binding.evidence.recovery === "supported" &&
 		binding.evidence.result === "confirmed";
-	if (expected.adapter === "pi-paseo-sdk")
+	if (expected.path === "paseo-sdk") {
+		if (!supportsPaseoSessionBrowser(expected.template))
+			return disabledCapabilities();
 		return {
 			...disabledCapabilities(),
 			attachments:
@@ -410,6 +445,7 @@ export function projectProviderCapabilities(
 				binding.evidence.resultFiles === "passed" &&
 				declared.resultFiles,
 		};
+	}
 	return {
 		modelSelection: enabled && declared.modelSelection,
 		attachments: enabled && declared.attachments,

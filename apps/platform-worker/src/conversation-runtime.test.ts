@@ -3324,8 +3324,8 @@ it("rejects missing per-Agent configuration instead of using another Agent or a 
 	}
 });
 
-it.each(
-	[
+it.each([
+	...[
 		"claude",
 		"pi",
 		"pi-pod",
@@ -3337,25 +3337,70 @@ it.each(
 	].flatMap((template) =>
 		["Bash", "Skill", "Read"].map((toolId) => [template, toolId]),
 	),
-)(
+	["original-codex", "shell"],
+	["foreign-codex", "shell"],
+	["original-codex", "Skill"],
+	["claude", "shell"],
+])(
 	"derives native observation authority from the stored Workload: %s %s",
 	async (template, toolId) => {
 		const h = harness();
 		try {
 			const record = h.record();
 			if (!record?.workload) throw Error();
+			const original =
+				template === "original-codex" || template === "foreign-codex";
 			const imageDigest = `sha256:${"a".repeat(64)}`;
 			const source =
 				template === "custom"
 					? { kind: "custom", interactionMode: "platform-adapter" }
 					: {
 							kind: "standard",
-							templateId: template.startsWith("pi") ? "pi" : template,
+							templateId:
+								original || template.startsWith("pi") ? "pi" : template,
 							imageDigest,
 						};
 			Object.assign(record.workload.candidate.configuration, { source });
 			Object.assign(record.workload.verified?.configuration ?? {}, { source });
-			if (
+			if (original) {
+				const sandbox = {
+					agentId: h.claim.agentId,
+					sessionId: h.claim.conversationId,
+					generation: h.claim.sessionGeneration,
+					sandboxId: "sandbox",
+					workspaceScope: "sandbox",
+				};
+				const policy = { configurationRevision: 1, imageDigest };
+				const projection = sessionSandboxModelProjectionFixture({
+					agentId:
+						template === "foreign-codex" ? "unrelated-agent" : h.claim.agentId,
+					configurationRevision: 1,
+					imageDigest,
+					transport: "paseo-sdk-pod",
+				});
+				h.setRecord({ ...record, revokedAt: new Date(now) });
+				Object.assign(h.claim, {
+					executionStatus: "completed",
+					runtimeCursor: "committed",
+				});
+				Object.assign(h.state, {
+					executionStatus: "completed",
+					runtimeCursor: "committed",
+					sandboxResource: {
+						sandbox,
+						policy,
+						status: "observed",
+						desiredState: "stopped",
+						resourceFence: 2,
+						controlSource: {
+							sandbox,
+							policy,
+							resourceFence: 1,
+							modelProjection: projection,
+						},
+					},
+				});
+			} else if (
 				["pi-pod", "pi-sdk", "pi-foreign", "pi-unverified"].includes(template)
 			) {
 				const modelProjection = sessionSandboxModelProjectionFixture({
@@ -3422,7 +3467,11 @@ it.each(
 			const stream = h.runtime.runtimeHost
 				.events(h.events(reference))
 				[Symbol.asyncIterator]();
-			if (template === "claude" || (template === "pi-pod" && toolId === "Read"))
+			if (
+				(template === "claude" && toolId !== "shell") ||
+				(template === "original-codex" && toolId === "shell") ||
+				(template === "pi-pod" && toolId === "Read")
+			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },
 				});

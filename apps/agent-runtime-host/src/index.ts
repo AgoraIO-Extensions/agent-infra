@@ -47,8 +47,8 @@ import {
 	type RuntimeExternalActionAuthorization,
 	RuntimeHost,
 	RuntimeHostError,
-	resolveProviderRegistration,
 	selectProviderDeploymentBinding,
+	supportsPaseoSessionBrowser,
 	supportsProtectedOpenCodeMcpTransport,
 	supportsProtectedPiMcpTransport,
 	verifyCodexPilotInstallation,
@@ -517,18 +517,15 @@ export async function assembleRuntimeHost(
 		)
 	)
 		runtimeConfigurationInvalid();
-	if (binding === "claude" || binding === "pi" || binding === "acp")
-		assertRegisteredProvider(
-			binding === "acp" ? "opencode" : binding,
-			binding === "claude" && transport === "paseo-sdk-pod"
-				? transport
-				: undefined,
-		);
-	if (binding === "codex")
-		assertRegisteredProvider(
-			"codex",
-			transport === "paseo-sdk-pod" ? transport : undefined,
-		);
+	const runtimeDriverBinding =
+		binding === "fake"
+			? undefined
+			: assertRegisteredProvider(
+					binding === "acp" ? "opencode" : binding,
+					paseoSdk ? "paseo-sdk-pod" : undefined,
+				).runtimeDriverBinding;
+
+	const sdkBrowser = paseoSdk && supportsPaseoSessionBrowser(binding);
 	assertRuntimeProcessProtection();
 	const dataDirectory = required("AGENT_INFRA_RUNTIME_DATA_DIR");
 	if (
@@ -719,12 +716,14 @@ export async function assembleRuntimeHost(
 	if (
 		paseoSdk &&
 		(messagesConfiguration?.schemaVersion !== 4 ||
-			(binding !== "pi" &&
+			(!sdkBrowser &&
 				(options.providerDeploymentBinding ||
 					environment[providerEvidenceEnv])) ||
 			(options.providerDeploymentBinding &&
-				options.providerDeploymentBinding.runtimeDriverBinding.adapter !==
-					"pi-paseo-sdk"))
+				!isDeepStrictEqual(
+					options.providerDeploymentBinding.runtimeDriverBinding,
+					runtimeDriverBinding,
+				)))
 	)
 		runtimeConfigurationInvalid();
 	let providerDeploymentBinding = options.providerDeploymentBinding;
@@ -1167,13 +1166,9 @@ export async function assembleRuntimeHost(
 								...messagesConfiguration,
 								modelOptions: messagesRuntimeOptions ?? [],
 								authorizeInitialModelAction,
-								authorizeModelAction: async (
-									action: RuntimeExternalActionAuthorization,
-								) => {
-									if (!assembledHost)
-										throw new Error("RUNTIME_AUTHORIZATION_UNAVAILABLE");
-									return assembledHost.authorizeExternalAction(action);
-								},
+								browserCapability: verifiedBrowserCapability,
+								authorizeModelAction: authorizeExternalAction,
+								authorizeToolAction: authorizeExternalAction,
 								path: join(dataDirectory, "claude-paseo-driver"),
 							})
 						: binding === "codex"
@@ -1183,13 +1178,7 @@ export async function assembleRuntimeHost(
 									...messagesConfiguration,
 									authorizeInitialModelAction,
 									modelOptions: messagesRuntimeOptions ?? [],
-									authorizeModelAction: async (
-										action: RuntimeExternalActionAuthorization,
-									) => {
-										if (!assembledHost)
-											throw new Error("RUNTIME_AUTHORIZATION_UNAVAILABLE");
-										return assembledHost.authorizeExternalAction(action);
-									},
+									authorizeModelAction: authorizeExternalAction,
 									path: join(dataDirectory, "codex-paseo-driver"),
 								})
 							: binding === "pi"
@@ -1338,8 +1327,8 @@ export async function assembleRuntimeHost(
 				const admitted = assembly.binding;
 				const actual = input.binding;
 				if (
-					binding !== "pi" ||
-					!paseoSdk ||
+					!sdkBrowser ||
+					environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true" ||
 					sessionScope !== `${admitted.agentId}:${admitted.sessionId}` ||
 					admitted.agentId !== actual.agentId ||
 					admitted.sessionId !== actual.conversationId ||
@@ -1481,45 +1470,31 @@ export async function assembleRuntimeHost(
 			runtimeConfigurationInvalid();
 		const host = await RuntimeHost.open({
 			...(providerDeploymentBinding ? { providerDeploymentBinding } : {}),
-			...(binding !== "fake"
-				? {
-						runtimeDriverBinding: resolveProviderRegistration(
-							binding === "acp" ? "opencode" : binding,
-							paseoSdk ? "paseo-sdk-pod" : undefined,
-						).runtimeDriverBinding,
-					}
-				: {}),
+			...(runtimeDriverBinding ? { runtimeDriverBinding } : {}),
 			// #4358 I2: one observer per process, so its clock domain is this
 			// Pod UID plus process start; it writes fixed stdout records only.
 			controlObserver: createRuntimeControlObserverV1(podUid ? { podUid } : {}),
-			// Claude's Paseo SDK profile exposes text and native commands. It
-			// cannot consume Host Browser context, so omit Browser readiness here.
-			...(binding === "claude" && paseoSdk
-				? {}
-				: {
-						createBrowserExecutionContext,
-						probeBrowserCapability: async ({
+			createBrowserExecutionContext,
+			probeBrowserCapability: async ({
+				declaration,
+				binding: target,
+				signal,
+			}) =>
+				paseoSdk &&
+				(!sdkBrowser ||
+					environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true" ||
+					sessionScope !== `${target.agentId}:${target.sessionId}`)
+					? undefined
+					: probeRuntimeBrowserCapabilityV1({
+							dataDirectory,
+							...(paseoSdk ? { readOnlyWeb: true as const } : {}),
 							declaration,
 							binding: target,
 							signal,
-						}) =>
-							binding === "pi" &&
-							paseoSdk &&
-							sessionScope !== `${target.agentId}:${target.sessionId}`
-								? undefined
-								: probeRuntimeBrowserCapabilityV1({
-										dataDirectory,
-										...(binding === "pi" && paseoSdk
-											? { readOnlyWeb: true as const }
-											: {}),
-										declaration,
-										binding: target,
-										signal,
-									}),
-						onBrowserCapabilityAssembly: (input) => {
-							browserCapabilityAssembly = input;
-						},
-					}),
+						}),
+			onBrowserCapabilityAssembly: (input) => {
+				browserCapabilityAssembly = input;
+			},
 			...(readinessBinding
 				? {
 						readinessVerifier: createWorkloadReadinessVerifierV1({
@@ -1667,10 +1642,7 @@ export async function assembleRuntimeHost(
 						),
 					}
 				: {}),
-			browserCapability: () =>
-				binding === "claude" && paseoSdk
-					? undefined
-					: browserCapabilityAssembly,
+			browserCapability: () => browserCapabilityAssembly,
 			...(connectionConsumer ? { connectionConsumer } : {}),
 			...(readinessBinding
 				? { readinessWorkerId: readinessBinding.workerId }

@@ -26,11 +26,11 @@ const base = {
 		token: "header.payload.signature",
 	},
 };
-function client(fetcher: typeof fetch, piBrowserFacts?: true) {
+function client(fetcher: typeof fetch, sessionBrowserFacts?: true) {
 	return createWorkerRuntimeHostClientV3({
 		baseUrl: "http://runtime.local",
 		serviceToken: "synthetic-service-proof",
-		piBrowserFacts,
+		sessionBrowserFacts,
 		fetch: fetcher,
 	});
 }
@@ -183,7 +183,7 @@ describe("Worker V3 Runtime Client", () => {
 
 	it.each([true, undefined] as const)(
 		"preserves original browser operation bindings across Worker upgrades (Pi candidate %s)",
-		async (piBrowserFacts) => {
+		async (sessionBrowserFacts) => {
 			const browser = {
 				actionId: "click",
 				capabilityVersion: 1,
@@ -230,13 +230,14 @@ describe("Worker V3 Runtime Client", () => {
 					),
 				);
 			const facts = [];
-			for await (const event of client(fetcher, piBrowserFacts).events({
+			for await (const event of client(fetcher, sessionBrowserFacts).events({
 				...base,
 				consumer: "platform_worker_persistence",
 				afterCursor: null,
 			})) {
 				if (event.type !== "operation") throw new Error("expected operation");
-				if (piBrowserFacts) expect(event.payload).toMatchObject({ browser });
+				if (sessionBrowserFacts)
+					expect(event.payload).toMatchObject({ browser });
 				else expect(event.payload).not.toHaveProperty("browser");
 				requireConversationOperationSuccessorV2(facts, event.payload);
 				facts.push(event.payload);
@@ -485,12 +486,21 @@ describe("Worker V3 Runtime Client", () => {
 	});
 });
 
-it.each(["claude", "pi", "opencode", "custom", undefined] as const)(
+it.each([
+	["claude", "Bash", true],
+	["codex", "shell", true],
+	["claude", "shell", false],
+	["codex", "Bash", false],
+	["pi", "Bash", false],
+	["opencode", "Bash", false],
+	["custom", "shell", false],
+	[undefined, "Bash", false],
+] as const)(
 	"validates local observations against the trusted template before Core storage: %s",
-	async (template) => {
+	async (template, toolId, accepted) => {
 		const facts = ["started", "completed"].map((phase) => ({
 			kind: "tool",
-			toolId: "Bash",
+			toolId,
 			operationRef: "local",
 			attemptRef: "local-attempt",
 			phase,
@@ -537,7 +547,7 @@ it.each(["claude", "pi", "opencode", "custom", undefined] as const)(
 			}
 			return history;
 		};
-		if (template === "claude") await expect(consume()).resolves.toEqual(facts);
+		if (accepted) await expect(consume()).resolves.toEqual(facts);
 		else await expect(consume()).rejects.toThrow();
 	},
 );

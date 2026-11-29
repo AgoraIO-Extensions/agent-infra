@@ -95,6 +95,8 @@ export function renderedEnforcementManifest(
 	placement,
 	sessionArchitecture = placement?.architecture ?? "amd64",
 	workerEnvironment = [],
+	sessionCompute = "eci",
+	retainBothComputes = false,
 ) {
 	const name = `${namespace}-session-eci`;
 	const scope = {
@@ -105,6 +107,19 @@ export function renderedEnforcementManifest(
 			matchLabels: { "agent-infra.agora.io/managed": "session-sandbox-v1" },
 		},
 	};
+	const guardName = namespace + "-session-network-compute";
+	const guardScope = {
+		...scope,
+		objectSelector: {
+			matchExpressions: [
+				{ key: "agent-infra.agora.io/sandbox-id", operator: "Exists" },
+			],
+		},
+	};
+	const allowed =
+		retainBothComputes || (placement?.compute ?? "eci") !== sessionCompute
+			? ["eci", "acs"]
+			: [sessionCompute];
 	return [
 		{
 			apiVersion: "apps/v1",
@@ -120,6 +135,7 @@ export function renderedEnforcementManifest(
 						containers: [
 							{
 								name: "platform-worker",
+								image: "registry.example.test/worker@sha256:" + "a".repeat(64),
 								env: [
 									...(placement
 										? [
@@ -134,6 +150,17 @@ export function renderedEnforcementManifest(
 										value: "file:///app/dist/deployment.mjs",
 									},
 									...workerEnvironment,
+									...(sessionCompute === "acs"
+										? [
+												{
+													name: "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT",
+													value: JSON.stringify({
+														architecture: "amd64",
+														compute: "acs",
+													}),
+												},
+											]
+										: []),
 								],
 								volumeMounts: [
 									{
@@ -167,6 +194,13 @@ export function renderedEnforcementManifest(
 			metadata: { name },
 			spec: {
 				failurePolicy: "Fail",
+				matchConditions: [
+					{
+						name: "eci-session",
+						expression:
+							'!has(object.metadata.labels) || !("alibabacloud.com/acs" in object.metadata.labels) || object.metadata.labels["alibabacloud.com/acs"] != "true"',
+					},
+				],
 				matchConstraints: scope,
 				mutations: [
 					{
@@ -183,6 +217,40 @@ export function renderedEnforcementManifest(
 			kind: "MutatingAdmissionPolicyBinding",
 			metadata: { name },
 			spec: { policyName: name, matchResources: scope },
+		},
+		{
+			kind: "ValidatingAdmissionPolicy",
+			metadata: { name: guardName },
+			spec: {
+				failurePolicy: "Fail",
+				matchConstraints: {
+					...guardScope,
+					resourceRules: [
+						{
+							apiGroups: [""],
+							apiVersions: ["v1"],
+							operations: ["CREATE"],
+							resources: ["pods"],
+						},
+					],
+				},
+				validations: [
+					{
+						expression:
+							'(("alibabacloud.com/acs" in object.metadata.labels && object.metadata.labels["alibabacloud.com/acs"] == "true") ? "acs" : "eci") in ' +
+							JSON.stringify(allowed),
+					},
+				],
+			},
+		},
+		{
+			kind: "ValidatingAdmissionPolicyBinding",
+			metadata: { name: guardName },
+			spec: {
+				policyName: guardName,
+				validationActions: ["Deny"],
+				matchResources: guardScope,
+			},
 		},
 	]
 		.map((document) => stringify(document))
@@ -286,6 +354,8 @@ export async function writeNetworkPolicyEvidence(directory, options) {
 			"namespace/kube-system": {
 				metadata: { name: "kube-system", uid: kubeSystemNamespaceUid },
 			},
+			"pods,deployments,replicasets/-l": { items: [] },
+			"pods,statefulsets/-l": { items: [] },
 			"nodes/-o": {
 				items: [
 					{

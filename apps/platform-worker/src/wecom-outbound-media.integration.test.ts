@@ -1,6 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { FakeObjectStorageV1 } from "@agent-infra/object-storage";
 import {
+	type ConversationNormalizedEventV1,
+	createConversationEventUseCaseV1,
 	createWecomChannelV1,
 	createWecomDeliveryV1,
 	type WecomAuthorizationPortV1,
@@ -9,17 +11,27 @@ import {
 	type WecomSendPortV1,
 	wecomChannelIdV1,
 } from "@agent-infra/platform-core";
-import { PostgresWecomChannelV1 } from "@agent-infra/platform-store";
-import { parseWecomAnswerReferencesV1 } from "@agent-infra/wecom/worker";
+import {
+	PostgresConversationEventTransactionV1,
+	PostgresWecomChannelV1,
+} from "@agent-infra/platform-store";
+import { createWecomReplyEncryptorV1 } from "@agent-infra/wecom";
+import {
+	createWecomReplyDecryptorV1,
+	parseWecomAnswerReferencesV1,
+} from "@agent-infra/wecom/worker";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { transitionFromEvent } from "../../../packages/platform-core/src/conversation-dispatch-transition.js";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { startWecomLoopback } from "../../../packages/platform-store/src/wecom-loopback.fixture.js";
 import { completeWecomExecutionFixture } from "../../../packages/platform-store/src/wecom-receipt.fixture.js";
 import { createWecomMediaV1 } from "./wecom-media.js";
+import { createPlatformWecomWorkerV1 } from "./wecom-worker.js";
 
 // #3229：真实 PostgreSQL、受理与投递事务、File Authority 与回答引用解析；企微传输由替身承担
 // （SDK 帧由 packages/wecom 的长连接测试覆盖）。这不是固定环境的真实企微收发验收，那由 #3230 负责。
@@ -144,6 +156,13 @@ let media: ReturnType<typeof createWecomMediaV1>;
 let channel: ReturnType<typeof createWecomChannelV1>;
 const storage = new FakeObjectStorageV1();
 
+async function seedAgent(agentId: string, bindingReference: string) {
+	await sql`insert into platform.agents (id,current_configuration_revision,authorization_revision) values (${agentId},1,'authorization_1')`;
+	await sql`insert into platform.agent_applications (id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence) values (${`app_${agentId}`},${agentId},'owner_1','Fixture','Fixture','available','trace_1','request_1',now(),1,1,'ready','running',1,1)`;
+	await sql`insert into platform.agent_owners (agent_id,owner_id,created_at) values (${agentId},'owner_1',now())`;
+	await sql`insert into platform.agent_availability (agent_id,target_type,target_id) values (${agentId},'organization','controlled-org')`;
+	await sql`insert into platform.agent_configuration_revisions (agent_id,revision,source_reference,configuration,created_at) values (${agentId},1,'fixture',${sql.json({ ...configuration, agentId, channels: [{ kind: base.kind, bindingReference }] })},now())`;
+}
 beforeAll(async () => {
 	db = await startPostgresTestDatabase("wecom-outbound-media");
 	await migratePlatformDatabase(db);
@@ -157,11 +176,7 @@ beforeAll(async () => {
 		state: store,
 	});
 	channel = createWecomChannelV1({ authorization, store });
-	await sql`insert into platform.agents (id,current_configuration_revision,authorization_revision) values (${base.agentId},1,'authorization_1')`;
-	await sql`insert into platform.agent_applications (id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence) values ('app_outbound',${base.agentId},'owner_1','Fixture','Fixture','available','trace_1','request_1',now(),1,1,'ready','running',1,1)`;
-	await sql`insert into platform.agent_owners (agent_id,owner_id,created_at) values (${base.agentId},'owner_1',now())`;
-	await sql`insert into platform.agent_availability (agent_id,target_type,target_id) values (${base.agentId},'organization','controlled-org')`;
-	await sql`insert into platform.agent_configuration_revisions (agent_id,revision,source_reference,configuration,created_at) values (${base.agentId},1,'fixture',${sql.json(configuration)},now())`;
+	await seedAgent(base.agentId, base.bindingReference);
 	// 三方 FileLimits：企微 Channel 声明不含 zip。
 	const expiresAt = new Date(Date.now() + 86_400_000);
 	const types = ["application/pdf", "image/png", "video/mp4"];
@@ -179,6 +194,15 @@ afterAll(async () => {
 	await db?.stop();
 });
 
+async function seedSender(senderId: string) {
+	const keyId = `fixture-key:personal:${senderId}`;
+	await sql`insert into platform.relay_key_subjects (purpose, subject_id, last_version, current_version)
+		values ('personal', ${senderId}, 1, 1) on conflict (purpose, subject_id) do nothing`;
+	await sql`insert into platform.relay_key_versions (purpose, subject_id, key_version, key_id, ciphertext)
+		values ('personal', ${senderId}, 1, ${keyId}, ${sql.json({ purpose: "personal", subjectId: senderId, keyId, keyVersion: 1 })})
+		on conflict do nothing`;
+}
+
 /** 完成的执行：回答正文与按顺序发布的结果文件（对象写入 Fake 存储，记录与 V2 事件一致）。 */
 async function completed(
 	senderId: string,
@@ -191,12 +215,7 @@ async function completed(
 	}[],
 ) {
 	await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
-	const keyId = `fixture-key:personal:${senderId}`;
-	await sql`insert into platform.relay_key_subjects (purpose, subject_id, last_version, current_version)
-		values ('personal', ${senderId}, 1, 1) on conflict (purpose, subject_id) do nothing`;
-	await sql`insert into platform.relay_key_versions (purpose, subject_id, key_version, key_id, ciphertext)
-		values ('personal', ${senderId}, 1, ${keyId}, ${sql.json({ purpose: "personal", subjectId: senderId, keyId, keyVersion: 1 })})
-		on conflict do nothing`;
+	await seedSender(senderId);
 	const accepted = await channel.receive({
 		...base,
 		senderId,
@@ -541,3 +560,176 @@ describe("WeCom long-connection outbound media (#3229)", {
 		await expect(read()).rejects.toThrow();
 	});
 });
+
+it("delivers persisted progress and final replies on the original group streams across a reconnect (#4586)", async ({
+	onTestFinished,
+}) => {
+	const binding = (agentId: string) => ({
+		agentId,
+		bindingReference: base.bindingReference,
+		credentialVersion: "v1",
+		botId: `bot_${agentId}`,
+		secret: "fixture",
+	});
+	const first = binding(base.agentId);
+	const second = binding("wecom_stream_other");
+	await seedAgent(second.agentId, second.bindingReference);
+	const alice = "stream_alice";
+	const bob = "stream_bob";
+	await Promise.all([seedSender(alice), seedSender(bob)]);
+	const provider = await startWecomLoopback();
+	onTestFinished(() => provider.close());
+	const keys = generateKeyPairSync("rsa", {
+		modulusLength: 3072,
+		publicKeyEncoding: { format: "pem", type: "spki" },
+		privateKeyEncoding: { format: "pem", type: "pkcs8" },
+	});
+	const revealReply = createWecomReplyDecryptorV1(keys.privateKey);
+	let connected = 0;
+	const worker = createPlatformWecomWorkerV1({
+		...db,
+		identity,
+		userDirectory,
+		observe: () => {},
+		sender: {
+			send: async () => {
+				throw new Error("Unexpected fallback");
+			},
+		},
+		connections: {
+			bindings: async () => [first, second],
+			endpoint: provider.endpoint,
+			protectReply: createWecomReplyEncryptorV1(keys.publicKey),
+			revealReply,
+			observeConnection: (status) => {
+				if (status === "connected") connected++;
+			},
+		},
+	});
+	onTestFinished(() => worker.close());
+	const transaction = new PostgresConversationEventTransactionV1(db);
+	onTestFinished(() => transaction.close());
+	const events = createConversationEventUseCaseV1({ transaction });
+	const poll = { timeout: 10000 };
+
+	async function admit(botId: string, sender: string, request: string) {
+		const socket = provider.push(botId, sender, request, `msg-${request}`);
+		await expect
+			.poll(
+				() => provider.replies.some((frame) => frame.requestId === request),
+				poll,
+			)
+			.toBe(true);
+		const [receipt] =
+			await sql`select r.id,r.reply_handle,e.execution_id,e.conversation_id,e.session_generation::int,e.delivery_fence::int
+			from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
+			where r.connection_bot_id=${botId} and r.actor_id=${sender}`;
+		if (!receipt) throw new Error("Expected admitted execution");
+		const route = (await revealReply(receipt.reply_handle)).websocket;
+		if (!route) throw new Error("Expected WebSocket route");
+		expect(route.requestId).toBe(request);
+		let sequence = 0;
+		const persist = async (event: ConversationNormalizedEventV1) => {
+			const key = `${request}-${++sequence}`;
+			const transition = transitionFromEvent(event);
+			const decision = await events.persist({
+				schemaVersion: 1,
+				executionId: receipt.execution_id,
+				conversationId: receipt.conversation_id,
+				sessionGeneration: receipt.session_generation,
+				deliveryFence: receipt.delivery_fence,
+				adapterEventKey: key,
+				runtimeCursor: key,
+				occurredAt: new Date().toISOString(),
+				event,
+				...(transition ? { transition } : {}),
+			});
+			expect(decision.outcome).toBe("accepted");
+		};
+		await persist({ type: "execution.status", status: "processing" });
+		const tool = {
+			kind: "tool",
+			operationRef: `tool-${request}`,
+			attemptRef: `call-${request}`,
+			toolId: "browser_navigate",
+		} as const;
+		await persist({
+			schemaVersion: 2,
+			type: "execution.operation",
+			fact: { ...tool, phase: "intent" },
+		});
+		await persist({
+			schemaVersion: 2,
+			type: "execution.operation",
+			fact: { ...tool, phase: "started", startedAt: new Date().toISOString() },
+		});
+
+		await persist({
+			type: "reasoning.delta",
+			kind: "summary",
+			text: `思考[${request}]`,
+		});
+		await persist({ type: "text.delta", text: `回答[${request}]` });
+		return {
+			request,
+			socket,
+			stream: route.streamId,
+			connection: route.connectionId,
+			receiptId: receipt.id,
+			finish: () => persist({ type: "execution.status", status: "completed" }),
+		};
+	}
+	const hasProgress = (request: string) =>
+		provider.replies.some(
+			(f) =>
+				f.requestId === request &&
+				!f.stream.finish &&
+				f.stream.content.includes("调用工具：打开页面") &&
+				f.stream.content.includes(`思考[${request}]`) &&
+				f.stream.content.includes(`回答[${request}]`),
+		);
+	await worker.reconcile();
+	await expect.poll(() => connected, poll).toBe(2);
+	const [stale, other] = await Promise.all([
+		admit(first.botId, alice, "old"),
+		admit(second.botId, bob, "other"),
+	]);
+	await worker.progress();
+	await expect
+		.poll(() => hasProgress(stale.request) && hasProgress(other.request), poll)
+		.toBe(true);
+	stale.socket.terminate();
+	await expect.poll(() => connected, poll).toBe(3);
+	const fresh = await admit(first.botId, bob, "fresh");
+	expect(fresh.connection).not.toBe(stale.connection);
+	await worker.progress();
+	await expect.poll(() => hasProgress(fresh.request), poll).toBe(true);
+	const routes = [stale, other, fresh];
+	expect(new Set(routes.map((route) => route.stream)).size).toBe(routes.length);
+	await Promise.all(routes.map((route) => route.finish()));
+	await worker.dispatch();
+	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
+		new Set(routes.map((route) => route.request)),
+	);
+	for (const route of routes) {
+		const frames = provider.replies.filter(
+			(frame) => frame.requestId === route.request,
+		);
+		const finals = frames.filter((frame) => frame.stream.finish);
+		expect(finals).toHaveLength(route === stale ? 0 : 1);
+		for (const frame of frames) {
+			expect(frame.socket).toBe(route.socket);
+			expect(frame.stream.id).toBe(route.stream);
+			for (const otherRoute of routes.filter((r) => r !== route))
+				expect(frame.stream.content).not.toContain(`[${otherRoute.request}]`);
+		}
+		if (route !== stale)
+			expect(finals[0]?.stream.content).toContain(`回答[${route.request}]`);
+		const [saved] =
+			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
+		expect(saved).toMatchObject({
+			delivery_status: route === stale ? "failed" : "sent",
+			stream_frame_seq: 1,
+		});
+	}
+}, 60_000);

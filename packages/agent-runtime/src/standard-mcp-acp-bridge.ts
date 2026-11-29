@@ -209,7 +209,10 @@ export async function createStandardMcpAcpBridge(
 			blockNotified = true;
 			await Promise.resolve(options.onBlocked?.()).catch(() => {});
 		};
-		const write = async (phase: RuntimeOperationFactV2["phase"]) => {
+		const write = async (
+			phase: RuntimeOperationFactV2["phase"],
+			callRef?: string,
+		) => {
 			await options.recordOperationFact?.({
 				kind: "tool",
 				operationRef,
@@ -217,17 +220,14 @@ export async function createStandardMcpAcpBridge(
 				phase,
 				toolId: name,
 				...(requestIdentity ?? {}),
-				// The deployed MCP contract does not expose a same-call callRef or
-				// an original-record query for this consumer.
-				// Preserve the independently validated ConsumerInstance mapping while
-				// keeping the call association explicitly unverified.
 				connection: {
 					serviceRef: client.serviceRef,
 					verification: "unverified",
 					consumerId: client.consumerId,
 					instanceRef: client.instanceRef,
 					credentialRevision: client.credentialRevision,
-					reason: "record_unavailable",
+					reason: callRef ? "response_unconfirmed" : "record_unavailable",
+					...(callRef ? { callRef } : {}),
 				},
 				...(phase === "started"
 					? { startedAt: new Date(startedAt).toISOString() }
@@ -275,7 +275,7 @@ export async function createStandardMcpAcpBridge(
 			},
 			confirm: async (value) => {
 				try {
-					await write(value.phase);
+					await write(value.phase, value.callRef);
 				} catch (error) {
 					if (blocked) await notifyBlocked();
 					throw error;

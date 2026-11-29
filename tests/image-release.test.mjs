@@ -92,6 +92,11 @@ if (args[0] === "buildx" && args[1] === "build") {
   process.exit(0);
 }
 if (args[0] === "image" && args[1] === "inspect") {
+  if (args.some((arg) => arg.includes(".Config.Labels")) && args.some((arg) => arg.includes("runtime.manifest"))) {
+    const browser = process.env.STANDARD_BROWSER_DECLARATION ? JSON.parse(process.env.STANDARD_BROWSER_DECLARATION) : undefined;
+    console.log(JSON.stringify({ schemaVersion: 1, interactionMode: "platform-adapter", protocol: "acp", service: { port: 3003 }, health: { path: "/healthz" }, capabilities: { modelSelection: true, attachments: true, resultFiles: true, connection: false, supplementaryInstruction: false, ...(browser ? { browser } : {}) } }));
+    process.exit(0);
+  }
   if (args.includes("{{json .}}")) {
     const template = /\\/agent-runtime-(codex|claude|opencode|pi):/.exec(args.at(-1))?.[1];
     const labels = { "org.opencontainers.image.revision": process.env.FAKE_RUNTIME_SOURCE_SHA ?? "${commitSha}", "io.agora.agent.runtime.manifest": JSON.stringify({ schemaVersion: 1, interactionMode: "platform-adapter", protocol: "acp", service: { port: 3003 }, health: { path: "/healthz" }, capabilities: { modelSelection: true, attachments: true, resultFiles: true, connection: false, supplementaryInstruction: template === "codex" } }) };
@@ -682,6 +687,69 @@ test("native runtime probe rejects a missing inspected image digest", async () =
 			.split("\n")
 			.map((line) => JSON.parse(line));
 		assert.ok(!calls.some((args) => args[0] === "push"));
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("acceptance Browser declaration is passed to supported template builds", async () => {
+	const directory = await mkdtemp(
+		join(tmpdir(), "agent-infra-browser-declaration-"),
+	);
+	try {
+		await fakes(directory);
+		await writeFile(join(directory, "docker-state.json"), "{}");
+		const browser = {
+			schemaVersion: 1,
+			capabilityVersion: 1,
+			operations: ["navigate"],
+			policy: {
+				allowedOrigins: ["https://example.test/"],
+				maxContexts: 1,
+				maxTabs: 1,
+				maxPages: 1,
+				maxViewportWidth: 1280,
+				maxViewportHeight: 720,
+				maxConcurrentActions: 1,
+				maxDownloads: 1,
+				maxDownloadBytes: 1024,
+				maxUploadBytes: 1024,
+				maxScreenshotBytes: 1024,
+				maxBrowserDurationMs: 60_000,
+				maxRetainedProfileBytes: 1_000_000,
+				navigationTimeoutMs: 15_000,
+				actionTimeoutMs: 5_000,
+				requireSideEffectConfirmation: true,
+				allowUserHandoff: false,
+			},
+		};
+		const result = build(
+			join(directory, "images.json"),
+			directory,
+			{
+				STANDARD_BROWSER_DECLARATION: JSON.stringify(browser),
+			},
+			"registry.example/agent-infra",
+			["--images=pi"],
+		);
+		assert.equal(result.status, 0, result.stderr);
+		const calls = (await readFile(join(directory, "docker.log"), "utf8"))
+			.trim()
+			.split("\n")
+			.map(JSON.parse);
+		const builds = calls.filter(
+			(args) => args[0] === "buildx" && args[1] === "build",
+		);
+		assert.equal(builds.length, 2);
+		assert.ok(
+			builds.every((args) =>
+				args.includes(
+					"STANDARD_BROWSER_FRAGMENT=," +
+						'"browser":' +
+						JSON.stringify(browser),
+				),
+			),
+		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

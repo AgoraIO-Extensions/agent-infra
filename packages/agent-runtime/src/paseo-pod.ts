@@ -36,6 +36,7 @@ import {
 	piPaseoBrowserOperations,
 	piPaseoBrowserTools,
 } from "./pi-paseo-browser.js";
+import { supportsPaseoSessionBrowser } from "./provider-registry.js";
 
 export const piPodPaths = {
 	requests: "/run/pi-requests",
@@ -78,7 +79,7 @@ export function parsePaseoPodPermit(
 	if (
 		!permit.levels.includes(permit.effort) ||
 		(permit.browser &&
-			((template !== "pi" && template !== "claude") || permit.textOnly))
+			(!supportsPaseoSessionBrowser(template) || permit.textOnly))
 	)
 		throw failure();
 	return permit;
@@ -176,7 +177,14 @@ export async function codexPodConfig(
 		: await deploymentInstructions(root);
 	return {
 		...codexModelToolConfig,
-		...(textOnly ? { "features.memories": false } : codexSessionMemoryConfig),
+		...(textOnly
+			? { "features.memories": false }
+			: {
+					...codexSessionMemoryConfig,
+					// Capture login profiles from the same filtered environment as ordinary commands.
+					"features.shell_snapshot_v2": true,
+					"shell_environment_policy.inherit": "core",
+				}),
 		...(instructions ? { project_doc_fallback_filenames: [instructions] } : {}),
 	};
 }
