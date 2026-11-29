@@ -119,6 +119,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 				],
 				{
 					officialLane: options.textOnly ? "text-only" : true,
+					hasSubmittedExecution: () => submission !== undefined,
 					beforeRequest: async (context, signal) => {
 						const original = submission;
 						if (!original) throw new Error("RUNTIME_AUTHORIZATION_DENIED");

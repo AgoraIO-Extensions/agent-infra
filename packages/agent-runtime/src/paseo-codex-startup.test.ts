@@ -97,7 +97,9 @@ it.each([
 						observer.beforeRequest(context, controller.signal),
 					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
 					expect(facts).toHaveLength(0);
+					expect(observer.hasSubmittedExecution?.()).toBe(false);
 					retireSubmission = beginModelExecution?.();
+					expect(observer.hasSubmittedExecution?.()).toBe(true);
 					if (scenario.startsWith("retire-")) {
 						await expect(
 							observer.beforeRequest(context, controller.signal),
@@ -145,6 +147,7 @@ it.each([
 						"unknown",
 					]);
 					retireSubmission?.();
+					expect(observer.hasSubmittedExecution?.()).toBe(false);
 					await expect(
 						observer.beforeRequest(context, controller.signal),
 					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
