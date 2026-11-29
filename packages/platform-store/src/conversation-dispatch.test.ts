@@ -10900,6 +10900,9 @@ describe("accepted Task V4 preparation pins", () => {
 			try {
 				if (recovery.decision.outcome !== "claimed")
 					throw new Error("Expected recovery claim");
+				expect(recovery.decision.claim).not.toHaveProperty(
+					"acceptedOriginalHostSessionRef",
+				);
 				expect(
 					await recovery.store.prepareRuntimeDispatch({
 						claim: recovery.decision.claim,
@@ -10917,6 +10920,26 @@ describe("accepted Task V4 preparation pins", () => {
 						},
 					}),
 				).toBe(true);
+				expect(
+					await recovery.store.retry({
+						claim: recovery.decision.claim,
+						retryDelayMs: 0,
+						errorCode: "RUNTIME_STREAM_INCOMPLETE",
+						transition: {
+							executionStatus: "unknown",
+							conversationStatus: "active",
+						},
+					}),
+				).toBe(true);
+				const next = await claim(work.itemId, "receipt-worker");
+				try {
+					expect(next.decision).toMatchObject({
+						outcome: "claimed",
+						claim: { acceptedOriginalHostSessionRef: "original-accepted-host" },
+					});
+				} finally {
+					await next.store.close();
+				}
 				const [saved] =
 					await client`select original_operation_digest, original_submit_host_session_ref, accepted_original_host_session_ref from platform.conversation_executions where execution_id=${work.executionId}`;
 				expect(saved).toEqual({

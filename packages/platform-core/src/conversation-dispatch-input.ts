@@ -553,7 +553,13 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			: text(input.acceptedOriginalHostSessionRef);
 	if (
 		acceptedOriginalHostSessionRef !== undefined &&
-		((!isV6 && !(isStop && input.stopPending === true)) ||
+		((!isV6 &&
+			!(isStop && input.stopPending === true) &&
+			!(
+				isTurnOperation(parsedOperation) &&
+				(input.executionStatus === "unknown" ||
+					input.executionStatus === "processing")
+			)) ||
 			acceptedOriginalHostSessionRef !== input.hostSessionRef ||
 			nonNegativeInteger(input.executionDeliveryFence) < 1)
 	)

@@ -1962,13 +1962,26 @@ export function createConversationDispatchUseCaseV1(
 					// Finding the journal entry proves identity, not native acceptance. Wait for
 					// the original receipt before opening a stream or recording an accepted ref.
 					if (
-						recoveringNativeCapability &&
-						claim.operation === "conversation.native-capability.invoke.v2" &&
+						(recoveringOriginalTurn ||
+							(recoveringNativeCapability &&
+								claim.operation ===
+									"conversation.native-capability.invoke.v2")) &&
 						status.status === "unknown" &&
 						claim.acceptedOriginalHostSessionRef === undefined
 					) {
 						if (!(await dispatchHeartbeat.stop()))
 							return { schemaVersion: 1, outcome: "stale" };
+						// Older Turns can have a running transition or committed events before a receipt was stored.
+						if (
+							recoveringOriginalTurn &&
+							(claim.runtimeCursor || claim.executionStatus === "processing")
+						)
+							return persistRuntimeEvents(
+								claim,
+								authority,
+								status.hostSessionRef ?? unavailable(),
+								status.status,
+							);
 						return retry(
 							dependencies.store,
 							claim,

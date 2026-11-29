@@ -243,7 +243,7 @@ export interface ConversationDispatchClaimV1 {
 		readonly keyVersion: number;
 	};
 	readonly hostSessionRef: string | null;
-	/** Store-owned original acceptance receipt for a pending stop or V6 recovery claim. */
+	/** Store-owned original acceptance receipt for Turn recovery, a pending stop or V6 recovery. */
 	readonly acceptedOriginalHostSessionRef?: string;
 	readonly runtimeCursor: string | null;
 	/** Derived by the Store from the original committed Runtime terminal event. */
