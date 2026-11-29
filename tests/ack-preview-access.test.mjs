@@ -36,7 +36,7 @@ if (args.includes("get")) {
 	if (args.slice(args.indexOf("get")).join(" ") !== "get namespace agent-infra-preview-${slot} -o jsonpath={.metadata.uid}") process.exit(1);
 	const reread = fs.readFileSync(process.env.TRACE, "utf8").includes('"kind":"NamespaceRead"');
 	fs.appendFileSync(process.env.TRACE, JSON.stringify({kind:"NamespaceRead"}) + "\\n");
-	if (["empty","empty-grant","appeared"].includes(fail) && !(fail === "appeared" && reread)) {
+	if (["empty","empty-grant","appeared","disabled","disabled-grant"].includes(fail) && !(fail === "appeared" && reread)) {
 		console.error('Error from server (NotFound): namespaces "agent-infra-preview-${slot}" not found'); process.exit(1);
 	}
 	if (fail === "read-denied") {console.error("DO_NOT_PRINT");process.exit(1);}
@@ -55,6 +55,9 @@ if (rule.kind === "SelfSubjectReview") {
 		(a.resource === "namespaces" && a.name === "agent-infra-preview-${slot}" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "${slot}-deploy-input" && a.verb === "get") ||
 		(a.namespace === "agent-infra-preview-control" && a.name === "${slot}-certificate-backup" && ["get","update"].includes(a.verb));
+	if (["disabled","disabled-grant"].includes(fail))
+		allowed = a.resource === "namespaces" && a.verb === "get" && a.name === "agent-infra-preview-${slot}" ||
+			(fail === "disabled-grant" && a.name === "${slot}-certificate-backup" && a.verb === "update");
 	if (a.namespace === "agent-infra" && a.name === "agent-infra-directory" && fail === "production-" + a.verb) allowed = true;
 	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-${slot}" && a.name === "agent-infra-worker") allowed = false;
 	if (fail === "transport" && a.resource === "clusterrolebindings") { console.error("DO_NOT_PRINT");process.exit(1); }
@@ -159,11 +162,19 @@ test("the preview identity checks workload rights against the same present names
 	assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
 });
 
-test("access reviews check the selected slot's exact workload, input and certificate permissions", (t) => {
-	const f = fixture(t, "correct", "p2");
+test("an inactive slot requires its named namespace read and denies its workload and control grants", (t) => {
+	const f = fixture(t, "disabled", "p2");
 	const evidence = f.run();
 	assert.equal(evidence.slot, "p2");
+	assert.equal(evidence.slotState, "empty");
 	assert.equal(evidence.passed, true);
+	assert.deepEqual(
+		evidence.checks
+			.filter((row) => row.expected === "allowed")
+			.map((row) => [row.verb, row.resource, row.name]),
+		[["get", "namespaces", "agent-infra-preview-p2"]],
+	);
+	assert.equal(fixture(t, "disabled-grant", "p2").run().passed, false);
 	const requests = f
 		.trace()
 		.filter((r) => r.kind === "SelfSubjectAccessReview")

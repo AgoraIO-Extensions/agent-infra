@@ -9,23 +9,25 @@ const production = "agent-infra";
 const control = "agent-infra-preview-control";
 const credentials = "agent-infra-deployer";
 export const previewDeployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web", "agent-infra-directory"];
-function accessChecks(id: PreviewSlot, slot: string) {
+function accessChecks(id: PreviewSlot, slot: string, present: boolean) {
+	const controlAccess = id === "p1" ? "allowed" : "denied";
+	const workloadAccess = present ? controlAccess : "denied";
 	const checks: Check[] = [];
 	for (const [resource, name] of [...previewDeployments.map(name => ["deployments", name]), ["statefulsets", "agent-infra-postgres"]]) {
 		for (const [scope, namespace, expectation] of [
-			["slot", slot, "allowed"], ["production", production, "denied"], ["system", "kube-system", "denied"],
+			["slot", slot, workloadAccess], ["production", production, "denied"], ["system", "kube-system", "denied"],
 		] as const) {
-			for (const verb of expectation === "denied" ? ["patch", "update", "delete"] : ["patch"]) {
+			for (const verb of scope === "slot" ? ["patch"] : ["patch", "update", "delete"]) {
 				checks.push([scope, { namespace, group: "apps", resource, name, verb }, expectation]);
 			}
 		}
 	}
 	checks.push(
 		["slot", { group: "", resource: "namespaces", name: slot, verb: "get" }, "allowed"],
-		["slot-backup", { namespace: control, group: "", resource: "secrets", name: id + "-certificate-backup", verb: "get" }, "allowed"],
-		["slot-backup", { namespace: control, group: "", resource: "secrets", name: id + "-certificate-backup", verb: "update" }, "allowed"],
+		["slot-backup", { namespace: control, group: "", resource: "secrets", name: id + "-certificate-backup", verb: "get" }, controlAccess],
+		["slot-backup", { namespace: control, group: "", resource: "secrets", name: id + "-certificate-backup", verb: "update" }, controlAccess],
 		["other-backup", { namespace: control, group: "", resource: "secrets", name: "unrelated-input", verb: "update" }, "denied"],
-		["slot-input", { namespace: control, group: "", resource: "secrets", name: id + "-deploy-input", verb: "get" }, "allowed"],
+		["slot-input", { namespace: control, group: "", resource: "secrets", name: id + "-deploy-input", verb: "get" }, controlAccess],
 		["slot-input", { namespace: control, group: "", resource: "secrets", name: id + "-deploy-input", verb: "patch" }, "denied"],
 		["repository-credentials", { namespace: control, group: "", resource: "secrets", name: id + "-input-source", verb: "get" }, "denied"],
 		["control", { namespace: control, group: "", resource: "secrets", verb: "list" }, "denied"],
@@ -83,8 +85,7 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv, id: 
 		return uid;
 	}
 	const uid = readSlotUid();
-	const decisions = accessChecks(id, slot).map(([scope, attributes, presentExpectation]) => {
-		const expected = !uid && scope === "slot" && attributes.group === "apps" ? "denied" : presentExpectation;
+	const decisions = accessChecks(id, slot, uid !== undefined).map(([scope, attributes, expected]) => {
 		let outcome: Outcome = "error";
 		try {
 			const status = review("authorization.k8s.io/v1", "SelfSubjectAccessReview", "selfsubjectaccessreviews", attributes);
