@@ -176,6 +176,7 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 				transport = client;
 				native = await openPaseoNativeSession({
 					compactProvider: "claude",
+					finalAnswerFiles: true,
 					prepareSelection: () => client.selectAgent(session.runtimeSessionRef),
 					transport,
 					model,
