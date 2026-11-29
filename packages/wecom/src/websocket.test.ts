@@ -14,8 +14,10 @@ afterEach(async () => {
 });
 async function setup(
 	options: {
+		readonly instance?: string;
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
+		readonly isLocallyCurrent?: () => boolean;
 	} = {},
 ) {
 	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -24,13 +26,14 @@ async function setup(
 	if (typeof address === "string" || !address) throw new Error("No address");
 	const messages: WecomMessageV1[] = [];
 	const states: string[] = [];
+	const instance = options.instance ?? "1";
 	let current = true;
 	const adapter = createWecomWebSocketV1({
 		configuration: {
-			agentId: "agent-1",
-			bindingReference: "binding-1",
+			agentId: `agent-${instance}`,
+			bindingReference: `binding-${instance}`,
 			credentialVersion: "v1",
-			botId: "bot-1",
+			botId: `bot-${instance}`,
 			secret: "fixture-secret",
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
@@ -43,6 +46,9 @@ async function setup(
 		revealReply: async (handle) => JSON.parse(handle),
 		observe: (state) => states.push(state),
 		...(options.now ? { now: options.now } : {}),
+		...(options.isLocallyCurrent
+			? { isLocallyCurrent: options.isLocallyCurrent }
+			: {}),
 	});
 	cleanups.push(async () => {
 		adapter.close();
@@ -59,13 +65,13 @@ async function setup(
 		socket.send(JSON.stringify({ headers: auth.headers, errcode: 0 }));
 		await expect.poll(() => states).toContain("connected");
 	};
-	const push = (overrides = {}, requestId = "request-1") =>
-		socket.send(
+	const push = (overrides = {}, requestId = "request-1", connection = socket) =>
+		connection.send(
 			JSON.stringify({
 				cmd: "aibot_msg_callback",
 				headers: { req_id: requestId },
 				body: {
-					aibotid: "bot-1",
+					aibotid: `bot-${instance}`,
 					msgid: "event-1",
 					chattype: "group",
 					chatid: "group-1",
@@ -236,6 +242,85 @@ it("returns unknown on lost ACK and does not resend after reconnect", async () =
 		}),
 	).toBe("failed");
 });
+it("keeps concurrent group replies on their original bot and stream across a reconnect", async () => {
+	const first = await setup();
+	const second = await setup({ instance: "2" });
+	await Promise.all([first.authenticate(), second.authenticate()]);
+	const routes = new Map<string, { socket: WebSocket; stream: string }>();
+	const delivered: string[] = [];
+	function record(socket: WebSocket) {
+		socket.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			if (frame.cmd !== "aibot_respond_msg") return;
+			const request = frame.headers.req_id;
+			const stream = frame.body.stream;
+			expect(stream.content).toBe(
+				`${stream.finish ? "answer" : "working"} ${request}`,
+			);
+			if (stream.finish) {
+				expect(routes.get(request)?.socket).toBe(socket);
+				expect(routes.get(request)?.stream).toBe(stream.id);
+				delivered.push(request);
+			} else {
+				expect(routes.has(request)).toBe(false);
+				routes.set(request, { socket, stream: stream.id });
+			}
+			socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+		});
+	}
+	async function accept(
+		bot: typeof first,
+		sender: string,
+		id: string,
+		socket = bot.socket,
+	) {
+		bot.push({ msgid: id, from: { userid: sender } }, id, socket);
+		const message = await vi.waitFor(() => {
+			const admitted = bot.messages.find((item) => item.eventId === id);
+			if (!admitted) throw new Error("Awaiting admitted message");
+			return admitted;
+		});
+		expect(message.senderId).toBe(sender);
+		const route = { scope: message, replyHandle: message.replyHandle };
+		expect(
+			await bot.adapter.acknowledge({ ...route, text: `working ${id}` }),
+		).toBe("sent");
+		expect(routes.get(id)?.socket).toBe(socket);
+		expect(routes.get(id)?.stream).toBe(
+			JSON.parse(message.replyHandle).websocket.streamId,
+		);
+		return () => bot.adapter.sender.send({ ...route, text: `answer ${id}` });
+	}
+	record(first.socket);
+	record(second.socket);
+	const [stale, early, late] = await Promise.all([
+		accept(first, "alice", "first-alice"),
+		accept(first, "bob", "first-bob"),
+		accept(second, "alice", "second-alice"),
+	]);
+	expect(await early()).toBe("sent");
+	const connected = once(first.server, "connection");
+	first.socket.terminate();
+	const [nextSocket] = (await connected) as [WebSocket];
+	const [auth] = await once(nextSocket, "message");
+	record(nextSocket);
+	nextSocket.send(
+		JSON.stringify({
+			headers: JSON.parse(auth.toString()).headers,
+			errcode: 0,
+		}),
+	);
+	await expect
+		.poll(() => first.states.filter((s) => s === "connected").length)
+		.toBe(2);
+	const current = await accept(first, "bob", "reconnected-bob", nextSocket);
+	expect(await stale()).toBe("failed");
+	expect(await late()).toBe("sent");
+	expect(await current()).toBe("sent");
+	expect(delivered).toEqual(["first-bob", "second-alice", "reconnected-bob"]);
+	expect(new Set(Array.from(routes.values(), (r) => r.stream)).size).toBe(4);
+}, 15_000);
+
 it("only reports sent after provider ACK and rejects a swapped sender", async () => {
 	const s = await setup();
 	await s.authenticate();
@@ -427,6 +512,255 @@ it("does not send a bot reply after the final actor authorization is revoked", a
 	expect(checks).toBe(1);
 	expect(sent).toEqual([]);
 });
+it("adds a zero-width change when the final text matches the last intermediate frame", async () => {
+	const s = await setup();
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const frames: { content: string; finish: boolean }[] = [];
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		if (frame.cmd !== "aibot_respond_msg") return;
+		frames.push({
+			content: frame.body.stream.content,
+			finish: frame.body.stream.finish,
+		});
+		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+	});
+	const route = { scope: message, replyHandle: message.replyHandle };
+	expect(
+		await s.adapter.sender.update({
+			...route,
+			text: "累计答案",
+			prepare: async () => true,
+		}),
+	).toBe("queued");
+	await expect.poll(() => frames.length).toBe(1);
+	expect(await s.adapter.sender.send({ ...route, text: "累计答案" })).toBe(
+		"sent",
+	);
+	expect(frames).toEqual([
+		{ content: "累计答案", finish: false },
+		{ content: "累计答案\u200b", finish: true },
+	]);
+});
+it.each([
+	{ accepted: "A", final: "A", expected: "A\u200b" },
+	{ accepted: null, final: "B", expected: "B" },
+])(
+	"compares final $final with the last accepted content after a rejected update",
+	async ({ accepted, final, expected }) => {
+		let instant = Date.now();
+		const s = await setup({ now: () => new Date(instant) });
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const route = { scope: message, replyHandle: message.replyHandle };
+		const contents: string[] = [];
+		s.socket.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			const { content, finish } = frame.body.stream;
+			contents.push(content);
+			instant += 2000;
+			s.socket.send(
+				JSON.stringify({
+					headers: frame.headers,
+					errcode: !finish && content === "B" ? 40008 : 0,
+				}),
+			);
+		});
+		if (accepted) {
+			expect(await s.adapter.acknowledge({ ...route, text: accepted })).toBe(
+				"sent",
+			);
+		}
+		await s.adapter.sender.update({
+			...route,
+			text: "B",
+			prepare: async () => true,
+		});
+		await expect.poll(() => contents.at(-1)).toBe("B");
+		expect(await s.adapter.sender.send({ ...route, text: final })).toBe("sent");
+		expect(contents).toEqual(
+			accepted ? [accepted, "B", expected] : ["B", expected],
+		);
+	},
+);
+it.each([0, 40008])(
+	"compares rendered progress before reserving a frame after ACK %i",
+	async (firstErrcode) => {
+		let instant = Date.now();
+		const s = await setup({ now: () => new Date(instant) });
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const route = { scope: message, replyHandle: message.replyHandle };
+		let writes = 0;
+		const frames = provider(s.socket, () => {
+			instant += 2000;
+			return { errcode: ++writes === 1 ? firstErrcode : 0 };
+		});
+		const prefix = `${"文".repeat(6825)}ab`;
+		expect(await s.adapter.acknowledge({ ...route, text: `${prefix}甲` })).toBe(
+			firstErrcode ? "failed" : "sent",
+		);
+		const prepare = vi.fn(async () => true);
+		expect(
+			await s.adapter.sender.update({ ...route, text: `${prefix}乙`, prepare }),
+		).toBe("queued");
+		expect(await s.adapter.sender.send({ ...route, text: "业务终态" })).toBe(
+			"sent",
+		);
+		expect(prepare).toHaveBeenCalledTimes(firstErrcode ? 1 : 0);
+		expect(frames).toHaveLength(firstErrcode ? 3 : 2);
+	},
+);
+it("adds a zero-width change when the final text matches the processing acknowledgement", async () => {
+	const s = await setup();
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const frames: { content: string; finish: boolean }[] = [];
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		if (frame.cmd !== "aibot_respond_msg") return;
+		frames.push({
+			content: frame.body.stream.content,
+			finish: frame.body.stream.finish,
+		});
+		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+	});
+	const route = { scope: message, replyHandle: message.replyHandle };
+	await expect(
+		s.adapter.acknowledge({ ...route, text: "已收到，正在处理…" }),
+	).resolves.toBe("sent");
+	await expect(
+		s.adapter.sender.send({ ...route, text: "已收到，正在处理…" }),
+	).resolves.toBe("sent");
+	expect(frames).toEqual([
+		{ content: "已收到，正在处理…", finish: false },
+		{ content: "已收到，正在处理…\u200b", finish: true },
+	]);
+});
+it("keeps final and control replies outside the 85 progress frame budget", async () => {
+	let instant = Date.now();
+	const s = await setup({ now: () => new Date(instant) });
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const frames: boolean[] = [];
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		if (frame.cmd !== "aibot_respond_msg") return;
+		frames.push(frame.body.stream.finish);
+		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+	});
+	const route = { scope: message, replyHandle: message.replyHandle };
+	await s.adapter.acknowledge({ ...route, text: "processing" });
+	for (let index = 0; index < 85; index++) {
+		instant += 3_000;
+		await s.adapter.sender.update({
+			...route,
+			text: `progress ${index}`,
+			prepare: async () => true,
+		});
+		await expect.poll(() => frames.length, { interval: 1 }).toBe(index + 2);
+	}
+	instant += 3_000;
+	const prepare = vi.fn(async () => true);
+	await s.adapter.sender.update({ ...route, text: "progress 86", prepare });
+	expect(await s.adapter.sender.send({ ...route, text: "final" })).toBe("sent");
+	expect(prepare).not.toHaveBeenCalled();
+	expect(frames).toHaveLength(87);
+	expect(frames.at(-1)).toBe(true);
+}, 15_000);
+it.each([
+	{ tail: "ab", progressTail: "ab", finalTail: "ab\u200b" },
+	{ tail: "中", progressTail: "", finalTail: "中" },
+	{ tail: "中x", progressTail: "", finalTail: "中x" },
+	{ tail: "中xx", progressTail: "", finalTail: "中xx" },
+	{ tail: "😀", progressTail: "", finalTail: "😀" },
+])(
+	"sends exact UTF-8 progress and final frames for $tail after a 20,475-byte prefix",
+	async ({ tail, progressTail, finalTail }) => {
+		const s = await admitted();
+		const frames = provider(s.socket);
+		const prefix = "中".repeat(6_825);
+		const content = prefix + tail;
+		const route = { scope: s.message, replyHandle: s.message.replyHandle };
+		const id = JSON.parse(route.replyHandle).websocket.streamId;
+		await s.adapter.sender.update({
+			...route,
+			text: content,
+			prepare: async () => true,
+		});
+		await expect.poll(() => frames.length).toBe(1);
+		expect(await s.adapter.sender.send({ ...route, text: content })).toBe(
+			"sent",
+		);
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			{ id, content: prefix + progressTail, finish: false },
+			{ id, content: prefix + finalTail, finish: true },
+		]);
+	},
+);
+it("retains an ambiguous stream across context saturation and never falsely confirms final", async () => {
+	const s = await setup();
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const frames: {
+		headers: { req_id: string };
+		body: { stream: { finish: boolean } };
+	}[] = [];
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		if (frame.cmd === "aibot_respond_msg") frames.push(frame);
+	});
+	const route = { scope: message, replyHandle: message.replyHandle };
+	const acknowledgement = s.adapter.acknowledge({ ...route, text: "progress" });
+	await expect.poll(() => frames.length).toBe(1);
+	expect(await acknowledgement).toBe("unknown");
+	for (let index = 0; index < 256; index++) {
+		s.push(
+			{ msgid: `other-${index}`, chatid: `other-${index}` },
+			`other-${index}`,
+		);
+		await expect.poll(() => s.messages.length, { interval: 1 }).toBe(index + 2);
+		const other = s.messages.at(-1);
+		if (!other) throw new Error("Missing other message");
+		await s.adapter.sender.update({
+			scope: other,
+			replyHandle: other.replyHandle,
+			text: "progress",
+			prepare: async () => true,
+		});
+	}
+	s.socket.send(JSON.stringify({ headers: frames[0]?.headers, errcode: 0 }));
+	expect(
+		await s.adapter.sender.update({
+			...route,
+			text: "later",
+			prepare: async () => true,
+		}),
+	).toBe("failed");
+	expect(frames.every((frame) => !frame.body.stream.finish)).toBe(true);
+	expect(await s.adapter.sender.send({ ...route, text: "final again" })).toBe(
+		"failed",
+	);
+}, 15_000);
 // #3377：同一 stream 只有一个发送者：上一帧 ACK 后才发下一帧，相邻两帧至少间隔 1 秒，
 // 等待期间只保留最新全量；最终回复先等在途的进度帧结束，之后不再有进度帧。
 it("streams progress as overwrites of one reply, gated by ACK and at most one frame per second (#3377)", async () => {
@@ -515,6 +849,100 @@ it("streams progress as overwrites of one reply, gated by ACK and at most one fr
 	).toBe("failed");
 	expect(prepared).toEqual(["b"]);
 });
+it("continues streaming during slow revalidation and coalesces progress awaiting an ACK", async () => {
+	let instant = Date.now();
+	const s = await setup({ now: () => new Date(instant) });
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const route = { scope: message, replyHandle: message.replyHandle };
+	const frames: string[] = [];
+	const firstAck = Promise.withResolvers<void>();
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		frames.push(frame.body.stream.content);
+		instant += 2000;
+		const ack = () =>
+			s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+		if (frames.length === 1) void firstAck.promise.then(ack);
+		else ack();
+	});
+	const first = Promise.withResolvers<boolean>();
+	await s.adapter.sender.update({
+		...route,
+		text: "first",
+		prepare: () => first.promise,
+	});
+	await s.adapter.sender.update({
+		...route,
+		text: "obsolete",
+		prepare: async () => true,
+	});
+	first.resolve(true);
+	await expect.poll(() => frames[0]).toBe("first");
+	const selected = Promise.withResolvers<void>();
+	const next = Promise.withResolvers<boolean>();
+	await s.adapter.sender.update({
+		...route,
+		text: "second",
+		prepare: () => {
+			selected.resolve();
+			return next.promise;
+		},
+	});
+	firstAck.resolve();
+	await selected.promise;
+	await s.adapter.sender.update({
+		...route,
+		text: "third",
+		prepare: async () => true,
+	});
+	next.resolve(true);
+	await expect.poll(() => frames.at(-1)).toBe("third");
+	expect(frames).toEqual(["first", "second", "third"]);
+});
+it.each(["route", "lease"] as const)(
+	"drops progress when the %s expires during pre-send revalidation",
+	async (boundary) => {
+		let instant = Date.now();
+		let leaseValid = true;
+		const s = await setup({
+			now: () => new Date(instant),
+			isLocallyCurrent: () => leaseValid,
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const frames: string[] = [];
+		s.socket.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			frames.push(frame.body.stream.content);
+			s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+		});
+		const expiresAt = Date.parse(JSON.parse(message.replyHandle).expiresAt);
+		const prepare = vi.fn(async () => {
+			if (boundary === "route") instant = expiresAt;
+			else leaseValid = false;
+			return true;
+		});
+		await s.adapter.sender.update({
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "expired progress",
+			prepare,
+		});
+		expect(prepare).toHaveBeenCalledOnce();
+		// The client's pong reaches this socket after all earlier writes.
+		const pong = once(s.socket, "pong");
+		s.socket.ping();
+		await pong;
+		expect(frames).toEqual([]);
+	},
+);
 it("drops a progress frame whose revalidation fails and refuses other routes (#3377)", async () => {
 	const s = await setup();
 	await s.authenticate();

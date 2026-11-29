@@ -4,7 +4,6 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import {
 	maximumRuntimeEventReplayPageBytesV4,
 	NativeMetadataCommandsProjectionV2Schema,
@@ -27,6 +26,8 @@ import {
 	runtimeRestoreExecutionKeyRequestDigestV4,
 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
+import { browserConformanceCapability } from "./browser-conformance.test-support.js";
+import { createBrowserHandoffControllerV1 } from "./browser-handoff.js";
 import type {
 	RuntimeBrowserExecutionContextV1,
 	RuntimeDriver,
@@ -727,6 +728,403 @@ it("injects the deployment-owned Browser controller only after Host binding admi
 		).principal = { kind: "user", id: "mallory" };
 	}).toThrow(TypeError);
 	expect(contexts[0]?.principal).toMatchObject({ id: "alice" });
+});
+
+it("hands the active page back to the same Execution without creating another browser", async () => {
+	const binding = {
+		agentId: "agent-1",
+		conversationId: "conversation-1",
+		sessionGeneration: 1,
+		resourceFence: 1,
+		workloadRevision: 4,
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	};
+	const runtime = {
+		...binding,
+		executionId: "execution-1",
+		subjectId: "alice",
+		browserAlive: true,
+		authorized: true,
+		capabilityVersion: 3,
+		pageRevision: 4,
+	};
+	const controller = createBrowserHandoffControllerV1({
+		binding: runtime,
+		capability: browserConformanceCapability,
+	});
+	const offered = controller.request("human_judgment", runtime);
+	const view = {
+		frameId: crypto.randomUUID(),
+		width: 320,
+		height: 200,
+		jpeg: "/9j/",
+		inputKey: "a".repeat(160),
+	};
+	const readPage = vi.fn(async (_: unknown, check: () => void) => {
+		check();
+		return view;
+	});
+	const factory = vi.fn(
+		(input: RuntimeBrowserExecutionContextFactoryInputV1) => ({
+			...input,
+			handoff: { controller, runtime: () => runtime, page: readPage },
+			close: vi.fn(async () => {}),
+		}),
+	);
+	const f = await setup(undefined, factory);
+	(
+		f.host as unknown as {
+			browserExecutionContext: RuntimeBrowserExecutionContextV1;
+		}
+	).browserExecutionContext = { binding, capabilityVersion: 3 };
+	let original: RuntimeBrowserExecutionContextV1 | undefined;
+	const execute = f.driver.execute.bind(f.driver);
+	vi.spyOn(f.driver, "execute").mockImplementation(async (command, context) => {
+		original = context?.browser;
+		return execute(command, context);
+	});
+	const control = vi.fn<NonNullable<RuntimeDriver["executeBrowserHandoff"]>>(
+		async () => undefined,
+	);
+	Object.assign(f.driver, { executeBrowserHandoff: control });
+	const accepted = await f.host.submitTurnV4(f.transport);
+	const {
+		input: _input,
+		selection: _selection,
+		executionSource: _source,
+		keyBinding: _key,
+		grant: _grant,
+		...base
+	} = submission();
+	const request = signV3Fixture(
+		{
+			...base,
+			schemaVersion: 3,
+			requestId: "handoff-1",
+			hostSessionRef: accepted.hostSessionRef,
+			handoff: {
+				kind: "request" as const,
+				reason: "human_judgment" as const,
+				runtime: {
+					...binding,
+					executionId: "execution-1",
+					subjectId: "alice",
+					authorized: true,
+					browserAlive: true,
+					capabilityVersion: 3,
+					pageRevision: 4,
+				},
+			},
+		},
+		"browser.handoff",
+		{ now, purpose: "control", reason: "browser_handoff" },
+	);
+	await f.host.browserHandoff(
+		request,
+		verifyRuntimeV2Fixture(request.grant),
+		new AbortController().signal,
+	);
+	expect(factory).toHaveBeenCalledTimes(1);
+	expect(control.mock.lastCall?.[3].browser).toBe(original);
+	const signedPage = (
+		operatorId: string,
+		handoffId: string = offered.handoffId,
+	) =>
+		signV3Fixture(
+			{
+				...base,
+				schemaVersion: 3,
+				requestId: crypto.randomUUID(),
+				hostSessionRef: accepted.hostSessionRef,
+				handoff: {
+					kind: "page" as const,
+					handoffId,
+					operatorId,
+					runtime,
+					command: { kind: "view" as const },
+				},
+			},
+			"browser.handoff",
+			{ now, purpose: "control", reason: "browser_handoff" },
+		);
+	const read = (request: ReturnType<typeof signedPage>) =>
+		f.host.browserHandoff(
+			request,
+			verifyRuntimeV2Fixture(request.grant),
+			new AbortController().signal,
+		);
+	await expect(read(signedPage("alice"))).resolves.toMatchObject({
+		record: { status: "requested" },
+	});
+	expect(readPage).not.toHaveBeenCalled();
+	controller.takeOver({
+		handoffId: offered.handoffId,
+		subjectId: "alice",
+		operatorId: "alice",
+		runtime,
+	});
+	await expect(read(signedPage("mallory"))).rejects.toThrow();
+	await expect(read(signedPage("alice", "foreign-handoff"))).rejects.toThrow();
+	expect(readPage).not.toHaveBeenCalled();
+	await expect(read(signedPage("alice"))).resolves.toMatchObject({
+		record: { operatorId: "alice", status: "active" },
+		view,
+	});
+	expect(readPage).toHaveBeenCalledTimes(1);
+	controller.revoke();
+	await expect(read(signedPage("alice"))).resolves.toMatchObject({
+		record: { status: "revoked" },
+	});
+	expect(readPage).toHaveBeenCalledTimes(1);
+	await original?.close?.();
+	await expect(
+		f.host.browserHandoff(
+			request,
+			verifyRuntimeV2Fixture(request.grant),
+			new AbortController().signal,
+		),
+	).rejects.toThrow();
+	expect(control).toHaveBeenCalledTimes(1);
+});
+
+it("reopens the signed original Session for receipt queries and keeps submissions bound to the live page", async () => {
+	const close = vi.fn(async () => {});
+	const factory = vi.fn(
+		(input: RuntimeBrowserExecutionContextFactoryInputV1) => ({
+			...input,
+			close,
+		}),
+	);
+	const f = await setup(undefined, factory);
+	const binding = {
+		agentId: "agent-1",
+		conversationId: "conversation-1",
+		sessionGeneration: 1,
+		resourceFence: 17,
+		workloadRevision: 4,
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	};
+	const current = (host: RuntimeHost) => {
+		(
+			host as unknown as {
+				browserExecutionContext: RuntimeBrowserExecutionContextV1;
+			}
+		).browserExecutionContext = { binding, capabilityVersion: 3 };
+	};
+	current(f.host);
+	const accepted = await f.host.submitTurnV4(f.transport);
+	const {
+		input: _input,
+		selection: _selection,
+		executionSource: _source,
+		keyBinding: _key,
+		grant: _grant,
+		...base
+	} = submission();
+	const target = {
+		...binding,
+		executionId: base.executionId,
+		capabilityVersion: 3,
+		pageRevision: 4,
+		actionId: "action-original",
+		confirmationId: "confirmation-original",
+		operationRef: "operation-original",
+		attemptRef: "attempt-original",
+	};
+	const dispatch =
+		vi.fn<NonNullable<RuntimeDriver["executeBrowserSideEffect"]>>();
+	const query = vi.fn<NonNullable<RuntimeDriver["queryBrowserSideEffect"]>>(
+		async (_ref, _id, req, context) => {
+			expect(context.browser?.binding).toEqual(binding);
+			expect(context.browser?.principal).toEqual(base.principal);
+			expect(req.binding).toEqual(target);
+			expect(context.browser?.executeTool).toBeUndefined();
+			expect(context.browser?.executeSideEffect).toBeUndefined();
+			expect(context.browser?.handoff).toBeUndefined();
+			return {
+				actionId: target.actionId,
+				operationRef: target.operationRef,
+				attemptRef: target.attemptRef,
+				phase: "completed",
+			};
+		},
+	);
+	Object.assign(f.driver, {
+		executeBrowserSideEffect: dispatch,
+		queryBrowserSideEffect: query,
+	});
+	const host = await f.reopen();
+	current(host);
+	const snapshot = (host as unknown as { browserExecutionContext: object })
+		.browserExecutionContext;
+	Object.assign(snapshot, {
+		authorizeRelease: () => {
+			throw new Error("expired release");
+		},
+	});
+	const call = (verifyOnly: boolean) => {
+		const request = signV3Fixture(
+			{
+				...base,
+				schemaVersion: 3,
+				requestId: crypto.randomUUID(),
+				hostSessionRef: accepted.hostSessionRef,
+				command: "confirm" as const,
+				binding: target,
+				...(verifyOnly ? { verifyOnly: true as const } : {}),
+			},
+			"browser.side_effect",
+			{ now, purpose: "control", reason: "browser_side_effect" },
+		);
+		return host.browserSideEffect(
+			request,
+			verifyRuntimeV2Fixture(request.grant),
+			new AbortController().signal,
+		);
+	};
+	await expect(call(false)).rejects.toThrow();
+	expect(factory).toHaveBeenCalledTimes(1);
+	close.mockClear();
+	await expect(call(true)).resolves.toMatchObject({
+		phase: "completed",
+		operationRef: target.operationRef,
+	});
+	expect(query).toHaveBeenCalledTimes(1);
+	expect(dispatch).not.toHaveBeenCalled();
+	expect(factory).toHaveBeenCalledTimes(2);
+	expect(close).toHaveBeenCalledTimes(1);
+});
+
+it("rechecks the release on an existing execution while keeping its cleanup controls usable", async () => {
+	const runTool = vi.fn();
+	const confirm = vi.fn();
+	const controls = {
+		request: vi.fn(),
+		takeOver: vi.fn(),
+		returnToAgent: vi.fn(),
+		revoke: vi.fn(),
+		snapshot: vi.fn(),
+	};
+	const f = await setup(undefined, (input) => ({
+		...input,
+		executeTool: runTool,
+		executeSideEffect: confirm,
+		handoff: {
+			controller: controls as unknown as NonNullable<
+				RuntimeBrowserExecutionContextV1["handoff"]
+			>["controller"],
+		},
+	}));
+	let available = true;
+	const authorizeRelease = vi.fn((principal) => {
+		if (!available || principal?.id !== "alice")
+			throw new Error("release unavailable");
+	});
+	const binding = {
+		agentId: "agent-1",
+		conversationId: "conversation-1",
+		sessionGeneration: 1,
+		resourceFence: 1,
+		workloadRevision: 4,
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	};
+	Object.assign(f.host, {
+		browserExecutionContext: {
+			binding,
+			capabilityVersion: 1,
+			authorizeRelease,
+		},
+	});
+	const original = f.driver.execute.bind(f.driver);
+	let active: RuntimeBrowserExecutionContextV1 | undefined;
+	vi.spyOn(f.driver, "execute").mockImplementation((command, context) => {
+		active = context?.browser;
+		return original(command, context);
+	});
+	await f.host.submitTurnV4(f.transport);
+	const signal = new AbortController().signal;
+	const browser = active as RuntimeBrowserExecutionContextV1;
+	const action = {
+		arguments: {},
+		actionId: "action-1",
+		operationRef: "op-1",
+		attemptRef: "attempt-1",
+		binding: {
+			...binding,
+			executionId: "execution-1",
+			pageRevision: 1,
+			capabilityVersion: 1,
+		},
+	};
+	const side = {
+		...action.binding,
+		actionId: action.actionId,
+		confirmationId: "confirm-1",
+		operationRef: action.operationRef,
+		attemptRef: action.attemptRef,
+	};
+	const runtime = {
+		...action.binding,
+		subjectId: "alice",
+		authorized: true,
+		browserAlive: true,
+	};
+	const operator = {
+		handoffId: "handoff-1",
+		operatorId: "alice",
+		subjectId: "alice",
+		runtime,
+	};
+	const tools = [
+		"browser_navigate",
+		"browser_observe",
+		"browser_interact",
+		"browser_files",
+	];
+	for (const tool of tools)
+		await browser.executeTool?.({ ...action, tool }, signal);
+	browser.handoff?.controller.request("login", runtime);
+	browser.handoff?.controller.takeOver(operator);
+	await browser.executeSideEffect?.(
+		{ command: "confirm", binding: side },
+		signal,
+	);
+	available = false;
+	for (const tool of tools)
+		expect(() => browser.executeTool?.({ ...action, tool }, signal)).toThrow(
+			"release unavailable",
+		);
+	expect(() => browser.handoff?.controller.request("login", runtime)).toThrow(
+		"release unavailable",
+	);
+	expect(() => browser.handoff?.controller.takeOver(operator)).toThrow(
+		"release unavailable",
+	);
+	expect(() =>
+		browser.executeSideEffect?.({ command: "confirm", binding: side }, signal),
+	).toThrow("release unavailable");
+	expect(runTool).toHaveBeenCalledTimes(tools.length);
+	expect(controls.request).toHaveBeenCalledTimes(1);
+	expect(controls.takeOver).toHaveBeenCalledTimes(1);
+	await browser.executeSideEffect?.(
+		{ command: "cancel", binding: side },
+		signal,
+	);
+	await browser.executeSideEffect?.(
+		{ command: "reject", binding: side },
+		signal,
+	);
+	expect(confirm.mock.calls.map(([command]) => command.command)).toEqual([
+		"confirm",
+		"cancel",
+		"reject",
+	]);
+	browser.handoff?.controller.returnToAgent(operator);
+	browser.handoff?.controller.revoke();
+	browser.handoff?.controller.snapshot();
+	expect(controls.returnToAgent).toHaveBeenCalledOnce();
+	expect(controls.revoke).toHaveBeenCalledOnce();
+	expect(controls.snapshot).toHaveBeenCalledOnce();
 });
 
 it("strips a preconfigured principal when no Browser factory is installed", async () => {

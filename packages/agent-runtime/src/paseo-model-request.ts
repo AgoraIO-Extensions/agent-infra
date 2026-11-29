@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
-import type { RuntimeMessagesTransportOptions } from "./messages-model-transport.js";
+import type {
+	RuntimeMessagesTransportDiagnostic,
+	RuntimeMessagesTransportOptions,
+} from "./messages-model-transport.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 
 /** A cold companion waits for signed renewal until its first authorized model request. */
@@ -21,7 +24,7 @@ export function paseoModelRequest(
 	session: NativeSessionOptions,
 	authorize: RuntimeExternalActionAuthorizer,
 	onEndTurn: () => void,
-	onUnknown: () => Promise<void>,
+	onUnknown: (diagnostic?: RuntimeMessagesTransportDiagnostic) => Promise<void>,
 ): NonNullable<RuntimeMessagesTransportOptions["openRequest"]> {
 	return async (purpose) => {
 		const model = session.modelFact?.();
@@ -88,7 +91,7 @@ export function paseoModelRequest(
 								}),
 					});
 				} finally {
-					if (state === "unknown") await onUnknown();
+					if (state === "unknown") await onUnknown(diagnostic);
 				}
 				if (purpose === "main" && state === "completed" && endTurn) onEndTurn();
 			},

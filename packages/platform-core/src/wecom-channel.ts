@@ -1477,7 +1477,12 @@ export function createWecomDeliveryV1(dependencies: {
 			// #2982：只有完成且有答案的回复组合思考过程；固定文案与只有文件的回复不附带。
 			const textWithThinking =
 				answered && claim.textDeltas.join("") && claim.thinking
-					? composeWecomThinkingReplyV1(text, claim.thinking, rewriteThinking)
+					? composeWecomThinkingReplyV1(
+							text,
+							claim.thinking,
+							wecomReplyMaximumBytesV1,
+							rewriteThinking,
+						)
 					: undefined;
 			if (!(await dependencies.store.prepare(claim, current.authority, media)))
 				return true;
@@ -1659,6 +1664,7 @@ export interface WecomIdentityPortV1 {
 	activeUsers(userIds: readonly string[]): Promise<readonly string[]>;
 }
 export interface WecomAuthorityStateV1 {
+	readonly personalRuntime?: boolean;
 	readonly management: import("./agent-management.js").AgentManagementStateV1;
 	readonly configuration: import("./agent-configuration.js").AgentConfigurationRecord;
 	readonly authorizationRevision: string;
@@ -1808,6 +1814,13 @@ export function createWecomAuthorizationV1(dependencies: {
 				| WecomConnectionAuthorizationFactV1
 				| undefined;
 			if (
+				state.personalRuntime &&
+				(scope.conversationType !== "single" ||
+					management.ownerIds.length !== 1 ||
+					management.ownerIds[0] !== actor.userId)
+			)
+				return { outcome: "denied", actorId: actor.userId };
+			if (
 				(operation ?? "use") === "use" &&
 				configuration.source.connectionEnabled
 			) {
@@ -1864,7 +1877,9 @@ export function createWecomAuthorizationV1(dependencies: {
 			if (
 				(operation ?? "use") === "use" &&
 				(management.status !== "available" ||
-					management.serviceAvailability !== "ready")
+					(state.personalRuntime
+						? management.desiredState !== "running"
+						: management.serviceAvailability !== "ready"))
 			)
 				return { outcome: "unavailable", actorId: actor.userId };
 			return {

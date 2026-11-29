@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+	BrowserHandoffPayloadV2Schema,
+	BrowserSideEffectPayloadV2Schema,
+} from "../browser-request.ts";
 
 import {
 	OpaqueCursorV1Schema,
@@ -198,12 +202,53 @@ export const RuntimeFileEventV2Schema = z.strictObject({
 	}),
 });
 
+/** Only a Host request can originate from the native event stream. Decisions are authenticated commands. */
+export const RuntimeBrowserRequestEventV2Schema = z
+	.discriminatedUnion("type", [
+		RuntimeEventV2Schema.extend({
+			type: z.literal("browser.handoff"),
+			payload: BrowserHandoffPayloadV2Schema.omit({
+				operatorId: true,
+				terminalReason: true,
+			}).extend({ status: z.literal("requested") }),
+		}),
+		RuntimeEventV2Schema.extend({
+			type: z.literal("browser.side_effect"),
+			payload: BrowserSideEffectPayloadV2Schema.extend({
+				status: z.literal("pending"),
+			}),
+		}),
+	])
+	.refine(
+		(event) =>
+			event.executionId === event.payload.binding.executionId &&
+			(event.type !== "browser.side_effect" ||
+				event.payload.confirmationId ===
+					event.payload.binding.confirmationId) &&
+			Date.parse(event.payload.expiresAt) >
+				Date.parse(event.payload.requestedAt),
+		"Browser request binding is invalid",
+	);
+export type RuntimeBrowserRequestEventV2 = z.infer<
+	typeof RuntimeBrowserRequestEventV2Schema
+>;
+export type RuntimeBrowserRequestV2 =
+	| Pick<
+			Extract<RuntimeBrowserRequestEventV2, { type: "browser.handoff" }>,
+			"type" | "payload"
+	  >
+	| Pick<
+			Extract<RuntimeBrowserRequestEventV2, { type: "browser.side_effect" }>,
+			"type" | "payload"
+	  >;
+
 /** V3 transport and durable Driver journals preserve each event's original version. */
 export const RuntimeEventSchema = z.union([
 	RuntimeEventV1Schema,
 	RuntimeEventV2Schema,
 	RuntimeReasoningEventV2Schema,
 	RuntimeFileEventV2Schema,
+	RuntimeBrowserRequestEventV2Schema,
 ]);
 export type RuntimeOperationFactV2 = z.infer<
 	typeof RuntimeOperationFactV2Schema
@@ -223,5 +268,6 @@ export const RuntimeEventV2SchemaDefinitions = {
 	RuntimeEventV2: RuntimeEventV2Schema,
 	RuntimeReasoningEventV2: RuntimeReasoningEventV2Schema,
 	RuntimeFileEventV2: RuntimeFileEventV2Schema,
+	RuntimeBrowserRequestEventV2: RuntimeBrowserRequestEventV2Schema,
 	RuntimeEvent: RuntimeEventSchema,
 };

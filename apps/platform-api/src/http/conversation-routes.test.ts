@@ -121,6 +121,56 @@ it("projects an internal Browser handoff event to bounded execution detail SSE",
 	});
 });
 
+it("keeps a pending browser submission on its original execution in V2", () => {
+	const input = {
+		eventId: "event-confirmation",
+		conversationId: "conversation-1",
+		executionId: "execution-1",
+		sequence: 2,
+		conversationCursor: "2",
+		eventType: "browser.side_effect",
+		eventPayload: {
+			type: "browser.side_effect",
+			confirmationId: "confirmation-1",
+			status: "pending",
+			requestedAt: "2026-10-14T00:00:00.000Z",
+			expiresAt: "2026-10-14T00:05:00.000Z",
+			operation: "click",
+			targetOrigin: "https://example.test",
+			redactedTargetSummary: "提交公开表单",
+			binding: {
+				subjectId: "user-1",
+				agentId: "agent-1",
+				conversationId: "conversation-1",
+				executionId: "execution-1",
+				sessionGeneration: 2,
+				resourceFence: 7,
+				workloadRevision: 3,
+				imageDigest: `sha256:${"a".repeat(64)}`,
+				capabilityVersion: 4,
+				capabilityRevision: 4,
+				pageRevision: 5,
+				actionId: "action-1",
+				confirmationId: "confirmation-1",
+				operationRef: "operation-1",
+				attemptRef: "attempt-1",
+			},
+		},
+		occurredAt: new Date("2026-10-14T00:00:01.000Z"),
+		traceId: "trace-confirmation",
+	};
+	expect(eventProjection(input)).toMatchObject({
+		schemaVersion: 2,
+		type: "browser.side_effect",
+		payload: { status: "pending", binding: { operationRef: "operation-1" } },
+	});
+	expect(eventProjectionV1(input)).toBeUndefined();
+	expect(() => eventProjection({ ...input, executionId: "another" })).toThrow();
+	expect(() =>
+		eventProjection({ ...input, conversationId: "another" }),
+	).toThrow();
+});
+
 const conversation = {
 	conversationId: "conversation-1",
 	agentId: "agent-1",

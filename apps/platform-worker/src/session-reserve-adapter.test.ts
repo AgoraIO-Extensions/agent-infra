@@ -5,6 +5,7 @@ import {
 	randomUUID,
 	sign,
 } from "node:crypto";
+import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import { connectionSystemAccessFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import { RuntimeSkillHubBindingV1Schema } from "@agent-infra/contracts/runtime";
 import {
@@ -38,6 +39,7 @@ import {
 import {
 	sessionSandboxReserveResourcesV1,
 	sessionSandboxResourcesV1,
+	sessionSandboxServiceTokenV1,
 } from "./session-workload-adapter.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
@@ -1516,7 +1518,15 @@ it("bootstraps only from both original containers, fixed checks and fresh pinned
 	};
 	f.objects.set(`Endpoints/${name}`, endpoints);
 	let driftDuringRead = false;
+	const sandboxToken = sessionSandboxServiceTokenV1(
+		sessionSandboxDeploymentTokenFixture,
+		namespace,
+		f.claim.sandboxId,
+	);
 	f.fetch.mockImplementation(async (_url, init) => {
+		expect(new Headers(init?.headers).get("authorization")).toBe(
+			`Bearer ${registeredSessionPodToken(sandboxToken, projection.podUid)}`,
+		);
 		const { authorization, ...request } = JSON.parse(init!.body as string);
 		const grant = JSON.parse(
 			Buffer.from(authorization.split(".")[1], "base64url").toString(),

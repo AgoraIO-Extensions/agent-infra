@@ -59,6 +59,25 @@ export const agentPersonalRuntimeBindings = platformSchema.table(
 	],
 );
 
+/** A publication by the managed deployer or the authenticated personal target Adapter. */
+export const runtimeTargetRegistrations = platformSchema.table(
+	"runtime_target_registrations",
+	{
+		agentId: text("agent_id")
+			.notNull()
+			.references(() => agents.id, { onDelete: "cascade" }),
+		source: text("source").notNull(),
+		registration: jsonb("registration").notNull(),
+	},
+	(t) => [
+		primaryKey({ columns: [t.agentId, t.source] }),
+		check(
+			"runtime_target_registration_source",
+			sql`${t.source} in ('managed', 'personal')`,
+		),
+	],
+);
+
 // Short-lived, read-only provider queries. A claimed row pins the accepted version.
 export const externalServiceQueries = platformSchema.table(
 	"external_service_queries",

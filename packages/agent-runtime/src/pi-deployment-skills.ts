@@ -6,6 +6,7 @@ import type { Skill } from "@earendil-works/pi-coding-agent";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
 import { RuntimeHostError } from "./errors.js";
 import { piDeploymentFiles } from "./pi-tools.js";
+import { openPublishedSkillReferences } from "./published-deployment-skills.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
 
@@ -108,6 +109,14 @@ export async function openPiDeploymentSkills({
 		([, entry]) =>
 			!entry.skill.disableModelInvocation && !conflicts.has(entry.skill.name),
 	);
+	const published = visible.map(([folder, entry]) => ({
+		name: entry.skill.name,
+		description: entry.skill.description,
+		path: join(skillsRoot, folder, "SKILL.md"),
+	}));
+	const references = projected
+		? await openPublishedSkillReferences(skillsRoot, viewDigest, "pi")
+		: undefined;
 	async function read(path: string) {
 		if (
 			!path.startsWith(skillsRoot + sep) ||
@@ -121,8 +130,11 @@ export async function openPiDeploymentSkills({
 		if (!entry || entry.skill.disableModelInvocation || !resource.length)
 			throw denied();
 		assertUnambiguous(entry.skill.name);
-		if (projected && (resource.length !== 1 || resource[0] !== "SKILL.md"))
-			throw denied();
+		const digest =
+			resource.length === 1 && resource[0] === "SKILL.md"
+				? entry.sha256
+				: references?.get(path)?.digest;
+		if (projected && !digest) throw denied();
 		if (
 			(await readFile(receipt, "utf8")) !== viewDigest ||
 			(await realpath(path)) !== path
@@ -137,11 +149,10 @@ export async function openPiDeploymentSkills({
 			if (!stat.isFile() || stat.nlink > permittedLinks) throw unavailable();
 
 			if (
-				resource.length === 1 &&
-				resource[0] === "SKILL.md" &&
+				digest &&
 				(await fileDigest(
 					file.createReadStream({ start: 0, autoClose: false }),
-				)) !== entry.sha256
+				)) !== digest
 			)
 				throw unavailable();
 			return file.createReadStream({ start: 0 });
@@ -152,16 +163,22 @@ export async function openPiDeploymentSkills({
 	}
 	return {
 		folders: visible.map(([folder]) => folder),
-		entries: visible.map(([folder, entry]) => ({
-			name: entry.skill.name,
-			description: entry.skill.description,
-			path: join(skillsRoot, folder, "SKILL.md"),
-		})),
+		entries: published,
+		entryForReference(path: string) {
+			const reference = references?.get(path);
+			return (
+				reference &&
+				published.find((entry) => entry.path === reference.entryPath)
+			);
+		},
 		nativeSkills: visible.map(([, entry]) => entry.skill),
 		conflictingNames: [...conflicts],
 		assertUnambiguous,
 		read,
 		async verifyRead(path: string) {
+			const reference = references?.get(path);
+			if (reference)
+				await (await read(reference.entryPath))[Symbol.asyncDispose]();
 			// read checks the frozen digest on the opened file before returning its stream.
 			await (await read(path))[Symbol.asyncDispose]();
 		},

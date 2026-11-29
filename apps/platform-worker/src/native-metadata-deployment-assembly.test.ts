@@ -51,24 +51,27 @@ const bindingRequest = {
 };
 
 describe("native metadata deployment assembly", () => {
+	const registeredRuntime = {
+		hostPodUid: "host-a",
+		sessionPodUid: "session-a",
+	};
+	const session = {
+		status: "ready",
+		desiredState: "running",
+		sandbox: {
+			sessionId: bindingRequest.scope.conversationId,
+			agentId: bindingRequest.scope.agentId,
+			generation: bindingRequest.scope.sessionGeneration,
+		},
+	};
 	it.each([
-		["Agent", null, false],
-		[
-			"Session Sandbox",
-			{
-				status: "ready",
-				desiredState: "running",
-				sandbox: {
-					sessionId: bindingRequest.scope.conversationId,
-					agentId: bindingRequest.scope.agentId,
-					generation: bindingRequest.scope.sessionGeneration,
-				},
-			},
-			true,
-		],
+		["Agent", null, undefined],
+		["registered Session Sandbox", session, registeredRuntime],
+		["pre-registration Session Sandbox", session, undefined],
 	] as const)(
 		"resolves the current %s route through Conversation",
-		async (_label, sandboxResource, sessionRoute) => {
+		async (_label, sandboxResource, registration) => {
+			const sessionRoute = sandboxResource !== null;
 			const resolveConversationRuntimeHost = vi.fn(async () => ({
 				baseUrl: sessionRoute
 					? "http://sandbox-runtime"
@@ -89,6 +92,7 @@ describe("native metadata deployment assembly", () => {
 					originalHostScopeRef: "host-runtime-target",
 					workloadState: { verified: {} } as never,
 					sandboxResource: sandboxResource as never,
+					registeredRuntime: registration,
 				})),
 			};
 			const resolver = createPlatformNativeMetadataRuntimeTargetResolverV1({
@@ -134,6 +138,9 @@ describe("native metadata deployment assembly", () => {
 								conversationId: bindingRequest.scope.conversationId,
 								sandboxResource,
 								requireSandboxObservation: true,
+								...(registration
+									? { registeredRuntime: registration }
+									: { recoverPreRegistrationPod: true }),
 							}
 						: {}),
 				}),

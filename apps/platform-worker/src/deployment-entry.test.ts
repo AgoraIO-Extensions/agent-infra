@@ -305,6 +305,7 @@ beforeAll(async () => {
 		outfile: join(directory, "agent-workload-placement.js"),
 	});
 	for (const name of [
+		"browser-handoff-page",
 		"maintenance-session-view",
 		"maintenance-terminal-gateway",
 	]) {

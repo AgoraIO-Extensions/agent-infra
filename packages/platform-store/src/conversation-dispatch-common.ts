@@ -58,8 +58,10 @@ export interface OutboxRow {
 }
 
 export interface ConversationRow {
+	personal_runtime_target: unknown;
 	sandbox?: SessionSandboxBindingV1;
 	sandbox_ready: boolean;
+	sandboxResourceFence?: number;
 	id: string;
 	agent_id: string;
 	actor_id: string;
@@ -72,6 +74,8 @@ export interface ConversationRow {
 }
 
 export interface ExecutionRow {
+	personal_runtime_target: unknown;
+	personal_submit_fence: string | null;
 	sandbox_id: string | null;
 	execution_id: string;
 	conversation_id: string;
@@ -99,6 +103,8 @@ export interface ExecutionRow {
 	external_service_revision: number | null;
 	runtime_submit_protocol: string | null;
 	original_operation_digest: string | null;
+	registered_host_pod_uid?: string | null;
+	registered_session_pod_uid?: string | null;
 	original_submit_host_session_ref: string | null;
 	accepted_original_host_session_ref: string | null;
 }

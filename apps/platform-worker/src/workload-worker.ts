@@ -252,9 +252,13 @@ export function createPlatformWorkloadWorkerV1(
 					const result = await selectedStore.runNext(
 						workerId,
 						async (input) => {
+							let registeredPodUid: string | undefined;
 							const next = await runtime.runReconciliationStep(
 								input.state,
 								() => step(input),
+								(uid) => {
+									registeredPodUid = uid;
+								},
 							);
 							const code = workloadFailureCode(next);
 							event = {
@@ -265,7 +269,9 @@ export function createPlatformWorkloadWorkerV1(
 								traceId: input.traceId,
 								agentId: input.management.agentId,
 							};
-							return next;
+							return next.phase === "ready" && registeredPodUid
+								? { ...next, registeredPodUid }
+								: next;
 						},
 					);
 					if (event)

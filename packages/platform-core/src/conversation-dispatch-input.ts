@@ -362,6 +362,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			"notSubmittedResubmissions",
 			"principal",
 			"sandbox",
+			"sandboxResourceFence",
 			"executionSource",
 			"relayKeyBinding",
 			"externalServiceBinding",
@@ -552,7 +553,13 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			: text(input.acceptedOriginalHostSessionRef);
 	if (
 		acceptedOriginalHostSessionRef !== undefined &&
-		((!isV6 && !(isStop && input.stopPending === true)) ||
+		((!isV6 &&
+			!(isStop && input.stopPending === true) &&
+			!(
+				isTurnOperation(parsedOperation) &&
+				(input.executionStatus === "unknown" ||
+					input.executionStatus === "processing")
+			)) ||
 			acceptedOriginalHostSessionRef !== input.hostSessionRef ||
 			nonNegativeInteger(input.executionDeliveryFence) < 1)
 	)
@@ -581,10 +588,7 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 			(parsedNativeCapability !== undefined ||
 				runtimeInput !== null ||
 				messageId !== null ||
-				stopRequestId !== null ||
-				modelConfigurationRevision !== null ||
-				modelOptionId !== null ||
-				reasoningLevel !== null)) ||
+				stopRequestId !== null)) ||
 		(isBrowserHandoff
 			? false
 			: isNativeCapability
@@ -611,6 +615,9 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 		schemaVersion: 1,
 		...(input.principal !== undefined ? { principal: parsedPrincipal } : {}),
 		...(sandbox ? { sandbox } : {}),
+		...(input.sandboxResourceFence === undefined
+			? {}
+			: { sandboxResourceFence: positiveInteger(input.sandboxResourceFence) }),
 		...(parsedExecutionSource
 			? { executionSource: parsedExecutionSource }
 			: {}),

@@ -714,7 +714,8 @@ async function seedDispatchWorkload() {
 	await client`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,service_availability,workload_revision,fence) values('v6-app',${authority.agentId},${authority.actorId},'fixture','fixture','available','trace','request',now(),1,1,'running','ready',1,1)`;
 	await client`insert into platform.agent_availability(agent_id,target_type,target_id) values(${authority.agentId},'user',${authority.actorId})`;
 	await client`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${authority.agentId},${authority.actorId},now())`;
-	await client`insert into platform.workload_reconciliations(agent_id,revision,state,next_attempt_at) values(${authority.agentId},1,${client.json(state as unknown as postgres.JSONValue)},now())`;
+	await client`insert into platform.workload_reconciliations(agent_id,revision,state,registered_pod_uid,next_attempt_at)
+		values(${authority.agentId},1,${client.json(state as unknown as postgres.JSONValue)},'v6-workload-pod',now())`;
 	await client`update platform.session_sandbox_allocations set resource_policy=jsonb_build_object('namespace','fixture-sandboxes','resourceConfigurationHash',${capacity.resourceConfigurationHash}::text,'configurationRevision',1,'workloadRevision',1,'managementFence',1,'imageDigest',${deployment.imageDigest}::text) where conversation_id=${authority.conversationId}`;
 }
 

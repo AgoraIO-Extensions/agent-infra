@@ -304,6 +304,12 @@ async function buildImage({
 		"--label", `org.opencontainers.image.revision=${commitSha}`,
 		"--label", `agent-infra.lockfile-sha256=${sha256(await readFile(join(contextPath, "pnpm-lock.yaml")))}`,
 	] : [];
+	const browserInput = process.env.STANDARD_BROWSER_DECLARATION;
+	const browser = browserInput && ["pi", "claude", "opencode"].includes(image.key)
+		? JSON.parse(browserInput) : undefined;
+	if (browserInput && ["pi", "claude", "opencode"].includes(image.key) &&
+		(!browser || typeof browser !== "object" || Array.isArray(browser)))
+		fail("Standard Browser declaration must be a JSON object");
 	const digests = [];
 	const archivePaths = [];
 	let archivePath;
@@ -324,6 +330,7 @@ async function buildImage({
 				platform,
 				"--build-arg",
 				`SOURCE_DATE_EPOCH=${epoch}`,
+				...(browser ? ["--build-arg", `STANDARD_BROWSER_FRAGMENT=,"browser":${JSON.stringify(browser)}`] : []),
 				...(image.buildArgs ?? []).flatMap((value) => ["--build-arg", value]),
 				...([
 					"apps/agent-runtime-host/Dockerfile",
@@ -396,6 +403,19 @@ async function buildImage({
 		},
 	);
 	phase("load.complete");
+	if (browser) {
+		const manifest = runCommand(docker, [
+			"image", "inspect", "--format", '{{index .Config.Labels "io.agora.agent.runtime.manifest"}}', reference,
+		], { cwd: repositoryRoot, name: `${image.key} Browser manifest inspection`, timeoutMs: timeoutMs.inspect });
+		if (JSON.stringify(JSON.parse(manifest).capabilities?.browser) !== JSON.stringify(browser))
+			fail(`${image.key} Browser declaration differs from build input`);
+		runCommand(docker, [
+			"run", "--rm", "--read-only", "--entrypoint", "node", reference,
+			"--input-type=module", "-e",
+			"import {RuntimeManifestBrowserAdmissionV1Schema} from '@agent-infra/contracts/workload';" +
+			"RuntimeManifestBrowserAdmissionV1Schema.parse(JSON.parse(process.argv[1]));", manifest,
+		], { cwd: repositoryRoot, name: `${image.key} Browser manifest validation`, timeoutMs: timeoutMs.probe });
+	}
 	const user = runCommand(
 		docker,
 		["image", "inspect", "--format", "{{.Config.User}}", reference],

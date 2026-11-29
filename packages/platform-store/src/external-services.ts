@@ -7,7 +7,13 @@ import {
 	type PersonalRuntimeBindingUpdate,
 	PersonalRuntimeBindingView,
 } from "@agent-infra/contracts/pilot";
+import type { ConversationDispatchClaimV1 } from "@agent-infra/platform-core";
 import type { JSONValue, TransactionSql } from "postgres";
+import { ownedState } from "./conversation-dispatch-sql.js";
+import {
+	lockWaitingTaskAuthority,
+	recordTaskStatus,
+} from "./conversation-dispatch-task.js";
 import postgres from "./observed-postgres.js";
 
 type Actor = { actorId: string; traceId: string };
@@ -25,6 +31,56 @@ export function isPersonalRuntimeScopeConflict(error: unknown): boolean {
 		error.cause !== error &&
 		isPersonalRuntimeScopeConflict(error.cause)
 	);
+}
+
+type PersonalExecutionTarget = {
+	ownerId: string;
+	serviceId: string;
+	serviceRevision: number;
+	bindingRevision: number;
+	deviceRef: string;
+	runtimeRef: string;
+};
+
+type PersonalReceipt = {
+	sessionRef: string | null;
+	workspaceCwd: string | null;
+};
+
+async function lockPersonalOperation(
+	tx: TransactionSql,
+	claim: ConversationDispatchClaimV1,
+) {
+	await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`platform_user_disable:${claim.actorId}`},0))`;
+	await lockWaitingTaskAuthority(tx, claim.itemId);
+	await tx`select id from platform.agents where id=${claim.agentId} for update`;
+	const state = await ownedState(tx, claim);
+	if (
+		!state ||
+		claim.stopPending ||
+		claim.metadataRecovery ||
+		(claim.operation !== "conversation.turn.submit.v1" &&
+			claim.operation !== "conversation.turn.regenerate.v1")
+	)
+		throw new PersonalRuntimeForbidden();
+	await tx`select s.id from platform.external_services s join platform.agent_personal_runtime_bindings b
+		on b.service_id=s.id where b.agent_id=${claim.agentId} for share of b,s`;
+	const [row] = await tx<(PersonalReceipt & { firstSubmit: boolean })[]>`
+		select e.personal_submit_fence is null as "firstSubmit",
+			e.personal_session_ref as "sessionRef", e.personal_workspace_ref as "workspaceCwd"
+		from platform.conversation_executions e
+		where e.execution_id=${claim.executionId}
+			and platform.personal_runtime_authorized(e.personal_runtime_target,e.agent_id,e.actor_id,e.principal_type)
+			and (e.personal_submit_fence is not null or e.personal_runtime_target=platform.current_personal_runtime(e.agent_id))
+			and not exists(select 1 from platform.task_authorization_records a where a.execution_id=e.execution_id and a.revoked_at is not null)
+			and (e.channel_id not in ('api','api:user') or exists(select 1 from platform.agent_principal_grants g
+				where (g.agent_id,g.principal_type,g.principal_id)=(e.agent_id,e.principal_type,e.actor_id)
+				and g.grant_type='use' and g.revoked_at is null))
+			and (e.channel_id not like 'wecom%' or exists (select 1 from platform.wecom_receipts r
+				where r.execution_id=e.execution_id and r.actor_id=e.actor_id and r.scope->>'conversationType'='single'))
+	`;
+	if (!row) throw new PersonalRuntimeForbidden();
+	return { ...row, state };
 }
 type Version = {
 	id: string;
@@ -177,15 +233,111 @@ export class ExternalServiceStore {
 			throw new Error("Invalid runtime directory scope");
 		return receipt;
 	}
+
+	// Settlement needs only durable routing and acceptance facts, including after revocation.
+	async personalExecutionReceipt(executionId: string) {
+		const [row] = await this.sql<
+			{ state: "hosted" | "unconfirmed" | "accepted" }[]
+		>`
+			select case when personal_runtime_target is null then 'hosted'
+				when personal_session_ref is null then 'unconfirmed' else 'accepted' end as state
+			from platform.conversation_executions where execution_id=${executionId}`;
+		if (!row) throw new Error("Missing Execution");
+		return row.state;
+	}
+
+	async personalExecutionBinding(executionId: string) {
+		const [row] = await this.sql<
+			{ target: PersonalExecutionTarget | null; allowed: boolean }[]
+		>`
+			select e.personal_runtime_target as target,
+				platform.personal_runtime_authorized(e.personal_runtime_target,e.agent_id,e.actor_id,e.principal_type)
+				and (e.channel_id not like 'wecom%' or exists(select 1 from platform.wecom_receipts r where
+					r.execution_id=e.execution_id and r.actor_id=e.actor_id and r.scope->>'conversationType'='single')) as allowed
+			from platform.conversation_executions e where e.execution_id=${executionId}`;
+		if (!row || (row.target && !row.allowed))
+			throw new PersonalRuntimeForbidden();
+		return row.target;
+	}
+
+	async reservePersonalRuntimeSubmit(claim: ConversationDispatchClaimV1) {
+		return this.sql.begin(async (tx) => {
+			const { firstSubmit, sessionRef, workspaceCwd, state } =
+				await lockPersonalOperation(tx, claim);
+			if (firstSubmit) {
+				// Reserving the outbound call occupies this conversation. A lost reply
+				// leaves the same Execution unknown, so a reclaimed lease only queries.
+				const [reserved] = await tx`update platform.conversation_executions e
+					set status='unknown', personal_submit_fence=${claim.deliveryFence}, updated_at=clock_timestamp()
+					where e.execution_id=${claim.executionId} and e.status in ('submitted','waiting')
+					and e.delivery_fence=${claim.executionDeliveryFence}
+					and exists(select 1 from platform.agent_applications a where a.agent_id=e.agent_id and a.status='available' and a.desired_state='running')
+					and (e.task_wait_deadline is null or e.task_wait_deadline>clock_timestamp())
+					and not exists(select 1 from platform.conversation_executions p where p.conversation_id=e.conversation_id
+						and p.execution_id<>e.execution_id and (p.status in ('submitted','processing','unknown')
+						or (p.status='waiting' and p.task_wait_order<e.task_wait_order)))
+					returning e.execution_id`;
+				if (!reserved) throw new ExternalServiceConflict();
+				await recordTaskStatus(tx, state, "unknown", claim.leaseOwner);
+			}
+			return {
+				firstSubmit,
+				sessionRef,
+				workspaceCwd,
+			};
+		});
+	}
+
+	async recordPersonalRuntimeSession(
+		claim: ConversationDispatchClaimV1,
+		receipt: { sessionRef: string; workspaceCwd: string | null },
+	) {
+		return this.sql.begin(async (tx) => {
+			const existing = await lockPersonalOperation(tx, claim);
+			if (
+				existing.firstSubmit ||
+				!receipt.sessionRef ||
+				(existing.sessionRef !== null &&
+					(existing.sessionRef !== receipt.sessionRef ||
+						(existing.workspaceCwd !== null &&
+							existing.workspaceCwd !== receipt.workspaceCwd)))
+			)
+				throw new PersonalRuntimeForbidden();
+			await tx`update platform.conversation_executions set personal_session_ref=${receipt.sessionRef},
+				personal_workspace_ref=${receipt.workspaceCwd} where execution_id=${claim.executionId}`;
+			// The supplier has no event clock. Preserve the Worker's first observation on replay.
+			const previous = await tx<{ key: string; at: Date }[]>`
+				select adapter_event_key as key, occurred_at as at from platform.conversation_events
+				where conversation_id=${claim.conversationId} and execution_id=${claim.executionId} and source='runtime'`;
+			return new Map(previous.map((row) => [row.key, row.at.toISOString()]));
+		});
+	}
+
 	async personalBinding(agentId: string, actor: Actor) {
 		return this.sql.begin((tx) => this.readBinding(tx, agentId, actor));
+	}
+	async usesPersonalRuntime(
+		agentId: string,
+		ownerId: string,
+		conversationId?: string,
+	) {
+		const [row] = await this.sql<{ selected: boolean }[]>`
+			select coalesce((case when ${conversationId ?? null}::text is null
+				then platform.current_personal_runtime(${agentId})
+				else (select personal_runtime_target from platform.conversations
+					where id=${conversationId ?? null} and agent_id=${agentId}
+						and actor_id=${ownerId} and principal_type='user')
+			end)->>'ownerId' = ${ownerId}, false) as selected`;
+		return row?.selected === true;
 	}
 	private async readBinding(tx: TransactionSql, agentId: string, actor: Actor) {
 		const [row] = await tx<{ revision: number; target: unknown }[]>`
 			select coalesce(b.revision,0) as revision,
-				case when b.target is not null then b.target || jsonb_build_object('serviceId',b.service_id) end as target
+				case when b.target is not null then b.target || jsonb_build_object('serviceId',r.registration->'serviceId') end as target
 			from platform.agent_owners o left join platform.agent_personal_runtime_bindings b on b.agent_id=o.agent_id
+			left join platform.runtime_target_registrations r on r.agent_id=o.agent_id and r.source='personal'
 			where o.agent_id=${agentId} and o.owner_id=${actor.actorId}
+				and (b.target is null or (r.registration->>'ownerId'=o.owner_id and r.registration->'revision'=to_jsonb(b.revision)))
 				and (b.owner_id is null or b.owner_id=o.owner_id)
 				and not exists(select 1 from platform.platform_user_disables where user_id=o.owner_id)`;
 		if (!row) throw new PersonalRuntimeForbidden();

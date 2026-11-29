@@ -15,6 +15,7 @@ import {
 	text,
 	unavailable,
 } from "./conversation-dispatch-values.js";
+import { parseConversationPersistedEventPayloadV1 } from "./conversation-events.js";
 import { parseConversationOperationFactV2 } from "./conversation-operation-facts.js";
 import { isExactExecutionFailureCodeV1 } from "./execution-failure.js";
 import { isWorkspaceReferenceV1 } from "./file-authority.js";
@@ -415,6 +416,51 @@ export function parseRuntimeEvent(
 		occurredAt: text(input.occurredAt, 128),
 	};
 	if (input.schemaVersion === 2) {
+		if (
+			input.type === "browser.handoff" ||
+			input.type === "browser.side_effect"
+		) {
+			if (
+				!input.payload ||
+				typeof input.payload !== "object" ||
+				"type" in input.payload
+			)
+				return unavailable();
+			const browser = parseConversationPersistedEventPayloadV1({
+				...input.payload,
+				type: input.type,
+			});
+			if (
+				browser.type !== "browser.handoff" &&
+				browser.type !== "browser.side_effect"
+			)
+				return unavailable();
+			const { binding } = browser;
+			if (
+				binding.subjectId !== claim.actorId ||
+				binding.agentId !== claim.agentId ||
+				binding.conversationId !== claim.conversationId ||
+				binding.executionId !== claim.executionId ||
+				binding.sessionGeneration !== claim.sessionGeneration ||
+				binding.resourceFence !== claim.sandboxResourceFence ||
+				binding.capabilityRevision !== binding.capabilityVersion ||
+				Date.parse(browser.expiresAt) <= Date.parse(browser.requestedAt)
+			)
+				return unavailable();
+			if (browser.type === "browser.handoff") {
+				if (
+					browser.status !== "requested" ||
+					browser.operatorId !== undefined ||
+					browser.terminalReason !== undefined
+				)
+					return unavailable();
+				const { type, ...payload } = browser;
+				return { ...base, schemaVersion: 2, type, payload };
+			}
+			if (browser.status !== "pending") return unavailable();
+			const { type, ...payload } = browser;
+			return { ...base, schemaVersion: 2, type, payload };
+		}
 		if (input.type === "reasoning") {
 			const payload = exactObject(input.payload, ["kind", "delta"]);
 			if (payload.kind !== "raw" && payload.kind !== "summary")

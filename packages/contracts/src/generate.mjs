@@ -47,6 +47,7 @@ import {
 	operationsTaskOpenApiPathsV2,
 	pilotBrowserOpenApiPathsV1,
 	pilotBrowserOpenApiPathsV2,
+	pilotBrowserOpenApiPathsV3,
 	pilotBrowserSchemasV1,
 	pilotBrowserSchemasV2,
 	pilotBrowserSseOpenApiPathsV1,
@@ -992,6 +993,7 @@ function buildArtifacts() {
 		},
 		paths: {
 			...pilotBrowserOpenApiPathsV2,
+			...pilotBrowserOpenApiPathsV3,
 			...operationsResourceOpenApiPathsV2,
 			...operationsTaskOpenApiPathsV2,
 			...agentDetailOpenApiPathsV1,

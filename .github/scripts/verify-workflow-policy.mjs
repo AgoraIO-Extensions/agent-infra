@@ -183,31 +183,93 @@ const DEPLOY_STEPS = {
   }, deployReceiptStep("apply")],
 };
 
+function validatePreviewDeployment(errors, preview) {
+  const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
+  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
+    (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped'))";
+  const enabled = "(inputs.slot || 'p1') == 'p1'";
+  const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
+  const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
+  const oidcOnly = {"id-token": "write"};
+  const kubectlSetup = [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
+  const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
+  const inputs = {
+    slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
+    command: {description: "Preview action", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
+    branch: {description: "Repository branch for deploy", type: "string"},
+    source_sha: {description: "Exact commit for deploy", type: "string"},
+    confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
+    replace: {description: "Clear p1 data before deploying a different branch", type: "boolean", default: false},
+    check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false},
+  };
+  const {jobs, ...schedule} = preview ?? {};
+  if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}",
+    on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
+      group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}", "cancel-in-progress": false,
+    }}) ||
+    Object.keys(jobs ?? {}).sort().join() !== "apply,prepare,publish_inputs,status,unavailable")
+    errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
+  if (!isDeepStrictEqual(jobs?.unavailable, {
+    if: guarded + " && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'", "runs-on": "ubuntu-24.04", permissions: {},
+    steps: [{name: "Reject writes to a slot pending activation", run: "echo 'Preview slot is not enabled for deployment, acceptance or destruction.' >&2\nexit 1\n"}],
+  })) errors.push("Preview writes to an inactive slot must fail without credentials");
+  if (!isDeepStrictEqual(jobs?.status, {
+    if: guarded + " && inputs.command == 'status'", "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 10,
+    permissions: oidcOnly, steps: [...kubectlSetup, statusStep],
+  })) errors.push("Preview status must use the fixed read-only entry from trusted protected main");
+  if (!isDeepStrictEqual(jobs?.prepare, {
+    if: guarded + " && " + enabled + " && inputs.command == 'deploy'", "runs-on": "ubuntu-24.04", "timeout-minutes": 110,
+    permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}"},
+    steps: [
+      {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
+      {uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
+      {name: "Freeze parent source", env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN}, run: 'node deploy/ack/preview-release.ts prepare "$RUNNER_TEMP/preview-parent-source.json"'},
+      {name: "Upload parent source receipt", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        with: {name: "preview-parent-source-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-parent-source.json", "if-no-files-found": "error"}},
+      {name: "Resolve preview images", id: "images", env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN}, run: [
+        "set -euo pipefail", 'node deploy/ack/preview-release.ts "$RUNNER_TEMP/preview-release.json"',
+        `node -e 'const fs=require("node:fs");fs.appendFileSync(process.env.GITHUB_OUTPUT,"release="+fs.readFileSync(process.argv[1],"base64")+"\\n")' "$RUNNER_TEMP/preview-release.json"`, "",
+      ].join("\n")},
+      {name: "Upload resolved preview release", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        with: {name: "preview-release-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-release.json", "if-no-files-found": "error"}},
+    ],
+  })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
+  if (!isDeepStrictEqual(jobs?.publish_inputs, {
+    needs: "prepare", if: canWrite + preparedCommand(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
+    permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}"},
+    steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
+  })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
+  if (!isDeepStrictEqual(jobs?.apply, {
+    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + preparedCommand(true),
+    "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
+    steps: [...deploySetupSteps, {name: "Apply p1 command", env: {
+      GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
+      PREVIEW_RELEASE: "${{ needs.prepare.outputs.release }}",
+    }, run: "exec node deploy/ack/preview-deploy.ts"}],
+  })) errors.push("Preview apply requires trusted inputs, explicit destroy confirmation and the preview identity");
+}
+
 function validateDeployProduction(errors, workflows) {
   for (const [name, workflow] of Object.entries(workflows)) {
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
-      const previewJob = name === "deploy-preview.yml" && jobName === "status";
-      if ((job.environment?.name ?? job.environment) === "preview" && !previewJob)
-        errors.push(`${name}/${jobName}: only p1 status may use the preview Environment`);
+      const previewWorkflow = name === "deploy-preview.yml";
+      const previewJob = previewWorkflow && ["status", "publish_inputs", "apply"].includes(jobName);
+      const environment = job.environment?.name ?? job.environment;
+      if (environment === "preview" && !(previewWorkflow && ["status", "apply"].includes(jobName)))
+        errors.push(`${name}/${jobName}: only p1 status and apply may use the preview Environment`);
+      if (environment === "preview-inputs" && !(previewWorkflow && jobName === "publish_inputs"))
+        errors.push(`${name}/${jobName}: only the p1 inputs publisher may use the preview-inputs Environment`);
+      if (typeof environment === "string" && environment.includes("${{"))
+        errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
       if (onDeployRunner && !deployJob && !previewJob)
-        errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs and p1 status may use the ${DEPLOY_RUNNER} runner`);
-      if (job.environment === "production" && !deployJob)
+        errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs and the three protected p1 jobs may use the ${DEPLOY_RUNNER} runner`);
+      if (environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
     }
   }
-  const preview = workflows["deploy-preview.yml"];
-  if (!isDeepStrictEqual(preview, {
-    name: "Preview status", "run-name": "${{ github.event_name }} | deploy-preview | status",
-    on: {workflow_dispatch: null}, permissions: {}, concurrency: {group: "status-preview-p1", "cancel-in-progress": false},
-    jobs: {status: {
-      if: DEPLOY_ADMISSION + " && github.ref_protected", "runs-on": DEPLOY_RUNNER, environment: "preview",
-      "timeout-minutes": 10, permissions: {"id-token": "write"},
-      steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"},
-        {name: "Read p1 status", env: {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE}, run: "exec node deploy/ack/preview-status.ts status"}],
-    }},
-  })) errors.push("Preview status must read only named p1 objects from trusted protected main with preview OIDC");
+  validatePreviewDeployment(errors, workflows["deploy-preview.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};
   const inputs = deploy?.on?.workflow_dispatch?.inputs ?? {};
@@ -369,19 +431,24 @@ export function validateWorkflowDocuments(workflows) {
     sameObject(step.with, {name, path, "if-no-files-found": "error"});
   const planInputs = preview?.on?.workflow_dispatch?.inputs ?? {};
   if (Object.keys(preview?.on ?? {}).join() !== "workflow_dispatch" ||
-      Object.keys(planInputs).sort().join() !== "branch,source_sha" ||
-      Object.values(planInputs).some((input) => input.type !== "string" || input.required !== true) ||
+      preview["run-name"] !== "preview-images | ${{ inputs.slot || 'p1' }}" ||
+      Object.keys(planInputs).sort().join() !== "branch,parent_attempt,parent_run_id,slot,source_sha" ||
+      !sameObject(planInputs.slot && { type: planInputs.slot.type, required: planInputs.slot.required, default: planInputs.slot.default, options: planInputs.slot.options },
+        { type: "choice", required: true, default: "p1", options: ["p1", "p2", "p3", "p4", "p5"] }) ||
+      ["branch", "source_sha"].some((name) => planInputs[name]?.type !== "string" || planInputs[name]?.required !== true) ||
+      ["parent_run_id", "parent_attempt"].some((name) => planInputs[name]?.type !== "string" || (planInputs[name]?.required ?? false) !== false || planInputs[name]?.default !== undefined) ||
       !sameObject(preview?.permissions, {contents: "read"}) ||
       Object.keys(preview?.jobs ?? {}).sort().join() !== "build,plan" ||
       [preview, sourcePlan, previewBuild].some((part) => part?.env || part?.environment || part?.defaults || part?.container || part?.services || part?.["continue-on-error"]) ||
-      sourcePlan?.["runs-on"] !== "ubuntu-24.04" || sourcePlan?.permissions || sourcePlan?.if ||
+      sourcePlan?.["runs-on"] !== "ubuntu-24.04" || !sameObject(sourcePlan?.permissions, {contents: "read", actions: "read"}) || sourcePlan?.if ||
       !sameObject(sourcePlan?.outputs, {source_sha: "${{ steps.plan.outputs.source_sha }}"}) ||
       planStepsPreview.length !== 5 || planStepsPreview[0]?.run !==
         'test "$GITHUB_REPOSITORY" = AgoraIO-Extensions/agent-infra\ntest "$GITHUB_REF" = refs/heads/main\ntest "$GITHUB_REF_PROTECTED" = true\n' ||
       !trustedCheckout(planStepsPreview[1]) || !safeNode(planStepsPreview[2]) ||
       planStepsPreview[3]?.id !== "plan" || planStepsPreview[3]?.run !== "node deploy/ack/preview-source.ts plan" ||
+      !sameObject(planStepsPreview[3]?.env, {GH_TOKEN: "${{ github.token }}"}) ||
       !safeUpload(planStepsPreview[4], "preview-source-${{ github.run_attempt }}", "${{ runner.temp }}/preview-source.json") ||
-      planStepsPreview.some((step) => step.env || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
+      planStepsPreview.some((step, index) => (step.env && index !== 3) || step.if || step.shell || step["working-directory"] || step["continue-on-error"])) {
     errors.push("Preview source must run read-only on protected main and freeze the canonical branch source");
   }
   if (previewBuild?.needs !== "plan" || previewBuild?.if || previewBuild?.["runs-on"] !== "ubuntu-24.04" ||
@@ -484,7 +551,7 @@ export function validateWorkflowDocuments(workflows) {
     .flatMap((job) => (job.steps ?? []).filter((step) => step.uses?.startsWith("actions/checkout@")));
   if (publish?.on?.push?.branches ||
       publish?.env?.RELEASE_SOURCE_SHA !== sourceSha ||
-      publish?.env?.IMAGE_TAG !== "${{ github.event_name == 'workflow_dispatch' && inputs.smoke && format('smoke-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && inputs.full_release && format('release-{0}', inputs.source_sha) || github.ref_name }}" ||
+      publish?.env?.IMAGE_TAG !== "${{ github.event_name == 'workflow_dispatch' && (inputs.smoke || inputs.browser_declaration != '') && format('smoke-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'workflow_dispatch' && inputs.full_release && format('release-{0}', inputs.source_sha) || github.ref_name }}" ||
       fullReleaseInput?.type !== "boolean" ||
       fullReleaseInput?.default !== false ||
       sourceShaInput?.type !== "string" ||

@@ -13255,6 +13255,341 @@
         }
       }
     },
+    "/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page": {
+      "post": {
+        "operationId": "operateBrowserHandoffPage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversationId",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "executionId",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "handoffId",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "view",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "frameId": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "click",
+                        "type": "string"
+                      },
+                      "x": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "y": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "frameId",
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "frameId": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "key": {
+                        "enum": [
+                          "Tab",
+                          "Shift+Tab",
+                          "Enter",
+                          "Backspace",
+                          "Escape",
+                          "ArrowDown",
+                          "ArrowUp",
+                          "PageUp",
+                          "PageDown",
+                          "Space"
+                        ],
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "key",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "frameId",
+                      "key"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "frameId": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "input",
+                        "type": "string"
+                      },
+                      "sealedText": {
+                        "pattern": "^[A-Za-z0-9+/]{342}==$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "frameId",
+                      "sealedText"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "record": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "expiresAt": {
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:(?:[0-5]\\d|60)(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+                          "type": "string"
+                        },
+                        "handoffId": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "operatorId": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "reason": {
+                          "enum": [
+                            "login",
+                            "mfa",
+                            "captcha",
+                            "human_judgment"
+                          ],
+                          "type": "string"
+                        },
+                        "requestedAt": {
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:(?:[0-5]\\d|60)(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+                          "type": "string"
+                        },
+                        "status": {
+                          "enum": [
+                            "requested",
+                            "active",
+                            "returning",
+                            "completed",
+                            "revoked",
+                            "expired",
+                            "crashed",
+                            "unknown"
+                          ],
+                          "type": "string"
+                        },
+                        "terminalReason": {
+                          "maxLength": 256,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "handoffId",
+                        "status",
+                        "reason",
+                        "requestedAt",
+                        "expiresAt"
+                      ],
+                      "type": "object"
+                    },
+                    "view": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "frameId": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "height": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 4096,
+                          "type": "integer"
+                        },
+                        "inputKey": {
+                          "maxLength": 1024,
+                          "minLength": 128,
+                          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+                          "type": "string"
+                        },
+                        "jpeg": {
+                          "maxLength": 2000000,
+                          "minLength": 4,
+                          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+                          "type": "string"
+                        },
+                        "width": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 4096,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "frameId",
+                        "width",
+                        "height",
+                        "jpeg",
+                        "inputKey"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "record"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Current owner browser view"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Request is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Resource is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Request conflicts with current state"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotInternalErrorV1"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Dependency is temporarily unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/conversations/{conversationId}/files": {
       "post": {
         "operationId": "createFileUpload",
@@ -14986,65 +15321,145 @@
                   "properties": {
                     "items": {
                       "items": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "conversationId": {
-                            "anyOf": [
-                              {
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "conversationId": {
+                                "anyOf": [
+                                  {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "deliveryStatus": {
+                                "enum": [
+                                  "pending",
+                                  "claimed",
+                                  "sending",
+                                  "sent",
+                                  "failed",
+                                  "unknown",
+                                  "cancelled",
+                                  "expired",
+                                  "abandoned"
+                                ],
+                                "type": "string"
+                              },
+                              "executionId": {
+                                "anyOf": [
+                                  {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "receiptId": {
                                 "minLength": 1,
                                 "type": "string"
                               },
-                              {
-                                "type": "null"
+                              "status": {
+                                "enum": [
+                                  "accepted",
+                                  "busy",
+                                  "unavailable",
+                                  "new_conversation",
+                                  "media_rejected"
+                                ],
+                                "type": "string"
                               }
-                            ]
-                          },
-                          "deliveryStatus": {
-                            "enum": [
-                              "pending",
-                              "claimed",
-                              "sending",
-                              "sent",
-                              "failed",
-                              "unknown",
-                              "cancelled",
-                              "expired",
-                              "abandoned"
+                            },
+                            "required": [
+                              "receiptId",
+                              "status",
+                              "conversationId",
+                              "executionId",
+                              "deliveryStatus"
                             ],
-                            "type": "string"
+                            "type": "object"
                           },
-                          "executionId": {
-                            "anyOf": [
-                              {
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "busyCommand": {
+                                "enum": [
+                                  "query",
+                                  "set",
+                                  "invalid"
+                                ],
+                                "type": "string"
+                              },
+                              "busyMode": {
+                                "enum": [
+                                  "interrupt",
+                                  "steer",
+                                  "queue"
+                                ],
+                                "type": "string"
+                              },
+                              "conversationId": {
+                                "anyOf": [
+                                  {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "deliveryStatus": {
+                                "enum": [
+                                  "pending",
+                                  "claimed",
+                                  "sending",
+                                  "sent",
+                                  "failed",
+                                  "unknown",
+                                  "cancelled",
+                                  "expired",
+                                  "abandoned"
+                                ],
+                                "type": "string"
+                              },
+                              "executionId": {
+                                "anyOf": [
+                                  {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "receiptId": {
                                 "minLength": 1,
                                 "type": "string"
                               },
-                              {
-                                "type": "null"
+                              "status": {
+                                "const": "busy_mode",
+                                "type": "string"
                               }
-                            ]
-                          },
-                          "receiptId": {
-                            "minLength": 1,
-                            "type": "string"
-                          },
-                          "status": {
-                            "enum": [
-                              "accepted",
-                              "busy",
-                              "unavailable",
-                              "new_conversation",
-                              "media_rejected"
+                            },
+                            "required": [
+                              "receiptId",
+                              "status",
+                              "conversationId",
+                              "executionId",
+                              "deliveryStatus",
+                              "busyMode",
+                              "busyCommand"
                             ],
-                            "type": "string"
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "receiptId",
-                          "status",
-                          "conversationId",
-                          "executionId",
-                          "deliveryStatus"
                         ],
                         "type": "object"
                       },
@@ -15164,70 +15579,155 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "conversationId": {
-                      "anyOf": [
-                        {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "conversationId": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "deliveryStatus": {
+                          "enum": [
+                            "pending",
+                            "claimed",
+                            "sending",
+                            "sent",
+                            "failed",
+                            "unknown",
+                            "cancelled",
+                            "expired",
+                            "abandoned"
+                          ],
+                          "type": "string"
+                        },
+                        "executionId": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "receiptId": {
                           "minLength": 1,
                           "type": "string"
                         },
-                        {
-                          "type": "null"
+                        "schemaVersion": {
+                          "const": 1,
+                          "type": "number"
+                        },
+                        "status": {
+                          "enum": [
+                            "accepted",
+                            "busy",
+                            "unavailable",
+                            "new_conversation",
+                            "media_rejected"
+                          ],
+                          "type": "string"
                         }
-                      ]
-                    },
-                    "deliveryStatus": {
-                      "enum": [
-                        "pending",
-                        "claimed",
-                        "sending",
-                        "sent",
-                        "failed",
-                        "unknown",
-                        "cancelled",
-                        "expired",
-                        "abandoned"
+                      },
+                      "required": [
+                        "receiptId",
+                        "status",
+                        "conversationId",
+                        "executionId",
+                        "deliveryStatus",
+                        "schemaVersion"
                       ],
-                      "type": "string"
+                      "type": "object"
                     },
-                    "executionId": {
-                      "anyOf": [
-                        {
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "busyCommand": {
+                          "enum": [
+                            "query",
+                            "set",
+                            "invalid"
+                          ],
+                          "type": "string"
+                        },
+                        "busyMode": {
+                          "enum": [
+                            "interrupt",
+                            "steer",
+                            "queue"
+                          ],
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "deliveryStatus": {
+                          "enum": [
+                            "pending",
+                            "claimed",
+                            "sending",
+                            "sent",
+                            "failed",
+                            "unknown",
+                            "cancelled",
+                            "expired",
+                            "abandoned"
+                          ],
+                          "type": "string"
+                        },
+                        "executionId": {
+                          "anyOf": [
+                            {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "receiptId": {
                           "minLength": 1,
                           "type": "string"
                         },
-                        {
-                          "type": "null"
+                        "schemaVersion": {
+                          "const": 1,
+                          "type": "number"
+                        },
+                        "status": {
+                          "const": "busy_mode",
+                          "type": "string"
                         }
-                      ]
-                    },
-                    "receiptId": {
-                      "minLength": 1,
-                      "type": "string"
-                    },
-                    "schemaVersion": {
-                      "const": 1,
-                      "type": "number"
-                    },
-                    "status": {
-                      "enum": [
-                        "accepted",
-                        "busy",
-                        "unavailable",
-                        "new_conversation",
-                        "media_rejected"
+                      },
+                      "required": [
+                        "receiptId",
+                        "status",
+                        "conversationId",
+                        "executionId",
+                        "deliveryStatus",
+                        "schemaVersion",
+                        "busyMode",
+                        "busyCommand"
                       ],
-                      "type": "string"
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "receiptId",
-                    "status",
-                    "conversationId",
-                    "executionId",
-                    "deliveryStatus",
-                    "schemaVersion"
                   ],
                   "type": "object"
                 }

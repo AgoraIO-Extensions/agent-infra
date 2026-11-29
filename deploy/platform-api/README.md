@@ -235,6 +235,15 @@ Agent 版本”。取值不符合规则时 API 以 `PLATFORM_DEPLOYMENT_CONFIGUR
 验证请求被 Relay 以 401、403 拒绝时按 Key 无效处理，结果与 billing 拒绝该 Key 相同；超时或 Relay
 返回 429、5xx 时返回 `DEPENDENCY_UNAVAILABLE`。
 
+## 标准模板浏览器发布验收
+
+普通用户经 `GET /api/v3/deployment/configuration` 读取每个模板的浏览器状态。V2 返回既有的创建资格。
+正式部署通过现有只读角色挂载采纳[四模板浏览器发布回执](../../tests/local-real-e2e/README.md#四模板浏览器发布回执)。未采纳时，目录显示缺少回执。
+
+- 在 `configuration.api` 提供按原始字节编码的 `browser-conformance-receipt.json`，保留其 V2 内容。
+- 同一角色的 `browser-conformance-adoption.json` 引用原文件的 SHA-256。每个已采纳的模板记录该次现场的 Runtime driver 和 transport、声明摘要、验证及到期时间（Unix 毫秒），并保留发布镜像的原始 OCI manifest/config JSON 文本。声明摘要是按共享 `BrowserCapabilityDeclarationV1Schema` 解析后进行 JSON 序列化所得 UTF-8 字节的 SHA-256。输入字段见[采纳记录契约](../../packages/contracts/src/runtime/browser-release-adoption.ts)。
+- Chart 从本次安装的 `deploymentRelease` 独立导出 `browser-deployment-release.json`，并为 API、Worker 挂载相同的三份文件。普通 Web 只读取操作和脱敏原因。采纳与隔离候选现场的权限边界见[工程 Spec §11.5](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。
+
 ## 多服务 Agent 资源档位
 
 多服务 Agent 的每个 Deployment、StatefulSet 和迁移 Job 都按平台档位注入资源；清单不能声明

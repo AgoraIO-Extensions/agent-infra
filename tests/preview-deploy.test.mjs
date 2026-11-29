@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { gunzipSync } from "node:zlib";
+import {
+	openPreviewLog,
+	previewCommand,
+	savePreviewLog,
+	writeRelease,
+} from "../deploy/ack/preview-deploy.ts";
+
+function fixture(t) {
+	const dir = mkdtempSync(join(tmpdir(), "preview-apply-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const event = join(dir, "event.json");
+	const env = {
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF:
+			repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_SHA: "a".repeat(40),
+		PREVIEW_PRIVATE_SHA: "b".repeat(40),
+		GITHUB_RUN_ID: "99",
+		GITHUB_RUN_ATTEMPT: "2",
+		GITHUB_EVENT_PATH: event,
+		RUNNER_TEMP: dir,
+	};
+	return { dir, repository, env, event };
+}
+
+test("only the protected workflow and exact slot confirmation can select destroy", (t) => {
+	const { env, event } = fixture(t);
+	for (const name of ["", "p2", "prod"]) {
+		writeFileSync(
+			event,
+			JSON.stringify({ inputs: { command: "destroy", confirm_slot: name } }),
+		);
+		assert.throws(
+			() => previewCommand(env),
+			/PREVIEW_DESTROY_CONFIRMATION_REQUIRED/u,
+		);
+	}
+	writeFileSync(
+		event,
+		JSON.stringify({ inputs: { command: "destroy", confirm_slot: "p1" } }),
+	);
+	assert.deepEqual(previewCommand(env), { command: "destroy" });
+	assert.throws(
+		() => previewCommand({ ...env, GITHUB_REF_PROTECTED: "false" }),
+		/PREVIEW_EXECUTOR_UNTRUSTED/u,
+	);
+});
+
+test("the private release reconstructs the event branch after checking the approved source and branch hash", (t) => {
+	const { dir, repository, env, event } = fixture(t);
+	const branch = "work/preview";
+	const hash = createHash("sha256").update(branch).digest("hex");
+	const file = join(dir, "release.json");
+	writeFileSync(
+		event,
+		JSON.stringify({
+			inputs: { command: "deploy", branch, source_sha: env.GITHUB_SHA },
+		}),
+	);
+	assert.deepEqual(previewCommand(env), {
+		command: "deploy",
+		replace: false,
+		branch,
+		sourceSha: env.GITHUB_SHA,
+	});
+	for (const value of [true, "true", false, "false", "yes"]) {
+		writeFileSync(
+			event,
+			JSON.stringify({
+				inputs: {
+					command: "deploy",
+					branch,
+					source_sha: env.GITHUB_SHA,
+					replace: value,
+				},
+			}),
+		);
+		if (value === "yes")
+			assert.throws(() => previewCommand(env), /PREVIEW_REPLACE_INPUT_INVALID/);
+		else
+			assert.equal(
+				previewCommand(env).replace,
+				value === true || value === "true",
+			);
+	}
+	const encode = (source) =>
+		Buffer.from(JSON.stringify({ source, manifests: {} })).toString("base64");
+	const profile = {
+		pullPrefix: "registry.test/server/apps",
+		releasePullPrefix: "registry.test/server/apps/preview/p1",
+	};
+	const source = {
+		previewSlot: "p1",
+		repository,
+		sha: env.GITHUB_SHA,
+		branchSha256: hash,
+	};
+	for (const change of [
+		{ sha: "c".repeat(40) },
+		{ repository: "fork/agent-infra" },
+		{ branchSha256: "0".repeat(64) },
+		{ branch: "other" },
+	]) {
+		assert.throws(
+			() =>
+				writeRelease(
+					file,
+					encode({ ...source, ...change }),
+					branch,
+					env.GITHUB_SHA,
+					profile,
+				),
+			/PREVIEW_RELEASE_INVALID/u,
+		);
+		assert.ok(!existsSync(file));
+	}
+	for (const images of [
+		undefined,
+		{},
+		{ pullPrefix: profile.pullPrefix },
+		{ ...profile, releasePullPrefix: profile.pullPrefix + "/preview/p2" },
+	]) {
+		assert.throws(
+			() => writeRelease(file, encode(source), branch, env.GITHUB_SHA, images),
+			/PREVIEW_RELEASE_REPOSITORY_INVALID/,
+		);
+		assert.ok(!existsSync(file));
+	}
+	assert.throws(
+		() =>
+			writeRelease(
+				file,
+				encode({ ...source, previewSlot: undefined }),
+				branch,
+				env.GITHUB_SHA,
+				profile,
+			),
+		/PREVIEW_RELEASE_REPOSITORY_INVALID/,
+	);
+	writeRelease(file, encode(source), branch, env.GITHUB_SHA, profile);
+	assert.equal(JSON.parse(readFileSync(file)).source.branch, branch);
+});
+
+test("preflight output survives later deploy and verify writes through the original descriptor", (t) => {
+	const { dir } = fixture(t);
+	const path = join(dir, "command.log");
+	const fd = openPreviewLog(path);
+	try {
+		assert.throws(() => openPreviewLog(path), { code: "EEXIST" });
+		const command = (name) =>
+			execFileSync(
+				process.execPath,
+				["-e", "console.log(process.argv[1])", name],
+				{ stdio: ["ignore", fd, fd] },
+			);
+		command("bootstrap");
+		appendFileSync(path, "preflight\n");
+		command("deploy");
+		command("verify");
+	} finally {
+		closeSync(fd);
+	}
+	const chunks = [];
+	savePreviewLog(path, "99", "2", (body) =>
+		chunks.push(
+			gunzipSync(Buffer.from(JSON.parse(body).data["output.log.gz"], "base64")),
+		),
+	);
+	assert.equal(
+		Buffer.concat(chunks).toString(),
+		"bootstrap\npreflight\ndeploy\nverify\n",
+	);
+});
+
+test("all command output is retained in immutable slot-only log chunks", (t) => {
+	const { dir } = fixture(t);
+	const data = randomBytes(1100000);
+	const path = join(dir, "private.log");
+	writeFileSync(path, data);
+	const bodies = [];
+	assert.equal(
+		savePreviewLog(path, "99", "2", (body) => bodies.push(JSON.parse(body))),
+		3,
+	);
+	const recovered = bodies.map((secret, i) => {
+		assert.equal(secret.metadata.namespace, "agent-infra-preview-p1-logs");
+		assert.equal(secret.metadata.name, "preview-log-99-2-" + (i + 1));
+		assert.equal(secret.immutable, true);
+		assert.deepEqual(Object.keys(secret.data), ["output.log.gz"]);
+		return gunzipSync(Buffer.from(secret.data["output.log.gz"], "base64"));
+	});
+	assert.deepEqual(Buffer.concat(recovered), data);
+});
+
+test("standalone accept selects the deployed p1 without a new branch or build", (t) => {
+	const { env, event } = fixture(t);
+	writeFileSync(event, JSON.stringify({ inputs: { command: "accept" } }));
+	assert.deepEqual(previewCommand(env), { command: "accept" });
+});

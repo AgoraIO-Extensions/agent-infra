@@ -157,6 +157,21 @@ export function createConversationDispatchUseCaseV1(
 		readonly authorization: ConversationDispatchAuthorizationPortV1;
 		readonly runtimeHost: ConversationRuntimeHostPortV1;
 		readonly browserHandoff?: ConversationBrowserHandoffExecutorV1;
+		readonly personalRuntime?: (
+			claim: ConversationDispatchClaimV1,
+			signal: AbortSignal,
+		) => Promise<
+			| "hosted"
+			| "denied"
+			| "unavailable"
+			| "unknown"
+			| "result_unknown"
+			| "running"
+			| "completed"
+			| "failed"
+			| "terminal"
+			| "stale"
+		>;
 		readonly events: {
 			persist(
 				command: ConversationEventCommandV1 & {
@@ -1028,6 +1043,62 @@ export function createConversationDispatchUseCaseV1(
 				return unavailable();
 			}
 
+			if (dependencies.personalRuntime) {
+				const lease = heartbeat(dependencies.store, claim, leaseDurationMs);
+				let outcome: Awaited<ReturnType<typeof dependencies.personalRuntime>>;
+				try {
+					outcome = await dependencies.personalRuntime(claim, lease.signal);
+				} finally {
+					await lease.stop();
+				}
+				if (outcome === "stale") return { schemaVersion: 1, outcome: "stale" };
+				if (outcome === "unknown" && recoveryExhausted(claim))
+					return reject(dependencies.store, claim, "RUNTIME_RECOVERY_TIMEOUT");
+				if (outcome === "denied" || outcome === "failed")
+					return reject(
+						dependencies.store,
+						claim,
+						outcome === "denied"
+							? "PERSONAL_RUNTIME_FORBIDDEN"
+							: "PERSONAL_RUNTIME_EXECUTION_FAILED",
+					);
+				if (
+					outcome === "unavailable" ||
+					outcome === "unknown" ||
+					outcome === "result_unknown" ||
+					outcome === "running"
+				) {
+					const unknown = outcome === "unknown" || outcome === "result_unknown";
+					return retry(
+						dependencies.store,
+						claim,
+						retryDelayMs,
+						outcome === "result_unknown"
+							? "PERSONAL_RUNTIME_RESULT_UNKNOWN"
+							: outcome === "unknown"
+								? "PERSONAL_RUNTIME_ACCEPTANCE_UNKNOWN"
+								: outcome === "running"
+									? "PERSONAL_RUNTIME_RUNNING"
+									: "PERSONAL_RUNTIME_UNAVAILABLE",
+						unknown ? "unknown" : "retry",
+						outcome === "unavailable"
+							? {}
+							: {
+									executionStatus: unknown ? "unknown" : "processing",
+									conversationStatus: "active",
+								},
+					);
+				}
+				if (outcome === "completed" || outcome === "terminal") {
+					const finished = await dependencies.store.finish({
+						claim,
+						status: "succeeded",
+						transition: {},
+					});
+					return { schemaVersion: 1, outcome: finished ? "accepted" : "stale" };
+				}
+			}
+
 			let authorityDecision: Awaited<
 				ReturnType<ConversationDispatchAuthorizationPortV1["authorize"]>
 			>;
@@ -1188,6 +1259,7 @@ export function createConversationDispatchUseCaseV1(
 				return unavailable();
 			}
 			const authority = parseAuthority(authorization.authority, claim);
+
 			if (claim.operation === "conversation.browser.handoff.v1") {
 				const executor = dependencies.browserHandoff;
 				if (!executor || !claim.browserHandoff) {
@@ -1890,13 +1962,26 @@ export function createConversationDispatchUseCaseV1(
 					// Finding the journal entry proves identity, not native acceptance. Wait for
 					// the original receipt before opening a stream or recording an accepted ref.
 					if (
-						recoveringNativeCapability &&
-						claim.operation === "conversation.native-capability.invoke.v2" &&
+						(recoveringOriginalTurn ||
+							(recoveringNativeCapability &&
+								claim.operation ===
+									"conversation.native-capability.invoke.v2")) &&
 						status.status === "unknown" &&
 						claim.acceptedOriginalHostSessionRef === undefined
 					) {
 						if (!(await dispatchHeartbeat.stop()))
 							return { schemaVersion: 1, outcome: "stale" };
+						// Older Turns can have a running transition or committed events before a receipt was stored.
+						if (
+							recoveringOriginalTurn &&
+							(claim.runtimeCursor || claim.executionStatus === "processing")
+						)
+							return persistRuntimeEvents(
+								claim,
+								authority,
+								status.hostSessionRef ?? unavailable(),
+								status.status,
+							);
 						return retry(
 							dependencies.store,
 							claim,

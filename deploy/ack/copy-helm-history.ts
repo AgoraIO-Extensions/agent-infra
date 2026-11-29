@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isMap, isScalar, parseAllDocuments } from "yaml";
 
@@ -29,13 +29,24 @@ interface Secret {
 	data: { release: string };
 }
 
-type Kubectl = (args: string[], input?: string) => string;
+export type Kubectl = (args: string[], input?: string) => string;
 
-type Target = {
+export type Target = {
 	release: string;
 	workloadNamespace: string;
 	historyNamespace: string;
+	platformSessionPlacement?: true;
 };
+
+export type RetainedObject = {
+	resource: string;
+	namespace: string;
+	name: string;
+	hook: boolean;
+	deployed: boolean;
+};
+
+type VisitObject = (object: RetainedObject) => void;
 
 const digest = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
@@ -50,7 +61,10 @@ function labels(metadata: Secret["metadata"]) {
 
 // Use API discovery for the kinds actually stored, including installed CRDs.
 function discoverScopes(kubectl: Kubectl) {
-	const cache = new Map<string, Map<string, boolean>>();
+	const cache = new Map<
+		string,
+		Map<string, { namespaced: boolean; resource: string }>
+	>();
 	return (version: string, kind: string) => {
 		requireValue(
 			typeof version === "string" &&
@@ -71,7 +85,13 @@ function discoverScopes(kubectl: Kubectl) {
 					!resource.name.includes("/") &&
 					typeof resource.namespaced === "boolean"
 				) {
-					kinds.set(resource.kind, resource.namespaced);
+					const group = version.includes("/")
+						? "." + version.split("/")[0]
+						: "";
+					kinds.set(resource.kind, {
+						namespaced: resource.namespaced,
+						resource: resource.name + group,
+					});
 				}
 			}
 			cache.set(version, kinds);
@@ -82,10 +102,103 @@ function discoverScopes(kubectl: Kubectl) {
 	};
 }
 
+// The two production Session placement declarations can be transferred together in the
+// new history copy. Confirm their exact API-defaulted specs on the existing objects.
+function platformPlacement(kubectl: Kubectl, target: Target) {
+	const specs = new Map<string, unknown>();
+	const stamps = new Map<string, string>();
+	const name = "agent-infra-session-eci";
+	if (target.platformSessionPlacement)
+		requireValue(
+			target.release === "agent-infra" &&
+				target.workloadNamespace === "agent-infra" &&
+				target.historyNamespace === "agent-infra-helm-history",
+			"PLACEMENT_TARGET_INVALID",
+		);
+	return {
+		stamps,
+		omit(
+			doc: ReturnType<typeof parseAllDocuments>[number],
+			seen: Set<string>,
+			hook: boolean,
+		) {
+			const version = "admissionregistration.k8s.io/v1";
+			const kind = doc.get("kind");
+			if (
+				!target.platformSessionPlacement ||
+				(kind !== "MutatingAdmissionPolicy" &&
+					kind !== "MutatingAdmissionPolicyBinding") ||
+				doc.getIn(["metadata", "name"]) !== name
+			)
+				return false;
+			requireValue(
+				doc.get("apiVersion") === version &&
+					!hook &&
+					!seen.has(kind) &&
+					!doc.hasIn(["metadata", "namespace"]) &&
+					doc.getIn(["metadata", "labels", "app.kubernetes.io/name"]) ===
+						target.release &&
+					doc.getIn(["metadata", "labels", "app.kubernetes.io/managed-by"]) ===
+						"Helm" &&
+					!doc.hasIn(["metadata", "annotations", "helm.sh/hook"]),
+				"PLACEMENT_DECLARATION_INVALID",
+			);
+			seen.add(kind);
+			const spec = doc.get("spec", true);
+			requireValue(isMap(spec), "PLACEMENT_DECLARATION_INVALID");
+			const declared = spec.toJSON();
+			if (specs.has(kind)) {
+				requireValue(
+					isDeepStrictEqual(specs.get(kind), declared),
+					"RETAINED_PLACEMENT_DIFFERS",
+				);
+				return true;
+			}
+			const live = JSON.parse(kubectl(["get", kind, name, "-o", "json"]));
+			const metadata = live.metadata;
+			requireValue(
+				live.apiVersion === version &&
+					live.kind === kind &&
+					metadata?.name === name &&
+					metadata.uid &&
+					metadata.resourceVersion &&
+					!metadata.deletionTimestamp &&
+					metadata.labels?.["app.kubernetes.io/name"] === target.release &&
+					metadata.labels?.["app.kubernetes.io/managed-by"] === "Helm" &&
+					metadata.annotations?.["meta.helm.sh/release-name"] ===
+						target.release &&
+					metadata.annotations?.[ownership] === target.workloadNamespace,
+				"PLACEMENT_OWNER_INVALID",
+			);
+			const candidate = { apiVersion: version, kind, metadata, spec: declared };
+			const checked = JSON.parse(
+				kubectl(
+					["replace", "--dry-run=server", "-f", "-", "-o", "json"],
+					JSON.stringify(candidate),
+				),
+			);
+			requireValue(
+				checked.metadata?.uid === metadata.uid &&
+					isDeepStrictEqual(checked.spec, live.spec),
+				"PLACEMENT_LIVE_DIFFERS",
+			);
+			specs.set(kind, declared);
+			stamps.set(kind, metadata.uid + ":" + digest(JSON.stringify(live.spec)));
+			return true;
+		},
+	};
+}
+
 function manifest(
 	text: string,
 	target: Target,
 	scope: ReturnType<typeof discoverScopes>,
+	placement: ReturnType<typeof platformPlacement>,
+	seen: Set<string>,
+	hook: boolean,
+	onObject?: (
+		identity: Pick<RetainedObject, "resource" | "namespace" | "name">,
+	) => void,
 ) {
 	requireValue(typeof text === "string", "MANIFEST_INVALID");
 	// Keep untouched documents verbatim. Use the Helm/Kubernetes YAML document separator.
@@ -103,16 +216,31 @@ function manifest(
 			);
 			const meta = doc.get("metadata", true);
 			requireValue(isMap(meta) && meta.get("name"), "RESOURCE_INVALID");
-			const scoped = scope(
+			const { namespaced: scoped, resource } = scope(
 				String(doc.get("apiVersion")),
 				String(doc.get("kind")),
 			);
+			if (placement.omit(doc, seen, hook)) return "";
 			const namespace = meta.get("namespace");
 			requireValue(
 				namespace === undefined ||
 					(typeof namespace === "string" && namespace.length > 0 && scoped),
 				"RESOURCE_NAMESPACE_INVALID",
 			);
+			if (onObject) {
+				const name = meta.get("name");
+				requireValue(
+					typeof name === "string" && name.length,
+					"RESOURCE_INVALID",
+				);
+				onObject({
+					resource,
+					namespace: scoped
+						? String(namespace ?? target.workloadNamespace)
+						: "",
+					name,
+				});
+			}
 			// Edit only the namespace scalar and insertion point. Release manifests may contain
 			// large integers, Secrets and literal blocks that must survive byte-for-byte.
 			let output = part;
@@ -161,6 +289,8 @@ function targetRecord(
 	source: Secret,
 	target: Target,
 	scope: ReturnType<typeof discoverScopes>,
+	placement: ReturnType<typeof platformPlacement>,
+	visit?: VisitObject,
 ) {
 	const { name, namespace, labels: tags } = source.metadata;
 	const revision = Number(tags?.version);
@@ -183,7 +313,8 @@ function targetRecord(
 		"SOURCE_RECORD_INVALID",
 	);
 	requireValue(
-		["deployed", "failed", "superseded", "uninstalled"].includes(status),
+		typeof status === "string" &&
+			["deployed", "failed", "superseded", "uninstalled"].includes(status),
 		"SOURCE_REVISION_NOT_SETTLED",
 	);
 	const packed = Buffer.from(
@@ -215,9 +346,32 @@ function targetRecord(
 		"RELEASE_IDENTITY_INVALID",
 	);
 	release.namespace = target.historyNamespace;
-	release.manifest = manifest(release.manifest, target, scope);
+	const collect = (hook: boolean) =>
+		visit &&
+		((identity: Pick<RetainedObject, "resource" | "namespace" | "name">) =>
+			visit({ ...identity, hook, deployed: status === "deployed" }));
+	const seen = new Set<string>();
+	release.manifest = manifest(
+		release.manifest,
+		target,
+		scope,
+		placement,
+		seen,
+		false,
+		collect(false),
+	);
+	if (target.platformSessionPlacement)
+		requireValue(seen.size === 2, "RETAINED_PLACEMENT_PAIR_MISSING");
 	for (const hook of release.hooks ?? [])
-		hook.manifest = manifest(hook.manifest, target, scope);
+		hook.manifest = manifest(
+			hook.manifest,
+			target,
+			scope,
+			placement,
+			seen,
+			true,
+			collect(true),
+		);
 	const encoded = gzipSync(JSON.stringify(release)).toString("base64");
 	requireValue(
 		Buffer.byteLength(encoded) <= 1024 * 1024,
@@ -244,6 +398,7 @@ export function copyHistory(
 	kubectl: Kubectl,
 	target: Target,
 	approved?: string,
+	visit?: VisitObject,
 ) {
 	const { release, workloadNamespace, historyNamespace } = target;
 	const dnsLabel = /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/;
@@ -281,11 +436,20 @@ export function copyHistory(
 		const targetUid = namespaceUid(historyNamespace);
 		const prefix = `sh.helm.release.v1.${release}.v`;
 		const scope = discoverScopes(kubectl);
+		const placement = platformPlacement(kubectl, target);
 		const records = names(workloadNamespace)
 			.filter(
 				(n) => n.startsWith(prefix) && /^\d+$/.test(n.slice(prefix.length)),
 			)
-			.map((n) => targetRecord(read(workloadNamespace, n), target, scope))
+			.map((n) =>
+				targetRecord(
+					read(workloadNamespace, n),
+					target,
+					scope,
+					placement,
+					visit,
+				),
+			)
 			.sort((a, b) => a.revision - b.revision);
 		requireValue(records.length, "SOURCE_HISTORY_EMPTY");
 		const pending = new Map(
@@ -296,6 +460,9 @@ export function copyHistory(
 				target,
 				sourceUid,
 				targetUid,
+				...(target.platformSessionPlacement
+					? [[...placement.stamps].sort()]
+					: []),
 				records.map((row) => [
 					row.revision,
 					row.uid,
@@ -419,6 +586,7 @@ if (
 				release: { type: "string" },
 				"workload-namespace": { type: "string" },
 				"history-namespace": { type: "string" },
+				"platform-session-placement": { type: "boolean" },
 				apply: { type: "string" },
 			},
 		});
@@ -449,7 +617,14 @@ if (
 			JSON.stringify(
 				copyHistory(
 					kubectl,
-					{ release, workloadNamespace, historyNamespace },
+					{
+						release,
+						workloadNamespace,
+						historyNamespace,
+						...(values["platform-session-placement"]
+							? { platformSessionPlacement: true as const }
+							: {}),
+					},
 					values.apply,
 				),
 			),

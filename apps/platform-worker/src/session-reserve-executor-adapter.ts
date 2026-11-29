@@ -2,6 +2,7 @@ import { createHash, createPublicKey } from "node:crypto";
 import {
 	codexSessionExecutorBindingDigestV1,
 	issueExecutorStartIdentityV1,
+	registeredSessionPodToken,
 	verifyExecutorStartIdentityV1,
 } from "@agent-infra/agent-runtime";
 import {
@@ -439,7 +440,10 @@ export function createSessionReserveExecutorOperationsV1(context: {
 					...(startup?.consumption
 						? { expectedRunnerEpoch: startup.consumption.runnerEpoch }
 						: {}),
-					serviceToken: runtime.serviceToken,
+					serviceToken: registeredSessionPodToken(
+						runtime.serviceToken,
+						projection.podUid,
+					),
 					origin: `http://${input.serviceName}.${input.namespace}.svc:${input.containerPort}/`,
 					signing: {
 						privateKey: options.executorIdentityIssuer,

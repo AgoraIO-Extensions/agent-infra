@@ -43,7 +43,7 @@ const request: RuntimeBrowserHandoffRequestV3 = {
 			conversationId: "conversation-1",
 			executionId: "execution-1",
 			sessionGeneration: 2,
-			resourceFence: 7,
+			resourceFence: 11,
 			workloadRevision: 3,
 			imageDigest: `sha256:${"a".repeat(64)}`,
 			capabilityVersion: 4,
@@ -108,6 +108,31 @@ function setup(
 }
 
 describe("Browser handoff event adapter", () => {
+	it("only records a revoke against its original handoff, including for a legacy unscoped request", async () => {
+		for (const handoffId of ["handoff-1", "other-handoff", undefined]) {
+			const state = setup(response("revoked"));
+			await state.adapter.persist({
+				...state.input,
+				request: {
+					...request,
+					handoff: {
+						kind: "revoke",
+						handoffId,
+						runtime: request.handoff.runtime,
+					},
+				},
+			});
+			expect(state.persist).toHaveBeenCalledWith(
+				expect.objectContaining({
+					event: expect.objectContaining({
+						handoffId: handoffId ?? request.requestId,
+						status: handoffId === "handoff-1" ? "revoked" : "unknown",
+					}),
+				}),
+			);
+		}
+	});
+
 	it.each([
 		"requested",
 		"active",
@@ -136,7 +161,10 @@ describe("Browser handoff event adapter", () => {
 					event: expect.objectContaining({
 						type: "browser.handoff",
 						status,
-						binding: expect.objectContaining({ pageRevision: 5 }),
+						binding: expect.objectContaining({
+							pageRevision: 5,
+							resourceFence: 11,
+						}),
 					}),
 				}),
 			);

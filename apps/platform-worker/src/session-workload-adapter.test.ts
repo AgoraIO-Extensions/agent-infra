@@ -350,6 +350,13 @@ it.each([
 				driver,
 				transport: "paseo-sdk-pod",
 				...(companionCpuLimitPercent && { companionCpuLimitPercent }),
+				...(driver === "pi" && {
+					browserWorkloadRevision: 7,
+					sessionScopeAttestation: sessionScopeAttestationV1(
+						runtime.serviceToken,
+						allocation.agentId + ":" + allocation.sessionId,
+					),
+				}),
 				codexContainerBoundaryEnabled: undefined,
 				codexContainerBoundaryAttestation: undefined,
 			},
@@ -360,6 +367,18 @@ it.each([
 		await adapter.apply(target);
 		const expected = await client.read<V1Pod>("Pod", target.podName);
 		if (!expected?.spec) throw new Error("missing companion Pod");
+		const readiness = expected.spec.containers[0]?.env?.find(
+			(e) => e.name === "AGENT_INFRA_RUNTIME_READINESS_BINDING",
+		);
+		if (driver === "pi")
+			expect(JSON.parse(readiness?.value ?? "null")).toEqual({
+				agentId: target.agentId,
+				workerId: runtime.workerId,
+				workloadRevision: 7,
+				fence: target.resourceFence,
+				imageDigest: target.imageDigest.split("@")[1],
+			});
+		else expect(readiness).toBeUndefined();
 		expect(
 			expected.spec.containers.map((c) => c.resources?.limits?.cpu),
 		).toEqual(limits);
@@ -383,6 +402,136 @@ it.each([
 		expected.spec.nodeName = "ordinary-node";
 		await expect(adapter.apply(target)).rejects.toMatchObject({
 			code: "conflict",
+		});
+	},
+);
+
+it.each(["pi", "codex", "claude", "acp"] as const)(
+	"admits %s public Web beside Agent policies and rejects egress selecting its Session Pod",
+	async (driver) => {
+		const runtime = required(allocation.runtime);
+		const config = JSON.parse(runtime.modelConfiguration);
+		for (const option of config.modelOptions) {
+			option.protocol =
+				driver === "codex" ? "openai-responses-v1" : "anthropic-messages-v1";
+			option.authentication = driver === "codex" ? "bearer" : "api-key";
+		}
+		const target: SessionSandboxAllocationV1 = {
+			...allocation,
+			runtime: {
+				...runtime,
+				driver,
+				transport: "paseo-sdk-pod",
+				modelConfiguration: JSON.stringify(config),
+				codexContainerBoundaryEnabled: undefined,
+				codexContainerBoundaryAttestation: undefined,
+				browserWorkloadRevision: 1,
+				sessionScopeAttestation: sessionScopeAttestationV1(
+					runtime.serviceToken,
+					"agent-a:session-a",
+				),
+			},
+			egress: {
+				nativeEgress: {
+					mode: "public-web",
+					protectedNetworks: nativeEgressFixture().protectedNetworks,
+				},
+			},
+		};
+		const client = api();
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		if (driver === "codex") {
+			await expect(adapter.apply(target)).rejects.toMatchObject({
+				code: "policy",
+			});
+			return;
+		}
+		const ownerKey = "agent-infra.agora.io/agent";
+		const agentPolicy: V1NetworkPolicy = {
+			metadata: { name: "other-agent" },
+			spec: {
+				podSelector: { matchLabels: { [ownerKey]: "other-agent" } },
+				policyTypes: ["Egress"],
+				egress: [{}],
+			},
+		};
+		client.list = async () => [agentPolicy] as never;
+		const create = client.create.bind(client);
+		let addOwnerOnCreate = true;
+		client.create = async (object) => {
+			if (object.kind === "Pod") {
+				expect((object as V1Pod).spec?.schedulingGates).toEqual([
+					{ name: "agent-infra.agora.io/session-egress" },
+				]);
+				if (addOwnerOnCreate)
+					required(object.metadata?.labels)[ownerKey] = "other-agent";
+			}
+			return create(object);
+		};
+		await expect(adapter.apply(target)).rejects.toMatchObject({
+			code: "policy",
+		});
+		const held = required(await client.read<V1Pod>("Pod", target.podName));
+		expect(held.spec?.schedulingGates).toHaveLength(1);
+		delete required(held.metadata?.labels)[ownerKey];
+		addOwnerOnCreate = false;
+		await adapter.apply(target);
+		const pod = required(await client.read<V1Pod>("Pod", target.podName));
+		expect(pod.spec?.schedulingGates ?? []).toEqual([]);
+		const livePolicy = required(
+			await client.read<V1NetworkPolicy>(
+				"NetworkPolicy",
+				target.networkPolicyName,
+			),
+		);
+		const policyMetadata = required(livePolicy.metadata);
+		const podSpec = required(pod.spec);
+		policyMetadata.deletionTimestamp = new Date();
+		podSpec.schedulingGates = [{ name: "agent-infra.agora.io/session-egress" }];
+		await expect(adapter.apply(target)).rejects.toMatchObject({
+			code: "policy",
+		});
+		delete policyMetadata.deletionTimestamp;
+		delete podSpec.schedulingGates;
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		expect((await adapter.observe(target)).status).toBe("ready");
+		const labels = required(pod.metadata?.labels);
+		const managed = "agent-infra.agora.io/managed";
+		delete labels[managed];
+		await expect(adapter.observe(target)).rejects.toMatchObject({
+			code: "policy",
+		});
+		labels[managed] = "session-sandbox-v1";
+		for (const requirement of [
+			{ key: ownerKey, operator: "Exists" },
+			{ key: ownerKey, operator: "In", values: ["other-agent"] },
+		]) {
+			required(agentPolicy.spec).podSelector = {
+				matchExpressions: [requirement],
+			};
+			expect((await adapter.observe(target)).status).toBe("ready");
+		}
+		client.list = async () => [];
+		labels[ownerKey] = "other-agent";
+		await expect(adapter.apply(target)).rejects.toMatchObject({
+			code: "policy",
+		});
+		await expect(adapter.observe(target)).rejects.toMatchObject({
+			code: "policy",
+		});
+		delete labels[ownerKey];
+		client.list = async () => [agentPolicy] as never;
+		required(agentPolicy.spec).podSelector = {
+			matchLabels: { "agent-infra.agora.io/managed": "session-sandbox-v1" },
+		};
+		await expect(adapter.apply(target)).rejects.toMatchObject({
+			code: "policy",
+		});
+		await expect(adapter.observe(target)).rejects.toMatchObject({
+			code: "policy",
 		});
 	},
 );
@@ -2571,6 +2720,35 @@ describe("session sandbox workload adapter", () => {
 			before,
 		);
 	});
+	it("recovers the recorded pre-registration Pod without admitting it for new work", async () => {
+		const client = api();
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		await adapter.apply(allocation);
+		const pod = required(await client.read<V1Pod>("Pod", allocation.podName));
+		const host = required(pod.spec?.containers[0]);
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const { resources } = await adapter.observe(allocation);
+		host.env = required(host.env).filter(
+			(e) => e.name !== "AGENT_INFRA_REGISTERED_SESSION_POD_UID",
+		);
+		const recover = () =>
+			adapter.observe(allocation, resources, "recover-original");
+		expect((await adapter.observe(allocation, resources)).status).toBe(
+			"unknown",
+		);
+		expect((await recover()).status).toBe("ready");
+		host.env.push({
+			name: "AGENT_INFRA_REGISTERED_SESSION_POD_UID",
+			value: "drift",
+		});
+		expect((await recover()).status).toBe("unknown");
+		host.env.pop();
+		required(pod.metadata).uid = "replacement";
+		expect((await recover()).status).toBe("unknown");
+	});
 	it("accepts the previous five-second readiness probe during rollout", async () => {
 		const client = api();
 		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
@@ -3396,6 +3574,7 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 		);
 		expect([...env.keys()].sort()).toEqual(
 			[
+				"AGENT_INFRA_REGISTERED_SESSION_POD_UID",
 				"AGENT_INFRA_RUNTIME_PROVIDER_EVIDENCE",
 				"AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST",
 				"SESSION_ID",
@@ -3417,6 +3596,9 @@ describe("Session Sandbox Runtime projection (#1466)", () => {
 				"AGENT_INFRA_RUNTIME_NATIVE_METADATA_WORKER_SERVICE_TOKEN",
 			].sort(),
 		);
+		expect(
+			env.get("AGENT_INFRA_REGISTERED_SESSION_POD_UID")?.valueFrom,
+		).toEqual({ fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" } });
 		expect(env.get("AGENT_INFRA_RUNTIME_DATA_DIR")?.value).toBe(
 			"/workspace/runtime",
 		);

@@ -66,7 +66,13 @@ export function createDeploymentPresentation(input: {
 	const resourceProfile = AgentResourceProfileProjectionV1Schema.parse(
 		input.resourceProfile,
 	);
-	return async ({ agentId, configuration, management, apiUser }) => {
+	return async ({
+		agentId,
+		configuration,
+		management,
+		managementView,
+		apiUser,
+	}) => {
 		const { traceId } = requestMetadata(input.identityScope.currentRequest());
 		// 只读展示：同一个请求里的所有 Agent 共用一次身份解析（#2632）。
 		const identity =
@@ -76,6 +82,7 @@ export function createDeploymentPresentation(input: {
 		const actor = apiUser ?? identity;
 		if (!actor) throw new HttpProtocolError("RESOURCE_UNAVAILABLE", traceId);
 		const runtime = await input.configurationQuery.readRuntimePresentation({
+			managementView,
 			agentId,
 			actorId: actor.userId,
 			organizationIds: actor.organizationIds,

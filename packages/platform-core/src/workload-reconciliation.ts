@@ -234,7 +234,9 @@ export interface WorkloadReconciliationStorePortV1 {
 		workerId: string,
 		step: (
 			input: WorkloadReconciliationInputV1,
-		) => Promise<WorkloadReconciliationStateV1>,
+		) => Promise<
+			WorkloadReconciliationStateV1 & { readonly registeredPodUid?: string }
+		>,
 	): Promise<"idle" | "advanced">;
 }
 

@@ -52,6 +52,7 @@ import {
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
+	runtimeTargetRegistrations,
 } from "./schema-external-services";
 import {
 	agentPrincipalGrants,
@@ -84,6 +85,7 @@ export {
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
+	runtimeTargetRegistrations,
 } from "./schema-external-services";
 
 import { runtimeSafetyEvidence } from "./schema-runtime-safety-evidence";
@@ -334,6 +336,7 @@ export const platformInfrastructureTables = [
 	workspaceSnapshotBindings,
 	workspaceSnapshotUploadAdmissions,
 	agentPersonalRuntimeBindings,
+	runtimeTargetRegistrations,
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,

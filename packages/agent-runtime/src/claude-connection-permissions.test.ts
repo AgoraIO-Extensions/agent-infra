@@ -187,3 +187,91 @@ it("routes an admitted SDK tool to the protected client and rechecks its install
 		await f.close();
 	}
 }, 30_000);
+
+it("journals the original Connection response on the corresponding Claude attempt across replay", async () => {
+	const f = await claudeNativeFixture();
+	try {
+		const refs = [
+			"call-53d024ae-1d73-4b72-8db9-8af778d93ea5",
+			"call-f51f3a97-4e7f-4c94-8ddd-5572401b246b",
+			undefined,
+			"call-wrong/ref",
+		];
+		let sent = 0;
+		const remote = await standardMcpFixture(
+			undefined,
+			"execute_action",
+			() => ({
+				content: [
+					{ type: "text", text: "call-930cd757-40b9-436b-8542-e7b832861fff" },
+				],
+				structuredContent: { status: "COMPLETED", callId: refs[sent++] },
+			}),
+		);
+		await f.restart({
+			...f.options,
+			standardConnectionClient: {
+				target: remote.target,
+				resolveInput: async () => remote.input,
+				fetch: remote.fetch,
+			},
+		});
+		f.hold();
+		const command = { ...claudeCommand("a"), ...remote.input.scope };
+		const { nativeSessionRef } = await f.driver.execute(command);
+		const { tool } = registeredTool(currentQuery());
+		await Promise.all(
+			refs.map((_, i) => tool.handler({ text: String(i) }, {})),
+		);
+		f.release();
+		await f.settled(nativeSessionRef, command.executionId);
+		await f.restart();
+		await f.driver.execute(command);
+		const events = await f.driver.replayEvents(
+			nativeSessionRef,
+			command.executionId,
+		);
+		const facts = events.flatMap((e) =>
+			e.type === "operation" &&
+			e.payload.kind === "tool" &&
+			e.payload.connection
+				? [e.payload]
+				: [],
+		);
+		const terminal = facts.filter((fact) => fact.phase === "completed");
+		expect(terminal).toHaveLength(4);
+		expect(terminal.map((fact) => fact.connection?.callRef)).toEqual([
+			refs[0],
+			refs[1],
+			undefined,
+			undefined,
+		]);
+		expect(new Set(terminal.map((fact) => fact.attemptRef)).size).toBe(4);
+		for (const fact of terminal) {
+			expect(fact.connection?.verification).toBe("unverified");
+			expect(
+				facts
+					.filter((entry) => entry.operationRef === fact.operationRef)
+					.map((entry) => [
+						entry.phase,
+						entry.attemptRef,
+						entry.rpcRequestId,
+						entry.requestDigest,
+					]),
+			).toEqual(
+				["intent", "started", "completed"].map((phase) => [
+					phase,
+					fact.attemptRef,
+					fact.rpcRequestId,
+					fact.requestDigest,
+				]),
+			);
+		}
+		expect(
+			remote.trace.filter((entry) => entry.method === "tools/call"),
+		).toHaveLength(4);
+	} finally {
+		f.release();
+		await f.close();
+	}
+}, 30_000);
