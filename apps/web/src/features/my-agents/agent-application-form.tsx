@@ -96,6 +96,7 @@ type AgentApplicationFormProps = {
 	 * 显示名称和已选档位，不用于校验与提交。
 	 */
 	lastReadModelEndpoints?: readonly DeploymentModelEndpointProjectionV2[];
+	lastReadTemplates?: DeploymentConfiguration["templates"];
 	showDeploymentStatus?: boolean;
 	/**
 	 * 提交失败时页面顶部 danger 提示的文案（由提交页按服务端错误给出）。表单在顶部只放这一条提示；
@@ -1490,10 +1491,13 @@ export function AgentApplicationForm(props: AgentApplicationFormProps) {
 							setTemplateMenuOpen(open && !templateSelectUnavailable)
 						}
 						value={templateId}
-						// 显示名按部署登记取；部署选项读取失败（没有登记内容可查）时按 M1 标准模板的显示名映射，
-						// 查不到时为「标准模板」，不回退原始模板 ID（#3291 N9-2-01、#3389 N13-08）。
+						// 重读失败时只沿用已选模板的显示名；申请仍按当前部署配置校验。
 						itemToStringLabel={(value) =>
-							templateNameLookup(deployment.templates)(String(value)) ??
+							templateNameLookup(
+								deploymentUnreadable
+									? props.lastReadTemplates
+									: deployment.templates,
+							)(String(value)) ??
 							(staleTemplate
 								? removedTemplateLabel
 								: templateDisplayName(

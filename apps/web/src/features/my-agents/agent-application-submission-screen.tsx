@@ -44,6 +44,7 @@ type AgentApplicationSubmissionScreenProps =
 			submitting: boolean;
 			onRefreshDeploymentConfiguration?: () => void;
 			deploymentConfigurationRetryable?: boolean;
+			lastReadTemplates?: DeploymentConfiguration["templates"];
 			/** 最近一次读到的模型目录端点：部署选项读取失败时只用于显示名称（#3418 N14-06）。 */
 			lastReadModelEndpoints?: readonly DeploymentModelEndpointProjectionV2[];
 			refreshingDeploymentConfiguration?: boolean;
@@ -66,6 +67,7 @@ type AgentApplicationSubmissionScreenProps =
 			submitting: boolean;
 			onRefreshDeploymentConfiguration?: () => void;
 			deploymentConfigurationRetryable?: boolean;
+			lastReadTemplates?: DeploymentConfiguration["templates"];
 			/** 最近一次读到的模型目录端点：部署选项读取失败时只用于显示名称（#3418 N14-06）。 */
 			lastReadModelEndpoints?: readonly DeploymentModelEndpointProjectionV2[];
 			refreshingDeploymentConfiguration?: boolean;

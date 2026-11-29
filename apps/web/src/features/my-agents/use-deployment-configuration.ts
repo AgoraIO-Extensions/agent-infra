@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useReducer, useRef } from "react";
 
 import { retainContent } from "../background-read.js";
 import {
@@ -40,5 +41,39 @@ export function useShownDeploymentConfiguration(version: 2 | 3 = 2) {
 				updatedAt: query.isError ? query.errorUpdatedAt : query.dataUpdatedAt,
 			})
 		: current;
-	return { query, shown };
+	const refreshAt =
+		current?.kind === "ready" ? current.browserRefreshAt : undefined;
+	const nextRefresh = useRef(0);
+	const [, renderAtExpiry] = useReducer((value: number) => value + 1, 0);
+	const { refetch } = query;
+	useEffect(() => {
+		if (refreshAt === undefined) return;
+		let timer: number;
+		function refreshWhenDue() {
+			const delay = Math.max(0, nextRefresh.current - Date.now());
+			if (delay > 0) {
+				timer = window.setTimeout(refreshWhenDue, delay);
+				return;
+			}
+			// A short or already elapsed lifetime must not cause a refetch loop.
+			nextRefresh.current = Date.now() + 5_000;
+			void refetch({ cancelRefetch: false });
+		}
+		function expire(deadline: number) {
+			const remaining = deadline - Date.now();
+			if (remaining > 0) {
+				timer = window.setTimeout(
+					() => expire(deadline),
+					Math.min(remaining, 2_147_483_647),
+				);
+				return;
+			}
+			renderAtExpiry();
+			refreshWhenDue();
+		}
+		expire(refreshAt);
+		return () => window.clearTimeout(timer);
+	}, [refreshAt, refetch]);
+
+	return { query, shown, current };
 }
