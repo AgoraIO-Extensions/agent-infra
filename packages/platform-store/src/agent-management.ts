@@ -2099,7 +2099,7 @@ const applicationSelection = {
 	status: agentApplications.status,
 	revision: agentApplications.managementRevision,
 	approvalRevision: agentApplications.approvalRevision,
-	serviceAvailability: projectedServiceAvailability,
+	serviceAvailability: agentApplications.serviceAvailability,
 	desiredState: agentApplications.desiredState,
 	workloadRevision: agentApplications.workloadRevision,
 	fence: agentApplications.fence,
