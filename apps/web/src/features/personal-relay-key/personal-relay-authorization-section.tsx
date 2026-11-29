@@ -4,6 +4,7 @@ import {
 } from "@agent-infra/contracts/pilot";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import {
@@ -39,8 +40,12 @@ function ReadFailure({
 }) {
 	const expired = error.message === "401";
 	return (
-		<p role="alert">
-			{expired ? "登录状态已失效，请重新登录后再试。" : `无法读取${subject}。`}
+		<Alert role="alert" tone="danger">
+			<AlertDescription>
+				{expired
+					? "登录状态已失效，请重新登录后再试。"
+					: `无法读取${subject}。`}
+			</AlertDescription>
 			<Button
 				variant="outline"
 				onClick={async () => {
@@ -54,7 +59,7 @@ function ReadFailure({
 			>
 				{expired && onSessionExpired ? "重新登录" : `重新读取${subject}`}
 			</Button>
-		</p>
+		</Alert>
 	);
 }
 
@@ -255,7 +260,13 @@ function ServiceSelection({
 			>
 				保存授权选择
 			</Button>
-			{save.isError && <p role="alert">保存未完成，请核对当前授权后再试。</p>}
+			{save.isError && (
+				<Alert role="alert" tone="danger">
+					<AlertDescription>
+						保存未完成，请核对当前授权后再试。
+					</AlertDescription>
+				</Alert>
+			)}
 		</>
 	);
 }
