@@ -73,6 +73,7 @@ async function limitRetainedProfile(root: string, maximum: number) {
  */
 export function createSessionBrowserExecutionContextV1(input: {
 	readonly sandboxRoot: string;
+	readonly assertReleaseCurrent?: () => void;
 	readonly readOnlyWeb?: true;
 	readonly capability: BrowserCapabilityAvailableV1;
 	readonly binding: SessionBrowserExecutionBindingV1;
@@ -87,6 +88,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 		throw new Error("RUNTIME_BROWSER_CAPABILITY_VERSION_MISMATCH");
 	const session = createChromiumBrowserSessionControllerV1({
 		sandboxRoot: input.sandboxRoot,
+		assertReleaseCurrent: input.assertReleaseCurrent,
 		readOnlyWeb: input.readOnlyWeb,
 		binding: {
 			agentId: input.binding.agentId,
@@ -179,8 +181,12 @@ export function createSessionBrowserExecutionContextV1(input: {
 			await preparing;
 			bounded.throwIfAborted();
 			if (closing) throw new Error("RUNTIME_BROWSER_SESSION_CLOSED");
-			revalidate?.();
-			return execute(request, bounded, revalidate, files);
+			const check = () => {
+				input.assertReleaseCurrent?.();
+				revalidate?.();
+			};
+			check();
+			return execute(request, bounded, check, files);
 		},
 		close,
 	};

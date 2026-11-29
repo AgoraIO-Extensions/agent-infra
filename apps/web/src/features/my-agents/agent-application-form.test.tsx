@@ -15,6 +15,7 @@ import {
 	directorySearchResponse,
 } from "../directory-test-fixtures.js";
 import { AgentApplicationForm as AgentApplicationFormView } from "./agent-application-form.js";
+import type { DeploymentConfiguration } from "./deployment-configuration.js";
 import {
 	pendingApplication as basePendingApplication,
 	deploymentConfiguration,
@@ -34,7 +35,7 @@ const digest = `sha256:${"a".repeat(64)}`;
 
 type FormTestProps<T> = T extends unknown
 	? Omit<T, "deploymentConfiguration"> & {
-			deploymentConfiguration?: DeploymentConfigurationProjectionV2;
+			deploymentConfiguration?: DeploymentConfiguration;
 		}
 	: never;
 
@@ -2524,6 +2525,79 @@ resources:
 		within(screen.getByRole("list", { name: "模板就绪状态" }))
 			.getAllByRole("listitem")
 			.map((item) => item.textContent);
+	it("shows browser operations and the affected check independently of application eligibility", () => {
+		const deployment = deploymentWithReadiness({
+			state: "failed",
+			revision: "codex-r1",
+		});
+		render(
+			<AgentApplicationForm
+				mode="create"
+				deploymentConfiguration={{
+					...deployment,
+					schemaVersion: 3,
+					templates: [
+						{
+							...at(deployment.templates, 0),
+							browser: {
+								status: "available",
+								operations: ["observe", "files"],
+							},
+						},
+						{
+							...at(deployment.templates, 1),
+							browser: {
+								status: "probe_failed",
+								reason: "blocked",
+								check: "handoff",
+							},
+						},
+					],
+				}}
+				onSubmit={vi.fn()}
+				submitting={false}
+			/>,
+		);
+		expect(readinessItems()).toEqual([
+			"Codex：验证失败，暂不可申请。浏览器可用 · 页面观察、文件",
+			"Claude：可申请浏览器探测失败 · 验收受阻（用户接管）",
+		]);
+		choose("标准模板", "Claude");
+		expect(
+			screen.getByRole("combobox", { name: "标准模板" }).textContent,
+		).toContain("Claude");
+	});
+
+	it("identifies an older directory without browser evidence", () => {
+		render(
+			<AgentApplicationForm
+				mode="create"
+				onSubmit={vi.fn()}
+				submitting={false}
+			/>,
+		);
+		expect(screen.getByText("当前部署目录未提供浏览器状态。")).toBeTruthy();
+	});
+	it("keeps a verified browser result visible when the model catalog is unreadable", () => {
+		render(
+			<AgentApplicationForm
+				mode="create"
+				deploymentConfiguration={{
+					...unreadableDeployment,
+					schemaVersion: 3,
+					templates: [
+						{
+							...at(deploymentConfiguration.templates, 0),
+							browser: { status: "available", operations: ["navigate"] },
+						},
+					],
+				}}
+				onSubmit={vi.fn()}
+				submitting={false}
+			/>,
+		);
+		expect(screen.getByText("浏览器可用 · 导航")).toBeTruthy();
+	});
 	const templateError = () =>
 		document.getElementById("application-template-id-error")?.textContent ??
 		null;

@@ -115,6 +115,8 @@ export interface RuntimeNativeMetadataReaderV2 {
 /** Verified Browser binding supplied only for one Runtime execution. */
 export interface RuntimeBrowserExecutionContextV1 {
 	readonly capabilityVersion: number;
+	/** Recheck the admitted release before starting a Browser operation. */
+	readonly assertReleaseCurrent?: () => void;
 	/** Verified Runtime principal for this request; never durable Browser state. */
 	readonly principal?: RuntimePrincipalV1;
 	readonly binding: {

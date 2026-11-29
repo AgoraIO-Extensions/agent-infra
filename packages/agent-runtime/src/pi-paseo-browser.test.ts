@@ -360,7 +360,7 @@ it.each([
 	35_000,
 );
 
-it("Pi publishes a bounded request and resumes on the same page after owner return", async () => {
+it("Pi reads the original handoff result when the release expires during takeover", async () => {
 	const binding = {
 		...browserConformanceBinding,
 		imageDigest: browserConformanceCapability.provenance.imageDigest,
@@ -382,6 +382,8 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 	});
 	const phases: string[] = [];
 	const recordBrowserEvent = vi.fn();
+	let releaseExpired = false;
+	const markUnknown = vi.fn();
 	let releasePage!: () => void;
 	const previousPage = new Promise<void>((resolve) => {
 		releasePage = resolve;
@@ -414,8 +416,12 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 				phases.push(fact.phase);
 			},
 			recordBrowserEvent,
+			markUnknown,
 			browser: {
 				binding,
+				assertReleaseCurrent: () => {
+					if (releaseExpired) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+				},
 				capabilityVersion: browserConformanceCapability.capabilityVersion,
 				executeTool,
 				handoff: {
@@ -488,6 +494,7 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 		expect(paused.isError).toBe(true);
 		expect(executeTool).toHaveBeenCalledOnce();
 		page.pageRevision++;
+		releaseExpired = true;
 		controller.returnToAgent({
 			...owner,
 			runtime: { ...runtime, pageRevision: 8 },
@@ -498,6 +505,12 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 			{ type: "text", text: JSON.stringify({ status: "completed", page }) },
 		]);
 		expect(phases.at(-1)).toBe("completed");
+		expect(markUnknown).not.toHaveBeenCalled();
+		expect(
+			(await client.callTool({ name: "browser_observe", arguments: page }))
+				.isError,
+		).toBe(true);
+		expect(executeTool).toHaveBeenCalledOnce();
 	} finally {
 		await client.close();
 		await gateway.close();
@@ -506,6 +519,7 @@ it("Pi publishes a bounded request and resumes on the same page after owner retu
 
 it.each([
 	"revoked grant",
+	"revoked browser release",
 	"stale probe",
 	"unconfirmed reply",
 	"live policy denial",
@@ -518,6 +532,7 @@ it.each([
 		let current: typeof browserConformanceCapability | undefined =
 			browserConformanceCapability;
 		let revoked = false;
+		let releaseCurrent = true;
 		const markUnknown = vi.fn();
 		const closeBrowser = vi.fn();
 		const executeTool = vi.fn(
@@ -557,6 +572,7 @@ it.each([
 					if (fact.failureCode) failures.push(fact.failureCode);
 					if (fact.phase === "started") {
 						if (boundary === "revoked grant") revoked = true;
+						if (boundary === "revoked browser release") releaseCurrent = false;
 						if (boundary === "stale probe") current = undefined;
 					}
 				},
@@ -568,6 +584,10 @@ it.each([
 					capabilityVersion: browserConformanceCapability.capabilityVersion,
 					executeTool,
 					observedSideEffect: () => false,
+					assertReleaseCurrent() {
+						if (!releaseCurrent)
+							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					},
 					close: closeBrowser,
 				},
 			},
@@ -630,13 +650,16 @@ it.each([
 	},
 );
 
-it.each([true, false])(
-	"reports the proven upload outcome when only selected locally=%s",
-	async (selected) => {
+it.each(["selected", "confirmed", "cancelled"] as const)(
+	"reports the original %s upload decision after release expiry",
+	async (decision) => {
 		const binding = {
 			...browserConformanceBinding,
 			imageDigest: browserConformanceCapability.provenance.imageDigest,
 		};
+		let releaseExpired = false;
+		const markUnknown = vi.fn();
+		const recordOperationFact = vi.fn();
 		const gateway = await openPiPaseoBrowser(
 			{
 				directory: "/test",
@@ -650,11 +673,15 @@ it.each([true, false])(
 				},
 				admit: vi.fn(),
 				update: vi.fn(),
-				recordOperationFact: vi.fn(),
+				recordOperationFact,
+				markUnknown,
 				recordBrowserEvent: vi.fn(),
 				browserFiles: { readUpload: vi.fn(), publish: vi.fn() },
 				browser: {
 					binding,
+					assertReleaseCurrent: () => {
+						if (releaseExpired) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					},
 					capabilityVersion: browserConformanceCapability.capabilityVersion,
 					executeTool: async ({
 						actionId,
@@ -689,11 +716,19 @@ it.each([true, false])(
 						},
 					}),
 				},
-				waitForBrowserDecision: async ({ binding }) => ({
-					...binding,
-					phase: "completed",
-					...(selected ? { fileSelectedLocally: true as const } : {}),
-				}),
+				waitForBrowserDecision: async ({ binding }) => {
+					releaseExpired = true;
+					return {
+						...binding,
+						phase: "completed",
+						...(decision === "cancelled" && {
+							failureCode: "BROWSER_SIDE_EFFECT_CANCELLED",
+						}),
+						...(decision === "selected" && {
+							fileSelectedLocally: true as const,
+						}),
+					};
+				},
 			},
 			() => browserConformanceCapability,
 			async () => ({ revalidate: vi.fn() }),
@@ -720,13 +755,23 @@ it.each([true, false])(
 					attachmentRef: ".agent-infra/attachments/sample/notes.txt",
 				},
 			});
-			expect(result.isError).toBeFalsy();
+			expect(result.isError).toBe(decision === "cancelled");
+			expect(markUnknown).not.toHaveBeenCalled();
+			expect(recordOperationFact).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					phase: "completed",
+					toolId: "browser:prepare_submission",
+				}),
+			);
 			expect(result.content).toEqual([
 				{
 					type: "text",
-					text: selected
-						? "文件已选入当前表单。请观察页面，并在提交表单前请求用户确认。"
-						: "网页提交已核实",
+					text:
+						decision === "cancelled"
+							? "BROWSER_EXECUTION_FAILED"
+							: decision === "selected"
+								? "文件已选入当前表单。请观察页面，并在提交表单前请求用户确认。"
+								: "网页提交已核实",
 				},
 			]);
 		} finally {

@@ -91,6 +91,7 @@ export interface ProductionPlatformApiInputV1
 		DeploymentAdmissionInputV1,
 		"currentIdentity" | "currentApiPrincipal"
 	> {
+	readonly readDeploymentBrowsers?: import("@agent-infra/model-catalog").ReadDeploymentBrowsers;
 	/** Model reads on the committed single-Agent source, bound by the installed manual release. */
 	readonly committedModelBinding?: ReadCommittedModelBindingV1;
 	/** Deployment-owned operations configuration for the administrator resource projection. */
@@ -869,6 +870,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 		deploymentConfiguration: {
 			identity: input.identity,
 			read: deploymentConfiguration,
+			readBrowsers: input.readDeploymentBrowsers,
 		},
 		presentAgent: {
 			create: ({ configurationQuery }) =>

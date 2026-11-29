@@ -938,6 +938,9 @@ it("reopens the signed original Session for receipt queries and keeps submission
 			expect(context.browser?.binding).toEqual(binding);
 			expect(context.browser?.principal).toEqual(base.principal);
 			expect(req.binding).toEqual(target);
+			expect(context.browser?.executeTool).toBeUndefined();
+			expect(context.browser?.executeSideEffect).toBeUndefined();
+			expect(context.browser?.handoff).toBeUndefined();
 			return {
 				actionId: target.actionId,
 				operationRef: target.operationRef,
@@ -952,6 +955,13 @@ it("reopens the signed original Session for receipt queries and keeps submission
 	});
 	const host = await f.reopen();
 	current(host);
+	const snapshot = (host as unknown as { browserExecutionContext: object })
+		.browserExecutionContext;
+	Object.assign(snapshot, {
+		authorizeRelease: () => {
+			throw new Error("expired release");
+		},
+	});
 	const call = (verifyOnly: boolean) => {
 		const request = signV3Fixture(
 			{
@@ -983,6 +993,138 @@ it("reopens the signed original Session for receipt queries and keeps submission
 	expect(dispatch).not.toHaveBeenCalled();
 	expect(factory).toHaveBeenCalledTimes(2);
 	expect(close).toHaveBeenCalledTimes(1);
+});
+
+it("rechecks the release on an existing execution while keeping its cleanup controls usable", async () => {
+	const runTool = vi.fn();
+	const confirm = vi.fn();
+	const controls = {
+		request: vi.fn(),
+		takeOver: vi.fn(),
+		returnToAgent: vi.fn(),
+		revoke: vi.fn(),
+		snapshot: vi.fn(),
+	};
+	const f = await setup(undefined, (input) => ({
+		...input,
+		executeTool: runTool,
+		executeSideEffect: confirm,
+		handoff: {
+			controller: controls as unknown as NonNullable<
+				RuntimeBrowserExecutionContextV1["handoff"]
+			>["controller"],
+		},
+	}));
+	let available = true;
+	const authorizeRelease = vi.fn((principal) => {
+		if (!available || principal?.id !== "alice")
+			throw new Error("release unavailable");
+	});
+	const binding = {
+		agentId: "agent-1",
+		conversationId: "conversation-1",
+		sessionGeneration: 1,
+		resourceFence: 1,
+		workloadRevision: 4,
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	};
+	Object.assign(f.host, {
+		browserExecutionContext: {
+			binding,
+			capabilityVersion: 1,
+			authorizeRelease,
+		},
+	});
+	const original = f.driver.execute.bind(f.driver);
+	let active: RuntimeBrowserExecutionContextV1 | undefined;
+	vi.spyOn(f.driver, "execute").mockImplementation((command, context) => {
+		active = context?.browser;
+		return original(command, context);
+	});
+	await f.host.submitTurnV4(f.transport);
+	const signal = new AbortController().signal;
+	const browser = active as RuntimeBrowserExecutionContextV1;
+	const action = {
+		arguments: {},
+		actionId: "action-1",
+		operationRef: "op-1",
+		attemptRef: "attempt-1",
+		binding: {
+			...binding,
+			executionId: "execution-1",
+			pageRevision: 1,
+			capabilityVersion: 1,
+		},
+	};
+	const side = {
+		...action.binding,
+		actionId: action.actionId,
+		confirmationId: "confirm-1",
+		operationRef: action.operationRef,
+		attemptRef: action.attemptRef,
+	};
+	const runtime = {
+		...action.binding,
+		subjectId: "alice",
+		authorized: true,
+		browserAlive: true,
+	};
+	const operator = {
+		handoffId: "handoff-1",
+		operatorId: "alice",
+		subjectId: "alice",
+		runtime,
+	};
+	const tools = [
+		"browser_navigate",
+		"browser_observe",
+		"browser_interact",
+		"browser_files",
+	];
+	for (const tool of tools)
+		await browser.executeTool?.({ ...action, tool }, signal);
+	browser.handoff?.controller.request("login", runtime);
+	browser.handoff?.controller.takeOver(operator);
+	await browser.executeSideEffect?.(
+		{ command: "confirm", binding: side },
+		signal,
+	);
+	available = false;
+	for (const tool of tools)
+		expect(() => browser.executeTool?.({ ...action, tool }, signal)).toThrow(
+			"release unavailable",
+		);
+	expect(() => browser.handoff?.controller.request("login", runtime)).toThrow(
+		"release unavailable",
+	);
+	expect(() => browser.handoff?.controller.takeOver(operator)).toThrow(
+		"release unavailable",
+	);
+	expect(() =>
+		browser.executeSideEffect?.({ command: "confirm", binding: side }, signal),
+	).toThrow("release unavailable");
+	expect(runTool).toHaveBeenCalledTimes(tools.length);
+	expect(controls.request).toHaveBeenCalledTimes(1);
+	expect(controls.takeOver).toHaveBeenCalledTimes(1);
+	await browser.executeSideEffect?.(
+		{ command: "cancel", binding: side },
+		signal,
+	);
+	await browser.executeSideEffect?.(
+		{ command: "reject", binding: side },
+		signal,
+	);
+	expect(confirm.mock.calls.map(([command]) => command.command)).toEqual([
+		"confirm",
+		"cancel",
+		"reject",
+	]);
+	browser.handoff?.controller.returnToAgent(operator);
+	browser.handoff?.controller.revoke();
+	browser.handoff?.controller.snapshot();
+	expect(controls.returnToAgent).toHaveBeenCalledOnce();
+	expect(controls.revoke).toHaveBeenCalledOnce();
+	expect(controls.snapshot).toHaveBeenCalledOnce();
 });
 
 it("strips a preconfigured principal when no Browser factory is installed", async () => {
