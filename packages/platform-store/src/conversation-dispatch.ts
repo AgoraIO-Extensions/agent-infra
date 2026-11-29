@@ -28,6 +28,11 @@ import {
 	type TaskUserDirectoryV1,
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import {
+	browserReceiptRequired,
+	canRecoverBrowserReceipt,
+	readBrowserSideEffect,
+} from "./conversation-browser-receipt.js";
 import { claimWork } from "./conversation-dispatch-claim.js";
 import {
 	type Client,
@@ -512,7 +517,8 @@ export class PostgresConversationDispatchStoreV1
 					event.binding.conversationId !== input.claim.conversationId ||
 					event.binding.executionId !== input.claim.executionId ||
 					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					event.binding.resourceFence !==
+						state.conversation.sandboxResourceFence
 				)
 					return null;
 				return {
@@ -536,42 +542,37 @@ export class PostgresConversationDispatchStoreV1
 	async readBrowserSideEffectBinding(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly confirmationId: string;
-	}): Promise<unknown | null> {
-		if (input.claim.operation !== "conversation.browser.handoff.v1")
+	}): ReturnType<
+		NonNullable<ConversationDispatchStorePortV1["readBrowserSideEffectBinding"]>
+	> {
+		const command = input.claim.browserHandoff;
+		if (
+			input.claim.operation !== "conversation.browser.handoff.v1" ||
+			!command ||
+			!("confirmationId" in command) ||
+			command.confirmationId !== input.confirmationId
+		)
 			return null;
 		return databaseOperation(() =>
 			this.#client.begin(async (transaction) => {
 				const state = await ownedState(transaction, input.claim, true);
-				if (!state) return null;
-				const [row] = await transaction<{ event_payload: unknown }[]>`
-					select event_payload
-					from platform.conversation_events
-					where conversation_id = ${input.claim.conversationId}
-						and execution_id = ${input.claim.executionId}
-						and event_type = 'browser.side_effect'
-						and event_payload->>'confirmationId' = ${input.confirmationId}
-					order by conversation_cursor desc, event_id desc
-					limit 1
-				`;
-				if (!row) return null;
-				let event: ReturnType<typeof parseConversationPersistedEventPayloadV1>;
-				try {
-					event = parseConversationPersistedEventPayloadV1(row.event_payload);
-				} catch {
-					return null;
-				}
 				if (
-					event.type !== "browser.side_effect" ||
-					event.confirmationId !== input.confirmationId ||
-					event.binding.subjectId !== input.claim.actorId ||
-					event.binding.agentId !== input.claim.agentId ||
-					event.binding.conversationId !== input.claim.conversationId ||
-					event.binding.executionId !== input.claim.executionId ||
-					event.binding.sessionGeneration !== input.claim.sessionGeneration ||
-					event.binding.resourceFence !== input.claim.executionDeliveryFence
+					!state ||
+					state.conversation.host_session_ref !== input.claim.hostSessionRef
 				)
 					return null;
-				return event;
+				const original = await readBrowserSideEffect(
+					transaction,
+					state,
+					input.confirmationId,
+				);
+				if (!original) return null;
+				if (
+					browserReceiptRequired(state, command) &&
+					!canRecoverBrowserReceipt(state, original)
+				)
+					return null;
+				return original;
 			}),
 		);
 	}

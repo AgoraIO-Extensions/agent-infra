@@ -30,7 +30,10 @@ import { BrowserActivityCard } from "./browser-activity-card.js";
 import {
 	type BrowserCard,
 	type BrowserCardCommand,
+	browserEventsForExecution,
 	selectBrowserCard,
+	validBrowserHandoffEvent,
+	validBrowserSideEffectEvent,
 } from "./browser-card.js";
 import {
 	type CapabilityInvocation,
@@ -827,17 +830,27 @@ export function ActiveConversation({
 	// 有浏览器活动（请求、接管、执行中与终态），卡片移到会话时间线末尾，不会被折叠隐藏（NI-83）。
 	// 空闲只取决于当前 Execution 有没有浏览器事件，与时间无关，两处判断不会错开。
 	const browserCapability = agent.capabilities.browser;
-	const browserAvailable = browserCapability?.status === "available";
-	const browserCard =
-		browserCapability === undefined
-			? undefined
-			: selectBrowserCard({
-					events: timeline.events,
-					conversationId,
-					executionId: latestExecution,
-					browserAvailable,
-					now: Date.now(),
-				});
+	const sessionBrowserRequest = browserEventsForExecution(
+		timeline.events,
+		conversationId,
+		latestExecution,
+	).some(
+		(event) =>
+			((event.type === "browser.handoff" && validBrowserHandoffEvent(event)) ||
+				(event.type === "browser.side_effect" &&
+					validBrowserSideEffectEvent(event))) &&
+			event.payload.binding.subjectId === session?.user.userId &&
+			event.payload.binding.agentId === agentId,
+	);
+	const browserAvailable =
+		browserCapability?.status === "available" || sessionBrowserRequest;
+	const browserCard = selectBrowserCard({
+		events: timeline.events,
+		conversationId,
+		executionId: latestExecution,
+		browserAvailable,
+		now: Date.now(),
+	});
 	const browserIdle = browserCard?.phase === "idle";
 	const browserStage = browserCardStage(browserCard);
 	// G5-04：「接管浏览器」「交还给 Agent」「允许这次操作」「拒绝」「停止接管」受理并回读到下一阶段后，
@@ -1141,9 +1154,7 @@ export function ActiveConversation({
 									</div>
 								)}
 								{/* 有活动的浏览器卡在时间线末尾，不放进可收起的上下文条（NI-83）；空闲时不渲染。 */}
-								{browserCapability && (
-									<BrowserActivityCard {...browserCardProps} />
-								)}
+								{browserCard && <BrowserActivityCard {...browserCardProps} />}
 							</>
 						}
 					/>

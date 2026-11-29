@@ -1,8 +1,12 @@
+import { existsSync } from "node:fs";
+import { chromium } from "playwright-core";
 import { describe, expect, it } from "vitest";
+import { browserConformanceCapability } from "./browser-conformance.test-support.js";
 import {
 	type BrowserHandoffRuntimeSnapshotV1,
 	createBrowserHandoffControllerV1,
 } from "./browser-handoff.ts";
+import { createBrowserObserveControllerV1 } from "./browser-observe.js";
 
 const capability = {
 	capabilityVersion: 1,
@@ -39,6 +43,71 @@ const runtime: BrowserHandoffRuntimeSnapshotV1 = {
 };
 
 describe("Browser handoff controller", () => {
+	it.runIf(existsSync(chromium.executablePath()))(
+		"revokes after the owner navigates the same Chromium tab",
+		async () => {
+			const browser = await chromium.launch({
+				executablePath: chromium.executablePath(),
+			});
+			try {
+				const context = await browser.newContext();
+				await context.route("https://example.test/**", (route) =>
+					route.fulfill({
+						contentType: "text/html",
+						body: route.request().url().endsWith("/login")
+							? '<a href="/complete">Complete synthetic login</a>'
+							: "<p>Synthetic login complete</p>",
+					}),
+				);
+				const observer = createBrowserObserveControllerV1({
+					context,
+					capability: browserConformanceCapability,
+				});
+				const first = await observer.navigate("https://example.test/login");
+				const currentPage = () =>
+					observer.listPages().find((page) => page.pageId === first.pageId);
+				const grant = {
+					...runtime,
+					capabilityVersion: browserConformanceCapability.capabilityVersion,
+					pageRevision: first.pageRevision,
+				};
+				const handoff = createBrowserHandoffControllerV1({
+					binding: grant,
+					capability: browserConformanceCapability,
+					currentPage,
+				});
+				const { handoffId } = handoff.request("login", grant);
+				handoff.takeOver({
+					handoffId,
+					subjectId: grant.subjectId,
+					operatorId: grant.subjectId,
+					runtime: grant,
+				});
+				const page = observer.activePage(first.pageId);
+				if (!page) throw new Error("Original browser page is unavailable");
+				await page
+					.getByRole("link", { name: "Complete synthetic login" })
+					.click();
+				expect(await page.textContent("p")).toBe("Synthetic login complete");
+				expect(currentPage()?.pageRevision).toBeGreaterThan(first.pageRevision);
+				expect(handoff.revokeRequest(handoffId, grant)).toMatchObject({
+					handoffId,
+					status: "revoked",
+				});
+				expect(() =>
+					handoff.assertOperator({
+						handoffId,
+						operatorId: grant.subjectId,
+						runtime: grant,
+					}),
+				).toThrow("BROWSER_HANDOFF_NOT_ACTIVE");
+			} finally {
+				await browser.close();
+			}
+		},
+		20_000,
+	);
+
 	it("pauses Agent access, binds takeover to the current subject, and returns safely", () => {
 		const controller = createBrowserHandoffControllerV1({
 			binding,
@@ -86,6 +155,50 @@ describe("Browser handoff controller", () => {
 		expect(completed.status).toBe("completed");
 		expect(controller.isAgentPaused()).toBe(false);
 		expect(controller.agentObservation()).toEqual({ status: "available" });
+	});
+
+	it("keeps the original live page through manual navigation and wakes the waiting tool", async () => {
+		let page = { pageId: "original", pageRevision: 8 };
+		const controller = createBrowserHandoffControllerV1({
+			binding,
+			capability,
+			currentPage: () => page,
+		});
+		const grant = { ...runtime, pageRevision: 8 };
+		const requested = controller.request("human_judgment", grant);
+		const done = controller.waitForReturn(
+			requested.handoffId,
+			new AbortController().signal,
+		);
+		const owner = {
+			handoffId: requested.handoffId,
+			operatorId: binding.subjectId,
+			runtime: grant,
+		};
+		expect(() => controller.assertOperator(owner)).toThrow(
+			"BROWSER_HANDOFF_NOT_ACTIVE",
+		);
+		controller.takeOver({ ...owner, subjectId: binding.subjectId });
+		expect(() =>
+			controller.assertOperator({ ...owner, operatorId: "someone-else" }),
+		).toThrow("BROWSER_HANDOFF_OPERATOR_DENIED");
+		page = { pageId: "other", pageRevision: 8 };
+		expect(() => controller.assertOperator(owner)).toThrow(
+			"BROWSER_HANDOFF_PAGE_REVISION_STALE",
+		);
+		page = { pageId: "original", pageRevision: 9 };
+		controller.assertOperator({
+			...owner,
+			runtime: { ...grant, pageRevision: 9 },
+		});
+		controller.returnToAgent({
+			...owner,
+			runtime: { ...grant, pageRevision: 9 },
+		});
+		await expect(done).resolves.toMatchObject({
+			handoffId: requested.handoffId,
+			status: "completed",
+		});
 	});
 
 	it("turns stale return, expiry, and browser crash into non-runnable terminal states", () => {

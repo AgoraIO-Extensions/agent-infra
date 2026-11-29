@@ -7,6 +7,8 @@ import { probeRuntimeBrowserCapabilityV1 } from "./browser-capability-probe.js";
 
 const f = vi.hoisted(() => ({
 	acquire: vi.fn(),
+	managerOptions: vi.fn(),
+	sessionOptions: vi.fn(),
 	close: vi.fn(),
 	route: vi.fn(),
 	navigate: vi.fn(),
@@ -15,20 +17,23 @@ const f = vi.hoisted(() => ({
 	start: vi.fn(),
 }));
 vi.mock("@agent-infra/agent-runtime", () => ({
-	verifyChromiumInstallationV1: async () => ({
+	BROWSER_NATIVE_PROVENANCE: {
 		chromiumVersion: "153.0.8010.12",
 		playwrightVersion: "1.63.0",
-	}),
-	createChromiumBrowserContextManagerV1: () => ({
-		acquire: f.acquire,
-		close: f.close,
-	}),
-	createBrowserSessionControllerV1: () => ({
-		start: f.start,
-		navigate: f.navigate,
-		observe: f.observe,
-		act: f.act,
-	}),
+	},
+	createChromiumBrowserContextManagerV1: (options: unknown) => {
+		f.managerOptions(options);
+		return { acquire: f.acquire, close: f.close };
+	},
+	createBrowserSessionControllerV1: (options: unknown) => {
+		f.sessionOptions(options);
+		return {
+			start: f.start,
+			navigate: f.navigate,
+			observe: f.observe,
+			act: f.act,
+		};
+	},
 }));
 
 const declaration: BrowserCapabilityDeclarationV1 = {
@@ -109,6 +114,24 @@ it("returns bound evidence only after navigation, observation and the verified c
 	expect(await readdir(root)).toEqual([]);
 });
 
+it("probes Pi using its admitted origins and the serving browser launch settings", async () => {
+	await probeRuntimeBrowserCapabilityV1({
+		dataDirectory: root,
+		declaration,
+		binding,
+		signal: new AbortController().signal,
+		readOnlyWeb: true,
+	});
+	expect(f.managerOptions).toHaveBeenCalledWith(
+		expect.objectContaining({ readOnlyWeb: true }),
+	);
+	expect(f.sessionOptions).toHaveBeenCalledWith(
+		expect.objectContaining({ readOnlyWeb: true }),
+	);
+	expect(f.navigate).toHaveBeenCalledWith(declaration.policy.allowedOrigins[0]);
+	expect(f.acquire.mock.calls[0]?.[1]?.policy).toEqual(declaration.policy);
+});
+
 it("serves only the fixed probe GET in memory and aborts every other request", async () => {
 	await run();
 	const handler = f.route.mock.calls[0]?.[1];
@@ -134,7 +157,7 @@ it("serves only the fixed probe GET in memory and aborts every other request", a
 });
 
 it.each(["missing-button", "rejected-click", "unchanged-page"])(
-	"withholds evidence on %s",
+	"retains verified operations and withholds interact on %s",
 	async (failure) => {
 		if (failure === "missing-button")
 			f.observe.mockReset().mockResolvedValue({
@@ -148,7 +171,10 @@ it.each(["missing-button", "rejected-click", "unchanged-page"])(
 				text: "agent-infra-browser-readiness",
 				elements: [{ name: "Continue" }],
 			});
-		expect(await run()).toBeUndefined();
+		expect(await run()).toMatchObject({
+			operations: ["navigate", "observe"],
+			conformance: { operations: ["navigate", "observe"] },
+		});
 		expect(f.close).toHaveBeenCalled();
 		expect(await readdir(root)).toEqual([]);
 	},
@@ -199,6 +225,73 @@ it("withholds evidence without observation support", async () => {
 	).toBeUndefined();
 	expect(f.acquire).not.toHaveBeenCalled();
 });
+
+it.each([true, false])(
+	"advertises files only when Chromium reads the selected sample (%s), downloads the expected bytes and produces a PNG",
+	async (sameSample) => {
+		const readSelected = vi
+			.fn()
+			.mockResolvedValue(sameSample ? "browser file probe" : "wrong file");
+		f.acquire.mockResolvedValue({
+			pages: () => [
+				{ route: f.route, locator: () => ({ evaluate: readSelected }) },
+			],
+		});
+		f.observe.mockReset().mockResolvedValue({
+			page: initialPage,
+			text: "agent-infra-browser-readiness",
+			elements: [
+				{ name: "Select probe file" },
+				{ name: "Download probe file" },
+			],
+		});
+		f.act.mockImplementation(async ({ kind, confirmation }) => {
+			if (kind === "upload")
+				return confirmation
+					? { status: "completed", page: initialPage }
+					: { status: "rejected", confirmation: { confirmationId: "probe" } };
+			if (kind === "download")
+				return {
+					status: "completed",
+					page: initialPage,
+					artifact: { kind, bytes: Buffer.from("browser probe download\n") },
+				};
+			if (kind === "screenshot")
+				return {
+					status: "completed",
+					page: initialPage,
+					artifact: {
+						kind,
+						descriptor: { mediaType: "image/png" },
+						bytes: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+					},
+				};
+			throw new Error("unexpected probe action");
+		});
+		const evidence = await probeRuntimeBrowserCapabilityV1({
+			dataDirectory: root,
+			binding,
+			signal: new AbortController().signal,
+			declaration: {
+				...declaration,
+				operations: ["observe", "side_effects", "files"],
+				policy: {
+					...declaration.policy,
+					maxUploadBytes: 1024,
+					maxDownloadBytes: 1024,
+					maxDownloads: 1,
+				},
+			},
+		});
+		expect(evidence?.operations.includes("files")).toBe(sameSample);
+		expect(evidence?.conformance.operations).toEqual(evidence?.operations);
+		expect(f.act.mock.calls.map(([action]) => action.kind)).toEqual(
+			sameSample
+				? ["upload", "upload", "download", "screenshot"]
+				: ["upload", "upload"],
+		);
+	},
+);
 
 it("closes the context when cancellation arrives during acquisition", async () => {
 	const controller = new AbortController();

@@ -5,6 +5,7 @@ import {
 	ExecutionDetailProjectionV2Schema,
 	PersistedConversationEventV2Schema,
 } from "@agent-infra/contracts/pilot";
+import { BrowserHandoffPageResponseV1Schema } from "@agent-infra/contracts/runtime";
 import { pilotFakeScenariosV2 } from "@agent-infra/test-support/pilot";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { keepConversationStreamOpen } from "./conversation-stream";
@@ -208,10 +209,30 @@ async function openBrowserConversation(
 	} = {},
 ): Promise<Fixture> {
 	const fixture: Fixture = { posts: [], unexpected: [] };
+	let currentEvents = events;
 	await keepConversationStreamOpen(page);
 	await page.route("**/api/**", async (route) => {
 		const request = route.request();
 		const path = new URL(request.url()).pathname;
+		if (
+			request.method() === "POST" &&
+			path ===
+				`/api/v1/conversations/${conversationId}/executions/${executionId}/browser/handoffs/handoff-1/page` &&
+			request.postDataJSON().kind === "view"
+		) {
+			const latest = currentEvents.findLast(
+				(event) =>
+					event.type === "browser.handoff" &&
+					event.executionId === executionId &&
+					event.payload.handoffId === "handoff-1",
+			);
+			if (latest?.type !== "browser.handoff")
+				return route.fulfill({ status: 404 });
+			const { binding: _binding, ...record } = latest.payload;
+			return route.fulfill({
+				json: BrowserHandoffPageResponseV1Schema.parse({ record }),
+			});
+		}
 		if (request.method() === "POST") {
 			fixture.posts.push({ path, body: request.postDataJSON() });
 			if (onStop && path.endsWith("/stops")) {
@@ -286,6 +307,7 @@ async function openBrowserConversation(
 			const current = snapshot
 				? await snapshot()
 				: { events, messages: [], status: "active" as const };
+			currentEvents = current.events;
 			return route.fulfill({
 				json: ConversationDetailProjectionV2Schema.parse({
 					schemaVersion: 2,

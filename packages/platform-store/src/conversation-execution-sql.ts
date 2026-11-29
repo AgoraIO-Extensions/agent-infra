@@ -44,8 +44,8 @@ import {
 } from "./conversation-execution-records.js";
 import {
 	conversationSandboxReadBindingSql,
+	readReadySessionSandboxFence,
 	readSessionSandboxBinding,
-	readSessionSandboxReadiness,
 	readSessionSandboxResumable,
 } from "./session-sandbox.js";
 
@@ -337,7 +337,8 @@ async function sandboxReadiness(
 	readonly sandboxReady: boolean;
 	readonly sandboxResumable?: true;
 }> {
-	const sandboxReady = await readSessionSandboxReadiness(transaction, sandbox);
+	const sandboxReady =
+		(await readReadySessionSandboxFence(transaction, sandbox)) !== undefined;
 	if (sandboxReady) return { sandboxReady };
 	return (await readSessionSandboxResumable(transaction, conversationId))
 		? { sandboxReady, sandboxResumable: true }

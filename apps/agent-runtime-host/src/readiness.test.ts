@@ -94,6 +94,7 @@ async function harness(
 	probeBrowserCapability?: NonNullable<
 		RuntimeHostOptions["probeBrowserCapability"]
 	>,
+	runtimeDriverBinding?: RuntimeHostOptions["runtimeDriverBinding"],
 ) {
 	const dir = await mkdtemp(join(tmpdir(), "readiness-host-"));
 	dirs.push(dir);
@@ -103,6 +104,7 @@ async function harness(
 	const store = await FileRuntimeStore.open(join(dir, "host.json"));
 	let browserCapabilityAssembly: RuntimeBrowserCapabilityAssemblyV1 | undefined;
 	const host = await RuntimeHost.open({
+		runtimeDriverBinding,
 		store,
 		driver: Object.assign(driver, probe ? { probeReadiness: probe } : {}),
 		grantValidation: { expectedIssuer: "platform" },
@@ -407,6 +409,37 @@ describe("HTTP Workload readiness", () => {
 			expect(await discovery.json()).toMatchObject({ status: "stale" });
 		} finally {
 			clock.mockRestore();
+		}
+	});
+	it("only returns the Pi SDK browser probe for the current accepted release", async () => {
+		const h = await harness(
+			async () => caps,
+			undefined,
+			async () => browserProbe,
+			{ template: "pi", path: "paseo-sdk", adapter: "pi-paseo-sdk" },
+		);
+		for (const [validUntil, eligible] of [
+			[Date.now() + 30000, true],
+			[Date.now(), false],
+		] as const) {
+			const response = await h.app.request(
+				"/internal/runtime/v1/readiness",
+				post(
+					request(browserDeclaration, browserBinding, {
+						kind: "standard",
+						validUntil,
+					}),
+				),
+			);
+			expect(response.status).toBe(200);
+			const ready = (await response.json()) as {
+				core: string;
+				capabilities: { browser?: unknown };
+			};
+			expect(ready.core).toBe("passed");
+			expect(ready.capabilities.browser).toEqual(
+				eligible ? browserProbe : undefined,
+			);
 		}
 	});
 	it("adds deployment-owned Browser probe evidence when the Driver has no Browser field", async () => {

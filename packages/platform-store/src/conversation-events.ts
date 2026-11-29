@@ -12,6 +12,7 @@ import {
 	type ConversationOperationFactV2,
 	type ConversationPersistedEventPayloadV1,
 	type FileRecordV1,
+	isBrowserCommandEventV1,
 	isConfirmedResultFileV1,
 	isWorkspaceReferenceV1,
 	type PersistedRuntimeConversationEventV1,
@@ -69,6 +70,7 @@ interface ExecutionRow {
 	readonly runtime_configuration: unknown;
 	readonly runtime_configuration_revision: string | null;
 	readonly runtime_image_digest: string | null;
+	readonly resource_fence: string | number;
 }
 
 interface EventRow {
@@ -208,9 +210,9 @@ function eventType(value: unknown): unknown {
 
 function normalizedEvent(value: unknown): ConversationNormalizedEventV1 {
 	const type = eventType(value);
-	if (type === "browser.handoff") {
+	if (type === "browser.handoff" || type === "browser.side_effect") {
 		const parsed = parseConversationPersistedEventPayloadV1(value);
-		if (parsed.type !== "browser.handoff") return unavailable();
+		if (parsed.type !== type) return unavailable();
 		return parsed;
 	}
 	if (type === "execution.operation") {
@@ -350,10 +352,16 @@ function command(value: unknown): ConversationEventCommandV1 {
 			"occurredAt",
 			"event",
 		],
-		["transition", "dispatchLease", "operationMetadataOnly"],
+		["transition", "dispatchLease", "operationMetadataOnly", "cursorSource"],
 	);
 	if (input.schemaVersion !== 1) return unavailable();
 	const event = normalizedEvent(input.event);
+	if (
+		input.cursorSource !== undefined &&
+		(input.cursorSource !== "browser-command" ||
+			!isBrowserCommandEventV1(event))
+	)
+		unavailable();
 	if (
 		input.operationMetadataOnly !== undefined &&
 		(input.operationMetadataOnly !== true ||
@@ -390,6 +398,9 @@ function command(value: unknown): ConversationEventCommandV1 {
 		runtimeCursor: text(input.runtimeCursor),
 		occurredAt: timestamp(input.occurredAt),
 		event,
+		...(input.cursorSource === "browser-command"
+			? { cursorSource: "browser-command" as const }
+			: {}),
 		...(input.operationMetadataOnly === true
 			? { operationMetadataOnly: true as const }
 			: {}),
@@ -625,7 +636,7 @@ async function readExecution(
 		select e.execution_id, e.conversation_id, e.session_generation, e.delivery_fence,
 			e.last_event_sequence, e.agent_id, e.actor_id, e.channel_id,
 			e.model_option_id, e.reasoning_level, e.runtime_submit_protocol,
-			configuration.configuration as runtime_configuration,
+			a.resource_fence, configuration.configuration as runtime_configuration,
 			a.resource_policy->>'configurationRevision' as runtime_configuration_revision,
 			a.resource_policy->>'imageDigest' as runtime_image_digest
 		from platform.conversation_executions e
@@ -888,6 +899,19 @@ export class PostgresConversationEventTransactionV1
 				: undefined;
 			// Immutable event replay may outlive a delivery lease, never its Session binding.
 			if (!conversation || !execution) unavailable();
+			const event = persistedRequest.command.event;
+			if (
+				event.type === "browser.side_effect" &&
+				(event.binding.subjectId !== execution.actor_id ||
+					event.binding.agentId !== execution.agent_id ||
+					event.binding.conversationId !== execution.conversation_id ||
+					event.binding.executionId !== execution.execution_id ||
+					event.binding.sessionGeneration !==
+						safeInteger(execution.session_generation, 1) ||
+					event.binding.resourceFence !==
+						safeInteger(execution.resource_fence, 1))
+			)
+				unavailable();
 			const state: ConversationEventStateV1 = {
 				conversation: conversationState(conversation),
 				execution: executionState(leaseCurrent ? execution : undefined),
@@ -958,7 +982,7 @@ export class PostgresConversationEventTransactionV1
 			const updatedExecution = await transaction<{ execution_id: string }[]>`
 				update platform.conversation_executions
 				set last_event_sequence = ${plan.event.sequence},
-					last_runtime_cursor = ${plan.runtimeCursor},
+					last_runtime_cursor = ${persistedRequest.command.cursorSource === "browser-command" ? transaction`last_runtime_cursor` : plan.runtimeCursor},
 					updated_at = now()
 				where execution_id = ${plan.event.executionId}
 					and conversation_id = ${plan.event.conversationId}

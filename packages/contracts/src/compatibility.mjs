@@ -7981,7 +7981,95 @@ function normalizeNativeCapabilityLookupAddition(previous, current) {
 	return normalized;
 }
 
+// #4627 adds a single reviewed Pilot operation alongside earlier approved additions.
+function normalizeBrowserHandoffPageAddition(previous, current) {
+	const path =
+		"/api/v1/conversations/{conversationId}/executions/{executionId}/browser/handoffs/{handoffId}/page";
+	const operation = current.paths?.[path];
+	if (
+		current.openapi !== "3.1.0" ||
+		previous.openapi !== current.openapi ||
+		!isDeepStrictEqual(previous.info, current.info) ||
+		current.info?.title !== "Agent Infra Pilot Browser API" ||
+		current.info.version !== "1.0.0" ||
+		previous.paths?.[path] !== undefined ||
+		!operation ||
+		sandboxDigest(operation) !==
+			"8a6c3a33e4ab3edd1f7cd360e038cd24ff7da25d102c8bd090849a6d98d11864"
+	)
+		return current;
+	const paths = { ...current.paths };
+	delete paths[path];
+	return { ...current, paths };
+}
+
+// #4627/#4628 add scoped controls to existing Runtime V3 operations.
+function isSessionBrowserControlAddition(previous, current) {
+	if (
+		current.openapi !== "3.1.0" ||
+		previous.openapi !== current.openapi ||
+		!isDeepStrictEqual(previous.info, current.info) ||
+		current.info?.title !== "Agent Infra RuntimeHost Contract" ||
+		current.info.version !== "3.0.0"
+	)
+		return false;
+	const schemas = { ...current.components?.schemas };
+	for (const group of [
+		{
+			// The original V3 form and the page-capable form both allow legacy unscoped revoke data.
+			names: [
+				"RuntimeBrowserHandoffRequestV3",
+				"RuntimeBrowserHandoffResponseV3",
+			],
+			before: [
+				"2d05da302f1cd70368399ddd0c876349056208c691e0966cd503b143c998b6fe",
+				"c08c6b93473109c31c745d3805e1312b4cbe168cc828b2e0a629c7428e1f493b",
+			],
+			after: "67cac5d21c6ca73f21b9ebbcdb626ca0ef5cda964ace7c93bd715b6750fcd8fa",
+		},
+		{
+			// Pin the event union together with its referenced component and the optional verifyOnly command.
+			names: [
+				"RuntimeEvent",
+				"RuntimeBrowserRequestEventV2",
+				"RuntimeBrowserSideEffectConfirmationRequestV3",
+			],
+			before: [
+				"d7a0bec5aec9e7df0e817128c3b59ee4801410de8265eadf6181520bbc069f9b",
+			],
+			after: "0a308bf2b41e1d11ca556310fb36136128926d5913a48b0501a8be65070b1370",
+		},
+	]) {
+		const before = group.names.map(
+			(name) => previous.components?.schemas?.[name],
+		);
+		const after = group.names.map((name) => schemas[name]);
+		if (isDeepStrictEqual(before, after)) continue;
+		if (
+			!group.before.includes(sandboxDigest(before)) ||
+			sandboxDigest(after) !== group.after
+		)
+			return false;
+		for (const [index, name] of group.names.entries()) {
+			if (before[index] === undefined) delete schemas[name];
+			else schemas[name] = before[index];
+		}
+	}
+	return isDeepStrictEqual(previous, {
+		...current,
+		components: { ...current.components, schemas },
+	});
+}
+
 function evaluateBreakingChanges(originalPrevious, originalCurrent) {
+	const beforePage = normalizeBrowserHandoffPageAddition(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (beforePage !== originalCurrent)
+		return findBreakingChanges(originalPrevious, beforePage);
+	if (isSessionBrowserControlAddition(originalPrevious, originalCurrent))
+		return [];
 	if (
 		originalPrevious.info?.title === "Agent Infra Pilot Browser Audit API" &&
 		originalCurrent.info?.title === originalPrevious.info.title &&
