@@ -92,6 +92,10 @@ if (args[0] === "buildx" && args[1] === "build") {
   process.exit(0);
 }
 if (args[0] === "image" && args[1] === "inspect") {
+  if (args.some((arg) => arg.includes(".Config.Labels")) && args.some((arg) => arg.includes("runtime.manifest"))) {
+    console.log(JSON.stringify({ schemaVersion: 1, interactionMode: "platform-adapter", protocol: "acp", service: { port: 3003 }, health: { path: "/healthz" }, capabilities: { modelSelection: true, attachments: true, resultFiles: true, connection: false, supplementaryInstruction: false } }));
+    process.exit(0);
+  }
   if (args.includes("{{json .}}")) {
     const template = /\\/agent-runtime-(codex|claude|opencode|pi):/.exec(args.at(-1))?.[1];
     const labels = { "org.opencontainers.image.revision": process.env.FAKE_RUNTIME_SOURCE_SHA ?? "${commitSha}", "io.agora.agent.runtime.manifest": JSON.stringify({ schemaVersion: 1, interactionMode: "platform-adapter", protocol: "acp", service: { port: 3003 }, health: { path: "/healthz" }, capabilities: { modelSelection: true, attachments: true, resultFiles: true, connection: false, supplementaryInstruction: template === "codex" } }) };
