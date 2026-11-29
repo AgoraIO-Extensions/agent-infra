@@ -148,9 +148,11 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 		);
 		const tools: string[][] = [];
 		let requests = 0;
+		let exposed = false;
 		const server = createServer(async (req, res) => {
 			let body = "";
 			for await (const chunk of req) body += chunk;
+			exposed ||= body.includes(gateway.permit.token);
 			const request = JSON.parse(body);
 			tools.push((request.tools ?? []).map((t: { name: string }) => t.name));
 			const replies = [
@@ -202,28 +204,34 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 					modelProxy.modelAccess.endpoint,
 					directory,
 				);
-				const acp = await openAcpSession({
-					cwd,
-					directory,
-					update: async () => {},
-					launch: {
-						command: executable,
-						args: ["acp", "--cwd", cwd],
-						env: {
-							PATH: "/usr/bin:/bin",
-							HOME: join(directory, "home"),
-							TMPDIR: directory,
-							XDG_CONFIG_HOME: join(directory, "config"),
-							XDG_DATA_HOME: join(directory, "data"),
-							XDG_CACHE_HOME: join(directory, "cache"),
-							XDG_STATE_HOME: join(directory, "state"),
-							OPENCODE_DISABLE_PROJECT_CONFIG: "true",
-							OPENCODE_DISABLE_MODELS_FETCH: "true",
-							OPENCODE_DISABLE_AUTOUPDATE: "true",
-							OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
-						},
-					},
+				expect(config.permission).toEqual({
+					"*": "deny",
+					browser_browser_observe: "allow",
+					browser_write_report: "allow",
 				});
+				const launch = {
+					command: executable,
+					args: ["acp", "--cwd", cwd],
+					env: {
+						PATH: "/usr/bin:/bin",
+						HOME: join(directory, "home"),
+						TMPDIR: directory,
+						XDG_CONFIG_HOME: join(directory, "config"),
+						XDG_DATA_HOME: join(directory, "data"),
+						XDG_CACHE_HOME: join(directory, "cache"),
+						XDG_STATE_HOME: join(directory, "state"),
+						OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+						OPENCODE_DISABLE_MODELS_FETCH: "true",
+						OPENCODE_DISABLE_AUTOUPDATE: "true",
+						OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+					},
+				};
+				const update = async (notification: unknown) => {
+					exposed ||= JSON.stringify(notification).includes(
+						gateway.permit.token,
+					);
+				};
+				const acp = await openAcpSession({ cwd, directory, launch, update });
 				try {
 					await acp.select("anthropic/claude-opus-4-6", "high");
 					await acp.prompt("Write the report");
@@ -249,6 +257,20 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 					]);
 				} finally {
 					await acp.close();
+				}
+				// Loading the persisted native session replays the original user-visible messages.
+				const resumed = await openAcpSession({
+					cwd,
+					directory,
+					launch,
+					update,
+					nativeId: acp.nativeId,
+				});
+				try {
+					expect(resumed.nativeId).toBe(acp.nativeId);
+					expect(exposed).toBe(false);
+				} finally {
+					await resumed.close();
 				}
 			} finally {
 				await modelProxy.close();
