@@ -1,14 +1,19 @@
 name: Deploy preview
-run-name: deploy-preview | p1 | ${{ inputs.command }}
+run-name: deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}
 on:
   workflow_dispatch:
     inputs:
+      slot:
+        description: Preview slot
+        type: choice
+        options: [p1, p2, p3, p4, p5]
+        default: p1
       check_access:
         description: Check the preview identity's slot and isolation permissions
         type: boolean
         default: false
       command:
-        description: Action for p1
+        description: Preview action
         type: choice
         options: [status, deploy, accept, destroy]
         default: status
@@ -28,9 +33,18 @@ on:
         type: string
 permissions: {}
 concurrency:
-  group: ${{ inputs.command == 'status' && format('status-preview-p1-{0}', github.run_id) || 'deploy-preview-p1' }}
+  group: ${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}
   cancel-in-progress: false
 jobs:
+  unavailable:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Reject writes to a slot pending activation
+        run: |
+          echo 'Preview slot is not enabled for deployment, acceptance or destruction.' >&2
+          exit 1
   status:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.command == 'status'
     runs-on: agent-infra-deploy
@@ -70,13 +84,14 @@ jobs:
           echo "$runner_node" >> "$GITHUB_PATH"
       - name: Install kubectl
         run: bash deploy/ack/install-deploy-tools.sh kubectl
-      - name: Read p1 status or check access
+      - name: Read preview slot status or check access
         env:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PREVIEW_SLOT: ${{ inputs.slot || 'p1' }}
           PREVIEW_QUERY: ${{ inputs.check_access && 'access' || 'status' }}
         run: exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"
   prepare:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.command == 'deploy'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' && inputs.command == 'deploy'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     permissions:
@@ -121,7 +136,7 @@ jobs:
   publish_inputs:
     needs: prepare
     if: >-
-      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
       ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
       ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
@@ -143,7 +158,7 @@ jobs:
   apply:
     needs: [prepare, publish_inputs]
     if: >-
-      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
       needs.publish_inputs.result == 'success' && ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
       (((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
