@@ -2214,6 +2214,68 @@ function isTemplateBrowserReleaseDirectoryAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+function normalizeTemplateBrowserReleaseDirectoryAddition(previous, current) {
+	const path = "/api/v3/deployment/configuration";
+	const names = [
+		"DeploymentConfigurationProjectionV3",
+		"DeploymentTemplateBrowserV1",
+	];
+	if (
+		previous.paths?.[path] === undefined &&
+		current.paths?.[path] !== undefined &&
+		names.every((name) =>
+			sameValue(
+				previous.components?.schemas?.[name],
+				current.components?.schemas?.[name],
+			),
+		) &&
+		createHash("sha256")
+			.update(JSON.stringify(current.paths[path]))
+			.digest("hex") ===
+			"88512782a4a9e3bedddcfad344563a96bdc315163a01a4420887c3256e3c5af7"
+	) {
+		const normalized = structuredClone(current);
+		delete normalized.paths[path];
+		const previousSchema = previous.components?.schemas?.[names[0]];
+		const normalizedSchema = normalized.components?.schemas?.[names[0]];
+		for (const property of [
+			"multiServiceResourceCap",
+			"multiServiceResourceDefaultProfileRef",
+			"multiServiceResourceProfiles",
+			"multiServiceResourceProfilesSource",
+		]) {
+			if (
+				previousSchema?.properties?.[property] === undefined &&
+				normalizedSchema?.properties?.[property] !== undefined
+			)
+				delete normalizedSchema.properties[property];
+		}
+		return normalized;
+	}
+	if (
+		previous.paths?.[path] !== undefined ||
+		names.some((name) => previous.components?.schemas?.[name] !== undefined) ||
+		current.paths?.[path] === undefined ||
+		names.some((name) => current.components?.schemas?.[name] === undefined)
+	)
+		return current;
+	const addition = {
+		paths: { [path]: current.paths[path] },
+		schemas: Object.fromEntries(
+			names.map((name) => [name, current.components.schemas[name]]),
+		),
+	};
+	if (
+		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
+		"10e98dac8ce081c4b6fb44d8b572fed35717ee465920cf12463a5ef11f663aa0"
+	)
+		return current;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path];
+	for (const name of names) delete normalized.components.schemas[name];
+	return normalized;
+}
+
 // #796 exposes deployment-owned, credential-free choices to the Web client.
 function isDeploymentConfigurationV2OpenApiAddition(previous, current) {
 	const path = "/api/v2/deployment/configuration";
@@ -2255,17 +2317,28 @@ function isMultiServiceResourceProfileOpenApiAddition(previous, current) {
 	const normalized = structuredClone(current);
 	let changed = false;
 	const schemas = normalized.components?.schemas ?? {};
-	for (const schema of Object.values(schemas)) {
-		if (schema?.properties?.services !== undefined) {
+	for (const [name, schema] of Object.entries(schemas)) {
+		const previousSchema = previous.components?.schemas?.[name];
+		if (
+			schema?.properties?.services !== undefined &&
+			previousSchema?.properties?.services === undefined
+		) {
 			delete schema.properties.services;
 			changed = true;
 		}
-		if (schema?.properties?.multiServiceResourceCap !== undefined) {
-			delete schema.properties.multiServiceResourceCap;
-			delete schema.properties.multiServiceResourceDefaultProfileRef;
-			delete schema.properties.multiServiceResourceProfiles;
-			delete schema.properties.multiServiceResourceProfilesSource;
-			changed = true;
+		for (const property of [
+			"multiServiceResourceCap",
+			"multiServiceResourceDefaultProfileRef",
+			"multiServiceResourceProfiles",
+			"multiServiceResourceProfilesSource",
+		]) {
+			if (
+				schema?.properties?.[property] !== undefined &&
+				previousSchema?.properties?.[property] === undefined
+			) {
+				delete schema.properties[property];
+				changed = true;
+			}
 		}
 	}
 	return (
@@ -8494,6 +8567,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 		}
 		if (isA2ParallelModelConfigurationOpenApiAddition(previous, current))
 			return changes;
+		current = normalizeTemplateBrowserReleaseDirectoryAddition(previous, current);
 		if (isApplicationModelCandidates3146OpenApiAddition(previous, current)) {
 			current = structuredClone(current);
 			delete current.paths["/api/v2/agent-applications/model-candidates"];

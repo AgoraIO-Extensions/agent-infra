@@ -3543,7 +3543,16 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 	},
 } as const;
 
-export const pilotBrowserOpenApiPathsV2 = pilotBrowserHttpOpenApiPathsV2;
+const {
+	"/api/v3/deployment/configuration": pilotBrowserDeploymentConfigurationV3,
+	...pilotBrowserOpenApiPathsV2
+} = pilotBrowserHttpOpenApiPathsV2;
+
+export { pilotBrowserOpenApiPathsV2 };
+
+export const pilotBrowserOpenApiPathsV3 = {
+	"/api/v3/deployment/configuration": pilotBrowserDeploymentConfigurationV3,
+} as const;
 
 export const pilotBrowserSchemasV1 = {
 	ActionSelectionV1: ActionSelectionV1Schema,
