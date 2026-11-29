@@ -24,6 +24,10 @@ import {
 	splitNetworkPolicyVariantV1,
 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import {
+	acsRolloutBackends,
+	atomicRolloutPeerV1,
+	NetworkPolicyEnforcementError,
+	probedRuntime,
 	collectNetworkPolicyObservedV1,
 	deriveNetworkPolicyDeploymentConfigV1,
 	eciCandidateNodesV1,
@@ -311,8 +315,12 @@ export function probePlanV1({
 	config,
 	workerConfigurationSha256,
 	renderedManifest,
+	atomicPeer,
 	nodes,
 	controllers = [],
+	sessions = [],
+	liveAdmission,
+	workers,
 	variant = "internal-only",
 	port = 18080,
 	image,
@@ -339,23 +347,9 @@ export function probePlanV1({
 	const { placement } = rendered;
 	const candidates = eciCandidateNodesV1(nodes, placement.architecture);
 	if (candidates.length === 0) fail("NO_CANDIDATE_NODE");
-	const retained = controllers
-		.map(
-			(item) =>
-				item.metadata?.annotations?.[
-					"agent-infra.agora.io/agent-workload-placement"
-				],
-		)
-		.filter((record) => ["amd64", "arm64", "acs:amd64"].includes(record))
-		.map((record) => (record === "acs:amd64" ? "acs" : "eci"));
-	const computes = [...Object.values(rendered.computes), ...retained].includes(
-		"acs",
-	)
-		? rendered.computes
-		: undefined;
-	const backends = computes
-		? [...new Set([...rendered.requiredComputes, ...retained])]
-		: [undefined];
+	const workerComputes = acsRolloutBackends(rendered, workers, sessions, liveAdmission, controllers, atomicPeer);
+	const computes = workerComputes.includes("acs") ? rendered.computes : undefined;
+	const backends = computes ? workerComputes : [undefined];
 	const plans = candidates
 		.slice()
 		.sort((a, b) => a.metadata.name.localeCompare(b.metadata.name))
@@ -394,6 +388,7 @@ export function probePlanV1({
 			...(computes === undefined ? {} : { computes }),
 			workerConfigurationSha256,
 			renderedManifestSha256: sha256(renderedManifest),
+			...(atomicPeer && { atomicPeerManifestSha256: atomicPeer.renderedManifestSha256 }),
 			createdAt: new Date(now).toISOString(),
 			nodes: plans.map((plan) => plan.entry),
 		},
@@ -818,11 +813,7 @@ export function buildEvidenceV1({
 		},
 		namespace: { name: live.namespace.name, uid: live.namespace.uid },
 		enforcer: {
-			runtime: run.computes
-				? run.computes.agent === run.computes.session
-					? run.computes.agent
-					: "mixed"
-				: "eci",
+			runtime: probedRuntime(probes),
 			component: "poseidon",
 			version: "unobservable",
 		},
@@ -900,8 +891,11 @@ async function inputs(namespace) {
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 	if (!rendered) fail("RENDERED_MANIFEST_REQUIRED");
 	let renderedManifest;
+	let peerManifest;
 	try {
 		renderedManifest = readFileSync(rendered, "utf8");
+		if (process.env.ACK_ATOMIC_PEER_MANIFEST_FILE)
+			peerManifest = readFileSync(process.env.ACK_ATOMIC_PEER_MANIFEST_FILE, "utf8");
 	} catch {
 		fail("RENDERED_MANIFEST_REQUIRED");
 	}
@@ -911,7 +905,7 @@ async function inputs(namespace) {
 			renderedManifest,
 			namespace,
 		});
-	return { config, workerConfigurationSha256, renderedManifest };
+	return { config, workerConfigurationSha256, renderedManifest, atomicPeer: atomicRolloutPeerV1(peerManifest, namespace) };
 }
 
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -924,9 +918,9 @@ export async function main(argv) {
 	const kubectl = makeKubectl(namespace);
 	if (command === "render") {
 		if (existsSync(join(dir, "run.json"))) fail("RUN_EXISTS");
-		const { config, workerConfigurationSha256, renderedManifest } =
+		const { config, workerConfigurationSha256, renderedManifest, atomicPeer } =
 			await inputs(namespace);
-		const observed = collectNetworkPolicyObservedV1(namespace, kubectl);
+		const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace), false, atomicPeer);
 		const nodes = observed.nodes;
 		const plan = probePlanV1({
 			runId: option(argv, "run-id"),
@@ -934,8 +928,12 @@ export async function main(argv) {
 			config,
 			workerConfigurationSha256,
 			renderedManifest,
+			atomicPeer,
 			nodes,
 			controllers: observed.controllers,
+			workers: observed.workers,
+			sessions: observed.sessions,
+			liveAdmission: observed.liveAdmission,
 			variant: option(argv, "variant") ?? "internal-only",
 			port: Number(option(argv, "port") ?? 18080),
 			image: process.env.NP_PROBE_IMAGE,
@@ -1004,7 +1002,7 @@ export function assembleEvidenceV1({
 	dir,
 	kubectl,
 	namespace,
-	inputs: { config, workerConfigurationSha256, renderedManifest },
+	inputs: { config, workerConfigurationSha256, renderedManifest, atomicPeer },
 	clusterId,
 	validForMs,
 	now = Date.now(),
@@ -1012,10 +1010,11 @@ export function assembleEvidenceV1({
 	const run = loadRun(dir, namespace);
 	if (
 		workerConfigurationSha256 !== run.workerConfigurationSha256 ||
-		sha256(renderedManifest) !== run.renderedManifestSha256
+		sha256(renderedManifest) !== run.renderedManifestSha256 ||
+		atomicPeer?.renderedManifestSha256 !== run.atomicPeerManifestSha256
 	)
 		fail("INPUTS_CHANGED_SINCE_RENDER");
-	const observed = collectNetworkPolicyObservedV1(namespace, kubectl);
+	const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace), true, atomicPeer);
 	const nodes = eciCandidateNodesV1(observed.nodes, run.placement.architecture);
 	if (
 		!same(
@@ -1057,8 +1056,10 @@ export function assembleEvidenceV1({
 	const summary = validateNetworkPolicyEnforcementV1({
 		evidence,
 		deploymentConfig: config,
+		workerConfigurationSha256,
 		renderedManifest,
 		observed,
+		atomicPeer,
 		now,
 	});
 	const file = join(dir, "evidence.json");
@@ -1128,7 +1129,7 @@ if (
 		process.stdout.write(`${JSON.stringify(result)}\n`);
 	} catch (error) {
 		const code =
-			error instanceof NetworkPolicyProbeError
+			error instanceof NetworkPolicyProbeError || error instanceof NetworkPolicyEnforcementError
 				? error.code
 				: "UNEXPECTED_FAILURE";
 		process.stderr.write(

@@ -19,6 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
+import { preflightCapacityInputSha256 } from "../deploy/ack/preflight-results.ts";
 import {
 	acceptOutcome,
 	admissionError,
@@ -45,6 +46,8 @@ const deployScript = fileURLToPath(
 const helmSha = "a".repeat(40);
 const otherSha = "b".repeat(40);
 const sourceSha = "c".repeat(40);
+const executorSha = "d".repeat(40);
+const executorTree = "e".repeat(40);
 
 test("inputs accept only known commands, a full main commit and a rollback revision", () => {
 	assert.deepEqual(parseInputs({ DEPLOY_COMMAND: "status" }), {
@@ -347,7 +350,10 @@ function harness({
 	acceptRevision = 112,
 	postAcceptRevision,
 	standardTemplateRegistry = false,
+	networkEvidence,
+	rollbackEvidence,
 	capacity = "{}",
+	acsSession = false,
 	preflightReady = true,
 	retainedReady = true,
 	measurementFails = false,
@@ -363,6 +369,27 @@ function harness({
 	const fixture = join(root, "fixture");
 	mkdirSync(bin);
 	mkdirSync(temp);
+	const workspace = join(root, "executor-source");
+	mkdirSync(join(workspace, "deploy", "ack"), { recursive: true });
+	const yaml = join(root, "package");
+	mkdirSync(yaml);
+	writeFileSync(
+		join(yaml, "package.json"),
+		'{"name":"yaml","version":"2.8.3"}',
+	);
+	writeFileSync(
+		join(workspace, "deploy", "ack", "fetch-deploy-tool.sh"),
+		[
+			"fetch() {",
+			'  [[ "$1" == https://registry.npmmirror.com/yaml/-/yaml-2.8.3.tgz ]] || return 1',
+			'  tar -czf "$3" -C "$GITHUB_WORKSPACE/.." package',
+			"}",
+		].join("\n"),
+	);
+	writeFileSync(
+		join(temp, "executor-commit.json"),
+		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
+	);
 	mkdirSync(join(fixture, "agent-infra", "environments", "prod"), {
 		recursive: true,
 	});
@@ -443,7 +470,7 @@ const current = (${preflightReady} || existsSync(new URL("../.current", import.m
   Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
   readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
 console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
-  capacityInputSha256: "${createHash("sha256").update(capacity).digest("hex")}", releaseScoped: false, files }));
+  capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files }));
 `,
 	);
 	const liveConfiguration = {
@@ -487,7 +514,16 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		join(fixture, "agent-infra", "deploy.sh"),
 		`#!/usr/bin/env bash
 set -e
+if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
+if [[ "$2" == preflight-manifest ]]; then echo 'fixture worker manifest' > "$3"; exit 0; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
+if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
+  node -e 'const fs=require("node:fs"),e=process.env;
+    const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
+    fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
+      workspace:e.GITHUB_WORKSPACE,revisions:receipt(e.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS),evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
+      rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
+fi
 if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
   [[ "\${AGENT_INFRA_HELM_HISTORY_NAMESPACE:-}" == "$EXPECT_HISTORY_NAMESPACE" ]] || exit 15
 fi
@@ -550,6 +586,8 @@ fi
 				"helm-repository": "ssh://git@deploy.invalid/ai/helm.git",
 				"helm-deploy-key": "KEY",
 				"known-hosts": "deploy.invalid ssh-ed25519 AAAA",
+				...(networkEvidence && { "evidence.json": networkEvidence }),
+				...(rollbackEvidence && { "rollback-evidence.json": rollbackEvidence }),
 				...(acceptance
 					? {
 							"acceptance.json": JSON.stringify({
@@ -618,6 +656,9 @@ esac`,
 		JSON.stringify({
 			...(legacy ? {} : { deploymentRelease: current }),
 			configuration: liveConfiguration,
+			...(acsSession && {
+				sessionRuntimeScheduling: { enabled: true, compute: "acs" },
+			}),
 			images: {
 				web: ref(manifests["platform-amd64"].images.web),
 				api: staleApi
@@ -646,6 +687,7 @@ if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
+if [[ "$1 $2" == "get manifest" && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
 if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
@@ -721,6 +763,8 @@ esac`,
 	const env = (extra) => ({
 		PATH: `${bin}:${process.env.PATH}`,
 		RUNNER_TEMP: temp,
+		GITHUB_SHA: executorSha,
+		GITHUB_WORKSPACE: workspace,
 		GITHUB_RUN_ID: "42",
 		GITHUB_RUN_ATTEMPT: "1",
 		GITHUB_OUTPUT: join(root, "output"),
@@ -781,6 +825,11 @@ esac`,
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
+		networkInputs: () =>
+			readFileSync(join(root, "network-inputs"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line)),
 		receipt: () =>
 			JSON.parse(readFileSync(join(temp, "deploy-receipt.json"), "utf8")),
 		output: () =>
@@ -918,17 +967,43 @@ test("verified legacy results are imported in Apply and later verify uses only t
 	);
 });
 
-test("import requires all deployed validation and capacity files to match", (t) => {
-	const h = harness({ livePreflightMismatch: true });
+test("a diff with mismatched deployed preflight files passes both receipts to the protected network gate", (t) => {
+	const h = harness({
+		livePreflightMismatch: true,
+		networkEvidence: "forward evidence",
+		rollbackEvidence: "rollback evidence",
+	});
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0);
 	assert.equal(h.receipt().preflight, "required");
 	assert.ok(
 		h.calls().some((call) => call.includes("gate --preflight-pending")),
 	);
+	const [network] = h.networkInputs();
+	assert.equal(network.tree, executorTree);
+	assert.equal(network.workspace, h.env().GITHUB_WORKSPACE);
+	assert.deepEqual(JSON.parse(network.revisions.bytes), {
+		release: "agent-infra",
+		namespace: "agent-infra",
+		revisions: [112],
+	});
+	assert.equal(network.evidence.bytes, "forward evidence");
+	assert.equal(network.rollbackEvidence.bytes, "rollback evidence");
+	assert.match(h.output(), /^apply=false$/mu);
 	assert.doesNotMatch(
 		h.kubeCalls(),
 		/patch secret production-preflight-results/u,
+	);
+});
+
+test("a diff with matching deployed preflight files skips the network verifier", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "diff" }), 0);
+	assert.deepEqual(h.calls(), ["deploy.sh prod diff"]);
+	assert.equal(
+		existsSync(join(h.env().GITHUB_WORKSPACE, "node_modules", "yaml")),
+		false,
 	);
 });
 
@@ -945,6 +1020,19 @@ test("partial import compares deployed template bytes before reusing current mea
 		h.calls().map((call) => call.split(" ")[2]),
 		["gate", "gate", "preflight"],
 	);
+});
+
+test("an ACS capacity archive belongs to the same deployed placement on a later verify", (t) => {
+	const h = harness({ acceptance: true, acsSession: true });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "import");
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "verify" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "reuse");
 });
 
 test("a concurrent Helm change during measurement stops before storing results or deploying", (t) => {
@@ -1342,6 +1430,94 @@ test("rollback binds its approved starting revision and target through private A
 		"deploy.sh prod rollback 111",
 	]);
 	assert.match(h.summary(), /revert the deployment repository commits/u);
+});
+
+test("the production deploy and rollback use the protected executor tree and private evidence in both phases", (t) => {
+	const evidence = '{"probe":"private-network-evidence"}\n';
+	const rollback = '{"probe":"private-rollback-evidence"}\n';
+	const h = harness({
+		networkEvidence: evidence,
+		rollbackEvidence: rollback,
+		acceptance: true,
+	});
+	t.after(h.cleanup);
+	for (const command of ["deploy", "rollback"]) {
+		let plannedRelease;
+		for (const phase of ["plan", "apply"]) {
+			assert.equal(
+				h.run(phase, {
+					DEPLOY_COMMAND: command,
+					...(command === "rollback" && { DEPLOY_REVISION: "111" }),
+					...(phase === "apply" && { PLANNED_RELEASE: plannedRelease }),
+					PLANNED_HELM_COMMIT: helmSha,
+					APPROVAL_RESULT: "success",
+					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
+					AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "/untrusted",
+					AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "/untrusted",
+					AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: "/untrusted",
+				}),
+				0,
+				h.receipt().error,
+			);
+			if (phase === "plan")
+				plannedRelease = [
+					...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu),
+				].at(-1)?.[1];
+			const input = h.networkInputs().at(-1);
+			assert.equal(input.tree, executorTree);
+			assert.equal(input.workspace, h.env().GITHUB_WORKSPACE);
+			assert.deepEqual(JSON.parse(input.revisions.bytes), {
+				release: "agent-infra",
+				namespace: "agent-infra",
+				revisions: command === "rollback" ? [111, 112] : [112],
+			});
+			assert.equal(input.revisions.mode, 0o600);
+			for (const [receipt, bytes] of [
+				[input.evidence, evidence],
+				[input.rollbackEvidence, rollback],
+			]) {
+				assert.equal(receipt.bytes, bytes);
+				assert.equal(receipt.mode, 0o600);
+				assert(!existsSync(receipt.path));
+			}
+			assert.doesNotMatch(
+				JSON.stringify(h.receipt()) + h.summary(),
+				/private-(network|rollback)-evidence/u,
+			);
+		}
+	}
+});
+
+test("deployment supplies only the optional evidence held by its protected input", (t) => {
+	const h = harness({ networkEvidence: "forward evidence" });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "/untrusted",
+		}),
+		0,
+		h.receipt().error,
+	);
+	const input = h.networkInputs().at(-1);
+	assert.equal(input.evidence.bytes, "forward evidence");
+	assert.equal(input.rollbackEvidence, undefined);
+});
+
+test("a mismatched executor commit prevents the rollback check from running", (t) => {
+	const h = harness();
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "rollback",
+			DEPLOY_REVISION: "111",
+			GITHUB_SHA: sourceSha,
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_EXECUTOR_SOURCE_INVALID/u);
+	assert.deepEqual(h.calls(), []);
 });
 
 test("an approved deploy reports failing business acceptance after verify when credentials are missing", (t) => {
@@ -2433,6 +2609,23 @@ test("#4562 standalone verify restores the deployed baseline when private main c
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
 	assert.equal(h.calls().length, initialCalls);
 });
+
+for (const command of ["deploy", "verify"]) {
+	test(`#4646 ${command} excludes manifest diagnostics from the archived operation log`, (t) => {
+		const h = harness();
+		t.after(h.cleanup);
+		const marker = "synthetic-manifest-diagnostic";
+		assert.equal(
+			h.run("plan", { DEPLOY_COMMAND: command, MANIFEST_DIAGNOSTIC: marker }),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED/u);
+		const log = gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString("utf8");
+		assert.equal(log.includes(marker), false);
+	});
+}
 
 test("#4562 malformed private cache-status input is absent from every log and receipt", (t) => {
 	const h = harness();
