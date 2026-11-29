@@ -1,5 +1,9 @@
 import type { BrowserHandoffCommandV1 } from "./browser-handoff-admission.js";
-import type { ConversationReasoningKindV1 } from "./conversation-events.js";
+import type {
+	ConversationBrowserHandoffEventV1,
+	ConversationBrowserSideEffectEventV1,
+	ConversationReasoningKindV1,
+} from "./conversation-events.js";
 import type { ConversationExecutionSourceV1 } from "./conversation-execution-types.js";
 import type { ConversationGenerationIsolationV1 } from "./conversation-generation-isolation.js";
 import type { ConversationOperationFactV2 } from "./conversation-operation-facts.js";
@@ -140,7 +144,19 @@ export type ConversationRuntimeEvent =
 	| ConversationRuntimeEventV1
 	| ConversationRuntimeOperationEventV2
 	| ConversationRuntimeReasoningEventV2
-	| ConversationRuntimeFileEventV2;
+	| ConversationRuntimeFileEventV2
+	| (Omit<ConversationRuntimeEventBaseV1, "schemaVersion"> & {
+			schemaVersion: 2;
+	  } & (
+				| {
+						type: "browser.handoff";
+						payload: Omit<ConversationBrowserHandoffEventV1, "type">;
+				  }
+				| {
+						type: "browser.side_effect";
+						payload: Omit<ConversationBrowserSideEffectEventV1, "type">;
+				  }
+			));
 
 /**
  * #3226：结果文件事件 V2 在 V1 字段之外携带规范化工作区路径（回答内 `sandbox:` 引用）；
@@ -170,6 +186,8 @@ export interface ConversationMetadataRecoveryV1 {
 export interface ConversationDispatchClaimV1 {
 	/** Production Store always supplies this; legacy in-memory fixtures are not a production authority. */
 	readonly sandbox?: SessionSandboxBindingV1;
+	/** Fence of the ready Session Sandbox allocation at claim time. */
+	readonly sandboxResourceFence?: number;
 	/** Durable Execution namespace; absence preserves only historical user claims. */
 	readonly principal?: import("./task-authorization.js").TaskPrincipalV1;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
@@ -282,7 +300,11 @@ export interface ConversationDispatchStorePortV1 {
 	readBrowserSideEffectBinding?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly confirmationId: string;
-	}): Promise<unknown | null>;
+	}): Promise<{
+		event: ConversationBrowserSideEffectEventV1;
+		acceptedAt: string;
+		previous?: ConversationOperationFactV2;
+	} | null>;
 	beginGenerationIsolation?(input: {
 		readonly claim: ConversationDispatchClaimV1;
 		readonly failureCode: "RUNTIME_SESSION_RECOVERY_FAILED";

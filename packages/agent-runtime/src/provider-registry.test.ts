@@ -242,7 +242,7 @@ it("selects only reviewed evidence for the exact deployed driver, image and conf
 	expect(select([])).toBeUndefined();
 });
 
-it("projects only the separately confirmed report capability on the admitted Pi SDK release", () => {
+it("projects independently confirmed file capabilities on the admitted Pi SDK release", () => {
 	const driver = resolveProviderRegistration(
 		"pi",
 		"paseo-sdk-pod",
@@ -284,6 +284,25 @@ it("projects only the separately confirmed report capability on the admitted Pi 
 		connection: false,
 		supplementaryInstruction: false,
 	});
+	const withAttachments = { ...row, attachments: "passed" as const };
+	expect(
+		projectProviderCapabilities(select([withAttachments]), declared, driver)
+			.attachments,
+	).toBe(true);
+	expect(
+		projectProviderCapabilities(
+			select([withAttachments]),
+			{ ...declared, attachments: false },
+			driver,
+		).attachments,
+	).toBe(false);
+	expect(
+		projectProviderCapabilities(
+			select([{ ...withAttachments, probe: "failed" }]),
+			declared,
+			driver,
+		).attachments,
+	).toBe(false);
 	for (const rows of [
 		[{ ...row, resultFiles: undefined }],
 		[{ ...row, imageDigest: "sha256:" + "e".repeat(64) }],

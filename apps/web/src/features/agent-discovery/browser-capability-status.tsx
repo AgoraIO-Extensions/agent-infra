@@ -3,7 +3,7 @@ import { Clock3, Globe2, ShieldCheck } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 
-const statusLabels = {
+export const browserStatusLabels = {
 	available: "可用",
 	not_configured: "未配置",
 	probe_failed: "探测失败",
@@ -24,7 +24,10 @@ type BrowserCapabilityOperation = Extract<
 >["operations"][number];
 
 // 能力类别使用 PRD §11.4 的中文名称，原始枚举不进入页面。
-const operationLabels: Record<BrowserCapabilityOperation, string> = {
+export const browserOperationLabels: Record<
+	BrowserCapabilityOperation,
+	string
+> = {
 	navigate: "导航",
 	observe: "页面观察",
 	interact: "页面交互",
@@ -53,7 +56,7 @@ function BrowserCapabilityUnavailable({
 			className="space-y-1"
 		>
 			<AlertTitle id="browser-capability-heading">
-				浏览器能力 · {statusLabels[capability.status]}
+				浏览器能力 · {browserStatusLabels[capability.status]}
 			</AlertTitle>
 			<AlertDescription>
 				{statusDescriptions[capability.status]} {capability.reason}
@@ -87,7 +90,7 @@ function BrowserCapabilityAvailable({
 				</div>
 				<span role="status" aria-atomic="true">
 					<Badge variant="chip" tone="green">
-						{statusLabels.available}
+						{browserStatusLabels.available}
 					</Badge>
 				</span>
 			</header>
@@ -99,7 +102,7 @@ function BrowserCapabilityAvailable({
 				<dt className="text-muted-foreground">支持操作</dt>
 				<dd>
 					{capability.operations
-						.map((operation) => operationLabels[operation])
+						.map((operation) => browserOperationLabels[operation])
 						.join("、")}
 				</dd>
 				<dt className="text-muted-foreground">允许域名</dt>

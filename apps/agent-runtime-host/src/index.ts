@@ -1313,8 +1313,21 @@ export async function assembleRuntimeHost(
 					NonNullable<RuntimeHostOptions["createBrowserExecutionContext"]>
 				>[0],
 			) => {
-				const capability = verifiedBrowserCapability();
 				const assembly = browserCapabilityAssembly;
+				// Receipt recovery uses only the original signed request and the same Session's verified probe.
+				const projection =
+					input.originalReceiptOnly && assembly && "binding" in assembly
+						? discoverRuntimeBrowserCapabilityV1(
+								{ schemaVersion: 1 },
+								{ ...assembly, browserRelease: undefined },
+							)
+						: verifiedBrowserCapability();
+				const capability =
+					projection &&
+					"operations" in projection &&
+					projection.status === "available"
+						? projection
+						: undefined;
 				if (
 					!capability ||
 					!input.principal ||
@@ -1349,6 +1362,7 @@ export async function assembleRuntimeHost(
 					)
 					.digest("hex");
 				const context = createSessionBrowserExecutionContextV1({
+					assertReleaseCurrent: input.assertReleaseCurrent,
 					readOnlyWeb: true,
 					sandboxRoot: join(dataDirectory, "browser", profile),
 					capability,

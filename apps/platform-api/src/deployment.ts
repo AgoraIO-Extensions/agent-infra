@@ -91,6 +91,7 @@ export interface ProductionPlatformApiInputV1
 		DeploymentAdmissionInputV1,
 		"currentIdentity" | "currentApiPrincipal"
 	> {
+	readonly readDeploymentBrowsers?: import("@agent-infra/model-catalog").ReadDeploymentBrowsers;
 	/** Model reads on the committed single-Agent source, bound by the installed manual release. */
 	readonly committedModelBinding?: ReadCommittedModelBindingV1;
 	/** Deployment-owned operations configuration for the administrator resource projection. */
@@ -402,6 +403,7 @@ export function mergeProductionPlatformApiDeploymentPortsV1(input: {
 
 export function createProductionPlatformApiAssemblyInputV1(
 	input: ProductionPlatformApiInputV1,
+	browserHandoffWorker = input.nativeMetadataWorker,
 ): PlatformApiAssemblyInput {
 	const committedModelBinding = input.committedModelBinding;
 	if (input.modelDirectory !== undefined && input.modelSelection !== undefined)
@@ -821,6 +823,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 			? { savedKeyCandidates: input.savedKeyCandidates }
 			: {}),
 		...(input.nativeMetadata ? { nativeMetadata: input.nativeMetadata } : {}),
+		...(browserHandoffWorker ? { browserHandoffWorker } : {}),
 		...(input.nativeMetadataWorker
 			? { nativeMetadataWorker: input.nativeMetadataWorker }
 			: {}),
@@ -867,6 +870,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 		deploymentConfiguration: {
 			identity: input.identity,
 			read: deploymentConfiguration,
+			readBrowsers: input.readDeploymentBrowsers,
 		},
 		presentAgent: {
 			create: ({ configurationQuery }) =>

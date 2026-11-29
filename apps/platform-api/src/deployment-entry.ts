@@ -6,7 +6,11 @@ import {
 	resolveActiveMemberByEmail,
 } from "@agent-infra/enterprise-directory";
 import { createWecomEmployeeIdentity } from "@agent-infra/identity";
-import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
+import {
+	bindStandardTemplateRegistryDeploymentV1,
+	readPublishedBrowserDeclarationV1,
+} from "@agent-infra/image-registry/deployment";
+import { createDeploymentBrowserReader } from "@agent-infra/model-catalog";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
 import {
 	captureConnectionConsumerRegistrationPolicyV1,
@@ -32,6 +36,7 @@ import {
 	createProductionNativeMetadataReaderFromWorkerV1,
 	inspectProductionRelayKeyPolicyV1,
 	mergeProductionPlatformApiDeploymentPortsV1,
+	type ProductionPlatformApiInputV1,
 	resolveDeploymentSkillAgentVersionV1,
 } from "./deployment.js";
 import {
@@ -106,6 +111,11 @@ const {
 
 const apiInput = {
 	...apiInputFromModule,
+	readDeploymentBrowsers: createDeploymentBrowserReader(
+		configurationModule,
+		apiInputFromModule.templates ?? [],
+		readPublishedBrowserDeclarationV1,
+	),
 	registry: bindStandardTemplateRegistryDeploymentV1(
 		apiInputFromModule.registry,
 		process.env.AGENT_INFRA_STANDARD_TEMPLATE_REGISTRY,
@@ -556,7 +566,7 @@ export function createPlatformApiAssemblyInput() {
 		...(providerImport !== undefined ? { providerImport } : {}),
 		...(fileDeployment !== undefined ? { files: fileDeployment } : {}),
 	});
-	return createProductionPlatformApiAssemblyInputV1({
+	const productionInput: ProductionPlatformApiInputV1 = {
 		...configuredApiInput,
 		committedModelBinding:
 			manualStandardTemplateRelease?.readCommittedModelBinding ??
@@ -704,5 +714,9 @@ export function createPlatformApiAssemblyInput() {
 		...(applicationCredentialDelivery ? { applicationCredentialDelivery } : {}),
 		databaseUrl: configuredDatabaseUrl,
 		identity: browser.identity,
-	});
+	};
+	return createProductionPlatformApiAssemblyInputV1(
+		productionInput,
+		nativeMetadataWorker,
+	);
 }

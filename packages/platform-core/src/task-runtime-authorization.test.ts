@@ -221,6 +221,47 @@ describe("task Runtime authorization Core use case", () => {
 			{ kind: "organization", organizationId: "team" },
 		]);
 	});
+	it.each(["completed", "unknown"] as const)(
+		"revalidates the original user before a browser receipt read after %s",
+		async (status) => {
+			const h = harness();
+			const claim = {
+				...h.claim,
+				operation: "conversation.browser.handoff.v1" as const,
+				browserHandoff: {
+					schemaVersion: 1 as const,
+					command: "confirm_side_effect" as const,
+					confirmationId: "original",
+				},
+				executionStatus: status,
+			};
+			const state = { ...h.state, executionStatus: status };
+			h.ports.readRuntimeState.mockResolvedValue(state);
+			const authorization = await h.useCase.authorizeClaim(claim, signal());
+			expect(authorization.outcome).toBe("allowed");
+			if (authorization.outcome !== "allowed")
+				throw new Error("missing original authority");
+			await expect(
+				h.useCase.current(
+					authorization.context,
+					state,
+					"browser.side_effect",
+					signal(),
+				),
+			).resolves.toMatchObject({
+				authority: { purpose: "control", reason: "recovery" },
+			});
+			h.setUser({ ...h.user, organizationIds: ["unrelated"] });
+			await expect(h.useCase.authorizeClaim(claim, signal())).resolves.toEqual({
+				outcome: "denied",
+			});
+			h.setUser(h.user);
+			h.setRecord({ ...h.record, revokedAt: new Date(1) });
+			await expect(h.useCase.authorizeClaim(claim, signal())).resolves.toEqual({
+				outcome: "denied",
+			});
+		},
+	);
 	it("uses already persisted revocation without requiring a current directory response", async () => {
 		const h = harness();
 		h.setRecord({ ...h.record, revokedAt: new Date(1) });

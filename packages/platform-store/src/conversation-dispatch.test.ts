@@ -11876,7 +11876,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 
 	/** The state a production prepare leaves: verified policy, six owned
 	 * resources and the settled original intent carrying its deployment. */
-	async function prepared(work: { conversationId: string }) {
+	async function prepared(work: { conversationId: string }, core = false) {
 		const [workload] =
 			await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
 		const [allocation] = await client<
@@ -11887,15 +11887,21 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			}[]
 		>`select sandbox_id, resource_name, resource_policy from platform.session_sandbox_allocations where conversation_id = ${work.conversationId}`;
 		if (!allocation) throw new Error("Expected allocation");
-		const resources = kinds.map((kind) => ({
-			kind,
-			namespace: sandboxPolicy.namespace,
-			name: allocation.resource_name,
-			uid: `${allocation.sandbox_id}-${kind}`,
-			resourceVersion: "1",
-		}));
+		const namespace = core ? "ack-community-m1-4405" : sandboxPolicy.namespace;
+		const resources = (core ? (["Sandbox", ...kinds] as const) : kinds).map(
+			(kind) => ({
+				kind,
+				namespace,
+				name: allocation.resource_name,
+				uid: `${allocation.sandbox_id}-${kind}`,
+				resourceVersion: "1",
+				...(core && kind === "Pod"
+					? { controllerUid: `${allocation.sandbox_id}-Sandbox` }
+					: {}),
+			}),
+		);
 		await client`update platform.session_sandbox_allocations set
-			resource_policy = ${client.json({ ...allocation.resource_policy, namespace: sandboxPolicy.namespace } as Parameters<typeof client.json>[0])},
+			resource_policy = ${client.json({ ...allocation.resource_policy, namespace, ...(core ? { podController: "sig-core-v1.0.12" } : {}) } as Parameters<typeof client.json>[0])},
 			resource_observation = ${client.json({ status: "ready", resources })}
 			where conversation_id = ${work.conversationId}`;
 		const itemId = `conversation:sandbox:${work.conversationId}:1`;
@@ -11950,6 +11956,76 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			where a.conversation_id = ${conversationId}`;
 		return row;
 	}
+
+	it("rediscovers a replaced Core Pod after the final Turn without another dispatch (#4520)", async () => {
+		const work = await seed("conversation.turn.submit.v1", {
+			executionStatus: "completed",
+		});
+		const sandbox = await prepared(work, true);
+		await client`update platform.outbox_items set status = 'succeeded' where id = ${work.itemId}`;
+		const store = new PostgresConversationDispatchStoreV1({
+			databaseUrl,
+			sandboxPolicy: { ...sandboxPolicy, namespace: "ack-community-m1-4405" },
+		});
+		try {
+			expect(await store.findDispatchable({ limit: 10 })).toEqual([]);
+			const read = vi.fn(async () => true);
+			// Independent polls share the durable appointment for this same Pod.
+			const probes = await Promise.all([
+				store.probeReadyCoreSandboxPod(read),
+				store.probeReadyCoreSandboxPod(read),
+			]);
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(probes.sort()).toEqual([false, true]);
+			expect(await sandboxState(work.conversationId)).toMatchObject({
+				intent_status: "pending",
+			});
+			expect(await store.findDispatchable({ limit: 10 })).toEqual([
+				{
+					itemId: sandbox.itemId,
+					operation: "conversation.sandbox.reconcile.v1",
+				},
+			]);
+			expect(read.mock.calls[0]).toMatchObject([
+				{
+					sessionId: work.conversationId,
+					pod: { uid: `${sandbox.sandboxId}-Pod` },
+					sandbox: { uid: `${sandbox.sandboxId}-Sandbox` },
+				},
+			]);
+			expect(
+				await client`select execution_id,status from platform.conversation_executions`,
+			).toEqual([{ execution_id: work.executionId, status: "completed" }]);
+		} finally {
+			await store.close();
+		}
+	});
+
+	it("does not reopen a Core intent after a newer resource observation wins (#4520)", async () => {
+		const work = await seed("conversation.turn.submit.v1", {
+			executionStatus: "completed",
+		});
+		await prepared(work, true);
+		await client`update platform.outbox_items set status = 'succeeded' where id = ${work.itemId}`;
+		const store = new PostgresConversationDispatchStoreV1({
+			databaseUrl,
+			sandboxPolicy: { ...sandboxPolicy, namespace: "ack-community-m1-4405" },
+		});
+		try {
+			const read = vi.fn(async () => {
+				await client`update platform.session_sandbox_allocations
+					set resource_observation = jsonb_set(resource_observation, '{resources,1,uid}', '"replacement-pod"'::jsonb)
+					where conversation_id = ${work.conversationId}`;
+				return true;
+			});
+			expect(await store.probeReadyCoreSandboxPod(read)).toBe(false);
+			expect(await sandboxState(work.conversationId)).toMatchObject({
+				intent_status: "succeeded",
+			});
+		} finally {
+			await store.close();
+		}
+	});
 
 	it.each(["submitted", "waiting"] as const)(
 		"does not let an unsent %s Turn block its own upgrade drain with a retained Host ref (#4266)",

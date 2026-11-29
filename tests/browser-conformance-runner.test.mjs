@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readBrowserTemplateConformanceV2 } from "../packages/platform-core/src/browser-release-evidence.ts";
 import {
 	browserConformanceChecks,
 	runBrowserConformanceSuite,
@@ -67,6 +68,152 @@ function observation(template) {
 	};
 }
 const input = { commit: publication.source.sha, deployment, deploymentRelease };
+
+test("reads only the requested template's complete release evidence", async () => {
+	const { receipt } = await runBrowserConformanceSuite({
+		...input,
+		runTemplate: observation,
+	});
+	receipt.templates[1].checks.recovery.status = "blocked";
+	receipt.templates.pop();
+	assert.deepEqual(
+		readBrowserTemplateConformanceV2(receipt, deploymentRelease, "codex"),
+		{
+			status: "passed",
+			imageDigest: digests.codex,
+			...deployment,
+		},
+	);
+	assert.deepEqual(
+		readBrowserTemplateConformanceV2(receipt, deploymentRelease, "claude"),
+		{
+			status: "blocked",
+			check: "recovery",
+			imageDigest: digests.claude,
+		},
+	);
+	assert.deepEqual(
+		readBrowserTemplateConformanceV2(receipt, deploymentRelease, "pi"),
+		{
+			status: "missing",
+		},
+	);
+	assert.equal(
+		validateBrowserConformanceReceipt(receipt, deploymentRelease).status,
+		"rejected",
+	);
+});
+
+test("requires evidence for all nine checks and preserves independently bound negative results", async () => {
+	const { receipt } = await runBrowserConformanceSuite({
+		...input,
+		runTemplate: observation,
+	});
+	const checks = receipt.templates[2].checks;
+	const read = () =>
+		readBrowserTemplateConformanceV2(receipt, deploymentRelease, "opencode");
+	for (const check of [
+		"navigation",
+		"observation",
+		"interaction",
+		"approval",
+		"files",
+		"handoff",
+		"isolation",
+		"recovery",
+		"securityNegative",
+	]) {
+		const entry = checks[check];
+		for (const status of ["failed", "blocked", "unknown"]) {
+			checks[check] = { ...entry, status };
+			assert.deepEqual(read(), {
+				status,
+				check,
+				imageDigest: digests.opencode,
+			});
+		}
+		checks[check] = { status: "failed", evidenceHash: "unverified" };
+		assert.deepEqual(read(), { status: "mismatch", check });
+		checks[check] = { ...entry, unexpected: true };
+		assert.deepEqual(read(), { status: "mismatch", check });
+		delete checks[check];
+		assert.deepEqual(read(), { status: "missing", check });
+		checks[check] = entry;
+	}
+});
+
+test("refuses malformed shared publication, duplicate rows and mismatched original journey bindings", async () => {
+	const { receipt } = await runBrowserConformanceSuite({
+		...input,
+		runTemplate: observation,
+	});
+	receipt.templates[0].checks.recovery.status = "failed";
+	for (const change of [
+		(r) => {
+			r.schemaVersion = 1;
+		},
+		(r) => {
+			r.classification = "another-receipt";
+		},
+		(r) => {
+			r.commit = "f".repeat(40);
+		},
+		(r) => {
+			r.deployment.release.source.attempt++;
+		},
+		(r) => {
+			r.deployment.imageDigests.pi = digests.codex;
+		},
+		(r) => {
+			r.extra = true;
+		},
+		(r) => {
+			r.templates[1] = r.templates[0];
+		},
+		(r) => {
+			r.templates[0].release.source.releaseRun++;
+		},
+		(r) => {
+			r.templates[0].imageDigest = digests.pi;
+		},
+		(r) => {
+			r.templates[0].capabilityRevision++;
+		},
+		(r) => {
+			r.templates[0].chromiumVersion = "1.2.3";
+		},
+		(r) => {
+			r.templates[0].playwrightVersion = "2.3.4";
+		},
+		(r) => {
+			delete r.templates[0].agentHash;
+		},
+		(r) => {
+			r.templates[0].sessionHash = "unverified";
+		},
+		(r) => {
+			r.templates[0].executionHash = [];
+		},
+		(r) => {
+			r.templates[0].unexpected = true;
+		},
+	]) {
+		const copy = structuredClone(receipt);
+		change(copy);
+		assert.deepEqual(
+			readBrowserTemplateConformanceV2(copy, deploymentRelease, "codex"),
+			{ status: "mismatch" },
+		);
+	}
+	const otherRun = structuredClone(deploymentRelease);
+	otherRun.source.attempt++;
+	for (const independentRelease of [undefined, null, otherRun]) {
+		assert.deepEqual(
+			readBrowserTemplateConformanceV2(receipt, independentRelease, "codex"),
+			{ status: "mismatch" },
+		);
+	}
+});
 
 test("runs and rereads all four revision 134 journeys against their published images", async () => {
 	const { receipt, validated } = await runBrowserConformanceSuite({

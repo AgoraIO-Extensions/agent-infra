@@ -22,10 +22,6 @@ import {
 import type { WorkloadReconciliationStateV1 } from "./workload-reconciliation.js";
 
 export interface TaskRuntimeRecoveryStateV1 {
-	readonly registeredRuntime?: {
-		readonly hostPodUid: string;
-		readonly sessionPodUid: string;
-	};
 	/** Production Store supplies this under the original claim lease; absence never permits routing. */
 	readonly sandboxResource?: SessionSandboxRuntimeStateV1 | null;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
@@ -46,7 +42,6 @@ export interface TaskRuntimeRecoveryStateV1 {
 }
 
 export interface TaskRuntimeAuthorizationRecordV1 {
-	readonly staleManagedRegistration?: true;
 	readonly authorizationRecordId: string;
 	readonly executionId: string;
 	readonly boundary: TaskAuthorizationBoundaryV1;
@@ -459,8 +454,6 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 					"events.persist",
 					"events.ack",
 					...(state.generationIsolation ? ["generation.cancel"] : []),
-					"browser.handoff",
-					"browser.side_effect",
 				].includes(command)
 			)
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
@@ -495,11 +488,6 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 			denied("TASK_AUTHORIZATION_BINDING_INVALID");
 		const isolation = isolationAuthority(context, state);
 		if (isolation) return { authority: isolation, record };
-		if (command === "browser.handoff" || command === "browser.side_effect")
-			return {
-				authority: await control(context, "recovery", signal),
-				record,
-			};
 		if (terminalEventRecovery(context.claim, state)) {
 			if (!["session.status", "events.persist", "events.ack"].includes(command))
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
@@ -541,6 +529,13 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 			)
 		)
 			unavailable("RUNTIME_ROUTE_STALE");
+		if (command === "browser.handoff" || command === "browser.side_effect") {
+			if (state.latchedControlReason) denied("TASK_AUTHORIZATION_CONTROL_ONLY");
+			return {
+				authority: await control(context, "recovery", signal),
+				record: latest,
+			};
+		}
 		const workload = latest.workload;
 		const nativeCapability =
 			context.claim.operation === "conversation.native-capability.invoke.v1";
@@ -631,6 +626,11 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 							: "session.status",
 				signal,
 			);
+			if (
+				claim.operation === "conversation.browser.handoff.v1" &&
+				(result.purpose !== "control" || result.reason !== "recovery")
+			)
+				return { outcome: "denied" };
 			if (
 				context.kind === "business" &&
 				!state.generationIsolation &&
