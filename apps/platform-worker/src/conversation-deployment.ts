@@ -776,6 +776,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						// The recorded Session Secret is re-checked by identity (#3938).
 						resources?.find((resource) => resource.kind === "Secret"),
 						{ maintenanceBinding },
+						resources?.find((resource) => resource.kind === "Sandbox"),
 					);
 					if (sandboxResource.executorInstance) {
 						const instance = sandboxResource.executorInstance;
@@ -1229,6 +1230,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		generation: number,
 		resourceFence: number,
 		requireCurrentTemplateTrust = true,
+		retainedTextOnly = false,
 	): SessionSandboxResourceInputV1 => {
 		const projectedTemplateId =
 			modelProjection &&
@@ -1247,10 +1249,13 @@ export function createSessionSandboxResourceInputResolverV1(
 						candidate.imageDigest === deployment.imageDigest,
 				)
 			: undefined;
+		const sessionTrialImage = retainedTextOnly
+			? workload.policy.sigCoreRetainedSdkImage
+			: trialImage;
 		const trialBinding =
-			trialImage !== undefined &&
+			sessionTrialImage !== undefined &&
 			matchesSigCoreSdkTrialBinding(
-				trialImage,
+				sessionTrialImage,
 				workload.policy.imageRepository,
 				templateBinding,
 			);
@@ -1263,6 +1268,8 @@ export function createSessionSandboxResourceInputResolverV1(
 				policy.namespace !== workload.policy.namespace ||
 				policy.podController !== "sig-core-v1.0.12")
 		)
+			throw new WorkloadKubernetesError("policy");
+		if (retainedTextOnly && !trialBinding)
 			throw new WorkloadKubernetesError("policy");
 		const skillHub = skillHubRuntimeBindingV1(deployment);
 		if (
@@ -1625,7 +1632,48 @@ function createSessionSandboxAllocationResolverV1(
 				>
 			>;
 		},
+		originalCore?: SessionSandboxResourceIdentityV1,
 	): Promise<SessionSandboxAllocationV1> => {
+		let retainedTextOnly = false;
+		const retainedImage = workload.policy.sigCoreRetainedSdkImage;
+		if (
+			retainedImage &&
+			policy.podController &&
+			requireCurrentTemplateTrust &&
+			desiredState === "running" &&
+			usesPaseoSdkRuntime(modelProjection) &&
+			validateRuntimeModelProjectionV4(modelProjection).standardTemplateBinding
+				.driver === "codex"
+		) {
+			const original = originalCore;
+			if (
+				!original ||
+				original.kind !== "Sandbox" ||
+				original?.name !== binding.resourceName ||
+				original?.namespace !== policy.namespace
+			)
+				throw new WorkloadKubernetesError("unavailable");
+			if (original.sdkTextOnly !== undefined)
+				retainedTextOnly = original.sdkTextOnly;
+			else {
+				const live = await workload.client.read<{
+					metadata?: V1Pod["metadata"];
+					spec?: { podTemplate?: V1Pod };
+				}>("Sandbox", binding.resourceName);
+				if (
+					!live ||
+					live.metadata?.uid !== original.uid ||
+					live.metadata.deletionTimestamp
+				)
+					throw new WorkloadKubernetesError("unavailable");
+				retainedTextOnly =
+					live.spec?.podTemplate?.spec?.containers
+						.find((c) => c.name === sessionSandboxRuntimeContainerName)
+						?.env?.some(
+							(e) => e.name === runtimeTextOnlyEnv && e.value === "true",
+						) === true;
+			}
+		}
 		const snapshots = deployment.workspaceSnapshots ?? [];
 		let snapshotProjection: Awaited<
 			ReturnType<
@@ -1734,6 +1782,7 @@ function createSessionSandboxAllocationResolverV1(
 						generation,
 						resourceFence,
 						requireCurrentTemplateTrust,
+						retainedTextOnly,
 					),
 					principal: binding.principal,
 					channelId: binding.channelId,
@@ -2077,7 +2126,9 @@ export function createProductionSessionSandboxReceiverV1(
 							(item) =>
 								item.kind === right.kind &&
 								item.uid === right.uid &&
-								(!version || item.resourceVersion === right.resourceVersion),
+								(!version ||
+									(item.resourceVersion === right.resourceVersion &&
+										item.sdkTextOnly === right.sdkTextOnly)),
 						);
 					const keepsRecorded = sourceResources.every((resource) =>
 						same(observed.resources, resource, false),
@@ -2229,7 +2280,8 @@ export function createProductionSessionSandboxReceiverV1(
 							!sourceResources.some(
 								(prior) =>
 									prior.kind === resource.kind &&
-									prior.resourceVersion === resource.resourceVersion,
+									prior.resourceVersion === resource.resourceVersion &&
+									prior.sdkTextOnly === resource.sdkTextOnly,
 							),
 					)
 				)
@@ -2289,6 +2341,11 @@ export function createProductionSessionSandboxReceiverV1(
 			claim.resourceFence,
 			claim.desiredState === "running",
 			previous.find((resource) => resource.kind === "Secret"),
+			undefined,
+			previous.find((resource) => resource.kind === "Sandbox") ??
+				claim.lifecycle?.stopReceipt?.removed.find(
+					({ resource }) => resource.kind === "Sandbox",
+				)?.resource,
 		);
 		if (claim.desiredState === "stopped") {
 			if (!recordDeletionProgress)

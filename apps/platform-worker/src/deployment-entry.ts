@@ -578,6 +578,10 @@ const workloadInput = {
 			process.env.AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE,
 			process.env.PLATFORM_WORKER_NAMESPACE,
 		),
+		sigCoreRetainedSdkImage: sigCoreSdkTrialImageFromDeployment(
+			process.env.AGENT_INFRA_SIG_CORE_RETAINED_SDK_IMAGE,
+			process.env.PLATFORM_WORKER_NAMESPACE,
+		),
 		...(piSessionPlacement ? { piSessionPlacement } : {}),
 		...(agentWorkloadPlacement ? { agentWorkloadPlacement } : {}),
 		...(process.env.PLATFORM_WORKER_SKILL_INIT_IMAGE &&

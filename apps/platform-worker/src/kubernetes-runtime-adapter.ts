@@ -160,6 +160,8 @@ export { skillHubWorkloadMountRootV1 } from "./kubernetes-runtime-skill-mount.js
 
 export interface KubernetesWorkloadPolicyV1 extends WorkloadEgressPolicyV1 {
 	readonly sigCoreSdkTrialImage?: string;
+	/** Original Codex SDK image retained after new Core admissions stop. */
+	readonly sigCoreRetainedSdkImage?: string;
 	/** Immutable Worker image containing the credential-free Skill init entrypoint. */
 	readonly skillDeliveryImage?: string;
 	/** Deployment-owned pull Secret used only for private Workload images. */
@@ -729,6 +731,33 @@ export function createKubernetesRuntimeAdapterV1(options: {
 				String(value.workloadRevision)
 		)
 			return "drifted";
+		// A ready trial Agent keeps its original probe-only StatefulSet during drain.
+		// Reuse its full observer only for the registered UID/generation and exact pin.
+		const retained = policy.sigCoreRetainedSdkImage;
+		if (
+			retained &&
+			current.spec?.template.spec?.containers.length === 2 &&
+			matchesSigCoreSdkTrialBinding(
+				retained,
+				policy.imageRepository,
+				templateBinding,
+			)
+		)
+			return createKubernetesRuntimeAdapterV1({
+				...options,
+				policy: {
+					...options.policy,
+					sigCoreSdkTrialImage: retained,
+					sigCoreRetainedSdkImage: undefined,
+				},
+			}).observe(
+				input,
+				identity,
+				requestedRouteMode,
+				secretBindingMode,
+				closedRouteFence,
+				reconcileCertificateState,
+			);
 		if (
 			hasDriftedStatefulSetSpec(value, current.spec, placementRecord(current))
 		)

@@ -3160,6 +3160,8 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			current.kind !== "Sandbox" ||
 			!owned(current, expected, allocation) ||
 			(prior && prior.uid !== uid) ||
+			(prior?.sdkTextOnly !== undefined &&
+				prior.sdkTextOnly !== (allocation.runtime?.textOnly === true)) ||
 			current.metadata.annotations?.[pvcUidAnnotation] !== pvcUid ||
 			current.spec.service !== false ||
 			current.spec.operatingMode !== "Running" ||
@@ -3170,6 +3172,10 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			throw new WorkloadKubernetesError("conflict");
 		return {
 			kind: "Sandbox" as const,
+			...(allocation.runtime?.driver === "codex" &&
+			allocation.runtime.transport === "paseo-sdk-pod"
+				? { sdkTextOnly: allocation.runtime.textOnly === true }
+				: {}),
 			namespace: allocation.namespace,
 			name: allocation.podName,
 			uid,

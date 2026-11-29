@@ -1127,7 +1127,7 @@ async function prepareCoreSdkSession(
 		candidateUserId: claim.sandbox.principal.id,
 	} as const;
 	const readStandardBrowserRelease = vi.fn(async () => browserRelease);
-	const businessResolver = createProductionConversationRuntimeResolverV2({
+	const businessOptions = {
 		workload: {
 			...f.options,
 			readStandardBrowserRelease,
@@ -1149,7 +1149,11 @@ async function prepareCoreSdkSession(
 		},
 		signing,
 		serviceToken: sessionSandboxDeploymentTokenFixture,
-	});
+	} satisfies Parameters<
+		typeof createProductionConversationRuntimeResolverV2
+	>[0];
+	const businessResolver =
+		createProductionConversationRuntimeResolverV2(businessOptions);
 	const businessRequest: Parameters<typeof businessResolver>[0] = {
 		agentId: claim.sandbox.agentId,
 		conversationId: claim.sandbox.sessionId,
@@ -1169,6 +1173,116 @@ async function prepareCoreSdkSession(
 		},
 	};
 	const businessTarget = await businessResolver(businessRequest);
+	const drainOptions = {
+		...businessOptions,
+		workload: {
+			...businessOptions.workload,
+			policy: {
+				...policy,
+				sigCoreSdkTrialImage: undefined,
+				sigCoreRetainedSdkImage: `${policy.imageRepository}@${deployment.imageDigest}`,
+			},
+		},
+	};
+	const legacyReady = {
+		...ready,
+		resources: ready.resources.map(
+			({ sdkTextOnly: _mode, ...recorded }) => recorded,
+		),
+	};
+	if (controllerUid) {
+		const resolver =
+			createProductionConversationRuntimeResolverV2(drainOptions);
+		expect(
+			await resolver({
+				...businessRequest,
+				sandboxResource: {
+					...businessRequest.sandboxResource!,
+					observation: legacyReady,
+				},
+			}),
+		).toEqual(businessTarget);
+		const reconcile = createProductionSessionSandboxReceiverV1(
+			drainOptions.workload,
+			{ serviceToken: sessionSandboxDeploymentTokenFixture },
+		);
+		const upgrade = await reconcile(
+			{ ...claim, previousObservation: legacyReady },
+			signal,
+		);
+		expect(upgrade.status).toBe("ready");
+		expect(
+			upgrade.resources.find((r) => r.kind === "Sandbox")?.sdkTextOnly,
+		).toBe(trial);
+		await expect(reconcile(claim, signal)).rejects.toMatchObject({
+			code: "unavailable",
+		});
+		await expect(
+			reconcile(
+				{
+					...claim,
+					previousObservation: {
+						...legacyReady,
+						resources: legacyReady.resources.map((r) =>
+							r.kind === "Sandbox" ? { ...r, uid: "other-uid" } : r,
+						),
+					},
+				},
+				signal,
+			),
+		).rejects.toMatchObject({ code: "unavailable" });
+		if (trial) {
+			const direct = {
+				...claim,
+				policy: { ...claim.policy, podController: undefined },
+				sandbox: {
+					...claim.sandbox,
+					sessionId: "conversation-b",
+					sandboxId: "allocation-b",
+					workspaceScope: "allocation-b",
+					resourceName: "sandbox-allocation-b",
+				},
+			};
+			const first = await reconcile(direct, signal);
+			const directPod = await f.client.read<V1Pod>(
+				"Pod",
+				direct.sandbox.resourceName,
+			);
+			if (!directPod) throw new Error("Missing direct Session Pod");
+			expect(f.resources.has(`Sandbox/${direct.sandbox.resourceName}`)).toBe(
+				false,
+			);
+			expect(
+				directPod.spec?.containers[0]?.env?.some(
+					(e) => e.name === "AGENT_INFRA_RUNTIME_TEXT_ONLY",
+				),
+			).toBe(false);
+			directPod.status = {
+				phase: "Running",
+				conditions: [{ type: "Ready", status: "True" }],
+			};
+			await f.client.replace(directPod);
+			const observed = await reconcile(
+				{ ...direct, previousObservation: first },
+				signal,
+			);
+			expect(observed.status).toBe("ready");
+			expect(
+				await resolver({
+					...businessRequest,
+					conversationId: direct.sandbox.sessionId,
+					sandboxResource: {
+						...businessRequest.sandboxResource!,
+						sandbox: direct.sandbox,
+						policy: direct.policy,
+						observation: observed,
+					},
+				}),
+			).toMatchObject({
+				baseUrl: `http://${direct.sandbox.resourceName}.${namespace}.svc:8080`,
+			});
+		}
+	}
 	for (const previous of [
 		{ ...capacity, maximumConcurrentExecutions: 4 },
 		{ ...capacity, conformanceEvidenceHash: "d".repeat(64) },
@@ -1358,7 +1472,7 @@ async function prepareCoreSdkSession(
 		status: "unknown",
 		failureCode: "sandbox.pod_lost",
 	});
-	const drain = drainClaim({ ...f, claim }, ready);
+	const drain = drainClaim({ ...f, claim }, legacyReady);
 	// A rollout may enable the trial after this source Session was created.
 	const drainReceiver = createProductionSessionSandboxReceiverV1(
 		{
@@ -1377,6 +1491,72 @@ async function prepareCoreSdkSession(
 	expect(
 		refreshed.resources.find((resource) => resource.kind === "Pod")?.uid,
 	).toBe("sdk-rebuilt-pod");
+	// Older receipts did not record the SDK restriction. Refresh it from the
+	// original CR before deleting it and carrying its identity into the next fence.
+	if (!drain.lifecycle) throw new Error("Missing source lifecycle");
+	const lifecycle = {
+		...drain.lifecycle,
+		source: { ...drain.lifecycle.source, observation: refreshed },
+	};
+	const retainedReceiver = createProductionSessionSandboxReceiverV1(
+		{
+			...drainOptions.workload,
+			client: {
+				...drainOptions.workload.client,
+				async deleteResult(object) {
+					const result = await f.client.deleteResult(object);
+					if (
+						object.kind === "Sandbox" &&
+						object.metadata?.uid === controllerUid
+					)
+						f.resources.delete(`Pod/${name}`);
+					return result;
+				},
+			},
+		},
+		{ serviceToken: sessionSandboxDeploymentTokenFixture },
+	);
+	const progress = new Map<string, SessionSandboxDeletionProgressV1>();
+	const stopped = await retainedReceiver(
+		{ ...drain, lifecycle },
+		signal,
+		async (entry) => {
+			progress.set(entry.resource.kind, entry);
+			return "committed";
+		},
+	);
+	if (!stopped.sourceStop) throw new Error("Missing Core stop receipt");
+	expect(
+		stopped.sourceStop.removed.find((r) => r.resource.kind === "Sandbox")
+			?.resource.sdkTextOnly,
+	).toBe(trial);
+	const replacement: SessionSandboxReconciliationClaimV1 = {
+		...drain,
+		purpose: "prepare",
+		desiredState: "running",
+		drainComputeAllowed: false,
+		policy: { ...claim.policy, workloadRevision: 2, managementFence: 2 },
+		deployment: { ...deployment, workloadRevision: 2 },
+		previousObservation: stopped,
+		lifecycle: {
+			...lifecycle,
+			stopReceipt: stopped.sourceStop,
+			deletionProgress: [...progress.values()],
+			preparation: {
+				generation: drain.sandbox.generation,
+				resourceFence: drain.resourceFence,
+			},
+		},
+	};
+	expect(f.resources.has(`Sandbox/${name}`)).toBe(false);
+	const restored = await retainedReceiver(replacement, signal);
+	expect(
+		restored.resources.find((r) => r.kind === "PersistentVolumeClaim")?.uid,
+	).toBe(stopped.sourceStop.retainedPVC?.uid);
+	expect(
+		restored.resources.find((r) => r.kind === "Sandbox")?.sdkTextOnly,
+	).toBe(trial);
+
 	expect(legacyAdmission).not.toHaveBeenCalled();
 	await expect(
 		receive(
