@@ -4692,7 +4692,7 @@ function isWecomReceiptOpenApiAddition(previous, current) {
 
 // #3184：企微回执的受理状态在末尾追加 `new_conversation`（发送者发送 /new）。只允许
 // 回执列表与单条回执两个响应里的 status 枚举各追加这一个值，删除后须与基线逐字节一致。
-function wecomReceiptStatusEnums(document) {
+function wecomReceiptSchemas(document) {
 	const responses = [
 		document.paths?.["/api/v1/wecom/receipts"]?.get?.responses?.["200"],
 		document.paths?.["/api/v1/wecom/receipts/{receiptId}"]?.get?.responses?.[
@@ -4702,10 +4702,12 @@ function wecomReceiptStatusEnums(document) {
 	const [list, single] = responses.map(
 		(response) => response?.content?.["application/json"]?.schema,
 	);
-	return [
-		list?.properties?.items?.items?.properties?.status?.enum,
-		single?.properties?.status?.enum,
-	];
+	return [list?.properties?.items?.items, single];
+}
+function wecomReceiptStatusEnums(document) {
+	return wecomReceiptSchemas(document).map(
+		(schema) => (schema?.oneOf?.[0] ?? schema)?.properties?.status?.enum,
+	);
 }
 function isWecomReceiptStatusOpenApiAddition(previous, current, status) {
 	const before = wecomReceiptStatusEnums(previous);
@@ -4738,6 +4740,32 @@ function isWecomMediaRejectedReceiptOpenApiAddition(previous, current) {
 		current,
 		"media_rejected",
 	);
+}
+
+// #4583 adds one strict /busy command variant to both receipt projections.
+function isWecomBusyCommandReceiptOpenApiAddition(previous, current) {
+	const expected = structuredClone(previous);
+	for (const schema of wecomReceiptSchemas(expected)) {
+		if (
+			!Array.isArray(schema?.properties?.status?.enum) ||
+			!Array.isArray(schema.required)
+		)
+			return false;
+		const old = { ...schema };
+		const busy = {
+			...old,
+			properties: {
+				...old.properties,
+				status: { const: "busy_mode", type: "string" },
+				busyMode: { enum: ["interrupt", "steer", "queue"], type: "string" },
+				busyCommand: { enum: ["query", "set", "invalid"], type: "string" },
+			},
+			required: [...old.required, "busyMode", "busyCommand"],
+		};
+		for (const key of Object.keys(schema)) delete schema[key];
+		Object.assign(schema, { type: "object", oneOf: [old, busy] });
+	}
+	return isDeepStrictEqual(expected, current);
 }
 
 // #440 publishes Owner-managed application setup on the existing browser API.
@@ -8765,6 +8793,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isWecomReceiptOpenApiAddition(previous, current) &&
 			!isWecomNewConversationReceiptOpenApiAddition(previous, current) &&
 			!isWecomMediaRejectedReceiptOpenApiAddition(previous, current) &&
+			!isWecomBusyCommandReceiptOpenApiAddition(previous, current) &&
 			!isWecomQrAuthorizationOpenApiAddition(previous, current) &&
 			!isWecomBotQrAvailabilityOpenApiAddition(previous, current) &&
 			!isDirectorySearchV2OpenApiAddition(previous, current) &&

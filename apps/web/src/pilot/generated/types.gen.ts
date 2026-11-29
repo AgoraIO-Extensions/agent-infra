@@ -4348,6 +4348,14 @@ export type ListWecomReceiptsResponses = {
             executionId: string | null;
             receiptId: string;
             status: 'accepted' | 'busy' | 'unavailable' | 'new_conversation' | 'media_rejected';
+        } | {
+            busyCommand: 'query' | 'set' | 'invalid';
+            busyMode: 'interrupt' | 'steer' | 'queue';
+            conversationId: string | null;
+            deliveryStatus: 'pending' | 'claimed' | 'sending' | 'sent' | 'failed' | 'unknown' | 'cancelled' | 'expired' | 'abandoned';
+            executionId: string | null;
+            receiptId: string;
+            status: 'busy_mode';
         }>;
         nextCursor: string | null;
     };
@@ -4408,6 +4416,15 @@ export type GetWecomReceiptResponses = {
         receiptId: string;
         schemaVersion: 1;
         status: 'accepted' | 'busy' | 'unavailable' | 'new_conversation' | 'media_rejected';
+    } | {
+        busyCommand: 'query' | 'set' | 'invalid';
+        busyMode: 'interrupt' | 'steer' | 'queue';
+        conversationId: string | null;
+        deliveryStatus: 'pending' | 'claimed' | 'sending' | 'sent' | 'failed' | 'unknown' | 'cancelled' | 'expired' | 'abandoned';
+        executionId: string | null;
+        receiptId: string;
+        schemaVersion: 1;
+        status: 'busy_mode';
     };
 };
 

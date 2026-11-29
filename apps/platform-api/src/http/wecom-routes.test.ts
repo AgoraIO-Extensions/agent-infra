@@ -1,3 +1,4 @@
+import { pilotBrowserHttpOpenApiPathsV1 } from "@agent-infra/contracts/pilot";
 import {
 	createWecomAdapterV1,
 	type WecomConfigurationV1,
@@ -5,7 +6,10 @@ import {
 import { wecomCallbackFixtureV1 } from "@agent-infra/wecom/testing";
 import { expect, it } from "vitest";
 import { createPlatformHealthApp } from "../app.ts";
-import { registerWecomRoutesV1 } from "./wecom-routes.ts";
+import {
+	registerWecomReceiptRoutesV1,
+	registerWecomRoutesV1,
+} from "./wecom-routes.ts";
 
 const config: WecomConfigurationV1 = {
 	agentId: "agent",
@@ -195,4 +199,92 @@ it("4281 callback uses the existing Key hint with the encrypted passive reply", 
 	});
 	expect(f.replies).toEqual(["个人 Relay Key 不可用，请到个人设置处理"]);
 	expect(f.observed).toEqual(["unavailable"]);
+});
+
+it("serializes current and historical receipts against both browser HTTP contracts", async () => {
+	const base = "/api/v1/wecom/receipts";
+	const historical = {
+		receiptId: "old",
+		status: "accepted",
+		conversationId: "conversation",
+		executionId: "old-execution",
+		deliveryStatus: "sent",
+	} as const;
+	const items = [
+		historical,
+		...(
+			[
+				["interrupt", "query"],
+				["steer", "set"],
+				["queue", "invalid"],
+			] as const
+		).map(([busyMode, busyCommand]) => ({
+			...historical,
+			receiptId: busyCommand,
+			status: "busy_mode" as const,
+			conversationId: null,
+			executionId: null,
+			busyMode,
+			busyCommand,
+		})),
+	];
+	const app = createPlatformHealthApp();
+	registerWecomReceiptRoutesV1(app, {
+		identity: {
+			resolve: async () => ({
+				schemaVersion: 1,
+				userId: "sender",
+				displayName: "Fixture",
+				accountStatus: "active",
+				organizationIds: [],
+				roles: ["employee"],
+				authorizationRevision: "fixture",
+			}),
+			hydrateUsers: async () => [],
+		},
+		receipts: {
+			list: async () => ({ items, nextCursor: null }),
+			read: async (id) => items.find((item) => item.receiptId === id) ?? null,
+			abandon: async () => false,
+		},
+	});
+	const listSchema =
+		pilotBrowserHttpOpenApiPathsV1[base].get.responses["200"].content[
+			"application/json"
+		].schema;
+	const detailSchema =
+		pilotBrowserHttpOpenApiPathsV1["/api/v1/wecom/receipts/{receiptId}"].get
+			.responses["200"].content["application/json"].schema;
+	const list = await app.request(base);
+	expect(list.status).toBe(200);
+	expect(listSchema.parse(await list.json())).toEqual({
+		items,
+		nextCursor: null,
+	});
+	for (const item of items) {
+		const detail = await app.request(`${base}/${item.receiptId}`);
+		expect(detail.status).toBe(200);
+		expect(detailSchema.parse(await detail.json())).toEqual({
+			schemaVersion: 1,
+			...item,
+		});
+	}
+	for (const invalid of [
+		{ ...historical, busyMode: "queue" },
+		{ ...historical, status: "busy_mode", busyCommand: "set" },
+		{ ...historical, status: "busy_mode", busyMode: "queue" },
+		{
+			...historical,
+			status: "busy_mode",
+			busyMode: "queue",
+			busyCommand: "other",
+		},
+	]) {
+		expect(
+			listSchema.safeParse({ items: [invalid], nextCursor: null }).success,
+		).toBe(false);
+		expect(
+			detailSchema.safeParse({ schemaVersion: 1, ...invalid }).success,
+		).toBe(false);
+	}
 });
