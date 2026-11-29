@@ -29,6 +29,12 @@ import {
 	writePiConfiguration,
 } from "./pi-launch-configuration.js";
 import {
+	openPiPaseoBrowser,
+	type PiPaseoBrowserPermit,
+	piPaseoBrowserLaunch,
+	piPaseoBrowserTools,
+} from "./pi-paseo-browser.js";
+import {
 	PiRuntimeDriver,
 	type PiRuntimeDriverOptions,
 } from "./pi-runtime-driver.js";
@@ -100,7 +106,9 @@ export function piNativeSkillArguments(
 }
 
 export async function openPiRuntime(options: PiRuntimeOptions) {
-	assertProviderRegistration("pi", "paseo-derived", "pi-jsonl-rpc");
+	if (options.paseoSdk)
+		assertProviderRegistration("pi", "paseo-sdk", "pi-paseo-sdk");
+	else assertProviderRegistration("pi", "paseo-derived", "pi-jsonl-rpc");
 	try {
 		RuntimeModelConfigurationV3Schema.parse({
 			configVersion: options.configVersion,
@@ -133,6 +141,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			...Parameters<PiRuntimeDriverOptions["launch"]>,
 			{
 				session: NativeSessionOptions;
+				browser?: PiPaseoBrowserPermit;
 				endTurn: () => void;
 				onUnknown: () => Promise<void>;
 				deploymentSkills?: Awaited<ReturnType<typeof openPiDeploymentSkills>>;
@@ -162,6 +171,15 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			? ["--no-skills"]
 			: piNativeSkillArguments(options.skillDirectory);
 		const nativeSkillEnabled = nativeSkillArguments.includes("--skill");
+		const sdkBrowser =
+			sdkSession?.browser &&
+			piPaseoBrowserLaunch(
+				sdkSession.browser,
+				!!(
+					sdkSession.workspaceRead ||
+					sdkSession.deploymentSkills?.folders.length
+				),
+			);
 		const transport = await openRuntimeMessagesTransport({
 			...option,
 			effort: selection.reasoningLevel,
@@ -178,6 +196,18 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				?.maxRequestBytes,
 			...(sdkSession && options.authorizeModelAction
 				? {
+						...(!sdkSession.browser &&
+						!sdkSession.workspaceRead &&
+						!sdkSession.deploymentSkills?.folders.length
+							? { textOnly: true as const }
+							: {}),
+						...(sdkSession.browser
+							? {
+									permittedClientTools: piPaseoBrowserTools(
+										sdkSession.browser.operations,
+									),
+								}
+							: {}),
 						...(sdkSession.deploymentSkills?.folders.length &&
 						options.authorizeToolAction
 							? {
@@ -191,9 +221,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										),
 									},
 								}
-							: sdkSession.workspaceRead
-								? {}
-								: { textOnly: true as const }),
+							: {}),
 						piWorkspaceRead: sdkSession.workspaceRead,
 						openRequest: paseoModelRequest(
 							sdkSession.session,
@@ -245,7 +273,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				args: sdkSession
 					? [
 							installed.cli,
-							"--no-tools",
+							...(sdkBrowser ? sdkBrowser.args : ["--no-tools"]),
 							"--no-extensions",
 							"--no-skills",
 							"--no-prompt-templates",
@@ -273,6 +301,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 					AGENT_INFRA_PI_WORKSPACE: join(directory, "workspace"),
 					...(openRequest ? { AGENT_INFRA_PI_TRACK_SETTLED: "true" } : {}),
 					AGENT_INFRA_PI_MODEL_TOKEN: transport.modelAccess.credential,
+					...sdkBrowser?.env,
 				},
 				close: () => transport.close(),
 				reusable: () => !transport.failure(),
@@ -298,8 +327,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							!options.authorizeModelAction ||
 							options.modelOptions.some(
 								(option) => option.credential !== undefined,
-							) ||
-							session.browser
+							)
 						)
 							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 						const option = options.modelOptions.find(
@@ -329,6 +357,16 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							!options.authorizeToolAction
 						)
 							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						const browser = session.browser
+							? await openPiPaseoBrowser(
+									session,
+									() =>
+										typeof options.browserCapability === "function"
+											? options.browserCapability()
+											: options.browserCapability,
+									options.authorizeToolAction,
+								)
+							: undefined;
 						const workspaceRead = !!(
 							deploymentSkills &&
 							session.ordinaryTurn &&
@@ -349,6 +387,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							undefined,
 							{
 								session,
+								...(browser ? { browser: browser.permit } : {}),
 								deploymentSkills,
 								workspaceRead,
 								observedSkillReads,
@@ -361,14 +400,17 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 									confirmed = true;
 								},
 							},
-						);
+						).catch(async (error: unknown) => {
+							await browser?.close();
+							throw error;
+						});
 						let daemon:
 							| Awaited<ReturnType<typeof launchPaseoDaemon>>
 							| undefined;
 						let transport: PaseoTransport | undefined;
 						const close = async () => {
 							try {
-								await scopedLaunch.close?.();
+								await Promise.all([scopedLaunch.close?.(), browser?.close()]);
 							} finally {
 								try {
 									await transport?.close();
@@ -386,6 +428,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										levels: option.reasoningLevels,
 										endpoint: scopedLaunch.modelAccess.endpoint,
 										proxyToken: scopedLaunch.modelAccess.credential,
+										...(browser ? { browser: browser.permit } : {}),
 										piSkills: Boolean(deploymentSkills?.folders.length),
 										piWorkspaceRead: workspaceRead,
 									})
@@ -422,9 +465,17 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										}
 									: undefined,
 							});
+							const browserSession = native;
 							return {
-								...native,
+								...browserSession,
 								assertUnambiguousSkill: deploymentSkills?.assertUnambiguous,
+								...(browser
+									? {
+											prompt: (
+												prompt: Parameters<typeof browserSession.prompt>[0],
+											) => browserSession.prompt(prompt).finally(browser.close),
+										}
+									: {}),
 							};
 						} catch (error) {
 							await close();

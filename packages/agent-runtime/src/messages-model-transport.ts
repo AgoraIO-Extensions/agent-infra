@@ -55,6 +55,8 @@ export interface RuntimeMessagesTransportOptions {
 	/** Request size advertised by the selected model in the pinned Pi catalog. */
 	readonly maxRequestBytes?: number;
 	readonly textOnly?: true;
+	/** Tool names admitted for a Pi SDK browser execution. Only client-defined tools are accepted. */
+	readonly permittedClientTools?: readonly string[];
 	readonly piWorkspaceRead?: boolean;
 	/** The pinned native Pi owns recovery from a confirmed rejected context. */
 	readonly piAutoCompaction?: true;
@@ -194,6 +196,13 @@ export async function openRuntimeMessagesTransport(
 		!["low", "medium", "high", "xhigh", "max"].includes(options.effort)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	const permittedTools =
+		options.permittedClientTools || options.piSkills || options.piWorkspaceRead
+			? new Set([
+					...(options.permittedClientTools ?? []),
+					...(options.piSkills || options.piWorkspaceRead ? ["read"] : []),
+				])
+			: undefined;
 	const token = randomBytes(32).toString("hex");
 	const controllers = new Set<AbortController>();
 	const pending = new Set<Promise<void>>();
@@ -383,13 +392,16 @@ export async function openRuntimeMessagesTransport(
 				)
 					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
 				if (
-					(options.piSkills || options.piWorkspaceRead) &&
+					permittedTools &&
 					(body.tool_choice !== undefined ||
 						(body.tools !== undefined &&
 							(!Array.isArray(body.tools) ||
 								body.tools.some(
-									(tool: { name?: unknown; type?: unknown }) =>
-										tool?.name !== "read" || tool.type !== undefined,
+									(tool: { name?: unknown; type?: unknown } | null) =>
+										!tool ||
+										typeof tool.name !== "string" ||
+										!permittedTools.has(tool.name) ||
+										tool.type !== undefined,
 								))))
 				)
 					throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
