@@ -9,10 +9,8 @@ import {
 	BrowserReleaseAdoptionV1Schema,
 	BrowserTemplateAdoptionV1Schema,
 } from "@agent-infra/contracts/runtime";
-import {
-	browserConformanceTemplates,
-	readBrowserTemplateConformanceV2,
-} from "./browser-release-evidence.js";
+import { readBrowserTemplateConformanceV2 } from "@agent-infra/platform-core";
+import { standardTemplateDefinitionsV1 } from "./standard-templates.js";
 
 export type BrowserReleaseTemplateBindingV1 = {
 	readonly templateId: string;
@@ -80,8 +78,9 @@ function templateBrowserStatus(
 	if (!binding || !name || binding.templateId !== template.templateId)
 		return mismatch;
 	if (
-		browserConformanceTemplates.some(
-			(id) => id === template.templateId && id !== name,
+		standardTemplateDefinitionsV1.some(
+			({ templateId }) =>
+				templateId === template.templateId && templateId !== name,
 		)
 	)
 		return mismatch;

@@ -2,7 +2,7 @@ import {
 	DeploymentConfigurationProjectionV2Schema,
 	DeploymentConfigurationProjectionV3Schema,
 } from "@agent-infra/contracts/pilot";
-import type { ReadDeploymentBrowsers } from "@agent-infra/platform-core";
+import type { ReadDeploymentBrowsers } from "@agent-infra/model-catalog";
 import type { Hono } from "hono";
 import { HttpProtocolError, requestMetadata } from "./common.js";
 import { type IdentityAdapter, resolveIdentity } from "./identity.js";

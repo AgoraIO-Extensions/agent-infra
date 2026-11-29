@@ -3,9 +3,9 @@ import {
 	DeploymentConfigurationProjectionV3Schema,
 } from "@agent-infra/contracts/pilot";
 import { EmployeeIdentityUnavailableError } from "@agent-infra/identity";
+import type { ReadDeploymentBrowsers } from "@agent-infra/model-catalog";
 import type { OperationalEvent } from "@agent-infra/observability";
 import { createHttpObservability } from "@agent-infra/observability/http";
-import type { ReadDeploymentBrowsers } from "@agent-infra/platform-core";
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import { createDeploymentConfigurationProjectionV2 } from "../deployment-admissions.js";

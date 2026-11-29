@@ -4,6 +4,8 @@ import {
 	type StandardTemplateRegistryV1,
 } from "./oci-image-registry.ts";
 
+export { readPublishedBrowserDeclarationV1 } from "./oci-image-registry.ts";
+
 export const standardTemplateRegistryCredentialsFileV1 =
 	"/var/run/agent-infra/standard-template-registry/credentials.json";
 

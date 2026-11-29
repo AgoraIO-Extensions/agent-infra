@@ -3,13 +3,13 @@ import {
 	BrowserReleaseCandidateV1Schema,
 	type WorkloadReadinessRequestV1,
 } from "@agent-infra/contracts/runtime";
-import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry";
+import { readPublishedBrowserDeclarationV1 } from "@agent-infra/image-registry/deployment";
 import {
 	type AgentConfigurationSourceV1,
 	type BrowserReleaseTemplateBindingV1,
-	browserConformanceRelease,
 	createDeploymentBrowserReader,
-} from "@agent-infra/platform-core";
+} from "@agent-infra/model-catalog";
+import { browserConformanceRelease } from "@agent-infra/platform-core";
 
 type BrowserRelease = NonNullable<WorkloadReadinessRequestV1["browserRelease"]>;
 export type ReadStandardBrowserRelease = (

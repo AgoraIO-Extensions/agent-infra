@@ -34,6 +34,7 @@ export {
 	createAgentDefaultRelayKeyModelVerifierV1,
 	standardTemplateReasoningLevelsV1,
 } from "./agent-default-candidates.js";
+export * from "./browser-release-adoption.js";
 export * from "./catalog.js";
 export {
 	type EvaluationModelScoreV1,

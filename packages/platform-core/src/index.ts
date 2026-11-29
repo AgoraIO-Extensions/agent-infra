@@ -78,7 +78,6 @@ export * from "./application-registration.js";
 export * from "./application-revision.js";
 export * from "./audit-query.js";
 export * from "./browser-handoff-admission.js";
-export * from "./browser-release-adoption.js";
 export {
 	browserConformanceRelease,
 	readBrowserTemplateConformanceV2,
