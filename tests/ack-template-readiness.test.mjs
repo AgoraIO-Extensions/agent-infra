@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 
@@ -65,6 +66,102 @@ const baseJob = {
 	expectedResourceLimits: { cpu: "1", memory: "2Gi" },
 	placement: { nodeSelector: { type: "virtual-kubelet" } },
 };
+
+test("native single-Agent publisher checks a pinned mirror against its deployment's release", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "single-agent-mirror-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const name = "agent-runtime-opencode";
+	const sourceCommit = "578846f31a265772a510563c85f51e983a3b2c5a";
+	const imageDigest =
+		"sha256:bef0ed2406c79d8a019954a954f437893048c1edf79d7c7cbe6ad5bf05a4ffa1";
+	const context = {
+		sourceCommit,
+		clusterUid: "cluster-test",
+		namespace: baseJob.namespace,
+		namespaceUid: "namespace-test",
+		installationId: "installation-test",
+	};
+	const template = {
+		templateId: "opencode",
+		driver: "acp",
+		imageDigest,
+		modelId: baseJob.modelId,
+		configurationRevision: baseJob.configurationRevision,
+	};
+	const repositoryPrefix = "registry.example.test/server/eep/agent-infra";
+	const image = { name, digest: imageDigest, status: "copied" };
+	const receipt = {
+		schemaVersion: 1,
+		status: "passed",
+		sourceSha: sourceCommit,
+		images: [
+			{
+				name: "agent-runtime-pi",
+				digest: `sha256:${"c".repeat(64)}`,
+				status: "present",
+			},
+			image,
+		],
+	};
+	const jobFile = join(dir, "job.json");
+	const run = async (prefix, mirror, expectedError) => {
+		const job = {
+			...baseJob,
+			...template,
+			protocol: "openai-responses-v1",
+			sourceCommit,
+			validationContext: context,
+			imageReference: `${prefix}/${name}@${imageDigest}`,
+		};
+		const bytes = JSON.stringify(job);
+		await writeFile(jobFile, bytes, { mode: 0o600 });
+		const binding = {
+			revision: "deployment-1",
+			releaseId: "release-1",
+			agentId: "agent-1",
+			expectedConfigurationRevision: 3,
+			jobFile,
+			jobFileSha256: createHash("sha256").update(bytes).digest("hex"),
+			expected: { ...template, context, kubeconfig: job.kubeconfig, mirror },
+		};
+		// The relative attempt directory stops an admitted job before Kubernetes I/O.
+		await assert.rejects(
+			publishSingleAgentTemplateValidation(
+				{
+					readBinding: async () => binding,
+					readPublication: async () => ({ status: "absent" }),
+				},
+				"relative",
+			),
+			expectedError,
+		);
+	};
+	const admitted = /PREFLIGHT_OUTPUT_NOT_PRIVATE/;
+	const refused = /PREFLIGHT_JOB_BINDING_INVALID/;
+	await run("ghcr.io/agoraio-extensions/agent-infra", undefined, admitted);
+	await run(repositoryPrefix, { repositoryPrefix, receipt }, admitted);
+	await run(repositoryPrefix, undefined, refused);
+	await run("other.example.test", { repositoryPrefix, receipt }, refused);
+	await run(
+		repositoryPrefix,
+		{ repositoryPrefix, receipt: { ...receipt, sourceSha: "f".repeat(40) } },
+		refused,
+	);
+	for (const change of [
+		{ name: "agent-runtime-pi" },
+		{ digest: `sha256:${"f".repeat(64)}` },
+		{ status: "failed" },
+	]) {
+		await run(
+			repositoryPrefix,
+			{
+				repositoryPrefix,
+				receipt: { ...receipt, images: [{ ...image, ...change }] },
+			},
+			refused,
+		);
+	}
+});
 
 test("single-Agent capture rejects a job outside its deployment tuple before starting an attempt", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "single-agent-preflight-"));
