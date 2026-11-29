@@ -1,17 +1,18 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
 	access,
 	glob,
 	lstat,
-	mkdir,
 	open,
 	readdir,
 	readFile,
 	realpath,
+	rename,
 	stat,
-	writeFile,
+	unlink,
 } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
 import {
 	createEditToolDefinition,
@@ -30,6 +31,10 @@ import {
 	piPublishedReadPath,
 	piSettledEntryType,
 } from "./pi-tools.js";
+import {
+	openWorkspaceDirectory,
+	sandboxDirectoryPath,
+} from "./sandbox-attachments.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
 import {
 	workspaceDirectoryAllowed,
@@ -194,15 +199,42 @@ export function createPiWorkspaceTools(
 	);
 	const dispatch = async (operation: PiFileDispatchOperationV1, path: string) =>
 		options.onFileDispatch?.({ operation, path });
-	const read = async (path: string) => {
-		await guardWorkspaceFile(workspace, path);
-		await dispatch("read", path);
-		return readFile(path);
-	};
+	const directories = (path: string) =>
+		relative(workspace, path).split(sep).filter(Boolean);
 	const write = async (path: string, content: string) => {
 		await guardWorkspaceFile(workspace, path);
 		await dispatch("write", path);
-		await writeFile(path, content, "utf8");
+		const directory = await openWorkspaceDirectory(
+			workspace,
+			directories(dirname(path)),
+			Number.POSITIVE_INFINITY,
+		);
+		try {
+			const root = sandboxDirectoryPath(directory);
+			const target = join(root, basename(path));
+			const stat = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "ENOENT") throw error;
+				return undefined;
+			});
+			if (stat && (!stat.isFile() || stat.nlink !== 1))
+				throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+			const temp = join(root, ".pi-write-" + randomUUID());
+			const file = await open(temp, "wx", stat ? stat.mode & 0o777 : 0o600);
+			try {
+				await file.writeFile(content, "utf8");
+				if (stat) await file.chmod(stat.mode & 0o777);
+				if ((await realpath(root)) !== dirname(path))
+					throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+				await rename(temp, target);
+			} finally {
+				await file.close();
+				await unlink(temp).catch((error: NodeJS.ErrnoException) => {
+					if (error.code !== "ENOENT") throw error;
+				});
+			}
+		} finally {
+			await directory.handle.close();
+		}
 	};
 
 	// 列举与搜索只在本 Conversation 工作区（含 .memory）内，路径上不能有符号链接。
@@ -226,13 +258,18 @@ export function createPiWorkspaceTools(
 					const marker = join(directory, ".pi-directory-access");
 					await guardWorkspaceFile(workspace, marker);
 					await dispatch("mkdir", directory);
-					await mkdir(directory, { recursive: true });
+					const opened = await openWorkspaceDirectory(
+						workspace,
+						directories(directory),
+						0,
+					);
+					await opened.handle.close();
 				},
 			},
 		}),
 		edit: createEditToolDefinition(workspace, {
 			operations: {
-				readFile: read,
+				readFile: readOperations.readFile,
 				writeFile: write,
 				access: readOperations.access,
 			},
@@ -273,7 +310,8 @@ export function createPiWorkspaceTools(
 					await guardListing(path);
 					return (await stat(path)).isDirectory();
 				},
-				readFile: async (path) => (await read(path)).toString("utf8"),
+				readFile: async (path) =>
+					(await readOperations.readFile(path)).toString("utf8"),
 			},
 		}),
 		ls: createLsToolDefinition(workspace, {

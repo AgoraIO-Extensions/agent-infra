@@ -64,6 +64,7 @@ const requestSchema = z.strictObject({
 		.optional(),
 	piSkills: z.literal(true).optional(),
 	piWorkspaceRead: z.literal(true).optional(),
+	piWorkspaceFiles: z.literal(true).optional(),
 	openCodeSkills: z.literal(true).optional(),
 	proxyPort: z.number().int().min(1).max(65535),
 	proxyToken: z.string().regex(/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/),
@@ -378,6 +379,7 @@ export async function openPiPodDaemon(input: {
 	browser?: PiPaseoBrowserPermit;
 	piSkills?: boolean;
 	piWorkspaceRead?: boolean;
+	piWorkspaceFiles?: boolean;
 	openCodeSkills?: boolean;
 	sessionRef: string;
 	model: string;
@@ -398,6 +400,7 @@ export async function openPiPodDaemon(input: {
 		...(input.browser ? { browser: input.browser } : {}),
 		...(input.piSkills ? { piSkills: true } : {}),
 		...(input.piWorkspaceRead ? { piWorkspaceRead: true } : {}),
+		...(input.piWorkspaceFiles ? { piWorkspaceFiles: true } : {}),
 		...(input.openCodeSkills ? { openCodeSkills: true } : {}),
 		proxyPort: Number(endpoint.port),
 		proxyToken: input.proxyToken,
@@ -605,6 +608,7 @@ export async function runPaseoPodCompanion(
 				piPaseoBrowserLaunch(
 					permit.browser,
 					Boolean(permit.piSkills || permit.piWorkspaceRead),
+					Boolean(permit.piWorkspaceFiles && permit.piWorkspaceRead),
 				);
 			command = [
 				pi.executable,
@@ -628,6 +632,9 @@ export async function runPaseoPodCompanion(
 				...browser?.env,
 				...(permit.piWorkspaceRead
 					? { AGENT_INFRA_PI_WORKSPACE_READ: "true" }
+					: {}),
+				...(permit.piWorkspaceFiles && permit.piWorkspaceRead
+					? { AGENT_INFRA_PI_WORKSPACE_FILES: "true" }
 					: {}),
 				...(permit.piSkills
 					? { AGENT_INFRA_PI_SKILL_READER: `${endpoint}/pi/skill-read` }

@@ -4,7 +4,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { piWorkspaceImageReadOperations } from "./pi-image-read.js";
-import { piWorkspaceReadOperations } from "./pi-policy.js";
+import {
+	createPiWorkspaceTools,
+	piWorkspaceReadOperations,
+} from "./pi-policy.js";
 import { piPublishedSkillsPrefix, piReadCallDigest } from "./pi-tools.js";
 
 /** Ordinary files stay in this Sandbox. Published Skills use the protected Host reader. */
@@ -64,4 +67,9 @@ export default function piSkillRead(pi: ExtensionAPI) {
 			return read.execute(id, input, signal, update, context);
 		},
 	});
+	if (workspaceRead && process.env.AGENT_INFRA_PI_WORKSPACE_FILES === "true") {
+		const { write, edit } = createPiWorkspaceTools(workspace);
+		pi.registerTool(write);
+		pi.registerTool(edit);
+	}
 }

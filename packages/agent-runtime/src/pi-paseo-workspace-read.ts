@@ -16,6 +16,7 @@ type TimelineItem = Extract<
 type Tool = Extract<TimelineItem, { type: "tool_call" }>;
 type Phase = "started" | "completed" | "failed" | "unknown";
 type Observation = {
+	toolId: string;
 	turnId: string;
 	callId: string;
 	phase: Exclude<Phase, "unknown">;
@@ -96,6 +97,7 @@ export function piPaseoWorkspaceReadFacts(
 	const calls = new Map<
 		string,
 		{
+			toolId: string;
 			operationRef: string;
 			attemptRef: string;
 			startedAt?: string;
@@ -104,17 +106,24 @@ export function piPaseoWorkspaceReadFacts(
 	>();
 	// With both sources available, the protected reader owns its call before the native result.
 	const starts = new Map<string, string | undefined>();
-	async function record(callId: string, phase: Phase, at?: string) {
+	async function record(
+		callId: string,
+		toolId: string,
+		phase: Phase,
+		at?: string,
+	) {
 		const previous = calls.get(callId);
+		if (previous && previous.toolId !== toolId)
+			throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 		if (previous?.phase === phase || (previous && phase === "started")) return;
 		if (previous && previous.phase !== "started")
 			throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 		const identity = previous ?? {
+			toolId,
 			operationRef: randomUUID(),
 			attemptRef: randomUUID(),
 			...(phase === "started" && at ? { startedAt: at } : {}),
 		};
-		const toolId = piToolId("read");
 		await session.recordOperationFact?.({
 			kind: "tool",
 			toolId,
@@ -139,29 +148,48 @@ export function piPaseoWorkspaceReadFacts(
 	}
 	return {
 		observe(turnId: string | null | undefined, item: Tool, at?: string) {
-			if (!turnId || item.name !== "read" || !item.callId) return;
-			if (item.detail.type !== "read" && item.detail.type !== "unknown") return;
+			if (
+				!turnId ||
+				!item.callId ||
+				!["read", "write", "edit"].includes(item.name)
+			)
+				return;
+			if (item.detail.type !== item.name && item.detail.type !== "unknown")
+				return;
 			if (
 				item.status !== "running" &&
 				item.status !== "failed" &&
-				(item.status !== "completed" || item.detail.type !== "read")
+				(item.status !== "completed" || item.detail.type !== item.name)
 			)
 				return;
 			pending.push({
 				turnId,
+				toolId: piToolId(item.name),
 				callId: piReadCallDigest(item.callId),
 				phase: item.status === "running" ? "started" : item.status,
-				source: skillReads ? readSource(item.detail, session.cwd) : undefined,
+				source:
+					item.name === "read" &&
+					skillReads &&
+					(item.detail.type === "read" || item.detail.type === "unknown")
+						? readSource(item.detail, session.cwd)
+						: "local",
 				at,
 			});
 		},
 		async reconcile(boundTurn: string) {
-			for (const { turnId, callId, phase, at, source } of pending.splice(0)) {
+			for (const {
+				turnId,
+				callId,
+				toolId,
+				phase,
+				at,
+				source,
+			} of pending.splice(0)) {
 				if (turnId !== boundTurn || skillReads?.has(callId)) continue;
 				if (phase === "started") {
 					if (calls.has(callId)) continue;
 					if (!skillReads || source === "local")
-						await record(callId, phase, at);
+						await record(callId, toolId, phase, at);
 					else if (!starts.has(callId)) starts.set(callId, at);
 					continue;
 				}
@@ -170,9 +198,9 @@ export function piPaseoWorkspaceReadFacts(
 					continue;
 				}
 				if (!calls.has(callId))
-					await record(callId, "started", starts.get(callId));
+					await record(callId, toolId, "started", starts.get(callId));
 				starts.delete(callId);
-				await record(callId, phase, at);
+				await record(callId, toolId, phase, at);
 			}
 		},
 		async close() {
@@ -182,7 +210,7 @@ export function piPaseoWorkspaceReadFacts(
 			starts.clear();
 			for (const [callId, call] of calls) {
 				if (call.phase !== "started") continue;
-				await record(callId, "unknown");
+				await record(callId, call.toolId, "unknown");
 				unfinished = true;
 			}
 			return unfinished;

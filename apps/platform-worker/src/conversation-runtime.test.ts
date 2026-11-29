@@ -3335,7 +3335,7 @@ it.each([
 		"opencode",
 		"custom",
 	].flatMap((template) =>
-		["Bash", "Skill", "Read"].map((toolId) => [template, toolId]),
+		["Bash", "Skill", "Read", "Edit"].map((toolId) => [template, toolId]),
 	),
 	["original-codex", "shell"],
 	["foreign-codex", "shell"],
@@ -3470,7 +3470,7 @@ it.each([
 			if (
 				(template === "claude" && toolId !== "shell") ||
 				(template === "original-codex" && toolId === "shell") ||
-				(template === "pi-pod" && toolId === "Read")
+				(template === "pi-pod" && ["Read", "Edit"].includes(toolId))
 			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },

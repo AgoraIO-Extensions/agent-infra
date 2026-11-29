@@ -1045,7 +1045,10 @@ function workerRuntimeEvent(
 		!(
 			options.nativeToolTemplate === "codex" && event.payload.toolId === "shell"
 		) &&
-		!(options.nativeToolTemplate === "pi" && event.payload.toolId === "Read") &&
+		!(
+			options.nativeToolTemplate === "pi" &&
+			["Read", "Edit"].includes(event.payload.toolId)
+		) &&
 		(options.nativeToolTemplate !== "claude" ||
 			![
 				"Bash",

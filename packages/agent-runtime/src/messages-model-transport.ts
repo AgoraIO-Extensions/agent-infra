@@ -58,6 +58,7 @@ export interface RuntimeMessagesTransportOptions {
 	/** Tool names admitted for this browser execution. Only client-defined tools are accepted. */
 	readonly permittedClientTools?: readonly string[];
 	readonly piWorkspaceRead?: boolean;
+	readonly piWorkspaceFiles?: boolean;
 	/** The pinned native Pi owns recovery from a confirmed rejected context. */
 	readonly piAutoCompaction?: true;
 	readonly openCodeSkills?: {
@@ -203,6 +204,9 @@ export async function openRuntimeMessagesTransport(
 		options.piWorkspaceRead
 			? new Set([
 					...(options.permittedClientTools ?? []),
+					...(options.piWorkspaceRead && options.piWorkspaceFiles
+						? ["write", "edit"]
+						: []),
 					...(options.piSkills ||
 					options.piWorkspaceRead ||
 					options.openCodeSkills

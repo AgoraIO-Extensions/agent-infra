@@ -13,6 +13,7 @@ const piEnvironment = new Set([
 	"AGENT_INFRA_PI_BROWSER_MCP_TOKEN",
 	"AGENT_INFRA_PI_SKILL_READER",
 	"AGENT_INFRA_PI_WORKSPACE_READ",
+	"AGENT_INFRA_PI_WORKSPACE_FILES",
 ]);
 
 const codexEnvironment = new Set(["PATH", "HOME", "TMPDIR", "CODEX_HOME", "OPENAI_API_KEY"]);

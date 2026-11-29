@@ -148,6 +148,8 @@ it.each(["read", "write", "edit"] as const)(
 			const owner = join(workspace, "owner.txt");
 			await writeFile(owner, "prefix SYNTHETIC_OWNER_CANARY");
 			await expect(execute("owner.txt")).resolves.toHaveProperty("content");
+			await link(foreign, join(workspace, "linked.txt"));
+			await expect(execute("linked.txt")).rejects.toThrow();
 			await symlink(foreign, join(workspace, "escape.txt"));
 			await symlink(foreign, join(workspace, "Capture d’écran.txt"));
 			await symlink(foreign, join(workspace, "capture\u202fPM.txt"));

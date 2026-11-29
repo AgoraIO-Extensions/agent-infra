@@ -96,3 +96,30 @@ it("routes Pi's @ reference to the existing published Skill reader using the nor
 		vi.unstubAllEnvs();
 	}
 });
+
+it("registers native writes and edits only for an ordinary writable workspace", async () => {
+	const workspace = await realpath(
+		await mkdtemp(join(tmpdir(), "pi-workspace-files-")),
+	);
+	const registerTool = vi.fn<ExtensionAPI["registerTool"]>();
+	try {
+		vi.stubEnv("AGENT_INFRA_PI_WORKSPACE", workspace);
+		vi.stubEnv("AGENT_INFRA_PI_WORKSPACE_READ", "true");
+		vi.stubEnv("AGENT_INFRA_PI_WORKSPACE_FILES", "");
+		piSkillRead({ registerTool } as unknown as ExtensionAPI);
+		expect(registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
+			"read",
+		]);
+		registerTool.mockClear();
+		vi.stubEnv("AGENT_INFRA_PI_WORKSPACE_FILES", "true");
+		piSkillRead({ registerTool } as unknown as ExtensionAPI);
+		expect(registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
+			"read",
+			"write",
+			"edit",
+		]);
+	} finally {
+		vi.unstubAllEnvs();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
