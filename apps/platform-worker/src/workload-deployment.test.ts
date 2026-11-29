@@ -660,9 +660,13 @@ describe("production Worker deployment", () => {
 });
 
 describe("authenticated Workload Runtime probe", () => {
-	it.each(["agent", "session"] as const)(
-		"passes the admitted Browser declaration and local evidence to the %s Host",
-		async (scope) => {
+	it.each([
+		["agent", undefined],
+		["session", undefined],
+		["session", "550e8400-e29b-41d4-a716-446655440000"],
+	] as const)(
+		"passes the admitted Browser declaration to the %s Host with registered Pod %s",
+		async (scope, registeredPodUid) => {
 			const directory = await temporaryDirectory();
 			const base = probeInput();
 			const browserDeclaration: BrowserCapabilityDeclarationV1 = {
@@ -755,6 +759,7 @@ describe("authenticated Workload Runtime probe", () => {
 			const sandboxId = "01451701-1234-4321-8765-000000000001";
 			const app = createRuntimeHostApp({
 				host,
+				registeredPodUid,
 				readinessWorkerId: runtimeAuth.workerId,
 				serviceToken:
 					scope === "session"
@@ -781,7 +786,11 @@ describe("authenticated Workload Runtime probe", () => {
 				probe({
 					...base,
 					...(scope === "session"
-						? { baseUrl, sessionSandboxId: sandboxId }
+						? {
+								baseUrl,
+								sessionSandboxId: sandboxId,
+								registeredSessionPodUid: registeredPodUid,
+							}
 						: {}),
 					browserBinding: browserProbe.binding,
 					browserRelease: { kind: "standard", validUntil: 4_102_444_800_000 },

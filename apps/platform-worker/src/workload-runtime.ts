@@ -225,6 +225,7 @@ export interface WorkloadRuntimeOptionsV1 {
 		readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
 		/** Store-owned Sandbox identifier supplied only after live Service identity verification. */
 		readonly sessionSandboxId?: string;
+		readonly registeredSessionPodUid?: string;
 		readonly browserBinding?: {
 			readonly agentId: string;
 			readonly sessionId: string;
