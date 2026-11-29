@@ -170,11 +170,18 @@ export async function claudePodPrompt(root = piDeploymentFiles) {
 	return path ? await readFile(path, "utf8") : undefined;
 }
 
+export function openCodeBrowserToolNames(permit: PiPaseoBrowserPermit) {
+	return [
+		...permit.operations.map((operation) => `browser_browser_${operation}`),
+		"browser_write_report",
+	];
+}
+
 export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
 		"model" | "proxyToken" | "levels"
-	>,
+	> & { readonly browser?: PiPaseoBrowserPermit },
 	endpoint: string,
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
@@ -184,6 +191,10 @@ export async function openCodePodConfig(
 		(file): file is string => file !== undefined,
 	);
 	const modelId = `anthropic/${permit.model}`;
+	const browserTools = permit.browser
+		? openCodeBrowserToolNames(permit.browser)
+		: [];
+
 	return {
 		...(files.length ? { instructions: files } : {}),
 		model: modelId,
@@ -207,9 +218,26 @@ export async function openCodePodConfig(
 				},
 			},
 		},
-		tools: { "*": false, ...(skills ? { read: true } : {}) },
+		...(permit.browser
+			? {
+					mcp: {
+						browser: {
+							type: "remote",
+							url: `http://127.0.0.1:${permit.browser.port}/mcp`,
+							headers: { Authorization: `Bearer ${permit.browser.token}` },
+							oauth: false,
+						},
+					},
+				}
+			: {}),
+		tools: {
+			"*": false,
+			...Object.fromEntries(browserTools.map((name) => [name, true])),
+			...(skills ? { read: true } : {}),
+		},
 		permission: {
 			"*": "deny",
+			...Object.fromEntries(browserTools.map((name) => [name, "allow"])),
 			...(skills
 				? {
 						read: "ask",
