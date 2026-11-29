@@ -22,6 +22,11 @@ import {
 import type { WorkloadReconciliationStateV1 } from "./workload-reconciliation.js";
 
 export interface TaskRuntimeRecoveryStateV1 {
+	/** Store-persisted managed target binding for already dispatched work. */
+	readonly registeredRuntime?: {
+		readonly hostPodUid: string;
+		readonly sessionPodUid: string;
+	};
 	/** Production Store supplies this under the original claim lease; absence never permits routing. */
 	readonly sandboxResource?: SessionSandboxRuntimeStateV1 | null;
 	readonly metadataRecovery?: ConversationMetadataRecoveryV1;
