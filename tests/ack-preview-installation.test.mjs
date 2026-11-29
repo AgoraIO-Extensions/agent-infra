@@ -18,6 +18,7 @@ import { unpack } from "../deploy/ack/preflight-results.ts";
 import {
 	assertPreviewBranch,
 	persistPreviewMaterial,
+	preparePreviewDeployment,
 	preparePreviewDestroy,
 	preparePreviewPreflight,
 	restorePreviewMaterial,
@@ -52,6 +53,7 @@ function fixture(t) {
 		metadata: {
 			name: slot,
 			uid,
+			resourceVersion: "11",
 			creationTimestamp: "2026-01-01T00:00:00Z",
 			labels: {
 				"agent-infra.agora.io/environment": "p1",
@@ -73,6 +75,7 @@ function fixture(t) {
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
 			"if(has('secrets')&&has('type=helm.sh/release.v1')){const rows=s.records??s.history??[]; console.log(rows.map(r=>(r.name??'sh.helm.release.v1.agent-infra.v'+r.revision)+'|'+(r.uid??'3d077710-0dc1-40d8-8b90-f8ec1b5f6b79')+'|'+(r.version??'123')+'|'+r.revision+'|'+r.status).join('\\n'));if(s.afterRecords){s.records=s.afterRecords;delete s.afterRecords;fs.writeFileSync(file,JSON.stringify(s));}process.exit(0);}",
 			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){o=s.historyValues?.[a[a.indexOf('--revision')+1]]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
+			"else if(has('patch')&&has('namespace')){const [u,v,add]=JSON.parse(a[a.indexOf('-p')+1]);const m=s.namespace.metadata;if(s.failPatch||u.op!=='test'||u.path!=='/metadata/uid'||u.value!==m.uid||v.op!=='test'||v.path!=='/metadata/resourceVersion'||v.value!==m.resourceVersion)process.exit(1);if(add.path==='/metadata/annotations')m.annotations=add.value;else m.annotations[add.path.split('/').at(-1).replace('~1','/')]=add.value;o=s.namespace;fs.writeFileSync(file,JSON.stringify(s));}",
 			"else if(has('get')&&has('namespace')){o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;if(!has('kube-system')&&s.nextNamespace){s.namespace=s.nextNamespace;delete s.nextNamespace;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status')){o=s.marker;if(s.nextMarker){s.marker=s.nextMarker;delete s.nextMarker;fs.writeFileSync(file,JSON.stringify(s));}}else if(has('get')&&has('secret'))o=s.store;",
 			"else if(has('create')){if(s.store)process.exit(1);s.store=JSON.parse(fs.readFileSync(0));s.store.metadata.resourceVersion='1';fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
@@ -596,6 +599,110 @@ test("interrupted revisions preserve their occupying branch even when status is 
 	);
 	f.set({ namespace: undefined });
 	assert.doesNotThrow(() => assertPreviewBranch(f.options, other.branch));
+});
+
+test("replace clears only the verified foreign installation, then bootstrap receives its original source material", (t) => {
+	const f = fixture(t);
+	const original = JSON.stringify({
+		schemaVersion: 1,
+		environment: "p1",
+		namespace: slot,
+		installationId: id,
+	});
+	f.write("installation.json", original);
+	const owner = {
+		branch: "work/A",
+		sourceSha: "a".repeat(40),
+		runId: "49",
+		attempt: "1",
+	};
+	const deployment = {
+		name: "agent-infra",
+		namespace: slot,
+		revision: "1",
+		status: "failed",
+	};
+	const occupied = {
+		namespace: f.namespace,
+		release: deployment,
+		history: [{ revision: 1, status: "failed" }],
+		values: { previewSlot: owner },
+	};
+	const attempts = [];
+	const select = (
+		branch,
+		replace,
+		destroy,
+		attempt = "1",
+		state = "incomplete",
+	) =>
+		preparePreviewDeployment(
+			f.options,
+			branch,
+			{ state },
+			replace,
+			{ runId: "50", attempt },
+			(uid) => {
+				attempts.push(uid);
+				assert.equal(
+					JSON.parse(readFileSync(f.installation)).namespaceUid,
+					uid,
+				);
+				destroy();
+			},
+		);
+	const finish = () =>
+		f.set({ namespace: undefined, release: undefined, history: [] });
+	assert.equal(select("work/B", true, finish, "1", "empty"), null);
+	f.set(occupied);
+	assert.equal(select("work/A", true, finish), uid);
+	assert.throws(() => select("work/B", false, finish), /SLOT_OCCUPIED/);
+	assert.throws(() => select("work/B", true, finish, "2"), /TARGET_CHANGED/);
+	f.write(
+		"installation.json",
+		JSON.stringify({ ...JSON.parse(original), namespaceUid: uid }),
+	);
+	assert.throws(() => select("work/B", true, finish), /ID_MISMATCH/);
+	assert.equal(f.state().namespace.metadata.annotations, undefined);
+	f.write("installation.json", original);
+	f.set({ failPatch: true });
+	assert.throws(() => select("work/B", true, finish), /COMMAND_FAILED/);
+	f.set({ failPatch: false });
+	assert.deepEqual(attempts, []);
+	assert.throws(
+		() =>
+			select("work/B", true, () => {
+				throw Error("interrupted");
+			}),
+		/interrupted/,
+	);
+	assert.equal(readFileSync(f.installation, "utf8"), original);
+	const reserved = f.state().namespace;
+	const key = "agent-infra.agora.io/preview-replace-run";
+	assert.equal(reserved.metadata.annotations[key], "50/" + uid);
+	const differentUid = "deb6fff0-3180-4c09-b195-f0997d04a722";
+	f.set({
+		namespace: { metadata: { ...reserved.metadata, uid: differentUid } },
+	});
+	assert.throws(() => select("work/B", true, finish, "2"), /TARGET_CHANGED/);
+	f.set({ namespace: reserved });
+	assert.throws(
+		() => select("work/B", true, () => {}, "2"),
+		/DESTROY_INCOMPLETE/,
+	);
+	assert.equal(select("work/B", true, finish, "3"), null);
+	assert.deepEqual(attempts, [uid, uid, uid]);
+	assert.equal(readFileSync(f.installation, "utf8"), original);
+	assert.equal(restorePreviewMaterial(f.options, null).identity, undefined);
+	f.set(occupied);
+	assert.throws(
+		() => restorePreviewMaterial(f.options, null),
+		/NAMESPACE_CHANGED/,
+	);
+	f.set({
+		namespace: { metadata: { ...f.namespace.metadata, uid: undefined } },
+	});
+	assert.throws(() => select("work/B", true, finish), /NAMESPACE_MISMATCH/);
 });
 
 test("destroy binds an active, terminating or already gone slot to the original UID and distinguishes an untouched slot", (t) => {

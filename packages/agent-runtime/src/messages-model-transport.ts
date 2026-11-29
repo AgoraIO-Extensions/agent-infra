@@ -56,6 +56,8 @@ export interface RuntimeMessagesTransportOptions {
 	readonly maxRequestBytes?: number;
 	readonly textOnly?: true;
 	readonly piWorkspaceRead?: boolean;
+	/** The pinned native Pi owns recovery from a confirmed rejected context. */
+	readonly piAutoCompaction?: true;
 	readonly openCodeSkills?: {
 		readonly folders: readonly string[];
 		verifySources(): Promise<void>;
@@ -107,6 +109,50 @@ const failureBody = JSON.stringify({
 		message: "Runtime model request failed",
 	},
 });
+/** Only a recognized Anthropic rejection can let native Pi shorten and resubmit the context. */
+async function knownPiContextOverflow(response: Response) {
+	if (
+		response.status !== 400 ||
+		!response.body ||
+		response.headers
+			.get("content-type")
+			?.split(";")[0]
+			?.trim()
+			.toLowerCase() !== "application/json"
+	)
+		return false;
+	try {
+		const chunks: Uint8Array[] = [];
+		let bytes = 0;
+		// A short error body can still stall. Preserve the known HTTP failure
+		// when its optional classification cannot finish promptly.
+		const errorBody = response.body.pipeThrough(
+			new TransformStream<Uint8Array, Uint8Array>(),
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		for await (const chunk of errorBody) {
+			bytes += chunk.length;
+			if (bytes > 16_384) return false;
+			chunks.push(chunk);
+		}
+		const body = JSON.parse(
+			new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+		);
+		if (
+			body?.type !== "error" ||
+			body.error?.type !== "invalid_request_error" ||
+			typeof body.error.message !== "string"
+		)
+			return false;
+		const limit =
+			/^prompt is too long: ([1-9]\d{0,9}) tokens > ([1-9]\d{0,9}) maximum$/.exec(
+				body.error.message,
+			);
+		return !!limit && Number(limit[1]) > Number(limit[2]);
+	} catch {
+		return false;
+	}
+}
 function reject(
 	response: ServerResponse,
 	status = 400,
@@ -207,12 +253,15 @@ export async function openRuntimeMessagesTransport(
 			}
 			active++;
 			let diagnosticReceipt: RuntimeMessagesDiagnosticReceipt | undefined;
-			try {
-				if (!skillReader && !request.url?.includes("/count_tokens"))
-					diagnosticReceipt = options.openDiagnosticReceipt?.();
-			} catch {
-				// Diagnostics cannot authorize, retry, or fail a model request.
-			}
+			const bindDiagnostic = () => {
+				try {
+					if (!skillReader && !request.url?.includes("/count_tokens"))
+						diagnosticReceipt = options.openDiagnosticReceipt?.();
+				} catch {
+					// Diagnostics cannot authorize, retry, or fail a model request.
+				}
+			};
+			if (!options.openRequest) bindDiagnostic();
 			const controller = new AbortController();
 			controllers.add(controller);
 			response.once("close", () => {
@@ -418,6 +467,8 @@ export async function openRuntimeMessagesTransport(
 				}
 				assertOpen();
 				requestContext = await options.openRequest?.(purpose);
+				// Per-request model intent now exists, including native compaction.
+				if (requestContext) bindDiagnostic();
 				assertOpen();
 				stage = "credential";
 				const resolveCredential =
@@ -470,8 +521,26 @@ export async function openRuntimeMessagesTransport(
 				);
 
 				if (!upstream.ok) {
-					void upstream.body?.cancel().catch(() => {});
 					statusCode = upstream.status;
+					if (
+						options.piAutoCompaction &&
+						purpose === "main" &&
+						(await knownPiContextOverflow(upstream))
+					) {
+						await receipt("failed", false, diagnostic());
+						response.writeHead(400, { "content-type": "application/json" });
+						response.end(
+							JSON.stringify({
+								type: "error",
+								error: {
+									type: "invalid_request_error",
+									message: "prompt is too long",
+								},
+							}),
+						);
+						return;
+					}
+					void upstream.body?.cancel().catch(() => {});
 					const outcome = upstream.status >= 500 ? "unknown" : "failed";
 					// A known auxiliary rejection is an ordinary tool failure. An
 					// uncertain send still seals the entire Query against replay.

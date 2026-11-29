@@ -197,6 +197,7 @@ function validatePreviewDeployment(errors, preview) {
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},
     confirm_slot: {description: "Type p1 to destroy this slot", type: "string"},
+    replace: {description: "Clear p1 data before deploying a different branch", type: "boolean", default: false},
     check_access: {description: "Check the preview identity's slot and isolation permissions", type: "boolean", default: false},
   };
   const {jobs, ...schedule} = preview ?? {};

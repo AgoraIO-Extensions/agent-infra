@@ -34,6 +34,7 @@ export function piToolId(toolName: unknown) {
 }
 export const piDeploymentFiles = "/opt/agent/deployment-view/published/files";
 export const piPublishedSkillsPrefix = `${piDeploymentFiles}/.agents/skills/`;
+export const piSettledEntryType = "agent-infra-turn-settled-v1";
 export const piProjectReadTitle = "agent-infra-published-skill-read";
 
 /** Match Pi's optional @ and current-directory components while preserving the published filename. */
