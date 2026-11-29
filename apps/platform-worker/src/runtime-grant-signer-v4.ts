@@ -235,7 +235,10 @@ export function createWorkerRuntimeGrantSignerV4(options: SignerOptionsV4) {
 				request.operation.id !== request.executionId ||
 				request.keyBinding.purpose !==
 					(request.executionSource === "web" ||
-					request.executionSource === "wecom"
+					request.executionSource === "wecom" ||
+					(request.executionSource === "platform-api" &&
+						request.principal.kind === "user" &&
+						(request.channelId === "api" || request.channelId === "api:user"))
 						? "personal"
 						: "agent-default")
 			)
@@ -407,14 +410,25 @@ export function createWorkerRuntimeGrantSignerV4(options: SignerOptionsV4) {
 				throw new TypeError("Runtime V4 business authorization is required");
 			const submit = "selection" in request;
 			const native = "capabilityId" in request;
-			const purpose =
-				request.executionSource === "web" || request.executionSource === "wecom"
-					? "personal"
-					: "agent-default";
+			const personal =
+				request.executionSource === "web" ||
+				request.executionSource === "wecom" ||
+				(request.executionSource === "platform-api" &&
+					request.principal.kind === "user" &&
+					(request.channelId === "api" || request.channelId === "api:user"));
+			const purpose = personal ? "personal" : "agent-default";
+			const legacyApiUserDefault =
+				request.executionSource === "platform-api" &&
+				request.principal.kind === "user" &&
+				request.keyBinding.purpose === "agent-default" &&
+				request.keyBinding.subjectId === request.agentId;
 			if (
-				request.keyBinding.purpose !== purpose ||
-				request.keyBinding.subjectId !==
-					(purpose === "personal" ? request.principal.id : request.agentId) ||
+				(!legacyApiUserDefault && request.keyBinding.purpose !== purpose) ||
+				(!legacyApiUserDefault &&
+					request.keyBinding.subjectId !==
+						(purpose === "personal"
+							? request.principal.id
+							: request.agentId)) ||
 				(purpose === "personal" && request.principal.kind !== "user") ||
 				request.operation.kind !==
 					(submit || native ? "execution" : "message") ||

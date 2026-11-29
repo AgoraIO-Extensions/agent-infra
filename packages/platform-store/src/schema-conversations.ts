@@ -320,6 +320,10 @@ export const conversationExecutions = platformSchema.table(
 				AND ((${table.executionSource} in ('web', 'wecom')
 					AND ${table.relayKeyPurpose} = 'personal'
 					AND ${table.relayKeySubjectId} = ${table.actorId})
+					OR (${table.executionSource} = 'platform-api'
+					AND ${table.principalType} = 'user'
+					AND ${table.relayKeyPurpose} = 'personal'
+					AND ${table.relayKeySubjectId} = ${table.actorId})
 					OR (${table.executionSource} in ('platform-api', 'eval')
 					AND ${table.relayKeyPurpose} = 'agent-default'
 					AND ${table.relayKeySubjectId} = ${table.agentId}))

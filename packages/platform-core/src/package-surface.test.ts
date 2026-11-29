@@ -138,6 +138,7 @@ describe("platform-core package surface", () => {
 			"conversationEventBatchLimitV1",
 			"conversationExecutionKeySubjectV1",
 			"conversationExecutionSourceV1",
+			"conversationExecutionUsesPersonalRelayKeyV1",
 			"conversationQueueCapacityV1",
 			"conversationQueueDeadlineLimitV1",
 			"conversationQueueDeadlineV1",

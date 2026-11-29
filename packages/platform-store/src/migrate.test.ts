@@ -2292,6 +2292,7 @@ describe("published Relay authority migration", () => {
 			106,
 			107,
 			108,
+			109,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2469,9 +2470,13 @@ describe("published Relay authority migration", () => {
 			idx: 107,
 			tag: "0107_runtime_target_registrations",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 108)).toMatchObject({
 			idx: 108,
 			tag: "0108_connection_historical_revocation",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 109,
+			tag: "0109_personal_api_relay_key",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2725,6 +2730,7 @@ describe("published Relay authority migration", () => {
 						: [
 								// 0042 admits the Platform's own cancellation event.
 								"conversation_events:conversation_event_source_binding",
+								"conversation_executions:conversation_execution_key_binding",
 								"conversation_executions:conversation_execution_original_digest_binding",
 								"conversation_executions:conversation_execution_principal_type_valid",
 								"conversation_executions:conversation_execution_task_wait_binding",

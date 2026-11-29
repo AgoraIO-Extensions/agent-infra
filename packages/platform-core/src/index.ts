@@ -104,6 +104,7 @@ export {
 	type ConversationExecutionSourceV1,
 	conversationExecutionKeySubjectV1,
 	conversationExecutionSourceV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 } from "./conversation-execution-types.js";
 export type { ConversationGenerationIsolationV1 } from "./conversation-generation-isolation.js";
 export {

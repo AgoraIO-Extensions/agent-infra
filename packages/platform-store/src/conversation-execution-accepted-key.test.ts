@@ -42,8 +42,9 @@ async function accepted(
 		kind: channel === "api:application" ? "application" : "user",
 		id: "original-subject",
 	} as const;
-	const purpose = channel === "web" ? "personal" : "agent-default";
-	const subjectId = channel === "web" ? principal.id : "original-agent";
+	const personal = channel === "web" || channel === "api:user";
+	const purpose = personal ? "personal" : "agent-default";
+	const subjectId = personal ? principal.id : "original-agent";
 	const request = RuntimeSubmitTurnRequestV4Schema.parse({
 		schemaVersion: 4,
 		requestId: "request",

@@ -4,6 +4,7 @@ import {
 	ConversationExecutionError,
 	type ConversationExecutionSourceV1,
 	conversationExecutionKeySubjectV1,
+	conversationExecutionUsesPersonalRelayKeyV1,
 	isTaskApiChannelV1,
 	PersonalApiCredentialErrorV1,
 	type PersonalApiTaskAdmissionAuthorityV1,
@@ -179,8 +180,11 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 		if (!binding) {
 			if (
 				subject.purpose === "personal" &&
-				(subject.executionSource === "web" ||
-					subject.executionSource === "wecom")
+				conversationExecutionUsesPersonalRelayKeyV1(
+					subject.executionSource,
+					boundary.channelId,
+					boundary.principal,
+				)
 			)
 				throw new ConversationExecutionError("personal_relay_key_unavailable");
 			return null;

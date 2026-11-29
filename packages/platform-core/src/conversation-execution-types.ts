@@ -43,6 +43,21 @@ export function conversationExecutionSourceV1(
 	throw new TypeError("Execution source cannot be confirmed");
 }
 
+/** Personal API tasks use the authenticated user's Relay Key. */
+export function conversationExecutionUsesPersonalRelayKeyV1(
+	source: ConversationExecutionSourceV1,
+	channelId: string,
+	principal: TaskPrincipalV1,
+): boolean {
+	return (
+		source === "web" ||
+		source === "wecom" ||
+		(source === "platform-api" &&
+			principal.kind === "user" &&
+			isTaskApiChannelV1(channelId, principal))
+	);
+}
+
 /** Current Agent access is protected by its locked revision in the Store. */
 export function conversationExecutionKeySubjectV1(
 	authority: ConversationExecutionAuthorityV1,
@@ -113,7 +128,11 @@ export function conversationExecutionKeySubjectV1(
 	)
 		return null;
 	const executionSource = conversationExecutionSourceV1(boundary.channelId);
-	return executionSource === "web" || executionSource === "wecom"
+	return conversationExecutionUsesPersonalRelayKeyV1(
+		executionSource,
+		boundary.channelId,
+		boundary.principal,
+	)
 		? { executionSource, purpose: "personal", subjectId: boundary.principal.id }
 		: {
 				executionSource,
