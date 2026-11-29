@@ -859,7 +859,7 @@ async function prepareCoreSdkSession(
 			(e) => e.name === "AGENT_INFRA_RUNTIME_TEXT_ONLY",
 		),
 	).toEqual(
-		driver === "codex"
+		driver === "codex" || trial
 			? [{ name: "AGENT_INFRA_RUNTIME_TEXT_ONLY", value: "true" }]
 			: [],
 	);
