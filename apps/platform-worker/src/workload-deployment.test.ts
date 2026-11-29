@@ -764,6 +764,7 @@ describe("authenticated Workload Runtime probe", () => {
 						? { baseUrl, sessionSandboxId: sandboxId }
 						: {}),
 					browserBinding: browserProbe.binding,
+					browserRelease: { kind: "standard", validUntil: 4_102_444_800_000 },
 					manifest: {
 						...base.manifest,
 						capabilities: {
@@ -784,6 +785,7 @@ describe("authenticated Workload Runtime probe", () => {
 			).toHaveLength(2);
 			expect(assembled).toEqual({
 				declaration: browserDeclaration,
+				browserRelease: { kind: "standard", validUntil: 4_102_444_800_000 },
 				binding: browserProbe.binding,
 				manifestDigest: base.imageDigest,
 				probe: browserProbe,

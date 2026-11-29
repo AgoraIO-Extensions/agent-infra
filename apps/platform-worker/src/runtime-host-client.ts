@@ -1186,6 +1186,7 @@ export function createWorkerRuntimeHostClientV3(
 		schema: { parse(input: unknown): T },
 		responseSchema: { parse(input: unknown): R },
 		signal?: AbortSignal,
+		responseLimit = maximumResponseBytes,
 	): Promise<R> {
 		let body: T;
 		try {
@@ -1203,7 +1204,7 @@ export function createWorkerRuntimeHostClientV3(
 		);
 		try {
 			return responseSchema.parse(
-				JSON.parse(await boundedResponseText(response)),
+				JSON.parse(await boundedResponseText(response, responseLimit)),
 			);
 		} catch {
 			return failure("RUNTIME_RESPONSE_INVALID", true);
@@ -1293,6 +1294,7 @@ export function createWorkerRuntimeHostClientV3(
 				RuntimeBrowserHandoffRequestV3Schema,
 				RuntimeBrowserHandoffResponseV3Schema,
 				signal,
+				value.handoff.kind === "page" ? 2_016_384 : maximumResponseBytes,
 			),
 		browserSideEffect: (
 			value: RuntimeBrowserSideEffectConfirmationRequestV3,

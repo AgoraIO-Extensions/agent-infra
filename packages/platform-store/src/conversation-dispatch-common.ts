@@ -61,6 +61,7 @@ export interface ConversationRow {
 	personal_runtime_target: unknown;
 	sandbox?: SessionSandboxBindingV1;
 	sandbox_ready: boolean;
+	sandboxResourceFence?: number;
 	id: string;
 	agent_id: string;
 	actor_id: string;

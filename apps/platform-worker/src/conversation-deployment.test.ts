@@ -1081,6 +1081,7 @@ async function prepareCoreSdkSession(
 		attempts: 0,
 	};
 	let sessionReceiptTime = new Date().toISOString();
+	let onSessionProbeResponse: (() => void) | undefined;
 	let probedOperations = declaration.operations;
 	let sessionCore: "passed" | "failed" = "passed";
 	let browserAvailable = true;
@@ -1089,6 +1090,7 @@ async function prepareCoreSdkSession(
 			if (!input.sessionSandboxId)
 				return { core: "passed", capabilities: flags };
 			if (!browserAvailable) return { core: sessionCore, capabilities: flags };
+			onSessionProbeResponse?.();
 			return {
 				core: "passed",
 				capabilities: {
@@ -1117,9 +1119,16 @@ async function prepareCoreSdkSession(
 			};
 		},
 	);
+	const browserRelease = {
+		kind: "standard",
+		validUntil: Date.now() + 60_000,
+		candidateUserId: claim.sandbox.principal.id,
+	} as const;
+	const readStandardBrowserRelease = vi.fn(async () => browserRelease);
 	const businessResolver = createProductionConversationRuntimeResolverV2({
 		workload: {
 			...f.options,
+			readStandardBrowserRelease,
 			probeRuntime,
 			policy,
 			client: { ...f.client, namespace },
@@ -1176,11 +1185,22 @@ async function prepareCoreSdkSession(
 		driver === "pi" ? true : undefined,
 	);
 	if (driver === "pi") {
+		expect(readStandardBrowserRelease).toHaveBeenCalledTimes(1);
+		expect(readStandardBrowserRelease).toHaveBeenCalledWith(
+			{
+				templateId: projection.standardTemplateBinding.templateId,
+				imageDigest: deployment.imageDigest,
+				modelBinding: projection.standardTemplateBinding,
+				browserDeclaration: declaration,
+			},
+			claim.sandbox.principal.id,
+		);
 		expect(probeRuntime).toHaveBeenCalledWith(
 			expect.objectContaining({
 				sessionSandboxId: claim.sandbox.sandboxId,
 				baseUrl: businessTarget.baseUrl,
 				fence: claim.resourceFence,
+				browserRelease,
 				browserBinding: {
 					agentId: claim.sandbox.agentId,
 					sessionId: claim.sandbox.sessionId,
@@ -1191,6 +1211,19 @@ async function prepareCoreSdkSession(
 				},
 			}),
 		);
+		{
+			using clock = vi.spyOn(Date, "now");
+			const validUntil = Date.now() + 1000;
+			readStandardBrowserRelease.mockResolvedValueOnce({
+				...browserRelease,
+				validUntil,
+			});
+			onSessionProbeResponse = () => clock.mockReturnValue(validUntil);
+			await expect(businessResolver(businessRequest)).resolves.toEqual(
+				businessTarget,
+			);
+			onSessionProbeResponse = undefined;
+		}
 		probedOperations = ["observe"];
 		await expect(businessResolver(businessRequest)).resolves.toMatchObject({
 			baseUrl: businessTarget.baseUrl,

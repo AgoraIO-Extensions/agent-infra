@@ -3449,8 +3449,11 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					runtime: request.runtime,
 				});
 			case "revoke":
-				handoff.assertBinding(request.runtime);
-				return handoff.revoke(request.reason);
+				return handoff.revokeRequest(
+					request.handoffId,
+					request.runtime,
+					request.reason,
+				);
 			case "browser-crashed":
 				handoff.assertBinding(request.runtime);
 				return handoff.markBrowserCrashed();

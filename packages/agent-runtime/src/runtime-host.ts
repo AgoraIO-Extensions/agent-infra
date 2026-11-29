@@ -121,7 +121,10 @@ import {
 	WorkloadReadinessRequestV1Schema,
 	WorkloadReadinessResponseV1Schema,
 } from "@agent-infra/contracts/runtime";
-import type { RuntimeBrowserCapabilityAssemblyFailureV1 } from "./browser-capability.js";
+import {
+	discoverRuntimeBrowserCapabilityV1,
+	type RuntimeBrowserCapabilityAssemblyFailureV1,
+} from "./browser-capability.js";
 import type {
 	RuntimeBrowserExecutionContextV1,
 	RuntimeDriver,
@@ -235,15 +238,10 @@ export interface RuntimeHostOptions {
 		| RuntimeBrowserExecutionContextV1
 		| undefined
 		| Promise<RuntimeBrowserExecutionContextV1 | undefined>;
-	/** Deployment-owned Browser controller factory; receives only verified readiness binding. */
+	/** Publish the verified Workload Browser declaration, scope and local probe. */
 	onBrowserCapabilityAssembly?: (
 		input:
-			| {
-					readonly declaration: BrowserCapabilityDeclarationV1;
-					readonly binding: BrowserCapabilityBindingV1;
-					readonly manifestDigest: string;
-					readonly probe: RuntimeBrowserCapabilityProbeEvidenceV1;
-			  }
+			| ReadinessBrowserAssembly
 			| RuntimeBrowserCapabilityAssemblyFailureV1
 			| undefined,
 	) => void;
@@ -271,12 +269,24 @@ export interface RuntimeHostNativeMetadataReadContextV1
 	readonly now?: () => number;
 }
 
+type AdmittedBrowserContext = RuntimeBrowserExecutionContextV1 & {
+	readonly authorizeRelease?: (principal?: RuntimePrincipalV1) => void;
+};
+type ReadinessBrowserAssembly = {
+	readonly declaration: BrowserCapabilityDeclarationV1;
+	readonly binding: BrowserCapabilityBindingV1;
+	readonly manifestDigest: string;
+	readonly probe: RuntimeBrowserCapabilityProbeEvidenceV1;
+	readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
+};
+
 export type RuntimeBrowserExecutionContextFactoryInputV1 =
 	RuntimeBrowserExecutionContextV1 & {
 		/** Exact admitted Runtime Execution; never selected by caller input. */
 		readonly executionId: string;
 		/** Initial page revision for the newly assembled request-local context. */
 		readonly pageRevision: number;
+		readonly originalReceiptOnly?: true;
 	};
 
 function invalidRequest(): never {
@@ -411,12 +421,12 @@ function isInterruption(operation: Pick<StoredOperation, "kind">) {
  * Browser context and fail closed in the Driver.
  */
 export function runtimeBrowserExecutionContextForCommand(
-	browser: RuntimeBrowserExecutionContextV1 | undefined,
+	browser: AdmittedBrowserContext | undefined,
 	command: Pick<
 		RuntimeDriverCommand,
 		"agentId" | "conversationId" | "sessionGeneration"
 	>,
-): RuntimeBrowserExecutionContextV1 | undefined {
+): AdmittedBrowserContext | undefined {
 	if (
 		browser?.binding.agentId !== command.agentId ||
 		browser.binding.conversationId !== command.conversationId ||
@@ -428,9 +438,10 @@ export function runtimeBrowserExecutionContextForCommand(
 
 async function createBrowserExecutionContextForCommand(
 	factory: RuntimeHostOptions["createBrowserExecutionContext"],
-	browser: RuntimeBrowserExecutionContextV1 | undefined,
+	browser: AdmittedBrowserContext | undefined,
 	executionId: string,
 	principal: RuntimeBrowserExecutionContextV1["principal"] = undefined,
+	originalReceiptOnly?: true,
 ): Promise<RuntimeBrowserExecutionContextV1 | undefined> {
 	if (!browser) return undefined;
 	const admittedVersion = browser.capabilityVersion;
@@ -438,8 +449,21 @@ async function createBrowserExecutionContextForCommand(
 	const admittedPrincipal = principal
 		? Object.freeze(structuredClone(principal))
 		: undefined;
+	const { authorizeRelease, ...snapshot } = browser;
+	const assertCurrent = authorizeRelease
+		? () => authorizeRelease(admittedPrincipal)
+		: undefined;
+	if (assertCurrent && !originalReceiptOnly) {
+		try {
+			assertCurrent();
+		} catch (error) {
+			if (isRuntimeAuthorizationDenial(error)) return undefined;
+			throw error;
+		}
+	}
 	const admittedContext: RuntimeBrowserExecutionContextV1 = {
-		...browser,
+		...snapshot,
+		...(assertCurrent ? { assertReleaseCurrent: assertCurrent } : {}),
 		binding: structuredClone(admittedBinding),
 		...(admittedPrincipal ? { principal: admittedPrincipal } : {}),
 	};
@@ -455,6 +479,7 @@ async function createBrowserExecutionContextForCommand(
 		binding: structuredClone(admittedBinding),
 		executionId,
 		pageRevision: 1,
+		...(originalReceiptOnly ? { originalReceiptOnly } : {}),
 	});
 	if (
 		!created ||
@@ -463,8 +488,48 @@ async function createBrowserExecutionContextForCommand(
 		!isDeepStrictEqual(created.principal, admittedPrincipal)
 	)
 		return undefined;
-	return Object.freeze({
+	if (originalReceiptOnly)
+		return Object.freeze({
+			binding: Object.freeze(admittedBinding),
+			capabilityVersion: admittedVersion,
+			principal: admittedPrincipal,
+			isCurrent: created.isCurrent,
+			verifyFormReceipt: created.verifyFormReceipt,
+			close: created.close,
+		});
+	const { executeTool, executeSideEffect, handoff } = created;
+	const guarded: RuntimeBrowserExecutionContextV1 = {
 		...created,
+		...(assertCurrent && { assertReleaseCurrent: assertCurrent }),
+		executeTool:
+			executeTool &&
+			((...args) => {
+				assertCurrent?.();
+				return executeTool(...args);
+			}),
+		executeSideEffect:
+			executeSideEffect &&
+			((...args) => {
+				if (args[0].command === "confirm") assertCurrent?.();
+				return executeSideEffect(...args);
+			}),
+		handoff: handoff && {
+			...handoff,
+			controller: {
+				...handoff.controller,
+				request: (...args) => {
+					assertCurrent?.();
+					return handoff.controller.request(...args);
+				},
+				takeOver: (...args) => {
+					assertCurrent?.();
+					return handoff.controller.takeOver(...args);
+				},
+			},
+		},
+	};
+	return Object.freeze({
+		...guarded,
 		capabilityVersion: admittedVersion,
 		binding: Object.freeze(structuredClone(admittedBinding)),
 		...(admittedPrincipal
@@ -872,11 +937,41 @@ export class RuntimeHost {
 		done: Promise<void>;
 	}>();
 	private browserAssemblyEpoch = 0;
-	private lastBrowserReadiness?: {
-		declaration: BrowserCapabilityDeclarationV1;
-		binding: BrowserCapabilityBindingV1;
-	};
-	private browserExecutionContext?: RuntimeBrowserExecutionContextV1;
+	private browserReadinessIssuedAt = 0;
+	private currentBrowserAssembly?: ReadinessBrowserAssembly;
+	private readonly activeBrowserExecutions = new Map<
+		string,
+		RuntimeBrowserExecutionContextV1
+	>();
+	private assertBrowserReleaseCurrent(
+		admitted: ReadinessBrowserAssembly,
+		principal?: RuntimePrincipalV1,
+	) {
+		const current = this.currentBrowserAssembly;
+		if (
+			this.closed ||
+			!current?.browserRelease ||
+			current.browserRelease.kind !== admitted.browserRelease?.kind ||
+			(current.browserRelease.kind === "standard" &&
+				current.browserRelease.candidateUserId !== undefined &&
+				(principal?.kind !== "user" ||
+					current.browserRelease.candidateUserId !== principal.id)) ||
+			(admitted.browserRelease?.kind === "standard" &&
+				admitted.browserRelease.candidateUserId !== undefined &&
+				(principal?.kind !== "user" ||
+					admitted.browserRelease.candidateUserId !== principal.id)) ||
+			!isDeepStrictEqual(current.binding, admitted.binding) ||
+			!isDeepStrictEqual(current.declaration, admitted.declaration) ||
+			!isDeepStrictEqual(current.probe.provenance, admitted.probe.provenance) ||
+			!isDeepStrictEqual(current.probe.operations, admitted.probe.operations) ||
+			!(
+				"operations" in
+				discoverRuntimeBrowserCapabilityV1({ schemaVersion: 1 }, current)
+			)
+		)
+			runtimeAuthorizationDenied();
+	}
+	private browserExecutionContext?: AdmittedBrowserContext;
 	private closed = false;
 
 	private projectProviderCapabilities(
@@ -997,6 +1092,41 @@ export class RuntimeHost {
 		if (this.closed) runtimeAuthorizationDenied();
 		return this.v3 ?? runtimeAuthorizationDenied();
 	}
+	private browserForControl(
+		request: Pick<
+			RuntimeBrowserHandoffRequestV3,
+			"agentId" | "conversationId" | "sessionGeneration" | "executionId"
+		>,
+		principal: RuntimePrincipalV1,
+	) {
+		const browser = runtimeBrowserExecutionContextForCommand(
+			this.activeBrowserExecutions.get(request.executionId),
+			request,
+		);
+		if (!browser || !isDeepStrictEqual(browser.principal, principal))
+			runtimeAuthorizationDenied();
+		return browser;
+	}
+	private retainBrowser(
+		executionId: string,
+		browser: RuntimeBrowserExecutionContextV1,
+	) {
+		const original = this.activeBrowserExecutions.get(executionId);
+		if (original) runtimeAuthorizationDenied();
+		let closing: Promise<void> | undefined;
+		const active: RuntimeBrowserExecutionContextV1 = Object.freeze({
+			...browser,
+			close: () => {
+				if (this.activeBrowserExecutions.get(executionId) === active)
+					this.activeBrowserExecutions.delete(executionId);
+				closing ??= Promise.resolve().then(() => browser.close?.());
+				return closing;
+			},
+		});
+		this.activeBrowserExecutions.set(executionId, active);
+		return active;
+	}
+
 	private async executeBrowserHandoffV3(
 		request: RuntimeBrowserHandoffRequestV3,
 		claims: import("@agent-infra/contracts/runtime").RuntimeExecutionGrantClaimsV2,
@@ -1014,25 +1144,85 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserHandoffV3:${nativeSessionStateCategory(session.session)}`,
 			);
-		const admitted = runtimeBrowserExecutionContextForCommand(
-			this.browserExecutionContext,
-			request,
-		);
-		const browser = await createBrowserExecutionContextForCommand(
-			this.options.createBrowserExecutionContext,
-			admitted,
-			request.executionId,
-			claims.principal,
-		);
-		if (!browser) runtimeAuthorizationDenied();
+		const browser = this.browserForControl(request, claims.principal);
 		signal.throwIfAborted();
+		if (
+			request.handoff.kind === "request" ||
+			request.handoff.kind === "take-over"
+		)
+			browser.assertReleaseCurrent?.();
+		const command = request.handoff;
+		const handoff = browser.handoff;
+		const readRuntime = handoff?.runtime;
+		if (command.kind === "page") {
+			if (
+				!handoff?.page ||
+				!readRuntime ||
+				request.principal.kind !== "user" ||
+				command.operatorId !== request.principal.id ||
+				command.runtime.subjectId !== request.principal.id
+			)
+				runtimeAuthorizationDenied();
+			const live = () => {
+				signal.throwIfAborted();
+				if (
+					(this.options.grantValidationV2?.now ?? Date.now)() >=
+					claims.expiresAt
+				)
+					runtimeAuthorizationDenied();
+				this.options.store.checkRequestV3(claims);
+				this.browserForControl(request, claims.principal);
+				if (command.command.kind !== "view") browser.assertReleaseCurrent?.();
+				const actual = readRuntime();
+				// Page revision may advance within the pinned Page while the owner is in control.
+				handoff.controller.assertBinding({
+					...command.runtime,
+					pageRevision: actual.pageRevision,
+				});
+				if (
+					!command.runtime.authorized ||
+					!command.runtime.browserAlive ||
+					!actual.authorized ||
+					!actual.browserAlive
+				)
+					runtimeAuthorizationDenied();
+				return actual;
+			};
+			live();
+			const record = handoff.controller.snapshot();
+			if (!record || record.handoffId !== command.handoffId)
+				runtimeAuthorizationDenied();
+			if (command.command.kind === "view" && record.status !== "active")
+				return { record };
+			const assertOperator = () =>
+				handoff.controller.assertOperator({
+					handoffId: command.handoffId,
+					operatorId: command.operatorId,
+					runtime: live(),
+				});
+			assertOperator();
+			const view = await handoff.page(command.command, assertOperator);
+			assertOperator();
+			return { record, view };
+		}
+		const current = handoff?.runtime?.();
+		// The original request and all stored operation bindings remain immutable. A
+		// navigated revision can only be obtained from this live, pinned controller.
+		const runtime =
+			current && command.kind === "return-to-agent"
+				? { ...command.runtime, pageRevision: current.pageRevision }
+				: command.runtime;
 		const record = await this.options.driver.executeBrowserHandoff(
 			nativeSessionRef,
 			request.executionId,
-			request.handoff as import("./driver.js").RuntimeBrowserHandoffRequestV1,
+			{
+				...command,
+				runtime,
+			} as import("./driver.js").RuntimeBrowserHandoffRequestV1,
 			{ browser },
 		);
-		return record ?? null;
+		if (record?.status !== "active") handoff?.clearFrame?.();
+		return { record: record ?? null };
 	}
 	private async executeBrowserSideEffectV3(
 		request: import("@agent-infra/contracts/runtime").RuntimeBrowserSideEffectConfirmationRequestV3,
@@ -1051,22 +1241,56 @@ export class RuntimeHost {
 			nativeSessionRequired(
 				`executeBrowserSideEffectV3:${nativeSessionStateCategory(session.session)}`,
 			);
-		const admitted = runtimeBrowserExecutionContextForCommand(
-			this.browserExecutionContext,
-			request,
-		);
-		const browser = await createBrowserExecutionContextForCommand(
-			this.options.createBrowserExecutionContext,
-			admitted,
-			request.executionId,
-			claims.principal,
-		);
-		if (!browser) runtimeAuthorizationDenied();
-		signal.throwIfAborted();
+		const revalidate = () => {
+			signal.throwIfAborted();
+			if (
+				this.closed ||
+				(this.options.grantValidationV2?.now ?? Date.now)() >= claims.expiresAt
+			)
+				runtimeAuthorizationDenied();
+			this.options.store.checkRequestV3(claims);
+		};
+		revalidate();
+		if (request.verifyOnly) {
+			if (!this.options.driver.queryBrowserSideEffect)
+				runtimeAuthorizationDenied();
+			const live = this.activeBrowserExecutions.has(request.executionId);
+			const browser = live
+				? this.browserForControl(request, claims.principal)
+				: await createBrowserExecutionContextForCommand(
+						this.options.createBrowserExecutionContext,
+						runtimeBrowserExecutionContextForCommand(
+							this.browserExecutionContext,
+							request,
+						),
+						request.executionId,
+						claims.principal,
+						true,
+					);
+			try {
+				if (!browser?.principal || browser.isCurrent?.() === false)
+					runtimeAuthorizationDenied();
+				return await this.options.driver.queryBrowserSideEffect(
+					nativeSessionRef,
+					request.executionId,
+					{ ...request, revalidate },
+					{ browser },
+					signal,
+				);
+			} finally {
+				if (!live) await browser?.close?.();
+			}
+		}
+		const browser = this.browserForControl(request, claims.principal);
+		const authorizeDecision = () => {
+			revalidate();
+			if (request.command === "confirm") browser.assertReleaseCurrent?.();
+		};
+		authorizeDecision();
 		return this.options.driver.executeBrowserSideEffect(
 			nativeSessionRef,
 			request.executionId,
-			request,
+			{ ...request, revalidate: authorizeDecision },
 			{ browser },
 			signal,
 		);
@@ -1096,7 +1320,13 @@ export class RuntimeHost {
 		// A closed Host cannot authorize another request. Release its Key references
 		// without changing running/unknown receipts or claiming native drain.
 		// In-flight requests retain their own credential until Driver close drains them.
+		await Promise.allSettled(
+			[...this.activeBrowserExecutions.values()].map((browser) =>
+				browser.close?.(),
+			),
+		);
 		this.executionKeys.clear();
+		this.activeBrowserExecutions.clear();
 	}
 	/**
 	 * Return the request-scoped file port only when deployment wiring supplied
@@ -1141,6 +1371,7 @@ export class RuntimeHost {
 			executionGrant: Object.freeze({ ...request.grant }),
 		});
 		const port = fileBridge(binding, evidence);
+		const readBrowserInput = port.readBrowserInput?.bind(port);
 		const operationId = request.operation.id;
 		const assertOperationCurrent = () =>
 			this.options.store.assertOperationAuthorityCurrent(
@@ -1151,6 +1382,36 @@ export class RuntimeHost {
 			);
 		return {
 			readInput: (fileId, signal) => port.readInput(fileId, signal),
+			...(readBrowserInput
+				? {
+						readBrowserInput: async (
+							fileId: string,
+							operationRef: string,
+							signal?: AbortSignal,
+						) => {
+							assertOperationCurrent();
+							const input = await readBrowserInput(
+								fileId,
+								operationRef,
+								signal,
+							);
+							// A later confirmed form submission uses its own request signal and the original file authority.
+							const revalidate = () => {
+								this.requireLegacyHost();
+								assertOperationCurrent();
+								input.revalidate();
+							};
+							try {
+								signal?.throwIfAborted();
+								revalidate();
+								return { ...input, revalidate };
+							} catch (error) {
+								await input.body.cancel().catch(() => {});
+								throw error;
+							}
+						},
+					}
+				: {}),
 			writeResult: async (descriptor, body, options) => {
 				// #3226：结果写入以当前可续期的执行授权为准，而不是签名 Grant 的窗口；
 				// 停止、撤权或代次变化后不再发起写入。
@@ -2714,24 +2975,31 @@ export class RuntimeHost {
 				503,
 				true,
 			);
-		verify(request, authenticatedWorkerId);
-		const browserAssemblyEpoch = ++this.browserAssemblyEpoch;
+		const claims = verify(request, authenticatedWorkerId);
+		// A delayed, still-valid readiness call cannot restore a superseded release.
+		const older = claims.issuedAt < this.browserReadinessIssuedAt;
+		this.browserReadinessIssuedAt = Math.max(
+			claims.issuedAt,
+			this.browserReadinessIssuedAt,
+		);
+		const browserAssemblyEpoch = older
+			? undefined
+			: ++this.browserAssemblyEpoch;
 		const publishBrowserAssembly = (
 			input:
-				| {
-						readonly declaration: BrowserCapabilityDeclarationV1;
-						readonly binding: BrowserCapabilityBindingV1;
-						readonly manifestDigest: string;
-						readonly probe: RuntimeBrowserCapabilityProbeEvidenceV1;
-				  }
+				| ReadinessBrowserAssembly
 				| RuntimeBrowserCapabilityAssemblyFailureV1
 				| undefined,
 		) => {
 			if (browserAssemblyEpoch !== this.browserAssemblyEpoch) return;
+			this.currentBrowserAssembly =
+				input && "binding" in input ? input : undefined;
 			this.browserExecutionContext =
 				input && "binding" in input && "probe" in input
 					? {
 							capabilityVersion: input.probe.capabilityVersion,
+							authorizeRelease: (principal) =>
+								this.assertBrowserReleaseCurrent(input, principal),
 							binding: {
 								agentId: input.binding.agentId,
 								conversationId: input.binding.sessionId,
@@ -2742,26 +3010,29 @@ export class RuntimeHost {
 							},
 						}
 					: undefined;
-			this.lastBrowserReadiness =
-				input && "binding" in input
-					? { declaration: input.declaration, binding: input.binding }
-					: undefined;
-			this.options.onBrowserCapabilityAssembly?.(input);
+			this.options.onBrowserCapabilityAssembly?.(
+				input && "binding" in input && !input.browserRelease
+					? {
+							failure: {
+								status: "unavailable",
+								errorCode: "BROWSER_CAPABILITY_UNAVAILABLE",
+								reason: "Browser release scope is missing",
+								retryable: true,
+							},
+						}
+					: input,
+			);
 		};
-		// An equivalent in-flight refresh can keep using its unexpired, verified receipt.
+		// Keep an unexpired receipt usable only while an equivalent signed scope is refreshed.
+		const current = this.currentBrowserAssembly;
 		if (
-			!this.lastBrowserReadiness ||
-			!isDeepStrictEqual(
-				request.browserDeclaration,
-				this.lastBrowserReadiness.declaration,
-			) ||
-			!isDeepStrictEqual(
-				request.browserBinding,
-				this.lastBrowserReadiness.binding,
-			)
+			!current ||
+			!isDeepStrictEqual(claims.browserDeclaration, current.declaration) ||
+			!isDeepStrictEqual(claims.browserBinding, current.binding) ||
+			!isDeepStrictEqual(claims.browserRelease, current.browserRelease)
 		)
 			publishBrowserAssembly(
-				request.browserDeclaration
+				claims.browserDeclaration
 					? {
 							failure: {
 								status: "unavailable",
@@ -2775,7 +3046,7 @@ export class RuntimeHost {
 		if (!this.options.driver.probeReadiness) driverInvalid();
 		const piSdk = this.options.runtimeDriverBinding?.adapter === "pi-paseo-sdk";
 		const timeoutMs =
-			piSdk && request.browserDeclaration && request.browserBinding
+			piSdk && claims.browserDeclaration && claims.browserBinding
 				? PI_BROWSER_SESSION_READINESS_TIMEOUT_MS
 				: 10_000;
 		const controller = new AbortController();
@@ -2864,19 +3135,19 @@ export class RuntimeHost {
 					true,
 				);
 			verify(request, authenticatedWorkerId);
-			const browserBinding = request.browserBinding;
+			const browserBinding = claims.browserBinding;
 
 			// SDK browser readiness is established by this Host's local, signed Session probe.
 			let browserProbe = piSdk ? undefined : capabilities.browser;
 			if (
 				!browserProbe?.binding &&
-				request.browserDeclaration &&
+				claims.browserDeclaration &&
 				browserBinding &&
 				this.options.probeBrowserCapability
 			) {
 				try {
 					browserProbe = await this.options.probeBrowserCapability({
-						declaration: request.browserDeclaration,
+						declaration: claims.browserDeclaration,
 						binding: browserBinding,
 						signal: bounded,
 					});
@@ -2886,10 +3157,9 @@ export class RuntimeHost {
 			}
 			if (bounded.aborted || this.closed) throw interrupted();
 			verify(request, authenticatedWorkerId);
-			let verifiedSdkBrowser: typeof browserProbe;
 			if (browserProbe)
 				capabilities = { ...capabilities, browser: browserProbe };
-			if (!request.browserDeclaration) {
+			if (!claims.browserDeclaration) {
 				publishBrowserAssembly(undefined);
 			} else if (
 				browserBinding &&
@@ -2900,9 +3170,9 @@ export class RuntimeHost {
 				browserProbe?.binding &&
 				isDeepStrictEqual(browserBinding, browserProbe.binding)
 			) {
-				if (piSdk) verifiedSdkBrowser = browserProbe;
 				publishBrowserAssembly({
-					declaration: request.browserDeclaration,
+					declaration: claims.browserDeclaration,
+					browserRelease: claims.browserRelease,
 					binding: browserBinding,
 					manifestDigest: request.imageDigest,
 					probe: browserProbe,
@@ -2918,6 +3188,21 @@ export class RuntimeHost {
 					},
 				});
 			}
+			if (
+				capabilities.browser &&
+				(browserAssemblyEpoch !== this.browserAssemblyEpoch ||
+					!this.currentBrowserAssembly?.browserRelease ||
+					!(
+						"operations" in
+						discoverRuntimeBrowserCapabilityV1(
+							{ schemaVersion: 1 },
+							this.currentBrowserAssembly,
+						)
+					))
+			) {
+				const { browser: _unavailable, ...core } = capabilities;
+				capabilities = core;
+			}
 			const projectedReadinessCapabilities =
 				this.projectProviderCapabilities(capabilities);
 			const { grant: _proof, ...binding } = request;
@@ -2926,12 +3211,14 @@ export class RuntimeHost {
 				core: "passed",
 				capabilities: {
 					...projectedReadinessCapabilities,
-					...(verifiedSdkBrowser ? { browser: verifiedSdkBrowser } : {}),
+					...(piSdk && capabilities.browser
+						? { browser: capabilities.browser }
+						: {}),
 				},
 			});
 		} catch (error) {
 			publishBrowserAssembly(
-				request.browserDeclaration
+				claims.browserDeclaration
 					? {
 							failure: {
 								status: "unavailable",
@@ -3653,8 +3940,13 @@ export class RuntimeHost {
 				isTerminalRuntimeStatus(result.status)) ||
 			result.outcome === "busy" ||
 			result.outcome === "rejected"
-		)
+		) {
 			this.executionKeys.delete(operation.executionId);
+			void this.activeBrowserExecutions
+				.get(operation.executionId)
+				?.close?.()
+				.catch(() => undefined);
+		}
 	}
 
 	private async finalizeEventExecutionKey(
@@ -3811,6 +4103,14 @@ export class RuntimeHost {
 								readInput(fileId: string, signal?: AbortSignal) {
 									return originalFileBridge.readInput(fileId, signal);
 								},
+								...(originalFileBridge.readBrowserInput
+									? {
+											readBrowserInput:
+												originalFileBridge.readBrowserInput.bind(
+													originalFileBridge,
+												),
+										}
+									: {}),
 								revalidate() {
 									originalFileBridge.revalidate();
 								},
@@ -3851,8 +4151,14 @@ export class RuntimeHost {
 				operation.command.executionId,
 				operation.keyScopeV4?.principal,
 			);
-			const executionContext = browser
-				? { ...(driverContext ?? {}), browser }
+			const executionBrowser =
+				browser?.principal &&
+				(operation.command.kind === "submit-turn" ||
+					operation.command.kind === "native-command")
+					? this.retainBrowser(operation.command.executionId, browser)
+					: browser;
+			const executionContext = executionBrowser
+				? { ...(driverContext ?? {}), browser: executionBrowser }
 				: driverContext;
 			const executed = await callDriverExecute(() =>
 				this.options.driver.execute(operation.command, executionContext),

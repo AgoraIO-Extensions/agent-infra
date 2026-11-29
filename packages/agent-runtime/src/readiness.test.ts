@@ -5,6 +5,7 @@ import {
 	type WorkloadReadinessRequestV1,
 } from "@agent-infra/contracts/runtime";
 import { describe, expect, it } from "vitest";
+import { browserConformanceCapability } from "./browser-conformance.test-support.js";
 import { createExecutionGrantVerifier } from "./grant.js";
 import { createWorkloadReadinessVerifierV1 } from "./readiness.js";
 
@@ -66,6 +67,69 @@ describe("Workload readiness proof isolation", () => {
 			"Workload readiness authorization is invalid",
 		);
 	});
+	it("binds the browser declaration, session and release to the signed readiness grant", () => {
+		const { schemaVersion, capabilityVersion, operations, policy } =
+			browserConformanceCapability;
+		const browserDeclaration = {
+			schemaVersion,
+			capabilityVersion,
+			operations,
+			policy,
+		};
+		const browserBinding = {
+			agentId: binding.agentId,
+			sessionId: "session-a",
+			sessionGeneration: 1,
+			resourceFence: binding.fence,
+			workloadRevision: binding.workloadRevision,
+			imageDigest: binding.imageDigest,
+		};
+		const browserRelease = {
+			kind: "standard" as const,
+			validUntil: now + 60_000,
+		};
+		const fields = { browserDeclaration, browserBinding, browserRelease };
+		const proof = { ...signed({ ...claims, ...fields }), ...fields };
+		expect(verify(proof, "worker-a")).toMatchObject(fields);
+		for (const changed of [
+			{
+				browserDeclaration: {
+					...browserDeclaration,
+					capabilityVersion: capabilityVersion + 1,
+				},
+			},
+			{ browserBinding: { ...browserBinding, sessionGeneration: 2 } },
+			{
+				browserRelease: {
+					...browserRelease,
+					validUntil: browserRelease.validUntil + 1,
+				},
+			},
+			{ browserRelease: { kind: "custom" as const } },
+		]) {
+			expect(() => verify({ ...proof, ...changed }, "worker-a")).toThrow(
+				"Workload readiness authorization is invalid",
+			);
+		}
+		const { browserRelease: _release, ...withoutRelease } = proof;
+		expect(() => verify(withoutRelease, "worker-a")).toThrow();
+		expect(() => verify({ ...signed(), ...fields }, "worker-a")).toThrow();
+	});
+	it.each([0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
+		"requires a positive safe Unix millisecond deadline for a signed standard release (%s)",
+		(validUntil) => {
+			const browserRelease = { kind: "standard" as const, validUntil };
+			expect(() =>
+				verify(
+					{
+						...signed({ ...claims, browserRelease }),
+						browserRelease,
+					},
+					"worker-a",
+				),
+			).toThrow();
+		},
+	);
 	it.each([
 		["purpose", "turn.submit"],
 		["audience", "runtime_host"],

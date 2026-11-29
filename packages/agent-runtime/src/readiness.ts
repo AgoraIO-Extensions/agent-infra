@@ -91,13 +91,14 @@ export function createWorkloadReadinessVerifierV1(options: {
 				)
 					denied();
 			if (
+				claims.requestId !== request.requestId ||
+				claims.traceId !== request.traceId ||
 				!isDeepStrictEqual(
 					claims.browserDeclaration,
 					request.browserDeclaration,
 				) ||
 				!isDeepStrictEqual(claims.browserBinding, request.browserBinding) ||
-				claims.requestId !== request.requestId ||
-				claims.traceId !== request.traceId
+				!isDeepStrictEqual(claims.browserRelease, request.browserRelease)
 			)
 				denied();
 			return claims;

@@ -244,10 +244,10 @@ export async function readSessionSandboxRuntimeState(
 }
 
 /** Read after locking Conversation so a resource observation cannot race this snapshot. */
-export async function readSessionSandboxReadiness(
+export async function readReadySessionSandboxFence(
 	transaction: Transaction,
 	binding: SessionSandboxBindingV1,
-): Promise<boolean> {
+): Promise<number | undefined> {
 	const [row] = await transaction<
 		{
 			status: string;
@@ -261,15 +261,15 @@ export async function readSessionSandboxReadiness(
    where sandbox_id = ${binding.sandboxId} and conversation_id = ${binding.sessionId}
      and session_generation = ${binding.generation}
  `;
-	return (
-		!!row &&
+	return row &&
 		isSessionSandboxReadyV1({
 			status: row.status,
 			desiredState: row.desired_state,
 			resourceFence: Number(row.resource_fence),
 			observationStatus: row.observation_status,
 		})
-	);
+		? Number(row.resource_fence)
+		: undefined;
 }
 
 /**

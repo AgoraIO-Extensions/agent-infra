@@ -2823,7 +2823,9 @@ function normalizeNetworkPolicySpec(spec: V1NetworkPolicy["spec"]) {
 function owned(
 	current: KubernetesObject,
 	expected: KubernetesObject,
-	allocation: SessionSandboxResourceInputV1,
+	allocation: SessionSandboxLabelIdentityV1 & {
+		readonly resourceFence: number;
+	},
 	controllerResource?: SessionSandboxResourceIdentityV1,
 ) {
 	const currentLabels = current.metadata?.labels ?? {};
@@ -2859,7 +2861,8 @@ function owned(
 /** A Core replacement must still belong to the recorded Sandbox and allocation fence. */
 export function isOwnedCoreSessionPodV1(
 	pod: KubernetesObject,
-	allocation: SessionSandboxAllocationV1,
+	allocation: SessionSandboxLabelIdentityV1 &
+		Pick<SessionSandboxAllocationV1, "namespace" | "podName" | "resourceFence">,
 	sandbox: SessionSandboxResourceIdentityV1,
 ) {
 	return (

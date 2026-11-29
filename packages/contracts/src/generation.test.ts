@@ -425,6 +425,7 @@ describe("standard contract artifacts", () => {
 			"/api/v2/task-feedback/{executionId}",
 			"/api/v2/workspace-snapshots",
 			"/api/v2/workspace-snapshots/{snapshotId}",
+			"/api/v3/deployment/configuration",
 		]);
 		const nativeCapability =
 			artifacts.pilotBrowserOpenapiV2.paths[

@@ -105,6 +105,9 @@ export function createBrowserHandoffControllerV1(input: {
 	readonly capability: Capability | (() => Capability);
 	readonly now?: () => number;
 	readonly timeoutMs?: number;
+	readonly currentPage?: () =>
+		| { pageId: string; pageRevision: number }
+		| undefined;
 }) {
 	assertBinding(input.binding);
 	const now = input.now ?? Date.now;
@@ -116,6 +119,8 @@ export function createBrowserHandoffControllerV1(input: {
 	)
 		throw new Error("BROWSER_HANDOFF_TIMEOUT_INVALID");
 	let record: BrowserHandoffRecordV1 | undefined;
+	let originalPage: { pageId: string; pageRevision: number } | undefined;
+	const changes = new EventTarget();
 
 	function readCapability(): Capability {
 		return typeof input.capability === "function"
@@ -142,6 +147,7 @@ export function createBrowserHandoffControllerV1(input: {
 
 	function assertCurrentBinding(
 		snapshot: BrowserHandoffRuntimeSnapshotV1,
+		earliestRevision?: number,
 	): void {
 		if (
 			snapshot.subjectId !== input.binding.subjectId ||
@@ -160,7 +166,16 @@ export function createBrowserHandoffControllerV1(input: {
 			throw new Error("BROWSER_HANDOFF_IMAGE_BINDING_STALE");
 		if (snapshot.capabilityVersion !== input.binding.capabilityVersion)
 			throw new Error("BROWSER_HANDOFF_CAPABILITY_STALE");
-		if (snapshot.pageRevision !== input.binding.pageRevision)
+		const page = input.currentPage?.();
+		const latestRevision = page?.pageRevision ?? input.binding.pageRevision;
+		if (
+			(input.currentPage &&
+				(!page || (originalPage && originalPage.pageId !== page.pageId))) ||
+			!(
+				snapshot.pageRevision >= (earliestRevision ?? latestRevision) &&
+				snapshot.pageRevision <= latestRevision
+			)
+		)
 			throw new Error("BROWSER_HANDOFF_PAGE_REVISION_STALE");
 	}
 
@@ -175,6 +190,7 @@ export function createBrowserHandoffControllerV1(input: {
 				status: "expired",
 				terminalReason: "BROWSER_HANDOFF_EXPIRED",
 			};
+			changes.dispatchEvent(new Event("change"));
 		}
 	}
 
@@ -188,6 +204,9 @@ export function createBrowserHandoffControllerV1(input: {
 		runtime: BrowserHandoffRuntimeSnapshotV1,
 	): BrowserHandoffRecordV1 {
 		assertReason(reason);
+		expireIfNeeded();
+		if (!record || terminalStatuses.has(record.status))
+			originalPage = undefined;
 		requireCapability();
 		requireCurrent(runtime);
 		expireIfNeeded();
@@ -195,6 +214,8 @@ export function createBrowserHandoffControllerV1(input: {
 			if (record.reason === reason) return cloneRecord(record);
 			throw new Error("BROWSER_HANDOFF_ALREADY_ACTIVE");
 		}
+		const page = input.currentPage?.();
+		originalPage = page && { ...page };
 		const requestedAt = now();
 		record = {
 			handoffId: `handoff-${randomUUID()}`,
@@ -234,6 +255,68 @@ export function createBrowserHandoffControllerV1(input: {
 		return cloneRecord(record);
 	}
 
+	function assertOperator(input_: {
+		readonly handoffId: string;
+		readonly operatorId: string;
+		readonly runtime: BrowserHandoffRuntimeSnapshotV1;
+	}): void {
+		requireCapability();
+		expireIfNeeded();
+		if (!record || record.handoffId !== input_.handoffId)
+			throw new Error("BROWSER_HANDOFF_NOT_FOUND");
+		if (record.status !== "active")
+			throw new Error("BROWSER_HANDOFF_NOT_ACTIVE");
+		if (
+			record.operatorId !== input_.operatorId ||
+			input_.operatorId !== input.binding.subjectId
+		)
+			throw new Error("BROWSER_HANDOFF_OPERATOR_DENIED");
+		requireCurrent(input_.runtime);
+	}
+
+	function waitForReturn(
+		handoffId: string,
+		signal: AbortSignal,
+	): Promise<BrowserHandoffRecordV1> {
+		return new Promise((resolve, reject) => {
+			const stop = () => {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", check);
+				changes.removeEventListener("change", check);
+			};
+			const check = () => {
+				const current = snapshot();
+				if (
+					signal.aborted ||
+					!current ||
+					current.handoffId !== handoffId ||
+					terminalStatuses.has(current.status)
+				) {
+					stop();
+					if (
+						!signal.aborted &&
+						current?.handoffId === handoffId &&
+						current.status === "completed"
+					)
+						resolve(current);
+					else
+						reject(
+							new Error(
+								current?.terminalReason ?? "BROWSER_HANDOFF_INTERRUPTED",
+							),
+						);
+				}
+			};
+			const timer = setTimeout(
+				check,
+				Math.max(1, Date.parse(record?.expiresAt ?? "") - now()),
+			);
+			signal.addEventListener("abort", check, { once: true });
+			changes.addEventListener("change", check);
+			check();
+		});
+	}
+
 	function returnToAgent(input_: {
 		readonly handoffId: string;
 		readonly operatorId: string;
@@ -266,6 +349,8 @@ export function createBrowserHandoffControllerV1(input: {
 						: "BROWSER_HANDOFF_RETURN_UNCONFIRMED",
 			};
 			throw error;
+		} finally {
+			changes.dispatchEvent(new Event("change"));
 		}
 	}
 
@@ -278,6 +363,7 @@ export function createBrowserHandoffControllerV1(input: {
 		expireIfNeeded();
 		if (!record || terminalStatuses.has(record.status)) return snapshot();
 		record = { ...record, status: "revoked", terminalReason: reason };
+		changes.dispatchEvent(new Event("change"));
 		return cloneRecord(record);
 	}
 
@@ -289,7 +375,20 @@ export function createBrowserHandoffControllerV1(input: {
 			status: "crashed",
 			terminalReason: "BROWSER_HANDOFF_BROWSER_CRASHED",
 		};
+		changes.dispatchEvent(new Event("change"));
 		return cloneRecord(record);
+	}
+
+	function revokeRequest(
+		handoffId: string | undefined,
+		runtime: BrowserHandoffRuntimeSnapshotV1,
+		reason?: Parameters<typeof revoke>[0],
+	): BrowserHandoffRecordV1 | undefined {
+		if (!record || record.handoffId !== handoffId)
+			throw new Error("BROWSER_HANDOFF_NOT_FOUND");
+		// The persisted grant may still carry the revision at takeover after the owner navigates.
+		assertCurrentBinding(runtime, originalPage?.pageRevision);
+		return revoke(reason);
 	}
 
 	function isAgentPaused(): boolean {
@@ -336,11 +435,15 @@ export function createBrowserHandoffControllerV1(input: {
 	return {
 		snapshot,
 		request,
+		assertOperator,
+		waitForReturn,
 		takeOver,
 		returnToAgent,
 		revoke,
+		revokeRequest,
 		markBrowserCrashed,
-		assertBinding: assertCurrentBinding,
+		assertBinding: (runtime: BrowserHandoffRuntimeSnapshotV1) =>
+			assertCurrentBinding(runtime),
 		isAgentPaused,
 		assertAgentAccess,
 		agentObservation,

@@ -22,6 +22,7 @@ import type {
 	BrowserHandoffRecordV1,
 	BrowserHandoffRuntimeSnapshotV1,
 } from "./browser-handoff.js";
+import type { BrowserSessionFilesV1 } from "./browser-session-files.js";
 import type {
 	RuntimeFileBridgePortV1,
 	RuntimeFileResultReceiptV1,
@@ -116,6 +117,8 @@ export interface RuntimeNativeMetadataReaderV2 {
 /** Verified Browser binding supplied only for one Runtime execution. */
 export interface RuntimeBrowserExecutionContextV1 {
 	readonly capabilityVersion: number;
+	/** Recheck the admitted release before starting a Browser operation. */
+	readonly assertReleaseCurrent?: () => void;
 	/** Verified Runtime principal for this request; never durable Browser state. */
 	readonly principal?: RuntimePrincipalV1;
 	readonly binding: {
@@ -130,11 +133,16 @@ export interface RuntimeBrowserExecutionContextV1 {
 		request: RuntimeBrowserToolExecutionRequestV1,
 		signal: AbortSignal,
 		revalidate?: () => void,
+		files?: BrowserSessionFilesV1,
 	) => Promise<RuntimeBrowserToolExecutionResultV1>;
 	readonly executeSideEffect?: (
 		request: RuntimeBrowserSideEffectConfirmationRequestV1,
 		signal: AbortSignal,
 	) => Promise<RuntimeBrowserSideEffectConfirmationResultV1>;
+	readonly verifyFormReceipt?: (
+		receipt: import("./browser-form-submission.js").BrowserFormReceipt,
+		signal: AbortSignal,
+	) => Promise<boolean>;
 	readonly handoff?: RuntimeBrowserHandoffContextV1;
 	/** Recheck the exact live Session binding after a signed readiness refresh. */
 	readonly isCurrent?: () => boolean;
@@ -174,6 +182,10 @@ export interface RuntimeBrowserToolExecutionResultV1 {
 	readonly attemptRef: string;
 	readonly binding: RuntimeBrowserToolExecutionRequestV1["binding"];
 	readonly phase: "completed" | "failed" | "unknown";
+	readonly confirmation?: Extract<
+		import("@agent-infra/contracts/runtime").RuntimeBrowserRequestV2,
+		{ type: "browser.side_effect" }
+	>["payload"];
 	readonly contentItems: readonly {
 		readonly type: "inputText";
 		readonly text: string;
@@ -184,6 +196,11 @@ export interface RuntimeBrowserToolExecutionResultV1 {
 
 export interface RuntimeBrowserSideEffectConfirmationRequestV1 {
 	readonly command: "confirm" | "reject" | "cancel";
+	readonly observeFileSelection?: () => Promise<void>;
+	readonly revalidate?: () => void;
+	readonly observeReceipt?: (
+		receipt: import("./browser-form-submission.js").BrowserFormReceipt,
+	) => Promise<void>;
 	readonly binding: {
 		readonly actionId: string;
 		readonly confirmationId: string;
@@ -211,6 +228,17 @@ export interface RuntimeBrowserSideEffectConfirmationResultV1 {
 
 export interface RuntimeBrowserHandoffContextV1 {
 	readonly controller: BrowserHandoffControllerV1;
+	readonly currentPage?: () =>
+		| import("./browser-observe.js").BrowserPageReferenceV1
+		| undefined;
+	readonly runtime?: () => BrowserHandoffRuntimeSnapshotV1;
+	readonly page?: (
+		command: import("@agent-infra/contracts/runtime").BrowserHandoffPageInputV1,
+		revalidate: () => void,
+	) => Promise<
+		import("@agent-infra/contracts/runtime").BrowserHandoffPageViewV1
+	>;
+	readonly clearFrame?: () => void;
 }
 
 export type RuntimeBrowserHandoffRequestV1 =
@@ -234,6 +262,7 @@ export type RuntimeBrowserHandoffRequestV1 =
 	  }
 	| {
 			readonly kind: "revoke";
+			readonly handoffId?: string;
 			readonly runtime: BrowserHandoffRuntimeSnapshotV1;
 			readonly reason?:
 				| "BROWSER_HANDOFF_REVOKED"
@@ -392,6 +421,13 @@ export interface RuntimeDriver {
 		context: RuntimeDriverExecutionContextV1,
 		signal?: AbortSignal,
 	): Promise<RuntimeBrowserToolExecutionResultV1>;
+	queryBrowserSideEffect?(
+		nativeSessionRef: string,
+		executionId: string,
+		request: RuntimeBrowserSideEffectConfirmationRequestV1,
+		context: RuntimeDriverExecutionContextV1,
+		signal: AbortSignal,
+	): Promise<RuntimeBrowserSideEffectConfirmationResultV1>;
 	executeBrowserSideEffect?(
 		nativeSessionRef: string,
 		executionId: string,

@@ -139,6 +139,8 @@ async function tokenFixture(page: Page, role: "owner" | "admin" = "owner") {
 		const request = route.request();
 		const url = new URL(request.url());
 		const path = url.pathname;
+		if (path === "/api/v3/deployment/configuration")
+			return route.fulfill({ status: 404 });
 		if (path === "/api/v1/connection/capability")
 			return route.fulfill({
 				json: { schemaVersion: 1, status: "unavailable", reason: "missing" },

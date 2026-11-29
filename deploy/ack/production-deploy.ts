@@ -116,7 +116,7 @@ export const writes = (command: Command) => command === "deploy" || command === 
 /** Selected App source supplies migration journals and release verification packages. */
 export function sourceNeeds(command: Command): { checkout: boolean; build: boolean } {
 	const build = ["diff", "deploy", "verify"].includes(command);
-	return { checkout: build || command === "accept", build };
+	return { checkout: build || ["accept", "rollback"].includes(command), build };
 }
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
@@ -527,6 +527,13 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 			const revision = history.at(-1)?.revision;
 			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
 			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
+			const values = JSON.parse(capture(context, "helm", ["get", "values", lane.release, "-n", lane.helmHistoryNamespace, "--revision", String(revision), "-o", "json"]));
+			if (values.deploymentRelease) {
+				const release = validateDeploymentRelease(values.deploymentRelease);
+				context.receipt.sourceSha = release.source.sha;
+				context.receipt.version = release.version;
+				context.receipt.publication = { runId: release.source.releaseRun, attempt: release.source.attempt };
+			}
 		}
 		if (active) {
 			if (command === "status") context.selectedRevision = active.revision;
@@ -738,6 +745,9 @@ function connect(context: Context): void {
 	if (!needs.checkout) return;
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), sourceSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
+	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = capture(context, "git", ["-C", context.source, "write-tree"]).trim();
+	if (!sha40.test(context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE))
+		throw new DeployError("DEPLOY_SOURCE_TREE_UNREADABLE", "cannot read the checked-out source tree");
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
 	const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };

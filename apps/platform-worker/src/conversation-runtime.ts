@@ -267,8 +267,10 @@ export type ConversationRuntimeBrowserSideEffectRequestV1 =
 	ConversationRuntimeEventRequestV1 &
 		Pick<
 			RuntimeBrowserSideEffectConfirmationRequestV3,
-			"command" | "binding"
+			"command" | "binding" | "verifyOnly"
 		> & {
+			readonly acceptedAt?: string;
+			readonly previous?: import("@agent-infra/platform-core").ConversationOperationFactV2;
 			readonly confirmation?: {
 				readonly requestedAt: string;
 				readonly expiresAt: string;
@@ -2208,10 +2210,21 @@ export function createConversationRuntimeV2(
 			denied("RUNTIME_FENCE_STALE");
 		const prepared = await prepare(request, "browser.handoff", active);
 		const { state, authority, client, base } = prepared;
+		if (
+			state.sandboxResource?.resourceFence !==
+			request.handoff.runtime.resourceFence
+		)
+			denied("RUNTIME_FENCE_STALE");
 		if (authority.purpose !== "control") {
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		// The existing recovery control record remains the persistence authority;
 		// only the short-lived Runtime grant names the Host command explicitly.
@@ -2252,6 +2265,17 @@ export function createConversationRuntimeV2(
 			await latch(prepared, active);
 			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 		}
+		if (
+			authority.reason !== "recovery" ||
+			request.hostSessionRef !== state.hostSessionRef ||
+			state.stopPending ||
+			(request.verifyOnly !== true &&
+				state.executionStatus !== "submitted" &&
+				state.executionStatus !== "processing")
+		)
+			denied("TASK_AUTHORIZATION_CONTROL_ONLY");
+		if (request.binding.resourceFence !== state.sandboxResource?.resourceFence)
+			denied("RUNTIME_FENCE_STALE");
 		if (!state.hostSessionRef) unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
 		const browserAuthority = {
 			...authority,
@@ -2262,12 +2286,14 @@ export function createConversationRuntimeV2(
 			...base,
 			hostSessionRef: state.hostSessionRef,
 			command: request.command,
+			...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 			binding: request.binding,
 			grant: signRequest(
 				{
 					...base,
 					hostSessionRef: state.hostSessionRef,
 					command: request.command,
+					...(request.verifyOnly ? { verifyOnly: true as const } : {}),
 					binding: request.binding,
 				},
 				browserAuthority,

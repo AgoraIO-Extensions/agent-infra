@@ -225,8 +225,42 @@ export function validStoredExecutionAuthority(
 					"recovery",
 					"generation_isolation",
 					"browser_handoff",
+					"browser_side_effect",
 				].includes(authority.control.reason)))
 	);
+}
+
+export function isBrowserControlGrant(claims: RuntimeExecutionGrantClaimsV2) {
+	return (
+		claims.purpose === "control" &&
+		(claims.reason === "browser_handoff" ||
+			claims.reason === "browser_side_effect")
+	);
+}
+
+// A user decision is scoped to its signed RPC. It must leave the original Turn's business or recovery authority intact.
+export function assertBrowserControlAuthority(
+	current: RuntimeExecutionAuthority | undefined,
+	claims: RuntimeExecutionGrantClaimsV2,
+): asserts current is RuntimeExecutionAuthority {
+	if (claims.purpose !== "control") runtimeAuthorizationDenied();
+	const command =
+		claims.reason === "browser_handoff"
+			? "browser.handoff"
+			: "browser.side_effect";
+	if (
+		claims.allowedCommands.length !== 1 ||
+		claims.allowedCommands[0] !== command ||
+		!current ||
+		current.stopped ||
+		current.executionDeliveryFence !==
+			claims.operation.executionDeliveryFence ||
+		!current.authorizationRecordId ||
+		(current.control &&
+			(current.control.reason !== "recovery" ||
+				current.control.controlRecordId !== claims.controlRecordId))
+	)
+		runtimeAuthorizationDenied("browser-control-unavailable");
 }
 
 export function applyRuntimeAuthority(
@@ -262,6 +296,12 @@ export function applyRuntimeAuthority(
 		current.control?.controlRecordId !== claims.controlRecordId
 	)
 		runtimeAuthorizationDenied("control-fence-stale");
+	if (isBrowserControlGrant(claims)) {
+		if (mode !== "query")
+			runtimeAuthorizationDenied("browser-control-query-required");
+		assertBrowserControlAuthority(current, claims);
+		return current;
+	}
 	if (claims.purpose === "business") {
 		if (current?.stopped && claims.allowedCommands[0] !== "turn.stop")
 			runtimeAuthorizationDenied("business-authority-stopped");
