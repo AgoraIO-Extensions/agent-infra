@@ -325,11 +325,16 @@ export class PostgresWecomChannelV1
 		const management = await this.#management.resolveAgentAccessState(agentId);
 		if (!management) return null;
 		const [row] = await this.#sql<
-			{ configuration: unknown; authorization_revision: string }[]
-		>`select c.configuration,a.authorization_revision from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision where a.id=${agentId}`;
+			{
+				configuration: unknown;
+				authorization_revision: string;
+				personal: boolean;
+			}[]
+		>`select c.configuration,a.authorization_revision,platform.current_personal_runtime(a.id) is not null as personal from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision where a.id=${agentId}`;
 		return row
 			? {
 					management,
+					personalRuntime: row.personal,
 					configuration: decodeVersionedAgentConfigurationRecord(
 						row.configuration,
 					),
@@ -371,9 +376,11 @@ export class PostgresWecomChannelV1
 					configuration: unknown;
 					authorization_revision: string;
 					management: WecomAuthorityStateV1["management"];
+					personal: boolean;
 				}[]
 			>`
-				select c.configuration, a.authorization_revision,
+					select c.configuration, a.authorization_revision,
+						platform.current_personal_runtime(a.id) is not null as personal,
 					${transaction.unsafe(agentManagementStateJsonSql("app"))} as management
 				from platform.agents a
 				join platform.agent_applications app on app.agent_id = a.id
@@ -385,6 +392,7 @@ export class PostgresWecomChannelV1
 		return row
 			? {
 					management: row.management,
+					personalRuntime: row.personal,
 					configuration: decodeVersionedAgentConfigurationRecord(
 						row.configuration,
 					),
@@ -613,25 +621,36 @@ export class PostgresWecomChannelV1
 			);
 			const [agent] = await run(
 				sql<
-					{ configuration: unknown; authorization_revision: string }[]
-				>`select c.configuration,a.authorization_revision from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision where a.id=${plan.message.agentId} and not exists(select 1 from jsonb_array_elements(c.configuration->'channels') channel where channel->>'kind'=${plan.message.kind} and channel->>'bindingReference'=${plan.message.bindingReference} and channel->>'enabled'='false') for share of a`,
+					{
+						configuration: unknown;
+						authorization_revision: string;
+						personal: boolean;
+					}[]
+				>`select c.configuration,a.authorization_revision,platform.current_personal_runtime(a.id) is not null as personal from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision where a.id=${plan.message.agentId} and not exists(select 1 from jsonb_array_elements(c.configuration->'channels') channel where channel->>'kind'=${plan.message.kind} and channel->>'bindingReference'=${plan.message.bindingReference} and channel->>'enabled'='false') for share of a`,
 			);
-			if (!agent) return reject("denied");
+			if (
+				!agent ||
+				(agent.personal && plan.message.conversationType !== "single")
+			)
+				return reject("denied");
 			const [management] = await run(
 				sql<
 					{
 						management_revision: string;
+						desired_state: string;
 						status: string;
 						service_availability: string;
 					}[]
-				>`select management_revision,status,service_availability from platform.agent_applications where agent_id=${plan.message.agentId} for share`,
+				>`select management_revision,status,desired_state,service_availability from platform.agent_applications where agent_id=${plan.message.agentId} for share`,
 			);
 			if (
 				!management ||
 				Number(management.management_revision) !==
 					plan.authority.managementRevision ||
 				management.status !== "available" ||
-				management.service_availability !== "ready"
+				(agent.personal
+					? management.desired_state !== "running"
+					: management.service_availability !== "ready")
 			)
 				return reject("denied");
 			const config = decodeVersionedAgentConfigurationRecord(
@@ -1189,7 +1208,7 @@ export class PostgresWecomChannelV1
     cross join lateral (select coalesce(e.status in ('failed','cancelled') or (e.status='completed' and exists (select 1 from platform.conversation_events t where t.conversation_id=e.conversation_id and t.execution_id=e.execution_id and t.source='runtime' and t.event_type='execution.status' and t.event_payload->>'status'='completed' and t.runtime_cursor is not null)),false) as answer_ready) ready
     cross join lateral (select r.acceptance_status='accepted' and r.execution_id is not null and exists (select 1 from platform.wecom_receipts later where later.execution_id=r.execution_id and later.acceptance_status='accepted' and (later.created_at,later.id)>(r.created_at,r.id) and not exists (select 1 from platform.outbox_items s where s.request_id=later.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=later.execution_id)) as merged) merging
     left join lateral (select case when m.status='failed' or s.status='failed' then 'failed' when s.status='succeeded' then 'accepted' else 'pending' end as supplement_state,m.failure_code as supplement_failure_code from platform.outbox_items s left join platform.conversation_messages m on m.message_id=s.payload->>'messageId' and m.conversation_id=r.conversation_id where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id limit 1) supplementing on true
-    where (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and (merging.merged or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
+			where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and (merging.merged or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
 			if (!row) return null;
 			await sql`update platform.wecom_receipts set delivery_status='claimed',fence=fence+1,lease_until=now()+interval '30 seconds',updated_at=now() where id=${row.id}`;
 			// 已合并的回执只发固定说明，不读取答案、结果文件或思考过程。
@@ -1411,7 +1430,7 @@ export class PostgresWecomChannelV1
 		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.created_at,e.status as execution_status,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id)::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
     join platform.wecom_connections w on w.bot_id=r.connection_bot_id
-    where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
+    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
     order by r.created_at limit 64`;
 		return rows.map((row) => ({
 			receiptId: row.id,
@@ -1438,7 +1457,7 @@ export class PostgresWecomChannelV1
 		const executionId = candidate.executionId;
 		const [execution] = await this.#sql<
 			{ status: string }[]
-		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId}`;
+		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId} and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')`;
 		if (!execution) return null;
 		const facts = await this.#sql<
 			{ event_type: string; event_payload: Record<string, unknown> }[]
@@ -1498,7 +1517,8 @@ export class PostgresWecomChannelV1
 				from platform.conversation_executions e, platform.wecom_connections w
 				where r.id=${candidate.receiptId} and r.reply_handle=${candidate.replyHandle}
 					and e.execution_id=r.execution_id and w.bot_id=r.connection_bot_id
-					and ${progressReceiptEligible(sql, holderId)}
+        and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+        and ${progressReceiptEligible(sql, holderId)}
 				returning r.stream_frame_seq`;
 			return row ? row.stream_frame_seq : null;
 		});
@@ -1530,7 +1550,7 @@ export class PostgresWecomChannelV1
 		return this.#sql.begin(async (sql) => {
 			// 20,480 bytes can need eleven UTF-8 parts with 10-second sends.
 			const rows =
-				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and exists (
+				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and exists (
     select 1 from platform.agents a join platform.agent_applications m on m.agent_id=a.id join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
     where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and m.service_availability='ready' and c.configuration->>'channelRevision'=${claim.channelRevision}
    ) returning id`;
@@ -1568,7 +1588,7 @@ export class PostgresWecomChannelV1
 		const starting = status === "sending";
 		return this.#sql.begin(async (sql) => {
 			const [receipt] = starting
-				? await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='sending' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update`
+				? await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and delivery_status='sending' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update`
 				: await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='sending' for update`;
 			if (!receipt) return false;
 			const changed =
@@ -1606,7 +1626,7 @@ export class PostgresWecomChannelV1
       then (select count(*)::text from platform.conversation_executions w where w.conversation_id=e.conversation_id and w.status='waiting' and w.task_wait_order<=e.task_wait_order)
     end as position
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
-    where r.acceptance_status='accepted' and r.delivery_status='pending' and r.connection_bot_id is not null and r.expires_at>now()
+    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and r.acceptance_status='accepted' and r.delivery_status='pending' and r.connection_bot_id is not null and r.expires_at>now()
       and e.task_wait_order is not null and e.status in ('waiting','submitted','processing','unknown')
       and exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())
     order by r.created_at limit 200`;

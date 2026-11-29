@@ -4471,3 +4471,142 @@ describe("4281 personal Key WeCom admission", () => {
 		await expectNoTask(input.senderId);
 	});
 });
+
+it("preserves personal WeCom authority and hides revoked replies", async () => {
+	const agentId = "personal_wecom_gate_agent";
+	const ownerId = "personal_wecom_gate_owner";
+	const serviceId = "personal_wecom_gate_service";
+	const botId = "personal_wecom_gate_bot";
+	const holderId = "personal_wecom_gate_worker";
+	const personalConfiguration = { ...configuration, agentId };
+	await sql`insert into platform.agents (id,current_configuration_revision,authorization_revision)
+		values (${agentId},1,'personal-authorization-1')`;
+	await sql`insert into platform.agent_applications
+		(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence)
+		values (${`${agentId}-application`},${agentId},${ownerId},'Personal fixture','Personal fixture','available','personal-trace','personal-request',now(),1,1,'starting','running',1,1)`;
+	await sql`insert into platform.agent_owners (agent_id,owner_id,created_at)
+		values (${agentId},${ownerId},now())`;
+	await sql`insert into platform.agent_availability (agent_id,target_type,target_id)
+		values (${agentId},'user',${ownerId})`;
+	await sql`insert into platform.agent_configuration_revisions
+		(agent_id,revision,source_reference,configuration,created_at)
+		values (${agentId},1,'personal-fixture',${sql.json(personalConfiguration)},now())`;
+	await sql`insert into platform.external_services (id,revision,active,verified)
+		values (${serviceId},1,1,1)`;
+	await sql`insert into platform.external_service_versions
+		(id,revision,url,credential,runtime_discovery)
+		values (${serviceId},1,'https://personal-fixture.invalid','{}',true)`;
+	await sql`insert into platform.agent_personal_runtime_bindings
+		(agent_id,revision,owner_id,service_id,target)
+		values (${agentId},1,${ownerId},${serviceId},${sql.json({ deviceRef: "personal-device", runtimeRef: "personal-runtime" })})`;
+	await sql`insert into platform.wecom_connections
+		(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+		values (${botId},${agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
+	const personalStore = new PostgresWecomChannelV1({
+		...db,
+		userDirectory: fixtureUserDirectory,
+		identity: fixtureIdentity,
+		connectionHolderId: holderId,
+	});
+	try {
+		await expect(
+			personalStore.readAuthorityState(agentId),
+		).resolves.toMatchObject({
+			personalRuntime: true,
+			management: { serviceAvailability: "starting", desiredState: "running" },
+		});
+		const authorization = createWecomAuthorizationV1({
+			identity: fixtureIdentity,
+			state: personalStore,
+		});
+		const personalMessage = {
+			...message,
+			agentId,
+			providerId: botId,
+			senderId: ownerId,
+		};
+		expect(
+			await authorization.authorize({
+				...personalMessage,
+				peerId: "personal-group",
+				conversationType: "group",
+			}),
+		).toMatchObject({ outcome: "denied", actorId: ownerId });
+		expect(
+			await authorization.authorize({
+				...personalMessage,
+				peerId: ownerId,
+				conversationType: "single",
+			}),
+		).toMatchObject({ outcome: "allowed" });
+
+		const keyId = `personal-key-${ownerId}`;
+		await sql`insert into platform.relay_key_subjects
+			(purpose,subject_id,last_version,current_version)
+			values ('personal',${ownerId},1,1)`;
+		await sql`insert into platform.relay_key_versions
+			(purpose,subject_id,key_version,key_id,ciphertext)
+			values ('personal',${ownerId},1,${keyId},${sql.json({
+				purpose: "personal",
+				subjectId: ownerId,
+				keyId,
+				keyVersion: 1,
+			})})`;
+		const producer = createWecomChannelV1({
+			store: personalStore,
+			authorization,
+		});
+		const accepted = await producer.receive(
+			{
+				...personalMessage,
+				peerId: ownerId,
+				conversationType: "single",
+				eventId: "personal-gate-event",
+			},
+			{ botId, holderId, fence: 1 },
+		);
+		expect(accepted.outcome).toBe("accepted");
+		if (accepted.outcome !== "accepted") throw new Error("Expected receipt");
+		await sql`update platform.conversation_executions
+			set status='processing',task_wait_order=1
+			where execution_id=${accepted.receipt.executionId}`;
+		expect(
+			(await personalStore.progressCandidates()).some(
+				(candidate) => candidate.receiptId === accepted.receipt.receiptId,
+			),
+		).toBe(true);
+		await sql`update platform.conversation_executions
+			set status='waiting'
+			where execution_id=${accepted.receipt.executionId}`;
+		expect(
+			(await personalStore.listQueueNotices()).some(
+				(notice) => notice.receiptId === accepted.receipt.receiptId,
+			),
+		).toBe(true);
+		await sql`update platform.agent_personal_runtime_bindings
+			set revision=2,owner_id=null,service_id=null,target=null
+			where agent_id=${agentId}`;
+		expect(
+			(await personalStore.listQueueNotices()).some(
+				(notice) => notice.receiptId === accepted.receipt.receiptId,
+			),
+		).toBe(false);
+		await sql`update platform.conversation_executions
+			set status='processing'
+			where execution_id=${accepted.receipt.executionId}`;
+		expect(
+			(await personalStore.progressCandidates()).some(
+				(candidate) => candidate.receiptId === accepted.receipt.receiptId,
+			),
+		).toBe(false);
+		await sql`update platform.conversation_executions
+			set status='failed',task_wait_order=null
+			where execution_id=${accepted.receipt.executionId}`;
+		await sql`update platform.wecom_receipts
+			set delivery_status='sent'
+			where id<>${accepted.receipt.receiptId}`;
+		expect(await personalStore.claim()).toBeNull();
+	} finally {
+		await personalStore.close();
+	}
+});
