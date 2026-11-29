@@ -1,5 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { observedComputeInstanceIdV1 } from "@agent-infra/platform-core";
+import {
+	acsPodMetadataV1,
+	matchesComputePodMetadataV1,
+	observedComputeInstanceIdV1,
+} from "@agent-infra/platform-core";
 import type {
 	KubernetesObject,
 	V1NetworkPolicy,
@@ -8,7 +12,9 @@ import type {
 } from "@kubernetes/client-node";
 import {
 	type AgentWorkloadPlacementV1,
-	agentWorkloadPlacementShapeV1,
+	acceptsAdoptedAgentWorkloadPlacementV1,
+	agentWorkloadPlacementAnnotationV1,
+	agentWorkloadPlacementRecordV1,
 	agentWorkloadPodPlacementV1,
 } from "./agent-workload-placement.js";
 import {
@@ -19,6 +25,7 @@ import {
 import { workloadImagePullSpecV1 } from "./kubernetes-runtime-comparison.js";
 
 const component = "agent-maintenance";
+const agentLabel = "agent-infra.agora.io/agent";
 const directoryLabel = "agent-infra.agora.io/maintenance-directory";
 export interface MaintenanceWorkloadOptions {
 	directoryId: string;
@@ -49,9 +56,7 @@ export function maintenanceWorkload(options: MaintenanceWorkloadOptions) {
 	const labels = {
 		"app.kubernetes.io/instance": options.release ?? "agent-infra",
 		"app.kubernetes.io/component": component,
-		...(options.placement
-			? { "agent-infra.agora.io/agent": options.directoryId }
-			: {}),
+		...(options.placement ? { [agentLabel]: options.directoryId } : {}),
 		[directoryLabel]: options.directoryId,
 	};
 	const metadata = { namespace: options.namespace, name, labels };
@@ -76,14 +81,23 @@ export function maintenanceWorkload(options: MaintenanceWorkloadOptions) {
 			egress: [],
 		},
 	};
+	const compute = acsPodMetadataV1(options.placement?.compute);
 	const pod: V1Pod = {
 		apiVersion: "v1",
 		kind: "Pod",
-		metadata,
+		metadata: {
+			...metadata,
+			labels: { ...labels, ...compute.labels },
+			annotations: {
+				...agentWorkloadPlacementRecordV1(options.placement),
+				...compute.annotations,
+			},
+		},
 		spec: {
 			automountServiceAccountToken: false,
 			enableServiceLinks: false,
 			restartPolicy: "Never",
+			...(options.placement ? { os: { name: "linux" } } : {}),
 			...agentWorkloadPodPlacementV1(options.placement),
 			...workloadImagePullSpecV1(options.imagePullSecretName),
 			securityContext: {
@@ -177,7 +191,7 @@ export async function ensureMaintenanceResource<T extends KubernetesObject>(
 }
 
 // Reject admission sidecars, credentials or alternate volumes before attaching a terminal.
-function verifyPod(pod: V1Pod, expected: V1Pod) {
+function verifyPod(pod: V1Pod, expected: V1Pod, purpose: "keep" | "retire") {
 	const spec = pod.spec;
 	const wanted = expected.spec;
 	if (!wanted) throw new Error("Missing maintenance Pod specification");
@@ -220,11 +234,12 @@ function verifyPod(pod: V1Pod, expected: V1Pod) {
 		spec.securityContext.runAsNonRoot !== true ||
 		spec.securityContext.runAsGroup !== 1000 ||
 		spec.securityContext.seccompProfile?.type !== "RuntimeDefault" ||
-		c.image !== w.image ||
+		(purpose === "keep" &&
+			(c.image !== w.image ||
+				JSON.stringify(c.args) !== JSON.stringify(w.args))) ||
 		c.name !== w.name ||
 		c.workingDir !== w.workingDir ||
 		JSON.stringify(c.command) !== JSON.stringify(w.command) ||
-		JSON.stringify(c.args) !== JSON.stringify(w.args) ||
 		c.lifecycle ||
 		c.volumeDevices?.length ||
 		c.envFrom?.length ||
@@ -279,7 +294,7 @@ function maintenancePolicySelector(
 	return labels;
 }
 
-export async function prepareMaintenancePod(
+export async function provisionMaintenancePod(
 	client: WorkerKubernetesClientV1,
 	options: MaintenanceWorkloadOptions,
 	signal: AbortSignal,
@@ -302,25 +317,70 @@ export async function prepareMaintenancePod(
 		throw new Error("Maintenance volume mismatch");
 	for (;;) {
 		signal.throwIfAborted();
-		const current = await ensureMaintenanceResource(client, pod);
-		verifyPod(current, pod);
+		const requested =
+			pod.metadata?.annotations?.[agentWorkloadPlacementAnnotationV1];
+		const current = await ensureMaintenanceResource(
+			client,
+			pod,
+			async (created) => {
+				if (
+					created.metadata?.annotations?.[
+						agentWorkloadPlacementAnnotationV1
+					] === requested &&
+					created.spec?.os?.name === pod.spec?.os?.name &&
+					matchesComputePodMetadataV1(
+						options.placement?.compute ?? "eci",
+						created.metadata,
+					)
+				)
+					return;
+				// Do not re-adopt a newly created Pod whose admitted placement changed.
+				await client.delete(created);
+				throw new Error("Invalid maintenance Pod placement");
+			},
+		);
+		const owner = current.metadata?.labels?.[agentLabel];
+		if (owner !== network.spec?.podSelector?.matchLabels?.[agentLabel])
+			throw new Error("Maintenance network policy mismatch");
+		const recorded =
+			current.metadata?.annotations?.[agentWorkloadPlacementAnnotationV1];
+		// Cloud Pods request Linux on creation. The Pod OS is immutable, so a later
+		// read can distinguish them from the original ECI manifest after a lost reply.
+		const podOs = current.spec?.os?.name;
+		const record =
+			recorded ??
+			(owner === options.directoryId && podOs === undefined
+				? current.spec?.nodeSelector?.["kubernetes.io/arch"]
+				: undefined);
+		const compute = record === "acs:amd64" ? "acs" : "eci";
 		if (
-			options.placement &&
-			agentWorkloadPlacementShapeV1(options.placement, current.spec, true) !==
-				"placed"
+			(podOs !== undefined && (podOs !== "linux" || recorded === undefined)) ||
+			(owner !== undefined &&
+				(owner !== options.directoryId || record === undefined)) ||
+			(recorded !== undefined && owner === undefined) ||
+			((record !== undefined || options.placement !== undefined) &&
+				!acceptsAdoptedAgentWorkloadPlacementV1(
+					options.placement,
+					record,
+					current.spec,
+					true,
+				)) ||
+			!matchesComputePodMetadataV1(compute, current.metadata)
 		)
 			throw new Error("Invalid maintenance Pod placement");
+		// An ACS candidate cannot have an admitted shell. A rollback may also
+		// restore an older release image and idle timeout when replacing it.
+		const retireAcs = compute === "acs" && options.placement?.compute !== "acs";
+		verifyPod(current, pod, retireAcs ? "retire" : "keep");
 		if (!current.metadata?.deletionTimestamp) {
-			if (["Succeeded", "Failed"].includes(current.status?.phase ?? ""))
-				await client.delete(current);
-			else if (
+			const ready =
 				current.status?.phase === "Running" &&
 				current.status.containerStatuses?.some(
 					(c) => c.name === "maintenance" && c.ready,
-				)
-			) {
-				// The release admits interactive maintenance on ECI.
-				if (options.placement) assertMaintenancePodCompute(current, "eci");
+				);
+			if (["Succeeded", "Failed"].includes(current.status?.phase ?? "")) {
+				await client.delete(current);
+			} else if (ready || retireAcs) {
 				const live = await client.read<V1NetworkPolicy>(
 					"NetworkPolicy",
 					policyName,
@@ -335,9 +395,26 @@ export async function prepareMaintenancePod(
 					)
 				)
 					throw new Error("Maintenance network policy mismatch");
-				return current;
+				if (!retireAcs) {
+					if (record !== undefined)
+						assertMaintenancePodCompute(current, compute);
+					return current;
+				}
+				await client.delete(current);
 			}
 		}
 		await delay(750, undefined, { signal });
 	}
+}
+
+export async function prepareMaintenancePod(
+	client: WorkerKubernetesClientV1,
+	options: MaintenanceWorkloadOptions,
+	signal: AbortSignal,
+) {
+	const pod = await provisionMaintenancePod(client, options, signal);
+	// The release currently admits the interactive maintenance role on ECI.
+	if (options.placement || pod.metadata?.labels?.[agentLabel])
+		assertMaintenancePodCompute(pod, "eci");
+	return pod;
 }
