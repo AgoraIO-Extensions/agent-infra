@@ -52,14 +52,14 @@ Agent / Client --Connection 独立身份--> Connection MCP/API --> External Prov
 
 四个标准模板的目标部署为现有 ACK 上每个会话独立的 ECI Pod 和工作区。Paseo daemon 管理 Harness 生命周期。RuntimeHost 绑定平台用户、Conversation、Execution 和上游 Agent，转发命令与事件，恢复时查询原操作。平台负责访问授权及执行凭据的按次交付。
 
-Web 对话、原生命令与恢复按模板验收。Shell、Landlock 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。每个模板通过 SDK 路径验收后才退役其旧 Driver；在途操作由原路径收口。[ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
+Web 对话、原生命令与恢复按模板验收。Shell、Landlock 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。按模板将新会话切到 SDK。旧会话继续绑定原 Driver，空闲重连也沿用原路径。该模板在 ACK Web 通过 SDK 对话、原生命令、恢复、隔离和回退验收后，逐项移除 SDK 已接管的自研调度和重复 Provider 代码。退役前须确认旧会话已无依赖，在途操作已沿原路径收口。仍有调用方的适配按 §3.1 逐项替换。[四模板验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
 
 部署显式选择 ACS 时，SDK 路径复用相同的 Session / workspace / credential 绑定；
 算力输入、实际实例回读及采用范围见[工程 Spec §10.1](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
 Codex SDK 的 Agent candidate Host 沿 Agent readiness binding 只做健康与签名就绪检查，
 拒绝业务和恢复入口；Session scope 与 companion 只在独立业务 Session 装配，不以候选就绪代替业务验收。
 
-Codex Full Access 的权限限于独立业务 Session 的执行环境。Paseo 在控制侧持久保存原 Agent 与 Codex thread 的绑定。执行侧挂载本会话的工作区，控制侧拥有的 Paseo 状态、控制 socket 和原始凭据均不挂载到执行侧。两个进程角色使用独立的 PID 和挂载边界。在实际 RuntimeHost 与 Session Pod 上验证新建会话、旧会话空闲时沿原 Agent 切换执行布局和模式、daemon 重启后恢复原 Codex thread。三种情形逐轮核对原生 sandbox 和审批策略、工具退出码及工作区文件哈希，显式 Provider 权限选项与所选模式冲突时报告冲突并终止提交。用合成标记验证跨会话工作区、原始凭据和控制状态的隔离。执行侧失联时回读原操作，禁止回退到控制侧执行。部署方在对应算力和布局完成隔离与恢复验证后通过 Helm/env 启用。详见[实施规格 #4643](https://github.com/AgoraIO-Extensions/agent-infra/issues/4643)。
+当前 Codex SDK 业务 Pod 使用 `workspace-write`。Full Access 的目标布局将权限限于独立业务 Session 的执行环境。Paseo 在控制侧持久保存原 Agent 与 Codex thread 的绑定。执行侧挂载本会话的工作区，控制侧拥有的 Paseo 状态、控制 socket 和原始凭据均不挂载到执行侧。两个进程角色使用独立的 PID 和挂载边界。在实际 RuntimeHost 与 Session Pod 上验证新建会话、旧会话空闲时沿原 Agent 切换执行布局和模式、daemon 重启后恢复原 Codex thread。三种情形逐轮核对原生 sandbox 和审批策略、工具退出码及工作区文件哈希，显式 Provider 权限选项与所选模式冲突时报告冲突并终止提交。用合成标记验证跨会话工作区、原始凭据和控制状态的隔离。执行侧失联时回读原操作，禁止回退到控制侧执行。部署方在对应算力和布局完成隔离与恢复验证后通过 Helm/env 启用。详见[实施规格 #4643](https://github.com/AgoraIO-Extensions/agent-infra/issues/4643)。
 
 ## 3. Runtime Registry 与交互模式
 
@@ -67,21 +67,20 @@ Codex Full Access 的权限限于独立业务 Session 的执行环境。Paseo �
 
 M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 插件发现。Paseo SDK 只调度已登记的 Codex、Claude、Pi 和 Generic ACP/OpenCode。Skill Provider Registry 仍是独立的受控来源目录。
 
-| 标准模板 | Platform Adapter | `driver` | 补充指令 | M1 平台能力 |
+| 固定 Harness | `driver` | Paseo SDK Provider | SDK 原生命令与现场回执 | 保留的旧路径及用途 |
 | --- | --- | --- | --- | --- |
-| Codex | Paseo SDK Codex（Native 保留为未迁移模板的回退） | `codex` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
-| Claude | 生产默认 Claude Native，单 Agent 验收可显式选择 Paseo SDK Pod | `claude` | Registry 按传输路径声明 | SDK Pod 提供文本会话与原生命令目录。通过 Browser 准入的执行可使用 Host 网关并交付结果文件。受保护的 Connection 工具由 Native 路径提供。 |
-| OpenCode | Generic ACP | `acp` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
-| Pi | Pi RPC | `pi` | Registry 显式声明并通过 Conformance | Web/API、企微、模型、附件/结果、Connection、Browser Capability、真实模型/工具观测与 Eval 复用 |
+| Codex 0.153.0 | `codex` | 内置 Codex app-server | 已接入 `/compact`，员工 Web 的真实对话、压缩与恢复待验。M1 的 `/goal` 不可调用。[#4515](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515) | Codex Native 保留给未迁移的会话及回退。受保护的 Connection 工具使用 app-server 的动态工具接口，见 §11.2。业务 SDK 的 Full Access 另见 §2.1。 |
+| Claude Code 2.1.246 | `claude` | 内置 Claude | 员工 Web 已验证原会话 `/compact` 和刷新回读。上游将 `goal` 归为 Skill。[#4516 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4516#issuecomment-7244962442) | 四模板生产发布默认 Claude Native。受保护的 Connection 工具依赖 Claude Agent SDK 0.3.246 的进程内 MCP server 和 Host 授权回调。 |
+| OpenCode 1.19.0 | `acp` | Generic ACP 启动 `opencode acp` | 员工 Web 已验证原会话 `/review`。此版本 ACP 目录没有 `/compact` 或 `/goal`。[#4518 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4518#issuecomment-7194559706) | 直接 Generic ACP Driver 提供回退，受保护的 Connection 工具沿用 `acp-loopback-v1`。 |
+| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | 直接 Pi JSONL RPC Driver 提供回退，受保护的 Connection 工具沿用 `pi-extension-loopback-v1`。 |
 
 Registry 同时保存模板标识、当前镜像 Digest、Adapter 类型、Service/健康检查、capability 和 Owner 可配置的 env/Secret 键。每个模板的 `supplementaryInstruction` 只作为 capability 集合中的一个布尔键维护，不存在独立的第二声明源；缺失时按 `false` 处理，只有对应 Adapter 通过持久幂等 Conformance 后才能设为 `true`，不能按协议名称推断。补充指令按 Driver 分别开启：Codex 按 [§5](#5-platform-conversation-contract) 的 `turn/steer` 映射通过 Conformance 后首先开启；Claude、OpenCode、Pi 通过各自 Conformance 前保持 `false`，执行中消息按[工程 Spec §12.5](SPEC-agent-infra-M1-engineering-architecture.md#125-执行中消息的补充指令与排队)排队。Owner 不选择或覆盖标准模板的 Adapter，也不能提交 Registry 未声明的 env/Secret。
 
-标准模板的目标调度链为 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。
-RuntimeHost 按登记的模板选择 Codex、Claude、Pi 或 Generic ACP/OpenCode。上游 SDK 与 daemon 固定版本配套交付。
+四个标准模板均已接入 `paseo-sdk-pod`。选用该传输时，调用路径为 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。客户端与 daemon 均固定为 0.17.4，RuntimeHost 按模板选择上表的 Provider。[Driver Registry](../../packages/agent-runtime/src/provider-registry.ts) · [客户端版本](../../packages/agent-runtime/package.json) · [daemon 配置](../../deploy/runtime/paseo/config.mjs)
 Worker 使用 RuntimeHost HTTP/SSE 合同。RuntimeHost 将平台 Conversation、generation 与其拥有的 Paseo Agent 绑定，
-将本次操作的原生事件归入对应 Execution，重新连接时回读原绑定。平台授权业务操作，Sandbox 内的原生工具由 Harness 执行。外部 Connection 操作遵循 §13.5。
+将本次操作的原生事件归入对应 Execution，重新连接时回读原绑定。平台授权业务操作，Sandbox 内的原生工具由 Harness 执行。外部 Connection 操作遵循[工程 Spec §13.5](SPEC-agent-infra-M1-engineering-architecture.md#135-platform-外部-connection-consumer-配置契约)。
 Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配置只可包含非敏感配置。
-各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。[实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
+各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。替换表中受保护的 Connection 适配前，须用该模板的原生 MCP 客户端验证同一用户、Agent 和会话的授权、凭据隔离、撤权、执行回执与 `unknown` 恢复。若替换会改变凭据持有方或工具调用方，先评审工程 Spec §13.5、Connection HLD、本 HLD 和关于受保护 Driver 的 ADR-0019。与现行契约冲突时，先修订并通过评审再实施。[现有 MCP 适配](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility) · [ADR-0019](../adr/0019-run-standard-mcp-in-protected-runtime-driver.md) · [实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
 
 Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
 Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。普通文本执行使用 Claude 的安全模式并关闭工具。浏览器执行须满足[工程 Spec §11.5](./SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。Host 为该执行签发本地 HTTP MCP 网关凭据。Pod 在固定 Claude CLI 的最小模式下关闭内置工具，仅配置本次网关。模型请求按本次工具清单校验。网关在每次调用时检查会话绑定和外部操作授权，执行结束时关闭。最终回复中的报告沿会话结果文件链路交付。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
@@ -110,8 +109,8 @@ env/Secret、模型配置或 Skill 不能提供或覆盖 selector；Host 保留�
 
 标准 Runtime 的 active 配置只包含获准 Relay endpoint、模型、reasoning 和 Driver 能力，不含个人或 Agent 默认 Relay Key。Worker 按 Execution 固化的授权类型取得执行材料：手动录入时解密原版本 Secret，自动授权时按工程 Spec §10.7 获取原版本受限材料，经受认证的私有接口交付本次 Key；Host/Driver 仅在该执行内存中使用，不能跨用户或执行复用。模板只有真实镜像、Driver 和模型链路各自验证后才标记就绪；未就绪时目录显示原因并拒绝申请。权威配置与迁移边界见工程 Spec 10.7；RuntimeHost 不读取 ModelCatalog、SecretRef、Platform DB 或部署解密 keyring。
 
-标准模板的模型协议与原生 Driver 协议是不同边界。Codex Native 当前消费 Responses，Claude
-Native 与 OpenCode 的 Generic ACP 模板消费 Messages；支持某种原生协议不能证明模型端点可用。Host 只消费 Worker 已验证的
+标准模板的模型协议与原生 Driver 协议是不同边界。SDK 路径的 Codex 使用 Responses，Claude、OpenCode 与 Pi 使用 Messages。部署预检逐模板验证模型端点。[模板协议绑定](../../deploy/ack/paseo-template.mjs)
+Host 只消费 Worker 已验证的
 版本化配置并校验它与部署固定 Driver 绑定一致；profile 的来源、认证、版本兼容和候选回滚
 统一遵循工程 Spec 的[标准模板模型配置](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。
 
@@ -1775,7 +1774,7 @@ Codex 官方 release 与私有 native lane 遵循工程 Spec [10.11](SPEC-agent-
 或已有模块，原生类型不越过内部 Seam；不依赖个人 HOME 或继承上游自动授权行为。依赖、
 镜像、脱敏、恢复与真实隔离仍按本仓契约验收，上游功能声明或上游测试不能代替本仓证据。
 
-Claude 的首个复用基线为 Paseo
+作为过渡回退的 Claude Native Driver 复用了 Paseo
 `d1b705a0cd91617a5707fae25d80cb0be3057950` 的
 [claudeQuery](https://github.com/getpaseo/paseo/blob/d1b705a0cd91617a5707fae25d80cb0be3057950/packages/server/src/server/agent/providers/claude/query.ts)
 与
