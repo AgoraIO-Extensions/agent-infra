@@ -1047,7 +1047,7 @@ function workerRuntimeEvent(
 		) &&
 		!(
 			options.nativeToolTemplate === "pi" &&
-			["Read", "Edit"].includes(event.payload.toolId)
+			["Read", "Edit", "List"].includes(event.payload.toolId)
 		) &&
 		(options.nativeToolTemplate !== "claude" ||
 			![

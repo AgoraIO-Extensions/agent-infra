@@ -97,7 +97,7 @@ it("routes Pi's @ reference to the existing published Skill reader using the nor
 	}
 });
 
-it("registers native writes and edits only for an ordinary writable workspace", async () => {
+it("offers native listing and file edits in the ordinary workspace", async () => {
 	const workspace = await realpath(
 		await mkdtemp(join(tmpdir(), "pi-workspace-files-")),
 	);
@@ -117,7 +117,22 @@ it("registers native writes and edits only for an ordinary writable workspace", 
 			"read",
 			"write",
 			"edit",
+			"ls",
 		]);
+		const ls = registerTool.mock.calls.find(
+			([tool]) => tool.name === "ls",
+		)?.[0];
+		if (!ls) throw new Error("Missing native ls");
+		await writeFile(join(workspace, "weekly-report.md"), "personal");
+		const list = (path: string) =>
+			ls.execute("list-call", { path }, undefined, undefined, {
+				cwd: workspace,
+			} as Parameters<typeof ls.execute>[4]);
+		const result = await list(".");
+		expect(result.content).toEqual([
+			{ type: "text", text: "weekly-report.md" },
+		]);
+		await expect(list("..")).rejects.toThrow();
 	} finally {
 		vi.unstubAllEnvs();
 		await rm(workspace, { recursive: true, force: true });

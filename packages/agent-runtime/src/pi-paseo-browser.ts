@@ -72,7 +72,7 @@ export function piPaseoBrowserLaunch(
 			[
 				...piPaseoBrowserTools(permit.operations),
 				...(skillRead ? ["read"] : []),
-				...(workspaceFiles ? ["write", "edit"] : []),
+				...(workspaceFiles ? ["write", "edit", "ls"] : []),
 			].join(","),
 			"--extension",
 			fileURLToPath(

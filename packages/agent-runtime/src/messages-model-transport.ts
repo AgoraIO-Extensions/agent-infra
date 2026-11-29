@@ -205,7 +205,7 @@ export async function openRuntimeMessagesTransport(
 			? new Set([
 					...(options.permittedClientTools ?? []),
 					...(options.piWorkspaceRead && options.piWorkspaceFiles
-						? ["write", "edit"]
+						? ["write", "edit", "ls"]
 						: []),
 					...(options.piSkills ||
 					options.piWorkspaceRead ||
