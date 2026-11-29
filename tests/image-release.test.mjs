@@ -687,6 +687,26 @@ test("native runtime probe rejects a missing inspected image digest", async () =
 	}
 });
 
+test("acceptance Browser declaration is passed to supported template builds", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "agent-infra-browser-declaration-"));
+	try {
+		await fakes(directory);
+		await writeFile(join(directory, "docker-state.json"), "{}");
+		const browser = { schemaVersion: 1, capabilityVersion: 1, operations: ["navigate"] };
+		const result = build(join(directory, "images.json"), directory, {
+			STANDARD_BROWSER_DECLARATION: JSON.stringify(browser),
+		}, "registry.example/agent-infra", ["--images=pi"]);
+		assert.equal(result.status, 0, result.stderr);
+		const calls = (await readFile(join(directory, "docker.log"), "utf8"))
+			.trim().split("\n").map(JSON.parse);
+		const builds = calls.filter((args) => args[0] === "buildx" && args[1] === "build");
+		assert.equal(builds.length, 2);
+		assert.ok(builds.every((args) => args.includes("STANDARD_BROWSER_FRAGMENT=," + '"browser":' + JSON.stringify(browser))));
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("standard template publication uses stable architecture tags and preserves the Codex probe", async () => {
 	const directory = await mkdtemp(
 		join(tmpdir(), "agent-infra-template-images-"),
