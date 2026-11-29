@@ -224,6 +224,7 @@ export interface ConversationRuntimeOptionsV2 {
 	}) => Promise<{
 		readonly baseUrl: string;
 		readonly corePodAdmission?: true;
+		readonly piBrowserFacts?: true;
 		readonly serviceToken: string;
 		readonly workerId: string;
 		readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
@@ -2593,6 +2594,7 @@ export function createConversationRuntimeV2(
 	return {
 		connectionInstallation,
 		authorization,
+		authorizePersonalRuntime: taskAuthorization.authorizePersonalRuntime,
 		runtimeHost,
 		browserHandoff,
 		browserSideEffect,

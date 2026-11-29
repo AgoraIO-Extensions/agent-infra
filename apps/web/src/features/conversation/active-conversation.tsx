@@ -146,6 +146,7 @@ export function ActiveConversation({
 	conversationId = "",
 	agent,
 	available,
+	checkingModelSelection,
 	onDenied,
 	refreshAgent,
 	verifyAgent,
@@ -160,6 +161,7 @@ export function ActiveConversation({
 	conversationId?: string;
 	agent: AgentProjectionV2;
 	available: boolean;
+	checkingModelSelection: boolean;
 	onDenied: () => void;
 	refreshAgent: () => void;
 	/** 重新读取 Agent；返回 true 表示 Agent 仍然可用，命令被拒绝就是真的失去了访问权限。 */
@@ -229,6 +231,8 @@ export function ActiveConversation({
 	// 会话级 Connection 提示状态，不随上下文条收起丢失（BR-04、NI-87）。
 	const [connectionNotice, setConnectionNotice] =
 		useState<ConnectionNoticeState>("needs-auth");
+	const [unsupportedConnectionExecution, setUnsupportedConnectionExecution] =
+		useState<string>();
 	const [acceptedExecution, setAcceptedExecution] = useState<string>();
 	const [stopping, setStopping] = useState<string>();
 	// 撤回请求进行中的排队消息（#3376）：它的「撤回」保持可聚焦的禁用。
@@ -409,7 +413,6 @@ export function ActiveConversation({
 		},
 	});
 	const files = useConversationFiles({
-		agentId,
 		conversationId,
 		attachmentsEnabled: agent.capabilities.attachments,
 		resultFilesEnabled: agent.capabilities.resultFiles,
@@ -645,6 +648,7 @@ export function ActiveConversation({
 	const refreshing = timeline.status === "loading" && Boolean(timeline.history);
 	const blocked =
 		!available ||
+		checkingModelSelection ||
 		!timeline.history ||
 		denied ||
 		runtimeSelectionUnavailable ||
@@ -965,6 +969,9 @@ export function ActiveConversation({
 		!preparing &&
 		conversation?.status !== "unavailable" &&
 		timeline.history?.sessionAvailability !== "unavailable";
+	const installationUnsupported =
+		Boolean(installationExecution) &&
+		unsupportedConnectionExecution === installationExecution;
 	return (
 		<ConnectionEntryContext.Provider
 			value={
@@ -981,7 +988,7 @@ export function ActiveConversation({
 					}
 					browser={browserCapability !== undefined}
 				>
-					{agent.capabilities.connection && (
+					{agent.capabilities.connection && !installationUnsupported && (
 						<ConversationConnectionNotice
 							url={connectionUrl}
 							state={connectionNotice}
@@ -999,7 +1006,7 @@ export function ActiveConversation({
 						))}
 					{installationExecution && (
 						<section key={identityKey} aria-label="会话 Connection 授权">
-							{associatedStandard && (
+							{associatedStandard && !installationUnsupported && (
 								<p className="text-muted-foreground text-sm">
 									如果这个会话开始时还未启用 Connection，请新开会话。
 								</p>
@@ -1009,6 +1016,7 @@ export function ActiveConversation({
 								canBegin={canBeginInstallation}
 								conversationId={conversationId}
 								executionId={installationExecution}
+								onUnsupportedExecution={setUnsupportedConnectionExecution}
 							/>
 						</section>
 					)}

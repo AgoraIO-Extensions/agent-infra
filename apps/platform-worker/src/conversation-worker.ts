@@ -21,6 +21,7 @@ import {
 	sessionSandboxRetryDelayMsV1,
 } from "@agent-infra/platform-core";
 import {
+	ExternalServiceStore,
 	openPostgresConversationDispatchStoreV1,
 	outboxWakeChannelV1,
 	PostgresCommitWakeupListenerV1,
@@ -49,7 +50,9 @@ import {
 	type ConversationRuntimeOptionsV2,
 	createConversationRuntimeV2,
 } from "./conversation-runtime.js";
+import { withExternalServiceClient } from "./external-service-client.js";
 import { WorkloadKubernetesError } from "./kubernetes-client.js";
+import { createPersonalRuntimeDispatch } from "./personal-runtime-dispatch.js";
 import type { RuntimeSafetyEvidenceDrainV1 } from "./runtime-safety-evidence-reader.js";
 import { readWorkerRuntimeSafetyEvidenceWindowV1 } from "./runtime-safety-evidence-window.js";
 import { createWorkspaceSnapshotObserverV1 } from "./workspace-snapshot-observation.js";
@@ -64,6 +67,7 @@ export interface PlatformConversationWorkerOptionsV2
 		| "resolveCurrentApiUseGrant"
 	> {
 	readonly databaseUrl: string;
+	readonly externalServiceDecryptor?: import("@agent-infra/platform-core").SecretActivationDecryptorPortV1;
 	readonly maximumWaitingTasksPerAgent?: number;
 	/** Default off: the acceptance window that enables reading Host safety evidence. */
 	readonly safetyEvidenceWindow?: import("@agent-infra/contracts/runtime").RuntimeSafetyEvidenceWindowV1;
@@ -322,6 +326,7 @@ export function createPlatformConversationWorkerV2(
 		sandboxPolicy: options.sandboxPolicy,
 		maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
 	});
+	const externalServices = new ExternalServiceStore(options.databaseUrl);
 	const taskAuthorizationStore = new PostgresTaskAuthorizationStoreV1({
 		databaseUrl: options.databaseUrl,
 	});
@@ -688,6 +693,26 @@ export function createPlatformConversationWorkerV2(
 					? timedRuntimeSubmit(runtime.runtimeHost, telemetry)
 					: runtime.runtimeHost,
 				browserHandoff: browserHandoffExecutor,
+				personalRuntime: createPersonalRuntimeDispatch(
+					externalServices,
+					runtime.authorizePersonalRuntime,
+					async (binding, active, use) => {
+						const version = await externalServices.version(
+							binding.serviceId,
+							binding.serviceRevision,
+						);
+						if (!version || !options.externalServiceDecryptor)
+							throw new Error("External service version unavailable");
+						return withExternalServiceClient(
+							version,
+							options.externalServiceDecryptor,
+							options.fetch ?? fetch,
+							AbortSignal.any([active, signal, AbortSignal.timeout(5000)]),
+							use,
+						);
+					},
+					conversationEvents,
+				),
 				events: conversationEvents,
 			},
 			{
@@ -707,6 +732,7 @@ export function createPlatformConversationWorkerV2(
 			Promise.resolve().then(() => store.close()),
 			Promise.resolve().then(() => taskAuthorizationStore.close()),
 			Promise.resolve().then(() => legacyControlStore.close()),
+			Promise.resolve().then(() => externalServices.close()),
 			Promise.resolve().then(async () => {
 				await safetyEvidence?.close();
 				await safetyEvidenceStore?.close();
@@ -1394,6 +1420,7 @@ export function createPlatformConversationWorkerV2(
 					Promise.resolve().then(() => store.close()),
 					Promise.resolve().then(() => taskAuthorizationStore.close()),
 					Promise.resolve().then(() => legacyControlStore.close()),
+					Promise.resolve().then(() => externalServices.close()),
 					Promise.resolve().then(async () => {
 						await safetyEvidence?.close();
 						await safetyEvidenceStore?.close();

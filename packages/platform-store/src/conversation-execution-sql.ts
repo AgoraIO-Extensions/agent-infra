@@ -344,6 +344,29 @@ async function sandboxReadiness(
 		: { sandboxReady };
 }
 
+/** An unallocated hosted conversation cannot acquire command authority through this path. */
+async function personalConversation(
+	transaction: Transaction,
+	conversationId: string,
+	executionId?: string,
+) {
+	const [row] = await transaction<{ valid: boolean }[]>`
+		select exists(
+			select 1 from platform.conversations c
+			where c.id = ${conversationId} and c.personal_runtime_target is not null
+				and c.principal_type = 'user' and c.personal_runtime_target->>'ownerId' = c.actor_id
+				and not exists (select 1 from platform.session_sandbox_allocations s where s.conversation_id=c.id)
+				and (${executionId ?? null}::text is null or exists (
+					select 1 from platform.conversation_executions e
+					where e.execution_id = ${executionId ?? null} and e.conversation_id=c.id
+						and e.agent_id=c.agent_id and e.actor_id=c.actor_id and e.principal_type=c.principal_type
+						and e.channel_id=c.channel_id and e.sandbox_id is null
+						and e.personal_runtime_target = c.personal_runtime_target
+				))
+		) as valid`;
+	return row?.valid === true;
+}
+
 export async function lockConversation(
 	transaction: Transaction,
 	conversationId: string,
@@ -364,7 +387,10 @@ export async function lockConversation(
 		transaction`select 1 from platform.conversation_generation_tombstones where conversation_id = ${conversationId} and session_generation = ${row.session_generation} and status = 'pending'`,
 	);
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
-	if (!sandbox) return undefined;
+	if (!sandbox)
+		return (await personalConversation(transaction, conversationId))
+			? conversationFromRow(row, !!pending)
+			: undefined;
 	return {
 		...conversationFromRow(row, !!pending),
 		sandbox,
@@ -402,7 +428,9 @@ export async function readMessageState(
 	readDisplayName?: RequestedModelDisplayNameResolverV1,
 	options: { readonly queueAdmission?: boolean } = {},
 ): Promise<ConversationExecutionStateV1> {
-	const agent = await lockAgentConfiguration(transaction, conversation.agentId);
+	const agent = conversation.sandbox
+		? await lockAgentConfiguration(transaction, conversation.agentId)
+		: undefined;
 	// 回退时要记录原选项显示名，即使该选项已从当前配置删除（G-07）。
 	const modelConfiguration = await withSelectedModelOption(
 		transaction,
@@ -474,8 +502,13 @@ export async function readMessageState(
 	const status = text(active.status);
 	if (
 		!activeExecutionStatuses.has(status) ||
-		!conversation.sandbox ||
-		active.sandbox_id !== conversation.sandbox.sandboxId ||
+		(conversation.sandbox
+			? active.sandbox_id !== conversation.sandbox.sandboxId
+			: !(await personalConversation(
+					transaction,
+					conversation.conversationId,
+					active.execution_id,
+				))) ||
 		active.actor_id !== conversation.actorId ||
 		active.agent_id !== conversation.agentId ||
 		active.channel_id !== conversation.channelId ||
@@ -593,7 +626,11 @@ export async function readModelSelectionState(
 	const agent = await lockAgentConfiguration(transaction, conversation.agentId);
 	return {
 		conversation,
-		modelConfiguration: agent?.modelConfiguration,
+		modelConfiguration:
+			conversation.sandbox ||
+			!(await personalConversation(transaction, conversation.conversationId))
+				? agent?.modelConfiguration
+				: undefined,
 		sourceMessage: undefined,
 		targetExecution: undefined,
 		existingStop: undefined,
@@ -754,7 +791,8 @@ export async function requireCreateReplay(
 	);
 	if (
 		!conversation ||
-		!sandbox ||
+		(!sandbox &&
+			!(await personalConversation(transaction, result.conversationId))) ||
 		result.agentId !== authority.agentId ||
 		!matchesBinding(conversation, authority)
 	) {
@@ -796,8 +834,13 @@ export async function requireMessageReplay(
 	const sandbox = await readSessionSandboxBinding(transaction, conversationId);
 	if (
 		!row ||
-		!sandbox ||
-		row.sandbox_id !== sandbox.sandboxId ||
+		(sandbox
+			? row.sandbox_id !== sandbox.sandboxId
+			: !(await personalConversation(
+					transaction,
+					conversationId,
+					row.execution_id,
+				))) ||
 		row.message_conversation_id !== conversationId ||
 		row.execution_conversation_id !== conversationId ||
 		row.message_actor_id !== authority.actorId ||

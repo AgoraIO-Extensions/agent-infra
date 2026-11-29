@@ -254,6 +254,71 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 	90_000,
 );
 
+it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
+	"keeps an admitted OpenCode Turn running while its original model response is pending",
+	async () => {
+		const { openMessagesRuntimeDriverConformanceFixture } = await import(
+			"./messages-runtime-driver.test-support.js"
+		);
+		const root = await mkdtemp(join(tmpdir(), "opencode-long-turn-"));
+		const fixture = await openMessagesRuntimeDriverConformanceFixture(
+			root,
+			false,
+			"opencode",
+			async () => ({
+				relayKey: "synthetic-primary-credential",
+				revalidate() {},
+			}),
+		);
+		const command = {
+			schemaVersion: 1 as const,
+			kind: "submit-turn" as const,
+			agentId: "agent-a",
+			conversationId: "conversation-a",
+			sessionGeneration: 1,
+			executionId: "weekly-report",
+			turnId: "report-turn",
+			operationId: "report-operation",
+			input: { text: "Generate the weekly report.", attachments: [] },
+		};
+		try {
+			const accepted = await fixture.driver.execute(command);
+			expect(accepted.result).toEqual({
+				outcome: "accepted",
+				status: "running",
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 31_000));
+			expect(
+				await fixture.driver.getStatus(
+					accepted.nativeSessionRef,
+					command.executionId,
+				),
+			).toBe("running");
+			expect(await fixture.driver.execute(command)).toEqual(accepted);
+			await fixture.completeStopAsCompleted();
+			const events = await fixture.driver.replayEvents(
+				accepted.nativeSessionRef,
+				command.executionId,
+			);
+			expect(events.at(-1)).toMatchObject({
+				type: "completed",
+				payload: { status: "completed" },
+			});
+			expect(
+				events
+					.filter((event) => event.type === "text")
+					.map((event) => event.payload.delta)
+					.join(""),
+			).toBe("synthetic completion");
+			expect(fixture.modelRequests()).toHaveLength(1);
+		} finally {
+			await fixture.close();
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+	60_000,
+);
+
 describe.each(["Pi", ...(process.env.OPENCODE_EXECUTABLE ? ["OpenCode"] : [])])(
 	"%s native Messages",
 	(runtime) => {

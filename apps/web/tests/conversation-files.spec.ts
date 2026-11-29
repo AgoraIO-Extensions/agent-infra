@@ -15,7 +15,7 @@ import { duplicateControlNames } from "./page-hygiene";
 import { expectCleanPage, trackPageErrors } from "./primitive-styles";
 
 const conversationId = "conversation-1";
-const limitsPath = "/api/v2/agents/agent-1/file-limits";
+const limitsPath = `/api/v1/conversations/${conversationId}/files/limits`;
 const attachment = {
 	schemaVersion: 1,
 	fileId: "file-1",
@@ -184,7 +184,7 @@ test("reads the read-only limits, uploads one attachment and keeps narrow layout
 		.poll(() => fixture.submitted())
 		.toEqual({ schemaVersion: 1, text: "请查看附件", attachments: ["file-1"] });
 	expect(
-		fixture.requests.filter((request) => request.endsWith("/file-limits")),
+		fixture.requests.filter((request) => request.endsWith("/files/limits")),
 	).toEqual([`GET ${limitsPath}`]);
 });
 
@@ -205,7 +205,7 @@ test("closes the attachment entry when the read-only limits request fails", asyn
 		page.locator('button[data-slot="button"]', { hasText: "添加附件" }),
 	).toHaveCount(0);
 	expect(
-		fixture.requests.filter((request) => request.endsWith("/file-limits")),
+		fixture.requests.filter((request) => request.endsWith("/files/limits")),
 	).toEqual([`GET ${limitsPath}`]);
 });
 
@@ -244,17 +244,11 @@ async function attachmentRowsFixture(
 		fileId: `file-${name}`,
 		descriptor: { ...attachment.descriptor, name, mediaType },
 	});
-	const limitsBody = () => {
-		const body = controlledFileLimits();
-		return {
-			...body,
-			declaration: {
-				...body.declaration,
-				mediaTypes: ["text/plain", "image/png"],
-				maxBytes: 4096,
-			},
-		};
-	};
+	const limitsBody = () => ({
+		...controlledFileLimits(),
+		mediaTypes: ["text/plain", "image/png"],
+		maxBytes: 4096,
+	});
 	await keepConversationStreamOpen(page);
 	await page.route(/\/api\/v[12]\//, async (route) => {
 		const request = route.request();
@@ -373,6 +367,56 @@ async function attachmentRowsFixture(
 		releaseUpload: () => releaseUpload(),
 	};
 }
+
+test("removing an attachment while its retry awaits renewal cancels only that upload", async ({
+	page,
+}) => {
+	const { picker, requests } = await attachmentRowsFixture(page);
+	const names = ["expired-drop.txt", "expired-keep.txt"];
+	await page.getByLabel("选择附件文件").setInputFiles(
+		names.map((name) => ({
+			name,
+			mimeType: "text/plain",
+			buffer: Buffer.from("text"),
+		})),
+	);
+	for (const name of names)
+		await expect(
+			picker.getByRole("listitem").filter({ hasText: name }),
+		).toHaveAttribute("data-file-status", "expired");
+	const renewal = Promise.withResolvers<void>();
+	const started = page.waitForRequest(
+		(request) => new URL(request.url()).pathname === limitsPath,
+	);
+	await page.route(`**${limitsPath}`, async (route) => {
+		await renewal.promise;
+		await route.fulfill({ json: controlledFileLimits() });
+	});
+	await page.getByRole("button", { name: "重试：expired-drop.txt" }).click();
+	await started;
+	await page.getByRole("button", { name: "重试：expired-keep.txt" }).click();
+	await page.getByRole("button", { name: "移除附件 expired-drop.txt" }).click();
+	await expect(
+		picker.getByRole("listitem").filter({ hasText: names[0] }),
+	).toHaveCount(0);
+	const afterRemoval = requests.length;
+	renewal.resolve();
+	await expect(
+		picker.getByRole("listitem").filter({ hasText: names[1] }),
+	).toHaveAttribute("data-file-status", "available");
+	const filePath = `/api/v1/conversations/${conversationId}/files`;
+	const retained = `${filePath}/file-expired-keep.txt`;
+	expect(
+		requests
+			.slice(afterRemoval)
+			.filter((request) => request.includes(filePath)),
+	).toEqual([
+		`POST ${filePath}`,
+		`POST ${retained}/access`,
+		`PUT ${retained}/content`,
+		`POST ${retained}/complete`,
+	]);
+});
 
 /** 文字的计算字号、字重，以及颜色是否等于同页某个变量。 */
 async function textStyle(

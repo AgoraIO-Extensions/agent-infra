@@ -1,4 +1,7 @@
-import { ConnectionInstallationProjectionV1Schema } from "@agent-infra/contracts/runtime";
+import {
+	ConnectionInstallationProjectionV1Schema,
+	connectionInstallationRefusalReasonHeader,
+} from "@agent-infra/contracts/runtime";
 import type { Client } from "../../pilot/generated-v2/client/index.js";
 import {
 	beginPlatformConnectionInstallationV1,
@@ -29,7 +32,12 @@ export type ConnectionInstallationState =
 	| { kind: "revoked"; projection: ConnectionInstallationProjectionV1 }
 	| { kind: "expired"; projection: ConnectionInstallationProjectionV1 }
 	| { kind: "unknown"; projection: ConnectionInstallationProjectionV1 }
-	| { kind: "unavailable"; retryable: boolean; requiresAdminReview?: true };
+	| {
+			kind: "unavailable";
+			retryable: boolean;
+			requiresAdminReview?: true;
+			unsupportedExecutionId?: string;
+	  };
 
 export function connectionRequestHeaders(idempotencyKey: string): BeginHeaders;
 export function connectionRequestHeaders(): ReadHeaders;
@@ -111,14 +119,26 @@ export async function beginConnectionInstallation(options: {
 		),
 		body: { schemaVersion: 1, executionId: options.executionId },
 	});
+	if (
+		result.response?.status === 409 &&
+		result.error?.code === "ACTION_UNAVAILABLE"
+	) {
+		const unsupported =
+			result.response.headers?.get(
+				connectionInstallationRefusalReasonHeader,
+			) === "unsupported_session";
+		return {
+			kind: "unavailable",
+			retryable: false,
+			...(unsupported
+				? { unsupportedExecutionId: options.executionId }
+				: { requiresAdminReview: true }),
+		};
+	}
 	if (result.response?.status !== 202 || !result.data)
 		return {
 			kind: "unavailable",
 			retryable: retryable(result.response?.status),
-			...(result.response?.status === 409 &&
-			result.error?.code === "ACTION_UNAVAILABLE"
-				? { requiresAdminReview: true as const }
-				: {}),
 		};
 	return stateFromProjection(projection(result.data));
 }

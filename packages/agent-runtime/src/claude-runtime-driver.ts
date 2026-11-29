@@ -1666,6 +1666,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						sessionScope,
 						hub: this.options.skillDirectory,
 						bundledNames: CLAUDE_NATIVE_COMMAND_NAMES,
+						includeReferences: "claude",
 					})
 				: undefined;
 		const ordinaryTurn =
@@ -2058,12 +2059,50 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					operation: (alias): StandardMcpOperation => {
 						const callId = randomUUID();
 						const name = standardMcp?.toolName(alias) ?? alias;
-						const updatePhase = async (phase: ConnectionOperation["phase"]) => {
+						const attemptRef = randomUUID();
+						const serviceRef = standardMcp?.serviceRef ?? unavailable();
+						let request:
+							| Pick<ConnectionOperation, "rpcRequestId" | "requestDigest">
+							| undefined;
+						const updatePhase = async (
+							phase: ConnectionOperation["phase"],
+							callRef?: string,
+						) => {
+							if (!request) unavailable();
+							const operation: ConnectionOperation = {
+								callId,
+								alias,
+								name,
+								phase,
+								...request,
+								consumerId: standardMcp?.consumerId ?? unavailable(),
+								instanceRef: standardMcp?.instanceRef ?? unavailable(),
+								credentialRevision:
+									standardMcp?.credentialRevision ?? unavailable(),
+							};
 							await this.connectionOperation(
 								file,
 								command.executionId,
-								callId,
-								(operation) => ({ ...operation, phase }),
+								operation,
+								{
+									kind: "tool",
+									operationRef: callId,
+									attemptRef,
+									toolId: name,
+									phase: phase === "prepared" ? "intent" : phase,
+									...request,
+									connection: {
+										serviceRef,
+										verification: "unverified",
+										reason: callRef
+											? "response_unconfirmed"
+											: "receipt_missing",
+										...(callRef ? { callRef } : {}),
+										consumerId: operation.consumerId,
+										instanceRef: operation.instanceRef,
+										credentialRevision: operation.credentialRevision,
+									},
+								},
 							);
 						};
 						const assertCurrent = () => {
@@ -2091,25 +2130,9 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 								handle.retiring = true;
 								void this.retire(ref).catch(() => {});
 							},
-							prepare: async ({ rpcRequestId, requestDigest }) => {
-								await this.connectionOperation(
-									file,
-									command.executionId,
-									callId,
-									(operation) => ({ ...operation, phase: "prepared" }),
-									{
-										callId,
-										alias,
-										name,
-										phase: "prepared",
-										rpcRequestId,
-										requestDigest,
-										consumerId: standardMcp?.consumerId ?? unavailable(),
-										instanceRef: standardMcp?.instanceRef ?? unavailable(),
-										credentialRevision:
-											standardMcp?.credentialRevision ?? unavailable(),
-									},
-								);
+							prepare: async (identity) => {
+								request = identity;
+								await updatePhase("prepared");
 							},
 							started: async () => {
 								await updatePhase("started");
@@ -2119,7 +2142,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 								});
 							},
 							confirm: async (response) => {
-								await updatePhase(response.phase);
+								await updatePhase(response.phase, response.callRef);
 								if (response.phase === "unknown") {
 									await this.status(file, command.executionId, "unknown");
 									return;
@@ -2372,7 +2395,8 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				if (
 					reads &&
 					toolUseId &&
-					deployment?.entries.some((entry) => entry.path === filePath)
+					(deployment?.entries.some((entry) => entry.path === filePath) ||
+						deployment?.entryForReference?.(filePath))
 				) {
 					const grant = await reads.allow(toolUseId, filePath, nativeCommands);
 					if (!grant || signal.aborted) return undefined;
@@ -2494,7 +2518,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 							}
 						: {}),
 					systemPrompt: [
-						`You are an assistant. Follow the user's request. Your workspace is ${join(directory, "workspace")}. Your private persistent memory directory is ${join(directory, "memory")}. You may write files only in these two directories. You may read files there${reads || skillCatalog ? " and use Read on the exact listed paths for read-only Skills" : ""}. Read MEMORY.md there for saved user preferences when present.\n${SANDBOX_FILE_INSTRUCTIONS_V1}${skillCatalog}`,
+						`You are an assistant. Follow the user's request. Your workspace is ${join(directory, "workspace")}. Your private persistent memory directory is ${join(directory, "memory")}. You may write files only in these two directories. You may read files there${reads || skillCatalog ? " and use Read on the exact listed paths for read-only Skills" : ""}.${reads ? " After reading a deployment Skill, you may also use Read on its published reference files." : ""} Read MEMORY.md there for saved user preferences when present.\n${SANDBOX_FILE_INSTRUCTIONS_V1}${skillCatalog}`,
 						projectInstructions,
 					]
 						.filter(Boolean)
@@ -2923,30 +2947,31 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 	private async connectionOperation(
 		file: DurableJsonFile<Session>,
 		executionId: string,
-		callId: string,
-		change: (operation: ConnectionOperation) => ConnectionOperation,
-		initial?: ConnectionOperation,
+		operation: ConnectionOperation,
+		fact: RuntimeOperationFactV2,
 	) {
 		await file.update((state) => {
 			const turn = state.turns.find(
 				(entry) => entry.executionId === executionId,
 			);
-			if (!turn || terminal(turn.status)) return;
+			if (!turn || terminal(turn.status)) unavailable();
 			turn.connectionOperations ??= [];
 			const index = turn.connectionOperations.findIndex(
-				(operation) => operation.callId === callId,
+				(entry) => entry.callId === operation.callId,
 			);
 			if (index === -1) {
-				const first = initial;
-				if (!first) unavailable();
-				if (turn.connectionOperations.length >= 32) unavailable();
-				turn.connectionOperations.push(first);
-				return;
+				if (
+					operation.phase !== "prepared" ||
+					turn.connectionOperations.length >= 32
+				)
+					unavailable();
+				turn.connectionOperations.push(operation);
+			} else {
+				turn.connectionOperations[index] = operation;
 			}
-			const current = turn.connectionOperations[index];
-			if (!current) unavailable();
-			turn.connectionOperations[index] = change(current);
+			appendTurnOperationFactV1(turn, fact, state, "claude");
 		});
+		for (const wake of this.waiters.get(file.read().binding.ref) ?? []) wake();
 	}
 	private async status(
 		file: DurableJsonFile<Session>,

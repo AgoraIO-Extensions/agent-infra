@@ -6,6 +6,8 @@
 # outside Git; deploy.sh rejects a rendered manifest that still contains the
 # placeholders. Never commit real LB addresses, Corp IDs, Secret values or
 # environment-specific digests to this repository.
+# Override only when Helm stores its history outside the workload namespace.
+workloadNamespace: ""
 operations:
   enabled: false
   clusterReads: false
@@ -220,6 +222,8 @@ agentWorkloadScheduling:
   legacyUnplaced: retain-until-lifecycle
 sessionRuntimeScheduling:
   enabled: false
+  # A cluster owner can provision the namespace-scoped Session ECI policy and binding.
+  manageAdmissionPolicy: true
   architecture: amd64
   # Optional cluster-provided RuntimeClass for Session Sandbox Pods. When set,
   # the admission policy uses this handler and skips the ECI virtual-kubelet

@@ -2,6 +2,7 @@ import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { z } from "zod";
 import {
 	type openCodeDeploymentReadActions,
+	openCodeDeploymentReadPath,
 	openCodeDeploymentSkillInstructions,
 } from "./opencode-deployment-skills.js";
 import type { PaseoTransport } from "./paseo-transport.js";
@@ -90,7 +91,11 @@ export function openPaseoReadTurn(
 			calls.add(callId);
 			signal.throwIfAborted();
 			try {
-				current = await read.actions.allow(callId, file, commands);
+				current = await read.actions.allow(
+					callId,
+					openCodeDeploymentReadPath(file),
+					commands,
+				);
 			} catch {
 				// An ambiguous or withdrawn source still needs an explicit one-time refusal.
 				current = false;
@@ -128,9 +133,7 @@ export function openPaseoReadTurn(
 			pending.push(request);
 		},
 		async reconcile(page: Page, turnId: string) {
-			for (const request of pending.splice(0))
-				await answer(request, page, turnId);
-			let failed = false;
+			const failedCalls: string[] = [];
 			for (const row of page.entries) {
 				const item = row.item;
 				if (row.turnId !== turnId || item.type !== "tool_call") continue;
@@ -139,10 +142,12 @@ export function openPaseoReadTurn(
 					await read.actions.finishTool(item.callId, item.status);
 					if (item.status === "failed") rejected.add(item.callId);
 				}
-				if (item.status === "failed" && rejected.has(item.callId))
-					failed = true;
+				if (item.status === "failed") failedCalls.push(item.callId);
 			}
-			return failed;
+			// One SDK page may already show the entry read completed alongside its next permission.
+			for (const request of pending.splice(0))
+				await answer(request, page, turnId);
+			return failedCalls.some((id) => rejected.has(id));
 		},
 		async close() {
 			for (const callId of running)

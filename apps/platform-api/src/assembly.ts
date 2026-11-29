@@ -1094,20 +1094,31 @@ export function assemblePlatformApi(
 				agentId,
 			);
 			if (!agent) return { outcome: "denied" };
-			if (
+			const submitting =
 				request.operation === "conversation.create" ||
 				request.operation === "message" ||
-				request.operation === "regenerate"
-			) {
+				request.operation === "regenerate";
+			const personalRuntime =
+				submitting &&
+				agent.management.ownerIds.includes(identity.userId) &&
+				(await externalStore?.usesPersonalRuntime(
+					agentId,
+					identity.userId,
+					request.conversationId,
+				));
+			if (submitting) {
 				if (agent.management.status !== "available") {
 					return { outcome: "denied" };
 				}
-				if (agent.management.serviceAvailability !== "ready") {
+				if (
+					!personalRuntime &&
+					agent.management.serviceAvailability !== "ready"
+				) {
 					return { outcome: "unavailable" };
 				}
 			}
 			let supportsSupplementaryInstruction = false;
-			if (request.operation === "message") {
+			if (request.operation === "message" && !personalRuntime) {
 				const configuration = await configurationQuery.read({
 					agentId,
 					actorId: identity.userId,

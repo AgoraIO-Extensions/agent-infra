@@ -3704,7 +3704,7 @@ export type BeginPlatformConnectionInstallationV1Data = {
 
 export type BeginPlatformConnectionInstallationV1Errors = {
     /**
-     * Installation needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)
+     * Installation is unsupported in this Session or needs administrator review (ACTION_UNAVAILABLE), or the idempotency key conflicts (INVALID_REQUEST)
      */
     409: PilotProtocolErrorV1;
 };

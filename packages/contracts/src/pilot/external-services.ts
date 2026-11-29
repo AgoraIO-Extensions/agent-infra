@@ -86,6 +86,56 @@ const selectedRuntime = z.strictObject({
 	deviceRef: resourceRef,
 	runtimeRef: resourceRef,
 });
+const externalExecution = z.strictObject({
+	schemaVersion: z.literal(1),
+	instanceId: ExternalServiceId,
+	subjectId: resourceRef,
+	deviceRef: resourceRef,
+	runtimeRef: resourceRef,
+	conversationId: resourceRef,
+	executionId: resourceRef,
+});
+const workspace = z.discriminatedUnion("status", [
+	z.strictObject({ status: z.literal("verified"), cwd: z.string().min(1) }),
+	z.strictObject({ status: z.literal("unverified") }),
+]);
+export const ExternalRuntimeSubmit = externalExecution.extend({
+	text: z.string().min(1),
+});
+export const ExternalRuntimeAccepted = externalExecution.extend({
+	sessionRef: resourceRef,
+	workspace,
+});
+export const ExternalRuntimeResultQuery = externalExecution.extend({
+	sessionRef: resourceRef.optional(),
+});
+export const ExternalRuntimeResult = z.discriminatedUnion("status", [
+	ExternalRuntimeAccepted.extend({ status: z.literal("running") }),
+	ExternalRuntimeAccepted.extend({
+		status: z.literal("completed"),
+		text: z.string(),
+	}),
+	ExternalRuntimeAccepted.extend({ status: z.literal("failed") }),
+]);
+// Negotiated result representation: one scope/digest record, then ordered JSON string pages.
+export const externalRuntimeResultStreamType =
+	"application/vnd.agent-infra.runtime-result.v2+ndjson";
+export const externalRuntimeResultPageUnits = 16_384;
+export const externalRuntimeResultRecordBytes = 131_072;
+export const ExternalRuntimePendingResultV2 = ExternalRuntimeAccepted.extend({
+	schemaVersion: z.literal(2),
+	status: z.literal("result_pending_unknown"),
+});
+export const ExternalRuntimeResultReceipt = z.union([
+	ExternalRuntimeResult,
+	ExternalRuntimePendingResultV2,
+]);
+export const ExternalRuntimeResultHeaderV2 = ExternalRuntimeAccepted.extend({
+	schemaVersion: z.literal(2),
+	status: z.literal("completed"),
+	textBytes: z.number().int().nonnegative(),
+	sha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
 export const PersonalRuntimeBindingUpdate = z.strictObject({
 	expectedRevision: revision.or(z.literal(0)),
 	target: selectedRuntime.nullable(),

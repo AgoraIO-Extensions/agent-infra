@@ -32,3 +32,23 @@ PORT=8080 node apps/agents-anywhere-adapter/dist/index.mjs /run/agents-anywhere/
 `grantFile` 由供应方持有，包含签发该授权的 `origin` 和该员工的 `accessToken`。
 Worker 使用单独的服务凭据。管理员在平台「外部服务」登记 Adapter 的 HTTPS 地址和 Worker 凭据，
 选择测试并启用。已有账号关联的变更和撤销在下次发现请求时生效。
+
+## 个人任务派发
+
+供应方可为账号增加 `projects` 映射，将已获准设备的稳定引用对应到该账号在 Agents Anywhere 的项目 ID。
+顶层 `operationDirectory` 指定由 Adapter 独占、可写且跨进程重启保留的本地目录。
+示例中可设置 `"projects": {"qa-mac": "qa-project"}` 和 `"operationDirectory": "/var/lib/agents-anywhere-adapter"`。
+项目的工作路径及设备上实际运行的 Runtime 类型由供应方回读。配置好项目与操作目录后，能力清单增加 `execution`。
+
+Worker 向 `POST /v1/executions` 提交纯文本首轮任务，通过 `POST /v1/executions/result` 查询原操作。
+Adapter 用 SQLite 保存操作指纹和原生会话引用。部署应让同一实例的所有请求使用同一份数据库。
+原生创建回包丢失时保留待核实状态。Connector 明确回报工作目录并与获准项目匹配时，回执标记为已核实。
+
+当供应方时间线已有后续任务，Adapter 只返回原任务消息范围内可确认的答案。原任务的运行或终态缺少依据时，
+协商 V2 的 Worker 收到 `result_pending_unknown` 和已经核实的原 Session、工作区回执，保存受理事实后沿原 Execution 继续核实。旧客户端收到 HTTP 409 与 `outcome_unknown`。
+
+结果查询可同时声明接受 `application/vnd.agent-infra.runtime-result.v2+ndjson` 与 `application/json`。
+完成的答案在协商成功时使用 V2。第一行 JSON 对象包含原 Execution、Session 和工作区回执、UTF-8 正文字节数
+`textBytes` 及完整正文的 `sha256`；其后每行是一个 JSON 字符串，最多 16,384 个 UTF-16 单元。
+每条记录以换行结束。Worker 按顺序核对归属、字节数和摘要，再按原会话的正文事件契约分段保存。
+仅接受 JSON 的客户端使用原 V1 回执。供应方尚未升级时，Worker 仍接收原 V1 JSON 格式。

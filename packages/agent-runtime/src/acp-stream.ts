@@ -9,6 +9,7 @@ import {
 export function acpStream(
 	output: WritableStream<Uint8Array>,
 	input: ReadableStream<Uint8Array>,
+	thoughtActivity: (sessionId: string) => void,
 ): Stream {
 	const requests = new Set<string | number>();
 	let bytes = 0;
@@ -64,7 +65,10 @@ export function acpStream(
 						if (typeof frame.method !== "string") return;
 						if (!("id" in frame)) {
 							if (frame.method !== "session/update") return;
-							const notification = sessionNotification(frame.params);
+							const notification = sessionNotification(
+								frame.params,
+								thoughtActivity,
+							);
 							if (notification)
 								controller.enqueue({
 									jsonrpc: "2.0",
@@ -93,7 +97,10 @@ export function acpStream(
 	};
 }
 
-function sessionNotification(value: unknown) {
+function sessionNotification(
+	value: unknown,
+	thoughtActivity: (sessionId: string) => void,
+) {
 	if (
 		!value ||
 		typeof value !== "object" ||
@@ -105,15 +112,28 @@ function sessionNotification(value: unknown) {
 	const update = value.update;
 	if (!update || typeof update !== "object" || !("sessionUpdate" in update))
 		return;
-	if (update.sessionUpdate === "agent_message_chunk" && "content" in update) {
+	if (
+		(update.sessionUpdate === "agent_message_chunk" ||
+			update.sessionUpdate === "agent_thought_chunk") &&
+		"content" in update
+	) {
 		const content = update.content;
 		if (!content || typeof content !== "object" || !("type" in content)) return;
-		// #3226：image 与 resource_link 块映射到结果文件发布；只转发所需字段，其他块丢弃。
-		const forwarded =
+		const text =
 			content.type === "text" &&
 			"text" in content &&
 			typeof content.text === "string"
-				? { type: "text" as const, text: content.text }
+				? content.text
+				: undefined;
+		if (update.sessionUpdate === "agent_thought_chunk") {
+			// Keep reasoning out of SDK notifications and the durable event stream.
+			if (text) thoughtActivity(value.sessionId);
+			return;
+		}
+		// #3226：image 与 resource_link 块映射到结果文件发布；只转发所需字段，其他块丢弃。
+		const forwarded =
+			text !== undefined
+				? { type: "text" as const, text }
 				: content.type === "image" &&
 						"data" in content &&
 						typeof content.data === "string" &&
