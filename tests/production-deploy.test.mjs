@@ -356,6 +356,7 @@ function harness({
 	livePreflightMismatch = false,
 	logStorage = false,
 	racedLog = false,
+	rollbackTarget = false,
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -647,7 +648,7 @@ if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]
 if [[ "$1" == "history" && ( "${historyReadable}" == "false" || "${installed}" == "false" ) ]]; then exit 1; fi
 if [[ "$1" == history && -f ${JSON.stringify(join(root, "accept-receipt.json"))} && "${postAcceptRevision ?? ""}" != "" ]]; then printf '%s' '${JSON.stringify([{ revision: postAcceptRevision, status: "deployed" }])}'; exit 0; fi
 if [[ "$1 $2" == "get values" && -f ${JSON.stringify(join(root, "applied-release.json"))} ]]; then node -e 'console.log(JSON.stringify({...require(process.argv[1]),deploymentRelease:require(process.argv[2]),...(require("node:fs").existsSync(process.argv[3])?{deploymentPreflightResults:require("node:fs").readFileSync(process.argv[3],"utf8")}:{})}))' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(join(root, "applied-release.json"))} ${JSON.stringify(join(root, "current-archive"))}; exit 0; fi
-if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([{ revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
+if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-values.json"))}; else printf '%s' '${JSON.stringify([...(rollbackTarget ? [{ revision: 111, status: "superseded", updated: "2026-11-25T11:09:19+08:00" }] : []), { revision: 112, status: "deployed", updated: "2026-11-25T11:09:19+08:00" }, ...(!settled ? [{ revision: 113, status: "failed" }] : [])])}'; fi`,
 	);
 	const toolCalls = join(root, "tool-calls");
 	writeFileSync(toolCalls, "");
@@ -1308,7 +1309,7 @@ test("apply refuses when main moved after the plan", (t) => {
 });
 
 test("rollback binds its approved starting revision and target through private Apply", (t) => {
-	const h = harness();
+	const h = harness({ rollbackTarget: true });
 	t.after(h.cleanup);
 	const inputs = {
 		DEPLOY_COMMAND: "rollback",
