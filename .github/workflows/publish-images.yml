@@ -162,7 +162,7 @@ jobs:
       - name: Build and publish standard templates and custom base
         env:
           PLATFORM: ${{ matrix.platform }}
-          STANDARD_BROWSER_DECLARATION: ${{ inputs.smoke && inputs.browser_declaration || '' }}
+          STANDARD_BROWSER_DECLARATION: ${{ inputs.browser_declaration || '' }}
           RELEASE_SOURCE_SHA: ${{ env.RELEASE_SOURCE_SHA }}
         run: |
           test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
