@@ -18,7 +18,10 @@ import {
 } from "./paseo-pod.js";
 import { PaseoTransport } from "./paseo-transport.js";
 import { piDeploymentFiles } from "./pi-deployment-skills.js";
-import { openPiPaseoBrowser } from "./pi-paseo-browser.js";
+import {
+	openPiPaseoBrowser,
+	paseoBrowserAcceptsAttachments,
+} from "./pi-paseo-browser.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
@@ -47,11 +50,15 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 			nativeModelId: "anthropic/" + option.model,
 			reasoningLevels: option.reasoningLevels,
 		})),
-		supportsInput: (input) =>
-			"text" in input &&
-			input.attachments.length === 0 &&
-			input.text.trim().length > 0 &&
-			!input.text.trimStart().startsWith("/"),
+		supportsAttachments: true,
+		workspaceAttachments: true,
+		supportsInput: (input, _nativeId, browser) => {
+			const text = "text" in input ? input.text.trim() : "";
+			if (text.startsWith("/")) return false;
+			return input.attachments.length > 0
+				? paseoBrowserAcceptsAttachments(browser, options.browserCapability)
+				: text.length > 0;
+		},
 		// The companion binds daemon lifetime to the Host's connection.
 		retireSession: async () => {},
 		completionStatus: (reason) =>

@@ -165,6 +165,7 @@ export interface SessionRuntimeDriverOptions {
 	readonly supportsInput?: (
 		input: Submit["input"],
 		nativeId?: string,
+		browser?: import("./driver.js").RuntimeBrowserExecutionContextV1,
 	) => boolean;
 	/**
 	 * #3225：标准模板（Pi、OpenCode）把附件物化到 Conversation 工作区并在原生输入后追加清单；
@@ -1867,7 +1868,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			command.kind === "submit-turn" &&
-			this.options.supportsInput?.(commandInput, before.nativeId) === false
+			this.options.supportsInput?.(commandInput, before.nativeId, browser) ===
+				false
 		)
 			declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
 				new RuntimeHostError(

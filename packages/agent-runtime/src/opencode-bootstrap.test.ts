@@ -232,6 +232,30 @@ it.each([true, false])(
 		try {
 			const open = getOptions.mock.calls[0]?.[0].openSession;
 			if (!open) throw new Error("missing native session");
+			const browser = {
+				binding: {
+					...browserConformanceBinding,
+					imageDigest: browserConformanceCapability.provenance.imageDigest,
+				},
+				capabilityVersion: browserConformanceCapability.capabilityVersion,
+				close: closeBrowser,
+				executeTool: async () => {
+					throw new Error("unused");
+				},
+			};
+			const supportsInput = getOptions.mock.calls[0]?.[0].supportsInput;
+			const attachment = { attachments: ["file-1"] };
+			expect(supportsInput?.(attachment, undefined, browser)).toBe(true);
+			expect(supportsInput?.(attachment, undefined)).toBe(false);
+			expect(
+				supportsInput?.(attachment, undefined, {
+					...browser,
+					isCurrent: () => false,
+				}),
+			).toBe(false);
+			expect(
+				supportsInput?.({ text: "hello", attachments: [] }, undefined),
+			).toBe(true);
 			const handle = await open({
 				directory: root,
 				cwd: root,
@@ -246,17 +270,7 @@ it.each([true, false])(
 				admit: async () => {},
 				update: async () => {},
 				recordOperationFact: async () => {},
-				browser: {
-					binding: {
-						...browserConformanceBinding,
-						imageDigest: browserConformanceCapability.provenance.imageDigest,
-					},
-					capabilityVersion: browserConformanceCapability.capabilityVersion,
-					close: closeBrowser,
-					executeTool: async () => {
-						throw new Error("unused");
-					},
-				},
+				browser,
 			});
 			try {
 				const permit = companion.mock.calls[0]?.[0].browser;
