@@ -35,7 +35,11 @@ export const conversationSandboxReadBindingSql = `
  and not exists (
    select 1 from platform.conversation_executions binding
    where binding.conversation_id = c.id
-     and binding.sandbox_id is distinct from s.sandbox_id
+     and (binding.sandbox_id is distinct from s.sandbox_id
+       or (binding.personal_runtime_target is not null and (
+         c.principal_type <> 'user'
+         or binding.personal_runtime_target->>'ownerId' is distinct from c.actor_id
+       )))
  )
 `;
 

@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
 	find: vi.fn(),
 	dispatch: vi.fn(),
 	storeClose: vi.fn(),
+	externalServicesClose: vi.fn(),
 	eventsClose: vi.fn(),
 	authorizationClose: vi.fn(),
 	legacyClose: vi.fn(),
@@ -41,6 +42,9 @@ vi.mock("@agent-infra/platform-store", () => ({
 		};
 		mocks.openStore(store);
 		return store;
+	},
+	ExternalServiceStore: class {
+		close = mocks.externalServicesClose;
 	},
 	PostgresConversationEventTransactionV1: class {
 		close = mocks.eventsClose;
@@ -357,6 +361,7 @@ describe("Conversation Worker automatic queue sampling", () => {
 		await stopping;
 		expect(observation.observeResource).not.toHaveBeenCalled();
 		expect(mocks.storeClose).toHaveBeenCalledTimes(1);
+		expect(mocks.externalServicesClose).toHaveBeenCalledTimes(1);
 		const reads = mocks.read.mock.calls.length;
 		worker.start();
 		await vi.advanceTimersByTimeAsync(5000);
@@ -382,6 +387,7 @@ describe("Conversation Worker automatic queue sampling", () => {
 		await flush();
 		expect(mocks.read).not.toHaveBeenCalled();
 		expect(mocks.storeClose).toHaveBeenCalledTimes(1);
+		expect(mocks.externalServicesClose).toHaveBeenCalledTimes(1);
 		expect(mocks.runtimeClose).toHaveBeenCalledTimes(1);
 		expect(vi.getTimerCount()).toBe(0);
 		mocks.assemblyFails = false;

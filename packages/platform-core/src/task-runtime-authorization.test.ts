@@ -165,6 +165,29 @@ function harness() {
 const signal = () => new AbortController().signal;
 
 describe("task Runtime authorization Core use case", () => {
+	it("uses current user and channel authority for an external Runtime without a hosted workload", async () => {
+		const h = harness();
+		const claim = { ...h.claim, principal: h.boundary.principal };
+		h.setRecord({ ...h.record, workload: null });
+		expect(await h.useCase.authorizePersonalRuntime(claim, signal())).toBe(
+			"allowed",
+		);
+		const check = createTaskRuntimeAuthorizationUseCaseV1({
+			...h.ports,
+			channelAuthorizationCurrent: async () => false,
+		});
+		expect(await check.authorizePersonalRuntime(claim, signal())).toBe(
+			"denied",
+		);
+		h.setUser(null);
+		expect(
+			await h.useCase.authorizePersonalRuntime(
+				{ ...claim, executionStatus: "unknown" },
+				signal(),
+			),
+		).toBe("denied");
+		expect(h.ports.recordControl).not.toHaveBeenCalled();
+	});
 	it("intersects current organization membership with the original task without copying a new role", async () => {
 		const h = harness();
 		expect(

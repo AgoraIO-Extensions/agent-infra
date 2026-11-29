@@ -649,6 +649,15 @@ export class PostgresConversationDispatchStoreV1
 						-- Control and terminal recovery are never gated on business readiness.
 						operation = 'conversation.turn.stop.v1'
 						or (operation in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1')
+							and not (payload ? 'metadataRecovery') and exists (
+								select 1 from platform.conversation_executions e
+								join platform.conversations c on c.id = e.conversation_id
+								where e.execution_id = outbox_items.payload->>'executionId'
+									and c.id = outbox_items.scope_id and e.sandbox_id is null
+									and e.personal_runtime_target = c.personal_runtime_target
+									and c.principal_type = 'user' and c.actor_id = e.personal_runtime_target->>'ownerId'
+							))
+						or (operation in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1')
 							and not (payload ? 'metadataRecovery')
 							-- HLD §8.4: discover local never-sent settlement even after Sandbox stop.
 							and exists (

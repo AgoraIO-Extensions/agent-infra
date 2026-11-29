@@ -99,3 +99,57 @@ App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精�
 独立 `accept` 和部署后的 `accept` 从已选版本准备 Web/Playwright 依赖；
 OIDC 验收仍需要真实员工交互登录和可用的 Chrome，不以依赖安装成功代替验收通过。
 工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
+
+## 复制已有 Helm 历史
+
+在独立历史命名空间运行 Helm 之前，先由运维负责人准备专用命名空间并核对其 Secret 读取权限。
+release 记录含当时的 values、Secret 和 Hook 清单。复制范围是该 release 的全部保留 revision。
+在同一发布窗口暂停对该 release 的写入，使用批准的运维 kubeconfig 生成计划。
+
+```bash
+history_args=(--kubeconfig "$AGENT_INFRA_KUBECONFIG" --release "$RELEASE"
+  --workload-namespace "$WORKLOAD_NAMESPACE" --history-namespace "$HISTORY_NAMESPACE")
+node deploy/ack/copy-helm-history.ts "${history_args[@]}"
+node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
+```
+
+生产 Session ECI 调度策略由平台接管时，将 `--platform-session-placement` 加入上述
+`history_args`，并在后续归属命令中沿用。先确认私有生产配置在本次切换使用
+`sessionRuntimeScheduling.enabled=true` 与 `manageAdmissionPolicy=false`，由运维维护
+`agent-infra-session-eci` 的 MutatingAdmissionPolicy 和同名 Binding。首次切换应在创建专用历史副本前选定此模式。
+工具逐版比对这对声明，使用服务器 dry-run 验证默认值后的实际规格与当前归属，并把对象 UID 和规格绑定到计划摘要。
+它从每个目标副本的 release manifest 移除这两项。原存储保有完整清单，平台接管沿用原对象和调度规则；
+旧 Helm 归属注解保留，以支持在新存储产生 revision 前放弃切换。运维在生产窗口内用具名只读权限复核两项规格，
+以受控 Session 的 server-side dry-run 核对调度，再启用新 release。日常身份继续只读这两项。
+后续回滚使用专用存储中的 revision，原存储中的记录供核查和切换前恢复。
+
+第一条只读，输出 revision、状态、待复制数及 `planSha256`。审核后将该摘要填入第二条。
+工具保留源记录，为缺少显式命名空间的旧清单和 Hook 补上业务命名空间，保留已有的跨命名空间引用，
+并按 API discovery 区分集群资源。每条记录先创建空占位，复核目标命名空间 UID，再按占位的 UID 和 resourceVersion 写入并逐字节回读。
+
+复制中断后，以原参数重新运行第一条。计划摘要一致时，用原摘要继续，已核对的记录会跳过。
+内容冲突、运行中的 revision 或计划变化均须查明后再继续。工具只写目标历史 Secret。
+原存储在正式切换前仍是权威来源。
+
+复制完成后，在同一暂停写入的窗口准备实际对象的 Helm 归属。部署负责人使用上述运维
+kubeconfig 和同一 release 参数，在受保护的本地目录保存原始计划。计划文件只包含
+对象定位、UID、原 Helm 归属与历史摘要。命令会核对全部保留 revision 的复制结果，
+通过 API discovery 区分集群和业务对象。仅当前仍由该 release 管理的存量对象会进入计划。
+旧 revision 中已消失的对象和未由 Helm 标注归属的临时 Hook 无须改签。
+
+```bash
+node deploy/ack/helm-object-ownership.ts "${history_args[@]}" --plan "$OWNERSHIP_PLAN"
+node deploy/ack/helm-object-ownership.ts "${history_args[@]}" --plan "$OWNERSHIP_PLAN" --apply "$OWNERSHIP_SHA256"
+```
+
+第一条输出的 `planSha256` 用于第二条。每次改签会核对原对象 UID、resourceVersion
+和当前归属，只更新 `meta.helm.sh/release-namespace`。中断后继续使用原文件和摘要，
+已改签的对象会跳过。若在发布前放弃切换，用相同文件恢复原归属，可重复执行：
+
+```bash
+node deploy/ack/helm-object-ownership.ts "${history_args[@]}" --plan "$OWNERSHIP_PLAN" --restore "$OWNERSHIP_SHA256"
+```
+
+源或目标历史已经变化、对象被替换或现有归属不符时，工具会停下并保留现场。
+确认工作负载目标和执行器权限后，在同一窗口切换部署配置。产生新 revision
+以后的发布回滚使用正式部署入口和已选历史位置。

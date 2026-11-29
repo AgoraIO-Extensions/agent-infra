@@ -33,6 +33,8 @@ export const terminalSchema = {
 
 export async function standardMcpFixture(
 	inputSchema?: Record<string, unknown>,
+	toolName = "write_note",
+	callResult?: () => Record<string, unknown>,
 ) {
 	const material = await runtimeTlsFixture();
 	closes.push(material.cleanup);
@@ -87,7 +89,7 @@ export async function standardMcpFixture(
 				result = {
 					tools: [
 						{
-							name: "write_note",
+							name: toolName,
 							description: "Write a note",
 							inputSchema: structuredClone(
 								inputSchema ?? {
@@ -105,7 +107,7 @@ export async function standardMcpFixture(
 					req.socket.destroy();
 					return;
 				}
-				result = {
+				result = callResult?.() ?? {
 					isError: false,
 					content: [
 						{ type: "text", text: behavior === "leak" ? token : "written" },
@@ -182,7 +184,7 @@ export async function standardMcpFixture(
 			ref: "fixture-mcp-contract",
 			revision: "r1",
 			serverInfo: { name: "fixture", version: "1" },
-			tools: [{ name: "write_note", succeededResultSchema: terminalSchema }],
+			tools: [{ name: toolName, succeededResultSchema: terminalSchema }],
 		},
 	};
 	// The real SDK performs real TLS requests. This fixture-specific CA is not

@@ -721,7 +721,11 @@ it.each([
 		await seedSessionSandboxFixture(sql, id);
 		await sql`update platform.conversation_executions set model_configuration_revision=7,model_option_id='option',reasoning_level='low' where execution_id=${id}`;
 		await sql`insert into platform.audit_events(id,trace_id,request_id,actor_type,actor_id,agent_id,action,target_type,target_id,outcome,details)select ${randomUUID()},'fixture-trace','fixture-request','user','same','agent','task.authorization.accepted','execution',execution_id,'succeeded',jsonb_build_object('authorizationRecordId',id) from platform.task_authorization_records where execution_id=${id}`;
-		const events = new PostgresConversationEventTransactionV1(database);
+		const producer = new URL(database.databaseUrl);
+		producer.searchParams.set("application_name", "feedback-event-producer");
+		const events = new PostgresConversationEventTransactionV1({
+			databaseUrl: producer.toString(),
+		});
 		const eventCore = createConversationEventUseCaseV1({ transaction: events });
 		const model = {
 			kind: "model",
@@ -789,7 +793,9 @@ it.each([
 							await expect
 								.poll(async () => {
 									const [waiting] =
-										await sql`select count(*)::int as count from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like '%for update of e%'`;
+										await sql`select count(*)::int as count from pg_stat_activity
+											where datname=current_database() and application_name='feedback-event-producer'
+											and wait_event_type='Lock' and cardinality(pg_blocking_pids(pid)) > 0`;
 									return waiting?.count;
 								})
 								.toBe(1);

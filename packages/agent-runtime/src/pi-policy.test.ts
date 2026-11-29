@@ -14,12 +14,60 @@ import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { expect, it } from "vitest";
-import {
+import { expect, it, vi } from "vitest";
+import piWorkspacePolicy, {
 	createPiWorkspaceTools,
 	piBrowserMcpConfiguration,
 	piConnectionMcpConfiguration,
 } from "./pi-policy.js";
+
+it.each([
+	["@", "参考/栏目清单.txt"],
+	["", "./参考/栏目清单.txt"],
+	["", "././参考/./栏目清单.txt"],
+	["@", "./参考/././栏目清单.txt"],
+])(
+	"binds the published Read spelling %s…/%s to the exact file",
+	async (prefix, relativePath) => {
+		const workspace = await mkdtemp(join(tmpdir(), "pi-at-reference-"));
+		vi.stubEnv("AGENT_INFRA_PI_WORKSPACE", workspace);
+		vi.stubEnv("AGENT_INFRA_PI_PROJECT_INSTRUCTIONS", "true");
+		const registerTool = vi.fn();
+		try {
+			await piWorkspacePolicy({
+				registerTool,
+				on: vi.fn(),
+			} as unknown as Parameters<typeof piWorkspacePolicy>[0]);
+			const read = registerTool.mock.calls.find(
+				([tool]) => tool.name === "read",
+			)?.[0];
+			expect(read).toBeDefined();
+			const skill =
+				"/opt/agent/deployment-view/published/files/.agents/skills/weekly";
+			const path = `${skill}/参考/栏目清单.txt`;
+			const confirm = vi.fn(async () => false);
+			await expect(
+				read.execute(
+					"native-call",
+					{ path: `${prefix}${skill}/${relativePath}` },
+					undefined,
+					undefined,
+					{
+						ui: { confirm },
+					},
+				),
+			).rejects.toThrow("RUNTIME_WORKSPACE_ACCESS_DENIED");
+			expect(confirm).toHaveBeenCalledExactlyOnceWith(
+				"agent-infra-published-skill-read",
+				JSON.stringify(["native-call", path]),
+				{ signal: undefined },
+			);
+		} finally {
+			vi.unstubAllEnvs();
+			await rm(workspace, { recursive: true, force: true });
+		}
+	},
+);
 
 it("accepts only a Host-owned loopback MCP bridge configuration", () => {
 	const value = piConnectionMcpConfiguration({

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	appendFile,
 	link,
@@ -141,6 +142,81 @@ it("binds a native RPC confirmation to its announced published file and original
 	await expect(project?.reads?.verifySources()).rejects.toThrow(
 		"RUNTIME_AUTHORIZATION_DENIED",
 	);
+});
+
+it("binds a nested RPC reference to its verified inventory, completed entry and original Execution", async () => {
+	const local = await view();
+	const entry = await local.add("weekly-report");
+	const relative = "weekly-report/参考/自选 栏目";
+	const path = join(local.root, ".agents/skills", relative);
+	await mkdir(join(path, ".."), { recursive: true });
+	await writeFile(path, "Published heading");
+	const digest = "b".repeat(64);
+	await writeFile(join(local.root, ".agents/sha256"), digest);
+	await writeFile(
+		join(local.root, ".agents/pi-references.json"),
+		JSON.stringify({
+			viewDigest: digest,
+			resources: [
+				[
+					relative,
+					createHash("sha256").update("Published heading").digest("hex"),
+				],
+			],
+		}),
+	);
+	const authorize = vi.fn(async () => ({ revalidate() {} }));
+	const session = {
+		connectionReference: sessionBinding.execution,
+		runtimeSessionRef: "native-a",
+		executionId: "execution-a",
+		ordinaryTurn: true as const,
+		recordOperationFact: vi.fn(),
+	};
+	const project = await openPiNativeProject(
+		sessionBinding.scope,
+		() => session,
+		undefined,
+		authorize,
+		local.root,
+	);
+	const confirm = async (id: string, target: string) => {
+		await project?.reads?.announce(id, target);
+		return project?.confirmRead(
+			JSON.stringify([id, target]),
+			new Map([[id, target]]),
+			() => true,
+		);
+	};
+	expect(await confirm("early", path)).toBe(false);
+	await project?.reads?.finishTool("early", "failed");
+	expect(await confirm("entry", entry)).toBe(true);
+	await project?.reads?.finishTool("entry", "completed");
+	expect(await confirm("resource", path)).toBe(true);
+	await project?.reads?.finishTool("resource", "completed");
+	expect(await confirm("missing", `${path}.bak`)).toBe(false);
+	expect(authorize).toHaveBeenCalledTimes(2);
+	expect(
+		session.recordOperationFact.mock.calls.map(([fact]) => fact.phase),
+	).toEqual([
+		"intent",
+		"failed",
+		"intent",
+		"started",
+		"completed",
+		"intent",
+		"started",
+		"completed",
+	]);
+	await project?.reads?.verifySources();
+	await writeFile(path, "Changed heading");
+	await expect(project?.reads?.verifySources()).rejects.toThrow();
+	await writeFile(path, "Published heading");
+	await writeFile(entry, "Changed entry");
+	await expect(project?.reads?.verifySources()).rejects.toThrow();
+	project?.reads?.beginTurn();
+	session.executionId = "execution-b";
+	expect(await confirm("new-turn", path)).toBe(false);
 });
 
 it("rejects an ambiguous native name while keeping other Agent Skills usable", async () => {

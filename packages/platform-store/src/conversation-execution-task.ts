@@ -15,6 +15,7 @@ import {
 	parseSessionSandboxBindingV1,
 } from "@agent-infra/platform-core";
 import {
+	personalRuntimeAdmissionAllowed,
 	safeInteger,
 	type Transaction,
 	text,
@@ -210,13 +211,15 @@ async function requireReplay(
 			execution_principal_type: string;
 			message_actor_id: string;
 			execution_sandbox_id: string | null;
+			personal: boolean;
 		}[]
 	>`
 		select c.agent_id as conversation_agent_id, c.actor_id as conversation_actor_id,
 			c.channel_id as conversation_channel_id, c.principal_type as conversation_principal_type,
 			e.principal_type as execution_principal_type, e.agent_id as execution_agent_id,
 			e.actor_id as execution_actor_id, e.channel_id as execution_channel_id,
-			m.actor_id as message_actor_id, e.sandbox_id as execution_sandbox_id
+			m.actor_id as message_actor_id, e.sandbox_id as execution_sandbox_id,
+			c.personal_runtime_target is not null and c.personal_runtime_target=e.personal_runtime_target as personal
 		from platform.conversations c
 		join platform.conversation_executions e on e.conversation_id = c.id
 		join platform.conversation_messages m on m.execution_id = e.execution_id
@@ -231,8 +234,9 @@ async function requireReplay(
 	);
 	if (
 		!row ||
-		!sandbox ||
-		row.execution_sandbox_id !== sandbox.sandboxId ||
+		(row.personal
+			? sandbox !== undefined || row.execution_sandbox_id !== null
+			: !sandbox || row.execution_sandbox_id !== sandbox.sandboxId) ||
 		row.conversation_agent_id !== authority.agentId ||
 		row.execution_agent_id !== authority.agentId ||
 		row.conversation_actor_id !== authority.actorId ||
@@ -295,6 +299,14 @@ export async function submitConversationTask(
 			return { outcome: "conflict", reason: "idempotency_conflict" };
 		if (existing.status !== "completed") unavailable();
 		const result = replayResult(existing.result);
+		if (
+			!(await personalRuntimeAdmissionAllowed(
+				transaction,
+				authority,
+				result.conversationId,
+			))
+		)
+			return { outcome: "denied", reason: "conversation_unavailable" };
 		await requireReplay(transaction, result, request);
 		await requireCurrentApiAdmission(
 			transaction,
@@ -305,12 +317,24 @@ export async function submitConversationTask(
 		return { outcome: "replayed", result };
 	}
 	const agent = await readAgent(transaction, authority.agentId);
+	const [runtime] = await transaction<
+		{ personal: boolean }[]
+	>`select platform.current_personal_runtime(${authority.agentId}) is not null as personal`;
 	if (agent.authorizationRevision !== authority.authorizationRevision)
 		return { outcome: "denied", reason: "agent_unavailable" };
 	const conversation = request.command.conversationId
 		? await lockConversation(transaction, request.command.conversationId)
 		: undefined;
 	if (conversation && !matchesBinding(conversation, authority))
+		return { outcome: "denied", reason: "conversation_unavailable" };
+	if (
+		!(await personalRuntimeAdmissionAllowed(
+			transaction,
+			authority,
+			request.command.conversationId,
+			true,
+		))
+	)
 		return { outcome: "denied", reason: "conversation_unavailable" };
 	const [queue] = await transaction<
 		{ waiting_count: string; last_order: string | null }[]
@@ -333,6 +357,7 @@ export async function submitConversationTask(
 	}
 	const state: ConversationTaskAdmissionStateV1 = {
 		...agent,
+		...(runtime?.personal ? { personalRuntime: true } : {}),
 		// 任务续用已有会话时同样记录回退前的原选项显示名（G-07）。
 		modelConfiguration: conversation
 			? ((await withSelectedModelOption(
@@ -375,14 +400,15 @@ export async function submitConversationTask(
 		occurredAt: plan.acceptedAt,
 	});
 	if (!reservationId) unavailable();
-	const admission = !conversation
-		? await admitNewSessionSandboxV1(
-				transaction,
-				authority,
-				parseSessionSandboxBindingV1(plan.sandbox),
-				sessionSandboxReserves,
-			)
-		: null;
+	const admission =
+		!runtime?.personal && !conversation
+			? await admitNewSessionSandboxV1(
+					transaction,
+					authority,
+					parseSessionSandboxBindingV1(plan.sandbox),
+					sessionSandboxReserves,
+				)
+			: null;
 	if (admission && admission.binding.sandboxId !== plan.sandbox?.sandboxId) {
 		const adopted = decide({ ...state, newSandbox: admission.binding });
 		if ("outcome" in adopted) unavailable();
@@ -423,14 +449,17 @@ export async function submitConversationTask(
 		messageId: plan.messageId,
 	};
 	if (plan.createConversation) {
-		const binding = parseSessionSandboxBindingV1(plan.sandbox);
+		const binding = runtime?.personal
+			? null
+			: parseSessionSandboxBindingV1(plan.sandbox);
 		if (
-			binding.sessionId !== plan.conversationId ||
-			binding.agentId !== authority.agentId ||
-			binding.principal.kind !== principal.kind ||
-			binding.principal.id !== principal.id ||
-			binding.channelId !== authority.channelId ||
-			binding.generation !== 1
+			binding &&
+			(binding.sessionId !== plan.conversationId ||
+				binding.agentId !== authority.agentId ||
+				binding.principal.kind !== principal.kind ||
+				binding.principal.id !== principal.id ||
+				binding.channelId !== authority.channelId ||
+				binding.generation !== 1)
 		)
 			unavailable();
 		await transaction`
@@ -443,12 +472,13 @@ export async function submitConversationTask(
 				${finalCursor}, ${plan.modelOptionId}, ${plan.reasoningLevel},
 				${plan.acceptedAt}, ${plan.acceptedAt})
 		`;
-		await insertSessionSandboxBinding(transaction, binding, {
-			cold: admission?.profile === null,
-			requestId: request.command.requestId,
-			traceId: request.command.traceId,
-			occurredAt: plan.acceptedAt,
-		});
+		if (binding)
+			await insertSessionSandboxBinding(transaction, binding, {
+				cold: admission?.profile === null,
+				requestId: request.command.requestId,
+				traceId: request.command.traceId,
+				occurredAt: plan.acceptedAt,
+			});
 		if (admission)
 			await adoptSessionSandboxReserveV1(transaction, admission, {
 				requestId: request.command.requestId,
@@ -465,16 +495,18 @@ export async function submitConversationTask(
 			where id = ${plan.conversationId}
 		`;
 	}
-	await requestSessionSandboxResume(
-		transaction,
-		plan.conversationId,
-		plan.acceptedAt,
-	);
+	if (!runtime?.personal)
+		await requestSessionSandboxResume(
+			transaction,
+			plan.conversationId,
+			plan.acceptedAt,
+		);
 	const committedSandbox = await readSessionSandboxBinding(
 		transaction,
 		plan.conversationId,
 	);
-	if (!committedSandbox) unavailable();
+	if (runtime?.personal ? committedSandbox !== undefined : !committedSandbox)
+		unavailable();
 	await transaction`
 		insert into platform.conversation_executions
 			(execution_id, conversation_id, sandbox_id, agent_id, actor_id, channel_id, principal_type,
@@ -483,7 +515,7 @@ export async function submitConversationTask(
 			 model_option_id, reasoning_level, execution_source, relay_key_purpose,
 			 relay_key_subject_id, relay_key_id, relay_key_version, last_event_sequence,
 			 created_at, updated_at)
-		values (${plan.executionId}, ${plan.conversationId}, ${committedSandbox.sandboxId}, ${authority.agentId},
+		values (${plan.executionId}, ${plan.conversationId}, ${committedSandbox?.sandboxId ?? null}, ${authority.agentId},
 			${authority.actorId}, ${authority.channelId}, ${principal.kind}, ${plan.turnId}, ${plan.executionStatus},
 			${plan.waitOrder}, ${plan.waitDeadline}, ${plan.outbox.payload.sessionGeneration}, 0,
 			${authority.authorizationRevision}, ${plan.modelConfigurationRevision},

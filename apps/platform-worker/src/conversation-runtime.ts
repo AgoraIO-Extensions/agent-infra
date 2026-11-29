@@ -2620,6 +2620,7 @@ export function createConversationRuntimeV2(
 	return {
 		connectionInstallation,
 		authorization,
+		authorizePersonalRuntime: taskAuthorization.authorizePersonalRuntime,
 		runtimeHost,
 		browserHandoff,
 		browserSideEffect,

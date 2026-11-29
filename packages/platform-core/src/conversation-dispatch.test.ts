@@ -770,6 +770,65 @@ function dispatch(
 	return useCase.dispatch({ schemaVersion: 1, itemId, workerId: "worker-1" });
 }
 
+describe("personal Runtime dispatch", () => {
+	it("keeps personal recovery unknown until the existing wall-clock budget expires", async () => {
+		const store = new MemoryDispatchStore(
+			claim({ executionStatus: "unknown", recoveryElapsedMs: 9_999 }),
+		);
+		const h = setup({ store });
+		const run = createConversationDispatchUseCaseV1(
+			{
+				store,
+				runtimeHost: h.runtimeHost,
+				events: h.events,
+				authorization: {
+					authorize: vi.fn(() => {
+						throw Error("Unexpected hosted authorization");
+					}),
+				},
+				personalRuntime: async () => "unknown",
+			},
+			{ retryDelayMs: 0, recoveryBudgetMs: 10_000 },
+		);
+		expect(await dispatch(run)).toMatchObject({
+			outcome: "unknown",
+			retryScheduled: true,
+		});
+		expect(store.current.executionStatus).toBe("unknown");
+		store.current = { ...store.current, recoveryElapsedMs: 10_000 };
+		expect(await dispatch(run)).toMatchObject({ outcome: "rejected" });
+		expect(store.errorCode).toBe("RUNTIME_RECOVERY_TIMEOUT");
+		expect(store.outboxStatus).toBe("failed");
+	});
+	it.each([
+		["completed", "accepted"],
+		["denied", "rejected"],
+		["unknown", "unknown"],
+	] as const)(
+		"settles %s on the original outbox without an unrelated hosted dispatch",
+		async (personal, expected) => {
+			const h = setup();
+			const host = vi.spyOn(h.runtimeHost, "dispatch");
+			const hosted = vi.fn(authorization().authorize);
+			const route = vi.fn(async () => personal);
+			const run = createConversationDispatchUseCaseV1(
+				{
+					store: h.store,
+					authorization: { authorize: hosted },
+					runtimeHost: h.runtimeHost,
+					events: h.events,
+					personalRuntime: route,
+				},
+				{ leaseDurationMs: 3000, retryDelayMs: 0 },
+			);
+			expect(await dispatch(run)).toMatchObject({ outcome: expected });
+			expect(route).toHaveBeenCalledOnce();
+			expect(hosted).not.toHaveBeenCalled();
+			expect(host).not.toHaveBeenCalled();
+		},
+	);
+});
+
 describe("accepted unknown stop boundaries (#3315)", () => {
 	const acceptedStop = () =>
 		claim({

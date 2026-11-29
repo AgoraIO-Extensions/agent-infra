@@ -323,6 +323,7 @@ export async function claimWork(
 							serviceAvailability: agent.service_availability,
 						}
 					: null,
+				execution.personal_runtime_target != null,
 			) &&
 			(await failUnsentTurn(
 				transaction,
@@ -365,6 +366,7 @@ export async function claimWork(
 		(isTurn(selectedOperation) || conversation.host_session_ref !== null);
 	if (
 		!conversation.sandbox_ready &&
+		execution.personal_runtime_target == null &&
 		!isolationWork &&
 		selectedOperation !== "conversation.turn.stop.v1" &&
 		!payload.metadataRecovery &&

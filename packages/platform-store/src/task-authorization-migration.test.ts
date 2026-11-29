@@ -138,7 +138,7 @@ async function seed(
 		values (${`conversation:turn:${executionId}`}, 'conversation', ${conversationId}, 'conversation.turn.submit.v1', ${sql.json({ schemaVersion: 1, conversationId, executionId, messageId: `message-${name}`, turnId: metadata.turnId, sessionGeneration: 3, modelConfigurationRevision: 7, modelOptionId: "original-model", reasoningLevel: "medium" })}, ${metadata.traceId}, ${metadata.requestId})`;
 }
 
-async function snapshotHistory(legacyExecutionRows = false) {
+async function snapshotHistory(beforeUpgrade = false) {
 	const snapshots: unknown[] = [];
 	for (const table of [
 		"agents",
@@ -163,8 +163,14 @@ async function snapshotHistory(legacyExecutionRows = false) {
 			record =
 				"to_jsonb(record) - 'maintenance_directory_id' - 'maintenance_activated_at'";
 		// 仅升级前的期望快照补 NULL；升级后的实际值仍逐字段比较。
-		if (legacyExecutionRows && table === "conversation_executions")
-			record = `(${record}) || '{"terminal_observed_at":null,"external_service_id":null,"external_service_revision":null,"queued_supplement_message_id":null}'::jsonb`;
+		if (beforeUpgrade && table === "conversations")
+			record = `(${record}) || '{"personal_runtime_target":null}'::jsonb`;
+		if (beforeUpgrade && table === "conversation_executions")
+			record = `(${record}) || '{
+				"terminal_observed_at":null, "external_service_id":null, "external_service_revision":null,
+				"queued_supplement_message_id":null, "personal_runtime_target":null,
+				"personal_submit_fence":null, "personal_session_ref":null, "personal_workspace_ref":null
+			}'::jsonb`;
 		snapshots.push(
 			await sql.unsafe(
 				`select (${record})::text as value from platform.${table} record order by (${record})::text`,
