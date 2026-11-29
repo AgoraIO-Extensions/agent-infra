@@ -238,43 +238,40 @@ it.each([
 		const readNativeMetadata = vi.spyOn(driver, "readNativeMetadataV2");
 		const execute = vi.spyOn(driver, "execute");
 		if (mode !== "normal")
-			execute.mockImplementation(
-				async (command, context) => {
-					if (mode === "accepted-unknown") {
-						if (command.kind !== "native-command")
-							throw new Error("Expected native command");
-						return driverOperationResult(command, command.nativeSessionRef, {
-							outcome: "accepted",
-							status: "running",
-						});
-					}
-					if (mode === "late-unsubmitted") {
-						if (command.kind !== "native-command")
-							throw new Error("Expected native command");
-						return driverOperationResult(command, command.nativeSessionRef, {
-							outcome: "unknown",
-							code: "RUNTIME_ACCEPTANCE_UNKNOWN",
-							message: "Runtime command acceptance could not be confirmed",
-						});
-					}
-					if (mode === "driver-invalid")
-						throw new RuntimeHostError(
-							"RUNTIME_DRIVER_INVALID",
-							"Runtime driver returned an invalid result",
-							503,
-							true,
-						);
-					if (mode === "same-code-untyped")
-						throw new RuntimeHostError(
-							"RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
-							"Native command execution is unavailable for this runtime",
-							409,
-						);
-					if (mode === "existing-record")
-						await originalExecute(command, context);
-					throw new RuntimeNativeCommandNotSubmittedError();
-				},
-			);
+			execute.mockImplementation(async (command, context) => {
+				if (mode === "accepted-unknown") {
+					if (command.kind !== "native-command")
+						throw new Error("Expected native command");
+					return driverOperationResult(command, command.nativeSessionRef, {
+						outcome: "accepted",
+						status: "running",
+					});
+				}
+				if (mode === "late-unsubmitted") {
+					if (command.kind !== "native-command")
+						throw new Error("Expected native command");
+					return driverOperationResult(command, command.nativeSessionRef, {
+						outcome: "unknown",
+						code: "RUNTIME_ACCEPTANCE_UNKNOWN",
+						message: "Runtime command acceptance could not be confirmed",
+					});
+				}
+				if (mode === "driver-invalid")
+					throw new RuntimeHostError(
+						"RUNTIME_DRIVER_INVALID",
+						"Runtime driver returned an invalid result",
+						503,
+						true,
+					);
+				if (mode === "same-code-untyped")
+					throw new RuntimeHostError(
+						"RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
+						"Native command execution is unavailable for this runtime",
+						409,
+					);
+				if (mode === "existing-record") await originalExecute(command, context);
+				throw new RuntimeNativeCommandNotSubmittedError();
+			});
 		if (mode === "lookup-uncertain") {
 			const lookup = driver.lookupOperation.bind(driver);
 			let lookups = 0;
