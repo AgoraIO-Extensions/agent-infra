@@ -1,5 +1,6 @@
 import {
 	ExternalAuthorizations,
+	ExternalRelayAuthorizationsV2,
 	ExternalRuntimeDirectory,
 } from "@agent-infra/contracts/pilot";
 import type { SecretActivationDecryptorPortV1 } from "@agent-infra/platform-core";
@@ -34,6 +35,19 @@ export function createExternalServiceProbe(
 						capability,
 					);
 					if (action === "test") return { revision, manifest };
+					if (action === "relay-authorizations") {
+						if (version.modelEndpointId === null)
+							throw new Error("Missing model endpoint");
+						const directory = ExternalRelayAuthorizationsV2.parse(
+							await request("/v2/model-authorizations", {
+								schemaVersion: 2,
+								subjectId: actorId,
+							}),
+						);
+						if (directory.instanceId !== id || directory.subjectId !== actorId)
+							throw new Error("Invalid authorization directory");
+						return { revision, directory };
+					}
 					if (action !== "targets" && action !== "discover")
 						throw new Error("Invalid external service action");
 					const body = { schemaVersion: 1, subjectId: actorId };

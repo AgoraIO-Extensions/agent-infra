@@ -98,7 +98,12 @@ async function provider(
 		}
 		let raw = "";
 		for await (const chunk of req) raw += chunk;
-		const { subjectId } = JSON.parse(raw);
+		const { subjectId, schemaVersion } = JSON.parse(raw);
+		const versioned = req.url === "/v2/model-authorizations";
+		if (versioned && schemaVersion !== 2) {
+			res.writeHead(400).end();
+			return;
+		}
 		if (req.url === "/v1/resources/query") {
 			res.end(
 				JSON.stringify({
@@ -129,13 +134,14 @@ async function provider(
 		}
 		res.end(
 			JSON.stringify({
-				schemaVersion: 1,
+				schemaVersion: versioned ? 2 : 1,
 				instanceId: "relay",
 				subjectId: foreign ? "other-user" : subjectId,
 				items: [
 					{
 						ref: name,
 						displayName: name,
+						...(versioned ? { version: `issuer-${name}-1` } : {}),
 						...(options.echo ? { [options.echo]: credential } : {}),
 					},
 				],
@@ -466,6 +472,22 @@ it("routes employee discovery to the verified provider across cutover and compon
 		expect((await save(0, a)).status).toBe(200);
 		expect((await command(1, "test")).status).toBe(200);
 		expect((await command(1, "enable")).status).toBe(200);
+		const versioned = (revision: number) =>
+			store.relayAuthorizations(
+				"relay",
+				revision,
+				{ actorId: "employee", traceId: "versioned-directory" },
+				AbortSignal.timeout(5000),
+			);
+		expect(await versioned(1)).toEqual({
+			revision: 1,
+			directory: {
+				schemaVersion: 2,
+				instanceId: "relay",
+				subjectId: "employee",
+				items: [{ ref: "a", displayName: "a", version: "issuer-a-1" }],
+			},
+		});
 		expect((await discover()).status).toBe(200);
 		expect((await save(1, b)).status).toBe(200);
 		b.valid(false);
@@ -511,7 +533,12 @@ it("routes employee discovery to the verified provider across cutover and compon
 		expect(
 			b.calls.filter((p) => p === "/v1/model-authorizations"),
 		).toHaveLength(1);
+		expect(await versioned(2)).toMatchObject({
+			revision: 2,
+			directory: { items: [{ ref: "b", version: "issuer-b-1" }] },
+		});
 		b.foreign(true);
+		await expect(versioned(2)).rejects.toThrow();
 		expect((await discover()).status).toBe(503);
 		expect(
 			(

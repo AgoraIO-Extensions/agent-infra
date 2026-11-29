@@ -59,6 +59,26 @@ const resourceRef = z.string().min(1).max(256);
 const resourceName = z.string().min(1).max(128);
 const distinctRefs = (items: { ref: string }[]) =>
 	new Set(items.map((item) => item.ref)).size === items.length;
+// A V1 discovery reference alone cannot identify the immutable authorization used by a Task.
+export const ExternalRelayAuthorizationsV2 = z.strictObject({
+	schemaVersion: z.literal(2),
+	instanceId: ExternalServiceId,
+	subjectId: resourceRef,
+	items: z
+		.array(
+			z.strictObject({
+				ref: resourceRef,
+				displayName: resourceName,
+				version: resourceRef,
+			}),
+		)
+		.max(256)
+		.refine(distinctRefs),
+});
+export const ExternalRelayAuthorizationReceiptV2 = z.strictObject({
+	revision,
+	directory: ExternalRelayAuthorizationsV2,
+});
 const runtime = z.strictObject({
 	ref: resourceRef,
 	displayName: resourceName,

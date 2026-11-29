@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+	ExternalRelayAuthorizationReceiptV2,
 	ExternalRuntimeDirectoryReceipt,
 	type ExternalServiceCommand,
 	ExternalServiceReceipt,
@@ -231,6 +232,28 @@ export class ExternalServiceStore {
 			receipt.directory.subjectId !== actor.actorId
 		)
 			throw new Error("Invalid runtime directory scope");
+		return receipt;
+	}
+
+	async relayAuthorizations(
+		id: string,
+		revision: number,
+		actor: Actor,
+		signal: AbortSignal,
+	) {
+		const receipt = ExternalRelayAuthorizationReceiptV2.parse(
+			await this.enqueueQuery(
+				{ action: "relay-authorizations", id, revision },
+				actor,
+				signal,
+			),
+		);
+		if (
+			receipt.revision !== revision ||
+			receipt.directory.instanceId !== id ||
+			receipt.directory.subjectId !== actor.actorId
+		)
+			throw new Error("Invalid relay authorization scope");
 		return receipt;
 	}
 
@@ -482,7 +505,9 @@ export class ExternalServiceStore {
 				receipt =
 					job.action === "targets"
 						? ExternalRuntimeDirectoryReceipt.parse(result)
-						: ExternalServiceReceipt.parse(result);
+						: job.action === "relay-authorizations"
+							? ExternalRelayAuthorizationReceiptV2.parse(result)
+							: ExternalServiceReceipt.parse(result);
 			} catch {
 				receipt = { failed: true };
 			}
