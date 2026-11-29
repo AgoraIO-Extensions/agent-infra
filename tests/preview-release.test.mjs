@@ -885,9 +885,14 @@ test("uses the validated manual mirror attempt when a later attempt has no mirro
 			]),
 		]),
 	);
-	f.artifacts({ ...manual, run_attempt: 1 }, [["mirror-receipt-1", "mirror-receipt.json", f.receipt]]);
+	f.artifacts({ ...manual, run_attempt: 1 }, [
+		["mirror-receipt-1", "mirror-receipt.json", f.receipt],
+	]);
 	await f.execute(async () => {});
-	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun, 71);
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
 });
 
 test("a missing mirror retries polling after one fallback dispatch", async (t) => {
