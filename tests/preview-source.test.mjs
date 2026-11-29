@@ -232,6 +232,29 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 		},
 	);
 	await t.test(
+		"the child binds both its parent run and source receipt to the selected slot",
+		() => {
+			const api = responses({ ...attestation, slot: "p4" });
+			const parentAttempt = api[runPath + "/attempts/2"];
+			parentAttempt.display_title = "deploy-preview | p4 | deploy";
+			serve(api);
+			const result = plan({ ...inputs, slot: "p4" }, parentEnv);
+			assert.equal(result.status, 0, result.output);
+			assert.equal(result.receipt.slot, "p4");
+			rejected(
+				plan({ ...inputs, slot: "p2" }, parentEnv),
+				"PREVIEW_PARENT_UNTRUSTED",
+			);
+			parentAttempt.display_title = "deploy-preview | p2 | deploy";
+			serve(api);
+			rejected(
+				plan({ ...inputs, slot: "p2" }, parentEnv),
+				"PREVIEW_PARENT_SOURCE_MISMATCH",
+			);
+		},
+	);
+
+	await t.test(
 		"the parent and child can share the same protected revision",
 		() => {
 			const api = responses();

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha40 = /^[a-f0-9]{40}$/u;
@@ -19,7 +20,7 @@ function runNumber(input: unknown) {
 	return Number(input);
 }
 
-async function parentMainSha(env: NodeJS.ProcessEnv, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait): Promise<string> {
+async function parentMainSha(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRunId: number, parentAttempt: number, branch: string, sourceSha: string, wait: Wait): Promise<string> {
 	assert(env.GITHUB_WORKFLOW_REF === childWorkflow && env.GH_TOKEN, "PREVIEW_EXECUTOR_UNTRUSTED");
 	const childId = runNumber(env.GITHUB_RUN_ID);
 	const { json, read } = previewArtifactReader(env, env.GH_TOKEN);
@@ -30,7 +31,7 @@ async function parentMainSha(env: NodeJS.ProcessEnv, parentRunId: number, parent
 		parent.workflow_id === workflow.id && [parentPath, parentPath + "@main", parentPath + "@refs/heads/main"].includes(parent.path) &&
 		parent.id === parentRunId && parent.run_attempt === parentAttempt && parent.head_branch === "main" &&
 		parent.repository?.full_name === repository && parent.head_repository?.full_name === repository &&
-		parent.event === "workflow_dispatch" && parent.display_title === "deploy-preview | p1 | deploy" &&
+		parent.event === "workflow_dispatch" && parent.display_title === `deploy-preview | ${slot} | deploy` &&
 		typeof parent.head_sha === "string" && sha40.test(parent.head_sha), "PREVIEW_PARENT_UNTRUSTED");
 	const requireAncestor = (base: string, head: string) => {
 		if (base !== head) assert(json(`compare/${base}...${head}?per_page=1`).status === "ahead", "PREVIEW_PARENT_ANCESTRY_INVALID");
@@ -45,7 +46,7 @@ async function parentMainSha(env: NodeJS.ProcessEnv, parentRunId: number, parent
 		assert(current.id === parentRunId && current.run_attempt === parentAttempt && current.head_sha === parent.head_sha, "PREVIEW_PARENT_ATTEMPT_STALE");
 		if (receipt !== undefined) {
 			const claim = JSON.parse(receipt);
-			assert(claim?.slot === "p1" && claim.parentRunId === parentRunId && claim.parentAttempt === parentAttempt &&
+			assert(claim?.slot === slot && claim.parentRunId === parentRunId && claim.parentAttempt === parentAttempt &&
 				claim.prepareRunId === childId && claim.mainSha === parent.head_sha && claim.sourceSha === sourceSha &&
 				claim.branchSha256 === branchHash && typeof claim.branchTipSha === "string" && sha40.test(claim.branchTipSha), "PREVIEW_PARENT_SOURCE_MISMATCH");
 			requireAncestor(sourceSha, claim.branchTipSha);
@@ -72,6 +73,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (head.status !== 0 || head.stdout.trim() !== mainSha) throw new Error("PREVIEW_EXECUTOR_UNTRUSTED");
 
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+	const slot = previewSlot(inputs?.slot);
 	const branch: unknown = inputs?.branch;
 	const sourceSha: unknown = inputs?.source_sha;
 	if (typeof sourceSha !== "string" || !sha40.test(sourceSha)) throw new Error("PREVIEW_SOURCE_INVALID");
@@ -80,7 +82,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	const { parent_run_id: parentId = "", parent_attempt: parentAttempt = "" } = inputs;
 	const delegated = parentId !== "" || parentAttempt !== "";
 	const admissionSha = delegated
-		? await parentMainSha(env, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, wait)
+		? await parentMainSha(env, slot, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, wait)
 		: mainSha;
 
 	// A commit can be visible through the shared fork network. Require reachability
@@ -99,7 +101,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (git("merge-base", "--is-ancestor", admissionSha, sourceSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_REBASE_REQUIRED");
 
-	const plan = { slot: "p1", mainSha, sourceSha, branchTipSha };
+	const plan = { slot, mainSha, sourceSha, branchTipSha };
 	writeFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), JSON.stringify(plan) + "\n");
 	if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `source_sha=${sourceSha}\n`);
 }

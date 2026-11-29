@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
+import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as planSource } from "./preview-source.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -81,8 +82,8 @@ function workflow(actions: Actions, file: string, name: string, event: string, t
 }
 type Workflow = ReturnType<typeof workflow>;
 
-function prepareWorkflow(actions: Actions) {
-	return workflow(actions, "prepare-preview-images.yml", "Prepare preview images", "workflow_dispatch", "preview-images | p1");
+function prepareWorkflow(actions: Actions, slot: PreviewSlot) {
+	return workflow(actions, "prepare-preview-images.yml", "Prepare preview images", "workflow_dispatch", `preview-images | ${slot}`);
 }
 
 function trusted(run: Run, definition: Workflow) {
@@ -119,16 +120,16 @@ function jsonObject(text: string, message: string): Record<string, unknown> {
 	return value;
 }
 
-function matchesSource(source: Record<string, unknown>, mainSha: string, sourceSha: string) {
-	return source.slot === "p1" && source.mainSha === mainSha && source.sourceSha === sourceSha &&
+function matchesSource(source: Record<string, unknown>, slot: PreviewSlot, mainSha: string, sourceSha: string) {
+	return source.slot === slot && source.mainSha === mainSha && source.sourceSha === sourceSha &&
 		typeof source.branchTipSha === "string" && sha40.test(source.branchTipSha);
 }
 
-async function preparePlan(actions: Actions, run: Run, listed: Artifact[], sourceSha: string) {
+async function preparePlan(actions: Actions, run: Run, listed: Artifact[], slot: PreviewSlot, sourceSha: string) {
 	const plan = await planFromRun(String(run.id), String(run.run_attempt), actions.api, async (name, file) => {
 		const text = readReceipt(actions, run, listed, name, file);
 		const row = jsonObject(text, "PREVIEW_ARTIFACT_INVALID");
-		if (file === "preview-source.json") assert(matchesSource(row, run.head_sha, sourceSha), "PREVIEW_PLAN_INVALID");
+		if (file === "preview-source.json") assert(matchesSource(row, slot, run.head_sha, sourceSha), "PREVIEW_PLAN_INVALID");
 		else assert(file === "preview-image.json" && typeof row.digest === "string", "PREVIEW_PLAN_INVALID");
 		return text;
 	});
@@ -143,7 +144,7 @@ function mainHead(actions: Actions): string {
 	return ref.object.sha;
 }
 
-async function reusable(actions: Actions, definition: Workflow, { mainSha, sourceSha, parentRunId }: ParentRequest["binding"]) {
+async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId }: ParentRequest["binding"]) {
 	const list = (filter: string): Run[] => {
 		const pages = actions.api(`actions/workflows/${definition.id}/runs?event=workflow_dispatch&branch=main&${filter}&per_page=100`, true);
 		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
@@ -173,8 +174,8 @@ async function reusable(actions: Actions, definition: Workflow, { mainSha, sourc
 				continue;
 			}
 			const source = jsonObject(readReceipt(actions, run, listed, hint.name, "preview-source.json"), "PREVIEW_ARTIFACT_INVALID");
-			if (!matchesSource(source, run.head_sha, sourceSha)) continue;
-			if (completed(run)) await preparePlan(actions, run, listed, sourceSha);
+			if (!matchesSource(source, slot, run.head_sha, sourceSha)) continue;
+			if (completed(run)) await preparePlan(actions, run, listed, slot, sourceSha);
 			return run.id;
 		} catch (error) {
 			if (!(error instanceof Error && /^(?:MIRROR_[A-Z_]+|PREVIEW_(?:PLAN_INVALID|ARTIFACT_(?:INVALID|DIGEST_INVALID|MISSING)))$/u.test(error.message))) {
@@ -211,7 +212,7 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	assert(typeof branch === "string" && branch.length, "PREVIEW_BRANCH_INVALID");
 	assert(typeof sourceSha === "string" && sha40.test(sourceSha), "PREVIEW_SOURCE_INVALID");
 	const branchSha256 = createHash("sha256").update(branch).digest("hex");
-	return { branch, binding: { slot: "p1", mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+	return { branch, binding: { slot: previewSlot(inputs.slot), mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
@@ -231,14 +232,14 @@ async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, bin
 		assert(positive(saved.id) && matchesParent(saved, binding), "PREVIEW_DISPATCH_UNCONFIRMED");
 		return saved.id;
 	}
-	const workflow = prepareWorkflow(actions);
+	const workflow = prepareWorkflow(actions, binding.slot);
 	let id = await poll(() => reusable(actions, workflow, binding), wait);
 	// Reserve before POST. A timeout or an invalid response must never cause a second dispatch.
 	writeFileSync(checkpoint, "", { flag: "wx", mode: 0o600 });
 	if (id === null) {
 		try {
 			id = actions.api(`actions/workflows/${workflow.id}/dispatches`, false, { ref: "main", inputs: {
-				branch, source_sha: binding.sourceSha, parent_run_id: String(binding.parentRunId), parent_attempt: String(binding.parentAttempt),
+				branch, slot: binding.slot, source_sha: binding.sourceSha, parent_run_id: String(binding.parentRunId), parent_attempt: String(binding.parentAttempt),
 			} })?.workflow_run_id;
 		} catch {
 			throw new Error("PREVIEW_DISPATCH_UNCONFIRMED");
@@ -349,7 +350,7 @@ function installedPrepareAttempt(run: Run, definition: Workflow, actions: Action
 	throw new Error("PREVIEW_INSTALLED_PRODUCER_INVALID");
 }
 
-// Read only the producer named by the installed p1 revision. Recovery never starts a build.
+// Read only the producer named by the installed revision. Recovery never starts a build.
 export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
 	const { mainSha } = protectedExecutor(output, env);
 	const match = /^https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)\/attempts\/([1-9]\d*)$/u.exec(state.sourceRun);
@@ -357,7 +358,8 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	const runId = Number(match[1]);
 	const attempt = Number(match[2]);
 	assert(positive(runId) && positive(attempt), "PREVIEW_INSTALLED_SOURCE_INVALID");
-	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | deploy");
+	const slot = previewSlot(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs?.slot);
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", `deploy-preview | ${slot} | deploy`);
 	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
 	assert(trusted(run, definition) && run.id === runId && run.run_attempt === attempt &&
 		run.status === "completed" && run.conclusion === "success", "PREVIEW_INSTALLED_PRODUCER_INVALID");
@@ -397,7 +399,7 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 	const request = parentRequest(output, env);
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
-	assert(matchesSource(source, request.binding.mainSha, request.binding.sourceSha), "PREVIEW_SOURCE_INVALID");
+	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha), "PREVIEW_SOURCE_INVALID");
 	const id = await prepareId(actions, env, request, wait);
 	writeJson(output, { ...request.binding, branchTipSha: source.branchTipSha, prepareRunId: id });
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
@@ -413,14 +415,14 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		positive(selected.prepareRunId), "PREVIEW_PARENT_SOURCE_INVALID");
 	const id: number = selected.prepareRunId;
 	const { sourceSha } = binding;
-	const build = prepareWorkflow(actions);
+	const build = prepareWorkflow(actions, binding.slot);
 	const prepare = await poll(() => {
 		const run: Run = actions.api(`actions/runs/${id}`);
 		assert(trusted(run, build) && run.id === id, "PREVIEW_PREPARE_UNTRUSTED");
 		return completed(run) ? run : undefined;
 	}, wait);
 	const listed = artifacts(actions, prepare);
-	const plan = await preparePlan(actions, prepare, listed, sourceSha);
+	const plan = await preparePlan(actions, prepare, listed, binding.slot, sourceSha);
 	const jobs = previewAttemptJobs(id, prepare.run_attempt, actions.api);
 	const finished = Math.max(...jobs.map((job) => Date.parse(job.completed_at ?? "")));
 	assert(Number.isFinite(finished) && finished >= Date.parse(prepare.run_started_at), "PREVIEW_PREPARE_TIME_INVALID");
