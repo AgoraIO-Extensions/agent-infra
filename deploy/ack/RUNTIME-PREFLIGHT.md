@@ -196,7 +196,9 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 核对 `ACK_TRUSTED_TRIAL_TARGET_FILE`、本次源码及镜像清单、Worker 配置与现场资源；
 只接受该试验首次建立业务资源前的状态。回执记录 `networkDataplaneVerified: false`。
 提供证据文件时仍按下文验证该文件。专用 namespace 中的直接预检也会读取 Worker 的实际绑定。
-撤销试验并完成 Worker 切换后，可按原有执行证据和四模板流程恢复普通部署。
+停止新分流时，在同一发布版本上设置 `sigCorePilot: drain`，保留原 `sigCoreSdkTrialImage`。
+已有 Core 会话沿原 Sandbox 模板恢复，新会话使用普通部署的准入和调度。
+切换使用普通部署入口及目标环境的 NetworkPolicy 执行证据。排空试验会话后，设置 `sigCorePilot: "off"` 并清空镜像引用。
 
 探针何时重跑、其余部署做哪些静态检查、残余风险，只在工程 Spec 该条维护，本节只写文件字段与拒绝条件。
 
@@ -290,7 +292,6 @@ selector，因此只有临时 ACS 探针显式绑定 `nodeName`；ECI 探针保�
 `probes[].destination` 同时记录 `compute` 和云端回读的 `instanceId`。selector digest 绑定算力
 组合与固定 ACS metadata。缺少任一节点 / 后端的执行证据、实例类型不符、配置变化或过期均停止。
 旧格式只证明 ECI，不能授权 ACS；网络探针仍不代替原生隔离、模型 / 工具、PVC 与恢复验收。
-
 
 ### ACS 维护 Shell 的部署观测
 

@@ -1,5 +1,5 @@
 {{- $s := .Values.sessionRuntimeScheduling }}
-{{- if and $s.enabled $s.manageAdmissionPolicy .Values.agentWorkloadScheduling.enabled (not $s.runtimeClassName) (not .Values.sigCoreSdkTrialImage) (not .Values.bootstrap.databaseOnly) }}
+{{- if and $s.enabled $s.manageAdmissionPolicy .Values.agentWorkloadScheduling.enabled (not $s.runtimeClassName) (not (and (eq .Values.sigCorePilot "new") .Values.sigCoreSdkTrialImage)) (not .Values.bootstrap.databaseOnly) }}
 {{- $computes := list ($s.compute | default "eci") }}
 {{- $acsCompatible := and (eq $s.architecture "amd64") (not $s.protectedRuntime.enabled) (not $s.imageCache.required) (empty $s.imageCache.entries) }}
 {{- if and $acsCompatible (or $s.retainBothComputes (ne ($s.compute | default "eci") (.Values.agentWorkloadScheduling.compute | default "eci"))) }}

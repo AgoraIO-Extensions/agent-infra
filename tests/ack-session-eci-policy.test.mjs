@@ -569,6 +569,63 @@ test("required cache admission covers every container and denies unknown image g
 	);
 });
 
+test("SIG Core drain retains the SDK image for existing sessions and restores direct compute admission", () => {
+	const namespace = "ack-community-m1-4405";
+	const pin = `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:${"a".repeat(64)}`;
+	const activeImage = "AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE";
+	const retainedImage = "AGENT_INFRA_SIG_CORE_RETAINED_SDK_IMAGE";
+	const settings = [
+		"--set",
+		`workloadNamespace=${namespace},agentWorkloadScheduling.enabled=true,sessionRuntimeScheduling.enabled=true`,
+	];
+	for (const [mode, expectedImageEnv] of [
+		["new", activeImage],
+		["drain", retainedImage],
+		["off", null],
+	]) {
+		const result = render(
+			"1.36.0",
+			...settings,
+			"--set-string",
+			`sigCorePilot=${mode},sigCoreSdkTrialImage=${expectedImageEnv ? pin : ""}`,
+		);
+		assert.equal(result.status, 0, result.stderr);
+		const docs = parseAllDocuments(result.stdout)
+			.map((doc) => doc.toJSON())
+			.filter(Boolean);
+		const env = (component) =>
+			docs.find(
+				(doc) =>
+					doc.kind === "Deployment" &&
+					doc.metadata.name === `agent-infra-${component}`,
+			).spec.template.spec.containers[0].env;
+		assert.deepEqual(
+			env("worker").filter(({ name }) =>
+				[activeImage, retainedImage].includes(name),
+			),
+			expectedImageEnv ? [{ name: expectedImageEnv, value: pin }] : [],
+		);
+		assert.equal(
+			env("api").find(
+				({ name }) => name === "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
+			)?.value,
+			mode === "new" ? namespace : undefined,
+		);
+		assert.deepEqual(
+			admittedSessionComputes(docs, namespace),
+			mode === "new" ? undefined : ["eci"],
+		);
+	}
+	const disabled = render(
+		"1.36.0",
+		...settings,
+		"--set-string",
+		`sigCorePilot=off,sigCoreSdkTrialImage=${pin}`,
+	);
+	assert.notEqual(disabled.status, 0);
+	assert.match(disabled.stderr, /sigCoreSdkTrialImage requires/);
+});
+
 test("ACS rejects ECI protection, strict cache, RuntimeClass, arm64 and Core pilot", () => {
 	for (const value of [
 		"sessionRuntimeScheduling.protectedRuntime.enabled=true",

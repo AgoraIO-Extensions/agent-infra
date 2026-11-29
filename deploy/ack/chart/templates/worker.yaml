@@ -153,10 +153,14 @@ spec:
             {{- end }}
             {{- include "agentInfra.standardTemplateRegistryEnv" . | nindent 12 }}
             {{- with .Values.sigCoreSdkTrialImage }}
-            {{- if or (ne $.Values.sigCorePilot "new") (ne (include "ack.workloadNamespace" $) "ack-community-m1-4405") (not $.Values.sessionRuntimeScheduling.enabled) }}
-            {{- fail "sigCoreSdkTrialImage requires the new 4405 pilot and Session ECI placement" }}
+            {{- if or (eq $.Values.sigCorePilot "off") (ne (include "ack.workloadNamespace" $) "ack-community-m1-4405") (not $.Values.sessionRuntimeScheduling.enabled) }}
+            {{- fail "sigCoreSdkTrialImage requires the new or draining 4405 pilot and Session ECI placement" }}
             {{- end }}
+            {{- if eq $.Values.sigCorePilot "drain" }}
+            - {name: AGENT_INFRA_SIG_CORE_RETAINED_SDK_IMAGE, value: {{ . | quote }}}
+            {{- else }}
             - {name: AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE, value: {{ . | quote }}}
+            {{- end }}
             {{- end }}
             - {name: PLATFORM_WORKER_CERTIFICATE_RECONCILIATION_WRITES, value: {{ .Values.worker.certificateReconciliationWrites | default false | quote }}}
             {{- if hasKey (default dict .Values.oidc) "administratorUserIds" }}

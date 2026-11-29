@@ -49,6 +49,8 @@ export interface SessionSandboxResourceIdentityV1 {
 	readonly resourceVersion: string;
 	/** Actual Pod controller owner-reference UID, when a StatefulSet or SIG Core Sandbox is used. */
 	readonly controllerUid?: string;
+	/** Actual Codex SDK mode on the verified Core Sandbox template. */
+	readonly sdkTextOnly?: boolean;
 }
 
 export type SessionSandboxDeletionProgressStateV1 =
@@ -383,6 +385,9 @@ export function isSessionSandboxObservationValidV1(
 			typeof resource.resourceVersion !== "string" ||
 			!resource.resourceVersion.trim() ||
 			typeof resource.name !== "string" ||
+			(resource.sdkTextOnly !== undefined &&
+				(resource.kind !== "Sandbox" ||
+					typeof resource.sdkTextOnly !== "boolean")) ||
 			(resource.controllerUid !== undefined &&
 				(resource.kind !== "Pod" ||
 					typeof resource.controllerUid !== "string" ||
@@ -479,7 +484,9 @@ export function decideSessionSandboxObservationV1(
 						current.kind === old.kind &&
 						current.name === old.name &&
 						current.namespace === old.namespace &&
-						current.uid === old.uid,
+						current.uid === old.uid &&
+						(old.sdkTextOnly === undefined ||
+							old.sdkTextOnly === current.sdkTextOnly),
 				)
 			)
 				return false;

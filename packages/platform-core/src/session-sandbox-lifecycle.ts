@@ -249,7 +249,9 @@ export function decideSessionSandboxDrainObservationV1(input: {
 					current.namespace === prior.namespace &&
 					current.name === prior.name &&
 					(current.uid === prior.uid || (rebound && prior.kind === "Pod")) &&
-					current.controllerUid === prior.controllerUid,
+					current.controllerUid === prior.controllerUid &&
+					(prior.sdkTextOnly === undefined ||
+						current.sdkTextOnly === prior.sdkTextOnly),
 			),
 		)
 	) {
@@ -283,6 +285,7 @@ export function decideSessionSandboxDrainObservationV1(input: {
 		old.namespace === current.namespace &&
 		old.name === current.name &&
 		old.uid === current.uid &&
+		old.sdkTextOnly === current.sdkTextOnly &&
 		typeof current.resourceVersion === "string" &&
 		!!current.resourceVersion.trim();
 	// #2917：上一轮排空已完成、只剩 PVC 的沙箱被管理转换重新当作来源时，没有需要删除的

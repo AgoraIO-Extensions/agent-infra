@@ -209,7 +209,7 @@ scheduling:
         effect: NoSchedule
 # SIG Core pilot (#4405, upstream): only the ack-community-m1-4405 namespace may use it; off by default.
 sigCorePilot: "off"
-# Optional exact Codex SDK image for the isolated text-only trial.
+# Exact Codex SDK image for the isolated trial. In drain mode, keep the original pin for existing Core sessions.
 sigCoreSdkTrialImage: ""
 # Deployment-authoritative ECI placement for Agent-level Pods (Engineering Spec
 # §10.1, ADR-0049). When enabled the Worker receives it as
