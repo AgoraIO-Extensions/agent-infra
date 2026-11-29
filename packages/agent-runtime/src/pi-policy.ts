@@ -1,18 +1,6 @@
-import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import {
-	access,
-	glob,
-	lstat,
-	open,
-	readdir,
-	readFile,
-	realpath,
-	rename,
-	stat,
-	unlink,
-} from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { access, glob, readdir, readFile, stat } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
 import {
 	createEditToolDefinition,
@@ -31,11 +19,9 @@ import {
 	piPublishedReadPath,
 	piSettledEntryType,
 } from "./pi-tools.js";
-import {
-	openWorkspaceDirectory,
-	sandboxDirectoryPath,
-} from "./sandbox-attachments.js";
+import { openWorkspaceDirectory } from "./sandbox-attachments.js";
 import { SANDBOX_FILE_INSTRUCTIONS_V1 } from "./sandbox-file-instructions.js";
+import { replaceWorkspaceFile } from "./workspace-file-write.js";
 import {
 	openWorkspaceReadFile,
 	workspaceDirectoryAllowed,
@@ -190,37 +176,7 @@ export function createPiWorkspaceTools(
 	const write = async (path: string, content: string) => {
 		await guardWorkspaceFile(workspace, path);
 		await dispatch("write", path);
-		const directory = await openWorkspaceDirectory(
-			workspace,
-			directories(dirname(path)),
-			Number.POSITIVE_INFINITY,
-		);
-		try {
-			const root = sandboxDirectoryPath(directory);
-			const target = join(root, basename(path));
-			const stat = await lstat(target).catch((error: NodeJS.ErrnoException) => {
-				if (error.code !== "ENOENT") throw error;
-				return undefined;
-			});
-			if (stat && (!stat.isFile() || stat.nlink !== 1))
-				throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
-			const temp = join(root, ".pi-write-" + randomUUID());
-			const file = await open(temp, "wx", stat ? stat.mode & 0o777 : 0o600);
-			try {
-				await file.writeFile(content, "utf8");
-				if (stat) await file.chmod(stat.mode & 0o777);
-				if ((await realpath(root)) !== dirname(path))
-					throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
-				await rename(temp, target);
-			} finally {
-				await file.close();
-				await unlink(temp).catch((error: NodeJS.ErrnoException) => {
-					if (error.code !== "ENOENT") throw error;
-				});
-			}
-		} finally {
-			await directory.handle.close();
-		}
+		await replaceWorkspaceFile(workspace, path, content, false);
 	};
 
 	// 列举与搜索只在本 Conversation 工作区（含 .memory）内，路径上不能有符号链接。

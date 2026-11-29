@@ -6,6 +6,7 @@ import {
 	openOpenCodeDeploymentSkills,
 } from "./opencode-deployment-skills.js";
 import { OPENCODE_NATIVE_PROVENANCE } from "./opencode-installation.js";
+import { openCodeWorkspaceMutations } from "./opencode-workspace-mutations.js";
 import { preparedOpenCodeWorkspaceRead } from "./opencode-workspace-read-path.js";
 import {
 	createPaseoModelAuthorizer,
@@ -99,6 +100,12 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					session.recordOperationFact &&
 					options.authorizeToolAction,
 			);
+			const mutations = workspaceRead
+				? openCodeWorkspaceMutations(
+						session.cwd,
+						() => daemon?.openCodeReadRoot,
+					)
+				: undefined;
 			const reads =
 				deployment &&
 				(deployment.entries.length || workspaceRead) &&
@@ -119,6 +126,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 												)
 											: Promise.resolve(false)
 								: undefined,
+							mutations?.identify,
 						)
 					: undefined;
 			let confirmed = false;
@@ -151,6 +159,14 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				...(reads && deployment
 					? {
 							openCodeSkills: {
+								...(mutations
+									? {
+											commitMutation: (
+												id: string,
+												bytes: AsyncIterable<Uint8Array>,
+											) => mutations.commit(id, bytes, reads.checkMutation),
+										}
+									: {}),
 								folders: deployment.entries.map((entry) =>
 									basename(dirname(entry.path)),
 								),
