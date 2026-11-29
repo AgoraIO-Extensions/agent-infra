@@ -1,4 +1,3 @@
-import { ConnectionRegistrationReceiptV1Schema } from "@agent-infra/contracts/runtime";
 import {
 	requireAgentManagementExactKeys,
 	snapshotAgentManagementDataObject,
@@ -42,6 +41,13 @@ export function isConnectionHistoricalRevocationReferenceV1(
 	return (
 		typeof value === "string" &&
 		/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}$/.test(value)
+	);
+}
+
+// Connection registration uses the same opaque alphabet, with a 128-character limit.
+function isRegistrationIdentifier(value: unknown): value is string {
+	return (
+		isConnectionHistoricalRevocationReferenceV1(value) && value.length <= 128
 	);
 }
 
@@ -109,15 +115,6 @@ export function parseConnectionHistoricalRevocationReceiptV1(
 			"instanceState",
 			"uniqueRegistrationBinding",
 		]);
-		const ids = ConnectionRegistrationReceiptV1Schema.pick({
-			consumerId: true,
-			clientId: true,
-			instanceId: true,
-		}).safeParse({
-			consumerId: facts.consumerId,
-			clientId: facts.clientId,
-			instanceId: facts.instanceId,
-		});
 		if (
 			!isConnectionHistoricalRevocationReferenceV1(sourceReference) ||
 			facts.sourceReference !== sourceReference ||
@@ -126,7 +123,9 @@ export function parseConnectionHistoricalRevocationReceiptV1(
 			!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(facts.observedAt) ||
 			facts.connectionAgentId !== connectionAgentId ||
 			facts.registrationKeyHash !== registrationKeyHash ||
-			!ids.success ||
+			!isRegistrationIdentifier(facts.consumerId) ||
+			!isRegistrationIdentifier(facts.clientId) ||
+			!isRegistrationIdentifier(facts.instanceId) ||
 			(consumerId !== null && facts.consumerId !== consumerId) ||
 			(clientId !== null && facts.clientId !== clientId) ||
 			(instanceId !== null && facts.instanceId !== instanceId) ||
@@ -150,7 +149,9 @@ export function parseConnectionHistoricalRevocationReceiptV1(
 			observedAt: canonical,
 			connectionAgentId,
 			registrationKeyHash,
-			...ids.data,
+			consumerId: facts.consumerId,
+			clientId: facts.clientId,
+			instanceId: facts.instanceId,
 			registrationState: "revoked",
 			clientState: "revoked",
 			instanceState: "revoked",
