@@ -4914,6 +4914,16 @@ describe("contract compatibility command", () => {
 		const current = JSON.parse(
 			await readFile(pilotBrowserArtifactPath, "utf8"),
 		);
+		// #440 predates /busy. Restore the original message-only projections.
+		const list =
+			current.paths["/api/v1/wecom/receipts"].get.responses["200"].content[
+				"application/json"
+			].schema.properties.items;
+		list.items = list.items.oneOf[0];
+		const detail =
+			current.paths["/api/v1/wecom/receipts/{receiptId}"].get.responses["200"]
+				.content["application/json"];
+		detail.schema = detail.schema.oneOf[0];
 		// #440 的历史新增按 #3184 之前的回执状态枚举核对。
 		restorePreWecomMediaRejectionContract(current);
 		restorePreWecomNewConversationContract(current);
