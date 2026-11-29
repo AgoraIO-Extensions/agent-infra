@@ -223,7 +223,7 @@ validateSessionRuntimePlacementV1(value.sessionRuntimePlacement);
 		assert.deepEqual(value.placement.tolerations, [{ key: "virtual-kubelet.io/provider", operator: "Equal", value: "alibabacloud", effect: "NoSchedule" }]);
 	}
 	const podReadyTimeoutSeconds = value.podReadyTimeoutSeconds ?? 900;
-	if (!Number.isSafeInteger(podReadyTimeoutSeconds) || podReadyTimeoutSeconds < 60 || podReadyTimeoutSeconds > 1800 || value.podReadyTimeoutSeconds === null)
+	if (!Number.isSafeInteger(podReadyTimeoutSeconds) || podReadyTimeoutSeconds < 60 || podReadyTimeoutSeconds > 2700 || value.podReadyTimeoutSeconds === null)
 		throw new Error("POD_READY_TIMEOUT_INVALID");
 	return { ...value, podReadyTimeoutSeconds };
 }

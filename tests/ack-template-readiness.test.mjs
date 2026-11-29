@@ -1233,7 +1233,7 @@ test("template readiness budget defaults and bounds are validated without changi
 		900,
 	);
 	assert.equal(Object.hasOwn(baseJob, "podReadyTimeoutSeconds"), false);
-	for (const value of [60, 900, 1800])
+	for (const value of [60, 900, 1800, 2700])
 		assert.equal(
 			validateTemplatePreflightJob({
 				...baseJob,
@@ -1245,7 +1245,7 @@ test("template readiness budget defaults and bounds are validated without changi
 		null,
 		0,
 		59,
-		1801,
+		2701,
 		60.5,
 		"900",
 		true,
@@ -1302,10 +1302,10 @@ for (const scenario of [
 			runtimeServiceTokenFile: token,
 			relayKeyFile: relayKey,
 			...(scenario === "custom-wait-failed"
-				? { podReadyTimeoutSeconds: 1800 }
+				? { podReadyTimeoutSeconds: 2700 }
 				: {}),
 			...(scenario === "invalid-budget"
-				? { podReadyTimeoutSeconds: 1801 }
+				? { podReadyTimeoutSeconds: 2701 }
 				: {}),
 		};
 		const file = join(directory, "job.json");
@@ -1362,7 +1362,7 @@ if(args.includes('port-forward')){console.error(secret);process.exit(1);}
 		const wait = calls.find((args) => args.includes("wait"));
 		assert.equal(
 			wait.at(-1),
-			scenario === "custom-wait-failed" ? "--timeout=1800s" : "--timeout=900s",
+			scenario === "custom-wait-failed" ? "--timeout=2700s" : "--timeout=900s",
 		);
 		const pod = JSON.parse(await readFile(state, "utf8"));
 		const deleted = calls
@@ -1411,7 +1411,7 @@ if(args.includes('port-forward')){console.error(secret);process.exit(1);}
 		assert.equal(receipt.sourceSha, job.sourceCommit);
 		assert.equal(
 			receipt.podReadyTimeoutSeconds,
-			scenario === "custom-wait-failed" ? 1800 : 900,
+			scenario === "custom-wait-failed" ? 2700 : 900,
 		);
 		assert.equal(
 			receipt.readback,
