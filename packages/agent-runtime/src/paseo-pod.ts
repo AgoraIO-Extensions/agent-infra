@@ -3,6 +3,7 @@ import { once } from "node:events";
 import {
 	lstat,
 	mkdir,
+	mkdtemp,
 	readdir,
 	readFile,
 	realpath,
@@ -33,6 +34,7 @@ import {
 	type PiPaseoBrowserPermit,
 	piPaseoBrowserLaunch,
 	piPaseoBrowserOperations,
+	piPaseoBrowserTools,
 } from "./pi-paseo-browser.js";
 
 export const piPodPaths = {
@@ -163,6 +165,32 @@ export async function codexPodConfig(
 		...(textOnly ? { "features.memories": false } : codexSessionMemoryConfig),
 		...(instructions ? { project_doc_fallback_filenames: [instructions] } : {}),
 	};
+}
+
+export async function claudePodBrowserLaunch(
+	browser: PiPaseoBrowserPermit,
+	configPath: string,
+) {
+	const server = {
+		type: "http",
+		url: `http://127.0.0.1:${browser.port}/mcp`,
+		headers: { Authorization: `Bearer ${browser.token}` },
+	};
+	await writeFile(
+		configPath,
+		JSON.stringify({ mcpServers: { "agent-infra-browser": server } }),
+		{ mode: 0o400, flag: "wx" },
+	);
+	return [
+		"--bare",
+		"--setting-sources=",
+		"--strict-mcp-config",
+		"--tools=",
+		"--mcp-config",
+		configPath,
+		"--allowedTools",
+		piPaseoBrowserTools(browser.operations).join(","),
+	];
 }
 
 export async function claudePodPrompt(root = piDeploymentFiles) {
@@ -484,6 +512,23 @@ export async function runPaseoPodCompanion(
 		if (!permit.levels.includes(permit.effort)) throw failure();
 		if (permit.browser && (template !== "pi" || permit.textOnly))
 			throw failure();
+		// The sockets volume is memory-backed and separate from the session PVC.
+		const ephemeral =
+			claude && permit.browser
+				? await mkdtemp(join(piPodPaths.sockets, "claude-"))
+				: undefined;
+		try {
+			await launch(permit, nonce, socket, ephemeral);
+		} finally {
+			if (ephemeral) await rm(ephemeral, { recursive: true, force: true });
+		}
+	}
+	async function launch(
+		permit: z.infer<typeof requestSchema>,
+		nonce: string,
+		socket: Socket,
+		ephemeral?: string,
+	) {
 		const base = await directory(join(piPodPaths.state, permit.sessionRef));
 		const cwd = join(piPodPaths.workspaces, permit.sessionRef, "workspace");
 		if ((await realpath(cwd)) !== cwd) throw failure();
@@ -578,12 +623,14 @@ export async function runPaseoPodCompanion(
 			};
 		} else if (claude) {
 			provider = "claude";
-			command = [
-				claude.executable,
-				"--safe-mode",
-				"--strict-mcp-config",
-				"--tools=",
-			];
+			const args =
+				permit.browser && ephemeral
+					? await claudePodBrowserLaunch(
+							permit.browser,
+							join(ephemeral, "mcp.json"),
+						)
+					: ["--safe-mode", "--strict-mcp-config", "--tools="];
+			command = [claude.executable, ...args];
 			env = {
 				PATH: "/usr/local/bin:/usr/bin:/bin",
 				HOME: home,
