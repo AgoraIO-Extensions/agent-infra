@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 type Files = Record<string, string>;
-export type ResultSnapshot = { source: string; capacity: string; files: Files };
+export type ResultSnapshot = { source: string; capacity: string; files: Files; codexOnly?: true };
 export type ResultStatus = {
 	sameInstallation: boolean;
 	current: boolean;
@@ -20,7 +20,15 @@ export type ResultStatus = {
 	releaseScoped: boolean;
 	capacityInputSha256: string;
 	files: Files;
+	codexOnly?: true;
 };
+
+/** Legacy all-ECI revisions use the original capacity bytes as their cache key. */
+export function preflightCapacityInputSha256(bytes: Uint8Array, compute?: { agent: "eci" | "acs"; session: "eci" | "acs" }): string {
+	const hash = createHash("sha256").update(bytes);
+	if (compute && (compute.agent === "acs" || compute.session === "acs")) hash.update("\0" + JSON.stringify([compute.agent, compute.session]));
+	return hash.digest("hex");
+}
 
 const digest = /^[a-f0-9]{64}$/u;
 const resultFile =
@@ -35,6 +43,7 @@ export function parseStatus(raw: string): ResultStatus {
 		typeof status.current !== "boolean" ||
 		typeof status.retained !== "boolean" ||
 		typeof status.releaseScoped !== "boolean" ||
+		(status.codexOnly !== undefined && status.codexOnly !== true) ||
 		!digest.test(status.capacityInputSha256) ||
 		!status.files ||
 		Array.isArray(status.files) ||
@@ -46,7 +55,7 @@ export function parseStatus(raw: string): ResultStatus {
 
 function validateSnapshot(snapshot: ResultSnapshot): void {
 	const keys = Object.keys(snapshot?.files ?? {});
-	const templates = ["codex", "claude", "opencode", "pi"];
+	const templates = snapshot?.codexOnly === true ? ["codex"] : ["codex", "claude", "opencode", "pi"];
 	const mandatory = [
 		"worker/execution-capacity-profiles.json",
 		...templates.flatMap((id) => [
@@ -57,6 +66,7 @@ function validateSnapshot(snapshot: ResultSnapshot): void {
 	];
 	if (
 		!snapshot ||
+		(snapshot.codexOnly !== undefined && snapshot.codexOnly !== true) ||
 		!/^[0-9a-f]{40}$/u.test(snapshot.source) ||
 		!digest.test(snapshot.capacity) ||
 		!mandatory.every((key) => keys.includes(key)) ||
@@ -153,13 +163,17 @@ export const adoptionKeys = ["codex", "claude", "pi", "opencode"].map(
 	(id) => `api/template-validation-${id}.json`,
 );
 
+export function snapshotAdoptionKeys(result: { codexOnly?: true; files: Files }): string[] {
+	return result.codexOnly ? adoptionKeys.filter(key => key === "api/template-validation-codex.json" || Object.hasOwn(result.files, key)) : adoptionKeys;
+}
+
 export function readMountedInputs(
 	root: string,
 	source: string,
 	status: ResultStatus,
 ): Files {
 	const files: Files = {};
-	for (const key of [profileKey, ...adoptionKeys]) {
+	for (const key of [profileKey, ...snapshotAdoptionKeys(status)]) {
 		const file = fileLocation(root, source, status.releaseScoped, key);
 		if (relative(root, file) !== status.files[key])
 			throw new Error("unexpected preflight result location");
@@ -182,7 +196,7 @@ export function exportSnapshot(
 			throw new Error("unexpected preflight result location");
 		files[key] = readFileSync(file).toString("base64");
 	}
-	return { source, capacity: status.capacityInputSha256, files };
+	return { source, capacity: status.capacityInputSha256, files, ...(status.codexOnly && { codexOnly: true as const }) };
 }
 
 export function restore(
@@ -190,8 +204,11 @@ export function restore(
 	source: string,
 	scoped: boolean,
 	snapshot: ResultSnapshot,
+	codexOnly = false,
 ): void {
 	for (const [key, value] of Object.entries(snapshot.files)) {
+		// A previous release may seed capacity. Its other API adoptions cannot serve this release.
+		if (codexOnly && source !== snapshot.source && /^api\/template-validation-(?:claude|opencode|pi)\.json$/u.test(key)) continue;
 		const file = fileLocation(root, source, scoped, key);
 		const bytes = Buffer.from(value, "base64");
 		if (
