@@ -315,7 +315,7 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 			assert(job.status === "completed" && job.conclusion === "success" &&
 				job.steps?.some((step) => step.name === "Upload mirror receipt" &&
 					step.status === "completed" && step.conclusion === "success"), "PREVIEW_MIRROR_JOB_INVALID");
-			return run.run_attempt;
+			return attempt;
 		}
 		const bound = /^mirror preview ([1-9]\d*) attempt ([1-9]\d*)$/u.exec(job.name);
 		assert(bound && bound[1] === String(prepare.id), "PREVIEW_MIRROR_JOB_INVALID");
@@ -500,7 +500,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 			const receipt: MirrorReceipt = JSON.parse(readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json"));
 			return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
 		}
-		if (runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
+		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
 		if (polls >= 2) {
 			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
