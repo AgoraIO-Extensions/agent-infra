@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	bootstrapBranchHash,
 	installedPreviewRelease,
 	preparePreviewRelease,
 	previewRelease,
@@ -1111,6 +1112,60 @@ for (const [label, change, error] of [
 		assert.equal(existsSync(f.output), false);
 	});
 }
+
+test("unfinished bootstrap resolves its branch from the original protected Prepare receipt", (t) => {
+	const f = fixture(t);
+	const definition = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const run = f.run(
+		87,
+		definition,
+		"workflow_dispatch",
+		"deploy-preview | p1 | deploy",
+		11,
+	);
+	run.conclusion = "failure";
+	const path = "actions/runs/87/attempts/1";
+	const step = {
+		name: "Upload resolved preview release",
+		status: "completed",
+		conclusion: "success",
+	};
+	const job = f.job(run, "prepare", 4, 11, [step]);
+	const source = {
+		slot: "p1",
+		mainSha: main,
+		parentRunId: run.id,
+		parentAttempt: 1,
+		branchSha256: "a".repeat(64),
+	};
+	f.replies.set("actions/workflows/deploy-preview.yml", definition);
+	f.replies.set(path, run);
+	f.replies.set(path + "/jobs?per_page=100", f.jobs([job]));
+	const [row] = f.artifacts(run, [
+		["preview-parent-source-1", "preview-parent-source.json", source],
+	]);
+	const recover = () => bootstrapBranchHash("87", "1", f.env, f.actions);
+	assert.equal(recover(), source.branchSha256);
+	for (const [object, key, invalid] of [
+		[row, "expired", true],
+		[run, "display_title", "deploy-preview | p2 | deploy"],
+		[job, "conclusion", "failure"],
+		[source, "mainSha", sha],
+		[source, "slot", "p2"],
+		[source, "parentRunId", 88],
+		[source, "parentAttempt", 2],
+		[source, "branchSha256", "invalid"],
+	]) {
+		const saved = object[key];
+		object[key] = invalid;
+		assert.throws(recover);
+		object[key] = saved;
+	}
+});
 
 test("installed p1 release restores only the selected successful deploy attempt and its ten digests", async (t) => {
 	const f = fixture(t);

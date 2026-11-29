@@ -73,12 +73,14 @@ function fixture(t) {
 				JSON.stringify(stateFile) +
 				";",
 			"const s=JSON.parse(fs.readFileSync(file));const a=process.argv.slice(2);const has=x=>a.includes(x);",
+			"if(has('apply')&&has('--server-side')&&has('--field-manager=agent-infra-preview-deploy')&&a.at(-1).endsWith('/environments/p1/deploy-access.yaml')){s.bindingMissing=false;s.applies=(s.applies??0)+1;fs.writeFileSync(file,JSON.stringify(s));process.exit(0);}",
+			"if(s.bindingMissing&&(has('secrets')||has('secret')||has('list')))process.exit(1);",
 			"if(has('secrets')&&has('type=helm.sh/release.v1')){const rows=s.records??s.history??[]; console.log(rows.map(r=>(r.name??'sh.helm.release.v1.agent-infra.v'+r.revision)+'|'+(r.uid??'3d077710-0dc1-40d8-8b90-f8ec1b5f6b79')+'|'+(r.version??'123')+'|'+r.revision+'|'+r.status).join('\\n'));if(s.afterRecords){s.records=s.afterRecords;delete s.afterRecords;fs.writeFileSync(file,JSON.stringify(s));}process.exit(0);}",
 			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){o=s.historyValues?.[a[a.indexOf('--revision')+1]]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('patch')&&has('namespace')){const [u,v,add]=JSON.parse(a[a.indexOf('-p')+1]);const m=s.namespace.metadata;if(s.failPatch||u.op!=='test'||u.path!=='/metadata/uid'||u.value!==m.uid||v.op!=='test'||v.path!=='/metadata/resourceVersion'||v.value!==m.resourceVersion)process.exit(1);if(add.path==='/metadata/annotations')m.annotations=add.value;else m.annotations[add.path.split('/').at(-1).replace('~1','/')]=add.value;o=s.namespace;fs.writeFileSync(file,JSON.stringify(s));}",
 			"else if(has('get')&&has('namespace')){o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;if(!has('kube-system')&&s.nextNamespace){s.namespace=s.nextNamespace;delete s.nextNamespace;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status')){o=s.marker;if(s.nextMarker){s.marker=s.nextMarker;delete s.nextMarker;fs.writeFileSync(file,JSON.stringify(s));}}else if(has('get')&&has('secret'))o=s.store;",
-			"else if(has('create')){if(s.store)process.exit(1);s.store=JSON.parse(fs.readFileSync(0));s.store.metadata.resourceVersion='1';fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
+			"else if(has('create')){const obj=JSON.parse(fs.readFileSync(0));if(obj.metadata.name==='preview-slot-status'){if(s.marker||obj.metadata.ownerReferences[0].uid!==s.namespace.metadata.uid)process.exit(1);s.marker={metadata:obj.metadata,data:Object.fromEntries(Object.entries(obj.stringData).map(([k,v])=>[k,Buffer.from(v).toString('base64')]))};}else{if(s.store)process.exit(1);s.store=obj;s.store.metadata.resourceVersion='1';}fs.writeFileSync(file,JSON.stringify(s));if(s.lostAck)process.exit(1);}",
 			"else process.exit(1);if(o)console.log(JSON.stringify(o));",
 		];
 		writeFileSync(file, body.join("\n"));
@@ -703,6 +705,138 @@ test("replace clears only the verified foreign installation, then bootstrap rece
 		namespace: { metadata: { ...f.namespace.metadata, uid: undefined } },
 	});
 	assert.throws(() => select("work/B", true, finish), /NAMESPACE_MISMATCH/);
+});
+
+test("an unfinished first install retains the creator branch before Helm records a revision", (t) => {
+	const f = fixture(t);
+	const key = "agent-infra.agora.io/p1-created-attempt";
+	const branch = "work/first";
+	const original = JSON.stringify({
+		schemaVersion: 1,
+		environment: "p1",
+		namespace: slot,
+		installationId: id,
+	});
+	f.write("installation.json", original);
+	function incomplete(creator, branchSha256) {
+		const ns = structuredClone(f.namespace);
+		ns.metadata.labels["agent-infra.agora.io/preview-status"] = "initializing";
+		ns.metadata.finalizers = ["agent-infra.agora.io/p1-bootstrap"];
+		ns.metadata.annotations = {
+			[key]: creator,
+			"agent-infra.agora.io/p1-created-branch-sha256": branchSha256,
+		};
+		f.set({ namespace: ns });
+	}
+	const lookup = (run, attempt) => {
+		assert.equal(run, "49");
+		assert.equal(attempt, "1");
+		return createHash("sha256").update(branch).digest("hex");
+	};
+	const destroyed = [];
+	const deploy = (source, replace, readOwner = lookup) =>
+		preparePreviewDeployment(
+			f.options,
+			source,
+			{ state: "incomplete" },
+			replace,
+			{ runId: "50", attempt: "1" },
+			(target) => {
+				destroyed.push(target);
+				f.set({ namespace: undefined });
+			},
+			readOwner,
+		);
+	incomplete("49/1");
+	assert.throws(() => deploy("work/other", false), /PREVIEW_SLOT_OCCUPIED/);
+	assert.equal(deploy(branch, false), uid);
+	assert.throws(
+		() =>
+			deploy(branch, true, () => {
+				throw Error("receipt unavailable");
+			}),
+		/receipt unavailable/,
+	);
+	incomplete("49/1", lookup("49", "1"));
+	assert.equal(
+		deploy(branch, false, () => assert.fail("durable branch hash")),
+		uid,
+	);
+	incomplete("49/1", "invalid");
+	assert.throws(() => deploy(branch, true), /PREVIEW_SLOT_HISTORY_INVALID/);
+	incomplete("50/1", "f".repeat(64));
+	assert.throws(() => deploy(branch, true), /PREVIEW_SLOT_HISTORY_CHANGED/);
+	incomplete("unbound");
+	assert.throws(() => deploy(branch, true), /PREVIEW_SLOT_HISTORY_INVALID/);
+	assert.deepEqual(destroyed, []);
+	incomplete("50/2");
+	assert.throws(() => deploy(branch, false), /PREVIEW_SLOT_HISTORY_INVALID/);
+	incomplete("50/1");
+	assert.equal(
+		deploy(branch, false, () => assert.fail("same run")),
+		uid,
+	);
+	incomplete("49/1");
+	assert.equal(deploy("work/other", true), null);
+	assert.deepEqual(destroyed, [uid]);
+});
+
+test("interrupted namespace creation can resume before its RoleBinding or status Secret exists", (t) => {
+	const f = fixture(t);
+	const owner = "work/first";
+	const ns = structuredClone(f.namespace);
+	ns.metadata.labels["agent-infra.agora.io/preview-status"] = "initializing";
+	ns.metadata.finalizers = ["agent-infra.agora.io/p1-bootstrap"];
+	ns.metadata.annotations = {
+		"agent-infra.agora.io/p1-created-attempt": "49/1",
+		"agent-infra.agora.io/p1-created-branch-sha256": createHash("sha256")
+			.update(owner)
+			.digest("hex"),
+	};
+	const init = (bindingMissing) =>
+		f.set({ namespace: ns, bindingMissing, marker: undefined });
+	const deploy = (branch, replace, attempt = "1") =>
+		preparePreviewDeployment(
+			f.options,
+			branch,
+			{ state: "incomplete" },
+			replace,
+			{ runId: "50", attempt },
+			(target) => {
+				assert.equal(target, uid);
+				assert.equal(
+					Buffer.from(f.state().marker.data.freshDestroy, "base64").toString(),
+					"true",
+				);
+				assert.equal(
+					Buffer.from(
+						f.state().marker.data.inventoryComplete,
+						"base64",
+					).toString(),
+					"true",
+				);
+				f.set({ namespace: undefined });
+			},
+			() => assert.fail("namespace already records its creator branch"),
+		);
+	init(true);
+	assert.throws(() => deploy("work/other", false), /PREVIEW_SLOT_OCCUPIED/);
+	assert.throws(
+		() => deploy("work/other", true, "2"),
+		/PREVIEW_REPLACE_TARGET_CHANGED/,
+	);
+	f.set({
+		nextNamespace: {
+			metadata: { ...ns.metadata, uid: "7c907993-6f7f-427e-90ff-0f47749abf77" },
+		},
+	});
+	assert.throws(() => deploy(owner, false), /PREVIEW_SLOT_HISTORY_CHANGED/);
+	assert.equal(f.state().applies, undefined);
+	init(true);
+	assert.equal(deploy(owner, false), uid);
+	init(false);
+	assert.equal(deploy("work/other", true), null);
+	assert.equal(f.state().applies, 2);
 });
 
 test("destroy binds an active, terminating or already gone slot to the original UID and distinguishes an untouched slot", (t) => {

@@ -350,6 +350,21 @@ function installedPrepareAttempt(run: Run, definition: Workflow, actions: Action
 	throw new Error("PREVIEW_INSTALLED_PRODUCER_INVALID");
 }
 
+// The first Helm revision may be missing when Apply failed. Prepare already uploaded the bound branch.
+export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.ProcessEnv, actions = github(env)): string {
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | deploy");
+	const run: Run = actions.api(`actions/runs/${runId}/attempts/${attempt}`);
+	assert(trusted(run, definition) && String(run.id) === runId && String(run.run_attempt) === attempt &&
+		run.status === "completed", "PREVIEW_BOOTSTRAP_PRODUCER_INVALID");
+	if (run.head_sha !== env.GITHUB_SHA) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${env.GITHUB_SHA}`));
+	const producer = installedPrepareAttempt(run, definition, actions);
+	const source = jsonObject(readReceipt(actions, run, artifacts(actions, run), `preview-parent-source-${producer}`, parentFile),
+		"PREVIEW_PARENT_SOURCE_INVALID");
+	assert(source.slot === "p1" && source.parentRunId === run.id && source.parentAttempt === producer && source.mainSha === run.head_sha &&
+		typeof source.branchSha256 === "string" && /^[0-9a-f]{64}$/u.test(source.branchSha256), "PREVIEW_PARENT_SOURCE_INVALID");
+	return source.branchSha256;
+}
+
 // Read only the producer named by the installed revision. Recovery never starts a build.
 export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
 	const { mainSha } = protectedExecutor(output, env);
