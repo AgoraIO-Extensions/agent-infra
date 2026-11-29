@@ -9,7 +9,10 @@ import type {
 	RuntimeOperationFactV2,
 } from "@agent-infra/contracts/runtime";
 import { createBrowserMcpGatewayV1 } from "./browser-mcp-gateway.js";
-import type { RuntimeExternalActionAuthorizer } from "./driver.js";
+import type {
+	RuntimeBrowserToolExecutionResultV1,
+	RuntimeExternalActionAuthorizer,
+} from "./driver.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 
 export const piPaseoBrowserOperations = [
@@ -172,6 +175,7 @@ export async function openPiPaseoBrowser(
 			value: T;
 			phase: "completed" | "failed";
 			failureCode?: ToolFact["failureCode"];
+			controlReceipt?: true;
 		}>,
 	): Promise<T> => {
 		signal.throwIfAborted();
@@ -226,7 +230,11 @@ export async function openPiPaseoBrowser(
 			});
 			signal.throwIfAborted();
 			revalidateGrant();
-			assertCurrent();
+			// Returning an existing control result needs the original Session binding.
+			if (result.controlReceipt) {
+				if (context.isCurrent?.() === false)
+					throw new Error("RUNTIME_BROWSER_MCP_UNAVAILABLE");
+			} else assertCurrent();
 			context.handoff?.controller.assertAgentAccess();
 			await record({
 				...base,
@@ -313,7 +321,7 @@ export async function openPiPaseoBrowser(
 				};
 				// The native call prepares a preview. The user's command owns the original submission attempt.
 				const preview = browser.sideEffect && effects;
-				return runTool(
+				return runTool<RuntimeBrowserToolExecutionResultV1>(
 					{
 						operationRef: preview ? randomUUID() : operationRef,
 						attemptRef: preview ? randomUUID() : attemptRef,
@@ -360,11 +368,11 @@ export async function openPiPaseoBrowser(
 									record.handoffId,
 									signal,
 								);
-								revalidate();
 								const page = handoff.currentPage?.();
 								if (!page)
 									throw new Error("BROWSER_HANDOFF_PAGE_REVISION_STALE");
 								return {
+									controlReceipt: true,
 									value: {
 										actionId,
 										operationRef,
@@ -430,6 +438,7 @@ export async function openPiPaseoBrowser(
 							);
 							if (decision.phase === "unknown")
 								return {
+									controlReceipt: true,
 									phase: "completed",
 									value: {
 										...result,
@@ -451,6 +460,7 @@ export async function openPiPaseoBrowser(
 								? "文件已选入当前表单。请观察页面，并在提交表单前请求用户确认。"
 								: "网页提交已核实";
 							return {
+								controlReceipt: true,
 								phase: "completed",
 								value: {
 									...result,
