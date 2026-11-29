@@ -151,15 +151,16 @@ export function piPaseoWorkspaceReadFacts(
 			if (
 				!turnId ||
 				!item.callId ||
-				!["read", "write", "edit"].includes(item.name)
+				!["read", "write", "edit", "ls"].includes(item.name)
 			)
 				return;
-			if (item.detail.type !== item.name && item.detail.type !== "unknown")
+			const detailType = item.name === "ls" ? "search" : item.name;
+			if (item.detail.type !== detailType && item.detail.type !== "unknown")
 				return;
 			if (
 				item.status !== "running" &&
 				item.status !== "failed" &&
-				(item.status !== "completed" || item.detail.type !== item.name)
+				(item.status !== "completed" || item.detail.type !== detailType)
 			)
 				return;
 			pending.push({
