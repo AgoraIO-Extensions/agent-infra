@@ -11,6 +11,16 @@ pnpm --filter @agent-infra/agents-anywhere-adapter... build
 PORT=8080 node apps/agents-anywhere-adapter/dist/index.mjs /run/agents-anywhere/accounts.json
 ```
 
+供应方可从仓库根目录构建同一入口的容器镜像。
+
+```sh
+docker build -f apps/agents-anywhere-adapter/Dockerfile -t agents-anywhere-adapter .
+```
+
+通过 Kubernetes Service 提供服务时，设置 `BIND_HOST=0.0.0.0`，将供应方 HTTPS 入口转发到容器的 8080 端口。
+将账号配置只读挂载到 `/run/agents-anywhere/accounts.json`，并在配置指定的路径挂载 Worker 与员工授权文件。
+执行实例还需将持久卷挂载到配置中的 `operationDirectory`，并允许容器用户（UID 1000）写入。
+
 配置文件示例使用虚构的标识。
 
 ```json

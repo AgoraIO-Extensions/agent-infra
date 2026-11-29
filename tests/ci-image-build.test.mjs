@@ -17,6 +17,12 @@ test("image build accepts a unique selected image list", () => {
 	]);
 });
 
+test("image build accepts the Agents Anywhere provider adapter", () => {
+	assert.deepEqual(selectedImageNames("--images=agents-anywhere-adapter"), [
+		"agents-anywhere-adapter",
+	]);
+});
+
 test("image build rejects empty, duplicate, and unknown selections", () => {
 	for (const value of ["--images=", "--images=web,web", "--images=missing"]) {
 		assert.throws(() => selectedImageNames(value), /image selection/);
