@@ -19,7 +19,7 @@ const identities = {
 	production:
 		"github:repo:AgoraIO-Extensions@111/agent-infra@222:environment:production",
 };
-function fixture(t, scenario = "correct") {
+function fixture(t, scenario = "correct", slot = "p1") {
 	const dir = mkdtempSync(join(tmpdir(), "preview-access-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const trace = join(dir, "trace");
@@ -33,11 +33,11 @@ const args = process.argv.slice(2);
 if (!args.includes("--kubeconfig") || args.includes("--as")) process.exit(1);
 const fail = process.env.SCENARIO;
 if (args.includes("get")) {
-	if (args.slice(args.indexOf("get")).join(" ") !== "get namespace agent-infra-preview-p1 -o jsonpath={.metadata.uid}") process.exit(1);
+	if (args.slice(args.indexOf("get")).join(" ") !== "get namespace agent-infra-preview-${slot} -o jsonpath={.metadata.uid}") process.exit(1);
 	const reread = fs.readFileSync(process.env.TRACE, "utf8").includes('"kind":"NamespaceRead"');
 	fs.appendFileSync(process.env.TRACE, JSON.stringify({kind:"NamespaceRead"}) + "\\n");
 	if (["empty","empty-grant","appeared"].includes(fail) && !(fail === "appeared" && reread)) {
-		console.error('Error from server (NotFound): namespaces "agent-infra-preview-p1" not found'); process.exit(1);
+		console.error('Error from server (NotFound): namespaces "agent-infra-preview-${slot}" not found'); process.exit(1);
 	}
 	if (fail === "read-denied") {console.error("DO_NOT_PRINT");process.exit(1);}
 	if (fail === "unexpected-empty") process.exit(0);
@@ -51,12 +51,12 @@ if (rule.kind === "SelfSubjectReview") {
 } else {
 	if (rule.kind !== "SelfSubjectAccessReview" || !args.includes("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews")) process.exit(1);
 	const a = rule.spec.resourceAttributes;
-	let allowed = (a.namespace === "agent-infra-preview-p1" && !["empty","appeared"].includes(fail)) ||
-		(a.resource === "namespaces" && a.name === "agent-infra-preview-p1" && a.verb === "get") ||
-		(a.namespace === "agent-infra-preview-control" && a.name === "p1-deploy-input" && a.verb === "get") ||
-		(a.namespace === "agent-infra-preview-control" && a.name === "p1-certificate-backup" && ["get","update"].includes(a.verb));
+	let allowed = (a.namespace === "agent-infra-preview-${slot}" && !["empty","appeared"].includes(fail)) ||
+		(a.resource === "namespaces" && a.name === "agent-infra-preview-${slot}" && a.verb === "get") ||
+		(a.namespace === "agent-infra-preview-control" && a.name === "${slot}-deploy-input" && a.verb === "get") ||
+		(a.namespace === "agent-infra-preview-control" && a.name === "${slot}-certificate-backup" && ["get","update"].includes(a.verb));
 	if (a.namespace === "agent-infra" && a.name === "agent-infra-directory" && fail === "production-" + a.verb) allowed = true;
-	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-p1" && a.name === "agent-infra-worker") allowed = false;
+	if (fail === "slot-denied" && a.namespace === "agent-infra-preview-${slot}" && a.name === "agent-infra-worker") allowed = false;
 	if (fail === "transport" && a.resource === "clusterrolebindings") { console.error("DO_NOT_PRINT");process.exit(1); }
 	const status = {allowed, reason:"DO_NOT_PRINT"};
 	if (fail === "evaluation-error" && a.resource === "clusterrolebindings") status.evaluationError = "DO_NOT_PRINT";
@@ -81,7 +81,7 @@ if (rule.kind === "SelfSubjectReview") {
 		GITHUB_RUN_ATTEMPT: "2",
 	};
 	return {
-		run: () => reviewPreviewAccess(join(dir, "config"), env),
+		run: () => reviewPreviewAccess(join(dir, "config"), env, slot),
 		env,
 		trace: () =>
 			readFileSync(trace, "utf8")
@@ -159,6 +159,35 @@ test("the preview identity checks workload rights against the same present names
 	assert(!JSON.stringify(evidence).includes("DO_NOT_PRINT"));
 });
 
+test("access reviews check the selected slot's exact workload, input and certificate permissions", (t) => {
+	const f = fixture(t, "correct", "p2");
+	const evidence = f.run();
+	assert.equal(evidence.slot, "p2");
+	assert.equal(evidence.passed, true);
+	const requests = f
+		.trace()
+		.filter((r) => r.kind === "SelfSubjectAccessReview")
+		.map((r) => r.spec.resourceAttributes);
+	assert(
+		requests.some(
+			(r) =>
+				r.namespace === "agent-infra-preview-p2" &&
+				r.name === "agent-infra-api",
+		),
+	);
+	for (const name of [
+		"p2-deploy-input",
+		"p2-input-source",
+		"p2-certificate-backup",
+	])
+		assert(requests.some((r) => r.name === name));
+	assert(
+		!requests.some(
+			(r) =>
+				r.name?.startsWith("p1-") || r.namespace === "agent-infra-preview-p1",
+		),
+	);
+});
 test("an empty slot retains its named control rights and must lack workload writes", (t) => {
 	for (const scenario of ["empty", "empty-grant"]) {
 		const evidence = fixture(t, scenario).run();

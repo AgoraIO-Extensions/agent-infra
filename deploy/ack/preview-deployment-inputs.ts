@@ -5,25 +5,30 @@ import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const control = "agent-infra-preview-control";
-const name = "p1-deploy-input";
 const maxBytes = 12 * 1024 * 1024;
-const fixed = ["deploy.sh", "values.schema.json", "values-p1.yaml", "values-generic-chart-p1.yaml"];
-const directories = ["scripts/", "files/", "environments/p1/", ".secrets/p1/"];
-const required = [...fixed, "environments/p1/lane.json", ".secrets/p1/secrets.json"];
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 function check(value: unknown): asserts value {
 	if (!value) throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 }
 
-function allowed(path: string) {
-	const parts = path.split("/");
-	return parts.every(part => part.length > 0 && part !== ".." && part !== "." &&
-		part.toLowerCase() !== ".git" && !/[\\\p{C}]/u.test(part)) &&
-		(fixed.includes(path) || directories.some(prefix => path.startsWith(prefix)));
+function slotPaths(slot: PreviewSlot) {
+	const secrets = `.secrets/${slot}/`;
+	const environment = `environments/${slot}/`;
+	const fixed = ["deploy.sh", "values.schema.json", `values-${slot}.yaml`, `values-generic-chart-${slot}.yaml`];
+	const directories = ["scripts/", "files/", environment, secrets];
+	const required = [...fixed, environment + "lane.json", secrets + "secrets.json"];
+	function allowed(path: string) {
+		const parts = path.split("/");
+		return parts.every(part => part.length > 0 && part !== ".." && part !== "." &&
+			part.toLowerCase() !== ".git" && !/[\\\p{C}]/u.test(part)) &&
+			(fixed.includes(path) || directories.some(prefix => path.startsWith(prefix)));
+	}
+	return { secrets, required, allowed, gitPaths: [...fixed, ...directories] };
 }
 
 function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string) {
@@ -32,17 +37,18 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: st
 
 // Read Git blobs from one commit. Resolve aliases only inside the same delivery subtree.
 // Neither the checkout nor Git metadata are included in the slot's input.
-export function packInputs(repo: string, commit: string): Buffer {
+export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1"): Buffer {
+	const paths = slotPaths(previewSlot(slot));
 	check(/^[a-f0-9]{40}$/u.test(commit));
 	const git = (...args: string[]) => run("git", ["-C", repo, ...args], process.env);
-	const rows = git("ls-tree", "-r", "-z", commit, "--", ...[...fixed, ...directories].map(path => "agent-infra/" + path)).toString("utf8").split("\0").filter(Boolean);
+	const rows = git("ls-tree", "-r", "-z", commit, "--", ...paths.gitPaths.map(path => "agent-infra/" + path)).toString("utf8").split("\0").filter(Boolean);
 	const blobs = new Map<string, { mode: string; object: string }>();
 	for (const row of rows) {
 		const match = /^(100644|100755|120000) blob ([a-f0-9]{40})\tagent-infra\/(.+)$/u.exec(row);
-		check(match && allowed(match[3]!));
+		check(match && paths.allowed(match[3]!));
 		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
 	}
-	check(required.every(path => blobs.has(path)));
+	check(paths.required.every(path => blobs.has(path)));
 	let size = 0;
 	const files: Record<string,string> = Object.create(null);
 	for (const [path, blob] of blobs) {
@@ -50,13 +56,13 @@ export function packInputs(repo: string, commit: string): Buffer {
 		let current = path;
 		const seen = new Set<string>();
 		while (entry.mode === "120000") {
-			check(path.startsWith(".secrets/p1/") && !seen.has(current));
+			check(path.startsWith(paths.secrets) && !seen.has(current));
 			seen.add(current);
 			const target = git("cat-file", "blob", entry.object).toString("utf8");
 			check(target && !posix.isAbsolute(target) && !/[\\\p{C}]/u.test(target));
 			current = posix.join(posix.dirname(current), target);
 			const next = blobs.get(current);
-			check(current.startsWith(".secrets/p1/") && next);
+			check(current.startsWith(paths.secrets) && next);
 			entry = next;
 		}
 		const bytes = git("cat-file", "blob", entry.object);
@@ -105,12 +111,14 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
-	if (inputs?.command === "destroy" && inputs.confirm_slot !== "p1") throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
+	const slot = previewSlot(inputs?.slot);
+	const name = slot + "-deploy-input";
+	if (inputs?.command === "destroy" && inputs.confirm_slot !== slot) throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 	check(inputs?.command === "deploy" || inputs?.command === "destroy" || inputs?.command === "accept");
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);
-		const source = getSecret(config, "p1-input-source", env).data;
+		const source = getSecret(config, slot + "-input-source", env).data;
 		const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
 		check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
 		const key = join(work, "id"), hosts = join(work, "known_hosts");
@@ -129,12 +137,13 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const repo = join(work, "repo");
 		run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
 		check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
-		const bytes = packInputs(repo, commit);
+		const bytes = packInputs(repo, commit, slot);
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
-		const bind = { ...id, commit, sha256: sha(bytes) };
+		const bind = { ...id, slot, commit, sha256: sha(bytes) };
 		if (target.data?.["binding.json"] !== undefined) {
 			const last = JSON.parse(decode(target.data["binding.json"]).toString("utf8"));
+			check(previewSlot(last.slot) === slot);
 			check(/^[1-9]\d{0,15}$/u.test(last.run) && /^[1-9]\d{0,8}$/u.test(last.attempt));
 			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
@@ -153,19 +162,25 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	}
 }
 
-export function readInputs(work: string, config: string, expectedCommit: string, env: NodeJS.ProcessEnv) {
+export function readInputs(work: string, config: string, expectedCommit: string, env: NodeJS.ProcessEnv, expectedSlot: PreviewSlot = "p1") {
 	const id = runIdentity(env);
-	const data = getSecret(config, name, env).data;
+	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+	check(inputs && typeof inputs === "object");
+	const slot = previewSlot(inputs.slot);
+	check(slot === expectedSlot);
+	const paths = slotPaths(slot);
+	const data = getSecret(config, slot + "-deploy-input", env).data;
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
+	check(previewSlot(bind.slot) === slot);
 	check(/^[a-f0-9]{40}$/u.test(expectedCommit) && bind.commit === expectedCommit && bind.run === id.run && bind.attempt === id.attempt);
 	const packed = decode(data?.["inputs.gz"]);
 	check(sha(packed) === bind.sha256);
 	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
-	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path=>Object.hasOwn(files,path)));
+	check(files && typeof files === "object" && !Array.isArray(files) && paths.required.every(path=>Object.hasOwn(files,path)));
+	check(Object.keys(files).every(paths.allowed));
 	const root = join(work, "agent-infra");
 	mkdirSync(root, {mode:0o700});
 	for (const [path, content] of Object.entries(files)) {
-		check(allowed(path));
 		const file = join(root,path);
 		mkdirSync(dirname(file), {recursive:true,mode:0o700});
 		writeFileSync(file, decode(content), {flag:"wx",mode:0o600});

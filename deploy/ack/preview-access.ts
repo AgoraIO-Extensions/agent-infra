@@ -1,47 +1,51 @@
 import { spawnSync } from "node:child_process";
+import type { PreviewSlot } from "./preview-slot.ts";
 
 type Attributes = { group: string; resource: string; verb: string; name?: string; namespace?: string; subresource?: string };
 type Outcome = "allowed" | "denied" | "error";
 type Check = [scope: string, attributes: Attributes, expected: Exclude<Outcome, "error">];
 
-const slot = "agent-infra-preview-p1";
 const production = "agent-infra";
 const control = "agent-infra-preview-control";
-const backup = "p1-certificate-backup";
 const credentials = "agent-infra-deployer";
 export const previewDeployments = ["agent-infra-api", "agent-infra-worker", "agent-infra-web", "agent-infra-directory"];
-const checks: Check[] = [];
-for (const [resource, name] of [...previewDeployments.map(name => ["deployments", name]), ["statefulsets", "agent-infra-postgres"]]) {
-	for (const [scope, namespace, expectation] of [
-		["slot", slot, "allowed"], ["production", production, "denied"], ["system", "kube-system", "denied"],
-	] as const) {
-		for (const verb of expectation === "denied" ? ["patch", "update", "delete"] : ["patch"]) {
-			checks.push([scope, { namespace, group: "apps", resource, name, verb }, expectation]);
+function accessChecks(id: PreviewSlot, slot: string) {
+	const checks: Check[] = [];
+	for (const [resource, name] of [...previewDeployments.map(name => ["deployments", name]), ["statefulsets", "agent-infra-postgres"]]) {
+		for (const [scope, namespace, expectation] of [
+			["slot", slot, "allowed"], ["production", production, "denied"], ["system", "kube-system", "denied"],
+		] as const) {
+			for (const verb of expectation === "denied" ? ["patch", "update", "delete"] : ["patch"]) {
+				checks.push([scope, { namespace, group: "apps", resource, name, verb }, expectation]);
+			}
 		}
 	}
-}
-checks.push(
-	["slot", { group: "", resource: "namespaces", name: slot, verb: "get" }, "allowed"],
-	["slot-backup", { namespace: control, group: "", resource: "secrets", name: backup, verb: "get" }, "allowed"],
-	["slot-backup", { namespace: control, group: "", resource: "secrets", name: backup, verb: "update" }, "allowed"],
-	["other-backup", { namespace: control, group: "", resource: "secrets", name: "unrelated-input", verb: "update" }, "denied"],
-	["slot-input", { namespace: control, group: "", resource: "secrets", name: "p1-deploy-input", verb: "get" }, "allowed"],
-	["slot-input", { namespace: control, group: "", resource: "secrets", name: "p1-deploy-input", verb: "patch" }, "denied"],
-	["repository-credentials", { namespace: control, group: "", resource: "secrets", name: "p1-input-source", verb: "get" }, "denied"],
-	["control", { namespace: control, group: "", resource: "secrets", verb: "list" }, "denied"],
-	["production", { namespace: production, group: "", resource: "secrets", verb: "create" }, "denied"],
-	["production-credentials", { namespace: credentials, group: "", resource: "secrets", name: "production-deployer", verb: "get" }, "denied"],
-	["production-credentials", { namespace: credentials, group: "", resource: "secrets", name: "production-secret-baseline", verb: "get" }, "denied"],
-	["production-credentials", { namespace: credentials, group: "", resource: "secrets", verb: "list" }, "denied"],
-	["production-credentials", { namespace: credentials, group: "", resource: "secrets", verb: "watch" }, "denied"],
-	["production-authority", { namespace: credentials, group: "", resource: "serviceaccounts", name: "production-deployer", verb: "impersonate" }, "denied"],
-	["production-authority", { namespace: credentials, group: "", resource: "serviceaccounts", name: "production-deployer", subresource: "token", verb: "create" }, "denied"],
-	["cluster", { group: "", resource: "namespaces", name: production, verb: "delete" }, "denied"],
-	["cluster", { group: "", resource: "nodes", verb: "patch" }, "denied"],
-	["cluster", { group: "rbac.authorization.k8s.io", resource: "clusterrolebindings", verb: "create" }, "denied"],
-);
+	checks.push(
+		["slot", { group: "", resource: "namespaces", name: slot, verb: "get" }, "allowed"],
+		["slot-backup", { namespace: control, group: "", resource: "secrets", name: id + "-certificate-backup", verb: "get" }, "allowed"],
+		["slot-backup", { namespace: control, group: "", resource: "secrets", name: id + "-certificate-backup", verb: "update" }, "allowed"],
+		["other-backup", { namespace: control, group: "", resource: "secrets", name: "unrelated-input", verb: "update" }, "denied"],
+		["slot-input", { namespace: control, group: "", resource: "secrets", name: id + "-deploy-input", verb: "get" }, "allowed"],
+		["slot-input", { namespace: control, group: "", resource: "secrets", name: id + "-deploy-input", verb: "patch" }, "denied"],
+		["repository-credentials", { namespace: control, group: "", resource: "secrets", name: id + "-input-source", verb: "get" }, "denied"],
+		["control", { namespace: control, group: "", resource: "secrets", verb: "list" }, "denied"],
+		["production", { namespace: production, group: "", resource: "secrets", verb: "create" }, "denied"],
+		["production-credentials", { namespace: credentials, group: "", resource: "secrets", name: "production-deployer", verb: "get" }, "denied"],
+		["production-credentials", { namespace: credentials, group: "", resource: "secrets", name: "production-secret-baseline", verb: "get" }, "denied"],
+		["production-credentials", { namespace: credentials, group: "", resource: "secrets", verb: "list" }, "denied"],
+		["production-credentials", { namespace: credentials, group: "", resource: "secrets", verb: "watch" }, "denied"],
+		["production-authority", { namespace: credentials, group: "", resource: "serviceaccounts", name: "production-deployer", verb: "impersonate" }, "denied"],
+		["production-authority", { namespace: credentials, group: "", resource: "serviceaccounts", name: "production-deployer", subresource: "token", verb: "create" }, "denied"],
+		["cluster", { group: "", resource: "namespaces", name: production, verb: "delete" }, "denied"],
+		["cluster", { group: "", resource: "nodes", verb: "patch" }, "denied"],
+		["cluster", { group: "rbac.authorization.k8s.io", resource: "clusterrolebindings", verb: "create" }, "denied"],
+	);
 
-export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv) {
+	return checks;
+}
+
+export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv, id: PreviewSlot = "p1") {
+	const slot = "agent-infra-preview-" + id;
 	const repository = env.GITHUB_REPOSITORY, ownerId = env.GITHUB_REPOSITORY_OWNER_ID, repositoryId = env.GITHUB_REPOSITORY_ID;
 	const executorSha = env.GITHUB_SHA, runId = env.GITHUB_RUN_ID, attempt = env.GITHUB_RUN_ATTEMPT;
 	const positiveInteger = /^[1-9]\d{0,19}$/u;
@@ -79,7 +83,7 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv) {
 		return uid;
 	}
 	const uid = readSlotUid();
-	const decisions = checks.map(([scope, attributes, presentExpectation]) => {
+	const decisions = accessChecks(id, slot).map(([scope, attributes, presentExpectation]) => {
 		const expected = !uid && scope === "slot" && attributes.group === "apps" ? "denied" : presentExpectation;
 		let outcome: Outcome = "error";
 		try {
@@ -93,5 +97,5 @@ export function reviewPreviewAccess(config: string, env: NodeJS.ProcessEnv) {
 		return { scope, verb: attributes.verb, resource, name: attributes.name, expected, outcome };
 	});
 	if (readSlotUid() !== uid) throw new Error("PREVIEW_ACCESS_SLOT_CHANGED");
-	return { slot: "p1", identity: "preview", slotState: uid ? "present" : "empty", executorSha, runId, attempt, passed: decisions.every(check => check.expected === check.outcome), checks: decisions };
+	return { slot: id, identity: "preview", slotState: uid ? "present" : "empty", executorSha, runId, attempt, passed: decisions.every(check => check.expected === check.outcome), checks: decisions };
 }
