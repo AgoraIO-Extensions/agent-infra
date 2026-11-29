@@ -480,6 +480,7 @@ describe("AgentConfigurationScreen", () => {
 			authorization: <section data-slot="form-section">授权控制</section>,
 			defaultRelayKeyActions: {
 				check: vi.fn(),
+				clearKey: vi.fn(),
 				replaceKey: vi.fn(),
 				replaceKeyWithModels: vi.fn(),
 			},
@@ -1435,6 +1436,7 @@ describe("Agent default Relay Key (G-08, G-09)", () => {
 				keyVersion: 3,
 				candidates: savedCandidates,
 			})),
+			clearKey: vi.fn(async () => {}),
 			replaceKey: vi.fn(async () => ({ ...keyState, keyVersion: 4 })),
 			replaceKeyWithModels: vi.fn(async () => keyedAgent),
 			...actions,
@@ -1450,6 +1452,18 @@ describe("Agent default Relay Key (G-08, G-09)", () => {
 		screen.getByRole("region", { name: "Agent 默认 Relay Key" });
 	const replaceButton = () =>
 		within(section()).getByRole("button", { name: "替换默认 Key" });
+	it("clears the Agent override using the observed configuration and Key revisions", async () => {
+		const { actions } = renderKey();
+		fireEvent.click(
+			within(section()).getByRole("button", { name: "清除手动覆盖" }),
+		);
+		await screen.findByText("已清除 Agent 默认 Key 覆盖");
+		expect(actions.clearKey).toHaveBeenCalledExactlyOnceWith({
+			configurationRevision: 7,
+			expectedVersion: 3,
+		});
+		expect(actions.replaceKey).not.toHaveBeenCalled();
+	});
 	async function openKeyDialog() {
 		replaceButton().focus();
 		fireEvent.click(replaceButton());
@@ -1510,7 +1524,7 @@ describe("Agent default Relay Key (G-08, G-09)", () => {
 		const region = section();
 		expect(
 			within(region).getByText(
-				"供 API、评测和后台任务使用；Web 对话和企微继续使用个人 Key。",
+				"供应用 API 和评测使用；Web 对话、企微和个人 API 使用个人 Key。",
 			),
 		).toBeTruthy();
 		expect(within(region).getByText("已设置").className).toContain(

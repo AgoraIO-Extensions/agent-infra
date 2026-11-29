@@ -337,6 +337,55 @@ describe("existing Agent default Relay Key HTTP and original PostgreSQL authorit
 		expect(state.headers.get("cache-control")).toBe("no-store");
 		expect(await state.text()).not.toContain(key);
 	});
+	it("allows the current Owner to clear only the observed manual version and retains its historical ciphertext", async () => {
+		expect((await request("PUT", command())).status).toBe(200);
+		const clear = { configurationRevision: 7, expectedVersion: 1 };
+		expect((await request("DELETE", clear, "other")).status).toBe(404);
+		expect(
+			(await request("DELETE", clear, "owner_01", "", "agent_other")).status,
+		).toBe(404);
+		expect(
+			(await request("DELETE", { ...clear, subjectId: "owner_01" })).status,
+		).toBe(400);
+		expect(
+			(await request("DELETE", { ...clear, configurationRevision: 6 })).status,
+		).toBe(409);
+		expect(
+			(await request("DELETE", { ...clear, expectedVersion: 2 })).status,
+		).toBe(409);
+		expect(await (await request("GET")).json()).toMatchObject({
+			isSet: true,
+			keyVersion: 1,
+		});
+		const result = await request("DELETE", clear);
+		expect(result.status).toBe(200);
+		expect(await result.json()).toEqual({
+			schemaVersion: 1,
+			configurationRevision: 7,
+			isSet: false,
+			keyVersion: null,
+		});
+		expect(await (await request("GET")).json()).toMatchObject({
+			isSet: false,
+			keyVersion: null,
+		});
+		expect((await request("DELETE", clear)).status).toBe(409);
+		expect(
+			await sql`select key_version from platform.relay_key_versions where purpose = 'agent-default' and subject_id = 'agent_01'`,
+		).toHaveLength(1);
+		expect(
+			await (await request("PUT", command(null, key2))).json(),
+		).toMatchObject({ isSet: true, keyVersion: 2 });
+		expect(
+			await sql`select actor_id, target_id, details from platform.audit_events where action = 'relay_key.agent_default.revoke' and outcome = 'succeeded'`,
+		).toMatchObject([
+			{
+				actor_id: "owner_01",
+				target_id: "agent_01",
+				details: { previousVersion: 1, keyVersion: null },
+			},
+		]);
+	});
 	it("does not reuse preview acceptance after Relay visibility changes", async () => {
 		expect(
 			(

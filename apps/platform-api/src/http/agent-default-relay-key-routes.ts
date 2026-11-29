@@ -6,6 +6,7 @@ import {
 	AgentDefaultRelayKeyStateV1Schema,
 	AgentDefaultRelayKeyCandidatesRequestV1Schema as candidates,
 	AgentDefaultRelayKeyReplaceRequestV1Schema as replace,
+	AgentDefaultRelayKeyRevokeRequestV1Schema as revoke,
 } from "@agent-infra/contracts/pilot";
 import {
 	type RuntimeSavedKeyCandidatesRequestV1,
@@ -63,7 +64,12 @@ export function registerAgentDefaultRelayKeyRoutes(
 	}
 	async function handle(
 		context: Context,
-		operation: "read" | "replace" | "candidates" | "read-saved-candidates",
+		operation:
+			| "read"
+			| "replace"
+			| "revoke"
+			| "candidates"
+			| "read-saved-candidates",
 		display = false,
 	) {
 		const request = context.req.raw;
@@ -94,6 +100,14 @@ export function registerAgentDefaultRelayKeyRoutes(
 				return context.json(
 					AgentDefaultRelayKeyStateV1Schema.parse(
 						await dependencies.keys.current(trusted),
+					),
+				);
+			}
+			if (operation === "revoke") {
+				const { value } = await parseJson(request, revoke, metadata.traceId);
+				return context.json(
+					AgentDefaultRelayKeyStateV1Schema.parse(
+						await dependencies.keys.revoke(trusted, value),
 					),
 				);
 			}
@@ -197,6 +211,9 @@ export function registerAgentDefaultRelayKeyRoutes(
 	);
 	app.get("/api/v2/agents/:agentId/default-relay-key/candidates", (c) =>
 		handle(c, "read-saved-candidates"),
+	);
+	app.delete("/api/v2/agents/:agentId/default-relay-key", (c) =>
+		handle(c, "revoke"),
 	);
 	app.put("/api/v2/agents/:agentId/default-relay-key", (c) =>
 		handle(c, "replace"),

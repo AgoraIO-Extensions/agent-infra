@@ -6021,6 +6021,70 @@ export type GetAgentCreationFailureV1Responses = {
 
 export type GetAgentCreationFailureV1Response = GetAgentCreationFailureV1Responses[keyof GetAgentCreationFailureV1Responses];
 
+export type RevokeAgentDefaultRelayKeyV2Data = {
+    body: {
+        configurationRevision: number;
+        expectedVersion: number;
+    };
+    path: {
+        agentId: string;
+    };
+    query?: never;
+    url: '/api/v2/agents/{agentId}/default-relay-key';
+};
+
+export type RevokeAgentDefaultRelayKeyV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type RevokeAgentDefaultRelayKeyV2Error = RevokeAgentDefaultRelayKeyV2Errors[keyof RevokeAgentDefaultRelayKeyV2Errors];
+
+export type RevokeAgentDefaultRelayKeyV2Responses = {
+    /**
+     * Committed Key state
+     */
+    200: {
+        configurationRevision: number;
+        isSet: false;
+        keyVersion: null;
+        schemaVersion: 1;
+    } | {
+        configurationRevision: number;
+        isSet: true;
+        keyVersion: number;
+        schemaVersion: 1;
+    };
+};
+
+export type RevokeAgentDefaultRelayKeyV2Response = RevokeAgentDefaultRelayKeyV2Responses[keyof RevokeAgentDefaultRelayKeyV2Responses];
+
 export type GetAgentDefaultRelayKeyV2Data = {
     body?: never;
     path: {

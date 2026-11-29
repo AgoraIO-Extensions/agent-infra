@@ -182,6 +182,7 @@ function AgentConfigurationWorkflowContent({
 			defaultRelayKeyActions={{
 				check: submission.checkDefaultRelayKey,
 				replaceKey: submission.replaceDefaultRelayKey,
+				clearKey: submission.clearDefaultRelayKey,
 				replaceKeyWithModels: submission.replaceDefaultRelayKeyWithModels,
 			}}
 			defaultRelayKeyManaged={defaultRelayKeyManaged}

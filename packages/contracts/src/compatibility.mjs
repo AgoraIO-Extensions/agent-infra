@@ -5333,6 +5333,21 @@ function isAgentDefaultRelayKeyInputOpenApiAddition(previous, current) {
 }
 
 // #1260 admits only these exact session-bound default Key operations.
+function isAgentDefaultRelayClearOpenApiAddition(previous, current) {
+	const path = "/api/v2/agents/{agentId}/default-relay-key";
+	const operation = current.paths?.[path]?.delete;
+	if (
+		!operation ||
+		previous.paths?.[path]?.delete !== undefined ||
+		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
+			"de93aafd4d934eb07e3716b1d53b969d1d57aaf1faf8008003e2cd4185d07e9f"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path].delete;
+	return findBreakingChanges(previous, normalized).length === 0;
+}
+
 function isAgentDefaultRelayKeyV2OpenApiAddition(previous, current) {
 	const paths = [
 		"/api/v2/agents/{agentId}/default-relay-key",
@@ -8775,6 +8790,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isPersonalApiAgentReadAuditOpenApiAddition(previous, current) &&
 			!isPersonalRelayKeyAuditOpenApiAddition(previous, current) &&
 			!isPersonalRelayKeyV2OpenApiAddition(previous, current) &&
+			!isAgentDefaultRelayClearOpenApiAddition(previous, current) &&
 			!isAgentDefaultRelayKeyV2OpenApiAddition(previous, current) &&
 			!isApplicationDefaultRelayKeyV2OpenApiAddition(previous, current) &&
 			!isKeylessModelReplacementOpenApiAddition(previous, current) &&

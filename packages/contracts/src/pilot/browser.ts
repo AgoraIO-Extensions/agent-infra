@@ -43,6 +43,7 @@ import {
 	AgentDefaultRelayKeyCandidatesV1Schema,
 	AgentDefaultRelayKeyDisplayCandidatesV2Schema,
 	AgentDefaultRelayKeyReplaceRequestV1Schema,
+	AgentDefaultRelayKeyRevokeRequestV1Schema,
 	AgentDefaultRelayKeySavedCandidatesV1Schema,
 	AgentDefaultRelayKeySavedDisplayCandidatesV2Schema,
 	AgentDefaultRelayKeyStateV1Schema,
@@ -2854,6 +2855,22 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 		},
 	},
 	"/api/v2/agents/{agentId}/default-relay-key": {
+		delete: {
+			operationId: "revokeAgentDefaultRelayKeyV2",
+			summary: "Clear the Agent's manual default Relay Key override",
+			security: personalCredentialSecurity,
+			requestParams: { path: agentPath },
+			requestBody: requiredJsonRequestBody(
+				AgentDefaultRelayKeyRevokeRequestV1Schema,
+			),
+			responses: {
+				"200": jsonResponse(
+					"Committed Key state",
+					AgentDefaultRelayKeyStateV1Schema,
+				),
+				...errorResponses,
+			},
+		},
 		get: {
 			operationId: "getAgentDefaultRelayKeyV2",
 			summary: "Read current Owner Agent default Relay Key state",

@@ -11,6 +11,7 @@ import postgres from "./observed-postgres.js";
 import {
 	currentRelayKeyVersionInTransaction,
 	replaceRelayKeyVersionInTransaction,
+	revokeCurrentRelayKeyInTransaction,
 } from "./relay-key-versions.js";
 
 async function audit(
@@ -80,6 +81,15 @@ function operations(
 				encrypt: (binding) => encrypt({ ...binding, purpose: "agent-default" }),
 			});
 			return result.outcome === "replaced" ? result.binding.keyVersion : null;
+		},
+		async revoke(agentId, expectedVersion) {
+			return (
+				(await revokeCurrentRelayKeyInTransaction(sql, {
+					purpose: "agent-default",
+					subjectId: agentId,
+					expectedCurrentVersion: expectedVersion,
+				})) === "revoked"
+			);
 		},
 		audit: (event) => audit(sql, event),
 	};
