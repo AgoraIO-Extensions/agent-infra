@@ -261,11 +261,36 @@ export function createPiWorkspaceTools(
 				exists,
 				stat: async (path) => {
 					await guardListing(path);
-					return stat(path);
+					const parts = directories(path);
+					const entry = parts.pop();
+					const parent = await openWorkspaceDirectory(
+						workspace,
+						parts,
+						Number.POSITIVE_INFINITY,
+					);
+					try {
+						const info = entry
+							? await lstat(join(sandboxDirectoryPath(parent), entry))
+							: await parent.handle.stat();
+						if (!info.isDirectory() && !info.isFile())
+							throw new Error("RUNTIME_WORKSPACE_ACCESS_DENIED");
+						return info;
+					} finally {
+						await parent.handle.close();
+					}
 				},
 				readdir: async (path) => {
 					await guardListing(path);
-					return readdir(path);
+					const directory = await openWorkspaceDirectory(
+						workspace,
+						directories(path),
+						Number.POSITIVE_INFINITY,
+					);
+					try {
+						return await readdir(sandboxDirectoryPath(directory));
+					} finally {
+						await directory.handle.close();
+					}
 				},
 			},
 		}),

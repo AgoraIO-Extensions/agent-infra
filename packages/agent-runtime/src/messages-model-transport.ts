@@ -63,10 +63,6 @@ export interface RuntimeMessagesTransportOptions {
 	readonly piAutoCompaction?: true;
 	readonly openCodeSkills?: {
 		readonly folders: readonly string[];
-		commitMutation?(
-			id: string,
-			bytes: AsyncIterable<Uint8Array>,
-		): Promise<void>;
 		verifySources(): Promise<void>;
 		revalidate(): void;
 	};
@@ -208,9 +204,8 @@ export async function openRuntimeMessagesTransport(
 		options.piWorkspaceRead
 			? new Set([
 					...(options.permittedClientTools ?? []),
-					...((options.piWorkspaceRead && options.piWorkspaceFiles) ||
-					options.openCodeSkills?.commitMutation
-						? ["write", "edit"]
+					...(options.piWorkspaceRead && options.piWorkspaceFiles
+						? ["write", "edit", "ls"]
 						: []),
 					...(options.piSkills ||
 					options.piWorkspaceRead ||
@@ -238,11 +233,6 @@ export async function openRuntimeMessagesTransport(
 					: options.client === "opencode" && request.url === "/opencode/skills"
 						? options.openCodeSkills?.folders
 						: undefined;
-			const mutation =
-				options.client === "opencode" &&
-				request.url === "/opencode/workspace-commit"
-					? options.openCodeSkills?.commitMutation
-					: undefined;
 			const skillReader =
 				options.client === "pi" && request.url === "/pi/skill-read"
 					? options.piSkills?.read
@@ -256,7 +246,6 @@ export async function openRuntimeMessagesTransport(
 					: request.headers.authorization !== `Bearer ${token}`) ||
 				(!skillList &&
 					!skillReader &&
-					!mutation &&
 					![
 						"/v1/messages",
 						"/v1/messages?beta=true",
@@ -286,11 +275,7 @@ export async function openRuntimeMessagesTransport(
 			let diagnosticReceipt: RuntimeMessagesDiagnosticReceipt | undefined;
 			const bindDiagnostic = () => {
 				try {
-					if (
-						!skillReader &&
-						!mutation &&
-						!request.url?.includes("/count_tokens")
-					)
+					if (!skillReader && !request.url?.includes("/count_tokens"))
 						diagnosticReceipt = options.openDiagnosticReceipt?.();
 				} catch {
 					// Diagnostics cannot authorize, retry, or fail a model request.
@@ -355,14 +340,6 @@ export async function openRuntimeMessagesTransport(
 				};
 			};
 			try {
-				if (mutation) {
-					assertOpen();
-					const call = request.headers["x-agent-infra-tool-call"];
-					if (typeof call !== "string" || !call) throw new Error();
-					await mutation(decodeURIComponent(call), request);
-					response.writeHead(204, { "cache-control": "no-store" }).end();
-					return;
-				}
 				const chunks: Buffer[] = [];
 				let size = 0;
 				for await (const chunk of request) {
@@ -661,7 +638,7 @@ export async function openRuntimeMessagesTransport(
 					},
 				);
 			} catch {
-				if (skillReader || mutation) {
+				if (skillReader) {
 					if (response.headersSent) response.destroy();
 					else reject(response, 403);
 					return;

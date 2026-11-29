@@ -1289,19 +1289,27 @@ export function validateNetworkPolicyEnforcementV1({
 
 	const candidates = eciCandidateNodesV1(observed.nodes ?? [], evidence.placement.architecture);
 	if (maintenanceAcsNetworkEvidence !== undefined) {
-		let sample;
-		try { sample = verifiedMaintenanceAcsSampleV1(maintenanceAcsNetworkEvidence, now); }
-		catch { fail("MAINTENANCE_ISOLATION_UNPROVEN"); }
-		const proof = maintenanceAcsNetworkEvidence;
+		const proofs = Array.isArray(maintenanceAcsNetworkEvidence) ? maintenanceAcsNetworkEvidence : [maintenanceAcsNetworkEvidence];
+		if (!proofs.length) fail("MAINTENANCE_ISOLATION_UNPROVEN");
+		const nodes = new Set();
+		const maintenancePods = new Set();
 		const worker = rendered.worker.spec.template.spec.containers.find(c => c.name === "platform-worker");
 		const env = name => worker?.env?.find(e => e.name === name)?.value;
-		if (rendered.computes.agent !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
-			proof.namespace !== observed.namespace.name || proof.observation.namespaceUid !== observed.namespace.uid ||
-			proof.workerServiceAccountUid !== observed.maintenanceWorkerServiceAccountUid ||
-			!env("PLATFORM_MAINTENANCE_TOKEN_FILE") || proof.release !== env("PLATFORM_MAINTENANCE_RELEASE") || proof.image !== env("PLATFORM_MAINTENANCE_IMAGE") ||
-			!candidates.some(node => node.metadata.name === sample.node &&
-				node.metadata.uid === proof.nodeUid && !node.metadata.deletionTimestamp))
-			fail("MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+		for (const proof of proofs) {
+			let sample;
+			try { sample = verifiedMaintenanceAcsSampleV1(proof, now); }
+			catch { fail("MAINTENANCE_ISOLATION_UNPROVEN"); }
+			if (nodes.has(sample.node) || maintenancePods.has(sample.uid)) fail("MAINTENANCE_ISOLATION_UNPROVEN");
+			nodes.add(sample.node);
+			maintenancePods.add(sample.uid);
+			if (rendered.computes.agent !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
+				proof.namespace !== observed.namespace.name || proof.observation.namespaceUid !== observed.namespace.uid ||
+				proof.workerServiceAccountUid !== observed.maintenanceWorkerServiceAccountUid ||
+				!env("PLATFORM_MAINTENANCE_TOKEN_FILE") || proof.release !== env("PLATFORM_MAINTENANCE_RELEASE") || proof.image !== env("PLATFORM_MAINTENANCE_IMAGE") ||
+				!candidates.some(node => node.metadata.name === sample.node &&
+					node.metadata.uid === proof.nodeUid && !node.metadata.deletionTimestamp))
+				fail("MAINTENANCE_ISOLATION_SCOPE_MISMATCH");
+		}
 	}
 
 	if (candidates.length === 0) fail("NO_CANDIDATE_NODE");

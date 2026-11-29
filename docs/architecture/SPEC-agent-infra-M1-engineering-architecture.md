@@ -1279,7 +1279,7 @@ Platform DB 保存 Agent 与维护目录的归属，持久存储保存文件。W
 
 ACS 可先准备维护 Pod。开放交互前，受信部署须在同集群、同工作负载命名空间、发布、镜像与节点上，用真实维护角色及其双向默认拒绝策略验证入站、出站均受控。
 每个方向对同一来源、目的及端口取得可达、阻断、恢复可达的结果，撤回临时放行后复核原策略。部署私有输入提供限期有效的观测，预检核对集群、命名空间和节点 UID。
-连接时 Worker 复核本部署 ServiceAccount、当前维护实例、镜像与有效策略。符合相同条件的新 Pod 可复用该部署观测。输入与回读字段见 [ACK Runtime 隔离预检](../../deploy/ack/RUNTIME-PREFLIGHT.md)。
+连接时 Worker 复核本部署 ServiceAccount、当前维护实例、镜像与有效策略。部署可为多个候选节点分别取证。新 Pod 只复用实际调度节点的有效观测。输入与回读字段见 [ACK Runtime 隔离预检](../../deploy/ack/RUNTIME-PREFLIGHT.md)。
 
 SSH 和浏览器终端由平台入口核验身份后接入同一 Agent 的维护 Shell。集群凭据留在 Worker 边界。
 终端后端优先评估固定版本 Paseo 的工作区伪终端（PTY）。`@getpaseo/client@0.17.4` 可创建终端，公开句柄支持输入、按键及抓取屏幕，缺少实时输出订阅和运行中调整窗口大小的方法。
@@ -4811,6 +4811,7 @@ Web 与托管渠道的执行失败按下表归入渠道无关的用户可见分�
 
 原生本地工具事实使用 `executionBoundary: sandbox-local` 标明观察来源；该字段不是授权。只允许
 已验证标准模板的固定本地工具标识，由 Worker 根据当前受权 Workload 的模板来源核对后保存；
+Pi 的显式 Paseo 绑定用 `List` 记录本会话工作区的原生目录列举；
 自定义 Agent、模型、MCP、Browser、Connection 和平台文件发布不得使用该标记，也不得同时携带
 RPC 请求、Connection 或 Browser 绑定。此类事实从真实开始观察或已确认执行的终态回报进入
 `started -> completed/failed/unknown`，不补造 intent；缺失的开始时间与耗时不填零。既有未带标记的

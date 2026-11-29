@@ -308,6 +308,32 @@ test("maintenance admission requires the measured deployment's cluster, namespac
 		],
 	);
 	assert.equal(run(f).status, "passed");
+	const second = structuredClone(sample);
+	second.nodeUid = f.observed.nodes[1].metadata.uid;
+	second.observation.pods[0].uid = uid(85);
+	second.observation.pods[0].compute = "acs-secondnode";
+	second.observation.pods[0].node = f.observed.nodes[1].metadata.name;
+	assert.equal(
+		run({ ...f, maintenanceAcsNetworkEvidence: [sample, second] }).status,
+		"passed",
+	);
+	for (const proofs of [[], [sample, sample]]) {
+		rejects(
+			{ ...f, maintenanceAcsNetworkEvidence: proofs },
+			"MAINTENANCE_ISOLATION_UNPROVEN",
+		);
+	}
+	const reusedPod = structuredClone(second);
+	reusedPod.observation.pods[0].uid = sample.observation.pods[0].uid;
+	rejects(
+		{ ...f, maintenanceAcsNetworkEvidence: [sample, reusedPod] },
+		"MAINTENANCE_ISOLATION_UNPROVEN",
+	);
+	const wrongNode = { ...second, nodeUid: uid(82) };
+	rejects(
+		{ ...f, maintenanceAcsNetworkEvidence: [sample, wrongNode] },
+		"MAINTENANCE_ISOLATION_SCOPE_MISMATCH",
+	);
 	for (const change of [
 		(v) => (v.clusterUid = uid(80)),
 		(v) => (v.observation.namespaceUid = uid(80)),
