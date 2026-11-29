@@ -250,9 +250,14 @@ async function readIdempotency(
 	return row;
 }
 
+const projectedServiceAvailability = sql<
+	AgentManagementStateV1["serviceAvailability"]
+>`case when ${agentApplications.serviceAvailability}='ready' and ${managedRegistrationPending(agentApplications.agentId)} then 'updating' else ${agentApplications.serviceAvailability} end`;
+
 export async function readAgentManagementState(
 	database: PostgresJsDatabase | Transaction,
 	agentId: string,
+	view: "authority" | "presentation" = "authority",
 ): Promise<AgentManagementStateV1 | undefined> {
 	const [application] = await database
 		.select({
@@ -267,7 +272,10 @@ export async function readAgentManagementState(
 			revision: agentApplications.managementRevision,
 			approvalRevision: agentApplications.approvalRevision,
 			decisionReason: agentApplications.decisionReason,
-			serviceAvailability: agentApplications.serviceAvailability,
+			serviceAvailability:
+				view === "presentation"
+					? projectedServiceAvailability
+					: agentApplications.serviceAvailability,
 			desiredState: agentApplications.desiredState,
 			workloadRevision: agentApplications.workloadRevision,
 			fence: agentApplications.fence,
@@ -2095,7 +2103,7 @@ const applicationSelection = {
 	status: agentApplications.status,
 	revision: agentApplications.managementRevision,
 	approvalRevision: agentApplications.approvalRevision,
-	serviceAvailability: agentApplications.serviceAvailability,
+	serviceAvailability: projectedServiceAvailability,
 	desiredState: agentApplications.desiredState,
 	workloadRevision: agentApplications.workloadRevision,
 	fence: agentApplications.fence,
@@ -2150,9 +2158,7 @@ const agentSelection = {
 	revision: agentApplications.managementRevision,
 	approvalRevision: agentApplications.approvalRevision,
 	decisionReason: agentApplications.decisionReason,
-	serviceAvailability: sql<
-		AgentManagementStateV1["serviceAvailability"]
-	>`case when ${agentApplications.serviceAvailability}='ready' and ${managedRegistrationPending(agentApplications.agentId)} then 'updating' else ${agentApplications.serviceAvailability} end`,
+	serviceAvailability: projectedServiceAvailability,
 	desiredState: agentApplications.desiredState,
 	workloadRevision: agentApplications.workloadRevision,
 	fence: agentApplications.fence,

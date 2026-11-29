@@ -76,6 +76,7 @@ export function createDeploymentPresentation(input: {
 		const actor = apiUser ?? identity;
 		if (!actor) throw new HttpProtocolError("RESOURCE_UNAVAILABLE", traceId);
 		const runtime = await input.configurationQuery.readRuntimePresentation({
+			managementView: "presentation",
 			agentId,
 			actorId: actor.userId,
 			organizationIds: actor.organizationIds,

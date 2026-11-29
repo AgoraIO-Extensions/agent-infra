@@ -3634,6 +3634,12 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					return { expected, kind, name, current };
 				}),
 			);
+			if (purpose === "business")
+				await assertEgressIsolation(
+					allocation,
+					expectedResources,
+					observed.find(({ kind }) => kind === "Pod")?.current,
+				);
 			if (operation === "recover-original") {
 				// Reconstruct the original Pod spec only when the recorded Pod still exists.
 				// Core Sandbox podTemplate and every other field retain their strict checks.

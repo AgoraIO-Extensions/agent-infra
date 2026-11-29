@@ -899,6 +899,7 @@ it("keeps personal API presentation separate from browser identity and custom We
 	);
 	expect(resolve).not.toHaveBeenCalled();
 	expect(readRuntimePresentation).toHaveBeenCalledWith({
+		managementView: "presentation",
 		agentId: "agent_01",
 		actorId: apiUser.userId,
 		accountStatus: apiUser.accountStatus,

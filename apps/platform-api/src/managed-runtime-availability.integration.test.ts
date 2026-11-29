@@ -23,6 +23,9 @@ import { openPostgresWorkloadReconciliationStoreV1 } from "../../../packages/pla
 import { workloadDesiredFixture } from "../../platform-worker/src/kubernetes.fixture.ts";
 import { createPlatformApp } from "./app.ts";
 import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.ts";
+import { createDeploymentIdentityScope } from "./deployment-identity.ts";
+import { createDeploymentPresentation } from "./deployment-presentation.ts";
+import type { IdentityAdapter } from "./http/identity.ts";
 
 const agentId = "managed-availability";
 const material = `papi_${"M".repeat(43)}`;
@@ -97,39 +100,42 @@ beforeAll(async () => {
 	const unused = async (): Promise<never> => {
 		throw new Error("Unused admission dependency");
 	};
+	const identity: IdentityAdapter = {
+		resolve: async (request) =>
+			request.headers.get("Cookie") === "session=administrator"
+				? {
+						schemaVersion: 1,
+						userId: "admin",
+						displayName: "Administrator",
+						accountStatus: "active",
+						organizationIds: [],
+						roles: ["system_admin"],
+						authorizationRevision: "admin-1",
+					}
+				: null,
+		resolveUser: async (userId: string) => ({
+			schemaVersion: 1,
+			userId,
+			accountStatus: "active",
+			organizationIds: [],
+			authorizationRevision: "user-1",
+		}),
+		hydrateUsers: async (ids) =>
+			ids.map((userId) => ({
+				userId,
+				displayName: userId,
+				roles: ["employee"],
+			})),
+	};
+	const identityScope = createDeploymentIdentityScope(identity);
 	assembly = assemblePlatformApi({
 		...database,
 		taskAdmissionPolicy: {
 			maximumWaitingTasksPerAgent: 5,
 			waitingTimeoutMs: 60000,
 		},
-		identity: {
-			resolve: async (request) =>
-				request.headers.get("Cookie") === "session=administrator"
-					? {
-							schemaVersion: 1,
-							userId: "admin",
-							displayName: "Administrator",
-							accountStatus: "active",
-							organizationIds: [],
-							roles: ["system_admin"],
-							authorizationRevision: "admin-1",
-						}
-					: null,
-			resolveUser: async (userId: string) => ({
-				schemaVersion: 1,
-				userId,
-				accountStatus: "active",
-				organizationIds: [],
-				authorizationRevision: "user-1",
-			}),
-			hydrateUsers: async (ids) =>
-				ids.map((userId) => ({
-					userId,
-					displayName: userId,
-					roles: ["employee"],
-				})),
-		},
+		identity,
+		requestScope: identityScope.requestScope,
 		admissions: {
 			authorizationAdmission: { authorize: unused },
 			imageAdmission: { admitImage: unused },
@@ -140,7 +146,23 @@ beforeAll(async () => {
 		allocateApplicationIds: unused,
 		prepareApplicationSecrets: unused,
 		prepareConfigurationSecrets: unused,
-		presentAgent: unused,
+		presentAgent: {
+			create: ({ configurationQuery }) =>
+				createDeploymentPresentation({
+					identityScope,
+					configurationQuery,
+					resourceProfile: {
+						profileId: "small",
+						displayName: "Small",
+						estimatedResources: {
+							cpuMillicores: 100,
+							memoryMiB: 128,
+							storageGiB: 1,
+						},
+					},
+					imageRepository: "registry.example.test/agents",
+				}),
+		},
 	});
 	app = createPlatformApp(assembly.dependencies);
 }, 120000);
@@ -330,4 +352,26 @@ it("holds dispatch and reports updating when a ready monitor loses the verified 
 		status: "available",
 		serviceAvailability: "ready",
 	});
+});
+
+it("shows the registered availability in the Agent list and detail", async () => {
+	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${agentId},'user','admin')`;
+	async function expectAvailability(value: string) {
+		const list = await request("/api/v2/agents", undefined, true);
+		const detail = await request(`/api/v2/agents/${agentId}`, undefined, true);
+		const expected = { agentId, serviceAvailability: value };
+		expect({ status: list.status, body: await list.json() }).toMatchObject({
+			status: 200,
+			body: { items: [expected] },
+		});
+		expect({ status: detail.status, body: await detail.json() }).toMatchObject({
+			status: 200,
+			body: expected,
+		});
+	}
+	await expectAvailability("ready");
+	await sql`update platform.workload_reconciliations set registered_pod_uid = null where agent_id = ${agentId}`;
+	await expectAvailability("updating");
+	await sql`update platform.workload_reconciliations set registered_pod_uid = 'replacement-pod' where agent_id = ${agentId}`;
+	await expectAvailability("ready");
 });

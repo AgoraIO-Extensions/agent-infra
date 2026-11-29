@@ -158,6 +158,8 @@ export interface AgentRuntimePresentationQueryInputV1 {
 	readonly intent?: "discover" | "api_metadata";
 	/** Resolved by the authenticated Platform identity adapter; never inferred from ownership. */
 	readonly accountStatus: "active" | "disabled" | "revoked";
+	/** Management list and detail include pending Runtime registration in availability. */
+	readonly managementView?: "presentation";
 	readonly expected: AgentRuntimePresentationExpectationV1;
 }
 
@@ -843,6 +845,7 @@ export class PostgresAgentConfigurationQueryV1 {
 					const management = await readAgentManagementState(
 						transaction,
 						input.agentId,
+						input.managementView,
 					);
 					if (!management) return { outcome: "unavailable" };
 					const apiMetadata = apiMetadataRequested
