@@ -120,9 +120,9 @@ export const wecomConversationRotations = platformSchema.table(
 			.notNull()
 			.references(() => agents.id),
 		rotation: integer("rotation").notNull(),
-		predecessorExecutionId: text("predecessor_execution_id"),
 		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 		updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+		predecessorExecutionId: text("predecessor_execution_id"),
 	},
 	(table) => [
 		check(
@@ -136,13 +136,16 @@ export const wecomConversationRotations = platformSchema.table(
 export const wecomConversationPredecessors = platformSchema.table(
 	"wecom_conversation_predecessors",
 	{
-		conversationId: text("conversation_id")
-			.primaryKey()
-			.references(() => conversations.id),
+		conversationId: text("conversation_id").primaryKey(),
 		predecessorExecutionId: text("predecessor_execution_id").notNull(),
 		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 	},
 	(table) => [
+		foreignKey({
+			columns: [table.conversationId],
+			foreignColumns: [conversations.id],
+			name: "wecom_conversation_predecessor_conversation_fk",
+		}),
 		foreignKey({
 			columns: [table.predecessorExecutionId],
 			foreignColumns: [conversationExecutions.executionId],

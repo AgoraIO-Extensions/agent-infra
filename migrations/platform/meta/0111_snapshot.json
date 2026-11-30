@@ -10247,8 +10247,8 @@
       },
       "indexes": {},
       "foreignKeys": {
-        "wecom_conversation_predecessors_conversation_id_conversations_id_fk": {
-          "name": "wecom_conversation_predecessors_conversation_id_conversations_id_fk",
+        "wecom_conversation_predecessor_conversation_fk": {
+          "name": "wecom_conversation_predecessor_conversation_fk",
           "tableFrom": "wecom_conversation_predecessors",
           "tableTo": "conversations",
           "schemaTo": "platform",
@@ -10304,12 +10304,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "predecessor_execution_id": {
-          "name": "predecessor_execution_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -10321,6 +10315,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "predecessor_execution_id": {
+          "name": "predecessor_execution_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},

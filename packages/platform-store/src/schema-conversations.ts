@@ -31,9 +31,6 @@ export const conversations = platformSchema.table(
 		actorId: text("actor_id").notNull(),
 		channelId: text("channel_id").notNull(),
 		status: conversationStatus("status").notNull(),
-		wecomContentClosed: boolean("wecom_content_closed")
-			.notNull()
-			.default(false),
 		sessionGeneration: bigint("session_generation", {
 			mode: "number",
 		}).notNull(),
@@ -56,6 +53,9 @@ export const conversations = platformSchema.table(
 			.default("user")
 			.notNull(),
 		personalRuntimeTarget: jsonb("personal_runtime_target"),
+		wecomContentClosed: boolean("wecom_content_closed")
+			.notNull()
+			.default(false),
 	},
 	(table) => [
 		check("conversation_id_non_empty", sql`char_length(${table.id}) > 0`),
