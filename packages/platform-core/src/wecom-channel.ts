@@ -161,6 +161,7 @@ export interface WecomMediaResolverV1 {
 		readonly message: WecomMessageV1;
 		readonly authority: WecomAuthorityV1;
 		readonly conversationId: string;
+		readonly connectionFence?: WecomConnectionFenceV1;
 		readonly signal?: AbortSignal;
 	}): Promise<WecomMediaResolutionV1>;
 	/**
@@ -263,6 +264,7 @@ export interface WecomAcceptancePlanV1 {
 export interface WecomConversationMappingV1 {
 	/** 当前轮次对应的 Conversation 创建幂等键。 */
 	readonly conversationKey: string;
+	readonly previousMediaRejection?: WecomMediaRejectionV1;
 	/** `/new`：把该映射的轮次加一，之后的消息进入新的 Conversation。 */
 	startNewConversation(): Promise<void>;
 	getBusyMode?(): Promise<WecomBusyModeV1>;
@@ -710,7 +712,10 @@ export function createWecomChannelV1(dependencies: {
 						schemaVersion: 1,
 						command: "message",
 						conversationId,
-						text: message.text,
+						text:
+							message.text && mapping.previousMediaRejection
+								? `${message.text}\n\n[平台提示：先前附件接收失败。最近一次原因：${wecomMediaRejectionTextV1(mapping.previousMediaRejection)}。]`
+								: message.text,
 						idempotencyKey: eventKey,
 						requestId: eventKey,
 						traceId: eventKey,
@@ -838,6 +843,7 @@ export function createWecomChannelV1(dependencies: {
 								message,
 								authority,
 								conversationId: prepared.conversationId,
+								...(connectionFence ? { connectionFence } : {}),
 								...(signal ? { signal } : {}),
 							});
 						} catch {
@@ -953,10 +959,10 @@ export interface WecomDeliveryClaimV1 {
 	/** The original passive stream was closed by a notice or a confirmed protocol refusal. */
 	readonly streamClosed?: boolean;
 	/**
-	 * #3374：该回执所属的只含附件的消息已与随后的消息合并为同一个任务（同一 Execution 有更晚受理的
-	 * 回执）。它不等待答案，以 {@link wecomAttachmentMergedTextV1} 结束 stream，回复由最后一条承担。
+	 * 此消息与其他消息共用一个初始 Turn，另一条原消息承担结果。
 	 */
 	readonly merged?: boolean;
+	readonly mergedIntoAttachment?: boolean;
 	/**
 	 * #3437：该回执是仍绑定原 Execution 的补充指令。`accepted` 表示已补充到当前回复，`failed` 表示
 	 * 投递失败（`failureCode` 为消息的失败原因），`pending` 只在回复有效期即将结束时出现。它不读取
@@ -1131,9 +1137,9 @@ export function wecomBusyModeTextV1(
 	if (command === "query") return `当前忙时模式：${mode}`;
 	return `忙时模式已设为：${mode}，仅对后续消息生效`;
 }
-/** #3374：附件消息并入下一条消息的任务后，以这条固定说明结束它的 stream（企微部署固定文案）。 */
+/** 有正文批次的合并回执提示，见企微部署固定文案。 */
 export const wecomAttachmentMergedTextV1 =
-	"已与下一条消息合并处理，回复见下一条";
+	"已合并处理，回复见本批最后一条文字消息";
 /** #3077：回复有效期内回答仍未就绪时附在已有回答之后的固定超时提示。 */
 export { wecomReplyTimeoutTextV1 } from "./wecom-reply-text.js";
 /** 回复有效期结束前多久领取仍未就绪的回执，用来发送超时提示（#3077）。 */
@@ -1531,7 +1537,9 @@ export function createWecomDeliveryV1(dependencies: {
 			let text =
 				supplementText ??
 				(merged
-					? wecomAttachmentMergedTextV1
+					? claim.mergedIntoAttachment
+						? "已合并处理，回复见本批最后一条附件消息"
+						: wecomAttachmentMergedTextV1
 					: (queueOutcome ?? replyText(claim, windowNotice)));
 			// #3229：只有完成的回答带结果文件。先规划哪些文件会发送（文本先于媒体），再把回答中的
 			// `sandbox:` 引用改写为文件名与说明；不支持媒体的回复方式去掉结果文件，文本照常发送。
@@ -1999,10 +2007,7 @@ export function createWecomAuthorizationV1(dependencies: {
 						channelId: wecomChannelIdV1(scope),
 						authorizationRevision: state.authorizationRevision,
 						supportsSupplementaryInstruction: false,
-						// #3374：智能机器人入站按会话保序，只含附件的消息与随后的消息合并为一个任务。
-						...(scope.kind === "wecom_bot"
-							? { attachmentMergeWindow: true as const }
-							: {}),
+						attachmentMergeWindow: true,
 						taskBoundary: boundary,
 					},
 				},

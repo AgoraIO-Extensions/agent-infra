@@ -130,6 +130,58 @@ describe("Platform PostgreSQL migration foundation", () => {
 		).toThrow("PLATFORM_DATABASE_URL must be a PostgreSQL URL");
 	});
 
+	it("keeps the delivery status and fence of 0112 receipts when adding the final route", async () => {
+		const database = await startPostgresTestDatabase(
+			"wecom-final-route-upgrade",
+		);
+		const client = postgres(database.databaseUrl, { max: 1 });
+		const folder = await mkdtemp(resolve(tmpdir(), "platform-through-0112-"));
+		try {
+			await cp(
+				resolve(import.meta.dirname, "../../../migrations/platform"),
+				folder,
+				{ recursive: true },
+			);
+			const journalPath = resolve(folder, "meta/_journal.json");
+			const journal = JSON.parse(await readFile(journalPath, "utf8"));
+			// 0089 limits the rest of its transaction to two seconds. Apply the published checkpoints separately.
+			for (const checkpoint of [89, 112]) {
+				const entries = journal.entries.filter(
+					(entry: { idx: number }) => entry.idx <= checkpoint,
+				);
+				await writeFile(journalPath, JSON.stringify({ ...journal, entries }));
+				await builtStore.migratePlatformDatabase({
+					...database,
+					migrationsFolder: folder,
+				});
+			}
+			const statuses = ["pending", "sending", "sent", "unknown"];
+			for (const status of statuses) {
+				await client`insert into platform.wecom_receipts(id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,acceptance_status,reply_handle,expires_at,delivery_status,fence,pending_media_hint_key,created_at,updated_at)
+                    values(${status},'fixture','{}','fixture','{}','channel-1','auth-1','accepted','original-handle',now(),${status},7,${status},now(),now())`;
+			}
+			await builtStore.migratePlatformDatabase(database);
+			await builtStore.migratePlatformDatabase(database);
+			expect(
+				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,final_route from platform.wecom_receipts order by id`,
+			).toEqual(
+				statuses.map((status) => ({
+					id: status,
+					delivery_status: status,
+					fence: 7,
+					pending_media_hint_key: status,
+					reply_handle: "original-handle",
+					stream_status: "open",
+					final_route: null,
+				})),
+			);
+		} finally {
+			await client.end();
+			await database.stop();
+			await rm(folder, { recursive: true, force: true });
+		}
+	}, 120_000);
+
 	it("appends reclamation views to the published 0087 history without rewriting it", async () => {
 		const database = await startPostgresTestDatabase("reclamation-upgrade");
 		const client = postgres(database.databaseUrl, { max: 1 });
@@ -2310,6 +2362,7 @@ describe("published Relay authority migration", () => {
 			110,
 			111,
 			112,
+			113,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2503,9 +2556,13 @@ describe("published Relay authority migration", () => {
 			idx: 111,
 			tag: "0111_wecom_conversation_predecessor",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 112)).toMatchObject({
 			idx: 112,
-			tag: "0112_wecom_final_route",
+			tag: "0112_wecom_batch_input",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 113,
+			tag: "0113_wecom_final_route",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3342,6 +3399,12 @@ describe("published Relay authority migration", () => {
 				"external_services:external_services_model_endpoint_id_unique",
 				"external_services:external_services_pkey",
 			);
+			expectedDelta.columns.push(
+				"conversation_messages:batch_position",
+				"conversation_messages:batch_attachments",
+				"wecom_receipts:pending_media_hint_key",
+			);
+			expectedDelta.indexes.push("wecom_receipts:wecom_pending_media_hint");
 			// 0110: provider-backed personal Relay authorization selection.
 			expectedDelta.columns.push(
 				"external_service_versions:relay_authorization",

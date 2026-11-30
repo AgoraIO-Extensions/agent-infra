@@ -1,5 +1,5 @@
 {
-  "id": "bb1ab74f-36d1-47e7-bf24-c6661debb518",
+  "id": "270b274a-f768-41dc-be28-8635a5dcd7e9",
   "prevId": "d4479bb3-cd0b-4401-ac3b-820238d73853",
   "version": "7",
   "dialect": "postgresql",
@@ -4844,6 +4844,18 @@
         "failure_code": {
           "name": "failure_code",
           "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "batch_position": {
+          "name": "batch_position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "batch_attachments": {
+          "name": "batch_attachments",
+          "type": "text[]",
           "primaryKey": false,
           "notNull": false
         }
@@ -10621,21 +10633,30 @@
           "primaryKey": false,
           "notNull": false
         },
-        "stream_status": {
-          "name": "stream_status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'open'"
-        },
-        "final_route": {
-          "name": "final_route",
+        "pending_media_hint_key": {
+          "name": "pending_media_hint_key",
           "type": "text",
           "primaryKey": false,
           "notNull": false
         }
       },
       "indexes": {
+        "wecom_pending_media_hint": {
+          "name": "wecom_pending_media_hint",
+          "columns": [
+            {
+              "expression": "pending_media_hint_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"platform\".\"wecom_receipts\".\"pending_media_hint_key\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "wecom_delivery_pending": {
           "name": "wecom_delivery_pending",
           "columns": [
@@ -10678,14 +10699,6 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
-        "wecom_stream_status": {
-          "name": "wecom_stream_status",
-          "value": "\"platform\".\"wecom_receipts\".\"stream_status\" in ('open','expired','notice_sending','notice_sent','notice_failed','notice_unknown')"
-        },
-        "wecom_final_route": {
-          "name": "wecom_final_route",
-          "value": "\"platform\".\"wecom_receipts\".\"final_route\" in ('passive','active')"
-        },
         "wecom_acceptance_status": {
           "name": "wecom_acceptance_status",
           "value": "\"platform\".\"wecom_receipts\".\"acceptance_status\" in ('accepted','busy','unavailable','new_conversation','busy_mode','media_rejected')"

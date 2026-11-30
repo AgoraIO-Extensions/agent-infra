@@ -562,7 +562,13 @@ export function createWecomInboundMediaResolverV1(
 		});
 	}
 	return {
-		async resolve({ message, authority, conversationId, signal }) {
+		async resolve({
+			message,
+			authority,
+			conversationId,
+			connectionFence,
+			signal,
+		}) {
 			const scope = {
 				actorId: authority.actor.actorId,
 				agentId: authority.actor.agentId,
@@ -673,6 +679,8 @@ export function createWecomInboundMediaResolverV1(
 								message.providerId,
 								message.eventId,
 								ordinal,
+								// 换主后的写入独立于迟到持有者的未绑定文件清理。
+								...(connectionFence ? [connectionFence.fence] : []),
 							]),
 						)
 						.digest("hex")}`;
