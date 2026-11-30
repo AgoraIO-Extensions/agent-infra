@@ -614,7 +614,7 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 			})),
 		}]));
 		const candidate = { source: { repository: release.source.repository, sha: release.source.sha }, manifests };
-		output(context, "release", Buffer.from(JSON.stringify(candidate)).toString("base64"));
+		output(context, "release", Buffer.from(JSON.stringify(candidate)).toString("base64url"));
 	}
 	context.receipt.sourceSha = release.source.sha;
 	context.receipt.version = release.version;
