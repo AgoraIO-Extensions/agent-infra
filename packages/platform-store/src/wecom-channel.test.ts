@@ -3644,6 +3644,10 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			where id = ${`conversation:turn:${executionId}`}`;
 		return row?.open;
 	};
+	// Simulate closely spaced arrivals independently of sandbox/file fixture setup time.
+	const reopenFixtureWindow = (executionId: string | null) =>
+		sql`update platform.outbox_items set created_at=statement_timestamp(), available_at=statement_timestamp()+interval '3 seconds'
+			where id=${`conversation:turn:${executionId}`}`;
 	const remainingWindowMs = async (executionId: string | null) => {
 		const [row] = await sql<{ remaining: number }[]>`
 			select extract(epoch from (available_at - clock_timestamp())) * 1000 as remaining
@@ -4085,13 +4089,17 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			const first = await mergeChannel().receive(
 				event(sender, "merge_claim_image_1"),
 			);
+			// Give the claim fixture a deterministic open window while it prepares the sandbox.
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute' where id=${`conversation:turn:${first.executionId}`}`;
 			// 窗口内 Worker 认领不到这个 Turn，输入因此能在首次投递前定稿。
 			expect(await claimTurn(first.conversationId, first.executionId)).toEqual({
 				outcome: "busy",
 			});
+			await reopenFixtureWindow(first.executionId);
 			const second = await mergeChannel().receive(
 				event(sender, "merge_claim_image_2", { images: 2 }),
 			);
+			await reopenFixtureWindow(first.executionId);
 			const text = await mergeChannel().receive(
 				event(sender, "merge_claim_text", {
 					text: "这三张图哪张最清楚？",
@@ -4354,12 +4362,14 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			const first = await mergeChannel().receive(
 				event(sender, "merge_images_1"),
 			);
+			await reopenFixtureWindow(first.executionId);
 			const second = await mergeChannel().receive(
 				event(sender, "merge_images_2", { images: 2 }),
 			);
 			expect(second.executionId).toBe(first.executionId);
 			expect(await windowOf(first.executionId)).toBe(true);
 			// 再并入 8 张会超过 10 个附件：不再并入，按繁忙处理（排队由 #3376 负责）。
+			await reopenFixtureWindow(first.executionId);
 			const over = await mergeChannel().receive(
 				event(sender, "merge_images_3", { images: 8, busy: true }),
 			);

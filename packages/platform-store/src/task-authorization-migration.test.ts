@@ -165,6 +165,8 @@ async function snapshotHistory(beforeUpgrade = false) {
 		// 仅升级前的期望快照补 NULL；升级后的实际值仍逐字段比较。
 		if (beforeUpgrade && table === "conversations")
 			record = `(${record}) || '{"personal_runtime_target":null}'::jsonb`;
+		if (beforeUpgrade && table === "conversation_messages")
+			record = `(${record}) || '{"batch_position":null,"batch_attachments":null}'::jsonb`;
 		if (beforeUpgrade && table === "conversation_executions")
 			record = `(${record}) || '{
 				"terminal_observed_at":null, "external_service_id":null, "external_service_revision":null,

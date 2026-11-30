@@ -651,10 +651,7 @@ async function readAttachmentMergeWindow(
 		row.overdue ||
 		count > wecomBatchMaximumInputs ||
 		row.text_bytes >= wecomBatchMaximumBytes ||
-		nextBytes > wecomBatchMaximumBytes ||
-		(input.attachments > 0 &&
-			row.attachment_count + input.attachments >
-				conversationAttachmentMergeMaxCountV1)
+		nextBytes > wecomBatchMaximumBytes
 	) {
 		if (row.open)
 			await awaitConversationExecutionQueryV1(
@@ -667,6 +664,13 @@ async function readAttachmentMergeWindow(
 		return { attachmentCount: row.attachment_count, boundary: "queue" };
 	}
 	if (!row.open) return undefined;
+	// A refused attachment group leaves the already accepted images open for their caption.
+	if (
+		input.attachments > 0 &&
+		row.attachment_count + input.attachments >
+			conversationAttachmentMergeMaxCountV1
+	)
+		return { attachmentCount: row.attachment_count, boundary: "queue" };
 	return {
 		attachmentCount: row.attachment_count,
 		...(count === wecomBatchMaximumInputs ||
