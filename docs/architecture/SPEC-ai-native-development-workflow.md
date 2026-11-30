@@ -404,7 +404,7 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 p1 父部署在来源回执标明槽位仓库，子构建继承父部署的选择。同步作业将这十个镜像写入现有 Registry
 前缀下的 `preview/p1/<镜像名>`，生成带槽位的 v2 回执。新部署在修改槽位前使用私有拉取身份逐一核对目标仓库的十个 manifest digest。
 已安装版本按当次发布回执恢复。生产、保留模板与 PostgreSQL 等共享基础镜像使用原仓库。
-预览同步和手动补同步使用独立并发组，正式发布同步保留自己的队列。
+预览构建的自动同步、按运行号补同步以及 p1 镜像回收共用 Registry 写入队列。槽位写手取得部署队列后按准入回执重新核对十个镜像，补齐排队期间被销毁回收的 manifest，再执行 Apply。
 
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。
@@ -430,4 +430,4 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 - 生产 lane 的标准镜像从内部 Registry 按同一 digest 拉取。部署执行器在 `diff` 前核对本次渲染引用的
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
-- 内部 Registry 的镜像清理策略另行定义，定义前不删除已同步的 digest。
+- 显式销毁 p1 并确认 namespace 已移除后，写手仍持有槽位队列，在十个标准镜像的 p1 专属仓库中回收仅带本身内容摘要标签的 manifest，并按仓库和 digest 回读。带其他标签、生产与保留模板所在的原仓库，以及其他槽位的镜像继续保留。分支替换只清理原槽位的数据。
