@@ -1,6 +1,12 @@
 import { generateKeyPairSync } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { WecomActiveResultEvidenceReaderV1 } from "./active-result.js";
+import {
+	createWecomActiveResultEvidenceReaderV1,
+	type WecomActiveResultEvidenceReaderV1,
+} from "./active-result.js";
 import {
 	createWecomReplyDecryptorV1,
 	createWecomReplyEncryptorV1,
@@ -526,7 +532,27 @@ it.each(["short-tag", "short-iv", "short-key", "noncanonical"])(
 	},
 );
 
-it("uses the original application user, and never the bot response URL, for an approved expired-window send", async () => {
+it("uses the original application user, and never the bot response URL, for an approved expired-window send", async ({
+	onTestFinished,
+}) => {
+	const directory = await mkdtemp(join(tmpdir(), "wecom-evidence-"));
+	onTestFinished(() => rm(directory, { recursive: true, force: true }));
+	const path = join(directory, "field-receipts.json");
+	const evidence = {
+		scope: applicationScope,
+		credentialVersion: "v1",
+		protocol: "wecom/cgi-bin/message/send",
+		kind: "text",
+		channelRevision: "rev1",
+		status: "available",
+		evidenceReference: "fixture-record",
+		verifiedAt: "2025-12-01",
+		validUntil: "2026-02-01",
+		maxBytes: 20480,
+		perMinute: 1,
+		perHour: 2,
+	};
+	await writeFile(path, JSON.stringify([evidence]));
 	const bodies: unknown[] = [];
 	const adapter = sender(
 		async (url, init) => {
@@ -537,18 +563,7 @@ it("uses the original application user, and never the bot response URL, for an a
 		() => new Date("2026-01-01"),
 		undefined,
 		undefined,
-		async (target) => ({
-			...target,
-			scope: applicationScope,
-			channelRevision: "rev1",
-			status: "available",
-			evidenceReference: "fixture-record",
-			verifiedAt: "2025-12-01",
-			validUntil: "2026-02-01",
-			maxBytes: 20480,
-			perMinute: 1,
-			perHour: 2,
-		}),
+		createWecomActiveResultEvidenceReaderV1(path),
 	);
 	const input = {
 		scope: applicationScope,
@@ -578,6 +593,25 @@ it("uses the original application user, and never the bot response URL, for an a
 	).toBe("failed");
 	expect(await adapter.send(input)).toBe("sent");
 	expect(await adapter.send(input)).toBe("failed");
+	await writeFile(
+		path,
+		JSON.stringify([{ ...evidence, status: "unavailable" }]),
+	);
+	expect(
+		await adapter.resolveActiveCapability({
+			...input,
+			channelRevision: "rev1",
+			kind: "text",
+		}),
+	).toBe(false);
+	await writeFile(path, JSON.stringify([evidence, evidence]));
+	expect(
+		await adapter.resolveActiveCapability({
+			...input,
+			channelRevision: "rev1",
+			kind: "text",
+		}),
+	).toBe(false);
 	expect(bodies).toEqual([
 		{
 			touser: applicationScope.senderId,

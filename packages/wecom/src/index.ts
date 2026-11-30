@@ -12,6 +12,12 @@ import type {
 } from "@agent-infra/platform-core";
 import { parseWecomXml } from "./xml.js";
 
+export {
+	createWecomActiveResultEvidenceReaderV1,
+	readWecomActiveResultLimitsV1,
+	type WecomActiveResultEvidenceReaderV1,
+} from "./active-result.js";
+
 export interface WecomConfigurationV1 {
 	readonly bindingReference: string;
 	readonly agentId: string;

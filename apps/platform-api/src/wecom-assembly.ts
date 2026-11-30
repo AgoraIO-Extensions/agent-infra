@@ -14,13 +14,16 @@ import {
 	PostgresWecomChannelV1,
 } from "@agent-infra/platform-store";
 import {
+	createWecomActiveResultEvidenceReaderV1,
 	createWecomAdapterV1,
 	createWecomReplyEncryptorV1,
+	readWecomActiveResultLimitsV1,
 	type WecomConfigurationV1,
 } from "@agent-infra/wecom";
 import type { WecomRoutesDependenciesV1 } from "./http/wecom-routes.js";
 export interface WecomApiDeploymentV1 {
-	readonly activeCapability?: WecomSendPortV1["resolveActiveCapability"];
+	/** Current target receipts mounted by the deployment, shared with the Worker. */
+	readonly activeResultEvidenceFile?: string;
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly identity: WecomIdentityPortV1;
@@ -45,6 +48,44 @@ export function assembleWecomApiV1(
 	const protectReply = createWecomReplyEncryptorV1(
 		deployment.replyEncryptionPublicKeyPem,
 	);
+	const readEvidence = deployment.activeResultEvidenceFile
+		? createWecomActiveResultEvidenceReaderV1(
+				deployment.activeResultEvidenceFile,
+			)
+		: undefined;
+	const activeCapability: NonNullable<
+		WecomSendPortV1["resolveActiveCapability"]
+	> = async ({ scope, channelRevision, kind }) => {
+		if (
+			!readEvidence ||
+			scope.kind !== "wecom_app" ||
+			scope.conversationType !== "single" ||
+			kind !== "text"
+		)
+			return false;
+		const config = await deployment.resolveBinding(scope.bindingReference);
+		if (
+			config?.kind !== "wecom_app" ||
+			config.agentId !== scope.agentId ||
+			config.bindingReference !== scope.bindingReference ||
+			!config.applicationId ||
+			!/^[1-9][0-9]{0,14}$/.test(config.applicationId)
+		)
+			return false;
+		return Boolean(
+			await readWecomActiveResultLimitsV1(
+				readEvidence,
+				{
+					scope,
+					channelRevision,
+					kind,
+					credentialVersion: config.credentialVersion,
+					protocol: "wecom/cgi-bin/message/send",
+				},
+				() => new Date(),
+			),
+		);
+	};
 	const receipts = assembleWecomReceiptApiV1(
 		databaseUrl,
 		deployment.identity,
@@ -69,7 +110,7 @@ export function assembleWecomApiV1(
 				: {}),
 			adapter: createWecomAdapterV1({ protectReply }),
 			channel: createWecomChannelV1({
-				activeCapability: deployment.activeCapability,
+				activeCapability,
 				authorization,
 				store,
 				supplementaryInstruction: createWecomSupplementaryInstructionReaderV1({

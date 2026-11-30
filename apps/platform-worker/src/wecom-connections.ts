@@ -16,14 +16,14 @@ import {
 } from "@agent-infra/platform-store";
 import type { WecomReplyRouteV1 } from "@agent-infra/wecom";
 import {
+	createWecomActiveResultEvidenceReaderV1,
 	createWecomWebSocketV1,
-	type WecomActiveResultEvidenceReaderV1,
 	type WecomWebSocketConfigurationV1,
 	type WecomWebSocketSenderV1,
 } from "@agent-infra/wecom/worker";
 
 export interface WecomConnectionsDeploymentV1 {
-	readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
+	readonly activeResultEvidenceFile?: string;
 	/** Worker-only resolver. Returns decrypted channel credentials for current Agent bindings. */
 	readonly bindings: () => Promise<readonly WecomWebSocketConfigurationV1[]>;
 	readonly protectReply: (route: WecomReplyRouteV1) => Promise<string>;
@@ -63,6 +63,9 @@ export function createPlatformWecomConnectionsV1(
 	},
 ) {
 	const leases = new PostgresWecomConnectionsV1(options);
+	const readActiveResultEvidence = options.activeResultEvidenceFile
+		? createWecomActiveResultEvidenceReaderV1(options.activeResultEvidenceFile)
+		: undefined;
 	const holderId = options.holderId;
 	const active = new Map<
 		string,
@@ -146,7 +149,7 @@ export function createPlatformWecomConnectionsV1(
 			}
 			const connection = createWecomWebSocketV1({
 				configuration,
-				readActiveResultEvidence: options.readActiveResultEvidence,
+				readActiveResultEvidence,
 				...(options.endpoint ? { endpoint: options.endpoint } : {}),
 				isLocallyCurrent: () =>
 					!closed && Date.now() < claim.leaseUntil.getTime() - 1000,

@@ -1,6 +1,7 @@
-export type {
-	WecomActiveResultEvidenceReaderV1,
-	WecomActiveResultEvidenceV1,
+export {
+	createWecomActiveResultEvidenceReaderV1,
+	type WecomActiveResultEvidenceReaderV1,
+	type WecomActiveResultEvidenceV1,
 } from "./active-result.js";
 export { parseWecomAnswerReferencesV1 } from "./answer-references.js";
 export { createWecomApplicationAccessV1 } from "./application.js";

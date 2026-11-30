@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import type { WecomScopeV1, WecomSendPortV1 } from "@agent-infra/platform-core";
 
 export type ActiveCapabilityInput = Parameters<
@@ -37,6 +38,28 @@ export function wecomScopeKeyV1(scope: WecomScopeV1) {
 		scope.threadId,
 	]);
 }
+/** Installations mount the current field receipts. Reread them for each effect so withdrawal is immediate. */
+export function createWecomActiveResultEvidenceReaderV1(
+	file: string,
+): WecomActiveResultEvidenceReaderV1 {
+	return async (target) => {
+		const records: unknown = JSON.parse(await readFile(file, "utf8"));
+		if (!Array.isArray(records)) return null;
+		const matches = records.filter(
+			(record): record is WecomActiveResultEvidenceV1 =>
+				record &&
+				record.scope &&
+				record.protocol === target.protocol &&
+				record.channelRevision === target.channelRevision &&
+				record.credentialVersion === target.credentialVersion &&
+				record.kind === target.kind &&
+				wecomScopeKeyV1(record.scope) === wecomScopeKeyV1(target.scope),
+		);
+		// A mount is the current view. Conflicting entries for the same binding cannot establish availability.
+		return matches.length === 1 ? (matches[0] ?? null) : null;
+	};
+}
+
 export async function readWecomActiveResultLimitsV1(
 	read: WecomActiveResultEvidenceReaderV1 | undefined,
 	target: ActiveTarget,
