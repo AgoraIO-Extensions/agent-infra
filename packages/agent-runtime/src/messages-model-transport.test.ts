@@ -1713,6 +1713,12 @@ it("marks a Paseo turn unknown when its model request loses the upstream respons
 });
 
 it.each([
+	...([true, false] as const).map((mutations) => ({
+		tools: [{ name: "edit" }, { name: "read" }, { name: "write" }],
+		tool_choice: { type: "auto" },
+		mutations,
+		sent: mutations,
+	})),
 	{
 		tools: [{ name: "read" }, { name: "browser_browser_observe" }],
 		tool_choice: { type: "auto" },
@@ -1737,7 +1743,8 @@ it.each([
 	{ tools: [{ name: "bash" }], tool_choice: { type: "auto" }, sent: false },
 ])(
 	"checks OpenCode's scoped native tool list and selection before model access %#",
-	async ({ tools, tool_choice, sent }) => {
+	async (scenario) => {
+		const { tools, tool_choice, sent } = scenario;
 		const resolveCredential = vi.fn(async () => "synthetic-credential");
 		const upstream = vi.fn(async () => new Response("", { status: 400 }));
 		const transport = await openRuntimeMessagesTransport({
@@ -1750,6 +1757,9 @@ it.each([
 			permittedClientTools: ["browser_browser_observe"],
 			openCodeSkills: {
 				folders: ["weekly-report"],
+				...("mutations" in scenario && scenario.mutations
+					? { commitMutation: vi.fn() }
+					: {}),
 				verifySources: vi.fn(),
 				revalidate: vi.fn(),
 			},
