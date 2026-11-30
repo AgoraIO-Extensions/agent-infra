@@ -27,6 +27,7 @@ const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const sourcePattern = /^[a-f0-9]{40}$/u;
 const namePattern = /^(?:ack-preflight-|sandbox-preflight-)[a-z0-9-]+$/u;
 const controlResources = (job) => job.resources ?? { requests: { cpu: "100m", memory: "128Mi" }, limits: job.expectedResourceLimits };
+const eciImageCacheMatchCountRequestAnnotation = "k8s.aliyun.com/imc-match-count-request";
 const usesExecutor = (job) => job.templateId === "codex" && job.transport === undefined && job.codexSessionExecutor !== undefined;
 const inheritsPlacement = (job) => job.codexSessionExecutor !== undefined && job.codexSessionExecutor.placement === undefined && job.placement === undefined;
 const isDefaultNodeToleration = (entry) => ["node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"].includes(entry.key) && entry.operator === "Exists" && entry.effect === "NoExecute" && (entry.tolerationSeconds === undefined || entry.tolerationSeconds === 300) && Object.keys(entry).every((key) => ["key", "operator", "effect", "tolerationSeconds"].includes(key));
@@ -469,7 +470,15 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 		attestation = containerBoundaryAttestationV1(serviceToken, name);
 	}
 	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet")
-		pod.metadata.annotations = { ...pod.metadata.annotations, ...(!job.sessionRuntimePlacement ? { "k8s.aliyun.com/eci-auto-imc": "false" } : {}) };
+		pod.metadata.annotations = {
+			...pod.metadata.annotations,
+			...(job.sessionRuntimePlacement
+				? {}
+				: {
+						"k8s.aliyun.com/eci-auto-imc": "false",
+						[eciImageCacheMatchCountRequestAnnotation]: "2",
+					}),
+		};
 	return { pod, binding, pvc, serviceAccount, networkPolicy, attestation };
 }
 
