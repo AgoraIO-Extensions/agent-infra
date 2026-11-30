@@ -179,7 +179,9 @@ function eventFromResponse(
 	const operatorId = response.record?.operatorId;
 	const terminalReason = outcomeUnknown
 		? "BROWSER_HANDOFF_ACCEPTANCE_UNKNOWN"
-		: (response.record?.terminalReason ?? "BROWSER_HANDOFF_RECORD_UNAVAILABLE");
+		: response.record === null
+			? "BROWSER_HANDOFF_RECORD_UNAVAILABLE"
+			: safeTerminalReason(response.record.terminalReason);
 	const addressedHandoff =
 		request.handoff.kind === "take-over" ||
 		request.handoff.kind === "return-to-agent"
@@ -211,9 +213,7 @@ function eventFromResponse(
 		requestedAt,
 		expiresAt,
 		...(operatorId === undefined ? {} : { operatorId }),
-		...(safeTerminalReason(terminalReason) === undefined
-			? {}
-			: { terminalReason: safeTerminalReason(terminalReason) }),
+		...(terminalReason === undefined ? {} : { terminalReason }),
 		binding,
 	};
 }
