@@ -1217,6 +1217,27 @@ export class PostgresWecomChannelV1
     left join lateral (select case when m.status='failed' or s.status='failed' then 'failed' when s.status='succeeded' then 'accepted' else 'pending' end as supplement_state,m.failure_code as supplement_failure_code from platform.outbox_items s left join platform.conversation_messages m on m.message_id=s.payload->>'messageId' and m.conversation_id=r.conversation_id where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id limit 1) supplementing on true
     where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and ((merging.merged and (owner.has_text or not exists (select 1 from platform.outbox_items o where o.id='conversation:turn:' || r.execution_id and o.status='pending' and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))) or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
 			if (!row) return null;
+			if (
+				row.scope.kind === "wecom_bot" &&
+				row.acceptance_status === "accepted" &&
+				!row.answer_ready &&
+				!row.merged &&
+				!row.supplement_state &&
+				row.execution_status === "submitted" &&
+				row.execution_id
+			) {
+				// 临近回执截止时，和受理共用 Conversation 锁：先复核承担者，再结束其未认领窗口。
+				const [conversation] = await sql`select id from platform.conversations
+					where id=${row.conversation_id} for update skip locked`;
+				if (!conversation) return null;
+				const [owner] = await sql`select r.id from platform.wecom_receipts r
+					where r.id=${row.id} and r.id=(select id from ${answerReceipt(sql)} owner)`;
+				if (!owner) return null;
+				await sql`update platform.outbox_items set available_at=clock_timestamp(), updated_at=clock_timestamp()
+					where id=${`conversation:turn:${row.execution_id}`} and operation='conversation.turn.submit.v1'
+					and status='pending' and attempt_count=0 and delivery_fence=0
+					and isfinite(available_at) and available_at>clock_timestamp()`;
+			}
 			await sql`update platform.wecom_receipts set delivery_status='claimed',fence=fence+1,lease_until=now()+interval '30 seconds',updated_at=now() where id=${row.id}`;
 			// 已合并的回执只发固定说明，不读取答案、结果文件或思考过程。
 			const answerExecutionId =

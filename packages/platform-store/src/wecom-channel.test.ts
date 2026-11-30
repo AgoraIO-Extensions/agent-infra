@@ -3997,6 +3997,37 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 	};
 
 	it(
+		"closes the batch when its current answer route is claimed for timeout",
+		mergeTimeout,
+		async () => {
+			await settleReceipts();
+			const sender = "claimed_batch_sender";
+			const first = await mergeChannel().receive(
+				event(sender, "claimed_batch_text", {
+					text: "已受理",
+					images: 0,
+					busy: true,
+				}),
+			);
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute' where id=${`conversation:turn:${first.executionId}`}`;
+			const claim = await store.claim();
+			expect(claim).toMatchObject({
+				receiptId: first.receiptId,
+				answerReady: false,
+			});
+			expect(await windowOf(first.executionId)).toBe(false);
+			const next = await mergeChannel().receive(
+				event(sender, "late_after_timeout_claim", {
+					text: "后来消息",
+					images: 0,
+					busy: true,
+				}),
+			);
+			expect(next.executionId).not.toBe(first.executionId);
+			expect(await messagesOf(first.executionId)).toHaveLength(1);
+		},
+	);
+	it(
 		"keeps accepted member and file order when timestamps tie and file IDs sort in reverse",
 		mergeTimeout,
 		async () => {
