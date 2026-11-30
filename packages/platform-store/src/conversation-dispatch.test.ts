@@ -659,42 +659,50 @@ async function dispatchState(work: { itemId: string; executionId: string }) {
 }
 
 describe("PostgreSQL Conversation dispatch Store", () => {
-	it("holds a new turn behind its durable WeCom predecessor", async () => {
-		const predecessor = await seed("conversation.turn.submit.v1", {
-			executionStatus: "processing",
-		});
-		const current = await seed("conversation.turn.submit.v1", {
-			executionStatus: "submitted",
-		});
-		await client`
+	it.each([
+		"conversation.turn.submit.v1",
+		"conversation.turn.regenerate.v1",
+	] as const)(
+		"holds %s behind its durable WeCom predecessor",
+		async (operation) => {
+			const predecessor = await seed("conversation.turn.submit.v1", {
+				executionStatus: "processing",
+			});
+			const current = await seed(operation, {
+				executionStatus: "submitted",
+			});
+			await client`
 			insert into platform.wecom_conversation_predecessors
 				(conversation_id, predecessor_execution_id, created_at)
 			values (${current.conversationId}, ${predecessor.executionId}, now())`;
-		const independent = await seed();
-		await waitForAvailableItem(current.itemId);
-		const { store, decision } = await claim(current.itemId);
-		try {
-			expect(decision).toEqual({ outcome: "busy" });
-			const eligible = await store.findDispatchable({ limit: 10 });
-			expect(eligible.map((row) => row.itemId)).not.toContain(current.itemId);
-			expect(eligible.map((row) => row.itemId)).toContain(independent.itemId);
-			await client`update platform.conversation_executions set status='completed'
+			const independent = await seed();
+			await waitForAvailableItem(current.itemId);
+			const { store, decision } = await claim(current.itemId);
+			try {
+				expect(decision).toEqual({ outcome: "busy" });
+				const eligible = await store.findDispatchable({ limit: 10 });
+				expect(eligible.map((row) => row.itemId)).not.toContain(current.itemId);
+				expect(eligible.map((row) => row.itemId)).toContain(independent.itemId);
+				await client`update platform.conversation_executions set status='completed'
 				where execution_id=${predecessor.executionId}`;
-			expect(
-				(await store.findDispatchable({ limit: 10 })).map((row) => row.itemId),
-			).toContain(current.itemId);
-			expect(
-				await store.claim({
-					schemaVersion: 1,
-					itemId: current.itemId,
-					workerId: "next-worker",
-					leaseDurationMs: 30000,
-				}),
-			).toMatchObject({ outcome: "claimed" });
-		} finally {
-			await store.close();
-		}
-	});
+				expect(
+					(await store.findDispatchable({ limit: 10 })).map(
+						(row) => row.itemId,
+					),
+				).toContain(current.itemId);
+				expect(
+					await store.claim({
+						schemaVersion: 1,
+						itemId: current.itemId,
+						workerId: "next-worker",
+						leaseDurationMs: 30000,
+					}),
+				).toMatchObject({ outcome: "claimed" });
+			} finally {
+				await store.close();
+			}
+		},
+	);
 
 	it("pins the registered managed instance on first dispatch and rejects a late registration after replacement", async () => {
 		const work = await seed();

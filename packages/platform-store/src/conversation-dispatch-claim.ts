@@ -165,7 +165,7 @@ export async function claimWork(
 	const stop = execution
 		? await readStop(transaction, payload.executionId)
 		: undefined;
-	if (execution && selectedOperation === "conversation.turn.submit.v1") {
+	if (execution && isTurn(selectedOperation)) {
 		const [predecessor] = await transaction<{ status: string }[]>`
 			select e.status
 			from platform.wecom_conversation_predecessors p

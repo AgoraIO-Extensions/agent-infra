@@ -106,6 +106,39 @@ export async function lockOutbox(
 		: undefined;
 }
 
+/**
+ * stop 认领本地取消时要结算的原执行条目（提交、重新生成或原生调用，只能有一个）。只在它没有被 Worker
+ * 持有时返回：正在投递的提交由它自己的认领看到 stop 再处理（#2548），这里不与之竞争（#2674）。
+ */
+export async function lockUnleasedExecutionOutbox(
+	transaction: Transaction,
+	conversationId: string,
+	executionId: string,
+): Promise<OutboxRow | undefined> {
+	const submit = await lockOutbox(
+		transaction,
+		`conversation:turn:${executionId}`,
+		conversationId,
+	);
+	const regenerate = await lockOutbox(
+		transaction,
+		`conversation:regenerate:${executionId}`,
+		conversationId,
+	);
+	const native = await lockOutbox(
+		transaction,
+		`conversation:native-capability:${executionId}`,
+		conversationId,
+	);
+	const origins = [submit, regenerate, native].filter(
+		(origin) => origin !== undefined,
+	);
+	const turn = origins.length === 1 ? origins[0] : undefined;
+	return turn?.status === "pending" || turn?.status === "retry_scheduled"
+		? turn
+		: undefined;
+}
+
 export async function lockConversation(
 	transaction: Transaction,
 	conversationId: string,

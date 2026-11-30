@@ -51,11 +51,15 @@ import {
 	failUnsentTurn,
 	lockConversation,
 	lockExecution,
-	lockOutbox,
+	lockUnleasedExecutionOutbox,
 	readStop,
 } from "./conversation-dispatch-sql.js";
 import { recordTaskStatus } from "./conversation-dispatch-task.js";
-import { exactPayload } from "./conversation-dispatch-validation.js";
+import {
+	exactPayload,
+	isTurn,
+	operation,
+} from "./conversation-dispatch-validation.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { createIdempotencyScopeId } from "./conversation-execution-sql.js";
 import {
@@ -989,10 +993,10 @@ export class PostgresWecomChannelV1
 												true,
 											);
 											if (task.status === "submitted") {
-												const outbox = await lockOutbox(
+												const outbox = await lockUnleasedExecutionOutbox(
 													business,
-													`conversation:turn:${task.execution_id}`,
 													oldConversation.id,
+													task.execution_id,
 												);
 												const conversation = await lockConversation(
 													business,
@@ -1002,15 +1006,15 @@ export class PostgresWecomChannelV1
 													business,
 													task.execution_id,
 												);
+												const turnOperation =
+													outbox && operation(outbox.operation);
 												const payload =
-													outbox &&
-													exactPayload(
-														outbox.payload,
-														"conversation.turn.submit.v1",
-													);
+													outbox && turnOperation && isTurn(turnOperation)
+														? exactPayload(outbox.payload, turnOperation)
+														: undefined;
 												if (
 													conversation &&
-													outbox?.operation === "conversation.turn.submit.v1" &&
+													outbox &&
 													outbox.status === "pending" &&
 													outbox.attempt_count === 0 &&
 													Number(outbox.delivery_fence) === 0 &&

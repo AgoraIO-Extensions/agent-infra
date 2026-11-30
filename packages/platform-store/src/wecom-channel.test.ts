@@ -2937,33 +2937,39 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 		expect(other.receipt.conversationId).not.toBe(next.receipt.conversationId);
 	});
 
-	it("cancels unclaimed intermediate turns and carries the original running predecessor across /new", async () => {
-		const sender = "chained_rotations";
-		const first = await receiptOf(scoped(sender, "chain_a"));
-		await sql`update platform.conversation_executions set status='processing' where execution_id=${first.receipt.executionId}`;
-		await receiptOf(scoped(sender, "chain_rotate_1", "/new"));
-		const middle = await receiptOf(scoped(sender, "chain_b"));
-		await receiptOf(scoped(sender, "chain_rotate_2", "/new"));
-		const current = await receiptOf(scoped(sender, "chain_c"));
-		expect(
-			await sql`select predecessor_execution_id from platform.wecom_conversation_predecessors where conversation_id=${current.receipt.conversationId}`,
-		).toEqual([{ predecessor_execution_id: first.receipt.executionId }]);
-		expect(
-			await sql`select e.status, s.status as stop_status, o.status as outbox_status from platform.conversation_executions e
+	it.each(["turn", "regenerate"] as const)(
+		"cancels an unclaimed %s and carries the original running predecessor across /new",
+		async (origin) => {
+			const sender = "chained_rotations_" + origin;
+			const first = await receiptOf(scoped(sender, "chain_a_" + origin));
+			await sql`update platform.conversation_executions set status='processing' where execution_id=${first.receipt.executionId}`;
+			await receiptOf(scoped(sender, "chain_rotate_1_" + origin, "/new"));
+			const middle = await receiptOf(scoped(sender, "chain_b_" + origin));
+			const itemId = `conversation:${origin}:${middle.receipt.executionId}`;
+			if (origin === "regenerate")
+				await sql`update platform.outbox_items set id=${itemId}, operation='conversation.turn.regenerate.v1' where id=${`conversation:turn:${middle.receipt.executionId}`}`;
+			await receiptOf(scoped(sender, "chain_rotate_2_" + origin, "/new"));
+			const current = await receiptOf(scoped(sender, "chain_c_" + origin));
+			expect(
+				await sql`select predecessor_execution_id from platform.wecom_conversation_predecessors where conversation_id=${current.receipt.conversationId}`,
+			).toEqual([{ predecessor_execution_id: first.receipt.executionId }]);
+			expect(
+				await sql`select e.status, s.status as stop_status, o.status as outbox_status from platform.conversation_executions e
 			join platform.conversation_stops s using (execution_id)
-			join platform.outbox_items o on o.id='conversation:turn:'||e.execution_id
+			join platform.outbox_items o on o.id=${itemId}
 			where e.execution_id=${middle.receipt.executionId}`,
-		).toEqual([
-			{
-				status: "cancelled",
-				stop_status: "completed",
-				outbox_status: "succeeded",
-			},
-		]);
-		expect(
-			await sql`select source,event_payload->>'status' as status from platform.conversation_events where execution_id=${middle.receipt.executionId} and event_type='execution.status' and event_payload->>'status'='cancelled'`,
-		).toEqual([{ source: "platform", status: "cancelled" }]);
-	});
+			).toEqual([
+				{
+					status: "cancelled",
+					stop_status: "completed",
+					outbox_status: "succeeded",
+				},
+			]);
+			expect(
+				await sql`select source,event_payload->>'status' as status from platform.conversation_events where execution_id=${middle.receipt.executionId} and event_type='execution.status' and event_payload->>'status'='cancelled'`,
+			).toEqual([{ source: "platform", status: "cancelled" }]);
+		},
+	);
 
 	it("serializes concurrent /new events for one mapping into distinct rotations", async () => {
 		const sender = "rotation_concurrent";
