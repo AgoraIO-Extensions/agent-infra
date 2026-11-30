@@ -1,4 +1,12 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import {
+	appendFile,
+	mkdir,
+	mkdtemp,
+	readFile,
+	realpath,
+	rm,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,10 +16,15 @@ import {
 	CodexAppServerBridge,
 	type CodexAppServerFrame,
 } from "./codex-app-server-bridge.js";
-import { verifyCodexPilotInstallation } from "./codex-installation.js";
+import {
+	CODEX_PILOT_EXECUTABLE,
+	verifyCodexPilotInstallation,
+} from "./codex-installation.js";
 import { seedNativeCommandState } from "./codex-native-command.test-support.js";
 import { CodexRuntimeDriver } from "./codex-runtime-driver.js";
 import { codexSkillLaunch } from "./codex-skill-launch.internal.js";
+
+import { assertTextOnlyCodexStartup } from "./paseo-pod.js";
 
 function evidenceValue(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(evidenceValue);
@@ -84,6 +97,41 @@ class ObservedNativeSkillDriver extends CodexRuntimeDriver {
 describe.skipIf(process.env.AGENT_INFRA_CODEX_NATIVE_TEST !== "1")(
 	"Codex native installed Skill discovery",
 	() => {
+		it("resumes a text-only home containing just the pinned binary's untouched cache", async () => {
+			const home = await realpath(
+				await mkdtemp(join(tmpdir(), "codex-legacy-cache-")),
+			);
+			try {
+				const cwd = join(home, "workspace");
+				await mkdir(cwd);
+				execFileSync(CODEX_PILOT_EXECUTABLE, ["app-server"], {
+					cwd,
+					env: { HOME: home, CODEX_HOME: home, PATH: "/usr/bin:/bin" },
+					input:
+						JSON.stringify({
+							id: 1,
+							method: "initialize",
+							params: { clientInfo: { name: "fixture", version: "1" } },
+						}) + "\n",
+					timeout: 15_000,
+				});
+				const entry = join(
+					home,
+					"skills",
+					".system",
+					"openai-docs",
+					"SKILL.md",
+				);
+				expect((await readFile(entry)).length).toBeGreaterThan(0);
+				await assertTextOnlyCodexStartup(home, cwd);
+				await appendFile(entry, "modified");
+				await expect(assertTextOnlyCodexStartup(home, cwd)).rejects.toThrow(
+					"RUNTIME_NATIVE_SESSION_UNAVAILABLE",
+				);
+			} finally {
+				await rm(home, { recursive: true, force: true });
+			}
+		});
 		it("consumes the official set/list frames and records changed", async () => {
 			await verifyCodexPilotInstallation("workspace-summary-v1");
 			const descriptor = await readCodexInstalledSkillDeployment(
