@@ -203,20 +203,33 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 			(await cancel(task, "user", "finish-personal-first-turn")).status,
 		).toBe(202);
 		expect(await submit("user", "personal-device-task")).toEqual(task);
-		const nextTurn = await request(
-			`/api/v1/agents/${configuration.agentId}/tasks`,
-			"user",
-			{
-				schemaVersion: 1,
-				conversationId: task.conversationId,
-				text: "second fixture turn",
-			},
-			"personal-continuation",
-		);
-		expect(nextTurn.status).toBe(404);
+		const continueTurn = (key: string) =>
+			request(
+				`/api/v1/agents/${configuration.agentId}/tasks`,
+				"user",
+				{
+					schemaVersion: 1,
+					conversationId: task.conversationId,
+					text: "second fixture turn",
+				},
+				key,
+			);
+		const nextTurn = await continueTurn("personal-continuation");
+		expect(nextTurn.status).toBe(202);
+		const next = (await nextTurn.json()) as Accepted;
+		expect(next.conversationId).toBe(task.conversationId);
+		expect(next.executionId).not.toBe(task.executionId);
+		const replay = await continueTurn("personal-continuation");
+		expect(replay.status).toBe(202);
+		expect(await replay.json()).toEqual(next);
+		expect((await continueTurn("while-second-is-pending")).status).toBe(404);
 		expect(
-			await sql`select execution_id from platform.conversation_executions where conversation_id=${task.conversationId}`,
-		).toEqual([{ execution_id: task.executionId }]);
+			await sql`select execution_id, personal_submit_fence from platform.conversation_executions
+				where conversation_id=${task.conversationId} order by created_at, execution_id`,
+		).toEqual([
+			{ execution_id: task.executionId, personal_submit_fence: null },
+			{ execution_id: next.executionId, personal_submit_fence: null },
+		]);
 		const separate = await submit("user", "separate-personal-task");
 		expect(separate.conversationId).not.toBe(task.conversationId);
 		expect(separate.executionId).not.toBe(task.executionId);

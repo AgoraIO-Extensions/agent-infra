@@ -165,6 +165,7 @@ export function createConversationDispatchUseCaseV1(
 			| "denied"
 			| "unavailable"
 			| "unknown"
+			| "continuation_unknown"
 			| "result_unknown"
 			| "running"
 			| "completed"
@@ -1065,17 +1066,22 @@ export function createConversationDispatchUseCaseV1(
 				if (
 					outcome === "unavailable" ||
 					outcome === "unknown" ||
+					outcome === "continuation_unknown" ||
 					outcome === "result_unknown" ||
 					outcome === "running"
 				) {
-					const unknown = outcome === "unknown" || outcome === "result_unknown";
+					// A reserved continuation keeps its original outbox until its own send or result can be reconciled.
+					const unknown =
+						outcome === "unknown" ||
+						outcome === "continuation_unknown" ||
+						outcome === "result_unknown";
 					return retry(
 						dependencies.store,
 						claim,
 						retryDelayMs,
 						outcome === "result_unknown"
 							? "PERSONAL_RUNTIME_RESULT_UNKNOWN"
-							: outcome === "unknown"
+							: unknown
 								? "PERSONAL_RUNTIME_ACCEPTANCE_UNKNOWN"
 								: outcome === "running"
 									? "PERSONAL_RUNTIME_RUNNING"

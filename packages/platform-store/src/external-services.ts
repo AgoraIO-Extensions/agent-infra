@@ -72,10 +72,23 @@ async function lockPersonalOperation(
 		throw new PersonalRuntimeForbidden();
 	await tx`select s.id from platform.external_services s join platform.agent_personal_runtime_bindings b
 		on b.service_id=s.id where b.agent_id=${claim.agentId} for share of b,s`;
-	const [row] = await tx<(PersonalReceipt & { firstSubmit: boolean })[]>`
+	const [row] = await tx<
+		(PersonalReceipt & {
+			firstSubmit: boolean;
+			previous: {
+				executionId: string;
+				sessionRef: string;
+				workspaceCwd: string;
+			} | null;
+		})[]
+	>`
 		select e.personal_submit_fence is null as "firstSubmit",
-			e.personal_session_ref as "sessionRef", e.personal_workspace_ref as "workspaceCwd"
+			e.personal_session_ref as "sessionRef", e.personal_workspace_ref as "workspaceCwd",
+			case when p.execution_id is not null then jsonb_build_object('executionId',p.execution_id,
+				'sessionRef',p.personal_session_ref,'workspaceCwd',p.personal_workspace_ref) end as previous
 		from platform.conversation_executions e
+		left join platform.conversation_executions p on p.execution_id = case when e.personal_submit_fence is null
+			then platform.personal_runtime_predecessor(e.conversation_id,e.execution_id) else e.personal_previous_execution_id end
 		where e.execution_id=${claim.executionId}
 			and platform.personal_runtime_authorized(e.personal_runtime_target,e.agent_id,e.actor_id,e.principal_type)
 			and (e.personal_submit_fence is not null or e.personal_runtime_target=platform.current_personal_runtime(e.agent_id))
@@ -332,10 +345,11 @@ export class ExternalServiceStore {
 	// Settlement needs only durable routing and acceptance facts, including after revocation.
 	async personalExecutionReceipt(executionId: string) {
 		const [row] = await this.sql<
-			{ state: "hosted" | "unconfirmed" | "accepted" }[]
+			{ state: "hosted" | "unconfirmed" | "continuation" | "accepted" }[]
 		>`
 			select case when personal_runtime_target is null then 'hosted'
-				when personal_session_ref is null then 'unconfirmed' else 'accepted' end as state
+				when personal_session_ref is not null then 'accepted'
+				when personal_previous_execution_id is not null then 'continuation' else 'unconfirmed' end as state
 			from platform.conversation_executions where execution_id=${executionId}`;
 		if (!row) throw new Error("Missing Execution");
 		return row.state;
@@ -355,16 +369,20 @@ export class ExternalServiceStore {
 		return row.target;
 	}
 
-	async reservePersonalRuntimeSubmit(claim: ConversationDispatchClaimV1) {
+	async reservePersonalRuntimeSubmit(
+		claim: ConversationDispatchClaimV1,
+		supportsResume = false,
+	) {
 		return this.sql.begin(async (tx) => {
-			const { firstSubmit, sessionRef, workspaceCwd, state } =
+			const { firstSubmit, sessionRef, workspaceCwd, state, previous } =
 				await lockPersonalOperation(tx, claim);
 			if (firstSubmit) {
 				if (claim.stopPending) throw new PersonalRuntimeForbidden();
+				if (previous && !supportsResume) throw new PersonalRuntimeForbidden();
 				// Reserving the outbound call occupies this conversation. A lost reply
 				// leaves the same Execution unknown, so a reclaimed lease only queries.
 				const [reserved] = await tx`update platform.conversation_executions e
-					set status='unknown', personal_submit_fence=${claim.deliveryFence}, updated_at=clock_timestamp()
+					set status='unknown', personal_previous_execution_id=${previous?.executionId ?? null}, personal_submit_fence=${claim.deliveryFence}, updated_at=clock_timestamp()
 					where e.execution_id=${claim.executionId} and e.status in ('submitted','waiting')
 					and e.delivery_fence=${claim.executionDeliveryFence}
 					and exists(select 1 from platform.agent_applications a where a.agent_id=e.agent_id and a.status='available' and a.desired_state='running')
@@ -377,6 +395,7 @@ export class ExternalServiceStore {
 				await recordTaskStatus(tx, state, "unknown", claim.leaseOwner);
 			}
 			return {
+				...(previous ? { previous } : {}),
 				firstSubmit,
 				sessionRef,
 				workspaceCwd,
@@ -392,6 +411,9 @@ export class ExternalServiceStore {
 			const existing = await lockPersonalOperation(tx, claim);
 			if (
 				existing.firstSubmit ||
+				(existing.previous &&
+					(existing.previous.sessionRef !== receipt.sessionRef ||
+						existing.previous.workspaceCwd !== receipt.workspaceCwd)) ||
 				!receipt.sessionRef ||
 				(existing.sessionRef !== null &&
 					(existing.sessionRef !== receipt.sessionRef ||

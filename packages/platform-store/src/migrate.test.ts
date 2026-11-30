@@ -2363,6 +2363,7 @@ describe("published Relay authority migration", () => {
 			111,
 			112,
 			113,
+			114,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2560,9 +2561,13 @@ describe("published Relay authority migration", () => {
 			idx: 112,
 			tag: "0112_wecom_batch_input",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 113)).toMatchObject({
 			idx: 113,
 			tag: "0113_wecom_final_route",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 114,
+			tag: "0114_personal_runtime_continuation",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3333,6 +3338,7 @@ describe("published Relay authority migration", () => {
 				"conversation_executions:personal_submit_fence",
 				"conversation_executions:personal_session_ref",
 				"conversation_executions:personal_workspace_ref",
+				"conversation_executions:personal_previous_execution_id",
 				"conversation_executions:managed_runtime_target",
 				"workload_reconciliations:registered_pod_uid",
 				...["agent_id", "source", "registration"].map(

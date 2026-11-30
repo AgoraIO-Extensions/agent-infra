@@ -171,7 +171,7 @@ async function snapshotHistory(beforeUpgrade = false) {
 			record = `(${record}) || '{
 				"terminal_observed_at":null, "external_service_id":null, "external_service_revision":null,
 				"queued_supplement_message_id":null, "personal_runtime_target":null,
-				"personal_submit_fence":null, "personal_session_ref":null, "personal_workspace_ref":null,
+				"personal_previous_execution_id":null, "personal_submit_fence":null, "personal_session_ref":null, "personal_workspace_ref":null,
 				"managed_runtime_target":null
 			}'::jsonb`;
 		snapshots.push(
