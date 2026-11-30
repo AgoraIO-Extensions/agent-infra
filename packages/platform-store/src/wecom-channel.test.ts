@@ -4254,12 +4254,15 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			});
 		},
 	);
-	const remainingWindowMs = async (executionId: string | null) => {
-		const [row] = await sql<{ remaining: number }[]>`
-			select extract(epoch from (available_at - clock_timestamp())) * 1000 as remaining
+	const windowMs = async (
+		executionId: string | null,
+		since: "created_at" | "updated_at" = "created_at",
+	) => {
+		const [row] = await sql<{ duration: number }[]>`
+			select extract(epoch from (available_at - ${sql(since)})) * 1000 as duration
 			from platform.outbox_items
 			where id = ${`conversation:turn:${executionId}`}`;
-		return Number(row?.remaining ?? 0);
+		return Number(row?.duration);
 	};
 	const messagesOf = (executionId: string | null) =>
 		sql<{ message_id: string; text: string }[]>`
@@ -4914,38 +4917,42 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 	);
 
 	it(
-		"uses Hermes short, long, and attachment windows",
+		"uses the latest fragment’s Unicode code-point length for Hermes merge windows",
 		mergeTimeout,
 		async () => {
 			await settleReceipts();
 			const short = await mergeChannel().receive(
 				event("merge_window_short", "merge_window_short", {
-					text: "a".repeat(3_899),
+					text: `${"a".repeat(3_898)}🌊`,
 					images: 0,
 				}),
 			);
-			const shortRemaining = await remainingWindowMs(short.executionId);
-			expect(shortRemaining).toBeGreaterThan(400);
-			expect(shortRemaining).toBeLessThan(1_200);
+			expect(await windowMs(short.executionId)).toBeCloseTo(600, -1);
 
 			const long = await mergeChannel().receive(
 				event("merge_window_long", "merge_window_long", {
-					text: "a".repeat(3_900),
+					text: `${"a".repeat(3_899)}🌊`,
 					images: 0,
 				}),
 			);
-			const longRemaining = await remainingWindowMs(long.executionId);
-			expect(longRemaining).toBeGreaterThan(1_700);
-			expect(longRemaining).toBeLessThan(2_600);
+			expect(await windowMs(long.executionId)).toBeCloseTo(2_000, -1);
+			await reopenFixtureWindow(long.executionId);
+			const latest = await mergeChannel().receive(
+				event("merge_window_long", "merge_window_one_code_point", {
+					text: "🌊",
+					images: 0,
+				}),
+			);
+			expect(latest.executionId).toBe(long.executionId);
+			expect(await windowMs(latest.executionId, "updated_at")).toBeCloseTo(
+				600,
+				-1,
+			);
 
 			const attachment = await mergeChannel().receive(
 				event("merge_window_attachment", "merge_window_attachment"),
 			);
-			const attachmentRemaining = await remainingWindowMs(
-				attachment.executionId,
-			);
-			expect(attachmentRemaining).toBeGreaterThan(500);
-			expect(attachmentRemaining).toBeLessThan(1_400);
+			expect(await windowMs(attachment.executionId)).toBeCloseTo(800, -1);
 
 			for (const executionId of [
 				short.executionId,
@@ -4958,7 +4965,6 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			}
 		},
 	);
-
 	it(
 		"merges several images within the limit, re-timing the window until the text",
 		mergeTimeout,

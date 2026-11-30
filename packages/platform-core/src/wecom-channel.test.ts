@@ -432,35 +432,66 @@ describe("managed WeCom channel", () => {
 				.executions.map(({ status }) => status),
 		).toEqual(["submitted", "waiting", "waiting", "waiting"]);
 	});
-	it("persists /busy mode per mapping and forwards it to the execution admission", async () => {
+	it("matches the session-scoped busy config trace from Hermes ccd8fab2", async () => {
 		const f = fixture();
+		// Hermes tests/gateway/test_session_busy_controls.py reads/writes key=busy, scope=session.
+		// Its TUI fixture configures steer; PRD §10.3 gives each WeCom sender a default of interrupt.
+		// The later authorized operator reads/writes A again; on WeCom those commands stay with A.
+		const trace = [
+			["A", "/busy", "query", "interrupt"],
+			["A", "/busy queue", "set", "queue"],
+			["A", "/busy", "query", "queue"],
+			["B", "/busy", "query", "interrupt"],
+			["A", "/busy", "query", "queue"],
+			["A", "/busy queue", "set", "queue"],
+			["A", "/busy", "query", "queue"],
+			["B", "/busy", "query", "interrupt"],
+		] as const;
+		for (const [
+			index,
+			[senderId, text, busyCommand, busyMode],
+		] of trace.entries()) {
+			expect(
+				await f.useCase.receive({
+					...message,
+					senderId,
+					eventId: `busy-${index}`,
+					text,
+				}),
+			).toMatchObject({
+				outcome: "accepted",
+				receipt: {
+					status: "busy_mode",
+					busyCommand,
+					busyMode,
+					executionId: null,
+				},
+			});
+		}
 		expect(
-			await f.useCase.receive({ ...message, text: "/busy" }),
-		).toMatchObject({
-			outcome: "accepted",
-			receipt: {
-				status: "busy_mode",
-				busyMode: "interrupt",
-				busyCommand: "query",
-			},
+			[...f.conversations.values()].flatMap((c) => c.snapshot().executions),
+		).toEqual([]);
+		const first = await f.useCase.receive({
+			...message,
+			senderId: "A",
+			eventId: "after-busy",
 		});
-		expect(
-			await f.useCase.receive({
-				...message,
-				eventId: "busy-set",
-				text: "/busy queue",
-			}),
-		).toMatchObject({
-			outcome: "accepted",
-			receipt: { status: "busy_mode", busyMode: "queue", busyCommand: "set" },
-		});
-		expect(f.busyModes.size).toBe(1);
-		const next = await f.useCase.receive({ ...message, eventId: "after-busy" });
-		expect(next).toMatchObject({
+		expect(first).toMatchObject({
 			outcome: "accepted",
 			receipt: { status: "accepted" },
 		});
-		expect(f.plans.at(-1)?.requestDigest).toBeDefined();
+		const second = await f.useCase.receive({
+			...message,
+			senderId: "A",
+			eventId: "while-busy",
+		});
+		expect(second).toMatchObject({
+			outcome: "accepted",
+			receipt: { status: "accepted", queuePosition: 1 },
+		});
+		expect(
+			[...f.conversations.values()].flatMap((c) => c.snapshot().stops),
+		).toEqual([]);
 	});
 	it("rejects an invalid /busy mode without changing the persisted selection", async () => {
 		const f = fixture();
