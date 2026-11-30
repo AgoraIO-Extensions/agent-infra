@@ -228,6 +228,7 @@ test("image build validates reproducibility and read-only non-root execution", a
 				"apps/platform-api/Dockerfile",
 				"apps/platform-worker/Dockerfile",
 				"apps/enterprise-directory-sync/Dockerfile",
+				"apps/agents-anywhere-adapter/Dockerfile",
 				"apps/agent-runtime-host/Dockerfile",
 			]),
 		});
@@ -242,6 +243,7 @@ test("image build validates reproducibility and read-only non-root execution", a
 			"platformApi",
 			"platformWorker",
 			"enterpriseDirectorySync",
+			"agentsAnywhereAdapter",
 			"runtimeHost",
 		]);
 		for (const image of Object.values(manifest.images)) {
@@ -260,7 +262,7 @@ test("image build validates reproducibility and read-only non-root execution", a
 		const builds = calls.filter(
 			(args) => args[0] === "buildx" && args[1] === "build",
 		);
-		assert.equal(builds.length, 10);
+		assert.equal(builds.length, 12);
 		const contexts = new Set(builds.map((args) => args.at(-1)));
 		assert.equal(contexts.size, 1);
 		assert.notEqual(resolve([...contexts][0]), repositoryRoot);
@@ -299,14 +301,14 @@ test("image build validates reproducibility and read-only non-root execution", a
 		assert.equal(
 			calls.filter((args) => args[0] === "load" && args[1] === "--input")
 				.length,
-			10,
+			12,
 		);
 		const pushes = calls.filter((args) => args[0] === "push");
 		const readbacks = calls.filter(
 			(args) => args[0] === "manifest" && args[1] === "inspect",
 		);
-		assert.equal(pushes.length, 5);
-		assert.equal(readbacks.length, 5);
+		assert.equal(pushes.length, 6);
+		assert.equal(readbacks.length, 6);
 		assert.ok(
 			calls.indexOf(pushes[0]) >
 				calls.findLastIndex(
@@ -315,10 +317,12 @@ test("image build validates reproducibility and read-only non-root execution", a
 			"publication must start only after every reproducibility build passes",
 		);
 		const probes = calls.filter(
-			(args) =>
-				args[0] === "run" &&
-				!args.includes("--entrypoint") &&
-				!args.includes("/probe/runtime-image-probe.mjs"),
+			(args) => {
+				if (args[0] !== "run" || args.includes("/probe/runtime-image-probe.mjs") || args.includes("-u"))
+					return false;
+				const entrypointIndex = args.indexOf("--entrypoint");
+				return entrypointIndex < 0 || args[entrypointIndex + 1] !== "id";
+			},
 		);
 		const nativeProbes = calls.filter(
 			(args) =>
@@ -359,9 +363,11 @@ test("image build validates reproducibility and read-only non-root execution", a
 			manifest.images.runtimeHost.digest,
 		);
 		const userProbes = calls.filter(
-			(args) => args[0] === "run" && args.includes("--entrypoint"),
+			(args) =>
+				args[0] === "run" &&
+				args[args.indexOf("--entrypoint") + 1] === "id",
 		);
-		assert.equal(probes.length, 5);
+		assert.equal(probes.length, 6);
 		assert.equal(userProbes.length, 5);
 		for (const args of userProbes) {
 			assert.ok(args.includes("--read-only"));
@@ -384,6 +390,9 @@ test("image build validates reproducibility and read-only non-root execution", a
 					args[args.indexOf("--add-host") + 1],
 					"agent-infra-api:127.0.0.1",
 				);
+			} else if (args[referenceIndex].includes("/agents-anywhere-adapter:")) {
+				assert.equal(args[referenceIndex + 1], "--input-type=module");
+				assert.match(args.at(-1), /dist\/index\.mjs/);
 			} else {
 				assert.equal(args[referenceIndex + 1], "node");
 				if (
@@ -517,8 +526,8 @@ test("image publication isolates mutable tags by platform", async () => {
 				.map((args) => args[1]);
 		const amd64References = await publishedReferences(amd64);
 		const arm64References = await publishedReferences(arm64);
-		assert.equal(amd64References.length, 5);
-		assert.equal(arm64References.length, 5);
+		assert.equal(amd64References.length, 6);
+		assert.equal(arm64References.length, 6);
 		assert.ok(
 			amd64References.every((reference) =>
 				reference.endsWith(`:${commitSha}-linux-amd64`),
