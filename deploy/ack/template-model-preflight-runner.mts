@@ -66,9 +66,19 @@ async function run() {
 		for (let attempt = 0; attempt < 5; attempt++) {
 			const localBefore = Date.now();
 			const started = performance.now();
-			const health = await fetch(new URL("/healthz", origin), {
-				redirect: "error", cache: "no-store", signal,
-			});
+			let health: Response | undefined;
+			for (let healthAttempt = 0; healthAttempt < 5; healthAttempt++) {
+				try {
+					health = await fetch(new URL("/healthz", origin), {
+						redirect: "error", cache: "no-store", signal,
+					});
+					break;
+				} catch (error) {
+					if (signal.aborted || healthAttempt === 4) throw error;
+					await delay(250, undefined, { signal });
+				}
+			}
+			if (!health) fail();
 			const hostSecond = Date.parse(health.headers.get("date") ?? "");
 			await health.body?.cancel();
 			const localAfter = Date.now();
