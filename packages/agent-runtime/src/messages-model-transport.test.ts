@@ -1712,6 +1712,55 @@ it("marks a Paseo turn unknown when its model request loses the upstream respons
 	}
 });
 
+it.each([true, false])(
+	"routes workspace commits only with the OpenCode mutation binding (%s)",
+	async (bound) => {
+		const committed: string[] = [];
+		const commitMutation = async (
+			id: string,
+			bytes: AsyncIterable<Uint8Array>,
+		) => {
+			const chunks = [];
+			for await (const chunk of bytes) chunks.push(chunk);
+			committed.push(id, Buffer.concat(chunks).toString());
+		};
+		const transport = await openRuntimeMessagesTransport({
+			client: "opencode",
+			model: "claude-opus-5",
+			effort: "high",
+			endpoint: "https://model.example.test",
+			authentication: "bearer",
+			credential: "synthetic-credential",
+			admit: async () => {},
+			openCodeSkills: {
+				folders: [],
+				verifySources: vi.fn(),
+				revalidate: vi.fn(),
+				...(bound ? { commitMutation } : {}),
+			},
+		});
+		try {
+			const response = await fetch(
+				transport.modelAccess.endpoint + "/opencode/workspace-commit",
+				{
+					method: "POST",
+					headers: {
+						"x-api-key": transport.modelAccess.credential,
+						"x-agent-infra-tool-call": "call%2F1",
+					},
+					body: "updated",
+				},
+			);
+			await response.arrayBuffer();
+			expect(response.ok).toBe(bound);
+			if (bound) expect(response.status).toBe(204);
+			expect(committed).toEqual(bound ? ["call/1", "updated"] : []);
+		} finally {
+			await transport.close();
+		}
+	},
+);
+
 it.each([
 	...([true, false] as const).map((mutations) => ({
 		tools: [{ name: "edit" }, { name: "read" }, { name: "write" }],

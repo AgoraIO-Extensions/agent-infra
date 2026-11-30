@@ -259,6 +259,7 @@ export async function openRuntimeMessagesTransport(
 					: request.headers.authorization !== `Bearer ${token}`) ||
 				(!skillList &&
 					!skillReader &&
+					!mutation &&
 					![
 						"/v1/messages",
 						"/v1/messages?beta=true",
