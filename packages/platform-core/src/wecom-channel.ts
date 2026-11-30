@@ -1200,6 +1200,7 @@ export interface WecomQueueNoticeStorePortV1 {
 /** 在该消息自己的 stream 上发送一帧 `finish=false` 的覆盖更新；最终回复开始后不再发送。 */
 export interface WecomStreamUpdatePortV1 {
 	update(input: {
+		readonly receiptId: string;
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly text: string;
@@ -1241,6 +1242,7 @@ export function createWecomQueueNoticeV1(dependencies: {
 				let result: "sent" | "failed" | "unknown" = "failed";
 				try {
 					result = await dependencies.sender.update({
+						receiptId: notice.receiptId,
 						scope: notice.scope,
 						replyHandle: notice.replyHandle,
 						text:

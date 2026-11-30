@@ -27,6 +27,7 @@ import {
 import { PostgresScopedPlatformAuditQueryV1 } from "./scoped-audit-query.ts";
 import { markSessionSandboxReadyFixture } from "./session-sandbox.fixture.ts";
 import { PostgresWecomChannelV1 } from "./wecom-channel.ts";
+import { PostgresWecomConnectionsV1 } from "./wecom-connections.ts";
 import { completeWecomExecutionFixture } from "./wecom-receipt.fixture.ts";
 
 let db: PostgresTestDatabase;
@@ -1528,6 +1529,26 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 		const accepted = await channel(owner).receive(event, fence);
 		if (accepted.outcome !== "accepted")
 			throw new Error("Expected WebSocket acceptance");
+		const notices = new PostgresWecomConnectionsV1(db);
+		const noticeClaim = { ...fence, ...event, leaseUntil: new Date() };
+		try {
+			expect(
+				await notices.current(noticeClaim, accepted.receipt.receiptId),
+			).toBe(true);
+			expect(
+				await notices.current(
+					{ ...noticeClaim, fence: 2 },
+					accepted.receipt.receiptId,
+				),
+			).toBe(false);
+			await sql`update platform.conversations set wecom_content_closed=true where id=${accepted.receipt.conversationId}`;
+			expect(
+				await notices.current(noticeClaim, accepted.receipt.receiptId),
+			).toBe(false);
+			await sql`update platform.conversations set wecom_content_closed=false where id=${accepted.receipt.conversationId}`;
+		} finally {
+			await notices.close();
+		}
 		await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
 		expect(
 			await channel().receive({ ...event, replyHandle: "callback-route" }),

@@ -209,7 +209,7 @@ function mediaRejection(row: Row): WecomMediaRejectionV1 {
 		: { reason: "failed", maxBytes: null };
 }
 /** /new closes business delivery for the whole rotated Conversation, including completed executions. */
-function wecomContentOpen(sql: postgres.ISql) {
+export function wecomContentOpen(sql: postgres.ISql) {
 	return sql`not exists (select 1 from platform.conversations closed
 		where closed.id=r.conversation_id and closed.wecom_content_closed)`;
 }
