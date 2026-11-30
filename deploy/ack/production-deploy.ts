@@ -79,6 +79,7 @@ const keptLogs = 30;
 const networkEvidenceFiles = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "evidence.json",
 	AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "rollback-evidence.json",
+	AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: "networkpolicy-config.json",
 };
 
 export class DeployError extends Error {
