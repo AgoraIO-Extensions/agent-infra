@@ -8,7 +8,7 @@ run-name: >-
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [main]
 
@@ -530,6 +530,34 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Check affected properties and mutants
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PROPERTY_EVIDENCE: ${{ runner.temp }}/properties
+        run: |
+          set -euo pipefail
+          if [[ ! -f scripts/gate-properties.mjs ]]; then
+            # Existing PRs can predate the gate. Test their source with the base branch's tools.
+            validator="$RUNNER_TEMP/property-validator"
+            subject="$RUNNER_TEMP/property-subject"
+            git worktree add --detach "$validator" "$BASE_SHA"
+            pnpm --dir "$validator" --filter agent-infra install --frozen-lockfile
+            git worktree add --detach "$subject" "$HEAD_SHA"
+            cd "$subject"
+            git restore --source="$BASE_SHA" --worktree -- scripts/gate-properties.mjs tests/properties
+            ln -s "$validator/node_modules" node_modules
+          fi
+          node scripts/gate-properties.mjs minimal "$BASE_SHA" "$HEAD_SHA"
+      - name: Preserve affected property results
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pr-properties-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/properties
+          if-no-files-found: warn
 
       - name: Check formatting and lint
         run: pnpm check
@@ -1108,6 +1136,60 @@ jobs:
       - name: Report CI waiver
         if: ${{ needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip == 'true' }}
         run: echo 'CI and Workload kind waived by the live ci:skip label; tests did not run.' >> "$GITHUB_STEP_SUMMARY"
+
+  secret-scan:
+    if: github.event_name == 'push' || github.base_ref == 'main'
+    uses: ./.github/workflows/secret-scan.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  pr-gate:
+    name: PR Gate
+    needs: [ci, workload-kind, changes, ci-exemption, secret-scan]
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout trusted Issue Gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Summarize native validation and live Issue ownership
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_RESULT: ${{ needs.ci.result }}
+          SCAN_RESULT: ${{ needs.secret-scan.result }}
+          WORKLOAD_RESULT: ${{ needs.workload-kind.result }}
+          WORKLOAD_REQUIRED: ${{ needs.changes.outputs.workload }}
+          WAIVED: ${{ needs.ci-exemption.outputs.skip }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { runGate } from './.github/scripts/pr-gates.mjs';
+          const env = process.env;
+          const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH));
+          const issue = await runGate({ mode: 'issue', repository: env.GITHUB_REPOSITORY, event });
+          const skipped = env.WAIVED === 'true' || env.WORKLOAD_REQUIRED === 'false';
+          const expected = skipped ? 'skipped' : 'success';
+          const reason = env.WAIVED === 'true' ? 'ci:skip' : 'unaffected paths';
+          const rows = [
+            'CI | ' + (env.WAIVED === 'true' && env.CI_RESULT === 'success' ? 'waived by ci:skip' : env.CI_RESULT),
+            'Issue Gate | ' + (issue.ok ? 'passed' : 'failed'),
+            'Secret scan | ' + env.SCAN_RESULT,
+            'Workload kind | ' + env.WORKLOAD_RESULT + (skipped ? ' (' + reason + ')' : ''),
+          ];
+          appendFileSync(env.GITHUB_STEP_SUMMARY, '| Check | Result |\n| --- | --- |\n' + rows.map(row => '| ' + row + ' |').join('\n') +
+            '\n\nGitHub enforces conversation resolution on this PR.\n');
+          console.log(issue.description);
+          if (!issue.ok || env.CI_RESULT !== 'success' || env.SCAN_RESULT !== 'success' || env.WORKLOAD_RESULT !== expected)
+            process.exitCode = 1;
+          JS
 
   workload-kind:
     name: Workload kind

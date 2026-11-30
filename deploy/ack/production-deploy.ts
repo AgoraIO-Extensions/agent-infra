@@ -605,6 +605,18 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
 	bindReleasePlan(context, active.revision, publication);
+	if (context.phase === "plan" && command === "deploy") {
+		// Only the public source and digests of the selected workload roles leave the runner.
+		const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, roles]) => [name, {
+			commitSha: release.source.sha,
+			images: Object.fromEntries(Object.keys(roles).map(key => {
+				const { repository, digest } = release.manifests[name]!.images[key]!;
+				return [key, { repository, digest }];
+			})),
+		}]));
+		const candidate = { source: { repository: release.source.repository, sha: release.source.sha }, manifests };
+		output(context, "release", Buffer.from(JSON.stringify(candidate)).toString("base64url"));
+	}
 	context.receipt.sourceSha = release.source.sha;
 	context.receipt.version = release.version;
 	context.receipt.publication = { runId: release.source.releaseRun, attempt: release.source.attempt };

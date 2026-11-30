@@ -480,10 +480,12 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 					branchSha256: sha256("stale"),
 				}),
 			);
-			rejected(
-				plan({ ...inputs, branch: "stale", source_sha: base }, parentEnv),
-				"PREVIEW_SOURCE_REBASE_REQUIRED",
+			const result = plan(
+				{ ...inputs, branch: "stale", source_sha: base },
+				parentEnv,
 			);
+			assert.equal(result.status, 0, result.output);
+			assert.equal(result.receipt.sourceSha, base);
 		},
 	);
 	await t.test("checks the current child workflow and run ID", () => {
@@ -554,6 +556,20 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 				branchTipSha: tip,
 			});
 			assert.equal(git(workspace, "rev-parse", "HEAD"), main);
+		},
+	);
+	await t.test(
+		"formal preview admits merged main history and rejects a feature-only source",
+		() => {
+			const parent = {
+				GITHUB_WORKFLOW_REF: repository + "/" + parentPath + "@refs/heads/main",
+			};
+			rejected(
+				plan({ branch: "feature/p1", source_sha: source }, parent),
+				"PREVIEW_SOURCE_NOT_ON_MAIN",
+			);
+			const result = plan({ branch: "main", source_sha: main }, parent);
+			assert.equal(result.status, 0, result.output);
 		},
 	);
 	await t.test("accepts main itself", () => {

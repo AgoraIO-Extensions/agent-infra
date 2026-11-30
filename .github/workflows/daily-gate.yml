@@ -1,0 +1,85 @@
+name: Daily Gate
+run-name: main | daily-gate | ${{ inputs.source_sha || github.sha }}
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact merged main commit (defaults to this run's main SHA)
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: daily-gate-${{ inputs.source_sha || github.sha }}
+  cancel-in-progress: false
+jobs:
+  gate:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
+    name: Daily Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind candidate and validator
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          git worktree add --detach "$RUNNER_TEMP/subject" "$SOURCE_SHA"
+          mkdir -p "$RUNNER_TEMP/daily-evidence"
+          echo "PROPERTY_EVIDENCE=$RUNNER_TEMP/daily-evidence" >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
+        with:
+          version: 11.20.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Run full properties and mutation testing against the candidate
+        run: |
+          set -euo pipefail
+          pnpm --filter agent-infra install --frozen-lockfile
+          git worktree add --detach "$RUNNER_TEMP/property-subject" "$SOURCE_SHA"
+          cd "$RUNNER_TEMP/property-subject"
+          git restore --source="$GITHUB_SHA" --worktree -- scripts/gate-properties.mjs tests/properties
+          ln -s "$GITHUB_WORKSPACE/node_modules" node_modules
+          node scripts/gate-properties.mjs full "" "$SOURCE_SHA"
+      - name: Run the candidate's build, regression tests and smoke
+        working-directory: ${{ runner.temp }}/subject
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm test
+          pnpm smoke
+      - name: Record exact source and result
+        if: ${{ always() }}
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/daily-evidence"
+          jq -n --arg source "$SOURCE_SHA" --arg validator "$GITHUB_SHA" --arg result "$RESULT" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{sourceSha:$source,validatorSha:$validator,result:$result,run:$run,attempt:$attempt}' > "$RUNNER_TEMP/daily-evidence/daily.json"
+      - name: Preserve Daily evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: daily-gate-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/daily-evidence/daily.json
+          if-no-files-found: error
+      - name: Preserve property examples and mutation results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: daily-properties-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/daily-evidence
+          if-no-files-found: warn

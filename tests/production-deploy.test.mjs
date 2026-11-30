@@ -1731,6 +1731,11 @@ test("#4506 deploy plan records the internal registry check without the registry
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0);
 	const receipt = h.receipt();
+	const envelope = h.output().match(/^release=([A-Za-z0-9_-]+)$/mu);
+	assert.ok(envelope, "production release uses single-line workflow output");
+	const candidate = JSON.parse(Buffer.from(envelope[1], "base64url"));
+	assert.equal(candidate.source.sha, receipt.sourceSha);
+	assert.equal(Object.keys(candidate.manifests).length, 3);
 	assert.deepEqual(receipt.images.counts, { present: 2 });
 	assert.equal(receipt.images.passed, true);
 	assert.deepEqual(

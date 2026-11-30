@@ -80,7 +80,7 @@ case "$*" in
 "rev-parse HEAD") echo ${main};;
 "rev-parse --verify FETCH_HEAD^{commit}") echo ${sha};;
 "cat-file -t ${sha}") echo commit;;
-"check-ref-format refs/heads/feature/p1"|"merge-base --is-ancestor ${main} ${sha}"|"merge-base --is-ancestor ${sha} ${sha}") exit 0;;
+"check-ref-format refs/heads/feature/p1"|"merge-base --is-ancestor ${sha} ${main}"|"merge-base --is-ancestor ${sha} ${sha}") exit 0;;
 "fetch --quiet --no-tags --no-recurse-submodules --filter=tree:0 https://github.com/${repository}.git refs/heads/feature/p1") exit 0;;
 *) exit 1;;
 esac\n`,
@@ -1319,12 +1319,12 @@ for (const [label, change, error] of [
 			writeFileSync(
 				path,
 				readFileSync(path, "utf8").replace(
-					`"merge-base --is-ancestor ${main} ${sha}"|`,
+					`"merge-base --is-ancestor ${sha} ${main}"|`,
 					"",
 				),
 			);
 		},
-		/PREVIEW_SOURCE_REBASE_REQUIRED/,
+		/PREVIEW_SOURCE_NOT_ON_MAIN/,
 	],
 ]) {
 	test("rejects " + label + " before dispatch", async (t) => {
