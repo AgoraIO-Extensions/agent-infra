@@ -32,6 +32,18 @@ import {
 	piPaseoBrowserTools,
 } from "./pi-paseo-browser.js";
 
+it("includes content search with the workspace tools", () => {
+	const launch = piPaseoBrowserLaunch(
+		{ port: 31000, token: "t".repeat(43), operations: [] },
+		false,
+		true,
+	);
+	expect(launch.args).toContain("--tools");
+	expect(launch.args[1]).toBe(
+		"mcp__agent-infra-browser__write_report,write,edit,ls,find,grep",
+	);
+});
+
 type ToolCall = { name: string; input: Record<string, unknown> };
 
 function reply(
