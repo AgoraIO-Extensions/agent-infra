@@ -206,6 +206,7 @@ beforeAll(async () => {
 		{ idx: 108, tag: "0108_connection_historical_revocation" },
 		{ idx: 109, tag: "0109_personal_api_relay_key" },
 		{ idx: 110, tag: "0110_personal_relay_selection" },
+		{ idx: 111, tag: "0111_wecom_conversation_predecessor" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -505,6 +506,7 @@ describe("personal credential disable authority append", () => {
 		expectedData.conversations = expectedData.conversations.map((row) => ({
 			...(row as Record<string, unknown>),
 			personal_runtime_target: null,
+			wecom_content_closed: false,
 		}));
 		if (!expectedData.conversation_executions)
 			throw new Error("Missing historical Execution snapshot");

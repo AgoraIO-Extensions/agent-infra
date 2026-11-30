@@ -327,7 +327,7 @@ export function createWecomWebSocketV1(options: {
 	 */
 	type StreamFrame = {
 		readonly text: string;
-		/** 每帧发送前的复核；处理中提示没有复核，取出后立即同步发送。 */
+		/** 实际发送前复核当前回执的投递资格。 */
 		readonly prepare?: () => Promise<boolean>;
 		/** 固定处理中提示不占用进度帧预算。 */
 		readonly countsAgainstBudget?: boolean;
@@ -463,7 +463,12 @@ export function createWecomWebSocketV1(options: {
 				}
 				// 保留同正文 final 的零宽字符预算；可见进度未变时无需预留持久帧序号。
 				const content = truncateUtf8V1(frame.text, wecomProgressMaximumBytesV1);
-				if (frame.prepare && content === stream.lastAcceptedText) continue;
+				if (
+					!frame.settle &&
+					frame.prepare &&
+					content === stream.lastAcceptedText
+				)
+					continue;
 				let ready = !frame.prepare;
 				if (frame.prepare)
 					try {
@@ -876,8 +881,8 @@ export function createWecomWebSocketV1(options: {
 			let authorized = false;
 			try {
 				authorized =
-					(!input.revalidate || (await input.revalidate())) &&
 					(await current()) &&
+					(!input.revalidate || (await input.revalidate())) &&
 					authenticated &&
 					!closed &&
 					ws.connectionId === connectionId &&
@@ -997,8 +1002,8 @@ export function createWecomWebSocketV1(options: {
 			const usable = async () => {
 				try {
 					return (
-						(await input.revalidate()) &&
 						(await current()) &&
+						(await input.revalidate()) &&
 						authenticated &&
 						!closed &&
 						ws.connectionId === connectionId &&
@@ -1046,13 +1051,17 @@ export function createWecomWebSocketV1(options: {
 	/**
 	 * #3077：受理后立即在该消息的 stream 上发送 `finish=false` 的固定处理中提示。它不是业务回复：
 	 * 不经回执状态机、不重发；之后的进度帧（#3377）与最终回复在同一 stream 上覆盖它。它是该
-	 * stream 的第一帧，经同一个发送者发送；stream 已有帧或最终回复已开始时不再发送。
+	 * stream 的第一帧；后续排队提示复用该 stream 和发送节流。
 	 */
-	async function acknowledge(input: {
-		readonly scope: WecomScopeV1;
-		readonly replyHandle: string;
-		readonly text: string;
-	}): Promise<"sent" | "failed" | "unknown"> {
+	async function sendNotice(
+		input: {
+			readonly scope: WecomScopeV1;
+			readonly replyHandle: string;
+			readonly text: string;
+			readonly prepare?: () => Promise<boolean>;
+		},
+		first: boolean,
+	): Promise<"sent" | "failed" | "unknown"> {
 		let resolved: Awaited<ReturnType<typeof currentRoute>>;
 		try {
 			resolved = await currentRoute(input, input.text);
@@ -1061,13 +1070,14 @@ export function createWecomWebSocketV1(options: {
 			return "failed";
 		}
 		const { route, ws } = resolved;
-		if (streams.has(ws.requestId) || acknowledging.has(ws.requestId))
+		if (first && (streams.has(ws.requestId) || acknowledging.has(ws.requestId)))
 			return "failed";
 		return new Promise((resolve) => {
 			if (
 				!enqueueFrame(route, ws, {
 					text: input.text,
-					countsAgainstBudget: false,
+					countsAgainstBudget: !first,
+					prepare: input.prepare,
 					settle: resolve,
 				})
 			)
@@ -1100,7 +1110,10 @@ export function createWecomWebSocketV1(options: {
 			: "failed";
 	}
 	return {
-		acknowledge,
+		acknowledge: (input: Parameters<typeof sendNotice>[0]) =>
+			sendNotice(input, true),
+		updateNotice: (input: Parameters<typeof sendNotice>[0]) =>
+			sendNotice(input, false),
 		async connect() {
 			if (started || closed) return;
 			started = true;

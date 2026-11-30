@@ -2308,6 +2308,7 @@ describe("published Relay authority migration", () => {
 			108,
 			109,
 			110,
+			111,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2493,9 +2494,13 @@ describe("published Relay authority migration", () => {
 			idx: 109,
 			tag: "0109_personal_api_relay_key",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 110)).toMatchObject({
 			idx: 110,
 			tag: "0110_personal_relay_selection",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 111,
+			tag: "0111_wecom_conversation_predecessor",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3358,6 +3363,17 @@ describe("published Relay authority migration", () => {
 			expectedDelta.indexes.push(
 				"personal_relay_selections:personal_relay_selections_subject_id_service_id_pk",
 				"relay_key_versions:relay_key_provider_version_unique",
+			);
+			// 0111 adds durable rotation gates and the closed-round flag.
+			expectedDelta.columns.push(
+				"conversations:wecom_content_closed",
+				"wecom_conversation_rotations:predecessor_execution_id",
+				"wecom_conversation_predecessors:conversation_id",
+				"wecom_conversation_predecessors:predecessor_execution_id",
+				"wecom_conversation_predecessors:created_at",
+			);
+			expectedDelta.indexes.push(
+				"wecom_conversation_predecessors:wecom_conversation_predecessors_pkey",
 			);
 			// 0103 persists personal runtime selection and discovery support.
 			expectedDelta.columns.push(
