@@ -189,6 +189,8 @@ export function createPlatformWecomWorkerV1(
 				if (!sender) return "failed";
 				if (
 					input.activeChannelRevision !== undefined &&
+					// The socket rechecks evidence and releases its media reservation on failure.
+					sender !== connections?.sender &&
 					!(await sender.resolveActiveCapability?.({
 						...input,
 						channelRevision: input.activeChannelRevision,

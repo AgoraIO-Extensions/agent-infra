@@ -270,10 +270,17 @@ export function createWecomWebSocketV1(options: {
 			readonly scope: WecomScopeV1;
 		}
 	>();
-	function releaseReservation(requestId: string) {
-		const reserved = reservations.get(requestId);
-		if (!reserved) return;
-		reservations.delete(requestId);
+	function releaseReservation(input: {
+		replyHandle: string;
+		scope: WecomScopeV1;
+	}) {
+		const reserved = reservations.get(input.replyHandle);
+		if (
+			!reserved ||
+			wecomScopeKeyV1(reserved.scope) !== wecomScopeKeyV1(input.scope)
+		)
+			return;
+		reservations.delete(input.replyHandle);
 		const conversation = conversationWindow(reserved.scope);
 		for (let index = 0; index < reserved.count; index++) {
 			uploads.release(reserved.instant);
@@ -832,7 +839,6 @@ export function createWecomWebSocketV1(options: {
 		client.on(`message.${kind}`, receiveMessageFrame);
 	async function sendText(
 		input: Parameters<WecomSendPortV1["send"]>[0],
-		resolvedRequest: (requestId: string) => void,
 	): ReturnType<WecomSendPortV1["send"]> {
 		// #2982：stream 回复按企微思考过程样式渲染 `<think>`；带思考的文本不合规时退回只发答案，
 		// 思考过程不会让答案发送失败。
@@ -844,7 +850,6 @@ export function createWecomWebSocketV1(options: {
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
 			const resolved = await currentRoute(input, content, true);
-			if (resolved) resolvedRequest(resolved.ws.requestId);
 			if (!resolved || sending.has(resolved.ws.requestId) || !(await current()))
 				return "failed";
 			({ route, ws } = resolved);
@@ -904,55 +909,54 @@ export function createWecomWebSocketV1(options: {
 			sending.delete(ws.requestId);
 		}
 	}
+	async function sendActiveText(
+		input: Parameters<WecomSendPortV1["send"]>[0],
+		channelRevision: string,
+	): ReturnType<WecomSendPortV1["send"]> {
+		try {
+			const limits = await activeLimits({
+				...input,
+				channelRevision,
+				kind: "text",
+			});
+			const window = conversationWindow(input.scope);
+			if (
+				!limits ||
+				!text(input.text, Math.min(20480, limits.maxBytes)) ||
+				!input.revalidate ||
+				!(await input.revalidate()) ||
+				!(await current()) ||
+				!authenticated ||
+				closed ||
+				!window.available(now().getTime(), limits.perMinute, limits.perHour) ||
+				!window.available(now().getTime())
+			)
+				return "failed";
+			window.take(now().getTime());
+		} catch {
+			return "failed";
+		}
+		try {
+			const ack = await client.sendMessage(input.scope.peerId, {
+				msgtype: "markdown",
+				markdown: { content: input.text },
+			});
+			return ack.errcode === 0 ? "sent" : "unknown";
+		} catch (error) {
+			return providerRejected(error) ? "failed" : "unknown";
+		}
+	}
 	const sender: WecomWebSocketSenderV1 = {
 		resolveActiveCapability: async (input) =>
 			Boolean(await activeLimits(input).catch(() => null)),
 		update: (input) => update(input),
 		async send(input) {
-			if (input.activeChannelRevision !== undefined) {
-				try {
-					const limits = await activeLimits({
-						...input,
-						channelRevision: input.activeChannelRevision,
-						kind: "text",
-					});
-					const window = conversationWindow(input.scope);
-					if (
-						!limits ||
-						!text(input.text, Math.min(20480, limits.maxBytes)) ||
-						!input.revalidate ||
-						!(await input.revalidate()) ||
-						!(await current()) ||
-						!authenticated ||
-						closed ||
-						!window.available(
-							now().getTime(),
-							limits.perMinute,
-							limits.perHour,
-						) ||
-						!window.available(now().getTime())
-					)
-						return "failed";
-					window.take(now().getTime());
-				} catch {
-					return "failed";
-				}
-				try {
-					const ack = await client.sendMessage(input.scope.peerId, {
-						msgtype: "markdown",
-						markdown: { content: input.text },
-					});
-					return ack.errcode === 0 ? "sent" : "unknown";
-				} catch (error) {
-					return providerRejected(error) ? "failed" : "unknown";
-				}
-			}
-			let requestId: string | undefined;
-			const status = await sendText(input, (id) => {
-				requestId = id;
-			});
-			// 文本没有受理时不会发送媒体，归还规划时为它占用的媒体额度。
-			if (status !== "sent" && requestId) releaseReservation(requestId);
+			const status =
+				input.activeChannelRevision === undefined
+					? await sendText(input)
+					: await sendActiveText(input, input.activeChannelRevision);
+			// 文本未明确受理时，Core 不会发送该回执的媒体。
+			if (status !== "sent") releaseReservation(input);
 			return status;
 		},
 		/**
@@ -964,7 +968,7 @@ export function createWecomWebSocketV1(options: {
 				const active = input.activeChannelRevision !== undefined;
 				const resolved = await currentRoute(input, undefined, active);
 				if (!resolved || !(await current())) return null;
-				releaseReservation(resolved.ws.requestId);
+				releaseReservation(input);
 				const textLimits =
 					input.activeChannelRevision === undefined
 						? null
@@ -1024,7 +1028,7 @@ export function createWecomWebSocketV1(options: {
 					plans.push("send");
 				}
 				if (count) {
-					reservations.set(resolved.ws.requestId, {
+					reservations.set(input.replyHandle, {
 						instant,
 						count,
 						scope: resolved.route.scope,
@@ -1078,7 +1082,7 @@ export function createWecomWebSocketV1(options: {
 			)
 				return "failed";
 			sending.add(ws.requestId);
-			reservations.delete(ws.requestId);
+			reservations.delete(input.replyHandle);
 			const usable = async () => {
 				try {
 					if (input.activeChannelRevision !== undefined) {

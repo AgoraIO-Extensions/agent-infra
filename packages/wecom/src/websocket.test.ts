@@ -1939,6 +1939,61 @@ it.each([
 		}).toEqual({ plans: ["rate_limited"], outcome: "sent", sends: 1 });
 	},
 );
+it.each(["withdrawn", "rejected"] as const)(
+	"returns unused media slots after the active text is %s",
+	async (failure) => {
+		let available = true;
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: available ? "available" : "unknown",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 20480,
+				perMinute: 3,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push();
+		s.push({ msgid: "another" }, "another-request");
+		await expect.poll(() => s.messages.length).toBe(2);
+		const [first, next] = s.messages as [WecomMessageV1, WecomMessageV1];
+		const frames = provider(s.socket, () => ({ errcode: 45009 }));
+		const file = mediaInput(first, {
+			name: "answer.pdf",
+			kind: "file",
+			bytes: fileBytes(64),
+		}).file;
+		const plan = (scope: WecomMessageV1) =>
+			s.adapter.sender.planMedia({
+				scope,
+				replyHandle: scope.replyHandle,
+				activeChannelRevision: "rev1",
+				files: [file, file],
+			});
+		expect(await plan(first)).toEqual(["send", "send"]);
+		available = failure !== "withdrawn";
+		expect(
+			await s.adapter.sender.send({
+				scope: first,
+				replyHandle: first.replyHandle,
+				activeChannelRevision: "rev1",
+				text: "final",
+				revalidate: async () => true,
+			}),
+		).toBe("failed");
+		expect(
+			frames.filter((frame) => frame.cmd === "aibot_send_msg"),
+		).toHaveLength(failure === "withdrawn" ? 0 : 1);
+		available = true;
+		expect(await plan(next)).toEqual([
+			"send",
+			failure === "withdrawn" ? "send" : "rate_limited",
+		]);
+	},
+);
 it.each([
 	[6000, "unknown"],
 	[45009, "failed"],
