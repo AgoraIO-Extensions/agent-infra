@@ -45,7 +45,7 @@ import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
 import {
 	failPendingInitialTurn,
-	failPendingSupplements,
+	failUnsentSupplements,
 	sessionRequiresExecutorDrain,
 } from "./conversation-dispatch-sql.js";
 import { cancelConversationWaitingTasks } from "./conversation-dispatch-task.js";
@@ -1034,7 +1034,7 @@ export class PostgresWecomChannelV1
 												pending.execution_id,
 												generation,
 											);
-											await failPendingSupplements(
+											await failUnsentSupplements(
 												business,
 												oldConversation.id,
 												pending.execution_id,

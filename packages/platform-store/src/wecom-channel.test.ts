@@ -4222,6 +4222,27 @@ describe("WeCom attachment merge window (#3374)", () => {
 			return { original, supplement, messageId: message.message_id };
 		}
 
+		it("preserves an in-flight supplement when /new rotates the conversation", async () => {
+			await settleReceipts();
+			const sender = "supplement_new_inflight";
+			const { original, supplement } = await supplementFixture(sender);
+			await sql`update platform.outbox_items
+				set status='processing', attempt_count=1, delivery_fence=1,
+					lease_owner='test', lease_expires_at=clock_timestamp()+interval '1 minute'
+				where request_id=${supplement.receiptId} and operation='conversation.turn.supplement.v1'`;
+			const rotated = await supplementChannel().receive(
+				event(sender, `${sender}_new`, { text: "/new", images: 0 }),
+			);
+			expect(rotated.status).toBe("new_conversation");
+			const [outbox] = await sql<{ status: string }[]>`
+				select status from platform.outbox_items
+				where request_id=${supplement.receiptId} and operation='conversation.turn.supplement.v1'`;
+			expect(outbox?.status).toBe("processing");
+			const [stop] = await sql<{ status: string }[]>`
+				select status from platform.conversation_stops where execution_id=${original.executionId}`;
+			expect(stop?.status).toBe("submitted");
+		});
+
 		it("queues an earlier unsent steer before the later interrupt in one transaction", async () => {
 			await settleReceipts();
 			const sender = "interrupt_steer_fifo";
