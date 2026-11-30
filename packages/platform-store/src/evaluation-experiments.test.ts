@@ -329,6 +329,78 @@ it("accepts isolated original Tasks and default Key in the same PG transaction w
 		await sql`select id from platform.evaluation_sample_tasks where experiment_id=${experiment.experimentId}`,
 	).toHaveLength(2);
 }, 30000);
+it("freezes the Agent supplier authorization for an evaluation sample after the manual override is cleared", async () => {
+	const model = configuration.modelConfiguration;
+	const endpoint = model?.options.find(
+		(option) => option.optionId === model.defaultOptionId,
+	);
+	if (!endpoint) throw new Error("Missing sample endpoint");
+	const service = "eval-sample-relay";
+	const agentId = configuration.agentId;
+	const store = new PostgresEvaluationExperimentsV1({
+		...database,
+		directory,
+		loadDataPolicy: async () => policy,
+		loadExperimentPolicy: async () => experimentPolicy,
+		storage,
+		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
+		relayDirectory: {
+			relayAuthorizations: async () => {
+				throw new Error("Unexpected employee discovery");
+			},
+			agentRelayAuthorizations: async (instanceId, revision, subjectId) => ({
+				revision,
+				directory: {
+					schemaVersion: 3,
+					purpose: "agent-default",
+					instanceId,
+					subjectId,
+					items: [
+						{ ref: "sample-auth", displayName: "Sample", version: "issuer-1" },
+					],
+				},
+			}),
+		},
+	});
+	try {
+		await sql`insert into platform.external_services(id,model_endpoint_id,revision,active,verified,enabled_once) values(${service},${endpoint.endpointId},1,1,1,true)`;
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values(${service},1,'https://sample.example','{}',true)`;
+		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${agentId}`;
+		const command = await dataset();
+		const serviceCore = createEvaluationExperimentsV1({
+			data,
+			loadPolicy: async () => experimentPolicy,
+			transaction: store,
+		});
+		const experiment = await serviceCore.create(
+			request("runner"),
+			randomUUID(),
+			command,
+		);
+		const rows = await sql`
+			select e.execution_source, v.purpose, v.subject_id, v.service_id, v.service_revision, v.authorization_ref, v.authorization_version
+			from platform.evaluation_sample_tasks s
+			join platform.conversation_executions e on e.execution_id=s.execution_id
+			join platform.relay_key_versions v on (v.purpose,v.subject_id,v.key_version)=(e.relay_key_purpose,e.relay_key_subject_id,e.relay_key_version)
+			where s.experiment_id=${experiment.experimentId}
+		`;
+		expect(rows).toHaveLength(command.variantIds.length);
+		for (const row of rows)
+			expect(row).toMatchObject({
+				execution_source: "eval",
+				purpose: "agent-default",
+				subject_id: agentId,
+				service_id: service,
+				service_revision: 1,
+				authorization_ref: "sample-auth",
+				authorization_version: "issuer-1",
+			});
+	} finally {
+		await store.close();
+		await sql`update platform.relay_key_subjects set current_version=1 where purpose='agent-default' and subject_id=${agentId}`;
+		await sql`update platform.external_services set active=null,model_endpoint_id=null where id=${service}`;
+	}
+}, 30000);
 it("preserves application subject and eval source for the default Agent Key", async () => {
 	const command = await dataset();
 	await data.grant(request("admin"), randomUUID(), command.datasetId, {
