@@ -49,8 +49,18 @@ export const wecomReceipts = platformSchema.table(
 		streamFrameSeq: integer("stream_frame_seq").notNull().default(0),
 		busyMode: text("busy_mode"),
 		busyCommand: text("busy_command"),
+		streamStatus: text("stream_status").notNull().default("open"),
+		finalRoute: text("final_route"),
 	},
 	(table) => [
+		check(
+			"wecom_stream_status",
+			sql`${table.streamStatus} in ('open','expired','notice_sending','notice_sent','notice_failed','notice_unknown')`,
+		),
+		check(
+			"wecom_final_route",
+			sql`${table.finalRoute} in ('passive','active')`,
+		),
 		check(
 			"wecom_acceptance_status",
 			sql`${table.acceptanceStatus} in ('accepted','busy','unavailable','new_conversation','busy_mode','media_rejected')`,
