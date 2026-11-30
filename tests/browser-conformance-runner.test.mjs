@@ -146,6 +146,21 @@ test("requires evidence for all nine checks and preserves independently bound ne
 	}
 });
 
+test("rejects malformed checks even alongside a measured blocker", async () => {
+	const { receipt } = await runBrowserConformanceSuite({
+		...input,
+		runTemplate: observation,
+	});
+	const row = receipt.templates.find(({ template }) => template === "pi");
+	const read = () =>
+		readBrowserTemplateConformanceV2(receipt, deploymentRelease, "pi");
+	row.checks.files.status = "blocked";
+	row.checks.approval = null;
+	assert.deepEqual(read(), { status: "mismatch", check: "approval" });
+	row.checks = [];
+	assert.deepEqual(read(), { status: "mismatch" });
+});
+
 test("refuses malformed shared publication, duplicate rows and mismatched original journey bindings", async () => {
 	const { receipt } = await runBrowserConformanceSuite({
 		...input,

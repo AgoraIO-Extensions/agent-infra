@@ -242,12 +242,16 @@ export function readBrowserConformanceRow(
 	}
 	const checks = record(row.checks);
 	const passedChecks: Partial<Record<Check, string>> = {};
-	if (!checks) reject("checks-missing", "missing");
-	else {
+	if (!checks) {
+		if (Object.hasOwn(row, "checks")) reject("invalid-checks");
+		else reject("checks-missing", "missing");
+	} else {
 		for (const check of browserConformanceChecks) {
 			const entry = record(checks[check]);
 			if (!entry) {
-				reject("missing", "missing", check);
+				if (Object.hasOwn(checks, check))
+					reject("invalid-entry", "mismatch", check);
+				else reject("missing", "missing", check);
 				continue;
 			}
 			const { status, evidenceHash } = entry;
