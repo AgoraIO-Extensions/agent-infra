@@ -40,6 +40,7 @@ test("template model config binds the relay credential into the V4 option", asyn
 	assert.match(source, /modelCredentialFile/);
 	assert.match(source, /writeFile\(modelCredentialFile, modelCredential/u);
 });
+
 const baseJob = {
 	schemaVersion: 1,
 	scope: "isolated-template-real-model",
@@ -66,6 +67,37 @@ const baseJob = {
 	expectedResourceLimits: { cpu: "1", memory: "2Gi" },
 	placement: { nodeSelector: { type: "virtual-kubelet" } },
 };
+
+test("template preflight waits for RuntimeHost startup before readiness", () => {
+	const { pod } = renderTemplatePreflightPod({
+		job: baseJob,
+		owner: "claude-healthz-test",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	assert.deepEqual(pod.spec.containers[0].startupProbe, {
+		httpGet: { path: "/healthz", port: 3003 },
+		failureThreshold: 181,
+		periodSeconds: 5,
+	});
+	assert.deepEqual(pod.spec.containers[0].readinessProbe, {
+		httpGet: { path: "/healthz", port: 3003 },
+		initialDelaySeconds: 2,
+		periodSeconds: 3,
+	});
+	const shortWindow = renderTemplatePreflightPod({
+		job: { ...baseJob, podReadyTimeoutSeconds: 60 },
+		owner: "claude-healthz-short",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	assert.equal(
+		shortWindow.pod.spec.containers[0].startupProbe.failureThreshold,
+		13,
+	);
+});
 
 test("native single-Agent publisher checks a pinned mirror against its deployment's release", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "single-agent-mirror-"));
