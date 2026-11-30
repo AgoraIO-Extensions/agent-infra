@@ -3705,6 +3705,26 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 		},
 	);
 
+	it.each(["idle", "hard"] as const)(
+		"preserves the busy mode at a normal quiet deadline and FIFO at the hard deadline (%s)",
+		mergeTimeout,
+		async (deadline) => {
+			const c = mergeChannel();
+			const sender = `batch_expiry_${deadline}`;
+			const first = await c.receive(
+				event(sender, `${sender}_1`, { text: "original", images: 0 }),
+			);
+			// The Turn is still unclaimed in both orders. Drive only its two authoritative timestamps.
+			await sql`update platform.outbox_items set created_at=now()-interval '4 seconds',
+			available_at=now()-${deadline === "hard" ? 1 : 3}::int * interval '1 second' where id=${`conversation:turn:${first.executionId}`}`;
+			const next = await c.receive(
+				event(sender, `${sender}_2`, { text: "follow up", images: 0 }),
+			);
+			expect(next).toMatchObject({ status: "accepted", queuePosition: 1 });
+			expect(next.interrupt === true).toBe(deadline === "idle");
+		},
+	);
+
 	it(
 		"flushes eight inputs and queues the ninth without interrupting the unclaimed Turn",
 		mergeTimeout,

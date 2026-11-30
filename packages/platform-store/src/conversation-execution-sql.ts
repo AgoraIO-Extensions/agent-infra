@@ -619,13 +619,16 @@ async function readAttachmentMergeWindow(
 		select (select count(*)::int from platform.files f where f.conversation_id=${conversationId}
 			and f.record->>'executionId'=${executionId} and f.record->>'kind'='attachment') as attachment_count,
 			m.input_count, m.text_bytes, o.available_at > clock_timestamp() as open,
-			o.created_at + ${wecomBatchMaximumWaitMs}::int * interval '1 millisecond' <= clock_timestamp() as overdue,
+			o.available_at >= o.created_at + ${wecomBatchMaximumWaitMs}::int * interval '1 millisecond'
+				and o.created_at + ${wecomBatchMaximumWaitMs}::int * interval '1 millisecond' <= clock_timestamp() as overdue,
 			r.channel_revision=${authority.channelRevision} and r.authorization_revision=${authority.actor.authorizationRevision}
 				and r.task_boundary=${transaction.json(authority.actor.taskBoundary as unknown as JsonValue)}::jsonb
 				and r.connection_authorization_fact is not distinct from
 				${authority.connectionAuthorizationFact ? transaction.json(authority.connectionAuthorizationFact as unknown as JsonValue) : null}::jsonb as same_authority
 		from platform.outbox_items o
-		join platform.wecom_receipts r on r.id=o.request_id and r.execution_id=${executionId}
+		join platform.conversation_executions e on e.execution_id=${executionId} and e.conversation_id=${conversationId}
+			and e.status='submitted' and e.delivery_fence=0
+		join platform.wecom_receipts r on r.id=o.request_id and r.execution_id=e.execution_id
 		cross join lateral (
 			select count(*)::int as input_count,
 				(coalesce(sum(octet_length(text)),0) + 2 * greatest(count(*) filter(where text <> '') - 1,0))::int as text_bytes
