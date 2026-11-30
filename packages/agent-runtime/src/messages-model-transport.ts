@@ -208,6 +208,10 @@ export async function openRuntimeMessagesTransport(
 		options.piWorkspaceRead
 			? new Set([
 					...(options.permittedClientTools ?? []),
+					...(options.client === "opencode" &&
+					options.openCodeSkills?.commitMutation
+						? ["write", "edit"]
+						: []),
 					...(options.piWorkspaceRead && options.piWorkspaceFiles
 						? ["write", "edit", "ls", "find"]
 						: []),
@@ -255,6 +259,7 @@ export async function openRuntimeMessagesTransport(
 					: request.headers.authorization !== `Bearer ${token}`) ||
 				(!skillList &&
 					!skillReader &&
+					!mutation &&
 					![
 						"/v1/messages",
 						"/v1/messages?beta=true",

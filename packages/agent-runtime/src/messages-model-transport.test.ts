@@ -1712,7 +1712,62 @@ it("marks a Paseo turn unknown when its model request loses the upstream respons
 	}
 });
 
+it.each([true, false])(
+	"routes workspace commits only with the OpenCode mutation binding (%s)",
+	async (bound) => {
+		const committed: string[] = [];
+		const commitMutation = async (
+			id: string,
+			bytes: AsyncIterable<Uint8Array>,
+		) => {
+			const chunks = [];
+			for await (const chunk of bytes) chunks.push(chunk);
+			committed.push(id, Buffer.concat(chunks).toString());
+		};
+		const transport = await openRuntimeMessagesTransport({
+			client: "opencode",
+			model: "claude-opus-5",
+			effort: "high",
+			endpoint: "https://model.example.test",
+			authentication: "bearer",
+			credential: "synthetic-credential",
+			admit: async () => {},
+			openCodeSkills: {
+				folders: [],
+				verifySources: vi.fn(),
+				revalidate: vi.fn(),
+				...(bound ? { commitMutation } : {}),
+			},
+		});
+		try {
+			const response = await fetch(
+				transport.modelAccess.endpoint + "/opencode/workspace-commit",
+				{
+					method: "POST",
+					headers: {
+						"x-api-key": transport.modelAccess.credential,
+						"x-agent-infra-tool-call": "call%2F1",
+					},
+					body: "updated",
+				},
+			);
+			await response.arrayBuffer();
+			expect(response.ok).toBe(bound);
+			if (bound) expect(response.status).toBe(204);
+			expect(committed).toEqual(bound ? ["call/1", "updated"] : []);
+		} finally {
+			await transport.close();
+		}
+	},
+);
+
 it.each([
+	...([true, false] as const).map((mutations) => ({
+		tools: [{ name: "edit" }, { name: "read" }, { name: "write" }],
+		tool_choice: { type: "auto" },
+		mutations,
+		sent: mutations,
+	})),
 	{
 		tools: [{ name: "read" }, { name: "browser_browser_observe" }],
 		tool_choice: { type: "auto" },
@@ -1737,7 +1792,8 @@ it.each([
 	{ tools: [{ name: "bash" }], tool_choice: { type: "auto" }, sent: false },
 ])(
 	"checks OpenCode's scoped native tool list and selection before model access %#",
-	async ({ tools, tool_choice, sent }) => {
+	async (scenario) => {
+		const { tools, tool_choice, sent } = scenario;
 		const resolveCredential = vi.fn(async () => "synthetic-credential");
 		const upstream = vi.fn(async () => new Response("", { status: 400 }));
 		const transport = await openRuntimeMessagesTransport({
@@ -1750,6 +1806,9 @@ it.each([
 			permittedClientTools: ["browser_browser_observe"],
 			openCodeSkills: {
 				folders: ["weekly-report"],
+				...("mutations" in scenario && scenario.mutations
+					? { commitMutation: vi.fn() }
+					: {}),
 				verifySources: vi.fn(),
 				revalidate: vi.fn(),
 			},
