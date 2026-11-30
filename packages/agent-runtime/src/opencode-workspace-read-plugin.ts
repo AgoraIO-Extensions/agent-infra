@@ -39,14 +39,21 @@ async function prepareDirectory(
 	);
 	try {
 		await mkdir(view, { mode: 0o700 });
-		const prefix = Buffer.from(view + sep);
-		for (const entry of await readdir(sandboxDirectoryPath(directory), {
-			encoding: "buffer",
-			withFileTypes: true,
-		})) {
+		const source = sandboxDirectoryPath(directory);
+		const sourcePrefix = Buffer.from(source + sep);
+		const viewPrefix = Buffer.from(view + sep);
+		// OpenCode's embedded Bun returns names for the buffer encoding even with
+		// withFileTypes. Stat each name against the pinned directory without following it.
+		for (const name of await readdir(source, { encoding: "buffer" })) {
 			signal.throwIfAborted();
-			const child = Buffer.concat([prefix, entry.name]);
-			if (entry.isDirectory()) await mkdir(child, { mode: 0o700 });
+			const info = await lstat(Buffer.concat([sourcePrefix, name])).catch(
+				(error: NodeJS.ErrnoException) => {
+					if (error.code !== "ENOENT") throw error;
+				},
+			);
+			if (!info) continue;
+			const child = Buffer.concat([viewPrefix, name]);
+			if (info.isDirectory()) await mkdir(child, { mode: 0o700 });
 			else await writeFile(child, "", { mode: 0o600, flag: "wx" });
 		}
 	} finally {
