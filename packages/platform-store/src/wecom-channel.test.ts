@@ -4923,7 +4923,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			await settleReceipts();
 			const short = await mergeChannel().receive(
 				event("merge_window_short", "merge_window_short", {
-					text: "a".repeat(3_898) + "🌊",
+					text: `${"a".repeat(3_898)}🌊`,
 					images: 0,
 				}),
 			);
@@ -4931,7 +4931,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 
 			const long = await mergeChannel().receive(
 				event("merge_window_long", "merge_window_long", {
-					text: "a".repeat(3_899) + "🌊",
+					text: `${"a".repeat(3_899)}🌊`,
 					images: 0,
 				}),
 			);
