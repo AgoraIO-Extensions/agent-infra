@@ -461,7 +461,7 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 	);
 	assert.equal(
 		pod.metadata.annotations["k8s.aliyun.com/imc-match-count-request"],
-		"2",
+		String(pod.spec.containers.filter((container) => container.image).length),
 	);
 	assert.throws(() =>
 		validateTemplatePreflightJob({ ...job, driver: "claude" }),

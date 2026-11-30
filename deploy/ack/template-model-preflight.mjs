@@ -476,7 +476,9 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 				? {}
 				: {
 						"k8s.aliyun.com/eci-auto-imc": "false",
-						[eciImageCacheMatchCountRequestAnnotation]: "2",
+						[eciImageCacheMatchCountRequestAnnotation]: String(
+							pod.spec.containers.filter((container) => container.image).length,
+						),
 					}),
 		};
 	return { pod, binding, pvc, serviceAccount, networkPolicy, attestation };
