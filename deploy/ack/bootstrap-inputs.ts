@@ -31,7 +31,7 @@ export function requiredInputs(rendered: string) {
 			requirements.get(key)!.keys.add(field);
 		}
 	};
-	const walk = (value: any): void => {
+	const walk = (value: any, resourceKind?: string): void => {
 		if (!value || typeof value !== "object") return;
 		if (value.secretKeyRef)
 			add("Secret", value.secretKeyRef.name, [value.secretKeyRef.key]);
@@ -54,7 +54,11 @@ export function requiredInputs(rendered: string) {
 		for (const entry of value.imagePullSecrets ?? []) {
 			// Pod specs use Secret references. ACK ImageCache resources use
 			// namespace:name strings and are handled by registry bootstrap.
-			if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+			if (typeof entry === "string") {
+				assert.equal(resourceKind, "ImageCache");
+				continue;
+			}
+			assert(entry && typeof entry === "object" && !Array.isArray(entry));
 			add("Secret", entry.name, [".dockerconfigjson"]);
 		}
 		for (const entry of value.tls ?? [])
@@ -100,11 +104,12 @@ export function requiredInputs(rendered: string) {
 				}
 			}
 		}
-		for (const child of Object.values(value)) walk(child);
+		for (const child of Object.values(value)) walk(child, resourceKind);
 	};
 	for (const doc of parseAllDocuments(rendered)) {
 		assert.equal(doc.errors.length, 0);
-		walk(doc.toJSON());
+		const value = doc.toJSON();
+		walk(value, value?.kind);
 	}
 	return [...requirements.values()];
 }
