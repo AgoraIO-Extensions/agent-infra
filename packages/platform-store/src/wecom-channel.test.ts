@@ -3552,7 +3552,12 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 		async resolve(input: { message: WecomMessageV1; conversationId: string }) {
 			const attachments: string[] = [];
 			for (const _entry of input.message.media ?? []) {
-				const fileId = `merge_file_${++fileSequence}`;
+				const fileId =
+					input.message.eventId === "fifo_mixed"
+						? attachments.length === 0
+							? "ffffffff-ffff-4fff-8fff-ffffffffffff"
+							: "00000000-0000-4000-8000-000000000000"
+						: `merge_file_${++fileSequence}`;
 				const record = {
 					actorId: input.message.senderId,
 					agentId: input.message.agentId,
@@ -3972,6 +3977,55 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 	};
 
 	it(
+		"keeps accepted member and file order when timestamps tie and file IDs sort in reverse",
+		mergeTimeout,
+		async () => {
+			await settleReceipts();
+			const sender = "fifo_sender";
+			const after = async (id: string, text: string, images = 0) =>
+				mergeChannel().receive(event(sender, id, { text, images }));
+			const first = await after("fifo_first", "一");
+			const extend =
+				() => sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute'
+			where id=${`conversation:turn:${first.executionId}`}`;
+			await extend();
+			const second = await after("fifo_mixed", "二", 2);
+			await extend();
+			const third = await after("fifo_last", "三");
+			expect([second.executionId, third.executionId]).toEqual([
+				first.executionId,
+				first.executionId,
+			]);
+			await sql`update platform.conversation_messages set created_at='2026-01-01T00:00:00Z' where execution_id=${first.executionId}`;
+			await sql`update platform.wecom_receipts set created_at='2026-01-01T00:00:00Z' where execution_id=${first.executionId}`;
+			await sql`update platform.outbox_items set available_at=clock_timestamp()
+			where id=${`conversation:turn:${first.executionId}`}`;
+			const claimed = await claimTurn(first.conversationId, first.executionId);
+			expect(claimed).toMatchObject({
+				outcome: "claimed",
+				input: {
+					text: "一\n\n二\n\n三",
+					attachments: [
+						"ffffffff-ffff-4fff-8fff-ffffffffffff",
+						"00000000-0000-4000-8000-000000000000",
+					],
+				},
+			});
+			await completeWecomExecutionFixture(sql, first.executionId);
+			const merged: string[] = [];
+			const answers: string[] = [];
+			for (let i = 0; i < 3; i++) {
+				const receipt = await store.claim();
+				if (!receipt) throw new Error("Missing batch receipt");
+				(receipt.merged ? merged : answers).push(receipt.receiptId);
+				await store.finish(receipt, "sent");
+			}
+			expect(merged.sort()).toEqual([first.receiptId, second.receiptId].sort());
+			expect(answers).toEqual([third.receiptId]);
+		},
+	);
+
+	it(
 		"claims only after the window, with the text first and every merged attachment",
 		mergeTimeout,
 		async () => {
@@ -4324,6 +4378,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				event(sender, "merge_text_first", { text: "先发文字", images: 0 }),
 			);
 			expect(await windowOf(textFirst.executionId)).toBe(true);
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute' where id=${`conversation:turn:${textFirst.executionId}`}`;
 			const followUp = await mergeChannel().receive(
 				event(sender, "merge_text_first_image", { busy: true }),
 			);

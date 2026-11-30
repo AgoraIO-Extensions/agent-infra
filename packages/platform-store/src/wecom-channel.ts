@@ -207,7 +207,7 @@ function answerReceipt(sql: postgres.ISql) {
 		where candidate.execution_id=r.execution_id and candidate.acceptance_status='accepted'
 			and not exists (select 1 from platform.outbox_items s where s.request_id=candidate.id
 				and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=candidate.execution_id)
-		order by has_text desc, candidate.created_at desc, candidate.id desc limit 1)`;
+		order by has_text desc, m.batch_position desc nulls last, candidate.created_at desc, candidate.id desc limit 1)`;
 }
 
 function progressReceiptEligible(sql: postgres.ISql, holderId: string) {

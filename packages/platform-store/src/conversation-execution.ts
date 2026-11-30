@@ -1762,17 +1762,24 @@ export class PostgresConversationExecutionTransactionV1
 					transaction`update platform.files set record = ${transaction.json(file as unknown as JsonValue)}, updated_at = ${plan.message.createdAt} where file_id = ${fileId}`,
 				);
 			}
+			// Conversation 锁内分配并入顺序，即使受理时钟相同，也能恢复批次输入。
+			let batchPosition: number | ReturnType<typeof transaction> | null = null;
+			if (plan.attachmentWindow === "open") batchPosition = 0;
+			if (plan.kind === "merge")
+				batchPosition = transaction`(select coalesce(max(batch_position), -1) + 1 from platform.conversation_messages where execution_id=${plan.message.executionId})`;
 			await awaitConversationExecutionQueryV1(
 				transaction,
 				transaction`
 				insert into platform.conversation_messages
 					(message_id, conversation_id, actor_id, role, text, execution_id,
-					 status, created_at, updated_at)
+					 status, created_at, updated_at, batch_position, batch_attachments)
 				values
 					(${plan.message.messageId}, ${plan.message.conversationId},
 					 ${plan.message.actorId}, 'user', ${plan.message.text},
 					 ${plan.message.executionId}, ${plan.message.status},
-					 ${plan.message.createdAt}, ${plan.message.createdAt})
+					 ${plan.message.createdAt}, ${plan.message.createdAt},
+					 ${batchPosition},
+					 ${plan.attachmentWindow ? transaction.array([...(request.command.attachments ?? [])]) : null}::text[])
 			`,
 			);
 			const mergeWindowMs =

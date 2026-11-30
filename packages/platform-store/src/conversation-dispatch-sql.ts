@@ -220,18 +220,19 @@ export async function readInitialTurnInput(
 				select 1 from platform.outbox_items s
 				where s.id = 'conversation:supplement:' || m.message_id
 			)
-		order by m.created_at, m.message_id
+		order by m.batch_position asc nulls first, m.created_at, m.message_id
 	`;
 	const messageIds = [
 		source.message_id,
 		...merged.map((row) => row.message_id),
 	];
 	const files = await transaction<{ file_id: string }[]>`
-		select file_id from platform.files
-		where conversation_id = ${conversationId}
+		select f.file_id from platform.files f
+		join platform.conversation_messages m on m.message_id=f.record->>'messageId' and m.conversation_id=f.conversation_id
+		where f.conversation_id = ${conversationId}
 			and record->>'messageId' = any(${messageIds}::text[])
 			and record->>'kind' = 'attachment' and record->>'status' = 'available'
-		order by array_position(${messageIds}::text[], record->>'messageId'), file_id
+		order by array_position(${messageIds}::text[], m.message_id), array_position(m.batch_attachments, f.file_id), f.file_id
 	`;
 	return {
 		text: [source.text, ...merged.map((row) => row.text)]
