@@ -524,7 +524,7 @@ export function preparePreviewPreflight({
 			env,
 			undefined,
 			tools,
-			30 * 60_000,
+			15 * 60_000,
 		);
 		capture(
 			"pnpm",
@@ -541,7 +541,7 @@ export function preparePreviewPreflight({
 			env,
 			undefined,
 			tools,
-			30 * 60_000,
+			15 * 60_000,
 		);
 		const status = () =>
 			parseStatus(
