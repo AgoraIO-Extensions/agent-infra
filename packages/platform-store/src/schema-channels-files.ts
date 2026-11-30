@@ -3,6 +3,7 @@ import {
 	bigint,
 	char,
 	check,
+	foreignKey,
 	index,
 	integer,
 	jsonb,
@@ -13,7 +14,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { agents } from "./schema-agents";
 import { platformSchema } from "./schema-common";
-import { conversations } from "./schema-conversations";
+import { conversationExecutions, conversations } from "./schema-conversations";
 
 export const wecomReceipts = platformSchema.table(
 	"wecom_receipts",
@@ -121,12 +122,35 @@ export const wecomConversationRotations = platformSchema.table(
 		rotation: integer("rotation").notNull(),
 		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 		updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+		predecessorExecutionId: text("predecessor_execution_id"),
 	},
 	(table) => [
 		check(
 			"wecom_conversation_rotation_positive",
 			sql`${table.rotation} between 1 and 2147483647`,
 		),
+	],
+);
+
+/** A durable gate for a Conversation created after `/new`. */
+export const wecomConversationPredecessors = platformSchema.table(
+	"wecom_conversation_predecessors",
+	{
+		conversationId: text("conversation_id").primaryKey(),
+		predecessorExecutionId: text("predecessor_execution_id").notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+	},
+	(table) => [
+		foreignKey({
+			columns: [table.conversationId],
+			foreignColumns: [conversations.id],
+			name: "wecom_conversation_predecessor_conversation_fk",
+		}),
+		foreignKey({
+			columns: [table.predecessorExecutionId],
+			foreignColumns: [conversationExecutions.executionId],
+			name: "wecom_conversation_predecessor_execution_fk",
+		}),
 	],
 );
 

@@ -179,6 +179,7 @@ interface AssemblyQueries {
 
 export interface PlatformApiAssemblyInput {
 	readonly connectionRegistrationOwnerRead?: {
+		readonly readOnlyPolicy?: PlatformApiAssemblyInput["connectionConsumerRegistration"];
 		readonly credentialHash: string;
 		readonly directorySource: string;
 		readonly readIdentity: Parameters<
@@ -371,6 +372,13 @@ export interface PlatformApiAssembly {
 export function assemblePlatformApi(
 	input: PlatformApiAssemblyInput,
 ): PlatformApiAssembly {
+	const readOnlyPolicy = input.connectionRegistrationOwnerRead?.readOnlyPolicy;
+	const ownerPolicy = readOnlyPolicy ?? input.connectionConsumerRegistration;
+	if (
+		input.connectionRegistrationOwnerRead &&
+		(!ownerPolicy || (readOnlyPolicy && input.connectionConsumerRegistration))
+	)
+		throw new Error("CONNECTION_REGISTRATION_OWNER_CONFIGURATION_INVALID");
 	if (input.evaluation)
 		requireEvaluationObjectStorageV1(input.evaluation.storage);
 	if (
@@ -1636,27 +1644,21 @@ export function assemblePlatformApi(
 			)
 		: undefined;
 
-	if (
-		input.connectionRegistrationOwnerRead &&
-		!input.connectionConsumerRegistration
-	)
-		throw new Error("CONNECTION_REGISTRATION_OWNER_CONFIGURATION_INVALID");
 	const registrationOwnerStore =
-		input.connectionRegistrationOwnerRead &&
-		input.connectionConsumerRegistration
+		input.connectionRegistrationOwnerRead && ownerPolicy
 			? new PostgresConnectionConsumerRegistrationStoreV1({
 					databaseUrl: input.databaseUrl,
-					policy: input.connectionConsumerRegistration,
+					policy: ownerPolicy,
 				})
 			: undefined;
 	const registrationOwnerReader =
 		registrationOwnerStore &&
 		input.connectionRegistrationOwnerRead &&
-		input.connectionConsumerRegistration
+		ownerPolicy
 			? {
 					credentialHash: input.connectionRegistrationOwnerRead.credentialHash,
 					read: createConnectionRegistrationOwnerReaderV1({
-						policy: input.connectionConsumerRegistration,
+						policy: ownerPolicy,
 						directorySource:
 							input.connectionRegistrationOwnerRead.directorySource,
 						readIdentity: input.connectionRegistrationOwnerRead.readIdentity,

@@ -40,6 +40,9 @@ export const secretIdAnnotation = "agent-infra.agora.io/secret-id";
 export const secretVersionAnnotation = "agent-infra.agora.io/secret-version";
 export const secretConfigRevisionAnnotation =
 	"agent-infra.agora.io/config-revision";
+/** ACK ECI counts each trial Pod container when matching an ImageCache. */
+export const eciImageCacheMatchCountRequestAnnotation =
+	"k8s.aliyun.com/imc-match-count-request";
 
 export function secretFenceAnnotation(secretName: string) {
 	return `agent-infra.agora.io/secret-${createHash("sha256").update(secretName).digest("hex").slice(0, 32)}`;

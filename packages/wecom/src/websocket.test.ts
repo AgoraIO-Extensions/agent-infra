@@ -449,6 +449,44 @@ it("acknowledges on the message stream first and finishes the same stream with t
 	});
 	expect(second?.body.stream.id).toBe(first?.body.stream.id);
 });
+it("updates queued notices on the original stream and drops a frame when /new closes its receipt", async () => {
+	const s = await setup();
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const route = { scope: message, replyHandle: message.replyHandle };
+	const frames: { id: string; content: string }[] = [];
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		if (frame.cmd !== "aibot_respond_msg") return;
+		frames.push(frame.body.stream);
+		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+	});
+	expect(
+		await s.adapter.acknowledge({
+			...route,
+			text: "queued",
+			prepare: async () => true,
+		}),
+	).toBe("sent");
+	expect(
+		await s.adapter.updateNotice({
+			...route,
+			text: "stopping",
+			prepare: async () => true,
+		}),
+	).toBe("sent");
+	const stale = s.adapter.updateNotice({
+		...route,
+		text: "started",
+		prepare: async () => false,
+	});
+	expect(await stale).toBe("failed");
+	expect(frames.map((frame) => frame.content)).toEqual(["queued", "stopping"]);
+	expect(frames[0]?.id).toBe(frames[1]?.id);
+});
 it("does not acknowledge a stream whose final reply has started", async () => {
 	const s = await setup();
 	await s.authenticate();

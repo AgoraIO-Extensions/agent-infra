@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { types } from "node:util";
 import {
 	createDirectoryClient,
 	requireCurrentSnapshot,
@@ -125,11 +126,28 @@ const apiInput = {
 	),
 };
 
-const connectionConsumerRegistration =
-	apiInput?.connectionConsumerRegistration === undefined
+const registrationInput = apiInput.connectionConsumerRegistration;
+const registrationMode =
+	registrationInput && !types.isProxy(registrationInput)
+		? Object.getOwnPropertyDescriptor(registrationInput, "mode")
+		: undefined;
+const ownerReadOnly = registrationMode?.value === "owner_read_only";
+const wrappedPolicy = ownerReadOnly
+	? Object.getOwnPropertyDescriptor(registrationInput, "policy")
+	: undefined;
+if (
+	ownerReadOnly &&
+	(!registrationMode?.enumerable ||
+		Reflect.ownKeys(registrationInput).length !== 2 ||
+		!wrappedPolicy?.enumerable ||
+		!connectionRegistrationOwnerRead)
+)
+	throw new Error("CONNECTION_REGISTRATION_OWNER_CONFIGURATION_INVALID");
+const registrationPolicy =
+	registrationInput === undefined
 		? undefined
 		: captureConnectionConsumerRegistrationPolicyV1(
-				apiInput.connectionConsumerRegistration,
+				ownerReadOnly ? wrappedPolicy?.value : registrationInput,
 			);
 
 const sessionReserveDeployment =
@@ -508,14 +526,14 @@ export const standardTemplateReleaseApp = assembleStandardTemplateReleaseApp();
 
 if (
 	connectionRegistrationOwnerRead !== undefined &&
-	(!connectionConsumerRegistration ||
+	(!registrationPolicy ||
 		!directorySnapshot ||
 		!connectionRegistrationOwnerRead ||
-		!/^[a-f0-9]{64}$/.test(
-			connectionRegistrationOwnerRead.credentialHash ?? "",
-		) ||
+		typeof connectionRegistrationOwnerRead.credentialHash !== "string" ||
+		!/^[a-f0-9]{64}$/.test(connectionRegistrationOwnerRead.credentialHash) ||
+		typeof connectionRegistrationOwnerRead.directorySource !== "string" ||
 		!/^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/.test(
-			connectionRegistrationOwnerRead.directorySource ?? "",
+			connectionRegistrationOwnerRead.directorySource,
 		))
 )
 	throw new Error("CONNECTION_REGISTRATION_OWNER_CONFIGURATION_INVALID");
@@ -613,10 +631,13 @@ export function createPlatformApiAssemblyInput() {
 				}
 			: {}),
 		connectionWebPath: resolvedConnectionWebPath,
-		connectionConsumerRegistration,
+		connectionConsumerRegistration: ownerReadOnly
+			? undefined
+			: registrationPolicy,
 		connectionRegistrationOwnerRead:
 			connectionRegistrationOwnerRead && registrationDirectory
 				? {
+						...(ownerReadOnly ? { readOnlyPolicy: registrationPolicy } : {}),
 						credentialHash: connectionRegistrationOwnerRead.credentialHash,
 						directorySource: connectionRegistrationOwnerRead.directorySource,
 						readIdentity: async (ownerId, signal) => {

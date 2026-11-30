@@ -895,6 +895,9 @@ async function prepareCoreSdkSession(
 		}
 	}
 	if (trial) {
+		expect(agentSet.spec?.template.metadata?.annotations).toMatchObject({
+			"k8s.aliyun.com/imc-match-count-request": "2",
+		});
 		const spec = agentSet.spec?.template.spec;
 		if (!spec) throw new Error("Missing candidate Pod template");
 		expect(spec.imagePullSecrets ?? []).toEqual([]);

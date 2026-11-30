@@ -64,6 +64,7 @@ import {
 	containsDesired,
 	controllerAnnotationPrefix,
 	desiredAnnotation,
+	eciImageCacheMatchCountRequestAnnotation,
 	fingerprintAnnotation,
 	hasClosedSelectorCollision,
 	hasSameStructure,
@@ -2017,12 +2018,18 @@ export function createKubernetesRuntimeAdapterV1(options: {
 								...acsPodMetadataV1(placement?.compute).labels,
 							},
 							...(Object.keys(connection.annotations).length === 0 &&
-							placement?.compute !== "acs"
+							placement?.compute !== "acs" &&
+							!policy.sigCoreSdkTrialImage
 								? {}
 								: {
 										annotations: {
 											...connection.annotations,
 											...acsPodMetadataV1(placement?.compute).annotations,
+											...(policy.sigCoreSdkTrialImage
+												? {
+														[eciImageCacheMatchCountRequestAnnotation]: "2",
+													}
+												: {}),
 										},
 									}),
 						},

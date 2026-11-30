@@ -44,8 +44,17 @@ Connection 再按 WeChat userid 和邮件匹配同一当前 IAM 记录与既有 
 
 在 API 的现有 configuration module 导出 `connectionRegistrationOwnerRead`，值为 Connection
 定向交付的 `infra-owner-reader.json`（只有 `credentialHash` 和 `directorySource`，没有原文 Key）。
-保留原 `apiInput.connectionConsumerRegistration` policy 与目录配置；API 自己装配 Store 和当前身份，
+API 复用同一份批准的登记 policy 和目录配置，从 Store 与当前身份核对 Owner。
 不要把普通用户 Bearer、API detail 或客户端提交的 Owner 接进来。
+`apiInput.connectionConsumerRegistration` 按上线阶段取以下值：
+
+- 关闭时省略该字段和 `connectionRegistrationOwnerRead`。
+- 核对 Owner 时传 `{ mode: "owner_read_only", policy: approvedRegistrationPolicy }`，
+  并导出上述机器 reader。只有具名原登记可以查到 Owner。Owner 自动启用保持关闭，
+  创建 Agent 也不会产生登记意图或对应 outbox。
+- 开放登记时传原 `approvedRegistrationPolicy`，保留 reader。Worker 使用同一批准策略并单独启用。
+
+旧 API 镜像会拒绝只读包装并停止启动。回退旧镜像时须同步恢复原阶段的配置。
 
 Worker 的现有 configuration module 从镜像编译入口
 `/app/dist/connectionRegistration.mjs` 引入
@@ -74,6 +83,6 @@ world-readable 或超限文件拒绝。加密复用现有 public wrapping key，
 不能另造一套 Key、把浏览器 Relay Key 当机器凭据，或省略加密以使登记可用。
 
 先部署含 Owner reader 的 infra API（保持 Owner 启用功能关闭），再由 Connection 负责人部署并
-核验具名来源投影，最后 infra 负责人接 Worker 配置、部署并用原 Owner 启用入口验收。
+核验具名来源投影，最后 infra 负责人启用 Worker，切换 API 到完整登记策略并用原 Owner 启用入口验收。
 每一步先核对当前 CI/source 与 D1-D4 批准；没有批准或真实输入时保持入口关闭。
 创建成功、Host 获取服务凭据、本人 OAuth、MCP READ、重试及跨 Owner/Agent 隔离分别留证。

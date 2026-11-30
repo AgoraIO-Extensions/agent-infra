@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
 	storeClose: vi.fn(async () => {}),
 	socketSend: vi.fn(async () => "sent"),
 	socketAcknowledge: vi.fn(async () => "sent"),
+	socketUpdateNotice: vi.fn(async () => "sent"),
 	receive: undefined as
 		| undefined
 		| ((message: WecomMessageV1) => Promise<void>),
@@ -37,6 +38,7 @@ vi.mock("@agent-infra/wecom/worker", () => ({
 			},
 			sender: { send: mocks.socketSend },
 			acknowledge: mocks.socketAcknowledge,
+			updateNotice: mocks.socketUpdateNotice,
 		};
 	},
 }));
@@ -444,6 +446,7 @@ it.each([
 			if (acknowledged)
 				await vi.waitFor(() =>
 					expect(mocks.socketAcknowledge).toHaveBeenCalledWith({
+						prepare: expect.any(Function),
 						scope: message,
 						replyHandle: "reply",
 						text: "已收到，正在处理…",
@@ -567,6 +570,7 @@ it("acknowledges a queued message with its position and updates the same stream 
 		await mocks.receive?.(message);
 		expect(queued).toEqual([["receipt", 2]]);
 		expect(mocks.socketAcknowledge).toHaveBeenCalledWith({
+			prepare: expect.any(Function),
 			scope: message,
 			replyHandle: "reply",
 			text: "已排队：第 2 位，前面还有 1 条消息，当前回复结束后按顺序处理",
@@ -574,12 +578,15 @@ it("acknowledges a queued message with its position and updates the same stream 
 		mocks.socketAcknowledge.mockClear();
 		await expect(
 			worker.updater.update({
+				receiptId: "receipt",
 				scope: message,
 				replyHandle: "reply",
 				text: "开始处理",
 			}),
 		).resolves.toBe("sent");
-		expect(mocks.socketAcknowledge).toHaveBeenCalledWith({
+		expect(mocks.socketUpdateNotice).toHaveBeenCalledWith({
+			receiptId: "receipt",
+			prepare: expect.any(Function),
 			scope: message,
 			replyHandle: "reply",
 			text: "开始处理",
@@ -587,6 +594,7 @@ it("acknowledges a queued message with its position and updates the same stream 
 		// 其他机器人或自建应用的回执没有本连接，不发送。
 		await expect(
 			worker.updater.update({
+				receiptId: "receipt",
 				scope: { ...message, bindingReference: "other-binding" },
 				replyHandle: "reply",
 				text: "开始处理",
@@ -648,6 +656,7 @@ it("acknowledges a supplementary instruction with the supplement text", async ()
 		await mocks.receive?.(message);
 		expect(queued).toEqual([]);
 		expect(mocks.socketAcknowledge).toHaveBeenCalledWith({
+			prepare: expect.any(Function),
 			scope: message,
 			replyHandle: "reply",
 			text: "已收到，正在补充到当前回复",
