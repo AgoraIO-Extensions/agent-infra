@@ -1057,6 +1057,41 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 			expect(turn.files).toEqual([]);
 		},
 	);
+	it.each([0, 1])(
+		"preserves the complete caption when its rejection hint is %i bytes over the limit",
+		async (excess) => {
+			const sender = {
+				...base,
+				senderId: `hint-limit-${excess}`,
+				peerId: `hint-limit-${excess}`,
+			};
+			const failing = serve(png);
+			served.set(failing.url, () => new Response("error", { status: 500 }));
+			const failure = await receiveMerged({
+				...sender,
+				eventId: `failure-limit-${excess}`,
+				media: [{ kind: "image", name: null, download: failing }],
+			});
+			expect(failure.status).toBe("media_rejected");
+			const hint =
+				"\n\n[平台提示：先前附件接收失败。最近一次原因：文件接收失败，未发送给 Agent，请重新发送。]";
+			const bytes = 32_768 - Buffer.byteLength(hint) + excess;
+			const text = "界".repeat(Math.floor(bytes / 3)) + "a".repeat(bytes % 3);
+			const question = await receiveMerged({
+				...sender,
+				eventId: `caption-limit-${excess}`,
+				text,
+			});
+			expect(question.status).toBe("accepted");
+			const { messages } = await turnInput(question.executionId);
+			expect(messages.map((row) => row.text)).toEqual([
+				excess === 0 ? text + hint : text,
+			]);
+			expect(
+				await sql`select pending_media_hint_key from platform.wecom_receipts where id=${failure.receiptId}`,
+			).toEqual([{ pending_media_hint_key: null }]);
+		},
+	);
 	it("AC-3: a later media failure releases the attachments already written", async () => {
 		const failing = serve(png);
 		served.set(failing.url, () => new Response("error", { status: 500 }));
