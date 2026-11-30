@@ -703,6 +703,7 @@ export class PostgresWecomChannelV1
 					{
 						transaction: new PostgresConversationExecutionTransactionV1({
 							transaction: business,
+							wecomBatchAuthority: plan.authority,
 							relayDirectory: this.#relayDirectory,
 							sessionSandboxReserves: this.#sessionSandboxReserves,
 							userDirectory: this.#userDirectory,

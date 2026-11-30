@@ -415,7 +415,11 @@ export interface ConversationExecutionStateV1 {
 				 * #3374：Store 在 Conversation 锁内按 Platform DB 判定的合并窗口：Turn outbox 从未被认领、
 				 * 窗口未到期，且已绑定的消息都只含附件。只有窗口打开时出现，给出已绑定的附件数。
 				 */
-				readonly attachmentMerge?: { readonly attachmentCount: number };
+				readonly attachmentMerge?: {
+					readonly attachmentCount: number;
+					readonly boundary?: "queue" | "close";
+					readonly hasText?: true;
+				};
 		  }
 		| undefined;
 	/**

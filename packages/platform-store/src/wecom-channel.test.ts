@@ -3678,6 +3678,137 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			);
 		});
 	};
+	it(
+		"bounds a renewed long-fragment window by the first acceptance",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const sender = "batch_deadline";
+			const first = await c.receive(
+				event(sender, "batch_deadline_first", {
+					text: "a".repeat(3900),
+					images: 0,
+				}),
+			);
+			await sql`update platform.outbox_items set created_at = clock_timestamp() - interval '2 seconds', available_at = clock_timestamp() + interval '2 seconds' where id = ${`conversation:turn:${first.executionId}`}`;
+			const next = await c.receive(
+				event(sender, "batch_deadline_next", {
+					text: "b".repeat(3900),
+					images: 0,
+				}),
+			);
+			expect(next.executionId).toBe(first.executionId);
+			expect(
+				await sql`select available_at <= created_at + interval '3 seconds' as bounded from platform.outbox_items where id = ${`conversation:turn:${first.executionId}`}`,
+			).toEqual([{ bounded: true }]);
+		},
+	);
+
+	it(
+		"flushes eight inputs and queues the ninth without interrupting the unclaimed Turn",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const sender = "batch_count";
+			const first = await c.receive(
+				event(sender, "batch_count_1", { text: "1", images: 0 }),
+			);
+			for (let i = 2; i <= 8; i++) {
+				// Isolate the count boundary from the separate wall-clock deadline case.
+				await sql`update platform.outbox_items set created_at=clock_timestamp(), available_at=clock_timestamp()+interval '2 seconds' where id=${`conversation:turn:${first.executionId}`}`;
+				const receipt = await c.receive(
+					event(sender, `batch_count_${i}`, { text: String(i), images: 0 }),
+				);
+				expect(receipt.executionId).toBe(first.executionId);
+			}
+			expect(await windowOf(first.executionId)).toBe(false);
+			const ninth = await c.receive(
+				event(sender, "batch_count_9", { text: "9", images: 0 }),
+			);
+			expect(ninth).toMatchObject({ status: "accepted", queuePosition: 1 });
+			expect(ninth).not.toHaveProperty("interrupt");
+			expect(ninth.executionId).not.toBe(first.executionId);
+			expect(
+				(await turnInput(first.conversationId, first.executionId)).text,
+			).toBe(["1", "2", "3", "4", "5", "6", "7", "8"].join("\n\n"));
+		},
+	);
+
+	it.each([0, 1])(
+		"counts UTF-8 bytes and separators before admitting another input (%i extra byte)",
+		mergeTimeout,
+		async (extra) => {
+			const c = mergeChannel();
+			const sender = `batch_bytes_${extra}`;
+			const first = await c.receive(
+				event(sender, `${sender}_1`, {
+					text: `${"中".repeat(10_922)}a`,
+					images: 0,
+				}),
+			);
+			const next = await c.receive(
+				event(sender, `${sender}_2`, {
+					text: `${"中".repeat(10_922)}b${"x".repeat(extra)}`,
+					images: 0,
+				}),
+			);
+			expect(await windowOf(first.executionId)).toBe(false);
+			if (extra === 0) {
+				expect(next.executionId).toBe(first.executionId);
+			} else {
+				expect(next).toMatchObject({ status: "accepted", queuePosition: 1 });
+				expect(next).not.toHaveProperty("interrupt");
+				expect(next.executionId).not.toBe(first.executionId);
+			}
+		},
+	);
+
+	it(
+		"uses the short delay for an attachment following a long text",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const first = await c.receive(
+				event("mixed_silence", "mixed_silence_text", {
+					text: "x".repeat(3900),
+					images: 0,
+				}),
+			);
+			const next = await c.receive(
+				event("mixed_silence", "mixed_silence_image"),
+			);
+			expect(next.executionId).toBe(first.executionId);
+			expect(
+				await sql`select available_at between updated_at + interval '590 milliseconds' and updated_at + interval '610 milliseconds' as short from platform.outbox_items where id=${`conversation:turn:${first.executionId}`}`,
+			).toEqual([{ short: true }]);
+		},
+	);
+
+	it(
+		"flushes the batch before accepting input under a different channel revision",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const first = await c.receive(
+				event("batch_revision", "batch_revision_1", {
+					text: "original",
+					images: 0,
+				}),
+			);
+			await sql`update platform.wecom_receipts set channel_revision='previous-channel-revision' where id=${first.receiptId}`;
+			const next = await c.receive(
+				event("batch_revision", "batch_revision_2", {
+					text: "current",
+					images: 0,
+				}),
+			);
+			expect(next.executionId).not.toBe(first.executionId);
+			expect(next).not.toHaveProperty("interrupt");
+			expect(await windowOf(first.executionId)).toBe(false);
+			expect(await messagesOf(first.executionId)).toHaveLength(1);
+		},
+	);
+
 	it("closes attachment merging at /busy before accepting the next text", async () => {
 		const c = mergeChannel();
 		const first = await c.receive(
