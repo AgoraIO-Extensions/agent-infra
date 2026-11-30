@@ -183,8 +183,9 @@ export function assertSourceOnMain(comparison: { status?: string }) {
 function indexImages(lines: string, names: string[], sourceSha: string, optionalName?: string): MirrorImage[] | "smoke" {
 	const rows = lines.trim().split("\n").map((line) => JSON.parse(line));
 	const entries = rows.filter((entry) => !entry.sourceTag);
-	if (optionalName && entries.some(entry => String(entry.reference).split(":")[0] === sourcePrefix + "/" + optionalName))
-		names = [...names, optionalName];
+	// Older tag publications contain just the required set. A larger receipt must
+	// contain each required image and exactly the known optional image.
+	if (optionalName && entries.length === names.length + 1) names = [...names, optionalName];
 	assert(entries.length === names.length, "MIRROR_RELEASE_INCOMPLETE");
 	const expected = new Set(names);
 	const images: MirrorImage[] = [];
