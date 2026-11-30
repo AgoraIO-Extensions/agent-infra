@@ -46,6 +46,8 @@ import {
 	wecomReplyTimeoutTextV1,
 } from "./wecom-reply-text.js";
 
+const wecomInputMaxBytes = 32_768;
+
 export interface WecomScopeV1 {
 	readonly agentId: string;
 	readonly bindingReference: string;
@@ -512,7 +514,7 @@ export function createWecomChannelV1(dependencies: {
 					"providerId",
 				].some((k) => !isAgentManagementText(value[k])) ||
 				(!(hasMedia && value.text === "") &&
-					!isAgentManagementText(value.text, 32768)) ||
+					!isAgentManagementText(value.text, wecomInputMaxBytes)) ||
 				!isAgentManagementText(value.replyHandle, 12000) ||
 				!isAgentManagementText(value.replyExpiresAt) ||
 				!Number.isFinite(Date.parse(value.replyExpiresAt as string)) ||
@@ -708,14 +710,17 @@ export function createWecomChannelV1(dependencies: {
 					const attachments = message.media?.length
 						? prepared?.attachments
 						: undefined;
+					let text = message.text;
+					if (text && mapping.previousMediaRejection) {
+						const withHint = `${text}\n\n[平台提示：先前附件接收失败。最近一次原因：${wecomMediaRejectionTextV1(mapping.previousMediaRejection)}。]`;
+						if (Buffer.byteLength(withHint) <= wecomInputMaxBytes)
+							text = withHint;
+					}
 					const decision = await conversation.accept({
 						schemaVersion: 1,
 						command: "message",
 						conversationId,
-						text:
-							message.text && mapping.previousMediaRejection
-								? `${message.text}\n\n[平台提示：先前附件接收失败。最近一次原因：${wecomMediaRejectionTextV1(mapping.previousMediaRejection)}。]`
-								: message.text,
+						text,
 						idempotencyKey: eventKey,
 						requestId: eventKey,
 						traceId: eventKey,
