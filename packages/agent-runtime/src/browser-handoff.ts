@@ -105,6 +105,7 @@ export function createBrowserHandoffControllerV1(input: {
 	readonly capability: Capability | (() => Capability);
 	readonly now?: () => number;
 	readonly timeoutMs?: number;
+	readonly browserExpiresAt?: () => number | undefined;
 	readonly currentPage?: () =>
 		| { pageId: string; pageRevision: number }
 		| undefined;
@@ -217,12 +218,17 @@ export function createBrowserHandoffControllerV1(input: {
 		const page = input.currentPage?.();
 		originalPage = page && { ...page };
 		const requestedAt = now();
+		const expiresAt = Math.min(
+			requestedAt + timeoutMs,
+			input.browserExpiresAt?.() ?? Number.POSITIVE_INFINITY,
+		);
+		if (expiresAt <= requestedAt) throw new Error("BROWSER_HANDOFF_EXPIRED");
 		record = {
 			handoffId: `handoff-${randomUUID()}`,
 			status: "requested",
 			reason,
 			requestedAt: new Date(requestedAt).toISOString(),
-			expiresAt: new Date(requestedAt + timeoutMs).toISOString(),
+			expiresAt: new Date(expiresAt).toISOString(),
 		};
 		return cloneRecord(record);
 	}

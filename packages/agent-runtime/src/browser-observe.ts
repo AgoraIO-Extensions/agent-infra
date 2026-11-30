@@ -535,6 +535,7 @@ function pageStateFor(
 }
 
 export function createBrowserObserveControllerV1(input: {
+	readonly browserExpiresAt?: () => number | undefined;
 	readonly context: BrowserContext;
 	readonly capability:
 		| BrowserCapabilityAvailableV1
@@ -1354,6 +1355,23 @@ export function createBrowserObserveControllerV1(input: {
 								reasonCode: "BROWSER_FORM_TARGET_UNAVAILABLE",
 							},
 						);
+					const now = Date.now();
+					const expiresAt = Math.min(
+						now + Math.min(capability.policy.maxBrowserDurationMs, 300_000),
+						input.browserExpiresAt?.() ?? Number.POSITIVE_INFINITY,
+					);
+					if (expiresAt <= now)
+						return actionRecord(
+							request,
+							"rejected",
+							pageReference(state),
+							createdAt,
+							{
+								actionId,
+								sideEffect: true,
+								reasonCode: "BROWSER_CONFIRMATION_EXPIRED",
+							},
+						);
 					const preview: BrowserSideEffectConfirmationV1 = Object.freeze({
 						confirmationId: `confirmation-${randomUUID()}`,
 						actionId,
@@ -1364,10 +1382,7 @@ export function createBrowserObserveControllerV1(input: {
 						origin: currentOrigin,
 						pageRevision: state.revision,
 						...(request.target ? { elementId: request.target.elementId } : {}),
-						expiresAt: new Date(
-							Date.now() +
-								Math.min(capability.policy.maxBrowserDurationMs, 300_000),
-						).toISOString(),
+						expiresAt: new Date(expiresAt).toISOString(),
 						parameterDigest: requestDigest,
 						capabilityVersion: capability.capabilityVersion,
 						preview: { kind: request.kind, name: request.target?.name ?? "" },
