@@ -51,8 +51,12 @@ export function requiredInputs(rendered: string) {
 				value.configMap.name,
 				(value.configMap.items ?? []).map((item: any) => item.key),
 			);
-		for (const entry of value.imagePullSecrets ?? [])
+		for (const entry of value.imagePullSecrets ?? []) {
+			// Pod specs use Secret references. ACK ImageCache resources use
+			// namespace:name strings and are handled by registry bootstrap.
+			if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
 			add("Secret", entry.name, [".dockerconfigjson"]);
+		}
 		for (const entry of value.tls ?? [])
 			if (entry.secretName)
 				add("Secret", entry.secretName, ["tls.crt", "tls.key"]);
