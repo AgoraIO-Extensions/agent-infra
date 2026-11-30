@@ -587,7 +587,7 @@ function matchesSingleAgentImage(reference, templateId, digest, context, mirror)
 	const name = "agent-runtime-" + templateId;
 	if (reference === `ghcr.io/agoraio-extensions/agent-infra/${name}@${digest}`) return true;
 	const receipt = mirror?.receipt;
-	if (receipt?.status !== "passed" || receipt.sourceSha !== context.sourceCommit || !Array.isArray(receipt.images)) return false;
+	if (receipt?.status !== "passed" || typeof mirror.repositoryPrefix !== "string" || receipt.sourceSha !== context.sourceCommit || !Array.isArray(receipt.images)) return false;
 	let destination = mirror.repositoryPrefix;
 	if (receipt.schemaVersion === 2) {
 		if (context.namespace !== "agent-infra-preview-p1" || receipt.previewSlot !== "p1") return false;

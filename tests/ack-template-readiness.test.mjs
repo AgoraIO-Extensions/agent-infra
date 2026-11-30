@@ -157,6 +157,7 @@ test("native single-Agent publisher checks a pinned mirror against its deploymen
 	const p1 = "agent-infra-preview-p1";
 	const previewMirror = { repositoryPrefix, receipt: previewReceipt };
 	await run(previewPrefix, previewMirror, admitted, p1);
+	await run("undefined/preview/p1", { receipt: previewReceipt }, refused, p1);
 	await run(previewPrefix, previewMirror, refused, "agent-infra-preview-p2");
 	await run(previewPrefix, previewMirror, refused);
 	await run(repositoryPrefix, previewMirror, refused, p1);
