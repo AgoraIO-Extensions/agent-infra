@@ -352,6 +352,26 @@ test("requires an isolated release smoke input and index receipt artifact", asyn
   assert.ok(validateWorkflowDocuments(restored).some((error) => error.includes("standard templates")));
 });
 
+test("requires the adapter in the source-bound infrastructure publication", async () => {
+  const missingBuild = await actualWorkflows();
+  const build = missingBuild["publish-images.yml"].jobs.infrastructure.steps.find((step) =>
+    step.run?.includes("--images=agentsAnywhereAdapter"),
+  );
+  build.run = build.run.replace("agentsAnywhereAdapter", "runtimeHost");
+  assert.ok(validateWorkflowDocuments(missingBuild).some((error) =>
+    error.includes("source-bound Infrastructure publication"),
+  ));
+
+  const missingIndex = await actualWorkflows();
+  const index = missingIndex["publish-images.yml"].jobs["infrastructure-index"].steps.find((step) =>
+    step.run?.includes("agents-anywhere-adapter"),
+  );
+  index.run = index.run.replace(",agents-anywhere-adapter", "");
+  assert.ok(validateWorkflowDocuments(missingIndex).some((error) =>
+    error.includes("source-bound Infrastructure publication"),
+  ));
+});
+
 test("release jobs reject invalid raw source input before checkout and accept a separately pinned source", async () => {
   const publish = (await actualWorkflows())["publish-images.yml"];
   const dispatchSha = "a".repeat(40);

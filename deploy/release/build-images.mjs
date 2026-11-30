@@ -97,6 +97,17 @@ const images = [
 		],
 	},
 	{
+		key: "agentsAnywhereAdapter",
+		name: "agents-anywhere-adapter",
+		dockerfile: "apps/agents-anywhere-adapter/Dockerfile",
+		runOptions: ["--entrypoint", "node"],
+		command: [
+			"--input-type=module",
+			"-e",
+			"const {access}=await import('node:fs/promises');await access('./dist/index.mjs');",
+		],
+	},
+	{
 		key: "runtimeHost",
 		name: "agent-runtime-host",
 		dockerfile: "apps/agent-runtime-host/Dockerfile",
@@ -565,7 +576,7 @@ async function main() {
 		extra.some((value) => value !== "--custom-base-image" && value !== imageOption)
 	) {
 		fail(
-			"usage: build-images.mjs <image-manifest.json> [--images=web,platformApi,platformWorker,enterpriseDirectorySync,runtimeHost,codex,claude,opencode,pi,signedOwnEntry] [--custom-base-image]",
+			"usage: build-images.mjs <image-manifest.json> [--images=web,platformApi,platformWorker,enterpriseDirectorySync,agentsAnywhereAdapter,runtimeHost,codex,claude,opencode,pi,signedOwnEntry] [--custom-base-image]",
 		);
 	}
 	if (customBase && imageOption) fail("custom base image cannot be combined with --images");
