@@ -2,6 +2,7 @@ import {
 	type ConversationExecutionAuthorityV1,
 	type ConversationExecutionConversationStateV1,
 	type ConversationModelConfigurationV1,
+	isBoundWecomChannelV1,
 	isTaskApiChannelV1,
 	parsePersonalApiTaskAdmissionAuthorityV1,
 	parseSessionSandboxBindingV1,
@@ -48,10 +49,10 @@ export function parseAuthority(
 	if (
 		input.schemaVersion !== 1 ||
 		typeof input.supportsSupplementaryInstruction !== "boolean" ||
-		// #3374：附件合并窗口只属于企微智能机器人渠道。
+		// 入站批次只对已绑定的企微渠道启用。
 		(input.attachmentMergeWindow !== undefined &&
 			(input.attachmentMergeWindow !== true ||
-				!text(input.channelId).startsWith("wecom_bot:")))
+				!isBoundWecomChannelV1(text(input.channelId))))
 	) {
 		return unavailable();
 	}

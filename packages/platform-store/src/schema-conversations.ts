@@ -389,6 +389,8 @@ export const conversationMessages = platformSchema.table(
 			.defaultNow()
 			.notNull(),
 		failureCode: varchar("failure_code", { length: 64 }),
+		batchPosition: integer("batch_position"),
+		batchAttachments: text("batch_attachments").array(),
 	},
 	(table) => [
 		foreignKey({

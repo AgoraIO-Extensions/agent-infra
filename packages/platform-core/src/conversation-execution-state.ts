@@ -345,10 +345,19 @@ export function parseState(
 			const attachmentMerge =
 				execution.attachmentMerge === undefined
 					? undefined
-					: snapshotObject(execution.attachmentMerge, ["attachmentCount"]);
+					: snapshotObject(
+							execution.attachmentMerge,
+							["attachmentCount"],
+							["boundary", "hasText"],
+						);
 			if (
 				(attachmentMerge !== undefined &&
 					(executionStatus !== "submitted" ||
+						(attachmentMerge.boundary !== undefined &&
+							attachmentMerge.boundary !== "queue" &&
+							attachmentMerge.boundary !== "close") ||
+						(attachmentMerge.hasText !== undefined &&
+							attachmentMerge.hasText !== true) ||
 						!isNonNegativeSafeInteger(attachmentMerge.attachmentCount))) ||
 				!isText(execution.executionId) ||
 				!isText(execution.conversationId) ||
@@ -393,6 +402,13 @@ export function parseState(
 					? {
 							attachmentMerge: {
 								attachmentCount: attachmentMerge.attachmentCount as number,
+								...(attachmentMerge.boundary === "queue" ||
+								attachmentMerge.boundary === "close"
+									? ({ boundary: attachmentMerge.boundary } as const)
+									: {}),
+								...(attachmentMerge.hasText === true
+									? { hasText: true as const }
+									: {}),
 							},
 						}
 					: {}),

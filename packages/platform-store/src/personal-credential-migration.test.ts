@@ -207,7 +207,8 @@ beforeAll(async () => {
 		{ idx: 109, tag: "0109_personal_api_relay_key" },
 		{ idx: 110, tag: "0110_personal_relay_selection" },
 		{ idx: 111, tag: "0111_wecom_conversation_predecessor" },
-		{ idx: 112, tag: "0112_wecom_final_route" },
+		{ idx: 112, tag: "0112_wecom_batch_input" },
+		{ idx: 113, tag: "0113_wecom_final_route" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -509,6 +510,15 @@ describe("personal credential disable authority append", () => {
 			personal_runtime_target: null,
 			wecom_content_closed: false,
 		}));
+		if (!expectedData.conversation_messages)
+			throw new Error("Missing checkpoint messages");
+		expectedData.conversation_messages = expectedData.conversation_messages.map(
+			(row) => ({
+				...(row as Record<string, unknown>),
+				batch_position: null,
+				batch_attachments: null,
+			}),
+		);
 		if (!expectedData.conversation_executions)
 			throw new Error("Missing historical Execution snapshot");
 		// #3640：逐字段保留旧记录，只增加未观测的终态时间 NULL。

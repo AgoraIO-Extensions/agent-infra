@@ -46,14 +46,17 @@ async function waiter(query: () => Promise<readonly unknown[]>) {
 async function fixture(
 	userId = `http-user-${++sequence}`,
 	conversationType: "single" | "group" = "group",
+	kind: WecomConfigurationV1["kind"] = "wecom_bot",
 ) {
 	const suffix = ++sequence;
 	const peerId = `http-peer-${suffix}`;
 	const config: WecomConfigurationV1 = {
 		agentId: `http-agent-${suffix}`,
 		bindingReference: `http-binding-${suffix}`,
-		kind: "wecom_bot",
-		botId: `http-bot-${suffix}`,
+		kind,
+		...(kind === "wecom_app"
+			? { corporationId: "corp-1", applicationId: "42" }
+			: { botId: `http-bot-${suffix}` }),
 		token: "controlled-callback-token",
 		encodingAesKey: Buffer.alloc(32, 7).toString("base64").slice(0, 43),
 		credentialVersion: "controlled-v1",
@@ -240,6 +243,45 @@ afterAll(async () => {
 });
 
 describe("signed Hono callback through the original WeCom acceptance transaction", () => {
+	it.each(["wecom_app", "wecom_bot"] as const)(
+		"merges two signed %s callbacks into one initial Turn",
+		async (kind) => {
+			const f = await fixture(undefined, "single", kind);
+			const post = (id: string, content: string) =>
+				f.app.request(
+					wecomCallbackFixtureV1(
+						f.config,
+						kind === "wecom_app"
+							? `<xml><ToUserName>corp-1</ToUserName><FromUserName>${f.userId}</FromUserName><CreateTime>${Math.floor(Date.now() / 1000)}</CreateTime><MsgType>text</MsgType><Content>${content}</Content><MsgId>${id}</MsgId><AgentID>42</AgentID></xml>`
+							: {
+									msgid: id,
+									aibotid: f.config.botId,
+									chattype: "single",
+									from: { userid: f.userId },
+									msgtype: "text",
+									text: { content },
+									response_url:
+										"https://qyapi.weixin.qq.com/cgi-bin/aibot/response?response_code=controlled",
+								},
+						new Date(),
+					),
+				);
+			expect((await post("501", "first")).status).toBe(200);
+			expect((await post("502", "second")).status).toBe(200);
+			expect(f.outcomes).toEqual(["accepted", "accepted"]);
+			const receipts =
+				await sql`select execution_id from platform.wecom_receipts where scope->>'agentId'=${f.config.agentId}`;
+			expect(receipts).toHaveLength(2);
+			expect(receipts[0]?.execution_id).toEqual(expect.any(String));
+			expect(receipts[0]?.execution_id).toBe(receipts[1]?.execution_id);
+			const messages = await sql`select text from platform.conversation_messages
+				where execution_id=${receipts[0]?.execution_id} order by created_at,message_id`;
+			expect(messages.map((message) => message.text)).toEqual([
+				"first",
+				"second",
+			]);
+		},
+	);
 	it("admits a signed WeCom DM once on the mapped employee's personal Runtime", async () => {
 		const f = await fixture(undefined, "single");
 		const agentId = f.config.agentId;
