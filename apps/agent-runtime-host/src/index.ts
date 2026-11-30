@@ -607,6 +607,11 @@ export async function assembleRuntimeHost(
 		binding === "codex" && !paseoSdk
 			? undefined
 			: readSessionScopeAttestationV1(environment, serviceToken);
+	const openCodeScope =
+		transport === "paseo-sdk-pod" &&
+		environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true"
+			? undefined
+			: sessionScope;
 	const validationPod = environment.AGENT_INFRA_RUNTIME_TEMPLATE_VALIDATION_POD;
 	const sdkCodex = binding === "codex" && transport === "paseo-sdk-pod";
 	const templateValidation = validationPod !== undefined;
@@ -1122,13 +1127,15 @@ export async function assembleRuntimeHost(
 			: messagesConfiguration
 				? binding === "acp"
 					? await openOpenCodeRuntime({
-							...(transport !== "paseo-sdk" &&
-							sessionScope &&
+							...(openCodeScope &&
 							environment.AGENT_INFRA_OPENCODE_PROJECT_INSTRUCTIONS === "true"
-								? { deploymentInstructions: { scope: sessionScope } }
+								? { deploymentInstructions: { scope: openCodeScope } }
 								: {}),
 							...(transport === "paseo-sdk-pod"
-								? { paseoCompanion: true as const }
+								? {
+										paseoCompanion: true as const,
+										workspaceScope: openCodeScope,
+									}
 								: {}),
 							...messagesConfiguration,
 							browserCapability: verifiedBrowserCapability,
