@@ -330,10 +330,10 @@ export function preflightNetworkEgress(job) {
 	}), ...job.dnsEgress.map((destination) => ({ to: [dnsPeer(destination)], ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }] }))];
 }
 
-async function waitForPort(port, process) {
+async function waitForPort(port, child, failed = () => child.exitCode !== null || child.signalCode !== null) {
 	const deadline = Date.now() + 30_000;
 	while (Date.now() < deadline) {
-		if (process.exitCode !== null) throw new Error("PORT_FORWARD_FAILED");
+		if (failed()) throw new Error("PORT_FORWARD_FAILED");
 		try {
 			const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1_000) });
 			if (response.status === 200) return;
@@ -341,6 +341,19 @@ async function waitForPort(port, process) {
 		await new Promise((resolve) => setTimeout(resolve, 250));
 	}
 	throw new Error("PORT_FORWARD_TIMEOUT");
+}
+
+export async function runTemplateRunnerWithPortForwardRecovery({
+	run,
+	canRetry,
+	hasSubmitted,
+	restart,
+}) {
+	const firstCode = await run();
+	if (firstCode === 0) return;
+	if (!canRetry() || await hasSubmitted()) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
+	await restart();
+	if (await run() !== 0) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
 }
 
 
@@ -792,10 +805,22 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			observeTemplatePreflightLayout(job, rendered, measurementPod, JSON.parse(run([...kubeArgs, "get", "pvc", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "serviceaccount", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "networkpolicy", name, "-o", "json"])), measurementNode);
 		}
 		const port = preflightLocalPort();
-		portForward = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
-		await waitForPort(port, portForward);
+		const startPortForward = async () => {
+			const next = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
+			const state = { child: next, failed: false };
+			next.once("error", () => { state.failed = true; });
+			next.once("exit", () => { state.failed = true; });
+			try {
+				await waitForPort(port, next, () => state.failed);
+				return state;
+			} catch (error) {
+				next.kill("SIGTERM");
+				throw error;
+			}
+		};
+		portForward = await startPortForward();
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
-		const runnerJob = {
+		let runnerJob = {
 			schemaVersion: 1, scope: job.scope, kubeconfig: job.kubeconfig, namespace: job.namespace,
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
@@ -815,13 +840,33 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			expectedReply: job.expectedReply ?? "READY", runtimeModuleSha256: actualModuleHash,
 			...(binding ? { sessionExecutorBinding: binding, runtimeDataDirectory: "/workspace/runtime" } : {}),
 		};
-		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: singleAgent ? "ignore" : "inherit" });
-		const code = await new Promise((resolve, reject) => {
-			child.once("error", reject);
-			child.once("exit", (value) => resolve(value ?? 1));
+		const submitIntent = join(job.outputDirectory, "submit-intent.json");
+		const hasSubmitted = async () => {
+			try {
+				const info = await lstat(submitIntent);
+				return info.isFile() || info.isSymbolicLink() || info.isDirectory();
+			} catch (error) {
+				if (error?.code === "ENOENT") return false;
+				throw error;
+			}
+		};
+		const runRunner = async () => {
+			await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
+			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: singleAgent ? "ignore" : "inherit" });
+			return new Promise((resolve, reject) => {
+				child.once("error", reject);
+				child.once("exit", (value) => resolve(value ?? 1));
+			});
+		};
+		await runTemplateRunnerWithPortForwardRecovery({
+			run: runRunner,
+			canRetry: () => portForward.failed,
+			hasSubmitted,
+			restart: async () => {
+				portForward = await startPortForward();
+				runnerJob = { ...runnerJob, runtimeBaseUrl: `http://127.0.0.1:${port}/` };
+			},
 		});
-		if (code !== 0) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
@@ -867,7 +912,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
 		}) + "\n", { mode: 0o600, flag: "wx" });
 	} finally {
-		portForward?.kill("SIGTERM");
+		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 		if (trackOwnedResources) {
 			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
