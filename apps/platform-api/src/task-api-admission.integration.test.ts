@@ -67,6 +67,23 @@ interface Accepted {
 }
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
+const supplierDirectory = vi.fn(
+	async (id: string, revision: number, actor: { actorId: string }) => ({
+		revision,
+		directory: {
+			schemaVersion: 2 as const,
+			instanceId: id,
+			subjectId: actor.actorId,
+			items: [
+				{
+					ref: "approved-ref",
+					displayName: "Approved test candidate",
+					version: "issuer-v1",
+				},
+			],
+		},
+	}),
+);
 let transaction: PostgresConversationExecutionTransactionV1;
 let query: PostgresConversationQueryV1;
 let router: Hono;
@@ -130,6 +147,7 @@ beforeAll(async () => {
 	transaction = new PostgresConversationExecutionTransactionV1({
 		databaseUrl: database.databaseUrl,
 		userDirectory: directory,
+		relayDirectory: { relayAuthorizations: supplierDirectory },
 	});
 	query = new PostgresConversationQueryV1({
 		databaseUrl: database.databaseUrl,
@@ -172,6 +190,47 @@ afterAll(async () => {
 	await sql?.end();
 	await database?.stop();
 });
+it.each(["user", "application"] as const)(
+	"#4444 first supplier candidate after clearing %s override",
+	async (kind) => {
+		const purpose = kind === "user" ? "personal" : "agent-default";
+		const subject = kind === "user" ? "same-id" : configuration.agentId;
+		const configured = configuration.modelConfiguration;
+		if (!configured) throw Error("Expected endpoint in seeded standard agent");
+		await sql`insert into platform.external_services(id,model_endpoint_id,revision,active,verified,enabled_once) values('test-provider',${configured.options[0]?.endpointId ?? ""},1,1,1,true)`;
+		try {
+			await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values('test-provider',1,'https://supplier.example','{}',true)`;
+			await sql`update platform.relay_key_subjects set current_version=null where purpose=${purpose} and subject_id=${subject}`;
+			supplierDirectory.mockClear();
+			const response = await request(
+				`/api/v1/agents/${configuration.agentId}/tasks`,
+				kind,
+				{ schemaVersion: 1, text: "QA" },
+				"initial-" + kind,
+			);
+			const rows =
+				await sql`select v.purpose,v.subject_id,v.authorization_ref,v.authorization_version from platform.conversation_executions e join platform.relay_key_versions v on (e.relay_key_purpose,e.relay_key_subject_id,e.relay_key_version)=(v.purpose,v.subject_id,v.key_version)`;
+			expect({
+				http: response.status,
+				directoryCalls: supplierDirectory.mock.calls.length,
+				bindings: rows.map((r) => ({ ...r })),
+			}).toEqual({
+				http: 202,
+				directoryCalls: 1,
+				bindings: [
+					{
+						purpose,
+						subject_id: subject,
+						authorization_ref: "approved-ref",
+						authorization_version: "issuer-v1",
+					},
+				],
+			});
+		} finally {
+			await sql`truncate platform.external_services cascade`;
+		}
+	},
+);
 describe("actual Bearer Task admission and original-transaction waiting cancellation", () => {
 	it("admits and replays a personal-device API task with no hosted Sandbox or model key", async () => {
 		await sql`update platform.agent_principal_grants set revoked_at=now() where principal_type='application'`;
