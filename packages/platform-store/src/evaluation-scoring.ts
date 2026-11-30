@@ -32,7 +32,7 @@ import type { EvaluationExperimentStoreOptionsV1 } from "./evaluation-experiment
 import postgres from "./observed-postgres.js";
 import {
 	currentRelayKeyVersionInTransaction,
-	readRelayKeyVersionInTransaction,
+	snapshotRelayKeyCiphertextV1,
 } from "./relay-key-versions.js";
 
 type ScoreRow = {
@@ -531,14 +531,40 @@ export class PostgresEvaluationScoringV1
 		return this.#transaction(async (tx) => {
 			const intent = await this.#lock(tx, lease);
 			await this.#current(tx, request(lease), intent);
-			if (intent.scorer.implementation.kind !== "model" || !intent.keyBinding)
+			const scorer = intent.scorer.implementation;
+			const binding = intent.keyBinding;
+			if (
+				scorer.kind !== "model" ||
+				!binding ||
+				!["pending", "unknown"].includes(intent.status)
+			)
 				throw new EvaluationDataErrorV1("denied");
-			const ciphertext = await readRelayKeyVersionInTransaction(
-				tx,
-				intent.keyBinding,
-			);
-			if (!ciphertext) throw new EvaluationDataErrorV1("denied");
-			return { binding: intent.keyBinding, ciphertext };
+			const [material] = await tx<
+				{
+					ciphertext: unknown;
+					source: {
+						serviceId: string;
+						serviceRevision: number;
+						origin: string;
+						authorizationRef: string;
+						authorizationVersion: string;
+					} | null;
+				}[]
+			>`select k.ciphertext, case when v.id is not null then jsonb_build_object(
+					'serviceId', v.id, 'serviceRevision', v.revision, 'origin', v.url,
+					'authorizationRef', k.authorization_ref, 'authorizationVersion', k.authorization_version)
+				end as source
+				from platform.relay_key_versions k
+				left join platform.external_services s on s.id=k.service_id and s.model_endpoint_id=${scorer.endpointId}
+				left join platform.external_service_versions v on (v.id,v.revision)=(s.id,k.service_revision)
+				where k.purpose=${binding.purpose} and k.subject_id=${binding.subjectId}
+					and k.key_id=${binding.keyId} and k.key_version=${binding.keyVersion}`;
+			if (material?.source) return { binding, source: material.source };
+			if (!material?.ciphertext) throw new EvaluationDataErrorV1("denied");
+			return {
+				binding,
+				ciphertext: snapshotRelayKeyCiphertextV1(material.ciphertext, binding),
+			};
 		});
 	}
 	async commit(

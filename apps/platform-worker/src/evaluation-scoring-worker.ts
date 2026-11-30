@@ -14,12 +14,16 @@ import {
 	createPostgresOutboxStore,
 	type EvaluationExperimentStoreOptionsV1,
 	PostgresEvaluationScoringV1,
+	type PostgresRelayKeyVersionStoreV1,
 } from "@agent-infra/platform-store";
 import type { RelayKeyWorkerDecryptorV1 } from "@agent-infra/secret-store/worker";
 export interface EvaluationScoringWorkerOptionsV1
 	extends EvaluationExperimentStoreOptionsV1 {
 	catalog: ModelCatalogAdapterV1;
 	decryptor: RelayKeyWorkerDecryptorV1;
+	issueRelayAuthorization?: Parameters<
+		PostgresRelayKeyVersionStoreV1["readForExecution"]
+	>[2];
 	batchSize: number;
 	leaseMs: number;
 	retryDelayMs: number;
@@ -59,8 +63,21 @@ export function createEvaluationScoringWorkerV1(
 			try {
 				signal.throwIfAborted();
 				const first = await store.readKey(lease);
+				let encryptedRecord: unknown;
+				if ("source" in first && first.source) {
+					if (!options.issueRelayAuthorization)
+						throw new EvaluationDataErrorV1("unavailable");
+					signal.throwIfAborted();
+					encryptedRecord = await options.issueRelayAuthorization({
+						...first.source,
+						executionId: intent.id,
+						binding: first.binding,
+					});
+				} else {
+					encryptedRecord = first.ciphertext;
+				}
 				const decrypted = await options.decryptor.decrypt({
-					encryptedRecord: first.ciphertext,
+					encryptedRecord,
 					expectedBinding: first.binding,
 				});
 				if (decrypted.outcome !== "decrypted")

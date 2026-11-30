@@ -41,6 +41,8 @@ vi.mock("@agent-infra/platform-core", async (original) => ({
 				await fixture.model?.(
 					lease,
 					{
+						id: "intent",
+						executionId: "sample-execution",
 						scorer: {
 							implementation: {
 								kind: "model",
@@ -150,3 +152,70 @@ it("checks shutdown again after claim and preserves an unstarted intent for anot
 	);
 	expect(fixture.claim).toHaveBeenCalledOnce();
 });
+
+const supplier = {
+	binding: {
+		purpose: "agent-default",
+		subjectId: "agent",
+		keyId: "key",
+		keyVersion: 2,
+	},
+	source: {
+		serviceId: "relay",
+		serviceRevision: 3,
+		origin: "https://adapter.example.test",
+		authorizationRef: "agent-ref",
+		authorizationVersion: "v2",
+	},
+};
+it.each(["allowed", "revoked"])(
+	"uses the accepted supplier for the score intent when its lease is %s",
+	async (access) => {
+		fixture.due.mockResolvedValue(["first"]);
+		fixture.readKey.mockResolvedValue(supplier);
+		if (access === "revoked") {
+			fixture.readKey
+				.mockResolvedValueOnce(supplier)
+				.mockRejectedValueOnce(new Error("lease lost"));
+		}
+		const plaintext = new Uint8Array([1, 2, 3]);
+		const configured = options(plaintext);
+		const encryptedRecord = { synthetic: "issued" };
+		const issueRelayAuthorization = vi.fn().mockResolvedValue(encryptedRecord);
+		const decrypt = vi.spyOn(configured.decryptor, "decrypt");
+		const resolve = vi.spyOn(configured.catalog, "resolve");
+		const worker = createEvaluationScoringWorkerV1({
+			...configured,
+			issueRelayAuthorization,
+		});
+		try {
+			await worker.runOnce();
+			expect(issueRelayAuthorization).toHaveBeenCalledExactlyOnceWith({
+				...supplier.source,
+				binding: supplier.binding,
+				executionId: "intent",
+			});
+			expect(decrypt).toHaveBeenCalledExactlyOnceWith({
+				encryptedRecord,
+				expectedBinding: supplier.binding,
+			});
+			expect(resolve).toHaveBeenCalledExactlyOnceWith(
+				{ endpointId: "fixture", catalogRevision: "fixture" },
+				{ signal: expect.any(AbortSignal) },
+			);
+			expect(fixture.readKey).toHaveBeenCalledTimes(
+				access === "allowed" ? 3 : 2,
+			);
+			if (access === "allowed") {
+				expect(fixture.succeeded).toHaveBeenCalledOnce();
+				expect(fixture.transport).toHaveBeenCalledOnce();
+			} else {
+				expect(fixture.error).toBeInstanceOf(EvaluationModelNotSentErrorV1);
+				expect(fixture.transport).not.toHaveBeenCalled();
+			}
+			expect([...plaintext]).toEqual([0, 0, 0]);
+		} finally {
+			await worker.close();
+		}
+	},
+);
