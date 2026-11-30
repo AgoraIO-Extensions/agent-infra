@@ -680,6 +680,28 @@ it("binds an exclusive SDK proxy to the Host selection and current execution cre
 		expect(response.status).toBe(403);
 		await response.text();
 	}
+	const nativeMetadata = JSON.stringify({
+		thread_id: defaultNativeTurn.threadId,
+		turn_id: defaultNativeTurn.turnId,
+	});
+	const invalidHeaders: Record<string, string>[] = [
+		{ "x-codex-turn-metadata": nativeMetadata },
+		{ "x-client-request-id": defaultNativeTurn.threadId },
+		{ "x-codex-turn-metadata": "{not-json}" },
+		{
+			"x-codex-turn-metadata": nativeMetadata,
+			"x-client-request-id": "other-thread",
+		},
+	];
+	for (const headers of invalidHeaders) {
+		const response = await request(
+			access,
+			{ headers, body: JSON.stringify({ model: "synthetic-selected" }) },
+			null,
+		);
+		expect(response.status).toBe(400);
+		await response.text();
+	}
 	submitted = false;
 	const idle = await request(access, {
 		body: JSON.stringify({ model: "synthetic-selected" }),
