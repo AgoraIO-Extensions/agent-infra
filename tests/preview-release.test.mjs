@@ -886,6 +886,30 @@ test("a parent retry dispatches a fresh mirror when historical runs cannot prove
 	);
 });
 
+test("a parent retry can use a completed manual mirror while the automatic mirror is queued", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+	addManualMirror(f, 82, 5, f.receipt);
+	await f.execute();
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
+test("a parent retry with no manual receipt keeps waiting for the queued automatic mirror", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+	let waits = 0;
+	await f.execute(() => {
+		if (++waits === 3) f.mirrors[0] = f.mirror;
+		assert(waits <= 3);
+	});
+	assert.equal(waits, 3);
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
 test("dispatches one bound mirror fallback when workflow_run is missing", async (t) => {
 	const f = fixture(t);
 	f.mirrors.length = 0;

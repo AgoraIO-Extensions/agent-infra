@@ -519,14 +519,14 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		const runs = runsSince(mirror, finished);
 		const automatic = findReceipt(runs, mirror);
 		if (automatic) return automatic;
+		// A prior attempt's manual mirror can finish even while the automatic one is queued.
+		if (polls === 1 && binding.parentAttempt > 1) {
+			const previous = findReceipt(runsSince(manualMirror, finished), manualMirror, true);
+			if (previous) return previous;
+		}
 		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
 		if (polls >= 2) {
-			// A prior attempt's dispatched mirror may have succeeded after that parent timed out.
-			if (!dispatchedAt && binding.parentAttempt > 1) {
-				const previous = findReceipt(runsSince(manualMirror, finished), manualMirror, true);
-				if (previous) return previous;
-			}
 			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
 			return findReceipt(runsSince(manualMirror, Math.floor(Date.parse(dispatchedAt) / 1000) * 1000), manualMirror);
 		}
