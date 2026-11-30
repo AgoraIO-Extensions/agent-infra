@@ -721,6 +721,11 @@ export class PostgresConversationDispatchStoreV1
 				select id, operation, trace_parent
 				from platform.outbox_items
 				where scope_type = 'conversation'
+					and (operation <> 'conversation.turn.submit.v1' or not exists (
+						select 1 from platform.wecom_conversation_predecessors p
+						join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
+						where p.conversation_id=outbox_items.scope_id and e.status not in ('completed','failed','cancelled')
+					))
 					and operation in (
 						'conversation.turn.submit.v1',
 						'conversation.turn.regenerate.v1',

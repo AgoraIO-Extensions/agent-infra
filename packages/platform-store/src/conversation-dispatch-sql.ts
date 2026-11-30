@@ -284,6 +284,7 @@ export async function failPendingSupplements(
 	conversationId: string,
 	executionId: string,
 	sessionGeneration: number,
+	unsentOnly = false,
 ) {
 	const [result] = await transaction<
 		{ outbox_count: number; message_count: number }[]
@@ -295,87 +296,7 @@ export async function failPendingSupplements(
 			where scope_type = 'conversation' and scope_id = ${conversationId}
 				and operation = 'conversation.turn.supplement.v1'
 				and status in ('pending', 'processing', 'retry_scheduled')
-				and payload->>'conversationId' = ${conversationId}
-				and payload->>'executionId' = ${executionId}
-				and payload->>'sessionGeneration' = ${String(sessionGeneration)}
-			returning payload->>'messageId' as message_id
-		), failed_messages as (
-			update platform.conversation_messages as message
-			set status = 'failed', failure_code = 'ORIGINAL_RESPONSE_NOT_STARTED',
-				updated_at = clock_timestamp()
-			from failed_outboxes
-			where message.message_id = failed_outboxes.message_id
-				and message.conversation_id = ${conversationId}
-				and message.execution_id = ${executionId}
-				and message.status = 'submitted'
-			returning message.message_id
-		)
-		select (select count(*)::int from failed_outboxes) as outbox_count,
-			(select count(*)::int from failed_messages) as message_count
-	`;
-	if (!result || result.outbox_count !== result.message_count) {
-		throw new StaleDispatchLease();
-	}
-}
-
-/** /new 在旧回复尚未开始投递时关闭初始 Turn，防止 Worker 在轮次切换后继续派发旧内容。 */
-export async function failPendingInitialTurn(
-	transaction: Transaction,
-	conversationId: string,
-	executionId: string,
-	sessionGeneration: number,
-) {
-	const [result] = await transaction<
-		{ outbox_count: number; message_count: number }[]
-	>`
-		with failed_outboxes as (
-			update platform.outbox_items
-			set status = 'failed', lease_owner = null, lease_expires_at = null,
-				updated_at = clock_timestamp()
-			where scope_type = 'conversation' and scope_id = ${conversationId}
-				and operation = 'conversation.turn.submit.v1'
-				and status in ('pending', 'retry_scheduled')
-				and attempt_count = 0 and delivery_fence = 0
-				and payload->>'conversationId' = ${conversationId}
-				and payload->>'executionId' = ${executionId}
-				and payload->>'sessionGeneration' = ${String(sessionGeneration)}
-			returning payload->>'messageId' as message_id
-		), failed_messages as (
-			update platform.conversation_messages as message
-			set status = 'failed', failure_code = 'ORIGINAL_RESPONSE_NOT_STARTED',
-				updated_at = clock_timestamp()
-			from failed_outboxes
-			where message.message_id = failed_outboxes.message_id
-				and message.conversation_id = ${conversationId}
-				and message.execution_id = ${executionId}
-				and message.status = 'submitted'
-			returning message.message_id
-		)
-		select (select count(*)::int from failed_outboxes) as outbox_count,
-			(select count(*)::int from failed_messages) as message_count
-	`;
-	if (!result || result.outbox_count !== result.message_count) {
-		throw new StaleDispatchLease();
-	}
-}
-
-/** /new 只关闭尚未被 Worker 领取的补充指令，在途或结果不明的投递保留原状态。 */
-export async function failUnsentSupplements(
-	transaction: Transaction,
-	conversationId: string,
-	executionId: string,
-	sessionGeneration: number,
-) {
-	const [result] = await transaction<
-		{ outbox_count: number; message_count: number }[]
-	>`
-		with failed_outboxes as (
-			update platform.outbox_items
-			set status = 'failed', lease_owner = null, lease_expires_at = null,
-				updated_at = clock_timestamp()
-			where scope_type = 'conversation' and scope_id = ${conversationId}
-				and operation = 'conversation.turn.supplement.v1'
-				and status = 'pending' and attempt_count = 0 and delivery_fence = 0
+				and (not ${unsentOnly} or (status='pending' and attempt_count=0 and delivery_fence=0))
 				and payload->>'conversationId' = ${conversationId}
 				and payload->>'executionId' = ${executionId}
 				and payload->>'sessionGeneration' = ${String(sessionGeneration)}
@@ -445,6 +366,7 @@ export async function cancelStoppedTurn(
 	execution: ExecutionRow,
 	stop: StopRow,
 	payload: ConversationPayload,
+	unsentSupplementsOnly = false,
 ) {
 	const stopOutbox = await lockOutbox(
 		transaction,
@@ -512,6 +434,7 @@ export async function cancelStoppedTurn(
 		conversation.id,
 		execution.execution_id,
 		payload.sessionGeneration,
+		unsentSupplementsOnly,
 	);
 	if (
 		cancelled.length !== 1 ||
@@ -602,6 +525,7 @@ export async function failUnsentTurn(
 	payload: ConversationPayload,
 	errorCode: string,
 	terminalStatus: "failed" | "cancelled" = "failed",
+	unsentSupplementsOnly = false,
 ): Promise<boolean> {
 	const previousFence = safeCounter(outbox.delivery_fence);
 	if (
@@ -648,6 +572,7 @@ export async function failUnsentTurn(
 		conversation.id,
 		execution.execution_id,
 		payload.sessionGeneration,
+		unsentSupplementsOnly,
 	);
 	await insertPlatformExecutionStatus(
 		transaction,
@@ -850,7 +775,7 @@ async function insertPlatformExecutionStatus(
  * #4077：已占位（`submitted`）但尚未交给 Runtime 的 Turn 用同一判断。写入 pin 的投递准备
  * 会在同一更新中把状态改为 `unknown`，所以带 pin 的 `submitted` 只来自 releaseUnsentDispatch。
  */
-function executionUnsent(
+export function executionUnsent(
 	execution: ExecutionRow,
 	conversation: ConversationRow,
 ) {
@@ -1360,12 +1285,17 @@ export async function queueSupplementMessages(
 		readonly waitMs: number;
 		readonly replyLeadMs: number;
 	},
-): Promise<"queued" | "QUEUE_FULL" | "AUTHORIZATION_REVOKED"> {
+): Promise<
+	"queued" | "QUEUE_FULL" | "AUTHORIZATION_REVOKED" | "TASK_CANCELLED"
+> {
 	const original = state.execution;
 	const conversationId = original.conversation_id;
 	const sessionGeneration = queueCount(original.session_generation);
 	// 与受理排队消息相同的锁顺序：Conversation 锁之后取 Agent 等待顺序锁（§12.5）。
 	await transaction`select pg_advisory_xact_lock(pg_catalog.hashtextextended(${`task:agent:${original.agent_id}`}, 0))`;
+	const [conversation] = await transaction<
+		{ wecom_content_closed: boolean }[]
+	>`select wecom_content_closed from platform.conversations where id=${conversationId}`;
 	const supplements = await transaction<
 		{
 			id: string;
@@ -1381,7 +1311,9 @@ export async function queueSupplementMessages(
 			and operation = 'conversation.turn.supplement.v1'
 			and payload->>'executionId' = ${original.execution_id}
 			and payload->>'sessionGeneration' = ${String(sessionGeneration)}
-			and (id = ${claim?.itemId ?? ""} or status in ('pending', 'retry_scheduled'))
+			and (id = ${claim?.itemId ?? ""} or (status in ('pending','retry_scheduled') and
+				(not ${conversation?.wecom_content_closed === true}
+					or (status='pending' and attempt_count=0 and delivery_fence=0))))
 			and (${claim !== undefined} or (status = 'pending' and attempt_count = 0 and delivery_fence = 0))
 		order by created_at, id
 		for update
@@ -1415,8 +1347,11 @@ export async function queueSupplementMessages(
 	`;
 	let lastOrder = queueCount(agentQueue?.last_order ?? "0");
 	let agentWaitingCount = queueCount(agentQueue?.count ?? "0");
-	let claimedOutcome: "queued" | "QUEUE_FULL" | "AUTHORIZATION_REVOKED" =
-		"QUEUE_FULL";
+	let claimedOutcome:
+		| "queued"
+		| "QUEUE_FULL"
+		| "AUTHORIZATION_REVOKED"
+		| "TASK_CANCELLED" = "QUEUE_FULL";
 	for (const supplement of supplements) {
 		const claimed = supplement.id === claim?.itemId;
 		const [message] = await transaction<{ message_id: string }[]>`
@@ -1442,8 +1377,9 @@ export async function queueSupplementMessages(
 						and r.execution_id = ${original.execution_id}), 'infinity'::timestamptz)
 			) as limit_at) bounded
 		`;
-		const failure =
-			authorization?.current !== true
+		const failure = conversation?.wecom_content_closed
+			? ("TASK_CANCELLED" as const)
+			: authorization?.current !== true
 				? ("AUTHORIZATION_REVOKED" as const)
 				: waitingCount >= limits.capacity ||
 						(limits.agentCapacity !== undefined &&

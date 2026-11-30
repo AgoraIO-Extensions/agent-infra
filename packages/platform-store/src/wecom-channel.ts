@@ -44,11 +44,18 @@ import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-r
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
 import {
-	failPendingInitialTurn,
-	failUnsentSupplements,
-	sessionRequiresExecutorDrain,
+	bindingMatches,
+	cancelStoppedTurn,
+	executionUnsent,
+	failPendingSupplements,
+	failUnsentTurn,
+	lockConversation,
+	lockExecution,
+	lockOutbox,
+	readStop,
 } from "./conversation-dispatch-sql.js";
-import { cancelConversationWaitingTasks } from "./conversation-dispatch-task.js";
+import { recordTaskStatus } from "./conversation-dispatch-task.js";
+import { exactPayload } from "./conversation-dispatch-validation.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { createIdempotencyScopeId } from "./conversation-execution-sql.js";
 import {
@@ -943,103 +950,116 @@ export class PostgresWecomChannelV1
 							`,
 									);
 									if (oldConversation) {
-										const [previousGate] = await run(
-											business<{ predecessor_execution_id: string }[]>`
-									select predecessor_execution_id from platform.wecom_conversation_predecessors
-									where conversation_id=${oldConversation.id}
-									limit 1
-								`,
-										);
-										if (previousGate)
-											predecessorExecutionId =
-												previousGate.predecessor_execution_id;
-										await cancelConversationWaitingTasks(
-											business,
-											oldConversation.id,
-											this.#connectionHolderId ?? "platform-api",
-										);
-										const [active] = await run(
-											business<
-												{
-													execution_id: string;
-													status: string;
-													session_generation: string;
-												}[]
-											>`
-									select execution_id,status,session_generation::text from platform.conversation_executions
-									where conversation_id=${oldConversation.id}
-										and status in ('submitted','processing','unknown')
-									order by created_at desc,execution_id desc limit 1 for update
-								`,
-										);
-										if (active) {
-											predecessorExecutionId = active.execution_id;
-											const executorDrainRequired =
-												await sessionRequiresExecutorDrain(
+										const tasks = await run(business<
+											{ execution_id: string; status: string }[]
+										>`
+  select execution_id, status from platform.conversation_executions
+  where conversation_id=${oldConversation.id} and status in ('waiting','submitted','processing','unknown')
+  order by task_wait_order nulls last, execution_id`);
+										const controls = conversationUseCase(business);
+										for (const task of tasks) {
+											const stopped = await controls.stop({
+												schemaVersion: 1,
+												command: "stop",
+												conversationId: oldConversation.id,
+												targetExecutionId: task.execution_id,
+												idempotencyKey: task.execution_id,
+												traceId: plan.eventKey,
+												requestId: plan.eventKey,
+											});
+											if (
+												stopped.outcome !== "accepted" &&
+												stopped.outcome !== "replayed" &&
+												stopped.outcome !== "unsupported"
+											)
+												throw new TaskAuthorizationStoreError();
+											if (task.status === "waiting") continue;
+											const execution = await lockExecution(
+												business,
+												oldConversation.id,
+												task.execution_id,
+											);
+											if (!execution) throw new TaskAuthorizationStoreError();
+											await failPendingSupplements(
+												business,
+												oldConversation.id,
+												task.execution_id,
+												Number(execution.session_generation),
+												true,
+											);
+											if (task.status === "submitted") {
+												const outbox = await lockOutbox(
+													business,
+													`conversation:turn:${task.execution_id}`,
+													oldConversation.id,
+												);
+												const conversation = await lockConversation(
 													business,
 													oldConversation.id,
-													Number(active.session_generation),
 												);
-											const [existingStop] = await run(
-												business<{ stop_request_id: string }[]>`
-										select stop_request_id from platform.conversation_stops
-										where execution_id=${active.execution_id} and status='submitted'
-									`,
-											);
-											if (!existingStop) {
-												const stopRequestId = randomUUID();
-												const occurredAt = new Date();
-												const deadline = new Date(
-													occurredAt.getTime() + 60_000,
+												const stop = await readStop(
+													business,
+													task.execution_id,
 												);
-												await run(business`
-										insert into platform.conversation_stops
-											(execution_id,stop_request_id,status,confirmation_deadline,created_at,updated_at,executor_drain_required)
-										values (${active.execution_id},${stopRequestId},'submitted',${deadline},${occurredAt},${occurredAt},${executorDrainRequired})
-									`);
-												await run(business`
-										insert into platform.outbox_items
-											(id,scope_type,scope_id,operation,payload,trace_id,request_id,available_at,created_at,updated_at)
-										values (${`conversation:stop:${stopRequestId}`},'conversation',${oldConversation.id},'conversation.turn.stop.v1',
-											${business.json({ schemaVersion: 1, conversationId: oldConversation.id, executionId: active.execution_id, sessionGeneration: Number(active.session_generation), stopRequestId })},
-											${plan.eventKey},${plan.eventKey},${occurredAt},${occurredAt},${occurredAt})
-									`);
-												await run(business`
-										insert into platform.conversation_audit_events
-											(id,conversation_id,execution_id,agent_id,actor_id,action,trace_id,request_id,occurred_at)
-										values (${randomUUID()},${oldConversation.id},${active.execution_id},${plan.message.agentId},${plan.authority.actor.actorId},'conversation.stop.accepted',${plan.eventKey},${plan.eventKey},${occurredAt})
-									`);
-											} else if (executorDrainRequired) {
-												await run(business`
-															update platform.conversation_stops
-															set executor_drain_required=true,updated_at=clock_timestamp()
-															where execution_id=${active.execution_id} and status='submitted'
-														`);
+												const payload =
+													outbox &&
+													exactPayload(
+														outbox.payload,
+														"conversation.turn.submit.v1",
+													);
+												if (
+													conversation &&
+													outbox?.operation === "conversation.turn.submit.v1" &&
+													outbox.status === "pending" &&
+													outbox.attempt_count === 0 &&
+													Number(outbox.delivery_fence) === 0 &&
+													payload &&
+													bindingMatches(
+														outbox,
+														payload,
+														conversation,
+														execution,
+													) &&
+													executionUnsent(execution, conversation)
+												) {
+													if (stop?.status === "submitted") {
+														await cancelStoppedTurn(
+															business,
+															outbox,
+															conversation,
+															execution,
+															stop,
+															payload,
+															true,
+														);
+													} else if (stopped.outcome === "unsupported") {
+														// A personal Session cannot be interrupted remotely. This Turn is proven unsent.
+														if (
+															!(await failUnsentTurn(
+																business,
+																outbox,
+																conversation,
+																execution,
+																payload,
+																"TASK_CANCELLED",
+																"cancelled",
+																true,
+															))
+														)
+															throw new TaskAuthorizationStoreError();
+													} else {
+														throw new TaskAuthorizationStoreError();
+													}
+													await recordTaskStatus(
+														business,
+														{ outbox, conversation, execution },
+														"cancelled",
+														this.#connectionHolderId ?? "platform-api",
+													);
+													continue;
+												}
 											}
-										}
-										const [pending] = await run(
-											business<{ execution_id: string }[]>`
-									select execution_id from platform.conversation_executions
-									where conversation_id=${oldConversation.id} and status in ('submitted','processing','unknown')
-									order by created_at desc,execution_id desc limit 1
-								`,
-										);
-										if (pending) {
-											const generation = Number(
-												active?.session_generation ?? 1,
-											);
-											await failPendingInitialTurn(
-												business,
-												oldConversation.id,
-												pending.execution_id,
-												generation,
-											);
-											await failUnsentSupplements(
-												business,
-												oldConversation.id,
-												pending.execution_id,
-												generation,
-											);
+											predecessorExecutionId = task.execution_id;
 										}
 										await run(business`
 								update platform.wecom_receipts set delivery_status='cancelled',updated_at=clock_timestamp()

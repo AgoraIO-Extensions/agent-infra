@@ -2809,6 +2809,7 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 	it("rotates the sender mapping once per /new event and keeps replays from rotating again", async () => {
 		const sender = "rotation_sender";
 		const first = await receiptOf(scoped(sender, "rotation_1"));
+		await sql`update platform.conversation_executions set status='processing' where execution_id=${first.receipt.executionId}`;
 		const started = await receiptOf(scoped(sender, "rotation_2", "/new"));
 		expect(started).toMatchObject({
 			outcome: "accepted",
@@ -2829,7 +2830,7 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 			where p.conversation_id=${next.receipt.conversationId}`;
 		expect(predecessor).toEqual({
 			predecessor_execution_id: first.receipt.executionId,
-			status: "submitted",
+			status: "processing",
 		});
 		expect(
 			await sql`select status from platform.conversation_stops where execution_id=${first.receipt.executionId}`,
@@ -2853,16 +2854,46 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 		expect(other.receipt.conversationId).not.toBe(next.receipt.conversationId);
 	});
 
+	it("cancels unclaimed intermediate turns and carries the original running predecessor across /new", async () => {
+		const sender = "chained_rotations";
+		const first = await receiptOf(scoped(sender, "chain_a"));
+		await sql`update platform.conversation_executions set status='processing' where execution_id=${first.receipt.executionId}`;
+		await receiptOf(scoped(sender, "chain_rotate_1", "/new"));
+		const middle = await receiptOf(scoped(sender, "chain_b"));
+		await receiptOf(scoped(sender, "chain_rotate_2", "/new"));
+		const current = await receiptOf(scoped(sender, "chain_c"));
+		expect(
+			await sql`select predecessor_execution_id from platform.wecom_conversation_predecessors where conversation_id=${current.receipt.conversationId}`,
+		).toEqual([{ predecessor_execution_id: first.receipt.executionId }]);
+		expect(
+			await sql`select e.status, s.status as stop_status, o.status as outbox_status from platform.conversation_executions e
+			join platform.conversation_stops s using (execution_id)
+			join platform.outbox_items o on o.id='conversation:turn:'||e.execution_id
+			where e.execution_id=${middle.receipt.executionId}`,
+		).toEqual([
+			{
+				status: "cancelled",
+				stop_status: "completed",
+				outbox_status: "succeeded",
+			},
+		]);
+		expect(
+			await sql`select source,event_payload->>'status' as status from platform.conversation_events where execution_id=${middle.receipt.executionId} and event_type='execution.status' and event_payload->>'status'='cancelled'`,
+		).toEqual([{ source: "platform", status: "cancelled" }]);
+	});
+
 	it("serializes concurrent /new events for one mapping into distinct rotations", async () => {
 		const sender = "rotation_concurrent";
+		const original = await receiptOf(scoped(sender, "concurrent_original"));
 		await Promise.all([
 			receiptOf(scoped(sender, "concurrent_new_1", "/new")),
 			receiptOf(scoped(sender, "concurrent_new_2", "/new")),
 		]);
 		// 两次 /new 在映射锁下依次生效，轮次是 2，不会因竞争只记 1。
 		expect(
-			await sql`select rotation from platform.wecom_conversation_rotations
-				where agent_id=${message.agentId} and rotation >= 2`,
+			await sql`select r.rotation from platform.wecom_conversation_rotations r
+				join platform.idempotency_records i on i.idempotency_key=r.mapping_key
+				where i.command_type='conversation.create' and i.result->>'conversationId'=${original.receipt.conversationId}`,
 		).toEqual([{ rotation: 2 }]);
 	});
 

@@ -120,7 +120,7 @@ afterEach(async () => {
 		platform.file_accesses, platform.files, platform.conversation_events,
 		platform.conversation_audit_events, platform.audit_events,
 		platform.outbox_items, platform.idempotency_records,
-		platform.conversation_stops, platform.conversation_messages,
+		platform.wecom_conversation_predecessors, platform.conversation_stops, platform.conversation_messages,
 		platform.conversation_executions, platform.conversations`;
 	await client`truncate platform.platform_applications, platform.agents cascade`;
 });
@@ -670,9 +670,27 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			insert into platform.wecom_conversation_predecessors
 				(conversation_id, predecessor_execution_id, created_at)
 			values (${current.conversationId}, ${predecessor.executionId}, now())`;
+		const independent = await seed();
+		await waitForAvailableItem(current.itemId);
 		const { store, decision } = await claim(current.itemId);
 		try {
 			expect(decision).toEqual({ outcome: "busy" });
+			const eligible = await store.findDispatchable({ limit: 10 });
+			expect(eligible.map((row) => row.itemId)).not.toContain(current.itemId);
+			expect(eligible.map((row) => row.itemId)).toContain(independent.itemId);
+			await client`update platform.conversation_executions set status='completed'
+				where execution_id=${predecessor.executionId}`;
+			expect(
+				(await store.findDispatchable({ limit: 10 })).map((row) => row.itemId),
+			).toContain(current.itemId);
+			expect(
+				await store.claim({
+					schemaVersion: 1,
+					itemId: current.itemId,
+					workerId: "next-worker",
+					leaseDurationMs: 30000,
+				}),
+			).toMatchObject({ outcome: "claimed" });
 		} finally {
 			await store.close();
 		}
@@ -8548,6 +8566,35 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				}
 			},
 		);
+		it("settles a rejected in-flight supplement without opening another turn after /new", async () => {
+			const work = await seed("conversation.turn.supplement.v1", {
+				executionStatus: "completed",
+				hostSessionRef: "host-session-existing",
+			});
+			await authorize(work);
+			const { store, decision } = await claim(work.itemId);
+			try {
+				if (decision.outcome !== "claimed")
+					throw new Error("Expected a supplementary claim");
+				await client`update platform.conversations set wecom_content_closed=true where id=${work.conversationId}`;
+				expect(await store.queueSupplement({ claim: decision.claim })).toBe(
+					true,
+				);
+				expect(await stateOf([work.messageId])).toMatchObject([
+					{
+						message_status: "failed",
+						failure_code: "TASK_CANCELLED",
+						execution_id: work.executionId,
+					},
+				]);
+				expect(
+					await client`select execution_id from platform.conversation_executions where conversation_id=${work.conversationId} and execution_id<>${work.executionId}`,
+				).toEqual([]);
+			} finally {
+				await store.close();
+			}
+		});
+
 		it("rejects supplementary queue fallback when Agent waiting capacity is full", async () => {
 			const work = await seed("conversation.turn.supplement.v1", {
 				executionStatus: "completed",
