@@ -25,6 +25,8 @@ import {
 } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { prefixPattern } from "../release/image-mirror.ts";
+import { installedManifestImages } from "./preview-release.ts";
 
 const namespace = "agent-infra-preview-p1";
 const storeName = "preview-installation-material";
@@ -658,6 +660,10 @@ function helmRecords(slot: Slot) {
 		.sort((a, b) => a.revision - b.revision);
 }
 
+function helm(slot: Slot, args: string[]) {
+	return json(capture("helm", ["--kubeconfig", slot.kubeconfig, ...args, "-n", namespace, "-o", "json"]));
+}
+
 function validWriter(runId: unknown, attempt: unknown): boolean {
 	return (
 		typeof runId === "string" &&
@@ -684,19 +690,7 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 	let emptyMarker;
 	let branch: string | undefined;
 	if (row) {
-		const helm = (args: string[]) =>
-			json(
-				capture("helm", [
-					"--kubeconfig",
-					slot.kubeconfig,
-					...args,
-					"-n",
-					namespace,
-					"-o",
-					"json",
-				]),
-			);
-		const history = helm([
+		const history = helm(slot, [
 			"history",
 			row.name,
 			"--max",
@@ -727,7 +721,7 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 					].includes(entry.status),
 				"PREVIEW_SLOT_HISTORY_INVALID",
 			);
-			const values = helm([
+			const values = helm(slot, [
 				"get",
 				"values",
 				row.name,
@@ -938,6 +932,75 @@ function recordedDestroyUid(slot: Slot): string | undefined {
 		"PREVIEW_DESTROY_RECEIPT_INVALID",
 	);
 	return recorded;
+}
+
+type InstalledImage = { name: string; digest: string; prefixSha256: string };
+
+// An unreadable Helm revision provides no deletion authority. Positive, inconsistent evidence still fails.
+function optionalHistoryRead<T>(read: () => T): T | undefined {
+	try { return read(); }
+	catch (error) {
+		if (error instanceof Error && ["PREVIEW_INSTALLATION_COMMAND_FAILED", "PREVIEW_INSTALLATION_RESPONSE_INVALID"].includes(error.message)) return;
+		throw error;
+	}
+}
+
+function revisionImages(values: any, installationId: string): InstalledImage[] {
+	const release = values?.deploymentRelease;
+	const source = release?.source;
+	if (values?.bootstrap?.databaseOnly === true || source?.previewSlot === undefined) return [];
+	const invalid = "PREVIEW_DESTROY_IMAGE_PROVENANCE_INVALID";
+	check(source.previewSlot === "p1" && source.repository === "AgoraIO-Extensions/agent-infra", invalid);
+	const owner = values.previewSlot;
+	const refs = values.images;
+	if (values.postgres?.bootstrapInstallationId) check(values.postgres.bootstrapInstallationId === installationId, invalid);
+	if (!owner?.branch || !owner.sourceSha || !owner.runId || !owner.attempt || !source.sha || !source.branch || !source.branchSha256 ||
+		!values.postgres?.bootstrapInstallationId || !values.imageCaches?.images || !release.manifests ||
+		!refs?.api || !refs.worker || !refs.web || !refs.directory || !refs.runtimeHost?.repository || !refs.runtimeHost.digest) return [];
+	check(typeof owner.branch === "string" &&
+		owner.branch.length > 0 && owner.branch === source.branch && validWriter(owner.runId, owner.attempt) &&
+		/^[a-f0-9]{40}$/u.test(source.sha) && owner.sourceSha === source.sha &&
+		createHash("sha256").update(owner.branch).digest("hex") === source.branchSha256, invalid);
+
+	const host = refs.runtimeHost.repository;
+	const suffix = "/agent-runtime-host";
+	check(typeof host === "string" && host.endsWith(suffix), invalid);
+	const prefix = host.slice(0, -suffix.length);
+	check(prefixPattern.test(prefix) && prefix.endsWith("/preview/p1") && Array.isArray(values.imageCaches.images), invalid);
+	const prefixSha256 = createHash("sha256").update(prefix).digest("hex");
+	const physical: Record<string, string> = {web: refs.web, "platform-api": refs.api, "platform-worker": refs.worker,
+		"enterprise-directory-sync": refs.directory, "agent-runtime-host": host + "@" + refs.runtimeHost.digest};
+	return installedManifestImages(release.manifests, source.sha, true).map(({name, digest}) => {
+		const ref = prefix + "/" + name + "@" + digest;
+		if (Object.hasOwn(physical, name)) check(physical[name] === ref, invalid);
+		else if (name !== "custom-agent-base") check(values.imageCaches.images.includes(ref), invalid);
+		// custom-agent-base is mirrored alongside the workloads and is named only in deploymentRelease.
+		return {name, digest, prefixSha256};
+	});
+}
+
+/** Snapshot installed image references before removing this namespace and its retained Helm history. */
+export function installedPreviewImages(slot: Slot, expectedUidHash: string): InstalledImage[] {
+	const id = namespaceIdentity(liveNamespace(slot));
+	check(id && createHash("sha256").update(id.uid).digest("hex") === expectedUidHash, "PREVIEW_DESTROY_TARGET_CHANGED");
+	const records = optionalHistoryRead(() => helmRecords(slot));
+	if (!records?.length) return [];
+	const release = lane(slot).release;
+	const history = optionalHistoryRead(() => helm(slot, ["history", release, "--max", String(records.length)]));
+	if (!history) return [];
+	check(Array.isArray(history), "PREVIEW_SLOT_HISTORY_INVALID");
+	const candidates = new Map<string, InstalledImage>();
+	for (const entry of history) {
+		const record = records.find(row => row.revision === entry?.revision);
+		check(record && record.status === entry.status, "PREVIEW_SLOT_HISTORY_INVALID");
+		if (!["deployed", "superseded"].includes(record.status)) continue;
+		const values = optionalHistoryRead(() => helm(slot, ["get", "values", release, "--revision", String(record.revision)]));
+		for (const image of revisionImages(values, id.installationId)) candidates.set(image.prefixSha256 + "/" + image.name + "@" + image.digest, image);
+	}
+	const finalRecords = optionalHistoryRead(() => helmRecords(slot));
+	if (!finalRecords) return [];
+	check(isDeepStrictEqual(records, finalRecords) && isDeepStrictEqual(id, namespaceIdentity(liveNamespace(slot))), "PREVIEW_DESTROY_TARGET_CHANGED");
+	return [...candidates.values()];
 }
 
 /** Capture only opaque fingerprints for the public destroy target. Private state stays in the slot. */

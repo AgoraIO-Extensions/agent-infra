@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
-import { deployedPreviewRevision, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
-import { bootstrapBranchHash, installedPreviewRelease, readDestroyTarget } from "./preview-release.ts";
+import { installedPreviewImages, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
+import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -73,7 +73,7 @@ export function savePreviewLog(file: string, run: string, attempt: string, save:
 }
 
 type DestroyObservation = ReturnType<typeof observeDestroyTarget>;
-type DestroyTarget = Pick<DestroyObservation, "namespaceHash" | "versionHash"> & {images: {name: string; digest: string}[]};
+type DestroyTarget = Pick<DestroyObservation, "namespaceHash" | "versionHash"> & {images: ReturnType<typeof installedPreviewImages>};
 
 function captureDestroyTarget(original: NodeJS.ProcessEnv) {
 	assert(previewCommand(original).command === "destroy" && original.GITHUB_RUN_ATTEMPT === "1", "PREVIEW_DESTROY_TARGET_INVALID");
@@ -83,14 +83,7 @@ function captureDestroyTarget(original: NodeJS.ProcessEnv) {
 		const laneRoot = readInputs(work, kubeconfig, original.PREVIEW_PRIVATE_SHA!, original);
 		const slot = { laneRoot, kubeconfig };
 		const before = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
-		const state = previewStatus("status", original);
-		assert("state" in state && (state.state === "empty") === (before.namespaceHash === null), "PREVIEW_DESTROY_TARGET_CHANGED");
-		let images: DestroyTarget["images"] = [];
-		if (state.state === "deployed") {
-			assert(state.sourceRun && state.sourceSha && state.branchSha256, "PREVIEW_DESTROY_TARGET_INVALID");
-			assert(before.namespaceHash && deployedPreviewRevision(slot) === state.revision, "PREVIEW_DESTROY_TARGET_CHANGED");
-			images = installedPreviewRelease(join(work, "release.json"), {sourceRun: state.sourceRun, sourceSha: state.sourceSha, branchSha256: state.branchSha256}, original);
-		}
+		const images = before.namespaceHash ? installedPreviewImages(slot, before.namespaceHash) : [];
 		const after = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
 		assert(after.namespaceHash === before.namespaceHash && after.versionHash === before.versionHash, "PREVIEW_DESTROY_TARGET_CHANGED");
 		writeFileSync(join(original.RUNNER_TEMP!, "preview-destroy-target.json"), JSON.stringify({

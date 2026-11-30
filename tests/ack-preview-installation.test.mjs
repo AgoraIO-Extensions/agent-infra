@@ -18,6 +18,7 @@ import { unpack } from "../deploy/ack/preflight-results.ts";
 import { confirmDestroyTarget } from "../deploy/ack/preview-deploy.ts";
 import {
 	assertPreviewBranch,
+	installedPreviewImages,
 	observeDestroyTarget,
 	persistPreviewMaterial,
 	preparePreviewDeployment,
@@ -78,7 +79,7 @@ function fixture(t) {
 			"if(has('apply')&&has('--server-side')&&has('--field-manager=agent-infra-preview-deploy')&&a.at(-1).endsWith('/environments/p1/deploy-access.yaml')){s.bindingMissing=false;s.applies=(s.applies??0)+1;fs.writeFileSync(file,JSON.stringify(s));process.exit(0);}",
 			"if(s.bindingMissing&&(has('secrets')||has('secret')||has('list')))process.exit(1);",
 			"if(has('secrets')&&has('type=helm.sh/release.v1')){const rows=s.records??s.history??[]; console.log(rows.map(r=>(r.name??'sh.helm.release.v1.agent-infra.v'+r.revision)+'|'+(r.uid??'3d077710-0dc1-40d8-8b90-f8ec1b5f6b79')+'|'+(r.version??'123')+'|'+r.revision+'|'+r.status).join('\\n'));if(s.afterRecords){s.records=s.afterRecords;delete s.afterRecords;fs.writeFileSync(file,JSON.stringify(s));}process.exit(0);}",
-			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){o=s.historyValues?.[a[a.indexOf('--revision')+1]]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
+			"let o;if(has('list'))o=s.release?[s.release]:[];else if(has('history'))o=s.history;else if(has('get')&&has('values')){const rev=a[a.indexOf('--revision')+1];if(s.unreadableValues?.includes(rev))process.exit(1);o=s.historyValues?.[rev]??s.values;if(s.afterValues){s.release=s.afterValues;delete s.afterValues;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('patch')&&has('namespace')){const [u,v,add]=JSON.parse(a[a.indexOf('-p')+1]);const m=s.namespace.metadata;if(s.failPatch||u.op!=='test'||u.path!=='/metadata/uid'||u.value!==m.uid||v.op!=='test'||v.path!=='/metadata/resourceVersion'||v.value!==m.resourceVersion)process.exit(1);if(add.path==='/metadata/annotations')m.annotations=add.value;else m.annotations[add.path.split('/').at(-1).replace('~1','/')]=add.value;o=s.namespace;fs.writeFileSync(file,JSON.stringify(s));}",
 			"else if(has('get')&&has('namespace')){o=has('kube-system')?{metadata:{uid:s.clusterUid??'cluster-id'}}:s.namespace;if(!has('kube-system')&&s.nextNamespace){s.namespace=s.nextNamespace;delete s.nextNamespace;fs.writeFileSync(file,JSON.stringify(s));}}",
 			"else if(has('get')&&has('p1-certificate-backup')){if(!s.proof)process.exit(1);console.log(s.proof);process.exit(0);} else if(has('get')&&has('preview-slot-status')){o=s.marker;if(s.nextMarker){s.marker=s.nextMarker;delete s.nextMarker;fs.writeFileSync(file,JSON.stringify(s));}}else if(has('get')&&has('secret'))o=s.store;",
@@ -906,6 +907,196 @@ test("destroy binds an active, terminating or already gone slot to the original 
 	assert.throws(() => preparePreviewDestroy(f.options), /RECEIPT_INVALID/);
 	f.set({ namespace: {} });
 	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_MISMATCH/);
+});
+
+function installedValues(
+	sourceSha,
+	prefix = "registry.test/project/preview/p1",
+) {
+	const branch = "feature/cleanup";
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const source = {
+		repository: "AgoraIO-Extensions/agent-infra",
+		previewSlot: "p1",
+		sha: sourceSha,
+		branch,
+		branchSha256: hash(branch),
+		releaseRun: 321,
+		attempt: 1,
+	};
+	const roles = {
+		"platform-amd64": {
+			web: "web",
+			platformApi: "platform-api",
+			platformWorker: "platform-worker",
+			enterpriseDirectorySync: "enterprise-directory-sync",
+		},
+		"runtime-host": {
+			runtimeHost: "agent-runtime-host",
+			customBase: "custom-agent-base",
+		},
+		"templates-amd64": {
+			codex: "agent-runtime-codex",
+			claude: "agent-runtime-claude",
+			opencode: "agent-runtime-opencode",
+			pi: "agent-runtime-pi",
+		},
+	};
+	const manifests = {};
+	const actual = {};
+	for (const [group, names] of Object.entries(roles)) {
+		const images = {};
+		for (const [role, name] of Object.entries(names)) {
+			const digest = "sha256:" + hash(name === "web" ? sourceSha : name);
+			images[role] = {
+				repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+				digest,
+			};
+			actual[role] = prefix + "/" + name + "@" + digest;
+		}
+		manifests[group] = {
+			schemaVersion: 1,
+			platform: "linux/amd64",
+			commitSha: sourceSha,
+			images,
+		};
+	}
+	return {
+		previewSlot: { branch, sourceSha, runId: "99", attempt: "2" },
+		postgres: { bootstrapInstallationId: id },
+		deploymentRelease: { source, manifests },
+		images: {
+			web: actual.web,
+			api: actual.platformApi,
+			worker: actual.platformWorker,
+			directory: actual.enterpriseDirectorySync,
+			runtimeHost: {
+				repository: prefix + "/agent-runtime-host",
+				digest: manifests["runtime-host"].images.runtimeHost.digest,
+			},
+		},
+		imageCaches: {
+			images: [
+				actual.codex,
+				actual.claude,
+				actual.opencode,
+				actual.pi,
+				actual.runtimeHost,
+				actual.platformApi,
+				actual.platformWorker,
+			],
+		},
+	};
+}
+
+test("destroy recovers both releases from successful Helm history after a GitHub artifact expires or its producer fails", (t) => {
+	const f = fixture(t);
+	// This runner has only the Helm and Kubernetes command fixtures. Workload GETs also fail.
+	const gh = join(f.dir, "gh");
+	writeFileSync(gh, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+	const revision = (revision, status) => ({ revision, status });
+	const first = installedValues("a".repeat(40));
+	const second = installedValues("b".repeat(40));
+	const skipped = installedValues("c".repeat(40));
+	const legacy = structuredClone(skipped);
+	delete legacy.deploymentRelease.source.previewSlot;
+	const history = [
+		revision(1, "superseded"),
+		revision(2, "superseded"),
+		revision(3, "failed"),
+		revision(4, "superseded"),
+		revision(5, "superseded"),
+		revision(6, "deployed"),
+	];
+	f.set({
+		namespace: f.namespace,
+		history,
+		historyValues: {
+			1: { ...skipped, bootstrap: { databaseOnly: true } },
+			2: first,
+			3: skipped,
+			4: legacy,
+			5: skipped,
+			6: second,
+		},
+		unreadableValues: ["5"],
+	});
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const images = () => installedPreviewImages(f.options, hash(uid));
+	const result = images();
+	assert.equal(result.length, 11);
+	assert.deepEqual(
+		result.filter((row) => row.name === "web").map((row) => row.digest),
+		[first, second].map(
+			(values) =>
+				values.deploymentRelease.manifests["platform-amd64"].images.web.digest,
+		),
+	);
+	assert.ok(
+		result.every(
+			(row) =>
+				Object.keys(row).sort().join() === "digest,name,prefixSha256" &&
+				row.prefixSha256 === hash("registry.test/project/preview/p1"),
+		),
+	);
+	f.set({ unreadableValues: ["2", "5", "6"] });
+	assert.deepEqual(images(), []);
+	assert.equal(preparePreviewDestroy(f.options), uid);
+	f.set({ bindingMissing: true });
+	assert.deepEqual(images(), []);
+	const incomplete = structuredClone(first);
+	delete incomplete.deploymentRelease.manifests["runtime-host"].images
+		.customBase;
+	f.set({
+		bindingMissing: false,
+		unreadableValues: [],
+		history: [{ revision: 1, status: "deployed" }],
+		historyValues: { 1: incomplete },
+	});
+	assert.deepEqual(images(), []);
+	assert.equal(preparePreviewDestroy(f.options), uid);
+});
+
+test("destroy rejects conflicting Helm identity, actual repository, digest or changing records", (t) => {
+	const f = fixture(t);
+	const first = installedValues("a".repeat(40));
+	const read = (values) => {
+		f.set({
+			namespace: f.namespace,
+			history: [{ revision: 1, status: "deployed" }],
+			historyValues: { 1: values },
+		});
+		return installedPreviewImages(
+			f.options,
+			createHash("sha256").update(uid).digest("hex"),
+		);
+	};
+	for (const change of [
+		(v) => {
+			v.postgres.bootstrapInstallationId = uid;
+		},
+		(v) => {
+			v.previewSlot.sourceSha = "b".repeat(40);
+		},
+		(v) => {
+			v.images.api = v.images.api.replace("/preview/p1/", "/");
+		},
+		(v) => {
+			v.imageCaches.images = [];
+		},
+		(v) => {
+			v.deploymentRelease.source.previewSlot = "p2";
+		},
+	]) {
+		const values = structuredClone(first);
+		change(values);
+		assert.throws(
+			() => read(values),
+			/PREVIEW_DESTROY_IMAGE_PROVENANCE_INVALID/,
+		);
+	}
+	f.set({ afterRecords: [{ revision: 1, status: "superseded" }] });
+	assert.throws(() => read(first), /PREVIEW_DESTROY_TARGET_CHANGED/);
 });
 
 test("a destroy retry cannot adopt a recreated p1 or a later write to the same namespace", (t) => {

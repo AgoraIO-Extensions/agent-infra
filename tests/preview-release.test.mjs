@@ -1444,15 +1444,7 @@ test("installed p1 release restores only the selected successful deploy attempt 
 		},
 	};
 	const recover = () => installedPreviewRelease(output, state, f.env, actions);
-	const images = recover();
-	assert.deepEqual(images.map((row) => row.name).sort(), [...names].sort());
-	assert(
-		images.every(
-			(row) =>
-				Object.keys(row).sort().join() === "digest,name" &&
-				/^sha256:[0-9a-f]{64}$/.test(row.digest),
-		),
-	);
+	recover();
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	assert.equal(statSync(output).mode & 0o777, 0o600);
 	assert.equal(readPaths.length, 4);
@@ -1466,7 +1458,7 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	run.display_title = "deploy-preview | p5 | deploy";
 	assert.throws(recover, /PREVIEW_INSTALLED_RELEASE_INVALID/);
 	delete release.source.previewSlot;
-	assert.deepEqual(recover(), []);
+	recover();
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	rmSync(output);
 	run.display_title = "deploy-preview | p1 | deploy";
