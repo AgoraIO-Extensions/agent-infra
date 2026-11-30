@@ -21,6 +21,7 @@ import { templatePreflightValidationReceipt } from "../deploy/ack/template-valid
 
 const {
 	projectPodStartupReceipt,
+	preflightLocalPort,
 	validateTemplatePreflightJob,
 	renderTemplatePreflightPod,
 	observeTemplatePreflightLayout,
@@ -1294,6 +1295,13 @@ test("template readiness budget defaults and bounds are validated without changi
 				}),
 			/POD_READY_TIMEOUT_INVALID/u,
 		);
+});
+
+test("template preflight accepts only an explicit local forwarding port in its reserved range", () => {
+	assert.equal(preflightLocalPort("35000"), 35000);
+	assert.equal(preflightLocalPort("35999"), 35999);
+	for (const value of ["34999", "36000", "35000.5", "port", null, true])
+		assert.throws(() => preflightLocalPort(value), /PREFLIGHT_PORT_INVALID/u);
 });
 
 for (const scenario of [

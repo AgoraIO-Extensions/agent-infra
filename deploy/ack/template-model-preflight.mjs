@@ -43,6 +43,14 @@ const iso = (value) => value === null ? null : new Date(value).toISOString();
 const durationSeconds = (from, to, maximum) =>
 	from === null || to === null || to < from || to - from > maximum * 1000 ? null : (to - from) / 1000;
 
+export function preflightLocalPort(value = process.env.AGENT_INFRA_PREFLIGHT_PORT) {
+	if (value === undefined) return 35000 + Math.floor(Math.random() * 1000);
+	if (!/^\d+$/u.test(String(value))) throw new Error("PREFLIGHT_PORT_INVALID");
+	const port = Number(value);
+	if (!Number.isSafeInteger(port) || port < 35000 || port > 35999) throw new Error("PREFLIGHT_PORT_INVALID");
+	return port;
+}
+
 export function projectPodStartupReceipt({ job: input, expectedPod, pod, events }) {
 	const job = validateTemplatePreflightJob(input);
 	const uid = pod?.metadata?.uid;
@@ -772,7 +780,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			assert.equal(measurementPod.metadata.uid, owned.get("Pod"), "EXECUTOR_LAYOUT_DRIFT");
 			observeTemplatePreflightLayout(job, rendered, measurementPod, JSON.parse(run([...kubeArgs, "get", "pvc", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "serviceaccount", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "networkpolicy", name, "-o", "json"])), measurementNode);
 		}
-		const port = 35000 + Math.floor(Math.random() * 1000);
+		const port = preflightLocalPort();
 		portForward = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
 		await waitForPort(port, portForward);
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
