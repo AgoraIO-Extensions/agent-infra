@@ -1009,6 +1009,12 @@ export class PostgresWecomChannelV1
 											(id,conversation_id,execution_id,agent_id,actor_id,action,trace_id,request_id,occurred_at)
 										values (${randomUUID()},${oldConversation.id},${active.execution_id},${plan.message.agentId},${plan.authority.actor.actorId},'conversation.stop.accepted',${plan.eventKey},${plan.eventKey},${occurredAt})
 									`);
+											} else if (executorDrainRequired) {
+												await run(business`
+															update platform.conversation_stops
+															set executor_drain_required=true,updated_at=clock_timestamp()
+															where execution_id=${active.execution_id} and status='submitted'
+														`);
 											}
 										}
 										const [pending] = await run(
