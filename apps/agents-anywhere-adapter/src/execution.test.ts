@@ -49,9 +49,12 @@ beforeEach(async () => {
 afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
-function fixture() {
+function fixture(
+	capabilities: Record<string, boolean> = { "session.send_message": true },
+) {
 	const session = {
 		id: "native-1",
+		projectId: "project",
 		connectorId: "mac",
 		runtimeId: "codex-1",
 		cwd: "/owned",
@@ -95,6 +98,7 @@ function fixture() {
 							connectorId: "mac",
 							runtimeId: "codex-1",
 							runtimeType: "codex",
+							capabilities,
 							name: "Codex",
 							status: "running",
 							active: true,
@@ -125,11 +129,28 @@ function fixture() {
 					clientMessageId: "turn",
 				});
 				return Response.json({ session, connectorResult });
+			case "/api/v2/sessions/native-1/runtime/messages":
+				{
+					const body = JSON.parse(String(init?.body));
+					expect(["second", "one", "two"]).toContain(body.content);
+				}
+				return Response.json({ ok: true, result: connectorResult });
 			case "/api/v2/sessions/native-1/snapshot":
 				return Response.json({
 					session,
 					state,
 					timeline: { items: items.slice(-100), hasMore: items.length > 100 },
+					effectiveCapabilities: {
+						capabilities: [
+							{
+								capabilityId: "session.send_message",
+								sessionId: session.id,
+								supported: true,
+								available: true,
+								allowed: true,
+							},
+						],
+					},
 				});
 			case "/api/v2/sessions/native-1/timeline": {
 				expect(u.searchParams.get("mode")).toBe("history");
@@ -399,4 +420,274 @@ it("negotiates a recoverable long result in bounded pages for the original opera
 	});
 	expect(lines.every((line) => Buffer.byteLength(line) < 131072)).toBe(true);
 	expect(lines.map((line) => JSON.parse(line)).join("")).toBe(answer);
+});
+
+it.each([false, true])(
+	"continues in the original Session and recovers only its own message when the response is lost: %s",
+	async (loseResponse) => {
+		const f = fixture();
+		let loseNext = loseResponse;
+		const upstream = vi.fn<typeof fetch>(async (url, init) => {
+			const response = await f.upstream(url, init);
+			if (loseNext && String(url).endsWith("/runtime/messages")) {
+				loseNext = false;
+				throw Error("lost response");
+			}
+			return response;
+		});
+		const send = api(upstream);
+		expect(
+			(await send("/v1/executions", { ...context, text: "input" })).status,
+		).toBe(200);
+		const input = {
+			...context,
+			executionId: "turn-2",
+			previousExecutionId: "turn",
+			text: "second",
+		};
+		const query = { ...context, executionId: input.executionId };
+		expect(
+			(await send("/v1/executions", { ...input, conversationId: "another" }))
+				.status,
+		).toBe(403);
+		expect(
+			(
+				await send("/v1/executions", {
+					...input,
+					previousExecutionId: "unrecognized",
+				})
+			).status,
+		).toBe(403);
+		expect((await send("/v1/executions", input)).status).toBe(
+			loseResponse ? 503 : 200,
+		);
+		expect((await api(upstream)("/v1/executions", input)).status).toBe(200);
+		if (loseResponse)
+			expect((await api(upstream)("/v1/executions/result", query)).status).toBe(
+				409,
+			);
+		const secondMessage = f.items[2];
+		if (!secondMessage) throw Error("missing native message");
+		secondMessage.source.clientMessageId = input.executionId;
+		expect(
+			await (await api(upstream)("/v1/executions/result", query)).json(),
+		).toMatchObject({
+			sessionRef: "native-1",
+			workspace: { cwd: "/owned" },
+			text: "unrelated",
+			status: "completed",
+		});
+		expect(
+			await (await api(upstream)("/v1/executions/result", context)).json(),
+		).toMatchObject({ text: "reply" });
+		expect(
+			upstream.mock.calls.filter(([u]) =>
+				String(u).endsWith("/create-and-start"),
+			),
+		).toHaveLength(1);
+		expect(
+			upstream.mock.calls.filter(([u]) =>
+				String(u).endsWith("/runtime/messages"),
+			),
+		).toHaveLength(loseResponse ? 2 : 1);
+	},
+);
+it("refuses continuation when the original workspace or native project is no longer bound", async () => {
+	const f = fixture();
+	const send = api(f.upstream);
+	expect(
+		(await send("/v1/executions", { ...context, text: "input" })).status,
+	).toBe(200);
+	f.session.projectId = "other-project";
+	expect(
+		(
+			await send("/v1/executions", {
+				...context,
+				executionId: "turn-2",
+				previousExecutionId: "turn",
+				text: "second",
+			})
+		).status,
+	).toBe(403);
+	expect(
+		f.upstream.mock.calls.filter(([u]) =>
+			String(u).endsWith("/runtime/messages"),
+		),
+	).toHaveLength(0);
+});
+
+it("recovers the same continuation when its approved project mapping becomes available again", async () => {
+	const f = fixture();
+	let projectsVisible = true;
+	const transport = vi.fn<typeof fetch>(async (url, init) =>
+		!projectsVisible && String(url).endsWith("/projects")
+			? Response.json({ projects: [] })
+			: f.upstream(url, init),
+	);
+	const send = api(transport);
+	await send("/v1/executions", { ...context, text: "input" });
+	projectsVisible = false;
+	const query = { ...context, executionId: "turn-2" };
+	const input = { ...query, previousExecutionId: "turn", text: "second" };
+	expect((await send("/v1/executions", input)).status).toBe(403);
+	expect((await send("/v1/executions/result", query)).status).toBe(403);
+	projectsVisible = true;
+	expect(
+		await (await api(transport)("/v1/executions/result", query)).json(),
+	).toMatchObject({
+		status: "continuation_not_sent",
+		previousExecutionId: "turn",
+		executionId: "turn-2",
+	});
+	expect(await (await send("/v1/executions", input)).json()).toMatchObject({
+		sessionRef: "native-1",
+	});
+	expect(
+		transport.mock.calls.filter(([u]) =>
+			String(u).endsWith("/runtime/messages"),
+		),
+	).toHaveLength(1);
+});
+
+it.each([
+	[{ "session.send_message": true }, true],
+	[{ startTurn: true }, true],
+	[{ "session.send_message": false, startTurn: true }, false],
+	[{}, false],
+] as const)(
+	"exposes resume for the native inventory declaration %j",
+	async (capabilities, resumable) => {
+		const f = fixture(capabilities);
+		const directory = await (
+			await api(f.upstream)("/v1/resources/query", {
+				schemaVersion: 1,
+				subjectId: "owner",
+			})
+		).json();
+		expect(directory).toMatchObject({
+			devices: [
+				{
+					runtimes: [
+						{ capabilities: resumable ? ["execute", "resume"] : ["execute"] },
+					],
+				},
+			],
+		});
+	},
+);
+
+it("reopens a continuation only after the journal proves no native send was reserved", async () => {
+	const f = fixture();
+	let failNext = true;
+	const transport = vi.fn<typeof fetch>(async (url, init) => {
+		if (String(url).includes("snapshot?limit=1") && failNext) {
+			failNext = false;
+			throw Error("transient snapshot read");
+		}
+		return f.upstream(url, init);
+	});
+	const send = api(transport);
+	await send("/v1/executions", { ...context, text: "input" });
+	const query = { ...context, executionId: "turn-2" };
+	const input = { ...query, previousExecutionId: "turn", text: "second" };
+	expect((await send("/v1/executions", input)).status).toBe(503);
+	expect(
+		await (await api(transport)("/v1/executions/result", query)).json(),
+	).toEqual({
+		...query,
+		previousExecutionId: "turn",
+		status: "continuation_not_sent",
+	});
+	const results = await Promise.all([
+		api(transport)("/v1/executions", input),
+		api(transport)("/v1/executions", input),
+	]);
+	expect(results.map((r) => r.status)).toContain(200);
+	expect(
+		transport.mock.calls.filter(([u]) =>
+			String(u).endsWith("/runtime/messages"),
+		),
+	).toHaveLength(1);
+	expect(
+		await (await api(transport)("/v1/executions", input)).json(),
+	).toMatchObject({ sessionRef: "native-1", executionId: "turn-2" });
+});
+
+it("retries a continuation after a crash before native send without duplicating the send", async () => {
+	const f = fixture();
+	let crashBeforeSend = true;
+	const transport = vi.fn<typeof fetch>(async (url, init) => {
+		if (crashBeforeSend && String(url).endsWith("/runtime/messages")) {
+			crashBeforeSend = false;
+			throw Error("crash before native send");
+		}
+		return f.upstream(url, init);
+	});
+	const send = api(transport);
+	await send("/v1/executions", { ...context, text: "input" });
+	const input = {
+		...context,
+		executionId: "turn-2",
+		previousExecutionId: "turn",
+		text: "second",
+	};
+	expect((await send("/v1/executions", input)).status).toBe(503);
+	expect((await send("/v1/executions", input)).status).toBe(200);
+	expect(
+		f.upstream.mock.calls.filter(([url]) =>
+			String(url).endsWith("/runtime/messages"),
+		),
+	).toHaveLength(1);
+});
+
+it("finds an accepted continuation in bounded history before retrying", async () => {
+	const f = fixture();
+	let dropped = false;
+	let historyRequested = false;
+	const transport = vi.fn<typeof fetch>(async (url, init) => {
+		const path = String(url);
+		if (path.includes("/timeline")) historyRequested = true;
+		if (path.endsWith("/runtime/messages") && !dropped) {
+			dropped = true;
+			await f.upstream(url, init);
+			const accepted = f.items[0];
+			if (!accepted) throw Error("missing accepted item");
+			accepted.source.clientMessageId = "turn-2";
+			f.items.splice(
+				0,
+				f.items.length,
+				accepted,
+				...Array.from({ length: 101 }, (_, index) => ({
+					...accepted,
+					orderSeq: index + 5,
+					source: { clientMessageId: null },
+				})),
+			);
+			throw Error("lost response after acceptance");
+		}
+		if (path.includes("/timeline?mode=history")) {
+			return Response.json({
+				sessionId: f.session.id,
+				items: f.items.slice(0, 1),
+				hasMore: false,
+			});
+		}
+		return f.upstream(url, init);
+	});
+	const send = api(transport);
+	await send("/v1/executions", { ...context, text: "input" });
+	const input = {
+		...context,
+		executionId: "turn-2",
+		previousExecutionId: "turn",
+		text: "second",
+	};
+	expect((await send("/v1/executions", input)).status).toBe(503);
+	expect((await send("/v1/executions", input)).status).toBe(200);
+	expect(
+		transport.mock.calls.filter(([url]) =>
+			String(url).endsWith("/runtime/messages"),
+		),
+	).toHaveLength(1);
+	expect(historyRequested).toBe(true);
 });

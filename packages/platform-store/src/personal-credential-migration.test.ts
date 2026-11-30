@@ -209,6 +209,7 @@ beforeAll(async () => {
 		{ idx: 111, tag: "0111_wecom_conversation_predecessor" },
 		{ idx: 112, tag: "0112_wecom_batch_input" },
 		{ idx: 113, tag: "0113_wecom_final_route" },
+		{ idx: 114, tag: "0114_personal_runtime_continuation" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -534,6 +535,7 @@ describe("personal credential disable authority append", () => {
 				personal_submit_fence: null,
 				personal_session_ref: null,
 				personal_workspace_ref: null,
+				personal_previous_execution_id: null,
 			}));
 		expect(withoutTypedPrincipal(after.data)).toEqual(expectedData);
 		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });

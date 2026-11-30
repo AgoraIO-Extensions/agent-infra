@@ -54,6 +54,12 @@ const inventory = z.object({
 				connectorId: id,
 				runtimeId: id,
 				runtimeType: id.optional(),
+				capabilities: z
+					.object({
+						"session.send_message": z.boolean().optional(),
+						startTurn: z.boolean().optional(),
+					})
+					.optional(),
 				name: z.string(),
 				present: z.boolean(),
 				configured: z.boolean(),
