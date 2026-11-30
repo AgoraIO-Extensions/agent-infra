@@ -325,6 +325,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
+  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的 lane 单独发起。
   独立 `accept` 使用当前 deployed revision 的源码和发布回执。日常托管验收复用同一生产入口、同一对绑定员工的
   OIDC 登录回执。两名已授权的验收主体通过正式 Task API 在受控 Agent 上新建会话，覆盖
   OpenCode、Codex、Claude Code 和 Pi。逐项核对持久化的模型回复、运行镜像与发布摘要，以及另一主体的读取拒绝。
