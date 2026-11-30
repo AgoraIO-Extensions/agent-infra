@@ -326,6 +326,7 @@ export function parseConversationOperationFactV2(
 				"Glob",
 				"Grep",
 				"List",
+				"Find",
 				"TodoWrite",
 				"Skill",
 				"shell",

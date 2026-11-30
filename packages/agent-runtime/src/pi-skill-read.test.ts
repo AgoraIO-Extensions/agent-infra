@@ -97,7 +97,7 @@ it("routes Pi's @ reference to the existing published Skill reader using the nor
 	}
 });
 
-it("offers native listing and file edits in the ordinary workspace", async () => {
+it("offers native listing, file search and edits in the ordinary workspace", async () => {
 	const workspace = await realpath(
 		await mkdtemp(join(tmpdir(), "pi-workspace-files-")),
 	);
@@ -118,6 +118,7 @@ it("offers native listing and file edits in the ordinary workspace", async () =>
 			"write",
 			"edit",
 			"ls",
+			"find",
 		]);
 		const ls = registerTool.mock.calls.find(
 			([tool]) => tool.name === "ls",

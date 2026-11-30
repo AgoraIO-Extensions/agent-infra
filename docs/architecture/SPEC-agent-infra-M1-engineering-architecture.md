@@ -4811,7 +4811,7 @@ Web 与托管渠道的执行失败按下表归入渠道无关的用户可见分�
 
 原生本地工具事实使用 `executionBoundary: sandbox-local` 标明观察来源；该字段不是授权。只允许
 已验证标准模板的固定本地工具标识，由 Worker 根据当前受权 Workload 的模板来源核对后保存；
-Pi 的显式 Paseo 绑定用 `List` 记录本会话工作区的原生目录列举；
+Pi 的显式 Paseo 绑定用 `List` 记录本会话工作区的原生目录列举，用 `Find` 记录按文件名查找。
 自定义 Agent、模型、MCP、Browser、Connection 和平台文件发布不得使用该标记，也不得同时携带
 RPC 请求、Connection 或 Browser 绑定。此类事实从真实开始观察或已确认执行的终态回报进入
 `started -> completed/failed/unknown`，不补造 intent；缺失的开始时间与耗时不填零。既有未带标记的
