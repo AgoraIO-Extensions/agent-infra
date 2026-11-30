@@ -85,7 +85,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	try {
 		candidate.prGate = mergedPull(candidate.sourceSha, repo);
 		candidate.dailyGate = requireDaily(candidate.sourceSha, repo);
-		candidate.status = "running";
+		candidate.status = "queued";
 	} catch (error) {
 		candidate.status = "failed";
 		throw error;

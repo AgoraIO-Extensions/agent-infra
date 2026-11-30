@@ -220,7 +220,8 @@ GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次�
 head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
 关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
 
-Release Queue 复用 GitHub Actions concurrency，同一环境或槽位的写入、回滚和业务验收依次运行。
+镜像准备、Daily 验证和生产审批先于写入排队。Release Queue 复用 GitHub Actions concurrency，
+同一环境或槽位的写入、回滚和业务验收依次运行。预览槽位在配置投递和 Apply 之间持续持锁。
 运行中的写入执行到结束。GitHub 可用新请求取代尚未开始的同组请求；队列状态从 Actions run
 和取消原因回读。只读查询独立执行。各 lane 继续推进自己的 MAP 和其余 AC，仅需该目标环境的
 AC 等待对应 run。

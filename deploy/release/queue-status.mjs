@@ -30,6 +30,17 @@ export function readQueue(id, api = github, reader = previewArtifactReader(proce
 		}
 	}
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
+	if (run.status !== "completed" && ["deploy", "rollback", "accept", "destroy"].includes(result.command)) {
+		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
+		const jobs = pages.flatMap(page => page.jobs);
+		const writes = jobs.filter(job => target === "production"
+			? job.name === (result.command === "accept" ? "Plan" : "Apply")
+			: /^write(?:$| \/ )/.test(job.name));
+		if (writes.some(job => job.status === "in_progress")) result.status = "running";
+		else if (writes.some(job => ["queued", "pending", "waiting"].includes(job.status))) result.status = "queued";
+		else if (jobs.some(job => job.name === "Approve" && job.status === "waiting")) result.status = "awaiting_approval";
+		else result.status = "preparing";
+	}
 	const text = reader.read(run.id, `release-candidate-${target}-${run.run_attempt}`, "release-candidate.json");
 	if (text) {
 		const candidate = JSON.parse(text);
