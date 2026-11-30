@@ -148,6 +148,35 @@ test("injected Platform runtime images discard compile-time metadata", async () 
 	}
 });
 
+test("Agents Anywhere adapter deployment discards compile-time metadata", async () => {
+	const dockerfile = await readFile(
+		"apps/agents-anywhere-adapter/Dockerfile",
+		"utf8",
+	);
+	assert.match(
+		dockerfile,
+		/find \/prod\/adapter -type f .+ -delete/,
+		"agents-anywhere-adapter must remove TypeScript declarations from its runtime deployment",
+	);
+	for (const path of [
+		"/prod/adapter/pnpm-lock.yaml",
+		"/prod/adapter/pnpm-workspace.yaml",
+		"/prod/adapter/node_modules/.modules.yaml",
+		"/prod/adapter/node_modules/.package-map.json",
+		"/prod/adapter/node_modules/.pnpm-workspace-state-v1.json",
+	]) {
+		assert.ok(
+			dockerfile.includes(path),
+			`agents-anywhere-adapter must remove ${path} from its runtime deployment`,
+		);
+	}
+	assert.match(
+		dockerfile,
+		/\/prod\/adapter-normalized/,
+		"agents-anywhere-adapter must normalize the copied deployment tree",
+	);
+});
+
 test("RuntimeHost image normalizes post-install global directory timestamps", async () => {
 	const dockerfile = await readFile(
 		"apps/agent-runtime-host/Dockerfile",
