@@ -569,6 +569,7 @@ if [[ "$2" == deploy ]]; then
   cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
 if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
+if [[ "$2" == verify && "$LOSE_FINAL_HISTORY" == 1 ]]; then touch "$RUNNER_TEMP/verify-failed"; exit 1; fi
 if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
   node -e 'const f=require("node:fs"),c=require("node:crypto");process.exit(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")===process.argv[2]?0:1)' "$(dirname "$0")/.secrets/prod/material/key" "${createHash("sha256").update(syntheticSecret).digest("hex")}"
   test ! -e "$(dirname "$0")/.secrets/prod/material/checkout-only" || exit 1
@@ -690,7 +691,7 @@ esac`,
 	stub(
 		"helm",
 		`[[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
-if [[ "$1" == "history" && "$LOSE_FINAL_HISTORY" == "1" && -f ${JSON.stringify(join(root, "accept-receipt.json"))} ]]; then exit 1; fi
+if [[ "$1" == "history" && "$LOSE_FINAL_HISTORY" == "1" && -f "$RUNNER_TEMP/verify-failed" ]]; then exit 1; fi
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
 if [[ "$1" == "history" && -f ${JSON.stringify(join(root, "revision-moved"))} ]]; then printf '%s' '[{"revision":113,"status":"deployed"}]'; exit 0; fi
@@ -865,7 +866,7 @@ const deployApply = {
 
 const dedicatedHistory = "agent-infra-helm-history";
 
-test("#4630 a migrated release deploys and accepts from its configured Helm history", (t) => {
+test("#4630 a migrated release deploys and verifies its configured Helm history", (t) => {
 	const h = harness({
 		acceptance: true,
 		helmHistoryNamespace: dedicatedHistory,
@@ -880,7 +881,9 @@ test("#4630 a migrated release deploys and accepts from its configured Helm hist
 		h.receipt().error,
 	);
 	assert.equal(h.receipt().revisionAfter, 112);
-	assert.ok(h.calls().includes("deploy.sh prod accept --task-api"));
+	assert.ok(h.calls().includes("deploy.sh prod verify"));
+	assert.equal(h.receipt().accept, undefined);
+	assert.ok(!h.calls().includes("deploy.sh prod accept --task-api"));
 	assert.doesNotMatch(h.kubeCalls(), /-n agent-infra-helm-history\b/u);
 });
 
@@ -1121,7 +1124,6 @@ test("full capacity changes remeasure current and retained profiles before final
 			"gate",
 			"deploy",
 			"verify",
-			"accept",
 		],
 	);
 	assert.equal(h.receipt().preflight, "measured");
@@ -1532,7 +1534,7 @@ test("a mismatched executor commit prevents the rollback check from running", (t
 	assert.deepEqual(h.calls(), []);
 });
 
-test("an approved deploy reports failing business acceptance after verify when credentials are missing", (t) => {
+test("deploy completes verification and revision readback without business acceptance credentials", (t) => {
 	const h = harness();
 	t.after(h.cleanup);
 	assert.equal(
@@ -1542,14 +1544,14 @@ test("an approved deploy reports failing business acceptance after verify when c
 			PLANNED_REASONS: "",
 			APPROVAL_RESULT: "skipped",
 		}),
-		1,
+		0,
 	);
 	assert.deepEqual(
 		h.calls().map((call) => call.split(" ")[2]),
 		["diff", "gate", "diff", "gate", "gate", "deploy", "verify"],
 	);
-	assert.equal(h.receipt().accept.passed, false);
-	assert.match(h.receipt().error, /DEPLOY_ACCEPT_INPUT_REQUIRED/u);
+	assert.equal(h.receipt().accept, undefined);
+	assert.equal(h.receipt().revisionAfter, 112);
 });
 
 test("private standard template admission prepares its selected-source dependencies before the plan gate", (t) => {
@@ -1593,11 +1595,10 @@ test("the workflow entry forwards a runner cancellation to the private accept pr
 	assert.equal(h.receipt().accept.passed, false);
 });
 
-test("#4630 failure to read the final revision keeps the original acceptance error", (t) => {
+test("#4630 failure to read the final revision keeps the original verify error", (t) => {
 	const h = harness({
 		helmHistoryNamespace: dedicatedHistory,
 		acceptance: true,
-		acceptExit: 1,
 	});
 	t.after(h.cleanup);
 	assert.equal(
@@ -1608,8 +1609,8 @@ test("#4630 failure to read the final revision keeps the original acceptance err
 		}),
 		1,
 	);
-	assert.equal(h.receipt().accept.passed, false);
-	assert.match(h.receipt().error, /DEPLOY_ACCEPT_FAILED/u);
+	assert.equal(h.receipt().accept, undefined);
+	assert.match(h.receipt().error, /verify/u);
 	const log = gunzipSync(
 		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
 	).toString("utf8");
@@ -1624,29 +1625,27 @@ test("a nonzero accept command overrides a passing business receipt", (t) => {
 	assert.match(h.receipt().error, /DEPLOY_ACCEPT_FAILED/u);
 });
 
-for (const command of ["accept", "deploy"]) {
-	test(`${command} uses the public Task API against the deployed release without a browser`, (t) => {
-		const h = harness({ acceptance: true, standardTemplateRegistry: true });
-		t.after(h.cleanup);
-		assert.equal(
-			h.run(command === "accept" ? "plan" : "apply", {
-				DEPLOY_COMMAND: command,
-				PLANNED_HELM_COMMIT: helmSha,
-				APPROVAL_RESULT: "skipped",
-			}),
-			0,
-		);
-		assert.equal(h.receipt().sourceSha, sourceSha);
-		assert.deepEqual(h.receipt().accept, {
-			passed: true,
-			templates: { codex: true, claude: true, opencode: true, pi: true },
-			revision: 112,
-			oidcReceiptSha256: "a".repeat(64),
-		});
-		assert.doesNotMatch(h.toolCalls(), /@agent-infra\/web/u);
-		if (command === "accept") assert.doesNotMatch(h.toolCalls(), /\bpnpm\b/u);
+test("standalone accept uses the public Task API against the deployed release without a browser", (t) => {
+	const h = harness({ acceptance: true, standardTemplateRegistry: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "accept",
+			PLANNED_HELM_COMMIT: helmSha,
+			APPROVAL_RESULT: "skipped",
+		}),
+		0,
+	);
+	assert.equal(h.receipt().sourceSha, sourceSha);
+	assert.deepEqual(h.receipt().accept, {
+		passed: true,
+		templates: { codex: true, claude: true, opencode: true, pi: true },
+		revision: 112,
+		oidcReceiptSha256: "a".repeat(64),
 	});
-}
+	assert.doesNotMatch(h.toolCalls(), /@agent-infra\/web/u);
+	assert.doesNotMatch(h.toolCalls(), /\bpnpm\b/u);
+});
 
 test("legacy browser-only input stops before the first Task", (t) => {
 	const h = harness({
@@ -2174,12 +2173,10 @@ test("#4562 a changed or removed file is reported once and unchanged files survi
 			"gate",
 			"deploy",
 			"verify",
-			"accept",
 			"diff",
 			"gate",
 			"deploy",
 			"verify",
-			"accept",
 		],
 	);
 });
