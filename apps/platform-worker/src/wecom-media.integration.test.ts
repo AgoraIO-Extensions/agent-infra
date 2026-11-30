@@ -29,8 +29,8 @@ import {
 } from "../../../packages/platform-store/src/postgres-test.js";
 import { startWecomLoopback } from "../../../packages/platform-store/src/wecom-loopback.fixture.js";
 import { completeWecomExecutionFixture } from "../../../packages/platform-store/src/wecom-receipt.fixture.js";
-import { createPlatformWecomConnectionsV1 } from "./wecom-connections.js";
 import { workloadDesiredFixture } from "./kubernetes.fixture.js";
+import { createPlatformWecomConnectionsV1 } from "./wecom-connections.js";
 import {
 	createWecomAttachmentCapabilityReaderV1,
 	createWecomInboundMediaResolverV1,
