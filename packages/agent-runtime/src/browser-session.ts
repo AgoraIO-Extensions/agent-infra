@@ -73,6 +73,7 @@ export type BrowserSessionControllerV1 = Readonly<{
 }>;
 
 export function createBrowserSessionControllerV1(input: {
+	readonly browserExpiresAt?: () => number | undefined;
 	readonly manager: BrowserContextManagerV1;
 	readonly binding: BrowserContextBindingV1;
 	readonly capability: BrowserCapabilityAvailableV1;
@@ -98,6 +99,7 @@ export function createBrowserSessionControllerV1(input: {
 		);
 		if (activeContext !== context) {
 			observe = createBrowserObserveControllerV1({
+				browserExpiresAt: input.browserExpiresAt,
 				context,
 				capability: () => {
 					input.assertReleaseCurrent?.();
@@ -260,6 +262,7 @@ export function createBrowserSessionControllerV1(input: {
 }
 
 export function createChromiumBrowserSessionControllerV1(input: {
+	readonly browserExpiresAt?: () => number | undefined;
 	readonly sandboxRoot: string;
 	readonly binding: BrowserContextBindingV1;
 	readonly capability: BrowserCapabilityAvailableV1;

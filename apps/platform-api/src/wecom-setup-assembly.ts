@@ -64,6 +64,7 @@ export function assembleWecomSetupApiV1(options: {
 	readonly encryptionKeys: unknown;
 	readonly application?: {
 		readonly publicOrigin: string;
+		readonly agentIds?: readonly string[];
 		readonly callbackKeys: WecomCallbackKeysV1;
 	};
 	readonly botQr?: WecomBotQrConfigurationV1;
@@ -91,6 +92,7 @@ export function assembleWecomSetupApiV1(options: {
 		encryptionKeys: options.encryptionKeys,
 	});
 	const setup = createWecomSetupV1({
+		applicationAgentIds: options.application?.agentIds,
 		...(callbackCipher
 			? ({
 					async encryptApplication(session, credential) {

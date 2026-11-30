@@ -14,7 +14,9 @@ import {
 } from "@agent-infra/platform-store";
 import type { SecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import {
+	createWecomActiveResultEvidenceReaderV1,
 	createWecomApplicationAccessV1,
+	createWecomSenderV1,
 	createWecomWebSocketV1,
 	type WecomWebSocketConfigurationV1,
 } from "@agent-infra/wecom/worker";
@@ -23,6 +25,7 @@ export interface WecomSetupWorkerDeploymentV1 {
 	readonly decryptor: SecretKeyringDecryptorV1;
 	readonly directory: TaskUserDirectoryV1;
 	readonly applicationFetch?: typeof fetch;
+	readonly applicationReplyAgentIds?: readonly string[];
 }
 export function createWecomSetupWorkerV1(
 	options: WecomSetupWorkerDeploymentV1 &
@@ -105,6 +108,45 @@ export function createWecomSetupWorkerV1(
 			decrypted.plaintext.fill(0);
 		}
 	}
+	const applicationSender = createWecomSenderV1({
+		readActiveResultEvidence: options.activeResultEvidenceFile
+			? createWecomActiveResultEvidenceReaderV1(
+					options.activeResultEvidenceFile,
+				)
+			: undefined,
+		revealReply: options.revealReply,
+		fetch: options.applicationFetch,
+		async resolveConfiguration(scope) {
+			if (scope.kind !== "wecom_app") return null;
+			const session = await store.read(scope.bindingReference);
+			if (
+				!session?.application ||
+				session.kind !== "wecom_app" ||
+				session.agentId !== scope.agentId ||
+				!session.callbackVerifiedAt ||
+				!(await store.activeBinding(scope.agentId, scope.bindingReference))
+			)
+				return null;
+			return {
+				kind: session.kind,
+				agentId: session.agentId,
+				bindingReference: session.sessionId,
+				credentialVersion: session.sessionId,
+				...session.application,
+				session,
+			};
+		},
+		async getApplicationAccessToken(config) {
+			const credential = await credentials(config.session);
+			if (!("kind" in credential))
+				throw new Error("WeCom credential unavailable");
+			const token = await applicationAccess.token(credential);
+			return token &&
+				(await store.activeBinding(config.agentId, config.bindingReference))
+				? token
+				: "";
+		},
+	});
 	const worker = {
 		async bindings() {
 			const bindings = await store.bindings();
@@ -282,6 +324,7 @@ export function createWecomSetupWorkerV1(
 	};
 	let running: Promise<void> | undefined;
 	return {
+		applicationSender,
 		bindings: worker.bindings,
 		tick() {
 			if (closed) return Promise.resolve();

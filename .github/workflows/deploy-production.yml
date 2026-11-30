@@ -25,12 +25,12 @@ on:
         type: string
         default: ""
 permissions: {}
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
 jobs:
   plan:
     name: Plan
+    concurrency:
+      group: ${{ inputs.command == 'accept' && 'deploy-production' || format('read-production-{0}', github.run_id) }}
+      cancel-in-progress: false
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'
     runs-on: agent-infra-deploy
     environment: production
@@ -48,6 +48,7 @@ jobs:
       helm_commit: ${{ steps.plan.outputs.helm_commit }}
       deploy_identity: ${{ steps.plan.outputs.deploy_identity }}
       release_identity: ${{ steps.plan.outputs.release_identity }}
+      release: ${{ steps.plan.outputs.release }}
       apply: ${{ steps.plan.outputs.apply }}
       approval_required: ${{ steps.plan.outputs.approval_required }}
       approval_reasons: ${{ steps.plan.outputs.approval_reasons }}
@@ -100,10 +101,25 @@ jobs:
           name: deploy-plan-receipt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/deploy-receipt.json
           if-no-files-found: ignore
+  candidate:
+    needs: plan
+    if: inputs.command == 'deploy'
+    uses: ./.github/workflows/release-admission.yml
+    with:
+      target: production
+      release: ${{ needs.plan.outputs.release }}
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      checks: read
   approve:
     name: Approve
-    needs: plan
-    if: needs.plan.outputs.approval_required == 'true'
+    needs: [plan, candidate]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) &&
+      needs.plan.outputs.approval_required == 'true'
     runs-on: ubuntu-24.04
     environment: production-approval
     timeout-minutes: 5
@@ -116,9 +132,13 @@ jobs:
         run: echo "Approved Helm deployment repository commit $HELM_COMMIT for $REASONS"
   apply:
     name: Apply
-    needs: [plan, approve]
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    needs: [plan, candidate, approve]
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' &&
+      ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) &&
       (needs.approve.result == 'success' ||
       (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))
     runs-on: agent-infra-deploy

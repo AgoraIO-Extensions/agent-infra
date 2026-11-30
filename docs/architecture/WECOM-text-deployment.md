@@ -85,6 +85,12 @@ wecomBotQr: {
 回调 Token/EncodingAESKey 由部署可信绑定解析器受限注入 API；Bot/App 发送 Secret 仅由 Worker 解密使用，
 两类材料不能混用，也不通过 API–Worker RPC 传递。
 不得自动覆盖已有正式应用回调。
+隔离安装可在 API 的 `wecomApplicationSetup.agentIds` 指定允许 Owner 配置自建应用、接收该应用回调的 Agent。
+省略该项沿用安装中已有的 Owner 设置范围，空列表关闭所有托管自建应用的设置与回调。
+
+Worker 的 `wecom.setup.applicationReplyAgentIds` 指定使用 Owner 所配自建应用发送回复的 Agent。
+Worker 从已验证且当前启用的原绑定中解密发送凭证，获取应用 token 后再次检查绑定，按原回执回复。
+未列入的 Agent 与显式机器人回调使用部署提供的 `wecom.sender`。
 
 机器人回调仅作为显式兼容模式，使用机器人 ID、Token、EncodingAESKey 和 TLS 回调；
 不把该模式的材料列为机器人长连接或扫码的前置条件。

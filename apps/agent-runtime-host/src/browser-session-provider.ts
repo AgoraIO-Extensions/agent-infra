@@ -86,7 +86,10 @@ export function createSessionBrowserExecutionContextV1(input: {
 		throw new Error("RUNTIME_BROWSER_CAPABILITY_UNAVAILABLE");
 	if (input.binding.capabilityVersion !== input.capability.capabilityVersion)
 		throw new Error("RUNTIME_BROWSER_CAPABILITY_VERSION_MISMATCH");
+	let expiresAt: number | undefined;
+	const browserExpiresAt = () => expiresAt;
 	const session = createChromiumBrowserSessionControllerV1({
+		browserExpiresAt,
 		sandboxRoot: input.sandboxRoot,
 		assertReleaseCurrent: input.assertReleaseCurrent,
 		readOnlyWeb: input.readOnlyWeb,
@@ -105,6 +108,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 		(input.capability.operations.includes("handoff") &&
 		input.capability.policy.allowUserHandoff
 			? createBrowserHandoffControllerV1({
+					browserExpiresAt,
 					binding: input.binding,
 					capability: input.capability,
 					currentPage: session.currentPage,
@@ -165,6 +169,7 @@ export function createSessionBrowserExecutionContextV1(input: {
 		async executeTool(request, signal, revalidate, files) {
 			if (closing) throw new Error("RUNTIME_BROWSER_SESSION_CLOSED");
 			if (!deadline) {
+				expiresAt = Date.now() + input.capability.policy.maxBrowserDurationMs;
 				deadline = AbortSignal.timeout(
 					input.capability.policy.maxBrowserDurationMs,
 				);

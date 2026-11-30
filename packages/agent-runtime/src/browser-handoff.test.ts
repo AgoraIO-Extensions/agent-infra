@@ -108,6 +108,36 @@ describe("Browser handoff controller", () => {
 		20_000,
 	);
 
+	it("expires an active handoff at the original browser deadline and wakes its waiter", async () => {
+		const startedAt = 1_700_000_000_000;
+		const browserExpiresAt = startedAt + 180_000;
+		let now = startedAt + 30_000;
+		const controller = createBrowserHandoffControllerV1({
+			binding,
+			capability,
+			now: () => now,
+			browserExpiresAt: () => browserExpiresAt,
+		});
+		const record = controller.request("login", runtime);
+		expect(Date.parse(record.expiresAt)).toBe(browserExpiresAt);
+		controller.takeOver({
+			handoffId: record.handoffId,
+			operatorId: runtime.subjectId,
+			subjectId: runtime.subjectId,
+			runtime,
+		});
+		const waiting = controller.waitForReturn(
+			record.handoffId,
+			new AbortController().signal,
+		);
+		now = browserExpiresAt;
+		expect(controller.markBrowserCrashed()?.status).toBe("expired");
+		await expect(waiting).rejects.toThrow("BROWSER_HANDOFF_EXPIRED");
+		expect(() => controller.request("login", runtime)).toThrow(
+			"BROWSER_HANDOFF_EXPIRED",
+		);
+	});
+
 	it("pauses Agent access, binds takeover to the current subject, and returns safely", () => {
 		const controller = createBrowserHandoffControllerV1({
 			binding,

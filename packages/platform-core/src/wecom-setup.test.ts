@@ -319,3 +319,65 @@ it("stages application credentials only for the current Owner and verified setup
 	expect(await usecase.callback(setup.sessionId)).toBeNull();
 	expect(await usecase.acceptMessages(setup.sessionId)).toBe(false);
 });
+
+it("limits application setup and existing callbacks to deployment-selected Agents", async () => {
+	let session: WecomSetupRecordV1 = {
+		kind: "wecom_app",
+		agentId: "other",
+		actorId: "owner",
+		sessionId: "app-binding",
+		application: { corporationId: "corp", applicationId: "7" },
+		status: "active",
+		configurationRevision: 1,
+		authorizationRevision: "1",
+		expiresAt: new Date(Date.now() + 60_000).toISOString(),
+		stateDigest: "state",
+		encryptedCallback: {},
+		encryptedCredential: {},
+		botId: null,
+	};
+	const created: WecomSetupRecordV1[] = [];
+	const setup = createWecomSetupV1({
+		applicationAgentIds: ["selected"],
+		authority: async (agentId) => ({
+			configuration: { ...agentConfigurationConformanceRecordV1, agentId },
+			authorizationRevision: "1",
+		}),
+		store: {
+			activeBinding: async () => true,
+			read: async () => session,
+			create: async (record) => {
+				created.push(record);
+			},
+			cancel: async () => true,
+			consume: async () => true,
+		},
+		encrypt: async () => ({}),
+		encryptApplication: async () => ({
+			encryptedCallback: {},
+			encryptedCredential: {},
+		}),
+	});
+	await expect(setup.current("other", "owner", "wecom_app")).rejects.toThrow(
+		"unavailable",
+	);
+	await expect(setup.begin("other", "owner", "wecom_app")).rejects.toThrow(
+		"unavailable",
+	);
+	await expect(
+		setup.read("other", "owner", session.sessionId, "wecom_app"),
+	).rejects.toThrow("unavailable");
+	await expect(
+		setup.cancel("other", "owner", session.sessionId, "wecom_app"),
+	).rejects.toThrow("unavailable");
+	expect(await setup.callback(session.sessionId)).toBeNull();
+	expect(await setup.acceptMessages(session.sessionId)).toBe(false);
+	session = { ...session, status: "verifying" };
+	expect(await setup.callback(session.sessionId)).toBeNull();
+	await setup.begin("selected", "owner", "wecom_app");
+	await setup.begin("other", "owner", "wecom_bot");
+	expect(created.map(({ agentId, kind }) => [agentId, kind])).toEqual([
+		["selected", "wecom_app"],
+		["other", "wecom_bot"],
+	]);
+});

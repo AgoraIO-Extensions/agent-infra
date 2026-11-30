@@ -284,14 +284,24 @@ async function sendWecomMessage(
 		return "unknown";
 	}
 }
-export function createWecomSenderV1(options: {
+// Worker-managed application replies carry only the sending identity and its
+// immutable credential version. Callback signing material belongs to the API.
+type ReplyConfiguration = Omit<
+	WecomConfigurationV1,
+	"token" | "encodingAesKey"
+> &
+	Partial<Pick<WecomConfigurationV1, "token" | "encodingAesKey">>;
+
+export function createWecomSenderV1<
+	Configuration extends ReplyConfiguration = WecomConfigurationV1,
+>(options: {
 	readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 	readonly resolveConfiguration: (
 		scope: WecomScopeV1,
-	) => Promise<WecomConfigurationV1 | null>;
+	) => Promise<Configuration | null>;
 	readonly revealReply: (handle: string) => Promise<WecomReplyRouteV1>;
 	readonly getApplicationAccessToken: (
-		config: WecomConfigurationV1,
+		config: Configuration,
 	) => Promise<string>;
 	readonly fetch?: typeof fetch;
 	readonly now?: () => Date;
@@ -345,7 +355,7 @@ export function createWecomSenderV1(options: {
 			let url: string;
 			let bodies: unknown[];
 			let replyExpiresAt: number;
-			let config: WecomConfigurationV1;
+			let config: Configuration;
 			try {
 				if (input.text.length === 0 || !input.text.isWellFormed())
 					return "failed";

@@ -101,6 +101,7 @@ export function createWecomSetupV1(options: {
 		actorId: string,
 	) => Promise<WecomSetupAuthorityV1 | null>;
 	readonly store: WecomSetupStoreV1;
+	readonly applicationAgentIds?: readonly string[];
 	readonly encrypt: (
 		session: WecomSetupRecordV1,
 		credential: { readonly botId: string; readonly secret: string },
@@ -112,7 +113,23 @@ export function createWecomSetupV1(options: {
 	readonly now?: () => Date;
 }) {
 	const now = options.now ?? (() => new Date());
-	async function authority(agentId: string, actorId: string) {
+	const agentIds = options.applicationAgentIds;
+	if (
+		agentIds !== undefined &&
+		(!Array.isArray(agentIds) ||
+			!agentIds.every((id) => isAgentManagementText(id)))
+	)
+		throw new Error("Invalid WeCom application Agent IDs");
+	function applicationEnabled(agentId: string) {
+		return agentIds === undefined || agentIds.includes(agentId);
+	}
+	async function authority(
+		agentId: string,
+		actorId: string,
+		kind: WecomSetupRecordV1["kind"],
+	) {
+		if (kind === "wecom_app" && !applicationEnabled(agentId))
+			throw new WecomSetupError("unavailable");
 		if (!isAgentManagementText(agentId) || !isAgentManagementText(actorId))
 			throw new WecomSetupError("invalid");
 		const current = await options.authority(agentId, actorId);
@@ -125,8 +142,13 @@ export function createWecomSetupV1(options: {
 			throw new WecomSetupError("unavailable");
 		return current;
 	}
-	async function owned(agentId: string, actorId: string, sessionId: string) {
-		const current = await authority(agentId, actorId);
+	async function owned(
+		agentId: string,
+		actorId: string,
+		sessionId: string,
+		kind: WecomSetupRecordV1["kind"],
+	) {
+		const current = await authority(agentId, actorId, kind);
 		const session = await options.store.read(sessionId);
 		if (!session || session.agentId !== agentId || session.actorId !== actorId)
 			throw new WecomSetupError("unavailable");
@@ -138,6 +160,8 @@ export function createWecomSetupV1(options: {
 			return (
 				!session ||
 				(session.status === "active" &&
+					(session.kind !== "wecom_app" ||
+						applicationEnabled(session.agentId)) &&
 					(await options.store.activeBinding(session.agentId, reference)))
 			);
 		},
@@ -145,6 +169,7 @@ export function createWecomSetupV1(options: {
 			const session = await options.store.read(reference);
 			if (
 				session?.kind !== "wecom_app" ||
+				!applicationEnabled(session.agentId) ||
 				!session.application ||
 				!session.encryptedCallback
 			)
@@ -153,7 +178,11 @@ export function createWecomSetupV1(options: {
 				return (await options.store.activeBinding(session.agentId, reference))
 					? session
 					: null;
-			const current = await authority(session.agentId, session.actorId);
+			const current = await authority(
+				session.agentId,
+				session.actorId,
+				session.kind,
+			);
 			return session.status === "verifying" &&
 				Date.parse(session.expiresAt) > now().getTime() &&
 				current.configuration.revision === session.configurationRevision &&
@@ -166,7 +195,7 @@ export function createWecomSetupV1(options: {
 			actorId: string,
 			kind: "wecom_bot" | "wecom_app" = "wecom_bot",
 		) {
-			const current = await authority(agentId, actorId);
+			const current = await authority(agentId, actorId, kind);
 			if (kind === "wecom_app" && options.store.pendingApplication) {
 				const pending = await options.store.pendingApplication(
 					agentId,
@@ -217,7 +246,7 @@ export function createWecomSetupV1(options: {
 		) {
 			if (kind === "wecom_app" && !options.encryptApplication)
 				throw new WecomSetupError("unavailable");
-			const current = await authority(agentId, actorId);
+			const current = await authority(agentId, actorId, kind);
 			const state = randomBytes(32).toString("base64url");
 			const session: WecomSetupRecordV1 = {
 				kind,
@@ -257,6 +286,7 @@ export function createWecomSetupV1(options: {
 				input.agentId,
 				actorId,
 				input.sessionId,
+				"wecom_bot",
 			);
 			if (
 				(session.kind ?? "wecom_bot") !== "wecom_bot" ||
@@ -315,6 +345,7 @@ export function createWecomSetupV1(options: {
 				input.agentId,
 				actorId,
 				input.sessionId,
+				"wecom_app",
 			);
 			if (
 				session.kind !== "wecom_app" ||
@@ -353,7 +384,7 @@ export function createWecomSetupV1(options: {
 			sessionId: string,
 			kind: "wecom_bot" | "wecom_app" = "wecom_bot",
 		) {
-			const { session } = await owned(agentId, actorId, sessionId);
+			const { session } = await owned(agentId, actorId, sessionId, kind);
 			if ((session.kind ?? "wecom_bot") !== kind)
 				throw new WecomSetupError("unavailable");
 			return publicState(session);
@@ -364,7 +395,7 @@ export function createWecomSetupV1(options: {
 			sessionId: string,
 			kind: "wecom_bot" | "wecom_app" = "wecom_bot",
 		) {
-			const { session } = await owned(agentId, actorId, sessionId);
+			const { session } = await owned(agentId, actorId, sessionId, kind);
 			if ((session.kind ?? "wecom_bot") !== kind)
 				throw new WecomSetupError("unavailable");
 			if (!(await options.store.cancel(session)))

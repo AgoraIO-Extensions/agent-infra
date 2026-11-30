@@ -101,7 +101,11 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	if (git("cat-file", "-t", sourceSha).stdout.trim() !== "commit" ||
 		git("merge-base", "--is-ancestor", sourceSha, branchTipSha).status !== 0)
 		throw new Error("PREVIEW_SOURCE_OUTSIDE_BRANCH");
-	if (git("merge-base", "--is-ancestor", admission.mainSha, sourceSha).status !== 0)
+	const formal = env.GITHUB_WORKFLOW_REF === parentWorkflow;
+	if (formal && git("merge-base", "--is-ancestor", sourceSha, admission.mainSha).status !== 0)
+		throw new Error("PREVIEW_SOURCE_NOT_ON_MAIN");
+	if (!formal && git("merge-base", "--is-ancestor", admission.mainSha, sourceSha).status !== 0 &&
+		!(delegated && git("merge-base", "--is-ancestor", sourceSha, admission.mainSha).status === 0))
 		throw new Error("PREVIEW_SOURCE_REBASE_REQUIRED");
 
 	const plan = { slot, mainSha, sourceSha, branchTipSha, browserDeclarationSha256, previewSlot: admission.previewSlot };

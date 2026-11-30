@@ -180,9 +180,12 @@ export function assertSourceOnMain(comparison: { status?: string }) {
 	assert(comparison.status === "ahead" || comparison.status === "identical", "MIRROR_RUN_SOURCE_NOT_ON_MAIN");
 }
 
-function indexImages(lines: string, names: string[], sourceSha: string): MirrorImage[] | "smoke" {
+function indexImages(lines: string, names: string[], sourceSha: string, optionalName?: string): MirrorImage[] | "smoke" {
 	const rows = lines.trim().split("\n").map((line) => JSON.parse(line));
 	const entries = rows.filter((entry) => !entry.sourceTag);
+	// Older tag publications contain just the required set. A larger receipt must
+	// contain each required image and exactly the known optional image.
+	if (optionalName && entries.length === names.length + 1) names = [...names, optionalName];
 	assert(entries.length === names.length, "MIRROR_RELEASE_INCOMPLETE");
 	const expected = new Set(names);
 	const images: MirrorImage[] = [];
@@ -204,7 +207,7 @@ function indexImages(lines: string, names: string[], sourceSha: string): MirrorI
 
 /** Template receipts are always published; Platform receipts only by full releases and tags. */
 export function planFromPublication(templateLines: string, platformLines: string | undefined, sourceSha: string): MirrorPlan {
-	const templates = indexImages(templateLines, templateNames, sourceSha);
+	const templates = indexImages(templateLines, templateNames, sourceSha, "agents-anywhere-adapter");
 	const platform = platformLines === undefined ? [] : indexImages(platformLines, platformNames, sourceSha);
 	if (templates === "smoke" || platform === "smoke") return { schemaVersion: 1, status: "skipped", reason: "MIRROR_SMOKE_PUBLICATION", sourceSha, images: [] };
 	return { schemaVersion: 1, status: "planned", sourceSha, images: [...templates, ...platform] };

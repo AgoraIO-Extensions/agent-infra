@@ -324,9 +324,11 @@ describe("Browser interaction controller", () => {
 	it("executes bounded actions and requires an immutable side-effect confirmation", async () => {
 		const page = new FakePage();
 		const context = fakeContext(page);
+		let browserExpiresAt = Date.now() + 30_000;
 		const controller = createBrowserObserveControllerV1({
 			context: context as never,
 			capability,
+			browserExpiresAt: () => browserExpiresAt,
 		});
 		const pageReference = await controller.navigate("https://example.test/");
 		const observation = await controller.observe(pageReference);
@@ -389,6 +391,9 @@ describe("Browser interaction controller", () => {
 			"BROWSER_SIDE_EFFECT_CONFIRMATION_REQUIRED",
 		);
 		if (!preview.confirmation) throw new Error("expected confirmation preview");
+		expect(preview.confirmation.expiresAt).toBe(
+			new Date(browserExpiresAt).toISOString(),
+		);
 		const completed = await controller.act({
 			...request,
 			actionId: preview.actionId,
@@ -406,6 +411,16 @@ describe("Browser interaction controller", () => {
 			status: "completed",
 			actionId: preview.actionId,
 		});
+		expect(page.calls.click).toHaveLength(1);
+
+		browserExpiresAt = Date.now();
+		const expired = await controller.act({
+			...request,
+			idempotencyKey: "submit-after-expiry",
+			...operation("expired"),
+		});
+		expect(expired.reasonCode).toBe("BROWSER_CONFIRMATION_EXPIRED");
+		expect(expired.confirmation).toBeUndefined();
 		expect(page.calls.click).toHaveLength(1);
 
 		const secondPage = new FakePage();
