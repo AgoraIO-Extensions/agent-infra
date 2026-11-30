@@ -543,6 +543,8 @@ const monotonicNow = performance.now.bind(performance);
 Object.defineProperty(performance, 'now', { value: () => monotonicNow() + elapsedInTransit });
 let renewed = false;
 let observedHostSecond;
+let healthFailures = 0;
+let healthSuccesses = 0;
 Date.now = () => originalNow() + elapsedDuringSubmit;
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
@@ -565,8 +567,11 @@ globalThis.fetch = async (url, options) => {
   if (route === '/healthz') {
     if (options.redirect !== 'error' || options.headers?.authorization || options.body) throw new Error('UNEXPECTED_HEALTH_REQUEST');
     const outcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    if (outcome === 'transient-health' && healthFailures++ === 0) throw new TypeError('fetch failed');
+    if (outcome === 'transient-clock-budget' && healthFailures++ === 0) throw new TypeError('fetch failed');
     let hostNow = Date.now();
-    if (outcome === 'completed' && observedHostSecond === undefined) hostNow -= 1000;
+    if (['completed', 'transient-health'].includes(outcome) && observedHostSecond === undefined) hostNow -= 1000;
+    if (outcome === 'transient-clock-budget' && healthSuccesses++ < 5) hostNow -= 1000;
     if (outcome === 'expired-clock') hostNow += 60000;
     if (outcome === 'delayed-clock') {
       hostNow += 2000;
@@ -611,7 +616,7 @@ globalThis.fetch = async (url, options) => {
   if (route.endsWith('/events/read')) {
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
-    if (process.env.ACK_SDK_FIXTURE_OUTCOME !== 'completed') {
+    if (!['completed', 'transient-health', 'transient-clock-budget'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
         failureCode: 'response_incomplete', durationMs: 37,
         model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
@@ -655,6 +660,38 @@ globalThis.fetch = async (url, options) => {
 			);
 		const result = run(jobFile, "completed");
 		assert.equal(result.status, 0, result.stdout + result.stderr);
+		const transientOutput = join(directory, "transient-health-output");
+		const transientJob = await save(
+			"transient-health-job.json",
+			JSON.stringify({ ...job, outputDirectory: transientOutput }),
+		);
+		const transient = run(transientJob, "transient-health");
+		assert.equal(transient.status, 0, transient.stdout + transient.stderr);
+		assert.equal(
+			JSON.parse(
+				await readFile(
+					join(transientOutput, "template-model-preflight.receipt.json"),
+				),
+			).replyMatched,
+			true,
+		);
+		const transientClockBudgetOutput = join(
+			directory,
+			"transient-clock-budget-output",
+		);
+		const transientClockBudgetJob = await save(
+			"transient-clock-budget-job.json",
+			JSON.stringify({ ...job, outputDirectory: transientClockBudgetOutput }),
+		);
+		const transientClockBudget = run(
+			transientClockBudgetJob,
+			"transient-clock-budget",
+		);
+		assert.equal(
+			transientClockBudget.status,
+			0,
+			transientClockBudget.stdout + transientClockBudget.stderr,
+		);
 		for (const outcome of ["expired-clock", "delayed-clock"]) {
 			const output = join(directory, outcome);
 			const clockJob = await save(
@@ -745,6 +782,10 @@ globalThis.fetch = async (url, options) => {
 				.split("\n")
 				.map(JSON.parse),
 			[
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
 				`/var/lib/agent-runtime/${journalDirectory}`,
 				`/var/lib/agent-runtime/${journalDirectory}`,
 			],
