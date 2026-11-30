@@ -834,10 +834,10 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 		expect(files).toEqual([
 			{ message_id: messages[0]?.message_id, media_type: "image/png" },
 		]);
-		// 文字消息结束窗口，Turn 立即可认领。
+		// Hermes 短文本窗口仍在等待，测试推进时间后再交给 Worker。
 		expect(
 			await sql`select available_at <= clock_timestamp() as claimable from platform.outbox_items where id=${`conversation:turn:${image.executionId}`}`,
-		).toEqual([{ claimable: true }]);
+		).toEqual([{ claimable: false }]);
 		// 附件消息的回复以“已合并”说明结束；最终答案在文字消息的回复中。
 		const sent: Parameters<WecomSendPortV1["send"]>[0][] = [];
 		const delivery = createWecomDeliveryV1({
@@ -855,13 +855,15 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 		expect(sent.map((input) => input.text)).toContain(
 			"已与下一条消息合并处理，回复见下一条",
 		);
+		await sql`update platform.outbox_items set available_at = clock_timestamp() where id=${`conversation:turn:${image.executionId}`}`;
 		await completeWecomExecutionFixture(sql, image.executionId);
 		while (await delivery.dispatch());
 	});
 
 	it("AC-3: a busy image hands its written attachment to reconciliation", async () => {
 		const sender = { ...base, senderId: "busy_sender", peerId: "busy_sender" };
-		const question = await receiveMerged({
+		// 该夹具验证媒体忙态，首条消息显式走普通渠道，避免它进入 #4585 合并窗口。
+		const question = await receive({
 			...sender,
 			eventId: "busy-question",
 			text: "先问一个问题",
@@ -881,7 +883,8 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 				and record->>'kind'='attachment' and record->>'executionId' is null`;
 		expect(written).toEqual([{ status: "expired", message_id: null }]);
 		expect(await orphans()).toEqual([]);
-		await completeWecomExecutionFixture(sql, question.executionId);
+		if (question.outcome === "accepted")
+			await completeWecomExecutionFixture(sql, question.receipt.executionId);
 	});
 
 	it("AC-3: a later media failure releases the attachments already written", async () => {

@@ -123,8 +123,8 @@ async function decide(
 	return { outcome, decision };
 }
 
-describe("WeCom attachment merge window (#3374)", () => {
-	it("opens the window only for an attachment-only message of a WeCom bot authority", async () => {
+describe("WeCom message merge window (#3374, #4585)", () => {
+	it("opens the window for text, attachment, and mixed WeCom bot messages", async () => {
 		const opened = await decide(
 			{ text: "", attachments: ["file_1"] },
 			state(undefined),
@@ -133,27 +133,26 @@ describe("WeCom attachment merge window (#3374)", () => {
 			kind: "initial",
 			attachmentWindow: "open",
 		});
-		// 文字消息、Web 消息与不带窗口能力的企微授权都不开窗。
-		for (const [input, actor] of [
-			[{ text: "看看这张图", attachments: ["file_1"] }, authority],
-			[{ text: "你好" }, authority],
-			[
-				{ text: "", attachments: ["file_1"] },
-				{ ...authority, attachmentMergeWindow: undefined },
-			],
+		for (const input of [
+			{ text: "看看这张图", attachments: ["file_1"] },
+			{ text: "你好" },
 		] as const) {
-			const { attachmentMergeWindow: _flag, ...withoutFlag } = actor;
-			const result = await decide(
-				input,
-				state(undefined),
-				actor.attachmentMergeWindow ? actor : withoutFlag,
-			);
-			expect(result.decision).toMatchObject({ kind: "initial" });
-			expect(result.decision).not.toHaveProperty("attachmentWindow");
+			expect((await decide(input, state(undefined))).decision).toMatchObject({
+				kind: "initial",
+				attachmentWindow: "open",
+			});
 		}
+		const { attachmentMergeWindow: _flag, ...withoutFlag } = authority;
+		const disabled = await decide(
+			{ text: "你好" },
+			state(undefined),
+			withoutFlag,
+		);
+		expect(disabled.decision).toMatchObject({ kind: "initial" });
+		expect(disabled.decision).not.toHaveProperty("attachmentWindow");
 	});
 
-	it("binds the following text to the unclaimed Execution and closes the window", async () => {
+	it("binds the following text to the unclaimed Execution and retimes the window", async () => {
 		const { outcome, decision } = await decide(
 			{ text: "图里写了什么？" },
 			state({ ...activeExecution, attachmentMerge: { attachmentCount: 1 } }),
@@ -164,7 +163,7 @@ describe("WeCom attachment merge window (#3374)", () => {
 		});
 		expect(decision).toMatchObject({
 			kind: "merge",
-			attachmentWindow: "close",
+			attachmentWindow: "extend",
 			message: {
 				text: "图里写了什么？",
 				executionId: activeExecution.executionId,
@@ -177,6 +176,26 @@ describe("WeCom attachment merge window (#3374)", () => {
 			auditEvent: { action: "conversation.message.accepted" },
 		});
 		expect(decision).not.toHaveProperty("execution");
+	});
+
+	it("keeps a short text burst in FIFO order within the open window", async () => {
+		const first = await decide({ text: "第一条" }, state(undefined));
+		expect(first.decision).toMatchObject({
+			kind: "initial",
+			attachmentWindow: "open",
+		});
+		const second = await decide(
+			{ text: "第二条" },
+			state({
+				...activeExecution,
+				attachmentMerge: { attachmentCount: 0 },
+			}),
+		);
+		expect(second.decision).toMatchObject({
+			kind: "merge",
+			attachmentWindow: "extend",
+			message: { text: "第二条", executionId: activeExecution.executionId },
+		});
 	});
 
 	it("extends the window for another attachment-only message within the attachment limit", async () => {
@@ -214,7 +233,7 @@ describe("WeCom attachment merge window (#3374)", () => {
 		);
 		expect(text.decision).toMatchObject({
 			kind: "merge",
-			attachmentWindow: "close",
+			attachmentWindow: "extend",
 		});
 	});
 

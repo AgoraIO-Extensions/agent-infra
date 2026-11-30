@@ -572,9 +572,9 @@ export async function readMessageState(
 }
 
 /**
- * #3374：在 Conversation 锁内按 Platform DB 判定合并窗口（工程 Spec §14.2.4）。窗口打开要求
- * Turn outbox 从未被认领且未到期，并且已绑定到该 Execution 的消息都只含附件；文字消息、普通
- * 消息和已认领的 Turn 都没有窗口。返回已绑定的附件数，用于合并上限。
+ * #3374/#4585：在 Conversation 锁内按 Platform DB 判定消息合并窗口（工程 Spec §14.2.4）。
+ * 窗口打开要求 Turn outbox 从未被认领且未到期。消息正文可以为空、为文本，或同时带附件。
+ * 返回已绑定的附件数，用于合并上限。窗口本身由 outbox 的可认领时间持久化。
  */
 async function readAttachmentMergeWindow(
 	transaction: Transaction,
@@ -602,11 +602,6 @@ async function readAttachmentMergeWindow(
 			and exists (
 				select 1 from platform.conversation_messages m
 				where m.conversation_id = ${conversationId} and m.execution_id = ${executionId}
-			)
-			and not exists (
-				select 1 from platform.conversation_messages m
-				where m.conversation_id = ${conversationId} and m.execution_id = ${executionId}
-					and coalesce(m.text, '') <> ''
 			)
 	`,
 	);
