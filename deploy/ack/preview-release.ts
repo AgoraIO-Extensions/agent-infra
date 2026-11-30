@@ -352,7 +352,7 @@ function deploymentRelease(branchSha256: string, sha: string, prepare: Run, plan
 			const image = plan.images.find((row) => row.name === imageName);
 			const repo = prefix + imageName;
 			assert(image && typeof image.digest === "string" && digest.test(image.digest) && image.source === repo + "@" + image.digest, "PREVIEW_PLAN_INVALID");
-			const mirrored = receipt.images.find((row) => row.name === imageName);
+			const mirrored = receipt.images.find((row) => row?.name === imageName);
 			assert(mirrored && (mirrored.status === "copied" || mirrored.status === "present") && mirrored.digest === image.digest, "PREVIEW_MIRROR_IMAGE_MISMATCH");
 			return [key, { repository: repo, digest: image.digest }];
 		})),
@@ -483,44 +483,52 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 
 	const mirror = workflow(actions, "mirror-images.yml", "Mirror images", "workflow_run", `workflow_run | mirror-images | main | ${id}`);
 	const manualMirror = { ...mirror, event: "workflow_dispatch", title: `workflow_dispatch | mirror-images | main | ${id} | ${prepare.run_attempt}` };
-	const query = `event=workflow_run&branch=main&created=${encodeURIComponent(">=" + new Date(finished).toISOString())}&per_page=100`;
+	const runsSince = (definition: Workflow, since: number): Run[] => {
+		const created = encodeURIComponent(">=" + new Date(since).toISOString());
+		const pages = actions.api(`actions/workflows/${definition.id}/runs?event=${definition.event}&branch=main&created=${created}&per_page=100`, true);
+		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
+	};
 	const stale = new Set<number>();
-	let polls = 0;
-	let dispatchedAt: string | undefined;
-	const result = await poll(() => {
-		polls++;
-		const pages = actions.api(`actions/workflows/${mirror.id}/runs?${query}`, true);
-		const runs: Run[] = pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
+	const findReceipt = (runs: Run[], definition: Workflow, historical = false) => {
 		for (const run of runs) {
-			if (!trusted(run, mirror) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed") continue;
-			assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-			const attempt = mirrorProducer(actions, run, mirror, prepare);
-			if (!attempt) {
-				stale.add(run.id);
-				continue;
-			}
-			const receipt: MirrorReceipt = JSON.parse(readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json"));
-			return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
-		}
-		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
-			run.status !== "completed" && run.conclusion == null)) return;
-		if (polls >= 2) {
-			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
-			const createdSince = new Date(Math.floor(Date.parse(dispatchedAt) / 1000) * 1000).toISOString();
-			const fallbackQuery = `event=workflow_dispatch&branch=main&created=${encodeURIComponent(">=" + createdSince)}&per_page=100`;
-			const fallbackPages = actions.api(`actions/workflows/${manualMirror.id}/runs?${fallbackQuery}`, true);
-			const fallbackRuns: Run[] = fallbackPages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
-			for (const run of fallbackRuns) {
-				if (!trusted(run, manualMirror) || stale.has(run.id) || run.status !== "completed") continue;
+			if (!trusted(run, definition) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed" ||
+				(historical && run.conclusion !== "success")) continue;
+			try {
 				assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-				const attempt = mirrorProducer(actions, run, manualMirror, prepare);
+				const attempt = mirrorProducer(actions, run, definition, prepare);
 				if (!attempt) {
 					stale.add(run.id);
 					continue;
 				}
-				const receipt: MirrorReceipt = JSON.parse(readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json"));
+				const text = readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json");
+				const receipt = jsonObject(text, "PREVIEW_MIRROR_RECEIPT_INVALID") as MirrorReceipt;
 				return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
+			} catch (error) {
+				if (!historical || !(error instanceof Error) || ![
+					"PREVIEW_ARTIFACT_MISSING", "PREVIEW_ARTIFACT_INVALID", "PREVIEW_ARTIFACT_DIGEST_INVALID",
+					"PREVIEW_MIRROR_IMAGE_MISMATCH", "PREVIEW_MIRROR_RECEIPT_INVALID", "PREVIEW_MIRROR_JOB_INVALID",
+					"PREVIEW_MIRROR_UNTRUSTED", "MIRROR_PREVIEW_JOB_INVALID", "MIRROR_RUN_SOURCE_NOT_ON_MAIN",
+				].includes(error.message)) throw error;
 			}
+		}
+	};
+	let polls = 0;
+	let dispatchedAt: string | undefined;
+	const result = await poll(() => {
+		polls++;
+		const runs = runsSince(mirror, finished);
+		const automatic = findReceipt(runs, mirror);
+		if (automatic) return automatic;
+		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
+			run.status !== "completed" && run.conclusion == null)) return;
+		if (polls >= 2) {
+			// A prior attempt's dispatched mirror may have succeeded after that parent timed out.
+			if (!dispatchedAt && binding.parentAttempt > 1) {
+				const previous = findReceipt(runsSince(manualMirror, finished), manualMirror, true);
+				if (previous) return previous;
+			}
+			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
+			return findReceipt(runsSince(manualMirror, Math.floor(Date.parse(dispatchedAt) / 1000) * 1000), manualMirror);
 		}
 	}, wait);
 	writeJson(output, result.release);
