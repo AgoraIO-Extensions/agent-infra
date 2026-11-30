@@ -1513,15 +1513,19 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 		const freshFence = { ...fence, holderId: "worker-two", fence: 2 };
 		expect(
 			await channel(other).receive(
-				{ ...event, replyHandle: "fresh-route" },
+				{
+					...event,
+					replyHandle: "fresh-route",
+					replyExpiresAt: new Date(
+						Date.parse(event.replyExpiresAt) + 60_000,
+					).toISOString(),
+				},
 				freshFence,
 			),
 		).toMatchObject({ outcome: "replayed", receipt: accepted.receipt });
 		expect(await owner.claim()).toBeNull();
-		const claim = await other.claim();
-		expect(claim?.receiptId).toBe(accepted.receipt.receiptId);
-		expect(claim?.replyHandle).toBe("fresh-route");
-		for (const status of ["claimed", "sending", "unknown", "sent"]) {
+		expect(await other.claim()).toBeNull();
+		for (const status of ["pending", "claimed", "sending", "unknown", "sent"]) {
 			await sql`update platform.wecom_receipts set delivery_status=${status} where id=${accepted.receipt.receiptId}`;
 			expect(
 				await channel(other).receive(
@@ -1530,9 +1534,11 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 				),
 			).toMatchObject({ outcome: "replayed" });
 			const [row] =
-				await sql`select reply_handle,delivery_status from platform.wecom_receipts where id=${accepted.receipt.receiptId}`;
+				await sql`select reply_handle,expires_at,connection_fence,delivery_status from platform.wecom_receipts where id=${accepted.receipt.receiptId}`;
 			expect(row).toMatchObject({
-				reply_handle: "fresh-route",
+				reply_handle: event.replyHandle,
+				expires_at: new Date(event.replyExpiresAt),
+				connection_fence: "1",
 				delivery_status: status,
 			});
 		}
@@ -1634,10 +1640,7 @@ it("replays a claimed receipt after its connection lease expires before prepare"
 				},
 			),
 		).toMatchObject({ outcome: "replayed", receipt: accepted.receipt });
-		const fresh = await replacement.claim();
-		expect(fresh?.receiptId).toBe(accepted.receipt.receiptId);
-		expect(fresh?.replyHandle).toBe("fresh-reply");
-		expect(fresh?.fence).not.toBe(stale?.fence);
+		expect(await replacement.claim()).toBeNull();
 	} finally {
 		await owner.close();
 		await replacement.close();
@@ -3460,7 +3463,7 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 			expect(await owner.progressCandidates()).toEqual([]);
 			expect(await owner.reserveStreamFrame(changed)).toBeNull();
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '5 minutes' where id=${receipt.receiptId}`;
-			// 持有者切换：旧持有者的迟到帧不被采用，新持有者重投改绑后从已持久的序号之后继续。
+			// 持有者切换后，已受理事件保留原路由与帧序号，同一消息的重投不能恢复旧 stream。
 			await sql`update platform.wecom_connections set holder_id='progress-other',fence=31 where bot_id=${message.providerId}`;
 			expect(await owner.reserveStreamFrame(changed)).toBeNull();
 			expect(await owner.progressCandidates()).toEqual([]);
@@ -3475,20 +3478,13 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 					{ ...fence, holderId: "progress-other", fence: 31 },
 				),
 			).toMatchObject({ outcome: "replayed" });
-			const [rebound] = await other.progressCandidates();
-			expect(rebound?.replyHandle).toBe("rebound-route");
-			if (!rebound) throw new Error("Expected rebound candidate");
-			expect(await other.reserveStreamFrame(rebound)).toBe(3);
-			// 进入终态回复后不再发进度帧。
-			await completeWecomExecutionFixture(sql, receipt.executionId);
 			expect(await other.progressCandidates()).toEqual([]);
-			expect(await other.reserveStreamFrame(rebound)).toBeNull();
-			const terminal = await other.claim();
-			expect(terminal?.receiptId).toBe(receipt.receiptId);
-			expect(await other.reserveStreamFrame(rebound)).toBeNull();
+			expect(await other.reserveStreamFrame(changed)).toBeNull();
+			await completeWecomExecutionFixture(sql, receipt.executionId);
+			expect(await other.claim()).toBeNull();
 			const [persisted] =
 				await sql`select stream_frame_seq from platform.wecom_receipts where id=${receipt.receiptId}`;
-			expect(persisted?.stream_frame_seq).toBe(3);
+			expect(persisted?.stream_frame_seq).toBe(2);
 
 			const cancelled = await accepted("cancelled_progress_sender", other, {
 				...fence,
@@ -4100,6 +4096,13 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				throw new Error("Expected merged text progress");
 			expect(await owner.reserveStreamFrame(old)).toBeNull();
 			expect(await owner.reserveStreamFrame(current)).toBe(1);
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute'
+				where id=${`conversation:turn:${text.executionId}`}`;
+			const trailingImage = await receive("progress_trailing_image", {});
+			expect(trailingImage.executionId).toBe(text.executionId);
+			expect(
+				(await owner.progressCandidates()).map((row) => row.receiptId),
+			).toEqual([text.receiptId]);
 			await sql`update platform.conversation_executions set status='processing' where execution_id=${text.executionId}`;
 			const extra = await receive("progress_supplement", {
 				text: "补充细节",
@@ -4330,9 +4333,19 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				executionId: textFirst.executionId,
 			});
 			expect(await messagesOf(textFirst.executionId)).toHaveLength(2);
+			const merged = await store.claim();
+			expect(merged).toMatchObject({
+				receiptId: followUp.receiptId,
+				merged: true,
+			});
+			if (merged) await store.finish(merged, "sent");
 			await sql`update platform.outbox_items set available_at = clock_timestamp()
 				where id = ${`conversation:turn:${textFirst.executionId}`}`;
 			await completeWecomExecutionFixture(sql, textFirst.executionId);
+			const answer = await store.claim();
+			expect(answer).toMatchObject({ receiptId: textFirst.receiptId });
+			expect(answer).not.toHaveProperty("merged");
+			if (answer) await store.finish(answer, "sent");
 			// 群里另一位发送者的文字进入自己的会话，不会并入前一位发送者的附件任务。
 			const alice = await mergeChannel().receive(
 				event("merge_alice", "merge_alice_image"),

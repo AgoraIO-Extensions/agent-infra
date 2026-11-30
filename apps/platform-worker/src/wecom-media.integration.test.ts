@@ -853,7 +853,7 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 		});
 		while (await delivery.dispatch());
 		expect(sent.map((input) => input.text)).toContain(
-			"已与下一条消息合并处理，回复见下一条",
+			"已合并处理，回复见本批最后一条文字消息",
 		);
 		await sql`update platform.outbox_items set available_at = clock_timestamp() where id=${`conversation:turn:${image.executionId}`}`;
 		await completeWecomExecutionFixture(sql, image.executionId);
