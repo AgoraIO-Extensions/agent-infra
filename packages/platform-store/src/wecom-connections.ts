@@ -63,7 +63,7 @@ export class PostgresWecomConnectionsV1 {
 				? sql``
 				: sql`and exists (
      select 1 from platform.wecom_receipts r where r.id=${pendingReceiptId} and r.delivery_status='pending'
-       and r.acceptance_status='accepted' and r.expires_at>clock_timestamp()
+       and r.acceptance_status='accepted' and r.stream_status='open' and r.expires_at>clock_timestamp()
        and r.connection_bot_id=w.bot_id and r.connection_fence=w.fence
        and r.authorization_revision=a.authorization_revision and r.channel_revision=c.configuration->>'channelRevision'
        and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')

@@ -3,6 +3,7 @@ import { once } from "node:events";
 import type { WecomMessageV1 } from "@agent-infra/platform-core";
 import { afterEach, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
+import type { WecomActiveResultEvidenceReaderV1 } from "./active-result.js";
 import {
 	createWecomWebSocketV1,
 	type WecomWebSocketMediaInputV1,
@@ -15,6 +16,7 @@ afterEach(async () => {
 async function setup(
 	options: {
 		readonly instance?: string;
+		readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
 		readonly isLocallyCurrent?: () => boolean;
@@ -37,6 +39,7 @@ async function setup(
 			secret: "fixture-secret",
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
+		readActiveResultEvidence: options.readActiveResultEvidence,
 		isCurrent: async () => current,
 		receive: async (message) => {
 			messages.push(message);
@@ -1801,3 +1804,237 @@ it("keeps the reply lifetime from arrival while a frame waits for its session sl
 		expiresAt: new Date(arrivedAt + 540_000).toISOString(),
 	});
 });
+
+it("sends the active final and authorized media to the original group after its stream expires", async () => {
+	let instant = Date.parse("2026-01-01");
+	let filesAllowed = false;
+	const s = await setup({
+		now: () => new Date(instant),
+		readActiveResultEvidence: async (target) => ({
+			...target,
+			channelRevision: "rev1",
+			scope: {
+				agentId: "agent-1",
+				bindingReference: "binding-1",
+				kind: "wecom_bot",
+				senderId: "sender-1",
+				peerId: "group-1",
+				conversationType: "group",
+				threadId: null,
+			},
+			status: target.kind === "text" || filesAllowed ? "available" : "unknown",
+			evidenceReference: "fixture-record",
+			verifiedAt: "2025-12-01",
+			validUntil: "2026-02-01",
+			maxBytes: 20480,
+			perMinute: 30,
+			perHour: 1000,
+		}),
+	});
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0]!;
+	const input = {
+		scope: message,
+		replyHandle: message.replyHandle,
+		text: "final",
+		revalidate: async () => true,
+	};
+	instant += 600000;
+	s.push({ chatid: "group-2", msgid: "new-event" }, "new-request");
+	await expect.poll(() => s.messages.length).toBe(2);
+	const frames = provider(s.socket);
+	expect(await s.adapter.sender.send(input)).toBe("expired_unaccepted");
+	expect(
+		await s.adapter.sender.send({ ...input, activeChannelRevision: "old" }),
+	).toBe("failed");
+	expect(
+		await s.adapter.sender.send({
+			...input,
+			scope: s.messages[1]!,
+			activeChannelRevision: "rev1",
+		}),
+	).toBe("failed");
+	expect(
+		await s.adapter.sender.send({ ...input, activeChannelRevision: "rev1" }),
+	).toBe("sent");
+	const file = mediaInput(
+		message,
+		{ name: "result.pdf", kind: "file", bytes: fileBytes(64) },
+		{ activeChannelRevision: "rev1" },
+	);
+	expect(await s.adapter.sender.sendMedia(file)).toBe("failed");
+	filesAllowed = true;
+	expect(
+		await s.adapter.sender.planMedia({
+			...input,
+			activeChannelRevision: "rev1",
+			files: [file.file],
+		}),
+	).toEqual(["send"]);
+	expect(await s.adapter.sender.sendMedia(file)).toBe("sent");
+	const sent = frames.filter((f) => f.cmd === "aibot_send_msg");
+	expect(sent.map((f) => f.body)).toEqual([
+		{ chatid: "group-1", msgtype: "markdown", markdown: { content: "final" } },
+		{
+			chatid: "group-1",
+			msgtype: "file",
+			file: { media_id: "SENTINEL-MEDIA-ID" },
+		},
+	]);
+	expect(sent.map((f) => f.headers.req_id)).not.toContain("request-1");
+	expect(sent.map((f) => f.headers.req_id)).not.toContain("new-request");
+	s.revoke();
+	expect(
+		await s.adapter.sender.send({ ...input, activeChannelRevision: "rev1" }),
+	).toBe("failed");
+});
+it.each([
+	[1, 1000],
+	[30, 1],
+])(
+	"keeps one active text slot when files have a higher limit (%i/min, %i/hour)",
+	async (perMinute, perHour) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 20480,
+				perMinute: target.kind === "text" ? perMinute : 30,
+				perHour: target.kind === "text" ? perHour : 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0]!;
+		const frames = provider(s.socket);
+		const file = mediaInput(message, {
+			name: "answer.pdf",
+			kind: "file",
+			bytes: fileBytes(64),
+		});
+		const input = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			activeChannelRevision: "rev1",
+		};
+		const plans = await s.adapter.sender.planMedia({
+			...input,
+			files: [file.file],
+		});
+		const outcome = await s.adapter.sender.send({
+			...input,
+			text: "final",
+			revalidate: async () => true,
+		});
+		expect({
+			plans,
+			outcome,
+			sends: frames.filter((frame) => frame.cmd === "aibot_send_msg").length,
+		}).toEqual({ plans: ["rate_limited"], outcome: "sent", sends: 1 });
+	},
+);
+it.each(["withdrawn", "rejected"] as const)(
+	"returns unused media slots after the active text is %s",
+	async (failure) => {
+		let available = true;
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: available ? "available" : "unknown",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 20480,
+				perMinute: 3,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push();
+		s.push({ msgid: "another" }, "another-request");
+		await expect.poll(() => s.messages.length).toBe(2);
+		const [first, next] = s.messages as [WecomMessageV1, WecomMessageV1];
+		const frames = provider(s.socket, () => ({ errcode: 45009 }));
+		const file = mediaInput(first, {
+			name: "answer.pdf",
+			kind: "file",
+			bytes: fileBytes(64),
+		}).file;
+		const plan = (scope: WecomMessageV1) =>
+			s.adapter.sender.planMedia({
+				scope,
+				replyHandle: scope.replyHandle,
+				activeChannelRevision: "rev1",
+				files: [file, file],
+			});
+		expect(await plan(first)).toEqual(["send", "send"]);
+		available = failure !== "withdrawn";
+		expect(
+			await s.adapter.sender.send({
+				scope: first,
+				replyHandle: first.replyHandle,
+				activeChannelRevision: "rev1",
+				text: "final",
+				revalidate: async () => true,
+			}),
+		).toBe("failed");
+		expect(
+			frames.filter((frame) => frame.cmd === "aibot_send_msg"),
+		).toHaveLength(failure === "withdrawn" ? 0 : 1);
+		available = true;
+		expect(await plan(next)).toEqual([
+			"send",
+			failure === "withdrawn" ? "send" : "rate_limited",
+		]);
+	},
+);
+it.each([
+	[6000, "unknown"],
+	[45009, "failed"],
+	[null, "unknown"],
+] as const)(
+	"records active ACK %s using only its dedicated request",
+	async (errcode, result) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 1024,
+				perMinute: 30,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push({ chattype: "single" });
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0]!;
+		const frames = provider(s.socket, (frame) => {
+			if (frame.cmd === "aibot_send_msg" && errcode === null) {
+				s.socket.terminate();
+				return null;
+			}
+			return { errcode };
+		});
+		expect(
+			await s.adapter.sender.send({
+				scope: message,
+				replyHandle: message.replyHandle,
+				text: "final",
+				activeChannelRevision: "rev1",
+				revalidate: async () => true,
+			}),
+		).toBe(result);
+		const calls = frames.filter((f) => f.cmd === "aibot_send_msg");
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.body.chatid).toBe("sender-1");
+	},
+);

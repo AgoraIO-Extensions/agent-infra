@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
 import { createConnection, createServer, type Socket } from "node:net";
 import {
 	createWecomAuthorizationV1,
@@ -14,8 +15,9 @@ import {
 	wecomChannelIdV1,
 } from "@agent-infra/platform-core";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/agent-configuration.conformance.ts";
+import { createWecomSenderV1 } from "../../wecom/src/reply.ts";
 import { PostgresPlatformAuditQueryV1 } from "./audit.ts";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.ts";
 import { PostgresConversationQueryV1 } from "./conversation-query.ts";
@@ -880,6 +882,396 @@ const mediaRows = (receiptId: string) =>
 	sql<
 		{ ordinal: number; file_id: string; kind: string; status: string }[]
 	>`select ordinal,file_id,kind,status from platform.wecom_receipt_media where receipt_id=${receiptId} order by ordinal`;
+
+describe("WeCom fixed final route (#4587)", () => {
+	it.each(["sent", "unknown", "crash"] as const)(
+		"records the window notice outcome %s independently and waits for the real result",
+		async (outcome) => {
+			await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+			const senderId = `notice_${outcome}`;
+			const original = { ...message, senderId, eventId: senderId };
+			const accepted = await channel().receive(original);
+			if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
+				throw new Error("Expected execution");
+			const id = accepted.receipt.receiptId;
+			await sql`update platform.wecom_receipts set expires_at=now()+interval '20 seconds' where id=${id}`;
+			const notice = await store.claim();
+			if (notice?.receiptId !== id) throw new Error("Expected notice");
+			expect(
+				await store.prepare(
+					notice,
+					outboundAuthority(senderId, notice),
+					[],
+					"window_notice",
+				),
+			).toBe(true);
+			if (outcome === "crash") {
+				await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${id}`;
+			} else {
+				await store.finish(notice, outcome);
+			}
+			expect(await store.claim()).toBeNull();
+			expect(await store.claim()).toBeNull();
+			expect(
+				await sql`select delivery_status,stream_status,final_route from platform.wecom_receipts where id=${id}`,
+			).toMatchObject([
+				{
+					delivery_status: "pending",
+					stream_status: outcome === "sent" ? "notice_sent" : "notice_unknown",
+					final_route: null,
+				},
+			]);
+			await channel().receive({ ...original, replyHandle: "replayed-handle" });
+			await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
+			const final = await store.claim();
+			if (final?.receiptId !== id) throw new Error("Expected final");
+			expect(final).toMatchObject({
+				streamClosed: true,
+				scope: notice.scope,
+				replyHandle: notice.replyHandle,
+				executionId: notice.executionId,
+			});
+			const authority = outboundAuthority(senderId, final);
+			expect(await store.prepare(final, authority, [])).toBe(false);
+			expect(await store.prepare(final, authority, [], "window_notice")).toBe(
+				false,
+			);
+			expect(await store.prepare(final, authority, [], "active")).toBe(true);
+			await store.finish(notice, "sent");
+			expect(await store.maySendContent(final)).toBe(true);
+			await store.finish(final, "sent");
+			expect(await store.claim()).toBeNull();
+		},
+	);
+	it("recovers an explicitly unaccepted passive final once, preserving the actor, thread, files and fence", async () => {
+		const senderId = "active_media";
+		const { claim } = await completedWithResults(senderId, [
+			{
+				fileId: "active_result",
+				name: "a.pdf",
+				recordReference: null,
+				eventReference: null,
+			},
+		]);
+		const authority = outboundAuthority(senderId, claim);
+		const files = (claim.media ?? []).map((file) => ({
+			...file,
+			kind: "file" as const,
+		}));
+		expect(
+			await Promise.all([
+				store.prepare(claim, authority, files),
+				store.prepare(claim, authority, files, "active"),
+			]),
+		).toEqual([true, false]);
+		await store.finish(claim, "expired_unaccepted");
+		expect(await mediaRows(claim.receiptId)).toHaveLength(0);
+		const reopened = await store.claim();
+		if (!reopened) throw new Error("Expected reopened final");
+		expect(reopened).toMatchObject({
+			receiptId: claim.receiptId,
+			executionId: claim.executionId,
+			scope: claim.scope,
+			streamClosed: true,
+		});
+		expect(reopened.fence).toBeGreaterThan(claim.fence);
+		expect(
+			await store.prepare(
+				{
+					...reopened,
+					scope: { ...reopened.scope, threadId: "another_thread" },
+				},
+				authority,
+				files,
+				"active",
+			),
+		).toBe(false);
+		expect(
+			await store.prepare(
+				reopened,
+				outboundAuthority("another_actor", reopened),
+				files,
+				"active",
+			),
+		).toBe(false);
+		expect(await store.prepare(reopened, authority, files, "active")).toBe(
+			true,
+		);
+		expect(await store.maySendContent(claim)).toBe(false);
+		await store.finish(claim, "sent");
+		await sql`update platform.wecom_receipts set expires_at=now()-interval '10 seconds' where id=${reopened.receiptId}`;
+		expect(await store.maySendContent(reopened)).toBe(true);
+		expect(await store.progressMedia(reopened, 0, "sending")).toBe(true);
+		await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${reopened.receiptId}`;
+		expect(await store.claim()).toBeNull();
+		expect(await mediaRows(claim.receiptId)).toMatchObject([
+			{ status: "unknown" },
+		]);
+		expect(await store.read(claim.receiptId, senderId)).toMatchObject({
+			deliveryStatus: "unknown",
+		});
+		await store.finish(reopened, "sent");
+		expect(await store.maySendContent(reopened)).toBe(false);
+	});
+	it.each(["sent", "unknown"] as const)(
+		"delivers the original application result once over HTTP with final outcome %s",
+		async (outcome) => {
+			await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+			const senderId = `http_${outcome}`;
+			let instant = Date.now();
+			const deadline = new Date(instant + 20_000);
+			const messageIn: WecomMessageV1 = {
+				...message,
+				kind: "wecom_app",
+				providerId: '["corp-1","42"]',
+				senderId,
+				peerId: senderId,
+				conversationType: "single",
+				eventId: senderId,
+				replyExpiresAt: deadline.toISOString(),
+			};
+			const {
+				agentId,
+				bindingReference,
+				kind,
+				peerId,
+				conversationType,
+				threadId,
+			} = messageIn;
+			const scope = {
+				agentId,
+				bindingReference,
+				kind,
+				senderId,
+				peerId,
+				conversationType,
+				threadId,
+			};
+			const calls: {
+				path: string | undefined;
+				recipient: string;
+				text: string;
+			}[] = [];
+			const server = createHttpServer(async (req, res) => {
+				const chunks: Buffer[] = [];
+				for await (const chunk of req) chunks.push(Buffer.from(chunk));
+				const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+				calls.push({
+					path: req.url,
+					recipient: body.touser,
+					text: body.text.content,
+				});
+				if (calls.length === 2 && outcome === "unknown") {
+					res.destroy();
+					return;
+				}
+				res
+					.writeHead(200, { "Content-Type": "application/json" })
+					.end('{"errcode":0}');
+			});
+			await new Promise<void>((resolve) =>
+				server.listen(0, "127.0.0.1", resolve),
+			);
+			const claimSpy = vi.spyOn(store, "claim");
+			try {
+				const address = server.address();
+				if (!address || typeof address === "string")
+					throw new Error("Expected HTTP fixture");
+				await sql`update platform.agent_configuration_revisions set configuration=${sql.json({ ...configuration, channels: [...configuration.channels, { kind, bindingReference }] })} where agent_id=${agentId} and revision=1`;
+				const received = await channel().receive(messageIn);
+				if (
+					received.outcome !== "accepted" ||
+					!received.receipt.executionId ||
+					!received.receipt.conversationId
+				)
+					throw new Error("Expected execution");
+				const { receiptId, executionId, conversationId } = received.receipt;
+				const now = () => new Date(instant);
+				const sender = createWecomSenderV1({
+					now,
+					resolveConfiguration: async () => ({
+						...scope,
+						applicationId: "42",
+						credentialVersion: "v1",
+						token: "fixture",
+						encodingAesKey: "fixture",
+					}),
+					revealReply: async (handle) => {
+						expect(handle).toBe(messageIn.replyHandle);
+						return {
+							scope,
+							bindingReference,
+							recipientId: senderId,
+							credentialVersion: "v1",
+							expiresAt: deadline.toISOString(),
+						};
+					},
+					getApplicationAccessToken: async () => "fixture",
+					readActiveResultEvidence: async (target) => ({
+						...target,
+						scope,
+						channelRevision: "channels_1",
+						status: "available",
+						evidenceReference: "controlled-protocol",
+						verifiedAt: "2020-01-01",
+						validUntil: "2099-01-01",
+						maxBytes: 20480,
+						perMinute: 5,
+						perHour: 10,
+					}),
+					fetch: (url, init) =>
+						fetch(
+							`http://127.0.0.1:${address.port}${new URL(String(url)).pathname}`,
+							init,
+						),
+				});
+				const delivery = createWecomDeliveryV1({
+					store,
+					sender,
+					authorization: allowedAuthorization,
+					answerReferences: () => [],
+					now,
+				});
+				expect(await delivery.dispatch()).toBe(true);
+				const notice = await claimSpy.mock.results[0]?.value;
+				if (!notice) throw new Error("Expected notice claim");
+				expect(calls).toEqual([
+					{
+						path: "/cgi-bin/message/send",
+						recipient: senderId,
+						text: expect.stringContaining("任务继续处理"),
+					},
+				]);
+				expect(await delivery.dispatch()).toBe(false);
+				instant = deadline.getTime() + 1;
+				const answer = "原任务的最终结果";
+				await sql`insert into platform.conversation_events(event_id,conversation_id,execution_id,adapter_event_key,sequence,conversation_cursor,event_type,event_payload,event_digest,runtime_cursor,occurred_at,source)
+                values(${senderId},${conversationId},${executionId},${senderId},1,1,'text.delta',${sql.json({ type: "text.delta", text: answer })},${"a".repeat(64)},${senderId},now(),'runtime')`;
+				await completeWecomExecutionFixture(sql, executionId);
+				await Promise.all([delivery.dispatch(), delivery.dispatch()]);
+				await store.finish(notice, "sent");
+				expect(await delivery.dispatch()).toBe(false);
+				expect(calls.map((call) => call.text)).toEqual([
+					expect.stringContaining("任务继续处理"),
+					answer,
+				]);
+				expect(calls[1]).toEqual({
+					path: "/cgi-bin/message/send",
+					recipient: senderId,
+					text: answer,
+				});
+				expect(
+					await sql`select execution_id,delivery_status,stream_status,final_route from platform.wecom_receipts where id=${receiptId}`,
+				).toMatchObject([
+					{
+						execution_id: executionId,
+						delivery_status: outcome,
+						stream_status: "notice_sent",
+						final_route: "active",
+					},
+				]);
+			} finally {
+				claimSpy.mockRestore();
+				await new Promise<void>((resolve, reject) =>
+					server.close((error) => (error ? reject(error) : resolve())),
+				);
+				await sql`update platform.agent_configuration_revisions set configuration=${sql.json(configuration)} where agent_id=${agentId} and revision=1`;
+			}
+		},
+	);
+	it("takes over a closed stream only on the original socket binding and fences subsequent content", async () => {
+		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+		const botId = "fixed-route-provider";
+		const event = {
+			...message,
+			senderId: "socket_takeover",
+			eventId: "socket_takeover",
+			providerId: botId,
+		};
+		await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
+            values (${botId},${message.agentId},${message.bindingReference},'old-holder',1,now()+interval '1 minute','connected')`;
+		const database = {
+			...db,
+			userDirectory: fixtureUserDirectory,
+			identity: fixtureIdentity,
+		};
+		const previous = new PostgresWecomChannelV1({
+			...database,
+			connectionHolderId: "old-holder",
+		});
+		const successor = new PostgresWecomChannelV1({
+			...database,
+			connectionHolderId: "new-holder",
+		});
+		try {
+			const accepted = await channel(previous).receive(event, {
+				botId,
+				holderId: "old-holder",
+				fence: 1,
+			});
+			if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
+				throw new Error("Expected execution");
+			await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
+			await sql`update platform.wecom_connections set holder_id='new-holder',fence=2 where bot_id=${botId}`;
+			expect(await successor.claim()).toBeNull();
+			await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${accepted.receipt.receiptId}`;
+			await sql`update platform.wecom_connections set binding_reference='other_binding' where bot_id=${botId}`;
+			expect(await successor.claim()).toBeNull();
+			await sql`update platform.wecom_connections set binding_reference=${message.bindingReference} where bot_id=${botId}`;
+			const final = await successor.claim();
+			if (!final) throw new Error("Expected successor claim");
+			expect(final).toMatchObject({
+				receiptId: accepted.receipt.receiptId,
+				streamClosed: true,
+				replyHandle: event.replyHandle,
+			});
+			const authority = outboundAuthority(event.senderId, final);
+			expect(await previous.prepare(final, authority, [], "active")).toBe(
+				false,
+			);
+			expect(await successor.prepare(final, authority, [], "active")).toBe(
+				true,
+			);
+			expect(await successor.maySendContent(final)).toBe(true);
+			await sql`update platform.wecom_connections set fence=3 where bot_id=${botId}`;
+			expect(await successor.maySendContent(final)).toBe(false);
+			await successor.finish(final, "unknown");
+			expect(await successor.claim()).toBeNull();
+		} finally {
+			await previous.close();
+			await successor.close();
+		}
+	});
+	it("records natural expiry once and will not reclaim an unfinished result until it is ready", async () => {
+		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+		const senderId = "natural_expiry";
+		const accepted = await channel().receive({
+			...message,
+			senderId,
+			eventId: senderId,
+		});
+		if (accepted.outcome !== "accepted" || !accepted.receipt.executionId)
+			throw new Error("Expected execution");
+		await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${accepted.receipt.receiptId}`;
+		const expired = await store.claim();
+		if (!expired) throw new Error("Expected first expired claim");
+		expect(expired).toMatchObject({
+			receiptId: accepted.receipt.receiptId,
+			streamClosed: true,
+			answerReady: false,
+		});
+		await store.defer(expired, 0);
+		expect(await store.claim()).toBeNull();
+		await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
+		const ready = await store.claim();
+		expect(ready).toMatchObject({
+			receiptId: accepted.receipt.receiptId,
+			streamClosed: true,
+			answerReady: true,
+		});
+		if (ready) await store.finish(ready, "expired");
+	});
+});
 
 describe("WeCom outbound media progress (#3229)", () => {
 	it("claims workspace references and records media progress per file without restarting it", async () => {
@@ -3468,6 +3860,25 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 		expect(claim?.textDeltas).toEqual(["答".repeat(5_000), "案".repeat(5_000)]);
 	});
 
+	it("can claim the original result after a fixed revalidation notice for an active target", async () => {
+		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+		const receipt = await accepted("recover_revalidation_notice");
+		await sql`update platform.wecom_receipts set expires_at=now()+interval '20 seconds' where id=${receipt.receiptId}`;
+		const notice = await store.claim();
+		if (notice?.receiptId !== receipt.receiptId)
+			throw new Error("Expected the original receipt");
+		expect(await store.prepareNotice(notice, "window_notice")).toBe("prepared");
+		await store.finish(notice, "unknown");
+		expect(await store.claim()).toBeNull();
+		await completeWecomExecutionFixture(sql, receipt.executionId);
+		const result = await store.claim();
+		expect(result).toMatchObject({
+			receiptId: receipt.receiptId,
+			replyHandle: notice.replyHandle,
+			streamClosed: true,
+			answerReady: true,
+		});
+	});
 	it("defers a claim during temporary unavailability and prepares a fixed notice without a ready Agent", async () => {
 		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
 		const receipt = await accepted("revalidation_notice_sender");
@@ -3781,6 +4192,68 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 	const reopenFixtureWindow = (executionId: string | null) =>
 		sql`update platform.outbox_items set created_at=statement_timestamp(), available_at=statement_timestamp()+interval '3 seconds'
 			where id=${`conversation:turn:${executionId}`}`;
+	it(
+		"keeps the batch text owner through active final preparation and fences it on /new",
+		mergeTimeout,
+		async () => {
+			await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+			const sender = "batch_owner_active";
+			const c = mergeChannel();
+			const text = await c.receive({
+				...event(sender, "batch_text", { text: "caption", images: 0 }),
+				replyHandle: "original-text",
+			});
+			await reopenFixtureWindow(text.executionId);
+			const attachment = await c.receive({
+				...event(sender, "batch_attachment"),
+				replyHandle: "trailing-image",
+			});
+			expect(attachment.executionId).toBe(text.executionId);
+			const merged = await store.claim();
+			if (!merged || merged.receiptId !== attachment.receiptId)
+				throw new Error("Expected merged attachment receipt");
+			expect(merged.merged).toBe(true);
+			await store.finish(merged, "sent");
+			await sql`update platform.wecom_receipts set expires_at=now()+interval '20 seconds' where id=${text.receiptId}`;
+			const notice = await store.claim();
+			if (!notice || notice.receiptId !== text.receiptId)
+				throw new Error("Expected batch owner notice");
+			expect(
+				await store.prepare(
+					notice,
+					outboundAuthority(sender, notice),
+					[],
+					"window_notice",
+				),
+			).toBe(true);
+			await store.finish(notice, "sent");
+			expect(await store.claim()).toBeNull();
+			await completeWecomExecutionFixture(sql, text.executionId);
+			const final = await store.claim();
+			if (!final || final.receiptId !== text.receiptId)
+				throw new Error("Expected original batch owner");
+			expect(final).toMatchObject({
+				streamClosed: true,
+				replyHandle: "original-text",
+				executionId: text.executionId,
+			});
+			expect(
+				await store.prepare(
+					final,
+					outboundAuthority(sender, final),
+					[],
+					"active",
+				),
+			).toBe(true);
+			expect(await store.maySendContent(final)).toBe(true);
+			await c.receive(event(sender, "batch_new", { text: "/new", images: 0 }));
+			expect(await store.maySendContent(final)).toBe(false);
+			await store.finish(final, "unknown");
+			expect(await store.read(final.receiptId, sender)).toMatchObject({
+				deliveryStatus: "unknown",
+			});
+		},
+	);
 	const remainingWindowMs = async (executionId: string | null) => {
 		const [row] = await sql<{ remaining: number }[]>`
 			select extract(epoch from (available_at - clock_timestamp())) * 1000 as remaining

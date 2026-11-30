@@ -10,6 +10,13 @@ import {
 	randomBytes,
 } from "node:crypto";
 import type { WecomScopeV1, WecomSendPortV1 } from "@agent-infra/platform-core";
+import {
+	type ActiveCapabilityInput,
+	createWecomRateWindowV1,
+	readWecomActiveResultLimitsV1,
+	type WecomActiveResultEvidenceReaderV1,
+	wecomScopeKeyV1,
+} from "./active-result.js";
 import type { WecomConfigurationV1 } from "./index.js";
 export interface WecomReplyRouteV1 {
 	readonly bindingReference: string;
@@ -105,21 +112,6 @@ function parseReplyRoute(value: unknown): WecomReplyRouteV1 {
 function replyKeyId(key: ReturnType<typeof createPublicKey>) {
 	return createHash("sha256")
 		.update(key.export({ type: "spki", format: "der" }))
-		.digest("hex");
-}
-function scopeDigest(scope: WecomScopeV1) {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				scope.agentId,
-				scope.bindingReference,
-				scope.kind,
-				scope.senderId,
-				scope.peerId,
-				scope.conversationType,
-				scope.threadId,
-			]),
-		)
 		.digest("hex");
 }
 export function createWecomReplyEncryptorV1(publicKeyPem: string) {
@@ -303,6 +295,7 @@ type ReplyConfiguration = Omit<
 export function createWecomSenderV1<
 	Configuration extends ReplyConfiguration = WecomConfigurationV1,
 >(options: {
+	readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 	readonly resolveConfiguration: (
 		scope: WecomScopeV1,
 	) => Promise<Configuration | null>;
@@ -315,8 +308,50 @@ export function createWecomSenderV1<
 }): WecomSendPortV1 {
 	// #3229：自建应用与显式机器人回调声明为不支持媒体（工程 Spec §14.2.3）。Core 在交给本 sender
 	// 之前去掉结果文件并在文本中说明，这里只发送文本；不实现 planMedia/sendMedia。
+	const now = options.now ?? (() => new Date());
+	const windows = new Map<string, ReturnType<typeof createWecomRateWindowV1>>();
+	async function activeLimits(input: ActiveCapabilityInput) {
+		if (
+			input.kind !== "text" ||
+			input.scope.kind !== "wecom_app" ||
+			input.scope.conversationType !== "single"
+		)
+			return null;
+		const config = await options.resolveConfiguration(input.scope);
+		const route = await options.revealReply(input.replyHandle);
+		if (
+			config?.kind !== "wecom_app" ||
+			!config.applicationId ||
+			!/^[1-9][0-9]{0,14}$/.test(config.applicationId) ||
+			config.agentId !== input.scope.agentId ||
+			route.websocket ||
+			route.responseUrl ||
+			!route.recipientId ||
+			route.recipientId !== input.scope.senderId ||
+			/[|@]/.test(route.recipientId) ||
+			wecomScopeKeyV1(route.scope) !== wecomScopeKeyV1(input.scope) ||
+			route.bindingReference !== config.bindingReference ||
+			config.bindingReference !== input.scope.bindingReference ||
+			route.credentialVersion !== config.credentialVersion
+		)
+			return null;
+		return readWecomActiveResultLimitsV1(
+			options.readActiveResultEvidence,
+			{
+				scope: route.scope,
+				channelRevision: input.channelRevision,
+				kind: input.kind,
+				credentialVersion: config.credentialVersion,
+				protocol: "wecom/cgi-bin/message/send",
+			},
+			now,
+		);
+	}
 	return {
+		resolveActiveCapability: async (input) =>
+			Boolean(await activeLimits(input).catch(() => null)),
 		async send(input) {
+			const active = input.activeChannelRevision !== undefined;
 			let url: string;
 			let bodies: unknown[];
 			let replyExpiresAt: number;
@@ -331,12 +366,16 @@ export function createWecomSenderV1<
 					resolved.bindingReference !== input.scope.bindingReference ||
 					resolved.agentId !== input.scope.agentId ||
 					resolved.kind !== input.scope.kind ||
-					scopeDigest(route.scope) !== scopeDigest(input.scope) ||
+					wecomScopeKeyV1(route.scope) !== wecomScopeKeyV1(input.scope) ||
 					route.bindingReference !== resolved.bindingReference ||
 					route.credentialVersion !== resolved.credentialVersion ||
 					!Number.isFinite(Date.parse(route.expiresAt)) ||
-					Date.parse(route.expiresAt) <=
-						(options.now?.() ?? new Date()).getTime()
+					(input.activeChannelRevision !== undefined &&
+						!(await activeLimits({
+							...input,
+							channelRevision: input.activeChannelRevision,
+							kind: "text",
+						})))
 				)
 					return "failed";
 				config = resolved;
@@ -377,8 +416,8 @@ export function createWecomSenderV1<
 				return "failed";
 			}
 			for (const [index, body] of bodies.entries()) {
-				if (replyExpiresAt <= (options.now?.() ?? new Date()).getTime())
-					return index > 0 ? "unknown" : "failed";
+				if (!active && replyExpiresAt <= now().getTime())
+					return index > 0 ? "unknown" : "expired_unaccepted";
 				try {
 					const current =
 						index === 0
@@ -405,8 +444,30 @@ export function createWecomSenderV1<
 						if (!(await input.revalidate()))
 							return index > 0 ? "unknown" : "failed";
 					}
-					if (replyExpiresAt <= (options.now?.() ?? new Date()).getTime())
-						return index > 0 ? "unknown" : "failed";
+					if (input.activeChannelRevision !== undefined) {
+						const limits = await activeLimits({
+							...input,
+							channelRevision: input.activeChannelRevision,
+							kind: "text",
+						});
+						const instant = now().getTime();
+						if (
+							!limits ||
+							Buffer.byteLength(input.text) > limits.maxBytes ||
+							!(await input.revalidate())
+						)
+							return index > 0 ? "unknown" : "failed";
+						const key = wecomScopeKeyV1(input.scope);
+						for (const [id, window] of windows)
+							if (window.idle(instant)) windows.delete(id);
+						const window = windows.get(key) ?? createWecomRateWindowV1();
+						if (!window.available(instant, limits.perMinute, limits.perHour))
+							return index > 0 ? "unknown" : "failed";
+						windows.set(key, window);
+						window.take(instant);
+					}
+					if (!active && replyExpiresAt <= now().getTime())
+						return index > 0 ? "unknown" : "expired_unaccepted";
 				} catch {
 					return index > 0 ? "unknown" : "failed";
 				}

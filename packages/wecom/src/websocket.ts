@@ -15,6 +15,13 @@ import {
 	WSReconnectExhaustedError,
 	type WsFrame,
 } from "@wecom/aibot-node-sdk";
+import {
+	type ActiveCapabilityInput,
+	createWecomRateWindowV1,
+	readWecomActiveResultLimitsV1,
+	type WecomActiveResultEvidenceReaderV1,
+	wecomScopeKeyV1,
+} from "./active-result.js";
 import type { WecomReplyRouteV1 } from "./reply.js";
 
 export interface WecomWebSocketConfigurationV1 {
@@ -43,17 +50,6 @@ function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		throw new Error("Invalid WeCom frame");
 	return value as Record<string, unknown>;
-}
-function scopeKey(scope: WecomMessageV1 | WecomReplyRouteV1["scope"]) {
-	return JSON.stringify([
-		scope.agentId,
-		scope.bindingReference,
-		scope.kind,
-		scope.senderId,
-		scope.peerId,
-		scope.conversationType,
-		scope.threadId,
-	]);
 }
 /** 加密媒体的下载材料只在 Worker 内存中短暂存在（工程 Spec §14.2.3）。 */
 function mediaDownload(
@@ -123,39 +119,6 @@ function parseContent(
 			return { content: object(body.text).content };
 	}
 }
-/** #3229：企微官方频率限制（WECOM-text-deployment.md「媒体」）。 */
-const ratePerMinute = 30;
-const ratePerHour = 1000;
-/** 滑动窗口计数：返回一分钟与一小时内都还剩下的额度。 */
-function createRateWindow() {
-	const stamps: number[] = [];
-	const prune = (instant: number) => {
-		while (stamps.length && (stamps[0] ?? 0) <= instant - 3_600_000)
-			stamps.shift();
-	};
-	return {
-		available(instant: number) {
-			prune(instant);
-			const minute = stamps.filter((stamp) => stamp > instant - 60_000).length;
-			return Math.max(
-				0,
-				Math.min(ratePerMinute - minute, ratePerHour - stamps.length),
-			);
-		},
-		take(instant: number) {
-			stamps.push(instant);
-		},
-		/** 归还一次没有用上的占用。 */
-		release(instant: number) {
-			const index = stamps.lastIndexOf(instant);
-			if (index >= 0) stamps.splice(index, 1);
-		},
-		idle(instant: number) {
-			prune(instant);
-			return stamps.length === 0;
-		},
-	};
-}
 /** #3229：单个媒体的读取时限；上传由 SDK 按每帧 ACK 时限与有限重试结束，不提前放弃。 */
 const mediaReadTimeoutMs = 60_000;
 /** #3374：每个会话键排队与处理中的帧数上限（工程 Spec §14.2.4），超出时回复繁忙。 */
@@ -174,6 +137,9 @@ export type WecomWebSocketMediaInputV1 = Parameters<
 };
 /** 长连接回复端口：文本 stream 与 #3229 的媒体被动回复。 */
 export interface WecomWebSocketSenderV1 {
+	resolveActiveCapability: NonNullable<
+		WecomSendPortV1["resolveActiveCapability"]
+	>;
 	send: WecomSendPortV1["send"];
 	/** #3377：覆盖式更新同一条回复（进度帧、排队提示），见 {@link WecomSendPortV1.update}。 */
 	update: NonNullable<WecomSendPortV1["update"]>;
@@ -188,7 +154,8 @@ function providerRejected(error: unknown) {
 		typeof error === "object" &&
 		"errcode" in error &&
 		typeof error.errcode === "number" &&
-		error.errcode !== 0
+		error.errcode !== 0 &&
+		error.errcode !== 6000
 	);
 }
 async function withinDeadline<T>(
@@ -214,6 +181,7 @@ async function withinDeadline<T>(
 /** Transport only. The caller owns durable connection fencing and the shared Core ingress. */
 export function createWecomWebSocketV1(options: {
 	readonly configuration: WecomWebSocketConfigurationV1;
+	readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 	/** Trusted deployment input, never a browser-supplied URL. */
 	readonly endpoint?: string;
 	readonly isCurrent: () => Promise<boolean>;
@@ -276,8 +244,11 @@ export function createWecomWebSocketV1(options: {
 	const sending = new Set<string>();
 	// #3229：企微频率限制。本连接持有者内存中按滑动窗口计数：每个会话的回复合计 30 条/分钟、
 	// 1000 条/小时，每个机器人上传 30 次/分钟、1000 次/小时。规划媒体时占用额度。
-	const uploads = createRateWindow();
-	const conversations = new Map<string, ReturnType<typeof createRateWindow>>();
+	const uploads = createWecomRateWindowV1();
+	const conversations = new Map<
+		string,
+		ReturnType<typeof createWecomRateWindowV1>
+	>();
 	function conversationWindow(scope: WecomScopeV1) {
 		const key = JSON.stringify([scope.conversationType, scope.peerId]);
 		const instant = now().getTime();
@@ -285,7 +256,7 @@ export function createWecomWebSocketV1(options: {
 			if (window.idle(instant)) conversations.delete(other);
 		let window = conversations.get(key);
 		if (!window) {
-			window = createRateWindow();
+			window = createWecomRateWindowV1();
 			conversations.set(key, window);
 		}
 		return window;
@@ -299,10 +270,17 @@ export function createWecomWebSocketV1(options: {
 			readonly scope: WecomScopeV1;
 		}
 	>();
-	function releaseReservation(requestId: string) {
-		const reserved = reservations.get(requestId);
-		if (!reserved) return;
-		reservations.delete(requestId);
+	function releaseReservation(input: {
+		replyHandle: string;
+		scope: WecomScopeV1;
+	}) {
+		const reserved = reservations.get(input.replyHandle);
+		if (
+			!reserved ||
+			wecomScopeKeyV1(reserved.scope) !== wecomScopeKeyV1(input.scope)
+		)
+			return;
+		reservations.delete(input.replyHandle);
 		const conversation = conversationWindow(reserved.scope);
 		for (let index = 0; index < reserved.count; index++) {
 			uploads.release(reserved.instant);
@@ -548,6 +526,7 @@ export function createWecomWebSocketV1(options: {
 	async function currentRoute(
 		input: { readonly scope: WecomScopeV1; readonly replyHandle: string },
 		content?: string,
+		active = false,
 	) {
 		const route = await options.revealReply(input.replyHandle);
 		const ws = route.websocket;
@@ -555,20 +534,35 @@ export function createWecomWebSocketV1(options: {
 			!authenticated ||
 			closed ||
 			!ws ||
-			ws.connectionId !== connectionId ||
+			(!active && ws.connectionId !== connectionId) ||
 			!text(ws.requestId) ||
 			!text(ws.streamId) ||
 			route.bindingReference !== config.bindingReference ||
 			route.credentialVersion !== config.credentialVersion ||
 			route.scope.agentId !== config.agentId ||
 			route.scope.kind !== "wecom_bot" ||
-			scopeKey(route.scope) !== scopeKey(input.scope) ||
+			wecomScopeKeyV1(route.scope) !== wecomScopeKeyV1(input.scope) ||
 			!Number.isFinite(Date.parse(route.expiresAt)) ||
-			Date.parse(route.expiresAt) <= now().getTime() ||
+			(!active && Date.parse(route.expiresAt) <= now().getTime()) ||
 			(content !== undefined && !text(content, 20480))
 		)
 			return null;
 		return { route, ws };
+	}
+	async function activeLimits(input: ActiveCapabilityInput) {
+		const resolved = await currentRoute(input, undefined, true);
+		if (!resolved || !(await current())) return null;
+		return readWecomActiveResultLimitsV1(
+			options.readActiveResultEvidence,
+			{
+				scope: resolved.route.scope,
+				credentialVersion: config.credentialVersion,
+				protocol: "@wecom/aibot-node-sdk@1.0.7",
+				channelRevision: input.channelRevision,
+				kind: input.kind,
+			},
+			now,
+		);
 	}
 	function observe(status: WecomConnectionStatusV1) {
 		try {
@@ -845,8 +839,7 @@ export function createWecomWebSocketV1(options: {
 		client.on(`message.${kind}`, receiveMessageFrame);
 	async function sendText(
 		input: Parameters<WecomSendPortV1["send"]>[0],
-		resolvedRequest: (requestId: string) => void,
-	): Promise<"sent" | "failed" | "unknown"> {
+	): ReturnType<WecomSendPortV1["send"]> {
 		// #2982：stream 回复按企微思考过程样式渲染 `<think>`；带思考的文本不合规时退回只发答案，
 		// 思考过程不会让答案发送失败。
 		const content =
@@ -856,8 +849,7 @@ export function createWecomWebSocketV1(options: {
 		let route: WecomReplyRouteV1;
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
-			const resolved = await currentRoute(input, content);
-			if (resolved) resolvedRequest(resolved.ws.requestId);
+			const resolved = await currentRoute(input, content, true);
 			if (!resolved || sending.has(resolved.ws.requestId) || !(await current()))
 				return "failed";
 			({ route, ws } = resolved);
@@ -866,6 +858,9 @@ export function createWecomWebSocketV1(options: {
 		}
 		if (!authenticated || ws.connectionId !== connectionId || closed)
 			return "failed";
+		if (replied.has(ws.requestId)) return "failed";
+		if (Date.parse(route.expiresAt) <= now().getTime())
+			return "expired_unaccepted";
 		if (!markReplied(ws.requestId, Date.parse(route.expiresAt)))
 			return "failed";
 		sending.add(ws.requestId);
@@ -885,12 +880,13 @@ export function createWecomWebSocketV1(options: {
 					(!input.revalidate || (await input.revalidate())) &&
 					authenticated &&
 					!closed &&
-					ws.connectionId === connectionId &&
-					Date.parse(route.expiresAt) > now().getTime();
+					ws.connectionId === connectionId;
 			} catch {
 				return "failed";
 			}
 			if (!authorized) return "failed";
+			if (Date.parse(route.expiresAt) <= now().getTime())
+				return "expired_unaccepted";
 			conversationWindow(route.scope).take(now().getTime());
 			const ack = await client.replyStream(
 				{ headers: { req_id: ws.requestId } },
@@ -913,15 +909,54 @@ export function createWecomWebSocketV1(options: {
 			sending.delete(ws.requestId);
 		}
 	}
+	async function sendActiveText(
+		input: Parameters<WecomSendPortV1["send"]>[0],
+		channelRevision: string,
+	): ReturnType<WecomSendPortV1["send"]> {
+		try {
+			const limits = await activeLimits({
+				...input,
+				channelRevision,
+				kind: "text",
+			});
+			const window = conversationWindow(input.scope);
+			if (
+				!limits ||
+				!text(input.text, Math.min(20480, limits.maxBytes)) ||
+				!input.revalidate ||
+				!(await input.revalidate()) ||
+				!(await current()) ||
+				!authenticated ||
+				closed ||
+				!window.available(now().getTime(), limits.perMinute, limits.perHour) ||
+				!window.available(now().getTime())
+			)
+				return "failed";
+			window.take(now().getTime());
+		} catch {
+			return "failed";
+		}
+		try {
+			const ack = await client.sendMessage(input.scope.peerId, {
+				msgtype: "markdown",
+				markdown: { content: input.text },
+			});
+			return ack.errcode === 0 ? "sent" : "unknown";
+		} catch (error) {
+			return providerRejected(error) ? "failed" : "unknown";
+		}
+	}
 	const sender: WecomWebSocketSenderV1 = {
+		resolveActiveCapability: async (input) =>
+			Boolean(await activeLimits(input).catch(() => null)),
 		update: (input) => update(input),
 		async send(input) {
-			let requestId: string | undefined;
-			const status = await sendText(input, (id) => {
-				requestId = id;
-			});
-			// 文本没有受理时不会发送媒体，归还规划时为它占用的媒体额度。
-			if (status !== "sent" && requestId) releaseReservation(requestId);
+			const status =
+				input.activeChannelRevision === undefined
+					? await sendText(input)
+					: await sendActiveText(input, input.activeChannelRevision);
+			// 文本未明确受理时，Core 不会发送该回执的媒体。
+			if (status !== "sent") releaseReservation(input);
 			return status;
 		},
 		/**
@@ -930,9 +965,19 @@ export function createWecomWebSocketV1(options: {
 		 */
 		async planMedia(input) {
 			try {
-				const resolved = await currentRoute(input);
+				const active = input.activeChannelRevision !== undefined;
+				const resolved = await currentRoute(input, undefined, active);
 				if (!resolved || !(await current())) return null;
-				releaseReservation(resolved.ws.requestId);
+				releaseReservation(input);
+				const textLimits =
+					input.activeChannelRevision === undefined
+						? null
+						: await activeLimits({
+								...input,
+								channelRevision: input.activeChannelRevision,
+								kind: "text",
+							});
+				if (active && !textLimits) return null;
 				const instant = now().getTime();
 				const conversation = conversationWindow(resolved.route.scope);
 				let room = Math.min(
@@ -940,16 +985,50 @@ export function createWecomWebSocketV1(options: {
 					conversation.available(instant) - 1,
 				);
 				let count = 0;
-				const plans = input.files.map(() => {
-					if (room <= 0) return "rate_limited" as const;
+				const plans: (
+					| "send"
+					| "rate_limited"
+					| "exceeds_limit"
+					| "unsupported_type"
+				)[] = [];
+				for (const file of input.files) {
+					if (textLimits && input.activeChannelRevision !== undefined) {
+						const limits = await activeLimits({
+							...input,
+							channelRevision: input.activeChannelRevision,
+							kind: file.kind,
+						});
+						if (!limits) {
+							plans.push("unsupported_type");
+							continue;
+						}
+						if (file.sizeBytes > limits.maxBytes) {
+							plans.push("exceeds_limit");
+							continue;
+						}
+						if (
+							conversation.available(
+								instant,
+								Math.min(textLimits.perMinute, limits.perMinute),
+								Math.min(textLimits.perHour, limits.perHour),
+							) <= 1
+						) {
+							plans.push("rate_limited");
+							continue;
+						}
+					}
+					if (room <= 0) {
+						plans.push("rate_limited");
+						continue;
+					}
 					room--;
 					count++;
 					uploads.take(instant);
 					conversation.take(instant);
-					return "send" as const;
-				});
+					plans.push("send");
+				}
 				if (count) {
-					reservations.set(resolved.ws.requestId, {
+					reservations.set(input.replyHandle, {
 						instant,
 						count,
 						scope: resolved.route.scope,
@@ -973,6 +1052,7 @@ export function createWecomWebSocketV1(options: {
 		 */
 		async sendMedia(input) {
 			const file = input.file;
+			const active = input.activeChannelRevision !== undefined;
 			if (
 				!["image", "video", "file"].includes(file.kind) ||
 				!text(file.name, 1024) ||
@@ -984,7 +1064,7 @@ export function createWecomWebSocketV1(options: {
 			let route: WecomReplyRouteV1;
 			let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 			try {
-				const resolved = await currentRoute(input);
+				const resolved = await currentRoute(input, undefined, active);
 				if (
 					!resolved ||
 					sending.has(resolved.ws.requestId) ||
@@ -995,19 +1075,32 @@ export function createWecomWebSocketV1(options: {
 			} catch {
 				return "failed";
 			}
-			if (!authenticated || ws.connectionId !== connectionId || closed)
+			if (
+				!authenticated ||
+				(!active && ws.connectionId !== connectionId) ||
+				closed
+			)
 				return "failed";
 			sending.add(ws.requestId);
-			reservations.delete(ws.requestId);
+			reservations.delete(input.replyHandle);
 			const usable = async () => {
 				try {
+					if (input.activeChannelRevision !== undefined) {
+						const limits = await activeLimits({
+							...input,
+							channelRevision: input.activeChannelRevision,
+							kind: file.kind,
+						});
+						if (!limits || file.sizeBytes > limits.maxBytes) return false;
+					}
 					return (
 						(await current()) &&
 						(await input.revalidate()) &&
 						authenticated &&
 						!closed &&
-						ws.connectionId === connectionId &&
-						Date.parse(route.expiresAt) > now().getTime()
+						(active ||
+							(ws.connectionId === connectionId &&
+								Date.parse(route.expiresAt) > now().getTime()))
 					);
 				} catch {
 					return false;
@@ -1034,11 +1127,17 @@ export function createWecomWebSocketV1(options: {
 				// 上传可能耗时：被动回复前再核对一次授权、连接与回复有效期。
 				if (!(await usable())) return "failed";
 				try {
-					const ack = await client.replyMedia(
-						{ headers: { req_id: ws.requestId } },
-						file.kind,
-						mediaId,
-					);
+					const ack = active
+						? await client.sendMediaMessage(
+								route.scope.peerId,
+								file.kind,
+								mediaId,
+							)
+						: await client.replyMedia(
+								{ headers: { req_id: ws.requestId } },
+								file.kind,
+								mediaId,
+							);
 					return ack.errcode === 0 ? "sent" : "unknown";
 				} catch (error) {
 					return providerRejected(error) ? "failed" : "unknown";

@@ -208,6 +208,7 @@ beforeAll(async () => {
 		{ idx: 110, tag: "0110_personal_relay_selection" },
 		{ idx: 111, tag: "0111_wecom_conversation_predecessor" },
 		{ idx: 112, tag: "0112_wecom_batch_input" },
+		{ idx: 113, tag: "0113_wecom_final_route" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
