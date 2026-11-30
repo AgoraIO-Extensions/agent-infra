@@ -5142,6 +5142,13 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
+        },
+        "wecom_content_closed": {
+          "name": "wecom_content_closed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {

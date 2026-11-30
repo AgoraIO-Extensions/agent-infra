@@ -984,6 +984,8 @@ export interface WecomDeliveryClaimV1 {
 	readonly traceId?: string | null;
 }
 export interface WecomDeliveryStorePortV1 {
+	/** Recheck the owning receipt and rotation before each external send. */
+	maySendContent(claim: WecomDeliveryClaimV1): Promise<boolean>;
 	claim(): Promise<WecomDeliveryClaimV1 | null>;
 	/**
 	 * 领取后、外部发送前把回执推进到 `sending`。#3229：同一事务按发送顺序记录本次回复要发送的
@@ -1377,7 +1379,9 @@ export function createWecomDeliveryV1(dependencies: {
 				revalidate: async () => {
 					const latest = await authorizeClaim(claim);
 					return (
-						latest.outcome === "unavailable" || sameAuthority(claim, latest)
+						(latest.outcome === "unavailable" ||
+							sameAuthority(claim, latest)) &&
+						(await dependencies.store.maySendContent(claim))
 					);
 				},
 			});
@@ -1487,7 +1491,8 @@ export function createWecomDeliveryV1(dependencies: {
 			if (!(await dependencies.store.prepare(claim, current.authority, media)))
 				return true;
 			const revalidate = async () =>
-				sameAuthority(claim, await authorizeClaim(claim));
+				sameAuthority(claim, await authorizeClaim(claim)) &&
+				(await dependencies.store.maySendContent(claim));
 			let status: "sent" | "failed" | "unknown";
 			try {
 				status = await dependencies.sender.send({

@@ -31,6 +31,9 @@ export const conversations = platformSchema.table(
 		actorId: text("actor_id").notNull(),
 		channelId: text("channel_id").notNull(),
 		status: conversationStatus("status").notNull(),
+		wecomContentClosed: boolean("wecom_content_closed")
+			.notNull()
+			.default(false),
 		sessionGeneration: bigint("session_generation", {
 			mode: "number",
 		}).notNull(),

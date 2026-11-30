@@ -974,6 +974,68 @@ describe("WeCom outbound media progress (#3229)", () => {
 		await expect(store.progressMedia(claim, 10, "sending")).rejects.toThrow();
 	});
 
+	it.each(["claimed", "sending"] as const)(
+		"closes a completed conversation immediately on /new while the receipt is %s",
+		async (phase) => {
+			const senderId = `closed_${phase}`;
+			const { claim, executionId } = await completedWithResults(
+				senderId,
+				["first", "second"].map((name) => ({
+					fileId: `${senderId}-${name}`,
+					name: `${name}.pdf`,
+					recordReference: null,
+					eventReference: null,
+				})),
+			);
+			const media = (claim.media ?? []).map((file) => ({
+				...file,
+				kind: "file" as const,
+			}));
+			const authority = outboundAuthority(senderId, claim);
+			if (phase === "sending") {
+				expect(await store.prepare(claim, authority, media)).toBe(true);
+				expect(await store.progressMedia(claim, 0, "sending")).toBe(true);
+				expect(await store.maySendContent(claim)).toBe(true);
+			}
+			const rotation = await channel().receive({
+				...message,
+				senderId,
+				eventId: `${senderId}_new`,
+				text: "/new",
+			});
+			expect(rotation).toMatchObject({
+				outcome: "accepted",
+				receipt: { status: "new_conversation" },
+			});
+			expect(await store.maySendContent(claim)).toBe(false);
+			expect(
+				await store.progressSnapshot({
+					...claim,
+					executionId,
+					acceptedAt: "",
+					revision: "",
+				}),
+			).toBeNull();
+			if (phase === "claimed") {
+				expect(await store.prepare(claim, authority, media)).toBe(false);
+				expect(await store.prepareNotice(claim)).toBe("stale");
+				expect(await store.read(claim.receiptId, senderId)).toMatchObject({
+					deliveryStatus: "cancelled",
+				});
+			} else {
+				expect(await store.progressMedia(claim, 1, "sending")).toBe(false);
+				expect(await store.progressMedia(claim, 0, "sent")).toBe(true);
+				await store.finish(claim, "unknown");
+				expect(
+					(await mediaRows(claim.receiptId)).map((row) => row.status),
+				).toEqual(["sent", "failed"]);
+			}
+			expect(
+				await sql`select status from platform.conversation_executions where execution_id=${executionId}`,
+			).toEqual([{ status: "completed" }]);
+		},
+	);
+
 	it("keeps started media unconfirmed and never sends the rest after a crash (#3229 AC-3)", async () => {
 		const { claim } = await completedWithResults("outbound_crash", [
 			{
