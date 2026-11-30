@@ -307,6 +307,7 @@ export interface PlatformApiAssemblyInput {
 	readonly wecomCredentialEncryptionKeys?: unknown;
 	readonly wecomApplicationSetup?: {
 		readonly publicOrigin: string;
+		readonly agentIds?: readonly string[];
 		readonly callbackKeys: WecomCallbackKeysV1;
 		readonly replyEncryptionPublicKeyPem: string;
 	};
