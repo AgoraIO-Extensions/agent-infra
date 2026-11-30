@@ -448,27 +448,31 @@ export async function cancelConversationWaitingTasks(
 		order by task_wait_order, execution_id
 	`;
 	for (const { execution_id: executionId } of waiting) {
-		await transaction.savepoint(async (savepoint) => {
-			const outbox = await lockOutbox(
-				savepoint,
-				`conversation:turn:${executionId}`,
-				conversationId,
-			);
-			const conversation = await lockConversation(savepoint, conversationId);
-			const execution = await lockExecution(
-				savepoint,
-				conversationId,
-				executionId,
-			);
-			if (!outbox || !conversation || execution?.status !== "waiting") return;
-			await finishWaitingTask(
-				savepoint,
-				{ outbox, conversation, execution },
-				"cancelled",
-				"TASK_CANCELLED",
-				workerId,
-			);
-		});
+		try {
+			await transaction.savepoint(async (savepoint) => {
+				const outbox = await lockOutbox(
+					savepoint,
+					`conversation:turn:${executionId}`,
+					conversationId,
+				);
+				const conversation = await lockConversation(savepoint, conversationId);
+				const execution = await lockExecution(
+					savepoint,
+					conversationId,
+					executionId,
+				);
+				if (!outbox || !conversation || execution?.status !== "waiting") return;
+				await finishWaitingTask(
+					savepoint,
+					{ outbox, conversation, execution },
+					"cancelled",
+					"TASK_CANCELLED",
+					workerId,
+				);
+			});
+		} catch (error) {
+			if (!(error instanceof StaleDispatchLease)) throw error;
+		}
 	}
 }
 
