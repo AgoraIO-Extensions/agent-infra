@@ -378,6 +378,16 @@ test("a protected deploy dispatches one prepare run and writes three GHCR manife
 	});
 });
 
+test("the automatic mirror binds its attempt when GitHub reports a later attempt creation time", async (t) => {
+	const f = fixture(t);
+	f.replies.set("actions/runs/81/attempts/1", {
+		...f.mirror,
+		created_at: at(3, 1),
+	});
+	await f.execute();
+	assert.equal(JSON.parse(readFileSync(f.output)).source.sha, sha);
+});
+
 test("a changed Browser declaration dispatches a new Prepare and binds its parent receipt", async (t) => {
 	const x = fixture(t);
 	x.previousPrepare();
@@ -809,7 +819,10 @@ test("dispatches one bound mirror fallback when workflow_run is missing", async 
 		5,
 	);
 	f.manualMirrors.push(manual);
-	f.replies.set("actions/runs/82/attempts/1", manual);
+	f.replies.set("actions/runs/82/attempts/1", {
+		...manual,
+		created_at: at(5, 1),
+	});
 	f.replies.set(
 		"actions/runs/82/attempts/1/jobs?per_page=100",
 		f.jobs([
@@ -1036,6 +1049,23 @@ for (const [label, change, error] of [
 			f.mirrorJob.name = "mirror preview 71 attempt 2";
 		},
 		/PREVIEW_MIRROR_JOB_INVALID/,
+	],
+	[
+		"mirror attempt starting before its run was created",
+		(f) => {
+			f.replies.set("actions/runs/81/attempts/1", {
+				...f.mirror,
+				run_started_at: at(2, 59),
+			});
+		},
+		/PREVIEW_MIRROR_JOB_INVALID/,
+	],
+	[
+		"mirror attempt metadata for a different run",
+		(f) => {
+			f.replies.set("actions/runs/81/attempts/1", { ...f.mirror, id: 82 });
+		},
+		/PREVIEW_MIRROR_UNTRUSTED/,
 	],
 	[
 		"wrong mirror attempt artifact",
