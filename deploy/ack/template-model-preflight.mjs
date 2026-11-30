@@ -368,6 +368,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 				ports: [{ containerPort: 3003, protocol: "TCP" }],
 				resources: structuredClone(controlResources(job)),
 				securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] }, readOnlyRootFilesystem: true },
+				startupProbe: { httpGet: { path: "/healthz", port: 3003 }, failureThreshold: Math.ceil(job.podReadyTimeoutSeconds / 5) + 1, periodSeconds: 5 },
 				readinessProbe: { httpGet: { path: "/healthz", port: 3003 }, initialDelaySeconds: 2, periodSeconds: 3 },
 				env: [
 					{ name: "PORT", value: "3003" },
