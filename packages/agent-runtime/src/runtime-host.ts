@@ -2528,7 +2528,7 @@ export class RuntimeHost {
 	acknowledgeEventsV3(value: RuntimeEventAckRequestV3, verification: unknown) {
 		return this.trustedHost().acknowledgeEvents(value, verification);
 	}
-	/** A cold companion can admit its first prompt after the submit grant expires.
+	/** A cold companion can admit its first prompt after expiry or receipt recovery.
 	 * Wait for the Worker's signed renewal before releasing the first request. */
 	async authorizeInitialModelAction(
 		action: RuntimeExternalActionAuthorization,
@@ -2538,7 +2538,10 @@ export class RuntimeHost {
 		if (
 			action.kind === "model" &&
 			this.executionKeys.has(action.executionId) &&
-			this.options.store.isOriginalAuthorityExpired(action.executionId, now())
+			this.options.store.canAwaitOriginalAuthorityRenewal(
+				action.executionId,
+				now(),
+			)
 		) {
 			const signal = AbortSignal.any([
 				this.lifetime.signal,
