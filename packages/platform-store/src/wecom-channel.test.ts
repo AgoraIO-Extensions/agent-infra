@@ -4572,7 +4572,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				event(sender, "merge_text_first", { text: "先发文字", images: 0 }),
 			);
 			expect(await windowOf(textFirst.executionId)).toBe(true);
-			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute' where id=${`conversation:turn:${textFirst.executionId}`}`;
+			await reopenFixtureWindow(textFirst.executionId);
 			const followUp = await mergeChannel().receive(
 				event(sender, "merge_text_first_image", { busy: true }),
 			);
@@ -4608,11 +4608,14 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			expect(await windowOf(alice.executionId)).toBe(true);
 			await completeWecomExecutionFixture(sql, alice.executionId);
 			await completeWecomExecutionFixture(sql, bob.executionId);
-			// 没有合并能力的授权（自建应用、Web 等）不开窗：只含附件的消息立即可认领。
+			// 未启用合并的授权使用原受理时刻，无静默延迟。
 			const plain = await mergeChannel(allowedAuthorization).receive(
 				event("merge_plain", "merge_plain_image"),
 			);
-			expect(await windowOf(plain.executionId)).toBe(false);
+			expect(
+				await sql`select available_at=created_at as immediate from platform.outbox_items
+					where id=${`conversation:turn:${plain.executionId}`}`,
+			).toEqual([{ immediate: true }]);
 			await completeWecomExecutionFixture(sql, plain.executionId);
 		},
 	);
