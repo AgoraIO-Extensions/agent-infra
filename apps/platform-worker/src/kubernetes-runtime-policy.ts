@@ -557,7 +557,9 @@ export function createKubernetesWorkloadPolicyHelpersV1(dependencies: {
 			serviceAccountName: workloadResourceNameV1(value.agentId),
 			...(policy.sigCoreSdkTrialImage ? { restartPolicy: "Always" } : {}),
 			automountServiceAccountToken: false,
-			...workloadImagePullSpecV1(policy.imagePullSecretName),
+			...workloadImagePullSpecV1(
+				policy.sigCoreSdkTrialImage ? undefined : policy.imagePullSecretName,
+			),
 			...agentWorkloadPodPlacementV1(placement),
 			securityContext: agentPodSecurityContext(),
 			containers: [

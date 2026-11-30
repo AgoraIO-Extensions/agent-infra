@@ -647,6 +647,7 @@ async function prepareCoreSdkSession(
 	} as const;
 	const policy = {
 		...f.options.policy,
+		imagePullSecretName: trial ? "ack-ghcr-pull" : undefined,
 		nativeEgress: {
 			mode: "public-web" as const,
 			protectedNetworks: nativeEgressFixture().protectedNetworks,
@@ -709,11 +710,23 @@ async function prepareCoreSdkSession(
 			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
 		},
 	};
-	if (browser) {
-		const resourceFor = createSessionSandboxResourceInputResolverV1(
-			{ policy, templateModelBindings: [projection.standardTemplateBinding!] },
-			{ serviceToken: sessionSandboxDeploymentTokenFixture },
+	const resourceFor = createSessionSandboxResourceInputResolverV1(
+		{ policy, templateModelBindings: [projection.standardTemplateBinding!] },
+		{ serviceToken: sessionSandboxDeploymentTokenFixture },
+	);
+	if (trial) {
+		const allocation = await resourceFor(
+			claim.sandbox,
+			claim.policy,
+			validateAgentWorkloadDesiredV1(deployment),
+			projection,
+			"running",
+			1,
+			1,
 		);
+		expect(allocation.imagePullSecretName).toBeUndefined();
+	}
+	if (browser) {
 		const {
 			principal: _principal,
 			channelId: _channel,
@@ -774,6 +787,7 @@ async function prepareCoreSdkSession(
 		const sandbox = f.resources.get(`Sandbox/${name}`) as KubernetesObject & {
 			spec: { podTemplate: V1Pod };
 		};
+		expect(sandbox.spec.podTemplate.spec?.imagePullSecrets ?? []).toEqual([]);
 		corePort = sandbox.spec.podTemplate.spec?.containers[0]?.ports?.[0];
 		if (!corePort) throw new Error("Missing RuntimeHost port");
 		// The Sandbox CRD defaults ContainerPort.protocol on API readback.
@@ -883,6 +897,7 @@ async function prepareCoreSdkSession(
 	if (trial) {
 		const spec = agentSet.spec?.template.spec;
 		if (!spec) throw new Error("Missing candidate Pod template");
+		expect(spec.imagePullSecrets ?? []).toEqual([]);
 		expect(spec.containers).toHaveLength(2);
 		expect(spec.volumes?.some((v) => v.persistentVolumeClaim)).toBe(false);
 		expect(spec.volumes).toContainEqual({ name: "data", emptyDir: {} });
@@ -1179,6 +1194,7 @@ async function prepareCoreSdkSession(
 			...businessOptions.workload,
 			policy: {
 				...policy,
+				imagePullSecretName: undefined,
 				sigCoreSdkTrialImage: undefined,
 				sigCoreRetainedSdkImage: `${policy.imageRepository}@${deployment.imageDigest}`,
 			},

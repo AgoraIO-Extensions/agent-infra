@@ -33,6 +33,7 @@ import {
 	ownerLabel,
 	quantityRatio,
 	revisionLabel,
+	workloadImagePullSpecV1,
 	workloadResourceNameV1,
 } from "./kubernetes-runtime-comparison.js";
 import {
@@ -362,9 +363,9 @@ export function createKubernetesPodValidationV1(dependencies: {
 			!hasSameStructure(pod?.securityContext, agentPodSecurityContext()) ||
 			!hasSameStructure(
 				pod?.imagePullSecrets ?? [],
-				policy.imagePullSecretName
-					? [{ name: policy.imagePullSecretName }]
-					: [],
+				workloadImagePullSpecV1(
+					policy.sigCoreSdkTrialImage ? undefined : policy.imagePullSecretName,
+				).imagePullSecrets ?? [],
 			) ||
 			(pod?.initContainers?.length ?? 0) > 0 ||
 			(pod?.ephemeralContainers?.length ?? 0) > 0 ||
@@ -541,9 +542,9 @@ export function createKubernetesPodValidationV1(dependencies: {
 			hasDriftedPodSpec(value, pod, undefined, record) ||
 			!hasSameStructure(
 				pod?.imagePullSecrets ?? [],
-				policy.imagePullSecretName
-					? [{ name: policy.imagePullSecretName }]
-					: [],
+				workloadImagePullSpecV1(
+					policy.sigCoreSdkTrialImage ? undefined : policy.imagePullSecretName,
+				).imagePullSecrets ?? [],
 			) ||
 			!acceptsAdoptedAgentWorkloadPlacementV1(
 				policy.agentWorkloadPlacement,
