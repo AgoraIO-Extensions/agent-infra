@@ -376,6 +376,7 @@ export class PostgresConversationExecutionTransactionV1
 	readonly #client: ReturnType<typeof postgres> | undefined;
 	readonly #existingTransaction: Transaction | undefined;
 	readonly #wecomBatchAuthority?: WecomAuthorityV1;
+	readonly #wecomReceivedText?: string;
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
 	readonly #readRequestedModelDisplayName:
 		| RequestedModelDisplayNameResolverV1
@@ -389,6 +390,7 @@ export class PostgresConversationExecutionTransactionV1
 			| {
 					readonly transaction: Transaction;
 					readonly wecomBatchAuthority?: WecomAuthorityV1;
+					readonly wecomReceivedText?: string;
 					readonly relayDirectory?: PersonalRelayDirectoryReader;
 					readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 					readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
@@ -410,6 +412,7 @@ export class PostgresConversationExecutionTransactionV1
 			bindConversationExecutionSignalV1(options.transaction, options.signal);
 			this.#existingTransaction = options.transaction;
 			this.#wecomBatchAuthority = options.wecomBatchAuthority;
+			this.#wecomReceivedText = options.wecomReceivedText;
 			return;
 		}
 		try {
@@ -1788,7 +1791,7 @@ export class PostgresConversationExecutionTransactionV1
 					state.activeExecution?.attachmentMerge?.boundary === "close")
 					? 0
 					: conversationMergeWindowMsV1(
-							plan.message.text,
+							this.#wecomReceivedText ?? plan.message.text,
 							request.command.attachments?.length ?? 0,
 							state.activeExecution?.attachmentMerge?.hasText,
 						);

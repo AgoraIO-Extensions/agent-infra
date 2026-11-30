@@ -264,6 +264,7 @@ export interface WecomAcceptancePlanV1 {
 export interface WecomConversationMappingV1 {
 	/** 当前轮次对应的 Conversation 创建幂等键。 */
 	readonly conversationKey: string;
+	readonly previousMediaRejection?: WecomMediaRejectionV1;
 	/** `/new`：把该映射的轮次加一，之后的消息进入新的 Conversation。 */
 	startNewConversation(): Promise<void>;
 	getBusyMode?(): Promise<WecomBusyModeV1>;
@@ -700,7 +701,10 @@ export function createWecomChannelV1(dependencies: {
 						schemaVersion: 1,
 						command: "message",
 						conversationId,
-						text: message.text,
+						text:
+							message.text && mapping.previousMediaRejection
+								? `${message.text}\n\n[平台提示：先前附件接收失败。最近一次原因：${wecomMediaRejectionTextV1(mapping.previousMediaRejection)}。]`
+								: message.text,
 						idempotencyKey: eventKey,
 						requestId: eventKey,
 						traceId: eventKey,

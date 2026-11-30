@@ -39,6 +39,7 @@ export const wecomReceipts = platformSchema.table(
 		connectionFence: bigint("connection_fence", { mode: "number" }),
 		connectionAuthorizationFact: jsonb("connection_authorization_fact"),
 		// #3227：入站媒体拒绝的原因与生效上限；不保存下载地址、aeskey 或媒体内容。
+		pendingMediaHintKey: text("pending_media_hint_key"),
 		mediaRejectionReason: text("media_rejection_reason"),
 		mediaRejectionMaxBytes: bigint("media_rejection_max_bytes", {
 			mode: "number",
@@ -63,6 +64,9 @@ export const wecomReceipts = platformSchema.table(
 			"wecom_media_rejection",
 			sql`(${table.acceptanceStatus} = 'media_rejected') = (${table.mediaRejectionReason} is not null) and (${table.mediaRejectionReason} is null or ${table.mediaRejectionReason} in ('unsupported_channel','unsupported_type','too_large','expired','failed')) and (${table.mediaRejectionReason} is not distinct from 'too_large') = (${table.mediaRejectionMaxBytes} is not null) and (${table.mediaRejectionMaxBytes} is null or ${table.mediaRejectionMaxBytes} between 1 and 9007199254740991)`,
 		),
+		uniqueIndex("wecom_pending_media_hint")
+			.on(table.pendingMediaHintKey)
+			.where(sql`${table.pendingMediaHintKey} is not null`),
 		check("wecom_stream_frame_seq", sql`${table.streamFrameSeq} >= 0`),
 		check(
 			"wecom_delivery_status",

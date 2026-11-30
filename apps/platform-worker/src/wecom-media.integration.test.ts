@@ -1022,6 +1022,41 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 			await completeWecomExecutionFixture(sql, question.receipt.executionId);
 	});
 
+	it.each(["new", "busy", "expiry", "authorization"] as const)(
+		"keeps a rejected media hint inside its original %s boundary",
+		async (boundary) => {
+			const sender = {
+				...base,
+				senderId: `hint-${boundary}`,
+				peerId: `hint-${boundary}`,
+			};
+			const failure = await receiveMerged({
+				...sender,
+				eventId: `failure-${boundary}`,
+				media: [{ kind: "file", name: "untrusted name" }],
+			});
+			expect(failure.status).toBe("media_rejected");
+			if (boundary === "new" || boundary === "busy") {
+				await receiveMerged({
+					...sender,
+					eventId: `command-${boundary}`,
+					text: boundary === "new" ? "/new" : "/busy",
+				});
+			} else if (boundary === "expiry") {
+				await sql`update platform.wecom_receipts set created_at=clock_timestamp()-interval '1 second' where id=${failure.receiptId}`;
+			} else {
+				await sql`update platform.wecom_receipts set channel_revision='previous-revision' where id=${failure.receiptId}`;
+			}
+			const question = await receiveMerged({
+				...sender,
+				eventId: `question-${boundary}`,
+				text: "只处理正文",
+			});
+			const turn = await turnInput(question.executionId);
+			expect(turn.messages.map((row) => row.text)).toEqual(["只处理正文"]);
+			expect(turn.files).toEqual([]);
+		},
+	);
 	it("AC-3: a later media failure releases the attachments already written", async () => {
 		const failing = serve(png);
 		served.set(failing.url, () => new Response("error", { status: 500 }));
@@ -1036,6 +1071,29 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 			],
 		});
 		expect(rejected).toMatchObject({ status: "media_rejected" });
+		const followup = {
+			...base,
+			senderId: "partial_sender",
+			peerId: "partial_sender",
+			eventId: "partial-question",
+			text: "请继续处理正文",
+		};
+		const question = await receiveMerged(followup);
+		expect(await receiveMerged(followup)).toMatchObject({
+			receiptId: question.receiptId,
+		});
+		const next = await receiveMerged({
+			...followup,
+			eventId: "partial-next",
+			text: "下一条",
+		});
+		const firstTurn = await turnInput(question.executionId);
+		const nextTurn = await turnInput(next.executionId);
+		expect(firstTurn.messages[0]?.text).toBe(
+			"请继续处理正文\n\n[平台提示：先前附件接收失败。最近一次原因：文件接收失败，未发送给 Agent，请重新发送。]",
+		);
+		expect(nextTurn.messages.at(-1)?.text).toBe("下一条");
+		expect(firstTurn.files).toEqual([]);
 		expect(await orphans()).toEqual([]);
 		expect(
 			await sql`select record->>'status' as status from platform.files

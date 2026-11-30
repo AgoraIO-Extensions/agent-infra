@@ -1,5 +1,5 @@
 {
-  "id": "9022967b-6005-46dd-8fbb-e47a3c60aae5",
+  "id": "8ecb097a-6907-4292-bf10-f6d3b055373a",
   "prevId": "75b8d8e0-de95-48c1-aff1-fa69c7da99df",
   "version": "7",
   "dialect": "postgresql",
@@ -4828,18 +4828,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "batch_position": {
-          "name": "batch_position",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "batch_attachments": {
-          "name": "batch_attachments",
-          "type": "text[]",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -4856,6 +4844,18 @@
         "failure_code": {
           "name": "failure_code",
           "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "batch_position": {
+          "name": "batch_position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "batch_attachments": {
+          "name": "batch_attachments",
+          "type": "text[]",
           "primaryKey": false,
           "notNull": false
         }
@@ -10529,6 +10529,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "pending_media_hint_key": {
+          "name": "pending_media_hint_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "media_rejection_reason": {
           "name": "media_rejection_reason",
           "type": "text",
@@ -10562,6 +10568,22 @@
         }
       },
       "indexes": {
+        "wecom_pending_media_hint": {
+          "name": "wecom_pending_media_hint",
+          "columns": [
+            {
+              "expression": "pending_media_hint_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"platform\".\"wecom_receipts\".\"pending_media_hint_key\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "wecom_delivery_pending": {
           "name": "wecom_delivery_pending",
           "columns": [

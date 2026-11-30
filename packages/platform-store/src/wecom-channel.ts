@@ -6,6 +6,7 @@ import {
 import type { SessionSandboxReserveConfigurationV1 } from "@agent-infra/platform-core";
 import {
 	ConversationExecutionError,
+	conversationAttachmentMergeWindowMsV1,
 	createConversationExecutionUseCaseV1,
 	createWecomAuthorizationV1,
 	isWecomMediaRejectionV1,
@@ -183,7 +184,9 @@ function receipt(row: Row) {
 	};
 }
 /** #3227：媒体拒绝回执的原因；数据库约束之外再校验一次，不认识的值按接收失败说明。 */
-function mediaRejection(row: Row): WecomMediaRejectionV1 {
+function readMediaRejection(
+	row: Pick<Row, "media_rejection_reason" | "media_rejection_max_bytes">,
+): WecomMediaRejectionV1 {
 	const value = {
 		reason: row.media_rejection_reason,
 		maxBytes:
@@ -711,6 +714,7 @@ export class PostgresWecomChannelV1
 						transaction: new PostgresConversationExecutionTransactionV1({
 							transaction: business,
 							wecomBatchAuthority: plan.authority,
+							wecomReceivedText: plan.message.text,
 							relayDirectory: this.#relayDirectory,
 							sessionSandboxReserves: this.#sessionSandboxReserves,
 							userDirectory: this.#userDirectory,
@@ -872,6 +876,23 @@ export class PostgresWecomChannelV1
 			try {
 				await sql.savepoint(async (business) => {
 					const rotation = await lockMapping(business);
+					const mappingKey = wecomConversationKeyForRotationV1(
+						plan.conversationKey,
+						rotation,
+					);
+					const [priorRejection] = await run(business<
+						(Pick<
+							Row,
+							"media_rejection_reason" | "media_rejection_max_bytes"
+						> & { id: string; eligible: boolean })[]
+					>`
+						select r.id,r.media_rejection_reason,r.media_rejection_max_bytes,
+							(r.created_at + ${conversationAttachmentMergeWindowMsV1}::int * interval '1 millisecond' > clock_timestamp()
+							and r.expires_at>clock_timestamp() and r.actor_id=${plan.authority.actor.actorId}
+							and r.authorization_revision=${plan.authority.actor.authorizationRevision}
+							and r.channel_revision=${plan.authority.channelRevision} and r.task_boundary=${business.json(boundary as unknown as postgres.JSONValue)}
+							and r.connection_authorization_fact is not distinct from ${plan.authority.connectionAuthorizationFact ? business.json(plan.authority.connectionAuthorizationFact as unknown as postgres.JSONValue) : null}::jsonb) as eligible
+						from platform.wecom_receipts r where r.pending_media_hint_key=${mappingKey}`);
 					let rotated = false;
 					const getBusyMode = async () => {
 						const [row] = await run(
@@ -896,10 +917,13 @@ export class PostgresWecomChannelV1
 					const executionResult = await awaitTaskAuthorizationDependencyV1(
 						() =>
 							execute(conversationUseCase(business), {
-								conversationKey: wecomConversationKeyForRotationV1(
-									plan.conversationKey,
-									rotation,
-								),
+								conversationKey: mappingKey,
+								...(priorRejection?.eligible
+									? {
+											previousMediaRejection:
+												readMediaRejection(priorRejection),
+										}
+									: {}),
 								startNewConversation: async () => {
 									if (rotated) throw new TaskAuthorizationStoreError();
 									rotated = true;
@@ -1044,9 +1068,21 @@ export class PostgresWecomChannelV1
 					};
 					const accepted = acceptedResult;
 					if (!accepted) throw new TaskAuthorizationStoreError();
+					if (
+						priorRejection &&
+						(!priorRejection.eligible ||
+							mediaRejection ||
+							accepted.status === "new_conversation" ||
+							accepted.status === "busy_mode" ||
+							(accepted.status === "accepted" && plan.message.text))
+					) {
+						await run(
+							business`update platform.wecom_receipts set pending_media_hint_key=null where id=${priorRejection.id}`,
+						);
+					}
 					// 回执只保存拒绝原因与上限，不保存下载地址、aeskey 或媒体内容。
-					await run(business`insert into platform.wecom_receipts (id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,connection_authorization_fact,acceptance_status,busy_mode,busy_command,conversation_id,execution_id,reply_handle,expires_at,created_at,updated_at,connection_bot_id,connection_fence,media_rejection_reason,media_rejection_max_bytes)
-    values (${plan.eventKey},${plan.requestDigest},${business.json(scope)},${plan.authority.actor.actorId},${business.json(parseTaskAuthorizationBoundaryV1(plan.authority.actor.taskBoundary) as unknown as postgres.JSONValue)},${plan.authority.channelRevision},${plan.authority.actor.authorizationRevision},${plan.authority.connectionAuthorizationFact ? business.json(plan.authority.connectionAuthorizationFact as unknown as postgres.JSONValue) : null},${accepted.status},${accepted.busyMode ?? null},${accepted.busyCommand ?? null},${accepted.conversationId},${accepted.executionId},${plan.message.replyHandle},${new Date(plan.message.replyExpiresAt)},now(),now(),${plan.connectionFence?.botId ?? null},${plan.connectionFence?.fence ?? null},${mediaRejection?.reason ?? null},${mediaRejection?.maxBytes ?? null})`);
+					await run(business`insert into platform.wecom_receipts (id,request_digest,scope,actor_id,task_boundary,channel_revision,authorization_revision,connection_authorization_fact,acceptance_status,busy_mode,busy_command,conversation_id,execution_id,reply_handle,expires_at,created_at,updated_at,connection_bot_id,connection_fence,media_rejection_reason,media_rejection_max_bytes,pending_media_hint_key)
+    values (${plan.eventKey},${plan.requestDigest},${business.json(scope)},${plan.authority.actor.actorId},${business.json(parseTaskAuthorizationBoundaryV1(plan.authority.actor.taskBoundary) as unknown as postgres.JSONValue)},${plan.authority.channelRevision},${plan.authority.actor.authorizationRevision},${plan.authority.connectionAuthorizationFact ? business.json(plan.authority.connectionAuthorizationFact as unknown as postgres.JSONValue) : null},${accepted.status},${accepted.busyMode ?? null},${accepted.busyCommand ?? null},${accepted.conversationId},${accepted.executionId},${plan.message.replyHandle},${new Date(plan.message.replyExpiresAt)},now(),now(),${plan.connectionFence?.botId ?? null},${plan.connectionFence?.fence ?? null},${mediaRejection?.reason ?? null},${mediaRejection?.maxBytes ?? null},${mediaRejection ? mappingKey : null})`);
 					await audit(
 						business,
 						plan.eventKey,
@@ -1342,7 +1378,7 @@ export class PostgresWecomChannelV1
 					? { busyCommand: row.busy_command as "query" | "set" | "invalid" }
 					: {}),
 				...(row.acceptance_status === "media_rejected"
-					? { mediaRejection: mediaRejection(row) }
+					? { mediaRejection: readMediaRejection(row) }
 					: {}),
 				executionStatus: row.execution_status,
 				answerReady: row.answer_ready,
