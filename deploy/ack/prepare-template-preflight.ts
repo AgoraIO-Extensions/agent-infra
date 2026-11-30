@@ -8,7 +8,17 @@ import { privateBytes, privateJson } from "./private-input.ts";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { assertAcsTemplatePreflightJob, readTemplateServiceToken, validateTemplatePreflightJob } from "./template-model-preflight.mjs";
 
-export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string }, renderedManifest?: string) {
+const cacheIdPattern = /^imc-[a-z0-9]+$/u;
+
+export function cacheIdForTemplatePreflight(receipt: any, sourceSha: string, imageReference: string) {
+	assert(receipt?.schemaVersion === 1 && receipt.kind === "ack-image-cache" && receipt.status === "ready" && receipt.sourceSha === sourceSha && receipt.platform === "linux/amd64", "PREFLIGHT_CACHE_SOURCE_MISMATCH");
+	assert(Array.isArray(receipt.caches), "PREFLIGHT_CACHE_NOT_READY");
+	const matches = receipt.caches.filter((cache: any) => Array.isArray(cache?.images) && cache.images.length === 1 && cache.images[0] === imageReference && cacheIdPattern.test(cache.id ?? ""));
+	assert(matches.length === 1, "PREFLIGHT_CACHE_NOT_READY");
+	return matches[0].id;
+}
+
+export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string }, renderedManifest?: string, cacheReceiptFile?: string) {
 	assert(/^[a-f0-9]{40}$/u.test(sourceSha) && isAbsolute(worktree) && isAbsolute(evidenceDirectory) && isAbsolute(kubeconfig));
 	assert([worktree, evidenceDirectory, kubeconfig].every((value) => !/[\r\n\0]/u.test(value)));
 	const stat = await lstat(evidenceDirectory);
@@ -21,6 +31,7 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 	const manifest = await privateJson(manifestFile);
 	const bootstrap = bootstrapFile === undefined ? undefined : await privateJson(bootstrapFile);
 	const trusted = trial && await privateJson(trial.trustedTrialTarget);
+	const cacheReceipt = cacheReceiptFile === undefined ? undefined : await privateJson(cacheReceiptFile);
 	const acs = renderedManifest === undefined ? undefined : renderedCodexAcsPlacementV1(renderedManifest, namespace);
 	if (acs) assert(bootstrap && !trial, "PREFLIGHT_TARGET_INVALID");
 	const count = trial || acs ? 1 : 4;
@@ -33,6 +44,7 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 	for (const file of list.jobs) {
 		assert(typeof file === "string" && isAbsolute(file) && !/[\r\n\0]/u.test(file));
 		const job = validateTemplatePreflightJob(await privateJson(file));
+		assert(job.imageCacheId === undefined, "PREFLIGHT_CACHE_INPUT_INVALID");
 		if (bootstrap !== undefined) {
 			assert(job.validationContext && job.validationContext.sourceCommit === sourceSha &&
 				job.validationContext.namespace === namespace && bootstrap.namespace === namespace &&
@@ -50,11 +62,16 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 		assert(!seen.has(job.templateId) && job.sourceCommit === sourceSha && job.kubeconfig === kubeconfig && job.namespace === namespace && image &&
 			job.driver === drivers[job.templateId as keyof typeof drivers] && job.protocol === (job.templateId === "codex" ? "openai-responses-v1" : "anthropic-messages-v1") &&
 			job.imageReference === `${image.repository}@${image.digest}` && job.imageDigest === image.digest, "PREFLIGHT_JOB_BINDING_INVALID");
-		await readTemplateServiceToken(job);
+		const isCodexTrial = trial !== undefined && job.templateId === "codex" && job.transport === "paseo-sdk-pod" && !job.sessionRuntimePlacement && job.placement?.nodeSelector?.type === "virtual-kubelet";
+		const preparedJob = cacheReceipt === undefined || !isCodexTrial
+			? job
+			: { ...job, imageCacheId: cacheIdForTemplatePreflight(cacheReceipt, sourceSha, job.imageReference) };
+		validateTemplatePreflightJob(preparedJob);
+		await readTemplateServiceToken(preparedJob);
 		for (const key of ["kubeconfig", "grantPrivateKeyFile", "relayKeyFile"])
 			await privateBytes(job[key]);
 		seen.add(job.templateId);
-		jobs.push(job);
+		jobs.push(preparedJob);
 	}
 	assert.equal(seen.size, count);
 	for (const job of jobs) assert.deepEqual(job.validationContext, jobs[0].validationContext, "PREFLIGHT_TARGET_INVALID");
@@ -84,7 +101,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const { ACK_SOURCE_SHA: source, ACK_KUBECONFIG: kubeconfig, ACK_NAMESPACE: namespace } = process.env;
 		assert(source && kubeconfig && namespace);
 		const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
-		const files = await prepareTemplatePreflight(list, manifest, evidence, worktree, source, kubeconfig, namespace, bootstrap, scope ? { trustedTrialTarget: trustedTrialTarget! } : undefined, rendered ? await readFile(rendered, "utf8") : undefined);
+		const cacheReceipt = process.env.ACK_TEMPLATE_PREFLIGHT_CACHE_RECEIPT;
+		const files = await prepareTemplatePreflight(list, manifest, evidence, worktree, source, kubeconfig, namespace, bootstrap, scope ? { trustedTrialTarget: trustedTrialTarget! } : undefined, rendered ? await readFile(rendered, "utf8") : undefined, cacheReceipt || undefined);
 		// Private job paths are consumed by the shell via a mode-0600 list file.
 		process.stdout.write(`${files.join("\n")}\n`);
 	} catch {
