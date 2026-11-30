@@ -11,6 +11,7 @@ import {
 	type EvaluationScoreIntentV1,
 	type EvaluationScoreLeaseV1,
 	type EvaluationScoreOutcomeV1,
+	EvaluationScorerAuthorizationUnavailableV1,
 	type EvaluationScoreWorkPortV1,
 	type EvaluationScoringInputV1,
 	parseEvaluationExperimentPolicyV1,
@@ -30,6 +31,7 @@ import { PostgresEvaluationDataStoreV1 } from "./evaluation-data.js";
 import { PostgresEvaluationDerivedContentV1 } from "./evaluation-derived-content.js";
 import type { EvaluationExperimentStoreOptionsV1 } from "./evaluation-experiments.js";
 import postgres from "./observed-postgres.js";
+import { relayForAdmission } from "./personal-relay-selection.js";
 import {
 	currentRelayKeyVersionInTransaction,
 	snapshotRelayKeyCiphertextV1,
@@ -416,16 +418,27 @@ export class PostgresEvaluationScoringV1
 					latest.resultVersion !== resultVersion)
 			)
 				throw new EvaluationDataErrorV1("denied");
-			const keyBinding =
-				latest.keyBinding ??
-				(latest.scorer.implementation.kind === "model"
-					? await currentRelayKeyVersionInTransaction(tx, {
-							purpose: "agent-default",
-							subjectId: intent.agentId,
-						})
-					: null);
-			if (latest.scorer.implementation.kind === "model" && !keyBinding)
-				throw new EvaluationDataErrorV1("denied");
+			let keyBinding = latest.keyBinding;
+			const scorer = latest.scorer.implementation;
+			if (scorer.kind === "model" && !keyBinding) {
+				// Owner preference and manual-key writes serialize on the Agent row.
+				await tx`select id from platform.agents where id=${latest.agentId} for share`;
+				const subject = {
+					purpose: "agent-default" as const,
+					subjectId: latest.agentId,
+				};
+				const binding = await relayForAdmission(
+					tx,
+					subject.purpose,
+					subject.subjectId,
+					scorer.endpointId,
+					this.options.relayDirectory,
+					() => currentRelayKeyVersionInTransaction(tx, subject),
+				);
+				if (!binding || binding.purpose !== subject.purpose)
+					throw new EvaluationScorerAuthorizationUnavailableV1();
+				keyBinding = { ...binding, purpose: subject.purpose };
+			}
 			const result: EvaluationScoreIntentV1 = {
 				...latest,
 				status:
@@ -436,7 +449,7 @@ export class PostgresEvaluationScoringV1
 				attempts: latest.attempts + 1,
 				resultVersion,
 				outputObjectId: object.id,
-				keyBinding: keyBinding as EvaluationScoreIntentV1["keyBinding"],
+				keyBinding,
 			};
 			await this.#save(tx, result);
 			return result;
@@ -608,7 +621,10 @@ export class PostgresEvaluationScoringV1
 	}
 	async failed(
 		lease: EvaluationScoreLeaseV1,
-		code: "SCORER_UNAVAILABLE" | "SCORER_RESULT_INVALID",
+		code:
+			| "SCORER_UNAVAILABLE"
+			| "SCORER_RESULT_INVALID"
+			| "SCORER_AUTHORIZATION_UNAVAILABLE",
 		preparationFailure = false,
 	) {
 		return this.#transaction(async (tx) => {

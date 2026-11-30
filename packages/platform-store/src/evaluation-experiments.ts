@@ -31,11 +31,7 @@ import {
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { PostgresEvaluationDataStoreV1 } from "./evaluation-data.js";
 import postgres from "./observed-postgres.js";
-import {
-	type RelayDirectoryReader,
-	relayForAdmission,
-} from "./personal-relay-selection.js";
-import { currentRelayKeyVersionInTransaction } from "./relay-key-versions.js";
+import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface EvaluationExperimentStoreOptionsV1 {
 	relayDirectory?: RelayDirectoryReader;
@@ -546,24 +542,6 @@ export class PostgresEvaluationExperimentsV1
 				},
 				reserveScores: async (intents) => {
 					for (const intent of intents) {
-						const scorer = intent.scorer.implementation;
-						if (scorer.kind === "model") {
-							const subject = {
-								purpose: "agent-default" as const,
-								subjectId: intent.agentId,
-							};
-							const binding = await relayForAdmission(
-								tx,
-								subject.purpose,
-								subject.subjectId,
-								scorer.endpointId,
-								this.options.relayDirectory,
-								() => currentRelayKeyVersionInTransaction(tx, subject),
-							);
-							if (!binding || binding.purpose !== subject.purpose)
-								throw new EvaluationDataErrorV1("denied");
-							intent.keyBinding = { ...binding, purpose: subject.purpose };
-						}
 						await tx`insert into platform.evaluation_score_intents(id,sample_task_id,result_version,rubric_id,scorer_id,scorer_version,status,revision,data)values(${intent.id},${intent.sampleTaskId},'unobserved',${intent.scorer.rubricId},${intent.scorer.scorerId},${intent.scorer.version},${intent.status},${intent.revision},${tx.json(intent as unknown as postgres.JSONValue)})`;
 						await tx`insert into platform.outbox_items(id,scope_type,scope_id,operation,payload,trace_id,request_id)values(${`evaluation-score:${intent.id}`},'evaluation',${intent.id},'evaluation.score.v1',${tx.json({ intentId: intent.id })},${request.traceId},${request.requestId})`;
 					}

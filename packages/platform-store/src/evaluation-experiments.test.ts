@@ -16,6 +16,7 @@ import {
 	createEvaluationDataV1,
 	createEvaluationExperimentsV1,
 	createEvaluationHumanScoringV1,
+	createEvaluationScoreWorkV1,
 	evaluationRetainedMetadataFieldsV1,
 	parseEvaluationExperimentPolicyV1,
 	parseEvaluationPolicyV1,
@@ -626,21 +627,6 @@ it("checks a shorter experiment-policy expiry using fresh DB time before returni
 		await transaction.close();
 	}
 }, 30000);
-it("freezes the model scorer's Agent authorization when the experiment is accepted", async () => {
-	const command = await dataset();
-	const experiment = await core.create(request("runner"), randomUUID(), {
-		...command,
-		scorerRefs: [{ scorerId: "model", version: "1" }],
-	});
-	const [score] =
-		await sql`select i.data from platform.evaluation_score_intents i join platform.evaluation_sample_tasks t on t.id=i.sample_task_id where t.experiment_id=${experiment.experimentId}`;
-	expect(score?.data.keyBinding).toEqual({
-		purpose: "agent-default",
-		subjectId: configuration.agentId,
-		keyId: "eval-default",
-		keyVersion: 1,
-	});
-});
 it("uses the scorer supplier revision accepted for this Agent across switches and retries", async () => {
 	const command = {
 		...(await dataset()),
@@ -675,7 +661,7 @@ it("uses the scorer supplier revision accepted for this Agent across switches an
 						id === "sample-provider" || offerScore
 							? [
 									{
-										ref: id + "-payer",
+										ref: `${id}-payer`,
 										displayName: "Synthetic account",
 										version: `v${revision}`,
 									},
@@ -701,14 +687,8 @@ it("uses the scorer supplier revision accepted for this Agent across switches an
 		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization)
 			values ('sample-provider',1,'https://sample.example','{}',true),('score-provider',1,'https://original.score.example','{}',true)`;
 		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
-		const first = await admit();
-		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization)
-			values ('score-provider',2,'https://replacement.score.example','{}',true)`;
-		await sql`update platform.external_services set active=2,revision=2,verified=2 where id='score-provider'`;
 		offerScore = false;
-		await expect(admit()).rejects.toMatchObject({ code: "denied" });
-		offerScore = true;
-		const second = await admit();
+		const experiment = await admit();
 		await data.grant(request("admin"), randomUUID(), command.datasetId, {
 			expectedRevision: 4,
 			principal: { kind: "user", id: "runner" },
@@ -716,16 +696,13 @@ it("uses the scorer supplier revision accepted for this Agent across switches an
 			operations: ["score"],
 			expiresAt: new Date(Date.now() + 50000).toISOString(),
 		});
-		for (const [experiment, revision, origin] of [
-			[first, 1, "https://original.score.example"],
-			[second, 2, "https://replacement.score.example"],
-		] as const) {
-			const [score] = await sql<
-				{ id: string }[]
-			>`select i.id from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id where s.experiment_id=${experiment.experimentId} limit 1`;
-			if (!score) throw Error("Expected a model scoring intent");
-			await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s
+		await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s
 				where s.execution_id=e.execution_id and s.experiment_id=${experiment.experimentId}`;
+		const scores = await sql<
+			{ id: string }[]
+		>`select i.id from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id where s.experiment_id=${experiment.experimentId} order by i.id`;
+		const leases = [];
+		for (const score of scores) {
 			const itemId = `evaluation-score:${score.id}`;
 			const leaseOwner = "score-worker";
 			const claim = await outbox.claim({
@@ -734,30 +711,56 @@ it("uses the scorer supplier revision accepted for this Agent across switches an
 				leaseDurationMs: 30000,
 			});
 			if (!claim) throw Error("Expected score lease");
-			const lease = {
+			leases.push({
 				intentId: score.id,
 				itemId,
 				leaseOwner,
 				deliveryFence: claim.deliveryFence.toString(),
-			};
-			await scoring.prepare(lease);
-			const material = await scoring.readKey(lease);
-			expect(material).toMatchObject({
-				binding: { purpose: "agent-default", subjectId: configuration.agentId },
-				source: {
-					serviceId: "score-provider",
-					serviceRevision: revision,
-					origin,
-					authorizationRef: "score-provider-payer",
-					authorizationVersion: `v${revision}`,
-				},
 			});
-			await scoring.prepare(lease);
-			expect(await scoring.readKey(lease)).toEqual(material);
-			await expect(
-				scoring.readKey({ ...lease, deliveryFence: "0" }),
-			).rejects.toMatchObject({ code: "denied" });
 		}
+		const [oldScore, newScore] = leases;
+		if (!oldScore || !newScore) throw Error("Expected two score intents");
+		expect(
+			await createEvaluationScoreWorkV1(scoring).execute(oldScore),
+		).toMatchObject({ outcome: "retry" });
+		const [failure] =
+			await sql`select data->>'failureCode' as code from platform.evaluation_score_intents where id=${oldScore.intentId}`;
+		expect(failure?.code).toBe("SCORER_AUTHORIZATION_UNAVAILABLE");
+		offerScore = true;
+		await scoring.prepare(oldScore);
+		const original = await scoring.readKey(oldScore);
+		expect(original).toMatchObject({
+			binding: { purpose: "agent-default", subjectId: configuration.agentId },
+			source: {
+				serviceId: "score-provider",
+				serviceRevision: 1,
+				origin: "https://original.score.example",
+				authorizationRef: "score-provider-payer",
+				authorizationVersion: "v1",
+			},
+		});
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization)
+			values ('score-provider',2,'https://replacement.score.example','{}',true)`;
+		await sql`update platform.external_services set active=null,revision=2,verified=2 where id='score-provider'`;
+		await sql`update platform.relay_key_subjects set current_version=1 where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await expect(scoring.prepare(newScore)).rejects.toThrow(
+			"SCORER_AUTHORIZATION_UNAVAILABLE",
+		);
+		await scoring.prepare(oldScore);
+		expect(await scoring.readKey(oldScore)).toEqual(original);
+		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await sql`update platform.external_services set active=2 where id='score-provider'`;
+		await scoring.prepare(newScore);
+		expect(await scoring.readKey(newScore)).toMatchObject({
+			source: {
+				serviceRevision: 2,
+				origin: "https://replacement.score.example",
+				authorizationVersion: "v2",
+			},
+		});
+		await expect(
+			scoring.readKey({ ...oldScore, deliveryFence: "0" }),
+		).rejects.toMatchObject({ code: "denied" });
 	} finally {
 		await sql`update platform.relay_key_subjects set current_version=1 where purpose='agent-default' and subject_id=${configuration.agentId}`;
 		await sql`update platform.external_services set active=null, enabled_once=false where id in ('sample-provider','score-provider')`;
@@ -785,7 +788,7 @@ function createScoreKeyEncryptor(publicKey: Buffer) {
 		},
 	});
 }
-it("keeps a legacy prepared model score on its accepted Agent key across rotation and clearing while rechecking access", async () => {
+it("keeps a prepared model score on its accepted Agent key across rotation and clearing while rechecking access", async () => {
 	const command = await dataset();
 	const experiment = await core.create(request("runner"), randomUUID(), {
 		...command,
@@ -803,8 +806,6 @@ it("keeps a legacy prepared model score on its accepted Agent key across rotatio
 	>`select i.id from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id where s.experiment_id=${experiment.experimentId} order by i.id`;
 	await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s where s.execution_id=e.execution_id and s.experiment_id=${experiment.experimentId}`;
 
-	// Intents accepted before score admission pinned the key during their first prepare.
-	await sql`update platform.evaluation_score_intents set data=jsonb_set(data,'{keyBinding}','null'::jsonb) where id in ${sql(intents.map((i) => i.id))}`;
 	const outbox = createPostgresOutboxStore(database);
 	const scoring = new PostgresEvaluationScoringV1({
 		...database,

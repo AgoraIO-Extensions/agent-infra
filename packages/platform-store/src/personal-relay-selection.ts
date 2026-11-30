@@ -131,9 +131,15 @@ export async function relayForAdmission(
 	>,
 ) {
 	const [service] = await tx<
-		{ id: string; active: number; relay_authorization: boolean }[]
-	>`select s.id,s.active,v.relay_authorization from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active) where s.model_endpoint_id=${endpointId} for share of s`;
-	if (!service?.relay_authorization) return manual();
+		{
+			id: string;
+			active: number | null;
+			enabled_once: boolean;
+			relay_authorization: boolean | null;
+		}[]
+	>`select s.id,s.active,s.enabled_once,v.relay_authorization from platform.external_services s left join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active) where s.model_endpoint_id=${endpointId} for share of s`;
+	if (service?.enabled_once && service.active === null) return null;
+	if (!service?.active || !service.relay_authorization) return manual();
 	// Agent manual-key changes and admission already serialize on the Agent row.
 	// Employee preferences are separate, even when both subject IDs are identical.
 	const saved =

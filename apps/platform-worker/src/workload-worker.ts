@@ -194,6 +194,8 @@ export function createPlatformWorkloadWorkerV1(
 		idleSandboxReclaimAfterMs: options.idleSandboxReclaimAfterMs,
 	});
 	let monitorStore: typeof store | undefined;
+	let externalServices: ExternalServiceStore | undefined;
+	let processExternalService: ReturnType<typeof createExternalServiceProbe>;
 	let files:
 		| ReturnType<typeof createPlatformFileReconciliationWorkerV1>
 		| undefined;
@@ -234,10 +236,18 @@ export function createPlatformWorkloadWorkerV1(
 			idleSandboxReclaimAfterMs: options.idleSandboxReclaimAfterMs,
 			selection: "monitor",
 		});
+		externalServices = new ExternalServiceStore(options.databaseUrl);
+		processExternalService = createExternalServiceProbe(
+			externalServices,
+			options.decryptor,
+			fetch,
+			options.supportsRelayIssuer,
+		);
 		if (options.evaluationScoring)
 			evaluationScoring = createEvaluationScoringWorkerV1({
 				...options.evaluationScoring,
 				databaseUrl: options.databaseUrl,
+				relayDirectory: externalServices,
 			});
 		if (options.evaluation)
 			evaluation = createEvaluationDataWorkerV1({
@@ -344,6 +354,7 @@ export function createPlatformWorkloadWorkerV1(
 		void Promise.allSettled([
 			store.close(),
 			monitorStore?.close(),
+			externalServices?.close(),
 			files?.close(),
 			evaluation?.close(),
 			evaluationScoring?.close(),
@@ -352,13 +363,6 @@ export function createPlatformWorkloadWorkerV1(
 		]);
 		throw error;
 	}
-	const externalServices = new ExternalServiceStore(options.databaseUrl);
-	const processExternalService = createExternalServiceProbe(
-		externalServices,
-		options.decryptor,
-		fetch,
-		options.supportsRelayIssuer,
-	);
 	let stopped = false;
 	let closing: Promise<void> | undefined;
 	let scorerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -547,7 +551,7 @@ export function createPlatformWorkloadWorkerV1(
 				const outcomes = await drained;
 				const cleanup = await Promise.allSettled([
 					store.close(),
-					externalServices.close(),
+					externalServices?.close(),
 					monitorStore?.close(),
 					files?.close(),
 					evaluation?.close(),
