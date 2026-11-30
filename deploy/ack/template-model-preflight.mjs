@@ -28,6 +28,8 @@ const sourcePattern = /^[a-f0-9]{40}$/u;
 const namePattern = /^(?:ack-preflight-|sandbox-preflight-)[a-z0-9-]+$/u;
 const controlResources = (job) => job.resources ?? { requests: { cpu: "100m", memory: "128Mi" }, limits: job.expectedResourceLimits };
 const usesExecutor = (job) => job.templateId === "codex" && job.transport === undefined && job.codexSessionExecutor !== undefined;
+export const shouldRetryTemplatePreflightRunner = ({ runnerExitCode, portForwardExited, submitIntentPresent, retryAttempt }) =>
+	runnerExitCode !== 0 && portForwardExited && !submitIntentPresent && retryAttempt === 0;
 const inheritsPlacement = (job) => job.codexSessionExecutor !== undefined && job.codexSessionExecutor.placement === undefined && job.placement === undefined;
 const isDefaultNodeToleration = (entry) => ["node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"].includes(entry.key) && entry.operator === "Exists" && entry.effect === "NoExecute" && (entry.tolerationSeconds === undefined || entry.tolerationSeconds === 300) && Object.keys(entry).every((key) => ["key", "operator", "effect", "tolerationSeconds"].includes(key));
 const startupEventReasons = new Set([
@@ -772,11 +774,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			assert.equal(measurementPod.metadata.uid, owned.get("Pod"), "EXECUTOR_LAYOUT_DRIFT");
 			observeTemplatePreflightLayout(job, rendered, measurementPod, JSON.parse(run([...kubeArgs, "get", "pvc", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "serviceaccount", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "networkpolicy", name, "-o", "json"])), measurementNode);
 		}
-		const port = 35000 + Math.floor(Math.random() * 1000);
-		portForward = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
-		await waitForPort(port, portForward);
+		const startPortForward = async () => {
+			const nextPort = 35000 + Math.floor(Math.random() * 1000);
+			portForward = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${nextPort}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
+			await waitForPort(nextPort, portForward);
+			return nextPort;
+		};
+		let port = await startPortForward();
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
-		const runnerJob = {
+		let runnerJob = {
 			schemaVersion: 1, scope: job.scope, kubeconfig: job.kubeconfig, namespace: job.namespace,
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
@@ -796,12 +802,34 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			expectedReply: job.expectedReply ?? "READY", runtimeModuleSha256: actualModuleHash,
 			...(binding ? { sessionExecutorBinding: binding, runtimeDataDirectory: "/workspace/runtime" } : {}),
 		};
-		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: singleAgent ? "ignore" : "inherit" });
-		const code = await new Promise((resolve, reject) => {
-			child.once("error", reject);
-			child.once("exit", (value) => resolve(value ?? 1));
-		});
+		const submitIntentPresent = async () => {
+			try {
+				await lstat(join(job.outputDirectory, "submit-intent.json"));
+				return true;
+			} catch (error) {
+				if (error?.code === "ENOENT") return false;
+				throw error;
+			}
+		};
+		const runRunner = async () => {
+			await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
+			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: singleAgent ? "ignore" : "inherit" });
+			return new Promise((resolve, reject) => {
+				child.once("error", reject);
+				child.once("exit", (value) => resolve(value ?? 1));
+			});
+		};
+		let code = await runRunner();
+		if (shouldRetryTemplatePreflightRunner({
+			runnerExitCode: code,
+			portForwardExited: portForward.exitCode !== null,
+			submitIntentPresent: await submitIntentPresent(),
+			retryAttempt: 0,
+		})) {
+			port = await startPortForward();
+			runnerJob = { ...runnerJob, runtimeBaseUrl: `http://127.0.0.1:${port}/` };
+			code = await runRunner();
+		}
 		if (code !== 0) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));

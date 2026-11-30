@@ -24,6 +24,7 @@ const {
 	validateTemplatePreflightJob,
 	renderTemplatePreflightPod,
 	observeTemplatePreflightLayout,
+	shouldRetryTemplatePreflightRunner,
 } = preflight;
 
 const script = new URL(
@@ -39,6 +40,45 @@ test("template model config binds the relay credential into the V4 option", asyn
 	);
 	assert.match(source, /modelCredentialFile/);
 	assert.match(source, /writeFile\(modelCredentialFile, modelCredential/u);
+});
+
+test("preflight runner recovery retries only before an intent exists", () => {
+	assert.equal(
+		shouldRetryTemplatePreflightRunner({
+			runnerExitCode: 1,
+			portForwardExited: true,
+			submitIntentPresent: false,
+			retryAttempt: 0,
+		}),
+		true,
+	);
+	for (const input of [
+		{
+			runnerExitCode: 0,
+			portForwardExited: true,
+			submitIntentPresent: false,
+			retryAttempt: 0,
+		},
+		{
+			runnerExitCode: 1,
+			portForwardExited: false,
+			submitIntentPresent: false,
+			retryAttempt: 0,
+		},
+		{
+			runnerExitCode: 1,
+			portForwardExited: true,
+			submitIntentPresent: true,
+			retryAttempt: 0,
+		},
+		{
+			runnerExitCode: 1,
+			portForwardExited: true,
+			submitIntentPresent: false,
+			retryAttempt: 1,
+		},
+	])
+		assert.equal(shouldRetryTemplatePreflightRunner(input), false);
 });
 const baseJob = {
 	schemaVersion: 1,
