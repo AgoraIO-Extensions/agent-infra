@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { prefixPattern, previewImageNames } from "./image-mirror.ts";
 
+type InstalledImage = { name: string; digest: string };
 type Artifact = { digest: string; tags?: { name: string }[] | null };
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 
@@ -9,16 +10,39 @@ function hasOnlyMirrorTag(artifact: Artifact) {
 	return artifact.tags?.length === 1 && artifact.tags[0]?.name === artifact.digest.replace(":", "-");
 }
 
+function installedImages(encoded: string | undefined): InstalledImage[] {
+	const invalid = "PREVIEW_REGISTRY_INPUT_INVALID";
+	assert(encoded, invalid);
+	const bytes = Buffer.from(encoded, "base64");
+	assert(bytes.toString("base64") === encoded, invalid);
+	let images: unknown;
+	try {
+		images = JSON.parse(bytes.toString("utf8"));
+	} catch {
+		throw new Error(invalid);
+	}
+	assert(Array.isArray(images), invalid);
+	const expected = new Set(previewImageNames);
+	assert(images.length === 0 || images.length === expected.size, invalid);
+	for (const image of images) {
+		assert(image && expected.delete(image.name) && typeof image.digest === "string" && digestPattern.test(image.digest), invalid);
+	}
+	return images;
+}
+
 /** The protected writer runs this after the slot is empty. Shared images live outside preview/p1. */
 export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fetch) {
+	const images = installedImages(env.PREVIEW_CLEANUP_IMAGES);
+	const deleted: InstalledImage[] = [];
+	let preserved = 0;
+	if (!images.length) return { deleted, preserved };
+
 	const prefix = env.MIRROR_REPOSITORY_PREFIX ?? "";
 	assert(prefixPattern.test(prefix), "PREVIEW_REGISTRY_PREFIX_INVALID");
 	const { MIRROR_REGISTRY_USERNAME: username, MIRROR_REGISTRY_PASSWORD: password } = env;
 	assert(username && password, "PREVIEW_REGISTRY_AUTH_MISSING");
 	const [host, project, ...repositoryPath] = prefix.split("/");
 	const authorization = "Basic " + Buffer.from(username + ":" + password).toString("base64");
-	const deleted: { name: string; digest: string }[] = [];
-	let preserved = 0;
 
 	async function request(url: string, method = "GET") {
 		const response = await fetchImpl(url, { method, headers: { authorization }, redirect: "error", signal: AbortSignal.timeout(30_000) });
@@ -27,38 +51,20 @@ export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fet
 		return response;
 	}
 
-	for (const name of previewImageNames) {
+	for (const { name, digest } of images) {
 		const repository = [...repositoryPath, "preview", "p1", name].join("/");
-		const base = `https://${host}/api/v2.0/projects/${project}/repositories/${encodeURIComponent(encodeURIComponent(repository))}/artifacts`;
-		const candidates: string[] = [];
-		for (let page = 1; ; page++) {
-			const listing = await request(`${base}?page=${page}&page_size=100&with_tag=true`);
-			if (!listing) break;
-			const artifacts: Artifact[] = await listing.json();
-			assert(Array.isArray(artifacts) && artifacts.length <= 100, "PREVIEW_REGISTRY_LIST_INVALID");
-			for (const artifact of artifacts) {
-				assert(typeof artifact?.digest === "string" && digestPattern.test(artifact.digest), "PREVIEW_REGISTRY_DIGEST_INVALID");
-				if (hasOnlyMirrorTag(artifact)) candidates.push(artifact.digest);
-				else preserved++;
-			}
-			if (artifacts.length < 100) break;
+		const target = `https://${host}/api/v2.0/projects/${project}/repositories/${encodeURIComponent(encodeURIComponent(repository))}/artifacts/${digest}`;
+		const current = await request(target + "?with_tag=true");
+		if (!current) continue;
+		const artifact: Artifact = await current.json();
+		assert(artifact?.digest === digest, "PREVIEW_REGISTRY_DIGEST_MISMATCH");
+		if (!hasOnlyMirrorTag(artifact)) {
+			preserved++;
+			continue;
 		}
-
-		// Finish paging before removing entries, then recheck every candidate for aliases.
-		for (const digest of candidates) {
-			const target = base + "/" + digest;
-			const current = await request(target + "?with_tag=true");
-			if (!current) continue;
-			const artifact: Artifact = await current.json();
-			assert(artifact.digest === digest, "PREVIEW_REGISTRY_DIGEST_MISMATCH");
-			if (!hasOnlyMirrorTag(artifact)) {
-				preserved++;
-				continue;
-			}
-			const removed = await request(target, "DELETE");
-			assert(!await request(target + "?with_tag=true"), "PREVIEW_REGISTRY_DELETE_UNCONFIRMED");
-			if (removed) deleted.push({ name, digest });
-		}
+		const removed = await request(target, "DELETE");
+		assert(!await request(target + "?with_tag=true"), "PREVIEW_REGISTRY_DELETE_UNCONFIRMED");
+		if (removed) deleted.push({ name, digest });
 	}
 	return { deleted, preserved };
 }

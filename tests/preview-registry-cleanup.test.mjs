@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { cleanPreviewImages } from "../deploy/release/preview-registry-cleanup.ts";
 
-const env = {
+const registryEnv = {
 	MIRROR_REPOSITORY_PREFIX: "registry.example.invalid/project/eep/agent-infra",
 	MIRROR_REGISTRY_USERNAME: "preview-test-user",
 	MIRROR_REGISTRY_PASSWORD: "preview-test-password",
@@ -23,6 +23,14 @@ const artifact = (n) => {
 	const hex = n.toString(16).padStart(64, "0");
 	return { digest: `sha256:${hex}`, tags: [{ name: `sha256-${hex}` }] };
 };
+const installed = names.map((name, i) => ({
+	name,
+	digest: artifact(i + 1).digest,
+}));
+const web = installed.find((image) => image.name === "web");
+const encode = (images) =>
+	Buffer.from(JSON.stringify(images)).toString("base64");
+const env = { ...registryEnv, PREVIEW_CLEANUP_IMAGES: encode(installed) };
 const reply = (status, value) =>
 	new Response(value === undefined ? null : JSON.stringify(value), { status });
 
@@ -60,23 +68,16 @@ function harbor(rows = [], override = () => undefined) {
 		);
 		const digest = decodeURIComponent(url.pathname.slice(index + 1));
 		const method = request.method;
-		const page = Number(url.searchParams.get("page"));
-		const call = { name, digest, method, page };
+		assert.equal(
+			digest,
+			installed.find((image) => image.name === name).digest,
+			"only the recorded digest in each slot repository may be requested",
+		);
+		const call = { name, digest, method };
 		calls.push(call);
 		const overridden = override(call);
 		if (overridden) return overridden;
-		if (!digest) {
-			assert.equal(method, "GET");
-			assert.equal(url.searchParams.get("with_tag"), "true");
-			assert.equal(url.searchParams.get("page_size"), "100");
-			assert.ok(Number.isInteger(page) && page >= 1);
-			if (name !== "web") return reply(404);
-			return reply(
-				200,
-				[...items.values()].slice((page - 1) * 100, page * 100),
-			);
-		}
-		assert.equal(name, "web");
+		if (name !== "web") return reply(404);
 		if (method === "DELETE") return reply(items.delete(digest) ? 200 : 404);
 		assert.equal(method, "GET");
 		assert.equal(url.searchParams.get("with_tag"), "true");
@@ -85,63 +86,89 @@ function harbor(rows = [], override = () => undefined) {
 	return { fetch, calls, items };
 }
 
-test("cleanup enumerates every page before deletion, preserves other tags, and can run twice", async () => {
-	const aliases = Array.from({ length: 98 }, (_, i) => {
-		const item = artifact(i + 1);
-		item.tags.push({ name: "retained" });
-		return item;
+test("cleanup deletes only the installed digest and leaves other builds in the same repository", async () => {
+	const candidate = artifact(names.indexOf("web") + 1);
+	const otherBuild = artifact(101);
+	const { fetch, calls, items } = harbor([candidate, otherBuild]);
+	assert.deepEqual(await cleanPreviewImages(env, fetch), {
+		deleted: [web],
+		preserved: 0,
 	});
-	const untagged = { ...artifact(99), tags: [] };
-	const oldTag = { ...artifact(100), tags: [{ name: "previous-release" }] };
-	const first = artifact(101);
-	const last = artifact(102);
-	const { fetch, calls, items } = harbor([
-		first,
-		...aliases,
-		oldTag,
-		untagged,
-		last,
-	]);
-	const receipt = await cleanPreviewImages(env, fetch);
-	assert.deepEqual(
-		receipt.deleted.map((item) => item.name),
-		["web", "web"],
-	);
-	assert.deepEqual(
-		receipt.deleted.map((item) => item.digest).sort(),
-		[first.digest, last.digest].sort(),
-	);
-	assert.equal(receipt.preserved, 100);
-	assert.equal(items.size, 100);
+	assert.deepEqual([...items.keys()], [otherBuild.digest]);
 	assert.deepEqual(new Set(calls.map((call) => call.name)), new Set(names));
-	for (const item of [first, last]) {
-		assert.deepEqual(
-			calls
-				.filter((call) => call.digest === item.digest)
-				.map((call) => call.method),
-			["GET", "DELETE", "GET"],
-		);
-	}
+	assert.deepEqual(
+		calls.filter((call) => call.name === "web").map((call) => call.method),
+		["GET", "DELETE", "GET"],
+	);
 	assert.deepEqual(await cleanPreviewImages(env, fetch), {
 		deleted: [],
-		preserved: 100,
+		preserved: 0,
 	});
 });
 
-test("cleanup preserves an artifact when an alias appears between listing and reading its digest", async () => {
-	const item = artifact(2);
-	const { fetch, calls } = harbor([item], (call) => {
-		if (call.digest === item.digest && call.method === "GET")
-			return reply(200, {
-				...item,
-				tags: [...item.tags, { name: "retained" }],
-			});
-	});
-	assert.deepEqual(await cleanPreviewImages(env, fetch), {
-		deleted: [],
-		preserved: 1,
-	});
-	assert.ok(calls.every((call) => call.method !== "DELETE"));
+test("cleanup preserves untagged artifacts, old tags and aliases on an installed digest", async () => {
+	const item = artifact(names.indexOf("web") + 1);
+	for (const tags of [
+		[],
+		null,
+		[{ name: "old" }],
+		[...item.tags, { name: "retained" }],
+	]) {
+		const { fetch, calls } = harbor([{ ...item, tags }]);
+		assert.deepEqual(await cleanPreviewImages(env, fetch), {
+			deleted: [],
+			preserved: 1,
+		});
+		assert.ok(calls.every((call) => call.method === "GET"));
+	}
+});
+
+test("an explicitly empty installed image list performs no registry requests", async () => {
+	const { fetch, calls } = harbor();
+	assert.deepEqual(
+		await cleanPreviewImages({ PREVIEW_CLEANUP_IMAGES: encode([]) }, fetch),
+		{ deleted: [], preserved: 0 },
+	);
+	assert.deepEqual(calls, []);
+});
+
+test("missing, malformed and noncanonical installation inputs fail before any registry request", async () => {
+	const malformed = Buffer.from("sensitive-input").toString("base64");
+	for (const encoded of [
+		undefined,
+		"",
+		malformed,
+		encode(null),
+		encode({}),
+		encode(installed) + "!",
+		encode(installed.slice(0, -1)),
+		encode([...installed, web]),
+		encode([...installed.slice(0, -1), web]),
+		encode([
+			...installed.slice(0, -1),
+			{ name: "other/project", digest: web.digest },
+		]),
+		encode([
+			...installed.slice(0, -1),
+			{ ...installed.at(-1), digest: "invalid" },
+		]),
+	]) {
+		const { fetch, calls } = harbor();
+		await assert.rejects(
+			cleanPreviewImages({ ...env, PREVIEW_CLEANUP_IMAGES: encoded }, fetch),
+			/PREVIEW_REGISTRY_INPUT_INVALID/,
+		);
+		assert.deepEqual(calls, []);
+	}
+});
+
+test("cleanup requires Harbor to return the requested artifact digest", async () => {
+	const { fetch, calls } = harbor([], () => reply(200, artifact(999)));
+	await assert.rejects(
+		cleanPreviewImages(env, fetch),
+		/PREVIEW_REGISTRY_DIGEST_MISMATCH/,
+	);
+	assert.ok(calls.every((call) => call.method === "GET"));
 });
 
 test("cleanup fails on denied access or redirected requests without exposing request or response details", async () => {
@@ -170,7 +197,7 @@ test("cleanup fails on denied access or redirected requests without exposing req
 });
 
 test("cleanup requires a confirmed 404 after deletion and retries from Harbor state", async () => {
-	const item = artifact(3);
+	const item = artifact(names.indexOf("web") + 1);
 	let deleted = false;
 	const { fetch, calls } = harbor([item], (call) => {
 		if (call.method === "DELETE") deleted = true;
@@ -194,7 +221,7 @@ test("cleanup requires a confirmed 404 after deletion and retries from Harbor st
 
 test("cleanup skips a digest concurrently removed before or during deletion", async () => {
 	for (const missingAt of ["GET", "DELETE"]) {
-		const item = artifact(4);
+		const item = artifact(names.indexOf("web") + 1);
 		const { fetch, items } = harbor([item], (call) => {
 			if (call.digest === item.digest && call.method === missingAt) {
 				items.delete(item.digest);
@@ -209,7 +236,7 @@ test("cleanup skips a digest concurrently removed before or during deletion", as
 });
 
 test("cleanup fails if the digest still exists after Harbor accepts deletion", async () => {
-	const item = artifact(5);
+	const item = artifact(names.indexOf("web") + 1);
 	const { fetch } = harbor([item], (call) =>
 		call.method === "DELETE" ? reply(200) : undefined,
 	);
