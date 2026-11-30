@@ -161,6 +161,7 @@ export interface WecomMediaResolverV1 {
 		readonly message: WecomMessageV1;
 		readonly authority: WecomAuthorityV1;
 		readonly conversationId: string;
+		readonly connectionFence?: WecomConnectionFenceV1;
 		readonly signal?: AbortSignal;
 	}): Promise<WecomMediaResolutionV1>;
 	/**
@@ -823,6 +824,7 @@ export function createWecomChannelV1(dependencies: {
 								message,
 								authority,
 								conversationId: prepared.conversationId,
+								...(connectionFence ? { connectionFence } : {}),
 								...(signal ? { signal } : {}),
 							});
 						} catch {

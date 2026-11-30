@@ -33,7 +33,13 @@ export async function startWecomLoopback() {
 		endpoint: `ws://127.0.0.1:${address.port}`,
 		connections,
 		replies,
-		push(botId: string, sender: string, requestId: string, messageId: string) {
+		push(
+			botId: string,
+			sender: string,
+			requestId: string,
+			messageId: string,
+			body: Record<string, unknown> = {},
+		) {
 			const socket = connections.get(botId)?.at(-1);
 			if (!socket) throw new Error("No subscribed socket");
 			socket.send(
@@ -48,6 +54,7 @@ export async function startWecomLoopback() {
 						from: { userid: sender },
 						msgtype: "text",
 						text: { content: "fixture" },
+						...body,
 					},
 				}),
 			);

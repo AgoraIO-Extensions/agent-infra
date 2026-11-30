@@ -6,6 +6,7 @@ import {
 	createWecomDeliveryV1,
 	FileAuthorityError,
 	type WecomAuthorizationPortV1,
+	type WecomConnectionFenceV1,
 	type WecomIdentityPortV1,
 	type WecomMediaReferenceV1,
 	type WecomMessageV1,
@@ -26,7 +27,9 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { startWecomLoopback } from "../../../packages/platform-store/src/wecom-loopback.fixture.js";
 import { completeWecomExecutionFixture } from "../../../packages/platform-store/src/wecom-receipt.fixture.js";
+import { createPlatformWecomConnectionsV1 } from "./wecom-connections.js";
 import { workloadDesiredFixture } from "./kubernetes.fixture.js";
 import {
 	createWecomAttachmentCapabilityReaderV1,
@@ -244,6 +247,8 @@ async function persistRuntimeState(attachments: boolean | null) {
 async function receive(
 	message: WecomMessageV1,
 	target: ReturnType<typeof createWecomChannelV1> = channel,
+	fence?: WecomConnectionFenceV1,
+	signal?: AbortSignal,
 ) {
 	const keyId = `fixture-key:personal:${message.senderId}`;
 	await sql`insert into platform.relay_key_subjects
@@ -255,7 +260,7 @@ async function receive(
 		values ('personal', ${message.senderId}, 1, ${keyId},
 			${sql.json({ purpose: "personal", subjectId: message.senderId, keyId, keyVersion: 1 })})
 		on conflict do nothing`;
-	return target.receive(message);
+	return target.receive(message, fence, signal);
 }
 async function filesOf(executionId: string | null) {
 	return sql<
@@ -858,6 +863,136 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 		await sql`update platform.outbox_items set available_at = clock_timestamp() where id=${`conversation:turn:${image.executionId}`}`;
 		await completeWecomExecutionFixture(sql, image.executionId);
 		while (await delivery.dispatch());
+	});
+
+	it("keeps text behind a slow download and fences the old holder when both frames are redelivered", async () => {
+		const provider = await startWecomLoopback();
+		const sender = "slow_handoff_sender";
+		const botId = base.providerId;
+		const download = serve(png);
+		const respond = served.get(download.url);
+		if (!respond) throw new Error("Missing download fixture");
+		const release = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		served.set(download.url, async () => {
+			served.set(download.url, respond);
+			started.resolve();
+			await release.promise;
+			return respond();
+		});
+		const results: { owner: string; event: string; outcome: string }[] = [];
+		const authenticated = new Set<string>();
+		const connect = (holderId: string) =>
+			createPlatformWecomConnectionsV1({
+				...db,
+				holderId,
+				endpoint: provider.endpoint,
+				observeConnection: (status) => {
+					if (status === "connected") authenticated.add(holderId);
+				},
+				bindings: async () => [
+					{
+						agentId: base.agentId,
+						bindingReference: base.bindingReference,
+						botId,
+						credentialVersion: "v1",
+						secret: "fixture",
+					},
+				],
+				protectReply: async (route) => JSON.stringify(route),
+				revealReply: async (handle) => JSON.parse(handle),
+				receive: async (message, fence, signal) => {
+					const result = await receive(message, merging, fence, signal);
+					results.push({
+						owner: holderId,
+						event: message.eventId,
+						outcome: result.outcome,
+					});
+					return result;
+				},
+			});
+		const first = connect("old-download-owner");
+		const second = connect("new-download-owner");
+		const pushPair = (route: string) => {
+			provider.push(botId, sender, route + "-image", "slow-image", {
+				chattype: "single",
+				msgtype: "image",
+				image: { url: download.url, aeskey: download.aesKey },
+			});
+			provider.push(botId, sender, route + "-text", "slow-text", {
+				chattype: "single",
+				text: { content: "图中是什么？" },
+			});
+		};
+		try {
+			await first.tick();
+			await expect
+				.poll(() => authenticated.has("old-download-owner"), { timeout: 10000 })
+				.toBe(true);
+			pushPair("old");
+			await started.promise;
+			// 另一发送者回执可见时，两条同键输入仍在等待第一次下载。
+			provider.push(botId, "download_barrier_sender", "barrier", "barrier", {
+				chattype: "single",
+				text: { content: "/busy" },
+			});
+			await expect
+				.poll(() => results.map((row) => row.event))
+				.toContain("barrier");
+			expect(
+				await sql`select id from platform.wecom_receipts where actor_id=${sender}`,
+			).toHaveLength(0);
+			await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${botId}`;
+			await second.tick();
+			await expect
+				.poll(() => authenticated.has("new-download-owner"), { timeout: 10000 })
+				.toBe(true);
+			pushPair("new");
+			release.resolve();
+			await expect
+				.poll(
+					() =>
+						results
+							.filter((row) => row.owner === "new-download-owner")
+							.map((row) => [row.event, row.outcome]),
+					{ timeout: 10000 },
+				)
+				.toEqual([
+					["slow-image", "accepted"],
+					["slow-text", "accepted"],
+				]);
+			await expect
+				.poll(
+					() =>
+						results.find(
+							(row) =>
+								row.owner === "old-download-owner" &&
+								row.event === "slow-image",
+						)?.outcome,
+				)
+				.toBe("unavailable");
+			const receipts = await sql<
+				{ execution_id: string; connection_fence: string }[]
+			>`
+				select execution_id,connection_fence from platform.wecom_receipts where actor_id=${sender} order by created_at`;
+			expect(receipts).toHaveLength(2);
+			expect(receipts[1]).toEqual(receipts[0]);
+			const execution = receipts[0]?.execution_id;
+			if (!execution) throw new Error("Missing batch execution");
+			const input = await turnInput(execution);
+			expect(input.messages.map((row) => row.text)).toEqual([
+				"",
+				"图中是什么？",
+			]);
+			expect(input.files).toEqual([
+				{ message_id: input.messages[0]?.message_id, media_type: "image/png" },
+			]);
+		} finally {
+			release.resolve();
+			await first.close();
+			await second.close();
+			await provider.close();
+		}
 	});
 
 	it("AC-3: a busy image hands its written attachment to reconciliation", async () => {
