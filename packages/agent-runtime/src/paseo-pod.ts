@@ -592,13 +592,21 @@ async function assertLegacyCodexSkills(root: string) {
 				if (!stat.isFile() || stat.nlink !== 1 || stat.size > 34_667)
 					throw failure();
 				const bytes = Buffer.alloc(stat.size + 1);
-				const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-				if (bytesRead !== stat.size) throw failure();
+				let offset = 0;
+				while (offset < bytes.length) {
+					const { bytesRead } = await file.read(
+						bytes,
+						offset,
+						bytes.length - offset,
+						offset,
+					);
+					if (!bytesRead) break;
+					offset += bytesRead;
+				}
+				if (offset !== stat.size) throw failure();
 				inventory.push([
 					name,
-					createHash("sha256")
-						.update(bytes.subarray(0, bytesRead))
-						.digest("hex"),
+					createHash("sha256").update(bytes.subarray(0, offset)).digest("hex"),
 				]);
 			} finally {
 				await file.close();
