@@ -1391,7 +1391,11 @@ export function createSessionSandboxResourceInputResolverV1(
 			imageDigest:
 				runtime?.sessionExecutor?.binding.imageDigest ??
 				`${templateBinding?.imageRepository ?? workload.policy.imageRepository}@${deployment.imageDigest}`,
-			imagePullSecretName: workload.policy.imagePullSecretName,
+			// SIG Core trial images are public GHCR digests. The empty-auth pull
+			// Secret would make Core's automatic ImageCache admission fail.
+			imagePullSecretName: trialBinding
+				? undefined
+				: workload.policy.imagePullSecretName,
 			containerPort: deployment.service.port,
 			env: deployment.env,
 			// V4-only: a static-key or missing projection fails before any write.
