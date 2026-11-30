@@ -39,7 +39,6 @@ export const wecomReceipts = platformSchema.table(
 		connectionFence: bigint("connection_fence", { mode: "number" }),
 		connectionAuthorizationFact: jsonb("connection_authorization_fact"),
 		// #3227：入站媒体拒绝的原因与生效上限；不保存下载地址、aeskey 或媒体内容。
-		pendingMediaHintKey: text("pending_media_hint_key"),
 		mediaRejectionReason: text("media_rejection_reason"),
 		mediaRejectionMaxBytes: bigint("media_rejection_max_bytes", {
 			mode: "number",
@@ -49,6 +48,7 @@ export const wecomReceipts = platformSchema.table(
 		streamFrameSeq: integer("stream_frame_seq").notNull().default(0),
 		busyMode: text("busy_mode"),
 		busyCommand: text("busy_command"),
+		pendingMediaHintKey: text("pending_media_hint_key"),
 	},
 	(table) => [
 		check(
