@@ -1,7 +1,15 @@
 import { once } from "node:events";
 import { type WebSocket, WebSocketServer } from "ws";
 
-export async function startWecomLoopback() {
+type LoopbackFrame = {
+	cmd: string;
+	headers: { req_id: string };
+	body: Record<string, unknown>;
+};
+
+export async function startWecomLoopback(
+	ack?: (frame: LoopbackFrame) => Record<string, unknown> | null,
+) {
 	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 	await once(server, "listening");
 	const address = server.address();
@@ -26,7 +34,11 @@ export async function startWecomLoopback() {
 					stream: frame.body.stream,
 				});
 			}
-			socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+			const response = ack ? ack(frame) : {};
+			if (response !== null)
+				socket.send(
+					JSON.stringify({ headers: frame.headers, errcode: 0, ...response }),
+				);
 		});
 	});
 	return {

@@ -1,4 +1,7 @@
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FakeObjectStorageV1 } from "@agent-infra/object-storage";
 import {
 	type ConversationNormalizedEventV1,
@@ -33,8 +36,7 @@ import { completeWecomExecutionFixture } from "../../../packages/platform-store/
 import { createWecomMediaV1 } from "./wecom-media.js";
 import { createPlatformWecomWorkerV1 } from "./wecom-worker.js";
 
-// #3229：真实 PostgreSQL、受理与投递事务、File Authority 与回答引用解析；企微传输由替身承担
-// （SDK 帧由 packages/wecom 的长连接测试覆盖）。这不是固定环境的真实企微收发验收，那由 #3230 负责。
+// #3229 的文件权限与投递覆盖真实 PostgreSQL。长连接交接用例另经固定 SDK 连接本地协议服务。
 const SENTINEL_CONTENT = "SENTINEL-FILE-CONTENT-3229";
 const userDirectory = {
 	resolveUser: async (userId: string) => ({
@@ -204,15 +206,16 @@ async function seedSender(senderId: string) {
 }
 
 /** 完成的执行：回答正文与按顺序发布的结果文件（对象写入 Fake 存储，记录与 V2 事件一致）。 */
+type ResultFile = {
+	readonly name: string;
+	readonly mediaType: string;
+	readonly bytes: Buffer;
+	readonly workspaceReference: string | null;
+};
 async function completed(
 	senderId: string,
 	answer: string,
-	files: readonly {
-		readonly name: string;
-		readonly mediaType: string;
-		readonly bytes: Buffer;
-		readonly workspaceReference: string | null;
-	}[],
+	files: readonly ResultFile[],
 ) {
 	await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
 	await seedSender(senderId);
@@ -225,6 +228,25 @@ async function completed(
 	if (accepted.outcome !== "accepted") throw new Error("Expected receipt");
 	const { executionId, conversationId } = accepted.receipt;
 	if (!executionId || !conversationId) throw new Error("Expected execution");
+	return {
+		receiptId: accepted.receipt.receiptId,
+		fileIds: await persistResults(
+			senderId,
+			answer,
+			files,
+			executionId,
+			conversationId,
+		),
+	};
+}
+
+async function persistResults(
+	senderId: string,
+	answer: string,
+	files: readonly ResultFile[],
+	executionId: string,
+	conversationId: string,
+) {
 	const events = files.length + 1;
 	await sql`update platform.conversation_executions
 		set status='completed',last_event_sequence=${events},last_runtime_cursor=${`runtime-${senderId}-${events}`}
@@ -290,7 +312,7 @@ async function completed(
 		});
 	}
 	await completeWecomExecutionFixture(sql, executionId);
-	return { receiptId: accepted.receipt.receiptId, fileIds };
+	return fileIds;
 }
 
 /** 长连接传输替身：按 Worker 装配的方式核对 FileLimits，经出站文件客户端读取字节。 */
@@ -732,4 +754,190 @@ it("delivers persisted progress and final replies on the original group streams 
 			stream_frame_seq: 1,
 		});
 	}
+}, 60_000);
+
+it("retains the active final and per-file ACKs across a Worker handoff (#4588)", async ({
+	onTestFinished,
+}) => {
+	const senderId = "active_media_handoff";
+	await seedSender(senderId);
+	const binding = {
+		agentId: base.agentId,
+		bindingReference: base.bindingReference,
+		credentialVersion: "v1",
+		botId: "handoff-bot",
+		secret: "fixture",
+	};
+	const scope = {
+		agentId: base.agentId,
+		bindingReference: base.bindingReference,
+		kind: base.kind,
+		senderId,
+		peerId: senderId,
+		conversationType: "single",
+		threadId: null,
+	};
+	const dir = await mkdtemp(join(tmpdir(), "wecom-active-handoff-"));
+	onTestFinished(() => rm(dir, { recursive: true, force: true }));
+	const evidenceFile = join(dir, "evidence.json");
+	await writeFile(
+		evidenceFile,
+		JSON.stringify(
+			["text", "image", "file"].map((kind) => ({
+				scope,
+				kind,
+				channelRevision: configuration.channelRevision,
+				credentialVersion: "v1",
+				protocol: "@wecom/aibot-node-sdk@1.0.7",
+				status: "available",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				evidenceReference: "local-protocol-fixture",
+				maxBytes: 1_048_576,
+				perMinute: 30,
+				perHour: 1000,
+			})),
+		),
+	);
+	const active: { type: unknown; target: unknown }[] = [];
+	const uploadCommands: string[] = [];
+	const uploads: unknown[] = [];
+	const provider = await startWecomLoopback((frame) => {
+		if (frame.cmd.startsWith("aibot_upload_media_"))
+			uploadCommands.push(frame.cmd);
+		if (frame.cmd === "aibot_upload_media_init") {
+			uploads.push(frame.body.filename);
+			return { body: { upload_id: `upload-${uploads.length}` } };
+		}
+		if (frame.cmd === "aibot_upload_media_finish")
+			return { body: { media_id: `media-${uploads.length}`, type: "file" } };
+		if (frame.cmd === "aibot_send_msg") {
+			active.push({ type: frame.body.msgtype, target: frame.body.chatid });
+			if (frame.body.msgtype === "file") return null;
+		}
+		return {};
+	});
+	onTestFinished(() => provider.close());
+	const keys = generateKeyPairSync("rsa", {
+		modulusLength: 3072,
+		publicKeyEncoding: { format: "pem", type: "spki" },
+		privateKeyEncoding: { format: "pem", type: "pkcs8" },
+	});
+	const worker = () =>
+		createPlatformWecomWorkerV1({
+			...db,
+			identity,
+			userDirectory,
+			observe: () => {},
+			media: { storage },
+			sender: {
+				send: async () => {
+					throw new Error("Unexpected callback fallback");
+				},
+			},
+			connections: {
+				bindings: async () => [binding],
+				endpoint: provider.endpoint,
+				protectReply: createWecomReplyEncryptorV1(keys.publicKey),
+				revealReply: createWecomReplyDecryptorV1(keys.privateKey),
+				activeResultEvidenceFile: evidenceFile,
+			},
+		});
+	const original = worker();
+	let current = original;
+	onTestFinished(() => current.close());
+	await original.reconcile();
+	const claims = () =>
+		sql`select holder_id, fence::int, status from platform.wecom_connections where bot_id=${binding.botId}`;
+	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
+	const [old] = await claims();
+	if (!old) throw new Error("Expected connected holder");
+	provider.push(binding.botId, senderId, "request-handoff", "message-handoff", {
+		chattype: "single",
+	});
+	const receipts = () =>
+		sql`select id, execution_id, conversation_id, delivery_status, final_route from platform.wecom_receipts where connection_bot_id=${binding.botId} and actor_id=${senderId}`;
+	await expect.poll(async () => (await receipts()).length).toBe(1);
+	const [receipt] = await receipts();
+	if (!receipt?.execution_id) throw new Error("Expected admitted execution");
+	await persistResults(
+		senderId,
+		"Two results",
+		[
+			{
+				name: "one.png",
+				mediaType: "image/png",
+				bytes: png,
+				workspaceReference: null,
+			},
+			{
+				name: "two.pdf",
+				mediaType: "application/pdf",
+				bytes: pdf,
+				workspaceReference: null,
+			},
+		],
+		receipt.execution_id,
+		receipt.conversation_id,
+	);
+	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()-interval '1 second' where id=${receipt.id}`;
+	const dispatch = original.dispatch();
+	await expect
+		.poll(() => active.map((frame) => frame.type))
+		.toEqual(["markdown", "image", "file"]);
+	try {
+		expect((await receiptMedia(receipt.id)).map((row) => row.status)).toEqual([
+			"sent",
+			"sending",
+		]);
+	} finally {
+		provider.connections.get(binding.botId)?.at(-1)?.terminate();
+		await dispatch;
+	}
+	const expectedSends = ["markdown", "image", "file"].map((type) => ({
+		type,
+		target: senderId,
+	}));
+	expect(active).toEqual(expectedSends);
+	expect(uploads).toEqual(["one.png", "two.pdf"]);
+	const mediaBefore = await receiptMedia(receipt.id);
+	expect(mediaBefore.map((row) => row.status)).toEqual(["sent", "unknown"]);
+	expect(await receipts()).toMatchObject([
+		{
+			id: receipt.id,
+			execution_id: receipt.execution_id,
+			delivery_status: "unknown",
+			final_route: "active",
+		},
+	]);
+	await original.close();
+	current = worker();
+	await current.reconcile();
+	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
+	const [next] = await claims();
+	expect(next?.holder_id).not.toBe(old?.holder_id);
+	expect(next?.fence).toBeGreaterThan(old.fence);
+	await current.dispatch();
+	await current.dispatch();
+	expect(await receipts()).toMatchObject([
+		{
+			id: receipt.id,
+			execution_id: receipt.execution_id,
+			delivery_status: "unknown",
+			final_route: "active",
+		},
+	]);
+	expect(await receiptMedia(receipt.id)).toEqual(mediaBefore);
+	expect(active).toEqual(expectedSends);
+	expect(uploads).toEqual(["one.png", "two.pdf"]);
+	expect(uploadCommands).toEqual(
+		["one.png", "two.pdf"].flatMap(() => [
+			"aibot_upload_media_init",
+			"aibot_upload_media_chunk",
+			"aibot_upload_media_finish",
+		]),
+	);
+	expect(provider.replies.filter((frame) => frame.stream?.finish)).toHaveLength(
+		0,
+	);
 }, 60_000);
