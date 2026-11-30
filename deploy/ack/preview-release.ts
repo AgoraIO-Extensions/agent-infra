@@ -303,8 +303,11 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 		const path = `actions/runs/${run.id}/attempts/${attempt}`;
 		const metadata: Run = actions.api(path);
 		assert(trusted(metadata, definition) && metadata.id === run.id && metadata.run_attempt === attempt &&
-			metadata.head_sha === run.head_sha && metadata.created_at === run.created_at && metadata.status === "completed" &&
+			metadata.head_sha === run.head_sha && metadata.status === "completed" &&
 			(attempt !== run.run_attempt || metadata.conclusion === run.conclusion), "PREVIEW_MIRROR_UNTRUSTED");
+		// GitHub can report a later created_at on the attempt endpoint than on the run.
+		const attemptStart = Date.parse(metadata.run_started_at);
+		assert(Date.parse(run.created_at) <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
 		const attemptJobs = previewAttemptJobs(run.id, attempt, actions.api);
 		const jobs = attemptJobs.filter((job) => manual ? job.name === "mirror" : job.name.startsWith("mirror preview "));
 		if (!jobs.length) continue;
@@ -330,8 +333,7 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 				step.status === "completed" && step.conclusion === "success"), "PREVIEW_MIRROR_JOB_INVALID");
 		const start = Date.parse(job.started_at);
 		const end = Date.parse(job.completed_at ?? "");
-		const attemptStart = Date.parse(metadata.run_started_at);
-		assert(Date.parse(metadata.created_at) <= attemptStart && start <= end &&
+		assert(start <= end &&
 			(!inherited || (job.started_at === inherited.started_at && job.completed_at === inherited.completed_at)), "PREVIEW_MIRROR_JOB_INVALID");
 		if (start >= attemptStart) return attempt;
 		assert(end <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
