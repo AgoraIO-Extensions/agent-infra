@@ -117,8 +117,10 @@ Issue。文档和普通代码 PR 使用同一规则。
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
 
-Issue Gate 在 PR 的 opened、reopened、synchronize、edited 和 ready_for_review 事件运行；CI
-按自身 workflow 事件运行。
+PR 创建、重新打开、推送新提交、编辑或转为可评审时，GitHub 按各 workflow 的
+`on` 配置运行 [CI](../../.github/workflows/ci.yml) 和
+[Issue Gate](../../.github/workflows/pr-gates.yml)。
+从旧 main 分出的 PR 也可以在原有 head 上运行属性测试。
 
 Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论读取失败时 fail closed。认领不一致时
 失败描述说明当前会话和交接方法，并按固定类别计数被忽略的认领评论，不输出评论正文或用户名。
@@ -137,14 +139,8 @@ Workload kind。标签使用 GitHub 原生权限管理；AI 不得自行添加�
 head 正在执行的 CI，再重跑该 head 最近一次 CI。重跑时 `Check CI exemption` 回读实时标签，因此重跑
 旧运行也不能复用已撤销的标签。当前 head 尚无 CI 运行时不处理，由即将开始的运行自行回读。
 移除 `ci:skip` 后恢复正常检查，标签保留期间的新提交继续豁免；只操作当前 head 的运行。
-读取失败时运行原有 CI，不能因此豁免。main push、独立 Connection E2E、Issue Gate、
-conversation resolution 与外部验收不受该标签影响。
-
-其他标签的增删不触发 CI workflow。已观察到：标签事件产生的新 CI 运行若不含 `CI` 检查，会让同一
-head 上已通过的 `CI` 不再被计入，PR 停在 BLOCKED；重跑旧运行也不能恢复，只有更新的真实运行可以
-（#3935）。因此 CI 只订阅 `opened`、`synchronize`、`reopened` 与 main push，汇总 job 固定名为
-`CI` 并总是执行，以报告豁免或失败的 lane。`CI waiver` 对其他标签直接结束，不取消、不重跑 CI，
-也不发布任何检查。
+读取标签失败时执行完整 CI。豁免后，PR 仍须通过 secret scan、Issue Gate 和 GitHub 的讨论解决检查。
+main push、独立 Connection E2E 和现场验收各自执行原有检查。
 
 #### CI runner 选择
 
