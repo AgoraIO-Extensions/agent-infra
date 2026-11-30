@@ -229,6 +229,47 @@ it("waits for cold ACP restoration when verifying a command on the original Open
 	}
 });
 
+it("waits for the original cold OpenCode prompt receipt without resending", async () => {
+	const sending = Promise.withResolvers<void>();
+	const acknowledge = Promise.withResolvers<void>();
+	const server = await sdkServer("opencode", async (requestType) => {
+		if (requestType !== "send_agent_message_request") return;
+		sending.resolve();
+		await acknowledge.promise;
+	});
+	const transport = server.connect();
+	const agentId = randomUUID();
+	const messageId = randomUUID();
+	try {
+		await transport.ensureAgent(agentId);
+		server.agent.status = "closed";
+		server.agent.activeTurn = undefined;
+		server.agent.persistence = {
+			provider: server.provider,
+			sessionId: "original-acp",
+		};
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const submitted = transport.send(agentId, messageId, "Continue");
+		await Promise.all([
+			expect(submitted).resolves.toBeUndefined(),
+			sending.promise.then(async () => {
+				await vi.advanceTimersByTimeAsync(35_000);
+				acknowledge.resolve();
+			}),
+		]);
+		expect(
+			server.requests.filter(
+				(row) => row.type === "send_agent_message_request",
+			),
+		).toMatchObject([{ agentId, messageId }]);
+	} finally {
+		acknowledge.resolve();
+		vi.useRealTimers();
+		await transport.close();
+		server.close();
+	}
+});
+
 it("updates an idle original SDK agent to the saved model and reasoning without creating or prompting", async () => {
 	const server = await sdkServer("codex");
 	const transport = server.connect();

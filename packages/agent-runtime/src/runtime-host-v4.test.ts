@@ -3183,9 +3183,14 @@ it.each(["current", "expired", "revoked-before-send"] as const)(
 	30000,
 );
 
-it.each(["renew", "stop"] as const)(
-	"cold first model request after %s",
-	async (decision) => {
+it.each([
+	["expired", "renew"],
+	["expired", "stop"],
+	["recovery", "renew"],
+	["recovery", "stop"],
+] as const)(
+	"cold first model request after %s followed by %s",
+	async (initial, decision) => {
 		const f = await setup();
 		const accepted = await f.host.submitTurnV4(f.transport);
 		const native = f.store.nativeSessionRef(accepted.hostSessionRef);
@@ -3198,6 +3203,30 @@ it.each(["renew", "stop"] as const)(
 			schemaVersion: 3 as const,
 			hostSessionRef: accepted.hostSessionRef,
 		};
+		if (initial === "recovery") {
+			const session = f.store.getSessionForQuery(
+				accepted.hostSessionRef,
+				base,
+				base.operation.executionDeliveryFence,
+			);
+			const request = signV3Fixture(
+				{
+					...base,
+					originalOperationDigest:
+						session.operations[base.executionId]!.requestDigest,
+				},
+				"session.status",
+				{
+					now: now + 30_000,
+					purpose: "control",
+					reason: "recovery",
+					claims: { controlRecordId: "cold-status-recovery" },
+				},
+			);
+			await expect(
+				f.host.recoverStatusV3(request, verifyRuntimeV2Fixture(request.grant)),
+			).resolves.toMatchObject({ outcome: "found", status: "running" });
+		}
 		const { completeClaudeResponse } = await import(
 			"./claude-native.test-support.js"
 		);
@@ -3272,7 +3301,12 @@ it.each(["renew", "stop"] as const)(
 				{
 					...base,
 					requestId: "stop-1",
-					operation: { ...base.operation, kind: "stop" as const, id: "stop-1" },
+					operation: {
+						...base.operation,
+						kind: "stop" as const,
+						id: "stop-1",
+						deliveryFence: base.operation.deliveryFence + 1,
+					},
 				},
 				"turn.stop",
 				{ now: now + 30_000, purpose: "control", reason: "stop" },
