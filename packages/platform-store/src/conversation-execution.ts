@@ -175,6 +175,22 @@ import { writeTaskApiAuditV1 } from "./task-api-audit.js";
 import { insertTaskAuthorization } from "./task-authorization.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
+/** Hermes 的企微入站批次等待窗口，按当前消息类型重新计时。 */
+const conversationTextMergeLongThresholdV1 = 3_900;
+const conversationTextMergeWindowMsV1 = 600;
+const conversationLongTextMergeWindowMsV1 = 2_000;
+
+function conversationMergeWindowMsV1(
+	textValue: string,
+	attachmentCount: number,
+): number {
+	if (textValue.length > 0)
+		return Array.from(textValue).length >= conversationTextMergeLongThresholdV1
+			? conversationLongTextMergeWindowMsV1
+			: conversationTextMergeWindowMsV1;
+	return attachmentCount > 0 ? conversationAttachmentMergeWindowMsV1 : 0;
+}
+
 function legacyWebExecutionBinding(
 	authority: ConversationExecutionAuthorityV1,
 ) {
@@ -1741,16 +1757,23 @@ export class PostgresConversationExecutionTransactionV1
 					 ${plan.message.createdAt}, ${plan.message.createdAt})
 			`,
 			);
+			const mergeWindowMs =
+				plan.attachmentWindow === undefined
+					? 0
+					: conversationMergeWindowMsV1(
+							plan.message.text,
+							request.command.attachments?.length ?? 0,
+						);
 			if (plan.kind === "merge") {
-				// #3374：并入的消息不新建 outbox。文字消息结束合并窗口，Turn 立即可认领（更新
-				// available_at 会唤醒 Worker）；只含附件的消息重新计时。原 Turn 必须从未被认领。
+				// #3374/#4585：并入的消息不新建 outbox。按当前消息的 Hermes 等待时长
+				// 重新计时。原 Turn 必须从未被认领。
 				const reopened = await awaitConversationExecutionQueryV1(
 					transaction,
 					transaction<{ id: string }[]>`
 					update platform.outbox_items
 					set available_at = ${
 						plan.attachmentWindow === "extend"
-							? transaction`clock_timestamp() + ${conversationAttachmentMergeWindowMsV1}::bigint * interval '1 millisecond'`
+							? transaction`clock_timestamp() + ${mergeWindowMs}::bigint * interval '1 millisecond'`
 							: transaction`clock_timestamp()`
 					},
 						updated_at = clock_timestamp()
@@ -1797,9 +1820,9 @@ export class PostgresConversationExecutionTransactionV1
 							// 排队消息的 Turn 只能由认领的等待判定准入（与任务 API 相同）。
 							plan.kind === "queued"
 								? transaction`'infinity'::timestamptz`
-								: // #3374：只含附件的企微消息打开合并窗口：Turn 在受理后 3 秒内不可认领。
+								: // #3374/#4585：企微消息打开合并窗口，Turn 在 Hermes 等待时长内不可认领。
 									plan.attachmentWindow === "open"
-									? transaction`clock_timestamp() + ${conversationAttachmentMergeWindowMsV1}::bigint * interval '1 millisecond'`
+									? transaction`clock_timestamp() + ${mergeWindowMs}::bigint * interval '1 millisecond'`
 									: plan.outboxIntent.occurredAt
 },
 					 ${plan.outboxIntent.occurredAt}, ${plan.outboxIntent.occurredAt})

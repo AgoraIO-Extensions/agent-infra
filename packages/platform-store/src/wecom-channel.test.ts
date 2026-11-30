@@ -3523,11 +3523,11 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 	});
 });
 
-// #3374：只含附件的企微消息打开 3 秒合并窗口，窗口内同一发送者的消息并入同一个初始 Turn
+// #3374/#4585：企微消息按 Hermes 等待窗口合并，窗口内同一发送者的消息并入同一个初始 Turn
 // （工程 Spec §14.2.4）。窗口状态只在 Platform DB 中：Turn outbox 的可认领时间与绑定的消息。
 // 每个用例经过多次真实受理事务；CI 负载下放宽默认 5 秒的超时（同 #3227 的媒体集成测试）。
 const mergeTimeout = { timeout: 60_000 };
-describe("WeCom attachment merge window (#3374)", () => {
+describe("WeCom message merge window (#3374, #4585)", () => {
 	const mergeAuthorization: WecomAuthorizationPortV1 = {
 		async authorize(scope, ...rest) {
 			const allowed = await allowedAuthorization.authorize(scope, ...rest);
@@ -3642,6 +3642,13 @@ describe("WeCom attachment merge window (#3374)", () => {
 			select available_at > clock_timestamp() as open from platform.outbox_items
 			where id = ${`conversation:turn:${executionId}`}`;
 		return row?.open;
+	};
+	const remainingWindowMs = async (executionId: string | null) => {
+		const [row] = await sql<{ remaining: number }[]>`
+			select extract(epoch from (available_at - clock_timestamp())) * 1000 as remaining
+			from platform.outbox_items
+			where id = ${`conversation:turn:${executionId}`}`;
+		return Number(row?.remaining ?? 0);
 	};
 	const messagesOf = (executionId: string | null) =>
 		sql<{ message_id: string; text: string }[]>`
@@ -3863,6 +3870,8 @@ describe("WeCom attachment merge window (#3374)", () => {
 				first.executionId,
 				first.executionId,
 			]);
+			await sql`update platform.outbox_items set available_at = clock_timestamp()
+				where id = ${`conversation:turn:${first.executionId}`}`;
 			const files = await sql<{ file_id: string; message_id: string }[]>`
 				select f.file_id, f.record->>'messageId' as message_id
 				from platform.files f
@@ -3984,7 +3993,7 @@ describe("WeCom attachment merge window (#3374)", () => {
 	);
 
 	it(
-		"merges an image and the following text into one Turn and ends the image stream as merged",
+		"merges an image and the following text into one Turn and retimes the batch",
 		mergeTimeout,
 		async () => {
 			await settleReceipts();
@@ -4003,8 +4012,8 @@ describe("WeCom attachment merge window (#3374)", () => {
 				conversationId: image.conversationId,
 				executionId: image.executionId,
 			});
-			// 文字消息结束窗口；两条消息都绑定到同一个 Execution，没有第二个 Turn。
-			expect(await windowOf(image.executionId)).toBe(false);
+			// 文字消息按 Hermes 短文本窗口重新计时；两条消息都绑定到同一个 Execution。
+			expect(await windowOf(image.executionId)).toBe(true);
 			const messages = await messagesOf(image.executionId);
 			expect(messages.map((row) => row.text)).toEqual(["", "图里写了什么？"]);
 			expect(
@@ -4023,6 +4032,8 @@ describe("WeCom attachment merge window (#3374)", () => {
 				attachments: [file?.file_id],
 			});
 			expect(file?.message_id).toBe(messages[0]?.message_id);
+			await sql`update platform.outbox_items set available_at = clock_timestamp()
+				where id = ${`conversation:turn:${image.executionId}`}`;
 			// 重投文字消息只重放回执，不会再次绑定或改变窗口。
 			expect(
 				await mergeChannel().receive(
@@ -4050,6 +4061,52 @@ describe("WeCom attachment merge window (#3374)", () => {
 	);
 
 	it(
+		"uses Hermes short, long, and attachment windows",
+		mergeTimeout,
+		async () => {
+			await settleReceipts();
+			const short = await mergeChannel().receive(
+				event("merge_window_short", "merge_window_short", {
+					text: "a".repeat(3_899),
+					images: 0,
+				}),
+			);
+			const shortRemaining = await remainingWindowMs(short.executionId);
+			expect(shortRemaining).toBeGreaterThan(400);
+			expect(shortRemaining).toBeLessThan(1_200);
+
+			const long = await mergeChannel().receive(
+				event("merge_window_long", "merge_window_long", {
+					text: "a".repeat(3_900),
+					images: 0,
+				}),
+			);
+			const longRemaining = await remainingWindowMs(long.executionId);
+			expect(longRemaining).toBeGreaterThan(1_700);
+			expect(longRemaining).toBeLessThan(2_600);
+
+			const attachment = await mergeChannel().receive(
+				event("merge_window_attachment", "merge_window_attachment"),
+			);
+			const attachmentRemaining = await remainingWindowMs(
+				attachment.executionId,
+			);
+			expect(attachmentRemaining).toBeGreaterThan(500);
+			expect(attachmentRemaining).toBeLessThan(1_400);
+
+			for (const executionId of [
+				short.executionId,
+				long.executionId,
+				attachment.executionId,
+			]) {
+				await sql`update platform.outbox_items set available_at = clock_timestamp()
+					where id = ${`conversation:turn:${executionId}`}`;
+				await completeWecomExecutionFixture(sql, executionId);
+			}
+		},
+	);
+
+	it(
 		"merges several images within the limit, re-timing the window until the text",
 		mergeTimeout,
 		async () => {
@@ -4073,10 +4130,12 @@ describe("WeCom attachment merge window (#3374)", () => {
 				event(sender, "merge_images_text", { text: "比较这三张图", images: 0 }),
 			);
 			expect(text.executionId).toBe(first.executionId);
-			expect(await windowOf(first.executionId)).toBe(false);
+			expect(await windowOf(first.executionId)).toBe(true);
 			const input = await turnInput(first.conversationId, first.executionId);
 			expect(input.text).toBe("比较这三张图");
 			expect(input.attachments).toHaveLength(3);
+			await sql`update platform.outbox_items set available_at = clock_timestamp()
+			where id = ${`conversation:turn:${first.executionId}`}`;
 			await completeWecomExecutionFixture(sql, first.executionId);
 		},
 	);
@@ -4122,7 +4181,7 @@ describe("WeCom attachment merge window (#3374)", () => {
 	);
 
 	it(
-		"never merges a text-first Turn, a Web-style authority or another sender's message",
+		"merges a text-first Turn while preserving sender and authority boundaries",
 		mergeTimeout,
 		async () => {
 			await settleReceipts();
@@ -4130,11 +4189,18 @@ describe("WeCom attachment merge window (#3374)", () => {
 			const textFirst = await mergeChannel().receive(
 				event(sender, "merge_text_first", { text: "先发文字", images: 0 }),
 			);
-			expect(await windowOf(textFirst.executionId)).toBe(false);
+			expect(await windowOf(textFirst.executionId)).toBe(true);
 			const followUp = await mergeChannel().receive(
 				event(sender, "merge_text_first_image", { busy: true }),
 			);
-			expect(followUp).toMatchObject({ status: "busy", executionId: null });
+			expect(followUp).toMatchObject({
+				status: "accepted",
+				conversationId: textFirst.conversationId,
+				executionId: textFirst.executionId,
+			});
+			expect(await messagesOf(textFirst.executionId)).toHaveLength(2);
+			await sql`update platform.outbox_items set available_at = clock_timestamp()
+				where id = ${`conversation:turn:${textFirst.executionId}`}`;
 			await completeWecomExecutionFixture(sql, textFirst.executionId);
 			// 群里另一位发送者的文字进入自己的会话，不会并入前一位发送者的附件任务。
 			const alice = await mergeChannel().receive(

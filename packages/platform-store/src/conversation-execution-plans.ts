@@ -306,13 +306,13 @@ export function validateMessagePlan(
 			conversation.status !== "active"
 		)
 			unavailable();
-		// #3374：只有企微智能机器人只含附件的消息打开合并窗口。
+		// #3374/#4585：只有企微智能机器人消息打开合并窗口。
 		if (
 			hasAttachmentWindow &&
 			(input.attachmentWindow !== "open" ||
 				authority.attachmentMergeWindow !== true ||
-				request.command.text !== "" ||
-				(request.command.attachments?.length ?? 0) === 0)
+				(request.command.text === "" &&
+					(request.command.attachments?.length ?? 0) === 0))
 		)
 			unavailable();
 		const execution = parseExecution(input.execution);
@@ -384,7 +384,7 @@ export function validateMessagePlan(
 			lastEventSequence: active.lastEventSequence,
 		});
 	} else if (input.kind === "merge") {
-		// #3374：并入合并窗口内尚未认领的 Execution；Store 已在 Conversation 锁内判定窗口仍打开。
+		// #3374/#4585：并入合并窗口内尚未认领的 Execution；Store 已在 Conversation 锁内判定窗口仍打开。
 		const active = state.activeExecution;
 		const added = request.command.attachments?.length ?? 0;
 		if (
@@ -398,8 +398,7 @@ export function validateMessagePlan(
 			(added > 0 &&
 				active.attachmentMerge.attachmentCount + added >
 					conversationAttachmentMergeMaxCountV1) ||
-			input.attachmentWindow !==
-				(request.command.text === "" ? "extend" : "close") ||
+			input.attachmentWindow !== "extend" ||
 			current.status !== "active" ||
 			conversation.status !== "active" ||
 			message.executionId !== active.executionId ||

@@ -149,9 +149,8 @@ export interface ConversationExecutionAuthorityV1 {
 	readonly authorizationRevision: string;
 	readonly supportsSupplementaryInstruction: boolean;
 	/**
-	 * #3374：企微智能机器人入站的附件合并窗口（工程 Spec §14.2.4）。只由服务端的企微授权设置，
-	 * 只适用于 `wecom_bot:` 渠道：只含附件的消息新建的 Execution 在
-	 * {@link conversationAttachmentMergeWindowMsV1} 内不可认领，窗口内同一发送者的消息并入它。
+	 * #3374/#4585：企微智能机器人入站的消息合并窗口（工程 Spec §14.2.4）。只由服务端的企微授权设置，
+	 * 只适用于 `wecom_bot:` 渠道。文本、附件以及文本附件消息在窗口内按同一发送者的输入顺序并入同一个 Turn。
 	 */
 	readonly attachmentMergeWindow?: true;
 	readonly taskBoundary?: TaskAuthorizationBoundaryV1;
@@ -159,8 +158,8 @@ export interface ConversationExecutionAuthorityV1 {
 	readonly personalApiAdmissionAuthority?: PersonalApiTaskAdmissionAuthorityV1;
 }
 
-/** #3374：只含附件的消息新建的 Execution 不可认领的时长（工程 Spec §14.2.4）。 */
-export const conversationAttachmentMergeWindowMsV1 = 3_000;
+/** #4585：附件消息初始批次的 Hermes 等待窗口。 */
+export const conversationAttachmentMergeWindowMsV1 = 800;
 /** #3374：一个 Execution 经合并最多带的附件数；超出时新消息不再并入。 */
 export const conversationAttachmentMergeMaxCountV1 = 10;
 
@@ -575,13 +574,13 @@ export interface CreateConversationWritePlanV1 {
 export interface ConversationMessageWritePlanV1 {
 	readonly schemaVersion: 1;
 	/**
-	 * `merge`（#3374）：消息作为新 Message 绑定到合并窗口内尚未认领的 Execution，组成同一个初始
-	 * Turn；不新建 Execution 或 outbox。
+	 * `merge`（#3374/#4585）：消息作为新 Message 绑定到合并窗口内尚未认领的 Execution，
+	 * 组成同一个初始 Turn；不新建 Execution 或 outbox。
 	 */
 	readonly kind: "initial" | "supplement" | "merge" | "queued";
 	/**
-	 * #3374：合并窗口的变化。`open` 只用于只含附件的初始消息；`close` 是并入的文字消息，Turn
-	 * 立即可认领；`extend` 是并入的只含附件的消息，窗口重新计时。
+	 * #3374/#4585：消息合并窗口的变化。`open` 用于初始消息；`extend` 用于窗口内的每条
+	 * 后续消息，Store 按 Hermes 的文本或附件等待时长重新计时。`close` 仅保留用于旧计划回放。
 	 */
 	readonly attachmentWindow?: "open" | "close" | "extend";
 	readonly conversation: ConversationExecutionConversationStateV1;

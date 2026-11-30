@@ -503,8 +503,9 @@ export function createConversationExecutionUseCaseV1(
 							const queue = state.queue ?? { waitingCount: 0 };
 							const active = state.activeExecution;
 							const attachmentCount = command.attachments?.length ?? 0;
-							// #3374：合并窗口内尚未认领的 Execution 接收同一发送者的消息，组成同一个初始 Turn。
-							// 文字消息结束窗口；只含附件的消息重新计时，并入后附件不超过上限。
+							// #3374/#4585：合并窗口内尚未认领的 Execution 接收同一发送者的消息，
+							// 按入站顺序组成同一个初始 Turn。每条消息都会重新计时，只有显式的
+							// /busy 或 /new 边界会提前结束窗口。
 							const merge =
 								active !== undefined &&
 								authority.attachmentMergeWindow === true &&
@@ -639,12 +640,7 @@ export function createConversationExecutionUseCaseV1(
 								return {
 									schemaVersion: 1,
 									kind: merge ? "merge" : "supplement",
-									...(merge
-										? {
-												attachmentWindow:
-													command.text === "" ? "extend" : "close",
-											}
-										: {}),
+									...(merge ? { attachmentWindow: "extend" as const } : {}),
 									conversation: {
 										...selectedConversation,
 										lastConversationCursor:
@@ -734,10 +730,10 @@ export function createConversationExecutionUseCaseV1(
 							return {
 								schemaVersion: 1,
 								kind: "initial",
-								// #3374：只含附件的企微消息打开合并窗口，等待随后的文字组成同一个 Turn。
+								// #3374/#4585：企微智能机器人消息打开合并窗口，等待短时间内的
+								// 后续文本或附件组成同一个 Turn。
 								...(authority.attachmentMergeWindow === true &&
-								command.text === "" &&
-								(command.attachments?.length ?? 0) > 0
+								(command.text !== "" || (command.attachments?.length ?? 0) > 0)
 									? { attachmentWindow: "open" as const }
 									: {}),
 								conversation: {
