@@ -896,6 +896,27 @@ test("a parent retry can use a completed manual mirror while the automatic mirro
 	assert.deepEqual(f.mirrorDispatches, []);
 });
 
+test("a parent retry finds a historical manual mirror that completes after the first poll", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+	const manual = addManualMirror(f, 82, 5, f.receipt);
+	manual.status = "in_progress";
+	manual.conclusion = null;
+	let waits = 0;
+	await f.execute(() => {
+		assert.equal(++waits, 1);
+		manual.status = "completed";
+		manual.conclusion = "success";
+	});
+	assert.equal(f.mirrorDispatches.length, 0);
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
+});
+
 test("a parent retry with no manual receipt keeps waiting for the queued automatic mirror", async (t) => {
 	const f = fixture(t);
 	f.env.GITHUB_RUN_ATTEMPT = "2";
