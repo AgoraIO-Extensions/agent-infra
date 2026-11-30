@@ -1891,6 +1891,55 @@ it("sends the active final and authorized media to the original group after its 
 	).toBe("failed");
 });
 it.each([
+	[1, 1000],
+	[30, 1],
+])(
+	"keeps one active text slot when files have a higher limit (%i/min, %i/hour)",
+	async (perMinute, perHour) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 20480,
+				perMinute: target.kind === "text" ? perMinute : 30,
+				perHour: target.kind === "text" ? perHour : 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0]!;
+		const frames = provider(s.socket);
+		const file = mediaInput(message, {
+			name: "answer.pdf",
+			kind: "file",
+			bytes: fileBytes(64),
+		});
+		const input = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			activeChannelRevision: "rev1",
+		};
+		const plans = await s.adapter.sender.planMedia({
+			...input,
+			files: [file.file],
+		});
+		const outcome = await s.adapter.sender.send({
+			...input,
+			text: "final",
+			revalidate: async () => true,
+		});
+		expect({
+			plans,
+			outcome,
+			sends: frames.filter((frame) => frame.cmd === "aibot_send_msg").length,
+		}).toEqual({ plans: ["rate_limited"], outcome: "sent", sends: 1 });
+	},
+);
+it.each([
 	[6000, "unknown"],
 	[45009, "failed"],
 	[null, "unknown"],

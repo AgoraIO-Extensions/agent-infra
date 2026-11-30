@@ -965,6 +965,15 @@ export function createWecomWebSocketV1(options: {
 				const resolved = await currentRoute(input, undefined, active);
 				if (!resolved || !(await current())) return null;
 				releaseReservation(resolved.ws.requestId);
+				const textLimits =
+					input.activeChannelRevision === undefined
+						? null
+						: await activeLimits({
+								...input,
+								channelRevision: input.activeChannelRevision,
+								kind: "text",
+							});
+				if (active && !textLimits) return null;
 				const instant = now().getTime();
 				const conversation = conversationWindow(resolved.route.scope);
 				let room = Math.min(
@@ -979,7 +988,7 @@ export function createWecomWebSocketV1(options: {
 					| "unsupported_type"
 				)[] = [];
 				for (const file of input.files) {
-					if (input.activeChannelRevision !== undefined) {
+					if (textLimits && input.activeChannelRevision !== undefined) {
 						const limits = await activeLimits({
 							...input,
 							channelRevision: input.activeChannelRevision,
@@ -996,8 +1005,8 @@ export function createWecomWebSocketV1(options: {
 						if (
 							conversation.available(
 								instant,
-								limits.perMinute,
-								limits.perHour,
+								Math.min(textLimits.perMinute, limits.perMinute),
+								Math.min(textLimits.perHour, limits.perHour),
 							) <= 1
 						) {
 							plans.push("rate_limited");
