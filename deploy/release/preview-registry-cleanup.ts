@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { prefixPattern, previewImageNames } from "./image-mirror.ts";
 
-type InstalledImage = { name: string; digest: string };
+type Image = { name: string; digest: string };
+type InstalledImage = Image & { prefixSha256: string };
 type Artifact = { digest: string; tags?: { name: string }[] | null };
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 
@@ -22,23 +24,33 @@ function installedImages(encoded: string | undefined): InstalledImage[] {
 		throw new Error(invalid);
 	}
 	assert(Array.isArray(images), invalid);
-	const expected = new Set(previewImageNames);
-	assert(images.length === 0 || images.length === expected.size, invalid);
+	const names = new Set<string>();
+	const installed = new Map<string, InstalledImage>();
 	for (const image of images) {
-		assert(image && expected.delete(image.name) && typeof image.digest === "string" && digestPattern.test(image.digest), invalid);
+		assert(image && previewImageNames.includes(image.name), invalid);
+		assert(typeof image.digest === "string" && digestPattern.test(image.digest), invalid);
+		assert(typeof image.prefixSha256 === "string" && /^[a-f0-9]{64}$/u.test(image.prefixSha256), invalid);
+		names.add(image.name);
+		installed.set(`${image.prefixSha256}/${image.name}@${image.digest}`, image);
 	}
-	return images;
+	assert(!images.length || names.size === previewImageNames.length, invalid);
+	return [...installed.values()];
 }
 
 /** The protected writer runs this after the slot is empty. Shared images live outside preview/p1. */
 export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fetch) {
 	const images = installedImages(env.PREVIEW_CLEANUP_IMAGES);
-	const deleted: InstalledImage[] = [];
+	const deleted: Image[] = [];
 	let preserved = 0;
 	if (!images.length) return { deleted, preserved };
 
 	const prefix = env.MIRROR_REPOSITORY_PREFIX ?? "";
 	assert(prefixPattern.test(prefix), "PREVIEW_REGISTRY_PREFIX_INVALID");
+	const slotPrefixSha256 = createHash("sha256").update(prefix + "/preview/p1").digest("hex");
+	const candidates = images.filter(image => image.prefixSha256 === slotPrefixSha256);
+	preserved = images.length - candidates.length;
+	if (!candidates.length) return { deleted, preserved };
+
 	const { MIRROR_REGISTRY_USERNAME: username, MIRROR_REGISTRY_PASSWORD: password } = env;
 	assert(username && password, "PREVIEW_REGISTRY_AUTH_MISSING");
 	const [host, project, ...repositoryPath] = prefix.split("/");
@@ -51,7 +63,7 @@ export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fet
 		return response;
 	}
 
-	for (const { name, digest } of images) {
+	for (const { name, digest } of candidates) {
 		const repository = [...repositoryPath, "preview", "p1", name].join("/");
 		const target = `https://${host}/api/v2.0/projects/${project}/repositories/${encodeURIComponent(encodeURIComponent(repository))}/artifacts/${digest}`;
 		const current = await request(target + "?with_tag=true");

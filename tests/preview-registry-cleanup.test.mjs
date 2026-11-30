@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { cleanPreviewImages } from "../deploy/release/preview-registry-cleanup.ts";
 
@@ -23,9 +24,13 @@ const artifact = (n) => {
 	const hex = n.toString(16).padStart(64, "0");
 	return { digest: `sha256:${hex}`, tags: [{ name: `sha256-${hex}` }] };
 };
+const prefixSha256 = createHash("sha256")
+	.update("registry.example.invalid/project/eep/agent-infra/preview/p1")
+	.digest("hex");
 const installed = names.map((name, i) => ({
 	name,
 	digest: artifact(i + 1).digest,
+	prefixSha256,
 }));
 const web = installed.find((image) => image.name === "web");
 const encode = (images) =>
@@ -34,7 +39,7 @@ const env = { ...registryEnv, PREVIEW_CLEANUP_IMAGES: encode(installed) };
 const reply = (status, value) =>
 	new Response(value === undefined ? null : JSON.stringify(value), { status });
 
-function harbor(rows = [], override = () => undefined) {
+function harbor(rows = [], override = () => undefined, expected = installed) {
 	const paths = new Map(
 		names.map((name) => {
 			const repo = encodeURIComponent(
@@ -68,10 +73,14 @@ function harbor(rows = [], override = () => undefined) {
 		);
 		const digest = decodeURIComponent(url.pathname.slice(index + 1));
 		const method = request.method;
-		assert.equal(
-			digest,
-			installed.find((image) => image.name === name).digest,
-			"only the recorded digest in each slot repository may be requested",
+		assert.ok(
+			expected.some(
+				(image) =>
+					image.name === name &&
+					image.digest === digest &&
+					image.prefixSha256 === prefixSha256,
+			),
+			"only recorded digests in the original slot repository may be requested",
 		);
 		const call = { name, digest, method };
 		calls.push(call);
@@ -91,7 +100,7 @@ test("cleanup deletes only the installed digest and leaves other builds in the s
 	const otherBuild = artifact(101);
 	const { fetch, calls, items } = harbor([candidate, otherBuild]);
 	assert.deepEqual(await cleanPreviewImages(env, fetch), {
-		deleted: [web],
+		deleted: [{ name: web.name, digest: web.digest }],
 		preserved: 0,
 	});
 	assert.deepEqual([...items.keys()], [otherBuild.digest]);
@@ -104,6 +113,59 @@ test("cleanup deletes only the installed digest and leaves other builds in the s
 		deleted: [],
 		preserved: 0,
 	});
+});
+
+test("cleanup follows installed revisions and retains digests from other repository prefixes", async () => {
+	const prior = artifact(names.indexOf("web") + 1);
+	const next = artifact(101);
+	const builtOnly = artifact(102);
+	const migrated = artifact(103);
+	const previousPrefix = createHash("sha256")
+		.update("registry.example.invalid/old-project/eep/agent-infra/preview/p1")
+		.digest("hex");
+	const newerWeb = { ...web, digest: next.digest };
+	const movedWeb = {
+		...web,
+		digest: migrated.digest,
+		prefixSha256: previousPrefix,
+	};
+	const history = [
+		...installed,
+		...installed.map((image) => (image.name === "web" ? newerWeb : image)),
+		movedWeb,
+		movedWeb,
+	];
+	const { fetch, items, calls } = harbor(
+		[prior, next, builtOnly, migrated],
+		undefined,
+		history,
+	);
+	const result = await cleanPreviewImages(
+		{ ...env, PREVIEW_CLEANUP_IMAGES: encode(history) },
+		fetch,
+	);
+	assert.deepEqual(result, {
+		deleted: [web, newerWeb].map(({ name, digest }) => ({ name, digest })),
+		preserved: 1,
+	});
+	assert.deepEqual([...items.keys()], [builtOnly.digest, migrated.digest]);
+	assert.deepEqual(
+		calls
+			.filter((call) => call.name === "web")
+			.map(({ method, digest }) => [method, digest]),
+		[
+			["GET", prior.digest],
+			["DELETE", prior.digest],
+			["GET", prior.digest],
+			["GET", next.digest],
+			["DELETE", next.digest],
+			["GET", next.digest],
+		],
+	);
+	assert.equal(
+		calls.filter((call) => call.name !== "web").length,
+		names.length - 1,
+	);
 });
 
 test("cleanup preserves untagged artifacts, old tags and aliases on an installed digest", async () => {
@@ -142,8 +204,15 @@ test("missing, malformed and noncanonical installation inputs fail before any re
 		encode({}),
 		encode(installed) + "!",
 		encode(installed.slice(0, -1)),
-		encode([...installed, web]),
 		encode([...installed.slice(0, -1), web]),
+		encode([
+			...installed.slice(0, -1),
+			{ ...installed.at(-1), prefixSha256: "other-prefix" },
+		]),
+		encode([
+			...installed.slice(0, -1),
+			{ ...installed.at(-1), prefixSha256: undefined },
+		]),
 		encode([
 			...installed.slice(0, -1),
 			{ name: "other/project", digest: web.digest },
