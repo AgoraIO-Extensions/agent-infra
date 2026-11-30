@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
@@ -464,6 +465,77 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 	);
 	assert.throws(() =>
 		validateTemplatePreflightJob({ ...job, protocol: "openai-responses-v1" }),
+	);
+});
+
+test("ECI template preflight pins a source-bound ImageCache and disables cold pulls", () => {
+	const job = validateTemplatePreflightJob({
+		...baseJob,
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		transport: "paseo-sdk-pod",
+		imageReference: `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${baseJob.imageDigest}`,
+		resourceProfileRef: "codex-sdk-test",
+		storageSize: "20Gi",
+		storageClassName: "disk",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+		imageCacheId: "imc-test123",
+	});
+	const { pod } = renderTemplatePreflightPod({
+		job,
+		owner: "cache-test",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "test",
+	});
+	assert.equal(
+		pod.metadata.annotations["k8s.aliyun.com/eci-imc-id"],
+		"imc-test123",
+	);
+	assert.equal(
+		pod.metadata.annotations["k8s.aliyun.com/imc-perfect-match"],
+		"true",
+	);
+	assert.equal(
+		pod.metadata.annotations["k8s.aliyun.com/eci-auto-imc"],
+		"false",
+	);
+	assert.deepEqual(
+		[...(pod.spec.initContainers ?? []), ...pod.spec.containers].map(
+			(container) => container.imagePullPolicy,
+		),
+		["Never", "Never"],
+	);
+});
+
+test("template preflight cache selection is source and image bound", () => {
+	const imageReference = baseJob.imageReference;
+	const receipt = {
+		schemaVersion: 1,
+		kind: "ack-image-cache",
+		status: "ready",
+		sourceSha: baseJob.sourceCommit,
+		platform: "linux/amd64",
+		caches: [{ id: "imc-test123", images: [imageReference] }],
+	};
+	assert.equal(
+		cacheIdForTemplatePreflight(receipt, baseJob.sourceCommit, imageReference),
+		"imc-test123",
+	);
+	assert.throws(
+		() => cacheIdForTemplatePreflight(receipt, "b".repeat(40), imageReference),
+		/PREFLIGHT_CACHE_SOURCE_MISMATCH/u,
+	);
+	assert.throws(
+		() =>
+			cacheIdForTemplatePreflight(
+				receipt,
+				baseJob.sourceCommit,
+				`registry.example.test/runtime@sha256:${"c".repeat(64)}`,
+			),
+		/PREFLIGHT_CACHE_NOT_READY/u,
 	);
 });
 

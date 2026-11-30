@@ -158,6 +158,7 @@ export function validateTemplatePreflightJob(value) {
 		"approvedRelayOrigin", "grantPrivateKeyFile", "runtimeServiceTokenFile", "relayKeyFile",
 		"sessionRuntimePlacement", "expectedResourceLimits", "expectedNodePrefix", "expectedReply", "placement", "imagePullSecret",
 		"podReadyTimeoutSeconds", "resourceProfileRef", "resources", "codexSessionExecutor", "workspaceSnapshotEgress", "storageSize", "storageClassName", "modelEgress", "dnsEgress", "allowedPodTopologyLabelValues", "validationContext",
+		"imageCacheId",
 	]);
 	if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error("JOB_UNBOUNDED");
 	if (value.transport !== undefined) {
@@ -169,6 +170,8 @@ export function validateTemplatePreflightJob(value) {
 		const target = templateValidationContextV1Schema.parse(value.validationContext);
 		if (target.sourceCommit !== value.sourceCommit || target.namespace !== value.namespace) throw new Error("PREFLIGHT_TARGET_INVALID");
 	}
+	if (value.imageCacheId !== undefined && (!/^imc-[a-z0-9]+$/u.test(value.imageCacheId) || value.sessionRuntimePlacement || value.placement?.nodeSelector?.type !== "virtual-kubelet"))
+		throw new Error("PREFLIGHT_CACHE_INVALID");
 	if (
 		value.schemaVersion !== 1 || value.scope !== "isolated-template-real-model" ||
 		!isAbsolute(value.kubeconfig) || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value.namespace) ||
@@ -468,8 +471,15 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 	} else if (!binding) {
 		attestation = containerBoundaryAttestationV1(serviceToken, name);
 	}
-	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet")
-		pod.metadata.annotations = { ...pod.metadata.annotations, ...(!job.sessionRuntimePlacement ? { "k8s.aliyun.com/eci-auto-imc": "false" } : {}) };
+	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet" && !job.sessionRuntimePlacement) {
+		const imageCacheAnnotations = job.imageCacheId === undefined ? {} : {
+			"k8s.aliyun.com/eci-imc-id": job.imageCacheId,
+			"k8s.aliyun.com/imc-perfect-match": "true",
+		};
+		if (job.imageCacheId !== undefined)
+			for (const container of [...pod.spec.initContainers ?? [], ...pod.spec.containers]) container.imagePullPolicy = "Never";
+		pod.metadata.annotations = { ...pod.metadata.annotations, "k8s.aliyun.com/eci-auto-imc": "false", ...imageCacheAnnotations };
+	}
 	return { pod, binding, pvc, serviceAccount, networkPolicy, attestation };
 }
 
