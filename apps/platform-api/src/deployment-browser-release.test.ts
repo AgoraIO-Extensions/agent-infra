@@ -221,6 +221,32 @@ it("keeps a passed journey independent of a failed sibling and unadopted sibling
 	});
 });
 
+it("reports the missing check or a measured blocker in a bound partial journey", async () => {
+	const mixed = structuredClone(receipt);
+	const pi = mixed.templates.find((row) => row.template === "pi");
+	const codex = mixed.templates.find((row) => row.template === "codex");
+	if (!pi || !codex?.checks.files) throw new Error("Missing journey fixture");
+	delete pi.checks.approval;
+	delete codex.checks.approval;
+	codex.checks.files.status = "blocked";
+	adoptionRecord.receiptSha256 = sha(JSON.stringify(mixed));
+	await Promise.all([
+		save(receiptFile, mixed),
+		save(adoptionFile, adoptionRecord),
+	]);
+	const rows = await reader()();
+	expect(rows.get("pi")).toEqual({
+		status: "unavailable",
+		reason: "unknown",
+		check: "approval",
+	});
+	expect(rows.get("codex")).toEqual({
+		status: "unavailable",
+		reason: "blocked",
+		check: "files",
+	});
+});
+
 it.each(["manifest", "config", "policy digest", "runtime path"] as const)(
 	"rejects a different %s for Pi without changing Codex",
 	async (change) => {

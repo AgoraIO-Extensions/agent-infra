@@ -215,7 +215,11 @@ export function readBrowserConformanceRow(
 		check?: Check,
 	) {
 		reasons.push(`${path}${check ? `.${check}` : ""}:${detail}`);
-		if (!failure || (failure.status !== "mismatch" && status === "mismatch"))
+		if (
+			!failure ||
+			(failure.status === "missing" && status !== "missing") ||
+			(failure.status !== "mismatch" && status === "mismatch")
+		)
 			failure = check ? { status, check } : { status };
 	}
 	for (const field of ["agentHash", "sessionHash", "executionHash"]) {
@@ -317,9 +321,13 @@ export function readBrowserTemplateConformanceV2(
 	const imageDigest = header.expected.imageDigests[template];
 	if (checked.failure) {
 		const { status, check } = checked.failure;
-		if (status === "missing" || status === "mismatch")
-			return check ? { status, check } : { status };
-		return { status, check, imageDigest };
+		if (status === "mismatch") return check ? { status, check } : { status };
+		// A bound journey with missing evidence has a pending check in the catalog.
+		return {
+			status: status === "missing" ? "unknown" : status,
+			check,
+			imageDigest,
+		};
 	}
 	if (
 		Object.keys(checked.passedChecks).length !== browserConformanceChecks.length

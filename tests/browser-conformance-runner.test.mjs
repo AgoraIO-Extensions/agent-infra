@@ -137,7 +137,11 @@ test("requires evidence for all nine checks and preserves independently bound ne
 		checks[check] = { ...entry, unexpected: true };
 		assert.deepEqual(read(), { status: "mismatch", check });
 		delete checks[check];
-		assert.deepEqual(read(), { status: "missing", check });
+		assert.deepEqual(read(), {
+			status: "unknown",
+			check,
+			imageDigest: digests.opencode,
+		});
 		checks[check] = entry;
 	}
 });
