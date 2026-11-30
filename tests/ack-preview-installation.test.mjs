@@ -15,8 +15,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
+import { confirmDestroyTarget } from "../deploy/ack/preview-deploy.ts";
 import {
 	assertPreviewBranch,
+	observeDestroyTarget,
 	persistPreviewMaterial,
 	preparePreviewDeployment,
 	preparePreviewDestroy,
@@ -904,4 +906,74 @@ test("destroy binds an active, terminating or already gone slot to the original 
 	assert.throws(() => preparePreviewDestroy(f.options), /RECEIPT_INVALID/);
 	f.set({ namespace: {} });
 	assert.throws(() => preparePreviewDestroy(f.options), /NAMESPACE_MISMATCH/);
+});
+
+test("a destroy retry cannot adopt a recreated p1 or a later write to the same namespace", (t) => {
+	const f = fixture(t);
+	const runId = "904";
+	f.namespace.metadata.labels["agent-infra.agora.io/preview-status"] = "ready";
+	const marker = {
+		metadata: {
+			uid: id,
+			resourceVersion: "2",
+			namespace: slot,
+			name: "preview-slot-status",
+		},
+		data: {},
+	};
+	const observe = () => observeDestroyTarget(f.options, runId);
+	f.set({ namespace: f.namespace, marker });
+	const target = { ...observe(), images: [] };
+	assert.equal(confirmDestroyTarget(target, observe(), uid), uid);
+	marker.metadata.resourceVersion = "3";
+	f.set({ marker });
+	assert.throws(
+		() => confirmDestroyTarget(target, observe(), uid),
+		/TARGET_CHANGED/,
+	);
+	const encode = (v) => Buffer.from(v).toString("base64");
+	marker.data = {
+		state: encode("changing"),
+		intent: encode("destroy"),
+		runId: encode("903"),
+	};
+	f.set({ marker });
+	assert.throws(
+		() => confirmDestroyTarget(target, observe(), uid),
+		/TARGET_CHANGED/,
+	);
+	marker.data.runId = encode(runId);
+	f.set({ marker });
+	assert.equal(confirmDestroyTarget(target, observe(), uid), uid);
+	const replacement = "2b52c60c-a4e2-4512-8ee3-1067e1cb63e9";
+	f.set({
+		namespace: { metadata: { ...f.namespace.metadata, uid: replacement } },
+	});
+	assert.throws(
+		() => confirmDestroyTarget(target, observe(), replacement),
+		/TARGET_CHANGED/,
+	);
+	assert.throws(
+		() =>
+			confirmDestroyTarget(
+				{ namespaceHash: null, versionHash: null, images: [] },
+				observe(),
+				replacement,
+			),
+		/TARGET_CHANGED/,
+	);
+	f.set({ namespace: undefined });
+	assert.equal(confirmDestroyTarget(target, observe(), uid), uid);
+	assert.throws(
+		() => confirmDestroyTarget(target, observe(), replacement),
+		/TARGET_CHANGED/,
+	);
+	assert.equal(
+		confirmDestroyTarget(
+			{ namespaceHash: null, versionHash: null, images: [] },
+			observe(),
+			replacement,
+		),
+		undefined,
+	);
 });

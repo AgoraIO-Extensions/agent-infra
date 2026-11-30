@@ -17,6 +17,7 @@ import {
 	installedPreviewRelease,
 	preparePreviewRelease,
 	previewRelease,
+	readDestroyTarget,
 } from "../deploy/ack/preview-release.ts";
 
 const digestOf = (value) =>
@@ -1443,7 +1444,15 @@ test("installed p1 release restores only the selected successful deploy attempt 
 		},
 	};
 	const recover = () => installedPreviewRelease(output, state, f.env, actions);
-	recover();
+	const images = recover();
+	assert.deepEqual(images.map((row) => row.name).sort(), [...names].sort());
+	assert(
+		images.every(
+			(row) =>
+				Object.keys(row).sort().join() === "digest,name" &&
+				/^sha256:[0-9a-f]{64}$/.test(row.digest),
+		),
+	);
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	assert.equal(statSync(output).mode & 0o777, 0o600);
 	assert.equal(readPaths.length, 4);
@@ -1457,7 +1466,7 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	run.display_title = "deploy-preview | p5 | deploy";
 	assert.throws(recover, /PREVIEW_INSTALLED_RELEASE_INVALID/);
 	delete release.source.previewSlot;
-	recover();
+	assert.deepEqual(recover(), []);
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	rmSync(output);
 	run.display_title = "deploy-preview | p1 | deploy";
@@ -1572,4 +1581,50 @@ else process.stdout.write(JSON.stringify(require("./read-responses.json")[endpoi
 		/PREVIEW_ARTIFACT_DIGEST_INVALID/,
 	);
 	assert.equal(existsSync(output), false);
+});
+
+test("a destroy rerun reads only the first target receipt of that protected run", (t) => {
+	const f = fixture(t);
+	const workflow = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const id = Number(f.env.GITHUB_RUN_ID);
+	const first = f.run(
+		id,
+		workflow,
+		"workflow_dispatch",
+		"deploy-preview | p1 | destroy",
+		0,
+	);
+	f.env.GITHUB_RUN_ATTEMPT = "3";
+	f.replies.set("actions/workflows/deploy-preview.yml", workflow);
+	f.replies.set("actions/runs/" + id + "/attempts/1", first);
+	const target = {
+		runId: String(id),
+		attempt: "1",
+		executor: main,
+		namespaceHash: null,
+		versionHash: null,
+		images: [],
+	};
+	const [row] = f.artifacts(first, [
+		["preview-destroy-target", "preview-destroy-target.json", target],
+	]);
+	const read = () => readDestroyTarget(f.env, f.actions);
+	assert.deepEqual(read(), target);
+	for (const [obj, key, value] of [
+		[target, "runId", "88"],
+		[target, "attempt", "2"],
+		[target, "executor", sha],
+		[first, "display_title", "deploy-preview | p1 | deploy"],
+		[row, "expired", true],
+		[row, "digest", "invalid"],
+	]) {
+		const old = obj[key];
+		obj[key] = value;
+		assert.throws(read, /PREVIEW_/);
+		obj[key] = old;
+	}
 });

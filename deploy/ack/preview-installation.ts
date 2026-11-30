@@ -940,6 +940,33 @@ function recordedDestroyUid(slot: Slot): string | undefined {
 	return recorded;
 }
 
+/** Capture only opaque fingerprints for the public destroy target. Private state stays in the slot. */
+export function observeDestroyTarget(slot: Slot, runId: string) {
+	const before = liveNamespace(slot);
+	const id = namespaceIdentity(before);
+	const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+	if (!id) return { namespaceHash: null, versionHash: null, resuming: false };
+	// Until the reader RoleBinding exists the namespace's own version identifies bootstrap progress.
+	let version = before.resourceVersion;
+	let resuming = false;
+	if (!before.deletionTimestamp && before.labels?.["agent-infra.agora.io/preview-status"] === "ready") {
+		const status = readStatusMarker(slot);
+		if (status) {
+			check(status.metadata?.name === "preview-slot-status" && status.metadata.namespace === namespace &&
+				uuid.test(status.metadata.uid) && status.metadata.resourceVersion && !status.metadata.deletionTimestamp,
+				"PREVIEW_DESTROY_TARGET_INVALID");
+			const field = (key: string) => Buffer.from(status.data?.[key] ?? "", "base64").toString("utf8");
+			version = status.metadata.uid + "/" + status.metadata.resourceVersion;
+			resuming = field("state") === "changing" && field("intent") === "destroy" && field("runId") === runId;
+		}
+	} else if (before.deletionTimestamp) {
+		// The private writer records the UID and certificate before deleting this namespace.
+		resuming = recordedDestroyUid(slot) === id.uid;
+	}
+	check(typeof version === "string" && version && isDeepStrictEqual(before, liveNamespace(slot)), "PREVIEW_DESTROY_TARGET_CHANGED");
+	return { namespaceHash: hash(id.uid), versionHash: hash(version), resuming };
+}
+
 /** An empty slot has no destruction receipt. A resumed private destroy revalidates the recorded UID and certificate. */
 export function preparePreviewDestroy(slot: Slot): string | undefined {
 	const live = liveNamespace(slot);

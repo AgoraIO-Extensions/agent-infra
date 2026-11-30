@@ -402,6 +402,16 @@ export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.
 	return source.branchSha256;
 }
 
+export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env)) {
+	const { parentRunId, mainSha } = protectedExecutor("preview-destroy-target.json", env);
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | destroy");
+	const first: Run = actions.api(`actions/runs/${parentRunId}/attempts/1`);
+	assert(trusted(first, definition) && first.id === parentRunId && first.run_attempt === 1 && first.head_sha === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	const value = JSON.parse(readReceipt(actions, first, artifacts(actions, first), "preview-destroy-target", "preview-destroy-target.json"));
+	assert(value.runId === String(parentRunId) && value.attempt === "1" && value.executor === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	return value;
+}
+
 // Read only the producer named by the installed revision. Recovery never starts a build.
 export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
 	const { mainSha } = protectedExecutor(output, env);
@@ -432,6 +442,7 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	assert(source.repository === repository && source.sha === state.sourceSha && source.branchSha256 === state.branchSha256 &&
 		positive(source.releaseRun) && positive(source.attempt), "PREVIEW_INSTALLED_RELEASE_INVALID");
 	fields(manifests, Object.keys(manifestKeys));
+	const imagesToClean: { name: string; digest: string }[] = [];
 	for (const [manifestName, keys] of Object.entries(manifestKeys)) {
 		const manifest = manifests[manifestName];
 		fields(manifest, ["schemaVersion", "commitSha", "platform", "images"]);
@@ -444,9 +455,11 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 			fields(image, ["repository", "digest"]);
 			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
 				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
+			if (scoped) imagesToClean.push({ name: imageName, digest: image.digest });
 		}
 	}
 	writeFileSync(output, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
+	return imagesToClean;
 }
 
 export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions = github(env), wait: Wait = waitForChild) {

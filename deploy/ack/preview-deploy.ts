@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
-import { persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
-import { bootstrapBranchHash } from "./preview-release.ts";
+import { deployedPreviewRevision, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
+import { bootstrapBranchHash, installedPreviewRelease, readDestroyTarget } from "./preview-release.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -72,6 +72,51 @@ export function savePreviewLog(file: string, run: string, attempt: string, save:
 	}
 }
 
+type DestroyObservation = ReturnType<typeof observeDestroyTarget>;
+type DestroyTarget = Pick<DestroyObservation, "namespaceHash" | "versionHash"> & {images: {name: string; digest: string}[]};
+
+function captureDestroyTarget(original: NodeJS.ProcessEnv) {
+	assert(previewCommand(original).command === "destroy" && original.GITHUB_RUN_ATTEMPT === "1", "PREVIEW_DESTROY_TARGET_INVALID");
+	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-destroy-"));
+	try {
+		const kubeconfig = slotKubeconfig(work, original);
+		const laneRoot = readInputs(work, kubeconfig, original.PREVIEW_PRIVATE_SHA!, original);
+		const slot = { laneRoot, kubeconfig };
+		const before = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
+		const state = previewStatus("status", original);
+		assert("state" in state && (state.state === "empty") === (before.namespaceHash === null), "PREVIEW_DESTROY_TARGET_CHANGED");
+		let images: DestroyTarget["images"] = [];
+		if (state.state === "deployed") {
+			assert(state.sourceRun && state.sourceSha && state.branchSha256, "PREVIEW_DESTROY_TARGET_INVALID");
+			assert(before.namespaceHash && deployedPreviewRevision(slot) === state.revision, "PREVIEW_DESTROY_TARGET_CHANGED");
+			images = installedPreviewRelease(join(work, "release.json"), {sourceRun: state.sourceRun, sourceSha: state.sourceSha, branchSha256: state.branchSha256}, original);
+		}
+		const after = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
+		assert(after.namespaceHash === before.namespaceHash && after.versionHash === before.versionHash, "PREVIEW_DESTROY_TARGET_CHANGED");
+		writeFileSync(join(original.RUNNER_TEMP!, "preview-destroy-target.json"), JSON.stringify({
+			runId: original.GITHUB_RUN_ID, attempt: "1", executor: original.GITHUB_SHA,
+			namespaceHash: before.namespaceHash, versionHash: before.versionHash, images,
+		}) + "\n", { mode: 0o600, flag: "wx" });
+	} finally {
+		rmSync(work, { recursive: true, force: true });
+	}
+}
+
+/** A retry may finish the original deletion or confirm that its namespace is already gone. */
+export function confirmDestroyTarget(target: DestroyTarget, live: DestroyObservation, uid: string | undefined) {
+	const { namespaceHash, versionHash, resuming } = live;
+	assert(Array.isArray(target.images) && (target.namespaceHash === null
+		? target.versionHash === null && target.images.length === 0
+		: /^[a-f0-9]{64}$/u.test(target.namespaceHash) && /^[a-f0-9]{64}$/u.test(target.versionHash ?? "")), "PREVIEW_DESTROY_TARGET_INVALID");
+	if (!target.namespaceHash) {
+		assert(namespaceHash === null, "PREVIEW_DESTROY_TARGET_CHANGED");
+		return;
+	}
+	assert((namespaceHash === null || (namespaceHash === target.namespaceHash && (versionHash === target.versionHash || resuming))) &&
+		uid && createHash("sha256").update(uid).digest("hex") === target.namespaceHash, "PREVIEW_DESTROY_TARGET_CHANGED");
+	return uid;
+}
+
 export function deployPreview(original: NodeJS.ProcessEnv) {
 	const inputs = previewCommand(original);
 	const work = mkdtempSync(join(original.RUNNER_TEMP!, "preview-deployment-"));
@@ -119,9 +164,13 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			result.accept = receipt.outcome;
 			assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
 		} else if (inputs.command === "destroy") {
-			const uid = preparePreviewDestroy(slot);
+			const target: DestroyTarget = readDestroyTarget(original);
+			const observation = observeDestroyTarget(slot, original.GITHUB_RUN_ID!);
+			const uid = confirmDestroyTarget(target, observation, preparePreviewDestroy(slot));
 			if (uid) destroy(uid);
 			assert(!kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "name"]), "PREVIEW_DESTROY_INCOMPLETE");
+			assert(original.GITHUB_OUTPUT, "PREVIEW_DESTROY_OUTPUT_MISSING");
+			appendFileSync(original.GITHUB_OUTPUT, "cleanup_images=" + Buffer.from(JSON.stringify(target.images)).toString("base64") + "\n");
 			result.state = uid ? "destroyed" : "empty";
 		} else {
 			writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images);
@@ -172,7 +221,11 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 
 if (import.meta.main) {
 	try {
-		deployPreview(process.env);
+		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
+		else {
+			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
+			deployPreview(process.env);
+		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "";
 		console.error(/^PREVIEW_[A-Z_]+$/u.test(message) ? message : "PREVIEW_DEPLOYMENT_FAILED");
