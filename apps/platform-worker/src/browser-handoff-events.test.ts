@@ -168,6 +168,9 @@ describe("Browser handoff event adapter", () => {
 					}),
 				}),
 			);
+			expect(state.persist.mock.calls[0]?.[0].event.terminalReason).toBe(
+				status === "completed" ? "BROWSER_HANDOFF_RETURNED" : undefined,
+			);
 		},
 	);
 
