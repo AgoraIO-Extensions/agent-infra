@@ -3,3 +3,8 @@ self-hosted-runner:
   labels:
     - agent-infra-deploy
     - agent-infra-mirror
+paths:
+  # actionlint v1.7.12 predates GitHub's concurrency.queue. The workflow policy checks its value.
+  '.github/workflows/{mirror-images,preview-writer}.yml':
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

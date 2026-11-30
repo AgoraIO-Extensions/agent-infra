@@ -12,7 +12,7 @@
 | Secret | 内容 |
 | --- | --- |
 | `MIRROR_REPOSITORY_PREFIX` | 目标仓库前缀，形如 `<registry-host>/<project>/agent-infra`，不带协议和末尾 `/` |
-| `MIRROR_REGISTRY_USERNAME` | 只能推送到该 project 的机器账号 |
+| `MIRROR_REGISTRY_USERNAME` | 单个 project 的机器账号。镜像同步需要拉取、推送，p1 清理需要读取及删除该安装在 p1 专仓中的 artifact |
 | `MIRROR_REGISTRY_PASSWORD` | 该账号的密码或 token |
 | `MIRROR_SOURCE_PREFIXES` | 按优先级用逗号分隔的国内 GHCR 拉取代理前缀，形如 `<mirror-host>/agoraio-extensions/agent-infra`；为空时直连 GHCR |
 

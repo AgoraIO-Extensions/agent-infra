@@ -61,6 +61,7 @@ jobs:
     timeout-minutes: 90
     concurrency: &p1_registry_queue
       group: registry-preview-p1
+      queue: max
       cancel-in-progress: false
     permissions:
       packages: read
@@ -98,10 +99,25 @@ jobs:
       id-token: write
     outputs:
       attempt: ${{ steps.apply.outputs.attempt }}
+      cleanup_images: ${{ steps.apply.outputs.cleanup_images }}
     steps:
       - *trusted_executor
       - name: Install deploy tools
         run: bash deploy/ack/install-deploy-tools.sh
+      - name: Record p1 destroy target
+        if: github.event.inputs.command == 'destroy' && github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PREVIEW_PRIVATE_SHA: ${{ needs.publish_inputs.outputs.private_sha }}
+        run: exec node deploy/ack/preview-deploy.ts plan-destroy
+      - name: Upload p1 destroy target
+        if: github.event.inputs.command == 'destroy' && github.run_attempt == 1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: preview-destroy-target
+          path: ${{ runner.temp }}/preview-destroy-target.json
+          if-no-files-found: error
       - name: Apply p1 command
         id: apply
         env:
@@ -131,13 +147,14 @@ jobs:
       - name: Clean destroyed p1 image repositories
         env:
           DESTROY_ATTEMPT: ${{ needs.apply.outputs.attempt }}
+          PREVIEW_CLEANUP_IMAGES: ${{ needs.apply.outputs.cleanup_images }}
           MIRROR_REPOSITORY_PREFIX: ${{ secrets.MIRROR_REPOSITORY_PREFIX }}
           MIRROR_REGISTRY_USERNAME: ${{ secrets.MIRROR_REGISTRY_USERNAME }}
           MIRROR_REGISTRY_PASSWORD: ${{ secrets.MIRROR_REGISTRY_PASSWORD }}
         run: |
           set -euo pipefail
           if [[ "$DESTROY_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            echo "Rerun all jobs to verify that p1 is empty in this writer attempt." >&2
+            echo "The destroy target must be rechecked in this writer attempt." >&2
             exit 1
           fi
           exec node deploy/release/preview-registry-cleanup.ts

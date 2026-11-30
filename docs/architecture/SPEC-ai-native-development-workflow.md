@@ -415,7 +415,7 @@ self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部�
 crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 校验。镜像同步复用部署执行器的 HTTPS 下载器，
 单次连接最多 10 秒，每次尝试最多 240 秒，速率低于 1 KiB/s 持续 20 秒即提前中止，最多尝试 4 次。
 每次重试保留已接收字节并请求 Range 续传，服务端拒绝续传时清空临时文件后重新下载。下载或校验失败以具名错误结束，
-通过后才向后续步骤提供工具路径；Registry 凭据仍只进入原复制步骤。
+通过后才向后续步骤提供工具路径。Registry 凭据的用途见下述镜像操作范围。
 
 集群内直连 GHCR 同样慢，所以同步 job 按顺序经一个或多个国内 GHCR 拉取代理读取镜像。代理地址只保存在
 受保护 Environment Secret 中，不写入仓库、日志、Summary 或 Artifact，以免被公开滥用。代理只负责传输：
@@ -424,10 +424,11 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 
 - 复制必须逐字节保留 manifest，复制后回读 digest 与发布回执一致；会改写 manifest 或重新包装
   index 的工具不能使用。
-- 推送凭据是只能写入单个 project 的机器账号，只放在受保护 Environment Secret，只传给复制步骤。
+- 单个 project 的 Registry 机器账号保存在受保护 Environment Secret 中，只传给镜像复制、写锁内的 p1 镜像补齐和显式销毁后的 p1 清理步骤。
+  复制和补齐需要拉取与推送。清理需要读取及删除目标仓库中具名的 Harbor artifact，执行器将删除目标限定在 p1 专仓和当次安装的 digest。
   它是本仓库 GitHub 侧唯一的生产相关凭据；同步 workflow 不取得 kubeconfig 或集群 Secret，
   GHCR 只用 workflow 自身的只读 token。
 - 生产 lane 的标准镜像从内部 Registry 按同一 digest 拉取。部署执行器在 `diff` 前核对本次渲染引用的
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
-- 显式销毁 p1 并确认 namespace 已移除后，写手仍持有槽位队列，在十个标准镜像的 p1 专属仓库中回收仅带本身内容摘要标签的 manifest，并按仓库和 digest 回读。带其他标签、生产与保留模板所在的原仓库，以及其他槽位的镜像继续保留。分支替换只清理原槽位的数据。
+- 显式销毁 p1 时，首次尝试在写入前记录当次安装及发布镜像。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装的 p1 专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。
