@@ -2308,6 +2308,10 @@ describe("published Relay authority migration", () => {
 			108,
 			109,
 			110,
+			...Array.from(
+				{ length: journal.entries.length - 107 },
+				(_, offset) => 111 + offset,
+			),
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
