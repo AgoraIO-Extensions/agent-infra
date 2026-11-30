@@ -247,6 +247,7 @@ describe("platform-core package surface", () => {
 			"isAgentOwnerV1",
 			"isAgentRuntimePresentationVisibleV1",
 			"isBatchableConversationEventV1",
+			"isBoundWecomChannelV1",
 			"isBrowserCommandEventV1",
 			"isConfirmedResultFileV1",
 			"isConnectionConsumerRegistrationCurrentV1",

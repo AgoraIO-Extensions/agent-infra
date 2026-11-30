@@ -267,8 +267,8 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 		}
 	});
 
-	it("rejects a merge window authority outside the WeCom bot channel", async () => {
-		for (const channelId of ["web", "wecom_app:binding", "api"]) {
+	it("rejects a merge window authority outside a bound WeCom channel", async () => {
+		for (const channelId of ["web", "wecom_app:", "wecom", "api"]) {
 			await expect(
 				decide({ text: "", attachments: ["file_1"] }, state(undefined), {
 					...authority,

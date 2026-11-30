@@ -15,6 +15,7 @@ import type {
 } from "@agent-infra/platform-core";
 import {
 	conversationAttachmentMergeMaxCountV1,
+	isBoundWecomChannelV1,
 	parseTaskPrincipalV1,
 } from "@agent-infra/platform-core";
 // 审批后的 Workload 与会话路径显式接收 V3（默认 Relay Key、无模型凭证）配置。
@@ -541,7 +542,7 @@ export async function readMessageState(
 	if (stop && stop.status !== "submitted" && stop.status !== "completed")
 		unavailable();
 	const attachmentMerge =
-		status === "submitted" && text(active.channel_id).startsWith("wecom_bot:")
+		status === "submitted" && isBoundWecomChannelV1(text(active.channel_id))
 			? await readAttachmentMergeWindow(
 					transaction,
 					conversation.conversationId,

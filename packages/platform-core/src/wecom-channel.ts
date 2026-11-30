@@ -1901,10 +1901,7 @@ export function createWecomAuthorizationV1(dependencies: {
 						channelId: wecomChannelIdV1(scope),
 						authorizationRevision: state.authorizationRevision,
 						supportsSupplementaryInstruction: false,
-						// #3374：智能机器人入站按会话保序，只含附件的消息与随后的消息合并为一个任务。
-						...(scope.kind === "wecom_bot"
-							? { attachmentMergeWindow: true as const }
-							: {}),
+						attachmentMergeWindow: true,
 						taskBoundary: boundary,
 					},
 				},
