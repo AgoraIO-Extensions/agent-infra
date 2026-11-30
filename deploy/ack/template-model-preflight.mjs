@@ -583,14 +583,19 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 }
 
 // Only the deployment binding supplies the mirror destination and its verified linux/amd64 publication receipt.
-function matchesSingleAgentImage(reference, templateId, digest, sourceSha, mirror) {
+function matchesSingleAgentImage(reference, templateId, digest, context, mirror) {
 	const name = "agent-runtime-" + templateId;
 	if (reference === `ghcr.io/agoraio-extensions/agent-infra/${name}@${digest}`) return true;
 	const receipt = mirror?.receipt;
-	if (receipt?.schemaVersion !== 1 || receipt.status !== "passed" || receipt.sourceSha !== sourceSha || !Array.isArray(receipt.images)) return false;
+	if (receipt?.status !== "passed" || receipt.sourceSha !== context.sourceCommit || !Array.isArray(receipt.images)) return false;
+	let destination = mirror.repositoryPrefix;
+	if (receipt.schemaVersion === 2) {
+		if (context.namespace !== "agent-infra-preview-p1" || receipt.previewSlot !== "p1") return false;
+		destination += "/preview/p1";
+	} else if (receipt.schemaVersion !== 1 || receipt.previewSlot !== undefined) return false;
 	const matches = receipt.images.filter(image => image.name === name);
 	return matches.length === 1 && matches[0].digest === digest && ["copied", "present"].includes(matches[0].status) &&
-		reference === targetReference(mirror.repositoryPrefix, { name, digest }).pinned;
+		reference === targetReference(destination, { name, digest }).pinned;
 }
 
 /**
@@ -613,7 +618,7 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	assert.deepEqual(job.validationContext, context, "PREFLIGHT_TARGET_INVALID");
 	assert(standardTemplateDefinitionsV1.some((definition) => definition.templateId === templateId && definition.driver === driver) &&
 		job.kubeconfig === kubeconfig && job.templateId === templateId && job.driver === driver &&
-		matchesSingleAgentImage(job.imageReference, templateId, imageDigest, context.sourceCommit, expected.mirror) &&
+		matchesSingleAgentImage(job.imageReference, templateId, imageDigest, context, expected.mirror) &&
 		job.imageDigest === imageDigest && job.modelId === modelId && job.configurationRevision === configurationRevision &&
 		job.transport === transport && job.companionCpuLimitPercent === companionCpuLimitPercent, "PREFLIGHT_JOB_BINDING_INVALID");
 	assert(isAbsolute(attemptDir), "PREFLIGHT_OUTPUT_NOT_PRIVATE");
