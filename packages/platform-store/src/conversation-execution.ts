@@ -352,10 +352,10 @@ function validateNativeAdmissionPlan(
 	nativeAdmissionPlan({ plan, result: plan.result }, request);
 }
 
-import type { PersonalRelayDirectoryReader } from "./personal-relay-selection.js";
+import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
-	readonly relayDirectory?: PersonalRelayDirectoryReader;
+	readonly relayDirectory?: RelayDirectoryReader;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly databaseUrl: string;
@@ -368,7 +368,7 @@ export class PostgresConversationExecutionTransactionV1
 		ConversationExecutionTransactionPortV1,
 		NativeCapabilityAdmissionTransactionPortV6
 {
-	readonly #relayDirectory: PersonalRelayDirectoryReader | undefined;
+	readonly #relayDirectory: RelayDirectoryReader | undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
@@ -391,7 +391,7 @@ export class PostgresConversationExecutionTransactionV1
 					readonly transaction: Transaction;
 					readonly wecomBatchAuthority?: WecomAuthorityV1;
 					readonly wecomReceivedText?: string;
-					readonly relayDirectory?: PersonalRelayDirectoryReader;
+					readonly relayDirectory?: RelayDirectoryReader;
 					readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 					readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 					readonly userDirectory?: TaskUserDirectoryV1;

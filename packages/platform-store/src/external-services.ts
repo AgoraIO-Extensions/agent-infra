@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+	ExternalAgentRelayAuthorizationReceiptV3,
 	ExternalRelayAuthorizationReceiptV2,
 	ExternalRuntimeDirectoryReceipt,
 	type ExternalServiceCommand,
@@ -216,7 +217,7 @@ export class ExternalServiceStore {
 		signal: AbortSignal,
 	) {
 		return ExternalServiceReceipt.parse(
-			await this.enqueueQuery(command, actor, signal),
+			await this.enqueueQuery(command, actor.actorId, signal),
 		);
 	}
 	async runtimeTargets(
@@ -228,7 +229,7 @@ export class ExternalServiceStore {
 		const receipt = ExternalRuntimeDirectoryReceipt.parse(
 			await this.enqueueQuery(
 				{ action: "targets", id, revision },
-				actor,
+				actor.actorId,
 				signal,
 			),
 		);
@@ -250,7 +251,7 @@ export class ExternalServiceStore {
 		const receipt = ExternalRelayAuthorizationReceiptV2.parse(
 			await this.enqueueQuery(
 				{ action: "relay-authorizations", id, revision },
-				actor,
+				actor.actorId,
 				signal,
 			),
 		);
@@ -260,6 +261,28 @@ export class ExternalServiceStore {
 			receipt.directory.subjectId !== actor.actorId
 		)
 			throw new Error("Invalid relay authorization scope");
+		return receipt;
+	}
+
+	async agentRelayAuthorizations(
+		id: string,
+		revision: number,
+		subjectId: string,
+		signal: AbortSignal,
+	) {
+		const receipt = ExternalAgentRelayAuthorizationReceiptV3.parse(
+			await this.enqueueQuery(
+				{ action: "agent-relay-authorizations", id, revision },
+				subjectId,
+				signal,
+			),
+		);
+		if (
+			receipt.revision !== revision ||
+			receipt.directory.instanceId !== id ||
+			receipt.directory.subjectId !== subjectId
+		)
+			throw new Error("Invalid agent authorization scope");
 		return receipt;
 	}
 
@@ -515,13 +538,13 @@ export class ExternalServiceStore {
 	}
 	private async enqueueQuery(
 		command: { id: string; revision: number; action: string },
-		actor: Actor,
+		actorId: string,
 		signal: AbortSignal,
 	) {
 		const operationId = randomUUID();
 		const inserted = await this
 			.sql`insert into platform.external_service_queries(operation_id,instance_id,revision,actor_id,action,expires_at)
-    select ${operationId},id,${command.revision},${actor.actorId},${command.action},clock_timestamp()+interval '15 seconds'
+    select ${operationId},id,${command.revision},${actorId},${command.action},clock_timestamp()+interval '15 seconds'
     from platform.external_services where id=${command.id} and (case when ${command.action}='test' then revision else active end)=${command.revision} for share`;
 		if (!inserted.count) throw new ExternalServiceConflict();
 		const deadline = AbortSignal.any([signal, AbortSignal.timeout(14000)]);
@@ -529,7 +552,7 @@ export class ExternalServiceStore {
 			await delay(150, undefined, { signal: deadline });
 			const [row] = await this.sql<
 				{ receipt: unknown }[]
-			>`delete from platform.external_service_queries where operation_id=${operationId} and actor_id=${actor.actorId} and receipt is not null returning receipt`;
+			>`delete from platform.external_service_queries where operation_id=${operationId} and actor_id=${actorId} and receipt is not null returning receipt`;
 			if (row) return row.receipt;
 		}
 	}
@@ -556,23 +579,29 @@ export class ExternalServiceStore {
 				}[]
 			>`select operation_id as "operationId",instance_id as id,actor_id as "actorId",revision,action from platform.external_service_queries where receipt is null and expires_at>clock_timestamp() order by expires_at limit 1 for update skip locked`;
 			if (!job) return;
-			// The API identity was resolved when the query was enqueued. Re-check the
-			// current Platform authorization under the same per-user fence as disable.
-			// Keep the read separate: a waiting transaction must see the writer's commit.
-			await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`platform_user_disable:${job.actorId}`},0))`;
-			const [disabled] = await tx<{ user_id: string }[]>`
-				select user_id from platform.platform_user_disables
-				where user_id = ${job.actorId}
-			`;
+			// Agent IDs and employee IDs are separate namespaces, even when their values match.
+			let allowed: boolean;
+			if (job.action === "agent-relay-authorizations") {
+				const [agent] =
+					await tx`select id from platform.agents where id=${job.actorId}`;
+				allowed = !!agent;
+			} else {
+				// Read after the lock so a concurrent employee disable has committed.
+				await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`platform_user_disable:${job.actorId}`},0))`;
+				const [disabled] =
+					await tx`select user_id from platform.platform_user_disables where user_id=${job.actorId}`;
+				allowed = !disabled;
+			}
 			const [version] = await tx<
 				(Version & { modelEndpointId: string | null })[]
 			>`select v.*, s.model_endpoint_id as "modelEndpointId"
 			  from platform.external_service_versions v
 			  join platform.external_services s on s.id = v.id
-			  where v.id = ${job.id} and v.revision = ${job.revision}`;
+			  where v.id = ${job.id} and v.revision = ${job.revision}
+			    and (${job.action} <> 'agent-relay-authorizations' or v.relay_authorization)`;
 			let receipt: unknown = null;
 			try {
-				if (disabled) throw new Error("EXTERNAL_SERVICE_ACTOR_REVOKED");
+				if (!allowed) throw new Error("EXTERNAL_SERVICE_ACTOR_REVOKED");
 				if (!version) throw new Error();
 				let result = await run(job, version);
 				if (
@@ -597,7 +626,9 @@ export class ExternalServiceStore {
 						? ExternalRuntimeDirectoryReceipt.parse(result)
 						: job.action === "relay-authorizations"
 							? ExternalRelayAuthorizationReceiptV2.parse(result)
-							: ExternalServiceReceipt.parse(result);
+							: job.action === "agent-relay-authorizations"
+								? ExternalAgentRelayAuthorizationReceiptV3.parse(result)
+								: ExternalServiceReceipt.parse(result);
 			} catch {
 				receipt = { failed: true };
 			}

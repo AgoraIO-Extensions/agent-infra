@@ -22,8 +22,8 @@ import {
 	requireCurrentPersonalApiTaskAdmissionV1,
 } from "./personal-api-task-authorization.js";
 import {
-	type PersonalRelayDirectoryReader,
-	personalRelayForAdmission,
+	type RelayDirectoryReader,
+	relayForAdmission,
 } from "./personal-relay-selection.js";
 import {
 	currentRelayKeyVersionInTransaction,
@@ -36,7 +36,7 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 	input: {
 		readonly authority: ConversationExecutionAuthorityV1;
 		readonly modelOptionId?: string | null;
-		readonly relayDirectory?: PersonalRelayDirectoryReader;
+		readonly relayDirectory?: RelayDirectoryReader;
 		readonly userDirectory: TaskUserDirectoryV1 | undefined;
 		/** Human Web/WeCom admission callers opt in; other callers retain their refusal. */
 		readonly reportMissingPersonalKey?: true;
@@ -172,16 +172,16 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 			(option) =>
 				option.optionId === (input.modelOptionId ?? model.defaultOptionId),
 		)?.endpointId;
-		const binding =
-			subject.purpose === "personal" && endpoint
-				? await personalRelayForAdmission(
-						transaction,
-						subject.subjectId,
-						endpoint,
-						input.relayDirectory,
-						manual,
-					)
-				: await manual();
+		const binding = endpoint
+			? await relayForAdmission(
+					transaction,
+					subject.purpose,
+					subject.subjectId,
+					endpoint,
+					input.relayDirectory,
+					manual,
+				)
+			: await manual();
 		if (!binding && !input.reportMissingPersonalKey) return null;
 		// Validate the exact identity conversion against the existing V4 contract.
 		if (binding)

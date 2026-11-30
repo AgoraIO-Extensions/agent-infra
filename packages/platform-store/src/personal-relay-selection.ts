@@ -6,12 +6,16 @@ import {
 import type { TransactionSql } from "postgres";
 
 import type { ExternalServiceStore } from "./external-services.js";
+import type { RelayKeyPurposeV1 } from "./relay-key-versions.js";
 
-export type PersonalRelayDirectoryReader = Pick<
+export type RelayDirectoryReader = Pick<
 	ExternalServiceStore,
-	"relayAuthorizations"
+	"relayAuthorizations" | "agentRelayAuthorizations"
 >;
-type Directory = ReturnType<typeof ExternalRelayAuthorizationsV2.parse>;
+type Directory = Pick<
+	ReturnType<typeof ExternalRelayAuthorizationsV2.parse>,
+	"items"
+>;
 type Preference = {
 	revision: number;
 	service_revision: number;
@@ -75,40 +79,42 @@ export async function lockPersonalRelayPreference(
 	return saved;
 }
 
-export async function freezePersonalRelayReference(
+async function freezeRelayReference(
 	tx: TransactionSql,
 	subjectId: string,
 	serviceId: string,
 	revision: number,
-	item: Directory["items"][number],
+	item: { ref: string; version: string },
+	purpose: RelayKeyPurposeV1,
 ) {
-	await tx`insert into platform.relay_key_subjects(purpose,subject_id) values ('personal',${subjectId}) on conflict do nothing`;
+	await tx`insert into platform.relay_key_subjects(purpose,subject_id) values (${purpose},${subjectId}) on conflict do nothing`;
 	const [subject] = await tx<
 		{ last_version: string }[]
-	>`select last_version from platform.relay_key_subjects where purpose='personal' and subject_id=${subjectId} for update`;
+	>`select last_version from platform.relay_key_subjects where purpose=${purpose} and subject_id=${subjectId} for update`;
 	if (!subject) throw new Error("Relay subject unavailable");
 	const [old] = await tx<
 		{ key_id: string; key_version: string }[]
-	>`select key_id,key_version from platform.relay_key_versions where purpose='personal' and subject_id=${subjectId} and service_id=${serviceId} and service_revision=${revision} and authorization_ref=${item.ref} and authorization_version=${item.version}`;
+	>`select key_id,key_version from platform.relay_key_versions where purpose=${purpose} and subject_id=${subjectId} and service_id=${serviceId} and service_revision=${revision} and authorization_ref=${item.ref} and authorization_version=${item.version}`;
 	if (old)
 		return {
-			purpose: "personal" as const,
+			purpose,
 			subjectId,
 			keyVersion: Number(old.key_version),
 			keyId: old.key_id,
 		};
 	const keyVersion = Number(subject.last_version) + 1;
 	const keyId = randomUUID();
-	await tx`insert into platform.relay_key_versions (purpose,subject_id,key_id,key_version,service_id,service_revision,authorization_ref,authorization_version) values('personal',${subjectId},${keyId},${keyVersion},${serviceId},${revision},${item.ref},${item.version})`;
-	await tx`update platform.relay_key_subjects set last_version=${keyVersion} where purpose='personal' and subject_id=${subjectId}`;
-	return { purpose: "personal" as const, subjectId, keyVersion, keyId };
+	await tx`insert into platform.relay_key_versions (purpose,subject_id,key_id,key_version,service_id,service_revision,authorization_ref,authorization_version) values(${purpose},${subjectId},${keyId},${keyVersion},${serviceId},${revision},${item.ref},${item.version})`;
+	await tx`update platform.relay_key_subjects set last_version=${keyVersion} where purpose=${purpose} and subject_id=${subjectId}`;
+	return { purpose, subjectId, keyVersion, keyId };
 }
 
-export async function personalRelayForAdmission(
+export async function relayForAdmission(
 	tx: TransactionSql,
+	purpose: RelayKeyPurposeV1,
 	subjectId: string,
 	endpointId: string,
-	directoryReader: PersonalRelayDirectoryReader | undefined,
+	directoryReader: RelayDirectoryReader | undefined,
 	manual: () => Promise<
 		import("./relay-key-versions.js").RelayKeyVersionBindingV1 | null
 	>,
@@ -117,33 +123,56 @@ export async function personalRelayForAdmission(
 		{ id: string; active: number; relay_authorization: boolean }[]
 	>`select s.id,s.active,v.relay_authorization from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active) where s.model_endpoint_id=${endpointId} for share of s`;
 	if (!service?.relay_authorization) return manual();
-	const saved = await lockPersonalRelayPreference(tx, subjectId, service.id);
-	// Until the employee explicitly chooses supplier authorization, a saved manual key takes precedence.
+	// Agent manual-key changes and admission already serialize on the Agent row.
+	// Employee preferences are separate, even when both subject IDs are identical.
+	const saved =
+		purpose === "personal"
+			? await lockPersonalRelayPreference(tx, subjectId, service.id)
+			: undefined;
 	if (!saved || saved.manual) {
 		const key = await manual();
 		if (key) return key;
 	}
 	if (!directoryReader)
 		throw new Error("Relay authorization directory unavailable");
-	const { directory } = await directoryReader.relayAuthorizations(
-		service.id,
-		service.active,
-		{ actorId: subjectId, traceId: "relay-admission" },
-		AbortSignal.timeout(6000),
-	);
+	const signal = AbortSignal.timeout(6000);
+	const receipt =
+		purpose === "personal"
+			? await directoryReader.relayAuthorizations(
+					service.id,
+					service.active,
+					{ actorId: subjectId, traceId: "relay-admission" },
+					signal,
+				)
+			: await directoryReader.agentRelayAuthorizations(
+					service.id,
+					service.active,
+					subjectId,
+					signal,
+				);
+	if (
+		receipt.revision !== service.active ||
+		receipt.directory.instanceId !== service.id ||
+		receipt.directory.subjectId !== subjectId ||
+		(purpose === "agent-default" &&
+			(receipt.directory.schemaVersion !== 3 ||
+				receipt.directory.purpose !== purpose))
+	)
+		throw new Error("Invalid relay authorization scope");
 	const { effective } = selectedPersonalRelay(
-		directory,
+		receipt.directory,
 		service.active,
 		saved,
 		false,
 	);
 	return effective
-		? freezePersonalRelayReference(
+		? freezeRelayReference(
 				tx,
 				subjectId,
 				service.id,
 				service.active,
 				effective,
+				purpose,
 			)
 		: null;
 }

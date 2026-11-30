@@ -79,6 +79,15 @@ export const ExternalRelayAuthorizationReceiptV2 = z.strictObject({
 	revision,
 	directory: ExternalRelayAuthorizationsV2,
 });
+export const ExternalAgentRelayAuthorizationsV3 =
+	ExternalRelayAuthorizationsV2.extend({
+		schemaVersion: z.literal(3),
+		purpose: z.literal("agent-default"),
+	});
+export const ExternalAgentRelayAuthorizationReceiptV3 = z.strictObject({
+	revision,
+	directory: ExternalAgentRelayAuthorizationsV3,
+});
 export const PersonalRelayAuthorizationServices = z.strictObject({
 	services: z.array(
 		z.strictObject({ id: ExternalServiceId, modelEndpointId: resourceRef }),
