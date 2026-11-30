@@ -1,0 +1,4 @@
+ALTER TABLE "platform"."wecom_receipts" ADD COLUMN "stream_status" text DEFAULT 'open' NOT NULL;--> statement-breakpoint
+ALTER TABLE "platform"."wecom_receipts" ADD COLUMN "final_route" text;--> statement-breakpoint
+ALTER TABLE "platform"."wecom_receipts" ADD CONSTRAINT "wecom_stream_status" CHECK ("platform"."wecom_receipts"."stream_status" in ('open','expired','notice_sending','notice_sent','notice_failed','notice_unknown'));--> statement-breakpoint
+ALTER TABLE "platform"."wecom_receipts" ADD CONSTRAINT "wecom_final_route" CHECK ("platform"."wecom_receipts"."final_route" in ('passive','active'));

@@ -1934,8 +1934,6 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	): Promise<readonly NativePromptContentV1[]> {
 		if (!fileBridge) unavailable();
 		const fileIds = sandboxAttachmentIdsV1(attachments, unavailable);
-		await mkdir(workspace, { recursive: true, mode: 0o700 });
-		if ((await realpath(workspace)) !== workspace) unavailable();
 		const placed = await materializeSandboxAttachmentsV1({
 			root: this.options.workspaceRoot ?? this.options.path,
 			workspace,
@@ -2154,7 +2152,25 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			ref,
 			"workspace",
 		);
+		const prepareWorkspace = async () => {
+			try {
+				// A bound Codex thread must resume with its retained files on the workspace volume.
+				if (this.options.cursorPrefix === "codex" && before.nativeId) {
+					if (!(await lstat(workspace)).isDirectory()) unavailable();
+				} else {
+					await mkdir(workspace, { recursive: true, mode: 0o700 });
+				}
+				if ((await realpath(workspace)) !== workspace) unavailable();
+			} catch (error) {
+				declareRuntimeTurnNotSubmittedBeforeNativeSubmitV1(
+					error,
+					"session_preparation_failed",
+					command,
+				);
+			}
+		};
 		if (hasAttachments) {
+			if (workspaceAttachments) await prepareWorkspace();
 			input = await (workspaceAttachments
 				? this.materializeWorkspaceAttachmentInput(
 						workspace,
@@ -2195,8 +2211,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				? previousHandle
 				: undefined;
 		if (!reuse) await this.retire(ref);
-		await mkdir(workspace, { recursive: true, mode: 0o700 });
-		if ((await realpath(workspace)) !== workspace) unavailable();
+		await prepareWorkspace();
 		// #3226：ACP 回答中的 image/resource_link 块只在内存中暂存，Turn 正常结束时一并处理。
 		// 单帧受 ACP 流的 1 MiB 上限约束；超过发布上限的块只需要计入超出部分。
 		const resultBlocks: SandboxResultBlockV1[] = [];

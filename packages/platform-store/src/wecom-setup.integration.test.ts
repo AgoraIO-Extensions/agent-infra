@@ -1,5 +1,8 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	createWecomAuthorizationV1,
 	createWecomChannelV1,
@@ -475,6 +478,8 @@ it("sends verified Owner application replies only while the original binding and
 		conversationType: "single" as const,
 		threadId: null,
 	};
+	const directoryPath = await mkdtemp(join(tmpdir(), "wecom-managed-app-"));
+	const evidenceFile = join(directoryPath, "evidence.json");
 	const application = { corporationId: "fixture-corp", applicationId: "42" };
 	let version = scope.bindingReference;
 	let revokeDuringLookup = false;
@@ -494,6 +499,7 @@ it("sends verified Owner application replies only while the original binding and
 		activeUsers: async (ids: readonly string[]) => ids,
 	};
 	const reply = {
+		activeResultEvidenceFile: evidenceFile,
 		decryptor,
 		protectReply: async () => {
 			throw new Error("unused");
@@ -591,6 +597,39 @@ it("sends verified Owner application replies only while the original binding and
 		expect(await send(input)).toBe("failed");
 		expect(calls).toEqual([]);
 		version = "original";
+		const capability = {
+			scope,
+			replyHandle: input.replyHandle,
+			kind: "text" as const,
+			channelRevision: "revision",
+		};
+		const resolve = worker.applicationSender.resolveActiveCapability;
+		expect(await resolve?.(capability)).toBe(false);
+		await writeFile(
+			evidenceFile,
+			JSON.stringify([
+				{
+					scope,
+					kind: "text",
+					channelRevision: "revision",
+					credentialVersion: version,
+					protocol: "wecom/cgi-bin/message/send",
+					status: "available",
+					evidenceReference: "controlled-application-receipt",
+					verifiedAt: new Date(Date.now() - 1_000).toISOString(),
+					validUntil: new Date(Date.now() + 60_000).toISOString(),
+					maxBytes: 2048,
+					perMinute: 1,
+					perHour: 1,
+				},
+			]),
+		);
+		expect(await resolve?.(capability)).toBe(true);
+		expect(
+			await resolve?.({ ...capability, channelRevision: "replaced" }),
+		).toBe(false);
+		await writeFile(evidenceFile, "[]");
+		expect(await resolve?.(capability)).toBe(false);
 		const receipt = await channel.receive({
 			...scope,
 			providerId: JSON.stringify([
@@ -623,5 +662,6 @@ it("sends verified Owner application replies only while the original binding and
 		await Promise.all([worker.close(), store.close(), delivery.close()]);
 		await sql.end();
 		await db.stop();
+		await rm(directoryPath, { recursive: true, force: true });
 	}
 }, 60_000);

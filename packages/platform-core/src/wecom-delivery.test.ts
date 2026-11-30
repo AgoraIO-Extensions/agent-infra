@@ -133,6 +133,128 @@ const pdf: WecomResultFileReferenceV1 = {
 	sizeBytes: 42,
 	workspaceReference: "out/report.pdf",
 };
+it.each([true, false])(
+	"only sends an expired original result to a verified target (%s)",
+	async (verified) => {
+		const f = fixture();
+		const original = {
+			...claim,
+			replyExpiresAt: "2000-01-01T00:00:00Z",
+			answerReady: true,
+		};
+		f.store.claim.mockResolvedValue(original);
+		const resolve = vi.fn(async () => verified);
+		Object.assign(f.sender, { resolveActiveCapability: resolve });
+		await f.useCase.dispatch();
+		expect(resolve).toHaveBeenCalledWith({
+			scope: original.scope,
+			replyHandle: original.replyHandle,
+			channelRevision: original.channelRevision,
+			kind: "text",
+		});
+		if (verified) {
+			expect(f.store.prepare).toHaveBeenCalledWith(
+				original,
+				authority,
+				[],
+				"active",
+			);
+			expect(f.sender.send).toHaveBeenCalledExactlyOnceWith({
+				scope: original.scope,
+				replyHandle: original.replyHandle,
+				text: "final reply",
+				activeChannelRevision: original.channelRevision,
+				revalidate: expect.any(Function),
+			});
+			expect(f.store.finish).toHaveBeenCalledWith(original, "sent");
+		} else {
+			expect(f.sender.send).not.toHaveBeenCalled();
+			expect(f.store.finish).toHaveBeenCalledWith(original, "expired");
+		}
+	},
+);
+it("records a window notice independently of the later active business answer", async () => {
+	const f = fixture();
+	Object.assign(f.sender, { resolveActiveCapability: async () => true });
+	const notice = {
+		...claim,
+		executionStatus: "processing",
+		answerReady: false,
+		textDeltas: [],
+	};
+	const result = {
+		...claim,
+		answerReady: true,
+		streamClosed: true,
+		fence: notice.fence + 1,
+	};
+	f.store.claim.mockResolvedValueOnce(notice).mockResolvedValueOnce(result);
+	await f.useCase.dispatch();
+	await f.useCase.dispatch();
+	expect(f.store.prepare.mock.calls.map((call) => call[3])).toEqual([
+		"window_notice",
+		"active",
+	]);
+	expect(
+		f.sender.send.mock.calls.map(([call]) => [
+			call.activeChannelRevision,
+			call.text,
+		]),
+	).toEqual([
+		[undefined, expect.stringContaining("将在本会话发送最终结果")],
+		[claim.channelRevision, "final reply"],
+	]);
+});
+it.each([true, false])(
+	"keeps the business final when authorization is unavailable at the stream deadline (answer ready: %s)",
+	async (answerReady) => {
+		const f = fixture();
+		const now = new Date("2030-01-01T00:00:00Z");
+		const useCase = createWecomDeliveryV1({
+			...f,
+			answerReferences,
+			now: () => now,
+		});
+		Object.assign(f.sender, { resolveActiveCapability: async () => true });
+		const nearExpiry = {
+			...claim,
+			answerReady,
+			replyExpiresAt: "2030-01-01T00:00:20Z",
+		};
+		f.store.claim.mockResolvedValueOnce(nearExpiry);
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		await useCase.dispatch();
+		expect(f.store.prepareNotice).toHaveBeenCalledWith(
+			nearExpiry,
+			"window_notice",
+		);
+		expect(f.sender.send.mock.calls[0]?.[0].text).not.toContain("final reply");
+
+		const completed = {
+			...nearExpiry,
+			streamClosed: true,
+			answerReady: true,
+			fence: nearExpiry.fence + 1,
+		};
+		f.store.claim.mockResolvedValueOnce(completed);
+		await useCase.dispatch();
+		expect(
+			f.sender.send.mock.calls.map(([input]) => input.activeChannelRevision),
+		).toEqual([undefined, claim.channelRevision]);
+		expect(f.sender.send.mock.calls[1]?.[0].text).toBe("final reply");
+	},
+);
+it.each(["expired_unaccepted", "unknown", "failed"] as const)(
+	"preserves the outcome of an attempted passive final (%s)",
+	async (outcome) => {
+		const f = fixture();
+		Object.assign(f.sender, { resolveActiveCapability: async () => true });
+		f.sender.send.mockResolvedValueOnce(outcome);
+		await f.useCase.dispatch();
+		expect(f.sender.send).toHaveBeenCalledTimes(1);
+		expect(f.store.finish).toHaveBeenCalledWith(claim, outcome);
+	},
+);
 it("checks the original boundary and persists sending before producing the external effect", async () => {
 	const f = fixture();
 	await f.useCase.dispatch();
@@ -572,6 +694,7 @@ it("finalizes an unready reply with the answer so far and the timeout notice (#3
 		expect.any(Object),
 		authority,
 		[],
+		"window_notice",
 	);
 	expect(input).toEqual({
 		scope: claim.scope,

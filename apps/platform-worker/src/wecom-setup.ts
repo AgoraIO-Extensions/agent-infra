@@ -14,6 +14,7 @@ import {
 } from "@agent-infra/platform-store";
 import type { SecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import {
+	createWecomActiveResultEvidenceReaderV1,
 	createWecomApplicationAccessV1,
 	createWecomSenderV1,
 	createWecomWebSocketV1,
@@ -108,6 +109,11 @@ export function createWecomSetupWorkerV1(
 		}
 	}
 	const applicationSender = createWecomSenderV1({
+		readActiveResultEvidence: options.activeResultEvidenceFile
+			? createWecomActiveResultEvidenceReaderV1(
+					options.activeResultEvidenceFile,
+				)
+			: undefined,
 		revealReply: options.revealReply,
 		fetch: options.applicationFetch,
 		async resolveConfiguration(scope) {

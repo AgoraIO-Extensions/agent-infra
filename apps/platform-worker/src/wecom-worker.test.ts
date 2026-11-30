@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
 	connectionsTick: vi.fn(async () => {}),
 	setupTick: vi.fn(async () => {}),
 	applicationSend: vi.fn(async () => "sent" as const),
+	applicationCapability: vi.fn(async () => false),
 	connectionsClose: vi.fn(async () => {}),
 	setupClose: vi.fn(async () => {}),
 	connectionBindings: undefined as
@@ -107,7 +108,10 @@ vi.mock("./wecom-connections.js", () => ({
 vi.mock("./wecom-setup.js", () => ({
 	createWecomSetupWorkerV1: () => ({
 		tick: mocks.setupTick,
-		applicationSender: { send: mocks.applicationSend },
+		applicationSender: {
+			send: mocks.applicationSend,
+			resolveActiveCapability: mocks.applicationCapability,
+		},
 		close: mocks.setupClose,
 		bindings: mocks.setupBindings,
 	}),
@@ -407,6 +411,7 @@ it("classifies a rejected reply route as failed without calling any external sen
 
 it("routes only selected application replies to managed setup", async () => {
 	const send = vi.fn(async () => "sent" as const);
+	const externalCapability = vi.fn(async () => true);
 	const scope = {
 		agentId: "selected",
 		kind: "wecom_app" as const,
@@ -420,7 +425,7 @@ it("routes only selected application replies to managed setup", async () => {
 		databaseUrl: "postgres://fixture",
 		identity: { resolveSender: async () => null, activeUsers: async () => [] },
 		observe: () => {},
-		sender: { send },
+		sender: { send, resolveActiveCapability: externalCapability },
 		connections: {
 			bindings: async () => [],
 			protectReply: async () => "handle",
@@ -447,6 +452,31 @@ it("routes only selected application replies to managed setup", async () => {
 	});
 	try {
 		const input = { scope, replyHandle: "handle", text: "reply" };
+		const capability = {
+			scope,
+			replyHandle: input.replyHandle,
+			channelRevision: "revision",
+			kind: "text" as const,
+		};
+		expect(await mocks.sender?.resolveActiveCapability?.(capability)).toBe(
+			false,
+		);
+		expect(
+			await mocks.sender?.send({ ...input, activeChannelRevision: "revision" }),
+		).toBe("failed");
+		expect(mocks.applicationSend).not.toHaveBeenCalled();
+		expect(externalCapability).not.toHaveBeenCalled();
+		mocks.applicationCapability.mockResolvedValue(true);
+		expect(await mocks.sender?.resolveActiveCapability?.(capability)).toBe(
+			true,
+		);
+		expect(
+			await mocks.sender?.resolveActiveCapability?.({
+				...capability,
+				scope: { ...scope, agentId: "other" },
+			}),
+		).toBe(true);
+		expect(externalCapability).toHaveBeenCalledTimes(1);
 		await mocks.sender?.send(input);
 		await mocks.sender?.send({
 			...input,
