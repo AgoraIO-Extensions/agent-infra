@@ -117,8 +117,9 @@ Issue。文档和普通代码 PR 使用同一规则。
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
 
-PR 创建、重新打开、推送新提交、编辑或转为可评审时，GitHub 重新运行
-[CI](../../.github/workflows/ci.yml) 和 [Issue Gate](../../.github/workflows/pr-gates.yml)。
+PR 创建、重新打开、推送新提交、编辑或转为可评审时，GitHub 按各 workflow 的
+`on` 配置运行 [CI](../../.github/workflows/ci.yml) 和
+[Issue Gate](../../.github/workflows/pr-gates.yml)。
 从旧 main 分出的 PR 也可以在原有 head 上运行属性测试。
 
 Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论读取失败时 fail closed。认领不一致时
