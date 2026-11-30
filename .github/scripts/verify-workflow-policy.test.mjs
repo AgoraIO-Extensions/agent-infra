@@ -83,7 +83,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 16);
+  assert.equal(Object.keys(workflows).length, 18);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>

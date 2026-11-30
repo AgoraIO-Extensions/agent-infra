@@ -4,15 +4,17 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "prepare-preview-images.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "prepare-preview-images.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
 // changes rerun the head's latest CI run through ci-waiver.yml instead.
-const CI_PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened"];
+const CI_PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited", "ready_for_review"];
 const CI_NOT_WAIVED = "needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true'";
 const CI_JOB_CONDITIONS = {
   "ci-exemption": undefined,
+  "pr-gate": "${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}",
+  "secret-scan": "github.event_name == 'push' || github.base_ref == 'main'",
   "changes": "${{ always() && !cancelled() }}",
   "prepare-web-browser": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' && needs.changes.outputs.web == 'true' && needs.ci-exemption.outputs.linux == 'ack-eci' }}",
   "web-tests": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' && needs.changes.outputs.web == 'true' && (needs.ci-exemption.outputs.linux != 'ack-eci' || needs.prepare-web-browser.result == 'success') }}",
@@ -146,7 +148,7 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
 const DEPLOY_RUNNER = "agent-infra-deploy";
 const DEPLOY_JOB_PERMISSIONS = {contents: "read", actions: "read", "id-token": "write"};
 const DEPLOY_ADMISSION = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'";
-const DEPLOY_APPLY_ADMISSION = "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))";
+const DEPLOY_APPLY_ADMISSION = "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))";
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   DEPLOY_VERSION: "${{ inputs.version }}",
@@ -185,7 +187,7 @@ const DEPLOY_STEPS = {
 
 function validatePreviewDeployment(errors, preview) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
-  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
+  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') || " +
     (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped'))";
   const enabled = "(inputs.slot || 'p1') == 'p1'";
   const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
@@ -208,7 +210,7 @@ function validatePreviewDeployment(errors, preview) {
     on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
       group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}", "cancel-in-progress": false,
     }}) ||
-    Object.keys(jobs ?? {}).sort().join() !== "apply,prepare,publish_inputs,status,unavailable")
+    Object.keys(jobs ?? {}).sort().join() !== "apply,candidate,prepare,publish_inputs,status,unavailable")
     errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
   if (!isDeepStrictEqual(jobs?.unavailable, {
     if: guarded + " && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'", "runs-on": "ubuntu-24.04", permissions: {},
@@ -236,12 +238,12 @@ function validatePreviewDeployment(errors, preview) {
     ],
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
   if (!isDeepStrictEqual(jobs?.publish_inputs, {
-    needs: "prepare", if: canWrite + preparedCommand(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
+    needs: ["prepare", "candidate"], if: canWrite + preparedCommand(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}"},
     steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
   if (!isDeepStrictEqual(jobs?.apply, {
-    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + preparedCommand(true),
+    needs: ["prepare", "candidate", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + preparedCommand(true),
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     steps: [...deploySetupSteps, {name: "Apply p1 command", env: {
       GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
@@ -285,17 +287,17 @@ function validateDeployProduction(errors, workflows) {
       Object.keys(inputs).sort().join() !== "command,helm_commit,revision,version" ||
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback"]) ||
       !sameObject(deploy?.permissions, {}) ||
-      !sameObject(deploy?.concurrency, {group: "deploy-production", "cancel-in-progress": false}) ||
-      Object.keys(jobs).sort().join() !== "apply,approve,plan" ||
+      !sameObject(deploy?.concurrency, {group: "${{ contains(fromJSON('[\"status\",\"diff\",\"verify\"]'), inputs.command) && format('read-production-{0}', github.run_id) || 'deploy-production' }}", "cancel-in-progress": false}) ||
+      Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||
       jobs.plan?.if !== DEPLOY_ADMISSION ||
       !deployJobValid(jobs.plan, "plan") ||
-      jobs.approve?.needs !== "plan" ||
-      jobs.approve?.if !== "needs.plan.outputs.approval_required == 'true'" ||
+      JSON.stringify(jobs.approve?.needs) !== JSON.stringify(["plan", "candidate"]) ||
+      jobs.approve?.if !== "!cancelled() && needs.plan.result == 'success' && ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) && needs.plan.outputs.approval_required == 'true'" ||
       jobs.approve?.["runs-on"] !== "ubuntu-24.04" ||
       jobs.approve?.environment !== "production-approval" ||
       !sameObject(jobs.approve?.permissions, {}) ||
       (jobs.approve?.steps ?? []).some((step) => step.uses) ||
-      JSON.stringify(jobs.apply?.needs) !== JSON.stringify(["plan", "approve"]) ||
+      JSON.stringify(jobs.apply?.needs) !== JSON.stringify(["plan", "candidate", "approve"]) ||
       jobs.apply?.if?.replace(/\s+/gu, " ").trim() !== DEPLOY_APPLY_ADMISSION ||
       !deployJobValid(jobs.apply, "apply"))
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
@@ -394,6 +396,27 @@ export function validateWorkflowDocuments(workflows) {
       !issue?.steps?.some((step) => step.run === "node .github/scripts/pr-gates.mjs issue" &&
         sameObject(step.env, {GITHUB_TOKEN: "${{ github.token }}"}))) {
     errors.push("PR Gates must use the Issue Gate job only");
+  }
+  const summary = ci?.jobs?.["pr-gate"];
+  const daily = workflows["daily-gate.yml"];
+  const candidate = workflows["release-admission.yml"]?.jobs?.candidate;
+  if (summary?.name !== "PR Gate" || !isDeepStrictEqual(summary?.needs, ["ci", "workload-kind", "changes", "ci-exemption", "secret-scan"]) ||
+      ci?.jobs?.["secret-scan"]?.uses !== "./.github/workflows/secret-scan.yml" ||
+      !sameObject(summary?.permissions, {contents: "read", issues: "read", "pull-requests": "read"}) ||
+      summary?.steps[0]?.with?.ref !== "${{ github.event.repository.default_branch }}" ||
+      !daily?.on?.schedule || !daily?.on?.workflow_dispatch ||
+      daily?.jobs?.gate?.permissions || !sameObject(daily?.permissions, {contents: "read"}) ||
+      !daily?.jobs?.gate?.steps?.some(step => step.run?.includes('git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"')) ||
+      candidate?.steps?.[0]?.with?.ref !== "${{ github.sha }}" ||
+      candidate?.steps?.[0]?.with?.["persist-credentials"] !== false ||
+      !sameObject(candidate?.permissions, {actions: "write", contents: "read", "pull-requests": "read", checks: "read"}) ||
+      !candidate?.steps?.some(step => step.run === "node deploy/release/release-candidate.mjs"))
+    errors.push("PR and Daily Gates and release admission must validate the selected source from trusted main");
+  for (const [name, origin, target] of [["deploy-production.yml", "plan", "production"], ["deploy-preview.yml", "prepare", "${{ inputs.slot || 'p1' }}"]]) {
+    const gate = workflows[name]?.jobs?.candidate;
+    if (gate?.uses !== "./.github/workflows/release-admission.yml" || gate?.needs !== origin ||
+        gate?.with?.target !== target || gate?.with?.release !== "${{ needs." + origin + ".outputs.release }}")
+      errors.push(name + ": release writes require admission for the resolved release");
   }
   const autoMerge = workflows["auto-merge.yml"];
   const enrollment = autoMerge?.jobs?.enroll;

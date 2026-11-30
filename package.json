@@ -41,12 +41,14 @@
 		"docker:logs": "docker compose logs -f"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.5.6",
 		"@agent-infra/config": "workspace:*",
+		"@biomejs/biome": "^2.5.6",
 		"@hono/node-server": "2.0.12",
+		"@stryker-mutator/core": "10.1.1",
 		"@types/node": "catalog:",
 		"@types/ws": "8.18.1",
 		"esbuild": "0.28.1",
+		"fast-check": "4.11.0",
 		"openid-client": "6.8.8",
 		"turbo": "^2.10.7",
 		"typescript": "catalog:",

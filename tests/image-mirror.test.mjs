@@ -480,6 +480,21 @@ test("validates the admitted source and the contents of the selected image recei
 	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/u);
 });
 
+test("current publication includes the adapter while legacy and preview image sets keep their original shapes", () => {
+	const plan = planFromPublication(
+		lines([...templateNames, "agents-anywhere-adapter"]),
+		lines(platformNames),
+		sha,
+	);
+	assert.equal(
+		plan.images.length,
+		templateNames.length + platformNames.length + 1,
+	);
+	assert.ok(
+		plan.images.some((image) => image.name === "agents-anywhere-adapter"),
+	);
+});
+
 test("plans the amd64 child manifest of every template and Platform image", () => {
 	const plan = planFromPublication(
 		lines(templateNames),

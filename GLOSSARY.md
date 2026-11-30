@@ -11,3 +11,9 @@
 **原生命令** 是 Harness 为原会话提供的操作，例如上下文压缩。用户能否调用取决于该会话的实际能力。
 
 **能力状态** 表示某项操作或运行环境能力的实测可用性，包括可用、不可用和待核实。
+
+**PR Gate** 汇总一次 PR head 的合并检查。**Daily Gate** 验证一个已合入 main 的 App SHA。
+
+**Release Candidate** 记录待发布的源码、镜像 digest、目标和门禁回执。**Release Queue** 按目标串行处理环境写入。
+
+**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 由负责 AC 的 lane 在已部署版本上发起，使用该次业务验收回执签收。

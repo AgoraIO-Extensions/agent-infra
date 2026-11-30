@@ -48,3 +48,8 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 
 本仓库采用人工监督的本地 Agent 开发。外部要求后台 implementer/merger subagent、无人值守
 修复或自动合并的通用 skill 不适用于本仓库，除非负责人另行确认并更新本仓库 workflow Spec。
+
+PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
+`PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
+用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选。发布门禁见
+[工作流 Spec §10](../architecture/SPEC-ai-native-development-workflow.md)。

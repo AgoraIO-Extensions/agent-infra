@@ -136,11 +136,22 @@ jobs:
           name: preview-release-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preview-release.json
           if-no-files-found: error
-  publish_inputs:
+  candidate:
     needs: prepare
+    uses: ./.github/workflows/release-admission.yml
+    with:
+      target: ${{ inputs.slot || 'p1' }}
+      release: ${{ needs.prepare.outputs.release }}
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      checks: read
+  publish_inputs:
+    needs: [prepare, candidate]
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
-      ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
+      ((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') ||
       ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
     environment: preview-inputs
@@ -159,10 +170,10 @@ jobs:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
         run: exec node deploy/ack/preview-deployment-inputs.ts
   apply:
-    needs: [prepare, publish_inputs]
+    needs: [prepare, candidate, publish_inputs]
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
-      needs.publish_inputs.result == 'success' && ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
+      needs.publish_inputs.result == 'success' && ((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') ||
       (((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
     runs-on: agent-infra-deploy
     environment: preview

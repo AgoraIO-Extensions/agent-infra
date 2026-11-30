@@ -11,6 +11,8 @@
 **/playwright-report/
 **/test-results/
 /.ci-images/
+/.gate-properties/
+/.stryker-tmp/
 /apps/web/src/routeTree.gen.ts
 *.tsbuildinfo
 *.log

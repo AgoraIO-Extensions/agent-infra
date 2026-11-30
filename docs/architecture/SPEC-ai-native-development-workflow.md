@@ -34,10 +34,9 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 - `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
   合并前置条件，需要的外部验收由对应 owner 完成。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
-- required checks 为 `CI` 与 `Issue Gate`，最终均绑定 GitHub Actions App `15368`。保留旧批准失效
-  和 conversation resolution；CODEOWNER approval 与 last-push approval 不作为合并条件。
-- 移除旧 `Issue Readiness Gate`、`Human Validation Gate` 与 Coverage required context；迁移期间
-  保留 `CI` 与 `Issue Gate` 的 App 绑定，并用后续 PR 验证，不能伪造旧检查成功。
+- main 的目标 required check 为 GitHub Actions App `15368` 的 `PR Gate`。切换前保留现有
+  `CI`、`Issue Gate`，待托管 PR 产生汇总结果并核对在途 PR 后再更新分支保护。
+  GitHub 直接检查 conversation resolution。人工 Approve 数量为零。
 - 删除无人值守开发和旧 Reviewer 专用 Secret、Variable、workflow 与运行配置。PR-Agent
   凭证及普通 CI/Auto-merge 的必要凭证保留。
 
@@ -114,6 +113,7 @@ Issue。文档和普通代码 PR 使用同一规则。
 | --- | --- |
 | `CI` | 确定性构建、静态检查和测试通过，或按 §7.2.1 明确豁免 |
 | `Issue Gate` | 唯一主 Issue 存在、非 wontfix，创建时间早于 PR；带 `agent:*` 标签的 PR 还必须使正文 provenance 的 `Agent-Session-ID` 与主 Issue 当前认领会话逐字一致 |
+| `PR Gate` | 汇总当前 PR head 的 CI、secret scan、适用的 Workload kind 和默认分支的 Issue Gate 认领检查。Summary 记录路径跳过或明确豁免的理由 |
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
 
@@ -123,7 +123,7 @@ Issue Gate 在 PR 的 opened、reopened、synchronize、edited 和 ready_for_rev
 Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论读取失败时 fail closed。认领不一致时
 失败描述说明当前会话和交接方法，并按固定类别计数被忽略的认领评论，不输出评论正文或用户名。
 没有 `agent:*` 标签的人工 PR 跳过认领检查。
-取消 Issue 事件派发、定时巡检和额外汇总 job。检查读取实时 PR，若已不是触发时的 head 则失败，
+检查读取实时 PR，若已不是触发时的 head 则失败，
 不把旧事件的结果当成新 head 的验证。
 
 #### 7.2.1 CI 豁免
@@ -154,6 +154,15 @@ head 上已通过的 `CI` 不再被计入，PR 停在 BLOCKED；重跑旧运行�
 取值 `self-hosted` 时普通任务进入 ECI，Docker、kind、需要 PostgreSQL 容器的后端测试及浏览器集成测试使用 GitHub 托管 runner。
 ECI 模式将桌面和移动浏览器用例分开执行。
 `github-hosted` 或未设置时使用托管 runner。机池标签的映射由共享 runner 选择工作流维护。
+
+#### 7.2.2 Daily Gate 与回归样本
+
+PR 对受影响的会话排队和 SSE 资源计数运行小样本性质检查和变异测试。Daily Gate 定时验证
+触发时的 main SHA，也支持手动验证 main 历史中的指定 SHA。它运行完整回归测试、构建、smoke、
+扩大样本的性质检查和代码变异测试。业务断言失败时保存 source、target、seed 和最小输入，
+相同输入复现后判定失败。修复 PR 把该样本加入 `tests/properties/corpus.json`。
+Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release candidate 需要自己的
+受测 SHA 对应的成功回执。Daily 的结果用于发布。
 
 ### 7.3 Automated PR Review
 
@@ -191,7 +200,7 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 
 ## 9. 合并
 
-当前 head 的两个 required checks 满足（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
+当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
 人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
 保留 GitHub 原生 Squash Auto-merge enrollment；它只登记 auto-merge，不直接 Merge、不绕过门禁，
 也不替人 Approve。登记前 Harness 通过 GraphQL
@@ -206,6 +215,15 @@ GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次�
 合并仍受 GitHub 分支保护约束。
 
 ## 10. 安全与验证
+
+每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
+head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
+关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
+
+Release Queue 复用 GitHub Actions concurrency，同一环境或槽位的写入、回滚和业务验收依次运行。
+运行中的写入执行到结束。GitHub 可用新请求取代尚未开始的同组请求；队列状态从 Actions run
+和取消原因回读。只读查询独立执行。各 lane 继续推进自己的 MAP 和其余 AC，仅需该目标环境的
+AC 等待对应 run。
 
 - `pull_request_target` 使用默认分支可信代码，不 checkout 或执行 PR head。
 - GitHub 对 public 仓库默认阻断 `pull_request_target`。本仓库用仓库级 Actions 事件策略，只为
@@ -258,7 +276,7 @@ Harness、kind 和 fixture 用于开发验证。
 验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
 Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
 
-维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓分支及包含触发时 main 的提交，
+维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
 在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 的 p1 配置，
 `preview` 身份读取本次运行的配置包，用 main 上的执行器完成 bootstrap、模板预检、部署和回读。
 配置包绑定运行编号和 attempt。部署或销毁失败后，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
@@ -377,8 +395,7 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 生产与保留模板绑定的 digest。
 
 预览槽位从受保护 main 手动运行 `Prepare preview images`，默认选择 p1。父部署运行与子构建的槽位须一致。
-执行器先确认候选提交属于本仓具名分支，
-且包含触发时的 main HEAD。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
+执行器先确认源码属于本仓具名分支。独立测试镜像可使用包含触发时 main 的分支提交。正式部署使用已合入 main 的提交。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
 `linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
 已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
 没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
