@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => ({
 	close: vi.fn(async () => {}),
 	connectionsTick: vi.fn(async () => {}),
 	setupTick: vi.fn(async () => {}),
+	applicationSend: vi.fn(async () => "sent" as const),
 	connectionsClose: vi.fn(async () => {}),
 	setupClose: vi.fn(async () => {}),
 	connectionBindings: undefined as
@@ -106,6 +107,7 @@ vi.mock("./wecom-connections.js", () => ({
 vi.mock("./wecom-setup.js", () => ({
 	createWecomSetupWorkerV1: () => ({
 		tick: mocks.setupTick,
+		applicationSender: { send: mocks.applicationSend },
 		close: mocks.setupClose,
 		bindings: mocks.setupBindings,
 	}),
@@ -398,6 +400,70 @@ it("classifies a rejected reply route as failed without calling any external sen
 			}),
 		).toBe("failed");
 		expect(send).not.toHaveBeenCalled();
+	} finally {
+		await worker.close();
+	}
+});
+
+it("routes only selected application replies to managed setup", async () => {
+	const send = vi.fn(async () => "sent" as const);
+	const scope = {
+		agentId: "selected",
+		kind: "wecom_app" as const,
+		bindingReference: "binding",
+		senderId: "sender",
+		peerId: "sender",
+		conversationType: "single" as const,
+		threadId: null,
+	};
+	const worker = createPlatformWecomWorkerV1({
+		databaseUrl: "postgres://fixture",
+		identity: { resolveSender: async () => null, activeUsers: async () => [] },
+		observe: () => {},
+		sender: { send },
+		connections: {
+			bindings: async () => [],
+			protectReply: async () => "handle",
+			revealReply: async (handle) => ({
+				...(handle === "socket"
+					? { websocket: { requestId: "r", connectionId: "c", streamId: "s" } }
+					: {}),
+				scope,
+				bindingReference: "binding",
+				credentialVersion: "binding",
+				expiresAt: "2099-01-01T00:00:00Z",
+				recipientId: "sender",
+			}),
+		},
+		setup: {
+			directory: { resolveUser: async () => null },
+			decryptor: {
+				decrypt: async () => {
+					throw new Error("unused");
+				},
+			},
+			applicationReplyAgentIds: ["selected"],
+		},
+	});
+	try {
+		const input = { scope, replyHandle: "handle", text: "reply" };
+		await mocks.sender?.send(input);
+		await mocks.sender?.send({
+			...input,
+			scope: { ...scope, agentId: "other" },
+		});
+		await mocks.sender?.send({
+			...input,
+			scope: { ...scope, kind: "wecom_bot" },
+		});
+		await mocks.sender?.send({
+			...input,
+			scope: { ...scope, kind: "wecom_bot" },
+			replyHandle: "socket",
+		});
+		expect(mocks.connectionsSend).toHaveBeenCalledTimes(1);
+		expect(mocks.applicationSend).toHaveBeenCalledExactlyOnceWith(input);
+		expect(send).toHaveBeenCalledTimes(2);
 	} finally {
 		await worker.close();
 	}
