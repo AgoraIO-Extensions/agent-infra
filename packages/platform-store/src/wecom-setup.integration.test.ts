@@ -1,10 +1,16 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
+import {
+	createWecomAuthorizationV1,
+	createWecomChannelV1,
+} from "@agent-infra/platform-core";
+import { createSecretEncryptorV1 } from "@agent-infra/secret-store";
 import { createSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import postgres from "postgres";
 import { expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { assembleWecomSetupApiV1 } from "../../../apps/platform-api/src/wecom-setup-assembly.ts";
+import { createPlatformWecomWorkerV1 } from "../../../apps/platform-worker/src/wecom-worker.ts";
 import { createWecomSetupWorkerV1 } from "../../../apps/platform-worker/src/wecom-setup.ts";
 import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/agent-configuration.conformance.ts";
 import { createWecomChannelAdmissionV1 } from "../../wecom/src/admission.ts";
@@ -12,8 +18,40 @@ import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.ts";
 import { PostgresPlatformAuditQueryV1 } from "./audit.ts";
 import { migratePlatformDatabase } from "./migrate.ts";
 import { startPostgresTestDatabase } from "./postgres-test.ts";
+import { PostgresWecomChannelV1 } from "./wecom-channel.ts";
 import { PostgresWecomConnectionsV1 } from "./wecom-connections.ts";
 import { PostgresWecomSetupV1 } from "./wecom-setup.ts";
+
+function setupEncryption() {
+	const pair = generateKeyPairSync("rsa", { modulusLength: 3072 });
+	const der = pair.publicKey.export({ format: "der", type: "spki" });
+	const encryptionKeys = {
+		schemaVersion: 1,
+		activeWrappingKeyVersion: "fixture",
+		keys: [
+			{
+				schemaVersion: 1,
+				keyVersion: "fixture",
+				wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
+				publicKeySpkiDerBase64: der.toString("base64"),
+				publicKeyFingerprint: createHash("sha256").update(der).digest("hex"),
+				rsaModulusBits: 3072,
+				status: "active",
+			},
+		],
+	};
+	const decryptor = createSecretKeyringDecryptorV1({
+		keys: [
+			{
+				keyVersion: "fixture",
+				privateKeyPkcs8DerBase64: pair.privateKey
+					.export({ format: "der", type: "pkcs8" })
+					.toString("base64"),
+			},
+		],
+	});
+	return { encryptionKeys, decryptor };
+}
 
 it.each([
 	"success",
@@ -93,23 +131,7 @@ it.each([
 				);
 			});
 		});
-		const pair = generateKeyPairSync("rsa", { modulusLength: 3072 });
-		const der = pair.publicKey.export({ format: "der", type: "spki" });
-		const encryptionKeys = {
-			schemaVersion: 1,
-			activeWrappingKeyVersion: "fixture",
-			keys: [
-				{
-					schemaVersion: 1,
-					keyVersion: "fixture",
-					wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
-					publicKeySpkiDerBase64: der.toString("base64"),
-					publicKeyFingerprint: createHash("sha256").update(der).digest("hex"),
-					rsaModulusBits: 3072,
-					status: "active",
-				},
-			],
-		};
+		const { encryptionKeys, decryptor } = setupEncryption();
 		const directory = {
 			async resolveUser(userId: string) {
 				if (mode === "probe-closed" && authFrames > 0)
@@ -134,16 +156,7 @@ it.each([
 				hydrateUsers: async () => [],
 			},
 		});
-		const decryptor = createSecretKeyringDecryptorV1({
-			keys: [
-				{
-					keyVersion: "fixture",
-					privateKeyPkcs8DerBase64: pair.privateKey
-						.export({ format: "der", type: "pkcs8" })
-						.toString("base64"),
-				},
-			],
-		});
+
 		const decrypt = vi.fn(decryptor.decrypt);
 		const worker = createWecomSetupWorkerV1({
 			...db,
@@ -448,3 +461,167 @@ it("selects unattempted setups before a released timeout and skips live probes",
 		await db.stop();
 	}
 }, 90000);
+
+it("sends verified Owner application replies only while the original binding and route are current", async () => {
+	const db = await startPostgresTestDatabase("wecom-app-reply");
+	const sql = postgres(db.databaseUrl);
+	const { encryptionKeys, decryptor } = setupEncryption();
+	const scope = {
+		agentId: "agent",
+		kind: "wecom_app" as const,
+		bindingReference: "original",
+		senderId: "employee",
+		peerId: "employee",
+		conversationType: "single" as const,
+		threadId: null,
+	};
+	const application = { corporationId: "fixture-corp", applicationId: "42" };
+	let version = scope.bindingReference;
+	let revokeDuringLookup = false;
+	const calls: string[] = [];
+	const directory = {
+		resolveUser: async (userId: string) => ({
+			schemaVersion: 1 as const,
+			userId,
+			accountStatus: "active" as const,
+			organizationIds: ["employees"],
+			authorizationRevision: "identity",
+		}),
+	};
+	const identity = {
+		resolveSender: async (s: { senderId: string }) =>
+			directory.resolveUser(s.senderId),
+		activeUsers: async (ids: readonly string[]) => ids,
+	};
+	const reply = {
+		decryptor,
+		protectReply: async () => {
+			throw new Error("unused");
+		},
+		revealReply: async () => ({
+			scope,
+			bindingReference: scope.bindingReference,
+			credentialVersion: version,
+			expiresAt: "2099-01-01T00:00:00Z",
+			recipientId: scope.senderId,
+		}),
+		applicationFetch: async (
+			url: Parameters<typeof fetch>[0],
+			init?: RequestInit,
+		) => {
+			const target = new URL(String(url));
+			calls.push(target.pathname);
+			if (target.pathname === "/cgi-bin/gettoken") {
+				expect(target.searchParams.get("corpsecret")).toBe("owner-fixture");
+				return Response.json({ errcode: 0, access_token: "fixture-token" });
+			}
+			if (target.pathname === "/cgi-bin/agent/get") {
+				if (revokeDuringLookup)
+					await sql`update platform.wecom_setup_sessions set status='cancelled' where session_id='original'`;
+				return Response.json({ errcode: 0, agentid: 42 });
+			}
+			expect(target.pathname).toBe("/cgi-bin/message/send");
+			expect(JSON.parse(String(init?.body))).toMatchObject({
+				touser: "employee",
+				agentid: 42,
+				text: { content: "当前忙时模式：interrupt" },
+			});
+			return Response.json({ errcode: 0 });
+		},
+	};
+	const worker = createWecomSetupWorkerV1({ ...db, ...reply, directory });
+	const store = new PostgresWecomChannelV1({
+		...db,
+		userDirectory: directory,
+		identity,
+	});
+	const channel = createWecomChannelV1({
+		store,
+		authorization: createWecomAuthorizationV1({ identity, state: store }),
+	});
+	const delivery = createPlatformWecomWorkerV1({
+		...db,
+		identity,
+		userDirectory: directory,
+		observe: () => {},
+		sender: {
+			send: async () => {
+				throw new Error("unexpected deployment sender");
+			},
+		},
+		setup: { ...reply, directory, applicationReplyAgentIds: ["agent"] },
+		connections: { ...reply, bindings: async () => [] },
+	});
+	try {
+		await migratePlatformDatabase(db);
+		const record = createSecretEncryptorV1({ encryptionKeys }).encrypt({
+			schemaVersion: 1,
+			secretId: "original",
+			ownerType: "agent-owner",
+			ownerId: "owner",
+			agentId: "agent",
+			name: "wecom_app",
+			secretVersion: 1,
+			configRevision: 1,
+			occurredAt: new Date().toISOString(),
+			plaintext: JSON.stringify({ ...application, secret: "owner-fixture" }),
+		});
+		await sql`insert into platform.agents(id,current_configuration_revision,authorization_revision) values ('agent',1,'auth')`;
+		await sql`insert into platform.agent_configuration_revisions(agent_id,revision,source_reference,configuration,created_at) values ('agent',1,'test',${sql.json({ ...agentConfigurationConformanceRecordV1, agentId: "agent", revision: 1, source: { ...agentConfigurationConformanceRecordV1.source, connectionEnabled: false }, channels: [{ kind: "wecom_app", bindingReference: "original" }] } as unknown as postgres.JSONValue)},now())`;
+		await sql`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,service_availability,workload_revision,fence) values ('app','agent','owner','Test','Test','available','trace','request',now(),1,1,'running','ready',1,1)`;
+		await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values ('agent','owner',now())`;
+		await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values ('agent','organization','employees')`;
+		await sql`insert into platform.wecom_setup_sessions(session_id,agent_id,actor_id,configuration_revision,authorization_revision,state_digest,expires_at,status,kind,application,encrypted_credential) values ('original','agent','owner',1,'auth','digest',now(),'active','wecom_app',${sql.json(application)},${sql.json(record as unknown as postgres.JSONValue)})`;
+		const input = {
+			scope,
+			replyHandle: "handle",
+			text: "result",
+			revalidate: async () => true,
+		};
+		const send = worker.applicationSender.send;
+		expect(await send(input)).toBe("failed");
+		await sql`update platform.wecom_setup_sessions set callback_verified_at=now() where session_id='original'`;
+		expect(
+			await send({ ...input, scope: { ...scope, agentId: "other" } }),
+		).toBe("failed");
+		expect(
+			await send({ ...input, scope: { ...scope, bindingReference: "other" } }),
+		).toBe("failed");
+		version = "replaced";
+		expect(await send(input)).toBe("failed");
+		expect(calls).toEqual([]);
+		version = "original";
+		const receipt = await channel.receive({
+			...scope,
+			providerId: JSON.stringify([
+				application.corporationId,
+				application.applicationId,
+			]),
+			eventId: "busy-query",
+			text: "/busy",
+			replyHandle: input.replyHandle,
+			replyExpiresAt: "2099-01-01T00:00:00Z",
+		});
+		expect(receipt).toMatchObject({
+			outcome: "accepted",
+			receipt: { status: "busy_mode", executionId: null },
+		});
+		await delivery.dispatch();
+		expect(
+			await sql`select delivery_status from platform.wecom_receipts`,
+		).toMatchObject([{ delivery_status: "sent" }]);
+		expect(calls.splice(0)).toEqual([
+			"/cgi-bin/gettoken",
+			"/cgi-bin/agent/get",
+			"/cgi-bin/message/send",
+		]);
+		revokeDuringLookup = true;
+		expect(await send(input)).toBe("failed");
+		expect(await send(input)).toBe("failed");
+		expect(calls).toEqual(["/cgi-bin/gettoken", "/cgi-bin/agent/get"]);
+	} finally {
+		await Promise.all([worker.close(), store.close(), delivery.close()]);
+		await sql.end();
+		await db.stop();
+	}
+}, 60_000);

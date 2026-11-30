@@ -55,6 +55,15 @@ export function createPlatformWecomWorkerV1(
 ) {
 	if (options.setup && !options.connections)
 		throw new Error("WeCom setup requires a connection deployment");
+	const applicationReplyAgents = options.setup?.applicationReplyAgentIds;
+	if (
+		applicationReplyAgents !== undefined &&
+		(!Array.isArray(applicationReplyAgents) ||
+			!applicationReplyAgents.every(
+				(id) => typeof id === "string" && id.trim(),
+			))
+	)
+		throw new Error("Invalid WeCom application reply Agent IDs");
 	const connectionHolderId = randomUUID();
 	const store = new PostgresWecomChannelV1({
 		connectionHolderId,
@@ -154,6 +163,12 @@ export function createPlatformWecomWorkerV1(
 					if (!route) return "failed";
 					if (route.websocket) return connections.sender.send(input);
 				}
+				if (
+					setup &&
+					input.scope.kind === "wecom_app" &&
+					applicationReplyAgents?.includes(input.scope.agentId)
+				)
+					return setup.applicationSender.send(input);
 				return options.sender.send(input);
 			},
 			async planMedia(input) {

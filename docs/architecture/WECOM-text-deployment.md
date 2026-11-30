@@ -86,6 +86,10 @@ wecomBotQr: {
 两类材料不能混用，也不通过 API–Worker RPC 传递。
 不得自动覆盖已有正式应用回调。
 
+Worker 的 `wecom.setup.applicationReplyAgentIds` 指定使用 Owner 所配自建应用发送回复的 Agent。
+Worker 从已验证且当前启用的原绑定中解密发送凭证，获取应用 token 后再次检查绑定，按原回执回复。
+未列入的 Agent 与显式机器人回调使用部署提供的 `wecom.sender`。
+
 机器人回调仅作为显式兼容模式，使用机器人 ID、Token、EncodingAESKey 和 TLS 回调；
 不把该模式的材料列为机器人长连接或扫码的前置条件。
 
