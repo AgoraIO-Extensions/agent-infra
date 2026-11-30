@@ -68,9 +68,8 @@ if (selected.length) {
 	// Mutation testing changes production source in Stryker's sandbox and runs the same corpus.
 	// The sandbox must never overwrite evidence from the original code's property checks.
 	const mutate = () =>
-		run("pnpm", [
-			"exec",
-			"stryker",
+		run(process.execPath, [
+			resolve("node_modules/@stryker-mutator/core/bin/stryker.js"),
 			"run",
 			"tests/properties/stryker.config.mjs",
 		]);

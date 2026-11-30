@@ -537,7 +537,20 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PROPERTY_EVIDENCE: ${{ runner.temp }}/properties
-        run: node scripts/gate-properties.mjs minimal "$BASE_SHA" "$HEAD_SHA"
+        run: |
+          set -euo pipefail
+          if [[ ! -f scripts/gate-properties.mjs ]]; then
+            # Existing PRs can predate the gate. Test their source with the base branch's tools.
+            validator="$RUNNER_TEMP/property-validator"
+            subject="$RUNNER_TEMP/property-subject"
+            git worktree add --detach "$validator" "$BASE_SHA"
+            pnpm --dir "$validator" --filter agent-infra install --frozen-lockfile
+            git worktree add --detach "$subject" "$HEAD_SHA"
+            cd "$subject"
+            git restore --source="$BASE_SHA" --worktree -- scripts/gate-properties.mjs tests/properties
+            ln -s "$validator/node_modules" node_modules
+          fi
+          node scripts/gate-properties.mjs minimal "$BASE_SHA" "$HEAD_SHA"
       - name: Preserve affected property results
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
