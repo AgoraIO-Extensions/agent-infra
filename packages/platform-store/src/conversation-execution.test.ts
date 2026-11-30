@@ -118,7 +118,7 @@ afterEach(async () => {
 		platform.file_accesses, platform.files, platform.conversation_events,
 		platform.conversation_audit_events, platform.audit_events,
 		platform.outbox_items,
-		platform.idempotency_records, platform.conversation_stops,
+		platform.idempotency_records, platform.wecom_conversation_predecessors, platform.conversation_stops,
 		platform.conversation_messages, platform.conversation_executions,
 		platform.conversations`;
 });

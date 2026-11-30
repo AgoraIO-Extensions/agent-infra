@@ -44,6 +44,23 @@ import {
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
+import {
+	bindingMatches,
+	cancelStoppedTurn,
+	executionUnsent,
+	failPendingSupplements,
+	failUnsentTurn,
+	lockConversation,
+	lockExecution,
+	lockUnleasedExecutionOutbox,
+	readStop,
+} from "./conversation-dispatch-sql.js";
+import { recordTaskStatus } from "./conversation-dispatch-task.js";
+import {
+	exactPayload,
+	isTurn,
+	operation,
+} from "./conversation-dispatch-validation.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { createIdempotencyScopeId } from "./conversation-execution-sql.js";
 import {
@@ -213,11 +230,17 @@ function answerReceipt(sql: postgres.ISql) {
 		order by has_text desc, m.batch_position desc nulls last, candidate.created_at desc, candidate.id desc limit 1)`;
 }
 
+/** /new closes business delivery for the whole rotated Conversation, including completed executions. */
+export function wecomContentOpen(sql: postgres.ISql) {
+	return sql`not exists (select 1 from platform.conversations closed
+		where closed.id=r.conversation_id and closed.wecom_content_closed)`;
+}
 function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
 	return sql`r.delivery_status='pending' and r.acceptance_status='accepted'
       and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
       and e.status in ('submitted','processing','unknown')
       and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+      and ${wecomContentOpen(sql)}
       and r.id=(select id from ${answerReceipt(sql)} owner)
       and w.fence=r.connection_fence
       and w.holder_id=${holderId} and w.lease_until>clock_timestamp()`;
@@ -894,6 +917,14 @@ export class PostgresWecomChannelV1
 							and r.connection_authorization_fact is not distinct from ${plan.authority.connectionAuthorizationFact ? business.json(plan.authority.connectionAuthorizationFact as unknown as postgres.JSONValue) : null}::jsonb) as eligible
 						from platform.wecom_receipts r where r.pending_media_hint_key=${mappingKey}`);
 					let rotated = false;
+					const [rotationState] = await run(
+						business<{ predecessor_execution_id: string | null }[]>`
+							select predecessor_execution_id from platform.wecom_conversation_rotations
+							where mapping_key=${plan.conversationKey}
+						`,
+					);
+					let predecessorExecutionId: string | null =
+						rotationState?.predecessor_execution_id ?? null;
 					const getBusyMode = async () => {
 						const [row] = await run(
 							business<{ mode: string }[]>`
@@ -927,11 +958,147 @@ export class PostgresWecomChannelV1
 								startNewConversation: async () => {
 									if (rotated) throw new TaskAuthorizationStoreError();
 									rotated = true;
+									const oldKey = wecomConversationKeyForRotationV1(
+										plan.conversationKey,
+										rotation,
+									);
+									const [oldConversation] = await run(
+										business<{ id: string }[]>`
+								select c.id from platform.conversations c
+								join platform.idempotency_records i on i.result->>'conversationId'=c.id
+								where i.scope_type='agent'
+									and i.scope_id=${createIdempotencyScopeId(plan.message.agentId, plan.authority.actor.channelId)}
+									and i.command_type='conversation.create' and i.idempotency_key=${oldKey}
+									and i.actor_id=${plan.authority.actor.actorId} and i.status='completed'
+									and c.channel_id=${plan.authority.actor.channelId}
+								for update of c
+							`,
+									);
+									if (oldConversation) {
+										const tasks = await run(business<
+											{ execution_id: string; status: string }[]
+										>`
+  select execution_id, status from platform.conversation_executions
+  where conversation_id=${oldConversation.id} and status in ('waiting','submitted','processing','unknown')
+  order by task_wait_order nulls last, execution_id`);
+										const controls = conversationUseCase(business);
+										for (const task of tasks) {
+											const stopped = await controls.stop({
+												schemaVersion: 1,
+												command: "stop",
+												conversationId: oldConversation.id,
+												targetExecutionId: task.execution_id,
+												idempotencyKey: task.execution_id,
+												traceId: plan.eventKey,
+												requestId: plan.eventKey,
+											});
+											if (
+												stopped.outcome !== "accepted" &&
+												stopped.outcome !== "replayed" &&
+												stopped.outcome !== "unsupported"
+											)
+												throw new TaskAuthorizationStoreError();
+											if (task.status === "waiting") continue;
+											const execution = await lockExecution(
+												business,
+												oldConversation.id,
+												task.execution_id,
+											);
+											if (!execution) throw new TaskAuthorizationStoreError();
+											await failPendingSupplements(
+												business,
+												oldConversation.id,
+												task.execution_id,
+												Number(execution.session_generation),
+												true,
+											);
+											if (task.status === "submitted") {
+												const outbox = await lockUnleasedExecutionOutbox(
+													business,
+													oldConversation.id,
+													task.execution_id,
+												);
+												const conversation = await lockConversation(
+													business,
+													oldConversation.id,
+												);
+												const stop = await readStop(
+													business,
+													task.execution_id,
+												);
+												const turnOperation =
+													outbox && operation(outbox.operation);
+												const payload =
+													outbox && turnOperation && isTurn(turnOperation)
+														? exactPayload(outbox.payload, turnOperation)
+														: undefined;
+												if (
+													conversation &&
+													outbox &&
+													outbox.status === "pending" &&
+													outbox.attempt_count === 0 &&
+													Number(outbox.delivery_fence) === 0 &&
+													payload &&
+													bindingMatches(
+														outbox,
+														payload,
+														conversation,
+														execution,
+													) &&
+													executionUnsent(execution, conversation)
+												) {
+													if (stop?.status === "submitted") {
+														await cancelStoppedTurn(
+															business,
+															outbox,
+															conversation,
+															execution,
+															stop,
+															payload,
+															true,
+														);
+													} else if (stopped.outcome === "unsupported") {
+														// A personal Session cannot be interrupted remotely. This Turn is proven unsent.
+														if (
+															!(await failUnsentTurn(
+																business,
+																outbox,
+																conversation,
+																execution,
+																payload,
+																"TASK_CANCELLED",
+																"cancelled",
+																true,
+															))
+														)
+															throw new TaskAuthorizationStoreError();
+													} else {
+														throw new TaskAuthorizationStoreError();
+													}
+													await recordTaskStatus(
+														business,
+														{ outbox, conversation, execution },
+														"cancelled",
+														this.#connectionHolderId ?? "platform-api",
+													);
+													continue;
+												}
+											}
+											predecessorExecutionId = task.execution_id;
+										}
+										await run(business`
+								update platform.conversations set wecom_content_closed=true where id=${oldConversation.id}
+								`);
+										await run(business`
+								update platform.wecom_receipts set delivery_status='cancelled',lease_until=null,updated_at=clock_timestamp()
+								where conversation_id=${oldConversation.id} and delivery_status in ('pending','claimed')
+							`);
+									}
 									const changed = await run(
 										business<
 											{ rotation: number }[]
-										>`insert into platform.wecom_conversation_rotations (mapping_key,agent_id,rotation,created_at,updated_at) values (${plan.conversationKey},${plan.message.agentId},${rotation + 1},now(),now())
-    on conflict (mapping_key) do update set rotation=${rotation + 1},updated_at=now() where platform.wecom_conversation_rotations.rotation=${rotation} returning rotation`,
+										>`insert into platform.wecom_conversation_rotations (mapping_key,agent_id,rotation,predecessor_execution_id,created_at,updated_at) values (${plan.conversationKey},${plan.message.agentId},${rotation + 1},${predecessorExecutionId},now(),now())
+    on conflict (mapping_key) do update set rotation=${rotation + 1},predecessor_execution_id=${predecessorExecutionId},updated_at=now() where platform.wecom_conversation_rotations.rotation=${rotation} returning rotation`,
 									);
 									// 映射锁之外有人改过轮次时失败关闭，不静默丢掉这次 /new。
 									if (changed.length !== 1)
@@ -1042,6 +1209,18 @@ export class PostgresWecomChannelV1
 							? {}
 							: { busyCommand: executionResult.busyCommand }),
 					};
+					if (
+						acceptedResult.status === "accepted" &&
+						acceptedResult.conversationId &&
+						predecessorExecutionId
+					) {
+						await run(business`
+								insert into platform.wecom_conversation_predecessors
+									(conversation_id, predecessor_execution_id, created_at)
+								values (${acceptedResult.conversationId}, ${predecessorExecutionId}, clock_timestamp())
+								on conflict (conversation_id) do nothing
+							`);
+					}
 					if (queuePosition !== undefined) {
 						const [interrupt] = await run(business<{ present: boolean }[]>`
 							select exists (select 1 from platform.outbox_items
@@ -1251,7 +1430,9 @@ export class PostgresWecomChannelV1
       and not exists (select 1 from platform.outbox_items s where s.request_id=r.id
         and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id) as merged) merging
     left join lateral (select case when m.status='failed' or s.status='failed' then 'failed' when s.status='succeeded' then 'accepted' else 'pending' end as supplement_state,m.failure_code as supplement_failure_code from platform.outbox_items s left join platform.conversation_messages m on m.message_id=s.payload->>'messageId' and m.conversation_id=r.conversation_id where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id limit 1) supplementing on true
-    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and ((merging.merged and (owner.has_text or not exists (select 1 from platform.outbox_items o where o.id='conversation:turn:' || r.execution_id and o.status='pending' and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))) or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
+    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+      and ${wecomContentOpen(sql)}
+      and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and ((merging.merged and (owner.has_text or not exists (select 1 from platform.outbox_items o where o.id='conversation:turn:' || r.execution_id and o.status='pending' and o.attempt_count=0 and o.delivery_fence=0 and o.available_at>clock_timestamp()))) or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
 			if (!row) return null;
 			if (
 				row.scope.kind === "wecom_bot" &&
@@ -1459,7 +1640,7 @@ export class PostgresWecomChannelV1
 			const [row] = await sql<{ current: boolean }[]>`select exists (
     select 1 from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
     where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision and c.configuration->>'channelRevision'=${claim.channelRevision} and r.channel_revision=${claim.channelRevision}
-   ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.delivery_status='claimed' and r.lease_until>now() and r.expires_at>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
+   ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.delivery_status='claimed' and ${wecomContentOpen(sql)} and r.lease_until>now() and r.expires_at>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
 			if (!row) return "stale";
 			if (!row.current) return "changed";
 			await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed'`;
@@ -1523,7 +1704,8 @@ export class PostgresWecomChannelV1
 		const executionId = candidate.executionId;
 		const [execution] = await this.#sql<
 			{ status: string }[]
-		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId} and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')`;
+		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId} and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+			and ${wecomContentOpen(this.#sql)}`;
 		if (!execution) return null;
 		const facts = await this.#sql<
 			{ event_type: string; event_payload: Record<string, unknown> }[]
@@ -1589,6 +1771,12 @@ export class PostgresWecomChannelV1
 			return row ? row.stream_frame_seq : null;
 		});
 	}
+	async maySendContent(claim: WecomDeliveryClaimV1): Promise<boolean> {
+		const [row] = await this.#sql`select id from platform.wecom_receipts r
+			where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='sending'
+				and ${wecomContentOpen(this.#sql)}`;
+		return Boolean(row);
+	}
 	async prepare(
 		claim: WecomDeliveryClaimV1,
 		authority: WecomAuthorityV1,
@@ -1616,9 +1804,9 @@ export class PostgresWecomChannelV1
 		return this.#sql.begin(async (sql) => {
 			// 20,480 bytes can need eleven UTF-8 parts with 10-second sends.
 			const rows =
-				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and exists (
+				await sql`update platform.wecom_receipts r set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and ${wecomContentOpen(sql)} and exists (
     select 1 from platform.agents a join platform.agent_applications m on m.agent_id=a.id join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
-    where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=wecom_receipts.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
+				where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=r.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
    ) returning id`;
 			if (rows.length) {
 				for (const [ordinal, file] of media.entries())
@@ -1654,7 +1842,7 @@ export class PostgresWecomChannelV1
 		const starting = status === "sending";
 		return this.#sql.begin(async (sql) => {
 			const [receipt] = starting
-				? await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${claim.actorId} and scope=${sql.json({ ...claim.scope })} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and delivery_status='sending' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update`
+				? await sql`select id from platform.wecom_receipts r where ${wecomContentOpen(sql)} and id=${claim.receiptId} and fence=${claim.fence} and actor_id=${claim.actorId} and scope=${sql.json({ ...claim.scope })} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and delivery_status='sending' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update`
 				: await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='sending' for update`;
 			if (!receipt) return false;
 			const changed =

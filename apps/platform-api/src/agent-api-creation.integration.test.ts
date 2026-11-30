@@ -4,10 +4,7 @@ import {
 	ScopedPlatformAuditPageV1Schema,
 	ScopedPlatformAuditProjectionV1Schema,
 } from "@agent-infra/contracts/pilot";
-import type {
-	AgentDefaultRelayKeyBindingV1,
-	ConnectionConsumerRegistrationPolicyV1,
-} from "@agent-infra/platform-core";
+import type { AgentDefaultRelayKeyBindingV1 } from "@agent-infra/platform-core";
 import { createRelayKeyEncryptorV1 } from "@agent-infra/secret-store";
 import { serve } from "@hono/node-server";
 import postgres from "postgres";
@@ -33,7 +30,11 @@ import {
 } from "../../web/src/pilot/generated-v2/client/index.js";
 import { createAgentApiV1 } from "../../web/src/pilot/generated-v2/sdk.gen.js";
 import { createPlatformApp } from "./app.js";
-import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.js";
+import {
+	assemblePlatformApi,
+	type PlatformApiAssembly,
+	type PlatformApiAssemblyInput,
+} from "./assembly.js";
 
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
@@ -88,11 +89,15 @@ const unused = async (): Promise<never> => {
 };
 
 async function start(
-	connectionConsumerRegistration?: ConnectionConsumerRegistrationPolicyV1,
+	registration: Pick<
+		PlatformApiAssemblyInput,
+		"connectionConsumerRegistration" | "connectionRegistrationOwnerRead"
+	> = {},
 ) {
 	assembly = assemblePlatformApi({
 		databaseUrl: database.databaseUrl,
-		connectionConsumerRegistration,
+		...registration,
+		connectionAssociation: {},
 		taskAdmissionPolicy: {
 			maximumWaitingTasksPerAgent: 2,
 			waitingTimeoutMs: 30_000,
@@ -236,7 +241,7 @@ async function effects() {
 }
 
 describe("Agent creation through formal HTTP/Core/PostgreSQL with controlled admission", () => {
-	it("does not register a Connection Consumer for API-created Agents until the Owner enables it (PRD §9.1)", async () => {
+	it("keeps existing registration readable and new Owner intents disabled during the read-only stage", async () => {
 		await stop();
 		const policy = {
 			schemaVersion: 1 as const,
@@ -246,12 +251,30 @@ describe("Agent creation through formal HTTP/Core/PostgreSQL with controlled adm
 			resource: "https://connection.example.test/mcp",
 			scope: "mcp:tools",
 		};
-		await start(policy);
+		await start({ connectionConsumerRegistration: policy });
 		try {
 			const first = await request("dynamic-a");
 			expect(first.status).toBe(201);
 			expect((await request("dynamic-a")).status).toBe(200);
-			expect((await request("dynamic-b")).status).toBe(201);
+			const created = AgentApiCreationResponseV1Schema.parse(
+				await first.json(),
+			);
+			const url = (id: string) =>
+				`${origin}/api/v2/agents/${id}/connection-association`;
+			const ownerHeaders = {
+				Cookie: "session=owner",
+				"Content-Type": "application/json",
+				"x-platform-csrf": "1",
+			};
+			const enable = (id: string) =>
+				fetch(url(id), {
+					method: "PUT",
+					headers: { ...ownerHeaders, Origin: origin },
+					body: JSON.stringify({ schemaVersion: 1, mode: "automatic" }),
+				});
+			const second = await request("dynamic-b");
+			expect(second.status).toBe(201);
+			const other = AgentApiCreationResponseV1Schema.parse(await second.json());
 			// Connection is an on-demand capability: a configured policy alone creates no intent.
 			expect(
 				await sql`select agent_id from platform.connection_consumer_registrations`,
@@ -259,6 +282,56 @@ describe("Agent creation through formal HTTP/Core/PostgreSQL with controlled adm
 			expect(
 				await sql`select operation, count(*)::int count from platform.outbox_items group by operation order by operation`,
 			).toEqual([{ operation: "agent.workload.reconcile.v1", count: 2 }]);
+			expect(await (await enable(created.agentId)).json()).toMatchObject({
+				status: "processing",
+				automaticRegistrationAvailable: true,
+			});
+			await stop();
+			const token = `conn_platform_owner_${"a".repeat(43)}`;
+			await start({
+				connectionRegistrationOwnerRead: {
+					credentialHash: createHash("sha256").update(token).digest("hex"),
+					directorySource: "directory",
+					readOnlyPolicy: policy,
+					readIdentity: async (userId) => ({
+						userId,
+						accountStatus: "active",
+						wechatUserId: "fixture-owner",
+						email: "owner@example.test",
+						revision: "one",
+						expiresAt: Date.now() + 60_000,
+					}),
+				},
+			});
+			const readOwner = (id: string) =>
+				fetch(
+					`${origin}/api/internal/connection-registration/v1/owners/${policy.sourceNamespace}/${id}?purpose=create`,
+					{ headers: { Authorization: `Bearer ${token}` } },
+				);
+			expect(await (await readOwner(created.agentId)).json()).toMatchObject({
+				platformAgentId: created.agentId,
+				platformOwnerId: "human-owner",
+				policyRevision: policy.revision,
+			});
+			expect((await readOwner(other.agentId)).status).toBe(404);
+			expect(
+				await (
+					await fetch(url(other.agentId), { headers: ownerHeaders })
+				).json(),
+			).toMatchObject({
+				status: "not_enabled",
+				automaticRegistrationAvailable: false,
+			});
+			const denied = await enable(other.agentId);
+			expect(denied.status).toBe(409);
+			expect(await denied.json()).toMatchObject({ code: "ACTION_UNAVAILABLE" });
+			expect((await request("dynamic-c")).status).toBe(201);
+			expect(
+				await sql`select agent_id, status from platform.connection_consumer_registrations`,
+			).toEqual([{ agent_id: created.agentId, status: "pending" }]);
+			expect(
+				await sql`select scope_id from platform.outbox_items where operation = 'agent.connection.consumer.register.v1'`,
+			).toEqual([{ scope_id: created.agentId }]);
 		} finally {
 			await stop();
 			await start();

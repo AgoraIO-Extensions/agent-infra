@@ -53,6 +53,9 @@ export const conversations = platformSchema.table(
 			.default("user")
 			.notNull(),
 		personalRuntimeTarget: jsonb("personal_runtime_target"),
+		wecomContentClosed: boolean("wecom_content_closed")
+			.notNull()
+			.default(false),
 	},
 	(table) => [
 		check("conversation_id_non_empty", sql`char_length(${table.id}) > 0`),

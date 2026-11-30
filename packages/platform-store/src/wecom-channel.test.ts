@@ -27,6 +27,7 @@ import {
 import { PostgresScopedPlatformAuditQueryV1 } from "./scoped-audit-query.ts";
 import { markSessionSandboxReadyFixture } from "./session-sandbox.fixture.ts";
 import { PostgresWecomChannelV1 } from "./wecom-channel.ts";
+import { PostgresWecomConnectionsV1 } from "./wecom-connections.ts";
 import { completeWecomExecutionFixture } from "./wecom-receipt.fixture.ts";
 
 let db: PostgresTestDatabase;
@@ -974,6 +975,68 @@ describe("WeCom outbound media progress (#3229)", () => {
 		await expect(store.progressMedia(claim, 10, "sending")).rejects.toThrow();
 	});
 
+	it.each(["claimed", "sending"] as const)(
+		"closes a completed conversation immediately on /new while the receipt is %s",
+		async (phase) => {
+			const senderId = `closed_${phase}`;
+			const { claim, executionId } = await completedWithResults(
+				senderId,
+				["first", "second"].map((name) => ({
+					fileId: `${senderId}-${name}`,
+					name: `${name}.pdf`,
+					recordReference: null,
+					eventReference: null,
+				})),
+			);
+			const media = (claim.media ?? []).map((file) => ({
+				...file,
+				kind: "file" as const,
+			}));
+			const authority = outboundAuthority(senderId, claim);
+			if (phase === "sending") {
+				expect(await store.prepare(claim, authority, media)).toBe(true);
+				expect(await store.progressMedia(claim, 0, "sending")).toBe(true);
+				expect(await store.maySendContent(claim)).toBe(true);
+			}
+			const rotation = await channel().receive({
+				...message,
+				senderId,
+				eventId: `${senderId}_new`,
+				text: "/new",
+			});
+			expect(rotation).toMatchObject({
+				outcome: "accepted",
+				receipt: { status: "new_conversation" },
+			});
+			expect(await store.maySendContent(claim)).toBe(false);
+			expect(
+				await store.progressSnapshot({
+					...claim,
+					executionId,
+					acceptedAt: "",
+					revision: "",
+				}),
+			).toBeNull();
+			if (phase === "claimed") {
+				expect(await store.prepare(claim, authority, media)).toBe(false);
+				expect(await store.prepareNotice(claim)).toBe("stale");
+				expect(await store.read(claim.receiptId, senderId)).toMatchObject({
+					deliveryStatus: "cancelled",
+				});
+			} else {
+				expect(await store.progressMedia(claim, 1, "sending")).toBe(false);
+				expect(await store.progressMedia(claim, 0, "sent")).toBe(true);
+				await store.finish(claim, "unknown");
+				expect(
+					(await mediaRows(claim.receiptId)).map((row) => row.status),
+				).toEqual(["sent", "failed"]);
+			}
+			expect(
+				await sql`select status from platform.conversation_executions where execution_id=${executionId}`,
+			).toEqual([{ status: "completed" }]);
+		},
+	);
+
 	it("keeps started media unconfirmed and never sends the rest after a crash (#3229 AC-3)", async () => {
 		const { claim } = await completedWithResults("outbound_crash", [
 			{
@@ -1466,6 +1529,26 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 		const accepted = await channel(owner).receive(event, fence);
 		if (accepted.outcome !== "accepted")
 			throw new Error("Expected WebSocket acceptance");
+		const notices = new PostgresWecomConnectionsV1(db);
+		const noticeClaim = { ...fence, ...event, leaseUntil: new Date() };
+		try {
+			expect(
+				await notices.current(noticeClaim, accepted.receipt.receiptId),
+			).toBe(true);
+			expect(
+				await notices.current(
+					{ ...noticeClaim, fence: 2 },
+					accepted.receipt.receiptId,
+				),
+			).toBe(false);
+			await sql`update platform.conversations set wecom_content_closed=true where id=${accepted.receipt.conversationId}`;
+			expect(
+				await notices.current(noticeClaim, accepted.receipt.receiptId),
+			).toBe(false);
+			await sql`update platform.conversations set wecom_content_closed=false where id=${accepted.receipt.conversationId}`;
+		} finally {
+			await notices.close();
+		}
 		await completeWecomExecutionFixture(sql, accepted.receipt.executionId);
 		expect(
 			await channel().receive({ ...event, replyHandle: "callback-route" }),
@@ -2812,6 +2895,7 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 	it("rotates the sender mapping once per /new event and keeps replays from rotating again", async () => {
 		const sender = "rotation_sender";
 		const first = await receiptOf(scoped(sender, "rotation_1"));
+		await sql`update platform.conversation_executions set status='processing' where execution_id=${first.receipt.executionId}`;
 		const started = await receiptOf(scoped(sender, "rotation_2", "/new"));
 		expect(started).toMatchObject({
 			outcome: "accepted",
@@ -2824,6 +2908,19 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 		const next = await receiptOf(scoped(sender, "rotation_3", "next"));
 		expect(next.receipt.status).toBe("accepted");
 		expect(next.receipt.conversationId).not.toBe(first.receipt.conversationId);
+		const [predecessor] = await sql<
+			{ predecessor_execution_id: string; status: string }[]
+		>`select p.predecessor_execution_id,e.status
+			from platform.wecom_conversation_predecessors p
+			join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
+			where p.conversation_id=${next.receipt.conversationId}`;
+		expect(predecessor).toEqual({
+			predecessor_execution_id: first.receipt.executionId,
+			status: "processing",
+		});
+		expect(
+			await sql`select status from platform.conversation_stops where execution_id=${first.receipt.executionId}`,
+		).toEqual([{ status: "submitted" }]);
 		// 重放同一个 /new 事件不再轮换：下一条仍进入同一个新会话（处理中，所以进入排队）。
 		expect(await receiptOf(scoped(sender, "rotation_2", "/new"))).toEqual({
 			...started,
@@ -2843,16 +2940,52 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 		expect(other.receipt.conversationId).not.toBe(next.receipt.conversationId);
 	});
 
+	it.each(["turn", "regenerate"] as const)(
+		"cancels an unclaimed %s and carries the original running predecessor across /new",
+		async (origin) => {
+			const sender = "chained_rotations_" + origin;
+			const first = await receiptOf(scoped(sender, "chain_a_" + origin));
+			await sql`update platform.conversation_executions set status='processing' where execution_id=${first.receipt.executionId}`;
+			await receiptOf(scoped(sender, "chain_rotate_1_" + origin, "/new"));
+			const middle = await receiptOf(scoped(sender, "chain_b_" + origin));
+			const itemId = `conversation:${origin}:${middle.receipt.executionId}`;
+			if (origin === "regenerate")
+				await sql`update platform.outbox_items set id=${itemId}, operation='conversation.turn.regenerate.v1' where id=${`conversation:turn:${middle.receipt.executionId}`}`;
+			await receiptOf(scoped(sender, "chain_rotate_2_" + origin, "/new"));
+			const current = await receiptOf(scoped(sender, "chain_c_" + origin));
+			expect(
+				await sql`select predecessor_execution_id from platform.wecom_conversation_predecessors where conversation_id=${current.receipt.conversationId}`,
+			).toEqual([{ predecessor_execution_id: first.receipt.executionId }]);
+			expect(
+				await sql`select e.status, s.status as stop_status, o.status as outbox_status from platform.conversation_executions e
+			join platform.conversation_stops s using (execution_id)
+			join platform.outbox_items o on o.id=${itemId}
+			where e.execution_id=${middle.receipt.executionId}`,
+			).toEqual([
+				{
+					status: "cancelled",
+					stop_status: "completed",
+					outbox_status: "succeeded",
+				},
+			]);
+			expect(
+				await sql`select source,event_payload->>'status' as status from platform.conversation_events where execution_id=${middle.receipt.executionId} and event_type='execution.status' and event_payload->>'status'='cancelled'`,
+			).toEqual([{ source: "platform", status: "cancelled" }]);
+		},
+	);
+
 	it("serializes concurrent /new events for one mapping into distinct rotations", async () => {
 		const sender = "rotation_concurrent";
+		const original = await receiptOf(scoped(sender, "concurrent_original"));
 		await Promise.all([
 			receiptOf(scoped(sender, "concurrent_new_1", "/new")),
 			receiptOf(scoped(sender, "concurrent_new_2", "/new")),
 		]);
 		// 两次 /new 在映射锁下依次生效，轮次是 2，不会因竞争只记 1。
 		expect(
-			await sql`select rotation from platform.wecom_conversation_rotations
-				where agent_id=${message.agentId} and rotation >= 2`,
+			await sql`select r.rotation from platform.wecom_conversation_rotations r
+				join platform.idempotency_records i on i.idempotency_key=r.mapping_key
+				where i.command_type='conversation.create' and i.result->>'conversationId'=${original.receipt.conversationId}`,
 		).toEqual([{ rotation: 2 }]);
 	});
 
@@ -4534,6 +4667,27 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			if (!message) throw new Error("Expected the supplement outbox");
 			return { original, supplement, messageId: message.message_id };
 		}
+
+		it("preserves an in-flight supplement when /new rotates the conversation", async () => {
+			await settleReceipts();
+			const sender = "supplement_new_inflight";
+			const { original, supplement } = await supplementFixture(sender);
+			await sql`update platform.outbox_items
+				set status='processing', attempt_count=1, delivery_fence=1,
+					lease_owner='test', lease_expires_at=clock_timestamp()+interval '1 minute'
+				where request_id=${supplement.receiptId} and operation='conversation.turn.supplement.v1'`;
+			const rotated = await supplementChannel().receive(
+				event(sender, `${sender}_new`, { text: "/new", images: 0 }),
+			);
+			expect(rotated.status).toBe("new_conversation");
+			const [outbox] = await sql<{ status: string }[]>`
+				select status from platform.outbox_items
+				where request_id=${supplement.receiptId} and operation='conversation.turn.supplement.v1'`;
+			expect(outbox?.status).toBe("processing");
+			const [stop] = await sql<{ status: string }[]>`
+				select status from platform.conversation_stops where execution_id=${original.executionId}`;
+			expect(stop?.status).toBe("submitted");
+		});
 
 		it("queues an earlier unsent steer before the later interrupt in one transaction", async () => {
 			await settleReceipts();

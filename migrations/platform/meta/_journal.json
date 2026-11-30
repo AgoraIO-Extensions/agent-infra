@@ -754,8 +754,15 @@
     {
       "idx": 111,
       "version": "7",
-      "when": 1796014314007,
-      "tag": "0111_wecom_batch_input",
+      "when": 1796007210241,
+      "tag": "0111_wecom_conversation_predecessor",
+      "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "7",
+      "when": 1796017089236,
+      "tag": "0112_wecom_batch_input",
       "breakpoints": true
     }
   ]

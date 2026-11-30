@@ -95,6 +95,7 @@ const authority: WecomAuthorityV1 = {
 };
 function fixture() {
 	const store = {
+		maySendContent: vi.fn(async () => true),
 		claim: vi.fn(async () => claim),
 		prepare: vi.fn<WecomDeliveryStorePortV1["prepare"]>(async () => true),
 		progressMedia: vi.fn<WecomDeliveryStorePortV1["progressMedia"]>(
@@ -152,6 +153,8 @@ it("checks the original boundary and persists sending before producing the exter
 	});
 	const revalidate = f.sender.send.mock.calls[0]?.[0]?.revalidate;
 	expect(await revalidate?.()).toBe(true);
+	f.store.maySendContent.mockResolvedValueOnce(false);
+	expect(await revalidate?.()).toBe(false);
 	f.authorization.authorize.mockResolvedValue({
 		outcome: "denied",
 		actorId: "actor",

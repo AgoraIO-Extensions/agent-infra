@@ -990,6 +990,8 @@ export interface WecomDeliveryClaimV1 {
 	readonly traceId?: string | null;
 }
 export interface WecomDeliveryStorePortV1 {
+	/** Recheck the owning receipt and rotation before each external send. */
+	maySendContent(claim: WecomDeliveryClaimV1): Promise<boolean>;
 	claim(): Promise<WecomDeliveryClaimV1 | null>;
 	/**
 	 * 领取后、外部发送前把回执推进到 `sending`。#3229：同一事务按发送顺序记录本次回复要发送的
@@ -1204,6 +1206,7 @@ export interface WecomQueueNoticeStorePortV1 {
 /** 在该消息自己的 stream 上发送一帧 `finish=false` 的覆盖更新；最终回复开始后不再发送。 */
 export interface WecomStreamUpdatePortV1 {
 	update(input: {
+		readonly receiptId: string;
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly text: string;
@@ -1245,6 +1248,7 @@ export function createWecomQueueNoticeV1(dependencies: {
 				let result: "sent" | "failed" | "unknown" = "failed";
 				try {
 					result = await dependencies.sender.update({
+						receiptId: notice.receiptId,
 						scope: notice.scope,
 						replyHandle: notice.replyHandle,
 						text:
@@ -1383,7 +1387,9 @@ export function createWecomDeliveryV1(dependencies: {
 				revalidate: async () => {
 					const latest = await authorizeClaim(claim);
 					return (
-						latest.outcome === "unavailable" || sameAuthority(claim, latest)
+						(latest.outcome === "unavailable" ||
+							sameAuthority(claim, latest)) &&
+						(await dependencies.store.maySendContent(claim))
 					);
 				},
 			});
@@ -1495,7 +1501,8 @@ export function createWecomDeliveryV1(dependencies: {
 			if (!(await dependencies.store.prepare(claim, current.authority, media)))
 				return true;
 			const revalidate = async () =>
-				sameAuthority(claim, await authorizeClaim(claim));
+				sameAuthority(claim, await authorizeClaim(claim)) &&
+				(await dependencies.store.maySendContent(claim));
 			let status: "sent" | "failed" | "unknown";
 			try {
 				status = await dependencies.sender.send({

@@ -360,6 +360,7 @@ function harness({
 	standardTemplateRegistry = false,
 	networkEvidence,
 	rollbackEvidence,
+	networkConfig,
 	capacity = "{}",
 	acsSession = false,
 	preflightReady = true,
@@ -530,7 +531,7 @@ if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
     fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
       workspace:e.GITHUB_WORKSPACE,revisions:receipt(e.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS),evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
-      rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
+      rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE),enforcerConfig:receipt(e.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
 fi
 if [[ -n "\${EXPECT_HISTORY_NAMESPACE:-}" ]]; then
   [[ "\${AGENT_INFRA_HELM_HISTORY_NAMESPACE:-}" == "$EXPECT_HISTORY_NAMESPACE" ]] || exit 15
@@ -597,6 +598,7 @@ fi
 				"known-hosts": "deploy.invalid ssh-ed25519 AAAA",
 				...(networkEvidence && { "evidence.json": networkEvidence }),
 				...(rollbackEvidence && { "rollback-evidence.json": rollbackEvidence }),
+				...(networkConfig && { "networkpolicy-config.json": networkConfig }),
 				...(acceptance
 					? {
 							"acceptance.json": JSON.stringify({
@@ -1447,9 +1449,11 @@ test("rollback binds its approved starting revision and target through private A
 test("the production deploy and rollback use the protected executor tree and private evidence in both phases", (t) => {
 	const evidence = '{"probe":"private-network-evidence"}\n';
 	const rollback = '{"probe":"private-rollback-evidence"}\n';
+	const config = '{"worker":"private-network-config"}\n';
 	const h = harness({
 		networkEvidence: evidence,
 		rollbackEvidence: rollback,
+		networkConfig: config,
 		acceptance: true,
 	});
 	t.after(h.cleanup);
@@ -1466,6 +1470,7 @@ test("the production deploy and rollback use the protected executor tree and pri
 					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: otherSha,
 					AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "/untrusted",
 					AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "/untrusted",
+					AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: "/untrusted",
 					AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: "/untrusted",
 				}),
 				0,
@@ -1487,6 +1492,7 @@ test("the production deploy and rollback use the protected executor tree and pri
 			for (const [receipt, bytes] of [
 				[input.evidence, evidence],
 				[input.rollbackEvidence, rollback],
+				[input.enforcerConfig, config],
 			]) {
 				assert.equal(receipt.bytes, bytes);
 				assert.equal(receipt.mode, 0o600);

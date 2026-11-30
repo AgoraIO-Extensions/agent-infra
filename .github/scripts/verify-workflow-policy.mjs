@@ -584,6 +584,10 @@ export function validateWorkflowDocuments(workflows) {
         step.uses !== "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020"))) {
     errors.push("Publish images must publish standard templates with stable main tags and valid native build setup");
   }
+  const adapterBuild = templates?.steps?.find((step) => step.run?.includes("--images=agentsAnywhereAdapter"));
+  const adapterIndexBuild = publish?.jobs?.["infrastructure-index"]?.steps?.find((step) => step.run?.includes("agents-anywhere-adapter"));
+  if (!adapterBuild || !adapterIndexBuild)
+    errors.push("Publish images must include the Agents Anywhere Adapter in the source-bound Infrastructure publication");
   const platformUpload = publish?.jobs?.platform?.steps?.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
   const platformIndexSteps = publish?.jobs?.["platform-index"]?.steps ?? [];
   const platformDownload = platformIndexSteps.find((step) => step.uses?.startsWith("actions/download-artifact@"));

@@ -212,6 +212,7 @@ export function createPlatformWecomConnectionsV1(
 					if (position !== undefined)
 						options.onQueued?.(result.receipt.receiptId, position);
 					await connection.acknowledge({
+						prepare: () => leases.current(claim, result.receipt.receiptId),
 						scope: message,
 						replyHandle: message.replyHandle,
 						text: result.receipt.interrupt
@@ -283,7 +284,10 @@ export function createPlatformWecomConnectionsV1(
 		async update(input) {
 			const entry = await entryFor(input.scope);
 			if (!entry) return "failed";
-			return entry.connection.acknowledge(input);
+			return entry.connection.updateNotice({
+				...input,
+				prepare: () => leases.current(entry.claim, input.receiptId),
+			});
 		},
 	};
 	return {

@@ -1,5 +1,5 @@
 {
-  "id": "8ecb097a-6907-4292-bf10-f6d3b055373a",
+  "id": "d4479bb3-cd0b-4401-ac3b-820238d73853",
   "prevId": "75b8d8e0-de95-48c1-aff1-fa69c7da99df",
   "version": "7",
   "dialect": "postgresql",
@@ -4846,18 +4846,6 @@
           "type": "varchar(64)",
           "primaryKey": false,
           "notNull": false
-        },
-        "batch_position": {
-          "name": "batch_position",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "batch_attachments": {
-          "name": "batch_attachments",
-          "type": "text[]",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -5154,6 +5142,13 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
+        },
+        "wecom_content_closed": {
+          "name": "wecom_content_closed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {
@@ -10227,6 +10222,66 @@
       },
       "isRLSEnabled": false
     },
+    "platform.wecom_conversation_predecessors": {
+      "name": "wecom_conversation_predecessors",
+      "schema": "platform",
+      "columns": {
+        "conversation_id": {
+          "name": "conversation_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "predecessor_execution_id": {
+          "name": "predecessor_execution_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "wecom_conversation_predecessor_conversation_fk": {
+          "name": "wecom_conversation_predecessor_conversation_fk",
+          "tableFrom": "wecom_conversation_predecessors",
+          "tableTo": "conversations",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "conversation_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "wecom_conversation_predecessor_execution_fk": {
+          "name": "wecom_conversation_predecessor_execution_fk",
+          "tableFrom": "wecom_conversation_predecessors",
+          "tableTo": "conversation_executions",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "predecessor_execution_id"
+          ],
+          "columnsTo": [
+            "execution_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "platform.wecom_conversation_rotations": {
       "name": "wecom_conversation_rotations",
       "schema": "platform",
@@ -10260,6 +10315,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "predecessor_execution_id": {
+          "name": "predecessor_execution_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},
@@ -10529,12 +10590,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "pending_media_hint_key": {
-          "name": "pending_media_hint_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "media_rejection_reason": {
           "name": "media_rejection_reason",
           "type": "text",
@@ -10568,22 +10623,6 @@
         }
       },
       "indexes": {
-        "wecom_pending_media_hint": {
-          "name": "wecom_pending_media_hint",
-          "columns": [
-            {
-              "expression": "pending_media_hint_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"platform\".\"wecom_receipts\".\"pending_media_hint_key\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "wecom_delivery_pending": {
           "name": "wecom_delivery_pending",
           "columns": [
