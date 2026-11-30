@@ -2497,6 +2497,11 @@ describe("published Relay authority migration", () => {
 			idx: 110,
 			tag: "0110_personal_relay_selection",
 		});
+		expect(
+			journal.entries.filter((entry) =>
+				entry.tag.endsWith("_wecom_batch_input_order"),
+			),
+		).toHaveLength(1);
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
 		);
@@ -3331,6 +3336,10 @@ describe("published Relay authority migration", () => {
 				"external_service_versions:external_service_versions_id_revision_pk",
 				"external_services:external_services_model_endpoint_id_unique",
 				"external_services:external_services_pkey",
+			);
+			expectedDelta.columns.push(
+				"conversation_messages:batch_position",
+				"conversation_messages:batch_attachments",
 			);
 			// 0110: provider-backed personal Relay authorization selection.
 			expectedDelta.columns.push(

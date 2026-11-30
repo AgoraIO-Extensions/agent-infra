@@ -381,13 +381,13 @@ export const conversationMessages = platformSchema.table(
 		text: text("text").notNull(),
 		executionId: text("execution_id").notNull(),
 		status: conversationMessageStatus("status").notNull(),
-		batchPosition: integer("batch_position"),
-		batchAttachments: text("batch_attachments").array(),
 		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 		updatedAt: timestamp("updated_at", { withTimezone: true })
 			.defaultNow()
 			.notNull(),
 		failureCode: varchar("failure_code", { length: 64 }),
+		batchPosition: integer("batch_position"),
+		batchAttachments: text("batch_attachments").array(),
 	},
 	(table) => [
 		foreignKey({
