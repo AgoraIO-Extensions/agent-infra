@@ -1596,15 +1596,19 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 		const freshFence = { ...fence, holderId: "worker-two", fence: 2 };
 		expect(
 			await channel(other).receive(
-				{ ...event, replyHandle: "fresh-route" },
+				{
+					...event,
+					replyHandle: "fresh-route",
+					replyExpiresAt: new Date(
+						Date.parse(event.replyExpiresAt) + 60_000,
+					).toISOString(),
+				},
 				freshFence,
 			),
 		).toMatchObject({ outcome: "replayed", receipt: accepted.receipt });
 		expect(await owner.claim()).toBeNull();
-		const claim = await other.claim();
-		expect(claim?.receiptId).toBe(accepted.receipt.receiptId);
-		expect(claim?.replyHandle).toBe("fresh-route");
-		for (const status of ["claimed", "sending", "unknown", "sent"]) {
+		expect(await other.claim()).toBeNull();
+		for (const status of ["pending", "claimed", "sending", "unknown", "sent"]) {
 			await sql`update platform.wecom_receipts set delivery_status=${status} where id=${accepted.receipt.receiptId}`;
 			expect(
 				await channel(other).receive(
@@ -1613,9 +1617,11 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 				),
 			).toMatchObject({ outcome: "replayed" });
 			const [row] =
-				await sql`select reply_handle,delivery_status from platform.wecom_receipts where id=${accepted.receipt.receiptId}`;
+				await sql`select reply_handle,expires_at,connection_fence,delivery_status from platform.wecom_receipts where id=${accepted.receipt.receiptId}`;
 			expect(row).toMatchObject({
-				reply_handle: "fresh-route",
+				reply_handle: event.replyHandle,
+				expires_at: new Date(event.replyExpiresAt),
+				connection_fence: "1",
 				delivery_status: status,
 			});
 		}
@@ -1717,10 +1723,7 @@ it("replays a claimed receipt after its connection lease expires before prepare"
 				},
 			),
 		).toMatchObject({ outcome: "replayed", receipt: accepted.receipt });
-		const fresh = await replacement.claim();
-		expect(fresh?.receiptId).toBe(accepted.receipt.receiptId);
-		expect(fresh?.replyHandle).toBe("fresh-reply");
-		expect(fresh?.fence).not.toBe(stale?.fence);
+		expect(await replacement.claim()).toBeNull();
 	} finally {
 		await owner.close();
 		await replacement.close();
@@ -3593,7 +3596,7 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 			expect(await owner.progressCandidates()).toEqual([]);
 			expect(await owner.reserveStreamFrame(changed)).toBeNull();
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '5 minutes' where id=${receipt.receiptId}`;
-			// 持有者切换：旧持有者的迟到帧不被采用，新持有者重投改绑后从已持久的序号之后继续。
+			// 持有者切换后，已受理事件保留原路由与帧序号，同一消息的重投不能恢复旧 stream。
 			await sql`update platform.wecom_connections set holder_id='progress-other',fence=31 where bot_id=${message.providerId}`;
 			expect(await owner.reserveStreamFrame(changed)).toBeNull();
 			expect(await owner.progressCandidates()).toEqual([]);
@@ -3608,20 +3611,13 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 					{ ...fence, holderId: "progress-other", fence: 31 },
 				),
 			).toMatchObject({ outcome: "replayed" });
-			const [rebound] = await other.progressCandidates();
-			expect(rebound?.replyHandle).toBe("rebound-route");
-			if (!rebound) throw new Error("Expected rebound candidate");
-			expect(await other.reserveStreamFrame(rebound)).toBe(3);
-			// 进入终态回复后不再发进度帧。
-			await completeWecomExecutionFixture(sql, receipt.executionId);
 			expect(await other.progressCandidates()).toEqual([]);
-			expect(await other.reserveStreamFrame(rebound)).toBeNull();
-			const terminal = await other.claim();
-			expect(terminal?.receiptId).toBe(receipt.receiptId);
-			expect(await other.reserveStreamFrame(rebound)).toBeNull();
+			expect(await other.reserveStreamFrame(changed)).toBeNull();
+			await completeWecomExecutionFixture(sql, receipt.executionId);
+			expect(await other.claim()).toBeNull();
 			const [persisted] =
 				await sql`select stream_frame_seq from platform.wecom_receipts where id=${receipt.receiptId}`;
-			expect(persisted?.stream_frame_seq).toBe(3);
+			expect(persisted?.stream_frame_seq).toBe(2);
 
 			const cancelled = await accepted("cancelled_progress_sender", other, {
 				...fence,
@@ -3689,7 +3685,12 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 		async resolve(input: { message: WecomMessageV1; conversationId: string }) {
 			const attachments: string[] = [];
 			for (const _entry of input.message.media ?? []) {
-				const fileId = `merge_file_${++fileSequence}`;
+				const fileId =
+					input.message.eventId === "fifo_mixed"
+						? attachments.length === 0
+							? "ffffffff-ffff-4fff-8fff-ffffffffffff"
+							: "00000000-0000-4000-8000-000000000000"
+						: `merge_file_${++fileSequence}`;
 				const record = {
 					actorId: input.message.senderId,
 					agentId: input.message.agentId,
@@ -3776,6 +3777,10 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			where id = ${`conversation:turn:${executionId}`}`;
 		return row?.open;
 	};
+	// Simulate closely spaced arrivals independently of sandbox/file fixture setup time.
+	const reopenFixtureWindow = (executionId: string | null) =>
+		sql`update platform.outbox_items set created_at=statement_timestamp(), available_at=statement_timestamp()+interval '3 seconds'
+			where id=${`conversation:turn:${executionId}`}`;
 	const remainingWindowMs = async (executionId: string | null) => {
 		const [row] = await sql<{ remaining: number }[]>`
 			select extract(epoch from (available_at - clock_timestamp())) * 1000 as remaining
@@ -3811,6 +3816,157 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			);
 		});
 	};
+	it(
+		"bounds a renewed long-fragment window by the first acceptance",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const sender = "batch_deadline";
+			const first = await c.receive(
+				event(sender, "batch_deadline_first", {
+					text: "a".repeat(3900),
+					images: 0,
+				}),
+			);
+			await sql`update platform.outbox_items set created_at = clock_timestamp() - interval '2 seconds', available_at = clock_timestamp() + interval '2 seconds' where id = ${`conversation:turn:${first.executionId}`}`;
+			const next = await c.receive(
+				event(sender, "batch_deadline_next", {
+					text: "b".repeat(3900),
+					images: 0,
+				}),
+			);
+			expect(next.executionId).toBe(first.executionId);
+			expect(
+				await sql`select available_at <= created_at + interval '3 seconds' as bounded from platform.outbox_items where id = ${`conversation:turn:${first.executionId}`}`,
+			).toEqual([{ bounded: true }]);
+		},
+	);
+
+	it.each(["idle", "hard"] as const)(
+		"preserves the busy mode at a normal quiet deadline and FIFO at the hard deadline (%s)",
+		mergeTimeout,
+		async (deadline) => {
+			const c = mergeChannel();
+			const sender = `batch_expiry_${deadline}`;
+			const first = await c.receive(
+				event(sender, `${sender}_1`, { text: "original", images: 0 }),
+			);
+			// The Turn is still unclaimed in both orders. Drive only its two authoritative timestamps.
+			await sql`update platform.outbox_items set created_at=now()-interval '4 seconds',
+			available_at=now()-${deadline === "hard" ? 1 : 3}::int * interval '1 second' where id=${`conversation:turn:${first.executionId}`}`;
+			const next = await c.receive(
+				event(sender, `${sender}_2`, { text: "follow up", images: 0 }),
+			);
+			expect(next).toMatchObject({ status: "accepted", queuePosition: 1 });
+			expect(next.interrupt === true).toBe(deadline === "idle");
+		},
+	);
+
+	it(
+		"flushes eight inputs and queues the ninth without interrupting the unclaimed Turn",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const sender = "batch_count";
+			const first = await c.receive(
+				event(sender, "batch_count_1", { text: "1", images: 0 }),
+			);
+			for (let i = 2; i <= 8; i++) {
+				// Isolate the count boundary from the separate wall-clock deadline case.
+				await sql`update platform.outbox_items set created_at=clock_timestamp(), available_at=clock_timestamp()+interval '2 seconds' where id=${`conversation:turn:${first.executionId}`}`;
+				const receipt = await c.receive(
+					event(sender, `batch_count_${i}`, { text: String(i), images: 0 }),
+				);
+				expect(receipt.executionId).toBe(first.executionId);
+			}
+			expect(await windowOf(first.executionId)).toBe(false);
+			const ninth = await c.receive(
+				event(sender, "batch_count_9", { text: "9", images: 0 }),
+			);
+			expect(ninth).toMatchObject({ status: "accepted", queuePosition: 1 });
+			expect(ninth).not.toHaveProperty("interrupt");
+			expect(ninth.executionId).not.toBe(first.executionId);
+			expect(
+				(await turnInput(first.conversationId, first.executionId)).text,
+			).toBe(["1", "2", "3", "4", "5", "6", "7", "8"].join("\n\n"));
+		},
+	);
+
+	it.each([0, 1])(
+		"counts UTF-8 bytes and separators before admitting another input (%i extra byte)",
+		mergeTimeout,
+		async (extra) => {
+			const c = mergeChannel();
+			const sender = `batch_bytes_${extra}`;
+			const first = await c.receive(
+				event(sender, `${sender}_1`, {
+					text: `${"中".repeat(10_922)}a`,
+					images: 0,
+				}),
+			);
+			const next = await c.receive(
+				event(sender, `${sender}_2`, {
+					text: `${"中".repeat(10_922)}b${"x".repeat(extra)}`,
+					images: 0,
+				}),
+			);
+			expect(await windowOf(first.executionId)).toBe(false);
+			if (extra === 0) {
+				expect(next.executionId).toBe(first.executionId);
+			} else {
+				expect(next).toMatchObject({ status: "accepted", queuePosition: 1 });
+				expect(next).not.toHaveProperty("interrupt");
+				expect(next.executionId).not.toBe(first.executionId);
+			}
+		},
+	);
+
+	it(
+		"uses the short delay for an attachment following a long text",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const first = await c.receive(
+				event("mixed_silence", "mixed_silence_text", {
+					text: "x".repeat(3900),
+					images: 0,
+				}),
+			);
+			const next = await c.receive(
+				event("mixed_silence", "mixed_silence_image"),
+			);
+			expect(next.executionId).toBe(first.executionId);
+			expect(
+				await sql`select available_at between updated_at + interval '590 milliseconds' and updated_at + interval '610 milliseconds' as short from platform.outbox_items where id=${`conversation:turn:${first.executionId}`}`,
+			).toEqual([{ short: true }]);
+		},
+	);
+
+	it(
+		"flushes the batch before accepting input under a different channel revision",
+		mergeTimeout,
+		async () => {
+			const c = mergeChannel();
+			const first = await c.receive(
+				event("batch_revision", "batch_revision_1", {
+					text: "original",
+					images: 0,
+				}),
+			);
+			await sql`update platform.wecom_receipts set channel_revision='previous-channel-revision' where id=${first.receiptId}`;
+			const next = await c.receive(
+				event("batch_revision", "batch_revision_2", {
+					text: "current",
+					images: 0,
+				}),
+			);
+			expect(next.executionId).not.toBe(first.executionId);
+			expect(next).not.toHaveProperty("interrupt");
+			expect(await windowOf(first.executionId)).toBe(false);
+			expect(await messagesOf(first.executionId)).toHaveLength(1);
+		},
+	);
+
 	it("closes attachment merging at /busy before accepting the next text", async () => {
 		const c = mergeChannel();
 		const first = await c.receive(
@@ -3978,6 +4134,86 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 	};
 
 	it(
+		"closes the batch when its current answer route is claimed for timeout",
+		mergeTimeout,
+		async () => {
+			await settleReceipts();
+			const sender = "claimed_batch_sender";
+			const first = await mergeChannel().receive(
+				event(sender, "claimed_batch_text", {
+					text: "已受理",
+					images: 0,
+					busy: true,
+				}),
+			);
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute' where id=${`conversation:turn:${first.executionId}`}`;
+			const claim = await store.claim();
+			expect(claim).toMatchObject({
+				receiptId: first.receiptId,
+				answerReady: false,
+			});
+			expect(await windowOf(first.executionId)).toBe(false);
+			const next = await mergeChannel().receive(
+				event(sender, "late_after_timeout_claim", {
+					text: "后来消息",
+					images: 0,
+					busy: true,
+				}),
+			);
+			expect(next.executionId).not.toBe(first.executionId);
+			expect(await messagesOf(first.executionId)).toHaveLength(1);
+		},
+	);
+	it(
+		"keeps accepted member and file order when timestamps tie and file IDs sort in reverse",
+		mergeTimeout,
+		async () => {
+			await settleReceipts();
+			const sender = "fifo_sender";
+			const after = async (id: string, text: string, images = 0) =>
+				mergeChannel().receive(event(sender, id, { text, images }));
+			const first = await after("fifo_first", "一");
+			const extend =
+				() => sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute'
+			where id=${`conversation:turn:${first.executionId}`}`;
+			await extend();
+			const second = await after("fifo_mixed", "二", 2);
+			await extend();
+			const third = await after("fifo_last", "三");
+			expect([second.executionId, third.executionId]).toEqual([
+				first.executionId,
+				first.executionId,
+			]);
+			await sql`update platform.conversation_messages set created_at='2026-01-01T00:00:00Z' where execution_id=${first.executionId}`;
+			await sql`update platform.wecom_receipts set created_at='2026-01-01T00:00:00Z' where execution_id=${first.executionId}`;
+			await sql`update platform.outbox_items set available_at=clock_timestamp()
+			where id=${`conversation:turn:${first.executionId}`}`;
+			const claimed = await claimTurn(first.conversationId, first.executionId);
+			expect(claimed).toMatchObject({
+				outcome: "claimed",
+				input: {
+					text: "一\n\n二\n\n三",
+					attachments: [
+						"ffffffff-ffff-4fff-8fff-ffffffffffff",
+						"00000000-0000-4000-8000-000000000000",
+					],
+				},
+			});
+			await completeWecomExecutionFixture(sql, first.executionId);
+			const merged: string[] = [];
+			const answers: string[] = [];
+			for (let i = 0; i < 3; i++) {
+				const receipt = await store.claim();
+				if (!receipt) throw new Error("Missing batch receipt");
+				(receipt.merged ? merged : answers).push(receipt.receiptId);
+				await store.finish(receipt, "sent");
+			}
+			expect(merged.sort()).toEqual([first.receiptId, second.receiptId].sort());
+			expect(answers).toEqual([third.receiptId]);
+		},
+	);
+
+	it(
 		"claims only after the window, with the text first and every merged attachment",
 		mergeTimeout,
 		async () => {
@@ -3986,13 +4222,17 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			const first = await mergeChannel().receive(
 				event(sender, "merge_claim_image_1"),
 			);
+			// Give the claim fixture a deterministic open window while it prepares the sandbox.
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute' where id=${`conversation:turn:${first.executionId}`}`;
 			// 窗口内 Worker 认领不到这个 Turn，输入因此能在首次投递前定稿。
 			expect(await claimTurn(first.conversationId, first.executionId)).toEqual({
 				outcome: "busy",
 			});
+			await reopenFixtureWindow(first.executionId);
 			const second = await mergeChannel().receive(
 				event(sender, "merge_claim_image_2", { images: 2 }),
 			);
+			await reopenFixtureWindow(first.executionId);
 			const text = await mergeChannel().receive(
 				event(sender, "merge_claim_text", {
 					text: "这三张图哪张最清楚？",
@@ -4102,6 +4342,13 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				throw new Error("Expected merged text progress");
 			expect(await owner.reserveStreamFrame(old)).toBeNull();
 			expect(await owner.reserveStreamFrame(current)).toBe(1);
+			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute'
+				where id=${`conversation:turn:${text.executionId}`}`;
+			const trailingImage = await receive("progress_trailing_image", {});
+			expect(trailingImage.executionId).toBe(text.executionId);
+			expect(
+				(await owner.progressCandidates()).map((row) => row.receiptId),
+			).toEqual([text.receiptId]);
 			await sql`update platform.conversation_executions set status='processing' where execution_id=${text.executionId}`;
 			const extra = await receive("progress_supplement", {
 				text: "补充细节",
@@ -4248,12 +4495,14 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			const first = await mergeChannel().receive(
 				event(sender, "merge_images_1"),
 			);
+			await reopenFixtureWindow(first.executionId);
 			const second = await mergeChannel().receive(
 				event(sender, "merge_images_2", { images: 2 }),
 			);
 			expect(second.executionId).toBe(first.executionId);
 			expect(await windowOf(first.executionId)).toBe(true);
 			// 再并入 8 张会超过 10 个附件：不再并入，按繁忙处理（排队由 #3376 负责）。
+			await reopenFixtureWindow(first.executionId);
 			const over = await mergeChannel().receive(
 				event(sender, "merge_images_3", { images: 8, busy: true }),
 			);
@@ -4323,6 +4572,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				event(sender, "merge_text_first", { text: "先发文字", images: 0 }),
 			);
 			expect(await windowOf(textFirst.executionId)).toBe(true);
+			await reopenFixtureWindow(textFirst.executionId);
 			const followUp = await mergeChannel().receive(
 				event(sender, "merge_text_first_image", { busy: true }),
 			);
@@ -4332,9 +4582,19 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				executionId: textFirst.executionId,
 			});
 			expect(await messagesOf(textFirst.executionId)).toHaveLength(2);
+			const merged = await store.claim();
+			expect(merged).toMatchObject({
+				receiptId: followUp.receiptId,
+				merged: true,
+			});
+			if (merged) await store.finish(merged, "sent");
 			await sql`update platform.outbox_items set available_at = clock_timestamp()
 				where id = ${`conversation:turn:${textFirst.executionId}`}`;
 			await completeWecomExecutionFixture(sql, textFirst.executionId);
+			const answer = await store.claim();
+			expect(answer).toMatchObject({ receiptId: textFirst.receiptId });
+			expect(answer).not.toHaveProperty("merged");
+			if (answer) await store.finish(answer, "sent");
 			// 群里另一位发送者的文字进入自己的会话，不会并入前一位发送者的附件任务。
 			const alice = await mergeChannel().receive(
 				event("merge_alice", "merge_alice_image"),
@@ -4348,11 +4608,14 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			expect(await windowOf(alice.executionId)).toBe(true);
 			await completeWecomExecutionFixture(sql, alice.executionId);
 			await completeWecomExecutionFixture(sql, bob.executionId);
-			// 没有合并能力的授权（自建应用、Web 等）不开窗：只含附件的消息立即可认领。
+			// 未启用合并的授权使用原受理时刻，无静默延迟。
 			const plain = await mergeChannel(allowedAuthorization).receive(
 				event("merge_plain", "merge_plain_image"),
 			);
-			expect(await windowOf(plain.executionId)).toBe(false);
+			expect(
+				await sql`select available_at=created_at as immediate from platform.outbox_items
+					where id=${`conversation:turn:${plain.executionId}`}`,
+			).toEqual([{ immediate: true }]);
 			await completeWecomExecutionFixture(sql, plain.executionId);
 		},
 	);

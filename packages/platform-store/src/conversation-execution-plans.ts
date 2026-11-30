@@ -226,6 +226,7 @@ export function validateMessagePlan(
 		const active = state.activeExecution;
 		if (
 			request.command.interactionMode !== "interrupt" ||
+			state.activeExecution?.attachmentMerge?.boundary === "queue" ||
 			!active ||
 			active.actorId !== authority.actorId ||
 			active.stopPending ||
@@ -390,6 +391,7 @@ export function validateMessagePlan(
 		if (
 			hasExecution ||
 			!active?.attachmentMerge ||
+			active.attachmentMerge.boundary === "queue" ||
 			(state.queue?.waitingCount ?? 0) > 0 ||
 			authority.attachmentMergeWindow !== true ||
 			active.status !== "submitted" ||

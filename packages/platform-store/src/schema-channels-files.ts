@@ -49,6 +49,7 @@ export const wecomReceipts = platformSchema.table(
 		streamFrameSeq: integer("stream_frame_seq").notNull().default(0),
 		busyMode: text("busy_mode"),
 		busyCommand: text("busy_command"),
+		pendingMediaHintKey: text("pending_media_hint_key"),
 	},
 	(table) => [
 		check(
@@ -64,6 +65,9 @@ export const wecomReceipts = platformSchema.table(
 			"wecom_media_rejection",
 			sql`(${table.acceptanceStatus} = 'media_rejected') = (${table.mediaRejectionReason} is not null) and (${table.mediaRejectionReason} is null or ${table.mediaRejectionReason} in ('unsupported_channel','unsupported_type','too_large','expired','failed')) and (${table.mediaRejectionReason} is not distinct from 'too_large') = (${table.mediaRejectionMaxBytes} is not null) and (${table.mediaRejectionMaxBytes} is null or ${table.mediaRejectionMaxBytes} between 1 and 9007199254740991)`,
 		),
+		uniqueIndex("wecom_pending_media_hint")
+			.on(table.pendingMediaHintKey)
+			.where(sql`${table.pendingMediaHintKey} is not null`),
 		check("wecom_stream_frame_seq", sql`${table.streamFrameSeq} >= 0`),
 		check(
 			"wecom_delivery_status",

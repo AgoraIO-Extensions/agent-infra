@@ -105,6 +105,7 @@ export {
 	conversationExecutionKeySubjectV1,
 	conversationExecutionSourceV1,
 	conversationExecutionUsesPersonalRelayKeyV1,
+	isBoundWecomChannelV1,
 } from "./conversation-execution-types.js";
 export type { ConversationGenerationIsolationV1 } from "./conversation-generation-isolation.js";
 export {
