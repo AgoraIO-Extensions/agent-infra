@@ -34,9 +34,8 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 - `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
   合并前置条件，需要的外部验收由对应 owner 完成。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
-- main 的目标 required check 为 GitHub Actions App `15368` 的 `PR Gate`。切换前保留现有
-  `CI`、`Issue Gate`，待托管 PR 产生汇总结果并核对在途 PR 后再更新分支保护。
-  GitHub 直接检查 conversation resolution。人工 Approve 数量为零。
+- `main` 唯一的 required status check 是 GitHub Actions App `15368` 的 `PR Gate`。
+  GitHub 另行要求所有 review thread 已解决。看到 `All comments must be resolved` 时，处理并解决相应讨论。
 - 删除无人值守开发和旧 Reviewer 专用 Secret、Variable、workflow 与运行配置。PR-Agent
   凭证及普通 CI/Auto-merge 的必要凭证保留。
 
