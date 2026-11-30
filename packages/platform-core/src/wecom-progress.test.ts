@@ -201,6 +201,21 @@ describe("composeWecomProgressTextV1", () => {
 });
 
 describe("createWecomProgressV1", () => {
+	// https://github.com/AgoraIO-Extensions/agent-infra/issues/4586#issuecomment-7250493115
+	it("emits the 20,475-byte Core progress recorded for the pinned Hermes UTF-8 trace", async () => {
+		const f = fixture({ now: () => new Date("2030-01-01T00:00:03.000Z") });
+		f.store.progressSnapshot.mockResolvedValueOnce({
+			...snapshot,
+			textDeltas: [`${"中".repeat(6_824)}🙂xxxx`],
+		});
+		expect(await f.progress.tick()).toBe(1);
+		const text = f.update.mock.calls[0]?.[0].text;
+		expect(text).toBe(
+			`执行中 · 已用 3 秒\n\n${"中".repeat(6_806)}（回答较长，已截断）`,
+		);
+		expect(Buffer.byteLength(text ?? "")).toBe(20_475);
+	});
+
 	it("sends new content at once and only refreshes the elapsed time every 15 seconds (#3377 AC-1)", async () => {
 		const f = fixture();
 		expect(await f.progress.tick()).toBe(1);
