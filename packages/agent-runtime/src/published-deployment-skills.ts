@@ -230,7 +230,9 @@ export function publishedDeploymentSkillInstructions(
 
 /** Maps one announced native read to its original Host journal operation and allow-once decision. */
 export function publishedDeploymentReadActions(
-	directory: Awaited<ReturnType<typeof openPublishedDeploymentSkills>>,
+	directory:
+		| Awaited<ReturnType<typeof openPublishedDeploymentSkills>>
+		| undefined,
 	session: () => Pick<
 		NativeSessionOptions,
 		"runtimeSessionRef" | "executionId" | "ordinaryTurn" | "recordOperationFact"
@@ -253,6 +255,11 @@ export function publishedDeploymentReadActions(
 		revalidate: () => void;
 		finished?: "completed" | "failed" | "unknown";
 	};
+	const entries = directory?.entries ?? [];
+	const verifySkillRead = (path: string) => {
+		if (!directory) throw denied();
+		return directory.verifyRead(path);
+	};
 	const calls = new Map<string, Read>();
 	const announced = new Map<string, Read>();
 	const nativeNames = new Set<string>();
@@ -263,10 +270,10 @@ export function publishedDeploymentReadActions(
 		read.revalidate();
 	};
 	const assertUnambiguous = (name?: string) => {
-		directory.assertUnambiguous(name);
+		directory?.assertUnambiguous(name);
 		if (
 			name &&
-			directory.entries.some((entry) => entry.name === name) &&
+			entries.some((entry) => entry.name === name) &&
 			nativeNames.has(name)
 		)
 			throw new RuntimeHostError(
@@ -324,7 +331,7 @@ export function publishedDeploymentReadActions(
 			nativeNames.clear();
 			for (const command of commands ?? []) nativeNames.add(command.name);
 			return commands && session().ordinaryTurn
-				? directory.entries.filter((entry) => !nativeNames.has(entry.name))
+				? entries.filter((entry) => !nativeNames.has(entry.name))
 				: [];
 		},
 		// Native Pi announces a call even when truncation or cancellation prevents a permission request.
@@ -336,8 +343,8 @@ export function publishedDeploymentReadActions(
 				!source.recordOperationFact ||
 				calls.has(id) ||
 				announced.has(id) ||
-				(!directory.entries.some((entry) => entry.path === path) &&
-					!directory.entryForReference?.(path))
+				(!entries.some((entry) => entry.path === path) &&
+					!directory?.entryForReference?.(path))
 			)
 				return false;
 			const call = createRead(id, path, source);
@@ -353,11 +360,10 @@ export function publishedDeploymentReadActions(
 			staged?: string,
 		) {
 			const source = session();
-			const referenceOwner = directory.entryForReference?.(path);
+			const referenceOwner = directory?.entryForReference?.(path);
 
 			const entry =
-				referenceOwner ??
-				directory.entries.find((entry) => entry.path === path);
+				referenceOwner ?? entries.find((entry) => entry.path === path);
 			if (
 				!source.ordinaryTurn ||
 				!source.recordOperationFact ||
@@ -413,7 +419,7 @@ export function publishedDeploymentReadActions(
 				if (!grant?.revalidate) throw denied();
 				call.revalidate = grant.revalidate;
 				assertCurrent(call);
-				if (!local) await directory.verifyRead(path);
+				if (!local) await verifySkillRead(path);
 				assertCurrent(call);
 				const startedAt = new Date().toISOString();
 				await source.recordOperationFact({
@@ -463,7 +469,7 @@ export function publishedDeploymentReadActions(
 		async verifySources() {
 			for (const read of calls.values()) {
 				assertCurrent(read);
-				if (!read.workspace) await directory.verifyRead(read.path);
+				if (!read.workspace) await verifySkillRead(read.path);
 				assertCurrent(read);
 			}
 		},
