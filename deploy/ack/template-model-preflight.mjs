@@ -844,9 +844,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const hasSubmitted = async () => {
 			try {
 				const info = await lstat(submitIntent);
-				return info.isFile() && !info.isSymbolicLink();
-			} catch {
-				return false;
+				return info.isFile() || info.isSymbolicLink() || info.isDirectory();
+			} catch (error) {
+				if (error?.code === "ENOENT") return false;
+				throw error;
 			}
 		};
 		const runRunner = async () => {

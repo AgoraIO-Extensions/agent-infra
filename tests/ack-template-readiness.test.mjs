@@ -161,6 +161,26 @@ test("template runner never retries after a live forward or submitted intent", a
 	}
 });
 
+test("template runner stops when submit intent cannot be inspected", async () => {
+	let runs = 0;
+	await assert.rejects(
+		runTemplateRunnerWithPortForwardRecovery({
+			run: async () => {
+				runs++;
+				return 1;
+			},
+			canRetry: () => true,
+			hasSubmitted: async () => {
+				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			},
+			restart: async () => {
+				throw new Error("UNEXPECTED_RESTART");
+			},
+		}),
+	);
+	assert.equal(runs, 1);
+});
+
 test("native single-Agent publisher checks a pinned mirror against its deployment's release", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "single-agent-mirror-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));
