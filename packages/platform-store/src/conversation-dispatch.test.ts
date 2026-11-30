@@ -659,6 +659,25 @@ async function dispatchState(work: { itemId: string; executionId: string }) {
 }
 
 describe("PostgreSQL Conversation dispatch Store", () => {
+	it("holds a new turn behind its durable WeCom predecessor", async () => {
+		const predecessor = await seed("conversation.turn.submit.v1", {
+			executionStatus: "processing",
+		});
+		const current = await seed("conversation.turn.submit.v1", {
+			executionStatus: "submitted",
+		});
+		await client`
+			insert into platform.wecom_conversation_predecessors
+				(conversation_id, predecessor_execution_id, created_at)
+			values (${current.conversationId}, ${predecessor.executionId}, now())`;
+		const { store, decision } = await claim(current.itemId);
+		try {
+			expect(decision).toEqual({ outcome: "busy" });
+		} finally {
+			await store.close();
+		}
+	});
+
 	it("pins the registered managed instance on first dispatch and rejects a late registration after replacement", async () => {
 		const work = await seed();
 		const { store, decision } = await claim(work.itemId);
