@@ -68,10 +68,11 @@ export default function piSkillRead(pi: ExtensionAPI) {
 		},
 	});
 	if (workspaceRead && process.env.AGENT_INFRA_PI_WORKSPACE_FILES === "true") {
-		const { write, edit, ls, find } = createPiWorkspaceTools(workspace);
+		const { write, edit, ls, find, grep } = createPiWorkspaceTools(workspace);
 		pi.registerTool(write);
 		pi.registerTool(edit);
 		pi.registerTool(ls);
 		pi.registerTool(find);
+		pi.registerTool(grep);
 	}
 }
