@@ -2821,6 +2821,19 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 		const next = await receiptOf(scoped(sender, "rotation_3", "next"));
 		expect(next.receipt.status).toBe("accepted");
 		expect(next.receipt.conversationId).not.toBe(first.receipt.conversationId);
+		const [predecessor] = await sql<
+			{ predecessor_execution_id: string; status: string }[]
+		>`select p.predecessor_execution_id,e.status
+			from platform.wecom_conversation_predecessors p
+			join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
+			where p.conversation_id=${next.receipt.conversationId}`;
+		expect(predecessor).toEqual({
+			predecessor_execution_id: first.receipt.executionId,
+			status: "submitted",
+		});
+		expect(
+			await sql`select status from platform.conversation_stops where execution_id=${first.receipt.executionId}`,
+		).toEqual([{ status: "submitted" }]);
 		// 重放同一个 /new 事件不再轮换：下一条仍进入同一个新会话（处理中，所以进入排队）。
 		expect(await receiptOf(scoped(sender, "rotation_2", "/new"))).toEqual({
 			...started,

@@ -43,6 +43,12 @@ import {
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
+import {
+	failPendingInitialTurn,
+	failPendingSupplements,
+	sessionRequiresExecutorDrain,
+} from "./conversation-dispatch-sql.js";
+import { cancelConversationWaitingTasks } from "./conversation-dispatch-task.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { createIdempotencyScopeId } from "./conversation-execution-sql.js";
 import {
@@ -201,6 +207,11 @@ function progressReceiptEligible(sql: postgres.ISql, holderId: string) {
       and r.expires_at>clock_timestamp()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')
       and e.status in ('submitted','processing','unknown')
       and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+      and not exists (
+        select 1 from platform.wecom_conversation_predecessors p
+        join platform.conversation_executions predecessor on predecessor.execution_id=p.predecessor_execution_id
+        where p.conversation_id=r.conversation_id and predecessor.status not in ('completed','failed','cancelled'))
+      and not exists (select 1 from platform.wecom_conversation_predecessors p where p.predecessor_execution_id=r.execution_id)
       and not exists (
         select 1 from platform.wecom_receipts later
         where later.execution_id=r.execution_id and later.acceptance_status='accepted'
@@ -877,6 +888,14 @@ export class PostgresWecomChannelV1
 				await sql.savepoint(async (business) => {
 					const rotation = await lockMapping(business);
 					let rotated = false;
+					const [rotationState] = await run(
+						business<{ predecessor_execution_id: string | null }[]>`
+							select predecessor_execution_id from platform.wecom_conversation_rotations
+							where mapping_key=${plan.conversationKey}
+						`,
+					);
+					let predecessorExecutionId: string | null =
+						rotationState?.predecessor_execution_id ?? null;
 					const getBusyMode = async () => {
 						const [row] = await run(
 							business<{ mode: string }[]>`
@@ -907,11 +926,125 @@ export class PostgresWecomChannelV1
 								startNewConversation: async () => {
 									if (rotated) throw new TaskAuthorizationStoreError();
 									rotated = true;
+									const oldKey = wecomConversationKeyForRotationV1(
+										plan.conversationKey,
+										rotation,
+									);
+									const [oldConversation] = await run(
+										business<{ id: string }[]>`
+								select c.id from platform.conversations c
+								join platform.idempotency_records i on i.result->>'conversationId'=c.id
+								where i.scope_type='agent'
+									and i.scope_id=${createIdempotencyScopeId(plan.message.agentId, plan.authority.actor.channelId)}
+									and i.command_type='conversation.create' and i.idempotency_key=${oldKey}
+									and i.actor_id=${plan.authority.actor.actorId} and i.status='completed'
+									and c.channel_id=${plan.authority.actor.channelId}
+								for update of c
+							`,
+									);
+									if (oldConversation) {
+										const [previousGate] = await run(
+											business<{ predecessor_execution_id: string }[]>`
+									select predecessor_execution_id from platform.wecom_conversation_predecessors
+									where conversation_id=${oldConversation.id}
+									limit 1
+								`,
+										);
+										if (previousGate)
+											predecessorExecutionId =
+												previousGate.predecessor_execution_id;
+										await cancelConversationWaitingTasks(
+											business,
+											oldConversation.id,
+											this.#connectionHolderId ?? "platform-api",
+										);
+										const [active] = await run(
+											business<
+												{
+													execution_id: string;
+													status: string;
+													session_generation: string;
+												}[]
+											>`
+									select execution_id,status,session_generation::text from platform.conversation_executions
+									where conversation_id=${oldConversation.id}
+										and status in ('submitted','processing','unknown')
+									order by created_at desc,execution_id desc limit 1 for update
+								`,
+										);
+										if (active) {
+											predecessorExecutionId = active.execution_id;
+											const executorDrainRequired =
+												await sessionRequiresExecutorDrain(
+													business,
+													oldConversation.id,
+													Number(active.session_generation),
+												);
+											const [existingStop] = await run(
+												business<{ stop_request_id: string }[]>`
+										select stop_request_id from platform.conversation_stops
+										where execution_id=${active.execution_id} and status='submitted'
+									`,
+											);
+											if (!existingStop) {
+												const stopRequestId = randomUUID();
+												const occurredAt = new Date();
+												const deadline = new Date(
+													occurredAt.getTime() + 60_000,
+												);
+												await run(business`
+										insert into platform.conversation_stops
+											(execution_id,stop_request_id,status,confirmation_deadline,created_at,updated_at,executor_drain_required)
+										values (${active.execution_id},${stopRequestId},'submitted',${deadline},${occurredAt},${occurredAt},${executorDrainRequired})
+									`);
+												await run(business`
+										insert into platform.outbox_items
+											(id,scope_type,scope_id,operation,payload,trace_id,request_id,available_at,created_at,updated_at)
+										values (${`conversation:stop:${stopRequestId}`},'conversation',${oldConversation.id},'conversation.turn.stop.v1',
+											${business.json({ schemaVersion: 1, conversationId: oldConversation.id, executionId: active.execution_id, sessionGeneration: Number(active.session_generation), stopRequestId })},
+											${plan.eventKey},${plan.eventKey},${occurredAt},${occurredAt},${occurredAt})
+									`);
+												await run(business`
+										insert into platform.conversation_audit_events
+											(id,conversation_id,execution_id,agent_id,actor_id,action,trace_id,request_id,occurred_at)
+										values (${randomUUID()},${oldConversation.id},${active.execution_id},${plan.message.agentId},${plan.authority.actor.actorId},'conversation.stop.accepted',${plan.eventKey},${plan.eventKey},${occurredAt})
+									`);
+											}
+										}
+										const [pending] = await run(
+											business<{ execution_id: string }[]>`
+									select execution_id from platform.conversation_executions
+									where conversation_id=${oldConversation.id} and status in ('submitted','processing','unknown')
+									order by created_at desc,execution_id desc limit 1
+								`,
+										);
+										if (pending) {
+											const generation = Number(
+												active?.session_generation ?? 1,
+											);
+											await failPendingInitialTurn(
+												business,
+												oldConversation.id,
+												pending.execution_id,
+												generation,
+											);
+											await failPendingSupplements(
+												business,
+												oldConversation.id,
+												pending.execution_id,
+												generation,
+											);
+										}
+										await run(business`
+								update platform.wecom_receipts set delivery_status='cancelled',updated_at=clock_timestamp()
+								where conversation_id=${oldConversation.id} and delivery_status='pending'
+							`);
+									}
 									const changed = await run(
 										business<
 											{ rotation: number }[]
-										>`insert into platform.wecom_conversation_rotations (mapping_key,agent_id,rotation,created_at,updated_at) values (${plan.conversationKey},${plan.message.agentId},${rotation + 1},now(),now())
-    on conflict (mapping_key) do update set rotation=${rotation + 1},updated_at=now() where platform.wecom_conversation_rotations.rotation=${rotation} returning rotation`,
+										>`insert into platform.wecom_conversation_rotations (mapping_key,agent_id,rotation,predecessor_execution_id,created_at,updated_at) values (${plan.conversationKey},${plan.message.agentId},${rotation + 1},${predecessorExecutionId},now(),now())
+    on conflict (mapping_key) do update set rotation=${rotation + 1},predecessor_execution_id=${predecessorExecutionId},updated_at=now() where platform.wecom_conversation_rotations.rotation=${rotation} returning rotation`,
 									);
 									// 映射锁之外有人改过轮次时失败关闭，不静默丢掉这次 /new。
 									if (changed.length !== 1)
@@ -1022,6 +1155,18 @@ export class PostgresWecomChannelV1
 							? {}
 							: { busyCommand: executionResult.busyCommand }),
 					};
+					if (
+						acceptedResult.status === "accepted" &&
+						acceptedResult.conversationId &&
+						predecessorExecutionId
+					) {
+						await run(business`
+								insert into platform.wecom_conversation_predecessors
+									(conversation_id, predecessor_execution_id, created_at)
+								values (${acceptedResult.conversationId}, ${predecessorExecutionId}, clock_timestamp())
+								on conflict (conversation_id) do nothing
+							`);
+					}
 					if (queuePosition !== undefined) {
 						const [interrupt] = await run(business<{ present: boolean }[]>`
 							select exists (select 1 from platform.outbox_items
@@ -1215,7 +1360,10 @@ export class PostgresWecomChannelV1
     cross join lateral (select coalesce(e.status in ('failed','cancelled') or (e.status='completed' and exists (select 1 from platform.conversation_events t where t.conversation_id=e.conversation_id and t.execution_id=e.execution_id and t.source='runtime' and t.event_type='execution.status' and t.event_payload->>'status'='completed' and t.runtime_cursor is not null)),false) as answer_ready) ready
     cross join lateral (select r.acceptance_status='accepted' and r.execution_id is not null and exists (select 1 from platform.wecom_receipts later where later.execution_id=r.execution_id and later.acceptance_status='accepted' and (later.created_at,later.id)>(r.created_at,r.id) and not exists (select 1 from platform.outbox_items s where s.request_id=later.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=later.execution_id)) as merged) merging
     left join lateral (select case when m.status='failed' or s.status='failed' then 'failed' when s.status='succeeded' then 'accepted' else 'pending' end as supplement_state,m.failure_code as supplement_failure_code from platform.outbox_items s left join platform.conversation_messages m on m.message_id=s.payload->>'messageId' and m.conversation_id=r.conversation_id where s.request_id=r.id and s.operation='conversation.turn.supplement.v1' and s.payload->>'executionId'=r.execution_id limit 1) supplementing on true
-    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType') and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and (merging.merged or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
+    where platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+      and not exists (select 1 from platform.wecom_conversation_predecessors p join platform.conversation_executions predecessor on predecessor.execution_id=p.predecessor_execution_id where p.conversation_id=r.conversation_id and predecessor.status not in ('completed','failed','cancelled'))
+      and not exists (select 1 from platform.wecom_conversation_predecessors p where p.predecessor_execution_id=r.execution_id)
+      and (r.connection_bot_id is null or r.expires_at<=now() or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and (r.delivery_status='pending' or (r.delivery_status='claimed' and r.lease_until<=now())) and (r.acceptance_status!='accepted' or (supplementing.supplement_state is not null and supplementing.supplement_state<>'pending') or (supplementing.supplement_state is null and (merging.merged or ready.answer_ready)) or r.expires_at<=now()+(${wecomReplyTimeoutNoticeLeadMsV1}::bigint*interval '1 millisecond')) order by r.created_at limit 1 for update of r skip locked`;
 			if (!row) return null;
 			await sql`update platform.wecom_receipts set delivery_status='claimed',fence=fence+1,lease_until=now()+interval '30 seconds',updated_at=now() where id=${row.id}`;
 			// 已合并的回执只发固定说明，不读取答案、结果文件或思考过程。
@@ -1464,7 +1612,9 @@ export class PostgresWecomChannelV1
 		const executionId = candidate.executionId;
 		const [execution] = await this.#sql<
 			{ status: string }[]
-		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId} and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')`;
+		>`select e.status from platform.conversation_executions e join platform.wecom_receipts r on r.execution_id=e.execution_id where r.id=${candidate.receiptId} and e.execution_id=${executionId} and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+			and not exists (select 1 from platform.wecom_conversation_predecessors p join platform.conversation_executions predecessor on predecessor.execution_id=p.predecessor_execution_id where p.conversation_id=r.conversation_id and predecessor.status not in ('completed','failed','cancelled'))
+			and not exists (select 1 from platform.wecom_conversation_predecessors p where p.predecessor_execution_id=r.execution_id)`;
 		if (!execution) return null;
 		const facts = await this.#sql<
 			{ event_type: string; event_payload: Record<string, unknown> }[]
@@ -1557,9 +1707,9 @@ export class PostgresWecomChannelV1
 		return this.#sql.begin(async (sql) => {
 			// 20,480 bytes can need eleven UTF-8 parts with 10-second sends.
 			const rows =
-				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and exists (
+				await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and expires_at>now() and (connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=connection_bot_id and w.fence=connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and not exists (select 1 from platform.wecom_conversation_predecessors p join platform.conversation_executions predecessor on predecessor.execution_id=p.predecessor_execution_id where p.conversation_id=wecom_receipts.conversation_id and predecessor.status not in ('completed','failed','cancelled')) and not exists (select 1 from platform.wecom_conversation_predecessors p where p.predecessor_execution_id=wecom_receipts.execution_id) and exists (
     select 1 from platform.agents a join platform.agent_applications m on m.agent_id=a.id join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
-    where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=wecom_receipts.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
+				where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=wecom_receipts.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
    ) returning id`;
 			if (rows.length) {
 				for (const [ordinal, file] of media.entries())

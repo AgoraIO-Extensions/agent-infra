@@ -436,6 +436,42 @@ export async function finishWaitingTask(
 	state.execution.status = status;
 }
 
+/** Cancel queued Conversation Turns while preserving their durable status event. */
+export async function cancelConversationWaitingTasks(
+	transaction: Transaction,
+	conversationId: string,
+	workerId: string,
+): Promise<void> {
+	const waiting = await transaction<{ execution_id: string }[]>`
+		select execution_id from platform.conversation_executions
+		where conversation_id = ${conversationId} and status = 'waiting'
+		order by task_wait_order, execution_id
+	`;
+	for (const { execution_id: executionId } of waiting) {
+		await transaction.savepoint(async (savepoint) => {
+			const outbox = await lockOutbox(
+				savepoint,
+				`conversation:turn:${executionId}`,
+				conversationId,
+			);
+			const conversation = await lockConversation(savepoint, conversationId);
+			const execution = await lockExecution(
+				savepoint,
+				conversationId,
+				executionId,
+			);
+			if (!outbox || !conversation || execution?.status !== "waiting") return;
+			await finishWaitingTask(
+				savepoint,
+				{ outbox, conversation, execution },
+				"cancelled",
+				"TASK_CANCELLED",
+				workerId,
+			);
+		});
+	}
+}
+
 /**
  * 代次隔离完成、会话标记为不可用的同一事务中终结本会话尚未开始的等待 Execution（API 任务与
  * Web/渠道排队消息，工程 Spec §12.5、Runtime HLD §7.3），原因为 `CONVERSATION_UNAVAILABLE`。

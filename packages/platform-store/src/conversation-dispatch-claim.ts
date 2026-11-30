@@ -165,6 +165,19 @@ export async function claimWork(
 	const stop = execution
 		? await readStop(transaction, payload.executionId)
 		: undefined;
+	if (execution && selectedOperation === "conversation.turn.submit.v1") {
+		const [predecessor] = await transaction<{ status: string }[]>`
+			select e.status
+			from platform.wecom_conversation_predecessors p
+			join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
+			where p.conversation_id=${conversation.id}
+			limit 1`;
+		if (
+			predecessor &&
+			!["completed", "failed", "cancelled"].includes(predecessor.status)
+		)
+			return { outcome: "busy" };
+	}
 	if (
 		outbox.status === "processing" &&
 		(outbox.lease_expires_at?.getTime() ?? Number.POSITIVE_INFINITY) >

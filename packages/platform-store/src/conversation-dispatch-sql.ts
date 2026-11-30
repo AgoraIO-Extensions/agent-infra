@@ -279,7 +279,7 @@ export async function readStop(
 	return rows[0];
 }
 
-async function failPendingSupplements(
+export async function failPendingSupplements(
 	transaction: Transaction,
 	conversationId: string,
 	executionId: string,
@@ -295,6 +295,47 @@ async function failPendingSupplements(
 			where scope_type = 'conversation' and scope_id = ${conversationId}
 				and operation = 'conversation.turn.supplement.v1'
 				and status in ('pending', 'processing', 'retry_scheduled')
+				and payload->>'conversationId' = ${conversationId}
+				and payload->>'executionId' = ${executionId}
+				and payload->>'sessionGeneration' = ${String(sessionGeneration)}
+			returning payload->>'messageId' as message_id
+		), failed_messages as (
+			update platform.conversation_messages as message
+			set status = 'failed', failure_code = 'ORIGINAL_RESPONSE_NOT_STARTED',
+				updated_at = clock_timestamp()
+			from failed_outboxes
+			where message.message_id = failed_outboxes.message_id
+				and message.conversation_id = ${conversationId}
+				and message.execution_id = ${executionId}
+				and message.status = 'submitted'
+			returning message.message_id
+		)
+		select (select count(*)::int from failed_outboxes) as outbox_count,
+			(select count(*)::int from failed_messages) as message_count
+	`;
+	if (!result || result.outbox_count !== result.message_count) {
+		throw new StaleDispatchLease();
+	}
+}
+
+/** /new 在旧回复尚未开始投递时关闭初始 Turn，防止 Worker 在轮次切换后继续派发旧内容。 */
+export async function failPendingInitialTurn(
+	transaction: Transaction,
+	conversationId: string,
+	executionId: string,
+	sessionGeneration: number,
+) {
+	const [result] = await transaction<
+		{ outbox_count: number; message_count: number }[]
+	>`
+		with failed_outboxes as (
+			update platform.outbox_items
+			set status = 'failed', lease_owner = null, lease_expires_at = null,
+				updated_at = clock_timestamp()
+			where scope_type = 'conversation' and scope_id = ${conversationId}
+				and operation = 'conversation.turn.submit.v1'
+				and status in ('pending', 'retry_scheduled')
+				and attempt_count = 0 and delivery_fence = 0
 				and payload->>'conversationId' = ${conversationId}
 				and payload->>'executionId' = ${executionId}
 				and payload->>'sessionGeneration' = ${String(sessionGeneration)}

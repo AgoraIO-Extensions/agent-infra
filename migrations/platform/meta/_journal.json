@@ -750,6 +750,13 @@
       "when": 1795964655236,
       "tag": "0110_personal_relay_selection",
       "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1796007210241,
+      "tag": "0111_wecom_conversation_predecessor",
+      "breakpoints": true
     }
   ]
 }
