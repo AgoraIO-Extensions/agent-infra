@@ -316,14 +316,16 @@ test("image build validates reproducibility and read-only non-root execution", a
 				),
 			"publication must start only after every reproducibility build passes",
 		);
-		const probes = calls.filter(
-			(args) => {
-				if (args[0] !== "run" || args.includes("/probe/runtime-image-probe.mjs") || args.includes("-u"))
-					return false;
-				const entrypointIndex = args.indexOf("--entrypoint");
-				return entrypointIndex < 0 || args[entrypointIndex + 1] !== "id";
-			},
-		);
+		const probes = calls.filter((args) => {
+			if (
+				args[0] !== "run" ||
+				args.includes("/probe/runtime-image-probe.mjs") ||
+				args.includes("-u")
+			)
+				return false;
+			const entrypointIndex = args.indexOf("--entrypoint");
+			return entrypointIndex < 0 || args[entrypointIndex + 1] !== "id";
+		});
 		const nativeProbes = calls.filter(
 			(args) =>
 				args[0] === "run" && args.includes("/probe/runtime-image-probe.mjs"),
@@ -364,8 +366,7 @@ test("image build validates reproducibility and read-only non-root execution", a
 		);
 		const userProbes = calls.filter(
 			(args) =>
-				args[0] === "run" &&
-				args[args.indexOf("--entrypoint") + 1] === "id",
+				args[0] === "run" && args[args.indexOf("--entrypoint") + 1] === "id",
 		);
 		assert.equal(probes.length, 6);
 		assert.equal(userProbes.length, 5);
