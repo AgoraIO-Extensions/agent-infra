@@ -3,7 +3,7 @@ import {
 	PersonalRelayAuthorizationServices,
 } from "@agent-infra/contracts/pilot";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -12,12 +12,17 @@ import {
 	NativeSelectOption,
 } from "@/components/ui/native-select";
 import {
+	getAgentRelayAuthorizationSelectionV2,
 	getMyRelayAuthorizationSelectionV2,
+	listAgentRelayAuthorizationServicesV2,
 	listMyRelayAuthorizationServicesV2,
+	setAgentRelayAuthorizationSelectionV2,
 	setMyRelayAuthorizationSelectionV2,
-} from "../../pilot/generated-v2/sdk.gen.js";
+} from "../pilot/generated-v2/sdk.gen.js";
 
 type SettingsScope = {
+	agentId?: string;
+	configurationRevision?: number;
 	userId: string;
 	manualKeyVersion?: number | null;
 	onSessionExpired?: () => Promise<unknown> | unknown;
@@ -63,19 +68,30 @@ function ReadFailure({
 	);
 }
 
-export function PersonalRelayAuthorizationSection({
+export function RelayAuthorizationSection({
 	userId,
+	agentId,
+	configurationRevision,
 	manualKeyVersion,
 	onSessionExpired,
 }: SettingsScope) {
 	const [chosen, setChosen] = useState("");
+	const selectId = useId();
+	const title = agentId === undefined ? "供应方授权" : "Agent 默认供应方授权";
 	const services = useQuery({
-		queryKey: ["personal-relay-services", userId],
+		queryKey:
+			agentId === undefined
+				? ["personal-relay-services", userId]
+				: ["agent-relay-services", userId, agentId, configurationRevision],
 		queryFn: async ({ signal }) => {
-			const response = await listMyRelayAuthorizationServicesV2({
-				signal,
-				throwOnError: false,
-			});
+			const options = { signal, throwOnError: false } as const;
+			const response =
+				agentId === undefined
+					? await listMyRelayAuthorizationServicesV2(options)
+					: await listAgentRelayAuthorizationServicesV2({
+							...options,
+							path: { agentId },
+						});
 			requireResponse(response.response);
 			return PersonalRelayAuthorizationServices.parse(response.data).services;
 		},
@@ -84,8 +100,8 @@ export function PersonalRelayAuthorizationSection({
 	const service =
 		services.data?.find((item) => item.id === chosen) ?? services.data?.[0];
 	return (
-		<section className="settings-surface grid gap-3" aria-label="供应方授权">
-			<h2>供应方授权</h2>
+		<section className="settings-surface grid gap-3" aria-label={title}>
+			<h2>{title}</h2>
 			{services.isError ? (
 				<ReadFailure
 					subject="服务"
@@ -96,12 +112,16 @@ export function PersonalRelayAuthorizationSection({
 			) : services.isPending ? (
 				<p role="status">正在读取 Relay 服务…</p>
 			) : !service ? (
-				<p>当前没有提供授权的 Relay 服务，可在下方录入个人 Key。</p>
+				<p>
+					{agentId === undefined
+						? "当前没有提供授权的 Relay 服务，可在下方录入个人 Key。"
+						: "该 Agent 已配置的模型端点暂无供应方授权。"}
+				</p>
 			) : (
 				<>
-					<Label htmlFor="personal-relay-service">Relay 服务</Label>
+					<Label htmlFor={selectId}>Relay 服务</Label>
 					<NativeSelect
-						id="personal-relay-service"
+						id={selectId}
 						value={service.id}
 						onChange={(event) => setChosen(event.target.value)}
 					>
@@ -112,8 +132,14 @@ export function PersonalRelayAuthorizationSection({
 						))}
 					</NativeSelect>
 					<ServiceSelection
-						key={service.id}
+						key={JSON.stringify([
+							userId,
+							agentId,
+							service.id,
+							manualKeyVersion,
+						])}
 						userId={userId}
+						agentId={agentId}
 						manualKeyVersion={manualKeyVersion}
 						onSessionExpired={onSessionExpired}
 						serviceId={service.id}
@@ -126,26 +152,40 @@ export function PersonalRelayAuthorizationSection({
 
 function ServiceSelection({
 	userId,
+	agentId,
 	serviceId,
 	manualKeyVersion,
 	onSessionExpired,
 }: SettingsScope & { serviceId: string }) {
 	const client = useQueryClient();
-	const key = [
-		"personal-relay-authorization",
-		userId,
-		serviceId,
-		manualKeyVersion,
-	];
+	const selectId = useId();
+	const label = agentId === undefined ? "本人授权" : "Agent 默认授权";
+	const manualKey = agentId === undefined ? "个人 Key" : "Agent 默认 Key";
+	const key =
+		agentId === undefined
+			? ["personal-relay-authorization", userId, serviceId, manualKeyVersion]
+			: [
+					"agent-relay-authorization",
+					userId,
+					agentId,
+					serviceId,
+					manualKeyVersion,
+				];
 	const [draft, setDraft] = useState<{ ref: string; revision: number }>();
 	const read = useQuery({
 		queryKey: key,
 		queryFn: async ({ signal }) => {
-			const response = await getMyRelayAuthorizationSelectionV2({
-				path: { serviceId },
-				signal,
-				throwOnError: false,
-			});
+			const options = { signal, throwOnError: false } as const;
+			const response =
+				agentId === undefined
+					? await getMyRelayAuthorizationSelectionV2({
+							...options,
+							path: { serviceId },
+						})
+					: await getAgentRelayAuthorizationSelectionV2({
+							...options,
+							path: { agentId, serviceId },
+						});
 			requireResponse(response.response);
 			return PersonalRelayAuthorizationSelection.parse(response.data);
 		},
@@ -156,11 +196,17 @@ function ServiceSelection({
 			expectedRevision: number;
 			ref: string | null;
 		}) => {
-			const response = await setMyRelayAuthorizationSelectionV2({
-				path: { serviceId },
-				body,
-				throwOnError: false,
-			});
+			const options = { body, throwOnError: false } as const;
+			const response =
+				agentId === undefined
+					? await setMyRelayAuthorizationSelectionV2({
+							...options,
+							path: { serviceId },
+						})
+					: await setAgentRelayAuthorizationSelectionV2({
+							...options,
+							path: { agentId, serviceId },
+						});
 			requireResponse(response.response);
 			return PersonalRelayAuthorizationSelection.parse(response.data);
 		},
@@ -187,7 +233,7 @@ function ServiceSelection({
 				}}
 			/>
 		);
-	if (!read.data) return <p role="status">正在读取本人授权…</p>;
+	if (!read.data) return <p role="status">正在读取{label}…</p>;
 	const { items, overrideRef, effectiveRef, selection, revision } = read.data;
 	const effective = items.find((item) => item.ref === effectiveRef);
 	const unavailable =
@@ -204,12 +250,16 @@ function ServiceSelection({
 		selection === "unavailable" && !unavailable && overrideRef !== null;
 
 	let status: string;
-	if (selection === "manual") status = "当前使用手动录入的个人 Key。";
+	if (selection === "manual") status = `当前使用手动录入的${manualKey}。`;
 	else if (!effective || selection === "unavailable") {
-		if (reconfirm) status = "服务已更新，请重新确认本人授权。";
+		if (reconfirm) status = `服务已更新，请重新确认${label}。`;
 		else if (overrideRef)
 			status = "已选授权已失效。请选择其他授权，或恢复自动选择。";
-		else status = "当前没有可用授权，请向供应方申请或在下方录入个人 Key。";
+		else
+			status =
+				agentId === undefined
+					? "当前没有可用授权，请向供应方申请或在下方录入个人 Key。"
+					: "该 Agent 暂无可用授权，请向供应方申请。";
 	} else
 		status =
 			selection === "auto"
@@ -219,9 +269,9 @@ function ServiceSelection({
 	return (
 		<>
 			<p role="status">{status}</p>
-			<Label htmlFor="personal-relay-authorization">本人授权</Label>
+			<Label htmlFor={selectId}>{label}</Label>
 			<NativeSelect
-				id="personal-relay-authorization"
+				id={selectId}
 				value={value}
 				disabled={save.isPending}
 				onChange={(event) => {

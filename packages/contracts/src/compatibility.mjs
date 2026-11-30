@@ -8277,8 +8277,12 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			);
 		}
 		const paths = { ...originalCurrent.paths };
-		// #4443 adds two browser-session routes for the employee's provider selection.
+		// #4443 and #4444 add session-scoped employee and Agent Relay selection.
 		for (const [path, hash] of Object.entries({
+			"/api/v2/agents/{agentId}/relay-authorization-services":
+				"55ed9141ee0fed933382e6eb838bb86035d3d831bc85b0dcd66a6d6a99dbf96f",
+			"/api/v2/agents/{agentId}/relay-authorizations/{serviceId}":
+				"3c3dc06427484309ce3c187dedce1f5bd1b47e17af02f73bd2272d1faf2259cf",
 			"/api/v2/me/relay-authorization-services":
 				"c2a77ab1878c925eb5b8d36597371fd37aa9ce48359363d56feacc012d5e56fb",
 			"/api/v2/me/relay-authorizations/{serviceId}":

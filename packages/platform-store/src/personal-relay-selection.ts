@@ -66,6 +66,17 @@ export async function lockPersonalRelayChoices(
 	await tx`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["personal-relay-selection", subjectId])},0))`;
 }
 
+export async function readAgentRelayPreference(
+	tx: TransactionSql,
+	agentId: string,
+	serviceId: string,
+) {
+	const [saved] = await tx<
+		Preference[]
+	>`select revision,service_revision,override_ref,manual from platform.agent_relay_selections where agent_id=${agentId} and service_id=${serviceId}`;
+	return saved;
+}
+
 export async function lockPersonalRelayPreference(
 	tx: TransactionSql,
 	subjectId: string,
@@ -128,7 +139,7 @@ export async function relayForAdmission(
 	const saved =
 		purpose === "personal"
 			? await lockPersonalRelayPreference(tx, subjectId, service.id)
-			: undefined;
+			: await readAgentRelayPreference(tx, subjectId, service.id);
 	if (!saved || saved.manual) {
 		const key = await manual();
 		if (key) return key;

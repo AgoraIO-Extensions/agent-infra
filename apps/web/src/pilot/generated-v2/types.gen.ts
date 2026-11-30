@@ -6998,6 +6998,187 @@ export type SetAgentPersonalRuntimeV2Responses = {
 
 export type SetAgentPersonalRuntimeV2Response = SetAgentPersonalRuntimeV2Responses[keyof SetAgentPersonalRuntimeV2Responses];
 
+export type ListAgentRelayAuthorizationServicesV2Data = {
+    body?: never;
+    path: {
+        agentId: string;
+    };
+    query?: never;
+    url: '/api/v2/agents/{agentId}/relay-authorization-services';
+};
+
+export type ListAgentRelayAuthorizationServicesV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type ListAgentRelayAuthorizationServicesV2Error = ListAgentRelayAuthorizationServicesV2Errors[keyof ListAgentRelayAuthorizationServicesV2Errors];
+
+export type ListAgentRelayAuthorizationServicesV2Responses = {
+    /**
+     * Configured model endpoints with Agent default Relay authorizations
+     */
+    200: {
+        services: Array<{
+            id: string;
+            modelEndpointId: string;
+        }>;
+    };
+};
+
+export type ListAgentRelayAuthorizationServicesV2Response = ListAgentRelayAuthorizationServicesV2Responses[keyof ListAgentRelayAuthorizationServicesV2Responses];
+
+export type GetAgentRelayAuthorizationSelectionV2Data = {
+    body?: never;
+    path: {
+        agentId: string;
+        serviceId: string;
+    };
+    query?: never;
+    url: '/api/v2/agents/{agentId}/relay-authorizations/{serviceId}';
+};
+
+export type GetAgentRelayAuthorizationSelectionV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type GetAgentRelayAuthorizationSelectionV2Error = GetAgentRelayAuthorizationSelectionV2Errors[keyof GetAgentRelayAuthorizationSelectionV2Errors];
+
+export type GetAgentRelayAuthorizationSelectionV2Responses = {
+    /**
+     * Agent default Relay authorization selection
+     */
+    200: {
+        effectiveRef: string | null;
+        items: Array<{
+            displayName: string;
+            ref: string;
+        }>;
+        overrideRef: string | null;
+        revision: number | 0;
+        selection: 'auto' | 'override' | 'manual' | 'unavailable';
+    };
+};
+
+export type GetAgentRelayAuthorizationSelectionV2Response = GetAgentRelayAuthorizationSelectionV2Responses[keyof GetAgentRelayAuthorizationSelectionV2Responses];
+
+export type SetAgentRelayAuthorizationSelectionV2Data = {
+    body: {
+        expectedRevision: number | 0;
+        ref: string | null;
+    };
+    path: {
+        agentId: string;
+        serviceId: string;
+    };
+    query?: never;
+    url: '/api/v2/agents/{agentId}/relay-authorizations/{serviceId}';
+};
+
+export type SetAgentRelayAuthorizationSelectionV2Errors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type SetAgentRelayAuthorizationSelectionV2Error = SetAgentRelayAuthorizationSelectionV2Errors[keyof SetAgentRelayAuthorizationSelectionV2Errors];
+
+export type SetAgentRelayAuthorizationSelectionV2Responses = {
+    /**
+     * Updated Agent default Relay authorization selection
+     */
+    200: {
+        effectiveRef: string | null;
+        items: Array<{
+            displayName: string;
+            ref: string;
+        }>;
+        overrideRef: string | null;
+        revision: number | 0;
+        selection: 'auto' | 'override' | 'manual' | 'unavailable';
+    };
+};
+
+export type SetAgentRelayAuthorizationSelectionV2Response = SetAgentRelayAuthorizationSelectionV2Responses[keyof SetAgentRelayAuthorizationSelectionV2Responses];
+
 export type ReadSkillHubAgentCurrentVersionV1Data = {
     body?: never;
     path: {

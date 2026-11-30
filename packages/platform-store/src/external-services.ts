@@ -21,6 +21,7 @@ import {
 import postgres from "./observed-postgres.js";
 import {
 	lockPersonalRelayPreference,
+	readAgentRelayPreference,
 	selectedPersonalRelay,
 } from "./personal-relay-selection.js";
 import { currentRelayKeyVersionInTransaction } from "./relay-key-versions.js";
@@ -113,9 +114,10 @@ async function audit(
 	revision: number,
 	action: string,
 	ok: boolean,
+	agentId?: string,
 ) {
-	await tx`insert into platform.audit_events (id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
- values(${randomUUID()},${actor.traceId},'user',${actor.actorId},${`external_service.${action}`},'configuration',${id},${ok ? "succeeded" : "rejected"},${tx.json({ revision })})`;
+	await tx`insert into platform.audit_events (id,agent_id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
+ values(${randomUUID()},${agentId ?? null},${actor.traceId},'user',${actor.actorId},${`external_service.${action}`},'configuration',${id},${ok ? "succeeded" : "rejected"},${tx.json({ revision })})`;
 }
 
 export class ExternalServiceStore {
@@ -292,6 +294,83 @@ export class ExternalServiceStore {
 				.sql`select s.id,s.model_endpoint_id as "modelEndpointId" from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active) where v.relay_authorization and s.model_endpoint_id is not null order by s.model_endpoint_id`,
 		});
 	}
+	private async ownedRelayServices(
+		tx: TransactionSql,
+		agentId: string,
+		actor: Actor,
+		write = false,
+	) {
+		await tx`lock table platform.platform_user_disables in share mode`;
+		const [owner] =
+			await tx`select a.id from platform.agents a join platform.agent_owners o on o.agent_id=a.id
+			where a.id=${agentId} and o.owner_id=${actor.actorId} and not exists (select 1 from platform.platform_user_disables where user_id=o.owner_id)
+			${write ? tx`for update of a` : tx`for share of a`} for share of o`;
+		if (!owner) throw new PersonalRuntimeForbidden();
+		return tx<
+			{ id: string; modelEndpointId: string; revision: number }[]
+		>`select s.id,s.model_endpoint_id as "modelEndpointId",s.active as revision
+			from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active)
+			where v.relay_authorization and exists(
+				select 1 from platform.agents a join platform.agent_configuration_revisions c on(c.agent_id,c.revision)=(a.id,a.current_configuration_revision)
+				cross join lateral jsonb_array_elements(c.configuration->'modelConfiguration'->'options') opt
+				where a.id=${agentId} and c.configuration->'source'->>'kind'='standard' and opt->>'endpointId'=s.model_endpoint_id
+			) order by s.model_endpoint_id for share of s`;
+	}
+
+	async agentRelayServices(agentId: string, actor: Actor) {
+		const services = await this.sql.begin((tx) =>
+			this.ownedRelayServices(tx, agentId, actor),
+		);
+		return PersonalRelayAuthorizationServices.parse({
+			services: services.map(({ id, modelEndpointId }) => ({
+				id,
+				modelEndpointId,
+			})),
+		});
+	}
+	async agentRelaySelection(
+		agentId: string,
+		id: string,
+		actor: Actor,
+		signal: AbortSignal,
+		update?: ReturnType<typeof PersonalRelayAuthorizationUpdate.parse>,
+	) {
+		const services = await this.sql.begin((tx) =>
+			this.ownedRelayServices(tx, agentId, actor),
+		);
+		const service = services.find((item) => item.id === id);
+		if (!service) throw new PersonalRuntimeForbidden();
+		const { directory } = await this.agentRelayAuthorizations(
+			id,
+			service.revision,
+			agentId,
+			signal,
+		);
+		return this.sql.begin(async (tx) => {
+			const current = await this.ownedRelayServices(
+				tx,
+				agentId,
+				actor,
+				!!update,
+			);
+			if (
+				!current.some(
+					(item) => item.id === id && item.revision === service.revision,
+				)
+			)
+				throw new ExternalServiceConflict();
+			return this.applyRelaySelection(
+				tx,
+				id,
+				service.revision,
+				actor,
+				directory,
+				update,
+				agentId,
+			);
+		});
+	}
+
 	async personalRelaySelection(
 		id: string,
 		actor: Actor,
@@ -311,45 +390,67 @@ export class ExternalServiceStore {
 			const [available] =
 				await tx`select s.id from platform.external_services s join platform.external_service_versions v on (v.id,v.revision)=(s.id,s.active) where s.id=${id} and s.active=${revision} and v.relay_authorization and not exists(select 1 from platform.platform_user_disables where user_id=${actor.actorId}) for share of s`;
 			if (!available) throw new ExternalServiceConflict();
-			let saved = await lockPersonalRelayPreference(tx, actor.actorId, id);
-			let manualActive =
-				(!saved || saved.manual) &&
-				!!(await currentRelayKeyVersionInTransaction(tx, {
-					purpose: "personal",
-					subjectId: actor.actorId,
-				}));
-			if (update) {
-				if ((saved?.revision ?? 0) !== update.expectedRevision)
-					throw new ExternalServiceConflict();
-				if (
-					update.ref !== null &&
-					!directory.items.some((item) => item.ref === update.ref)
-				)
-					throw new PersonalRuntimeForbidden();
-				if (
-					manualActive ||
-					(saved?.override_ref ?? null) !== update.ref ||
-					(update.ref !== null && saved?.service_revision !== revision)
-				) {
-					[saved] = await tx<
-						(typeof saved)[]
-					>`insert into platform.personal_relay_selections(subject_id,service_id,service_revision,revision,override_ref) values(${actor.actorId},${id},${revision},${update.expectedRevision + 1},${update.ref}) on conflict(subject_id,service_id) do update set service_revision=excluded.service_revision, revision=excluded.revision,override_ref=excluded.override_ref,manual=false returning revision,service_revision,override_ref,manual`;
-					manualActive = false;
-					await audit(
-						tx,
-						actor,
-						id,
-						revision,
-						update.ref === null
-							? "clear_relay_selection"
-							: "select_relay_authorization",
-						true,
-					);
-				}
-			}
-			return selectedPersonalRelay(directory, revision, saved, manualActive)
-				.view;
+			return this.applyRelaySelection(
+				tx,
+				id,
+				revision,
+				actor,
+				directory,
+				update,
+			);
 		});
+	}
+	private async applyRelaySelection(
+		tx: TransactionSql,
+		id: string,
+		revision: number,
+		actor: Actor,
+		directory: Parameters<typeof selectedPersonalRelay>[0],
+		update:
+			| ReturnType<typeof PersonalRelayAuthorizationUpdate.parse>
+			| undefined,
+		agentId?: string,
+	) {
+		let saved = agentId
+			? await readAgentRelayPreference(tx, agentId, id)
+			: await lockPersonalRelayPreference(tx, actor.actorId, id);
+		let manualActive =
+			(!saved || saved.manual) &&
+			!!(await currentRelayKeyVersionInTransaction(tx, {
+				purpose: agentId ? "agent-default" : "personal",
+				subjectId: agentId ?? actor.actorId,
+			}));
+		if (update) {
+			if ((saved?.revision ?? 0) !== update.expectedRevision)
+				throw new ExternalServiceConflict();
+			if (
+				update.ref !== null &&
+				!directory.items.some((item) => item.ref === update.ref)
+			)
+				throw new PersonalRuntimeForbidden();
+			if (
+				manualActive ||
+				(saved?.override_ref ?? null) !== update.ref ||
+				(update.ref !== null && saved?.service_revision !== revision)
+			) {
+				[saved] = await tx<
+					(typeof saved)[]
+				>`insert into platform.${tx(agentId ? "agent_relay_selections" : "personal_relay_selections")}(${tx(agentId ? "agent_id" : "subject_id")},service_id,service_revision,revision,override_ref) values(${agentId ?? actor.actorId},${id},${revision},${update.expectedRevision + 1},${update.ref}) on conflict(${tx(agentId ? "agent_id" : "subject_id")},service_id) do update set service_revision=excluded.service_revision, revision=excluded.revision,override_ref=excluded.override_ref,manual=false returning revision,service_revision,override_ref,manual`;
+				manualActive = false;
+				await audit(
+					tx,
+					actor,
+					id,
+					revision,
+					update.ref === null
+						? "clear_relay_selection"
+						: "select_relay_authorization",
+					true,
+					agentId,
+				);
+			}
+		}
+		return selectedPersonalRelay(directory, revision, saved, manualActive).view;
 	}
 
 	// Settlement needs only durable routing and acceptance facts, including after revocation.

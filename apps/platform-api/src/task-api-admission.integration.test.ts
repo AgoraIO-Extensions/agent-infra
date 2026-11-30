@@ -12,6 +12,7 @@ import {
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
 import {
+	ExternalServiceStore,
 	migratePlatformDatabase,
 	PostgresConversationDispatchStoreV1,
 	PostgresConversationExecutionTransactionV1,
@@ -74,6 +75,7 @@ const directoryItems = [
 		displayName: "Approved candidate",
 		version: "issuer-v1",
 	},
+	{ ref: "second-ref", displayName: "Second candidate", version: "issuer-v2" },
 ];
 const supplierDirectory = vi.fn(
 	async (id: string, revision: number, actor: { actorId: string }) => ({
@@ -271,6 +273,30 @@ it.each(["user", "application"] as const)(
 				keyId: version.keyId,
 				keyVersion: version.keyVersion,
 			};
+			if (kind === "application") {
+				await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${subject},'owner',now())`;
+				const choices = new ExternalServiceStore(database.databaseUrl);
+				vi.spyOn(choices, "agentRelayAuthorizations").mockImplementation(
+					agentSupplierDirectory,
+				);
+				try {
+					const saved = await choices.agentRelaySelection(
+						subject,
+						"test-provider",
+						{ actorId: "owner", traceId: "owner-choice" },
+						AbortSignal.timeout(5000),
+						{ expectedRevision: 0, ref: "second-ref" },
+					);
+					expect(saved.effectiveRef).toBe("second-ref");
+					const changed = await submit(kind, "owner-changed");
+					const [next] =
+						await sql`select v.authorization_ref as ref,v.authorization_version as version
+						from platform.conversation_executions e join platform.relay_key_versions v on v.key_id=e.relay_key_id where e.execution_id=${changed.executionId}`;
+					expect(next).toEqual({ ref: "second-ref", version: "issuer-v2" });
+				} finally {
+					await choices.close();
+				}
+			}
 			await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values('test-provider',2,'https://new.example','{}',true)`;
 			await sql`update platform.external_services set revision=2,active=2,verified=2 where id='test-provider'`;
 			const keys = new PostgresRelayKeyVersionStoreV1({

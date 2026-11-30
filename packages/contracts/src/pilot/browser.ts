@@ -3294,6 +3294,51 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 			},
 		},
 	},
+	"/api/v2/agents/{agentId}/relay-authorization-services": {
+		get: {
+			operationId: "listAgentRelayAuthorizationServicesV2",
+			requestParams: { path: agentPath },
+			security: personalCredentialSecurity,
+			responses: {
+				"200": jsonResponse(
+					"Configured model endpoints with Agent default Relay authorizations",
+					PersonalRelayAuthorizationServices,
+				),
+				...errorResponses,
+			},
+		},
+	},
+	"/api/v2/agents/{agentId}/relay-authorizations/{serviceId}": {
+		get: {
+			operationId: "getAgentRelayAuthorizationSelectionV2",
+			security: personalCredentialSecurity,
+			requestParams: {
+				path: agentPath.extend({ serviceId: ExternalServiceId }),
+			},
+			responses: {
+				"200": jsonResponse(
+					"Agent default Relay authorization selection",
+					PersonalRelayAuthorizationSelection,
+				),
+				...errorResponses,
+			},
+		},
+		put: {
+			operationId: "setAgentRelayAuthorizationSelectionV2",
+			security: personalCredentialSecurity,
+			requestParams: {
+				path: agentPath.extend({ serviceId: ExternalServiceId }),
+			},
+			requestBody: requiredJsonRequestBody(PersonalRelayAuthorizationUpdate),
+			responses: {
+				"200": jsonResponse(
+					"Updated Agent default Relay authorization selection",
+					PersonalRelayAuthorizationSelection,
+				),
+				...errorResponses,
+			},
+		},
+	},
 	"/api/v2/me/relay-authorization-services": {
 		get: {
 			operationId: "listMyRelayAuthorizationServicesV2",
