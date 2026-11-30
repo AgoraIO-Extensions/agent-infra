@@ -3335,7 +3335,7 @@ it.each([
 		"opencode",
 		"custom",
 	].flatMap((template) =>
-		["Bash", "Skill", "Read", "Edit", "List"].map((toolId) => [
+		["Bash", "Skill", "Read", "Edit", "List", "Find"].map((toolId) => [
 			template,
 			toolId,
 		]),
@@ -3471,9 +3471,11 @@ it.each([
 				.events(h.events(reference))
 				[Symbol.asyncIterator]();
 			if (
-				(template === "claude" && toolId !== "shell" && toolId !== "List") ||
+				(template === "claude" &&
+					!["shell", "List", "Find"].includes(toolId)) ||
 				(template === "original-codex" && toolId === "shell") ||
-				(template === "pi-pod" && ["Read", "Edit", "List"].includes(toolId))
+				(template === "pi-pod" &&
+					["Read", "Edit", "List", "Find"].includes(toolId))
 			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },
