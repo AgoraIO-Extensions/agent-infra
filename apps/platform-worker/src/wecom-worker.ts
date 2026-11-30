@@ -83,7 +83,17 @@ export function createPlatformWecomWorkerV1(
 				state: store,
 			})
 		: undefined;
+	const resolveActiveCapability: NonNullable<
+		WecomSendPortV1["resolveActiveCapability"]
+	> = async (input) => {
+		if (await websocketRoute(input.replyHandle))
+			return (
+				(await connections?.sender.resolveActiveCapability(input)) ?? false
+			);
+		return (await options.sender.resolveActiveCapability?.(input)) ?? false;
+	};
 	const channel = createWecomChannelV1({
+		activeCapability: resolveActiveCapability,
 		authorization,
 		store,
 		...(media ? { media: media.inbound } : {}),
@@ -146,7 +156,17 @@ export function createPlatformWecomWorkerV1(
 		authorization,
 		answerReferences: parseWecomAnswerReferencesV1,
 		sender: {
+			resolveActiveCapability,
 			async send(input) {
+				if (
+					input.activeChannelRevision !== undefined &&
+					!(await resolveActiveCapability({
+						...input,
+						channelRevision: input.activeChannelRevision,
+						kind: "text",
+					}))
+				)
+					return "failed";
 				if (connections && options.connections) {
 					const route = await options.connections
 						.revealReply(input.replyHandle)

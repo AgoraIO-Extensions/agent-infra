@@ -17,11 +17,13 @@ import {
 import type { WecomReplyRouteV1 } from "@agent-infra/wecom";
 import {
 	createWecomWebSocketV1,
+	type WecomActiveResultEvidenceReaderV1,
 	type WecomWebSocketConfigurationV1,
 	type WecomWebSocketSenderV1,
 } from "@agent-infra/wecom/worker";
 
 export interface WecomConnectionsDeploymentV1 {
+	readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 	/** Worker-only resolver. Returns decrypted channel credentials for current Agent bindings. */
 	readonly bindings: () => Promise<readonly WecomWebSocketConfigurationV1[]>;
 	readonly protectReply: (route: WecomReplyRouteV1) => Promise<string>;
@@ -144,6 +146,7 @@ export function createPlatformWecomConnectionsV1(
 			}
 			const connection = createWecomWebSocketV1({
 				configuration,
+				readActiveResultEvidence: options.readActiveResultEvidence,
 				...(options.endpoint ? { endpoint: options.endpoint } : {}),
 				isLocallyCurrent: () =>
 					!closed && Date.now() < claim.leaseUntil.getTime() - 1000,
@@ -253,6 +256,12 @@ export function createPlatformWecomConnectionsV1(
 		return entry && (await leases.current(entry.claim)) ? entry : undefined;
 	};
 	const sender: WecomWebSocketSenderV1 = {
+		async resolveActiveCapability(input) {
+			const entry = await entryFor(input.scope);
+			return (
+				(await entry?.connection.sender.resolveActiveCapability(input)) ?? false
+			);
+		},
 		async send(input) {
 			const entry = await entryFor(input.scope);
 			if (!entry) return "failed";

@@ -7,6 +7,7 @@ import {
 	type TaskUserDirectoryV1,
 	type WecomConnectionAuthorizationPortV1,
 	type WecomIdentityPortV1,
+	type WecomSendPortV1,
 } from "@agent-infra/platform-core";
 import {
 	PostgresAgentConfigurationQueryV1,
@@ -19,6 +20,7 @@ import {
 } from "@agent-infra/wecom";
 import type { WecomRoutesDependenciesV1 } from "./http/wecom-routes.js";
 export interface WecomApiDeploymentV1 {
+	readonly activeCapability?: WecomSendPortV1["resolveActiveCapability"];
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly identity: WecomIdentityPortV1;
@@ -67,6 +69,7 @@ export function assembleWecomApiV1(
 				: {}),
 			adapter: createWecomAdapterV1({ protectReply }),
 			channel: createWecomChannelV1({
+				activeCapability: deployment.activeCapability,
 				authorization,
 				store,
 				supplementaryInstruction: createWecomSupplementaryInstructionReaderV1({

@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import type { WecomActiveResultEvidenceReaderV1 } from "./active-result.js";
 import {
 	createWecomReplyDecryptorV1,
 	createWecomReplyEncryptorV1,
@@ -40,8 +41,10 @@ function sender(
 	accessToken?: Parameters<
 		typeof createWecomSenderV1
 	>[0]["getApplicationAccessToken"],
+	readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1,
 ) {
 	const adapter = createWecomSenderV1({
+		readActiveResultEvidence,
 		resolveConfiguration:
 			configuration ??
 			(async (s) => ({
@@ -60,6 +63,7 @@ function sender(
 		...(now ? { now } : {}),
 	});
 	return {
+		resolveActiveCapability: adapter.resolveActiveCapability!,
 		send(input: Parameters<typeof adapter.send>[0]) {
 			return adapter.send({
 				...input,
@@ -385,7 +389,7 @@ describe("reply protection and external send", () => {
 				}),
 				text: "fixture answer",
 			}),
-		).toBe("failed");
+		).toBe("expired_unaccepted");
 		expect(calls).toBe(0);
 	});
 	it("stops later application parts if token lookup consumes the reply window", async () => {
@@ -521,3 +525,65 @@ it.each(["short-tag", "short-iv", "short-key", "noncanonical"])(
 		);
 	},
 );
+
+it("uses the original application user, and never the bot response URL, for an approved expired-window send", async () => {
+	const bodies: unknown[] = [];
+	const adapter = sender(
+		async (url, init) => {
+			expect(new URL(String(url)).pathname).toBe("/cgi-bin/message/send");
+			bodies.push(JSON.parse(String(init?.body)));
+			return Response.json({ errcode: 0 });
+		},
+		() => new Date("2026-01-01"),
+		undefined,
+		undefined,
+		async (target) => ({
+			...target,
+			scope: applicationScope,
+			channelRevision: "rev1",
+			status: "available",
+			evidenceReference: "fixture-record",
+			verifiedAt: "2025-12-01",
+			validUntil: "2026-02-01",
+			maxBytes: 20480,
+			perMinute: 1,
+			perHour: 2,
+		}),
+	);
+	const input = {
+		scope: applicationScope,
+		replyHandle: await protect({
+			...applicationRoute,
+			expiresAt: "2025-12-01",
+		}),
+		text: "final",
+		activeChannelRevision: "rev1",
+	};
+	expect(
+		await adapter.resolveActiveCapability({
+			...input,
+			channelRevision: "rev1",
+			kind: "file",
+		}),
+	).toBe(false);
+	expect(
+		await adapter.resolveActiveCapability({
+			...input,
+			channelRevision: "different",
+			kind: "text",
+		}),
+	).toBe(false);
+	expect(
+		await adapter.send({ ...input, scope, replyHandle: await protect(route) }),
+	).toBe("failed");
+	expect(await adapter.send(input)).toBe("sent");
+	expect(await adapter.send(input)).toBe("failed");
+	expect(bodies).toEqual([
+		{
+			touser: applicationScope.senderId,
+			msgtype: "text",
+			agentid: 42,
+			text: { content: "final" },
+		},
+	]);
+});

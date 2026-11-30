@@ -34,6 +34,9 @@ function fixture(
 	now = () => new Date("2026-09-15T00:00:00Z"),
 	media?: WecomMediaResolverV1,
 	supplementaryInstruction?: WecomSupplementaryInstructionReaderV1,
+	activeCapability?: Parameters<
+		typeof createWecomChannelV1
+	>[0]["activeCapability"],
 ) {
 	let allowed = true;
 	let nextId = 0;
@@ -125,6 +128,7 @@ function fixture(
 		now,
 		store,
 		...(media ? { media } : {}),
+		...(activeCapability ? { activeCapability } : {}),
 		...(supplementaryInstruction ? { supplementaryInstruction } : {}),
 		authorization: {
 			async authorize(scope) {
@@ -358,6 +362,42 @@ describe("managed WeCom channel", () => {
 			},
 		});
 	});
+	it.each([true, false, "unavailable"] as const)(
+		"only a verified original target can queue beyond its reply window (%s)",
+		async (capability) => {
+			const resolve = vi.fn(async () => {
+				if (capability === "unavailable")
+					throw new Error("evidence unavailable");
+				return capability;
+			});
+			const f = fixture(() => new Date(0), undefined, undefined, resolve);
+			await f.useCase.receive(message);
+			const queued = await f.useCase.receive({
+				...message,
+				eventId: "short-window",
+				replyExpiresAt: new Date(20_000).toISOString(),
+			});
+			expect(queued).toMatchObject({
+				outcome: "accepted",
+				receipt:
+					capability === true
+						? { status: "accepted", queuePosition: 1 }
+						: { status: "busy" },
+			});
+			expect(resolve).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					channelRevision: "v1",
+					replyHandle: message.replyHandle,
+					kind: "text",
+					scope: expect.objectContaining({
+						agentId: message.agentId,
+						peerId: message.peerId,
+						senderId: message.senderId,
+					}),
+				}),
+			);
+		},
+	);
 	it("queues three in-flight messages in order and reports the fourth as busy", async () => {
 		const f = fixture();
 		const first = await f.useCase.receive(message);
