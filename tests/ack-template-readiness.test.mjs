@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	lstat,
@@ -23,6 +23,7 @@ import { templatePreflightValidationReceipt } from "../deploy/ack/template-valid
 const {
 	projectPodStartupReceipt,
 	preflightLocalPort,
+	runTemplateRunnerWithPortForwardRecovery,
 	validateTemplatePreflightJob,
 	renderTemplatePreflightPod,
 	observeTemplatePreflightLayout,
@@ -99,6 +100,65 @@ test("template preflight waits for RuntimeHost startup before readiness", () => 
 		shortWindow.pod.spec.containers[0].startupProbe.failureThreshold,
 		13,
 	);
+});
+
+test("template runner rebuilds a dead port-forward child once before any submit intent", async () => {
+	const calls = [];
+	const forward = spawn(process.execPath, [
+		"-e",
+		"setTimeout(() => process.exit(1), 10)",
+	]);
+	const forwardState = { failed: false };
+	forward.once("error", () => {
+		forwardState.failed = true;
+	});
+	forward.once("exit", () => {
+		forwardState.failed = true;
+	});
+	await new Promise((resolve) => forward.once("exit", resolve));
+	let portForwardStarts = 1;
+	let runnerStarts = 0;
+	await runTemplateRunnerWithPortForwardRecovery({
+		run: async () => {
+			runnerStarts++;
+			calls.push("run");
+			return runnerStarts === 1 ? 1 : 0;
+		},
+		canRetry: () => forwardState.failed,
+		hasSubmitted: async () => false,
+		restart: async () => {
+			portForwardStarts++;
+			forwardState.failed = false;
+			calls.push("restart");
+		},
+	});
+	assert.deepEqual(calls, ["run", "restart", "run"]);
+	assert.equal(portForwardStarts, 2);
+	assert.equal(runnerStarts, 2);
+});
+
+test("template runner never retries after a live forward or submitted intent", async () => {
+	for (const [canRetry, hasSubmitted] of [
+		[false, false],
+		[true, true],
+	]) {
+		let runs = 0;
+		await assert.rejects(
+			runTemplateRunnerWithPortForwardRecovery({
+				run: async () => {
+					runs++;
+					return 1;
+				},
+				canRetry: () => canRetry,
+				hasSubmitted: async () => hasSubmitted,
+				restart: async () => {
+					throw new Error("UNEXPECTED_RESTART");
+				},
+			}),
+			/TEMPLATE_PREFLIGHT_FAILED/u,
+		);
+		assert.equal(runs, 1);
+	}
 });
 
 test("native single-Agent publisher checks a pinned mirror against its deployment's release", async (t) => {
