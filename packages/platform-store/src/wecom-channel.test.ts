@@ -3857,6 +3857,25 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 		expect(claim?.textDeltas).toEqual(["答".repeat(5_000), "案".repeat(5_000)]);
 	});
 
+	it("can claim the original result after a fixed revalidation notice for an active target", async () => {
+		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+		const receipt = await accepted("recover_revalidation_notice");
+		await sql`update platform.wecom_receipts set expires_at=now()+interval '20 seconds' where id=${receipt.receiptId}`;
+		const notice = await store.claim();
+		if (notice?.receiptId !== receipt.receiptId)
+			throw new Error("Expected the original receipt");
+		expect(await store.prepareNotice(notice, "window_notice")).toBe("prepared");
+		await store.finish(notice, "unknown");
+		expect(await store.claim()).toBeNull();
+		await completeWecomExecutionFixture(sql, receipt.executionId);
+		const result = await store.claim();
+		expect(result).toMatchObject({
+			receiptId: receipt.receiptId,
+			replyHandle: notice.replyHandle,
+			streamClosed: true,
+			answerReady: true,
+		});
+	});
 	it("defers a claim during temporary unavailability and prepares a fixed notice without a ready Agent", async () => {
 		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
 		const receipt = await accepted("revalidation_notice_sender");

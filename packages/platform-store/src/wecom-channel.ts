@@ -1622,6 +1622,7 @@ export class PostgresWecomChannelV1
 	 */
 	async prepareNotice(
 		claim: WecomDeliveryClaimV1,
+		intent?: "window_notice",
 	): Promise<"prepared" | "changed" | "stale"> {
 		return this.#sql.begin(async (sql) => {
 			const [row] = await sql<{ current: boolean }[]>`select exists (
@@ -1630,7 +1631,9 @@ export class PostgresWecomChannelV1
    ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.delivery_status='claimed' and ${wecomContentOpen(sql)} and r.lease_until>now() and r.stream_status='open' and r.expires_at>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
 			if (!row) return "stale";
 			if (!row.current) return "changed";
-			await sql`update platform.wecom_receipts set delivery_status='sending',lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed'`;
+			await sql`update platform.wecom_receipts set delivery_status='sending',
+				stream_status=case when ${intent === "window_notice"} then 'notice_sending' else stream_status end,
+				lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed'`;
 			await audit(
 				sql,
 				claim.receiptId,

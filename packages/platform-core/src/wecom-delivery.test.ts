@@ -205,6 +205,45 @@ it("records a window notice independently of the later active business answer", 
 		[claim.channelRevision, "final reply"],
 	]);
 });
+it.each([true, false])(
+	"keeps the business final when authorization is unavailable at the stream deadline (answer ready: %s)",
+	async (answerReady) => {
+		const f = fixture();
+		const now = new Date("2030-01-01T00:00:00Z");
+		const useCase = createWecomDeliveryV1({
+			...f,
+			answerReferences,
+			now: () => now,
+		});
+		Object.assign(f.sender, { resolveActiveCapability: async () => true });
+		const nearExpiry = {
+			...claim,
+			answerReady,
+			replyExpiresAt: "2030-01-01T00:00:20Z",
+		};
+		f.store.claim.mockResolvedValueOnce(nearExpiry);
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		await useCase.dispatch();
+		expect(f.store.prepareNotice).toHaveBeenCalledWith(
+			nearExpiry,
+			"window_notice",
+		);
+		expect(f.sender.send.mock.calls[0]?.[0].text).not.toContain("final reply");
+
+		const completed = {
+			...nearExpiry,
+			streamClosed: true,
+			answerReady: true,
+			fence: nearExpiry.fence + 1,
+		};
+		f.store.claim.mockResolvedValueOnce(completed);
+		await useCase.dispatch();
+		expect(
+			f.sender.send.mock.calls.map(([input]) => input.activeChannelRevision),
+		).toEqual([undefined, claim.channelRevision]);
+		expect(f.sender.send.mock.calls[1]?.[0].text).toBe("final reply");
+	},
+);
 it.each(["expired_unaccepted", "unknown", "failed"] as const)(
 	"preserves the outcome of an attempted passive final (%s)",
 	async (outcome) => {

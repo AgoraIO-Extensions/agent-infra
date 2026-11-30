@@ -1047,6 +1047,7 @@ export interface WecomDeliveryStorePortV1 {
 	 */
 	prepareNotice(
 		claim: WecomDeliveryClaimV1,
+		intent?: "window_notice",
 	): Promise<"prepared" | "changed" | "stale">;
 }
 export interface WecomSendPortV1 {
@@ -1401,8 +1402,14 @@ export function createWecomDeliveryV1(dependencies: {
 	 * 附追踪编号）并结束 stream，不静默过期。Store 只按已持久的事实核对回执、连接持有者与修订；
 	 * 复核确认主体禁用、权限撤销或修订变化时仍取消。
 	 */
-	async function deliverRevalidationNotice(claim: WecomDeliveryClaimV1) {
-		const prepared = await dependencies.store.prepareNotice(claim);
+	async function deliverRevalidationNotice(
+		claim: WecomDeliveryClaimV1,
+		activeTarget: boolean,
+	) {
+		const prepared = await dependencies.store.prepareNotice(
+			claim,
+			activeTarget ? "window_notice" : undefined,
+		);
 		if (prepared === "changed") {
 			await dependencies.store.finish(claim, "cancelled");
 			return;
@@ -1445,7 +1452,10 @@ export function createWecomDeliveryV1(dependencies: {
 				!claim.merged &&
 				!claim.supplement;
 			const needsCapability =
-				ownsResult && (closed || claim.answerReady === false);
+				ownsResult &&
+				(closed ||
+					claim.answerReady === false ||
+					expiresAt - clock() <= wecomReplyTimeoutNoticeLeadMsV1);
 			const activeTarget =
 				needsCapability &&
 				(await dependencies.sender
@@ -1477,7 +1487,7 @@ export function createWecomDeliveryV1(dependencies: {
 						claim,
 						Math.min(wecomRevalidationBackoffMsV1(claim.fence), room),
 					);
-				else await deliverRevalidationNotice(claim);
+				else await deliverRevalidationNotice(claim, activeTarget);
 				return true;
 			}
 			if (!sameAuthority(claim, current)) {
