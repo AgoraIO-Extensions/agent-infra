@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
 import { createConnection, createServer, type Socket } from "node:net";
 import {
 	createWecomAuthorizationV1,
@@ -14,8 +15,9 @@ import {
 	wecomChannelIdV1,
 } from "@agent-infra/platform-core";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/agent-configuration.conformance.ts";
+import { createWecomSenderV1 } from "../../wecom/src/reply.ts";
 import { PostgresPlatformAuditQueryV1 } from "./audit.ts";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.ts";
 import { PostgresConversationQueryV1 } from "./conversation-query.ts";
@@ -1011,6 +1013,172 @@ describe("WeCom fixed final route (#4587)", () => {
 		await store.finish(reopened, "sent");
 		expect(await store.maySendContent(reopened)).toBe(false);
 	});
+	it.each(["sent", "unknown"] as const)(
+		"delivers the original application result once over HTTP with final outcome %s",
+		async (outcome) => {
+			await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
+			const senderId = `http_${outcome}`;
+			let instant = Date.now();
+			const deadline = new Date(instant + 20_000);
+			const messageIn: WecomMessageV1 = {
+				...message,
+				kind: "wecom_app",
+				providerId: '["corp-1","42"]',
+				senderId,
+				peerId: senderId,
+				conversationType: "single",
+				eventId: senderId,
+				replyExpiresAt: deadline.toISOString(),
+			};
+			const {
+				agentId,
+				bindingReference,
+				kind,
+				peerId,
+				conversationType,
+				threadId,
+			} = messageIn;
+			const scope = {
+				agentId,
+				bindingReference,
+				kind,
+				senderId,
+				peerId,
+				conversationType,
+				threadId,
+			};
+			const calls: {
+				path: string | undefined;
+				recipient: string;
+				text: string;
+			}[] = [];
+			const server = createHttpServer(async (req, res) => {
+				const chunks: Buffer[] = [];
+				for await (const chunk of req) chunks.push(Buffer.from(chunk));
+				const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+				calls.push({
+					path: req.url,
+					recipient: body.touser,
+					text: body.text.content,
+				});
+				if (calls.length === 2 && outcome === "unknown") {
+					res.destroy();
+					return;
+				}
+				res
+					.writeHead(200, { "Content-Type": "application/json" })
+					.end('{"errcode":0}');
+			});
+			await new Promise<void>((resolve) =>
+				server.listen(0, "127.0.0.1", resolve),
+			);
+			const claimSpy = vi.spyOn(store, "claim");
+			try {
+				const address = server.address();
+				if (!address || typeof address === "string")
+					throw new Error("Expected HTTP fixture");
+				await sql`update platform.agent_configuration_revisions set configuration=${sql.json({ ...configuration, channels: [...configuration.channels, { kind, bindingReference }] })} where agent_id=${agentId} and revision=1`;
+				const received = await channel().receive(messageIn);
+				if (
+					received.outcome !== "accepted" ||
+					!received.receipt.executionId ||
+					!received.receipt.conversationId
+				)
+					throw new Error("Expected execution");
+				const { receiptId, executionId, conversationId } = received.receipt;
+				const now = () => new Date(instant);
+				const sender = createWecomSenderV1({
+					now,
+					resolveConfiguration: async () => ({
+						...scope,
+						applicationId: "42",
+						credentialVersion: "v1",
+						token: "fixture",
+						encodingAesKey: "fixture",
+					}),
+					revealReply: async (handle) => {
+						expect(handle).toBe(messageIn.replyHandle);
+						return {
+							scope,
+							bindingReference,
+							recipientId: senderId,
+							credentialVersion: "v1",
+							expiresAt: deadline.toISOString(),
+						};
+					},
+					getApplicationAccessToken: async () => "fixture",
+					readActiveResultEvidence: async (target) => ({
+						...target,
+						scope,
+						channelRevision: "channels_1",
+						status: "available",
+						evidenceReference: "controlled-protocol",
+						verifiedAt: "2020-01-01",
+						validUntil: "2099-01-01",
+						maxBytes: 20480,
+						perMinute: 5,
+						perHour: 10,
+					}),
+					fetch: (url, init) =>
+						fetch(
+							`http://127.0.0.1:${address.port}${new URL(String(url)).pathname}`,
+							init,
+						),
+				});
+				const delivery = createWecomDeliveryV1({
+					store,
+					sender,
+					authorization: allowedAuthorization,
+					answerReferences: () => [],
+					now,
+				});
+				expect(await delivery.dispatch()).toBe(true);
+				const notice = await claimSpy.mock.results[0]?.value;
+				if (!notice) throw new Error("Expected notice claim");
+				expect(calls).toEqual([
+					{
+						path: "/cgi-bin/message/send",
+						recipient: senderId,
+						text: expect.stringContaining("任务继续处理"),
+					},
+				]);
+				expect(await delivery.dispatch()).toBe(false);
+				instant = deadline.getTime() + 1;
+				const answer = "原任务的最终结果";
+				await sql`insert into platform.conversation_events(event_id,conversation_id,execution_id,adapter_event_key,sequence,conversation_cursor,event_type,event_payload,event_digest,runtime_cursor,occurred_at,source)
+                values(${senderId},${conversationId},${executionId},${senderId},1,1,'text.delta',${sql.json({ type: "text.delta", text: answer })},${"a".repeat(64)},${senderId},now(),'runtime')`;
+				await completeWecomExecutionFixture(sql, executionId);
+				await Promise.all([delivery.dispatch(), delivery.dispatch()]);
+				await store.finish(notice, "sent");
+				expect(await delivery.dispatch()).toBe(false);
+				expect(calls.map((call) => call.text)).toEqual([
+					expect.stringContaining("任务继续处理"),
+					answer,
+				]);
+				expect(calls[1]).toEqual({
+					path: "/cgi-bin/message/send",
+					recipient: senderId,
+					text: answer,
+				});
+				expect(
+					await sql`select execution_id,delivery_status,stream_status,final_route from platform.wecom_receipts where id=${receiptId}`,
+				).toMatchObject([
+					{
+						execution_id: executionId,
+						delivery_status: outcome,
+						stream_status: "notice_sent",
+						final_route: "active",
+					},
+				]);
+			} finally {
+				claimSpy.mockRestore();
+				await new Promise<void>((resolve, reject) =>
+					server.close((error) => (error ? reject(error) : resolve())),
+				);
+				await sql`update platform.agent_configuration_revisions set configuration=${sql.json(configuration)} where agent_id=${agentId} and revision=1`;
+			}
+		},
+	);
 	it("takes over a closed stream only on the original socket binding and fences subsequent content", async () => {
 		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
 		const botId = "fixed-route-provider";
