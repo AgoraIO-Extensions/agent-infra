@@ -6,7 +6,7 @@ import {
 
 import { paseoModelRequest } from "./paseo-model-request.js";
 
-function messages(text: string[], initial = "") {
+function messages(text: string[], initial = "", model = "claude-opus-5") {
 	return [
 		{
 			type: "message_start",
@@ -14,7 +14,7 @@ function messages(text: string[], initial = "") {
 				id: "msg_synthetic",
 				type: "message",
 				role: "assistant",
-				model: "claude-opus-5",
+				model,
 				content: [],
 				stop_reason: null,
 				stop_sequence: null,
@@ -1611,6 +1611,60 @@ it.each(["request", "admission", "credential", "transport", "abort"] as const)(
 		} finally {
 			controller.abort();
 			await request;
+			await transport.close();
+		}
+	},
+);
+
+it.each([
+	["platform-workspace-model", "write", 200],
+	["platform-workspace-model", "apply_patch", 400],
+	["gpt-5.6-sol", "write", 400],
+] as const)(
+	"checks OpenCode workspace request %s / %s",
+	async (model, tool, status) => {
+		const upstream = vi.fn(async (_url, init) => {
+			expect(JSON.parse(init.body)).toMatchObject({
+				model: "gpt-5.6-sol",
+				output_config: { effort: "low" },
+				tools: [{ name: "write" }],
+			});
+			return new Response(messages(["done"], "", "gpt-5.6-sol"), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		const transport = await openRuntimeMessagesTransport({
+			client: "opencode",
+			endpoint: "https://model.example.test",
+			authentication: "bearer",
+			model: "gpt-5.6-sol",
+			clientModel: "platform-workspace-model",
+			effort: "low",
+			credential: "synthetic-model-key",
+			admit: async () => {},
+			permittedClientTools: ["read", "edit", "write"],
+			fetch: upstream,
+		});
+		try {
+			const response = await fetch(
+				`${transport.modelAccess.endpoint}/v1/messages`,
+				{
+					method: "POST",
+					headers: { "x-api-key": transport.modelAccess.credential },
+					body: JSON.stringify({
+						model,
+						output_config: { effort: "low" },
+						thinking: { type: "adaptive" },
+						stream: true,
+						messages: [{ role: "user", content: "Write a report" }],
+						tools: [{ name: tool }],
+					}),
+				},
+			);
+			expect(response.status).toBe(status);
+			await response.text();
+			expect(upstream).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+		} finally {
 			await transport.close();
 		}
 	},
