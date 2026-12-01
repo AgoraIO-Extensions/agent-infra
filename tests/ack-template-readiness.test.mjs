@@ -44,6 +44,18 @@ test("template model config binds the relay credential into the V4 option", asyn
 	assert.match(source, /writeFile\(modelCredentialFile, modelCredential/u);
 });
 
+test("template preflight hashes the runtime module before starting port-forward", async () => {
+	const source = await readFile(script, "utf8");
+	const hash = source.indexOf("const actualModuleHash = run(");
+	const portForward = source.indexOf("const startPortForward = async () =>");
+	assert.notEqual(hash, -1);
+	assert.notEqual(portForward, -1);
+	assert(
+		hash < portForward,
+		"runtime module hash must complete before port-forward starts",
+	);
+});
+
 const baseJob = {
 	schemaVersion: 1,
 	scope: "isolated-template-real-model",
