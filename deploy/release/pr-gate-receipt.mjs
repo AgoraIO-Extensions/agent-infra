@@ -8,8 +8,9 @@ const workflows = [
 ];
 
 export function github(path, options = []) {
-  return JSON.parse(execFileSync("gh", ["api", ...options, "repos/" + (process.env.GITHUB_REPOSITORY ?? "AgoraIO-Extensions/agent-infra") + "/" + path],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+	const output = execFileSync("gh", ["api", ...options, "repos/" + (process.env.GITHUB_REPOSITORY ?? "AgoraIO-Extensions/agent-infra") + "/" + path],
+		{ encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+	return output.trim() ? JSON.parse(output) : undefined;
 }
 
 export function inspectPull(pr, api = github) {

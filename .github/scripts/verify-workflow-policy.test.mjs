@@ -631,6 +631,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["changed plan command", (w) => { plan(w).run += " --verbose"; }],
     ["GitHub Secret", (w) => { plan(w).env.KUBECONFIG_DATA = "${{ secrets.KUBECONFIG }}"; }],
     ["new command", (w) => { w.on.workflow_dispatch.inputs.command.options.push("destroy"); }],
+    ["changed production queue", (w) => { w.concurrency.group = "production-other"; }],
     ["parallel deploys", (w) => { w.jobs.apply.concurrency["cancel-in-progress"] = true; }],
     ["approval on deploy runner", (w) => { w.jobs.approve["runs-on"] = "agent-infra-deploy"; }],
     ["approval with OIDC", (w) => { w.jobs.approve.permissions = {"id-token": "write"}; }],
@@ -671,6 +672,18 @@ test("p1 status accepts only trusted protected main and a read-only executor on 
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.environment = {name: "preview"};
   assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("preview Environment")));
+});
+
+test("production and preview writes share target queues while reads stay run-scoped", async () => {
+  const workflows = await actualWorkflows();
+  assert.deepEqual(workflows["deploy-production.yml"].concurrency, {
+    group: "${{ (inputs.command == 'status' || inputs.command == 'diff' || inputs.command == 'verify') && format('read-production-{0}', github.run_id) || 'deploy-production' }}",
+    "cancel-in-progress": false,
+  });
+  assert.deepEqual(workflows["deploy-preview.yml"].concurrency, {
+    group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}",
+    "cancel-in-progress": false,
+  });
 });
 
 

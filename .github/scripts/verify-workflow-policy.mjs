@@ -207,7 +207,10 @@ function validatePreviewDeployment(errors, preview, writer) {
   };
   const {jobs, ...schedule} = preview ?? {};
   if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}",
-    on: {workflow_dispatch: {inputs}}, permissions: {}}) ||
+    on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
+      group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}",
+      "cancel-in-progress": false,
+    }}) ||
     Object.keys(jobs ?? {}).sort().join() !== "candidate,prepare,status,unavailable,write" ||
     !isDeepStrictEqual(jobs?.write, {
       needs: ["prepare", "candidate"], if: canWrite + preparedCommand(false),
@@ -292,7 +295,10 @@ function validateDeployProduction(errors, workflows) {
       Object.keys(inputs).sort().join() !== "command,helm_commit,revision,version" ||
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback"]) ||
       !sameObject(deploy?.permissions, {}) ||
-      deploy?.concurrency !== undefined ||
+      !sameObject(deploy?.concurrency, {
+        group: "${{ (inputs.command == 'status' || inputs.command == 'diff' || inputs.command == 'verify') && format('read-production-{0}', github.run_id) || 'deploy-production' }}",
+        "cancel-in-progress": false,
+      }) ||
       !sameObject(jobs.plan?.concurrency, {group: "${{ inputs.command == 'accept' && 'deploy-production' || format('read-production-{0}', github.run_id) }}", "cancel-in-progress": false}) ||
       !sameObject(jobs.apply?.concurrency, {group: "deploy-production", "cancel-in-progress": false}) ||
       Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||

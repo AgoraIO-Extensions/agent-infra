@@ -45,15 +45,42 @@ export function matchesDaily(run, sha, repo) {
 		run.display_title === "main | daily-gate | " + sha;
 }
 
-function requireDaily(sha, repo) {
-	const definition = github("actions/workflows/daily-gate.yml");
+const dailyPollAttempts = 60;
+const dailyPollIntervalMs = 5000;
+const waitForDaily = () => execFileSync("sleep", [String(dailyPollIntervalMs / 1000)]);
+const watchDaily = (id, repo) => execFileSync("gh", ["run", "watch", String(id), "--repo", repo, "--interval", "45"], { stdio: "inherit" });
+
+function dailyRuns(definition, api) {
+	const response = api("actions/workflows/" + definition.id + "/runs?branch=main&per_page=100");
+	assert(Array.isArray(response?.workflow_runs), "Daily Gate run listing unavailable");
+	return response.workflow_runs;
+}
+
+export function latestDailyRun(runs, sha, repo, afterId = 0) {
+	return runs.filter(item => item.id > afterId && matchesDaily(item, sha, repo)).sort((a, b) => b.id - a.id)[0];
+}
+
+function discoverDailyRun(definition, sha, repo, api, sleep, afterId) {
+	for (let attempt = 0; attempt < dailyPollAttempts; attempt += 1) {
+		const run = latestDailyRun(dailyRuns(definition, api), sha, repo, afterId);
+		if (run) return run;
+		if (attempt + 1 < dailyPollAttempts) sleep();
+	}
+	return undefined;
+}
+
+export function requireDaily(sha, repo, options = {}) {
+	const api = options.api ?? github;
+	const reader = options.reader ?? previewArtifactReader(process.env, process.env.GH_TOKEN);
+	const sleep = options.sleep ?? waitForDaily;
+	const watch = options.watch ?? watchDaily;
+	const definition = api("actions/workflows/daily-gate.yml");
 	assert.equal(definition.path, dailyFile);
-	const runs = github(`actions/workflows/${definition.id}/runs?branch=main&per_page=100`).workflow_runs;
-	const run = runs.find(item => matchesDaily(item, sha, repo));
-	const reader = previewArtifactReader(process.env, process.env.GH_TOKEN);
+	const runs = dailyRuns(definition, api);
+	const run = latestDailyRun(runs, sha, repo);
 	const artifactFor = item => {
 		const name = `daily-gate-${sha}-${item.run_attempt}`;
-		return github(`actions/runs/${item.id}/artifacts?name=${name}&per_page=2`).artifacts.find(a => a.name === name && !a.expired);
+		return api("actions/runs/" + item.id + "/artifacts?name=" + name + "&per_page=2").artifacts.find(a => a.name === name && !a.expired);
 	};
 	const receiptFor = item => reader.read(item.id, `daily-gate-${sha}-${item.run_attempt}`, "daily.json");
 	// Expired receipts and cancelled attempts can be regenerated for the same SHA.
@@ -61,13 +88,13 @@ function requireDaily(sha, repo) {
 	if (run?.status === "completed" && (run.conclusion === "cancelled" || run.conclusion === "timed_out" ||
 		(run.conclusion === "success" && !artifactFor(run)))) id = undefined;
 	if (!id) {
-		// GitHub returns the new run ID, so another slot's dispatch cannot be mistaken for ours.
-		const result = github(`actions/workflows/${definition.id}/dispatches`, ["-H", "X-GitHub-Api-Version: 2026-03-10", "-f", "ref=main", "-f", "inputs[source_sha]=" + sha]);
-		id = result.workflow_run_id;
+		const result = api("actions/workflows/" + definition.id + "/dispatches", ["-H", "X-GitHub-Api-Version: 2026-03-10", "-f", "ref=main", "-f", "inputs[source_sha]=" + sha]);
+		id = result?.workflow_run_id;
+		if (!Number.isSafeInteger(id) || id <= 0) id = discoverDailyRun(definition, sha, repo, api, sleep, run?.id ?? 0)?.id;
 	}
 	assert(Number.isSafeInteger(id) && id > 0, "Daily Gate run ID unavailable");
-	if (id !== run?.id || run?.status !== "completed") execFileSync("gh", ["run", "watch", String(id), "--repo", repo, "--interval", "45"], { stdio: "inherit" });
-	const finished = github("actions/runs/" + id);
+	if (id !== run?.id || run?.status !== "completed") watch(id, repo);
+	const finished = api("actions/runs/" + id);
 	assert(finished.workflow_id === definition.id && matchesDaily(finished, sha, repo) && finished.status === "completed" && finished.conclusion === "success", "Daily Gate has not passed on this source: " + id);
 	const artifact = artifactFor(finished);
 	assert(artifact, "Daily Gate exact-source receipt missing: " + id);

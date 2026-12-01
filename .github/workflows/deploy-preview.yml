@@ -35,6 +35,9 @@ on:
         description: Type p1 to destroy this slot
         type: string
 permissions: {}
+concurrency:
+  group: ${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}
+  cancel-in-progress: false
 jobs:
   unavailable:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'

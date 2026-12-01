@@ -25,6 +25,9 @@ on:
         type: string
         default: ""
 permissions: {}
+concurrency:
+  group: ${{ (inputs.command == 'status' || inputs.command == 'diff' || inputs.command == 'verify') && format('read-production-{0}', github.run_id) || 'deploy-production' }}
+  cancel-in-progress: false
 jobs:
   plan:
     name: Plan
