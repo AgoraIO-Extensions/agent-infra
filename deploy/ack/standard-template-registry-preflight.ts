@@ -14,7 +14,12 @@ type RegistryBinding = {
 };
 
 // Inspect only the literal deployment bindings. Never execute private configuration modules.
-function moduleBindings(source: string, role: "api" | "worker", imagePullSecretName: string) {
+function moduleBindings(
+	source: string,
+	role: "api" | "worker",
+	imagePullSecretName: string,
+	registryBinding: Pick<RegistryBinding, "endpoint" | "imageReferencePrefix">,
+) {
 	assert(!ts.transpileModule(source, { fileName: "configuration.mjs", compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }, reportDiagnostics: true }).diagnostics?.some((entry) => entry.category === ts.DiagnosticCategory.Error));
 	const file = ts.createSourceFile("configuration.mjs", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 	const declarations = new Map<string, ts.Expression>();
@@ -82,8 +87,11 @@ function moduleBindings(source: string, role: "api" | "worker", imagePullSecretN
 	const registry = property(root, "registry");
 	assert(ts.isObjectLiteralExpression(registry) && !registry.properties.some((entry) => entry.name &&
 		(ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)) && entry.name.text === "standardTemplates"));
-	assert(text(property(registry, "endpoint")) === "https://ghcr.io");
-	assert(text(property(registry, "imageReferencePrefix")) === "ghcr.io");
+	assert(text(property(registry, "endpoint")) === registryBinding.endpoint);
+	assert(
+		text(property(registry, "imageReferencePrefix")) ===
+			registryBinding.imageReferencePrefix,
+	);
 	const templates = property(root, role === "api" ? "templates" : "templateModelBindings");
 	assert(ts.isArrayLiteralExpression(templates));
 	const result = templates.elements.map((entry): Template => {
@@ -255,7 +263,12 @@ export function validateStandardTemplateRegistryDeploymentV1(input: {
 			assert(isDeepStrictEqual(volume.secret.items, [{ key: credentialsSecretRef.key, path: "credentials.json" }]));
 			const mounts = container.volumeMounts?.filter((entry: any) => entry.name === volume.name);
 			assert(mounts?.length === 1 && mounts[0].readOnly === true && !mounts[0].subPath && !mounts[0].subPathExpr && mounts[0].mountPath === "/var/run/agent-infra/standard-template-registry");
-			const bindings = moduleBindings(configurationSource(documents, pod, container, role), role, imagePullSecretName);
+			const bindings = moduleBindings(
+				configurationSource(documents, pod, container, role),
+				role,
+				imagePullSecretName,
+				binding,
+			);
 			assert(bindings.length > 0 && bindings.every((entry) => approved.has(key(entry))));
 			for (const entry of current) assert(bindings.some((binding) => key(entry) === key(binding)));
 			if (role === "worker") for (const entry of requiredRetainedTemplates) assert(bindings.some((binding) => key(entry) === key(binding)));
