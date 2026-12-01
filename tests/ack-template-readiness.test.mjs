@@ -795,9 +795,13 @@ globalThis.fetch = async (url, options) => {
   if (route.endsWith('/events/read')) {
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
-    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed') {
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed' || process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign') {
       fs.appendFileSync(path.join(directory,'terminal-read-count'),'1');
+      const foreign = process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign'
+        ? [{...base,executionId:'foreign-execution',adapterEventKey:'foreign',cursor:'foreign',type:'operation',payload:{kind:'model',phase:'failed',failureCode:'request_rejected',operationRef:'foreign',attemptRef:'foreign'}}]
+        : [];
       return Response.json({schemaVersion:4,hostSessionRef:request.hostSessionRef,executionId:request.executionId,events:[
+        ...foreign,
         {...base,adapterEventKey:'text',cursor:'c1',type:'text',payload:{delta:'PRIVATE-JOURNAL-SENTINEL'}},
         {...base,adapterEventKey:'error',cursor:'c2',type:'error',payload:{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false}},
         {...base,adapterEventKey:'end',cursor:'c3',type:'completed',payload:{status:'failed'}}]});
@@ -1017,6 +1021,17 @@ globalThis.fetch = async (url, options) => {
 			stat(join(terminalOutput, "template-model-preflight.receipt.json")),
 			{ code: "ENOENT" },
 		);
+		const foreignOutput = join(directory, "accepted-failed-foreign-output");
+		const foreignJob = await save(
+			"accepted-failed-foreign-job.json",
+			JSON.stringify({ ...job, outputDirectory: foreignOutput }),
+		);
+		const foreignFailure = run(foreignJob, "accepted-failed-foreign");
+		assert.equal(foreignFailure.status, 1);
+		assert.match(foreignFailure.stderr, /TEMPLATE_REAL_MODEL_PREFLIGHT_FAILED/);
+		await assert.rejects(stat(join(foreignOutput, "terminal-failure.json")), {
+			code: "ENOENT",
+		});
 		for (const outcome of ["unknown", "failed"]) {
 			const input = await save(
 				outcome + "-job.json",

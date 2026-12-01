@@ -265,6 +265,7 @@ async function run() {
 				const replay = await readEvents(null);
 				replayRead = true;
 				for (const event of replay.events) {
+					if (event.executionId !== id) fail();
 					if (event.type === "error") runtimeErrorCode ??= event.payload.code;
 					if (event.type === "operation" && event.payload.kind === "model" &&
 						(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
