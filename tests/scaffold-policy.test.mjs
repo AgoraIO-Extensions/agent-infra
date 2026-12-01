@@ -27,6 +27,35 @@ test("Platform Worker typecheck builds dist-backed workspace dependencies throug
 	);
 });
 
+test("deployment image Dockerfiles use the available Alpine OpenSSL revision", async () => {
+	const paths = [
+		"apps/agents-anywhere-adapter/Dockerfile",
+		"apps/enterprise-directory-sync/Dockerfile",
+		"apps/platform-api/Dockerfile",
+		"apps/platform-worker/Dockerfile",
+		"deploy/images/custom-agent-base/Dockerfile",
+	];
+
+	for (const path of paths) {
+		const dockerfile = await readFile(path, "utf8");
+		assert.doesNotMatch(
+			dockerfile,
+			/lib(?:crypto|ssl)3=3\.5\.9-r1/,
+			`${path} must not use the unavailable Alpine 3.5.9-r1 OpenSSL packages`,
+		);
+		assert.match(
+			dockerfile,
+			/libcrypto3=3\.5\.9-r2/,
+			`${path} must pin libcrypto3 to the available Alpine revision`,
+		);
+		assert.match(
+			dockerfile,
+			/libssl3=3\.5\.9-r2/,
+			`${path} must pin libssl3 to the available Alpine revision`,
+		);
+	}
+});
+
 test("deployment images pin every base image by digest", async () => {
 	for (const [service, path] of dockerfiles) {
 		const dockerfile = await readFile(path, "utf8");
