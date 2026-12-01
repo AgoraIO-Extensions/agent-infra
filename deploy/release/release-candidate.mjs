@@ -60,6 +60,13 @@ function latestDailyRun(runs, sha, repo, afterId = 0) {
 	return runs.filter(item => item.id > afterId && matchesDaily(item, sha, repo)).sort((a, b) => b.id - a.id)[0];
 }
 
+function latestSuccessfulDailyRun(runs, sha, repo, artifactFor) {
+	return runs
+		.filter(item => item.status === "completed" && item.conclusion === "success" && matchesDaily(item, sha, repo))
+		.sort((a, b) => b.id - a.id)
+		.find(item => artifactFor(item));
+}
+
 function discoverDailyRun(definition, sha, repo, api, sleep, afterId) {
 	for (let attempt = 0; attempt < dailyPollAttempts; attempt += 1) {
 		const dispatched = dailyRuns(definition, api).filter(item => item.event === "workflow_dispatch");
@@ -78,11 +85,11 @@ export function requireDaily(sha, repo, options = {}) {
 	const definition = api("actions/workflows/daily-gate.yml");
 	assert.equal(definition.path, dailyFile);
 	const runs = dailyRuns(definition, api);
-	const run = latestDailyRun(runs, sha, repo);
 	const artifactFor = item => {
 		const name = `daily-gate-${sha}-${item.run_attempt}`;
 		return api("actions/runs/" + item.id + "/artifacts?name=" + name + "&per_page=2").artifacts.find(a => a.name === name && !a.expired);
 	};
+	const run = latestSuccessfulDailyRun(runs, sha, repo, artifactFor) ?? latestDailyRun(runs, sha, repo);
 	const receiptFor = item => reader.read(item.id, `daily-gate-${sha}-${item.run_attempt}`, "daily.json");
 	// Expired receipts and cancelled attempts can be regenerated for the same SHA.
 	let id = run?.id;
