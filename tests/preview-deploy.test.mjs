@@ -5,8 +5,10 @@ import {
 	appendFileSync,
 	closeSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -15,6 +17,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import {
+	networkPolicyEnvironment,
 	openPreviewLog,
 	previewCommand,
 	savePreviewLog,
@@ -216,4 +219,34 @@ test("standalone accept selects the deployed p1 without a new branch or build", 
 	const { env, event } = fixture(t);
 	writeFileSync(event, JSON.stringify({ inputs: { command: "accept" } }));
 	assert.deepEqual(previewCommand(env), { command: "accept" });
+});
+
+test("deploy binds both private NetworkPolicy inputs and fails closed", (t) => {
+	const { dir } = fixture(t);
+	const laneRoot = join(dir, "lane");
+	const privateDirectory = join(laneRoot, ".secrets", "p1");
+	mkdirSync(privateDirectory, { recursive: true, mode: 0o700 });
+	const canonicalLaneRoot = realpathSync(laneRoot);
+	assert.throws(
+		() => networkPolicyEnvironment(canonicalLaneRoot),
+		/PREVIEW_NETWORKPOLICY_INPUT_(?:PATH_)?INVALID/u,
+	);
+	const evidence = join(privateDirectory, "evidence.json");
+	const config = join(privateDirectory, "networkpolicy-config.json");
+	writeFileSync(evidence, "fixture-evidence", { mode: 0o600 });
+	writeFileSync(config, "fixture-config", { mode: 0o600 });
+	const environment = networkPolicyEnvironment(canonicalLaneRoot);
+	assert.equal(
+		environment.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE,
+		realpathSync(evidence),
+	);
+	assert.equal(
+		environment.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE,
+		realpathSync(config),
+	);
+	rmSync(config);
+	assert.throws(
+		() => networkPolicyEnvironment(canonicalLaneRoot),
+		/PREVIEW_NETWORKPOLICY_INPUT_INVALID/u,
+	);
 });
