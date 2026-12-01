@@ -102,7 +102,7 @@ test("template preflight waits for RuntimeHost startup before readiness", () => 
 	);
 });
 
-test("template runner rebuilds a dead port-forward child once before any submit intent", async () => {
+test("template runner retries once after a dead forward before submit intent", async () => {
 	const calls = [];
 	const forward = spawn(process.execPath, [
 		"-e",
