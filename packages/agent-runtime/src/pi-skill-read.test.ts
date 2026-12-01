@@ -97,7 +97,7 @@ it("routes Pi's @ reference to the existing published Skill reader using the nor
 	}
 });
 
-it("offers native listing and file edits in the ordinary workspace", async () => {
+it("offers native listing, file search and edits in the ordinary workspace", async () => {
 	const workspace = await realpath(
 		await mkdtemp(join(tmpdir(), "pi-workspace-files-")),
 	);
@@ -118,11 +118,17 @@ it("offers native listing and file edits in the ordinary workspace", async () =>
 			"write",
 			"edit",
 			"ls",
+			"find",
+			"grep",
 		]);
 		const ls = registerTool.mock.calls.find(
 			([tool]) => tool.name === "ls",
 		)?.[0];
 		if (!ls) throw new Error("Missing native ls");
+		const grep = registerTool.mock.calls.find(
+			([tool]) => tool.name === "grep",
+		)?.[0];
+		if (!grep) throw new Error("Missing native grep");
 		await writeFile(join(workspace, "weekly-report.md"), "personal");
 		const list = (path: string) =>
 			ls.execute("list-call", { path }, undefined, undefined, {
@@ -133,6 +139,14 @@ it("offers native listing and file edits in the ordinary workspace", async () =>
 			{ type: "text", text: "weekly-report.md" },
 		]);
 		await expect(list("..")).rejects.toThrow();
+		const searched = await grep.execute(
+			"grep-call",
+			{ pattern: "personal" },
+			undefined,
+			undefined,
+			{ cwd: workspace } as Parameters<typeof grep.execute>[4],
+		);
+		expect(JSON.stringify(searched.content)).toContain("personal");
 	} finally {
 		vi.unstubAllEnvs();
 		await rm(workspace, { recursive: true, force: true });

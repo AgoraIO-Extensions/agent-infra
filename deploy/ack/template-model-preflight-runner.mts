@@ -11,7 +11,7 @@ import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
-import { assertTemplatePreflightPlacement, observedSdkComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
+import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
 import {piContainerResources} from "../../packages/platform-core/src/workload-resource-configuration.ts";
@@ -28,7 +28,8 @@ async function privateFile(path: string) {
 	return readFile(path, "utf8");
 }
 async function run() {
-	if (process.argv.length !== 3) fail();
+	const managedForward = process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
+	if (!managedForward && process.argv.length !== 3) fail();
 	const jobPath = process.argv[2];
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
@@ -54,7 +55,7 @@ async function run() {
 	stage = "ack-pod-image-source-check";
  const kube=(...args: string[])=>execFileSync("kubectl",["--kubeconfig",c.kubeconfig,"-n",c.namespace,...(args[0] === "exec" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args)],{encoding:"utf8"}).trim();
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
-	if (c.computeInstanceId !== undefined && observedSdkComputeInstance(c, pod) !== c.computeInstanceId) fail();
+	if (c.computeInstanceId !== undefined && observedPreflightComputeInstance(c, pod) !== c.computeInstanceId) fail();
 	if (c.trialEciInstanceId !== undefined && observedTrialEciInstance(pod) !== c.trialEciInstanceId) fail();
  if(pod.metadata.labels["agent-infra.validation-scope"]!==c.scope || pod.spec.containers[0].image!==c.imageReference || pod.status.phase!=="Running") fail();
  const inherited = c.codexSessionExecutor !== undefined && c.codexSessionExecutor.placement === undefined && c.placement === undefined;
@@ -66,9 +67,19 @@ async function run() {
 		for (let attempt = 0; attempt < 5; attempt++) {
 			const localBefore = Date.now();
 			const started = performance.now();
-			const health = await fetch(new URL("/healthz", origin), {
-				redirect: "error", cache: "no-store", signal,
-			});
+			let health: Response | undefined;
+			for (let healthAttempt = 0; healthAttempt < 5; healthAttempt++) {
+				try {
+					health = await fetch(new URL("/healthz", origin), {
+						redirect: "error", cache: "no-store", signal,
+					});
+					break;
+				} catch (error) {
+					if (signal.aborted || healthAttempt === 4) throw error;
+					await delay(250, undefined, { signal });
+				}
+			}
+			if (!health) fail();
 			const hostSecond = Date.parse(health.headers.get("date") ?? "");
 			await health.body?.cancel();
 			const localAfter = Date.now();
@@ -122,6 +133,16 @@ async function run() {
 		const actualBinding = pod.spec.containers[0].env.find((entry:any)=>entry.name === CODEX_SESSION_EXECUTOR_BINDING_ENV)?.value;
 		if (actualBinding !== JSON.stringify(executorBinding) || pod.spec.containers[0].env.find((entry:any)=>entry.name === "AGENT_INFRA_RUNTIME_ISOLATION_MODE")?.value !== "session-executor") fail();
 	} else if (c.runtimeDataDirectory !== undefined || c.containerName.startsWith("sandbox-")) fail();
+	if (managedForward) {
+		// The parent owns the tunnel. A kubectl exec hash check can interrupt an already-open forward.
+		await new Promise<void>((resolve, reject) => {
+			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
+			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
+			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
+			process.send({ podUid: pod.metadata.uid }, (error: Error | null) => { if (error) reject(error); });
+		});
+		process.disconnect();
+	}
 	stage = "signer-load";
 
 	const signing = {

@@ -1547,9 +1547,12 @@ export async function openCodexModelTransport(
 			reject(response, 403);
 			return;
 		}
+		const clientRequestId = request.headers["x-client-request-id"];
 		const nativeTurn =
-			nativeTurnFromHeaders(metadata, request.headers["x-client-request-id"]) ??
-			(sessionSelection
+			nativeTurnFromHeaders(metadata, clientRequestId) ??
+			(sessionSelection &&
+			request.headers["x-codex-turn-metadata"] === undefined &&
+			clientRequestId === undefined
 				? { threadId: "paseo-sdk", turnId: randomUUID() }
 				: undefined);
 		if (!nativeTurn) {

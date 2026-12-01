@@ -115,7 +115,14 @@ export function createAgentsAnywhereAdapter(
 								ref: runtime.runtimeId,
 								displayName: runtime.name,
 								status,
-								capabilities: executable ? ["execute" as const] : [],
+								capabilities: executable
+									? (runtime.capabilities?.["session.send_message"] ??
+											runtime.capabilities?.startTurn) &&
+										config.operationDirectory &&
+										native.link.projects?.[device.id]
+										? ["execute" as const, "resume" as const]
+										: ["execute" as const]
+									: [],
 							};
 						}),
 					};

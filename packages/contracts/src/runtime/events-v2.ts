@@ -139,6 +139,7 @@ export const RuntimeOperationFactV2Schema = z.discriminatedUnion("kind", [
 						"Glob",
 						"Grep",
 						"List",
+						"Find",
 						"TodoWrite",
 						"Skill",
 						"shell",

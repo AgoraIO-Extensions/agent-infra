@@ -6,7 +6,7 @@ import {
 
 import { paseoModelRequest } from "./paseo-model-request.js";
 
-function messages(text: string[], initial = "") {
+function messages(text: string[], initial = "", model = "claude-opus-5") {
 	return [
 		{
 			type: "message_start",
@@ -14,7 +14,7 @@ function messages(text: string[], initial = "") {
 				id: "msg_synthetic",
 				type: "message",
 				role: "assistant",
-				model: "claude-opus-5",
+				model,
 				content: [],
 				stop_reason: null,
 				stop_sequence: null,
@@ -1616,6 +1616,60 @@ it.each(["request", "admission", "credential", "transport", "abort"] as const)(
 	},
 );
 
+it.each([
+	["platform-workspace-model", "write", 200],
+	["platform-workspace-model", "apply_patch", 400],
+	["gpt-5.6-sol", "write", 400],
+] as const)(
+	"checks OpenCode workspace request %s / %s",
+	async (model, tool, status) => {
+		const upstream = vi.fn(async (_url, init) => {
+			expect(JSON.parse(init.body)).toMatchObject({
+				model: "gpt-5.6-sol",
+				output_config: { effort: "low" },
+				tools: [{ name: "write" }],
+			});
+			return new Response(messages(["done"], "", "gpt-5.6-sol"), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		const transport = await openRuntimeMessagesTransport({
+			client: "opencode",
+			endpoint: "https://model.example.test",
+			authentication: "bearer",
+			model: "gpt-5.6-sol",
+			clientModel: "platform-workspace-model",
+			effort: "low",
+			credential: "synthetic-model-key",
+			admit: async () => {},
+			permittedClientTools: ["read", "edit", "write"],
+			fetch: upstream,
+		});
+		try {
+			const response = await fetch(
+				`${transport.modelAccess.endpoint}/v1/messages`,
+				{
+					method: "POST",
+					headers: { "x-api-key": transport.modelAccess.credential },
+					body: JSON.stringify({
+						model,
+						output_config: { effort: "low" },
+						thinking: { type: "adaptive" },
+						stream: true,
+						messages: [{ role: "user", content: "Write a report" }],
+						tools: [{ name: tool }],
+					}),
+				},
+			);
+			expect(response.status).toBe(status);
+			await response.text();
+			expect(upstream).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+		} finally {
+			await transport.close();
+		}
+	},
+);
+
 it("refuses a tool-bearing request from a text-only SDK session before model authorization", async () => {
 	const authorize = vi.fn(async () => "synthetic-credential");
 	const upstream = vi.fn(async () => new Response("", { status: 503 }));
@@ -1712,7 +1766,62 @@ it("marks a Paseo turn unknown when its model request loses the upstream respons
 	}
 });
 
+it.each([true, false])(
+	"routes workspace commits only with the OpenCode mutation binding (%s)",
+	async (bound) => {
+		const committed: string[] = [];
+		const commitMutation = async (
+			id: string,
+			bytes: AsyncIterable<Uint8Array>,
+		) => {
+			const chunks = [];
+			for await (const chunk of bytes) chunks.push(chunk);
+			committed.push(id, Buffer.concat(chunks).toString());
+		};
+		const transport = await openRuntimeMessagesTransport({
+			client: "opencode",
+			model: "claude-opus-5",
+			effort: "high",
+			endpoint: "https://model.example.test",
+			authentication: "bearer",
+			credential: "synthetic-credential",
+			admit: async () => {},
+			openCodeSkills: {
+				folders: [],
+				verifySources: vi.fn(),
+				revalidate: vi.fn(),
+				...(bound ? { commitMutation } : {}),
+			},
+		});
+		try {
+			const response = await fetch(
+				transport.modelAccess.endpoint + "/opencode/workspace-commit",
+				{
+					method: "POST",
+					headers: {
+						"x-api-key": transport.modelAccess.credential,
+						"x-agent-infra-tool-call": "call%2F1",
+					},
+					body: "updated",
+				},
+			);
+			await response.arrayBuffer();
+			expect(response.ok).toBe(bound);
+			if (bound) expect(response.status).toBe(204);
+			expect(committed).toEqual(bound ? ["call/1", "updated"] : []);
+		} finally {
+			await transport.close();
+		}
+	},
+);
+
 it.each([
+	...([true, false] as const).map((mutations) => ({
+		tools: [{ name: "edit" }, { name: "read" }, { name: "write" }],
+		tool_choice: { type: "auto" },
+		mutations,
+		sent: mutations,
+	})),
 	{
 		tools: [{ name: "read" }, { name: "browser_browser_observe" }],
 		tool_choice: { type: "auto" },
@@ -1737,7 +1846,8 @@ it.each([
 	{ tools: [{ name: "bash" }], tool_choice: { type: "auto" }, sent: false },
 ])(
 	"checks OpenCode's scoped native tool list and selection before model access %#",
-	async ({ tools, tool_choice, sent }) => {
+	async (scenario) => {
+		const { tools, tool_choice, sent } = scenario;
 		const resolveCredential = vi.fn(async () => "synthetic-credential");
 		const upstream = vi.fn(async () => new Response("", { status: 400 }));
 		const transport = await openRuntimeMessagesTransport({
@@ -1750,6 +1860,9 @@ it.each([
 			permittedClientTools: ["browser_browser_observe"],
 			openCodeSkills: {
 				folders: ["weekly-report"],
+				...("mutations" in scenario && scenario.mutations
+					? { commitMutation: vi.fn() }
+					: {}),
 				verifySources: vi.fn(),
 				revalidate: vi.fn(),
 			},

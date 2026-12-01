@@ -140,6 +140,8 @@ export function openCodeNativeSkillPrompt(name: string, parameters: string) {
 
 export interface OpenCodeRuntimeOptions {
 	readonly paseoCompanion?: true;
+	/** Worker-attested owner of the Companion's private conversation workspace. */
+	readonly workspaceScope?: string;
 	/** Worker-attested Session owning the single read-only project file. */
 	readonly deploymentInstructions?: Readonly<{ scope: string; root?: string }>;
 	readonly browserCapability?:

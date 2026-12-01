@@ -65,6 +65,8 @@ function fixture(
 		replyExecution?: string;
 		answer?: string;
 		lookupStatus?: number;
+		previous?: boolean;
+		unsentExecution?: string;
 		workspace?: Workspace;
 		resultWorkspace?: Workspace;
 	} = {},
@@ -74,13 +76,26 @@ function fixture(
 	let reserved = false;
 	const store = {
 		personalExecutionReceipt: vi.fn(async () =>
-			sessionRef ? ("accepted" as const) : ("unconfirmed" as const),
+			sessionRef
+				? ("accepted" as const)
+				: reserved && options.previous
+					? ("continuation" as const)
+					: ("unconfirmed" as const),
 		),
 		personalExecutionBinding: vi.fn(async () => binding),
 		reservePersonalRuntimeSubmit: vi.fn(async () => {
 			const firstSubmit = !reserved;
 			reserved = true;
 			return {
+				...(options.previous
+					? {
+							previous: {
+								executionId: "previous",
+								sessionRef: "provider-session",
+								workspaceCwd: "/original",
+							},
+						}
+					: {}),
 				firstSubmit,
 				sessionRef,
 				workspaceCwd,
@@ -122,7 +137,9 @@ function fixture(
 											ref: "runtime",
 											displayName: "Runtime",
 											status: "available",
-											capabilities: ["execute"],
+											capabilities: options.previous
+												? ["execute", "resume"]
+												: ["execute"],
 										},
 									],
 								},
@@ -138,6 +155,13 @@ function fixture(
 				workspace: options.workspace ?? { status: "unverified" },
 			};
 		}
+		if (path === "/v1/executions/result" && options.unsentExecution)
+			return {
+				...context,
+				executionId: options.unsentExecution,
+				previousExecutionId: "previous",
+				status: "continuation_not_sent",
+			};
 		if (path === "/v1/executions/result" && options.lookupStatus)
 			throw new ExternalServiceHttpError(options.lookupStatus);
 		if (path === "/v1/executions/result")
@@ -300,6 +324,37 @@ describe("personal Runtime dispatch", () => {
 			expect(f.persist).not.toHaveBeenCalled();
 		},
 	);
+	it.each([401, 403])(
+		"reconciles a continuation after HTTP %s and resubmits only with its unsent proof",
+		async (submitStatus) => {
+			const options = {
+				previous: true,
+				submitStatus,
+				lookupStatus: 404,
+				unsentExecution: "",
+				workspace: { status: "verified" as const, cwd: "/original" },
+			};
+			const f = fixture(options);
+			const lookup = { ...claim, executionStatus: "unknown" as const };
+			expect(await f.run(claim, signal)).toBe("continuation_unknown");
+			expect(await f.run(lookup, signal)).toBe("continuation_unknown");
+			expect(
+				f.get.mock.calls.filter(([p]) => p === "/v1/executions"),
+			).toHaveLength(1);
+			options.unsentExecution = claim.executionId;
+			options.submitStatus = 0;
+			expect(await f.run(lookup, signal)).toBe("running");
+			const submissions = f.get.mock.calls.filter(
+				([p]) => p === "/v1/executions",
+			);
+			expect(submissions).toHaveLength(2);
+			expect(submissions[1]).toEqual(submissions[0]);
+			expect(submissions[1]?.[1]).toMatchObject({
+				previousExecutionId: "previous",
+				executionId: claim.executionId,
+			});
+		},
+	);
 	it("retains unknown when the supplier cannot find the original operation", async () => {
 		const f = fixture({ loseReceipt: true, lookupStatus: 404 });
 		expect(await f.run(claim, signal)).toBe("unknown");
@@ -395,6 +450,32 @@ describe("personal Runtime dispatch", () => {
 		expect(new Set(chunks.map(({ key }) => key)).size).toBe(chunks.length);
 	});
 });
+
+it.each([true, false])(
+	"retries the same body only on a bound proof that the continuation was never sent: %s",
+	async (matches) => {
+		const options = {
+			previous: true,
+			loseReceipt: true,
+			unsentExecution: matches ? claim.executionId : "unrelated",
+		};
+		const f = fixture(options);
+		expect(await f.run(claim, signal)).toBe("continuation_unknown");
+		options.loseReceipt = false;
+		expect(await f.run({ ...claim, executionStatus: "unknown" }, signal)).toBe(
+			matches ? "running" : "continuation_unknown",
+		);
+		const writes = f.get.mock.calls.filter(
+			([path]) => path === "/v1/executions",
+		);
+		expect(writes).toHaveLength(matches ? 2 : 1);
+		expect(writes[0]?.[1]).toMatchObject({
+			executionId: claim.executionId,
+			previousExecutionId: "previous",
+		});
+		if (matches) expect(writes[1]).toEqual(writes[0]);
+	},
+);
 
 it("reconciles an already-sent original turn while an earlier stop request is pending", async () => {
 	const f = fixture({ loseReceipt: true });

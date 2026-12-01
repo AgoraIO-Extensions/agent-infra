@@ -151,10 +151,11 @@ export function piPaseoWorkspaceReadFacts(
 			if (
 				!turnId ||
 				!item.callId ||
-				!["read", "write", "edit", "ls"].includes(item.name)
+				!["read", "write", "edit", "ls", "find"].includes(item.name)
 			)
 				return;
-			const detailType = item.name === "ls" ? "search" : item.name;
+			const detailType =
+				item.name === "ls" || item.name === "find" ? "search" : item.name;
 			if (item.detail.type !== detailType && item.detail.type !== "unknown")
 				return;
 			if (

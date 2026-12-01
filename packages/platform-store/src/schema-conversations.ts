@@ -176,6 +176,7 @@ export const conversationExecutions = platformSchema.table(
 		personalSessionRef: text("personal_session_ref"),
 		personalWorkspaceRef: text("personal_workspace_ref"),
 		managedRuntimeTarget: jsonb("managed_runtime_target"),
+		personalPreviousExecutionId: text("personal_previous_execution_id"),
 	},
 	(table) => [
 		foreignKey({

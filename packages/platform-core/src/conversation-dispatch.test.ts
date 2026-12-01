@@ -800,6 +800,32 @@ describe("personal Runtime dispatch", () => {
 		expect(store.errorCode).toBe("RUNTIME_RECOVERY_TIMEOUT");
 		expect(store.outboxStatus).toBe("failed");
 	});
+	it("keeps the original continuation claim recoverable past the first-submit budget", async () => {
+		const store = new MemoryDispatchStore(
+			claim({ executionStatus: "unknown", recoveryElapsedMs: 10_001 }),
+		);
+		const h = setup({ store });
+		const route = vi
+			.fn<() => Promise<"continuation_unknown" | "completed">>()
+			.mockResolvedValueOnce("continuation_unknown")
+			.mockResolvedValueOnce("completed");
+		const run = createConversationDispatchUseCaseV1(
+			{
+				store,
+				runtimeHost: h.runtimeHost,
+				events: h.events,
+				authorization: authorization(),
+				personalRuntime: route,
+			},
+			{ retryDelayMs: 0, recoveryBudgetMs: 10_000 },
+		);
+		expect(await dispatch(run)).toMatchObject({
+			outcome: "unknown",
+			retryScheduled: true,
+			errorCode: "PERSONAL_RUNTIME_ACCEPTANCE_UNKNOWN",
+		});
+		expect(await dispatch(run)).toMatchObject({ outcome: "accepted" });
+	});
 	it.each([
 		["completed", "accepted"],
 		["denied", "rejected"],

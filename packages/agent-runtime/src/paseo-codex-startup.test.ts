@@ -208,6 +208,7 @@ it.each([
 	"hooks.json",
 	"auth.json",
 	"workspace/.codex",
+	"skills",
 	"linked-config",
 ])(
 	"rejects persisted SDK trial startup input %s before provider launch",
@@ -225,6 +226,22 @@ it.each([
 	},
 );
 
+it("rejects a custom skill tree even with the embedded cache marker", async () => {
+	const root = await realpath(
+		await mkdtemp(join(tmpdir(), "codex-trial-cache-")),
+	);
+	roots.push(root);
+	const cwd = join(root, "workspace");
+	await mkdir(cwd);
+	const cache = join(root, "skills", ".system");
+	await mkdir(cache, { recursive: true });
+	await writeFile(join(cache, ".codex-system-skills.marker"), "synthetic");
+	await writeFile(join(cache, "SKILL.md"), "synthetic skill");
+	await expect(pod.assertTextOnlyCodexStartup(root, cwd)).rejects.toThrow(
+		"RUNTIME_NATIVE_SESSION_UNAVAILABLE",
+	);
+});
+
 it("gives the formal Codex SDK its fixed model policy and published AGENTS.md fallback", async () => {
 	const root = await mkdtemp(join(tmpdir(), "codex-project-view-"));
 	roots.push(root);
@@ -241,7 +258,11 @@ it("gives the formal Codex SDK its fixed model policy and published AGENTS.md fa
 	});
 	expect(config.project_doc_fallback_filenames).toEqual([entry]);
 	const textConfig = await pod.codexPodConfig(true, root);
-	expect(textConfig).toMatchObject({ "features.memories": false });
+	expect(textConfig).toMatchObject({
+		"features.memories": false,
+		"skills.bundled.enabled": false,
+	});
+	expect(Object.keys(config)).not.toContain("skills.bundled.enabled");
 	expect(textConfig).not.toHaveProperty("project_doc_fallback_filenames");
 	expect(Object.keys(textConfig)).not.toContain("features.shell_snapshot_v2");
 	expect(Object.keys(textConfig)).not.toContain(

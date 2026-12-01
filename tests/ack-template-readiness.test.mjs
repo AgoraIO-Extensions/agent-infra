@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	lstat,
@@ -15,12 +15,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 
 const {
 	projectPodStartupReceipt,
+	preflightLocalPort,
+	runTemplateRunnerWithPortForwardRecovery,
 	validateTemplatePreflightJob,
 	renderTemplatePreflightPod,
 	observeTemplatePreflightLayout,
@@ -40,6 +43,7 @@ test("template model config binds the relay credential into the V4 option", asyn
 	assert.match(source, /modelCredentialFile/);
 	assert.match(source, /writeFile\(modelCredentialFile, modelCredential/u);
 });
+
 const baseJob = {
 	schemaVersion: 1,
 	scope: "isolated-template-real-model",
@@ -66,6 +70,103 @@ const baseJob = {
 	expectedResourceLimits: { cpu: "1", memory: "2Gi" },
 	placement: { nodeSelector: { type: "virtual-kubelet" } },
 };
+
+test("template preflight waits for RuntimeHost startup before readiness", () => {
+	const { pod } = renderTemplatePreflightPod({
+		job: baseJob,
+		owner: "claude-healthz-test",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	assert.deepEqual(pod.spec.containers[0].startupProbe, {
+		httpGet: { path: "/healthz", port: 3003 },
+		failureThreshold: 181,
+		periodSeconds: 5,
+	});
+	assert.deepEqual(pod.spec.containers[0].readinessProbe, {
+		httpGet: { path: "/healthz", port: 3003 },
+		initialDelaySeconds: 2,
+		periodSeconds: 3,
+	});
+	const shortWindow = renderTemplatePreflightPod({
+		job: { ...baseJob, podReadyTimeoutSeconds: 60 },
+		owner: "claude-healthz-short",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	assert.equal(
+		shortWindow.pod.spec.containers[0].startupProbe.failureThreshold,
+		13,
+	);
+});
+
+test("template runner retries once after a dead forward before submit intent", async () => {
+	const calls = [];
+	const forward = spawn(process.execPath, [
+		"-e",
+		"setTimeout(() => process.exit(1), 10)",
+	]);
+	const forwardState = { failed: false };
+	forward.once("error", () => {
+		forwardState.failed = true;
+	});
+	forward.once("exit", () => {
+		forwardState.failed = true;
+	});
+	await new Promise((resolve) => forward.once("exit", resolve));
+	let runnerStarts = 0;
+	await runTemplateRunnerWithPortForwardRecovery({
+		run: async () => {
+			runnerStarts++;
+			calls.push("run");
+			return runnerStarts === 1 ? 1 : 0;
+		},
+		canRetry: () => forwardState.failed,
+		hasSubmitted: async () => false,
+	});
+	assert.deepEqual(calls, ["run", "run"]);
+	assert.equal(runnerStarts, 2);
+});
+
+test("template runner never retries after a live forward or submitted intent", async () => {
+	for (const [canRetry, hasSubmitted] of [
+		[false, false],
+		[true, true],
+	]) {
+		let runs = 0;
+		await assert.rejects(
+			runTemplateRunnerWithPortForwardRecovery({
+				run: async () => {
+					runs++;
+					return 1;
+				},
+				canRetry: () => canRetry,
+				hasSubmitted: async () => hasSubmitted,
+			}),
+			/TEMPLATE_PREFLIGHT_FAILED/u,
+		);
+		assert.equal(runs, 1);
+	}
+});
+
+test("template runner stops when submit intent cannot be inspected", async () => {
+	let runs = 0;
+	await assert.rejects(
+		runTemplateRunnerWithPortForwardRecovery({
+			run: async () => {
+				runs++;
+				return 1;
+			},
+			canRetry: () => true,
+			hasSubmitted: async () => {
+				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			},
+		}),
+	);
+	assert.equal(runs, 1);
+});
 
 test("native single-Agent publisher checks a pinned mirror against its deployment's release", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "single-agent-mirror-"));
@@ -434,6 +535,77 @@ test("Pi SDK preflight selects the same transport as its session Pod and keeps t
 	);
 });
 
+test("ECI template preflight pins a source-bound ImageCache and disables cold pulls", () => {
+	const job = validateTemplatePreflightJob({
+		...baseJob,
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		transport: "paseo-sdk-pod",
+		imageReference: `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${baseJob.imageDigest}`,
+		resourceProfileRef: "codex-sdk-test",
+		storageSize: "20Gi",
+		storageClassName: "disk",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+		imageCacheId: "imc-test123",
+	});
+	const { pod } = renderTemplatePreflightPod({
+		job,
+		owner: "cache-test",
+		publicKey: "public",
+		modelConfig: "{}",
+		serviceToken: "test",
+	});
+	assert.equal(
+		pod.metadata.annotations["k8s.aliyun.com/eci-imc-id"],
+		"imc-test123",
+	);
+	assert.equal(
+		pod.metadata.annotations["k8s.aliyun.com/imc-perfect-match"],
+		"true",
+	);
+	assert.equal(
+		pod.metadata.annotations["k8s.aliyun.com/eci-auto-imc"],
+		"false",
+	);
+	assert.deepEqual(
+		[...(pod.spec.initContainers ?? []), ...pod.spec.containers].map(
+			(container) => container.imagePullPolicy,
+		),
+		["Never", "Never"],
+	);
+});
+
+test("template preflight cache selection is source and image bound", () => {
+	const imageReference = baseJob.imageReference;
+	const receipt = {
+		schemaVersion: 1,
+		kind: "ack-image-cache",
+		status: "ready",
+		sourceSha: baseJob.sourceCommit,
+		platform: "linux/amd64",
+		caches: [{ id: "imc-test123", images: [imageReference] }],
+	};
+	assert.equal(
+		cacheIdForTemplatePreflight(receipt, baseJob.sourceCommit, imageReference),
+		"imc-test123",
+	);
+	assert.throws(
+		() => cacheIdForTemplatePreflight(receipt, "b".repeat(40), imageReference),
+		/PREFLIGHT_CACHE_SOURCE_MISMATCH/u,
+	);
+	assert.throws(
+		() =>
+			cacheIdForTemplatePreflight(
+				receipt,
+				baseJob.sourceCommit,
+				`registry.example.test/runtime@sha256:${"c".repeat(64)}`,
+			),
+		/PREFLIGHT_CACHE_NOT_READY/u,
+	);
+});
+
 test("Codex SDK runner produces receipts from the original Codex Paseo journal after a V1 reply", () =>
 	verifySdkRunner("codex"));
 test("Pi SDK runner signs its attested conversation and reads the original Pi journal", () =>
@@ -543,6 +715,8 @@ const monotonicNow = performance.now.bind(performance);
 Object.defineProperty(performance, 'now', { value: () => monotonicNow() + elapsedInTransit });
 let renewed = false;
 let observedHostSecond;
+let healthFailures = 0;
+let healthSuccesses = 0;
 Date.now = () => originalNow() + elapsedDuringSubmit;
 childProcess.execFileSync = (command, args, options) => {
   if (command !== 'kubectl') throw new Error('UNEXPECTED_COMMAND');
@@ -565,8 +739,11 @@ globalThis.fetch = async (url, options) => {
   if (route === '/healthz') {
     if (options.redirect !== 'error' || options.headers?.authorization || options.body) throw new Error('UNEXPECTED_HEALTH_REQUEST');
     const outcome = process.env.ACK_SDK_FIXTURE_OUTCOME;
+    if (outcome === 'transient-health' && healthFailures++ === 0) throw new TypeError('fetch failed');
+    if (outcome === 'transient-clock-budget' && healthFailures++ === 0) throw new TypeError('fetch failed');
     let hostNow = Date.now();
-    if (outcome === 'completed' && observedHostSecond === undefined) hostNow -= 1000;
+    if (['completed', 'transient-health'].includes(outcome) && observedHostSecond === undefined) hostNow -= 1000;
+    if (outcome === 'transient-clock-budget' && healthSuccesses++ < 5) hostNow -= 1000;
     if (outcome === 'expired-clock') hostNow += 60000;
     if (outcome === 'delayed-clock') {
       hostNow += 2000;
@@ -611,7 +788,7 @@ globalThis.fetch = async (url, options) => {
   if (route.endsWith('/events/read')) {
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
-    if (process.env.ACK_SDK_FIXTURE_OUTCOME !== 'completed') {
+    if (!['completed', 'transient-health', 'transient-clock-budget'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
         failureCode: 'response_incomplete', durationMs: 37,
         model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
@@ -655,6 +832,38 @@ globalThis.fetch = async (url, options) => {
 			);
 		const result = run(jobFile, "completed");
 		assert.equal(result.status, 0, result.stdout + result.stderr);
+		const transientOutput = join(directory, "transient-health-output");
+		const transientJob = await save(
+			"transient-health-job.json",
+			JSON.stringify({ ...job, outputDirectory: transientOutput }),
+		);
+		const transient = run(transientJob, "transient-health");
+		assert.equal(transient.status, 0, transient.stdout + transient.stderr);
+		assert.equal(
+			JSON.parse(
+				await readFile(
+					join(transientOutput, "template-model-preflight.receipt.json"),
+				),
+			).replyMatched,
+			true,
+		);
+		const transientClockBudgetOutput = join(
+			directory,
+			"transient-clock-budget-output",
+		);
+		const transientClockBudgetJob = await save(
+			"transient-clock-budget-job.json",
+			JSON.stringify({ ...job, outputDirectory: transientClockBudgetOutput }),
+		);
+		const transientClockBudget = run(
+			transientClockBudgetJob,
+			"transient-clock-budget",
+		);
+		assert.equal(
+			transientClockBudget.status,
+			0,
+			transientClockBudget.stdout + transientClockBudget.stderr,
+		);
 		for (const outcome of ["expired-clock", "delayed-clock"]) {
 			const output = join(directory, outcome);
 			const clockJob = await save(
@@ -745,6 +954,10 @@ globalThis.fetch = async (url, options) => {
 				.split("\n")
 				.map(JSON.parse),
 			[
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
+				`/var/lib/agent-runtime/${journalDirectory}`,
 				`/var/lib/agent-runtime/${journalDirectory}`,
 				`/var/lib/agent-runtime/${journalDirectory}`,
 			],
@@ -1296,6 +1509,13 @@ test("template readiness budget defaults and bounds are validated without changi
 		);
 });
 
+test("template preflight accepts only an explicit local forwarding port in its reserved range", () => {
+	assert.equal(preflightLocalPort("35000"), 35000);
+	assert.equal(preflightLocalPort("35999"), 35999);
+	for (const value of ["34999", "36000", "35000.5", "port", null, true])
+		assert.throws(() => preflightLocalPort(value), /PREFLIGHT_PORT_INVALID/u);
+});
+
 for (const scenario of [
 	"default-wait-failed",
 	"custom-wait-failed",
@@ -1303,6 +1523,7 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-hash-mismatch",
 	"ready-events-unavailable",
 	"ready-events-other-pod",
 	"invalid-budget",
@@ -1362,12 +1583,31 @@ if(args.includes('wait')){if(scenario.startsWith('ready-'))process.exit(0);conso
 if(args.includes('events')){if(scenario==='ready-events-unavailable'){console.error(secret);process.exit(1);}console.log(JSON.stringify({items:scenario==='ready-events-other-pod'?[{involvedObject:{kind:'Pod',uid:'other-pod'},type:'Normal',reason:'Pulled',message:secret}]:[]}));process.exit(0);}
 if(args.includes('get')){
  if(scenario==='readback-failed'){console.error(secret);process.exit(1);}
- const pod=JSON.parse(fs.readFileSync(state));pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
+ const pod=JSON.parse(fs.readFileSync(state));pod.spec.nodeName='virtual-kubelet-test';pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
  if(scenario==='identity-drift')pod.metadata.labels['agent-infra.validation-owner']='different-owner';
  console.log(JSON.stringify(pod));process.exit(0);
 }
-if(args.includes('port-forward')){console.error(secret);process.exit(1);}
+if(args.includes('exec')){
+ const checked=fs.existsSync(state+'.hashed');
+ fs.writeFileSync(state+'.hashed','yes');
+ console.log((scenario==='ready-hash-mismatch' && checked ? 'd' : 'c').repeat(64));
+ process.exit(0);
+}
+if(args.includes('port-forward')){
+ if(scenario!=='ready-continues'){console.error(secret);process.exit(1);}
+ const port=Number(args.at(-1).split(':')[0]);
+ const retry=fs.existsSync(state+'.forwarded');
+ fs.writeFileSync(state+'.forwarded','yes');
+ let requests=0;
+ require('node:http').createServer((req,res)=>{
+  fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
+  if(!retry && ++requests===2)process.exit(1);
+  res.writeHead(req.method==='POST'?503:200,{'content-type':'application/json'});
+  res.end('{}');
+ }).listen(port,'127.0.0.1');
+}
+
 `,
 			{ mode: 0o700 },
 		);
@@ -1410,7 +1650,40 @@ if(args.includes('port-forward')){console.error(secret);process.exit(1);}
 		]);
 		const receiptFile = join(output, "pod-readiness-failure.json");
 		if (scenario.startsWith("ready-")) {
-			assert(calls.some((args) => args.includes("port-forward")));
+			const ordered = calls.flatMap((args) => {
+				if (args.includes("exec")) {
+					assert(args.includes("runtime") && args.includes(pod.metadata.name));
+					return ["hash"];
+				}
+				if (args.includes("port-forward")) {
+					assert(args.includes(`pod/${pod.metadata.name}`));
+					return ["forward"];
+				}
+				if (args[0] === "GET" || args[0] === "POST") return [args[0]];
+				return [];
+			});
+			if (scenario === "ready-continues") {
+				assert.deepEqual(ordered.slice(0, 8), [
+					"hash",
+					"hash",
+					"forward",
+					"GET",
+					"GET",
+					"hash",
+					"forward",
+					"GET",
+				]);
+				assert.equal(ordered.at(-1), "POST");
+				assert.equal(
+					ordered.filter((operation) => operation === "POST").length,
+					1,
+				);
+				await stat(join(output, "submit-intent.json"));
+			} else if (scenario === "ready-hash-mismatch") {
+				assert.deepEqual(ordered, ["hash", "hash"]);
+			} else {
+				assert.deepEqual(ordered, ["hash", "hash", "forward"]);
+			}
 			const startup = JSON.parse(
 				await readFile(join(output, "pod-startup.receipt.json"), "utf8"),
 			);
@@ -2816,7 +3089,9 @@ test("normal virtual Codex SDK measurements bind both compute backends to provid
 	const eci = { "k8s.aliyun.com/eci-instance-id": "eci-test1" };
 	const acs = { "alibabacloud.com/instance-id": "acs-test2" };
 	const observed = (j, annotations) =>
-		preflight.observedSdkComputeInstance(j, { metadata: { annotations } });
+		preflight.observedPreflightComputeInstance(j, {
+			metadata: { annotations },
+		});
 	assert.equal(observed(job, eci), "eci-test1");
 	assert.throws(() => observed(job, acs), /PREFLIGHT_COMPUTE_DRIFT/);
 	assert.throws(() => observed(job, {}), /PREFLIGHT_COMPUTE_DRIFT/);
@@ -2830,4 +3105,45 @@ test("normal virtual Codex SDK measurements bind both compute backends to provid
 		/PREFLIGHT_COMPUTE_DRIFT/,
 	);
 	assert.equal(observed({ ...job, transport: undefined }, {}), undefined);
+});
+
+test("retained native Codex capacity binds its original ECI instance and rejects other placements", () => {
+	const job = {
+		...executorJob,
+		codexSessionExecutor: undefined,
+		retainedNativeEci: true,
+		validationContext: {
+			sourceCommit: baseJob.sourceCommit,
+			clusterUid: "cluster-a",
+			namespace: baseJob.namespace,
+			namespaceUid: "namespace-a",
+			installationId: "installation-a",
+		},
+	};
+	const valid = validateTemplatePreflightJob(job);
+	const eci = { "k8s.aliyun.com/eci-instance-id": "eci-test1" };
+	const acs = { "alibabacloud.com/instance-id": "acs-test2" };
+	const observed = (annotations) =>
+		preflight.observedPreflightComputeInstance(valid, {
+			metadata: { annotations },
+		});
+	assert.equal(observed(eci), "eci-test1");
+	for (const annotations of [{}, acs, { ...eci, ...acs }])
+		assert.throws(() => observed(annotations), /PREFLIGHT_COMPUTE_DRIFT/);
+	assert.throws(
+		() => preflight.assertAcsTemplatePreflightJob(valid, "eci"),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	for (const change of [
+		{ transport: "paseo-sdk-pod" },
+		{ sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } },
+		{ placement: ecsJob.placement },
+		{ validationContext: undefined },
+		{ codexSessionExecutor: executorPolicy },
+		{ retainedNativeEci: false },
+	])
+		assert.throws(
+			() => validateTemplatePreflightJob({ ...job, ...change }),
+			/PREFLIGHT_RETAINED_ECI_JOB_INVALID/,
+		);
 });

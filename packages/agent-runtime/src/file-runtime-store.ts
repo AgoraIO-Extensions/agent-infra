@@ -1939,13 +1939,23 @@ export class FileRuntimeStore {
 	}
 
 	/** A scheduling hint only. Credential release always checks the complete action. */
-	isOriginalAuthorityExpired(executionId: string, now: number): boolean {
+	canAwaitOriginalAuthorityRenewal(executionId: string, now: number): boolean {
 		const result = originalExecutionAdmission(
 			this.file.read(),
 			{ executionId, runtimeOperationId: executionId },
 			now,
 		);
-		return !result.admissible && result.reason === "expired";
+		if (result.admissible) return false;
+		if (result.reason === "expired") return true;
+		const session = result.candidate;
+		const authority = session?.executionAuthorities?.[executionId];
+		return (
+			result.reason === "revoked" &&
+			authority?.control?.reason === "recovery" &&
+			!authority.stopped &&
+			authority.executionDeliveryFence ===
+				session?.highestFences[`execution:${executionId}`]
+		);
 	}
 
 	async authorizeExternalAction(

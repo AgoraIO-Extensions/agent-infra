@@ -691,40 +691,93 @@ it("adds a zero-width change when the final text matches the processing acknowle
 		{ content: "已收到，正在处理…\u200b", finish: true },
 	]);
 });
-it("keeps final and control replies outside the 85 progress frame budget", async () => {
-	let instant = Date.now();
-	const s = await setup({ now: () => new Date(instant) });
-	await s.authenticate();
-	s.push();
-	await expect.poll(() => s.messages.length).toBe(1);
-	const message = s.messages[0];
-	if (!message) throw new Error("Missing admitted message");
-	const frames: boolean[] = [];
-	s.socket.on("message", (data) => {
-		const frame = JSON.parse(data.toString());
-		if (frame.cmd !== "aibot_respond_msg") return;
-		frames.push(frame.body.stream.finish);
-		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
-	});
-	const route = { scope: message, replyHandle: message.replyHandle };
-	await s.adapter.acknowledge({ ...route, text: "processing" });
-	for (let index = 0; index < 85; index++) {
-		instant += 3_000;
-		await s.adapter.sender.update({
-			...route,
-			text: `progress ${index}`,
-			prepare: async () => true,
-		});
-		await expect.poll(() => frames.length, { interval: 1 }).toBe(index + 2);
-	}
-	instant += 3_000;
-	const prepare = vi.fn(async () => true);
-	await s.adapter.sender.update({ ...route, text: "progress 86", prepare });
-	expect(await s.adapter.sender.send({ ...route, text: "final" })).toBe("sent");
-	expect(prepare).not.toHaveBeenCalled();
-	expect(frames).toHaveLength(87);
-	expect(frames.at(-1)).toBe(true);
-}, 15_000);
+// Hermes ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea 的原始输入与逐帧对照：
+// https://github.com/AgoraIO-Extensions/agent-infra/issues/4586#issuecomment-7250493115
+const cumulative: string[] = [];
+let answer = "累计 ";
+for (let n = 1; n <= 86; n++) {
+	answer += `第${n}段🙂`;
+	cumulative.push(answer);
+}
+const utf8Boundary = `${"中".repeat(6_824)}🙂xxxx`;
+function streamTrace(name: string, progress: string[], final: string) {
+	return {
+		name,
+		requestId: `trace-${name}`,
+		steps: [
+			...progress.map((text) => ({ kind: "progress", text })),
+			{ kind: "final", text: final },
+		],
+	};
+}
+const streamTraces = [
+	streamTrace("budget-86", cumulative, answer),
+	streamTrace("utf8-20480", [utf8Boundary], utf8Boundary),
+];
+it("reproduces the pinned Hermes trace input SHA-256", () => {
+	const input = `${JSON.stringify({ cases: streamTraces }, null, 2)}\n`;
+	expect(createHash("sha256").update(input).digest("hex")).toBe(
+		"4f872e5005223e0ac3177d61c73658b20bf6e1406f76ec7554c0cde3f79640ef",
+	);
+});
+it.each(streamTraces)(
+	"replays the pinned Hermes $name stream and final",
+	async (trace) => {
+		let instant = Date.UTC(2026, 0, 1);
+		const s = await setup({ now: () => new Date(instant) });
+		await s.authenticate();
+		s.push({}, trace.requestId);
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const route = { scope: message, replyHandle: message.replyHandle };
+		const id = JSON.parse(message.replyHandle).websocket.streamId;
+		const frames = provider(s.socket);
+		const control = "processing";
+		expect(await s.adapter.acknowledge({ ...route, text: control })).toBe(
+			"sent",
+		);
+		// Hermes emits the full boundary progress. The Adapter reserves three UTF-8
+		// bytes there for a possible zero-width final suffix.
+		const expectedProgress =
+			trace.name === "budget-86"
+				? cumulative.slice(0, 85)
+				: [`${"中".repeat(6_824)}🙂x`];
+		const prepare = vi.fn(async () => true);
+		for (const [index, step] of trace.steps.entries()) {
+			instant += 3_000;
+			if (step.kind === "final") {
+				expect(await s.adapter.sender.send({ ...route, text: step.text })).toBe(
+					"sent",
+				);
+			} else {
+				await s.adapter.sender.update({ ...route, text: step.text, prepare });
+				if (index < expectedProgress.length) {
+					await expect
+						.poll(() => frames.length, { interval: 1 })
+						.toBe(index + 2);
+				}
+			}
+		}
+		expect(prepare).toHaveBeenCalledTimes(expectedProgress.length);
+		expect(frames.map((frame) => [frame.cmd, frame.headers.req_id])).toEqual(
+			Array.from({ length: expectedProgress.length + 2 }, () => [
+				"aibot_respond_msg",
+				trace.requestId,
+			]),
+		);
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			{ id, content: control, finish: false },
+			...expectedProgress.map((content) => ({ id, content, finish: false })),
+			{
+				id,
+				content: trace.name === "budget-86" ? answer : utf8Boundary,
+				finish: true,
+			},
+		]);
+	},
+	15_000,
+);
 it.each([
 	{ tail: "ab", progressTail: "ab", finalTail: "ab\u200b" },
 	{ tail: "中", progressTail: "", finalTail: "中" },

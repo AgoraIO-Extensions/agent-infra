@@ -1,5 +1,5 @@
 {
-  "id": "8f67486e-3025-4e3d-8626-c044ae8825e7",
+  "id": "5db96c8b-97a1-4f47-93f9-0f5ca31f9ef8",
   "prevId": "36d39329-402d-4e84-8222-144e0b7053a0",
   "version": "7",
   "dialect": "postgresql",
@@ -966,95 +966,6 @@
           "value": "char_length(\"platform\".\"agent_principal_grants\".\"authorization_revision\") > 0"
         }
       },
-      "isRLSEnabled": false
-    },
-    "platform.agent_relay_selections": {
-      "name": "agent_relay_selections",
-      "schema": "platform",
-      "columns": {
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "service_id": {
-          "name": "service_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "service_revision": {
-          "name": "service_revision",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "revision": {
-          "name": "revision",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "override_ref": {
-          "name": "override_ref",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "manual": {
-          "name": "manual",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "agent_relay_selections_agent_id_agents_id_fk": {
-          "name": "agent_relay_selections_agent_id_agents_id_fk",
-          "tableFrom": "agent_relay_selections",
-          "tableTo": "agents",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "agent_relay_selection_service_revision_fk": {
-          "name": "agent_relay_selection_service_revision_fk",
-          "tableFrom": "agent_relay_selections",
-          "tableTo": "external_service_versions",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "service_id",
-            "service_revision"
-          ],
-          "columnsTo": [
-            "id",
-            "revision"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "agent_relay_selections_agent_id_service_id_pk": {
-          "name": "agent_relay_selections_agent_id_service_id_pk",
-          "columns": [
-            "agent_id",
-            "service_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "platform.agents": {
@@ -4322,6 +4233,12 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
+        },
+        "personal_previous_execution_id": {
+          "name": "personal_previous_execution_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -6327,138 +6244,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "platform.file_accesses": {
-      "name": "file_accesses",
-      "schema": "platform",
-      "columns": {
-        "access_id": {
-          "name": "access_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "operation": {
-          "name": "operation",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "idempotency_key": {
-          "name": "idempotency_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "file_id": {
-          "name": "file_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "conversation_id": {
-          "name": "conversation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "record": {
-          "name": "record",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "file_access_expiry_idx": {
-          "name": "file_access_expiry_idx",
-          "columns": [
-            {
-              "expression": "expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "file_access_idempotency_unique": {
-          "name": "file_access_idempotency_unique",
-          "columns": [
-            {
-              "expression": "file_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "operation",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "file_accesses_file_id_files_file_id_fk": {
-          "name": "file_accesses_file_id_files_file_id_fk",
-          "tableFrom": "file_accesses",
-          "tableTo": "files",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "file_id"
-          ],
-          "columnsTo": [
-            "file_id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "file_accesses_conversation_id_conversations_id_fk": {
-          "name": "file_accesses_conversation_id_conversations_id_fk",
-          "tableFrom": "file_accesses",
-          "tableTo": "conversations",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "conversation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "file_access_record_binding": {
-          "name": "file_access_record_binding",
-          "value": "\"platform\".\"file_accesses\".\"record\"->>'accessId' = \"platform\".\"file_accesses\".\"access_id\" AND \"platform\".\"file_accesses\".\"record\"->>'fileId' = \"platform\".\"file_accesses\".\"file_id\" AND \"platform\".\"file_accesses\".\"record\"->>'conversationId' = \"platform\".\"file_accesses\".\"conversation_id\""
-        }
-      },
-      "isRLSEnabled": false
-    },
     "platform.file_limit_declarations": {
       "name": "file_limit_declarations",
       "schema": "platform",
@@ -6604,168 +6389,6 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "platform.files": {
-      "name": "files",
-      "schema": "platform",
-      "columns": {
-        "file_id": {
-          "name": "file_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "conversation_id": {
-          "name": "conversation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "actor_id": {
-          "name": "actor_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "idempotency_key": {
-          "name": "idempotency_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "record": {
-          "name": "record",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "file_actor_idempotency_unique": {
-          "name": "file_actor_idempotency_unique",
-          "columns": [
-            {
-              "expression": "actor_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "file_conversation_idx": {
-          "name": "file_conversation_idx",
-          "columns": [
-            {
-              "expression": "conversation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "file_object_ref_unique": {
-          "name": "file_object_ref_unique",
-          "columns": [
-            {
-              "expression": "(\"record\"->>'objectRef')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "file_pending_reconciliation_idx": {
-          "name": "file_pending_reconciliation_idx",
-          "columns": [
-            {
-              "expression": "updated_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"platform\".\"files\".\"record\"->>'status' = 'pending'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "file_message_idx": {
-          "name": "file_message_idx",
-          "columns": [
-            {
-              "expression": "conversation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "(\"record\"->>'messageId')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "files_conversation_id_conversations_id_fk": {
-          "name": "files_conversation_id_conversations_id_fk",
-          "tableFrom": "files",
-          "tableTo": "conversations",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "conversation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "file_record_binding": {
-          "name": "file_record_binding",
-          "value": "\"platform\".\"files\".\"record\"->>'fileId' = \"platform\".\"files\".\"file_id\" AND \"platform\".\"files\".\"record\"->>'conversationId' = \"platform\".\"files\".\"conversation_id\" AND \"platform\".\"files\".\"record\"->>'actorId' = \"platform\".\"files\".\"actor_id\" AND \"platform\".\"files\".\"record\"->>'idempotencyKey' = \"platform\".\"files\".\"idempotency_key\""
-        },
-        "file_state_valid": {
-          "name": "file_state_valid",
-          "value": "\"platform\".\"files\".\"record\"->>'status' IN ('pending','available','failed','expired','deleting','deleted')"
-        }
-      },
       "isRLSEnabled": false
     },
     "platform.idempotency_records": {
@@ -8005,6 +7628,522 @@
       },
       "isRLSEnabled": false
     },
+    "platform.file_accesses": {
+      "name": "file_accesses",
+      "schema": "platform",
+      "columns": {
+        "access_id": {
+          "name": "access_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "operation": {
+          "name": "operation",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "idempotency_key": {
+          "name": "idempotency_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "file_id": {
+          "name": "file_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "conversation_id": {
+          "name": "conversation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record": {
+          "name": "record",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "file_access_expiry_idx": {
+          "name": "file_access_expiry_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_access_idempotency_unique": {
+          "name": "file_access_idempotency_unique",
+          "columns": [
+            {
+              "expression": "file_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "operation",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "idempotency_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "file_accesses_file_id_files_file_id_fk": {
+          "name": "file_accesses_file_id_files_file_id_fk",
+          "tableFrom": "file_accesses",
+          "tableTo": "files",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "file_id"
+          ],
+          "columnsTo": [
+            "file_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "file_accesses_conversation_id_conversations_id_fk": {
+          "name": "file_accesses_conversation_id_conversations_id_fk",
+          "tableFrom": "file_accesses",
+          "tableTo": "conversations",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "conversation_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "file_access_record_binding": {
+          "name": "file_access_record_binding",
+          "value": "\"platform\".\"file_accesses\".\"record\"->>'accessId' = \"platform\".\"file_accesses\".\"access_id\" AND \"platform\".\"file_accesses\".\"record\"->>'fileId' = \"platform\".\"file_accesses\".\"file_id\" AND \"platform\".\"file_accesses\".\"record\"->>'conversationId' = \"platform\".\"file_accesses\".\"conversation_id\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.files": {
+      "name": "files",
+      "schema": "platform",
+      "columns": {
+        "file_id": {
+          "name": "file_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "conversation_id": {
+          "name": "conversation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "idempotency_key": {
+          "name": "idempotency_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record": {
+          "name": "record",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "file_actor_idempotency_unique": {
+          "name": "file_actor_idempotency_unique",
+          "columns": [
+            {
+              "expression": "actor_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "idempotency_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_conversation_idx": {
+          "name": "file_conversation_idx",
+          "columns": [
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_object_ref_unique": {
+          "name": "file_object_ref_unique",
+          "columns": [
+            {
+              "expression": "(\"record\"->>'objectRef')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_pending_reconciliation_idx": {
+          "name": "file_pending_reconciliation_idx",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"platform\".\"files\".\"record\"->>'status' = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "file_message_idx": {
+          "name": "file_message_idx",
+          "columns": [
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"record\"->>'messageId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "files_conversation_id_conversations_id_fk": {
+          "name": "files_conversation_id_conversations_id_fk",
+          "tableFrom": "files",
+          "tableTo": "conversations",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "conversation_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "file_record_binding": {
+          "name": "file_record_binding",
+          "value": "\"platform\".\"files\".\"record\"->>'fileId' = \"platform\".\"files\".\"file_id\" AND \"platform\".\"files\".\"record\"->>'conversationId' = \"platform\".\"files\".\"conversation_id\" AND \"platform\".\"files\".\"record\"->>'actorId' = \"platform\".\"files\".\"actor_id\" AND \"platform\".\"files\".\"record\"->>'idempotencyKey' = \"platform\".\"files\".\"idempotency_key\""
+        },
+        "file_state_valid": {
+          "name": "file_state_valid",
+          "value": "\"platform\".\"files\".\"record\"->>'status' IN ('pending','available','failed','expired','deleting','deleted')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.secret_records": {
+      "name": "secret_records",
+      "schema": "platform",
+      "columns": {
+        "agent_id": {
+          "name": "agent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "secret_id": {
+          "name": "secret_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "secret_version": {
+          "name": "secret_version",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "configuration_revision": {
+          "name": "configuration_revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "owner_type": {
+          "name": "owner_type",
+          "type": "varchar(32)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "owner_id": {
+          "name": "owner_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "lifecycle_state": {
+          "name": "lifecycle_state",
+          "type": "varchar(32)",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "dek_fingerprint": {
+          "name": "dek_fingerprint",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record": {
+          "name": "record",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "wrapping_key_version": {
+          "name": "wrapping_key_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "secret_record_dek_fingerprint_unique": {
+          "name": "secret_record_dek_fingerprint_unique",
+          "columns": [
+            {
+              "expression": "dek_fingerprint",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "secret_record_agent_secret_version_unique": {
+          "name": "secret_record_agent_secret_version_unique",
+          "columns": [
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "secret_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "secret_version",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "secret_record_wrapping_key_version_idx": {
+          "name": "secret_record_wrapping_key_version_idx",
+          "columns": [
+            {
+              "expression": "wrapping_key_version",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "secret_record_configuration_revision_fk": {
+          "name": "secret_record_configuration_revision_fk",
+          "tableFrom": "secret_records",
+          "tableTo": "agent_configuration_revisions",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "agent_id",
+            "configuration_revision"
+          ],
+          "columnsTo": [
+            "agent_id",
+            "revision"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "secret_records_agent_id_secret_id_secret_version_configuration_revision_pk": {
+          "name": "secret_records_agent_id_secret_id_secret_version_configuration_revision_pk",
+          "columns": [
+            "agent_id",
+            "secret_id",
+            "secret_version",
+            "configuration_revision"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "secret_record_agent_id_non_empty": {
+          "name": "secret_record_agent_id_non_empty",
+          "value": "char_length(\"platform\".\"secret_records\".\"agent_id\") > 0"
+        },
+        "secret_record_id_non_empty": {
+          "name": "secret_record_id_non_empty",
+          "value": "char_length(\"platform\".\"secret_records\".\"secret_id\") > 0"
+        },
+        "secret_record_owner_id_non_empty": {
+          "name": "secret_record_owner_id_non_empty",
+          "value": "char_length(\"platform\".\"secret_records\".\"owner_id\") > 0"
+        },
+        "secret_record_name_non_empty": {
+          "name": "secret_record_name_non_empty",
+          "value": "char_length(\"platform\".\"secret_records\".\"name\") > 0"
+        },
+        "secret_record_version_safe": {
+          "name": "secret_record_version_safe",
+          "value": "\"platform\".\"secret_records\".\"secret_version\" between 1 and 9007199254740991"
+        },
+        "secret_record_configuration_revision_safe": {
+          "name": "secret_record_configuration_revision_safe",
+          "value": "\"platform\".\"secret_records\".\"configuration_revision\" between 1 and 9007199254740991"
+        },
+        "secret_record_owner_type": {
+          "name": "secret_record_owner_type",
+          "value": "\"platform\".\"secret_records\".\"owner_type\" in ('agent-owner', 'platform')"
+        },
+        "secret_record_lifecycle_state": {
+          "name": "secret_record_lifecycle_state",
+          "value": "\"platform\".\"secret_records\".\"lifecycle_state\" in ('pending', 'applying', 'observed', 'active', 'failed')"
+        },
+        "secret_record_dek_fingerprint_format": {
+          "name": "secret_record_dek_fingerprint_format",
+          "value": "\"platform\".\"secret_records\".\"dek_fingerprint\" ~ '^[a-f0-9]{64}$'"
+        },
+        "secret_record_wrapping_key_version_non_empty": {
+          "name": "secret_record_wrapping_key_version_non_empty",
+          "value": "char_length(\"platform\".\"secret_records\".\"wrapping_key_version\") > 0"
+        },
+        "secret_record_identity_matches": {
+          "name": "secret_record_identity_matches",
+          "value": "jsonb_typeof(\"platform\".\"secret_records\".\"record\") = 'object' and \"platform\".\"secret_records\".\"record\" @> jsonb_build_object(\n\t\t\t\t'schemaVersion', 1,\n\t\t\t\t'agentId', \"platform\".\"secret_records\".\"agent_id\",\n\t\t\t\t'secretId', \"platform\".\"secret_records\".\"secret_id\",\n\t\t\t\t'secretVersion', \"platform\".\"secret_records\".\"secret_version\",\n\t\t\t\t'configRevision', \"platform\".\"secret_records\".\"configuration_revision\",\n\t\t\t\t'ownerType', \"platform\".\"secret_records\".\"owner_type\",\n\t\t\t\t'ownerId', \"platform\".\"secret_records\".\"owner_id\",\n\t\t\t\t'name', \"platform\".\"secret_records\".\"name\",\n\t\t\t\t'lifecycleState', \"platform\".\"secret_records\".\"lifecycle_state\",\n\t\t\t\t'crypto', jsonb_build_object(\n\t\t\t\t\t'dekFingerprint', \"platform\".\"secret_records\".\"dek_fingerprint\",\n\t\t\t\t\t'wrappingKeyVersion', \"platform\".\"secret_records\".\"wrapping_key_version\"\n\t\t\t\t)\n\t\t\t)"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "platform.platform_user_disables": {
       "name": "platform_user_disables",
       "schema": "platform",
@@ -8590,228 +8729,6 @@
       },
       "isRLSEnabled": false
     },
-    "platform.secret_records": {
-      "name": "secret_records",
-      "schema": "platform",
-      "columns": {
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "secret_id": {
-          "name": "secret_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "secret_version": {
-          "name": "secret_version",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "configuration_revision": {
-          "name": "configuration_revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "owner_type": {
-          "name": "owner_type",
-          "type": "varchar(32)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "owner_id": {
-          "name": "owner_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "lifecycle_state": {
-          "name": "lifecycle_state",
-          "type": "varchar(32)",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "dek_fingerprint": {
-          "name": "dek_fingerprint",
-          "type": "varchar(64)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "record": {
-          "name": "record",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "wrapping_key_version": {
-          "name": "wrapping_key_version",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "secret_record_dek_fingerprint_unique": {
-          "name": "secret_record_dek_fingerprint_unique",
-          "columns": [
-            {
-              "expression": "dek_fingerprint",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "secret_record_agent_secret_version_unique": {
-          "name": "secret_record_agent_secret_version_unique",
-          "columns": [
-            {
-              "expression": "agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "secret_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "secret_version",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "secret_record_wrapping_key_version_idx": {
-          "name": "secret_record_wrapping_key_version_idx",
-          "columns": [
-            {
-              "expression": "wrapping_key_version",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "secret_record_configuration_revision_fk": {
-          "name": "secret_record_configuration_revision_fk",
-          "tableFrom": "secret_records",
-          "tableTo": "agent_configuration_revisions",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "agent_id",
-            "configuration_revision"
-          ],
-          "columnsTo": [
-            "agent_id",
-            "revision"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "secret_records_agent_id_secret_id_secret_version_configuration_revision_pk": {
-          "name": "secret_records_agent_id_secret_id_secret_version_configuration_revision_pk",
-          "columns": [
-            "agent_id",
-            "secret_id",
-            "secret_version",
-            "configuration_revision"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "secret_record_agent_id_non_empty": {
-          "name": "secret_record_agent_id_non_empty",
-          "value": "char_length(\"platform\".\"secret_records\".\"agent_id\") > 0"
-        },
-        "secret_record_id_non_empty": {
-          "name": "secret_record_id_non_empty",
-          "value": "char_length(\"platform\".\"secret_records\".\"secret_id\") > 0"
-        },
-        "secret_record_owner_id_non_empty": {
-          "name": "secret_record_owner_id_non_empty",
-          "value": "char_length(\"platform\".\"secret_records\".\"owner_id\") > 0"
-        },
-        "secret_record_name_non_empty": {
-          "name": "secret_record_name_non_empty",
-          "value": "char_length(\"platform\".\"secret_records\".\"name\") > 0"
-        },
-        "secret_record_version_safe": {
-          "name": "secret_record_version_safe",
-          "value": "\"platform\".\"secret_records\".\"secret_version\" between 1 and 9007199254740991"
-        },
-        "secret_record_configuration_revision_safe": {
-          "name": "secret_record_configuration_revision_safe",
-          "value": "\"platform\".\"secret_records\".\"configuration_revision\" between 1 and 9007199254740991"
-        },
-        "secret_record_owner_type": {
-          "name": "secret_record_owner_type",
-          "value": "\"platform\".\"secret_records\".\"owner_type\" in ('agent-owner', 'platform')"
-        },
-        "secret_record_lifecycle_state": {
-          "name": "secret_record_lifecycle_state",
-          "value": "\"platform\".\"secret_records\".\"lifecycle_state\" in ('pending', 'applying', 'observed', 'active', 'failed')"
-        },
-        "secret_record_dek_fingerprint_format": {
-          "name": "secret_record_dek_fingerprint_format",
-          "value": "\"platform\".\"secret_records\".\"dek_fingerprint\" ~ '^[a-f0-9]{64}$'"
-        },
-        "secret_record_wrapping_key_version_non_empty": {
-          "name": "secret_record_wrapping_key_version_non_empty",
-          "value": "char_length(\"platform\".\"secret_records\".\"wrapping_key_version\") > 0"
-        },
-        "secret_record_identity_matches": {
-          "name": "secret_record_identity_matches",
-          "value": "jsonb_typeof(\"platform\".\"secret_records\".\"record\") = 'object' and \"platform\".\"secret_records\".\"record\" @> jsonb_build_object(\n\t\t\t\t'schemaVersion', 1,\n\t\t\t\t'agentId', \"platform\".\"secret_records\".\"agent_id\",\n\t\t\t\t'secretId', \"platform\".\"secret_records\".\"secret_id\",\n\t\t\t\t'secretVersion', \"platform\".\"secret_records\".\"secret_version\",\n\t\t\t\t'configRevision', \"platform\".\"secret_records\".\"configuration_revision\",\n\t\t\t\t'ownerType', \"platform\".\"secret_records\".\"owner_type\",\n\t\t\t\t'ownerId', \"platform\".\"secret_records\".\"owner_id\",\n\t\t\t\t'name', \"platform\".\"secret_records\".\"name\",\n\t\t\t\t'lifecycleState', \"platform\".\"secret_records\".\"lifecycle_state\",\n\t\t\t\t'crypto', jsonb_build_object(\n\t\t\t\t\t'dekFingerprint', \"platform\".\"secret_records\".\"dek_fingerprint\",\n\t\t\t\t\t'wrappingKeyVersion', \"platform\".\"secret_records\".\"wrapping_key_version\"\n\t\t\t\t)\n\t\t\t)"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "platform.session_sandbox_allocations": {
       "name": "session_sandbox_allocations",
       "schema": "platform",
@@ -9044,356 +8961,6 @@
           "value": "\"platform\".\"session_sandbox_allocations\".\"desired_state\" in ('running', 'stopped')"
         }
       },
-      "isRLSEnabled": false
-    },
-    "platform.session_sandbox_budgets": {
-      "name": "session_sandbox_budgets",
-      "schema": "platform",
-      "columns": {
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "revision": {
-          "name": "revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "configuration": {
-          "name": "configuration",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reserve_sizing": {
-          "name": "reserve_sizing",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "platform.session_sandbox_executor_promotions": {
-      "name": "session_sandbox_executor_promotions",
-      "schema": "platform",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "conversation_id": {
-          "name": "conversation_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "session_generation": {
-          "name": "session_generation",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "resource_fence": {
-          "name": "resource_fence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "receipt": {
-          "name": "receipt",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "receipt_digest": {
-          "name": "receipt_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "session_sandbox_executor_promotion_unique": {
-          "name": "session_sandbox_executor_promotion_unique",
-          "columns": [
-            {
-              "expression": "sandbox_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "session_generation",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "resource_fence",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "session_sandbox_executor_promotion_allocation_fk": {
-          "name": "session_sandbox_executor_promotion_allocation_fk",
-          "tableFrom": "session_sandbox_executor_promotions",
-          "tableTo": "session_sandbox_allocations",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "sandbox_id"
-          ],
-          "columnsTo": [
-            "sandbox_id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "session_sandbox_executor_promotion_digest": {
-          "name": "session_sandbox_executor_promotion_digest",
-          "value": "\"platform\".\"session_sandbox_executor_promotions\".\"receipt_digest\" ~ '^[0-9a-f]{64}$'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "platform.session_sandbox_reserves": {
-      "name": "session_sandbox_reserves",
-      "schema": "platform",
-      "columns": {
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "session_id": {
-          "name": "session_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "profile_digest": {
-          "name": "profile_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "profile": {
-          "name": "profile",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "varchar(16)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "operations": {
-          "name": "operations",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "lease_owner": {
-          "name": "lease_owner",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "lease_expires_at": {
-          "name": "lease_expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "delivery_fence": {
-          "name": "delivery_fence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "claimed_at": {
-          "name": "claimed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "retired_at": {
-          "name": "retired_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ready_at": {
-          "name": "ready_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "executor_startup": {
-          "name": "executor_startup",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "session_sandbox_reserve_session_unique": {
-          "name": "session_sandbox_reserve_session_unique",
-          "columns": [
-            {
-              "expression": "session_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "session_sandbox_reserve_status_valid": {
-          "name": "session_sandbox_reserve_status_valid",
-          "value": "\"platform\".\"session_sandbox_reserves\".\"status\" in ('preparing','ready','claimed','retiring','unknown')"
-        },
-        "session_sandbox_reserve_fence_safe": {
-          "name": "session_sandbox_reserve_fence_safe",
-          "value": "\"platform\".\"session_sandbox_reserves\".\"delivery_fence\" between 0 and 9007199254740991"
-        },
-        "session_sandbox_reserve_id_uuid": {
-          "name": "session_sandbox_reserve_id_uuid",
-          "value": "\"platform\".\"session_sandbox_reserves\".\"sandbox_id\" ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "platform.session_sandbox_resource_charges": {
-      "name": "session_sandbox_resource_charges",
-      "schema": "platform",
-      "columns": {
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "namespace": {
-          "name": "namespace",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "resources": {
-          "name": "resources",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "compute_released": {
-          "name": "compute_released",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "released": {
-          "name": "released",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "platform.skill_hub_agent_bindings": {
@@ -10510,397 +10077,6 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "platform.template_publication_catalog": {
-      "name": "template_publication_catalog",
-      "schema": "platform",
-      "columns": {
-        "template_id": {
-          "name": "template_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "publication_id": {
-          "name": "publication_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "revision": {
-          "name": "revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "template_publication_catalog_publication_id_template_publications_id_fk": {
-          "name": "template_publication_catalog_publication_id_template_publications_id_fk",
-          "tableFrom": "template_publication_catalog",
-          "tableTo": "template_publications",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "publication_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "template_publication_catalog_revision": {
-          "name": "template_publication_catalog_revision",
-          "value": "\"platform\".\"template_publication_catalog\".\"revision\" between 1 and 9007199254740991"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "platform.template_publication_nonces": {
-      "name": "template_publication_nonces",
-      "schema": "platform",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "publication_id": {
-          "name": "publication_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "template_publication_nonce_expiry": {
-          "name": "template_publication_nonce_expiry",
-          "columns": [
-            {
-              "expression": "expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "template_publication_nonces_publication_id_template_publications_id_fk": {
-          "name": "template_publication_nonces_publication_id_template_publications_id_fk",
-          "tableFrom": "template_publication_nonces",
-          "tableTo": "template_publications",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "publication_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "platform.template_publication_targets": {
-      "name": "template_publication_targets",
-      "schema": "platform",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "publication_id": {
-          "name": "publication_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "batch_ref": {
-          "name": "batch_ref",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "attempt": {
-          "name": "attempt",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "target": {
-          "name": "target",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "configuration_revision": {
-          "name": "configuration_revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "error_code": {
-          "name": "error_code",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "template_publication_target_pending": {
-          "name": "template_publication_target_pending",
-          "columns": [
-            {
-              "expression": "publication_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "template_publication_targets_publication_id_template_publications_id_fk": {
-          "name": "template_publication_targets_publication_id_template_publications_id_fk",
-          "tableFrom": "template_publication_targets",
-          "tableTo": "template_publications",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "publication_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "template_publication_targets_agent_id_agents_id_fk": {
-          "name": "template_publication_targets_agent_id_agents_id_fk",
-          "tableFrom": "template_publication_targets",
-          "tableTo": "agents",
-          "schemaTo": "platform",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "template_publication_target_attempt": {
-          "name": "template_publication_target_attempt",
-          "nullsNotDistinct": false,
-          "columns": [
-            "publication_id",
-            "agent_id",
-            "attempt"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {
-        "template_publication_target_state": {
-          "name": "template_publication_target_state",
-          "value": "\"platform\".\"template_publication_targets\".\"status\" in ('pending','unknown','applied','rejected')"
-        },
-        "template_publication_target_attempt_positive": {
-          "name": "template_publication_target_attempt_positive",
-          "value": "\"platform\".\"template_publication_targets\".\"attempt\" between 1 and 2147483647"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "platform.template_publications": {
-      "name": "template_publications",
-      "schema": "platform",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "template_id": {
-          "name": "template_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "binding": {
-          "name": "binding",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "request_digest": {
-          "name": "request_digest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "approved_by": {
-          "name": "approved_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'prepared'"
-        },
-        "worker_ready": {
-          "name": "worker_ready",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "cursor": {
-          "name": "cursor",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "discovery_complete": {
-          "name": "discovery_complete",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "worker_receipt": {
-          "name": "worker_receipt",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "template_publication_template": {
-          "name": "template_publication_template",
-          "columns": [
-            {
-              "expression": "template_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "template_publication_state": {
-          "name": "template_publication_state",
-          "value": "\"platform\".\"template_publications\".\"status\" in ('prepared','active','partial','blocked','completed','revoked','superseded')"
-        },
-        "template_publication_digest": {
-          "name": "template_publication_digest",
-          "value": "\"platform\".\"template_publications\".\"request_digest\" ~ '^[a-f0-9]{64}$'"
-        },
-        "template_publication_binding": {
-          "name": "template_publication_binding",
-          "value": "(\"platform\".\"template_publications\".\"binding\"->>'schemaVersion' = '1') is true"
-        }
-      },
       "isRLSEnabled": false
     },
     "platform.wecom_connections": {
@@ -12621,6 +11797,747 @@
           "value": "\"platform\".\"workspace_snapshots\".\"status\" in ('ready','deleting','deleted')"
         }
       },
+      "isRLSEnabled": false
+    },
+    "platform.template_publication_catalog": {
+      "name": "template_publication_catalog",
+      "schema": "platform",
+      "columns": {
+        "template_id": {
+          "name": "template_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revision": {
+          "name": "revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "template_publication_catalog_publication_id_template_publications_id_fk": {
+          "name": "template_publication_catalog_publication_id_template_publications_id_fk",
+          "tableFrom": "template_publication_catalog",
+          "tableTo": "template_publications",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "publication_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "template_publication_catalog_revision": {
+          "name": "template_publication_catalog_revision",
+          "value": "\"platform\".\"template_publication_catalog\".\"revision\" between 1 and 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.template_publication_nonces": {
+      "name": "template_publication_nonces",
+      "schema": "platform",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "template_publication_nonce_expiry": {
+          "name": "template_publication_nonce_expiry",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "template_publication_nonces_publication_id_template_publications_id_fk": {
+          "name": "template_publication_nonces_publication_id_template_publications_id_fk",
+          "tableFrom": "template_publication_nonces",
+          "tableTo": "template_publications",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "publication_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "platform.template_publication_targets": {
+      "name": "template_publication_targets",
+      "schema": "platform",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "batch_ref": {
+          "name": "batch_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "attempt": {
+          "name": "attempt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "target": {
+          "name": "target",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "configuration_revision": {
+          "name": "configuration_revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "error_code": {
+          "name": "error_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "template_publication_target_pending": {
+          "name": "template_publication_target_pending",
+          "columns": [
+            {
+              "expression": "publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "template_publication_targets_publication_id_template_publications_id_fk": {
+          "name": "template_publication_targets_publication_id_template_publications_id_fk",
+          "tableFrom": "template_publication_targets",
+          "tableTo": "template_publications",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "publication_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "template_publication_targets_agent_id_agents_id_fk": {
+          "name": "template_publication_targets_agent_id_agents_id_fk",
+          "tableFrom": "template_publication_targets",
+          "tableTo": "agents",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "template_publication_target_attempt": {
+          "name": "template_publication_target_attempt",
+          "nullsNotDistinct": false,
+          "columns": [
+            "publication_id",
+            "agent_id",
+            "attempt"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "template_publication_target_state": {
+          "name": "template_publication_target_state",
+          "value": "\"platform\".\"template_publication_targets\".\"status\" in ('pending','unknown','applied','rejected')"
+        },
+        "template_publication_target_attempt_positive": {
+          "name": "template_publication_target_attempt_positive",
+          "value": "\"platform\".\"template_publication_targets\".\"attempt\" between 1 and 2147483647"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.template_publications": {
+      "name": "template_publications",
+      "schema": "platform",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "template_id": {
+          "name": "template_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "binding": {
+          "name": "binding",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_digest": {
+          "name": "request_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "approved_by": {
+          "name": "approved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'prepared'"
+        },
+        "worker_ready": {
+          "name": "worker_ready",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "cursor": {
+          "name": "cursor",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "discovery_complete": {
+          "name": "discovery_complete",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "worker_receipt": {
+          "name": "worker_receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "template_publication_template": {
+          "name": "template_publication_template",
+          "columns": [
+            {
+              "expression": "template_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "template_publication_state": {
+          "name": "template_publication_state",
+          "value": "\"platform\".\"template_publications\".\"status\" in ('prepared','active','partial','blocked','completed','revoked','superseded')"
+        },
+        "template_publication_digest": {
+          "name": "template_publication_digest",
+          "value": "\"platform\".\"template_publications\".\"request_digest\" ~ '^[a-f0-9]{64}$'"
+        },
+        "template_publication_binding": {
+          "name": "template_publication_binding",
+          "value": "(\"platform\".\"template_publications\".\"binding\"->>'schemaVersion' = '1') is true"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.session_sandbox_budgets": {
+      "name": "session_sandbox_budgets",
+      "schema": "platform",
+      "columns": {
+        "namespace": {
+          "name": "namespace",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "revision": {
+          "name": "revision",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "configuration": {
+          "name": "configuration",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reserve_sizing": {
+          "name": "reserve_sizing",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "platform.session_sandbox_executor_promotions": {
+      "name": "session_sandbox_executor_promotions",
+      "schema": "platform",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "sandbox_id": {
+          "name": "sandbox_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "conversation_id": {
+          "name": "conversation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "session_generation": {
+          "name": "session_generation",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resource_fence": {
+          "name": "resource_fence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "receipt": {
+          "name": "receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "receipt_digest": {
+          "name": "receipt_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "session_sandbox_executor_promotion_unique": {
+          "name": "session_sandbox_executor_promotion_unique",
+          "columns": [
+            {
+              "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "session_generation",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "resource_fence",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "session_sandbox_executor_promotion_allocation_fk": {
+          "name": "session_sandbox_executor_promotion_allocation_fk",
+          "tableFrom": "session_sandbox_executor_promotions",
+          "tableTo": "session_sandbox_allocations",
+          "schemaTo": "platform",
+          "columnsFrom": [
+            "sandbox_id"
+          ],
+          "columnsTo": [
+            "sandbox_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "session_sandbox_executor_promotion_digest": {
+          "name": "session_sandbox_executor_promotion_digest",
+          "value": "\"platform\".\"session_sandbox_executor_promotions\".\"receipt_digest\" ~ '^[0-9a-f]{64}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.session_sandbox_reserves": {
+      "name": "session_sandbox_reserves",
+      "schema": "platform",
+      "columns": {
+        "sandbox_id": {
+          "name": "sandbox_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "session_id": {
+          "name": "session_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "namespace": {
+          "name": "namespace",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "profile_digest": {
+          "name": "profile_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "profile": {
+          "name": "profile",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "varchar(16)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "operations": {
+          "name": "operations",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_expires_at": {
+          "name": "lease_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "delivery_fence": {
+          "name": "delivery_fence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "claimed_at": {
+          "name": "claimed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "retired_at": {
+          "name": "retired_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ready_at": {
+          "name": "ready_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "executor_startup": {
+          "name": "executor_startup",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "session_sandbox_reserve_session_unique": {
+          "name": "session_sandbox_reserve_session_unique",
+          "columns": [
+            {
+              "expression": "session_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "session_sandbox_reserve_status_valid": {
+          "name": "session_sandbox_reserve_status_valid",
+          "value": "\"platform\".\"session_sandbox_reserves\".\"status\" in ('preparing','ready','claimed','retiring','unknown')"
+        },
+        "session_sandbox_reserve_fence_safe": {
+          "name": "session_sandbox_reserve_fence_safe",
+          "value": "\"platform\".\"session_sandbox_reserves\".\"delivery_fence\" between 0 and 9007199254740991"
+        },
+        "session_sandbox_reserve_id_uuid": {
+          "name": "session_sandbox_reserve_id_uuid",
+          "value": "\"platform\".\"session_sandbox_reserves\".\"sandbox_id\" ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "platform.session_sandbox_resource_charges": {
+      "name": "session_sandbox_resource_charges",
+      "schema": "platform",
+      "columns": {
+        "sandbox_id": {
+          "name": "sandbox_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "namespace": {
+          "name": "namespace",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resources": {
+          "name": "resources",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "compute_released": {
+          "name": "compute_released",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "released": {
+          "name": "released",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     }
   },

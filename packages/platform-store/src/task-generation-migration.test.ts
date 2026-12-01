@@ -111,6 +111,7 @@ describe("0033 typed generation tombstone upgrade", () => {
 				queued_supplement_message_id: null,
 				personal_runtime_target: null,
 				personal_submit_fence: null,
+				personal_previous_execution_id: null,
 				personal_session_ref: null,
 				personal_workspace_ref: null,
 				managed_runtime_target: null,

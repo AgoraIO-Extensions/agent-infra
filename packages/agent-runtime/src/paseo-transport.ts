@@ -411,6 +411,7 @@ export class PaseoTransport {
 			() =>
 				this.api.agents.ref(agentId).send(text, { messageId: clientMessageId }),
 			"acceptance_unknown",
+			storedAgent(agent) ? this.startupTimeoutMs : undefined,
 		);
 	}
 
