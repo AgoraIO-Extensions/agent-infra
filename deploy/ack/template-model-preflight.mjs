@@ -877,7 +877,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		};
 		await runTemplateRunnerWithPortForwardRecovery({
 			run: runRunner,
-			canRetry: () => portForward?.failed === true,
+			canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
 			hasSubmitted,
 		});
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
