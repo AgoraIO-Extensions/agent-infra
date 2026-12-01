@@ -245,8 +245,58 @@ async function run() {
 		if (!resume) {
 			await writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" });
 		}
-		if (accepted.operationId !== id || accepted.result.outcome !== "accepted" ||
-			!["running", "completed"].includes(accepted.result.status)) fail();
+		if (accepted.operationId !== id || accepted.result.outcome !== "accepted") fail();
+		async function readEvents(afterCursor: string | null) {
+			const read = contracts.RuntimeEventReadRequestV4Schema.parse({
+				...frozen, schemaVersion: 4, requestId: randomUUID(),
+				hostSessionRef: accepted.hostSessionRef,
+				consumer: "platform_worker_persistence", afterCursor,
+				grant: { schemaVersion: 2, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
+			});
+			const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
+			await waitForHostGrant(eventGrant);
+			return contracts.validateRuntimeReplayResponseV4(await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant }), read);
+		}
+		if (accepted.result.status === "failed") {
+			stage = "accepted-failed";
+			let replayRead = false, journalRead = false;
+			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
+			try {
+				const replay = await readEvents(null);
+				replayRead = true;
+				for (const event of replay.events) {
+					if (event.type === "error") runtimeErrorCode ??= event.payload.code;
+					if (event.type === "operation" && event.payload.kind === "model" &&
+						(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
+				}
+			} catch {
+				// The original negative submission remains authoritative when replay is unavailable.
+				lastProtocolCode = undefined;
+			}
+			if (sdkBinding && !modelFailureCode) {
+				try {
+					const observed = JSON.parse(kube("get", "pod", c.containerName, "-o", "json"));
+					if (observed.metadata.uid !== pod.metadata.uid || observed.metadata.deletionTimestamp) fail();
+					const reader = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
+					const failureCode = JSON.parse(kube("exec", c.containerName, "--", "node", "-e", reader,
+						join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId,
+						String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion, "failed-model-code",
+						JSON.stringify(contracts.RuntimeOperationFailureV2Schema.options)));
+					const after = JSON.parse(kube("get", "pod", c.containerName, "-o", "json"));
+					if (after.metadata.uid !== pod.metadata.uid || after.metadata.deletionTimestamp) fail();
+					modelFailureCode = contracts.RuntimeOperationFailureV2Schema.nullable().parse(failureCode) ?? undefined;
+					journalRead = true;
+				} catch {
+					// A missing or unbound journal must never contribute a cause.
+				}
+			}
+			await writeFile(join(c.outputDirectory, "terminal-failure.json"), JSON.stringify({
+				sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, executionId: id, podUid: pod.metadata.uid,
+				submitStatus: accepted.result.status, replayRead, journalRead, runtimeErrorCode, modelFailureCode,
+			}) + "\n", {flag: "wx", mode: 0o600, flush: true});
+			fail();
+		}
+		if (!["running", "completed"].includes(accepted.result.status)) fail();
 		let cursor: string | null = null;
 		let completed = false;
         let reply = "";
@@ -262,15 +312,7 @@ async function run() {
 		stage = "actual-runtime-events";
 		while (!completed) {
 			await renew();
-			const read = contracts.RuntimeEventReadRequestV4Schema.parse({
-				...frozen, schemaVersion: 4, requestId: randomUUID(),
-				hostSessionRef: accepted.hostSessionRef,
-				consumer: "platform_worker_persistence", afterCursor: cursor,
-				grant: { schemaVersion: 2, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
-			});
-			const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
-			await waitForHostGrant(eventGrant);
-            const replay = contracts.validateRuntimeReplayResponseV4(await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant }), read);
+			const replay = await readEvents(cursor);
 			for (const event of replay.events) {
 				console.log(JSON.stringify({eventType:event.type,payloadKeys:Object.keys(event.payload??{}),model:event.type==="operation"&&event.payload?.kind==="model"?event.payload.model:undefined,phase:event.payload?.phase}));
                 if (event.executionId !== id) fail();

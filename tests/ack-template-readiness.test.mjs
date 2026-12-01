@@ -782,12 +782,26 @@ globalThis.fetch = async (url, options) => {
       model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
     fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref,
       messages: ['PRIVATE-JOURNAL-SENTINEL'], turns: [{ executionId: r.executionId, turnId: r.turnId, status: 'completed', configVersion: job.runtimeConfigVersion, operationFacts: [fact] }] }));
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed') {
+      fs.appendFileSync(path.join(directory, 'terminal-submit-count'), '1');
+      fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId:'paseo:' + ref, messages:['PRIVATE-JOURNAL-SENTINEL'],
+        turns:[{ executionId:r.executionId, turnId:r.turnId, status:'failed', configVersion:job.runtimeConfigVersion,
+          operationFacts:[{...fact, phase:'failed', failureCode:'request_rejected'}] }] }));
+      return Response.json({schemaVersion:4,hostSessionRef:'host-session',operationId:r.executionId,result:{outcome:'accepted',status:'failed'}});
+    }
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'completed') elapsedDuringSubmit = 16000;
     return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'completed' } });
   }
   if (route.endsWith('/events/read')) {
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed') {
+      fs.appendFileSync(path.join(directory,'terminal-read-count'),'1');
+      return Response.json({schemaVersion:4,hostSessionRef:request.hostSessionRef,executionId:request.executionId,events:[
+        {...base,adapterEventKey:'text',cursor:'c1',type:'text',payload:{delta:'PRIVATE-JOURNAL-SENTINEL'}},
+        {...base,adapterEventKey:'error',cursor:'c2',type:'error',payload:{code:'RUNTIME_EXECUTION_FAILED',message:'Runtime execution failed',retryable:false}},
+        {...base,adapterEventKey:'end',cursor:'c3',type:'completed',payload:{status:'failed'}}]});
+    }
     if (!['completed', 'transient-health', 'transient-clock-budget'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       const payload = { kind: 'model', phase: 'unknown', operationRef: 'model-1', attemptRef: 'attempt-1',
         failureCode: 'response_incomplete', durationMs: 37,
@@ -965,6 +979,43 @@ globalThis.fetch = async (url, options) => {
 		assert.equal(
 			JSON.stringify(receipt).includes("PRIVATE-JOURNAL-SENTINEL"),
 			false,
+		);
+		const terminalOutput = join(directory, "accepted-failed-output");
+		const terminalJob = await save(
+			"accepted-failed-job.json",
+			JSON.stringify({ ...job, outputDirectory: terminalOutput }),
+		);
+		const earlyFailure = run(terminalJob, "accepted-failed");
+		assert.equal(earlyFailure.status, 1);
+		const diagnosticText = await readFile(
+			join(terminalOutput, "terminal-failure.json"),
+			"utf8",
+		);
+		const diagnostic = JSON.parse(diagnosticText);
+		assert.equal(diagnostic.runtimeErrorCode, "RUNTIME_EXECUTION_FAILED");
+		assert.equal(diagnostic.modelFailureCode, "request_rejected");
+		assert.equal(diagnostic.submitStatus, "failed");
+		assert.equal(
+			diagnostic.executionId,
+			JSON.parse(
+				await readFile(join(terminalOutput, "submit-intent.json"), "utf8"),
+			).frozen.executionId,
+		);
+		assert.equal(
+			await readFile(join(directory, "terminal-submit-count"), "utf8"),
+			"1",
+		);
+		assert.equal(
+			await readFile(join(directory, "terminal-read-count"), "utf8"),
+			"1",
+		);
+		assert.doesNotMatch(
+			diagnosticText + earlyFailure.stdout + earlyFailure.stderr,
+			/PRIVATE-JOURNAL-SENTINEL|synthetic-relay-key|synthetic-service-token/,
+		);
+		await assert.rejects(
+			stat(join(terminalOutput, "template-model-preflight.receipt.json")),
+			{ code: "ENOENT" },
 		);
 		for (const outcome of ["unknown", "failed"]) {
 			const input = await save(
