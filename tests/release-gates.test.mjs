@@ -172,10 +172,70 @@ test("a 204 Daily dispatch is recovered by the exact source run", () => {
 	});
 });
 
+test("a successful Daily artifact wins over a newer in-progress attempt", () => {
+	const definition = { id: 61, path: ".github/workflows/daily-gate.yml" };
+	const successful = {
+		id: 42,
+		workflow_id: definition.id,
+		path: definition.path,
+		event: "workflow_dispatch",
+		repository: { full_name: repository },
+		head_repository: { full_name: repository },
+		head_branch: "main",
+		display_title: `main | daily-gate | ${sha}`,
+		status: "completed",
+		conclusion: "success",
+		head_sha: head,
+		run_attempt: 1,
+	};
+	const running = {
+		...successful,
+		id: 43,
+		status: "in_progress",
+		conclusion: null,
+		run_attempt: 1,
+	};
+	let watched;
+	const api = (path) => {
+		if (path === "actions/workflows/daily-gate.yml") return definition;
+		if (path === "actions/workflows/61/runs?branch=main&per_page=100")
+			return { workflow_runs: [running, successful] };
+		if (path === "actions/runs/42") return successful;
+		if (path.startsWith("actions/runs/42/artifacts?"))
+			return {
+				artifacts: [{ id: 7, name: `daily-gate-${sha}-1`, expired: false }],
+			};
+		assert.fail(`unexpected API request: ${path}`);
+	};
+	const receipt = requireDaily(sha, repository, {
+		api,
+		reader: {
+			read: () =>
+				JSON.stringify({
+					sourceSha: sha,
+					validatorSha: head,
+					result: "success",
+					run: "42",
+					attempt: "1",
+				}),
+		},
+		watch: (id) => {
+			watched = id;
+		},
+	});
+	assert.equal(watched, undefined);
+	assert.deepEqual(receipt, {
+		run: 42,
+		attempt: 1,
+		artifact: 7,
+		validatorSha: head,
+	});
+});
+
 test("the environment release uses digests bound to its exact source", () => {
 	const image = {
 		repository: "ghcr.io/agoraio-extensions/agent-infra/web",
-		digest: "sha256:" + "a".repeat(64),
+		digest: `sha256:${"a".repeat(64)}`,
 	};
 	const release = {
 		source: { sha, repository },
