@@ -30,7 +30,7 @@ export function readQueue(id, api = github, reader = previewArtifactReader(proce
 		}
 	}
 	const result = { run: run.id, attempt: run.run_attempt, target, command: run.display_title.split(" | ").at(-1), status: queueState(run, reasons) };
-	if (run.status !== "completed" && ["deploy", "rollback", "accept", "destroy"].includes(result.command)) {
+	if (result.status === "running" && ["deploy", "rollback", "accept", "destroy"].includes(result.command)) {
 		const pages = api(`actions/runs/${id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
 		const jobs = pages.flatMap(page => page.jobs);
 		const writes = jobs.filter(job => target === "production"
