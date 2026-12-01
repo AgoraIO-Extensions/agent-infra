@@ -724,6 +724,7 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["publisher skips image result", w => { w.jobs.write.if = w.jobs.write.if.replace("needs.prepare.result == 'success'", "true"); }],
     ["publisher injects credential", (_, writer) => { writer.jobs.publish_inputs.steps[2].env.GH_TOKEN = "${{ github.token }}"; }],
     ["publisher runs candidate code", (_, writer) => { writer.jobs.publish_inputs.steps[0].env.EXECUTOR_SOURCE_SHA = "${{ inputs.source_sha }}"; }],
+    ["preview writer drops inherited registry secrets", (w) => { delete w.jobs.write.secrets; }],
     ["apply skips publisher", (_, writer) => { writer.jobs.apply.needs = ["prepare"]; }],
     ["apply accepts failed publisher", (_, writer) => { writer.jobs.apply.if = writer.jobs.apply.if.replace("needs.publish_inputs.result == 'success'", "true"); }],
     ["apply skips confirmation", (_, writer) => { writer.jobs.apply.if = writer.jobs.apply.if.replace("github.event.inputs.confirm_slot == 'p1'", "true"); }],

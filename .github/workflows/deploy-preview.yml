@@ -155,6 +155,7 @@ jobs:
     uses: ./.github/workflows/preview-writer.yml
     with:
       release: ${{ needs.prepare.outputs.release }}
+    secrets: inherit
     permissions:
       actions: read
       contents: read

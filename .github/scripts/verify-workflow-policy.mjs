@@ -225,7 +225,7 @@ function validatePreviewDeployment(errors, preview, writer) {
     Object.keys(jobs ?? {}).sort().join() !== "candidate,prepare,status,unavailable,write" ||
     !isDeepStrictEqual(jobs?.write, {
       needs: ["prepare", "candidate"], if: canWrite + preparedCommand(false),
-      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}"}, permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
+      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
     }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}}}}) ||
     !isDeepStrictEqual(writer?.permissions, {}) || Object.keys(writer?.jobs ?? {}).sort().join() !== "apply,cleanup_images,ensure_images,publish_inputs")
     errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
