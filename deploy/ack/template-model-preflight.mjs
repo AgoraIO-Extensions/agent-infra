@@ -2,6 +2,7 @@
 
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { targetReference } from "../release/image-mirror.ts";
+import { readTemplateReportModel } from "./template-report-model.mts";
 import { privateBytes } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
 import { singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
@@ -159,9 +160,17 @@ export function validateTemplatePreflightJob(value) {
 		"approvedRelayOrigin", "grantPrivateKeyFile", "runtimeServiceTokenFile", "relayKeyFile",
 		"sessionRuntimePlacement", "expectedResourceLimits", "expectedNodePrefix", "expectedReply", "placement", "imagePullSecret",
 		"podReadyTimeoutSeconds", "resourceProfileRef", "resources", "codexSessionExecutor", "workspaceSnapshotEgress", "storageSize", "storageClassName", "modelEgress", "dnsEgress", "allowedPodTopologyLabelValues", "validationContext",
-		"imageCacheId", "retainedNativeEci",
+		"imageCacheId", "retainedNativeEci", "originalModelConfiguration",
 	]);
 	if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error("JOB_UNBOUNDED");
+	if (value.originalModelConfiguration !== undefined) {
+		const original = value.originalModelConfiguration;
+		if (value.transport !== "paseo-sdk-pod" || !["claude", "opencode"].includes(value.templateId) ||
+			!original || typeof original !== "object" || Object.keys(original).length !== 2 ||
+			typeof original.file !== "string" || !isAbsolute(original.file) ||
+			typeof original.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(original.sha256))
+			throw new Error("REPORT_MODEL_CONFIGURATION_INVALID");
+	}
 	if (value.transport !== undefined) {
 		const binding = paseoTemplateBinding(value.templateId, value.transport);
 		if (value.driver !== binding.driver || value.protocol !== binding.protocol)
@@ -644,7 +653,7 @@ function matchesSingleAgentImage(reference, templateId, digest, sourceSha, mirro
  * @param {string} expectedJobSha256 Deployment's digest of the original job file.
  * @param {() => Promise<boolean>} [claimPublication] Reserve the original release immediately before creating runtime resources.
  */
-export async function runSingleAgentTemplatePreflight(jobFile, expected, attemptDir, expectedJobSha256, claimPublication) {
+export async function runSingleAgentTemplatePreflight(jobFile, expected, attemptDir, expectedJobSha256, claimPublication, report) {
 	const context = templateValidationContextV1Schema.parse(expected.context);
 	const { kubeconfig, templateId, driver, imageDigest, modelId, configurationRevision, transport, companionCpuLimitPercent } = expected;
 	const bytes = await privateBytes(jobFile);
@@ -660,6 +669,10 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	const stat = await lstat(attemptDir);
 	assert(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, "PREFLIGHT_OUTPUT_NOT_PRIVATE");
 	const outputDirectory = await mkdtemp(join(await realpath(attemptDir), "template-run-"));
+	if (report) {
+		assert(claimPublication === undefined && job.originalModelConfiguration, 'REPORT_REGISTERED_SENDER_REQUIRED');
+		return runTemplatePreflight({...job,outputDirectory},false,false,undefined,{...report,mirror:expected.mirror});
+	}
 	const sessionCompute = await runTemplatePreflight({ ...job, outputDirectory }, false, true, claimPublication);
 	if (sessionCompute === false) return;
 	const validationFile = join(outputDirectory, `template-validation-${templateId}.candidate.json`);
@@ -673,7 +686,7 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 	return { ...input, expectations, outputDirectory, sessionCompute };
 }
 
-async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication) {
+async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, report) {
 	const trialImage = activeCodexTrialImage(job.namespace, job.kubeconfig);
 	if (trialRequested) assert(trialImage, "PREFLIGHT_TRIAL_WORKER_INVALID");
 	if (trialImage)
@@ -710,14 +723,27 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		if (sessionCompute) assertAcsTemplatePreflightJob(job, sessionCompute);
 		else assert(!job.sessionRuntimePlacement, "PREFLIGHT_ACS_JOB_INVALID");
 	}
-	const privateKey = createPrivateKey(await privateFile(job.grantPrivateKeyFile, "GRANT_KEY"));
+	const reportTools = report ? await import('./template-report-resources.mjs') : undefined;
+	if (report) {
+		assert(job.originalModelConfiguration && validationTarget && !singleAgent && !trialRequested &&
+			matchesSingleAgentImage(job.imageReference,job.templateId,job.imageDigest,job.sourceCommit,report.mirror), 'REPORT_TARGET_INVALID');
+	}
+	const reportRelease = report ? await (await import('./template-report-admission.mts')).readReportAdmission(job,report,args=>run([...kubeArgs,...args])) : undefined;
+	const reportAuth = reportTools?.reportAuthority(owner);
+	const privateKey = reportAuth?.key.privateKey ?? createPrivateKey(await privateFile(job.grantPrivateKeyFile, "GRANT_KEY"));
 	const publicKey = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
-	const serviceToken = await readTemplateServiceToken(job);
+	const serviceToken = reportAuth?.transportToken ?? await readTemplateServiceToken(job);
 	const modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
 	if (!/^[\x21-\x7e]{32,4096}$/u.test(modelCredential)) throw new Error("MODEL_CREDENTIAL_INVALID");
 	const relayOrigin = new URL(job.approvedRelayOrigin).origin;
 	const modelEndpoint = job.protocol === "openai-responses-v1" ? `${relayOrigin}/v1` : relayOrigin;
-	const modelConfig = JSON.stringify({
+	const modelConfig = job.originalModelConfiguration ? readTemplateReportModel(
+		await privateBytes(job.originalModelConfiguration.file), {
+			sha256: job.originalModelConfiguration.sha256, configVersion: job.runtimeConfigVersion,
+			modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel,
+			approvedRelayOrigin: job.approvedRelayOrigin,
+		},
+	) : JSON.stringify({
 		schemaVersion: 4,
 		configVersion: job.runtimeConfigVersion,
 		defaultModelOptionId: job.modelOptionId,
@@ -732,6 +758,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}],
 	});
 	const rendered = renderTemplatePreflightPod({ job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage) });
+	const reportResources = report ? await reportTools.renderReportResources(job,rendered,{...report,browserRelease:reportRelease},reportAuth) : undefined;
+	let fileReceiver;
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
 	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
@@ -748,6 +776,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const attestationFile = join(privateDirectory, "attestation");
 		const modelCredentialFile = join(privateDirectory, "model-credential");
 		const generatedJob = join(privateDirectory, "runner-job.json");
+		const signerFile = reportAuth ? join(privateDirectory,'report-key.pem') : job.grantPrivateKeyFile;
+		if (reportAuth) {
+			await writeFile(signerFile,privateKey.export({format:'pem',type:'pkcs8'}),{flag:'wx',mode:0o600});
+			fileReceiver = await reportTools.createReportReceiver(reportResources.objects, (args,input)=>run([...kubeArgs,...args],input),job.outputDirectory);
+		}
 		// Mount and authenticate with the same validated bytes, including across input rotation.
 		await writeFile(serviceTokenFile, serviceToken, { mode: 0o600, flag: "wx" });
 		if (attestation !== undefined) await writeFile(attestationFile, attestation, { mode: 0o600, flag: "wx" });
@@ -835,9 +868,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			runtimeBaseUrl: `http://127.0.0.1:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			reasoningLevel: job.reasoningLevel, runtimeConfigVersion: job.runtimeConfigVersion,
-			configurationRevision: job.configurationRevision, grantIssuer: "ack-template-validation",
+			configurationRevision: job.configurationRevision, grantIssuer: reportAuth?.issuer ?? "ack-template-validation",
 			workerId: "ack-template-validator", grantKeyId: "ack-validation-v1",
-			grantPrivateKeyFile: job.grantPrivateKeyFile, runtimeServiceTokenFile: serviceTokenFile,
+			grantPrivateKeyFile: signerFile, runtimeServiceTokenFile: serviceTokenFile,
 			relayKeyFile: job.relayKeyFile, outputDirectory: job.outputDirectory,
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
 			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
@@ -846,6 +879,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
    ...(job.sessionRuntimePlacement ? { sessionRuntimePlacement: job.sessionRuntimePlacement } : {}),
 			...(job.resourceProfileRef === undefined ? {} : { resources: controlResources(job) }),
 			expectedReply: job.expectedReply ?? "READY", runtimeModuleSha256: actualModuleHash,
+			...(reportResources ? {reportQualification:{...reportResources.scope,podUid:measurementPod.metadata.uid,pvcUid:owned.get('PersistentVolumeClaim'),fileServiceUid:fileReceiver.fileServiceUid,filePodUid:fileReceiver.filePodUid}} : {}),
+			...(job.originalModelConfiguration ? {originalModelConfigurationSha256: job.originalModelConfiguration.sha256} : {}),
 			...(binding ? { sessionExecutorBinding: binding, runtimeDataDirectory: "/workspace/runtime" } : {}),
 		};
 		const submitIntent = join(job.outputDirectory, "submit-intent.json");
@@ -862,7 +897,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const runRunner = async () => {
 			portForward = undefined;
 			const io = singleAgent ? "ignore" : "inherit";
-			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob, "--managed-port-forward"], { stdio: [io, io, io, "ipc"] });
+			const child = spawn(process.execPath, [...(report ? ["--import", pathToFileURL(join(import.meta.dirname,'../../apps/platform-worker/node_modules/tsx/dist/loader.mjs')).href] : ["--experimental-strip-types"]), runner, generatedJob, "--managed-port-forward"], { stdio: [io, io, io, "ipc"] });
 			const exited = once(child, "exit").then(([code]) => code ?? 1);
 			try {
 				const verified = await Promise.race([exited, once(child, "message").then(([message]) => message)]);
@@ -880,6 +915,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
 			hasSubmitted,
 		});
+		if (reportResources) {
+			const receipt=JSON.parse(await privateFile(join(job.outputDirectory,'sdk-report-recovery.json'),'REPORT'));
+			assert(receipt.scope==='sdk-report-recovery' && receipt.sourceCommit===job.sourceCommit && receipt.imageDigest===job.imageDigest && receipt.executionId===reportResources.scope.executionId && receipt.modelConfigurationSha256===job.originalModelConfiguration.sha256,'REPORT_EVIDENCE_INVALID');
+			return receipt;
+		}
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
@@ -926,6 +966,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}) + "\n", { mode: 0o600, flag: "wx" });
 	} finally {
 		portForward?.child.kill("SIGTERM");
+		if (reportResources) {
+			const exists = file => lstat(join(job.outputDirectory,file)).then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
+			if (await exists('submit-intent.json') && !await exists('report-terminal.json')) {
+				await writeFile(join(job.outputDirectory,'report-retained.json'),JSON.stringify({sourceCommit:job.sourceCommit,namespace:job.namespace,owner,podUid:owned.get('Pod'),pvcUid:owned.get('PersistentVolumeClaim'),executionId:reportResources.scope.executionId,privateDirectory,status:'original-operation-unconfirmed'}),{flag:'wx',mode:0o600,flush:true});
+				throw new Error('REPORT_ORIGINAL_OPERATION_UNCONFIRMED');
+			}
+		}
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 		if (trackOwnedResources) {
 			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
@@ -957,6 +1004,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
 			try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
 		}
+		if (fileReceiver) await fileReceiver.remove();
 		if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
 	}
 	return sessionCompute;

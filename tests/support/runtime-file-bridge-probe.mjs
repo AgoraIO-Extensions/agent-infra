@@ -408,7 +408,10 @@ export function createFileBridgeFixture({
 	function authenticated(request) {
 		const expectedHost =
 			typeof hostHeader === "function" ? hostHeader() : hostHeader;
-		if (request.headers.host !== expectedHost) violation("host");
+		if (request.headers.host !== expectedHost) {
+			violation("host");
+			return false;
+		}
 		if (request.headers.authorization !== `Bearer ${scenario.token}`) {
 			violation("service-credential");
 			return false;
@@ -491,7 +494,9 @@ export function createFileBridgeFixture({
 			body.executionGrant.schemaVersion !== 4 ||
 			body.executionGrant.format !== "runtime-execution-jws" ||
 			// 交换只接受本次执行原始签名的 V4 Grant，不接受自报身份。
-			body.executionGrant.token !== scenario.grantToken
+			(scenario.grantSha256 === undefined
+				? body.executionGrant.token !== scenario.grantToken
+				: sha256Hex(body.executionGrant.token) !== scenario.grantSha256)
 		) {
 			violation("exchange-shape");
 			return deny(response);

@@ -3147,3 +3147,129 @@ test("retained native Codex capacity binds its original ECI instance and rejects
 			/PREFLIGHT_RETAINED_ECI_JOB_INVALID/,
 		);
 });
+
+test("the SDK sender preserves the original keyless configuration and restricts every recipient", async () => {
+	const { readTemplateReportModel } = await import(
+		"../deploy/ack/template-report-model.mts"
+	);
+	const option = {
+		modelOptionId: "ordinary",
+		model: "m",
+		protocol: "anthropic-messages-v1",
+		authentication: "api-key",
+		reasoningLevels: ["high"],
+		endpoint: "https://relay.example.test",
+	};
+	const config = {
+		schemaVersion: 4,
+		configVersion: "revision-7",
+		defaultModelOptionId: "ordinary",
+		defaultReasoningLevel: "high",
+		modelOptions: [option],
+	};
+	const raw = JSON.stringify(config, null, 2) + "\n";
+	const sha = (value) => createHash("sha256").update(value).digest("hex");
+	const expected = {
+		sha256: sha(raw),
+		configVersion: "revision-7",
+		modelId: "m",
+		modelOptionId: "ordinary",
+		reasoningLevel: "high",
+		approvedRelayOrigin: option.endpoint,
+	};
+	assert.equal(readTemplateReportModel(Buffer.from(raw), expected), raw);
+	assert.throws(() =>
+		readTemplateReportModel(Buffer.from(raw.trim()), expected),
+	);
+	for (const change of [
+		{ endpoint: "https://elsewhere.example.test" },
+		{ credential: "synthetic" },
+	]) {
+		const edited = JSON.stringify({
+			...config,
+			modelOptions: [option, { ...option, modelOptionId: "other", ...change }],
+		});
+		assert.throws(() =>
+			readTemplateReportModel(Buffer.from(edited), {
+				...expected,
+				sha256: sha(edited),
+			}),
+		);
+	}
+});
+
+test("report recovery matches the original PVC and the terminated Host on both SDKs", async () => {
+	const { verifyTemplateReportRestart } = await import(
+		"../deploy/ack/template-report-restart.mjs"
+	);
+	for (const [templateId, driver] of [
+		["claude", "claude"],
+		["opencode", "acp"],
+	]) {
+		const job = {
+			...baseJob,
+			templateId,
+			driver,
+			transport: "paseo-sdk-pod",
+			resourceProfileRef: "report-sdk",
+			storageClassName: "disk",
+			storageSize: "20Gi",
+			modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+			dnsEgress: [{ ip: "192.0.2.2" }],
+		};
+		const { pod, pvc } = renderTemplatePreflightPod({
+			job,
+			owner: "test-owner",
+			publicKey: "public",
+			modelConfig: "{}",
+			serviceToken: "synthetic",
+		});
+		const expected = {
+			templateId,
+			sourceCommit: job.sourceCommit,
+			imageReference: job.imageReference,
+			podUid: "test-pod",
+			pvcUid: "test-pvc",
+		};
+		pod.metadata.uid = expected.podUid;
+		pod.metadata.resourceVersion = "1";
+		pod.spec.restartPolicy = "Always";
+		pvc.metadata.uid = expected.pvcUid;
+		pvc.spec.volumeName = "durable-volume";
+		pvc.status = { phase: "Bound" };
+		pod.status = {
+			phase: "Running",
+			containerStatuses: pod.spec.containers.map(({ name }) => ({
+				name,
+				ready: true,
+				restartCount: 0,
+				state: { running: { startedAt: "2026-11-01T00:00:00Z" } },
+				containerID: `containerd://${name}`,
+				imageID: job.imageDigest,
+			})),
+		};
+		const before = { kind: "List", items: [pod, pvc] };
+		const after = structuredClone(before);
+		after.items[0].metadata.resourceVersion = "2";
+		const [host, sdk] = after.items[0].status.containerStatuses;
+		host.lastState = {
+			terminated: {
+				containerID: host.containerID,
+				finishedAt: "2026-11-01T00:00:01Z",
+			},
+		};
+		host.containerID = "containerd://new-host";
+		host.restartCount = 1;
+		host.state.running.startedAt = "2026-11-01T00:00:02Z";
+		assert.equal(
+			verifyTemplateReportRestart(before, after, expected).imageDigest,
+			job.imageDigest,
+		);
+		assert.throws(() => verifyTemplateReportRestart(before, before, expected));
+		sdk.restartCount++;
+		assert.throws(() => verifyTemplateReportRestart(before, after, expected));
+		sdk.restartCount--;
+		after.items[1].metadata.uid = "replaced-volume";
+		assert.throws(() => verifyTemplateReportRestart(before, after, expected));
+	}
+});

@@ -112,6 +112,21 @@ function recoveredPublication<T>(history: SingleAgentPublicationHistory<T>, bind
 	return history.result;
 }
 
+/** Run report qualification using the deployment's registered job and application identity. */
+export async function qualifyRegisteredSdkReport(
+	deployment: { readBinding(): Promise<SingleAgentPublicationBinding> },
+	attemptDir: string,
+	report: { browserDeclaration: unknown; modelBinding: unknown },
+) {
+	assert.deepEqual(Object.keys(report).sort(), ["browserDeclaration", "modelBinding"], "REPORT_APPLICATION_SCOPE_REQUIRED");
+	const binding = structuredClone(await deployment.readBinding());
+	assert([binding.revision, binding.releaseId, binding.agentId].every(value => typeof value === "string" && value.trim().length > 0)
+		&& Number.isSafeInteger(binding.expectedConfigurationRevision) && binding.expectedConfigurationRevision > 0
+		&& /^[a-f0-9]{64}$/u.test(binding.jobFileSha256), "REPORT_REGISTERED_SENDER_REQUIRED");
+	assert(isDeepStrictEqual(binding, await deployment.readBinding()), "RUNTIME_INPUT_SINGLE_AGENT_BINDING_CHANGED");
+	return runSingleAgentTemplatePreflight(binding.jobFile, binding.expected, attemptDir, binding.jobFileSha256, undefined, report);
+}
+
 /** Supplying the original approved binding selects read-only recovery, even when the deployment has no record. */
 export async function publishSingleAgentTemplateValidation<T>(deployment: {
 	readBinding(): Promise<SingleAgentPublicationBinding>;

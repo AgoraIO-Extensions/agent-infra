@@ -121,8 +121,9 @@ async function run() {
 		transports.length !== 1 || transports[0].value !== c.transport || transports[0].valueFrom !== undefined
 	)) fail();
 	stage = "runtime-configuration-check";
-	const actualConfiguration = contracts.RuntimeModelConfigurationV4Schema.parse(JSON.parse(
-		nonSecretEnvironment("AGENT_INFRA_RUNTIME_MODEL_CONFIG")));
+	const modelConfigurationText = nonSecretEnvironment("AGENT_INFRA_RUNTIME_MODEL_CONFIG");
+	if (c.originalModelConfigurationSha256 !== undefined && hash(modelConfigurationText) !== c.originalModelConfigurationSha256) fail();
+	const actualConfiguration = contracts.RuntimeModelConfigurationV4Schema.parse(JSON.parse(modelConfigurationText));
 	const selected = actualConfiguration.modelOptions.find((option: any) => option.modelOptionId === c.modelOptionId);
 	if (actualConfiguration.configVersion !== c.runtimeConfigVersion || !selected ||
 		selected.model !== c.modelId || new URL(selected.endpoint).origin !== relay.origin ||
@@ -194,7 +195,7 @@ async function run() {
 		keyDelivery: { relayKey },
 	});
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 120_000);
+	const timeout = setTimeout(() => controller.abort(), c.reportQualification ? 360_000 : 120_000);
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
 		const response = await fetch(new URL(path, origin), {
@@ -210,6 +211,14 @@ async function run() {
 		return JSON.parse(text);
 	}
 	try {
+		if (c.reportQualification !== undefined) {
+			if (!managedForward || resume || !companionMode) fail();
+			stage = "sdk-report-recovery";
+			const {runSdkReport} = await import('./template-report-entry.mts');
+			await runSdkReport(c,c.reportQualification,{signing,signer,serviceToken,signal:controller.signal,wait:waitForHostGrant,post,
+				submit:(request:any,fields:any,claims:any)=>post('/internal/runtime/v4/turns',{businessRequest:request,privateKeyField:contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({schemaVersion:1,context:{...fields,grantId:claims.grantId,requestDigest:claims.requestDigest},keyDelivery:{relayKey}})})});
+			return;
+		}
 		stage = "actual-runtime-submit";
 		// The probe signer runs on macOS while Host runs in the owned VM. Wait
         // until the already-signed grant is valid there; do not backdate claims
@@ -344,6 +353,7 @@ async function run() {
 			executionId: id, hostSessionRefSha256: hash(accepted.hostSessionRef),
 			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime", modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: false, replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
 			modelId: c.modelId, runtimeConfigVersion: c.runtimeConfigVersion,
+			...(c.originalModelConfigurationSha256 ? {modelConfigurationSha256: hash(modelConfigurationText)} : {}),
 			terminalStatus: "completed", cursorSha256: hash(cursor), submittedAt, validatedAt };
 		await writeFile(join(c.outputDirectory, "template-model-preflight.receipt.json"), JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });
 		await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), JSON.stringify(validation, null, 2) + "\n", { mode: 0o600, flag: "wx" });
