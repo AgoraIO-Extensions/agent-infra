@@ -15,7 +15,8 @@ const versionTag = /^v\d+\.\d+\.\d+(?:[-.][a-zA-Z0-9.-]+)?$/u;
 const browserImageNames = ["agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi"];
 const templateNames = ["agent-runtime-host", "agent-runtime-codex", ...browserImageNames, "custom-agent-base"];
 const platformNames = ["web", "platform-api", "platform-worker", "enterprise-directory-sync"];
-const previewBuildJobs = new Map([...templateNames, ...platformNames].map((image) => [`build (${image})`, image]));
+export const previewImageNames = [...templateNames, ...platformNames];
+const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${image})`, image]));
 const maximumReferences = 200;
 
 export type MirrorImage = { name: string; digest: string; source: string };
@@ -230,7 +231,7 @@ export function targetReference(prefix: string, image: Pick<MirrorImage, "name" 
 	return { tag: `${prefix}/${image.name}:sha256-${image.digest.slice(7)}`, pinned: `${prefix}/${image.name}@${image.digest}` };
 }
 
-const prefixPattern = /^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/u;
+export const prefixPattern = /^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/u;
 
 /**
  * Where manifests and blobs are read from, in order. GHCR itself is the default; in-China pull-through mirrors of
@@ -380,8 +381,27 @@ async function planCommand(output: string) {
 	console.info(JSON.stringify({ status: plan.status, sourceSha: plan.sourceSha, images: plan.images.length }));
 }
 
-async function copyCommand(planFile: string, output: string) {
-	const plan = JSON.parse(await readFile(planFile, "utf8")) as MirrorPlan;
+/** Re-establish a release admitted before waiting for the p1 writer. A destroy may have completed meanwhile. */
+export function planFromAdmittedPreview(encoded: string, sourceSha: string): MirrorPlan {
+	assert(encoded.length > 0 && encoded.length < 64 * 1024 && /^[a-f0-9]{40}$/u.test(sourceSha), "MIRROR_PREVIEW_RELEASE_INVALID");
+	const release = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+	assert(release.source?.repository === repository && release.source.previewSlot === "p1" && release.source.sha === sourceSha, "MIRROR_PREVIEW_RELEASE_INVALID");
+	const expected = new Set(previewImageNames);
+	const images: MirrorImage[] = [];
+	for (const manifest of Object.values(release.manifests) as { commitSha: string; platform: string; images: Record<string, { repository: string; digest: string }> }[]) {
+		assert(manifest.commitSha === sourceSha && manifest.platform === "linux/amd64", "MIRROR_PREVIEW_RELEASE_INVALID");
+		for (const image of Object.values(manifest.images)) {
+			const source = image.repository + "@" + image.digest;
+			const name = image.repository.slice(sourcePrefix.length + 1);
+			assert(expected.delete(name) && image.repository === sourcePrefix + "/" + name && digestPattern.test(image.digest), "MIRROR_PREVIEW_RELEASE_INVALID");
+			images.push({ name, source, digest: image.digest });
+		}
+	}
+	assert(expected.size === 0, "MIRROR_PREVIEW_RELEASE_INVALID");
+	return { schemaVersion: 1, status: "planned", previewSlot: "p1", sourceSha, images };
+}
+
+async function copyCommand(plan: MirrorPlan, output: string) {
 	assert(plan.schemaVersion === 1 && (plan.status === "planned" || plan.status === "skipped"), "MIRROR_PLAN_INVALID");
 	if (plan.status === "planned") for (const image of plan.images) parseMirrorReferences(image.source);
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
@@ -433,7 +453,9 @@ async function copyCommand(planFile: string, output: string) {
 async function main() {
 	const [action, first, second] = process.argv.slice(2);
 	if (action === "plan" && first && !second) return planCommand(first);
-	if (action === "copy" && first && second) return copyCommand(first, second);
+	if (action === "copy" && first && second) return copyCommand(JSON.parse(await readFile(first, "utf8")) as MirrorPlan, second);
+	if (action === "ensure-preview" && first && !second)
+		return copyCommand(planFromAdmittedPreview(process.env.PREVIEW_RELEASE ?? "", process.env.PREVIEW_SHA ?? ""), first);
 	throw new Error("MIRROR_ARGUMENTS_INVALID");
 }
 

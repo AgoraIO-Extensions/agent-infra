@@ -275,7 +275,7 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
 在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 的 p1 配置，
 `preview` 身份读取本次运行的配置包，用 main 上的执行器完成 bootstrap、模板预检、部署和回读。
-配置包绑定运行编号和 attempt。部署或销毁失败后，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
+配置包绑定运行编号和 attempt。部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
 同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
@@ -403,7 +403,7 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 p1 父部署在来源回执标明槽位仓库，子构建继承父部署的选择。同步作业将这十个镜像写入现有 Registry
 前缀下的 `preview/p1/<镜像名>`，生成带槽位的 v2 回执。新部署在修改槽位前使用私有拉取身份逐一核对目标仓库的十个 manifest digest。
 已安装版本按当次发布回执恢复。生产、保留模板与 PostgreSQL 等共享基础镜像使用原仓库。
-预览同步和手动补同步使用独立并发组，正式发布同步保留自己的队列。
+预览构建的自动同步、按运行号补同步以及 p1 镜像回收共用 Registry 写入队列。槽位写手取得部署队列后按准入回执重新核对十个镜像，补齐排队期间被销毁回收的 manifest，再执行 Apply。
 
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。
@@ -414,7 +414,7 @@ self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部�
 crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 校验。镜像同步复用部署执行器的 HTTPS 下载器，
 单次连接最多 10 秒，每次尝试最多 240 秒，速率低于 1 KiB/s 持续 20 秒即提前中止，最多尝试 4 次。
 每次重试保留已接收字节并请求 Range 续传，服务端拒绝续传时清空临时文件后重新下载。下载或校验失败以具名错误结束，
-通过后才向后续步骤提供工具路径；Registry 凭据仍只进入原复制步骤。
+通过后才向后续步骤提供工具路径。Registry 凭据的用途见下述镜像操作范围。
 
 集群内直连 GHCR 同样慢，所以同步 job 按顺序经一个或多个国内 GHCR 拉取代理读取镜像。代理地址只保存在
 受保护 Environment Secret 中，不写入仓库、日志、Summary 或 Artifact，以免被公开滥用。代理只负责传输：
@@ -423,10 +423,11 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 
 - 复制必须逐字节保留 manifest，复制后回读 digest 与发布回执一致；会改写 manifest 或重新包装
   index 的工具不能使用。
-- 推送凭据是只能写入单个 project 的机器账号，只放在受保护 Environment Secret，只传给复制步骤。
+- 单个 project 的 Registry 机器账号保存在受保护 Environment Secret 中，只传给镜像复制、写锁内的 p1 镜像补齐和显式销毁后的 p1 清理步骤。
+  复制和补齐需要拉取与推送。清理需要读取及删除目标仓库中具名的 Harbor artifact，执行器将删除目标限定在 p1 专仓和当次安装的 digest。
   它是本仓库 GitHub 侧唯一的生产相关凭据；同步 workflow 不取得 kubeconfig 或集群 Secret，
   GHCR 只用 workflow 自身的只读 token。
 - 生产 lane 的标准镜像从内部 Registry 按同一 digest 拉取。部署执行器在 `diff` 前核对本次渲染引用的
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
-- 内部 Registry 的镜像清理策略另行定义，定义前不删除已同步的 digest。
+- 显式销毁 p1 时，首次尝试在写入前记录当次安装及其保留的 Helm 成功版本实际采用的镜像。清理端核对安装时的物理仓库前缀指纹、镜像名和摘要。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装的 p1 专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。

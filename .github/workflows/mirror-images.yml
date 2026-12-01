@@ -40,6 +40,10 @@ jobs:
       github.event.workflow.id == github.event.workflow_run.workflow_id &&
       (github.event.workflow.path == '.github/workflows/publish-images.yml' ||
       (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))
+    concurrency:
+      group: ${{ (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' || inputs.publish_run_id != '') && 'registry-preview-p1' || format('registry-publication-{0}', github.run_id) }}
+      queue: max
+      cancel-in-progress: false
     runs-on: agent-infra-mirror
     timeout-minutes: 90
     environment: internal-registry-mirror

@@ -402,6 +402,47 @@ export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.
 	return source.branchSha256;
 }
 
+export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env)) {
+	const { parentRunId, mainSha } = protectedExecutor("preview-destroy-target.json", env);
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | destroy");
+	const first: Run = actions.api(`actions/runs/${parentRunId}/attempts/1`);
+	assert(trusted(first, definition) && first.id === parentRunId && first.run_attempt === 1 && first.head_sha === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	const value = JSON.parse(readReceipt(actions, first, artifacts(actions, first), "preview-destroy-target", "preview-destroy-target.json"));
+	assert(value.runId === String(parentRunId) && value.attempt === "1" && value.executor === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	return value;
+}
+
+function fields(object: unknown, keys: string[]): asserts object is Record<string, unknown> {
+	assert(object && typeof object === "object" && !Array.isArray(object) &&
+		Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key)), "PREVIEW_INSTALLED_RELEASE_INVALID");
+}
+
+export function installedManifestImages(manifests: unknown, sourceSha: string, skipIncomplete = false) {
+	if (skipIncomplete && Object.entries(manifestKeys).some(([group, roles]) => {
+		const manifest = (manifests as Record<string, any>)?.[group];
+		return !manifest || ["schemaVersion", "commitSha", "platform"].some(key => manifest[key] === undefined) ||
+			Object.keys(roles).some(role => !manifest.images?.[role]?.repository || !manifest.images[role].digest);
+	})) return [];
+	fields(manifests, Object.keys(manifestKeys));
+	const result: { name: string; digest: string }[] = [];
+	for (const [manifestName, keys] of Object.entries(manifestKeys)) {
+		const manifest = manifests[manifestName];
+		fields(manifest, ["schemaVersion", "commitSha", "platform", "images"]);
+		assert(manifest.schemaVersion === 1 && manifest.commitSha === sourceSha &&
+			manifest.platform === "linux/amd64", "PREVIEW_INSTALLED_RELEASE_INVALID");
+		const images = manifest.images;
+		fields(images, Object.keys(keys));
+		for (const [role, imageName] of Object.entries(keys)) {
+			const image = images[role];
+			fields(image, ["repository", "digest"]);
+			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
+				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
+			result.push({ name: imageName, digest: image.digest });
+		}
+	}
+	return result;
+}
+
 // Read only the producer named by the installed revision. Recovery never starts a build.
 export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
 	const { mainSha } = protectedExecutor(output, env);
@@ -420,10 +461,6 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	const listed = artifacts(actions, run);
 	assert(listed.some(item => item.name === name && !item.expired), "PREVIEW_INSTALLED_RELEASE_MISSING");
 	const value = jsonObject(readReceipt(actions, run, listed, name, "preview-release.json"), "PREVIEW_INSTALLED_RELEASE_INVALID");
-	function fields(object: unknown, keys: string[]): asserts object is Record<string, unknown> {
-		assert(object && typeof object === "object" && !Array.isArray(object) &&
-			Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key)), "PREVIEW_INSTALLED_RELEASE_INVALID");
-	}
 	fields(value, ["source", "manifests"]);
 	const { source, manifests } = value;
 	const scoped = source && typeof source === "object" && Object.hasOwn(source, "previewSlot");
@@ -431,21 +468,7 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	assert(!scoped || (slot === "p1" && source.previewSlot === slot), "PREVIEW_INSTALLED_RELEASE_INVALID");
 	assert(source.repository === repository && source.sha === state.sourceSha && source.branchSha256 === state.branchSha256 &&
 		positive(source.releaseRun) && positive(source.attempt), "PREVIEW_INSTALLED_RELEASE_INVALID");
-	fields(manifests, Object.keys(manifestKeys));
-	for (const [manifestName, keys] of Object.entries(manifestKeys)) {
-		const manifest = manifests[manifestName];
-		fields(manifest, ["schemaVersion", "commitSha", "platform", "images"]);
-		assert(manifest.schemaVersion === 1 && manifest.commitSha === state.sourceSha &&
-			manifest.platform === "linux/amd64", "PREVIEW_INSTALLED_RELEASE_INVALID");
-		const images = manifest.images;
-		fields(images, Object.keys(keys));
-		for (const [role, imageName] of Object.entries(keys)) {
-			const image = images[role];
-			fields(image, ["repository", "digest"]);
-			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
-				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
-		}
-	}
+	installedManifestImages(manifests, state.sourceSha);
 	writeFileSync(output, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
 }
 
