@@ -47,6 +47,8 @@ export interface RuntimeMessagesRequest {
 }
 
 export interface RuntimeMessagesTransportOptions {
+	/** Local API model ID for a trusted client configuration. */
+	readonly clientModel?: string;
 	readonly projectReads?: {
 		verifySources(): Promise<void>;
 		revalidate(): void;
@@ -484,7 +486,7 @@ export async function openRuntimeMessagesTransport(
 				if (
 					closed ||
 					controller.signal.aborted ||
-					body.model !== options.model ||
+					body.model !== (options.clientModel ?? options.model) ||
 					!Array.isArray(body.messages) ||
 					(!counting &&
 						(body.stream !== true ||
@@ -555,7 +557,9 @@ export async function openRuntimeMessagesTransport(
 					{
 						method: "POST",
 						headers,
-						body: JSON.stringify(body),
+						body: JSON.stringify(
+							options.clientModel ? { ...body, model: options.model } : body,
+						),
 						redirect: "error",
 						signal: controller.signal,
 					},

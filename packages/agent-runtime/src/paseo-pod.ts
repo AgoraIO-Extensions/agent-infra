@@ -268,6 +268,16 @@ export function openCodeBrowserToolNames(permit: PiPaseoBrowserPermit) {
 	];
 }
 
+// OpenCode 1.19 selects apply_patch from the API model ID. Workspace mutations
+// use only its single-file Write and Edit tools and their authorized commit path.
+export function openCodeWorkspaceApiModel(model: string) {
+	return model.includes("gpt-") &&
+		!model.includes("oss") &&
+		!model.includes("gpt-4")
+		? "platform-workspace-model"
+		: undefined;
+}
+
 export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
@@ -284,6 +294,9 @@ export async function openCodePodConfig(
 		(file): file is string => file !== undefined,
 	);
 	const modelId = `anthropic/${permit.model}`;
+	const apiModel = mutations
+		? openCodeWorkspaceApiModel(permit.model)
+		: undefined;
 	const browserTools = permit.browser
 		? openCodeBrowserToolNames(permit.browser)
 		: [];
@@ -309,6 +322,7 @@ export async function openCodePodConfig(
 				options: { baseURL: `${endpoint}/v1`, apiKey: permit.proxyToken },
 				models: {
 					[permit.model]: {
+						...(apiModel ? { id: apiModel } : {}),
 						name: "Configured model",
 						reasoning: true,
 						variants: Object.fromEntries(

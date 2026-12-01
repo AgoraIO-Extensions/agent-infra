@@ -15,6 +15,7 @@ import {
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import {
 	openCodeBrowserToolNames,
+	openCodeWorkspaceApiModel,
 	openPiPodDaemon,
 	piPodPaths,
 } from "./paseo-pod.js";
@@ -154,6 +155,9 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				...option,
 				effort: session.selection.reasoningLevel,
 				client: "opencode",
+				...(mutations && {
+					clientModel: openCodeWorkspaceApiModel(option.model),
+				}),
 				...(browser
 					? { permittedClientTools: openCodeBrowserToolNames(browser.permit) }
 					: {}),
