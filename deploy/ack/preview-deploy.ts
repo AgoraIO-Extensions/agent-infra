@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
@@ -17,6 +17,40 @@ const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
 type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept" };
+
+type NetworkPolicyEnvironment = Pick<NodeJS.ProcessEnv,
+	"ACK_NETWORKPOLICY_EVIDENCE_FILE" | "ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
+
+export function networkPolicyEnvironment(laneRoot: string): NetworkPolicyEnvironment {
+	const privateDirectory = (path: string) => {
+		const stat = lstatSync(path, { throwIfNoEntry: false });
+		assert(path.startsWith("/") && stat?.isDirectory() && !stat.isSymbolicLink() &&
+			(stat.mode & 0o077) === 0 && stat.uid === process.getuid?.() && realpathSync(path) === path,
+			"PREVIEW_NETWORKPOLICY_INPUT_PATH_INVALID");
+	};
+	privateDirectory(laneRoot);
+	const root = realpathSync(laneRoot);
+	const secrets = join(root, ".secrets");
+	privateDirectory(secrets);
+	const directory = join(secrets, "p1");
+	privateDirectory(directory);
+	assert(realpathSync(directory) === directory, "PREVIEW_NETWORKPOLICY_INPUT_PATH_INVALID");
+	const privateFile = (name: string) => {
+		const file = join(directory, name);
+		const stat = lstatSync(file, { throwIfNoEntry: false });
+		assert(stat?.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && (stat.mode & 0o077) === 0 &&
+			stat.uid === process.getuid?.() && realpathSync(file) === file, "PREVIEW_NETWORKPOLICY_INPUT_INVALID");
+		return file;
+	};
+	const environment: NetworkPolicyEnvironment = {
+		ACK_NETWORKPOLICY_EVIDENCE_FILE: privateFile("evidence.json"),
+	};
+	const config = join(directory, "networkpolicy-config.json");
+	if (lstatSync(config, { throwIfNoEntry: false })) {
+		environment.ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE = privateFile("networkpolicy-config.json");
+	}
+	return environment;
+}
 
 export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	assert(env.GITHUB_REPOSITORY === repository && env.GITHUB_REF === "refs/heads/main" &&
@@ -140,6 +174,7 @@ export function deployPreview(original: NodeJS.ProcessEnv) {
 			AGENT_INFRA_CHART_DIR: join(checkout, "deploy/ack/chart"), AGENT_INFRA_RELEASE_FILE: releaseFile,
 			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets/p1/material/relay-key"),
 			AGENT_INFRA_PREVIEW_LOG_FILE: log, ASSUME_YES: "1" };
+		if (inputs.command === "deploy") Object.assign(env, networkPolicyEnvironment(laneRoot));
 		const command = (phase: string, ...args: string[]) => {
 			appendFileSync(fd, phase + "\n");
 			execFileSync("bash", [join(laneRoot, "deploy.sh"), "p1", phase, ...args], { env, cwd: laneRoot,
