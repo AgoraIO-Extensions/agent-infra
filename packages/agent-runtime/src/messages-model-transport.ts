@@ -4,6 +4,7 @@ import { createServer, type ServerResponse } from "node:http";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { forwardClaudeMessages } from "./claude-messages-stream.js";
 import { validateModelAccess } from "./codex-app-server-bridge.js";
+import openCodeRelease from "./opencode-release.json" with { type: "json" };
 
 export type RuntimeMessagesTransportStage =
 	| "request"
@@ -532,7 +533,7 @@ export async function openRuntimeMessagesTransport(
 						options.client === "pi"
 							? "agent-infra-pi/0.99.0"
 							: options.client === "opencode"
-								? "agent-infra-opencode/1.19.0"
+								? `agent-infra-opencode/${openCodeRelease.nativeVersion}`
 								: "claude-cli/2.1.246 (external, sdk-ts, agent-sdk/0.3.246)",
 					"x-app": "cli",
 				};
