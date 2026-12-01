@@ -75,6 +75,7 @@ import {
 	createProductionConversationRuntimeResolverV2,
 	createProductionSessionSandboxReceiverV1,
 	createSessionSandboxResourceInputResolverV1,
+	isCoreSandboxPodReplacedV1,
 } from "./conversation-deployment.js";
 import {
 	fakeKubernetesApi,
@@ -84,7 +85,11 @@ import {
 } from "./kubernetes.fixture.js";
 import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
 import { workloadResourceNameV1 } from "./kubernetes-runtime-comparison.js";
-import { sessionSandboxServiceTokenV1 } from "./session-workload-adapter.js";
+import {
+	sessionSandboxIdentityAnnotationsV1,
+	sessionSandboxLabelsV1,
+	sessionSandboxServiceTokenV1,
+} from "./session-workload-adapter.js";
 import { skillHubDeliveryIdentityV1 } from "./skill-hub-delivery.js";
 import { nativeEgressFixture } from "./test-support/native-egress.js";
 import {
@@ -216,6 +221,77 @@ function fixture() {
 		}),
 	};
 }
+
+it("only reports a replaced Core Pod when the recorded Sandbox identity still owns it", async () => {
+	const f = fixture();
+	const namespace = f.client.namespace;
+	const identity = {
+		agentId: "agent-a",
+		sessionId: "conversation-a",
+		sandboxId: "allocation-a",
+		generation: 2,
+	};
+	const name = "sandbox-allocation-a";
+	f.seed({
+		apiVersion: "v1",
+		kind: "Pod",
+		metadata: {
+			name,
+			namespace,
+			uid: "replacement-pod",
+			resourceVersion: "1",
+			labels: sessionSandboxLabelsV1(identity),
+			annotations: {
+				...sessionSandboxIdentityAnnotationsV1(identity),
+				"agent-infra.agora.io/fence": "3",
+				"agent-infra.agora.io/managed": "session-sandbox-v1",
+			},
+			ownerReferences: [
+				{
+					apiVersion: "agents.x-k8s.io/v1beta1",
+					kind: "Sandbox",
+					name,
+					uid: "sandbox-uid",
+					controller: true,
+				},
+			],
+		},
+	});
+	const binding = {
+		...identity,
+		resourceFence: 3,
+		pod: {
+			kind: "Pod" as const,
+			namespace,
+			name,
+			uid: "original-pod",
+			resourceVersion: "1",
+		},
+		sandbox: {
+			kind: "Sandbox" as const,
+			namespace,
+			name,
+			uid: "sandbox-uid",
+			resourceVersion: "1",
+		},
+	};
+
+	await expect(isCoreSandboxPodReplacedV1(f.client, binding)).resolves.toBe(
+		true,
+	);
+	const live = f.resources.get(`Pod/${name}`);
+	if (!live?.metadata) throw new Error("Expected live Core Pod");
+	live.metadata.uid = "original-pod";
+	await expect(isCoreSandboxPodReplacedV1(f.client, binding)).resolves.toBe(
+		false,
+	);
+	live.metadata.uid = "replacement-pod";
+	if (!live.metadata.annotations) throw new Error("Expected Pod annotations");
+	live.metadata.annotations["agent-infra.agora.io/fence"] = "4";
+	await expect(isCoreSandboxPodReplacedV1(f.client, binding)).resolves.toBe(
+		false,
+	);
+});
 
 it.each([
 	{ templateId: "opencode", driver: "acp", weighted: false },
