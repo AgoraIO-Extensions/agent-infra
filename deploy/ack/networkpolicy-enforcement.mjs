@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
@@ -476,19 +476,25 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 	try {
 		const policy = read("mutatingadmissionpolicies", "MutatingAdmissionPolicy");
 		const binding = read("mutatingadmissionpolicybindings", "MutatingAdmissionPolicyBinding");
-		const scope = {
-			namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": namespace } },
-			objectSelector: { matchLabels: { "agent-infra.agora.io/managed": "session-sandbox-v1" } },
+		// The platform installer uses this same chart to own the amd64 p1 pair.
+		const expected = renderedDocuments(execFileSync("helm", [
+			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
+			"--namespace", namespace, "--kube-version", "1.36.0",
+			"--show-only", "templates/session-eci-placement.yaml",
+			"--set", "sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=true,sessionRuntimeScheduling.architecture=amd64",
+		], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] }));
+		const normalizedSpec = (object) => {
+			const spec = structuredClone(object.spec);
+			const match = spec.matchConstraints ?? spec.matchResources;
+			if (match.matchPolicy === "Equivalent") delete match.matchPolicy;
+			for (const rule of match.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
+			return spec;
 		};
-		const { matchPolicy, resourceRules, ...policyScope } = policy.spec.matchConstraints;
-		const { matchPolicy: bindingMatchPolicy, ...bindingScope } = binding.spec.matchResources;
-		const podCreation = { apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["pods"] };
-		if (!same(policyScope, scope) || !same(bindingScope, scope) ||
-			![undefined, "Equivalent"].includes(matchPolicy) ||
-			![undefined, "Equivalent"].includes(bindingMatchPolicy) ||
-			!(same(resourceRules, [podCreation]) || same(resourceRules, [{ ...podCreation, scope: "*" }])) ||
-			binding.spec.paramRef !== undefined || policy.spec.paramKind !== undefined)
-			fail("SESSION_PLACEMENT_UNPROVEN");
+		if (expected.length !== 2 || ![policy, binding].every((live) => {
+			const desired = expected.find((object) =>
+				object.kind === live.kind && object.apiVersion === live.apiVersion && object.metadata?.name === name);
+			return desired && same(normalizedSpec(desired), normalizedSpec(live));
+		})) fail("SESSION_PLACEMENT_UNPROVEN");
 		return [policy, binding];
 	} catch {
 		fail("SESSION_PLACEMENT_UNPROVEN");

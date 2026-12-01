@@ -37,6 +37,7 @@ import {
 import { acsPodMetadataV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
+	platformSessionAdmission,
 	probeAgentKey,
 	probePolicyEvidence,
 	renderedEnforcementManifest,
@@ -1435,31 +1436,11 @@ process.exit(1);
 	const documents = parseAllDocuments(
 		f.renderedManifest.replaceAll("agent-infra-session-", p1 + "-session-"),
 	).map((doc) => doc.toJS());
-	const platformPair = documents.filter((doc) =>
-		doc.kind.startsWith("MutatingAdmission"),
-	);
-	for (const item of platformPair) {
-		item.apiVersion = "admissionregistration.k8s.io/v1";
-		item.metadata.annotations = { "agent-infra.agora.io/p1-platform": "p1" };
-		item.metadata.labels = {
-			"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
-		};
-		const scope = item.spec.matchConstraints ?? item.spec.matchResources;
-		scope.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] = p1;
-		if (item.kind === "MutatingAdmissionPolicy")
-			scope.resourceRules = [
-				{
-					apiGroups: [""],
-					apiVersions: ["v1"],
-					operations: ["CREATE"],
-					resources: ["pods"],
-				},
-			];
-	}
+	const platformPair = platformSessionAdmission(p1);
 	const p1Manifest = documents
 		.filter(
 			(doc) =>
-				!platformPair.includes(doc) &&
+				!doc.kind.startsWith("MutatingAdmission") &&
 				!doc.metadata?.name?.endsWith("-session-network-compute"),
 		)
 		.map((doc) => stringify(doc))
@@ -1491,14 +1472,37 @@ process.exit(1);
 		JSON.parse(preview.stdout).workerPlacementSource.renderedManifestSha256,
 		createHash("sha256").update(p1Manifest).digest("hex"),
 	);
-	platformPair[0].spec.matchConstraints.resourceRules[0].operations = [
-		"UPDATE",
-	];
-	const drift = spawnSync(process.execPath, [script], {
-		encoding: "utf8",
-		env: { ...p1Env, KUBECTL_BIN: await stub(false, platformResources) },
-	});
-	assert.equal(JSON.parse(drift.stderr).code, "SESSION_PLACEMENT_UNPROVEN");
+	for (const modify of [
+		(policy) => {
+			policy.spec.matchConstraints.resourceRules[0].operations = ["UPDATE"];
+		},
+		(policy) => {
+			delete policy.spec.matchConditions;
+		},
+		(policy) => {
+			const patch = policy.spec.mutations[0].jsonPatch;
+			patch.expression = patch.expression.replaceAll(
+				"NoSchedule",
+				"PreferNoSchedule",
+			);
+		},
+	]) {
+		const drifted = structuredClone(platformPair[0]);
+		modify(drifted);
+		assert.notDeepEqual(drifted, platformPair[0]);
+		const drift = spawnSync(process.execPath, [script], {
+			encoding: "utf8",
+			env: {
+				...p1Env,
+				KUBECTL_BIN: await stub(false, {
+					...platformResources,
+					[`mutatingadmissionpolicies/${p1}-session-eci`]: drifted,
+				}),
+			},
+		});
+		assert.equal(drift.status, 2, drift.stderr);
+		assert.equal(JSON.parse(drift.stderr).code, "SESSION_PLACEMENT_UNPROVEN");
+	}
 
 	const code = (result) => JSON.parse(result.stderr.trim()).code;
 	const failing = (override, expected) => {

@@ -32,6 +32,7 @@ import {
 } from "../packages/platform-core/src/workload-network-policy.ts";
 import {
 	networkPolicyDeploymentConfig,
+	platformSessionAdmission,
 	renderedEnforcementManifest,
 	workerConfigurationInputs,
 	workerConfigurationSource,
@@ -669,29 +670,11 @@ test("p1 render reads platform admission and preserves the release manifest dige
 			{ namespace },
 		);
 	const objects = parseAllDocuments(chartOwnedManifest).map((d) => d.toJS());
-	const admission = objects.filter((item) =>
-		item.kind.startsWith("MutatingAdmission"),
-	);
-	for (const item of admission) {
-		item.metadata.uid = "00000001-0000-4000-8000-000000000000";
-		item.metadata.annotations = { "agent-infra.agora.io/p1-platform": "p1" };
-		item.metadata.labels = {
-			"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
-		};
-		if (item.kind === "MutatingAdmissionPolicy")
-			item.spec.matchConstraints.resourceRules = [
-				{
-					apiGroups: [""],
-					apiVersions: ["v1"],
-					operations: ["CREATE"],
-					resources: ["pods"],
-				},
-			];
-	}
+	const admission = platformSessionAdmission(namespace);
 	const renderedManifest = objects
 		.filter(
 			(item) =>
-				!admission.includes(item) &&
+				!item.kind.startsWith("MutatingAdmission") &&
 				!item.metadata?.name?.endsWith("-session-network-compute"),
 		)
 		.map((item) => stringify(item))

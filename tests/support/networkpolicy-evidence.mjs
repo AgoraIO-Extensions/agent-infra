@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { stringify } from "yaml";
+import { fileURLToPath } from "node:url";
+import { parseAllDocuments, stringify } from "yaml";
 import { placementSelectorSha256V1 } from "../../deploy/ack/networkpolicy-enforcement.mjs";
 import {
 	networkPolicyEvidenceSha256V1,
@@ -90,6 +92,37 @@ export function probePolicyEvidence(
 }
 
 /** The rendered objects the gate reads: Worker placement env and Session ECI admission. */
+export function platformSessionAdmission(namespace) {
+	const rendered = execFileSync(
+		"helm",
+		[
+			"template",
+			"agent-infra",
+			fileURLToPath(new URL("../../deploy/ack/chart", import.meta.url)),
+			"--namespace",
+			namespace,
+			"--kube-version",
+			"1.36.0",
+			"--show-only",
+			"templates/session-eci-placement.yaml",
+			"--set",
+			"sessionRuntimeScheduling.enabled=true",
+		],
+		{ encoding: "utf8" },
+	);
+	return parseAllDocuments(rendered).map((doc) => {
+		const item = doc.toJS();
+		item.metadata.uid = policyUid;
+		item.metadata.annotations = { "agent-infra.agora.io/p1-platform": "p1" };
+		item.metadata.labels["app.kubernetes.io/managed-by"] =
+			"agent-infra-preview-installer";
+		const match = item.spec.matchConstraints ?? item.spec.matchResources;
+		match.matchPolicy = "Equivalent";
+		for (const rule of match.resourceRules ?? []) rule.scope = "*";
+		return item;
+	});
+}
+
 export function renderedEnforcementManifest(
 	namespace,
 	placement,
