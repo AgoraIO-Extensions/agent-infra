@@ -215,8 +215,8 @@ GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次�
 head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
 关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
 
-镜像准备、Daily 验证和生产审批先于写入排队。Release Queue 复用 GitHub Actions concurrency，
-同一环境或槽位的写入、回滚和业务验收依次运行。预览槽位在配置投递和 Apply 之间持续持锁。
+Release Queue 使用 GitHub Actions concurrency。同一生产环境或预览槽位的发布、回滚和业务验收
+在工作流开始时排队。获得槽位后完成该命令所需的镜像准备、Daily 验证、审批和环境写入。
 运行中的写入执行到结束。GitHub 可用新请求取代尚未开始的同组请求；队列状态从 Actions run
 和取消原因回读。只读查询独立执行。各 lane 继续推进自己的 MAP 和其余 AC，仅需该目标环境的
 AC 等待对应 run。
@@ -348,7 +348,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
-  创建正式 tag 即批准日常版本发布，以下三类专属审批仍保留。空版本从生产已部署 revision 的
+  创建正式 tag 即批准日常版本发布，以下三类变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
   计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
@@ -366,8 +366,8 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
   `cutover`、`cutover-rollback` 和 `destroy` 继续由部署负责人人工执行。
-- **需要部署负责人批准**：以下情况在独立的审批 Environment 中经部署负责人批准后才写集群，
-  未批准不执行任何写操作。`production` Environment 只限 `main`，不设审批人，日常部署无需逐次批准。
+- **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
+  将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
   1. 本次部署的 App source 含数据库尚未应用的迁移，或数据库已应用的迁移比该 source 新；
   2. `rollback`，且目标只能是 release history 中状态为 deployed 或 superseded 的 revision，

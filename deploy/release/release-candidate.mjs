@@ -56,13 +56,14 @@ function dailyRuns(definition, api) {
 	return response.workflow_runs;
 }
 
-export function latestDailyRun(runs, sha, repo, afterId = 0) {
+function latestDailyRun(runs, sha, repo, afterId = 0) {
 	return runs.filter(item => item.id > afterId && matchesDaily(item, sha, repo)).sort((a, b) => b.id - a.id)[0];
 }
 
 function discoverDailyRun(definition, sha, repo, api, sleep, afterId) {
 	for (let attempt = 0; attempt < dailyPollAttempts; attempt += 1) {
-		const run = latestDailyRun(dailyRuns(definition, api), sha, repo, afterId);
+		const dispatched = dailyRuns(definition, api).filter(item => item.event === "workflow_dispatch");
+		const run = latestDailyRun(dispatched, sha, repo, afterId);
 		if (run) return run;
 		if (attempt + 1 < dailyPollAttempts) sleep();
 	}
@@ -90,7 +91,10 @@ export function requireDaily(sha, repo, options = {}) {
 	if (!id) {
 		const result = api("actions/workflows/" + definition.id + "/dispatches", ["-H", "X-GitHub-Api-Version: 2026-03-10", "-f", "ref=main", "-f", "inputs[source_sha]=" + sha]);
 		id = result?.workflow_run_id;
-		if (!Number.isSafeInteger(id) || id <= 0) id = discoverDailyRun(definition, sha, repo, api, sleep, run?.id ?? 0)?.id;
+		if (result === undefined) {
+			const lastSeen = Math.max(0, ...runs.map(item => item.id));
+			id = discoverDailyRun(definition, sha, repo, api, sleep, lastSeen)?.id;
+		}
 	}
 	assert(Number.isSafeInteger(id) && id > 0, "Daily Gate run ID unavailable");
 	if (id !== run?.id || run?.status !== "completed") watch(id, repo);

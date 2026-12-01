@@ -26,14 +26,11 @@ on:
         default: ""
 permissions: {}
 concurrency:
-  group: ${{ (inputs.command == 'status' || inputs.command == 'diff' || inputs.command == 'verify') && format('read-production-{0}', github.run_id) || 'deploy-production' }}
+  group: ${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   plan:
     name: Plan
-    concurrency:
-      group: ${{ inputs.command == 'accept' && 'deploy-production' || format('read-production-{0}', github.run_id) }}
-      cancel-in-progress: false
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'
     runs-on: agent-infra-deploy
     environment: production
@@ -135,9 +132,6 @@ jobs:
         run: echo "Approved Helm deployment repository commit $HELM_COMMIT for $REASONS"
   apply:
     name: Apply
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
     needs: [plan, candidate, approve]
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' &&

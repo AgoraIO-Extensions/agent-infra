@@ -85,7 +85,7 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
   `agent-infra-deployer/production-deployer`。首次切换前留空沿用原 OIDC 身份；其他值会在访问集群前报错。
   计划绑定本次身份。应用阶段发现变量已改变时，须重新运行计划。
   用具名 release 验证部署、回滚权限及拒绝回执，并撤销旧绑定后才完成收窄。
-- GitHub Environment `production-approval`：部署分支只允许 `main`，审批人为部署负责人。
+- GitHub Environment `production-approval`：部署分支只允许 `main`。开发阶段将 required reviewers 留空，正式发版前配置部署负责人。
 - 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
   `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的

@@ -208,13 +208,12 @@ function validatePreviewDeployment(errors, preview, writer) {
   const {jobs, ...schedule} = preview ?? {};
   if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}",
     on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
-      group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}",
+      group: "${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}",
       "cancel-in-progress": false,
     }}) ||
     Object.keys(jobs ?? {}).sort().join() !== "candidate,prepare,status,unavailable,write" ||
     !isDeepStrictEqual(jobs?.write, {
       needs: ["prepare", "candidate"], if: canWrite + preparedCommand(false),
-      concurrency: {group: "deploy-preview-${{ inputs.slot || 'p1' }}", "cancel-in-progress": false},
       uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}"}, permissions: DEPLOY_JOB_PERMISSIONS,
     }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}}}}) ||
     !isDeepStrictEqual(writer?.permissions, {}) || Object.keys(writer?.jobs ?? {}).sort().join() !== "apply,publish_inputs")
@@ -296,11 +295,10 @@ function validateDeployProduction(errors, workflows) {
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback"]) ||
       !sameObject(deploy?.permissions, {}) ||
       !sameObject(deploy?.concurrency, {
-        group: "${{ (inputs.command == 'status' || inputs.command == 'diff' || inputs.command == 'verify') && format('read-production-{0}', github.run_id) || 'deploy-production' }}",
+        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
         "cancel-in-progress": false,
       }) ||
-      !sameObject(jobs.plan?.concurrency, {group: "${{ inputs.command == 'accept' && 'deploy-production' || format('read-production-{0}', github.run_id) }}", "cancel-in-progress": false}) ||
-      !sameObject(jobs.apply?.concurrency, {group: "deploy-production", "cancel-in-progress": false}) ||
+      Object.values(jobs).some(job => job.concurrency !== undefined) ||
       Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||
       jobs.plan?.if !== DEPLOY_ADMISSION ||
       !deployJobValid(jobs.plan, "plan") ||

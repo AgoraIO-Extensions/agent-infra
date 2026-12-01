@@ -632,7 +632,9 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     ["GitHub Secret", (w) => { plan(w).env.KUBECONFIG_DATA = "${{ secrets.KUBECONFIG }}"; }],
     ["new command", (w) => { w.on.workflow_dispatch.inputs.command.options.push("destroy"); }],
     ["changed production queue", (w) => { w.concurrency.group = "production-other"; }],
-    ["parallel deploys", (w) => { w.jobs.apply.concurrency["cancel-in-progress"] = true; }],
+    ["cancel an active deployment", (w) => { w.concurrency["cancel-in-progress"] = true; }],
+    ["apply waits for its own workflow", (w) => { w.jobs.apply.concurrency = {group: "deploy-production"}; }],
+    ["read job waits for its own workflow", (w) => { w.jobs.plan.concurrency = w.concurrency; }],
     ["approval on deploy runner", (w) => { w.jobs.approve["runs-on"] = "agent-infra-deploy"; }],
     ["approval with OIDC", (w) => { w.jobs.approve.permissions = {"id-token": "write"}; }],
     ["unapproved apply", (w) => { w.jobs.apply.if = "needs.plan.result == 'success'"; }],
@@ -677,11 +679,11 @@ test("p1 status accepts only trusted protected main and a read-only executor on 
 test("production and preview writes share target queues while reads stay run-scoped", async () => {
   const workflows = await actualWorkflows();
   assert.deepEqual(workflows["deploy-production.yml"].concurrency, {
-    group: "${{ (inputs.command == 'status' || inputs.command == 'diff' || inputs.command == 'verify') && format('read-production-{0}', github.run_id) || 'deploy-production' }}",
+    group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
     "cancel-in-progress": false,
   });
   assert.deepEqual(workflows["deploy-preview.yml"].concurrency, {
-    group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}",
+    group: "${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}",
     "cancel-in-progress": false,
   });
 });
@@ -693,10 +695,10 @@ test("p1 protects source preparation, input publisher, cluster writes and explic
     ["extra workflow input", w => { w.on.workflow_dispatch.inputs.lane = {type: "string"}; }],
     ["destructive default", w => { w.on.workflow_dispatch.inputs.command.default = "destroy"; }],
     ["replace requires explicit consent", w => { w.on.workflow_dispatch.inputs.replace.default = true; }],
-    ["status blocks pending changes", w => { w.concurrency = w.jobs.write.concurrency; }],
+    ["writer waits for its own workflow", w => { w.jobs.write.concurrency = w.concurrency; }],
     ["writers wait for verified admission", w => { w.jobs.write.if = "always()"; }],
-    ["destructive changes use separate queues", w => { w.jobs.write.concurrency.group = "${{ inputs.command }}"; }],
-    ["concurrent writes", w => { w.jobs.write.concurrency.group = "${{ github.run_id }}"; }],
+    ["destructive changes use separate queues", w => { w.concurrency.group = "${{ inputs.command }}"; }],
+    ["concurrent writes", w => { w.concurrency.group = "${{ github.run_id }}"; }],
     ["inactive slot appears successful", w => { delete w.jobs.unavailable; }],
     ["inactive slot can reach publisher", w => { w.jobs.write.if = w.jobs.write.if.replace("(inputs.slot || 'p1') == 'p1'", "true"); }],
     ["status reads another slot", w => { w.jobs.status.steps.at(-1).env.PREVIEW_SLOT = "p1"; }],

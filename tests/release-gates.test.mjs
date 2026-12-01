@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { inspectPull } from "../deploy/release/pr-gate-receipt.mjs";
-import { queueState } from "../deploy/release/queue-status.mjs";
+import { queueState, readQueue } from "../deploy/release/queue-status.mjs";
 import {
 	matchesDaily,
 	mergedPull,
@@ -128,7 +128,7 @@ test("a 204 Daily dispatch is recovered by the exact source run", () => {
 		if (path === "actions/workflows/61/runs?branch=main&per_page=100") {
 			if (dispatched && !listedAfterDispatch) {
 				listedAfterDispatch = true;
-				return { workflow_runs: [cancelled] };
+				return { workflow_runs: [{ ...fresh, event: "schedule" }, cancelled] };
 			}
 			return { workflow_runs: dispatched ? [fresh, cancelled] : [cancelled] };
 		}
@@ -191,6 +191,26 @@ test("the environment release uses digests bound to its exact source", () => {
 		/differs from candidate/,
 	);
 });
+test("a deployment waiting for its workflow lock is queued before any job exists", () => {
+	const deploy = {
+		...run,
+		path: ".github/workflows/deploy-production.yml",
+		repository: { full_name: repository },
+		head_branch: "main",
+		display_title: "workflow_dispatch | deploy-production | deploy",
+		status: "pending",
+	};
+	const result = readQueue(
+		"9",
+		(path) => {
+			assert.equal(path, "actions/runs/9");
+			return deploy;
+		},
+		{ read: () => undefined },
+	);
+	assert.equal(result.status, "queued");
+});
+
 test("the queue only identifies supersession with a platform cancellation reason", () => {
 	assert.equal(queueState({ status: "pending" }), "queued");
 	assert.equal(queueState({ status: "in_progress" }), "running");

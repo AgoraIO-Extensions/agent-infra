@@ -36,7 +36,7 @@ on:
         type: string
 permissions: {}
 concurrency:
-  group: ${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}
+  group: ${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   unavailable:
@@ -152,9 +152,6 @@ jobs:
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
       ((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') ||
       ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped'))
-    concurrency:
-      group: deploy-preview-${{ inputs.slot || 'p1' }}
-      cancel-in-progress: false
     uses: ./.github/workflows/preview-writer.yml
     with:
       release: ${{ needs.prepare.outputs.release }}
