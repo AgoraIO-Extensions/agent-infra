@@ -127,8 +127,8 @@ function deploymentFixture() {
 		imageReference: `${binding.imageRepository}@${binding.imageDigest}`,
 	}));
 	const custom = {
-		endpoint: "https://ghcr.io",
-		imageReferencePrefix: "ghcr.io",
+		endpoint: registry.endpoint,
+		imageReferencePrefix: registry.imageReferencePrefix,
 	};
 	const api = `export const apiInput={registry:${JSON.stringify(custom)},templates:${JSON.stringify(apiTemplates)}};`;
 	const worker = `const templateModelBindings=${JSON.stringify([...bindings, retainedTemplate])};\nconst base={registry:${JSON.stringify(custom)},templateModelBindings,policy:{imagePullSecretName:"node-pull"}};export const workloadInput=base;`;
@@ -313,8 +313,8 @@ test("preflight rejects a duplicate Worker Registry source", () => {
 	const source = Buffer.from(configuration.data["configuration.mjs"], "base64")
 		.toString()
 		.replace(
-			'"endpoint":"https://ghcr.io"',
-			'"standardTemplates":{},"endpoint":"https://ghcr.io"',
+			`"endpoint":"${registry.endpoint}"`,
+			`"standardTemplates":{},"endpoint":"${registry.endpoint}"`,
 		);
 	configuration.data["configuration.mjs"] =
 		Buffer.from(source).toString("base64");
@@ -493,8 +493,8 @@ for (const [name, change] of [
 		"conflicting module Registry",
 		(source) =>
 			source.replace(
-				'"endpoint":"https://ghcr.io"',
-				'"standardTemplates":{},"endpoint":"https://ghcr.io"',
+				`"endpoint":"${registry.endpoint}"`,
+				`"standardTemplates":{},"endpoint":"${registry.endpoint}"`,
 			),
 	],
 	[
