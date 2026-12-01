@@ -606,7 +606,7 @@ export const connectionConsumerApproval = ${JSON.stringify(connectionConsumerApp
 		join(directory, "workload-deployment.js"),
 		`
 export const createWorkloadReadinessAuthorizationV1 = () => { globalThis.calls.push('readiness'); };
-export const createProductionWorkloadWorkerOptionsV1 = async (input) => { globalThis.calls.push('workload'); globalThis.fileExchange = { origin: input.policy.runtimeAuth?.fileExchangeOrigin ?? null, egress: input.policy.fileExchangeEgress ?? null }; globalThis.snapshot = input.policy.connectionConsumerSnapshot; globalThis.installation = input.policy.connectionInstallationRevision; globalThis.snapshots = input.policy.connectionConsumerSnapshotsByAgent; globalThis.installations = input.policy.connectionInstallationRevisionsByAgent; globalThis.publication = input.policy.connectionInstallationOAuthPublication; globalThis.publications = input.policy.connectionInstallationOAuthPublicationsByAgent; return input; };
+export const createProductionWorkloadWorkerOptionsV1 = async (input) => { globalThis.calls.push('workload'); globalThis.fileExchange = { origin: input.policy.runtimeAuth?.fileExchangeOrigin ?? null, egress: input.policy.fileExchangeEgress ?? null }; globalThis.snapshot = input.policy.connectionConsumerSnapshot; globalThis.installation = input.policy.connectionInstallationRevision; globalThis.snapshots = input.policy.connectionConsumerSnapshotsByAgent; globalThis.installations = input.policy.connectionInstallationRevisionsByAgent; globalThis.publication = input.policy.connectionInstallationOAuthPublication; globalThis.publications = input.policy.connectionInstallationOAuthPublicationsByAgent; return { ...input, client: { namespace: input.policy.namespace } }; };
 `,
 	);
 	await writeFile(
@@ -618,6 +618,7 @@ export const createWorkloadReadinessLedgerV1 = () => ({});`,
 		join(directory, "conversation-deployment.js"),
 		`
 export const createProductionConversationRuntimeResolverV2 = (input) => { globalThis.calls.push('conversation'); globalThis.connection = { profile: input.connectionConsumerProfile, approval: input.connectionConsumerApproval }; return async () => 'original-control'; };
+export const isCoreSandboxPodReplacedV1 = async (client, binding) => { globalThis.coreProbe = { namespace: client.namespace, binding }; return true; };
 export const createProductionSessionSandboxReceiverV1 = (workload, options) => { globalThis.calls.push('sandbox'); globalThis.oauthProvisioning = options.oauthProvisioning ?? null; globalThis.manualBootstrap = options.connectionInstallBootstrap; globalThis.manualPublication = options.connectionManualPublication; return async () => ({ status: 'observed', resources: [] }); };
 `,
 	);
@@ -764,6 +765,19 @@ try {
 	if (process.env.RUN_OAUTH_PROVISIONING === 'true') {
    const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
    console.log(JSON.stringify({ provisioning: globalThis.oauthProvisioning ?? null, calls: globalThis.calls }));
+   await conversation.closeDeployment?.();
+   process.exit(0);
+ }
+	if (process.env.RUN_CORE_PROBE === 'true') {
+   const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
+   const namespace = workload.policy.namespace;
+   const binding = {
+     agentId: 'agent-a', sessionId: 'session-a', sandboxId: 'sandbox-a', generation: 2, resourceFence: 3,
+     pod: { kind: 'Pod', namespace, name: 'sandbox-a', uid: 'pod-a', resourceVersion: '1' },
+     sandbox: { kind: 'Sandbox', namespace, name: 'sandbox-a', uid: 'sandbox-a', resourceVersion: '1' },
+   };
+   const replaced = await conversation.isCoreSandboxPodReplaced(binding);
+   console.log(JSON.stringify({ replaced, coreProbe: globalThis.coreProbe }));
    await conversation.closeDeployment?.();
    process.exit(0);
  }
@@ -1109,6 +1123,38 @@ it("uses the selected deployment database for all Worker consumers and prepares 
 			approval: connectionConsumerApproval,
 		},
 		installationConfigured: false,
+	});
+});
+
+it("wires the Core replacement probe through the Worker assembly", () => {
+	const result = run({ RUN_CORE_PROBE: "true" });
+	expect(result.status, result.stderr || result.stdout).toBe(0);
+	expect(JSON.parse(result.stdout)).toEqual({
+		replaced: true,
+		coreProbe: {
+			namespace: "worker-binding",
+			binding: {
+				agentId: "agent-a",
+				sessionId: "session-a",
+				sandboxId: "sandbox-a",
+				generation: 2,
+				resourceFence: 3,
+				pod: {
+					kind: "Pod",
+					namespace: "worker-binding",
+					name: "sandbox-a",
+					uid: "pod-a",
+					resourceVersion: "1",
+				},
+				sandbox: {
+					kind: "Sandbox",
+					namespace: "worker-binding",
+					name: "sandbox-a",
+					uid: "sandbox-a",
+					resourceVersion: "1",
+				},
+			},
+		},
 	});
 });
 
