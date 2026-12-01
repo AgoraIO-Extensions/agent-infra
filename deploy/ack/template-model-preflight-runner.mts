@@ -28,7 +28,8 @@ async function privateFile(path: string) {
 	return readFile(path, "utf8");
 }
 async function run() {
-	if (process.argv.length !== 3) fail();
+	const managedForward = process.argv.length === 4 && process.argv[3] === "--managed-port-forward";
+	if (!managedForward && process.argv.length !== 3) fail();
 	const jobPath = process.argv[2];
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
@@ -132,6 +133,16 @@ async function run() {
 		const actualBinding = pod.spec.containers[0].env.find((entry:any)=>entry.name === CODEX_SESSION_EXECUTOR_BINDING_ENV)?.value;
 		if (actualBinding !== JSON.stringify(executorBinding) || pod.spec.containers[0].env.find((entry:any)=>entry.name === "AGENT_INFRA_RUNTIME_ISOLATION_MODE")?.value !== "session-executor") fail();
 	} else if (c.runtimeDataDirectory !== undefined || c.containerName.startsWith("sandbox-")) fail();
+	if (managedForward) {
+		// The parent owns the tunnel. A kubectl exec hash check can interrupt an already-open forward.
+		await new Promise<void>((resolve, reject) => {
+			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
+			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
+			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
+			process.send({ podUid: pod.metadata.uid }, (error: Error | null) => { if (error) reject(error); });
+		});
+		process.disconnect();
+	}
 	stage = "signer-load";
 
 	const signing = {

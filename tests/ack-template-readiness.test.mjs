@@ -44,18 +44,6 @@ test("template model config binds the relay credential into the V4 option", asyn
 	assert.match(source, /writeFile\(modelCredentialFile, modelCredential/u);
 });
 
-test("template preflight hashes the runtime module before starting port-forward", async () => {
-	const source = await readFile(script, "utf8");
-	const hash = source.indexOf("const actualModuleHash = run(");
-	const portForward = source.indexOf("const startPortForward = async () =>");
-	assert.notEqual(hash, -1);
-	assert.notEqual(portForward, -1);
-	assert(
-		hash < portForward,
-		"runtime module hash must complete before port-forward starts",
-	);
-});
-
 const baseJob = {
 	schemaVersion: 1,
 	scope: "isolated-template-real-model",
@@ -114,7 +102,7 @@ test("template preflight waits for RuntimeHost startup before readiness", () => 
 	);
 });
 
-test("template runner rebuilds a dead port-forward child once before any submit intent", async () => {
+test("template runner retries once after a dead forward before submit intent", async () => {
 	const calls = [];
 	const forward = spawn(process.execPath, [
 		"-e",
@@ -128,7 +116,6 @@ test("template runner rebuilds a dead port-forward child once before any submit 
 		forwardState.failed = true;
 	});
 	await new Promise((resolve) => forward.once("exit", resolve));
-	let portForwardStarts = 1;
 	let runnerStarts = 0;
 	await runTemplateRunnerWithPortForwardRecovery({
 		run: async () => {
@@ -138,14 +125,8 @@ test("template runner rebuilds a dead port-forward child once before any submit 
 		},
 		canRetry: () => forwardState.failed,
 		hasSubmitted: async () => false,
-		restart: async () => {
-			portForwardStarts++;
-			forwardState.failed = false;
-			calls.push("restart");
-		},
 	});
-	assert.deepEqual(calls, ["run", "restart", "run"]);
-	assert.equal(portForwardStarts, 2);
+	assert.deepEqual(calls, ["run", "run"]);
 	assert.equal(runnerStarts, 2);
 });
 
@@ -163,9 +144,6 @@ test("template runner never retries after a live forward or submitted intent", a
 				},
 				canRetry: () => canRetry,
 				hasSubmitted: async () => hasSubmitted,
-				restart: async () => {
-					throw new Error("UNEXPECTED_RESTART");
-				},
 			}),
 			/TEMPLATE_PREFLIGHT_FAILED/u,
 		);
@@ -184,9 +162,6 @@ test("template runner stops when submit intent cannot be inspected", async () =>
 			canRetry: () => true,
 			hasSubmitted: async () => {
 				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-			},
-			restart: async () => {
-				throw new Error("UNEXPECTED_RESTART");
 			},
 		}),
 	);
@@ -1548,6 +1523,7 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-hash-mismatch",
 	"ready-events-unavailable",
 	"ready-events-other-pod",
 	"invalid-budget",
@@ -1607,12 +1583,31 @@ if(args.includes('wait')){if(scenario.startsWith('ready-'))process.exit(0);conso
 if(args.includes('events')){if(scenario==='ready-events-unavailable'){console.error(secret);process.exit(1);}console.log(JSON.stringify({items:scenario==='ready-events-other-pod'?[{involvedObject:{kind:'Pod',uid:'other-pod'},type:'Normal',reason:'Pulled',message:secret}]:[]}));process.exit(0);}
 if(args.includes('get')){
  if(scenario==='readback-failed'){console.error(secret);process.exit(1);}
- const pod=JSON.parse(fs.readFileSync(state));pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
+ const pod=JSON.parse(fs.readFileSync(state));pod.spec.nodeName='virtual-kubelet-test';pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
  if(scenario==='identity-drift')pod.metadata.labels['agent-infra.validation-owner']='different-owner';
  console.log(JSON.stringify(pod));process.exit(0);
 }
-if(args.includes('port-forward')){console.error(secret);process.exit(1);}
+if(args.includes('exec')){
+ const checked=fs.existsSync(state+'.hashed');
+ fs.writeFileSync(state+'.hashed','yes');
+ console.log((scenario==='ready-hash-mismatch' && checked ? 'd' : 'c').repeat(64));
+ process.exit(0);
+}
+if(args.includes('port-forward')){
+ if(scenario!=='ready-continues'){console.error(secret);process.exit(1);}
+ const port=Number(args.at(-1).split(':')[0]);
+ const retry=fs.existsSync(state+'.forwarded');
+ fs.writeFileSync(state+'.forwarded','yes');
+ let requests=0;
+ require('node:http').createServer((req,res)=>{
+  fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
+  if(!retry && ++requests===2)process.exit(1);
+  res.writeHead(req.method==='POST'?503:200,{'content-type':'application/json'});
+  res.end('{}');
+ }).listen(port,'127.0.0.1');
+}
+
 `,
 			{ mode: 0o700 },
 		);
@@ -1655,7 +1650,40 @@ if(args.includes('port-forward')){console.error(secret);process.exit(1);}
 		]);
 		const receiptFile = join(output, "pod-readiness-failure.json");
 		if (scenario.startsWith("ready-")) {
-			assert(calls.some((args) => args.includes("port-forward")));
+			const ordered = calls.flatMap((args) => {
+				if (args.includes("exec")) {
+					assert(args.includes("runtime") && args.includes(pod.metadata.name));
+					return ["hash"];
+				}
+				if (args.includes("port-forward")) {
+					assert(args.includes(`pod/${pod.metadata.name}`));
+					return ["forward"];
+				}
+				if (args[0] === "GET" || args[0] === "POST") return [args[0]];
+				return [];
+			});
+			if (scenario === "ready-continues") {
+				assert.deepEqual(ordered.slice(0, 8), [
+					"hash",
+					"hash",
+					"forward",
+					"GET",
+					"GET",
+					"hash",
+					"forward",
+					"GET",
+				]);
+				assert.equal(ordered.at(-1), "POST");
+				assert.equal(
+					ordered.filter((operation) => operation === "POST").length,
+					1,
+				);
+				await stat(join(output, "submit-intent.json"));
+			} else if (scenario === "ready-hash-mismatch") {
+				assert.deepEqual(ordered, ["hash", "hash"]);
+			} else {
+				assert.deepEqual(ordered, ["hash", "hash", "forward"]);
+			}
 			const startup = JSON.parse(
 				await readFile(join(output, "pod-startup.receipt.json"), "utf8"),
 			);
