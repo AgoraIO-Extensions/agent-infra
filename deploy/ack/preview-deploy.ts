@@ -19,7 +19,7 @@ const branchHash = (branch: string) => createHash("sha256").update(branch).diges
 type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept" };
 
 type NetworkPolicyEnvironment = Pick<NodeJS.ProcessEnv,
-	"ACK_NETWORKPOLICY_EVIDENCE_FILE" | "ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
+	"AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE" | "AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
 
 export function networkPolicyEnvironment(laneRoot: string): NetworkPolicyEnvironment {
 	const privateDirectory = (path: string) => {
@@ -43,11 +43,11 @@ export function networkPolicyEnvironment(laneRoot: string): NetworkPolicyEnviron
 		return file;
 	};
 	const environment: NetworkPolicyEnvironment = {
-		ACK_NETWORKPOLICY_EVIDENCE_FILE: privateFile("evidence.json"),
+		AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: privateFile("evidence.json"),
 	};
 	const config = join(directory, "networkpolicy-config.json");
 	if (lstatSync(config, { throwIfNoEntry: false })) {
-		environment.ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE = privateFile("networkpolicy-config.json");
+		environment.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE = privateFile("networkpolicy-config.json");
 	}
 	return environment;
 }

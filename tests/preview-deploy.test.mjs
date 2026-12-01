@@ -236,16 +236,16 @@ test("deploy binds the required evidence and optional private config", (t) => {
 	writeFileSync(evidence, "fixture-evidence", { mode: 0o600 });
 	const evidenceOnly = networkPolicyEnvironment(canonicalLaneRoot);
 	assert.deepEqual(evidenceOnly, {
-		ACK_NETWORKPOLICY_EVIDENCE_FILE: realpathSync(evidence),
+		AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: realpathSync(evidence),
 	});
 	writeFileSync(config, "fixture-config", { mode: 0o600 });
 	const environment = networkPolicyEnvironment(canonicalLaneRoot);
 	assert.equal(
-		environment.ACK_NETWORKPOLICY_EVIDENCE_FILE,
+		environment.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE,
 		realpathSync(evidence),
 	);
 	assert.equal(
-		environment.ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE,
+		environment.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE,
 		realpathSync(config),
 	);
 	rmSync(config);
