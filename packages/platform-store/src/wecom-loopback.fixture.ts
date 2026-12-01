@@ -1,7 +1,15 @@
 import { once } from "node:events";
 import { type WebSocket, WebSocketServer } from "ws";
 
-export async function startWecomLoopback() {
+type LoopbackFrame = {
+	cmd: string;
+	headers: { req_id: string };
+	body: Record<string, unknown>;
+};
+
+export async function startWecomLoopback(
+	ack?: (frame: LoopbackFrame) => Record<string, unknown> | null,
+) {
 	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 	await once(server, "listening");
 	const address = server.address();
@@ -26,14 +34,24 @@ export async function startWecomLoopback() {
 					stream: frame.body.stream,
 				});
 			}
-			socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+			const response = ack ? ack(frame) : {};
+			if (response !== null)
+				socket.send(
+					JSON.stringify({ headers: frame.headers, errcode: 0, ...response }),
+				);
 		});
 	});
 	return {
 		endpoint: `ws://127.0.0.1:${address.port}`,
 		connections,
 		replies,
-		push(botId: string, sender: string, requestId: string, messageId: string) {
+		push(
+			botId: string,
+			sender: string,
+			requestId: string,
+			messageId: string,
+			body: Record<string, unknown> = {},
+		) {
 			const socket = connections.get(botId)?.at(-1);
 			if (!socket) throw new Error("No subscribed socket");
 			socket.send(
@@ -48,6 +66,7 @@ export async function startWecomLoopback() {
 						from: { userid: sender },
 						msgtype: "text",
 						text: { content: "fixture" },
+						...body,
 					},
 				}),
 			);

@@ -36,7 +36,7 @@ on:
         type: string
 permissions: {}
 concurrency:
-  group: ${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}
+  group: ${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   unavailable:
@@ -56,8 +56,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - &trusted_executor
-        name: Download trusted executor code
+      - name: Download trusted executor code
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -136,49 +135,29 @@ jobs:
           name: preview-release-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preview-release.json
           if-no-files-found: error
-  publish_inputs:
+  candidate:
     needs: prepare
-    if: >-
-      !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
-      ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
-      ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
-    runs-on: agent-infra-deploy
-    environment: preview-inputs
-    timeout-minutes: 15
+    uses: ./.github/workflows/release-admission.yml
+    with:
+      target: ${{ inputs.slot || 'p1' }}
+      release: ${{ needs.prepare.outputs.release }}
     permissions:
-      id-token: write
-    outputs:
-      private_sha: ${{ steps.publish.outputs.private_sha }}
-    steps:
-      - *trusted_executor
-      - name: Install kubectl
-        run: bash deploy/ack/install-deploy-tools.sh kubectl
-      - name: Publish p1 inputs
-        id: publish
-        env:
-          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
-        run: exec node deploy/ack/preview-deployment-inputs.ts
-  apply:
-    needs: [prepare, publish_inputs]
+      actions: write
+      contents: read
+      pull-requests: read
+      checks: read
+  write:
+    needs: [prepare, candidate]
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (inputs.slot || 'p1') == 'p1' &&
-      needs.publish_inputs.result == 'success' && ((inputs.command == 'deploy' && needs.prepare.result == 'success') ||
-      (((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept') && needs.prepare.result == 'skipped'))
-    runs-on: agent-infra-deploy
-    environment: preview
-    timeout-minutes: 120
+      ((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') ||
+      ((inputs.command == 'destroy' || inputs.command == 'accept') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped'))
+    uses: ./.github/workflows/preview-writer.yml
+    with:
+      release: ${{ needs.prepare.outputs.release }}
+    secrets: inherit
     permissions:
       actions: read
       contents: read
       id-token: write
-    steps:
-      - *trusted_executor
-      - name: Install deploy tools
-        run: bash deploy/ack/install-deploy-tools.sh
-      - name: Apply p1 command
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
-          PREVIEW_PRIVATE_SHA: ${{ needs.publish_inputs.outputs.private_sha }}
-          PREVIEW_RELEASE: ${{ needs.prepare.outputs.release }}
-        run: exec node deploy/ack/preview-deploy.ts
+      packages: read

@@ -12,10 +12,12 @@ import {
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
 import {
+	ExternalServiceStore,
 	migratePlatformDatabase,
 	PostgresConversationDispatchStoreV1,
 	PostgresConversationExecutionTransactionV1,
 	PostgresConversationQueryV1,
+	PostgresRelayKeyVersionStoreV1,
 } from "@agent-infra/platform-store";
 import { Hono } from "hono";
 import postgres from "postgres";
@@ -67,6 +69,37 @@ interface Accepted {
 }
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
+const directoryItems = [
+	{
+		ref: "approved-ref",
+		displayName: "Approved candidate",
+		version: "issuer-v1",
+	},
+	{ ref: "second-ref", displayName: "Second candidate", version: "issuer-v2" },
+];
+const supplierDirectory = vi.fn(
+	async (id: string, revision: number, actor: { actorId: string }) => ({
+		revision,
+		directory: {
+			schemaVersion: 2 as const,
+			instanceId: id,
+			subjectId: actor.actorId,
+			items: directoryItems,
+		},
+	}),
+);
+const agentSupplierDirectory = vi.fn(
+	async (id: string, revision: number, subjectId: string) => ({
+		revision,
+		directory: {
+			schemaVersion: 3 as const,
+			instanceId: id,
+			subjectId,
+			purpose: "agent-default" as const,
+			items: directoryItems,
+		},
+	}),
+);
 let transaction: PostgresConversationExecutionTransactionV1;
 let query: PostgresConversationQueryV1;
 let router: Hono;
@@ -130,6 +163,10 @@ beforeAll(async () => {
 	transaction = new PostgresConversationExecutionTransactionV1({
 		databaseUrl: database.databaseUrl,
 		userDirectory: directory,
+		relayDirectory: {
+			relayAuthorizations: supplierDirectory,
+			agentRelayAuthorizations: agentSupplierDirectory,
+		},
 	});
 	query = new PostgresConversationQueryV1({
 		databaseUrl: database.databaseUrl,
@@ -172,6 +209,147 @@ afterAll(async () => {
 	await sql?.end();
 	await database?.stop();
 });
+it.each(["user", "application"] as const)(
+	"#4444 first supplier candidate after clearing %s override",
+	async (kind) => {
+		const purpose = kind === "user" ? "personal" : "agent-default";
+		const subject = kind === "user" ? "same-id" : configuration.agentId;
+		const configured = configuration.modelConfiguration;
+		if (!configured) throw Error("Expected endpoint in seeded standard agent");
+		await sql`insert into platform.external_services(id,model_endpoint_id,revision,active,verified,enabled_once) values('test-provider',${configured.options[0]?.endpointId ?? ""},1,1,1,true)`;
+		try {
+			await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values('test-provider',1,'https://supplier.example','{}',true)`;
+			if (kind === "application") {
+				// This employee and the Agent deliberately share an ID and an endpoint.
+				await sql`insert into platform.personal_relay_selections(subject_id,service_id,service_revision,revision,override_ref)
+					values(${subject},'test-provider',1,1,'employee-only')`;
+				agentSupplierDirectory.mockClear();
+				const manual = await submit(kind, "saved-manual-key");
+				const [row] =
+					await sql`select relay_key_id from platform.conversation_executions where execution_id=${manual.executionId}`;
+				expect(row?.relay_key_id).toBe("original-key");
+				expect(agentSupplierDirectory).not.toHaveBeenCalled();
+			}
+			await sql`update platform.relay_key_subjects set current_version=null where purpose=${purpose} and subject_id=${subject}`;
+			supplierDirectory.mockClear();
+			agentSupplierDirectory.mockClear();
+			const response = await request(
+				`/api/v1/agents/${configuration.agentId}/tasks`,
+				kind,
+				{ schemaVersion: 1, text: "QA" },
+				`initial-${kind}`,
+			);
+			expect(response.status).toBe(202);
+			expect(supplierDirectory).toHaveBeenCalledTimes(kind === "user" ? 1 : 0);
+			expect(agentSupplierDirectory).toHaveBeenCalledTimes(
+				kind === "application" ? 1 : 0,
+			);
+			const { executionId } = (await response.json()) as Accepted;
+			const [version] = await sql<
+				{
+					purpose: "personal" | "agent-default";
+					subjectId: string;
+					keyId: string;
+					keyVersion: number;
+					ref: string;
+					version: string;
+				}[]
+			>`
+				select v.purpose, v.subject_id as "subjectId", v.key_id as "keyId", v.key_version::int as "keyVersion",
+					v.authorization_ref as ref, v.authorization_version as version
+				from platform.conversation_executions e join platform.relay_key_versions v
+					on (e.relay_key_purpose,e.relay_key_subject_id,e.relay_key_version)=(v.purpose,v.subject_id,v.key_version)
+				where e.execution_id=${executionId}`;
+			expect(version).toMatchObject({
+				purpose,
+				subjectId: subject,
+				ref: "approved-ref",
+				version: "issuer-v1",
+			});
+			if (!version) throw new Error("Missing accepted binding");
+			const binding = {
+				purpose: version.purpose,
+				subjectId: subject,
+				keyId: version.keyId,
+				keyVersion: version.keyVersion,
+			};
+			if (kind === "application") {
+				await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values(${subject},'owner',now())`;
+				const choices = new ExternalServiceStore(database.databaseUrl);
+				vi.spyOn(choices, "agentRelayAuthorizations").mockImplementation(
+					agentSupplierDirectory,
+				);
+				try {
+					const saved = await choices.agentRelaySelection(
+						subject,
+						"test-provider",
+						{ actorId: "owner", traceId: "owner-choice" },
+						AbortSignal.timeout(5000),
+						{ expectedRevision: 0, ref: "second-ref" },
+					);
+					expect(saved.effectiveRef).toBe("second-ref");
+					const changed = await submit(kind, "owner-changed");
+					const [next] =
+						await sql`select v.authorization_ref as ref,v.authorization_version as version
+						from platform.conversation_executions e join platform.relay_key_versions v on v.key_id=e.relay_key_id where e.execution_id=${changed.executionId}`;
+					expect(next).toEqual({ ref: "second-ref", version: "issuer-v2" });
+				} finally {
+					await choices.close();
+				}
+			}
+			await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values('test-provider',2,'https://new.example','{}',true)`;
+			await sql`update platform.external_services set revision=2,active=2,verified=2 where id='test-provider'`;
+			const keys = new PostgresRelayKeyVersionStoreV1({
+				databaseUrl: database.databaseUrl,
+			});
+			const issue = vi.fn(async () => ({
+				schemaVersion: 1,
+				...binding,
+				crypto: {
+					schemaVersion: 1,
+					algorithmVersion: "aes-256-gcm:v1",
+					wrappingAlgorithmVersion: "rsa-oaep-sha256:v1",
+					wrappingKeyVersion: "test",
+					aadVersion: "relay-key-aad:v1",
+					dekFingerprint: "a".repeat(64),
+					nonce: Buffer.alloc(12).toString("base64"),
+					ciphertext: Buffer.alloc(16).toString("base64"),
+					authenticationTag: Buffer.alloc(16).toString("base64"),
+					wrappedDek: Buffer.alloc(384).toString("base64"),
+				},
+			}));
+			try {
+				expect(
+					await keys.readForExecution(binding, "unknown-execution", issue),
+				).toBeNull();
+				expect(
+					await keys.readForExecution(
+						{ ...binding, subjectId: "foreign-subject" },
+						executionId,
+						issue,
+					),
+				).toBeNull();
+				expect(issue).not.toHaveBeenCalled();
+				expect(
+					await keys.readForExecution(binding, executionId, issue),
+				).toMatchObject(binding);
+				expect(issue).toHaveBeenCalledExactlyOnceWith({
+					executionId,
+					serviceId: "test-provider",
+					serviceRevision: 1,
+					origin: "https://supplier.example",
+					authorizationRef: "approved-ref",
+					authorizationVersion: "issuer-v1",
+					binding,
+				});
+			} finally {
+				await keys.close();
+			}
+		} finally {
+			await sql`truncate platform.external_services cascade`;
+		}
+	},
+);
 describe("actual Bearer Task admission and original-transaction waiting cancellation", () => {
 	it("admits and replays a personal-device API task with no hosted Sandbox or model key", async () => {
 		await sql`update platform.agent_principal_grants set revoked_at=now() where principal_type='application'`;
@@ -203,20 +381,33 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 			(await cancel(task, "user", "finish-personal-first-turn")).status,
 		).toBe(202);
 		expect(await submit("user", "personal-device-task")).toEqual(task);
-		const nextTurn = await request(
-			`/api/v1/agents/${configuration.agentId}/tasks`,
-			"user",
-			{
-				schemaVersion: 1,
-				conversationId: task.conversationId,
-				text: "second fixture turn",
-			},
-			"personal-continuation",
-		);
-		expect(nextTurn.status).toBe(404);
+		const continueTurn = (key: string) =>
+			request(
+				`/api/v1/agents/${configuration.agentId}/tasks`,
+				"user",
+				{
+					schemaVersion: 1,
+					conversationId: task.conversationId,
+					text: "second fixture turn",
+				},
+				key,
+			);
+		const nextTurn = await continueTurn("personal-continuation");
+		expect(nextTurn.status).toBe(202);
+		const next = (await nextTurn.json()) as Accepted;
+		expect(next.conversationId).toBe(task.conversationId);
+		expect(next.executionId).not.toBe(task.executionId);
+		const replay = await continueTurn("personal-continuation");
+		expect(replay.status).toBe(202);
+		expect(await replay.json()).toEqual(next);
+		expect((await continueTurn("while-second-is-pending")).status).toBe(404);
 		expect(
-			await sql`select execution_id from platform.conversation_executions where conversation_id=${task.conversationId}`,
-		).toEqual([{ execution_id: task.executionId }]);
+			await sql`select execution_id, personal_submit_fence from platform.conversation_executions
+				where conversation_id=${task.conversationId} order by created_at, execution_id`,
+		).toEqual([
+			{ execution_id: task.executionId, personal_submit_fence: null },
+			{ execution_id: next.executionId, personal_submit_fence: null },
+		]);
 		const separate = await submit("user", "separate-personal-task");
 		expect(separate.conversationId).not.toBe(task.conversationId);
 		expect(separate.executionId).not.toBe(task.executionId);

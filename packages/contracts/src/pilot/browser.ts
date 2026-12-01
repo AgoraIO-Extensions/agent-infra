@@ -43,6 +43,7 @@ import {
 	AgentDefaultRelayKeyCandidatesV1Schema,
 	AgentDefaultRelayKeyDisplayCandidatesV2Schema,
 	AgentDefaultRelayKeyReplaceRequestV1Schema,
+	AgentDefaultRelayKeyRevokeRequestV1Schema,
 	AgentDefaultRelayKeySavedCandidatesV1Schema,
 	AgentDefaultRelayKeySavedDisplayCandidatesV2Schema,
 	AgentDefaultRelayKeyStateV1Schema,
@@ -2854,6 +2855,22 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 		},
 	},
 	"/api/v2/agents/{agentId}/default-relay-key": {
+		delete: {
+			operationId: "revokeAgentDefaultRelayKeyV2",
+			summary: "Clear the Agent's manual default Relay Key override",
+			security: personalCredentialSecurity,
+			requestParams: { path: agentPath },
+			requestBody: requiredJsonRequestBody(
+				AgentDefaultRelayKeyRevokeRequestV1Schema,
+			),
+			responses: {
+				"200": jsonResponse(
+					"Committed Key state",
+					AgentDefaultRelayKeyStateV1Schema,
+				),
+				...errorResponses,
+			},
+		},
 		get: {
 			operationId: "getAgentDefaultRelayKeyV2",
 			summary: "Read current Owner Agent default Relay Key state",
@@ -3272,6 +3289,51 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 				"200": jsonResponse(
 					"Owner's saved runtime",
 					PersonalRuntimeBindingView,
+				),
+				...errorResponses,
+			},
+		},
+	},
+	"/api/v2/agents/{agentId}/relay-authorization-services": {
+		get: {
+			operationId: "listAgentRelayAuthorizationServicesV2",
+			requestParams: { path: agentPath },
+			security: personalCredentialSecurity,
+			responses: {
+				"200": jsonResponse(
+					"Configured model endpoints with Agent default Relay authorizations",
+					PersonalRelayAuthorizationServices,
+				),
+				...errorResponses,
+			},
+		},
+	},
+	"/api/v2/agents/{agentId}/relay-authorizations/{serviceId}": {
+		get: {
+			operationId: "getAgentRelayAuthorizationSelectionV2",
+			security: personalCredentialSecurity,
+			requestParams: {
+				path: agentPath.extend({ serviceId: ExternalServiceId }),
+			},
+			responses: {
+				"200": jsonResponse(
+					"Agent default Relay authorization selection",
+					PersonalRelayAuthorizationSelection,
+				),
+				...errorResponses,
+			},
+		},
+		put: {
+			operationId: "setAgentRelayAuthorizationSelectionV2",
+			security: personalCredentialSecurity,
+			requestParams: {
+				path: agentPath.extend({ serviceId: ExternalServiceId }),
+			},
+			requestBody: requiredJsonRequestBody(PersonalRelayAuthorizationUpdate),
+			responses: {
+				"200": jsonResponse(
+					"Updated Agent default Relay authorization selection",
+					PersonalRelayAuthorizationSelection,
 				),
 				...errorResponses,
 			},

@@ -22,7 +22,7 @@ const wecomThinkingTruncatedNotice = "（思考过程较长，已截断）";
 const wecomAnswerTruncatedNotice = "（回答较长，已截断）";
 /** #3077：回复有效期内回答仍未就绪时附在已有回答之后的固定超时提示。 */
 export const wecomReplyTimeoutTextV1 =
-	"回复超时，Agent 未能在企微回复时限内完成，请稍后重试";
+	"当前回复窗口已结束，请到平台查看后续结果";
 /** 映射到的会话不可用时的固定提示（#3184）。 */
 export const wecomConversationUnavailableTextV1 =
 	"当前会话不可用，发送 /new 开始新会话";

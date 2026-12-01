@@ -28,6 +28,7 @@ import type { KubernetesWorkloadPolicyV1 } from "./kubernetes-runtime-adapter.js
 import {
 	agentContainerSecurityContext,
 	agentPodSecurityContext,
+	eciImageCacheMatchCountRequestAnnotation,
 	hasSameStructure,
 	matchesResources,
 	ownerLabel,
@@ -144,9 +145,12 @@ export function createKubernetesPodValidationV1(dependencies: {
 		const acs =
 			(live ? placementRecord(live.workload) : record) === "acs:amd64";
 		const computeMetadata = acsPodMetadataV1(acs ? "acs" : undefined);
-		const expectedAnnotations = {
+		const expectedAnnotations: Record<string, string> = {
 			...connection.annotations,
 			...computeMetadata.annotations,
+			...(policy.sigCoreSdkTrialImage
+				? { [eciImageCacheMatchCountRequestAnnotation]: "2" }
+				: {}),
 		};
 		const expectedLabels: Record<string, string> = {
 			[ownerLabel]: name,

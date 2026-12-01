@@ -34,6 +34,33 @@ import {
 import { openPiRuntime } from "./pi-bootstrap.js";
 import { openPiPaseoBrowser } from "./pi-paseo-browser.js";
 
+it("keeps the selected OpenCode model ID with or without guarded workspace mutations", async () => {
+	const permit = {
+		model: "gpt-5.6-sol",
+		proxyToken: "synthetic-token",
+		levels: ["low" as const],
+	};
+	const unbound = await openCodePodConfig(permit, "http://127.0.0.1:18080");
+	const bound = await openCodePodConfig(
+		permit,
+		"http://127.0.0.1:18080",
+		undefined,
+		{ folders: [], instructions: "/synthetic/skills.md" },
+		"/synthetic/read",
+		"/synthetic/commit",
+	);
+	expect(unbound.model).toBe("anthropic/gpt-5.6-sol");
+	expect(bound.model).toBe(unbound.model);
+	expect(unbound.provider.anthropic.models[permit.model]).not.toHaveProperty(
+		"id",
+	);
+	expect(bound.provider.anthropic.models[permit.model]).toHaveProperty(
+		"id",
+		"platform-workspace-model",
+	);
+	expect(bound.tools).toMatchObject({ read: true, edit: true, write: true });
+});
+
 function writeNativeTextResponse(
 	res: ServerResponse,
 	model: string,

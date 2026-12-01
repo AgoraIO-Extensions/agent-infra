@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
 	find: vi.fn(),
 	claimSandbox: vi.fn(),
+	probeReadyCoreSandboxPod: vi.fn(),
 	prepareSandbox: vi.fn(),
 	recordSandbox: vi.fn(),
 	dispatch: vi.fn(),
@@ -41,6 +42,7 @@ vi.mock("@agent-infra/platform-store", () => ({
 	openPostgresConversationDispatchStoreV1: () => ({
 		findDispatchable: mocks.find,
 		claimSandboxReconciliation: mocks.claimSandbox,
+		probeReadyCoreSandboxPod: mocks.probeReadyCoreSandboxPod,
 		prepareSandboxReconciliation: mocks.prepareSandbox,
 		recordSandboxObservation: mocks.recordSandbox,
 		close: mocks.storeClose,
@@ -144,6 +146,7 @@ beforeEach(() => {
 	mocks.dispatchAssemblyThrows = false;
 	mocks.telemetryRecord.mockReset();
 	mocks.claimSandbox.mockReset();
+	mocks.probeReadyCoreSandboxPod.mockReset();
 	mocks.prepareSandbox.mockReset();
 	mocks.recordSandbox.mockReset();
 	mocks.prepareSandbox.mockResolvedValue(true);
@@ -199,6 +202,69 @@ describe("Conversation Worker discovery and shutdown", () => {
 				String(message).includes("CONVERSATION_DISPATCH_STOPPED"),
 			),
 		).toHaveLength(1);
+	});
+
+	it("probes for a replaced Core Pod and wakes discovery only when reopened", async () => {
+		mocks.find.mockResolvedValue([]);
+		const readReplacement = vi.fn(async () => true);
+		mocks.probeReadyCoreSandboxPod.mockImplementation(
+			async (read: (binding: unknown) => Promise<boolean>) => read({}),
+		);
+		const worker = createPlatformConversationWorkerV2({
+			...options,
+			pollIntervalMs: 30_000,
+			isCoreSandboxPodReplaced: readReplacement,
+		});
+		worker.start();
+		await vi.waitFor(() =>
+			expect(mocks.probeReadyCoreSandboxPod).toHaveBeenCalledTimes(1),
+		);
+		await vi.waitFor(() => expect(mocks.find).toHaveBeenCalledTimes(2));
+		expect(readReplacement).toHaveBeenCalledTimes(1);
+		await worker.stop();
+	});
+
+	it("does not rescan when the Core Pod probe finds no replacement", async () => {
+		mocks.find.mockResolvedValue([]);
+		mocks.probeReadyCoreSandboxPod.mockImplementation(
+			async (read: (binding: unknown) => Promise<boolean>) => read({}),
+		);
+		const worker = createPlatformConversationWorkerV2({
+			...options,
+			pollIntervalMs: 30_000,
+			isCoreSandboxPodReplaced: async () => false,
+		});
+		worker.start();
+		await vi.waitFor(() =>
+			expect(mocks.probeReadyCoreSandboxPod).toHaveBeenCalledTimes(1),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(mocks.find).toHaveBeenCalledTimes(1);
+		await worker.stop();
+	});
+
+	it("waits for an in-flight Core Pod probe during shutdown", async () => {
+		mocks.find.mockResolvedValue([]);
+		const probe = Promise.withResolvers<boolean>();
+		mocks.probeReadyCoreSandboxPod.mockReturnValue(probe.promise);
+		const worker = createPlatformConversationWorkerV2({
+			...options,
+			pollIntervalMs: 30_000,
+			isCoreSandboxPodReplaced: async () => true,
+		});
+		worker.start();
+		await vi.waitFor(() =>
+			expect(mocks.probeReadyCoreSandboxPod).toHaveBeenCalledTimes(1),
+		);
+		let stopped = false;
+		const closing = worker.stop().then(() => {
+			stopped = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(stopped).toBe(false);
+		probe.resolve(false);
+		await closing;
+		expect(stopped).toBe(true);
 	});
 	it("receives a sandbox reconciliation through the existing discovery lease", async () => {
 		const claim = { schemaVersion: 1, execution: null } as never;

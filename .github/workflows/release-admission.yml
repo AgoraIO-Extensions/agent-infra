@@ -1,0 +1,40 @@
+name: Release admission
+run-name: ${{ github.event_name }} | release-admission | ${{ inputs.target }}
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      release:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  candidate:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Admit release from its verified manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RELEASE: ${{ inputs.release }}
+          RELEASE_TARGET: ${{ inputs.target }}
+        run: node deploy/release/release-candidate.mjs
+      - name: Upload Release Candidate
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-candidate-${{ inputs.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate.json
+          if-no-files-found: error

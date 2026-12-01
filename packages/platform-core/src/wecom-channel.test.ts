@@ -34,6 +34,9 @@ function fixture(
 	now = () => new Date("2026-09-15T00:00:00Z"),
 	media?: WecomMediaResolverV1,
 	supplementaryInstruction?: WecomSupplementaryInstructionReaderV1,
+	activeCapability?: Parameters<
+		typeof createWecomChannelV1
+	>[0]["activeCapability"],
 ) {
 	let allowed = true;
 	let nextId = 0;
@@ -125,6 +128,7 @@ function fixture(
 		now,
 		store,
 		...(media ? { media } : {}),
+		...(activeCapability ? { activeCapability } : {}),
 		...(supplementaryInstruction ? { supplementaryInstruction } : {}),
 		authorization: {
 			async authorize(scope) {
@@ -358,6 +362,42 @@ describe("managed WeCom channel", () => {
 			},
 		});
 	});
+	it.each([true, false, "unavailable"] as const)(
+		"only a verified original target can queue beyond its reply window (%s)",
+		async (capability) => {
+			const resolve = vi.fn(async () => {
+				if (capability === "unavailable")
+					throw new Error("evidence unavailable");
+				return capability;
+			});
+			const f = fixture(() => new Date(0), undefined, undefined, resolve);
+			await f.useCase.receive(message);
+			const queued = await f.useCase.receive({
+				...message,
+				eventId: "short-window",
+				replyExpiresAt: new Date(20_000).toISOString(),
+			});
+			expect(queued).toMatchObject({
+				outcome: "accepted",
+				receipt:
+					capability === true
+						? { status: "accepted", queuePosition: 1 }
+						: { status: "busy" },
+			});
+			expect(resolve).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					channelRevision: "v1",
+					replyHandle: message.replyHandle,
+					kind: "text",
+					scope: expect.objectContaining({
+						agentId: message.agentId,
+						peerId: message.peerId,
+						senderId: message.senderId,
+					}),
+				}),
+			);
+		},
+	);
 	it("queues three in-flight messages in order and reports the fourth as busy", async () => {
 		const f = fixture();
 		const first = await f.useCase.receive(message);
@@ -392,35 +432,66 @@ describe("managed WeCom channel", () => {
 				.executions.map(({ status }) => status),
 		).toEqual(["submitted", "waiting", "waiting", "waiting"]);
 	});
-	it("persists /busy mode per mapping and forwards it to the execution admission", async () => {
+	it("matches the session-scoped busy config trace from Hermes ccd8fab2", async () => {
 		const f = fixture();
+		// Hermes tests/gateway/test_session_busy_controls.py reads/writes key=busy, scope=session.
+		// Its TUI fixture configures steer; PRD §10.3 gives each WeCom sender a default of interrupt.
+		// The later authorized operator reads/writes A again; on WeCom those commands stay with A.
+		const trace = [
+			["A", "/busy", "query", "interrupt"],
+			["A", "/busy queue", "set", "queue"],
+			["A", "/busy", "query", "queue"],
+			["B", "/busy", "query", "interrupt"],
+			["A", "/busy", "query", "queue"],
+			["A", "/busy queue", "set", "queue"],
+			["A", "/busy", "query", "queue"],
+			["B", "/busy", "query", "interrupt"],
+		] as const;
+		for (const [
+			index,
+			[senderId, text, busyCommand, busyMode],
+		] of trace.entries()) {
+			expect(
+				await f.useCase.receive({
+					...message,
+					senderId,
+					eventId: `busy-${index}`,
+					text,
+				}),
+			).toMatchObject({
+				outcome: "accepted",
+				receipt: {
+					status: "busy_mode",
+					busyCommand,
+					busyMode,
+					executionId: null,
+				},
+			});
+		}
 		expect(
-			await f.useCase.receive({ ...message, text: "/busy" }),
-		).toMatchObject({
-			outcome: "accepted",
-			receipt: {
-				status: "busy_mode",
-				busyMode: "interrupt",
-				busyCommand: "query",
-			},
+			[...f.conversations.values()].flatMap((c) => c.snapshot().executions),
+		).toEqual([]);
+		const first = await f.useCase.receive({
+			...message,
+			senderId: "A",
+			eventId: "after-busy",
 		});
-		expect(
-			await f.useCase.receive({
-				...message,
-				eventId: "busy-set",
-				text: "/busy queue",
-			}),
-		).toMatchObject({
-			outcome: "accepted",
-			receipt: { status: "busy_mode", busyMode: "queue", busyCommand: "set" },
-		});
-		expect(f.busyModes.size).toBe(1);
-		const next = await f.useCase.receive({ ...message, eventId: "after-busy" });
-		expect(next).toMatchObject({
+		expect(first).toMatchObject({
 			outcome: "accepted",
 			receipt: { status: "accepted" },
 		});
-		expect(f.plans.at(-1)?.requestDigest).toBeDefined();
+		const second = await f.useCase.receive({
+			...message,
+			senderId: "A",
+			eventId: "while-busy",
+		});
+		expect(second).toMatchObject({
+			outcome: "accepted",
+			receipt: { status: "accepted", queuePosition: 1 },
+		});
+		expect(
+			[...f.conversations.values()].flatMap((c) => c.snapshot().stops),
+		).toEqual([]);
 	});
 	it("rejects an invalid /busy mode without changing the persisted selection", async () => {
 		const f = fixture();

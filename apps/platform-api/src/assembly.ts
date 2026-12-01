@@ -179,6 +179,7 @@ interface AssemblyQueries {
 
 export interface PlatformApiAssemblyInput {
 	readonly connectionRegistrationOwnerRead?: {
+		readonly readOnlyPolicy?: PlatformApiAssemblyInput["connectionConsumerRegistration"];
 		readonly credentialHash: string;
 		readonly directorySource: string;
 		readonly readIdentity: Parameters<
@@ -306,6 +307,7 @@ export interface PlatformApiAssemblyInput {
 	readonly wecomCredentialEncryptionKeys?: unknown;
 	readonly wecomApplicationSetup?: {
 		readonly publicOrigin: string;
+		readonly agentIds?: readonly string[];
 		readonly callbackKeys: WecomCallbackKeysV1;
 		readonly replyEncryptionPublicKeyPem: string;
 	};
@@ -371,6 +373,13 @@ export interface PlatformApiAssembly {
 export function assemblePlatformApi(
 	input: PlatformApiAssemblyInput,
 ): PlatformApiAssembly {
+	const readOnlyPolicy = input.connectionRegistrationOwnerRead?.readOnlyPolicy;
+	const ownerPolicy = readOnlyPolicy ?? input.connectionConsumerRegistration;
+	if (
+		input.connectionRegistrationOwnerRead &&
+		(!ownerPolicy || (readOnlyPolicy && input.connectionConsumerRegistration))
+	)
+		throw new Error("CONNECTION_REGISTRATION_OWNER_CONFIGURATION_INVALID");
 	if (input.evaluation)
 		requireEvaluationObjectStorageV1(input.evaluation.storage);
 	if (
@@ -466,11 +475,15 @@ export function assemblePlatformApi(
 			})
 		: undefined;
 
+	const externalStore = input.externalServiceEncryptor
+		? new ExternalServiceStore(input.databaseUrl)
+		: undefined;
 	const evaluationOptions = input.evaluation?.loadExperimentPolicy
 		? {
 				databaseUrl: input.databaseUrl,
 				directory: userDirectory,
 				loadDataPolicy: input.evaluation.loadPolicy,
+				relayDirectory: externalStore,
 				loadExperimentPolicy: input.evaluation.loadExperimentPolicy,
 				storage: input.evaluation.storage,
 				taskPolicy: input.taskAdmissionPolicy,
@@ -773,9 +786,6 @@ export function assemblePlatformApi(
 					scopes: ["agent:read"],
 				}),
 		};
-	const externalStore = input.externalServiceEncryptor
-		? new ExternalServiceStore(input.databaseUrl)
-		: undefined;
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
 			relayDirectory: externalStore,
@@ -1636,27 +1646,21 @@ export function assemblePlatformApi(
 			)
 		: undefined;
 
-	if (
-		input.connectionRegistrationOwnerRead &&
-		!input.connectionConsumerRegistration
-	)
-		throw new Error("CONNECTION_REGISTRATION_OWNER_CONFIGURATION_INVALID");
 	const registrationOwnerStore =
-		input.connectionRegistrationOwnerRead &&
-		input.connectionConsumerRegistration
+		input.connectionRegistrationOwnerRead && ownerPolicy
 			? new PostgresConnectionConsumerRegistrationStoreV1({
 					databaseUrl: input.databaseUrl,
-					policy: input.connectionConsumerRegistration,
+					policy: ownerPolicy,
 				})
 			: undefined;
 	const registrationOwnerReader =
 		registrationOwnerStore &&
 		input.connectionRegistrationOwnerRead &&
-		input.connectionConsumerRegistration
+		ownerPolicy
 			? {
 					credentialHash: input.connectionRegistrationOwnerRead.credentialHash,
 					read: createConnectionRegistrationOwnerReaderV1({
-						policy: input.connectionConsumerRegistration,
+						policy: ownerPolicy,
 						directorySource:
 							input.connectionRegistrationOwnerRead.directorySource,
 						readIdentity: input.connectionRegistrationOwnerRead.readIdentity,

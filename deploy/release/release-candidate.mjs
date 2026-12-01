@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { previewArtifactReader } from "./preview-artifact.ts";
+import { github, inspectPull } from "./pr-gate-receipt.mjs";
+
+const sha40 = /^[a-f0-9]{40}$/;
+const digest = /^sha256:[a-f0-9]{64}$/;
+const dailyFile = ".github/workflows/daily-gate.yml";
+
+export function releaseInputs(release, target, repo) {
+	assert(/^(production|p[1-5])$/.test(target), "Unknown release target");
+	const sha = release?.source?.sha;
+	assert(sha40.test(sha) && release.source.repository === repo, "Invalid release source");
+	const images = {};
+	for (const manifest of Object.values(release.manifests ?? {})) {
+		assert(manifest.commitSha === sha, "Image manifest differs from candidate");
+		for (const image of Object.values(manifest.images)) {
+			assert(image.repository.startsWith("ghcr.io/agoraio-extensions/agent-infra/") && digest.test(image.digest), "Invalid release image");
+			assert(!images[image.repository] || images[image.repository] === image.digest, "Conflicting image digest");
+			images[image.repository] = image.digest;
+		}
+	}
+	assert(Object.keys(images).length > 0, "Candidate has no images");
+	return { sourceSha: sha, images, target };
+}
+
+export function mergedPull(sha, repo, api = github) {
+	assert(sha40.test(sha), "Invalid source SHA");
+	const { status } = api(`compare/${sha}...main?per_page=1`);
+	assert(["ahead", "identical"].includes(status), "Candidate is outside main history");
+	const pulls = api(`commits/${sha}/pulls?per_page=100`, ["--paginate", "--slurp"]).flat();
+	const pr = pulls.find(pr => pr.merged_at && pr.base.ref === "main" && pr.base.repo.full_name === repo && pr.merge_commit_sha === sha);
+	assert(pr, "Cannot associate the exact main commit with its merged PR");
+	const gate = inspectPull(api("pulls/" + pr.number), api);
+	assert.equal(gate.state, "success", "Merged PR requires passing native checks");
+	return gate;
+}
+
+export function matchesDaily(run, sha, repo) {
+	return [dailyFile, dailyFile + "@main", dailyFile + "@refs/heads/main"].includes(run?.path) && ["workflow_dispatch", "schedule"].includes(run.event) &&
+		run.repository?.full_name === repo && run.head_repository?.full_name === repo && run.head_branch === "main" &&
+		run.display_title === "main | daily-gate | " + sha;
+}
+
+const dailyPollAttempts = 60;
+const dailyPollIntervalMs = 5000;
+const waitForDaily = () => execFileSync("sleep", [String(dailyPollIntervalMs / 1000)]);
+const watchDaily = (id, repo) => execFileSync("gh", ["run", "watch", String(id), "--repo", repo, "--interval", "45"], { stdio: "inherit" });
+
+function dailyRuns(definition, api) {
+	const response = api("actions/workflows/" + definition.id + "/runs?branch=main&per_page=100");
+	assert(Array.isArray(response?.workflow_runs), "Daily Gate run listing unavailable");
+	return response.workflow_runs;
+}
+
+function latestDailyRun(runs, sha, repo, afterId = 0) {
+	return runs.filter(item => item.id > afterId && matchesDaily(item, sha, repo)).sort((a, b) => b.id - a.id)[0];
+}
+
+function discoverDailyRun(definition, sha, repo, api, sleep, afterId) {
+	for (let attempt = 0; attempt < dailyPollAttempts; attempt += 1) {
+		const dispatched = dailyRuns(definition, api).filter(item => item.event === "workflow_dispatch");
+		const run = latestDailyRun(dispatched, sha, repo, afterId);
+		if (run) return run;
+		if (attempt + 1 < dailyPollAttempts) sleep();
+	}
+	return undefined;
+}
+
+export function requireDaily(sha, repo, options = {}) {
+	const api = options.api ?? github;
+	const reader = options.reader ?? previewArtifactReader(process.env, process.env.GH_TOKEN);
+	const sleep = options.sleep ?? waitForDaily;
+	const watch = options.watch ?? watchDaily;
+	const definition = api("actions/workflows/daily-gate.yml");
+	assert.equal(definition.path, dailyFile);
+	const runs = dailyRuns(definition, api);
+	const run = latestDailyRun(runs, sha, repo);
+	const artifactFor = item => {
+		const name = `daily-gate-${sha}-${item.run_attempt}`;
+		return api("actions/runs/" + item.id + "/artifacts?name=" + name + "&per_page=2").artifacts.find(a => a.name === name && !a.expired);
+	};
+	const receiptFor = item => reader.read(item.id, `daily-gate-${sha}-${item.run_attempt}`, "daily.json");
+	// Expired receipts and cancelled attempts can be regenerated for the same SHA.
+	let id = run?.id;
+	if (run?.status === "completed" && (run.conclusion === "cancelled" || run.conclusion === "timed_out" ||
+		(run.conclusion === "success" && !artifactFor(run)))) id = undefined;
+	if (!id) {
+		const result = api("actions/workflows/" + definition.id + "/dispatches", ["-H", "X-GitHub-Api-Version: 2026-03-10", "-f", "ref=main", "-f", "inputs[source_sha]=" + sha]);
+		id = result?.workflow_run_id;
+		if (result === undefined) {
+			const lastSeen = Math.max(0, ...runs.map(item => item.id));
+			id = discoverDailyRun(definition, sha, repo, api, sleep, lastSeen)?.id;
+		}
+	}
+	assert(Number.isSafeInteger(id) && id > 0, "Daily Gate run ID unavailable");
+	if (id !== run?.id || run?.status !== "completed") watch(id, repo);
+	const finished = api("actions/runs/" + id);
+	assert(finished.workflow_id === definition.id && matchesDaily(finished, sha, repo) && finished.status === "completed" && finished.conclusion === "success", "Daily Gate has not passed on this source: " + id);
+	const artifact = artifactFor(finished);
+	assert(artifact, "Daily Gate exact-source receipt missing: " + id);
+	const receipt = JSON.parse(receiptFor(finished));
+	assert(receipt.sourceSha === sha && receipt.validatorSha === finished.head_sha && receipt.result === "success" &&
+		receipt.run === String(id) && receipt.attempt === String(finished.run_attempt), "Daily Gate receipt binding mismatch");
+	return { run: id, attempt: finished.run_attempt, artifact: artifact.id, validatorSha: finished.head_sha };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	const repo = process.env.GITHUB_REPOSITORY;
+	const release = JSON.parse(Buffer.from(process.env.CANDIDATE_RELEASE, "base64").toString("utf8"));
+	const candidate = releaseInputs(release, process.env.RELEASE_TARGET, repo);
+	const output = join(process.env.RUNNER_TEMP, "release-candidate.json");
+	try {
+		candidate.prGate = mergedPull(candidate.sourceSha, repo);
+		candidate.dailyGate = requireDaily(candidate.sourceSha, repo);
+		candidate.status = "queued";
+	} catch (error) {
+		candidate.status = "failed";
+		throw error;
+	} finally {
+		candidate.writerRun = Number(process.env.GITHUB_RUN_ID);
+		candidate.writerAttempt = Number(process.env.GITHUB_RUN_ATTEMPT);
+		writeFileSync(output, JSON.stringify(candidate, null, 2));
+	}
+}

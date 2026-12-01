@@ -101,41 +101,69 @@ export function registerExternalServiceRoutes(
 		await sessionUser(c);
 		return c.json(await admin.store.relayServices());
 	});
+	app.get("/api/v2/agents/:agentId/relay-authorization-services", async (c) => {
+		const { user, traceId } = await sessionUser(c);
+		try {
+			return c.json(
+				await admin.store.agentRelayServices(c.req.param("agentId"), {
+					actorId: user.userId,
+					traceId,
+				}),
+			);
+		} catch (error) {
+			if (error instanceof PersonalRuntimeForbidden)
+				throw new HttpProtocolError("FORBIDDEN", traceId);
+			throw new HttpProtocolError("DEPENDENCY_UNAVAILABLE", traceId);
+		}
+	});
+	const relaySelection = async (c: Context, agentId?: string) => {
+		const { user, traceId } = await sessionUser(c);
+		const serviceId = ExternalServiceId.safeParse(c.req.param("serviceId"));
+		if (!serviceId.success)
+			throw new HttpProtocolError("INVALID_REQUEST", traceId);
+		const update =
+			c.req.method === "PUT"
+				? (
+						await parseJson(
+							c.req.raw,
+							PersonalRelayAuthorizationUpdate,
+							traceId,
+						)
+					).value
+				: undefined;
+		try {
+			const actor = { actorId: user.userId, traceId };
+			return c.json(
+				agentId
+					? await admin.store.agentRelaySelection(
+							agentId,
+							serviceId.data,
+							actor,
+							c.req.raw.signal,
+							update,
+						)
+					: await admin.store.personalRelaySelection(
+							serviceId.data,
+							actor,
+							c.req.raw.signal,
+							update,
+						),
+			);
+		} catch (error) {
+			if (error instanceof ExternalServiceConflict)
+				throw new HttpProtocolError("CONFLICT", traceId);
+			if (error instanceof PersonalRuntimeForbidden)
+				throw new HttpProtocolError("FORBIDDEN", traceId);
+			throw new HttpProtocolError("DEPENDENCY_UNAVAILABLE", traceId);
+		}
+	};
+	app.on(["GET", "PUT"], "/api/v2/me/relay-authorizations/:serviceId", (c) =>
+		relaySelection(c),
+	);
 	app.on(
 		["GET", "PUT"],
-		"/api/v2/me/relay-authorizations/:serviceId",
-		async (c) => {
-			const { user, traceId } = await sessionUser(c);
-			const serviceId = ExternalServiceId.safeParse(c.req.param("serviceId"));
-			if (!serviceId.success)
-				throw new HttpProtocolError("INVALID_REQUEST", traceId);
-			const update =
-				c.req.method === "PUT"
-					? (
-							await parseJson(
-								c.req.raw,
-								PersonalRelayAuthorizationUpdate,
-								traceId,
-							)
-						).value
-					: undefined;
-			try {
-				return c.json(
-					await admin.store.personalRelaySelection(
-						serviceId.data,
-						{ actorId: user.userId, traceId },
-						c.req.raw.signal,
-						update,
-					),
-				);
-			} catch (error) {
-				if (error instanceof ExternalServiceConflict)
-					throw new HttpProtocolError("CONFLICT", traceId);
-				if (error instanceof PersonalRuntimeForbidden)
-					throw new HttpProtocolError("FORBIDDEN", traceId);
-				throw new HttpProtocolError("DEPENDENCY_UNAVAILABLE", traceId);
-			}
-		},
+		"/api/v2/agents/:agentId/relay-authorizations/:serviceId",
+		(c) => relaySelection(c, c.req.param("agentId")),
 	);
 
 	app.post("/api/v2/me/external-service-authorizations", (c) =>

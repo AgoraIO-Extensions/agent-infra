@@ -6,6 +6,7 @@ import {
 	mkdir,
 	mkdtemp,
 	readFile,
+	realpath,
 	rename,
 	rm,
 	symlink,
@@ -36,6 +37,7 @@ import {
 	createRuntimeFileResultReceiptV1,
 	type RuntimeFileBridgePortV1,
 } from "./runtime-file-bridge.js";
+import { sandboxAttachmentRefV1 } from "./sandbox-attachments.js";
 import {
 	type NativeSession,
 	type NativeSessionOptions,
@@ -398,6 +400,7 @@ async function driver(
 	path: string,
 	openSession: (options: NativeSessionOptions) => Promise<NativeSession>,
 	options: {
+		workspaceRoot?: string;
 		cursorPrefix?: string;
 		configVersion?: string;
 		modelOptions?: SessionRuntimeDriverOptions["modelOptions"];
@@ -424,6 +427,8 @@ async function driver(
 				reasoningLevels: ["high"],
 			},
 		],
+		workspaceRoot: options.workspaceRoot,
+		workspaceAttachments: !!options.workspaceRoot,
 		supportsAttachments: options.supportsAttachments ?? true,
 		...(options.attachmentsNegotiated
 			? { attachmentsNegotiated: options.attachmentsNegotiated }
@@ -1955,6 +1960,98 @@ it("keeps text-only turns working without a file bridge", async () => {
 		const record = await runtime.execute(command([]));
 		expect(record.result).toMatchObject({ outcome: "accepted" });
 		expect(prompt).toHaveBeenCalledWith("describe this image");
+	} finally {
+		await runtime.close();
+		await rm(path, { recursive: true, force: true });
+	}
+});
+
+it("resumes a bound Codex Session only after its workspace is available again", async () => {
+	const path = await realpath(
+		await mkdtemp(join(tmpdir(), "session-codex-workspace-")),
+	);
+	const workspaceRoot = join(path, "workspaces");
+	const options = { workspaceRoot, cursorPrefix: "codex" };
+	const openSession = vi.fn(async (session: NativeSessionOptions) => ({
+		nativeId: `paseo:${session.runtimeSessionRef}`,
+		select: async () => {},
+		prompt: async () => {
+			await session.admit();
+			if (session.nativeId) {
+				expect(await readFile(join(session.cwd, "result.txt"), "utf8")).toBe(
+					"original",
+				);
+				expect(
+					await readFile(
+						join(
+							session.cwd,
+							".agent-infra",
+							"attachments",
+							sandboxAttachmentRefV1("original-file"),
+							"screen.png",
+						),
+					),
+				).toEqual(Buffer.from(imageBytes));
+			} else {
+				await writeFile(join(session.cwd, "result.txt"), "original");
+			}
+			return { stopReason: "completed" };
+		},
+		cancel: async () => {},
+		close: async () => {},
+	}));
+	const journal = join(path, "journal");
+	let runtime = await driver(journal, openSession, options);
+	try {
+		const first = command(["original-file"]);
+		const { nativeSessionRef } = await runtime.execute(first, {
+			fileBridge: fileBridge().port,
+		});
+		await vi.waitFor(async () =>
+			expect(await runtime.getStatus(nativeSessionRef, first.executionId)).toBe(
+				"completed",
+			),
+		);
+		await runtime.close();
+		const workspace = join(workspaceRoot, nativeSessionRef, "workspace");
+		const retained = join(path, "retained");
+		await rename(workspace, retained);
+		runtime = await driver(journal, openSession, options);
+		const bridge = fileBridge();
+		const next = (attachments: string[]) => ({
+			...command(attachments),
+			nativeSessionRef,
+			executionId: `next-execution-${attachments.length}`,
+			operationId: `next-operation-${attachments.length}`,
+			turnId: `next-turn-${attachments.length}`,
+		});
+		for (const attachments of [[], ["file-1"]]) {
+			await expect(
+				runtime.execute(next(attachments), { fileBridge: bridge.port }),
+			).rejects.toMatchObject({
+				code: "RUNTIME_TURN_NOT_SUBMITTED",
+				reason: "session_preparation_failed",
+			});
+			await expect(lstat(workspace)).rejects.toMatchObject({ code: "ENOENT" });
+		}
+		expect(bridge.readInput).not.toHaveBeenCalled();
+		expect(openSession).toHaveBeenCalledTimes(1);
+		await rename(retained, workspace);
+		const retry = next(["file-1"]);
+		expect(
+			(await runtime.execute(retry, { fileBridge: bridge.port }))
+				.nativeSessionRef,
+		).toBe(nativeSessionRef);
+		await vi.waitFor(async () =>
+			expect(await runtime.getStatus(nativeSessionRef, retry.executionId)).toBe(
+				"completed",
+			),
+		);
+		expect(openSession.mock.calls[1]?.[0]).toMatchObject({
+			cwd: workspace,
+			nativeId: `paseo:${nativeSessionRef}`,
+		});
+		expect(bridge.readInput).toHaveBeenCalledOnce();
 	} finally {
 		await runtime.close();
 		await rm(path, { recursive: true, force: true });

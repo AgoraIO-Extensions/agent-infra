@@ -15,6 +15,7 @@ import {
 	getAgentDefaultRelayKeyV2,
 	replaceAgentDefaultRelayKeyV2,
 	updateAgentConfigurationV2 as requestUpdateAgentConfiguration,
+	revokeAgentDefaultRelayKeyV2,
 	updateAgentSavedModelConfigurationV2,
 } from "../../pilot/generated-v2/sdk.gen.js";
 import type {
@@ -35,6 +36,7 @@ import type {
 	GetAgentDefaultRelayKeyV2Responses,
 	ReplaceAgentDefaultRelayKeyV2Errors,
 	ReplaceAgentDefaultRelayKeyV2Responses,
+	RevokeAgentDefaultRelayKeyV2Data,
 	UpdateAgentConfigurationV2Errors,
 	UpdateAgentConfigurationV2Responses,
 	UpdateAgentSavedModelConfigurationV2Data,
@@ -219,6 +221,27 @@ export async function replaceAgentDefaultRelayKey(
 		body,
 		client,
 		path: { agentId },
+		responseStyle: "fields",
+		throwOnError: false,
+	});
+	if (!result.data)
+		throw requestError(
+			result.error?.retryable !== false,
+			result.response?.status,
+		);
+	return result.data;
+}
+
+export type AgentDefaultRelayKeyClear =
+	RevokeAgentDefaultRelayKeyV2Data["body"];
+
+export async function revokeAgentDefaultRelayKey(
+	agentId: string,
+	body: AgentDefaultRelayKeyClear,
+): Promise<AgentDefaultRelayKeyState> {
+	const result = await revokeAgentDefaultRelayKeyV2({
+		path: { agentId },
+		body,
 		responseStyle: "fields",
 		throwOnError: false,
 	});

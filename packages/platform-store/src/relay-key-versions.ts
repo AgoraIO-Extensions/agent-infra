@@ -432,8 +432,7 @@ export class PostgresRelayKeyVersionStoreV1 {
 			!row.serviceRevision ||
 			!row.origin ||
 			!row.authorizationRef ||
-			!row.authorizationVersion ||
-			expected.purpose !== "personal"
+			!row.authorizationVersion
 		)
 			return null;
 		const encrypted = await issue({

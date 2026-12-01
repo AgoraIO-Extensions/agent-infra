@@ -238,20 +238,92 @@ export const nativeMetadataCurrent = { serviceToken: "fixture-service-token", ch
 	},
 );
 
+const registration = {
+	schemaVersion: 1,
+	sourceNamespace: "api-entry-test",
+	revision: "policy-1",
+	callbackUrl: "https://platform.example.test/connection/callback",
+	resource: "https://connection.example.test/mcp",
+	scope: "mcp:tools",
+};
+
 it("reads explicit dynamic Consumer registration policy from the production module", async () => {
-	const registration = {
-		schemaVersion: 1,
-		sourceNamespace: "api-entry-test",
-		revision: "policy-1",
-		callbackUrl: "https://platform.example.test/connection/callback",
-		resource: "https://connection.example.test/mcp",
-		scope: "mcp:tools",
-	};
 	const entry = await load(undefined, registration);
 	expect(
 		entry.createPlatformApiAssemblyInput().connectionConsumerRegistration,
 	).toEqual(registration);
 });
+
+const readerExport =
+	'export const connectionRegistrationOwnerRead = { credentialHash: "a".repeat(64), directorySource: "directory" };';
+
+it("mounts the protected Owner reader with all registration writers disabled", async () => {
+	const entry = await load(
+		undefined,
+		{ mode: "owner_read_only", policy: registration },
+		readerExport,
+	);
+	const input = entry.createPlatformApiAssemblyInput();
+	expect(input.connectionConsumerRegistration).toBeUndefined();
+	const assembly = assemblePlatformApi(input);
+	try {
+		const app = createPlatformApp(assembly.dependencies);
+		expect(
+			(
+				await app.request(
+					"/api/internal/connection-registration/v1/owners/api-entry-test/agent?purpose=create",
+				)
+			).status,
+		).toBe(401);
+	} finally {
+		await assembly.close();
+	}
+});
+
+it.each([
+	[
+		"missing machine reader",
+		{ mode: "owner_read_only", policy: registration },
+		"",
+	],
+	[
+		"extra field",
+		{ mode: "owner_read_only", policy: registration, write: true },
+		readerExport,
+	],
+	["unknown mode", { mode: "read", policy: registration }, readerExport],
+	["missing policy", { mode: "owner_read_only" }, readerExport],
+	[
+		"invalid policy",
+		{
+			mode: "owner_read_only",
+			policy: { ...registration, sourceNamespace: "" },
+		},
+		readerExport,
+	],
+	[
+		"invalid machine reader",
+		{ mode: "owner_read_only", policy: registration },
+		'export const connectionRegistrationOwnerRead = { credentialHash: "invalid", directorySource: "directory" };',
+	],
+	[
+		"array credential hash",
+		{ mode: "owner_read_only", policy: registration },
+		'export const connectionRegistrationOwnerRead = { credentialHash: ["a".repeat(64)], directorySource: "directory" };',
+	],
+	[
+		"array directory source",
+		{ mode: "owner_read_only", policy: registration },
+		'export const connectionRegistrationOwnerRead = { credentialHash: "a".repeat(64), directorySource: ["directory"] };',
+	],
+] as const)(
+	"refuses read-only configuration with %s",
+	async (_reason, value, exported) => {
+		await expect(load(undefined, value, exported)).rejects.toThrow(
+			/CONNECTION_(?:REGISTRATION_OWNER_CONFIGURATION|CONSUMER_REGISTRATION)_INVALID/,
+		);
+	},
+);
 
 it("binds the historical revocation source exported by the mounted deployment module", async () => {
 	const entry = await load(

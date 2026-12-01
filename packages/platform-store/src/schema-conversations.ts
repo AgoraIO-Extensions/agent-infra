@@ -53,6 +53,9 @@ export const conversations = platformSchema.table(
 			.default("user")
 			.notNull(),
 		personalRuntimeTarget: jsonb("personal_runtime_target"),
+		wecomContentClosed: boolean("wecom_content_closed")
+			.notNull()
+			.default(false),
 	},
 	(table) => [
 		check("conversation_id_non_empty", sql`char_length(${table.id}) > 0`),
@@ -173,6 +176,7 @@ export const conversationExecutions = platformSchema.table(
 		personalSessionRef: text("personal_session_ref"),
 		personalWorkspaceRef: text("personal_workspace_ref"),
 		managedRuntimeTarget: jsonb("managed_runtime_target"),
+		personalPreviousExecutionId: text("personal_previous_execution_id"),
 	},
 	(table) => [
 		foreignKey({
@@ -386,6 +390,8 @@ export const conversationMessages = platformSchema.table(
 			.defaultNow()
 			.notNull(),
 		failureCode: varchar("failure_code", { length: 64 }),
+		batchPosition: integer("batch_position"),
+		batchAttachments: text("batch_attachments").array(),
 	},
 	(table) => [
 		foreignKey({

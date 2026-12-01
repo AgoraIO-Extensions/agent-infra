@@ -174,10 +174,10 @@ test("a labels API failure falls back to normal checks without failing the workf
   assert.match(result.summary, /normal checks apply/);
 });
 
-test("CI runs only for source events and keeps one validation group per PR (#3935)", () => {
+test("CI rechecks source and PR metadata in one validation group per PR (#3935)", () => {
   // Label events never start a CI run, so a newer run without the required
   // check can no longer hide a passing one; ci-waiver.yml handles ci:skip.
-  assert.deepEqual(workflow.on.pull_request.types, ["opened", "synchronize", "reopened"]);
+  assert.deepEqual(workflow.on.pull_request.types, ["opened", "synchronize", "reopened", "edited", "ready_for_review"]);
   assert.deepEqual(workflow.on.push.branches, ["main"]);
   assert.deepEqual(workflow.concurrency, {
     group: "ci-${{ github.event.pull_request.number || github.ref }}",
@@ -243,7 +243,7 @@ function routeEvent({ event = "pull_request", action = "opened", exemptionResult
 }
 
 test("label events never start CI; only ci:skip on a same-repository PR reaches the waiver rerun (#3935)", () => {
-  for (const action of ["labeled", "unlabeled", "edited", "ready_for_review"])
+  for (const action of ["labeled", "unlabeled"])
     assert(!workflow.on.pull_request.types.includes(action), `${action} must not start a CI run`);
   assert.deepEqual(Object.keys(workflow.on).sort(), ["pull_request", "push"]);
   assert.deepEqual(waiverWorkflow.on, { pull_request_target: { types: ["labeled", "unlabeled"] } });

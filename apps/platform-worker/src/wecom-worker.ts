@@ -55,6 +55,15 @@ export function createPlatformWecomWorkerV1(
 ) {
 	if (options.setup && !options.connections)
 		throw new Error("WeCom setup requires a connection deployment");
+	const applicationReplyAgents = options.setup?.applicationReplyAgentIds;
+	if (
+		applicationReplyAgents !== undefined &&
+		(!Array.isArray(applicationReplyAgents) ||
+			!applicationReplyAgents.every(
+				(id) => typeof id === "string" && id.trim(),
+			))
+	)
+		throw new Error("Invalid WeCom application reply Agent IDs");
 	const connectionHolderId = randomUUID();
 	const store = new PostgresWecomChannelV1({
 		connectionHolderId,
@@ -83,7 +92,35 @@ export function createPlatformWecomWorkerV1(
 				state: store,
 			})
 		: undefined;
+	async function resolveSender(
+		input: Pick<
+			Parameters<WecomSendPortV1["send"]>[0],
+			"scope" | "replyHandle"
+		>,
+	): Promise<WecomSendPortV1 | undefined> {
+		if (connections && options.connections) {
+			const route = await options.connections
+				.revealReply(input.replyHandle)
+				.catch(() => null);
+			if (!route) return undefined;
+			if (route.websocket) return connections.sender;
+		}
+		if (
+			setup &&
+			input.scope.kind === "wecom_app" &&
+			applicationReplyAgents?.includes(input.scope.agentId)
+		)
+			return setup.applicationSender;
+		return options.sender;
+	}
+	const resolveActiveCapability: NonNullable<
+		WecomSendPortV1["resolveActiveCapability"]
+	> = async (input) => {
+		const sender = await resolveSender(input);
+		return (await sender?.resolveActiveCapability?.(input)) ?? false;
+	};
 	const channel = createWecomChannelV1({
+		activeCapability: resolveActiveCapability,
 		authorization,
 		store,
 		...(media ? { media: media.inbound } : {}),
@@ -146,15 +183,22 @@ export function createPlatformWecomWorkerV1(
 		authorization,
 		answerReferences: parseWecomAnswerReferencesV1,
 		sender: {
+			resolveActiveCapability,
 			async send(input) {
-				if (connections && options.connections) {
-					const route = await options.connections
-						.revealReply(input.replyHandle)
-						.catch(() => null);
-					if (!route) return "failed";
-					if (route.websocket) return connections.sender.send(input);
-				}
-				return options.sender.send(input);
+				const sender = await resolveSender(input);
+				if (!sender) return "failed";
+				if (
+					input.activeChannelRevision !== undefined &&
+					// The socket rechecks evidence and releases its media reservation on failure.
+					sender !== connections?.sender &&
+					!(await sender.resolveActiveCapability?.({
+						...input,
+						channelRevision: input.activeChannelRevision,
+						kind: "text",
+					}))
+				)
+					return "failed";
+				return sender.send(input);
 			},
 			async planMedia(input) {
 				if (

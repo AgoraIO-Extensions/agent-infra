@@ -132,6 +132,36 @@ test("dependency discovery uses rendered Secret/ConfigMap names and required key
 	);
 });
 
+test("dependency discovery ignores ImageCache string pull secrets", async () => {
+	const f = await fixture();
+	const rendered = `${f.rendered}\n---\n${stringify({
+		kind: "ImageCache",
+		spec: { imagePullSecrets: ["rebuild-test:image-cache-only-pull"] },
+	})}`;
+	const dependencies = requiredInputs(rendered);
+	assert.equal(dependencies.length, 4);
+	assert.equal(
+		dependencies.some((item) => item.name === "image-cache-only-pull"),
+		false,
+	);
+});
+
+test("dependency discovery rejects string pull secrets in Pod resources", async () => {
+	const f = await fixture();
+	assert.throws(() =>
+		requiredInputs(
+			`${f.rendered}\n---\n${stringify({
+				kind: "Deployment",
+				spec: {
+					template: {
+						spec: { imagePullSecrets: ["rebuild-test:invalid-pull"] },
+					},
+				},
+			})}`,
+		),
+	);
+});
+
 test("bootstrap plans without mutation, applies missing inputs, reads them back and reruns without overwriting", async () => {
 	const f = await fixture();
 	const plan = await bootstrapInputs(f.config, f.rendered, f.kubectl);

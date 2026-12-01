@@ -57,6 +57,30 @@ export const personalRelaySelections = platformSchema.table(
 		}),
 	],
 );
+export const agentRelaySelections = platformSchema.table(
+	"agent_relay_selections",
+	{
+		agentId: text("agent_id")
+			.notNull()
+			.references(() => agents.id, { onDelete: "cascade" }),
+		serviceId: text("service_id").notNull(),
+		serviceRevision: integer("service_revision").notNull(),
+		revision: integer("revision").notNull(),
+		overrideRef: text("override_ref"),
+		manual: boolean("manual").notNull().default(false),
+	},
+	(t) => [
+		primaryKey({ columns: [t.agentId, t.serviceId] }),
+		foreignKey({
+			name: "agent_relay_selection_service_revision_fk",
+			columns: [t.serviceId, t.serviceRevision],
+			foreignColumns: [
+				externalServiceVersions.id,
+				externalServiceVersions.revision,
+			],
+		}),
+	],
+);
 export const agentPersonalRuntimeBindings = platformSchema.table(
 	"agent_personal_runtime_bindings",
 	{

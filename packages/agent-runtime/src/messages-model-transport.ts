@@ -47,6 +47,8 @@ export interface RuntimeMessagesRequest {
 }
 
 export interface RuntimeMessagesTransportOptions {
+	/** Local API model ID for a trusted client configuration. */
+	readonly clientModel?: string;
 	readonly projectReads?: {
 		verifySources(): Promise<void>;
 		revalidate(): void;
@@ -208,8 +210,12 @@ export async function openRuntimeMessagesTransport(
 		options.piWorkspaceRead
 			? new Set([
 					...(options.permittedClientTools ?? []),
+					...(options.client === "opencode" &&
+					options.openCodeSkills?.commitMutation
+						? ["write", "edit"]
+						: []),
 					...(options.piWorkspaceRead && options.piWorkspaceFiles
-						? ["write", "edit", "ls"]
+						? ["write", "edit", "ls", "find"]
 						: []),
 					...(options.piSkills ||
 					options.piWorkspaceRead ||
@@ -255,6 +261,7 @@ export async function openRuntimeMessagesTransport(
 					: request.headers.authorization !== `Bearer ${token}`) ||
 				(!skillList &&
 					!skillReader &&
+					!mutation &&
 					![
 						"/v1/messages",
 						"/v1/messages?beta=true",
@@ -479,7 +486,7 @@ export async function openRuntimeMessagesTransport(
 				if (
 					closed ||
 					controller.signal.aborted ||
-					body.model !== options.model ||
+					body.model !== (options.clientModel ?? options.model) ||
 					!Array.isArray(body.messages) ||
 					(!counting &&
 						(body.stream !== true ||
@@ -550,7 +557,9 @@ export async function openRuntimeMessagesTransport(
 					{
 						method: "POST",
 						headers,
-						body: JSON.stringify(body),
+						body: JSON.stringify(
+							options.clientModel ? { ...body, model: options.model } : body,
+						),
 						redirect: "error",
 						signal: controller.signal,
 					},

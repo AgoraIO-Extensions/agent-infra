@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
@@ -42,6 +43,14 @@ const timestampMs = (value) => {
 const iso = (value) => value === null ? null : new Date(value).toISOString();
 const durationSeconds = (from, to, maximum) =>
 	from === null || to === null || to < from || to - from > maximum * 1000 ? null : (to - from) / 1000;
+
+export function preflightLocalPort(value = process.env.AGENT_INFRA_PREFLIGHT_PORT) {
+	if (value === undefined) return 35000 + Math.floor(Math.random() * 1000);
+	if (!/^\d+$/u.test(String(value))) throw new Error("PREFLIGHT_PORT_INVALID");
+	const port = Number(value);
+	if (!Number.isSafeInteger(port) || port < 35000 || port > 35999) throw new Error("PREFLIGHT_PORT_INVALID");
+	return port;
+}
 
 export function projectPodStartupReceipt({ job: input, expectedPod, pod, events }) {
 	const job = validateTemplatePreflightJob(input);
@@ -150,6 +159,7 @@ export function validateTemplatePreflightJob(value) {
 		"approvedRelayOrigin", "grantPrivateKeyFile", "runtimeServiceTokenFile", "relayKeyFile",
 		"sessionRuntimePlacement", "expectedResourceLimits", "expectedNodePrefix", "expectedReply", "placement", "imagePullSecret",
 		"podReadyTimeoutSeconds", "resourceProfileRef", "resources", "codexSessionExecutor", "workspaceSnapshotEgress", "storageSize", "storageClassName", "modelEgress", "dnsEgress", "allowedPodTopologyLabelValues", "validationContext",
+		"imageCacheId", "retainedNativeEci",
 	]);
 	if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error("JOB_UNBOUNDED");
 	if (value.transport !== undefined) {
@@ -161,6 +171,16 @@ export function validateTemplatePreflightJob(value) {
 		const target = templateValidationContextV1Schema.parse(value.validationContext);
 		if (target.sourceCommit !== value.sourceCommit || target.namespace !== value.namespace) throw new Error("PREFLIGHT_TARGET_INVALID");
 	}
+	if (value.retainedNativeEci !== undefined) {
+		const selector = value.placement?.nodeSelector;
+		if (value.retainedNativeEci !== true || value.templateId !== "codex" || value.driver !== "codex" ||
+			value.protocol !== "openai-responses-v1" || value.transport !== undefined || value.sessionRuntimePlacement !== undefined ||
+			value.codexSessionExecutor !== undefined || !value.resourceProfileRef || !value.validationContext ||
+			selector?.type !== "virtual-kubelet" || selector["kubernetes.io/arch"] !== "amd64")
+			throw new Error("PREFLIGHT_RETAINED_ECI_JOB_INVALID");
+	}
+	if (value.imageCacheId !== undefined && (!/^imc-[a-z0-9]+$/u.test(value.imageCacheId) || value.sessionRuntimePlacement || value.placement?.nodeSelector?.type !== "virtual-kubelet"))
+		throw new Error("PREFLIGHT_CACHE_INVALID");
 	if (
 		value.schemaVersion !== 1 || value.scope !== "isolated-template-real-model" ||
 		!isAbsolute(value.kubeconfig) || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value.namespace) ||
@@ -234,7 +254,8 @@ export function observedTrialEciInstance(pod) {
 	return instance;
 }
 
-export function observedSdkComputeInstance(job, pod) {
+export function observedPreflightComputeInstance(job, pod) {
+	if (job.retainedNativeEci === true) return observedTrialEciInstance(pod);
 	if (job.transport !== "paseo-sdk-pod" || job.placement?.nodeSelector?.type !== "virtual-kubelet") return undefined;
 	const instance = observedComputeInstanceIdV1(job.sessionRuntimePlacement?.compute ?? "eci", pod.metadata?.annotations);
 	assert(instance, "PREFLIGHT_COMPUTE_DRIFT");
@@ -319,10 +340,10 @@ export function preflightNetworkEgress(job) {
 	}), ...job.dnsEgress.map((destination) => ({ to: [dnsPeer(destination)], ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }] }))];
 }
 
-async function waitForPort(port, process) {
+async function waitForPort(port, child, failed = () => child.exitCode !== null || child.signalCode !== null) {
 	const deadline = Date.now() + 30_000;
 	while (Date.now() < deadline) {
-		if (process.exitCode !== null) throw new Error("PORT_FORWARD_FAILED");
+		if (failed()) throw new Error("PORT_FORWARD_FAILED");
 		try {
 			const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1_000) });
 			if (response.status === 200) return;
@@ -330,6 +351,17 @@ async function waitForPort(port, process) {
 		await new Promise((resolve) => setTimeout(resolve, 250));
 	}
 	throw new Error("PORT_FORWARD_TIMEOUT");
+}
+
+export async function runTemplateRunnerWithPortForwardRecovery({
+	run,
+	canRetry,
+	hasSubmitted,
+}) {
+	const firstCode = await run();
+	if (firstCode === 0) return;
+	if (!canRetry() || await hasSubmitted()) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
+	if (await run() !== 0) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
 }
 
 
@@ -360,6 +392,7 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 				ports: [{ containerPort: 3003, protocol: "TCP" }],
 				resources: structuredClone(controlResources(job)),
 				securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] }, readOnlyRootFilesystem: true },
+				startupProbe: { httpGet: { path: "/healthz", port: 3003 }, failureThreshold: Math.ceil(job.podReadyTimeoutSeconds / 5) + 1, periodSeconds: 5 },
 				readinessProbe: { httpGet: { path: "/healthz", port: 3003 }, initialDelaySeconds: 2, periodSeconds: 3 },
 				env: [
 					{ name: "PORT", value: "3003" },
@@ -459,8 +492,15 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 	} else if (!binding) {
 		attestation = containerBoundaryAttestationV1(serviceToken, name);
 	}
-	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet")
-		pod.metadata.annotations = { ...pod.metadata.annotations, ...(!job.sessionRuntimePlacement ? { "k8s.aliyun.com/eci-auto-imc": "false" } : {}) };
+	if (job.transport && job.placement?.nodeSelector?.type === "virtual-kubelet" && !job.sessionRuntimePlacement) {
+		const imageCacheAnnotations = job.imageCacheId === undefined ? {} : {
+			"k8s.aliyun.com/eci-imc-id": job.imageCacheId,
+			"k8s.aliyun.com/imc-perfect-match": "true",
+		};
+		if (job.imageCacheId !== undefined)
+			for (const container of [...pod.spec.initContainers ?? [], ...pod.spec.containers]) container.imagePullPolicy = "Never";
+		pod.metadata.annotations = { ...pod.metadata.annotations, "k8s.aliyun.com/eci-auto-imc": "false", ...imageCacheAnnotations };
+	}
 	return { pod, binding, pvc, serviceAccount, networkPolicy, attestation };
 }
 
@@ -769,7 +809,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		const measurementPod = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
-		const computeInstance = observedSdkComputeInstance(job, measurementPod);
+		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
 		const measurementNode = readNode(measurementPod);
 		await writePodStartupReceipt(job, { name, owner }, measurementPod);
@@ -777,10 +817,21 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			assert.equal(measurementPod.metadata.uid, owned.get("Pod"), "EXECUTOR_LAYOUT_DRIFT");
 			observeTemplatePreflightLayout(job, rendered, measurementPod, JSON.parse(run([...kubeArgs, "get", "pvc", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "serviceaccount", name, "-o", "json"])), JSON.parse(run([...kubeArgs, "get", "networkpolicy", name, "-o", "json"])), measurementNode);
 		}
-		const port = 35000 + Math.floor(Math.random() * 1000);
-		portForward = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
-		await waitForPort(port, portForward);
 		const actualModuleHash = run([...kubeArgs, "exec", name, "-c", "runtime", "--", "node", "-e", "console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')).digest('hex'))"]).trim();
+		const port = preflightLocalPort();
+		const startPortForward = async () => {
+			const next = spawn("kubectl", [...kubeArgs, "port-forward", `pod/${name}`, `${port}:3003`], { stdio: ["ignore", "pipe", "pipe"] });
+			const state = { child: next, failed: false };
+			next.once("error", () => { state.failed = true; });
+			next.once("exit", () => { state.failed = true; });
+			try {
+				await waitForPort(port, next, () => state.failed);
+				return state;
+			} catch (error) {
+				next.kill("SIGTERM");
+				throw error;
+			}
+		};
 		const runnerJob = {
 			schemaVersion: 1, scope: job.scope, kubeconfig: job.kubeconfig, namespace: job.namespace,
 			templateId: job.templateId, driver: job.driver, protocol: job.protocol,
@@ -796,22 +847,48 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
 			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
 			...(computeInstance ? { computeInstanceId: computeInstance } : {}),
+			...(job.retainedNativeEci ? { retainedNativeEci: true } : {}),
    ...(job.sessionRuntimePlacement ? { sessionRuntimePlacement: job.sessionRuntimePlacement } : {}),
 			...(job.resourceProfileRef === undefined ? {} : { resources: controlResources(job) }),
 			expectedReply: job.expectedReply ?? "READY", runtimeModuleSha256: actualModuleHash,
 			...(binding ? { sessionExecutorBinding: binding, runtimeDataDirectory: "/workspace/runtime" } : {}),
 		};
+		const submitIntent = join(job.outputDirectory, "submit-intent.json");
+		const hasSubmitted = async () => {
+			try {
+				const info = await lstat(submitIntent);
+				return info.isFile() || info.isSymbolicLink() || info.isDirectory();
+			} catch (error) {
+				if (error?.code === "ENOENT") return false;
+				throw error;
+			}
+		};
 		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
-		const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob], { stdio: singleAgent ? "ignore" : "inherit" });
-		const code = await new Promise((resolve, reject) => {
-			child.once("error", reject);
-			child.once("exit", (value) => resolve(value ?? 1));
+		const runRunner = async () => {
+			portForward = undefined;
+			const io = singleAgent ? "ignore" : "inherit";
+			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob, "--managed-port-forward"], { stdio: [io, io, io, "ipc"] });
+			const exited = once(child, "exit").then(([code]) => code ?? 1);
+			try {
+				const verified = await Promise.race([exited, once(child, "message").then(([message]) => message)]);
+				if (typeof verified === "number") return 1;
+				assert(verified?.podUid && verified.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
+				portForward = await startPortForward();
+				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
+				return await exited;
+			} finally {
+				child.kill();
+			}
+		};
+		await runTemplateRunnerWithPortForwardRecovery({
+			run: runRunner,
+			canRetry: () => portForward?.failed === true,
+			hasSubmitted,
 		});
-		if (code !== 0) throw new Error("TEMPLATE_PREFLIGHT_FAILED");
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
-		if (computeInstance) assert.equal(observedSdkComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");
+		if (computeInstance) assert.equal(observedPreflightComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");
 		if (observed.metadata.uid !== measurementPod.metadata.uid ||
 			observed.metadata.labels["agent-infra.validation-owner"] !== owner ||
 			observed.spec.containers[0].image !== job.imageReference ||
@@ -853,7 +930,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
 		}) + "\n", { mode: 0o600, flag: "wx" });
 	} finally {
-		portForward?.kill("SIGTERM");
+		portForward?.child.kill("SIGTERM");
 		const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 		if (trackOwnedResources) {
 			let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);

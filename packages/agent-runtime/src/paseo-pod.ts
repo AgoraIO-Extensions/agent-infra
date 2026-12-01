@@ -1,9 +1,12 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { constants } from "node:fs";
 import {
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
+	opendir,
 	readdir,
 	readFile,
 	readlink,
@@ -216,7 +219,7 @@ export async function codexPodConfig(
 	return {
 		...codexModelToolConfig,
 		...(textOnly
-			? { "features.memories": false }
+			? { "features.memories": false, "skills.bundled.enabled": false }
 			: {
 					...codexSessionMemoryConfig,
 					// Capture login profiles from the same filtered environment as ordinary commands.
@@ -265,6 +268,16 @@ export function openCodeBrowserToolNames(permit: PiPaseoBrowserPermit) {
 	];
 }
 
+// OpenCode 1.19 selects apply_patch from the API model ID. Workspace mutations
+// use only its single-file Write and Edit tools and their authorized commit path.
+export function openCodeWorkspaceApiModel(model: string) {
+	return model.includes("gpt-") &&
+		!model.includes("oss") &&
+		!model.includes("gpt-4")
+		? "platform-workspace-model"
+		: undefined;
+}
+
 export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
@@ -281,6 +294,9 @@ export async function openCodePodConfig(
 		(file): file is string => file !== undefined,
 	);
 	const modelId = `anthropic/${permit.model}`;
+	const apiModel = mutations
+		? openCodeWorkspaceApiModel(permit.model)
+		: undefined;
 	const browserTools = permit.browser
 		? openCodeBrowserToolNames(permit.browser)
 		: [];
@@ -306,6 +322,7 @@ export async function openCodePodConfig(
 				options: { baseURL: `${endpoint}/v1`, apiKey: permit.proxyToken },
 				models: {
 					[permit.model]: {
+						...(apiModel ? { id: apiModel } : {}),
 						name: "Configured model",
 						reasoning: true,
 						variants: Object.fromEntries(
@@ -561,6 +578,63 @@ export async function runPiPodCompanion(
 	return runPaseoPodCompanion(template);
 }
 
+// Codex 0.153.0 wrote this embedded cache into earlier text-only homes.
+// Pin the full inventory, including directories and the upstream marker.
+const legacyCodexSkillsDigest =
+	"fdb07cb78260b55f99d28ee834baf58c73528bae2c7f86c5fcf46fb26c058da0";
+
+async function assertLegacyCodexSkills(root: string) {
+	const inventory: [string, string | null][] = [];
+	async function visit(relative: string): Promise<void> {
+		const path = join(root, relative);
+		if ((await realpath(path)) !== path) throw failure();
+		for await (const entry of await opendir(path)) {
+			if (inventory.length >= 87) throw failure();
+			const name = join(relative, entry.name);
+			if (entry.isDirectory()) {
+				inventory.push([name, null]);
+				await visit(name);
+				continue;
+			}
+			if (!entry.isFile()) throw failure();
+			const file = await open(
+				join(root, name),
+				constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+			);
+			try {
+				const stat = await file.stat();
+				if (!stat.isFile() || stat.nlink !== 1 || stat.size > 34_667)
+					throw failure();
+				const bytes = Buffer.alloc(stat.size + 1);
+				let offset = 0;
+				while (offset < bytes.length) {
+					const { bytesRead } = await file.read(
+						bytes,
+						offset,
+						bytes.length - offset,
+						offset,
+					);
+					if (!bytesRead) break;
+					offset += bytesRead;
+				}
+				if (offset !== stat.size) throw failure();
+				inventory.push([
+					name,
+					createHash("sha256").update(bytes.subarray(0, offset)).digest("hex"),
+				]);
+			} finally {
+				await file.close();
+			}
+		}
+	}
+	await visit("");
+	inventory.sort(([left], [right]) => (left < right ? -1 : 1));
+	const digest = createHash("sha256")
+		.update(JSON.stringify(inventory))
+		.digest("hex");
+	if (digest !== legacyCodexSkillsDigest) throw failure();
+}
+
 /** Reject configuration from the previous process or workspace before starting the fixed provider. */
 export async function assertTextOnlyCodexStartup(home: string, cwd: string) {
 	for (const path of [
@@ -579,7 +653,9 @@ export async function assertTextOnlyCodexStartup(home: string, cwd: string) {
 		const stat = await lstat(path).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "ENOENT") throw error;
 		});
-		if (stat) throw failure();
+		if (!stat) continue;
+		if (path !== join(home, "skills") || !stat.isDirectory()) throw failure();
+		await assertLegacyCodexSkills(path);
 	}
 	const config = await lstat(join(home, "config.toml")).catch(
 		(error: NodeJS.ErrnoException) => {

@@ -4,9 +4,12 @@ import test from "node:test";
 import {
 	assertSourceOnMain,
 	copyFailureReason,
+	mirrorBudgetMs,
+	mirrorCommandTimeoutMs,
 	mirrorImages,
 	parseMirrorReferences,
 	parseSourcePrefixes,
+	planFromAdmittedPreview,
 	planFromPublication,
 	planFromRun,
 	summaryMarkdown,
@@ -48,6 +51,91 @@ const platformNames = [
 	"platform-worker",
 	"enterprise-directory-sync",
 ];
+test("the p1 writer restores only the admitted release digests after a queued destroy", () => {
+	const image = (name) => ({
+		repository: ghcr + "/" + name,
+		digest: digestOf(name),
+	});
+	const manifest = (names) => ({
+		commitSha: sha,
+		platform: "linux/amd64",
+		images: Object.fromEntries(names.map((name) => [name, image(name)])),
+	});
+	const release = {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			previewSlot: "p1",
+			sha,
+		},
+		manifests: {
+			platform: manifest(platformNames),
+			templates: manifest(templateNames),
+		},
+	};
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const plan = planFromAdmittedPreview(encode(release), sha);
+	const target = "registry.example/project/agent";
+	const stored = new Set([target + "/preview/p1/web@" + digestOf("web")]);
+	const copies = [];
+	const registry = {
+		manifest(ref) {
+			return stored.has(ref) ? ref.split("/").at(-1).split("@")[0] : undefined;
+		},
+		platform() {
+			return {
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				os: "linux",
+				architecture: "amd64",
+			};
+		},
+		copy(source, _, ref) {
+			assert.equal(ref, source.replace(ghcr, target + "/preview/p1"));
+			copies.push(ref);
+			stored.add(ref);
+		},
+	};
+	assert.equal(mirrorImages(plan, target, registry).status, "passed");
+	assert.equal(copies.length, 9);
+	assert.equal(
+		mirrorImages(plan, target, registry).images.every(
+			(row) => row.status === "present",
+		),
+		true,
+	);
+	assert.equal(copies.length, 9);
+	for (const mutate of [
+		(v) => {
+			delete v.source.previewSlot;
+		},
+		(v) => {
+			v.source.previewSlot = "p2";
+		},
+		(v) => {
+			v.source.sha = "c".repeat(40);
+		},
+		(v) => {
+			v.manifests.platform.images.web.repository = ghcr + "/preview/p1/web";
+		},
+		(v) => {
+			delete v.manifests.platform.images.web;
+		},
+		(v) => {
+			v.manifests.templates.platform = "linux/arm64";
+		},
+		(v) => {
+			v.manifests.platform.images.copy = image("web");
+		},
+	]) {
+		const rejected = structuredClone(release);
+		mutate(rejected);
+		assert.throws(
+			() => planFromAdmittedPreview(encode(rejected), sha),
+			/MIRROR_PREVIEW_RELEASE_INVALID/,
+		);
+	}
+});
+
 const lines = (names, ...args) =>
 	names.map((name) => indexLine(name, ...args)).join("\n");
 const run = {
@@ -480,6 +568,21 @@ test("validates the admitted source and the contents of the selected image recei
 	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/u);
 });
 
+test("current publication includes the adapter while legacy and preview image sets keep their original shapes", () => {
+	const plan = planFromPublication(
+		lines([...templateNames, "agents-anywhere-adapter"]),
+		lines(platformNames),
+		sha,
+	);
+	assert.equal(
+		plan.images.length,
+		templateNames.length + platformNames.length + 1,
+	);
+	assert.ok(
+		plan.images.some((image) => image.name === "agents-anywhere-adapter"),
+	);
+});
+
 test("plans the amd64 child manifest of every template and Platform image", () => {
 	const plan = planFromPublication(
 		lines(templateNames),
@@ -712,6 +815,97 @@ test("copies missing manifests, keeps present ones, and verifies the exact bytes
 			() => 0,
 		).images.map((image) => image.status),
 		["present", "present"],
+	);
+});
+
+test("copies every planned image and preserves each digest", () => {
+	const planned = [
+		...templateNames,
+		...platformNames,
+		"agents-anywhere-adapter",
+	].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const receipt = mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		fakeRegistry(),
+		() => 0,
+	);
+	assert.equal(receipt.status, "passed");
+	assert.equal(receipt.images.length, planned.length);
+	assert.ok(
+		receipt.images.every(
+			(image, index) =>
+				image.status === "copied" && image.digest === planned[index].digest,
+		),
+	);
+});
+
+test("keeps crane commands and the complete copy within bounded time", () => {
+	assert.equal(mirrorCommandTimeoutMs, 5 * 60_000);
+	assert.equal(mirrorBudgetMs, 75 * 60_000);
+	assert.equal(
+		copyFailureReason("spawnSync crane ETIMEDOUT", "registry.example"),
+		"MIRROR_REGISTRY_TIMEOUT",
+	);
+});
+
+test("classifies one timed-out copy and continues the remaining images", () => {
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	registry.copy = (source, ...rest) => {
+		if (source.includes("/web@")) throw new Error("MIRROR_SOURCE_TIMEOUT");
+		copy(source, ...rest);
+	};
+	const receipt = mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => 0,
+	);
+	assert.equal(receipt.status, "failed");
+	assert.deepEqual(
+		receipt.images.map(({ name, status, reason }) => [name, status, reason]),
+		[
+			["web", "failed", "MIRROR_SOURCE_TIMEOUT"],
+			["platform-api", "copied", undefined],
+		],
+	);
+});
+
+test("stops starting images after the bounded mirror budget", () => {
+	let clock = 0;
+	const registry = fakeRegistry();
+	registry.copy = (...args) => {
+		clock = mirrorBudgetMs;
+		fakeRegistry().copy(...args);
+	};
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const receipt = mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => clock,
+	);
+	assert.equal(receipt.status, "failed");
+	assert.deepEqual(
+		receipt.images.map(({ status, reason }) => [status, reason]),
+		[
+			["failed", "MIRROR_TOTAL_TIMEOUT"],
+			["failed", "MIRROR_TOTAL_TIMEOUT"],
+		],
 	);
 });
 

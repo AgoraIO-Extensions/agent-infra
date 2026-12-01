@@ -11,6 +11,7 @@ import {
 	type EvaluationScoreIntentV1,
 	type EvaluationScoreLeaseV1,
 	type EvaluationScoreOutcomeV1,
+	EvaluationScorerAuthorizationUnavailableV1,
 	type EvaluationScoreWorkPortV1,
 	type EvaluationScoringInputV1,
 	parseEvaluationExperimentPolicyV1,
@@ -30,9 +31,10 @@ import { PostgresEvaluationDataStoreV1 } from "./evaluation-data.js";
 import { PostgresEvaluationDerivedContentV1 } from "./evaluation-derived-content.js";
 import type { EvaluationExperimentStoreOptionsV1 } from "./evaluation-experiments.js";
 import postgres from "./observed-postgres.js";
+import { relayForAdmission } from "./personal-relay-selection.js";
 import {
 	currentRelayKeyVersionInTransaction,
-	readRelayKeyVersionInTransaction,
+	snapshotRelayKeyCiphertextV1,
 } from "./relay-key-versions.js";
 
 type ScoreRow = {
@@ -416,16 +418,27 @@ export class PostgresEvaluationScoringV1
 					latest.resultVersion !== resultVersion)
 			)
 				throw new EvaluationDataErrorV1("denied");
-			const keyBinding =
-				latest.keyBinding ??
-				(latest.scorer.implementation.kind === "model"
-					? await currentRelayKeyVersionInTransaction(tx, {
-							purpose: "agent-default",
-							subjectId: intent.agentId,
-						})
-					: null);
-			if (latest.scorer.implementation.kind === "model" && !keyBinding)
-				throw new EvaluationDataErrorV1("denied");
+			let keyBinding = latest.keyBinding;
+			const scorer = latest.scorer.implementation;
+			if (scorer.kind === "model" && !keyBinding) {
+				// Owner preference and manual-key writes serialize on the Agent row.
+				await tx`select id from platform.agents where id=${latest.agentId} for share`;
+				const subject = {
+					purpose: "agent-default" as const,
+					subjectId: latest.agentId,
+				};
+				const binding = await relayForAdmission(
+					tx,
+					subject.purpose,
+					subject.subjectId,
+					scorer.endpointId,
+					this.options.relayDirectory,
+					() => currentRelayKeyVersionInTransaction(tx, subject),
+				);
+				if (!binding || binding.purpose !== subject.purpose)
+					throw new EvaluationScorerAuthorizationUnavailableV1();
+				keyBinding = { ...binding, purpose: subject.purpose };
+			}
 			const result: EvaluationScoreIntentV1 = {
 				...latest,
 				status:
@@ -436,7 +449,7 @@ export class PostgresEvaluationScoringV1
 				attempts: latest.attempts + 1,
 				resultVersion,
 				outputObjectId: object.id,
-				keyBinding: keyBinding as EvaluationScoreIntentV1["keyBinding"],
+				keyBinding,
 			};
 			await this.#save(tx, result);
 			return result;
@@ -531,14 +544,40 @@ export class PostgresEvaluationScoringV1
 		return this.#transaction(async (tx) => {
 			const intent = await this.#lock(tx, lease);
 			await this.#current(tx, request(lease), intent);
-			if (intent.scorer.implementation.kind !== "model" || !intent.keyBinding)
+			const scorer = intent.scorer.implementation;
+			const binding = intent.keyBinding;
+			if (
+				scorer.kind !== "model" ||
+				!binding ||
+				!["pending", "unknown"].includes(intent.status)
+			)
 				throw new EvaluationDataErrorV1("denied");
-			const ciphertext = await readRelayKeyVersionInTransaction(
-				tx,
-				intent.keyBinding,
-			);
-			if (!ciphertext) throw new EvaluationDataErrorV1("denied");
-			return { binding: intent.keyBinding, ciphertext };
+			const [material] = await tx<
+				{
+					ciphertext: unknown;
+					source: {
+						serviceId: string;
+						serviceRevision: number;
+						origin: string;
+						authorizationRef: string;
+						authorizationVersion: string;
+					} | null;
+				}[]
+			>`select k.ciphertext, case when v.id is not null then jsonb_build_object(
+					'serviceId', v.id, 'serviceRevision', v.revision, 'origin', v.url,
+					'authorizationRef', k.authorization_ref, 'authorizationVersion', k.authorization_version)
+				end as source
+				from platform.relay_key_versions k
+				left join platform.external_services s on s.id=k.service_id and s.model_endpoint_id=${scorer.endpointId}
+				left join platform.external_service_versions v on (v.id,v.revision)=(s.id,k.service_revision)
+				where k.purpose=${binding.purpose} and k.subject_id=${binding.subjectId}
+					and k.key_id=${binding.keyId} and k.key_version=${binding.keyVersion}`;
+			if (material?.source) return { binding, source: material.source };
+			if (!material?.ciphertext) throw new EvaluationDataErrorV1("denied");
+			return {
+				binding,
+				ciphertext: snapshotRelayKeyCiphertextV1(material.ciphertext, binding),
+			};
 		});
 	}
 	async commit(
@@ -582,7 +621,10 @@ export class PostgresEvaluationScoringV1
 	}
 	async failed(
 		lease: EvaluationScoreLeaseV1,
-		code: "SCORER_UNAVAILABLE" | "SCORER_RESULT_INVALID",
+		code:
+			| "SCORER_UNAVAILABLE"
+			| "SCORER_RESULT_INVALID"
+			| "SCORER_AUTHORIZATION_UNAVAILABLE",
 		preparationFailure = false,
 	) {
 		return this.#transaction(async (tx) => {

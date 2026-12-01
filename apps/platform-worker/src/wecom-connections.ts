@@ -16,12 +16,14 @@ import {
 } from "@agent-infra/platform-store";
 import type { WecomReplyRouteV1 } from "@agent-infra/wecom";
 import {
+	createWecomActiveResultEvidenceReaderV1,
 	createWecomWebSocketV1,
 	type WecomWebSocketConfigurationV1,
 	type WecomWebSocketSenderV1,
 } from "@agent-infra/wecom/worker";
 
 export interface WecomConnectionsDeploymentV1 {
+	readonly activeResultEvidenceFile?: string;
 	/** Worker-only resolver. Returns decrypted channel credentials for current Agent bindings. */
 	readonly bindings: () => Promise<readonly WecomWebSocketConfigurationV1[]>;
 	readonly protectReply: (route: WecomReplyRouteV1) => Promise<string>;
@@ -61,6 +63,9 @@ export function createPlatformWecomConnectionsV1(
 	},
 ) {
 	const leases = new PostgresWecomConnectionsV1(options);
+	const readActiveResultEvidence = options.activeResultEvidenceFile
+		? createWecomActiveResultEvidenceReaderV1(options.activeResultEvidenceFile)
+		: undefined;
 	const holderId = options.holderId;
 	const active = new Map<
 		string,
@@ -144,6 +149,7 @@ export function createPlatformWecomConnectionsV1(
 			}
 			const connection = createWecomWebSocketV1({
 				configuration,
+				readActiveResultEvidence,
 				...(options.endpoint ? { endpoint: options.endpoint } : {}),
 				isLocallyCurrent: () =>
 					!closed && Date.now() < claim.leaseUntil.getTime() - 1000,
@@ -212,6 +218,7 @@ export function createPlatformWecomConnectionsV1(
 					if (position !== undefined)
 						options.onQueued?.(result.receipt.receiptId, position);
 					await connection.acknowledge({
+						prepare: () => leases.current(claim, result.receipt.receiptId),
 						scope: message,
 						replyHandle: message.replyHandle,
 						text: result.receipt.interrupt
@@ -253,6 +260,12 @@ export function createPlatformWecomConnectionsV1(
 		return entry && (await leases.current(entry.claim)) ? entry : undefined;
 	};
 	const sender: WecomWebSocketSenderV1 = {
+		async resolveActiveCapability(input) {
+			const entry = await entryFor(input.scope);
+			return (
+				(await entry?.connection.sender.resolveActiveCapability(input)) ?? false
+			);
+		},
 		async send(input) {
 			const entry = await entryFor(input.scope);
 			if (!entry) return "failed";
@@ -283,7 +296,10 @@ export function createPlatformWecomConnectionsV1(
 		async update(input) {
 			const entry = await entryFor(input.scope);
 			if (!entry) return "failed";
-			return entry.connection.acknowledge(input);
+			return entry.connection.updateNotice({
+				...input,
+				prepare: () => leases.current(entry.claim, input.receiptId),
+			});
 		},
 	};
 	return {

@@ -504,12 +504,12 @@ export function createConversationExecutionUseCaseV1(
 							const active = state.activeExecution;
 							const attachmentCount = command.attachments?.length ?? 0;
 							// #3374/#4585：合并窗口内尚未认领的 Execution 接收同一发送者的消息，
-							// 按入站顺序组成同一个初始 Turn。每条消息都会重新计时，只有显式的
-							// /busy 或 /new 边界会提前结束窗口。
+							// 上限与授权边界维持先到的 Turn，后到输入按已有容量排队。
 							const merge =
 								active !== undefined &&
 								authority.attachmentMergeWindow === true &&
 								active.attachmentMerge !== undefined &&
+								active.attachmentMerge.boundary !== "queue" &&
 								// 已有排队消息时不再并入，避免越过先到的消息。
 								queue.waitingCount === 0 &&
 								active.status === "submitted" &&
@@ -524,6 +524,7 @@ export function createConversationExecutionUseCaseV1(
 									return busy(queue.waitingCount);
 								if (
 									command.interactionMode === "interrupt" &&
+									active?.attachmentMerge?.boundary !== "queue" &&
 									active?.actorId === authority.actorId &&
 									(active.status === "submitted" ||
 										active.status === "processing" ||

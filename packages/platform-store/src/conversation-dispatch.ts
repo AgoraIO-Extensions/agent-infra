@@ -39,7 +39,6 @@ import {
 	DispatchCapacityUnavailable,
 	databaseOperation,
 	executionPrincipalProjection,
-	type OutboxRow,
 	requireSafeCounter,
 	StaleDispatchLease,
 	symbolicCode,
@@ -54,7 +53,7 @@ import {
 	closeOutbox,
 	insertPlatformExecutionStatusForFailure,
 	isolationProjection,
-	lockOutbox,
+	lockUnleasedExecutionOutbox,
 	ownedState,
 	queueSupplementMessages,
 	readGenerationIsolation,
@@ -176,38 +175,6 @@ async function reopenSandboxReconciliationForRuntimeUnavailable(
 		returning id
 	`;
 	return updated.length === 1;
-}
-
-/**
- * stop 认领本地取消时要结算的原执行条目（提交、重新生成或原生调用，只能有一个）。只在它没有被 Worker
- * 持有时返回：正在投递的提交由它自己的认领看到 stop 再处理（#2548），这里不与之竞争（#2674）。
- */
-async function lockUnleasedExecutionOutbox(
-	transaction: Transaction,
-	claim: ConversationDispatchClaimV1,
-): Promise<OutboxRow | undefined> {
-	const submit = await lockOutbox(
-		transaction,
-		`conversation:turn:${claim.executionId}`,
-		claim.conversationId,
-	);
-	const regenerate = await lockOutbox(
-		transaction,
-		`conversation:regenerate:${claim.executionId}`,
-		claim.conversationId,
-	);
-	const native = await lockOutbox(
-		transaction,
-		`conversation:native-capability:${claim.executionId}`,
-		claim.conversationId,
-	);
-	const origins = [submit, regenerate, native].filter(
-		(origin) => origin !== undefined,
-	);
-	const turn = origins.length === 1 ? origins[0] : undefined;
-	return turn?.status === "pending" || turn?.status === "retry_scheduled"
-		? turn
-		: undefined;
 }
 
 export class PostgresConversationDispatchStoreV1
@@ -721,6 +688,11 @@ export class PostgresConversationDispatchStoreV1
 				select id, operation, trace_parent
 				from platform.outbox_items
 				where scope_type = 'conversation'
+					and (operation not in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1') or not exists (
+						select 1 from platform.wecom_conversation_predecessors p
+						join platform.conversation_executions e on e.execution_id=p.predecessor_execution_id
+						where p.conversation_id=outbox_items.scope_id and e.status not in ('completed','failed','cancelled')
+					))
 					and operation in (
 						'conversation.turn.submit.v1',
 						'conversation.turn.regenerate.v1',
@@ -1634,7 +1606,11 @@ export class PostgresConversationDispatchStoreV1
 			// stop 认领（授权被拒时 Core 用它本地取消，#2662）要结算的是原 Turn 的条目（#2674）。
 			const turnOutbox =
 				state && input.claim.operation === "conversation.turn.stop.v1"
-					? await lockUnleasedExecutionOutbox(transaction, input.claim)
+					? await lockUnleasedExecutionOutbox(
+							transaction,
+							input.claim.conversationId,
+							input.claim.executionId,
+						)
 					: state?.outbox;
 			const turnOperation = turnOutbox
 				? operation(turnOutbox.operation)

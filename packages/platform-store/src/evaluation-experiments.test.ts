@@ -16,6 +16,7 @@ import {
 	createEvaluationDataV1,
 	createEvaluationExperimentsV1,
 	createEvaluationHumanScoringV1,
+	createEvaluationScoreWorkV1,
 	evaluationRetainedMetadataFieldsV1,
 	parseEvaluationExperimentPolicyV1,
 	parseEvaluationPolicyV1,
@@ -329,6 +330,78 @@ it("accepts isolated original Tasks and default Key in the same PG transaction w
 		await sql`select id from platform.evaluation_sample_tasks where experiment_id=${experiment.experimentId}`,
 	).toHaveLength(2);
 }, 30000);
+it("freezes the Agent supplier authorization for an evaluation sample after the manual override is cleared", async () => {
+	const model = configuration.modelConfiguration;
+	const endpoint = model?.options.find(
+		(option) => option.optionId === model.defaultOptionId,
+	);
+	if (!endpoint) throw new Error("Missing sample endpoint");
+	const service = "eval-sample-relay";
+	const agentId = configuration.agentId;
+	const store = new PostgresEvaluationExperimentsV1({
+		...database,
+		directory,
+		loadDataPolicy: async () => policy,
+		loadExperimentPolicy: async () => experimentPolicy,
+		storage,
+		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
+		relayDirectory: {
+			relayAuthorizations: async () => {
+				throw new Error("Unexpected employee discovery");
+			},
+			agentRelayAuthorizations: async (instanceId, revision, subjectId) => ({
+				revision,
+				directory: {
+					schemaVersion: 3,
+					purpose: "agent-default",
+					instanceId,
+					subjectId,
+					items: [
+						{ ref: "sample-auth", displayName: "Sample", version: "issuer-1" },
+					],
+				},
+			}),
+		},
+	});
+	try {
+		await sql`insert into platform.external_services(id,model_endpoint_id,revision,active,verified,enabled_once) values(${service},${endpoint.endpointId},1,1,1,true)`;
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization) values(${service},1,'https://sample.example','{}',true)`;
+		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${agentId}`;
+		const command = await dataset();
+		const serviceCore = createEvaluationExperimentsV1({
+			data,
+			loadPolicy: async () => experimentPolicy,
+			transaction: store,
+		});
+		const experiment = await serviceCore.create(
+			request("runner"),
+			randomUUID(),
+			command,
+		);
+		const rows = await sql`
+			select e.execution_source, v.purpose, v.subject_id, v.service_id, v.service_revision, v.authorization_ref, v.authorization_version
+			from platform.evaluation_sample_tasks s
+			join platform.conversation_executions e on e.execution_id=s.execution_id
+			join platform.relay_key_versions v on (v.purpose,v.subject_id,v.key_version)=(e.relay_key_purpose,e.relay_key_subject_id,e.relay_key_version)
+			where s.experiment_id=${experiment.experimentId}
+		`;
+		expect(rows).toHaveLength(command.variantIds.length);
+		for (const row of rows)
+			expect(row).toMatchObject({
+				execution_source: "eval",
+				purpose: "agent-default",
+				subject_id: agentId,
+				service_id: service,
+				service_revision: 1,
+				authorization_ref: "sample-auth",
+				authorization_version: "issuer-1",
+			});
+	} finally {
+		await store.close();
+		await sql`update platform.relay_key_subjects set current_version=1 where purpose='agent-default' and subject_id=${agentId}`;
+		await sql`update platform.external_services set active=null,model_endpoint_id=null where id=${service}`;
+	}
+}, 30000);
 it("preserves application subject and eval source for the default Agent Key", async () => {
 	const command = await dataset();
 	await data.grant(request("admin"), randomUUID(), command.datasetId, {
@@ -552,6 +625,146 @@ it("checks a shorter experiment-policy expiry using fresh DB time before returni
 	} finally {
 		experimentPolicy = previous;
 		await transaction.close();
+	}
+}, 30000);
+it("uses the scorer supplier revision accepted for this Agent across switches and retries", async () => {
+	const command = {
+		...(await dataset()),
+		scorerRefs: [{ scorerId: "model", version: "1" }],
+	};
+	const taskEndpoint = configuration.modelConfiguration?.options[0]?.endpointId;
+	if (!taskEndpoint) throw Error("Missing fixture Task endpoint");
+	let offerScore = true;
+	const options = {
+		...database,
+		directory,
+		storage,
+		loadDataPolicy: async () => policy,
+		loadExperimentPolicy: async () => experimentPolicy,
+		taskPolicy: { maximumWaitingTasksPerAgent: 100, waitingTimeoutMs: 30000 },
+		relayDirectory: {
+			relayAuthorizations: async () => {
+				throw Error("Unexpected employee discovery");
+			},
+			agentRelayAuthorizations: async (
+				id: string,
+				revision: number,
+				subjectId: string,
+			) => ({
+				revision,
+				directory: {
+					schemaVersion: 3 as const,
+					purpose: "agent-default" as const,
+					instanceId: id,
+					subjectId,
+					items:
+						id === "sample-provider" || offerScore
+							? [
+									{
+										ref: `${id}-payer`,
+										displayName: "Synthetic account",
+										version: `v${revision}`,
+									},
+								]
+							: [],
+				},
+			}),
+		},
+	};
+	const transaction = new PostgresEvaluationExperimentsV1(options);
+	const experimentService = createEvaluationExperimentsV1({
+		data,
+		loadPolicy: options.loadExperimentPolicy,
+		transaction,
+	});
+	const scoring = new PostgresEvaluationScoringV1(options);
+	const outbox = createPostgresOutboxStore(database);
+	const admit = () =>
+		experimentService.create(request("runner"), randomUUID(), command);
+	try {
+		await sql`insert into platform.external_services(id,model_endpoint_id,revision,verified,active,enabled_once)
+			values ('sample-provider',${taskEndpoint},1,1,1,true),('score-provider','score-endpoint',1,1,1,true)`;
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization)
+			values ('sample-provider',1,'https://sample.example','{}',true),('score-provider',1,'https://original.score.example','{}',true)`;
+		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		offerScore = false;
+		const experiment = await admit();
+		await data.grant(request("admin"), randomUUID(), command.datasetId, {
+			expectedRevision: 4,
+			principal: { kind: "user", id: "runner" },
+			versionIds: [command.versionId],
+			operations: ["score"],
+			expiresAt: new Date(Date.now() + 50000).toISOString(),
+		});
+		await sql`update platform.conversation_executions e set status='completed' from platform.evaluation_sample_tasks s
+				where s.execution_id=e.execution_id and s.experiment_id=${experiment.experimentId}`;
+		const scores = await sql<
+			{ id: string }[]
+		>`select i.id from platform.evaluation_score_intents i join platform.evaluation_sample_tasks s on s.id=i.sample_task_id where s.experiment_id=${experiment.experimentId} order by i.id`;
+		const leases = [];
+		for (const score of scores) {
+			const itemId = `evaluation-score:${score.id}`;
+			const leaseOwner = "score-worker";
+			const claim = await outbox.claim({
+				itemId,
+				leaseOwner,
+				leaseDurationMs: 30000,
+			});
+			if (!claim) throw Error("Expected score lease");
+			leases.push({
+				intentId: score.id,
+				itemId,
+				leaseOwner,
+				deliveryFence: claim.deliveryFence.toString(),
+			});
+		}
+		const [oldScore, newScore] = leases;
+		if (!oldScore || !newScore) throw Error("Expected two score intents");
+		expect(
+			await createEvaluationScoreWorkV1(scoring).execute(oldScore),
+		).toMatchObject({ outcome: "retry" });
+		const [failure] =
+			await sql`select data->>'failureCode' as code from platform.evaluation_score_intents where id=${oldScore.intentId}`;
+		expect(failure?.code).toBe("SCORER_AUTHORIZATION_UNAVAILABLE");
+		offerScore = true;
+		await scoring.prepare(oldScore);
+		const original = await scoring.readKey(oldScore);
+		expect(original).toMatchObject({
+			binding: { purpose: "agent-default", subjectId: configuration.agentId },
+			source: {
+				serviceId: "score-provider",
+				serviceRevision: 1,
+				origin: "https://original.score.example",
+				authorizationRef: "score-provider-payer",
+				authorizationVersion: "v1",
+			},
+		});
+		await sql`insert into platform.external_service_versions(id,revision,url,credential,relay_authorization)
+			values ('score-provider',2,'https://replacement.score.example','{}',true)`;
+		await sql`update platform.external_services set active=null,revision=2,verified=2 where id='score-provider'`;
+		await sql`update platform.relay_key_subjects set current_version=1 where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await expect(scoring.prepare(newScore)).rejects.toThrow(
+			"SCORER_AUTHORIZATION_UNAVAILABLE",
+		);
+		await scoring.prepare(oldScore);
+		expect(await scoring.readKey(oldScore)).toEqual(original);
+		await sql`update platform.relay_key_subjects set current_version=null where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await sql`update platform.external_services set active=2 where id='score-provider'`;
+		await scoring.prepare(newScore);
+		expect(await scoring.readKey(newScore)).toMatchObject({
+			source: {
+				serviceRevision: 2,
+				origin: "https://replacement.score.example",
+				authorizationVersion: "v2",
+			},
+		});
+		await expect(
+			scoring.readKey({ ...oldScore, deliveryFence: "0" }),
+		).rejects.toMatchObject({ code: "denied" });
+	} finally {
+		await sql`update platform.relay_key_subjects set current_version=1 where purpose='agent-default' and subject_id=${configuration.agentId}`;
+		await sql`update platform.external_services set active=null, enabled_once=false where id in ('sample-provider','score-provider')`;
+		await Promise.all([outbox.close(), scoring.close(), transaction.close()]);
 	}
 }, 30000);
 function createScoreKeyEncryptor(publicKey: Buffer) {

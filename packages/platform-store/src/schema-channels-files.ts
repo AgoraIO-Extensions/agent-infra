@@ -3,6 +3,7 @@ import {
 	bigint,
 	char,
 	check,
+	foreignKey,
 	index,
 	integer,
 	jsonb,
@@ -13,7 +14,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { agents } from "./schema-agents";
 import { platformSchema } from "./schema-common";
-import { conversations } from "./schema-conversations";
+import { conversationExecutions, conversations } from "./schema-conversations";
 
 export const wecomReceipts = platformSchema.table(
 	"wecom_receipts",
@@ -48,8 +49,19 @@ export const wecomReceipts = platformSchema.table(
 		streamFrameSeq: integer("stream_frame_seq").notNull().default(0),
 		busyMode: text("busy_mode"),
 		busyCommand: text("busy_command"),
+		pendingMediaHintKey: text("pending_media_hint_key"),
+		streamStatus: text("stream_status").notNull().default("open"),
+		finalRoute: text("final_route"),
 	},
 	(table) => [
+		check(
+			"wecom_stream_status",
+			sql`${table.streamStatus} in ('open','expired','notice_sending','notice_sent','notice_failed','notice_unknown')`,
+		),
+		check(
+			"wecom_final_route",
+			sql`${table.finalRoute} in ('passive','active')`,
+		),
 		check(
 			"wecom_acceptance_status",
 			sql`${table.acceptanceStatus} in ('accepted','busy','unavailable','new_conversation','busy_mode','media_rejected')`,
@@ -63,6 +75,9 @@ export const wecomReceipts = platformSchema.table(
 			"wecom_media_rejection",
 			sql`(${table.acceptanceStatus} = 'media_rejected') = (${table.mediaRejectionReason} is not null) and (${table.mediaRejectionReason} is null or ${table.mediaRejectionReason} in ('unsupported_channel','unsupported_type','too_large','expired','failed')) and (${table.mediaRejectionReason} is not distinct from 'too_large') = (${table.mediaRejectionMaxBytes} is not null) and (${table.mediaRejectionMaxBytes} is null or ${table.mediaRejectionMaxBytes} between 1 and 9007199254740991)`,
 		),
+		uniqueIndex("wecom_pending_media_hint")
+			.on(table.pendingMediaHintKey)
+			.where(sql`${table.pendingMediaHintKey} is not null`),
 		check("wecom_stream_frame_seq", sql`${table.streamFrameSeq} >= 0`),
 		check(
 			"wecom_delivery_status",
@@ -121,12 +136,35 @@ export const wecomConversationRotations = platformSchema.table(
 		rotation: integer("rotation").notNull(),
 		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 		updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+		predecessorExecutionId: text("predecessor_execution_id"),
 	},
 	(table) => [
 		check(
 			"wecom_conversation_rotation_positive",
 			sql`${table.rotation} between 1 and 2147483647`,
 		),
+	],
+);
+
+/** A durable gate for a Conversation created after `/new`. */
+export const wecomConversationPredecessors = platformSchema.table(
+	"wecom_conversation_predecessors",
+	{
+		conversationId: text("conversation_id").primaryKey(),
+		predecessorExecutionId: text("predecessor_execution_id").notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+	},
+	(table) => [
+		foreignKey({
+			columns: [table.conversationId],
+			foreignColumns: [conversations.id],
+			name: "wecom_conversation_predecessor_conversation_fk",
+		}),
+		foreignKey({
+			columns: [table.predecessorExecutionId],
+			foreignColumns: [conversationExecutions.executionId],
+			name: "wecom_conversation_predecessor_execution_fk",
+		}),
 	],
 );
 

@@ -15,7 +15,8 @@ const versionTag = /^v\d+\.\d+\.\d+(?:[-.][a-zA-Z0-9.-]+)?$/u;
 const browserImageNames = ["agent-runtime-claude", "agent-runtime-opencode", "agent-runtime-pi"];
 const templateNames = ["agent-runtime-host", "agent-runtime-codex", ...browserImageNames, "custom-agent-base"];
 const platformNames = ["web", "platform-api", "platform-worker", "enterprise-directory-sync"];
-const previewBuildJobs = new Map([...templateNames, ...platformNames].map((image) => [`build (${image})`, image]));
+export const previewImageNames = [...templateNames, ...platformNames];
+const previewBuildJobs = new Map(previewImageNames.map((image) => [`build (${image})`, image]));
 const maximumReferences = 200;
 
 export type MirrorImage = { name: string; digest: string; source: string };
@@ -34,6 +35,9 @@ export type MirrorRegistry = {
 
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+export const mirrorCommandTimeoutMs = 5 * 60_000;
+const mirrorAuthTimeoutMs = 5 * 60_000;
+export const mirrorBudgetMs = 75 * 60_000;
 
 function validateCompletedRun(run: any, id: string, attempt: string) {
 	assert(/^\d+$/u.test(id) && /^\d+$/u.test(attempt), "MIRROR_RUN_INVALID");
@@ -180,9 +184,12 @@ export function assertSourceOnMain(comparison: { status?: string }) {
 	assert(comparison.status === "ahead" || comparison.status === "identical", "MIRROR_RUN_SOURCE_NOT_ON_MAIN");
 }
 
-function indexImages(lines: string, names: string[], sourceSha: string): MirrorImage[] | "smoke" {
+function indexImages(lines: string, names: string[], sourceSha: string, optionalName?: string): MirrorImage[] | "smoke" {
 	const rows = lines.trim().split("\n").map((line) => JSON.parse(line));
 	const entries = rows.filter((entry) => !entry.sourceTag);
+	// Older tag publications contain just the required set. A larger receipt must
+	// contain each required image and exactly the known optional image.
+	if (optionalName && entries.length === names.length + 1) names = [...names, optionalName];
 	assert(entries.length === names.length, "MIRROR_RELEASE_INCOMPLETE");
 	const expected = new Set(names);
 	const images: MirrorImage[] = [];
@@ -204,7 +211,7 @@ function indexImages(lines: string, names: string[], sourceSha: string): MirrorI
 
 /** Template receipts are always published; Platform receipts only by full releases and tags. */
 export function planFromPublication(templateLines: string, platformLines: string | undefined, sourceSha: string): MirrorPlan {
-	const templates = indexImages(templateLines, templateNames, sourceSha);
+	const templates = indexImages(templateLines, templateNames, sourceSha, "agents-anywhere-adapter");
 	const platform = platformLines === undefined ? [] : indexImages(platformLines, platformNames, sourceSha);
 	if (templates === "smoke" || platform === "smoke") return { schemaVersion: 1, status: "skipped", reason: "MIRROR_SMOKE_PUBLICATION", sourceSha, images: [] };
 	return { schemaVersion: 1, status: "planned", sourceSha, images: [...templates, ...platform] };
@@ -227,7 +234,7 @@ export function targetReference(prefix: string, image: Pick<MirrorImage, "name" 
 	return { tag: `${prefix}/${image.name}:sha256-${image.digest.slice(7)}`, pinned: `${prefix}/${image.name}@${image.digest}` };
 }
 
-const prefixPattern = /^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/u;
+export const prefixPattern = /^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/u;
 
 /**
  * Where manifests and blobs are read from, in order. GHCR itself is the default; in-China pull-through mirrors of
@@ -250,27 +257,36 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 		const begin = now();
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
+		if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
 		const existing = registry.manifest(target.pinned);
+		if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) return sha256(existing) === image.digest ? result("present") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		let reason = "MIRROR_SOURCE_UNREADABLE";
 		for (const source of sources) {
+			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const reference = `${source}/${image.name}@${image.digest}`;
 			try {
 				const platform = registry.platform(reference);
 				if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
 			} catch {
+				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				reason = "MIRROR_SOURCE_UNREADABLE";
 				continue;
 			}
+			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			try {
 				registry.copy(reference, target.tag, target.pinned);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : "";
+				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				const message = error instanceof Error
+					? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
+					: "";
 				reason = /^MIRROR_[A-Z_]+$/u.test(message) ? message : "MIRROR_COPY_FAILED";
 				continue;
 			}
 			const copied = registry.manifest(target.pinned);
+			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			return copied !== undefined && sha256(copied) === image.digest ? result("copied") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		}
 		return result("failed", reason);
@@ -284,7 +300,7 @@ const failureClasses: [RegExp, string][] = [
 	[/\b401\b|UNAUTHORIZED/u, "UNAUTHORIZED"],
 	[/\b403\b|DENIED|forbidden/iu, "DENIED"],
 	[/\b413\b|too large/iu, "TOO_LARGE"],
-	[/timeout|deadline exceeded/iu, "TIMEOUT"],
+	[/timeout|timed out|etimedout|deadline exceeded/iu, "TIMEOUT"],
 	[/connection refused|connection reset|broken pipe|\bEOF\b/iu, "CONNECTION_FAILED"],
 	[/\b5\d\d\b|INTERNAL|unavailable/iu, "SERVER_ERROR"],
 ];
@@ -311,8 +327,8 @@ export function summaryMarkdown(receipt: MirrorReceipt) {
 	return `${lines.join("\n")}\n`;
 }
 
-function command(file: string, args: string[], options: { input?: string; env?: NodeJS.ProcessEnv } = {}) {
-	return execFileSync(file, args, { input: options.input, env: options.env, timeout: 30 * 60_000, maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+function command(file: string, args: string[], options: { input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) {
+	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
 }
 
 export async function planFromRun(id: string, attempt: string, api: GitHubApi,
@@ -377,8 +393,27 @@ async function planCommand(output: string) {
 	console.info(JSON.stringify({ status: plan.status, sourceSha: plan.sourceSha, images: plan.images.length }));
 }
 
-async function copyCommand(planFile: string, output: string) {
-	const plan = JSON.parse(await readFile(planFile, "utf8")) as MirrorPlan;
+/** Re-establish a release admitted before waiting for the p1 writer. A destroy may have completed meanwhile. */
+export function planFromAdmittedPreview(encoded: string, sourceSha: string): MirrorPlan {
+	assert(encoded.length > 0 && encoded.length < 64 * 1024 && /^[a-f0-9]{40}$/u.test(sourceSha), "MIRROR_PREVIEW_RELEASE_INVALID");
+	const release = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+	assert(release.source?.repository === repository && release.source.previewSlot === "p1" && release.source.sha === sourceSha, "MIRROR_PREVIEW_RELEASE_INVALID");
+	const expected = new Set(previewImageNames);
+	const images: MirrorImage[] = [];
+	for (const manifest of Object.values(release.manifests) as { commitSha: string; platform: string; images: Record<string, { repository: string; digest: string }> }[]) {
+		assert(manifest.commitSha === sourceSha && manifest.platform === "linux/amd64", "MIRROR_PREVIEW_RELEASE_INVALID");
+		for (const image of Object.values(manifest.images)) {
+			const source = image.repository + "@" + image.digest;
+			const name = image.repository.slice(sourcePrefix.length + 1);
+			assert(expected.delete(name) && image.repository === sourcePrefix + "/" + name && digestPattern.test(image.digest), "MIRROR_PREVIEW_RELEASE_INVALID");
+			images.push({ name, source, digest: image.digest });
+		}
+	}
+	assert(expected.size === 0, "MIRROR_PREVIEW_RELEASE_INVALID");
+	return { schemaVersion: 1, status: "planned", previewSlot: "p1", sourceSha, images };
+}
+
+async function copyCommand(plan: MirrorPlan, output: string) {
 	assert(plan.schemaVersion === 1 && (plan.status === "planned" || plan.status === "skipped"), "MIRROR_PLAN_INVALID");
 	if (plan.status === "planned") for (const image of plan.images) parseMirrorReferences(image.source);
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
@@ -392,8 +427,8 @@ async function copyCommand(planFile: string, output: string) {
 		if (plan.status === "planned") {
 			targetReference(prefix, plan.images[0] ?? { name: "probe", digest: `sha256:${"0".repeat(64)}` });
 			if (sourceHosts.includes("ghcr.io"))
-				command(crane, ["auth", "login", "ghcr.io", "--username", "github-actions", "--password-stdin"], { input: process.env.GHCR_TOKEN ?? "", env });
-			command(crane, ["auth", "login", prefix.split("/")[0] as string, "--username", process.env.MIRROR_REGISTRY_USERNAME ?? "", "--password-stdin"], { input: process.env.MIRROR_REGISTRY_PASSWORD ?? "", env });
+				command(crane, ["auth", "login", "ghcr.io", "--username", "github-actions", "--password-stdin"], { input: process.env.GHCR_TOKEN ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
+			command(crane, ["auth", "login", prefix.split("/")[0] as string, "--username", process.env.MIRROR_REGISTRY_USERNAME ?? "", "--password-stdin"], { input: process.env.MIRROR_REGISTRY_PASSWORD ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
 		}
 		receipt = mirrorImages(plan, prefix, {
 			manifest(reference) {
@@ -430,7 +465,9 @@ async function copyCommand(planFile: string, output: string) {
 async function main() {
 	const [action, first, second] = process.argv.slice(2);
 	if (action === "plan" && first && !second) return planCommand(first);
-	if (action === "copy" && first && second) return copyCommand(first, second);
+	if (action === "copy" && first && second) return copyCommand(JSON.parse(await readFile(first, "utf8")) as MirrorPlan, second);
+	if (action === "ensure-preview" && first && !second)
+		return copyCommand(planFromAdmittedPreview(process.env.PREVIEW_RELEASE ?? "", process.env.PREVIEW_SHA ?? ""), first);
 	throw new Error("MIRROR_ARGUMENTS_INVALID");
 }
 

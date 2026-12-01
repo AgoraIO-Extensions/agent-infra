@@ -79,6 +79,7 @@ const keptLogs = 30;
 const networkEvidenceFiles = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "evidence.json",
 	AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "rollback-evidence.json",
+	AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: "networkpolicy-config.json",
 };
 
 export class DeployError extends Error {
@@ -604,6 +605,18 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	}
 	const { secretBaselineSha256: _baseline, secretBaselineReleaseScoped: _scope, environmentCommit: _env, ...publication } = release;
 	bindReleasePlan(context, active.revision, publication);
+	if (context.phase === "plan" && command === "deploy") {
+		// Only the public source and digests of the selected workload roles leave the runner.
+		const manifests = Object.fromEntries(Object.entries(manifestKeys).map(([name, roles]) => [name, {
+			commitSha: release.source.sha,
+			images: Object.fromEntries(Object.keys(roles).map(key => {
+				const { repository, digest } = release.manifests[name]!.images[key]!;
+				return [key, { repository, digest }];
+			})),
+		}]));
+		const candidate = { source: { repository: release.source.repository, sha: release.source.sha }, manifests };
+		output(context, "release", Buffer.from(JSON.stringify(candidate)).toString("base64url"));
+	}
 	context.receipt.sourceSha = release.source.sha;
 	context.receipt.version = release.version;
 	context.receipt.publication = { runId: release.source.releaseRun, attempt: release.source.attempt };
@@ -700,7 +713,7 @@ function connect(context: Context): void {
 				writeFileSync(file, relayKey, { mode: 0o600 });
 				context.env.AGENT_INFRA_RELAY_KEY_FILE = file;
 			}
-			if (taskApi) {
+			if (context.inputs.command === "accept" && taskApi) {
 				const file = join(context.work, "task-acceptance.json");
 				writeFileSync(file, JSON.stringify(taskApi), { mode: 0o600 });
 				context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE = file;
@@ -892,7 +905,7 @@ function gate(context: Context, pending = false): string[] {
 	return failClosedReasons(reasons, summary);
 }
 
-function deployedAcceptanceRevision(context: Context): number {
+function deployedReleaseRevision(context: Context): number {
 	const latest = readHistory(context, 1)?.at(-1);
 	const lane = context.lane;
 	if (!lane || latest?.status !== "deployed" || !latest.revision ||
@@ -912,7 +925,7 @@ async function accept(context: Context): Promise<void> {
 	const file = context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	if (!file)
 		throw new DeployError("DEPLOY_ACCEPT_INPUT_REQUIRED", "acceptance.json needs authorized Task API fixtures");
-	const revision = deployedAcceptanceRevision(context);
+	const revision = deployedReleaseRevision(context);
 	const run = context.receipt.run;
 	if (!run || !context.receipt.sourceSha)
 		throw new DeployError("DEPLOY_ACCEPT_INPUT_REQUIRED", "accept needs a workflow run, attempt and selected App source");
@@ -924,7 +937,7 @@ async function accept(context: Context): Promise<void> {
 	const outcome = acceptOutcome(receiptFile && existsSync(receiptFile) ? JSON.parse(readFileSync(receiptFile, "utf8")) : null, expected);
 	context.receipt.accept = {...outcome, passed:false};
 	if (exitCode !== 0 || !outcome.passed) throw new DeployError("DEPLOY_ACCEPT_FAILED", "business acceptance failed");
-	if (deployedAcceptanceRevision(context) !== revision)
+	if (deployedReleaseRevision(context) !== revision)
 		throw new DeployError("DEPLOY_ACCEPT_RELEASE_CHANGED", "the deployed Helm revision changed during acceptance");
 	context.receipt.accept.passed = true;
 }
@@ -1062,7 +1075,7 @@ async function apply(context: Context): Promise<void> {
 			required(context, "deploy", ["deploy"]);
 			readImageCaches(context);
 			required(context, "verify", ["verify"]);
-			await accept(context);
+			context.receipt.revisionAfter = deployedReleaseRevision(context);
 		}
 	} catch (error) {
 		try {
@@ -1072,7 +1085,7 @@ async function apply(context: Context): Promise<void> {
 		}
 		throw error;
 	}
-	context.receipt.revisionAfter = currentRevision(context);
+	context.receipt.revisionAfter ??= currentRevision(context);
 }
 
 function output(context: Context, name: string, value: string): void {

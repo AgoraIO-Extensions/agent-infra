@@ -7,8 +7,10 @@ import type {
 } from "../../pilot/generated-v2/types.gen.js";
 import type { AgentSavedModelConfigurationUpdate } from "./agent-configuration.js";
 import {
+	type AgentDefaultRelayKeyClear,
 	checkAgentDefaultRelayKey,
 	replaceAgentDefaultRelayKey,
+	revokeAgentDefaultRelayKey,
 	updateAgentConfiguration,
 	updateAgentSavedModelConfiguration,
 	upgradeAgentCustomImage,
@@ -166,6 +168,11 @@ export function useAgentConfigurationSubmission(agentId: string) {
 			});
 			await refreshAgent();
 			return state;
+		},
+		clearDefaultRelayKey: async (body: AgentDefaultRelayKeyClear) => {
+			const state = await revokeAgentDefaultRelayKey(agentId, body);
+			queryClient.setQueryData(["agents", agentId, "default-relay-key"], state);
+			await refreshAgent();
 		},
 		/** 新 Key 不覆盖当前模型时，Key 与模型集合一次提交；请求体由弹窗只用这几项组装。 */
 		replaceDefaultRelayKeyWithModels: async (

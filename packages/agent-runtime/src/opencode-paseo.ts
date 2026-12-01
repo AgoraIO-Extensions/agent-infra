@@ -15,6 +15,7 @@ import {
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import {
 	openCodeBrowserToolNames,
+	openCodeWorkspaceApiModel,
 	openPiPodDaemon,
 	piPodPaths,
 } from "./paseo-pod.js";
@@ -82,18 +83,21 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 			const project = options.deploymentInstructions;
 			const ref = session.connectionReference;
+			const scope = ref && `${ref.agentId}:${ref.conversationId}`;
+			const workspaceScope = options.workspaceScope ?? project?.scope;
 			const deployment =
-				project && ref
+				project && scope
 					? await openOpenCodeDeploymentSkills({
 							scope: project.scope,
-							sessionScope: `${ref.agentId}:${ref.conversationId}`,
+							sessionScope: scope,
 							root: project.root ?? piDeploymentFiles,
 							hub: options.skillDirectory,
 						})
 					: undefined;
 			let daemon: Awaited<ReturnType<typeof openPiPodDaemon>> | undefined;
 			const workspaceRead = Boolean(
-				deployment &&
+				workspaceScope &&
+					workspaceScope === scope &&
 					ref?.executionId === session.executionId &&
 					session.executionId &&
 					session.ordinaryTurn &&
@@ -107,8 +111,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					)
 				: undefined;
 			const reads =
-				deployment &&
-				(deployment.entries.length || workspaceRead) &&
+				(deployment?.entries.length || workspaceRead) &&
 				options.authorizeToolAction &&
 				session.ordinaryTurn
 					? openCodeDeploymentReadActions(
@@ -152,11 +155,14 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				...option,
 				effort: session.selection.reasoningLevel,
 				client: "opencode",
+				...(mutations && {
+					clientModel: openCodeWorkspaceApiModel(option.model),
+				}),
 				...(browser
 					? { permittedClientTools: openCodeBrowserToolNames(browser.permit) }
 					: {}),
 				...(!browser && !reads && { textOnly: true }),
-				...(reads && deployment
+				...(reads
 					? {
 							openCodeSkills: {
 								...(mutations
@@ -167,7 +173,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 											) => mutations.commit(id, bytes, reads.checkMutation),
 										}
 									: {}),
-								folders: deployment.entries.map((entry) =>
+								folders: (deployment?.entries ?? []).map((entry) =>
 									basename(dirname(entry.path)),
 								),
 								verifySources: reads.verifySources,

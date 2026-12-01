@@ -20,19 +20,21 @@ export type ConversationExecutionSourceV1 =
 	| "platform-api"
 	| "eval";
 
+export function isBoundWecomChannelV1(channelId: string): boolean {
+	return (
+		(channelId.startsWith("wecom_bot:") &&
+			channelId.length > "wecom_bot:".length) ||
+		(channelId.startsWith("wecom_app:") &&
+			channelId.length > "wecom_app:".length)
+	);
+}
+
 /** The channel comes from the server authorization port, never the command. */
 export function conversationExecutionSourceV1(
 	channelId: string,
 ): ConversationExecutionSourceV1 {
 	if (channelId === "web") return "web";
-	if (
-		channelId === "wecom" ||
-		(channelId.startsWith("wecom_bot:") &&
-			channelId.length > "wecom_bot:".length) ||
-		(channelId.startsWith("wecom_app:") &&
-			channelId.length > "wecom_app:".length)
-	)
-		return "wecom";
+	if (channelId === "wecom" || isBoundWecomChannelV1(channelId)) return "wecom";
 	if (
 		channelId === "api" ||
 		channelId === "api:user" ||
@@ -149,8 +151,7 @@ export interface ConversationExecutionAuthorityV1 {
 	readonly authorizationRevision: string;
 	readonly supportsSupplementaryInstruction: boolean;
 	/**
-	 * #3374/#4585：企微智能机器人入站的消息合并窗口（工程 Spec §14.2.4）。只由服务端的企微授权设置，
-	 * 只适用于 `wecom_bot:` 渠道。文本、附件以及文本附件消息在窗口内按同一发送者的输入顺序并入同一个 Turn。
+	 * 企微机器人及自建应用的入站合并窗口（工程 Spec §14.2.4），由服务端渠道授权设置。
 	 */
 	readonly attachmentMergeWindow?: true;
 	readonly taskBoundary?: TaskAuthorizationBoundaryV1;
@@ -415,7 +416,11 @@ export interface ConversationExecutionStateV1 {
 				 * #3374：Store 在 Conversation 锁内按 Platform DB 判定的合并窗口：Turn outbox 从未被认领、
 				 * 窗口未到期，且已绑定的消息都只含附件。只有窗口打开时出现，给出已绑定的附件数。
 				 */
-				readonly attachmentMerge?: { readonly attachmentCount: number };
+				readonly attachmentMerge?: {
+					readonly attachmentCount: number;
+					readonly boundary?: "queue" | "close";
+					readonly hasText?: true;
+				};
 		  }
 		| undefined;
 	/**

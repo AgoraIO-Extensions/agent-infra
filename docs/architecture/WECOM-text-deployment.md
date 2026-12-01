@@ -85,6 +85,12 @@ wecomBotQr: {
 回调 Token/EncodingAESKey 由部署可信绑定解析器受限注入 API；Bot/App 发送 Secret 仅由 Worker 解密使用，
 两类材料不能混用，也不通过 API–Worker RPC 传递。
 不得自动覆盖已有正式应用回调。
+隔离安装可在 API 的 `wecomApplicationSetup.agentIds` 指定允许 Owner 配置自建应用、接收该应用回调的 Agent。
+省略该项沿用安装中已有的 Owner 设置范围，空列表关闭所有托管自建应用的设置与回调。
+
+Worker 的 `wecom.setup.applicationReplyAgentIds` 指定使用 Owner 所配自建应用发送回复的 Agent。
+Worker 从已验证且当前启用的原绑定中解密发送凭证，获取应用 token 后再次检查绑定，按原回执回复。
+未列入的 Agent 与显式机器人回调使用部署提供的 `wecom.sender`。
 
 机器人回调仅作为显式兼容模式，使用机器人 ID、Token、EncodingAESKey 和 TLS 回调；
 不把该模式的材料列为机器人长连接或扫码的前置条件。
@@ -140,6 +146,14 @@ SDK 自动重连、重试或队列不能突破已持久化的发送状态。批�
   以持续输入证明不会无限延长，并验证重启、控制命令和授权变化边界。
 
 某一 stream 过期不等于整个结果回执过期；窗口结束说明也不等于业务 final 已发送。
+主动结果的现场记录挂载为部署方只读 JSON 数组。API 的 `wecom.activeResultEvidenceFile` 和 Worker 的
+`wecom.connections.activeResultEvidenceFile` 指向同一组记录。Worker 为受管自建应用自动接入该文件。自定义发送器将
+`createWecomActiveResultEvidenceReaderV1(path)` 传给 `createWecomSenderV1` 的 `readActiveResultEvidence`。
+每条记录使用 `WecomActiveResultEvidenceV1`，包含原目标 scope、渠道修订、凭证版本、协议、消息种类、
+验证时间、到期时间、实测字节与频率上限和现场证据引用。每次产生外部效果前重读记录，撤回记录即时生效。
+长连接使用固定 SDK 1.0.7，支持原聊天文本及已验证的媒体种类。自建应用使用
+`cgi-bin/message/send` 向原私聊用户发送已验证文本。显式机器人回调只有原 `response_url` 被动路径。
+
 发送账本中的 `sent` 仅表示企微明确受理；ACK 丢失保留 `unknown`，不再主动发一份。`abandoned` 不产生新的外部发送。
 
 当前固定 SDK 只按原 `req_id` 关联 ACK；同一 stream 已确认中间帧的重复成功 ACK

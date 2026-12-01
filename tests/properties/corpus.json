@@ -1,0 +1,19 @@
+{
+	"queue": [
+		{ "accepted": 1000000, "offset": 0, "own": 2, "orders": [3, 1, 2] },
+		{ "accepted": 1000000, "offset": 1, "own": 0, "orders": [] },
+		{ "accepted": 1000000, "offset": 600001, "own": 1, "orders": [1] }
+	],
+	"sse": [
+		[
+			["open", 0],
+			["open", 0],
+			["pending", 0],
+			["pending", 0],
+			["close", 0],
+			["close", 0],
+			["close", 3],
+			["close", 3]
+		]
+	]
+}

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+	ExternalAgentRelayAuthorizationReceiptV3,
 	ExternalRelayAuthorizationReceiptV2,
 	ExternalRuntimeDirectoryReceipt,
 	type ExternalServiceCommand,
@@ -20,6 +21,7 @@ import {
 import postgres from "./observed-postgres.js";
 import {
 	lockPersonalRelayPreference,
+	readAgentRelayPreference,
 	selectedPersonalRelay,
 } from "./personal-relay-selection.js";
 import { currentRelayKeyVersionInTransaction } from "./relay-key-versions.js";
@@ -72,10 +74,23 @@ async function lockPersonalOperation(
 		throw new PersonalRuntimeForbidden();
 	await tx`select s.id from platform.external_services s join platform.agent_personal_runtime_bindings b
 		on b.service_id=s.id where b.agent_id=${claim.agentId} for share of b,s`;
-	const [row] = await tx<(PersonalReceipt & { firstSubmit: boolean })[]>`
+	const [row] = await tx<
+		(PersonalReceipt & {
+			firstSubmit: boolean;
+			previous: {
+				executionId: string;
+				sessionRef: string;
+				workspaceCwd: string;
+			} | null;
+		})[]
+	>`
 		select e.personal_submit_fence is null as "firstSubmit",
-			e.personal_session_ref as "sessionRef", e.personal_workspace_ref as "workspaceCwd"
+			e.personal_session_ref as "sessionRef", e.personal_workspace_ref as "workspaceCwd",
+			case when p.execution_id is not null then jsonb_build_object('executionId',p.execution_id,
+				'sessionRef',p.personal_session_ref,'workspaceCwd',p.personal_workspace_ref) end as previous
 		from platform.conversation_executions e
+		left join platform.conversation_executions p on p.execution_id = case when e.personal_submit_fence is null
+			then platform.personal_runtime_predecessor(e.conversation_id,e.execution_id) else e.personal_previous_execution_id end
 		where e.execution_id=${claim.executionId}
 			and platform.personal_runtime_authorized(e.personal_runtime_target,e.agent_id,e.actor_id,e.principal_type)
 			and (e.personal_submit_fence is not null or e.personal_runtime_target=platform.current_personal_runtime(e.agent_id))
@@ -112,9 +127,10 @@ async function audit(
 	revision: number,
 	action: string,
 	ok: boolean,
+	agentId?: string,
 ) {
-	await tx`insert into platform.audit_events (id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
- values(${randomUUID()},${actor.traceId},'user',${actor.actorId},${`external_service.${action}`},'configuration',${id},${ok ? "succeeded" : "rejected"},${tx.json({ revision })})`;
+	await tx`insert into platform.audit_events (id,agent_id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,details)
+ values(${randomUUID()},${agentId ?? null},${actor.traceId},'user',${actor.actorId},${`external_service.${action}`},'configuration',${id},${ok ? "succeeded" : "rejected"},${tx.json({ revision })})`;
 }
 
 export class ExternalServiceStore {
@@ -216,7 +232,7 @@ export class ExternalServiceStore {
 		signal: AbortSignal,
 	) {
 		return ExternalServiceReceipt.parse(
-			await this.enqueueQuery(command, actor, signal),
+			await this.enqueueQuery(command, actor.actorId, signal),
 		);
 	}
 	async runtimeTargets(
@@ -228,7 +244,7 @@ export class ExternalServiceStore {
 		const receipt = ExternalRuntimeDirectoryReceipt.parse(
 			await this.enqueueQuery(
 				{ action: "targets", id, revision },
-				actor,
+				actor.actorId,
 				signal,
 			),
 		);
@@ -250,7 +266,7 @@ export class ExternalServiceStore {
 		const receipt = ExternalRelayAuthorizationReceiptV2.parse(
 			await this.enqueueQuery(
 				{ action: "relay-authorizations", id, revision },
-				actor,
+				actor.actorId,
 				signal,
 			),
 		);
@@ -263,12 +279,111 @@ export class ExternalServiceStore {
 		return receipt;
 	}
 
+	async agentRelayAuthorizations(
+		id: string,
+		revision: number,
+		subjectId: string,
+		signal: AbortSignal,
+	) {
+		const receipt = ExternalAgentRelayAuthorizationReceiptV3.parse(
+			await this.enqueueQuery(
+				{ action: "agent-relay-authorizations", id, revision },
+				subjectId,
+				signal,
+			),
+		);
+		if (
+			receipt.revision !== revision ||
+			receipt.directory.instanceId !== id ||
+			receipt.directory.subjectId !== subjectId
+		)
+			throw new Error("Invalid agent authorization scope");
+		return receipt;
+	}
+
 	async relayServices() {
 		return PersonalRelayAuthorizationServices.parse({
 			services: await this
 				.sql`select s.id,s.model_endpoint_id as "modelEndpointId" from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active) where v.relay_authorization and s.model_endpoint_id is not null order by s.model_endpoint_id`,
 		});
 	}
+	private async ownedRelayServices(
+		tx: TransactionSql,
+		agentId: string,
+		actor: Actor,
+		write = false,
+	) {
+		await tx`lock table platform.platform_user_disables in share mode`;
+		const [owner] =
+			await tx`select a.id from platform.agents a join platform.agent_owners o on o.agent_id=a.id
+			where a.id=${agentId} and o.owner_id=${actor.actorId} and not exists (select 1 from platform.platform_user_disables where user_id=o.owner_id)
+			${write ? tx`for update of a` : tx`for share of a`} for share of o`;
+		if (!owner) throw new PersonalRuntimeForbidden();
+		return tx<
+			{ id: string; modelEndpointId: string; revision: number }[]
+		>`select s.id,s.model_endpoint_id as "modelEndpointId",s.active as revision
+			from platform.external_services s join platform.external_service_versions v on(v.id,v.revision)=(s.id,s.active)
+			where v.relay_authorization and exists(
+				select 1 from platform.agents a join platform.agent_configuration_revisions c on(c.agent_id,c.revision)=(a.id,a.current_configuration_revision)
+				cross join lateral jsonb_array_elements(c.configuration->'modelConfiguration'->'options') opt
+				where a.id=${agentId} and c.configuration->'source'->>'kind'='standard' and opt->>'endpointId'=s.model_endpoint_id
+			) order by s.model_endpoint_id for share of s`;
+	}
+
+	async agentRelayServices(agentId: string, actor: Actor) {
+		const services = await this.sql.begin((tx) =>
+			this.ownedRelayServices(tx, agentId, actor),
+		);
+		return PersonalRelayAuthorizationServices.parse({
+			services: services.map(({ id, modelEndpointId }) => ({
+				id,
+				modelEndpointId,
+			})),
+		});
+	}
+	async agentRelaySelection(
+		agentId: string,
+		id: string,
+		actor: Actor,
+		signal: AbortSignal,
+		update?: ReturnType<typeof PersonalRelayAuthorizationUpdate.parse>,
+	) {
+		const services = await this.sql.begin((tx) =>
+			this.ownedRelayServices(tx, agentId, actor),
+		);
+		const service = services.find((item) => item.id === id);
+		if (!service) throw new PersonalRuntimeForbidden();
+		const { directory } = await this.agentRelayAuthorizations(
+			id,
+			service.revision,
+			agentId,
+			signal,
+		);
+		return this.sql.begin(async (tx) => {
+			const current = await this.ownedRelayServices(
+				tx,
+				agentId,
+				actor,
+				!!update,
+			);
+			if (
+				!current.some(
+					(item) => item.id === id && item.revision === service.revision,
+				)
+			)
+				throw new ExternalServiceConflict();
+			return this.applyRelaySelection(
+				tx,
+				id,
+				service.revision,
+				actor,
+				directory,
+				update,
+				agentId,
+			);
+		});
+	}
+
 	async personalRelaySelection(
 		id: string,
 		actor: Actor,
@@ -288,54 +403,77 @@ export class ExternalServiceStore {
 			const [available] =
 				await tx`select s.id from platform.external_services s join platform.external_service_versions v on (v.id,v.revision)=(s.id,s.active) where s.id=${id} and s.active=${revision} and v.relay_authorization and not exists(select 1 from platform.platform_user_disables where user_id=${actor.actorId}) for share of s`;
 			if (!available) throw new ExternalServiceConflict();
-			let saved = await lockPersonalRelayPreference(tx, actor.actorId, id);
-			let manualActive =
-				(!saved || saved.manual) &&
-				!!(await currentRelayKeyVersionInTransaction(tx, {
-					purpose: "personal",
-					subjectId: actor.actorId,
-				}));
-			if (update) {
-				if ((saved?.revision ?? 0) !== update.expectedRevision)
-					throw new ExternalServiceConflict();
-				if (
-					update.ref !== null &&
-					!directory.items.some((item) => item.ref === update.ref)
-				)
-					throw new PersonalRuntimeForbidden();
-				if (
-					manualActive ||
-					(saved?.override_ref ?? null) !== update.ref ||
-					(update.ref !== null && saved?.service_revision !== revision)
-				) {
-					[saved] = await tx<
-						(typeof saved)[]
-					>`insert into platform.personal_relay_selections(subject_id,service_id,service_revision,revision,override_ref) values(${actor.actorId},${id},${revision},${update.expectedRevision + 1},${update.ref}) on conflict(subject_id,service_id) do update set service_revision=excluded.service_revision, revision=excluded.revision,override_ref=excluded.override_ref,manual=false returning revision,service_revision,override_ref,manual`;
-					manualActive = false;
-					await audit(
-						tx,
-						actor,
-						id,
-						revision,
-						update.ref === null
-							? "clear_relay_selection"
-							: "select_relay_authorization",
-						true,
-					);
-				}
-			}
-			return selectedPersonalRelay(directory, revision, saved, manualActive)
-				.view;
+			return this.applyRelaySelection(
+				tx,
+				id,
+				revision,
+				actor,
+				directory,
+				update,
+			);
 		});
+	}
+	private async applyRelaySelection(
+		tx: TransactionSql,
+		id: string,
+		revision: number,
+		actor: Actor,
+		directory: Parameters<typeof selectedPersonalRelay>[0],
+		update:
+			| ReturnType<typeof PersonalRelayAuthorizationUpdate.parse>
+			| undefined,
+		agentId?: string,
+	) {
+		let saved = agentId
+			? await readAgentRelayPreference(tx, agentId, id)
+			: await lockPersonalRelayPreference(tx, actor.actorId, id);
+		let manualActive =
+			(!saved || saved.manual) &&
+			!!(await currentRelayKeyVersionInTransaction(tx, {
+				purpose: agentId ? "agent-default" : "personal",
+				subjectId: agentId ?? actor.actorId,
+			}));
+		if (update) {
+			if ((saved?.revision ?? 0) !== update.expectedRevision)
+				throw new ExternalServiceConflict();
+			if (
+				update.ref !== null &&
+				!directory.items.some((item) => item.ref === update.ref)
+			)
+				throw new PersonalRuntimeForbidden();
+			if (
+				manualActive ||
+				(saved?.override_ref ?? null) !== update.ref ||
+				(update.ref !== null && saved?.service_revision !== revision)
+			) {
+				[saved] = await tx<
+					(typeof saved)[]
+				>`insert into platform.${tx(agentId ? "agent_relay_selections" : "personal_relay_selections")}(${tx(agentId ? "agent_id" : "subject_id")},service_id,service_revision,revision,override_ref) values(${agentId ?? actor.actorId},${id},${revision},${update.expectedRevision + 1},${update.ref}) on conflict(${tx(agentId ? "agent_id" : "subject_id")},service_id) do update set service_revision=excluded.service_revision, revision=excluded.revision,override_ref=excluded.override_ref,manual=false returning revision,service_revision,override_ref,manual`;
+				manualActive = false;
+				await audit(
+					tx,
+					actor,
+					id,
+					revision,
+					update.ref === null
+						? "clear_relay_selection"
+						: "select_relay_authorization",
+					true,
+					agentId,
+				);
+			}
+		}
+		return selectedPersonalRelay(directory, revision, saved, manualActive).view;
 	}
 
 	// Settlement needs only durable routing and acceptance facts, including after revocation.
 	async personalExecutionReceipt(executionId: string) {
 		const [row] = await this.sql<
-			{ state: "hosted" | "unconfirmed" | "accepted" }[]
+			{ state: "hosted" | "unconfirmed" | "continuation" | "accepted" }[]
 		>`
 			select case when personal_runtime_target is null then 'hosted'
-				when personal_session_ref is null then 'unconfirmed' else 'accepted' end as state
+				when personal_session_ref is not null then 'accepted'
+				when personal_previous_execution_id is not null then 'continuation' else 'unconfirmed' end as state
 			from platform.conversation_executions where execution_id=${executionId}`;
 		if (!row) throw new Error("Missing Execution");
 		return row.state;
@@ -355,16 +493,20 @@ export class ExternalServiceStore {
 		return row.target;
 	}
 
-	async reservePersonalRuntimeSubmit(claim: ConversationDispatchClaimV1) {
+	async reservePersonalRuntimeSubmit(
+		claim: ConversationDispatchClaimV1,
+		supportsResume = false,
+	) {
 		return this.sql.begin(async (tx) => {
-			const { firstSubmit, sessionRef, workspaceCwd, state } =
+			const { firstSubmit, sessionRef, workspaceCwd, state, previous } =
 				await lockPersonalOperation(tx, claim);
 			if (firstSubmit) {
 				if (claim.stopPending) throw new PersonalRuntimeForbidden();
+				if (previous && !supportsResume) throw new PersonalRuntimeForbidden();
 				// Reserving the outbound call occupies this conversation. A lost reply
 				// leaves the same Execution unknown, so a reclaimed lease only queries.
 				const [reserved] = await tx`update platform.conversation_executions e
-					set status='unknown', personal_submit_fence=${claim.deliveryFence}, updated_at=clock_timestamp()
+					set status='unknown', personal_previous_execution_id=${previous?.executionId ?? null}, personal_submit_fence=${claim.deliveryFence}, updated_at=clock_timestamp()
 					where e.execution_id=${claim.executionId} and e.status in ('submitted','waiting')
 					and e.delivery_fence=${claim.executionDeliveryFence}
 					and exists(select 1 from platform.agent_applications a where a.agent_id=e.agent_id and a.status='available' and a.desired_state='running')
@@ -377,6 +519,7 @@ export class ExternalServiceStore {
 				await recordTaskStatus(tx, state, "unknown", claim.leaseOwner);
 			}
 			return {
+				...(previous ? { previous } : {}),
 				firstSubmit,
 				sessionRef,
 				workspaceCwd,
@@ -392,6 +535,9 @@ export class ExternalServiceStore {
 			const existing = await lockPersonalOperation(tx, claim);
 			if (
 				existing.firstSubmit ||
+				(existing.previous &&
+					(existing.previous.sessionRef !== receipt.sessionRef ||
+						existing.previous.workspaceCwd !== receipt.workspaceCwd)) ||
 				!receipt.sessionRef ||
 				(existing.sessionRef !== null &&
 					(existing.sessionRef !== receipt.sessionRef ||
@@ -515,13 +661,13 @@ export class ExternalServiceStore {
 	}
 	private async enqueueQuery(
 		command: { id: string; revision: number; action: string },
-		actor: Actor,
+		actorId: string,
 		signal: AbortSignal,
 	) {
 		const operationId = randomUUID();
 		const inserted = await this
 			.sql`insert into platform.external_service_queries(operation_id,instance_id,revision,actor_id,action,expires_at)
-    select ${operationId},id,${command.revision},${actor.actorId},${command.action},clock_timestamp()+interval '15 seconds'
+    select ${operationId},id,${command.revision},${actorId},${command.action},clock_timestamp()+interval '15 seconds'
     from platform.external_services where id=${command.id} and (case when ${command.action}='test' then revision else active end)=${command.revision} for share`;
 		if (!inserted.count) throw new ExternalServiceConflict();
 		const deadline = AbortSignal.any([signal, AbortSignal.timeout(14000)]);
@@ -529,7 +675,7 @@ export class ExternalServiceStore {
 			await delay(150, undefined, { signal: deadline });
 			const [row] = await this.sql<
 				{ receipt: unknown }[]
-			>`delete from platform.external_service_queries where operation_id=${operationId} and actor_id=${actor.actorId} and receipt is not null returning receipt`;
+			>`delete from platform.external_service_queries where operation_id=${operationId} and actor_id=${actorId} and receipt is not null returning receipt`;
 			if (row) return row.receipt;
 		}
 	}
@@ -556,23 +702,29 @@ export class ExternalServiceStore {
 				}[]
 			>`select operation_id as "operationId",instance_id as id,actor_id as "actorId",revision,action from platform.external_service_queries where receipt is null and expires_at>clock_timestamp() order by expires_at limit 1 for update skip locked`;
 			if (!job) return;
-			// The API identity was resolved when the query was enqueued. Re-check the
-			// current Platform authorization under the same per-user fence as disable.
-			// Keep the read separate: a waiting transaction must see the writer's commit.
-			await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`platform_user_disable:${job.actorId}`},0))`;
-			const [disabled] = await tx<{ user_id: string }[]>`
-				select user_id from platform.platform_user_disables
-				where user_id = ${job.actorId}
-			`;
+			// Agent IDs and employee IDs are separate namespaces, even when their values match.
+			let allowed: boolean;
+			if (job.action === "agent-relay-authorizations") {
+				const [agent] =
+					await tx`select id from platform.agents where id=${job.actorId}`;
+				allowed = !!agent;
+			} else {
+				// Read after the lock so a concurrent employee disable has committed.
+				await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`platform_user_disable:${job.actorId}`},0))`;
+				const [disabled] =
+					await tx`select user_id from platform.platform_user_disables where user_id=${job.actorId}`;
+				allowed = !disabled;
+			}
 			const [version] = await tx<
 				(Version & { modelEndpointId: string | null })[]
 			>`select v.*, s.model_endpoint_id as "modelEndpointId"
 			  from platform.external_service_versions v
 			  join platform.external_services s on s.id = v.id
-			  where v.id = ${job.id} and v.revision = ${job.revision}`;
+			  where v.id = ${job.id} and v.revision = ${job.revision}
+			    and (${job.action} <> 'agent-relay-authorizations' or v.relay_authorization)`;
 			let receipt: unknown = null;
 			try {
-				if (disabled) throw new Error("EXTERNAL_SERVICE_ACTOR_REVOKED");
+				if (!allowed) throw new Error("EXTERNAL_SERVICE_ACTOR_REVOKED");
 				if (!version) throw new Error();
 				let result = await run(job, version);
 				if (
@@ -597,7 +749,9 @@ export class ExternalServiceStore {
 						? ExternalRuntimeDirectoryReceipt.parse(result)
 						: job.action === "relay-authorizations"
 							? ExternalRelayAuthorizationReceiptV2.parse(result)
-							: ExternalServiceReceipt.parse(result);
+							: job.action === "agent-relay-authorizations"
+								? ExternalAgentRelayAuthorizationReceiptV3.parse(result)
+								: ExternalServiceReceipt.parse(result);
 			} catch {
 				receipt = { failed: true };
 			}

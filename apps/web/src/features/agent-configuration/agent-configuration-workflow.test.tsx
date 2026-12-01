@@ -468,6 +468,9 @@ describe("AgentConfigurationWorkflow", () => {
 			firstAgent.agentId,
 			true,
 		);
+		expect(
+			screen.getByRole("region", { name: "Agent 默认供应方授权" }),
+		).toBeTruthy();
 		cleanup();
 		vi.mocked(useBrowserSession).mockReturnValue({
 			state: { kind: "ready", session: administratorSession },
@@ -477,6 +480,9 @@ describe("AgentConfigurationWorkflow", () => {
 			firstAgent.agentId,
 			false,
 		);
+		expect(
+			screen.queryByRole("region", { name: "Agent 默认供应方授权" }),
+		).toBeNull();
 	});
 
 	it("shows the V2 free-text model fields unless the default Key manages the models (#2421)", () => {

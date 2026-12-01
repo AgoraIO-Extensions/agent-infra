@@ -162,14 +162,16 @@ async function snapshotHistory(beforeUpgrade = false) {
 		if (table === "agents")
 			record =
 				"to_jsonb(record) - 'maintenance_directory_id' - 'maintenance_activated_at'";
-		// 仅升级前的期望快照补 NULL；升级后的实际值仍逐字段比较。
+		// 仅升级前的期望快照补新列默认值；升级后的实际值仍逐字段比较。
 		if (beforeUpgrade && table === "conversations")
-			record = `(${record}) || '{"personal_runtime_target":null}'::jsonb`;
+			record = `(${record}) || '{"personal_runtime_target":null,"wecom_content_closed":false}'::jsonb`;
+		if (beforeUpgrade && table === "conversation_messages")
+			record = `(${record}) || '{"batch_position":null,"batch_attachments":null}'::jsonb`;
 		if (beforeUpgrade && table === "conversation_executions")
 			record = `(${record}) || '{
 				"terminal_observed_at":null, "external_service_id":null, "external_service_revision":null,
 				"queued_supplement_message_id":null, "personal_runtime_target":null,
-				"personal_submit_fence":null, "personal_session_ref":null, "personal_workspace_ref":null,
+				"personal_previous_execution_id":null, "personal_submit_fence":null, "personal_session_ref":null, "personal_workspace_ref":null,
 				"managed_runtime_target":null
 			}'::jsonb`;
 		snapshots.push(

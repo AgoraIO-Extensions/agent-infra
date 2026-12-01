@@ -18,8 +18,8 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `status` | release history 与 Pod | 无 |
 | `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
-| `accept` | 业务验收冒烟 | 验收账号的业务资源，以及托管桌面使用的临时 Namespace、Pod、Secret 和 NetworkPolicy |
-| `deploy` | 审批检查（`deploy.sh prod gate`）与 diff | 审批后 `deploy`，随后 `verify` 与 `accept` |
+| `accept` | 业务验收冒烟 | 通过正式 Task API 创建并核对验收账号的业务样本 |
+| `deploy` | 审批检查（`deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；部署负责人随后在部署仓库 revert 对应提交 |
 
 `version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。
@@ -35,10 +35,8 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 每次完整升级还将本次验证通过的结果保存在该 Helm revision 的 values 中。回滚后，
 `verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
 
-托管 `accept` 为两名绑定员工依次打开独立 Chrome。发布负责人在受控工作站运行私有部署仓库的
-`agent-infra/scripts/accept-viewer.sh <run-id> <attempt> owner`，第一名员工完成公司登录后，
-再用同一运行号和 `other` 打开第二个桌面。工作站使用现有 `AGENT_INFRA_KUBECONFIG`，
-临时口令仅在本机交互终端显示。登录身份匹配后关闭对应桌面输入，验收程序继续执行模板与隔离检查。
+需要签收业务 AC 时，单独运行 `gh workflow run deploy-production.yml --ref main -f command=accept`。
+它绑定当前已部署的版本与 Helm revision，使用两个验收主体的 OIDC 回执检查正式 Task API。
 
 ## 读取结果
 
@@ -87,7 +85,7 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
   `agent-infra-deployer/production-deployer`。首次切换前留空沿用原 OIDC 身份；其他值会在访问集群前报错。
   计划绑定本次身份。应用阶段发现变量已改变时，须重新运行计划。
   用具名 release 验证部署、回滚权限及拒绝回执，并撤销旧绑定后才完成收窄。
-- GitHub Environment `production-approval`：部署分支只允许 `main`，审批人为部署负责人。
+- GitHub Environment `production-approval`：部署分支只允许 `main`。开发阶段将 required reviewers 留空，正式发版前配置部署负责人。
 - 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
   `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
@@ -96,8 +94,6 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
 执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。
 App source 归档必须还原已验证的 commit SHA 与完整 tree，保留精确源码与干净工作树检查。
-独立 `accept` 和部署后的 `accept` 从已选版本准备 Web/Playwright 依赖；
-OIDC 验收仍需要真实员工交互登录和可用的 Chrome，不以依赖安装成功代替验收通过。
 工具下载通过官方 API 的固定 release asset ID，仍以已固定 SHA-256 校验；不改变 Registry 或审批规则。
 
 ## 复制已有 Helm 历史

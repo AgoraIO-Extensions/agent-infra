@@ -34,10 +34,8 @@ Skills 只能细化这些约束。发现需求冲突或验收不明确时，先�
 - `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
   合并前置条件，需要的外部验收由对应 owner 完成。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
-- required checks 为 `CI` 与 `Issue Gate`，最终均绑定 GitHub Actions App `15368`。保留旧批准失效
-  和 conversation resolution；CODEOWNER approval 与 last-push approval 不作为合并条件。
-- 移除旧 `Issue Readiness Gate`、`Human Validation Gate` 与 Coverage required context；迁移期间
-  保留 `CI` 与 `Issue Gate` 的 App 绑定，并用后续 PR 验证，不能伪造旧检查成功。
+- `main` 唯一的 required status check 是 GitHub Actions App `15368` 的 `PR Gate`。
+  GitHub 另行要求所有 review thread 已解决。看到 `All comments must be resolved` 时，处理并解决相应讨论。
 - 删除无人值守开发和旧 Reviewer 专用 Secret、Variable、workflow 与运行配置。PR-Agent
   凭证及普通 CI/Auto-merge 的必要凭证保留。
 
@@ -114,16 +112,19 @@ Issue。文档和普通代码 PR 使用同一规则。
 | --- | --- |
 | `CI` | 确定性构建、静态检查和测试通过，或按 §7.2.1 明确豁免 |
 | `Issue Gate` | 唯一主 Issue 存在、非 wontfix，创建时间早于 PR；带 `agent:*` 标签的 PR 还必须使正文 provenance 的 `Agent-Session-ID` 与主 Issue 当前认领会话逐字一致 |
+| `PR Gate` | 汇总当前 PR head 的 CI、secret scan、适用的 Workload kind 和默认分支的 Issue Gate 认领检查。Summary 记录路径跳过或明确豁免的理由 |
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
 
-Issue Gate 在 PR 的 opened、reopened、synchronize、edited 和 ready_for_review 事件运行；CI
-按自身 workflow 事件运行。
+PR 创建、重新打开、推送新提交、编辑或转为可评审时，GitHub 按各 workflow 的
+`on` 配置运行 [CI](../../.github/workflows/ci.yml) 和
+[Issue Gate](../../.github/workflows/pr-gates.yml)。
+从旧 main 分出的 PR 也可以在原有 head 上运行属性测试。
 
 Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论读取失败时 fail closed。认领不一致时
 失败描述说明当前会话和交接方法，并按固定类别计数被忽略的认领评论，不输出评论正文或用户名。
 没有 `agent:*` 标签的人工 PR 跳过认领检查。
-取消 Issue 事件派发、定时巡检和额外汇总 job。检查读取实时 PR，若已不是触发时的 head 则失败，
+检查读取实时 PR，若已不是触发时的 head 则失败，
 不把旧事件的结果当成新 head 的验证。
 
 #### 7.2.1 CI 豁免
@@ -137,14 +138,8 @@ Workload kind。标签使用 GitHub 原生权限管理；AI 不得自行添加�
 head 正在执行的 CI，再重跑该 head 最近一次 CI。重跑时 `Check CI exemption` 回读实时标签，因此重跑
 旧运行也不能复用已撤销的标签。当前 head 尚无 CI 运行时不处理，由即将开始的运行自行回读。
 移除 `ci:skip` 后恢复正常检查，标签保留期间的新提交继续豁免；只操作当前 head 的运行。
-读取失败时运行原有 CI，不能因此豁免。main push、独立 Connection E2E、Issue Gate、
-conversation resolution 与外部验收不受该标签影响。
-
-其他标签的增删不触发 CI workflow。已观察到：标签事件产生的新 CI 运行若不含 `CI` 检查，会让同一
-head 上已通过的 `CI` 不再被计入，PR 停在 BLOCKED；重跑旧运行也不能恢复，只有更新的真实运行可以
-（#3935）。因此 CI 只订阅 `opened`、`synchronize`、`reopened` 与 main push，汇总 job 固定名为
-`CI` 并总是执行，以报告豁免或失败的 lane。`CI waiver` 对其他标签直接结束，不取消、不重跑 CI，
-也不发布任何检查。
+读取标签失败时执行完整 CI。豁免后，PR 仍须通过 secret scan、Issue Gate 和 GitHub 的讨论解决检查。
+main push、独立 Connection E2E 和现场验收各自执行原有检查。
 
 #### CI runner 选择
 
@@ -154,6 +149,15 @@ head 上已通过的 `CI` 不再被计入，PR 停在 BLOCKED；重跑旧运行�
 取值 `self-hosted` 时普通任务进入 ECI，Docker、kind、需要 PostgreSQL 容器的后端测试及浏览器集成测试使用 GitHub 托管 runner。
 ECI 模式将桌面和移动浏览器用例分开执行。
 `github-hosted` 或未设置时使用托管 runner。机池标签的映射由共享 runner 选择工作流维护。
+
+#### 7.2.2 Daily Gate 与回归样本
+
+PR 对受影响的会话排队和 SSE 资源计数运行小样本性质检查和变异测试。Daily Gate 定时验证
+触发时的 main SHA，也支持手动验证 main 历史中的指定 SHA。它运行完整回归测试、构建、smoke、
+扩大样本的性质检查和代码变异测试。业务断言失败时保存 source、target、seed 和最小输入，
+相同输入复现后判定失败。修复 PR 把该样本加入 `tests/properties/corpus.json`。
+Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release candidate 需要自己的
+受测 SHA 对应的成功回执。Daily 的结果用于发布。
 
 ### 7.3 Automated PR Review
 
@@ -191,7 +195,7 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 
 ## 9. 合并
 
-当前 head 的两个 required checks 满足（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
+当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
 人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
 保留 GitHub 原生 Squash Auto-merge enrollment；它只登记 auto-merge，不直接 Merge、不绕过门禁，
 也不替人 Approve。登记前 Harness 通过 GraphQL
@@ -206,6 +210,16 @@ GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次�
 合并仍受 GitHub 分支保护约束。
 
 ## 10. 安全与验证
+
+每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
+head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
+关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
+
+Release Queue 使用 GitHub Actions concurrency。同一生产环境或预览槽位的发布、回滚和业务验收
+在工作流开始时排队。获得槽位后完成该命令所需的镜像准备、Daily 验证、审批和环境写入。
+运行中的写入执行到结束。GitHub 可用新请求取代尚未开始的同组请求；队列状态从 Actions run
+和取消原因回读。只读查询独立执行。各 lane 继续推进自己的 MAP 和其余 AC，仅需该目标环境的
+AC 等待对应 run。
 
 - `pull_request_target` 使用默认分支可信代码，不 checkout 或执行 PR head。
 - GitHub 对 public 仓库默认阻断 `pull_request_target`。本仓库用仓库级 Actions 事件策略，只为
@@ -258,10 +272,10 @@ Harness、kind 和 fixture 用于开发验证。
 验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
 Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
 
-维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓分支及包含触发时 main 的提交，
+维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
 在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 的 p1 配置，
 `preview` 身份读取本次运行的配置包，用 main 上的执行器完成 bootstrap、模板预检、部署和回读。
-配置包绑定运行编号和 attempt。部署或销毁失败后，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
+配置包绑定运行编号和 attempt。部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
 同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
@@ -325,6 +339,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
+  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的 lane 单独发起。
   独立 `accept` 使用当前 deployed revision 的源码和发布回执。日常托管验收复用同一生产入口、同一对绑定员工的
   OIDC 登录回执。两名已授权的验收主体通过正式 Task API 在受控 Agent 上新建会话，覆盖
   OpenCode、Codex、Claude Code 和 Pi。逐项核对持久化的模型回复、运行镜像与发布摘要，以及另一主体的读取拒绝。
@@ -333,7 +348,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
   且成功的同 attempt `Publish images` 回执完整、可读，所有渲染镜像均已同步到内部 Registry。
-  创建正式 tag 即批准日常版本发布，以下三类专属审批仍保留。空版本从生产已部署 revision 的
+  创建正式 tag 即批准日常版本发布，以下三类变更另经审批 Environment。空版本从生产已部署 revision 的
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
   计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
@@ -351,8 +366,8 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
   `cutover`、`cutover-rollback` 和 `destroy` 继续由部署负责人人工执行。
-- **需要部署负责人批准**：以下情况在独立的审批 Environment 中经部署负责人批准后才写集群，
-  未批准不执行任何写操作。`production` Environment 只限 `main`，不设审批人，日常部署无需逐次批准。
+- **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
+  将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
   1. 本次部署的 App source 含数据库尚未应用的迁移，或数据库已应用的迁移比该 source 新；
   2. `rollback`，且目标只能是 release history 中状态为 deployed 或 superseded 的 revision，
@@ -377,8 +392,7 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 生产与保留模板绑定的 digest。
 
 预览槽位从受保护 main 手动运行 `Prepare preview images`，默认选择 p1。父部署运行与子构建的槽位须一致。
-执行器先确认候选提交属于本仓具名分支，
-且包含触发时的 main HEAD。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
+执行器先确认源码属于本仓具名分支。独立测试镜像可使用包含触发时 main 的分支提交。正式部署使用已合入 main 的提交。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
 `linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
 已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
 没有匹配的构建回执时重新构建。构建步骤只读取公开源码，发布步骤用 GitHub 包权限写入 GHCR。
@@ -389,7 +403,7 @@ Ready。现场 AC 签收与回归冒烟仍按 [§10.2](#102-现场-ac-签收与�
 p1 父部署在来源回执标明槽位仓库，子构建继承父部署的选择。同步作业将这十个镜像写入现有 Registry
 前缀下的 `preview/p1/<镜像名>`，生成带槽位的 v2 回执。新部署在修改槽位前使用私有拉取身份逐一核对目标仓库的十个 manifest digest。
 已安装版本按当次发布回执恢复。生产、保留模板与 PostgreSQL 等共享基础镜像使用原仓库。
-预览同步和手动补同步使用独立并发组，正式发布同步保留自己的队列。
+预览构建的自动同步、按运行号补同步以及 p1 镜像回收共用 Registry 写入队列。槽位写手取得部署队列后按准入回执重新核对十个镜像，补齐排队期间被销毁回收的 manifest，再执行 Apply。
 
 同步 job 运行在 [§10.3](#103-生产部署执行器) 同一 runner controller 管理的另一组临时
 self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部署执行器区分。
@@ -400,7 +414,7 @@ self-hosted runner scale set 上，以固定标签 `agent-infra-mirror` 与部�
 crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 校验。镜像同步复用部署执行器的 HTTPS 下载器，
 单次连接最多 10 秒，每次尝试最多 240 秒，速率低于 1 KiB/s 持续 20 秒即提前中止，最多尝试 4 次。
 每次重试保留已接收字节并请求 Range 续传，服务端拒绝续传时清空临时文件后重新下载。下载或校验失败以具名错误结束，
-通过后才向后续步骤提供工具路径；Registry 凭据仍只进入原复制步骤。
+通过后才向后续步骤提供工具路径。Registry 凭据的用途见下述镜像操作范围。
 
 集群内直连 GHCR 同样慢，所以同步 job 按顺序经一个或多个国内 GHCR 拉取代理读取镜像。代理地址只保存在
 受保护 Environment Secret 中，不写入仓库、日志、Summary 或 Artifact，以免被公开滥用。代理只负责传输：
@@ -409,10 +423,11 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 
 - 复制必须逐字节保留 manifest，复制后回读 digest 与发布回执一致；会改写 manifest 或重新包装
   index 的工具不能使用。
-- 推送凭据是只能写入单个 project 的机器账号，只放在受保护 Environment Secret，只传给复制步骤。
+- 单个 project 的 Registry 机器账号保存在受保护 Environment Secret 中，只传给镜像复制、写锁内的 p1 镜像补齐和显式销毁后的 p1 清理步骤。
+  复制和补齐需要拉取与推送。清理需要读取及删除目标仓库中具名的 Harbor artifact，执行器将删除目标限定在 p1 专仓和当次安装的 digest。
   它是本仓库 GitHub 侧唯一的生产相关凭据；同步 workflow 不取得 kubeconfig 或集群 Secret，
   GHCR 只用 workflow 自身的只读 token。
 - 生产 lane 的标准镜像从内部 Registry 按同一 digest 拉取。部署执行器在 `diff` 前核对本次渲染引用的
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
-- 内部 Registry 的镜像清理策略另行定义，定义前不删除已同步的 digest。
+- 显式销毁 p1 时，首次尝试在写入前记录当次安装及其保留的 Helm 成功版本实际采用的镜像。清理端核对安装时的物理仓库前缀指纹、镜像名和摘要。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装的 p1 专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。

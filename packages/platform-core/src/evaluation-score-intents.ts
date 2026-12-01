@@ -30,6 +30,13 @@ export class EvaluationModelAuthorizationDeniedErrorV1 extends Error {
 		super("EVALUATION_MODEL_AUTHORIZATION_DENIED");
 	}
 }
+/** No Agent authorization could be selected before a model scoring call. */
+export class EvaluationScorerAuthorizationUnavailableV1 extends EvaluationDataErrorV1 {
+	constructor() {
+		super("denied");
+		this.message = "SCORER_AUTHORIZATION_UNAVAILABLE";
+	}
+}
 export interface EvaluationScoreIntentV1 {
 	id: string;
 	sampleTaskId: string;
@@ -103,7 +110,10 @@ export interface EvaluationScoreWorkPortV1 {
 	): Promise<void>;
 	failed(
 		lease: EvaluationScoreLeaseV1,
-		code: "SCORER_UNAVAILABLE" | "SCORER_RESULT_INVALID",
+		code:
+			| "SCORER_UNAVAILABLE"
+			| "SCORER_RESULT_INVALID"
+			| "SCORER_AUTHORIZATION_UNAVAILABLE",
 		preparationFailure?: boolean,
 	): Promise<{ retry: boolean; delayMs: number }>;
 }
@@ -117,8 +127,12 @@ export function createEvaluationScoreWorkV1(port: EvaluationScoreWorkPortV1) {
 			let prepared: Awaited<ReturnType<EvaluationScoreWorkPortV1["prepare"]>>;
 			try {
 				prepared = await port.prepare(lease);
-			} catch {
-				const failure = await port.failed(lease, "SCORER_UNAVAILABLE", true);
+			} catch (error) {
+				const code =
+					error instanceof EvaluationScorerAuthorizationUnavailableV1
+						? "SCORER_AUTHORIZATION_UNAVAILABLE"
+						: "SCORER_UNAVAILABLE";
+				const failure = await port.failed(lease, code, true);
 				return failure.retry
 					? { outcome: "retry", delayMs: failure.delayMs }
 					: { outcome: "completed" };
@@ -530,7 +544,8 @@ export function planEvaluationScoreFailureV1(
 	code:
 		| "SCORER_UNAVAILABLE"
 		| "SCORER_RESULT_INVALID"
-		| "SCORER_AUTHORIZATION_DENIED",
+		| "SCORER_AUTHORIZATION_DENIED"
+		| "SCORER_AUTHORIZATION_UNAVAILABLE",
 	preparationFailure = false,
 ): {
 	state: Pick<

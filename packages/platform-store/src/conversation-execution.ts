@@ -61,6 +61,7 @@ import {
 	type TaskUserDirectoryV1,
 	validateNativeCapabilityInvocationPlanV6,
 	validateNativeCapabilityReplayPlanV6,
+	type WecomAuthorityV1,
 } from "@agent-infra/platform-core";
 import { readCurrentTaskApiUseGrantV1 } from "./application-task-authorization.js";
 import {
@@ -145,6 +146,7 @@ import {
 	requireRegenerationReplay,
 	requireStopReplay,
 	reserveIdempotency,
+	wecomBatchMaximumWaitMs,
 } from "./conversation-execution-sql.js";
 import { submitConversationTask } from "./conversation-execution-task.js";
 import { PostgresEvaluationDataStoreV1 } from "./evaluation-data.js";
@@ -183,11 +185,13 @@ const conversationLongTextMergeWindowMsV1 = 2_000;
 function conversationMergeWindowMsV1(
 	textValue: string,
 	attachmentCount: number,
+	batchHasText = false,
 ): number {
 	if (textValue.length > 0)
 		return Array.from(textValue).length >= conversationTextMergeLongThresholdV1
 			? conversationLongTextMergeWindowMsV1
 			: conversationTextMergeWindowMsV1;
+	if (batchHasText) return conversationTextMergeWindowMsV1;
 	return attachmentCount > 0 ? conversationAttachmentMergeWindowMsV1 : 0;
 }
 
@@ -348,10 +352,10 @@ function validateNativeAdmissionPlan(
 	nativeAdmissionPlan({ plan, result: plan.result }, request);
 }
 
-import type { PersonalRelayDirectoryReader } from "./personal-relay-selection.js";
+import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
-	readonly relayDirectory?: PersonalRelayDirectoryReader;
+	readonly relayDirectory?: RelayDirectoryReader;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly databaseUrl: string;
@@ -364,13 +368,15 @@ export class PostgresConversationExecutionTransactionV1
 		ConversationExecutionTransactionPortV1,
 		NativeCapabilityAdmissionTransactionPortV6
 {
-	readonly #relayDirectory: PersonalRelayDirectoryReader | undefined;
+	readonly #relayDirectory: RelayDirectoryReader | undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
 		| undefined;
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: ReturnType<typeof postgres> | undefined;
 	readonly #existingTransaction: Transaction | undefined;
+	readonly #wecomBatchAuthority?: WecomAuthorityV1;
+	readonly #wecomReceivedText?: string;
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
 	readonly #readRequestedModelDisplayName:
 		| RequestedModelDisplayNameResolverV1
@@ -383,7 +389,9 @@ export class PostgresConversationExecutionTransactionV1
 			| PostgresConversationExecutionOptionsV1
 			| {
 					readonly transaction: Transaction;
-					readonly relayDirectory?: PersonalRelayDirectoryReader;
+					readonly wecomBatchAuthority?: WecomAuthorityV1;
+					readonly wecomReceivedText?: string;
+					readonly relayDirectory?: RelayDirectoryReader;
 					readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 					readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 					readonly userDirectory?: TaskUserDirectoryV1;
@@ -403,6 +411,8 @@ export class PostgresConversationExecutionTransactionV1
 		if ("transaction" in options) {
 			bindConversationExecutionSignalV1(options.transaction, options.signal);
 			this.#existingTransaction = options.transaction;
+			this.#wecomBatchAuthority = options.wecomBatchAuthority;
+			this.#wecomReceivedText = options.wecomReceivedText;
 			return;
 		}
 		try {
@@ -1486,7 +1496,18 @@ export class PostgresConversationExecutionTransactionV1
 				transaction,
 				conversation,
 				this.#readRequestedModelDisplayName,
-				{ queueAdmission: true },
+				{
+					queueAdmission: true,
+					...(authority.attachmentMergeWindow && this.#wecomBatchAuthority
+						? {
+								batchInput: {
+									text: request.command.text,
+									attachments: request.command.attachments?.length ?? 0,
+									authority: this.#wecomBatchAuthority,
+								},
+							}
+						: {}),
+				},
 			);
 			let decision = decide(state);
 			if (!isMessagePlan(decision)) {
@@ -1744,25 +1765,35 @@ export class PostgresConversationExecutionTransactionV1
 					transaction`update platform.files set record = ${transaction.json(file as unknown as JsonValue)}, updated_at = ${plan.message.createdAt} where file_id = ${fileId}`,
 				);
 			}
+			// Conversation 锁内分配并入顺序，即使受理时钟相同，也能恢复批次输入。
+			let batchPosition: number | ReturnType<typeof transaction> | null = null;
+			if (plan.attachmentWindow === "open") batchPosition = 0;
+			if (plan.kind === "merge")
+				batchPosition = transaction`(select coalesce(max(batch_position), -1) + 1 from platform.conversation_messages where execution_id=${plan.message.executionId})`;
 			await awaitConversationExecutionQueryV1(
 				transaction,
 				transaction`
 				insert into platform.conversation_messages
 					(message_id, conversation_id, actor_id, role, text, execution_id,
-					 status, created_at, updated_at)
+					 status, created_at, updated_at, batch_position, batch_attachments)
 				values
 					(${plan.message.messageId}, ${plan.message.conversationId},
 					 ${plan.message.actorId}, 'user', ${plan.message.text},
 					 ${plan.message.executionId}, ${plan.message.status},
-					 ${plan.message.createdAt}, ${plan.message.createdAt})
+					 ${plan.message.createdAt}, ${plan.message.createdAt},
+					 ${batchPosition},
+					 ${plan.attachmentWindow ? transaction.array([...(request.command.attachments ?? [])]) : null}::text[])
 			`,
 			);
 			const mergeWindowMs =
-				plan.attachmentWindow === undefined
+				plan.attachmentWindow === undefined ||
+				(plan.kind === "merge" &&
+					state.activeExecution?.attachmentMerge?.boundary === "close")
 					? 0
 					: conversationMergeWindowMsV1(
-							plan.message.text,
+							this.#wecomReceivedText ?? plan.message.text,
 							request.command.attachments?.length ?? 0,
+							state.activeExecution?.attachmentMerge?.hasText,
 						);
 			if (plan.kind === "merge") {
 				// #3374/#4585：并入的消息不新建 outbox。按当前消息的 Hermes 等待时长
@@ -1773,7 +1804,7 @@ export class PostgresConversationExecutionTransactionV1
 					update platform.outbox_items
 					set available_at = ${
 						plan.attachmentWindow === "extend"
-							? transaction`clock_timestamp() + ${mergeWindowMs}::bigint * interval '1 millisecond'`
+							? transaction`least(created_at + ${wecomBatchMaximumWaitMs}::int * interval '1 millisecond', clock_timestamp() + ${mergeWindowMs}::int * interval '1 millisecond')`
 							: transaction`clock_timestamp()`
 					},
 						updated_at = clock_timestamp()
@@ -1825,7 +1856,7 @@ export class PostgresConversationExecutionTransactionV1
 									? transaction`clock_timestamp() + ${mergeWindowMs}::bigint * interval '1 millisecond'`
 									: plan.outboxIntent.occurredAt
 },
-					 ${plan.outboxIntent.occurredAt}, ${plan.outboxIntent.occurredAt})
+					 ${plan.attachmentWindow === "open" ? transaction`clock_timestamp()` : plan.outboxIntent.occurredAt}, ${plan.outboxIntent.occurredAt})
 			`,
 				);
 			await awaitConversationExecutionQueryV1(

@@ -27,6 +27,35 @@ test("Platform Worker typecheck builds dist-backed workspace dependencies throug
 	);
 });
 
+test("deployment image Dockerfiles use the available Alpine OpenSSL revision", async () => {
+	const paths = [
+		"apps/agents-anywhere-adapter/Dockerfile",
+		"apps/enterprise-directory-sync/Dockerfile",
+		"apps/platform-api/Dockerfile",
+		"apps/platform-worker/Dockerfile",
+		"deploy/images/custom-agent-base/Dockerfile",
+	];
+
+	for (const path of paths) {
+		const dockerfile = await readFile(path, "utf8");
+		assert.doesNotMatch(
+			dockerfile,
+			/lib(?:crypto|ssl)3=3\.5\.9-r1/,
+			`${path} must not use the unavailable Alpine 3.5.9-r1 OpenSSL packages`,
+		);
+		assert.match(
+			dockerfile,
+			/libcrypto3=3\.5\.9-r2/,
+			`${path} must pin libcrypto3 to the available Alpine revision`,
+		);
+		assert.match(
+			dockerfile,
+			/libssl3=3\.5\.9-r2/,
+			`${path} must pin libssl3 to the available Alpine revision`,
+		);
+	}
+});
+
 test("deployment images pin every base image by digest", async () => {
 	for (const [service, path] of dockerfiles) {
 		const dockerfile = await readFile(path, "utf8");
@@ -146,6 +175,35 @@ test("injected Platform runtime images discard compile-time metadata", async () 
 			);
 		}
 	}
+});
+
+test("Agents Anywhere adapter deployment discards compile-time metadata", async () => {
+	const dockerfile = await readFile(
+		"apps/agents-anywhere-adapter/Dockerfile",
+		"utf8",
+	);
+	assert.match(
+		dockerfile,
+		/find \/prod\/adapter -type f .+ -delete/,
+		"agents-anywhere-adapter must remove TypeScript declarations from its runtime deployment",
+	);
+	for (const path of [
+		"/prod/adapter/pnpm-lock.yaml",
+		"/prod/adapter/pnpm-workspace.yaml",
+		"/prod/adapter/node_modules/.modules.yaml",
+		"/prod/adapter/node_modules/.package-map.json",
+		"/prod/adapter/node_modules/.pnpm-workspace-state-v1.json",
+	]) {
+		assert.ok(
+			dockerfile.includes(path),
+			`agents-anywhere-adapter must remove ${path} from its runtime deployment`,
+		);
+	}
+	assert.match(
+		dockerfile,
+		/\/prod\/adapter-normalized/,
+		"agents-anywhere-adapter must normalize the copied deployment tree",
+	);
 });
 
 test("RuntimeHost image normalizes post-install global directory timestamps", async () => {

@@ -61,6 +61,11 @@ function fixture() {
 							current = next;
 							return next;
 						},
+						revoke: async (_agentId, expected) => {
+							if (current !== expected) return false;
+							current = null;
+							return true;
+						},
 						audit: async (event) => {
 							if (auditFailure) throw new Error(key);
 							audits.push(event);

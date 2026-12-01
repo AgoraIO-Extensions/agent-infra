@@ -297,6 +297,16 @@ function resolveConnectionInstallation(
 const configuration = (await import(
 	new URL("./configuration.mjs", import.meta.url).href
 )) as DeploymentConfiguration;
+const issueRelayAuthorization: NonNullable<
+	DeploymentConfiguration["relayAuthorizationIssuer"]
+>["issue"] = (source) => {
+	const issuer = configuration.relayAuthorizationIssuer;
+	if (
+		!issuer?.supports(source.serviceId, source.serviceRevision, source.origin)
+	)
+		throw new Error("Relay issuer unavailable");
+	return issuer.issue(source);
+};
 function resolveWorkerCredentials(
 	config: DeploymentConfiguration,
 	keyring: DeploymentConfiguration["workloadInput"]["keyring"],
@@ -578,6 +588,14 @@ const piSessionPlacement = agentWorkloadPlacementFromEnvironmentV1(
 );
 const workloadInput = {
 	...configuredWorkloadInput,
+	...(configuredWorkloadInput.evaluationScoring
+		? {
+				evaluationScoring: {
+					...configuredWorkloadInput.evaluationScoring,
+					issueRelayAuthorization,
+				},
+			}
+		: {}),
 	certificateReconciliationWrites: certificateReconciliationWrites === "true",
 	retainedPvcIdentityWrites: retainedPvcIdentityWrites === "true",
 	policy: {
@@ -1436,18 +1454,7 @@ async function createConversationPrepared(signal: AbortSignal) {
 						? ciphertextStore.readForExecution(
 								binding,
 								executionId,
-								(source) => {
-									const issuer = configuration.relayAuthorizationIssuer;
-									if (
-										!issuer?.supports(
-											source.serviceId,
-											source.serviceRevision,
-											source.origin,
-										)
-									)
-										throw new Error("Relay issuer unavailable");
-									return issuer.issue(source);
-								},
+								issueRelayAuthorization,
 							)
 						: ciphertextStore.read(binding),
 			},

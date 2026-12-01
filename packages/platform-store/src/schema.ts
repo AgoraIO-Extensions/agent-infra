@@ -18,6 +18,7 @@ import {
 	platformFiles,
 	wecomConnections,
 	wecomConversationBusyModes,
+	wecomConversationPredecessors,
 	wecomConversationRotations,
 	wecomReceiptMedia,
 	wecomReceipts,
@@ -50,6 +51,7 @@ import {
 } from "./schema-conversations";
 import {
 	agentPersonalRuntimeBindings,
+	agentRelaySelections,
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
@@ -84,6 +86,7 @@ import { relayKeySubjects, relayKeyVersions } from "./schema-relay-keys";
 
 export {
 	agentPersonalRuntimeBindings,
+	agentRelaySelections,
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
@@ -166,6 +169,7 @@ export {
 	platformFiles,
 	wecomConnections,
 	wecomConversationBusyModes,
+	wecomConversationPredecessors,
 	wecomConversationRotations,
 	wecomReceiptMedia,
 	wecomReceipts,
@@ -324,6 +328,7 @@ export const platformInfrastructureTables = [
 	wecomReceiptMedia,
 	wecomConnections,
 	wecomConversationRotations,
+	wecomConversationPredecessors,
 	wecomConversationBusyModes,
 	wecomSetupSessions,
 	platformFiles,
@@ -341,6 +346,7 @@ export const platformInfrastructureTables = [
 	workspaceSnapshotBindings,
 	workspaceSnapshotUploadAdmissions,
 	agentPersonalRuntimeBindings,
+	agentRelaySelections,
 	runtimeTargetRegistrations,
 	personalRelaySelections,
 	externalServiceQueries,

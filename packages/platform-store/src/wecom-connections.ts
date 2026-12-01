@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { WecomConnectionFenceV1 } from "@agent-infra/platform-core";
 import postgres from "./observed-postgres.js";
+import { wecomContentOpen } from "./wecom-channel.js";
 export interface WecomConnectionClaimV1 extends WecomConnectionFenceV1 {
 	readonly agentId: string;
 	readonly bindingReference: string;
@@ -46,13 +47,28 @@ export class PostgresWecomConnectionsV1 {
 			? { ...input, fence: Number(row.fence), leaseUntil: row.lease_until }
 			: null;
 	}
-	async current(claim: WecomConnectionClaimV1): Promise<boolean> {
-		const rows = await this.#sql`
+	async current(
+		claim: WecomConnectionClaimV1,
+		pendingReceiptId?: string,
+	): Promise<boolean> {
+		const sql = this.#sql;
+		const rows = await sql`
    select 1 from platform.wecom_connections w join platform.agents a on a.id=w.agent_id
    join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
    where w.bot_id=${claim.botId} and w.agent_id=${claim.agentId} and w.binding_reference=${claim.bindingReference} and w.holder_id=${claim.holderId} and w.fence=${claim.fence} and w.lease_until>clock_timestamp()
    and w.status in ('verifying','connected','disconnected')
-   and ${admissible(this.#sql, claim)}`;
+   and ${admissible(sql, claim)}
+   ${
+			pendingReceiptId === undefined
+				? sql``
+				: sql`and exists (
+     select 1 from platform.wecom_receipts r where r.id=${pendingReceiptId} and r.delivery_status='pending'
+       and r.acceptance_status='accepted' and r.stream_status='open' and r.expires_at>clock_timestamp()
+       and r.connection_bot_id=w.bot_id and r.connection_fence=w.fence
+       and r.authorization_revision=a.authorization_revision and r.channel_revision=c.configuration->>'channelRevision'
+       and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
+       and ${wecomContentOpen(sql)})`
+}`;
 		return rows.length === 1;
 	}
 	async renew(claim: WecomConnectionClaimV1): Promise<boolean> {

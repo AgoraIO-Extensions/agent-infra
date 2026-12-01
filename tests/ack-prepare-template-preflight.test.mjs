@@ -400,6 +400,14 @@ test("explicit 4405 trial prepares only the approved ECI Codex SDK job", async (
 		namespaceUid: undefined,
 	});
 	const trusted = await f.save(join(f.root, "trusted-target.json"), context);
+	const cacheReceipt = await f.save(join(f.root, "image-cache.ready.json"), {
+		schemaVersion: 1,
+		kind: "ack-image-cache",
+		status: "ready",
+		sourceSha,
+		platform: "linux/amd64",
+		caches: [{ id: "imc-trial", images: [job.imageReference] }],
+	});
 	const run = () =>
 		prepareTemplatePreflight(
 			f.list,
@@ -411,10 +419,13 @@ test("explicit 4405 trial prepares only the approved ECI Codex SDK job", async (
 			context.namespace,
 			bootstrap,
 			{ trustedTrialTarget: trusted },
+			undefined,
+			cacheReceipt,
 		);
 	const files = await run();
 	assert.equal(files.length, 1);
 	assert.equal(JSON.parse(await readFile(files[0])).transport, "paseo-sdk-pod");
+	assert.equal(JSON.parse(await readFile(files[0])).imageCacheId, "imc-trial");
 	await f.save(trusted, { ...context, namespaceUid: "other-uid" });
 	await assert.rejects(run(), /PREFLIGHT_TARGET_INVALID/u);
 	await f.save(trusted, context);

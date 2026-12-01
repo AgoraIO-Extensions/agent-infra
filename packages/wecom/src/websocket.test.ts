@@ -3,6 +3,7 @@ import { once } from "node:events";
 import type { WecomMessageV1 } from "@agent-infra/platform-core";
 import { afterEach, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
+import type { WecomActiveResultEvidenceReaderV1 } from "./active-result.js";
 import {
 	createWecomWebSocketV1,
 	type WecomWebSocketMediaInputV1,
@@ -15,6 +16,7 @@ afterEach(async () => {
 async function setup(
 	options: {
 		readonly instance?: string;
+		readonly readActiveResultEvidence?: WecomActiveResultEvidenceReaderV1;
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
 		readonly isLocallyCurrent?: () => boolean;
@@ -37,6 +39,7 @@ async function setup(
 			secret: "fixture-secret",
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
+		readActiveResultEvidence: options.readActiveResultEvidence,
 		isCurrent: async () => current,
 		receive: async (message) => {
 			messages.push(message);
@@ -446,6 +449,44 @@ it("acknowledges on the message stream first and finishes the same stream with t
 	});
 	expect(second?.body.stream.id).toBe(first?.body.stream.id);
 });
+it("updates queued notices on the original stream and drops a frame when /new closes its receipt", async () => {
+	const s = await setup();
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0];
+	if (!message) throw new Error("Missing admitted message");
+	const route = { scope: message, replyHandle: message.replyHandle };
+	const frames: { id: string; content: string }[] = [];
+	s.socket.on("message", (data) => {
+		const frame = JSON.parse(data.toString());
+		if (frame.cmd !== "aibot_respond_msg") return;
+		frames.push(frame.body.stream);
+		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
+	});
+	expect(
+		await s.adapter.acknowledge({
+			...route,
+			text: "queued",
+			prepare: async () => true,
+		}),
+	).toBe("sent");
+	expect(
+		await s.adapter.updateNotice({
+			...route,
+			text: "stopping",
+			prepare: async () => true,
+		}),
+	).toBe("sent");
+	const stale = s.adapter.updateNotice({
+		...route,
+		text: "started",
+		prepare: async () => false,
+	});
+	expect(await stale).toBe("failed");
+	expect(frames.map((frame) => frame.content)).toEqual(["queued", "stopping"]);
+	expect(frames[0]?.id).toBe(frames[1]?.id);
+});
 it("does not acknowledge a stream whose final reply has started", async () => {
 	const s = await setup();
 	await s.authenticate();
@@ -650,40 +691,93 @@ it("adds a zero-width change when the final text matches the processing acknowle
 		{ content: "已收到，正在处理…\u200b", finish: true },
 	]);
 });
-it("keeps final and control replies outside the 85 progress frame budget", async () => {
-	let instant = Date.now();
-	const s = await setup({ now: () => new Date(instant) });
-	await s.authenticate();
-	s.push();
-	await expect.poll(() => s.messages.length).toBe(1);
-	const message = s.messages[0];
-	if (!message) throw new Error("Missing admitted message");
-	const frames: boolean[] = [];
-	s.socket.on("message", (data) => {
-		const frame = JSON.parse(data.toString());
-		if (frame.cmd !== "aibot_respond_msg") return;
-		frames.push(frame.body.stream.finish);
-		s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
-	});
-	const route = { scope: message, replyHandle: message.replyHandle };
-	await s.adapter.acknowledge({ ...route, text: "processing" });
-	for (let index = 0; index < 85; index++) {
-		instant += 3_000;
-		await s.adapter.sender.update({
-			...route,
-			text: `progress ${index}`,
-			prepare: async () => true,
-		});
-		await expect.poll(() => frames.length, { interval: 1 }).toBe(index + 2);
-	}
-	instant += 3_000;
-	const prepare = vi.fn(async () => true);
-	await s.adapter.sender.update({ ...route, text: "progress 86", prepare });
-	expect(await s.adapter.sender.send({ ...route, text: "final" })).toBe("sent");
-	expect(prepare).not.toHaveBeenCalled();
-	expect(frames).toHaveLength(87);
-	expect(frames.at(-1)).toBe(true);
-}, 15_000);
+// Hermes ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea 的原始输入与逐帧对照：
+// https://github.com/AgoraIO-Extensions/agent-infra/issues/4586#issuecomment-7250493115
+const cumulative: string[] = [];
+let answer = "累计 ";
+for (let n = 1; n <= 86; n++) {
+	answer += `第${n}段🙂`;
+	cumulative.push(answer);
+}
+const utf8Boundary = `${"中".repeat(6_824)}🙂xxxx`;
+function streamTrace(name: string, progress: string[], final: string) {
+	return {
+		name,
+		requestId: `trace-${name}`,
+		steps: [
+			...progress.map((text) => ({ kind: "progress", text })),
+			{ kind: "final", text: final },
+		],
+	};
+}
+const streamTraces = [
+	streamTrace("budget-86", cumulative, answer),
+	streamTrace("utf8-20480", [utf8Boundary], utf8Boundary),
+];
+it("reproduces the pinned Hermes trace input SHA-256", () => {
+	const input = `${JSON.stringify({ cases: streamTraces }, null, 2)}\n`;
+	expect(createHash("sha256").update(input).digest("hex")).toBe(
+		"4f872e5005223e0ac3177d61c73658b20bf6e1406f76ec7554c0cde3f79640ef",
+	);
+});
+it.each(streamTraces)(
+	"replays the pinned Hermes $name stream and final",
+	async (trace) => {
+		let instant = Date.UTC(2026, 0, 1);
+		const s = await setup({ now: () => new Date(instant) });
+		await s.authenticate();
+		s.push({}, trace.requestId);
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0];
+		if (!message) throw new Error("Missing admitted message");
+		const route = { scope: message, replyHandle: message.replyHandle };
+		const id = JSON.parse(message.replyHandle).websocket.streamId;
+		const frames = provider(s.socket);
+		const control = "processing";
+		expect(await s.adapter.acknowledge({ ...route, text: control })).toBe(
+			"sent",
+		);
+		// Hermes emits the full boundary progress. The Adapter reserves three UTF-8
+		// bytes there for a possible zero-width final suffix.
+		const expectedProgress =
+			trace.name === "budget-86"
+				? cumulative.slice(0, 85)
+				: [`${"中".repeat(6_824)}🙂x`];
+		const prepare = vi.fn(async () => true);
+		for (const [index, step] of trace.steps.entries()) {
+			instant += 3_000;
+			if (step.kind === "final") {
+				expect(await s.adapter.sender.send({ ...route, text: step.text })).toBe(
+					"sent",
+				);
+			} else {
+				await s.adapter.sender.update({ ...route, text: step.text, prepare });
+				if (index < expectedProgress.length) {
+					await expect
+						.poll(() => frames.length, { interval: 1 })
+						.toBe(index + 2);
+				}
+			}
+		}
+		expect(prepare).toHaveBeenCalledTimes(expectedProgress.length);
+		expect(frames.map((frame) => [frame.cmd, frame.headers.req_id])).toEqual(
+			Array.from({ length: expectedProgress.length + 2 }, () => [
+				"aibot_respond_msg",
+				trace.requestId,
+			]),
+		);
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			{ id, content: control, finish: false },
+			...expectedProgress.map((content) => ({ id, content, finish: false })),
+			{
+				id,
+				content: trace.name === "budget-86" ? answer : utf8Boundary,
+				finish: true,
+			},
+		]);
+	},
+	15_000,
+);
 it.each([
 	{ tail: "ab", progressTail: "ab", finalTail: "ab\u200b" },
 	{ tail: "中", progressTail: "", finalTail: "中" },
@@ -1763,3 +1857,237 @@ it("keeps the reply lifetime from arrival while a frame waits for its session sl
 		expiresAt: new Date(arrivedAt + 540_000).toISOString(),
 	});
 });
+
+it("sends the active final and authorized media to the original group after its stream expires", async () => {
+	let instant = Date.parse("2026-01-01");
+	let filesAllowed = false;
+	const s = await setup({
+		now: () => new Date(instant),
+		readActiveResultEvidence: async (target) => ({
+			...target,
+			channelRevision: "rev1",
+			scope: {
+				agentId: "agent-1",
+				bindingReference: "binding-1",
+				kind: "wecom_bot",
+				senderId: "sender-1",
+				peerId: "group-1",
+				conversationType: "group",
+				threadId: null,
+			},
+			status: target.kind === "text" || filesAllowed ? "available" : "unknown",
+			evidenceReference: "fixture-record",
+			verifiedAt: "2025-12-01",
+			validUntil: "2026-02-01",
+			maxBytes: 20480,
+			perMinute: 30,
+			perHour: 1000,
+		}),
+	});
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const message = s.messages[0]!;
+	const input = {
+		scope: message,
+		replyHandle: message.replyHandle,
+		text: "final",
+		revalidate: async () => true,
+	};
+	instant += 600000;
+	s.push({ chatid: "group-2", msgid: "new-event" }, "new-request");
+	await expect.poll(() => s.messages.length).toBe(2);
+	const frames = provider(s.socket);
+	expect(await s.adapter.sender.send(input)).toBe("expired_unaccepted");
+	expect(
+		await s.adapter.sender.send({ ...input, activeChannelRevision: "old" }),
+	).toBe("failed");
+	expect(
+		await s.adapter.sender.send({
+			...input,
+			scope: s.messages[1]!,
+			activeChannelRevision: "rev1",
+		}),
+	).toBe("failed");
+	expect(
+		await s.adapter.sender.send({ ...input, activeChannelRevision: "rev1" }),
+	).toBe("sent");
+	const file = mediaInput(
+		message,
+		{ name: "result.pdf", kind: "file", bytes: fileBytes(64) },
+		{ activeChannelRevision: "rev1" },
+	);
+	expect(await s.adapter.sender.sendMedia(file)).toBe("failed");
+	filesAllowed = true;
+	expect(
+		await s.adapter.sender.planMedia({
+			...input,
+			activeChannelRevision: "rev1",
+			files: [file.file],
+		}),
+	).toEqual(["send"]);
+	expect(await s.adapter.sender.sendMedia(file)).toBe("sent");
+	const sent = frames.filter((f) => f.cmd === "aibot_send_msg");
+	expect(sent.map((f) => f.body)).toEqual([
+		{ chatid: "group-1", msgtype: "markdown", markdown: { content: "final" } },
+		{
+			chatid: "group-1",
+			msgtype: "file",
+			file: { media_id: "SENTINEL-MEDIA-ID" },
+		},
+	]);
+	expect(sent.map((f) => f.headers.req_id)).not.toContain("request-1");
+	expect(sent.map((f) => f.headers.req_id)).not.toContain("new-request");
+	s.revoke();
+	expect(
+		await s.adapter.sender.send({ ...input, activeChannelRevision: "rev1" }),
+	).toBe("failed");
+});
+it.each([
+	[1, 1000],
+	[30, 1],
+])(
+	"keeps one active text slot when files have a higher limit (%i/min, %i/hour)",
+	async (perMinute, perHour) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 20480,
+				perMinute: target.kind === "text" ? perMinute : 30,
+				perHour: target.kind === "text" ? perHour : 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0]!;
+		const frames = provider(s.socket);
+		const file = mediaInput(message, {
+			name: "answer.pdf",
+			kind: "file",
+			bytes: fileBytes(64),
+		});
+		const input = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			activeChannelRevision: "rev1",
+		};
+		const plans = await s.adapter.sender.planMedia({
+			...input,
+			files: [file.file],
+		});
+		const outcome = await s.adapter.sender.send({
+			...input,
+			text: "final",
+			revalidate: async () => true,
+		});
+		expect({
+			plans,
+			outcome,
+			sends: frames.filter((frame) => frame.cmd === "aibot_send_msg").length,
+		}).toEqual({ plans: ["rate_limited"], outcome: "sent", sends: 1 });
+	},
+);
+it.each(["withdrawn", "rejected"] as const)(
+	"returns unused media slots after the active text is %s",
+	async (failure) => {
+		let available = true;
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: available ? "available" : "unknown",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 20480,
+				perMinute: 3,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push();
+		s.push({ msgid: "another" }, "another-request");
+		await expect.poll(() => s.messages.length).toBe(2);
+		const [first, next] = s.messages as [WecomMessageV1, WecomMessageV1];
+		const frames = provider(s.socket, () => ({ errcode: 45009 }));
+		const file = mediaInput(first, {
+			name: "answer.pdf",
+			kind: "file",
+			bytes: fileBytes(64),
+		}).file;
+		const plan = (scope: WecomMessageV1) =>
+			s.adapter.sender.planMedia({
+				scope,
+				replyHandle: scope.replyHandle,
+				activeChannelRevision: "rev1",
+				files: [file, file],
+			});
+		expect(await plan(first)).toEqual(["send", "send"]);
+		available = failure !== "withdrawn";
+		expect(
+			await s.adapter.sender.send({
+				scope: first,
+				replyHandle: first.replyHandle,
+				activeChannelRevision: "rev1",
+				text: "final",
+				revalidate: async () => true,
+			}),
+		).toBe("failed");
+		expect(
+			frames.filter((frame) => frame.cmd === "aibot_send_msg"),
+		).toHaveLength(failure === "withdrawn" ? 0 : 1);
+		available = true;
+		expect(await plan(next)).toEqual([
+			"send",
+			failure === "withdrawn" ? "send" : "rate_limited",
+		]);
+	},
+);
+it.each([
+	[6000, "unknown"],
+	[45009, "failed"],
+	[null, "unknown"],
+] as const)(
+	"records active ACK %s using only its dedicated request",
+	async (errcode, result) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 1024,
+				perMinute: 30,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push({ chattype: "single" });
+		await expect.poll(() => s.messages.length).toBe(1);
+		const message = s.messages[0]!;
+		const frames = provider(s.socket, (frame) => {
+			if (frame.cmd === "aibot_send_msg" && errcode === null) {
+				s.socket.terminate();
+				return null;
+			}
+			return { errcode };
+		});
+		expect(
+			await s.adapter.sender.send({
+				scope: message,
+				replyHandle: message.replyHandle,
+				text: "final",
+				activeChannelRevision: "rev1",
+				revalidate: async () => true,
+			}),
+		).toBe(result);
+		const calls = frames.filter((f) => f.cmd === "aibot_send_msg");
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.body.chatid).toBe("sender-1");
+	},
+);

@@ -4,15 +4,17 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "prepare-preview-images.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
 // changes rerun the head's latest CI run through ci-waiver.yml instead.
-const CI_PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened"];
+const CI_PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited", "ready_for_review"];
 const CI_NOT_WAIVED = "needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true'";
 const CI_JOB_CONDITIONS = {
   "ci-exemption": undefined,
+  "pr-gate": "${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}",
+  "secret-scan": "github.event_name == 'push' || github.base_ref == 'main'",
   "changes": "${{ always() && !cancelled() }}",
   "prepare-web-browser": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' && needs.changes.outputs.web == 'true' && needs.ci-exemption.outputs.linux == 'ack-eci' }}",
   "web-tests": "${{ !cancelled() && needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip != 'true' && needs.changes.result == 'success' && needs.changes.outputs.source == 'true' && needs.changes.outputs.web == 'true' && (needs.ci-exemption.outputs.linux != 'ack-eci' || needs.prepare-web-browser.result == 'success') }}",
@@ -52,6 +54,21 @@ const MIRROR_COPY_STEP = {
     MIRROR_REGISTRY_PASSWORD: "${{ secrets.MIRROR_REGISTRY_PASSWORD }}",
     MIRROR_SOURCE_PREFIXES: "${{ secrets.MIRROR_SOURCE_PREFIXES }}",
   },
+};
+
+const PREVIEW_ENSURE_STEP = {
+  name: "Ensure admitted p1 images", id: "ensure",
+  env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}"},
+  run: 'set -euo pipefail\nnode deploy/release/image-mirror.ts ensure-preview "$RUNNER_TEMP/mirror-receipt.json"\necho "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"\n',
+};
+const PREVIEW_CLEANUP_STEP = {
+  name: "Clean destroyed p1 image repositories",
+  env: {
+    DESTROY_ATTEMPT: "${{ needs.apply.outputs.attempt }}", MIRROR_REPOSITORY_PREFIX: MIRROR_COPY_STEP.env.MIRROR_REPOSITORY_PREFIX,
+    PREVIEW_CLEANUP_IMAGES: "${{ needs.apply.outputs.cleanup_images }}",
+    MIRROR_REGISTRY_USERNAME: MIRROR_COPY_STEP.env.MIRROR_REGISTRY_USERNAME, MIRROR_REGISTRY_PASSWORD: MIRROR_COPY_STEP.env.MIRROR_REGISTRY_PASSWORD,
+  },
+  run: 'set -euo pipefail\nif [[ "$DESTROY_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then\n  echo "The destroy target must be rechecked in this writer attempt." >&2\n  exit 1\nfi\nexec node deploy/release/preview-registry-cleanup.ts\n',
 };
 
 function sameObject(actual, expected) {
@@ -123,16 +140,12 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
       continue;
     }
     if (MIRROR_SECRETS.includes(secret)) {
-      if (
-        workflowName !== "mirror-images.yml" ||
-        jobName !== "mirror" ||
-        step.name !== MIRROR_COPY_STEP.name ||
-        step.run !== MIRROR_COPY_STEP.run ||
-        !sameObject(step.env, MIRROR_COPY_STEP.env) ||
-        occurrences !== 1
-      ) {
+      const fixedStep = workflowName === "mirror-images.yml" && jobName === "mirror" ? MIRROR_COPY_STEP
+        : workflowName === "preview-writer.yml" && jobName === "ensure_images" ? PREVIEW_ENSURE_STEP
+        : workflowName === "preview-writer.yml" && jobName === "cleanup_images" ? PREVIEW_CLEANUP_STEP : undefined;
+      if (!fixedStep || !isDeepStrictEqual(step, fixedStep) || occurrences !== 1) {
         errors.push(
-          `${workflowName}/${jobName}: ${secret} is allowed only in the fixed registry copy step`,
+          `${workflowName}/${jobName}: ${secret} is allowed only in fixed registry steps`,
         );
       }
       continue;
@@ -146,7 +159,7 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
 const DEPLOY_RUNNER = "agent-infra-deploy";
 const DEPLOY_JOB_PERMISSIONS = {contents: "read", actions: "read", "id-token": "write"};
 const DEPLOY_ADMISSION = "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'";
-const DEPLOY_APPLY_ADMISSION = "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))";
+const DEPLOY_APPLY_ADMISSION = "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apply == 'true' && ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) && (needs.approve.result == 'success' || (needs.approve.result == 'skipped' && needs.plan.outputs.approval_required == 'false'))";
 const DEPLOY_INPUT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   DEPLOY_VERSION: "${{ inputs.version }}",
@@ -183,10 +196,10 @@ const DEPLOY_STEPS = {
   }, deployReceiptStep("apply")],
 };
 
-function validatePreviewDeployment(errors, preview) {
+function validatePreviewDeployment(errors, preview, writer) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
-  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success') || " +
-    (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped'))";
+  const preparedCommand = (requireConfirmation) => "((inputs.command == 'deploy' && needs.prepare.result == 'success' && needs.candidate.result == 'success') || " +
+    (requireConfirmation ? "(((inputs.command == 'destroy' && inputs.confirm_slot == 'p1') || inputs.command == 'accept')" : "((inputs.command == 'destroy' || inputs.command == 'accept')") + " && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped'))";
   const enabled = "(inputs.slot || 'p1') == 'p1'";
   const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
   const oidcEnv = {KUBERNETES_OIDC_AUDIENCE: DEPLOY_INPUT_ENV.KUBERNETES_OIDC_AUDIENCE};
@@ -206,9 +219,15 @@ function validatePreviewDeployment(errors, preview) {
   const {jobs, ...schedule} = preview ?? {};
   if (!isDeepStrictEqual(schedule, {name: "Deploy preview", "run-name": "deploy-preview | ${{ inputs.slot || 'p1' }} | ${{ inputs.command }}",
     on: {workflow_dispatch: {inputs}}, permissions: {}, concurrency: {
-      group: "${{ inputs.command == 'status' && format('status-preview-{0}-{1}', inputs.slot || 'p1', github.run_id) || format('deploy-preview-{0}', inputs.slot || 'p1') }}", "cancel-in-progress": false,
+      group: "${{ github.ref == 'refs/heads/main' && inputs.command != 'status' && format('deploy-preview-{0}', inputs.slot || 'p1') || format('status-preview-{0}', github.run_id) }}",
+      "cancel-in-progress": false,
     }}) ||
-    Object.keys(jobs ?? {}).sort().join() !== "apply,prepare,publish_inputs,status,unavailable")
+    Object.keys(jobs ?? {}).sort().join() !== "candidate,prepare,status,unavailable,write" ||
+    !isDeepStrictEqual(jobs?.write, {
+      needs: ["prepare", "candidate"], if: canWrite + preparedCommand(false),
+      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
+    }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}}}}) ||
+    !isDeepStrictEqual(writer?.permissions, {}) || Object.keys(writer?.jobs ?? {}).sort().join() !== "apply,cleanup_images,ensure_images,publish_inputs")
     errors.push("Preview status needs an independent read queue and explicit p1 writes must share one queue");
   if (!isDeepStrictEqual(jobs?.unavailable, {
     if: guarded + " && (inputs.slot || 'p1') != 'p1' && inputs.command != 'status'", "runs-on": "ubuntu-24.04", permissions: {},
@@ -235,18 +254,41 @@ function validatePreviewDeployment(errors, preview) {
         with: {name: "preview-release-${{ github.run_attempt }}", path: "${{ runner.temp }}/preview-release.json", "if-no-files-found": "error"}},
     ],
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
-  if (!isDeepStrictEqual(jobs?.publish_inputs, {
-    needs: "prepare", if: canWrite + preparedCommand(false), "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
+  if (!isDeepStrictEqual(writer?.jobs?.publish_inputs, {
+    if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}"},
     steps: [...kubectlSetup, {name: "Publish p1 inputs", id: "publish", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
   })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
-  if (!isDeepStrictEqual(jobs?.apply, {
-    needs: ["prepare", "publish_inputs"], if: canWrite + "needs.publish_inputs.result == 'success' && " + preparedCommand(true),
+  const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && (github.event.inputs.slot || 'p1') == 'p1'";
+  const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
+  if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {
+    ...registryJob, if: writerGuard + " && github.event.inputs.command == 'deploy'", "timeout-minutes": 90, permissions: {packages: "read"},
+    outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install mirror tools", run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
+  }) || !isDeepStrictEqual(writer?.jobs?.cleanup_images, {
+    ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1' && !cancelled() && needs.apply.result == 'success'",
+    "timeout-minutes": 30, permissions: {}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, PREVIEW_CLEANUP_STEP],
+  })) errors.push("Preview registry jobs must use the p1 queue, admitted images and the confirmed destroy result");
+  if (!isDeepStrictEqual(writer?.jobs?.apply, {
+    needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'accept' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == 'p1'))",
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
-    steps: [...deploySetupSteps, {name: "Apply p1 command", env: {
+    outputs: {attempt: "${{ steps.apply.outputs.attempt }}", cleanup_images: "${{ steps.apply.outputs.cleanup_images }}"},
+    steps: [...deploySetupSteps, {
+      name: "Record p1 destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
+      env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}"},
+      run: "exec node deploy/ack/preview-deploy.ts plan-destroy",
+    }, {
+      name: "Upload p1 destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
+      uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+      with: {name: "preview-destroy-target", path: "${{ runner.temp }}/preview-destroy-target.json", "if-no-files-found": "error"},
+    }, {name: "Apply p1 command", id: "apply", env: {
+      ENSURED_ATTEMPT: "${{ needs.ensure_images.outputs.attempt }}",
       GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
-      PREVIEW_RELEASE: "${{ needs.prepare.outputs.release }}",
-    }, run: "exec node deploy/ack/preview-deploy.ts"}],
+      PREVIEW_RELEASE: "${{ inputs.release }}",
+    }, run: [
+      "set -euo pipefail", `if [[ "\${{ github.event.inputs.command == 'deploy' }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then`,
+      '  echo "Rerun all jobs to ensure p1 images in this writer attempt." >&2', "  exit 1", "fi", "node deploy/ack/preview-deploy.ts",
+      'echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"', "",
+    ].join("\n")}],
   })) errors.push("Preview apply requires trusted inputs, explicit destroy confirmation and the preview identity");
 }
 
@@ -256,11 +298,12 @@ function validateDeployProduction(errors, workflows) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
       const previewWorkflow = name === "deploy-preview.yml";
-      const previewJob = previewWorkflow && ["status", "publish_inputs", "apply"].includes(jobName);
+      const writer = name === "preview-writer.yml";
+      const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName));
       const environment = job.environment?.name ?? job.environment;
-      if (environment === "preview" && !(previewWorkflow && ["status", "apply"].includes(jobName)))
+      if (environment === "preview" && !((previewWorkflow && jobName === "status") || (writer && jobName === "apply")))
         errors.push(`${name}/${jobName}: only p1 status and apply may use the preview Environment`);
-      if (environment === "preview-inputs" && !(previewWorkflow && jobName === "publish_inputs"))
+      if (environment === "preview-inputs" && !(writer && jobName === "publish_inputs"))
         errors.push(`${name}/${jobName}: only the p1 inputs publisher may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
@@ -270,7 +313,7 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
     }
   }
-  validatePreviewDeployment(errors, workflows["deploy-preview.yml"]);
+  validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};
   const inputs = deploy?.on?.workflow_dispatch?.inputs ?? {};
@@ -285,17 +328,21 @@ function validateDeployProduction(errors, workflows) {
       Object.keys(inputs).sort().join() !== "command,helm_commit,revision,version" ||
       JSON.stringify(inputs.command?.options) !== JSON.stringify(["status", "diff", "deploy", "verify", "accept", "rollback"]) ||
       !sameObject(deploy?.permissions, {}) ||
-      !sameObject(deploy?.concurrency, {group: "deploy-production", "cancel-in-progress": false}) ||
-      Object.keys(jobs).sort().join() !== "apply,approve,plan" ||
+      !sameObject(deploy?.concurrency, {
+        group: "${{ github.ref == 'refs/heads/main' && (inputs.command == 'deploy' || inputs.command == 'rollback' || inputs.command == 'accept') && 'deploy-production' || format('read-production-{0}', github.run_id) }}",
+        "cancel-in-progress": false,
+      }) ||
+      Object.values(jobs).some(job => job.concurrency !== undefined) ||
+      Object.keys(jobs).sort().join() !== "apply,approve,candidate,plan" ||
       jobs.plan?.if !== DEPLOY_ADMISSION ||
       !deployJobValid(jobs.plan, "plan") ||
-      jobs.approve?.needs !== "plan" ||
-      jobs.approve?.if !== "needs.plan.outputs.approval_required == 'true'" ||
+      JSON.stringify(jobs.approve?.needs) !== JSON.stringify(["plan", "candidate"]) ||
+      jobs.approve?.if !== "!cancelled() && needs.plan.result == 'success' && ((inputs.command == 'deploy' && needs.candidate.result == 'success') || (inputs.command == 'rollback' && needs.candidate.result == 'skipped')) && needs.plan.outputs.approval_required == 'true'" ||
       jobs.approve?.["runs-on"] !== "ubuntu-24.04" ||
       jobs.approve?.environment !== "production-approval" ||
       !sameObject(jobs.approve?.permissions, {}) ||
       (jobs.approve?.steps ?? []).some((step) => step.uses) ||
-      JSON.stringify(jobs.apply?.needs) !== JSON.stringify(["plan", "approve"]) ||
+      JSON.stringify(jobs.apply?.needs) !== JSON.stringify(["plan", "candidate", "approve"]) ||
       jobs.apply?.if?.replace(/\s+/gu, " ").trim() !== DEPLOY_APPLY_ADMISSION ||
       !deployJobValid(jobs.apply, "apply"))
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
@@ -394,6 +441,27 @@ export function validateWorkflowDocuments(workflows) {
       !issue?.steps?.some((step) => step.run === "node .github/scripts/pr-gates.mjs issue" &&
         sameObject(step.env, {GITHUB_TOKEN: "${{ github.token }}"}))) {
     errors.push("PR Gates must use the Issue Gate job only");
+  }
+  const summary = ci?.jobs?.["pr-gate"];
+  const daily = workflows["daily-gate.yml"];
+  const candidate = workflows["release-admission.yml"]?.jobs?.candidate;
+  if (summary?.name !== "PR Gate" || !isDeepStrictEqual(summary?.needs, ["ci", "workload-kind", "changes", "ci-exemption", "secret-scan"]) ||
+      ci?.jobs?.["secret-scan"]?.uses !== "./.github/workflows/secret-scan.yml" ||
+      !sameObject(summary?.permissions, {contents: "read", issues: "read", "pull-requests": "read"}) ||
+      summary?.steps[0]?.with?.ref !== "${{ github.event.repository.default_branch }}" ||
+      !daily?.on?.schedule || !daily?.on?.workflow_dispatch ||
+      daily?.jobs?.gate?.permissions || !sameObject(daily?.permissions, {contents: "read"}) ||
+      !daily?.jobs?.gate?.steps?.some(step => step.run?.includes('git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"')) ||
+      candidate?.steps?.[0]?.with?.ref !== "${{ github.sha }}" ||
+      candidate?.steps?.[0]?.with?.["persist-credentials"] !== false ||
+      !sameObject(candidate?.permissions, {actions: "write", contents: "read", "pull-requests": "read", checks: "read"}) ||
+      !candidate?.steps?.some(step => step.run === "node deploy/release/release-candidate.mjs"))
+    errors.push("PR and Daily Gates and release admission must validate the selected source from trusted main");
+  for (const [name, origin, target] of [["deploy-production.yml", "plan", "production"], ["deploy-preview.yml", "prepare", "${{ inputs.slot || 'p1' }}"]]) {
+    const gate = workflows[name]?.jobs?.candidate;
+    if (gate?.uses !== "./.github/workflows/release-admission.yml" || gate?.needs !== origin ||
+        gate?.with?.target !== target || gate?.with?.release !== "${{ needs." + origin + ".outputs.release }}")
+      errors.push(name + ": release writes require admission for the resolved release");
   }
   const autoMerge = workflows["auto-merge.yml"];
   const enrollment = autoMerge?.jobs?.enroll;
@@ -521,6 +589,7 @@ export function validateWorkflowDocuments(workflows) {
       mirrorJobs.mirror?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow.id == github.event.workflow_run.workflow_id && (github.event.workflow.path == '.github/workflows/publish-images.yml' || (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))" ||
       mirrorJobs.mirror?.["runs-on"] !== "agent-infra-mirror" ||
       mirrorJobs.mirror?.environment !== "internal-registry-mirror" ||
+      !sameObject(mirrorJobs.mirror?.concurrency, {group: "${{ (github.event.workflow.path == '.github/workflows/prepare-preview-images.yml' || inputs.publish_run_id != '') && 'registry-preview-p1' || format('registry-publication-{0}', github.run_id) }}", queue: "max", "cancel-in-progress": false}) ||
       !sameObject(mirrorJobs.mirror?.permissions, {contents: "read", actions: "read", packages: "read"}) ||
       mirrorPlan?.run !== 'node deploy/release/image-mirror.ts plan "$RUNNER_TEMP/mirror-plan.json"' ||
       referencedSecrets(mirrorPlan).length ||

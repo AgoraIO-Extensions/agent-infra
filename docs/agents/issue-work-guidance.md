@@ -81,3 +81,6 @@ GitHub、当前 branch/worktree 和最新 main，再完成两次交叉确认：
 正文 `Agent` 与标签一致并保留 `Agent-Session-ID`；处理其他 Agent 创建的 Issue 保留原来源，并按
 [工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接) 写交接评论。
 优先级按实际开发顺序设置，标签不替代依赖和权限判断。
+
+共享环境排队时，负责 lane 在依赖该环境的 AC 记录候选 SHA、运行链接和可继续执行的条件，
+继续推进本 MAP 的其余子 Issue。验收采用该 lane 的独立业务回执。

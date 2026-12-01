@@ -22,8 +22,8 @@ vi.mock("../../pilot/generated-v2/sdk.gen.js", () => ({
 	revokePersonalRelayKeyV2: api.revoke,
 }));
 
-vi.mock("./personal-relay-authorization-section.js", () => ({
-	PersonalRelayAuthorizationSection: () => null,
+vi.mock("../relay-authorization-section.js", () => ({
+	RelayAuthorizationSection: () => null,
 }));
 
 import { PersonalRelayKeyScreen } from "./personal-relay-key-screen";

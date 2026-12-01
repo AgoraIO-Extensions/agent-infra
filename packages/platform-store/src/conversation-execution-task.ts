@@ -259,7 +259,7 @@ export async function submitConversationTask(
 	readDisplayName?: RequestedModelDisplayNameResolverV1,
 	evaluationPolicy?: EvaluationCurrentPolicyReaderV1,
 	sessionSandboxReserves?: SessionSandboxReserveConfigurationV1,
-	relayDirectory?: import("./personal-relay-selection.js").PersonalRelayDirectoryReader,
+	relayDirectory?: import("./personal-relay-selection.js").RelayDirectoryReader,
 ): ReturnType<ConversationTaskAdmissionTransactionPortV1["submitTask"]> {
 	const authority = parseAuthority(request.authority);
 	const principal = authority.taskBoundary?.principal;

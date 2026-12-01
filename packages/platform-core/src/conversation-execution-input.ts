@@ -9,6 +9,7 @@ import type {
 	ConversationWithdrawCommandV1,
 	CreateConversationCommandV1,
 } from "./conversation-execution-types.js";
+import { isBoundWecomChannelV1 } from "./conversation-execution-types.js";
 import {
 	idempotencyKeyPattern,
 	invalidInput,
@@ -345,10 +346,10 @@ export function parseAuthority(
 		!isText(values.channelId) ||
 		!isText(values.authorizationRevision) ||
 		typeof values.supportsSupplementaryInstruction !== "boolean" ||
-		// #3374：附件合并窗口只属于企微智能机器人渠道。
+		// 入站批次只对已绑定的企微渠道启用。
 		(values.attachmentMergeWindow !== undefined &&
 			(values.attachmentMergeWindow !== true ||
-				!values.channelId.startsWith("wecom_bot:")))
+				!isBoundWecomChannelV1(values.channelId)))
 	) {
 		invalidInput();
 	}

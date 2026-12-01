@@ -11,8 +11,13 @@ import type {
 	ConversationRegenerationWritePlanV1,
 	ConversationStopWritePlanV1,
 	SessionSandboxBindingV1,
+	WecomAuthorityV1,
 } from "@agent-infra/platform-core";
-import { parseTaskPrincipalV1 } from "@agent-infra/platform-core";
+import {
+	conversationAttachmentMergeMaxCountV1,
+	isBoundWecomChannelV1,
+	parseTaskPrincipalV1,
+} from "@agent-infra/platform-core";
 // 审批后的 Workload 与会话路径显式接收 V3（默认 Relay Key、无模型凭证）配置。
 import { decodeVersionedAgentConfigurationRecord as decodeAgentConfigurationRecord } from "./agent-configuration-record.js";
 import { awaitConversationExecutionQueryV1 } from "./conversation-execution-abort.js";
@@ -427,7 +432,14 @@ export async function readMessageState(
 	transaction: Transaction,
 	conversation: ConversationExecutionConversationStateV1,
 	readDisplayName?: RequestedModelDisplayNameResolverV1,
-	options: { readonly queueAdmission?: boolean } = {},
+	options: {
+		readonly queueAdmission?: boolean;
+		readonly batchInput?: {
+			readonly text: string;
+			readonly attachments: number;
+			readonly authority: WecomAuthorityV1;
+		};
+	} = {},
 ): Promise<ConversationExecutionStateV1> {
 	const agent = conversation.sandbox
 		? await lockAgentConfiguration(transaction, conversation.agentId)
@@ -530,11 +542,12 @@ export async function readMessageState(
 	if (stop && stop.status !== "submitted" && stop.status !== "completed")
 		unavailable();
 	const attachmentMerge =
-		status === "submitted" && text(active.channel_id).startsWith("wecom_bot:")
+		status === "submitted" && isBoundWecomChannelV1(text(active.channel_id))
 			? await readAttachmentMergeWindow(
 					transaction,
 					conversation.conversationId,
 					text(active.execution_id),
+					options.batchInput,
 				)
 			: undefined;
 	const queue = await queueAgent(true);
@@ -571,44 +584,101 @@ export async function readMessageState(
 	};
 }
 
-/**
- * #3374/#4585：在 Conversation 锁内按 Platform DB 判定消息合并窗口（工程 Spec §14.2.4）。
- * 窗口打开要求 Turn outbox 从未被认领且未到期。消息正文可以为空、为文本，或同时带附件。
- * 返回已绑定的附件数，用于合并上限。窗口本身由 outbox 的可认领时间持久化。
- */
+const wecomBatchMaximumBytes = 65_536;
+const wecomBatchMaximumInputs = 8;
+export const wecomBatchMaximumWaitMs = 3_000;
+
+/** Read the original Turn and its admission facts while the caller owns the Conversation lock. */
 async function readAttachmentMergeWindow(
 	transaction: Transaction,
 	conversationId: string,
 	executionId: string,
-): Promise<{ readonly attachmentCount: number } | undefined> {
-	const rows = await awaitConversationExecutionQueryV1(
+	input?: {
+		readonly text: string;
+		readonly attachments: number;
+		readonly authority: WecomAuthorityV1;
+	},
+): Promise<
+	NonNullable<
+		ConversationExecutionStateV1["activeExecution"]
+	>["attachmentMerge"]
+> {
+	if (!input) return undefined;
+	const authority = input.authority;
+	const [row] = await awaitConversationExecutionQueryV1(
 		transaction,
-		transaction<{ attachment_count: string | number }[]>`
-		select (
-			select count(*) from platform.files f
-			where f.conversation_id = ${conversationId}
-				and f.record->>'executionId' = ${executionId}
-				and f.record->>'kind' = 'attachment'
-		) as attachment_count
+		transaction<
+			{
+				attachment_count: number;
+				input_count: number;
+				text_bytes: number;
+				open: boolean;
+				overdue: boolean;
+				same_authority: boolean;
+			}[]
+		>`
+		select (select count(*)::int from platform.files f where f.conversation_id=${conversationId}
+			and f.record->>'executionId'=${executionId} and f.record->>'kind'='attachment') as attachment_count,
+			m.input_count, m.text_bytes, o.available_at > clock_timestamp() as open,
+			o.available_at >= o.created_at + ${wecomBatchMaximumWaitMs}::int * interval '1 millisecond'
+				and o.created_at + ${wecomBatchMaximumWaitMs}::int * interval '1 millisecond' <= clock_timestamp() as overdue,
+			r.channel_revision=${authority.channelRevision} and r.authorization_revision=${authority.actor.authorizationRevision}
+				and r.task_boundary=${transaction.json(authority.actor.taskBoundary as unknown as JsonValue)}::jsonb
+				and r.connection_authorization_fact is not distinct from
+				${authority.connectionAuthorizationFact ? transaction.json(authority.connectionAuthorizationFact as unknown as JsonValue) : null}::jsonb as same_authority
 		from platform.outbox_items o
-		join platform.conversation_executions e
-			on e.execution_id = ${executionId} and e.conversation_id = ${conversationId}
-		where o.id = ${`conversation:turn:${executionId}`}
-			and o.scope_type = 'conversation' and o.scope_id = ${conversationId}
-			and o.operation = 'conversation.turn.submit.v1'
-			and o.status = 'pending' and o.attempt_count = 0 and o.delivery_fence = 0
-			and o.available_at > clock_timestamp()
-			and e.status = 'submitted' and e.delivery_fence = 0
-			and exists (
-				select 1 from platform.conversation_messages m
-				where m.conversation_id = ${conversationId} and m.execution_id = ${executionId}
-			)
+		join platform.conversation_executions e on e.execution_id=${executionId} and e.conversation_id=${conversationId}
+			and e.status='submitted' and e.delivery_fence=0
+		join platform.wecom_receipts r on r.id=o.request_id and r.execution_id=e.execution_id
+		cross join lateral (
+			select count(*)::int as input_count,
+				(coalesce(sum(octet_length(text)),0) + 2 * greatest(count(*) filter(where text <> '') - 1,0))::int as text_bytes
+			from platform.conversation_messages where conversation_id=${conversationId} and execution_id=${executionId} and role='user'
+		) m
+		where o.id=${`conversation:turn:${executionId}`} and o.scope_id=${conversationId}
+			and o.operation='conversation.turn.submit.v1' and o.status='pending' and o.attempt_count=0 and o.delivery_fence=0
+			and o.available_at <> 'infinity'::timestamptz and m.input_count>0
 	`,
 	);
-	const row = rows[0];
-	return row
-		? { attachmentCount: safeInteger(Number(row.attachment_count), 0) }
-		: undefined;
+	if (!row) return undefined;
+	const addedBytes =
+		Buffer.byteLength(input.text) +
+		(row.text_bytes > 0 && input.text !== "" ? 2 : 0);
+	const nextBytes = row.text_bytes + addedBytes;
+	const count = row.input_count + 1;
+	if (
+		!row.same_authority ||
+		row.overdue ||
+		count > wecomBatchMaximumInputs ||
+		row.text_bytes >= wecomBatchMaximumBytes ||
+		nextBytes > wecomBatchMaximumBytes
+	) {
+		if (row.open)
+			await awaitConversationExecutionQueryV1(
+				transaction,
+				transaction`
+			update platform.outbox_items set available_at=clock_timestamp(),updated_at=clock_timestamp()
+			where id=${`conversation:turn:${executionId}`} and status='pending' and attempt_count=0 and delivery_fence=0
+		`,
+			);
+		return { attachmentCount: row.attachment_count, boundary: "queue" };
+	}
+	if (!row.open) return undefined;
+	// A refused attachment group leaves the already accepted images open for their caption.
+	if (
+		input.attachments > 0 &&
+		row.attachment_count + input.attachments >
+			conversationAttachmentMergeMaxCountV1
+	)
+		return { attachmentCount: row.attachment_count, boundary: "queue" };
+	return {
+		attachmentCount: row.attachment_count,
+		...(count === wecomBatchMaximumInputs ||
+		nextBytes === wecomBatchMaximumBytes
+			? { boundary: "close" as const }
+			: {}),
+		...(row.text_bytes > 0 ? { hasText: true as const } : {}),
+	};
 }
 
 export async function readModelSelectionState(

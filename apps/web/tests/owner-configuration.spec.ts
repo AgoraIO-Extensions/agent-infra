@@ -875,7 +875,7 @@ test("the default Relay Key has its own section and a verified replacement (G-08
 	});
 	await expect(
 		section.getByText(
-			"供 API、评测和后台任务使用；Web 对话和企微继续使用个人 Key。",
+			"供应用 API 和评测使用；Web 对话、企微和个人 API 使用个人 Key。",
 		),
 	).toBeVisible();
 	const chip = section.locator('[data-slot="badge"][data-variant="chip"]');

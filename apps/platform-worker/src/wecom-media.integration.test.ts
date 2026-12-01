@@ -6,6 +6,7 @@ import {
 	createWecomDeliveryV1,
 	FileAuthorityError,
 	type WecomAuthorizationPortV1,
+	type WecomConnectionFenceV1,
 	type WecomIdentityPortV1,
 	type WecomMediaReferenceV1,
 	type WecomMessageV1,
@@ -26,8 +27,10 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { startWecomLoopback } from "../../../packages/platform-store/src/wecom-loopback.fixture.js";
 import { completeWecomExecutionFixture } from "../../../packages/platform-store/src/wecom-receipt.fixture.js";
 import { workloadDesiredFixture } from "./kubernetes.fixture.js";
+import { createPlatformWecomConnectionsV1 } from "./wecom-connections.js";
 import {
 	createWecomAttachmentCapabilityReaderV1,
 	createWecomInboundMediaResolverV1,
@@ -244,6 +247,8 @@ async function persistRuntimeState(attachments: boolean | null) {
 async function receive(
 	message: WecomMessageV1,
 	target: ReturnType<typeof createWecomChannelV1> = channel,
+	fence?: WecomConnectionFenceV1,
+	signal?: AbortSignal,
 ) {
 	const keyId = `fixture-key:personal:${message.senderId}`;
 	await sql`insert into platform.relay_key_subjects
@@ -255,7 +260,7 @@ async function receive(
 		values ('personal', ${message.senderId}, 1, ${keyId},
 			${sql.json({ purpose: "personal", subjectId: message.senderId, keyId, keyVersion: 1 })})
 		on conflict do nothing`;
-	return target.receive(message);
+	return target.receive(message, fence, signal);
 }
 async function filesOf(executionId: string | null) {
 	return sql<
@@ -853,11 +858,141 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 		});
 		while (await delivery.dispatch());
 		expect(sent.map((input) => input.text)).toContain(
-			"已与下一条消息合并处理，回复见下一条",
+			"已合并处理，回复见本批最后一条文字消息",
 		);
 		await sql`update platform.outbox_items set available_at = clock_timestamp() where id=${`conversation:turn:${image.executionId}`}`;
 		await completeWecomExecutionFixture(sql, image.executionId);
 		while (await delivery.dispatch());
+	});
+
+	it("keeps text behind a slow download and fences the old holder when both frames are redelivered", async () => {
+		const provider = await startWecomLoopback();
+		const sender = "slow_handoff_sender";
+		const botId = base.providerId;
+		const download = serve(png);
+		const respond = served.get(download.url);
+		if (!respond) throw new Error("Missing download fixture");
+		const release = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		served.set(download.url, async () => {
+			served.set(download.url, respond);
+			started.resolve();
+			await release.promise;
+			return respond();
+		});
+		const results: { owner: string; event: string; outcome: string }[] = [];
+		const authenticated = new Set<string>();
+		const connect = (holderId: string) =>
+			createPlatformWecomConnectionsV1({
+				...db,
+				holderId,
+				endpoint: provider.endpoint,
+				observeConnection: (status) => {
+					if (status === "connected") authenticated.add(holderId);
+				},
+				bindings: async () => [
+					{
+						agentId: base.agentId,
+						bindingReference: base.bindingReference,
+						botId,
+						credentialVersion: "v1",
+						secret: "fixture",
+					},
+				],
+				protectReply: async (route) => JSON.stringify(route),
+				revealReply: async (handle) => JSON.parse(handle),
+				receive: async (message, fence, signal) => {
+					const result = await receive(message, merging, fence, signal);
+					results.push({
+						owner: holderId,
+						event: message.eventId,
+						outcome: result.outcome,
+					});
+					return result;
+				},
+			});
+		const first = connect("old-download-owner");
+		const second = connect("new-download-owner");
+		const pushPair = (route: string) => {
+			provider.push(botId, sender, route + "-image", "slow-image", {
+				chattype: "single",
+				msgtype: "image",
+				image: { url: download.url, aeskey: download.aesKey },
+			});
+			provider.push(botId, sender, route + "-text", "slow-text", {
+				chattype: "single",
+				text: { content: "图中是什么？" },
+			});
+		};
+		try {
+			await first.tick();
+			await expect
+				.poll(() => authenticated.has("old-download-owner"), { timeout: 10000 })
+				.toBe(true);
+			pushPair("old");
+			await started.promise;
+			// 另一发送者回执可见时，两条同键输入仍在等待第一次下载。
+			provider.push(botId, "download_barrier_sender", "barrier", "barrier", {
+				chattype: "single",
+				text: { content: "/busy" },
+			});
+			await expect
+				.poll(() => results.map((row) => row.event))
+				.toContain("barrier");
+			expect(
+				await sql`select id from platform.wecom_receipts where actor_id=${sender}`,
+			).toHaveLength(0);
+			await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${botId}`;
+			await second.tick();
+			await expect
+				.poll(() => authenticated.has("new-download-owner"), { timeout: 10000 })
+				.toBe(true);
+			pushPair("new");
+			release.resolve();
+			await expect
+				.poll(
+					() =>
+						results
+							.filter((row) => row.owner === "new-download-owner")
+							.map((row) => [row.event, row.outcome]),
+					{ timeout: 10000 },
+				)
+				.toEqual([
+					["slow-image", "accepted"],
+					["slow-text", "accepted"],
+				]);
+			await expect
+				.poll(
+					() =>
+						results.find(
+							(row) =>
+								row.owner === "old-download-owner" &&
+								row.event === "slow-image",
+						)?.outcome,
+				)
+				.toBe("unavailable");
+			const receipts = await sql<
+				{ execution_id: string; connection_fence: string }[]
+			>`
+				select execution_id,connection_fence from platform.wecom_receipts where actor_id=${sender} order by created_at`;
+			expect(receipts).toHaveLength(2);
+			expect(receipts[1]).toEqual(receipts[0]);
+			const execution = receipts[0]?.execution_id;
+			if (!execution) throw new Error("Missing batch execution");
+			const input = await turnInput(execution);
+			expect(input.messages.map((row) => row.text)).toEqual([
+				"",
+				"图中是什么？",
+			]);
+			expect(input.files).toEqual([
+				{ message_id: input.messages[0]?.message_id, media_type: "image/png" },
+			]);
+		} finally {
+			release.resolve();
+			await first.close();
+			await second.close();
+			await provider.close();
+		}
 	});
 
 	it("AC-3: a busy image hands its written attachment to reconciliation", async () => {
@@ -887,6 +1022,76 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 			await completeWecomExecutionFixture(sql, question.receipt.executionId);
 	});
 
+	it.each(["new", "busy", "expiry", "authorization"] as const)(
+		"keeps a rejected media hint inside its original %s boundary",
+		async (boundary) => {
+			const sender = {
+				...base,
+				senderId: `hint-${boundary}`,
+				peerId: `hint-${boundary}`,
+			};
+			const failure = await receiveMerged({
+				...sender,
+				eventId: `failure-${boundary}`,
+				media: [{ kind: "file", name: "untrusted name" }],
+			});
+			expect(failure.status).toBe("media_rejected");
+			if (boundary === "new" || boundary === "busy") {
+				await receiveMerged({
+					...sender,
+					eventId: `command-${boundary}`,
+					text: boundary === "new" ? "/new" : "/busy",
+				});
+			} else if (boundary === "expiry") {
+				await sql`update platform.wecom_receipts set created_at=clock_timestamp()-interval '1 second' where id=${failure.receiptId}`;
+			} else {
+				await sql`update platform.wecom_receipts set channel_revision='previous-revision' where id=${failure.receiptId}`;
+			}
+			const question = await receiveMerged({
+				...sender,
+				eventId: `question-${boundary}`,
+				text: "只处理正文",
+			});
+			const turn = await turnInput(question.executionId);
+			expect(turn.messages.map((row) => row.text)).toEqual(["只处理正文"]);
+			expect(turn.files).toEqual([]);
+		},
+	);
+	it.each([0, 1])(
+		"preserves the complete caption when its rejection hint is %i bytes over the limit",
+		async (excess) => {
+			const sender = {
+				...base,
+				senderId: `hint-limit-${excess}`,
+				peerId: `hint-limit-${excess}`,
+			};
+			const failing = serve(png);
+			served.set(failing.url, () => new Response("error", { status: 500 }));
+			const failure = await receiveMerged({
+				...sender,
+				eventId: `failure-limit-${excess}`,
+				media: [{ kind: "image", name: null, download: failing }],
+			});
+			expect(failure.status).toBe("media_rejected");
+			const hint =
+				"\n\n[平台提示：先前附件接收失败。最近一次原因：文件接收失败，未发送给 Agent，请重新发送。]";
+			const bytes = 32_768 - Buffer.byteLength(hint) + excess;
+			const text = "界".repeat(Math.floor(bytes / 3)) + "a".repeat(bytes % 3);
+			const question = await receiveMerged({
+				...sender,
+				eventId: `caption-limit-${excess}`,
+				text,
+			});
+			expect(question.status).toBe("accepted");
+			const { messages } = await turnInput(question.executionId);
+			expect(messages.map((row) => row.text)).toEqual([
+				excess === 0 ? text + hint : text,
+			]);
+			expect(
+				await sql`select pending_media_hint_key from platform.wecom_receipts where id=${failure.receiptId}`,
+			).toEqual([{ pending_media_hint_key: null }]);
+		},
+	);
 	it("AC-3: a later media failure releases the attachments already written", async () => {
 		const failing = serve(png);
 		served.set(failing.url, () => new Response("error", { status: 500 }));
@@ -901,6 +1106,29 @@ describe("WeCom attachment merge and orphan cleanup (#3374)", {
 			],
 		});
 		expect(rejected).toMatchObject({ status: "media_rejected" });
+		const followup = {
+			...base,
+			senderId: "partial_sender",
+			peerId: "partial_sender",
+			eventId: "partial-question",
+			text: "请继续处理正文",
+		};
+		const question = await receiveMerged(followup);
+		expect(await receiveMerged(followup)).toMatchObject({
+			receiptId: question.receiptId,
+		});
+		const next = await receiveMerged({
+			...followup,
+			eventId: "partial-next",
+			text: "下一条",
+		});
+		const firstTurn = await turnInput(question.executionId);
+		const nextTurn = await turnInput(next.executionId);
+		expect(firstTurn.messages[0]?.text).toBe(
+			"请继续处理正文\n\n[平台提示：先前附件接收失败。最近一次原因：文件接收失败，未发送给 Agent，请重新发送。]",
+		);
+		expect(nextTurn.messages.at(-1)?.text).toBe("下一条");
+		expect(firstTurn.files).toEqual([]);
 		expect(await orphans()).toEqual([]);
 		expect(
 			await sql`select record->>'status' as status from platform.files

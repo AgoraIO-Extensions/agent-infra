@@ -3,6 +3,7 @@ import {
 	ExternalRuntimeAccepted,
 	ExternalRuntimeDirectory,
 	ExternalRuntimeResultReceipt,
+	ExternalRuntimeUnsent,
 } from "@agent-infra/contracts/pilot";
 import {
 	type ConversationDispatchClaimV1,
@@ -47,6 +48,7 @@ type Outcome =
 	| "denied"
 	| "unavailable"
 	| "unknown"
+	| "continuation_unknown"
 	| "result_unknown"
 	| "running"
 	| "completed"
@@ -164,16 +166,70 @@ export function createPersonalRuntimeDispatch(
 					if (beforeDelivery !== "allowed")
 						return recovering ? "unknown" : beforeDelivery;
 					signal.throwIfAborted();
-					const reservation = await store.reservePersonalRuntimeSubmit(claim);
+					const reservation = await store.reservePersonalRuntimeSubmit(
+						claim,
+						target.capabilities.includes("resume"),
+					);
 					attempted = true;
-					let result: Result;
-					if (reservation.firstSubmit) {
-						if (claim.stopPending) return "unknown";
+					let result: Result | undefined;
+					if (reservation.firstSubmit && claim.stopPending) return "unknown";
+					let shouldSubmit = reservation.firstSubmit;
+					if (!shouldSubmit) {
+						const query =
+							reservation.sessionRef === null
+								? common
+								: { ...common, sessionRef: reservation.sessionRef };
+						const receipt = await request("/v1/executions/result", query);
+						const unsent = ExternalRuntimeUnsent.safeParse(receipt);
+						if (unsent.success) {
+							if (claim.stopPending) return "unknown";
+							const proof = unsent.data;
+							if (
+								reservation.sessionRef !== null ||
+								!reservation.previous ||
+								proof.previousExecutionId !==
+									reservation.previous.executionId ||
+								proof.instanceId !== common.instanceId ||
+								proof.subjectId !== common.subjectId ||
+								proof.deviceRef !== common.deviceRef ||
+								proof.runtimeRef !== common.runtimeRef ||
+								proof.conversationId !== common.conversationId ||
+								proof.executionId !== common.executionId
+							)
+								return "unknown";
+							if (
+								!target.capabilities.includes("resume") ||
+								device.status !== "online" ||
+								target.status !== "available" ||
+								(await authorize(claim, signal)) !== "allowed"
+							)
+								return "unavailable";
+							// Recheck durable authority and the lease after reading the Adapter's proof.
+							const currentReservation =
+								await store.reservePersonalRuntimeSubmit(claim, true);
+							if (
+								currentReservation.firstSubmit ||
+								currentReservation.sessionRef !== null ||
+								currentReservation.previous?.executionId !==
+									proof.previousExecutionId
+							)
+								return "unknown";
+							shouldSubmit = true;
+						} else result = ExternalRuntimeResultReceipt.parse(receipt);
+					}
+					if (shouldSubmit) {
 						let receipt: unknown;
 						try {
-							receipt = await request("/v1/executions", { ...common, text });
+							receipt = await request("/v1/executions", {
+								...common,
+								text,
+								...(reservation.previous
+									? { previousExecutionId: reservation.previous.executionId }
+									: {}),
+							});
 						} catch (error) {
 							if (
+								!reservation.previous &&
 								error instanceof ExternalServiceHttpError &&
 								(error.status === 401 || error.status === 403)
 							)
@@ -181,16 +237,9 @@ export function createPersonalRuntimeDispatch(
 							throw error;
 						}
 						result = ExternalRuntimeAccepted.parse(receipt);
-					} else {
-						const query =
-							reservation.sessionRef === null
-								? common
-								: { ...common, sessionRef: reservation.sessionRef };
-						result = ExternalRuntimeResultReceipt.parse(
-							await request("/v1/executions/result", query),
-						);
 					}
 					if (
+						!result ||
 						result.instanceId !== common.instanceId ||
 						result.subjectId !== common.subjectId ||
 						result.deviceRef !== common.deviceRef ||
@@ -332,7 +381,8 @@ export function createPersonalRuntimeDispatch(
 			const receipt = await store.personalExecutionReceipt(claim.executionId);
 			if (receipt === "hosted") return terminal ? "hosted" : "unavailable";
 			if (terminal) return "terminal";
-			return receipt === "accepted" ? "result_unknown" : "unknown";
+			if (receipt === "accepted") return "result_unknown";
+			return receipt === "continuation" ? "continuation_unknown" : "unknown";
 		} catch {
 			// Retry classification without changing the Execution when its durable state cannot be read.
 			return "unavailable";

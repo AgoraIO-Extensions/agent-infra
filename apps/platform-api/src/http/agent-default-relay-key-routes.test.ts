@@ -22,6 +22,11 @@ function fixture(
 	const replace = vi.fn<
 		AgentDefaultRelayKeyRoutesDependencies["keys"]["replace"]
 	>(async () => state);
+	const revoke = vi.fn(async () => ({
+		...state,
+		isSet: false as const,
+		keyVersion: null,
+	}));
 	const deps: AgentDefaultRelayKeyRoutesDependencies = {
 		identity: {
 			resolve: async () => ({
@@ -37,6 +42,7 @@ function fixture(
 		},
 		keys: {
 			current: async () => state,
+			revoke,
 			replace,
 			candidates: async () => ({
 				schemaVersion: 1,
@@ -63,11 +69,26 @@ function fixture(
 	};
 	const app = new Hono();
 	registerAgentDefaultRelayKeyRoutes(app, deps);
-	return { app, replace };
+	return { app, replace, revoke };
 }
 const url = "/api/v2/agents/agent_01/default-relay-key";
 const key = "SYNTHETIC_DEFAULT_RELAY_KEY";
 const body = { keyValue: key, expectedVersion: 1, configurationRevision: 7 };
+it("clears the observed version using the Owner session and the Agent in the route", async () => {
+	const f = fixture();
+	const command = { configurationRevision: 7, expectedVersion: 2 };
+	const response = await f.app.request(url, {
+		method: "DELETE",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(command),
+	});
+	expect(response.status).toBe(200);
+	expect(response.headers.get("Cache-Control")).toBe("no-store");
+	expect(f.revoke).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ userId: "owner_01", agentId: "agent_01" }),
+		command,
+	);
+});
 it("reads saved-Key candidates through the server-bound Worker projection", async () => {
 	const f = fixture();
 	const response = await f.app.request(`${url}/candidates`, { method: "GET" });
@@ -161,6 +182,7 @@ it.each(["GET", "POST"])(
 			readModelDisplayNames: names,
 			keys: {
 				current: async () => state,
+				revoke: vi.fn(),
 				replace: async () => state,
 				candidates: async () => ({
 					schemaVersion: 1,
@@ -213,7 +235,12 @@ it.each(["GET", "POST"])(
 		const names = vi.fn();
 		const f = fixture({
 			readModelDisplayNames: names,
-			keys: { current: refused, candidates: refused, replace: refused },
+			keys: {
+				current: refused,
+				candidates: refused,
+				revoke: refused,
+				replace: refused,
+			},
 		});
 		const response = await f.app.request(`${url}/display-candidates`, {
 			method,

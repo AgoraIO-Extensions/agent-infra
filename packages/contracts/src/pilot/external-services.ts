@@ -79,6 +79,15 @@ export const ExternalRelayAuthorizationReceiptV2 = z.strictObject({
 	revision,
 	directory: ExternalRelayAuthorizationsV2,
 });
+export const ExternalAgentRelayAuthorizationsV3 =
+	ExternalRelayAuthorizationsV2.extend({
+		schemaVersion: z.literal(3),
+		purpose: z.literal("agent-default"),
+	});
+export const ExternalAgentRelayAuthorizationReceiptV3 = z.strictObject({
+	revision,
+	directory: ExternalAgentRelayAuthorizationsV3,
+});
 export const PersonalRelayAuthorizationServices = z.strictObject({
 	services: z.array(
 		z.strictObject({ id: ExternalServiceId, modelEndpointId: resourceRef }),
@@ -138,6 +147,7 @@ const workspace = z.discriminatedUnion("status", [
 	z.strictObject({ status: z.literal("unverified") }),
 ]);
 export const ExternalRuntimeSubmit = externalExecution.extend({
+	previousExecutionId: resourceRef.optional(),
 	text: z.string().min(1),
 });
 export const ExternalRuntimeAccepted = externalExecution.extend({
@@ -163,6 +173,12 @@ export const externalRuntimeResultRecordBytes = 131_072;
 export const ExternalRuntimePendingResultV2 = ExternalRuntimeAccepted.extend({
 	schemaVersion: z.literal(2),
 	status: z.literal("result_pending_unknown"),
+});
+// The Adapter still owns a pre-write continuation record. A repeat of the same
+// payload competes for its one native-send reservation.
+export const ExternalRuntimeUnsent = externalExecution.extend({
+	status: z.literal("continuation_not_sent"),
+	previousExecutionId: resourceRef,
 });
 export const ExternalRuntimeResultReceipt = z.union([
 	ExternalRuntimeResult,

@@ -318,7 +318,12 @@ template_preflight() {
 	local -a release_values upgrade_values
 	ack_redeploy_values
 	render_manifest "$gate_manifest" "${upgrade_values[@]}"
-	if ! ACK_RENDERED_MANIFEST_FILE="$gate_manifest" node --experimental-strip-types "$repo_root/deploy/ack/prepare-template-preflight.ts" "$jobs" "$template_manifest" "$evidence_dir" "$repo_root" "$ACK_BOOTSTRAP_INPUTS_FILE" ${trial_scope:+"$trial_scope"} >"$list_file"; then
+	local cache_receipt=""
+	if [[ "${ACK_IMAGE_CACHE_REQUIRED:-false}" == true ]]; then
+		cache_receipt="$evidence_dir/image-cache.ready.json"
+		require_file ACK_IMAGE_CACHE_READY_FILE "$cache_receipt"
+	fi
+	if ! ACK_TEMPLATE_PREFLIGHT_CACHE_RECEIPT="$cache_receipt" ACK_RENDERED_MANIFEST_FILE="$gate_manifest" node --experimental-strip-types "$repo_root/deploy/ack/prepare-template-preflight.ts" "$jobs" "$template_manifest" "$evidence_dir" "$repo_root" "$ACK_BOOTSTRAP_INPUTS_FILE" ${trial_scope:+"$trial_scope"} >"$list_file"; then
 		die "template preflight inputs do not match the source/image/target tuple"
 	fi
 	# Only a qualified SDK measurement can produce a single job outside a trial.

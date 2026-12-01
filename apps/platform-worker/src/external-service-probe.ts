@@ -1,4 +1,5 @@
 import {
+	ExternalAgentRelayAuthorizationsV3,
 	ExternalAuthorizations,
 	ExternalRelayAuthorizationsV2,
 	ExternalRuntimeDirectory,
@@ -45,15 +46,27 @@ export function createExternalServiceProbe(
 							supportsIssuer?.(id, revision, version.url) === true;
 						return { revision, manifest, relayAuthorization };
 					}
-					if (action === "relay-authorizations") {
+					if (
+						action === "relay-authorizations" ||
+						action === "agent-relay-authorizations"
+					) {
 						if (version.modelEndpointId === null)
 							throw new Error("Missing model endpoint");
-						const directory = ExternalRelayAuthorizationsV2.parse(
-							await request("/v2/model-authorizations", {
-								schemaVersion: 2,
-								subjectId: actorId,
-							}),
-						);
+						const directory =
+							action === "agent-relay-authorizations"
+								? ExternalAgentRelayAuthorizationsV3.parse(
+										await request("/v3/model-authorizations", {
+											schemaVersion: 3,
+											purpose: "agent-default",
+											subjectId: actorId,
+										}),
+									)
+								: ExternalRelayAuthorizationsV2.parse(
+										await request("/v2/model-authorizations", {
+											schemaVersion: 2,
+											subjectId: actorId,
+										}),
+									);
 						if (directory.instanceId !== id || directory.subjectId !== actorId)
 							throw new Error("Invalid authorization directory");
 						return { revision, directory };
