@@ -35,6 +35,9 @@ export type MirrorRegistry = {
 
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+export const mirrorCommandTimeoutMs = 5 * 60_000;
+const mirrorAuthTimeoutMs = 5 * 60_000;
+export const mirrorBudgetMs = 75 * 60_000;
 
 function validateCompletedRun(run: any, id: string, attempt: string) {
 	assert(/^\d+$/u.test(id) && /^\d+$/u.test(attempt), "MIRROR_RUN_INVALID");
@@ -254,27 +257,36 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 		const begin = now();
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
 			({ name: image.name, digest: image.digest, status, ...(reason ? { reason } : {}), durationSeconds: (now() - begin) / 1000 });
+		if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		const target = targetReference(destination, image);
 		const existing = registry.manifest(target.pinned);
+		if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) return sha256(existing) === image.digest ? result("present") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		let reason = "MIRROR_SOURCE_UNREADABLE";
 		for (const source of sources) {
+			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const reference = `${source}/${image.name}@${image.digest}`;
 			try {
 				const platform = registry.platform(reference);
 				if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
 			} catch {
+				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 				reason = "MIRROR_SOURCE_UNREADABLE";
 				continue;
 			}
+			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			try {
 				registry.copy(reference, target.tag, target.pinned);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : "";
+				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				const message = error instanceof Error
+					? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
+					: "";
 				reason = /^MIRROR_[A-Z_]+$/u.test(message) ? message : "MIRROR_COPY_FAILED";
 				continue;
 			}
 			const copied = registry.manifest(target.pinned);
+			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			return copied !== undefined && sha256(copied) === image.digest ? result("copied") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		}
 		return result("failed", reason);
@@ -288,7 +300,7 @@ const failureClasses: [RegExp, string][] = [
 	[/\b401\b|UNAUTHORIZED/u, "UNAUTHORIZED"],
 	[/\b403\b|DENIED|forbidden/iu, "DENIED"],
 	[/\b413\b|too large/iu, "TOO_LARGE"],
-	[/timeout|deadline exceeded/iu, "TIMEOUT"],
+	[/timeout|timed out|etimedout|deadline exceeded/iu, "TIMEOUT"],
 	[/connection refused|connection reset|broken pipe|\bEOF\b/iu, "CONNECTION_FAILED"],
 	[/\b5\d\d\b|INTERNAL|unavailable/iu, "SERVER_ERROR"],
 ];
@@ -315,8 +327,8 @@ export function summaryMarkdown(receipt: MirrorReceipt) {
 	return `${lines.join("\n")}\n`;
 }
 
-function command(file: string, args: string[], options: { input?: string; env?: NodeJS.ProcessEnv } = {}) {
-	return execFileSync(file, args, { input: options.input, env: options.env, timeout: 30 * 60_000, maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+function command(file: string, args: string[], options: { input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) {
+	return execFileSync(file, args, { input: options.input, env: options.env, timeout: options.timeoutMs ?? mirrorCommandTimeoutMs, maxBuffer: 16 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
 }
 
 export async function planFromRun(id: string, attempt: string, api: GitHubApi,
@@ -415,8 +427,8 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 		if (plan.status === "planned") {
 			targetReference(prefix, plan.images[0] ?? { name: "probe", digest: `sha256:${"0".repeat(64)}` });
 			if (sourceHosts.includes("ghcr.io"))
-				command(crane, ["auth", "login", "ghcr.io", "--username", "github-actions", "--password-stdin"], { input: process.env.GHCR_TOKEN ?? "", env });
-			command(crane, ["auth", "login", prefix.split("/")[0] as string, "--username", process.env.MIRROR_REGISTRY_USERNAME ?? "", "--password-stdin"], { input: process.env.MIRROR_REGISTRY_PASSWORD ?? "", env });
+				command(crane, ["auth", "login", "ghcr.io", "--username", "github-actions", "--password-stdin"], { input: process.env.GHCR_TOKEN ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
+			command(crane, ["auth", "login", prefix.split("/")[0] as string, "--username", process.env.MIRROR_REGISTRY_USERNAME ?? "", "--password-stdin"], { input: process.env.MIRROR_REGISTRY_PASSWORD ?? "", env, timeoutMs: mirrorAuthTimeoutMs });
 		}
 		receipt = mirrorImages(plan, prefix, {
 			manifest(reference) {

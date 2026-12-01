@@ -4,6 +4,8 @@ import test from "node:test";
 import {
 	assertSourceOnMain,
 	copyFailureReason,
+	mirrorBudgetMs,
+	mirrorCommandTimeoutMs,
 	mirrorImages,
 	parseMirrorReferences,
 	parseSourcePrefixes,
@@ -813,6 +815,97 @@ test("copies missing manifests, keeps present ones, and verifies the exact bytes
 			() => 0,
 		).images.map((image) => image.status),
 		["present", "present"],
+	);
+});
+
+test("copies every planned image and preserves each digest", () => {
+	const planned = [
+		...templateNames,
+		...platformNames,
+		"agents-anywhere-adapter",
+	].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const receipt = mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		fakeRegistry(),
+		() => 0,
+	);
+	assert.equal(receipt.status, "passed");
+	assert.equal(receipt.images.length, planned.length);
+	assert.ok(
+		receipt.images.every(
+			(image, index) =>
+				image.status === "copied" && image.digest === planned[index].digest,
+		),
+	);
+});
+
+test("keeps crane commands and the complete copy within bounded time", () => {
+	assert.equal(mirrorCommandTimeoutMs, 5 * 60_000);
+	assert.equal(mirrorBudgetMs, 75 * 60_000);
+	assert.equal(
+		copyFailureReason("spawnSync crane ETIMEDOUT", "registry.example"),
+		"MIRROR_REGISTRY_TIMEOUT",
+	);
+});
+
+test("classifies one timed-out copy and continues the remaining images", () => {
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	registry.copy = (source, ...rest) => {
+		if (source.includes("/web@")) throw new Error("MIRROR_SOURCE_TIMEOUT");
+		copy(source, ...rest);
+	};
+	const receipt = mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => 0,
+	);
+	assert.equal(receipt.status, "failed");
+	assert.deepEqual(
+		receipt.images.map(({ name, status, reason }) => [name, status, reason]),
+		[
+			["web", "failed", "MIRROR_SOURCE_TIMEOUT"],
+			["platform-api", "copied", undefined],
+		],
+	);
+});
+
+test("stops starting images after the bounded mirror budget", () => {
+	let clock = 0;
+	const registry = fakeRegistry();
+	registry.copy = (...args) => {
+		clock = mirrorBudgetMs;
+		fakeRegistry().copy(...args);
+	};
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const receipt = mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => clock,
+	);
+	assert.equal(receipt.status, "failed");
+	assert.deepEqual(
+		receipt.images.map(({ status, reason }) => [status, reason]),
+		[
+			["failed", "MIRROR_TOTAL_TIMEOUT"],
+			["failed", "MIRROR_TOTAL_TIMEOUT"],
+		],
 	);
 });
 
