@@ -5333,6 +5333,21 @@ function isAgentDefaultRelayKeyInputOpenApiAddition(previous, current) {
 }
 
 // #1260 admits only these exact session-bound default Key operations.
+function isAgentDefaultRelayClearOpenApiAddition(previous, current) {
+	const path = "/api/v2/agents/{agentId}/default-relay-key";
+	const operation = current.paths?.[path]?.delete;
+	if (
+		!operation ||
+		previous.paths?.[path]?.delete !== undefined ||
+		createHash("sha256").update(JSON.stringify(operation)).digest("hex") !==
+			"de93aafd4d934eb07e3716b1d53b969d1d57aaf1faf8008003e2cd4185d07e9f"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path].delete;
+	return findBreakingChanges(previous, normalized).length === 0;
+}
+
 function isAgentDefaultRelayKeyV2OpenApiAddition(previous, current) {
 	const paths = [
 		"/api/v2/agents/{agentId}/default-relay-key",
@@ -8262,8 +8277,12 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			);
 		}
 		const paths = { ...originalCurrent.paths };
-		// #4443 adds two browser-session routes for the employee's provider selection.
+		// #4443 and #4444 add session-scoped employee and Agent Relay selection.
 		for (const [path, hash] of Object.entries({
+			"/api/v2/agents/{agentId}/relay-authorization-services":
+				"55ed9141ee0fed933382e6eb838bb86035d3d831bc85b0dcd66a6d6a99dbf96f",
+			"/api/v2/agents/{agentId}/relay-authorizations/{serviceId}":
+				"3c3dc06427484309ce3c187dedce1f5bd1b47e17af02f73bd2272d1faf2259cf",
 			"/api/v2/me/relay-authorization-services":
 				"c2a77ab1878c925eb5b8d36597371fd37aa9ce48359363d56feacc012d5e56fb",
 			"/api/v2/me/relay-authorizations/{serviceId}":
@@ -8775,6 +8794,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isPersonalApiAgentReadAuditOpenApiAddition(previous, current) &&
 			!isPersonalRelayKeyAuditOpenApiAddition(previous, current) &&
 			!isPersonalRelayKeyV2OpenApiAddition(previous, current) &&
+			!isAgentDefaultRelayClearOpenApiAddition(previous, current) &&
 			!isAgentDefaultRelayKeyV2OpenApiAddition(previous, current) &&
 			!isApplicationDefaultRelayKeyV2OpenApiAddition(previous, current) &&
 			!isKeylessModelReplacementOpenApiAddition(previous, current) &&

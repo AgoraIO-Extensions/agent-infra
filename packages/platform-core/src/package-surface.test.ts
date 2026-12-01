@@ -56,6 +56,7 @@ describe("platform-core package surface", () => {
 			"EvaluationModelAuthorizationDeniedErrorV1",
 			"EvaluationModelNotSentErrorV1",
 			"EvaluationQueryLimitErrorV1",
+			"EvaluationScorerAuthorizationUnavailableV1",
 			"FileAuthorityError",
 			"FileLimitDeclarationErrorV1",
 			"MagicSkillProviderOrderV1",

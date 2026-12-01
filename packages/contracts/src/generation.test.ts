@@ -353,6 +353,8 @@ describe("standard contract artifacts", () => {
 			"/api/v2/agents/{agentId}/maintenance-terminal/socket",
 			"/api/v2/agents/{agentId}/maintenance-terminal/ssh",
 			"/api/v2/agents/{agentId}/personal-runtime",
+			"/api/v2/agents/{agentId}/relay-authorization-services",
+			"/api/v2/agents/{agentId}/relay-authorizations/{serviceId}",
 			"/api/v2/agents/{agentId}/skills/current-version",
 			"/api/v2/agents/{agentId}/state",
 			"/api/v2/agents/{agentId}/versions/{agentVersion}/skills",

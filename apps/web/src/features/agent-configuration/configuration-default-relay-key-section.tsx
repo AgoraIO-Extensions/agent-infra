@@ -12,6 +12,7 @@ import type {
 import type {
 	AgentConfigurationRequestError,
 	AgentDefaultRelayKeyCheck,
+	AgentDefaultRelayKeyClear,
 	AgentDefaultRelayKeyState,
 } from "./agent-configuration.js";
 import { ConfigurationHeadSection } from "./configuration-section-head.js";
@@ -29,6 +30,7 @@ import {
 
 /** 默认 Key 的读写操作；全部是独立请求，不经过整页保存，也不写页面级错误。 */
 export type DefaultRelayKeyActions = {
+	clearKey: (body: AgentDefaultRelayKeyClear) => Promise<void>;
 	check: (keyValue: string) => Promise<AgentDefaultRelayKeyCheck>;
 	replaceKey: (
 		replacement: DefaultRelayKeyReplacement,
@@ -93,6 +95,8 @@ export function ConfigurationDefaultRelayKeySection({
 	const toast = useToast();
 	const [dialogOpen, setDialogOpen] = useState(false);
 	const [verifying, setVerifying] = useState(false);
+	const [clearing, setClearing] = useState(false);
+	const [clearFailed, setClearFailed] = useState(false);
 	const [failure, setFailure] = useState<AgentConfigurationRequestError | null>(
 		null,
 	);
@@ -113,6 +117,7 @@ export function ConfigurationDefaultRelayKeySection({
 
 	const replaceKey = async (replacement: DefaultRelayKeyReplacement) => {
 		setFailure(null);
+		setClearFailed(false);
 		setVerifying(true);
 		onBusyChange(true);
 		try {
@@ -128,6 +133,28 @@ export function ConfigurationDefaultRelayKeySection({
 		}
 	};
 
+	const clearKey = async () => {
+		if (!keyState?.isSet || disabled || verifying || clearing) return;
+		setClearing(true);
+		setFailure(null);
+		setClearFailed(false);
+		onBusyChange(true);
+		try {
+			await actions.clearKey({
+				configurationRevision: keyState.configurationRevision,
+				expectedVersion: keyState.keyVersion,
+			});
+			setReplacedVersion(undefined);
+			toast("已清除 Agent 默认 Key 覆盖");
+			buttonRef.current?.focus();
+		} catch {
+			setClearFailed(true);
+		} finally {
+			setClearing(false);
+			onBusyChange(false);
+		}
+	};
+
 	const tags =
 		savedCandidates === undefined
 			? undefined
@@ -137,7 +164,7 @@ export function ConfigurationDefaultRelayKeySection({
 		<ConfigurationHeadSection
 			data-od-id="owner-default-relay-key"
 			title="Agent 默认 Relay Key"
-			description="供 API、评测和后台任务使用；Web 对话和企微继续使用个人 Key。"
+			description="供应用 API 和评测使用；Web 对话、企微和个人 API 使用个人 Key。"
 			aside={
 				isSet ? (
 					<Badge tone={verifying ? "amber" : "green"}>
@@ -199,15 +226,22 @@ export function ConfigurationDefaultRelayKeySection({
 					</AlertDescription>
 				</Alert>
 			) : null}
+			{clearFailed && (
+				<Alert tone="danger" role="alert">
+					<AlertDescription>
+						未能清除默认 Key 覆盖，请重新读取当前版本后再试。
+					</AlertDescription>
+				</Alert>
+			)}
 			<div className="card-actions">
 				<Button
 					ref={buttonRef}
 					type="button"
 					variant="outline"
-					disabled={disabled || verifying}
+					disabled={disabled || verifying || clearing}
 					focusableWhenDisabled
 					onClick={() => {
-						if (disabled || verifying) return;
+						if (disabled || verifying || clearing) return;
 						setFailure(null);
 						setDialogOpen(true);
 					}}
@@ -215,6 +249,16 @@ export function ConfigurationDefaultRelayKeySection({
 					<KeyRoundIcon aria-hidden="true" data-icon="inline-start" />
 					替换默认 Key
 				</Button>
+				{isSet && (
+					<Button
+						type="button"
+						variant="outline"
+						disabled={disabled || verifying || clearing}
+						onClick={() => void clearKey()}
+					>
+						{clearing ? "正在清除…" : "清除手动覆盖"}
+					</Button>
+				)}
 			</div>
 			<DefaultRelayKeyDialog
 				open={dialogOpen}

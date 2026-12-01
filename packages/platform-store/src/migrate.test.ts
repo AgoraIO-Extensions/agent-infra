@@ -2364,6 +2364,7 @@ describe("published Relay authority migration", () => {
 			112,
 			113,
 			114,
+			115,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2565,9 +2566,13 @@ describe("published Relay authority migration", () => {
 			idx: 113,
 			tag: "0113_wecom_final_route",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 114)).toMatchObject({
 			idx: 114,
 			tag: "0114_personal_runtime_continuation",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 115,
+			tag: "0115_agent_relay_selection",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -3411,6 +3416,19 @@ describe("published Relay authority migration", () => {
 				"wecom_receipts:pending_media_hint_key",
 			);
 			expectedDelta.indexes.push("wecom_receipts:wecom_pending_media_hint");
+			expectedDelta.columns.push(
+				...[
+					"agent_id",
+					"service_id",
+					"service_revision",
+					"revision",
+					"override_ref",
+					"manual",
+				].map((name) => `agent_relay_selections:${name}`),
+			);
+			expectedDelta.indexes.push(
+				"agent_relay_selections:agent_relay_selections_agent_id_service_id_pk",
+			);
 			// 0110: provider-backed personal Relay authorization selection.
 			expectedDelta.columns.push(
 				"external_service_versions:relay_authorization",

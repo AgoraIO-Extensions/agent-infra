@@ -2246,6 +2246,7 @@ for (const viewport of [
 		});
 		await page.goto(canonical(fixture.agentId, fixture.conversationId));
 		await assertChat(page);
+		await expect(page.locator(".chat-thread > .timeline")).toBeVisible();
 		// A2-05：页头→会话上下文（≤767px 12px、桌面 16px）、会话上下文→时间线 10px、
 		// 时间线→会话文件 0、会话文件→输入框 18px。
 		const rhythm = await page.evaluate(() => {

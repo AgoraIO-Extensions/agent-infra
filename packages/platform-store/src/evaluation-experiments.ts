@@ -31,8 +31,10 @@ import {
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { PostgresEvaluationDataStoreV1 } from "./evaluation-data.js";
 import postgres from "./observed-postgres.js";
+import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface EvaluationExperimentStoreOptionsV1 {
+	relayDirectory?: RelayDirectoryReader;
 	databaseUrl: string;
 	directory: TaskUserDirectoryV1;
 	loadDataPolicy: () => Promise<EvaluationPolicyV1>;
@@ -518,6 +520,7 @@ export class PostgresEvaluationExperimentsV1
 					const transaction = new PostgresConversationExecutionTransactionV1({
 						transaction: tx,
 						userDirectory: this.options.directory,
+						relayDirectory: this.options.relayDirectory,
 						evaluationPolicy: {
 							data: this.options.loadDataPolicy,
 							experiment: this.options.loadExperimentPolicy,

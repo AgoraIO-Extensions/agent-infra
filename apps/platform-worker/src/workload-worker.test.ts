@@ -3,7 +3,9 @@ import type {
 	WorkloadReconciliationInputV1,
 	WorkloadReconciliationStorePortV1,
 } from "@agent-infra/platform-core";
+import { ExternalServiceStore } from "@agent-infra/platform-store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createEvaluationScoringWorkerV1 } from "./evaluation-scoring-worker.js";
 import {
 	fakeKubernetesApi,
 	workloadRegistryFixture,
@@ -32,7 +34,7 @@ const scorer = vi.hoisted(() => ({
 	close: vi.fn<() => Promise<void>>(),
 }));
 vi.mock("./evaluation-scoring-worker.js", () => ({
-	createEvaluationScoringWorkerV1: () => scorer,
+	createEvaluationScoringWorkerV1: vi.fn(() => scorer),
 }));
 vi.mock("./file-worker.js", () => ({
 	createPlatformFileReconciliationWorkerV1: () => fileCleanup,
@@ -41,10 +43,12 @@ vi.mock("./evaluation-data-worker.js", () => ({
 	createEvaluationDataWorkerV1: () => evaluation,
 }));
 vi.mock("@agent-infra/platform-store", () => ({
-	ExternalServiceStore: class {
-		processQuery = vi.fn(async () => {});
-		close = vi.fn(async () => {});
-	},
+	ExternalServiceStore: vi.fn(
+		class {
+			processQuery = vi.fn(async () => {});
+			close = vi.fn(async () => {});
+		},
+	),
 	openPostgresWorkloadReconciliationStoreV1: (options: {
 		selection?: string;
 	}) => {
@@ -87,6 +91,8 @@ function fixture() {
 
 beforeEach(() => {
 	vi.useFakeTimers();
+	vi.mocked(ExternalServiceStore).mockClear();
+	vi.mocked(createEvaluationScoringWorkerV1).mockClear();
 	scorer.runOnce.mockReset().mockResolvedValue();
 	scorer.close.mockReset().mockResolvedValue();
 	fileCleanup.runOnce.mockReset().mockResolvedValue(true);
@@ -624,6 +630,9 @@ describe("Workload Worker lifecycle", () => {
 			createPlatformWorkloadWorkerV1({ ...fixture(), maximumAttempts: 0 }),
 		).toThrow("Invalid Workload retry limit");
 		expect(store.close).toHaveBeenCalledOnce();
+		expect(
+			vi.mocked(ExternalServiceStore).mock.instances[0]?.close,
+		).toHaveBeenCalledOnce();
 	});
 	it("fails closed when deployment assembly is missing or invalid", async () => {
 		await expect(
@@ -652,14 +661,23 @@ it("slow scoring leaves Workload polling and manual ticks live and drains its ow
 	});
 	worker.start();
 	await vi.advanceTimersByTimeAsync(50);
+	const [directory] = vi.mocked(ExternalServiceStore).mock.instances;
+	expect(ExternalServiceStore).toHaveBeenCalledOnce();
+	expect(
+		vi.mocked(createEvaluationScoringWorkerV1).mock.calls[0]?.[0]
+			.relayDirectory,
+	).toBe(directory);
+	expect(directory?.processQuery).toHaveBeenCalled();
 	expect(scorer.runOnce).toHaveBeenCalledOnce();
 	expect(store.runNext.mock.calls.length).toBeGreaterThan(2);
 	await expect(worker.tick()).resolves.toBe("idle");
 	const closing = worker.stop();
+	expect(directory?.close).not.toHaveBeenCalled();
 	expect(scorer.close).toHaveBeenCalledOnce();
 	expect(store.close).not.toHaveBeenCalled();
 	model.resolve();
 	await closing;
+	expect(directory?.close).toHaveBeenCalledOnce();
 	await vi.advanceTimersByTimeAsync(100);
 	expect(scorer.runOnce).toHaveBeenCalledOnce();
 	expect(store.close).toHaveBeenCalledOnce();

@@ -12,7 +12,7 @@ import { LoadingLine } from "@/components/ui/spinner";
 import { useToast } from "@/components/ui/toast";
 import type { PersonalRelayKeyStateV1 } from "../../pilot/generated-v2/types.gen.js";
 import { RecoveryButton } from "../recovery-button.js";
-import { PersonalRelayAuthorizationSection } from "./personal-relay-authorization-section.js";
+import { RelayAuthorizationSection } from "../relay-authorization-section.js";
 import {
 	loadPersonalRelayKey,
 	PersonalRelayKeyError,
@@ -260,7 +260,7 @@ export function PersonalRelayKeyScreen({
 				</Alert>
 
 				{userId && (
-					<PersonalRelayAuthorizationSection
+					<RelayAuthorizationSection
 						key={userId}
 						userId={userId}
 						manualKeyVersion={projection?.keyVersion}

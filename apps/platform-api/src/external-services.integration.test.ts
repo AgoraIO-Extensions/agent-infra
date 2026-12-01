@@ -17,7 +17,7 @@ import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-stor
 import { Hono } from "hono";
 import { expect, it, vi } from "vitest";
 import { PostgresPersonalRelayKeyStoreV1 } from "../../../packages/platform-store/src/personal-relay-key.js";
-import { personalRelayForAdmission } from "../../../packages/platform-store/src/personal-relay-selection.js";
+import { relayForAdmission } from "../../../packages/platform-store/src/personal-relay-selection.js";
 import {
 	openPostgresTestClient,
 	startPostgresTestDatabase,
@@ -80,6 +80,7 @@ async function provider(
 	let valid = true;
 	let foreign = false;
 	let extraRefs: string[] = [];
+	let agentPurpose = "agent-default";
 	let online = true;
 	const server = createServer(async (req, res) => {
 		calls.push(req.url ?? "");
@@ -108,9 +109,17 @@ async function provider(
 		}
 		let raw = "";
 		for await (const chunk of req) raw += chunk;
-		const { subjectId, schemaVersion } = JSON.parse(raw);
+		const { subjectId, schemaVersion, purpose } = JSON.parse(raw);
 		const versioned = req.url === "/v2/model-authorizations";
+		const agentVersioned = req.url === "/v3/model-authorizations";
 		if (versioned && schemaVersion !== 2) {
+			res.writeHead(400).end();
+			return;
+		}
+		if (
+			agentVersioned &&
+			(schemaVersion !== 3 || purpose !== "agent-default")
+		) {
 			res.writeHead(400).end();
 			return;
 		}
@@ -144,17 +153,20 @@ async function provider(
 		}
 		res.end(
 			JSON.stringify({
-				schemaVersion: versioned ? 2 : 1,
+				schemaVersion: agentVersioned ? 3 : versioned ? 2 : 1,
 				instanceId: "relay",
 				subjectId: foreign ? "other-user" : subjectId,
+				...(agentVersioned ? { purpose: agentPurpose } : {}),
 				items: [
 					{
 						ref: name,
 						displayName: name,
-						...(versioned ? { version: `issuer-${name}-1` } : {}),
+						...(versioned || agentVersioned
+							? { version: `issuer-${name}-1` }
+							: {}),
 						...(options.echo ? { [options.echo]: credential } : {}),
 					},
-					...(versioned
+					...(versioned || agentVersioned
 						? extraRefs.map((ref) => ({
 								ref,
 								displayName: ref,
@@ -175,6 +187,9 @@ async function provider(
 		calls,
 		origin: `https://${name}.example.test`,
 		local: `http://127.0.0.1:${address.port}`,
+		setAgentPurpose: (value: string) => {
+			agentPurpose = value;
+		},
 		setExtraRefs: (refs: string[]) => {
 			extraRefs = refs;
 		},
@@ -515,6 +530,119 @@ it("routes employee discovery to the verified provider across cutover and compon
 				items: [{ ref: "a", displayName: "a", version: "issuer-a-1" }],
 			},
 		});
+		// A disabled employee with the same ID as a valid Agent is a different payer.
+		await sql`insert into platform.agents(id) values ('shared-id')`;
+		await sql`insert into platform.platform_user_disables(user_id) values ('shared-id')`;
+		const agentDirectory = (agentId: string) =>
+			store.agentRelayAuthorizations(
+				"relay",
+				1,
+				agentId,
+				AbortSignal.timeout(5000),
+			);
+		await expect(agentDirectory("shared-id")).resolves.toEqual({
+			revision: 1,
+			directory: {
+				schemaVersion: 3,
+				instanceId: "relay",
+				subjectId: "shared-id",
+				purpose: "agent-default",
+				items: [{ ref: "a", displayName: "a", version: "issuer-a-1" }],
+			},
+		});
+		const callsBefore = a.calls.length;
+		await expect(agentDirectory("missing-agent")).rejects.toThrow();
+		expect(a.calls).toHaveLength(callsBefore);
+		a.foreign(true);
+		await expect(agentDirectory("shared-id")).rejects.toThrow();
+		a.foreign(false);
+		a.setAgentPurpose("personal");
+		await expect(agentDirectory("shared-id")).rejects.toThrow();
+		a.setAgentPurpose("agent-default");
+		expect(
+			a.calls.filter((path) => path === "/v3/model-authorizations"),
+		).toHaveLength(3);
+		const agentServicePath =
+			"/api/v2/agents/shared-id/relay-authorization-services";
+		const agentSelectionPath =
+			"/api/v2/agents/shared-id/relay-authorizations/relay";
+		const selectForAgent = (
+			ref: string | null,
+			expectedRevision: number,
+			cookie = "fixture=user",
+		) =>
+			app.request(agentSelectionPath, {
+				method: "PUT",
+				headers: { "content-type": "application/json", cookie },
+				body: JSON.stringify({ ref, expectedRevision }),
+			});
+		await sql`insert into platform.agent_configuration_revisions(agent_id,revision,source_reference,created_at,configuration)
+			values('shared-id',1,'fixture',now(),${sql.json({ schemaVersion: 3, agentId: "shared-id", revision: 1, source: { kind: "standard", templateId: "fixture" }, modelConfiguration: { options: [{ endpointId: "fixture-endpoint" }] } })})`;
+		await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values('shared-id','employee',now())`;
+		expect((await call(agentServicePath)).status).toBe(403);
+		expect(
+			await (await call(agentServicePath, undefined, false)).json(),
+		).toEqual({
+			services: [{ id: "relay", modelEndpointId: "fixture-endpoint" }],
+		});
+		expect(
+			(
+				await call(
+					agentSelectionPath.replace(
+						"/relay-authorizations/relay",
+						"/relay-authorizations/other-provider",
+					),
+					undefined,
+					false,
+				)
+			).status,
+		).toBe(403);
+		expect((await selectForAgent("a", 0, "fixture=admin")).status).toBe(403);
+		expect((await selectForAgent("foreign-candidate", 0)).status).toBe(403);
+		a.setExtraRefs(["agent-choice"]);
+		expect(
+			await (await call(agentSelectionPath, undefined, false)).json(),
+		).toMatchObject({
+			selection: "auto",
+			effectiveRef: "a",
+			items: [{ ref: "a" }, { ref: "agent-choice" }],
+		});
+		expect(
+			await (await selectForAgent("agent-choice", 0)).json(),
+		).toMatchObject({
+			selection: "override",
+			effectiveRef: "agent-choice",
+			revision: 1,
+		});
+		expect((await selectForAgent(null, 0)).status).toBe(409);
+		const admitAgent = () =>
+			sql.begin((tx) =>
+				relayForAdmission(
+					tx,
+					"agent-default",
+					"shared-id",
+					"fixture-endpoint",
+					store,
+					async () => null,
+				),
+			);
+		const selected = await admitAgent();
+		if (!selected) throw new Error("Owner-selected authorization unavailable");
+		const [picked] =
+			await sql`select authorization_ref,authorization_version from platform.relay_key_versions where key_id=${selected.keyId}`;
+		expect(picked).toEqual({
+			authorization_ref: "agent-choice",
+			authorization_version: "v-agent-choice",
+		});
+		a.setExtraRefs([]);
+		expect(await admitAgent()).toBeNull();
+		expect(await (await selectForAgent(null, 1)).json()).toMatchObject({
+			selection: "auto",
+			effectiveRef: "a",
+			revision: 2,
+		});
+		const firstAgent = await admitAgent();
+		expect(firstAgent?.keyId).not.toEqual(selected.keyId);
 		const selection = (update?: object) =>
 			app.request("/api/v2/me/relay-authorizations/relay", {
 				method: update ? "PUT" : "GET",
@@ -567,8 +695,9 @@ it("routes employee discovery to the verified provider across cutover and compon
 		let waitOrder = 0;
 		const admit = (id: string) =>
 			sql.begin(async (tx) => {
-				const key = await personalRelayForAdmission(
+				const key = await relayForAdmission(
 					tx,
+					"personal",
 					"employee",
 					"fixture-endpoint",
 					store,

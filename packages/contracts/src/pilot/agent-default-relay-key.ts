@@ -39,6 +39,11 @@ export const AgentDefaultRelayKeyReplaceRequestV1Schema =
 		expectedVersion: version.nullable(),
 	});
 
+export const AgentDefaultRelayKeyRevokeRequestV1Schema = z.strictObject({
+	configurationRevision: version,
+	expectedVersion: version,
+});
+
 const candidateSchema = z.strictObject({
 	endpointId: id,
 	modelId: id,

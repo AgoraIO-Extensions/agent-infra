@@ -5018,6 +5018,7 @@ body {
 .configuration-form-footer > [data-slot="alert"] {
 	flex-basis: 100%;
 }
+.agent-configuration > .settings-surface > h2,
 .management-content
 	:is(.configuration-danger-zone, .configuration-admin-actions)
 	h2 {

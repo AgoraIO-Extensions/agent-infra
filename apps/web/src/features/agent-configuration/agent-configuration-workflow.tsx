@@ -1,6 +1,7 @@
 import type { AgentProjectionV2 } from "../../pilot/generated-v2/types.gen.js";
 import { readFailed } from "../background-read.js";
 import { AgentCreationFailureNotice } from "../my-agents/agent-creation-failure.js";
+import { RelayAuthorizationSection } from "../relay-authorization-section.js";
 import { useBrowserSession } from "../use-browser-session.js";
 import { AgentAuthorizationControls } from "./agent-authorization-controls.js";
 import {
@@ -126,6 +127,20 @@ function AgentConfigurationWorkflowContent({
 	);
 	const afterForm = (
 		<>
+			{isConfigurationOwner &&
+				agent.source.kind === "standard" &&
+				session.state.kind === "ready" && (
+					<RelayAuthorizationSection
+						key={`relay:${session.state.session.user.userId}`}
+						agentId={agent.agentId}
+						userId={session.state.session.user.userId}
+						manualKeyVersion={defaultRelayKey.data?.keyVersion}
+						configurationRevision={defaultRelayKey.data?.configurationRevision}
+						onSessionExpired={async () =>
+							(await session.recheck()).data?.kind === "ready"
+						}
+					/>
+				)}
 			{isConfigurationOwner && session.state.kind === "ready" && (
 				<PersonalRuntimeSection
 					key={session.state.session.user.userId}
@@ -182,6 +197,7 @@ function AgentConfigurationWorkflowContent({
 			defaultRelayKeyActions={{
 				check: submission.checkDefaultRelayKey,
 				replaceKey: submission.replaceDefaultRelayKey,
+				clearKey: submission.clearDefaultRelayKey,
 				replaceKeyWithModels: submission.replaceDefaultRelayKeyWithModels,
 			}}
 			defaultRelayKeyManaged={defaultRelayKeyManaged}

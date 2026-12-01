@@ -475,11 +475,15 @@ export function assemblePlatformApi(
 			})
 		: undefined;
 
+	const externalStore = input.externalServiceEncryptor
+		? new ExternalServiceStore(input.databaseUrl)
+		: undefined;
 	const evaluationOptions = input.evaluation?.loadExperimentPolicy
 		? {
 				databaseUrl: input.databaseUrl,
 				directory: userDirectory,
 				loadDataPolicy: input.evaluation.loadPolicy,
+				relayDirectory: externalStore,
 				loadExperimentPolicy: input.evaluation.loadExperimentPolicy,
 				storage: input.evaluation.storage,
 				taskPolicy: input.taskAdmissionPolicy,
@@ -782,9 +786,6 @@ export function assemblePlatformApi(
 					scopes: ["agent:read"],
 				}),
 		};
-	const externalStore = input.externalServiceEncryptor
-		? new ExternalServiceStore(input.databaseUrl)
-		: undefined;
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
 			relayDirectory: externalStore,

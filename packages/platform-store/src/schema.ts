@@ -51,6 +51,7 @@ import {
 } from "./schema-conversations";
 import {
 	agentPersonalRuntimeBindings,
+	agentRelaySelections,
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
@@ -85,6 +86,7 @@ import { relayKeySubjects, relayKeyVersions } from "./schema-relay-keys";
 
 export {
 	agentPersonalRuntimeBindings,
+	agentRelaySelections,
 	externalServiceQueries,
 	externalServices,
 	externalServiceVersions,
@@ -344,6 +346,7 @@ export const platformInfrastructureTables = [
 	workspaceSnapshotBindings,
 	workspaceSnapshotUploadAdmissions,
 	agentPersonalRuntimeBindings,
+	agentRelaySelections,
 	runtimeTargetRegistrations,
 	personalRelaySelections,
 	externalServiceQueries,

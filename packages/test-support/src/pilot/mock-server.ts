@@ -622,6 +622,23 @@ function createPilotAgentMockServer(
 			);
 			return jsonResponse(response);
 		}
+		if (
+			version === 2 &&
+			request.method === "GET" &&
+			/^\/api\/v2\/agents\/[^/]+\/relay-authorization-services$/.test(
+				url.pathname,
+			)
+		) {
+			const response = { status: 200, body: { services: [] } };
+			validateResponse(
+				operation(
+					"/api/v2/agents/{agentId}/relay-authorization-services",
+					"get",
+				),
+				response,
+			);
+			return jsonResponse(response);
+		}
 		const defaultRelayKeyAgentIdPath =
 			/^\/api\/v1\/agents\/([^/]+)\/default-relay-key$/.exec(routingPath)?.[1];
 		if (

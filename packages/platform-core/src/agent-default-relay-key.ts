@@ -53,7 +53,7 @@ export interface AgentDefaultRelayKeyCandidateV1 {
 }
 export interface AgentDefaultRelayKeyAuditV1
 	extends AgentDefaultRelayKeyRequestV1 {
-	readonly operation: "replace" | "candidates" | "read";
+	readonly operation: "replace" | "revoke" | "candidates" | "read";
 	readonly outcome: "succeeded" | "rejected" | "failed";
 	readonly reason?: AgentDefaultRelayKeyErrorV1["code"];
 	readonly configurationRevision?: number;
@@ -73,6 +73,7 @@ export interface AgentDefaultRelayKeyTransactionV1 {
 			binding: AgentDefaultRelayKeyBindingV1,
 		) => unknown | Promise<unknown>,
 	): Promise<number | null>;
+	revoke(agentId: string, expectedVersion: number): Promise<boolean>;
 	audit(event: AgentDefaultRelayKeyAuditV1): Promise<void>;
 }
 /** Existing Agent identity supplied after configuration authorization. Creation supplies only its source. */
@@ -346,6 +347,32 @@ export function createAgentDefaultRelayKeyUseCaseV1(
 							ownedAgentId: configuration.agentId,
 						}),
 					},
+				};
+			});
+		},
+		revoke(
+			request: AgentDefaultRelayKeyRequestV1,
+			command: { configurationRevision: number; expectedVersion: number },
+		) {
+			return execute(request, "revoke", async (tx, configuration) => {
+				if (
+					!version(command.configurationRevision) ||
+					!version(command.expectedVersion)
+				)
+					invalid();
+				if (
+					command.configurationRevision !== configuration.revision ||
+					!(await tx.revoke(request.agentId, command.expectedVersion))
+				)
+					throw new AgentDefaultRelayKeyErrorV1("conflict");
+				return {
+					result: {
+						schemaVersion: 1 as const,
+						isSet: false as const,
+						keyVersion: null,
+						configurationRevision: configuration.revision,
+					},
+					audit: { previousVersion: command.expectedVersion, keyVersion: null },
 				};
 			});
 		},
