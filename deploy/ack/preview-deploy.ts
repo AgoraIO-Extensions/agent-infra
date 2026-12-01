@@ -18,13 +18,10 @@ const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
 type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept" };
 
-const networkPolicyInputs = [
-	["AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE", "evidence.json"],
-	["AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE", "networkpolicy-config.json"],
-] as const;
+type NetworkPolicyEnvironment = Pick<NodeJS.ProcessEnv,
+	"ACK_NETWORKPOLICY_EVIDENCE_FILE" | "ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
 
-export function networkPolicyEnvironment(laneRoot: string): Pick<NodeJS.ProcessEnv,
-	"AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE" | "AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE"> {
+export function networkPolicyEnvironment(laneRoot: string): NetworkPolicyEnvironment {
 	const privateDirectory = (path: string) => {
 		const stat = lstatSync(path, { throwIfNoEntry: false });
 		assert(path.startsWith("/") && stat?.isDirectory() && !stat.isSymbolicLink() &&
@@ -38,13 +35,21 @@ export function networkPolicyEnvironment(laneRoot: string): Pick<NodeJS.ProcessE
 	const directory = join(secrets, "p1");
 	privateDirectory(directory);
 	assert(realpathSync(directory) === directory, "PREVIEW_NETWORKPOLICY_INPUT_PATH_INVALID");
-	return Object.fromEntries(networkPolicyInputs.map(([variable, name]) => {
+	const privateFile = (name: string) => {
 		const file = join(directory, name);
 		const stat = lstatSync(file, { throwIfNoEntry: false });
 		assert(stat?.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && (stat.mode & 0o077) === 0 &&
 			stat.uid === process.getuid?.() && realpathSync(file) === file, "PREVIEW_NETWORKPOLICY_INPUT_INVALID");
-		return [variable, file];
-	})) as Pick<NodeJS.ProcessEnv, "AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE" | "AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
+		return file;
+	};
+	const environment: NetworkPolicyEnvironment = {
+		ACK_NETWORKPOLICY_EVIDENCE_FILE: privateFile("evidence.json"),
+	};
+	const config = join(directory, "networkpolicy-config.json");
+	if (lstatSync(config, { throwIfNoEntry: false })) {
+		environment.ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE = privateFile("networkpolicy-config.json");
+	}
+	return environment;
 }
 
 export function previewCommand(env: NodeJS.ProcessEnv): Inputs {

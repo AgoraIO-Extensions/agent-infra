@@ -221,7 +221,7 @@ test("standalone accept selects the deployed p1 without a new branch or build", 
 	assert.deepEqual(previewCommand(env), { command: "accept" });
 });
 
-test("deploy binds both private NetworkPolicy inputs and fails closed", (t) => {
+test("deploy binds the required evidence and optional private config", (t) => {
 	const { dir } = fixture(t);
 	const laneRoot = join(dir, "lane");
 	const privateDirectory = join(laneRoot, ".secrets", "p1");
@@ -234,17 +234,29 @@ test("deploy binds both private NetworkPolicy inputs and fails closed", (t) => {
 	const evidence = join(privateDirectory, "evidence.json");
 	const config = join(privateDirectory, "networkpolicy-config.json");
 	writeFileSync(evidence, "fixture-evidence", { mode: 0o600 });
+	const evidenceOnly = networkPolicyEnvironment(canonicalLaneRoot);
+	assert.deepEqual(evidenceOnly, {
+		ACK_NETWORKPOLICY_EVIDENCE_FILE: realpathSync(evidence),
+	});
 	writeFileSync(config, "fixture-config", { mode: 0o600 });
 	const environment = networkPolicyEnvironment(canonicalLaneRoot);
 	assert.equal(
-		environment.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE,
+		environment.ACK_NETWORKPOLICY_EVIDENCE_FILE,
 		realpathSync(evidence),
 	);
 	assert.equal(
-		environment.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE,
+		environment.ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE,
 		realpathSync(config),
 	);
 	rmSync(config);
+	assert.deepEqual(networkPolicyEnvironment(canonicalLaneRoot), evidenceOnly);
+	writeFileSync(config, "fixture-config", { mode: 0o666 });
+	assert.throws(
+		() => networkPolicyEnvironment(canonicalLaneRoot),
+		/PREVIEW_NETWORKPOLICY_INPUT_INVALID/u,
+	);
+	rmSync(config);
+	rmSync(evidence);
 	assert.throws(
 		() => networkPolicyEnvironment(canonicalLaneRoot),
 		/PREVIEW_NETWORKPOLICY_INPUT_INVALID/u,
