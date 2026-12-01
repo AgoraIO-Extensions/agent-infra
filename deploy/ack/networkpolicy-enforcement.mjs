@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
@@ -450,10 +450,67 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	};
 }
 
-export function renderedWorkloadPlacementV1(renderedManifest, namespace) {
+const platformSessionNamespace = "agent-infra-preview-p1";
+
+export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl) {
+	if (namespace !== platformSessionNamespace) return undefined;
+	const name = namespace + "-session-eci";
+	const documents = renderedDocuments(renderedManifest);
+	if (documents.some((doc) =>
+		(doc.kind === "MutatingAdmissionPolicy" && doc.metadata?.name === name) ||
+		(doc.kind === "MutatingAdmissionPolicyBinding" &&
+			(doc.metadata?.name === name || doc.spec?.policyName === name))
+	)) return undefined;
+
+	const read = (resource, kind) => {
+		const object = JSON.parse(kubectl(["get", resource, name, "-o", "json"]));
+		const metadata = object?.metadata;
+		if (object?.kind !== kind || object.apiVersion !== "admissionregistration.k8s.io/v1" ||
+			metadata?.name !== name || metadata.namespace || metadata.deletionTimestamp ||
+			metadata.annotations?.["agent-infra.agora.io/p1-platform"] !== "p1" ||
+			metadata.labels?.["app.kubernetes.io/managed-by"] !== "agent-infra-preview-installer" ||
+			metadata.annotations?.["meta.helm.sh/release-name"] !== undefined)
+			fail("SESSION_PLACEMENT_UNPROVEN");
+		return object;
+	};
+	try {
+		const policy = read("mutatingadmissionpolicies", "MutatingAdmissionPolicy");
+		const binding = read("mutatingadmissionpolicybindings", "MutatingAdmissionPolicyBinding");
+		// The platform installer uses this same chart to own the amd64 p1 pair.
+		const expected = renderedDocuments(execFileSync("helm", [
+			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
+			"--namespace", namespace, "--kube-version", "1.36.0",
+			"--show-only", "templates/session-eci-placement.yaml",
+			"--set", "sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=true,sessionRuntimeScheduling.architecture=amd64",
+		], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] }));
+		const normalizedSpec = (object) => {
+			const spec = structuredClone(object.spec);
+			const match = spec.matchConstraints ?? spec.matchResources;
+			if (match.matchPolicy === "Equivalent") delete match.matchPolicy;
+			for (const rule of match.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
+			return spec;
+		};
+		if (expected.length !== 2 || ![policy, binding].every((live) => {
+			const desired = expected.find((object) =>
+				object.kind === live.kind && object.apiVersion === live.apiVersion && object.metadata?.name === name);
+			return desired && same(normalizedSpec(desired), normalizedSpec(live));
+		})) fail("SESSION_PLACEMENT_UNPROVEN");
+		return [policy, binding];
+	} catch {
+		fail("SESSION_PLACEMENT_UNPROVEN");
+	}
+}
+
+export function renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission) {
 	const target = renderedRolloutTarget(renderedManifest, namespace);
 	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
-	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(target.documents, namespace, target.computes.session);
+	let admissionDocuments = target.documents;
+	if (platformSessionAdmission) {
+		if (namespace !== platformSessionNamespace || target.requiredComputes.includes("acs") ||
+			target.computes.session !== "eci") fail("SESSION_PLACEMENT_UNPROVEN");
+		admissionDocuments = [...admissionDocuments, ...platformSessionAdmission];
+	}
+	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(admissionDocuments, namespace, target.computes.session);
 	if (target.sessionPlacement && target.sessionPlacement.architecture !== sessionArchitecture)
 		fail("SESSION_PLACEMENT_UNPROVEN");
 	return { ...target, sessionArchitecture };
@@ -1109,8 +1166,9 @@ export async function deriveNetworkPolicyDeploymentConfigV1({
 	bootstrapInputsFile,
 	renderedManifest,
 	namespace,
+	platformSessionAdmission,
 }) {
-	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
+	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
 	const spec = rendered.worker.spec.template.spec;
 	let source;
 	try {
@@ -1240,6 +1298,7 @@ export function validateNetworkPolicyEnforcementV1({
 	workerConfigurationSha256,
 	targetMatchesSource = true,
 	renderedManifest,
+	platformSessionAdmission,
 	observed,
 	atomicPeer,
 	now = Date.now(),
@@ -1248,6 +1307,7 @@ export function validateNetworkPolicyEnforcementV1({
 	const rendered = renderedWorkloadPlacementV1(
 		renderedManifest,
 		evidence.namespace.name,
+		platformSessionAdmission,
 	);
 	if (
 		rendered.placement.architecture !== evidence.placement.architecture ||
@@ -1912,10 +1972,12 @@ async function runGate() {
 	} catch {
 		fail("EVIDENCE_INVALID");
 	}
+	const platformSessionAdmission = !rollout && workloadManifest &&
+		readPlatformSessionAdmissionV1(workloadManifest, namespace, kubectl);
 	if (!evidenceFile && !trial) {
 		let rendered;
 		try {
-			rendered = renderedWorkloadPlacementV1(workloadManifest, namespace);
+			rendered = renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 		} catch {
 			fail("EVIDENCE_REQUIRED");
 		}
@@ -1940,11 +2002,12 @@ async function runGate() {
 			bootstrapInputsFile: workloadManifest === renderedManifest ? process.env.ACK_BOOTSTRAP_INPUTS_FILE : undefined,
 			renderedManifest: workloadManifest,
 			namespace,
+			platformSessionAdmission,
 		});
 
 	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
 	if (scope && projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
-	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace);
+	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);
 	const observed = scope ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
@@ -1959,6 +2022,7 @@ async function runGate() {
 		deploymentConfig,
 		maintenanceAcsNetworkEvidence: projected.maintenanceAcsNetworkEvidence,
 		renderedManifest: workloadManifest,
+		platformSessionAdmission,
 		workerConfigurationSha256,
 		targetMatchesSource,
 		atomicPeer,
