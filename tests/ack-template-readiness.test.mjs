@@ -727,7 +727,7 @@ childProcess.execFileSync = (command, args, options) => {
     if (elapsedDuringSubmit) throw new Error('POD_EXEC_BUSY_AFTER_ACCEPT');
     return String(Date.now());
   }
-  if (script.includes('createHash')) return job.runtimeModuleSha256;
+  if (script.includes('/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs')) return job.runtimeModuleSha256;
   const proofArgs = args.slice(scriptIndex + 2);
   fs.appendFileSync(path.join(directory, 'proof-roots.jsonl'), JSON.stringify(proofArgs[0]) + '\\n');
   proofArgs[0] = path.join(directory, proofArgs[0].replace('/var/lib/agent-runtime/', ''));
