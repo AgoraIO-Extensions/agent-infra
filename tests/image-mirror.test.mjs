@@ -7,6 +7,7 @@ import {
 	mirrorImages,
 	parseMirrorReferences,
 	parseSourcePrefixes,
+	planFromAdmittedPreview,
 	planFromPublication,
 	planFromRun,
 	summaryMarkdown,
@@ -48,6 +49,91 @@ const platformNames = [
 	"platform-worker",
 	"enterprise-directory-sync",
 ];
+test("the p1 writer restores only the admitted release digests after a queued destroy", () => {
+	const image = (name) => ({
+		repository: ghcr + "/" + name,
+		digest: digestOf(name),
+	});
+	const manifest = (names) => ({
+		commitSha: sha,
+		platform: "linux/amd64",
+		images: Object.fromEntries(names.map((name) => [name, image(name)])),
+	});
+	const release = {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			previewSlot: "p1",
+			sha,
+		},
+		manifests: {
+			platform: manifest(platformNames),
+			templates: manifest(templateNames),
+		},
+	};
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const plan = planFromAdmittedPreview(encode(release), sha);
+	const target = "registry.example/project/agent";
+	const stored = new Set([target + "/preview/p1/web@" + digestOf("web")]);
+	const copies = [];
+	const registry = {
+		manifest(ref) {
+			return stored.has(ref) ? ref.split("/").at(-1).split("@")[0] : undefined;
+		},
+		platform() {
+			return {
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				os: "linux",
+				architecture: "amd64",
+			};
+		},
+		copy(source, _, ref) {
+			assert.equal(ref, source.replace(ghcr, target + "/preview/p1"));
+			copies.push(ref);
+			stored.add(ref);
+		},
+	};
+	assert.equal(mirrorImages(plan, target, registry).status, "passed");
+	assert.equal(copies.length, 9);
+	assert.equal(
+		mirrorImages(plan, target, registry).images.every(
+			(row) => row.status === "present",
+		),
+		true,
+	);
+	assert.equal(copies.length, 9);
+	for (const mutate of [
+		(v) => {
+			delete v.source.previewSlot;
+		},
+		(v) => {
+			v.source.previewSlot = "p2";
+		},
+		(v) => {
+			v.source.sha = "c".repeat(40);
+		},
+		(v) => {
+			v.manifests.platform.images.web.repository = ghcr + "/preview/p1/web";
+		},
+		(v) => {
+			delete v.manifests.platform.images.web;
+		},
+		(v) => {
+			v.manifests.templates.platform = "linux/arm64";
+		},
+		(v) => {
+			v.manifests.platform.images.copy = image("web");
+		},
+	]) {
+		const rejected = structuredClone(release);
+		mutate(rejected);
+		assert.throws(
+			() => planFromAdmittedPreview(encode(rejected), sha),
+			/MIRROR_PREVIEW_RELEASE_INVALID/,
+		);
+	}
+});
+
 const lines = (names, ...args) =>
 	names.map((name) => indexLine(name, ...args)).join("\n");
 const run = {

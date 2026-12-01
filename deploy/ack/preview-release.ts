@@ -352,7 +352,7 @@ function deploymentRelease(branchSha256: string, sha: string, prepare: Run, plan
 			const image = plan.images.find((row) => row.name === imageName);
 			const repo = prefix + imageName;
 			assert(image && typeof image.digest === "string" && digest.test(image.digest) && image.source === repo + "@" + image.digest, "PREVIEW_PLAN_INVALID");
-			const mirrored = receipt.images.find((row) => row.name === imageName);
+			const mirrored = receipt.images.find((row) => row?.name === imageName);
 			assert(mirrored && (mirrored.status === "copied" || mirrored.status === "present") && mirrored.digest === image.digest, "PREVIEW_MIRROR_IMAGE_MISMATCH");
 			return [key, { repository: repo, digest: image.digest }];
 		})),
@@ -402,6 +402,47 @@ export function bootstrapBranchHash(runId: string, attempt: string, env: NodeJS.
 	return source.branchSha256;
 }
 
+export function readDestroyTarget(env: NodeJS.ProcessEnv, actions = github(env)) {
+	const { parentRunId, mainSha } = protectedExecutor("preview-destroy-target.json", env);
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p1 | destroy");
+	const first: Run = actions.api(`actions/runs/${parentRunId}/attempts/1`);
+	assert(trusted(first, definition) && first.id === parentRunId && first.run_attempt === 1 && first.head_sha === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	const value = JSON.parse(readReceipt(actions, first, artifacts(actions, first), "preview-destroy-target", "preview-destroy-target.json"));
+	assert(value.runId === String(parentRunId) && value.attempt === "1" && value.executor === mainSha, "PREVIEW_DESTROY_TARGET_INVALID");
+	return value;
+}
+
+function fields(object: unknown, keys: string[]): asserts object is Record<string, unknown> {
+	assert(object && typeof object === "object" && !Array.isArray(object) &&
+		Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key)), "PREVIEW_INSTALLED_RELEASE_INVALID");
+}
+
+export function installedManifestImages(manifests: unknown, sourceSha: string, skipIncomplete = false) {
+	if (skipIncomplete && Object.entries(manifestKeys).some(([group, roles]) => {
+		const manifest = (manifests as Record<string, any>)?.[group];
+		return !manifest || ["schemaVersion", "commitSha", "platform"].some(key => manifest[key] === undefined) ||
+			Object.keys(roles).some(role => !manifest.images?.[role]?.repository || !manifest.images[role].digest);
+	})) return [];
+	fields(manifests, Object.keys(manifestKeys));
+	const result: { name: string; digest: string }[] = [];
+	for (const [manifestName, keys] of Object.entries(manifestKeys)) {
+		const manifest = manifests[manifestName];
+		fields(manifest, ["schemaVersion", "commitSha", "platform", "images"]);
+		assert(manifest.schemaVersion === 1 && manifest.commitSha === sourceSha &&
+			manifest.platform === "linux/amd64", "PREVIEW_INSTALLED_RELEASE_INVALID");
+		const images = manifest.images;
+		fields(images, Object.keys(keys));
+		for (const [role, imageName] of Object.entries(keys)) {
+			const image = images[role];
+			fields(image, ["repository", "digest"]);
+			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
+				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
+			result.push({ name: imageName, digest: image.digest });
+		}
+	}
+	return result;
+}
+
 // Read only the producer named by the installed revision. Recovery never starts a build.
 export function installedPreviewRelease(output: string, state: { sourceRun: string; sourceSha: string; branchSha256: string }, env: NodeJS.ProcessEnv, actions = github(env)) {
 	const { mainSha } = protectedExecutor(output, env);
@@ -420,10 +461,6 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	const listed = artifacts(actions, run);
 	assert(listed.some(item => item.name === name && !item.expired), "PREVIEW_INSTALLED_RELEASE_MISSING");
 	const value = jsonObject(readReceipt(actions, run, listed, name, "preview-release.json"), "PREVIEW_INSTALLED_RELEASE_INVALID");
-	function fields(object: unknown, keys: string[]): asserts object is Record<string, unknown> {
-		assert(object && typeof object === "object" && !Array.isArray(object) &&
-			Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key)), "PREVIEW_INSTALLED_RELEASE_INVALID");
-	}
 	fields(value, ["source", "manifests"]);
 	const { source, manifests } = value;
 	const scoped = source && typeof source === "object" && Object.hasOwn(source, "previewSlot");
@@ -431,21 +468,7 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 	assert(!scoped || (slot === "p1" && source.previewSlot === slot), "PREVIEW_INSTALLED_RELEASE_INVALID");
 	assert(source.repository === repository && source.sha === state.sourceSha && source.branchSha256 === state.branchSha256 &&
 		positive(source.releaseRun) && positive(source.attempt), "PREVIEW_INSTALLED_RELEASE_INVALID");
-	fields(manifests, Object.keys(manifestKeys));
-	for (const [manifestName, keys] of Object.entries(manifestKeys)) {
-		const manifest = manifests[manifestName];
-		fields(manifest, ["schemaVersion", "commitSha", "platform", "images"]);
-		assert(manifest.schemaVersion === 1 && manifest.commitSha === state.sourceSha &&
-			manifest.platform === "linux/amd64", "PREVIEW_INSTALLED_RELEASE_INVALID");
-		const images = manifest.images;
-		fields(images, Object.keys(keys));
-		for (const [role, imageName] of Object.entries(keys)) {
-			const image = images[role];
-			fields(image, ["repository", "digest"]);
-			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
-				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
-		}
-	}
+	installedManifestImages(manifests, state.sourceSha);
 	writeFileSync(output, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
 }
 
@@ -483,44 +506,52 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 
 	const mirror = workflow(actions, "mirror-images.yml", "Mirror images", "workflow_run", `workflow_run | mirror-images | main | ${id}`);
 	const manualMirror = { ...mirror, event: "workflow_dispatch", title: `workflow_dispatch | mirror-images | main | ${id} | ${prepare.run_attempt}` };
-	const query = `event=workflow_run&branch=main&created=${encodeURIComponent(">=" + new Date(finished).toISOString())}&per_page=100`;
+	const runsSince = (definition: Workflow, since: number): Run[] => {
+		const created = encodeURIComponent(">=" + new Date(since).toISOString());
+		const pages = actions.api(`actions/workflows/${definition.id}/runs?event=${definition.event}&branch=main&created=${created}&per_page=100`, true);
+		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
+	};
 	const stale = new Set<number>();
+	const findReceipt = (runs: Run[], definition: Workflow, historical = false) => {
+		for (const run of runs) {
+			if (!trusted(run, definition) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed" ||
+				(historical && run.conclusion !== "success")) continue;
+			try {
+				assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
+				const attempt = mirrorProducer(actions, run, definition, prepare);
+				if (!attempt) {
+					stale.add(run.id);
+					continue;
+				}
+				const text = readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json");
+				const receipt = jsonObject(text, "PREVIEW_MIRROR_RECEIPT_INVALID") as MirrorReceipt;
+				return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
+			} catch (error) {
+				if (!historical || !(error instanceof Error) || ![
+					"PREVIEW_ARTIFACT_MISSING", "PREVIEW_ARTIFACT_INVALID", "PREVIEW_ARTIFACT_DIGEST_INVALID",
+					"PREVIEW_MIRROR_IMAGE_MISMATCH", "PREVIEW_MIRROR_RECEIPT_INVALID", "PREVIEW_MIRROR_JOB_INVALID",
+					"PREVIEW_MIRROR_UNTRUSTED", "MIRROR_PREVIEW_JOB_INVALID", "MIRROR_RUN_SOURCE_NOT_ON_MAIN",
+				].includes(error.message)) throw error;
+			}
+		}
+	};
 	let polls = 0;
 	let dispatchedAt: string | undefined;
 	const result = await poll(() => {
 		polls++;
-		const pages = actions.api(`actions/workflows/${mirror.id}/runs?${query}`, true);
-		const runs: Run[] = pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
-		for (const run of runs) {
-			if (!trusted(run, mirror) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed") continue;
-			assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-			const attempt = mirrorProducer(actions, run, mirror, prepare);
-			if (!attempt) {
-				stale.add(run.id);
-				continue;
-			}
-			const receipt: MirrorReceipt = JSON.parse(readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json"));
-			return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
+		const runs = runsSince(mirror, finished);
+		const automatic = findReceipt(runs, mirror);
+		if (automatic) return automatic;
+		// A prior attempt's manual mirror can finish even while the automatic one is queued.
+		if (!dispatchedAt && binding.parentAttempt > 1) {
+			const previous = findReceipt(runsSince(manualMirror, finished), manualMirror, true);
+			if (previous) return previous;
 		}
 		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
 		if (polls >= 2) {
 			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
-			const createdSince = new Date(Math.floor(Date.parse(dispatchedAt) / 1000) * 1000).toISOString();
-			const fallbackQuery = `event=workflow_dispatch&branch=main&created=${encodeURIComponent(">=" + createdSince)}&per_page=100`;
-			const fallbackPages = actions.api(`actions/workflows/${manualMirror.id}/runs?${fallbackQuery}`, true);
-			const fallbackRuns: Run[] = fallbackPages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
-			for (const run of fallbackRuns) {
-				if (!trusted(run, manualMirror) || stale.has(run.id) || run.status !== "completed") continue;
-				assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-				const attempt = mirrorProducer(actions, run, manualMirror, prepare);
-				if (!attempt) {
-					stale.add(run.id);
-					continue;
-				}
-				const receipt: MirrorReceipt = JSON.parse(readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json"));
-				return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
-			}
+			return findReceipt(runsSince(manualMirror, Math.floor(Date.parse(dispatchedAt) / 1000) * 1000), manualMirror);
 		}
 	}, wait);
 	writeJson(output, result.release);

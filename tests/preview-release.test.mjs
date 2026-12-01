@@ -17,6 +17,7 @@ import {
 	installedPreviewRelease,
 	preparePreviewRelease,
 	previewRelease,
+	readDestroyTarget,
 } from "../deploy/ack/preview-release.ts";
 
 const digestOf = (value) =>
@@ -804,38 +805,141 @@ test("waits for the automatic mirror and ignores unrelated, premature and lookal
 	assert.equal(polls, 1);
 });
 
+function addManualMirror(f, id, minute, receipt) {
+	const run = f.run(
+		id,
+		f.replies.get("actions/workflows/mirror-images.yml"),
+		"workflow_dispatch",
+		"workflow_dispatch | mirror-images | main | 71 | 1",
+		minute,
+	);
+	f.manualMirrors.push(run);
+	f.replies.set(`actions/runs/${id}/attempts/1`, run);
+	f.replies.set(
+		`actions/runs/${id}/attempts/1/jobs?per_page=100`,
+		f.jobs([f.job(run, "mirror", 0, minute, f.mirrorJob.steps)]),
+	);
+	f.artifacts(run, [["mirror-receipt-1", "mirror-receipt.json", receipt]]);
+	return run;
+}
+
+test("a parent retry consumes a manual mirror that finished after the parent timed out", async (t) => {
+	const f = fixture(t);
+	f.mirrors.length = 0;
+	await assert.rejects(
+		f.execute(async () => {}),
+		/PREVIEW_CHILD_TIMEOUT/,
+	);
+	assert.equal(f.mirrorDispatches.length, 1);
+	rmSync(f.parentFile);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	addManualMirror(f, 82, 5, f.receipt);
+	const api = f.actions.api;
+	f.actions.api = (path, ...args) => {
+		if (path.startsWith("actions/workflows/62/runs?event=workflow_dispatch")) {
+			const query = new URLSearchParams(path.split("?")[1]);
+			assert.equal(query.get("created"), ">=" + at(1, 30));
+		}
+		return api(path, ...args);
+	};
+	await f.execute(async () => {});
+	assert.equal(f.dispatches.length, 1);
+	assert.equal(f.mirrorDispatches.length, 1);
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
+});
+
+test("a parent retry dispatches a fresh mirror when historical runs cannot prove the selected build", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors.length = 0;
+	addManualMirror(f, 82, 4, f.receipt).display_title =
+		"workflow_dispatch | mirror-images | main | 70 | 1";
+	addManualMirror(f, 83, 5, f.receipt).display_title =
+		"workflow_dispatch | mirror-images | main | 71 | 2";
+	addManualMirror(f, 84, 6, f.receipt).conclusion = "cancelled";
+	addManualMirror(f, 85, 7, { ...f.receipt, previewSlot: "p2" });
+	addManualMirror(f, 86, 8, { ...f.receipt, sourceSha: main });
+	const changed = structuredClone(f.receipt);
+	changed.images[0].digest = digestOf("other build");
+	addManualMirror(f, 87, 9, changed);
+	const api = f.actions.api;
+	f.actions.api = (...args) => {
+		const reply = api(...args);
+		if (args[0] === "actions/workflows/62/dispatches") {
+			// Subsequent polls only see runs created after the new dispatch.
+			f.manualMirrors.length = 0;
+			addManualMirror(f, 88, 10, f.receipt);
+		}
+		return reply;
+	};
+	await f.execute(async () => {});
+	assert.deepEqual(f.mirrorDispatches, [
+		{ ref: "main", inputs: { publish_run_id: "71", publish_attempt: "1" } },
+	]);
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
+});
+
+test("a parent retry can use a completed manual mirror while the automatic mirror is queued", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+	addManualMirror(f, 82, 5, f.receipt);
+	await f.execute();
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
+test("a parent retry finds a historical manual mirror that completes after the first poll", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+	const manual = addManualMirror(f, 82, 5, f.receipt);
+	manual.status = "in_progress";
+	manual.conclusion = null;
+	let waits = 0;
+	await f.execute(() => {
+		assert.equal(++waits, 1);
+		manual.status = "completed";
+		manual.conclusion = "success";
+	});
+	assert.equal(f.mirrorDispatches.length, 0);
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
+});
+
+test("a parent retry with no manual receipt keeps waiting for the queued automatic mirror", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors[0] = { ...f.mirror, status: "queued", conclusion: null };
+	let waits = 0;
+	await f.execute(() => {
+		if (++waits === 3) f.mirrors[0] = f.mirror;
+		assert(waits <= 3);
+	});
+	assert.equal(waits, 3);
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
 test("dispatches one bound mirror fallback when workflow_run is missing", async (t) => {
 	const f = fixture(t);
 	f.mirrors.length = 0;
-	const manual = f.run(
-		82,
-		{
-			id: 62,
-			name: "Mirror images",
-			path: ".github/workflows/mirror-images.yml",
-		},
-		"workflow_dispatch",
-		"workflow_dispatch | mirror-images | main | 71 | 1",
-		5,
-	);
-	f.manualMirrors.push(manual);
+	const manual = addManualMirror(f, 82, 5, f.receipt);
 	f.replies.set("actions/runs/82/attempts/1", {
 		...manual,
 		created_at: at(5, 1),
 	});
-	f.replies.set(
-		"actions/runs/82/attempts/1/jobs?per_page=100",
-		f.jobs([
-			f.job(manual, "mirror", 0, 5, [
-				{
-					name: "Upload mirror receipt",
-					status: "completed",
-					conclusion: "success",
-				},
-			]),
-		]),
-	);
-	f.artifacts(manual, [["mirror-receipt-1", "mirror-receipt.json", f.receipt]]);
 	await f.execute(async () => {});
 	assert.deepEqual(f.mirrorDispatches, [
 		{
@@ -1572,4 +1676,50 @@ else process.stdout.write(JSON.stringify(require("./read-responses.json")[endpoi
 		/PREVIEW_ARTIFACT_DIGEST_INVALID/,
 	);
 	assert.equal(existsSync(output), false);
+});
+
+test("a destroy rerun reads only the first target receipt of that protected run", (t) => {
+	const f = fixture(t);
+	const workflow = {
+		id: 99,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const id = Number(f.env.GITHUB_RUN_ID);
+	const first = f.run(
+		id,
+		workflow,
+		"workflow_dispatch",
+		"deploy-preview | p1 | destroy",
+		0,
+	);
+	f.env.GITHUB_RUN_ATTEMPT = "3";
+	f.replies.set("actions/workflows/deploy-preview.yml", workflow);
+	f.replies.set("actions/runs/" + id + "/attempts/1", first);
+	const target = {
+		runId: String(id),
+		attempt: "1",
+		executor: main,
+		namespaceHash: null,
+		versionHash: null,
+		images: [],
+	};
+	const [row] = f.artifacts(first, [
+		["preview-destroy-target", "preview-destroy-target.json", target],
+	]);
+	const read = () => readDestroyTarget(f.env, f.actions);
+	assert.deepEqual(read(), target);
+	for (const [obj, key, value] of [
+		[target, "runId", "88"],
+		[target, "attempt", "2"],
+		[target, "executor", sha],
+		[first, "display_title", "deploy-preview | p1 | deploy"],
+		[row, "expired", true],
+		[row, "digest", "invalid"],
+	]) {
+		const old = obj[key];
+		obj[key] = value;
+		assert.throws(read, /PREVIEW_/);
+		obj[key] = old;
+	}
 });
