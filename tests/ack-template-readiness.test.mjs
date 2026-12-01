@@ -3089,7 +3089,9 @@ test("normal virtual Codex SDK measurements bind both compute backends to provid
 	const eci = { "k8s.aliyun.com/eci-instance-id": "eci-test1" };
 	const acs = { "alibabacloud.com/instance-id": "acs-test2" };
 	const observed = (j, annotations) =>
-		preflight.observedSdkComputeInstance(j, { metadata: { annotations } });
+		preflight.observedPreflightComputeInstance(j, {
+			metadata: { annotations },
+		});
 	assert.equal(observed(job, eci), "eci-test1");
 	assert.throws(() => observed(job, acs), /PREFLIGHT_COMPUTE_DRIFT/);
 	assert.throws(() => observed(job, {}), /PREFLIGHT_COMPUTE_DRIFT/);
@@ -3103,4 +3105,45 @@ test("normal virtual Codex SDK measurements bind both compute backends to provid
 		/PREFLIGHT_COMPUTE_DRIFT/,
 	);
 	assert.equal(observed({ ...job, transport: undefined }, {}), undefined);
+});
+
+test("retained native Codex capacity binds its original ECI instance and rejects other placements", () => {
+	const job = {
+		...executorJob,
+		codexSessionExecutor: undefined,
+		retainedNativeEci: true,
+		validationContext: {
+			sourceCommit: baseJob.sourceCommit,
+			clusterUid: "cluster-a",
+			namespace: baseJob.namespace,
+			namespaceUid: "namespace-a",
+			installationId: "installation-a",
+		},
+	};
+	const valid = validateTemplatePreflightJob(job);
+	const eci = { "k8s.aliyun.com/eci-instance-id": "eci-test1" };
+	const acs = { "alibabacloud.com/instance-id": "acs-test2" };
+	const observed = (annotations) =>
+		preflight.observedPreflightComputeInstance(valid, {
+			metadata: { annotations },
+		});
+	assert.equal(observed(eci), "eci-test1");
+	for (const annotations of [{}, acs, { ...eci, ...acs }])
+		assert.throws(() => observed(annotations), /PREFLIGHT_COMPUTE_DRIFT/);
+	assert.throws(
+		() => preflight.assertAcsTemplatePreflightJob(valid, "eci"),
+		/PREFLIGHT_ACS_JOB_INVALID/,
+	);
+	for (const change of [
+		{ transport: "paseo-sdk-pod" },
+		{ sessionRuntimePlacement: { compute: "acs", architecture: "amd64" } },
+		{ placement: ecsJob.placement },
+		{ validationContext: undefined },
+		{ codexSessionExecutor: executorPolicy },
+		{ retainedNativeEci: false },
+	])
+		assert.throws(
+			() => validateTemplatePreflightJob({ ...job, ...change }),
+			/PREFLIGHT_RETAINED_ECI_JOB_INVALID/,
+		);
 });

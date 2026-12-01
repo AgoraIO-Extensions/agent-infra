@@ -159,7 +159,7 @@ export function validateTemplatePreflightJob(value) {
 		"approvedRelayOrigin", "grantPrivateKeyFile", "runtimeServiceTokenFile", "relayKeyFile",
 		"sessionRuntimePlacement", "expectedResourceLimits", "expectedNodePrefix", "expectedReply", "placement", "imagePullSecret",
 		"podReadyTimeoutSeconds", "resourceProfileRef", "resources", "codexSessionExecutor", "workspaceSnapshotEgress", "storageSize", "storageClassName", "modelEgress", "dnsEgress", "allowedPodTopologyLabelValues", "validationContext",
-		"imageCacheId",
+		"imageCacheId", "retainedNativeEci",
 	]);
 	if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error("JOB_UNBOUNDED");
 	if (value.transport !== undefined) {
@@ -170,6 +170,14 @@ export function validateTemplatePreflightJob(value) {
 	if (value.validationContext !== undefined) {
 		const target = templateValidationContextV1Schema.parse(value.validationContext);
 		if (target.sourceCommit !== value.sourceCommit || target.namespace !== value.namespace) throw new Error("PREFLIGHT_TARGET_INVALID");
+	}
+	if (value.retainedNativeEci !== undefined) {
+		const selector = value.placement?.nodeSelector;
+		if (value.retainedNativeEci !== true || value.templateId !== "codex" || value.driver !== "codex" ||
+			value.protocol !== "openai-responses-v1" || value.transport !== undefined || value.sessionRuntimePlacement !== undefined ||
+			value.codexSessionExecutor !== undefined || !value.resourceProfileRef || !value.validationContext ||
+			selector?.type !== "virtual-kubelet" || selector["kubernetes.io/arch"] !== "amd64")
+			throw new Error("PREFLIGHT_RETAINED_ECI_JOB_INVALID");
 	}
 	if (value.imageCacheId !== undefined && (!/^imc-[a-z0-9]+$/u.test(value.imageCacheId) || value.sessionRuntimePlacement || value.placement?.nodeSelector?.type !== "virtual-kubelet"))
 		throw new Error("PREFLIGHT_CACHE_INVALID");
@@ -246,7 +254,8 @@ export function observedTrialEciInstance(pod) {
 	return instance;
 }
 
-export function observedSdkComputeInstance(job, pod) {
+export function observedPreflightComputeInstance(job, pod) {
+	if (job.retainedNativeEci === true) return observedTrialEciInstance(pod);
 	if (job.transport !== "paseo-sdk-pod" || job.placement?.nodeSelector?.type !== "virtual-kubelet") return undefined;
 	const instance = observedComputeInstanceIdV1(job.sessionRuntimePlacement?.compute ?? "eci", pod.metadata?.annotations);
 	assert(instance, "PREFLIGHT_COMPUTE_DRIFT");
@@ -795,7 +804,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		const measurementPod = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
-		const computeInstance = observedSdkComputeInstance(job, measurementPod);
+		const computeInstance = observedPreflightComputeInstance(job, measurementPod);
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
 		const measurementNode = readNode(measurementPod);
 		await writePodStartupReceipt(job, { name, owner }, measurementPod);
@@ -833,6 +842,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix: job.expectedNodePrefix ?? "virtual-kubelet-",
 			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
 			...(computeInstance ? { computeInstanceId: computeInstance } : {}),
+			...(job.retainedNativeEci ? { retainedNativeEci: true } : {}),
    ...(job.sessionRuntimePlacement ? { sessionRuntimePlacement: job.sessionRuntimePlacement } : {}),
 			...(job.resourceProfileRef === undefined ? {} : { resources: controlResources(job) }),
 			expectedReply: job.expectedReply ?? "READY", runtimeModuleSha256: actualModuleHash,
@@ -873,7 +883,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 		const observed = JSON.parse(run([...kubeArgs, "get", "pod", name, "-o", "json"]));
 		readValidationTarget();
-		if (computeInstance) assert.equal(observedSdkComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");
+		if (computeInstance) assert.equal(observedPreflightComputeInstance(job, observed), computeInstance, "PREFLIGHT_COMPUTE_DRIFT");
 		if (observed.metadata.uid !== measurementPod.metadata.uid ||
 			observed.metadata.labels["agent-infra.validation-owner"] !== owner ||
 			observed.spec.containers[0].image !== job.imageReference ||
