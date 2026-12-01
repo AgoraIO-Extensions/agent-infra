@@ -35,6 +35,7 @@ import {
 	matchesComputeLabelsV1,
 	maxEvidenceAgeMs,
 	placementSelectorSha256V1,
+	readPlatformSessionAdmissionV1,
 	renderedWorkloadPlacementV1,
 	validateNetworkPolicyEnforcementV1,
 } from "./networkpolicy-enforcement.mjs";
@@ -76,6 +77,9 @@ const singleServiceVariants = new Set([
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const canonical = canonicalJsonValueV1;
+const platformAdmissionDigest = (objects) => objects && sha256(JSON.stringify(canonical(
+	objects.map(({ metadata, spec }) => ({ uid: metadata.uid, spec })),
+)));
 const same = (a, b) =>
 	JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 
@@ -315,6 +319,7 @@ export function probePlanV1({
 	config,
 	workerConfigurationSha256,
 	renderedManifest,
+	platformSessionAdmission,
 	atomicPeer,
 	nodes,
 	controllers = [],
@@ -343,7 +348,7 @@ export function probePlanV1({
 	if (!singleServiceVariants.has(split.base)) fail("PROBE_VARIANT_UNSUPPORTED");
 	if (!networkPolicyVariantsV1(config).includes(variant))
 		fail("PROBE_VARIANT_INVALID");
-	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
+	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
 	const { placement } = rendered;
 	const candidates = eciCandidateNodesV1(nodes, placement.architecture);
 	if (candidates.length === 0) fail("NO_CANDIDATE_NODE");
@@ -388,6 +393,7 @@ export function probePlanV1({
 			...(computes === undefined ? {} : { computes }),
 			workerConfigurationSha256,
 			renderedManifestSha256: sha256(renderedManifest),
+			...(platformSessionAdmission && { platformSessionAdmissionSha256: platformAdmissionDigest(platformSessionAdmission) }),
 			...(atomicPeer && { atomicPeerManifestSha256: atomicPeer.renderedManifestSha256 }),
 			createdAt: new Date(now).toISOString(),
 			nodes: plans.map((plan) => plan.entry),
@@ -887,7 +893,7 @@ function option(argv, name) {
 	return index === -1 ? undefined : argv[index + 1];
 }
 
-async function inputs(namespace) {
+async function inputs(namespace, kubectl) {
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 	if (!rendered) fail("RENDERED_MANIFEST_REQUIRED");
 	let renderedManifest;
@@ -899,13 +905,15 @@ async function inputs(namespace) {
 	} catch {
 		fail("RENDERED_MANIFEST_REQUIRED");
 	}
+	const platformSessionAdmission = readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl);
 	const { config, workerConfigurationSha256 } =
 		await deriveNetworkPolicyDeploymentConfigV1({
 			bootstrapInputsFile: process.env.ACK_BOOTSTRAP_INPUTS_FILE,
 			renderedManifest,
 			namespace,
+			platformSessionAdmission,
 		});
-	return { config, workerConfigurationSha256, renderedManifest, atomicPeer: atomicRolloutPeerV1(peerManifest, namespace) };
+	return { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer: atomicRolloutPeerV1(peerManifest, namespace) };
 }
 
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -918,9 +926,9 @@ export async function main(argv) {
 	const kubectl = makeKubectl(namespace);
 	if (command === "render") {
 		if (existsSync(join(dir, "run.json"))) fail("RUN_EXISTS");
-		const { config, workerConfigurationSha256, renderedManifest, atomicPeer } =
-			await inputs(namespace);
-		const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace), false, atomicPeer);
+		const { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer } =
+			await inputs(namespace, kubectl);
+		const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission), false, atomicPeer);
 		const nodes = observed.nodes;
 		const plan = probePlanV1({
 			runId: option(argv, "run-id"),
@@ -928,6 +936,7 @@ export async function main(argv) {
 			config,
 			workerConfigurationSha256,
 			renderedManifest,
+			platformSessionAdmission,
 			atomicPeer,
 			nodes,
 			controllers: observed.controllers,
@@ -983,7 +992,7 @@ export async function main(argv) {
 			dir,
 			kubectl,
 			namespace,
-			inputs: await inputs(namespace),
+			inputs: await inputs(namespace, kubectl),
 			clusterId: process.env.ACK_CLUSTER_ID,
 			validForMs: option(argv, "valid-hours")
 				? Number(option(argv, "valid-hours")) * 3_600_000
@@ -1002,7 +1011,7 @@ export function assembleEvidenceV1({
 	dir,
 	kubectl,
 	namespace,
-	inputs: { config, workerConfigurationSha256, renderedManifest, atomicPeer },
+	inputs: { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, atomicPeer },
 	clusterId,
 	validForMs,
 	now = Date.now(),
@@ -1011,10 +1020,11 @@ export function assembleEvidenceV1({
 	if (
 		workerConfigurationSha256 !== run.workerConfigurationSha256 ||
 		sha256(renderedManifest) !== run.renderedManifestSha256 ||
+		platformAdmissionDigest(platformSessionAdmission) !== run.platformSessionAdmissionSha256 ||
 		atomicPeer?.renderedManifestSha256 !== run.atomicPeerManifestSha256
 	)
 		fail("INPUTS_CHANGED_SINCE_RENDER");
-	const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace), true, atomicPeer);
+	const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission), true, atomicPeer);
 	const nodes = eciCandidateNodesV1(observed.nodes, run.placement.architecture);
 	if (
 		!same(
@@ -1058,6 +1068,7 @@ export function assembleEvidenceV1({
 		deploymentConfig: config,
 		workerConfigurationSha256,
 		renderedManifest,
+		platformSessionAdmission,
 		observed,
 		atomicPeer,
 		now,

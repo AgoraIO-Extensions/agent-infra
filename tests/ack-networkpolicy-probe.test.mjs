@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cp, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -657,14 +658,44 @@ test("probe output and settling treat only known outcomes as results", async () 
 	);
 });
 
-test("render writes the plan through the CLI without touching the cluster", async () => {
+test("p1 render reads platform admission and preserves the release manifest digest", async () => {
+	const namespace = "agent-infra-preview-p1";
 	const directory = await mkdtemp(join(tmpdir(), "np-probe-cli-"));
 	const config = networkPolicyDeploymentConfig();
-	const { bootstrapInputsFile, renderedManifest } =
+	const { bootstrapInputsFile, renderedManifest: chartOwnedManifest } =
 		await workerConfigurationInputs(
 			directory,
 			workerConfigurationSource(config),
+			{ namespace },
 		);
+	const objects = parseAllDocuments(chartOwnedManifest).map((d) => d.toJS());
+	const admission = objects.filter((item) =>
+		item.kind.startsWith("MutatingAdmission"),
+	);
+	for (const item of admission) {
+		item.metadata.uid = "00000001-0000-4000-8000-000000000000";
+		item.metadata.annotations = { "agent-infra.agora.io/p1-platform": "p1" };
+		item.metadata.labels = {
+			"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
+		};
+		if (item.kind === "MutatingAdmissionPolicy")
+			item.spec.matchConstraints.resourceRules = [
+				{
+					apiGroups: [""],
+					apiVersions: ["v1"],
+					operations: ["CREATE"],
+					resources: ["pods"],
+				},
+			];
+	}
+	const renderedManifest = objects
+		.filter(
+			(item) =>
+				!admission.includes(item) &&
+				!item.metadata?.name?.endsWith("-session-network-compute"),
+		)
+		.map((item) => stringify(item))
+		.join("---\n");
 	const renderedFile = join(directory, "rendered.yaml");
 	await writeFile(renderedFile, renderedManifest);
 	const calls = join(directory, "calls.log");
@@ -673,7 +704,12 @@ test("render writes the plan through the CLI without touching the cluster", asyn
 		kubectl,
 		`#!/usr/bin/env node
 require("node:fs").appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");
-process.stdout.write(JSON.stringify({ items: process.argv.includes("nodes") ? ${JSON.stringify([virtualNode(nodeNames[0], 1), ecsNode])} : [] }));
+const args = process.argv.slice(2);
+const pair = ${JSON.stringify(admission)};
+if (process.env.PROBE_TEST_REPLACE_POLICY) pair[0].metadata.uid = "00000002-0000-4000-8000-000000000000";
+const object = args.includes("mutatingadmissionpolicies") ? pair[0]
+	: args.includes("mutatingadmissionpolicybindings") ? pair[1] : undefined;
+process.stdout.write(JSON.stringify(object ?? { items: process.argv.includes("nodes") ? ${JSON.stringify([virtualNode(nodeNames[0], 1), ecsNode])} : [] }));
 `,
 		{ mode: 0o700 },
 	);
@@ -699,7 +735,23 @@ process.stdout.write(JSON.stringify({ items: process.argv.includes("nodes") ? ${
 	assert.equal(JSON.parse(result.stdout).files, 5);
 	for (const line of (await readFile(calls, "utf8")).trim().split("\n"))
 		assert.equal(JSON.parse(line).includes("get"), true, line);
-	assert.equal(loadRun(dir).nodes.length, 1);
+	const run = loadRun(dir);
+	assert.equal(run.nodes.length, 1);
+	assert.equal(
+		run.renderedManifestSha256,
+		createHash("sha256").update(renderedManifest).digest("hex"),
+	);
+	assert.match(run.platformSessionAdmissionSha256, /^[a-f0-9]{64}$/u);
+	const replaced = spawnSync(
+		process.execPath,
+		[script, "assemble", "--dir", dir],
+		{
+			encoding: "utf8",
+			env: { ...env, PROBE_TEST_REPLACE_POLICY: "1" },
+		},
+	);
+	assert.equal(replaced.status, 2);
+	assert.equal(JSON.parse(replaced.stderr).code, "INPUTS_CHANGED_SINCE_RENDER");
 	const again = spawnSync(
 		process.execPath,
 		[script, "render", "--dir", dir, "--run-id", "abc123"],
