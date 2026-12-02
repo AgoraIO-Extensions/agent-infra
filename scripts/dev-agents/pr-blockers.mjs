@@ -105,7 +105,7 @@ export function diagnose(
 		};
 	}
 	const rule = protectionFor(
-		repository.branchProtectionRules.nodes,
+		repository.branchProtectionRules?.nodes ?? [],
 		pr.baseRefName,
 	);
 	if (pr.isDraft)
