@@ -94,15 +94,17 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 事项，合成一条消息经 `--notify` 命令发给人，消息从 stdin 传入。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
 消失后再出现时重新送达。最近一次结果写在本地状态目录的 `patrol/last.json`。
 
-在 Codex Desktop 中为巡检创建 cron automation：项目选保持在最新 main 的 checkout，频率每 15 分钟，模型
-`gpt-6-luna`、推理强度 `medium`，提示词为：
+巡检每 15 分钟由 macOS launchd 运行一次。脚本本身不需要模型；Codex Desktop 的 cron automation 只支持按小时或按周
+的周期，15 分钟只能用挂在某个会话上的 heartbeat，而且要求 Desktop 保持打开。在用户级 `~/Library/LaunchAgents/` 放一个
+LaunchAgent：
 
-```text
-在当前 checkout 运行 `node scripts/dev-agents/patrol.mjs --notify '<发给人的命令>'`，原样回复它的输出。
-不要派单、不要修改 GitHub 或部署，也不要处理输出中的事项；退出码 2 表示部分读取失败，照样回复。
-```
+- `ProgramArguments`：`node <最新 main checkout>/scripts/dev-agents/patrol.mjs --refresh --notify '<发给人的命令>'`。
+  `--refresh` 在 checkout 干净且停在 detached HEAD 时先快进到最新 main，新代码从下一轮生效。
+- `StartInterval` 为 `900`；`EnvironmentVariables` 的 `PATH` 包含 node、gh、git 和发送命令所在的目录。
+- `StandardOutPath`、`StandardErrorPath` 指向本地状态目录下的 `patrol/launchd.log`，作为运行记录。
 
-`<发给人的命令>` 写本机的企业微信发送命令，位置见用户级共享信息。Codex Desktop 需要保持打开，automation 才会运行。
+用 `launchctl bootstrap gui/$(id -u) <plist 文件>` 加载，`launchctl kickstart gui/$(id -u)/<Label>` 立即运行一次。
+`<发给人的命令>` 写本机的企业微信发送命令，位置见用户级共享信息。
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
 namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在

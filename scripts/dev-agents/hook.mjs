@@ -49,22 +49,25 @@ function ghJson(args) {
 }
 
 export const FETCH_ATTEMPTS = 4;
+export const FETCH_TIMEOUT_MS = 15_000;
 
 // github.com over HTTPS drops TLS handshakes intermittently from this network;
-// retry a few times before treating main as unreachable.
+// retry a few times before treating main as unreachable. Every attempt has its
+// own timeout so the whole call fits the hook timeout: four attempts plus the
+// waits stay under PreToolUse's 90 seconds, and SessionStart (30 seconds)
+// makes a single shorter attempt.
 export function fetchMain(
 	root,
 	git = run,
 	sleep = (ms) => execFileSync("sleep", [String(ms / 1000)]),
+	{ attempts = FETCH_ATTEMPTS, timeout = FETCH_TIMEOUT_MS } = {},
 ) {
-	for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
+	for (let attempt = 1; attempt <= attempts; attempt += 1) {
 		try {
-			git("git", ["-C", root, "fetch", "-q", "origin", "main"], {
-				timeout: 30_000,
-			});
+			git("git", ["-C", root, "fetch", "-q", "origin", "main"], { timeout });
 			return true;
 		} catch {
-			if (attempt < FETCH_ATTEMPTS) sleep(2_000 * attempt);
+			if (attempt < attempts) sleep(2_000 * attempt);
 		}
 	}
 	return false;
@@ -197,7 +200,9 @@ function workflowPathOfRun(runId) {
 	return ghJson(["api", `repos/${REPOSITORY}/actions/runs/${runId}`]).path;
 }
 
-function refreshDetachedCheckout(root) {
+// Fast-forward a clean, detached checkout to the latest main; keep it as is when
+// it is on a branch, dirty, diverged or offline.
+export function refreshDetachedCheckout(root) {
 	try {
 		run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], { timeout: 5_000 });
 		return;
@@ -210,7 +215,8 @@ function refreshDetachedCheckout(root) {
 			""
 		)
 			return;
-		if (!fetchMain(root)) return;
+		if (!fetchMain(root, run, undefined, { attempts: 1, timeout: 12_000 }))
+			return;
 		run(
 			"git",
 			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
