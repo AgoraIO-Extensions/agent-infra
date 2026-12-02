@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	acceptanceCriteriaNotPassed,
 	checkPullRequestCreate,
-	uncheckedAcceptanceCriteria,
 } from "../scripts/dev-agents/hook.mjs";
 import {
 	logIssue,
@@ -208,22 +208,44 @@ test("pull request creation is checked against main and the Issue Gate rules", a
 		);
 		const closes = file("closes.md", `Closes #12\n${provenance("s1")}`);
 		assert.equal(await checkPullRequestCreate(closes, dir, fakeApi()), null);
+		const issueBody =
+			"- [ ] **AC-1:** open\n- [x] **AC-2:** done\n- [ ] **AC-3:** open";
+		assert.match(
+			await checkPullRequestCreate(closes, dir, fakeApi({ issueBody })),
+			/AC-1、AC-3 在 PR 正文验收表中不是 pass/,
+		);
+		const table = (rows) =>
+			file(
+				"table.md",
+				`Closes #12\n\n| AC | Status | Evidence |\n| --- | --- | --- |\n${rows}\n${provenance("s1")}`,
+			);
+		assert.equal(
+			await checkPullRequestCreate(
+				table("| AC-1 | pass | test |\n| AC-3 | `PASS` | test |"),
+				dir,
+				fakeApi({ issueBody }),
+			),
+			null,
+		);
 		assert.match(
 			await checkPullRequestCreate(
-				closes,
+				table(
+					"| AC-1 | pass | test |\n| AC-2 | fail | regressed |\n| AC-3 | pending | later |",
+				),
 				dir,
-				fakeApi({ issueBody: "- [ ] **AC-1:** open\n- [x] **AC-2:** done" }),
+				fakeApi({ issueBody }),
 			),
-			/还有 1 条 AC 未勾选/,
+			/AC-2、AC-3 在 PR 正文验收表中不是 pass/,
 		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-	assert.equal(
-		uncheckedAcceptanceCriteria(
+	assert.deepEqual(
+		acceptanceCriteriaNotPassed(
 			"- [ ] **AC-1:** a\n- [ ] note\n  - [ ] **AC-2:** b",
+			"<!-- | AC-1 | pass | -->\n```\n| AC-2 | pass |\n```",
 		),
-		2,
+		["AC-1", "AC-2"],
 	);
 });
 
