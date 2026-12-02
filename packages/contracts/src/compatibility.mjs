@@ -3940,7 +3940,7 @@ function isAgentDefaultPayerPreviewKeyOpenApiAddition(previous, current) {
 	const path = "/api/v2/agent-applications/model-candidates";
 	const before = previous.paths?.[path]?.post;
 	const after = current.paths?.[path]?.post;
-	if (!before || !after || before.parameters !== undefined) return false;
+	if (!after || (before && before.parameters !== undefined)) return false;
 	const expected = {
 		in: "header",
 		name: "Idempotency-Key",
@@ -3957,10 +3957,11 @@ function isAgentDefaultPayerPreviewKeyOpenApiAddition(previous, current) {
 		!sameValue(after.parameters[0], expected)
 	)
 		return false;
-	const normalized = structuredClone(current);
-	delete normalized.paths[path].post.parameters;
-	normalized.paths[path].post.description = before.description;
-	return sameValue(previous, normalized);
+	const normalized = structuredClone(after);
+	delete normalized.parameters;
+	if (!before) return true;
+	normalized.description = before.description;
+	return sameValue(before, normalized);
 }
 
 function isApplicationModelCandidates3146OpenApiAddition(previous, current) {
@@ -8232,7 +8233,25 @@ function isSessionBrowserControlAddition(previous, current) {
 	});
 }
 
+function normalizeAgentDefaultPayerPreviewHeader(previous, current) {
+	const path = "/api/v2/agent-applications/model-candidates";
+	const operation = current.paths?.[path]?.post;
+	if (!operation?.parameters?.length) return current;
+	if (!isAgentDefaultPayerPreviewKeyOpenApiAddition(previous, current))
+		return current;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path].post.parameters;
+	normalized.paths[path].post.description =
+		previous.paths?.[path]?.post?.description ??
+		"Active browser session only; no Authorization header or query. Template readiness and current user authority are checked. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.";
+	return normalized;
+}
+
 function evaluateBreakingChanges(originalPrevious, originalCurrent) {
+	originalCurrent = normalizeAgentDefaultPayerPreviewHeader(
+		originalPrevious,
+		originalCurrent,
+	);
 	const beforeBusy = normalizeWecomBusyCommandReceiptAddition(
 		originalPrevious,
 		originalCurrent,
