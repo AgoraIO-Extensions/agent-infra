@@ -263,6 +263,12 @@ test("native single-Agent publisher checks a pinned mirror against its deploymen
 	await run(previewPrefix, previewMirror, refused);
 	await run(repositoryPrefix, previewMirror, refused, p1);
 	await run(repositoryPrefix + "/preview/p2", previewMirror, refused, p1);
+	await run(
+		repositoryPrefix + "/preview/p2",
+		{ repositoryPrefix, receipt: { ...previewReceipt, previewSlot: "p2" } },
+		refused,
+		"agent-infra-preview-p2",
+	);
 	await run("other.example.test/preview/p1", previewMirror, refused, p1);
 	await run(previewPrefix, { repositoryPrefix, receipt }, refused, p1);
 	await run(repositoryPrefix, undefined, refused);

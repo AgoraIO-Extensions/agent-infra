@@ -630,8 +630,9 @@ function matchesSingleAgentImage(reference, templateId, digest, context, mirror)
 	if (receipt?.status !== "passed" || typeof mirror.repositoryPrefix !== "string" || receipt.sourceSha !== context.sourceCommit || !Array.isArray(receipt.images)) return false;
 	let destination = mirror.repositoryPrefix;
 	if (receipt.schemaVersion === 2) {
-		if (context.namespace !== "agent-infra-preview-p1" || receipt.previewSlot !== "p1") return false;
-		destination += "/preview/p1";
+		const slot = receipt.previewSlot;
+		if (slot !== "p1" || context.namespace !== `agent-infra-preview-${slot}`) return false;
+		destination += `/preview/${slot}`;
 	} else if (receipt.schemaVersion !== 1 || receipt.previewSlot !== undefined) return false;
 	const matches = receipt.images.filter(image => image.name === name);
 	return matches.length === 1 && matches[0].digest === digest && ["copied", "present"].includes(matches[0].status) &&
