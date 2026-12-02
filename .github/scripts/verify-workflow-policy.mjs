@@ -4,12 +4,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
-// changes rerun the head's latest CI run through ci-waiver.yml instead.
-const CI_PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited", "ready_for_review"];
+// changes rerun the head's latest CI run through ci-waiver.yml instead. Body
+// edits rerun only PR Gate through pr-gate-refresh.yml, and no CI job depends
+// on Draft state, so neither event restarts the whole validation (#4934).
+const CI_PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened"];
 const CI_NOT_WAIVED = "needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true'";
 const CI_JOB_CONDITIONS = {
   "ci-exemption": undefined,
@@ -399,6 +401,21 @@ export function validateWorkflowDocuments(workflows) {
       !sameObject(waiverStep?.env, {GITHUB_TOKEN: "${{ github.token }}"})) {
     errors.push("CI waiver must only rerun CI for ci:skip changes with minimal permissions");
   }
+  const refresh = workflows["pr-gate-refresh.yml"];
+  const refreshJob = refresh?.jobs?.refresh;
+  const refreshStep = refreshJob?.steps?.find((step) => step.name === "Rerun PR Gate of the current head");
+  if (refresh?.name !== "PR Gate refresh" ||
+      Object.keys(refresh?.on ?? {}).join() !== "pull_request_target" ||
+      JSON.stringify(refresh?.on?.pull_request_target?.types) !== JSON.stringify(["edited"]) ||
+      JSON.stringify(refresh?.permissions) !== "{}" ||
+      !sameObject(refresh?.concurrency, {group: "pr-gate-refresh-${{ github.event.pull_request.number }}", "cancel-in-progress": true}) ||
+      Object.keys(refresh?.jobs ?? {}).join() !== "refresh" ||
+      refreshJob?.if !== "github.event.changes.body" ||
+      !sameObject(refreshJob?.permissions, {actions: "write", contents: "read"}) ||
+      refreshStep?.run !== "node .github/scripts/pr-gate-refresh.mjs" ||
+      !sameObject(refreshStep?.env, {GITHUB_TOKEN: "${{ github.token }}"})) {
+    errors.push("PR Gate refresh must only rerun PR Gate for body edits with minimal permissions");
+  }
   for (const [name, workflow] of Object.entries(workflows)) {
     const runName = workflow["run-name"];
     if (typeof runName !== "string" || !runName.includes(" | ") ||
@@ -415,6 +432,10 @@ export function validateWorkflowDocuments(workflows) {
       }
       if (workflow.on?.pull_request_target && /pull_request\.head\.(?:ref|sha)/.test(JSON.stringify(job))) {
         errors.push(`${name}/${jobName}: pull_request_target jobs must not execute PR head`);
+      }
+      // PR code may run on the shared ECI pool, so privileged PR jobs stay on fresh hosted runners.
+      if (workflow.on?.pull_request_target && job["runs-on"] !== "ubuntu-24.04") {
+        errors.push(`${name}/${jobName}: pull_request_target jobs must run on GitHub-hosted ubuntu-24.04`);
       }
       for (const step of job.steps ?? []) {
         if (step.uses && !FULL_SHA_ACTION.test(step.uses) && step.uses !== PR_AGENT_ACTION) {

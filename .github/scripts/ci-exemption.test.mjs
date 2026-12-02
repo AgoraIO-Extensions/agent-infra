@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -106,10 +107,12 @@ async function runLabelStep({ event = "pull_request", liveSkip = false, apiFails
       fs.writeFile(eventPath, JSON.stringify({
         pull_request: { labels: liveSkip ? [] : [{ name: "ci:skip" }] },
       })),
-      fs.writeFile(path.join(directory, "gh"), `#!/bin/sh
-printf '%s\\n' "$*" > "$CI_SKIP_API_CALL"
-if [ "$CI_SKIP_API_FAIL" = true ]; then exit 1; fi
-printf '%s\\n' "$CI_SKIP_LIVE_SKIP"
+      // ECI runners have no gh, so the step reads the live PR with curl and jq.
+      fs.writeFile(path.join(directory, "curl"), `#!/bin/sh
+for arg; do url="$arg"; done
+printf '%s\\n' "$url" > "$CI_SKIP_API_CALL"
+if [ "$CI_SKIP_API_FAIL" = true ]; then exit 22; fi
+if [ "$CI_SKIP_LIVE_SKIP" = true ]; then printf '{"labels":[{"name":"ci:skip"}]}'; else printf '{"labels":[{"name":"agent:kiro"}]}'; fi
 `, { mode: 0o755 }),
     ]);
     let failed = false;
@@ -122,6 +125,7 @@ printf '%s\\n' "$CI_SKIP_LIVE_SKIP"
           GITHUB_EVENT_NAME: event,
           GITHUB_EVENT_PATH: eventPath,
           GITHUB_REPOSITORY: "fixture/repository",
+          GITHUB_API_URL: "https://api.fixture.test",
           PR_NUMBER: "123",
           GITHUB_OUTPUT: output,
           GITHUB_STEP_SUMMARY: summary,
@@ -149,8 +153,7 @@ test("CI waiver reads the current exact label and reports tests were not run", a
   assert.equal(result.failed, false);
   assert.equal(result.output, "skip=true\n");
   assert.match(result.summary, /waived.*ci:skip.*tests did not run/);
-  assert.equal(result.call,
-    'api repos/fixture/repository/pulls/123 --jq any(.labels[]; .name == "ci:skip")\n');
+  assert.equal(result.call, "https://api.fixture.test/repos/fixture/repository/pulls/123\n");
 });
 
 test("removing the label restores CI even when rerunning a labeled event", async () => {
@@ -174,17 +177,19 @@ test("a labels API failure falls back to normal checks without failing the workf
   assert.match(result.summary, /normal checks apply/);
 });
 
-test("CI rechecks source and PR metadata in one validation group per PR (#3935)", () => {
+test("CI validates source events in one validation group per PR (#3935, #4934)", () => {
   // Label events never start a CI run, so a newer run without the required
   // check can no longer hide a passing one; ci-waiver.yml handles ci:skip.
-  assert.deepEqual(workflow.on.pull_request.types, ["opened", "synchronize", "reopened", "edited", "ready_for_review"]);
+  // Body edits rerun only PR Gate through pr-gate-refresh.yml.
+  assert.deepEqual(workflow.on.pull_request.types, ["opened", "synchronize", "reopened"]);
   assert.deepEqual(workflow.on.push.branches, ["main"]);
   assert.deepEqual(workflow.concurrency, {
     group: "ci-${{ github.event.pull_request.number || github.ref }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
   assert.equal(exemption.if, undefined);
-  assert.deepEqual(exemption.permissions, { "pull-requests": "read" });
+  assert.deepEqual(exemption.permissions, { actions: "read", "pull-requests": "read" });
+  assert.deepEqual(workflow.jobs["ci-exemption"].permissions, { actions: "read", "pull-requests": "read" });
   assert.equal(exemption.outputs.skip, "${{ steps.label.outputs.skip }}");
   assert.equal(workflow.jobs.ci.name, "CI");
   assert.deepEqual(workflow.jobs.ci.needs,
@@ -299,34 +304,135 @@ test("source events and the live waiver keep the real CI routing", () => {
   assert.equal(lookupFailed.steps["Report CI waiver"], false);
 });
 
-test("runner selection uses live same-repository labels and independent main policy", async () => {
+// Run the selection step against a fake REST API. `api` maps URL paths (after
+// /repos/o/r/) to a JSON body, or to null for a failed request.
+async function runRoute({ event = "pull_request", repo = "o/r", sha = "abc", main = "", pr = "", api = {} }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-route-"));
   const route = exemption.steps.find((value) => value.id === "route");
   try {
-    await fs.writeFile(path.join(dir, "gh"), '#!/bin/sh\nprintf "%s" "$LIVE"\n', { mode: 0o755 });
-    const pr = { head: { sha: "abc", repo: { full_name: "o/r" } }, labels: [{ name: "ci:self-hosted" }] };
-    for (const [event, repo, sha, live, main, self] of [
-      ["pull_request", "o/r", "abc", pr, "", true],
-      ["pull_request", "o/r", "abc", { ...pr, labels: [] }, "self-hosted", false],
-      ["pull_request", "fork/r", "abc", pr, "", false],
-      ["pull_request", "o/r", "old", pr, "", false],
-      ["pull_request", "o/r", "abc", null, "", false],
-      ["push", "", "", null, "self-hosted", true],
-      ["push", "", "", null, "github-hosted", false],
-    ]) {
-      const output = path.join(dir, "output");
-      await fs.writeFile(output, "");
-      await exec("bash", ["-c", route.run], { env: {
-        ...process.env, PATH: dir + ":" + process.env.PATH, LIVE: JSON.stringify(live),
-        GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: event, GITHUB_REF: "refs/heads/main",
-        HEAD_REPO: repo, HEAD_SHA: sha, PR_NUMBER: "1", GITHUB_REPOSITORY: "o/r", MAIN_MODE: main,
-      } });
-      assert.equal(await fs.readFile(output, "utf8"), self
-        ? "linux=ack-eci\n" : "linux=ubuntu-24.04\n");
-    }
+    const fixture = path.join(dir, "api.json");
+    const calls = path.join(dir, "calls");
+    await fs.writeFile(fixture, JSON.stringify(api));
+    await fs.writeFile(calls, "");
+    await fs.writeFile(path.join(dir, "curl"), `#!${process.execPath}
+const fs = require("node:fs");
+const url = process.argv.at(-1);
+fs.appendFileSync(process.env.FAKE_CALLS, url + "\\n");
+const body = JSON.parse(fs.readFileSync(process.env.FAKE_API, "utf8"))[url.replace("https://api.fixture.test/repos/o/r/", "")];
+if (body == null) process.exit(22);
+process.stdout.write(JSON.stringify(body));
+`, { mode: 0o755 });
+    const output = path.join(dir, "output");
+    const summary = path.join(dir, "summary");
+    await fs.writeFile(output, "");
+    await fs.writeFile(summary, "");
+    const result = await exec("bash", ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", route.run], { env: {
+      ...process.env, ...route.env, PATH: dir + ":" + process.env.PATH, FAKE_API: fixture, FAKE_CALLS: calls,
+      GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, GITHUB_EVENT_NAME: event, GITHUB_REF: "refs/heads/main",
+      GITHUB_API_URL: "https://api.fixture.test", GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "100",
+      HEAD_REPO: repo, HEAD_SHA: sha, PR_NUMBER: "1", MAIN_MODE: main, PR_MODE: pr, GH_TOKEN: "fixture",
+    } });
+    return {
+      linux: (await fs.readFile(output, "utf8")).replace(/^linux=|\n$/g, ""),
+      summary: await fs.readFile(summary, "utf8"),
+      calls: (await fs.readFile(calls, "utf8")).split("\n").filter(Boolean),
+      stdout: result.stdout,
+    };
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+}
+
+const livePr = (labels = []) => ({ head: { sha: "abc", repo: { full_name: "o/r" } }, labels: labels.map((name) => ({ name })) });
+const ago = (seconds) => new Date(Date.now() - seconds * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+const job = (labels, status, seconds = 0) => ({ labels, status, created_at: ago(seconds) });
+// Active runs 7 and 8 plus the selecting run itself (100), whose jobs never count.
+function pressureApi(jobs7, jobs8 = [], self = []) {
+  return {
+    "pulls/1": livePr(),
+    "actions/runs?status=in_progress&per_page=50": { workflow_runs: [{ id: 7 }, { id: 100 }] },
+    "actions/runs?status=queued&per_page=50": { workflow_runs: [{ id: 8 }] },
+    "actions/runs/7/jobs?filter=latest&per_page=100": { jobs: jobs7 },
+    "actions/runs/8/jobs?filter=latest&per_page=100": { jobs: jobs8 },
+    "actions/runs/100/jobs?filter=latest&per_page=100": { jobs: self },
+  };
+}
+
+test("runner selection uses live same-repository labels and independent main policy", async () => {
+  for (const [input, linux] of [
+    [{ api: { "pulls/1": livePr(["ci:self-hosted"]) } }, "ack-eci"],
+    [{ api: { "pulls/1": livePr() }, main: "self-hosted" }, "ubuntu-24.04"],
+    [{ api: { "pulls/1": livePr() }, pr: "self-hosted" }, "ack-eci"],
+    [{ api: { "pulls/1": livePr(["ci:self-hosted"]) }, repo: "fork/r", pr: "self-hosted" }, "ubuntu-24.04"],
+    [{ api: { "pulls/1": livePr(["ci:self-hosted"]) }, sha: "old" }, "ubuntu-24.04"],
+    [{ api: {} }, "ubuntu-24.04"],
+    [{ event: "push", main: "self-hosted", pr: "github-hosted" }, "ack-eci"],
+    [{ event: "push", main: "github-hosted", pr: "self-hosted" }, "ubuntu-24.04"],
+  ]) {
+    const result = await runRoute(input);
+    assert.equal(result.linux, linux, JSON.stringify(input));
+    assert.match(result.summary, new RegExp(`CI runner: \`${linux}\``));
+    assert(!result.calls.some((call) => call.includes("/actions/")), "only overflow reads runner pressure");
+  }
+});
+
+test("overflow leaves saturated hosted runners for ECI unless ECI has a backlog (#4934)", async () => {
+  const hosted = ["ubuntu-24.04"];
+  const eci = ["ack-eci"];
+  for (const [name, api, linux, reason] of [
+    ["a hosted job waits over 60 seconds", pressureApi([job(hosted, "queued", 90), job(hosted, "in_progress", 600)]), "ack-eci", "hosted runners saturated"],
+    ["12 hosted jobs are active", pressureApi(Array.from({ length: 8 }, () => job(hosted, "in_progress", 300)), Array.from({ length: 4 }, () => job(hosted, "queued", 10))), "ack-eci", "hosted runners saturated"],
+    ["11 hosted jobs, none waiting", pressureApi([...Array.from({ length: 10 }, () => job(hosted, "in_progress", 300)), job(["ubuntu-24.04-arm"], "queued", 20)], [job(hosted, "completed", 900)]), "ubuntu-24.04", "hosted runners available"],
+    ["ECI is backed up", pressureApi([job(hosted, "queued", 300)], [job(eci, "queued", 200)]), "ubuntu-24.04", "ECI has a backlog"],
+    ["ECI jobs just queued", pressureApi([job(hosted, "queued", 300)], [job(eci, "queued", 30), job(eci, "in_progress", 600)]), "ack-eci", "hosted runners saturated"],
+    ["the selecting run's own jobs", pressureApi([], [], [job(hosted, "queued", 900)]), "ubuntu-24.04", "hosted runners available"],
+    ["the jobs API fails", { ...pressureApi([job(hosted, "queued", 300)]), "actions/runs/8/jobs?filter=latest&per_page=100": null }, "ubuntu-24.04", "pressure unavailable"],
+    ["the runs API fails", { "pulls/1": livePr() }, "ubuntu-24.04", "pressure unavailable"],
+  ]) {
+    const result = await runRoute({ pr: "overflow", api });
+    assert.equal(result.linux, linux, name);
+    assert.match(result.summary, new RegExp(`CI runner: \`${linux}\` \\(overflow: ${reason}\\)`), name);
+    if (reason === "pressure unavailable") assert.match(result.stdout, /::warning::Could not read runner pressure/, name);
+    else assert.match(result.summary, /Runner pressure: `\{"hostedActive":\d+,"hostedWaiting":\d+,"eciWaiting":\d+/, name);
+  }
+  // The label still wins without reading pressure, and forks never overflow.
+  const labelled = await runRoute({ pr: "overflow", api: { ...pressureApi([]), "pulls/1": livePr(["ci:self-hosted"]) } });
+  assert.equal(labelled.linux, "ack-eci");
+  assert(!labelled.calls.some((call) => call.includes("/actions/")));
+  const fork = await runRoute({ pr: "overflow", repo: "fork/r", api: pressureApi([job(hosted, "queued", 300)]) });
+  assert.equal(fork.linux, "ubuntu-24.04");
+  assert.deepEqual(fork.calls, []);
+});
+
+test("the selector itself runs on ECI whenever ECI may take the run", () => {
+  const runsOn = exemption["runs-on"].replace(/^\$\{\{|\}\}$/g, "").trim();
+  for (const [event, repo, vars, expected] of [
+    ["push", "", { MAIN_CI_RUNNER: "self-hosted" }, "ack-eci"],
+    ["push", "", { MAIN_CI_RUNNER: "github-hosted", PR_CI_RUNNER: "overflow" }, "ubuntu-24.04"],
+    ["pull_request", "o/r", { PR_CI_RUNNER: "overflow" }, "ack-eci"],
+    ["pull_request", "o/r", { PR_CI_RUNNER: "self-hosted" }, "ack-eci"],
+    ["pull_request", "o/r", { MAIN_CI_RUNNER: "self-hosted" }, "ubuntu-24.04"],
+    ["pull_request", "fork/r", { PR_CI_RUNNER: "overflow" }, "ubuntu-24.04"],
+  ]) {
+    const github = {
+      event_name: event, ref: "refs/heads/main", repository: "o/r",
+      event: event === "pull_request" ? { pull_request: { head: { repo: { full_name: repo } } } } : {},
+    };
+    assert.equal(runInNewContext(runsOn, { github, vars }), expected, `${event} ${repo} ${JSON.stringify(vars)}`);
+  }
+});
+
+test("Secret scan and PR Gate follow the run's single runner selection", () => {
+  const secretScan = YAML.parse(readFileSync(".github/workflows/secret-scan.yml", "utf8"));
+  assert.deepEqual(Object.keys(secretScan.jobs), ["gitleaks"]);
+  assert.equal(secretScan.jobs.gitleaks["runs-on"], "${{ inputs.linux || 'ubuntu-24.04' }}");
+  assert.equal(workflow.jobs["secret-scan"].needs, "ci-exemption");
+  assert.deepEqual(workflow.jobs["secret-scan"].with, { linux: "${{ needs.ci-exemption.outputs.linux }}" });
+  const gate = workflow.jobs["pr-gate"];
+  assert.equal(gate["runs-on"], "${{ needs.ci-exemption.outputs.linux || 'ubuntu-24.04' }}");
+  assert.equal(gate.steps[0].with.ref, "${{ github.event.repository.default_branch }}");
+  const node = gate.steps.find((value) => value.uses?.startsWith("actions/setup-node@"));
+  assert.equal(node.if, "runner.environment == 'self-hosted'");
 });
 
 test("Docker and kind run on hosted Ubuntu in both routing modes", () => {

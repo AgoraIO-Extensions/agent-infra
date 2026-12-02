@@ -8,18 +8,22 @@ on:
       linux:
         value: ${{ jobs.select.outputs.linux }}
 permissions:
+  actions: read
   pull-requests: read
 jobs:
   select:
     name: Check CI exemption
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MAIN_CI_RUNNER == 'self-hosted' && 'ack-eci' || 'ubuntu-24.04' }}
+    # The selector itself leaves the hosted queue whenever ECI may take the run.
+    runs-on: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MAIN_CI_RUNNER == 'self-hosted') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (vars.PR_CI_RUNNER == 'self-hosted' || vars.PR_CI_RUNNER == 'overflow'))) && 'ack-eci' || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
+      actions: read
       pull-requests: read
     outputs:
       skip: ${{ steps.label.outputs.skip }}
       linux: ${{ steps.route.outputs.linux }}
     steps:
+      # ECI runners have curl and jq but no gh, so both steps call the REST API directly.
       - name: Read current CI exemption label
         id: label
         env:
@@ -29,8 +33,10 @@ jobs:
         run: |
           skip=false
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if ! skip=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-              --jq 'any(.labels[]; .name == "ci:skip")'); then
+            if ! skip=$(curl -fsS --connect-timeout 5 --max-time 20 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+              jq 'any(.labels[]; .name == "ci:skip")'); then
               skip=false
               echo '::warning::Could not read the CI exemption label; running normal checks.'
             fi
@@ -47,24 +53,82 @@ jobs:
         shell: bash
         env:
           MAIN_MODE: ${{ vars.MAIN_CI_RUNNER }}
+          PR_MODE: ${{ vars.PR_CI_RUNNER }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # GitHub Free runs at most 20 hosted jobs per organization; one CI run
+          # holds up to 8 at its peak, so 12 active hosted jobs leave no room.
+          HOSTED_ACTIVE_LIMIT: "12"
+          HOSTED_QUEUE_SECONDS: "60"
+          ECI_QUEUE_SECONDS: "120"
         run: |
           set -euo pipefail
+          api() {
+            curl -fsS --connect-timeout 5 --max-time 20 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+          }
+          # Pressure from this repository's newest active runs: hosted jobs that
+          # wait or fill the organization limit, and ECI jobs that wait.
+          pressure() {
+            local runs ids id jobs=""
+            runs=$(api "actions/runs?status=in_progress&per_page=50") || return 1
+            runs+=$'\n'$(api "actions/runs?status=queued&per_page=50") || return 1
+            ids=$(jq -rs --arg self "$GITHUB_RUN_ID" \
+              '[.[].workflow_runs[] | select((.id | tostring) != $self) | .id] | unique | .[-15:] | .[]' <<<"$runs") || return 1
+            for id in $ids; do
+              jobs+=$'\n'$(api "actions/runs/$id/jobs?filter=latest&per_page=100") || return 1
+            done
+            jq -cs --argjson now "$(date -u +%s)" --argjson limit "$HOSTED_ACTIVE_LIMIT" \
+              --argjson hostedQueue "$HOSTED_QUEUE_SECONDS" --argjson eciQueue "$ECI_QUEUE_SECONDS" '
+              def waited: $now - (.created_at | fromdateiso8601);
+              [.[].jobs[] | select(.status == "queued" or .status == "in_progress")] as $active
+              | [$active[] | select(any(.labels[]; test("^(ubuntu|windows|macos)-")))] as $hosted
+              | ([$hosted[] | select(.status == "queued" and waited >= $hostedQueue)] | length) as $hostedWaiting
+              | ([$active[] | select((.labels | index("ack-eci")) and .status == "queued" and waited >= $eciQueue)] | length) as $eciWaiting
+              | {hostedActive: ($hosted | length), hostedWaiting: $hostedWaiting, eciWaiting: $eciWaiting,
+                 saturated: ($hostedWaiting > 0 or ($hosted | length) >= $limit)}
+              | .overflow = (.saturated and .eciWaiting == 0)' <<<"$jobs"
+          }
           mode=github-hosted
+          reason=default
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
             mode="$MAIN_MODE"
+            reason="MAIN_CI_RUNNER=${MAIN_MODE:-unset}"
           elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
-            if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            if api "pulls/$PR_NUMBER" |
               jq -e --arg head "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
                 '.head.sha == $head and .head.repo.full_name == $repo and any(.labels[]; .name == "ci:self-hosted")' >/dev/null; then
               mode=self-hosted
+              reason="ci:self-hosted label"
+            elif [[ "$PR_MODE" == self-hosted ]]; then
+              mode=self-hosted
+              reason="PR_CI_RUNNER=self-hosted"
+            elif [[ "$PR_MODE" == overflow ]]; then
+              if load=$(pressure); then
+                echo "Runner pressure: \`$load\`" >> "$GITHUB_STEP_SUMMARY"
+                if [[ "$(jq -r .overflow <<<"$load")" == true ]]; then
+                  mode=self-hosted
+                  reason="overflow: hosted runners saturated"
+                elif [[ "$(jq -r .saturated <<<"$load")" == true ]]; then
+                  reason="overflow: ECI has a backlog"
+                else
+                  reason="overflow: hosted runners available"
+                fi
+              else
+                reason="overflow: pressure unavailable"
+                echo '::warning::Could not read runner pressure; using GitHub-hosted runners.'
+              fi
             fi
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            reason="fork pull request"
           fi
           if [[ "$mode" == self-hosted ]]; then
-            echo "linux=ack-eci" >> "$GITHUB_OUTPUT"
+            linux=ack-eci
           else
-            echo "linux=ubuntu-24.04" >> "$GITHUB_OUTPUT"
+            linux=ubuntu-24.04
           fi
+          echo "CI runner: \`$linux\` ($reason)." >> "$GITHUB_STEP_SUMMARY"
+          echo "linux=$linux" >> "$GITHUB_OUTPUT"
