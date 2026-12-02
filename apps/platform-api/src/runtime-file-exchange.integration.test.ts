@@ -607,7 +607,9 @@ describe("Runtime file exchange over the production API assembly, HTTP and Postg
 			);
 			expect(refused.status).toBe(409);
 			expect(await refused.json()).toMatchObject({
-				code: "PERSONAL_RELAY_KEY_UNAVAILABLE",
+				code: "ACTION_UNAVAILABLE",
+				message:
+					"Personal Relay Key is unavailable. Configure it in personal settings.",
 			});
 			expect(
 				await db`select execution_id from platform.conversation_executions where conversation_id=${conversationId}`,

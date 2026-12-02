@@ -256,7 +256,7 @@ function harness(
 				relayAuthorizations: vi.fn(async () => ({
 					revision: 1,
 					directory: {
-						schemaVersion: 2,
+						schemaVersion: 2 as const,
 						instanceId: "relay",
 						subjectId: identity.userId,
 						items: [
