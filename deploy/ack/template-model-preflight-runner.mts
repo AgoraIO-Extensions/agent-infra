@@ -261,6 +261,11 @@ async function run() {
 			stage = "accepted-failed";
 			let replayRead = false, journalRead = false;
 			let runtimeErrorCode: string | undefined, modelFailureCode: string | undefined;
+			let nativeStopReason: string | undefined, modelFactPhases: string[] | undefined;
+			let replayProtocolCode: string | undefined;
+			// The submit response must not be attributed to a read that never reached HTTP.
+			lastHttpStatus = undefined;
+			lastProtocolCode = undefined;
 			try {
 				const replay = await readEvents(null);
 				replayRead = true;
@@ -271,7 +276,9 @@ async function run() {
 						(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
 				}
 			} catch {
-				// The original negative submission remains authoritative when replay is unavailable.
+				// Keep only recognized Host codes. Error messages and body keys may contain private data.
+				if (["RUNTIME_GRANT_INVALID", "RUNTIME_SESSION_BINDING_MISMATCH", "RUNTIME_SERVICE_UNAUTHORIZED"].includes(lastProtocolCode ?? ""))
+					replayProtocolCode = lastProtocolCode;
 				lastProtocolCode = undefined;
 			}
 			if (sdkBinding && !modelFailureCode) {
@@ -279,13 +286,18 @@ async function run() {
 					const observed = JSON.parse(kube("get", "pod", c.containerName, "-o", "json"));
 					if (observed.metadata.uid !== pod.metadata.uid || observed.metadata.deletionTimestamp) fail();
 					const reader = await readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8");
-					const failureCode = JSON.parse(kube("exec", c.containerName, "--", "node", "-e", reader,
+					const proof = JSON.parse(kube("exec", c.containerName, "--", "node", "-e", reader,
 						join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId,
-						String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion, "failed-model-code",
+						String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion, "failed-turn",
 						JSON.stringify(contracts.RuntimeOperationFailureV2Schema.options)));
 					const after = JSON.parse(kube("get", "pod", c.containerName, "-o", "json"));
 					if (after.metadata.uid !== pod.metadata.uid || after.metadata.deletionTimestamp) fail();
-					modelFailureCode = contracts.RuntimeOperationFailureV2Schema.nullable().parse(failureCode) ?? undefined;
+					const failure = contracts.RuntimeOperationFailureV2Schema.optional().parse(proof.modelFailureCode);
+					const phases = ["intent", "started", "completed", "failed", "unknown"];
+					if (Array.isArray(proof.modelFactPhases)) modelFactPhases = phases.filter(phase => proof.modelFactPhases.includes(phase));
+					if (["error", "length"].includes(proof.nativeStopReason)) nativeStopReason = proof.nativeStopReason;
+					if (["RUNTIME_EXECUTION_FAILED", "RUNTIME_DEPENDENCY_UNAVAILABLE"].includes(proof.runtimeErrorCode)) runtimeErrorCode ??= proof.runtimeErrorCode;
+					modelFailureCode ??= failure;
 					journalRead = true;
 				} catch {
 					// A missing or unbound journal must never contribute a cause.
@@ -293,7 +305,8 @@ async function run() {
 			}
 			await writeFile(join(c.outputDirectory, "terminal-failure.json"), JSON.stringify({
 				sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, executionId: id, podUid: pod.metadata.uid,
-				submitStatus: accepted.result.status, replayRead, journalRead, runtimeErrorCode, modelFailureCode,
+				submitStatus: accepted.result.status, replayRead, replayHttpStatus: lastHttpStatus, replayProtocolCode,
+				journalRead, runtimeErrorCode, modelFailureCode, nativeStopReason, modelFactPhases,
 			}) + "\n", {flag: "wx", mode: 0o600, flush: true});
 			fail();
 		}
