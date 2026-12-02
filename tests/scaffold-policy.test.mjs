@@ -45,12 +45,12 @@ test("deployment image Dockerfiles use the available Alpine OpenSSL revision", a
 		);
 		assert.match(
 			dockerfile,
-			/libcrypto3=3\.5\.9-r2/,
+			/libcrypto3=3\.5\.10-r0/,
 			`${path} must pin libcrypto3 to the available Alpine revision`,
 		);
 		assert.match(
 			dockerfile,
-			/libssl3=3\.5\.9-r2/,
+			/libssl3=3\.5\.10-r0/,
 			`${path} must pin libssl3 to the available Alpine revision`,
 		);
 	}

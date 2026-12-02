@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
@@ -61,6 +61,7 @@ const ownerLabel = agentNetworkPolicyOwnerLabelV1;
 // Written by the Worker with the placement it injected (apps/platform-worker agent-workload-placement.ts).
 const placementAnnotation = "agent-infra.agora.io/agent-workload-placement";
 const placementEnvironment = "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT";
+const maintenancePlacementEnvironment = "AGENT_INFRA_MAINTENANCE_PLACEMENT";
 const uidPattern =
 	/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const namePattern = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
@@ -230,9 +231,21 @@ function workerComputePlacementV1(spec) {
 	const containers = spec?.containers?.filter((entry) => entry.name === "platform-worker");
 	if (containers?.length !== 1) fail("WORKER_PLACEMENT_INVALID");
 	const container = containers[0];
-	if (importsEnvironment(container, [placementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"]))
+	if (importsEnvironment(container, [placementEnvironment, maintenancePlacementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"]))
 		fail("ACS_WORKER_PLACEMENT_UNPROVEN");
-	const env = (container.env ?? []).filter((entry) => entry.name === placementEnvironment);
+	const placement = workerAgentPlacement(container, placementEnvironment);
+	const configuredMaintenance = workerAgentPlacement(container, maintenancePlacementEnvironment);
+	if (configuredMaintenance && configuredMaintenance.architecture !== placement?.architecture)
+		fail("WORKER_PLACEMENT_INVALID");
+	return {
+		placement,
+		maintenancePlacement: configuredMaintenance ?? placement,
+		sessionPlacement: workerSessionPlacement(container),
+	};
+}
+
+function workerAgentPlacement(container, key) {
+	const env = (container.env ?? []).filter((entry) => entry.name === key);
 	let placement;
 	if (env.length) {
 		if (
@@ -264,7 +277,7 @@ function workerComputePlacementV1(spec) {
 		)
 			fail("WORKER_PLACEMENT_INVALID");
 	}
-	return { placement, sessionPlacement: workerSessionPlacement(container) };
+	return placement;
 }
 
 function workerSessionPlacement(container) {
@@ -432,7 +445,7 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 		if (workers[0]?.metadata?.name !== "agent-infra-worker") fail("RENDERED_MANIFEST_INVALID");
 	}
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
-	const { placement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
+	const { placement, maintenancePlacement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
 	const computes = {
 		agent: placement?.compute ?? "eci",
 		session: sessionPlacement?.compute ?? "eci",
@@ -440,20 +453,78 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	return {
 		namespace,
 		placement,
+		maintenancePlacement,
 		sessionPlacement,
 		computes,
 		sessionAdmission: admittedSessionComputes(documents, namespace),
-		requiredComputes: workerBackends(workers[0].spec.template.spec, computes),
+		requiredComputes: workerBackends(workers[0].spec.template.spec, computes, maintenancePlacement),
 		deployment: workers[0].metadata?.name,
 		worker: workers[0],
 		documents,
 	};
 }
 
-export function renderedWorkloadPlacementV1(renderedManifest, namespace) {
+const platformSessionNamespace = "agent-infra-preview-p1";
+
+export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl) {
+	if (namespace !== platformSessionNamespace) return undefined;
+	const name = namespace + "-session-eci";
+	const documents = renderedDocuments(renderedManifest);
+	if (documents.some((doc) =>
+		(doc.kind === "MutatingAdmissionPolicy" && doc.metadata?.name === name) ||
+		(doc.kind === "MutatingAdmissionPolicyBinding" &&
+			(doc.metadata?.name === name || doc.spec?.policyName === name))
+	)) return undefined;
+
+	const read = (resource, kind) => {
+		const object = JSON.parse(kubectl(["get", resource, name, "-o", "json"]));
+		const metadata = object?.metadata;
+		if (object?.kind !== kind || object.apiVersion !== "admissionregistration.k8s.io/v1" ||
+			metadata?.name !== name || metadata.namespace || metadata.deletionTimestamp ||
+			metadata.annotations?.["agent-infra.agora.io/p1-platform"] !== "p1" ||
+			metadata.labels?.["app.kubernetes.io/managed-by"] !== "agent-infra-preview-installer" ||
+			metadata.annotations?.["meta.helm.sh/release-name"] !== undefined)
+			fail("SESSION_PLACEMENT_UNPROVEN");
+		return object;
+	};
+	try {
+		const policy = read("mutatingadmissionpolicies", "MutatingAdmissionPolicy");
+		const binding = read("mutatingadmissionpolicybindings", "MutatingAdmissionPolicyBinding");
+		// The platform installer uses this same chart to own the amd64 p1 pair.
+		const expected = renderedDocuments(execFileSync("helm", [
+			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
+			"--namespace", namespace, "--kube-version", "1.36.0",
+			"--show-only", "templates/session-eci-placement.yaml",
+			"--set", "sessionRuntimeScheduling.enabled=true,sessionRuntimeScheduling.manageAdmissionPolicy=true,sessionRuntimeScheduling.architecture=amd64",
+		], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] }));
+		const normalizedSpec = (object) => {
+			const spec = structuredClone(object.spec);
+			const match = spec.matchConstraints ?? spec.matchResources;
+			if (match.matchPolicy === "Equivalent") delete match.matchPolicy;
+			for (const rule of match.resourceRules ?? []) if (rule.scope === "*") delete rule.scope;
+			return spec;
+		};
+		if (expected.length !== 2 || ![policy, binding].every((live) => {
+			const desired = expected.find((object) =>
+				object.kind === live.kind && object.apiVersion === live.apiVersion && object.metadata?.name === name);
+			return desired && same(normalizedSpec(desired), normalizedSpec(live));
+		})) fail("SESSION_PLACEMENT_UNPROVEN");
+		return [policy, binding];
+	} catch {
+		fail("SESSION_PLACEMENT_UNPROVEN");
+	}
+}
+
+export function renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission) {
 	const target = renderedRolloutTarget(renderedManifest, namespace);
 	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
-	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(target.documents, namespace, target.computes.session);
+	let admissionDocuments = target.documents;
+	if (platformSessionAdmission) {
+		if (namespace !== platformSessionNamespace || target.requiredComputes.includes("acs") ||
+			target.computes.session !== "eci") fail("SESSION_PLACEMENT_UNPROVEN");
+		admissionDocuments = [...admissionDocuments, ...platformSessionAdmission];
+	}
+	const sessionArchitecture = assertSessionEciAdmissionRenderedV1(admissionDocuments, namespace, target.computes.session);
 	if (target.sessionPlacement && target.sessionPlacement.architecture !== sessionArchitecture)
 		fail("SESSION_PLACEMENT_UNPROVEN");
 	return { ...target, sessionArchitecture };
@@ -465,13 +536,12 @@ export function atomicRolloutPeerV1(manifest, namespace) {
 	return { ...renderedRolloutTarget(manifest, namespace, true), renderedManifestSha256: sha256(manifest) };
 }
 
-// Maintenance work uses ECI even when both business roles select ACS.
-function workerBackends(spec, computes) {
+function workerBackends(spec, computes, maintenancePlacement) {
 	const worker = spec.containers.find((container) => container.name === "platform-worker");
 	const maintenance = worker.env?.some((entry) =>
 		["PLATFORM_MAINTENANCE_IMAGE", "PLATFORM_MAINTENANCE_CONSUMER_IMAGE"].includes(entry.name) &&
 		(entry.valueFrom !== undefined || Boolean(entry.value)));
-	return [...new Set([...Object.values(computes), ...(maintenance ? ["eci"] : [])])];
+	return [...new Set([...Object.values(computes), ...(maintenance ? [maintenancePlacement?.compute ?? "eci"] : [])])];
 }
 
 function liveRolloutWorkerSpecs(writers) {
@@ -494,8 +564,7 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 	const active = liveRolloutWorkerSpecs(writers);
 	if (atomicPeer?.worker) active.push(...liveRolloutWorkerSpecs([atomicPeer.worker]));
 	const placements = active.map((spec) => {
-		const { placement, sessionPlacement } = workerComputePlacementV1(spec);
-		return { spec, placement, sessionPlacement };
+		return { spec, ...workerComputePlacementV1(spec) };
 	});
 	const backends = new Set([...rendered.requiredComputes, ...(rendered.sessionAdmission ?? []),
 		...(atomicPeer?.requiredComputes ?? []), ...(atomicPeer?.sessionAdmission ?? [])]);
@@ -510,11 +579,11 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 		const worker = item.spec.template?.spec?.containers?.find(container => container.name === "platform-worker");
 		try { return workerSessionPlacement(worker)?.compute === "acs"; } catch { return false; }
 	})) backends.add("acs");
-	for (const { spec, placement, sessionPlacement } of placements) {
+	for (const { spec, placement, maintenancePlacement, sessionPlacement } of placements) {
 		for (const compute of workerBackends(spec, {
 			agent: placement?.compute ?? "eci",
 			session: sessionPlacement?.compute ?? "eci",
-		})) backends.add(compute);
+		}, maintenancePlacement)) backends.add(compute);
 	}
 	for (const item of controllers) {
 		const record = controllerPlacementRecord(item);
@@ -1109,8 +1178,9 @@ export async function deriveNetworkPolicyDeploymentConfigV1({
 	bootstrapInputsFile,
 	renderedManifest,
 	namespace,
+	platformSessionAdmission,
 }) {
-	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
+	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission);
 	const spec = rendered.worker.spec.template.spec;
 	let source;
 	try {
@@ -1240,6 +1310,7 @@ export function validateNetworkPolicyEnforcementV1({
 	workerConfigurationSha256,
 	targetMatchesSource = true,
 	renderedManifest,
+	platformSessionAdmission,
 	observed,
 	atomicPeer,
 	now = Date.now(),
@@ -1248,6 +1319,7 @@ export function validateNetworkPolicyEnforcementV1({
 	const rendered = renderedWorkloadPlacementV1(
 		renderedManifest,
 		evidence.namespace.name,
+		platformSessionAdmission,
 	);
 	if (
 		rendered.placement.architecture !== evidence.placement.architecture ||
@@ -1302,7 +1374,7 @@ export function validateNetworkPolicyEnforcementV1({
 			if (nodes.has(sample.node) || maintenancePods.has(sample.uid)) fail("MAINTENANCE_ISOLATION_UNPROVEN");
 			nodes.add(sample.node);
 			maintenancePods.add(sample.uid);
-			if (rendered.computes.agent !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
+			if (rendered.maintenancePlacement?.compute !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
 				proof.namespace !== observed.namespace.name || proof.observation.namespaceUid !== observed.namespace.uid ||
 				proof.workerServiceAccountUid !== observed.maintenanceWorkerServiceAccountUid ||
 				!env("PLATFORM_MAINTENANCE_TOKEN_FILE") || proof.release !== env("PLATFORM_MAINTENANCE_RELEASE") || proof.image !== env("PLATFORM_MAINTENANCE_IMAGE") ||
@@ -1555,7 +1627,7 @@ export function validateCodexTrialNetworkScope({
 	// Deployment alone cannot attest that the running Worker already enforces this scope.
 	const desired = rendered.worker.spec.template.spec;
 	const placementEnv = (worker) => worker.env.filter(entry =>
-		entry.name === placementEnvironment || entry.name === "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT");
+		[placementEnvironment, maintenancePlacementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"].includes(entry.name));
 	const desiredWorker = desired.containers.find(container => container.name === "platform-worker");
 	for (const spec of [desired, ...observed.workers]) {
 		const workers = spec?.containers?.filter(c => c.name === "platform-worker");
@@ -1912,10 +1984,12 @@ async function runGate() {
 	} catch {
 		fail("EVIDENCE_INVALID");
 	}
+	const platformSessionAdmission = !rollout && workloadManifest &&
+		readPlatformSessionAdmissionV1(workloadManifest, namespace, kubectl);
 	if (!evidenceFile && !trial) {
 		let rendered;
 		try {
-			rendered = renderedWorkloadPlacementV1(workloadManifest, namespace);
+			rendered = renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 		} catch {
 			fail("EVIDENCE_REQUIRED");
 		}
@@ -1940,11 +2014,12 @@ async function runGate() {
 			bootstrapInputsFile: workloadManifest === renderedManifest ? process.env.ACK_BOOTSTRAP_INPUTS_FILE : undefined,
 			renderedManifest: workloadManifest,
 			namespace,
+			platformSessionAdmission,
 		});
 
 	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
 	if (scope && projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
-	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace);
+	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);
 	const observed = scope ? undefined : collectNetworkPolicyObservedV1(namespace, kubectl, target, true, atomicPeer);
@@ -1959,6 +2034,7 @@ async function runGate() {
 		deploymentConfig,
 		maintenanceAcsNetworkEvidence: projected.maintenanceAcsNetworkEvidence,
 		renderedManifest: workloadManifest,
+		platformSessionAdmission,
 		workerConfigurationSha256,
 		targetMatchesSource,
 		atomicPeer,
