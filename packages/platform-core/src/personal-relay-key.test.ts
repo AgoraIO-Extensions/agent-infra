@@ -48,9 +48,11 @@ function setup({ confirm = true } = {}) {
 	const validate = vi.fn(
 		async (): Promise<"valid" | "invalid" | "unavailable"> => "valid",
 	);
-	const confirmUsage = vi.fn(
-		async (): Promise<"authorized" | "denied" | "unavailable"> => "authorized",
-	);
+	const confirmUsage = vi.fn<
+		NonNullable<
+			Parameters<typeof createPersonalRelayKeyUseCaseV1>[0]["confirmUsage"]
+		>
+	>(async () => "authorized");
 	const encrypt = vi.fn(async () => ({ encrypted: true }));
 	const keys = createPersonalRelayKeyUseCaseV1({
 		transaction: port,
@@ -80,6 +82,34 @@ describe("personal Relay Key governance", () => {
 		expect(transaction.replace).not.toHaveBeenCalled();
 	});
 
+	it("ends an unresponsive confirmation and ignores late success", async () => {
+		vi.useFakeTimers();
+		try {
+			const { keys, confirmUsage, validate, encrypt, transaction } = setup();
+			const confirmation = Promise.withResolvers<"authorized">();
+			confirmUsage.mockImplementation(() => confirmation.promise);
+			const result = keys.replace(request, {
+				expectedVersion: null,
+				keyValue: key,
+			});
+			const settled = vi.fn();
+			void result.then(settled, settled);
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(settled).toHaveBeenCalledWith(
+				expect.objectContaining({ code: "unavailable" }),
+			);
+			expect(confirmUsage.mock.calls[0]?.[1].aborted).toBe(true);
+			confirmation.resolve("authorized");
+			await expect(result).rejects.toMatchObject({ code: "unavailable" });
+			expect(validate).not.toHaveBeenCalled();
+			expect(encrypt).not.toHaveBeenCalled();
+			expect(transaction.replace).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it.each([
 		["denied", "not_authorized"],
 		["unavailable", "unavailable"],
@@ -91,11 +121,14 @@ describe("personal Relay Key governance", () => {
 			await expect(
 				keys.replace(request, { expectedVersion: null, keyValue: key }),
 			).rejects.toMatchObject({ code });
-			expect(confirmUsage).toHaveBeenCalledWith({
-				subjectId: identity.userId,
-				authorizationRevision: identity.authorizationRevision,
-				keyValue: key,
-			});
+			expect(confirmUsage).toHaveBeenCalledWith(
+				{
+					subjectId: identity.userId,
+					authorizationRevision: identity.authorizationRevision,
+					keyValue: key,
+				},
+				expect.any(AbortSignal),
+			);
 			expect(validate).not.toHaveBeenCalled();
 			expect(encrypt).not.toHaveBeenCalled();
 			expect(transaction.replace).not.toHaveBeenCalled();

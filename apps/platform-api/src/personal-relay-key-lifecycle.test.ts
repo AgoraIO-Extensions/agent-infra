@@ -260,6 +260,15 @@ async function counts() {
 		(select count(*)::int from platform.audit_events where action like 'relay_key.personal.%' and outcome='succeeded') as succeeded`;
 	return row;
 }
+async function waitForDatabaseLock(pid: number): Promise<boolean> {
+	for (let attempt = 0; attempt < 100; attempt++) {
+		const [row] =
+			await sql`select wait_event_type from pg_stat_activity where pid=${pid}`;
+		if (row?.wait_event_type === "Lock") return true;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	return false;
+}
 async function auditFailure(deferred: boolean) {
 	await sql`create function platform.fail_relay_audit() returns trigger language plpgsql as $$ begin raise exception 'PRIVATE_SQL_SENTINEL'; end $$`;
 	await sql.unsafe(
@@ -695,6 +704,41 @@ describe("real PostgreSQL personal Relay Key through production HTTP assembly an
 		expect(fetchBilling).not.toHaveBeenCalled();
 		expect(await counts()).toEqual({ versions: 0, current: 0, succeeded: 0 });
 	});
+	it("releases the user disable lock when payer confirmation stays pending", async () => {
+		const entered = Promise.withResolvers<void>();
+		const confirmation = Promise.withResolvers<"authorized">();
+		const { client } = await start({
+			confirmUsage: () => {
+				entered.resolve();
+				return confirmation.promise;
+			},
+		});
+		const blocker = postgres(database.databaseUrl, { max: 1 });
+		await blocker`set statement_timeout = '5s'`;
+		const [backend] = await blocker`select pg_backend_pid() as pid`;
+		const pending = replace(client, null);
+		try {
+			await entered.promise;
+			const disabling = blocker`insert into platform.platform_user_disables (user_id) values ('user_alice')`;
+			const disabled = disabling.then(
+				() => true,
+				() => false,
+			);
+
+			expect(await waitForDatabaseLock(backend?.pid)).toBe(true);
+			expect(await disabled).toBe(true);
+			expect((await pending).response.status).toBe(503);
+			confirmation.resolve("authorized");
+			await confirmation.promise;
+			expect(fetchBilling).not.toHaveBeenCalled();
+			expect(await counts()).toEqual({ versions: 0, current: 0, succeeded: 0 });
+		} finally {
+			confirmation.resolve("authorized");
+			await pending;
+			await blocker.end();
+		}
+	});
+
 	it("orders a new disable INSERT after the Key transaction's missing-row D lock", async () => {
 		const { client } = await start();
 		let enter!: () => void;
@@ -721,17 +765,7 @@ describe("real PostgreSQL personal Relay Key through production HTTP assembly an
 						disabled = true;
 					},
 				);
-			let waited = false;
-			for (let attempt = 0; attempt < 100; attempt++) {
-				const [row] =
-					await sql`select wait_event_type from pg_stat_activity where pid=${pid?.pid}`;
-				if (row?.wait_event_type === "Lock") {
-					waited = true;
-					break;
-				}
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			}
-			expect(waited).toBe(true);
+			expect(await waitForDatabaseLock(pid?.pid)).toBe(true);
 			expect(disabled).toBe(false);
 			release();
 			expect((await pending).response.status).toBe(200);

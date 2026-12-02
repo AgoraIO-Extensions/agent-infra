@@ -129,6 +129,32 @@ function failure(error: unknown): PersonalRelayKeyErrorV1 {
 		: new PersonalRelayKeyErrorV1("unavailable");
 }
 
+const confirmationTimeoutMs = 2_000;
+
+async function withinConfirmationDeadline<T>(
+	confirm: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const deadline = performance.now() + confirmationTimeoutMs;
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(() => {
+			reject(new PersonalRelayKeyErrorV1("unavailable"));
+			controller.abort();
+		}, confirmationTimeoutMs);
+	});
+	try {
+		const result = await Promise.race([confirm(controller.signal), timeout]);
+		if (performance.now() >= deadline) {
+			controller.abort();
+			throw new PersonalRelayKeyErrorV1("unavailable");
+		}
+		return result;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 export function createPersonalRelayKeyUseCaseV1(input: {
 	readonly transaction: PersonalRelayKeyTransactionPortV1;
 	/** Resolve the current request again, never an arbitrary directory subject. */
@@ -136,11 +162,14 @@ export function createPersonalRelayKeyUseCaseV1(input: {
 		traceId: string,
 	) => Promise<PersonalRelayKeyIdentityV1 | null>;
 	/** Confirm the current personal payer's right to use the exact submitted Key. */
-	readonly confirmUsage?: (request: {
-		readonly subjectId: string;
-		readonly authorizationRevision: string;
-		readonly keyValue: string;
-	}) => Promise<"authorized" | "denied" | "unavailable">;
+	readonly confirmUsage?: (
+		request: {
+			readonly subjectId: string;
+			readonly authorizationRevision: string;
+			readonly keyValue: string;
+		},
+		signal: AbortSignal,
+	) => Promise<"authorized" | "denied" | "unavailable">;
 	/** Availability check after payer authorization. */
 	readonly validate: (
 		keyValue: string,
@@ -258,11 +287,15 @@ export function createPersonalRelayKeyUseCaseV1(input: {
 				trusted,
 				"replace",
 				async (transaction, actor, authorizationRevision) => {
-					const confirmation = await input.confirmUsage?.({
-						subjectId: actor.userId,
-						authorizationRevision,
-						keyValue,
-					});
+					const confirm = input.confirmUsage;
+					if (confirm === undefined)
+						throw new PersonalRelayKeyErrorV1("unavailable");
+					const confirmation = await withinConfirmationDeadline((signal) =>
+						confirm(
+							{ subjectId: actor.userId, authorizationRevision, keyValue },
+							signal,
+						),
+					);
 					if (confirmation === "denied")
 						throw new PersonalRelayKeyErrorV1("not_authorized");
 					if (confirmation !== "authorized")
