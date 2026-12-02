@@ -164,6 +164,10 @@ export interface WorkloadRuntimeOptionsV1 {
 	 * thrown error closes that delivery. Stop, drain, cleanup and control never call it.
 	 */
 	readonly connectionDeliveryCurrent?: (agentId: string) => Promise<boolean>;
+	/** A successful current read proves this Agent never selected a persistent Consumer. */
+	readonly connectionUnconfiguredCurrent?: (
+		agentId: string,
+	) => Promise<boolean>;
 	readonly registry: ImageRegistryAdapterV1;
 	readonly admissionPolicyRef: string;
 	readonly registrySubjectRef: string;
@@ -1087,6 +1091,12 @@ export function createWorkloadRuntimeV1(
 			policy: options.policy,
 			...(options.connectionDeliveryCurrent
 				? { connectionDeliveryCurrent: options.connectionDeliveryCurrent }
+				: {}),
+			...(options.connectionUnconfiguredCurrent
+				? {
+						connectionUnconfiguredCurrent:
+							options.connectionUnconfiguredCurrent,
+					}
 				: {}),
 			onHealthDiagnostic: options.onHealthDiagnostic,
 			onWorkspaceSnapshot: options.onWorkspaceSnapshot,

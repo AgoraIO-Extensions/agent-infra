@@ -22,9 +22,11 @@ import {
 import { build, transform } from "esbuild";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
+	fakeKubernetesApi,
 	workloadDesiredFixture,
 	workloadTestPolicy,
 } from "./kubernetes.fixture.js";
+import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -606,7 +608,12 @@ export const connectionConsumerApproval = ${JSON.stringify(connectionConsumerApp
 		join(directory, "workload-deployment.js"),
 		`
 export const createWorkloadReadinessAuthorizationV1 = () => { globalThis.calls.push('readiness'); };
-export const createProductionWorkloadWorkerOptionsV1 = async (input) => { globalThis.calls.push('workload'); globalThis.fileExchange = { origin: input.policy.runtimeAuth?.fileExchangeOrigin ?? null, egress: input.policy.fileExchangeEgress ?? null }; globalThis.snapshot = input.policy.connectionConsumerSnapshot; globalThis.installation = input.policy.connectionInstallationRevision; globalThis.snapshots = input.policy.connectionConsumerSnapshotsByAgent; globalThis.installations = input.policy.connectionInstallationRevisionsByAgent; globalThis.publication = input.policy.connectionInstallationOAuthPublication; globalThis.publications = input.policy.connectionInstallationOAuthPublicationsByAgent; return { ...input, client: { namespace: input.policy.namespace } }; };
+export const createProductionWorkloadWorkerOptionsV1 = async (input) => { globalThis.calls.push('workload'); globalThis.fileExchange = { origin: input.policy.runtimeAuth?.fileExchangeOrigin ?? null, egress: input.policy.fileExchangeEgress ?? null }; globalThis.snapshot = input.policy.connectionConsumerSnapshot; globalThis.installation = input.policy.connectionInstallationRevision; globalThis.snapshots = input.policy.connectionConsumerSnapshotsByAgent; globalThis.installations = input.policy.connectionInstallationRevisionsByAgent; globalThis.publication = input.policy.connectionInstallationOAuthPublication; globalThis.publications = input.policy.connectionInstallationOAuthPublicationsByAgent;
+if (process.env.RUN_CAPTURE_REGISTERED_POLICY === 'true') {
+  console.log(JSON.stringify({snapshot:globalThis.snapshot ?? null,snapshots:globalThis.snapshots,installations:globalThis.installations,publication:globalThis.publication,reads:globalThis.registrationReads,closes:globalThis.registrationCloses,database:globalThis.registrationDatabase}));
+  process.exit(0);
+}
+return { ...input, client: { namespace: input.policy.namespace } }; };
 `,
 	);
 	await writeFile(
@@ -734,6 +741,28 @@ try {
    process.exit(0);
  }
  const workload = await entry.createPlatformWorkloadWorkerOptionsV1(signal);
+ if (process.env.RUN_UNCONFIGURED_CONNECTION === 'true') {
+   const unconfigured = workload.connectionUnconfiguredCurrent;
+   const results = {};
+   if (typeof unconfigured === 'function') {
+     for (const agentId of ['agent-unconfigured', 'agent-registered']) {
+       results[agentId] = await unconfigured(agentId);
+     }
+     globalThis.associationSourceFailed = true;
+     try {
+       results.unavailable = await unconfigured('agent-unconfigured');
+     } catch {
+       results.unavailable = 'rejected';
+     }
+   }
+   console.log(JSON.stringify({
+     results,
+     snapshots: globalThis.snapshots,
+     installations: globalThis.installations,
+     reads: globalThis.associationReads ?? [],
+   }));
+   process.exit(0);
+ }
  if (process.env.RUN_MOUNTED_CREDENTIALS === 'true') {
    console.log(JSON.stringify({ tokenMatches: workload.serviceToken === 'mounted-worker-fixture' }));
    process.exit(0);
@@ -956,9 +985,79 @@ it("does not use a shared Consumer when the automatic registration source has no
 	}
 });
 
-it.each([false, true])(
-	"assembles independent Consumer snapshots from persistent registrations and rechecks late changes (%s)",
-	async (changed) => {
+it.each([
+	{
+		startup: "empty registration",
+		results: {
+			"agent-unconfigured": true,
+			"agent-registered": false,
+			unavailable: "rejected",
+		},
+		reads: ["agent-unconfigured", "agent-registered", "agent-unconfigured"],
+	},
+	{
+		startup: "resolver failure",
+		results: {
+			"agent-unconfigured": false,
+			"agent-registered": false,
+			unavailable: false,
+		},
+		reads: [],
+	},
+])(
+	"guards empty startup Connection maps after $startup",
+	async ({ startup, results, reads }) => {
+		const path = join(directory, "configuration.mjs");
+		const original = await readFile(path, "utf8");
+		const policy = {
+			schemaVersion: 1,
+			sourceNamespace: "worker-entry-test",
+			revision: "policy-1",
+			callbackUrl: "https://platform.example.test/connection/callback",
+			resource: "https://connection.example.test/mcp",
+			scope: "mcp:tools",
+		};
+		const resolver =
+			startup === "resolver failure"
+				? `
+globalThis.registrations = { "agent-registered": {} };
+export async function resolveConnectionConsumerBindingsByAgent() {
+  throw new Error("controlled registration resolver failure");
+}
+`
+				: `
+export async function resolveConnectionConsumerBindingsByAgent() { return {}; }
+`;
+		try {
+			await writeFile(
+				path,
+				`${original}
+workloadInput.connectionConsumerRegistration = { policy: ${JSON.stringify(policy)} };
+globalThis.persistentConnectionAgents = ["agent-registered"];
+${resolver}
+`,
+			);
+			const result = run({ RUN_UNCONFIGURED_CONNECTION: "true" });
+			expect(result.status, result.stderr).toBe(0);
+			expect(JSON.parse(result.stdout)).toEqual({
+				results,
+				snapshots: {},
+				installations: {},
+				reads,
+			});
+		} finally {
+			await writeFile(path, original);
+		}
+	},
+);
+
+it.each([
+	{ changed: false, publishOAuth: false },
+	{ changed: true, publishOAuth: false },
+	{ changed: false, publishOAuth: true },
+])(
+	"assembles independent Consumer snapshots (changed=$changed, requestedOAuth=$publishOAuth)",
+	async ({ changed, publishOAuth }) => {
 		const path = join(directory, "configuration.mjs");
 		const original = await readFile(path, "utf8");
 		const policy = {
@@ -1000,6 +1099,7 @@ it.each([false, true])(
 			await writeFile(
 				path,
 				`${original}
+${publishOAuth ? `${approvedPatInstallationModule}\ndelete connectionInstallation.configuration.patBinding;connectionInstallation.publishOAuth=true;` : ""}
 import { connectionConsumerProfileFingerprintV1 } from '@agent-infra/contracts/connection-consumer-profile';
 workloadInput.connectionConsumerRegistration={policy:${JSON.stringify(policy)}};
 globalThis.registrations=${JSON.stringify(registrations)};
@@ -1014,7 +1114,10 @@ export const resolveConnectionConsumerBindingsByAgent=async(signal,registrations
 };
 `,
 			);
-			const result = run({ RUN_REGISTERED_BINDINGS: "true" });
+			const result = run({
+				RUN_REGISTERED_BINDINGS: "true",
+				...(publishOAuth ? { RUN_CAPTURE_REGISTERED_POLICY: "true" } : {}),
+			});
 			expect(result.status, result.stderr).toBe(0);
 			const value = JSON.parse(result.stdout);
 			expect(value).toMatchObject({
@@ -1033,6 +1136,25 @@ export const resolveConnectionConsumerBindingsByAgent=async(signal,registrations
 				expect(snapshot).toEqual(
 					expect.stringContaining(`"ref":"${registrations[id]?.source.ref}"`),
 				);
+			}
+			if (publishOAuth) {
+				expect(value.publication).toBe(false);
+				const api = fakeKubernetesApi();
+				const adapter = createKubernetesRuntimeAdapterV1({
+					client: api.client,
+					policy: {
+						...workloadTestPolicy,
+						connectionConsumerSnapshot: undefined,
+						connectionInstallationRevision: undefined,
+						connectionConsumerSnapshotsByAgent: value.snapshots,
+						connectionInstallationRevisionsByAgent: value.installations,
+						connectionInstallationOAuthPublication: value.publication,
+					},
+					probe: async () => true,
+				});
+				expect(await adapter.apply(workloadDesiredFixture())).toMatchObject({
+					uid: expect.any(String),
+				});
 			}
 		} finally {
 			await writeFile(path, original);
@@ -2182,6 +2304,31 @@ it.each([
 		}
 	},
 );
+
+it("keeps a requested OAuth publication without supply out of the unconfigured Host path", async () => {
+	const path = join(directory, "configuration.mjs");
+	const original = await readFile(path, "utf8");
+	try {
+		await writeFile(
+			path,
+			`${original}\n${approvedPatInstallationModule}\ndelete connectionInstallation.configuration.patBinding;connectionInstallation.publishOAuth=true;workloadInput.connectionConsumerRegistration={policy:{schemaVersion:1,sourceNamespace:"worker-entry-test",revision:"policy-1",callbackUrl:"https://platform.example.test/connection/callback",resource:"https://connection.example.test/mcp",scope:"mcp:tools"}};export async function resolveConnectionConsumerBindingsByAgent(){return {};}`,
+		);
+		const result = run({ RUN_UNCONFIGURED_CONNECTION: "true" });
+		expect(result.status, result.stderr).toBe(0);
+		expect(JSON.parse(result.stdout)).toEqual({
+			results: {
+				"agent-unconfigured": false,
+				"agent-registered": false,
+				unavailable: false,
+			},
+			snapshots: {},
+			installations: {},
+			reads: [],
+		});
+	} finally {
+		await writeFile(path, original);
+	}
+});
 
 it("never publishes OAuth from static per-Agent deployment entries (#4157)", async () => {
 	const path = join(directory, "configuration.mjs");

@@ -374,6 +374,7 @@ describe("runtime Connection snapshot projection", () => {
 					"agent-b": false,
 				},
 			},
+			connectionUnconfiguredCurrent: async (agentId) => agentId === "agent-c",
 			probe: async () => true,
 		});
 		for (const agent of ["agent-a", "agent-b"]) {
@@ -419,43 +420,84 @@ describe("runtime Connection snapshot projection", () => {
 		).toBeUndefined();
 	});
 
-	it("starts a normal Host after an empty registration read without borrowing a shared binding", async () => {
-		const api = fakeKubernetesApi();
-		const adapter = createKubernetesRuntimeAdapterV1({
-			client: api.client,
-			policy: {
-				...workloadTestPolicy,
-				connectionConsumerSnapshot: snapshot(),
-				connectionInstallationRevision: '["shared-supply","r1"]',
-				connectionConsumerSnapshotsByAgent: {},
-				connectionInstallationRevisionsByAgent: {},
-			},
-			probe: async () => true,
-		});
-		const desired = workloadDesiredFixture();
-		const identity = await adapter.apply(desired);
-		if (!identity || identity === "pending") throw Error("Missing workload");
-		const workload = await api.client.read<V1StatefulSet>(
-			"StatefulSet",
-			desired.service.name,
-		);
-		expect(
-			workload?.spec?.template.metadata?.annotations?.[
-				runtimeConnectionConsumerAnnotation
-			],
-		).toBeUndefined();
-		expect(
-			workload?.spec?.template.spec?.containers[0]?.env?.filter((entry) =>
-				entry.name.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_"),
-			),
-		).toEqual([]);
-		expect(
-			workload?.spec?.template.spec?.volumes?.some(
-				(volume) => volume.name === "connection-consumer",
-			),
-		).toBe(false);
-		expect(await adapter.observe(desired, identity)).toBe("healthy");
-	});
+	it.each([snapshot(), undefined])(
+		"starts a normal Host after an empty registration read without borrowing a shared binding (%s)",
+		async (shared) => {
+			const api = fakeKubernetesApi();
+			const adapter = createKubernetesRuntimeAdapterV1({
+				client: api.client,
+				policy: {
+					...workloadTestPolicy,
+					connectionConsumerSnapshot: shared,
+					connectionInstallationRevision:
+						shared === undefined ? undefined : '["shared-supply","r1"]',
+					connectionConsumerSnapshotsByAgent: {},
+					connectionInstallationRevisionsByAgent: {},
+				},
+				connectionUnconfiguredCurrent: async () => true,
+				probe: async () => true,
+			});
+			const desired = workloadDesiredFixture();
+			const identity = await adapter.apply(desired);
+			if (!identity || identity === "pending") throw Error("Missing workload");
+			const workload = await api.client.read<V1StatefulSet>(
+				"StatefulSet",
+				desired.service.name,
+			);
+			expect(
+				workload?.spec?.template.metadata?.annotations?.[
+					runtimeConnectionConsumerAnnotation
+				],
+			).toBeUndefined();
+			expect(
+				workload?.spec?.template.spec?.containers[0]?.env?.filter((entry) =>
+					entry.name.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_"),
+				),
+			).toEqual([]);
+			expect(
+				workload?.spec?.template.spec?.volumes?.some(
+					(volume) => volume.name === "connection-consumer",
+				),
+			).toBe(false);
+			expect(await adapter.observe(desired, identity)).toBe("healthy");
+		},
+	);
+
+	it.each(["missing", "selected", "unavailable", "invalid-shared"] as const)(
+		"rejects empty maps when the current source is %s before any write",
+		async (source) => {
+			const api = fakeKubernetesApi();
+			const create = vi.spyOn(api.client, "create");
+			const replace = vi.spyOn(api.client, "replace");
+			const remove = vi.spyOn(api.client, "delete");
+			const adapter = createKubernetesRuntimeAdapterV1({
+				client: api.client,
+				policy: {
+					...workloadTestPolicy,
+					connectionConsumerSnapshot:
+						source === "invalid-shared" ? null : undefined,
+					connectionInstallationRevision:
+						source === "invalid-shared" ? null : undefined,
+					connectionConsumerSnapshotsByAgent: {},
+					connectionInstallationRevisionsByAgent: {},
+				},
+				...(source === "missing"
+					? {}
+					: {
+							connectionUnconfiguredCurrent: async () => {
+								if (source === "unavailable")
+									throw new Error("controlled source unavailable");
+								return source === "invalid-shared";
+							},
+						}),
+				probe: async () => true,
+			});
+			await expect(adapter.apply(workloadDesiredFixture())).rejects.toThrow();
+			expect(create).not.toHaveBeenCalled();
+			expect(replace).not.toHaveBeenCalled();
+			expect(remove).not.toHaveBeenCalled();
+		},
+	);
 
 	it("normally restarts a retained Claude Host into ECI with the same PVC and no Connection registration", async () => {
 		const api = fakeKubernetesApi();
@@ -494,6 +536,7 @@ describe("runtime Connection snapshot projection", () => {
 				connectionConsumerSnapshotsByAgent: {},
 				connectionInstallationRevisionsByAgent: {},
 			},
+			connectionUnconfiguredCurrent: async () => true,
 		});
 		const restart = {
 			...original,
@@ -599,7 +642,7 @@ describe("runtime Connection snapshot projection", () => {
 		},
 	);
 
-	it("rejects an invalid existing binding and removes a withdrawn projection on normal restart", async () => {
+	it("preserves an invalid or persistently selected binding and removes only a confirmed unconfigured projection", async () => {
 		const api = fakeKubernetesApi();
 		const desired = workloadDesiredFixture();
 		const configured = {
@@ -609,10 +652,11 @@ describe("runtime Connection snapshot projection", () => {
 				"agent-a": '["supply-a","r1"]',
 			},
 		};
-		const create = (policy: typeof workloadTestPolicy) =>
+		const create = (policy: typeof workloadTestPolicy, unconfigured = true) =>
 			createKubernetesRuntimeAdapterV1({
 				client: api.client,
 				policy,
+				connectionUnconfiguredCurrent: async () => unconfigured,
 				probe: async () => true,
 			});
 		const initial = await create(configured).apply(desired);
@@ -634,6 +678,20 @@ describe("runtime Connection snapshot projection", () => {
 			}).apply(desired),
 		).rejects.toThrow();
 		expect(replace).not.toHaveBeenCalled();
+		await expect(
+			create(
+				{
+					...configured,
+					connectionConsumerSnapshotsByAgent: {},
+					connectionInstallationRevisionsByAgent: {},
+				},
+				false,
+			).apply({ ...desired, workloadRevision: 2, fence: 2 }),
+		).rejects.toThrow();
+		expect(replace).not.toHaveBeenCalled();
+		expect(
+			await api.client.read<V1StatefulSet>("StatefulSet", desired.service.name),
+		).toEqual(original);
 		const empty = create({
 			...configured,
 			connectionConsumerSnapshotsByAgent: {},
