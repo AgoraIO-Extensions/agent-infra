@@ -6188,6 +6188,81 @@ it("routes the original Session the production receiver rendered with the instal
 		connectionInstallBootstrap: install,
 	});
 	const observation = await receive(f.claim, signal);
+	// #4942: an automatic map must not block this independent, current manual route.
+	for (const otherAutomaticAgent of [false, true]) {
+		const manual = fixture();
+		const receiveManual = createProductionSessionSandboxReceiverV1(
+			{
+				...manual.options,
+				policy: {
+					...manual.options.policy,
+					connectionConsumerSnapshotsByAgent: otherAutomaticAgent
+						? { "agent-other": null }
+						: {},
+					connectionInstallationRevisionsByAgent: otherAutomaticAgent
+						? { "agent-other": null }
+						: {},
+				},
+				connectionManualCurrent: async (agentId) =>
+					agentId === manual.claim.sandbox.agentId,
+			},
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+				connectionInstallBootstrap: install,
+			},
+		);
+		await expect(receiveManual(manual.claim, signal)).resolves.toMatchObject({
+			status: "observed",
+		});
+		expect(
+			JSON.stringify(
+				manual.resources.get(`Pod/${manual.claim.sandbox.resourceName}`),
+			),
+		).not.toContain("connection-consumer");
+	}
+	const rejectedManual: {
+		policy?: Partial<WorkloadRuntimeOptionsV1["policy"]>;
+		current?: NonNullable<WorkloadRuntimeOptionsV1["connectionManualCurrent"]>;
+		receiver?: boolean;
+	}[] = [
+		{ current: async () => false },
+		{
+			current: async () => {
+				throw new Error("current source unavailable");
+			},
+		},
+		{ current: async (agentId) => agentId === "agent-other" },
+		{ policy: { connectionConsumerSnapshotsByAgent: { "agent-a": null } } },
+		{ policy: { connectionInstallationRevisionsByAgent: { "agent-a": null } } },
+		{ policy: { connectionConsumerSnapshot: null } },
+		{ policy: { connectionInstallationOAuthPublication: true } },
+		{ receiver: false },
+	];
+	for (const rejected of rejectedManual) {
+		const denied = fixture();
+		const receiveDenied = createProductionSessionSandboxReceiverV1(
+			{
+				...denied.options,
+				policy: {
+					...denied.options.policy,
+					connectionConsumerSnapshotsByAgent: {},
+					connectionInstallationRevisionsByAgent: {},
+					...rejected.policy,
+				},
+				connectionManualCurrent: rejected.current ?? (async () => true),
+			},
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+				...(rejected.receiver === false
+					? {}
+					: { connectionInstallBootstrap: install }),
+			},
+		);
+		await expect(receiveDenied(denied.claim, signal)).rejects.toThrow();
+		expect(
+			denied.resources.has(`Pod/${denied.claim.sandbox.resourceName}`),
+		).toBe(false);
+	}
 	const service = await f.client.read<V1Service>(
 		"Service",
 		f.claim.sandbox.resourceName,
@@ -6251,6 +6326,23 @@ it("routes the original Session the production receiver rendered with the instal
 		connectionInstallBootstrap: install,
 	});
 	await expect(enabled(request)).resolves.toMatchObject({
+		baseUrl: `http://${f.claim.sandbox.resourceName}.${f.claim.policy.namespace}.svc:8080`,
+	});
+	const manualResolver = createProductionConversationRuntimeResolverV2({
+		workload: {
+			...workload,
+			policy: {
+				...workload.policy,
+				connectionConsumerSnapshotsByAgent: {},
+				connectionInstallationRevisionsByAgent: {},
+			},
+			connectionManualCurrent: async () => true,
+		},
+		signing,
+		serviceToken: sessionSandboxDeploymentTokenFixture,
+		connectionInstallBootstrap: install,
+	});
+	await expect(manualResolver(request)).resolves.toMatchObject({
 		baseUrl: `http://${f.claim.sandbox.resourceName}.${f.claim.policy.namespace}.svc:8080`,
 	});
 	// With the install route off the resolver keeps the single-port contract.

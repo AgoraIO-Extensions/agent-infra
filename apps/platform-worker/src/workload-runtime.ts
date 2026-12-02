@@ -168,6 +168,8 @@ export interface WorkloadRuntimeOptionsV1 {
 	readonly connectionUnconfiguredCurrent?: (
 		agentId: string,
 	) => Promise<boolean>;
+	/** Current verified Owner manual route with the approved empty install receiver. */
+	readonly connectionManualCurrent?: (agentId: string) => Promise<boolean>;
 	readonly registry: ImageRegistryAdapterV1;
 	readonly admissionPolicyRef: string;
 	readonly registrySubjectRef: string;
@@ -1097,6 +1099,9 @@ export function createWorkloadRuntimeV1(
 						connectionUnconfiguredCurrent:
 							options.connectionUnconfiguredCurrent,
 					}
+				: {}),
+			...(options.connectionManualCurrent
+				? { connectionManualCurrent: options.connectionManualCurrent }
 				: {}),
 			onHealthDiagnostic: options.onHealthDiagnostic,
 			onWorkspaceSnapshot: options.onWorkspaceSnapshot,

@@ -65,6 +65,7 @@ import {
 	runtimeConnectionConsumerSnapshotForAgentV1,
 	runtimeConnectionInstallationOAuthPublicationForAgentV1,
 	runtimeConnectionInstallationRevisionForAgentV1,
+	runtimeConnectionUnconfiguredForAgentV1,
 } from "./connection-consumer-projection.js";
 import type { ConnectionInstallBootstrapDeploymentV1 } from "./connection-install-bootstrap.js";
 import { sessionSandboxConnectionInstallTokenV1 } from "./connection-install-readback-server.js";
@@ -150,6 +151,30 @@ function approvedConnectionConsumerTarget(
 		...result,
 		url: result.profile.publicOrigin + result.profile.mcpPath,
 	};
+}
+
+async function currentManualEmptyConnection(
+	workload: Pick<
+		WorkloadRuntimeOptionsV1,
+		"policy" | "connectionManualCurrent"
+	>,
+	agentId: string,
+) {
+	return (
+		workload.policy.connectionConsumerSnapshot !== null &&
+		workload.policy.connectionInstallationRevision !== null &&
+		runtimeConnectionUnconfiguredForAgentV1(
+			workload.policy.connectionConsumerSnapshotsByAgent,
+			workload.policy.connectionInstallationRevisionsByAgent,
+			agentId,
+			runtimeConnectionInstallationOAuthPublicationForAgentV1(
+				workload.policy.connectionInstallationOAuthPublication,
+				workload.policy.connectionInstallationOAuthPublicationsByAgent,
+				agentId,
+			),
+		) &&
+		(await workload.connectionManualCurrent?.(agentId)) === true
+	);
 }
 
 /** Resolve the immutable target prepared from a deployment-owned profile. */
@@ -263,7 +288,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			options.requireConnectionConsumerProfile,
 		);
 	}
-	const connectionConsumerFor = (agentId: string) => {
+	const connectionConsumerFor = async (agentId: string) => {
 		const perAgent = perAgentProfiles?.[agentId];
 		const perAgentSnapshots =
 			workload.policy?.connectionConsumerSnapshotsByAgent;
@@ -272,8 +297,15 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			!perAgent &&
 			(perAgentSnapshots === undefined ||
 				!Object.hasOwn(perAgentSnapshots, agentId))
-		)
+		) {
+			if (
+				options.connectionInstallBootstrap &&
+				!options.requireConnectionConsumerProfile &&
+				(await currentManualEmptyConnection(workload, agentId))
+			)
+				return undefined;
 			throw new Error("CONNECTION_CONSUMER_PROFILE_UNAVAILABLE");
+		}
 		let profile = perAgent?.profile;
 		let approval = perAgent?.approval;
 		if (!perAgent && perAgentSnapshots) {
@@ -411,7 +443,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	};
 	return async (input) => {
 		try {
-			const connectionConsumer = connectionConsumerFor(input.agentId);
+			const connectionConsumer = await connectionConsumerFor(input.agentId);
 			input.signal.throwIfAborted();
 			const state = input.workload;
 			const controlSource = input.sandboxResource?.controlSource;
@@ -1747,6 +1779,29 @@ function createSessionSandboxAllocationResolverV1(
 			desiredState,
 			provisioning,
 		);
+		let resource = resourceFor(
+			binding,
+			policy,
+			deployment,
+			modelProjection,
+			desiredState,
+			generation,
+			resourceFence,
+			requireCurrentTemplateTrust,
+			retainedTextOnly,
+		);
+		if (
+			desiredState === "running" &&
+			resource.connectionInstallBootstrap !== undefined &&
+			(await currentManualEmptyConnection(workload, binding.agentId))
+		) {
+			// The manual empty receiver gets its own source at begin, never an automatic snapshot.
+			resource = {
+				...resource,
+				connectionConsumerSnapshot: undefined,
+				connectionInstallationRevision: undefined,
+			};
+		}
 		const material: SessionSandboxAllocationV1 =
 			await withConnectionManualPublicationV1(
 				{
@@ -1756,17 +1811,7 @@ function createSessionSandboxAllocationResolverV1(
 					...(snapshotProjection
 						? { workspaceSnapshotProjection: snapshotProjection }
 						: {}),
-					...resourceFor(
-						binding,
-						policy,
-						deployment,
-						modelProjection,
-						desiredState,
-						generation,
-						resourceFence,
-						requireCurrentTemplateTrust,
-						retainedTextOnly,
-					),
+					...resource,
 					principal: binding.principal,
 					channelId: binding.channelId,
 				},

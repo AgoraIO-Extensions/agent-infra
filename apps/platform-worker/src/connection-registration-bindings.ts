@@ -175,6 +175,7 @@ export function openStartupConnectionDeliveryGuardV1(input: {
 }): {
 	readonly current: (agentId: string) => Promise<boolean>;
 	readonly unconfigured: (agentId: string) => Promise<boolean>;
+	readonly manual: (agentId: string) => Promise<boolean>;
 	readonly close: () => Promise<void>;
 } {
 	const source = new PostgresConnectionAssociationSourceV1({
@@ -182,6 +183,7 @@ export function openStartupConnectionDeliveryGuardV1(input: {
 	});
 	return {
 		unconfigured: async (agentId) => !(await source.persistent(agentId)),
+		manual: (agentId) => source.manual(agentId),
 		current: createStartupConnectionSelectionGuardV1({
 			source,
 			...(input.startupLegacyAgentIds

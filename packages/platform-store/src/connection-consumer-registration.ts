@@ -18,6 +18,7 @@ import {
 import { eq, type SQL, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { drizzle } from "drizzle-orm/postgres-js";
+import { connectionCredentialAssociationUsableSqlV2 } from "./connection-manual-association-reader.js";
 import postgres from "./observed-postgres.js";
 import type { ClaimedOutboxItem } from "./outbox.js";
 import {
@@ -603,6 +604,20 @@ export class PostgresConnectionAssociationSourceV1 {
 		if (typeof row?.persistent !== "boolean")
 			throw new Error("CONNECTION_CONSUMER_PROFILE_UNAVAILABLE");
 		return row.persistent;
+	}
+
+	/** Current Owner manual source only; automatic custody and disconnected history are not this route. */
+	async manual(agentId: string): Promise<boolean> {
+		const rows = await this.#client.unsafe(
+			`select m.agent_id from platform.connection_manual_associations m
+			join platform.connection_association_generations g on g.agent_id=m.agent_id
+				and g.last_revision=m.association_revision
+			where m.agent_id=$1 and ${connectionCredentialAssociationUsableSqlV2("m")}
+				and not exists(select 1 from platform.connection_consumer_registrations r
+					where r.agent_id=m.agent_id) limit 1`,
+			[agentId],
+		);
+		return rows.length === 1;
 	}
 
 	close() {

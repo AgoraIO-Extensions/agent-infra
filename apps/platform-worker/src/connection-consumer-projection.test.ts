@@ -420,9 +420,13 @@ describe("runtime Connection snapshot projection", () => {
 		).toBeUndefined();
 	});
 
-	it.each([snapshot(), undefined])(
-		"starts a normal Host after an empty registration read without borrowing a shared binding (%s)",
-		async (shared) => {
+	it.each(
+		["unconfigured", "manual"].flatMap((route) =>
+			[snapshot(), undefined].map((shared) => ({ route, shared })),
+		),
+	)(
+		"starts a $route Host after an empty registration read without borrowing a shared binding ($shared)",
+		async ({ route, shared }) => {
 			const api = fakeKubernetesApi();
 			const adapter = createKubernetesRuntimeAdapterV1({
 				client: api.client,
@@ -434,7 +438,8 @@ describe("runtime Connection snapshot projection", () => {
 					connectionConsumerSnapshotsByAgent: {},
 					connectionInstallationRevisionsByAgent: {},
 				},
-				connectionUnconfiguredCurrent: async () => true,
+				connectionUnconfiguredCurrent: async () => route === "unconfigured",
+				connectionManualCurrent: async () => route === "manual",
 				probe: async () => true,
 			});
 			const desired = workloadDesiredFixture();
@@ -632,6 +637,7 @@ describe("runtime Connection snapshot projection", () => {
 						connectionInstallationRevisionsByAgent: installations,
 						connectionInstallationOAuthPublication: publication,
 					},
+					connectionManualCurrent: async () => true,
 					probe: async () => true,
 				});
 				await adapter.apply(workloadDesiredFixture());
