@@ -1,0 +1,674 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+	publicationControlRequest,
+	publicationPhaseRequest,
+	publicationPlan,
+	runPublicationPhase,
+} from "../deploy/ack/template-publication-deploy.mjs";
+
+const hash = (c) => `sha256:${c.repeat(64)}`;
+function values(changes = {}, publicationIds = {}) {
+	const api = {};
+	for (const templateId of ["codex", "pi", "claude", "opencode"]) {
+		const imageDigest = hash(changes[templateId] ?? "a");
+		api[`template-validation-${templateId}.json`] = Buffer.from(
+			JSON.stringify({
+				schemaVersion: 2,
+				candidate: { templateId, imageDigest, configurationRevision: "v1" },
+				adoption: { target: { installationId: "installation-1" } },
+			}),
+		).toString("base64");
+	}
+	return {
+		configuration: { api },
+		automaticTemplatePublication: {
+			enabled: true,
+			origin: "https://api.test",
+			secretRef: { name: "publication", key: "publications.json" },
+			publicationIds,
+		},
+	};
+}
+
+test("each changed catalog digest requires its own durable ID and an already enabled deployment", () => {
+	assert.throws(
+		() =>
+			publicationPlan(
+				values(),
+				values({ pi: "b", codex: "c" }, { pi: "pi-1" }),
+			),
+		/codex/,
+	);
+	const old = values();
+	delete old.automaticTemplatePublication;
+	assert.throws(
+		() => publicationPlan(old, values({ pi: "b" }, { pi: "pi-1" })),
+		/stage/i,
+	);
+	assert.deepEqual(publicationPlan(old, values()), []);
+	assert.deepEqual(publicationPlan({}, {}), []);
+	assert.deepEqual(publicationPlan(null, values()), []);
+});
+
+test("formal deployments compare the official catalog even when both policies are off", () => {
+	const images = Object.fromEntries(
+		["codex", "claude", "pi", "opencode"].map((id) => [
+			id,
+			{ digest: hash("a") },
+		]),
+	);
+	const legacy = {
+		imageCaches: {
+			images: Object.keys(images).map(
+				(id) => `registry/team/agent-runtime-${id}@${hash("a")}`,
+			),
+		},
+	};
+	const release = {
+		deploymentRelease: { manifests: { "templates-amd64": { images } } },
+	};
+	assert.deepEqual(publicationPlan(legacy, release), []);
+	assert.deepEqual(publicationPlan(release, legacy, true), []);
+	assert.deepEqual(publicationPlan(null, release), []);
+	const changed = structuredClone(release);
+	changed.deploymentRelease.manifests["templates-amd64"].images.pi.digest =
+		hash("c");
+	assert.throws(() => publicationPlan(release, changed), /pi/);
+	assert.throws(() => publicationPlan(changed, legacy, true), /pi/);
+	assert.throws(() => publicationPlan({}, release), /catalog/);
+});
+
+test("the first switch uses template IDs prepared on the old catalog", () => {
+	const staged = values();
+	staged.automaticTemplatePublication.bootstrapPrepareIds = { pi: "pi-1" };
+	assert.deepEqual(publicationPlan(values(), staged), []);
+	assert.equal(
+		publicationPlan(staged, values({ pi: "b" }, { pi: "pi-1" }))[0]
+			.publicationId,
+		"pi-1",
+	);
+	assert.throws(
+		() => publicationPlan(staged, values({ pi: "b" }, { pi: "other" })),
+		/staged.*pi/,
+	);
+	assert.throws(
+		() => publicationPlan(staged, values({ codex: "c" }, { codex: "codex-1" })),
+		/staged.*codex/,
+	);
+});
+
+test("a retry resumes original ID after switch and cannot substitute a new same-digest ID", () => {
+	const next = values({ pi: "b" }, { pi: "pi-1" });
+	const [change] = publicationPlan(values(), next);
+	assert.equal(change.publicationId, "pi-1");
+	assert.equal(change.imageDigest, hash("b"));
+	assert.equal(change.change, true);
+	assert.equal(publicationPlan(next, next)[0].change, false);
+	assert.throws(
+		() => publicationPlan(next, values({ pi: "b" }, { pi: "pi-2" })),
+		/unchanged/i,
+	);
+	assert.throws(
+		() => publicationPlan(next, values({ pi: "c" }, { pi: "pi-1" })),
+		/fresh/i,
+	);
+});
+
+test("retirement of an unchanged completed publication verifies durable completion before removing its ID", async () => {
+	const selected = values({ pi: "b" }, { pi: "pi-1" });
+	const plan = publicationPlan(selected, values({ pi: "b" }));
+	assert.equal(plan.length, 1);
+	assert.equal(plan[0].publicationId, "pi-1");
+	for (const status of ["active", "blocked", "partial", "prepared"]) {
+		await assert.rejects(
+			runPublicationPhase("check", plan, async () => ({ status })),
+			/must complete/,
+		);
+	}
+	await assert.rejects(
+		runPublicationPhase("check", plan, async () => {
+			throw new Error("denied");
+		}),
+		/denied/,
+	);
+	await runPublicationPhase("check", plan, async () => ({
+		status: "completed",
+	}));
+	await runPublicationPhase("activate", plan, () =>
+		assert.fail("no write after retiring a completed binding"),
+	);
+});
+
+test("expired status uses only the separately signed completion reader, and activation always uses the execution identity", async () => {
+	const observed = [];
+	const auth = {
+		currentKey: (id) => `execution-${id}`,
+		completedStatusReader: (id) => ({ material: `reader-${id}` }),
+	};
+	const transport = ({ currentKey }) => ({
+		request: async (req) => {
+			observed.push([
+				req.method,
+				await currentKey(),
+				req.headers.get("x-platform-template-publication-completion"),
+			]);
+			return new Response();
+		},
+	});
+	const expired = {
+		publicationId: "pi-1",
+		expiresAt: new Date(0).toISOString(),
+	};
+	const fresh = {
+		...expired,
+		expiresAt: new Date(Date.now() + 60_000).toISOString(),
+	};
+	await publicationControlRequest(
+		"status",
+		expired,
+		"https://api.test",
+		auth,
+		transport,
+	);
+	await publicationControlRequest(
+		"prepared-status",
+		expired,
+		"https://api.test",
+		auth,
+		transport,
+	);
+	await publicationControlRequest(
+		"status",
+		fresh,
+		"https://api.test",
+		auth,
+		transport,
+	);
+	await publicationControlRequest(
+		"activate",
+		expired,
+		"https://api.test",
+		auth,
+		transport,
+	);
+	assert.deepEqual(observed, [
+		["GET", "reader-pi-1", "1"],
+		["GET", "execution-pi-1", null],
+		["GET", "execution-pi-1", null],
+		["POST", "execution-pi-1", null],
+	]);
+});
+
+test("prepare checks all changed records and a bad read prevents any activation", async () => {
+	const plan = publicationPlan(
+		values(),
+		values({ pi: "b", codex: "b" }, { pi: "pi-1", codex: "codex-1" }),
+	);
+	const seen = [];
+	await assert.rejects(
+		runPublicationPhase("check", plan, async (op, item) => {
+			seen.push(op);
+			return { status: item.templateId === "pi" ? "revoked" : "prepared" };
+		}),
+		/revoked/,
+	);
+	assert.deepEqual(seen, ["prepared-status", "prepared-status"]);
+});
+
+test("waits for Worker adoption on the original ID before activating every changed template", async () => {
+	const plan = publicationPlan(
+		values(),
+		values({ pi: "b", codex: "b" }, { pi: "pi-1", codex: "codex-1" }),
+	);
+	const attempts = [];
+	const waits = [];
+	const request = async (command, item) => {
+		if (command === "status") return { status: "prepared" };
+		assert.equal(command, "activate");
+		attempts.push(item.publicationId);
+		if (attempts.length === 1) return { waitingForWorker: true };
+		return { status: "active" };
+	};
+	const results = await runPublicationPhase(
+		"activate",
+		plan,
+		request,
+		async (ms) => waits.push(ms),
+	);
+	assert.deepEqual(waits, [5000]);
+	assert.deepEqual(attempts, ["codex-1", "codex-1", "pi-1"]);
+	assert.deepEqual(
+		results.map((result) => result.status),
+		["active", "active"],
+	);
+});
+
+test("worker adoption wait is bounded and an unknown activation never resubmits a prepared record", async () => {
+	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	let pauses = 0;
+	await assert.rejects(
+		runPublicationPhase(
+			"activate",
+			plan,
+			async (command) =>
+				command === "status"
+					? { status: "prepared" }
+					: { waitingForWorker: true },
+			async () => {
+				pauses++;
+			},
+		),
+		/worker.*pi-1|pi-1.*worker/i,
+	);
+	assert.equal(pauses, 24);
+	let writes = 0;
+	await assert.rejects(
+		runPublicationPhase(
+			"activate",
+			plan,
+			async (command) => {
+				if (command === "status") return { status: "prepared" };
+				writes++;
+				throw new Error("unknown outcome");
+			},
+			() => assert.fail("unknown response must be reconciled"),
+		),
+		/prepared/,
+	);
+	assert.equal(writes, 1);
+});
+
+test("lost activation response reads the same publication; replay of an active or completed ID does not re-activate", async () => {
+	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
+	let status = "prepared";
+	const commands = [];
+	const request = async (command, item) => {
+		commands.push([command, item.publicationId]);
+		if (command === "activate") {
+			status = "active";
+			throw new Error("response lost");
+		}
+		return { status };
+	};
+	await runPublicationPhase("activate", plan, request);
+	await runPublicationPhase("activate", plan, request);
+	assert.deepEqual(
+		commands,
+		["status", "activate", "status", "status"].map((op) => [op, "pi-1"]),
+	);
+});
+
+function successorValues() {
+	const previous = values({ pi: "b" }, { pi: "pi-1" });
+	previous.deploymentRelease = {
+		version: "v0.1.13",
+		manifests: {
+			"templates-amd64": {
+				images: Object.fromEntries(
+					["claude", "codex", "opencode", "pi"].map((id) => [
+						id,
+						{ digest: hash(id === "pi" ? "b" : "a") },
+					]),
+				),
+			},
+		},
+	};
+	const next = structuredClone(previous);
+	next.automaticTemplatePublication.publicationIds.pi = "pi-2";
+	next.automaticTemplatePublication.successorOf = { pi: "pi-1" };
+	return [previous, next];
+}
+
+test("the same-digest successor records the predecessor across deploy and resume", () => {
+	const [previous, next] = successorValues();
+	const [planned] = publicationPlan(previous, next);
+	assert.equal(planned.change, false);
+	assert.equal(planned.publicationId, "pi-2");
+	assert.equal(planned.expectedPreviousPublicationId, "pi-1");
+	assert.equal(
+		publicationPlan(next, next)[0].expectedPreviousPublicationId,
+		"pi-1",
+	);
+});
+
+test("same-target successor plans are linked, version-bound and forward only", () => {
+	const [previous, next] = successorValues();
+	for (const mutate of [
+		(v) => {
+			delete v.automaticTemplatePublication.successorOf;
+		},
+		(v) => {
+			v.automaticTemplatePublication.successorOf.pi = "other-old";
+		},
+		(v) => {
+			v.automaticTemplatePublication.successorOf.pi = "pi-2";
+		},
+		(v) => {
+			v.automaticTemplatePublication.successorOf.codex = "pi-1";
+		},
+		(v) => {
+			v.deploymentRelease.version = "v0.1.14";
+		},
+		(v) => {
+			v.automaticTemplatePublication.enabled = false;
+		},
+		(v) => {
+			v.automaticTemplatePublication.origin = "https://other.test";
+		},
+		(v) => {
+			v.automaticTemplatePublication.secretRef.name = "other";
+		},
+		(v) => {
+			v.configuration.api["template-validation-pi.json"] = Buffer.from(
+				JSON.stringify({
+					schemaVersion: 2,
+					candidate: {
+						templateId: "pi",
+						imageDigest: hash("b"),
+						configurationRevision: "v2",
+					},
+					adoption: { target: { installationId: "installation-1" } },
+				}),
+			).toString("base64");
+		},
+		(v) => {
+			v.deploymentRelease.manifests["templates-amd64"].images.pi.digest =
+				hash("c");
+		},
+	]) {
+		const changed = structuredClone(next);
+		mutate(changed);
+		assert.throws(() => publicationPlan(previous, changed));
+	}
+	assert.throws(
+		() => publicationPlan(previous, next, true),
+		/invalid same-target successor/,
+	);
+	assert.throws(() => publicationPlan(next, previous, true), /unchanged/);
+	const secondSuccessor = structuredClone(next);
+	secondSuccessor.automaticTemplatePublication.publicationIds.pi = "pi-3";
+	secondSuccessor.automaticTemplatePublication.successorOf.pi = "pi-2";
+	assert.throws(
+		() => publicationPlan(next, secondSuccessor),
+		/invalid same-target successor/,
+	);
+	const unlinked = structuredClone(next);
+	delete unlinked.automaticTemplatePublication.successorOf;
+	assert.throws(
+		() => publicationPlan(next, unlinked),
+		/cannot change the predecessor/,
+	);
+});
+
+const sortedTargets = Array.from({ length: 257 }, (_, i) => ({
+	batchRef: "batch-test",
+	attempt: 1,
+	targetRef: `target-${i.toString(16).padStart(64, "0")}`,
+	agentId: `agent-${i}`,
+	status: "rejected",
+	configurationRevision: null,
+	errorCode: "not_admitted",
+}));
+const rejectedCounts = { pending: 0, unknown: 0, applied: 0, rejected: 257 };
+const originalStatus = (targets, nextCursor = null) => ({
+	schemaVersion: 1,
+	publicationId: "pi-1",
+	status: "partial",
+	counts: rejectedCounts,
+	targets,
+	nextCursor,
+});
+const firstPage = originalStatus(
+	sortedTargets.slice(0, 256),
+	sortedTargets[255].targetRef,
+);
+const lastPage = originalStatus(sortedTargets.slice(256));
+const newStatus = (status) => ({
+	schemaVersion: 1,
+	publicationId: "pi-2",
+	status,
+	counts: { pending: 0, unknown: 0, applied: 0, rejected: 0 },
+	targets: [],
+	nextCursor: null,
+});
+const endpoint = "/internal/ops/standard-template-releases/";
+const originalBinding = {
+	schemaVersion: 1,
+	publicationId: "pi-1",
+	deploymentRef: "installation-1",
+	catalogRevision: "v1",
+	templateId: "pi",
+	targetImageDigest: hash("b"),
+	validationRef: "validation-1",
+	servicePrincipalRef: "principal-1",
+	authorizationRevision: "auth-1",
+	expiresAt: "2099-01-01T00:00:00.000Z",
+	expectedPreviousPublicationId: null,
+	operatorIds: ["operator-1", "operator-2"],
+};
+const successorBinding = {
+	...originalBinding,
+	publicationId: "pi-2",
+	expectedPreviousPublicationId: "pi-1",
+};
+
+function protectedPhase(
+	respond,
+	bindings = [originalBinding, successorBinding],
+) {
+	const calls = [];
+	const request = publicationPhaseRequest({
+		config: {
+			loadBinding: async (id) => {
+				const binding = bindings.find(
+					(candidate) => candidate.publicationId === id,
+				);
+				assert.ok(binding);
+				return binding;
+			},
+			serviceAuthentication: { currentKey: async (id) => id },
+		},
+		createTransport: ({ currentKey }) => ({
+			request: async (request) => {
+				const url = new URL(request.url);
+				const key = await currentKey();
+				calls.push([
+					request.method,
+					key,
+					url.pathname,
+					url.search,
+					await request.text(),
+				]);
+				return respond(request.method, key, url.searchParams.get("cursor"));
+			},
+		}),
+		parseStatus: (value) => value,
+	});
+	return { request, calls };
+}
+
+test("check and resume page through the original signed status before selecting the prepared successor", async () => {
+	const [previous, next] = successorValues();
+	const plan = publicationPlan(previous, next);
+	const state = { status: "prepared" };
+	const { request, calls } = protectedPhase((method, key, cursor) => {
+		if (key === "pi-1") return Response.json(cursor ? lastPage : firstPage);
+		if (method === "POST") {
+			state.status = "active";
+			throw new Error("lost original activation response");
+		}
+		return Response.json(newStatus(state.status));
+	});
+	await runPublicationPhase("check", plan, request);
+	const resume = publicationPlan(next, next);
+	const [result] = await runPublicationPhase("activate", resume, request);
+	assert.deepEqual(result, {
+		publicationId: "pi-2",
+		status: "active",
+		counts: newStatus("active").counts,
+	});
+	await runPublicationPhase("activate", resume, request);
+	const readNew = ["GET", "pi-2", `${endpoint}pi-2/status-automatic`, "", ""];
+	const readOriginal = [
+		"GET",
+		"pi-1",
+		`${endpoint}pi-1/status-automatic`,
+		"",
+		"",
+	];
+	const readNext = [
+		"GET",
+		"pi-1",
+		`${endpoint}pi-1/status-automatic`,
+		`?cursor=${firstPage.nextCursor}`,
+		"",
+	];
+	assert.deepEqual(calls, [
+		readNew,
+		readOriginal,
+		readNext,
+		readNew,
+		readOriginal,
+		readNext,
+		[
+			"POST",
+			"pi-2",
+			`${endpoint}pi-2/activate-automatic`,
+			"",
+			'{"schemaVersion":1}',
+		],
+		readNew,
+		readNew,
+	]);
+});
+
+test("check requires a prepared successor and signed proof of every definitely rejected target", async () => {
+	const plan = publicationPlan(...successorValues());
+	const withCounts = (changes) => ({
+		...firstPage,
+		counts: { ...rejectedCounts, ...changes },
+	});
+	const badTarget = (changes) => ({
+		...lastPage,
+		targets: [{ ...lastPage.targets[0], ...changes }],
+	});
+	const unacceptable = [
+		["not prepared", firstPage, lastPage, "active", /must be prepared/],
+		["incomplete discovery", { ...firstPage, status: "active" }, lastPage],
+		["not current", { ...firstPage, status: "superseded" }, lastPage],
+		["unknown", withCounts({ unknown: 1 }), lastPage],
+		["applied", withCounts({ applied: 1 }), lastPage],
+		["pending", withCounts({ pending: 1 }), lastPage],
+		["no rejections", withCounts({ rejected: 0 }), lastPage],
+		[
+			"not exact ID",
+			{ ...firstPage, publicationId: "other" },
+			lastPage,
+			"prepared",
+			/unexpected publication status/,
+		],
+		[
+			"counts changed",
+			firstPage,
+			{ ...lastPage, counts: { ...rejectedCounts, rejected: 258 } },
+		],
+		[
+			"historical committed configuration",
+			firstPage,
+			badTarget({ configurationRevision: 2 }),
+		],
+		["historical unknown", firstPage, badTarget({ status: "unknown" })],
+		[
+			"wrong cause",
+			firstPage,
+			badTarget({ errorCode: "idempotency_conflict" }),
+		],
+		[
+			"duplicate agent",
+			firstPage,
+			badTarget({ agentId: sortedTargets[0].agentId }),
+		],
+		[
+			"non-advancing target cursor",
+			firstPage,
+			badTarget({ targetRef: firstPage.nextCursor }),
+		],
+		[
+			"cursor skips rows",
+			{ ...firstPage, nextCursor: sortedTargets[256].targetRef },
+			lastPage,
+		],
+		[
+			"short nonterminal page",
+			{ ...firstPage, targets: firstPage.targets.slice(1) },
+			lastPage,
+		],
+		["missing terminal page", firstPage, { ...lastPage, targets: [] }],
+		["truncated terminal page", { ...firstPage, nextCursor: null }, lastPage],
+		["failed page", firstPage, null, "prepared", /protected API refused/],
+	];
+	for (const [
+		name,
+		first,
+		last,
+		newState = "prepared",
+		error = /lacks complete pre-commit/,
+	] of unacceptable) {
+		const { request, calls } = protectedPhase((_method, key, cursor) => {
+			if (key === "pi-2") return Response.json(newStatus(newState));
+			const page = cursor ? last : first;
+			return page ? Response.json(page) : new Response(null, { status: 503 });
+		});
+		await assert.rejects(
+			runPublicationPhase("check", plan, request),
+			error,
+			name,
+		);
+		assert.ok(
+			calls.every(([method]) => method === "GET"),
+			name,
+		);
+	}
+});
+
+test("a different mounted predecessor, scope, validation, operator list or deadline denies the successor", async () => {
+	const plan = publicationPlan(...successorValues());
+	for (const mutation of [
+		{ deploymentRef: "other" },
+		{ catalogRevision: "other" },
+		{ templateId: "codex" },
+		{ targetImageDigest: hash("a") },
+		{ validationRef: "other" },
+		{ servicePrincipalRef: "other" },
+		{ authorizationRevision: "other" },
+		{ operatorIds: ["operator-1"] },
+		{ expiresAt: "2099-01-02T00:00:00.000Z" },
+		{ expectedPreviousPublicationId: "other" },
+	]) {
+		const { request, calls } = protectedPhase(
+			() => Response.json(newStatus("prepared")),
+			[originalBinding, { ...successorBinding, ...mutation }],
+		);
+		await assert.rejects(
+			runPublicationPhase("check", plan, request),
+			/mounted/,
+		);
+		assert.ok(
+			calls.every(([method, key]) => method === "GET" && key === "pi-2"),
+		);
+	}
+	const deadline = { expiresAt: "2000-01-01T00:00:00.000Z" };
+	const { request, calls } = protectedPhase(
+		() => Response.json(newStatus("prepared")),
+		[
+			{ ...originalBinding, ...deadline },
+			{ ...successorBinding, ...deadline },
+		],
+	);
+	await assert.rejects(runPublicationPhase("check", plan, request), /mounted/);
+	assert.deepEqual(
+		calls.map(([_method, key]) => key),
+		["pi-2"],
+	);
+});
