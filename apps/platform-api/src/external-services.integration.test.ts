@@ -80,6 +80,7 @@ async function provider(
 	let valid = true;
 	let foreign = false;
 	let extraRefs: string[] = [];
+	let empty = false;
 	let agentPurpose = "agent-default";
 	let online = true;
 	const server = createServer(async (req, res) => {
@@ -157,23 +158,25 @@ async function provider(
 				instanceId: "relay",
 				subjectId: foreign ? "other-user" : subjectId,
 				...(agentVersioned ? { purpose: agentPurpose } : {}),
-				items: [
-					{
-						ref: name,
-						displayName: name,
-						...(versioned || agentVersioned
-							? { version: `issuer-${name}-1` }
-							: {}),
-						...(options.echo ? { [options.echo]: credential } : {}),
-					},
-					...(versioned || agentVersioned
-						? extraRefs.map((ref) => ({
-								ref,
-								displayName: ref,
-								version: `v-${ref}`,
-							}))
-						: []),
-				],
+				items: empty
+					? []
+					: [
+							{
+								ref: name,
+								displayName: name,
+								...(versioned || agentVersioned
+									? { version: `issuer-${name}-1` }
+									: {}),
+								...(options.echo ? { [options.echo]: credential } : {}),
+							},
+							...(versioned || agentVersioned
+								? extraRefs.map((ref) => ({
+										ref,
+										displayName: ref,
+										version: `v-${ref}`,
+									}))
+								: []),
+						],
 			}),
 		);
 	});
@@ -192,6 +195,9 @@ async function provider(
 		},
 		setExtraRefs: (refs: string[]) => {
 			extraRefs = refs;
+		},
+		empty: (value: boolean) => {
+			empty = value;
 		},
 		foreign: (value: boolean) => {
 			foreign = value;
@@ -729,6 +735,14 @@ it("routes employee discovery to the verified provider across cutover and compon
 			revision: 3,
 		});
 		expect((await admit("manual")).keyVersion).toBe(manual1);
+		a.empty(true);
+		expect(await (await selection()).json()).toMatchObject({
+			selection: "unavailable",
+		});
+		await expect(admit("manual-empty")).rejects.toThrow(
+			"No authorized candidate",
+		);
+		a.empty(false);
 		a.valid(false);
 		await expect(admit("manual-revoked")).rejects.toThrow();
 		a.valid(true);
