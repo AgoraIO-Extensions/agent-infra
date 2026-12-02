@@ -18,7 +18,7 @@ const targets = [
 	["Service", "agent-infra-template-publication"],
 ] as const;
 
-type Port = { name: string; protocol?: string; containerPort?: number; port?: number; targetPort?: string };
+type Port = { name: string; protocol?: string; containerPort?: number; port?: number; targetPort?: string; hostIP?: string; hostPort?: number; appProtocol?: string; nodePort?: number };
 type Sidecar = { name: string; image?: string; ports?: Port[] };
 type Resource = {
 	kind: string;
@@ -90,7 +90,7 @@ function deploymentSidecar(resource: Resource) {
 }
 
 function portFields(ports: Port[]) {
-	return ports.map(({name, protocol = "TCP", port, targetPort, containerPort}) => ({name, protocol, port, targetPort, containerPort}));
+	return ports.map(({name, protocol = "TCP", containerPort, port, targetPort, hostIP, hostPort, appProtocol, nodePort}) => ({name, protocol, containerPort, port, targetPort, hostIP, hostPort, appProtocol, nodePort}));
 }
 
 function expectedConfig(base: string) {
@@ -135,6 +135,7 @@ function canonicalDefault(path: string[], value: unknown, root: any): boolean {
 	if (leaf === "apiVersion") return value === "v1";
 	if (leaf === "defaultMode") return value === 420;
 	if (leaf === "restartPolicy") return value === "Always";
+	if (leaf === "terminationGracePeriodSeconds") return value === 30;
 	if (leaf === "dnsPolicy") return value === "ClusterFirst";
 	if (leaf === "schedulerName") return value === "default-scheduler";
 	if (leaf === "enableServiceLinks") return value === true;
@@ -151,7 +152,7 @@ function stripMissingDefaults(value: any, expected: any, path: string[] = [], ro
 	if (!value || typeof value !== "object") return;
 	for (const key of Object.keys(value)) {
 		const next = [...path, key];
-		if (expected && !Object.hasOwn(expected, key)) {
+		if (!expected || !Object.hasOwn(expected, key)) {
 			if (canonicalDefault(next, value[key], root)) {
 				delete value[key];
 				continue;
@@ -179,7 +180,7 @@ function immutableProjection(resource: Resource, kind: string, expected?: Resour
 		if (sidecar) delete sidecar.ports;
 	}
 	if (kind === "Service") delete value.spec?.ports;
-	stripMissingDefaults(value, expected);
+	stripMissingDefaults(value, expected ?? value);
 	return value;
 }
 
@@ -205,7 +206,9 @@ function compareChannel(expected: Objects, actual: Objects, recover: boolean) {
 	if (wanted.some((matches, index) => !matches && !unchanged[index]) ||
 		!isDeepStrictEqual(immutableProjection(liveConfig, "ConfigMap", config), immutableProjection(config, "ConfigMap")) ||
 		!isDeepStrictEqual(immutableProjection(liveDeployment, "Deployment", deployment), immutableProjection(deployment, "Deployment")) ||
-		!isDeepStrictEqual(immutableProjection(liveService, "Service", service), immutableProjection(service, "Service"))) unavailable();
+		!isDeepStrictEqual(immutableProjection(liveService, "Service", service), immutableProjection(service, "Service"))) {
+		unavailable();
+	}
 	return {
 		wanted,
 		delta: [

@@ -185,6 +185,8 @@ test("rollback recovery tolerates known Kubernetes defaulted fields", () => {
 for (const mutate of [
 	["sidecar command", (f) => { f.resources[1].spec.template.spec.containers[1].command = ["drift"]; }],
 	["sidecar probe default", (f) => { f.resources[1].spec.template.spec.containers[1].readinessProbe = { failureThreshold: 9 }; }],
+	["original container port", (f) => { f.resources[1].spec.template.spec.containers[1].ports = [{ name: "publication-tls", containerPort: 8443, hostPort: 9999 }]; }],
+	["original service port", (f) => { f.resources[2].spec.ports = [{ name: "https", port: 443, targetPort: "publication-tls", appProtocol: "drift" }]; }],
 	["service selector", (f) => { f.resources[2].spec.selector = { ...selector, drift: "true" }; }],
 	["service affinity config", (f) => { f.resources[2].spec.sessionAffinityConfig = { clientIP: { timeoutSeconds: 999 } }; }],
 ]) {
