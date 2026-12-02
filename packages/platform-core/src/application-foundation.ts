@@ -1138,6 +1138,7 @@ export function createApplicationModelCandidatesUseCaseV1(
 			return { schemaVersion: 3 as const, candidates };
 		} catch (error) {
 			if (error instanceof ApplicationFoundationError) throw error;
+			if (isModelRelayRejectionV1(error)) throw error;
 			if (
 				error instanceof AgentDefaultRelayKeyErrorV1 &&
 				error.code === "invalid_input"
