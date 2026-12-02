@@ -1,8 +1,8 @@
 # Pull Request
 
-<!-- 创建 PR 前请确认符合 [Issue-first 规则](../docs/architecture/SPEC-ai-native-development-workflow.md#2-基本原则)，不得事后补建 Issue。一个 Issue 可由多个 PR 交付；后续 PR 继续引用同一 Issue。 -->
+<!-- 创建 PR 前请确认符合 [Issue-first 规则](../docs/architecture/SPEC-ai-native-development-workflow.md#2-基本原则)，不得事后补建 Issue。一个 Issue 可由多个 PR 交付；后续 PR 继续引用同一 Issue。主 Issue 的全部 AC 都有证据、合入即可关闭时，才把 Refs 改为 Closes。 -->
 
-Closes #
+Refs #
 
 ## 变更摘要
 
@@ -14,7 +14,7 @@ Closes #
 
 | AC | Status | Evidence |
 | --- | --- | --- |
-| AC-1 | pass | 填写测试、文件、Check 或真实环境结果。 |
+| AC-N | pending | 填写测试、文件、Check 或真实环境结果。 |
 
 ## 自动验证
 

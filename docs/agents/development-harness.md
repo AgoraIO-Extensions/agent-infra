@@ -11,7 +11,7 @@ node scripts/dev-preflight.mjs worktree /absolute/path/to/worktree fix/3472-exam
 ```
 
 命令会按顺序 fetch `origin/main`、捕获 immutable SHA、从该 SHA 创建 branch/worktree，并回读
-worktree `HEAD`。任一步失败都不能进入实现阶段。命令输出的 JSON 是本次 lane 的 provenance
+worktree `HEAD`。任一步失败都不能进入实现阶段。命令输出的 JSON 是本次开发的 provenance
 receipt，应和 Issue、branch、PR 一起保存；它不包含凭证或工作区正文。
 
 原生 worktree 工具创建后，必须立即执行：
@@ -46,8 +46,9 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 
 ## 适用性
 
-本仓库采用人工监督的本地 Agent 开发。外部要求后台 implementer/merger subagent、无人值守
-修复或自动合并的通用 skill 不适用于本仓库，除非负责人另行确认并更新本仓库 workflow Spec。
+本仓库的本地开发由人发起的主会话驱动，可派出 `.codex/agents/` 定义的四个 Codex Agent，规则见
+[AGENTS.md](../../AGENTS.md#codex-agents)。外部要求后台 implementer/merger subagent、无人值守修复或
+自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。

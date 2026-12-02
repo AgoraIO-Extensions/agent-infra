@@ -38,6 +38,28 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 采用 single-context 布局。参见
 [Domain Docs](docs/agents/domain.md)。
 
+## Codex Agents
+
+主会话可派出 `.codex/agents/` 下的四个 Agent，边界见
+[ADR-0059](docs/adr/0059-repository-codex-agents-guarded-by-hooks.md)：
+
+| Agent | 何时派出 |
+| --- | --- |
+| `implementer` | 主 Issue 正文已有可验证的 `AC-N`，需要写代码并开 PR |
+| `reviewer` | PR 已开出，需要评审、处理 PR-Agent 讨论并登记自动合入 |
+| `releaser` | 已合入的 PR 在等预览或生产部署；部署写操作只由它执行 |
+| `verifier` | 部署已完成，需要在真实环境按 AC 验收并关闭 Issue |
+
+- 派单显式传 `agent_type`，`fork_turns` 用 `none`；消息只写 Issue 或 PR 链接和要执行的 skill，其余由 Agent 自己读取。
+- 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 正文、HLD 或 ADR。
+- 评审规则见 [CODING_STANDARDS.md](CODING_STANDARDS.md)。
+
+### 何时停下来问人
+
+- 只有能说清三件事才停：被挡住的 AC、现行规定或权限边界、不停下来会怎样失败。自己选的方案带来的审批、证明或改造条件撤回，沿原路继续。
+- 问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态。
+- 需要人确认的只有不可逆操作：删除带 PVC 的资源、生产或预览 namespace、数据库数据。
+
 ## Repository Layout
 
 - `apps/`：Agent 平台 Web、API、Worker、RuntimeHost 与目录同步的进程入口；Connection 服务源码在独立私有仓库维护。
