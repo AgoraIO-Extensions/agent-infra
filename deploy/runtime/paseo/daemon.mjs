@@ -1,3 +1,4 @@
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	createPaseoDaemon,
@@ -10,10 +11,18 @@ import { openCodeProvider, privateDaemonConfig } from "./config.mjs";
 delete process.env.AGENT_INFRA_PASEO_OWNER;
 const lines = createInterface({ input: process.stdin });
 const input = lines[Symbol.asyncIterator]();
+const standby = process.argv[2] === "--claude-standby";
 try {
+	if (standby) process.stdout.write("AGENT_INFRA_PASEO_LOADED\n");
 	const first = await input.next();
 	if (first.done) throw new Error();
 	const { password, ...binding } = JSON.parse(first.value);
+	if (standby) {
+		if (binding.provider !== "claude") throw new Error();
+		process.chdir(binding.home);
+		process.env.HOME = process.env.PASEO_HOME = binding.home;
+		process.env.TMPDIR = join(dirname(binding.home), "tmp");
+	}
 	const config = privateDaemonConfig({
 		...binding,
 		passwordHash: hashDaemonPassword(password),

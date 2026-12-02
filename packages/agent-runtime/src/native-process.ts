@@ -114,7 +114,7 @@ export async function spawnNativeProcess(
 	launch: NativeProcessLaunch,
 	ownerVariable: OwnerVariable,
 ) {
-	const file = await ownerFile(directory);
+	let file = await ownerFile(directory);
 	await retire(file, ownerVariable);
 	const token = randomUUID();
 	const child = spawn(launch.command, launch.args, {
@@ -166,7 +166,27 @@ export async function spawnNativeProcess(
 		await file.update((state) => {
 			state.owner = { pid, token };
 		});
-		return { child, close, exited };
+		// A standby has only loaded immutable code. Commit its live group to the
+		// original Session before its caller can supply any Session launch data.
+		let bindingStarted = false;
+		const bindOwnerDirectory = async (sessionDirectory: string) => {
+			if (bindingStarted || sessionDirectory === directory || closing)
+				throw unavailable();
+			bindingStarted = true;
+			const session = await ownerFile(sessionDirectory);
+			await retire(session, ownerVariable);
+			if (closing || child.exitCode !== null || child.signalCode !== null)
+				throw unavailable();
+			await session.update((state) => {
+				state.owner = { pid, token };
+			});
+			const standby = file;
+			file = session;
+			await standby.update((state) => {
+				delete state.owner;
+			});
+		};
+		return { child, close, exited, bindOwnerDirectory };
 	} catch {
 		await close();
 		throw unavailable();

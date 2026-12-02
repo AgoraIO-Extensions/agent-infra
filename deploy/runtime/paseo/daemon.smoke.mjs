@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -32,33 +32,32 @@ async function status(password) {
 	});
 }
 
-async function run(password, previousPassword) {
-	const child = spawn(process.execPath, [process.argv[2]], {
+async function run(password, previousPassword, standby = false) {
+	const args = [process.argv[2], ...(standby ? ["--claude-standby"] : [])];
+	const child = spawn(process.execPath, args, {
 		env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, PASEO_HOME: home },
 		stdio: ["pipe", "pipe", "inherit"],
 	});
 	const closed = once(child, "close");
 	const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
 	try {
-		const output = createInterface({ input: child.stdout });
+		const output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+		if (standby) {
+			assert.equal((await output.next()).value, "AGENT_INFRA_PASEO_LOADED");
+			await assert.rejects(lstat(socketPath), { code: "ENOENT" });
+		}
 		child.stdin.write(
 			JSON.stringify({
 				home,
 				socketPath,
 				password,
-				provider: "pi",
+				provider: standby ? "claude" : "pi",
+				...(standby ? { model: "smoke", levels: ["low"] } : {}),
 				command: ["/bin/true"],
 				env: {},
 			}) + "\n",
 		);
-		let ready = false;
-		for await (const line of output) {
-			if (line === "AGENT_INFRA_PASEO_READY") {
-				ready = true;
-				break;
-			}
-		}
-		assert.equal(ready, true);
+		assert.equal((await output.next()).value, "AGENT_INFRA_PASEO_READY");
 		if (previousPassword)
 			assert.equal((await status(previousPassword)).code, 401);
 		const current = await status(password);
@@ -79,6 +78,7 @@ try {
 	const firstPassword = randomUUID();
 	const serverId = await run(firstPassword);
 	assert.equal(await run(randomUUID(), firstPassword), serverId);
+	assert.equal(await run(randomUUID(), firstPassword, true), serverId);
 } finally {
 	await rm(home, { recursive: true, force: true });
 }

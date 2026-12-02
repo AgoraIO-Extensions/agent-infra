@@ -671,6 +671,57 @@ export async function assertTextOnlyCodexStartup(home: string, cwd: string) {
 		throw failure();
 }
 
+// Load the immutable SDK while the Pod is still unready. The daemon reads no
+// Session binding and opens no provider or socket until its Host supplies one.
+async function preloadClaudeDaemon() {
+	const scratch = await mkdtemp("/tmp/claude-paseo-");
+	const native = await spawnNativeProcess(
+		scratch,
+		scratch,
+		{
+			command: "/opt/paseo/bin/node",
+			args: ["/opt/paseo/daemon.mjs", "--claude-standby"],
+			env: {
+				PATH: "/usr/local/bin:/usr/bin:/bin",
+				HOME: scratch,
+				TMPDIR: scratch,
+				PASEO_HOME: scratch,
+			},
+		},
+		"AGENT_INFRA_PASEO_OWNER",
+	).catch(async (error: unknown) => {
+		await rm(scratch, { recursive: true, force: true });
+		throw error;
+	});
+	const close = async () => {
+		try {
+			await native.close();
+		} finally {
+			await rm(scratch, { recursive: true, force: true });
+		}
+	};
+	const lines = createInterface({ input: native.child.stdout });
+	const stop = new AbortController();
+	try {
+		const [line] = await Promise.race([
+			once(lines, "line", {
+				signal: AbortSignal.any([stop.signal, AbortSignal.timeout(120_000)]),
+			}),
+			native.exited.then(() => {
+				throw failure();
+			}),
+		]);
+		if (line !== "AGENT_INFRA_PASEO_LOADED") throw failure();
+		return { ...native, close };
+	} catch (error) {
+		await close();
+		throw error;
+	} finally {
+		stop.abort();
+		lines.close();
+	}
+}
+
 export async function runPaseoPodCompanion(
 	template: "pi" | "codex" | "claude" | "opencode",
 ) {
@@ -691,22 +742,39 @@ export async function runPaseoPodCompanion(
 	const claude =
 		template === "claude" ? await verifyClaudeInstallation() : undefined;
 	if (!pi && !opencode && !claude && template !== "codex") throw failure();
+	let standby: Awaited<ReturnType<typeof preloadClaudeDaemon>> | undefined;
+	let preparing = false;
+	async function prepareStandby() {
+		preparing = true;
+		try {
+			const loaded = await preloadClaudeDaemon();
+			standby = loaded;
+			void loaded.exited.then(() => {
+				if (standby === loaded) process.exit(1);
+			});
+		} finally {
+			preparing = false;
+		}
+	}
+	if (claude) await prepareStandby();
 	let busy = false;
 	const server = createServer({ allowHalfOpen: true }, (socket) => {
 		socket.on("error", () => socket.destroy());
 		void (async () => {
 			const initial = (await frame(socket, 1, 2000)).toString();
 			if (initial === "?") {
-				socket.end("R");
+				socket.end(preparing ? "" : "R");
 				return;
 			}
-			if (initial !== "L" || busy) throw failure();
+			if (initial !== "L" || busy || preparing) throw failure();
 			busy = true;
 			try {
 				await serve(socket);
 			} finally {
-				busy = false;
 				socket.destroy();
+				if (claude && !standby)
+					await prepareStandby().catch(() => process.exit(1));
+				busy = false;
 			}
 		})().catch(() => socket.destroy());
 	});
@@ -947,21 +1015,34 @@ export async function runPaseoPodCompanion(
 			};
 		} else throw failure();
 		if (socket.destroyed || socket.readableEnded) throw failure();
-		const native = await spawnNativeProcess(
-			base,
-			state,
-			{
-				command: "/opt/paseo/bin/node",
-				args: ["/opt/paseo/daemon.mjs"],
-				env: {
-					PATH: "/usr/local/bin:/usr/bin:/bin",
-					HOME: state,
-					TMPDIR: tmp,
-					PASEO_HOME: state,
+		const loaded = standby;
+		standby = undefined;
+		if (claude && !loaded) throw failure();
+		if (loaded) {
+			try {
+				await loaded.bindOwnerDirectory(base);
+			} catch (error) {
+				await loaded.close();
+				throw error;
+			}
+		}
+		const native =
+			loaded ??
+			(await spawnNativeProcess(
+				base,
+				state,
+				{
+					command: "/opt/paseo/bin/node",
+					args: ["/opt/paseo/daemon.mjs"],
+					env: {
+						PATH: "/usr/local/bin:/usr/bin:/bin",
+						HOME: state,
+						TMPDIR: tmp,
+						PASEO_HOME: state,
+					},
 				},
-			},
-			"AGENT_INFRA_PASEO_OWNER",
-		);
+				"AGENT_INFRA_PASEO_OWNER",
+			));
 		const lines = createInterface({ input: native.child.stdout });
 		const lost = new AbortController();
 		const abort = () => lost.abort();
