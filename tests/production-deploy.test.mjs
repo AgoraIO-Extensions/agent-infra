@@ -770,6 +770,7 @@ esac`,
   --no-replace-objects) case "$4" in
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
         show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+              if [[ "${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
               printf 'export const appPublication = true;\\n' ;;
         *) exit 5 ;;
       esac ;;
@@ -1544,6 +1545,19 @@ test("a selected App that predates the publication companion is rejected before 
 		h.calls().some((call) => call.includes("prod deploy")),
 		false,
 	);
+});
+
+test("a selected App with an empty publication companion is rejected before Helm", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", {
+			DEPLOY_COMMAND: "deploy",
+			TEST_APP_COMPANION_EMPTY: "1",
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
 });
 
 test("deployment supplies only the optional evidence held by its protected input", (t) => {

@@ -87,7 +87,7 @@ export class DeployError extends Error {
 	constructor(code: string, detail: string) {
 		super(`${code}: ${detail}`);
 		this.code = code;
-	}
+		} else throw new DeployError("DEPLOY_WORKER_COMPANION_UNVERIFIABLE", "selected App release has no Worker companion");
 }
 
 /** Workflow inputs arrive as untrusted strings; anything unexpected stops before the cluster is touched. */
@@ -775,7 +775,7 @@ function connect(context: Context): void {
 				configuration: { worker: { "template-publication.mjs": Buffer.from(publication).toString("base64") } },
 			}), { mode: 0o600 });
 			context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
-		} else throw new DeployError("DEPLOY_WORKER_COMPANION_UNVERIFIABLE", "selected App release has no Worker companion");
+        }
 	}
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.

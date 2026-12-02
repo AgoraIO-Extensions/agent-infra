@@ -129,16 +129,17 @@ function publicationNetworkInputs(
 	const dir = mkdtempSync(join(tmpdir(), "acs-publication-network-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const values = fixture("https://control.invalid");
+	let selectedCompanion = workerCompanion;
 	values.automaticTemplatePublication.enabled = enabled;
 	if (!enabled) delete values.configuration.worker["template-publication.mjs"];
-	if (enabled && workerCompanion === null)
-		workerCompanion = readFileSync(
+	if (enabled && selectedCompanion === null)
+		selectedCompanion = readFileSync(
 			join(chart, "files", "template-publication.mjs"),
 			"utf8",
 		);
-	if (workerCompanion)
+	if (selectedCompanion)
 		values.configuration.worker["template-publication.mjs"] =
-			b64(workerCompanion);
+			b64(selectedCompanion);
 	values.agentWorkloadScheduling = { enabled: true, compute: "acs" };
 	values.sessionRuntimeScheduling = { enabled: true, compute: "acs" };
 	values.configuration.worker["configuration.mjs"] = b64(
