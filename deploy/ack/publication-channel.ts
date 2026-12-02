@@ -116,7 +116,7 @@ function canonicalDefault(path: string[], value: unknown, root: any): boolean {
 	if (leaf === "ipFamilyPolicy") return value === "SingleStack";
 	if (leaf === "internalTrafficPolicy") return value === "Cluster";
 	if (leaf === "sessionAffinity") return value === "None";
-	if (leaf === "sessionAffinityConfig") return typeof value === "object" && value !== null;
+	if (leaf === "sessionAffinityConfig") return false;
 	if (leaf === "protocol") return value === "TCP";
 	if (leaf === "failureThreshold") return value === 3;
 	if (leaf === "successThreshold") return value === 1;
