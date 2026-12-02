@@ -115,9 +115,14 @@ Issue。文档和普通代码 PR 使用同一规则。
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
 
-PR 创建、重新打开、推送新提交、编辑或转为可评审时，GitHub 按各 workflow 的
+PR 创建、重新打开或推送新提交时，GitHub 按各 workflow 的
 `on` 配置运行 [CI](../../.github/workflows/ci.yml) 和
-[Issue Gate](../../.github/workflows/pr-gates.yml)。
+[Issue Gate](../../.github/workflows/pr-gates.yml)；编辑或转为可评审时只运行 Issue Gate。CI 中没有依赖 Draft
+状态的检查。PR 正文变化只影响 `PR Gate` 读取的主 Issue 引用与认领，由
+[PR Gate refresh](../../.github/workflows/pr-gate-refresh.yml) 以 `pull_request_target` 运行默认分支代码处理：
+当前 head 最近一次 CI 的 `PR Gate` 尚未开始时不处理，已开始或已结束时等该运行结束，只重跑 `PR Gate` 这一个
+job，其余 job 保留上一次的结果；`PR Gate` 没有成功或失败结果时不重跑。修改 base 分支后推送新提交，或关闭
+再打开 PR，以重新校验。
 从旧 main 分出的 PR 也可以在原有 head 上运行属性测试。
 
 Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论读取失败时 fail closed。认领不一致时
@@ -142,11 +147,27 @@ main push、独立 Connection E2E 和现场验收各自执行原有检查。
 
 #### CI runner 选择
 
-同仓 PR 默认使用 GitHub 托管 runner。维护者添加或移除 `ci:self-hosted` 时，
-系统对当前 head 的 CI 和 Secret scan 重新调度，并读取实时标签。Fork PR 使用托管 runner。
+同仓 PR 按仓库变量 `PR_CI_RUNNER` 选择机池：未设置或 `github-hosted` 使用 GitHub 托管 runner；`self-hosted`
+使用 ECI；`overflow` 在托管 runner 饱和且 ECI 没有积压时使用 ECI，否则使用托管 runner。维护者添加或移除
+`ci:self-hosted` 时，系统对当前 head 的 CI 重新调度，并读取实时标签；带该标签的 PR 始终使用 ECI。
+Fork PR 使用托管 runner。
+
+`overflow` 的判定读取本仓库最近 15 个进行中或排队运行的 job：有托管 job 排队超过 3 分钟，或本仓库托管 job
+进行中与排队合计达到 20 个（组织为 GitHub Free，托管 runner 全组织最多 20 个 job 并发），视为饱和；有 ECI job
+排队超过 120 秒视为 ECI 积压。ECI runner 为 2 核，一次 CI 在 ECI 上的关键路径比托管长约 15 分钟（合约测试约
+45 分钟，托管上最长的重型校验约 30 分钟），而托管模式的一次 CI 要经过约四次托管排队，因此只在等待已经明显时
+溢出。读取失败或超过 45 秒时使用托管 runner。判定和计数
+写入 `Check CI exemption` 的 Step Summary。`PR_CI_RUNNER` 为 `self-hosted` 或 `overflow` 时，`Check CI exemption`
+本身运行在 ECI，不在托管队列中等待；ECI 镜像没有 `gh`，标签和运行状态用 `curl` 与 `jq` 读取。
+Secret scan 与 `PR Gate` 使用同一次选择的结果。
+
+同仓 PR 作者本来就能修改自己分支中的 workflow 并把 job 指向 ECI，选择 ECI 不扩大其能力。ECI runner 常驻且
+不挂载 service account token，同一 pod 先后执行的 job 能互相影响；因此运行默认分支代码并持有写权限的
+`pull_request_target` job 只使用托管 runner，由 workflow 规则校验强制。
+
 `ci:skip` 独立控制 CI 豁免。main push 在每次运行时读取仓库变量 `MAIN_CI_RUNNER`，
-取值 `self-hosted` 时普通任务进入 ECI，Docker、kind、需要 PostgreSQL 容器的后端测试及浏览器集成测试使用 GitHub 托管 runner。
-ECI 模式将桌面和移动浏览器用例分开执行。
+取值 `self-hosted` 时普通任务进入 ECI。两种机池下，Docker、kind、需要 PostgreSQL 容器的后端测试及浏览器
+集成测试都使用 GitHub 托管 runner。ECI 模式将桌面和移动浏览器用例分开执行。
 `github-hosted` 或未设置时使用托管 runner。机池标签的映射由共享 runner 选择工作流维护。
 
 #### 7.2.2 Daily Gate 与回归样本

@@ -84,13 +84,13 @@ export async function rerunCiForWaiver({
   return { result: cancelled ? "cancelled-and-rerun" : "rerun", runId: run.id };
 }
 
-function requiredEnvironment(name) {
+export function requiredEnvironment(name) {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is required`);
   return value;
 }
 
-async function githubRequest(path, options = {}) {
+export async function githubRequest(path, options = {}) {
   const response = await fetch(`https://api.github.com${path}`, {
     ...options,
     headers: {

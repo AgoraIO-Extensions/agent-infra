@@ -1,0 +1,43 @@
+name: PR Gate refresh
+run-name: >-
+  ${{ format('PR #{0} | pr-gate-refresh | {1}', github.event.pull_request.number, github.event.action) }}
+
+# CI no longer runs on PR edits. A body change only affects the primary Issue
+# reference and provenance that PR Gate reads live, so rerun that one job of
+# the head's latest CI run instead of the whole validation.
+on:
+  pull_request_target:
+    types: [edited]
+
+permissions: {}
+
+concurrency:
+  group: pr-gate-refresh-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    name: Refresh PR Gate
+    if: github.event.changes.body
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Rerun PR Gate of the current head
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/pr-gate-refresh.mjs

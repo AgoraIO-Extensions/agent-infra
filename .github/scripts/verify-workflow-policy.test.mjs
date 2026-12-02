@@ -83,7 +83,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 19);
+  assert.equal(Object.keys(workflows).length, 20);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -468,6 +468,8 @@ test("CI policy rejects label triggers, dynamic names and weakened guards", asyn
   for (const mutate of [
     (workflow) => { workflow.on.pull_request.types.push("labeled"); },
     (workflow) => { workflow.on.pull_request.types.push("unlabeled"); },
+    (workflow) => { workflow.on.pull_request.types.push("edited"); },
+    (workflow) => { workflow.on.pull_request.types.push("ready_for_review"); },
     (workflow) => { workflow.on.pull_request_target = { types: ["labeled"] }; },
     (workflow) => { workflow.jobs.ci.name = "${{ github.event.label.name != 'ci:skip' && 'CI metadata event ignored' || 'CI' }}"; },
     (workflow) => { workflow.concurrency.group = "ci-${{ github.run_id }}"; },
@@ -507,6 +509,35 @@ test("CI waiver only reruns CI for ci:skip changes with minimal permissions", as
   const workflows = await actualWorkflows();
   workflows["ci-waiver.yml"].jobs.rerun.steps[0].with.ref = "${{ github.event.pull_request.head.sha }}";
   assert(validateWorkflowDocuments(workflows).some((error) => error.includes("must not execute PR head")));
+});
+
+test("PR Gate refresh only reruns PR Gate for body edits with minimal permissions", async () => {
+  for (const mutate of [
+    (workflow) => { workflow.on.pull_request_target.types.push("ready_for_review"); },
+    (workflow) => { workflow.on.pull_request = { types: ["edited"] }; },
+    (workflow) => { workflow.permissions = { actions: "write" }; },
+    (workflow) => { workflow.concurrency.group = "pr-gate-refresh-${{ github.run_id }}"; },
+    (workflow) => { workflow.jobs.refresh.if = "true"; },
+    (workflow) => { workflow.jobs.refresh.permissions["pull-requests"] = "write"; },
+    (workflow) => { workflow.jobs.refresh.steps.at(-1).run = "gh run rerun"; },
+    (workflow) => { workflow.jobs.refresh.steps.at(-1).env.GITHUB_TOKEN = "${{ secrets.GH_TOKEN }}"; },
+    (workflow) => { workflow.jobs.extra = { "runs-on": "ubuntu-24.04", steps: [] }; },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["pr-gate-refresh.yml"]);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("PR Gate refresh")));
+  }
+  const workflows = await actualWorkflows();
+  workflows["pr-gate-refresh.yml"].jobs.refresh.steps[0].with.ref = "${{ github.event.pull_request.head.sha }}";
+  assert(validateWorkflowDocuments(workflows).some((error) => error.includes("must not execute PR head")));
+});
+
+test("privileged pull_request_target jobs never run on the shared ECI pool", async () => {
+  for (const [name, job] of [["pr-gate-refresh.yml", "refresh"], ["ci-waiver.yml", "rerun"], ["pr-gates.yml", "issue"], ["auto-merge.yml", "enroll"]]) {
+    const workflows = await actualWorkflows();
+    workflows[name].jobs[job]["runs-on"] = "ack-eci";
+    assert(validateWorkflowDocuments(workflows).some((error) => error === `${name}/${job}: pull_request_target jobs must run on GitHub-hosted ubuntu-24.04`), name);
+  }
 });
 
 test("image mirror rejects an input-selected or unverified startup source", async () => {

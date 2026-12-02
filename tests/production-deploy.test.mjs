@@ -536,6 +536,7 @@ if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
   node -e 'const fs=require("node:fs"),e=process.env;
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
     fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
+      publicationWorkerValues:receipt(e.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE),
       workspace:e.GITHUB_WORKSPACE,revisions:receipt(e.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS),evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
       rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE),enforcerConfig:receipt(e.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
 fi
@@ -802,6 +803,13 @@ esac`,
     if [[ -f ${JSON.stringify(join(root, "main-moved"))} ]]; then printf '%s\\trefs/heads/main\\n' "${otherSha}"
     else printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}"; fi ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
+  --no-replace-objects) case "$4" in
+        ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
+        show) [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
+              if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
+              printf 'export const appPublication = true;\\n' ;;
+        *) exit 5 ;;
+      esac ;;
   -C) case "$3" in
         rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
         write-tree) echo ${sourceSha} ;;
@@ -1624,6 +1632,7 @@ test("the production deploy and rollback use the protected executor tree and pri
 					AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "/untrusted",
 					AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: "/untrusted",
 					AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: "/untrusted",
+					AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
 				}),
 				0,
 				h.receipt().error,
@@ -1641,6 +1650,18 @@ test("the production deploy and rollback use the protected executor tree and pri
 				revisions: command === "rollback" ? [111, 112] : [112],
 			});
 			assert.equal(input.revisions.mode, 0o600);
+			if (command === "deploy") {
+				assert.equal(input.publicationWorkerValues.mode, 0o600);
+				assert.deepEqual(JSON.parse(input.publicationWorkerValues.bytes), {
+					configuration: {
+						worker: {
+							"template-publication.mjs": Buffer.from(
+								"export const appPublication = true;\n",
+							).toString("base64"),
+						},
+					},
+				});
+			} else assert.equal(input.publicationWorkerValues, undefined);
 			for (const [receipt, bytes] of [
 				[input.evidence, evidence],
 				[input.rollbackEvidence, rollback],
@@ -1656,6 +1677,33 @@ test("the production deploy and rollback use the protected executor tree and pri
 			);
 		}
 	}
+});
+
+test("a selected App that predates the publication companion keeps the no-overlay path", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			TEST_APP_COMPANION_MISSING: "1",
+			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
+		}),
+		0,
+	);
+	assert.equal(h.receipt().passed, true);
+});
+
+test("a selected App with an empty publication companion keeps the no-overlay path", (t) => {
+	const h = harness({ acceptance: true });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			TEST_APP_COMPANION_EMPTY: "1",
+		}),
+		0,
+	);
+	assert.equal(h.receipt().passed, true);
 });
 
 test("deployment supplies only the optional evidence held by its protected input", (t) => {
@@ -1747,7 +1795,7 @@ test("the workflow entry forwards a runner cancellation to the private accept pr
 	assert.ok(existsSync(marker));
 	child.kill("SIGINT");
 	assert.equal((await exit)[0], 1);
-	assert.equal(readFileSync(marker + ".received", "utf8"), "cleaned");
+	assert.equal(readFileSync(`${marker}.received`, "utf8"), "cleaned");
 	assert.equal(h.receipt().accept.passed, false);
 });
 
