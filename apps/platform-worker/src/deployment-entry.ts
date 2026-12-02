@@ -35,6 +35,7 @@ import {
 import {
 	createRuntimeConnectionConsumerSnapshotV1,
 	createRuntimeConnectionInstallationRevisionV1,
+	runtimeConnectionInstallationOAuthPublicationForAgentV1,
 } from "./connection-consumer-projection.js";
 import { createConnectionInstallationPrincipalBindingsV1 } from "./connection-installation-principal-bindings.js";
 import {
@@ -843,6 +844,7 @@ async function createPreparedOwning(
 		? await readLegacySelection()
 		: undefined;
 	signal.throwIfAborted();
+	let registrationBindingsReadFailed = false;
 	const resolvedBindings:
 		| Awaited<ReturnType<ConnectionConsumerBindingsResolverV1>>
 		| undefined = automaticRegistrationPolicy
@@ -853,6 +855,7 @@ async function createPreparedOwning(
 				signal,
 			}).catch(() => {
 				signal.throwIfAborted();
+				registrationBindingsReadFailed = true;
 				return {};
 			})
 		: legacySelectionRequired &&
@@ -879,15 +882,28 @@ async function createPreparedOwning(
 	const startupLegacyAgentIds = persistentAutomaticSource
 		? new Set(legacySelection?.legacyAgentIds ?? [])
 		: undefined;
-	const connectionDelivery = legacySelectionRequired
-		? openStartupConnectionDeliveryGuardV1({
-				databaseUrl,
-				...(startupLegacyAgentIds ? { startupLegacyAgentIds } : {}),
-			})
-		: undefined;
+	const connectionDelivery =
+		legacySelectionRequired || automaticRegistrationPolicy
+			? openStartupConnectionDeliveryGuardV1({
+					databaseUrl,
+					...(startupLegacyAgentIds ? { startupLegacyAgentIds } : {}),
+				})
+			: undefined;
 	if (connectionDelivery) owned.close = () => connectionDelivery.close();
 	const connectionDeliveryCurrent = async (agentId: string) =>
-		connectionDelivery ? connectionDelivery.current(agentId) : true;
+		legacySelectionRequired && connectionDelivery
+			? connectionDelivery.current(agentId)
+			: true;
+	const connectionUnconfiguredCurrent = async (agentId: string) =>
+		automaticRegistrationPolicy !== undefined &&
+		!registrationBindingsReadFailed &&
+		runtimeConnectionInstallationOAuthPublicationForAgentV1(
+			requestedOAuthPublication,
+			requestedOAuthPublicationsByAgent,
+			agentId,
+		) !== true &&
+		connectionDelivery !== undefined &&
+		(await connectionDelivery.unconfigured(agentId));
 	let resolvedProfilesByAgent = resolvedBindings
 		? Object.fromEntries(
 				Object.entries(resolvedBindings).map(([agentId, binding]) => {
@@ -965,7 +981,7 @@ async function createPreparedOwning(
 						connectionInstallation.configurationsByAgentAndPrincipal,
 					).map(([agentId, users]) => [agentId, Object.values(users)] as const)
 				: undefined;
-	const connectionInstallationOAuthPublicationsByAgent =
+	const requestedOAuthPublicationsByAgent =
 		publicationConfigurations === undefined
 			? undefined
 			: Object.fromEntries(
@@ -975,15 +991,28 @@ async function createPreparedOwning(
 							configurations.length > 0 &&
 							configurations.every(
 								(configuration) => configuration.patBinding === undefined,
-							) &&
-							typeof resolvedInstallationRevisionsByAgent?.[agentId] ===
-								"string",
+							),
 					]),
 				);
-	const connectionInstallationOAuthPublication =
+	const requestedOAuthPublication =
 		connectionInstallation?.publishOAuth === true &&
 		connectionInstallation.configuration !== undefined &&
-		connectionInstallation.configuration.patBinding === undefined &&
+		connectionInstallation.configuration.patBinding === undefined;
+	const connectionInstallationOAuthPublicationsByAgent =
+		requestedOAuthPublicationsByAgent === undefined
+			? undefined
+			: Object.fromEntries(
+					Object.entries(requestedOAuthPublicationsByAgent).map(
+						([agentId, requested]) => [
+							agentId,
+							requested &&
+								typeof resolvedInstallationRevisionsByAgent?.[agentId] ===
+									"string",
+						],
+					),
+				);
+	const connectionInstallationOAuthPublication =
+		requestedOAuthPublication &&
 		typeof connectionInstallationRevision === "string";
 	const namespace = process.env.PLATFORM_WORKER_NAMESPACE;
 	if (
@@ -1106,7 +1135,10 @@ async function createPreparedOwning(
 		readinessLedger: createWorkloadReadinessLedgerV1(),
 		sessionOwnerSecrets,
 		// Every Pod delivery of the startup-selected Consumer rechecks the current source.
-		...(connectionDelivery ? { connectionDeliveryCurrent } : {}),
+		...(legacySelectionRequired && connectionDelivery
+			? { connectionDeliveryCurrent }
+			: {}),
+		...(automaticRegistrationPolicy ? { connectionUnconfiguredCurrent } : {}),
 	};
 	let relayKeyDecryptor: ConversationRuntimeOptionsV2["relayKeyDecryptor"];
 	if (workloadInput.runtimeModelVersion === 4) {

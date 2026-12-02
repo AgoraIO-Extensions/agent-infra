@@ -52,6 +52,7 @@ import {
 	runtimeConnectionConsumerSnapshotForAgentV1,
 	runtimeConnectionInstallationOAuthPublicationForAgentV1,
 	runtimeConnectionInstallationRevisionForAgentV1,
+	runtimeConnectionUnconfiguredForAgentV1,
 } from "./connection-consumer-projection.js";
 import {
 	type WorkerKubernetesClientV1,
@@ -245,6 +246,9 @@ export function createKubernetesRuntimeAdapterV1(options: {
 	 * thrown error closes that delivery. Stop, drain, cleanup and control never call it.
 	 */
 	readonly connectionDeliveryCurrent?: (agentId: string) => Promise<boolean>;
+	readonly connectionUnconfiguredCurrent?: (
+		agentId: string,
+	) => Promise<boolean>;
 	/** Supplied from Worker persistent state, never restored from live annotations. */
 	readonly modelProjection?:
 		| RuntimeModelProjectionV1
@@ -1641,8 +1645,25 @@ export function createKubernetesRuntimeAdapterV1(options: {
 						policy.connectionInstallationRevisionsByAgent,
 						value.agentId,
 					) === null)
-			)
-				throw new WorkloadKubernetesError("policy");
+			) {
+				const unconfigured = runtimeConnectionUnconfiguredForAgentV1(
+					policy.connectionConsumerSnapshotsByAgent,
+					policy.connectionInstallationRevisionsByAgent,
+					value.agentId,
+					runtimeConnectionInstallationOAuthPublicationForAgentV1(
+						policy.connectionInstallationOAuthPublication,
+						policy.connectionInstallationOAuthPublicationsByAgent,
+						value.agentId,
+					),
+				);
+				if (
+					!unconfigured ||
+					policy.connectionConsumerSnapshot === null ||
+					connectionInstallationRevision === null ||
+					!(await options.connectionUnconfiguredCurrent?.(value.agentId))
+				)
+					throw new WorkloadKubernetesError("policy");
+			}
 			if (
 				value.replicas !== 0 &&
 				options.connectionDeliveryCurrent &&
