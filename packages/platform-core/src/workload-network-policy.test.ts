@@ -118,8 +118,10 @@ describe("Agent NetworkPolicy template (#4351)", () => {
 			"np-probe/agent": "probe-a",
 			"agent-infra.agora.io/service": "probe-svc",
 		});
-		expect(entry.policyTypes).toEqual(["Ingress"]);
-		expect(entry.egress).toBeUndefined();
+		expect(entry.policyTypes).toEqual(["Ingress", "Egress"]);
+		expect(entry.egress?.at(-1)).toEqual({
+			to: [{ podSelector: { matchLabels: { "np-probe/agent": "probe-a" } } }],
+		});
 		expect(entry.ingress[0]?.from).toHaveLength(2);
 		expect(JSON.stringify(entry)).not.toContain(owner);
 		const service = networkPolicySpecV1({
@@ -140,6 +142,38 @@ describe("Agent NetworkPolicy template (#4351)", () => {
 			"agent-infra.agora.io/service": "migration",
 		});
 	});
+
+	it.each([
+		"multi-service-entry",
+		"multi-service-service",
+		"multi-service-migration",
+	] as const)(
+		"isolates %s egress without granting unused snapshot or native access",
+		(variant) => {
+			const deployment = {
+				...withSnapshot(),
+				egress: { ...withSnapshot().egress, nativeEgress: native("10.0.0.1") },
+			};
+			const spec = networkPolicySpecV1({ variant, config: deployment });
+			expect(spec.policyTypes).toEqual(["Ingress", "Egress"]);
+			expect(spec.egress).toEqual([
+				...compileWorkloadEgressRulesV1(config().egress),
+				{ to: [{ podSelector: { matchLabels: { [owner]: "<agent>" } } }] },
+			]);
+			expect(JSON.stringify(spec.egress)).not.toContain("198.51.100.20");
+			expect(JSON.stringify(spec.egress)).not.toContain("0.0.0.0/0");
+			expect(JSON.stringify(spec.egress)).not.toContain("8.8.8.8");
+			const scoped = networkPolicySpecV1({
+				variant,
+				config: deployment,
+				substitutions: { agentSelector: { key: owner, value: "agent-a" } },
+			});
+			expect(scoped.egress?.at(-1)).toEqual({
+				to: [{ podSelector: { matchLabels: { [owner]: "agent-a" } } }],
+			});
+			expect(JSON.stringify(scoped.egress)).not.toContain("agent-b");
+		},
+	);
 
 	it("multi-service snapshot forms add Egress with the deployment destinations and same-Agent peers", () => {
 		const spec = networkPolicySpecV1({
@@ -199,8 +233,13 @@ describe("Agent NetworkPolicy template (#4351)", () => {
 		});
 		for (const variant of ["internal-only", "self-managed", "platform-auth"])
 			expect(widened[variant]).not.toBe(base[variant]);
-		// Multi-service forms without snapshots carry no egress, so a model CIDR does not change them.
-		expect(widened["multi-service-entry"]).toBe(base["multi-service-entry"]);
+		// Multi-service egress changes invalidate every matching deployment template.
+		for (const variant of [
+			"multi-service-entry",
+			"multi-service-service",
+			"multi-service-migration",
+		])
+			expect(widened[variant]).not.toBe(base[variant]);
 		expect(reroute["multi-service-entry"]).not.toBe(
 			base["multi-service-entry"],
 		);

@@ -821,24 +821,21 @@ export function networkPolicySpecV1(input: {
 	}
 
 	const sameAgent = { podSelector: matchLabels(agentLabels) };
-	const egress = snapshot
-		? [
-				...(input.egress ??
-					compileWorkloadEgressRulesV1({
-						modelEgress: config.egress.modelEgress,
-						connectionEgress: config.egress.connectionEgress,
-						nativeMetadataWorkerEgress:
-							config.egress.nativeMetadataWorkerEgress,
-						fileExchangeEgress: config.egress.fileExchangeEgress,
-						workspaceSnapshotEgress: config.egress.workspaceSnapshotEgress,
-						dnsEgress: config.egress.dnsEgress,
-					})),
-				{ to: [structuredClone(sameAgent)] },
-			]
-		: undefined;
-	const policyTypes: ("Ingress" | "Egress")[] = snapshot
-		? ["Ingress", "Egress"]
-		: ["Ingress"];
+	const egress = [
+		...(input.egress ??
+			compileWorkloadEgressRulesV1({
+				modelEgress: config.egress.modelEgress,
+				connectionEgress: config.egress.connectionEgress,
+				nativeMetadataWorkerEgress: config.egress.nativeMetadataWorkerEgress,
+				fileExchangeEgress: config.egress.fileExchangeEgress,
+				...(snapshot
+					? { workspaceSnapshotEgress: config.egress.workspaceSnapshotEgress }
+					: {}),
+				dnsEgress: config.egress.dnsEgress,
+			})),
+		{ to: [structuredClone(sameAgent)] },
+	];
+	const policyTypes: ("Ingress" | "Egress")[] = ["Ingress", "Egress"];
 	if (base === "multi-service-migration")
 		return {
 			podSelector: matchLabels({
@@ -847,7 +844,7 @@ export function networkPolicySpecV1(input: {
 			}),
 			policyTypes,
 			ingress: [],
-			...(egress ? { egress } : {}),
+			egress,
 		};
 	const routePeer = {
 		podSelector: matchLabels(config.routeSelector),
@@ -876,7 +873,7 @@ export function networkPolicySpecV1(input: {
 				],
 			},
 		],
-		...(egress ? { egress } : {}),
+		egress,
 	};
 }
 

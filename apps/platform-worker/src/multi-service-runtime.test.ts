@@ -642,7 +642,7 @@ describe("multi-service resource policy", () => {
 		},
 	);
 
-	it("preserves same-Agent migration dependencies when snapshot egress isolates the Job", async () => {
+	it("isolates migration egress and preserves same-Agent dependencies with and without snapshots", async () => {
 		const value = snapshotDesired(migrationManifest);
 		if (!isMultiService(value)) throw new Error();
 		const without = fakeClient();
@@ -653,8 +653,22 @@ describe("multi-service resource policy", () => {
 		const withoutNetwork = [...without.resources.values()].find(
 			(resource) => resource.kind === "NetworkPolicy",
 		) as V1NetworkPolicy | undefined;
-		expect(withoutNetwork?.spec?.policyTypes).toEqual(["Ingress"]);
-		expect(withoutNetwork?.spec?.egress).toBeUndefined();
+		expect(withoutNetwork?.spec?.policyTypes).toEqual(["Ingress", "Egress"]);
+		expect(withoutNetwork?.spec?.egress).toEqual([
+			{
+				to: [
+					{
+						podSelector: {
+							matchLabels: {
+								"agent-infra.agora.io/agent": workloadResourceNameV1(
+									value.agentId,
+								),
+							},
+						},
+					},
+				],
+			},
+		]);
 		const withSnapshot = fakeClient();
 		await createMultiServiceRuntimeOperations({
 			client: withSnapshot.client,
@@ -714,8 +728,22 @@ describe("multi-service resource policy", () => {
 		const withoutNetwork = without.resources.get(
 			`NetworkPolicy/${workloadName}-web-network`,
 		) as V1NetworkPolicy | undefined;
-		expect(withoutNetwork?.spec?.policyTypes).toEqual(["Ingress"]);
-		expect(withoutNetwork?.spec?.egress).toBeUndefined();
+		expect(withoutNetwork?.spec?.policyTypes).toEqual(["Ingress", "Egress"]);
+		expect(withoutNetwork?.spec?.egress).toEqual([
+			{
+				to: [
+					{
+						podSelector: {
+							matchLabels: {
+								"agent-infra.agora.io/agent": workloadResourceNameV1(
+									value.agentId,
+								),
+							},
+						},
+					},
+				],
+			},
+		]);
 		const noBinding = fakeClient();
 		const noBindingValue = desired();
 		if (!isMultiService(noBindingValue)) throw new Error();
@@ -730,8 +758,22 @@ describe("multi-service resource policy", () => {
 		const noBindingNetwork = noBinding.resources.get(
 			`NetworkPolicy/${workloadName}-web-network`,
 		) as V1NetworkPolicy | undefined;
-		expect(noBindingNetwork?.spec?.policyTypes).toEqual(["Ingress"]);
-		expect(noBindingNetwork?.spec?.egress).toBeUndefined();
+		expect(noBindingNetwork?.spec?.policyTypes).toEqual(["Ingress", "Egress"]);
+		expect(noBindingNetwork?.spec?.egress).toEqual([
+			{
+				to: [
+					{
+						podSelector: {
+							matchLabels: {
+								"agent-infra.agora.io/agent": workloadResourceNameV1(
+									value.agentId,
+								),
+							},
+						},
+					},
+				],
+			},
+		]);
 
 		const withSnapshot = fakeClient();
 		const withOperations = createMultiServiceRuntimeOperations({
