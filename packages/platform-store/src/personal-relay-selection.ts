@@ -146,10 +146,8 @@ export async function relayForAdmission(
 		purpose === "personal"
 			? await lockPersonalRelayPreference(tx, subjectId, service.id)
 			: await readAgentRelayPreference(tx, subjectId, service.id);
-	if (!saved || saved.manual) {
-		const key = await manual();
-		if (key) return key;
-	}
+	const manualKey = !saved || saved.manual ? await manual() : null;
+	if (manualKey && !saved?.manual) return manualKey;
 	if (!directoryReader)
 		throw new Error("Relay authorization directory unavailable");
 	const signal = AbortSignal.timeout(6000);
@@ -176,6 +174,7 @@ export async function relayForAdmission(
 				receipt.directory.purpose !== purpose))
 	)
 		throw new Error("Invalid relay authorization scope");
+	if (saved?.manual) return receipt.directory.items.length ? manualKey : null;
 	const { effective } = selectedPersonalRelay(
 		receipt.directory,
 		service.active,

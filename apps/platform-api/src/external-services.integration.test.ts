@@ -729,6 +729,9 @@ it("routes employee discovery to the verified provider across cutover and compon
 			revision: 3,
 		});
 		expect((await admit("manual")).keyVersion).toBe(manual1);
+		a.valid(false);
+		await expect(admit("manual-revoked")).rejects.toThrow();
+		a.valid(true);
 		a.setExtraRefs(["second"]);
 		expect(
 			await (await selection({ expectedRevision: 3, ref: "second" })).json(),

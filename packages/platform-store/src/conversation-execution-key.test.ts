@@ -109,6 +109,7 @@ function harness(
 		unknownError?: boolean;
 		wrongIsolation?: boolean;
 		users?: CurrentTaskUserV1[];
+		manualDirectory?: "authorized" | "revoked";
 	} = {},
 ) {
 	const queries: { statement: string; values: unknown[] }[] = [];
@@ -144,6 +145,7 @@ function harness(
 				},
 			];
 		if (statement.startsWith("lock table")) return [];
+		if (statement.startsWith("select pg_advisory_xact_lock")) return [];
 		if (statement.includes("from platform.platform_applications application"))
 			return options.application ? [{ application: options.application }] : [];
 		if (statement.includes("from platform.platform_user_disables"))
@@ -194,7 +196,28 @@ function harness(
 						options.clocks?.[clockReads++] ?? new Date("2026-10-02T00:00:00Z"),
 				},
 			];
-		if (statement.includes("from platform.external_services")) return [];
+		if (statement.includes("from platform.external_services"))
+			return options.manualDirectory
+				? [
+						{
+							id: "relay",
+							active: 1,
+							enabled_once: true,
+							relay_authorization: true,
+						},
+					]
+				: [];
+		if (statement.includes("from platform.personal_relay_selections"))
+			return options.manualDirectory
+				? [
+						{
+							revision: 1,
+							service_revision: 1,
+							override_ref: null,
+							manual: true,
+						},
+					]
+				: [];
 		if (statement.includes("from platform.relay_key_subjects"))
 			return options.missingKey
 				? []
@@ -210,7 +233,31 @@ function harness(
 			return options.users?.[reads++] ?? identity;
 		},
 	};
-	return { transaction, userDirectory, queries };
+	const relayDirectory = options.manualDirectory
+		? ({
+				async relayAuthorizations() {
+					return {
+						revision: 1,
+						directory: {
+							schemaVersion: 2,
+							instanceId: "relay",
+							subjectId: identity.userId,
+							items:
+								options.manualDirectory === "authorized"
+									? [
+											{
+												ref: "manual-account",
+												displayName: "Manual",
+												version: "v1",
+											},
+										]
+									: [],
+						},
+					};
+				},
+			} as never)
+		: undefined;
+	return { transaction, userDirectory, relayDirectory, queries };
 }
 
 describe("Execution Key selection on the caller's transaction", () => {
@@ -309,6 +356,27 @@ describe("Execution Key selection on the caller's transaction", () => {
 					q.statement.includes("from platform.relay_key_subjects"),
 				),
 			).toHaveLength(1);
+		},
+	);
+
+	it.each(["authorized", "revoked"] as const)(
+		"rechecks a saved manual Key against current supplier authorization (%s)",
+		async (status) => {
+			const h = harness({ manualDirectory: status });
+			const result = await selectKey(h.transaction, {
+				authority: authority(),
+				userDirectory: h.userDirectory,
+				relayDirectory: h.relayDirectory,
+			});
+			if (status === "authorized") {
+				expect(result?.relayKeyBinding).toMatchObject({
+					purpose: "personal",
+					subjectId: identity.userId,
+					keyVersion: 7,
+				});
+			} else {
+				expect(result).toBeNull();
+			}
 		},
 	);
 
