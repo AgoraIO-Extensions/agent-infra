@@ -508,6 +508,15 @@ export class PostgresConversationDispatchStoreV1
 						isolation.original_principal.id !== claim.actorId)
 				)
 					return null;
+				// An in-flight first send writes unknown before contacting Runtime.
+				// Its route still needs capacity until the original acceptance is pinned.
+				const originalExecutionRecovery =
+					(claim.operation === "conversation.turn.stop.v1" ||
+						isExecutionOperation(claim.operation)) &&
+					(state.execution.accepted_original_host_session_ref !== null ||
+						claim.executionStatus === "processing" ||
+						claim.executionStatus === "unknown" ||
+						claim.metadataRecovery !== undefined);
 				return {
 					...(state.execution.registered_host_pod_uid &&
 					state.execution.registered_session_pod_uid
@@ -524,6 +533,7 @@ export class PostgresConversationDispatchStoreV1
 									transaction,
 									state.conversation.sandbox,
 									this.#sandboxPolicy,
+									originalExecutionRecovery,
 								)
 							: null,
 					hostSessionRef: state.conversation.host_session_ref,
@@ -1416,12 +1426,11 @@ export class PostgresConversationDispatchStoreV1
 									and session_generation = ${binding.generation}
 							`
 							: [];
+						const policy = (allocation?.resource_policy ?? null) as Parameters<
+							typeof isSessionSandboxPolicyCurrentV1
+						>[0]["policy"];
 						let sandboxCurrent: boolean;
 						try {
-							const policy = (allocation?.resource_policy ??
-								null) as Parameters<
-								typeof isSessionSandboxPolicyCurrentV1
-							>[0]["policy"];
 							sandboxCurrent =
 								!!binding &&
 								(!this.#sandboxPolicy ||
@@ -1449,15 +1458,13 @@ export class PostgresConversationDispatchStoreV1
 						} catch {
 							throw new DispatchCapacityUnavailable("capacity_unavailable");
 						}
-						if (!sandboxCurrent || !allocation?.pod_uid)
+						if (!sandboxCurrent || !policy || !allocation?.pod_uid)
 							throw new DispatchCapacityUnavailable("sandbox_wait");
 						if (input.claim.channelId === "eval") {
 							const preparedRuntime = {
 								configurationRevision: desired.configRevision,
 								imageDigest: desired.imageDigest,
-								resourceConfigurationHash:
-									workload.verified?.executionCapacity
-										?.resourceConfigurationHash,
+								resourceConfigurationHash: policy.resourceConfigurationHash,
 							};
 							const bound =
 								await transaction`update platform.evaluation_sample_tasks set data=jsonb_set(data,'{preparedRuntime}',${transaction.json(preparedRuntime)}) where execution_id=${input.claim.executionId} and (data->'preparedRuntime' is null or data->'preparedRuntime'=${transaction.json(preparedRuntime)}) returning id`;

@@ -12218,6 +12218,96 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		},
 	);
 
+	it("keeps the accepted original Session route for recovery and stop after capacity withdrawal (#4796)", async () => {
+		const work = await seed();
+		await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+		const original = await prepared(work, false, sandboxPolicy);
+		await client`update platform.workload_reconciliations set state =
+			jsonb_set(jsonb_set(state, '{verified,executionCapacity,resourceConfigurationHash}', to_jsonb(${acsSandboxPolicy.resourceConfigurationHash}::text)), '{candidate,executionCapacity,resourceConfigurationHash}', to_jsonb(${acsSandboxPolicy.resourceConfigurationHash}::text))
+			where agent_id = 'agent-dispatch'`;
+		let approved = true;
+		const store = sandboxStore({
+			...acsSandboxPolicy,
+			sessionComputeCompatible: computeCompatible,
+			retainedCapacityCurrent: (retained, verified) =>
+				approved &&
+				computeCompatible(retained, verified.resourceConfigurationHash),
+		});
+		const claimItem = (itemId: string) =>
+			store.claim({
+				schemaVersion: 1,
+				itemId,
+				workerId: "continuity-worker",
+				leaseDurationMs: 30_000,
+			});
+		try {
+			const first = await claimItem(work.itemId);
+			if (first.outcome !== "claimed")
+				throw new Error("Expected original dispatch claim");
+			const active = { claim: first.claim, leaseDurationMs: 30_000 };
+			approved = false;
+			expect(await store.prepareRuntimeDispatch(active)).toBe("sandbox_wait");
+			approved = true;
+			expect(await store.prepareRuntimeDispatch(active)).toBe(true);
+			approved = false;
+			expect(
+				(await store.readRuntimeState({ claim: first.claim }))?.sandboxResource,
+			).toBeNull();
+			approved = true;
+			expect(
+				await store.recordRuntimeResponse({
+					claim: first.claim,
+					hostSessionRef: "original-accepted-host",
+					originalOperationAccepted: true,
+					transition: {
+						executionStatus: "processing",
+						conversationStatus: "active",
+					},
+				}),
+			).toBe(true);
+			const before = await store.readRuntimeState({ claim: first.claim });
+			expect(before?.sandboxResource).toMatchObject({
+				sandbox: { sandboxId: original.sandboxId },
+				policy: sandboxPolicy,
+				resourceFence: 1,
+				observation: { resources: original.resources },
+			});
+			expect(
+				await store.retry({
+					claim: first.claim,
+					retryDelayMs: 0,
+					errorCode: "RUNTIME_UNAVAILABLE",
+					transition: {},
+				}),
+			).toBe(true);
+			approved = false;
+			const recovery = await claimItem(work.itemId);
+			if (recovery.outcome !== "claimed")
+				throw new Error("Expected recovery claim");
+			const recovered = await store.readRuntimeState({ claim: recovery.claim });
+			expect(recovered).toMatchObject({
+				hostSessionRef: "original-accepted-host",
+				originalOperationDigest: before?.originalOperationDigest,
+				sandboxResource: before?.sandboxResource,
+			});
+			await seedStop(work);
+			const stop = await claimItem(`conversation:stop:${work.stopRequestId}`);
+			if (stop.outcome !== "claimed")
+				throw new Error("Expected original stop claim");
+			expect(await store.readRuntimeState({ claim: stop.claim })).toMatchObject(
+				{
+					stopPending: true,
+					hostSessionRef: "original-accepted-host",
+					originalOperationDigest: before?.originalOperationDigest,
+					sandboxResource: before?.sandboxResource,
+				},
+			);
+		} finally {
+			await store.close();
+		}
+	});
+
 	it("does not let an incompatible Worker lease or mutate a ready allocation (#4796)", async () => {
 		const work = await seed("conversation.turn.submit.v1", {
 			executionStatus: "completed",

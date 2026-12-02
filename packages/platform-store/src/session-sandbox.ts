@@ -45,6 +45,11 @@ export const conversationSandboxReadBindingSql = `
 `;
 
 export interface SessionSandboxWorkerPolicyV1 extends SessionSandboxPolicyV1 {
+	/** Compatibility with the current Worker even after a capacity approval is withdrawn. */
+	readonly sessionComputeCompatible?: (
+		retained: string,
+		verified: string,
+	) => boolean;
 	/** Checks the Worker deployment's approval and resource compatibility for retained compute. */
 	readonly retainedCapacityCurrent?: (
 		resourceConfigurationHash: string,
@@ -131,6 +136,7 @@ export async function readSessionSandboxRuntimeState(
 	transaction: Transaction,
 	sandbox: SessionSandboxBindingV1,
 	workerPolicy: SessionSandboxWorkerPolicyV1,
+	originalExecutionRecovery = false,
 ): Promise<SessionSandboxRuntimeStateV1 | null> {
 	const [row] = await transaction<
 		{
@@ -248,6 +254,11 @@ export async function readSessionSandboxRuntimeState(
 			lifecycleRevision: Number(row.workload_revision),
 			workloadState: row.workload_state,
 			capacityCurrent: (hash, capacity) =>
+				(originalExecutionRecovery &&
+					workerPolicy.sessionComputeCompatible?.(
+						hash,
+						capacity.resourceConfigurationHash,
+					)) ||
 				isSessionSandboxCapacityCurrentV1(hash, capacity, workerPolicy),
 		})
 	)

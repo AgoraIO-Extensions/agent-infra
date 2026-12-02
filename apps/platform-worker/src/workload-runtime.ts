@@ -407,11 +407,15 @@ export function createSessionSandboxWorkerPolicyV1(
 		"policy" | "executionCapacityProfiles"
 	>,
 ): import("@agent-infra/platform-store").SessionSandboxWorkerPolicyV1 {
+	const sessionComputeCompatible = (retained: string, verified: string) =>
+		!!originalSessionResourcePolicy(workload.policy, retained) &&
+		!!originalSessionResourcePolicy(workload.policy, verified);
 	return {
 		namespace: workload.policy.namespace,
 		resourceConfigurationHash: workloadResourceConfigurationHashV1(
 			workload.policy,
 		),
+		sessionComputeCompatible,
 		retainedCapacityCurrent(hash, verified) {
 			const policy = originalSessionResourcePolicy(workload.policy, hash);
 			if (
