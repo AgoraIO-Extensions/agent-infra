@@ -176,7 +176,10 @@ export function registerTaskRoutes(
 					throw new HttpProtocolError(
 						decision.reason === "conversation_unavailable"
 							? "RESOURCE_UNAVAILABLE"
-							: "RUNTIME_UNAVAILABLE",
+							: decision.reason === "relay_key_unavailable" &&
+									current.taskBoundary.principal.kind === "user"
+								? "PERSONAL_RELAY_KEY_UNAVAILABLE"
+								: "RUNTIME_UNAVAILABLE",
 						metadata.traceId,
 					);
 				const response = context.json(

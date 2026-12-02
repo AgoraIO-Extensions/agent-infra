@@ -19,6 +19,8 @@ import {
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
 import { createProductionSavedKeyCandidatesReaderV1 } from "./saved-key-candidates-production.js";
+import { createWorkerSavedKeyCandidatesApp } from "./saved-key-candidates-service.js";
+import { createSavedPersonalKeyConfirmationV1 } from "./saved-personal-key-confirmation.js";
 
 // ADR-0029：已保存 Key 的模型更新只把新增组合交给 Worker，用解密后的 Key 真实验证。
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 120_000 });
@@ -243,6 +245,106 @@ const request = (verify?: { modelId: string; reasoningLevel: string }[]) => ({
 });
 const probes = () =>
 	fetcher.mock.calls.filter(([url]) => String(url).endsWith("/responses"));
+
+it("confirms only the exact current manual personal ciphertext through the authenticated Worker route", async () => {
+	const subjectId = "saved-personal-subject";
+	const keyValue = "SYNTHETIC_SAVED_PERSONAL_KEY";
+	const currentKey = { keyId: "saved-personal-v2", keyVersion: 2 };
+	const retiredKey = { keyId: "saved-personal-v1", keyVersion: 1 };
+	const purpose = "personal";
+	await sql`insert into platform.relay_key_subjects (purpose, subject_id, current_version, last_version) values (${purpose}, ${subjectId}, 2, 2)`;
+	for (const key of [retiredKey, currentKey]) {
+		const ciphertext = await encryptor.encrypt({
+			...key,
+			subjectId,
+			purpose,
+			plaintext: keyValue,
+		});
+		await sql`insert into platform.relay_key_versions (purpose, subject_id, key_version, key_id, ciphertext) values (${purpose}, ${subjectId}, ${key.keyVersion}, ${key.keyId}, ${sql.json(ciphertext as unknown as postgres.JSONValue)})`;
+	}
+	const confirmUsage = vi.fn().mockResolvedValue("authorized");
+	const verifier = createSavedPersonalKeyConfirmationV1({
+		databaseUrl: database.databaseUrl,
+		decryptor,
+		confirmUsage,
+	});
+	const serviceToken = "synthetic-worker-service-token";
+	function app(confirmation?: typeof verifier.confirm) {
+		return createWorkerSavedKeyCandidatesApp({
+			serviceToken,
+			reader,
+			confirmSavedPersonalRelayKey: confirmation,
+		});
+	}
+	const body = {
+		schemaVersion: 1,
+		operation: "confirm-personal-key",
+		subjectId,
+		authorizationRevision: "saved-personal-auth-1",
+		...currentKey,
+	};
+	function request(overrides = {}, token = serviceToken, signal?: AbortSignal) {
+		return new Request(
+			"http://worker.test/internal/worker/v1/saved-key-candidates",
+			{
+				method: "POST",
+				headers: { authorization: `Bearer ${token}` },
+				body: JSON.stringify({ ...body, ...overrides }),
+				signal,
+			},
+		);
+	}
+	const worker = app(verifier.confirm);
+	try {
+		expect((await worker.fetch(request({}, "wrong-token"))).status).toBe(401);
+		expect(await (await worker.fetch(request(retiredKey))).json()).toEqual({
+			schemaVersion: 1,
+			confirmed: false,
+		});
+		expect(
+			await (
+				await worker.fetch(request({ subjectId: "different-subject" }))
+			).json(),
+		).toEqual({ schemaVersion: 1, confirmed: false });
+		expect(await (await app().fetch(request())).json()).toEqual({
+			schemaVersion: 1,
+			confirmed: false,
+		});
+		expect(confirmUsage).not.toHaveBeenCalled();
+		expect(await (await worker.fetch(request())).json()).toEqual({
+			schemaVersion: 1,
+			confirmed: true,
+		});
+		expect(confirmUsage).toHaveBeenCalledExactlyOnceWith(
+			{
+				subjectId,
+				authorizationRevision: body.authorizationRevision,
+				keyValue,
+			},
+			expect.any(AbortSignal),
+		);
+		confirmUsage.mockResolvedValueOnce("denied");
+		expect(await (await worker.fetch(request())).json()).toEqual({
+			schemaVersion: 1,
+			confirmed: false,
+		});
+		const controller = new AbortController();
+		const entered = Promise.withResolvers<void>();
+		confirmUsage.mockImplementationOnce(() => {
+			entered.resolve();
+			return new Promise(() => {});
+		});
+		const pending = worker.fetch(request({}, serviceToken, controller.signal));
+		await entered.promise;
+		controller.abort();
+		expect(await (await pending).json()).toEqual({
+			schemaVersion: 1,
+			confirmed: false,
+		});
+	} finally {
+		await verifier.close();
+	}
+});
 
 describe("Worker saved-Key verification (ADR-0029)", () => {
 	it("selects the persisted Agent's scoped binding after ownership checks for both listing and verification", async () => {

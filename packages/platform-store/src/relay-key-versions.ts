@@ -447,6 +447,22 @@ export class PostgresRelayKeyVersionStoreV1 {
 		return snapshotRelayKeyCiphertextV1(encrypted, expected);
 	}
 
+	/** Read the exact current manual binding without contending with the caller's admission lock. */
+	async readCurrentPersonalManual(
+		input: Omit<RelayKeyVersionBindingV1, "purpose">,
+	): Promise<RelayKeyVersionCiphertextV1 | null> {
+		const expected = binding({ ...input, purpose: "personal" });
+		const [row] = await this.#client<CiphertextRow[]>`
+			select v.ciphertext from platform.relay_key_subjects s
+			join platform.relay_key_versions v
+				on (v.purpose,v.subject_id,v.key_version)=(s.purpose,s.subject_id,s.current_version)
+			where s.purpose='personal' and s.subject_id=${expected.subjectId}
+				and v.key_id=${expected.keyId} and v.key_version=${expected.keyVersion}
+				and v.service_id is null
+		`;
+		return row ? snapshotRelayKeyCiphertextV1(row.ciphertext, expected) : null;
+	}
+
 	async read(
 		input: RelayKeyVersionBindingV1,
 	): Promise<RelayKeyVersionCiphertextV1 | null> {

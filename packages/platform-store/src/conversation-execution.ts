@@ -104,7 +104,10 @@ import {
 	type WithdrawDecide,
 	type WithdrawRequest,
 } from "./conversation-execution-common.js";
-import { currentConversationExecutionRelayKeyBindingV1 } from "./conversation-execution-key.js";
+import {
+	type ConfirmSavedPersonalRelayKeyV1,
+	currentConversationExecutionRelayKeyBindingV1,
+} from "./conversation-execution-key.js";
 import {
 	validateCreatePlan,
 	validateMessagePlan,
@@ -356,6 +359,7 @@ import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
 	readonly relayDirectory?: RelayDirectoryReader;
+	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 	readonly databaseUrl: string;
@@ -368,6 +372,9 @@ export class PostgresConversationExecutionTransactionV1
 		ConversationExecutionTransactionPortV1,
 		NativeCapabilityAdmissionTransactionPortV6
 {
+	readonly #confirmSavedPersonalRelayKey:
+		| ConfirmSavedPersonalRelayKeyV1
+		| undefined;
 	readonly #relayDirectory: RelayDirectoryReader | undefined;
 	readonly #sessionSandboxReserves:
 		| SessionSandboxReserveConfigurationV1
@@ -392,6 +399,7 @@ export class PostgresConversationExecutionTransactionV1
 					readonly wecomBatchAuthority?: WecomAuthorityV1;
 					readonly wecomReceivedText?: string;
 					readonly relayDirectory?: RelayDirectoryReader;
+					readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 					readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 					readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
 					readonly userDirectory?: TaskUserDirectoryV1;
@@ -400,6 +408,7 @@ export class PostgresConversationExecutionTransactionV1
 			  },
 	) {
 		this.#relayDirectory = options.relayDirectory;
+		this.#confirmSavedPersonalRelayKey = options.confirmSavedPersonalRelayKey;
 		this.#sessionSandboxReserves = options.sessionSandboxReserves
 			? parseSessionSandboxReserveConfigurationV1(
 					options.sessionSandboxReserves,
@@ -555,6 +564,7 @@ export class PostgresConversationExecutionTransactionV1
 						authority,
 						modelOptionId: state.modelConfiguration?.defaultOptionId,
 						relayDirectory: this.#relayDirectory,
+						confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 						userDirectory: this.#userDirectory,
 						...(authority.channelId === "web"
 							? { reportMissingPersonalKey: true as const }
@@ -895,6 +905,7 @@ export class PostgresConversationExecutionTransactionV1
 					authority: input.taskAuthority,
 					modelOptionId: input.plan.modelOptionId,
 					relayDirectory: this.#relayDirectory,
+					confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 					userDirectory: this.#userDirectory,
 					...(input.taskAuthority.channelId === "web"
 						? { reportMissingPersonalKey: true as const }
@@ -1033,6 +1044,7 @@ export class PostgresConversationExecutionTransactionV1
 			await currentConversationExecutionRelayKeyBindingV1(transaction, {
 				authority,
 				modelOptionId: conversation.selectedModelOptionId,
+				metadataOnly: true,
 				relayDirectory: this.#relayDirectory,
 				userDirectory: this.#userDirectory,
 				...(authority.channelId === "web"
@@ -1592,6 +1604,7 @@ export class PostgresConversationExecutionTransactionV1
 						authority,
 						modelOptionId: plan.execution.modelOptionId,
 						relayDirectory: this.#relayDirectory,
+						confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 						userDirectory: this.#userDirectory,
 						...(authority.channelId === "web" ||
 						authority.channelId.startsWith("wecom_bot:") ||
@@ -2036,6 +2049,7 @@ export class PostgresConversationExecutionTransactionV1
 					authority,
 					modelOptionId: plan.execution.modelOptionId,
 					relayDirectory: this.#relayDirectory,
+					confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 					userDirectory: this.#userDirectory,
 					...(authority.channelId === "web"
 						? { reportMissingPersonalKey: true as const }
@@ -2697,6 +2711,7 @@ export class PostgresConversationExecutionTransactionV1
 				this.#evaluationPolicy,
 				this.#sessionSandboxReserves,
 				this.#relayDirectory,
+				this.#confirmSavedPersonalRelayKey,
 			),
 		);
 	}

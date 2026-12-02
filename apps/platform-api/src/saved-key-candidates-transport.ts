@@ -1,9 +1,13 @@
 import { Buffer } from "node:buffer";
 import {
+	RuntimeConfirmSavedPersonalKeyRequestV1Schema,
+	RuntimeConfirmSavedPersonalKeyResponseV1Schema,
 	type RuntimeSavedKeyCandidatesRequestV1,
 	RuntimeSavedKeyCandidatesRequestV1Schema,
 	RuntimeSavedKeyCandidatesResponseV1Schema,
 } from "@agent-infra/contracts/runtime";
+
+import type { ConfirmSavedPersonalRelayKeyV1 } from "@agent-infra/platform-store";
 
 const maximumResponseBytes = 1_048_576;
 
@@ -61,7 +65,40 @@ export function createWorkerSavedKeyCandidatesTransportV1(options: {
 		throw new TypeError("Platform Worker service token is invalid");
 	const url = endpoint(options.baseUrl);
 	const fetcher = options.fetch ?? fetch;
+	const confirmSavedPersonalRelayKey: ConfirmSavedPersonalRelayKeyV1 = async (
+		value,
+		signal,
+	) => {
+		const request = RuntimeConfirmSavedPersonalKeyRequestV1Schema.parse({
+			schemaVersion: 1,
+			operation: "confirm-personal-key",
+			...value,
+		});
+		const response = await fetcher(url, {
+			method: "POST",
+			redirect: "error",
+			credentials: "omit",
+			headers: {
+				authorization: `Bearer ${options.serviceToken}`,
+				"content-type": "application/json",
+				accept: "application/json",
+			},
+			body: JSON.stringify(request),
+			signal,
+		});
+		return (
+			response.ok &&
+			!response.redirected &&
+			/^application\/json(?:\s*;|$)/i.test(
+				response.headers.get("content-type") ?? "",
+			) &&
+			RuntimeConfirmSavedPersonalKeyResponseV1Schema.parse(
+				await boundedJson(response),
+			).confirmed
+		);
+	};
 	return {
+		confirmSavedPersonalRelayKey,
 		async read(
 			value: RuntimeSavedKeyCandidatesRequestV1,
 			signal?: AbortSignal,

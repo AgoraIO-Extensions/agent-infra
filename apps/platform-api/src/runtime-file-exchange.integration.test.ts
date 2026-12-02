@@ -133,6 +133,7 @@ let server: ReturnType<typeof startPlatformApi>;
 let origin: string;
 const events: OperationalEvent[] = [];
 const logs: string[] = [];
+let confirmBrowserKey = true;
 
 async function browser(
 	method: string,
@@ -506,6 +507,22 @@ describe("Runtime file exchange over the production API assembly, HTTP and Postg
 		const identityScope = createDeploymentIdentityScope(adapter);
 		const files = filesDeployment();
 		assembly = assemblePlatformApi({
+			savedKeyCandidates: {
+				baseUrl: "http://fixture-worker.test",
+				serviceToken: "synthetic-worker-service-token",
+				fetch: async (_url, init) => {
+					const request = JSON.parse(String(init?.body));
+					return Response.json({
+						schemaVersion: 1,
+						confirmed:
+							confirmBrowserKey &&
+							request.operation === "confirm-personal-key" &&
+							request.subjectId === identity.userId &&
+							request.keyId === "controlled-personal-key" &&
+							request.keyVersion === 1,
+					});
+				},
+			},
 			taskAdmissionPolicy: {
 				maximumWaitingTasksPerAgent: 2,
 				waitingTimeoutMs: 60_000,
@@ -566,6 +583,40 @@ describe("Runtime file exchange over the production API assembly, HTTP and Postg
 		await assembly?.close();
 		await db?.end();
 		await database?.stop();
+	});
+
+	it("refuses a new Web message if the saved personal Key is revoked", async () => {
+		const created = await browser(
+			"POST",
+			`/api/v1/agents/${agentId}/conversations`,
+			{ schemaVersion: 1 },
+			{ "Idempotency-Key": "revoked-key-conversation" },
+		);
+		expect(created.status).toBe(201);
+		const { conversationId } = (await created.json()) as {
+			conversationId: string;
+		};
+		await markSessionSandboxReadyFixture(db, conversationId);
+		confirmBrowserKey = false;
+		try {
+			const refused = await browser(
+				"POST",
+				`/api/v1/conversations/${conversationId}/messages`,
+				{ schemaVersion: 1, text: "new message with revoked personal Key" },
+				{ "Idempotency-Key": "revoked-key-message" },
+			);
+			expect(refused.status).toBe(409);
+			expect(await refused.json()).toMatchObject({
+				code: "ACTION_UNAVAILABLE",
+				message:
+					"Personal Relay Key is unavailable. Configure it in personal settings.",
+			});
+			expect(
+				await db`select execution_id from platform.conversation_executions where conversation_id=${conversationId}`,
+			).toEqual([]);
+		} finally {
+			confirmBrowserKey = true;
+		}
 	});
 
 	it("AC-1: reads a Web attachment while the dispatch is write-ahead unknown, then writes a result, with a Worker-signed V4 Grant and the Sandbox-derived credential", async () => {

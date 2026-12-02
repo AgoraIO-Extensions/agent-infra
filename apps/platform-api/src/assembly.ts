@@ -446,10 +446,15 @@ export function assemblePlatformApi(
 						)
 					: wecomDeployment.resolveBinding(reference)
 		: undefined;
+	const savedKeyCandidatesTransport = input.savedKeyCandidates
+		? createWorkerSavedKeyCandidatesTransportV1(input.savedKeyCandidates)
+		: undefined;
 	const wecom =
 		wecomDeployment && resolveWecomBinding
 			? assembleWecomApiV1(input.databaseUrl, {
 					...wecomDeployment,
+					confirmSavedPersonalRelayKey:
+						savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
 					maximumWaitingTasksPerAgent:
 						input.taskAdmissionPolicy.maximumWaitingTasksPerAgent,
 					resolveBinding: resolveWecomBinding,
@@ -787,6 +792,8 @@ export function assemblePlatformApi(
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
 			relayDirectory: externalStore,
+			confirmSavedPersonalRelayKey:
+				savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
 			sessionSandboxReserves: input.sessionSandboxReserves,
 			databaseUrl: input.databaseUrl,
 			userDirectory,
@@ -953,9 +960,7 @@ export function assemblePlatformApi(
 			};
 		},
 	});
-	const savedKeyCandidatesTransport = input.savedKeyCandidates
-		? createWorkerSavedKeyCandidatesTransportV1(input.savedKeyCandidates)
-		: undefined;
+
 	// Commit wakeups shorten SSE waits; streams keep polling without them (#1561).
 	const conversationEventWake = new ConversationEventWakeHubV1();
 	const conversationWakeups = new PostgresCommitWakeupListenerV1({

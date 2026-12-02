@@ -573,6 +573,7 @@ async function admitNative(
 	};
 	const transaction = new PostgresConversationExecutionTransactionV1({
 		databaseUrl,
+		confirmSavedPersonalRelayKey: async () => true,
 		userDirectory: {
 			async resolveUser(userId) {
 				return {

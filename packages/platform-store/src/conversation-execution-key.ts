@@ -30,6 +30,47 @@ import {
 	type RelayKeyVersionBindingV1,
 } from "./relay-key-versions.js";
 
+export type ConfirmSavedPersonalRelayKeyV1 = (
+	request: {
+		readonly subjectId: string;
+		readonly authorizationRevision: string;
+		readonly keyId: string;
+		readonly keyVersion: number;
+	},
+	signal: AbortSignal,
+) => Promise<boolean>;
+
+async function confirmsManualKey(
+	confirm: ConfirmSavedPersonalRelayKeyV1 | undefined,
+	request: Parameters<ConfirmSavedPersonalRelayKeyV1>[0],
+): Promise<boolean> {
+	if (!confirm) return false;
+	const deadline = performance.now() + 2_000;
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<false>((resolve) => {
+		timer = setTimeout(() => {
+			resolve(false);
+			controller.abort();
+		}, 2_000);
+	});
+	try {
+		const confirmed = await Promise.race([
+			confirm(request, controller.signal),
+			timeout,
+		]);
+		if (performance.now() >= deadline) {
+			controller.abort();
+			return false;
+		}
+		return confirmed === true;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /** New accept/regeneration only. Replay, supplement and recovery keep the saved binding. */
 export async function currentConversationExecutionRelayKeyBindingV1(
 	transaction: postgres.TransactionSql,
@@ -37,6 +78,9 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 		readonly authority: ConversationExecutionAuthorityV1;
 		readonly modelOptionId?: string | null;
 		readonly relayDirectory?: RelayDirectoryReader;
+		readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
+		/** Metadata preparation is read-only; the final native admission rechecks the key. */
+		readonly metadataOnly?: true;
 		readonly userDirectory: TaskUserDirectoryV1 | undefined;
 		/** Human Web/WeCom admission callers opt in; other callers retain their refusal. */
 		readonly reportMissingPersonalKey?: true;
@@ -172,7 +216,7 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 			(option) =>
 				option.optionId === (input.modelOptionId ?? model.defaultOptionId),
 		)?.endpointId;
-		const binding = endpoint
+		let binding = endpoint
 			? await relayForAdmission(
 					transaction,
 					subject.purpose,
@@ -182,6 +226,24 @@ export async function currentConversationExecutionRelayKeyBindingV1(
 					manual,
 				)
 			: await manual();
+		if (binding?.purpose === "personal" && !input.metadataOnly) {
+			const [record] = await transaction<{ service_id: string | null }[]>`
+				select service_id from platform.relay_key_versions
+				where purpose='personal' and subject_id=${binding.subjectId}
+					and key_id=${binding.keyId} and key_version=${binding.keyVersion}
+			`;
+			if (!record) throw new ConversationExecutionError("unavailable");
+			if (
+				record.service_id === null &&
+				!(await confirmsManualKey(input.confirmSavedPersonalRelayKey, {
+					subjectId: binding.subjectId,
+					authorizationRevision: firstPrincipal.authorizationRevision,
+					keyId: binding.keyId,
+					keyVersion: binding.keyVersion,
+				}))
+			)
+				binding = null;
+		}
 		if (!binding && !input.reportMissingPersonalKey) return null;
 		// Validate the exact identity conversion against the existing V4 contract.
 		if (binding)

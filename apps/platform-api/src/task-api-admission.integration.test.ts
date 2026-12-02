@@ -77,6 +77,7 @@ const directoryItems = [
 	},
 	{ ref: "second-ref", displayName: "Second candidate", version: "issuer-v2" },
 ];
+const confirmSavedPersonalRelayKey = vi.fn(async () => true);
 const supplierDirectory = vi.fn(
 	async (id: string, revision: number, actor: { actorId: string }) => ({
 		revision,
@@ -161,6 +162,7 @@ beforeAll(async () => {
 	await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
 	sql = postgres(database.databaseUrl, { max: 1 });
 	transaction = new PostgresConversationExecutionTransactionV1({
+		confirmSavedPersonalRelayKey,
 		databaseUrl: database.databaseUrl,
 		userDirectory: directory,
 		relayDirectory: {
@@ -182,6 +184,7 @@ beforeAll(async () => {
 	);
 }, 120_000);
 beforeEach(async () => {
+	confirmSavedPersonalRelayKey.mockReset().mockResolvedValue(true);
 	const sourceReference =
 		configuration.source.kind === "standard"
 			? configuration.source.templateId
@@ -208,6 +211,34 @@ afterAll(async () => {
 	await query?.close();
 	await sql?.end();
 	await database?.stop();
+});
+it("rejects a revoked saved Key on new personal API tasks and replays the original task", async () => {
+	const original = await submit("user", "original-manual-task");
+	confirmSavedPersonalRelayKey.mockReset().mockResolvedValue(false);
+	expect(await submit("user", "original-manual-task")).toEqual(original);
+	expect(confirmSavedPersonalRelayKey).not.toHaveBeenCalled();
+	const rejected = await request(
+		`/api/v1/agents/${configuration.agentId}/tasks`,
+		"user",
+		{ schemaVersion: 1, text: "new manual task" },
+		"new-manual-task",
+	);
+	expect(rejected.status).toBe(409);
+	expect(await rejected.json()).toMatchObject({ code: "ACTION_UNAVAILABLE" });
+	expect(confirmSavedPersonalRelayKey).toHaveBeenCalledWith(
+		{
+			subjectId: "same-id",
+			authorizationRevision: "user-1",
+			keyId: "personal-original-key",
+			keyVersion: 1,
+		},
+		expect.any(AbortSignal),
+	);
+	const versions =
+		await sql`select relay_key_id, relay_key_version from platform.conversation_executions where relay_key_subject_id='same-id'`;
+	expect(versions).toEqual([
+		{ relay_key_id: "personal-original-key", relay_key_version: "1" },
+	]);
 });
 it.each(["user", "application"] as const)(
 	"#4444 first supplier candidate after clearing %s override",
@@ -584,6 +615,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 		let reads = 0;
 		let alias = "Trusted Task model";
 		const named = new PostgresConversationExecutionTransactionV1({
+			confirmSavedPersonalRelayKey,
 			databaseUrl: database.databaseUrl,
 			userDirectory: directory,
 			readRequestedModelDisplayName: async (model) => {
@@ -972,6 +1004,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 							.toBe(true);
 						const recovery = createConversationExecutionUseCaseV1({
 							transaction: new PostgresConversationExecutionTransactionV1({
+								confirmSavedPersonalRelayKey,
 								transaction: locked,
 								userDirectory: directory,
 							}),
@@ -1572,6 +1605,7 @@ describe("actual Bearer Task admission and original-transaction waiting cancella
 			await transaction.close();
 			await query.close();
 			transaction = new PostgresConversationExecutionTransactionV1({
+				confirmSavedPersonalRelayKey,
 				databaseUrl: database.databaseUrl,
 				userDirectory: directory,
 			});

@@ -268,6 +268,17 @@ beforeAll(async () => {
 			target: "node24",
 		},
 	);
+	const savedPersonalKeyConfirmation = await transform(
+		await readFile(
+			new URL("./saved-personal-key-confirmation.ts", import.meta.url),
+			"utf8",
+		),
+		{
+			loader: "ts",
+			format: "esm",
+			target: "node24",
+		},
+	);
 	await build({
 		entryPoints: [
 			new URL("./kubernetes-runtime-comparison.ts", import.meta.url).pathname,
@@ -384,6 +395,10 @@ export const isNativeMetadataWorkerOriginV1 = (value) => {
 	await writeFile(
 		join(directory, "saved-key-candidates-service.js"),
 		savedKeyCandidatesService.code,
+	);
+	await writeFile(
+		join(directory, "saved-personal-key-confirmation.js"),
+		savedPersonalKeyConfirmation.code,
 	);
 	await writeFile(
 		join(directory, "runtime-recovery-budget.js"),

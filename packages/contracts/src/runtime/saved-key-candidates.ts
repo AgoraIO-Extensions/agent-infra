@@ -61,3 +61,17 @@ export type RuntimeSavedKeyCandidatesRequestV1 = z.infer<
 export type RuntimeSavedKeyCandidatesResponseV1 = z.infer<
 	typeof RuntimeSavedKeyCandidatesResponseV1Schema
 >;
+
+export const RuntimeConfirmSavedPersonalKeyRequestV1Schema = z.strictObject({
+	schemaVersion: SchemaVersionV1Schema,
+	operation: z.literal("confirm-personal-key"),
+	subjectId: OpaqueIdV1Schema,
+	authorizationRevision: OpaqueIdV1Schema,
+	keyId: OpaqueIdV1Schema,
+	keyVersion: z.number().int().positive().safe(),
+});
+
+export const RuntimeConfirmSavedPersonalKeyResponseV1Schema = z.strictObject({
+	schemaVersion: SchemaVersionV1Schema,
+	confirmed: z.boolean(),
+});

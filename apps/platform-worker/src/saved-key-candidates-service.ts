@@ -1,9 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
 import {
+	RuntimeConfirmSavedPersonalKeyRequestV1Schema,
 	type RuntimeSavedKeyCandidatesRequestV1,
 	RuntimeSavedKeyCandidatesRequestV1Schema,
 	RuntimeSavedKeyCandidatesResponseV1Schema,
 } from "@agent-infra/contracts/runtime";
+
+import type { ConfirmSavedPersonalRelayKeyV1 } from "@agent-infra/platform-store";
 
 function authorized(header: string | undefined, expectedToken: string) {
 	if (!header?.startsWith("Bearer ")) return false;
@@ -29,6 +32,7 @@ export interface WorkerSavedKeyCandidatesReaderV1 {
 export function createWorkerSavedKeyCandidatesApp(options: {
 	readonly serviceToken: string;
 	readonly reader: WorkerSavedKeyCandidatesReaderV1;
+	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 }) {
 	if (
 		!/^[\x21-\x7e]{1,8192}$/.test(options.serviceToken) ||
@@ -52,6 +56,22 @@ export function createWorkerSavedKeyCandidatesApp(options: {
 				);
 			if (request.method !== "POST") return new Response(null, { status: 405 });
 			const raw = await request.json().catch(() => undefined);
+			const confirmation =
+				RuntimeConfirmSavedPersonalKeyRequestV1Schema.safeParse(raw);
+			if (confirmation.success) {
+				try {
+					const confirmed = await options.confirmSavedPersonalRelayKey?.(
+						confirmation.data,
+						request.signal,
+					);
+					return Response.json({
+						schemaVersion: 1,
+						confirmed: confirmed === true,
+					});
+				} catch {
+					return Response.json({ schemaVersion: 1, confirmed: false });
+				}
+			}
 			const parsed = RuntimeSavedKeyCandidatesRequestV1Schema.safeParse(raw);
 			if (!parsed.success)
 				return Response.json(

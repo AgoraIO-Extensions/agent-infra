@@ -209,6 +209,7 @@ beforeAll(async () => {
 	await migratePlatformDatabase({ databaseUrl });
 	client = postgres(databaseUrl, { max: 3 });
 	store = new PostgresConversationExecutionTransactionV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		databaseUrl,
 		userDirectory,
 	});
@@ -370,6 +371,7 @@ it("serializes same-key admissions and replays the original plan after reopening
 	expect(outbox?.payload).toEqual(accepted.plan.outbox.payload);
 	await store.close();
 	store = new PostgresConversationExecutionTransactionV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		databaseUrl,
 		userDirectory,
 	});

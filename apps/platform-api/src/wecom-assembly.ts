@@ -10,6 +10,7 @@ import {
 	type WecomSendPortV1,
 } from "@agent-infra/platform-core";
 import {
+	type ConfirmSavedPersonalRelayKeyV1,
 	PostgresAgentConfigurationQueryV1,
 	PostgresWecomChannelV1,
 } from "@agent-infra/platform-store";
@@ -29,6 +30,7 @@ export interface WecomApiDeploymentV1 {
 	readonly identity: WecomIdentityPortV1;
 	readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
+	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 	readonly verifyCallback?: (reference: string) => Promise<boolean>;
 	readonly acceptMessages?: (reference: string) => Promise<boolean>;
 	readonly resolveBinding: (
@@ -93,6 +95,7 @@ export function assembleWecomApiV1(
 		deployment.connectionAuthorization,
 		deployment.sessionSandboxReserves,
 		deployment.maximumWaitingTasksPerAgent,
+		deployment.confirmSavedPersonalRelayKey,
 	);
 	const { store, authorization } = receipts;
 	// #3375：与 Web 读取同一 Runtime 展示投影中的补充指令能力。
@@ -140,6 +143,7 @@ export function assembleWecomReceiptApiV1(
 	connectionAuthorization?: WecomConnectionAuthorizationPortV1,
 	sessionSandboxReserves?: SessionSandboxReserveConfigurationV1,
 	maximumWaitingTasksPerAgent?: number,
+	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
 ) {
 	const store = new PostgresWecomChannelV1({
 		sessionSandboxReserves,
@@ -148,6 +152,7 @@ export function assembleWecomReceiptApiV1(
 		identity,
 		connectionAuthorization,
 		maximumWaitingTasksPerAgent,
+		confirmSavedPersonalRelayKey,
 	});
 	const authorization = createWecomAuthorizationV1({
 		identity,

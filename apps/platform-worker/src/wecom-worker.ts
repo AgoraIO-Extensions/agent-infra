@@ -15,6 +15,7 @@ import {
 	type WecomSendPortV1,
 } from "@agent-infra/platform-core";
 import {
+	type ConfirmSavedPersonalRelayKeyV1,
 	PostgresAgentConfigurationQueryV1,
 	PostgresWecomChannelV1,
 } from "@agent-infra/platform-store";
@@ -39,6 +40,7 @@ export interface WecomWorkerDeploymentV1 {
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
 	readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
+	readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 	readonly observe: (status: WecomDeliveryStatusV1) => void;
 	readonly sender: WecomSendPortV1;
 	/**
@@ -70,6 +72,7 @@ export function createPlatformWecomWorkerV1(
 		databaseUrl: options.databaseUrl,
 		sessionSandboxReserves: options.sessionSandboxReserves,
 		userDirectory: options.userDirectory,
+		confirmSavedPersonalRelayKey: options.confirmSavedPersonalRelayKey,
 		identity: options.identity,
 		maximumWaitingTasksPerAgent: options.maximumWaitingTasksPerAgent,
 		connectionAuthorization: options.connectionAuthorization,
