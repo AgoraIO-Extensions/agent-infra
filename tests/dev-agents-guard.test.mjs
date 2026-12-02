@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { evaluate, isDeployWorkflow } from "../scripts/dev-agents/guard.mjs";
+import { simpleCommands } from "../scripts/dev-agents/shell.mjs";
+
+const bash = (command, agent_type) => ({
+	tool_name: "Bash",
+	tool_input: { command },
+	...(agent_type ? { agent_type } : {}),
+});
+const spawn = (input) => ({
+	tool_name: "collaborationspawn_agent",
+	tool_input: input,
+});
+
+test("shell reading splits chains and unwraps sh -c", () => {
+	assert.deepEqual(
+		simpleCommands(
+			`cd a && FOO=1 git push --force; bash -lc "gh run cancel 12 | cat"`,
+		),
+		[
+			["cd", "a"],
+			["git", "push", "--force"],
+			["gh", "run", "cancel", "12"],
+			["cat"],
+		],
+	);
+	assert.deepEqual(simpleCommands(`git commit -m 'docs: a && b'`), [
+		["git", "commit", "-m", "docs: a && b"],
+	]);
+});
+
+test("worktrees come from dev-preflight", async () => {
+	assert.match(
+		await evaluate(bash("git worktree add ../x -b y origin/main")),
+		/dev-preflight/,
+	);
+	assert.equal(await evaluate(bash("git worktree list --porcelain")), null);
+});
+
+test("force push and non-conventional commits are refused", async () => {
+	for (const command of [
+		"git push --force",
+		"git push -f origin x",
+		"git push --force-with-lease",
+		"git push origin +x",
+	]) {
+		assert.match(await evaluate(bash(command)), /force push/, command);
+	}
+	assert.equal(await evaluate(bash("git push -u origin feat/1-x")), null);
+	assert.equal(
+		await evaluate(bash(`git commit -m "fix(worker): keep pods"`)),
+		null,
+	);
+	assert.equal(await evaluate(bash("git merge --no-edit origin/main")), null);
+	assert.match(
+		await evaluate(bash(`git commit -m "update stuff"`)),
+		/Conventional Commit/,
+	);
+	assert.match(
+		await evaluate(bash(`git commit -am "wip"`)),
+		/Conventional Commit/,
+	);
+});
+
+test("merges only enrol auto-merge pinned to a head", async () => {
+	assert.match(await evaluate(bash("gh pr merge 12 --squash")), /--auto/);
+	assert.match(
+		await evaluate(bash("gh pr merge 12 --auto --squash")),
+		/--auto/,
+	);
+	assert.equal(
+		await evaluate(
+			bash("gh pr merge 12 --auto --squash --match-head-commit abc"),
+		),
+		null,
+	);
+	assert.match(
+		await evaluate(bash("gh api -X PUT repos/o/r/pulls/12/merge")),
+		/--auto/,
+	);
+	assert.match(
+		await evaluate(bash("gh pr edit 12 --add-label ci:skip")),
+		/维护者/,
+	);
+	assert.match(
+		await evaluate(
+			bash("gh api repos/o/r/issues/12/labels -f labels[]=ci:skip"),
+		),
+		/维护者/,
+	);
+});
+
+test("deploy writes belong to the releaser", async () => {
+	assert.equal(
+		isDeployWorkflow(".github/workflows/deploy-preview.yml@refs/heads/main"),
+		true,
+	);
+	assert.equal(isDeployWorkflow("Deploy production"), true);
+	assert.equal(isDeployWorkflow("ci.yml"), false);
+	const context = {
+		workflowPathOfRun: async (id) => {
+			if (id === "1") return ".github/workflows/deploy-production.yml";
+			if (id === "2") return ".github/workflows/ci.yml";
+			throw new Error("offline");
+		},
+	};
+	for (const actor of [undefined, "implementer", "reviewer", "verifier"]) {
+		assert.match(
+			await evaluate(
+				bash("gh workflow run deploy-preview.yml -f command=deploy", actor),
+				context,
+			),
+			/releaser/,
+		);
+		assert.match(
+			await evaluate(bash("gh run cancel 1", actor), context),
+			/releaser/,
+		);
+		assert.match(
+			await evaluate(
+				bash("gh api -X POST repos/o/r/actions/runs/1/cancel", actor),
+				context,
+			),
+			/releaser/,
+		);
+		assert.match(
+			await evaluate(
+				bash(
+					"gh api repos/o/r/actions/workflows/mirror-images.yml/dispatches -f ref=main",
+					actor,
+				),
+				context,
+			),
+			/releaser/,
+		);
+		assert.match(
+			await evaluate(bash("helm upgrade agent-infra ./chart", actor), context),
+			/releaser/,
+		);
+	}
+	assert.equal(await evaluate(bash("gh run rerun 2 --failed"), context), null);
+	assert.match(await evaluate(bash("gh run rerun 3"), context), /无法确认/);
+	assert.equal(await evaluate(bash("gh workflow run ci.yml"), context), null);
+	assert.equal(
+		await evaluate(bash("gh api repos/o/r/actions/runs/1"), context),
+		null,
+	);
+	assert.equal(await evaluate(bash("helm template ./chart"), context), null);
+	for (const command of [
+		"gh workflow run deploy-preview.yml",
+		"gh run cancel 1",
+		"helm upgrade x ./chart",
+	]) {
+		assert.equal(
+			await evaluate(bash(command, "releaser"), context),
+			null,
+			command,
+		);
+	}
+});
+
+test("other Codex sessions are not started from the shell", async () => {
+	assert.match(await evaluate(bash(`codex exec "review this"`)), /主会话派出/);
+	assert.match(
+		await evaluate(bash("/opt/bin/codex app-server --listen stdio://")),
+		/主会话派出/,
+	);
+	assert.equal(await evaluate(bash("codex --version")), null);
+});
+
+test("repository Agents are dispatched with a fresh context", async () => {
+	assert.match(
+		await evaluate(spawn({ agent_type: "implementer", fork_turns: "all" })),
+		/fork_turns/,
+	);
+	assert.match(await evaluate(spawn({ agent_type: "reviewer" })), /fork_turns/);
+	assert.equal(
+		await evaluate(spawn({ agent_type: "releaser", fork_turns: "none" })),
+		null,
+	);
+	assert.equal(
+		await evaluate(spawn({ agent_type: "explorer", fork_turns: "all" })),
+		null,
+	);
+	assert.equal(await evaluate(spawn({ message: "read only" })), null);
+});
+
+test("pull request creation runs the injected local check", async () => {
+	const context = {
+		checkPullRequestCreate: async (argv) =>
+			argv.includes("--body-file") ? null : "need body",
+	};
+	assert.equal(
+		await evaluate(bash("gh pr create --body-file pr.md"), context),
+		null,
+	);
+	assert.equal(
+		await evaluate(bash("gh pr create --title x"), context),
+		"need body",
+	);
+	assert.equal(
+		await evaluate({ tool_name: "apply_patch", tool_input: {} }),
+		null,
+	);
+});

@@ -1,0 +1,210 @@
+// PreToolUse guard for Codex sessions in this repository (ADR-0059).
+// The guard prevents accidental violations of the repository rules; it is not
+// a security boundary. evaluate() returns a refusal reason, or null to allow.
+
+import { hasFlag, optionValues, simpleCommands } from "./shell.mjs";
+
+export const AGENTS = new Set([
+	"implementer",
+	"reviewer",
+	"releaser",
+	"verifier",
+]);
+
+const DEPLOY_WORKFLOW_FILES = new Set([
+	"deploy-production.yml",
+	"deploy-preview.yml",
+	"publish-images.yml",
+	"mirror-images.yml",
+	"prepare-preview-images.yml",
+	"publish-signed-own-entry.yml",
+]);
+const DEPLOY_WORKFLOW_NAMES = new Set([
+	"deploy production",
+	"deploy preview",
+	"publish images",
+	"mirror images",
+	"prepare preview images",
+	"publish signed own entry",
+]);
+
+const CONVENTIONAL =
+	/^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^)]*\))?!?: \S/;
+
+export function isDeployWorkflow(reference) {
+	const value = String(reference ?? "")
+		.trim()
+		.toLowerCase();
+	const file = value.split("@")[0].split("/").at(-1);
+	return DEPLOY_WORKFLOW_FILES.has(file) || DEPLOY_WORKFLOW_NAMES.has(value);
+}
+
+const releaseOnly =
+	"部署写操作只由发布 Agent（releaser）执行，主会话和其他 Agent 请派发布 Agent 处理（ADR-0059）。";
+
+function positionals(argv, start) {
+	const values = [];
+	for (let index = start; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word.startsWith("-")) {
+			if (
+				!word.includes("=") &&
+				index + 1 < argv.length &&
+				!argv[index + 1].startsWith("-")
+			)
+				index += 1;
+			continue;
+		}
+		values.push(word);
+	}
+	return values;
+}
+
+function gitRule(argv) {
+	const sub = argv[1];
+	if (sub === "worktree" && argv[2] === "add") {
+		return "用 `node scripts/dev-preflight.mjs worktree <路径> <分支>` 创建 worktree，它会先 fetch 最新 main。";
+	}
+	if (sub === "push") {
+		const forced =
+			hasFlag(argv, [
+				"--force",
+				"-f",
+				"--force-with-lease",
+				"--force-if-includes",
+			]) || argv.slice(2).some((word) => /^\+/.test(word));
+		if (forced)
+			return "不允许 force push；需要同步 main 时用 `git merge origin/main` 后普通推送。";
+	}
+	if (sub === "commit") {
+		const messages = [
+			...optionValues(argv, ["-m", "--message"]),
+			...argv
+				.map((word, index) =>
+					/^-[a-z]*m$/.test(word) && word !== "-m" ? argv[index + 1] : null,
+				)
+				.filter((value) => typeof value === "string"),
+		];
+		const message = messages[0];
+		if (message !== undefined && !CONVENTIONAL.test(message.split("\n")[0])) {
+			return "提交信息需要 Conventional Commit 格式，例如 `docs(agents): define Codex agents`。";
+		}
+	}
+	return null;
+}
+
+async function ghRule(argv, actor, context) {
+	const [, group, action] = argv;
+	if (group === "pr" && action === "merge") {
+		if (!hasFlag(argv, ["--auto"]) || !hasFlag(argv, ["--match-head-commit"])) {
+			return "只允许 `gh pr merge --auto --squash --match-head-commit <head>` 登记自动合入，由 GitHub 在门禁通过后合入。";
+		}
+	}
+	if ((group === "pr" || group === "issue") && action === "edit") {
+		const labels = optionValues(argv, ["--add-label"]).flatMap((value) =>
+			value.split(","),
+		);
+		if (labels.some((label) => label.trim() === "ci:skip"))
+			return "`ci:skip` 只能由维护者添加。";
+	}
+	if (group === "pr" && action === "create" && context.checkPullRequestCreate) {
+		return context.checkPullRequestCreate(argv);
+	}
+	if (group === "workflow" && action === "run" && actor !== "releaser") {
+		const [workflow] = positionals(argv, 3);
+		if (isDeployWorkflow(workflow)) return releaseOnly;
+	}
+	if (
+		group === "run" &&
+		(action === "cancel" || action === "rerun") &&
+		actor !== "releaser"
+	) {
+		const [runId] = positionals(argv, 3);
+		return deployRunRule(runId, context);
+	}
+	if (group === "api") return apiRule(argv, actor, context);
+	return null;
+}
+
+async function deployRunRule(runId, context) {
+	if (!runId || !context.workflowPathOfRun) return null;
+	try {
+		const path = await context.workflowPathOfRun(runId);
+		return isDeployWorkflow(path) ? releaseOnly : null;
+	} catch {
+		return `无法确认运行 ${runId} 所属的 workflow；部署相关运行的取消与重跑只由发布 Agent 执行。`;
+	}
+}
+
+async function apiRule(argv, actor, context) {
+	const [path = ""] = positionals(argv, 2);
+	const method = (
+		optionValues(argv, ["-X", "--method"])[0] ?? ""
+	).toUpperCase();
+	const writes =
+		(method !== "" && method !== "GET") ||
+		hasFlag(argv, ["-f", "-F", "--field", "--raw-field", "--input"]);
+	if (!writes) return null;
+	const labelText = argv.join(" ");
+	if (/\/labels\b/.test(path) && /ci:skip/.test(labelText))
+		return "`ci:skip` 只能由维护者添加。";
+	if (/\/pulls\/\d+\/merge$/.test(path)) {
+		return "只允许 `gh pr merge --auto --squash --match-head-commit <head>` 登记自动合入。";
+	}
+	if (actor === "releaser") return null;
+	const dispatch = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
+	if (dispatch && isDeployWorkflow(decodeURIComponent(dispatch[1])))
+		return releaseOnly;
+	const run =
+		/\/actions\/runs\/(\d+)\/(cancel|force-cancel|rerun|rerun-failed-jobs)$/.exec(
+			path,
+		);
+	if (run) return deployRunRule(run[1], context);
+	return null;
+}
+
+function helmRule(argv, actor) {
+	if (actor === "releaser") return null;
+	return ["upgrade", "install", "uninstall", "delete", "rollback"].includes(
+		argv[1],
+	)
+		? releaseOnly
+		: null;
+}
+
+function codexRule(argv) {
+	return ["exec", "e", "app-server"].includes(argv[1])
+		? "不要在 shell 里另起 Codex 会话；需要独立上下文时，从主会话派出 `.codex/agents/` 中的 Agent。"
+		: null;
+}
+
+export function spawnRule(input) {
+	const agentType = input?.agent_type;
+	if (!AGENTS.has(agentType)) return null;
+	if (input?.fork_turns !== "none") {
+		return `派出 ${agentType} 时必须使用 \`fork_turns: "none"\`，派单只写 Issue 或 PR 链接和要执行的 skill。`;
+	}
+	return null;
+}
+
+export async function evaluate(payload, context = {}) {
+	const tool = String(payload?.tool_name ?? "");
+	const input =
+		typeof payload?.tool_input === "object" && payload.tool_input
+			? payload.tool_input
+			: {};
+	const actor =
+		typeof payload?.agent_type === "string" ? payload.agent_type : "";
+	if (/spawn_agent$/.test(tool)) return spawnRule(input);
+	if (tool !== "Bash" || typeof input.command !== "string") return null;
+	for (const argv of simpleCommands(input.command)) {
+		const program = argv[0].split("/").at(-1);
+		let reason = null;
+		if (program === "git") reason = gitRule(argv);
+		else if (program === "gh") reason = await ghRule(argv, actor, context);
+		else if (program === "helm") reason = helmRule(argv, actor);
+		else if (program === "codex") reason = codexRule(argv);
+		if (reason) return reason;
+	}
+	return null;
+}

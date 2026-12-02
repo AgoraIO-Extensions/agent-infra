@@ -50,6 +50,32 @@ receipt 只表示选择结果。命令复用仓库已有检查，不删除安全
 [AGENTS.md](../../AGENTS.md#codex-agents)。外部要求后台 implementer/merger subagent、无人值守修复或
 自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
+## Codex hooks
+
+Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，不读取 worktree 中的副本（2026-12-02
+在 Codex Desktop 内置 `codex-cli 0.171.0-alpha.13.2` 上实测），因此仓库的 hook 入口登记在用户级
+`$CODEX_HOME/hooks.json`，指向一个保持在最新 main 的 checkout：
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "matcher": ".*", "hooks": [{ "type": "command", "timeout": 30,
+      "command": "node <最新 main checkout>/scripts/dev-agents/hook.mjs" }] }],
+    "PreToolUse": [{ "matcher": ".*", "hooks": [{ "type": "command", "timeout": 90,
+      "command": "node <最新 main checkout>/scripts/dev-agents/hook.mjs" }] }]
+  }
+}
+```
+
+登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行：
+
+- `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
+  检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。
+- `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
+
+本地状态（进度、Issue 负责关系、卡点记录）用 `node scripts/dev-agents/state.mjs --help` 查看用法，目录默认
+`~/.local/state/dev-agents/agent-infra`，只写脱敏内容。
+
 PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试时，在对应提交使用
 `PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`。也可以用 `node tests/properties/run.mjs <样本文件>` 回放失败输入。
 用 `node deploy/release/queue-status.mjs <Actions运行编号>` 回读目标队列和候选。发布门禁见

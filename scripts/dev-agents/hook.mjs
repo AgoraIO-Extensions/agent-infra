@@ -1,0 +1,232 @@
+#!/usr/bin/env node
+// Codex hook entry for this repository. Register it once in the user-level
+// Codex hooks file (see docs/agents/development-harness.md); it ignores
+// sessions outside agent-infra checkouts and fails open on internal errors.
+
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	evaluateIssueGate,
+	extractPrimaryIssueNumbers,
+} from "../../.github/scripts/pr-gates.mjs";
+import { evaluate } from "./guard.mjs";
+import { hasFlag, optionValues } from "./shell.mjs";
+import { taskCard } from "./state.mjs";
+
+const REPOSITORY = "AgoraIO-Extensions/agent-infra";
+const MAX_BEHIND = 20;
+
+function run(command, args, options = {}) {
+	return execFileSync(command, args, {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+		timeout: options.timeout ?? 30_000,
+		cwd: options.cwd,
+		maxBuffer: 16 * 1024 * 1024,
+	}).trim();
+}
+
+export function repositoryRoot(cwd) {
+	try {
+		const root = run("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+			timeout: 5_000,
+		});
+		const origin = run("git", ["-C", root, "remote", "get-url", "origin"], {
+			timeout: 5_000,
+		});
+		return /[/:]AgoraIO-Extensions\/agent-infra(?:\.git)?$/.test(origin)
+			? root
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+function ghJson(args) {
+	return JSON.parse(run("gh", args, { timeout: 30_000 }));
+}
+
+export function uncheckedAcceptanceCriteria(issueBody = "") {
+	return String(issueBody)
+		.split("\n")
+		.filter((line) => /^\s*- \[ \] \*\*AC-\d+/.test(line)).length;
+}
+
+function closesIssue(body, number) {
+	const withoutFences = String(body).replace(/```[\s\S]*?```/g, "");
+	return new RegExp(
+		`^\\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`,
+		"im",
+	).test(withoutFences);
+}
+
+export async function checkPullRequestCreate(
+	argv,
+	root,
+	api = { gh: ghJson, git: run },
+) {
+	if (
+		hasFlag(argv, ["--fill", "--fill-first", "--fill-verbose", "--web", "-w"])
+	) {
+		return "用 `--body-file <文件>` 提供正文，以便在本地按 Issue Gate 规则检查。";
+	}
+	const file = optionValues(argv, ["--body-file", "-F"])[0];
+	const inline = optionValues(argv, ["--body", "-b"])[0];
+	let body;
+	if (file && file !== "-") body = readFileSync(resolve(root, file), "utf8");
+	else if (inline !== undefined) body = inline;
+	else
+		return "用 `--body-file <文件>` 提供正文，以便在本地按 Issue Gate 规则检查。";
+	const labels = optionValues(argv, ["--label", "-l"]).flatMap((value) =>
+		value.split(",").map((label) => label.trim()),
+	);
+	const repository = optionValues(argv, ["--repo", "-R"])[0] ?? REPOSITORY;
+
+	try {
+		api.git("git", ["-C", root, "fetch", "-q", "origin", "main"], {
+			timeout: 60_000,
+		});
+	} catch {
+		return "无法 fetch 最新 main，不能确认分支基线；网络恢复后重试。";
+	}
+	try {
+		api.git("git", [
+			"-C",
+			root,
+			"merge-tree",
+			"--write-tree",
+			"HEAD",
+			"origin/main",
+		]);
+	} catch {
+		return "分支与最新 main 有冲突：先 `git merge origin/main` 解决冲突，再建 PR。";
+	}
+	const behind = Number(
+		api.git("git", ["-C", root, "rev-list", "--count", "HEAD..origin/main"]),
+	);
+	if (behind > MAX_BEHIND) {
+		return `分支落后最新 main ${behind} 个提交（上限 ${MAX_BEHIND}）：先 \`git merge origin/main\`，再建 PR。`;
+	}
+
+	const numbers = extractPrimaryIssueNumbers(body);
+	let issue = null;
+	let comments = [];
+	if (numbers.length === 1) {
+		issue = api.gh(["api", `repos/${repository}/issues/${numbers[0]}`]);
+		if (labels.some((label) => label.startsWith("agent:"))) {
+			comments = api
+				.gh([
+					"api",
+					"--paginate",
+					"--slurp",
+					`repos/${repository}/issues/${numbers[0]}/comments?per_page=100`,
+				])
+				.flat();
+		}
+	}
+	const gate = evaluateIssueGate({
+		issueNumbers: numbers,
+		issue,
+		pullRequestCreatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+		pullRequestBody: body,
+		pullRequestLabels: labels,
+		issueComments: comments,
+	});
+	if (!gate.ok) return `PR 正文未通过 Issue Gate 规则：${gate.description}`;
+	if (closesIssue(body, numbers[0])) {
+		const open = uncheckedAcceptanceCriteria(issue?.body);
+		if (open > 0)
+			return `主 Issue #${numbers[0]} 还有 ${open} 条 AC 未勾选：部分交付请写 \`Refs #${numbers[0]}\`。`;
+	}
+	return null;
+}
+
+function workflowPathOfRun(runId) {
+	return ghJson(["api", `repos/${REPOSITORY}/actions/runs/${runId}`]).path;
+}
+
+function refreshDetachedCheckout(root) {
+	try {
+		run("git", ["-C", root, "symbolic-ref", "-q", "HEAD"], { timeout: 5_000 });
+		return;
+	} catch {
+		// Detached HEAD: continue.
+	}
+	try {
+		if (
+			run("git", ["-C", root, "status", "--porcelain"], { timeout: 10_000 }) !==
+			""
+		)
+			return;
+		run("git", ["-C", root, "fetch", "-q", "origin", "main"], {
+			timeout: 20_000,
+		});
+		run(
+			"git",
+			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
+			{ timeout: 5_000 },
+		);
+		run("git", ["-C", root, "checkout", "-q", "--detach", "origin/main"], {
+			timeout: 20_000,
+		});
+	} catch {
+		// Keep the current checkout when it is dirty, diverged or offline.
+	}
+}
+
+export async function handle(payload) {
+	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
+	const root = repositoryRoot(cwd);
+	if (!root) return null;
+	const event = payload?.hook_event_name;
+	if (event === "PreToolUse") {
+		const reason = await evaluate(payload, {
+			workflowPathOfRun,
+			checkPullRequestCreate: (argv) => checkPullRequestCreate(argv, cwd),
+		});
+		return reason
+			? {
+					hookSpecificOutput: {
+						hookEventName: "PreToolUse",
+						permissionDecision: "deny",
+						permissionDecisionReason: reason,
+					},
+				}
+			: null;
+	}
+	if (event === "SessionStart") {
+		if (payload.source === "startup") refreshDetachedCheckout(root);
+		const card = taskCard({ session: payload.session_id, cwd });
+		return card
+			? {
+					hookSpecificOutput: {
+						hookEventName: "SessionStart",
+						additionalContext: card,
+					},
+				}
+			: null;
+	}
+	return null;
+}
+
+async function main() {
+	let payload;
+	try {
+		payload = JSON.parse(readFileSync(0, "utf8"));
+	} catch {
+		return;
+	}
+	try {
+		const output = await handle(payload);
+		if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
+	} catch (error) {
+		process.stderr.write(
+			`agent-infra hook skipped: ${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+	await main();
