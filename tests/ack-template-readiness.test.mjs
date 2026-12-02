@@ -714,6 +714,7 @@ let elapsedInTransit = 0;
 const monotonicNow = performance.now.bind(performance);
 Object.defineProperty(performance, 'now', { value: () => monotonicNow() + elapsedInTransit });
 let renewed = false;
+let originalLeaseExpiresAt;
 let observedHostSecond;
 let healthFailures = 0;
 let healthSuccesses = 0;
@@ -782,6 +783,17 @@ globalThis.fetch = async (url, options) => {
       model: { configVersion: job.runtimeConfigVersion, modelOptionId: job.modelOptionId, modelId: job.modelId, reasoningLevel: job.reasoningLevel } };
     fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId: 'paseo:' + ref,
       messages: ['PRIVATE-JOURNAL-SENTINEL'], turns: [{ executionId: r.executionId, turnId: r.turnId, status: 'completed', configVersion: job.runtimeConfigVersion, operationFacts: [fact] }] }));
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'expired-failed') {
+      originalLeaseExpiresAt = claims.expiresAt;
+      elapsedDuringSubmit = 34360;
+      fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({binding, nativeId:'paseo:' + ref,
+        turns:[{ executionId:r.executionId, turnId:r.turnId, status:'failed', configVersion:job.runtimeConfigVersion,
+          nativeStopReason:'error', operationFacts:[], events:[
+            {type:'error',executionId:'foreign',payload:{code:'RUNTIME_DEPENDENCY_UNAVAILABLE'}},
+            {type:'error',executionId:r.executionId,payload:{code:'PRIVATE-JOURNAL-SENTINEL'}},
+            {type:'error',executionId:r.executionId,payload:{code:'RUNTIME_EXECUTION_FAILED',message:'PRIVATE-JOURNAL-SENTINEL'}}] }] }));
+      return Response.json({schemaVersion:4,hostSessionRef:'host-session',operationId:r.executionId,result:{outcome:'accepted',status:'failed'}});
+    }
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed') {
       fs.appendFileSync(path.join(directory, 'terminal-submit-count'), '1');
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId:'paseo:' + ref, messages:['PRIVATE-JOURNAL-SENTINEL'],
@@ -793,6 +805,11 @@ globalThis.fetch = async (url, options) => {
     return Response.json({ schemaVersion: 4, hostSessionRef: 'host-session', operationId: r.executionId, result: { outcome: 'accepted', status: 'completed' } });
   }
   if (route.endsWith('/events/read')) {
+    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'expired-failed') {
+      const event = JSON.parse(Buffer.from(request.grant.token.split('.')[1], 'base64url'));
+      if (renewed || event.issuedAt < originalLeaseExpiresAt || event.expiresAt <= Date.now()) throw new Error('INVALID_LEASE_FIXTURE');
+      return Response.json({schemaVersion:1,code:'RUNTIME_GRANT_INVALID',message:'PRIVATE-JOURNAL-SENTINEL'}, {status:403});
+    }
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
     if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed' || process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign') {
@@ -1021,6 +1038,29 @@ globalThis.fetch = async (url, options) => {
 			stat(join(terminalOutput, "template-model-preflight.receipt.json")),
 			{ code: "ENOENT" },
 		);
+		if (!isCodex) {
+			const output = join(directory, "expired-failed");
+			const file = await save(
+				"expired-failed-job.json",
+				JSON.stringify({ ...job, outputDirectory: output }),
+			);
+			const result = run(file, "expired-failed");
+			assert.equal(result.status, 1);
+			const raw = await readFile(join(output, "terminal-failure.json"), "utf8");
+			const failure = JSON.parse(raw);
+			assert.equal(failure.replayRead, false);
+			assert.equal(failure.replayHttpStatus, 403);
+			assert.equal(failure.replayProtocolCode, "RUNTIME_GRANT_INVALID");
+			assert.equal(failure.journalRead, true);
+			assert.equal(failure.runtimeErrorCode, "RUNTIME_EXECUTION_FAILED");
+			assert.equal(failure.nativeStopReason, "error");
+			assert.deepEqual(failure.modelFactPhases, []);
+			assert.equal(failure.modelFailureCode, undefined);
+			assert.doesNotMatch(
+				raw + result.stderr + result.stdout,
+				/PRIVATE-JOURNAL-SENTINEL|foreign/,
+			);
+		}
 		const foreignOutput = join(directory, "accepted-failed-foreign-output");
 		const foreignJob = await save(
 			"accepted-failed-foreign-job.json",

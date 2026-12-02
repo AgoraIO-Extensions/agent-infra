@@ -277,6 +277,7 @@ async function event(
 	hostSessionRef: string,
 	cursor?: string,
 	afterCursor: string | null = null,
+	issuedAt = now,
 ) {
 	const base = {
 		schemaVersion: request.schemaVersion,
@@ -324,8 +325,8 @@ async function event(
 		issuer: "platform-fixture",
 		audience: "runtime_host",
 		workerId: "worker-fixture",
-		issuedAt: now,
-		expiresAt: now + 30_000,
+		issuedAt,
+		expiresAt: issuedAt + 30_000,
 		grantId: parsed.requestId,
 		principal: parsed.principal,
 		channelId: parsed.channelId,
@@ -349,6 +350,32 @@ async function event(
 		verification: verifyV2({ ...parsed.grant, token: token(claims) }),
 	};
 }
+
+it("rejects a new event grant for a nonempty failed Turn page after the original lease expires", async () => {
+	const f = await setup();
+	vi.spyOn(f.driver, "getStatus").mockResolvedValue("failed");
+	const accepted = await f.host.submitTurnV4(f.transport);
+	expect(accepted.result).toEqual({ outcome: "accepted", status: "failed" });
+	f.expire();
+	const read = await event(
+		f.transport.businessRequest,
+		accepted.hostSessionRef,
+		undefined,
+		null,
+		now + 30_000,
+	);
+	await expect(
+		f.host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(read.request),
+			read.verification,
+		),
+	).rejects.toMatchObject({
+		httpStatus: 403,
+		code: "RUNTIME_GRANT_INVALID",
+		diagnostic: "event-authority-expired",
+	});
+	expect(await f.driver.sideEffectCount()).toBe(1);
+});
 
 it.each(["current", "expiry", "close"] as const)(
 	"returns a keyless tool guard without a Connection consumer: %s",
