@@ -282,7 +282,7 @@ export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
 		"model" | "proxyToken" | "levels"
-	> & { readonly browser?: PiPaseoBrowserPermit },
+	> & { readonly browser?: PiPaseoBrowserPermit; readonly textOnly?: true },
 	endpoint: string,
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
@@ -349,12 +349,14 @@ export async function openCodePodConfig(
 			: {}),
 		tools: {
 			"*": false,
+			...(permit.textOnly ? {} : { todowrite: true }),
 			...Object.fromEntries(browserTools.map((name) => [name, true])),
 			...(skills ? { read: true } : {}),
 			...(mutations ? { write: true, edit: true } : {}),
 		},
 		permission: {
 			"*": "deny",
+			...(permit.textOnly ? {} : { todowrite: "ask" }),
 			...Object.fromEntries(browserTools.map((name) => [name, "allow"])),
 			...(skills
 				? {

@@ -49,7 +49,15 @@ it("keeps the selected OpenCode model ID with or without guarded workspace mutat
 		"/synthetic/read",
 		"/synthetic/commit",
 	);
+	const textOnly = await openCodePodConfig(
+		{ ...permit, textOnly: true },
+		"http://127.0.0.1:18080",
+	);
 	expect(unbound.model).toBe("anthropic/gpt-5.6-sol");
+	expect(unbound.tools).toMatchObject({ todowrite: true });
+	expect(unbound.permission).toMatchObject({ todowrite: "ask" });
+	expect(textOnly.tools).not.toHaveProperty("todowrite");
+	expect(textOnly.permission).not.toHaveProperty("todowrite");
 	expect(bound.model).toBe(unbound.model);
 	expect(unbound.provider.anthropic.models[permit.model]).not.toHaveProperty(
 		"id",
@@ -242,6 +250,7 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 				);
 				expect(config.permission).toEqual({
 					"*": "deny",
+					todowrite: "ask",
 					browser_browser_observe: "allow",
 					browser_write_report: "allow",
 				});

@@ -132,6 +132,10 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							mutations?.identify,
 						)
 					: undefined;
+			const todo =
+				session.ordinaryTurn && session.recordOperationFact
+					? { recordOperationFact: session.recordOperationFact }
+					: undefined;
 			let confirmed = false;
 			let native:
 				| Awaited<ReturnType<typeof openPaseoNativeSession>>
@@ -158,10 +162,15 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				...(mutations && {
 					clientModel: openCodeWorkspaceApiModel(option.model),
 				}),
-				...(browser
-					? { permittedClientTools: openCodeBrowserToolNames(browser.permit) }
+				...(browser || todo
+					? {
+							permittedClientTools: [
+								...(browser ? openCodeBrowserToolNames(browser.permit) : []),
+								...(todo ? ["todowrite"] : []),
+							],
+						}
 					: {}),
-				...(!browser && !reads && { textOnly: true }),
+				...(!browser && !reads && !todo && { textOnly: true }),
 				...(reads
 					? {
 							openCodeSkills: {
@@ -240,10 +249,11 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					model,
 					session: { ...session, markUnknown },
 					finalAnswerFiles: true,
-					...(reads
+					...(reads || todo
 						? {
 								openCodeRead: {
-									actions: reads,
+									...(reads ? { actions: reads } : {}),
+									...(todo ? { todo } : {}),
 									respond: transport.respondToPermission.bind(transport),
 									writeInstructions: daemon.writeOpenCodeInstructions,
 								},
