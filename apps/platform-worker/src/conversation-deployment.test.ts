@@ -3931,7 +3931,6 @@ describe("production SessionSandbox resource receiver", () => {
 			egressEnforced: true as const,
 			source: { ref: "platform-deployment", revision: "r1" },
 		};
-		const expected = structuredClone({ profile, source: approval.source });
 		const snapshot = createRuntimeConnectionConsumerSnapshotV1(
 			profile,
 			approval,
@@ -4021,13 +4020,7 @@ describe("production SessionSandbox resource receiver", () => {
 				connectionConsumerProfile: profile,
 			},
 		});
-		expect(target.connectionConsumer).toEqual({
-			status: "available",
-			schemaVersion: 1,
-			...expected,
-			configFingerprint: approval.configFingerprint,
-			url: "https://connection.example.test/mcp/v1",
-		});
+		expect(target.connectionConsumer).toBeUndefined();
 		expect(target.baseUrl).toBe(
 			"http://sandbox-allocation-a.workload-test.svc:8080",
 		);
@@ -6151,6 +6144,20 @@ it("never provisions a startup shared Consumer snapshot after the Agent is assoc
 it("routes the original Session the production receiver rendered with the install listener (#4199)", async () => {
 	const f = fixture();
 	const signal = new AbortController().signal;
+	let manualSource: "current" | "revoked" | "unavailable" = "current";
+	const manualCurrent = vi.fn(async () => {
+		if (manualSource === "unavailable") throw new Error("source unavailable");
+		return manualSource === "current";
+	});
+	const manualWorkload = {
+		...f.options,
+		policy: {
+			...f.options.policy,
+			connectionConsumerSnapshotsByAgent: {},
+			connectionInstallationRevisionsByAgent: {},
+		},
+		connectionManualCurrent: manualCurrent,
+	};
 	const installConfiguration = {
 		schemaVersion: 1 as const,
 		publicOrigin: "https://connection.example.test",
@@ -6279,9 +6286,9 @@ it("routes the original Session the production receiver rendered with the instal
 		privateKey: keys.privateKey,
 	};
 	const workload = {
-		...f.options,
+		...manualWorkload,
 		policy: {
-			...f.options.policy,
+			...manualWorkload.policy,
 			runtimeAuth: {
 				workerId: signing.workerId,
 				grantIssuer: signing.issuer,
@@ -6345,6 +6352,48 @@ it("routes the original Session the production receiver rendered with the instal
 	await expect(manualResolver(request)).resolves.toMatchObject({
 		baseUrl: `http://${f.claim.sandbox.resourceName}.${f.claim.policy.namespace}.svc:8080`,
 	});
+	for (const source of ["current", "revoked", "unavailable"] as const) {
+		manualSource = source;
+		for (const command of ["session.status", "turn.stop"] as const) {
+			const target = await enabled({ ...request, command });
+			expect(target.baseUrl).toBe(
+				`http://${f.claim.sandbox.resourceName}.${f.claim.policy.namespace}.svc:8080`,
+			);
+			expect(target.connectionConsumer).toBeUndefined();
+		}
+	}
+	// Connection availability never substitutes for the original resource/fence checks.
+	for (const bad of [
+		{ agentId: "agent-other" },
+		{ conversationId: "conversation-other" },
+		{ sessionGeneration: f.claim.sandbox.generation + 1 },
+		{
+			sandboxResource: {
+				...request.sandboxResource,
+				resourceFence: f.claim.resourceFence,
+			},
+		},
+		{
+			sandboxResource: {
+				...request.sandboxResource,
+				controlSource: {
+					...request.sandboxResource.controlSource,
+					observation: {
+						...observation,
+						resources: observation.resources.map((resource) =>
+							resource.kind === "Service"
+								? { ...resource, uid: "foreign-uid" }
+								: resource,
+						),
+					},
+				},
+			},
+		},
+	]) {
+		await expect(enabled({ ...request, ...bad })).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+	}
 	// With the install route off the resolver keeps the single-port contract.
 	const disabled = createProductionConversationRuntimeResolverV2({
 		workload,
@@ -6354,4 +6403,31 @@ it("routes the original Session the production receiver rendered with the instal
 	await expect(disabled(request)).rejects.toMatchObject({
 		code: "RUNTIME_WORKLOAD_UNAVAILABLE",
 	});
+	for (const source of ["revoked", "unavailable"] as const) {
+		manualSource = "current";
+		const retained = fixture();
+		const receiveRetained = createProductionSessionSandboxReceiverV1(
+			{
+				...retained.options,
+				policy: { ...retained.options.policy, ...f.options.policy },
+				connectionManualCurrent: manualCurrent,
+			},
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+				connectionInstallBootstrap: install,
+			},
+		);
+		const ready = await receiveRetained(retained.claim, signal);
+		manualSource = source;
+		await expect(
+			receiveRetained(
+				drainClaim(retained, ready),
+				signal,
+				async () => "committed",
+			),
+		).resolves.toMatchObject({ status: "stopped" });
+		expect(
+			retained.resources.has(`Pod/${retained.claim.sandbox.resourceName}`),
+		).toBe(false);
+	}
 });

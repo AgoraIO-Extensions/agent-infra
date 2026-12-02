@@ -443,7 +443,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	};
 	return async (input) => {
 		try {
-			const connectionConsumer = await connectionConsumerFor(input.agentId);
+			const connectionConsumer =
+				input.purpose === "control"
+					? undefined
+					: await connectionConsumerFor(input.agentId);
 			input.signal.throwIfAborted();
 			const state = input.workload;
 			const controlSource = input.sandboxResource?.controlSource;
@@ -1792,6 +1795,7 @@ function createSessionSandboxAllocationResolverV1(
 		);
 		if (
 			desiredState === "running" &&
+			requireCurrentTemplateTrust &&
 			resource.connectionInstallBootstrap !== undefined &&
 			(await currentManualEmptyConnection(workload, binding.agentId))
 		) {
