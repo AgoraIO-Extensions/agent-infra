@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAgentsAnywhereAdapter } from "./app.js";
 
@@ -47,6 +48,7 @@ beforeEach(async () => {
 	);
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await rm(root, { recursive: true, force: true });
 });
 function fixture(
@@ -461,11 +463,14 @@ it.each([false, true])(
 		expect((await send("/v1/executions", input)).status).toBe(
 			loseResponse ? 503 : 200,
 		);
-		expect((await api(upstream)("/v1/executions", input)).status).toBe(200);
-		if (loseResponse)
-			expect((await api(upstream)("/v1/executions/result", query)).status).toBe(
-				409,
-			);
+		if (loseResponse) {
+			const reopened = api(upstream);
+			vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			expect((await reopened("/v1/executions/result", query)).status).toBe(404);
+			expect((await reopened("/v1/executions", input)).status).toBe(409);
+		} else {
+			expect((await api(upstream)("/v1/executions", input)).status).toBe(200);
+		}
 		const secondMessage = f.items[2];
 		if (!secondMessage) throw Error("missing native message");
 		secondMessage.source.clientMessageId = input.executionId;
@@ -478,6 +483,9 @@ it.each([false, true])(
 			status: "completed",
 		});
 		expect(
+			await (await api(upstream)("/v1/executions/result", query)).json(),
+		).toMatchObject({ text: "unrelated", status: "completed" });
+		expect(
 			await (await api(upstream)("/v1/executions/result", context)).json(),
 		).toMatchObject({ text: "reply" });
 		expect(
@@ -489,7 +497,7 @@ it.each([false, true])(
 			upstream.mock.calls.filter(([u]) =>
 				String(u).endsWith("/runtime/messages"),
 			),
-		).toHaveLength(loseResponse ? 2 : 1);
+		).toHaveLength(1);
 	},
 );
 it("refuses continuation when the original workspace or native project is no longer bound", async () => {
@@ -613,13 +621,13 @@ it("reopens a continuation only after the journal proves no native send was rese
 	).toMatchObject({ sessionRef: "native-1", executionId: "turn-2" });
 });
 
-it("retries a continuation after a crash before native send without duplicating the send", async () => {
+it("keeps a transport failure unknown when native acceptance cannot be ruled out", async () => {
 	const f = fixture();
-	let crashBeforeSend = true;
+	let failTransport = true;
 	const transport = vi.fn<typeof fetch>(async (url, init) => {
-		if (crashBeforeSend && String(url).endsWith("/runtime/messages")) {
-			crashBeforeSend = false;
-			throw Error("crash before native send");
+		if (failTransport && String(url).endsWith("/runtime/messages")) {
+			failTransport = false;
+			throw Error("transport failure without receipt");
 		}
 		return f.upstream(url, init);
 	});
@@ -632,15 +640,15 @@ it("retries a continuation after a crash before native send without duplicating 
 		text: "second",
 	};
 	expect((await send("/v1/executions", input)).status).toBe(503);
-	expect((await send("/v1/executions", input)).status).toBe(200);
+	expect((await api(transport)("/v1/executions", input)).status).toBe(409);
 	expect(
 		f.upstream.mock.calls.filter(([url]) =>
 			String(url).endsWith("/runtime/messages"),
 		),
-	).toHaveLength(1);
+	).toHaveLength(0);
 });
 
-it("finds an accepted continuation in bounded history before retrying", async () => {
+it("recovers an accepted continuation by querying bounded history without resending", async () => {
 	const f = fixture();
 	let dropped = false;
 	let historyRequested = false;
@@ -683,6 +691,14 @@ it("finds an accepted continuation in bounded history before retrying", async ()
 		text: "second",
 	};
 	expect((await send("/v1/executions", input)).status).toBe(503);
+	expect(
+		(
+			await api(transport)("/v1/executions/result", {
+				...context,
+				executionId: input.executionId,
+			})
+		).status,
+	).toBe(409);
 	expect((await send("/v1/executions", input)).status).toBe(200);
 	expect(
 		transport.mock.calls.filter(([url]) =>
@@ -691,3 +707,92 @@ it("finds an accepted continuation in bounded history before retrying", async ()
 	).toHaveLength(1);
 	expect(historyRequested).toBe(true);
 });
+
+it("does not expose an unsent proof or send again while the native write is in flight", async () => {
+	const f = fixture();
+	let entered!: () => void;
+	let finish!: () => void;
+	const writing = new Promise<void>((resolve) => {
+		entered = resolve;
+	});
+	const response = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const transport = vi.fn<typeof fetch>(async (url, init) => {
+		const result = await f.upstream(url, init);
+		if (String(url).endsWith("/runtime/messages")) {
+			entered();
+			await response;
+		}
+		return result;
+	});
+	const send = api(transport);
+	await send("/v1/executions", { ...context, text: "input" });
+	const query = { ...context, executionId: "turn-2" };
+	const input = { ...query, previousExecutionId: "turn", text: "second" };
+	const pending = send("/v1/executions", input);
+	await writing;
+	try {
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		expect((await api(transport)("/v1/executions/result", query)).status).toBe(
+			404,
+		);
+		expect((await api(transport)("/v1/executions", input)).status).toBe(409);
+		expect(
+			f.upstream.mock.calls.filter(([url]) =>
+				String(url).endsWith("/runtime/messages"),
+			),
+		).toHaveLength(1);
+	} finally {
+		finish();
+		await pending;
+	}
+});
+
+it.each([false, true])(
+	"keeps legacy writes unknown and new continuations safe with an old schema: %s",
+	async (oldSchema) => {
+		const f = fixture();
+		let loseResponse = true;
+		const transport = vi.fn<typeof fetch>(async (url, init) => {
+			const response = await f.upstream(url, init);
+			if (loseResponse && String(url).endsWith("/runtime/messages")) {
+				loseResponse = false;
+				throw Error("lost native receipt");
+			}
+			return response;
+		});
+		const send = api(transport);
+		await send("/v1/executions", { ...context, text: "input" });
+		const query = { ...context, executionId: "turn-2" };
+		const input = { ...query, previousExecutionId: "turn", text: "second" };
+		expect((await send("/v1/executions", input)).status).toBe(503);
+		// Legacy schemas and writes carry no native-write proof.
+		const legacy = new DatabaseSync(
+			join(operationDirectory, "executions.sqlite"),
+		);
+		if (oldSchema) {
+			legacy.exec(
+				"alter table continuation_preparations drop column native_started",
+			);
+		} else {
+			// An older writer omits the new column, even when the schema is current.
+			legacy.exec(
+				"delete from continuation_preparations where id='turn-2'; insert into continuation_preparations(id,previous_id) values ('turn-2','turn')",
+			);
+		}
+		legacy.close();
+		const reopened = api(transport);
+		expect((await reopened("/v1/executions/result", query)).status).toBe(404);
+		expect((await reopened("/v1/executions", input)).status).toBe(409);
+		expect(
+			(await reopened("/v1/executions", { ...input, executionId: "new-turn" }))
+				.status,
+		).toBe(200);
+		expect(
+			f.upstream.mock.calls.filter(([url]) =>
+				String(url).endsWith("/runtime/messages"),
+			),
+		).toHaveLength(2);
+	},
+);
