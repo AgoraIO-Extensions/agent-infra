@@ -177,6 +177,46 @@ function deletePath(value: unknown, path: string[]) {
 	if (parent) delete parent[path.at(-1)!];
 }
 
+function valueAt(value: unknown, path: string[]) {
+	return path.reduce((current: any, key) => current?.[key], value as any);
+}
+
+function canonicalDefault(path: string[], value: unknown): boolean {
+	const leaf = path.at(-1);
+	if (path[0] === "metadata" && path[1] === "namespace") return typeof value === "string" && value.length > 0;
+	if (path[0] === "metadata" && path[1] === "annotations") {
+		if (path[2] === "meta.helm.sh/release-name") return value === namespace;
+		if (path[2] === "meta.helm.sh/release-namespace") return value === namespace;
+		if (path[2] === "deployment.kubernetes.io/revision") return typeof value === "string" && /^[1-9]\d*$/u.test(value);
+	}
+	if (["clusterIP", "clusterIPs", "ipFamilies"].includes(leaf ?? "")) return typeof value === "string" || Array.isArray(value);
+	if (leaf === "ipFamilyPolicy") return value === "SingleStack" || value === "RequireDualStack";
+	if (leaf === "internalTrafficPolicy") return value === "Cluster" || value === "Local";
+	if (leaf === "sessionAffinity") return value === "None" || value === "ClientIP";
+	if (leaf === "sessionAffinityConfig") return typeof value === "object" && value !== null;
+	if (leaf === "protocol") return value === "TCP" || value === "UDP" || value === "SCTP";
+	if (leaf === "failureThreshold") return value === 3;
+	if (leaf === "successThreshold") return value === 1;
+	if (leaf === "timeoutSeconds" || leaf === "periodSeconds") return value === 1 || value === 10;
+	if (leaf === "scheme") return value === "HTTP" || value === "HTTPS";
+	if (leaf === "imagePullPolicy") return value === "Always" || value === "IfNotPresent";
+	if (leaf === "terminationMessagePath") return value === "/dev/termination-log";
+	if (leaf === "terminationMessagePolicy") return value === "File";
+	if (leaf === "apiVersion") return value === "v1";
+	if (leaf === "defaultMode") return value === 420;
+	if (leaf === "restartPolicy") return value === "Always";
+	if (leaf === "dnsPolicy") return value === "ClusterFirst";
+	if (leaf === "schedulerName") return value === "default-scheduler";
+	if (leaf === "enableServiceLinks") return value === true;
+	if (leaf === "preemptionPolicy") return value === "PreemptLowerPriority";
+	if (leaf === "priority") return value === 0;
+	if (["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace", "paused"].includes(leaf ?? "")) return value === false;
+	if (leaf === "revisionHistoryLimit") return value === 10;
+	if (leaf === "progressDeadlineSeconds") return value === 600;
+	if (leaf === "minReadySeconds") return value === 0;
+	return false;
+}
+
 function immutableProjection(resource: Resource, kind: string, expected?: Resource): unknown {
 
 	const value = structuredClone(resource) as Record<string, any>;
@@ -193,7 +233,11 @@ function immutableProjection(resource: Resource, kind: string, expected?: Resour
 	}
 	if (kind === "Service") delete value.spec?.ports;
 	for (const path of serverDefaults[kind] ?? []) {
-		if (expected && !hasPath(expected, path)) deletePath(value, path);
+		if (expected && !hasPath(expected, path)) {
+			if (!hasPath(value, path)) continue;
+			if (!canonicalDefault(path, valueAt(value, path))) unavailable();
+			deletePath(value, path);
+		}
 	}
 	return value;
 }

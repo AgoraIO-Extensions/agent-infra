@@ -184,6 +184,7 @@ test("rollback recovery tolerates known Kubernetes defaulted fields", () => {
 
 for (const mutate of [
 	["sidecar command", (f) => { f.resources[1].spec.template.spec.containers[1].command = ["drift"]; }],
+	["sidecar probe default", (f) => { f.resources[1].spec.template.spec.containers[1].readinessProbe = { failureThreshold: 9 }; }],
 	["service selector", (f) => { f.resources[2].spec.selector = { ...selector, drift: "true" }; }],
 ]) {
 	test(`rollback recovery rejects ${mutate[0]} drift`, () => {
