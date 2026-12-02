@@ -190,8 +190,7 @@ test("the Worker renders selected App companion bytes only when publication is e
 	const network = workerConfigurationSource(
 		networkPolicyDeploymentConfig(),
 	).replace("policy: {", "policy: { runtimeAuth: {},");
-	const pending = publicationNetworkInputs(t, false, "", network, supplied);
-	assert.equal(pending.files[name], undefined);
+	const pending = publicationNetworkInputs(t, false, "", network);
 	assert.equal(
 		pending.worker.volumeMounts.some((mount) => mount.subPath === name),
 		false,
@@ -212,6 +211,14 @@ test("the Worker renders selected App companion bytes only when publication is e
 		).data[name],
 		b64(bytes),
 	);
+});
+
+test("disabled publication leaves a Worker without a selected companion valid", () => {
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = false;
+	delete values.configuration.worker["template-publication.mjs"];
+	const rendered = render(values);
+	assert.equal(rendered.status, 0, rendered.stderr);
 });
 
 test("enabled publication rejects a missing selected App Worker companion", () => {

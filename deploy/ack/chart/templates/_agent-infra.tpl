@@ -38,7 +38,7 @@ and release-pinned publication IDs are part of the hashed configuration. */}}
 {{- $file := "template-publication.mjs" -}}
 {{- $workerCompanion := "" -}}
 {{/* The production renderer supplies the selected App's Worker module. Pending renders drop it. */}}
-{{- if eq .component "worker" -}}
+{{- if and $pub.enabled (eq .component "worker") -}}
 {{- $workerCompanion = get $files $file -}}
 {{- $_ := unset $files $file -}}
 {{- if not $workerCompanion -}}{{- fail "automaticTemplatePublication requires the selected App Worker companion" -}}{{- end -}}
