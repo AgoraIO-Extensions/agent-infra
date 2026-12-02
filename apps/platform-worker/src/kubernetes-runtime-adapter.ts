@@ -249,6 +249,7 @@ export function createKubernetesRuntimeAdapterV1(options: {
 	readonly connectionUnconfiguredCurrent?: (
 		agentId: string,
 	) => Promise<boolean>;
+	readonly connectionManualCurrent?: (agentId: string) => Promise<boolean>;
 	/** Supplied from Worker persistent state, never restored from live annotations. */
 	readonly modelProjection?:
 		| RuntimeModelProjectionV1
@@ -1660,7 +1661,8 @@ export function createKubernetesRuntimeAdapterV1(options: {
 					!unconfigured ||
 					policy.connectionConsumerSnapshot === null ||
 					connectionInstallationRevision === null ||
-					!(await options.connectionUnconfiguredCurrent?.(value.agentId))
+					(!(await options.connectionUnconfiguredCurrent?.(value.agentId)) &&
+						!(await options.connectionManualCurrent?.(value.agentId)))
 				)
 					throw new WorkloadKubernetesError("policy");
 			}

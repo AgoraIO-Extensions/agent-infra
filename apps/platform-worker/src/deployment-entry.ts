@@ -36,6 +36,7 @@ import {
 	createRuntimeConnectionConsumerSnapshotV1,
 	createRuntimeConnectionInstallationRevisionV1,
 	runtimeConnectionInstallationOAuthPublicationForAgentV1,
+	runtimeConnectionUnconfiguredForAgentV1,
 } from "./connection-consumer-projection.js";
 import { createConnectionInstallationPrincipalBindingsV1 } from "./connection-installation-principal-bindings.js";
 import {
@@ -971,6 +972,25 @@ async function createPreparedOwning(
 				]),
 			)
 		: undefined;
+	const connectionManualCurrent = async (agentId: string) =>
+		automaticRegistrationPolicy !== undefined &&
+		!registrationBindingsReadFailed &&
+		manualInstallationBootstrap !== undefined &&
+		manualPublicationInput.status === "valid" &&
+		selectedSharedSnapshot !== null &&
+		connectionInstallationRevision !== null &&
+		runtimeConnectionUnconfiguredForAgentV1(
+			resolvedSnapshotsByAgent,
+			resolvedInstallationRevisionsByAgent,
+			agentId,
+			runtimeConnectionInstallationOAuthPublicationForAgentV1(
+				requestedOAuthPublication,
+				requestedOAuthPublicationsByAgent,
+				agentId,
+			),
+		) &&
+		connectionDelivery !== undefined &&
+		(await connectionDelivery.manual(agentId));
 	const publicationConfigurations =
 		connectionInstallation?.configurationsByAgent !== undefined
 			? Object.entries(connectionInstallation.configurationsByAgent).map(
@@ -1139,6 +1159,7 @@ async function createPreparedOwning(
 			? { connectionDeliveryCurrent }
 			: {}),
 		...(automaticRegistrationPolicy ? { connectionUnconfiguredCurrent } : {}),
+		...(automaticRegistrationPolicy ? { connectionManualCurrent } : {}),
 	};
 	let relayKeyDecryptor: ConversationRuntimeOptionsV2["relayKeyDecryptor"];
 	if (workloadInput.runtimeModelVersion === 4) {

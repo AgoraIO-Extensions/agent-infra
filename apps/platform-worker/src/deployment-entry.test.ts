@@ -468,6 +468,13 @@ export class PostgresConnectionAssociationSourceV1 {
   if (globalThis.associationSourceFailed) throw Error('controlled association source unavailable');
   return (globalThis.persistentConnectionAgents ?? []).includes(agentId);
  }
+ async manual(agentId) {
+  if (process.env.MANUAL_SOURCE_FAILS) throw Error('controlled manual source unavailable');
+  const modulePath = ${JSON.stringify(platformStoreDistPath)};
+  const { PostgresConnectionAssociationSourceV1: Source } = await import(modulePath);
+  const source = new Source({databaseUrl: globalThis.associationSourceDatabase});
+  try { return await source.manual(agentId); } finally { await source.close(); }
+ }
  async close() { globalThis.associationSourceCloses = (globalThis.associationSourceCloses ?? 0) + 1; if (process.env.ASSOCIATION_CLOSE_FAILS) throw Error('controlled association close failure'); }
 }
 `,
@@ -814,8 +821,9 @@ try {
 	const conversation = await entry.createPlatformConversationWorkerOptionsV2(signal);
 	if (process.env.RUN_MANUAL_ENABLED) {
 	 const bootstrap = globalThis.manualBootstrap;
-	 console.log(JSON.stringify({ manualDrain: typeof conversation.connectionInstallation?.manual?.drain === 'function', standard: conversation.connectionInstallation?.configuration?.clientId ?? null, bootstrap: bootstrap ? { port: bootstrap.port, workerOrigin: bootstrap.workerOrigin, clientName: bootstrap.clientName, configuration: bootstrap.configuration, approval: bootstrap.approval } : null, ...(globalThis.manualPublication ? { publication: { contract: globalThis.manualPublication.contract, associated: await globalThis.manualPublication.associated(process.env.RUN_PUBLICATION_AGENT ?? 'none') } } : {}) }));
-	 await conversation.closeDeployment?.();
+	 try {
+	 console.log(JSON.stringify({ manualDrain: typeof conversation.connectionInstallation?.manual?.drain === 'function', standard: conversation.connectionInstallation?.configuration?.clientId ?? null, bootstrap: bootstrap ? { port: bootstrap.port, workerOrigin: bootstrap.workerOrigin, clientName: bootstrap.clientName, configuration: bootstrap.configuration, approval: bootstrap.approval } : null, ...(globalThis.manualPublication ? { publication: { contract: globalThis.manualPublication.contract, associated: await globalThis.manualPublication.associated(process.env.RUN_PUBLICATION_AGENT ?? 'none') } } : {}), ...(process.env.RUN_MANUAL_COEXISTENCE ? { manualCurrent: await workload.connectionManualCurrent?.(process.env.RUN_PUBLICATION_AGENT), snapshots:globalThis.snapshots, installations:globalThis.installations } : {}) }));
+	 } finally { await conversation.closeDeployment?.(); }
 	 process.exit(0);
 	}
 	if (process.env.RUN_MANUAL_DORMANCY) {
@@ -3547,6 +3555,113 @@ export const serviceToken = ${JSON.stringify(serviceToken)};`,
 			contract,
 			associated: true,
 		});
+		// #4942: the production selection must preserve the independent manual route.
+		const automaticPolicy = {
+			schemaVersion: 1,
+			sourceNamespace: "manual-coexistence",
+			revision: "policy-1",
+			callbackUrl: systemAccess.oauthCallbackUrl,
+			resource: `${systemAccess.publicOrigin}${systemAccess.mcpPath}`,
+			scope: "mcp",
+		};
+		const automaticModule = `${base}\n${transport.bootstrap}\n${transport.worker}
+workloadInput.connectionConsumerRegistration = {policy:${JSON.stringify(automaticPolicy)}};
+globalThis.persistentConnectionAgents = ["agent-alice"];
+export async function resolveConnectionConsumerBindingsByAgent() {
+ if (process.env.REGISTERED_RESOLVER_FAILS) throw Error('controlled automatic source unavailable');
+ return {};
+}
+`;
+		await writeFile(path, automaticModule);
+		const currentManual = (extra: Record<string, string | undefined> = {}) =>
+			run({
+				...environment(exceptionApproval),
+				AGENT_INFRA_CONNECTION_MANUAL_PUBLICATION_CONTRACT: contract,
+				RUN_PUBLICATION_AGENT: "agent-alice",
+				RUN_MANUAL_COEXISTENCE: "true",
+				...extra,
+			});
+		const coexistence = currentManual();
+		expect(coexistence.status, coexistence.stderr).toBe(0);
+		const selected = lastLine(coexistence.stdout);
+		const applyManual = async (value: typeof selected, allowed: boolean) => {
+			const api = fakeKubernetesApi();
+			const adapter = createKubernetesRuntimeAdapterV1({
+				client: api.client,
+				policy: {
+					...workloadTestPolicy,
+					connectionConsumerSnapshotsByAgent: value.snapshots,
+					connectionInstallationRevisionsByAgent: value.installations,
+				},
+				connectionUnconfiguredCurrent: async () => false,
+				connectionManualCurrent: async (agentId) =>
+					agentId === "agent-alice" && value.manualCurrent === true,
+				probe: async () => true,
+			});
+			const apply = adapter.apply(workloadDesiredFixture(6, "agent-alice"));
+			if (allowed) {
+				await expect(apply).resolves.toMatchObject({ uid: expect.any(String) });
+				expect(JSON.stringify([...api.resources.values()])).not.toContain(
+					"connection-consumer",
+				);
+			} else {
+				await expect(apply).rejects.toMatchObject({ code: "policy" });
+				expect(api.writes).toEqual([]);
+			}
+		};
+		await applyManual(selected, true);
+		expect(selected.manualCurrent).toBe(true);
+		expect(selected.snapshots).toEqual({});
+		expect(selected.installations).toEqual({});
+		await writeFile(
+			path,
+			`${automaticModule}\nglobalThis.registrations = {"agent-other": {}};`,
+		);
+		await applyManual(lastLine(currentManual().stdout), true);
+		const failedAutomatic = currentManual({
+			REGISTERED_RESOLVER_FAILS: "true",
+		});
+		expect(failedAutomatic.status, failedAutomatic.stderr).toBe(0);
+		await applyManual(lastLine(failedAutomatic.stdout), false);
+		await writeFile(path, automaticModule);
+		await applyManual(
+			lastLine(
+				currentManual({
+					AGENT_INFRA_CONNECTION_MANUAL_PUBLICATION_CONTRACT: undefined,
+				}).stdout,
+			),
+			false,
+		);
+		await applyManual(
+			lastLine(
+				currentManual({ AGENT_INFRA_CONNECTION_EXCEPTION_APPROVAL: undefined })
+					.stdout,
+			),
+			false,
+		);
+		const failedManual = currentManual({ MANUAL_SOURCE_FAILS: "true" });
+		expect(failedManual.status).not.toBe(0);
+		expect(failedManual.stdout).toContain(
+			"controlled manual source unavailable",
+		);
+		await sql`insert into platform.platform_user_disables(user_id) values ('alice')`;
+		await applyManual(lastLine(currentManual().stdout), false);
+		await sql`delete from platform.platform_user_disables where user_id='alice'`;
+		await sql`update platform.connection_association_generations set last_revision=2 where agent_id='agent-alice'`;
+		await applyManual(lastLine(currentManual().stdout), false);
+		await sql`update platform.connection_association_generations set last_revision=1 where agent_id='agent-alice'`;
+		await sql`delete from platform.connection_manual_associations where agent_id='agent-alice'`;
+		await applyManual(lastLine(currentManual().stdout), false);
+		await associate("agent-alice", "alice", 3);
+		await sql`delete from platform.agent_owners where agent_id='agent-alice'`;
+		await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values ('agent-alice','bob',now())`;
+		await applyManual(lastLine(currentManual().stdout), false);
+		await sql`delete from platform.agent_owners where agent_id='agent-alice'`;
+		await sql`insert into platform.agent_owners(agent_id,owner_id,created_at) values ('agent-alice','alice',now())`;
+		await writeFile(
+			path,
+			`${base}\n${transport.bootstrap}\n${transport.worker}`,
+		);
 		// Another user's Agent and an Agent nobody associated get nothing.
 		for (const agent of ["agent-bob", "agent-unknown"])
 			expect(
