@@ -87,6 +87,14 @@ function snapshot() {
 		blockers: [
 			{ key: "pr-50", kind: "pr", status: "located", waiting: [101] },
 			{ key: "pr-51", kind: "pr", status: "investigating", waiting: [101] },
+			{
+				key: "pr-52",
+				kind: "pr",
+				status: "investigating",
+				investigator: "reviewer",
+				claimedAt: hoursAgo(1),
+				waiting: [101],
+			},
 			{ key: "deploy-p1", kind: "deploy", status: "waiting", waiting: [101] },
 			{ key: "deploy-p2", kind: "deploy", status: "waiting", waiting: [101] },
 			{ key: "deploy-p3", kind: "deploy", status: "waiting", waiting: [101] },
@@ -115,7 +123,20 @@ function snapshot() {
 							},
 						],
 					}
-				: { state: "MERGED", summary: "", blockers: [] },
+				: number === 52
+					? {
+							state: "OPEN",
+							summary: "",
+							blockers: [
+								{
+									kind: "checks-running",
+									owner: "github",
+									detail: "",
+									next: "",
+								},
+							],
+						}
+					: { state: "MERGED", summary: "", blockers: [] },
 		deployTargets: ["production", "p1"],
 		deployStatus: (target) =>
 			target === "p2"
@@ -203,6 +224,10 @@ test("the patrol reports each kind of finding and routes it to its owner", () =>
 	assert.deepEqual(byKey["blocker-pr-50"].sessions, [ACTIVE]);
 	assert.equal(byKey["blocker-pr-50"].human, false);
 	assert.equal(byKey["blocker-deploy-p1"].state, "chain-failed:77");
+	assert.equal(
+		byKey["blocker-deploy-4519-cold-start"].state,
+		`expired:${hoursAgo(3)}`,
+	);
 	assert.match(
 		byKey["blocker-deploy-4519-cold-start"].text,
 		/排查者 verifier 已超时未更新/,

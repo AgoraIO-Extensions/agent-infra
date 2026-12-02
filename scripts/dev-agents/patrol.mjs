@@ -239,6 +239,12 @@ function blockerFinding(record, context, now) {
 		record.status === "investigating" && blockerExpired(record, now)
 			? [`排查者 ${record.investigator} 已超时未更新，下一个登记的会话会接手`]
 			: [];
+	// The expiry is part of the state so a timeout is delivered even when the
+	// blocker itself has not changed since the last notice.
+	const withExpiry = (states) =>
+		[...states, ...(expired.length ? [`expired:${record.claimedAt}`] : [])]
+			.sort()
+			.join(",");
 	if (record.kind === "pr") {
 		const result = context.pullDiagnosis(Number(key.slice(3)));
 		if (result.state && result.state !== "OPEN")
@@ -246,14 +252,12 @@ function blockerFinding(record, context, now) {
 		const actionable = result.blockers.filter(
 			(item) => item.owner !== "github",
 		);
-		if (actionable.length === 0)
+		if (result.blockers.length === 0)
 			return { resolve: `巡检：没有阻塞项（${result.summary}）` };
+		if (actionable.length === 0) return null;
 		return {
 			key: `blocker-${key}`,
-			state: actionable
-				.map((item) => item.kind)
-				.sort()
-				.join(","),
+			state: withExpiry(actionable.map((item) => item.kind)),
 			text: line(
 				subject,
 				[
@@ -281,7 +285,7 @@ function blockerFinding(record, context, now) {
 				: null;
 		return {
 			key: `blocker-${key}`,
-			state: problems.map((item) => item.state).join(","),
+			state: withExpiry(problems.map((item) => item.state)),
 			text: line(
 				subject,
 				[...problems.map((item) => item.text), ...expired],
@@ -300,7 +304,7 @@ function blockerFinding(record, context, now) {
 	if (expired.length === 0) return null;
 	return {
 		key: `blocker-${key}`,
-		state: `expired:${record.claimedAt}`,
+		state: withExpiry([]),
 		text: line(subject, expired, [
 			"在主会话中确认卡点是否仍存在，仍存在则重新登记排查",
 		]),
