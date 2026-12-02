@@ -306,7 +306,7 @@ test("source events and the live waiver keep the real CI routing", () => {
 
 // Run the selection step against a fake REST API. `api` maps URL paths (after
 // /repos/o/r/) to a JSON body, or to null for a failed request.
-async function runRoute({ event = "pull_request", repo = "o/r", sha = "abc", main = "", pr = "", api = {} }) {
+async function runRoute({ event = "pull_request", repo = "o/r", sha = "abc", main = "", pr = "", api = {}, env = {} }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-route-"));
   const route = exemption.steps.find((value) => value.id === "route");
   try {
@@ -330,7 +330,7 @@ process.stdout.write(JSON.stringify(body));
       ...process.env, ...route.env, PATH: dir + ":" + process.env.PATH, FAKE_API: fixture, FAKE_CALLS: calls,
       GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, GITHUB_EVENT_NAME: event, GITHUB_REF: "refs/heads/main",
       GITHUB_API_URL: "https://api.fixture.test", GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "100",
-      HEAD_REPO: repo, HEAD_SHA: sha, PR_NUMBER: "1", MAIN_MODE: main, PR_MODE: pr, GH_TOKEN: "fixture",
+      HEAD_REPO: repo, HEAD_SHA: sha, PR_NUMBER: "1", MAIN_MODE: main, PR_MODE: pr, GH_TOKEN: "fixture", ...env,
     } });
     return {
       linux: (await fs.readFile(output, "utf8")).replace(/^linux=|\n$/g, ""),
@@ -396,6 +396,11 @@ test("overflow leaves saturated hosted runners for ECI unless ECI has a backlog 
     if (reason === "pressure unavailable") assert.match(result.stdout, /::warning::Could not read runner pressure/, name);
     else assert.match(result.summary, /Runner pressure: `\{"hostedActive":\d+,"hostedWaiting":\d+,"eciWaiting":\d+/, name);
   }
+  // An exhausted read budget falls back to hosted runners before the job timeout.
+  const late = await runRoute({ pr: "overflow", api: pressureApi([job(hosted, "queued", 300)]), env: { PRESSURE_BUDGET_SECONDS: "0" } });
+  assert.equal(late.linux, "ubuntu-24.04");
+  assert.match(late.summary, /overflow: pressure unavailable/);
+  assert(!late.calls.some((call) => call.includes("/jobs?")));
   // The label still wins without reading pressure, and forks never overflow.
   const labelled = await runRoute({ pr: "overflow", api: { ...pressureApi([]), "pulls/1": livePr(["ci:self-hosted"]) } });
   assert.equal(labelled.linux, "ack-eci");

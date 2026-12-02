@@ -15,7 +15,7 @@ jobs:
     name: Check CI exemption
     # The selector itself leaves the hosted queue whenever ECI may take the run.
     runs-on: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MAIN_CI_RUNNER == 'self-hosted') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (vars.PR_CI_RUNNER == 'self-hosted' || vars.PR_CI_RUNNER == 'overflow'))) && 'ack-eci' || 'ubuntu-24.04' }}
-    timeout-minutes: 2
+    timeout-minutes: 3
     permissions:
       actions: read
       pull-requests: read
@@ -63,22 +63,26 @@ jobs:
           HOSTED_ACTIVE_LIMIT: "12"
           HOSTED_QUEUE_SECONDS: "60"
           ECI_QUEUE_SECONDS: "120"
+          PRESSURE_BUDGET_SECONDS: "45"
         run: |
           set -euo pipefail
           api() {
-            curl -fsS --connect-timeout 5 --max-time 20 \
+            curl -fsS --connect-timeout 5 --max-time "${API_MAX_TIME:-20}" \
               -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
           }
           # Pressure from this repository's newest active runs: hosted jobs that
-          # wait or fill the organization limit, and ECI jobs that wait.
+          # wait or fill the organization limit, and ECI jobs that wait. The reads
+          # share one budget so the hosted fallback runs before the job timeout.
           pressure() {
-            local runs ids id jobs=""
+            local runs ids id jobs="" deadline=$((SECONDS + PRESSURE_BUDGET_SECONDS))
+            local API_MAX_TIME=8
             runs=$(api "actions/runs?status=in_progress&per_page=50") || return 1
             runs+=$'\n'$(api "actions/runs?status=queued&per_page=50") || return 1
             ids=$(jq -rs --arg self "$GITHUB_RUN_ID" \
               '[.[].workflow_runs[] | select((.id | tostring) != $self) | .id] | unique | .[-15:] | .[]' <<<"$runs") || return 1
             for id in $ids; do
+              (( SECONDS < deadline )) || return 1
               jobs+=$'\n'$(api "actions/runs/$id/jobs?filter=latest&per_page=100") || return 1
             done
             jq -cs --argjson now "$(date -u +%s)" --argjson limit "$HOSTED_ACTIVE_LIMIT" \
