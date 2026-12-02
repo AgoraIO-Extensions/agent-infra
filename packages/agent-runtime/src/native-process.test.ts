@@ -7,6 +7,46 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { retireNativeProcess, spawnNativeProcess } from "./native-process.js";
 
+it("binds the preloaded process group to the Session before supplying a permit", async () => {
+	const standby = await mkdtemp(join(tmpdir(), "native-standby-"));
+	const session = await mkdtemp(join(tmpdir(), "native-session-"));
+	const owned = await spawnNativeProcess(
+		standby,
+		standby,
+		{
+			command: process.execPath,
+			args: ["-e", "process.stdin.resume()"],
+			env: {},
+		},
+		"AGENT_INFRA_PASEO_OWNER",
+	);
+	try {
+		const original = JSON.parse(
+			await readFile(join(standby, "process.json"), "utf8"),
+		);
+		const binding = owned.bindOwnerDirectory(session);
+		await expect(owned.bindOwnerDirectory(session)).rejects.toThrow();
+		await binding;
+		expect(
+			JSON.parse(await readFile(join(session, "process.json"), "utf8")),
+		).toEqual(original);
+		expect(
+			JSON.parse(await readFile(join(standby, "process.json"), "utf8")),
+		).toEqual({});
+		await owned.close();
+		expect(
+			JSON.parse(await readFile(join(session, "process.json"), "utf8")),
+		).toEqual({});
+	} finally {
+		await owned.close();
+		await Promise.all(
+			[standby, session].map((directory) =>
+				rm(directory, { recursive: true, force: true }),
+			),
+		);
+	}
+});
+
 it("closes a live native process after it changes its process title", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "native-title-"));
 	const owned = await spawnNativeProcess(
