@@ -88,13 +88,19 @@ async function journal(directory: string) {
 		db.exec(`pragma busy_timeout=5000;
  create table if not exists executions (id text primary key, scope text not null, payload text not null, session text, expected_cwd text not null, confirmed_cwd text);
  create table if not exists continuations (id text primary key, session text not null);
- create table if not exists continuation_preparations (id text primary key, previous_id text not null, claim text, claimed_at integer);`);
+ create table if not exists continuation_preparations (id text primary key, previous_id text not null, claim text, claimed_at integer, native_started integer not null default 1);`);
 		try {
 			db.exec("alter table continuation_preparations add column claim text");
 		} catch {}
 		try {
 			db.exec(
 				"alter table continuation_preparations add column claimed_at integer",
+			);
+		} catch {}
+		try {
+			// Older preparations cannot prove whether a native write was attempted.
+			db.exec(
+				"alter table continuation_preparations add column native_started integer not null default 1",
 			);
 		} catch {}
 		return db;
@@ -227,7 +233,7 @@ export async function submitExecution(
 				priorSession,
 			);
 			db.prepare(
-				"insert into continuation_preparations(id, previous_id) values (?,?)",
+				"insert into continuation_preparations(id, previous_id, native_started) values (?,?,0)",
 			).run(request.executionId, previousExecutionId);
 		}
 		db.exec("commit");
@@ -287,12 +293,12 @@ export async function submitExecution(
 			db.exec("begin immediate");
 			const preparation = db
 				.prepare(
-					"select claim,claimed_at from continuation_preparations where id=?",
+					"select claim,claimed_at,native_started from continuation_preparations where id=?",
 				)
 				.get(request.executionId) as
-				| { claim?: string; claimed_at?: number }
+				| { claim?: string; claimed_at?: number; native_started: number }
 				| undefined;
-			if (!preparation) {
+			if (!preparation || preparation.native_started) {
 				db.exec("rollback");
 				return null;
 			}
@@ -338,6 +344,13 @@ export async function submitExecution(
 					cwd: created.cwd,
 				};
 			} else {
+				// A timeout or lost response after this durable barrier permits only lookup.
+				const reserved = db
+					.prepare(
+						"update continuation_preparations set native_started=1 where id=? and claim=? and native_started=0",
+					)
+					.run(request.executionId, claim);
+				if (!reserved.changes) return null;
 				const response = z
 					.object({
 						ok: z.literal(true),
@@ -429,7 +442,7 @@ export async function executionResult(
 	try {
 		row = db
 			.prepare(
-				"select e.scope,e.session,e.expected_cwd,e.confirmed_cwd,c.session as resume_session,p.previous_id from executions e left join continuations c on c.id=e.id left join continuation_preparations p on p.id=e.id where e.id=?",
+				"select e.scope,e.session,e.expected_cwd,e.confirmed_cwd,c.session as resume_session,p.previous_id,p.native_started from executions e left join continuations c on c.id=e.id left join continuation_preparations p on p.id=e.id where e.id=?",
 			)
 			.get(request.executionId);
 	} finally {
@@ -442,7 +455,11 @@ export async function executionResult(
 		(request.sessionRef && request.sessionRef !== sessionRef)
 	)
 		throw new AccountDenied();
-	if (typeof row.previous_id === "string" && !request.sessionRef) {
+	if (
+		typeof row.previous_id === "string" &&
+		row.native_started === 0 &&
+		!request.sessionRef
+	) {
 		await target(native, request);
 		return ExternalRuntimeUnsent.parse({
 			...request,

@@ -3,7 +3,9 @@
 本地开发由人发起的主会话驱动，多个会话并行时，规则只靠会话消息传递会在 compact 后丢失，
 各会话也会重复取消部署或误判合入门禁。决定在 `.codex/agents/` 中定义实现、评审、发布、验收四个
 Codex Agent，各自固定职责、模型和 skill；派出时必须显式指定 `agent_type` 并使用
-`fork_turns: none`，Agent 自行从仓库、GitHub 与用户级共享信息读取上下文。仓库是公开的，Agent
+`fork_turns: none`，Agent 自行从仓库、GitHub 与用户级共享信息读取上下文。四个 Agent 关闭 Codex memories
+（`[features] memories = false`，2026-12-02 实测子 Agent 不再收到记忆摘要），用户级记忆里已废弃的流程约定不会带进
+它们的上下文。仓库是公开的，Agent
 定义只写与机器无关的内容，本机路径、账号与凭据位置保存在用户级 Codex 配置中。
 
 Agent 文件里的 `sandbox_mode` 在用户全局为 full-access 时不阻止写入（2026-12-01 实测），因此边界由
