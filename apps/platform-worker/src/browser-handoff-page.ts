@@ -122,6 +122,9 @@ export function createBrowserHandoffPageReader(options: {
 			command: "browser.handoff",
 			workload: target.workloadState,
 			sandboxResource: target.sandboxResource,
+			...(target.registeredRuntime
+				? { registeredRuntime: target.registeredRuntime }
+				: {}),
 			requireSandboxObservation: true,
 			signal,
 		});
