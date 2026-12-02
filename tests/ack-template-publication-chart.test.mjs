@@ -32,6 +32,7 @@ const chart =
 	process.env.AGENT_INFRA_TEST_PUBLICATION_CHART ??
 	join(root, "deploy/ack/chart");
 const b64 = (value) => Buffer.from(value).toString("base64");
+const imageAuthorizationFile = "template-publication-image-authorization.mjs";
 const templateId = "pi";
 const publicationId = "release-pi-v2";
 const targetImageDigest = "sha256:" + "a".repeat(64);
@@ -66,25 +67,28 @@ const fixture = (origin) => ({
 		enabled: true,
 		api: {
 			"configuration.mjs": b64(`
-export const apiInput = {
-  registry: {admissionPolicyRef: ${JSON.stringify(admissionPolicyRef)}},
-  templates: ${JSON.stringify([
-		{
-			templateId,
-			imageDigest: targetImageDigest,
-			imageReference,
-			configurationRevision: catalogRevision,
-		},
-		{
-			templateId: "codex",
-			imageDigest: stagedImageDigest,
-			imageReference: stagedImageReference,
-			configurationRevision: "revision-v3",
-		},
-	])},
-};
 export async function authorizeImage(input) {
-  return await authorizeTemplatePublicationImage(input, apiInput) ?? {status: "existing-policy"};
+  if (typeof authorizeTemplatePublicationImage === "function") {
+    const decision = await authorizeTemplatePublicationImage(input, {
+      registry: {admissionPolicyRef: ${JSON.stringify(admissionPolicyRef)}},
+      templates: ${JSON.stringify([
+				{
+					templateId,
+					imageDigest: targetImageDigest,
+					imageReference,
+					configurationRevision: catalogRevision,
+				},
+				{
+					templateId: "codex",
+					imageDigest: stagedImageDigest,
+					imageReference: stagedImageReference,
+					configurationRevision: "revision-v3",
+				},
+			])},
+    });
+    if (decision !== null) return decision;
+  }
+  return {status: "existing-policy"};
 }
 `),
 			"template-validation-pi.json": b64(
@@ -193,6 +197,32 @@ test("automatic publication preserves the ACS network policy and binds its mount
 			.update(readFileSync(active.files["configuration.mjs"]))
 			.digest("hex"),
 	);
+});
+
+test("the full publication render uses the Worker companion pinned by v0.1.13 and c02c preflight", async (t) => {
+	const companion = "template-publication.mjs";
+	const source = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	).replace("policy: {", "policy: { runtimeAuth: {},");
+	const pending = publicationNetworkInputs(t, false, "", source);
+	const full = publicationNetworkInputs(t, true, "", source);
+	assert.equal(full.files[imageAuthorizationFile], undefined);
+	assert.equal(pending.files[companion], undefined);
+	assert.deepEqual(
+		(await full.derive()).config,
+		(await pending.derive()).config,
+	);
+	assert.equal(
+		createHash("sha256")
+			.update(readFileSync(full.files[companion]))
+			.digest("hex"),
+		"6174bf2ef0ae3fd1a9453d8c7342f2cffca25b0ff63b66c8c3d5105a82cf4aa5",
+	);
+	const changed =
+		readFileSync(full.files[companion], "utf8") + "\n// changed bytes\n";
+	writeFileSync(full.files[companion], changed);
+	full.secret.data[companion] = b64(changed);
+	await assert.rejects(full.derive(), /WORKER_CONFIGURATION_UNVERIFIABLE/);
 });
 
 test("ACS network preflight rejects a missing, modified or mis-mounted publication companion", async (t) => {
@@ -436,6 +466,7 @@ test("v0.1.7 config-only preparation mounts the legacy API on exact pending IDs 
 		/"claude":"claude-next".*"pi":"pi-next"/,
 	);
 	assert.ok(api.files["template-publication-bootstrap.mjs"]);
+	assert.equal(api.files[imageAuthorizationFile], undefined);
 	assert.doesNotMatch(
 		Buffer.from(api.files["configuration.mjs"], "base64").toString(),
 		/export const automaticTemplatePublication/,
@@ -652,6 +683,10 @@ test("rendered API and Worker modules use the release-pinned binding and signed 
 		const files = objects.find(
 			(o) => o.kind === "Secret" && o.metadata.name === configSecret,
 		).data;
+		assert.equal(
+			Object.hasOwn(files, imageAuthorizationFile),
+			component === "api",
+		);
 		const app = join(dir, component, "app");
 		const moduleDir = join(app, component === "api" ? "deployment" : "dist");
 		mkdirSync(moduleDir, { recursive: true });
