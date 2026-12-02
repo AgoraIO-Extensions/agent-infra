@@ -1,0 +1,332 @@
+#!/usr/bin/env node
+// Read-only diagnosis of why a pull request is not merging. One GraphQL query
+// plus one compare call; results are cached briefly in the local state
+// directory so parallel sessions do not repeat the same reads.
+
+import { execFileSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { stateDir } from "./state.mjs";
+
+export const PR_AGENT_LOGINS = new Set(["github-actions"]);
+const QUEUE_ALERT_MINUTES = 15;
+
+const QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
+branchProtectionRules(first:20){nodes{pattern requiresApprovingReviews requiredApprovingReviewCount requiresConversationResolution requiresStrictStatusChecks requiredStatusCheckContexts}}
+pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName
+autoMergeRequest{enabledAt mergeMethod}
+commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
+... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{name}}}}
+... on StatusContext{context state targetUrl createdAt}}}}}}}
+reviewThreads(first:100){nodes{isResolved isOutdated path comments(first:1){nodes{author{login __typename} url}}}}}}}`;
+
+const FAILED = new Set([
+	"FAILURE",
+	"TIMED_OUT",
+	"CANCELLED",
+	"ACTION_REQUIRED",
+	"STARTUP_FAILURE",
+	"STALE",
+	"ERROR",
+]);
+
+function minutesSince(iso, now) {
+	const time = Date.parse(iso ?? "");
+	return Number.isFinite(time)
+		? Math.round((now.getTime() - time) / 60_000)
+		: null;
+}
+
+function protectionFor(rules, base) {
+	const toPattern = (value) =>
+		value.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+	return (
+		rules.find((rule) =>
+			new RegExp(`^${toPattern(rule.pattern)}$`).test(base),
+		) ?? null
+	);
+}
+
+function checkView(check) {
+	const run = check.__typename === "CheckRun";
+	return {
+		name: run ? check.name : check.context,
+		status: run ? check.status : check.state,
+		conclusion: run ? check.conclusion : check.state,
+		url: check.detailsUrl ?? check.targetUrl ?? "",
+		createdAt:
+			check.checkSuite?.workflowRun?.createdAt ??
+			check.createdAt ??
+			check.startedAt ??
+			"",
+		completed: run ? check.status === "COMPLETED" : check.state !== "PENDING",
+	};
+}
+
+// Keep only the newest result per check name: reruns leave older results in the rollup.
+export function latestChecks(contexts) {
+	const byName = new Map();
+	for (const view of contexts.map(checkView)) {
+		const previous = byName.get(view.name);
+		if (
+			!previous ||
+			(Date.parse(view.createdAt) || 0) >= (Date.parse(previous.createdAt) || 0)
+		)
+			byName.set(view.name, view);
+	}
+	return [...byName.values()];
+}
+
+// diagnose() turns the raw reads into blockers. Each blocker names who acts
+// next: implementer, reviewer, releaser, user, or github (nothing to do).
+export function diagnose(
+	{ repository, pullRequest, behindBy = 0 },
+	now = new Date(),
+) {
+	const pr = pullRequest;
+	const blockers = [];
+	const add = (kind, detail, owner, next) =>
+		blockers.push({ kind, detail, owner, next });
+	if (pr.state !== "OPEN") {
+		return {
+			number: pr.number,
+			state: pr.state,
+			mergeState: pr.mergeStateStatus,
+			blockers,
+			summary: `PR 已是 ${pr.state}，无需处理。`,
+		};
+	}
+	const rule = protectionFor(
+		repository.branchProtectionRules.nodes,
+		pr.baseRefName,
+	);
+	if (pr.isDraft)
+		add(
+			"draft",
+			"PR 仍是 Draft；Draft 只表示代码未完成。",
+			"implementer",
+			"代码写完后执行 `gh pr ready`；等待现场验收请改用 Refs 并转为非 Draft。",
+		);
+	if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
+		add(
+			"conflict",
+			`与 ${pr.baseRefName} 有冲突。`,
+			"implementer",
+			`\`git merge origin/${pr.baseRefName}\` 解决冲突后普通推送。`,
+		);
+	} else if (pr.mergeStateStatus === "BEHIND" || behindBy > 20) {
+		add(
+			"behind",
+			`落后 ${pr.baseRefName} ${behindBy} 个提交。`,
+			"implementer",
+			`\`git merge origin/${pr.baseRefName}\` 后普通推送。`,
+		);
+	}
+	const commit = pr.commits.nodes[0]?.commit;
+	const checks = latestChecks(commit?.statusCheckRollup?.contexts?.nodes ?? []);
+	const failed = checks.filter((check) => FAILED.has(check.conclusion));
+	if (failed.length > 0) {
+		const first = failed.find((check) => check.url)?.url;
+		add(
+			"check-failed",
+			`${failed.length} 个检查未通过：${failed.map((check) => `${check.name}（${check.conclusion}）`).join("、")}。${first ? ` 日志：${first}` : ""}`,
+			"implementer",
+			"读失败 job 的日志并修复；全部为 CANCELLED 且没有新提交时，重跑一次即可。",
+		);
+	}
+	const queued = checks
+		.filter((check) =>
+			["QUEUED", "PENDING", "WAITING", "REQUESTED"].includes(check.status),
+		)
+		.map((check) => ({ ...check, waited: minutesSince(check.createdAt, now) }))
+		.filter(
+			(check) => check.waited !== null && check.waited >= QUEUE_ALERT_MINUTES,
+		);
+	if (queued.length > 0) {
+		add(
+			"runner-queue",
+			`${queued.length} 个检查排队超过 ${QUEUE_ALERT_MINUTES} 分钟（最长 ${Math.max(...queued.map((check) => check.waited))} 分钟）。`,
+			"user",
+			"runner 容量不足，登记全局卡点 `runner`，不要反复重跑。",
+		);
+	}
+	const running = checks.some((check) => !check.completed);
+	const names = new Set(checks.map((check) => check.name));
+	const missing = (rule?.requiredStatusCheckContexts ?? []).filter(
+		(name) => !names.has(name),
+	);
+	if (running && queued.length === 0) {
+		add(
+			"checks-running",
+			"检查仍在运行。",
+			"github",
+			"不在会话里等待；记下「等待 CI」后交回主会话。",
+		);
+	} else if (!running && missing.length > 0 && failed.length === 0) {
+		add(
+			"required-missing",
+			`必需检查 ${missing.join("、")} 没有出现在当前 head 上。`,
+			"implementer",
+			"推送新提交或重跑 CI，让必需检查在当前 head 上运行。",
+		);
+	}
+	const open = pr.reviewThreads.nodes.filter((thread) => !thread.isResolved);
+	const fromAgent = open.filter((thread) =>
+		PR_AGENT_LOGINS.has(thread.comments.nodes[0]?.author?.login),
+	);
+	const fromOthers = open.length - fromAgent.length;
+	if (fromAgent.length > 0)
+		add(
+			"pr-agent-threads",
+			`${fromAgent.length} 条 PR-Agent 讨论未解决。`,
+			"reviewer",
+			"逐条处理：值得改的退回实现，不改的回复理由后标为已解决。",
+		);
+	if (fromOthers > 0)
+		add(
+			"threads",
+			`${fromOthers} 条其他作者的讨论未解决。`,
+			"user",
+			"由人处理这些讨论。",
+		);
+	if (rule?.requiresApprovingReviews) {
+		add(
+			"approval-required",
+			`分支保护要求 ${rule.requiredApprovingReviewCount ?? 1} 个批准，与「不需要人工审批」的约定矛盾。`,
+			"user",
+			"确认分支保护设置；不要停下来等待批准。",
+		);
+	}
+	if (
+		!pr.isDraft &&
+		!pr.autoMergeRequest &&
+		blockers.every((item) => item.kind === "checks-running")
+	) {
+		add(
+			"auto-merge",
+			"尚未登记自动合入。",
+			"reviewer",
+			"评审 PASS 后执行 `gh pr merge --auto --squash --match-head-commit <head>`。",
+		);
+	}
+	const actionable = blockers.filter((item) => item.owner !== "github");
+	const summary =
+		actionable.length === 0
+			? pr.autoMergeRequest
+				? "没有阻塞项，已登记自动合入，GitHub 会在门禁通过后合入。"
+				: "没有阻塞项。"
+			: actionable
+					.map(
+						(item) =>
+							`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`,
+					)
+					.join("\n");
+	return {
+		number: pr.number,
+		head: commit?.oid ?? pr.headRefOid,
+		mergeState: pr.mergeStateStatus,
+		autoMerge: Boolean(pr.autoMergeRequest),
+		requiresApproval: Boolean(rule?.requiresApprovingReviews),
+		blockers,
+		summary,
+	};
+}
+
+function gh(args) {
+	return JSON.parse(
+		execFileSync("gh", args, {
+			encoding: "utf8",
+			timeout: 60_000,
+			maxBuffer: 16 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		}),
+	);
+}
+
+export function readPullRequest(
+	repository,
+	number,
+	{ api = gh, dir = stateDir(), ttlSeconds = 60, now = new Date() } = {},
+) {
+	const [owner, name] = repository.split("/");
+	const cache = join(dir, "cache", `pr-${owner}-${name}-${number}.json`);
+	if (
+		existsSync(cache) &&
+		now.getTime() - statSync(cache).mtimeMs < ttlSeconds * 1000
+	) {
+		return JSON.parse(readFileSync(cache, "utf8"));
+	}
+	const data = api([
+		"api",
+		"graphql",
+		"-f",
+		`query=${QUERY}`,
+		"-F",
+		`owner=${owner}`,
+		"-F",
+		`name=${name}`,
+		"-F",
+		`number=${number}`,
+	]).data;
+	const pr = data.repository.pullRequest;
+	let behindBy = 0;
+	if (pr.state === "OPEN") {
+		behindBy =
+			api([
+				"api",
+				`repos/${repository}/compare/${pr.baseRefName}...${pr.headRefOid}`,
+				"--jq",
+				"{behind_by}",
+			]).behind_by ?? 0;
+	}
+	const result = { repository: data.repository, pullRequest: pr, behindBy };
+	mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
+	const temp = `${cache}.${process.pid}.tmp`;
+	writeFileSync(temp, JSON.stringify(result), { mode: 0o600 });
+	renameSync(temp, cache);
+	return result;
+}
+
+export function main(argv = process.argv.slice(2), out = console.log) {
+	const args = [...argv];
+	const json = args.includes("--json");
+	const repoIndex = args.indexOf("--repo");
+	const repository =
+		repoIndex >= 0 ? args[repoIndex + 1] : "AgoraIO-Extensions/agent-infra";
+	const number = Number(
+		String(args.find((value) => /^#?\d+$/.test(value)) ?? "").replace("#", ""),
+	);
+	if (!Number.isSafeInteger(number) || number < 1) {
+		out(
+			"用法：node scripts/dev-agents/pr-blockers.mjs <PR 编号> [--repo owner/name] [--json]",
+		);
+		return 1;
+	}
+	const result = diagnose(readPullRequest(repository, number));
+	out(
+		json
+			? JSON.stringify(result, null, 2)
+			: `PR #${result.number}（${result.mergeState}）\n${result.summary}`,
+	);
+	return 0;
+}
+
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+	try {
+		process.exitCode = main();
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exitCode = 1;
+	}
+}
