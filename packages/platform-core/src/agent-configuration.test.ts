@@ -3445,6 +3445,7 @@ describe("Agent configuration replaces the model set together with the default K
 					({ catalogRevision: "catalog_3", ...selection }) as never,
 			},
 			defaultRelayKey: {
+				confirmUsage: async () => "authorized",
 				current: async () => transaction.snapshot().keyVersion ?? null,
 				currentIdentity: async () => ({
 					userId: "owner_01",

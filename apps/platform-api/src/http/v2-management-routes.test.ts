@@ -155,7 +155,6 @@ function createApp(
 				}),
 			})
 		: new Hono();
-	const validateDefaultRelayKey = vi.fn().mockResolvedValue("valid");
 	const submit = vi.fn().mockResolvedValue({});
 	const executeManagementCommand = vi.fn().mockResolvedValue({
 		outcome: "accepted",
@@ -228,7 +227,6 @@ function createApp(
 		query: { listApplications, getApplication, listAgents, getAgent },
 		allocateApplicationIds,
 		prepareSecretReplacements: vi.fn().mockResolvedValue({ secrets: [] }),
-		validateDefaultRelayKey,
 		enforceDefaultRelayKey: true,
 		readApplicationProjection,
 		readAgentProjection,
@@ -237,7 +235,6 @@ function createApp(
 	return {
 		app,
 		submit,
-		validateDefaultRelayKey,
 		revise,
 		executeManagementCommand,
 		listAgents,
@@ -1878,7 +1875,11 @@ describe("application model candidate preview (#3146)", () => {
 			`https://platform.test/api/v2/agent-applications/model-candidates${query}`,
 			{
 				method: "POST",
-				headers: { "Content-Type": "application/json", ...headers },
+				headers: {
+					"Content-Type": "application/json",
+					"Idempotency-Key": "web-preview",
+					...headers,
+				},
 				body: JSON.stringify({ ...body, ...extra }),
 			},
 		);
@@ -1889,12 +1890,14 @@ describe("application model candidate preview (#3146)", () => {
 		expect(response.status).toBe(200);
 		expect(response.headers.get("cache-control")).toBe("no-store");
 		expect(await response.json()).toEqual({ schemaVersion: 2, candidates });
-		expect(preview.mock.calls[0]?.[0]).toMatchObject(body);
+		expect(preview.mock.calls[0]?.[0]).toMatchObject({
+			...body,
+			agentId: "agent-1",
+		});
 		expect(preview.mock.calls[0]?.[1]).toMatchObject({
 			userId: identity.userId,
 		});
 		expect(f.submit).not.toHaveBeenCalled();
-		expect(f.validateDefaultRelayKey).not.toHaveBeenCalled();
 	});
 	it.each([
 		["invalid_command", 400, "INVALID_REQUEST"],
@@ -1912,7 +1915,6 @@ describe("application model candidate preview (#3146)", () => {
 		expect(JSON.parse(responseText)).toMatchObject({ code });
 		expect(responseText).not.toContain(body.defaultRelayKey);
 		expect(preview).toHaveBeenCalledOnce();
-		expect(f.validateDefaultRelayKey).not.toHaveBeenCalled();
 		expect(f.submit).not.toHaveBeenCalled();
 	});
 	it("rejects unauthenticated access, identity overrides, bearer material and query keys", async () => {
@@ -1920,6 +1922,8 @@ describe("application model candidate preview (#3146)", () => {
 		const f = createApp({ applicationModelCandidates: preview });
 		for (const input of [
 			request({ userId: "other-user" }),
+			request({ agentId: "other-agent" }),
+			request({}, { "Idempotency-Key": "" }),
 			request({}, { Authorization: "Bearer synthetic" }),
 			request({}, {}, "?key=synthetic"),
 		]) {

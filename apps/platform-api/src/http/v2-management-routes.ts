@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
 	AgentApiLifecycleAcceptedResponseV1Schema,
@@ -57,6 +56,7 @@ import {
 	HttpProtocolError,
 	parseIdempotencyKey,
 	parseJson,
+	parseOptionalIdempotencyKey,
 	parsePageQuery,
 	type RequestMetadata,
 	requestMetadata,
@@ -162,9 +162,6 @@ export interface ManagementRouteDependencies {
 	readonly prepareSecretReplacements: (
 		input: SecretPreparationInput,
 	) => Promise<SecretPreparationResult>;
-	readonly validateDefaultRelayKey?: (
-		keyValue: string,
-	) => Promise<"valid" | "invalid" | "unavailable">;
 	readonly enforceDefaultRelayKey?: boolean;
 	readonly readApplicationProjection: (
 		input: ProjectionInput<AgentManagementApplicationProjectionV1>,
@@ -801,9 +798,23 @@ export function registerV2ManagementRoutes(
 			);
 			if (!dependencies.applicationModelCandidates)
 				fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			const idempotencyKey = parseOptionalIdempotencyKey(
+				request,
+				metadata.traceId,
+			);
+			if (!idempotencyKey) fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			let agentId: string;
+			try {
+				({ agentId } = await dependencies.allocateApplicationIds({
+					identity,
+					idempotencyKey,
+				}));
+			} catch {
+				fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			}
 			const result = await dependencies.applicationModelCandidates(
 				{
-					agentId: randomUUID(),
+					agentId,
 					...metadata,
 					templateId: body.templateId,
 					defaultRelayKey: body.defaultRelayKey,
@@ -855,16 +866,6 @@ export function registerV2ManagementRoutes(
 				});
 			} catch {
 				fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
-			}
-			if (body.defaultRelayKey !== undefined) {
-				if (!dependencies.validateDefaultRelayKey)
-					fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
-				const validity = await dependencies.validateDefaultRelayKey(
-					body.defaultRelayKey,
-				);
-				if (validity === "invalid") fail("INVALID_REQUEST", metadata.traceId);
-				if (validity === "unavailable")
-					fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
 			}
 			const prepared = await prepareApplicationInput(
 				dependencies,

@@ -126,6 +126,7 @@ describe("platform-core package surface", () => {
 			"cleanupUnactivatedSecretCandidateV1",
 			"compileWorkloadEgressRulesV1",
 			"composeWecomProgressTextV1",
+			"confirmAgentDefaultRelayKeyUsage",
 			"connectionConsumerDisableOperationV1",
 			"connectionConsumerRegistrationOperationV1",
 			"connectionInstallationCallbackLeaseMs",

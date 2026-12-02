@@ -47,7 +47,6 @@ import type {
 } from "./http/conversation-routes.js";
 import type { DirectoryRouteDependencies } from "./http/directory-routes.js";
 import type { IdentityAdapter } from "./http/identity.js";
-import { recordRelayStage } from "./model-admission-observation.js";
 import { createPersonalRelayKeyValidatorV1 } from "./relay-key-validation.js";
 import type { RuntimeNativeMetadataRequestRegistryV1 } from "./runtime-native-metadata-current.js";
 import {
@@ -175,6 +174,10 @@ export interface ProductionPlatformApiInputV1
 			Parameters<typeof createAgentDefaultRelayKeyCandidatesV1>[0],
 			"templateBindings"
 		>;
+	/** Deployment-trusted Relay Adapter confirmation for Agent payer use rights. */
+	readonly confirmAgentDefaultRelayKeyUsage?: NonNullable<
+		PlatformApiAssemblyInput["agentDefaultRelayKeys"]
+	>["confirmUsage"];
 	/** Approved fixed billing profile and deployment-owned CA/TLS transport only. */
 	readonly personalRelayKeyValidation?: Parameters<
 		typeof createPersonalRelayKeyValidatorV1
@@ -758,6 +761,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 			...(relayKeyEncryptor && apiCandidates && apiVerify
 				? {
 						defaultRelayKey: {
+							confirmUsage: input.confirmAgentDefaultRelayKeyUsage,
 							candidates: apiCandidates,
 							verify: apiVerify,
 							encrypt: (binding, plaintext) =>
@@ -781,17 +785,10 @@ export function createProductionPlatformApiAssemblyInputV1(
 						return names(model);
 					},
 				}),
-		...(input.personalRelayKeyValidation
-			? {
-					validateDefaultRelayKey: createPersonalRelayKeyValidatorV1({
-						...input.personalRelayKeyValidation,
-						observe: recordRelayStage,
-					}),
-				}
-			: {}),
 		...(personalRelayKeys && relayKeyEncryptor && deploymentDefaultRelayKey
 			? {
 					agentDefaultRelayKeys: {
+						confirmUsage: input.confirmAgentDefaultRelayKeyUsage,
 						currentIdentity: personalRelayKeys.currentIdentity,
 						encrypt: (
 							binding: AgentDefaultRelayKeyBindingV1,

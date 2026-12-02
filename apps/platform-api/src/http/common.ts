@@ -47,6 +47,12 @@ const protocolErrors = {
 		"Relay 拒绝了模型验证请求（上游 HTTP 403）。请检查默认 Relay Key 的模型调用权限。",
 		false,
 	],
+	RELAY_SUBJECT_DENIED: [
+		403,
+		"PROVIDER_REJECTED",
+		"该 Agent 未获准将此 Relay Key 用于默认付费。请检查供应方授权。",
+		false,
+	],
 	RELAY_CODEX_CLIENT_REQUIRED: [
 		403,
 		"PROVIDER_REJECTED",
@@ -183,6 +189,7 @@ const protocolErrors = {
 		| "VERSION_RETIRED"
 		| "RELAY_KEY_REJECTED"
 		| "RELAY_ACCESS_DENIED"
+		| "RELAY_SUBJECT_DENIED"
 		| "RELAY_CODEX_CLIENT_REQUIRED"
 		| "CODEX_MODEL_PROFILE_UNSUPPORTED"
 		| "PLATFORM_IDENTITY_ENTRY_UNAVAILABLE"
@@ -253,6 +260,17 @@ export function parseIdempotencyKey(request: Request, traceId: string): string {
 	const parsed = IdempotencyKeyV1Schema.safeParse(
 		request.headers.get("Idempotency-Key"),
 	);
+	if (!parsed.success) throw new HttpProtocolError("INVALID_REQUEST", traceId);
+	return parsed.data;
+}
+
+export function parseOptionalIdempotencyKey(
+	request: Request,
+	traceId: string,
+): string | undefined {
+	const value = request.headers.get("Idempotency-Key");
+	if (value === null) return undefined;
+	const parsed = IdempotencyKeyV1Schema.safeParse(value);
 	if (!parsed.success) throw new HttpProtocolError("INVALID_REQUEST", traceId);
 	return parsed.data;
 }

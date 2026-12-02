@@ -2170,6 +2170,7 @@ describe("production API creation with user and application Tokens", () => {
 		verify.mockReset().mockResolvedValue(undefined);
 		fixture.input = {
 			...fixture.input,
+			confirmAgentDefaultRelayKeyUsage: async () => "authorized",
 			agentApiCreation: {
 				allowedPrincipals: [
 					{ kind: "application", id: "alice" },
@@ -2512,18 +2513,24 @@ describe("production API creation with user and application Tokens", () => {
 			await openApi(options.output);
 			return relayFetch;
 		}
-		function preview(authenticated = true) {
+		function preview(
+			authenticated = true,
+			key = "web-submit-relay",
+			keyValue = apiBody.defaultRelayKey,
+			user: "alice" | "bob" = "alice",
+		) {
 			return fetch(`${origin}/api/v2/agent-applications/model-candidates`, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
+					"Idempotency-Key": key,
 					...(authenticated
-						? { cookie: `synthetic-session=${sessionKeys.alice}` }
+						? { cookie: `synthetic-session=${sessionKeys[user]}` }
 						: {}),
 				},
 				body: JSON.stringify({
 					templateId: "codex",
-					defaultRelayKey: apiBody.defaultRelayKey,
+					defaultRelayKey: keyValue,
 				}),
 			});
 		}
@@ -2564,6 +2571,57 @@ describe("production API creation with user and application Tokens", () => {
 			};
 		}
 		const stage = (name: string) => `model.admission.${name}`;
+
+		it("binds the candidate preview to its authenticated creation ID and exact Key", async () => {
+			const confirmUsage =
+				vi.fn<
+					NonNullable<
+						ProductionPlatformApiInputV1["confirmAgentDefaultRelayKeyUsage"]
+					>
+				>();
+			confirmUsage.mockImplementation(async ({ keyValue }) =>
+				keyValue === apiBody.defaultRelayKey ? "authorized" : "denied",
+			);
+			fixture.input = {
+				...fixture.input,
+				confirmAgentDefaultRelayKeyUsage: confirmUsage,
+			};
+			const relayFetch = await openWithDeploymentPolicy(200);
+			expect((await preview()).status).toBe(200);
+			expect((await preview()).status).toBe(200);
+			expect((await preview(true, "other-creation")).status).toBe(200);
+			expect(
+				(
+					await preview(
+						true,
+						"web-submit-relay",
+						apiBody.defaultRelayKey,
+						"bob",
+					)
+				).status,
+			).toBe(200);
+			const subjects = confirmUsage.mock.calls.map(
+				([input]) => input.subjectId,
+			);
+			expect(subjects[0]).toBe(subjects[1]);
+			expect(new Set([subjects[0], subjects[2], subjects[3]]).size).toBe(3);
+			relayFetch.mockClear();
+			const otherKey = "controlled-other-payer-key";
+			const denied = await preview(true, "web-submit-relay", otherKey);
+			expect(denied.status).toBe(403);
+			expect(confirmUsage).toHaveBeenLastCalledWith(
+				{
+					purpose: "agent-default",
+					subjectId: subjects[0],
+					keyValue: otherKey,
+				},
+				expect.any(AbortSignal),
+			);
+			expect(relayFetch).not.toHaveBeenCalled();
+			expect(await effects()).toEqual([
+				{ agents: 0, grants: 0, secrets: 0, keys: 0, outbox: 0 },
+			]);
+		});
 
 		it("lists candidates with one billing and zero probes and rechecks on API creation", async () => {
 			const logs = captureLogs();
@@ -3101,6 +3159,11 @@ describe("production API creation with user and application Tokens", () => {
 		it.each([200, 403])(
 			"submits a Web model outside the old allowlist and reports Relay HTTP %i",
 			async (status) => {
+				const confirmUsage = vi.fn(async () => "authorized" as const);
+				fixture.input = {
+					...fixture.input,
+					confirmAgentDefaultRelayKeyUsage: confirmUsage,
+				};
 				const logs = captureLogs();
 				await openWithDeploymentPolicy(200, undefined, status, {
 					output: logs.output,
@@ -3112,31 +3175,49 @@ describe("production API creation with user and application Tokens", () => {
 						expect.objectContaining({ modelId: "model-from-relay" }),
 					]),
 				});
-				const response = await request(
-					"/api/v2/agent-applications",
-					"alice",
-					{
-						...applicationBody,
-						defaultRelayKey: apiBody.defaultRelayKey,
-						modelConfiguration: {
-							...applicationBody.modelConfiguration,
-							options: [
-								{
-									optionId: "option-a",
-									endpointId: "endpoint-a",
-									modelId: "model-from-relay",
-									reasoningLevels: ["medium"],
-								},
-							],
-						},
+				const body = {
+					...applicationBody,
+					defaultRelayKey: apiBody.defaultRelayKey,
+					modelConfiguration: {
+						...applicationBody.modelConfiguration,
+						options: [
+							{
+								optionId: "option-a",
+								endpointId: "endpoint-a",
+								modelId: "model-from-relay",
+								reasoningLevels: ["medium"],
+							},
+						],
 					},
-					"web-submit-relay",
-				);
+				};
+				const submit = () =>
+					request(
+						"/api/v2/agent-applications",
+						"alice",
+						body,
+						"web-submit-relay",
+					);
+				const response = await submit();
 				const result = await json(response, status === 200 ? 201 : 403);
 				expect(JSON.stringify(result)).not.toContain("relay-response-canary");
 				expect(JSON.stringify(result)).not.toContain(apiBody.defaultRelayKey);
 				if (status === 200) {
 					const application = AgentApplicationProjectionV2Schema.parse(result);
+					expect(await json(await submit(), 201)).toMatchObject({
+						applicationId: application.applicationId,
+						agentId: application.agentId,
+					});
+					expect(confirmUsage).toHaveBeenCalledTimes(2);
+					for (const call of [1, 2])
+						expect(confirmUsage).toHaveBeenNthCalledWith(
+							call,
+							{
+								purpose: "agent-default",
+								subjectId: application.agentId,
+								keyValue: apiBody.defaultRelayKey,
+							},
+							expect.any(AbortSignal),
+						);
 					const readback = await request(
 						`/api/v2/agent-applications/${application.applicationId}`,
 						"alice",
