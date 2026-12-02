@@ -1540,7 +1540,10 @@ test("a selected App that predates the publication companion is rejected before 
 		1,
 	);
 	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
-	assert.equal(h.calls().some((call) => call.includes("prod deploy")), false);
+	assert.equal(
+		h.calls().some((call) => call.includes("prod deploy")),
+		false,
+	);
 });
 
 test("deployment supplies only the optional evidence held by its protected input", (t) => {

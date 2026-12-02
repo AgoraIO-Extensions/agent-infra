@@ -2421,6 +2421,11 @@ else process.exit(1);`,
 		JSON.parse(verify(0, true, { TEST_WRONG_DIGEST: "1" }).stderr).code,
 		"WORKER_CONFIGURATION_UNVERIFIABLE",
 	);
+	await writeFile(paths[0].chart, manifest(old, rendered, published));
+	assert.equal(
+		JSON.parse(verify(0, true).stderr).code,
+		"WORKER_CONFIGURATION_UNVERIFIABLE",
+	);
 	for (const code of [null, olderCompanion + "\n// changed bytes\n"]) {
 		await writeFile(paths[0].chart, manifest(old, rendered, code));
 		assert.equal(
