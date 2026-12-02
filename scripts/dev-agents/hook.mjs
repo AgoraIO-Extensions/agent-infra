@@ -70,18 +70,50 @@ export function fetchMain(
 	return false;
 }
 
-export function uncheckedAcceptanceCriteria(issueBody = "") {
-	return String(issueBody)
-		.split("\n")
-		.filter((line) => /^\s*- \[ \] \*\*AC-\d+/.test(line)).length;
+function withoutFencesAndComments(text) {
+	return String(text)
+		.replace(/```[\s\S]*?```/g, "")
+		.replace(/<!--[\s\S]*?-->/g, "");
+}
+
+function pullRequestAcceptanceStatus(pullRequestBody) {
+	const status = new Map();
+	for (const line of withoutFencesAndComments(pullRequestBody).split("\n")) {
+		const cells = /^\s*\|([^|]*)\|([^|]*)\|/.exec(line);
+		if (!cells) continue;
+		const value = cells[2].replace(/[`*]/g, "").trim().toLowerCase();
+		for (const [, id] of cells[1].matchAll(/\bAC-(\d+)\b/g))
+			status.set(Number(id), value);
+	}
+	return status;
+}
+
+// Closes is allowed when every AC in the Issue body is either marked `pass` in
+// the PR body's acceptance table or, without a row there, already ticked in the
+// Issue by an earlier delivery.
+export function acceptanceCriteriaNotPassed(
+	issueBody = "",
+	pullRequestBody = "",
+) {
+	const status = pullRequestAcceptanceStatus(pullRequestBody);
+	const missing = [];
+	for (const line of String(issueBody).split("\n")) {
+		const match = /^\s*- \[([ xX])\] \*\*AC-(\d+)/.exec(line);
+		if (!match) continue;
+		const id = Number(match[2]);
+		const passed = status.has(id)
+			? status.get(id) === "pass"
+			: match[1] !== " ";
+		if (!passed) missing.push(`AC-${id}`);
+	}
+	return missing;
 }
 
 function closesIssue(body, number) {
-	const withoutFences = String(body).replace(/```[\s\S]*?```/g, "");
 	return new RegExp(
 		`^\\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`,
 		"im",
-	).test(withoutFences);
+	).test(withoutFencesAndComments(body));
 }
 
 export async function checkPullRequestCreate(
@@ -154,9 +186,9 @@ export async function checkPullRequestCreate(
 	});
 	if (!gate.ok) return `PR 正文未通过 Issue Gate 规则：${gate.description}`;
 	if (closesIssue(body, numbers[0])) {
-		const open = uncheckedAcceptanceCriteria(issue?.body);
-		if (open > 0)
-			return `主 Issue #${numbers[0]} 还有 ${open} 条 AC 未勾选：部分交付请写 \`Refs #${numbers[0]}\`。`;
+		const missing = acceptanceCriteriaNotPassed(issue?.body, body);
+		if (missing.length > 0)
+			return `主 Issue #${numbers[0]} 的 ${missing.join("、")} 在 PR 正文验收表中不是 pass（没有该行时看 Issue 是否已勾选）：补齐证据并标为 pass，或改写 \`Refs #${numbers[0]}\`。`;
 	}
 	return null;
 }

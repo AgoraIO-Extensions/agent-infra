@@ -70,7 +70,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 登记后在 Codex 中用 `/hooks` 确认一次。入口只处理 origin 为本仓库的 checkout，内部出错时放行：
 
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
-  检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。
+  检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。写 `Closes #N` 时，主 Issue
+  的每条 AC 都要在正文验收表中标为 `pass`；表中没有的 AC 须已在 Issue 中勾选。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
