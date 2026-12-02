@@ -654,17 +654,16 @@ it.each(["current", "foreign", "empty", "expired"])(
 			});
 			const result = session.prompt(scenario);
 			await delivered.promise;
-			expect(update.mock.calls).toEqual([
-				[
-					{
-						sessionId: session.nativeId,
-						update: {
-							sessionUpdate: "agent_message_chunk",
-							content: { type: "text", text: "" },
-						},
+			expect(update).toHaveBeenCalledExactlyOnceWith(
+				{
+					sessionId: session.nativeId,
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "" },
 					},
-				],
-			]);
+				},
+				{ wall: expect.any(Number), monotonic: 0 },
+			);
 			await vi.advanceTimersByTimeAsync(30_000);
 			vi.useRealTimers();
 			if (scenario === "current") await session.cancel();
