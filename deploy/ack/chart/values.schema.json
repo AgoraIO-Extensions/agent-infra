@@ -28,6 +28,11 @@
         "publicationIds": {
           "type": "object", "propertyNames": {"enum": ["claude", "codex", "opencode", "pi"]},
           "additionalProperties": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._~-]+$"}
+        },
+        "successorOf": {
+          "description": "Original publication IDs for guarded same-target v0.1.13 successors.",
+          "type": "object", "minProperties": 1, "propertyNames": {"enum": ["claude", "codex", "opencode", "pi"]},
+          "additionalProperties": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._~-]+$", "not": {"enum": [".", ".."]}}
         }
       },
       "if": {"properties": {"enabled": {"const": true}}},
