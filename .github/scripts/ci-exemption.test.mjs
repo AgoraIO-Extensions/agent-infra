@@ -380,9 +380,10 @@ test("overflow leaves saturated hosted runners for ECI unless ECI has a backlog 
   const hosted = ["ubuntu-24.04"];
   const eci = ["ack-eci"];
   for (const [name, api, linux, reason] of [
-    ["a hosted job waits over 60 seconds", pressureApi([job(hosted, "queued", 90), job(hosted, "in_progress", 600)]), "ack-eci", "hosted runners saturated"],
-    ["12 hosted jobs are active", pressureApi(Array.from({ length: 8 }, () => job(hosted, "in_progress", 300)), Array.from({ length: 4 }, () => job(hosted, "queued", 10))), "ack-eci", "hosted runners saturated"],
-    ["11 hosted jobs, none waiting", pressureApi([...Array.from({ length: 10 }, () => job(hosted, "in_progress", 300)), job(["ubuntu-24.04-arm"], "queued", 20)], [job(hosted, "completed", 900)]), "ubuntu-24.04", "hosted runners available"],
+    ["a hosted job waits over 3 minutes", pressureApi([job(hosted, "queued", 200), job(hosted, "in_progress", 600)]), "ack-eci", "hosted runners saturated"],
+    ["hosted jobs wait under 3 minutes", pressureApi([job(hosted, "queued", 150), job(hosted, "in_progress", 600)]), "ubuntu-24.04", "hosted runners available"],
+    ["20 hosted jobs are active", pressureApi(Array.from({ length: 16 }, () => job(hosted, "in_progress", 300)), Array.from({ length: 4 }, () => job(hosted, "queued", 10))), "ack-eci", "hosted runners saturated"],
+    ["19 hosted jobs, none waiting long", pressureApi([...Array.from({ length: 18 }, () => job(hosted, "in_progress", 300)), job(["ubuntu-24.04-arm"], "queued", 120)], [job(hosted, "completed", 900)]), "ubuntu-24.04", "hosted runners available"],
     ["ECI is backed up", pressureApi([job(hosted, "queued", 300)], [job(eci, "queued", 200)]), "ubuntu-24.04", "ECI has a backlog"],
     ["ECI jobs just queued", pressureApi([job(hosted, "queued", 300)], [job(eci, "queued", 30), job(eci, "in_progress", 600)]), "ack-eci", "hosted runners saturated"],
     ["the selecting run's own jobs", pressureApi([], [], [job(hosted, "queued", 900)]), "ubuntu-24.04", "hosted runners available"],

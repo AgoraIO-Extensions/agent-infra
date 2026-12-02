@@ -152,9 +152,11 @@ main push、独立 Connection E2E 和现场验收各自执行原有检查。
 `ci:self-hosted` 时，系统对当前 head 的 CI 重新调度，并读取实时标签；带该标签的 PR 始终使用 ECI。
 Fork PR 使用托管 runner。
 
-`overflow` 的判定读取本仓库最近 15 个进行中或排队运行的 job：有托管 job 排队超过 60 秒，或托管 job 进行中与
-排队合计不少于 12 个，视为饱和（组织为 GitHub Free，托管 runner 全组织最多 20 个 job 并发，一次 CI 在托管
-runner 上最多同时占 8 个）；有 ECI job 排队超过 120 秒视为 ECI 积压。读取失败或超过 45 秒时使用托管 runner。判定和计数
+`overflow` 的判定读取本仓库最近 15 个进行中或排队运行的 job：有托管 job 排队超过 3 分钟，或本仓库托管 job
+进行中与排队合计达到 20 个（组织为 GitHub Free，托管 runner 全组织最多 20 个 job 并发），视为饱和；有 ECI job
+排队超过 120 秒视为 ECI 积压。ECI runner 为 2 核，一次 CI 在 ECI 上的关键路径比托管长约 15 分钟（合约测试约
+45 分钟，托管上最长的重型校验约 30 分钟），而托管模式的一次 CI 要经过约四次托管排队，因此只在等待已经明显时
+溢出。读取失败或超过 45 秒时使用托管 runner。判定和计数
 写入 `Check CI exemption` 的 Step Summary。`PR_CI_RUNNER` 为 `self-hosted` 或 `overflow` 时，`Check CI exemption`
 本身运行在 ECI，不在托管队列中等待；ECI 镜像没有 `gh`，标签和运行状态用 `curl` 与 `jq` 读取。
 Secret scan 与 `PR Gate` 使用同一次选择的结果。

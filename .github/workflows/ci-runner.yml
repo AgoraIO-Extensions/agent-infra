@@ -58,10 +58,13 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          # GitHub Free runs at most 20 hosted jobs per organization; one CI run
-          # holds up to 8 at its peak, so 12 active hosted jobs leave no room.
-          HOSTED_ACTIVE_LIMIT: "12"
-          HOSTED_QUEUE_SECONDS: "60"
+          # On ECI the critical path is about 15 minutes longer (contract tests run
+          # ~45 minutes on 2 CPUs against ~30 for hosted heavy validation), while a
+          # hosted run crosses the hosted queue about four times (classification,
+          # lanes, aggregation, PR Gate). Overflow once a hosted job has waited 3
+          # minutes, or when this repository alone fills GitHub Free's 20 hosted jobs.
+          HOSTED_ACTIVE_LIMIT: "20"
+          HOSTED_QUEUE_SECONDS: "180"
           ECI_QUEUE_SECONDS: "120"
           PRESSURE_BUDGET_SECONDS: "45"
         run: |
