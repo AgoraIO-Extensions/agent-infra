@@ -281,6 +281,30 @@ const connection = new AgentSideConnection(
 					JSON.stringify(permission),
 				);
 			}
+			if (process.env.ACP_TEST_MODE === "todo-facts") {
+				for (const [toolCallId, status] of [
+					["completed-todo", "pending"],
+					["failed-todo", "pending"],
+					["completed-todo", "in_progress"],
+					["completed-todo", "in_progress"],
+					["failed-todo", "failed"],
+					["completed-todo", "completed"],
+					["completed-todo", "completed"],
+				])
+					await connection.sessionUpdate({
+						sessionId,
+						update: {
+							sessionUpdate:
+								status === "pending" ? "tool_call" : "tool_call_update",
+							toolCallId,
+							status,
+							...(status === "pending"
+								? { title: "todowrite", kind: "other" }
+								: {}),
+							rawInput: { todos: ["private synthetic task"] },
+						},
+					});
+			}
 			if (process.env.ACP_TEST_MODE === "catalog-tools") {
 				const catalog = [
 					["webfetch", "fetch"],

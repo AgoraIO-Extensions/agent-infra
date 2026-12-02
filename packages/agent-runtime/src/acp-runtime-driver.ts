@@ -176,6 +176,14 @@ export const GenericAcpRuntimeDriver = {
 					: undefined;
 				const phases = new Map<string, string>();
 				const toolNames = new Map<string, string>();
+				const todoPhases = new Map<
+					string,
+					"pending" | "started" | "completed" | "failed"
+				>();
+				const todoStarts = new Map<
+					string,
+					{ wall: number; monotonic: number }
+				>();
 				const launch = await options.launch(
 					session.directory,
 					selection,
@@ -277,7 +285,7 @@ export const GenericAcpRuntimeDriver = {
 							: undefined,
 					recordOperationFact: callbacks.recordOperationFact,
 					modelFact: () => callbacks.modelFact,
-					update: async ({ update: event }) => {
+					update: async ({ update: event }, observedAt) => {
 						if (event.sessionUpdate === "agent_message_chunk") {
 							if (event.content.type === "text" && event.content.text) {
 								await callbacks.update({
@@ -303,6 +311,73 @@ export const GenericAcpRuntimeDriver = {
 							event.sessionUpdate === "tool_call" ||
 							event.sessionUpdate === "tool_call_update"
 						) {
+							if (launch.nativeCommandMode === "opencode") {
+								const callId = event.toolCallId;
+								if (
+									event.sessionUpdate === "tool_call" &&
+									event.title === "todowrite" &&
+									event.kind === "other" &&
+									!todoPhases.has(callId)
+								)
+									todoPhases.set(callId, "pending");
+								const observed = todoPhases.get(callId);
+								const nativePhase =
+									event.status === "in_progress"
+										? "started"
+										: event.status === "completed" || event.status === "failed"
+											? event.status
+											: undefined;
+								if (
+									nativePhase &&
+									(observed === "pending" ||
+										(observed === "started" && nativePhase !== "started"))
+								) {
+									const ref = createHash("sha256")
+										.update(
+											JSON.stringify([
+												"opencode-acp",
+												currentSession.executionId,
+												callId,
+											]),
+										)
+										.digest("hex");
+									const started =
+										nativePhase === "started"
+											? observedAt
+											: todoStarts.get(callId);
+									if (nativePhase === "started" && started)
+										todoStarts.set(callId, started);
+									await callbacks.recordOperationFact?.({
+										kind: "tool",
+										toolId: "TodoWrite",
+										executionBoundary: "sandbox-local",
+										operationRef: ref,
+										attemptRef: ref,
+										phase: nativePhase,
+										...(started && {
+											startedAt: new Date(started.wall).toISOString(),
+										}),
+										...(nativePhase !== "started" &&
+											observedAt && {
+												finishedAt: new Date(
+													Math.max(
+														started?.wall ?? observedAt.wall,
+														observedAt.wall,
+													),
+												).toISOString(),
+												...(started && {
+													durationMs: Math.round(
+														observedAt.monotonic - started.monotonic,
+													),
+												}),
+											}),
+										...(nativePhase === "failed" && {
+											failureCode: "operation_failed",
+										}),
+									});
+									todoPhases.set(callId, nativePhase);
+								}
+							}
 							const phase =
 								event.status === "completed"
 									? "completed"
@@ -403,6 +478,8 @@ export const GenericAcpRuntimeDriver = {
 								};
 								phases.clear();
 								toolNames.clear();
+								todoPhases.clear();
+								todoStarts.clear();
 								launch.beginTurn?.();
 							},
 							reuseFor: ({ browser }) => browser === undefined,

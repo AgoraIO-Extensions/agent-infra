@@ -2400,3 +2400,48 @@ it.each([false, true])(
 		]);
 	},
 );
+
+it.each([false, true])(
+	"journals only trusted OpenCode TodoWrite observations: %s",
+	async (trusted) => {
+		const { events } = await runAcpResultTurn(
+			"todo-facts",
+			trusted ? { nativeCommandMode: "opencode" } : {},
+		);
+		const operations = events.flatMap((event) =>
+			event.type === "operation" && event.payload.kind === "tool"
+				? [event.payload]
+				: [],
+		);
+		if (!trusted) {
+			expect(operations).toEqual([]);
+			return;
+		}
+		expect(operations.map((fact) => [fact.toolId, fact.phase])).toEqual([
+			["TodoWrite", "started"],
+			["TodoWrite", "failed"],
+			["TodoWrite", "completed"],
+		]);
+		expect(operations[0]).toMatchObject({
+			executionBoundary: "sandbox-local",
+			startedAt: expect.any(String),
+		});
+		expect(operations[1]).toMatchObject({
+			executionBoundary: "sandbox-local",
+			failureCode: "operation_failed",
+			finishedAt: expect.any(String),
+		});
+		expect(operations[1]).not.toHaveProperty("startedAt");
+		expect(operations[1]).not.toHaveProperty("durationMs");
+		expect(operations[1]?.operationRef).not.toBe(operations[0]?.operationRef);
+		expect(operations[2]).toMatchObject({
+			executionBoundary: "sandbox-local",
+			operationRef: operations[0]?.operationRef,
+			attemptRef: operations[0]?.attemptRef,
+			startedAt: operations[0]?.startedAt,
+			finishedAt: expect.any(String),
+			durationMs: expect.any(Number),
+		});
+		expect(JSON.stringify(operations)).not.toContain("private synthetic task");
+	},
+);

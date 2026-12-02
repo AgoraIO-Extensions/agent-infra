@@ -116,6 +116,7 @@ import {
 	publishTurnOperationFactsV1,
 	sandboxLocalToolId,
 	settleTurnResultPublicationV1,
+	startsSandboxLocalObservation,
 	type TurnResultPublicationV1,
 } from "./turn-result-publication.js";
 
@@ -1227,7 +1228,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								unavailable();
 						} else if (
 							fact.phase !== "intent" &&
-							!(localTool && fact.phase === "started")
+							!startsSandboxLocalObservation(fact)
 						) {
 							unavailable();
 						}

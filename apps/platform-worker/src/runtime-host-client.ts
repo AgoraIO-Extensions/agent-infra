@@ -131,7 +131,12 @@ export interface WorkerRuntimeHostClientOptionsV1 {
 	readonly connectionConsumer?: ApprovedConnectionConsumerTargetV1;
 	readonly fetch?: typeof fetch;
 	/** Resolved from the authorized Workload, never the event or request body. */
-	readonly nativeToolTemplate?: "claude" | "codex" | "pi";
+	readonly nativeToolTemplate?:
+		| "claude"
+		| "codex"
+		| "pi"
+		| "opencode"
+		| "opencode-paseo";
 	/** Only an admitted SDK browser route starts operations with projected browser metadata. */
 	readonly sessionBrowserFacts?: true;
 }
@@ -1050,7 +1055,15 @@ function workerRuntimeEvent(
 		) &&
 		!(
 			options.nativeToolTemplate === "pi" &&
-			["Read", "Edit", "List", "Find"].includes(event.payload.toolId)
+			["Read", "Edit", "List", "Find", "Grep"].includes(event.payload.toolId)
+		) &&
+		!(
+			options.nativeToolTemplate === "opencode" &&
+			event.payload.toolId === "TodoWrite"
+		) &&
+		!(
+			options.nativeToolTemplate === "opencode-paseo" &&
+			event.payload.toolId === "Read"
 		) &&
 		(options.nativeToolTemplate !== "claude" ||
 			![

@@ -493,18 +493,26 @@ it.each([
 	["codex", "Bash", false],
 	["pi", "Bash", false],
 	["opencode", "Bash", false],
+	["opencode", "TodoWrite", true],
+	["opencode", "Read", false],
+	["opencode-paseo", "Read", true],
+	["opencode-paseo", "TodoWrite", false],
+	["pi", "Grep", true],
+	[undefined, "TodoWrite", false],
 	["custom", "shell", false],
 	[undefined, "Bash", false],
 ] as const)(
 	"validates local observations against the trusted template before Core storage: %s",
 	async (template, toolId, accepted) => {
-		const facts = ["started", "completed"].map((phase) => ({
+		const phases = toolId === "Read" ? ["failed"] : ["started", "completed"];
+		const facts = phases.map((phase) => ({
 			kind: "tool",
 			toolId,
 			operationRef: "local",
 			attemptRef: "local-attempt",
 			phase,
 			executionBoundary: "sandbox-local",
+			...(phase === "failed" && { failureCode: "operation_failed" }),
 		}));
 		const wire = facts.map((payload, index) => ({
 			schemaVersion: 2,
@@ -532,7 +540,16 @@ it.each([
 			baseUrl: "http://runtime.local",
 			serviceToken: "synthetic-service-proof",
 			fetch: fetcher,
-			...(template ? { nativeToolTemplate: template as "claude" } : {}),
+			...(template
+				? {
+						nativeToolTemplate: template as
+							| "claude"
+							| "codex"
+							| "pi"
+							| "opencode"
+							| "opencode-paseo",
+					}
+				: {}),
 		});
 		const consume = async () => {
 			const history = [];

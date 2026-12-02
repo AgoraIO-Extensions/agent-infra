@@ -500,7 +500,10 @@ export function requireConversationOperationSuccessorV2(
 			!(
 				next.kind === "tool" &&
 				next.executionBoundary === "sandbox-local" &&
-				next.phase === "started"
+				(next.phase === "started" ||
+					((next.phase === "failed" || next.phase === "completed") &&
+						next.startedAt === undefined &&
+						next.durationMs === undefined))
 			)
 		)
 			invalid();

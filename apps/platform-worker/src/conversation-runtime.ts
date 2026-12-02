@@ -60,6 +60,7 @@ import {
 	createWorkerRuntimeHostClientV6,
 	type WorkerExecutionKeyReaderV4,
 	type WorkerExecutionKeyReaderV6,
+	type WorkerRuntimeHostClientOptionsV1,
 } from "./runtime-host-client.js";
 import {
 	installationUnavailable,
@@ -74,16 +75,15 @@ export type ConversationRuntimeStateV2 = TaskRuntimeRecoveryStateV1 & {
 	readonly originalSubmitHostSessionRef?: string | null;
 };
 
-/** Pi sandbox-local file operations are produced only by an admitted, keyless Paseo Pod. */
+/** Bind Pi and OpenCode observations to the verified standard Runtime projection. */
 function nativeToolTemplate(
 	workload: WorkloadReconciliationStateV1 | null | undefined,
 ) {
 	const version = workload?.candidate;
 	if (version?.configuration.source.kind !== "standard") return undefined;
 	const template = version.configuration.source.templateId;
-	if (template === "claude") return template;
 	if (
-		template !== "pi" ||
+		(template !== "pi" && template !== "opencode") ||
 		!workload?.verified?.modelProjection ||
 		!matchesVerifiedWorkloadVersionV1(version, workload.verified)
 	)
@@ -93,10 +93,8 @@ function nativeToolTemplate(
 			workload.verified.modelProjection,
 			workload.verified.configuration,
 		);
-		return standardTemplateBinding.driver === "pi" &&
-			standardTemplateBinding.transport === "paseo-sdk-pod"
-			? template
-			: undefined;
+		if (standardTemplateBinding.templateId === template)
+			return projectedNativeToolTemplate(standardTemplateBinding);
 	} catch {
 		return undefined;
 	}
@@ -377,11 +375,30 @@ async function bounded<T>(
 	}
 }
 
+function projectedNativeToolTemplate(
+	binding: ReturnType<
+		typeof validateRuntimeModelProjectionV4
+	>["standardTemplateBinding"],
+): WorkerRuntimeHostClientOptionsV1["nativeToolTemplate"] {
+	if (binding.driver === "codex" || binding.driver === "claude")
+		return binding.driver;
+	if (binding.driver === "pi" && binding.transport === "paseo-sdk-pod")
+		return "pi";
+	if (
+		binding.driver === "acp" &&
+		binding.templateId === "opencode" &&
+		(binding.transport === undefined || binding.transport === "paseo-sdk-pod")
+	)
+		return binding.transport === "paseo-sdk-pod"
+			? "opencode-paseo"
+			: "opencode";
+}
+
 function nativeToolTemplateForRoute(
 	purpose: "business" | "control",
 	workload: WorkloadReconciliationStateV1 | null,
 	original: SessionSandboxRuntimeStateV1["controlSource"],
-): "claude" | "codex" | "pi" | undefined {
+): WorkerRuntimeHostClientOptionsV1["nativeToolTemplate"] {
 	if (purpose === "control" && original) {
 		if (!original.policy || !original.modelProjection) return;
 		// The resolver verified this original Service against its stored deployment.
@@ -395,12 +412,9 @@ function nativeToolTemplateForRoute(
 				projection.agentId === original.sandbox.agentId &&
 				projection.configurationRevision ===
 					original.policy.configurationRevision &&
-				binding.imageDigest === original.policy.imageDigest &&
-				(binding.driver === "codex" ||
-					binding.driver === "claude" ||
-					(binding.driver === "pi" && binding.transport === "paseo-sdk-pod"))
+				binding.imageDigest === original.policy.imageDigest
 			)
-				return binding.driver;
+				return projectedNativeToolTemplate(binding);
 		} catch {
 			// Other control operations can still use the verified route.
 		}
@@ -414,7 +428,7 @@ function nativeToolTemplateForRoute(
 		(source.templateId === "codex" || source.templateId === "claude")
 	)
 		return source.templateId;
-	return nativeToolTemplate(workload) === "pi" ? "pi" : undefined;
+	return nativeToolTemplate(workload);
 }
 
 /** Trusted in-process authorization context is never serialized as an Execution Grant. */

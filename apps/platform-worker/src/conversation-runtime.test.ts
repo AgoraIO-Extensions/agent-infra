@@ -3333,16 +3333,23 @@ it.each([
 		"pi-foreign",
 		"pi-unverified",
 		"opencode",
+		"opencode-native",
+		"opencode-paseo",
+		"opencode-foreign",
 		"custom",
 	].flatMap((template) =>
-		["Bash", "Skill", "Read", "Edit", "List", "Find"].map((toolId) => [
-			template,
-			toolId,
-		]),
+		["Bash", "Skill", "Read", "Edit", "List", "Find", "Grep", "TodoWrite"].map(
+			(toolId) => [template, toolId],
+		),
 	),
 	["original-codex", "shell"],
 	["foreign-codex", "shell"],
 	["original-codex", "Skill"],
+	["original-opencode", "TodoWrite"],
+	["original-opencode", "Read"],
+	["original-opencode-paseo", "Read"],
+	["original-opencode-paseo", "TodoWrite"],
+	["foreign-opencode", "TodoWrite"],
 	["claude", "shell"],
 ])(
 	"derives native observation authority from the stored Workload: %s %s",
@@ -3352,7 +3359,9 @@ it.each([
 			const record = h.record();
 			if (!record?.workload) throw Error();
 			const original =
-				template === "original-codex" || template === "foreign-codex";
+				template.startsWith("original-") ||
+				["foreign-codex", "foreign-opencode"].includes(template);
+			const openCode = template.includes("opencode");
 			const imageDigest = `sha256:${"a".repeat(64)}`;
 			const source =
 				template === "custom"
@@ -3360,7 +3369,11 @@ it.each([
 					: {
 							kind: "standard",
 							templateId:
-								original || template.startsWith("pi") ? "pi" : template,
+								original || template.startsWith("pi")
+									? "pi"
+									: openCode
+										? "opencode"
+										: template,
 							imageDigest,
 						};
 			Object.assign(record.workload.candidate.configuration, { source });
@@ -3375,11 +3388,20 @@ it.each([
 				};
 				const policy = { configurationRevision: 1, imageDigest };
 				const projection = sessionSandboxModelProjectionFixture({
-					agentId:
-						template === "foreign-codex" ? "unrelated-agent" : h.claim.agentId,
+					agentId: template.startsWith("foreign-")
+						? "unrelated-agent"
+						: h.claim.agentId,
 					configurationRevision: 1,
 					imageDigest,
-					transport: "paseo-sdk-pod",
+					...(openCode
+						? {
+								driver: "acp" as const,
+								templateId: "opencode",
+								...(template.endsWith("-paseo") && {
+									transport: "paseo-sdk-pod" as const,
+								}),
+							}
+						: { transport: "paseo-sdk-pod" as const }),
 				});
 				h.setRecord({ ...record, revokedAt: new Date(now) });
 				Object.assign(h.claim, {
@@ -3404,17 +3426,33 @@ it.each([
 					},
 				});
 			} else if (
-				["pi-pod", "pi-sdk", "pi-foreign", "pi-unverified"].includes(template)
+				[
+					"pi-pod",
+					"pi-sdk",
+					"pi-foreign",
+					"pi-unverified",
+					"opencode-native",
+					"opencode-paseo",
+					"opencode-foreign",
+				].includes(template)
 			) {
 				const modelProjection = sessionSandboxModelProjectionFixture({
-					agentId:
-						template === "pi-foreign" ? "other-agent" : record.workload.agentId,
+					agentId: template.endsWith("-foreign")
+						? "other-agent"
+						: record.workload.agentId,
 					configurationRevision:
 						record.workload.candidate.configuration.revision,
 					imageDigest,
-					driver: "pi",
-					templateId: "pi",
-					transport: template === "pi-sdk" ? "paseo-sdk" : "paseo-sdk-pod",
+					driver: openCode ? "acp" : "pi",
+					templateId: openCode ? "opencode" : "pi",
+					...(openCode && template !== "opencode-paseo"
+						? {}
+						: {
+								transport:
+									template === "pi-sdk"
+										? ("paseo-sdk" as const)
+										: ("paseo-sdk-pod" as const),
+							}),
 				});
 				const modelConfiguration = {
 					schemaVersion: 2,
@@ -3475,7 +3513,11 @@ it.each([
 					!["shell", "List", "Find"].includes(toolId)) ||
 				(template === "original-codex" && toolId === "shell") ||
 				(template === "pi-pod" &&
-					["Read", "Edit", "List", "Find"].includes(toolId))
+					["Read", "Edit", "List", "Find", "Grep"].includes(toolId)) ||
+				(["opencode-native", "original-opencode"].includes(template) &&
+					toolId === "TodoWrite") ||
+				(["opencode-paseo", "original-opencode-paseo"].includes(template) &&
+					toolId === "Read")
 			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },

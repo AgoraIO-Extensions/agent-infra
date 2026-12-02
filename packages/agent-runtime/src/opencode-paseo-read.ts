@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { z } from "zod";
 import {
@@ -44,6 +46,7 @@ export function openPaseoReadTurn(
 	const pending: Request[] = [];
 	const rejected = new Set<string>();
 	const running = new Set<string>();
+	const observedFailures = new Set<string>();
 	let commands: readonly { name: string }[] = [];
 	async function answer(request: Request, page: Page, turnId: string) {
 		const id = session.runtimeSessionRef;
@@ -103,7 +106,8 @@ export function openPaseoReadTurn(
 			page.agent.provider === "agent-infra-opencode" &&
 			page.agent.persistence?.sessionId === meta.rawRequest.sessionId &&
 			callId === meta.rawRequest.toolCall.toolCallId &&
-			!calls.has(callId)
+			!calls.has(callId) &&
+			!observedFailures.has(callId)
 		) {
 			calls.add(callId);
 			signal.throwIfAborted();
@@ -164,6 +168,56 @@ export function openPaseoReadTurn(
 			// One SDK page may already show the entry read completed alongside its next permission.
 			for (const request of pending.splice(0))
 				await answer(request, page, turnId);
+			if (
+				page.agent?.id === session.runtimeSessionRef &&
+				page.agent.provider === "agent-infra-opencode" &&
+				page.agent.persistence?.sessionId
+			) {
+				for (const row of page.entries) {
+					const item = row.item;
+					if (
+						row.turnId !== turnId ||
+						item.type !== "tool_call" ||
+						item.name !== "read" ||
+						item.status !== "failed" ||
+						item.detail.type !== "read" ||
+						!item.detail.filePath ||
+						!item.callId ||
+						calls.has(item.callId) ||
+						rejected.has(item.callId) ||
+						observedFailures.has(item.callId)
+					)
+						continue;
+					const path = relative(
+						session.cwd,
+						resolve(session.cwd, item.detail.filePath),
+					);
+					if (path === ".." || path.startsWith("../") || isAbsolute(path))
+						continue;
+					const ref = createHash("sha256")
+						.update(
+							JSON.stringify([
+								"opencode-paseo",
+								session.executionId,
+								turnId,
+								item.callId,
+							]),
+						)
+						.digest("hex");
+					// A native Read may fail before a protected view or a permission request exists.
+					await session.recordOperationFact?.({
+						kind: "tool",
+						toolId: "Read",
+						executionBoundary: "sandbox-local",
+						operationRef: ref,
+						attemptRef: ref,
+						phase: "failed",
+						failureCode: "operation_failed",
+						...(row.timestamp && { finishedAt: row.timestamp }),
+					});
+					observedFailures.add(item.callId);
+				}
+			}
 			return failedCalls.some((id) => rejected.has(id));
 		},
 		async close() {
