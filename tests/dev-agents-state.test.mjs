@@ -226,3 +226,40 @@ test("pull request creation is checked against main and the Issue Gate rules", a
 		2,
 	);
 });
+
+test("fetching main is retried before the PR check gives up", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-fetch-"));
+	try {
+		writeFileSync(join(dir, "pr.md"), `Refs #12\n${provenance("s1")}`);
+		const argv = [
+			"gh",
+			"pr",
+			"create",
+			"--label",
+			"agent:kiro",
+			"--body-file",
+			"pr.md",
+		];
+		const flaky = (failures) => {
+			const api = fakeApi();
+			let fetches = 0;
+			const git = api.git;
+			api.git = (command, args, options) => {
+				if (args.includes("fetch")) {
+					fetches += 1;
+					if (fetches <= failures) throw new Error("SSL_ERROR_SYSCALL");
+				}
+				return git(command, args, options);
+			};
+			api.sleep = () => {};
+			return api;
+		};
+		assert.equal(await checkPullRequestCreate(argv, dir, flaky(3)), null);
+		assert.match(
+			await checkPullRequestCreate(argv, dir, flaky(4)),
+			/连续 4 次 fetch/,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

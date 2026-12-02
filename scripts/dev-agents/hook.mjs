@@ -48,6 +48,28 @@ function ghJson(args) {
 	return JSON.parse(run("gh", args, { timeout: 30_000 }));
 }
 
+export const FETCH_ATTEMPTS = 4;
+
+// github.com over HTTPS drops TLS handshakes intermittently from this network;
+// retry a few times before treating main as unreachable.
+export function fetchMain(
+	root,
+	git = run,
+	sleep = (ms) => execFileSync("sleep", [String(ms / 1000)]),
+) {
+	for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
+		try {
+			git("git", ["-C", root, "fetch", "-q", "origin", "main"], {
+				timeout: 30_000,
+			});
+			return true;
+		} catch {
+			if (attempt < FETCH_ATTEMPTS) sleep(2_000 * attempt);
+		}
+	}
+	return false;
+}
+
 export function uncheckedAcceptanceCriteria(issueBody = "") {
 	return String(issueBody)
 		.split("\n")
@@ -84,12 +106,8 @@ export async function checkPullRequestCreate(
 	);
 	const repository = optionValues(argv, ["--repo", "-R"])[0] ?? REPOSITORY;
 
-	try {
-		api.git("git", ["-C", root, "fetch", "-q", "origin", "main"], {
-			timeout: 60_000,
-		});
-	} catch {
-		return "无法 fetch 最新 main，不能确认分支基线；网络恢复后重试。";
+	if (!fetchMain(root, api.git, api.sleep)) {
+		return `连续 ${FETCH_ATTEMPTS} 次 fetch 最新 main 失败，不能确认分支基线；网络恢复后重试。`;
 	}
 	try {
 		api.git("git", [
@@ -160,9 +178,7 @@ function refreshDetachedCheckout(root) {
 			""
 		)
 			return;
-		run("git", ["-C", root, "fetch", "-q", "origin", "main"], {
-			timeout: 20_000,
-		});
+		if (!fetchMain(root)) return;
 		run(
 			"git",
 			["-C", root, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
