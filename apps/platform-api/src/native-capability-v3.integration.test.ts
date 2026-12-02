@@ -124,6 +124,16 @@ beforeAll(async () => {
 	await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
 	db = openPostgresTestClient(database);
 	assembly = assemblePlatformApi({
+		savedKeyCandidates: {
+			baseUrl: "http://fixture-worker.test",
+			serviceToken: "synthetic-worker-service-token",
+			fetch: async (_url, init) =>
+				Response.json({
+					schemaVersion: 1,
+					confirmed:
+						JSON.parse(String(init?.body)).operation === "confirm-personal-key",
+				}),
+		},
 		databaseUrl: database.databaseUrl,
 		taskAdmissionPolicy: {
 			maximumWaitingTasksPerAgent: 2,

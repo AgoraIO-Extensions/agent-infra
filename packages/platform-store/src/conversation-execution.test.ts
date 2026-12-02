@@ -239,6 +239,7 @@ const openPostgresConformanceHarness = async () => {
 	let modelSelectionFailureCleanupRequired = false;
 	let loseNextResponse = false;
 	const adapter = new PostgresConversationExecutionTransactionV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		databaseUrl,
 		userDirectory: {
 			async resolveUser(userId) {
@@ -646,6 +647,7 @@ function createConversation(
 ) {
 	let nextId = 1;
 	const transaction = new PostgresConversationExecutionTransactionV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		databaseUrl,
 		...(options.readRequestedModelDisplayName
 			? { readRequestedModelDisplayName: options.readRequestedModelDisplayName }
@@ -2951,6 +2953,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 
 	it("fails closed when an internal create plan does not match its result", async () => {
 		const transaction = new PostgresConversationExecutionTransactionV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl,
 		});
 		try {
@@ -3024,6 +3027,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 
 	it("denies a create command whose Agent differs from the resolved authority", async () => {
 		const transaction = new PostgresConversationExecutionTransactionV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl,
 		});
 		let decided = false;
@@ -3251,6 +3255,7 @@ it("guards supplied Conversation SQL after the original transaction aborts and r
 		client.begin(async (transaction) => {
 			original = transaction;
 			late = new PostgresConversationExecutionTransactionV1({
+				confirmSavedPersonalRelayKey: async () => true,
 				transaction,
 				signal: controller.signal,
 			});
@@ -3948,6 +3953,7 @@ describe("PostgreSQL bounded message queue (#3376)", () => {
 		await persistConformanceModelConfiguration(undefined, resolved);
 		let nextId = 1;
 		const transaction = new PostgresConversationExecutionTransactionV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl,
 			userDirectory: {
 				async resolveUser(userId) {

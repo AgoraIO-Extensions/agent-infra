@@ -8,7 +8,15 @@ import type { WecomConfigurationV1 } from "@agent-infra/wecom";
 import { wecomCallbackFixtureV1 } from "@agent-infra/wecom/testing";
 import { createWecomReplyDecryptorV1 } from "@agent-infra/wecom/worker";
 import postgres from "postgres";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { agentConfigurationConformanceRecordV1 } from "../../../packages/platform-core/src/agent-configuration.conformance.js";
 import {
 	type PostgresTestDatabase,
@@ -102,7 +110,9 @@ async function fixture(
 		identity.resolveSender;
 	identity.resolveSender = (scope) => currentIdentity(scope);
 	const outcomes: string[] = [];
+	const confirmSavedPersonalRelayKey = vi.fn(async () => true);
 	const assembly = assembleWecomApiV1(db.databaseUrl, {
+		confirmSavedPersonalRelayKey,
 		identity,
 		userDirectory: { resolveUser: async (id) => user(id) },
 		resolveBinding: async (reference) =>
@@ -152,6 +162,7 @@ async function fixture(
 		userId,
 		eventId,
 		outcomes,
+		confirmSavedPersonalRelayKey,
 		setIdentity: (resolveSender: WecomIdentityPortV1["resolveSender"]) => {
 			currentIdentity = resolveSender;
 		},
@@ -382,6 +393,26 @@ describe("signed Hono callback through the original WeCom acceptance transaction
 			await noFacts(f);
 		},
 	);
+	it("rejects a signed callback when the exact saved Key is revoked", async () => {
+		const f = await fixture();
+		f.confirmSavedPersonalRelayKey.mockResolvedValue(false);
+		const response = await f.app.request(f.request());
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			encrypt: expect.any(String),
+			msgsignature: expect.any(String),
+		});
+		expect(f.confirmSavedPersonalRelayKey).toHaveBeenCalledExactlyOnceWith(
+			{
+				subjectId: f.userId,
+				authorizationRevision: user(f.userId).authorizationRevision,
+				keyId: expect.stringMatching(/^controlled-key-/),
+				keyVersion: 1,
+			},
+			expect.any(AbortSignal),
+		);
+		await noFacts(f);
+	});
 	it("rolls back this admission and commits controls for the original user's prior task when disabled before commit", async () => {
 		const prior = await fixture();
 		expect((await prior.app.request(prior.request())).status).toBe(200);

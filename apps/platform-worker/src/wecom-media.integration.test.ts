@@ -280,7 +280,12 @@ beforeAll(async () => {
 	db = await startPostgresTestDatabase("wecom-inbound-media");
 	await migratePlatformDatabase(db);
 	sql = postgres(db.databaseUrl, { max: 2 });
-	store = new PostgresWecomChannelV1({ ...db, userDirectory, identity });
+	store = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
+		...db,
+		userDirectory,
+		identity,
+	});
 	configurationQuery = new PostgresAgentConfigurationQueryV1({
 		databaseUrl: db.databaseUrl,
 	});

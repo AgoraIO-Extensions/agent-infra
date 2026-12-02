@@ -187,6 +187,7 @@ beforeAll(async () => {
 	await migratePlatformDatabase(db);
 	sql = postgres(db.databaseUrl);
 	store = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -239,6 +240,7 @@ it("preserves personal WeCom authority and hides revoked replies", async () => {
 		(bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
 		values (${botId},${agentId},${message.bindingReference},${holderId},1,now()+interval '5 minutes','connected')`;
 	const personalStore = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -383,6 +385,7 @@ it("requires a trusted identity provider before opening the WeCom Store", () => 
 	expect(
 		() =>
 			new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
 				...db,
 				userDirectory: fixtureUserDirectory,
 			} as never),
@@ -400,6 +403,7 @@ it("persists personal busy modes across restart and resets only the rotated mapp
 		receipt: { status: "busy_mode", busyMode: "queue" },
 	});
 	const restarted = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -449,6 +453,7 @@ it("rejects interrupt without stopping the predecessor when Agent waiting capaci
 		{ count: number }[]
 	>`select count(*)::int as count from platform.conversation_executions where agent_id=${message.agentId} and status='waiting'`;
 	const limited = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -509,6 +514,7 @@ it("commits one receipt with one execution under concurrent callbacks and replay
 	)
 		throw new Error("Expected receipt");
 	const restarted = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -551,6 +557,7 @@ it.each(["sender", "mapped actor"] as const)(
 			resolveSender: () => fixtureUserDirectory.resolveUser(mappedActor),
 		};
 		const target = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...db,
 			userDirectory: fixtureUserDirectory,
 			identity,
@@ -649,6 +656,7 @@ it("rolls back replay metadata and commits controls when identity is disabled at
 	await sql`update platform.conversation_executions set status='processing' where execution_id=${accepted.receipt.executionId}`;
 	let calls = 0;
 	const replayStore = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: {
@@ -758,6 +766,7 @@ it("does not resend a reply after a worker crashes in the external send window",
 	expect(Number(botLease?.seconds)).toBeLessThan(30);
 	await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${claim.receiptId}`;
 	const restarted = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -1266,10 +1275,12 @@ describe("WeCom fixed final route (#4587)", () => {
 			identity: fixtureIdentity,
 		};
 		const previous = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...database,
 			connectionHolderId: "old-holder",
 		});
 		const successor = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...database,
 			connectionHolderId: "new-holder",
 		});
@@ -1530,6 +1541,7 @@ describe("WeCom outbound media progress (#3229)", () => {
 		// 租约到期后不再开始新的媒体。
 		expect(await store.progressMedia(claim, 1, "sending")).toBe(false);
 		const restarted = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...db,
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
@@ -1963,12 +1975,14 @@ it("fences WebSocket ingress inside the transaction and reserves replies for the
 	await sql`update platform.wecom_receipts set delivery_status='abandoned'`;
 	await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status) values (${message.providerId},${message.agentId},${message.bindingReference},'worker-one',1,now()+interval '30 seconds','connected')`;
 	const owner = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
 		connectionHolderId: "worker-one",
 	});
 	const other = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -2108,6 +2122,7 @@ it("keeps an unclaimed connection receipt pending after its connection lease exp
     values (${message.providerId},${message.agentId},${message.bindingReference},'worker-stale',10,now()+interval '30 seconds','connected')
     on conflict (bot_id) do update set agent_id=excluded.agent_id,binding_reference=excluded.binding_reference,holder_id=excluded.holder_id,fence=excluded.fence,lease_until=excluded.lease_until,status=excluded.status`;
 	const owner = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -2141,12 +2156,14 @@ it("replays a claimed receipt after its connection lease expires before prepare"
     values (${message.providerId},${message.agentId},${message.bindingReference},'worker-stale',20,now()+interval '30 seconds','connected')
     on conflict (bot_id) do update set agent_id=excluded.agent_id,binding_reference=excluded.binding_reference,holder_id=excluded.holder_id,fence=excluded.fence,lease_until=excluded.lease_until,status=excluded.status`;
 	const owner = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
 		connectionHolderId: "worker-stale",
 	});
 	const replacement = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
@@ -2651,6 +2668,7 @@ describe("existing WeCom transaction cancellation", () => {
 		const url = new URL(db.databaseUrl);
 		url.port = String(address.port);
 		const target = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl: url.toString(),
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
@@ -2682,6 +2700,7 @@ describe("existing WeCom transaction cancellation", () => {
 	it("close rejects further admission without opening a new transaction", async () => {
 		const input = await scope("closed-admission");
 		const target = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl: db.databaseUrl,
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
@@ -2703,6 +2722,7 @@ describe("existing WeCom transaction cancellation", () => {
 		const url = new URL(db.databaseUrl);
 		url.searchParams.set("search_path", "platform,pg_catalog");
 		const target = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl: url.toString(),
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
@@ -2918,6 +2938,7 @@ describe("existing WeCom transaction cancellation", () => {
 				await sql`select 1`;
 				transport = await pendingCommitTransport(url.toString(), true);
 				target = new PostgresWecomChannelV1({
+					confirmSavedPersonalRelayKey: async () => true,
 					databaseUrl: transport.databaseUrl,
 					userDirectory: fixtureUserDirectory,
 					identity: fixtureIdentity,
@@ -3133,6 +3154,7 @@ describe("existing WeCom transaction cancellation", () => {
 		const databaseUrl = new URL(transport.databaseUrl);
 		databaseUrl.searchParams.set("application_name", applicationName);
 		const target = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			databaseUrl: databaseUrl.toString(),
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
@@ -3275,6 +3297,7 @@ it("pins the sender-to-Connection fact in the receipt and delivery claim", async
 		expiresAt: "2099-01-01T00:00:00.000Z",
 	};
 	const connectionStore = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		identity: fixtureIdentity,
 		userDirectory: fixtureUserDirectory,
@@ -4097,6 +4120,7 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
     on conflict (bot_id) do update set agent_id=excluded.agent_id,binding_reference=excluded.binding_reference,holder_id=excluded.holder_id,fence=excluded.fence,lease_until=excluded.lease_until,status=excluded.status`;
 		const open = (holder: string) =>
 			new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
 				...db,
 				userDirectory: fixtureUserDirectory,
 				identity: fixtureIdentity,
@@ -4947,6 +4971,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 			await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status)
 			values (${botId},${message.agentId},${message.bindingReference},${holderId},1,now()+interval '1 minute','connected')`;
 			const owner = new PostgresWecomChannelV1({
+				confirmSavedPersonalRelayKey: async () => true,
 				...db,
 				identity: fixtureIdentity,
 				connectionHolderId: holderId,
@@ -5462,12 +5487,14 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 		const botId = "queue-provider";
 		await sql`insert into platform.wecom_connections (bot_id,agent_id,binding_reference,holder_id,fence,lease_until,status) values (${botId},${message.agentId},${message.bindingReference},'queue-worker',1,now()+interval '60 seconds','connected')`;
 		const owner = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...db,
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
 			connectionHolderId: "queue-worker",
 		});
 		const other = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...db,
 			userDirectory: fixtureUserDirectory,
 			identity: fixtureIdentity,
@@ -5718,6 +5745,7 @@ describe("4281 personal Key WeCom admission", () => {
 			},
 		};
 		const target = new PostgresWecomChannelV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...db,
 			identity,
 			userDirectory: {

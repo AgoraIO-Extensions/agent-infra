@@ -80,6 +80,11 @@ Workload 调谐还可以分别配置 `workloadInput.maximumApplyAttempts` 和
 `relayEndpoints: [{ endpointId, baseUrl, protocol }]` 列表（ID 唯一），两种格式不能混用。
 路由必须与 Model Catalog 精确匹配，模板仍按 digest 与 Driver 协议筛选。
 请求会重新检查 Owner、禁用状态、配置修订和 Key version。`savedKeyCandidates` 仍可作为受控部署 override。
+新 Web、企微与个人 API 任务要使用个人手动 Key 时，Worker 部署模块须另提供受信 Relay Adapter 的
+`confirmPersonalRelayKeyUsage`。Web、个人 API 和签名企微回调经同一内部网关的
+`confirm-personal-key` 操作提交主体、授权修订、Key ID 和版本，企微长连接 Worker 调用同一确认逻辑。
+Worker 对照当前指针读取并短暂解密精确绑定，响应只含确认结果。配置缺失、拒绝或超时会拒绝新任务。
+
 
 Native metadata 的 Worker 网关还提供固定的当前确认入口
 `/internal/platform-worker/v1/native-metadata/current`。Runtime Host 使用固定 Worker origin；

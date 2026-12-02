@@ -120,18 +120,6 @@ async function freezeRelayReference(
 	return { purpose, subjectId, keyVersion, keyId };
 }
 
-async function isManualRelayKey(
-	tx: TransactionSql,
-	binding: import("./relay-key-versions.js").RelayKeyVersionBindingV1,
-) {
-	const [row] = await tx<{ service_id: string | null }[]>`
-		select service_id from platform.relay_key_versions
-		where purpose=${binding.purpose} and subject_id=${binding.subjectId}
-			and key_id=${binding.keyId} and key_version=${binding.keyVersion}
-	`;
-	return row?.service_id === null;
-}
-
 export async function relayForAdmission(
 	tx: TransactionSql,
 	purpose: RelayKeyPurposeV1,
@@ -158,13 +146,10 @@ export async function relayForAdmission(
 		purpose === "personal"
 			? await lockPersonalRelayPreference(tx, subjectId, service.id)
 			: await readAgentRelayPreference(tx, subjectId, service.id);
-	const manualKey = !saved || saved.manual ? await manual() : null;
-	const manualOverride = manualKey
-		? saved?.manual ||
-			(purpose === "personal" && (await isManualRelayKey(tx, manualKey)))
-		: false;
-	if (manualKey && (!manualOverride || purpose !== "personal"))
-		return manualKey;
+	if (!saved || saved.manual) {
+		const key = await manual();
+		if (key) return key;
+	}
 	if (!directoryReader)
 		throw new Error("Relay authorization directory unavailable");
 	const signal = AbortSignal.timeout(6000);
@@ -191,8 +176,6 @@ export async function relayForAdmission(
 				receipt.directory.purpose !== purpose))
 	)
 		throw new Error("Invalid relay authorization scope");
-	if (manualOverride && purpose === "personal")
-		return receipt.directory.items.length ? manualKey : null;
 	const { effective } = selectedPersonalRelay(
 		receipt.directory,
 		service.active,

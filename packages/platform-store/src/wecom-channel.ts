@@ -328,6 +328,7 @@ function thinkingClaim(
 		: {};
 }
 
+import type { ConfirmSavedPersonalRelayKeyV1 } from "./conversation-execution-key.js";
 import { ExternalServiceStore } from "./external-services.js";
 
 export class PostgresWecomChannelV1
@@ -337,6 +338,9 @@ export class PostgresWecomChannelV1
 		WecomProgressStorePortV1,
 		WecomQueueNoticeStorePortV1
 {
+	readonly #confirmSavedPersonalRelayKey:
+		| ConfirmSavedPersonalRelayKeyV1
+		| undefined;
 	readonly #relayDirectory: ExternalServiceStore;
 	readonly #sql: ReturnType<typeof postgres>;
 	readonly #databaseUrl: string;
@@ -359,6 +363,7 @@ export class PostgresWecomChannelV1
 		readonly databaseUrl: string;
 		readonly userDirectory?: TaskUserDirectoryV1;
 		readonly identity: WecomIdentityPortV1;
+		readonly confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1;
 		readonly maximumWaitingTasksPerAgent?: number;
 		readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
 		readonly connectionHolderId?: string;
@@ -379,6 +384,7 @@ export class PostgresWecomChannelV1
 			}
 		};
 		this.#relayDirectory = new ExternalServiceStore(options.databaseUrl);
+		this.#confirmSavedPersonalRelayKey = options.confirmSavedPersonalRelayKey;
 		this.#sql = postgres(options.databaseUrl, { max: 5 });
 		this.#databaseUrl = options.databaseUrl;
 		this.#management = new PostgresAgentManagementTransactionV1(options);
@@ -772,6 +778,7 @@ export class PostgresWecomChannelV1
 							wecomBatchAuthority: plan.authority,
 							wecomReceivedText: plan.message.text,
 							relayDirectory: this.#relayDirectory,
+							confirmSavedPersonalRelayKey: this.#confirmSavedPersonalRelayKey,
 							sessionSandboxReserves: this.#sessionSandboxReserves,
 							userDirectory: this.#userDirectory,
 							signal,

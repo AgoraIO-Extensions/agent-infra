@@ -169,7 +169,12 @@ beforeAll(async () => {
 	db = await startPostgresTestDatabase("wecom-outbound-media");
 	await migratePlatformDatabase(db);
 	sql = postgres(db.databaseUrl, { max: 2 });
-	store = new PostgresWecomChannelV1({ ...db, userDirectory, identity });
+	store = new PostgresWecomChannelV1({
+		confirmSavedPersonalRelayKey: async () => true,
+		...db,
+		userDirectory,
+		identity,
+	});
 	media = createWecomMediaV1({
 		databaseUrl: db.databaseUrl,
 		storage,
@@ -609,6 +614,7 @@ it("delivers persisted progress and final replies on the original group streams 
 	const revealReply = createWecomReplyDecryptorV1(keys.privateKey);
 	let connected = 0;
 	const worker = createPlatformWecomWorkerV1({
+		confirmSavedPersonalRelayKey: async () => true,
 		...db,
 		identity,
 		userDirectory,
@@ -825,6 +831,7 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 	});
 	const worker = () =>
 		createPlatformWecomWorkerV1({
+			confirmSavedPersonalRelayKey: async () => true,
 			...db,
 			identity,
 			userDirectory,

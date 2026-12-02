@@ -6,12 +6,27 @@ import type {
 	TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
 import type postgres from "postgres";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	agentConfigurationConformanceRecordV1,
 	agentConfigurationCustomImageRecordV1,
 } from "../../platform-core/src/agent-configuration.conformance.ts";
-import { currentConversationExecutionRelayKeyBindingV1 as selectKey } from "./conversation-execution-key.js";
+import {
+	type ConfirmSavedPersonalRelayKeyV1,
+	currentConversationExecutionRelayKeyBindingV1,
+} from "./conversation-execution-key.js";
+
+function selectKey(
+	transaction: Parameters<
+		typeof currentConversationExecutionRelayKeyBindingV1
+	>[0],
+	input: Parameters<typeof currentConversationExecutionRelayKeyBindingV1>[1],
+) {
+	return currentConversationExecutionRelayKeyBindingV1(transaction, {
+		confirmSavedPersonalRelayKey: async () => true,
+		...input,
+	});
+}
 
 const identity: CurrentTaskUserV1 = {
 	schemaVersion: 1,
@@ -109,7 +124,7 @@ function harness(
 		unknownError?: boolean;
 		wrongIsolation?: boolean;
 		users?: CurrentTaskUserV1[];
-		manualDirectory?: "authorized" | "revoked";
+		manualDirectory?: "unrelated";
 		manualPreference?: boolean;
 	} = {},
 ) {
@@ -219,11 +234,7 @@ function harness(
 						},
 					]
 				: [];
-		if (
-			statement.includes("from platform.relay_key_versions") &&
-			options.manualDirectory &&
-			options.manualPreference === false
-		)
+		if (statement.includes("from platform.relay_key_versions"))
 			return [{ service_id: null }];
 		if (statement.includes("from platform.relay_key_subjects"))
 			return options.missingKey
@@ -241,28 +252,20 @@ function harness(
 		},
 	};
 	const relayDirectory = options.manualDirectory
-		? ({
-				async relayAuthorizations() {
-					return {
-						revision: 1,
-						directory: {
-							schemaVersion: 2,
-							instanceId: "relay",
-							subjectId: identity.userId,
-							items:
-								options.manualDirectory === "authorized"
-									? [
-											{
-												ref: "manual-account",
-												displayName: "Manual",
-												version: "v1",
-											},
-										]
-									: [],
-						},
-					};
-				},
-			} as never)
+		? {
+				relayAuthorizations: vi.fn(async () => ({
+					revision: 1,
+					directory: {
+						schemaVersion: 2,
+						instanceId: "relay",
+						subjectId: identity.userId,
+						items: [
+							{ ref: "unrelated", displayName: "Other grant", version: "v1" },
+						],
+					},
+				})),
+				agentRelayAuthorizations: vi.fn(),
+			}
 		: undefined;
 	return { transaction, userDirectory, relayDirectory, queries };
 }
@@ -366,36 +369,73 @@ describe("Execution Key selection on the caller's transaction", () => {
 		},
 	);
 
-	it.each(["authorized", "revoked"] as const)(
-		"rechecks a saved manual Key against current supplier authorization (%s)",
-		async (status) => {
-			const h = harness({ manualDirectory: status });
-			const result = await selectKey(h.transaction, {
-				authority: authority(),
+	it.each(["web", "wecom_app:binding-1", "api"])(
+		"rechecks the exact manual Key for %s even when the directory lists an unrelated grant",
+		async (channel) => {
+			const h = harness({ manualDirectory: "unrelated" });
+			const confirm = vi.fn<ConfirmSavedPersonalRelayKeyV1>();
+			confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+			const input = {
+				authority: authority(channel),
 				userDirectory: h.userDirectory,
 				relayDirectory: h.relayDirectory,
-			});
-			if (status === "authorized") {
-				expect(result?.relayKeyBinding).toMatchObject({
+				confirmSavedPersonalRelayKey: confirm,
+				...(channel === "api"
+					? { personalApiAdmissionAuthority: apiAuthority }
+					: {}),
+			};
+			expect(await selectKey(h.transaction, input)).toBeNull();
+			expect(await selectKey(h.transaction, input)).toMatchObject({
+				relayKeyBinding: {
 					purpose: "personal",
 					subjectId: identity.userId,
+					keyId: "ciphertext-1",
 					keyVersion: 7,
-				});
-			} else {
-				expect(result).toBeNull();
-			}
+				},
+			});
+			expect(confirm).toHaveBeenCalledWith(
+				{
+					subjectId: identity.userId,
+					authorizationRevision: identity.authorizationRevision,
+					keyId: "ciphertext-1",
+					keyVersion: 7,
+				},
+				expect.any(AbortSignal),
+			);
+			expect(h.relayDirectory?.relayAuthorizations).not.toHaveBeenCalled();
 		},
 	);
 
-	it("rechecks a legacy manual Key without a preference row", async () => {
-		const h = harness({ manualDirectory: "revoked", manualPreference: false });
-		expect(
-			await selectKey(h.transaction, {
+	it("rejects a legacy manual Key without a preference, registered service or confirmer", async () => {
+		const h = harness();
+		await expect(
+			selectKey(h.transaction, {
 				authority: authority(),
 				userDirectory: h.userDirectory,
-				relayDirectory: h.relayDirectory,
+				confirmSavedPersonalRelayKey: undefined,
+				reportMissingPersonalKey: true,
 			}),
-		).toBeNull();
+		).rejects.toMatchObject({ code: "personal_relay_key_unavailable" });
+	});
+
+	it("fails closed at the deadline when the confirmer ignores cancellation", async () => {
+		const h = harness();
+		const confirm = vi.fn<ConfirmSavedPersonalRelayKeyV1>(
+			() => new Promise(() => {}),
+		);
+		vi.useFakeTimers();
+		try {
+			const result = selectKey(h.transaction, {
+				authority: authority(),
+				userDirectory: h.userDirectory,
+				confirmSavedPersonalRelayKey: confirm,
+			});
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(await result).toBeNull();
+			expect(confirm.mock.calls[0]?.[1].aborted).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each([{ disabled: true }, { revision: "access-2" }])(

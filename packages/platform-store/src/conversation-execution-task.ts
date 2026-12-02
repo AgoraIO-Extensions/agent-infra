@@ -21,7 +21,10 @@ import {
 	text,
 	unavailable,
 } from "./conversation-execution-common.js";
-import { currentConversationExecutionRelayKeyBindingV1 } from "./conversation-execution-key.js";
+import {
+	type ConfirmSavedPersonalRelayKeyV1,
+	currentConversationExecutionRelayKeyBindingV1,
+} from "./conversation-execution-key.js";
 import {
 	matchesBinding,
 	parseAuthority,
@@ -260,6 +263,7 @@ export async function submitConversationTask(
 	evaluationPolicy?: EvaluationCurrentPolicyReaderV1,
 	sessionSandboxReserves?: SessionSandboxReserveConfigurationV1,
 	relayDirectory?: import("./personal-relay-selection.js").RelayDirectoryReader,
+	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
 ): ReturnType<ConversationTaskAdmissionTransactionPortV1["submitTask"]> {
 	const authority = parseAuthority(request.authority);
 	const principal = authority.taskBoundary?.principal;
@@ -391,6 +395,7 @@ export async function submitConversationTask(
 			authority,
 			modelOptionId: plan.modelOptionId,
 			relayDirectory,
+			confirmSavedPersonalRelayKey,
 			userDirectory,
 			personalApiAdmissionAuthority: authority.personalApiAdmissionAuthority,
 		},

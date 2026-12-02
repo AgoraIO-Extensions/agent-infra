@@ -31,6 +31,17 @@ export function createPlatformApiAssemblyInput(): PlatformApiAssemblyInput {
 			waitingTimeoutMs: 60_000,
 		},
 		databaseUrl: state.databaseUrl,
+		savedKeyCandidates: {
+			baseUrl: "http://fixture-worker.test",
+			serviceToken: "synthetic-worker-service-token",
+			fetch: async (_url, init) => {
+				const request = JSON.parse(String(init?.body));
+				return Response.json({
+					schemaVersion: 1,
+					confirmed: request.operation === "confirm-personal-key",
+				});
+			},
+		},
 		identity: {
 			async resolve(request) {
 				const cookie = request.headers.get("Cookie");

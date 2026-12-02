@@ -66,6 +66,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 	readonly databaseUrl: string;
 	readonly configuration: unknown;
 	readonly employeeAuthority?: EmployeeAuthority;
+	readonly confirmSavedPersonalRelayKey?: WecomWorkerDeploymentV1["confirmSavedPersonalRelayKey"];
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
 }) {
 	let worker: WecomWorker | undefined;
@@ -100,6 +101,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 					...configuration,
 					databaseUrl: options.databaseUrl,
 					sessionSandboxReserves: options.sessionSandboxReserves,
+					confirmSavedPersonalRelayKey: options.confirmSavedPersonalRelayKey,
 				});
 				worker = started;
 				return {

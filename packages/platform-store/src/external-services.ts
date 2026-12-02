@@ -463,12 +463,7 @@ export class ExternalServiceStore {
 				);
 			}
 		}
-		return selectedPersonalRelay(
-			directory,
-			revision,
-			saved,
-			manualActive && directory.items.length > 0,
-		).view;
+		return selectedPersonalRelay(directory, revision, saved, manualActive).view;
 	}
 
 	// Settlement needs only durable routing and acceptance facts, including after revocation.

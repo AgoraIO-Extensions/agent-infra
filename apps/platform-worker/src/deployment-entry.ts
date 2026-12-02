@@ -79,6 +79,7 @@ import type { PlatformWorkerInternalGatewayServerOptionsV1 } from "./runtime-nat
 import { runtimeRecoveryBudgetMs } from "./runtime-recovery-budget.js";
 import { createProductionSavedKeyCandidatesReaderV1 } from "./saved-key-candidates-production.js";
 import { createWorkerSavedKeyCandidatesApp } from "./saved-key-candidates-service.js";
+import { createSavedPersonalKeyConfirmationV1 } from "./saved-personal-key-confirmation.js";
 import { isNativeMetadataWorkerOriginV1 } from "./session-workload-adapter.js";
 import { sigCoreSdkTrialImageFromDeployment } from "./sig-core-sdk-trial.js";
 import {
@@ -214,6 +215,9 @@ type DeploymentConfiguration = (
 	readonly modelDirectory?: PlatformWorkerRuntimeModelDirectoryDeploymentPortsV1;
 	/** Deployment-owned saved-Key candidate reader; it keeps decryptor access in Worker. */
 	readonly savedKeyCandidates?: PlatformWorkerInternalGatewayServerOptionsV1;
+	readonly confirmPersonalRelayKeyUsage?: Parameters<
+		typeof createSavedPersonalKeyConfirmationV1
+	>[0]["confirmUsage"];
 	readonly savedKeyCandidatesPolicy?: AgentDefaultRelayKeyEndpointPolicyV1 & {
 		readonly port?: number;
 		readonly hostname?: string;
@@ -358,6 +362,7 @@ const {
 	modelDirectory,
 	savedKeyCandidates,
 	savedKeyCandidatesPolicy,
+	confirmPersonalRelayKeyUsage,
 } = configuration;
 
 if (
@@ -1155,6 +1160,23 @@ async function createPreparedOwning(
 			throw new Error("WORKER_EXECUTION_KEY_CONFIGURATION_INVALID");
 		}
 	}
+	const savedPersonalKeyConfirmation =
+		relayKeyDecryptor && confirmPersonalRelayKeyUsage
+			? createSavedPersonalKeyConfirmationV1({
+					databaseUrl: workload.databaseUrl,
+					decryptor: relayKeyDecryptor,
+					confirmUsage: confirmPersonalRelayKeyUsage,
+				})
+			: undefined;
+	if (savedPersonalKeyConfirmation) {
+		const previousClose = owned.close;
+		owned.close = async () => {
+			await Promise.all([
+				savedPersonalKeyConfirmation.close(),
+				previousClose?.(),
+			]);
+		};
+	}
 	const employeeAuthority =
 		oidcEmployees === undefined
 			? undefined
@@ -1172,6 +1194,7 @@ async function createPreparedOwning(
 	const wecomDeployment = createWecomDeploymentCoordinatorV1({
 		databaseUrl: workload.databaseUrl,
 		configuration: wecom,
+		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		employeeAuthority,
 		sessionSandboxReserves,
 	});
@@ -1337,6 +1360,7 @@ async function createPreparedOwning(
 			})
 		: undefined;
 	return {
+		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		// Database lease ownership is per process; Runtime service identity is deployment-bound.
 		workload: { ...workload, workerId: instanceId },
 		reservePreparation: {
@@ -1362,6 +1386,7 @@ async function createPreparedOwning(
 				? { connectionInstallation: authorizedInstallation }
 				: {}),
 			closeDeployment: async () => {
+				await savedPersonalKeyConfirmation?.close();
 				await employeeAuthority?.close();
 				await connectionDelivery?.close();
 				await installationStore?.close();
@@ -1702,7 +1727,11 @@ export async function createPlatformSavedKeyCandidatesOptionsV1(
 			: {}),
 	});
 	return {
-		app: createWorkerSavedKeyCandidatesApp({ serviceToken, reader }),
+		app: createWorkerSavedKeyCandidatesApp({
+			serviceToken,
+			reader,
+			confirmSavedPersonalRelayKey: deployment.confirmSavedPersonalRelayKey,
+		}),
 		...(savedKeyCandidatesPolicy.port === undefined
 			? {}
 			: { port: savedKeyCandidatesPolicy.port }),

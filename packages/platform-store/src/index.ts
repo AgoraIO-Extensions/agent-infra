@@ -139,6 +139,7 @@ export {
 	type PostgresConversationExecutionOptionsV1,
 	PostgresConversationExecutionTransactionV1,
 } from "./conversation-execution.ts";
+export type { ConfirmSavedPersonalRelayKeyV1 } from "./conversation-execution-key.js";
 export {
 	type ConversationExecutionDetailV1,
 	type ConversationQueryDetailV1,
