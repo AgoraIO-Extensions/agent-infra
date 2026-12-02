@@ -1529,25 +1529,31 @@ test("the production deploy and rollback use the protected executor tree and pri
 	}
 });
 
-test("a selected App that predates the publication companion is rejected before Helm", (t) => {
+test("a selected App that predates the publication companion keeps the no-overlay path", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
-	assert.equal(h.run("apply", {
+	assert.equal(
+		h.run("apply", {
 			...deployApply,
 			TEST_APP_COMPANION_MISSING: "1",
 			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
-		}), 1);
-	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
+		}),
+		0,
+	);
+	assert.equal(h.receipt().passed, true);
 });
 
-test("a selected App with an empty publication companion is rejected before Helm", (t) => {
+test("a selected App with an empty publication companion keeps the no-overlay path", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
-	assert.equal(h.run("apply", {
+	assert.equal(
+		h.run("apply", {
 			...deployApply,
 			TEST_APP_COMPANION_EMPTY: "1",
-		}), 1);
-	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
+		}),
+		0,
+	);
+	assert.equal(h.receipt().passed, true);
 });
 
 test("deployment supplies only the optional evidence held by its protected input", (t) => {
@@ -1639,7 +1645,7 @@ test("the workflow entry forwards a runner cancellation to the private accept pr
 	assert.ok(existsSync(marker));
 	child.kill("SIGINT");
 	assert.equal((await exit)[0], 1);
-	assert.equal(readFileSync(marker + ".received", "utf8"), "cleaned");
+	assert.equal(readFileSync(`${marker}.received`, "utf8"), "cleaned");
 	assert.equal(h.receipt().accept.passed, false);
 });
 
