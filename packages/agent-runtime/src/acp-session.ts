@@ -104,7 +104,10 @@ export async function openAcpSession(options: {
 	nativeId?: string;
 	/** Cancel initialization before a native Session handle is available. */
 	signal?: AbortSignal;
-	update: (notification: SessionNotification) => Promise<void>;
+	update: (
+		notification: SessionNotification,
+		observedAt?: { wall: number; monotonic: number },
+	) => Promise<void>;
 	/** Batch only the durable write; each notification remains an independent journal event. */
 	updateBatch?: (
 		notifications: readonly SessionNotification[],
@@ -253,6 +256,7 @@ export async function openAcpSession(options: {
 				}
 			} else {
 				pendingText = undefined;
+				const observedAt = { wall: Date.now(), monotonic: performance.now() };
 				updates = updates.then(async () => {
 					if (
 						(update.sessionUpdate === "tool_call" ||
@@ -260,7 +264,7 @@ export async function openAcpSession(options: {
 						(update.status === "completed" || update.status === "failed")
 					)
 						await options.launch.finishTool?.(update.toolCallId, update.status);
-					await options.update(params);
+					await options.update(params, observedAt);
 				});
 			}
 			await updates.catch(() => {});

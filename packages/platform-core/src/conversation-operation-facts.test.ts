@@ -517,6 +517,33 @@ describe("sandbox-local tool observations", () => {
 			expect(completed.durationMs).toBeUndefined();
 		},
 	);
+	it("accepts an observed local failure without a start and refuses its repeated terminal", () => {
+		const failed = {
+			...local,
+			toolId: "Read",
+			phase: "failed" as const,
+			failureCode: "operation_failed" as const,
+		};
+		expect(() =>
+			requireConversationOperationSuccessorV2([], failed),
+		).not.toThrow();
+		expect(() =>
+			requireConversationOperationSuccessorV2([failed], failed),
+		).toThrow();
+		expect(() =>
+			requireConversationOperationSuccessorV2([], {
+				...failed,
+				startedAt: "2026-09-14T12:00:01.000Z",
+			}),
+		).toThrow();
+		expect(() =>
+			requireConversationOperationSuccessorV2([], { ...failed, durationMs: 0 }),
+		).toThrow();
+		const { executionBoundary: _boundary, ...unmarked } = failed;
+		expect(() =>
+			requireConversationOperationSuccessorV2([], unmarked),
+		).toThrow();
+	});
 	it("keeps mediated operations intent-first and the boundary immutable", () => {
 		const { executionBoundary: _boundary, ...unmarked } = local;
 		expect(() =>

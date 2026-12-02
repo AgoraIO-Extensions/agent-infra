@@ -3388,26 +3388,42 @@ it.each([
 		"pi-foreign",
 		"pi-unverified",
 		"opencode",
+		"opencode-native",
+		"opencode-paseo",
+		"opencode-foreign",
 		"custom",
 	].flatMap((template) =>
-		["Bash", "Skill", "Read", "Edit", "List", "Find"].map((toolId) => [
-			template,
-			toolId,
-		]),
+		["Bash", "Skill", "Read", "Edit", "List", "Find", "Grep", "TodoWrite"].map(
+			(toolId) => [template, toolId],
+		),
 	),
 	["original-codex", "shell"],
 	["foreign-codex", "shell"],
 	["original-codex", "Skill"],
+	["original-opencode", "TodoWrite"],
+	["original-opencode", "Read"],
+	["original-opencode-paseo", "Read"],
+	["original-opencode-paseo", "TodoWrite"],
+	["opencode-paseo", "Read", "started"],
+	["opencode-paseo", "Read", "completed"],
+	["original-opencode-paseo", "Read", "started"],
+	["opencode-wrong-driver", "Grep"],
+	["original-opencode-wrong-driver", "Grep"],
+	["foreign-opencode", "TodoWrite"],
 	["claude", "shell"],
 ])(
 	"derives native observation authority from the stored Workload: %s %s",
-	async (template, toolId) => {
+	async (template, toolId, phaseOverride) => {
+		const phase = phaseOverride ?? (toolId === "Read" ? "failed" : "started");
 		const h = harness();
 		try {
 			const record = h.record();
 			if (!record?.workload) throw Error();
 			const original =
-				template === "original-codex" || template === "foreign-codex";
+				template.startsWith("original-") ||
+				["foreign-codex", "foreign-opencode"].includes(template);
+			const openCode = template.includes("opencode");
+			const wrongDriver = template.endsWith("wrong-driver");
 			const imageDigest = `sha256:${"a".repeat(64)}`;
 			const source =
 				template === "custom"
@@ -3415,7 +3431,11 @@ it.each([
 					: {
 							kind: "standard",
 							templateId:
-								original || template.startsWith("pi") ? "pi" : template,
+								original || template.startsWith("pi")
+									? "pi"
+									: openCode
+										? "opencode"
+										: template,
 							imageDigest,
 						};
 			Object.assign(record.workload.candidate.configuration, { source });
@@ -3430,11 +3450,20 @@ it.each([
 				};
 				const policy = { configurationRevision: 1, imageDigest };
 				const projection = sessionSandboxModelProjectionFixture({
-					agentId:
-						template === "foreign-codex" ? "unrelated-agent" : h.claim.agentId,
+					agentId: template.startsWith("foreign-")
+						? "unrelated-agent"
+						: h.claim.agentId,
 					configurationRevision: 1,
 					imageDigest,
-					transport: "paseo-sdk-pod",
+					...(openCode
+						? {
+								driver: wrongDriver ? ("pi" as const) : ("acp" as const),
+								templateId: "opencode",
+								...((wrongDriver || template.endsWith("-paseo")) && {
+									transport: "paseo-sdk-pod" as const,
+								}),
+							}
+						: { templateId: "codex", transport: "paseo-sdk-pod" as const }),
 				});
 				h.setRecord({ ...record, revokedAt: new Date(now) });
 				Object.assign(h.claim, {
@@ -3459,17 +3488,34 @@ it.each([
 					},
 				});
 			} else if (
-				["pi-pod", "pi-sdk", "pi-foreign", "pi-unverified"].includes(template)
+				[
+					"pi-pod",
+					"pi-sdk",
+					"pi-foreign",
+					"pi-unverified",
+					"opencode-native",
+					"opencode-paseo",
+					"opencode-foreign",
+					"opencode-wrong-driver",
+				].includes(template)
 			) {
 				const modelProjection = sessionSandboxModelProjectionFixture({
-					agentId:
-						template === "pi-foreign" ? "other-agent" : record.workload.agentId,
+					agentId: template.endsWith("-foreign")
+						? "other-agent"
+						: record.workload.agentId,
 					configurationRevision:
 						record.workload.candidate.configuration.revision,
 					imageDigest,
-					driver: "pi",
-					templateId: "pi",
-					transport: template === "pi-sdk" ? "paseo-sdk" : "paseo-sdk-pod",
+					driver: openCode && !wrongDriver ? "acp" : "pi",
+					templateId: openCode ? "opencode" : "pi",
+					...(openCode && !wrongDriver && template !== "opencode-paseo"
+						? {}
+						: {
+								transport:
+									template === "pi-sdk"
+										? ("paseo-sdk" as const)
+										: ("paseo-sdk-pod" as const),
+							}),
 				});
 				const modelConfiguration = {
 					schemaVersion: 2,
@@ -3510,7 +3556,8 @@ it.each([
 					toolId,
 					operationRef: "local",
 					attemptRef: "attempt",
-					phase: "started",
+					phase,
+					...(phase === "failed" && { failureCode: "operation_failed" }),
 					executionBoundary: "sandbox-local",
 				},
 			};
@@ -3530,7 +3577,12 @@ it.each([
 					!["shell", "List", "Find"].includes(toolId)) ||
 				(template === "original-codex" && toolId === "shell") ||
 				(template === "pi-pod" &&
-					["Read", "Edit", "List", "Find"].includes(toolId))
+					["Read", "Edit", "List", "Find", "Grep"].includes(toolId)) ||
+				(["opencode-native", "original-opencode"].includes(template) &&
+					toolId === "TodoWrite") ||
+				(["opencode-paseo", "original-opencode-paseo"].includes(template) &&
+					toolId === "Read" &&
+					phase === "failed")
 			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },

@@ -1,3 +1,4 @@
+import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { expect, it, vi } from "vitest";
 import { openCodeDeploymentReadActions } from "./opencode-deployment-skills.js";
@@ -272,3 +273,80 @@ it("settles the entry read before answering a reference request from the same ti
 		await turn.reconcile(page(item("late", reference, "failed")), turnId),
 	).toBe(true);
 });
+
+it.each([
+	"bound",
+	"foreign turn",
+	"foreign provider",
+	"foreign agent",
+	"protected path",
+])(
+	"records a failed native Read before permission only from the original OpenCode timeline: %s",
+	async (source) => {
+		const recordOperationFact = vi.fn<
+			(fact: RuntimeOperationFactV2) => Promise<void>
+		>(async () => {});
+		const respond = vi.fn();
+		const actions = {
+			entriesForPrompt: () => [],
+			allow: vi.fn(),
+			finishTool: vi.fn(),
+		};
+		const turn = openPaseoReadTurn(
+			{
+				runtimeSessionRef: agentId,
+				cwd: "/workspace",
+				recordOperationFact,
+			} as never,
+			{ actions, respond, writeInstructions: vi.fn() },
+			new AbortController().signal,
+		);
+		const page = {
+			agent: {
+				id: source === "foreign agent" ? "other" : agentId,
+				provider: source === "foreign provider" ? "acp" : provider,
+				persistence: { sessionId: "native" },
+			},
+			entries: [
+				{
+					turnId: source === "foreign turn" ? "other" : turnId,
+					timestamp: "2026-12-02T04:00:00.000Z",
+					item: {
+						type: "tool_call",
+						name: "read",
+						callId,
+						status: "failed",
+						error: "private synthetic missing path",
+						detail: {
+							type: "read",
+							filePath:
+								source === "protected path"
+									? path
+									: "/workspace/private synthetic missing path",
+						},
+					},
+				},
+			],
+		} as never;
+		await turn.reconcile(page, turnId);
+		await turn.reconcile(page, turnId);
+		await turn.close();
+		expect(respond).not.toHaveBeenCalled();
+		expect(actions.allow).not.toHaveBeenCalled();
+		expect(actions.finishTool).not.toHaveBeenCalled();
+		if (source !== "bound") {
+			expect(recordOperationFact).not.toHaveBeenCalled();
+			return;
+		}
+		expect(recordOperationFact).toHaveBeenCalledExactlyOnceWith({
+			kind: "tool",
+			toolId: "Read",
+			executionBoundary: "sandbox-local",
+			phase: "failed",
+			operationRef: expect.any(String),
+			attemptRef: expect.any(String),
+			failureCode: "operation_failed",
+			finishedAt: "2026-12-02T04:00:00.000Z",
+		});
+	},
+);

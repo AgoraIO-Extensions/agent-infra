@@ -493,18 +493,41 @@ it.each([
 	["codex", "Bash", false],
 	["pi", "Bash", false],
 	["opencode", "Bash", false],
+	["opencode", "TodoWrite", true],
+	["opencode", "Read", false],
+	["opencode-paseo", "Read", true],
+	["opencode-paseo", "Read", false, "started"],
+	["opencode-paseo", "Read", false, "completed"],
+	[
+		"opencode-paseo",
+		"Read",
+		false,
+		"failed",
+		{ startedAt: "2026-09-14T12:00:01.000Z" },
+	],
+	["opencode-paseo", "Read", false, "failed", { durationMs: 1 }],
+	["opencode-paseo", "TodoWrite", false],
+	["pi", "Grep", true],
+	[undefined, "TodoWrite", false],
 	["custom", "shell", false],
 	[undefined, "Bash", false],
 ] as const)(
 	"validates local observations against the trusted template before Core storage: %s",
-	async (template, toolId, accepted) => {
-		const facts = ["started", "completed"].map((phase) => ({
+	async (...[template, toolId, accepted, phaseOverride, timing]) => {
+		const phases = phaseOverride
+			? [phaseOverride]
+			: toolId === "Read"
+				? ["failed"]
+				: ["started", "completed"];
+		const facts = phases.map((phase) => ({
 			kind: "tool",
 			toolId,
 			operationRef: "local",
 			attemptRef: "local-attempt",
 			phase,
 			executionBoundary: "sandbox-local",
+			...(phase === "failed" && { failureCode: "operation_failed" }),
+			...timing,
 		}));
 		const wire = facts.map((payload, index) => ({
 			schemaVersion: 2,
@@ -532,7 +555,16 @@ it.each([
 			baseUrl: "http://runtime.local",
 			serviceToken: "synthetic-service-proof",
 			fetch: fetcher,
-			...(template ? { nativeToolTemplate: template as "claude" } : {}),
+			...(template
+				? {
+						nativeToolTemplate: template as
+							| "claude"
+							| "codex"
+							| "pi"
+							| "opencode"
+							| "opencode-paseo",
+					}
+				: {}),
 		});
 		const consume = async () => {
 			const history = [];

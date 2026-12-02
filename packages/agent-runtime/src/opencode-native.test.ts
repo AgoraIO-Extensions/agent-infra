@@ -1491,6 +1491,31 @@ it.skipIf(!process.env.OPENCODE_EXECUTABLE)(
 						)
 						.map((event) => (event.type === "tool" ? event.payload.phase : "")),
 				).toEqual(["started", "completed"]);
+				if (name === "todowrite") {
+					const facts = events.flatMap((event) =>
+						event.type === "operation" &&
+						event.payload.kind === "tool" &&
+						event.payload.toolId === "TodoWrite"
+							? [event.payload]
+							: [],
+					);
+					expect(facts.map((fact) => fact.phase)).toEqual([
+						"started",
+						"completed",
+					]);
+					expect(facts[0]).toMatchObject({
+						executionBoundary: "sandbox-local",
+						startedAt: expect.any(String),
+					});
+					expect(facts[1]).toMatchObject({
+						executionBoundary: "sandbox-local",
+						operationRef: facts[0]?.operationRef,
+						attemptRef: facts[0]?.attemptRef,
+						startedAt: facts[0]?.startedAt,
+						finishedAt: expect.any(String),
+						durationMs: expect.any(Number),
+					});
+				}
 				await fixture.restart();
 				expect(
 					await fixture.driver.replayEvents(ref, command.executionId),

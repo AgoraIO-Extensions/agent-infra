@@ -258,3 +258,62 @@ it("recovers confirmed and interrupted truncated Reads with a published Skill", 
 	});
 	expect(update.mock.calls).toHaveLength(5);
 });
+
+it("records an observed native grep only for the bound Turn and retains its identity", async () => {
+	const recordOperationFact = vi.fn<
+		(fact: RuntimeOperationFactV2) => Promise<void>
+	>(async () => {});
+	const reads = piPaseoWorkspaceReadFacts({
+		runtimeSessionRef: "session",
+		cwd: "/workspace",
+		directory: "/session",
+		selection: {
+			schemaVersion: 1,
+			modelOptionId: "primary",
+			reasoningLevel: "high",
+		},
+		admit: async () => {},
+		recordOperationFact,
+		update: vi.fn(),
+	});
+	const grep = {
+		type: "tool_call",
+		name: "grep",
+		callId: "native-grep",
+		status: "running",
+		error: null,
+		detail: {
+			type: "search",
+			toolName: "grep",
+			query: "private synthetic query",
+			content: "private synthetic result",
+		},
+	} as const;
+	reads.observe("other", { ...grep, callId: "foreign" });
+	reads.observe("turn", grep);
+	await reads.reconcile("turn");
+	const result = { ...grep, status: "completed" as const };
+	reads.observe("turn", result);
+	reads.observe("turn", result);
+	reads.observe("turn", { ...grep, callId: "early-failure", status: "failed" });
+	await reads.reconcile("turn");
+	reads.observe("turn", grep);
+	await reads.reconcile("turn");
+	expect(await reads.close()).toBe(false);
+	const facts = recordOperationFact.mock.calls.map(([fact]) => fact);
+	expect(
+		facts.map((fact) => [fact.kind === "tool" && fact.toolId, fact.phase]),
+	).toEqual([
+		["Grep", "started"],
+		["Grep", "completed"],
+		["Grep", "failed"],
+	]);
+	expect(facts[1]).toMatchObject({
+		executionBoundary: "sandbox-local",
+		operationRef: facts[0]?.operationRef,
+		attemptRef: facts[0]?.attemptRef,
+	});
+	expect(facts[2]).not.toHaveProperty("startedAt");
+	expect(facts[2]).not.toHaveProperty("durationMs");
+	expect(JSON.stringify(facts)).not.toContain("private synthetic");
+});

@@ -57,6 +57,17 @@ export function sandboxLocalToolId(fact: RuntimeOperationFactV2) {
 		: undefined;
 }
 
+/** The native terminal may arrive without a measured start. */
+export function startsSandboxLocalObservation(fact: RuntimeOperationFactV2) {
+	return (
+		!!sandboxLocalToolId(fact) &&
+		(fact.phase === "started" ||
+			((fact.phase === "failed" || fact.phase === "completed") &&
+				fact.startedAt === undefined &&
+				fact.durationMs === undefined))
+	);
+}
+
 /** A read-only lookup on the original native turn may confirm a previously uncertain Shell exit. */
 export function confirmsUnknownShellExit(
 	previous: RuntimeOperationFactV2,
@@ -128,7 +139,7 @@ export function appendTurnOperationFactV1(
 	if (!previous) {
 		if (
 			fact.phase !== "intent" &&
-			!(localTool && fact.phase === "started") &&
+			!(localTool && startsSandboxLocalObservation(fact)) &&
 			!collapsedStart
 		)
 			throw new RuntimeHostError(

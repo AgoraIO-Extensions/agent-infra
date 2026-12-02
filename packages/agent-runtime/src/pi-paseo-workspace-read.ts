@@ -151,11 +151,13 @@ export function piPaseoWorkspaceReadFacts(
 			if (
 				!turnId ||
 				!item.callId ||
-				!["read", "write", "edit", "ls", "find"].includes(item.name)
+				!["read", "write", "edit", "ls", "find", "grep"].includes(item.name)
 			)
 				return;
 			const detailType =
-				item.name === "ls" || item.name === "find" ? "search" : item.name;
+				item.name === "ls" || item.name === "find" || item.name === "grep"
+					? "search"
+					: item.name;
 			if (item.detail.type !== detailType && item.detail.type !== "unknown")
 				return;
 			if (
@@ -199,7 +201,7 @@ export function piPaseoWorkspaceReadFacts(
 					if (!starts.has(callId)) starts.set(callId, undefined);
 					continue;
 				}
-				if (!calls.has(callId))
+				if (!calls.has(callId) && (toolId !== "Grep" || starts.has(callId)))
 					await record(callId, toolId, "started", starts.get(callId));
 				starts.delete(callId);
 				await record(callId, toolId, phase, at);
