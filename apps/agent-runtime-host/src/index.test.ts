@@ -651,7 +651,7 @@ describe("RuntimeHost environment assembly", () => {
 					.status,
 			).toBe(401);
 			// Reach the real driver without opening a paid model or a companion Session.
-			const submit = async (channelId: string) => {
+			const submit = async (channelId: string, foreignPrivateScope = false) => {
 				const businessRequest = signed({
 					...request,
 					channelId,
@@ -670,13 +670,32 @@ describe("RuntimeHost environment assembly", () => {
 						businessRequest,
 						privateKeyField: {
 							schemaVersion: 1,
-							context: { ...context, grantId, requestDigest },
+							context: {
+								...context,
+								grantId,
+								requestDigest,
+								...(foreignPrivateScope
+									? {
+											conversationId: "other-conversation",
+											executionId: "other-execution",
+										}
+									: {}),
+							},
 							keyDelivery: { relayKey: "synthetic-qualification-key" },
 						},
 					}),
 				});
 			};
 			expect((await submit("business")).status).toBe(403);
+			const foreignPrivateScope = await submit(
+				"isolated-template-validation",
+				true,
+			);
+			expect(foreignPrivateScope.status).toBe(403);
+			expect(await foreignPrivateScope.json()).toMatchObject({
+				code: "RUNTIME_GRANT_INVALID",
+				retryable: false,
+			});
 			const evaluation = await submit("isolated-template-validation");
 			expect(await evaluation.json()).toMatchObject({
 				result: {

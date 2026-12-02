@@ -10,6 +10,7 @@ import {
 	RuntimeOperationResponseV4Schema,
 	type RuntimePinnedExecutionKeyScopeV4,
 	RuntimePinnedExecutionKeyScopeV4Schema,
+	type RuntimePrivateRelayKeyAcceptanceV1,
 	type RuntimeRestoreExecutionKeyRequestV4,
 	RuntimeRestoreExecutionKeyResponseV4Schema,
 	type RuntimeRestoreExecutionKeyTransportV4,
@@ -118,6 +119,17 @@ function scope(request: RuntimeBusinessRequestV4) {
 	});
 }
 
+function validatePrivateKey(
+	field: unknown,
+	accepted: RuntimePrivateRelayKeyAcceptanceV1,
+) {
+	try {
+		return validateRuntimePrivateRelayKeyFieldV1(field, accepted);
+	} catch {
+		runtimeAuthorizationDenied("runtime-v4-private-key");
+	}
+}
+
 export class RuntimeHostV4 {
 	constructor(private readonly options: Options) {}
 
@@ -148,14 +160,11 @@ export class RuntimeHostV4 {
 		)
 			runtimeAuthorizationDenied();
 		const pinnedScope = scope(request);
-		const privateField = validateRuntimePrivateRelayKeyFieldV1(
-			parsed.privateKeyField,
-			{
-				request,
-				grantId: claims.grantId,
-				requestDigest: claims.requestDigest,
-			},
-		);
+		const privateField = validatePrivateKey(parsed.privateKeyField, {
+			request,
+			grantId: claims.grantId,
+			requestDigest: claims.requestDigest,
+		});
 		const session = this.options.store.getSessionForQuery(
 			request.hostSessionRef,
 			request,
@@ -560,14 +569,11 @@ export class RuntimeHostV4 {
 						request,
 						submit ? original.scope.hostSessionRef : original.hostSessionRef,
 					);
-				const privateField = validateRuntimePrivateRelayKeyFieldV1(
-					transport.privateKeyField,
-					{
-						request,
-						grantId: claims.grantId,
-						requestDigest: claims.requestDigest,
-					},
-				);
+				const privateField = validatePrivateKey(transport.privateKeyField, {
+					request,
+					grantId: claims.grantId,
+					requestDigest: claims.requestDigest,
+				});
 				const digest = requestDigest(runtimeOperationDigestInputV4(request));
 				const pinned = original?.scope ?? scope(request);
 				const authority = businessAuthority(claims);
