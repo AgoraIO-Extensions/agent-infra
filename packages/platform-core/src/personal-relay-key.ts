@@ -135,6 +135,13 @@ export function createPersonalRelayKeyUseCaseV1(input: {
 	readonly currentIdentity: (
 		traceId: string,
 	) => Promise<PersonalRelayKeyIdentityV1 | null>;
+	/** Confirm the current personal payer's right to use the exact submitted Key. */
+	readonly confirmUsage?: (request: {
+		readonly subjectId: string;
+		readonly authorizationRevision: string;
+		readonly keyValue: string;
+	}) => Promise<"authorized" | "denied" | "unavailable">;
+	/** Availability check after payer authorization. */
 	readonly validate: (
 		keyValue: string,
 	) => Promise<"valid" | "invalid" | "unavailable">;
@@ -191,6 +198,7 @@ export function createPersonalRelayKeyUseCaseV1(input: {
 		work: (
 			transaction: PersonalRelayKeyTransactionV1,
 			trusted: PersonalRelayKeyRequestV1,
+			authorizationRevision: string,
 		) => Promise<PersonalRelayKeyStateV1 | null>,
 	): Promise<PersonalRelayKeyStateV1> {
 		const trusted = request(trustedInput);
@@ -198,7 +206,7 @@ export function createPersonalRelayKeyUseCaseV1(input: {
 		try {
 			const result = await input.transaction.execute(async (transaction) => {
 				const revision = await authorize(transaction, trusted);
-				const value = await work(transaction, trusted);
+				const value = await work(transaction, trusted, revision);
 				await transaction.recordAudit({
 					...trusted,
 					operation,
@@ -246,19 +254,32 @@ export function createPersonalRelayKeyUseCaseV1(input: {
 				throw new PersonalRelayKeyErrorV1("invalid_input");
 			const expectedVersion = value.expectedVersion as number | null;
 			const keyValue = value.keyValue;
-			return execute(trusted, "replace", async (transaction, actor) => {
-				const validity = await input.validate(keyValue);
-				if (validity === "invalid")
-					throw new PersonalRelayKeyErrorV1("invalid_input");
-				if (validity !== "valid")
-					throw new PersonalRelayKeyErrorV1("unavailable");
-				const replaced = await transaction.replace(
-					actor.userId,
-					expectedVersion,
-					(binding) => input.encrypt(binding, keyValue),
-				);
-				return replaced === null ? null : state(replaced);
-			});
+			return execute(
+				trusted,
+				"replace",
+				async (transaction, actor, authorizationRevision) => {
+					const confirmation = await input.confirmUsage?.({
+						subjectId: actor.userId,
+						authorizationRevision,
+						keyValue,
+					});
+					if (confirmation === "denied")
+						throw new PersonalRelayKeyErrorV1("not_authorized");
+					if (confirmation !== "authorized")
+						throw new PersonalRelayKeyErrorV1("unavailable");
+					const validity = await input.validate(keyValue);
+					if (validity === "invalid")
+						throw new PersonalRelayKeyErrorV1("invalid_input");
+					if (validity !== "valid")
+						throw new PersonalRelayKeyErrorV1("unavailable");
+					const replaced = await transaction.replace(
+						actor.userId,
+						expectedVersion,
+						(binding) => input.encrypt(binding, keyValue),
+					);
+					return replaced === null ? null : state(replaced);
+				},
+			);
 		},
 		revoke(trusted: PersonalRelayKeyRequestV1, command: unknown) {
 			const value = object(command, ["expectedVersion"]);

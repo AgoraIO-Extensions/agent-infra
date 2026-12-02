@@ -272,7 +272,7 @@ export interface PlatformApiAssemblyInput {
 	readonly userGovernance?: PostgresPlatformUserDisablesV1;
 	readonly personalRelayKeys?: Pick<
 		Parameters<typeof createPersonalRelayKeyUseCaseV1>[0],
-		"currentIdentity" | "validate" | "encrypt"
+		"currentIdentity" | "confirmUsage" | "validate" | "encrypt"
 	>;
 	readonly agentDefaultRelayKeys?: Omit<
 		Parameters<typeof createAgentDefaultRelayKeyUseCaseV1>[0],
@@ -671,6 +671,7 @@ export function assemblePlatformApi(
 			? createPersonalRelayKeyUseCaseV1({
 					transaction: personalRelayKeyStore,
 					currentIdentity: input.personalRelayKeys.currentIdentity,
+					confirmUsage: input.personalRelayKeys.confirmUsage,
 					validate: input.personalRelayKeys.validate,
 					encrypt: input.personalRelayKeys.encrypt,
 				})

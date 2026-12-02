@@ -45,6 +45,7 @@ const moduleSpecifier = new URL(
 ).href;
 const key = "SYNTHETIC_PERSONAL_RELAY_KEY_SENTINEL";
 const key2 = "SYNTHETIC_PERSONAL_REPLACEMENT_SENTINEL";
+const bobKey = "SYNTHETIC_PERSONAL_BOB_SENTINEL";
 const billingUrl = "https://billing.example.test/v1/sub2api/billing";
 const { publicKey, privateKey } = generateKeyPairSync("rsa", {
 	modulusLength: 3072,
@@ -108,7 +109,26 @@ const fetchBilling = vi.fn<typeof fetch>(async (url, init) => {
 	);
 });
 
-function deploymentInput(): ProductionPlatformApiInputV1 {
+type ConfirmUsage = NonNullable<
+	ProductionPlatformApiInputV1["confirmPersonalRelayKeyUsage"]
+>;
+
+const confirmFixtureUsage: ConfirmUsage = async ({
+	subjectId,
+	authorizationRevision,
+	keyValue,
+}) => {
+	expect(authorizationRevision).toBe("r1");
+	if (subjectId === "user_alice")
+		return keyValue === key || keyValue === key2 ? "authorized" : "denied";
+	if (subjectId === "user_bob")
+		return keyValue === bobKey ? "authorized" : "denied";
+	return "unavailable";
+};
+
+function deploymentInput(
+	confirmPersonalRelayKeyUsage: ConfirmUsage | undefined,
+): ProductionPlatformApiInputV1 {
 	const unused = async (): Promise<never> => {
 		throw new Error("Unused controlled dependency");
 	};
@@ -178,6 +198,7 @@ function deploymentInput(): ProductionPlatformApiInputV1 {
 				storageGiB: 1,
 			},
 		},
+		confirmPersonalRelayKeyUsage,
 		personalRelayKeyValidation: {
 			profile: "sub2api-key-billing-v1",
 			billingUrl,
@@ -195,8 +216,12 @@ async function withHttpResponse<T extends { readonly response?: Response }>(
 	return { ...result, response: result.response };
 }
 
-async function start() {
-	setProductionDeploymentInput(deploymentInput());
+async function start(
+	{ confirmUsage }: { confirmUsage?: ConfirmUsage } = {
+		confirmUsage: confirmFixtureUsage,
+	},
+) {
+	setProductionDeploymentInput(deploymentInput(confirmUsage));
 	const output = new PassThrough();
 	output.on("data", (chunk) => logs.push(String(chunk)));
 	const running = await startPlatformApiFromDeployment({
@@ -267,6 +292,7 @@ afterEach(async () => {
 	for (const sentinel of [
 		key,
 		key2,
+		bobKey,
 		"PRIVATE_SQL_SENTINEL",
 		"PRIVATE_IDENTITY_SENTINEL",
 	])
@@ -279,6 +305,68 @@ afterAll(async () => {
 });
 
 describe("real PostgreSQL personal Relay Key through production HTTP assembly and generated client", () => {
+	it("refuses a manual Key when the only configured dependency can confirm billing", async () => {
+		const { client } = await start({});
+		const result = await replace(client, null, bobKey);
+
+		expect(result.response.status).toBe(503);
+		expect(JSON.stringify(result.error)).not.toContain(bobKey);
+		expect(fetchBilling).not.toHaveBeenCalled();
+		expect(await counts()).toEqual({ versions: 0, current: 0, succeeded: 0 });
+	});
+
+	it("accepts a confirmed payer's Key and refuses it for another employee", async () => {
+		const { client } = await start();
+		expect(
+			(await replace(client, null, bobKey, "session_bob")).response.status,
+		).toBe(200);
+		fetchBilling.mockClear();
+
+		const result = await replace(client, null, bobKey);
+		expect(result.response.status).toBe(403);
+		expect(JSON.stringify(result.error)).not.toContain(bobKey);
+		expect(fetchBilling).not.toHaveBeenCalled();
+		expect(await counts()).toEqual({ versions: 1, current: 1, succeeded: 1 });
+	});
+
+	it.each(["missing", "expired"] as const)(
+		"refuses a manual Key with a %s payer mapping",
+		async (mapping) => {
+			const mappedUntil = mapping === "expired" ? Date.now() - 1000 : undefined;
+			const { client } = await start({
+				confirmUsage: async (request) =>
+					mappedUntil === undefined || mappedUntil <= Date.now()
+						? "unavailable"
+						: confirmFixtureUsage(request),
+			});
+
+			expect((await replace(client, null)).response.status).toBe(503);
+			expect(fetchBilling).not.toHaveBeenCalled();
+			expect(await counts()).toEqual({ versions: 0, current: 0, succeeded: 0 });
+		},
+	);
+
+	it("allows reading and clearing a saved version while payer confirmation is unavailable", async () => {
+		const { client: configured } = await start();
+		expect((await replace(configured, null)).data?.keyVersion).toBe(1);
+
+		const { client } = await start({});
+		const auth = "session_alice";
+		const initial = await withHttpResponse(
+			getPersonalRelayKeyV2({ client, auth }),
+		);
+		expect(initial.data?.keyVersion).toBe(1);
+		const cleared = await withHttpResponse(
+			revokePersonalRelayKeyV2({ client, auth, body: { expectedVersion: 1 } }),
+		);
+		expect(cleared.data).toEqual({
+			schemaVersion: 1,
+			isSet: false,
+			keyVersion: null,
+		});
+		expect(await counts()).toMatchObject({ versions: 1, current: 0 });
+	});
+
 	it("bounds anonymous refusal audit while an independent transaction holds the audit table lock", async () => {
 		const { origin } = await start();
 		const blocker = postgres(database.databaseUrl, { max: 1 });
@@ -502,7 +590,7 @@ describe("real PostgreSQL personal Relay Key through production HTTP assembly an
 		const { client } = await start();
 		const pair = await Promise.all([
 			replace(client, null),
-			replace(client, null, key2, "session_bob"),
+			replace(client, null, bobKey, "session_bob"),
 		]);
 		expect(pair.map((r) => r.response.status)).toEqual([200, 200]);
 		const cas = await Promise.all([

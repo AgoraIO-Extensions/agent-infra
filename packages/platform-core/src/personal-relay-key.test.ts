@@ -23,7 +23,7 @@ const binding = {
 	keyVersion: 1,
 } as const;
 
-function setup() {
+function setup({ confirm = true } = {}) {
 	const transaction = {
 		lockUserDisabled: vi.fn(async () => false),
 		current: vi.fn(async (): Promise<number | null> => null),
@@ -48,17 +48,59 @@ function setup() {
 	const validate = vi.fn(
 		async (): Promise<"valid" | "invalid" | "unavailable"> => "valid",
 	);
+	const confirmUsage = vi.fn(
+		async (): Promise<"authorized" | "denied" | "unavailable"> => "authorized",
+	);
 	const encrypt = vi.fn(async () => ({ encrypted: true }));
 	const keys = createPersonalRelayKeyUseCaseV1({
 		transaction: port,
 		currentIdentity,
+		confirmUsage: confirm ? confirmUsage : undefined,
 		validate,
 		encrypt,
 	});
-	return { transaction, port, currentIdentity, validate, encrypt, keys };
+	return {
+		transaction,
+		port,
+		currentIdentity,
+		confirmUsage,
+		validate,
+		encrypt,
+		keys,
+	};
 }
 
 describe("personal Relay Key governance", () => {
+	it("requires affirmative usage confirmation before encrypting a manual Key", async () => {
+		const { keys, encrypt, transaction } = setup({ confirm: false });
+		await expect(
+			keys.replace(request, { expectedVersion: null, keyValue: key }),
+		).rejects.toMatchObject({ code: "unavailable" });
+		expect(encrypt).not.toHaveBeenCalled();
+		expect(transaction.replace).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["denied", "not_authorized"],
+		["unavailable", "unavailable"],
+	] as const)(
+		"refuses %s use of a Key before availability checks or encryption",
+		async (confirmation, code) => {
+			const { keys, confirmUsage, validate, encrypt, transaction } = setup();
+			confirmUsage.mockResolvedValue(confirmation);
+			await expect(
+				keys.replace(request, { expectedVersion: null, keyValue: key }),
+			).rejects.toMatchObject({ code });
+			expect(confirmUsage).toHaveBeenCalledWith({
+				subjectId: identity.userId,
+				authorizationRevision: identity.authorizationRevision,
+				keyValue: key,
+			});
+			expect(validate).not.toHaveBeenCalled();
+			expect(encrypt).not.toHaveBeenCalled();
+			expect(transaction.replace).not.toHaveBeenCalled();
+		},
+	);
 	it("rejects unknown own __proto__ fields in commands and trusted request data", async () => {
 		const { keys, transaction, port, validate } = setup();
 		const extra = <T extends object>(value: T) =>
