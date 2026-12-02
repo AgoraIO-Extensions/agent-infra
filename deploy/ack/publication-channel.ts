@@ -104,11 +104,84 @@ function closeToManifest(actual: unknown, expected: unknown): boolean {
 	return typeof actual === "object" && actual !== null && Object.entries(expected).every(([key, value]) => closeToManifest((actual as Record<string, unknown>)[key], value));
 }
 
-function immutableProjection(resource: Resource, kind: string): unknown {
+const serverDefaults: Record<string, string[][]> = {
+	ConfigMap: [
+		["metadata", "namespace"], ["metadata", "annotations", "meta.helm.sh/release-name"],
+		["metadata", "annotations", "meta.helm.sh/release-namespace"],
+	],
+	Service: [
+		["metadata", "namespace"], ["metadata", "annotations", "meta.helm.sh/release-name"],
+		["metadata", "annotations", "meta.helm.sh/release-namespace"],
+		["spec", "clusterIP"], ["spec", "clusterIPs"], ["spec", "ipFamilies"],
+		["spec", "ipFamilyPolicy"], ["spec", "internalTrafficPolicy"],
+		["spec", "sessionAffinity"], ["spec", "sessionAffinityConfig"], ["spec", "ports", "0", "protocol"],
+	],
+	Deployment: [
+		["metadata", "namespace"], ["metadata", "annotations", "meta.helm.sh/release-name"],
+		["metadata", "annotations", "meta.helm.sh/release-namespace"], ["metadata", "annotations", "deployment.kubernetes.io/revision"],
+		["spec", "revisionHistoryLimit"], ["spec", "progressDeadlineSeconds"],
+		["spec", "minReadySeconds"], ["spec", "paused"],
+		["spec", "template", "spec", "restartPolicy"],
+		["spec", "template", "spec", "terminationGracePeriodSeconds"],
+		["spec", "template", "spec", "dnsPolicy"],
+		["spec", "template", "spec", "schedulerName"],
+		["spec", "template", "spec", "enableServiceLinks"],
+		["spec", "template", "spec", "preemptionPolicy"],
+		["spec", "template", "spec", "priority"], ["spec", "template", "spec", "hostNetwork"],
+		["spec", "template", "spec", "hostPID"], ["spec", "template", "spec", "hostIPC"],
+		["spec", "template", "spec", "shareProcessNamespace"],
+		["spec", "template", "spec", "containers", "0", "imagePullPolicy"],
+		["spec", "template", "spec", "containers", "0", "terminationMessagePath"],
+		["spec", "template", "spec", "containers", "0", "terminationMessagePolicy"],
+		["spec", "template", "spec", "containers", "1", "imagePullPolicy"],
+		["spec", "template", "spec", "containers", "1", "terminationMessagePath"],
+		["spec", "template", "spec", "containers", "1", "terminationMessagePolicy"],
+	],
+};
+
+for (const index of [0, 1]) {
+	for (const key of ["failureThreshold", "successThreshold", "timeoutSeconds"]) {
+		serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "readinessProbe", key]);
+		serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "livenessProbe", key]);
+	}
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "readinessProbe", "periodSeconds"]);
+	for (const probe of ["readinessProbe", "livenessProbe"])
+		serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), probe, "httpGet", "scheme"]);
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "terminationMessagePath"]);
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "terminationMessagePolicy"]);
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "ports", "0", "protocol"]);
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "imagePullPolicy"]);
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "env", "21", "valueFrom", "fieldRef", "apiVersion"]);
+	serverDefaults.Deployment.push(["spec", "template", "spec", "containers", String(index), "env", "24", "valueFrom", "fieldRef", "apiVersion"]);
+}
+for (const index of [0, 1]) {
+	for (const key of ["imagePullPolicy", "terminationMessagePath", "terminationMessagePolicy"])
+		serverDefaults.Deployment.push(["spec", "template", "spec", "initContainers", String(index), key]);
+}
+for (let index = 0; index < 20; index++) {
+	for (const type of ["configMap", "secret", "projected"])
+		serverDefaults.Deployment.push(["spec", "template", "spec", "volumes", String(index), type, "defaultMode"]);
+}
+
+function hasPath(value: unknown, path: string[]) {
+	let current = value as Record<string, any> | undefined;
+	for (const key of path) {
+		if (!current || !Object.hasOwn(current, key)) return false;
+		current = current[key];
+	}
+	return true;
+}
+
+function deletePath(value: unknown, path: string[]) {
+	const parent = path.slice(0, -1).reduce((current: any, key) => current?.[key], value as any);
+	if (parent) delete parent[path.at(-1)!];
+}
+
+function immutableProjection(resource: Resource, kind: string, expected?: Resource): unknown {
 
 	const value = structuredClone(resource) as Record<string, any>;
 	const metadata = value.metadata;
-	for (const key of ["uid", "resourceVersion", "generation", "creationTimestamp", "managedFields", "deletionTimestamp"]) {
+	for (const key of ["uid", "resourceVersion", "generation", "creationTimestamp", "managedFields"]) {
 		if (metadata) delete metadata[key];
 	}
 	delete value.status;
@@ -119,6 +192,9 @@ function immutableProjection(resource: Resource, kind: string): unknown {
 		if (sidecar) delete sidecar.ports;
 	}
 	if (kind === "Service") delete value.spec?.ports;
+	for (const path of serverDefaults[kind] ?? []) {
+		if (expected && !hasPath(expected, path)) deletePath(value, path);
+	}
 	return value;
 }
 
@@ -142,9 +218,9 @@ function compareChannel(expected: Objects, actual: Objects, recover: boolean) {
 	const wanted = [liveValue === expectedProxy, samePorts(live.ports, expectedApiPorts), samePorts(liveServicePorts, expectedSvcPorts)];
 	const unchanged = [liveValue === configBase, samePorts(live.ports, original.ports), samePorts(liveServicePorts, baseServicePorts)];
 	if (wanted.some((matches, index) => !matches && !unchanged[index]) ||
-		!isDeepStrictEqual(immutableProjection(liveConfig, "ConfigMap"), immutableProjection(config, "ConfigMap")) ||
-		!isDeepStrictEqual(immutableProjection(liveDeployment, "Deployment"), immutableProjection(deployment, "Deployment")) ||
-		!isDeepStrictEqual(immutableProjection(liveService, "Service"), immutableProjection(service, "Service"))) unavailable();
+		!isDeepStrictEqual(immutableProjection(liveConfig, "ConfigMap", config), immutableProjection(config, "ConfigMap")) ||
+		!isDeepStrictEqual(immutableProjection(liveDeployment, "Deployment", deployment), immutableProjection(deployment, "Deployment")) ||
+		!isDeepStrictEqual(immutableProjection(liveService, "Service", service), immutableProjection(service, "Service"))) unavailable();
 	return {
 		wanted,
 		delta: [
@@ -191,6 +267,7 @@ export function recoverPublicationChannel(cluster: Cluster, revision: number) {
 		if (declared) unavailable();
 		return { actual, ...compareChannel(expected, actual, true) };
 	};
+	const pending: Array<{ kind: string; name: string; patch: Patch[] }> = [];
 	for (let index = 0; index < targets.length; index++) {
 		const { actual, wanted, delta } = read();
 		if (!wanted[index]) {
@@ -204,9 +281,12 @@ export function recoverPublicationChannel(cluster: Cluster, revision: number) {
 			];
 			cluster.patch(kind, name, patch, true);
 			if (cluster.readRelease().version !== revision) unavailable();
-			cluster.patch(kind, name, patch, false);
+			pending.push({ kind, name, patch });
 		}
-		if (index === 1) cluster.wait();
+	}
+	for (const { kind, name, patch } of pending) {
+		cluster.patch(kind, name, patch, false);
+		if (kind === "Deployment") cluster.wait();
 	}
 	if (!read().wanted.every(Boolean)) unavailable();
 }

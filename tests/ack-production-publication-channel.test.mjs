@@ -149,11 +149,11 @@ test("rollback recovery restores the three fields in order and accepts a repeat 
 	recoverPublicationChannel(f.cluster, 153);
 	assert.deepEqual(f.calls, [
 		"dry-ConfigMap",
-		"ConfigMap",
 		"dry-Deployment",
+		"dry-Service",
+		"ConfigMap",
 		"Deployment",
 		"wait",
-		"dry-Service",
 		"Service",
 	]);
 	assert.equal(publicationChannel(f.cluster, f.release, false), "tls");
@@ -163,7 +163,23 @@ test("rollback recovery restores the three fields in order and accepts a repeat 
 	);
 	f.calls.length = 0;
 	recoverPublicationChannel(f.cluster, 153);
-	assert.deepEqual(f.calls, ["wait"]);
+	assert.deepEqual(f.calls, []);
+});
+
+test("rollback recovery tolerates known Kubernetes defaulted fields", () => {
+	const f = fixture();
+	f.resources[1].spec.revisionHistoryLimit = 10;
+	f.resources[1].spec.template.spec.restartPolicy = "Always";
+	f.resources[1].spec.template.spec.dnsPolicy = "ClusterFirst";
+	f.resources[1].spec.template.spec.containers[1].imagePullPolicy = "Always";
+	f.resources[2].spec.clusterIP = "10.0.0.10";
+	f.resources[2].spec.clusterIPs = ["10.0.0.10"];
+	f.resources[2].spec.ipFamilies = ["IPv4"];
+	f.resources[2].spec.ipFamilyPolicy = "SingleStack";
+	f.resources[2].spec.internalTrafficPolicy = "Cluster";
+	f.resources[2].spec.sessionAffinity = "None";
+	recoverPublicationChannel(f.cluster, 153);
+	assert.equal(f.resources[2].spec.ports.length, 2);
 });
 
 for (const mutate of [
