@@ -1,0 +1,74 @@
+---
+name: release
+description: 把 agent-infra 发布到预览槽位或生产。用于判断是否部署、执行部署、排查部署卡点，以及记录一次部署覆盖了哪些 Issue。发布 Agent 收到「等待部署」的 Issue 或 PR 时使用。
+---
+
+# 发布
+
+只通过本仓库的 GitHub Actions 部署 workflow 写环境；规则见[工作流 Spec §10](../../../docs/architecture/SPEC-ai-native-development-workflow.md#10-安全与验证)。
+每个步骤做完再进入下一步；不在会话里轮询运行结果，需要等待时记录后交回主会话。
+
+## 1. 读目标状态
+
+```bash
+node deploy/release/queue-status.mjs --target <production|p1>
+node scripts/dev-agents/state.mjs blocker list
+```
+
+完成条件：知道目标是 `idle`、`queued`、`running` 还是 `chain-failed`，并列出在等这个目标的 Issue。
+
+## 2. 选择动作
+
+- `queued` 或 `running`：不触发、不取消、不重跑。给在等的 Issue 记一条
+  `state.mjs log <issue> "等待 <目标> 下一次部署" --agent releaser`，交回主会话。
+- `chain-failed`：执行 `state.mjs blocker open deploy-<目标> --agent releaser`。返回 `investigate: false` 说明已有人在查，登记后交回；否则进入第 3 步。
+- `idle` 且有未部署的已合入 PR：进入第 4 步。
+- 最近一次写入成功且还有 Issue 在等：进入第 5 步。
+
+## 3. 排查部署链失败
+
+1. 用 `queue-status` 给出的失败 job、步骤和错误码，在代码里找含义：`git grep -n <错误码> -- deploy .github`。
+2. 按原因处理：
+   - 输入问题（版本、Helm 提交、镜像未同步）：修正输入后回到第 4 步；
+   - 需要改代码：交回主会话，写明错误码、失败位置和建议，由主会话派实现 Agent；
+   - 需要人（凭据、权限、外部系统）：`state.mjs blocker update deploy-<目标> waiting --conclusion "<原因>"`，交回主会话。
+3. 预检或审批类错误：只有能指出被挡住的 AC、现行规定或权限边界时才算卡点；不是这样的条件，沿原路径继续部署。
+4. 同一个错误码连续失败两次就停止重试，写结论后交回。
+
+完成条件：卡点记录里有结论，或者已经回到第 4 步。
+
+## 4. 部署
+
+- **预览**：取 main 最新且 CI 为绿的提交：`gh run list --workflow CI --branch main --event push --limit 1 --json headSha,conclusion`。
+
+  ```bash
+  gh workflow run deploy-preview.yml -f slot=p1 -f command=deploy -f branch=main -f source_sha=<SHA>
+  ```
+
+  一次部署覆盖所有在等的已合入 PR。
+
+- **生产**：开发阶段由你确定版本号。
+  1. 已有发布且镜像同步成功的版本（`queue-status` 的 `images.mirror` 为 `succeeded`）：直接部署。
+  2. 需要新版本：在 main 的提交上打 `vX.Y.Z` 并推送 tag，等 Publish images 与 Mirror images 成功后再部署。
+
+  ```bash
+  gh workflow run deploy-production.yml -f command=deploy -f version=<vX.Y.Z>
+  ```
+
+  `helm_commit` 留空，表示使用 Helm 部署仓库当前的 main。
+
+完成条件：部署运行已提交，运行编号记入每个在等 Issue 的本地状态，然后交回主会话。
+
+## 5. 部署完成后
+
+1. `queue-status --target` 显示最近一次写入成功后，把这次部署覆盖的 Issue 逐个更新为
+   `state.mjs set <issue> waiting="验收 <目标>" --agent releaser`。
+2. 有卡点记录时执行 `state.mjs blocker update deploy-<目标> resolved --conclusion "<运行编号> 成功"`。
+3. 生产部署或回滚后，用共享信息里的企业微信命令通知用户：版本号、运行编号、覆盖的 Issue。
+4. 交回主会话：列出待验收的 Issue，由主会话派验收 Agent。
+
+## helm 部署仓库
+
+- helm 仓库的 PR 由发布 Agent 负责；评审 Agent PASS 后才合入。
+- 只改环境配置、私有渲染入口与密钥；脚本、chart 和测试放进 agent-infra。
+- Draft 用标题前缀 `[DRAFT]` 表示。

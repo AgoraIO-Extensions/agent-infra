@@ -204,3 +204,78 @@ test("pull request creation runs the injected local check", async () => {
 		null,
 	);
 });
+
+test("read-only deploy commands are open and acceptance is open to the verifier", async () => {
+	for (const actor of [undefined, "implementer", "reviewer", "verifier"]) {
+		assert.equal(
+			await evaluate(
+				bash(
+					"gh workflow run deploy-preview.yml -f slot=p1 -f command=status",
+					actor,
+				),
+			),
+			null,
+		);
+		assert.equal(
+			await evaluate(
+				bash("gh workflow run deploy-production.yml -f command=verify", actor),
+			),
+			null,
+		);
+		assert.equal(
+			await evaluate(
+				bash(
+					"gh api repos/o/r/actions/workflows/deploy-production.yml/dispatches -f ref=main -f inputs[command]=diff",
+					actor,
+				),
+			),
+			null,
+		);
+		assert.match(
+			await evaluate(
+				bash(
+					"gh workflow run deploy-production.yml -f command=deploy -f version=v1.0.0",
+					actor,
+				),
+			),
+			/releaser/,
+		);
+		assert.match(
+			await evaluate(
+				bash(
+					"gh workflow run deploy-preview.yml -f command=destroy -f confirm_slot=p1",
+					actor,
+				),
+			),
+			/releaser/,
+		);
+		assert.match(
+			await evaluate(bash("gh workflow run deploy-preview.yml", actor)),
+			/releaser/,
+		);
+	}
+	assert.equal(
+		await evaluate(
+			bash(
+				"gh workflow run deploy-preview.yml -f slot=p1 -f command=accept",
+				"verifier",
+			),
+		),
+		null,
+	);
+	assert.match(
+		await evaluate(
+			bash(
+				"gh workflow run deploy-preview.yml -f slot=p1 -f command=accept",
+				"implementer",
+			),
+		),
+		/releaser/,
+	);
+	assert.match(
+		await evaluate(
+			bash("gh workflow run publish-images.yml -f command=status"),
+		),
+		/releaser/,
+	);
+});
