@@ -60,27 +60,20 @@ function matchesCatalog(binding, target) {
 	);
 }
 
-export function createTemplatePublicationImageAuthorization(catalog, file = mountedFile) {
-	return async (input, { registry, templates } = {}) => {
+export function createTemplatePublicationImageAuthorization(targets, admissionPolicyRef, file = mountedFile) {
+	return async (input) => {
 		if (!input.subjectRef.startsWith("template-publication:")) return null;
 		const denied = { status: "rejected" };
 		if (
 			input.usage !== "standard-template" ||
-			!registry?.admissionPolicyRef ||
-			input.admissionPolicyRef !== registry.admissionPolicyRef ||
-			!Array.isArray(templates) ||
-			!input.imageReference.endsWith(`@${input.immutableDigest}`)
+			!admissionPolicyRef ||
+			input.admissionPolicyRef !== admissionPolicyRef
 		) return denied;
 
 		// The publication route authenticates the subject and checks the active lease.
-		const matches = catalog.filter((target) =>
+		const matches = targets.filter((target) =>
 			target.targetImageDigest === input.immutableDigest &&
-			templates.some((template) =>
-				template.templateId === target.templateId &&
-				template.configurationRevision === target.catalogRevision &&
-				template.imageDigest === target.targetImageDigest &&
-				template.imageReference === input.imageReference
-			)
+			target.imageReference === input.imageReference
 		);
 		if (matches.length !== 1) return denied;
 		const [target] = matches;

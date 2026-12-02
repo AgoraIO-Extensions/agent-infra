@@ -113,12 +113,25 @@ const retainedTemplate = {
 	imageRepository: "registry.example.test/team/agent-runtime-claude",
 	imageDigest: `sha256:${"5".repeat(64)}`,
 };
-function deploymentFixture() {
+function deploymentFixture(publication, binding = registry) {
 	const b64 = (text) => Buffer.from(text).toString("base64");
+	const selectedTemplates = Object.fromEntries(
+		Object.entries(currentTemplates).map(([id, image]) => [
+			id,
+			{
+				...image,
+				repository: `${binding.imageReferencePrefix}/${binding.repositories.find((repo) => repo.endsWith(`/agent-runtime-${id}`))}`,
+			},
+		]),
+	);
+	const retained = {
+		...retainedTemplate,
+		imageRepository: selectedTemplates.claude.repository,
+	};
 	const bindings = Object.entries(currentTemplates).map(
 		([templateId, image]) => ({
 			templateId,
-			imageRepository: image.repository,
+			imageRepository: selectedTemplates[templateId].repository,
 			imageDigest: image.digest,
 		}),
 	);
@@ -127,22 +140,88 @@ function deploymentFixture() {
 		imageReference: `${binding.imageRepository}@${binding.imageDigest}`,
 	}));
 	const custom = {
-		endpoint: registry.endpoint,
-		imageReferencePrefix: registry.imageReferencePrefix,
+		endpoint: binding.endpoint,
+		imageReferencePrefix: binding.imageReferencePrefix,
 	};
-	const api = `export const apiInput={registry:${JSON.stringify(custom)},templates:${JSON.stringify(apiTemplates)}};`;
-	const worker = `const templateModelBindings=${JSON.stringify([...bindings, retainedTemplate])};\nconst base={registry:${JSON.stringify(custom)},templateModelBindings,policy:{imagePullSecretName:"node-pull"}};export const workloadInput=base;`;
+	const registryFields = JSON.stringify(custom).slice(1, -1);
+	const publicationPolicy = publication
+		? `,policy:{async authorize(input) {
+			if (typeof authorizeTemplatePublicationImage === "function") {
+				const decision = await authorizeTemplatePublicationImage(input${publication.legacyCallback ? ", apiInput" : ""});
+				if (decision !== null) return decision;
+			}
+			return {status:"rejected"};
+		}}`
+		: "";
+	const api = `export const apiInput={registry:{${registryFields}${publicationPolicy}},templates:${JSON.stringify(apiTemplates)}};`;
+	const worker = `const templateModelBindings=${JSON.stringify([...bindings, retained])};\nconst base={registry:${JSON.stringify(custom)},templateModelBindings,policy:{imagePullSecretName:"node-pull"}};export const workloadInput=base;`;
+	const receipts = Object.fromEntries(
+		bindings.map(({ templateId, imageDigest }) => [
+			`template-validation-${templateId}.json`,
+			b64(
+				JSON.stringify({
+					schemaVersion: 2,
+					candidate: {
+						templateId,
+						imageDigest,
+						configurationRevision: "catalog-v2",
+					},
+					adoption: { target: { installationId: "test-installation" } },
+				}),
+			),
+		]),
+	);
 	const documents = render({
-		standardTemplateRegistry: registry,
+		standardTemplateRegistry: binding,
+		...(publication && {
+			automaticTemplatePublication: publication.pending
+				? { enabled: false }
+				: {
+						enabled: true,
+						origin: "https://publication.example.test",
+						secretRef: {
+							name: "publication-authority",
+							key: "publications.json",
+						},
+						publicationIds: Object.fromEntries(
+							bindings.map(({ templateId }) => [
+								templateId,
+								`release-${templateId}`,
+							]),
+						),
+						imageAdmissionPolicyRef: "ack-template-policy",
+					},
+			deploymentRelease: {
+				manifests: {
+					"templates-amd64": {
+						images: Object.fromEntries(
+							bindings.map(({ templateId, imageDigest }) => [
+								templateId,
+								{
+									repository: `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-${templateId}`,
+									digest: imageDigest,
+								},
+							]),
+						),
+					},
+				},
+			},
+			imageCaches: {
+				images: apiTemplates.map(({ imageReference }) => imageReference),
+			},
+		}),
 		configuration: {
 			enabled: true,
-			api: { "configuration.mjs": b64(api) },
+			api: {
+				"configuration.mjs": b64(api),
+				...(publication && !publication.pending && receipts),
+			},
 			worker: { "configuration.mjs": b64(worker) },
 		},
 	});
 	documents.push({
 		kind: "Secret",
-		metadata: { name: registry.credentialsSecretRef.name },
+		metadata: { name: binding.credentialsSecretRef.name },
 		data: {
 			"identity.json": b64('{"username":"synthetic","password":"synthetic"}'),
 		},
@@ -151,12 +230,53 @@ function deploymentFixture() {
 		documents,
 		namespace: "agent-infra",
 		imagePullSecretName: "node-pull",
-		binding: registry,
-		currentTemplates,
-		retainedTemplates: [retainedTemplate],
-		requiredRetainedTemplates: [retainedTemplate],
+		binding,
+		currentTemplates: selectedTemplates,
+		retainedTemplates: [retained],
+		requiredRetainedTemplates: [retained],
 	};
 }
+
+test("formal Registry preflight accepts the single-argument publication callback in full and pending renders", () => {
+	const publishedRegistry = {
+		...registry,
+		endpoint: "https://ghcr.io",
+		imageReferencePrefix: "ghcr.io",
+		repositories: registry.repositories.map((repo) =>
+			repo.replace("team/", "agoraio-extensions/agent-infra/"),
+		),
+	};
+	for (const profile of [registry, publishedRegistry]) {
+		for (const pending of [false, true]) {
+			const fixture = deploymentFixture({ pending }, profile);
+			const api = fixture.documents.find(
+				(document) =>
+					document.kind === "Secret" &&
+					document.metadata.labels?.["app.kubernetes.io/component"] ===
+						"platform-api" &&
+					document.data?.["configuration.mjs"],
+			);
+			assert.equal(
+				Object.hasOwn(api.data, "template-publication.mjs"),
+				!pending,
+			);
+			assert.equal(
+				Object.hasOwn(api.data, "template-validation-pi.json"),
+				!pending,
+			);
+			const legacy = validateStandardTemplateRegistryDeploymentV1(
+				deploymentFixture({ pending, legacyCallback: true }, profile),
+			);
+			assert.equal(
+				legacy.failureCode,
+				"STANDARD_TEMPLATE_REGISTRY_BINDING_INVALID",
+			);
+			assert.equal(legacy.consumer, "api");
+			const receipt = validateStandardTemplateRegistryDeploymentV1(fixture);
+			assert.equal(receipt.status, "passed", JSON.stringify(receipt));
+		}
+	}
+});
 
 test("formal deployment preflight accepts matching consumer modules and their published current and retained references", () => {
 	const receipt = validateStandardTemplateRegistryDeploymentV1(

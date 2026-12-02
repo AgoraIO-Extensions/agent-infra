@@ -28,6 +28,36 @@ Environment resource and configuration projections.
 {{- toJson $catalog -}}
 {{- end }}
 
+{{/* Join the release artifact to the approved Registry and the rendered pull reference. */}}
+{{- define "agentInfra.publicationImageTargets" -}}
+{{- $values := .root.Values -}}
+{{- $targets := list -}}
+{{- range $target := .catalog -}}
+{{- $name := printf "agent-runtime-%s" $target.templateId -}}
+{{- $image := dig "manifests" "templates-amd64" "images" $target.templateId (dict) ($values.deploymentRelease | default dict) -}}
+{{- if or (ne ($image.repository | default "") (printf "ghcr.io/agoraio-extensions/agent-infra/%s" $name)) (ne ($image.digest | default "") $target.targetImageDigest) -}}
+{{- fail (printf "publication %s must match its formal release image" $target.publicationId) -}}
+{{- end -}}
+{{- $registry := $values.standardTemplateRegistry -}}
+{{- $prefix := required "publication image admission requires the standard-template Registry prefix" $registry.imageReferencePrefix -}}
+{{- $repositories := list -}}
+{{- range $repository := $registry.repositories -}}
+{{- if eq (base $repository) $name -}}
+{{- $repositories = append $repositories $repository -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (len $repositories) 1 -}}
+{{- fail (printf "publication %s requires exactly one approved Registry repository" $target.publicationId) -}}
+{{- end -}}
+{{- $reference := printf "%s/%s@%s" $prefix (first $repositories) $target.targetImageDigest -}}
+{{- if not (has $reference $values.imageCaches.images) -}}
+{{- fail (printf "publication %s must match the rendered release pull reference" $target.publicationId) -}}
+{{- end -}}
+{{- $targets = append $targets (merge (dict "imageReference" $reference) $target) -}}
+{{- end -}}
+{{- toJson $targets -}}
+{{- end }}
+
 {{/* Non-secret opt-in projection; keep hashing and Secret bytes on the same files. */}}
 {{/* The deployment-owned publication credential is mounted separately. Only the adapters
 and release-pinned publication IDs are part of the hashed configuration. */}}
@@ -41,7 +71,15 @@ and release-pinned publication IDs are part of the hashed configuration. */}}
 {{- if hasKey $files $file -}}{{- fail "automaticTemplatePublication conflicts with reserved template-publication.mjs" -}}{{- end -}}
 {{- $module := required "automaticTemplatePublication requires configuration.mjs for both API and Worker" (index $files "configuration.mjs") | b64dec -}}
 {{- $catalog := include "agentInfra.selectedPublicationCatalog" $root -}}
-{{- $declaration := printf "import {createApiPublicationConfiguration,createTemplatePublicationImageAuthorization} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();\nconst authorizeTemplatePublicationImage=createTemplatePublicationImageAuthorization(%s);" $catalog -}}
+{{- $declaration := "" -}}
+{{- if eq .component "api" -}}
+{{- $policy := $pub.imageAdmissionPolicyRef | default "" -}}
+{{- $targets := "[]" -}}
+{{- if $policy -}}
+{{- $targets = include "agentInfra.publicationImageTargets" (dict "root" $root "catalog" ($catalog | fromJsonArray)) -}}
+{{- end -}}
+{{- $declaration = printf "import {createApiPublicationConfiguration,createTemplatePublicationImageAuthorization} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();\nconst authorizeTemplatePublicationImage=createTemplatePublicationImageAuthorization(%s,%s);" $targets (toJson $policy) -}}
+{{- end -}}
 {{- $bootstrap := $pub.bootstrapPrepareIds | default dict -}}
 {{- if $bootstrap -}}
 {{- if or (ne (dig "version" "" ($root.Values.deploymentRelease | default dict)) "v0.1.7") (ne (dig "source" "sha" "" $root.Values.deploymentRelease) "e423c29734e17aad2414c2ed09fba6dc0586ee21") (not $root.Values.files.enabled) (not (empty $pub.publicationIds)) (ne (len $bootstrap) (len (uniq (values $bootstrap)))) -}}

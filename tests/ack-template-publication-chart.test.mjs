@@ -37,7 +37,7 @@ const publicationId = "release-pi-v2";
 const targetImageDigest = "sha256:" + "a".repeat(64);
 const catalogRevision = "revision-v2";
 const deploymentRef = "installation-test";
-const imageReference = `ghcr.io/fixture/agent-runtime-pi@${targetImageDigest}`;
+const imageReference = `registry.example.test/fixture/agent-runtime-pi@${targetImageDigest}`;
 const admissionPolicyRef = "ack-template-policy";
 const stagedImageDigest = `sha256:${"b".repeat(64)}`;
 const stagedImageReference = `ghcr.io/fixture/agent-runtime-codex@${stagedImageDigest}`;
@@ -60,31 +60,44 @@ const fixture = (origin) => ({
 		enabled: true,
 		origin,
 		publicationIds: { pi: publicationId },
+		imageAdmissionPolicyRef: admissionPolicyRef,
 		secretRef: { name: "publication-authority", key: "publications.json" },
 	},
+	standardTemplateRegistry: {
+		endpoint: "https://registry.example.test",
+		imageReferencePrefix: "registry.example.test",
+		repositories: ["claude", "codex", "opencode", "pi"].map(
+			(id) => `fixture/agent-runtime-${id}`,
+		),
+		authentication: {
+			realm: "https://registry.example.test/token",
+			service: "fixture",
+		},
+		credentialsSecretRef: {
+			name: "registry-authority",
+			key: "credentials.json",
+		},
+	},
+	deploymentRelease: {
+		manifests: {
+			"templates-amd64": {
+				images: {
+					pi: {
+						repository:
+							"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-pi",
+						digest: targetImageDigest,
+					},
+				},
+			},
+		},
+	},
+	imageCaches: { images: [imageReference] },
 	configuration: {
 		enabled: true,
 		api: {
 			"configuration.mjs": b64(`
-export const apiInput = {
-  registry: {admissionPolicyRef: ${JSON.stringify(admissionPolicyRef)}},
-  templates: ${JSON.stringify([
-		{
-			templateId,
-			imageDigest: targetImageDigest,
-			imageReference,
-			configurationRevision: catalogRevision,
-		},
-		{
-			templateId: "codex",
-			imageDigest: stagedImageDigest,
-			imageReference: stagedImageReference,
-			configurationRevision: "revision-v3",
-		},
-	])},
-};
 export async function authorizeImage(input) {
-  return await authorizeTemplatePublicationImage(input, apiInput) ?? {status: "existing-policy"};
+  return await authorizeTemplatePublicationImage(input) ?? {status: "existing-policy"};
 }
 `),
 			"template-validation-pi.json": b64(
@@ -365,6 +378,23 @@ test("publication is opt-in and both deployments must use valid pinned catalog i
 	const disabled = render({});
 	assert.equal(disabled.status, 0, disabled.stderr);
 	assert.doesNotMatch(disabled.stdout, /name: template-publication/);
+	const unconfigured = fixture("https://control.invalid");
+	delete unconfigured.automaticTemplatePublication.imageAdmissionPolicyRef;
+	const result = render(unconfigured);
+	assert.equal(result.status, 0, result.stderr);
+	const api = parseAllDocuments(result.stdout)
+		.map((doc) => doc.toJSON())
+		.find(
+			(doc) =>
+				doc.kind === "Secret" &&
+				doc.metadata.labels?.["app.kubernetes.io/component"] ===
+					"platform-api" &&
+				doc.data?.["configuration.mjs"],
+		);
+	assert.match(
+		Buffer.from(api.data["configuration.mjs"], "base64").toString(),
+		/createTemplatePublicationImageAuthorization\(\[\],""\)/,
+	);
 	for (const change of [
 		(v) => {
 			v.automaticTemplatePublication.origin = "http://control.invalid";
@@ -386,6 +416,32 @@ test("publication is opt-in and both deployments must use valid pinned catalog i
 					},
 				},
 			};
+		},
+		(v) => {
+			delete v.deploymentRelease.manifests["templates-amd64"].images.pi;
+		},
+		(v) => {
+			v.deploymentRelease.manifests["templates-amd64"].images.pi.repository =
+				"ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
+		},
+		(v) => {
+			v.deploymentRelease.manifests["templates-amd64"].images.pi.repository =
+				"other.example.test/untrusted/agent-runtime-pi";
+		},
+		(v) => {
+			delete v.standardTemplateRegistry;
+		},
+		(v) => {
+			v.standardTemplateRegistry.repositories[0] = "other/agent-runtime-pi";
+		},
+		(v) => {
+			v.standardTemplateRegistry.repositories[3] = "other/agent-runtime-pi";
+		},
+		(v) => {
+			v.standardTemplateRegistry.imageReferencePrefix = "wrong.example.test";
+		},
+		(v) => {
+			v.imageCaches.images = [];
 		},
 	]) {
 		const values = fixture("https://control.invalid");
