@@ -57,24 +57,41 @@ function protectionFor(rules, base) {
 
 function checkView(check) {
 	const run = check.__typename === "CheckRun";
+	const workflowRun = check.checkSuite?.workflowRun;
 	return {
 		name: run ? check.name : check.context,
 		status: run ? check.status : check.state,
 		conclusion: run ? check.conclusion : check.state,
 		url: check.detailsUrl ?? check.targetUrl ?? "",
 		createdAt:
-			check.checkSuite?.workflowRun?.createdAt ??
-			check.createdAt ??
-			check.startedAt ??
-			"",
+			workflowRun?.createdAt ?? check.createdAt ?? check.startedAt ?? "",
+		workflow: workflowRun?.workflow?.name ?? null,
+		runId: workflowRun?.databaseId ?? null,
 		completed: run ? check.status === "COMPLETED" : check.state !== "PENDING",
 	};
 }
 
-// Keep only the newest result per check name: reruns leave older results in the rollup.
+// Keep only the newest result per check name: reruns leave older results in the
+// rollup. A newer run of the same workflow supersedes every job of the older
+// run, even before the new run has created the job with the same name.
 export function latestChecks(contexts) {
+	const views = contexts.map(checkView);
+	const newestRun = new Map();
+	for (const view of views) {
+		if (view.workflow && view.runId)
+			newestRun.set(
+				view.workflow,
+				Math.max(newestRun.get(view.workflow) ?? 0, view.runId),
+			);
+	}
 	const byName = new Map();
-	for (const view of contexts.map(checkView)) {
+	for (const view of views) {
+		if (
+			view.workflow &&
+			view.runId &&
+			view.runId < newestRun.get(view.workflow)
+		)
+			continue;
 		const previous = byName.get(view.name);
 		if (
 			!previous ||
@@ -132,7 +149,14 @@ export function diagnose(
 	}
 	const commit = pr.commits.nodes[0]?.commit;
 	const checks = latestChecks(commit?.statusCheckRollup?.contexts?.nodes ?? []);
-	const failed = checks.filter((check) => FAILED.has(check.conclusion));
+	// A cancelled optional check is a concurrency artifact and does not block
+	// merging; a cancelled required check still does.
+	const required = new Set(rule?.requiredStatusCheckContexts ?? []);
+	const failed = checks.filter(
+		(check) =>
+			FAILED.has(check.conclusion) &&
+			(check.conclusion !== "CANCELLED" || required.has(check.name)),
+	);
 	if (failed.length > 0) {
 		const first = failed.find((check) => check.url)?.url;
 		add(
