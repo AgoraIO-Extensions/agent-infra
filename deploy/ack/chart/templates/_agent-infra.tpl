@@ -35,9 +35,15 @@ and release-pinned publication IDs are part of the hashed configuration. */}}
 {{- $root := .root -}}
 {{- $files := .files -}}
 {{- $pub := $root.Values.automaticTemplatePublication -}}
+{{- $file := "template-publication.mjs" -}}
+{{- $workerCompanion := "" -}}
+{{/* The production renderer supplies the selected App's Worker module. Pending renders drop it. */}}
+{{- if eq .component "worker" -}}
+{{- $workerCompanion = get $files $file -}}
+{{- $_ := unset $files $file -}}
+{{- end -}}
 {{- if $pub.enabled -}}
 {{- if not $root.Values.configuration.enabled -}}{{- fail "automaticTemplatePublication requires configuration.enabled" -}}{{- end -}}
-{{- $file := "template-publication.mjs" -}}
 {{- if hasKey $files $file -}}{{- fail "automaticTemplatePublication conflicts with reserved template-publication.mjs" -}}{{- end -}}
 {{- $module := required "automaticTemplatePublication requires configuration.mjs for both API and Worker" (index $files "configuration.mjs") | b64dec -}}
 {{- $catalog := include "agentInfra.selectedPublicationCatalog" $root -}}
@@ -68,7 +74,7 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
 {{- if eq .component "worker" -}}
 {{- $declaration = printf "import {createWorkerPublicationConfiguration} from './template-publication.mjs';\nexport const automaticTemplatePublications=process.env.AGENT_INFRA_CACHE_PLAN_COLLECTOR === 'true' ? [] : await createWorkerPublicationConfiguration(%s,%s);" (toJson $pub.origin) $catalog -}}
 {{- end -}}
-{{- $_ := set $files $file ($root.Files.Get "files/template-publication.mjs" | b64enc) -}}
+{{- $_ := set $files $file ($workerCompanion | default ($root.Files.Get "files/template-publication.mjs" | b64enc)) -}}
 {{- $_ := set $files "configuration.mjs" (printf "%s\n%s\n" $module $declaration | b64enc) -}}
 {{- end -}}
 {{- end }}

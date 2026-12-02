@@ -119,11 +119,15 @@ function publicationNetworkInputs(
 	enabled,
 	addition = "",
 	networkSource = null,
+	workerCompanion = null,
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "acs-publication-network-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const values = fixture("https://control.invalid");
 	values.automaticTemplatePublication.enabled = enabled;
+	if (workerCompanion)
+		values.configuration.worker["template-publication.mjs"] =
+			b64(workerCompanion);
 	values.agentWorkloadScheduling = { enabled: true, compute: "acs" };
 	values.sessionRuntimeScheduling = { enabled: true, compute: "acs" };
 	values.configuration.worker["configuration.mjs"] = b64(
@@ -170,6 +174,40 @@ function publicationNetworkInputs(
 		});
 	return { derive, manifest, files, pod, worker, secret };
 }
+
+test("the Worker renders selected App companion bytes only when publication is enabled", async (t) => {
+	const name = "template-publication.mjs";
+	const bytes = readFileSync(join(chart, "files", name));
+	const supplied = Buffer.concat([
+		bytes,
+		Buffer.from("\n// selected App bytes\n"),
+	]);
+	const network = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	).replace("policy: {", "policy: { runtimeAuth: {},");
+	const pending = publicationNetworkInputs(t, false, "", network, supplied);
+	assert.equal(pending.files[name], undefined);
+	assert.equal(
+		pending.worker.volumeMounts.some((mount) => mount.subPath === name),
+		false,
+	);
+	const full = publicationNetworkInputs(t, true, "", network, supplied);
+	assert.deepEqual(readFileSync(full.files[name]), supplied);
+	const rendered = parseAllDocuments(full.manifest()).map((doc) => doc.toJS());
+	const api = rendered.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-api",
+	);
+	const apiSecret = api.spec.template.spec.volumes.find(
+		(volume) => volume.name === "api-configuration",
+	).secret.secretName;
+	assert.equal(
+		rendered.find(
+			(item) => item.kind === "Secret" && item.metadata.name === apiSecret,
+		).data[name],
+		b64(bytes),
+	);
+});
 
 test("automatic publication preserves the ACS network policy and binds its mounted companion", async (t) => {
 	const plain = await publicationNetworkInputs(t, false).derive();
