@@ -873,13 +873,20 @@ function preparation(context: Context) {
 				context.receipt.preflight = "measured";
 			}
 		},
-		publish(admitPublication: () => void): boolean {
+		publish(checkDiff: () => void, admitResultWrite: () => void): boolean {
 			const snapshot = exportSnapshot(root, source, checked);
 			const archiveFile = join(context.work, "revision-preflight-results");
 			writeFileSync(archiveFile, pack(snapshot, []), { mode: 0o600 });
 			context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE = archiveFile;
 			const payload = pack(snapshot, stored, archived.length ? undefined : active);
-			admitPublication();
+			checkDiff();
+			if (context.receipt.preflight === "measured") {
+				const confirmed = status();
+				if (!confirmed.sameInstallation || !confirmed.current || !confirmed.retained ||
+					!isDeepStrictEqual(exportSnapshot(root, source, confirmed), snapshot))
+					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence changed before storing it");
+			}
+			admitResultWrite();
 			if (payload !== encoded) {
 				const patch = join(context.work,"preflight-results.patch");
 				writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:version},data:{"results.gz":payload}}),{mode:0o600});
@@ -1067,8 +1074,10 @@ async function apply(context: Context): Promise<void> {
 				baseline.confirm();
 			};
 			preflight.finish(() => beforeWrite(true));
-			const resultPublished = preflight.publish(() => { diff(); beforeWrite(); });
-			if (resultPublished) beforeWrite();
+			const measured = context.receipt.preflight === "measured";
+			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
+			const resultPublished = preflight.publish(diff, () => beforeWrite(measured));
+			if (measured || resultPublished) beforeWrite();
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
 			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
 			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });

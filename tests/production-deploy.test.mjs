@@ -365,6 +365,7 @@ function harness({
 	acsSession = false,
 	preflightReady = true,
 	retainedReady = true,
+	measuredValidation,
 	measurementFails = false,
 	sameInstallation = true,
 	revisionChangesDuringMeasurement = false,
@@ -475,10 +476,15 @@ if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
 	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
 }
 if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
-const current = (${preflightReady} || existsSync(new URL("../.current", import.meta.url))) &&
-  Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url))) &&
-  readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8") === "{}";
-console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained: ${retainedReady} || existsSync(new URL("../.retained", import.meta.url)),
+const complete = Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
+const validation = complete && readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8");
+const current = ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", import.meta.url))) && validation === "{}"`};
+const retained = ${
+			measuredValidation
+				? `complete && readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8") === ${JSON.stringify(measuredValidation)}`
+				: `${retainedReady} || existsSync(new URL("../.retained", import.meta.url))`
+		};
+console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync(new URL("../.current", import.meta.url)), current, retained,
   capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files }));
 `,
 	);
@@ -540,6 +546,9 @@ echo "pod agent-infra-api-1 10.0.1.2 cn-hangzhou.10.0.1.219"
 if [[ "$2" == rollback && "$4" != --check ]]; then test "$AGENT_INFRA_ROLLBACK_FROM" = 112 || exit 7; fi
 if [[ "$2" == rollback ]]; then test -d "$AGENT_INFRA_SOURCE_WORKTREE" && test "$AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE" = "${executorTree}"; fi
 if [[ "$2" == gate ]]; then
+  if [[ "$3" != --preflight-pending && "\${TEMPLATE_PUBLICATION_UNPREPARED:-}" == 1 ]]; then
+    echo 'template publication must be prepared before the catalog switch'; exit 1
+  fi
   printf '%s' '${JSON.stringify({ kind: "agent-infra-deploy-gate", currentRevision: installed ? 112 : null, approvalReasons: gateReasons, rolls: ["api"], activeExecutions: 0, migrations: { platform: { pending: 0, databaseAhead: false }, directory: { pending: 0, databaseAhead: false } } })}' > "\${@: -1}"
   if [[ "\${MOVE_AFTER_GATE_HISTORY:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "revision-moved"))}; fi
   if [[ "\${REMOVE_BASELINE_DURING_GATE:-}" == 1 ]]; then rm -f ${JSON.stringify(clusterBaseline)}; fi
@@ -556,9 +565,23 @@ if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
   ${measurementFails ? "exit 8" : ":"}
   ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
   if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
-  if [[ "$2" == preflight ]]; then touch "$(dirname "$0")/.current"; else touch "$(dirname "$0")/.retained"; fi
+  if [[ "$2" == preflight ]]; then
+    ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json"` : ":"}
+    touch "$(dirname "$0")/.current"
+  else
+    ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/worker/execution-capacity-profiles.json"` : ":"}
+    touch "$(dirname "$0")/.retained"
+  fi
 fi
 if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
+if [[ "$2" == diff && -f "$(dirname "$0")/.current" ]]; then
+  case "\${CHANGE_AFTER_MEASUREMENT:-}" in
+    main) touch ${JSON.stringify(join(root, "main-moved"))} ;;
+    baseline) rm -f ${JSON.stringify(clusterBaseline)} ;;
+    evidence) rm -f "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json" ;;
+    image) printf '%s' '${JSON.stringify(imageCheck(true))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"; exit 2 ;;
+  esac
+fi
 if [[ "$2" == diff || "$2" == deploy || "$3" == --preflight-pending ]]; then
   printf '%s' '${JSON.stringify(imageCheck(missingImage))}' > "$AGENT_INFRA_IMAGE_CHECK_OUTPUT"
   ${missingImage ? 'echo "missing: registry.internal.invalid/team/agent-infra/agent-runtime-codex"; exit 2' : ":"}
@@ -644,7 +667,18 @@ case "$*" in
     if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.json"]=Buffer.from("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
 
   *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
-  *"patch secret production-preflight-results"*) while [[ "$1" != "--patch-file" ]]; do shift; done; cp "$2" ${JSON.stringify(join(root, "cache.json"))}; if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
+  *"patch secret production-preflight-results"*)
+    while [[ "$1" != "--patch-file" ]]; do shift; done
+    node -e 'const fs=require("node:fs"),[patch,file]=process.argv.slice(1);
+      const update=JSON.parse(fs.readFileSync(patch));
+      if (process.env.RESULT_CAS_CONFLICT==="1") {
+        fs.writeFileSync(file,JSON.stringify({...update,metadata:{resourceVersion:"2",annotations:{writer:"concurrent"}}}));
+      }
+      const current=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{metadata:{resourceVersion:"1"}};
+      if (update.metadata.resourceVersion!==current.metadata.resourceVersion) process.exit(1);
+      update.metadata.resourceVersion=String(1+Number(current.metadata.resourceVersion));
+      fs.writeFileSync(file,JSON.stringify(update));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
+    if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
   *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi; printf '%s' '${JSON.stringify(secret)}' ;;
   *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
     ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
@@ -764,7 +798,9 @@ esac`,
 		`case "$1" in
   fetch) printf '%s\\n' "\${@: -1}" > ${JSON.stringify(join(root, "checked-out-source"))} ;;
   rev-parse) cat ${JSON.stringify(join(root, "checked-out-source"))} ;;
-  ls-remote) printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}" ;;
+  ls-remote)
+    if [[ -f ${JSON.stringify(join(root, "main-moved"))} ]]; then printf '%s\\trefs/heads/main\\n' "${otherSha}"
+    else printf '%s\\trefs/heads/main\\n' "\${LATEST_ENV_SHA:-${remoteMain}}"; fi ;;
   clone) mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" ;;
   -C) case "$3" in
         rev-parse) case "$2" in *source) echo ${sourceSha} ;; *) echo "\${LATEST_ENV_SHA:-${remoteMain}}" ;; esac ;;
@@ -839,6 +875,8 @@ esac`,
 			}),
 		calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
+		resultSecret: () =>
+			JSON.parse(readFileSync(join(root, "cache.json"), "utf8")),
 		toolCalls: () => readFileSync(toolCalls, "utf8"),
 		networkInputs: () =>
 			readFileSync(join(root, "network-inputs"), "utf8")
@@ -1106,6 +1144,117 @@ test("an evicted cluster-only snapshot is recovered from the rolled back Helm re
 	);
 	assert.equal(h.receipt().preflight, "reuse");
 });
+test("#4916 Apply keeps complete measurements when a template publication is unprepared", (t) => {
+	const capacity = '{"storageSize":"2Gi"}';
+	const measuredValidation = '{"measured":"private-fixture"}';
+	const h = harness({ acceptance: true, capacity, measuredValidation });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "required");
+	assert.equal(
+		h.run("apply", { ...deployApply, TEMPLATE_PUBLICATION_UNPREPARED: "1" }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_STEP_FAILED: gate failed/u);
+	assert.equal(h.receipt().preflight, "measured");
+	assert.ok(h.calls().includes("deploy.sh prod preflight"));
+	assert.ok(h.calls().includes("deploy.sh prod preflight-retained"));
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
+	const resultSecret = h.resultSecret();
+	assert.equal(resultSecret.metadata.resourceVersion, "2");
+	const [snapshot] = JSON.parse(
+		gunzipSync(Buffer.from(resultSecret.data["results.gz"], "base64")),
+	);
+	assert.equal(snapshot.source, sourceSha);
+	assert.equal(
+		snapshot.capacity,
+		preflightCapacityInputSha256(Buffer.from(capacity)),
+	);
+	assert.equal(Object.keys(snapshot.files).length, 14);
+	for (const key of [
+		"api/template-validation-codex.json",
+		"worker/execution-capacity-profiles.json",
+	])
+		assert.equal(
+			Buffer.from(snapshot.files[key], "base64").toString(),
+			measuredValidation,
+		);
+	for (const output of [
+		h.stdout(),
+		h.stderr(),
+		JSON.stringify(h.receipt()),
+		h.summary(),
+	])
+		assert.doesNotMatch(output, /private-fixture/u);
+
+	const previousCalls = h.calls().length;
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(h.receipt().preflight, "reuse");
+	assert.equal(h.run("apply", deployApply), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "reuse");
+	const retry = h.calls().slice(previousCalls);
+	assert.ok(
+		retry.some((call) => call.startsWith("deploy.sh prod gate --output")),
+	);
+	assert.ok(retry.includes("deploy.sh prod diff"));
+	assert.ok(retry.includes("deploy.sh prod deploy"));
+	assert.ok(
+		retry.every((call) => !call.startsWith("deploy.sh prod preflight")),
+	);
+	assert.deepEqual(h.resultSecret(), resultSecret);
+});
+
+for (const [change, error] of [
+	["main", /DEPLOY_HELM_MAIN_MOVED/u],
+	["baseline", /DEPLOY_FAILED: unexpected error/u],
+	["image", /DEPLOY_STEP_FAILED: diff failed/u],
+	["evidence", /DEPLOY_PREFLIGHT_INCOMPLETE/u],
+]) {
+	test(`#4916 ${change} drift after measurement prevents storing results and deploying`, (t) => {
+		const h = harness({ acceptance: true, preflightReady: false });
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("apply", { ...deployApply, CHANGE_AFTER_MEASUREMENT: change }),
+			1,
+		);
+		assert.match(h.receipt().error, error);
+		if (change === "baseline")
+			assert.equal(h.receipt().secretBaseline.readbackVerified, false);
+		assert.ok(h.calls().includes("deploy.sh prod preflight"));
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/patch secret production-preflight-results/u,
+		);
+		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	});
+}
+
+test("#4916 a stale measurement patch preserves the concurrent result and stops Apply", (t) => {
+	const h = harness({ acceptance: true, preflightReady: false });
+	t.after(h.cleanup);
+	assert.equal(h.run("apply", { ...deployApply, RESULT_CAS_CONFLICT: "1" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_COMMAND_FAILED: kubectl/u);
+	assert.equal(h.receipt().preflight, "measured");
+	assert.equal(
+		h.kubeCalls().match(/patch secret production-preflight-results/gu)?.length,
+		1,
+	);
+	assert.deepEqual(h.resultSecret().metadata, {
+		resourceVersion: "2",
+		annotations: { writer: "concurrent" },
+	});
+	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+});
+
 test("full capacity changes remeasure current and retained profiles before final diff and deploy", (t) => {
 	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
 	t.after(h.cleanup);
@@ -1128,6 +1277,7 @@ test("full capacity changes remeasure current and retained profiles before final
 			"verify",
 		],
 	);
+	assert.match(h.calls().at(-4), /gate --preflight-pending/u);
 	assert.equal(h.receipt().preflight, "measured");
 	assert.match(
 		h.toolCalls(),
@@ -2567,15 +2717,19 @@ test("#4562 retained measurement rechecks approval after current measurement", (
 });
 
 test("#4562 an execution starting during result publication stops the Helm deployment", (t) => {
-	const h = harness();
-	t.after(h.cleanup);
-	assert.equal(
-		h.run("apply", { ...deployApply, EXECUTION_AFTER_RESULTS: "1" }),
-		1,
-	);
-	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
-	assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
-	assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	for (const preflightReady of [true, false]) {
+		const h = harness({ acceptance: true, preflightReady });
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("apply", { ...deployApply, EXECUTION_AFTER_RESULTS: "1" }),
+			1,
+		);
+		assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+		assert.equal(h.receipt().preflight, preflightReady ? "import" : "measured");
+		assert.match(h.kubeCalls(), /patch secret production-preflight-results/u);
+		assert.ok(h.calls().at(-1).startsWith("deploy.sh prod gate --output"));
+		assert.equal(h.calls().includes("deploy.sh prod deploy"), false);
+	}
 });
 
 test("#4562 renderer material filenames are preserved and escaped in the public table", (t) => {
