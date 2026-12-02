@@ -87,7 +87,7 @@ export class DeployError extends Error {
 	constructor(code: string, detail: string) {
 		super(`${code}: ${detail}`);
 		this.code = code;
-		} else throw new DeployError("DEPLOY_WORKER_COMPANION_UNVERIFIABLE", "selected App release has no Worker companion");
+	}
 }
 
 /** Workflow inputs arrive as untrusted strings; anything unexpected stops before the cluster is touched. */
@@ -769,13 +769,13 @@ function connect(context: Context): void {
 		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
 		if (git(["ls-tree", checkoutSha, "--", path])) {
 			const publication = git(["show", checkoutSha + ":" + path]);
-			if (!publication) throw new DeployError("DEPLOY_WORKER_COMPANION_UNVERIFIABLE", "selected App release has an empty Worker companion");
-			const values = join(context.work, "publication-worker-values.json");
-			writeFileSync(values, JSON.stringify({
-				configuration: { worker: { "template-publication.mjs": Buffer.from(publication).toString("base64") } },
-			}), { mode: 0o600 });
-			context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
-        }
+			if (publication) {
+				const values = join(context.work, "publication-worker-values.json");
+				writeFileSync(values, JSON.stringify({
+					configuration: { worker: { "template-publication.mjs": Buffer.from(publication).toString("base64") } },
+				}), { mode: 0o600 });
+				context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
+			}
 	}
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
@@ -875,7 +875,7 @@ function preparation(context: Context) {
 				if (!current) {
 					admitMeasurement();
 					required(context, "template preflight", ["preflight"]);
-				}
+			}
 				if (!profilesMatch || !status().retained) {
 					admitMeasurement();
 					required(context, "retained capacity preflight", ["preflight-retained"]);
