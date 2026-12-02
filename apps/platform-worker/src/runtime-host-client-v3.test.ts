@@ -513,7 +513,7 @@ it.each([
 	[undefined, "Bash", false],
 ] as const)(
 	"validates local observations against the trusted template before Core storage: %s",
-	async (template, toolId, accepted, phaseOverride, timing) => {
+	async (...[template, toolId, accepted, phaseOverride, timing]) => {
 		const phases = phaseOverride
 			? [phaseOverride]
 			: toolId === "Read"
