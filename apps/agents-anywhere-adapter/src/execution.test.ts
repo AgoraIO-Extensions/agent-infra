@@ -749,40 +749,50 @@ it("does not expose an unsent proof or send again while the native write is in f
 	}
 });
 
-it("keeps legacy preparations unknown on upgrade and permits new safe continuations", async () => {
-	const f = fixture();
-	let loseResponse = true;
-	const transport = vi.fn<typeof fetch>(async (url, init) => {
-		const response = await f.upstream(url, init);
-		if (loseResponse && String(url).endsWith("/runtime/messages")) {
-			loseResponse = false;
-			throw Error("lost native receipt");
+it.each([false, true])(
+	"keeps legacy writes unknown and new continuations safe with an old schema: %s",
+	async (oldSchema) => {
+		const f = fixture();
+		let loseResponse = true;
+		const transport = vi.fn<typeof fetch>(async (url, init) => {
+			const response = await f.upstream(url, init);
+			if (loseResponse && String(url).endsWith("/runtime/messages")) {
+				loseResponse = false;
+				throw Error("lost native receipt");
+			}
+			return response;
+		});
+		const send = api(transport);
+		await send("/v1/executions", { ...context, text: "input" });
+		const query = { ...context, executionId: "turn-2" };
+		const input = { ...query, previousExecutionId: "turn", text: "second" };
+		expect((await send("/v1/executions", input)).status).toBe(503);
+		// Legacy schemas and writes carry no native-write proof.
+		const legacy = new DatabaseSync(
+			join(operationDirectory, "executions.sqlite"),
+		);
+		if (oldSchema) {
+			legacy.exec(
+				"alter table continuation_preparations drop column native_started",
+			);
+		} else {
+			// An older writer omits the new column, even when the schema is current.
+			legacy.exec(
+				"delete from continuation_preparations where id='turn-2'; insert into continuation_preparations(id,previous_id) values ('turn-2','turn')",
+			);
 		}
-		return response;
-	});
-	const send = api(transport);
-	await send("/v1/executions", { ...context, text: "input" });
-	const query = { ...context, executionId: "turn-2" };
-	const input = { ...query, previousExecutionId: "turn", text: "second" };
-	expect((await send("/v1/executions", input)).status).toBe(503);
-	// Recreate the pre-upgrade journal schema, which held no native-write proof.
-	const legacy = new DatabaseSync(
-		join(operationDirectory, "executions.sqlite"),
-	);
-	legacy.exec(
-		"alter table continuation_preparations drop column native_started",
-	);
-	legacy.close();
-	const reopened = api(transport);
-	expect((await reopened("/v1/executions/result", query)).status).toBe(404);
-	expect((await reopened("/v1/executions", input)).status).toBe(409);
-	expect(
-		(await reopened("/v1/executions", { ...input, executionId: "new-turn" }))
-			.status,
-	).toBe(200);
-	expect(
-		f.upstream.mock.calls.filter(([url]) =>
-			String(url).endsWith("/runtime/messages"),
-		),
-	).toHaveLength(2);
-});
+		legacy.close();
+		const reopened = api(transport);
+		expect((await reopened("/v1/executions/result", query)).status).toBe(404);
+		expect((await reopened("/v1/executions", input)).status).toBe(409);
+		expect(
+			(await reopened("/v1/executions", { ...input, executionId: "new-turn" }))
+				.status,
+		).toBe(200);
+		expect(
+			f.upstream.mock.calls.filter(([url]) =>
+				String(url).endsWith("/runtime/messages"),
+			),
+		).toHaveLength(2);
+	},
+);

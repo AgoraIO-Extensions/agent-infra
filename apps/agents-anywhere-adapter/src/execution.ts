@@ -88,7 +88,7 @@ async function journal(directory: string) {
 		db.exec(`pragma busy_timeout=5000;
  create table if not exists executions (id text primary key, scope text not null, payload text not null, session text, expected_cwd text not null, confirmed_cwd text);
  create table if not exists continuations (id text primary key, session text not null);
- create table if not exists continuation_preparations (id text primary key, previous_id text not null, claim text, claimed_at integer, native_started integer not null default 0);`);
+ create table if not exists continuation_preparations (id text primary key, previous_id text not null, claim text, claimed_at integer, native_started integer not null default 1);`);
 		try {
 			db.exec("alter table continuation_preparations add column claim text");
 		} catch {}
