@@ -145,6 +145,9 @@ Relay Key 策略必须作为配置模块 `apiInput` 的 `agentDefaultRelayKeyPol
 任一字段缺失时，Platform API 仍可启动，但以稳定的 `PLATFORM_RELAY_KEY_POLICY_MISSING` degraded
 warning 只列出缺失字段名，不输出 Relay Key、endpoint、billing URL 或 credential 内容；依赖缺失策略的
 标准模板申请保持失败关闭。
+个人手动 Key 保存还要求 `apiInput.confirmPersonalRelayKeyUsage` 由部署信任的 Relay Adapter 提供。
+Adapter 必须按服务端已复核的个人主体和授权修订确认所提交 Key 的使用权。确认缺失或不可用时，
+个人手动保存返回 503 `DEPENDENCY_UNAVAILABLE`，读取与清除仍可用。
 
 API 直接创建 Agent 由 `apiInput.agentApiCreation` 开启。`allowedPrincipals` 列出获准的应用或用户主体，规则见[工程 Spec](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md)。
 省略 `agentApiCreation` 或列表为空时，直接创建保持失败关闭。

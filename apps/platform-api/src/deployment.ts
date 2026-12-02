@@ -179,6 +179,10 @@ export interface ProductionPlatformApiInputV1
 	readonly personalRelayKeyValidation?: Parameters<
 		typeof createPersonalRelayKeyValidatorV1
 	>[0];
+	/** Optional use-right confirmation from a deployment-trusted Relay Adapter. */
+	readonly confirmPersonalRelayKeyUsage?: NonNullable<
+		PlatformApiAssemblyInput["personalRelayKeys"]
+	>["confirmUsage"];
 	readonly resourceProfile: Parameters<
 		typeof createDeploymentPresentation
 	>[0]["resourceProfile"];
@@ -629,6 +633,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 	const personalRelayKeys: PlatformApiAssemblyInput["personalRelayKeys"] =
 		validatePersonalRelayKey && relayKeyEncryptor
 			? {
+					confirmUsage: input.confirmPersonalRelayKeyUsage,
 					validate: validatePersonalRelayKey,
 					encrypt: (binding, keyValue) =>
 						relayKeyEncryptor.encrypt({ ...binding, plaintext: keyValue }),
