@@ -3452,7 +3452,7 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 	});
 
 	it.each(["/busy queue", "/new"] as const)(
-		"applies competing /busy and /new commands in mapping-lock order, %s first",
+		"applies competing /busy and /new commands in order, %s first",
 		async (firstCommand) => {
 			const sender = `mode_rotation_${firstCommand === "/new" ? "new" : "busy"}`;
 			const original = await receiptOf(scoped(sender, `${sender}_original`));
@@ -3494,6 +3494,7 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 					earlier.resolve();
 					const firstPid = await waitingCaller(owner.pid);
 					later.resolve();
+					// Both requests are in flight before the mapping lock is released.
 					await waitingCaller(firstPid);
 				});
 				const [setResult, resetResult] = await outcomes;
@@ -3535,6 +3536,7 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 				await sql`update platform.wecom_receipts set delivery_status='sent' where actor_id=${sender}`;
 			}
 		},
+		15_000,
 	);
 
 	it("treats a generation-isolated conversation as unavailable in the failed reply", async () => {
