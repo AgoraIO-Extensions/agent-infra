@@ -268,8 +268,11 @@ export function readSingleAgentSessionCompute(kubeconfig, namespace) {
 		"pods,deployments,replicasets", "-l", "app.kubernetes.io/component=platform-worker",
 		"--request-timeout=15s", "-o", "json"], undefined, 20_000));
 	assert(Array.isArray(items), "WORKER_PLACEMENT_INVALID");
-	const target = items.find(item => item.kind === "Deployment" && item.metadata?.name === "agent-infra-worker");
-	assert(target, "WORKER_PLACEMENT_INVALID");
+	const deployments = items.filter(item => item.kind === "Deployment");
+	const desired = deployments.filter(item => item.spec?.replicas !== 0);
+	const targets = desired.length ? desired : deployments;
+	assert(targets.length === 1, "WORKER_PLACEMENT_INVALID");
+	const [target] = targets;
 	const writers = items.filter(item => item === target || item.kind !== "Deployment" ||
 		item.spec?.replicas !== 0 || (item.status?.replicas ?? 0) > 0);
 	return singleAgentSessionComputeV1(activeWorkerSpecs(writers));

@@ -226,6 +226,26 @@ async function committedPublication(input) {
 	};
 }
 
+test("identifies the workload writer by its deployed role when the Deployment is renamed", async (t) => {
+	const { binding, setWorkers } = await fixture(t);
+	const target = worker("eci", "acs");
+	target.metadata.name = "isolated-workload-worker";
+	await setWorkers(target);
+	const observe = () =>
+		readSingleAgentSessionCompute(
+			binding.expected.kubeconfig,
+			context.namespace,
+		);
+	assert.equal(observe(), "acs");
+
+	await setWorkers(target, worker("eci", "acs"));
+	assert.throws(observe, /WORKER_PLACEMENT_INVALID/);
+
+	target.spec.template.spec.containers[0].name = "platform-api";
+	await setWorkers(target);
+	assert.throws(observe, /WORKER_PLACEMENT_INVALID/);
+});
+
 for (const session of ["eci", "acs"]) {
 	test(`recovers the original ${session} publication after a lost response without another measurement or write`, async (t) => {
 		const run = await loadFixturePublisher();
