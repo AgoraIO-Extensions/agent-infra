@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { useState } from "react";
 import { connectionEntryUrl } from "../../features/connection-entry.js";
 import {
 	AgentApplicationSubmissionScreen,
@@ -18,6 +19,7 @@ export const Route = createFileRoute("/my-agents/new")({
 function NewAgentApplicationRoute() {
 	const session = useBrowserSession();
 	const submission = useAgentApplicationSubmission();
+	const [applicationIdempotencyKey] = useState(() => crypto.randomUUID());
 	// 提交按当前读取结果校验（N12-01）；已选模板与模型的显示名可沿用上次读到的目录。
 	const {
 		query: deployment,
@@ -62,8 +64,21 @@ function NewAgentApplicationRoute() {
 				}
 				error={error}
 				mode="create"
-				onCheckApplicationModels={loadApplicationModelCandidates}
-				onSubmit={submission.create}
+				onCheckApplicationModels={(templateId, keyValue) =>
+					loadApplicationModelCandidates(
+						templateId,
+						keyValue,
+						applicationIdempotencyKey,
+					)
+				}
+				onSubmit={(body) =>
+					submission.create(
+						body,
+						body.source.kind === "standard"
+							? applicationIdempotencyKey
+							: undefined,
+					)
+				}
 				result={submission.data}
 				submitting={submission.isPending}
 				deploymentConfiguration={deploymentConfiguration}

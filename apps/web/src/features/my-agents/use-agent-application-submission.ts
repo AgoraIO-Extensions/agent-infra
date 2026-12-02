@@ -66,9 +66,12 @@ export function useAgentApplicationSubmission(applicationId?: string) {
 		submission.reset();
 	}, [applicationId, submission.reset]);
 
-	const startSubmission = (command: SubmissionCommand) => {
+	const startSubmission = (
+		command: SubmissionCommand,
+		idempotencyKey: string = crypto.randomUUID(),
+	) => {
 		if (activeSubmission.current !== undefined) return;
-		const attempt: SubmissionAttempt = { idempotencyKey: crypto.randomUUID() };
+		const attempt: SubmissionAttempt = { idempotencyKey };
 		pendingCommands.current.set(attempt.idempotencyKey, command);
 		activeSubmission.current = attempt.idempotencyKey;
 		submission.mutate(attempt);
@@ -76,11 +79,10 @@ export function useAgentApplicationSubmission(applicationId?: string) {
 
 	return {
 		...submission,
-		create: (body: AgentApplicationCreateRequestV2Writable) =>
-			startSubmission({
-				kind: "create",
-				body,
-			}),
+		create: (
+			body: AgentApplicationCreateRequestV2Writable,
+			idempotencyKey?: string,
+		) => startSubmission({ kind: "create", body }, idempotencyKey),
 		update: (
 			applicationId: string,
 			body: AgentApplicationUpdateRequestV2Writable,

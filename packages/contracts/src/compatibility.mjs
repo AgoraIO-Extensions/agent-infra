@@ -3934,6 +3934,35 @@ function normalizeExecutionFailureProjectionOpenApiAddition(previous, current) {
 // #3035 把既有的浏览器目录搜索 GET /api/v2/directory/search 纳入 V2 契约；
 // 新增路径与两个 strict 投影用写死的 SHA-256 固定，删除新增后须与基线逐字节一致。
 // #3146 pins the pre-application candidate request and response; existing paths remain identical.
+// #4444 adds an optional Idempotency-Key to candidate preview. Missing keys still fail
+// closed at the route, while the wire remains compatible for old generated clients.
+function isAgentDefaultPayerPreviewKeyOpenApiAddition(previous, current) {
+	const path = "/api/v2/agent-applications/model-candidates";
+	const before = previous.paths?.[path]?.post;
+	const after = current.paths?.[path]?.post;
+	if (!before || !after || before.parameters !== undefined) return false;
+	const expected = {
+		in: "header",
+		name: "Idempotency-Key",
+		schema: {
+			maxLength: 128,
+			minLength: 1,
+			pattern: "^[A-Za-z0-9._~-]+$",
+			type: "string",
+		},
+	};
+	if (
+		!Array.isArray(after.parameters) ||
+		after.parameters.length !== 1 ||
+		!sameValue(after.parameters[0], expected)
+	)
+		return false;
+	const normalized = structuredClone(current);
+	delete normalized.paths[path].post.parameters;
+	normalized.paths[path].post.description = before.description;
+	return sameValue(previous, normalized);
+}
+
 function isApplicationModelCandidates3146OpenApiAddition(previous, current) {
 	const path = "/api/v2/agent-applications/model-candidates";
 	const schemas = [
@@ -8837,6 +8866,7 @@ function evaluateBreakingChanges(originalPrevious, originalCurrent) {
 			!isWecomBotQrAvailabilityOpenApiAddition(previous, current) &&
 			!isDirectorySearchV2OpenApiAddition(previous, current) &&
 			!isApplicationModelCandidates3146OpenApiAddition(previous, current) &&
+			!isAgentDefaultPayerPreviewKeyOpenApiAddition(previous, current) &&
 			!isDashboardAccessV1Addition(previous, current) &&
 			!isDashboardUrlHeaderV1Addition(previous, current) &&
 			!isObservabilityStatusV1OpenApiAddition(previous, current) &&

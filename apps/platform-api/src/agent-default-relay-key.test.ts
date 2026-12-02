@@ -1,5 +1,8 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { createAgentDefaultRelayKeyUseCaseV1 } from "@agent-infra/platform-core";
+import {
+	type AgentDefaultRelayKeyDependenciesV1,
+	createAgentDefaultRelayKeyUseCaseV1,
+} from "@agent-infra/platform-core";
 import { createRelayKeyEncryptorV1 } from "@agent-infra/secret-store";
 import { createRelayKeyWorkerDecryptorV1 } from "@agent-infra/secret-store/worker";
 import { Hono } from "hono";
@@ -85,6 +88,8 @@ let modelStatus = 200;
 let probeStatus = 200;
 let identityActive = true;
 let duringModels: (() => Promise<void>) | undefined;
+const confirmUsage =
+	vi.fn<NonNullable<AgentDefaultRelayKeyDependenciesV1["confirmUsage"]>>();
 const fetcher = vi.fn<typeof fetch>(async (url) => {
 	if (String(url).endsWith("/billing"))
 		return Response.json(
@@ -198,6 +203,7 @@ beforeEach(async () => {
 	identityActive = true;
 	duringModels = undefined;
 	fetcher.mockClear();
+	confirmUsage.mockReset().mockResolvedValue("authorized");
 	await sql`delete from platform.relay_key_versions`;
 	await sql`delete from platform.relay_key_subjects`;
 	await sql`delete from platform.audit_events`;
@@ -217,6 +223,7 @@ beforeEach(async () => {
 		}),
 		encrypt: (binding, keyValue) =>
 			encryptor.encrypt({ ...binding, plaintext: keyValue }),
+		confirmUsage,
 		...createAgentDefaultRelayKeyCandidatesV1({
 			relayEndpointId: "endpoint_01",
 			relayBaseUrl: "https://relay.example.test/v1",
@@ -460,6 +467,31 @@ describe("existing Agent default Relay Key HTTP and original PostgreSQL authorit
 		expect(await sql`select * from platform.relay_key_versions`).toHaveLength(
 			0,
 		);
+	});
+	it("lets a second replace acquire the lock after an unresponsive payer check", async () => {
+		const started = Promise.withResolvers<void>();
+		const stalled = Promise.withResolvers<"authorized">();
+		confirmUsage.mockImplementationOnce(() => {
+			started.resolve();
+			return stalled.promise;
+		});
+		const first = request("PUT", command());
+		await started.promise;
+		const second = request("PUT", command(null, key2));
+		try {
+			expect((await first).status).toBe(503);
+			expect((await second).status).toBe(200);
+			expect(confirmUsage.mock.calls[0]?.[1].aborted).toBe(true);
+			expect(
+				await sql`select key_version from platform.relay_key_versions`,
+			).toEqual([{ key_version: 1 }]);
+			const billing = fetcher.mock.calls.filter(([url]) =>
+				String(url).endsWith("/billing"),
+			);
+			expect(billing).toHaveLength(1);
+		} finally {
+			stalled.resolve("authorized");
+		}
 	});
 	it("serializes two replacements so only one expected version wins", async () => {
 		const responses = await Promise.all([

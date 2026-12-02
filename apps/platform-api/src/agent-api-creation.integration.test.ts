@@ -135,7 +135,12 @@ async function start(
 				],
 				organizationIds: [],
 			}),
-			defaultRelayKey: { candidates, verify, encrypt },
+			defaultRelayKey: {
+				confirmUsage: async () => "authorized",
+				candidates,
+				verify,
+				encrypt,
+			},
 		},
 		admissions: {
 			...admissions,

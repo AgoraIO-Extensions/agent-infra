@@ -4,6 +4,7 @@ import type { PersonalRelayKeyIdentityV1 } from "./personal-relay-key.js";
 export type ModelRelayRejectionCodeV1 =
 	| "relay_key_rejected"
 	| "relay_access_denied"
+	| "relay_subject_denied"
 	| "relay_codex_client_required";
 
 export class AgentDefaultRelayKeyErrorV1 extends Error {
@@ -30,6 +31,7 @@ export function isModelRelayRejectionV1(
 		error instanceof AgentDefaultRelayKeyErrorV1 &&
 		(error.code === "relay_key_rejected" ||
 			error.code === "relay_access_denied" ||
+			error.code === "relay_subject_denied" ||
 			error.code === "relay_codex_client_required")
 	);
 }
@@ -90,6 +92,15 @@ export interface AgentDefaultRelayKeyDependenciesV1 {
 	readonly currentIdentity: (
 		traceId: string,
 	) => Promise<PersonalRelayKeyIdentityV1 | null>;
+	/** Confirm supplier use rights for the trusted Agent payer and this exact Key. */
+	readonly confirmUsage?: (
+		input: {
+			readonly purpose: "agent-default";
+			readonly subjectId: string;
+			readonly keyValue: string;
+		},
+		signal: AbortSignal,
+	) => Promise<"authorized" | "denied" | "unavailable">;
 	/** Fresh Key visibility intersected with this exact template/image and current catalog. No cache receipt authorizes a save. */
 	readonly candidates: (
 		keyValue: string,
@@ -117,6 +128,44 @@ export interface AgentDefaultRelayKeyModelComboV1 {
 	readonly reasoningLevel: string;
 }
 
+const confirmationTimeoutMs = 2_000;
+
+export async function confirmAgentDefaultRelayKeyUsage(
+	confirm: AgentDefaultRelayKeyDependenciesV1["confirmUsage"],
+	agentId: string,
+	keyValue: string,
+): Promise<void> {
+	if (!confirm) throw new AgentDefaultRelayKeyErrorV1("unavailable");
+	const deadline = performance.now() + confirmationTimeoutMs;
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(() => {
+			reject(new AgentDefaultRelayKeyErrorV1("unavailable"));
+			controller.abort();
+		}, confirmationTimeoutMs);
+	});
+	try {
+		const result = await Promise.race([
+			confirm(
+				{ purpose: "agent-default", subjectId: agentId, keyValue },
+				controller.signal,
+			),
+			timeout,
+		]);
+		if (performance.now() >= deadline) {
+			controller.abort();
+			throw new AgentDefaultRelayKeyErrorV1("unavailable");
+		}
+		if (result === "denied")
+			throw new AgentDefaultRelayKeyErrorV1("relay_subject_denied");
+		if (result !== "authorized")
+			throw new AgentDefaultRelayKeyErrorV1("unavailable");
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
  * Shared save-time admission for every path that carries the default Key value
  * (application, API creation, configuration update with a new Key, Key replacement).
@@ -127,18 +176,23 @@ export interface AgentDefaultRelayKeyModelComboV1 {
 export async function admitAgentDefaultRelayKeyModelsV1(input: {
 	readonly ports: Pick<
 		AgentDefaultRelayKeyDependenciesV1,
-		"candidates" | "verify"
+		"confirmUsage" | "candidates" | "verify"
 	>;
 	readonly keyValue: string;
 	readonly configuration: Pick<
 		AgentConfigurationRecord,
-		"source" | "modelConfiguration"
+		"agentId" | "source" | "modelConfiguration"
 	>;
 	readonly previous?: AgentConfigurationRecord["modelConfiguration"];
 	readonly ownedAgentId?: string;
 }): Promise<void> {
 	const model = input.configuration.modelConfiguration;
 	if (!model) throw new AgentDefaultRelayKeyErrorV1("invalid_input");
+	await confirmAgentDefaultRelayKeyUsage(
+		input.ports.confirmUsage,
+		input.configuration.agentId,
+		input.keyValue,
+	);
 	const modelSource = {
 		source: structuredClone(input.configuration.source),
 		...(input.ownedAgentId ? { ownedAgentId: input.ownedAgentId } : {}),
@@ -319,7 +373,11 @@ export function createAgentDefaultRelayKeyUseCaseV1(
 			reasoningLevels: [...reasoningLevels],
 		}));
 	}
-	const admissionPorts = { candidates, verify: input.verify };
+	const admissionPorts = {
+		confirmUsage: input.confirmUsage,
+		candidates,
+		verify: input.verify,
+	};
 	return {
 		current: (request: AgentDefaultRelayKeyRequestV1) =>
 			execute(request, "read", async (tx, configuration) => {
@@ -338,6 +396,11 @@ export function createAgentDefaultRelayKeyUseCaseV1(
 				const command = parse(value, false);
 				if (configuration.revision !== command.configurationRevision)
 					throw new AgentDefaultRelayKeyErrorV1("conflict");
+				await confirmAgentDefaultRelayKeyUsage(
+					input.confirmUsage,
+					configuration.agentId,
+					command.keyValue,
+				);
 				return {
 					result: {
 						schemaVersion: 1 as const,
