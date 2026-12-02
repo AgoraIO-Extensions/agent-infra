@@ -205,13 +205,20 @@ test("native single-Agent publisher checks a pinned mirror against its deploymen
 		],
 	};
 	const jobFile = join(dir, "job.json");
-	const run = async (prefix, mirror, expectedError) => {
+	const run = async (
+		prefix,
+		mirror,
+		expectedError,
+		namespace = baseJob.namespace,
+	) => {
+		const target = { ...context, namespace };
 		const job = {
 			...baseJob,
 			...template,
 			protocol: "openai-responses-v1",
 			sourceCommit,
-			validationContext: context,
+			namespace,
+			validationContext: target,
 			imageReference: `${prefix}/${name}@${imageDigest}`,
 		};
 		const bytes = JSON.stringify(job);
@@ -223,7 +230,12 @@ test("native single-Agent publisher checks a pinned mirror against its deploymen
 			expectedConfigurationRevision: 3,
 			jobFile,
 			jobFileSha256: createHash("sha256").update(bytes).digest("hex"),
-			expected: { ...template, context, kubeconfig: job.kubeconfig, mirror },
+			expected: {
+				...template,
+				context: target,
+				kubeconfig: job.kubeconfig,
+				mirror,
+			},
 		};
 		// The relative attempt directory stops an admitted job before Kubernetes I/O.
 		await assert.rejects(
@@ -241,25 +253,66 @@ test("native single-Agent publisher checks a pinned mirror against its deploymen
 	const refused = /PREFLIGHT_JOB_BINDING_INVALID/;
 	await run("ghcr.io/agoraio-extensions/agent-infra", undefined, admitted);
 	await run(repositoryPrefix, { repositoryPrefix, receipt }, admitted);
+	const previewPrefix = repositoryPrefix + "/preview/p1";
+	const previewReceipt = { ...receipt, schemaVersion: 2, previewSlot: "p1" };
+	const p1 = "agent-infra-preview-p1";
+	const previewMirror = { repositoryPrefix, receipt: previewReceipt };
+	await run(previewPrefix, previewMirror, admitted, p1);
+	await run("undefined/preview/p1", { receipt: previewReceipt }, refused, p1);
+	await run(previewPrefix, previewMirror, refused, "agent-infra-preview-p2");
+	await run(previewPrefix, previewMirror, refused);
+	await run(repositoryPrefix, previewMirror, refused, p1);
+	await run(repositoryPrefix + "/preview/p2", previewMirror, refused, p1);
+	await run(
+		repositoryPrefix + "/preview/p2",
+		{ repositoryPrefix, receipt: { ...previewReceipt, previewSlot: "p2" } },
+		refused,
+		"agent-infra-preview-p2",
+	);
+	await run("other.example.test/preview/p1", previewMirror, refused, p1);
+	await run(previewPrefix, { repositoryPrefix, receipt }, refused, p1);
 	await run(repositoryPrefix, undefined, refused);
 	await run("other.example.test", { repositoryPrefix, receipt }, refused);
-	await run(
-		repositoryPrefix,
-		{ repositoryPrefix, receipt: { ...receipt, sourceSha: "f".repeat(40) } },
-		refused,
-	);
 	for (const change of [
-		{ name: "agent-runtime-pi" },
-		{ digest: `sha256:${"f".repeat(64)}` },
-		{ status: "failed" },
+		{ schemaVersion: 3 },
+		{ previewSlot: undefined },
+		{ previewSlot: "p2" },
+		{ schemaVersion: 1 },
 	]) {
 		await run(
-			repositoryPrefix,
+			previewPrefix,
+			{ repositoryPrefix, receipt: { ...previewReceipt, ...change } },
+			refused,
+			p1,
+		);
+	}
+	for (const [namespace, prefix, source] of [
+		[baseJob.namespace, repositoryPrefix, receipt],
+		[p1, previewPrefix, previewReceipt],
+	]) {
+		for (const change of [
+			{ status: "failed" },
+			{ sourceSha: "f".repeat(40) },
+			{ images: [image, image] },
+			{ images: [{ ...image, name: "agent-runtime-pi" }] },
+			{ images: [{ ...image, digest: `sha256:${"f".repeat(64)}` }] },
+			{ images: [{ ...image, status: "failed" }] },
+		]) {
+			await run(
+				prefix,
+				{ repositoryPrefix, receipt: { ...source, ...change } },
+				refused,
+				namespace,
+			);
+		}
+		await run(
+			prefix,
 			{
 				repositoryPrefix,
-				receipt: { ...receipt, images: [{ ...image, ...change }] },
+				receipt: { ...source, images: [{ ...image, status: "present" }] },
 			},
-			refused,
+			admitted,
+			namespace,
 		);
 	}
 });
