@@ -7,7 +7,10 @@ Codex Agent，各自固定职责、模型和 skill；派出时必须显式指定
 定义只写与机器无关的内容，本机路径、账号与凭据位置保存在用户级 Codex 配置中。
 
 Agent 文件里的 `sandbox_mode` 在用户全局为 full-access 时不阻止写入（2026-12-01 实测），因此边界由
-`.codex/hooks.json` 的 `PreToolUse` 规则实现：hook 输入中的 `agent_type` 识别子 Agent，主会话没有该字段。
+`PreToolUse` hook 实现：hook 输入中的 `agent_type` 识别子 Agent，主会话没有该字段。Codex 只从受信任的
+主仓库根目录加载项目级 hooks，不读取 worktree 中的副本（2026-12-02 实测），所以规则代码放在仓库
+`scripts/dev-agents/`，由用户级 hooks 文件指向最新 main 的 checkout 调用，登记方式见
+[开发 Harness](../agents/development-harness.md#codex-hooks)。
 部署写操作只允许发布 Agent 执行，这一条对主会话同样生效；评审 Agent 只用
 `gh pr merge --auto --squash --match-head-commit` 登记 GitHub 原生 auto-merge。
 

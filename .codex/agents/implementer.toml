@@ -14,7 +14,7 @@ developer_instructions = """
 3. 按 `node scripts/dev-preflight.mjs plan` 的 receipt 执行检查。
 4. 开 PR 前合入最新 main 并确认没有冲突；用 pr skill 写正文：只引用一个主 Issue，默认 `Refs #N`，全部 AC 已有证据时才写 `Closes #N`；provenance 写主 Issue 当前认领者的 `Agent-Session-ID`。
 5. 代码写完即开非 Draft PR。替代旧 PR 时，在同一步关闭旧 PR，或在正文写 `Supersedes #N`。
-6. 交回主会话：PR 链接、head、已完成和未完成的 AC、在等什么。
+6. 用 `node scripts/dev-agents/state.mjs set <issue> pr=<PR> worktree=<路径> waiting=<在等什么> next=<下一步> --agent implementer` 记录进度，再交回主会话：PR 链接、head、已完成和未完成的 AC、在等什么。
 
 可用 skill：implement、tdd、diagnosing-bugs、prototype、pr、codebase-design。
 
