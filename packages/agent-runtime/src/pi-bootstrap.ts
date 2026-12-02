@@ -136,8 +136,17 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	}
 	const installed = await verifyPiInstallation();
-	const launch: (
-		...args: [
+	const prepare = async (
+		...[
+			directory,
+			selection,
+			admit,
+			resolveModelCredential,
+			openDiagnosticReceipt,
+			projectReads,
+			openRequest,
+			sdkSession,
+		]: [
 			...Parameters<PiRuntimeDriverOptions["launch"]>,
 			{
 				session: NativeSessionOptions;
@@ -149,38 +158,14 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				observedSkillReads?: Set<string>;
 			}?,
 		]
-	) => Promise<
-		Awaited<ReturnType<PiRuntimeDriverOptions["launch"]>> & {
-			modelAccess: { endpoint: string; credential: string };
-		}
-	> = async (
-		directory,
-		selection,
-		admit,
-		resolveModelCredential,
-		openDiagnosticReceipt,
-		projectReads,
-		openRequest,
-		sdkSession,
 	) => {
 		const option = options.modelOptions.find(
 			(option) => option.modelOptionId === selection.modelOptionId,
 		);
 		if (!option) throw new Error("RUNTIME_CONFIGURATION_INVALID");
 		const nativeSkillArguments = sdkSession
-			? ["--no-skills"]
+			? undefined
 			: piNativeSkillArguments(options.skillDirectory);
-		const nativeSkillEnabled = nativeSkillArguments.includes("--skill");
-		const sdkBrowser =
-			sdkSession?.browser &&
-			piPaseoBrowserLaunch(
-				sdkSession.browser,
-				!!(
-					sdkSession.workspaceRead ||
-					sdkSession.deploymentSkills?.folders.length
-				),
-				sdkSession.workspaceRead,
-			);
 		const transport = await openRuntimeMessagesTransport({
 			...option,
 			effort: selection.reasoningLevel,
@@ -249,67 +234,92 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 				await mkdir(path, { recursive: true, mode: 0o700 });
 				if ((await realpath(path)) !== path) throw new Error();
 			}
-			const config = join(directory, "config");
-			const shellAvailable =
-				!sdkSession &&
-				(await piNativeShellAvailable(join(directory, "workspace")));
-			const nativeToolNames = piWorkspaceToolNames.filter(
-				(name) =>
-					(name !== piNativeShellToolName || shellAvailable) &&
-					(name !== "powershell" || process.platform === "win32"),
-			);
-			await writePiConfiguration(
-				config,
-				option.model,
-				option.reasoningLevels,
-				selection.reasoningLevel,
-				transport.modelAccess.endpoint,
-				nativeSkillEnabled,
-				!!openRequest,
-			);
-			return {
-				modelAccess: transport.modelAccess,
-				command: installed.executable,
-				args: sdkSession
-					? [
-							installed.cli,
-							...(sdkBrowser ? sdkBrowser.args : ["--no-tools"]),
-							"--no-extensions",
-							"--no-skills",
-							"--no-prompt-templates",
-							"--no-themes",
-							"--no-context-files",
-						]
-					: [
-							installed.cli,
-							"--no-approve",
-							"--no-extensions",
-							...nativeSkillArguments,
-							"--no-prompt-templates",
-							"--no-themes",
-							"--no-context-files",
-							"--tools",
-							nativeToolNames.join(","),
-							"--extension",
-							fileURLToPath(new URL("../dist/pi-policy.mjs", import.meta.url)),
-						],
-				env: {
-					PATH: "/usr/local/bin:/usr/bin:/bin",
-					HOME: join(directory, "home"),
-					TMPDIR: join(directory, "tmp"),
-					PI_CODING_AGENT_DIR: config,
-					AGENT_INFRA_PI_WORKSPACE: join(directory, "workspace"),
-					...(openRequest ? { AGENT_INFRA_PI_TRACK_SETTLED: "true" } : {}),
-					AGENT_INFRA_PI_MODEL_TOKEN: transport.modelAccess.credential,
-					...sdkBrowser?.env,
-				},
-				close: () => transport.close(),
-				reusable: () => !transport.failure(),
-			};
 		} catch {
 			await transport.close();
 			throw new Error("RUNTIME_CONFIGURATION_INVALID");
 		}
+
+		const launchLocal = async () => {
+			try {
+				const sdkBrowser =
+					sdkSession?.browser &&
+					piPaseoBrowserLaunch(
+						sdkSession.browser,
+						!!(
+							sdkSession.workspaceRead ||
+							sdkSession.deploymentSkills?.folders.length
+						),
+						sdkSession.workspaceRead,
+					);
+				const config = join(directory, "config");
+				const shellAvailable =
+					!sdkSession &&
+					(await piNativeShellAvailable(join(directory, "workspace")));
+				const nativeToolNames = piWorkspaceToolNames.filter(
+					(name) =>
+						(name !== piNativeShellToolName || shellAvailable) &&
+						(name !== "powershell" || process.platform === "win32"),
+				);
+				await writePiConfiguration(
+					config,
+					option.model,
+					option.reasoningLevels,
+					selection.reasoningLevel,
+					transport.modelAccess.endpoint,
+					nativeSkillArguments?.includes("--skill") ?? false,
+					!!openRequest,
+				);
+				return {
+					command: installed.executable,
+					args: !nativeSkillArguments
+						? [
+								installed.cli,
+								...(sdkBrowser ? sdkBrowser.args : ["--no-tools"]),
+								"--no-extensions",
+								"--no-skills",
+								"--no-prompt-templates",
+								"--no-themes",
+								"--no-context-files",
+							]
+						: [
+								installed.cli,
+								"--no-approve",
+								"--no-extensions",
+								...nativeSkillArguments,
+								"--no-prompt-templates",
+								"--no-themes",
+								"--no-context-files",
+								"--tools",
+								nativeToolNames.join(","),
+								"--extension",
+								fileURLToPath(
+									new URL("../dist/pi-policy.mjs", import.meta.url),
+								),
+							],
+					env: {
+						PATH: "/usr/local/bin:/usr/bin:/bin",
+						HOME: join(directory, "home"),
+						TMPDIR: join(directory, "tmp"),
+						PI_CODING_AGENT_DIR: config,
+						AGENT_INFRA_PI_WORKSPACE: join(directory, "workspace"),
+						...(openRequest ? { AGENT_INFRA_PI_TRACK_SETTLED: "true" } : {}),
+						AGENT_INFRA_PI_MODEL_TOKEN: transport.modelAccess.credential,
+						...sdkBrowser?.env,
+					},
+					close: transport.close,
+					reusable: () => !transport.failure(),
+				};
+			} catch {
+				await transport.close();
+				throw new Error("RUNTIME_CONFIGURATION_INVALID");
+			}
+		};
+
+		return {
+			modelAccess: transport.modelAccess,
+			close: transport.close,
+			launchLocal,
+		};
 	};
 	return PiRuntimeDriver.open({
 		...options,
@@ -319,7 +329,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 			nativeModelId: `configured/${option.model}`,
 			reasoningLevels: option.reasoningLevels,
 		})),
-		launch,
+		launch: async (...args) => (await prepare(...args)).launchLocal(),
 		...(options.paseoSdk
 			? {
 					openPaseoSession: async (session: NativeSessionOptions) => {
@@ -377,7 +387,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 							deploymentSkills?.folders.length && workspaceRead
 								? new Set<string>()
 								: undefined;
-						const scopedLaunch = await launch(
+						const modelProxy = await prepare(
 							session.directory,
 							session.selection,
 							session.admit,
@@ -410,7 +420,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 						let transport: PaseoTransport | undefined;
 						const close = async () => {
 							try {
-								await Promise.all([scopedLaunch.close?.(), browser?.close()]);
+								await Promise.all([modelProxy.close(), browser?.close()]);
 							} finally {
 								try {
 									await transport?.close();
@@ -426,8 +436,8 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										model: option.model,
 										effort: session.selection.reasoningLevel,
 										levels: option.reasoningLevels,
-										endpoint: scopedLaunch.modelAccess.endpoint,
-										proxyToken: scopedLaunch.modelAccess.credential,
+										endpoint: modelProxy.modelAccess.endpoint,
+										proxyToken: modelProxy.modelAccess.credential,
 										...(browser ? { browser: browser.permit } : {}),
 										piSkills: Boolean(deploymentSkills?.folders.length),
 										piWorkspaceRead: workspaceRead,
@@ -436,7 +446,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 								: await launchPaseoDaemon({
 										directory: session.directory,
 										cwd: session.cwd,
-										launch: scopedLaunch,
+										launch: await modelProxy.launchLocal(),
 										provider: "pi",
 									});
 							const model = `configured/${option.model}`;
