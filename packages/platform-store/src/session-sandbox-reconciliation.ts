@@ -46,7 +46,10 @@ import {
 	readCurrentTaskApplicationV1,
 } from "./application-task-authorization.js";
 import { lockConversation, lockOutbox } from "./conversation-dispatch-sql.js";
-import { readSessionExecutorInstanceStateV2 } from "./session-sandbox.js";
+import {
+	isSessionSandboxPolicyCurrentV1,
+	readSessionExecutorInstanceStateV2,
+} from "./session-sandbox.js";
 import {
 	releaseSessionSandboxComputeBudgetV1,
 	reserveSessionSandboxPreparationBudgetV1,
@@ -354,9 +357,24 @@ async function lockedContext(
 		deployment.configRevision !== runtimeRevision
 	)
 		return waiting("configuration_pending");
+	// A committed allocation keeps the policy admitted for its verified deployment.
+	// Use the default when no current verified allocation policy can be retained.
+	const retainedPolicy = allocation.resource_policy;
+	const resourceConfigurationHash =
+		retainedPolicy?.namespace === policy.namespace &&
+		isSessionSandboxPolicyCurrentV1({
+			agentId: sandbox.agentId,
+			policy: retainedPolicy,
+			runtimeRevision,
+			managementFence: management.fence,
+			lifecycleRevision: management.workloadRevision,
+			workloadState: workload?.state,
+		})
+			? retainedPolicy.resourceConfigurationHash
+			: policy.resourceConfigurationHash;
 	if (
 		verified.executionCapacity?.resourceConfigurationHash !==
-		policy.resourceConfigurationHash
+		resourceConfigurationHash
 	)
 		return waiting("capacity_mismatch");
 	const common = {
@@ -412,6 +430,7 @@ async function lockedContext(
 	const currentPolicy: SessionSandboxVerifiedPolicyV1 = {
 		...(controller === "sig-core-v1.0.12" ? { podController: controller } : {}),
 		...policy,
+		resourceConfigurationHash,
 		configurationRevision: runtimeRevision,
 		workloadRevision: deployment.workloadRevision,
 		managementFence: management.fence,

@@ -11949,6 +11949,13 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		resourceConfigurationHash:
 			workloadResourceConfigurationHashV1(workloadTestPolicy),
 	};
+	const acsSandboxPolicy = {
+		...sandboxPolicy,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1({
+			...workloadTestPolicy,
+			sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+		}),
+	};
 	const kinds = [
 		"Pod",
 		"Service",
@@ -11957,10 +11964,10 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		"NetworkPolicy",
 		"Secret",
 	] as const;
-	const sandboxStore = () =>
+	const sandboxStore = (policy = sandboxPolicy) =>
 		new PostgresConversationDispatchStoreV1({
 			databaseUrl,
-			sandboxPolicy,
+			sandboxPolicy: policy,
 			userDirectory: {
 				async resolveUser(userId) {
 					return {
@@ -11976,9 +11983,18 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 
 	/** The state a production prepare leaves: verified policy, six owned
 	 * resources and the settled original intent carrying its deployment. */
-	async function prepared(work: { conversationId: string }, core = false) {
+	async function prepared(
+		work: { conversationId: string },
+		core = false,
+		originalPolicy?: typeof sandboxPolicy,
+	) {
 		const [workload] =
 			await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
+		if (originalPolicy)
+			await client`update platform.workload_reconciliations set state =
+				jsonb_set(jsonb_set(state, '{verified,executionCapacity,resourceConfigurationHash}', to_jsonb(${originalPolicy.resourceConfigurationHash}::text)),
+					'{candidate,executionCapacity,resourceConfigurationHash}', to_jsonb(${originalPolicy.resourceConfigurationHash}::text))
+				where agent_id = 'agent-dispatch'`;
 		const [allocation] = await client<
 			{
 				sandbox_id: string;
@@ -11987,7 +12003,9 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			}[]
 		>`select sandbox_id, resource_name, resource_policy from platform.session_sandbox_allocations where conversation_id = ${work.conversationId}`;
 		if (!allocation) throw new Error("Expected allocation");
-		const namespace = core ? "ack-community-m1-4405" : sandboxPolicy.namespace;
+		const namespace = core
+			? "ack-community-m1-4405"
+			: (originalPolicy ?? sandboxPolicy).namespace;
 		const resources = (core ? (["Sandbox", ...kinds] as const) : kinds).map(
 			(kind) => ({
 				kind,
@@ -12001,7 +12019,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			}),
 		);
 		await client`update platform.session_sandbox_allocations set
-			resource_policy = ${client.json({ ...allocation.resource_policy, namespace, ...(core ? { podController: "sig-core-v1.0.12" } : {}) } as Parameters<typeof client.json>[0])},
+			resource_policy = ${client.json({ ...allocation.resource_policy, namespace, ...(originalPolicy ? { resourceConfigurationHash: originalPolicy.resourceConfigurationHash } : {}), ...(core ? { podController: "sig-core-v1.0.12" } : {}) } as Parameters<typeof client.json>[0])},
 			resource_observation = ${client.json({ status: "ready", resources })}
 			where conversation_id = ${work.conversationId}`;
 		const itemId = `conversation:sandbox:${work.conversationId}:1`;
@@ -12056,6 +12074,173 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			where a.conversation_id = ${conversationId}`;
 		return row;
 	}
+
+	it.each(["eci", "acs"] as const)(
+		"keeps the original ready %s Session when the Worker changes its default compute (#4796)",
+		async (compute) => {
+			const work = await seed();
+			await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+			const originalPolicy =
+				compute === "eci" ? sandboxPolicy : acsSandboxPolicy;
+			const targetPolicy = compute === "eci" ? acsSandboxPolicy : sandboxPolicy;
+			const original = await prepared(work, false, originalPolicy);
+			const { store, decision } = await claim(work.itemId);
+			const originalReader = sandboxStore(originalPolicy);
+			const targetReader = sandboxStore(targetPolicy);
+			try {
+				if (decision.outcome !== "claimed") throw new Error("Expected claim");
+				const input = { claim: decision.claim };
+				const before = await originalReader.readRuntimeState(input);
+				expect(before?.sandboxResource).toMatchObject({
+					status: "ready",
+					sandbox: { sandboxId: original.sandboxId },
+					policy: originalPolicy,
+				});
+				const after = await targetReader.readRuntimeState(input);
+				expect(after?.sandboxResource).toEqual(before?.sandboxResource);
+				expect(
+					await targetReader.prepareRuntimeDispatch({
+						claim: decision.claim,
+						leaseDurationMs: 30_000,
+					}),
+				).toBe(true);
+			} finally {
+				await Promise.all([
+					store.close(),
+					originalReader.close(),
+					targetReader.close(),
+				]);
+			}
+		},
+	);
+
+	it.each(["eci", "acs"] as const)(
+		"reconciles the original %s Session policy after a Worker compute default change (#4796)",
+		async (compute) => {
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus: "completed",
+			});
+			await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+			const originalPolicy =
+				compute === "eci" ? sandboxPolicy : acsSandboxPolicy;
+			const targetPolicy = compute === "eci" ? acsSandboxPolicy : sandboxPolicy;
+			const original = await prepared(work, false, originalPolicy);
+			await client`update platform.outbox_items set status = 'pending' where id = ${original.itemId}`;
+			const store = sandboxStore(targetPolicy);
+			try {
+				const claimed = await store.claimSandboxReconciliation({
+					schemaVersion: 1,
+					itemId: original.itemId,
+					workerId: "acs-worker",
+					leaseDurationMs: 30_000,
+				});
+				expect(claimed).toMatchObject({
+					purpose: "prepare",
+					sandbox: { sandboxId: original.sandboxId },
+					policy: originalPolicy,
+					resourceFence: 1,
+				});
+				if (!claimed) throw new Error("Expected original Sandbox claim");
+				expect(
+					await store.prepareSandboxReconciliation({
+						claim: { ...claimed, deliveryFence: claimed.deliveryFence + 1 },
+						leaseDurationMs: 30_000,
+					}),
+				).toBe(false);
+				expect(
+					await store.prepareSandboxReconciliation({
+						claim: claimed,
+						leaseDurationMs: 30_000,
+					}),
+				).toBe(true);
+				expect(
+					await store.recordSandboxObservation({
+						claim: claimed,
+						observation: { status: "ready", resources: original.resources },
+					}),
+				).toBe("committed");
+				expect(await upgrade()).toBe(0);
+			} finally {
+				await store.close();
+			}
+		},
+	);
+
+	it.each(["eci", "acs"] as const)(
+		"uses the approved target %s policy for a new Session allocation (#4796)",
+		async (compute) => {
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus: "completed",
+			});
+			await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+			const targetPolicy = compute === "eci" ? sandboxPolicy : acsSandboxPolicy;
+			const allocation = await prepared(work, false, targetPolicy);
+			await client`update platform.session_sandbox_allocations
+			set resource_policy = null, resource_observation = null, status = 'allocated', resource_fence = 0
+			where conversation_id = ${work.conversationId}`;
+			await client`update platform.outbox_items set status = 'pending' where id = ${allocation.itemId}`;
+			const store = sandboxStore(targetPolicy);
+			try {
+				expect(
+					await store.claimSandboxReconciliation({
+						schemaVersion: 1,
+						itemId: allocation.itemId,
+						workerId: "target-worker",
+						leaseDurationMs: 30_000,
+					}),
+				).toMatchObject({
+					purpose: "prepare",
+					sandbox: { sandboxId: allocation.sandboxId },
+					policy: targetPolicy,
+					resourceFence: 1,
+				});
+			} finally {
+				await store.close();
+			}
+		},
+	);
+
+	it.each([
+		["resourceConfigurationHash", acsSandboxPolicy.resourceConfigurationHash],
+		["namespace", "other-sandboxes"],
+	])(
+		"rejects original Session %s drift after a Worker compute default change (#4796)",
+		async (field, value) => {
+			const work = await seed();
+			await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values ('agent-dispatch', 'actor-dispatch', now())`;
+			const original = await prepared(work);
+			const { store: leaseStore, decision } = await claim(work.itemId);
+			const store = sandboxStore(acsSandboxPolicy);
+			try {
+				if (decision.outcome !== "claimed") throw new Error("Expected claim");
+				const input = { claim: decision.claim };
+				expect(
+					(await store.readRuntimeState(input))?.sandboxResource,
+				).toMatchObject({ status: "ready" });
+				await client`update platform.session_sandbox_allocations
+				set resource_policy = resource_policy || ${client.json({ [field]: value })}::jsonb
+				where conversation_id = ${work.conversationId}`;
+				expect(
+					(await store.readRuntimeState(input))?.sandboxResource,
+				).toBeNull();
+				await client`update platform.outbox_items set status = 'pending' where id = ${original.itemId}`;
+				expect(
+					await store.claimSandboxReconciliation({
+						schemaVersion: 1,
+						itemId: original.itemId,
+						workerId: "drift-worker",
+						leaseDurationMs: 30_000,
+					}),
+				).toBeNull();
+			} finally {
+				await Promise.all([leaseStore.close(), store.close()]);
+			}
+		},
+	);
 
 	it("rediscovers a replaced Core Pod after the final Turn without another dispatch (#4520)", async () => {
 		const work = await seed("conversation.turn.submit.v1", {

@@ -197,11 +197,11 @@ export async function readSessionSandboxRuntimeState(
 		!Number.isSafeInteger(resourceFence) ||
 		resourceFence < 1 ||
 		!policy ||
-		policy.namespace !== workerPolicy.namespace ||
-		policy.resourceConfigurationHash !== workerPolicy.resourceConfigurationHash
+		policy.namespace !== workerPolicy.namespace
 	)
 		return null;
 	// Read current facts without acquiring Agent locks after the Conversation mutex.
+	// The allocation retains its verified resource policy when a deployment default changes.
 	// This receipt never replaces the original prepareRuntimeDispatch authority recheck.
 	if (
 		!isSessionSandboxPolicyCurrentV1({
