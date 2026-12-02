@@ -278,6 +278,49 @@ export function listBlockers({ dir = stateDir() } = {}) {
 		.map((name) => JSON.parse(readFileSync(join(folder, name), "utf8")));
 }
 
+function noticePath(dir, session) {
+	if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(String(session ?? "")))
+		throw new Error(`STATE_SESSION_INVALID: ${session}`);
+	return join(dir, "notices", `${session}.json`);
+}
+
+// Notices are written by the patrol for one main session and read once by
+// that session's hooks. A newer notice for the same key replaces an unread one.
+export function addNotice(
+	session,
+	{ key, state, text },
+	{ dir = stateDir(), now = new Date() } = {},
+) {
+	assertRedacted(text);
+	const path = noticePath(dir, session);
+	ensureDir(join(dir, "notices"));
+	return withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []).filter((item) => item.key !== key);
+		notices.push({ key, state, text, at: utcNow(now) });
+		writeAtomic(path, `${JSON.stringify(notices, null, 2)}\n`);
+		return notices.length;
+	});
+}
+
+export function takeNotices(session, { dir = stateDir() } = {}) {
+	const path = noticePath(dir, session);
+	if (!existsSync(path)) return [];
+	return withLock(dir, `notices-${session}`, () => {
+		const notices = readJson(path, []);
+		if (notices.length > 0) writeAtomic(path, "[]\n");
+		return notices;
+	});
+}
+
+export function renderNotices(notices) {
+	if (notices.length === 0) return "";
+	return [
+		"巡检通知（来自 `node scripts/dev-agents/patrol.mjs`，每条只送达一次）：",
+		...notices.map((item) => `- ${item.text}`),
+		"按每条的「下一步」处理：需要 Agent 的派给对应 Agent，需要人的告诉用户；不处理时说明原因。",
+	].join("\n");
+}
+
 function branchIssue(cwd) {
 	try {
 		const branch = execFileSync(

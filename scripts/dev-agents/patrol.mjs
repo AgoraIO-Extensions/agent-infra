@@ -1,0 +1,792 @@
+#!/usr/bin/env node
+// Periodic patrol for this repository's Codex sessions. It reads open PRs,
+// unresolved blockers in local state, deploy targets and global conditions,
+// writes notices for the owning main sessions, and sends one message to a
+// human for items no live session can act on. It never writes GitHub, never
+// dispatches work and never triggers deploys; it only writes local state.
+
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statfsSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	extractAgentSessionId,
+	extractPrimaryIssueNumbers,
+} from "../../.github/scripts/pr-gates.mjs";
+import { diagnose, readPullRequest } from "./pr-blockers.mjs";
+import {
+	addNotice,
+	blockerExpired,
+	listBlockers,
+	stateDir,
+	updateBlocker,
+	utcNow,
+} from "./state.mjs";
+
+export const REPOSITORY = "AgoraIO-Extensions/agent-infra";
+export const STALE_DRAFT_HOURS = 12;
+export const MAX_BEHIND = 20;
+export const IDLE_SESSION_HOURS = 24;
+export const MIN_FREE_GIB = 50;
+export const DEPLOY_TARGETS = ["production", "p1"];
+const QUEUED_ALERT_MINUTES = 60;
+const RUNNING_ALERT_MINUTES = 90;
+const LOCK_STALE_MINUTES = 30;
+const GIB = 1024 ** 3;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const PULLS_QUERY = `query($owner:String!,$name:String!){viewer{login}
+repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
+number title url isDraft updatedAt mergeable mergeStateStatus baseRefName body author{login}
+labels(first:20){nodes{name}}
+headRef{compare(headRef:"main"){aheadBy}}
+comments(last:30){nodes{body}}}}}}`;
+
+function hoursSince(iso, now) {
+	const time = Date.parse(iso ?? "");
+	return Number.isFinite(time) ? (now.getTime() - time) / 3_600_000 : 0;
+}
+
+const SUPERSEDED = [
+	/\b(?:superseded|replaced|obsoleted)\s+by\s+(?:PR\s*)?#(\d+)/i,
+	/(?:被|已被|已由|由)\s*(?:PR\s*)?#(\d+)\s*(?:替代|取代|替换)/,
+	/改(?:由|用)\s*(?:PR\s*)?#(\d+)/,
+];
+
+export function supersededBy(texts) {
+	for (const text of texts) {
+		for (const pattern of SUPERSEDED) {
+			const match = pattern.exec(String(text ?? ""));
+			if (match) return Number(match[1]);
+		}
+	}
+	return null;
+}
+
+// Codex keeps one rollout file per thread; archiving moves it out of sessions/.
+export function codexSessions(codexHome) {
+	const found = new Map();
+	const walk = (folder, archived) => {
+		if (!existsSync(folder)) return;
+		for (const entry of readdirSync(folder, { withFileTypes: true })) {
+			const path = join(folder, entry.name);
+			if (entry.isDirectory()) walk(path, archived);
+			else {
+				const match =
+					/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(
+						entry.name,
+					);
+				if (!match || (archived && found.has(match[1]))) continue;
+				found.set(match[1], { archived, mtimeMs: statSync(path).mtimeMs });
+			}
+		}
+	};
+	walk(join(codexHome, "sessions"), false);
+	walk(join(codexHome, "archived_sessions"), true);
+	return found;
+}
+
+export function sessionStatus(id, sessions, now = new Date()) {
+	if (!id) return "missing";
+	if (!UUID.test(id)) return "unknown";
+	const entry = sessions.get(id);
+	if (!entry || entry.archived) return "gone";
+	return now.getTime() - entry.mtimeMs > IDLE_SESSION_HOURS * 3_600_000
+		? "idle"
+		: "active";
+}
+
+const line = (subject, problems, next) =>
+	`${subject}：${problems.join("；")}。下一步：${next.join("；")}。`;
+
+function pullFinding(pull, context, now) {
+	const problems = [];
+	const add = (kind, text, next) => problems.push({ kind, text, next });
+	const base = pull.baseRefName;
+	const idle = Math.floor(hoursSince(pull.updatedAt, now));
+	if (pull.isDraft && idle >= STALE_DRAFT_HOURS)
+		add(
+			"stale-draft",
+			`Draft 已 ${idle} 小时没有动静`,
+			"代码写完就 `gh pr ready`，不再需要就关闭",
+		);
+	// Conflict and behind share one state: GitHub computes mergeability lazily,
+	// so a PR can flip between them without anything changing.
+	if (pull.mergeable === "CONFLICTING" || pull.mergeStateStatus === "DIRTY")
+		add(
+			"base",
+			`与 ${base} 有冲突`,
+			`实现 Agent \`git merge origin/${base}\` 解决冲突后普通推送`,
+		);
+	else if (pull.behindBy > MAX_BEHIND)
+		add(
+			"base",
+			`落后 ${base} ${pull.behindBy} 个提交`,
+			`实现 Agent \`git merge origin/${base}\` 后普通推送`,
+		);
+	const replacement = supersededBy([pull.body, ...pull.comments]);
+	if (replacement && replacement !== pull.number)
+		add(
+			"superseded",
+			`正文或评论写明已被 #${replacement} 替代，但仍未关闭`,
+			"确认替代关系后关闭本 PR",
+		);
+	const agent = pull.labels.some((label) => label.startsWith("agent:"));
+	if (!agent && pull.author !== context.viewer) return null;
+	let session = null;
+	let status = "human";
+	const numbers = extractPrimaryIssueNumbers(pull.body);
+	const issue = numbers.length === 1 ? numbers[0] : null;
+	if (agent) {
+		session =
+			(issue && context.owners[issue]?.session) ||
+			extractAgentSessionId(pull.body) ||
+			null;
+		status = context.sessionStatus(session);
+		if (status === "gone" || status === "missing")
+			add(
+				"owner-gone",
+				session ? `负责会话 ${session} 已归档或不存在` : "找不到负责会话",
+				issue
+					? `由用户在一个主会话中接手 Issue #${issue}（\`state.mjs own ${issue} --session <本会话 ID> --force\`，并按交接规则评论），或关闭本 PR`
+					: "由用户决定接手或关闭本 PR",
+			);
+	}
+	if (problems.length === 0) return null;
+	const live = status === "active";
+	return {
+		key: `pr-${pull.number}`,
+		state: problems
+			.map((item) => item.kind)
+			.sort()
+			.join(","),
+		text: line(
+			`PR #${pull.number}（${pull.title}）${pull.url}`,
+			[
+				...problems.map((item) => item.text),
+				...(status === "idle"
+					? [`负责会话 ${session} 已 ${IDLE_SESSION_HOURS} 小时以上没有活动`]
+					: []),
+			],
+			problems.map((item) => item.next),
+		),
+		sessions: session && (live || status === "idle") ? [session] : [],
+		human: !live,
+	};
+}
+
+function waiterSessions(record, context) {
+	const sessions = new Set();
+	for (const issue of record.waiting ?? []) {
+		const session = context.owners[issue]?.session;
+		if (session && context.sessionStatus(session) === "active")
+			sessions.add(session);
+	}
+	return [...sessions];
+}
+
+function deployProblems(result) {
+	const problems = [];
+	for (const item of result.active ?? []) {
+		if (item.state === "queued" && item.minutes >= QUEUED_ALERT_MINUTES)
+			problems.push({
+				state: `queued:${item.run}`,
+				text: `运行 ${item.run}（${item.command}）已排队 ${item.minutes} 分钟`,
+			});
+		else if (item.state !== "queued" && item.minutes >= RUNNING_ALERT_MINUTES)
+			problems.push({
+				state: `running:${item.run}`,
+				text: `运行 ${item.run}（${item.command}）已进行 ${item.minutes} 分钟`,
+			});
+	}
+	for (const finding of result.findings ?? []) {
+		if (finding.kind === "chain-failed")
+			problems.push({
+				state: `chain-failed:${result.failure?.run ?? ""}`,
+				text: finding.detail.replace(/。$/, ""),
+			});
+		else if (finding.kind === "cancelled")
+			problems.push({
+				state: `cancelled:${result.lastWrite?.run ?? ""}`,
+				text: finding.detail.replace(/。$/, ""),
+			});
+		else if (finding.kind === "mirror")
+			problems.push({
+				state: `mirror:${result.images?.run ?? ""}:${result.images?.mirror ?? ""}`,
+				text: finding.detail.replace(/。$/, ""),
+			});
+	}
+	return problems;
+}
+
+function blockerFinding(record, context, now) {
+	const key = record.key;
+	const sessions = waiterSessions(record, context);
+	const waiting = (record.waiting ?? []).map((issue) => `#${issue}`).join("、");
+	const subject = `卡点 ${key}${waiting ? `（等待的 Issue：${waiting}）` : ""}`;
+	const expired =
+		record.status === "investigating" && blockerExpired(record, now)
+			? [`排查者 ${record.investigator} 已超时未更新，下一个登记的会话会接手`]
+			: [];
+	// The expiry is part of the state so a timeout is delivered even when the
+	// blocker itself has not changed since the last notice.
+	const withExpiry = (states) =>
+		[...states, ...(expired.length ? [`expired:${record.claimedAt}`] : [])]
+			.sort()
+			.join(",");
+	if (record.kind === "pr") {
+		const result = context.pullDiagnosis(Number(key.slice(3)));
+		if (result.state && result.state !== "OPEN")
+			return { resolve: `巡检：PR 已 ${result.state}` };
+		const actionable = result.blockers.filter(
+			(item) => item.owner !== "github",
+		);
+		if (result.blockers.length === 0)
+			return { resolve: `巡检：没有阻塞项（${result.summary}）` };
+		if (actionable.length === 0) return null;
+		return {
+			key: `blocker-${key}`,
+			state: withExpiry(actionable.map((item) => item.kind)),
+			text: line(
+				subject,
+				[
+					...actionable.map(
+						(item) => `${item.detail.replace(/。$/, "")}（${item.owner}）`,
+					),
+					...expired,
+				],
+				actionable.map((item) => item.next.replace(/。$/, "")),
+			),
+			sessions,
+			human:
+				sessions.length === 0 ||
+				actionable.some((item) => item.owner === "user"),
+		};
+	}
+	const target = key.slice("deploy-".length);
+	if (record.kind === "deploy" && /^(?:production|p[1-5])$/.test(target)) {
+		const result = context.deployStatus(target);
+		const problems = deployProblems(result);
+		if (problems.length === 0)
+			return (result.active ?? []).length === 0 &&
+				result.lastWrite?.conclusion === "success"
+				? { resolve: `巡检：${target} 最近一次写入成功，没有进行中的写入` }
+				: null;
+		return {
+			key: `blocker-${key}`,
+			state: withExpiry(problems.map((item) => item.state)),
+			text: line(
+				subject,
+				[...problems.map((item) => item.text), ...expired],
+				[
+					`发布 Agent 按 \`node deploy/release/queue-status.mjs --target ${target}\` 的结论修复部署链`,
+				],
+			),
+			sessions,
+			human: sessions.length === 0,
+		};
+	}
+	if (key === "disk" || key === "github") {
+		const cleared = !context.globalKeys.has(key);
+		return cleared ? { resolve: "巡检：条件已恢复" } : null;
+	}
+	if (expired.length === 0) return null;
+	return {
+		key: `blocker-${key}`,
+		state: withExpiry([]),
+		text: line(subject, expired, [
+			"在主会话中确认卡点是否仍存在，仍存在则重新登记排查",
+		]),
+		sessions,
+		human: sessions.length === 0,
+	};
+}
+
+function globalFindings(snapshot, activeSessions) {
+	const findings = [];
+	const github = snapshot.github;
+	if (github?.error === "auth")
+		findings.push({
+			key: "github",
+			state: "auth",
+			text: line(
+				"GitHub",
+				["gh 返回 401，凭证失效"],
+				["所有会话暂停 GitHub 操作，由用户执行 `gh auth login`"],
+			),
+		});
+	else if (github?.error === "quota")
+		findings.push({
+			key: "github",
+			state: "quota",
+			text: line(
+				"GitHub",
+				[`API 配额已用尽，${github.reset ?? "稍后"} 恢复`],
+				["恢复前不要重试 gh 调用；不需要人处理"],
+			),
+			human: false,
+		});
+	if (snapshot.disk && snapshot.disk.freeBytes < MIN_FREE_GIB * GIB)
+		findings.push({
+			key: "disk",
+			state: "low",
+			text: line(
+				"磁盘",
+				[
+					`剩余 ${Math.floor(snapshot.disk.freeBytes / GIB)} GiB，低于 ${MIN_FREE_GIB} GiB`,
+				],
+				[
+					"不要新建 worktree、构建镜像或启动本地集群",
+					"用 `node scripts/dev-agents/cleanup.mjs` 列出可清理项，由用户确认后 `--apply`",
+				],
+			),
+		});
+	return findings.map((item) => ({
+		human: true,
+		...item,
+		sessions: activeSessions,
+	}));
+}
+
+// evaluate() is pure: it turns one snapshot into findings and blocker
+// resolutions. Each finding names the sessions to notify and whether a human
+// must be told.
+export function evaluate(snapshot, now = new Date()) {
+	const sessions = snapshot.sessions ?? new Map();
+	const context = {
+		viewer: snapshot.viewer,
+		owners: snapshot.owners ?? {},
+		sessionStatus: (id) => sessionStatus(id, sessions, now),
+		pullDiagnosis: snapshot.pullDiagnosis,
+		deployStatus: snapshot.deployStatus,
+	};
+	const activeSessions = [
+		...new Set(
+			Object.values(context.owners)
+				.map((item) => item.session)
+				.filter((id) => context.sessionStatus(id) === "active"),
+		),
+	];
+	const findings = globalFindings(snapshot, activeSessions);
+	context.globalKeys = new Set(findings.map((item) => item.key));
+	const evaluated = new Set(["disk"]);
+	const errors = [...(snapshot.errors ?? [])];
+	if (snapshot.github && snapshot.github.error !== "network")
+		evaluated.add("github");
+	if (snapshot.pulls) {
+		evaluated.add("pulls");
+		for (const pull of snapshot.pulls) {
+			const finding = pullFinding(pull, context, now);
+			if (finding) findings.push(finding);
+		}
+	}
+	const resolutions = [];
+	if (snapshot.blockers) {
+		let complete = true;
+		const deployBlocked = new Set();
+		for (const record of snapshot.blockers) {
+			if (record.status === "resolved") continue;
+			if (record.kind === "deploy") deployBlocked.add(record.key.slice(7));
+			try {
+				const result = blockerFinding(record, context, now);
+				if (result?.resolve)
+					resolutions.push({ key: record.key, conclusion: result.resolve });
+				else if (result) findings.push(result);
+			} catch (error) {
+				complete = false;
+				errors.push(
+					`${record.key}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		if (complete) evaluated.add("blockers");
+		context.deployBlocked = deployBlocked;
+	}
+	for (const target of snapshot.deployTargets ?? []) {
+		if (context.deployBlocked?.has(target)) {
+			evaluated.add(`deploy-${target}`);
+			continue;
+		}
+		try {
+			const result = context.deployStatus(target);
+			evaluated.add(`deploy-${target}`);
+			const problems = deployProblems(result);
+			if (problems.length === 0) continue;
+			findings.push({
+				key: `deploy-${target}`,
+				state: problems.map((item) => item.state).join(","),
+				text: line(
+					`部署目标 ${target}`,
+					problems.map((item) => item.text),
+					[
+						`在主会话派发布 Agent 排查：先 \`state.mjs blocker open deploy-${target}\`，再看 \`node deploy/release/queue-status.mjs --target ${target}\``,
+					],
+				),
+				sessions: [],
+				human: true,
+			});
+		} catch (error) {
+			errors.push(
+				`deploy-${target}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	return { findings, resolutions, evaluated: [...evaluated], errors };
+}
+
+function readJson(path, fallback) {
+	return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : fallback;
+}
+
+function writeJson(path, value) {
+	const temp = `${path}.${process.pid}.tmp`;
+	writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+	renameSync(temp, path);
+}
+
+const scopeOf = (key) =>
+	key.startsWith("pr-")
+		? "pulls"
+		: key.startsWith("blocker-")
+			? "blockers"
+			: key;
+
+// deliver() sends each (channel, key, state) once. Sessions get a notice in
+// local state; human items are batched into one message through `notify`.
+// Entries for findings that disappeared are forgotten, but only for scopes
+// evaluated in this run, so a failed read does not cause a repeat later.
+export function deliver(
+	{ findings, evaluated },
+	{ dir = stateDir(), now = new Date(), notify = null, dryRun = false } = {},
+) {
+	const folder = join(dir, "patrol");
+	const sentPath = join(folder, "sent.json");
+	const sent = readJson(sentPath, {});
+	const seen = new Set();
+	const notices = [];
+	const human = [];
+	for (const finding of findings) {
+		for (const session of finding.sessions ?? []) {
+			const id = `${session}|${finding.key}`;
+			seen.add(id);
+			if (sent[id] === finding.state) continue;
+			notices.push({ session, finding, id });
+		}
+		if (finding.human) {
+			const id = `human|${finding.key}`;
+			seen.add(id);
+			if (sent[id] !== finding.state) human.push({ finding, id });
+		}
+	}
+	const result = {
+		notices: notices.map((item) => ({
+			session: item.session,
+			key: item.finding.key,
+		})),
+		human: human.map((item) => item.finding.key),
+		humanSent: false,
+		humanError: null,
+	};
+	if (dryRun) return result;
+	result.errors = [];
+	for (const item of notices) {
+		try {
+			addNotice(
+				item.session,
+				{
+					key: item.finding.key,
+					state: item.finding.state,
+					text: item.finding.text,
+				},
+				{ dir, now },
+			);
+			sent[item.id] = item.finding.state;
+		} catch (error) {
+			result.errors.push(
+				`${item.finding.key}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	if (human.length > 0) {
+		if (!notify) result.humanError = "没有配置 --notify，未发送";
+		else {
+			const message = [
+				`agent-infra 巡检（${utcNow(now)}）需要你处理：`,
+				...human.map((item) => `- ${item.finding.text}`),
+			].join("\n");
+			const outcome = notify(message);
+			if (outcome === true) {
+				result.humanSent = true;
+				for (const item of human) sent[item.id] = item.finding.state;
+			} else result.humanError = String(outcome);
+		}
+	}
+	const done = new Set(evaluated);
+	for (const id of Object.keys(sent)) {
+		const key = id.slice(id.indexOf("|") + 1);
+		if (!seen.has(id) && done.has(scopeOf(key))) delete sent[id];
+	}
+	mkdirSync(folder, { recursive: true, mode: 0o700 });
+	writeJson(sentPath, sent);
+	return result;
+}
+
+function gh(args, timeout = 60_000) {
+	return execFileSync("gh", args, {
+		encoding: "utf8",
+		timeout,
+		maxBuffer: 16 * 1024 * 1024,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+export function githubStatus(run = gh, attempts = 3) {
+	let last = "";
+	for (let attempt = 1; attempt <= attempts; attempt += 1) {
+		try {
+			const resources = JSON.parse(run(["api", "rate_limit"])).resources;
+			const empty = ["core", "graphql"].filter(
+				(name) => resources?.[name]?.remaining === 0,
+			);
+			if (empty.length === 0) return {};
+			const reset = Math.max(
+				...empty.map((name) => resources[name].reset ?? 0),
+			);
+			return {
+				error: "quota",
+				reset: reset ? utcNow(new Date(reset * 1000)) : null,
+			};
+		} catch (error) {
+			last = `${error?.stderr ?? ""}${error instanceof Error ? error.message : String(error)}`;
+			if (/HTTP 401|Bad credentials|gh auth login|authentication/i.test(last))
+				return { error: "auth" };
+		}
+	}
+	return { error: "network", detail: last.split("\n")[0].slice(0, 200) };
+}
+
+export function openPulls(run = gh) {
+	const [owner, name] = REPOSITORY.split("/");
+	const data = JSON.parse(
+		run([
+			"api",
+			"graphql",
+			"-f",
+			`query=${PULLS_QUERY}`,
+			"-F",
+			`owner=${owner}`,
+			"-F",
+			`name=${name}`,
+		]),
+	).data;
+	return {
+		viewer: data.viewer.login,
+		pulls: data.repository.pullRequests.nodes.map((pull) => ({
+			number: pull.number,
+			title: pull.title,
+			url: pull.url,
+			isDraft: pull.isDraft,
+			updatedAt: pull.updatedAt,
+			mergeable: pull.mergeable,
+			mergeStateStatus: pull.mergeStateStatus,
+			baseRefName: pull.baseRefName,
+			body: pull.body ?? "",
+			author: pull.author?.login ?? "",
+			labels: pull.labels.nodes.map((label) => label.name),
+			behindBy:
+				pull.baseRefName === "main" ? (pull.headRef?.compare?.aheadBy ?? 0) : 0,
+			comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
+		})),
+	};
+}
+
+function acquireLock(dir) {
+	const folder = join(dir, "patrol");
+	mkdirSync(folder, { recursive: true, mode: 0o700 });
+	const lock = join(folder, ".lock");
+	try {
+		mkdirSync(lock);
+	} catch (error) {
+		if (error?.code !== "EEXIST") throw error;
+		if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MINUTES * 60_000)
+			return null;
+		rmSync(lock, { recursive: true, force: true });
+		mkdirSync(lock);
+	}
+	return () => rmSync(lock, { recursive: true, force: true });
+}
+
+export function shellNotifier(command) {
+	if (!command) return null;
+	return (message) => {
+		const result = spawnSync("sh", ["-c", command], {
+			input: message,
+			encoding: "utf8",
+			timeout: 60_000,
+		});
+		return result.status === 0
+			? true
+			: `通知命令退出码 ${result.status ?? result.signal}：${(result.stderr ?? "").split("\n")[0].slice(0, 200)}`;
+	};
+}
+
+export function codexHome(env = process.env) {
+	return env.CODEX_HOME || join(homedir(), ".codex");
+}
+
+export async function patrol({
+	dir = stateDir(),
+	codexHome: home = codexHome(),
+	diskPath = homedir(),
+	targets = DEPLOY_TARGETS,
+	notify = null,
+	dryRun = false,
+	now = new Date(),
+} = {}) {
+	const release = acquireLock(dir);
+	if (!release) return { skipped: "上一轮巡检仍在运行" };
+	try {
+		const errors = [];
+		const snapshot = {
+			owners: readJson(join(dir, "owners.json"), {}),
+			sessions: codexSessions(home),
+			deployTargets: [],
+			errors,
+		};
+		const free = statfsSync(diskPath);
+		snapshot.disk = { freeBytes: free.bavail * free.bsize };
+		snapshot.github = githubStatus();
+		if (snapshot.github.error === "network")
+			errors.push(`github: ${snapshot.github.detail}`);
+		if (!snapshot.github.error) {
+			try {
+				Object.assign(snapshot, openPulls());
+			} catch (error) {
+				errors.push(
+					`pulls: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			const queue = await import("../../deploy/release/queue-status.mjs");
+			const cache = new Map();
+			snapshot.deployStatus = (target) => {
+				if (!cache.has(target)) cache.set(target, queue.targetStatus(target));
+				return cache.get(target);
+			};
+			snapshot.pullDiagnosis = (number) =>
+				diagnose(readPullRequest(REPOSITORY, number, { dir }));
+			snapshot.blockers = listBlockers({ dir });
+			snapshot.deployTargets = targets;
+		}
+		const outcome = evaluate(snapshot, now);
+		if (!dryRun)
+			for (const item of outcome.resolutions)
+				updateBlocker(item.key, {
+					status: "resolved",
+					conclusion: item.conclusion,
+					dir,
+					now,
+				});
+		const delivery = deliver(outcome, { dir, now, notify, dryRun });
+		const report = {
+			at: utcNow(now),
+			dryRun,
+			findings: outcome.findings.map(
+				({ key, state, text, sessions, human }) => ({
+					key,
+					state,
+					text,
+					sessions,
+					human,
+				}),
+			),
+			resolutions: outcome.resolutions,
+			delivery,
+			evaluated: outcome.evaluated,
+			errors: [...outcome.errors, ...(delivery.errors ?? [])],
+		};
+		if (!dryRun) writeJson(join(dir, "patrol", "last.json"), report);
+		return report;
+	} finally {
+		release();
+	}
+}
+
+export function formatReport(report) {
+	if (report.skipped) return report.skipped;
+	const lines = [
+		`巡检 ${report.at}${report.dryRun ? "（dry-run，未写入）" : ""}：${report.findings.length} 项发现`,
+	];
+	for (const item of report.findings) {
+		const to = [
+			...item.sessions.map((session) => `会话 ${session}`),
+			...(item.human ? ["人"] : []),
+		];
+		lines.push(`- [${to.join("、") || "仅记录"}] ${item.text}`);
+	}
+	for (const item of report.resolutions)
+		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
+	lines.push(
+		`通知：会话 ${report.delivery.notices.length} 条；需要人处理 ${report.delivery.human.length} 项${
+			report.delivery.human.length
+				? report.delivery.humanSent
+					? "，已发送"
+					: `，${report.delivery.humanError ?? "未发送"}`
+				: ""
+		}。`,
+	);
+	for (const error of report.errors) lines.push(`- 未完成：${error}`);
+	return lines.join("\n");
+}
+
+const usage = `用法：node scripts/dev-agents/patrol.mjs [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+  --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
+  --dry-run  只输出发现，不写通知、不发送、不更新卡点。`;
+
+export async function main(argv = process.argv.slice(2), out = console.log) {
+	if (argv.includes("--help")) {
+		out(usage);
+		return 0;
+	}
+	const value = (name) => {
+		const index = argv.indexOf(name);
+		return index >= 0 ? argv[index + 1] : undefined;
+	};
+	const targets = value("--targets")
+		?.split(",")
+		.map((item) => item.trim())
+		.filter(Boolean);
+	const report = await patrol({
+		notify: shellNotifier(value("--notify")),
+		targets: targets ?? DEPLOY_TARGETS,
+		dryRun: argv.includes("--dry-run"),
+	});
+	out(
+		argv.includes("--json")
+			? JSON.stringify(report, null, 2)
+			: formatReport(report),
+	);
+	return report.errors?.length ? 2 : 0;
+}
+
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+	try {
+		process.exitCode = await main();
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exitCode = 1;
+	}
+}
