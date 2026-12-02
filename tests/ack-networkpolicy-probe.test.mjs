@@ -1111,17 +1111,26 @@ test("cleanup stops when an object was replaced between listing and deletion", a
 	);
 });
 
-test("an ACS-only business release also qualifies ECI when the Pi maintenance terminal is enabled", async () => {
+test("ACS maintenance with ECI business requires both backends on every candidate node", async () => {
 	const renderedManifest = renderedEnforcementManifest(
 		namespace,
 		{
 			architecture: "amd64",
 			legacyUnplaced: "retain-until-lifecycle",
-			compute: "acs",
+			compute: "eci",
 		},
 		"amd64",
-		[{ name: "PLATFORM_MAINTENANCE_CONSUMER_IMAGE", value: image }],
-		"acs",
+		[
+			{ name: "PLATFORM_MAINTENANCE_IMAGE", value: image },
+			{
+				name: "AGENT_INFRA_MAINTENANCE_PLACEMENT",
+				value: JSON.stringify({
+					architecture: "amd64",
+					legacyUnplaced: "retain-until-lifecycle",
+					compute: "acs",
+				}),
+			},
+		],
 	);
 	const h = await harness({ plan: { renderedManifest } });
 	assert.equal(h.plan.run.nodes.length, nodeNames.length * 2);
@@ -1129,7 +1138,7 @@ test("an ACS-only business release also qualifies ECI when the Pi maintenance te
 	assert.equal(h.assemble().gate, "passed");
 	const evidence = JSON.parse(await readFile(join(h.dir, "evidence.json")));
 	evidence.probes = evidence.probes.filter(
-		(p) => p.destination.compute === "acs",
+		(p) => p.destination.compute === "eci",
 	);
 	assert.equal(
 		code(() =>

@@ -212,6 +212,19 @@ export const agentWorkloadPlacementAnnotationV1 =
 export const agentWorkloadPlacementEnvironmentV1 =
 	"AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT";
 
+export const maintenancePlacementEnvironmentV1 =
+	"AGENT_INFRA_MAINTENANCE_PLACEMENT";
+
+export function maintenancePlacementFromEnvironmentV1(
+	value: string | undefined,
+	agentPlacement: AgentWorkloadPlacementV1 | undefined,
+): AgentWorkloadPlacementV1 | undefined {
+	const placement = agentWorkloadPlacementFromEnvironmentV1(value, false);
+	if (placement && placement.architecture !== agentPlacement?.architecture)
+		throw new TypeError("MAINTENANCE_PLACEMENT_INVALID");
+	return placement ?? agentPlacement;
+}
+
 /** Metadata the Worker writes with the injected fields on each Agent controller. */
 export function agentWorkloadPlacementRecordV1(
 	placement: AgentWorkloadPlacementV1 | undefined,

@@ -23,6 +23,8 @@ import {
 import {
 	agentWorkloadPlacementEnvironmentV1,
 	agentWorkloadPlacementFromEnvironmentV1,
+	maintenancePlacementEnvironmentV1,
+	maintenancePlacementFromEnvironmentV1,
 	sessionRuntimePlacementEnvironmentV1,
 	sessionRuntimePlacementFromEnvironmentV1,
 } from "./agent-workload-placement.js";
@@ -582,6 +584,10 @@ try {
 } catch {
 	throw new Error("WORKER_AGENT_WORKLOAD_PLACEMENT_INVALID");
 }
+const maintenancePlacement = maintenancePlacementFromEnvironmentV1(
+	process.env[maintenancePlacementEnvironmentV1],
+	agentWorkloadPlacement,
+);
 const piSessionPlacement = agentWorkloadPlacementFromEnvironmentV1(
 	process.env.AGENT_INFRA_PI_SESSION_ECI_PLACEMENT,
 	Object.hasOwn(configuredWorkloadInput.policy, "piSessionPlacement"),
@@ -1086,7 +1092,7 @@ async function createPreparedOwning(
 							release: process.env.PLATFORM_MAINTENANCE_RELEASE,
 							imagePullSecretName:
 								productionWorkload.policy.imagePullSecretName,
-							placement: agentWorkloadPlacement,
+							placement: maintenancePlacement,
 						},
 						maintenanceConsumer,
 						maintenanceReader,
@@ -1807,7 +1813,7 @@ export async function createMaintenanceTerminalOptions() {
 				namespace,
 				image,
 				storageClass,
-				placement: agentWorkloadPlacement,
+				placement: maintenancePlacement,
 				maintenanceAcsNetworkEvidence:
 					configuration.maintenanceAcsNetworkEvidence,
 				idleMs: workloadInput.idleSandboxReclaimAfterMs,
