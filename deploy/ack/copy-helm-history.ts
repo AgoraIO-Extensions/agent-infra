@@ -102,12 +102,17 @@ function discoverScopes(kubectl: Kubectl) {
 	};
 }
 
-// The two production Session placement declarations can be transferred together in the
-// new history copy. Confirm their exact API-defaulted specs on the existing objects.
+const sessionPlacementNames = new Map([
+	["MutatingAdmissionPolicy", "agent-infra-session-eci"],
+	["MutatingAdmissionPolicyBinding", "agent-infra-session-eci"],
+	["ValidatingAdmissionPolicy", "agent-infra-session-network-compute"],
+	["ValidatingAdmissionPolicyBinding", "agent-infra-session-network-compute"],
+]);
+
+// Confirm the exact API-defaulted specs before omitting platform-owned declarations.
 function platformPlacement(kubectl: Kubectl, target: Target) {
 	const specs = new Map<string, unknown>();
 	const stamps = new Map<string, string>();
-	const name = "agent-infra-session-eci";
 	if (target.platformSessionPlacement)
 		requireValue(
 			target.release === "agent-infra" &&
@@ -124,10 +129,11 @@ function platformPlacement(kubectl: Kubectl, target: Target) {
 		) {
 			const version = "admissionregistration.k8s.io/v1";
 			const kind = doc.get("kind");
+			const name = typeof kind === "string" ? sessionPlacementNames.get(kind) : undefined;
 			if (
 				!target.platformSessionPlacement ||
-				(kind !== "MutatingAdmissionPolicy" &&
-					kind !== "MutatingAdmissionPolicyBinding") ||
+				typeof kind !== "string" ||
+				!name ||
 				doc.getIn(["metadata", "name"]) !== name
 			)
 				return false;
@@ -136,10 +142,6 @@ function platformPlacement(kubectl: Kubectl, target: Target) {
 					!hook &&
 					!seen.has(kind) &&
 					!doc.hasIn(["metadata", "namespace"]) &&
-					doc.getIn(["metadata", "labels", "app.kubernetes.io/name"]) ===
-						target.release &&
-					doc.getIn(["metadata", "labels", "app.kubernetes.io/managed-by"]) ===
-						"Helm" &&
 					!doc.hasIn(["metadata", "annotations", "helm.sh/hook"]),
 				"PLACEMENT_DECLARATION_INVALID",
 			);
@@ -163,7 +165,6 @@ function platformPlacement(kubectl: Kubectl, target: Target) {
 					metadata.uid &&
 					metadata.resourceVersion &&
 					!metadata.deletionTimestamp &&
-					metadata.labels?.["app.kubernetes.io/name"] === target.release &&
 					metadata.labels?.["app.kubernetes.io/managed-by"] === "Helm" &&
 					metadata.annotations?.["meta.helm.sh/release-name"] ===
 						target.release &&
@@ -361,7 +362,12 @@ function targetRecord(
 		collect(false),
 	);
 	if (target.platformSessionPlacement)
-		requireValue(seen.size === 2, "RETAINED_PLACEMENT_PAIR_MISSING");
+		requireValue(
+			seen.has("MutatingAdmissionPolicy") &&
+				seen.has("MutatingAdmissionPolicyBinding") &&
+				seen.has("ValidatingAdmissionPolicy") === seen.has("ValidatingAdmissionPolicyBinding"),
+			"RETAINED_PLACEMENT_PAIR_MISSING",
+		);
 	for (const hook of release.hooks ?? [])
 		hook.manifest = manifest(
 			hook.manifest,

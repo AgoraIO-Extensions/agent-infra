@@ -407,7 +407,7 @@ test("live ownership preserves original owners across interrupted preparation an
 	assert.equal(writes.length, 2);
 });
 
-test("production handoff omits the named pair only after checking every retained revision against live placement", () => {
+test("production handoff omits the named pairs only after checking every retained revision against live placement", () => {
 	const releaseName = "agent-infra";
 	const production = {
 		release: releaseName,
@@ -433,21 +433,37 @@ test("production handoff omits the named pair only after checking every retained
 		metadata: { name, labels },
 		spec: { policyName: name },
 	};
+	const validatingName = "agent-infra-session-network-compute";
+	const validatingPolicy = {
+		...policy,
+		kind: "ValidatingAdmissionPolicy",
+		metadata: { name: validatingName },
+	};
+	const validatingBinding = {
+		...binding,
+		kind: "ValidatingAdmissionPolicyBinding",
+		metadata: { name: validatingName },
+		spec: { policyName: validatingName },
+	};
 	const config = {
 		apiVersion: "v1",
 		kind: "ConfigMap",
 		metadata: { name: "retained" },
 	};
-	const old: Array<typeof policy | typeof binding | typeof config> = [
-		policy,
-		binding,
-		config,
-	];
+	const old: Array<
+		| typeof policy
+		| typeof binding
+		| typeof validatingPolicy
+		| typeof validatingBinding
+		| typeof config
+	> = [policy, binding, config];
 	const previous = [...old];
+	old.push(validatingPolicy, validatingBinding);
 	let liveUid = "original";
 	let failurePolicy = "Fail";
 	const visited: string[] = [];
 	let dryRuns = 0;
+	let validatingFailurePolicy = "Fail";
 	const kubectl = (args: string[], input?: string) => {
 		if (args[1] === "namespace")
 			return JSON.stringify({ metadata: { name: args[2], uid: args[2] } });
@@ -505,6 +521,16 @@ test("production handoff omits the named pair only after checking every retained
 						kind: binding.kind,
 						namespaced: false,
 					},
+					{
+						name: "validatingadmissionpolicies",
+						kind: validatingPolicy.kind,
+						namespaced: false,
+					},
+					{
+						name: "validatingadmissionpolicybindings",
+						kind: validatingBinding.kind,
+						namespaced: false,
+					},
 				],
 			});
 		if (args[0] === "replace") {
@@ -520,14 +546,22 @@ test("production handoff omits the named pair only after checking every retained
 			const candidate = JSON.parse(input!);
 			return JSON.stringify(candidate);
 		}
-		assert.deepEqual(args, ["get", args[1], name, "-o", "json"]);
-		const isPolicy = args[1] === policy.kind;
-		assert.ok(isPolicy || args[1] === binding.kind);
+		const object = [policy, binding, validatingPolicy, validatingBinding].find(
+			(item) => item.kind === args[1],
+		);
+		assert.ok(object);
+		assert.deepEqual(args, [
+			"get",
+			object.kind,
+			object.metadata.name,
+			"-o",
+			"json",
+		]);
 		return JSON.stringify({
-			...(isPolicy ? policy : binding),
+			...object,
 			metadata: {
-				name,
-				labels,
+				name: object.metadata.name,
+				labels: { "app.kubernetes.io/managed-by": "Helm" },
 				uid: liveUid,
 				resourceVersion: "23",
 				annotations: {
@@ -535,14 +569,31 @@ test("production handoff omits the named pair only after checking every retained
 					"meta.helm.sh/release-namespace": releaseName,
 				},
 			},
-			spec: isPolicy ? { failurePolicy } : binding.spec,
+			spec:
+				object === policy
+					? { failurePolicy }
+					: object === validatingPolicy
+						? { failurePolicy: validatingFailurePolicy }
+						: object.spec,
 		});
 	};
 	const plan = copyHistory(kubectl, production, undefined, (obj) =>
 		visited.push(obj.name),
 	);
 	assert.deepEqual(visited, ["retained", "retained"]);
-	assert.equal(dryRuns, 2);
+	assert.equal(dryRuns, 4);
+	validatingFailurePolicy = "Ignore";
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/PLACEMENT_LIVE_DIFFERS/,
+	);
+	validatingFailurePolicy = "Fail";
+	old.pop();
+	assert.throws(
+		() => copyHistory(kubectl, production),
+		/RETAINED_PLACEMENT_PAIR_MISSING/,
+	);
+	old.push(validatingBinding);
 	liveUid = "recreated";
 	assert.throws(
 		() => copyHistory(kubectl, production, plan.planSha256),
