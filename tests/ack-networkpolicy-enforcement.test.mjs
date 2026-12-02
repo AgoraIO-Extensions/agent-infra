@@ -1432,41 +1432,95 @@ process.exit(1);
 	});
 	assert.equal(passed.status, 0, passed.stderr);
 	assert.equal(JSON.parse(passed.stdout).status, "passed");
-	const productionAdmission = parseAllDocuments(execFileSync("helm", [
-		"template", "agent-infra", join(import.meta.dirname, "../deploy/ack/chart"),
-		"--namespace", "agent-infra", "--kube-version", "1.36.0",
-		"--show-only", "templates/session-eci-placement.yaml",
-		"--show-only", "templates/session-networkpolicy-compute.yaml",
-		"--set", "agentWorkloadScheduling.enabled=true,sessionRuntimeScheduling.enabled=true",
-	], { encoding: "utf8" })).map((doc) => doc.toJS());
+	const productionAdmission = parseAllDocuments(
+		execFileSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				join(import.meta.dirname, "../deploy/ack/chart"),
+				"--namespace",
+				"agent-infra",
+				"--kube-version",
+				"1.36.0",
+				"--show-only",
+				"templates/session-eci-placement.yaml",
+				"--show-only",
+				"templates/session-networkpolicy-compute.yaml",
+				"--set",
+				"agentWorkloadScheduling.enabled=true,sessionRuntimeScheduling.enabled=true",
+			],
+			{ encoding: "utf8" },
+		),
+	).map((doc) => doc.toJS());
 	const productionResources = {};
 	for (const item of productionAdmission) {
 		item.metadata.labels = { "app.kubernetes.io/managed-by": "Helm" };
-		item.metadata.annotations = { "meta.helm.sh/release-name": "agent-infra", "meta.helm.sh/release-namespace": "agent-infra" };
+		item.metadata.annotations = {
+			"meta.helm.sh/release-name": "agent-infra",
+			"meta.helm.sh/release-namespace": "agent-infra",
+		};
 		item.metadata.generation = 1;
 		item.status = { observedGeneration: 1 };
-		productionResources[item.kind.toLowerCase().replace(/policy$/, "policie") + "s/" + item.metadata.name] = item;
+		productionResources[
+			item.kind.toLowerCase().replace(/policy$/, "policie") +
+				"s/" +
+				item.metadata.name
+		] = item;
 	}
 	const handedOffFile = join(directory, "production-handoff.yaml");
-	await writeFile(handedOffFile, parseAllDocuments(f.renderedManifest).map((doc) => doc.toJS())
-		.filter((item) => !productionAdmission.some((policy) => policy.kind === item.kind && policy.metadata.name === item.metadata?.name))
-		.map((item) => stringify(item)).join("---\n"));
-	const handedOff = async (resources, args = []) => spawnSync(process.execPath, [script, ...args], {
-		encoding: "utf8",
-		env: { ...env, ACK_RENDERED_MANIFEST_FILE: handedOffFile, KUBECTL_BIN: await stub(false, resources) },
-	});
+	await writeFile(
+		handedOffFile,
+		parseAllDocuments(f.renderedManifest)
+			.map((doc) => doc.toJS())
+			.filter(
+				(item) =>
+					!productionAdmission.some(
+						(policy) =>
+							policy.kind === item.kind &&
+							policy.metadata.name === item.metadata?.name,
+					),
+			)
+			.map((item) => stringify(item))
+			.join("---\n"),
+	);
+	const handedOff = async (resources, args = []) =>
+		spawnSync(process.execPath, [script, ...args], {
+			encoding: "utf8",
+			env: {
+				...env,
+				ACK_RENDERED_MANIFEST_FILE: handedOffFile,
+				KUBECTL_BIN: await stub(false, resources),
+			},
+		});
 	const productionPassed = await handedOff(productionResources);
 	assert.equal(productionPassed.status, 0, productionPassed.stderr);
-	assert.deepEqual(JSON.parse(productionPassed.stdout).sessionRecoveryComputes, ["eci"]);
-	const productionRollout = await handedOff(productionResources, ["--acs-rollout"]);
+	assert.deepEqual(
+		JSON.parse(productionPassed.stdout).sessionRecoveryComputes,
+		["eci"],
+	);
+	const productionRollout = await handedOff(productionResources, [
+		"--acs-rollout",
+	]);
 	assert.equal(productionRollout.status, 0, productionRollout.stderr);
 	assert.equal(JSON.parse(productionRollout.stdout).reason, "NO_ACS_ROLLOUT");
 	const wrongOwner = structuredClone(productionResources);
-	wrongOwner["mutatingadmissionpolicies/agent-infra-session-eci"].metadata.annotations["meta.helm.sh/release-namespace"] = "foreign";
-	assert.equal(JSON.parse((await handedOff(wrongOwner)).stderr).code, "SESSION_PLACEMENT_UNPROVEN");
+	wrongOwner[
+		"mutatingadmissionpolicies/agent-infra-session-eci"
+	].metadata.annotations["meta.helm.sh/release-namespace"] = "foreign";
+	assert.equal(
+		JSON.parse((await handedOff(wrongOwner)).stderr).code,
+		"SESSION_PLACEMENT_UNPROVEN",
+	);
 	const driftedProduction = structuredClone(productionResources);
-	driftedProduction["validatingadmissionpolicies/agent-infra-session-network-compute"].spec.failurePolicy = "Ignore";
-	assert.equal(JSON.parse((await handedOff(driftedProduction, ["--acs-rollout"])).stderr).code, "SESSION_PLACEMENT_UNPROVEN");
+	driftedProduction[
+		"validatingadmissionpolicies/agent-infra-session-network-compute"
+	].spec.failurePolicy = "Ignore";
+	assert.equal(
+		JSON.parse((await handedOff(driftedProduction, ["--acs-rollout"])).stderr)
+			.code,
+		"SESSION_PLACEMENT_UNPROVEN",
+	);
 	const p1 = "agent-infra-preview-p1";
 	const documents = parseAllDocuments(
 		f.renderedManifest.replaceAll("agent-infra-session-", p1 + "-session-"),
