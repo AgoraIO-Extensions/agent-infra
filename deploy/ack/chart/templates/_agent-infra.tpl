@@ -7,6 +7,27 @@ Environment resource and configuration projections.
 {{- printf "%s-%s" .base (toJson .files | sha256sum | trunc 10) -}}
 {{- end }}
 
+{{/* One adopted catalog for API image admission and Worker readiness. */}}
+{{- define "agentInfra.selectedPublicationCatalog" -}}
+{{- $ids := .Values.automaticTemplatePublication.publicationIds | default dict -}}
+{{- if ne (len (values $ids)) (len (uniq (values $ids))) -}}{{- fail "automaticTemplatePublication requires a distinct publication ID for each template" -}}{{- end -}}
+{{- $catalog := list -}}
+{{- range $template, $id := $ids -}}
+{{- $encoded := required (printf "publication %s needs the current API validation receipt for %s" $id $template) (index $.Values.configuration.api (printf "template-validation-%s.json" $template)) -}}
+{{- $receipt := $encoded | b64dec | fromJson -}}
+{{- $candidate := $receipt.candidate | default dict -}}
+{{- $digest := $candidate.imageDigest | default "" -}}
+{{- $releaseDigest := dig "manifests" "templates-amd64" "images" $template "digest" "" ($.Values.deploymentRelease | default dict) -}}
+{{- if or (ne ($receipt.schemaVersion | int) 2) (ne $template $candidate.templateId) (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) (and $releaseDigest (ne $releaseDigest $digest)) -}}
+{{- fail (printf "publication %s does not match the adopted catalog for %s" $id $template) -}}
+{{- end -}}
+{{- $revision := required "publication candidate has no catalog revision" $candidate.configurationRevision -}}
+{{- $installation := required "publication candidate has no installation" (dig "adoption" "target" "installationId" "" $receipt) -}}
+{{- $catalog = append $catalog (dict "templateId" $template "publicationId" $id "targetImageDigest" $digest "catalogRevision" $revision "deploymentRef" $installation) -}}
+{{- end -}}
+{{- toJson $catalog -}}
+{{- end }}
+
 {{/* Non-secret opt-in projection; keep hashing and Secret bytes on the same files. */}}
 {{/* The deployment-owned publication credential is mounted separately. Only the adapters
 and release-pinned publication IDs are part of the hashed configuration. */}}
@@ -19,7 +40,8 @@ and release-pinned publication IDs are part of the hashed configuration. */}}
 {{- $file := "template-publication.mjs" -}}
 {{- if hasKey $files $file -}}{{- fail "automaticTemplatePublication conflicts with reserved template-publication.mjs" -}}{{- end -}}
 {{- $module := required "automaticTemplatePublication requires configuration.mjs for both API and Worker" (index $files "configuration.mjs") | b64dec -}}
-{{- $declaration := "import {createApiPublicationConfiguration} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();" -}}
+{{- $catalog := include "agentInfra.selectedPublicationCatalog" $root -}}
+{{- $declaration := printf "import {createApiPublicationConfiguration,createTemplatePublicationImageAuthorization} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();\nconst authorizeTemplatePublicationImage=createTemplatePublicationImageAuthorization(%s);" $catalog -}}
 {{- $bootstrap := $pub.bootstrapPrepareIds | default dict -}}
 {{- if $bootstrap -}}
 {{- if or (ne (dig "version" "" ($root.Values.deploymentRelease | default dict)) "v0.1.7") (ne (dig "source" "sha" "" $root.Values.deploymentRelease) "e423c29734e17aad2414c2ed09fba6dc0586ee21") (not $root.Values.files.enabled) (not (empty $pub.publicationIds)) (ne (len $bootstrap) (len (uniq (values $bootstrap)))) -}}
@@ -44,23 +66,7 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
 {{- end -}}
 {{- end -}}
 {{- if eq .component "worker" -}}
-{{- $ids := $pub.publicationIds | default dict -}}
-{{- if ne (len (values $ids)) (len (uniq (values $ids))) -}}{{- fail "automaticTemplatePublication requires a distinct publication ID for each template" -}}{{- end -}}
-{{- $catalog := list -}}
-{{- range $template, $id := $ids -}}
-{{- $encoded := required (printf "publication %s needs the current API validation receipt for %s" $id $template) (index $root.Values.configuration.api (printf "template-validation-%s.json" $template)) -}}
-{{- $receipt := $encoded | b64dec | fromJson -}}
-{{- $candidate := $receipt.candidate | default dict -}}
-{{- $digest := $candidate.imageDigest | default "" -}}
-{{- $releaseDigest := dig "manifests" "templates-amd64" "images" $template "digest" "" ($root.Values.deploymentRelease | default dict) -}}
-{{- if or (ne ($receipt.schemaVersion | int) 2) (ne $template $candidate.templateId) (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) (and $releaseDigest (ne $releaseDigest $digest)) -}}
-{{- fail (printf "publication %s does not match the adopted catalog for %s" $id $template) -}}
-{{- end -}}
-{{- $revision := required "publication candidate has no catalog revision" $candidate.configurationRevision -}}
-{{- $installation := required "publication candidate has no installation" (dig "adoption" "target" "installationId" "" $receipt) -}}
-{{- $catalog = append $catalog (dict "templateId" $template "publicationId" $id "targetImageDigest" $digest "catalogRevision" $revision "deploymentRef" $installation) -}}
-{{- end -}}
-{{- $declaration = printf "import {createWorkerPublicationConfiguration} from './template-publication.mjs';\nexport const automaticTemplatePublications=process.env.AGENT_INFRA_CACHE_PLAN_COLLECTOR === 'true' ? [] : await createWorkerPublicationConfiguration(%s,%s);" (toJson $pub.origin) (toJson $catalog) -}}
+{{- $declaration = printf "import {createWorkerPublicationConfiguration} from './template-publication.mjs';\nexport const automaticTemplatePublications=process.env.AGENT_INFRA_CACHE_PLAN_COLLECTOR === 'true' ? [] : await createWorkerPublicationConfiguration(%s,%s);" (toJson $pub.origin) $catalog -}}
 {{- end -}}
 {{- $_ := set $files $file ($root.Files.Get "files/template-publication.mjs" | b64enc) -}}
 {{- $_ := set $files "configuration.mjs" (printf "%s\n%s\n" $module $declaration | b64enc) -}}

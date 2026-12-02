@@ -37,6 +37,10 @@ const publicationId = "release-pi-v2";
 const targetImageDigest = "sha256:" + "a".repeat(64);
 const catalogRevision = "revision-v2";
 const deploymentRef = "installation-test";
+const imageReference = `ghcr.io/fixture/agent-runtime-pi@${targetImageDigest}`;
+const admissionPolicyRef = "ack-template-policy";
+const stagedImageDigest = `sha256:${"b".repeat(64)}`;
+const stagedImageReference = `ghcr.io/fixture/agent-runtime-codex@${stagedImageDigest}`;
 const binding = {
 	schemaVersion: 1,
 	publicationId,
@@ -61,7 +65,28 @@ const fixture = (origin) => ({
 	configuration: {
 		enabled: true,
 		api: {
-			"configuration.mjs": b64("export const component='api'"),
+			"configuration.mjs": b64(`
+export const apiInput = {
+  registry: {admissionPolicyRef: ${JSON.stringify(admissionPolicyRef)}},
+  templates: ${JSON.stringify([
+		{
+			templateId,
+			imageDigest: targetImageDigest,
+			imageReference,
+			configurationRevision: catalogRevision,
+		},
+		{
+			templateId: "codex",
+			imageDigest: stagedImageDigest,
+			imageReference: stagedImageReference,
+			configurationRevision: "revision-v3",
+		},
+	])},
+};
+export async function authorizeImage(input) {
+  return await authorizeTemplatePublicationImage(input, apiInput) ?? {status: "existing-policy"};
+}
+`),
 			"template-validation-pi.json": b64(
 				JSON.stringify({
 					schemaVersion: 2,
@@ -582,8 +607,10 @@ test("rendered API and Worker modules use the release-pinned binding and signed 
 		);
 	const staged = {
 		...binding,
-		publicationId: "release-pi-v3",
+		publicationId: "release-codex-v3",
+		templateId: "codex",
 		catalogRevision: "revision-v3",
+		targetImageDigest: stagedImageDigest,
 	};
 	save([row(binding, "v1"), row(staged, "v1")]);
 	const loaded = {};
@@ -647,6 +674,66 @@ test("rendered API and Worker modules use the release-pinned binding and signed 
 		);
 	}
 	const api = loaded.api.automaticTemplatePublication;
+	const authorizeImage = loaded.api.authorizeImage;
+	const imageRequest = {
+		schemaVersion: 1,
+		requestId: "request-test",
+		traceId: "trace-test",
+		subjectRef: `template-publication:${binding.servicePrincipalRef}`,
+		agentId: "agent-test",
+		imageReference,
+		immutableDigest: targetImageDigest,
+		usage: "standard-template",
+		admissionPolicyRef,
+	};
+	const decision = await authorizeImage(imageRequest);
+	assert.equal(decision.status, "admitted");
+	assert.equal(decision.decisionRef, binding.authorizationRevision);
+	for (const subjectRef of ["employee-test", `api-subject-${"c".repeat(64)}`]) {
+		assert.deepEqual(await authorizeImage({ ...imageRequest, subjectRef }), {
+			status: "existing-policy",
+		});
+	}
+	for (const wrong of [
+		{ subjectRef: "template-publication:" },
+		{ subjectRef: `${imageRequest.subjectRef}-suffix` },
+		{ usage: "custom-agent" },
+		{ admissionPolicyRef: "other-policy" },
+		{ imageReference: imageReference.replace("/fixture/", "/other/") },
+		{ imageReference: imageReference.replace("@", ":latest@") },
+		{ immutableDigest: stagedImageDigest },
+		{
+			imageReference: stagedImageReference,
+			immutableDigest: stagedImageDigest,
+		},
+	]) {
+		assert.deepEqual(
+			await authorizeImage({ ...imageRequest, ...wrong }),
+			{
+				status: "rejected",
+			},
+			JSON.stringify(wrong),
+		);
+	}
+	const deniedImage = async () =>
+		assert.deepEqual(await authorizeImage(imageRequest), {
+			status: "rejected",
+		});
+	for (const wrong of [
+		{ deploymentRef: "other-installation" },
+		{ catalogRevision: "other-revision" },
+		{ templateId: "codex" },
+		{ targetImageDigest: stagedImageDigest },
+		{ servicePrincipalRef: "other-subject" },
+		{ expiresAt: "2000-01-01T00:00:00.000Z" },
+	]) {
+		save([row({ ...binding, ...wrong }, "v1"), row(staged, "v1")]);
+		await deniedImage();
+	}
+	save([row(staged, "v1")]);
+	await deniedImage();
+	save([row(binding, "v1"), row(staged, "v1")]);
+	assert.equal((await authorizeImage(imageRequest)).status, "admitted");
 	assert.deepEqual(await api.loadBinding(staged.publicationId), staged);
 	assert.equal(api.resolveAdministrator, undefined);
 	await assert.rejects(
@@ -719,5 +806,8 @@ test("rendered API and Worker modules use the release-pinned binding and signed 
 	await assert.rejects(call("worker-ready"));
 	save([row(binding, "v1"), row(binding, "v2")]);
 	await assert.rejects(api.loadBinding(publicationId));
+	await deniedImage();
+	unlinkSync(authorityFile);
+	await deniedImage();
 	assert.equal(events.length, 2);
 });
