@@ -847,7 +847,7 @@ globalThis.fetch = async (url, options) => {
             {type:'error',executionId:r.executionId,payload:{code:'RUNTIME_EXECUTION_FAILED',message:'PRIVATE-JOURNAL-SENTINEL'}}] }] }));
       return Response.json({schemaVersion:4,hostSessionRef:'host-session',operationId:r.executionId,result:{outcome:'accepted',status:'failed'}});
     }
-    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed') {
+    if (['accepted-failed', 'accepted-failed-foreign'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       fs.appendFileSync(path.join(directory, 'terminal-submit-count'), '1');
       fs.writeFileSync(path.join(root, ref, 'state.json'), JSON.stringify({ binding, nativeId:'paseo:' + ref, messages:['PRIVATE-JOURNAL-SENTINEL'],
         turns:[{ executionId:r.executionId, turnId:r.turnId, status:'failed', configVersion:job.runtimeConfigVersion,
@@ -865,7 +865,7 @@ globalThis.fetch = async (url, options) => {
     }
     if (elapsedDuringSubmit && !renewed) throw new Error('RENEWAL_MISSING');
     const base = { schemaVersion: 1, executionId: request.executionId, occurredAt: new Date().toISOString() };
-    if (process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed' || process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign') {
+    if (['accepted-failed', 'accepted-failed-foreign'].includes(process.env.ACK_SDK_FIXTURE_OUTCOME)) {
       fs.appendFileSync(path.join(directory,'terminal-read-count'),'1');
       const foreign = process.env.ACK_SDK_FIXTURE_OUTCOME === 'accepted-failed-foreign'
         ? [{...base,executionId:'foreign-execution',adapterEventKey:'foreign',cursor:'foreign',type:'operation',payload:{kind:'model',phase:'failed',failureCode:'request_rejected',operationRef:'foreign',attemptRef:'foreign'}}]
