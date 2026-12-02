@@ -62,6 +62,7 @@ import {
 	operation,
 } from "./conversation-dispatch-validation.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
+import type { ConfirmSavedPersonalRelayKeyV1 } from "./conversation-execution-key.js";
 import { createIdempotencyScopeId } from "./conversation-execution-sql.js";
 import {
 	type ExecutionFailureFactRowV1,
@@ -328,7 +329,6 @@ function thinkingClaim(
 		: {};
 }
 
-import type { ConfirmSavedPersonalRelayKeyV1 } from "./conversation-execution-key.js";
 import { ExternalServiceStore } from "./external-services.js";
 
 export class PostgresWecomChannelV1
