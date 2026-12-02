@@ -264,7 +264,7 @@ export function createAgentApiCreationV1(dependencies: {
 		  ) => InitialAgentConfigurationAdmissionDependenciesV1);
 	readonly defaultRelayKey?: Pick<
 		NonNullable<ApplicationFoundationUseCaseDependenciesV1["defaultRelayKey"]>,
-		"candidates" | "encrypt" | "verify"
+		"confirmUsage" | "candidates" | "encrypt" | "verify"
 	>;
 	readonly prepareSecrets?: (input: {
 		readonly agentId: string;

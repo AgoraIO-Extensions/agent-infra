@@ -152,7 +152,7 @@ export const createAgentApplicationV2 = <ThrowOnError extends boolean = false>(o
 /**
  * Preview models for a standard-template application before creation
  *
- * Active browser session only; no Authorization header or query. Template readiness and current user authority are checked. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.
+ * Active browser session only; no Authorization header or query. When supplied, use the same Idempotency-Key for preview and submission. A missing key is unavailable for payer binding. The server derives the Agent payer and checks supplier use rights, template readiness and current user authority. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.
  */
 export const getAgentApplicationModelCandidatesV2 = <ThrowOnError extends boolean = false>(options: Options<GetAgentApplicationModelCandidatesV2Data, ThrowOnError>): RequestResult<GetAgentApplicationModelCandidatesV2Responses, GetAgentApplicationModelCandidatesV2Errors, ThrowOnError> => (options.client ?? client).post<GetAgentApplicationModelCandidatesV2Responses, GetAgentApplicationModelCandidatesV2Errors, ThrowOnError>({
     security: [{

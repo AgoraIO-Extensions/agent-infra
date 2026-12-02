@@ -25,6 +25,7 @@ export function mapCoreError(
 		const codes = {
 			relay_key_rejected: "RELAY_KEY_REJECTED",
 			relay_access_denied: "RELAY_ACCESS_DENIED",
+			relay_subject_denied: "RELAY_SUBJECT_DENIED",
 			relay_codex_client_required: "RELAY_CODEX_CLIENT_REQUIRED",
 		} as const;
 		return new HttpProtocolError(codes[error.code], traceId);

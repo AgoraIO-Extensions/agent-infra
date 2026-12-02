@@ -763,7 +763,7 @@ export interface AgentConfigurationApplicationAdmissionPortV1 {
 export interface AgentConfigurationUseCaseDependenciesV1 {
 	readonly defaultRelayKey?: Pick<
 		AgentDefaultRelayKeyDependenciesV1,
-		"candidates" | "encrypt" | "currentIdentity" | "verify"
+		"confirmUsage" | "candidates" | "encrypt" | "currentIdentity" | "verify"
 	> & { readonly current?: (agentId: string) => Promise<number | null> };
 	readonly standardTemplateReleaseAuthorization?: StandardTemplateReleaseAuthorizationPortV1;
 	readonly automaticTemplatePublicationAuthorization?: AutomaticTemplatePublicationAuthorizationPortV1;

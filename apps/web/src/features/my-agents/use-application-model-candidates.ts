@@ -5,11 +5,16 @@ import type {
 	KeylessModelSelection,
 } from "../agent-configuration/keyless-model-selection.js";
 
+export type CheckApplicationModelCandidates = (
+	templateId: string,
+	defaultRelayKey: string,
+) => Promise<readonly KeylessModelCandidate[]>;
+
 /** Preview is bound to the entered Key and selected template; submit independently revalidates. */
 export function useApplicationModelCandidates(
 	templateId: string,
 	scope: string,
-	check: typeof loadApplicationModelCandidates = loadApplicationModelCandidates,
+	check?: CheckApplicationModelCandidates,
 ) {
 	const [key, setKeyText] = useState("");
 	const [result, setResult] = useState<{
@@ -55,7 +60,7 @@ export function useApplicationModelCandidates(
 			clear();
 		},
 		async runCheck() {
-			if (!templateId || !key.trim()) return;
+			if (!check || !templateId || !key.trim()) return;
 			const mine = ++generation.current;
 			const requestScope = scope;
 			clear();
@@ -91,9 +96,11 @@ export function useApplicationModelCandidates(
 export async function loadApplicationModelCandidates(
 	templateId: string,
 	defaultRelayKey: string,
+	idempotencyKey: string,
 ) {
 	const result = await getAgentApplicationModelCandidatesV2({
 		body: { templateId, defaultRelayKey },
+		headers: { "Idempotency-Key": idempotencyKey },
 		responseStyle: "fields",
 		throwOnError: false,
 	});

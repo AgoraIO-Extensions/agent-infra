@@ -171,6 +171,9 @@ const pathId = () => OpaqueIdV1Schema;
 const idempotencyHeader = z.strictObject({
 	"Idempotency-Key": IdempotencyKeyV1Schema,
 });
+const optionalIdempotencyHeader = z.strictObject({
+	"Idempotency-Key": IdempotencyKeyV1Schema.optional(),
+});
 const personalCredentialSecurity: Record<string, never[]>[] = [
 	{ PlatformSession: [] },
 ];
@@ -3162,10 +3165,11 @@ export const pilotBrowserHttpOpenApiPathsV2 = {
 	"/api/v2/agent-applications/model-candidates": {
 		post: {
 			operationId: "getAgentApplicationModelCandidatesV2",
+			requestParams: { header: optionalIdempotencyHeader },
 			summary:
 				"Preview models for a standard-template application before creation",
 			description:
-				"Active browser session only; no Authorization header or query. Template readiness and current user authority are checked. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.",
+				"Active browser session only; no Authorization header or query. When supplied, use the same Idempotency-Key for preview and submission. A missing key is unavailable for payer binding. The server derives the Agent payer and checks supplier use rights, template readiness and current user authority. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.",
 			security: personalCredentialSecurity,
 			requestBody: requiredJsonRequestBody(
 				AgentApplicationModelCandidatesRequestV2Schema,

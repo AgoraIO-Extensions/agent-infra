@@ -1153,11 +1153,13 @@ function workerNetworkModule(spec, source, code, publicationCompanionForImage) {
 	const worker = spec.containers.find((container) => container.name === "platform-worker");
 	const mounted = worker.volumeMounts?.some((m) => m.mountPath?.endsWith("/" + publicationFile));
 	const companionMatches = () => {
+		if (source.publication?.equals(trustedPublication) === true &&
+			(!publicationCompanionForImage || targetWorkerReleaseMatches(worker.image))) return true;
 		if (publicationCompanionForImage) {
 			const expected = publicationCompanionForImage(worker.image);
 			return Boolean(expected && source.publication?.equals(expected));
 		}
-		return source.publication?.equals(trustedPublication) === true;
+		return false;
 	};
 	if (worker.volumeMounts?.some((m) => m.mountPath === "/app/dist/worker-network.mjs") && !checksDeclaredNetwork(source.bytes))
 		fail(code);

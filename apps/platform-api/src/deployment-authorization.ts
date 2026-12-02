@@ -53,20 +53,8 @@ export function createDeploymentAuthorizationAdmission(input: {
 			}
 			if (
 				currentRequest.method === "POST" &&
-				path === "/api/v2/agent-applications/model-candidates"
-			) {
-				if (request.actorId !== identity.userId) return rejected;
-				// 预览只读取候选，路由生成的临时 Agent ID 尚无持久化 Owner。
-				return {
-					...rejected,
-					status: "admitted",
-					authorizationRevision: identity.authorizationRevision,
-					authorityContext,
-				};
-			}
-			if (
-				currentRequest.method === "POST" &&
-				path === "/api/v2/agent-applications"
+				(path === "/api/v2/agent-applications/model-candidates" ||
+					path === "/api/v2/agent-applications")
 			) {
 				const ids = await allocateDeploymentApplicationIds({
 					identity,

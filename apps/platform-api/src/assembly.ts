@@ -286,9 +286,6 @@ export interface PlatformApiAssemblyInput {
 		Parameters<typeof createAgentConnectionAssociationUseCaseV1>[0],
 		"verify" | "encrypt" | "responseCredentialRecovery"
 	>;
-	readonly validateDefaultRelayKey?: (
-		keyValue: string,
-	) => Promise<"valid" | "invalid" | "unavailable">;
 	readonly enforceDefaultRelayKey?: boolean;
 	readonly readModelDisplayNames?: AgentDefaultRelayKeyRoutesDependencies["readModelDisplayNames"];
 	readonly readRequestedModelDisplayName?: PostgresConversationExecutionOptionsV1["readRequestedModelDisplayName"];
@@ -1895,9 +1892,6 @@ export function assemblePlatformApi(
 			personalApiAgentRead,
 			readApiAgentProjection: projections.readApiAgentProjection,
 			readApiAgentProjectionV2: projections.readApiAgentProjectionV2,
-			...(input.validateDefaultRelayKey
-				? { validateDefaultRelayKey: input.validateDefaultRelayKey }
-				: {}),
 			...(input.agentDefaultRelayKeys ? { enforceDefaultRelayKey: true } : {}),
 		},
 		configuration: {

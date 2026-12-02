@@ -19,6 +19,7 @@ import {
 	type AgentDefaultRelayKeyDependenciesV1,
 	AgentDefaultRelayKeyErrorV1,
 	admitAgentDefaultRelayKeyModelsV1,
+	confirmAgentDefaultRelayKeyUsage,
 	isModelRelayRejectionV1,
 } from "./agent-default-relay-key.js";
 import {
@@ -189,7 +190,7 @@ export interface ApplicationFoundationUseCaseDependenciesV1
 	readonly transaction: ApplicationFoundationTransactionPortV1;
 	readonly defaultRelayKey?: Pick<
 		AgentDefaultRelayKeyDependenciesV1,
-		"candidates" | "encrypt" | "currentIdentity" | "verify"
+		"confirmUsage" | "candidates" | "encrypt" | "currentIdentity" | "verify"
 	>;
 }
 
@@ -1126,12 +1127,18 @@ export function createApplicationModelCandidatesUseCaseV1(
 				image.source.templateId !== templateId
 			)
 				throw new ApplicationFoundationError("not_admitted");
+			await confirmAgentDefaultRelayKeyUsage(
+				ports.confirmUsage,
+				request.agentId,
+				key,
+			);
 			const candidates = await ports.candidates(key, { source: image.source });
 			if ((await authorize()) !== revision)
 				throw new ApplicationFoundationError("not_authorized");
 			return { schemaVersion: 3 as const, candidates };
 		} catch (error) {
 			if (error instanceof ApplicationFoundationError) throw error;
+			if (isModelRelayRejectionV1(error)) throw error;
 			if (
 				error instanceof AgentDefaultRelayKeyErrorV1 &&
 				error.code === "invalid_input"

@@ -1086,6 +1086,7 @@ describe("PostgreSQL application revision transaction", () => {
 							({ catalogRevision: "catalog_3", ...selection }) as never,
 					},
 					defaultRelayKey: {
+						confirmUsage: async () => "authorized",
 						currentIdentity: async () => ({
 							userId: applicantId,
 							accountStatus: "active",

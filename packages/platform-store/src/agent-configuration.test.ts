@@ -450,6 +450,7 @@ describe("PostgreSQL Agent configuration transaction", () => {
 							({ catalogRevision: "catalog_3", ...selection }) as never,
 					},
 					defaultRelayKey: {
+						confirmUsage: async () => "authorized",
 						current: async () => (await keyState()).current,
 						currentIdentity: async () => ({
 							userId: "owner_01",

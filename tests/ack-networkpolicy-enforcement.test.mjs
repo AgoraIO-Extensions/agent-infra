@@ -2400,14 +2400,17 @@ if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))
 	);
 	await stub(
 		"helm",
-		`if(process.env.TEST_HISTORY_DENIED)process.exit(1);
+		`if(process.env.TEST_PUBLICATION_LOOKUP_LOG)fs.appendFileSync(process.env.TEST_PUBLICATION_LOOKUP_LOG,'helm\\n');
+if(process.env.TEST_HISTORY_DENIED)process.exit(1);
 if(a.slice(0,5).join(" ")!=="get values agent-infra -n "+(process.env.TEST_HISTORY_NAMESPACE||"agent-infra"))process.exit(1);
 if(process.env.TEST_HISTORY_UNKNOWN){console.log("{}");process.exit(0)}
 console.log(JSON.stringify(JSON.parse(fs.readFileSync(process.env.TEST_VALUES))[Number(a[a.indexOf("--revision")+1])-1]));`,
 	);
 	await stub(
 		"gh",
-		`const sha=[${JSON.stringify(old)},${JSON.stringify(current)}][Number(process.env.PUBLISH_RUN_ID)-1], repo="AgoraIO-Extensions/agent-infra";
+		`if(process.env.TEST_PUBLICATION_LOOKUP_LOG)fs.appendFileSync(process.env.TEST_PUBLICATION_LOOKUP_LOG,'gh\\n');
+if(process.env.TEST_PUBLICATION_LOOKUP_DENIED)process.exit(1);
+const sha=[${JSON.stringify(old)},${JSON.stringify(current)}][Number(process.env.PUBLISH_RUN_ID)-1], repo="AgoraIO-Extensions/agent-infra";
 const names=["agent-runtime-host","agent-runtime-codex","agent-runtime-claude","agent-runtime-opencode","agent-runtime-pi","custom-agent-base"];
 const platform=["web","platform-api","platform-worker","enterprise-directory-sync"], stem=["published-indexes","published-platform-indexes"];
 const output=v=>console.log(JSON.stringify(v));
@@ -2444,6 +2447,29 @@ else process.exit(1);`,
 				...extra,
 			},
 		});
+	const currentReleaseFile = join(directory, "current-release.json");
+	const lookupLog = join(directory, "publication-lookup.log");
+	await writeFile(currentReleaseFile, JSON.stringify(releases[1]));
+	const trustedCurrent = {
+		AGENT_INFRA_RELEASE_FILE: currentReleaseFile,
+		TEST_HISTORY_DENIED: "1",
+		TEST_PUBLICATION_LOOKUP_DENIED: "1",
+		TEST_PUBLICATION_LOOKUP_LOG: lookupLog,
+	};
+	const currentOriginal = verify(1, false, trustedCurrent);
+	assert.equal(currentOriginal.status, 0, currentOriginal.stderr);
+	await assert.rejects(readFile(lookupLog), { code: "ENOENT" });
+	// The current bytes cannot attest another Worker, including an atomic peer.
+	await writeFile(paths[0].chart, manifest(old, rendered, published));
+	assert.equal(
+		JSON.parse(verify(0, true, trustedCurrent).stderr).code,
+		"WORKER_CONFIGURATION_UNVERIFIABLE",
+	);
+	await writeFile(paths[0].chart, manifest(old, rendered));
+	assert.equal(
+		JSON.parse(verify(1, true, trustedCurrent).stderr).code,
+		"WORKER_CONFIGURATION_UNVERIFIABLE",
+	);
 	for (const helmHistoryNamespace of [
 		undefined,
 		namespace,

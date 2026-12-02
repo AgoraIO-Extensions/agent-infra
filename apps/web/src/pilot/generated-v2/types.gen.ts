@@ -4620,6 +4620,9 @@ export type CreateAgentApplicationV2Response = CreateAgentApplicationV2Responses
 
 export type GetAgentApplicationModelCandidatesV2Data = {
     body: AgentApplicationModelCandidatesRequestV2Writable;
+    headers?: {
+        'Idempotency-Key'?: string;
+    };
     path?: never;
     query?: never;
     url: '/api/v2/agent-applications/model-candidates';
