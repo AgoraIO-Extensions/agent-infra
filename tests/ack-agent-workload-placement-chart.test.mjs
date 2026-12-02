@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
-import { renderedWorkloadPlacementV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import {
+	renderedCodexAcsPlacementV1,
+	renderedWorkloadPlacementV1,
+} from "../deploy/ack/networkpolicy-enforcement.mjs";
 
 // #4351 MUST-A: the chart is the only source of the Worker's Agent placement.
 const render = (...args) =>
@@ -128,4 +131,46 @@ test("each of the four compute pairs survives Helm rendering and enforcement par
 				{ agent, session },
 			);
 		}
+});
+
+test("Helm binds independent maintenance compute without selecting the Codex ACS release", () => {
+	const values = [
+		"agentWorkloadScheduling.enabled=true",
+		"sessionRuntimeScheduling.enabled=true",
+		"worker.nativeMetadataGateway.enabled=true",
+		"maintenanceTerminal.enabled=true",
+		"maintenanceTerminal.image=example.test/runtime@sha256:" + "b".repeat(64),
+		"maintenanceTerminal.consumerImage=example.test/consumer@sha256:" +
+			"a".repeat(64),
+		"maintenanceTerminal.storageClass=nas",
+		"maintenanceTerminal.publicOrigin=https://maintenance.example.test",
+		"maintenanceTerminal.tokenSecretName=maintenance-token",
+		"maintenanceTerminal.sshHost=maintenance.example.test",
+		"maintenanceTerminal.sshHostKeySecretName=maintenance-ssh-key",
+	];
+	for (const compute of ["", "acs"]) {
+		const result = render(
+			...[...values, `maintenanceTerminal.compute=${compute}`].flatMap(
+				(value) => ["--set", value],
+			),
+		);
+		assert.equal(result.status, 0, result.stderr);
+		const placement = renderedWorkloadPlacementV1(
+			result.stdout,
+			"tenant-workloads",
+		);
+		assert.deepEqual(placement.computes, { agent: "eci", session: "eci" });
+		assert.equal(
+			placement.maintenancePlacement.compute ?? "eci",
+			compute || "eci",
+		);
+		assert.deepEqual(
+			placement.requiredComputes,
+			compute ? ["eci", "acs"] : ["eci"],
+		);
+		assert.equal(
+			renderedCodexAcsPlacementV1(result.stdout, "tenant-workloads"),
+			undefined,
+		);
+	}
 });

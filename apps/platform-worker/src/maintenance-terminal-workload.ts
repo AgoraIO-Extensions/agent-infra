@@ -415,11 +415,9 @@ export async function prepareMaintenancePod(
 ) {
 	const pod = await provisionMaintenancePod(client, options, signal);
 	const evidenceInput = options.maintenanceAcsNetworkEvidence;
-	if (
-		evidenceInput !== undefined &&
-		options.placement?.compute === "acs" &&
-		observedComputeInstanceIdV1("acs", pod.metadata?.annotations)
-	) {
+	if (observedComputeInstanceIdV1("acs", pod.metadata?.annotations)) {
+		if (options.placement?.compute !== "acs" || evidenceInput === undefined)
+			throw new Error("ACS maintenance isolation evidence is required");
 		// NetworkPolicies are additive. An overlapping allow policy invalidates
 		// the default-deny result, including a preflight control left behind.
 		const [serviceAccount, policies] = await Promise.all([

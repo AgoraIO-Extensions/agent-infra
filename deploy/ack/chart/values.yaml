@@ -345,6 +345,8 @@ imageCaches:
 # must provision a directory writable by uid 1000. Use an immutable Runtime Host image.
 maintenanceTerminal:
   enabled: false
+  # Empty inherits Agent workload compute.
+  compute: ""
   image: ""
   storageClass: ""
   publicOrigin: ""
