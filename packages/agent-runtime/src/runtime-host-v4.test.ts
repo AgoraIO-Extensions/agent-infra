@@ -502,6 +502,17 @@ it("executes an admitted V4 native command through the Driver seam without text"
 		parametersDigest: createHash("sha256").update("").digest("hex"),
 		capabilitySourceVersion: "1",
 	});
+	const invalid = delivery(request);
+	invalid.privateKeyField.context.conversationId = "other-conversation";
+	const before = await readFile(f.path);
+	await expect(f.host.nativeCapabilityV4(invalid)).rejects.toMatchObject({
+		code: "RUNTIME_GRANT_INVALID",
+		httpStatus: 403,
+		retryable: false,
+		diagnostic: "runtime-v4-private-key",
+	});
+	expect(await readFile(f.path)).toEqual(before);
+	expect(await f.driver.sideEffectCount()).toBe(1);
 	const result = await f.host.nativeCapabilityV4(delivery(request));
 	expect(result.result).toEqual({ outcome: "accepted", status: "completed" });
 	expect(await f.driver.sideEffectCount()).toBe(2);
@@ -1821,7 +1832,14 @@ it.each(["signature", "privateScope", "privateDigest"] as const)(
 		if (change === "privateDigest")
 			invalid.privateKeyField.context.requestDigest = "0".repeat(64);
 		const before = await readFile(f.path);
-		await expect(f.host.submitTurnV4(invalid)).rejects.toThrow();
+		await expect(f.host.submitTurnV4(invalid)).rejects.toMatchObject({
+			code: "RUNTIME_GRANT_INVALID",
+			httpStatus: 403,
+			retryable: false,
+			...(change === "signature"
+				? {}
+				: { diagnostic: "runtime-v4-private-key" }),
+		});
 		expect(await readFile(f.path)).toEqual(before);
 		expect(await f.driver.sideEffectCount()).toBe(0);
 		expect(retainedKeys(f.host).size).toBe(0);
@@ -1850,6 +1868,17 @@ it("replays the same running Execution and supplements with the original Key wit
 			executionDeliveryFence: 1,
 		},
 	});
+	const invalid = structuredClone(supplement);
+	invalid.privateKeyField.context.executionId = "other-execution";
+	const before = await readFile(f.path);
+	await expect(reopened.supplementV4(invalid)).rejects.toMatchObject({
+		code: "RUNTIME_GRANT_INVALID",
+		httpStatus: 403,
+		retryable: false,
+		diagnostic: "runtime-v4-private-key",
+	});
+	expect(await readFile(f.path)).toEqual(before);
+	expect(await f.driver.sideEffectCount()).toBe(1);
 	await expect(reopened.supplementV4(supplement)).resolves.toMatchObject({
 		result: { outcome: "accepted" },
 	});
