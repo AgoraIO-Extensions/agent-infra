@@ -4,6 +4,40 @@ import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js"
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { PaseoTransportError } from "./paseo-transport.js";
 
+it("warms a persisted Codex agent before a post-restart turn", async () => {
+	const commands = vi.fn(
+		async (
+			_id: string,
+			_signal: AbortSignal,
+			_revalidate: unknown,
+			canResume: () => boolean,
+		) => {
+			expect(canResume()).toBe(true);
+			return [];
+		},
+	);
+	const native = await openPaseoNativeSession({
+		session: {
+			runtimeSessionRef: "8a09d2ce-a488-44f8-999f-431117a1d900",
+			nativeId: "paseo:8a09d2ce-a488-44f8-999f-431117a1d900",
+			executionId: "recovery-execution",
+			codexThread: { expected: "5b5e2b4b-8d0b-49ee-8268-04ca1b93900a" },
+		},
+		model: "model-a",
+		close: vi.fn(async () => {}),
+		transport: {
+			refetchAgent: vi.fn(async () => true),
+			commands,
+			ensureAgent: vi.fn(async () => {}),
+		} as never,
+	} as never);
+	try {
+		expect(commands).toHaveBeenCalledOnce();
+	} finally {
+		await native.close();
+	}
+});
+
 it.each(["stop", "revoked"])(
 	"retires the original pending compact on %s before publishing a result",
 	async (mode) => {
