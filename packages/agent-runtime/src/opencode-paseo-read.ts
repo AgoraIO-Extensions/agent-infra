@@ -52,7 +52,15 @@ export function openPaseoReadTurn(
 	const rejected = new Set<string>();
 	const running = new Set<string>();
 	const observedFailures = new Set<string>();
-	const todoAllowed = new Set<string>();
+	const todoAllowed = new Map<
+		string,
+		{
+			agentId: string;
+			provider: string;
+			nativeSessionId: string;
+			turnId: string;
+		}
+	>();
 	const todoAnswered = new Set<string>();
 	const todoFinished = new Set<string>();
 	let commands: readonly { name: string }[] = [];
@@ -156,7 +164,12 @@ export function openPaseoReadTurn(
 			!todoAnswered.has(callId) &&
 			!todoFinished.has(callId)
 		) {
-			todoAllowed.add(callId);
+			todoAllowed.set(callId, {
+				agentId: page.agent.id,
+				provider: page.agent.provider,
+				nativeSessionId: meta.rawRequest.sessionId,
+				turnId,
+			});
 		}
 		// The official reply is made once, including when its acknowledgment is lost.
 		await read.respond(id, request.id, () => {
@@ -213,7 +226,16 @@ export function openPaseoReadTurn(
 					item.name === "other" &&
 					item.metadata?.title !== undefined &&
 					row.turnId === turnId &&
-					todoAllowed.has(item.callId) &&
+					(() => {
+						const binding = todoAllowed.get(item.callId);
+						return (
+							binding &&
+							binding.agentId === page.agent?.id &&
+							binding.provider === page.agent?.provider &&
+							binding.nativeSessionId === page.agent?.persistence?.sessionId &&
+							binding.turnId === row.turnId
+						);
+					})() &&
 					!todoFinished.has(item.callId)
 				) {
 					if (read.todo)

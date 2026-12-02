@@ -258,6 +258,85 @@ it("denies a pending TodoWrite after the turn is aborted", async () => {
 	expect(recordOperationFact).not.toHaveBeenCalled();
 });
 
+it("does not project a TodoWrite terminal from a foreign native session", async () => {
+	const recordOperationFact = vi.fn(
+		async (_fact: RuntimeOperationFactV2) => {},
+	);
+	const turn = openPaseoReadTurn(
+		{
+			runtimeSessionRef: agentId,
+			executionId: "execution",
+			recordOperationFact,
+		} as never,
+		{
+			todo: { recordOperationFact },
+			respond: async () => {},
+			writeInstructions: async () => {},
+		} as never,
+		new AbortController().signal,
+	);
+	const callId = "call_foreign_terminal";
+	const request = {
+		id: "permission-foreign-terminal",
+		kind: "tool",
+		name: "other",
+		provider: "acp",
+		detail: { type: "unknown", input: {}, output: null },
+		metadata: {
+			toolCallId: callId,
+			rawRequest: {
+				sessionId: "native",
+				toolCall: {
+					toolCallId: callId,
+					kind: "other",
+					title: "todowrite",
+					rawInput: {},
+				},
+				options: [
+					{ optionId: "once", kind: "allow_once" },
+					{ optionId: "reject", kind: "reject_once" },
+				],
+			},
+		},
+	} as never;
+	const running = (sessionId: string) => ({
+		agent: { id: agentId, provider, persistence: { sessionId } },
+		entries: [
+			{
+				turnId,
+				item: {
+					type: "tool_call",
+					name: "other",
+					callId,
+					status: "running",
+					detail: { type: "unknown", input: {}, output: null },
+				},
+			},
+		],
+	});
+	turn.request(request);
+	await turn.reconcile(running("native") as never, turnId);
+	await turn.reconcile(
+		{
+			agent: { id: agentId, provider, persistence: { sessionId: "foreign" } },
+			entries: [
+				{
+					turnId,
+					item: {
+						type: "tool_call",
+						name: "other",
+						callId,
+						status: "completed",
+						detail: { type: "unknown", input: {}, output: null },
+					},
+				},
+			],
+		} as never,
+		turnId,
+	);
+	expect(recordOperationFact).not.toHaveBeenCalled();
+});
+
 const provider = "agent-infra-opencode";
 const path =
 	"/opt/agent/deployment-view/published/files/.agents/skills/weekly-report/SKILL.md";
