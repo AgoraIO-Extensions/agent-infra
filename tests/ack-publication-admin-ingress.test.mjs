@@ -9,6 +9,12 @@ const chart =
 	resolve(import.meta.dirname, "../deploy/ack/chart");
 const host = "ops.example.test";
 const api = Buffer.from("export const fixture=true;").toString("base64");
+const publicationIds = [
+	"Codex-next",
+	"Claude-next",
+	"OpenCode-next",
+	"Pi-next",
+];
 const options = () => ({
 	publicOrigin: `https://${host}`,
 	ingress: {
@@ -28,20 +34,20 @@ const options = () => ({
 		secretRef: { name: "publication-authority", key: "bindings" },
 	},
 	publicationAdminIngress: {
-		publicationIds: ["Pi-next"],
+		publicationIds,
 		sourceNetwork: { address: "192.0.2.0", prefixLength: 24 },
 	},
 });
 
-function render(values) {
+function render(values, ...flags) {
 	return spawnSync(
 		"helm",
-		["template", "ops", chart, "--kube-version", "1.36.1", "-f", "-"],
+		["template", "ops", chart, "--kube-version", "1.36.1", "-f", "-", ...flags],
 		{ input: JSON.stringify(values), encoding: "utf8" },
 	);
 }
 
-test("the ops CIDR reaches only the two selected browser actions on the existing TLS host", () => {
+test("the ops CIDR reaches only the two browser actions for each selected ID on the existing TLS host", () => {
 	const result = render(options());
 	assert.equal(result.status, 0, result.stderr);
 	const objects = parseAllDocuments(result.stdout).map((d) => d.toJSON());
@@ -65,8 +71,10 @@ test("the ops CIDR reaches only the two selected browser actions on the existing
 	const paths = ingress.spec.rules[0].http.paths;
 	assert.deepEqual(
 		paths.map((p) => p.path),
-		["prepare-automatic", "revoke-automatic"].map(
-			(op) => `/internal/ops/standard-template-releases/Pi-next/${op}`,
+		publicationIds.flatMap((id) =>
+			["prepare-automatic", "revoke-automatic"].map(
+				(op) => `/internal/ops/standard-template-releases/${id}/${op}`,
+			),
 		),
 	);
 	assert.ok(
@@ -91,6 +99,21 @@ test("the ops CIDR reaches only the two selected browser actions on the existing
 	assert.doesNotMatch(
 		config,
 		/worker-ready|status-automatic|activate-automatic|run-automatic/,
+	);
+});
+
+test("preflight can disable publication and its configured admin ingress together", () => {
+	const result = render(
+		options(),
+		"--set-json",
+		'automaticTemplatePublication={"enabled":false}',
+		"--set-json",
+		"publicationAdminIngress=null",
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.doesNotMatch(
+		result.stdout,
+		/agent-infra-publication-admin|name: publication, port: 8081|name: nginx-config/,
 	);
 });
 
