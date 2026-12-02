@@ -109,15 +109,17 @@ node deploy/ack/copy-helm-history.ts "${history_args[@]}"
 node deploy/ack/copy-helm-history.ts "${history_args[@]}" --apply "$PLAN_SHA256"
 ```
 
-生产 Session ECI 调度策略由平台接管时，将 `--platform-session-placement` 加入上述
-`history_args`，并在后续归属命令中沿用。先确认私有生产配置在本次切换使用
-`sessionRuntimeScheduling.enabled=true` 与 `manageAdmissionPolicy=false`，由运维维护
-`agent-infra-session-eci` 的 MutatingAdmissionPolicy 和同名 Binding。首次切换应在创建专用历史副本前选定此模式。
-工具逐版比对这对声明，使用服务器 dry-run 验证默认值后的实际规格与当前归属，并把对象 UID 和规格绑定到计划摘要。
-它从每个目标副本的 release manifest 移除这两项。原存储保有完整清单，平台接管沿用原对象和调度规则；
-旧 Helm 归属注解保留，以支持在新存储产生 revision 前放弃切换。运维在生产窗口内用具名只读权限复核两项规格，
-以受控 Session 的 server-side dry-run 核对调度，再启用新 release。日常身份继续只读这两项。
-后续回滚使用专用存储中的 revision，原存储中的记录供核查和切换前恢复。
+生产 Session 准入由平台接管时，将 `--platform-session-placement` 加入上述
+`history_args`，并在后续归属命令中沿用。私有生产配置使用
+`sessionRuntimeScheduling.enabled=true` 与 `manageAdmissionPolicy=false`。
+运维维护 `agent-infra-session-eci` 的变更准入策略和同名 Binding，以及
+`agent-infra-session-network-compute` 的验证准入策略和同名 Binding。
+
+工具逐版核对两对声明。旧 revision 可以完整缺少验证准入对。工具使用服务器 dry-run
+比较默认化后的实际规格和当前归属，把对象 UID 与规格绑定到计划摘要，再从目标历史副本省略由平台维护的对象。
+原存储保留完整清单，平台沿用现场对象及原 Helm 归属注解，支持在新存储产生 revision 前放弃切换。
+运维在生产窗口用具名只读权限复核两对规格，并用受控 Session 的 server-side dry-run 核对调度。
+后续回滚使用专用存储中的 revision，平台继续维护两对准入。原存储记录可供核查和切换前恢复。
 
 第一条只读，输出 revision、状态、待复制数及 `planSha256`。审核后将该摘要填入第二条。
 工具保留源记录，为缺少显式命名空间的旧清单和 Hook 补上业务命名空间，保留已有的跨命名空间引用，
