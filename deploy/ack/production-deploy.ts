@@ -984,6 +984,9 @@ function readImageCaches(context: Context): void {
 }
 
 function publicationRollback(context: Context): string[] {
+	// The first adoption still uses the direct OIDC identity and the legacy exec
+	// path. Only the dedicated ServiceAccount needs the channel classification.
+	if (context.env.AGENT_INFRA_PRODUCTION_IDENTITY !== "service-account") return [];
 	const lane = context.lane!;
 	const entry = fileURLToPath(new URL("./template-publication-run.ts", import.meta.url));
 	const namespace = lane.helmHistoryNamespace ?? lane.namespace;
