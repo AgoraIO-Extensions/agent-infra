@@ -19,6 +19,7 @@ let stage = "configuration";
 let lastHttpStatus: number | undefined;
 let lastProtocolCode: string | undefined;
 const fail = () => { throw new Error("TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED"); };
+class ReplayIntegrityError extends Error {}
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 async function privateFile(path: string) {
 	if (!isAbsolute(path)) fail();
@@ -255,7 +256,12 @@ async function run() {
 			});
 			const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
 			await waitForHostGrant(eventGrant);
-			return contracts.validateRuntimeReplayResponseV4(await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant }), read);
+			const response = await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant });
+			try {
+				return contracts.validateRuntimeReplayResponseV4(response, read);
+			} catch (error) {
+				throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
+			}
 		}
 		if (accepted.result.status === "failed") {
 			stage = "accepted-failed";
@@ -266,20 +272,22 @@ async function run() {
 			// The submit response must not be attributed to a read that never reached HTTP.
 			lastHttpStatus = undefined;
 			lastProtocolCode = undefined;
+			let replay: Awaited<ReturnType<typeof readEvents>> | undefined;
 			try {
-				const replay = await readEvents(null);
+				replay = await readEvents(null);
 				replayRead = true;
-				for (const event of replay.events) {
-					if (event.executionId !== id) fail();
-					if (event.type === "error") runtimeErrorCode ??= event.payload.code;
-					if (event.type === "operation" && event.payload.kind === "model" &&
-						(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
-				}
-			} catch {
+			} catch (error) {
+				if (error instanceof ReplayIntegrityError) fail();
 				// Keep only recognized Host codes. Error messages and body keys may contain private data.
 				if (["RUNTIME_GRANT_INVALID", "RUNTIME_SESSION_BINDING_MISMATCH", "RUNTIME_SERVICE_UNAUTHORIZED"].includes(lastProtocolCode ?? ""))
 					replayProtocolCode = lastProtocolCode;
 				lastProtocolCode = undefined;
+			}
+			if (replay) for (const event of replay.events) {
+				if (event.executionId !== id) fail();
+				if (event.type === "error") runtimeErrorCode ??= event.payload.code;
+				if (event.type === "operation" && event.payload.kind === "model" &&
+					(event.payload.phase === "failed" || event.payload.phase === "unknown")) modelFailureCode ??= event.payload.failureCode;
 			}
 			if (sdkBinding && !modelFailureCode) {
 				try {
