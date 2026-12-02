@@ -110,6 +110,7 @@ function harness(
 		wrongIsolation?: boolean;
 		users?: CurrentTaskUserV1[];
 		manualDirectory?: "authorized" | "revoked";
+		manualPreference?: boolean;
 	} = {},
 ) {
 	const queries: { statement: string; values: unknown[] }[] = [];
@@ -208,7 +209,7 @@ function harness(
 					]
 				: [];
 		if (statement.includes("from platform.personal_relay_selections"))
-			return options.manualDirectory
+			return options.manualDirectory && options.manualPreference !== false
 				? [
 						{
 							revision: 1,
@@ -218,6 +219,12 @@ function harness(
 						},
 					]
 				: [];
+		if (
+			statement.includes("from platform.relay_key_versions") &&
+			options.manualDirectory &&
+			options.manualPreference === false
+		)
+			return [{ service_id: null }];
 		if (statement.includes("from platform.relay_key_subjects"))
 			return options.missingKey
 				? []
@@ -379,6 +386,17 @@ describe("Execution Key selection on the caller's transaction", () => {
 			}
 		},
 	);
+
+	it("rechecks a legacy manual Key without a preference row", async () => {
+		const h = harness({ manualDirectory: "revoked", manualPreference: false });
+		expect(
+			await selectKey(h.transaction, {
+				authority: authority(),
+				userDirectory: h.userDirectory,
+				relayDirectory: h.relayDirectory,
+			}),
+		).toBeNull();
+	});
 
 	it.each([{ disabled: true }, { revision: "access-2" }])(
 		"rejects current local authority change %j before reading Key",
