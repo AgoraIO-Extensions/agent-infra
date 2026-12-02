@@ -15,6 +15,8 @@ export const configuration = z.strictObject({
 	origin,
 	workerTokenFile: file,
 	operationDirectory: file.optional(),
+	// Provider-owned, read-only snapshot for the model-authorization contract.
+	modelAuthorizationsFile: file.optional(),
 	accounts: z
 		.array(
 			z.strictObject({

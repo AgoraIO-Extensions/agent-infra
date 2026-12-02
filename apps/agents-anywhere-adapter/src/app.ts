@@ -1,9 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
+	ExternalAgentRelayAuthorizationsV3,
+	ExternalRelayAuthorizationsV2,
 	ExternalRuntimeDirectory,
 	ExternalRuntimeResultQuery,
 	ExternalRuntimeSubmit,
+	ExternalServiceId,
 	externalRuntimeResultStreamType,
 } from "@agent-infra/contracts/pilot";
 import { Hono } from "hono";
@@ -21,7 +24,57 @@ const query = z.strictObject({
 	schemaVersion: z.literal(1),
 	subjectId: z.string().min(1).max(256),
 });
+const modelAuthorizationQuery = z.strictObject({
+	schemaVersion: z.literal(2),
+	subjectId: z.string().min(1).max(256),
+});
+const agentModelAuthorizationQuery = z.strictObject({
+	schemaVersion: z.literal(3),
+	purpose: z.literal("agent-default"),
+	subjectId: z.string().min(1).max(256),
+});
+const modelAuthorizationItems = z
+	.array(
+		z.strictObject({
+			ref: z.string().min(1).max(256),
+			displayName: z.string().min(1).max(128),
+			version: z.string().min(1).max(256),
+		}),
+	)
+	.max(256)
+	.refine(
+		(items) => new Set(items.map((item) => item.ref)).size === items.length,
+	);
+const modelAuthorizationSnapshot = z.strictObject({
+	schemaVersion: z.literal(1),
+	instanceId: ExternalServiceId,
+	subjects: z
+		.array(
+			z.strictObject({
+				subjectId: z.string().min(1).max(256),
+				personal: modelAuthorizationItems,
+				agentDefault: modelAuthorizationItems,
+			}),
+		)
+		.refine(
+			(subjects) =>
+				new Set(subjects.map((subject) => subject.subjectId)).size ===
+				subjects.length,
+		),
+});
 const digest = (value: string) => createHash("sha256").update(value).digest();
+
+async function readModelAuthorizationSnapshot(
+	config: z.infer<typeof configuration>,
+) {
+	if (!config.modelAuthorizationsFile) return null;
+	const snapshot = modelAuthorizationSnapshot.parse(
+		JSON.parse(await readFile(config.modelAuthorizationsFile, "utf8")),
+	);
+	if (snapshot.instanceId !== config.instanceId)
+		throw new Error("Invalid model authorization snapshot");
+	return snapshot;
+}
 
 export function createAgentsAnywhereAdapter(
 	configPath: string,
@@ -62,11 +115,55 @@ export function createAgentsAnywhereAdapter(
 				(a) => a.projects && Object.keys(a.projects).length > 0,
 			) &&
 			(await executionAvailable(cfg.operationDirectory));
+		const capabilities = ready ? ["discovery", "execution"] : ["discovery"];
+		if (await readModelAuthorizationSnapshot(cfg))
+			capabilities.push("model-authorization");
 		return c.json({
 			schemaVersion: 1,
 			instanceId: cfg.instanceId,
-			capabilities: ready ? ["discovery", "execution"] : ["discovery"],
+			capabilities,
 		});
+	});
+	app.use("/v2/model-authorizations", bodyLimit({ maxSize: 4096 }));
+	app.use("/v3/model-authorizations", bodyLimit({ maxSize: 4096 }));
+	app.post("/v2/model-authorizations", async (c) => {
+		const input = modelAuthorizationQuery.safeParse(
+			await c.req.json().catch(() => null),
+		);
+		if (!input.success) return c.json({ error: "invalid_request" }, 400);
+		const snapshot = await readModelAuthorizationSnapshot(c.var.config);
+		if (!snapshot) return c.json({ error: "unsupported" }, 404);
+		const subject = snapshot.subjects.find(
+			(item) => item.subjectId === input.data.subjectId,
+		);
+		return c.json(
+			ExternalRelayAuthorizationsV2.parse({
+				schemaVersion: 2,
+				instanceId: snapshot.instanceId,
+				subjectId: input.data.subjectId,
+				items: subject?.personal ?? [],
+			}),
+		);
+	});
+	app.post("/v3/model-authorizations", async (c) => {
+		const input = agentModelAuthorizationQuery.safeParse(
+			await c.req.json().catch(() => null),
+		);
+		if (!input.success) return c.json({ error: "invalid_request" }, 400);
+		const snapshot = await readModelAuthorizationSnapshot(c.var.config);
+		if (!snapshot) return c.json({ error: "unsupported" }, 404);
+		const subject = snapshot.subjects.find(
+			(item) => item.subjectId === input.data.subjectId,
+		);
+		return c.json(
+			ExternalAgentRelayAuthorizationsV3.parse({
+				schemaVersion: 3,
+				purpose: "agent-default",
+				instanceId: snapshot.instanceId,
+				subjectId: input.data.subjectId,
+				items: subject?.agentDefault ?? [],
+			}),
+		);
 	});
 	app.use("/v1/resources/query", bodyLimit({ maxSize: 4096 }));
 	app.post("/v1/resources/query", async (c) => {
