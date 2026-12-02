@@ -99,7 +99,12 @@ export async function authorizeImage(input) {
 				}),
 			),
 		},
-		worker: { "configuration.mjs": b64("export const component='worker'") },
+		worker: {
+			"configuration.mjs": b64("export const component='worker'"),
+			"template-publication.mjs": b64(
+				readFileSync(join(chart, "files", "template-publication.mjs")),
+			),
+		},
 	},
 });
 
@@ -207,6 +212,17 @@ test("the Worker renders selected App companion bytes only when publication is e
 		).data[name],
 		b64(bytes),
 	);
+});
+
+test("enabled publication rejects a missing selected App Worker companion", () => {
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = true;
+	delete values.configuration.worker["template-publication.mjs"];
+	values.agentWorkloadScheduling = { enabled: true, compute: "acs" };
+	values.sessionRuntimeScheduling = { enabled: true, compute: "acs" };
+	const rendered = render(values);
+	assert.notEqual(rendered.status, 0);
+	assert.match(rendered.stderr, /selected App Worker companion/u);
 });
 
 test("automatic publication preserves the ACS network policy and binds its mounted companion", async (t) => {

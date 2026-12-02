@@ -41,6 +41,7 @@ and release-pinned publication IDs are part of the hashed configuration. */}}
 {{- if eq .component "worker" -}}
 {{- $workerCompanion = get $files $file -}}
 {{- $_ := unset $files $file -}}
+{{- if not $workerCompanion -}}{{- fail "automaticTemplatePublication requires the selected App Worker companion" -}}{{- end -}}
 {{- end -}}
 {{- if $pub.enabled -}}
 {{- if not $root.Values.configuration.enabled -}}{{- fail "automaticTemplatePublication requires configuration.enabled" -}}{{- end -}}

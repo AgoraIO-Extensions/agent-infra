@@ -1528,7 +1528,7 @@ test("the production deploy and rollback use the protected executor tree and pri
 	}
 });
 
-test("a selected App that predates the publication companion supplies no Worker overlay", (t) => {
+test("a selected App that predates the publication companion is rejected before Helm", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
 	assert.equal(
@@ -1537,10 +1537,10 @@ test("a selected App that predates the publication companion supplies no Worker 
 			TEST_APP_COMPANION_MISSING: "1",
 			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
 		}),
-		0,
-		h.receipt().error,
+		1,
 	);
-	assert.equal(h.networkInputs().at(-1).publicationWorkerValues, undefined);
+	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
+	assert.equal(h.calls().some((call) => call.includes("prod deploy")), false);
 });
 
 test("deployment supplies only the optional evidence held by its protected input", (t) => {
