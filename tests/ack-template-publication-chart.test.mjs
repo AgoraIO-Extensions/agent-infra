@@ -900,3 +900,43 @@ test("rendered API and Worker modules use the release-pinned binding and signed 
 	await deniedImage();
 	assert.equal(events.length, 2);
 });
+test("the deployment listener shares the Service and rejects Worker operations", () => {
+	const values = fixture(
+		"https://agent-infra-template-publication.agent-infra.svc",
+	);
+	values.workloadNamespace = "agent-infra";
+	values.automaticTemplatePublication.clusterTLS = {
+		serverSecretName: "publication-server",
+		caConfigMapName: "publication-root",
+		deployerPort: true,
+	};
+	const result = render(values);
+	assert.equal(result.status, 0, result.stderr);
+	const docs = parseAllDocuments(result.stdout).map((doc) => doc.toJSON());
+	const svc = docs.find(
+		(doc) =>
+			doc.kind === "Service" &&
+			doc.metadata.name === "agent-infra-template-publication",
+	);
+	assert.deepEqual(svc.spec.ports, [
+		{ name: "https", port: 443, targetPort: "publication-tls" },
+		{ name: "deploy-https", port: 4443, targetPort: "publication-deploy" },
+	]);
+	const proxy = docs.find(
+		(doc) =>
+			doc.kind === "ConfigMap" &&
+			doc.metadata.name === "agent-infra-publication-proxy",
+	);
+	const deploymentListener =
+		proxy.data["nginx.conf"].split("listen 8444 ssl;")[1];
+	assert.match(deploymentListener, /status-automatic/);
+	assert.match(deploymentListener, /activate-automatic/);
+	assert.match(deploymentListener, /\$request_method != GET/);
+	assert.match(deploymentListener, /\$request_method != POST/);
+	assert.doesNotMatch(deploymentListener, /worker-ready|run-automatic/);
+
+	values.workloadNamespace = "agent-infra-preview-p1";
+	values.automaticTemplatePublication.origin =
+		"https://agent-infra-template-publication.agent-infra-preview-p1.svc";
+	assert.notEqual(render(values).status, 0);
+});

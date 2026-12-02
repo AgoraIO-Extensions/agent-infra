@@ -125,13 +125,13 @@ export function sourceCheckoutSha(command: Command, releaseSha: string, publicSh
 }
 
 export function planApproval(command: Command, gateReasons: string[] = []): { required: boolean; reasons: string[] } {
-	const reasons = command === "rollback" ? ["rollback"] : command === "deploy" ? gateReasons : [];
+	const reasons = command === "rollback" ? ["rollback", ...gateReasons] : command === "deploy" ? gateReasons : [];
 	return { required: reasons.length > 0, reasons };
 }
 
 /** Why the apply job must not write, or undefined. Approval covers only the reasons it was asked for. */
 export function admissionError(input: { command: Command; approved: boolean; plannedReasons: string[]; currentReasons: string[] }): string | undefined {
-	if (input.command === "rollback") return input.approved ? undefined : "rollback needs approval in the production-approval Environment";
+	if (input.command === "rollback" && !input.approved) return "rollback needs approval in the production-approval Environment";
 	if (input.currentReasons.length === 0) return undefined;
 	if (!input.approved) return `approval needed (${input.currentReasons.join(", ")}) but the run was not approved`;
 	const unapproved = input.currentReasons.filter((reason) => !input.plannedReasons.includes(reason));
@@ -675,6 +675,8 @@ function connect(context: Context): void {
 	const mode = context.env.PRODUCTION_DEPLOY_IDENTITY ?? "";
 	const config = kubeconfig(audience, credential, ca, process.execPath, mode);
 	const identity = mode || "direct-oidc";
+	context.env.AGENT_INFRA_PRODUCTION_IDENTITY = identity;
+	context.env.AGENT_INFRA_PRODUCTION_PHASE = context.phase;
 	if (context.phase === "apply" && context.env.PLANNED_DEPLOY_IDENTITY !== identity)
 		throw new DeployError("DEPLOY_IDENTITY_CHANGED", "executor identity differs from the plan; start a new run");
 	if (context.phase === "plan") output(context, "deploy_identity", identity);
@@ -699,6 +701,13 @@ function connect(context: Context): void {
 	if (writes(context.inputs.command) || context.inputs.command === "diff")
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (writes(context.inputs.command)) prepareNetworkPolicyVerifier(context);
+	if (writes(context.inputs.command)) {
+		const workspace = context.env.GITHUB_WORKSPACE!;
+		const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
+		const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
+		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd: workspace });
+		capture(context, "pnpm", [...packages, "run", "build"], { env, cwd: workspace });
+	}
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
@@ -974,6 +983,19 @@ function readImageCaches(context: Context): void {
 	}
 }
 
+function publicationRollback(context: Context): string[] {
+	const lane = context.lane!;
+	const entry = fileURLToPath(new URL("./template-publication-run.ts", import.meta.url));
+	const namespace = lane.helmHistoryNamespace ?? lane.namespace;
+	const kubeconfig = context.env.KUBECONFIG!;
+	const result = capture(context, process.execPath, [
+		entry, "rollback-target", kubeconfig, namespace, String(context.inputs.revision),
+	], { secret: true }).trim();
+	if (result === "legacy") return ["publication-channel-recovery"];
+	if (result !== "declared") throw new DeployError("DEPLOY_PUBLICATION_CHANNEL_UNAVAILABLE", "cannot classify the rollback target");
+	return [];
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
@@ -1007,6 +1029,7 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "rollback") {
 		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
+		reasons = publicationRollback(context);
 		context.receipt.history = readHistory(context, 10);
 	}
 	context.receipt.approval = planApproval(command, reasons);
@@ -1041,7 +1064,7 @@ async function apply(context: Context): Promise<void> {
 	context.receipt.revisionBefore = currentRevision(context);
 	const admitWrite = (pending = false) => {
 		if (command === "deploy") prepareRelease(context, context.lane!);
-		const currentReasons = command === "deploy" ? gate(context, pending) : [];
+		const currentReasons = command === "deploy" ? gate(context, pending) : publicationRollback(context);
 		context.receipt.approval = { ...planApproval(command, currentReasons), approved };
 		const refused = admissionError({ command, approved, plannedReasons, currentReasons });
 		if (refused) throw new DeployError("DEPLOY_APPROVAL_REQUIRED", refused);
@@ -1067,6 +1090,9 @@ async function apply(context: Context): Promise<void> {
 			admitWrite();
 			context.env.AGENT_INFRA_ROLLBACK_FROM = String(context.selectedRevision);
 			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
+			if (context.receipt.approval?.reasons.includes("publication-channel-recovery")) {
+				throw new DeployError("DEPLOY_PUBLICATION_CHANNEL_RECOVERY_REQUIRED", "rollback completed; restore and verify its publication channel in this change window");
+			}
 		} else {
 			const approvalFile = join(mkdtempSync(join(context.work, "approval-")), "plan.json");
 			writeFileSync(approvalFile, JSON.stringify({

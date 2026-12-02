@@ -17,11 +17,12 @@ type PublicationPolicy = {
 	enabled: boolean;
 	origin?: string;
 	secretRef?: { name: string; key: string };
+	clusterTLS?: { caConfigMapName?: string; deployerPort?: boolean };
 	publicationIds?: PublicationIds;
 	bootstrapPrepareIds?: PublicationIds;
 	successorOf?: PublicationIds;
 };
-type HelmValues = {
+export type HelmValues = {
 	automaticTemplatePublication?: PublicationPolicy;
 	configuration?: { api?: Record<string, string> };
 	deploymentRelease?: {
@@ -43,7 +44,7 @@ type ValidationReceipt = {
 	};
 	adoption?: { target?: { installationId: string } };
 };
-type PublicationPlanItem = {
+export type PublicationPlanItem = {
 	templateId: TemplateId;
 	publicationId: string;
 	imageDigest: string;

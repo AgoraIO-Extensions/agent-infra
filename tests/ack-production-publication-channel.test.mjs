@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { stringify } from "yaml";
+import {
+	publicationChannel,
+	publicationMaterial,
+	recoverPublicationChannel,
+} from "../deploy/ack/publication-channel.ts";
+
+const namespace = "agent-infra";
+const origin = "https://agent-infra-template-publication.agent-infra.svc";
+const listener =
+	readFileSync(
+		new URL(
+			"../deploy/ack/chart/files/publication-deployer.conf",
+			import.meta.url,
+		),
+		"utf8",
+	)
+		.trimEnd()
+		.split("\n")
+		.map((line) => "  " + line)
+		.join("\n") + "\n";
+const originalConfig = "http {\n  server { listen 8443 ssl; }\n}\n";
+const selector = {
+	"app.kubernetes.io/name": "agent-infra",
+	"app.kubernetes.io/component": "platform-api",
+};
+
+function fixture({ declared = false, rollback = true } = {}) {
+	const resource = (kind, name, fields) => ({
+		kind,
+		metadata: { name, namespace, uid: name + "-uid", resourceVersion: "1" },
+		...fields,
+	});
+	const config = declared
+		? originalConfig.slice(0, -2) + listener + "}\n"
+		: originalConfig;
+	const apiPort = { name: "publication-deploy", containerPort: 8444 };
+	const servicePort = {
+		name: "deploy-https",
+		port: 4443,
+		targetPort: apiPort.name,
+	};
+	const resources = [
+		resource("ConfigMap", "agent-infra-publication-proxy", {
+			data: { "nginx.conf": config },
+		}),
+		resource("Deployment", "agent-infra-api", {
+			spec: {
+				template: {
+					spec: {
+						containers: [
+							{ name: "platform-api", image: "original-api" },
+							{
+								name: "publication-tls",
+								image: "original-nginx",
+								ports: [
+									{ name: "publication-tls", containerPort: 8443 },
+									...(declared ? [apiPort] : []),
+								],
+							},
+						],
+					},
+				},
+			},
+		}),
+		resource("Service", "agent-infra-template-publication", {
+			spec: {
+				type: "ClusterIP",
+				selector,
+				ports: [
+					{ name: "https", port: 443, targetPort: "publication-tls" },
+					...(declared ? [servicePort] : []),
+				],
+			},
+		}),
+	];
+	const release = {
+		version: 153,
+		info: {
+			status: "deployed",
+			description: rollback ? "Rollback to 152" : "Upgrade complete",
+		},
+		manifest: resources.map((item) => stringify(item)).join("---\n"),
+		policy: {
+			enabled: true,
+			origin,
+			secretRef: { name: "publication-authority", key: "publications.json" },
+			clusterTLS: { caConfigMapName: "publication-ca", deployerPort: declared },
+		},
+	};
+	const calls = [];
+	const read = (kind, name) =>
+		resources.find((item) => item.kind === kind && item.metadata.name === name);
+	const cluster = {
+		readRelease: () => release,
+		get: (kind, name) => structuredClone(read(kind, name)),
+		patch(kind, name, patch, dryRun) {
+			calls.push(dryRun ? "dry-" + kind : kind);
+			const item = read(kind, name);
+			for (const op of patch) {
+				if (op.op === "test") {
+					const field = op.path.split("/").at(-1);
+					assert.equal(
+						item.metadata[field],
+						op.value,
+						"atomic precondition rejected",
+					);
+				} else if (!dryRun) {
+					if (kind === "ConfigMap") item.data["nginx.conf"] = op.value;
+					if (kind === "Deployment")
+						item.spec.template.spec.containers[1].ports.push(op.value);
+					if (kind === "Service") item.spec.ports.push(op.value);
+					item.metadata.resourceVersion = String(
+						Number(item.metadata.resourceVersion) + 1,
+					);
+				}
+			}
+		},
+		wait() {
+			calls.push("wait");
+		},
+	};
+	return { release, cluster, calls, resources, read };
+}
+
+test("a legacy revision requires the existing OIDC staging path and a declared broken listener fails closed", () => {
+	const old = fixture({ rollback: false });
+	assert.throws(
+		() => publicationChannel(old.cluster, old.release, false),
+		/UNAVAILABLE/,
+	);
+	assert.equal(publicationChannel(old.cluster, old.release, true), "legacy");
+	const current = fixture({ declared: true });
+	assert.equal(
+		publicationChannel(current.cluster, current.release, false),
+		"tls",
+	);
+	current.resources[2].spec.ports.pop();
+	assert.throws(
+		() => publicationChannel(current.cluster, current.release, true),
+		/UNAVAILABLE/,
+	);
+});
+
+test("rollback recovery restores the three fields in order and accepts a repeat readback", () => {
+	const f = fixture();
+	recoverPublicationChannel(f.cluster, 153);
+	assert.deepEqual(f.calls, [
+		"dry-ConfigMap",
+		"ConfigMap",
+		"dry-Deployment",
+		"Deployment",
+		"wait",
+		"dry-Service",
+		"Service",
+	]);
+	assert.equal(publicationChannel(f.cluster, f.release, false), "tls");
+	assert.equal(
+		f.resources[1].spec.template.spec.containers[1].image,
+		"original-nginx",
+	);
+	f.calls.length = 0;
+	recoverPublicationChannel(f.cluster, 153);
+	assert.deepEqual(f.calls, ["wait"]);
+});
+
+for (const field of ["resourceVersion", "uid"]) {
+	test(
+		"rollback recovery rejects " + field + " changes between dry-run and PATCH",
+		() => {
+			const f = fixture();
+			const patch = f.cluster.patch;
+			f.cluster.patch = (kind, name, operations, dryRun) => {
+				if (!dryRun && kind === "Deployment")
+					f.read(kind, name).metadata[field] = "changed";
+				patch(kind, name, operations, dryRun);
+			};
+			assert.throws(
+				() => recoverPublicationChannel(f.cluster, 153),
+				/atomic precondition rejected/,
+			);
+			assert.equal(
+				f.resources[1].spec.template.spec.containers[1].ports.length,
+				1,
+			);
+			assert.equal(f.resources[2].spec.ports.length, 1);
+			assert.throws(
+				() => publicationChannel(f.cluster, f.release, false),
+				/UNAVAILABLE/,
+			);
+		},
+	);
+}
+
+test("material uses only named reads and loads the original Secret on each request", async () => {
+	const f = fixture({ declared: true });
+	const calls = [];
+	let material = "synthetic-only";
+	f.cluster.get = (kind, name) => {
+		calls.push([kind, name]);
+		return kind === "ConfigMap"
+			? { data: { "ca.crt": "-----BEGIN CERTIFICATE-----" } }
+			: {
+					data: {
+						"publications.json": Buffer.from(material).toString("base64"),
+					},
+				};
+	};
+	const input = publicationMaterial(f.cluster, f.release);
+	assert.deepEqual(calls, [["ConfigMap", "publication-ca"]]);
+	assert.equal(await input.readAuthority(), "synthetic-only");
+	material = "rotated";
+	assert.equal(await input.readAuthority(), "rotated");
+	assert.deepEqual(
+		calls.slice(1),
+		Array(2).fill(["Secret", "publication-authority"]),
+	);
+});

@@ -18,9 +18,9 @@ function serviceMaterial(binding, principalRef, {issuer, keyVersion, keyBase64})
 }
 
 // Read the projected Secret on each authenticated request so revocation and key rotation take effect.
-async function loadRecord(publicationId, file) {
+async function loadRecord(publicationId, file, read = readFile) {
 	try {
-		const doc = JSON.parse(await readFile(file, "utf8"));
+		const doc = JSON.parse(await read(file, "utf8"));
 		if (doc.schemaVersion !== 1 || !Array.isArray(doc.publications) || doc.publications.length > 64) invalid();
 		const matches = doc.publications.filter((row) => row.binding?.publicationId === publicationId);
 		if (matches.length !== 1) invalid();
@@ -35,13 +35,13 @@ async function loadRecord(publicationId, file) {
 	}
 }
 
-export function createApiPublicationConfiguration(file = mountedFile) {
+export function createApiPublicationConfiguration(file = mountedFile, read = readFile) {
 	return {
-		loadBinding: async (id) => (await loadRecord(id, file)).binding,
+		loadBinding: async (id) => (await loadRecord(id, file, read)).binding,
 		serviceAuthentication: {
-			currentKey: async (id) => (await loadRecord(id, file)).material,
+			currentKey: async (id) => (await loadRecord(id, file, read)).material,
 			async completedStatusReader(id) {
-				const { binding, material: publisher, completedStatusReader: reader } = await loadRecord(id, file);
+				const { binding, material: publisher, completedStatusReader: reader } = await loadRecord(id, file, read);
 				if (!reader || typeof reader.expiresAt !== "string" || !(Date.parse(reader.expiresAt) > Date.now())) invalid();
 				const material = serviceMaterial(binding, reader.principalRef, reader);
 				if (material.principalRef === publisher.principalRef || material.key.equals(publisher.key)) invalid();
@@ -106,8 +106,12 @@ export function createTemplatePublicationImageAuthorization(catalog, file = moun
 // A deployment's private CA is trusted only for its publication origin.
 export async function publicationFetch(origin, caFile = process.env.PLATFORM_PUBLICATION_CA_FILE) {
 	if (!caFile) return undefined;
+	return publicationFetchWithCa(origin, await readFile(caFile));
+}
+
+export async function publicationFetchWithCa(origin, ca) {
 	const {Agent} = await import("undici");
-	const dispatcher = new Agent({connect: {ca: await readFile(caFile)}});
+	const dispatcher = new Agent({connect: {ca}});
 	return request => {
 		if (new URL(request.url).origin !== new URL(origin).origin) invalid();
 		return fetch(request, {dispatcher, redirect: "error"});
