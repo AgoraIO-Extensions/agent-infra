@@ -154,6 +154,12 @@ export async function openPaseoNativeSession({
 	const lifetime = new AbortController();
 	let allowColdResume =
 		session.executionId === undefined && !!session.codexThread?.expected;
+	if (session.executionId !== undefined && session.codexThread?.expected) {
+		// A completed Codex turn leaves a persisted agent behind after a Pod
+		// restart. Listing its commands is Paseo's explicit cold-resume gate;
+		// warm it before sending the next ordinary message.
+		await transport.commands(id, lifetime.signal, undefined, () => true);
+	}
 	let retiring: Promise<void> | undefined;
 	const retire = () => (retiring ??= Promise.resolve().then(close));
 	let transportClosed = false;

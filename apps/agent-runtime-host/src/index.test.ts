@@ -68,6 +68,7 @@ import { createNativeCapabilityAdmissionUseCaseV6 } from "../../../packages/plat
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.js";
 import { sessionScopeAttestationV1 } from "../../platform-worker/src/container-boundary-attestation.js";
 import { createWorkerRuntimeGrantSignerV4 } from "../../platform-worker/src/runtime-grant-signer-v4.js";
+import * as browserCapabilityProbe from "./browser-capability-probe.js";
 import { writeStandardMcpExport } from "./standard-mcp-installation.test-support.js";
 import { assertStandardMcpProcessProtection } from "./standard-mcp-protection.js";
 
@@ -1682,135 +1683,192 @@ describe("RuntimeHost environment assembly", () => {
 		},
 	);
 
-	it("preserves the verified principal when assembling the default Session Browser context", async () => {
-		const base = await environment();
-		const configVersion = "configuration-1-" + "c".repeat(64);
-		const reportEvidence = {
-			runtimeDriverBinding: {
-				template: "pi",
-				path: "paseo-sdk",
-				adapter: "pi-paseo-sdk",
-			},
-			imageDigest: browserConformanceCapability.provenance.imageDigest,
-			configurationRevision: 1,
-			configVersion,
-			conformance: "passed",
-			probe: "passed",
-			recovery: "supported",
-			result: "confirmed",
-			resultFiles: "passed",
-		};
-		const values = {
-			...base,
-			AGENT_INFRA_RUNTIME_PROVIDER_EVIDENCE: JSON.stringify(reportEvidence),
-			AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST: reportEvidence.imageDigest,
-			AGENT_INFRA_RUNTIME_DRIVER: "pi",
-			AGENT_INFRA_RUNTIME_TRANSPORT: "paseo-sdk-pod",
-			AGENT_INFRA_RUNTIME_WORKER_ID: "worker-1",
-			AGENT_INFRA_RUNTIME_AGENT_ID: "agent-1",
-			AGENT_INFRA_RUNTIME_SESSION_SCOPE: "agent-1:session-1",
-			AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: sessionScopeAttestationV1(
-				base.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
-				"agent-1:session-1",
-			),
-			AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-				schemaVersion: 4,
-				configVersion,
-				defaultModelOptionId: "primary",
-				defaultReasoningLevel: "high",
-				modelOptions: [
-					{
-						modelOptionId: "primary",
-						protocol: "anthropic-messages-v1",
-						authentication: "api-key",
-						endpoint: "https://models.example.test",
-						model: "synthetic-model",
-						reasoningLevels: ["high"],
-					},
-				],
-			}),
-		};
-		runtimeAssemblyMocks.openPiRuntime.mockImplementation(async () =>
-			FakeRuntimeDriver.open(
-				join(base.AGENT_INFRA_RUNTIME_DATA_DIR, "driver.json"),
-			),
-		);
-		const runtime = await assembleRuntimeHost(values);
-		try {
-			const options = (
-				runtime.host as unknown as { options: RuntimeHostOptions }
-			).options;
-			const { policy, provenance, conformance } = browserConformanceCapability;
-			const binding = {
-				agentId: "agent-1",
-				sessionId: "session-1",
-				sessionGeneration: 2,
-				resourceFence: 3,
-				workloadRevision: 4,
-				imageDigest: provenance.imageDigest,
-			};
-			const declaration = {
-				schemaVersion: 1 as const,
-				capabilityVersion: 1,
-				operations: ["observe" as const],
-				policy,
-			};
-			options.onBrowserCapabilityAssembly?.({
-				binding,
-				manifestDigest: binding.imageDigest,
-				declaration,
-				probe: {
-					binding,
-					provenance,
-					capabilityVersion: 1,
-					operations: declaration.operations,
-					conformance: {
-						...conformance,
-						manifestDigest: binding.imageDigest,
-						verifiedAt: new Date().toISOString(),
-					},
+	it.each(["unchanged", "withdrawn", "failed", "replaced"] as const)(
+		"preserves current assembly during default Session Browser context creation (%s)",
+		async (change) => {
+			const base = await environment();
+			const configVersion = "configuration-1-" + "c".repeat(64);
+			const reportEvidence = {
+				runtimeDriverBinding: {
+					template: "pi",
+					path: "paseo-sdk",
+					adapter: "pi-paseo-sdk",
 				},
-			});
-			const { sessionId, ...executionBinding } = binding;
-			const input = {
-				binding: { ...executionBinding, conversationId: sessionId },
-				capabilityVersion: 1,
-				executionId: "execution-1",
-				pageRevision: 1,
+				imageDigest: browserConformanceCapability.provenance.imageDigest,
+				configurationRevision: 1,
+				configVersion,
+				conformance: "passed",
+				probe: "passed",
+				recovery: "supported",
+				result: "confirmed",
+				resultFiles: "passed",
 			};
-			const principal = { kind: "user" as const, id: "employee-1" };
-			const context = await options.createBrowserExecutionContext?.({
-				...input,
-				principal,
-			});
-			expect(context?.executeTool).toBeTypeOf("function");
-			expect(context?.principal).toEqual(principal);
-			expect(options.providerDeploymentBinding?.evidence).toEqual(
-				reportEvidence,
+			const values = {
+				...base,
+				AGENT_INFRA_RUNTIME_PROVIDER_EVIDENCE: JSON.stringify(reportEvidence),
+				AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST: reportEvidence.imageDigest,
+				AGENT_INFRA_RUNTIME_DRIVER: "pi",
+				AGENT_INFRA_RUNTIME_TRANSPORT: "paseo-sdk-pod",
+				AGENT_INFRA_RUNTIME_WORKER_ID: "worker-1",
+				AGENT_INFRA_RUNTIME_AGENT_ID: "agent-1",
+				AGENT_INFRA_RUNTIME_SESSION_SCOPE: "agent-1:session-1",
+				AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION:
+					sessionScopeAttestationV1(
+						base.AGENT_INFRA_RUNTIME_SERVICE_TOKEN,
+						"agent-1:session-1",
+					),
+				AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
+					schemaVersion: 4,
+					configVersion,
+					defaultModelOptionId: "primary",
+					defaultReasoningLevel: "high",
+					modelOptions: [
+						{
+							modelOptionId: "primary",
+							protocol: "anthropic-messages-v1",
+							authentication: "api-key",
+							endpoint: "https://models.example.test",
+							model: "synthetic-model",
+							reasoningLevels: ["high"],
+						},
+					],
+				}),
+			};
+			runtimeAssemblyMocks.openPiRuntime.mockImplementation(async () =>
+				FakeRuntimeDriver.open(
+					join(base.AGENT_INFRA_RUNTIME_DATA_DIR, "driver.json"),
+				),
 			);
-			expect(options.runtimeDriverBinding).toEqual({
-				template: "pi",
-				path: "paseo-sdk",
-				adapter: "pi-paseo-sdk",
-			});
-			expect(context?.isCurrent?.()).toBe(true);
-			expect(
-				await options.createBrowserExecutionContext?.({
+			const runtime = await assembleRuntimeHost(values);
+			try {
+				const options = (
+					runtime.host as unknown as { options: RuntimeHostOptions }
+				).options;
+				const { policy, provenance, conformance } =
+					browserConformanceCapability;
+				const binding = {
+					agentId: "agent-1",
+					sessionId: "session-1",
+					sessionGeneration: 2,
+					resourceFence: 3,
+					workloadRevision: 4,
+					imageDigest: provenance.imageDigest,
+				};
+				const declaration = {
+					schemaVersion: 1 as const,
+					capabilityVersion: 1,
+					operations: ["observe" as const],
+					policy,
+				};
+				const assembly = {
+					binding,
+					manifestDigest: binding.imageDigest,
+					declaration,
+					probe: {
+						binding,
+						provenance,
+						capabilityVersion: 1,
+						operations: declaration.operations,
+						conformance: {
+							...conformance,
+							manifestDigest: binding.imageDigest,
+							verifiedAt: new Date().toISOString(),
+						},
+					},
+				};
+				options.onBrowserCapabilityAssembly?.(assembly);
+				const { sessionId, ...executionBinding } = binding;
+				const input = {
+					binding: { ...executionBinding, conversationId: sessionId },
+					capabilityVersion: 1,
+					executionId: "execution-1",
+					pageRevision: 1,
+				};
+				const principal = { kind: "user" as const, id: "employee-1" };
+				const context = await options.createBrowserExecutionContext?.({
 					...input,
 					principal,
-					binding: { ...input.binding, conversationId: "foreign" },
-				}),
-			).toBeUndefined();
-			await context?.close?.();
-			options.onBrowserCapabilityAssembly?.(undefined);
-			expect(context?.isCurrent?.()).toBe(false);
-			expect(
-				await options.createBrowserExecutionContext?.(input),
-			).toBeUndefined();
-		} finally {
-			await runtime.close();
-		}
-	});
+				});
+				expect(context?.executeTool).toBeTypeOf("function");
+				expect(context?.principal).toEqual(principal);
+				expect(options.providerDeploymentBinding?.evidence).toEqual(
+					reportEvidence,
+				);
+				expect(options.runtimeDriverBinding).toEqual({
+					template: "pi",
+					path: "paseo-sdk",
+					adapter: "pi-paseo-sdk",
+				});
+				expect(context?.isCurrent?.()).toBe(true);
+				if (change !== "unchanged") {
+					const probe =
+						Promise.withResolvers<
+							Awaited<
+								ReturnType<
+									typeof browserCapabilityProbe.probeRuntimeBrowserCapabilityV1
+								>
+							>
+						>();
+					const probeCall = vi
+						.spyOn(browserCapabilityProbe, "probeRuntimeBrowserCapabilityV1")
+						.mockImplementationOnce(() => probe.promise);
+					try {
+						const recovering = options.createBrowserExecutionContext?.({
+							...input,
+							principal,
+							originalReceiptOnly: true,
+						});
+						expect(probeCall).toHaveBeenCalledOnce();
+						const replacement =
+							change === "withdrawn"
+								? undefined
+								: change === "failed"
+									? {
+											failure: {
+												status: "unavailable" as const,
+												errorCode: "BROWSER_CAPABILITY_UNAVAILABLE" as const,
+												reason: "probe failed",
+												retryable: true,
+											},
+										}
+									: {
+											...assembly,
+											binding: { ...binding, sessionGeneration: 3 },
+										};
+						options.onBrowserCapabilityAssembly?.(replacement);
+						probe.resolve(assembly.probe);
+						const recovered = await recovering;
+						try {
+							expect(recovered).toBeUndefined();
+							expect(runtime.browserCapability()).toBe(replacement);
+							expect(context?.isCurrent?.()).toBe(false);
+						} finally {
+							await recovered?.close?.();
+						}
+					} finally {
+						probeCall.mockRestore();
+						await context?.close?.();
+					}
+					return;
+				}
+				expect(
+					await options.createBrowserExecutionContext?.({
+						...input,
+						principal,
+						binding: { ...input.binding, conversationId: "foreign" },
+					}),
+				).toBeUndefined();
+				await context?.close?.();
+				options.onBrowserCapabilityAssembly?.(undefined);
+				expect(context?.isCurrent?.()).toBe(false);
+				expect(
+					await options.createBrowserExecutionContext?.(input),
+				).toBeUndefined();
+			} finally {
+				await runtime.close();
+			}
+		},
+	);
 
 	it("passes an explicitly injected Browser context factory to RuntimeHost", async () => {
 		const env = await environment();

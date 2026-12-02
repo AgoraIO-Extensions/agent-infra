@@ -54,6 +54,8 @@ import {
 	verifyCodexPilotInstallation,
 } from "@agent-infra/agent-runtime";
 import type {
+	BrowserCapabilityBindingV1,
+	BrowserCapabilityDeclarationV1,
 	ExecutionGrantV1,
 	RuntimeBusinessRequestV4,
 	RuntimeExecutionGrantV2,
@@ -72,6 +74,7 @@ import { startObservability } from "@agent-infra/observability";
 import { getRequestListener, serve } from "@hono/node-server";
 import { createRuntimeHostApp, runtimeHostService } from "./app.js";
 import { probeRuntimeBrowserCapabilityV1 } from "./browser-capability-probe.js";
+import { refreshBrowserReceiptAssemblyV1 } from "./browser-receipt-recovery.js";
 import { createSessionBrowserExecutionContextV1 } from "./browser-session-provider.js";
 import {
 	readCodexInstalledSkillDeployment,
@@ -846,6 +849,23 @@ export async function assembleRuntimeHost(
 			? result
 			: undefined;
 	};
+	const probeBrowserCapability = async (input: {
+		readonly declaration: BrowserCapabilityDeclarationV1;
+		readonly binding: BrowserCapabilityBindingV1;
+		readonly signal: AbortSignal;
+	}) =>
+		paseoSdk &&
+		(!sdkBrowser ||
+			environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true" ||
+			sessionScope !== `${input.binding.agentId}:${input.binding.sessionId}`)
+			? undefined
+			: probeRuntimeBrowserCapabilityV1({
+					dataDirectory,
+					...(paseoSdk ? { readOnlyWeb: true as const } : {}),
+					declaration: input.declaration,
+					binding: input.binding,
+					signal: input.signal,
+				});
 	let closing: Promise<void> | undefined;
 	const close = () => {
 		closing ??= (async () => {
@@ -1314,12 +1334,29 @@ export async function assembleRuntimeHost(
 				>[0],
 			) => {
 				const assembly = browserCapabilityAssembly;
+				let receiptAssembly = assembly;
+				if (
+					input.originalReceiptOnly &&
+					assembly &&
+					"binding" in assembly &&
+					input.principal
+				) {
+					receiptAssembly = await refreshBrowserReceiptAssemblyV1({
+						assembly,
+						requestBinding: input.binding,
+						probe: probeBrowserCapability,
+					});
+					if (browserCapabilityAssembly !== assembly) return undefined;
+					if (receiptAssembly) browserCapabilityAssembly = receiptAssembly;
+				}
 				// Receipt recovery uses only the original signed request and the same Session's verified probe.
 				const projection =
-					input.originalReceiptOnly && assembly && "binding" in assembly
+					input.originalReceiptOnly &&
+					receiptAssembly &&
+					"binding" in receiptAssembly
 						? discoverRuntimeBrowserCapabilityV1(
 								{ schemaVersion: 1 },
-								{ ...assembly, browserRelease: undefined },
+								{ ...receiptAssembly, browserRelease: undefined },
 							)
 						: verifiedBrowserCapability();
 				const capability =
@@ -1331,11 +1368,11 @@ export async function assembleRuntimeHost(
 				if (
 					!capability ||
 					!input.principal ||
-					!assembly ||
-					!("binding" in assembly)
+					!receiptAssembly ||
+					!("binding" in receiptAssembly)
 				)
 					return undefined;
-				const admitted = assembly.binding;
+				const admitted = receiptAssembly.binding;
 				const actual = input.binding;
 				if (
 					!sdkBrowser ||
@@ -1486,23 +1523,7 @@ export async function assembleRuntimeHost(
 			// Pod UID plus process start; it writes fixed stdout records only.
 			controlObserver: createRuntimeControlObserverV1(podUid ? { podUid } : {}),
 			createBrowserExecutionContext,
-			probeBrowserCapability: async ({
-				declaration,
-				binding: target,
-				signal,
-			}) =>
-				paseoSdk &&
-				(!sdkBrowser ||
-					environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true" ||
-					sessionScope !== `${target.agentId}:${target.sessionId}`)
-					? undefined
-					: probeRuntimeBrowserCapabilityV1({
-							dataDirectory,
-							...(paseoSdk ? { readOnlyWeb: true as const } : {}),
-							declaration,
-							binding: target,
-							signal,
-						}),
+			probeBrowserCapability,
 			onBrowserCapabilityAssembly: (input) => {
 				browserCapabilityAssembly = input;
 			},
