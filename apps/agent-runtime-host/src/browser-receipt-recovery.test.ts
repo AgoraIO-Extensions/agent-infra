@@ -1,6 +1,6 @@
+import type { BrowserCapabilityBindingV1 } from "@agent-infra/contracts/runtime";
 import { describe, expect, it, vi } from "vitest";
 import { browserConformanceCapability } from "../../../packages/agent-runtime/src/browser-conformance.test-support.js";
-import type { BrowserCapabilityBindingV1 } from "@agent-infra/contracts/runtime";
 import { refreshBrowserReceiptAssemblyV1 } from "./browser-receipt-recovery.js";
 
 const imageDigest = browserConformanceCapability.provenance.imageDigest;
@@ -35,7 +35,9 @@ const assembly = {
 };
 
 function requestBinding(
-	overrides: Partial<BrowserCapabilityBindingV1 & { conversationId: string }> = {},
+	overrides: Partial<
+		BrowserCapabilityBindingV1 & { conversationId: string }
+	> = {},
 ) {
 	return {
 		...binding,
@@ -45,6 +47,43 @@ function requestBinding(
 }
 
 describe("Browser receipt recovery assembly", () => {
+	it("allows a twelve-second cold probe within the Session readiness budget", async () => {
+		vi.useFakeTimers();
+		const timeout = vi
+			.spyOn(AbortSignal, "timeout")
+			.mockImplementation((ms) => {
+				const controller = new AbortController();
+				setTimeout(() => controller.abort(), ms);
+				return controller.signal;
+			});
+		try {
+			const refreshed = {
+				...assembly.probe,
+				conformance: {
+					...assembly.probe.conformance,
+					verifiedAt: new Date().toISOString(),
+				},
+			};
+			const recovery = refreshBrowserReceiptAssemblyV1({
+				assembly,
+				requestBinding: requestBinding(),
+				probe: ({ signal }) =>
+					new Promise((resolve, reject) => {
+						signal.addEventListener("abort", () => reject(signal.reason), {
+							once: true,
+						});
+						setTimeout(() => resolve(refreshed), 12_000);
+					}),
+			});
+			await vi.advanceTimersByTimeAsync(12_000);
+			expect((await recovery)?.probe).toEqual(refreshed);
+			expect(timeout).toHaveBeenCalledWith(25_000);
+		} finally {
+			timeout.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	it("refreshes stale conformance evidence for the same signed Session binding", async () => {
 		const refreshed = {
 			...assembly.probe,
@@ -75,23 +114,28 @@ describe("Browser receipt recovery assembly", () => {
 		["fence", { resourceFence: 8 }],
 		["workload", { workloadRevision: 5 }],
 		["image", { imageDigest: `sha256:${"b".repeat(64)}` }],
-	] as const)("rejects %s binding drift before probing", async (_name, drift) => {
-		const probe = vi.fn();
-		await expect(
-			refreshBrowserReceiptAssemblyV1({
-				assembly,
-				requestBinding: requestBinding(drift),
-				probe,
-			}),
-		).resolves.toBeUndefined();
-		expect(probe).not.toHaveBeenCalled();
-	});
+	] as const)(
+		"rejects %s binding drift before probing",
+		async (_name, drift) => {
+			const probe = vi.fn();
+			await expect(
+				refreshBrowserReceiptAssemblyV1({
+					assembly,
+					requestBinding: requestBinding(drift),
+					probe,
+				}),
+			).resolves.toBeUndefined();
+			expect(probe).not.toHaveBeenCalled();
+		},
+	);
 
 	it("rejects probe evidence for a replacement Session binding", async () => {
-		const probe = vi.fn(async (_input: { readonly binding: BrowserCapabilityBindingV1 }) => ({
-			...assembly.probe,
-			binding: { ...binding, sessionId: "replacement" },
-		}));
+		const probe = vi.fn(
+			async (_input: { readonly binding: BrowserCapabilityBindingV1 }) => ({
+				...assembly.probe,
+				binding: { ...binding, sessionId: "replacement" },
+			}),
+		);
 		await expect(
 			refreshBrowserReceiptAssemblyV1({
 				assembly,
@@ -102,9 +146,11 @@ describe("Browser receipt recovery assembly", () => {
 	});
 
 	it("keeps the old assembly when the bounded probe is unavailable", async () => {
-		const probe = vi.fn(async (_input: { readonly binding: BrowserCapabilityBindingV1 }) => {
-			throw new Error("probe unavailable");
-		});
+		const probe = vi.fn(
+			async (_input: { readonly binding: BrowserCapabilityBindingV1 }) => {
+				throw new Error("probe unavailable");
+			},
+		);
 		await expect(
 			refreshBrowserReceiptAssemblyV1({
 				assembly,

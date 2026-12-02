@@ -1,18 +1,15 @@
 import { isDeepStrictEqual } from "node:util";
-import type { RuntimeBrowserCapabilityProbeEvidenceV1 } from "@agent-infra/contracts/runtime";
+import type { RuntimeHostOptions } from "@agent-infra/agent-runtime";
 import type {
 	BrowserCapabilityBindingV1,
-	BrowserCapabilityDeclarationV1,
-	WorkloadReadinessRequestV1,
+	RuntimeBrowserCapabilityProbeEvidenceV1,
 } from "@agent-infra/contracts/runtime";
+import { PI_BROWSER_SESSION_READINESS_TIMEOUT_MS } from "@agent-infra/contracts/runtime";
 
-type BrowserAssembly = {
-	readonly declaration: BrowserCapabilityDeclarationV1;
-	readonly binding: BrowserCapabilityBindingV1;
-	readonly manifestDigest: string;
-	readonly probe: RuntimeBrowserCapabilityProbeEvidenceV1;
-	readonly browserRelease?: WorkloadReadinessRequestV1["browserRelease"];
-};
+type BrowserAssembly = Exclude<
+	Parameters<NonNullable<RuntimeHostOptions["onBrowserCapabilityAssembly"]>>[0],
+	{ readonly failure: unknown } | undefined
+>;
 type ReceiptRequestBinding = Omit<BrowserCapabilityBindingV1, "sessionId"> & {
 	readonly conversationId: string;
 };
@@ -48,7 +45,7 @@ export async function refreshBrowserReceiptAssemblyV1(input: {
 		const evidence = await input.probe({
 			declaration: input.assembly.declaration,
 			binding: admitted,
-			signal: AbortSignal.timeout(10_000),
+			signal: AbortSignal.timeout(PI_BROWSER_SESSION_READINESS_TIMEOUT_MS),
 		});
 		if (!evidence || !isDeepStrictEqual(evidence.binding, admitted))
 			return undefined;

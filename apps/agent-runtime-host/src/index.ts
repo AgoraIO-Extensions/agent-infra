@@ -54,9 +54,9 @@ import {
 	verifyCodexPilotInstallation,
 } from "@agent-infra/agent-runtime";
 import type {
-	ExecutionGrantV1,
 	BrowserCapabilityBindingV1,
 	BrowserCapabilityDeclarationV1,
+	ExecutionGrantV1,
 	RuntimeBusinessRequestV4,
 	RuntimeExecutionGrantV2,
 	RuntimeNativeCapabilityRequestV5,
@@ -74,8 +74,8 @@ import { startObservability } from "@agent-infra/observability";
 import { getRequestListener, serve } from "@hono/node-server";
 import { createRuntimeHostApp, runtimeHostService } from "./app.js";
 import { probeRuntimeBrowserCapabilityV1 } from "./browser-capability-probe.js";
-import { createSessionBrowserExecutionContextV1 } from "./browser-session-provider.js";
 import { refreshBrowserReceiptAssemblyV1 } from "./browser-receipt-recovery.js";
+import { createSessionBrowserExecutionContextV1 } from "./browser-session-provider.js";
 import {
 	readCodexInstalledSkillDeployment,
 	readCodexIsolationMode,
@@ -1343,16 +1343,10 @@ export async function assembleRuntimeHost(
 				) {
 					receiptAssembly = await refreshBrowserReceiptAssemblyV1({
 						assembly,
-						requestBinding: {
-							agentId: input.binding.agentId,
-							conversationId: input.binding.conversationId,
-							sessionGeneration: input.binding.sessionGeneration,
-							resourceFence: input.binding.resourceFence,
-							workloadRevision: input.binding.workloadRevision,
-							imageDigest: input.binding.imageDigest,
-						},
+						requestBinding: input.binding,
 						probe: probeBrowserCapability,
 					});
+					if (browserCapabilityAssembly !== assembly) return undefined;
 					if (receiptAssembly) browserCapabilityAssembly = receiptAssembly;
 				}
 				// Receipt recovery uses only the original signed request and the same Session's verified probe.
