@@ -8247,10 +8247,10 @@ function normalizeAgentDefaultPayerPreviewHeader(previous, current) {
 	return normalized;
 }
 
-function evaluateBreakingChanges(originalPrevious, originalCurrent) {
-	originalCurrent = normalizeAgentDefaultPayerPreviewHeader(
+function evaluateBreakingChanges(originalPrevious, currentDocument) {
+	const originalCurrent = normalizeAgentDefaultPayerPreviewHeader(
 		originalPrevious,
-		originalCurrent,
+		currentDocument,
 	);
 	const beforeBusy = normalizeWecomBusyCommandReceiptAddition(
 		originalPrevious,

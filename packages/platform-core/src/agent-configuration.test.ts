@@ -278,13 +278,11 @@ describe("Agent configuration on keyless (V3) records (#2401)", () => {
 						authorizationRevision: "authorization_9",
 					}),
 					candidates: async (_keyValue, _configuration) =>
-						(
-							base.modelConfiguration?.options.map((option) => ({
-								endpointId: option.endpointId,
-								modelId: option.modelId,
-								reasoningLevels: [...option.reasoningLevels],
-							})) ?? []
-						),
+						base.modelConfiguration?.options.map((option) => ({
+							endpointId: option.endpointId,
+							modelId: option.modelId,
+							reasoningLevels: [...option.reasoningLevels],
+						})) ?? [],
 					verify: async () => {},
 					encrypt: (_binding, keyValue) => ({ ciphertext: keyValue }),
 				},
