@@ -375,6 +375,26 @@ export async function startEvaluationWorkflowBrowserFixture() {
 				})),
 		};
 		const assembly = assemblePlatformApi({
+			savedKeyCandidates: {
+				baseUrl: "http://fixture-worker.test",
+				serviceToken: "synthetic-worker-service-token",
+				fetch: async (_url, init) => {
+					const request = JSON.parse(String(init?.body)) as Record<
+						string,
+						unknown
+					>;
+					if (request.operation === "confirm-personal-key")
+						return Response.json({ schemaVersion: 1, confirmed: true });
+					return Response.json({
+						schemaVersion: 1,
+						agentId: request.agentId,
+						configurationRevision: request.configurationRevision,
+						keyVersion: request.keyVersion ?? 1,
+						candidates: [],
+						...(request.verify ? { verification: "verified" } : {}),
+					});
+				},
+			},
 			...database,
 			taskAdmissionPolicy: {
 				maximumWaitingTasksPerAgent: 100,
