@@ -77,6 +77,25 @@ function discoverDailyRun(definition, sha, repo, api, sleep, afterId) {
 	return undefined;
 }
 
+function selectedDailyRun(id, definition, sha, repo, api, sleep) {
+	for (let attempt = 0; attempt < dailyPollAttempts; attempt += 1) {
+		let selected;
+		try {
+			selected = api("actions/runs/" + id);
+		} catch (error) {
+			const details = [error?.message, error?.stderr?.toString()].filter(Boolean).join(" ");
+			if (!/\b404\b/u.test(details)) throw error;
+		}
+		if (selected !== undefined) {
+			assert(selected.id === id && selected.workflow_id === definition.id && matchesDaily(selected, sha, repo),
+				"Daily Gate selected run metadata mismatch: " + id);
+			return selected;
+		}
+		if (attempt + 1 < dailyPollAttempts) sleep();
+	}
+	assert.fail("Daily Gate selected run metadata unavailable: " + id);
+}
+
 export function requireDaily(sha, repo, options = {}) {
 	const api = options.api ?? github;
 	const reader = options.reader ?? previewArtifactReader(process.env, process.env.GH_TOKEN);
@@ -104,7 +123,10 @@ export function requireDaily(sha, repo, options = {}) {
 		}
 	}
 	assert(Number.isSafeInteger(id) && id > 0, "Daily Gate run ID unavailable");
-	if (id !== run?.id || run?.status !== "completed") watch(id, repo);
+	if (id !== run?.id || run?.status !== "completed") {
+		selectedDailyRun(id, definition, sha, repo, api, sleep);
+		watch(id, repo);
+	}
 	const finished = api("actions/runs/" + id);
 	assert(finished.workflow_id === definition.id && matchesDaily(finished, sha, repo) && finished.status === "completed" && finished.conclusion === "success", "Daily Gate has not passed on this source: " + id);
 	const artifact = artifactFor(finished);

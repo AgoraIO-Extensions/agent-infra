@@ -232,6 +232,113 @@ test("a successful Daily artifact wins over a newer in-progress attempt", () => 
 	});
 });
 
+test("a dispatched Daily waits for trusted metadata before watching the fixed run", () => {
+	const definition = { id: 61, path: ".github/workflows/daily-gate.yml" };
+	const queued = {
+		id: 42,
+		workflow_id: definition.id,
+		path: definition.path,
+		event: "workflow_dispatch",
+		repository: { full_name: repository },
+		head_repository: { full_name: repository },
+		head_branch: "main",
+		display_title: `main | daily-gate | ${sha}`,
+		status: "queued",
+		conclusion: null,
+		head_sha: head,
+		run_attempt: 1,
+	};
+	const completed = { ...queued, status: "completed", conclusion: "success" };
+	let reads = 0;
+	let watched;
+	let polls = 0;
+	const api = (path) => {
+		if (path === "actions/workflows/daily-gate.yml") return definition;
+		if (path === "actions/workflows/61/runs?branch=main&per_page=100")
+			return { workflow_runs: [] };
+		if (path === "actions/workflows/61/dispatches")
+			return { workflow_run_id: 42 };
+		if (path === "actions/runs/42") {
+			reads += 1;
+			if (reads === 1) throw new Error("gh: Not Found (HTTP 404)");
+			return reads === 2 ? queued : completed;
+		}
+		if (path.startsWith("actions/runs/42/artifacts?"))
+			return {
+				artifacts: [{ id: 7, name: `daily-gate-${sha}-1`, expired: false }],
+			};
+		assert.fail(`unexpected API request: ${path}`);
+	};
+	const receipt = requireDaily(sha, repository, {
+		api,
+		reader: {
+			read: () =>
+				JSON.stringify({
+					sourceSha: sha,
+					validatorSha: head,
+					result: "success",
+					run: "42",
+					attempt: "1",
+				}),
+		},
+		sleep: () => {
+			polls += 1;
+		},
+		watch: (id) => {
+			watched = id;
+		},
+	});
+	assert.equal(polls, 1);
+	assert.equal(watched, 42);
+	assert.deepEqual(receipt, {
+		run: 42,
+		attempt: 1,
+		artifact: 7,
+		validatorSha: head,
+	});
+});
+
+for (const [label, metadata] of [
+	["substituted run ID", { id: 43 }],
+	["wrong workflow", { workflow_id: 62 }],
+]) {
+	test(`a dispatched Daily rejects ${label} metadata`, () => {
+		const definition = { id: 61, path: ".github/workflows/daily-gate.yml" };
+		const selected = {
+			id: 42,
+			workflow_id: definition.id,
+			path: definition.path,
+			event: "workflow_dispatch",
+			repository: { full_name: repository },
+			head_repository: { full_name: repository },
+			head_branch: "main",
+			display_title: `main | daily-gate | ${sha}`,
+			status: "queued",
+			conclusion: null,
+			head_sha: head,
+			run_attempt: 1,
+			...metadata,
+		};
+		const api = (path) => {
+			if (path === "actions/workflows/daily-gate.yml") return definition;
+			if (path === "actions/workflows/61/runs?branch=main&per_page=100")
+				return { workflow_runs: [] };
+			if (path === "actions/workflows/61/dispatches")
+				return { workflow_run_id: 42 };
+			if (path === "actions/runs/42") return selected;
+			assert.fail(`unexpected API request: ${path}`);
+		};
+		assert.throws(
+			() =>
+				requireDaily(sha, repository, {
+					api,
+					sleep: () => assert.fail("untrusted metadata was retried"),
+				}),
+			/selected run metadata mismatch/,
+		);
+	});
+}
+
 test("the environment release uses digests bound to its exact source", () => {
 	const image = {
 		repository: "ghcr.io/agoraio-extensions/agent-infra/web",
