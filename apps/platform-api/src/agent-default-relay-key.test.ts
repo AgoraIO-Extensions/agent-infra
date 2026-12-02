@@ -483,7 +483,7 @@ describe("existing Agent default Relay Key HTTP and original PostgreSQL authorit
 			expect((await second).status).toBe(200);
 			expect(confirmUsage.mock.calls[0]?.[1].aborted).toBe(true);
 			expect(
-				await sql`select key_version from platform.relay_key_versions`,
+				await sql`select key_version::int as key_version from platform.relay_key_versions`,
 			).toEqual([{ key_version: 1 }]);
 			const billing = fetcher.mock.calls.filter(([url]) =>
 				String(url).endsWith("/billing"),

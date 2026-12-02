@@ -538,6 +538,7 @@ describe("Application revision with a re-submitted default Key (#2421)", () => {
 						({ catalogRevision: "catalog_3", ...requested }) as never,
 				},
 				defaultRelayKey: {
+					confirmUsage: async () => "authorized",
 					currentIdentity: async () => ({
 						userId: keylessState.application.applicantId,
 						accountStatus: "active",
