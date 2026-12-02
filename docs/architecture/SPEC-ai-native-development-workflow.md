@@ -339,9 +339,12 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   runner 注册到本仓库，只接受部署 workflow 使用的专用标签。组织当前套餐不能建立自定义 runner group，
   所以本仓库任何 workflow，包括 fork PR 中新增的 workflow，都可能被调度到该 runner；隔离不依赖
   runner group，而依赖下面的凭据规则。仓库设置要求所有外部贡献者的 PR workflow 经维护者批准后才运行。
-  runner namespace 的 NetworkPolicy 只放行集群 DNS、Kubernetes API Server 与公网地址（Helm 部署仓库、
-  GitHub、Registry 和工具下载源都在公网），拒绝私有网段与云元数据服务，即集群内其他 Pod、节点和 VPC
-  内服务。CI 的 ECI 机池不与它共用 namespace 或标签。
+  runner namespace 的 NetworkPolicy 放行集群 DNS、Kubernetes API Server 与公网地址（Helm 部署仓库、
+  GitHub、Registry 和工具下载源都在公网）。标准模板自动发布另放行 `agent-infra-runners` 中
+  `agent-infra-deploy` runner 到 `agent-infra` 中由原发布 Service selector 选中的 API Pod，
+  仅允许发布 TLS 专用端口。该端口复用原发布 Service、TLS 证书与 CA，只接收 `GET status-automatic` 和
+  `POST activate-automatic`。原 Worker 发布端口、其他 Pod 端口、节点、VPC 内服务和云元数据服务继续拒绝。
+  CI 的 ECI 机池不与它共用 namespace 或标签。
   执行器属于 [§10.1](#101-ack-镜像缓存部署) 所说的受控 ACK 运维身份。
 - **凭据**：runner Pod 不挂载 kubeconfig、ServiceAccount token 或任何生产 Secret。job 向 GitHub
   申请固定 audience 的 OIDC token，直接作为 Kubernetes API Server 的 bearer token；API Server 信任
@@ -354,6 +357,18 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   Helm 部署仓库只读 deploy key、验收冒烟所需的模型 Relay key 与测试账号保存为集群内 Secret，
   只有该身份能读取；它们不写入 GitHub Secret、日志、Summary 或 Artifact。GitHub 托管 runner
   仍不取得这些凭据。
+- **标准模板自动发布**遵循[工程 Spec §10.4.2](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布)。
+  受保护的生产 job 使用上述 Kubernetes 身份，在生产 workload namespace 内具名 `get` 现有发布授权
+  Secret 和发布 CA ConfigMap。两项引用来自受保护、已采用的生产配置，授权 Secret 保持 Helm 外部管理。
+  job 仅在调用进程内存中读取原材料并签名，按发布 CA 验证服务证书及主机名。签名材料不得写入磁盘、
+  环境变量、命令参数、日志或回执。专用 ServiceAccount 仍不得创建 `pods/exec`。两阶段均通过 TLS 查询
+  同一已批准发布记录的状态与准备情况。Apply 经原部署审批且回读已部署 revision 的目录绑定后才能请求激活。
+  API 继续核对管理员批准、发布绑定、有效期和撤销状态。Worker 经原路径报告就绪并续做。
+  连接或校验失败时发布操作失败。激活结果未知时按原 publication ID 查证。
+  首次采用使用同版本配置发布安装专用端口。升级前，仅当已部署 Helm revision 的配置与 manifest 均未声明专用端口，
+  且仍使用第一期 OIDC 身份时，才沿原 `exec` 路径核对既有记录。部署后从新 revision 核对专用端口，
+  验证生产 runner 能访问该端口且无法访问 Worker 发布端口，普通 PR 和 fork 无法读取材料，再切专用身份。
+  专用身份只走 TLS 路径。端口已声明时，网络或认证失败须终止发布操作。
 - **源码传输**：执行器启动从 GitHub 官方 codeload 下载当前受保护 main 的 exact SHA 归档，
   使用 GitHub API 核对请求 SHA 及归档完整 tree 后执行代码，使用固定 runner 镜像内的
   Node.js 24，避免初始化依赖 Git smart-HTTP 与 setup-node 下载。
