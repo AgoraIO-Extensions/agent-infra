@@ -1529,31 +1529,27 @@ test("the production deploy and rollback use the protected executor tree and pri
 	}
 });
 
-test("a selected App that predates the publication companion keeps the no-overlay path", (t) => {
+test("a selected App that predates the publication companion is rejected before Helm", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
-	assert.equal(
-		h.run("apply", {
+	const result = h.run("apply", {
 			...deployApply,
 			TEST_APP_COMPANION_MISSING: "1",
 			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
-		}),
-		0,
-	);
-	assert.equal(h.receipt().passed, true);
+		});
+	assert.equal(result, 1);
+	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
 });
 
-test("a selected App with an empty publication companion keeps the no-overlay path", (t) => {
+test("a selected App with an empty publication companion is rejected before Helm", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
-	assert.equal(
-		h.run("apply", {
+	const result = h.run("apply", {
 			...deployApply,
 			TEST_APP_COMPANION_EMPTY: "1",
-		}),
-		0,
-	);
-	assert.equal(h.receipt().passed, true);
+		});
+	assert.equal(result, 1);
+	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
 });
 
 test("deployment supplies only the optional evidence held by its protected input", (t) => {
