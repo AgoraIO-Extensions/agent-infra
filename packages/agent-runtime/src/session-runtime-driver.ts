@@ -3400,6 +3400,14 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					this.options.completionStatus(nativeStopReason) !== status
 				)
 					unavailable();
+				appendUnknownOperationFacts(
+					turn,
+					uncertainOperationFacts(turn).filter(
+						(fact) => sandboxLocalToolId(fact) === "TodoWrite",
+					),
+					state,
+					this.options.cursorPrefix,
+				);
 				turn.nativeStopReason = nativeStopReason;
 				if (turn.nativeCheckpoint && !nativeTerminalCheckpoint) unavailable();
 				if (nativeTerminalCheckpoint)

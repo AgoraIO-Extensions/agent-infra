@@ -380,9 +380,17 @@ function projectedNativeToolTemplate(
 		typeof validateRuntimeModelProjectionV4
 	>["standardTemplateBinding"],
 ): WorkerRuntimeHostClientOptionsV1["nativeToolTemplate"] {
-	if (binding.driver === "codex" || binding.driver === "claude")
+	if (
+		(binding.driver === "codex" || binding.driver === "claude") &&
+		binding.templateId === binding.driver &&
+		(binding.transport === undefined || binding.transport === "paseo-sdk-pod")
+	)
 		return binding.driver;
-	if (binding.driver === "pi" && binding.transport === "paseo-sdk-pod")
+	if (
+		binding.templateId === "pi" &&
+		binding.driver === "pi" &&
+		binding.transport === "paseo-sdk-pod"
+	)
 		return "pi";
 	if (
 		binding.driver === "acp" &&

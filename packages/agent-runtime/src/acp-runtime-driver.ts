@@ -318,8 +318,10 @@ export const GenericAcpRuntimeDriver = {
 									event.title === "todowrite" &&
 									event.kind === "other" &&
 									!todoPhases.has(callId)
-								)
+								) {
 									todoPhases.set(callId, "pending");
+									toolNames.set(callId, "TodoWrite");
+								}
 								const observed = todoPhases.get(callId);
 								const nativePhase =
 									event.status === "in_progress"
@@ -377,6 +379,8 @@ export const GenericAcpRuntimeDriver = {
 									});
 									todoPhases.set(callId, nativePhase);
 								}
+								// Pending identifies the native tool but does not prove it started.
+								if (observed !== undefined && !nativePhase) return;
 							}
 							const phase =
 								event.status === "completed"

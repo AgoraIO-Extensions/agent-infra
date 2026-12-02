@@ -3349,11 +3349,17 @@ it.each([
 	["original-opencode", "Read"],
 	["original-opencode-paseo", "Read"],
 	["original-opencode-paseo", "TodoWrite"],
+	["opencode-paseo", "Read", "started"],
+	["opencode-paseo", "Read", "completed"],
+	["original-opencode-paseo", "Read", "started"],
+	["opencode-wrong-driver", "Grep"],
+	["original-opencode-wrong-driver", "Grep"],
 	["foreign-opencode", "TodoWrite"],
 	["claude", "shell"],
 ])(
 	"derives native observation authority from the stored Workload: %s %s",
-	async (template, toolId) => {
+	async (template, toolId, phaseOverride) => {
+		const phase = phaseOverride ?? (toolId === "Read" ? "failed" : "started");
 		const h = harness();
 		try {
 			const record = h.record();
@@ -3362,6 +3368,7 @@ it.each([
 				template.startsWith("original-") ||
 				["foreign-codex", "foreign-opencode"].includes(template);
 			const openCode = template.includes("opencode");
+			const wrongDriver = template.endsWith("wrong-driver");
 			const imageDigest = `sha256:${"a".repeat(64)}`;
 			const source =
 				template === "custom"
@@ -3395,13 +3402,13 @@ it.each([
 					imageDigest,
 					...(openCode
 						? {
-								driver: "acp" as const,
+								driver: wrongDriver ? ("pi" as const) : ("acp" as const),
 								templateId: "opencode",
-								...(template.endsWith("-paseo") && {
+								...((wrongDriver || template.endsWith("-paseo")) && {
 									transport: "paseo-sdk-pod" as const,
 								}),
 							}
-						: { transport: "paseo-sdk-pod" as const }),
+						: { templateId: "codex", transport: "paseo-sdk-pod" as const }),
 				});
 				h.setRecord({ ...record, revokedAt: new Date(now) });
 				Object.assign(h.claim, {
@@ -3434,6 +3441,7 @@ it.each([
 					"opencode-native",
 					"opencode-paseo",
 					"opencode-foreign",
+					"opencode-wrong-driver",
 				].includes(template)
 			) {
 				const modelProjection = sessionSandboxModelProjectionFixture({
@@ -3443,9 +3451,9 @@ it.each([
 					configurationRevision:
 						record.workload.candidate.configuration.revision,
 					imageDigest,
-					driver: openCode ? "acp" : "pi",
+					driver: openCode && !wrongDriver ? "acp" : "pi",
 					templateId: openCode ? "opencode" : "pi",
-					...(openCode && template !== "opencode-paseo"
+					...(openCode && !wrongDriver && template !== "opencode-paseo"
 						? {}
 						: {
 								transport:
@@ -3493,7 +3501,8 @@ it.each([
 					toolId,
 					operationRef: "local",
 					attemptRef: "attempt",
-					phase: "started",
+					phase,
+					...(phase === "failed" && { failureCode: "operation_failed" }),
 					executionBoundary: "sandbox-local",
 				},
 			};
@@ -3517,7 +3526,8 @@ it.each([
 				(["opencode-native", "original-opencode"].includes(template) &&
 					toolId === "TodoWrite") ||
 				(["opencode-paseo", "original-opencode-paseo"].includes(template) &&
-					toolId === "Read")
+					toolId === "Read" &&
+					phase === "failed")
 			)
 				await expect(stream.next()).resolves.toMatchObject({
 					value: { payload: { executionBoundary: "sandbox-local" } },

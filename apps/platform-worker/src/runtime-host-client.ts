@@ -1063,7 +1063,10 @@ function workerRuntimeEvent(
 		) &&
 		!(
 			options.nativeToolTemplate === "opencode-paseo" &&
-			event.payload.toolId === "Read"
+			event.payload.toolId === "Read" &&
+			event.payload.phase === "failed" &&
+			event.payload.startedAt === undefined &&
+			event.payload.durationMs === undefined
 		) &&
 		(options.nativeToolTemplate !== "claude" ||
 			![

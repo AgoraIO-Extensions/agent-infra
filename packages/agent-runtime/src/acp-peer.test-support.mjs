@@ -281,6 +281,22 @@ const connection = new AgentSideConnection(
 					JSON.stringify(permission),
 				);
 			}
+			if (process.env.ACP_TEST_MODE === "interrupted-todo") {
+				for (const [toolCallId, status] of [
+					["pending-todo", "pending"],
+					["running-todo", "in_progress"],
+				])
+					await connection.sessionUpdate({
+						sessionId,
+						update: {
+							sessionUpdate: "tool_call",
+							toolCallId,
+							title: "todowrite",
+							kind: "other",
+							status,
+						},
+					});
+			}
 			if (process.env.ACP_TEST_MODE === "todo-facts") {
 				for (const [toolCallId, status] of [
 					["completed-todo", "pending"],
@@ -573,9 +589,12 @@ const connection = new AgentSideConnection(
 				});
 			}
 			if (
-				["hold", "ignore-cancel", "delayed-cancel"].includes(
-					process.env.ACP_TEST_MODE,
-				)
+				[
+					"hold",
+					"ignore-cancel",
+					"delayed-cancel",
+					"interrupted-todo",
+				].includes(process.env.ACP_TEST_MODE)
 			)
 				return new Promise((resolve) => {
 					finishPrompt = resolve;

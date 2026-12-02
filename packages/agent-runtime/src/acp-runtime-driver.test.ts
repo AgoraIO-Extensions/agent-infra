@@ -407,69 +407,125 @@ async function runAcpResultTurn(
 ) {
 	const path = await mkdtemp(join(tmpdir(), "acp-result-file-"));
 	const writeResult = acpResultWriter();
-	const driver = await GenericAcpRuntimeDriver.open({
-		path,
-		configVersion: "configuration-a",
-		defaultModelOptionId: "primary",
-		defaultReasoningLevel: "high",
-		modelOptions: [
-			{
-				modelOptionId: "primary",
-				nativeModelId: "provider/model",
-				reasoningLevels: ["high"],
-			},
-		],
-		...(options.sandboxReferences ? { sandboxReferences: true } : {}),
-		launch: async () => ({
-			command: process.execPath,
-			args: [
-				fileURLToPath(new URL("./acp-peer.test-support.mjs", import.meta.url)),
-			],
-			env: { ACP_TEST_MODE: mode },
-			...(options.nativeCommandMode
-				? { nativeCommandMode: options.nativeCommandMode }
-				: {}),
-		}),
-	});
-	try {
-		const accepted = await driver.execute(
-			{
-				schemaVersion: 2,
-				kind: "submit-turn",
-				agentId: "agent-a",
-				conversationId: "conversation-a",
-				sessionGeneration: 1,
-				executionId: "execution-a",
-				turnId: "turn-a",
-				operationId: "operation-a",
-				input: { text: "synthetic input", attachments: [] },
-				selection: {
-					schemaVersion: 1,
+	const openDriver = () =>
+		GenericAcpRuntimeDriver.open({
+			path,
+			configVersion: "configuration-a",
+			defaultModelOptionId: "primary",
+			defaultReasoningLevel: "high",
+			modelOptions: [
+				{
 					modelOptionId: "primary",
-					reasoningLevel: "high",
+					nativeModelId: "provider/model",
+					reasoningLevels: ["high"],
 				},
+			],
+			...(options.sandboxReferences ? { sandboxReferences: true } : {}),
+			launch: async () => ({
+				command: process.execPath,
+				args: [
+					fileURLToPath(
+						new URL("./acp-peer.test-support.mjs", import.meta.url),
+					),
+				],
+				env: { ACP_TEST_MODE: mode },
+				...(options.nativeCommandMode
+					? { nativeCommandMode: options.nativeCommandMode }
+					: {}),
+			}),
+		});
+	let driver = await openDriver();
+	try {
+		const command = {
+			schemaVersion: 2 as const,
+			kind: "submit-turn" as const,
+			agentId: "agent-a",
+			conversationId: "conversation-a",
+			sessionGeneration: 1,
+			executionId: "execution-a",
+			turnId: "turn-a",
+			operationId: "operation-a",
+			input: { text: "synthetic input", attachments: [] },
+			selection: {
+				schemaVersion: 1 as const,
+				modelOptionId: "primary",
+				reasoningLevel: "high",
 			},
-			{
-				fileBridge: {
-					readInput: async () => {
-						throw new Error("unused");
-					},
-					writeResult,
-					revalidate: () => {},
+		};
+		const accepted = await driver.execute(command, {
+			fileBridge: {
+				readInput: async () => {
+					throw new Error("unused");
 				},
+				writeResult,
+				revalidate: () => {},
 			},
-		);
+		});
+		const interrupted = mode === "interrupted-todo";
+		if (interrupted) {
+			await vi.waitFor(async () =>
+				expect(
+					await driver.replayEvents(
+						accepted.nativeSessionRef,
+						command.executionId,
+					),
+				).toContainEqual(
+					expect.objectContaining({
+						type: "operation",
+						payload: expect.objectContaining({
+							toolId: "TodoWrite",
+							phase: "started",
+						}),
+					}),
+				),
+			);
+			await driver.execute({
+				schemaVersion: 1,
+				kind: "stop",
+				agentId: command.agentId,
+				conversationId: command.conversationId,
+				sessionGeneration: command.sessionGeneration,
+				executionId: command.executionId,
+				turnId: command.turnId,
+				nativeSessionRef: accepted.nativeSessionRef,
+				operationId: "stop-todo",
+			});
+		}
 		await vi.waitFor(
 			async () =>
 				expect(
 					await driver.getStatus(accepted.nativeSessionRef, "execution-a"),
-				).toBe("completed"),
+				).toBe(interrupted ? "cancelled" : "completed"),
 			{ timeout: 10_000 },
 		);
 		const events = await driver.replayEvents(
 			accepted.nativeSessionRef,
 			"execution-a",
 		);
+		if (interrupted) {
+			const count = async () =>
+				JSON.parse(
+					await readFile(
+						join(path, accepted.nativeSessionRef, "workspace/session.json"),
+						"utf8",
+					),
+				).count;
+			const before = await count();
+			await driver.close();
+			driver = await openDriver();
+			expect(
+				await driver.getStatus(accepted.nativeSessionRef, command.executionId),
+			).toBe("cancelled");
+			expect(await driver.execute(command)).toEqual(accepted);
+			expect(
+				await driver.replayEvents(
+					accepted.nativeSessionRef,
+					command.executionId,
+				),
+			).toEqual(events);
+			expect(before).toBe(1);
+			expect(await count()).toBe(before);
+		}
 		const state = JSON.parse(
 			await readFile(
 				join(path, accepted.nativeSessionRef, "state.json"),
@@ -2443,5 +2499,35 @@ it.each([false, true])(
 			durationMs: expect.any(Number),
 		});
 		expect(JSON.stringify(operations)).not.toContain("private synthetic task");
+		expect(
+			events.flatMap((event) =>
+				event.type === "tool" && event.payload.name === "TodoWrite"
+					? [event.payload.phase]
+					: [],
+			),
+		).toEqual(["started", "failed", "completed"]);
 	},
 );
+
+it("settles only started TodoWrite observations on native cancel and preserves the original journal", async () => {
+	const { events } = await runAcpResultTurn("interrupted-todo", {
+		nativeCommandMode: "opencode",
+	});
+	const facts = events.flatMap((event) =>
+		event.type === "operation" &&
+		event.payload.kind === "tool" &&
+		event.payload.toolId === "TodoWrite"
+			? [event.payload]
+			: [],
+	);
+	expect(facts.map((fact) => fact.phase)).toEqual(["started", "unknown"]);
+	expect(facts[1]).toMatchObject({
+		executionBoundary: "sandbox-local",
+		operationRef: facts[0]?.operationRef,
+		attemptRef: facts[0]?.attemptRef,
+		startedAt: facts[0]?.startedAt,
+		failureCode: "recovery_unconfirmed",
+	});
+	expect(facts[1]).not.toHaveProperty("finishedAt");
+	expect(facts[1]).not.toHaveProperty("durationMs");
+});
