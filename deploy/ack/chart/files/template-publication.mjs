@@ -51,6 +51,58 @@ export function createApiPublicationConfiguration(file = mountedFile) {
 	};
 }
 
+function matchesCatalog(binding, target) {
+	return (
+		binding.templateId === target.templateId &&
+		binding.catalogRevision === target.catalogRevision &&
+		binding.targetImageDigest === target.targetImageDigest &&
+		binding.deploymentRef === target.deploymentRef
+	);
+}
+
+export function createTemplatePublicationImageAuthorization(catalog, file = mountedFile) {
+	return async (input, { registry, templates } = {}) => {
+		if (!input.subjectRef.startsWith("template-publication:")) return null;
+		const denied = { status: "rejected" };
+		if (
+			input.usage !== "standard-template" ||
+			!registry?.admissionPolicyRef ||
+			input.admissionPolicyRef !== registry.admissionPolicyRef ||
+			!Array.isArray(templates) ||
+			!input.imageReference.endsWith(`@${input.immutableDigest}`)
+		) return denied;
+
+		// The publication route authenticates the subject and checks the active lease.
+		const matches = catalog.filter((target) =>
+			target.targetImageDigest === input.immutableDigest &&
+			templates.some((template) =>
+				template.templateId === target.templateId &&
+				template.configurationRevision === target.catalogRevision &&
+				template.imageDigest === target.targetImageDigest &&
+				template.imageReference === input.imageReference
+			)
+		);
+		if (matches.length !== 1) return denied;
+		const [target] = matches;
+		try {
+			const { binding } = await loadRecord(target.publicationId, file);
+			const now = new Date();
+			if (
+				!matchesCatalog(binding, target) ||
+				input.subjectRef !== `template-publication:${binding.servicePrincipalRef}` ||
+				!(Date.parse(binding.expiresAt) > now.getTime())
+			) return denied;
+			return {
+				status: "admitted",
+				decisionRef: binding.authorizationRevision,
+				evaluatedAt: now.toISOString(),
+			};
+		} catch {
+			return denied;
+		}
+	};
+}
+
 // A deployment's private CA is trusted only for its publication origin.
 export async function publicationFetch(origin, caFile = process.env.PLATFORM_PUBLICATION_CA_FILE) {
 	if (!caFile) return undefined;
@@ -71,8 +123,7 @@ export async function createWorkerPublicationConfiguration(origin, catalog, file
 		// The Worker may retain many older digests. Only this Helm revision's adopted target can report ready.
 		async function currentKey() {
 			const row = await loadRecord(publicationId, file);
-			if (row.binding.templateId !== templateId || row.binding.catalogRevision !== catalogRevision ||
-				row.binding.targetImageDigest !== targetImageDigest || row.binding.deploymentRef !== deploymentRef) invalid();
+			if (!matchesCatalog(row.binding, target)) invalid();
 			return row.material;
 		}
 		await currentKey();
