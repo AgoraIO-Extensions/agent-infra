@@ -17,12 +17,9 @@ Agent Runtime 或 Connection 的运行职责。
   Blocker Reconciler 和 Workflow Outcome 通知/自动重开 Issue 链路均退役。
 - 本地验证、受控 fixture 与真实外部验收分别记录；未执行、失败或跳过不能描述为完成。
 
-需要从 Roadmap 或 Map 选择一组可执行 frontier 时，可显式调用仓库级
-[`gen-goal-with-roadmap`](../../.agents/skills/gen-goal-with-roadmap/SKILL.md)。该 Skill 只读发现并冻结
-snapshot，生成一个 Coordinator Goal；它不创建 Goal、不修改 Issue/Project、不启动执行，也不绑定个人通知流程。
-生成的 snapshot 可交给本地协调执行入口继续处理，GitHub Issue、依赖、PR、CI 和 Project 仍是事实源。
-已授权范围的多 writer 分派、交接与恢复可使用
-[`coordinate-development`](../../.agents/skills/coordinate-development/SKILL.md)，本地记录不替代权威状态或人工门禁。
+本地开发可使用仓库定义的 Codex Agent（实现、评审、发布、验收），定义与派单规则见
+[`AGENTS.md`](../../AGENTS.md#codex-agents) 和 [ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md)。
+GitHub Issue、依赖、PR、CI 和 Project 仍是事实源；本地记录不替代权威状态或人工门禁。
 
 ## 3. 需求与文档依据
 
@@ -92,8 +89,10 @@ required、skipped 和 reason；跳过不等于通过。开发、重试和修复
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
-任何例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为不能改变本仓库的人工监督和
-Issue → 实现与验证 → PR 流程。
+例外是仓库 `.codex/agents/` 定义的四个 Codex Agent：它们由人发起的主会话派出，按
+[ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 只登记
+GitHub 原生 auto-merge，不直接合入。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
+不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
 
@@ -176,7 +175,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   `Automated Review Coverage` required context，不把失败改写为成功；CI、Issue Gate 和
   required conversation resolution 保持原样，人工 Approve 不是合并条件。
 - PR-Agent 不 Approve、不 Merge、不修改 branch/label，也不解决自己的线程。PR-Agent
-  原生评论由人工处理，不接入自定义 repair 或 Workflow Outcome 通知。
+  原生讨论由评审 Agent 逐条处理：值得改的退回实现，不改的回复理由后标为已解决；其他作者的讨论
+  留给人处理。不接入自定义 repair 或 Workflow Outcome 通知。
 - 迁移时移除旧 required context 并回读剩余 Check 的 App 绑定。工作流替换合入后，用默认分支
   重新启用 `pr-agent-review.yml`，再使用后续测试 PR 核验自动 Review/Suggestions 和两个评论命令。实现 PR 的静态检查不替代
   hosted 发布证据。
