@@ -243,9 +243,20 @@ test("reruns, grouped failures and missing required checks", () => {
 		now,
 	);
 	assert.equal(two.blockers.length, 1);
+	assert.match(two.blockers[0].detail, /^1 个检查未通过：PR Gate（FAILURE）/);
+	const cancelled = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				check("Enroll PR in auto-merge", "COMPLETED", "CANCELLED"),
+				check("PR Gate", "COMPLETED", "CANCELLED"),
+			]),
+		},
+		now,
+	);
 	assert.match(
-		two.blockers[0].detail,
-		/2 个检查未通过：CI（CANCELLED）、PR Gate（FAILURE）/,
+		cancelled.blockers[0].detail,
+		/^1 个检查未通过：PR Gate（CANCELLED）/,
 	);
 	const missing = diagnose(
 		{
@@ -257,4 +268,26 @@ test("reruns, grouped failures and missing required checks", () => {
 		now,
 	);
 	assert.deepEqual(kinds(missing), ["required-missing:implementer"]);
+	const run = (name, status, conclusion, databaseId, createdAt) => ({
+		...check(name, status, conclusion, createdAt),
+		checkSuite: {
+			workflowRun: {
+				databaseId,
+				createdAt,
+				workflow: { id: "W_ci", name: "CI" },
+			},
+		},
+	});
+	const restarted = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				run("CI", "COMPLETED", "CANCELLED", 1, "2026-12-02T04:50:00Z"),
+				run("PR Gate", "COMPLETED", "FAILURE", 1, "2026-12-02T04:50:00Z"),
+				run("Backend tests", "QUEUED", null, 2, "2026-12-02T04:58:00Z"),
+			]),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(restarted), ["checks-running:github"]);
 });
