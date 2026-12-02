@@ -36,7 +36,7 @@ function fixture({ declared = false, rollback = true } = {}) {
 	const config = declared
 		? `${originalConfig.slice(0, -2) + listener}}\n`
 		: originalConfig;
-	const apiPort = { name: "publication-deploy", containerPort: 8444 };
+	const apiPort = { name: "pub-deploy", containerPort: 8444 };
 	const servicePort = {
 		name: "deploy-https",
 		port: 4443,

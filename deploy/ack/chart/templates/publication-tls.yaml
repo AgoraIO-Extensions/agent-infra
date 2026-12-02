@@ -16,7 +16,7 @@ spec:
   ports:
     - {name: https, port: 443, targetPort: publication-tls}
     {{- if $p.clusterTLS.deployerPort }}
-    - {name: deploy-https, port: 4443, targetPort: publication-deploy}
+    - {name: deploy-https, port: 4443, targetPort: pub-deploy}
     {{- end }}
 ---
 apiVersion: v1

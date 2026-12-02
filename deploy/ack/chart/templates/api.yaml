@@ -226,7 +226,7 @@ spec:
           ports:
             - {name: publication-tls, containerPort: 8443}
             {{- if .Values.automaticTemplatePublication.clusterTLS.deployerPort }}
-            - {name: publication-deploy, containerPort: 8444}
+            - {name: pub-deploy, containerPort: 8444}
             {{- end }}
           readinessProbe: {tcpSocket: {port: publication-tls}}
           resources: {requests: {cpu: 5m, memory: 8Mi}, limits: {cpu: 100m, memory: 32Mi}}

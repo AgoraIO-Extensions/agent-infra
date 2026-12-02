@@ -920,7 +920,7 @@ test("the deployment listener shares the Service and rejects Worker operations",
 	);
 	assert.deepEqual(svc.spec.ports, [
 		{ name: "https", port: 443, targetPort: "publication-tls" },
-		{ name: "deploy-https", port: 4443, targetPort: "publication-deploy" },
+		{ name: "deploy-https", port: 4443, targetPort: "pub-deploy" },
 	]);
 	const proxy = docs.find(
 		(doc) =>
