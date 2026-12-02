@@ -31,6 +31,22 @@ export type RuntimeConnectionConsumerSnapshotsByAgentV1 = Readonly<
 	Record<string, string | null>
 >;
 
+/** Confirmed absence disables Connection, not the ordinary Agent Host. */
+export function runtimeConnectionUnconfiguredForAgentV1(
+	snapshots: RuntimeConnectionConsumerSnapshotsByAgentV1 | undefined,
+	installations: Readonly<Record<string, string | null>> | undefined,
+	agentId: string,
+	oauthPublication: boolean | undefined,
+): boolean {
+	return (
+		snapshots !== undefined &&
+		installations !== undefined &&
+		!Object.hasOwn(snapshots, agentId) &&
+		!Object.hasOwn(installations, agentId) &&
+		oauthPublication !== true
+	);
+}
+
 export function runtimeConnectionConsumerSnapshotForAgentV1(
 	snapshot: string | null | undefined,
 	byAgent: RuntimeConnectionConsumerSnapshotsByAgentV1 | undefined,

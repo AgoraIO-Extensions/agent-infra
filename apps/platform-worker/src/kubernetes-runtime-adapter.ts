@@ -52,6 +52,7 @@ import {
 	runtimeConnectionConsumerSnapshotForAgentV1,
 	runtimeConnectionInstallationOAuthPublicationForAgentV1,
 	runtimeConnectionInstallationRevisionForAgentV1,
+	runtimeConnectionUnconfiguredForAgentV1,
 } from "./connection-consumer-projection.js";
 import {
 	type WorkerKubernetesClientV1,
@@ -1631,6 +1632,16 @@ export function createKubernetesRuntimeAdapterV1(options: {
 				throw new WorkloadKubernetesError("policy");
 			if (
 				value.replicas !== 0 &&
+				!runtimeConnectionUnconfiguredForAgentV1(
+					policy.connectionConsumerSnapshotsByAgent,
+					policy.connectionInstallationRevisionsByAgent,
+					value.agentId,
+					runtimeConnectionInstallationOAuthPublicationForAgentV1(
+						policy.connectionInstallationOAuthPublication,
+						policy.connectionInstallationOAuthPublicationsByAgent,
+						value.agentId,
+					),
+				) &&
 				(runtimeConnectionConsumerSnapshotForAgentV1(
 					policy.connectionConsumerSnapshot,
 					policy.connectionConsumerSnapshotsByAgent,

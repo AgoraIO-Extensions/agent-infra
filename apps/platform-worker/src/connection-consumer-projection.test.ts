@@ -1,5 +1,9 @@
 import { connectionConsumerProfileFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
-import type { V1Pod, V1StatefulSet } from "@kubernetes/client-node";
+import type {
+	V1PersistentVolumeClaim,
+	V1Pod,
+	V1StatefulSet,
+} from "@kubernetes/client-node";
 import { describe, expect, it, vi } from "vitest";
 import {
 	createRuntimeConnectionConsumerSnapshotV1,
@@ -21,6 +25,10 @@ import {
 	workloadTestPolicy,
 } from "./kubernetes.fixture.js";
 import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
+import {
+	sessionSandboxModelProjectionFixture,
+	sessionSandboxRuntimeAuthFixture,
+} from "./test-support/session-sandbox-v4.js";
 
 function source() {
 	const profile = {
@@ -398,9 +406,267 @@ describe("runtime Connection snapshot projection", () => {
 			).toBe(agent === "agent-a");
 			expect(await adapter.observe(desired, identity)).toBe("healthy");
 		}
+		const unconfigured = workloadDesiredFixture(1, "agent-c");
+		await adapter.apply(unconfigured);
+		const plain = await api.client.read<V1StatefulSet>(
+			"StatefulSet",
+			unconfigured.service.name,
+		);
+		expect(
+			plain?.spec?.template.metadata?.annotations?.[
+				runtimeConnectionConsumerAnnotation
+			],
+		).toBeUndefined();
+	});
+
+	it("starts a normal Host after an empty registration read without borrowing a shared binding", async () => {
+		const api = fakeKubernetesApi();
+		const adapter = createKubernetesRuntimeAdapterV1({
+			client: api.client,
+			policy: {
+				...workloadTestPolicy,
+				connectionConsumerSnapshot: snapshot(),
+				connectionInstallationRevision: '["shared-supply","r1"]',
+				connectionConsumerSnapshotsByAgent: {},
+				connectionInstallationRevisionsByAgent: {},
+			},
+			probe: async () => true,
+		});
+		const desired = workloadDesiredFixture();
+		const identity = await adapter.apply(desired);
+		if (!identity || identity === "pending") throw Error("Missing workload");
+		const workload = await api.client.read<V1StatefulSet>(
+			"StatefulSet",
+			desired.service.name,
+		);
+		expect(
+			workload?.spec?.template.metadata?.annotations?.[
+				runtimeConnectionConsumerAnnotation
+			],
+		).toBeUndefined();
+		expect(
+			workload?.spec?.template.spec?.containers[0]?.env?.filter((entry) =>
+				entry.name.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_"),
+			),
+		).toEqual([]);
+		expect(
+			workload?.spec?.template.spec?.volumes?.some(
+				(volume) => volume.name === "connection-consumer",
+			),
+		).toBe(false);
+		expect(await adapter.observe(desired, identity)).toBe("healthy");
+	});
+
+	it("normally restarts a retained Claude Host into ECI with the same PVC and no Connection registration", async () => {
+		const api = fakeKubernetesApi();
+		const original = workloadDesiredFixture(1, "agent-a", "internal-only");
+		const modelProjection = sessionSandboxModelProjectionFixture({
+			agentId: original.agentId,
+			configurationRevision: original.configRevision,
+			imageDigest: original.imageDigest,
+			driver: "claude",
+		});
+		const options = {
+			client: api.client,
+			policy: {
+				...workloadTestPolicy,
+				runtimeAuth: sessionSandboxRuntimeAuthFixture,
+			},
+			modelProjection,
+			probe: async () => true,
+		};
+		const initial =
+			await createKubernetesRuntimeAdapterV1(options).apply(original);
+		if (!initial || initial === "pending") throw Error("Missing original Host");
+		const pvc = await api.client.read<V1PersistentVolumeClaim>(
+			"PersistentVolumeClaim",
+			original.persistentVolume.name,
+		);
+		const adapter = createKubernetesRuntimeAdapterV1({
+			...options,
+			policy: {
+				...options.policy,
+				agentWorkloadPlacement: {
+					compute: "eci",
+					architecture: "amd64",
+					legacyUnplaced: "retain-until-lifecycle",
+				},
+				connectionConsumerSnapshotsByAgent: {},
+				connectionInstallationRevisionsByAgent: {},
+			},
+		});
+		const restart = {
+			...original,
+			workloadRevision: 2,
+			fence: 2,
+			expectedWorkload: {
+				state: "present",
+				workloadUid: initial.uid,
+				workloadGeneration: initial.generation,
+			},
+		};
+		expect(await adapter.apply(restart)).toBe("pending");
+		const identity = await adapter.apply(restart);
+		if (!identity || identity === "pending") throw Error("Restart incomplete");
+		expect(identity.uid).toBe(initial.uid);
+		expect(identity.generation).toBeGreaterThan(initial.generation);
+		const current = await api.client.read<V1StatefulSet>(
+			"StatefulSet",
+			original.service.name,
+		);
+		expect(current?.spec?.template.spec?.nodeSelector).toMatchObject({
+			"kubernetes.io/arch": "amd64",
+			type: "virtual-kubelet",
+		});
+		expect(
+			current?.spec?.template.spec?.containers[0]?.env?.filter((entry) =>
+				entry.name.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_"),
+			),
+		).toEqual([]);
+		expect(
+			(
+				await api.client.read<V1PersistentVolumeClaim>(
+					"PersistentVolumeClaim",
+					original.persistentVolume.name,
+				)
+			)?.metadata?.uid,
+		).toBe(pvc?.metadata?.uid);
+	});
+
+	it.each<{
+		name: string;
+		snapshots: Readonly<Record<string, string | null>> | undefined;
+		installations: Readonly<Record<string, string | null>> | undefined;
+		shared?: string | null;
+		publication?: boolean;
+	}>([
+		{
+			name: "explicitly invalid registration",
+			snapshots: { "agent-a": null },
+			installations: { "agent-a": null },
+		},
+		{
+			name: "missing installation",
+			snapshots: { "agent-a": snapshot() },
+			installations: {},
+		},
+		{
+			name: "missing Consumer",
+			snapshots: {},
+			installations: { "agent-a": '["supply-a","r1"]' },
+		},
+		{
+			name: "failed source read",
+			snapshots: undefined,
+			installations: undefined,
+			shared: null,
+		},
+		{
+			name: "only one authoritative source",
+			snapshots: {},
+			installations: undefined,
+		},
+		{
+			name: "OAuth publication without registration",
+			snapshots: {},
+			installations: {},
+			publication: true,
+		},
+	])(
+		"rejects $name before creating a Host or any Connection material",
+		async ({ snapshots, installations, shared, publication }) => {
+			const api = fakeKubernetesApi();
+			const create = vi.spyOn(api.client, "create");
+			const replace = vi.spyOn(api.client, "replace");
+			const remove = vi.spyOn(api.client, "delete");
+			await expect(async () => {
+				const adapter = createKubernetesRuntimeAdapterV1({
+					client: api.client,
+					policy: {
+						...workloadTestPolicy,
+						connectionConsumerSnapshot: shared,
+						connectionConsumerSnapshotsByAgent: snapshots,
+						connectionInstallationRevisionsByAgent: installations,
+						connectionInstallationOAuthPublication: publication,
+					},
+					probe: async () => true,
+				});
+				await adapter.apply(workloadDesiredFixture());
+			}).rejects.toThrow();
+			expect(create).not.toHaveBeenCalled();
+			expect(replace).not.toHaveBeenCalled();
+			expect(remove).not.toHaveBeenCalled();
+		},
+	);
+
+	it("rejects an invalid existing binding and removes a withdrawn projection on normal restart", async () => {
+		const api = fakeKubernetesApi();
+		const desired = workloadDesiredFixture();
+		const configured = {
+			...workloadTestPolicy,
+			connectionConsumerSnapshotsByAgent: { "agent-a": snapshot() },
+			connectionInstallationRevisionsByAgent: {
+				"agent-a": '["supply-a","r1"]',
+			},
+		};
+		const create = (policy: typeof workloadTestPolicy) =>
+			createKubernetesRuntimeAdapterV1({
+				client: api.client,
+				policy,
+				probe: async () => true,
+			});
+		const initial = await create(configured).apply(desired);
+		if (!initial || initial === "pending") throw Error("Missing original Host");
+		const original = await api.client.read<V1StatefulSet>(
+			"StatefulSet",
+			desired.service.name,
+		);
+		expect(
+			original?.spec?.template.metadata?.annotations?.[
+				runtimeConnectionConsumerAnnotation
+			],
+		).toBe(snapshot());
+		const replace = vi.spyOn(api.client, "replace");
 		await expect(
-			adapter.apply(workloadDesiredFixture(1, "agent-c")),
+			create({
+				...configured,
+				connectionConsumerSnapshotsByAgent: { "agent-a": null },
+			}).apply(desired),
 		).rejects.toThrow();
+		expect(replace).not.toHaveBeenCalled();
+		const empty = create({
+			...configured,
+			connectionConsumerSnapshotsByAgent: {},
+			connectionInstallationRevisionsByAgent: {},
+		});
+		const restart = { ...desired, workloadRevision: 2, fence: 2 };
+		expect(await empty.apply(restart)).toBe("pending");
+		await empty.apply(restart);
+		const current = await api.client.read<V1StatefulSet>(
+			"StatefulSet",
+			desired.service.name,
+		);
+		expect(current?.metadata?.uid).toBe(initial.uid);
+		expect(
+			current?.spec?.template.metadata?.annotations?.[
+				runtimeConnectionConsumerAnnotation
+			],
+		).toBeUndefined();
+		expect(
+			current?.spec?.template.spec?.containers[0]?.env?.some((entry) =>
+				entry.name.startsWith("AGENT_INFRA_RUNTIME_CONNECTION_"),
+			),
+		).toBe(false);
+		expect(
+			current?.spec?.template.spec?.volumes?.some(
+				(volume) => volume.name === "connection-consumer",
+			),
+		).toBe(false);
+		expect(
+			current?.spec?.template.spec?.containers[0]?.volumeMounts?.some(
+				(mount) => mount.name === "connection-consumer",
+			),
+		).toBe(false);
 	});
 
 	it("requires a complete installation for explicit publication and does not inherit missing per-Agent approval", () => {
