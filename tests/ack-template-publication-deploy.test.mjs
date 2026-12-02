@@ -5,7 +5,7 @@ import {
 	publicationPhaseRequest,
 	publicationPlan,
 	runPublicationPhase,
-} from "../deploy/ack/template-publication-deploy.mjs";
+} from "../deploy/ack/template-publication-deploy.ts";
 
 const hash = (c) => `sha256:${c.repeat(64)}`;
 function values(changes = {}, publicationIds = {}) {
@@ -671,4 +671,114 @@ test("a different mounted predecessor, scope, validation, operator list or deadl
 		calls.map(([_method, key]) => key),
 		["pi-2"],
 	);
+});
+
+test("rereads every predecessor page before retrying after Worker readiness", async () => {
+	const plan = publicationPlan(...successorValues());
+	let posts = 0;
+	const { request, calls } = protectedPhase((method, key, cursor) => {
+		if (key === "pi-1") return Response.json(cursor ? lastPage : firstPage);
+		if (method === "GET") return Response.json(newStatus("prepared"));
+		if (++posts === 1)
+			return new Response(null, {
+				status: 409,
+				headers: { "retry-after": "5" },
+			});
+		return Response.json(newStatus("active"), { status: 202 });
+	});
+	await runPublicationPhase("activate", plan, request, async () => {});
+	assert.deepEqual(
+		calls.map(([method, key]) => [method, key]),
+		[
+			["GET", "pi-2"],
+			["GET", "pi-1"],
+			["GET", "pi-1"],
+			["POST", "pi-2"],
+			["GET", "pi-2"],
+			["GET", "pi-1"],
+			["GET", "pi-1"],
+			["POST", "pi-2"],
+		],
+	);
+});
+
+test("a revoked predecessor, unknown target or changed later page blocks a new POST after waiting or resuming", async () => {
+	const [previous, next] = successorValues();
+	const transitions = [
+		[
+			"revoked",
+			() => new Response(null, { status: 403 }),
+			/protected API refused/,
+		],
+		[
+			"unknown",
+			() =>
+				Response.json({
+					...firstPage,
+					counts: { ...rejectedCounts, unknown: 1 },
+				}),
+			/pre-commit/,
+		],
+		[
+			"changed target on the last page",
+			(cursor) =>
+				Response.json(
+					cursor
+						? {
+								...lastPage,
+								targets: [
+									{ ...lastPage.targets[0], errorCode: "stale_revision" },
+								],
+							}
+						: firstPage,
+				),
+			/pre-commit/,
+		],
+	];
+	for (const [name, changedResponse, expected] of transitions) {
+		for (const attempt of ["worker wait", "unknown response"]) {
+			let posts = 0;
+			let changed = false;
+			const { request } = protectedPhase((method, key, cursor) => {
+				if (key === "pi-1")
+					return changed
+						? changedResponse(cursor)
+						: Response.json(cursor ? lastPage : firstPage);
+				if (method === "GET") return Response.json(newStatus("prepared"));
+				posts++;
+				if (attempt === "worker wait") {
+					return new Response(null, {
+						status: 409,
+						headers: { "retry-after": "5" },
+					});
+				}
+				throw new Error("lost response");
+			});
+			const plan = publicationPlan(previous, next);
+			const resume = publicationPlan(next, next);
+			if (attempt === "unknown response") {
+				await assert.rejects(
+					runPublicationPhase("activate", plan, request),
+					/resume the same publication/,
+				);
+				changed = true;
+				await assert.rejects(
+					runPublicationPhase("activate", resume, request),
+					expected,
+					name,
+				);
+			} else {
+				await assert.rejects(
+					runPublicationPhase("activate", plan, request, async () => {
+						changed = true;
+						// Bound the red test if the second POST escapes the proof.
+						assert.equal(posts, 1, name);
+					}),
+					expected,
+					name,
+				);
+			}
+			assert.equal(posts, 1, name);
+		}
+	}
 });

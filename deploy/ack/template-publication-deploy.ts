@@ -3,17 +3,112 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import type {
+	TemplatePublicationBindingV1,
+	TemplatePublicationStatusV1,
+} from "../../packages/contracts/src/pilot/template-publication.ts";
+import type { TemplatePublicationServiceKeyV1 } from "../../packages/platform-core/src/template-publication-service.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const templateIds = ["claude", "codex", "opencode", "pi"];
+const templateIds = ["claude", "codex", "opencode", "pi"] as const;
+type TemplateId = (typeof templateIds)[number];
+type PublicationIds = Partial<Record<TemplateId, string>>;
+type PublicationPolicy = {
+	enabled: boolean;
+	origin?: string;
+	secretRef?: { name: string; key: string };
+	publicationIds?: PublicationIds;
+	bootstrapPrepareIds?: PublicationIds;
+	successorOf?: PublicationIds;
+};
+type HelmValues = {
+	automaticTemplatePublication?: PublicationPolicy;
+	configuration?: { api?: Record<string, string> };
+	deploymentRelease?: {
+		version?: string;
+		manifests?: {
+			"templates-amd64"?: {
+				images?: Partial<Record<TemplateId, { digest: string }>>;
+			};
+		};
+	};
+	imageCaches?: { images?: string[] };
+};
+type ValidationReceipt = {
+	schemaVersion?: number;
+	candidate?: {
+		templateId: string;
+		imageDigest: string;
+		configurationRevision: string;
+	};
+	adoption?: { target?: { installationId: string } };
+};
+type PublicationPlanItem = {
+	templateId: TemplateId;
+	publicationId: string;
+	imageDigest: string;
+	catalogRevision: string;
+	deploymentRef: string;
+	origin?: string;
+	change?: boolean;
+	retiring?: boolean;
+	successorOf?: string;
+	expectedPreviousPublicationId?: string;
+	replacing?: boolean;
+};
+type PublicationCommand =
+	| "status"
+	| "prepared-status"
+	| "predecessor-status"
+	| "activate";
+type PublicationSummary = Pick<
+	TemplatePublicationStatusV1,
+	"publicationId" | "status" | "counts"
+>;
+type PublicationPhaseResult =
+	| PublicationSummary
+	| TemplatePublicationStatusV1
+	| { waitingForWorker: true };
+type PhaseRequest = (
+	command: PublicationCommand,
+	item: PublicationPlanItem,
+	cursor?: string | null,
+) => Promise<PublicationPhaseResult>;
+type CurrentKey = () => Promise<TemplatePublicationServiceKeyV1>;
+type PublicationAuthentication = {
+	currentKey: (id: string) => Promise<TemplatePublicationServiceKeyV1>;
+	completedStatusReader?: (
+		id: string,
+	) => Promise<{ material: TemplatePublicationServiceKeyV1 }>;
+};
+type PublicationTransport = {
+	request: (request: Request) => Promise<Response>;
+};
+type PublicationPhaseOptions = {
+	config: {
+		loadBinding: (id: string) => Promise<TemplatePublicationBindingV1>;
+		serviceAuthentication: PublicationAuthentication;
+	};
+	publicationFetch?: (origin: URL) => Promise<typeof fetch | undefined>;
+	createTransport: (options: {
+		currentKey: CurrentKey;
+		fetch?: typeof fetch;
+	}) => PublicationTransport;
+	parseStatus: (value: unknown) => TemplatePublicationStatusV1;
+};
 const publicationIdPattern = /^(?!\.{1,2}$)[A-Za-z0-9._~-]{1,128}$/u;
 const cursorPattern = /^target-[a-f0-9]{64}$/u;
 
-function catalog(values, templateId, expectedDigest) {
+function catalog(
+	values: HelmValues,
+	templateId: TemplateId,
+	expectedDigest?: string | null,
+) {
 	const raw =
 		values.configuration?.api?.[`template-validation-${templateId}.json`];
-	const validation =
-		raw && JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+	const validation: ValidationReceipt | undefined = raw
+		? JSON.parse(Buffer.from(raw, "base64").toString("utf8"))
+		: undefined;
 	const candidate = validation?.candidate;
 	const deploymentRef = validation?.adoption?.target?.installationId;
 	if (
@@ -34,7 +129,7 @@ function catalog(values, templateId, expectedDigest) {
 
 // The executor persists the immutable catalog. Pre-executor Helm revisions
 // kept the four current refs in imageCaches.images; retained refs are in groups.
-function officialDigest(values, templateId) {
+function officialDigest(values: HelmValues, templateId: TemplateId) {
 	let digest;
 	if (values.deploymentRelease) {
 		digest =
@@ -55,12 +150,16 @@ function officialDigest(values, templateId) {
 	} else {
 		return null;
 	}
-	if (!/^sha256:[0-9a-f]{64}$/u.test(digest))
+	if (!digest || !/^sha256:[0-9a-f]{64}$/u.test(digest))
 		throw new Error(`cannot establish official catalog for ${templateId}`);
 	return digest;
 }
 
-export function publicationPlan(current, target, rollback = false) {
+export function publicationPlan(
+	current: HelmValues | null,
+	target: HelmValues,
+	rollback = false,
+): PublicationPlanItem[] {
 	const before = current?.automaticTemplatePublication;
 	const after = target.automaticTemplatePublication;
 	const previousIds = before?.publicationIds ?? {};
@@ -71,8 +170,8 @@ export function publicationPlan(current, target, rollback = false) {
 	if (
 		Object.entries(successors).some(
 			([templateId, predecessor]) =>
-				!templateIds.includes(templateId) ||
-				!ids[templateId] ||
+				!templateIds.some((id) => id === templateId) ||
+				!Object.hasOwn(ids, templateId) ||
 				!publicationIdPattern.test(predecessor) ||
 				Object.values(ids).includes(predecessor),
 		)
@@ -82,7 +181,7 @@ export function publicationPlan(current, target, rollback = false) {
 		new Set(Object.values(ids)).size !== Object.keys(ids).length ||
 		Object.entries(ids).some(
 			([key, id]) =>
-				!templateIds.includes(key) || !publicationIdPattern.test(id),
+				!templateIds.some((id) => id === key) || !publicationIdPattern.test(id),
 		)
 	)
 		throw new Error("invalid catalog publication IDs");
@@ -162,7 +261,7 @@ export function publicationPlan(current, target, rollback = false) {
 				templateId,
 				publicationId: id,
 				...adopted,
-				origin: after.origin,
+				origin: after?.origin,
 				change,
 				...(successorOf
 					? {
@@ -179,7 +278,7 @@ export function publicationPlan(current, target, rollback = false) {
 				templateId,
 				publicationId: previousId,
 				...catalog(current, templateId, oldDigest),
-				origin: before.origin,
+				origin: before?.origin,
 				retiring: true,
 			});
 	}
@@ -188,16 +287,20 @@ export function publicationPlan(current, target, rollback = false) {
 
 const started = new Set(["active", "partial", "completed"]);
 
-async function verifyPredecessor(item, request) {
+async function verifyPredecessor(
+	item: PublicationPlanItem,
+	request: PhaseRequest,
+) {
 	const invalid = () =>
 		new Error(
 			`${item.successorOf} lacks complete pre-commit not_admitted evidence`,
 		);
-	const agents = new Set();
-	let expectedCount;
-	let cursor = null;
+	const agents = new Set<string>();
+	let expectedCount: number | undefined;
+	let cursor: string | null = null;
 	do {
 		const result = await request("predecessor-status", item, cursor);
+		if (!("targets" in result)) throw invalid();
 		const { counts, targets, nextCursor } = result;
 		// The Store sets partial only after the discovery pass finds no missing Agent.
 		if (
@@ -236,17 +339,30 @@ async function verifyPredecessor(item, request) {
 		cursor = nextCursor;
 	} while (cursor !== null);
 }
-export async function runPublicationPhase(phase, plan, request, wait = sleep) {
+function requireStatus(result: PublicationPhaseResult): PublicationSummary {
+	if ("waitingForWorker" in result)
+		throw new Error("publication status missing");
+	return result;
+}
+
+export async function runPublicationPhase(
+	phase: string,
+	plan: PublicationPlanItem[],
+	request: PhaseRequest,
+	wait: (milliseconds: number) => Promise<unknown> = sleep,
+) {
 	if (!["check", "activate", "status"].includes(phase))
 		throw new Error("invalid publication phase");
 	const results = [];
 	for (const item of plan) {
 		if (item.retiring && phase === "activate") continue;
-		let result = await request(
-			phase === "check" && (item.change || item.replacing)
-				? "prepared-status"
-				: "status",
-			item,
+		let result = requireStatus(
+			await request(
+				phase === "check" && (item.change || item.replacing)
+					? "prepared-status"
+					: "status",
+				item,
+			),
 		);
 		if (phase === "status") {
 			results.push(result);
@@ -263,7 +379,7 @@ export async function runPublicationPhase(phase, plan, request, wait = sleep) {
 			throw new Error(
 				`${item.publicationId} must be prepared before the catalog switch (status ${result.status})`,
 			);
-		if (item.successorOf && result.status === "prepared")
+		if (phase === "check" && item.successorOf && result.status === "prepared")
 			await verifyPredecessor(item, request);
 		if (
 			item.successorOf &&
@@ -278,19 +394,24 @@ export async function runPublicationPhase(phase, plan, request, wait = sleep) {
 			// If a write was accepted but the reply disappeared, read the persisted
 			// record under the original ID. A future resume uses exactly this ID too.
 			for (let waits = 0; result.status === "prepared"; waits++) {
+				if (item.successorOf) await verifyPredecessor(item, request);
+				let activation: PublicationPhaseResult;
 				try {
-					result = await request("activate", item);
+					activation = await request("activate", item);
 				} catch {
-					result = await request("status", item);
+					result = requireStatus(await request("status", item));
 					break;
 				}
-				if (!result.waitingForWorker) break;
+				if (!("waitingForWorker" in activation)) {
+					result = activation;
+					break;
+				}
 				if (waits === 24)
 					throw new Error(
 						`Worker has not adopted ${item.publicationId}; resume the same publication after checking readiness`,
 					);
 				await wait(5000);
-				result = await request("status", item);
+				result = requireStatus(await request("status", item));
 			}
 		}
 		if (
@@ -308,12 +429,14 @@ export async function runPublicationPhase(phase, plan, request, wait = sleep) {
 // The execution key cannot read after expiry. A separately provisioned reader
 // may retrieve only an authenticated completion summary for that same record.
 export async function publicationControlRequest(
-	command,
-	binding,
-	origin,
-	auth,
-	createTransport,
-	cursor = null,
+	command: PublicationCommand,
+	binding: Pick<TemplatePublicationBindingV1, "publicationId" | "expiresAt">,
+	origin: string | URL,
+	auth: PublicationAuthentication,
+	createTransport: (options: {
+		currentKey: CurrentKey;
+	}) => PublicationTransport,
+	cursor: string | null = null,
 ) {
 	const id = binding.publicationId;
 	const read =
@@ -334,7 +457,11 @@ export async function publicationControlRequest(
 		headers.set("x-platform-template-publication-completion", "1");
 	if (!read) headers.set("content-type", "application/json");
 	const currentKey = completedOnly
-		? async () => (await auth.completedStatusReader(id)).material
+		? async () => {
+				if (!auth.completedStatusReader)
+					throw new Error("missing completed status reader");
+				return (await auth.completedStatusReader(id)).material;
+			}
 		: () => auth.currentKey(id);
 	const endpoint = new URL(
 		`/internal/ops/standard-template-releases/${id}/${read ? "status" : "activate"}-automatic`,
@@ -358,7 +485,7 @@ export function publicationPhaseRequest({
 	publicationFetch,
 	createTransport,
 	parseStatus,
-}) {
+}: PublicationPhaseOptions): PhaseRequest {
 	return async (command, item, cursor) => {
 		const successor = await config.loadBinding(item.publicationId);
 		if (
@@ -381,18 +508,20 @@ export function publicationPhaseRequest({
 			if (
 				predecessor.publicationId !== item.successorOf ||
 				successor.expectedPreviousPublicationId !== item.successorOf ||
-				[
-					"schemaVersion",
-					"deploymentRef",
-					"catalogRevision",
-					"templateId",
-					"targetImageDigest",
-					"validationRef",
-					"servicePrincipalRef",
-					"authorizationRevision",
-					"expiresAt",
-					"operatorIds",
-				].some((key) => !isDeepStrictEqual(predecessor[key], successor[key])) ||
+				(
+					[
+						"schemaVersion",
+						"deploymentRef",
+						"catalogRevision",
+						"templateId",
+						"targetImageDigest",
+						"validationRef",
+						"servicePrincipalRef",
+						"authorizationRevision",
+						"expiresAt",
+						"operatorIds",
+					] as const
+				).some((key) => !isDeepStrictEqual(predecessor[key], successor[key])) ||
 				!(Date.parse(predecessor.expiresAt) > Date.now())
 			)
 				throw new Error(
@@ -400,7 +529,7 @@ export function publicationPhaseRequest({
 				);
 			if (command === "predecessor-status") binding = predecessor;
 		}
-		const origin = new URL(item.origin);
+		const origin = new URL(item.origin ?? "");
 		if (
 			origin.protocol !== "https:" ||
 			origin.username ||
@@ -463,7 +592,7 @@ export function publicationPhaseRequest({
 		};
 	};
 }
-export function renderedPolicy(manifest) {
+export function renderedPolicy(manifest: string): PublicationPolicy {
 	const matches = [
 		...manifest.matchAll(
 			/^    agent-infra\.agora\.io\/template-publication-config: "([A-Za-z0-9+/=]+)"$/gmu,
@@ -479,14 +608,28 @@ if (process.argv[1] === "-") {
 	try {
 		const [phase, raw] = process.argv.slice(2);
 		// Sign and parse inside the API container. The host sees only the aggregate.
-		const { createApiPublicationConfiguration, publicationFetch } =
-			await import("/app/deployment/template-publication.mjs");
-		const { createTemplatePublicationServiceTransportV1 } = await import(
-			"@agent-infra/platform-core"
-		);
-		const { TemplatePublicationStatusV1Schema } = await import(
-			"@agent-infra/contracts/pilot"
-		);
+		const configurationModule = "/app/deployment/template-publication.mjs";
+		const coreModule = "@agent-infra/platform-core";
+		const contractsModule = "@agent-infra/contracts/pilot";
+		const {
+			createApiPublicationConfiguration,
+			publicationFetch,
+		}: {
+			createApiPublicationConfiguration: () => PublicationPhaseOptions["config"];
+			publicationFetch?: PublicationPhaseOptions["publicationFetch"];
+		} = await import(configurationModule);
+		const {
+			createTemplatePublicationServiceTransportV1,
+		}: {
+			createTemplatePublicationServiceTransportV1: PublicationPhaseOptions["createTransport"];
+		} = await import(coreModule);
+		const {
+			TemplatePublicationStatusV1Schema,
+		}: {
+			TemplatePublicationStatusV1Schema: {
+				parse: PublicationPhaseOptions["parseStatus"];
+			};
+		} = await import(contractsModule);
 		const request = publicationPhaseRequest({
 			config: createApiPublicationConfiguration(),
 			publicationFetch,
@@ -510,7 +653,11 @@ if (process.argv[1] === "-") {
 		console.log(JSON.stringify(results));
 	} catch (error) {
 		console.error(
-			error instanceof SyntaxError ? "invalid publication plan" : error.message,
+			error instanceof SyntaxError
+				? "invalid publication plan"
+				: error instanceof Error
+					? error.message
+					: "publication phase failed",
 		);
 		process.exitCode = 1;
 	}
@@ -520,36 +667,45 @@ if (process.argv[1] === "-") {
 ) {
 	try {
 		const [source, target, action, argument] = process.argv.slice(2);
-		const read = (filename) => JSON.parse(readFileSync(filename, "utf8"));
+		const read = (filename: string): HelmValues | null =>
+			JSON.parse(readFileSync(filename, "utf8"));
+		if (!source || !target) throw new Error("publication values are required");
 		if (source === "verify-live") {
+			if (!action) throw new Error("publication plan is required");
 			const live = read(target);
+			if (!live) throw new Error("deployed publication values are required");
 			const actual = publicationPlan(live, live);
-			for (const wanted of JSON.parse(action).filter(
-				(item) => !item.retiring,
-			)) {
+			const wantedPlan: PublicationPlanItem[] = JSON.parse(action);
+			for (const wanted of wantedPlan.filter((item) => !item.retiring)) {
 				const same = actual.find(
 					(item) => item.templateId === wanted.templateId,
 				);
 				if (
 					!same ||
-					[
-						"publicationId",
-						"imageDigest",
-						"catalogRevision",
-						"deploymentRef",
-						"origin",
-						"successorOf",
-					].some((key) => same[key] !== wanted[key])
+					(
+						[
+							"publicationId",
+							"imageDigest",
+							"catalogRevision",
+							"deploymentRef",
+							"origin",
+							"successorOf",
+						] as const
+					).some((key) => same[key] !== wanted[key])
 				)
 					throw new Error("deployed catalog differs from prepared publication");
 			}
 			process.exit(0);
 		}
 		const desired = read(target);
-		if (action === "deploy")
+		if (!desired) throw new Error("desired publication values are required");
+		if (action === "deploy") {
+			if (!argument)
+				throw new Error("rendered publication manifest is required");
 			desired.automaticTemplatePublication = renderedPolicy(
 				readFileSync(argument, "utf8"),
 			);
+		}
 		const plan = publicationPlan(read(source), desired, action === "rollback");
 		if (action === "select" && argument) {
 			const selected = plan.find((item) => item.publicationId === argument);
@@ -570,7 +726,9 @@ if (process.argv[1] === "-") {
 		console.error(
 			error instanceof SyntaxError
 				? "cannot parse catalog values"
-				: error.message,
+				: error instanceof Error
+					? error.message
+					: "publication operation failed",
 		);
 		process.exitCode = 1;
 	}
