@@ -4,7 +4,10 @@ import {
 	request as httpsRequest,
 } from "node:https";
 import type { AddressInfo } from "node:net";
-import { createRuntimeExecutionGrantVerifierV2 } from "@agent-infra/agent-runtime";
+import {
+	createRuntimeExecutionGrantVerifierV2,
+	registeredSessionPodToken,
+} from "@agent-infra/agent-runtime";
 import { connectionConsumerProfileFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import type { RuntimeOAuthConfigurationV1 } from "@agent-infra/contracts/runtime";
 import { runtimeOAuthConfigurationRevisionV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
@@ -22,6 +25,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createConversationDispatchUseCaseV1 } from "../../../packages/platform-core/src/conversation-dispatch.js";
 import { runtimeRequest } from "../../../packages/platform-core/src/conversation-dispatch-runtime.js";
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.js";
+import { runtimeServiceVerifier } from "../../agent-runtime-host/src/app.js";
 import { createRuntimeOAuthGrantVerifier } from "../../agent-runtime-host/src/runtime-oauth-grant.js";
 import { createBrowserHandoffPageReader } from "./browser-handoff-page.js";
 import { resolveApprovedConnectionConsumerTargetV1 } from "./conversation-deployment.js";
@@ -396,20 +400,45 @@ describe("Trusted conversation Runtime adapter", () => {
 			record: { ...record, status: "active", operatorId: "user" },
 			view,
 		};
-		const fetch = vi.fn<typeof globalThis.fetch>(async () =>
-			Response.json(reply),
-		);
+		const serviceToken = "synthetic-session-service";
+		const registration = {
+			hostPodUid: "workload-pod",
+			sessionPodUid: "session-pod",
+		};
+		let storedRegistration: typeof registration | undefined = registration;
+		let receivingPodUid = registration.sessionPodUid;
+		const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+			const accepts = runtimeServiceVerifier({
+				serviceToken,
+				registeredPodUid: receivingPodUid,
+			});
+			if (accepts(new Headers(init?.headers).get("authorization") ?? undefined))
+				return Response.json(reply);
+			return Response.json(
+				{
+					schemaVersion: 1,
+					code: "RUNTIME_SERVICE_UNAUTHORIZED",
+					message: "Runtime service authentication failed",
+					retryable: false,
+					traceId: dispatch.traceId,
+				},
+				{ status: 401 },
+			);
+		});
 		const binding = vi.fn().mockResolvedValue(stored);
 		const reader = createBrowserHandoffPageReader({
 			query: {
 				readBrowserHandoffPageBinding: binding,
-				readNativeMetadataRuntimeTargetScopeV1: vi.fn().mockResolvedValue({
-					authorizationRevision: "agent-7",
-					originalHostScopeRef: "host",
-					sessionGeneration: 1,
-					sandboxResource: { resourceFence: 7 },
-					workloadState: h.record()?.workload,
-				}),
+				readNativeMetadataRuntimeTargetScopeV1: vi
+					.fn()
+					.mockImplementation(async () => ({
+						authorizationRevision: "agent-7",
+						originalHostScopeRef: "host",
+						sessionGeneration: 1,
+						sandboxResource: { resourceFence: 7 },
+						workloadState: h.record()?.workload,
+						registeredRuntime: storedRegistration,
+					})),
 			},
 			directory: h.directory,
 			authorizations: {
@@ -420,7 +449,18 @@ describe("Trusted conversation Runtime adapter", () => {
 					);
 				},
 			},
-			resolveRuntimeHost: h.resolver,
+			async resolveRuntimeHost(input) {
+				const target = await h.resolver(input);
+				return {
+					...target,
+					serviceToken: input.registeredRuntime
+						? registeredSessionPodToken(
+								serviceToken,
+								input.registeredRuntime.sessionPodUid,
+							)
+						: serviceToken,
+				};
+			},
 			sandboxPolicy: {
 				namespace: "synthetic",
 				resourceConfigurationHash: "a".repeat(64),
@@ -443,6 +483,21 @@ describe("Trusted conversation Runtime adapter", () => {
 			command: { kind: "view" },
 		});
 		expect(fetch).toHaveBeenCalledOnce();
+		for (const registration of [
+			undefined,
+			{ hostPodUid: "workload-pod", sessionPodUid: "other-pod" },
+		]) {
+			storedRegistration = registration;
+			await expect(read()).rejects.toMatchObject({
+				code: "RUNTIME_SERVICE_UNAUTHORIZED",
+			});
+		}
+		storedRegistration = registration;
+		receivingPodUid = "replacement-pod";
+		await expect(read()).rejects.toMatchObject({
+			code: "RUNTIME_SERVICE_UNAUTHORIZED",
+		});
+		receivingPodUid = registration.sessionPodUid;
 		for (const wrongRecord of [
 			{ ...reply.record, operatorId: "other" },
 			{ ...reply.record, handoffId: "another" },
@@ -464,7 +519,7 @@ describe("Trusted conversation Runtime adapter", () => {
 		await expect(read()).resolves.toMatchObject({
 			record: { status: "requested" },
 		});
-		expect(fetch).toHaveBeenCalledTimes(4);
+		expect(fetch).toHaveBeenCalledTimes(7);
 	});
 	it.each(["skill", "command"] as const)(
 		"accepts the Core native %s operation at the Worker boundary",
