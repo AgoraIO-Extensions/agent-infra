@@ -180,6 +180,7 @@ beforeAll(async () => {
 	try {
 		await createAgentDefaultRelayKeyUseCaseV1({
 			transaction: store,
+			confirmUsage: async () => "authorized",
 			currentIdentity: async () => ({
 				userId: "owner_01",
 				accountStatus: "active",

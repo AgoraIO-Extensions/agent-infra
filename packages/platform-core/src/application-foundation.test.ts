@@ -603,6 +603,7 @@ describe("Application foundation Secret sidecar", () => {
 					}),
 					...applicationFoundationAdmissionDependenciesV1(),
 					defaultRelayKey: {
+						confirmUsage: async () => "authorized",
 						candidates: async () =>
 							options.map(({ endpointId, modelId, reasoningLevels }) => ({
 								endpointId,

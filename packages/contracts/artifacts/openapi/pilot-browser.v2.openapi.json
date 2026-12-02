@@ -22758,8 +22758,20 @@
     },
     "/api/v2/agent-applications/model-candidates": {
       "post": {
-        "description": "Active browser session only; no Authorization header or query. Template readiness and current user authority are checked. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.",
+        "description": "Active browser session only; no Authorization header or query. When supplied, use the same Idempotency-Key for preview and submission. A missing key is unavailable for payer binding. The server derives the Agent payer and checks supplier use rights, template readiness and current user authority. No Key, Agent or application is persisted. Responses are no-store; submission independently revalidates the Key, template and models.",
         "operationId": "getAgentApplicationModelCandidatesV2",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9._~-]+$",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {

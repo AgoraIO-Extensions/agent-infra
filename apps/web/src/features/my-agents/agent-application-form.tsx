@@ -83,7 +83,7 @@ import {
 	agentApplicationEditActionLabels,
 } from "./my-agent-applications.js";
 import {
-	type loadApplicationModelCandidates,
+	type CheckApplicationModelCandidates,
 	useApplicationModelCandidates,
 } from "./use-application-model-candidates.js";
 
@@ -106,7 +106,7 @@ type AgentApplicationFormProps = {
 } & (
 	| {
 			mode: "create";
-			onCheckApplicationModels?: typeof loadApplicationModelCandidates;
+			onCheckApplicationModels?: CheckApplicationModelCandidates;
 			deploymentConfiguration: DeploymentConfiguration;
 			deploymentConfigurationRetryable?: boolean;
 			onSubmit: (body: AgentApplicationCreateRequestV2Writable) => void;

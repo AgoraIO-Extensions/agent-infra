@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { agentConfigurationConformanceRecordV1 } from "./agent-configuration.conformance.ts";
 import {
 	type AgentDefaultRelayKeyAuditV1,
+	type AgentDefaultRelayKeyDependenciesV1,
 	AgentDefaultRelayKeyErrorV1,
 	type AgentDefaultRelayKeyTransactionV1,
 	createAgentDefaultRelayKeyUseCaseV1,
@@ -19,7 +20,11 @@ const command = {
 	expectedVersion: null,
 	keyValue: key,
 };
-function fixture() {
+function fixture(
+	confirmUsage:
+		| AgentDefaultRelayKeyDependenciesV1["confirmUsage"]
+		| null = async () => "authorized",
+) {
 	let configuration = structuredClone(agentConfigurationConformanceRecordV1);
 	let current: number | null = null;
 	let owned = true;
@@ -86,6 +91,7 @@ function fixture() {
 			accountStatus: active ? "active" : "disabled",
 			authorizationRevision: "auth-1",
 		}),
+		confirmUsage: confirmUsage ?? undefined,
 		candidates: async (_value, source) => {
 			expect(source.ownedAgentId).toBe(configuration.agentId);
 			onValidate();
@@ -134,6 +140,62 @@ function fixture() {
 	};
 }
 describe("default Agent Key command contract (controlled transaction)", () => {
+	it("refuses a manual Key before model checks when the Agent payer cannot be confirmed", async () => {
+		const f = fixture(null);
+		let checkedModels = false;
+		f.setOnValidate(() => {
+			checkedModels = true;
+		});
+		await expect(f.useCase.replace(trusted, command)).rejects.toMatchObject({
+			code: "unavailable",
+		});
+		expect(checkedModels).toBe(false);
+		expect(f.encrypted).toEqual([]);
+		expect(f.current()).toBeNull();
+	});
+
+	it("rejects a Key authorized for a different payer before querying models", async () => {
+		const confirm = vi.fn<
+			NonNullable<AgentDefaultRelayKeyDependenciesV1["confirmUsage"]>
+		>(async ({ subjectId }) =>
+			subjectId === trusted.userId ? "authorized" : "denied",
+		);
+		const f = fixture(confirm);
+		const checkedModels = vi.fn();
+		f.setOnValidate(checkedModels);
+		await expect(f.useCase.replace(trusted, command)).rejects.toMatchObject({
+			code: "relay_subject_denied",
+		});
+		expect(confirm).toHaveBeenCalledWith(
+			{ purpose: "agent-default", subjectId: trusted.agentId, keyValue: key },
+			expect.any(AbortSignal),
+		);
+		expect(checkedModels).not.toHaveBeenCalled();
+		expect(f.encrypted).toHaveLength(0);
+	});
+
+	it("releases the operation deadline when the confirmer ignores cancellation", async () => {
+		vi.useFakeTimers();
+		try {
+			const confirm = vi.fn<
+				NonNullable<AgentDefaultRelayKeyDependenciesV1["confirmUsage"]>
+			>(() => new Promise(() => {}));
+			const f = fixture(confirm);
+			const rejection = expect(
+				f.useCase.replace(trusted, command),
+			).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			await vi.advanceTimersByTimeAsync(2_000);
+			await rejection;
+			expect(confirm.mock.calls[0]?.[1].aborted).toBe(true);
+			expect(f.current()).toBeNull();
+			expect((await f.useCase.current(trusted)).isSet).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("sets and replaces one version without exposing the key", async () => {
 		const f = fixture();
 		expect(await f.useCase.replace(trusted, command)).toEqual({

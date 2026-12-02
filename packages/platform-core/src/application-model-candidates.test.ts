@@ -27,6 +27,7 @@ function fixture() {
 		authorizationAdmission: { authorize },
 		imageAdmission: { admitImage: image },
 		defaultRelayKey: {
+			confirmUsage: async () => "authorized",
 			candidates,
 			verify: vi.fn(),
 			encrypt: vi.fn(),

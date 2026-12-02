@@ -171,6 +171,7 @@ beforeAll(async () => {
 				},
 			},
 			defaultRelayKey: {
+				confirmUsage: async () => "authorized",
 				candidates: async () => agentModelConfiguration.options,
 				verify: async () => {},
 				encrypt: (binding: AgentDefaultRelayKeyBindingV1) =>

@@ -22,7 +22,7 @@ import {
 	type AgentApplicationEditAction,
 	agentApplicationEditActionLabels,
 } from "./my-agent-applications.js";
-import type { loadApplicationModelCandidates } from "./use-application-model-candidates.js";
+import type { CheckApplicationModelCandidates } from "./use-application-model-candidates.js";
 
 type RequestError = Error & {
 	readonly code?: string;
@@ -38,7 +38,7 @@ type AgentApplicationSubmissionScreenProps =
 			deploymentConfiguration: DeploymentConfiguration;
 			error?: RequestError | null;
 			mode: "create";
-			onCheckApplicationModels?: typeof loadApplicationModelCandidates;
+			onCheckApplicationModels?: CheckApplicationModelCandidates;
 			onSubmit: (body: AgentApplicationCreateRequestV2Writable) => void;
 			result?: AgentApplicationProjectionV2;
 			submitting: boolean;

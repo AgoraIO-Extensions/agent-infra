@@ -64,11 +64,16 @@ describe("deployment authorization admission", () => {
 			configurationQuery: { readVersionedAuthority },
 			loadAuthorityContext: async () => authorityContext,
 		});
-		const preview = { ...request, agentId: "unpersisted-preview-id" };
+		const idempotencyKey = "create-with-preview";
+		const { agentId } = await allocateDeploymentApplicationIds({
+			identity,
+			idempotencyKey,
+		});
+		const preview = { ...request, agentId };
 		await scope.requestScope(
 			new Request(
 				"https://platform.test/api/v2/agent-applications/model-candidates",
-				{ method: "POST" },
+				{ method: "POST", headers: { "Idempotency-Key": idempotencyKey } },
 			),
 			async () => {
 				expect(await admission.authorize(preview)).toMatchObject({
@@ -78,6 +83,12 @@ describe("deployment authorization admission", () => {
 				});
 				expect(
 					await admission.authorize({ ...preview, actorId: "bob" }),
+				).toMatchObject({ status: "rejected" });
+				expect(
+					await admission.authorize({
+						...preview,
+						agentId: "caller-supplied-agent",
+					}),
 				).toMatchObject({ status: "rejected" });
 			},
 		);
