@@ -223,7 +223,11 @@ spec:
         - name: publication-tls
           image: {{ .Values.images.web | quote }}
           command: ["nginx", "-c", "/config/nginx.conf", "-g", "daemon off;"]
-          ports: [{name: publication-tls, containerPort: 8443}]
+          ports:
+            - {name: publication-tls, containerPort: 8443}
+            {{- if .Values.automaticTemplatePublication.clusterTLS.deployerPort }}
+            - {name: pub-deploy, containerPort: 8444}
+            {{- end }}
           readinessProbe: {tcpSocket: {port: publication-tls}}
           resources: {requests: {cpu: 5m, memory: 8Mi}, limits: {cpu: 100m, memory: 32Mi}}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
