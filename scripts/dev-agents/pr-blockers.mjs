@@ -24,7 +24,7 @@ branchProtectionRules(first:20){nodes{pattern requiresApprovingReviews requiredA
 pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName
 autoMergeRequest{enabledAt mergeMethod}
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
-... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{name}}}}
+... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id name}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}
 reviewThreads(first:100){nodes{isResolved isOutdated path comments(first:1){nodes{author{login __typename} url}}}}}}}`;
 
@@ -65,15 +65,16 @@ function checkView(check) {
 		url: check.detailsUrl ?? check.targetUrl ?? "",
 		createdAt:
 			workflowRun?.createdAt ?? check.createdAt ?? check.startedAt ?? "",
-		workflow: workflowRun?.workflow?.name ?? null,
+		workflow: workflowRun?.workflow?.id ?? null,
 		runId: workflowRun?.databaseId ?? null,
 		completed: run ? check.status === "COMPLETED" : check.state !== "PENDING",
 	};
 }
 
 // Keep only the newest result per check name: reruns leave older results in the
-// rollup. A newer run of the same workflow supersedes every job of the older
-// run, even before the new run has created the job with the same name.
+// rollup. A newer run of the same workflow (by its stable ID; names can repeat)
+// supersedes every job of the older run, even before the new run has created
+// the job with the same name.
 export function latestChecks(contexts) {
 	const views = contexts.map(checkView);
 	const newestRun = new Map();

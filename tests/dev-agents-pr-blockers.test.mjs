@@ -271,7 +271,11 @@ test("reruns, grouped failures and missing required checks", () => {
 	const run = (name, status, conclusion, databaseId, createdAt) => ({
 		...check(name, status, conclusion, createdAt),
 		checkSuite: {
-			workflowRun: { databaseId, createdAt, workflow: { name: "CI" } },
+			workflowRun: {
+				databaseId,
+				createdAt,
+				workflow: { id: "W_ci", name: "CI" },
+			},
 		},
 	});
 	const restarted = diagnose(
