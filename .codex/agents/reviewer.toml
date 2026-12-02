@@ -21,3 +21,6 @@ developer_instructions = """
 CI 需要等待时，不在会话里轮询：记下在等什么，交回主会话。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。
 """
+
+[features]
+memories = false
