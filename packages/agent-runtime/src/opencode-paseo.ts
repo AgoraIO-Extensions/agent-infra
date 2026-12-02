@@ -155,6 +155,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							options.authorizeToolAction,
 						)
 					: undefined;
+			const textOnly = !browser && !reads && !todo;
 			const proxy = await openRuntimeMessagesTransport({
 				...option,
 				effort: session.selection.reasoningLevel,
@@ -170,7 +171,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							],
 						}
 					: {}),
-				...(!browser && !reads && !todo && { textOnly: true }),
+				...(textOnly && { textOnly: true }),
 				...(reads
 					? {
 							openCodeSkills: {
@@ -232,6 +233,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					endpoint: proxy.modelAccess.endpoint,
 					proxyToken: proxy.modelAccess.credential,
 					openCodeSkills: Boolean(reads),
+					...(textOnly && { textOnly: true }),
 					...(workspaceRead && { openCodeWorkspaceRead: true }),
 					...(browser ? { browser: browser.permit } : {}),
 				});

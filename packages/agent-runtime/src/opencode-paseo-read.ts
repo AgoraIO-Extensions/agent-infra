@@ -174,8 +174,14 @@ export function openPaseoReadTurn(
 				todoAllowed.has(callId ?? "") &&
 				!todoAnswered.has(callId ?? "") &&
 				allow
-			)
-				return { behavior: "allow", selectedActionId: allow };
+			) {
+				try {
+					signal.throwIfAborted();
+					return { behavior: "allow", selectedActionId: allow };
+				} catch {
+					/* A disconnected or aborted turn must refuse the pending grant. */
+				}
+			}
 			if (original && callId) rejected.add(callId);
 			return { behavior: "deny", ...(deny ? { selectedActionId: deny } : {}) };
 		});
@@ -236,6 +242,7 @@ export function openPaseoReadTurn(
 								)
 								.digest("hex"),
 							phase: item.status,
+							...(row.timestamp && { finishedAt: row.timestamp }),
 							...(item.status === "failed" && {
 								failureCode: "operation_failed",
 							}),

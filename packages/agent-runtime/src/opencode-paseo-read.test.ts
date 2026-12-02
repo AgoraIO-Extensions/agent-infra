@@ -60,6 +60,7 @@ it("records one terminal-first TodoWrite fact for the bound Paseo call", async (
 	} as never;
 	const item = (status: "running" | "completed") => ({
 		turnId: todoTurnId,
+		...(status === "completed" && { timestamp: "2026-12-02T12:00:00.000Z" }),
 		item: {
 			type: "tool_call",
 			name: "other",
@@ -101,6 +102,10 @@ it("records one terminal-first TodoWrite fact for the bound Paseo call", async (
 	);
 	expect(recordOperationFact.mock.calls[0]?.[0]).not.toHaveProperty(
 		"durationMs",
+	);
+	expect(recordOperationFact.mock.calls[0]?.[0]).toHaveProperty(
+		"finishedAt",
+		"2026-12-02T12:00:00.000Z",
 	);
 });
 
@@ -182,6 +187,76 @@ it.each(["foreign session", "foreign turn", "foreign provider"] as const)(
 		expect(recordOperationFact).not.toHaveBeenCalled();
 	},
 );
+
+it("denies a pending TodoWrite after the turn is aborted", async () => {
+	const controller = new AbortController();
+	const recordOperationFact = vi.fn(
+		async (_fact: RuntimeOperationFactV2) => {},
+	);
+	const replies: string[] = [];
+	const turn = openPaseoReadTurn(
+		{
+			runtimeSessionRef: agentId,
+			executionId: "execution",
+			recordOperationFact,
+		} as never,
+		{
+			todo: { recordOperationFact },
+			respond: async (
+				_session: string,
+				_request: string,
+				choose: () => { behavior: string; selectedActionId?: string },
+			) => replies.push(choose().behavior),
+			writeInstructions: async () => {},
+		} as never,
+		controller.signal,
+	);
+	const callId = "call_aborted_todo";
+	turn.request({
+		id: "permission-aborted-todo",
+		kind: "tool",
+		name: "other",
+		provider: "acp",
+		detail: { type: "unknown", input: {}, output: null },
+		metadata: {
+			toolCallId: callId,
+			rawRequest: {
+				sessionId: "native",
+				toolCall: {
+					toolCallId: callId,
+					kind: "other",
+					title: "todowrite",
+					rawInput: {},
+				},
+				options: [
+					{ optionId: "once", kind: "allow_once" },
+					{ optionId: "reject", kind: "reject_once" },
+				],
+			},
+		},
+	} as never);
+	controller.abort();
+	await turn.reconcile(
+		{
+			agent: { id: agentId, provider, persistence: { sessionId: "native" } },
+			entries: [
+				{
+					turnId,
+					item: {
+						type: "tool_call",
+						name: "other",
+						callId,
+						status: "running",
+						detail: { type: "unknown", input: {}, output: null },
+					},
+				},
+			],
+		} as never,
+		turnId,
+	);
+	expect(replies).toEqual(["deny"]);
+	expect(recordOperationFact).not.toHaveBeenCalled();
+});
 
 const provider = "agent-infra-opencode";
 const path =
