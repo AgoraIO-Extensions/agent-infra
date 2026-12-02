@@ -1063,13 +1063,29 @@ test("rejects a fallback mirror for a different prepare attempt", async (t) => {
 	assert.equal(existsSync(f.output), false);
 });
 
+test("selected prepare waits for queued metadata before accepting the completed run", async (t) => {
+	const f = fixture(t);
+	f.replies.set("actions/runs/71", { id: 71, status: "queued" });
+	let waits = 0;
+	await f.execute(async () => {
+		waits += 1;
+		assert(waits <= 2);
+		f.replies.set(
+			"actions/runs/71",
+			waits === 1 ? { ...f.prepare, status: "queued" } : f.prepare,
+		);
+	});
+	assert.equal(waits, 2);
+	assert.equal(existsSync(f.output), true);
+});
+
 const digestError =
 	/PREVIEW_MIRROR_IMAGE_MISMATCH|PREVIEW_MIRROR_RECEIPT_INVALID/;
 for (const [label, change, error] of [
 	[
 		"substituted dispatch ID",
 		(f) => {
-			f.prepare.id = 72;
+			f.replies.set("actions/runs/71", { id: 72, status: "queued" });
 		},
 		/PREVIEW_PREPARE_UNTRUSTED/,
 	],

@@ -495,7 +495,10 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 	const build = prepareWorkflow(actions, binding.slot);
 	const prepare = await poll(() => {
 		const run: Run = actions.api(`actions/runs/${id}`);
-		assert(trusted(run, build) && run.id === id, "PREVIEW_PREPARE_UNTRUSTED");
+		assert(run?.id === id, "PREVIEW_PREPARE_UNTRUSTED");
+		// GitHub can expose the selected run before its queued metadata is populated.
+		if (run.status === "queued") return undefined;
+		assert(trusted(run, build), "PREVIEW_PREPARE_UNTRUSTED");
 		return completed(run) ? run : undefined;
 	}, wait);
 	const listed = artifacts(actions, prepare);
