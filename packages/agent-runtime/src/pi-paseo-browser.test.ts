@@ -248,6 +248,7 @@ async function runPiReport(withSkill: boolean, workspaceRead = false) {
 			openRequest: authorizeModel,
 			permittedClientTools: piPaseoBrowserTools(gateway.permit.operations),
 			piWorkspaceRead: workspaceRead,
+			piWorkspaceFiles: workspaceRead,
 			...(withSkill ? { piSkills: { folders, read: readSkill } } : {}),
 		});
 		await writePiConfiguration(
@@ -262,6 +263,7 @@ async function runPiReport(withSkill: boolean, workspaceRead = false) {
 		const launch = piPaseoBrowserLaunch(
 			gateway.permit,
 			withSkill || workspaceRead,
+			workspaceRead,
 		);
 		const printing = promisify(execFile)(
 			pi.executable,
@@ -280,7 +282,12 @@ async function runPiReport(withSkill: boolean, workspaceRead = false) {
 					HOME: root,
 					PI_CODING_AGENT_DIR: config,
 					AGENT_INFRA_PI_WORKSPACE: cwd,
-					...(workspaceRead ? { AGENT_INFRA_PI_WORKSPACE_READ: "true" } : {}),
+					...(workspaceRead
+						? {
+								AGENT_INFRA_PI_WORKSPACE_READ: "true",
+								AGENT_INFRA_PI_WORKSPACE_FILES: "true",
+							}
+						: {}),
 					AGENT_INFRA_PI_MODEL_TOKEN: transport.modelAccess.credential,
 					...(withSkill
 						? {
@@ -306,7 +313,9 @@ async function runPiReport(withSkill: boolean, workspaceRead = false) {
 				.concat(
 					"mcp__agent-infra-browser__write_report",
 					...(withSkill || workspaceRead ? ["read"] : []),
-				),
+					...(workspaceRead ? ["edit", "find", "grep", "ls", "write"] : []),
+				)
+				.sort(),
 		);
 		expect(actions).toEqual([
 			"browser_navigate",
