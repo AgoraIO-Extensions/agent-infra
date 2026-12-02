@@ -130,6 +130,12 @@ function publicationNetworkInputs(
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const values = fixture("https://control.invalid");
 	values.automaticTemplatePublication.enabled = enabled;
+	if (!enabled) delete values.configuration.worker["template-publication.mjs"];
+	if (enabled && workerCompanion === null)
+		workerCompanion = readFileSync(
+			join(chart, "files", "template-publication.mjs"),
+			"utf8",
+		);
 	if (workerCompanion)
 		values.configuration.worker["template-publication.mjs"] =
 			b64(workerCompanion);
@@ -219,6 +225,27 @@ test("disabled publication leaves a Worker without a selected companion valid", 
 	delete values.configuration.worker["template-publication.mjs"];
 	const rendered = render(values);
 	assert.equal(rendered.status, 0, rendered.stderr);
+});
+
+test("disabled publication drops a supplied Worker companion overlay", () => {
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = false;
+	values.configuration.worker["template-publication.mjs"] = b64(
+		"selected App companion",
+	);
+	const rendered = render(values);
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const docs = parseAllDocuments(rendered.stdout).map((doc) => doc.toJSON());
+	const worker = docs.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	assert.equal(
+		worker.spec.template.spec.containers[0].volumeMounts.some(
+			(mount) => mount.subPath === "template-publication.mjs",
+		),
+		false,
+	);
 });
 
 test("enabled publication rejects a missing selected App Worker companion", () => {
