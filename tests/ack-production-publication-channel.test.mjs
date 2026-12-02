@@ -195,17 +195,63 @@ test("rollback recovery tolerates the dedicated Helm history owner namespace", (
 });
 
 for (const mutate of [
-	["sidecar command", (f) => { f.resources[1].spec.template.spec.containers[1].command = ["drift"]; }],
-	["sidecar probe default", (f) => { f.resources[1].spec.template.spec.containers[1].readinessProbe = { failureThreshold: 9 }; }],
-	["original container port", (f) => { f.resources[1].spec.template.spec.containers[1].ports = [{ name: "publication-tls", containerPort: 8443, hostPort: 9999 }]; }],
-	["original service port", (f) => { f.resources[2].spec.ports = [{ name: "https", port: 443, targetPort: "publication-tls", appProtocol: "drift" }]; }],
-	["service selector", (f) => { f.resources[2].spec.selector = { ...selector, drift: "true" }; }],
-	["service affinity config", (f) => { f.resources[2].spec.sessionAffinityConfig = { clientIP: { timeoutSeconds: 999 } }; }],
+	[
+		"sidecar command",
+		(f) => {
+			f.resources[1].spec.template.spec.containers[1].command = ["drift"];
+		},
+	],
+	[
+		"sidecar probe default",
+		(f) => {
+			f.resources[1].spec.template.spec.containers[1].readinessProbe = {
+				failureThreshold: 9,
+			};
+		},
+	],
+	[
+		"original container port",
+		(f) => {
+			f.resources[1].spec.template.spec.containers[1].ports = [
+				{ name: "publication-tls", containerPort: 8443, hostPort: 9999 },
+			];
+		},
+	],
+	[
+		"original service port",
+		(f) => {
+			f.resources[2].spec.ports = [
+				{
+					name: "https",
+					port: 443,
+					targetPort: "publication-tls",
+					appProtocol: "drift",
+				},
+			];
+		},
+	],
+	[
+		"service selector",
+		(f) => {
+			f.resources[2].spec.selector = { ...selector, drift: "true" };
+		},
+	],
+	[
+		"service affinity config",
+		(f) => {
+			f.resources[2].spec.sessionAffinityConfig = {
+				clientIP: { timeoutSeconds: 999 },
+			};
+		},
+	],
 ]) {
 	test(`rollback recovery rejects ${mutate[0]} drift`, () => {
 		const f = fixture();
 		mutate[1](f);
-		assert.throws(() => recoverPublicationChannel(f.cluster, 153), /UNAVAILABLE/);
+		assert.throws(
+			() => recoverPublicationChannel(f.cluster, 153),
+			/UNAVAILABLE/,
+		);
 		assert.deepEqual(f.calls, []);
 	});
 }
