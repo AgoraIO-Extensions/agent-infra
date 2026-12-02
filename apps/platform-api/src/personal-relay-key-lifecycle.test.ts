@@ -343,10 +343,10 @@ describe("real PostgreSQL personal Relay Key through production HTTP assembly an
 		async (mapping) => {
 			const mappedUntil = mapping === "expired" ? Date.now() - 1000 : undefined;
 			const { client } = await start({
-				confirmUsage: async (request) =>
+				confirmUsage: async (request, signal) =>
 					mappedUntil === undefined || mappedUntil <= Date.now()
 						? "unavailable"
-						: confirmFixtureUsage(request),
+						: confirmFixtureUsage(request, signal),
 			});
 
 			expect((await replace(client, null)).response.status).toBe(503);
