@@ -7,7 +7,7 @@ developer_instructions = """
 仓库 `AGENTS.md`、工作流 Spec §10、已合入的 PR、正在运行和排队的部署 workflow、用户级共享信息与本地状态。
 
 做法：
-1. 只通过仓库的 GitHub Actions 部署 workflow 部署；用 `node deploy/release/queue-status.mjs <运行编号>` 回读队列和候选。
+1. 只通过仓库的 GitHub Actions 部署 workflow 部署；先用 `node deploy/release/queue-status.mjs --target <production|p1>` 看目标状态，单个运行用 `<运行编号>` 回读队列和候选。
 2. 预览：main 最新提交 CI 为绿、且目标槽位没有进行中或排队的部署时，部署 main 最新提交，一次覆盖所有在等的 PR；已有部署在跑就记下「下次包含」后交回。
 3. 生产：开发阶段由你确定版本号、打 tag 并部署，完成后通知用户；需要时执行回滚并通知用户。
 4. 部署失败时先执行 `node scripts/dev-agents/state.mjs blocker open deploy-<目标> --agent releaser`，再找出失败的步骤和错误码，区分排队与部署链失败；结论用 `blocker update` 写回。不反复取消或重跑。

@@ -536,6 +536,76 @@ it("commits one receipt with one execution under concurrent callbacks and replay
 		channelId: wecomChannelIdV1(message),
 	});
 });
+it.each(["sender", "mapped actor"] as const)(
+	"keeps the original event receipt when only the %s changes",
+	async (change) => {
+		const actor = `replay_owner_${change === "sender" ? "sender" : "actor"}`;
+		const replacement = `${actor}_replacement`;
+		const original = { ...message, senderId: actor, eventId: actor };
+		const accepted = await channel().receive(original);
+		if (accepted.outcome !== "accepted")
+			throw new Error("Expected original receipt");
+		const mappedActor = change === "sender" ? actor : replacement;
+		const identity: WecomIdentityPortV1 = {
+			...fixtureIdentity,
+			resolveSender: () => fixtureUserDirectory.resolveUser(mappedActor),
+		};
+		const target = new PostgresWecomChannelV1({
+			...db,
+			userDirectory: fixtureUserDirectory,
+			identity,
+		});
+		try {
+			const retry = {
+				...original,
+				senderId: change === "sender" ? replacement : actor,
+			};
+			const authorization = createWecomAuthorizationV1({
+				identity,
+				state: target,
+			});
+			expect(
+				await authorization.authorize(
+					retry,
+					"use",
+					undefined,
+					retry.providerId,
+				),
+			).toMatchObject({
+				outcome: "allowed",
+				authority: { actor: { actorId: mappedActor } },
+			});
+			expect(
+				await createWecomChannelV1({ store: target, authorization }).receive(
+					retry,
+				),
+			).toEqual({ outcome: "conflict" });
+			expect(
+				await sql`select id, actor_id, execution_id, reply_handle, scope->>'senderId' as sender_id
+				from platform.wecom_receipts where actor_id in (${actor}, ${replacement})`,
+			).toEqual([
+				{
+					id: accepted.receipt.receiptId,
+					actor_id: actor,
+					execution_id: accepted.receipt.executionId,
+					reply_handle: original.replyHandle,
+					sender_id: original.senderId,
+				},
+			]);
+			expect(
+				await sql`select execution_id, actor_id from platform.conversation_executions
+				where actor_id in (${actor}, ${replacement})`,
+			).toEqual([
+				{
+					execution_id: accepted.receipt.executionId,
+					actor_id: actor,
+				},
+			]);
+		} finally {
+			await target.close();
+		}
+	},
+);
 it("accepts a WeCom message for a keyless (V3) Agent with the same single receipt and execution", async () => {
 	const keyless = {
 		...message,
@@ -3380,6 +3450,94 @@ describe("WeCom /new and unavailable conversations (#3184)", () => {
 				where i.command_type='conversation.create' and i.result->>'conversationId'=${original.receipt.conversationId}`,
 		).toEqual([{ rotation: 2 }]);
 	});
+
+	it.each(["/busy queue", "/new"] as const)(
+		"applies competing /busy and /new commands in order, %s first",
+		async (firstCommand) => {
+			const sender = `mode_rotation_${firstCommand === "/new" ? "new" : "busy"}`;
+			const original = await receiptOf(scoped(sender, `${sender}_original`));
+			const [mapping] = await sql<{ idempotency_key: string }[]>`
+				select idempotency_key from platform.idempotency_records
+				where command_type='conversation.create' and result->>'conversationId'=${original.receipt.conversationId}`;
+			if (!mapping) throw new Error("Missing source mapping");
+			await receiptOf(scoped(sender, `${sender}_seed`, "/busy steer"));
+			const set = scoped(sender, `${sender}_set`, "/busy queue");
+			const reset = scoped(sender, `${sender}_reset`, "/new");
+			const gates = [
+				Promise.withResolvers<void>(),
+				Promise.withResolvers<void>(),
+			] as const;
+			const outcomes = Promise.allSettled([
+				gates[0].promise.then(() => receiptOf(set)),
+				gates[1].promise.then(() => receiptOf(reset)),
+			]);
+			try {
+				await sql.begin(async (blocker) => {
+					const [owner] = await blocker<
+						{ pid: number }[]
+					>`select pg_backend_pid() as pid,
+						pg_advisory_xact_lock(hashtextextended(${`wecom-conversation:${mapping.idempotency_key}`},0))`;
+					if (!owner) throw new Error("Missing mapping lock owner");
+					const [earlier, later] =
+						firstCommand === "/new" ? [gates[1], gates[0]] : gates;
+					const waitingCaller = (pid: number) =>
+						vi.waitUntil(
+							async () => {
+								const [waiter] = await sql<
+									{ pid: number }[]
+								>`select pid from pg_stat_activity
+							where datname=current_database() and ${pid}=any(pg_blocking_pids(pid))`;
+								return waiter?.pid;
+							},
+							{ timeout: 3_000 },
+						);
+					earlier.resolve();
+					const firstPid = await waitingCaller(owner.pid);
+					later.resolve();
+					// Both requests are in flight before the mapping lock is released.
+					await waitingCaller(firstPid);
+				});
+				const [setResult, resetResult] = await outcomes;
+				expect(setResult).toMatchObject({
+					status: "fulfilled",
+					value: {
+						outcome: "accepted",
+						receipt: {
+							status: "busy_mode",
+							busyMode: "queue",
+							busyCommand: "set",
+							executionId: null,
+						},
+					},
+				});
+				expect(resetResult).toMatchObject({
+					status: "fulfilled",
+					value: {
+						outcome: "accepted",
+						receipt: { status: "new_conversation", executionId: null },
+					},
+				});
+				const current = await receiptOf(
+					scoped(sender, `${sender}_query`, "/busy"),
+				);
+				expect(current.receipt.busyMode).toBe(
+					firstCommand === "/new" ? "queue" : "interrupt",
+				);
+				expect(
+					await sql`select rotation,mode from platform.wecom_conversation_busy_modes
+					where mapping_key=${mapping.idempotency_key} order by rotation`,
+				).toEqual([
+					{ rotation: 0, mode: firstCommand === "/new" ? "steer" : "queue" },
+					{ rotation: 1, mode: current.receipt.busyMode },
+				]);
+			} finally {
+				for (const gate of gates) gate.reject(new Error("Mapping race ended"));
+				await outcomes;
+				await sql`update platform.wecom_receipts set delivery_status='sent' where actor_id=${sender}`;
+			}
+		},
+		15_000,
+	);
 
 	it("treats a generation-isolated conversation as unavailable in the failed reply", async () => {
 		await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
