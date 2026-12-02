@@ -99,7 +99,12 @@ export async function authorizeImage(input) {
 				}),
 			),
 		},
-		worker: { "configuration.mjs": b64("export const component='worker'") },
+		worker: {
+			"configuration.mjs": b64("export const component='worker'"),
+			"template-publication.mjs": b64(
+				readFileSync(join(chart, "files", "template-publication.mjs")),
+			),
+		},
 	},
 });
 
@@ -119,11 +124,22 @@ function publicationNetworkInputs(
 	enabled,
 	addition = "",
 	networkSource = null,
+	workerCompanion = null,
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "acs-publication-network-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const values = fixture("https://control.invalid");
+	let selectedCompanion = workerCompanion;
 	values.automaticTemplatePublication.enabled = enabled;
+	if (!enabled) delete values.configuration.worker["template-publication.mjs"];
+	if (enabled && selectedCompanion === null)
+		selectedCompanion = readFileSync(
+			join(chart, "files", "template-publication.mjs"),
+			"utf8",
+		);
+	if (selectedCompanion)
+		values.configuration.worker["template-publication.mjs"] =
+			b64(selectedCompanion);
 	values.agentWorkloadScheduling = { enabled: true, compute: "acs" };
 	values.sessionRuntimeScheduling = { enabled: true, compute: "acs" };
 	values.configuration.worker["configuration.mjs"] = b64(
@@ -170,6 +186,79 @@ function publicationNetworkInputs(
 		});
 	return { derive, manifest, files, pod, worker, secret };
 }
+
+test("the Worker renders selected App companion bytes only when publication is enabled", async (t) => {
+	const name = "template-publication.mjs";
+	const bytes = readFileSync(join(chart, "files", name));
+	const supplied = Buffer.concat([
+		bytes,
+		Buffer.from("\n// selected App bytes\n"),
+	]);
+	const network = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	).replace("policy: {", "policy: { runtimeAuth: {},");
+	const pending = publicationNetworkInputs(t, false, "", network);
+	assert.equal(
+		pending.worker.volumeMounts.some((mount) => mount.subPath === name),
+		false,
+	);
+	const full = publicationNetworkInputs(t, true, "", network, supplied);
+	assert.deepEqual(readFileSync(full.files[name]), supplied);
+	const rendered = parseAllDocuments(full.manifest()).map((doc) => doc.toJS());
+	const api = rendered.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-api",
+	);
+	const apiSecret = api.spec.template.spec.volumes.find(
+		(volume) => volume.name === "api-configuration",
+	).secret.secretName;
+	assert.equal(
+		rendered.find(
+			(item) => item.kind === "Secret" && item.metadata.name === apiSecret,
+		).data[name],
+		b64(bytes),
+	);
+});
+
+test("disabled publication leaves a Worker without a selected companion valid", () => {
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = false;
+	delete values.configuration.worker["template-publication.mjs"];
+	const rendered = render(values);
+	assert.equal(rendered.status, 0, rendered.stderr);
+});
+
+test("disabled publication drops a supplied Worker companion overlay", () => {
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = false;
+	values.configuration.worker["template-publication.mjs"] = b64(
+		"selected App companion",
+	);
+	const rendered = render(values);
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const docs = parseAllDocuments(rendered.stdout).map((doc) => doc.toJSON());
+	const worker = docs.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	assert.equal(
+		worker.spec.template.spec.containers[0].volumeMounts.some(
+			(mount) => mount.subPath === "template-publication.mjs",
+		),
+		false,
+	);
+});
+
+test("enabled publication rejects a missing selected App Worker companion", () => {
+	const values = fixture("https://control.invalid");
+	values.automaticTemplatePublication.enabled = true;
+	delete values.configuration.worker["template-publication.mjs"];
+	values.agentWorkloadScheduling = { enabled: true, compute: "acs" };
+	values.sessionRuntimeScheduling = { enabled: true, compute: "acs" };
+	const rendered = render(values);
+	assert.notEqual(rendered.status, 0);
+	assert.match(rendered.stderr, /selected App Worker companion/u);
+});
 
 test("automatic publication preserves the ACS network policy and binds its mounted companion", async (t) => {
 	const plain = await publicationNetworkInputs(t, false).derive();

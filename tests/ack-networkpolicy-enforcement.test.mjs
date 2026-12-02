@@ -2069,6 +2069,8 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const verifier = join(directory, "verifier");
 	const gate = "deploy/ack/networkpolicy-enforcement.mjs";
 	const policy = "packages/platform-core/src/workload-network-policy.ts";
+	const companion = "template-publication.mjs";
+	const companionPath = "deploy/ack/chart/files/" + companion;
 	const real = [
 		gate,
 		policy,
@@ -2096,13 +2098,16 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	}
 	for (const file of [
 		"node_modules",
-		"deploy/ack/chart",
+		"deploy/ack/chart/files/worker-network-fields.mjs",
+		"deploy/ack/chart/files/worker-network-assertion.mjs",
 		"deploy/ack/active-codex-trial.ts",
 		"deploy/ack/private-input.ts",
 		"deploy/ack/configuration-source-preflight.ts",
 		"packages/platform-core/src/workload-resource-configuration.ts",
-	])
+	]) {
+		await mkdir(join(verifier, file, ".."), { recursive: true });
 		await symlink(join(root, file), join(verifier, file));
+	}
 	const git = (...args) =>
 		execFileSync("git", args, { cwd: verifier, encoding: "utf8" }).trim();
 	git("init", "--quiet");
@@ -2121,7 +2126,11 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		);
 		return git("rev-parse", "HEAD");
 	};
+	const published = await readFile(join(root, companionPath), "utf8");
+	const olderCompanion = published + "\n// older App source\n";
+	await writeFile(join(verifier, companionPath), olderCompanion);
 	const old = commit();
+	await writeFile(join(verifier, companionPath), published);
 	for (const file of [
 		"apps/platform-worker/src/deployment-entry.ts",
 		"apps/platform-worker/src/kubernetes-runtime-policy.ts",
@@ -2197,18 +2206,45 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		acsPodMetadataV1("acs").labels,
 	);
 	evidence.probes.push(acsProbe);
-	const manifest = (sha, source) =>
-		source.replace(/registry\.example\.test\/worker@sha256:a{64}/u, ref(sha)) +
-		"---\n" +
-		stringify({
-			kind: "Secret",
-			metadata: { name: "np-gate-worker-config" },
-			stringData: {
-				"configuration.mjs": workerConfigurationSource(
-					networkPolicyDeploymentConfig(),
-				),
-			},
+	const manifest = (
+		sha,
+		source,
+		code = sha === old ? olderCompanion : published,
+	) => {
+		const docs = parseAllDocuments(source)
+			.map((document) => document.toJS())
+			.filter(Boolean);
+		const workload = docs.find(
+			(document) =>
+				document.kind === "Deployment" &&
+				document.metadata.name === "agent-infra-worker",
+		);
+		const worker = workload.spec.template.spec.containers.find(
+			(container) => container.name === "platform-worker",
+		);
+		worker.image = ref(sha);
+		worker.volumeMounts.push({
+			name: "configuration",
+			mountPath: "/app/dist/" + companion,
+			subPath: companion,
+			readOnly: true,
 		});
+		return (
+			docs.map((doc) => stringify(doc)).join("---\n") +
+			"---\n" +
+			stringify({
+				kind: "Secret",
+				metadata: { name: "np-gate-worker-config" },
+				stringData: {
+					"configuration.mjs":
+						workerConfigurationSource(networkPolicyDeploymentConfig()) +
+						"\nimport {createWorkerPublicationConfiguration} from './template-publication.mjs';\n" +
+						"export const automaticTemplatePublications=process.env.AGENT_INFRA_CACHE_PLAN_COLLECTOR === 'true' ? [] : await createWorkerPublicationConfiguration(\"https://publication.invalid\",[]);\n",
+					...(code !== null && { [companion]: code }),
+				},
+			})
+		);
+	};
 	const paths = [];
 	for (const [i, sha] of [old, current].entries()) {
 		const compute = i ? "acs" : "eci";
@@ -2246,9 +2282,31 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"docker",
 		"fs.appendFileSync(process.env.TEST_DOCKER_LOG,'called\\n');process.exit(1)",
 	);
+	const active = parseAllDocuments(await readFile(paths[0].chart, "utf8"))
+		.map((doc) => doc.toJS())
+		.filter(Boolean);
+	const activeWorker = active.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+	);
+	const activeSecret = active.find(
+		(doc) =>
+			doc.kind === "Secret" && doc.metadata.name === "np-gate-worker-config",
+	);
+	Object.assign(activeSecret.metadata, { namespace, resourceVersion: "1" });
+	activeSecret.data = Object.fromEntries(
+		Object.entries(activeSecret.stringData).map(([key, value]) => [
+			key,
+			Buffer.from(value).toString("base64"),
+		]),
+	);
 	await stub(
 		"kubectl",
 		`const i=a.indexOf("get"),r=${JSON.stringify(responses)}[a[i+1]+"/"+a[i+2]];
+if(process.env.TEST_ACTIVE_WORKER){
+if(a[i+1]==="pods,deployments,replicasets") { console.log(JSON.stringify({items:[${JSON.stringify(activeWorker)}]})); process.exit(0); }
+if(a[i+1]==="secret" && a[i+2]==="np-gate-worker-config") { console.log(JSON.stringify(${JSON.stringify(activeSecret)})); process.exit(0); }
+}
 if(r) console.log(JSON.stringify(r)); else if(!a.includes("--ignore-not-found"))process.exit(1)`,
 	);
 	await stub(
@@ -2327,6 +2385,11 @@ else process.exit(1);`,
 		}
 	}
 	await assert.rejects(readFile(dockerLog), { code: "ENOENT" });
+	const withActive = verify(1, true, {
+		TEST_ACTIVE_WORKER: "1",
+		TEST_HISTORY_NAMESPACE: "agent-infra-helm-history",
+	});
+	assert.equal(withActive.status, 0, withActive.stderr);
 	for (const helmHistoryNamespace of ["kube-system", "", null]) {
 		await writeFile(
 			scopeFile,
@@ -2339,7 +2402,7 @@ else process.exit(1);`,
 		);
 		assert.equal(
 			JSON.parse(verify(0, true).stderr).code,
-			"ACS_WORKER_SOURCE_UNPROVEN",
+			"WORKER_CONFIGURATION_UNVERIFIABLE",
 		);
 	}
 	await writeFile(
@@ -2352,17 +2415,30 @@ else process.exit(1);`,
 	])
 		assert.equal(
 			JSON.parse(verify(0, true, extra).stderr).code,
-			"ACS_WORKER_SOURCE_UNPROVEN",
+			"WORKER_CONFIGURATION_UNVERIFIABLE",
 		);
 	assert.equal(
 		JSON.parse(verify(0, true, { TEST_WRONG_DIGEST: "1" }).stderr).code,
-		"ACS_WORKER_SOURCE_UNPROVEN",
+		"WORKER_CONFIGURATION_UNVERIFIABLE",
 	);
+	await writeFile(paths[0].chart, manifest(old, rendered, published));
+	assert.equal(
+		JSON.parse(verify(0, true).stderr).code,
+		"WORKER_CONFIGURATION_UNVERIFIABLE",
+	);
+	for (const code of [null, olderCompanion + "\n// changed bytes\n"]) {
+		await writeFile(paths[0].chart, manifest(old, rendered, code));
+		assert.equal(
+			JSON.parse(verify(0, true).stderr).code,
+			"WORKER_CONFIGURATION_UNVERIFIABLE",
+		);
+	}
+	await writeFile(paths[0].chart, manifest(old, rendered));
 	values[0].images.worker = ref(current);
 	await writeFile(valuesFile, JSON.stringify(values));
 	assert.equal(
 		JSON.parse(verify(0, true).stderr).code,
-		"ACS_WORKER_SOURCE_UNPROVEN",
+		"WORKER_CONFIGURATION_UNVERIFIABLE",
 	);
 	values[0].images.worker = ref(old);
 	await writeFile(valuesFile, JSON.stringify(values));

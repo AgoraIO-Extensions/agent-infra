@@ -764,6 +764,20 @@ function connect(context: Context): void {
 	const checkoutSha = sourceCheckoutSha(context.inputs.command, sourceSha, context.env.GITHUB_SHA);
 	capture(context, process.execPath, [fileURLToPath(new URL("./source-checkout.ts", import.meta.url)), checkoutSha, context.source]);
 	context.env.AGENT_INFRA_SOURCE_WORKTREE = context.source;
+	if (context.inputs.command === "diff" || context.inputs.command === "deploy") {
+		const path = "deploy/ack/chart/files/template-publication.mjs";
+		const git = (args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", context.source, ...args]);
+		if (git(["ls-tree", checkoutSha, "--", path])) {
+			const publication = git(["show", checkoutSha + ":" + path]);
+			if (publication) {
+				const values = join(context.work, "publication-worker-values.json");
+				writeFileSync(values, JSON.stringify({
+					configuration: { worker: { "template-publication.mjs": Buffer.from(publication).toString("base64") } },
+				}), { mode: 0o600 });
+				context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
+			}
+		}
+	}
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
 	const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
@@ -862,7 +876,7 @@ function preparation(context: Context) {
 				if (!current) {
 					admitMeasurement();
 					required(context, "template preflight", ["preflight"]);
-				}
+			}
 				if (!profilesMatch || !status().retained) {
 					admitMeasurement();
 					required(context, "retained capacity preflight", ["preflight-retained"]);
@@ -1187,6 +1201,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	// Only the kubeconfig generated and bound by this invocation can authorize cluster logging.
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
+	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
