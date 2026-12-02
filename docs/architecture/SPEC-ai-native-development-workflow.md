@@ -369,6 +369,17 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   且仍使用第一期 OIDC 身份时，才沿原 `exec` 路径核对既有记录。部署后从新 revision 核对专用端口，
   验证生产 runner 能访问该端口且无法访问 Worker 发布端口，普通 PR 和 fork 无法读取材料，再切专用身份。
   专用身份只走 TLS 路径。端口已声明时，网络或认证失败须终止发布操作。
+- **发布通道的回滚恢复**。回滚沿用原历史资格、`production-approval` 和唯一生产写入队列。若目标早于
+  专用端口，Plan 将恢复范围及需要滚动 API 一并纳入原审批。Apply 先通过现有 TLS 端口完成前置核对，
+  执行正式 Helm rollback 并确认回滚后的 revision 已部署。专用端口随旧声明移除时暂停生产发布。在同一
+  已批准窗口内，集群安装者使用既有安装身份与 kubeconfig 执行部署仓库中已评审的基础设施恢复步骤。
+  该步骤只在原代理 ConfigMap 补 TLS 监听、在原 API Deployment 的 TLS sidecar 补容器端口并等待滚动就绪，
+  随后在原 ClusterIP Service 补端口。保留回滚目标的 App source、tag、publication ID、原镜像、其余容器字段、
+  业务配置和 PVC。
+  写入前按已部署 manifest、live UID 与资源版本核对三个对象。服务端 dry-run 必须确认差异仅为上述字段。
+  中断时以同一 revision 回读，续做缺失字段。目标不匹配或 TLS、原记录状态及越权拒绝核对失败时继续暂停，
+  保留回滚结果和专用身份。专用身份按已部署 manifest 和已评审的通道字段核对实时对象，并通过 TLS 查询
+  同一记录，验证通过才继续发布。下一次正式部署将通道写入新 revision，保留原历史记录。
 - **源码传输**：执行器启动从 GitHub 官方 codeload 下载当前受保护 main 的 exact SHA 归档，
   使用 GitHub API 核对请求 SHA 及归档完整 tree 后执行代码，使用固定 runner 镜像内的
   Node.js 24，避免初始化依赖 Git smart-HTTP 与 setup-node 下载。
