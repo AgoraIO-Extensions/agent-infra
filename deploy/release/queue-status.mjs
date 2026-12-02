@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { github } from "./pr-gate-receipt.mjs";
@@ -50,7 +51,133 @@ export function readQueue(id, api = github, reader = previewArtifactReader(proce
 	return result;
 }
 
+const WRITE_COMMAND = /\| (deploy|rollback|accept|destroy)$/;
+const ERROR_CODE = /\b(?:DEPLOY|PREVIEW|ACK|MIRROR|RELEASE|EXECUTOR|CACHE)_[A-Z0-9_]{3,}\b/g;
+
+function ghText(path) {
+	return execFileSync("gh", ["api", "--allow-escape-sequences", `repos/${process.env.GITHUB_REPOSITORY ?? "AgoraIO-Extensions/agent-infra"}/${path}`], {
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+		timeout: 120_000,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+// Codes from the step output, skipping echoed scripts (ANSI cyan) and env listings.
+export function errorCodes(text = "") {
+	const codes = [];
+	for (const raw of String(text).split("\n")) {
+		if (raw.includes("\u001b[36;1m")) continue;
+		const line = raw.replace(/^\S+Z\s/, "");
+		if (/^\s+[A-Z][A-Z0-9_]*:\s/.test(line) || /throw new Error|\$\{|\[\[|=~/.test(line)) continue;
+		codes.push(...(line.match(ERROR_CODE) ?? []));
+	}
+	return [...new Set(codes)];
+}
+
+function targetRuns(target, api) {
+	const file = target === "production" ? "deploy-production.yml" : "deploy-preview.yml";
+	const runs = api(`actions/workflows/${file}/runs?branch=main&per_page=30`).workflow_runs;
+	return runs
+		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
+		.filter((run) => WRITE_COMMAND.test(run.display_title ?? ""));
+}
+
+function failureDetail(run, api, logs) {
+	const pages = api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, ["--paginate", "--slurp"]);
+	const jobs = pages.flatMap((page) => page.jobs);
+	const job = jobs.find((item) => item.conclusion === "failure");
+	if (!job) return { job: null, step: null, codes: [] };
+	const step = job.steps?.find((item) => item.conclusion === "failure")?.name ?? null;
+	let codes = [];
+	try {
+		codes = errorCodes(logs(job.id));
+	} catch {
+		codes = [];
+	}
+	return { job: job.name, step, codes, url: job.html_url };
+}
+
+function publication(api) {
+	const publish = api("actions/workflows/publish-images.yml/runs?event=push&status=success&per_page=5").workflow_runs[0];
+	if (!publish) return null;
+	const mirrors = api("actions/workflows/mirror-images.yml/runs?per_page=50").workflow_runs.filter((run) =>
+		(run.display_title ?? "").split(" | ").includes(String(publish.id)),
+	);
+	const mirrored = mirrors.find((run) => run.status === "completed" && run.conclusion === "success");
+	const pending = mirrors.find((run) => run.status !== "completed");
+	return {
+		tag: publish.head_branch,
+		run: publish.id,
+		mirror: mirrored ? "succeeded" : pending ? "running" : mirrors.length ? "failed" : "missing",
+		mirrorRun: (mirrored ?? pending ?? mirrors[0])?.id ?? null,
+	};
+}
+
+function mergedSince(iso, api) {
+	if (!iso) return [];
+	return api("pulls?state=closed&base=main&sort=updated&direction=desc&per_page=50")
+		.filter((pull) => pull.merged_at && Date.parse(pull.merged_at) > Date.parse(iso))
+		.map((pull) => pull.number)
+		.sort((a, b) => a - b);
+}
+
+// targetStatus() answers "why is this target not moving": what is running or
+// queued, how the last write ended, whether images are mirrored, and which
+// merged PRs are still undeployed. Each finding names who acts next.
+export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), now = new Date() } = {}) {
+	assert(target === "production" || /^p[1-5]$/.test(target), "Expected production or p1-p5");
+	const runs = targetRuns(target, api);
+	const active = runs
+		.filter((run) => run.status !== "completed")
+		.map((run) => ({ run: run.id, command: run.display_title.split(" | ").at(-1), state: queueState(run), minutes: Math.round((now - Date.parse(run.created_at)) / 60_000) }));
+	const last = runs.find((run) => run.status === "completed");
+	const lastDeploy = runs.find((run) => run.status === "completed" && run.conclusion === "success" && / \| deploy$/.test(run.display_title));
+	const findings = [];
+	const add = (kind, detail, owner, next) => findings.push({ kind, detail, owner, next });
+	for (const item of active) {
+		if (item.state === "queued") add("queued", `运行 ${item.run}（${item.command}）已排队 ${item.minutes} 分钟。`, "github", "排队中，不要再触发或取消；新请求会替换尚未开始的同组请求。");
+		else add("running", `运行 ${item.run}（${item.command}）进行中，已 ${item.minutes} 分钟。`, "github", "等待结束，不要取消或重跑。");
+	}
+	let failure = null;
+	if (last && last.conclusion === "failure") {
+		failure = { run: last.id, ...failureDetail(last, api, logs) };
+		add(
+			"chain-failed",
+			`最近一次写入 ${last.id} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}。`,
+			"releaser",
+			`登记 \`state.mjs blocker open deploy-${target}\`，按错误码修复部署链后再部署；不要反复重跑。`,
+		);
+	} else if (last && last.conclusion === "cancelled" && active.length === 0) {
+		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "确认取消原因后重新提交一次部署。");
+	}
+	const images = target === "production" ? publication(api) : null;
+	if (images && images.mirror !== "succeeded") {
+		add("mirror", `最新发布 ${images.tag}（运行 ${images.run}）的镜像同步状态为 ${images.mirror}。`, "releaser", "镜像同步成功后再部署该版本。");
+	}
+	const undeployed = mergedSince(lastDeploy?.created_at, api);
+	if (undeployed.length > 0 && active.length === 0) {
+		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "确定版本号后部署。" : "部署 main 最新提交，一次覆盖这些 PR。");
+	}
+	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
+	return { target, status, active, lastWrite: last ? { run: last.id, conclusion: last.conclusion } : null, failure, images, undeployed, findings };
+}
+
+function formatTarget(result) {
+	const lines = [`${result.target}：${result.status}`];
+	for (const item of result.findings) lines.push(`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`);
+	if (result.findings.length === 0) lines.push("没有待处理的部署事项。");
+	return lines.join("\n");
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const result = readQueue(process.argv[2]);
-	console.log(JSON.stringify(result, null, 2));
+	const args = process.argv.slice(2);
+	const index = args.indexOf("--target");
+	if (index >= 0) {
+		const result = targetStatus(args[index + 1]);
+		console.log(args.includes("--json") ? JSON.stringify(result, null, 2) : formatTarget(result));
+	} else {
+		const result = readQueue(args[0]);
+		console.log(JSON.stringify(result, null, 2));
+	}
 }
