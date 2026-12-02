@@ -109,7 +109,7 @@ function canonicalDefault(path: string[], value: unknown, root: any): boolean {
 	if (path[0] === "metadata" && path[1] === "namespace") return typeof value === "string" && value.length > 0;
 	if (path[0] === "metadata" && path[1] === "annotations") {
 		if (path[2] === "meta.helm.sh/release-name") return value === namespace;
-		if (path[2] === "meta.helm.sh/release-namespace") return value === namespace;
+		if (path[2] === "meta.helm.sh/release-namespace") return value === namespace || value === "agent-infra-helm-history";
 		if (path[2] === "deployment.kubernetes.io/revision") return typeof value === "string" && /^[1-9]\d*$/u.test(value);
 	}
 	if (["clusterIP", "clusterIPs", "ipFamilies"].includes(leaf ?? "")) return typeof value === "string" || Array.isArray(value);

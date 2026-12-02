@@ -182,6 +182,18 @@ test("rollback recovery tolerates known Kubernetes defaulted fields", () => {
 	assert.equal(f.resources[2].spec.ports.length, 2);
 });
 
+test("rollback recovery tolerates the dedicated Helm history owner namespace", () => {
+	const f = fixture();
+	for (const resource of f.resources) {
+		resource.metadata.annotations = {
+			"meta.helm.sh/release-name": "agent-infra",
+			"meta.helm.sh/release-namespace": "agent-infra-helm-history",
+		};
+	}
+	recoverPublicationChannel(f.cluster, 153);
+	assert.equal(f.resources[2].spec.ports.length, 2);
+});
+
 for (const mutate of [
 	["sidecar command", (f) => { f.resources[1].spec.template.spec.containers[1].command = ["drift"]; }],
 	["sidecar probe default", (f) => { f.resources[1].spec.template.spec.containers[1].readinessProbe = { failureThreshold: 9 }; }],
