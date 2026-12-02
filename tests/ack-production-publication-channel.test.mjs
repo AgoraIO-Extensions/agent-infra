@@ -10,18 +10,17 @@ import {
 
 const namespace = "agent-infra";
 const origin = "https://agent-infra-template-publication.agent-infra.svc";
-const listener =
-	readFileSync(
-		new URL(
-			"../deploy/ack/chart/files/publication-deployer.conf",
-			import.meta.url,
-		),
-		"utf8",
-	)
-		.trimEnd()
-		.split("\n")
-		.map((line) => "  " + line)
-		.join("\n") + "\n";
+const listener = `${readFileSync(
+	new URL(
+		"../deploy/ack/chart/files/publication-deployer.conf",
+		import.meta.url,
+	),
+	"utf8",
+)
+	.trimEnd()
+	.split("\n")
+	.map((line) => `  ${line}`)
+	.join("\n")}\n`;
 const originalConfig = "http {\n  server { listen 8443 ssl; }\n}\n";
 const selector = {
 	"app.kubernetes.io/name": "agent-infra",
@@ -31,11 +30,11 @@ const selector = {
 function fixture({ declared = false, rollback = true } = {}) {
 	const resource = (kind, name, fields) => ({
 		kind,
-		metadata: { name, namespace, uid: name + "-uid", resourceVersion: "1" },
+		metadata: { name, namespace, uid: `${name}-uid`, resourceVersion: "1" },
 		...fields,
 	});
 	const config = declared
-		? originalConfig.slice(0, -2) + listener + "}\n"
+		? `${originalConfig.slice(0, -2) + listener}}\n`
 		: originalConfig;
 	const apiPort = { name: "publication-deploy", containerPort: 8444 };
 	const servicePort = {
@@ -98,7 +97,7 @@ function fixture({ declared = false, rollback = true } = {}) {
 		readRelease: () => release,
 		get: (kind, name) => structuredClone(read(kind, name)),
 		patch(kind, name, patch, dryRun) {
-			calls.push(dryRun ? "dry-" + kind : kind);
+			calls.push(dryRun ? `dry-${kind}` : kind);
 			const item = read(kind, name);
 			for (const op of patch) {
 				if (op.op === "test") {
@@ -168,31 +167,28 @@ test("rollback recovery restores the three fields in order and accepts a repeat 
 });
 
 for (const field of ["resourceVersion", "uid"]) {
-	test(
-		"rollback recovery rejects " + field + " changes between dry-run and PATCH",
-		() => {
-			const f = fixture();
-			const patch = f.cluster.patch;
-			f.cluster.patch = (kind, name, operations, dryRun) => {
-				if (!dryRun && kind === "Deployment")
-					f.read(kind, name).metadata[field] = "changed";
-				patch(kind, name, operations, dryRun);
-			};
-			assert.throws(
-				() => recoverPublicationChannel(f.cluster, 153),
-				/atomic precondition rejected/,
-			);
-			assert.equal(
-				f.resources[1].spec.template.spec.containers[1].ports.length,
-				1,
-			);
-			assert.equal(f.resources[2].spec.ports.length, 1);
-			assert.throws(
-				() => publicationChannel(f.cluster, f.release, false),
-				/UNAVAILABLE/,
-			);
-		},
-	);
+	test(`rollback recovery rejects ${field} changes between dry-run and PATCH`, () => {
+		const f = fixture();
+		const patch = f.cluster.patch;
+		f.cluster.patch = (kind, name, operations, dryRun) => {
+			if (!dryRun && kind === "Deployment")
+				f.read(kind, name).metadata[field] = "changed";
+			patch(kind, name, operations, dryRun);
+		};
+		assert.throws(
+			() => recoverPublicationChannel(f.cluster, 153),
+			/atomic precondition rejected/,
+		);
+		assert.equal(
+			f.resources[1].spec.template.spec.containers[1].ports.length,
+			1,
+		);
+		assert.equal(f.resources[2].spec.ports.length, 1);
+		assert.throws(
+			() => publicationChannel(f.cluster, f.release, false),
+			/UNAVAILABLE/,
+		);
+	});
 }
 
 test("material uses only named reads and loads the original Secret on each request", async () => {
