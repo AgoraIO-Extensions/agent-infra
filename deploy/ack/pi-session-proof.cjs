@@ -1,9 +1,9 @@
-// Executed inside the original SDK Pod. Only requested model facts may leave its journal.
+// Executed inside the original SDK Pod. Return only the requested evidence for the bound Turn.
 const fs = require("node:fs");
 const path = require("node:path");
 try {
 	const [root, agentId, conversationId, generation, executionId, turnId, revision, output = "count", failureCodes] = process.argv.slice(1);
-	if (output !== "count" && output !== "model-facts" && output !== "failed-model-code") throw new Error();
+	if (output !== "count" && output !== "model-facts" && output !== "failed-turn") throw new Error();
 	function read(file) {
 		if (fs.realpathSync(file) !== file || fs.statSync(file).size > 10_000_000) throw new Error();
 		return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -16,12 +16,21 @@ try {
 	const state = read(path.join(root, ref, "state.json"));
 	if (!match(state.binding) || state.binding.ref !== ref || state.nativeId !== "paseo:" + ref) throw new Error();
 	const turns = state.turns.filter(turn => turn.executionId === executionId);
-	if (turns.length !== 1 || turns[0].turnId !== turnId || turns[0].status !== (output === "failed-model-code" ? "failed" : "completed") || turns[0].configVersion !== revision) throw new Error();
-	if (output === "failed-model-code") {
+	if (turns.length !== 1 || turns[0].turnId !== turnId || turns[0].status !== (output === "failed-turn" ? "failed" : "completed") || turns[0].configVersion !== revision) throw new Error();
+	if (output === "failed-turn") {
+		const turn = turns[0];
 		const allowed = new Set(JSON.parse(failureCodes));
-		const failed = turns[0].operationFacts.find(fact => fact.kind === "model" &&
-			(fact.phase === "failed" || fact.phase === "unknown") && allowed.has(fact.failureCode));
-		process.stdout.write(JSON.stringify(failed?.failureCode ?? null));
+		const models = turn.operationFacts?.filter(fact => fact.kind === "model");
+		const failed = models?.find(fact => (fact.phase === "failed" || fact.phase === "unknown") && allowed.has(fact.failureCode));
+		const error = turn.events?.find(event => event.executionId === executionId && event.type === "error" &&
+			["RUNTIME_EXECUTION_FAILED", "RUNTIME_DEPENDENCY_UNAVAILABLE"].includes(event.payload?.code));
+		const modelFactPhases = models && ["intent", "started", "completed", "failed", "unknown"].filter(phase => models.some(fact => fact.phase === phase));
+		process.stdout.write(JSON.stringify({
+			runtimeErrorCode: error?.payload.code,
+			modelFailureCode: failed?.failureCode,
+			nativeStopReason: ["error", "length"].includes(turn.nativeStopReason) ? turn.nativeStopReason : undefined,
+			modelFactPhases,
+		}));
 	} else if (output === "model-facts") {
 		if (!Array.isArray(turns[0].operationFacts)) throw new Error();
 		process.stdout.write(JSON.stringify(turns[0].operationFacts.filter(fact => fact.kind === "model")));

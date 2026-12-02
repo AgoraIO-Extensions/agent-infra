@@ -61,6 +61,7 @@ const ownerLabel = agentNetworkPolicyOwnerLabelV1;
 // Written by the Worker with the placement it injected (apps/platform-worker agent-workload-placement.ts).
 const placementAnnotation = "agent-infra.agora.io/agent-workload-placement";
 const placementEnvironment = "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT";
+const maintenancePlacementEnvironment = "AGENT_INFRA_MAINTENANCE_PLACEMENT";
 const uidPattern =
 	/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const namePattern = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
@@ -230,9 +231,21 @@ function workerComputePlacementV1(spec) {
 	const containers = spec?.containers?.filter((entry) => entry.name === "platform-worker");
 	if (containers?.length !== 1) fail("WORKER_PLACEMENT_INVALID");
 	const container = containers[0];
-	if (importsEnvironment(container, [placementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"]))
+	if (importsEnvironment(container, [placementEnvironment, maintenancePlacementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"]))
 		fail("ACS_WORKER_PLACEMENT_UNPROVEN");
-	const env = (container.env ?? []).filter((entry) => entry.name === placementEnvironment);
+	const placement = workerAgentPlacement(container, placementEnvironment);
+	const configuredMaintenance = workerAgentPlacement(container, maintenancePlacementEnvironment);
+	if (configuredMaintenance && configuredMaintenance.architecture !== placement?.architecture)
+		fail("WORKER_PLACEMENT_INVALID");
+	return {
+		placement,
+		maintenancePlacement: configuredMaintenance ?? placement,
+		sessionPlacement: workerSessionPlacement(container),
+	};
+}
+
+function workerAgentPlacement(container, key) {
+	const env = (container.env ?? []).filter((entry) => entry.name === key);
 	let placement;
 	if (env.length) {
 		if (
@@ -264,7 +277,7 @@ function workerComputePlacementV1(spec) {
 		)
 			fail("WORKER_PLACEMENT_INVALID");
 	}
-	return { placement, sessionPlacement: workerSessionPlacement(container) };
+	return placement;
 }
 
 function workerSessionPlacement(container) {
@@ -432,7 +445,7 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 		if (workers[0]?.metadata?.name !== "agent-infra-worker") fail("RENDERED_MANIFEST_INVALID");
 	}
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
-	const { placement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
+	const { placement, maintenancePlacement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
 	const computes = {
 		agent: placement?.compute ?? "eci",
 		session: sessionPlacement?.compute ?? "eci",
@@ -440,10 +453,11 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	return {
 		namespace,
 		placement,
+		maintenancePlacement,
 		sessionPlacement,
 		computes,
 		sessionAdmission: admittedSessionComputes(documents, namespace),
-		requiredComputes: workerBackends(workers[0].spec.template.spec, computes),
+		requiredComputes: workerBackends(workers[0].spec.template.spec, computes, maintenancePlacement),
 		deployment: workers[0].metadata?.name,
 		worker: workers[0],
 		documents,
@@ -522,13 +536,12 @@ export function atomicRolloutPeerV1(manifest, namespace) {
 	return { ...renderedRolloutTarget(manifest, namespace, true), renderedManifestSha256: sha256(manifest) };
 }
 
-// Maintenance work uses ECI even when both business roles select ACS.
-function workerBackends(spec, computes) {
+function workerBackends(spec, computes, maintenancePlacement) {
 	const worker = spec.containers.find((container) => container.name === "platform-worker");
 	const maintenance = worker.env?.some((entry) =>
 		["PLATFORM_MAINTENANCE_IMAGE", "PLATFORM_MAINTENANCE_CONSUMER_IMAGE"].includes(entry.name) &&
 		(entry.valueFrom !== undefined || Boolean(entry.value)));
-	return [...new Set([...Object.values(computes), ...(maintenance ? ["eci"] : [])])];
+	return [...new Set([...Object.values(computes), ...(maintenance ? [maintenancePlacement?.compute ?? "eci"] : [])])];
 }
 
 function liveRolloutWorkerSpecs(writers) {
@@ -551,8 +564,7 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 	const active = liveRolloutWorkerSpecs(writers);
 	if (atomicPeer?.worker) active.push(...liveRolloutWorkerSpecs([atomicPeer.worker]));
 	const placements = active.map((spec) => {
-		const { placement, sessionPlacement } = workerComputePlacementV1(spec);
-		return { spec, placement, sessionPlacement };
+		return { spec, ...workerComputePlacementV1(spec) };
 	});
 	const backends = new Set([...rendered.requiredComputes, ...(rendered.sessionAdmission ?? []),
 		...(atomicPeer?.requiredComputes ?? []), ...(atomicPeer?.sessionAdmission ?? [])]);
@@ -567,11 +579,11 @@ export function acsRolloutBackends(rendered, writers, sessions = [], liveAdmissi
 		const worker = item.spec.template?.spec?.containers?.find(container => container.name === "platform-worker");
 		try { return workerSessionPlacement(worker)?.compute === "acs"; } catch { return false; }
 	})) backends.add("acs");
-	for (const { spec, placement, sessionPlacement } of placements) {
+	for (const { spec, placement, maintenancePlacement, sessionPlacement } of placements) {
 		for (const compute of workerBackends(spec, {
 			agent: placement?.compute ?? "eci",
 			session: sessionPlacement?.compute ?? "eci",
-		})) backends.add(compute);
+		}, maintenancePlacement)) backends.add(compute);
 	}
 	for (const item of controllers) {
 		const record = controllerPlacementRecord(item);
@@ -1362,7 +1374,7 @@ export function validateNetworkPolicyEnforcementV1({
 			if (nodes.has(sample.node) || maintenancePods.has(sample.uid)) fail("MAINTENANCE_ISOLATION_UNPROVEN");
 			nodes.add(sample.node);
 			maintenancePods.add(sample.uid);
-			if (rendered.computes.agent !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
+			if (rendered.maintenancePlacement?.compute !== "acs" || proof.clusterUid !== observed.kubeSystemNamespaceUid ||
 				proof.namespace !== observed.namespace.name || proof.observation.namespaceUid !== observed.namespace.uid ||
 				proof.workerServiceAccountUid !== observed.maintenanceWorkerServiceAccountUid ||
 				!env("PLATFORM_MAINTENANCE_TOKEN_FILE") || proof.release !== env("PLATFORM_MAINTENANCE_RELEASE") || proof.image !== env("PLATFORM_MAINTENANCE_IMAGE") ||
@@ -1615,7 +1627,7 @@ export function validateCodexTrialNetworkScope({
 	// Deployment alone cannot attest that the running Worker already enforces this scope.
 	const desired = rendered.worker.spec.template.spec;
 	const placementEnv = (worker) => worker.env.filter(entry =>
-		entry.name === placementEnvironment || entry.name === "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT");
+		[placementEnvironment, maintenancePlacementEnvironment, "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT"].includes(entry.name));
 	const desiredWorker = desired.containers.find(container => container.name === "platform-worker");
 	for (const spec of [desired, ...observed.workers]) {
 		const workers = spec?.containers?.filter(c => c.name === "platform-worker");
