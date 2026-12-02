@@ -108,7 +108,7 @@ jobs:
               reason="PR_CI_RUNNER=self-hosted"
             elif [[ "$PR_MODE" == overflow ]]; then
               if load=$(pressure); then
-                echo "Runner pressure: \`$load\`" >> "$GITHUB_STEP_SUMMARY"
+                echo "Runner pressure: \`$load\`" | tee -a "$GITHUB_STEP_SUMMARY"
                 if [[ "$(jq -r .overflow <<<"$load")" == true ]]; then
                   mode=self-hosted
                   reason="overflow: hosted runners saturated"
@@ -130,5 +130,6 @@ jobs:
           else
             linux=ubuntu-24.04
           fi
-          echo "CI runner: \`$linux\` ($reason)." >> "$GITHUB_STEP_SUMMARY"
+          # Also in the log, so blocker diagnosis can read the decision through the API.
+          echo "CI runner: \`$linux\` ($reason)." | tee -a "$GITHUB_STEP_SUMMARY"
           echo "linux=$linux" >> "$GITHUB_OUTPUT"

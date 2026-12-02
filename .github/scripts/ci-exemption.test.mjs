@@ -392,6 +392,7 @@ test("overflow leaves saturated hosted runners for ECI unless ECI has a backlog 
     const result = await runRoute({ pr: "overflow", api });
     assert.equal(result.linux, linux, name);
     assert.match(result.summary, new RegExp(`CI runner: \`${linux}\` \\(overflow: ${reason}\\)`), name);
+    assert.match(result.stdout, new RegExp(`CI runner: \`${linux}\``), name);
     if (reason === "pressure unavailable") assert.match(result.stdout, /::warning::Could not read runner pressure/, name);
     else assert.match(result.summary, /Runner pressure: `\{"hostedActive":\d+,"hostedWaiting":\d+,"eciWaiting":\d+/, name);
   }
