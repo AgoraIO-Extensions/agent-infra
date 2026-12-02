@@ -32,6 +32,10 @@ export async function persistSessionSandboxUpgradeIntents(
 		readonly requestId: string;
 		/** Deployment-configured idle threshold; omitted keeps upgrade-only behavior. */
 		readonly idleSandboxReclaimAfterMs?: number;
+		readonly sessionComputeCompatible?: (
+			retained: string,
+			verified: string,
+		) => boolean;
 	},
 ): Promise<number> {
 	if (
@@ -108,6 +112,14 @@ export async function persistSessionSandboxUpgradeIntents(
 			managementFence: management.fence,
 			lifecycleRevision: management.workloadRevision,
 			workloadState: agent.workload_state,
+			// An approval withdrawal blocks use, while a compatible resource can remain idle.
+			capacityCurrent: (hash, capacity) =>
+				hash === capacity.resourceConfigurationHash ||
+				(input.sessionComputeCompatible?.(
+					hash,
+					capacity.resourceConfigurationHash,
+				) ??
+					false),
 		});
 	// Unlocked candidate scan; each candidate is re-read under its own locks.
 	const candidates = await transaction<

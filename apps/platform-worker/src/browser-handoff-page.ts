@@ -8,9 +8,9 @@ import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import {
 	isPlatformConversationChannelCurrentV1,
 	isTaskAuthorizationCurrentV1,
-	type SessionSandboxPolicyV1,
 } from "@agent-infra/platform-core";
 import type {
+	NativeMetadataRuntimeTargetScopeRequestV1,
 	PostgresConversationQueryV1,
 	PostgresTaskAuthorizationStoreV1,
 } from "@agent-infra/platform-store";
@@ -24,7 +24,7 @@ export function createBrowserHandoffPageReader(options: {
 		"readBrowserHandoffPageBinding" | "readNativeMetadataRuntimeTargetScopeV1"
 	>;
 	authorizations: Pick<PostgresTaskAuthorizationStoreV1, "readExecution">;
-	sandboxPolicy: SessionSandboxPolicyV1;
+	sandboxPolicy: NativeMetadataRuntimeTargetScopeRequestV1["sandboxPolicy"];
 	directory: ConversationRuntimeOptionsV2["directory"];
 	resolveRuntimeHost: ConversationRuntimeOptionsV2["resolveRuntimeHost"];
 	signing: ConversationRuntimeOptionsV2["signing"];

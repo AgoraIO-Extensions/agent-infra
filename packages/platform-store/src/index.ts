@@ -277,6 +277,7 @@ export {
 	PostgresSessionOwnerSecretStoreV1,
 	type SessionOwnerSecretReferenceV1,
 } from "./session-owner-secrets.ts";
+export type { SessionSandboxWorkerPolicyV1 } from "./session-sandbox.js";
 export { requestSessionSandboxResume } from "./session-sandbox.js";
 export {
 	openPostgresSessionSandboxImageReaderV1,

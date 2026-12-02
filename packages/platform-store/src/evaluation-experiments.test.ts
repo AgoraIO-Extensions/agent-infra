@@ -2234,6 +2234,16 @@ it.each(["user", "application"] as const)(
 		const [task] = await experiments.samples(experiment.experimentId, 10);
 		if (!task) throw new Error("missing task");
 		await markSessionSandboxReadyFixture(sql, task.conversationId);
+		const retainedResourceHash =
+			version.executionCapacity.resourceConfigurationHash;
+		const targetResourceHash = workloadResourceConfigurationHashV1({
+			...workloadTestPolicy,
+			sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+		});
+		await sql`update platform.workload_reconciliations
+			set state=jsonb_set(jsonb_set(state, '{verified,executionCapacity,resourceConfigurationHash}', to_jsonb(${targetResourceHash}::text)),
+				'{candidate,executionCapacity,resourceConfigurationHash}', to_jsonb(${targetResourceHash}::text))
+			where agent_id=${configuration.agentId}`;
 		const evaluationPolicy = {
 			data: async () => policy,
 			experiment: async () => experimentPolicy,
@@ -2242,6 +2252,13 @@ it.each(["user", "application"] as const)(
 			...database,
 			userDirectory: directory,
 			evaluationPolicy,
+			sandboxPolicy: {
+				namespace: "fixture-sandboxes",
+				resourceConfigurationHash: targetResourceHash,
+				retainedCapacityCurrent: (retained, verified) =>
+					retained === retainedResourceHash &&
+					verified.resourceConfigurationHash === targetResourceHash,
+			},
 		});
 		const authStore = new PostgresTaskAuthorizationStoreV1(database);
 		const authority = new PostgresEvaluationTaskAuthorityV1({
@@ -2396,6 +2413,7 @@ it.each(["user", "application"] as const)(
 				preparedRuntime: {
 					configurationRevision: configuration.revision,
 					imageDigest: configuration.source.imageDigest,
+					resourceConfigurationHash: retainedResourceHash,
 				},
 				facts: {
 					actualModelObserved: true,

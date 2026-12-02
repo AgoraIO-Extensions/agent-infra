@@ -28,7 +28,7 @@ import { createWorkerRuntimeNativeMetadataProofIssuerV1 } from "./runtime-native
 import type { PlatformWorkerNativeMetadataGatewayServerOptionsV1 } from "./runtime-native-metadata-server.js";
 import { sessionSandboxServiceTokenV1 } from "./session-workload-adapter.js";
 import type { WorkloadRuntimeOptionsV1 } from "./workload-runtime.js";
-import { workloadResourceConfigurationHashV1 } from "./workload-runtime.js";
+import { createSessionSandboxWorkerPolicyV1 } from "./workload-runtime.js";
 
 type NativeMetadataObjectScopeQueryV1 = Pick<
 	PostgresConversationQueryV1,
@@ -306,12 +306,7 @@ export function createPlatformNativeMetadataRuntimeTargetResolverV1(options: {
 						agentId: binding.scope.agentId,
 						conversationId: binding.scope.conversationId,
 						executionId: binding.scope.executionId,
-						sandboxPolicy: {
-							namespace: options.workload.policy.namespace,
-							resourceConfigurationHash: workloadResourceConfigurationHashV1(
-								options.workload.policy,
-							),
-						},
+						sandboxPolicy: createSessionSandboxWorkerPolicyV1(options.workload),
 						signal: input.signal,
 					});
 				if (input.signal.aborted || !current) return fail();
@@ -509,12 +504,7 @@ export function createPlatformNativeMetadataGatewayAssemblyV1(options: {
 				authorizations: pageAuthorization,
 				directory: options.browserPage.directory,
 				signing: options.browserPage.signing,
-				sandboxPolicy: {
-					namespace: pageTarget.workload.policy.namespace,
-					resourceConfigurationHash: workloadResourceConfigurationHashV1(
-						pageTarget.workload.policy,
-					),
-				},
+				sandboxPolicy: createSessionSandboxWorkerPolicyV1(pageTarget.workload),
 				resolveRuntimeHost: pageTarget.resolveConversationRuntimeHost,
 			});
 		}
