@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+	diagnose,
+	readPullRequest,
+} from "../scripts/dev-agents/pr-blockers.mjs";
+
+const now = new Date("2026-12-02T05:00:00Z");
+const rules = (overrides = {}) => ({
+	branchProtectionRules: {
+		nodes: [
+			{
+				pattern: "main",
+				requiresApprovingReviews: false,
+				requiredApprovingReviewCount: null,
+				requiresConversationResolution: true,
+				requiresStrictStatusChecks: false,
+				requiredStatusCheckContexts: ["PR Gate"],
+				...overrides,
+			},
+		],
+	},
+});
+const check = (
+	name,
+	status,
+	conclusion,
+	createdAt = "2026-12-02T04:55:00Z",
+) => ({
+	__typename: "CheckRun",
+	name,
+	status,
+	conclusion,
+	detailsUrl: `https://example.test/${name}`,
+	checkSuite: { workflowRun: { createdAt } },
+});
+const thread = (login, isResolved = false) => ({
+	isResolved,
+	comments: { nodes: [{ author: { login } }] },
+});
+function pullRequest(
+	overrides = {},
+	contexts = [check("PR Gate", "COMPLETED", "SUCCESS")],
+	threads = [],
+) {
+	return {
+		number: 42,
+		state: "OPEN",
+		isDraft: false,
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "CLEAN",
+		reviewDecision: null,
+		headRefOid: "abc",
+		baseRefName: "main",
+		autoMergeRequest: null,
+		commits: {
+			nodes: [
+				{
+					commit: {
+						oid: "abc",
+						statusCheckRollup: { contexts: { nodes: contexts } },
+					},
+				},
+			],
+		},
+		reviewThreads: { nodes: threads },
+		...overrides,
+	};
+}
+const kinds = (result) =>
+	result.blockers.map((item) => `${item.kind}:${item.owner}`);
+
+test("a green PR without auto-merge goes to the reviewer", () => {
+	const result = diagnose(
+		{ repository: rules(), pullRequest: pullRequest() },
+		now,
+	);
+	assert.deepEqual(kinds(result), ["auto-merge:reviewer"]);
+	assert.match(result.summary, /该谁处理：reviewer/);
+	const enrolled = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: { enabledAt: "x" } }),
+		},
+		now,
+	);
+	assert.deepEqual(enrolled.blockers, []);
+	assert.match(enrolled.summary, /GitHub 会在门禁通过后合入/);
+});
+
+test("drafts, conflicts and stale bases go back to the implementer", () => {
+	assert.deepEqual(
+		kinds(
+			diagnose(
+				{ repository: rules(), pullRequest: pullRequest({ isDraft: true }) },
+				now,
+			),
+		),
+		["draft:implementer"],
+	);
+	const dirty = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+			}),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(dirty), ["conflict:implementer"]);
+	const behind = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }),
+			behindBy: 31,
+		},
+		now,
+	);
+	assert.deepEqual(kinds(behind), ["behind:implementer"]);
+});
+
+test("failed and queued checks are named with who acts", () => {
+	const failed = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				check("CI heavy validation", "COMPLETED", "FAILURE"),
+			]),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(failed), ["check-failed:implementer"]);
+	assert.match(failed.summary, /CI heavy validation/);
+	const queued = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				check("Web validation", "QUEUED", null, "2026-12-02T04:30:00Z"),
+			]),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(queued), ["runner-queue:user"]);
+	const running = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({}, [check("CI", "IN_PROGRESS", null)]),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(running), [
+		"checks-running:github",
+		"auto-merge:reviewer",
+	]);
+});
+
+test("PR-Agent threads go to the reviewer and other threads to the user", () => {
+	const result = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, undefined, [
+				thread("github-actions"),
+				thread("github-actions", true),
+				thread("LichKing-2234"),
+			]),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(result), [
+		"pr-agent-threads:reviewer",
+		"threads:user",
+	]);
+	assert.match(result.blockers[0].detail, /1 条 PR-Agent/);
+});
+
+test("a required approval is reported as a rule conflict, not a wait", () => {
+	const result = diagnose(
+		{
+			repository: rules({
+				requiresApprovingReviews: true,
+				requiredApprovingReviewCount: 1,
+			}),
+			pullRequest: pullRequest({ autoMergeRequest: {} }),
+		},
+		now,
+	);
+	assert.equal(result.requiresApproval, true);
+	assert.deepEqual(kinds(result), ["approval-required:user"]);
+	assert.match(result.summary, /矛盾/);
+});
+
+test("closed PRs need nothing and reads are cached across sessions", () => {
+	assert.match(
+		diagnose(
+			{ repository: rules(), pullRequest: pullRequest({ state: "MERGED" }) },
+			now,
+		).summary,
+		/MERGED/,
+	);
+	const dir = mkdtempSync(join(tmpdir(), "pr-blockers-"));
+	try {
+		let calls = 0;
+		const api = (args) => {
+			calls += 1;
+			return args.includes("graphql")
+				? { data: { repository: { ...rules(), pullRequest: pullRequest() } } }
+				: { behind_by: 3 };
+		};
+		const first = readPullRequest("o/r", 42, { api, dir });
+		const second = readPullRequest("o/r", 42, { api, dir });
+		assert.equal(first.behindBy, 3);
+		assert.deepEqual(second, first);
+		assert.equal(calls, 2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("reruns, grouped failures and missing required checks", () => {
+	const rerun = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				check("PR Gate", "COMPLETED", "CANCELLED", "2026-12-02T03:00:00Z"),
+				check("PR Gate", "COMPLETED", "SUCCESS", "2026-12-02T04:00:00Z"),
+			]),
+		},
+		now,
+	);
+	assert.deepEqual(rerun.blockers, []);
+	const two = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				check("CI", "COMPLETED", "CANCELLED"),
+				check("PR Gate", "COMPLETED", "FAILURE"),
+			]),
+		},
+		now,
+	);
+	assert.equal(two.blockers.length, 1);
+	assert.match(
+		two.blockers[0].detail,
+		/2 个检查未通过：CI（CANCELLED）、PR Gate（FAILURE）/,
+	);
+	const missing = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+				check("CI", "COMPLETED", "SUCCESS"),
+			]),
+		},
+		now,
+	);
+	assert.deepEqual(kinds(missing), ["required-missing:implementer"]);
+});

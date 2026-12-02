@@ -12,7 +12,7 @@ developer_instructions = """
 3. 结论写成正文评审或普通评论，不发行内讨论。
 4. PASS 后执行 `gh pr merge --auto --squash --match-head-commit <当前 head>` 登记自动合入。
 5. 退回修复后，只复审新改动；第 2 轮后仍不通过，就把剩余问题交回主会话，由人决定。
-6. PR 合不进去时，先执行 `node scripts/dev-agents/state.mjs blocker open pr-<编号> --agent reviewer --issue <主 Issue>`；已有人排查就只登记在等并交回。由你排查时，先读实际原因：`gh pr view --json mergeStateStatus,statusCheckRollup,reviewDecision` 加上 GraphQL 的 reviewThreads；以 GraphQL 和 `mergeStateStatus` 为准。main 不要求人工审批；如果读到要求审批，把它作为分支保护与约定的矛盾交回主会话。
+6. PR 合不进去时，先执行 `node scripts/dev-agents/state.mjs blocker open pr-<编号> --agent reviewer --issue <主 Issue>`；已有人排查就只登记在等并交回。由你排查时，运行 `node scripts/dev-agents/pr-blockers.mjs <PR 编号>`，按输出的原因、该谁处理和下一步行动；结论用 `state.mjs blocker update` 写回。main 不要求人工审批；如果读到要求审批，把它作为分支保护与约定的矛盾交回主会话。
 
 可用 skill：code-review、codebase-design。
 
