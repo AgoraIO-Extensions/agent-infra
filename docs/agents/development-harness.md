@@ -73,6 +73,11 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
 
+清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
+namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在
+main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的本地分支，以及目录已不存在的 worktree 记录；
+namespace 与 PVC 只列出，删除需要人确认，生产与预览 namespace 不会出现在清单中。
+
 本地状态（进度、Issue 负责关系、卡点记录）用 `node scripts/dev-agents/state.mjs --help` 查看用法，目录默认
 `~/.local/state/dev-agents/agent-infra`，只写脱敏内容。
 
