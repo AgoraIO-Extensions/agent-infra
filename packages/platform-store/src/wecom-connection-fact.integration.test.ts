@@ -170,6 +170,7 @@ function fixture(options: {
 }) {
 	const store = new PostgresWecomChannelV1({
 		...db,
+		confirmSavedPersonalRelayKey: async () => true,
 		userDirectory: fixtureUserDirectory,
 		identity: fixtureIdentity,
 		connectionAuthorization: options.connectionAuthorization,
