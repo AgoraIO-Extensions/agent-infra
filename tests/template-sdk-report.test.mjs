@@ -347,7 +347,7 @@ test("employee UUID cannot grant an application a candidate-only release", async
 										volumeMounts: [
 											{
 												name: "worker-configuration",
-												mountPath: "/app/deployment",
+												mountPath: "/var/run/agent-infra/deployment",
 												readOnly: true,
 											},
 										],

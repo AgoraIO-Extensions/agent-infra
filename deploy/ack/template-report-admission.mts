@@ -65,7 +65,8 @@ export async function readReportAdmission(
 	const mount = worker.volumeMounts.find(
 		(m: any) =>
 			m.name === "worker-configuration" &&
-			m.mountPath === "/app/deployment" &&
+			// The ACK chart mounts the Worker configuration Secret here for all Worker pods.
+			m.mountPath === "/var/run/agent-infra/deployment" &&
 			m.readOnly === true &&
 			!m.subPath,
 	);
@@ -75,7 +76,7 @@ export async function readReportAdmission(
 		"browser-conformance-adoption.json",
 		"browser-conformance-receipt.json",
 	];
-	const read = `const fs=require('node:fs');const names=${JSON.stringify(names)};const out={};for(const name of names){try{const bytes=fs.readFileSync('/app/deployment/'+name);if(bytes.length>1048576)process.exit(1);out[name]=bytes.toString('base64');}catch(e){if(e.code!=='ENOENT')throw e;}}process.stdout.write(JSON.stringify(out));`;
+	const read = `const fs=require('node:fs');const names=${JSON.stringify(names)};const out={};for(const name of names){try{const bytes=fs.readFileSync('/var/run/agent-infra/deployment/'+name);if(bytes.length>1048576)process.exit(1);out[name]=bytes.toString('base64');}catch(e){if(e.code!=='ENOENT')throw e;}}process.stdout.write(JSON.stringify(out));`;
 	const files = JSON.parse(
 		kube([
 			"exec",
