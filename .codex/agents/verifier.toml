@@ -19,3 +19,6 @@ developer_instructions = """
 只有能说清被挡住的 AC、现行规定或权限，以及不停下来会怎样失败，才停下来问人。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。
 """
+
+[features]
+memories = false

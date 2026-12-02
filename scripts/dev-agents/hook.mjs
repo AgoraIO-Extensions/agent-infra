@@ -13,7 +13,7 @@ import {
 } from "../../.github/scripts/pr-gates.mjs";
 import { evaluate } from "./guard.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
-import { taskCard } from "./state.mjs";
+import { renderNotices, stateDir, takeNotices, taskCard } from "./state.mjs";
 
 const REPOSITORY = "AgoraIO-Extensions/agent-infra";
 const MAX_BEHIND = 20;
@@ -192,7 +192,7 @@ function refreshDetachedCheckout(root) {
 	}
 }
 
-export async function handle(payload) {
+export async function handle(payload, { dir = stateDir() } = {}) {
 	const cwd = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
 	const root = repositoryRoot(cwd);
 	if (!root) return null;
@@ -214,7 +214,7 @@ export async function handle(payload) {
 	}
 	if (event === "SessionStart") {
 		if (payload.source === "startup") refreshDetachedCheckout(root);
-		const card = taskCard({ session: payload.session_id, cwd });
+		const card = taskCard({ session: payload.session_id, cwd, dir });
 		return card
 			? {
 					hookSpecificOutput: {
@@ -223,6 +223,19 @@ export async function handle(payload) {
 					},
 				}
 			: null;
+	}
+	if (event === "UserPromptSubmit" || event === "Stop") {
+		if (event === "Stop" && payload.stop_hook_active) return null;
+		const text = renderNotices(takeNotices(payload.session_id, { dir }));
+		if (!text) return null;
+		return event === "Stop"
+			? { decision: "block", reason: text }
+			: {
+					hookSpecificOutput: {
+						hookEventName: "UserPromptSubmit",
+						additionalContext: text,
+					},
+				};
 	}
 	return null;
 }
