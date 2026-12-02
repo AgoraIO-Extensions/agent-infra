@@ -1532,23 +1532,21 @@ test("the production deploy and rollback use the protected executor tree and pri
 test("a selected App that predates the publication companion is rejected before Helm", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
-	const result = h.run("apply", {
+	assert.equal(h.run("apply", {
 			...deployApply,
 			TEST_APP_COMPANION_MISSING: "1",
 			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
-		});
-	assert.equal(result, 1);
+		}), 1);
 	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
 });
 
 test("a selected App with an empty publication companion is rejected before Helm", (t) => {
 	const h = harness({ acceptance: true });
 	t.after(h.cleanup);
-	const result = h.run("apply", {
+	assert.equal(h.run("apply", {
 			...deployApply,
 			TEST_APP_COMPANION_EMPTY: "1",
-		});
-	assert.equal(result, 1);
+		}), 1);
 	assert.match(h.receipt().error, /DEPLOY_WORKER_COMPANION_UNVERIFIABLE/u);
 });
 
