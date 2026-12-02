@@ -33,10 +33,19 @@ const options = () => ({
 	},
 });
 
-function render(values) {
+function render(values, overrides = []) {
 	return spawnSync(
 		"helm",
-		["template", "ops", chart, "--kube-version", "1.36.1", "-f", "-"],
+		[
+			"template",
+			"ops",
+			chart,
+			"--kube-version",
+			"1.36.1",
+			"-f",
+			"-",
+			...overrides,
+		],
 		{ input: JSON.stringify(values), encoding: "utf8" },
 	);
 }
@@ -101,6 +110,35 @@ test("default Web has no approval listener, mount or Ingress", () => {
 		disabled.stdout,
 		/agent-infra-publication-admin|name: publication, port: 8081|name: nginx-config/,
 	);
+});
+
+test("pending template preflight removes configured admin access with a null override", () => {
+	const result = render(options(), [
+		"--set-json",
+		'automaticTemplatePublication={"enabled":false}',
+		"--set-json",
+		"publicationAdminIngress=null",
+	]);
+	assert.equal(result.status, 0, result.stderr);
+	const objects = parseAllDocuments(result.stdout).map((d) => d.toJSON());
+	assert.ok(
+		objects.every(
+			(o) => !o.metadata.name.startsWith("agent-infra-publication-admin"),
+		),
+	);
+	const service = objects.find(
+		(o) => o.kind === "Service" && o.metadata.name === "agent-infra-web",
+	);
+	assert.ok(service.spec.ports.every((p) => p.port !== 8081));
+	const web = objects.find(
+		(o) => o.kind === "Deployment" && o.metadata.name === "agent-infra-web",
+	).spec.template.spec;
+	for (const name of ["publication-admin", "nginx-config"]) {
+		assert.ok(web.volumes.every((v) => v.name !== name));
+		assert.ok(
+			web.containers.every((c) => c.volumeMounts.every((v) => v.name !== name)),
+		);
+	}
 });
 
 test("admin access requires existing HTTPS nginx host and a non-global network", () => {
