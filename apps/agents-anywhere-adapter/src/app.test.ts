@@ -11,11 +11,13 @@ const accessToken = randomUUID();
 let folder: string;
 let configPath: string;
 let grantFile: string;
+let modelAuthorizationsFile: string;
 beforeEach(async () => {
 	folder = await mkdtemp(join(tmpdir(), "aa-directory-"));
 	configPath = join(folder, "accounts.json");
 	grantFile = join(folder, "grant.json");
 	const workerTokenFile = join(folder, "worker");
+	modelAuthorizationsFile = join(folder, "model-authorizations.json");
 	await writeFile(workerTokenFile, worker, { mode: 0o600 });
 	await writeFile(grantFile, JSON.stringify({ origin, accessToken }), {
 		mode: 0o600,
@@ -102,6 +104,21 @@ function query(
 		body: JSON.stringify({ schemaVersion: 1, subjectId }),
 	});
 }
+function modelAuthorizationQuery(
+	app: ReturnType<typeof createAgentsAnywhereAdapter>,
+	path: "/v2/model-authorizations" | "/v3/model-authorizations",
+	body: unknown,
+	token = worker,
+) {
+	return app.request(path, {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${token}`,
+			"content-type": "application/json",
+		},
+		body: JSON.stringify(body),
+	});
+}
 it.each([false, true])(
 	"projects the same native target when offline is %s",
 	async (offline) => {
@@ -140,6 +157,177 @@ it.each([false, true])(
 		expect(upstream).toHaveBeenCalledTimes(3);
 	},
 );
+it("serves provider-owned personal and Agent-default authorization snapshots", async () => {
+	await writeFile(
+		modelAuthorizationsFile,
+		JSON.stringify({
+			schemaVersion: 1,
+			instanceId: "workstations",
+			subjects: [
+				{
+					subjectId: "employee",
+					personal: [
+						{
+							ref: "sub2api-key-1",
+							displayName: "Employee Relay",
+							version: "employee-v7",
+						},
+					],
+					agentDefault: [],
+				},
+				{
+					subjectId: "agent-1",
+					personal: [],
+					agentDefault: [
+						{
+							ref: "sub2api-agent-1",
+							displayName: "Agent Relay",
+							version: "agent-v3",
+						},
+					],
+				},
+			],
+		}),
+		{ mode: 0o600 },
+	);
+	const app = createAgentsAnywhereAdapter(configPath, native());
+	await writeFile(
+		configPath,
+		JSON.stringify({
+			instanceId: "workstations",
+			origin,
+			workerTokenFile: join(folder, "worker"),
+			modelAuthorizationsFile,
+			accounts: [{ subjectId: "employee", userId: "aa-owner", grantFile }],
+		}),
+	);
+	const manifest = await app.request("/.well-known/agent-infra-adapter", {
+		headers: { authorization: `Bearer ${worker}` },
+	});
+	expect(await manifest.json()).toEqual({
+		schemaVersion: 1,
+		instanceId: "workstations",
+		capabilities: ["discovery", "model-authorization"],
+	});
+	expect(
+		await (
+			await modelAuthorizationQuery(app, "/v2/model-authorizations", {
+				schemaVersion: 2,
+				subjectId: "employee",
+			})
+		).json(),
+	).toEqual({
+		schemaVersion: 2,
+		instanceId: "workstations",
+		subjectId: "employee",
+		items: [
+			{
+				ref: "sub2api-key-1",
+				displayName: "Employee Relay",
+				version: "employee-v7",
+			},
+		],
+	});
+	expect(
+		await (
+			await modelAuthorizationQuery(app, "/v3/model-authorizations", {
+				schemaVersion: 3,
+				purpose: "agent-default",
+				subjectId: "agent-1",
+			})
+		).json(),
+	).toEqual({
+		schemaVersion: 3,
+		purpose: "agent-default",
+		instanceId: "workstations",
+		subjectId: "agent-1",
+		items: [
+			{
+				ref: "sub2api-agent-1",
+				displayName: "Agent Relay",
+				version: "agent-v3",
+			},
+		],
+	});
+	expect(
+		await (
+			await modelAuthorizationQuery(app, "/v2/model-authorizations", {
+				schemaVersion: 2,
+				subjectId: "unmapped-subject",
+			})
+		).json(),
+	).toMatchObject({
+		schemaVersion: 2,
+		instanceId: "workstations",
+		subjectId: "unmapped-subject",
+		items: [],
+	});
+});
+it("does not advertise or serve model authorization without a snapshot", async () => {
+	const app = createAgentsAnywhereAdapter(configPath, native());
+	const manifest = await app.request("/.well-known/agent-infra-adapter", {
+		headers: { authorization: `Bearer ${worker}` },
+	});
+	expect(await manifest.json()).toEqual({
+		schemaVersion: 1,
+		instanceId: "workstations",
+		capabilities: ["discovery"],
+	});
+	const response = await modelAuthorizationQuery(
+		app,
+		"/v2/model-authorizations",
+		{ schemaVersion: 2, subjectId: "employee" },
+	);
+	expect(response.status).toBe(404);
+	expect(await response.json()).toEqual({ error: "unsupported" });
+});
+it.each([
+	{
+		name: "duplicate ref",
+		subject: {
+			subjectId: "employee",
+			personal: [
+				{ ref: "same", displayName: "A", version: "v1" },
+				{ ref: "same", displayName: "B", version: "v2" },
+			],
+			agentDefault: [],
+		},
+	},
+	{
+		name: "empty version",
+		subject: {
+			subjectId: "employee",
+			personal: [{ ref: "key", displayName: "Relay", version: "" }],
+			agentDefault: [],
+		},
+	},
+])("fails closed for a malformed $name snapshot", async ({ subject }) => {
+	await writeFile(
+		modelAuthorizationsFile,
+		JSON.stringify({
+			schemaVersion: 1,
+			instanceId: "workstations",
+			subjects: [subject],
+		}),
+		{ mode: 0o600 },
+	);
+	await writeFile(
+		configPath,
+		JSON.stringify({
+			instanceId: "workstations",
+			origin,
+			workerTokenFile: join(folder, "worker"),
+			modelAuthorizationsFile,
+			accounts: [{ subjectId: "employee", userId: "aa-owner", grantFile }],
+		}),
+	);
+	const app = createAgentsAnywhereAdapter(configPath, native());
+	const manifest = await app.request("/.well-known/agent-infra-adapter", {
+		headers: { authorization: `Bearer ${worker}` },
+	});
+	expect(manifest.status).toBe(503);
+	expect(await manifest.json()).toEqual({ error: "provider_unavailable" });
+});
 it("requires the Worker credential and a current association before contacting the provider", async () => {
 	const upstream = native();
 	const app = createAgentsAnywhereAdapter(configPath, upstream);

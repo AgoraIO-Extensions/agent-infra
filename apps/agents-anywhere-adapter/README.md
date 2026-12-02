@@ -43,6 +43,37 @@ docker build -f apps/agents-anywhere-adapter/Dockerfile -t agents-anywhere-adapt
 Worker 使用单独的服务凭据。管理员在平台「外部服务」登记 Adapter 的 HTTPS 地址和 Worker 凭据，
 选择测试并启用。已有账号关联的变更和撤销在下次发现请求时生效。
 
+如需把同一 Adapter 登记为 Relay 模型授权服务，供应方还应只读挂载
+`modelAuthorizationsFile`。该文件由供应方维护当前的主体映射和不可变授权版本，格式如下；Adapter
+每次请求重新读取它，不保存 Key 或普通会话正文：
+
+```json
+{
+  "schemaVersion": 1,
+  "instanceId": "workstations",
+  "subjects": [
+    {
+      "subjectId": "platform-employee",
+      "personal": [{"ref": "sub2api-key-ref", "displayName": "Personal Relay", "version": "key-v7"}],
+      "agentDefault": []
+    },
+    {
+      "subjectId": "agent-id",
+      "personal": [],
+      "agentDefault": [{"ref": "sub2api-agent-ref", "displayName": "Agent Relay", "version": "agent-v3"}]
+    }
+  ]
+}
+```
+
+The file is the supplier's authorization boundary: its `ref` and `version` must be mapped to the
+approved Sub2API account and endpoint outside this repository. It is an authorization-directory
+input, not proof of a real Sub2API call, execution, or billing settlement; those remain field gates.
+When it is configured, the manifest
+advertises `model-authorization`, and the Adapter serves the platform's `/v2/model-authorizations`
+and `/v3/model-authorizations` contracts. Without it, the capability remains disabled and those
+routes return `404`.
+
 ## 个人任务派发
 
 供应方可为账号增加 `projects` 映射，将已获准设备的稳定引用对应到该账号在 Agents Anywhere 的项目 ID。
