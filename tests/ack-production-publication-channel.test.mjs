@@ -166,6 +166,18 @@ test("rollback recovery restores the three fields in order and accepts a repeat 
 	assert.deepEqual(f.calls, ["wait"]);
 });
 
+for (const mutate of [
+	["sidecar command", (f) => { f.resources[1].spec.template.spec.containers[1].command = ["drift"]; }],
+	["service selector", (f) => { f.resources[2].spec.selector = { ...selector, drift: "true" }; }],
+]) {
+	test(`rollback recovery rejects ${mutate[0]} drift`, () => {
+		const f = fixture();
+		mutate[1](f);
+		assert.throws(() => recoverPublicationChannel(f.cluster, 153), /UNAVAILABLE/);
+		assert.deepEqual(f.calls, []);
+	});
+}
+
 for (const field of ["resourceVersion", "uid"]) {
 	test(`rollback recovery rejects ${field} changes between dry-run and PATCH`, () => {
 		const f = fixture();

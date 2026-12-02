@@ -104,6 +104,24 @@ function closeToManifest(actual: unknown, expected: unknown): boolean {
 	return typeof actual === "object" && actual !== null && Object.entries(expected).every(([key, value]) => closeToManifest((actual as Record<string, unknown>)[key], value));
 }
 
+function immutableProjection(resource: Resource, kind: string): unknown {
+
+	const value = structuredClone(resource) as Record<string, any>;
+	const metadata = value.metadata;
+	for (const key of ["uid", "resourceVersion", "generation", "creationTimestamp", "managedFields", "deletionTimestamp"]) {
+		if (metadata) delete metadata[key];
+	}
+	delete value.status;
+	if (kind === "ConfigMap") delete value.data?.["nginx.conf"];
+	if (kind === "Deployment") {
+		const containers = value.spec?.template?.spec?.containers ?? [];
+		const sidecar = containers.find((container: Sidecar) => container.name === sidecarName);
+		if (sidecar) delete sidecar.ports;
+	}
+	if (kind === "Service") delete value.spec?.ports;
+	return value;
+}
+
 function compareChannel(expected: Objects, actual: Objects, recover: boolean) {
 	const [config, deployment, service] = expected;
 	const [liveConfig, liveDeployment, liveService] = actual;
@@ -123,7 +141,10 @@ function compareChannel(expected: Objects, actual: Objects, recover: boolean) {
 	const samePorts = (left: Port[], right: Port[]) => isDeepStrictEqual(portFields(left), portFields(right));
 	const wanted = [liveValue === expectedProxy, samePorts(live.ports, expectedApiPorts), samePorts(liveServicePorts, expectedSvcPorts)];
 	const unchanged = [liveValue === configBase, samePorts(live.ports, original.ports), samePorts(liveServicePorts, baseServicePorts)];
-	if (wanted.some((matches, index) => !matches && !unchanged[index])) unavailable();
+	if (wanted.some((matches, index) => !matches && !unchanged[index]) ||
+		!isDeepStrictEqual(immutableProjection(liveConfig, "ConfigMap"), immutableProjection(config, "ConfigMap")) ||
+		!isDeepStrictEqual(immutableProjection(liveDeployment, "Deployment"), immutableProjection(deployment, "Deployment")) ||
+		!isDeepStrictEqual(immutableProjection(liveService, "Service"), immutableProjection(service, "Service"))) unavailable();
 	return {
 		wanted,
 		delta: [
