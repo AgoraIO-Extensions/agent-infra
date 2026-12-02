@@ -41,14 +41,8 @@ and release-pinned publication IDs are part of the hashed configuration. */}}
 {{- if hasKey $files $file -}}{{- fail "automaticTemplatePublication conflicts with reserved template-publication.mjs" -}}{{- end -}}
 {{- $module := required "automaticTemplatePublication requires configuration.mjs for both API and Worker" (index $files "configuration.mjs") | b64dec -}}
 {{- $catalog := include "agentInfra.selectedPublicationCatalog" $root -}}
-{{- $declaration := "import {createApiPublicationConfiguration} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();" -}}
+{{- $declaration := printf "import {createApiPublicationConfiguration,createTemplatePublicationImageAuthorization} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();\nconst authorizeTemplatePublicationImage=createTemplatePublicationImageAuthorization(%s);" $catalog -}}
 {{- $bootstrap := $pub.bootstrapPrepareIds | default dict -}}
-{{- if and (eq .component "api") (not $bootstrap) -}}
-{{- $imagePolicy := "template-publication-image-authorization.mjs" -}}
-{{- if hasKey $files $imagePolicy -}}{{- fail "automaticTemplatePublication conflicts with reserved template-publication-image-authorization.mjs" -}}{{- end -}}
-{{- $_ := set $files $imagePolicy ($root.Files.Get (printf "files/%s" $imagePolicy) | b64enc) -}}
-{{- $declaration = printf "%s\nimport {createTemplatePublicationImageAuthorization} from './%s';\nconst authorizeTemplatePublicationImage=createTemplatePublicationImageAuthorization(%s);" $declaration $imagePolicy $catalog -}}
-{{- end -}}
 {{- if $bootstrap -}}
 {{- if or (ne (dig "version" "" ($root.Values.deploymentRelease | default dict)) "v0.1.7") (ne (dig "source" "sha" "" $root.Values.deploymentRelease) "e423c29734e17aad2414c2ed09fba6dc0586ee21") (not $root.Values.files.enabled) (not (empty $pub.publicationIds)) (ne (len $bootstrap) (len (uniq (values $bootstrap)))) -}}
 {{- fail "bootstrapPrepareIds requires the original v0.1.7 release, first-party Files identity, distinct IDs and empty publicationIds" -}}
