@@ -612,6 +612,7 @@ export const createProductionWorkloadWorkerOptionsV1 = async (input) => { global
 	await writeFile(
 		join(directory, "workload-runtime.js"),
 		`export const workloadResourceConfigurationHashV1 = () => 'synthetic-hash';
+export const createSessionSandboxWorkerPolicyV1 = () => ({ namespace: 'worker-binding', resourceConfigurationHash: 'synthetic-hash' });
 export const createWorkloadReadinessLedgerV1 = () => ({});`,
 	);
 	await writeFile(
