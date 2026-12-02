@@ -776,6 +776,7 @@ function connect(context: Context): void {
 				}), { mode: 0o600 });
 				context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE = values;
 			}
+			}
 	}
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.

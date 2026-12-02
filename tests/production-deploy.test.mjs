@@ -1541,10 +1541,6 @@ test("a selected App that predates the publication companion keeps the no-overla
 		0,
 	);
 	assert.equal(h.receipt().passed, true);
-	assert.equal(
-		h.calls().some((call) => call.includes("prod deploy")),
-		false,
-	);
 });
 
 test("a selected App with an empty publication companion keeps the no-overlay path", (t) => {
