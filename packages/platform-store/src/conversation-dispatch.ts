@@ -21,7 +21,6 @@ import {
 	planTaskSystemControlV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
-	type SessionSandboxPolicyV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
 	type TaskPrincipalV1,
@@ -90,9 +89,11 @@ import {
 } from "./observability-snapshot.js";
 import postgres from "./observed-postgres.js";
 import {
+	isSessionSandboxCapacityCurrentV1,
 	isSessionSandboxPolicyCurrentV1,
 	readSessionSandboxRuntimeState,
 	readSessionSandboxUpgrading,
+	type SessionSandboxWorkerPolicyV1,
 } from "./session-sandbox.js";
 import {
 	claimSandboxReconciliation,
@@ -115,7 +116,7 @@ import {
 export interface PostgresConversationDispatchOptionsV1 {
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
-	readonly sandboxPolicy?: SessionSandboxPolicyV1;
+	readonly sandboxPolicy?: SessionSandboxWorkerPolicyV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
 	readonly databaseUrl: string;
 }
@@ -183,7 +184,7 @@ export class PostgresConversationDispatchStoreV1
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #client: Client;
 	readonly #userDirectory: TaskUserDirectoryV1 | undefined;
-	readonly #sandboxPolicy: SessionSandboxPolicyV1 | undefined;
+	readonly #sandboxPolicy: SessionSandboxWorkerPolicyV1 | undefined;
 	readonly #maximumWaitingTasksPerAgent: number | undefined;
 
 	constructor(options: PostgresConversationDispatchOptionsV1) {
@@ -1417,13 +1418,17 @@ export class PostgresConversationDispatchStoreV1
 							: [];
 						let sandboxCurrent: boolean;
 						try {
+							const policy = (allocation?.resource_policy ??
+								null) as Parameters<
+								typeof isSessionSandboxPolicyCurrentV1
+							>[0]["policy"];
 							sandboxCurrent =
 								!!binding &&
+								(!this.#sandboxPolicy ||
+									policy?.namespace === this.#sandboxPolicy.namespace) &&
 								isSessionSandboxPolicyCurrentV1({
 									agentId: input.claim.agentId,
-									policy: (allocation?.resource_policy ?? null) as Parameters<
-										typeof isSessionSandboxPolicyCurrentV1
-									>[0]["policy"],
+									policy,
 									runtimeRevision: requireSafeCounter(
 										agent.runtime_revision,
 										1,
@@ -1434,6 +1439,12 @@ export class PostgresConversationDispatchStoreV1
 										1,
 									),
 									workloadState: agent.state,
+									capacityCurrent: (hash, capacity) =>
+										isSessionSandboxCapacityCurrentV1(
+											hash,
+											capacity,
+											this.#sandboxPolicy,
+										),
 								});
 						} catch {
 							throw new DispatchCapacityUnavailable("capacity_unavailable");

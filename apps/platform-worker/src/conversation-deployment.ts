@@ -119,9 +119,9 @@ import {
 	createWorkloadRuntimeV1,
 	drainCacheableCommands,
 	isWorkloadExecutionCapacityCurrentV1,
+	originalSessionResourcePolicy,
 	resolveWorkloadExecutionCapacityV1,
 	type WorkloadRuntimeOptionsV1,
-	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
 import { validateWorkloadRuntimeAuthV1 } from "./workload-runtime-auth.js";
 
@@ -941,27 +941,6 @@ function sessionSandboxEgressPolicyV1(
 			: {}),
 		...(policy.dnsEgress ? { dnsEgress: policy.dnsEgress } : {}),
 	};
-}
-
-/** A compute default changes new allocations; the verified hash retains old placement. */
-function originalSessionResourcePolicy(
-	policy: WorkloadRuntimeOptionsV1["policy"],
-	hash: string,
-): WorkloadRuntimeOptionsV1["policy"] | undefined {
-	if (workloadResourceConfigurationHashV1(policy) === hash) return policy;
-	const { sessionRuntimePlacement: _placement, ...base } = policy;
-	for (const placement of [
-		undefined,
-		{ architecture: "amd64", compute: "acs" },
-	] as const) {
-		const candidate = {
-			...base,
-			...(placement ? { sessionRuntimePlacement: placement } : {}),
-		};
-		if (workloadResourceConfigurationHashV1(candidate) === hash)
-			return candidate;
-	}
-	return undefined;
 }
 
 /** Shared immutable resource inputs for real Sessions and unclaimed reserves. */

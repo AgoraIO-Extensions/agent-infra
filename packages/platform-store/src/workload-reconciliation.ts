@@ -733,6 +733,10 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 	readonly workloadLeaseMs?: number;
 	/** Defaults to 30 minutes; `null` disables automatic idle reclaim. */
 	readonly idleSandboxReclaimAfterMs?: number | null;
+	readonly sessionComputeCompatible?: (
+		retained: string,
+		verified: string,
+	) => boolean;
 }): WorkloadReconciliationStorePortV1 & { close(): Promise<void> } {
 	if (
 		options.selection !== undefined &&
@@ -1351,6 +1355,7 @@ export function openPostgresWorkloadReconciliationStoreV1(options: {
 						traceId,
 						requestId,
 						idleSandboxReclaimAfterMs,
+						sessionComputeCompatible: options.sessionComputeCompatible,
 					});
 					// Outbox deliveries only wake reconciliation. The durable Workload
 					// row owns subsequent recovery steps and periodic observations.

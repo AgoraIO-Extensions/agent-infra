@@ -22,7 +22,6 @@ import {
 	parseTaskPrincipalV1,
 	projectConversationArchiveV1,
 	type SessionSandboxBindingV1,
-	type SessionSandboxPolicyV1,
 	type SessionSandboxRuntimeStateV1,
 	type TaskPrincipalV1,
 	type WorkloadReconciliationStateV1,
@@ -39,6 +38,7 @@ import postgres from "./observed-postgres.js";
 import {
 	conversationSandboxReadBindingSql,
 	readSessionSandboxRuntimeState,
+	type SessionSandboxWorkerPolicyV1,
 	sessionSandboxResumableSql,
 	sessionSandboxUpgradingSql,
 } from "./session-sandbox.js";
@@ -241,7 +241,7 @@ export interface NativeMetadataRuntimeTargetScopeRequestV1 {
 	readonly agentId: string;
 	readonly conversationId: string;
 	readonly executionId: string;
-	readonly sandboxPolicy: SessionSandboxPolicyV1;
+	readonly sandboxPolicy: SessionSandboxWorkerPolicyV1;
 	readonly signal?: AbortSignal;
 }
 

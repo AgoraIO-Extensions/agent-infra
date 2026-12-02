@@ -28,7 +28,6 @@ import {
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxLifecycleV1,
 	type SessionSandboxObservationV1,
-	type SessionSandboxPolicyV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
 	type SessionSandboxVerifiedPolicyV1,
@@ -47,8 +46,10 @@ import {
 } from "./application-task-authorization.js";
 import { lockConversation, lockOutbox } from "./conversation-dispatch-sql.js";
 import {
+	isSessionSandboxCapacityCurrentV1,
 	isSessionSandboxPolicyCurrentV1,
 	readSessionExecutorInstanceStateV2,
+	type SessionSandboxWorkerPolicyV1,
 } from "./session-sandbox.js";
 import {
 	releaseSessionSandboxComputeBudgetV1,
@@ -95,7 +96,7 @@ interface AllocationRow {
 async function lockedContext(
 	transaction: Transaction,
 	itemId: string,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 	wait: (reason: SessionSandboxClaimWaitReasonV1) => void = () => {},
 ) {
@@ -357,26 +358,38 @@ async function lockedContext(
 		deployment.configRevision !== runtimeRevision
 	)
 		return waiting("configuration_pending");
-	// A committed allocation keeps the policy admitted for its verified deployment.
-	// Use the default when no current verified allocation policy can be retained.
+	let resourceConfigurationHash = policy.resourceConfigurationHash;
 	const retainedPolicy = allocation.resource_policy;
-	const resourceConfigurationHash =
-		retainedPolicy?.namespace === policy.namespace &&
-		isSessionSandboxPolicyCurrentV1({
-			agentId: sandbox.agentId,
-			policy: retainedPolicy,
-			runtimeRevision,
-			managementFence: management.fence,
-			lifecycleRevision: management.workloadRevision,
-			workloadState: workload?.state,
-		})
-			? retainedPolicy.resourceConfigurationHash
-			: policy.resourceConfigurationHash;
-	if (
-		verified.executionCapacity?.resourceConfigurationHash !==
-		resourceConfigurationHash
-	)
+	const capacity = verified.executionCapacity;
+	if (!capacity) return waiting("capacity_mismatch");
+	if (retainedPolicy && !preparationAllowed) {
+		if (retainedPolicy.namespace !== policy.namespace)
+			return waiting("policy_changed");
+		if (
+			!isSessionSandboxCapacityCurrentV1(
+				retainedPolicy.resourceConfigurationHash,
+				capacity,
+				policy,
+			)
+		)
+			return waiting("capacity_mismatch");
+		if (
+			!isSessionSandboxPolicyCurrentV1({
+				agentId: sandbox.agentId,
+				policy: retainedPolicy,
+				runtimeRevision,
+				managementFence: management.fence,
+				lifecycleRevision: management.workloadRevision,
+				workloadState: workload?.state,
+				capacityCurrent: () => true,
+			})
+		)
+			return waiting("policy_changed");
+		resourceConfigurationHash = retainedPolicy.resourceConfigurationHash;
+	} else if (capacity.resourceConfigurationHash !== resourceConfigurationHash) {
 		return waiting("capacity_mismatch");
+	}
+
 	const common = {
 		principal: sandbox.principal,
 		agent: management,
@@ -429,7 +442,7 @@ async function lockedContext(
 		return waiting("policy_changed");
 	const currentPolicy: SessionSandboxVerifiedPolicyV1 = {
 		...(controller === "sig-core-v1.0.12" ? { podController: controller } : {}),
-		...policy,
+		namespace: policy.namespace,
 		resourceConfigurationHash,
 		configurationRevision: runtimeRevision,
 		workloadRevision: deployment.workloadRevision,
@@ -541,7 +554,7 @@ async function settleRetainedStopReceipt(
 export async function claimSandboxReconciliation(
 	transaction: Transaction,
 	input: SandboxClaimRequest,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ): Promise<
 	| (SessionSandboxReconciliationClaimV1 & {
@@ -692,7 +705,7 @@ export async function claimSandboxReconciliation(
 async function ownedContext(
 	transaction: Transaction,
 	claim: SessionSandboxReconciliationClaimV1,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ) {
 	if (
@@ -754,7 +767,7 @@ export async function prepareSandboxReconciliation(
 	transaction: Transaction,
 	claim: SessionSandboxReconciliationClaimV1,
 	leaseDurationMs: number,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ): Promise<boolean> {
 	if (!(await ownedContext(transaction, claim, policy, directory)))
@@ -783,7 +796,7 @@ export async function transitionSandboxExecutorInstance(
 	transaction: Transaction,
 	claim: SessionSandboxReconciliationClaimV1,
 	mutation: ExecutorInstanceMutationV2,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ) {
 	await transaction`select pg_advisory_xact_lock_shared(hashtextextended(${`agent-infra/executor-instance-v2/${policy.namespace}`},0))`;
@@ -955,7 +968,7 @@ export async function recordSandboxExecutorStartup(
 	claim: SessionSandboxReconciliationClaimV1,
 	startupRef: string,
 	timeoutMs: number,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ): Promise<number | null> {
 	if (
@@ -1037,7 +1050,7 @@ async function readExecutorStartupRetirement(
 export async function hasSandboxExecutorRetirement(
 	transaction: Transaction,
 	claim: SessionSandboxReconciliationClaimV1,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ) {
 	const context = await ownedContext(transaction, claim, policy, directory);
@@ -1050,7 +1063,7 @@ export async function recordSandboxExecutorRetirement(
 	transaction: Transaction,
 	claim: SessionSandboxReconciliationClaimV1,
 	resources: readonly SessionSandboxResourceIdentityV1[],
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ) {
 	const context = await ownedContext(transaction, claim, policy, directory);
@@ -1135,7 +1148,7 @@ export async function recordSandboxDeletionProgress(
 	claim: SessionSandboxReconciliationClaimV1,
 	progress: SessionSandboxDeletionProgressV1,
 	leaseDurationMs: number,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ): Promise<
 	| {
@@ -1238,7 +1251,7 @@ export async function recordSandboxObservation(
 	transaction: Transaction,
 	claim: SessionSandboxReconciliationClaimV1,
 	observation: SessionSandboxObservationV1,
-	policy: SessionSandboxPolicyV1,
+	policy: SessionSandboxWorkerPolicyV1,
 	directory: TaskUserDirectoryV1 | undefined,
 ): Promise<"committed" | "stale" | "unknown"> {
 	const context = await ownedContext(transaction, claim, policy, directory);

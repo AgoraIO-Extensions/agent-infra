@@ -10,6 +10,7 @@ import {
 	type SessionSandboxLifecycleV1,
 	type SessionSandboxPolicyV1,
 	type SessionSandboxRuntimeStateV1,
+	type WorkloadExecutionCapacityV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
@@ -43,6 +44,33 @@ export const conversationSandboxReadBindingSql = `
  )
 `;
 
+export interface SessionSandboxWorkerPolicyV1 extends SessionSandboxPolicyV1 {
+	/** Checks the Worker deployment's approval and resource compatibility for retained compute. */
+	readonly retainedCapacityCurrent?: (
+		resourceConfigurationHash: string,
+		verifiedCapacity: WorkloadExecutionCapacityV1,
+	) => boolean;
+}
+
+export function isSessionSandboxCapacityCurrentV1(
+	resourceConfigurationHash: string,
+	verifiedCapacity: WorkloadExecutionCapacityV1,
+	workerPolicy?: SessionSandboxWorkerPolicyV1,
+): boolean {
+	if (
+		resourceConfigurationHash === verifiedCapacity.resourceConfigurationHash &&
+		(!workerPolicy ||
+			resourceConfigurationHash === workerPolicy.resourceConfigurationHash)
+	)
+		return true;
+	return (
+		workerPolicy?.retainedCapacityCurrent?.(
+			resourceConfigurationHash,
+			verifiedCapacity,
+		) ?? false
+	);
+}
+
 /**
  * Whether a prepared Sandbox policy still matches the Agent's current Runtime
  * revision, management fence and verified ready deployment. A Sandbox prepared
@@ -58,6 +86,10 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 	readonly managementFence: number;
 	readonly lifecycleRevision: number;
 	readonly workloadState: unknown;
+	readonly capacityCurrent?: (
+		resourceConfigurationHash: string,
+		verifiedCapacity: WorkloadExecutionCapacityV1,
+	) => boolean;
 }): boolean {
 	const { policy } = input;
 	if (!policy) return false;
@@ -67,6 +99,8 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 	);
 	if (!decoded || decoded.legacy || !decoded.state.verified) return false;
 	const verified = decoded.state.verified;
+	const capacity = verified.executionCapacity;
+	if (!capacity) return false;
 	const parsed = AgentWorkloadDesiredV1Schema.safeParse(verified.deployment);
 	if (!parsed.success) return false;
 	const deployment = parsed.data;
@@ -85,8 +119,10 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 		deployment.configRevision !== policy.configurationRevision ||
 		deployment.workloadRevision !== policy.workloadRevision ||
 		deployment.imageDigest !== policy.imageDigest ||
-		verified.executionCapacity?.resourceConfigurationHash !==
-			policy.resourceConfigurationHash
+		!(input.capacityCurrent ?? isSessionSandboxCapacityCurrentV1)(
+			policy.resourceConfigurationHash,
+			capacity,
+		)
 	);
 }
 
@@ -94,7 +130,7 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 export async function readSessionSandboxRuntimeState(
 	transaction: Transaction,
 	sandbox: SessionSandboxBindingV1,
-	workerPolicy: SessionSandboxPolicyV1,
+	workerPolicy: SessionSandboxWorkerPolicyV1,
 ): Promise<SessionSandboxRuntimeStateV1 | null> {
 	const [row] = await transaction<
 		{
@@ -211,6 +247,8 @@ export async function readSessionSandboxRuntimeState(
 			managementFence: Number(row.management_fence),
 			lifecycleRevision: Number(row.workload_revision),
 			workloadState: row.workload_state,
+			capacityCurrent: (hash, capacity) =>
+				isSessionSandboxCapacityCurrentV1(hash, capacity, workerPolicy),
 		})
 	)
 		return null;

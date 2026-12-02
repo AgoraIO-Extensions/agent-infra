@@ -347,6 +347,27 @@ export function workloadResourceConfigurationHashV1(
 	return sharedWorkloadResourceConfigurationHashV1(policy);
 }
 
+/** A compute default changes new allocations; the verified hash retains old placement. */
+export function originalSessionResourcePolicy(
+	policy: WorkloadRuntimeOptionsV1["policy"],
+	hash: string,
+): WorkloadRuntimeOptionsV1["policy"] | undefined {
+	if (workloadResourceConfigurationHashV1(policy) === hash) return policy;
+	const { sessionRuntimePlacement: _placement, ...base } = policy;
+	for (const placement of [
+		undefined,
+		{ architecture: "amd64", compute: "acs" },
+	] as const) {
+		const candidate = {
+			...base,
+			...(placement ? { sessionRuntimePlacement: placement } : {}),
+		};
+		if (workloadResourceConfigurationHashV1(candidate) === hash)
+			return candidate;
+	}
+	return undefined;
+}
+
 export function resolveWorkloadExecutionCapacityV1(
 	options: Pick<
 		WorkloadRuntimeOptionsV1,
@@ -377,6 +398,42 @@ export function resolveWorkloadExecutionCapacityV1(
 	if (matches.length > 1)
 		throw new TypeError("Workload execution capacity is ambiguous");
 	return matches[0];
+}
+
+/** Store admission and read-only Runtime queries use the same deployment inputs. */
+export function createSessionSandboxWorkerPolicyV1(
+	workload: Pick<
+		WorkloadRuntimeOptionsV1,
+		"policy" | "executionCapacityProfiles"
+	>,
+): import("@agent-infra/platform-store").SessionSandboxWorkerPolicyV1 {
+	return {
+		namespace: workload.policy.namespace,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(
+			workload.policy,
+		),
+		retainedCapacityCurrent(hash, verified) {
+			const policy = originalSessionResourcePolicy(workload.policy, hash);
+			if (
+				!policy ||
+				!originalSessionResourcePolicy(
+					workload.policy,
+					verified.resourceConfigurationHash,
+				)
+			)
+				return false;
+			const capacity = resolveWorkloadExecutionCapacityV1(
+				{ ...workload, policy },
+				verified.imageDigest,
+			);
+			return (
+				!!capacity &&
+				capacity.resourceProfileRef === verified.resourceProfileRef &&
+				capacity.maximumConcurrentExecutions >=
+					verified.maximumConcurrentExecutions
+			);
+		},
+	};
 }
 
 /** Capacity approval can be withdrawn without preventing the original execution's controls. */

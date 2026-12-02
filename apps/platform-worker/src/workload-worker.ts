@@ -34,6 +34,7 @@ import {
 } from "./template-publication-worker.js";
 import {
 	createWorkloadRuntimeV1,
+	originalSessionResourcePolicy,
 	type WorkloadRuntimeOptionsV1,
 } from "./workload-runtime.js";
 import { createWorkloadStepFailureLoggerV1 } from "./workload-step-failure.js";
@@ -186,12 +187,16 @@ export function createPlatformWorkloadWorkerV1(
 			);
 		},
 	});
+	const sessionComputeCompatible = (retained: string, verified: string) =>
+		!!originalSessionResourcePolicy(options.policy, retained) &&
+		!!originalSessionResourcePolicy(options.policy, verified);
 	const store = openPostgresWorkloadReconciliationStoreV1({
 		selection: "lifecycle",
 		databaseUrl: options.databaseUrl,
 		runtimeModelVersion: options.runtimeModelVersion,
 		retryDelayMs: pollIntervalMs,
 		idleSandboxReclaimAfterMs: options.idleSandboxReclaimAfterMs,
+		sessionComputeCompatible,
 	});
 	let monitorStore: typeof store | undefined;
 	let externalServices: ExternalServiceStore | undefined;
@@ -234,6 +239,7 @@ export function createPlatformWorkloadWorkerV1(
 			runtimeModelVersion: options.runtimeModelVersion,
 			retryDelayMs: pollIntervalMs,
 			idleSandboxReclaimAfterMs: options.idleSandboxReclaimAfterMs,
+			sessionComputeCompatible,
 			selection: "monitor",
 		});
 		externalServices = new ExternalServiceStore(options.databaseUrl);

@@ -98,6 +98,7 @@ import {
 	createWorkloadReadinessAuthorizationV1,
 } from "./workload-deployment.js";
 import {
+	createSessionSandboxWorkerPolicyV1,
 	createWorkloadReadinessLedgerV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
@@ -1352,12 +1353,7 @@ async function createPreparedOwning(
 					? (evaluationAuthority?.current(record.boundary) ??
 						Promise.resolve(false))
 					: wecomDeployment.channelAuthorizationCurrent(record, signal),
-			sandboxPolicy: {
-				namespace: workload.policy.namespace,
-				resourceConfigurationHash: workloadResourceConfigurationHashV1(
-					workload.policy,
-				),
-			},
+			sandboxPolicy: createSessionSandboxWorkerPolicyV1(workload),
 			isCoreSandboxPodReplaced: (
 				binding: import("@agent-infra/platform-store").CoreSandboxPodProbeV1,
 			) =>

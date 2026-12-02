@@ -16,7 +16,6 @@ import {
 	parseConversationPersistedEventPayloadV1,
 	type SessionSandboxDeletionProgressV1,
 	type SessionSandboxObservationV1,
-	type SessionSandboxPolicyV1,
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxResourceIdentityV1,
 	sessionSandboxRetryDelayMsV1,
@@ -33,6 +32,7 @@ import {
 	PostgresTaskAuthorizationStoreV1,
 	platformQueueResourceSnapshotTimeoutMs,
 	type SessionSandboxClaimWaitReasonV1,
+	type SessionSandboxWorkerPolicyV1,
 } from "@agent-infra/platform-store";
 import {
 	type BrowserHandoffCommandInvocationV1,
@@ -75,7 +75,7 @@ export interface PlatformConversationWorkerOptionsV2
 	readonly safetyEvidenceWindow?: import("@agent-infra/contracts/runtime").RuntimeSafetyEvidenceWindowV1;
 	/** Closes deployment-owned stores assembled outside the Worker process. */
 	readonly closeDeployment?: () => Promise<void>;
-	readonly sandboxPolicy: SessionSandboxPolicyV1;
+	readonly sandboxPolicy: SessionSandboxWorkerPolicyV1;
 	readonly isCoreSandboxPodReplaced?: (
 		binding: CoreSandboxPodProbeV1,
 	) => Promise<boolean>;
