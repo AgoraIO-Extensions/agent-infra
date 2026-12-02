@@ -1,0 +1,478 @@
+import assert from "node:assert/strict";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { handle } from "../scripts/dev-agents/hook.mjs";
+import {
+	codexSessions,
+	deliver,
+	evaluate,
+	githubStatus,
+	sessionStatus,
+	supersededBy,
+} from "../scripts/dev-agents/patrol.mjs";
+import { addNotice, takeNotices } from "../scripts/dev-agents/state.mjs";
+
+const now = new Date("2026-12-02T12:00:00Z");
+const hoursAgo = (hours) =>
+	new Date(now.getTime() - hours * 3_600_000).toISOString();
+const ACTIVE = "11111111-1111-4111-8111-111111111111";
+const IDLE = "22222222-2222-4222-8222-222222222222";
+const ARCHIVED = "33333333-3333-4333-8333-333333333333";
+
+function withDir(action) {
+	const dir = mkdtempSync(join(tmpdir(), "dev-agents-patrol-"));
+	try {
+		return action(dir);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function pull(number, fields = {}) {
+	return {
+		number,
+		title: `PR ${number}`,
+		url: `https://github.com/AgoraIO-Extensions/agent-infra/pull/${number}`,
+		isDraft: false,
+		updatedAt: hoursAgo(1),
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "BLOCKED",
+		baseRefName: "main",
+		body: "Refs #101",
+		author: "owner",
+		labels: ["agent:codex"],
+		behindBy: 0,
+		comments: [],
+		...fields,
+	};
+}
+
+function snapshot() {
+	return {
+		viewer: "owner",
+		owners: {
+			101: { session: ACTIVE },
+			102: { session: ARCHIVED },
+			103: { session: IDLE },
+		},
+		sessions: new Map([
+			[ACTIVE, { archived: false, mtimeMs: now.getTime() - 60_000 }],
+			[IDLE, { archived: false, mtimeMs: now.getTime() - 30 * 3_600_000 }],
+			[ARCHIVED, { archived: true, mtimeMs: now.getTime() }],
+		]),
+		github: {},
+		disk: { freeBytes: 31 * 1024 ** 3 },
+		pulls: [
+			pull(1, { isDraft: true, updatedAt: hoursAgo(13) }),
+			pull(2, { mergeable: "CONFLICTING", body: "Refs #102" }),
+			pull(3, { behindBy: 25, body: "Refs #103" }),
+			pull(4, { comments: ["Superseded by #9, closing later."] }),
+			pull(5, {
+				mergeable: "CONFLICTING",
+				author: "someone-else",
+				labels: [],
+			}),
+			pull(6),
+			pull(7, { body: "Refs #104" }),
+		],
+		blockers: [
+			{ key: "pr-50", kind: "pr", status: "located", waiting: [101] },
+			{ key: "pr-51", kind: "pr", status: "investigating", waiting: [101] },
+			{ key: "deploy-p1", kind: "deploy", status: "waiting", waiting: [101] },
+			{ key: "deploy-p2", kind: "deploy", status: "waiting", waiting: [101] },
+			{ key: "deploy-p3", kind: "deploy", status: "waiting", waiting: [101] },
+			{ key: "github", kind: "global", status: "located", waiting: [] },
+			{
+				key: "deploy-4519-cold-start",
+				kind: "deploy",
+				status: "investigating",
+				investigator: "verifier",
+				claimedAt: hoursAgo(3),
+				waiting: [101],
+			},
+			{ key: "old", kind: "global", status: "resolved", waiting: [] },
+		],
+		pullDiagnosis: (number) =>
+			number === 50
+				? {
+						state: "OPEN",
+						summary: "",
+						blockers: [
+							{
+								kind: "check-failed",
+								owner: "implementer",
+								detail: "1 个检查未通过：CI（FAILURE）。",
+								next: "读失败 job 的日志并修复。",
+							},
+						],
+					}
+				: { state: "MERGED", summary: "", blockers: [] },
+		deployTargets: ["production", "p1"],
+		deployStatus: (target) =>
+			target === "p2"
+				? {
+						status: "running",
+						active: [
+							{ run: 90, command: "deploy", state: "running", minutes: 10 },
+						],
+						findings: [],
+					}
+				: target === "p3"
+					? {
+							status: "idle",
+							active: [],
+							lastWrite: { run: 91, conclusion: "success" },
+							findings: [],
+						}
+					: target === "p1"
+						? {
+								status: "chain-failed",
+								active: [],
+								failure: { run: 77 },
+								findings: [
+									{
+										kind: "chain-failed",
+										detail:
+											"最近一次写入 77 失败，错误码 PREVIEW_PREFLIGHT_PREPARATION_FAILED。",
+									},
+								],
+							}
+						: {
+								status: "idle",
+								active: [],
+								lastWrite: { run: 88, conclusion: "cancelled" },
+								findings: [
+									{
+										kind: "cancelled",
+										detail: "最近一次写入 88 被取消，当前没有排队的写入。",
+									},
+									{
+										kind: "undeployed",
+										detail: "上次成功部署后合入了 2 个 PR。",
+									},
+								],
+							},
+	};
+}
+
+test("the patrol reports each kind of finding and routes it to its owner", () => {
+	const { findings, resolutions, evaluated, errors } = evaluate(
+		snapshot(),
+		now,
+	);
+	const byKey = Object.fromEntries(findings.map((item) => [item.key, item]));
+	assert.deepEqual(errors, []);
+	assert.deepEqual(Object.keys(byKey).sort(), [
+		"blocker-deploy-4519-cold-start",
+		"blocker-deploy-p1",
+		"blocker-pr-50",
+		"deploy-production",
+		"disk",
+		"pr-1",
+		"pr-2",
+		"pr-3",
+		"pr-4",
+		"pr-7",
+	]);
+	assert.equal(byKey["pr-1"].state, "stale-draft");
+	assert.deepEqual(byKey["pr-1"].sessions, [ACTIVE]);
+	assert.equal(byKey["pr-1"].human, false);
+	assert.match(byKey["pr-1"].text, /Draft 已 13 小时没有动静/);
+	assert.equal(byKey["pr-2"].state, "base,owner-gone");
+	assert.deepEqual(byKey["pr-2"].sessions, []);
+	assert.equal(byKey["pr-2"].human, true);
+	assert.match(byKey["pr-2"].text, /state\.mjs own 102/);
+	assert.equal(byKey["pr-3"].state, "base");
+	assert.deepEqual(byKey["pr-3"].sessions, [IDLE]);
+	assert.equal(byKey["pr-3"].human, true);
+	assert.match(byKey["pr-3"].text, /落后 main 25 个提交.*24 小时以上没有活动/);
+	assert.equal(byKey["pr-4"].state, "superseded");
+	assert.match(byKey["pr-4"].text, /已被 #9 替代/);
+	assert.equal(byKey["pr-7"].state, "owner-gone");
+	assert.match(byKey["pr-7"].text, /找不到负责会话/);
+	assert.equal(byKey["blocker-pr-50"].state, "check-failed");
+	assert.deepEqual(byKey["blocker-pr-50"].sessions, [ACTIVE]);
+	assert.equal(byKey["blocker-pr-50"].human, false);
+	assert.equal(byKey["blocker-deploy-p1"].state, "chain-failed:77");
+	assert.match(
+		byKey["blocker-deploy-4519-cold-start"].text,
+		/排查者 verifier 已超时未更新/,
+	);
+	assert.deepEqual(byKey["blocker-deploy-4519-cold-start"].sessions, [ACTIVE]);
+	assert.equal(byKey["deploy-production"].state, "cancelled:88");
+	assert.equal(byKey["deploy-production"].human, true);
+	assert.equal(byKey.disk.human, true);
+	assert.deepEqual(byKey.disk.sessions, [ACTIVE]);
+	assert.match(byKey.disk.text, /剩余 31 GiB，低于 50 GiB/);
+	assert.deepEqual(resolutions, [
+		{ key: "pr-51", conclusion: "巡检：PR 已 MERGED" },
+		{
+			key: "deploy-p3",
+			conclusion: "巡检：p3 最近一次写入成功，没有进行中的写入",
+		},
+		{ key: "github", conclusion: "巡检：条件已恢复" },
+	]);
+	assert.deepEqual(evaluated.sort(), [
+		"blockers",
+		"deploy-p1",
+		"deploy-production",
+		"disk",
+		"github",
+		"pulls",
+	]);
+});
+
+test("global GitHub failures are reported and skipped reads stay unevaluated", () => {
+	const auth = evaluate(
+		{
+			...snapshot(),
+			github: { error: "auth" },
+			pulls: undefined,
+			blockers: undefined,
+			deployTargets: [],
+		},
+		now,
+	);
+	const github = auth.findings.find((item) => item.key === "github");
+	assert.equal(github.state, "auth");
+	assert.equal(github.human, true);
+	assert.deepEqual(github.sessions, [ACTIVE]);
+	assert.deepEqual(auth.evaluated.sort(), ["disk", "github"]);
+	const quota = evaluate(
+		{
+			...snapshot(),
+			github: { error: "quota", reset: "2026-12-02T13:00:00Z" },
+			pulls: undefined,
+			blockers: undefined,
+			deployTargets: [],
+		},
+		now,
+	);
+	assert.equal(
+		quota.findings.find((item) => item.key === "github").human,
+		false,
+	);
+	const network = evaluate(
+		{
+			...snapshot(),
+			github: { error: "network" },
+			pulls: undefined,
+			blockers: undefined,
+			deployTargets: [],
+		},
+		now,
+	);
+	assert.deepEqual(network.evaluated, ["disk"]);
+});
+
+test("each finding is delivered once per state to sessions and to the human", () =>
+	withDir((dir) => {
+		const messages = [];
+		let fail = false;
+		const notify = (message) => {
+			if (fail) return "WeCom 不可用";
+			messages.push(message);
+			return true;
+		};
+		const run = (findings, evaluated = ["pulls", "disk"]) =>
+			deliver({ findings, evaluated }, { dir, now, notify });
+		const draft = {
+			key: "pr-1",
+			state: "stale-draft",
+			text: "PR #1：Draft 已 13 小时没有动静。下一步：gh pr ready。",
+			sessions: [ACTIVE],
+			human: false,
+		};
+		const disk = {
+			key: "disk",
+			state: "low",
+			text: "磁盘：剩余 31 GiB。下一步：清理。",
+			sessions: [ACTIVE],
+			human: true,
+		};
+		const first = run([draft, disk]);
+		assert.deepEqual(
+			first.notices.map((item) => item.key),
+			["pr-1", "disk"],
+		);
+		assert.equal(first.humanSent, true);
+		assert.equal(messages.length, 1);
+		assert.match(messages[0], /需要你处理：\n- 磁盘：剩余 31 GiB/);
+		assert.deepEqual(
+			takeNotices(ACTIVE, { dir }).map((item) => item.key),
+			["pr-1", "disk"],
+		);
+		const again = run([draft, disk]);
+		assert.deepEqual(again.notices, []);
+		assert.deepEqual(again.human, []);
+		assert.equal(messages.length, 1);
+		assert.deepEqual(takeNotices(ACTIVE, { dir }), []);
+
+		const conflict = { ...draft, state: "conflict,stale-draft" };
+		assert.deepEqual(
+			run([conflict, disk]).notices.map((item) => item.key),
+			["pr-1"],
+		);
+
+		fail = true;
+		const gone = { ...conflict, key: "pr-2", human: true, sessions: [] };
+		const failed = run([conflict, disk, gone]);
+		assert.equal(failed.humanSent, false);
+		assert.equal(failed.humanError, "WeCom 不可用");
+		fail = false;
+		assert.deepEqual(run([conflict, disk, gone]).human, ["pr-2"]);
+		assert.equal(messages.length, 2);
+
+		run([conflict, gone], ["pulls"]);
+		assert.deepEqual(run([conflict, gone, disk], ["pulls"]).human, []);
+		run([conflict, gone], ["pulls", "disk"]);
+		assert.deepEqual(run([conflict, gone, disk]).human, ["disk"]);
+		const sent = JSON.parse(
+			readFileSync(join(dir, "patrol", "sent.json"), "utf8"),
+		);
+		assert.equal(sent["human|disk"], "low");
+		assert.equal(
+			deliver(
+				{ findings: [{ ...disk, state: "lower" }], evaluated: [] },
+				{ dir, now, dryRun: true },
+			).human[0],
+			"disk",
+		);
+		assert.equal(
+			JSON.parse(readFileSync(join(dir, "patrol", "sent.json"), "utf8"))[
+				"human|disk"
+			],
+			"low",
+		);
+	}));
+
+test("prompt submit and stop hooks inject unread notices once", async () =>
+	withDir(async (dir) => {
+		const cwd = process.cwd();
+		const hook = (payload) =>
+			handle({ session_id: ACTIVE, cwd, ...payload }, { dir });
+		addNotice(
+			ACTIVE,
+			{
+				key: "pr-1",
+				state: "stale-draft",
+				text: "PR #1：Draft 已 13 小时没有动静。",
+			},
+			{ dir, now },
+		);
+		const prompt = await hook({ hook_event_name: "UserPromptSubmit" });
+		assert.equal(prompt.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+		assert.match(prompt.hookSpecificOutput.additionalContext, /PR #1：Draft/);
+		assert.equal(await hook({ hook_event_name: "UserPromptSubmit" }), null);
+		addNotice(
+			ACTIVE,
+			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
+			{ dir, now },
+		);
+		assert.equal(
+			await hook({ hook_event_name: "Stop", stop_hook_active: true }),
+			null,
+		);
+		const stop = await hook({
+			hook_event_name: "Stop",
+			stop_hook_active: false,
+		});
+		assert.equal(stop.decision, "block");
+		assert.match(stop.reason, /磁盘：剩余 31 GiB/);
+		assert.equal(
+			await hook({ hook_event_name: "Stop", stop_hook_active: false }),
+			null,
+		);
+		addNotice(
+			IDLE,
+			{ key: "disk", state: "low", text: "磁盘：剩余 31 GiB。" },
+			{ dir, now },
+		);
+		assert.equal(
+			await hook({ hook_event_name: "Stop", session_id: IDLE, cwd: tmpdir() }),
+			null,
+		);
+		assert.equal(takeNotices(IDLE, { dir }).length, 1);
+	}));
+
+test("Codex sessions are found by rollout file, and idle or archived ones are told apart", () =>
+	withDir((home) => {
+		const day = join(home, "sessions", "2026", "12", "02");
+		mkdirSync(day, { recursive: true });
+		mkdirSync(join(home, "archived_sessions"));
+		const active = join(day, `rollout-2026-12-02T10-00-00-${ACTIVE}.jsonl`);
+		const idle = join(day, `rollout-2026-12-01T01-00-00-${IDLE}.jsonl`);
+		writeFileSync(active, "{}\n");
+		writeFileSync(idle, "{}\n");
+		writeFileSync(
+			join(
+				home,
+				"archived_sessions",
+				`rollout-2026-11-30T01-00-00-${ARCHIVED}.jsonl`,
+			),
+			"{}\n",
+		);
+		utimesSync(active, now, now);
+		const old = new Date(now.getTime() - 30 * 3_600_000);
+		utimesSync(idle, old, old);
+		const sessions = codexSessions(home);
+		assert.equal(sessionStatus(ACTIVE, sessions, now), "active");
+		assert.equal(sessionStatus(IDLE, sessions, now), "idle");
+		assert.equal(sessionStatus(ARCHIVED, sessions, now), "gone");
+		assert.equal(
+			sessionStatus("44444444-4444-4444-8444-444444444444", sessions, now),
+			"gone",
+		);
+		assert.equal(sessionStatus("sess_kiro-1", sessions, now), "unknown");
+		assert.equal(sessionStatus(null, sessions, now), "missing");
+	}));
+
+test("GitHub status separates bad credentials, empty quota and network errors", () => {
+	const fail = (message) => () => {
+		const error = new Error("Command failed: gh api rate_limit");
+		error.stderr = message;
+		throw error;
+	};
+	assert.deepEqual(githubStatus(fail("HTTP 401: Bad credentials")), {
+		error: "auth",
+	});
+	const quota = githubStatus(() =>
+		JSON.stringify({
+			resources: {
+				core: { remaining: 0, reset: 1796216400 },
+				graphql: { remaining: 10, reset: 1796216000 },
+			},
+		}),
+	);
+	assert.equal(quota.error, "quota");
+	assert.equal(quota.reset, "2026-12-02T13:00:00Z");
+	assert.deepEqual(
+		githubStatus(() =>
+			JSON.stringify({ resources: { core: { remaining: 9 } } }),
+		),
+		{},
+	);
+	let calls = 0;
+	const network = githubStatus(() => {
+		calls += 1;
+		return fail("LibreSSL SSL_connect: SSL_ERROR_SYSCALL")();
+	});
+	assert.equal(network.error, "network");
+	assert.equal(calls, 3);
+});
+
+test("superseded markers are read from English and Chinese text", () => {
+	assert.equal(supersededBy(["Superseded by #12"]), 12);
+	assert.equal(supersededBy(["", "本 PR 已被 #34 取代"]), 34);
+	assert.equal(supersededBy(["改由 PR #56 交付"]), 56);
+	assert.equal(supersededBy(["Supersedes #78"]), null);
+});

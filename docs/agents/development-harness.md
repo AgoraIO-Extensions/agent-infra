@@ -62,6 +62,10 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
     "SessionStart": [{ "matcher": ".*", "hooks": [{ "type": "command", "timeout": 30,
       "command": "node <最新 main checkout>/scripts/dev-agents/hook.mjs" }] }],
     "PreToolUse": [{ "matcher": ".*", "hooks": [{ "type": "command", "timeout": 90,
+      "command": "node <最新 main checkout>/scripts/dev-agents/hook.mjs" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "timeout": 30,
+      "command": "node <最新 main checkout>/scripts/dev-agents/hook.mjs" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "timeout": 30,
       "command": "node <最新 main checkout>/scripts/dev-agents/hook.mjs" }] }]
   }
 }
@@ -72,6 +76,32 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - `PreToolUse`：执行 [`guard.mjs`](../../scripts/dev-agents/guard.mjs) 的规则。`gh pr create` 前会 fetch main，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文。
 - `SessionStart`：输出本会话的任务卡；启动时，干净的 detached checkout 会快进到最新 main。
+- `UserPromptSubmit`、`Stop`：把巡检写给本会话的未读通知注入上下文，每条只送达一次。`Stop` 有未读通知时请求再跑一轮，
+  `stop_hook_active` 为真时不再请求。
+
+巡检用 `node scripts/dev-agents/patrol.mjs [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，只写本地状态，
+不派单、不触发部署：
+
+- 本仓库的 open PR：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交、正文或评论写明已被替代却未关闭、
+  负责会话已归档或找不到。
+- 本地状态中未解决的卡点：PR 卡点按 `pr-blockers.mjs` 重新诊断，部署卡点按 `queue-status.mjs --target` 重新读取。
+  PR 已关闭或没有阻塞项、部署目标最近一次写入成功且没有进行中的写入时标为 resolved；排查超时的提醒等待它的会话。
+- 生产与 p1 的部署：失败、被取消且没有排队、镜像同步未成功，或排队超过 60 分钟、运行超过 90 分钟的写入。
+- 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB。
+
+发现按 `owners.json` 中 Issue 的负责主会话写成通知；负责会话 24 小时以上没有活动、已归档或找不到，以及没有负责会话的
+事项，合成一条消息经 `--notify` 命令发给人，消息从 stdin 传入。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
+消失后再出现时重新送达。最近一次结果写在本地状态目录的 `patrol/last.json`。
+
+在 Codex Desktop 中为巡检创建 cron automation：项目选保持在最新 main 的 checkout，频率每 15 分钟，模型
+`gpt-6-luna`、推理强度 `medium`，提示词为：
+
+```text
+在当前 checkout 运行 `node scripts/dev-agents/patrol.mjs --notify '<发给人的命令>'`，原样回复它的输出。
+不要派单、不要修改 GitHub 或部署，也不要处理输出中的事项；退出码 2 表示部分读取失败，照样回复。
+```
+
+`<发给人的命令>` 写本机的企业微信发送命令，位置见用户级共享信息。Codex Desktop 需要保持打开，automation 才会运行。
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
 namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在
