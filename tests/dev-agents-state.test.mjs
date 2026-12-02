@@ -6,6 +6,7 @@ import test from "node:test";
 import {
 	acceptanceCriteriaNotPassed,
 	checkPullRequestCreate,
+	fetchMain,
 } from "../scripts/dev-agents/hook.mjs";
 import {
 	logIssue,
@@ -281,6 +282,22 @@ test("fetching main is retried before the PR check gives up", async () => {
 			await checkPullRequestCreate(argv, dir, flaky(4)),
 			/连续 4 次 fetch/,
 		);
+		const timeouts = [];
+		const failing = (_command, _args, options) => {
+			timeouts.push(options.timeout);
+			throw new Error("SSL_ERROR_SYSCALL");
+		};
+		assert.equal(
+			fetchMain(dir, failing, () => {}),
+			false,
+		);
+		assert.deepEqual(timeouts, [15_000, 15_000, 15_000, 15_000]);
+		timeouts.length = 0;
+		assert.equal(
+			fetchMain(dir, failing, () => {}, { attempts: 1, timeout: 12_000 }),
+			false,
+		);
+		assert.deepEqual(timeouts, [12_000]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

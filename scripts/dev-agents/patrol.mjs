@@ -19,11 +19,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
 } from "../../.github/scripts/pr-gates.mjs";
+import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
 import { diagnose, readPullRequest } from "./pr-blockers.mjs";
 import {
 	addNotice,
@@ -749,7 +750,8 @@ export function formatReport(report) {
 	return lines.join("\n");
 }
 
-const usage = `用法：node scripts/dev-agents/patrol.mjs [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+  --refresh  先把脚本所在的 checkout 快进到最新 main（仅当它干净且停在 detached HEAD），供下一轮使用。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
   --dry-run  只输出发现，不写通知、不发送、不更新卡点。`;
 
@@ -762,6 +764,12 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		const index = argv.indexOf(name);
 		return index >= 0 ? argv[index + 1] : undefined;
 	};
+	if (argv.includes("--refresh")) {
+		const root = repositoryRoot(
+			fileURLToPath(new URL("../..", import.meta.url)),
+		);
+		if (root) refreshDetachedCheckout(root);
+	}
 	const targets = value("--targets")
 		?.split(",")
 		.map((item) => item.trim())
