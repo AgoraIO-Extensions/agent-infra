@@ -39,6 +39,35 @@ export function isDeployWorkflow(reference) {
 	return DEPLOY_WORKFLOW_FILES.has(file) || DEPLOY_WORKFLOW_NAMES.has(value);
 }
 
+// Read-only deploy commands are open to every session; business acceptance
+// is open to the verifier as well; every other command is a write.
+const READ_ONLY_DEPLOY_COMMANDS = new Set(["status", "diff", "verify"]);
+
+export function deployCommandAllowed(workflow, command, actor) {
+	const file = String(workflow ?? "")
+		.toLowerCase()
+		.split("@")[0]
+		.split("/")
+		.at(-1);
+	if (
+		![
+			"deploy-production.yml",
+			"deploy-preview.yml",
+			"deploy production",
+			"deploy preview",
+		].includes(file)
+	)
+		return false;
+	if (READ_ONLY_DEPLOY_COMMANDS.has(command)) return true;
+	return command === "accept" && actor === "verifier";
+}
+
+function dispatchCommand(argv, key = "command") {
+	const fields = optionValues(argv, ["-f", "-F", "--field", "--raw-field"]);
+	const match = fields.find((field) => field.startsWith(`${key}=`));
+	return match ? match.slice(key.length + 1) : "";
+}
+
 const releaseOnly =
 	"部署写操作只由发布 Agent（releaser）执行，主会话和其他 Agent 请派发布 Agent 处理（ADR-0059）。";
 
@@ -112,7 +141,11 @@ async function ghRule(argv, actor, context) {
 	}
 	if (group === "workflow" && action === "run" && actor !== "releaser") {
 		const [workflow] = positionals(argv, 3);
-		if (isDeployWorkflow(workflow)) return releaseOnly;
+		if (
+			isDeployWorkflow(workflow) &&
+			!deployCommandAllowed(workflow, dispatchCommand(argv), actor)
+		)
+			return releaseOnly;
 	}
 	if (
 		group === "run" &&
@@ -153,7 +186,15 @@ async function apiRule(argv, actor, context) {
 	}
 	if (actor === "releaser") return null;
 	const dispatch = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
-	if (dispatch && isDeployWorkflow(decodeURIComponent(dispatch[1])))
+	if (
+		dispatch &&
+		isDeployWorkflow(decodeURIComponent(dispatch[1])) &&
+		!deployCommandAllowed(
+			decodeURIComponent(dispatch[1]),
+			dispatchCommand(argv, "inputs[command]"),
+			actor,
+		)
+	)
 		return releaseOnly;
 	const run =
 		/\/actions\/runs\/(\d+)\/(cancel|force-cancel|rerun|rerun-failed-jobs)$/.exec(

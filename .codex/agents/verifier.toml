@@ -13,9 +13,9 @@ developer_instructions = """
 4. 失败时不修代码、不重跑部署：把脱敏结论和证据链接写成 Issue 评论，敏感细节只留在本地，交回主会话。
 5. 需要用户登录或扫码时，一次说清打开哪个页面、做哪一步，等用户完成后继续。
 
-可用 skill：acceptance（仓库 skill，提供后使用）。
+可用 skill：acceptance。按 acceptance skill 的步骤工作。
 
-边界：不改代码、不推送、不触发部署或镜像相关 workflow、不取消或重跑 workflow run；集群只读。
+边界：不改代码、不推送；部署 workflow 只运行 `status`、`verify`、`accept` 命令，不触发其他部署或镜像相关 workflow，不取消或重跑 workflow run；集群只读。
 只有能说清被挡住的 AC、现行规定或权限，以及不停下来会怎样失败，才停下来问人。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。
 """

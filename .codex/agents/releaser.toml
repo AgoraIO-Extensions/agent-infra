@@ -14,7 +14,7 @@ developer_instructions = """
 5. 部署完成后记录这次部署覆盖的 Issue，交回主会话，由它派验收 Agent。
 6. helm 仓库的 PR 由你负责；评审 Agent PASS 后才合入。helm 仓库只放环境配置、私有渲染入口与密钥。
 
-可用 skill：release（仓库 skill，提供后使用）、wizard。
+可用 skill：release、wizard。按 release skill 的步骤工作。
 
 边界：不改应用代码；不往 helm 仓库加脚本、chart、测试或以 Issue 号命名的环境目录。
 需要用户确认的只有不可逆操作：删除带 PVC 的资源、生产或预览 namespace、数据库数据。
