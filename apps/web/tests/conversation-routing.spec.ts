@@ -49,6 +49,7 @@ async function routingFixture(
 		recentFailureStatus,
 		owner = false,
 		nativeCapabilities,
+		modelName,
 	}: {
 		agentId?: string;
 		agentName?: string;
@@ -62,19 +63,29 @@ async function routingFixture(
 		owner?: boolean;
 		/** 开启原生命令目录，并让命令与 Skill 目录各返回这么多项。 */
 		nativeCapabilities?: number;
+		modelName?: string;
 	} = {},
 ) {
 	const requests: { method: string; path: string[]; search: string }[] = [];
 	const unexpected: string[] = [];
+	const base = pilotFakeScenariosV2.starting.response.body;
 	const agent = AgentProjectionV2Schema.parse({
-		...pilotFakeScenariosV2.starting.response.body,
+		...base,
 		agentId,
 		name: agentName,
 		managementStatus: stopped ? "stopped" : "available",
 		serviceAvailability: stopped ? null : "ready",
 		capabilities: {
-			...pilotFakeScenariosV2.starting.response.body.capabilities,
+			...base.capabilities,
 			nativeMetadata: nativeCapabilities !== undefined,
+		},
+		configuration: {
+			...base.configuration,
+			modelOptions: base.configuration.modelOptions.map((option) =>
+				modelName && option.optionId === base.configuration.defaultModelOptionId
+					? { ...option, displayName: modelName }
+					: option,
+			),
 		},
 	});
 	const ids = [conversationId, "conversation-second", "conversation-created"];
@@ -1507,6 +1518,8 @@ test("preserves native slash commands when the directory cannot be read", async 
 });
 
 for (const viewport of [
+	{ width: 1366, height: 480 },
+	{ width: 1366, height: 491 },
 	{ width: 1366, height: 499 },
 	{ width: 1366, height: 500 },
 	{ width: 820, height: 600 },
@@ -1590,6 +1603,7 @@ for (const viewport of [
 		// 时间线至少放得下一条完整的单行消息。
 		const last = page.getByRole("article", { name: "受控员工的消息" }).last();
 		await last.scrollIntoViewIfNeeded();
+		await expect(last).toBeInViewport({ ratio: 1 });
 		await expect(last.locator(".chat-message-body")).toBeInViewport({
 			ratio: 1,
 		});
@@ -1603,6 +1617,40 @@ for (const viewport of [
 	});
 }
 
+const longModelName = "gpt-6.2-astra enterprise high-priority model";
+
+test("leaves room for pointer input with a long model name at 320 by 370", async ({
+	page,
+}, info) => {
+	test.skip(info.project.name !== "desktop", "The viewport runs once.");
+	await page.setViewportSize({ width: 320, height: 370 });
+	const fixture = await routingFixture(page, { modelName: longModelName });
+	await page.goto(canonical(fixture.agentId, fixture.conversationId));
+	await assertChat(page);
+	await expect(
+		page.getByRole("button", { name: `选择模型，当前 ${longModelName}` }),
+	).toBeInViewport({ ratio: 1 });
+	const input = page.getByLabel("消息", { exact: true });
+	await expect(input).toBeInViewport({ ratio: 1 });
+	const draft = "可见草稿";
+	const contentWidth = await input.evaluate((element) => {
+		const { paddingLeft, paddingRight } = getComputedStyle(element);
+		return (
+			element.clientWidth -
+			Number.parseFloat(paddingLeft) -
+			Number.parseFloat(paddingRight)
+		);
+	});
+	expect(contentWidth).toBeGreaterThanOrEqual(64);
+	await input.click({ position: { x: 24, y: 16 } });
+	await page.keyboard.type(draft);
+	await expect(input).toHaveValue(draft);
+	await expect(
+		page.getByRole("button", { name: "发送", exact: true }),
+	).toBeInViewport({ ratio: 1 });
+	expect(fixture.unexpected).toEqual([]);
+});
+
 for (const viewport of [
 	{ width: 320, height: 370 },
 	{ width: 1366, height: 499 },
@@ -1610,13 +1658,14 @@ for (const viewport of [
 	{ width: 390, height: 844 },
 	{ width: 1440, height: 900 },
 ]) {
-	test(`keeps the title and selected command reachable at ${viewport.width} by ${viewport.height}`, async ({
+	test(`keeps the title and selected Skill reachable at ${viewport.width} by ${viewport.height}`, async ({
 		page,
 	}, info) => {
 		test.skip(info.project.name !== "desktop", "The viewport list runs once.");
 		await page.setViewportSize(viewport);
 		const fixture = await routingFixture(page, {
 			nativeCapabilities: 4,
+			modelName: viewport.width === 320 ? longModelName : undefined,
 		});
 		const completed = history(fixture.conversationId, [
 			{
@@ -1674,26 +1723,39 @@ for (const viewport of [
 		}
 
 		const input = page.getByLabel("消息", { exact: true });
-		await input.fill("/");
+		await input.fill("/受控 Skill-1");
 		await expect(
 			page
 				.getByRole("listbox", { name: "命令与 Skill 搜索结果" })
 				.getByRole("option"),
-		).toHaveCount(4);
+		).toHaveCount(1);
 		await page.keyboard.press("ArrowDown");
 		await page.keyboard.press("Enter");
 		await expect(page.locator(".capability-selection")).toBeVisible();
 		await expect(input).toBeFocused();
 		await expect(input).toBeEditable();
-		await input.scrollIntoViewIfNeeded();
 		await expect(input).toBeInViewport({ ratio: 1 });
 		const send = page.getByRole("button", { name: "确认发送", exact: true });
 		await expect(send).toBeEnabled();
-		await send.focus();
-		await expect(send).toBeFocused();
 		await expect(send).toBeInViewport({ ratio: 1 });
+		await page.keyboard.type("列出变更");
+		await expect(input).toHaveValue("列出变更");
 		await expect(input).toBeInViewport({ ratio: 1 });
-		await send.click({ trial: true });
+		await expect(send).toBeInViewport({ ratio: 1 });
+		expect(
+			await page.evaluate(() => ({
+				rootOverflow: document.documentElement.scrollHeight - innerHeight,
+				windowScroll: window.scrollY,
+			})),
+		).toEqual({ rootOverflow: 0, windowScroll: 0 });
+		expect(
+			await send.evaluate((button) => {
+				const { x, y, width, height } = button.getBoundingClientRect();
+				return button.contains(
+					document.elementFromPoint(x + width / 2, y + height / 2),
+				);
+			}),
+		).toBe(true);
 		const selectedTimeline = await timeline.boundingBox();
 		const composer = await page.locator("form.composer-zone").boundingBox();
 		if (!selectedTimeline || !composer)

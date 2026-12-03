@@ -2593,8 +2593,9 @@ html {
 	.chat-thread:not([hidden]) {
 		gap: 6px;
 	}
-	/* 浏览器卡、提示等额外内容在对话列内滚动，不撑出整页；对话视图本身恰好放下，不产生第二处滚动。 */
+	/* 额外内容在对话列内滚动；定位在这里的辅助标签也随对话列裁切，避免撑出整页。 */
 	.conversation-columns > .chat-workspace {
+		position: relative;
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		scroll-padding-block: 8px;
@@ -2603,8 +2604,17 @@ html {
 		min-height: 80px;
 		padding-block: 8px;
 	}
-	.chat-thread:has(> .conversation-title) > .timeline {
-		min-height: 72px;
+	/* 输入框和工具栏共享一行，模型名缩略显示，输入框保留可编辑宽度。 */
+	.chat-thread:has(> .conversation-title) > .composer-zone {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) fit-content(56%);
+		align-items: end;
+		& > :not([data-slot="textarea"], .composer-controls) {
+			grid-column: 1 / -1;
+		}
+		& > [data-slot="textarea"]:placeholder-shown {
+			white-space: nowrap;
+		}
 	}
 	/* 折叠条摘要保持一行：短视口省略「按需查看」提示，摘要内容与展开状态不变。 */
 	.chat-disclosure-hint {
@@ -2638,18 +2648,6 @@ html {
 	}
 	.composer-controls {
 		padding-block: 0;
-	}
-	/* 输入框与工具栏共用一行，为标题留出空间。命令卡和错误说明仍占整行。 */
-	.chat-thread:has(> .conversation-title) > .composer-zone {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
-		align-items: end;
-		& > :not([data-slot="textarea"], .composer-controls) {
-			grid-column: 1 / -1;
-		}
-		& > [data-slot="textarea"]:placeholder-shown {
-			white-space: nowrap;
-		}
 	}
 	/* 两条折叠条并排成一行、摘要只留标题（失败时留简短提示），时间线仍放得下一条完整消息；
 	 * 展开任一条时恢复上下排列，由对话列滚动（CH-03、CH-11）。 */
