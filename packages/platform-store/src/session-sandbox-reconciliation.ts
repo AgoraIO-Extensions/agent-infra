@@ -305,6 +305,7 @@ async function lockedContext(
 				allocation,
 				authorization: null,
 				purpose: "drain" as const,
+				sessionCreatedAt: conversation.created_at.getTime(),
 				lifecycle,
 				drainComputeAllowed: canDrainSessionSandboxComputeV1(
 					executions.map((execution) => execution.status),
@@ -459,6 +460,7 @@ async function lockedContext(
 		// Passed through unchanged; the Worker admits only a keyless V4 projection.
 		modelProjection: verified.modelProjection ?? null,
 		purpose: "prepare" as const,
+		sessionCreatedAt: conversation.created_at.getTime(),
 		lifecycle,
 		drainComputeAllowed: false,
 	};
@@ -687,6 +689,7 @@ export async function claimSandboxReconciliation(
 		leaseOwner: input.workerId,
 		deliveryFence,
 		attemptCount: Number(context.outbox.attempt_count) + 1,
+		sessionCreatedAt: context.sessionCreatedAt,
 		sandbox,
 		resourceFence,
 		resourceStatus: allocation.status === "unknown" ? "unknown" : "applying",

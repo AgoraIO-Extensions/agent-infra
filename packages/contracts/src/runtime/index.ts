@@ -2,6 +2,7 @@ export * from "./browser-capability.ts";
 export * from "./browser-handoff.ts";
 export * from "./browser-release-adoption.ts";
 export * from "./browser-side-effect.ts";
+export * from "./session-volume-usage.ts";
 
 import {
 	RuntimeBrowserHandoffRequestV3Schema,

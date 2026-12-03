@@ -403,7 +403,7 @@ async function responseFailure(
 	}
 }
 
-async function boundedResponseText(
+export async function boundedResponseText(
 	response: Response,
 	limit = maximumResponseBytes,
 ): Promise<string> {
