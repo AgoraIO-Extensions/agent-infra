@@ -327,10 +327,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 		) {
 			if (
 				!options.requireConnectionConsumerProfile &&
-				(options.connectionInstallBootstrap
-					? await currentManualEmptyConnection(workload, agentId)
-					: ordinarySession &&
-						(await currentUnconfiguredSessionConnection(workload, agentId)))
+				((options.connectionInstallBootstrap &&
+					(await currentManualEmptyConnection(workload, agentId))) ||
+					(ordinarySession &&
+						(await currentUnconfiguredSessionConnection(workload, agentId))))
 			)
 				return undefined;
 			throw new Error("CONNECTION_CONSUMER_PROFILE_UNAVAILABLE");
@@ -1838,7 +1838,9 @@ function createSessionSandboxAllocationResolverV1(
 					workload,
 					binding.agentId,
 				);
-			} else if (
+			}
+			if (
+				!omitConnection &&
 				resource.runtime &&
 				!resource.runtime.custom &&
 				!resource.runtime.sessionExecutor &&
