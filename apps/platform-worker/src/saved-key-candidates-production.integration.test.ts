@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { createSub2ApiManualRelayKeyConfirmationV1 } from "@agent-infra/model-catalog";
 import { createAgentDefaultRelayKeyUseCaseV1 } from "@agent-infra/platform-core";
 import { createRelayKeyEncryptorV1 } from "@agent-infra/secret-store";
 import { createRelayKeyWorkerDecryptorV1 } from "@agent-infra/secret-store/worker";
@@ -262,7 +263,39 @@ it("confirms only the exact current manual personal ciphertext through the authe
 		});
 		await sql`insert into platform.relay_key_versions (purpose, subject_id, key_version, key_id, ciphertext) values (${purpose}, ${subjectId}, ${key.keyVersion}, ${key.keyId}, ${sql.json(ciphertext as unknown as postgres.JSONValue)})`;
 	}
-	const confirmUsage = vi.fn().mockResolvedValue("authorized");
+	const accountId = 31;
+	const groupId = 41;
+	let supplierKey = keyValue;
+	let supplierStatus = "active";
+	const confirmUsage = vi.fn(
+		createSub2ApiManualRelayKeyConfirmationV1({
+			origin: "https://relay.example.test",
+			relayReadKey: "synthetic-metadata-read-capability",
+			accounts: { [subjectId]: accountId },
+			agentGroupIds: [groupId],
+			fetch: async (url) =>
+				Response.json({
+					code: 0,
+					data: new URL(String(url)).pathname.endsWith("/api-keys")
+						? {
+								items: [
+									{
+										user_id: accountId,
+										key: supplierKey,
+										status: supplierStatus,
+										group_id: groupId,
+										group: { id: groupId, status: "active" },
+										quota: 0,
+										quota_used: 0,
+										expires_at: null,
+									},
+								],
+								total: 1,
+							}
+						: { id: accountId, status: "active" },
+				}),
+		}),
+	);
 	const verifier = createSavedPersonalKeyConfirmationV1({
 		databaseUrl: database.databaseUrl,
 		decryptor,
@@ -323,7 +356,13 @@ it("confirms only the exact current manual personal ciphertext through the authe
 			},
 			expect.any(AbortSignal),
 		);
-		confirmUsage.mockResolvedValueOnce("denied");
+		supplierStatus = "inactive";
+		expect(await (await worker.fetch(request())).json()).toEqual({
+			schemaVersion: 1,
+			confirmed: false,
+		});
+		supplierStatus = "active";
+		supplierKey = "synthetic-replaced-personal-key";
 		expect(await (await worker.fetch(request())).json()).toEqual({
 			schemaVersion: 1,
 			confirmed: false,
