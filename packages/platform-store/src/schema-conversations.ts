@@ -161,11 +161,6 @@ export const conversationExecutions = platformSchema.table(
 		taskWaitDeadline: timestamp("task_wait_deadline", { withTimezone: true }),
 		// Legacy rows remain unbound and cannot be dispatched as isolated Sessions.
 		sandboxId: text("sandbox_id"),
-		requiredCheckpointSequence: bigint("required_checkpoint_sequence", {
-			mode: "number",
-		}),
-		checkpointAdmission: jsonb("checkpoint_admission"),
-		checkpointResult: jsonb("checkpoint_result"),
 		// #3373：本次进入 unknown 的时间，由触发器随状态迁移维护，离开 unknown 时清除；
 		// 墙钟恢复预算只读这一列。
 		unknownSince: timestamp("unknown_since", { withTimezone: true }),
@@ -182,6 +177,11 @@ export const conversationExecutions = platformSchema.table(
 		personalWorkspaceRef: text("personal_workspace_ref"),
 		managedRuntimeTarget: jsonb("managed_runtime_target"),
 		personalPreviousExecutionId: text("personal_previous_execution_id"),
+		requiredCheckpointSequence: bigint("required_checkpoint_sequence", {
+			mode: "number",
+		}),
+		checkpointAdmission: jsonb("checkpoint_admission"),
+		checkpointResult: jsonb("checkpoint_result"),
 	},
 	(table) => [
 		check(

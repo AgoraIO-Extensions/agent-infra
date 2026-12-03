@@ -28,13 +28,6 @@ export const sessionSandboxAllocations = platformSchema.table(
 		}).notNull(),
 		resourceName: text("resource_name").notNull(),
 		workspaceScope: text("workspace_scope").notNull(),
-		workspaceStorage: text("workspace_storage").notNull().default("pvc"),
-		checkpointLastSequence: bigint("checkpoint_last_sequence", {
-			mode: "number",
-		})
-			.notNull()
-			.default(0),
-		checkpointState: jsonb("checkpoint_state"),
 		status: varchar("status", { length: 16 }).notNull(),
 		createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
 		updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
@@ -55,6 +48,13 @@ export const sessionSandboxAllocations = platformSchema.table(
 			claimUid: string;
 			digest: string;
 		}>(),
+		workspaceStorage: text("workspace_storage").notNull().default("pvc"),
+		checkpointLastSequence: bigint("checkpoint_last_sequence", {
+			mode: "number",
+		})
+			.notNull()
+			.default(0),
+		checkpointState: jsonb("checkpoint_state"),
 	},
 	(table) => [
 		uniqueIndex("session_sandbox_conversation_unique").on(table.conversationId),
