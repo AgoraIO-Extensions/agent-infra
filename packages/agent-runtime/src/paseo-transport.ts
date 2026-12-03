@@ -11,30 +11,13 @@ import {
 import { createHostClient } from "@getpaseo/client/node";
 import { z } from "zod";
 
+import {
+	PaseoTransportError,
+	type PaseoTransportFailure,
+} from "./paseo-transport-error.js";
 import type { ProviderTemplate } from "./provider-registry.js";
 
-type Failure =
-	| "unavailable"
-	| "binding_mismatch"
-	| "acceptance_unknown"
-	| "permission_conflict"
-	| "thread_conflict"
-	| "not_submitted";
-
-export class PaseoTransportError extends Error {
-	constructor(readonly code: Failure) {
-		super(code);
-	}
-}
-
-export function isPaseoSubmissionConflict(error: unknown): boolean {
-	return (
-		error instanceof PaseoTransportError &&
-		(error.code === "permission_conflict" ||
-			error.code === "thread_conflict" ||
-			error.code === "not_submitted")
-	);
-}
+export { PaseoTransportError } from "./paseo-transport-error.js";
 
 type CodexThreadBinding = {
 	expected?: string;
@@ -534,7 +517,7 @@ export class PaseoTransport {
 // Creation lifecycle requests can outlive their socket and have no SDK timeout.
 async function safe<T>(
 	operation: () => Promise<T>,
-	failure: Failure = "unavailable",
+	failure: PaseoTransportFailure = "unavailable",
 	timeoutMs = 15_000,
 ): Promise<T> {
 	let timer: NodeJS.Timeout | undefined;

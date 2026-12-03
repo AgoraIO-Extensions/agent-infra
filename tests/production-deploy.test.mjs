@@ -751,6 +751,10 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
+if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
+  registry=$(PATH="$PNPM_REGISTRY_PROBE_PATH" HOME="$RUNNER_TEMP" XDG_CONFIG_HOME="$RUNNER_TEMP" pnpm config get registry) || exit $?
+  printf 'registry %s\\n' "$registry" >> ${JSON.stringify(toolCalls)}
+fi
 `,
 	);
 	const rows = Object.values(manifests).flatMap((m) => Object.values(m.images));
@@ -1300,6 +1304,24 @@ test("full capacity changes remeasure current and retained profiles before final
 	assert.match(
 		h.toolCalls(),
 		/pnpm --filter @agent-infra\/agent-runtime\.\.\. run build/u,
+	);
+});
+
+test("the production executor selects the mirror for pnpm installs and builds", (t) => {
+	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
+	t.after(h.cleanup);
+	const probe = { PNPM_REGISTRY_PROBE_PATH: process.env.PATH };
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy", ...probe }), 0);
+	assert.equal(
+		h.run("apply", { ...deployApply, ...probe }),
+		0,
+		h.receipt().error,
+	);
+	const registries = h.toolCalls().match(/^registry .+$/gmu);
+	// Both phases build the executor workspace and App source. Apply also builds for measurement.
+	assert.deepEqual(
+		registries,
+		Array(10).fill("registry https://registry.npmmirror.com/"),
 	);
 });
 

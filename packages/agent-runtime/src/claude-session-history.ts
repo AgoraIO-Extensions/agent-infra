@@ -2,9 +2,6 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 
-const sdk = createRequire(import.meta.url).resolve(
-	"@anthropic-ai/claude-agent-sdk",
-);
 // SDK history helpers resolve CLAUDE_CONFIG_DIR in their own process, never a shared global mutation.
 const script = `
 const {getSessionInfo, getSessionMessages} = await import(process.argv[1]);
@@ -36,6 +33,9 @@ export async function readClaudeSessionHistory(
 	userId?: string,
 ) {
 	try {
+		const sdk = createRequire(import.meta.url).resolve(
+			"@anthropic-ai/claude-agent-sdk",
+		);
 		const { stdout } = await promisify(execFile)(
 			process.execPath,
 			["--input-type=module", "-e", script, sdk, id, workspace, userId ?? ""],
