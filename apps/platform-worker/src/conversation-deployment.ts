@@ -188,6 +188,19 @@ async function currentManualEmptyConnection(
 	);
 }
 
+async function currentUnconfiguredSessionConnection(
+	workload: WorkloadRuntimeOptionsV1,
+	agentId: string,
+) {
+	if (!missingSessionConnectionSelection(workload.policy, agentId))
+		return false;
+	try {
+		return (await workload.connectionUnconfiguredCurrent?.(agentId)) === true;
+	} catch {
+		throw new WorkloadKubernetesError("unavailable");
+	}
+}
+
 /** Resolve the immutable target prepared from a deployment-owned profile. */
 export function resolveApprovedConnectionConsumerTargetV1(
 	profile: unknown,
@@ -299,7 +312,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			options.requireConnectionConsumerProfile,
 		);
 	}
-	const connectionConsumerFor = async (agentId: string) => {
+	const connectionConsumerFor = async (
+		agentId: string,
+		ordinarySession: boolean,
+	) => {
 		const perAgent = perAgentProfiles?.[agentId];
 		const perAgentSnapshots =
 			workload.policy?.connectionConsumerSnapshotsByAgent;
@@ -310,9 +326,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				!Object.hasOwn(perAgentSnapshots, agentId))
 		) {
 			if (
-				options.connectionInstallBootstrap &&
 				!options.requireConnectionConsumerProfile &&
-				(await currentManualEmptyConnection(workload, agentId))
+				(options.connectionInstallBootstrap
+					? await currentManualEmptyConnection(workload, agentId)
+					: ordinarySession &&
+						(await currentUnconfiguredSessionConnection(workload, agentId)))
 			)
 				return undefined;
 			throw new Error("CONNECTION_CONSUMER_PROFILE_UNAVAILABLE");
@@ -454,12 +472,20 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	};
 	return async (input) => {
 		try {
+			const state = input.workload;
+			const ordinarySession =
+				input.purpose === "business" &&
+				input.conversationId !== undefined &&
+				state?.candidate.configuration.source.kind === "standard" &&
+				input.sandboxResource?.status === "ready" &&
+				!!input.sandboxResource.policy &&
+				input.sandboxResource.policy.podController === undefined &&
+				input.sandboxResource.executorInstance === undefined;
 			const connectionConsumer =
 				input.purpose === "control"
 					? undefined
-					: await connectionConsumerFor(input.agentId);
+					: await connectionConsumerFor(input.agentId, ordinarySession);
 			input.signal.throwIfAborted();
-			const state = input.workload;
 			const controlSource = input.sandboxResource?.controlSource;
 			if (
 				input.purpose === "control" &&
@@ -1817,18 +1843,13 @@ function createSessionSandboxAllocationResolverV1(
 				!resource.runtime.custom &&
 				!resource.runtime.sessionExecutor &&
 				!resource.podController &&
-				!selectedProvisioning &&
-				missingSessionConnectionSelection(workload.policy, binding.agentId)
+				!selectedProvisioning
 			) {
 				// Ordinary Sessions need a current absence proof before omitting Connection.
-				try {
-					omitConnection =
-						(await workload.connectionUnconfiguredCurrent?.(
-							binding.agentId,
-						)) === true;
-				} catch {
-					throw new WorkloadKubernetesError("unavailable");
-				}
+				omitConnection = await currentUnconfiguredSessionConnection(
+					workload,
+					binding.agentId,
+				);
 			}
 			if (omitConnection) {
 				resource = {
