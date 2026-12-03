@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -189,6 +190,158 @@ test("an existing release with missing durable material is never rekeyed", (t) =
 	assert.equal(existsSync(f.installation), false);
 });
 
+test("#5016 preflight reports the failed preparation step and logs only allowed subprocess output", (t) => {
+	const f = fixture(t);
+	f.set({ namespace: f.namespace });
+	persistPreviewMaterial(f.options, restorePreviewMaterial(f.options));
+	const scripts = join(f.laneRoot, "scripts");
+	mkdirSync(scripts);
+	writeFileSync(
+		join(scripts, "deployment-tools.mjs"),
+		[
+			'console.error("SYNTHETIC-PRIVATE-TOOLS-STDERR");',
+			'console.log(process.env.FAIL_STEP === "tools" ? "SYNTHETIC-PRIVATE-TOOLS-PATH" : process.env.GITHUB_WORKSPACE);',
+		].join("\n"),
+	);
+	writeFileSync(
+		join(f.dir, "pnpm"),
+		[
+			"#!/bin/sh",
+			'step=build; if [ "$1" = install ]; then step=install; fi',
+			'echo "$step" >> "$TRACK"',
+			'echo "SYNTHETIC-PNPM-$step-STDOUT"',
+			'echo "SYNTHETIC-PNPM-$step-STDERR" >&2',
+			'[ "$FAIL_STEP" != "$step" ]',
+		].join("\n"),
+		{ mode: 0o700 },
+	);
+
+	const sourceSha = "a".repeat(40);
+	const releaseFile = join(f.dir, "release");
+	const log = join(f.dir, "private-log");
+	const track = join(f.dir, "attempted-preparation");
+	writeFileSync(releaseFile, JSON.stringify({ source: { sha: sourceSha } }));
+	writeFileSync(log, "", { mode: 0o600 });
+	const inputs = { laneRoot: f.laneRoot, sourceSha, work: f.dir };
+	const env = {
+		...process.env,
+		GITHUB_WORKSPACE: f.dir,
+		AGENT_INFRA_KUBECONFIG: f.options.kubeconfig,
+		AGENT_INFRA_RELEASE_FILE: releaseFile,
+		AGENT_INFRA_PREVIEW_LOG_FILE: log,
+		TRACK: track,
+	};
+	const run = (override) => {
+		const result = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				[
+					"const {preparePreviewPreflight} = await import(process.env.HELPER);",
+					"try { preparePreviewPreflight({...JSON.parse(process.env.INPUTS),env:process.env}); }",
+					"catch (error) { console.error(error.message); process.exitCode = 1; }",
+				].join("\n"),
+			],
+			{
+				env: {
+					...env,
+					HELPER: new URL(
+						"../deploy/ack/preview-installation.ts",
+						import.meta.url,
+					).href,
+					INPUTS: JSON.stringify(inputs),
+					...override,
+				},
+				timeout: 5000,
+				encoding: "utf8",
+			},
+		);
+		assert.deepEqual(
+			[result.status, result.stdout, result.stderr],
+			[1, "", "PREVIEW_PREFLIGHT_PREPARATION_FAILED\n"],
+		);
+	};
+
+	for (const step of ["install", "build"]) {
+		writeFileSync(log, "");
+		run({ FAIL_STEP: step });
+		const privateLog = readFileSync(log, "utf8");
+		assert.match(privateLog, /SYNTHETIC-PNPM-install-STDOUT/);
+		assert.match(privateLog, /SYNTHETIC-PNPM-install-STDERR/);
+		assert.equal(
+			privateLog.includes("SYNTHETIC-PNPM-build-STDOUT"),
+			step === "build",
+		);
+		assert.equal(
+			privateLog.includes("SYNTHETIC-PNPM-build-STDERR"),
+			step === "build",
+		);
+		assert.match(
+			privateLog,
+			new RegExp(`PREVIEW_PREFLIGHT_PREPARATION_FAILED pnpm-${step}`),
+		);
+		assert.doesNotMatch(privateLog, /SYNTHETIC-PRIVATE-TOOLS/);
+	}
+
+	const failures = [
+		[
+			{ AGENT_INFRA_RELEASE_FILE: join(f.dir, "missing-release") },
+			"release-source",
+		],
+		[{ FAIL_STEP: "tools" }, "tools"],
+	];
+	for (const [override, step] of failures) {
+		writeFileSync(log, "");
+		run(override);
+		assert.equal(
+			readFileSync(log, "utf8"),
+			`PREVIEW_PREFLIGHT_PREPARATION_FAILED ${step}\n`,
+		);
+	}
+
+	const { store } = f.state();
+	f.set({
+		store: {
+			...store,
+			data: { "service-token": "!SYNTHETIC-PRIVATE-MATERIAL!" },
+		},
+	});
+	writeFileSync(log, "");
+	run({});
+	assert.equal(
+		readFileSync(log, "utf8"),
+		"PREVIEW_PREFLIGHT_PREPARATION_FAILED installation-store\n",
+	);
+	f.set({ store, clusterUid: "SYNTHETIC-PRIVATE-IDENTITY" });
+	writeFileSync(log, "");
+	run({});
+	assert.equal(
+		readFileSync(log, "utf8"),
+		"PREVIEW_PREFLIGHT_PREPARATION_FAILED installation-identity\n",
+	);
+	f.set({ clusterUid: "cluster-id" });
+
+	writeFileSync(log, "");
+	const beforeNoLog = readFileSync(track, "utf8");
+	run({ FAIL_STEP: "install", AGENT_INFRA_PREVIEW_LOG_FILE: undefined });
+	assert.equal(readFileSync(log, "utf8"), "");
+	const attempted = readFileSync(track, "utf8");
+	assert.equal(attempted, `${beforeNoLog}install\n`);
+	chmodSync(log, 0o644);
+	run({ FAIL_STEP: "install" });
+	assert.equal(readFileSync(log, "utf8"), "");
+	assert.equal(readFileSync(track, "utf8"), attempted);
+
+	chmodSync(log, 0o600);
+	const hardlink = join(f.dir, "hardlinked-log");
+	linkSync(log, hardlink);
+	run({ FAIL_STEP: "install", AGENT_INFRA_PREVIEW_LOG_FILE: hardlink });
+	assert.equal(readFileSync(log, "utf8"), "");
+	assert.equal(readFileSync(hardlink, "utf8"), "");
+	assert.equal(readFileSync(track, "utf8"), attempted);
+});
+
 test("preflight archives the measured source and capacity, reuses a matching revision, and fails closed on tampering", (t) => {
 	const f = fixture(t);
 	f.set({ namespace: f.namespace });
@@ -254,7 +407,15 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 			"JS",
 		].join("\n"),
 	);
-	writeFileSync(join(f.dir, "pnpm"), "#!/bin/sh\nexit 0\n");
+	writeFileSync(
+		join(f.dir, "pnpm"),
+		[
+			"#!/bin/sh",
+			'step=build; if [ "$1" = install ]; then step=install; fi',
+			'echo "SYNTHETIC-PNPM-$step-SUCCESS-STDOUT"',
+			'echo "SYNTHETIC-PNPM-$step-SUCCESS-STDERR" >&2',
+		].join("\n"),
+	);
 	chmodSync(join(f.dir, "pnpm"), 0o700);
 	const releaseFile = join(f.dir, "release");
 	writeFileSync(releaseFile, JSON.stringify({ source: { sha: source } }));
@@ -295,7 +456,18 @@ test("preflight archives the measured source and capacity, reuses a matching rev
 		"preflight",
 		"preflight-retained",
 	]);
-	assert.match(readFileSync(log, "utf8"), /error preflight-retained/);
+	const privateLog = readFileSync(log, "utf8");
+	assert.match(privateLog, /error preflight-retained/);
+	for (const step of ["install", "build"]) {
+		assert.match(
+			privateLog,
+			new RegExp(`SYNTHETIC-PNPM-${step}-SUCCESS-STDOUT`),
+		);
+		assert.match(
+			privateLog,
+			new RegExp(`SYNTHETIC-PNPM-${step}-SUCCESS-STDERR`),
+		);
+	}
 	assert.doesNotMatch(readFileSync(log, "utf8"), /PRIVATE-STATUS/);
 	const config = { api: {}, worker: { "session-capacity.json": encoded } };
 	for (const key of keys.filter((key) => !key.startsWith("evidence/"))) {
