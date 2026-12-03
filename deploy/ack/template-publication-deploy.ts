@@ -27,6 +27,7 @@ export type HelmValues = {
 	configuration?: { api?: Record<string, string> };
 	deploymentRelease?: {
 		version?: string;
+		source?: { previewSlot?: string };
 		manifests?: {
 			"templates-amd64"?: {
 				images?: Partial<Record<TemplateId, { digest: string }>>;
@@ -156,13 +157,35 @@ function officialDigest(values: HelmValues, templateId: TemplateId) {
 	return digest;
 }
 
+function unconfiguredPublication(policy: PublicationPolicy | undefined) {
+	return (
+		policy === undefined ||
+		isDeepStrictEqual(policy, { enabled: false }) ||
+		isDeepStrictEqual(policy, { enabled: false, publicationIds: {} })
+	);
+}
+
 export function publicationPlan(
 	current: HelmValues | null,
 	target: HelmValues,
 	rollback = false,
+	renderedDeployPolicy?: PublicationPolicy | null,
 ): PublicationPlanItem[] {
 	const before = current?.automaticTemplatePublication;
-	const after = target.automaticTemplatePublication;
+	const requested = target.automaticTemplatePublication;
+	const after =
+		renderedDeployPolicy === undefined
+			? requested
+			: (renderedDeployPolicy ?? { enabled: false });
+	// The protected p1 release carries a source slot. Its chart render must
+	// confirm the disabled policy, including any bindings from Helm overlays.
+	const unconfiguredP1 =
+		!rollback &&
+		target.deploymentRelease?.source?.previewSlot === "p1" &&
+		renderedDeployPolicy != null &&
+		unconfiguredPublication(before) &&
+		unconfiguredPublication(requested) &&
+		unconfiguredPublication(renderedDeployPolicy);
 	const previousIds = before?.publicationIds ?? {};
 	const stagedIds = before?.bootstrapPrepareIds ?? {};
 	const ids = after?.publicationIds ?? {};
@@ -197,6 +220,7 @@ export function publicationPlan(
 		const newDigest = officialDigest(target, templateId);
 		if ((oldDigest === null) !== (newDigest === null))
 			throw new Error(`cannot compare official catalog for ${templateId}`);
+		if (unconfiguredP1) continue;
 		const change = oldDigest !== newDigest;
 		const id = ids[templateId];
 		const previousId = previousIds[templateId];
@@ -602,16 +626,22 @@ export function publicationPhaseRequest({
 		};
 	};
 }
-export function renderedPolicy(manifest: string): PublicationPolicy {
+function readRenderedPolicy(manifest: string): PublicationPolicy | null {
 	const matches = [
 		...manifest.matchAll(
 			/^    agent-infra\.agora\.io\/template-publication-config: "([A-Za-z0-9+/=]+)"$/gmu,
 		),
 	];
 	if (matches.length > 1) throw new Error("ambiguous publication policy");
-	return matches.length
-		? JSON.parse(Buffer.from(matches[0][1], "base64").toString("utf8"))
-		: { enabled: false };
+	if (!matches.length) return null;
+	const policy = JSON.parse(Buffer.from(matches[0][1], "base64").toString("utf8"));
+	if (typeof policy?.enabled !== "boolean")
+		throw new Error("invalid rendered publication policy");
+	return policy;
+}
+
+export function renderedPolicy(manifest: string): PublicationPolicy {
+	return readRenderedPolicy(manifest) ?? { enabled: false };
 }
 
 if (process.argv[1] === "-") {
@@ -709,14 +739,13 @@ if (process.argv[1] === "-") {
 		}
 		const desired = read(target);
 		if (!desired) throw new Error("desired publication values are required");
+		let policy: PublicationPolicy | null | undefined;
 		if (action === "deploy") {
 			if (!argument)
 				throw new Error("rendered publication manifest is required");
-			desired.automaticTemplatePublication = renderedPolicy(
-				readFileSync(argument, "utf8"),
-			);
+			policy = readRenderedPolicy(readFileSync(argument, "utf8"));
 		}
-		const plan = publicationPlan(read(source), desired, action === "rollback");
+		const plan = publicationPlan(read(source), desired, action === "rollback", policy);
 		if (action === "select" && argument) {
 			const selected = plan.find((item) => item.publicationId === argument);
 			if (!selected)

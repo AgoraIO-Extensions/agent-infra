@@ -20,7 +20,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:{{ include "ack.workloadNamespaceField" $ }}
   name: agent-infra-api
-  {{- if .Values.automaticTemplatePublication.enabled }}
+  {{- /* p1 needs evidence of the effective policy even when publication is disabled. */}}
+  {{- $p1 := and (eq .Release.Namespace "agent-infra-preview-p1") (eq (include "ack.workloadNamespace" .) .Release.Namespace) }}
+  {{- if or .Values.automaticTemplatePublication.enabled $p1 }}
   annotations:
     agent-infra.agora.io/template-publication-config: {{ toJson .Values.automaticTemplatePublication | b64enc | quote }}
   {{- end }}
