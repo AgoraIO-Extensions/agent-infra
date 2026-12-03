@@ -120,9 +120,10 @@ Files 复核确认，WAL 函数写入调用者提供的消息，权限限于该�
 
 `agent_infra_reclamation_ro` 只能连接 Platform DB。部署负责人在启用该角色登录前，
 将[专用 HBA 片段](../../deploy/ack/operator/session-workspace-reclamation-hba.conf)
-放在 PostgreSQL 的通用规则之前，并用新会话验证 `postgres`、`template1` 被拒绝，
-Platform DB 使用现有 SCRAM 认证。该规则只匹配 dry-run 角色，不改变其他角色的
-`PUBLIC CONNECT`。角色脚本、HBA 片段和本节必须作为同一变更复审。
+放在 PostgreSQL 的通用规则之前，并用新会话验证 Platform DB 使用现有 SCRAM 认证、
+其他数据库均被拒绝。Platform DB 的放行规则后有该角色的全库拒绝兜底，因此后续通用
+规则或新的 `PUBLIC CONNECT` 不会扩大它的连接范围。该规则只匹配 dry-run 角色，不改变
+其他角色的 `PUBLIC CONNECT`。角色脚本、HBA 片段和本节必须作为同一变更复审。
 
 `template1` 是新库的默认模板。收尾时继续单独记录该库的所有权和 ACL 依赖计数。
 该连接范围变更由 [#4955](https://github.com/AgoraIO-Extensions/agent-infra/issues/4955)

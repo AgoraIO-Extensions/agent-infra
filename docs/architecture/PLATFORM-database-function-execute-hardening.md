@@ -174,6 +174,6 @@ grantee、权限和 grant option。无关授权保留并报告，原始基线只
   NOLOGIN 和清理回执。若临时角色尚未创建，登记待下次 #4173 Job 窗口回读有效权限。
   参见[生产 dry-run 数据库身份](SESSION-workspace-reclamation-deployment.md#生产-dry-run-数据库身份)。
 - `agent_infra_reclamation_ro` 只允许连接 Platform 库。部署配置使用[专用 HBA 片段](../../deploy/ack/operator/session-workspace-reclamation-hba.conf)
-  拒绝该角色连接 `postgres`、`template1`，不改变其他角色的 `PUBLIC CONNECT`。
+  先放行 Platform 库，再对该角色做全库拒绝兜底，不改变其他角色的 `PUBLIC CONNECT`。
   AC-3 的函数撤权验证限定在 Platform 库。跨库规则与角色权限由
   [#4955](https://github.com/AgoraIO-Extensions/agent-infra/issues/4955) 统一跟踪。
