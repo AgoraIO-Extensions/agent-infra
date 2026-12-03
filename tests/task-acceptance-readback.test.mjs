@@ -20,25 +20,39 @@ const agent = {
 	agentId,
 	configuration: { owners: [{ userId: ownerId }, { userId: "co-owner" }] },
 };
-const completed = {
+const taskPath = `/api/v1/conversations/${conversationId}/tasks/${executionId}`;
+const task = {
+	schemaVersion: 1,
+	conversationId,
+	executionId,
+	status: "completed",
+	output: "READY",
+	events: [],
+};
+const accepted = {
 	schemaVersion: 1,
 	auditId: "audit-a",
-	action: "task.status.changed",
-	result: "completed",
+	action: "task.authorization.accepted",
+	result: "accepted",
 	subject: { kind: "execution", subjectId: executionId },
-	actor: { kind: "system", actorId: "worker-a" },
-	executor: "platform_worker",
+	actor: { kind: "user", actorId: ownerId },
+	executor: null,
 	agentId,
 	conversationId,
 	executionId,
 	authorizationRecordId: "authorization-a",
 	originalPrincipal: { kind: "user", id: ownerId },
 };
-const page = { items: [completed], nextCursor: null };
+const page = { items: [accepted], nextCursor: null };
 
 function fixture(overrides = {}) {
 	const calls = [];
-	const responses = { identity, agent, page, ...overrides };
+	const responses = new Map([
+		["/api/v2/me/api-identity", overrides.identity ?? identity],
+		["/api/v2/agents/agent-a", overrides.agent ?? agent],
+		[taskPath, overrides.task ?? task],
+		["/api/v1/audit", overrides.page ?? page],
+	]);
 	const readback = taskAcceptanceReadback({
 		origin,
 		credential,
@@ -54,14 +68,7 @@ function fixture(overrides = {}) {
 			const headers = new Headers(init.headers);
 			assert.equal(headers.get("authorization"), `Bearer ${credential}`);
 			assert.equal(headers.has("cookie"), false);
-			const value =
-				url.pathname === "/api/v2/me/api-identity"
-					? responses.identity
-					: url.pathname === "/api/v2/agents/agent-a"
-						? responses.agent
-						: url.pathname === "/api/v1/audit"
-							? responses.page
-							: undefined;
+			const value = responses.get(url.pathname);
 			assert.notEqual(value, undefined);
 			if (value instanceof Error) throw value;
 			return value instanceof Response ? value : Response.json(value);
@@ -70,7 +77,7 @@ function fixture(overrides = {}) {
 	return { ...readback, calls };
 }
 
-test("#5019 verifies the PAPI user, authoritative owners and completed scoped audit", async () => {
+test("#5019 binds Owner, completed Task and scoped acceptance audit using the same PAPI", async () => {
 	const check = fixture();
 	assert.equal(await check.ownsAgent(agentId), true);
 	assert.equal(
@@ -79,13 +86,18 @@ test("#5019 verifies the PAPI user, authoritative owners and completed scoped au
 	);
 	assert.deepEqual(
 		check.calls.map((url) => url.pathname),
-		["/api/v2/me/api-identity", "/api/v2/agents/agent-a", "/api/v1/audit"],
+		[
+			"/api/v2/me/api-identity",
+			"/api/v2/agents/agent-a",
+			taskPath,
+			"/api/v1/audit",
+		],
 	);
-	assert.deepEqual(Object.fromEntries(check.calls[2].searchParams), {
+	assert.deepEqual(Object.fromEntries(check.calls[3].searchParams), {
 		agentId,
 		executionId,
-		action: "task.status.changed",
-		result: "completed",
+		action: "task.authorization.accepted",
+		result: "accepted",
 		principalKind: "user",
 		principalId: ownerId,
 		limit: "2",
@@ -113,7 +125,7 @@ test("#5019 fails Agent ownership for a co-owner credential, application or inco
 	}
 });
 
-test("#5019 requires the complete projection of this execution and its original user", async () => {
+test("#5019 requires the authorization-bound audit of this execution and its original user", async () => {
 	for (const patch of [
 		{ originalPrincipal: { kind: "application", id: ownerId } },
 		{ originalPrincipal: { kind: "user", id: "co-owner" } },
@@ -128,10 +140,12 @@ test("#5019 requires the complete projection of this execution and its original 
 		{ subject: { kind: "execution", subjectId: "other-execution" } },
 		{ subject: null },
 		{ auditId: undefined },
-		{ executor: undefined },
+		{ actor: { kind: "user", actorId: "co-owner" } },
+		{ actor: { kind: "application", actorId: ownerId } },
+		{ actor: null },
 	]) {
 		const check = fixture({
-			page: { ...page, items: [{ ...completed, ...patch }] },
+			page: { ...page, items: [{ ...accepted, ...patch }] },
 		});
 		assert.equal(
 			await check.completedByOwner(agentId, conversationId, executionId),
@@ -140,8 +154,8 @@ test("#5019 requires the complete projection of this execution and its original 
 	}
 	for (const value of [
 		{ ...page, items: [] },
-		{ items: [completed] },
-		{ ...page, items: [completed, completed] },
+		{ items: [accepted] },
+		{ ...page, items: [accepted, accepted] },
 		{ ...page, nextCursor: "next" },
 		{ ...page, items: {} },
 		new Response("SYNTHETIC-PRIVATE-BODY", { status: 401 }),
@@ -154,6 +168,30 @@ test("#5019 requires the complete projection of this execution and its original 
 		assert.equal(
 			await check.completedByOwner(agentId, conversationId, executionId),
 			false,
+		);
+	}
+});
+
+test("#5019 a matching audit never substitutes for the original completed Task", async () => {
+	for (const value of [
+		{ ...task, status: "processing" },
+		{ ...task, status: "failed" },
+		{ ...task, status: "cancelled" },
+		{ ...task, schemaVersion: undefined },
+		{ ...task, conversationId: "other-conversation" },
+		{ ...task, executionId: "other-execution" },
+		new Response("SYNTHETIC-PRIVATE-BODY", { status: 404 }),
+		new Response("SYNTHETIC-PRIVATE-BODY", { status: 403 }),
+		new Response("{SYNTHETIC-PRIVATE-BODY"),
+	]) {
+		const check = fixture({ task: value });
+		assert.equal(
+			await check.completedByOwner(agentId, conversationId, executionId),
+			false,
+		);
+		assert.deepEqual(
+			check.calls.map((url) => url.pathname),
+			[taskPath],
 		);
 	}
 });

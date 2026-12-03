@@ -107,17 +107,27 @@ export function taskAcceptanceReadback({
 		executionId: string,
 	): Promise<boolean> {
 		if (![agentId, conversationId, executionId].every(isTaskId)) return false;
+		const task = await read(
+			`/api/v1/conversations/${encodeURIComponent(conversationId)}/tasks/${encodeURIComponent(executionId)}`,
+		);
+		if (
+			task?.schemaVersion !== 1 ||
+			task.status !== "completed" ||
+			task.conversationId !== conversationId ||
+			task.executionId !== executionId
+		) return false;
+
 		const filters = new URLSearchParams({
 			agentId,
 			executionId,
-			action: "task.status.changed",
-			result: "completed",
+			action: "task.authorization.accepted",
+			result: "accepted",
 			principalKind: "user",
 			principalId: ownerId,
 			limit: "2",
 		});
 		const page = await read(`/api/v1/audit?${filters}`);
-		// A terminal execution has one completed transition. Reject incomplete or ambiguous evidence.
+		// The scoped projection binds the unique original authorization to the Execution.
 		if (page?.nextCursor !== null || !Array.isArray(page.items) || page.items.length !== 1) return false;
 		const event = object(page.items[0]);
 		const originalPrincipal = object(event?.originalPrincipal);
@@ -126,16 +136,15 @@ export function taskAcceptanceReadback({
 		return (
 			event?.schemaVersion === 1 &&
 			nonEmpty(event.auditId) &&
-			event.action === "task.status.changed" &&
-			event.result === "completed" &&
+			event.action === "task.authorization.accepted" &&
+			event.result === "accepted" &&
 			event.agentId === agentId &&
 			event.conversationId === conversationId &&
 			event.executionId === executionId &&
 			subject?.kind === "execution" &&
 			subject.subjectId === executionId &&
-			actor?.kind === "system" &&
-			nonEmpty(actor.actorId) &&
-			event.executor === "platform_worker" &&
+			actor?.kind === "user" &&
+			actor.actorId === ownerId &&
 			nonEmpty(event.authorizationRecordId) &&
 			originalPrincipal?.kind === "user" &&
 			originalPrincipal.id === ownerId
