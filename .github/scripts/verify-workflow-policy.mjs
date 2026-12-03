@@ -4,7 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -401,6 +401,18 @@ export function validateWorkflowDocuments(workflows) {
       !sameObject(waiverStep?.env, {GITHUB_TOKEN: "${{ github.token }}"})) {
     errors.push("CI waiver must only rerun CI for ci:skip changes with minimal permissions");
   }
+  const runnerImage = workflows["ci-runner-image.yml"];
+  const runnerImageJob = runnerImage?.jobs?.publish;
+  if (runnerImage?.name !== "CI runner image" ||
+      Object.keys(runnerImage?.on ?? {}).sort().join() !== "push,workflow_dispatch" ||
+      JSON.stringify(runnerImage?.on?.push?.branches) !== JSON.stringify(["main"]) ||
+      JSON.stringify(runnerImage?.permissions) !== "{}" ||
+      Object.keys(runnerImage?.jobs ?? {}).join() !== "publish" ||
+      runnerImageJob?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'" ||
+      runnerImageJob?.["runs-on"] !== "ubuntu-24.04" ||
+      !sameObject(runnerImageJob?.permissions, {contents: "read", packages: "write"}) ||
+      referencedSecrets(JSON.stringify(runnerImageJob)).length)
+    errors.push("CI runner image must build only main on a hosted runner with package write and no Secrets");
   const refresh = workflows["pr-gate-refresh.yml"];
   const refreshJob = refresh?.jobs?.refresh;
   const refreshStep = refreshJob?.steps?.find((step) => step.name === "Rerun PR Gate of the current head");
