@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	publicationControlRequest,
 	publicationPhaseRequest,
@@ -77,6 +82,173 @@ test("formal deployments compare the official catalog even when both policies ar
 	assert.throws(() => publicationPlan(release, changed), /pi/);
 	assert.throws(() => publicationPlan(changed, legacy, true), /pi/);
 	assert.throws(() => publicationPlan({}, release), /catalog/);
+});
+
+const previewNamespace = "agent-infra-preview-p1";
+const publicationEntry = fileURLToPath(
+	new URL("../deploy/ack/template-publication-deploy.ts", import.meta.url),
+);
+const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
+
+test("formal upgrades scope the empty publication plan to unconfigured p1", async (t) => {
+	const work = mkdtempSync(join(tmpdir(), "p1-publication-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const images = Object.fromEntries(
+		["claude", "codex", "opencode", "pi"].map((id) => [
+			id,
+			{ digest: hash(id === "claude" ? "b" : "a") },
+		]),
+	);
+	const current = {
+		bootstrap: { databaseOnly: true },
+		imageCaches: {
+			images: Object.keys(images).map(
+				(id) => `registry/team/agent-runtime-${id}@${hash("a")}`,
+			),
+		},
+	};
+	const target = {
+		deploymentRelease: {
+			source: { previewSlot: "p1" },
+			manifests: { "templates-amd64": { images } },
+		},
+	};
+	const previousFile = join(work, "previous.json");
+	const targetFile = join(work, "target.json");
+	const manifest = join(work, "rendered.yaml");
+	const overlayFile = join(work, "overlay.json");
+	function plan({
+		previous = current,
+		desired = target,
+		namespace = previewNamespace,
+		overlay = {},
+		action = "deploy",
+	} = {}) {
+		writeFileSync(previousFile, JSON.stringify(previous));
+		writeFileSync(targetFile, JSON.stringify(desired));
+		writeFileSync(overlayFile, JSON.stringify(overlay));
+		const args = [publicationEntry, previousFile, targetFile, action];
+		if (action === "deploy") {
+			writeFileSync(
+				manifest,
+				execFileSync("helm", [
+					"template",
+					"agent-infra",
+					chart,
+					"-n",
+					namespace,
+					"-f",
+					overlayFile,
+					"-f",
+					targetFile,
+				]),
+			);
+			args.push(manifest);
+		}
+		return spawnSync(process.execPath, args, { encoding: "utf8" });
+	}
+	function expectError(result, message) {
+		assert.equal(result.status, 1, result.stderr);
+		assert.equal(result.stdout, "");
+		assert.match(result.stderr, message);
+	}
+	const stage =
+		/stage publication transport on the previous catalog before switching claude/;
+
+	await t.test("deployed bootstrap revision, with both policies off", () => {
+		for (const previous of [
+			current,
+			{
+				...current,
+				automaticTemplatePublication: { enabled: false, publicationIds: {} },
+			},
+		]) {
+			const result = plan({ previous });
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stdout.trim(), "[]");
+		}
+	});
+
+	await t.test(
+		"the protected source slot and its rendered namespace must agree",
+		() => {
+			expectError(plan({ namespace: "agent-infra" }), stage);
+			expectError(plan({ namespace: "agent-infra-preview-p2" }), stage);
+			expectError(
+				plan({ overlay: { workloadNamespace: "agent-infra" } }),
+				stage,
+			);
+			const desired = structuredClone(target);
+			delete desired.deploymentRelease.source;
+			expectError(plan({ desired }), stage);
+		},
+	);
+
+	await t.test(
+		"enabled or bound p1 policies use the existing publication checks",
+		() => {
+			const enabled = values().automaticTemplatePublication;
+			const configuration = {
+				enabled: true,
+				api: {
+					"configuration.mjs": Buffer.from("export {}").toString("base64"),
+				},
+				worker: {
+					"configuration.mjs": Buffer.from("export {}").toString("base64"),
+				},
+			};
+			const overlay = { automaticTemplatePublication: enabled, configuration };
+			expectError(plan({ overlay }), stage);
+			expectError(
+				plan({
+					previous: { ...current, automaticTemplatePublication: enabled },
+					overlay,
+				}),
+				/fresh publication ID required for claude/,
+			);
+			for (const binding of [
+				{ publicationIds: { claude: "claude-2" } },
+				{ bootstrapPrepareIds: { claude: "claude-2" } },
+				{ successorOf: { claude: "claude-1" } },
+			]) {
+				expectError(
+					plan({
+						previous: {
+							...current,
+							automaticTemplatePublication: { enabled: false, ...binding },
+						},
+					}),
+					stage,
+				);
+			}
+			const bound = { enabled: false, publicationIds: { claude: "claude-2" } };
+			expectError(
+				plan({ overlay: { automaticTemplatePublication: bound } }),
+				stage,
+			);
+		},
+	);
+
+	await t.test(
+		"rollback and invalid catalog or policy inputs remain blocked",
+		() => {
+			expectError(
+				plan({ action: "rollback" }),
+				/rollback of claude requires a new forward deployment/,
+			);
+			const desired = structuredClone(target);
+			desired.deploymentRelease.manifests["templates-amd64"].images.pi.digest =
+				"invalid";
+			expectError(
+				plan({ desired }),
+				/cannot establish official catalog for pi/,
+			);
+			expectError(
+				plan({ previous: { ...current, automaticTemplatePublication: null } }),
+				stage,
+			);
+		},
+	);
 });
 
 test("the first switch uses template IDs prepared on the old catalog", () => {
