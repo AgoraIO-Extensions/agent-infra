@@ -214,26 +214,25 @@ export function acceptOutcome(receipt: unknown, expected: AcceptanceBinding): Ac
 
 	// The deployed Helm executor may still emit the historical two-subject contract.
 	const legacy = value.subjectCount === undefined && value.primarySubjectVerified === undefined;
-	const subjectCount = legacy
-		? (value.distinctPrincipals === true ? 2 : undefined)
-		: (value.subjectCount === 0 || value.subjectCount === 1 ? value.subjectCount : undefined);
 	const principalVerified = legacy
-		? subjectCount === 2 && value.principalsActive === true
-		: subjectCount === 1 && value.primarySubjectVerified === true;
+		? value.distinctPrincipals === true && value.principalsActive === true
+		: value.subjectCount === 1 && value.primarySubjectVerified === true;
+	const expectedSubjectCount = legacy ? 2 : 1;
+	const hash = value.oidcReceiptSha256;
+	const oidcReceiptSha256 = typeof hash === "string" && /^[a-f0-9]{64}$/u.test(hash) ? hash : undefined;
+	const subjectCount = oidcReceiptSha256 && principalVerified ? expectedSubjectCount : 0;
 	const templates = Object.fromEntries(Object.keys(manifestKeys["templates-amd64"]!).map(id => {
 		const result = value.templates?.[id];
 		return [id, result?.passed === true && result.persistedReply === true && result.modelCompleted === true &&
 			result.releaseImage === true && (!legacy || result.otherDenied === true)];
 	}));
 	const results = Object.values(templates);
-	const hash = value.oidcReceiptSha256;
-	const oidcReceiptSha256 = typeof hash === "string" && /^[a-f0-9]{64}$/u.test(hash) ? hash : undefined;
 	return {
-		passed: !!oidcReceiptSha256 && value.passed === true && principalVerified && results.every(Boolean),
+		passed: subjectCount > 0 && value.passed === true && results.every(Boolean),
 		templates,
 		passedTemplateCount: results.filter(Boolean).length,
 		revision,
-		...(subjectCount !== undefined ? {subjectCount} : {}),
+		subjectCount,
 		...(oidcReceiptSha256 ? {oidcReceiptSha256} : {}),
 	};
 }

@@ -92,7 +92,6 @@ function fixture(t, store = new Map()) {
 							persistedReply: true,
 							modelCompleted: true,
 							releaseImage: true,
-							otherDenied: true,
 						},
 					]),
 				),

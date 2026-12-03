@@ -2372,10 +2372,7 @@ test("historical hosted acceptance still verifies four journeys and cross-subjec
 		{ run: "41" },
 		{ attempt: "2" },
 		{ sourceSha: otherSha },
-		{ distinctPrincipals: false },
-		{ principalsActive: false },
 		{ templates: { ...templates, codex: { ...entry, modelCompleted: false } } },
-		{ oidcReceiptSha256: "" },
 		{ templates: { pi: entry } },
 		{ templates: { ...templates, pi: { ...entry, otherDenied: false } } },
 	]) {
@@ -2383,6 +2380,16 @@ test("historical hosted acceptance still verifies four journeys and cross-subjec
 			acceptOutcome({ ...receipt, ...patch }, expected).passed,
 			false,
 		);
+	}
+	for (const patch of [
+		{ principalsActive: false },
+		{ distinctPrincipals: false },
+		{ principalsActive: undefined },
+		{ oidcReceiptSha256: "" },
+	]) {
+		const outcome = acceptOutcome({ ...receipt, ...patch }, expected);
+		assert.equal(outcome.passed, false);
+		assert.equal(outcome.subjectCount, 0);
 	}
 });
 
@@ -2415,12 +2422,18 @@ test("single-subject acceptance requires the primary identity, release and each 
 	assert.equal(outcome.subjectCount, 1);
 	assert.equal(outcome.passedTemplateCount, 4);
 	for (const patch of [
+		{ primarySubjectVerified: false },
+		{ primarySubjectVerified: undefined },
 		{ subjectCount: undefined },
 		{ subjectCount: 0 },
 		{ subjectCount: 2 },
-		{ primarySubjectVerified: undefined },
-		{ primarySubjectVerified: false },
 		{ oidcReceiptSha256: undefined },
+	]) {
+		const outcome = acceptOutcome({ ...receipt, ...patch }, expected);
+		assert.equal(outcome.passed, false);
+		assert.equal(outcome.subjectCount, 0);
+	}
+	for (const patch of [
 		{ version: undefined },
 		{ sourceSha: undefined },
 		{ revision: undefined },
