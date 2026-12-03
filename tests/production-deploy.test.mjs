@@ -612,9 +612,9 @@ if [[ "$2" == accept ]]; then
   fi
   [[ -d "$AGENT_INFRA_SOURCE_WORKTREE" ]] || exit 2
   test "$AGENT_INFRA_ACCEPTANCE_REVISION" = "112"
-  node -e 'const f=require("node:fs"),r=JSON.parse(f.readFileSync(process.env.AGENT_INFRA_RELEASE_FILE)); const template={passed:true,persistedReply:true,releaseImage:true,modelCompleted:true,otherDenied:true};
+  node -e 'const f=require("node:fs"),r=JSON.parse(f.readFileSync(process.env.AGENT_INFRA_RELEASE_FILE)); const template={passed:true,persistedReply:true,releaseImage:true,modelCompleted:true};
     f.writeFileSync(process.argv[1],JSON.stringify({kind:"agent-infra-hosted-task-accept",version:r.version??null,sourceSha:r.source.sha,revision:${acceptRevision},
-    run:"42",attempt:"1",passed:true,principalsActive:true,distinctPrincipals:true,oidcReceiptSha256:"a".repeat(64),templates:Object.fromEntries(["codex","claude","opencode","pi"].map(id=>[id,template]))}));' ${JSON.stringify(join(root, "accept-receipt.json"))}
+    run:"42",attempt:"1",passed:true,subjectCount:1,primarySubjectVerified:true,oidcReceiptSha256:"a".repeat(64),templates:Object.fromEntries(["codex","claude","opencode","pi"].map(id=>[id,template]))}));' ${JSON.stringify(join(root, "accept-receipt.json"))}
   echo 'receipt: ${join(root, "accept-receipt.json")}'
   exit ${acceptExit}
 fi
@@ -1959,6 +1959,8 @@ test("standalone accept uses the public Task API against the deployed release wi
 	assert.deepEqual(h.receipt().accept, {
 		passed: true,
 		templates: { codex: true, claude: true, opencode: true, pi: true },
+		passedTemplateCount: 4,
+		subjectCount: 1,
 		revision: 112,
 		oidcReceiptSha256: "a".repeat(64),
 	});
@@ -2355,7 +2357,7 @@ test("a publication promotion from another tag is refused before deployment plan
 	assert.deepEqual(h.calls(), []);
 });
 
-test("hosted acceptance requires four release-bound journeys from distinct principals", () => {
+test("historical hosted acceptance still verifies four journeys and cross-subject denials", () => {
 	const expected = {
 		version: "v0.1.4",
 		sourceSha,
@@ -2382,17 +2384,17 @@ test("hosted acceptance requires four release-bound journeys from distinct princ
 		oidcReceiptSha256: "a".repeat(64),
 		templates,
 	};
-	assert.equal(acceptOutcome(receipt, expected).passed, true);
+	const outcome = acceptOutcome(receipt, expected);
+	assert.equal(outcome.passed, true);
+	assert.equal(outcome.subjectCount, 2);
+	assert.equal(outcome.passedTemplateCount, 4);
 	for (const patch of [
 		{ version: "v0.1.3" },
 		{ revision: 134 },
 		{ run: "41" },
 		{ attempt: "2" },
 		{ sourceSha: otherSha },
-		{ distinctPrincipals: false },
-		{ principalsActive: false },
 		{ templates: { ...templates, codex: { ...entry, modelCompleted: false } } },
-		{ oidcReceiptSha256: "" },
 		{ templates: { pi: entry } },
 		{ templates: { ...templates, pi: { ...entry, otherDenied: false } } },
 	]) {
@@ -2401,6 +2403,88 @@ test("hosted acceptance requires four release-bound journeys from distinct princ
 			false,
 		);
 	}
+	for (const patch of [
+		{ principalsActive: false },
+		{ distinctPrincipals: false },
+		{ principalsActive: undefined },
+		{ oidcReceiptSha256: "" },
+	]) {
+		const outcome = acceptOutcome({ ...receipt, ...patch }, expected);
+		assert.equal(outcome.passed, false);
+		assert.equal(outcome.subjectCount, 0);
+	}
+});
+
+test("single-subject acceptance requires the primary identity, release and each template result", () => {
+	const expected = {
+		version: "v0.1.4",
+		sourceSha,
+		revision: 135,
+		run: "42",
+		attempt: "1",
+	};
+	const entry = {
+		passed: true,
+		persistedReply: true,
+		modelCompleted: true,
+		releaseImage: true,
+	};
+	const templates = { codex: entry, claude: entry, opencode: entry, pi: entry };
+	const receipt = {
+		...expected,
+		kind: "agent-infra-hosted-task-accept",
+		subjectCount: 1,
+		primarySubjectVerified: true,
+		oidcReceiptSha256: "a".repeat(64),
+		passed: true,
+		templates,
+	};
+	const outcome = acceptOutcome(receipt, expected);
+	assert.equal(outcome.passed, true);
+	assert.equal(outcome.subjectCount, 1);
+	assert.equal(outcome.passedTemplateCount, 4);
+	for (const patch of [
+		{ primarySubjectVerified: false },
+		{ primarySubjectVerified: undefined },
+		{ subjectCount: undefined },
+		{ subjectCount: 0 },
+		{ subjectCount: 2 },
+		{ oidcReceiptSha256: undefined },
+	]) {
+		const outcome = acceptOutcome({ ...receipt, ...patch }, expected);
+		assert.equal(outcome.passed, false);
+		assert.equal(outcome.subjectCount, 0);
+	}
+	for (const patch of [
+		{ version: undefined },
+		{ sourceSha: undefined },
+		{ revision: undefined },
+	]) {
+		assert.equal(
+			acceptOutcome({ ...receipt, ...patch }, expected).passed,
+			false,
+		);
+	}
+	for (const id of Object.keys(templates)) {
+		const outcome = acceptOutcome(
+			{ ...receipt, templates: { ...templates, [id]: undefined } },
+			expected,
+		);
+		assert.equal(outcome.passed, false);
+		assert.equal(outcome.templates[id], false);
+		assert.equal(outcome.passedTemplateCount, 3);
+		assert.equal(outcome.subjectCount, 1);
+	}
+	assert.equal(
+		acceptOutcome(
+			{
+				...receipt,
+				templates: { ...templates, pi: { ...entry, releaseImage: false } },
+			},
+			expected,
+		).passed,
+		false,
+	);
 });
 
 test("#4562 apply verifies exact cluster bytes and publishes only changed paths and digests", (t) => {

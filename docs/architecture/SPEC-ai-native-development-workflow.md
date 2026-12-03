@@ -303,12 +303,12 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
 
 维护者选择 `accept` 后，执行器读取 p1 当前已部署的 Helm revision 与来源运行，核对原部署 attempt
-的公开镜像制品，再通过槽位自己的两个验收主体执行与生产相同的四模板业务验收。槽位首次登录回执
-须匹配实际 OIDC origin 和已部署的身份。用于验收的输入投递到该槽位的
+的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体按 [§10.3](#103-生产部署执行器)
+的四模板业务验收规则执行。主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。用于验收的私有输入投递到该槽位的
 `.secrets/p1/material/task-acceptance.json`，保留原 Task 的定位信息只存入本次安装的具名 Secret。
 每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
 `recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
-公开回执记录源码、revision 和四模板结论。
+公开回执记录源码、revision、实际主体验证人数、通过的模板数和四模板结论。
 
 维护者选择 `destroy` 并输入 `p1` 确认后，执行器按现场 namespace UID 销毁该槽位。
 
@@ -318,7 +318,8 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
 OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
 两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
-升级时，保留已签收的版本与回执。
+升级时，保留已签收的版本与回执及其当时的实际主体数。验收资源清理须走主 Owner 已获授权的正式入口。
+需要其他 Owner 权限的资源保留，由其 Owner 按正式流程处理。
 
 之后的版本只做一次回归冒烟，不因升级重新执行已签收 AC 的整套矩阵。最小冒烟包含：
 
@@ -388,10 +389,14 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
   生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的 lane 单独发起。
-  独立 `accept` 使用当前 deployed revision 的源码和发布回执。日常托管验收复用同一生产入口、同一对绑定员工的
-  OIDC 登录回执。两名已授权的验收主体通过正式 Task API 在受控 Agent 上新建会话，覆盖
-  OpenCode、Codex、Claude Code 和 Pi。逐项核对持久化的模型回复、运行镜像与发布摘要，以及另一主体的读取拒绝。
-  回执绑定实际 tag、App source、Helm revision 和登录证据摘要。缺少身份、证据或任一业务结果时验收失败。
+  独立 `accept` 使用当前 deployed revision 的源码和发布回执。日常托管验收由一名具名、已授权的主验收主体
+  通过正式 Task API 在受控 Agent 上执行 OpenCode、Codex、Claude Code 和 Pi 四个模板。身份绑定存于相应环境的
+  私有部署配置。复用该主体仍有效的登录证据，过期时续期本次所需的主体验证。逐项核对实际 Task 主体、正式权限与
+  Owner 归属、模型完成、持久化回复，以及实际运行镜像与发布 digest。
+  回执绑定实际版本、App source SHA、Helm revision 和 OIDC 登录证据摘要。新回执以 `subjectCount` 记录实际已验证
+  主体数，以 `primarySubjectVerified` 记录主体验证结论。公开结果记录实际通过的模板数及四模板逐项结论。
+  缺少主体验证、版本绑定或任一模板业务结果时验收失败。
+  跨主体隔离继续按产品 PRD 和工程 Spec 执行自动化负向验证，使用测试所需的隔离身份与授权。
 - **部署输入**：执行器只接受运行时回读到的 Helm 部署仓库 `main` 最新提交，写入前再次回读；
   分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，

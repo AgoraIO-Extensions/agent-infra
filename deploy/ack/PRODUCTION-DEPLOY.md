@@ -18,7 +18,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `status` | release history 与 Pod | 无 |
 | `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
-| `accept` | 业务验收冒烟 | 通过正式 Task API 创建并核对验收账号的业务样本 |
+| `accept` | 业务验收冒烟 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
 | `deploy` | 审批检查（`deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；部署负责人随后在部署仓库 revert 对应提交 |
 
@@ -36,7 +36,8 @@ Spec §10.3；需要批准时，Apply 等待 `production-approval` Environment �
 `verify` 能恢复对应 revision 的证据，即使共享 Secret 已轮换旧快照。
 
 需要签收业务 AC 时，单独运行 `gh workflow run deploy-production.yml --ref main -f command=accept`。
-它绑定当前已部署的版本与 Helm revision，使用两个验收主体的 OIDC 回执检查正式 Task API。
+它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
+回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
 ## 读取结果
 
