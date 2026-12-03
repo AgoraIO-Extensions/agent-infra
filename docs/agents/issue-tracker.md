@@ -55,9 +55,9 @@ Skill 要求发布时创建 GitHub Issue；要求读取 ticket 时运行
 
 ## Wayfinding operations
 
-- Map：使用 `wayfinder:map` 标签。
+- Map：使用 `wayfinder:map` 标签。子项中的[决策票](../../GLOSSARY.md)由 wayfinder 逐个解决，交付票由主会话按 [deliver](../../.agents/skills/deliver/SKILL.md) 推进。
 - Child：使用 GitHub sub-issue；不可用时退回 map task list。
 - Blocking：GitHub native issue dependencies 是 canonical 表示。
-- Frontier：从 map 的未关闭、无 blocker、无 assignee children 中选择。
-- Claim：`gh issue edit <number> --add-assignee @me`。
+- Frontier：未关闭、没有未关闭 blocker 的子项，另一会话仍在推进的除外；交付票按 [deliver 的 frontier 计算](../../.agents/skills/deliver/SKILL.md#2-计算-frontier)。
+- Claim：按[工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)的 provenance 与交接评论认领，assignee 不表示认领。
 - Resolve：评论结论、关闭 child，并把 context pointer 加入 map。

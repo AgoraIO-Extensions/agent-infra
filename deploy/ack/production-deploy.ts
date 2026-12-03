@@ -37,7 +37,14 @@ export type ImageCheck = {
 };
 export type ImageCaches = { total: number; phases: Record<string, number> } | { unreadable: true };
 type AcceptanceBinding = { version: string | null; sourceSha: string; revision: number; run: string; attempt: string };
-type AcceptanceResult = { passed: boolean; templates: Record<string, boolean>; revision?: number; oidcReceiptSha256?: string };
+type AcceptanceResult = {
+	passed: boolean;
+	templates: Record<string, boolean>;
+	passedTemplateCount: number;
+	subjectCount?: number;
+	revision?: number;
+	oidcReceiptSha256?: string;
+};
 export type Receipt = {
 	schemaVersion: 1;
 	kind: "agent-infra-production-deploy";
@@ -185,20 +192,48 @@ export function diffChanges(output: string): string[] {
 /** Project only contract-defined evidence into the public artifact. */
 export function acceptOutcome(receipt: unknown, expected: AcceptanceBinding): AcceptanceResult {
 	const value = receipt as (Partial<AcceptanceBinding> & {
-		kind?: unknown; passed?: unknown; distinctPrincipals?: unknown; principalsActive?: unknown; oidcReceiptSha256?: unknown;
-		templates?: Record<string, {passed?: unknown; modelCompleted?: unknown; otherDenied?: unknown; persistedReply?: unknown; releaseImage?: unknown}>;
+		kind?: unknown;
+		passed?: unknown;
+		subjectCount?: unknown;
+		primarySubjectVerified?: unknown;
+		distinctPrincipals?: unknown;
+		principalsActive?: unknown;
+		oidcReceiptSha256?: unknown;
+		templates?: Record<string, {
+			passed?: unknown;
+			modelCompleted?: unknown;
+			otherDenied?: unknown;
+			persistedReply?: unknown;
+			releaseImage?: unknown;
+		}>;
 	}) | null;
-	const templates = Object.fromEntries(Object.keys(manifestKeys["templates-amd64"]!).map(id => {
-		const result = value?.templates?.[id];
-		return [id, result?.passed === true && result.persistedReply === true && result.modelCompleted === true && result.releaseImage === true && result.otherDenied === true];
-	}));
-	const hash = value?.oidcReceiptSha256;
 	const bound = value?.kind === "agent-infra-hosted-task-accept" && value.version === expected.version &&
 		value.sourceSha === expected.sourceSha && value.revision === expected.revision && value.run === expected.run && value.attempt === expected.attempt;
+	const revision = expected.revision;
+	if (!bound) return {passed: false, templates: {}, passedTemplateCount: 0, revision};
+
+	// The deployed Helm executor may still emit the historical two-subject contract.
+	const legacy = value.subjectCount === undefined && value.primarySubjectVerified === undefined;
+	const principalVerified = legacy
+		? value.distinctPrincipals === true && value.principalsActive === true
+		: value.subjectCount === 1 && value.primarySubjectVerified === true;
+	const expectedSubjectCount = legacy ? 2 : 1;
+	const hash = value.oidcReceiptSha256;
 	const oidcReceiptSha256 = typeof hash === "string" && /^[a-f0-9]{64}$/u.test(hash) ? hash : undefined;
+	const subjectCount = oidcReceiptSha256 && principalVerified ? expectedSubjectCount : 0;
+	const templates = Object.fromEntries(Object.keys(manifestKeys["templates-amd64"]!).map(id => {
+		const result = value.templates?.[id];
+		return [id, result?.passed === true && result.persistedReply === true && result.modelCompleted === true &&
+			result.releaseImage === true && (!legacy || result.otherDenied === true)];
+	}));
+	const results = Object.values(templates);
 	return {
-		passed: bound && !!oidcReceiptSha256 && value.passed === true && value.distinctPrincipals === true && value.principalsActive === true && Object.values(templates).every(Boolean),
-		templates: bound ? templates : {}, revision: expected.revision, ...(bound && oidcReceiptSha256 ? {oidcReceiptSha256} : {}),
+		passed: subjectCount > 0 && value.passed === true && results.every(Boolean),
+		templates,
+		passedTemplateCount: results.filter(Boolean).length,
+		revision,
+		subjectCount,
+		...(oidcReceiptSha256 ? {oidcReceiptSha256} : {}),
 	};
 }
 
@@ -331,6 +366,8 @@ export function summaryMarkdown(receipt: Receipt): string {
 		const accept = receipt.accept;
 		const details = Object.entries(accept.templates).map(([id, ok]) => `${id} ${ok ? "ok" : "failed"}`).join(", ");
 		lines.push(`| Accept | ${accept.passed ? "passed" : "failed"}${details ? ` (${details})` : ""} |`);
+		if (accept.subjectCount !== undefined) lines.push(`| Acceptance subjects | ${accept.subjectCount} |`);
+		lines.push(`| Templates passed | ${accept.passedTemplateCount} |`);
 		if (accept.revision) lines.push(`| Accept revision | ${accept.revision} |`);
 	}
 	for (const entry of receipt.history ?? []) lines.push(`| Revision ${entry.revision} | ${entry.status} ${entry.updated} |`);
@@ -995,7 +1032,7 @@ function deployedReleaseRevision(context: Context): number {
 }
 
 async function accept(context: Context): Promise<void> {
-	context.receipt.accept = {passed:false, templates:{}};
+	context.receipt.accept = {passed:false, templates:{}, passedTemplateCount:0};
 	const file = context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	if (!file)
 		throw new DeployError("DEPLOY_ACCEPT_INPUT_REQUIRED", "acceptance.json needs authorized Task API fixtures");
