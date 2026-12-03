@@ -667,6 +667,10 @@ export type MessageCommandRequestV1 = {
     attachments?: Array<string>;
     schemaVersion: 1;
     text: string;
+} | {
+    attachments: Array<string>;
+    schemaVersion: 1;
+    text: '';
 };
 
 export type MessageProjectionV1 = {

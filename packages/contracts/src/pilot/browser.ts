@@ -755,11 +755,18 @@ export const ConversationDetailProjectionV1Schema = z.strictObject({
 	messages: z.array(MessageProjectionV1Schema),
 });
 
-export const MessageCommandRequestV1Schema = z.strictObject({
-	schemaVersion: SchemaVersionV1Schema,
-	text: nonEmptyString(),
-	attachments: z.array(OpaqueIdV1Schema).max(32).optional(),
-});
+export const MessageCommandRequestV1Schema = z.union([
+	z.strictObject({
+		schemaVersion: SchemaVersionV1Schema,
+		text: nonEmptyString(),
+		attachments: z.array(OpaqueIdV1Schema).max(32).optional(),
+	}),
+	z.strictObject({
+		schemaVersion: SchemaVersionV1Schema,
+		text: z.literal(""),
+		attachments: z.array(OpaqueIdV1Schema).min(1).max(32),
+	}),
+]);
 export const RegenerateCommandRequestV1Schema = z.strictObject({
 	schemaVersion: SchemaVersionV1Schema,
 	messageId: OpaqueIdV1Schema,

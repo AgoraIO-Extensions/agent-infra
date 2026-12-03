@@ -3713,30 +3713,62 @@
         "type": "object"
       },
       "MessageCommandRequestV1": {
-        "additionalProperties": false,
-        "properties": {
-          "attachments": {
-            "items": {
-              "minLength": 1,
-              "type": "string"
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "schemaVersion": {
+                "const": 1,
+                "type": "number"
+              },
+              "text": {
+                "minLength": 1,
+                "type": "string"
+              }
             },
-            "maxItems": 32,
-            "type": "array"
+            "required": [
+              "schemaVersion",
+              "text"
+            ],
+            "type": "object"
           },
-          "schemaVersion": {
-            "const": 1,
-            "type": "number"
-          },
-          "text": {
-            "minLength": 1,
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "schemaVersion": {
+                "const": 1,
+                "type": "number"
+              },
+              "text": {
+                "const": "",
+                "type": "string"
+              }
+            },
+            "required": [
+              "schemaVersion",
+              "text",
+              "attachments"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "schemaVersion",
-          "text"
-        ],
-        "type": "object"
+        ]
       },
       "MessageProjectionV1": {
         "oneOf": [

@@ -12,13 +12,13 @@ import {
 } from "./conversation-history-item.js";
 
 export function RecentConversationHistory({
-	includeReadOnly,
+	includeReadOnly = false,
 	agentId,
 	conversationId,
 	identityKey,
 	onSelect,
 }: {
-	includeReadOnly: boolean;
+	includeReadOnly?: boolean;
 	agentId: string;
 	conversationId?: string;
 	identityKey: string;

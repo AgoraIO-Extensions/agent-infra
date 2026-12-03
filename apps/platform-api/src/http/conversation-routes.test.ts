@@ -1012,6 +1012,42 @@ describe("Conversation HTTP routes", () => {
 		expect(peak).toBe(4);
 	});
 
+	it("authorizes file inputs before submitting a Web message with no text", async () => {
+		const authorizeInputs = vi.fn().mockResolvedValue(undefined);
+		const fileAuthorization = {};
+		const input = dependencies({
+			files: {
+				service: { authorizeInputs },
+				authorization: () => fileAuthorization,
+			} as unknown as NonNullable<ConversationRoutesDependencies["files"]>,
+		});
+		const { app } = testApp(input);
+		const send = (attachments: string[]) =>
+			app.request("/api/v1/conversations/conversation-1/messages", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"Idempotency-Key": "attachment-only-key",
+				},
+				body: JSON.stringify({ schemaVersion: 1, text: "", attachments }),
+			});
+		expect((await send([])).status).toBe(400);
+		expect(authorizeInputs).not.toHaveBeenCalled();
+		expect((await send(["file-1"])).status).toBe(202);
+		expect(authorizeInputs).toHaveBeenCalledWith(
+			"conversation-1",
+			["file-1"],
+			fileAuthorization,
+		);
+		const accept = input.commands(identity).accept;
+		expect(accept).toHaveBeenCalledWith(
+			expect.objectContaining({ text: "", attachments: ["file-1"] }),
+		);
+		authorizeInputs.mockRejectedValueOnce(new Error("File unavailable"));
+		expect((await send(["other-actor-file"])).status).toBe(404);
+		expect(accept).toHaveBeenCalledTimes(1);
+	});
+
 	it("renames a Web conversation only within the current owner's scope", async () => {
 		const input = dependencies();
 		const renameTitle = vi.fn().mockResolvedValue(true);

@@ -1296,66 +1296,76 @@ describe("functional conversation screen", () => {
 		expect(await limits[0]?.text()).toBe("");
 	});
 
-	it("binds an available uploaded file to the submitted message", async () => {
-		const originalCrypto = globalThis.crypto;
-		vi.stubGlobal("crypto", {
-			...(originalCrypto ?? {}),
-			randomUUID: () => "upload-local-1",
-			subtle: { digest: async () => new ArrayBuffer(32) },
-		});
-		try {
-			const projection = fileProjection();
-			const { requests } = setup((request) => {
-				const path = new URL(request.url).pathname;
-				if (request.method === "POST" && path.endsWith("/files"))
-					return Response.json(projection, { status: 201 });
-				if (request.method === "POST" && path.endsWith("/files/file-1/access"))
-					return Response.json({
-						schemaVersion: 1,
-						accessId: "access-1",
-						file: projection,
-						path: "/api/v1/conversations/conversation-1/files/file-1/content",
-						grant: { format: "compact-jws", schemaVersion: 1, token: "grant" },
-						expiresAt: "2027-01-01T00:00:00Z",
-					});
-				if (request.method === "PUT" && path.endsWith("/content"))
-					return new Response(null, { status: 204 });
-				if (request.method === "POST" && path.endsWith("/complete"))
-					return Response.json(projection);
-				if (request.method === "POST" && path.endsWith("/messages"))
-					return receipt();
-				return undefined;
+	it.each(["Summarize this", ""])(
+		"submits an uploaded file with draft %j",
+		async (text) => {
+			const originalCrypto = globalThis.crypto;
+			vi.stubGlobal("crypto", {
+				...(originalCrypto ?? {}),
+				randomUUID: () => "upload-local-1",
+				subtle: { digest: async () => new ArrayBuffer(32) },
 			});
-			await composer();
-			openFiles();
-			fireEvent.change(await screen.findByLabelText("选择附件文件"), {
-				target: {
-					files: [new File(["hello"], "notes.txt", { type: "text/plain" })],
-				},
-			});
-			await screen.findByText("已上传");
-			expect(
-				screen.getByRole("button", { name: /^会话文件/ }).textContent,
-			).toContain("1 个文件 · 0 个待重试");
-			fireEvent.change(await composer(), {
-				target: { value: "Summarize this" },
-			});
-			fireEvent.click(screen.getByRole("button", { name: "发送" }));
-			await pendingReply();
-			const messageRequest = requests.find(
-				(request) =>
-					request.method === "POST" &&
-					new URL(request.url).pathname.endsWith("/messages"),
-			);
-			expect(await messageRequest?.json()).toEqual({
-				schemaVersion: 1,
-				text: "Summarize this",
-				attachments: ["file-1"],
-			});
-		} finally {
-			vi.stubGlobal("crypto", originalCrypto);
-		}
-	});
+			try {
+				const projection = fileProjection();
+				const { requests } = setup((request) => {
+					const path = new URL(request.url).pathname;
+					if (request.method === "POST" && path.endsWith("/files"))
+						return Response.json(projection, { status: 201 });
+					if (
+						request.method === "POST" &&
+						path.endsWith("/files/file-1/access")
+					)
+						return Response.json({
+							schemaVersion: 1,
+							accessId: "access-1",
+							file: projection,
+							path: "/api/v1/conversations/conversation-1/files/file-1/content",
+							grant: {
+								format: "compact-jws",
+								schemaVersion: 1,
+								token: "grant",
+							},
+							expiresAt: "2027-01-01T00:00:00Z",
+						});
+					if (request.method === "PUT" && path.endsWith("/content"))
+						return new Response(null, { status: 204 });
+					if (request.method === "POST" && path.endsWith("/complete"))
+						return Response.json(projection);
+					if (request.method === "POST" && path.endsWith("/messages"))
+						return receipt();
+					return undefined;
+				});
+				await composer();
+				openFiles();
+				fireEvent.change(await screen.findByLabelText("选择附件文件"), {
+					target: {
+						files: [new File(["hello"], "notes.txt", { type: "text/plain" })],
+					},
+				});
+				await screen.findByText("已上传");
+				expect(
+					screen.getByRole("button", { name: /^会话文件/ }).textContent,
+				).toContain("1 个文件 · 0 个待重试");
+				fireEvent.change(await composer(), {
+					target: { value: text },
+				});
+				fireEvent.click(screen.getByRole("button", { name: "发送" }));
+				await pendingReply();
+				const messageRequest = requests.find(
+					(request) =>
+						request.method === "POST" &&
+						new URL(request.url).pathname.endsWith("/messages"),
+				);
+				expect(await messageRequest?.json()).toEqual({
+					schemaVersion: 1,
+					text,
+					attachments: ["file-1"],
+				});
+			} finally {
+				vi.stubGlobal("crypto", originalCrypto);
+			}
+		},
+	);
 
 	it("downloads a result.file through a fresh read grant", async () => {
 		const resultEvent = PersistedConversationEventV2Schema.parse({

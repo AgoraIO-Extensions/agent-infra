@@ -26,6 +26,11 @@ it.each([
 		const title = "/api/v1/conversations/{conversationId}/title";
 		const before = structuredClone(current);
 		delete before.paths[title];
+		if (version === 1) {
+			const schemas = before.components.schemas;
+			schemas.MessageCommandRequestV1 =
+				schemas.MessageCommandRequestV1.anyOf[0];
+		}
 		before.paths[list].get.parameters = before.paths[
 			list
 		].get.parameters.filter(
@@ -59,6 +64,10 @@ it.each([
 				const withoutSession = structuredClone(current);
 				delete withoutSession.paths[title].put.security;
 				expect(await compare(before, withoutSession)).toBe(1);
+				const optionalAttachments = structuredClone(current);
+				optionalAttachments.components.schemas.MessageCommandRequestV1.anyOf[1].required =
+					["schemaVersion", "text"];
+				expect(await compare(before, optionalAttachments)).toBe(1);
 			}
 		} finally {
 			await rm(directory, { recursive: true, force: true });

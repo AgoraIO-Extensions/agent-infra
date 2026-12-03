@@ -705,7 +705,9 @@ export function ActiveConversation({
 		modelSave.phase === "idle" &&
 		!files.uploading &&
 		!capabilityBusy;
-	const canSend = submitReady && Boolean(draft.trim());
+	const hasAttachments = files.attachments.length > 0;
+	const hasMessage = Boolean(draft.trim()) || hasAttachments;
+	const canSend = submitReady && hasMessage;
 	async function send(options: { resend?: boolean } = {}) {
 		if (!canSend) return;
 		if (customPlatformAdapter) {
@@ -727,7 +729,7 @@ export function ActiveConversation({
 				return;
 			}
 		}
-		if (command.submitText(draft, files.attachments)) {
+		if (command.submitText(draft.trim() ? draft : "", files.attachments)) {
 			action.current = "message";
 			sentText.current = draft;
 			// 「重新发送」受理后用 Toast 补充确认（G-04）。
@@ -928,12 +930,12 @@ export function ActiveConversation({
 		command.result.code === "AGENT_BUSY" &&
 		!command.isPending &&
 		sentText.current === draft;
-	// 排队说明只在草稿非空时作为发送按钮的说明出现（R4-07、AC-7）。
+	// 排队说明只在有待发送消息时作为发送按钮的说明出现（R4-07、AC-7）。
 	const queueOnSend =
 		(active || queueWaiting) &&
 		!supplementExpected &&
 		!queueFullShown &&
-		Boolean(draft.trim());
+		hasMessage;
 	const stopControl =
 		active && latestExecution
 			? {
@@ -1282,6 +1284,7 @@ export function ActiveConversation({
 					draftDisabled={draftLocked}
 					draftBusy={commandLocked && !draftLocked}
 					submitReady={submitReady}
+					hasAttachments={hasAttachments}
 					// 原生命令与 Skill 不进入排队：有当前回复或排队消息时不提供入口（F3-06、§12.5，#3457 B16-1）。
 					invokeReady={!active && !queueWaiting}
 					sendLabel={supplementExpected ? "发送补充指令" : "发送"}

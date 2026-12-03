@@ -7362,9 +7362,25 @@ function normalizeWebConversationTitle4980(previous, current) {
 			isDeepStrictEqual(after[0], readOnlyParameter)
 		);
 	});
-	if (!removeTitle && listPaths.length === 0) return current;
+	const messageSchema = "MessageCommandRequestV1";
+	const oldMessage = previous.components?.schemas?.[messageSchema];
+	const message = current.components?.schemas?.[messageSchema];
+	const removeAttachmentOnly =
+		oldMessage !== undefined &&
+		oldMessage.anyOf === undefined &&
+		message !== undefined &&
+		Object.keys(message).length === 1 &&
+		message.anyOf?.length === 2 &&
+		createHash("sha256")
+			.update(JSON.stringify(message.anyOf[1]))
+			.digest("hex") ===
+			"bc8bca82a1dd6de3d2982ed6bd99d02cca7f93def3fa0647295144b20a4af321";
+	if (!removeTitle && listPaths.length === 0 && !removeAttachmentOnly)
+		return current;
 	const normalized = structuredClone(current);
 	if (removeTitle) delete normalized.paths[titlePath];
+	if (removeAttachmentOnly)
+		normalized.components.schemas[messageSchema] = message.anyOf[0];
 	for (const path of listPaths) {
 		const get = normalized.paths[path].get;
 		get.parameters = get.parameters.filter(

@@ -63,6 +63,7 @@ export type ConversationComposerProps = {
 	draftBusy?: boolean;
 	/** 普通消息与能力调用共同的发送前提（会话就绪、没有挂起命令、模型设置已保存等）。 */
 	submitReady: boolean;
+	hasAttachments?: boolean;
 	/** 能力调用额外要求没有进行中的回复。 */
 	invokeReady: boolean;
 	sendLabel: string;
@@ -99,6 +100,7 @@ export function ConversationComposer({
 	draftDisabled,
 	draftBusy = false,
 	submitReady,
+	hasAttachments = false,
 	invokeReady,
 	sendLabel,
 	capability,
@@ -149,7 +151,7 @@ export function ConversationComposer({
 		!skillSelected || skillControlFiles?.ready !== false;
 	const canSubmit = selected
 		? submitReady && invokeReady && controlFilesReady
-		: submitReady && Boolean(draft.trim());
+		: submitReady && (Boolean(draft.trim()) || hasAttachments);
 	function submit() {
 		if (!canSubmit) return;
 		if (selected) {
