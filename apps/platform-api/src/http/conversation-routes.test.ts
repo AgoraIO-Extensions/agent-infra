@@ -1012,6 +1012,53 @@ describe("Conversation HTTP routes", () => {
 		expect(peak).toBe(4);
 	});
 
+	it("renames a Web conversation only within the current owner's scope", async () => {
+		const input = dependencies();
+		const renameTitle = vi.fn().mockResolvedValue(true);
+		const { app } = testApp({
+			...input,
+			query: { ...input.query, renameTitle },
+		});
+		const rename = (id: string, title: string) =>
+			app.request(`/api/v1/conversations/${id}/title`, {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ schemaVersion: 1, title }),
+			});
+		const renamed = await rename("conversation-1", "工具使用记录");
+		expect(renamed.status).toBe(200);
+		expect(await renamed.json()).toEqual({
+			schemaVersion: 1,
+			title: "工具使用记录",
+		});
+		expect(renameTitle).toHaveBeenCalledWith(
+			{ actorId: identity.userId, channelId: "web" },
+			"conversation-1",
+			"工具使用记录",
+			expect.objectContaining({
+				requestId: expect.any(String),
+				traceId: expect.any(String),
+			}),
+		);
+
+		const tooLong = "𠮷".repeat(61);
+		const invalid = await rename("conversation-1", tooLong);
+		expect(invalid.status).toBe(400);
+		expect(await invalid.text()).not.toContain(tooLong);
+
+		vi.mocked(input.commands(identity).readConversation).mockResolvedValue({
+			outcome: "denied",
+		});
+		for (const id of ["another-actor-conversation", "missing-conversation"]) {
+			const rejected = await rename(id, "不可见标题");
+			expect(rejected.status).toBe(404);
+			expect(await rejected.text()).not.toContain("不可见标题");
+			const read = await app.request(`/api/v2/conversations/${id}`);
+			expect(read.status).toBe(404);
+		}
+		expect(renameTitle).toHaveBeenCalledTimes(1);
+	});
+
 	it("returns actor-scoped history, timeline, and execution details", async () => {
 		const { app, dependencies: input } = testApp();
 		const list = await app.request("/api/v1/agents/agent-1/conversations");

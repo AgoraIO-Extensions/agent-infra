@@ -2300,6 +2300,7 @@ export type ListConversationsData = {
     query?: {
         cursor?: string;
         limit?: number;
+        includeReadOnly?: boolean;
     };
     url: '/api/v1/agents/{agentId}/conversations';
 };
@@ -4121,6 +4122,63 @@ export type StreamAgentTaskEventsResponses = {
 };
 
 export type StreamAgentTaskEventsResponse = StreamAgentTaskEventsResponses[keyof StreamAgentTaskEventsResponses];
+
+export type RenameConversationData = {
+    body: {
+        schemaVersion: 1;
+        title: string;
+    };
+    path: {
+        conversationId: string;
+    };
+    query?: never;
+    url: '/api/v1/conversations/{conversationId}/title';
+};
+
+export type RenameConversationErrors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type RenameConversationError = RenameConversationErrors[keyof RenameConversationErrors];
+
+export type RenameConversationResponses = {
+    /**
+     * Conversation renamed
+     */
+    200: {
+        schemaVersion: 1;
+        title: string;
+    };
+};
+
+export type RenameConversationResponse = RenameConversationResponses[keyof RenameConversationResponses];
 
 export type WithdrawQueuedMessageData = {
     body: WithdrawCommandRequestV1;

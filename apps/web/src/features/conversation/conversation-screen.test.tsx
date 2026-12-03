@@ -2789,6 +2789,58 @@ describe("functional conversation screen", () => {
 		expect(screen.queryByRole("button", { name: "新建会话" })).toBeNull();
 	});
 
+	it("hides read-only conversations until requested and updates a renamed title", async () => {
+		let title = "首条用户消息";
+		setup(async (request) => {
+			const url = new URL(request.url);
+			if (
+				url.pathname === "/api/v1/conversations/conversation-1/title" &&
+				request.method === "PUT"
+			) {
+				const body = await request.json();
+				title = body.title;
+				return Response.json(body);
+			}
+			if (url.pathname === "/api/v2/conversations/conversation-1")
+				return Response.json({
+					...history(),
+					conversation: { ...history().conversation, title },
+				});
+			if (url.pathname === "/api/v2/me/conversations/recent")
+				return Response.json({
+					items: [
+						{ ...history().conversation, title },
+						...(url.searchParams.get("includeReadOnly") === "true"
+							? [
+									{
+										...history("conversation-2").conversation,
+										title: "仅供回看",
+										status: "unavailable",
+									},
+								]
+							: []),
+					],
+					nextCursor: null,
+				});
+		});
+		const list = await screen.findByRole("region", { name: "最近对话" });
+		await within(list).findByRole("link", { name: /首条用户消息/ });
+		expect(within(list).queryByRole("link", { name: /仅供回看/ })).toBeNull();
+		fireEvent.click(screen.getByRole("checkbox", { name: "显示历史只读会话" }));
+		await within(list).findByRole("link", { name: /仅供回看.*会话不可用/s });
+
+		fireEvent.click(await screen.findByRole("button", { name: "重命名会话" }));
+		const dialog = screen.getByRole("dialog", { name: "重命名会话" });
+		const input = within(dialog).getByRole("textbox", { name: "会话标题" });
+		fireEvent.change(input, { target: { value: "𠮷".repeat(61) } });
+		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+		await within(dialog).findByRole("alert");
+		expect(title).toBe("首条用户消息");
+		fireEvent.change(input, { target: { value: "验收讨论" } });
+		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+		await within(list).findByRole("link", { name: /验收讨论/ });
+	});
+
 	it("labels personal history items with the shared time format and current marker", async () => {
 		setup((request) =>
 			new URL(request.url).pathname === "/api/v2/me/conversations/recent"

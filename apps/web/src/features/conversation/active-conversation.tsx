@@ -74,6 +74,7 @@ import {
 	queueStates,
 } from "./conversation-screen-state.js";
 import { useSkillControlFiles } from "./conversation-skill-control-files.js";
+import { ConversationTitle } from "./conversation-title.js";
 import { ConversationReadError } from "./execution-detail.js";
 import { useAmbiguousDenial } from "./use-ambiguous-denial.js";
 import { useConversationCapabilityCatalog } from "./use-conversation-capability-catalog.js";
@@ -256,6 +257,20 @@ export function ActiveConversation({
 	>("message");
 	const handled = useRef<ConversationCommandResult | undefined>(undefined);
 	const conversation = timeline.history?.conversation;
+	const title = conversation?.title;
+	const previousTitle = useRef<string | null | undefined>(undefined);
+	useEffect(() => {
+		if (title === undefined) return;
+		const previous = previousTitle.current;
+		previousTitle.current = title;
+		if (previous === undefined || previous === title) return;
+		void queryClient.resetQueries({
+			queryKey: ["personal-recent", identityKey],
+		});
+		void queryClient.invalidateQueries({
+			queryKey: ["conversation-history", identityKey, agentId],
+		});
+	}, [title, identityKey, agentId, queryClient]);
 	// The Conversation stays read-only until its own Session Sandbox is ready
 	// (PRD §6.4, Spec §10.1.1); the draft remains editable meanwhile (#1534).
 	// An upgrading Sandbox is shown as "更新中" (PRD, ADR 0023).
@@ -994,6 +1009,13 @@ export function ActiveConversation({
 			}
 		>
 			<div className="chat-thread space-y-5">
+				{conversation && !denied && (
+					<ConversationTitle
+						conversationId={conversationId}
+						title={conversation.title}
+						onSaved={reader.refresh}
+					/>
+				)}
 				<ConversationContextBar
 					defaultOpen={associatedStandard && Boolean(installationExecution)}
 					connection={

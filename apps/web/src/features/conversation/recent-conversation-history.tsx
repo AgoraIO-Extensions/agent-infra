@@ -12,17 +12,22 @@ import {
 } from "./conversation-history-item.js";
 
 export function RecentConversationHistory({
+	includeReadOnly,
 	agentId,
 	conversationId,
 	identityKey,
 	onSelect,
 }: {
+	includeReadOnly: boolean;
 	agentId: string;
 	conversationId?: string;
 	identityKey: string;
 	onSelect: (id: string) => void;
 }) {
-	const recent = useRecentPersonalConversations({ identityKey });
+	const recent = useRecentPersonalConversations({
+		identityKey,
+		includeReadOnly,
+	});
 	const { state } = recent;
 	const list = useRef<HTMLUListElement>(null);
 	// 「加载更多对话」读取中可聚焦，读完没有更多时焦点移到新加载的第一条（#3242 K7-02）。

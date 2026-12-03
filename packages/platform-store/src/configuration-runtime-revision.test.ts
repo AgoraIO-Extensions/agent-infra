@@ -372,6 +372,37 @@ describe("Runtime revision (ADR-0028)", () => {
 			runtime: runtime(),
 		});
 		await untilReady(worker);
+		await sql`insert into platform.conversations
+			(id, agent_id, actor_id, principal_type, channel_id, status, session_generation,
+			 authorization_revision, last_conversation_cursor, created_at, updated_at)
+			values
+			 ('conversation-r', ${agentId}, ${ownerId}, 'user', 'web', 'ready', 1,
+			  'authorization-r', 0, now(), now()),
+			 ('conversation-unavailable', ${agentId}, ${ownerId}, 'user', 'web', 'unavailable', 1,
+			  'authorization-r', 0, now(), now() + interval '1 second')`;
+		const recent = (includeReadOnly: boolean, limit = 10) =>
+			readRecentPersonalConversations(
+				sql,
+				{
+					user: {
+						schemaVersion: 1,
+						userId: ownerId,
+						accountStatus: "active",
+						organizationIds: [],
+						authorizationRevision: "identity-r",
+					},
+					limit,
+					includeReadOnly,
+				},
+				(row) => ({ conversationId: row.id }) as never,
+			);
+		await expect(recent(false, 1)).resolves.toMatchObject({
+			records: [{ projection: { conversationId: "conversation-r" } }],
+		});
+		await expect(recent(true, 1)).resolves.toMatchObject({
+			records: [{ projection: { conversationId: "conversation-unavailable" } }],
+		});
+
 		const transaction = new PostgresAgentManagementTransactionV1({
 			databaseUrl: database.databaseUrl,
 		});
@@ -409,26 +440,6 @@ describe("Runtime revision (ADR-0028)", () => {
 			phase: "stopped",
 			sourceConfigurationRevision: 1,
 		});
-		await sql`insert into platform.conversations
-			(id, agent_id, actor_id, principal_type, channel_id, status, session_generation,
-			 authorization_revision, last_conversation_cursor, created_at, updated_at)
-			values ('conversation-r', ${agentId}, ${ownerId}, 'user', 'web', 'ready', 1,
-			 'authorization-r', 0, now(), now())`;
-		const recent = () =>
-			readRecentPersonalConversations(
-				sql,
-				{
-					user: {
-						schemaVersion: 1,
-						userId: ownerId,
-						accountStatus: "active",
-						organizationIds: [],
-						authorizationRevision: "identity-r",
-					},
-					limit: 10,
-				},
-				(row) => ({ conversationId: row.id }) as never,
-			);
 
 		await bindChannel();
 		await unbindChannel();
@@ -438,8 +449,10 @@ describe("Runtime revision (ADR-0028)", () => {
 		for (let attempt = 0; attempt < 3; attempt += 1) await tick(worker);
 		// No reset to closing with a stale candidate: the Workload still matches.
 		expect(await workload()).toEqual(stopped);
-		await expect(recent()).resolves.toMatchObject({
+		await expect(recent(false)).resolves.toMatchObject({ records: [] });
+		await expect(recent(true)).resolves.toMatchObject({
 			records: [
+				{ projection: { conversationId: "conversation-unavailable" } },
 				{
 					projection: { conversationId: "conversation-r" },
 					channel: { configurationRevision: 1 },

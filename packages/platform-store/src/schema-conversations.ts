@@ -31,6 +31,7 @@ export const conversations = platformSchema.table(
 		actorId: text("actor_id").notNull(),
 		channelId: text("channel_id").notNull(),
 		status: conversationStatus("status").notNull(),
+		title: text("title"),
 		sessionGeneration: bigint("session_generation", {
 			mode: "number",
 		}).notNull(),
@@ -58,6 +59,10 @@ export const conversations = platformSchema.table(
 			.default(false),
 	},
 	(table) => [
+		check(
+			"conversation_web_title",
+			sql`${table.title} IS NULL OR (${table.channelId} = 'web' AND ${table.principalType} = 'user' AND char_length(${table.title}) BETWEEN 1 AND 60)`,
+		),
 		check("conversation_id_non_empty", sql`char_length(${table.id}) > 0`),
 		check(
 			"conversation_principal_type_valid",

@@ -708,6 +708,21 @@ export const ConversationProjectionV1Schema = z.strictObject({
 	updatedAt: Rfc3339TimestampV1Schema,
 });
 
+export const ConversationTitleV1Schema = z.strictObject({
+	schemaVersion: SchemaVersionV1Schema,
+	title: z
+		.string()
+		.trim()
+		.min(1)
+		.refine(
+			(value) =>
+				value.isWellFormed() &&
+				!value.includes("\0") &&
+				[...value].length <= 60,
+		)
+		.meta({ maxLength: 60 }),
+});
+
 const messageProjectionShape = {
 	messageId: OpaqueIdV1Schema,
 	role: z.enum(["user", "assistant"]),
@@ -1568,7 +1583,10 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 	"/api/v1/agents/{agentId}/conversations": {
 		get: {
 			operationId: "listConversations",
-			requestParams: { path: agentPath, query: pageQuery },
+			requestParams: {
+				path: agentPath,
+				query: pageQuery.extend({ includeReadOnly: z.boolean().optional() }),
+			},
 			responses: {
 				"200": jsonResponse("Conversation history", ConversationPageV1Schema),
 				...errorResponses,
@@ -1678,6 +1696,18 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 					"Browser command accepted",
 					BrowserCommandAcceptedProjectionV1Schema,
 				),
+				...errorResponses,
+			},
+		},
+	},
+	"/api/v1/conversations/{conversationId}/title": {
+		put: {
+			operationId: "renameConversation",
+			description: "Rename the current user's Web conversation",
+			requestParams: { path: conversationPath },
+			requestBody: requiredJsonRequestBody(ConversationTitleV1Schema),
+			responses: {
+				"200": jsonResponse("Conversation renamed", ConversationTitleV1Schema),
 				...errorResponses,
 			},
 		},

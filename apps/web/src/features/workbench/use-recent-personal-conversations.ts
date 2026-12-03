@@ -19,10 +19,12 @@ function unavailableAgents(
 }
 
 export function useRecentPersonalConversations({
+	includeReadOnly = false,
 	identityKey,
 	client,
 	limit,
 }: {
+	includeReadOnly?: boolean;
 	identityKey: string;
 	client?: Client;
 	/** 每页条数，默认沿用共享读取的 50 条；工作台只读取首页的前几条。 */
@@ -31,7 +33,12 @@ export function useRecentPersonalConversations({
 	const queryClient = useQueryClient();
 	const scope = useMemo(
 		() => ({
-			queryKey: ["personal-recent", identityKey, crypto.randomUUID()],
+			queryKey: [
+				"personal-recent",
+				identityKey,
+				includeReadOnly,
+				crypto.randomUUID(),
+			],
 			active: false,
 			pending: false,
 			client,
@@ -39,7 +46,7 @@ export function useRecentPersonalConversations({
 			queryClient,
 			blocked: null as CollectionReadUnavailable | null,
 		}),
-		[identityKey, client, limit, queryClient],
+		[identityKey, client, limit, queryClient, includeReadOnly],
 	);
 	const [, render] = useState(0);
 	const clear = useCallback(() => {
@@ -73,6 +80,7 @@ export function useRecentPersonalConversations({
 					cursor: pageParam,
 					signal,
 					client: scope.client,
+					includeReadOnly,
 					limit: scope.limit,
 				});
 			} catch (error) {

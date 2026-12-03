@@ -15,11 +15,13 @@ export type ConversationHistoryPage = ListConversationsResponse;
 export async function loadConversationHistoryPage({
 	agentId,
 	cursor = null,
+	includeReadOnly = false,
 	signal,
 	client,
 }: {
 	agentId: string;
 	cursor?: string | null;
+	includeReadOnly?: boolean;
 	signal: AbortSignal;
 	client?: Client;
 }): Promise<ConversationHistoryPage> {
@@ -33,7 +35,11 @@ export async function loadConversationHistoryPage({
 		const result = await listConversations({
 			client,
 			path: { agentId },
-			query: { limit: 50, ...(cursor === null ? {} : { cursor }) },
+			query: {
+				limit: 50,
+				includeReadOnly,
+				...(cursor === null ? {} : { cursor }),
+			},
 			signal,
 			responseStyle: "fields",
 			throwOnError: false,

@@ -10,6 +10,7 @@ import {
 	ConversationProjectionV1Schema,
 	ConversationSseMessageV1Schema,
 	ConversationSseMessageV2Schema,
+	ConversationTitleV1Schema,
 	CreateConversationRequestV1Schema,
 	ExecutionDetailProjectionV1Schema,
 	ExecutionDetailProjectionV2Schema,
@@ -75,7 +76,7 @@ import {
 	HttpProtocolError,
 	parseIdempotencyKey,
 	parseJson,
-	parsePageQuery,
+	parsePageSearchParams,
 	type RequestMetadata,
 	requestMetadata,
 } from "./common.js";
@@ -156,6 +157,12 @@ export interface ConversationQuery {
 		conversationId: string,
 		signal?: AbortSignal,
 	): Promise<ConversationQueryProjectionV1 | undefined>;
+	renameTitle?(
+		scope: ConversationQueryScopeV1,
+		conversationId: string,
+		title: string,
+		metadata: Pick<RequestMetadata, "requestId" | "traceId">,
+	): Promise<boolean>;
 	getExecution(
 		scope: ConversationQueryScopeV1,
 		conversationId: string,
@@ -290,6 +297,21 @@ function fail(
 
 function scope(identity: IdentityContext): ConversationQueryScopeV1 {
 	return { actorId: identity.userId, channelId: "web" };
+}
+
+function conversationPageQuery(request: Request, traceId: string) {
+	const search = new URL(request.url).searchParams;
+	const history = search.getAll("includeReadOnly");
+	if (
+		history.length > 1 ||
+		(history.length === 1 && history[0] !== "true" && history[0] !== "false")
+	)
+		return fail("INVALID_REQUEST", traceId);
+	search.delete("includeReadOnly");
+	return {
+		...parsePageSearchParams(search, traceId),
+		...(history.length === 1 ? { includeReadOnly: history[0] === "true" } : {}),
+	};
 }
 
 function queryFailure(error: unknown, traceId: string): never {
@@ -429,7 +451,7 @@ function conversationProjection(
 		schemaVersion: 1,
 		conversationId: input.conversationId,
 		agentId: input.agentId,
-		title: null,
+		title: input.title ?? null,
 		status: effective.conversation.status,
 		selectedModelOptionId: effective.conversation.selectedModelOptionId,
 		selectedReasoningLevel: effective.conversation.selectedReasoningLevel,
@@ -1076,10 +1098,11 @@ export function registerConversationRoutes(
 				context.req.raw,
 				metadata.traceId,
 			);
-			const page = parsePageQuery(context.req.raw, metadata.traceId);
+			const page = conversationPageQuery(context.req.raw, metadata.traceId);
 			if (!dependencies.recent)
 				return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
 			const result = await dependencies.recent.list(identity.userId, page);
+			context.header("Cache-Control", "no-store");
 			return context.json(
 				project(
 					() =>
@@ -1089,7 +1112,7 @@ export function registerConversationRoutes(
 									schemaVersion: 1,
 									conversationId: item.conversationId,
 									agentId: item.agentId,
-									title: null,
+									title: item.title ?? null,
 									status: item.status,
 									selectedModelOptionId: item.selectedModelOptionId,
 									selectedReasoningLevel: item.selectedReasoningLevel,
@@ -1123,12 +1146,12 @@ export function registerConversationRoutes(
 				{ schemaVersion: 1, operation: "agent.read", agentId },
 				metadata.traceId,
 			);
-			const page = parsePageQuery(context.req.raw, metadata.traceId);
+			const page = conversationPageQuery(context.req.raw, metadata.traceId);
 			const result = await query(
 				() =>
 					dependencies.query.list(scope(identity), agentId, {
+						...page,
 						limit: page.limit ?? 50,
-						...(page.cursor === undefined ? {} : { cursor: page.cursor }),
 					}),
 				metadata.traceId,
 			);
@@ -1149,6 +1172,7 @@ export function registerConversationRoutes(
 					}),
 				),
 			);
+			context.header("Cache-Control", "no-store");
 			return context.json(
 				ConversationPageV1Schema.parse({
 					items,
@@ -1199,6 +1223,7 @@ export function registerConversationRoutes(
 				metadata.traceId,
 			);
 			if (!detail) return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			context.header("Cache-Control", "no-store");
 			const effective = await effectiveConversation(
 				useCase,
 				decision.result.conversationId,
@@ -1240,6 +1265,7 @@ export function registerConversationRoutes(
 					metadata.traceId,
 				);
 				if (!detail) return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+				context.header("Cache-Control", "no-store");
 				const v2 = version === 2;
 				if (v2) {
 					return context.json(
@@ -1294,6 +1320,44 @@ export function registerConversationRoutes(
 				);
 			}),
 		);
+
+	app.put("/api/v1/conversations/:conversationId/title", (context) =>
+		boundary(context, async (metadata) => {
+			const identity = await resolveIdentity(
+				dependencies.identity,
+				context.req.raw,
+				metadata.traceId,
+			);
+			const conversationId = context.req.param("conversationId");
+			const effective = await effectiveConversation(
+				dependencies.commands(identity),
+				conversationId,
+				metadata.traceId,
+			);
+			if (
+				effective.conversation.actorId !== identity.userId ||
+				effective.conversation.channelId !== "web"
+			)
+				return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+			const { value: body } = await parseJson(
+				context.req.raw,
+				ConversationTitleV1Schema,
+				metadata.traceId,
+			);
+			const renameTitle = dependencies.query.renameTitle?.bind(
+				dependencies.query,
+			);
+			if (!renameTitle) return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			const renamed = await query(
+				() =>
+					renameTitle(scope(identity), conversationId, body.title, metadata),
+				metadata.traceId,
+			);
+			if (!renamed) return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+			context.header("Cache-Control", "no-store");
+			return context.json(body);
+		}),
+	);
 
 	app.get("/api/v1/conversations/:conversationId/model-selection", (context) =>
 		boundary(context, async (metadata) => {
@@ -1389,6 +1453,7 @@ export function registerConversationRoutes(
 				effectiveConversation(useCase, conversationId, metadata.traceId),
 			]);
 			if (!projection) return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			context.header("Cache-Control", "no-store");
 			return context.json(
 				project(
 					() => conversationProjection(projection, effective),

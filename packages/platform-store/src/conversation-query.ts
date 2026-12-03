@@ -61,9 +61,11 @@ export interface ConversationQueryScopeV1 {
 export interface ConversationQueryPageV1 {
 	readonly limit: number;
 	readonly cursor?: string;
+	readonly includeReadOnly?: boolean;
 }
 
 export interface ConversationQueryProjectionV1 {
+	readonly title?: string | null;
 	readonly sandbox?: SessionSandboxBindingV1;
 	readonly sandboxReady?: boolean;
 	/** Present only while the not-ready Sandbox is being upgraded (ADR 0023). */
@@ -319,6 +321,7 @@ export interface PlatformQueueResourceSnapshot {
 }
 
 interface ConversationRow {
+	readonly title: string | null;
 	readonly sandbox_status: string | null;
 	readonly sandbox_desired_state: string | null;
 	readonly sandbox_resource_fence: number | string | null;
@@ -626,7 +629,12 @@ function parsePage(input: ConversationQueryPageV1): ConversationQueryPageV1 {
 			typeof input !== "object" ||
 			input === null ||
 			Array.isArray(input) ||
-			Object.keys(input).some((key) => key !== "limit" && key !== "cursor") ||
+			Object.keys(input).some(
+				(key) =>
+					key !== "limit" && key !== "cursor" && key !== "includeReadOnly",
+			) ||
+			(input.includeReadOnly !== undefined &&
+				typeof input.includeReadOnly !== "boolean") ||
 			!Number.isSafeInteger(input.limit) ||
 			input.limit < 1 ||
 			input.limit > 100
@@ -635,6 +643,9 @@ function parsePage(input: ConversationQueryPageV1): ConversationQueryPageV1 {
 		}
 		return {
 			limit: input.limit,
+			...(input.includeReadOnly === undefined
+				? {}
+				: { includeReadOnly: input.includeReadOnly }),
 			...(input.cursor === undefined
 				? {}
 				: { cursor: requestText(input.cursor, 4096) }),
@@ -733,6 +744,7 @@ function projection(row: ConversationRow): ConversationQueryProjectionV1 {
 	});
 	return {
 		conversationId: text(row.id),
+		title: row.channel_id === "web" ? row.title : null,
 		agentId: text(row.agent_id),
 		...(row.sandbox_id === null
 			? {}
@@ -821,7 +833,7 @@ function event(row: EventRow): ConversationQueryEventV1 {
 }
 
 const conversationSelection = `
- select id, agent_id, status, last_conversation_cursor, created_at, updated_at,
+ select id, agent_id, status, title, last_conversation_cursor, created_at, updated_at,
    sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, actor_id, principal_type, channel_id, session_generation
  from (select c.*, s.sandbox_id, s.resource_name, s.workspace_scope,
    s.status as sandbox_status, s.desired_state as sandbox_desired_state,
@@ -2260,6 +2272,50 @@ export class PostgresConversationQueryV1 {
 		}
 	}
 
+	/** Write the title and the content-free audit fact in one statement. */
+	async renameTitle(
+		inputScope: ConversationQueryScopeV1,
+		conversationIdInput: string,
+		titleInput: string,
+		metadata: { readonly requestId: string; readonly traceId: string },
+	): Promise<boolean> {
+		const current = scope(inputScope);
+		if (
+			current.channelId !== "web" ||
+			(current.principal?.kind ?? "user") !== "user"
+		)
+			return false;
+		const conversationId = requestText(conversationIdInput);
+		const title = titleInput.trim();
+		if (
+			!title ||
+			!title.isWellFormed() ||
+			title.includes("\0") ||
+			[...title].length > 60
+		)
+			return invalidRequest();
+		try {
+			const rows = await this.#client<{ id: string }[]>`
+				with renamed as (
+					update platform.conversations set title = ${title}
+					where id = ${conversationId} and actor_id = ${current.actorId}
+						and channel_id = 'web' and principal_type = 'user'
+					returning id, agent_id, actor_id
+				)
+				insert into platform.audit_events
+					(id, target_id, target_type, agent_id, actor_id, actor_type, outcome, action,
+					 trace_id, request_id, occurred_at, details)
+				select ${randomUUID()}, id, 'conversation', agent_id, actor_id, 'user', 'succeeded',
+					'conversation.title.renamed', ${metadata.traceId}, ${metadata.requestId}, clock_timestamp(), null
+				from renamed
+				returning id
+			`;
+			return rows.length === 1;
+		} catch {
+			return unavailable();
+		}
+	}
+
 	async list(
 		inputScope: ConversationQueryScopeV1,
 		agentIdInput: string,
@@ -2293,6 +2349,10 @@ export class PostgresConversationQueryV1 {
 				`${conversationSelection}
 				 where actor_id = $1 and channel_id = $2 and agent_id = $3 and principal_type = $6
 					and ($4::text is null or id > $4)
+					and ($7::boolean or (status <> 'unavailable' and exists (
+						select 1 from platform.agent_applications a
+						where a.agent_id = $3 and a.status = 'available' and a.service_availability = 'ready'
+					)))
 				 order by id
 				 limit $5`,
 				[
@@ -2302,6 +2362,7 @@ export class PostgresConversationQueryV1 {
 					afterId ?? null,
 					page.limit + 1,
 					readScope.principal?.kind ?? "user",
+					page.includeReadOnly !== false,
 				],
 			);
 			const items = rows.slice(0, page.limit).map(projection);

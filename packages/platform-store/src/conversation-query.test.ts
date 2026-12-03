@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import {
 	projectConversationMessagesV1,
 	wecomChannelIdV1,
@@ -535,6 +536,98 @@ describe("API Conversation principal binding", () => {
 });
 
 describe("PostgreSQL Conversation query", () => {
+	it("initializes and backfills only the first Web message, and audits owner rename without content", async () => {
+		const owner = { actorId: "title-owner", channelId: "web" };
+		const firstTitle =
+			"一二三四五六七八九十甲乙丙丁戊己庚辛壬癸春夏秋冬东南西北𠮷界";
+		const records = [
+			{ id: "title-text", first: firstTitle + "超出部分", title: firstTitle },
+			{ id: "title-attachment", first: "", title: null },
+			{ id: "title-renamed", first: "初始标题", title: "初始标题" },
+		];
+		for (const record of records) {
+			const execId = "execution-" + record.id;
+			await client`
+				insert into platform.conversations
+					(id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision)
+				values (${record.id}, 'agent-1', ${owner.actorId}, 'web', 'ready', 1, 'revision-1')
+			`;
+			await client`
+				insert into platform.conversation_executions
+					(execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status,
+					 session_generation, authorization_revision, created_at)
+				values (${execId}, ${record.id}, 'agent-1', ${owner.actorId}, 'web', ${record.id},
+					'completed', 1, 'revision-1', '2026-12-03T00:00:01Z')
+			`;
+			for (const [position, content] of [
+				[1, record.first],
+				[2, "后续用户消息"],
+			] as const) {
+				await client`
+					insert into platform.conversation_messages
+						(message_id, conversation_id, actor_id, role, text, execution_id, status, created_at)
+					values (${record.id + "-" + position}, ${record.id}, ${owner.actorId}, 'user',
+						${content}, ${execId}, 'submitted', ${`2026-12-03T00:00:0${position}Z`})
+				`;
+				expect((await query.getProjection(owner, record.id))?.title).toBe(
+					record.title,
+				);
+			}
+		}
+
+		const metadata = { traceId: "rename-trace", requestId: "rename-request" };
+		expect(
+			await query.renameTitle(actorOne, "title-renamed", "其他主体", metadata),
+		).toBe(false);
+		expect(
+			await query.getProjection(actorOne, "title-renamed"),
+		).toBeUndefined();
+		expect(
+			await query.renameTitle(
+				{ ...owner, channelId: "wecom" },
+				"title-renamed",
+				"其他渠道",
+				metadata,
+			),
+		).toBe(false);
+		expect(
+			await query.renameTitle(owner, "title-renamed", "手动标题", metadata),
+		).toBe(true);
+
+		// 模拟尚未回填的旧行，并重放迁移中的回填语句。
+		await client`update platform.conversations set title = null where id = 'title-text'`;
+		const migration = await readFile(
+			new URL(
+				"../../../migrations/platform/0116_web_conversation_title.sql",
+				import.meta.url,
+			),
+			"utf8",
+		);
+		const backfill = migration.split("--> statement-breakpoint").at(-1) ?? "";
+		for (const _ of [1, 2]) {
+			await client.unsafe(backfill);
+			const list = await query.list(owner, "agent-1", { limit: 5 });
+			expect(
+				list.items.map(({ conversationId, title }) => [conversationId, title]),
+			).toEqual([
+				["title-attachment", null],
+				["title-renamed", "手动标题"],
+				["title-text", firstTitle],
+			]);
+		}
+		expect(
+			await client`
+			select actor_id, action, details from platform.audit_events where request_id = 'rename-request'
+		`,
+		).toEqual([
+			{
+				actor_id: owner.actorId,
+				action: "conversation.title.renamed",
+				details: null,
+			},
+		]);
+	});
+
 	it("reads authorization ownership without waiting for lifecycle display data", async () => {
 		let pending: ReturnType<typeof query.getAuthorizationTarget> | undefined;
 		let completedWhileLocked = false;
