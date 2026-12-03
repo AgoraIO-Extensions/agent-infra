@@ -165,6 +165,10 @@ const sub2ApiKeyPage = z.object({
 	total: z.number().int().min(0).max(1000),
 });
 const sub2ApiSuccess = z.object({ code: z.literal(0), data: z.unknown() });
+const sub2ApiUserNotFound = z.object({
+	code: z.literal(404),
+	reason: z.literal("USER_NOT_FOUND"),
+});
 
 /** Bind one payment purpose's trusted subjects to Sub2API accounts. */
 export function createSub2ApiManualRelayKeyConfirmationV1(input: {
@@ -193,7 +197,11 @@ export function createSub2ApiManualRelayKeyConfirmationV1(input: {
 		throw new Error("SUB2API_MANUAL_KEY_CONFIGURATION_INVALID");
 	const approvedOrigin = origin.origin;
 
-	async function read(path: string, signal: AbortSignal) {
+	async function read(
+		path: string,
+		signal: AbortSignal,
+		allowNotFound = false,
+	) {
 		const url = new URL(path, approvedOrigin);
 		const response = await modelOperationV1(signal, () =>
 			fetcher(url, {
@@ -206,16 +214,15 @@ export function createSub2ApiManualRelayKeyConfirmationV1(input: {
 			}),
 		);
 		if (
-			response.status !== 200 ||
+			(response.status !== 200 &&
+				!(allowNotFound && response.status === 404)) ||
 			response.redirected ||
 			(response.url && response.url !== url.href)
 		) {
 			void response.body?.cancel().catch(() => {});
 			throw new Error("RELAY_RESPONSE_UNAVAILABLE");
 		}
-		return sub2ApiSuccess.parse(
-			await readRelayJson(response, signal, 1_048_576),
-		).data;
+		return response;
 	}
 
 	return async ({ subjectId, keyValue }, signal) => {
@@ -223,19 +230,31 @@ export function createSub2ApiManualRelayKeyConfirmationV1(input: {
 		if (accountId === undefined) return "denied";
 		try {
 			const userPath = `/api/v1/admin/users/${accountId}`;
-			const account = sub2ApiAccount.parse(await read(userPath, signal));
+			const accountResponse = await read(userPath, signal, true);
+			const accountBody = await readRelayJson(
+				accountResponse,
+				signal,
+				1_048_576,
+			);
+			if (accountResponse.status === 404)
+				return sub2ApiUserNotFound.safeParse(accountBody).success
+					? "denied"
+					: "unavailable";
+			const account = sub2ApiAccount.parse(
+				sub2ApiSuccess.parse(accountBody).data,
+			);
 			if (account.id !== accountId || account.status !== "active")
 				return "denied";
 
 			const expected = createHash("sha256").update(keyValue).digest();
 			let totalSeen = 0;
 			for (let page = 1; page <= 10; page++) {
-				const keys = sub2ApiKeyPage.parse(
-					await read(
-						`${userPath}/api-keys?page=${page}&page_size=100&sort_by=id&sort_order=asc`,
-						signal,
-					),
+				const keysResponse = await read(
+					`${userPath}/api-keys?page=${page}&page_size=100&sort_by=id&sort_order=asc`,
+					signal,
 				);
+				const keysBody = await readRelayJson(keysResponse, signal, 1_048_576);
+				const keys = sub2ApiKeyPage.parse(sub2ApiSuccess.parse(keysBody).data);
 				signal.throwIfAborted();
 				if (keys.items.some((key) => key.user_id !== accountId))
 					return "unavailable";
