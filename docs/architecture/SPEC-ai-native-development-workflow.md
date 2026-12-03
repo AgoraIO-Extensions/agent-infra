@@ -240,7 +240,7 @@ head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 
 Release Queue 使用 GitHub Actions concurrency。同一生产环境或预览槽位的发布、回滚和业务验收
 在工作流开始时排队。获得槽位后完成该命令所需的镜像准备、Daily 验证、审批和环境写入。
 运行中的写入执行到结束。GitHub 可用新请求取代尚未开始的同组请求；队列状态从 Actions run
-和取消原因回读。只读查询独立执行。各 lane 继续推进自己的 MAP 和其余 AC，仅需该目标环境的
+和取消原因回读。只读查询独立执行。各主会话继续推进自己的地图和其余 AC，仅需该目标环境的
 AC 等待对应 run。
 
 - `pull_request_target` 使用默认分支可信代码，不 checkout 或执行 PR head。
@@ -286,7 +286,7 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 
 ### 10.2 现场 AC 签收与版本回归
 
-负责 Issue 的 lane 安排非实现者按 AC 指定的环境验证并签收。可在正式预览槽位验证的 AC，凭该槽位的
+负责 Issue 的主会话安排非实现者按 AC 指定的环境验证并签收。可在正式预览槽位验证的 AC，凭该槽位的
 部署与验收回执签收。全部 AC 签收后即可关闭 Issue。明确要求生产部署、生产数据或生产运行结果的
 AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
 Harness、kind 和 fixture 用于开发验证。
@@ -388,7 +388,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   App source 的已验证签名提交从 GitHub API 取得原始签名 payload，重建 commit object 后必须匹配
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
-  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的 lane 单独发起。
+  生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的主会话单独发起。
   独立 `accept` 使用当前 deployed revision 的源码和发布回执。日常托管验收由一名具名、已授权的主验收主体
   通过正式 Task API 在受控 Agent 上执行 OpenCode、Codex、Claude Code 和 Pi 四个模板。身份绑定存于相应环境的
   私有部署配置。复用该主体仍有效的登录证据，过期时续期本次所需的主体验证。逐项核对实际 Task 主体、正式权限与
