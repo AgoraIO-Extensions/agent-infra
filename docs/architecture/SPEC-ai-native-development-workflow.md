@@ -304,8 +304,11 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 
 维护者选择 `accept` 后，执行器读取 p1 当前已部署的 Helm revision 与来源运行，核对原部署 attempt
 的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体按 [§10.3](#103-生产部署执行器)
-的四模板业务验收规则执行。主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。用于验收的私有输入投递到该槽位的
-`.secrets/p1/material/task-acceptance.json`，保留原 Task 的定位信息只存入本次安装的具名 Secret。
+的四模板业务验收规则执行。主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。
+使用既有的 `agent-infra-preview-control/p1-input-source` Secret 投递验收输入。
+`oidc-acceptance.json` 与 `task-acceptance.json` 分别写入归档中的
+`environments/p1/oidc-acceptance.json` 与 `.secrets/p1/material/task-acceptance.json`。
+Secret 中提供的键优先，省略的键沿用对应的私有 main 文件。保留原 Task 的定位信息只存入本次安装的具名 Secret。
 每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
 `recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
 公开回执记录源码、revision、实际主体验证人数、通过的模板数和四模板结论。
