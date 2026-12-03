@@ -391,6 +391,15 @@ export async function runPublicationPhase(
 			throw new Error(
 				`${item.publicationId} must be prepared before superseding ${item.successorOf}`,
 			);
+		if (phase === "activate" && !item.change && !item.replacing && !item.successorOf) {
+			// A configuration-only upgrade keeps the catalog binding unchanged.
+			// Read its status for the receipt, but never replay activation for the
+			// existing publication record.
+			if (!started.has(result.status))
+				throw new Error(`${item.publicationId} is ${result.status}; resume the same publication after resolving its status`);
+			results.push(result);
+			continue;
+		}
 		if (result.status === "prepared" && phase === "activate") {
 			// If a write was accepted but the reply disappeared, read the persisted
 			// record under the original ID. A future resume uses exactly this ID too.

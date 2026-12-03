@@ -244,6 +244,39 @@ test("waits for Worker adoption on the original ID before activating every chang
 	);
 });
 
+test("does not activate unchanged publication bindings during a configuration-only upgrade", async () => {
+	const selected = values(
+		{},
+		{
+			pi: "pi-1",
+			codex: "codex-1",
+			claude: "claude-1",
+			opencode: "opencode-1",
+		},
+	);
+	const plan = publicationPlan(selected, selected);
+	const commands = [];
+	const results = await runPublicationPhase(
+		"activate",
+		plan,
+		async (command) => {
+			commands.push(command);
+			return { status: "partial" };
+		},
+	);
+	assert.deepEqual(commands, ["status", "status", "status", "status"]);
+	assert.deepEqual(
+		results.map((result) => result.status),
+		["partial", "partial", "partial", "partial"],
+	);
+	for (const status of ["prepared", "revoked"]) {
+		await assert.rejects(
+			runPublicationPhase("activate", plan, async () => ({ status })),
+			new RegExp(`is ${status}`),
+		);
+	}
+});
+
 test("worker adoption wait is bounded and an unknown activation never resubmits a prepared record", async () => {
 	const plan = publicationPlan(values(), values({ pi: "b" }, { pi: "pi-1" }));
 	let pauses = 0;
