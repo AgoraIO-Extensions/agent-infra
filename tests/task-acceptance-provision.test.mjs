@@ -165,15 +165,88 @@ test("wrong or mixed Owner/application credentials and mismatched materials cann
 	assert.deepEqual(posts, []);
 });
 
-test("a mismatched Agent response fails its template without suppressing valid templates", async () => {
-	const { request } = fixture("foreign-claude");
+test("a mismatched creation response preserves earlier confirmed Agents and stops later creates", async () => {
+	const { request, posts } = fixture("foreign-claude");
 	const agents = await provisionAcceptanceAgents({
 		...options,
 		application,
 		bodies,
 		request,
 	});
+	assert.deepEqual(Object.keys(agents), ["opencode", "codex"]);
+	assert.deepEqual(
+		posts.map(({ key }) => key),
+		[
+			"acceptance-prod-opencode-v1",
+			"acceptance-prod-codex-v1",
+			"acceptance-prod-claude-v1",
+		],
+	);
+});
+
+for (const error of ["ETIMEDOUT", "DEPENDENCY_UNAVAILABLE"]) {
+	test(`first unresolved creation stops later template POSTs at its ${error} budget`, async (t) => {
+		let now = 0;
+		t.mock.method(performance, "now", () => now);
+		const { request: read } = fixture();
+		const keys = [];
+		const agentIds = await provisionAcceptanceAgents({
+			...options,
+			application,
+			bodies,
+			request: async (path, init) => {
+				if (init.method !== "POST") return read(path, init);
+				const key = new Headers(init.headers).get("idempotency-key");
+				keys.push(key);
+				if (key !== "acceptance-prod-opencode-v1") return read(path, init);
+				now += 300_000;
+				if (error === "ETIMEDOUT") {
+					throw Object.assign(new Error("fixture timeout"), { code: error });
+				}
+				return Response.json(
+					{
+						schemaVersion: 1,
+						code: error,
+						retryable: true,
+						message: "fixture dependency unavailable",
+						traceId: "fixture-trace",
+					},
+					{ status: 503 },
+				);
+			},
+		});
+		assert.deepEqual(keys, ["acceptance-prod-opencode-v1"]);
+		assert.deepEqual(agentIds, {});
+	});
+}
+
+test("a bound Agent that fails readiness does not stop subsequent template creates", async () => {
+	const { request: read, posts } = fixture();
+	const claude = acceptanceAgentBinding({
+		templateId: "claude",
+		principalId: application.id,
+	});
+	const agents = await provisionAcceptanceAgents({
+		...options,
+		application,
+		bodies,
+		request: async (path, init) => {
+			if (new URL(path).pathname === `/api/v2/agents/${claude.agentId}/state`) {
+				return Response.json({
+					schemaVersion: 1,
+					agentId: claude.agentId,
+					status: "creation_failed",
+					serviceAvailability: null,
+				});
+			}
+			return read(path, init);
+		},
+	});
 	assert.deepEqual(Object.keys(agents), ["opencode", "codex", "pi"]);
+	assert.deepEqual(
+		posts.map(({ key }) => key),
+		templates.map((id) => `acceptance-prod-${id}-v1`),
+	);
 });
 
 test("p1 uses its human subject for the selected new Agent path and can recover the ID without a write", async () => {

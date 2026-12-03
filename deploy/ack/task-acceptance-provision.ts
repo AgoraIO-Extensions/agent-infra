@@ -90,6 +90,7 @@ export async function provisionAcceptanceAgents({
 	const ready: Partial<Record<TemplateId, string>> = {};
 	for (const { templateId, body, agentId, idempotencyKey } of requests) {
 		if (signal?.aborted) break;
+		let creationBound = false;
 		const result = await provisionAgents(
 			{
 				schemaVersion: 1,
@@ -110,9 +111,12 @@ export async function provisionAcceptanceAgents({
 				onBinding: async (binding) => {
 					if (binding.agentId !== agentId)
 						throw new Error("TASK_ACCEPTANCE_PROVISION_BINDING_MISMATCH");
+					creationBound = true;
 				},
 			},
 		);
+		// A failed create can leave the application's credential locked by the original request.
+		if (!creationBound) break;
 		if (result.pass) ready[templateId] = agentId;
 	}
 	return ready;
