@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
 import { modelOperationV1 } from "./catalog.js";
 import {
 	observeRelayStageV1,
@@ -22,17 +24,20 @@ function isBillingUrl(value: string): boolean {
 	}
 }
 
-async function readBillingResponse(
+async function readRelayJson(
 	response: Response,
 	signal: AbortSignal,
-): Promise<void> {
+	maximumBytes: number,
+): Promise<unknown> {
 	if (
 		!/^application\/json(?:\s*;|$)/i.test(
 			response.headers.get("content-type") ?? "",
 		) ||
 		!response.body
-	)
-		throw new Error("BILLING_UNAVAILABLE");
+	) {
+		void response.body?.cancel().catch(() => {});
+		throw new Error("RELAY_RESPONSE_UNAVAILABLE");
+	}
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	let body = "";
@@ -42,7 +47,7 @@ async function readBillingResponse(
 			const chunk = await modelOperationV1(signal, () => reader.read());
 			if (chunk.done) break;
 			bytes += chunk.value.byteLength;
-			if (bytes > 16_384) throw new Error("BILLING_UNAVAILABLE");
+			if (bytes > maximumBytes) throw new Error("RELAY_RESPONSE_UNAVAILABLE");
 			body += decoder.decode(chunk.value, { stream: true });
 		}
 		body += decoder.decode();
@@ -50,7 +55,14 @@ async function readBillingResponse(
 		void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
-	const value: unknown = JSON.parse(body);
+	return JSON.parse(body) as unknown;
+}
+
+async function readBillingResponse(
+	response: Response,
+	signal: AbortSignal,
+): Promise<void> {
+	const value = await readRelayJson(response, signal, 16_384);
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		throw new Error("BILLING_UNAVAILABLE");
 	const billing = value as Record<string, unknown>;
@@ -130,5 +142,126 @@ export function createPersonalRelayKeyValidatorV1(input: {
 		} catch {
 			return "unavailable";
 		}
+	};
+}
+
+const sub2ApiId = z.number().int().positive();
+const sub2ApiAccount = z.object({ id: sub2ApiId, status: z.string() });
+const sub2ApiKeyPage = z.object({
+	items: z
+		.array(
+			z.object({
+				user_id: sub2ApiId,
+				key: z.string().min(1).max(8192),
+				status: z.string(),
+				group_id: sub2ApiId.nullable(),
+				group: sub2ApiAccount.nullable().optional(),
+				quota: z.number().nonnegative(),
+				quota_used: z.number().nonnegative(),
+				expires_at: z.iso.datetime({ offset: true }).nullable(),
+			}),
+		)
+		.max(100),
+	total: z.number().int().min(0).max(1000),
+});
+const sub2ApiSuccess = z.object({ code: z.literal(0), data: z.unknown() });
+
+/** Bind one payment purpose's trusted subjects to Sub2API accounts. */
+export function createSub2ApiManualRelayKeyConfirmationV1(input: {
+	readonly origin: string;
+	readonly relayReadKey: string;
+	readonly accounts: Readonly<Record<string, number>>;
+	readonly agentGroupIds: readonly number[];
+	readonly fetch?: typeof fetch;
+}): (
+	request: { readonly subjectId: string; readonly keyValue: string },
+	signal: AbortSignal,
+) => Promise<"authorized" | "denied" | "unavailable"> {
+	const origin = URL.parse(input.origin);
+	const relayReadKey = input.relayReadKey;
+	const accounts = new Map(Object.entries(input.accounts));
+	const groupIds = new Set(input.agentGroupIds);
+	const fetcher = input.fetch ?? globalThis.fetch;
+	if (
+		origin?.protocol !== "https:" ||
+		origin.origin !== input.origin ||
+		!/^[\x21-\x7e]{16,8192}$/.test(relayReadKey) ||
+		[...accounts.values(), ...groupIds].some(
+			(id) => !sub2ApiId.safeParse(id).success,
+		)
+	)
+		throw new Error("SUB2API_MANUAL_KEY_CONFIGURATION_INVALID");
+	const approvedOrigin = origin.origin;
+
+	async function read(path: string, signal: AbortSignal) {
+		const url = new URL(path, approvedOrigin);
+		const response = await modelOperationV1(signal, () =>
+			fetcher(url, {
+				method: "GET",
+				headers: { "x-api-key": relayReadKey, accept: "application/json" },
+				redirect: "error",
+				credentials: "omit",
+				cache: "no-store",
+				signal,
+			}),
+		);
+		if (
+			response.status !== 200 ||
+			response.redirected ||
+			(response.url && response.url !== url.href)
+		) {
+			void response.body?.cancel().catch(() => {});
+			throw new Error("RELAY_RESPONSE_UNAVAILABLE");
+		}
+		return sub2ApiSuccess.parse(
+			await readRelayJson(response, signal, 1_048_576),
+		).data;
+	}
+
+	return async ({ subjectId, keyValue }, signal) => {
+		const accountId = accounts.get(subjectId);
+		if (accountId === undefined) return "denied";
+		try {
+			const userPath = `/api/v1/admin/users/${accountId}`;
+			const account = sub2ApiAccount.parse(await read(userPath, signal));
+			if (account.id !== accountId || account.status !== "active")
+				return "denied";
+
+			const expected = createHash("sha256").update(keyValue).digest();
+			let totalSeen = 0;
+			for (let page = 1; page <= 10; page++) {
+				const keys = sub2ApiKeyPage.parse(
+					await read(
+						`${userPath}/api-keys?page=${page}&page_size=100&sort_by=id&sort_order=asc`,
+						signal,
+					),
+				);
+				signal.throwIfAborted();
+				if (keys.items.some((key) => key.user_id !== accountId))
+					return "unavailable";
+				const matches = keys.items.some(
+					(key) =>
+						key.status === "active" &&
+						key.group_id !== null &&
+						groupIds.has(key.group_id) &&
+						key.group?.id === key.group_id &&
+						key.group.status === "active" &&
+						(key.expires_at === null ||
+							Date.parse(key.expires_at) > Date.now()) &&
+						(key.quota === 0 || key.quota_used < key.quota) &&
+						timingSafeEqual(
+							expected,
+							createHash("sha256").update(key.key).digest(),
+						),
+				);
+				if (matches) return "authorized";
+				totalSeen += keys.items.length;
+				if (totalSeen >= keys.total) return "denied";
+				if (keys.items.length === 0) return "unavailable";
+			}
+		} catch {
+			return "unavailable";
+		}
+		return "unavailable";
 	};
 }

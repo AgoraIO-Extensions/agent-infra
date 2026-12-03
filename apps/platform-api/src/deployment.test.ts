@@ -17,7 +17,10 @@ import {
 	createSnapshot,
 } from "@agent-infra/enterprise-directory";
 import { resolveEmployeePrincipal } from "@agent-infra/identity";
-import { standardTemplateReadinessV1 } from "@agent-infra/model-catalog";
+import {
+	createSub2ApiManualRelayKeyConfirmationV1,
+	standardTemplateReadinessV1,
+} from "@agent-infra/model-catalog";
 import { FakeObjectStorageV1 } from "@agent-infra/object-storage";
 import {
 	migratePlatformDatabase,
@@ -673,6 +676,146 @@ afterAll(async () => {
 });
 // Identity/registry/catalog are controlled deployment inputs. Core, Store, loader and HTTP are real.
 describe("production API lifecycle over HTTP and PostgreSQL", () => {
+	it("confirms the exact manual Relay Key for the authenticated payer before billing validation", async () => {
+		const previous = fixture;
+		const billing = vi.fn<typeof fetch>(async () =>
+			Response.json({
+				object: "sub2api.key_billing",
+				schema_version: 1,
+				billing_scope: "token",
+			}),
+		);
+		const own = "synthetic-personal-relay-own";
+		const other = "synthetic-personal-relay-other";
+		const revoked = "synthetic-personal-relay-revoked";
+		const expired = "synthetic-personal-relay-expired";
+		const relayReadKey = "synthetic-metadata-read-capability";
+		const account = 11;
+		const otherAccount = 22;
+		const group = { id: 23, status: "active" };
+		const row = (
+			key: string,
+			userId: number,
+			status = "active",
+			expiresAt: string | null = null,
+		) => ({
+			user_id: userId,
+			key,
+			status,
+			expires_at: expiresAt,
+			group_id: group.id,
+			group,
+			quota: 0,
+			quota_used: 0,
+		});
+		const supplier = vi.fn<typeof fetch>(async (url, options) => {
+			if (
+				options?.method !== "GET" ||
+				options.redirect !== "error" ||
+				new Headers(options.headers).get("x-api-key") !== relayReadKey
+			)
+				return new Response(null, { status: 403 });
+			const path = new URL(String(url)).pathname;
+			const user = path.startsWith(`/api/v1/admin/users/${account}`)
+				? account
+				: otherAccount;
+			if (path.endsWith("/api-keys")) {
+				const items =
+					user === account
+						? [
+								row(own, account),
+								row(revoked, account, "inactive"),
+								row(expired, account, "active", "2020-01-01T00:00:00Z"),
+							]
+						: [row(other, otherAccount)];
+				return Response.json({ code: 0, data: { items, total: items.length } });
+			}
+			return Response.json({ code: 0, data: { id: user, status: "active" } });
+		});
+		const confirmationInput = {
+			origin: "https://relay.example.test",
+			relayReadKey,
+			agentGroupIds: [group.id],
+			fetch: supplier,
+		};
+		await createPlatformApiShutdown(running)();
+		try {
+			fixture = {
+				...previous,
+				input: {
+					...previous.input,
+					confirmPersonalRelayKeyUsage:
+						createSub2ApiManualRelayKeyConfirmationV1({
+							...confirmationInput,
+							accounts: { alice: account, bob: otherAccount },
+						}),
+					personalRelayKeyValidation: {
+						profile: "sub2api-key-billing-v1",
+						billingUrl: "https://relay.example.test/v1/sub2api/billing",
+						fetch: billing,
+					},
+				},
+			};
+			await openApi();
+			const put = (keyValue: string) =>
+				request("/api/v2/me/relay-key", "alice", {
+					expectedVersion: null,
+					keyValue,
+				});
+			expect(await json(await put(own), 200)).toEqual({
+				schemaVersion: 1,
+				isSet: true,
+				keyVersion: 1,
+			});
+			for (const denied of [
+				other,
+				revoked,
+				expired,
+				"synthetic-personal-relay-unknown",
+			]) {
+				const response = await put(denied);
+				expect(response.status).toBe(403);
+				expect(await response.text()).not.toContain(denied);
+			}
+			expect(billing).toHaveBeenCalledTimes(1);
+			expect(
+				supplier.mock.calls.every(([url]) =>
+					String(url).includes(`/users/${account}`),
+				),
+			).toBe(true);
+
+			const confirmAgentDefaultRelayKeyUsage: NonNullable<
+				ProductionPlatformApiInputV1["confirmAgentDefaultRelayKeyUsage"]
+			> = createSub2ApiManualRelayKeyConfirmationV1({
+				...confirmationInput,
+				accounts: { "agent-fixture": otherAccount },
+			});
+			const signal = new AbortController().signal;
+			const purpose = "agent-default";
+			await expect(
+				confirmAgentDefaultRelayKeyUsage(
+					{ purpose, subjectId: "alice", keyValue: own },
+					signal,
+				),
+			).resolves.toBe("denied");
+			await expect(
+				confirmAgentDefaultRelayKeyUsage(
+					{ purpose, subjectId: "agent-fixture", keyValue: other },
+					signal,
+				),
+			).resolves.toBe("authorized");
+		} finally {
+			if (running.server.listening) await createPlatformApiShutdown(running)();
+			await reader.unsafe(
+				"delete from platform.relay_key_versions where purpose = 'personal' and subject_id = 'alice'",
+			);
+			await reader.unsafe(
+				"delete from platform.relay_key_subjects where purpose = 'personal' and subject_id = 'alice'",
+			);
+			fixture = previous;
+			await openApi();
+		}
+	});
 	it("exposes model selection when the production model directory reader is wired", async () => {
 		const configuration = {
 			agentId: "agent_01",
