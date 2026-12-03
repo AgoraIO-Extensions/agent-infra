@@ -89,7 +89,7 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 - 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
   `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
-  RBAC 与部署 Secret 由 Helm 部署仓库的 `agent-infra-runners/` 安装，说明见该目录的 README。
+  RBAC 与部署 Secret 由 Helm 部署仓库的 `agent-infra/runners/` 安装，说明见该目录的 README。
 
 执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
 执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。

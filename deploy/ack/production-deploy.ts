@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
@@ -45,6 +45,7 @@ export type Receipt = {
 	command?: Command;
 	run?: { id: string; attempt: string };
 	helmCommit?: string;
+	deploymentRepositoryLayout?: string[];
 	sourceSha?: string;
 	version?: string;
 	publication?: { runId: number; attempt: number };
@@ -243,6 +244,45 @@ export function imageCacheSummary(list: unknown): ImageCaches {
 	return { total: items.length, phases };
 }
 
+const deploymentEnvironment = /^(?:prod|p[1-5])$/u;
+/**
+ * Entries of the deployment repository checkout outside the workflow Spec §10.3 layout: agent-infra
+ * keeps one top-level `agent-infra/` directory whose environments are prod and the preview slots.
+ * Reported in the receipt only; the layout does not change the deploy outcome, so reading never
+ * throws and symlinks are reported by name without being followed.
+ */
+export function deploymentRepositoryLayout(root: string): string[] {
+	const outside: string[] = [];
+	const entries = (path: string, label: string) => {
+		try {
+			return readdirSync(path, { withFileTypes: true });
+		} catch {
+			outside.push(`${label} (unreadable)`);
+			return [];
+		}
+	};
+	const top = entries(root, ".");
+	for (const entry of top)
+		if (entry.name.startsWith("agent-infra") && !(entry.name === "agent-infra" && entry.isDirectory()))
+			outside.push(entry.isDirectory() ? `${entry.name}/` : entry.name);
+	if (!top.some((entry) => entry.name === "agent-infra" && entry.isDirectory())) return outside.sort();
+	const app = entries(join(root, "agent-infra"), "agent-infra");
+	for (const directory of ["environments", ".secrets"]) {
+		const entry = app.find((item) => item.name === directory);
+		if (!entry) continue;
+		const label = `agent-infra/${directory}`;
+		if (!entry.isDirectory()) {
+			outside.push(label);
+			continue;
+		}
+		for (const child of entries(join(root, label), label))
+			if (!(child.isDirectory() && deploymentEnvironment.test(child.name))) outside.push(`${label}/${child.name}`);
+	}
+	return outside.sort();
+}
+
+const markdownPath = (path: string) => path.replace(/[^a-zA-Z0-9./ _-]/gu, (char) => `&#${char.codePointAt(0)};`);
+
 export function summaryMarkdown(receipt: Receipt): string {
 	const lines = [
 		`## Production ${receipt.phase}: ${receipt.command ?? "unknown"} ${receipt.passed ? "passed" : "failed"}`,
@@ -254,6 +294,10 @@ export function summaryMarkdown(receipt: Receipt): string {
 		`| App source SHA | ${receipt.sourceSha ?? "unknown"} |`,
 		`| Helm revision | ${receipt.revisionBefore ?? "unknown"}${receipt.revisionAfter !== undefined ? ` → ${receipt.revisionAfter}` : ""} |`,
 	];
+	if (receipt.deploymentRepositoryLayout) {
+		const outside = receipt.deploymentRepositoryLayout.map((path) => `<code>${markdownPath(path)}</code>`);
+		lines.push(`| Deployment repository layout | ${outside.length ? `${outside.length} outside agent-infra/ prod and preview slots (not blocking)<br>${outside.join("<br>")}` : "ok"} |`);
+	}
 	if (receipt.approval) {
 		const decision = receipt.approval.required ? `required: ${receipt.approval.reasons.join(", ")}` : "not required";
 		lines.push(`| Approval | ${decision}${receipt.approval.approved ? " (approved)" : ""} |`);
@@ -269,8 +313,7 @@ export function summaryMarkdown(receipt: Receipt): string {
 		lines.push(`| Secret baseline readback | ${receipt.secretBaseline.readbackVerified ? "verified" : "unverified"} |`);
 		for (const action of ["updated", "removed"] as const) {
 			for (const entry of receipt.secretBaseline[action]) {
-				const path = entry.path.replace(/[^a-zA-Z0-9./ _-]/gu, char => `&#${char.codePointAt(0)};`);
-				lines.push(`| Secret file ${action} | <code>${path}</code> \`${entry.sha256}\` |`);
+				lines.push(`| Secret file ${action} | <code>${markdownPath(entry.path)}</code> \`${entry.sha256}\` |`);
 			}
 		}
 	}
@@ -745,6 +788,7 @@ function connect(context: Context): void {
 	capture(context, "git", ["clone", "--quiet", "--depth", "1", "--branch", "main", helmRepository, context.helm]);
 	if (capture(context, "git", ["-C", context.helm, "rev-parse", "HEAD"]).trim() !== main)
 		throw new DeployError("DEPLOY_HELM_MAIN_MOVED", "main moved while cloning; start a new run");
+	context.receipt.deploymentRepositoryLayout = deploymentRepositoryLayout(context.helm);
 	if (!existsSync(join(context.helm,"agent-infra","scripts","deployment-release.mjs")))
 		throw new DeployError("DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED", "private main must support runtime release inputs and the generic chart before dispatch");
 	context.receipt.helmCommit = main;
