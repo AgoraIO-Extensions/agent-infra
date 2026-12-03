@@ -5186,12 +5186,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "title": {
-          "name": "title",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "session_generation": {
           "name": "session_generation",
           "type": "bigint",
@@ -5262,6 +5256,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

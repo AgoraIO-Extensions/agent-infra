@@ -75,6 +75,14 @@ it.each([
 				optionalAttachments.components.schemas.MessageCommandRequestV1.anyOf[1].required =
 					["schemaVersion", "text"];
 				expect(await compare(before, optionalAttachments)).toBe(1);
+				const movedAction = structuredClone(current);
+				const auditActions =
+					movedAction.components.schemas.ScopedPlatformAuditActionV1.enum;
+				const renameAction = "conversation.title.renamed";
+				auditActions.splice(auditActions.indexOf(renameAction), 1);
+				expect(await compare(current, movedAction)).toBe(1);
+				auditActions.push(renameAction);
+				expect(await compare(current, movedAction)).toBe(1);
 			}
 		} finally {
 			await rm(directory, { recursive: true, force: true });

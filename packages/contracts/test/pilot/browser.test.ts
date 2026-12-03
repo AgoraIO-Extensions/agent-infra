@@ -47,6 +47,7 @@ const requiredOperations = [
 	"withdrawQueuedMessage",
 	"commandBrowserHandoffOrSideEffect",
 	"operateBrowserHandoffPage",
+	"renameConversation",
 	"updateConversationModelSelection",
 	"getExecutionDetail",
 	"listPlatformAudit",

@@ -713,10 +713,10 @@ describe("Runtime file exchange over the production API assembly, HTTP and Postg
 		const channel = "wecom_bot:bot-3432";
 		// 企微会话由 Worker 的渠道受理创建，这里在同一事务内把已派发的 Web 会话改写成企微会话：
 		// Conversation、Execution、Sandbox 分配、附件记录与任务授权边界一起换渠道。组合外键在
-		// 改写期间暂停（只在本测试数据库内），检查约束照常生效。
+		// 改写期间暂停（只在本测试数据库内），检查约束照常生效。Web 派生标题随渠道切换清空。
 		await db.begin(async (sql) => {
 			await sql`set local session_replication_role = replica`;
-			await sql`update platform.conversations set channel_id = ${channel}
+			await sql`update platform.conversations set channel_id = ${channel}, title = null
 				where id = ${turn.conversationId}`;
 			await sql`update platform.conversation_executions
 				set channel_id = ${channel}, execution_source = 'wecom'

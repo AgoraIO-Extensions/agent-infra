@@ -7379,25 +7379,42 @@ function normalizeWebConversationTitle4980(previous, current) {
 	const action = "conversation.title.renamed";
 	const oldActions = previous.components?.schemas?.[auditSchema]?.enum;
 	const actions = current.components?.schemas?.[auditSchema]?.enum;
+	const hasApprovedAction = (values) => {
+		if (!Array.isArray(values)) return false;
+		const position = values.indexOf(action);
+		return (
+			position > 0 &&
+			position === values.lastIndexOf(action) &&
+			values[position - 1] === "conversation.model_selection.updated"
+		);
+	};
+	// An unchanged rename action also has to compose with older guards that
+	// fingerprint the exact audit enum. Check it on both sides before stripping.
+	const removePreviousAuditAction =
+		hasApprovedAction(oldActions) && hasApprovedAction(actions);
 	const removeAuditAction =
-		Array.isArray(oldActions) &&
-		!oldActions.includes(action) &&
-		Array.isArray(actions) &&
-		actions.indexOf(action) > 0 &&
-		actions.indexOf(action) === actions.lastIndexOf(action) &&
-		actions[actions.indexOf(action) - 1] ===
-			"conversation.model_selection.updated";
+		removePreviousAuditAction ||
+		(Array.isArray(oldActions) &&
+			!oldActions.includes(action) &&
+			hasApprovedAction(actions));
 	if (
 		!removeTitle &&
 		listPaths.length === 0 &&
 		!removeAttachmentOnly &&
 		!removeAuditAction
 	)
-		return current;
+		return { previous, current };
 	const normalized = structuredClone(current);
 	if (removeTitle) delete normalized.paths[titlePath];
 	if (removeAuditAction)
 		normalized.components.schemas[auditSchema].enum = actions.filter(
+			(value) => value !== action,
+		);
+	const normalizedPrevious = removePreviousAuditAction
+		? structuredClone(previous)
+		: previous;
+	if (removePreviousAuditAction)
+		normalizedPrevious.components.schemas[auditSchema].enum = oldActions.filter(
 			(value) => value !== action,
 		);
 	if (removeAttachmentOnly)
@@ -7408,7 +7425,7 @@ function normalizeWebConversationTitle4980(previous, current) {
 			(parameter) => !isReadOnlyParameter(parameter),
 		);
 	}
-	return normalized;
+	return { previous: normalizedPrevious, current: normalized };
 }
 
 function normalizeExternalServiceOpenApiAdditions(previous, current) {
@@ -8493,8 +8510,11 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 		originalPrevious,
 		originalCurrent,
 	);
-	if (webConversationTitle !== originalCurrent)
-		return findBreakingChanges(originalPrevious, webConversationTitle);
+	if (webConversationTitle.current !== originalCurrent)
+		return findBreakingChanges(
+			webConversationTitle.previous,
+			webConversationTitle.current,
+		);
 	const externalService = normalizeExternalServiceOpenApiAdditions(
 		originalPrevious,
 		originalCurrent,
