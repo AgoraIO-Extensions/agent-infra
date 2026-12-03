@@ -109,8 +109,12 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 pnpm --filter @agent-infra/object-storage exec vitest run src/s3-checkpoint-contract.test.ts
 ```
 
-探测先读回版本控制并检查前缀为空。写入后清理本次生成的对象版本和删除标记，再回读前缀。
-回执仅包含固定步骤名和结果。前置检查失败时，写入相关项保持未验证。
+探测分别读回版本控制、确认能够列举版本并检查前缀为空。回执对每项能力记录 `pass`、
+`failed` 或 `not_run`，并为未执行项提供固定原因码。它只包含这些字段、状态和原因。
+
+探测逐页读取并清理本次生成对象的版本和删除标记。写入结果不明时，已观察到的版本仍会清理，
+`cleanupConfirmation` 保持 `not_run`。部署负责人须确认所有在途写入已结束，再清理并回读
+该独占测试前缀，记录脱敏结论。确认之前保留该前缀供本次核查使用。
 
 现有 Adapter 固定使用路径式寻址。阿里云的 OSS S3 兼容文档仅支持虚拟主机式寻址，
 `GetBucketVersioning` 和 `ListObjectVersions` 未列入 S3 兼容操作。OSS 原生
