@@ -187,6 +187,9 @@ it("serves only bounded filesystem usage for its authenticated Session Pod", asy
 		serviceToken: "synthetic-service-proof",
 		registeredPodUid: "session-pod",
 		sessionVolumeStatfs: statfs,
+		verifyGrant: () => {
+			throw new Error("Volume sampling uses service authentication");
+		},
 	});
 	const request = (podUid: string, token: string) =>
 		app.request("/internal/runtime/v1/session-volume-usage?path=/untrusted", {
