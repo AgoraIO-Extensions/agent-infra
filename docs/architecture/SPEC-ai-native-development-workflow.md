@@ -303,8 +303,9 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 同一分支再次部署会原地升级并保留数据。其他分支占用 p1 时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 勾选 `replace` 后，执行器核对保留的 Helm 历史，将本次运行绑定到旧 namespace UID，按原销毁流程保存证书和清空旧数据，再重新 bootstrap。私有材料固定 UID 时须先更新配置。重复运行只能续做已绑定的销毁；首次尝试未绑定或槽位已经换人时，须重新核对占用并发起新的部署。
 
 维护者选择 `accept` 后，执行器读取 p1 当前已部署的 Helm revision 与来源运行，核对原部署 attempt
-的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体按 [§10.3](#103-生产部署执行器)
-的四模板业务验收规则执行。主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。
+的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体完成四模板任务及结果回读。主体验证须匹配槽位
+的实际 OIDC origin 和已部署的身份。「新建 Agent」路径在 p1 现场验收，记录本次可靠受理的新 Agent 及后续
+执行证据，并在回执中绑定槽位 p1、source SHA 和 Helm revision。
 使用既有的 `agent-infra-preview-control/p1-input-source` Secret 投递验收输入。
 `oidc-acceptance.json` 与 `task-acceptance.json` 分别写入归档中的
 `environments/p1/oidc-acceptance.json` 与 `.secrets/p1/material/task-acceptance.json`。
@@ -320,6 +321,21 @@ Secret 中提供的键优先，省略的键沿用对应的私有 main 文件。�
 创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
 部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
 OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
+
+生产验收用部署配置中登记的专用应用主体，经正式 API 创建 Agent 和提交任务。每个标准模板首次预置一个
+固定验收 Agent，按同一主体、请求和模板专属的固定 `Idempotency-Key` 重放，记录原 Agent ID。
+后续验收复用原 Agent。验收前通过
+[标准模板自动发布流程](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布)
+将已有 Agent 升级到本次发布的模板版本，逐模板核对发布结果与 Agent 实际采用的版本。版本无法确认时停止
+该模板验收。核对通过后，通过正式 Task API 在该 Agent 上新建会话，完成执行并回读结果。
+
+[验收资源](../../CONTEXT.md#验收资源)以创建时的权威主体记录识别。Agent 使用保存的 API 创建主体，
+会话使用保存的会话主体，两者均精确匹配部署登记的应用类型和稳定 ID。平台按
+[PRD §12.2](../prd/PRD-agent-platform-M1.md#122-会话历史)仅向人类用户列出本人的默认会话。
+验收资源的回收期限可按部署数据政策单独配置，配置接入见 [#4983](https://github.com/AgoraIO-Extensions/agent-infra/issues/4983)。
+[#4423](https://github.com/AgoraIO-Extensions/agent-infra/issues/4423) 修复前逐次创建的历史验收资源，
+沿 [#4978](https://github.com/AgoraIO-Extensions/agent-infra/issues/4978) 记录的流程清理。
+
 两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
 升级时，保留已签收的版本与回执及其当时的实际主体数。验收资源清理须走主 Owner 已获授权的正式入口。
 需要其他 Owner 权限的资源保留，由其 Owner 按正式流程处理。
@@ -392,13 +408,13 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
   生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收由负责 AC 的主会话单独发起。
-  独立 `accept` 使用当前 deployed revision 的源码和发布回执。日常托管验收由一名具名、已授权的主验收主体
-  通过正式 Task API 在受控 Agent 上执行 OpenCode、Codex、Claude Code 和 Pi 四个模板。身份绑定存于相应环境的
-  私有部署配置。复用该主体仍有效的登录证据，过期时续期本次所需的主体验证。逐项核对实际 Task 主体、正式权限与
-  Owner 归属、模型完成、持久化回复，以及实际运行镜像与发布 digest。
-  回执绑定实际版本、App source SHA、Helm revision 和 OIDC 登录证据摘要。新回执以 `subjectCount` 记录实际已验证
-  主体数，以 `primarySubjectVerified` 记录主体验证结论。公开结果记录实际通过的模板数及四模板逐项结论。
-  缺少主体验证、版本绑定或任一模板业务结果时验收失败。
+  独立 `accept` 使用当前 deployed revision 的源码和发布回执。生产按 [§10.2](#102-现场-ac-签收与版本回归)
+  在 OpenCode、Codex、Claude Code 和 Pi 的固定验收 Agent 上验收。应用身份绑定存于私有部署配置。
+  通过正式 API 和已授权审计回读核对 Task 的原应用主体、当前权限、模型完成、持久化回复以及实际运行镜像与发布 digest。
+  人类 Owner 按现行授权从 Agent 配置核对，关联其有效的 OIDC 登录证据，过期时续期。业务应用主体与 Owner 核验分别记录。
+  回执绑定实际版本、App source SHA 和 Helm revision，保留实际已验证主体数 `subjectCount`、
+  主验收主体结论 `primarySubjectVerified` 和适用的 OIDC 登录证据摘要。
+  公开结果记录实际通过的模板数及四模板逐项结论。主体、Owner、版本绑定或任一模板业务结果缺失时验收失败。
   跨主体隔离继续按产品 PRD 和工程 Spec 执行自动化负向验证，使用测试所需的隔离身份与授权。
 - **部署输入**：执行器只接受运行时回读到的 Helm 部署仓库 `main` 最新提交，写入前再次回读；
   分支、旧提交或不匹配的提交一律拒绝。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
