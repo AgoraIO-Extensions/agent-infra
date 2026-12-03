@@ -3257,6 +3257,8 @@ test("#5011 invalid encoded baselines fail before local restore or deployment ad
 		" ".repeat(12 * 1024 * 1024 + 1) + encoded,
 	).toString("base64");
 	const packed = gzipSync(encoded).toString("base64");
+	const duplicateFile = `{"material/key":"YQ==",${encoded.slice(1)}`;
+	const duplicateHistory = `{"${expected}":{"material/key":"YQ=="},"${expected}":${encoded}}`;
 	for (const data of [
 		{
 			"files.json": Buffer.from(encoded).toString("base64"),
@@ -3268,6 +3270,12 @@ test("#5011 invalid encoded baselines fail before local restore or deployment ad
 		{ "files.gz": overflow },
 		{ "files.gz": packed, "history.gz": broken },
 		{ "files.gz": packed, "history.gz": overflow },
+		{ "files.json": Buffer.from(duplicateFile).toString("base64") },
+		{ "files.gz": gzipSync(duplicateFile).toString("base64") },
+		{
+			"files.gz": packed,
+			"history.gz": gzipSync(duplicateHistory).toString("base64"),
+		},
 	]) {
 		const kube = (args) => {
 			assert.equal(args[0], "get");

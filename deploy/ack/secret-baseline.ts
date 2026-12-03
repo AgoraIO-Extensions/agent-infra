@@ -90,7 +90,11 @@ function decodeBase64(encoded: unknown): Buffer {
 
 function unpack(bytes: Buffer, compressed: boolean): unknown {
 	const json = compressed ? gunzipSync(bytes, { maxOutputLength: maxDecodedBytes }) : bytes;
-	return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+	const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(json);
+	const value: unknown = JSON.parse(text);
+	// The writer uses JSON.stringify. A round trip detects members that parsing silently collapsed.
+	if (JSON.stringify(value) !== text) throw new Error();
+	return value;
 }
 
 function readCluster(kubectl: Kubectl): { files: Files; history: History; resourceVersion: string } | undefined {
