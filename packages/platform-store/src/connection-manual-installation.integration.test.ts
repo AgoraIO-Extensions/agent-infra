@@ -964,6 +964,24 @@ async function confirmed(user = "alice", suffix = "a", worker = "worker-a") {
 	return { run, key, user, suffix, worker };
 }
 
+it("preserves a confirmed installation after its delivery authorization expires without returning its link", async () => {
+	const { run } = await confirmed();
+	await client`update platform.connection_installation_authorizations
+		set expires_at=clock_timestamp()-interval '1 second' where id=${run.authorizationId}`;
+	await manual.listPending(32, ["execution-a"]);
+	const status = await use.executeInstallation({
+		userId: "alice",
+		identityRevision: "identity-r1",
+		command: "status",
+		authorizationId: run.authorizationId,
+		requestId: "request",
+		traceId: "trace",
+	});
+	expect(status).toMatchObject({ status: "confirmed" });
+	expect(status).not.toHaveProperty("authorizationUrl");
+	expect(await expiryAudit(run.authorizationId)).toEqual([]);
+});
+
 /** Claims the logical confirm and opens phase 1 with a committed delivery. */
 async function bindingReadback(flow: Awaited<ReturnType<typeof confirmed>>) {
 	const confirm = await claimFirst(

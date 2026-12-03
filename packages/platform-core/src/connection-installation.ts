@@ -772,7 +772,11 @@ export function createConnectionInstallationAuthorizationV1(options: {
 					)
 						return manualProjection({
 							...manualRecord,
-							status: manualRecord.status === "revoked" ? "revoked" : "expired",
+							status:
+								manualRecord.status === "awaiting_confirmation" &&
+								manualRecord.expiresAt <= now
+									? "expired"
+									: manualRecord.status,
 						});
 					// A bound manual install may verify a lost first begin read-only.
 					if (manualRoute)
