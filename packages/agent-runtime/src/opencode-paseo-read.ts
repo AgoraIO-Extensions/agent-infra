@@ -17,7 +17,12 @@ type Request = Extract<
 type Page = Awaited<ReturnType<PaseoTransport["timeline"]>>;
 type Actions = ReturnType<typeof openCodeDeploymentReadActions>;
 export interface OpenCodePaseoRead {
-	actions: Pick<Actions, "allow" | "finishTool" | "entriesForPrompt">;
+	actions?: Pick<Actions, "allow" | "finishTool" | "entriesForPrompt">;
+	todo?: {
+		recordOperationFact: NonNullable<
+			NativeSessionOptions["recordOperationFact"]
+		>;
+	};
 	writeInstructions(text: string): Promise<void>;
 	respond: PaseoTransport["respondToPermission"];
 }
@@ -28,7 +33,7 @@ const metadata = z.object({
 		toolCall: z.object({
 			toolCallId: z.string(),
 			title: z.string(),
-			kind: z.enum(["read", "edit"]),
+			kind: z.enum(["read", "edit", "other"]),
 			rawInput: z.unknown().optional(),
 		}),
 		options: z.array(
@@ -47,6 +52,17 @@ export function openPaseoReadTurn(
 	const rejected = new Set<string>();
 	const running = new Set<string>();
 	const observedFailures = new Set<string>();
+	const todoAllowed = new Map<
+		string,
+		{
+			agentId: string;
+			provider: string;
+			nativeSessionId: string;
+			turnId: string;
+		}
+	>();
+	const todoAnswered = new Set<string>();
+	const todoFinished = new Set<string>();
 	let commands: readonly { name: string }[] = [];
 	async function answer(request: Request, page: Page, turnId: string) {
 		const id = session.runtimeSessionRef;
@@ -69,6 +85,8 @@ export function openPaseoReadTurn(
 		const row = rows[0];
 		const original = rows.length === 1 && row?.turnId === turnId;
 		const kind = meta?.rawRequest.toolCall.kind;
+		const todo =
+			meta?.rawRequest.toolCall.title === "todowrite" && kind === "other";
 		const file =
 			(request.detail?.type === "read" || request.detail?.type === "edit") &&
 			request.detail.type === kind
@@ -113,6 +131,7 @@ export function openPaseoReadTurn(
 			signal.throwIfAborted();
 			try {
 				const path = openCodeDeploymentReadPath(file);
+				if (!read.actions) throw new Error("read actions unavailable");
 				current =
 					kind === "edit"
 						? await read.actions.allow(callId, path, commands, kind, staged)
@@ -122,6 +141,35 @@ export function openPaseoReadTurn(
 				current = false;
 			}
 			if (current) running.add(callId);
+		}
+		if (
+			todo &&
+			read.todo &&
+			meta &&
+			callId &&
+			allow &&
+			deny &&
+			original &&
+			row.item.type === "tool_call" &&
+			row.item.name === "other" &&
+			row.item.status === "running" &&
+			request.provider === "acp" &&
+			request.kind === "tool" &&
+			request.name === "other" &&
+			page.agent?.id === id &&
+			page.agent.provider === "agent-infra-opencode" &&
+			page.agent.persistence?.sessionId === meta.rawRequest.sessionId &&
+			callId === meta.rawRequest.toolCall.toolCallId &&
+			!todoAllowed.has(callId) &&
+			!todoAnswered.has(callId) &&
+			!todoFinished.has(callId)
+		) {
+			todoAllowed.set(callId, {
+				agentId: page.agent.id,
+				provider: page.agent.provider,
+				nativeSessionId: meta.rawRequest.sessionId,
+				turnId,
+			});
 		}
 		// The official reply is made once, including when its acknowledgment is lost.
 		await read.respond(id, request.id, () => {
@@ -134,19 +182,34 @@ export function openPaseoReadTurn(
 					/* The original grant expired before the reply. */
 				}
 			}
+			if (
+				todo &&
+				todoAllowed.has(callId ?? "") &&
+				!todoAnswered.has(callId ?? "") &&
+				allow
+			) {
+				try {
+					signal.throwIfAborted();
+					return { behavior: "allow", selectedActionId: allow };
+				} catch {
+					/* A disconnected or aborted turn must refuse the pending grant. */
+				}
+			}
 			if (original && callId) rejected.add(callId);
 			return { behavior: "deny", ...(deny ? { selectedActionId: deny } : {}) };
 		});
+		if (todo && callId && todoAllowed.has(callId)) todoAnswered.add(callId);
 	}
 
 	return {
 		async prepare(rows: readonly { name: string }[]) {
 			commands = rows;
-			await read.writeInstructions(
-				openCodeDeploymentSkillInstructions(
-					read.actions.entriesForPrompt(rows),
-				),
-			);
+			if (read.actions)
+				await read.writeInstructions(
+					openCodeDeploymentSkillInstructions(
+						read.actions.entriesForPrompt(rows),
+					),
+				);
 		},
 		request(request: Request) {
 			if (seen.has(request.id)) return;
@@ -159,8 +222,57 @@ export function openPaseoReadTurn(
 				const item = row.item;
 				if (row.turnId !== turnId || item.type !== "tool_call") continue;
 				if (item.status !== "completed" && item.status !== "failed") continue;
+				if (
+					item.name === "other" &&
+					item.metadata?.title !== undefined &&
+					row.turnId === turnId &&
+					(() => {
+						const binding = todoAllowed.get(item.callId);
+						return (
+							binding &&
+							binding.agentId === page.agent?.id &&
+							binding.provider === page.agent?.provider &&
+							binding.nativeSessionId === page.agent?.persistence?.sessionId &&
+							binding.turnId === row.turnId
+						);
+					})() &&
+					!todoFinished.has(item.callId)
+				) {
+					if (read.todo)
+						await read.todo.recordOperationFact({
+							kind: "tool",
+							toolId: "TodoWrite",
+							executionBoundary: "sandbox-local",
+							operationRef: createHash("sha256")
+								.update(
+									JSON.stringify([
+										"opencode-paseo",
+										session.executionId,
+										turnId,
+										item.callId,
+									]),
+								)
+								.digest("hex"),
+							attemptRef: createHash("sha256")
+								.update(
+									JSON.stringify([
+										"opencode-paseo",
+										session.executionId,
+										turnId,
+										item.callId,
+									]),
+								)
+								.digest("hex"),
+							phase: item.status,
+							...(row.timestamp && { finishedAt: row.timestamp }),
+							...(item.status === "failed" && {
+								failureCode: "operation_failed",
+							}),
+						});
+					todoFinished.add(item.callId);
+				}
 				if (running.delete(item.callId)) {
-					await read.actions.finishTool(item.callId, item.status);
+					await read.actions?.finishTool(item.callId, item.status);
 					if (item.status === "failed") rejected.add(item.callId);
 				}
 				if (item.status === "failed") failedCalls.push(item.callId);
@@ -222,7 +334,7 @@ export function openPaseoReadTurn(
 		},
 		async close() {
 			for (const callId of running)
-				await read.actions.finishTool(callId, "unknown");
+				await read.actions?.finishTool(callId, "unknown");
 		},
 	};
 }

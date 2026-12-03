@@ -282,12 +282,13 @@ export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
 		"model" | "proxyToken" | "levels"
-	> & { readonly browser?: PiPaseoBrowserPermit },
+	> & { readonly browser?: PiPaseoBrowserPermit; readonly textOnly?: true },
 	endpoint: string,
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
 	workspaceReadRoot?: string,
 	mutations?: string,
+	includeTodoWrite = false,
 ) {
 	const instructions = await deploymentInstructions(root);
 	const files = [instructions, skills?.instructions].filter(
@@ -349,12 +350,14 @@ export async function openCodePodConfig(
 			: {}),
 		tools: {
 			"*": false,
+			...(includeTodoWrite && !permit.textOnly ? { todowrite: true } : {}),
 			...Object.fromEntries(browserTools.map((name) => [name, true])),
 			...(skills ? { read: true } : {}),
 			...(mutations ? { write: true, edit: true } : {}),
 		},
 		permission: {
 			"*": "deny",
+			...(includeTodoWrite && !permit.textOnly ? { todowrite: "ask" } : {}),
 			...Object.fromEntries(browserTools.map((name) => [name, "allow"])),
 			...(skills
 				? {
@@ -1010,6 +1013,7 @@ export async function runPaseoPodCompanion(
 							: undefined,
 						readRoot,
 						mutations,
+						true,
 					),
 				),
 			};

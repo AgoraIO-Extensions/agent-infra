@@ -5,6 +5,338 @@ import { openCodeDeploymentReadActions } from "./opencode-deployment-skills.js";
 import { openPaseoReadTurn } from "./opencode-paseo-read.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 
+it("records one terminal-first TodoWrite fact for the bound Paseo call", async () => {
+	const todoProvider = "agent-infra-opencode";
+	const todoAgentId = "1cf75af1-1077-4972-8f7c-7b889c89ecc0";
+	const todoTurnId = "turn-todo";
+	const recordOperationFact = vi.fn(
+		async (_fact: RuntimeOperationFactV2) => {},
+	);
+	const replies: string[] = [];
+	const turn = openPaseoReadTurn(
+		{
+			runtimeSessionRef: todoAgentId,
+			executionId: "execution",
+			recordOperationFact,
+		} as never,
+		{
+			todo: { recordOperationFact },
+			respond: async (
+				_session: string,
+				_request: string,
+				choose: () => { behavior: string; selectedActionId?: string },
+			) => {
+				const decision = choose();
+				replies.push(decision.behavior);
+			},
+			writeInstructions: async () => {},
+		} as never,
+		new AbortController().signal,
+	);
+	const callId = "call_todo";
+	const request = {
+		id: "permission-todo",
+		kind: "tool",
+		name: "other",
+		provider: "acp",
+		detail: { type: "unknown", input: {}, output: null },
+		metadata: {
+			toolCallId: callId,
+			rawRequest: {
+				sessionId: "native",
+				toolCall: {
+					toolCallId: callId,
+					kind: "other",
+					title: "todowrite",
+					status: "pending",
+					rawInput: {},
+				},
+				options: [
+					{ optionId: "once", kind: "allow_once" },
+					{ optionId: "reject", kind: "reject_once" },
+				],
+			},
+		},
+	} as never;
+	const item = (status: "running" | "completed") => ({
+		turnId: todoTurnId,
+		...(status === "completed" && { timestamp: "2026-12-02T12:00:00.000Z" }),
+		item: {
+			type: "tool_call",
+			name: "other",
+			callId,
+			status,
+			detail: { type: "unknown", input: {}, output: null },
+			metadata: {
+				kind: "other",
+				title: status === "completed" ? "1 todos" : "todowrite",
+			},
+		},
+	});
+	const page = (...entries: ReturnType<typeof item>[]) =>
+		({
+			agent: {
+				id: todoAgentId,
+				provider: todoProvider,
+				persistence: { sessionId: "native" },
+			},
+			entries,
+		}) as never;
+	turn.request(request);
+	await turn.reconcile(page(item("running")), todoTurnId);
+	await turn.reconcile(page(item("running")), todoTurnId);
+	await turn.reconcile(page(item("completed")), todoTurnId);
+	await turn.reconcile(page(item("completed")), todoTurnId);
+	expect(replies).toEqual(["allow"]);
+	expect(recordOperationFact).toHaveBeenCalledOnce();
+	expect(recordOperationFact).toHaveBeenCalledWith(
+		expect.objectContaining({
+			kind: "tool",
+			toolId: "TodoWrite",
+			executionBoundary: "sandbox-local",
+			phase: "completed",
+		}),
+	);
+	expect(recordOperationFact.mock.calls[0]?.[0]).not.toHaveProperty(
+		"startedAt",
+	);
+	expect(recordOperationFact.mock.calls[0]?.[0]).not.toHaveProperty(
+		"durationMs",
+	);
+	expect(recordOperationFact.mock.calls[0]?.[0]).toHaveProperty(
+		"finishedAt",
+		"2026-12-02T12:00:00.000Z",
+	);
+});
+
+it.each(["foreign session", "foreign turn", "foreign provider"] as const)(
+	"rejects a TodoWrite permission with %s binding",
+	async (mode) => {
+		const foreignProvider = "agent-infra-opencode";
+		const foreignAgentId = "1cf75af1-1077-4972-8f7c-7b889c89ecc0";
+		const foreignTurnId = "turn-foreign";
+		const recordOperationFact = vi.fn(
+			async (_fact: RuntimeOperationFactV2) => {},
+		);
+		const replies: string[] = [];
+		const turn = openPaseoReadTurn(
+			{
+				runtimeSessionRef: foreignAgentId,
+				executionId: "execution",
+				recordOperationFact,
+			} as never,
+			{
+				todo: { recordOperationFact },
+				respond: async (
+					_session: string,
+					_request: string,
+					choose: () => { behavior: string; selectedActionId?: string },
+				) => {
+					replies.push(choose().behavior);
+				},
+				writeInstructions: async () => {},
+			} as never,
+			new AbortController().signal,
+		);
+		const callId = "call_foreign_todo";
+		const request = {
+			id: "permission-foreign-todo",
+			kind: "tool",
+			name: "other",
+			provider: "acp",
+			detail: { type: "unknown", input: {}, output: null },
+			metadata: {
+				toolCallId: callId,
+				rawRequest: {
+					sessionId: mode === "foreign session" ? "other" : "native",
+					toolCall: {
+						toolCallId: callId,
+						kind: "other",
+						title: "todowrite",
+						rawInput: {},
+					},
+					options: [
+						{ optionId: "once", kind: "allow_once" },
+						{ optionId: "reject", kind: "reject_once" },
+					],
+				},
+			},
+		} as never;
+		const page = {
+			agent: {
+				id: foreignAgentId,
+				provider: mode === "foreign provider" ? "other" : foreignProvider,
+				persistence: { sessionId: "native" },
+			},
+			entries: [
+				{
+					turnId: mode === "foreign turn" ? "other" : foreignTurnId,
+					item: {
+						type: "tool_call",
+						name: "other",
+						callId,
+						status: "running",
+						detail: { type: "unknown", input: {}, output: null },
+					},
+				},
+			],
+		} as never;
+		turn.request(request);
+		await turn.reconcile(page, foreignTurnId);
+		expect(replies).toEqual(["deny"]);
+		expect(recordOperationFact).not.toHaveBeenCalled();
+	},
+);
+
+it("denies a pending TodoWrite after the turn is aborted", async () => {
+	const controller = new AbortController();
+	const recordOperationFact = vi.fn(
+		async (_fact: RuntimeOperationFactV2) => {},
+	);
+	const replies: string[] = [];
+	const turn = openPaseoReadTurn(
+		{
+			runtimeSessionRef: agentId,
+			executionId: "execution",
+			recordOperationFact,
+		} as never,
+		{
+			todo: { recordOperationFact },
+			respond: async (
+				_session: string,
+				_request: string,
+				choose: () => { behavior: string; selectedActionId?: string },
+			) => replies.push(choose().behavior),
+			writeInstructions: async () => {},
+		} as never,
+		controller.signal,
+	);
+	const callId = "call_aborted_todo";
+	turn.request({
+		id: "permission-aborted-todo",
+		kind: "tool",
+		name: "other",
+		provider: "acp",
+		detail: { type: "unknown", input: {}, output: null },
+		metadata: {
+			toolCallId: callId,
+			rawRequest: {
+				sessionId: "native",
+				toolCall: {
+					toolCallId: callId,
+					kind: "other",
+					title: "todowrite",
+					rawInput: {},
+				},
+				options: [
+					{ optionId: "once", kind: "allow_once" },
+					{ optionId: "reject", kind: "reject_once" },
+				],
+			},
+		},
+	} as never);
+	controller.abort();
+	await turn.reconcile(
+		{
+			agent: { id: agentId, provider, persistence: { sessionId: "native" } },
+			entries: [
+				{
+					turnId,
+					item: {
+						type: "tool_call",
+						name: "other",
+						callId,
+						status: "running",
+						detail: { type: "unknown", input: {}, output: null },
+					},
+				},
+			],
+		} as never,
+		turnId,
+	);
+	expect(replies).toEqual(["deny"]);
+	expect(recordOperationFact).not.toHaveBeenCalled();
+});
+
+it("does not project a TodoWrite terminal from a foreign native session", async () => {
+	const recordOperationFact = vi.fn(
+		async (_fact: RuntimeOperationFactV2) => {},
+	);
+	const turn = openPaseoReadTurn(
+		{
+			runtimeSessionRef: agentId,
+			executionId: "execution",
+			recordOperationFact,
+		} as never,
+		{
+			todo: { recordOperationFact },
+			respond: async () => {},
+			writeInstructions: async () => {},
+		} as never,
+		new AbortController().signal,
+	);
+	const callId = "call_foreign_terminal";
+	const request = {
+		id: "permission-foreign-terminal",
+		kind: "tool",
+		name: "other",
+		provider: "acp",
+		detail: { type: "unknown", input: {}, output: null },
+		metadata: {
+			toolCallId: callId,
+			rawRequest: {
+				sessionId: "native",
+				toolCall: {
+					toolCallId: callId,
+					kind: "other",
+					title: "todowrite",
+					rawInput: {},
+				},
+				options: [
+					{ optionId: "once", kind: "allow_once" },
+					{ optionId: "reject", kind: "reject_once" },
+				],
+			},
+		},
+	} as never;
+	const running = (sessionId: string) => ({
+		agent: { id: agentId, provider, persistence: { sessionId } },
+		entries: [
+			{
+				turnId,
+				item: {
+					type: "tool_call",
+					name: "other",
+					callId,
+					status: "running",
+					detail: { type: "unknown", input: {}, output: null },
+				},
+			},
+		],
+	});
+	turn.request(request);
+	await turn.reconcile(running("native") as never, turnId);
+	await turn.reconcile(
+		{
+			agent: { id: agentId, provider, persistence: { sessionId: "foreign" } },
+			entries: [
+				{
+					turnId,
+					item: {
+						type: "tool_call",
+						name: "other",
+						callId,
+						status: "completed",
+						detail: { type: "unknown", input: {}, output: null },
+					},
+				},
+			],
+		} as never,
+		turnId,
+	);
+	expect(recordOperationFact).not.toHaveBeenCalled();
+});
+
 const provider = "agent-infra-opencode";
 const path =
 	"/opt/agent/deployment-view/published/files/.agents/skills/weekly-report/SKILL.md";

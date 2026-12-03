@@ -132,6 +132,10 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							mutations?.identify,
 						)
 					: undefined;
+			const todo =
+				session.ordinaryTurn && session.recordOperationFact
+					? { recordOperationFact: session.recordOperationFact }
+					: undefined;
 			let confirmed = false;
 			let native:
 				| Awaited<ReturnType<typeof openPaseoNativeSession>>
@@ -151,6 +155,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 							options.authorizeToolAction,
 						)
 					: undefined;
+			const textOnly = !browser && !reads && !todo;
 			const proxy = await openRuntimeMessagesTransport({
 				...option,
 				effort: session.selection.reasoningLevel,
@@ -158,10 +163,15 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 				...(mutations && {
 					clientModel: openCodeWorkspaceApiModel(option.model),
 				}),
-				...(browser
-					? { permittedClientTools: openCodeBrowserToolNames(browser.permit) }
+				...(browser || todo
+					? {
+							permittedClientTools: [
+								...(browser ? openCodeBrowserToolNames(browser.permit) : []),
+								...(todo ? ["todowrite"] : []),
+							],
+						}
 					: {}),
-				...(!browser && !reads && { textOnly: true }),
+				...(textOnly && { textOnly: true }),
 				...(reads
 					? {
 							openCodeSkills: {
@@ -223,6 +233,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					endpoint: proxy.modelAccess.endpoint,
 					proxyToken: proxy.modelAccess.credential,
 					openCodeSkills: Boolean(reads),
+					...(textOnly && { textOnly: true }),
 					...(workspaceRead && { openCodeWorkspaceRead: true }),
 					...(browser ? { browser: browser.permit } : {}),
 				});
@@ -240,10 +251,11 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					model,
 					session: { ...session, markUnknown },
 					finalAnswerFiles: true,
-					...(reads
+					...(reads || todo
 						? {
 								openCodeRead: {
-									actions: reads,
+									...(reads ? { actions: reads } : {}),
+									...(todo ? { todo } : {}),
 									respond: transport.respondToPermission.bind(transport),
 									writeInstructions: daemon.writeOpenCodeInstructions,
 								},
