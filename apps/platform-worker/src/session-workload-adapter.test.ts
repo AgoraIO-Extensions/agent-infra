@@ -3046,6 +3046,64 @@ describe("session sandbox workload adapter", () => {
 		).resolves.toMatchObject({ metadata: { name: allocation.pvcName } });
 	});
 
+	it("reclaims an owned CrashLoop Pod when the Session is stopped (#4957)", async () => {
+		const client = api();
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		await adapter.apply(allocation);
+		const pod = await client.read<V1Pod>("Pod", allocation.podName);
+		if (!pod) throw new Error("Missing Session Pod");
+		const runtime = pod.spec?.containers.find(
+			(container) => container.name === sessionSandboxRuntimeContainerName,
+		);
+		if (!runtime) throw new Error("Missing Runtime container");
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "False" }],
+			containerStatuses: [
+				{
+					name: runtime.name,
+					ready: false,
+					restartCount: 4,
+					image: runtime.image ?? allocation.imageDigest,
+					imageID: runtime.image ?? allocation.imageDigest,
+					state: { waiting: { reason: "CrashLoopBackOff" } },
+				},
+			],
+		};
+		expect(await adapter.observe(allocation)).toMatchObject({
+			status: "observed",
+			failureCode: "runtime.startup",
+		});
+
+		const observed = await adapter.observe(allocation);
+		const pvc = await client.read("PersistentVolumeClaim", allocation.pvcName);
+		if (!pvc?.metadata?.uid) throw new Error("Missing Session PVC");
+		const progress: SessionSandboxDeletionProgressV1[] = [];
+		const receipt = await adapter.cleanup(allocation, observed.resources, {
+			managementFence: 1,
+			recordDeletionProgress: async (entry) => {
+				progress.push(entry);
+				return "committed";
+			},
+		});
+		await expect(client.read("Pod", allocation.podName)).resolves.toBeNull();
+		await expect(
+			client.read("PersistentVolumeClaim", allocation.pvcName),
+		).resolves.toMatchObject({
+			metadata: { name: allocation.pvcName, uid: pvc.metadata.uid },
+		});
+		expect(receipt.retainedPVC).toMatchObject({
+			kind: "PersistentVolumeClaim",
+			name: allocation.pvcName,
+			uid: pvc.metadata.uid,
+		});
+		expect(
+			progress.find(
+				(entry) => entry.resource.kind === "Pod" && entry.state === "absent",
+			)?.state,
+		).toBe("absent");
+	});
+
 	it("reports pending until the owned Pod is ready and rejects foreign ownership", async () => {
 		const client = api();
 		const adapter = createSessionSandboxWorkloadAdapterV1({ client });

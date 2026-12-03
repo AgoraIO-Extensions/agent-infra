@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	type AgentManagementStateV1,
 	type ConversationDispatchExecutionStatusV1,
+	EvaluationDataErrorV1,
 	decideConversationStopConfirmationTimeoutV1,
 	decideConversationTaskWaitingV1,
 	isTaskApiChannelV1,
@@ -162,17 +163,34 @@ export async function revalidateWaitingTask(
 		}
 	}
 	if (!revoked && boundary.channelId === "eval") {
-		if (!evaluationPolicy) revoked = true;
-		else
-			try {
-				await requireCurrentEvaluationTaskV1(
-					transaction,
-					boundary,
-					evaluationPolicy,
-				);
-			} catch {
+		const evaluationUnavailable = async () => {
+			const [clock] = await transaction<{ now: Date }[]>`
+				select clock_timestamp() as now
+			`;
+			if (
+				state.execution.status === "waiting" &&
+				state.execution.task_wait_deadline &&
+				clock &&
+				state.execution.task_wait_deadline <= clock.now
+			)
+				return true;
+			throw new EvaluationDataErrorV1("unavailable");
+		};
+		if (!evaluationPolicy) return evaluationUnavailable();
+		try {
+			await requireCurrentEvaluationTaskV1(
+				transaction,
+				boundary,
+				evaluationPolicy,
+			);
+		} catch (error) {
+			// Only an authoritative denial revokes an Eval task. Missing policy data,
+			// an unavailable active-policy checkpoint, and storage/reader failures leave the task
+			// waiting so a later claim can revalidate it after the dependency recovers.
+			if (error instanceof EvaluationDataErrorV1 && error.code === "denied")
 				revoked = true;
-			}
+			else return evaluationUnavailable();
+		}
 	}
 	if (!revoked) return true;
 	if (plan.ensureStop || !state.outbox.request_id)

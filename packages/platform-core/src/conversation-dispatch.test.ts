@@ -577,7 +577,8 @@ class MemoryDispatchStore implements ConversationDispatchStorePortV1 {
 			executionStatus: restoredStatus,
 			hostSessionRef:
 				this.current.hostSessionRef ?? input.hostSessionRef ?? null,
-			...(input.errorCode === "RUNTIME_TURN_NOT_SUBMITTED"
+			...(input.errorCode === "RUNTIME_TURN_NOT_SUBMITTED" ||
+			input.errorCode === "RUNTIME_WORKLOAD_UNAVAILABLE"
 				? {
 						notSubmittedResubmissions: {
 							count: (this.current.notSubmittedResubmissions?.count ?? 0) + 1,
@@ -5075,6 +5076,56 @@ describe("Runtime-reported unsubmitted Turns (#3373)", () => {
 		expect(second?.executionId).toBe(first?.executionId);
 		expect(second?.deliveryFence).toBeGreaterThan(first?.deliveryFence ?? 0);
 		expect(store.current.executionStatus).not.toBe("submitted");
+	});
+
+	it("bounds a proven unsent workload outage with the preparation retry window (#4956)", async () => {
+		const store = new MemoryDispatchStore();
+		const runtimeHost = new FakeConversationRuntimeHostV1();
+		runtimeHost.failNext("RUNTIME_WORKLOAD_UNAVAILABLE", true, true);
+		const h = setup({ store, runtimeHost, retryDelayMs: 1_000 });
+
+		await expect(dispatch(h.useCase)).resolves.toEqual({
+			schemaVersion: 1,
+			outcome: "retry",
+			retryScheduled: true,
+			errorCode: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		expect(store.current.executionStatus).toBe("submitted");
+		expect(store.current.notSubmittedResubmissions).toEqual({
+			count: 1,
+			elapsedMs: 0,
+		});
+		expect(store.sandboxReconciliationRequests).toBe(1);
+
+		const next = new FakeConversationRuntimeHostV1();
+		next.failNext("RUNTIME_WORKLOAD_UNAVAILABLE", true, true);
+		const second = setup({
+			store,
+			runtimeHost: next,
+			retryDelayMs: 1_000,
+		});
+		await expect(dispatch(second.useCase)).resolves.toMatchObject({
+			outcome: "retry",
+			errorCode: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		expect(store.current.notSubmittedResubmissions?.count).toBe(2);
+	});
+
+	it("ends a proven unsent workload outage after the bounded retry window (#4956)", async () => {
+		const store = new MemoryDispatchStore(
+			claim({ notSubmittedResubmissions: { count: 3, elapsedMs: 30_000 } }),
+		);
+		const runtimeHost = new FakeConversationRuntimeHostV1();
+		runtimeHost.failNext("RUNTIME_WORKLOAD_UNAVAILABLE", true, true);
+		const h = setup({ store, runtimeHost });
+
+		await expect(dispatch(h.useCase)).resolves.toEqual({
+			schemaVersion: 1,
+			outcome: "rejected",
+		});
+		expect(store.errorCode).toBe("RUNTIME_SESSION_PREPARATION_FAILED");
+		expect(store.outboxStatus).toBe("failed");
+		expect(store.current.executionStatus).toBe("failed");
 	});
 
 	it("backs off each resubmission within the window", async () => {

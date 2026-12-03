@@ -6059,6 +6059,100 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			}
 		});
 
+		it("counts a proven unsent workload outage in the same resubmission window (#4956)", async () => {
+			const work = await seed();
+			const first = await claim(work.itemId, "workload-unavailable-worker");
+			try {
+				if (first.decision.outcome !== "claimed")
+					throw new Error(`Expected claim: ${first.decision.outcome}`);
+				await first.store.prepareRuntimeDispatch({
+					claim: first.decision.claim,
+					leaseDurationMs: 30_000,
+				});
+				expect(
+					await first.store.releaseUnsentDispatch({
+						claim: first.decision.claim,
+						retryDelayMs: 0,
+						errorCode: "RUNTIME_WORKLOAD_UNAVAILABLE",
+						hostSessionRef: "host-session-workload-unavailable",
+					}),
+				).toBe(true);
+			} finally {
+				await first.store.close();
+			}
+			await waitForAvailableItem(work.itemId);
+			const resubmission = await claim(
+				work.itemId,
+				"workload-resubmission-worker",
+			);
+			try {
+				if (resubmission.decision.outcome !== "claimed")
+					throw new Error(`Expected claim: ${resubmission.decision.outcome}`);
+				expect(resubmission.decision.claim.notSubmittedResubmissions).toEqual({
+					count: 1,
+					elapsedMs: expect.any(Number),
+				});
+			} finally {
+				await resubmission.store.close();
+			}
+		});
+
+		it("recovers from a transient proven unsent workload outage and delivers the same Execution (#4956)", async () => {
+			const work = await seed();
+			const store = open();
+			const transaction = new PostgresConversationEventTransactionV1({
+				databaseUrl,
+			});
+			const events = createConversationEventUseCaseV1({ transaction });
+			const runtimeHost = new FakeConversationRuntimeHostV1();
+			runtimeHost.failNext("RUNTIME_WORKLOAD_UNAVAILABLE", true, true);
+			runtimeHost.setEvents([
+				{
+					schemaVersion: 1,
+					type: "completed",
+					executionId: work.executionId,
+					adapterEventKey: "workload-recovered-completed",
+					cursor: "workload-recovered-completed",
+					occurredAt: new Date().toISOString(),
+					payload: { status: "completed" },
+				},
+			]);
+			const useCase = createConversationDispatchUseCaseV1(
+				{
+					store,
+					runtimeHost,
+					authorization: isolationAuthorization,
+					events,
+				},
+				{ retryDelayMs: 0 },
+			);
+			try {
+				expect(
+					await useCase.dispatch({
+						schemaVersion: 1,
+						itemId: work.itemId,
+						workerId: "workload-unavailable-core-worker",
+					}),
+				).toEqual({
+					schemaVersion: 1,
+					outcome: "retry",
+					retryScheduled: true,
+					errorCode: "RUNTIME_WORKLOAD_UNAVAILABLE",
+				});
+				await waitForAvailableItem(work.itemId);
+				expect(
+					await useCase.dispatch({
+						schemaVersion: 1,
+						itemId: work.itemId,
+						workerId: "workload-recovered-core-worker",
+					}),
+				).toEqual({ schemaVersion: 1, outcome: "accepted" });
+				expect((await dispatchState(work))?.status).toBe("succeeded");
+			} finally {
+				await Promise.all([store.close(), transaction.close()]);
+			}
+		});
+
 		it("resubmits through Core with a new claim and admits the accepted resubmission", async () => {
 			const work = await seed();
 			const store = open();

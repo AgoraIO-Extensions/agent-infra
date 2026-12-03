@@ -528,7 +528,7 @@ export async function claimWork(
 				greatest(0, floor(extract(epoch from (clock_timestamp() - min(occurred_at))) * 1000))::bigint::text as elapsed_ms
 			from platform.persisted_events
 			where stream_id = ${`outbox:${outbox.id}`} and event_type = 'outbox.retry_scheduled'
-				and payload->>'errorCode' = 'RUNTIME_TURN_NOT_SUBMITTED'
+				and payload->>'errorCode' in ('RUNTIME_TURN_NOT_SUBMITTED', 'RUNTIME_WORKLOAD_UNAVAILABLE')
 		`
 		: [];
 	// #3374：新消息 Turn 的输入包含合并窗口内并入同一 Execution 的消息；重新生成仍只读源消息。

@@ -258,8 +258,11 @@ export function createConversationDispatchUseCaseV1(
 	 */
 	async function settleUnsubmittedTurn(
 		claim: ConversationDispatchClaimV1,
-		hostSessionRef: string,
+		hostSessionRef: string | undefined,
 		reason: ConversationRuntimeTurnNotSubmittedReasonV1,
+		retryErrorCode:
+			| "RUNTIME_TURN_NOT_SUBMITTED"
+			| "RUNTIME_WORKLOAD_UNAVAILABLE" = "RUNTIME_TURN_NOT_SUBMITTED",
 	): Promise<ConversationDispatchDecisionV1> {
 		const previous = claim.notSubmittedResubmissions;
 		const resubmissions = previous?.count ?? 0;
@@ -275,14 +278,14 @@ export function createConversationDispatchUseCaseV1(
 					// 退避给暂时不可达的依赖留出恢复时间，总时长仍在窗口之内；不超过 Store 接受的
 					// 最大延迟（部署配置的重试间隔可达 24 小时）。
 					retryDelayMs: Math.min(retryDelayMs * 3 ** resubmissions, 86_400_000),
-					errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+					errorCode: retryErrorCode,
 					hostSessionRef,
 				}))
 					? {
 							schemaVersion: 1,
 							outcome: "retry",
 							retryScheduled: true,
-							errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+							errorCode: retryErrorCode,
 						}
 					: { schemaVersion: 1, outcome: "stale" };
 			} catch {
@@ -2127,6 +2130,26 @@ export function createConversationDispatchUseCaseV1(
 						// Reconciliation is best-effort here; the Turn retry remains authoritative.
 					}
 				}
+				// A submitted Turn whose Runtime request was proven unsent must share the
+				// bounded pre-submission retry window with the explicit not-submitted
+				// response. Without this branch a persistently unavailable target retries
+				// forever while the Execution remains submitted.
+				if (
+					failure.code === "RUNTIME_WORKLOAD_UNAVAILABLE" &&
+					failure.notSent &&
+					!recoveringOriginalTurn &&
+					!recoveringNativeCapability &&
+					isTurnOperation(claim.operation) &&
+					(claim.executionStatus === "submitted" ||
+						claim.executionStatus === "waiting") &&
+					dependencies.store.releaseUnsentDispatch
+				)
+					return settleUnsubmittedTurn(
+						claim,
+						claim.hostSessionRef ?? undefined,
+						"session_preparation_failed",
+						"RUNTIME_WORKLOAD_UNAVAILABLE",
+					);
 				if (
 					failure.code === "RUNTIME_STOP_PENDING" &&
 					isRuntimeEventOperation(claim.operation) &&
