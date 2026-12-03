@@ -148,6 +148,7 @@ describe("platform-core package surface", () => {
 			"conversationQueueReplyLeadMsV1",
 			"conversationQueueWaitMsV1",
 			"conversationStopConfirmationTimeoutMsV1",
+			"conversationTitleRenamedActionV1",
 			"createAgentApiCreationV1",
 			"createAgentApiLifecycleV1",
 			"createAgentConfigurationUseCaseV1",
