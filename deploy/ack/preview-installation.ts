@@ -10,6 +10,7 @@ import {
 	unpack,
 } from "./preflight-results.ts";
 import {
+	appendFileSync,
 	closeSync,
 	constants,
 	existsSync,
@@ -80,17 +81,21 @@ function capture(
 	input?: string,
 	cwd?: string,
 	timeout = 60_000,
+	privateLog?: number,
 ): string {
 	const result = spawnSync(command, args, {
 		env,
 		input,
 		cwd,
 		timeout,
-		encoding: "utf8",
 		maxBuffer: 16 * 1024 * 1024,
 	});
+	if (privateLog !== undefined) {
+		if (result.stdout?.length) appendFileSync(privateLog, result.stdout);
+		if (result.stderr?.length) appendFileSync(privateLog, result.stderr);
+	}
 	check(result.status === 0, "PREVIEW_INSTALLATION_COMMAND_FAILED");
-	return result.stdout.trim();
+	return result.stdout.toString("utf8").trim();
 }
 function json(raw: string) {
 	try {
@@ -463,7 +468,7 @@ export function preparePreviewPreflight({
 	env,
 }: Preflight): string {
 	let log: number | undefined;
-	let readingEvidence = false;
+	let step: string | undefined;
 	try {
 		if (env.AGENT_INFRA_PREVIEW_LOG_FILE) {
 			const file = env.AGENT_INFRA_PREVIEW_LOG_FILE;
@@ -487,6 +492,8 @@ export function preparePreviewPreflight({
 				"PREVIEW_PREFLIGHT_LOG_INVALID",
 			);
 		}
+		// Setting a step permits diagnostic writes only after checking the opened descriptor.
+		step = "release-source";
 		const kubeconfig = env.AGENT_INFRA_KUBECONFIG;
 		check(
 			kubeconfig &&
@@ -497,9 +504,13 @@ export function preparePreviewPreflight({
 			"PREVIEW_PREFLIGHT_SOURCE_MISMATCH",
 		);
 		const slot = { laneRoot, kubeconfig };
+		step = "installation-identity";
 		const id = identity(slot);
-		check(id && readStore(slot, id), "PREVIEW_INSTALLATION_STORE_MISSING");
+		check(id, "PREVIEW_INSTALLATION_STORE_MISSING");
+		step = "installation-store";
+		check(readStore(slot, id), "PREVIEW_INSTALLATION_STORE_MISSING");
 		const root = join(laneRoot, ".secrets", "p1");
+		step = "tools";
 		const tools = capture(
 			process.execPath,
 			[join(laneRoot, "scripts", "deployment-tools.mjs")],
@@ -510,6 +521,7 @@ export function preparePreviewPreflight({
 			"PREVIEW_PREFLIGHT_TOOLS_MISMATCH",
 		);
 		// Only install or execute tools from the private helper's protected-main checkout.
+		step = "pnpm-install";
 		capture(
 			"pnpm",
 			[
@@ -527,7 +539,9 @@ export function preparePreviewPreflight({
 			undefined,
 			tools,
 			15 * 60_000,
+			log,
 		);
+		step = "pnpm-build";
 		capture(
 			"pnpm",
 			[
@@ -544,6 +558,7 @@ export function preparePreviewPreflight({
 			undefined,
 			tools,
 			15 * 60_000,
+			log,
 		);
 		const status = () =>
 			parseStatus(
@@ -558,7 +573,7 @@ export function preparePreviewPreflight({
 					env,
 				),
 			);
-		readingEvidence = true;
+		step = "evidence";
 		let checked = status();
 		const archived = activeArchive(slot);
 		const reuse =
@@ -609,8 +624,13 @@ export function preparePreviewPreflight({
 		writeFileSync(file, pack(snapshot, []), { mode: 0o600 });
 		return file;
 	} catch {
-		if (readingEvidence && log !== undefined)
-			writeSync(log, "PREVIEW_PREFLIGHT_PREPARATION_FAILED\n");
+		if (step && log !== undefined) {
+			try {
+				writeSync(log, `PREVIEW_PREFLIGHT_PREPARATION_FAILED ${step}\n`);
+			} catch {
+				// The public failure code also covers a private log write failure.
+			}
+		}
 		throw new Error("PREVIEW_PREFLIGHT_PREPARATION_FAILED");
 	} finally {
 		if (log !== undefined) closeSync(log);
