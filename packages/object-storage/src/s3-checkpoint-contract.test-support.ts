@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	DeleteObjectCommand,
 	GetBucketVersioningCommand,
@@ -20,7 +20,8 @@ const steps = [
 	"listAccess",
 	"emptyPrefix",
 	"conditionalCreate",
-	"concurrentConflict",
+	"sdkConcurrentConflict",
+	"adapterConcurrentUpload",
 	"adapterUpload",
 	"replay",
 	"versionFixture",
@@ -53,6 +54,80 @@ export function checkpointS3BlockedReceipt(reason: BlockedReason) {
 function providerStatus(error: unknown) {
 	return (error as { $metadata?: { httpStatusCode?: number } } | null)
 		?.$metadata?.httpStatusCode;
+}
+
+export async function assertCheckpointAdapterConcurrentUpload(
+	storage: ObjectStorageDataV1,
+	objectRef: string,
+) {
+	const {
+		request: { descriptor, expiresAt },
+	} = createObjectStorageConformanceFixtureV1();
+	const bothStarted = Promise.withResolvers<boolean>();
+	const releaseBodies = Promise.withResolvers<void>();
+	let started = 0;
+	const input = (text: string) => {
+		const bytes = Buffer.from(text);
+		return {
+			objectRef,
+			expiresAt,
+			descriptor: {
+				...descriptor,
+				sizeBytes: bytes.length,
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+			},
+			body: new ReadableStream<Uint8Array>(
+				{
+					async pull(controller) {
+						// The Adapter consumes the body after its existence check and presigning.
+						if (++started === 2) bothStarted.resolve(true);
+						await releaseBodies.promise;
+						controller.enqueue(bytes);
+						controller.close();
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+		};
+	};
+
+	const firstInput = input("first contract contender");
+	const secondInput = input("second contract contender");
+	const attempts = [
+		storage.upload(firstInput),
+		storage.upload(secondInput),
+	] as const;
+	const raced = await Promise.race([
+		bothStarted.promise,
+		...attempts.map((attempt) =>
+			attempt.then(
+				() => false,
+				() => false,
+			),
+		),
+	]);
+	releaseBodies.resolve();
+	const [first, second] = await Promise.allSettled(attempts);
+	expect(raced).toBe(true);
+
+	const [winner, loser, winningInput] =
+		first.status === "fulfilled"
+			? [first, second, firstInput]
+			: [second, first, secondInput];
+	expect(loser).toMatchObject({
+		status: "rejected",
+		reason: { code: "conflict" },
+	});
+	if (winner.status !== "fulfilled")
+		throw new Error("No successful Adapter upload");
+	expect(winner.value.sha256).toBe(winningInput.descriptor.sha256);
+	expect(winner.value.version).toBeTruthy();
+	expect(await storage.scan(null, 2, objectRef)).toEqual({
+		objects: [
+			expect.objectContaining({ objectRef, version: winner.value.version }),
+		],
+		cursor: null,
+	});
 }
 
 export async function runCheckpointS3Contract({
@@ -161,7 +236,7 @@ export async function runCheckpointS3Contract({
 				expect.objectContaining({ version: winner.VersionId }),
 			]);
 		});
-		await check("concurrentConflict", async () => {
+		await check("sdkConcurrentConflict", async () => {
 			const objectRef = randomUUID();
 			const [first, second] = await Promise.allSettled([
 				put(objectRef, "first", true),
@@ -194,6 +269,18 @@ export async function runCheckpointS3Contract({
 				reason: "upload_fixture_unavailable",
 			};
 		}
+
+		await check("adapterConcurrentUpload", async () => {
+			const objectRef = randomUUID();
+			written.add(objectRef);
+			try {
+				await assertCheckpointAdapterConcurrentUpload(storage, objectRef);
+			} catch (error) {
+				// An unexpected Adapter outcome may hide a PUT accepted by the provider.
+				unknownWrite = true;
+				throw error;
+			}
+		});
 
 		const fixture = createObjectStorageConformanceFixtureV1();
 		const {

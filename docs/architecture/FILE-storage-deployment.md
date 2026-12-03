@@ -111,6 +111,8 @@ pnpm --filter @agent-infra/object-storage exec vitest run src/s3-checkpoint-cont
 
 探测分别读回版本控制、确认能够列举版本并检查前缀为空。回执对每项能力记录 `pass`、
 `failed` 或 `not_run`，并为未执行项提供固定原因码。它只包含这些字段、状态和原因。
+SDK 直连和 Adapter 预签名上传的并发结果分别记录。Adapter 探测让两次异内容写入均进入
+上传，再核对一个成功、一个冲突以及唯一保留的版本。
 
 探测逐页读取并清理本次生成对象的版本和删除标记。写入结果不明时，已观察到的版本仍会清理，
 `cleanupConfirmation` 保持 `not_run`。部署负责人须确认所有在途写入已结束，再清理并回读

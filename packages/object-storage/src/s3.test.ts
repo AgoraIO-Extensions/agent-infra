@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
+import { buffer } from "node:stream/consumers";
 import { HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { expect, it } from "vitest";
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.ts";
@@ -13,6 +14,7 @@ import {
 } from "./conformance.ts";
 import { startMinioFileFixtureV1 } from "./minio.test-support.ts";
 import { createS3ObjectStorageV1 } from "./s3.ts";
+import { assertCheckpointAdapterConcurrentUpload } from "./s3-checkpoint-contract.test-support.ts";
 
 it("uses an explicit deployment CA while keeping HTTPS verification enabled", async () => {
 	const tls = await runtimeTlsFixture({ dnsNames: ["localhost"] });
@@ -103,6 +105,113 @@ it("keeps S3 service failures unavailable", async () => {
 		});
 	}
 });
+
+it.each([true, false])(
+	"sends both competing uploads through the Adapter's signed conditional PUT when the provider enforces the precondition: %s",
+	async (enforcePrecondition) => {
+		const objectRef = randomUUID();
+		const key = `files/${objectRef}`;
+		const versions: Buffer[] = [];
+		const uploads: {
+			signed: boolean;
+			conditional: boolean;
+			checksum: boolean;
+			body: string;
+		}[] = [];
+		const server = createServer(async (request, response) => {
+			const params = new URL(request.url ?? "/", "http://localhost")
+				.searchParams;
+			if (params.has("versioning")) {
+				response.setHeader("content-type", "application/xml");
+				response.end(
+					"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+				);
+				return;
+			}
+			if (params.has("versions")) {
+				response.setHeader("content-type", "application/xml");
+				const listed = versions
+					.map(
+						(_, index) =>
+							`<Version><Key>${key}</Key><VersionId>v${index + 1}</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified></Version>`,
+					)
+					.join("");
+				response.end(
+					`<ListVersionsResult><IsTruncated>false</IsTruncated>${listed}</ListVersionsResult>`,
+				);
+				return;
+			}
+			if (request.method === "PUT") {
+				const body = await buffer(request);
+				const conditional = request.headers["if-none-match"] === "*";
+				uploads.push({
+					signed: params.has("X-Amz-Signature"),
+					conditional,
+					checksum:
+						request.headers["x-amz-checksum-sha256"] ===
+						createHash("sha256").update(body).digest("base64"),
+					body: body.toString(),
+				});
+				if (versions.length && conditional && enforcePrecondition) {
+					response.writeHead(412).end();
+				} else {
+					versions.push(body);
+					response.writeHead(200).end();
+				}
+				return;
+			}
+			const current = versions.at(-1);
+			if (!current) {
+				response.writeHead(404).end();
+				return;
+			}
+			response
+				.writeHead(200, {
+					"content-length": current.length,
+					"content-type": "text/plain",
+					etag: '"test-etag"',
+					"x-amz-version-id": `v${versions.length}`,
+				})
+				.end(request.method === "GET" ? current : undefined);
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address = server.address();
+		if (!address || typeof address === "string")
+			throw new Error("Missing port");
+		const storage = createS3ObjectStorageV1({
+			endpoint: `http://127.0.0.1:${address.port}`,
+			region: "us-east-1",
+			credentials: { accessKeyId: "test", secretAccessKey: "test" },
+			bucket: "file-contract",
+			prefix: "files/",
+			maxObjectBytes: 1024,
+			timeoutMs: 2000,
+		});
+		try {
+			const probe = assertCheckpointAdapterConcurrentUpload(storage, objectRef);
+			if (enforcePrecondition) await probe;
+			else await expect(probe).rejects.toThrow();
+			expect(uploads).toHaveLength(2);
+			expect(uploads).toEqual(
+				uploads.map(({ body }) => ({
+					body,
+					signed: true,
+					conditional: true,
+					checksum: true,
+				})),
+			);
+			expect(new Set(uploads.map(({ body }) => body)).size).toBe(2);
+			expect(versions).toHaveLength(enforcePrecondition ? 1 : 2);
+		} finally {
+			storage.close();
+			server.closeAllConnections();
+			await new Promise<void>((resolve, reject) =>
+				server.close((error) => (error ? reject(error) : resolve())),
+			);
+		}
+	},
+);
 
 it("rejects persisted invalid text as a content conflict", async () => {
 	const fixture = await startMinioFileFixtureV1();
