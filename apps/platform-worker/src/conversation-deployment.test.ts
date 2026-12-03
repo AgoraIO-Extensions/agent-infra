@@ -67,6 +67,7 @@ import {
 } from "./codex-session-executor.js";
 import {
 	createRuntimeConnectionConsumerSnapshotV1,
+	isRuntimeConnectionEnvironmentV1,
 	runtimeConnectionConsumerAnnotation,
 	runtimeConnectionInstallationRevisionEnvironment,
 } from "./connection-consumer-projection.js";
@@ -4131,6 +4132,122 @@ describe("production SessionSandbox resource receiver", () => {
 		expect(missing.connectionInstallationOAuthPublication).toBeUndefined();
 	});
 
+	it("prepares a Codex container-boundary Session without Connection when the Agent is currently unconfigured", async () => {
+		const f = fixture();
+		const policy = {
+			...f.options.policy,
+			codexContainerBoundaryEnabled: true,
+			connectionConsumerSnapshotsByAgent: {},
+			connectionInstallationRevisionsByAgent: {},
+		};
+		const receive = createProductionSessionSandboxReceiverV1(
+			{
+				...f.options,
+				policy,
+				connectionUnconfiguredCurrent: async (agentId) => agentId === "agent-a",
+			},
+			{ serviceToken: sessionSandboxDeploymentTokenFixture },
+		);
+		await receive(
+			{
+				...f.claim,
+				policy: {
+					...f.claim.policy,
+					resourceConfigurationHash:
+						workloadResourceConfigurationHashV1(policy),
+				},
+			},
+			new AbortController().signal,
+		);
+		const pod = await f.client.read<V1Pod>("Pod", f.claim.sandbox.resourceName);
+		expect(
+			pod?.metadata?.annotations?.[runtimeConnectionConsumerAnnotation],
+		).toBeUndefined();
+		expect(pod?.spec?.volumes?.map((volume) => volume.name)).not.toContain(
+			"connection-consumer",
+		);
+		const env = pod?.spec?.containers[0]?.env;
+		expect(env).toContainEqual({
+			name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+			value: "agent-a:conversation-a",
+		});
+		expect(
+			env?.filter(({ name }) => isRuntimeConnectionEnvironmentV1(name)),
+		).toEqual([]);
+	});
+
+	it.each<{
+		reason: string;
+		policy?: Partial<WorkloadRuntimeOptionsV1["policy"]>;
+		current?: WorkloadRuntimeOptionsV1["connectionUnconfiguredCurrent"];
+		code?: "unavailable";
+	}>([
+		{ reason: "no live association check is configured" },
+		{
+			reason: "the live check finds existing or historical association state",
+			current: async () => false,
+		},
+		{
+			reason: "the live association read fails",
+			current: async () => {
+				throw new Error("association read failed");
+			},
+			code: "unavailable",
+		},
+		{
+			reason: "the Agent snapshot is explicitly invalid",
+			policy: { connectionConsumerSnapshotsByAgent: { "agent-a": null } },
+			current: async () => true,
+		},
+		{
+			reason: "the Agent installation revision is explicitly invalid",
+			policy: { connectionInstallationRevisionsByAgent: { "agent-a": null } },
+			current: async () => true,
+		},
+		{
+			reason: "the shared snapshot is explicitly invalid",
+			policy: { connectionConsumerSnapshot: null },
+			current: async () => true,
+		},
+		{
+			reason: "OAuth publication is requested for the Agent",
+			policy: {
+				connectionInstallationOAuthPublicationsByAgent: { "agent-a": true },
+			},
+			current: async () => true,
+		},
+	])(
+		"rejects the ordinary Session before writes when $reason",
+		async ({ policy: overrides, current, code = "policy" }) => {
+			const f = fixture();
+			const policy = {
+				...f.options.policy,
+				codexContainerBoundaryEnabled: true,
+				connectionConsumerSnapshotsByAgent: {},
+				connectionInstallationRevisionsByAgent: {},
+				...overrides,
+			};
+			const receive = createProductionSessionSandboxReceiverV1(
+				{ ...f.options, policy, connectionUnconfiguredCurrent: current },
+				{ serviceToken: sessionSandboxDeploymentTokenFixture },
+			);
+			await expect(
+				receive(
+					{
+						...f.claim,
+						policy: {
+							...f.claim.policy,
+							resourceConfigurationHash:
+								workloadResourceConfigurationHashV1(policy),
+						},
+					},
+					new AbortController().signal,
+				),
+			).rejects.toMatchObject({ code });
+			expect(f.resources.size).toBe(0);
+		},
+	);
+
 	it("preserves the approved Connection snapshot through the production control resolver", async () => {
 		const f = fixture();
 		const signal = new AbortController().signal;
@@ -6455,9 +6572,10 @@ it("routes the original Session the production receiver rendered with the instal
 	const rejectedManual: {
 		policy?: Partial<WorkloadRuntimeOptionsV1["policy"]>;
 		current?: NonNullable<WorkloadRuntimeOptionsV1["connectionManualCurrent"]>;
+		unconfigured?: true;
 		receiver?: boolean;
 	}[] = [
-		{ current: async () => false },
+		{ current: async () => false, unconfigured: true },
 		{
 			current: async () => {
 				throw new Error("current source unavailable");
@@ -6482,6 +6600,8 @@ it("routes the original Session the production receiver rendered with the instal
 					...rejected.policy,
 				},
 				connectionManualCurrent: rejected.current ?? (async () => true),
+				connectionUnconfiguredCurrent: async () =>
+					rejected.unconfigured === true,
 			},
 			{
 				serviceToken: sessionSandboxDeploymentTokenFixture,

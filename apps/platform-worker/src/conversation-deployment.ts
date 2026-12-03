@@ -155,6 +155,26 @@ function approvedConnectionConsumerTarget(
 	};
 }
 
+function missingSessionConnectionSelection(
+	policy: WorkloadRuntimeOptionsV1["policy"],
+	agentId: string,
+) {
+	return (
+		policy.connectionConsumerSnapshot !== null &&
+		policy.connectionInstallationRevision !== null &&
+		runtimeConnectionUnconfiguredForAgentV1(
+			policy.connectionConsumerSnapshotsByAgent,
+			policy.connectionInstallationRevisionsByAgent,
+			agentId,
+			runtimeConnectionInstallationOAuthPublicationForAgentV1(
+				policy.connectionInstallationOAuthPublication,
+				policy.connectionInstallationOAuthPublicationsByAgent,
+				agentId,
+			),
+		)
+	);
+}
+
 async function currentManualEmptyConnection(
 	workload: Pick<
 		WorkloadRuntimeOptionsV1,
@@ -163,18 +183,7 @@ async function currentManualEmptyConnection(
 	agentId: string,
 ) {
 	return (
-		workload.policy.connectionConsumerSnapshot !== null &&
-		workload.policy.connectionInstallationRevision !== null &&
-		runtimeConnectionUnconfiguredForAgentV1(
-			workload.policy.connectionConsumerSnapshotsByAgent,
-			workload.policy.connectionInstallationRevisionsByAgent,
-			agentId,
-			runtimeConnectionInstallationOAuthPublicationForAgentV1(
-				workload.policy.connectionInstallationOAuthPublication,
-				workload.policy.connectionInstallationOAuthPublicationsByAgent,
-				agentId,
-			),
-		) &&
+		missingSessionConnectionSelection(workload.policy, agentId) &&
 		(await workload.connectionManualCurrent?.(agentId)) === true
 	);
 }
@@ -1795,18 +1804,39 @@ function createSessionSandboxAllocationResolverV1(
 			requireCurrentTemplateTrust,
 			retainedTextOnly,
 		);
-		if (
-			desiredState === "running" &&
-			requireCurrentTemplateTrust &&
-			resource.connectionInstallBootstrap !== undefined &&
-			(await currentManualEmptyConnection(workload, binding.agentId))
-		) {
-			// The manual empty receiver gets its own source at begin, never an automatic snapshot.
-			resource = {
-				...resource,
-				connectionConsumerSnapshot: undefined,
-				connectionInstallationRevision: undefined,
-			};
+		if (desiredState === "running" && requireCurrentTemplateTrust) {
+			let omitConnection = false;
+			if (resource.connectionInstallBootstrap) {
+				// The manual receiver gets its own source at begin.
+				omitConnection = await currentManualEmptyConnection(
+					workload,
+					binding.agentId,
+				);
+			} else if (
+				resource.runtime &&
+				!resource.runtime.custom &&
+				!resource.runtime.sessionExecutor &&
+				!resource.podController &&
+				!selectedProvisioning &&
+				missingSessionConnectionSelection(workload.policy, binding.agentId)
+			) {
+				// Ordinary Sessions need a current absence proof before omitting Connection.
+				try {
+					omitConnection =
+						(await workload.connectionUnconfiguredCurrent?.(
+							binding.agentId,
+						)) === true;
+				} catch {
+					throw new WorkloadKubernetesError("unavailable");
+				}
+			}
+			if (omitConnection) {
+				resource = {
+					...resource,
+					connectionConsumerSnapshot: undefined,
+					connectionInstallationRevision: undefined,
+				};
+			}
 		}
 		const material: SessionSandboxAllocationV1 =
 			await withConnectionManualPublicationV1(
