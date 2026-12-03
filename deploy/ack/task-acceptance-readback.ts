@@ -1,13 +1,19 @@
+import { workloadResourceNameV1 } from "../../apps/platform-worker/src/workload-resource-name.ts";
+
 type Options = {
 	origin: string;
 	credential: string;
 	ownerId: string;
+	application?: { id: string; credential: string };
 	signal?: AbortSignal;
 	request?: typeof fetch;
 };
 
 const isTaskId = (value: unknown): value is string =>
-	typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u.test(value);
+	typeof value === "string" &&
+	/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u.test(value);
+const isCredential = (value: unknown): value is string =>
+	typeof value === "string" && /^papi_[A-Za-z0-9_-]{43}$/u.test(value);
 const maxResponseBytes = 1024 * 1024;
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -19,11 +25,12 @@ function nonEmpty(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
 }
 
-/** Read the deployed API with the same personal credential used by Task acceptance. */
+/** Bind Owner reads to the human credential and Task reads to the submitting principal. */
 export function taskAcceptanceReadback({
 	origin,
 	credential,
 	ownerId,
+	application,
 	signal,
 	request = fetch,
 }: Options) {
@@ -31,13 +38,22 @@ export function taskAcceptanceReadback({
 	if (
 		endpoint?.protocol !== "https:" ||
 		endpoint.origin !== origin ||
-		typeof credential !== "string" ||
-		!/^papi_[A-Za-z0-9_-]{43}$/u.test(credential) ||
-		!nonEmpty(ownerId)
+		!isCredential(credential) ||
+		!nonEmpty(ownerId) ||
+		(application !== undefined &&
+			(!application ||
+				!isTaskId(application.id) ||
+				!isCredential(application.credential) ||
+				application.credential === credential))
 	)
 		throw new Error("TASK_ACCEPTANCE_READBACK_INPUT_INVALID");
 
-	async function read(path: string) {
+	const submitCredential = application?.credential ?? credential;
+	const principalKind = application ? "application" : "user";
+	const principalId = application?.id ?? ownerId;
+	const auditPrincipal = { principalKind, principalId };
+
+	async function read(path: string, material: string) {
 		const timeout = AbortSignal.timeout(25_000);
 		const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		try {
@@ -48,7 +64,7 @@ export function taskAcceptanceReadback({
 				cache: "no-store",
 				credentials: "omit",
 				signal: bounded,
-				headers: { authorization: `Bearer ${credential}` },
+				headers: { authorization: `Bearer ${material}` },
 			});
 			if (response.status !== 200) {
 				void response.body?.cancel().catch(() => undefined);
@@ -80,28 +96,58 @@ export function taskAcceptanceReadback({
 		}
 	}
 
-	async function ownsAgent(agentId: string): Promise<boolean> {
-		if (!isTaskId(agentId)) return false;
-		const identity = await read("/api/v2/me/api-identity");
+	async function verifyOwner(): Promise<boolean> {
+		const identity = await read("/api/v2/me/api-identity", credential);
 		const principal = object(identity?.principal);
-		if (
-			identity?.schemaVersion !== 1 ||
-			!nonEmpty(identity.credentialId) ||
-			principal?.kind !== "user" ||
-			principal.id !== ownerId
-		) return false;
+		return (
+			identity?.schemaVersion === 1 &&
+			nonEmpty(identity.credentialId) &&
+			principal?.kind === "user" &&
+			principal.id === ownerId
+		);
+	}
 
-		const agent = await read(`/api/v2/agents/${encodeURIComponent(agentId)}`);
+	async function ownsAgent(
+		agentId: string,
+		templateId?: string,
+	): Promise<boolean> {
+		if (!isTaskId(agentId) || !(await verifyOwner())) return false;
+		const agent = await read(
+			`/api/v2/agents/${encodeURIComponent(agentId)}`,
+			credential,
+		);
 		const owners = object(agent?.configuration)?.owners;
+		const source = object(agent?.source);
 		return (
 			agent?.schemaVersion === 2 &&
 			agent.agentId === agentId &&
+			(templateId === undefined ||
+				(source?.kind === "standard" && source.templateId === templateId)) &&
 			Array.isArray(owners) &&
 			owners.some((owner: unknown) => object(owner)?.userId === ownerId)
 		);
 	}
 
-	async function completedByOwner(
+	async function verifyBusinessPrincipal(agentId?: string): Promise<boolean> {
+		if (agentId !== undefined && !isTaskId(agentId)) return false;
+		if (agentId === undefined && !application) return verifyOwner();
+		// Scoped audit validates the exact requested principal against the bearer.
+		// Supplying an Agent also requires its current use grant, even on an empty page.
+		const filters = new URLSearchParams({
+			...auditPrincipal,
+			...(agentId !== undefined ? { agentId } : {}),
+			action: "task.authorization.accepted",
+			limit: "1",
+		});
+		const page = await read(`/api/v1/audit?${filters}`, submitCredential);
+		return (
+			Array.isArray(page?.items) &&
+			page.items.length <= 1 &&
+			(page.nextCursor === null || nonEmpty(page.nextCursor))
+		);
+	}
+
+	async function completedBySubject(
 		agentId: string,
 		conversationId: string,
 		executionId: string,
@@ -109,26 +155,32 @@ export function taskAcceptanceReadback({
 		if (![agentId, conversationId, executionId].every(isTaskId)) return false;
 		const task = await read(
 			`/api/v1/conversations/${encodeURIComponent(conversationId)}/tasks/${encodeURIComponent(executionId)}`,
+			submitCredential,
 		);
 		if (
 			task?.schemaVersion !== 1 ||
 			task.status !== "completed" ||
 			task.conversationId !== conversationId ||
 			task.executionId !== executionId
-		) return false;
+		)
+			return false;
 
 		const filters = new URLSearchParams({
 			agentId,
 			executionId,
 			action: "task.authorization.accepted",
 			result: "accepted",
-			principalKind: "user",
-			principalId: ownerId,
+			...auditPrincipal,
 			limit: "2",
 		});
-		const page = await read(`/api/v1/audit?${filters}`);
+		const page = await read(`/api/v1/audit?${filters}`, submitCredential);
 		// The scoped projection binds the unique original authorization to the Execution.
-		if (page?.nextCursor !== null || !Array.isArray(page.items) || page.items.length !== 1) return false;
+		if (
+			page?.nextCursor !== null ||
+			!Array.isArray(page.items) ||
+			page.items.length !== 1
+		)
+			return false;
 		const event = object(page.items[0]);
 		const originalPrincipal = object(event?.originalPrincipal);
 		const subject = object(event?.subject);
@@ -143,13 +195,94 @@ export function taskAcceptanceReadback({
 			event.executionId === executionId &&
 			subject?.kind === "execution" &&
 			subject.subjectId === executionId &&
-			actor?.kind === "user" &&
-			actor.actorId === ownerId &&
+			actor?.kind === principalKind &&
+			actor.actorId === principalId &&
 			nonEmpty(event.authorizationRecordId) &&
-			originalPrincipal?.kind === "user" &&
-			originalPrincipal.id === ownerId
+			originalPrincipal?.kind === principalKind &&
+			originalPrincipal.id === principalId
 		);
 	}
 
-	return { ownsAgent, completedByOwner };
+	return {
+		verifyOwner,
+		ownsAgent,
+		verifyBusinessPrincipal,
+		completedBySubject,
+		completedByOwner: application ? undefined : completedBySubject,
+	};
+}
+
+type AgentPod = {
+	metadata?: {
+		name?: string;
+		labels?: Record<string, string>;
+		deletionTimestamp?: string;
+		ownerReferences?: {
+			apiVersion?: string;
+			kind?: string;
+			controller?: boolean;
+			name?: string;
+			uid?: string;
+		}[];
+	};
+	spec?: {
+		serviceAccountName?: string;
+		containers?: { name: string; image?: string }[];
+	};
+	status?: {
+		phase?: string;
+		containerStatuses?: { name: string; imageID?: string; ready?: boolean }[];
+	};
+};
+
+/** Observe the current Agent workload before admitting a Task on the published template. */
+export function agentTemplateImageMatches(
+	pods: readonly AgentPod[],
+	agentId: string,
+	expectedImage: string,
+): boolean {
+	if (
+		!Array.isArray(pods) ||
+		!isTaskId(agentId) ||
+		typeof expectedImage !== "string" ||
+		!/^[^@\s]+@sha256:[a-f0-9]{64}$/u.test(expectedImage)
+	)
+		return false;
+	const workload = workloadResourceNameV1(agentId);
+	const active = pods.filter(
+		(pod: AgentPod) =>
+			!pod?.metadata?.deletionTimestamp &&
+			pod?.metadata?.labels?.["agent-infra.agora.io/agent"] === workload,
+	);
+	if (active.length !== 1) return false;
+	const pod: AgentPod = active[0];
+	const controllers = pod.metadata?.ownerReferences?.filter(
+		(owner) => owner.controller === true,
+	);
+	const owner = controllers?.[0];
+	const containers = pod.spec?.containers?.filter(
+		(container) => container.name === "agent",
+	);
+	const statuses = pod.status?.containerStatuses?.filter(
+		(container) => container.name === "agent",
+	);
+	const imageID = statuses?.[0]?.imageID?.replace(
+		/^[a-z][a-z0-9+.-]*:\/\//u,
+		"",
+	);
+	return (
+		pod.metadata?.name === `${workload}-0` &&
+		controllers?.length === 1 &&
+		owner?.apiVersion === "apps/v1" &&
+		owner.kind === "StatefulSet" &&
+		owner.name === workload &&
+		nonEmpty(owner.uid) &&
+		pod.spec?.serviceAccountName === workload &&
+		pod.status?.phase === "Running" &&
+		containers?.length === 1 &&
+		containers[0]?.image === expectedImage &&
+		statuses?.length === 1 &&
+		statuses[0]?.ready === true &&
+		(imageID === expectedImage || imageID === expectedImage.split("@")[1])
+	);
 }

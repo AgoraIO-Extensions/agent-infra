@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { taskAcceptanceReadback } from "../deploy/ack/task-acceptance-readback.ts";
+import {
+	agentTemplateImageMatches,
+	taskAcceptanceReadback,
+} from "../deploy/ack/task-acceptance-readback.ts";
 
 const origin = "https://preview.example.test";
 const credential = `papi_${"x".repeat(43)}`;
@@ -247,4 +250,156 @@ test("#5019 bounds JSON reads and fails closed without sending a credential to a
 		{ message: "TASK_ACCEPTANCE_READBACK_INPUT_INVALID" },
 	);
 	assert.equal(attempts, 0);
+});
+
+test("application identity and Task evidence use its own credential while human Owner uses PAPI", async () => {
+	const application = {
+		id: "acceptance-app",
+		credential: `papi_${"A".repeat(43)}`,
+	};
+	const calls = [];
+	const check = taskAcceptanceReadback({
+		origin,
+		credential,
+		ownerId,
+		application,
+		request: async (url, options) => {
+			const token = new Headers(options.headers).get("authorization");
+			calls.push([url, token]);
+			if (url.pathname === "/api/v2/me/api-identity")
+				return Response.json(identity);
+			if (url.pathname === "/api/v2/agents/agent-a")
+				return Response.json({
+					...agent,
+					source: { kind: "standard", templateId: "codex" },
+				});
+			if (url.pathname === taskPath) return Response.json(task);
+			if (url.pathname !== "/api/v1/audit")
+				throw new Error("unexpected endpoint");
+			if (!url.searchParams.has("executionId"))
+				return Response.json({ items: [], nextCursor: null });
+			return Response.json({
+				...page,
+				items: [
+					{
+						...accepted,
+						actor: { kind: "application", actorId: application.id },
+						originalPrincipal: { kind: "application", id: application.id },
+					},
+				],
+			});
+		},
+	});
+	assert.equal(await check.ownsAgent(agentId, "codex"), true);
+	assert.equal(await check.verifyBusinessPrincipal(agentId), true);
+	assert.equal(
+		await check.completedBySubject(agentId, conversationId, executionId),
+		true,
+	);
+	assert.deepEqual(
+		calls.map(([url, token]) => [url.pathname, token]),
+		[
+			["/api/v2/me/api-identity", `Bearer ${credential}`],
+			["/api/v2/agents/agent-a", `Bearer ${credential}`],
+			["/api/v1/audit", `Bearer ${application.credential}`],
+			[taskPath, `Bearer ${application.credential}`],
+			["/api/v1/audit", `Bearer ${application.credential}`],
+		],
+	);
+	assert.equal(calls[2][0].searchParams.get("principalKind"), "application");
+	assert.equal(calls[2][0].searchParams.get("principalId"), application.id);
+	assert.equal(calls[2][0].searchParams.get("agentId"), agentId);
+});
+
+test("an Agent must have exactly one ready owned Pod pinned to the deployed image digest", () => {
+	const workload = "agent-a51d7389ba2cb760d233154216317fce";
+	const digest = `sha256:${"a".repeat(64)}`;
+	const expected = `registry.example/agent-runtime-codex@${digest}`;
+	const pod = {
+		metadata: {
+			name: `${workload}-0`,
+			labels: { "agent-infra.agora.io/agent": workload },
+			ownerReferences: [
+				{
+					apiVersion: "apps/v1",
+					kind: "StatefulSet",
+					name: workload,
+					uid: "fixture-uid",
+					controller: true,
+				},
+			],
+		},
+		spec: {
+			serviceAccountName: workload,
+			containers: [{ name: "agent", image: expected }],
+		},
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{ name: "agent", ready: true, imageID: `containerd://${digest}` },
+			],
+		},
+	};
+	assert.equal(agentTemplateImageMatches([pod], agentId, expected), true);
+	assert.equal(agentTemplateImageMatches([pod], "other", expected), false);
+	assert.equal(agentTemplateImageMatches([pod, pod], agentId, expected), false);
+	const drifted = structuredClone(pod);
+	drifted.status.containerStatuses[0].imageID = `sha256:${"b".repeat(64)}`;
+	assert.equal(agentTemplateImageMatches([drifted], agentId, expected), false);
+	drifted.status.containerStatuses[0].imageID = digest;
+	drifted.metadata.ownerReferences[0].name += "-foreign";
+	assert.equal(agentTemplateImageMatches([drifted], agentId, expected), false);
+});
+
+test("application readback rejects a foreign original principal, actor, execution or current grant", async () => {
+	const application = {
+		id: "acceptance-app",
+		credential: `papi_${"A".repeat(43)}`,
+	};
+	const entry = {
+		...accepted,
+		actor: { kind: "application", actorId: application.id },
+		originalPrincipal: { kind: "application", id: application.id },
+	};
+	const fixtureFor = (record, grant = true) =>
+		taskAcceptanceReadback({
+			origin,
+			credential,
+			ownerId,
+			application,
+			request: async (url) => {
+				if (url.pathname === taskPath) return Response.json(task);
+				if (url.pathname !== "/api/v1/audit")
+					throw new Error("unexpected endpoint");
+				return grant
+					? Response.json({ items: [record], nextCursor: null })
+					: Response.json({}, { status: 403 });
+			},
+		});
+	for (const record of [
+		{ ...entry, originalPrincipal: { kind: "user", id: application.id } },
+		{ ...entry, actor: { kind: "application", actorId: "foreign-app" } },
+		{ ...entry, agentId: "foreign-agent" },
+		{ ...entry, executionId: "foreign-execution" },
+	])
+		assert.equal(
+			await fixtureFor(record).completedBySubject(
+				agentId,
+				conversationId,
+				executionId,
+			),
+			false,
+		);
+	assert.equal(
+		await fixtureFor(entry, false).verifyBusinessPrincipal(agentId),
+		false,
+	);
+	assert.equal(
+		await fixtureFor(entry, false).completedBySubject(
+			agentId,
+			conversationId,
+			executionId,
+		),
+		false,
+	);
 });
