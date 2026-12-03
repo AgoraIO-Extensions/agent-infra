@@ -162,9 +162,12 @@ async function snapshotHistory(beforeUpgrade = false) {
 		if (table === "agents")
 			record =
 				"to_jsonb(record) - 'maintenance_directory_id' - 'maintenance_activated_at'";
-		// 仅升级前的期望快照补新列默认值；升级后的实际值仍逐字段比较。
-		if (beforeUpgrade && table === "conversations")
-			record = `(${record}) || '{"personal_runtime_target":null,"wecom_content_closed":false}'::jsonb`;
+		const parameters: string[] = [];
+		// 仅升级前的期望快照补新列默认值及首条消息回填结果；升级后仍逐字段比较。
+		if (beforeUpgrade && table === "conversations") {
+			record = `(${record}) || jsonb_build_object('personal_runtime_target', null, 'wecom_content_closed', false, 'title', $1::text)`;
+			parameters.push(bodySentinel.slice(0, 30));
+		}
 		if (beforeUpgrade && table === "conversation_messages")
 			record = `(${record}) || '{"batch_position":null,"batch_attachments":null}'::jsonb`;
 		if (beforeUpgrade && table === "conversation_executions")
@@ -177,6 +180,7 @@ async function snapshotHistory(beforeUpgrade = false) {
 		snapshots.push(
 			await sql.unsafe(
 				`select (${record})::text as value from platform.${table} record order by (${record})::text`,
+				parameters,
 			),
 		);
 	}

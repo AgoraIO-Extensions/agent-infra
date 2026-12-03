@@ -847,8 +847,13 @@ describe("PostgreSQL Platform HTTP integration", () => {
 		expect(sentMessage.status).toBe(202);
 		const accepted = (await sentMessage.json()) as { executionId: string };
 
+		// 此旅程没有运行 Worker 就绪调谐，批准后的 Agent 仍在创建。验证拥有者的历史读取。
+		expect(
+			await database`select status, service_availability from platform.agent_applications
+			where agent_id = 'agent-run'`,
+		).toEqual([{ status: "creating", service_availability: null }]);
 		const conversationList = await app.request(
-			"/api/v1/agents/agent-run/conversations",
+			"/api/v1/agents/agent-run/conversations?includeReadOnly=true",
 			{ headers: requestHeaders("owner") },
 		);
 		expect(conversationList.status).toBe(200);

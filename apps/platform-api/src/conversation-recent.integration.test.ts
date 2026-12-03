@@ -17,6 +17,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
+import { seedSessionSandboxFixture } from "../../../packages/platform-store/src/session-sandbox.fixture.ts";
 import { createPlatformApp } from "./app.js";
 import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.js";
 import type { IdentityAdapter } from "./http/identity.js";
@@ -177,6 +178,7 @@ async function page(limit?: number, cursor?: string, actor = "owner") {
 	const result = await generated.listRecentPersonalConversationsV2({
 		client: client(actor),
 		query: {
+			includeReadOnly: true,
 			...(limit === undefined ? {} : { limit }),
 			...(cursor === undefined ? {} : { cursor }),
 		},
@@ -264,6 +266,30 @@ beforeEach(async () => {
 });
 
 describe("recent generated client → production assembly/HTTP/Core → PostgreSQL", () => {
+	it("omits legacy read-only rows by default before applying either Web list limit", async () => {
+		await seedConversation("z-ready", "a", "2026-09-05T00:00:00Z");
+		await seedSessionSandboxFixture(sql, "z-ready");
+		await seedConversation("a-legacy", "a", "2026-09-06T00:00:00Z");
+		for (const path of [recentPath, "/api/v1/agents/a/conversations"]) {
+			const list = async (suffix: string) => {
+				const response = await fetch(origin + path + "?limit=1" + suffix, {
+					headers: { Cookie: "fixture-session=owner" },
+				});
+				expect(response.status).toBe(200);
+				return RecentPersonalConversationPageV2Schema.parse(
+					await response.json(),
+				);
+			};
+			expect((await list("")).items.map((item) => item.conversationId)).toEqual(
+				["z-ready"],
+			);
+			expect(
+				(await list("&includeReadOnly=true")).items.map(
+					(item) => item.conversationId,
+				),
+			).toEqual(["a-legacy"]);
+		}
+	});
 	it("returns global top-N and traverses 132 rows with stable timestamp/ID ties and no per-Agent cap", async () => {
 		for (let index = 0; index < 132; index++) {
 			await seedConversation(
@@ -286,6 +312,7 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 						authorizationRevision: "current-directory",
 					},
 					limit: (limit ?? 50) + 1,
+					includeReadOnly: true,
 				});
 			expect(rows.map((row) => row.projection.conversationId)).toEqual(
 				expected.slice(0, (limit ?? 50) + 1).map((row) => row.id),
@@ -298,7 +325,7 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 			expect(result).not.toHaveProperty("unavailableAgentIds");
 			const core = await assembly.dependencies.conversation.recent?.list(
 				"owner",
-				limit === undefined ? {} : { limit },
+				{ limit, includeReadOnly: true },
 			);
 			expect(core?.items.map((item) => item.conversationId)).toEqual(
 				expected.slice(0, limit ?? 50).map((row) => row.id),
@@ -365,6 +392,7 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 					authorizationRevision: "now",
 				},
 				limit: 3,
+				includeReadOnly: true,
 			});
 		expect(rows.map((row) => row.position.updatedAt)).toEqual([
 			"2026-09-06T00:00:00.000900Z",
@@ -579,6 +607,7 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 					authorizationRevision: "current-directory",
 				},
 				limit: 51,
+				includeReadOnly: true,
 			});
 			expect(read.records.map((row) => row.projection.conversationId)).toEqual(
 				ordered,
@@ -676,13 +705,14 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 		}
 	});
 
-	it("keeps original multi-Execution history and exposes metadata without bodies or internal facts", async () => {
+	it("keeps multi-Execution history and projects the title without the remaining body or internal facts", async () => {
 		await seedConversation("history", "a", "2026-09-06T00:00:00.000000Z");
+		const title = "First conversation title item!";
 		for (const index of [1, 2]) {
 			await sql`insert into platform.conversation_executions (execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,delivery_fence,authorization_revision,created_at,updated_at)
         values (${`execution-${index}`},'history','a','owner','web',${`turn-${index}`},'completed',1,1,'old',now(),now())`;
 			await sql`insert into platform.conversation_messages (message_id,conversation_id,actor_id,role,text,execution_id,status,created_at,updated_at)
-        values (${`message-${index}`},'history','owner','user',${`private-body-${index}`},${`execution-${index}`},'submitted',now(),now())`;
+        values (${`message-${index}`},'history','owner','user',${index === 1 ? `${title} private-body-1` : "private-body-2"},${`execution-${index}`},'submitted',now(),now())`;
 			await sql`insert into platform.conversation_events
 				(event_id,conversation_id,execution_id,adapter_event_key,sequence,conversation_cursor,event_type,event_payload,event_digest,runtime_cursor,occurred_at,source)
 				values (${`event-${index}`},'history',${`execution-${index}`},${`adapter-${index}`},1,${index},'text.delta',
@@ -697,7 +727,7 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 		expect(JSON.stringify(result)).not.toMatch(
 			/private-body|execution-1|sourceConfiguration|imageDigest|ownerIds/,
 		);
-		expect(result.items[0]?.conversationId).toBe("history");
+		expect(result.items[0]).toMatchObject({ conversationId: "history", title });
 		expect(
 			await query.get({ actorId: "owner", channelId: "web" }, "history"),
 		).toEqual(before);

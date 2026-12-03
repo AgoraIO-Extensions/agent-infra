@@ -38053,6 +38053,13 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "includeReadOnly",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

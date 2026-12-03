@@ -78,7 +78,9 @@ test("a real completed Web task exposes feedback on its historical reply", async
 		});
 		await page.goto(`/chat/${fixture.agentId}/${task.conversationId}`);
 		await expect(
-			page.getByText("Synthetic feedback task", { exact: true }),
+			page
+				.getByRole("region", { name: "会话时间线" })
+				.getByText("Synthetic feedback task", { exact: true }),
 		).toBeVisible();
 		await page.getByRole("button", { name: /任务反馈/ }).click();
 		await page.getByRole("button", { name: "无用", exact: true }).click();

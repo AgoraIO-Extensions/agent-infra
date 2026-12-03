@@ -48,6 +48,7 @@ import {
 	ConversationConnectionNotice,
 	ConversationContextBar,
 } from "./conversation-context-bar.js";
+import { ConversationReadOnlyToggle } from "./conversation-history-item.js";
 import {
 	CreateConversationNotice,
 	NewConversationComposer,
@@ -262,6 +263,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 	const denied = denial !== undefined;
 	const [internalHistory, setInternalHistory] = useState(false);
 	const [recentOpen, setRecentOpen] = useState(false);
+	const [includeReadOnly, setIncludeReadOnly] = useState(false);
 	// 新会话页的 Connection 提示状态；已有会话由 ActiveConversation 按会话保存。
 	const [connectionNotice, setConnectionNotice] =
 		useState<ConnectionNoticeState>("needs-auth");
@@ -645,8 +647,13 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 					tabIndex={-1}
 					className="conversation-history-panel"
 				>
+					<ConversationReadOnlyToggle
+						checked={includeReadOnly}
+						onChange={setIncludeReadOnly}
+					/>
 					{showHistory ? (
 						<PersonalHistory
+							includeReadOnly={includeReadOnly}
 							agentId={agentId}
 							identityKey={identityKey}
 							current={conversationId}
@@ -655,6 +662,7 @@ function ConversationWorkspace(props: ConversationScreenProps) {
 						/>
 					) : (
 						<RecentConversationHistory
+							includeReadOnly={includeReadOnly}
 							agentId={agentId}
 							conversationId={conversationId}
 							identityKey={identityKey}

@@ -821,7 +821,31 @@ export interface ConversationModelSelectionFallbackWriteV1
 	};
 }
 
+export const conversationTitleRenamedActionV1 = "conversation.title.renamed";
+
+export interface ConversationTitleRenameCommandV1 {
+	readonly schemaVersion: 1;
+	readonly conversationId: string;
+	readonly title: string;
+	readonly idempotencyKey: string;
+	readonly requestId: string;
+	readonly traceId: string;
+}
+
+export type ConversationTitleRenameDecisionV1 =
+	| "accepted"
+	| "replayed"
+	| "conflict"
+	| "denied";
+
 export interface ConversationExecutionTransactionPortV1 {
+	executeTitleRename?(request: {
+		readonly command: ConversationTitleRenameCommandV1;
+		readonly authority: ConversationExecutionAuthorityV1;
+		readonly requestDigest: string;
+		readonly action: typeof conversationTitleRenamedActionV1;
+		readonly occurredAt: Date;
+	}): Promise<ConversationTitleRenameDecisionV1>;
 	requestMetadataRecovery(
 		request: {
 			readonly query: ConversationMetadataRecoveryQueryV1;
@@ -933,6 +957,9 @@ export interface ConversationExecutionTransactionPortV1 {
 }
 
 export interface ConversationExecutionUseCaseV1 {
+	renameTitle(
+		command: ConversationTitleRenameCommandV1,
+	): Promise<ConversationTitleRenameDecisionV1>;
 	requestMetadataRecovery(
 		query: ConversationMetadataRecoveryQueryV1,
 	): Promise<ConversationMetadataRecoveryResultV1>;

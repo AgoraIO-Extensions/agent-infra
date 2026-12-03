@@ -43,6 +43,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
+import { PostgresScopedPlatformAuditQueryV1 } from "./scoped-audit-query.ts";
 import { markSessionSandboxReadyFixture } from "./session-sandbox.fixture.ts";
 import {
 	insertTaskAuthorization,
@@ -297,6 +298,7 @@ const openPostgresConformanceHarness = async () => {
 				}
 			}
 		},
+		executeTitleRename: (request) => adapter.executeTitleRename(request),
 		executeRegeneration: (request, decide) =>
 			adapter.executeRegeneration(request, decide),
 		executeStop: (request, decide) => adapter.executeStop(request, decide),
@@ -341,6 +343,7 @@ const openPostgresConformanceHarness = async () => {
 			return decision;
 		},
 		regenerate: (command) => inner.regenerate(command),
+		renameTitle: (command) => inner.renameTitle(command),
 		selectModel: (command) => inner.selectModel(command),
 		stop: (command) => inner.stop(command),
 		withdraw: (command) => inner.withdraw(command),
@@ -3315,6 +3318,80 @@ it("guards supplied Conversation SQL after the original transaction aborts and r
 	expect(
 		await client`select id from platform.idempotency_records`,
 	).toHaveLength(0);
+});
+
+it("replays owner rename without overwriting a later title or duplicating observable audit", async () => {
+	await persistConformanceModelConfiguration(undefined, authority);
+	const id = "legacy-rename";
+	await client`insert into platform.conversations
+		(id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision)
+		values (${id}, ${authority.agentId}, ${authority.actorId}, 'web', 'unavailable', 1, ${authority.authorizationRevision})`;
+	const owner = createConversation();
+	const foreign = createConversation({ ...authority, actorId: "foreign-user" });
+	const audit = new PostgresScopedPlatformAuditQueryV1({ databaseUrl });
+	const rename = (title: string, key: string) => ({
+		schemaVersion: 1 as const,
+		conversationId: id,
+		title,
+		idempotencyKey: key,
+		requestId: key,
+		traceId: key,
+	});
+	try {
+		const first = rename("初始自定义标题", "rename-first");
+		const next = rename("较新的标题", "rename-next");
+		expect(await foreign.useCase.renameTitle(first)).toBe("denied");
+		expect(
+			(
+				await Promise.all([
+					owner.useCase.renameTitle(first),
+					owner.useCase.renameTitle(first),
+				])
+			).sort(),
+		).toEqual(["accepted", "replayed"]);
+		expect(await owner.useCase.renameTitle(next)).toBe("accepted");
+		expect(await owner.useCase.renameTitle(first)).toBe("replayed");
+		expect(
+			await owner.useCase.renameTitle({ ...first, title: "冲突标题" }),
+		).toBe("conflict");
+		expect(
+			await client`select title from platform.conversations where id = ${id}`,
+		).toEqual([{ title: next.title }]);
+		const events =
+			await client`select id, details from platform.audit_events where target_id = ${id} and action = 'conversation.title.renamed'`;
+		expect(events).toHaveLength(2);
+		for (const event of events) {
+			expect(event.details).toBeNull();
+			const record = await audit.getAudit(
+				{ kind: "administrator", administratorId: "platform-admin" },
+				event.id,
+				{ limit: 1, filters: {} },
+				{ requestId: "audit-request", traceId: "audit-trace" },
+			);
+			expect(record).toMatchObject({
+				action: "conversation.title.renamed",
+				conversationId: id,
+				result: "succeeded",
+				actor: { kind: "user", actorId: authority.actorId },
+				subject: { kind: "conversation", subjectId: id },
+			});
+			expect(JSON.stringify(record)).not.toContain(first.title);
+			expect(JSON.stringify(record)).not.toContain(next.title);
+		}
+		expect(
+			JSON.stringify(
+				await client`
+			select result from platform.idempotency_records where scope_id = ${id}
+		`,
+			),
+		).not.toContain(next.title);
+	} finally {
+		await Promise.all([
+			owner.transaction.close(),
+			foreign.transaction.close(),
+			audit.close(),
+		]);
+	}
 });
 
 it("reads legacy Session state under current authority without admitting commands or repairing its binding", async () => {

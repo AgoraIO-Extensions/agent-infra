@@ -655,7 +655,9 @@ for (const agentCollection of ["held", "unavailable"] as const) {
 					expect(await meta.textContent()).toBe(
 						await meta.locator("time").textContent(),
 					);
-			await expect(recent.getByText(/历史只读/)).toHaveCount(0);
+			await expect(
+				recent.locator(".workbench-recent-row").getByText(/历史只读/),
+			).toHaveCount(0);
 			await expect(
 				recent.getByRole("link", { name: /^查看历史(：|$)/ }),
 			).toHaveCount(0);
@@ -761,7 +763,7 @@ test("formal root route consumes fixture recent, opens the same Conversation and
 		fixture.requests
 			.filter((request) => request.path.endsWith("/recent"))
 			.map((request) => request.search),
-	).toEqual(["?limit=3"]);
+	).toEqual(["?limit=3&includeReadOnly=false"]);
 	expect(
 		fixture.requests.some(
 			(request) =>
@@ -802,7 +804,10 @@ test("formal root route consumes fixture recent, opens the same Conversation and
 				const query = new URLSearchParams(request.search);
 				return (
 					["3", "50"].includes(query.get("limit") ?? "") &&
-					[...query.keys()].every((key) => ["limit", "cursor"].includes(key))
+					query.get("includeReadOnly") === "false" &&
+					[...query.keys()].every((key) =>
+						["limit", "cursor", "includeReadOnly"].includes(key),
+					)
 				);
 			}),
 	).toBe(true);
@@ -2137,7 +2142,7 @@ test.describe("workbench design alignment", () => {
 				fixture.requests
 					.filter((request) => request.path.endsWith("/recent"))
 					.map((request) => request.search),
-			).toEqual(["?limit=3"]);
+			).toEqual(["?limit=3&includeReadOnly=false"]);
 			expect(fixture.unexpected).toEqual([]);
 		}
 		expect(Math.abs((heights[0] ?? 0) - (heights[1] ?? 0))).toBeLessThanOrEqual(

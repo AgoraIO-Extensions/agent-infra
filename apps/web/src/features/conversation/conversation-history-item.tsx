@@ -1,8 +1,26 @@
 import { Link } from "@tanstack/react-router";
-import type { MouseEvent } from "react";
+import { type MouseEvent, useId } from "react";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import { Timestamp } from "@/components/ui/timestamp";
 import { conversationDisplayTitle } from "./conversation-display-title.js";
+
+export function ConversationReadOnlyToggle({
+	checked,
+	onChange,
+}: {
+	checked: boolean;
+	onChange: (checked: boolean) => void;
+}) {
+	const id = useId();
+	return (
+		<div className="flex min-h-11 w-fit items-center gap-2 text-muted-foreground text-sm">
+			<Checkbox id={id} checked={checked} onCheckedChange={onChange} />
+			<Label htmlFor={id}>显示历史只读会话</Label>
+		</div>
+	);
+}
 
 /** 设计 .history-panel .section-head：h2「个人历史」+「只显示你的会话」+ 已加载条数 chip。 */
 export function ConversationHistoryHeading({

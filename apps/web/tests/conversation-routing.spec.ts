@@ -49,6 +49,7 @@ async function routingFixture(
 		recentFailureStatus,
 		owner = false,
 		nativeCapabilities,
+		modelName,
 	}: {
 		agentId?: string;
 		agentName?: string;
@@ -62,19 +63,29 @@ async function routingFixture(
 		owner?: boolean;
 		/** 开启原生命令目录，并让命令与 Skill 目录各返回这么多项。 */
 		nativeCapabilities?: number;
+		modelName?: string;
 	} = {},
 ) {
 	const requests: { method: string; path: string[]; search: string }[] = [];
 	const unexpected: string[] = [];
+	const base = pilotFakeScenariosV2.starting.response.body;
 	const agent = AgentProjectionV2Schema.parse({
-		...pilotFakeScenariosV2.starting.response.body,
+		...base,
 		agentId,
 		name: agentName,
 		managementStatus: stopped ? "stopped" : "available",
 		serviceAvailability: stopped ? null : "ready",
 		capabilities: {
-			...pilotFakeScenariosV2.starting.response.body.capabilities,
+			...base.capabilities,
 			nativeMetadata: nativeCapabilities !== undefined,
+		},
+		configuration: {
+			...base.configuration,
+			modelOptions: base.configuration.modelOptions.map((option) =>
+				modelName && option.optionId === base.configuration.defaultModelOptionId
+					? { ...option, displayName: modelName }
+					: option,
+			),
 		},
 	});
 	const ids = [conversationId, "conversation-second", "conversation-created"];
@@ -1507,6 +1518,9 @@ test("preserves native slash commands when the directory cannot be read", async 
 });
 
 for (const viewport of [
+	{ width: 1366, height: 480 },
+	{ width: 1366, height: 491 },
+	{ width: 1366, height: 499 },
 	{ width: 1366, height: 500 },
 	{ width: 820, height: 600 },
 	{ width: 390, height: 560 },
@@ -1550,6 +1564,35 @@ for (const viewport of [
 		expect(scroll.scrollers).toEqual(["会话时间线"]);
 		expect(scroll.workspaceOverflow).toBeLessThanOrEqual(0);
 		expect(scroll.maxHeight).toBe("none");
+		// D2-56：短视口各行之间保持 6px。极短视口的两条折叠条并排，位于标题和时间线之间。
+		const gaps = await page
+			.locator(".chat-thread")
+			.evaluate((thread, compact) => {
+				const rect = (selector: string) => {
+					const node = thread.querySelector(`:scope > ${selector}`);
+					if (!node) throw new Error(`Missing ${selector}`);
+					return node.getBoundingClientRect();
+				};
+				const context = rect(".chat-context");
+				const timeline = rect(".timeline");
+				const files = rect(".chat-files");
+				const composer = rect(".composer-zone");
+				if (compact) {
+					if (context.top !== files.top || context.right > files.left)
+						throw new Error("Expected the two disclosures in one row");
+					return [
+						context.top - rect(".conversation-title").bottom,
+						timeline.top - Math.max(context.bottom, files.bottom),
+						composer.top - timeline.bottom,
+					];
+				}
+				return [
+					timeline.top - context.bottom,
+					files.top - timeline.bottom,
+					composer.top - files.bottom,
+				];
+			}, viewport.height <= 420);
+		expect(gaps).toEqual([6, 6, 6]);
 		await expect(input).toBeInViewport({ ratio: 1 });
 		await expect(send).toBeInViewport({ ratio: 1 });
 		const before = await input.boundingBox();
@@ -1560,6 +1603,7 @@ for (const viewport of [
 		// 时间线至少放得下一条完整的单行消息。
 		const last = page.getByRole("article", { name: "受控员工的消息" }).last();
 		await last.scrollIntoViewIfNeeded();
+		await expect(last).toBeInViewport({ ratio: 1 });
 		await expect(last.locator(".chat-message-body")).toBeInViewport({
 			ratio: 1,
 		});
@@ -1569,6 +1613,159 @@ for (const viewport of [
 		expect(
 			await page.evaluate(() => document.documentElement.scrollHeight),
 		).toBeLessThanOrEqual(viewport.height);
+		expect(fixture.unexpected).toEqual([]);
+	});
+}
+
+const longModelName = "gpt-6.2-astra enterprise high-priority model";
+
+test("leaves room for pointer input with a long model name at 320 by 370", async ({
+	page,
+}, info) => {
+	test.skip(info.project.name !== "desktop", "The viewport runs once.");
+	await page.setViewportSize({ width: 320, height: 370 });
+	const fixture = await routingFixture(page, { modelName: longModelName });
+	await page.goto(canonical(fixture.agentId, fixture.conversationId));
+	await assertChat(page);
+	await expect(
+		page.getByRole("button", { name: `选择模型，当前 ${longModelName}` }),
+	).toBeInViewport({ ratio: 1 });
+	const input = page.getByLabel("消息", { exact: true });
+	await expect(input).toBeInViewport({ ratio: 1 });
+	const draft = "可见草稿";
+	const contentWidth = await input.evaluate((element) => {
+		const { paddingLeft, paddingRight } = getComputedStyle(element);
+		return (
+			element.clientWidth -
+			Number.parseFloat(paddingLeft) -
+			Number.parseFloat(paddingRight)
+		);
+	});
+	expect(contentWidth).toBeGreaterThanOrEqual(64);
+	await input.click({ position: { x: 24, y: 16 } });
+	await page.keyboard.type(draft);
+	await expect(input).toHaveValue(draft);
+	await expect(
+		page.getByRole("button", { name: "发送", exact: true }),
+	).toBeInViewport({ ratio: 1 });
+	expect(fixture.unexpected).toEqual([]);
+});
+
+for (const viewport of [
+	{ width: 320, height: 370 },
+	{ width: 1366, height: 499 },
+	{ width: 1366, height: 500 },
+	{ width: 390, height: 844 },
+	{ width: 1440, height: 900 },
+]) {
+	test(`keeps the title and selected Skill reachable at ${viewport.width} by ${viewport.height}`, async ({
+		page,
+	}, info) => {
+		test.skip(info.project.name !== "desktop", "The viewport list runs once.");
+		await page.setViewportSize(viewport);
+		const fixture = await routingFixture(page, {
+			nativeCapabilities: 4,
+			modelName: viewport.width === 320 ? longModelName : undefined,
+		});
+		const completed = history(fixture.conversationId, [
+			{
+				...event(1, fixture.conversationId),
+				schemaVersion: 1,
+				type: "execution.status",
+				payload: { status: "completed" },
+			},
+		]);
+		await page.route(
+			`**/api/v2/conversations/${fixture.conversationId}`,
+			(route) =>
+				route.fulfill({
+					json: {
+						...completed,
+						conversation: { ...completed.conversation, title: "受控会话标题" },
+					},
+				}),
+		);
+		await page.goto(canonical(fixture.agentId, fixture.conversationId));
+		await assertChat(page);
+		const title = page.locator(".conversation-title");
+		const context = page.getByRole("button", { name: /^会话上下文/ });
+		const timeline = page.getByRole("region", { name: "会话时间线" });
+		await expect(
+			title.getByRole("heading", { name: "受控会话标题" }),
+		).toBeVisible();
+		const titleBox = await title.boundingBox();
+		const contextBox = await context.boundingBox();
+		const timelineBox = await timeline.boundingBox();
+		if (!titleBox || !contextBox || !timelineBox)
+			throw new Error("Expected title, context and timeline");
+		expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(contextBox.y);
+		expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(timelineBox.y);
+
+		const rename = title.getByRole("button", { name: "重命名会话" });
+		await rename.click();
+		const dialog = page.getByRole("dialog", { name: "重命名会话" });
+		await expect(
+			dialog.getByRole("textbox", { name: "会话标题" }),
+		).toBeFocused();
+		await page.keyboard.press("Escape");
+		await expect(dialog).toHaveCount(0);
+		await expect(rename).toBeFocused();
+		await page.keyboard.press("Tab");
+		await expect(context).toBeFocused();
+		if (viewport.height <= 420) {
+			const files = page.getByRole("button", { name: /^会话文件/ });
+			for (const disclosure of [context, files]) {
+				await disclosure.press("Enter");
+				await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+				await disclosure.press("Space");
+				await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+			}
+		}
+
+		const input = page.getByLabel("消息", { exact: true });
+		await input.fill("/受控 Skill-1");
+		await expect(
+			page
+				.getByRole("listbox", { name: "命令与 Skill 搜索结果" })
+				.getByRole("option"),
+		).toHaveCount(1);
+		await page.keyboard.press("ArrowDown");
+		await page.keyboard.press("Enter");
+		await expect(page.locator(".capability-selection")).toBeVisible();
+		await expect(input).toBeFocused();
+		await expect(input).toBeEditable();
+		await expect(input).toBeInViewport({ ratio: 1 });
+		const send = page.getByRole("button", { name: "确认发送", exact: true });
+		await expect(send).toBeEnabled();
+		await expect(send).toBeInViewport({ ratio: 1 });
+		await page.keyboard.type("列出变更");
+		await expect(input).toHaveValue("列出变更");
+		await expect(input).toBeInViewport({ ratio: 1 });
+		await expect(send).toBeInViewport({ ratio: 1 });
+		expect(
+			await page.evaluate(() => ({
+				rootOverflow: document.documentElement.scrollHeight - innerHeight,
+				windowScroll: window.scrollY,
+			})),
+		).toEqual({ rootOverflow: 0, windowScroll: 0 });
+		expect(
+			await send.evaluate((button) => {
+				const { x, y, width, height } = button.getBoundingClientRect();
+				return button.contains(
+					document.elementFromPoint(x + width / 2, y + height / 2),
+				);
+			}),
+		).toBe(true);
+		const selectedTimeline = await timeline.boundingBox();
+		const composer = await page.locator("form.composer-zone").boundingBox();
+		if (!selectedTimeline || !composer)
+			throw new Error("Expected the timeline and selected composer");
+		expect(selectedTimeline.y + selectedTimeline.height).toBeLessThanOrEqual(
+			composer.y,
+		);
+		expect(fixture.requests.every((request) => request.method === "GET")).toBe(
+			true,
+		);
 		expect(fixture.unexpected).toEqual([]);
 	});
 }
@@ -2247,7 +2444,7 @@ for (const viewport of [
 		await page.goto(canonical(fixture.agentId, fixture.conversationId));
 		await assertChat(page);
 		await expect(page.locator(".chat-thread > .timeline")).toBeVisible();
-		// A2-05：页头→会话上下文（≤767px 12px、桌面 16px）、会话上下文→时间线 10px、
+		// A2-05：页头→会话标题（≤767px 12px、桌面 16px）、会话标题→会话上下文和上下文→时间线均为 10px，
 		// 时间线→会话文件 0、会话文件→输入框 18px。
 		const rhythm = await page.evaluate(() => {
 			const rect = (selector: string) => {
@@ -2256,12 +2453,14 @@ for (const viewport of [
 				return node.getBoundingClientRect();
 			};
 			const header = rect(".conversation-header");
+			const title = rect(".chat-thread > .conversation-title");
 			const context = rect(".chat-thread > .chat-context");
 			const timeline = rect(".chat-thread > .timeline");
 			const files = rect(".chat-thread > .chat-files");
 			const composer = rect(".chat-thread > form.composer-zone");
 			return {
-				headerToContext: context.top - header.bottom,
+				headerToTitle: title.top - header.bottom,
+				titleToContext: context.top - title.bottom,
 				contextToTimeline: timeline.top - context.bottom,
 				timelineToFiles: files.top - timeline.bottom,
 				filesToComposer: composer.top - files.bottom,
@@ -2272,8 +2471,9 @@ for (const viewport of [
 			contentType: "application/json",
 		});
 		expect(
-			Math.abs(rhythm.headerToContext - (mobile ? 12 : 16)),
+			Math.abs(rhythm.headerToTitle - (mobile ? 12 : 16)),
 		).toBeLessThanOrEqual(0.5);
+		expect(Math.abs(rhythm.titleToContext - 10)).toBeLessThanOrEqual(0.5);
 		expect(Math.abs(rhythm.contextToTimeline - 10)).toBeLessThanOrEqual(0.5);
 		expect(Math.abs(rhythm.timelineToFiles)).toBeLessThanOrEqual(0.5);
 		expect(Math.abs(rhythm.filesToComposer - 18)).toBeLessThanOrEqual(0.5);

@@ -27,11 +27,13 @@ export const recentPersonalConversationsPageLimit = 50;
 /** Identity, Web channel and global ordering are resolved by the producer. */
 export async function loadRecentPersonalConversationsPage({
 	cursor = null,
+	includeReadOnly,
 	signal,
 	client,
 	limit = recentPersonalConversationsPageLimit,
 }: {
 	cursor?: string | null;
+	includeReadOnly?: boolean;
 	signal: AbortSignal;
 	client?: Client;
 	/** 1–50 的整数；响应条数超过它视为无效响应。 */
@@ -49,7 +51,11 @@ export async function loadRecentPersonalConversationsPage({
 	try {
 		const result = await listRecentPersonalConversationsV2({
 			client,
-			query: { limit, ...(cursor === null ? {} : { cursor }) },
+			query: {
+				limit,
+				...(includeReadOnly === undefined ? {} : { includeReadOnly }),
+				...(cursor === null ? {} : { cursor }),
+			},
 			signal,
 			responseStyle: "fields",
 			throwOnError: false,

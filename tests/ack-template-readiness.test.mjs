@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import {
 	lstat,
 	mkdir,
@@ -12,6 +13,7 @@ import {
 	stat,
 	writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1675,6 +1677,25 @@ test("template preflight accepts only an explicit local forwarding port in its r
 		assert.throws(() => preflightLocalPort(value), /PREFLIGHT_PORT_INVALID/u);
 });
 
+async function availableFixtureForwardPort() {
+	const start = preflightLocalPort() - 35000;
+	for (let offset = 0; offset < 1000; offset++) {
+		const port = 35000 + ((start + offset) % 1000);
+		const server = createServer((socket) => socket.destroy());
+		server.listen(port, "127.0.0.1");
+		try {
+			await once(server, "listening");
+		} catch (error) {
+			if (error?.code !== "EADDRINUSE") throw error;
+			continue;
+		}
+		server.close();
+		await once(server, "close");
+		return String(port);
+	}
+	throw new Error("No loopback port available for the preflight fixture");
+}
+
 for (const scenario of [
 	"default-wait-failed",
 	"custom-wait-failed",
@@ -1773,7 +1794,13 @@ if(args.includes('port-forward')){
 		const result = spawnSync(process.execPath, [script, file], {
 			encoding: "utf8",
 			timeout: 15_000,
-			env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+			env: {
+				...process.env,
+				PATH: `${bin}:${process.env.PATH}`,
+				...(scenario === "ready-continues"
+					? { AGENT_INFRA_PREFLIGHT_PORT: await availableFixtureForwardPort() }
+					: {}),
+			},
 		});
 		assert.equal(result.status, 1);
 		assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);

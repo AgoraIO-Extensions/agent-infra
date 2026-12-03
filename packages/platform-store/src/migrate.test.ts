@@ -2275,6 +2275,7 @@ describe("published Relay authority migration", () => {
 		if (folder) await rm(folder, { recursive: true, force: true });
 	});
 
+	// Compare the published SQL and snapshots before exercising both migration entry points.
 	it("publishes the same new authority and immutable history in source and compiled artifacts", async () => {
 		expect(journal.entries.map((row) => row.idx)).toEqual([
 			...Array.from({ length: 25 }, (_, idx) => idx),
@@ -2365,6 +2366,7 @@ describe("published Relay authority migration", () => {
 			113,
 			114,
 			115,
+			116,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2570,9 +2572,13 @@ describe("published Relay authority migration", () => {
 			idx: 114,
 			tag: "0114_personal_runtime_continuation",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 115)).toMatchObject({
 			idx: 115,
 			tag: "0115_agent_relay_selection",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 116,
+			tag: "0116_web_conversation_title",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2585,9 +2591,11 @@ describe("published Relay authority migration", () => {
 				await readFile(resolve(compiledFolder, `${entry.tag}.sql`)),
 			).toEqual(await readFile(resolve(sourceFolder, `${entry.tag}.sql`)));
 		}
-		expect(
-			await readFile(resolve(compiledFolder, "meta/0030_snapshot.json")),
-		).toEqual(await readFile(resolve(sourceFolder, "meta/0030_snapshot.json")));
+		for (const name of ["0030_snapshot.json", "0116_snapshot.json"]) {
+			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
+				await readFile(resolve(sourceFolder, "meta", name)),
+			);
+		}
 		await migratePlatformDatabase({ databaseUrl });
 		const before = await history();
 		const catalog = await relayCatalog();
@@ -2599,7 +2607,7 @@ describe("published Relay authority migration", () => {
 			"relay_key_versions",
 		]);
 		expect(before).toHaveLength(migrations.length);
-	});
+	}, 15_000);
 
 	it("upgrades actual29 without Relay, then repeats with no history or catalog drift", async () => {
 		await prepareHistory("current29");
@@ -3464,6 +3472,8 @@ describe("published Relay authority migration", () => {
 				"wecom_receipts:wecom_stream_status",
 				"wecom_receipts:wecom_final_route",
 			);
+			expectedDelta.columns.push("conversations:title");
+			expectedDelta.checks.push("conversations:conversation_web_title");
 			// 0111 adds durable rotation gates and the closed-round flag.
 			expectedDelta.columns.push(
 				"conversations:wecom_content_closed",

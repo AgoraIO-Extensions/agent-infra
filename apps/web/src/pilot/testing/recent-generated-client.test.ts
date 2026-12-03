@@ -10,10 +10,12 @@ import type {
 } from "../generated-v2/types.gen.js";
 
 describe("recent personal conversation generated Client", () => {
-	it("exposes only limit/cursor and V1 metadata without path or body inputs", () => {
+	it("exposes pagination, the read-only filter, and V1 metadata without path or body inputs", () => {
 		expectTypeOf<
 			ListRecentPersonalConversationsV2Data["query"]
-		>().toEqualTypeOf<{ cursor?: string; limit?: number } | undefined>();
+		>().toEqualTypeOf<
+			{ cursor?: string; limit?: number; includeReadOnly?: boolean } | undefined
+		>();
 		expectTypeOf<
 			ListRecentPersonalConversationsV2Data["body"]
 		>().toEqualTypeOf<undefined>();

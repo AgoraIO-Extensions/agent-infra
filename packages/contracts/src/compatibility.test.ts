@@ -6272,8 +6272,10 @@ describe("contract compatibility command", () => {
 		for (const name of Object.keys(previous.components.schemas))
 			if (name.startsWith("File") && !fileLimitDeclarationSchemas.has(name))
 				delete previous.components.schemas[name];
-		delete previous.components.schemas.MessageCommandRequestV1.properties
-			.attachments;
+		const previousSchemas = previous.components.schemas;
+		previousSchemas.MessageCommandRequestV1 =
+			previousSchemas.MessageCommandRequestV1.anyOf[0];
+		delete previousSchemas.MessageCommandRequestV1.properties.attachments;
 		const directory = await mkdtemp(
 			resolve(tmpdir(), "agent-infra-files-compatibility-"),
 		);
@@ -6291,9 +6293,9 @@ describe("contract compatibility command", () => {
 			delete changedScope.components.schemas.FileAccessClaimsV1.properties
 				.actorId;
 			const changedLimit = structuredClone(current);
-			changedLimit.components.schemas.MessageCommandRequestV1.properties.attachments.maxItems = 64;
+			changedLimit.components.schemas.MessageCommandRequestV1.anyOf[0].properties.attachments.maxItems = 64;
 			const required = structuredClone(current);
-			required.components.schemas.MessageCommandRequestV1.required.push(
+			required.components.schemas.MessageCommandRequestV1.anyOf[0].required.push(
 				"attachments",
 			);
 			const oldOperation = structuredClone(current);

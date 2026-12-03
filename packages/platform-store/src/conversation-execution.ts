@@ -1901,6 +1901,72 @@ export class PostgresConversationExecutionTransactionV1
 		});
 	}
 
+	async executeTitleRename(
+		request: Parameters<
+			NonNullable<ConversationExecutionTransactionPortV1["executeTitleRename"]>
+		>[0],
+	) {
+		return this.#transaction(async (transaction) => {
+			const { command, occurredAt } = request;
+			const authority = parseAuthority(request.authority);
+			const [agent] = await transaction<{ authorization_revision: string }[]>`
+				select authorization_revision from platform.agents where id = ${authority.agentId} for share
+			`;
+			if (agent?.authorization_revision !== authority.authorizationRevision)
+				return "denied" as const;
+			const [conversation] = await transaction<{ id: string }[]>`
+				select id from platform.conversations where id = ${command.conversationId}
+					and agent_id = ${authority.agentId} and actor_id = ${authority.actorId}
+					and channel_id = 'web' and principal_type = 'user' for update
+			`;
+			if (!conversation) return "denied" as const;
+			const scope = {
+				scopeType: "conversation",
+				scopeId: conversation.id,
+				actorId: authority.actorId,
+				commandType: "title.rename",
+				key: command.idempotencyKey,
+			};
+			const existing = await readIdempotency(transaction, scope);
+			if (existing) {
+				if (existing.request_digest !== request.requestDigest)
+					return "conflict" as const;
+				if (
+					existing.status !== "completed" ||
+					parseModelSelectionResult(existing.result).conversationId !==
+						conversation.id
+				)
+					return unavailable();
+				return "replayed" as const;
+			}
+			const reservation = await reserveIdempotency(transaction, {
+				...scope,
+				requestDigest: request.requestDigest,
+				occurredAt,
+			});
+			if (!reservation) return unavailable();
+			await transaction`update platform.conversations set title = ${command.title} where id = ${conversation.id}`;
+			await transaction`
+				insert into platform.audit_events
+					(id, target_id, target_type, agent_id, actor_id, actor_type, outcome,
+					 action, trace_id, request_id, occurred_at)
+				values (${randomUUID()}, ${conversation.id}, 'conversation', ${authority.agentId},
+					${authority.actorId}, 'user', 'succeeded', ${request.action}, ${command.traceId},
+					${command.requestId}, ${occurredAt})
+			`;
+			await completeIdempotency(
+				transaction,
+				reservation,
+				{
+					schemaVersion: 1,
+					conversationId: conversation.id,
+				},
+				occurredAt,
+			);
+			return "accepted" as const;
+		});
+	}
+
 	async executeModelSelection(
 		request: ModelSelectionRequest,
 		decide: ModelSelectionDecide,
