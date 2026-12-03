@@ -298,6 +298,7 @@ const openPostgresConformanceHarness = async () => {
 				}
 			}
 		},
+		executeTitleRename: (request) => adapter.executeTitleRename(request),
 		executeRegeneration: (request, decide) =>
 			adapter.executeRegeneration(request, decide),
 		executeStop: (request, decide) => adapter.executeStop(request, decide),
@@ -342,6 +343,7 @@ const openPostgresConformanceHarness = async () => {
 			return decision;
 		},
 		regenerate: (command) => inner.regenerate(command),
+		renameTitle: (command) => inner.renameTitle(command),
 		selectModel: (command) => inner.selectModel(command),
 		stop: (command) => inner.stop(command),
 		withdraw: (command) => inner.withdraw(command),
