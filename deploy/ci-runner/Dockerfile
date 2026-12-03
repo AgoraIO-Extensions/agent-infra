@@ -1,6 +1,7 @@
 # CI runner for the ECI pool (scale set ack-eci in the deployment repository's agent-infra-runners).
 # The upstream runner plus Node.js 24 in the tool cache: actions/setup-node finds it there instead of
-# downloading it across the unreliable link from ECI to github.com.
+# downloading it across the unreliable link from ECI to github.com. It is CI infrastructure, not a
+# deployment image, so it lives outside deploy/images and is built by .github/workflows/ci-runner-image.yml.
 # ghcr.io/actions/actions-runner:2.338.2, linux/amd64 manifest.
 FROM ghcr.io/actions/actions-runner:2.338.2@sha256:4037925f16bd0626196684aff1853dabd242675c82efe08f0a2d376694738d19
 

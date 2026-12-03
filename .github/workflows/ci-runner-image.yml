@@ -1,13 +1,13 @@
 name: CI runner image
 run-name: ${{ github.event_name }} | ci-runner-image | ${{ github.sha }}
 
-# Builds the ECI CI runner image (deploy/images/ci-runner) on a hosted runner and pushes it by
+# Builds the ECI CI runner image (deploy/ci-runner) on a hosted runner and pushes it by
 # commit. The deployment repository pins the resulting digest in agent-infra-runners.
 on:
   push:
     branches: [main]
     paths:
-      - deploy/images/ci-runner/**
+      - deploy/ci-runner/**
       - .github/workflows/ci-runner-image.yml
   workflow_dispatch:
 
@@ -45,7 +45,7 @@ jobs:
           docker buildx build --platform linux/amd64 --provenance=false --push \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --metadata-file "$RUNNER_TEMP/metadata.json" \
-            --tag "$IMAGE:$GITHUB_SHA" deploy/images/ci-runner
+            --tag "$IMAGE:$GITHUB_SHA" deploy/ci-runner
           digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           node_version=$(docker run --rm --entrypoint bash "$IMAGE@$digest" -c '"$RUNNER_TOOL_CACHE"/node/*/x64/bin/node --version')
