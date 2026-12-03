@@ -47,9 +47,11 @@ import type {
 import {
 	ConversationExecutionError,
 	conversationAttachmentMergeMaxCountV1,
+	conversationTitleRenamedActionV1,
 } from "./conversation-execution-types.js";
 import {
 	digest,
+	idempotencyKeyPattern,
 	invalidInput,
 	isText,
 	nextCounter,
@@ -114,6 +116,7 @@ export {
 	type CreateConversationWritePlanV1,
 	conversationAttachmentMergeMaxCountV1,
 	conversationAttachmentMergeWindowMsV1,
+	conversationTitleRenamedActionV1,
 } from "./conversation-execution-types.js";
 export * from "./conversation-queue.js";
 
@@ -833,6 +836,62 @@ export function createConversationExecutionUseCaseV1(
 					error.code === "personal_relay_key_unavailable"
 				)
 					throw error;
+				return unavailable();
+			}
+		},
+		async renameTitle(input) {
+			const command = snapshotObject(input, [
+				"schemaVersion",
+				"conversationId",
+				"title",
+				"idempotencyKey",
+				"requestId",
+				"traceId",
+			]);
+			const title =
+				typeof command.title === "string" ? command.title.trim() : "";
+			if (
+				command.schemaVersion !== 1 ||
+				!isText(command.conversationId) ||
+				!title ||
+				!title.isWellFormed() ||
+				title.includes("\0") ||
+				[...title].length > 60 ||
+				typeof command.idempotencyKey !== "string" ||
+				!idempotencyKeyPattern.test(command.idempotencyKey) ||
+				!isText(command.requestId) ||
+				!isText(command.traceId)
+			)
+				return invalidInput();
+			const authority = await authorize(dependencies.authorization, {
+				schemaVersion: 1,
+				operation: "conversation.read",
+				conversationId: command.conversationId,
+			});
+			if (
+				!authority ||
+				authority.channelId !== "web" ||
+				(authority.taskBoundary &&
+					authority.taskBoundary.principal.kind !== "user")
+			)
+				return "denied";
+			try {
+				if (!dependencies.transaction.executeTitleRename) return unavailable();
+				return await dependencies.transaction.executeTitleRename({
+					command: {
+						schemaVersion: 1,
+						conversationId: command.conversationId,
+						title,
+						idempotencyKey: command.idempotencyKey,
+						requestId: command.requestId,
+						traceId: command.traceId,
+					},
+					authority,
+					requestDigest: digest({ title }),
+					action: conversationTitleRenamedActionV1,
+					occurredAt: safeNow(now),
+				});
+			} catch {
 				return unavailable();
 			}
 		},

@@ -4,6 +4,7 @@ import {
 	snapshotAgentManagementDataObject,
 	snapshotAgentManagementDenseArray,
 } from "./agent-management-input.js";
+import { conversationTitleRenamedActionV1 } from "./conversation-execution-types.js";
 import {
 	type ConversationOperationFactV2,
 	parseConversationOperationEventV2,
@@ -161,6 +162,7 @@ export const platformAuditQueryActionsV1 = [
 	"conversation.regeneration.accepted",
 	"conversation.stop.accepted",
 	"conversation.model_selection.updated",
+	conversationTitleRenamedActionV1,
 	"conversation.model_selection.fell_back",
 	"conversation.task.status",
 	"secret.decrypt",

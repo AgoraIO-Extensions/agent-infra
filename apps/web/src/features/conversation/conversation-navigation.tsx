@@ -32,19 +32,25 @@ import { useConversationHistory } from "./use-conversation-history.js";
 import type { ModelSelectionValue } from "./use-conversation-model-autosave.js";
 
 export function PersonalHistory({
+	includeReadOnly,
 	agentId,
 	identityKey,
 	current,
 	onSelect,
 	onDenied,
 }: {
+	includeReadOnly: boolean;
 	agentId: string;
 	identityKey: string;
 	current?: string;
 	onSelect: (conversationId: string | undefined) => void;
 	onDenied: () => void;
 }) {
-	const history = useConversationHistory({ agentId, identityKey });
+	const history = useConversationHistory({
+		agentId,
+		identityKey,
+		includeReadOnly,
+	});
 	useLayoutEffect(() => {
 		if (history.status === "denied") onDenied();
 	}, [history.status, onDenied]);

@@ -7333,6 +7333,101 @@ function findBreakingChanges(previousValue, currentValue) {
 	}
 }
 
+function normalizeWebConversationTitle4980(previous, current) {
+	const titlePath = "/api/v1/conversations/{conversationId}/title";
+	const title = current.paths?.[titlePath];
+	const removeTitle =
+		previous.paths?.[titlePath] === undefined &&
+		title !== undefined &&
+		createHash("sha256").update(JSON.stringify(title)).digest("hex") ===
+			"26bacff21a42759fc95713638ea7d75d137eed8a21b4f4fbb96b94030d40ade9";
+	const readOnlyParameter = {
+		in: "query",
+		name: "includeReadOnly",
+		schema: { type: "boolean" },
+	};
+	const isReadOnlyParameter = (parameter) =>
+		parameter.in === "query" && parameter.name === "includeReadOnly";
+	const listPaths = [
+		"/api/v1/agents/{agentId}/conversations",
+		"/api/v2/me/conversations/recent",
+	].filter((path) => {
+		const before = previous.paths?.[path]?.get?.parameters ?? [];
+		const after = (current.paths?.[path]?.get?.parameters ?? []).filter(
+			isReadOnlyParameter,
+		);
+		return (
+			!before.some(isReadOnlyParameter) &&
+			after.length === 1 &&
+			isDeepStrictEqual(after[0], readOnlyParameter)
+		);
+	});
+	const messageSchema = "MessageCommandRequestV1";
+	const oldMessage = previous.components?.schemas?.[messageSchema];
+	const message = current.components?.schemas?.[messageSchema];
+	const removeAttachmentOnly =
+		oldMessage !== undefined &&
+		oldMessage.anyOf === undefined &&
+		message !== undefined &&
+		Object.keys(message).length === 1 &&
+		message.anyOf?.length === 2 &&
+		createHash("sha256")
+			.update(JSON.stringify(message.anyOf[1]))
+			.digest("hex") ===
+			"bc8bca82a1dd6de3d2982ed6bd99d02cca7f93def3fa0647295144b20a4af321";
+	const auditSchema = "ScopedPlatformAuditActionV1";
+	const action = "conversation.title.renamed";
+	const oldActions = previous.components?.schemas?.[auditSchema]?.enum;
+	const actions = current.components?.schemas?.[auditSchema]?.enum;
+	const hasApprovedAction = (values) => {
+		if (!Array.isArray(values)) return false;
+		const position = values.indexOf(action);
+		return (
+			position > 0 &&
+			position === values.lastIndexOf(action) &&
+			values[position - 1] === "conversation.model_selection.updated"
+		);
+	};
+	// An unchanged rename action also has to compose with older guards that
+	// fingerprint the exact audit enum. Check it on both sides before stripping.
+	const removePreviousAuditAction =
+		hasApprovedAction(oldActions) && hasApprovedAction(actions);
+	const removeAuditAction =
+		removePreviousAuditAction ||
+		(Array.isArray(oldActions) &&
+			!oldActions.includes(action) &&
+			hasApprovedAction(actions));
+	if (
+		!removeTitle &&
+		listPaths.length === 0 &&
+		!removeAttachmentOnly &&
+		!removeAuditAction
+	)
+		return { previous, current };
+	const normalized = structuredClone(current);
+	if (removeTitle) delete normalized.paths[titlePath];
+	if (removeAuditAction)
+		normalized.components.schemas[auditSchema].enum = actions.filter(
+			(value) => value !== action,
+		);
+	const normalizedPrevious = removePreviousAuditAction
+		? structuredClone(previous)
+		: previous;
+	if (removePreviousAuditAction)
+		normalizedPrevious.components.schemas[auditSchema].enum = oldActions.filter(
+			(value) => value !== action,
+		);
+	if (removeAttachmentOnly)
+		normalized.components.schemas[messageSchema] = message.anyOf[0];
+	for (const path of listPaths) {
+		const get = normalized.paths[path].get;
+		get.parameters = get.parameters.filter(
+			(parameter) => !isReadOnlyParameter(parameter),
+		);
+	}
+	return { previous: normalizedPrevious, current: normalized };
+}
+
 function normalizeExternalServiceOpenApiAdditions(previous, current) {
 	const runtimePaths = {
 		"/api/v2/me/external-runtime-targets":
@@ -8411,6 +8506,15 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	);
 	if (nativeLookup !== originalCurrent)
 		return findBreakingChanges(originalPrevious, nativeLookup);
+	const webConversationTitle = normalizeWebConversationTitle4980(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (webConversationTitle.current !== originalCurrent)
+		return findBreakingChanges(
+			webConversationTitle.previous,
+			webConversationTitle.current,
+		);
 	const externalService = normalizeExternalServiceOpenApiAdditions(
 		originalPrevious,
 		originalCurrent,

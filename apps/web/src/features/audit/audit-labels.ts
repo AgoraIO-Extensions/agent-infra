@@ -106,6 +106,7 @@ export const auditActionLabels: Record<AuditRecord["action"], string> = {
 	"conversation.regeneration.accepted": "受理重新生成",
 	"conversation.stop.accepted": "受理停止请求",
 	"conversation.model_selection.updated": "切换模型选择",
+	"conversation.title.renamed": "重命名会话",
 	"conversation.model_selection.fell_back": "模型选择回退",
 	"conversation.task.status": "对话任务状态",
 	"secret.decrypt": "解密凭证",

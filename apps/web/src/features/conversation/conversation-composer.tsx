@@ -63,6 +63,7 @@ export type ConversationComposerProps = {
 	draftBusy?: boolean;
 	/** 普通消息与能力调用共同的发送前提（会话就绪、没有挂起命令、模型设置已保存等）。 */
 	submitReady: boolean;
+	hasAttachments?: boolean;
 	/** 能力调用额外要求没有进行中的回复。 */
 	invokeReady: boolean;
 	sendLabel: string;
@@ -99,6 +100,7 @@ export function ConversationComposer({
 	draftDisabled,
 	draftBusy = false,
 	submitReady,
+	hasAttachments = false,
 	invokeReady,
 	sendLabel,
 	capability,
@@ -143,13 +145,25 @@ export function ConversationComposer({
 	const composing = useRef(false);
 	const compact = useCompactComposer(form);
 	const { selected, catalog } = capability;
+	// 选中后输入框已有焦点。等选择卡与控制文件区渲染后，再在对话列内露出输入和发送。
+	useLayoutEffect(() => {
+		const composer = form.current;
+		if (!selected || !composer || document.activeElement !== textarea.current)
+			return;
+		const workspace = composer.closest<HTMLElement>(".chat-workspace");
+		if (!workspace || getComputedStyle(workspace).overflowY !== "auto") return;
+		const overflow =
+			composer.getBoundingClientRect().bottom -
+			workspace.getBoundingClientRect().bottom;
+		if (overflow > 0) workspace.scrollTop += overflow;
+	}, [selected, textarea]);
 	const skillSelected = selected?.kind === "skill";
 	// 已选控制文件必须全部上传完成才能提交；否则不得静默省略用户选择的文件。
 	const controlFilesReady =
 		!skillSelected || skillControlFiles?.ready !== false;
 	const canSubmit = selected
 		? submitReady && invokeReady && controlFilesReady
-		: submitReady && Boolean(draft.trim());
+		: submitReady && (Boolean(draft.trim()) || hasAttachments);
 	function submit() {
 		if (!canSubmit) return;
 		if (selected) {

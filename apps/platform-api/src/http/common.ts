@@ -281,7 +281,13 @@ export interface PageQuery {
 }
 
 export function parsePageQuery(request: Request, traceId: string): PageQuery {
-	const search = new URL(request.url).searchParams;
+	return parsePageSearchParams(new URL(request.url).searchParams, traceId);
+}
+
+export function parsePageSearchParams(
+	search: URLSearchParams,
+	traceId: string,
+): PageQuery {
 	if (
 		[...search.keys()].some((key) => key !== "cursor" && key !== "limit") ||
 		search.getAll("cursor").length > 1 ||

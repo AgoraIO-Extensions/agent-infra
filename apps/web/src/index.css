@@ -1477,7 +1477,7 @@ html {
 	white-space: nowrap;
 }
 .composer-setting-trigger .compact-thinking {
-	flex: none;
+	margin-inline-start: 5px;
 	color: var(--muted-foreground);
 	font-size: 12px;
 	white-space: nowrap;
@@ -2573,6 +2573,10 @@ html {
 		flex-wrap: nowrap;
 		margin-bottom: 8px;
 	}
+	/* 会话标题单独占一行，压缩页头下边距以保留时间线最小高度。 */
+	.chat-layout:has(.conversation-title) > .conversation-header {
+		margin-bottom: 6px;
+	}
 	.chat-layout .conversation-header .conversation-eyebrow,
 	.chat-layout .conversation-header .conversation-subtitle {
 		display: none;
@@ -2589,8 +2593,9 @@ html {
 	.chat-thread:not([hidden]) {
 		gap: 6px;
 	}
-	/* 浏览器卡、提示等额外内容在对话列内滚动，不撑出整页；对话视图本身恰好放下，不产生第二处滚动。 */
+	/* 额外内容在对话列内滚动；定位在这里的辅助标签也随对话列裁切，避免撑出整页。 */
 	.conversation-columns > .chat-workspace {
+		position: relative;
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		scroll-padding-block: 8px;
@@ -2598,6 +2603,27 @@ html {
 	.chat-thread .timeline {
 		min-height: 80px;
 		padding-block: 8px;
+	}
+	/* 输入框和工具栏共享一行，为输入文字保留空间，工具栏按控件宽度缩放。 */
+	.chat-thread:has(> .conversation-title) > .composer-zone {
+		display: grid;
+		grid-template-columns: minmax(6rem, 1fr) auto;
+		align-items: end;
+		& > :not([data-slot="textarea"], .composer-controls) {
+			grid-column: 1 / -1;
+		}
+		& > [data-slot="textarea"]:placeholder-shown {
+			white-space: nowrap;
+		}
+		&[data-compact="true"] {
+			& > .composer-controls {
+				padding-inline: 0;
+			}
+			/* 保存状态和重试旁的模型入口仍保留完整命中区。 */
+			& .composer-setting-trigger {
+				min-width: 44px;
+			}
+		}
 	}
 	/* 折叠条摘要保持一行：短视口省略「按需查看」提示，摘要内容与展开状态不变。 */
 	.chat-disclosure-hint {
@@ -2641,33 +2667,31 @@ html {
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 		grid-template-rows: auto minmax(0, 1fr);
 		column-gap: 6px;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> * {
-		grid-column: 1 / -1;
-		margin-top: 0;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> .chat-context {
-		grid-column: 1;
-		grid-row: 1;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> .chat-files {
-		grid-column: 2;
-		grid-row: 1;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> .timeline {
-		grid-row: 2;
+		&:has(> .conversation-title) {
+			grid-template-rows: auto auto minmax(80px, 1fr);
+			--chat-disclosure-row: 2;
+			--chat-timeline-row: 3;
+		}
+		& > * {
+			grid-column: 1 / -1;
+			margin-top: 0;
+		}
+		& > .conversation-title {
+			grid-row: 1;
+		}
+		& > .chat-context,
+		& > .chat-files {
+			grid-row: var(--chat-disclosure-row, 1);
+		}
+		& > .chat-context {
+			grid-column: 1;
+		}
+		& > .chat-files {
+			grid-column: 2;
+		}
+		& > .timeline {
+			grid-row: var(--chat-timeline-row, 2);
+		}
 	}
 	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files)
 		.chat-disclosure-detail {

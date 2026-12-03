@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { useState } from "react";
 import { useApplicationSession } from "../features/application-shell.js";
 import { useSessionRecheck } from "../features/session-recheck.js";
 import { useTemplateNameLookup } from "../features/template-display-name.js";
@@ -20,7 +21,9 @@ function WorkbenchRoute() {
 		identityKey,
 		administrator,
 	});
+	const [includeReadOnly, setIncludeReadOnly] = useState(false);
 	const recent = useRecentPersonalConversations({
+		includeReadOnly,
 		identityKey,
 		limit: workbenchRecentLimit,
 	});
@@ -36,6 +39,10 @@ function WorkbenchRoute() {
 				{...collections}
 				administrator={administrator}
 				recent={recent.state}
+				readOnlyHistory={{
+					checked: includeReadOnly,
+					onChange: setIncludeReadOnly,
+				}}
 				refreshing={
 					collections.refreshing || recent.isFetching || relogin.checking
 				}

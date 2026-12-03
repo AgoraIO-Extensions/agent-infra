@@ -1296,66 +1296,76 @@ describe("functional conversation screen", () => {
 		expect(await limits[0]?.text()).toBe("");
 	});
 
-	it("binds an available uploaded file to the submitted message", async () => {
-		const originalCrypto = globalThis.crypto;
-		vi.stubGlobal("crypto", {
-			...(originalCrypto ?? {}),
-			randomUUID: () => "upload-local-1",
-			subtle: { digest: async () => new ArrayBuffer(32) },
-		});
-		try {
-			const projection = fileProjection();
-			const { requests } = setup((request) => {
-				const path = new URL(request.url).pathname;
-				if (request.method === "POST" && path.endsWith("/files"))
-					return Response.json(projection, { status: 201 });
-				if (request.method === "POST" && path.endsWith("/files/file-1/access"))
-					return Response.json({
-						schemaVersion: 1,
-						accessId: "access-1",
-						file: projection,
-						path: "/api/v1/conversations/conversation-1/files/file-1/content",
-						grant: { format: "compact-jws", schemaVersion: 1, token: "grant" },
-						expiresAt: "2027-01-01T00:00:00Z",
-					});
-				if (request.method === "PUT" && path.endsWith("/content"))
-					return new Response(null, { status: 204 });
-				if (request.method === "POST" && path.endsWith("/complete"))
-					return Response.json(projection);
-				if (request.method === "POST" && path.endsWith("/messages"))
-					return receipt();
-				return undefined;
+	it.each(["Summarize this", ""])(
+		"submits an uploaded file with draft %j",
+		async (text) => {
+			const originalCrypto = globalThis.crypto;
+			vi.stubGlobal("crypto", {
+				...(originalCrypto ?? {}),
+				randomUUID: () => "upload-local-1",
+				subtle: { digest: async () => new ArrayBuffer(32) },
 			});
-			await composer();
-			openFiles();
-			fireEvent.change(await screen.findByLabelText("选择附件文件"), {
-				target: {
-					files: [new File(["hello"], "notes.txt", { type: "text/plain" })],
-				},
-			});
-			await screen.findByText("已上传");
-			expect(
-				screen.getByRole("button", { name: /^会话文件/ }).textContent,
-			).toContain("1 个文件 · 0 个待重试");
-			fireEvent.change(await composer(), {
-				target: { value: "Summarize this" },
-			});
-			fireEvent.click(screen.getByRole("button", { name: "发送" }));
-			await pendingReply();
-			const messageRequest = requests.find(
-				(request) =>
-					request.method === "POST" &&
-					new URL(request.url).pathname.endsWith("/messages"),
-			);
-			expect(await messageRequest?.json()).toEqual({
-				schemaVersion: 1,
-				text: "Summarize this",
-				attachments: ["file-1"],
-			});
-		} finally {
-			vi.stubGlobal("crypto", originalCrypto);
-		}
-	});
+			try {
+				const projection = fileProjection();
+				const { requests } = setup((request) => {
+					const path = new URL(request.url).pathname;
+					if (request.method === "POST" && path.endsWith("/files"))
+						return Response.json(projection, { status: 201 });
+					if (
+						request.method === "POST" &&
+						path.endsWith("/files/file-1/access")
+					)
+						return Response.json({
+							schemaVersion: 1,
+							accessId: "access-1",
+							file: projection,
+							path: "/api/v1/conversations/conversation-1/files/file-1/content",
+							grant: {
+								format: "compact-jws",
+								schemaVersion: 1,
+								token: "grant",
+							},
+							expiresAt: "2027-01-01T00:00:00Z",
+						});
+					if (request.method === "PUT" && path.endsWith("/content"))
+						return new Response(null, { status: 204 });
+					if (request.method === "POST" && path.endsWith("/complete"))
+						return Response.json(projection);
+					if (request.method === "POST" && path.endsWith("/messages"))
+						return receipt();
+					return undefined;
+				});
+				await composer();
+				openFiles();
+				fireEvent.change(await screen.findByLabelText("选择附件文件"), {
+					target: {
+						files: [new File(["hello"], "notes.txt", { type: "text/plain" })],
+					},
+				});
+				await screen.findByText("已上传");
+				expect(
+					screen.getByRole("button", { name: /^会话文件/ }).textContent,
+				).toContain("1 个文件 · 0 个待重试");
+				fireEvent.change(await composer(), {
+					target: { value: text },
+				});
+				fireEvent.click(screen.getByRole("button", { name: "发送" }));
+				await pendingReply();
+				const messageRequest = requests.find(
+					(request) =>
+						request.method === "POST" &&
+						new URL(request.url).pathname.endsWith("/messages"),
+				);
+				expect(await messageRequest?.json()).toEqual({
+					schemaVersion: 1,
+					text,
+					attachments: ["file-1"],
+				});
+			} finally {
+				vi.stubGlobal("crypto", originalCrypto);
+			}
+		},
+	);
 
 	it("downloads a result.file through a fresh read grant", async () => {
 		const resultEvent = PersistedConversationEventV2Schema.parse({
@@ -2787,6 +2797,64 @@ describe("functional conversation screen", () => {
 		expect(screen.queryByRole("button", { name: "刷新会话" })).toBeNull();
 		expect(within(header).getByRole("button", { name: "新会话" })).toBeTruthy();
 		expect(screen.queryByRole("button", { name: "新建会话" })).toBeNull();
+	});
+
+	it("hides read-only conversations until requested and updates a renamed title", async () => {
+		let title = "首条用户消息";
+		const keys: Array<string | null> = [];
+		setup(async (request) => {
+			const url = new URL(request.url);
+			if (
+				url.pathname === "/api/v1/conversations/conversation-1/title" &&
+				request.method === "PUT"
+			) {
+				const body = await request.json();
+				keys.push(request.headers.get("Idempotency-Key"));
+				if (keys.length === 1) return new Response(null, { status: 503 });
+				title = body.title;
+				return Response.json(body);
+			}
+			if (url.pathname === "/api/v2/conversations/conversation-1")
+				return Response.json({
+					...history(),
+					conversation: { ...history().conversation, title },
+				});
+			if (url.pathname === "/api/v2/me/conversations/recent")
+				return Response.json({
+					items: [
+						{ ...history().conversation, title },
+						...(url.searchParams.get("includeReadOnly") === "true"
+							? [
+									{
+										...history("conversation-2").conversation,
+										title: "仅供回看",
+										status: "unavailable",
+									},
+								]
+							: []),
+					],
+					nextCursor: null,
+				});
+		});
+		const list = await screen.findByRole("region", { name: "最近对话" });
+		await within(list).findByRole("link", { name: /首条用户消息/ });
+		expect(within(list).queryByRole("link", { name: /仅供回看/ })).toBeNull();
+		fireEvent.click(screen.getByRole("checkbox", { name: "显示历史只读会话" }));
+		await within(list).findByRole("link", { name: /仅供回看.*会话不可用/s });
+
+		fireEvent.click(await screen.findByRole("button", { name: "重命名会话" }));
+		const dialog = screen.getByRole("dialog", { name: "重命名会话" });
+		const input = within(dialog).getByRole("textbox", { name: "会话标题" });
+		fireEvent.change(input, { target: { value: "𠮷".repeat(61) } });
+		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+		await within(dialog).findByRole("alert");
+		expect(title).toBe("首条用户消息");
+		fireEvent.change(input, { target: { value: "验收讨论" } });
+		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+		await within(dialog).findByText("暂时无法重命名会话，请重试。");
+		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+		await within(list).findByRole("link", { name: /验收讨论/ });
+		expect(keys).toEqual([expect.any(String), keys[0]]);
 	});
 
 	it("labels personal history items with the shared time format and current marker", async () => {
