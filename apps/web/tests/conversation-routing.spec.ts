@@ -1621,6 +1621,7 @@ for (const viewport of [
 		const completed = history(fixture.conversationId, [
 			{
 				...event(1, fixture.conversationId),
+				schemaVersion: 1,
 				type: "execution.status",
 				payload: { status: "completed" },
 			},
