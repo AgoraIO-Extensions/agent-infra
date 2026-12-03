@@ -78,7 +78,7 @@ export function ConversationTitle({
 	}
 
 	return (
-		<div className="flex min-w-0 items-center justify-between gap-2">
+		<div className="conversation-title flex min-w-0 items-center justify-between gap-2">
 			<h2 className="min-w-0 truncate font-medium">
 				{conversationDisplayTitle(title)}
 			</h2>

@@ -2589,6 +2589,9 @@ html {
 	.chat-thread:not([hidden]) {
 		gap: 6px;
 	}
+	.chat-thread:not([hidden]):has(> .conversation-title) {
+		row-gap: 4px;
+	}
 	/* 浏览器卡、提示等额外内容在对话列内滚动，不撑出整页；对话视图本身恰好放下，不产生第二处滚动。 */
 	.conversation-columns > .chat-workspace {
 		overflow-y: auto;

@@ -2247,7 +2247,7 @@ for (const viewport of [
 		await page.goto(canonical(fixture.agentId, fixture.conversationId));
 		await assertChat(page);
 		await expect(page.locator(".chat-thread > .timeline")).toBeVisible();
-		// A2-05：页头→会话上下文（≤767px 12px、桌面 16px）、会话上下文→时间线 10px、
+		// A2-05：页头→会话标题（≤767px 12px、桌面 16px）、会话标题→会话上下文和上下文→时间线均为 10px，
 		// 时间线→会话文件 0、会话文件→输入框 18px。
 		const rhythm = await page.evaluate(() => {
 			const rect = (selector: string) => {
@@ -2256,12 +2256,14 @@ for (const viewport of [
 				return node.getBoundingClientRect();
 			};
 			const header = rect(".conversation-header");
+			const title = rect(".chat-thread > .conversation-title");
 			const context = rect(".chat-thread > .chat-context");
 			const timeline = rect(".chat-thread > .timeline");
 			const files = rect(".chat-thread > .chat-files");
 			const composer = rect(".chat-thread > form.composer-zone");
 			return {
-				headerToContext: context.top - header.bottom,
+				headerToTitle: title.top - header.bottom,
+				titleToContext: context.top - title.bottom,
 				contextToTimeline: timeline.top - context.bottom,
 				timelineToFiles: files.top - timeline.bottom,
 				filesToComposer: composer.top - files.bottom,
@@ -2272,8 +2274,9 @@ for (const viewport of [
 			contentType: "application/json",
 		});
 		expect(
-			Math.abs(rhythm.headerToContext - (mobile ? 12 : 16)),
+			Math.abs(rhythm.headerToTitle - (mobile ? 12 : 16)),
 		).toBeLessThanOrEqual(0.5);
+		expect(Math.abs(rhythm.titleToContext - 10)).toBeLessThanOrEqual(0.5);
 		expect(Math.abs(rhythm.contextToTimeline - 10)).toBeLessThanOrEqual(0.5);
 		expect(Math.abs(rhythm.timelineToFiles)).toBeLessThanOrEqual(0.5);
 		expect(Math.abs(rhythm.filesToComposer - 18)).toBeLessThanOrEqual(0.5);
