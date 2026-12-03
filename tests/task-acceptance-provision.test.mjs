@@ -282,3 +282,19 @@ test("p1 uses its human subject for the selected new Agent path and can recover 
 	);
 	assert.equal(posts.length, 1);
 });
+
+test("p1 does not certify an HTTP 200 replay as a new Agent", async () => {
+	const { request, posts } = fixture("bound", { kind: "user", id: ownerId });
+	const selected = {
+		...options,
+		bodies: { pi: bodies.pi },
+		previewRunKey: `accept-${"a".repeat(32)}`,
+		request,
+	};
+	assert.deepEqual(Object.keys(await provisionAcceptanceAgents(selected)), [
+		"pi",
+	]);
+	assert.deepEqual(await provisionAcceptanceAgents(selected), {});
+	assert.equal(posts.length, 2);
+	assert.deepEqual(posts[1], { ...posts[0], replayed: true });
+});

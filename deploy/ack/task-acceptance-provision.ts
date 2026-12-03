@@ -117,7 +117,12 @@ export async function provisionAcceptanceAgents({
 		);
 		// A failed create can leave the application's credential locked by the original request.
 		if (!creationBound) break;
-		if (result.pass) ready[templateId] = agentId;
+		// The p1 path requires evidence of an original creation.
+		if (
+			result.pass &&
+			(previewRunKey === undefined || result.results[0]?.status === 201)
+		)
+			ready[templateId] = agentId;
 	}
 	return ready;
 }
