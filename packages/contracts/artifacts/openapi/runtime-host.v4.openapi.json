@@ -4066,6 +4066,74 @@
         }
       }
     },
+    "/internal/runtime/v1/session-volume-usage": {
+      "get": {
+        "operationId": "readSessionVolumeUsageV1",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-agent-infra-session-pod-uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "schemaVersion": {
+                      "const": 1,
+                      "type": "number"
+                    },
+                    "usedBytes": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "usedInodes": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "usedBytes",
+                    "usedInodes"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Used blocks in bytes and used inodes for the bound Session PVC"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "404": {
+            "description": "Volume sampling is unavailable on this Runtime"
+          },
+          "409": {
+            "description": "The Pod UID does not match this Runtime"
+          },
+          "503": {
+            "description": "The filesystem sample is unavailable"
+          }
+        }
+      }
+    },
     "/internal/runtime/v2/executor-startup/read": {
       "post": {
         "operationId": "readExecutorStartupAdoptionV2",

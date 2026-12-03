@@ -371,9 +371,14 @@ export function createExecutorInstanceControlV2(options: {
 				await cleanup();
 			}
 		},
-		async retire() {
+		async retire(collectVolumeUsage?: () => Promise<() => void>) {
 			if (!state) return unavailable();
 			if (state.phase !== "closing") await mutate({ kind: "seal" });
+			// Network sampling must finish before reading any delete precondition.
+			let publishVolumeUsage =
+				state.resources.length > 0 && state.retirement.length === 0
+					? await collectVolumeUsage?.()
+					: undefined;
 			let pending = false;
 			let failure: unknown;
 			for (const resource of state.resources) {
@@ -415,6 +420,8 @@ export function createExecutorInstanceControlV2(options: {
 						callResult: "not-attempted",
 					};
 					await mutate({ kind: "retirement-progress", progress });
+					publishVolumeUsage?.();
+					publishVolumeUsage = undefined;
 					if (current) {
 						try {
 							await client.delete({

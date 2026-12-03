@@ -159,6 +159,9 @@ import {
 	runtimeNativeCommandRefusalReasonHeader,
 	SessionInstanceEvidenceV1Schema,
 	SessionInstanceReadRequestV1Schema,
+	SessionVolumeUsageV1Schema,
+	sessionVolumePodUidHeader,
+	sessionVolumeUsagePath,
 	WorkloadReadinessRequestV1Schema,
 	WorkloadReadinessResponseV1Schema,
 	WorkloadReadinessV1SchemaDefinitions,
@@ -817,6 +820,29 @@ function buildArtifacts() {
 					SessionInstanceEvidenceV1Schema,
 					"application/json",
 				),
+			},
+			[sessionVolumeUsagePath]: {
+				get: {
+					operationId: "readSessionVolumeUsageV1",
+					requestParams: {
+						header: z.object({ [sessionVolumePodUidHeader]: z.string() }),
+					},
+					responses: {
+						200: {
+							description:
+								"Used blocks in bytes and used inodes for the bound Session PVC",
+							content: {
+								"application/json": { schema: SessionVolumeUsageV1Schema },
+							},
+						},
+						401: runtimeErrorResponses[401],
+						404: {
+							description: "Volume sampling is unavailable on this Runtime",
+						},
+						409: { description: "The Pod UID does not match this Runtime" },
+						503: { description: "The filesystem sample is unavailable" },
+					},
+				},
 			},
 			"/internal/runtime/v2/executor-startup/read": {
 				post: postOperation(

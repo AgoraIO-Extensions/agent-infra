@@ -105,6 +105,7 @@ export const operationalMetricOperations = [
 	"sandbox.reconcile.prepare",
 	"sandbox.reconcile.drain",
 	"workspace.snapshot.materialize",
+	"workspace.volume.sample",
 	"sse.open",
 	"sse.ended",
 ] as const;
@@ -127,6 +128,16 @@ export type OperationalCode = (typeof operationalCodes)[number];
 export interface OperationalEvent {
 	readonly nativeAdmission?: unknown;
 	readonly modelTransport?: unknown;
+	readonly volumeUsage?: {
+		readonly source: "statfs";
+		readonly namespace: string;
+		readonly stopReason: "idle_reclaim" | "stop" | "upgrade";
+		readonly sampledAt: number;
+		readonly sessionAgeMs?: number;
+		readonly templateId?: string;
+		readonly usedBytes?: number;
+		readonly usedInodes?: number;
+	};
 	readonly stage: OperationalStage;
 	readonly outcome: OperationalOutcome;
 	readonly durationMs?: number;
@@ -285,6 +296,12 @@ const operationalFailureSteps = new Set([
 	"runtime.startup",
 	"runtime.configuration",
 	"workspace.materialization",
+	"workspace.volume.source_unapproved",
+	"workspace.volume.source_unverified",
+	"workspace.volume.runtime_unavailable",
+	"workspace.volume.statfs_unavailable",
+	"workspace.volume.response_invalid",
+	"workspace.volume.timeout",
 	// Session Sandbox 准备认领读回记录的 Pod 已不存在（#3985）。
 	"sandbox.pod_lost",
 	"runtime.execution",
@@ -388,6 +405,60 @@ function safeId(value: unknown) {
 	return typeof value === "string" && identifier.test(value)
 		? value
 		: undefined;
+}
+
+function projectVolumeUsage(event: OperationalEvent) {
+	const input = event.volumeUsage;
+	if (
+		!input ||
+		event.stage !== "workload" ||
+		event.operationRef !== "workspace.volume.sample"
+	)
+		return undefined;
+	const {
+		source,
+		namespace,
+		stopReason,
+		sampledAt,
+		sessionAgeMs,
+		templateId,
+		usedBytes,
+		usedInodes,
+	} = input;
+	if (
+		source !== "statfs" ||
+		!safeOperationRef(namespace) ||
+		!(
+			stopReason === "idle_reclaim" ||
+			stopReason === "stop" ||
+			stopReason === "upgrade"
+		) ||
+		!Number.isSafeInteger(sampledAt) ||
+		sampledAt < 0 ||
+		(sessionAgeMs !== undefined &&
+			(!Number.isSafeInteger(sessionAgeMs) || sessionAgeMs < 0))
+	)
+		return undefined;
+	const counts =
+		event.outcome === "completed" &&
+		typeof usedBytes === "number" &&
+		Number.isSafeInteger(usedBytes) &&
+		usedBytes >= 0 &&
+		typeof usedInodes === "number" &&
+		Number.isSafeInteger(usedInodes) &&
+		usedInodes >= 0
+			? { usedBytes, usedInodes }
+			: undefined;
+	if (event.outcome === "completed" && !counts) return undefined;
+	return {
+		source,
+		namespace,
+		stopReason,
+		sampledAt,
+		...(sessionAgeMs === undefined ? {} : { sessionAgeMs }),
+		...(safeOperationRef(templateId) ? { templateId } : {}),
+		...counts,
+	};
 }
 
 function safeOperationRef(value: string | undefined) {
@@ -639,6 +710,32 @@ export function startObservability(options: ObservabilityOptions) {
 		unit: "ms",
 		description: "Observed platform stage duration",
 	});
+	const volumeBytes = meter?.createHistogram(
+		"agent_platform_session_volume_used_bytes",
+		{
+			unit: "By",
+			description: "Session PVC bytes used at compute stop",
+			advice: {
+				explicitBucketBoundaries: [
+					0, 4096, 65536, 1048576, 16777216, 268435456, 1073741824, 4294967296,
+					17179869184, 68719476736,
+				],
+			},
+		},
+	);
+	const volumeInodes = meter?.createHistogram(
+		"agent_platform_session_volume_used_inodes",
+		{
+			unit: "{inode}",
+			description: "Session PVC inodes used at compute stop",
+			advice: {
+				explicitBucketBoundaries: [
+					0, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576,
+				],
+			},
+		},
+	);
+
 	const tokens = meter?.createCounter("agent_platform_model_tokens_total", {
 		unit: "{token}",
 		description: "First committed observations of known model token fields",
@@ -749,6 +846,11 @@ export function startObservability(options: ObservabilityOptions) {
 					traceParent,
 					browserCategory,
 				} = event;
+				const volumeUsage = projectVolumeUsage(event);
+				if (event.volumeUsage !== undefined && !volumeUsage) {
+					invalidRecords++;
+					return;
+				}
 				const eventTraceParent = traceParent ?? traceParentStorage.getStore();
 				const safeIdentityFailure =
 					stage === "http"
@@ -892,6 +994,14 @@ export function startObservability(options: ObservabilityOptions) {
 						: {}),
 					...(browserCategory === undefined ? {} : { browserCategory }),
 				};
+				if (
+					volumeUsage?.usedBytes !== undefined &&
+					volumeUsage.usedInodes !== undefined
+				) {
+					const volumeLabels = { service, stopReason: volumeUsage.stopReason };
+					volumeBytes?.record(volumeUsage.usedBytes, volumeLabels);
+					volumeInodes?.record(volumeUsage.usedInodes, volumeLabels);
+				}
 				operations?.add(1, labels);
 				if (durationMs !== undefined) duration?.record(durationMs, labels);
 				const stageSpan = startSpan(`platform.${stage}`, {
@@ -906,8 +1016,9 @@ export function startObservability(options: ObservabilityOptions) {
 				// pino 的 base 已写入 service；日志记录不再重复写，否则每行 JSON 都有
 				// 两个 service 键（#2306）。指标标签与 span 属性仍带 service。
 				const { service: _baseField, ...fields } = details;
-				const logged =
-					durationMs === undefined
+				const logged = volumeUsage
+					? { ...fields, ...volumeUsage }
+					: durationMs === undefined
 						? fields
 						: { ...fields, durationMs: Math.round(durationMs) };
 				if (outcome === "failed" || outcome === "unknown")
