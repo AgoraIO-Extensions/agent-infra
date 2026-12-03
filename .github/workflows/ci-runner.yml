@@ -58,11 +58,12 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          # On ECI the critical path is about 15 minutes longer (contract tests run
-          # ~45 minutes on 2 CPUs against ~30 for hosted heavy validation), while a
-          # hosted run crosses the hosted queue about four times (classification,
-          # lanes, aggregation, PR Gate). Overflow once a hosted job has waited 3
-          # minutes, or when this repository alone fills GitHub Free's 20 hosted jobs.
+          # ECI runs contract tests as fast as hosted runners (~18 minutes on 4
+          # compute-optimized CPUs), but every job clones the repository across an
+          # unreliable link to github.com, while a hosted run crosses the hosted
+          # queue about four times (classification, lanes, aggregation, PR Gate).
+          # Overflow once a hosted job has waited 3 minutes, or when this repository
+          # alone fills GitHub Free's 20 hosted jobs.
           HOSTED_ACTIVE_LIMIT: "20"
           HOSTED_QUEUE_SECONDS: "180"
           ECI_QUEUE_SECONDS: "120"
