@@ -116,14 +116,17 @@ Files 复核确认，WAL 函数写入调用者提供的消息，权限限于该�
 [#4239](https://github.com/AgoraIO-Extensions/agent-infra/issues/4239) 跟踪，实施和回退见
 [Platform 数据库函数权限手册](PLATFORM-database-function-execute-hardening.md)。
 
-#### 已批准的连接例外
+#### 连接范围与专用 HBA
 
-2026-11-19T17:32Z 协调决定按同一原则接受两处额外 CONNECT。生产直连使用现有通用
-密码规则，临时角色可通过 PUBLIC 连接 `postgres` 和 `template1`。这两个库没有业务数据。
-Job 仍使用指向 Platform DB 的 URL，登录只在本次 Job 窗口内有效，并限制为两个连接。
-`template1` 是新库的默认模板。遗留对象及其对象级授权可能随模板复制，因此收尾时单独
-记录该库中的所有权和 ACL 依赖计数。后续的角色专用 HBA 规则由
-[#4239](https://github.com/AgoraIO-Extensions/agent-infra/issues/4239) 跟踪。
+`agent_infra_reclamation_ro` 只能连接 Platform DB。部署负责人在启用该角色登录前，
+将[专用 HBA 片段](../../deploy/ack/operator/session-workspace-reclamation-hba.conf)
+放在 PostgreSQL 的通用规则之前，并用新会话验证 `postgres`、`template1` 被拒绝，
+Platform DB 使用现有 SCRAM 认证。该规则只匹配 dry-run 角色，不改变其他角色的
+`PUBLIC CONNECT`。角色脚本、HBA 片段和本节必须作为同一变更复审。
+
+`template1` 是新库的默认模板。收尾时继续单独记录该库的所有权和 ACL 依赖计数。
+该连接范围变更由 [#4955](https://github.com/AgoraIO-Extensions/agent-infra/issues/4955)
+跟踪，实施和回退见 [Platform 数据库函数权限手册](PLATFORM-database-function-execute-hardening.md)。
 
 ### 候选清单的排除规则
 
