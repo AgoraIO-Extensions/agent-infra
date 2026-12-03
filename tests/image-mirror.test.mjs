@@ -910,6 +910,31 @@ test("classifies an exhausted source platform timeout", () => {
 	assert.equal(receipt.images[0].reason, "MIRROR_SOURCE_TIMEOUT");
 });
 
+test("copies from the same source after two copy timeouts", () => {
+	const digest = digestOf("manifest-of-web");
+	const source = `${ghcr}/web@${digest}`;
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	const attempts = [];
+	registry.copy = (reference, ...rest) => {
+		attempts.push(reference);
+		if (attempts.length < 3) throw new Error("MIRROR_SOURCE_TIMEOUT");
+		copy(reference, ...rest);
+	};
+	const receipt = mirrorImages(
+		{
+			schemaVersion: 1,
+			status: "planned",
+			images: [{ name: "web", digest, source }],
+		},
+		"registry.example/x",
+		registry,
+		() => 0,
+	);
+	assert.deepEqual(attempts, [source, source, source]);
+	assert.equal(receipt.images[0].status, "copied");
+});
+
 test("classifies one timed-out copy and continues the remaining images", () => {
 	const planned = ["web", "platform-api"].map((name) => ({
 		name,
@@ -966,6 +991,36 @@ test("stops starting images after the bounded mirror budget", () => {
 	);
 });
 
+test("stops retrying copy when the mirror budget is exhausted", () => {
+	const digest = digestOf("manifest-of-web");
+	const source = `${ghcr}/web@${digest}`;
+	const registry = fakeRegistry();
+	let elapsed = 0;
+	let attempts = 0;
+	const platform = registry.platform;
+	registry.platform = (reference) => {
+		elapsed = mirrorBudgetMs - 2 * mirrorCommandTimeoutMs;
+		return platform(reference);
+	};
+	registry.copy = () => {
+		attempts++;
+		elapsed += mirrorCommandTimeoutMs;
+		throw new Error("MIRROR_SOURCE_TIMEOUT");
+	};
+	const receipt = mirrorImages(
+		{
+			schemaVersion: 1,
+			status: "planned",
+			images: [{ name: "web", digest, source }],
+		},
+		"registry.example/x",
+		registry,
+		() => elapsed,
+	);
+	assert.equal(attempts, 2);
+	assert.equal(receipt.images[0].reason, "MIRROR_TOTAL_TIMEOUT");
+});
+
 test("fails when the registry holds different bytes for the digest", () => {
 	const digest = digestOf("manifest-of-platform-api");
 	const images = [
@@ -992,9 +1047,12 @@ test("reports a failed copy without stopping the remaining images", () => {
 	}));
 	const registry = fakeRegistry();
 	const copy = registry.copy;
+	let attempts = 0;
 	registry.copy = (source, ...rest) => {
-		if (source.includes("/web@"))
+		if (source.includes("/web@")) {
+			attempts++;
 			throw new Error("registry said: secret-token");
+		}
 		copy(source, ...rest);
 	};
 	const receipt = mirrorImages(
@@ -1003,6 +1061,7 @@ test("reports a failed copy without stopping the remaining images", () => {
 		registry,
 		() => 0,
 	);
+	assert.equal(attempts, 3);
 	assert.equal(receipt.status, "failed");
 	assert.deepEqual(
 		receipt.images.map((image) => [image.name, image.status, image.reason]),
@@ -1264,6 +1323,35 @@ test("falls back to the next source mirror and keeps mirrors out of the receipt"
 	);
 });
 
+test("falls back immediately after a deterministic copy failure", () => {
+	const digest = digestOf("manifest-of-web");
+	const source = `${ghcr}/web@${digest}`;
+	const fallback = "mirror.example/agent-infra";
+	for (const reason of ["MIRROR_SOURCE_DENIED", "MIRROR_DIGEST_MISMATCH"]) {
+		const registry = fakeRegistry();
+		const copy = registry.copy;
+		const attempts = [];
+		registry.copy = (reference, ...rest) => {
+			attempts.push(reference);
+			if (reference === source) throw new Error(reason);
+			copy(reference, ...rest);
+		};
+		const receipt = mirrorImages(
+			{
+				schemaVersion: 1,
+				status: "planned",
+				images: [{ name: "web", digest, source }],
+			},
+			"registry.example/x",
+			registry,
+			() => 0,
+			[ghcr, fallback],
+		);
+		assert.deepEqual(attempts, [source, `${fallback}/web@${digest}`]);
+		assert.equal(receipt.images[0].status, "copied");
+	}
+});
+
 test("rejects bytes a source mirror altered", () => {
 	const digest = digestOf("manifest-of-web");
 	const plan = {
@@ -1272,12 +1360,14 @@ test("rejects bytes a source mirror altered", () => {
 		sourceSha: sha,
 		images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
 	};
-	const receipt = mirrorImages(
-		plan,
-		"registry.example/x",
-		fakeRegistry({}, { copied: "tampered" }),
-		() => 0,
-		["mirror-a.example/agoraio-extensions/agent-infra"],
+	const registry = fakeRegistry({}, { copied: "tampered" });
+	const receipt = mirrorImages(plan, "registry.example/x", registry, () => 0, [
+		"mirror-a.example/agoraio-extensions/agent-infra",
+		ghcr,
+	]);
+	assert.equal(
+		registry.calls.filter(([operation]) => operation === "copy").length,
+		1,
 	);
 	assert.deepEqual(
 		receipt.images.map((image) => image.reason),
