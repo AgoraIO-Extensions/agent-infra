@@ -371,8 +371,10 @@ export function createExecutorInstanceControlV2(options: {
 				await cleanup();
 			}
 		},
-		async retire() {
+		async retire(beforeComputeDelete?: () => Promise<void>) {
 			if (!state) return unavailable();
+			let observe =
+				state.retirement.length === 0 ? beforeComputeDelete : undefined;
 			if (state.phase !== "closing") await mutate({ kind: "seal" });
 			let pending = false;
 			let failure: unknown;
@@ -415,6 +417,10 @@ export function createExecutorInstanceControlV2(options: {
 						callResult: "not-attempted",
 					};
 					await mutate({ kind: "retirement-progress", progress });
+					if (observe) {
+						await observe();
+						observe = undefined;
+					}
 					if (current) {
 						try {
 							await client.delete({

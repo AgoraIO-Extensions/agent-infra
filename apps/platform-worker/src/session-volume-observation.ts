@@ -11,10 +11,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import type { OperationalEvent } from "@agent-infra/observability";
-import type {
-	SessionSandboxObservationV1,
-	SessionSandboxResourceIdentityV1,
-} from "@agent-infra/platform-core";
+import type { SessionSandboxResourceIdentityV1 } from "@agent-infra/platform-core";
 import { boundedResponseText } from "./runtime-host-client.js";
 import type { SessionSandboxAllocationV1 } from "./session-workload-adapter.js";
 
@@ -24,7 +21,7 @@ export async function observeSessionVolumeUsageV1(input: {
 	readonly modelProjection: unknown;
 	readonly sessionCreatedAt?: number;
 	readonly stopReason: "idle_reclaim" | "stop" | "upgrade";
-	readonly observeSource: () => Promise<SessionSandboxObservationV1>;
+	readonly verifySource: () => Promise<boolean>;
 	readonly record: (event: OperationalEvent) => void;
 	readonly fetch: typeof fetch;
 	readonly signal: AbortSignal;
@@ -49,16 +46,8 @@ export async function observeSessionVolumeUsageV1(input: {
 		if (!runtime.custom && input.modelProjection != null)
 			templateId = validateRuntimeModelProjectionV4(input.modelProjection)
 				.standardTemplateBinding.templateId;
-		const live = await input.observeSource();
+		if (!(await input.verifySource())) return;
 		signal.throwIfAborted();
-		if (
-			live.status !== "observed" ||
-			!live.resources.some((r) => r.kind === "Pod" && r.uid === pod.uid) ||
-			!live.resources.some(
-				(r) => r.kind === "PersistentVolumeClaim" && r.uid === pvc.uid,
-			)
-		)
-			return;
 		const base = `http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`;
 		failureStep = "workspace.volume.runtime_unavailable";
 		const token =

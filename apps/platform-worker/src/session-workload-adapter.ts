@@ -2215,6 +2215,59 @@ function podSecurityContextMatches(
 	);
 }
 
+function volumeSourcePodMatches(
+	current: V1Pod,
+	expected: V1Pod,
+	allocation: SessionSandboxAllocationV1,
+) {
+	const live = current.spec?.containers.find(
+		(c) => c.name === sessionSandboxRuntimeContainerName,
+	);
+	const wanted = expected.spec?.containers.find(
+		(c) => c.name === sessionSandboxRuntimeContainerName,
+	);
+	if (
+		!live ||
+		!wanted ||
+		(current.spec?.shareProcessNamespace ?? false) !==
+			(expected.spec?.shareProcessNamespace ?? false) ||
+		stableJson(live.command ?? []) !== stableJson(wanted.command ?? []) ||
+		stableJson(live.args ?? []) !== stableJson(wanted.args ?? []) ||
+		stableJson(live.envFrom ?? []) !== stableJson(wanted.envFrom ?? [])
+	)
+		return false;
+	if (allocation.runtime?.custom) {
+		// The recorded Pod UID pins the immutable environment. Check only the
+		// additional same-Sandbox references, which carry no Secret values.
+		const expectedNames = new Set(wanted.env?.map((entry) => entry.name));
+		const references = (live.env ?? []).filter(
+			(entry) => !expectedNames.has(entry.name),
+		);
+		if (
+			references.length !== allocation.runtime.custom.secretRefs.length ||
+			new Set(references.map((entry) => entry.name)).size !==
+				references.length ||
+			references.some(
+				({ name, value, valueFrom }) =>
+					!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
+					name.startsWith("AGENT_INFRA_") ||
+					!!value ||
+					stableJson(valueFrom) !==
+						stableJson({
+							secretKeyRef: {
+								name: allocation.secretName,
+								key: name,
+								optional: false,
+							},
+						}),
+			)
+		)
+			return false;
+		wanted.env = [...(wanted.env ?? []), ...references];
+	}
+	return podSpecMatches(current, expected);
+}
+
 function podSpecMatches(current: KubernetesObject, expected: V1Pod) {
 	const acs = expected.metadata?.labels?.["alibabacloud.com/acs"] === "true";
 	const annotations = current.metadata?.annotations;
@@ -3745,6 +3798,83 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				resourceFence: allocation.resourceFence,
 			};
 		},
+		async verifyVolumeSource(
+			allocation: SessionSandboxAllocationV1,
+			previous: readonly SessionSandboxResourceIdentityV1[],
+		): Promise<boolean> {
+			if (
+				options.client.namespace !== allocation.namespace ||
+				!allocation.runtime
+			)
+				return false;
+			const [, expectedPVC, , expectedService, , expectedPod] =
+				sessionSandboxResourcesV1({ ...allocation, desiredState: "stopped" });
+			const [pvc, service, pod] = await Promise.all(
+				[expectedPVC, expectedService, expectedPod].map(async (expected) => {
+					const prior = previous.find(
+						(resource) => resource.kind === expected.kind,
+					);
+					if (
+						!prior?.uid ||
+						prior.name !== expected.metadata?.name ||
+						prior.namespace !== allocation.namespace
+					)
+						return null;
+					const live = await options.client.read(prior.kind, prior.name);
+					return live?.metadata?.uid === prior.uid &&
+						live.metadata.name === prior.name &&
+						live.metadata.namespace === prior.namespace &&
+						live.metadata.resourceVersion &&
+						!live.metadata.deletionTimestamp
+						? live
+						: null;
+				}),
+			);
+			if (
+				!pvc ||
+				!service ||
+				!pod ||
+				!owned(pvc, expectedPVC, allocation) ||
+				!owned(service, expectedService, allocation) ||
+				!resourceSpecMatches(pvc, expectedPVC) ||
+				!resourceSpecMatches(
+					withoutOAuthProvisioning(service, allocation),
+					withoutOAuthProvisioning(expectedService, allocation),
+				)
+			)
+				return false;
+			const priorController = previous.find(
+				(resource) => resource.kind === "Sandbox",
+			);
+			if (allocation.podController && !priorController) return false;
+			const controller = allocation.podController
+				? await coreBinding(
+						allocation,
+						sessionSandboxResourcesV1(allocation)[5],
+						previous,
+						false,
+					)
+				: undefined;
+			return (
+				owned(pod, expectedPod, allocation, controller) &&
+				(!controller ||
+					agentWorkloadPlacementShapeV1(
+						allocation.corePlacement,
+						(pod as V1Pod).spec,
+						true,
+					) === "placed") &&
+				volumeSourcePodMatches(
+					runtimeConnectionConsumerControlPodV1(
+						withoutOAuthProvisioning(pod as V1Pod, allocation),
+					),
+					runtimeConnectionConsumerControlPodV1(
+						withoutOAuthProvisioning(expectedPod, allocation),
+					),
+					allocation,
+				)
+			);
+		},
+
 		async observe(
 			allocation: SessionSandboxAllocationV1,
 			previous: readonly SessionSandboxResourceIdentityV1[] = [],

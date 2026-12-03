@@ -2030,7 +2030,9 @@ export function createProductionSessionSandboxReceiverV1(
 					executorStartupDeadline: sourceInstance.state.expiresAt,
 					executorInstance: sourceInstance.state,
 				};
-			const closeSourceInstance = async () => {
+			const closeSourceInstance = async (
+				beforeComputeDelete?: () => Promise<void>,
+			) => {
 				if (!sourceInstance) return;
 				if (sourceInstance.state.phase === "retired") {
 					if (
@@ -2055,7 +2057,7 @@ export function createProductionSessionSandboxReceiverV1(
 					allocation: sourceAllocation,
 					ledger: executorInstances,
 					signal,
-				}).retire();
+				}).retire(beforeComputeDelete);
 			};
 			const sourceResources = source.observation?.resources ?? [];
 			const beforeComputeDelete =
@@ -2072,12 +2074,25 @@ export function createProductionSessionSandboxReceiverV1(
 								: lifecycle.authority.targetDesiredState === "stopped"
 									? "stop"
 									: "upgrade",
-						observeSource: () =>
-							adapter.observe(sourceAllocation, sourceResources, "control"),
+						verifySource: async () =>
+							sourceDeployment.agentId === source.sandbox.agentId &&
+							sourceDeployment.imageDigest === source.policy?.imageDigest &&
+							sourceDeployment.workloadRevision ===
+								source.policy.workloadRevision &&
+							sourceDeployment.configRevision ===
+								source.policy.configurationRevision &&
+							adapter.verifyVolumeSource(sourceAllocation, sourceResources),
 						record: observeVolumeUsage,
 						fetch: workload.fetch ?? fetch,
 						signal,
 					}));
+			const executorRetiresCompute = !!sourceInstance?.state.resources.length;
+			const sampleAtExecutorRetirement = executorRetiresCompute
+				? beforeComputeDelete
+				: undefined;
+			const sampleAtCleanup = executorRetiresCompute
+				? undefined
+				: beforeComputeDelete;
 			if (lifecycle.stopReceipt) {
 				await closeSourceInstance();
 				return {
@@ -2207,7 +2222,7 @@ export function createProductionSessionSandboxReceiverV1(
 							return { status: "unknown" as const, resources: sourceResources };
 						if (!recordDeletionProgress)
 							throw new Error("Session Sandbox deletion CAS is unavailable");
-						await closeSourceInstance();
+						await closeSourceInstance(sampleAtExecutorRetirement);
 						const stopReceipt = await adapter.cleanup(
 							await allocationFor(
 								claim.sandbox,
@@ -2228,7 +2243,7 @@ export function createProductionSessionSandboxReceiverV1(
 								managementFence: lifecycle.authority.managementFence,
 								deletionProgress: lifecycle.deletionProgress,
 								recordDeletionProgress,
-								beforeComputeDelete,
+								beforeComputeDelete: sampleAtCleanup,
 								partialSource: true,
 							},
 						);
@@ -2355,7 +2370,7 @@ export function createProductionSessionSandboxReceiverV1(
 			);
 			if (!recordDeletionProgress)
 				throw new Error("Session Sandbox deletion CAS is unavailable");
-			await closeSourceInstance();
+			await closeSourceInstance(sampleAtExecutorRetirement);
 			const stopReceipt = await adapter.cleanup(allocation, sourceResources, {
 				sourceGeneration: source.sandbox.generation,
 				sourceResourceFence: source.resourceFence,
@@ -2364,7 +2379,7 @@ export function createProductionSessionSandboxReceiverV1(
 				managementFence: lifecycle.authority.managementFence,
 				deletionProgress: lifecycle.deletionProgress,
 				recordDeletionProgress,
-				beforeComputeDelete,
+				beforeComputeDelete: sampleAtCleanup,
 			});
 			signal.throwIfAborted();
 			return {
@@ -2425,8 +2440,7 @@ export function createProductionSessionSandboxReceiverV1(
 							sessionCreatedAt: claim.sessionCreatedAt,
 							modelProjection: claim.modelProjection,
 							stopReason: "stop",
-							observeSource: () =>
-								adapter.observe(running, previous, "control"),
+							verifySource: () => adapter.verifyVolumeSource(running, previous),
 							record: observeVolumeUsage,
 							fetch: workload.fetch ?? fetch,
 							signal,
