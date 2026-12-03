@@ -89,6 +89,14 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
     items: [{key: {{ required "automaticTemplatePublication requires secretRef.key" .Values.automaticTemplatePublication.secretRef.key | quote }}, path: publications.json}]
 {{- end }}
 
+{{- define "agentInfra.personalRelayKeyMetadataVolume" -}}
+- name: personal-relay-key-metadata
+  secret:
+    secretName: {{ .name | quote }}
+    defaultMode: 288
+    items: [{key: {{ .key | quote }}, path: metadata-read-key}]
+{{- end }}
+
 {{/* The active Helm release supplies the expected images independently of the retained browser receipt. */}}
 {{- define "agentInfra.addBrowserReleaseConfiguration" -}}
 {{- $files := .files -}}

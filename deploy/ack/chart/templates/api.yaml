@@ -204,6 +204,9 @@ spec:
             - {name: template-publication, mountPath: /var/run/agent-infra/template-publication, readOnly: true}
             {{- end }}
             - {name: api-configuration, mountPath: /app/deployment, readOnly: true}
+            {{- if .Values.personalRelayKeyMetadataSecretRef }}
+            - {name: personal-relay-key-metadata, mountPath: /var/run/agent-infra/personal-relay-key, readOnly: true}
+            {{- end }}
             {{- include "agentInfra.standardTemplateRegistryMount" . | nindent 12 }}
             {{- with $oidcClient }}
             - {name: oidc-client, mountPath: /var/run/agent-infra/oidc-client, readOnly: true}
@@ -273,6 +276,9 @@ spec:
             items: [{key: service-token, path: service-token}]
         {{- end }}
         - {name: api-configuration, secret: {secretName: {{ include "agentInfra.apiConfigurationSecret" . }}}}
+        {{- with .Values.personalRelayKeyMetadataSecretRef }}
+        {{- include "agentInfra.personalRelayKeyMetadataVolume" . | nindent 8 }}
+        {{- end }}
         {{- include "agentInfra.standardTemplateRegistryVolume" . | nindent 8 }}
         {{- with $oidcClient }}
         - name: oidc-client
