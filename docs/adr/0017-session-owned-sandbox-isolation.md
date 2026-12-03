@@ -7,11 +7,11 @@
 完整定义，Runtime 映射和验收由 [Runtime HLD](../architecture/HLD-agent-runtime-M1.md#6-数据归属与标识)消费。
 
 Agent 级 Pod/PVC 加目录或原生 thread 分离，不能提供跨 Runtime、同主体不同 Session 的完整
-进程、工作区和凭据隔离。采用每 Session 唯一 Sandbox，代价是每会话独立计算/存储资源及
-迁移成本；继续使用现有 Platform DB、Worker 与 RuntimeHost，不增加调度服务或 CRD。
+进程、工作区和凭据隔离。采用每 Session 唯一 Sandbox，代价是每会话独立计算和工作区及其迁移成本；继续使用现有 Platform DB、Worker 与 RuntimeHost，不增加调度服务或 CRD。
 新会话的有界预留实例遵循[工程 Spec §10.1.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#新会话预留实例)；
 其领取只发生一次，不能把已使用的运行实例或工作区交给另一会话。取舍见
 [ADR-0036](0036-bounded-session-sandbox-reserves.md)。
+工作区存储与 Sandbox 计算的拆分见 [ADR-0060](0060-checkpoint-session-workspaces.md)。
 自有 Web 的会话归属不改变，不能将其应用 Session 自动解释为 Platform Session。
 
 ## 历史边界
@@ -32,7 +32,7 @@ Agent 级 Pod/PVC 加目录或原生 thread 分离，不能提供跨 Runtime、�
 | 唯一交接 | 责任 |
 | --- | --- |
 | [#1250](https://github.com/AgoraIO-Extensions/agent-infra/issues/1250)，原 #482 | 在原会话/任务事务内持久分配、幂等、当前授权、原 outbox 和恢复绑定，不新建任务权威。 |
-| [#1251](https://github.com/AgoraIO-Extensions/agent-infra/issues/1251)，原 #504 | 消费持久分配，按 Sandbox 调谐实际 Pod、Service、身份、卷与路由；保留 Agent 管理语义和原资源 owner。 |
+| [#1251](https://github.com/AgoraIO-Extensions/agent-infra/issues/1251)，原 #504 | 消费持久分配，按 Sandbox 调谐实际 Pod、Service、身份、所选存储形态与路由；保留 Agent 管理语义和原资源 owner。 |
 | [#1252](https://github.com/AgoraIO-Extensions/agent-infra/issues/1252)，原 #508/#483/#192 | 版本化 Grant/Host/Driver 绑定及三入口消费；共享 Host 由 #508 串行接收，各 Driver 和 Web owner 保留原 AC。 |
 | [#1255](https://github.com/AgoraIO-Extensions/agent-infra/issues/1255) | 按 Sandbox 落实部署批准的出站策略与真实 CNI 正负验证，消费 Spec §13.5 配置，不改 Connection 授权。 |
 | [#1253](https://github.com/AgoraIO-Extensions/agent-infra/issues/1253)，原 #194 | 回读同版本真实资源、三入口、至少两个 Runtime 的正负与恢复证据；缺项保持未验收。 |

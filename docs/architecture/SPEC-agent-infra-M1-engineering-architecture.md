@@ -861,7 +861,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 开源实现只使用受维护 Kubernetes 版本中的 GA capability baseline：`apps/v1` StatefulSet、core/v1 Pod/Service/ServiceAccount/PVC/Secret、`networking.k8s.io/v1` NetworkPolicy，以及 `networking.k8s.io/v1` Ingress 或部署 Adapter 提供的等价受控路由。每个 release 记录经过 `kind` 和真实部署验证的版本矩阵；不为 Kubernetes 1.16、`networking.k8s.io/v1beta1` Ingress 或超出支持 skew 的客户端维护兼容分支。
 
 - 标准模板与 `platform-adapter` 的每个 Sandbox 对应独立的实际 Pod/Runtime；可使用副本为 0 或 1 的 StatefulSet 管理该 Pod，不再按 Agent 共享一个运行 Pod。
-- 每个 Sandbox 使用独立内部 Service、ServiceAccount、PVC、NetworkPolicy 和受控 Secret materialization，不与其他 Sandbox 共享可写工作区、进程命名空间、运行时 HOME/cwd 或凭据挂载。
+- 每个 Session Sandbox 使用独立内部 Service、ServiceAccount、NetworkPolicy 和受控 Secret materialization，不与其他 Sandbox 共享可写工作区、进程命名空间、运行时 HOME/cwd 或凭据挂载。
 - Agent 的管理状态控制其所属 Sandbox 的运行资格；实例是否就绪按各自绑定、健康、网络和 Runtime 探测决定，不能用一个实例的就绪代表全部会话。
 - 标准 Codex SDK 的 Agent 级 candidate Host 只提供健康和 signed readiness，不接收业务、原生命令或恢复请求。它沿用 Agent readiness binding，不伪造 Session scope，也不启动会话 Harness/companion；业务 Session 仍要求自己的签名 scope 和独立 companion。Agent 验证就绪只证明候选配置可装配，不能代替真实 Session 验收。
 - 在 Helm 为标准 Codex SDK 选择 Full Access 前，工作区须归已核实身份的 Session 独占，并满足部署批准的出网策略。Paseo 持久控制状态、控制 socket 和平台、模型、Connection 原始凭据仅对对应控制进程可见。执行端失联时停止接收新的原生调用，已可能受理的操作沿原身份核实。启用前须沿产品 RuntimeHost 和实际 Session 验证原生 Shell、原线程恢复与隔离，详见本节引用的 Runtime HLD。见 [Runtime HLD §2.1](HLD-agent-runtime-M1.md#21-m1-轻量运行模式)。
@@ -896,7 +896,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   身份、容器与安全字段仍精确校验。既有 Pod 不受创建
   策略影响。缓存准备不赋予产品 Worker 集群级权限，不改变会话、持久卷、凭据或 reserve 归属。
   发布计划及部署运维身份边界见[开发工作流 §10.1](SPEC-ai-native-development-workflow.md#101-ack-镜像缓存部署)。
-- 平台会话的个人记忆、工作区和原生 Session 数据保存在所属 Sandbox 的独立持久卷；Runtime 内的文件与进程防护继续有效，不能以 Pod 分离代替必要负向验证。
+- 平台会话的工作区独立归属于会话，存储形态见 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定)。Runtime 内的文件与进程防护继续有效，不能以 Pod 分离代替必要负向验证。
 
 Owner 不能修改 CPU、内存、副本数和存储规格。资源规格由平台按 Agent 类型选择预设 Profile，Web 审批页展示该配置；API 创建复用相同规格选择，不增加审批。
 
@@ -930,10 +930,17 @@ ownership、UID、Runtime/Workload 修订和租约/fence 必须绑定同一 Sand
 均拒绝接管；部分创建失败从原分配幂等恢复，不删除其他 Sandbox。只有实例身份、路由、健康、
 Runtime readiness 和出站策略全部符合当前期望时才能投递业务；healthz 成功不单独证明隔离。
 
-Session Sandbox 的必需实际资源为 Pod、Service、ServiceAccount、PVC、NetworkPolicy 和
-该 Sandbox 专属 Secret 六类。
-就绪回执须逐资源回读真实 UID、resourceVersion 与归属，绑定原 allocation、主体、渠道、
-租约、代次及当前 `resourceFence`；不能用资源名、期望清单或合成 receipt 代替实际对象。
+Session Sandbox 的必需实际资源为 Pod、Service、ServiceAccount、NetworkPolicy 和该 Sandbox
+专属 Secret。存储形态由 Store 随原 allocation 交付，依据受信部署批准与已验证模板选择，并在首次
+分配时固定。Pi 的 ECI 试点新会话按[会话工作区检查点](#会话工作区检查点)准备五类资源。Worker 不创建
+会话 PVC，Pod 不引用或挂载会话 PVC。已有 PVC 会话、未获准试点的标准模板及 custom `platform-adapter` 保持原形态，
+另核对专属 PVC，共六类资源。`self-managed` 保留原部署和 PVC 规则，不创建 Platform Session Sandbox。
+部署切换试点资格只影响新分配；重试、恢复和升级不能用当前默认值重选存储形态，也不能自动迁移旧卷。
+
+就绪回执须逐资源回读所选形态的真实 UID、resourceVersion 与归属，绑定原 allocation、主体、渠道、
+租约、代次及当前 `resourceFence`。PVC 形态须核对原卷与实际挂载；检查点形态须核对实际 Pod
+本地卷与无 PVC 挂载，并回读本次初始化和 Host 的恢复证据。资源名、期望清单或合成回执不能代替
+实际证据。
 StatefulSet 仅为可选 Pod 控制器，不是所有 Sandbox 就绪回执的必选资源；实际使用时，
 须同时核验其真实 UID/resourceVersion、owner 及与 Pod 的控制关系，不得忽略实际控制器。
 此可选性不改变 `self-managed` 部署、独立验证 Workload 及 §10.6 的既有 StatefulSet 规则。
@@ -976,25 +983,26 @@ Pod 通过 secretKeyRef 引用本 Sandbox 的 token 和适用的配置项；cust
 
 Driver/Host 装配、Agent/Worker 身份、端口、Grant key ID、公钥与 issuer 均由受信部署来源
 确定，Owner 输入不能覆盖平台保留字段；custom 镜像负责自己的模型装配，不借标准模板配置
-取得平台 Key。数据目录位于本 Sandbox PVC。安全上下文与 Agent 级 Workload 一致：UID/GID/fsGroup
+取得平台 Key。会话数据目录按所选存储形态装配。安全上下文与 Agent 级 Workload 一致：UID/GID/fsGroup
 1000、只读根文件系统且 `/tmp` 使用内存 emptyDir、去掉全部 capabilities、seccomp RuntimeDefault，
 且不注入其他 Service 的地址。任一字段或 Secret 内容漂移均判为 unknown 或 conflict，不原地
-修复。Secret 随计算资源按原 UID/resourceVersion 停止和回收，只保留 PVC；同名外部 Secret
-不被接管，恢复仍沿原 Sandbox/PVC 及既有授权流程，不改变历史归属。
+修复。Secret 随计算资源按原 UID/resourceVersion 停止和回收；同名外部 Secret 不被接管。
+恢复仍沿原 Sandbox、所选存储形态及既有授权流程，不改变历史归属。
 
 部署 token 轮换须沿现有 Agent 管理停止/重启意图进行：先关闭业务路由并确认原执行和停止
-屏障，再以原资源 UID/resourceVersion 回收 Pod 和 Secret；轮换后在同一 Sandbox/PVC 上重新
-准备专属 Secret 和 Pod，并取得新的逐资源就绪回执。轮换尚未完成时不继续发送新业务。
+屏障，再以原资源 UID/resourceVersion 回收 Pod 和 Secret；轮换后在同一 Sandbox 按原存储形态
+重新准备专属 Secret 和 Pod，并取得新的逐资源就绪回执。轮换尚未完成时不继续发送新业务。
 原执行或删除结果仍为 unknown 时保留占用，不能把 token 内容漂移当作自动替换资源的授权。
 drain 保留原 V4 投影、资源身份与删除 CAS 校验，但不重新要求原模板处于当前 prepare allowlist；
 模板撤销不得阻断已获管理授权的原资源回收。
 
-Pod 重建仍沿同一 Session、Sandbox、PVC 和原 allocation 恢复，先证明旧执行源不能双活，
-再在当前 `resourceFence` 下由原 Store CAS 接受新 Pod UID 与逐资源版本；不能凭 Pod 消失
+Pod 重建仍沿同一 Session、Sandbox、原 allocation 及存储形态恢复。PVC 形态只复用原卷；
+检查点形态在新 Pod 本地卷初始化恢复。先证明旧执行源不能双活，再在当前 `resourceFence` 下
+由原 Store CAS 接受新 Pod UID 与逐资源版本；不能凭 Pod 消失
 推断原 Turn 的副作用或终态。证据不足时保留原身份、占用和 `unknown`，不分配另一实例
 重放业务，也不绕过 Runtime HLD §7.3 的 generation tombstone 与 cancellation barrier。
 停止或删除按当前受控意图操作，以逐资源 UID/resourceVersion 为前置条件，并回读实际
-absence；未证实停止时仍保留占用。计算资源回收不删除原 PVC 或改变原执行未知结果。
+absence；未证实停止时仍保留占用。计算资源回收保留原 PVC 或已确认检查点，原执行的未知结果保持待核实。
 
 删除意图必须在原 `outbox.lifecycle` 中持久保存，并按每个非 PVC 资源记录
 `delete-requested`、`absent` 或 `unknown` 进度、唯一 delete-attempt、原 UID/resourceVersion、
@@ -1007,8 +1015,9 @@ DELETE，并分别记录实际 ACK、失败或 unknown。删除后即使响应�
 且不存在同名新 UID 或 fence 冲突时，才可作为该资源的 removed 证据；否则保持 `unknown` 并沿原
 intent 重试。每次 progress 写回必须重新取得并校验当前 outbox lease、delivery fence 和 CAS/claim
 版本；lease 换手、stale context、同名新 UID 或 fence 变化时拒绝旧写入并沿原意图重新认领。
-只有全部计算、路由和身份对象均有上述 removed 证据、保留 PVC 仍按原 UID/resourceVersion
-核实、且原执行和停止屏障满足时，才能生成完整 `stopReceipt`；部分成功、失败或未知都保留原
+只有全部计算、路由和身份对象均有上述 removed 证据，且原执行和停止屏障满足时，才能生成
+完整 `stopReceipt`。PVC 形态另核实保留卷的原 UID/resourceVersion；检查点形态记录原会话
+最后确认的检查点序号。空闲回收还须回读本次回收前保存的确认或符合条件的超限到期记录。部分成功、失败或未知仍保留原
 占用和可恢复意图，不得以永久 `unknown` 结束收敛。
 
 业务、控制、readiness 与执行文件授权分别在既有用途内绑定目标 Sandbox；Host 校验服务身份、
@@ -1032,8 +1041,8 @@ Sandbox 身份、ServiceAccount、通用出网或网络可达均不授予 Connec
 | 触发 | 必须保持的边界 |
 | --- | --- |
 | Session 关闭 | 先拒绝新命令、关闭业务路由，再沿原执行停止/核实；确认无剩余副作用后回收计算资源。平台历史和合法持久数据按数据政策保留，不新增删除会话入口。 |
-| 空闲 Session Sandbox 回收 | 连续空闲达到部署配置的时长（默认 30 分钟），且所有执行均已终态、不存在 `active`、`waiting` 或 `unknown` 执行时，沿现有管理排空路径回收 Pod、Service、ServiceAccount、NetworkPolicy 和专属 Secret 等计算与路由资源，保留 Sandbox ID、PVC、工作区、历史和授权映射。是否回收只取决于该 Sandbox 自身，不要求所属 Agent 的 Workload 处于就绪，也不要求其 policy 仍是当前版本。下一条消息沿“会话准备中”，按 Agent 当前已验证部署重新准备同一 Sandbox；执行活跃、等待、待核实或停止屏障未确认时不回收。 |
-| Agent 停止、停用或升级 | 管理资格作用于所有所属 Sandbox；先阻止新投递，按各实例记录收敛在途任务与路由。升级只复用该 Sandbox 原持久卷，不能共享或交换会话卷；未知执行按恢复规则保持占用。新的已验证部署提交时，空闲 Sandbox 沿管理排空与重新准备路径升级，详见下文。 |
+| 空闲 Session Sandbox 回收 | 连续空闲达到部署配置的时长（默认 30 分钟），且所有执行均已终态、不存在 `active`、`waiting` 或 `unknown` 执行时，沿现有管理排空路径回收 Pod、Service、ServiceAccount、NetworkPolicy 和专属 Secret 等计算与路由资源，保留 Sandbox ID、原存储形态的持久数据、历史和授权映射。是否回收只取决于该 Sandbox 自身，不要求所属 Agent 的 Workload 处于就绪，也不要求其 policy 仍是当前版本。下一条消息沿“会话准备中”，按 Agent 当前已验证部署重新准备同一 Sandbox；执行活跃、等待、待核实或停止屏障未确认时不回收。 |
+| Agent 停止、停用或升级 | 管理资格作用于所有所属 Sandbox；先阻止新投递，按各实例记录收敛在途任务与路由。升级按原存储形态恢复本会话的持久数据，不能共享或交换会话工作区；未知执行按恢复规则保持占用。新的已验证部署提交时，空闲 Sandbox 沿管理排空与重新准备路径升级，详见下文。 |
 | 重启或恢复 | Sandbox ID、Session、原执行、Key 版本、持久映射及游标保持；新 Pod UID 须由原分配在当前 fence 下核实，不凭同名资源认定恢复。 |
 | 撤权 | 单凭证失效与主体/Agent 使用权撤销按 §9.2 区分；后者取消等待任务并持久停止活跃执行，阻止后续受控操作。历史读取仍需当前授权，控制恢复不向被撤权用户输出正文。 |
 | 并发或重试 | 同 Session 保持原串行准入；不同 Session 使用不同 Sandbox 并在获准容量内运行。原幂等结果、租约和 fence 防止重复资源及重复副作用，不新增调度权威。 |
@@ -1041,7 +1050,7 @@ Sandbox 身份、ServiceAccount、通用出网或网络可达均不授予 Connec
 | 跨主体/Session 访问 | 查询、订阅、文件、控制和 Runtime 投递均复核主体及完整对象绑定；同主体另一 Session 也不得直接访问本 Sandbox。拒绝不泄漏对象存在性。 |
 
 正常 prepare 的有限观察例外：当 claim purpose 为 `prepare`、期望状态为运行中、Sandbox 的
-generation/resourceFence 与 claim 一致、六类资源身份完整、最近一次持久观测为 `observed` 且没有
+generation/resourceFence 与 claim 一致、所选存储形态的必需资源身份完整、最近一次持久观测为 `observed` 且没有
 failureCode，并且 Session Pod 渲染的 Runtime 容器处于正常启动时，Worker 可以用当前
 generation/fence 绑定的 `conversation.sandbox.observed` 审计 occurred_at 作为持久锚，在最多 60 秒的
 内部观察窗口内将下一次正常观察安排为约 1 秒。正常启动指该容器的 waiting reason 精确为
@@ -1054,7 +1063,7 @@ fence、unknown 或恢复屏障。每次 claim 保留一次 apply 和一次完�
 
 新的已验证 Workload 状态提交时，同一事务按 Agent → 会话 → Sandbox 分配 → 调谐 outbox 的
 加锁顺序，为 policy 已过期的空闲 Sandbox 写入升级意图：`resourceFence + 1`、目标保持运行，
-沿上文排空规则生成 `stopReceipt` 后，以新 policy 在同一 Sandbox ID、资源名和 PVC 上重新准备。
+沿上文排空规则生成 `stopReceipt` 后，以新 policy 按同一 Sandbox ID、资源名和原存储形态重新准备。
 policy 已过期指 Sandbox 记录的 Runtime 修订（§10.2）、管理 fence 或已验证部署（Workload revision、镜像
 Digest、资源配置）与当前不一致；只改变非 Runtime 输入的配置修订不使 policy 过期，也不阻止新 Sandbox 准备。
 存在 `processing`/`unknown` 执行、待确认代次 tombstone 或未完成生命周期的 Sandbox 不排空，
@@ -1064,10 +1073,10 @@ Digest、资源配置）与当前不一致；只改变非 Runtime 输入的配�
 [ADR: 空闲 Session Sandbox 升级](../adr/0023-upgrade-idle-session-sandboxes.md)。
 
 空闲回收与上述升级是两个独立的生命周期原因。空闲回收由连续无活动达到部署配置时长触发，默认时长为
-30 分钟；它不改变 Agent 或 Sandbox 的 policy、Workload revision、授权或会话归属，只停止计算与路由资源并保留
-PVC。回收判断只看该 Sandbox 自身，在所属 Agent 的每次 Workload 写回中执行，与 Agent Workload 是否就绪、
+30 分钟；它不改变 Agent 或 Sandbox 的 policy、Workload revision、授权或会话归属，只停止计算与路由资源。
+原卷或已确认检查点继续保留。回收判断只看该 Sandbox 自身，在所属 Agent 的每次 Workload 写回中执行，与 Agent Workload 是否就绪、
 Sandbox policy 是否过期无关；所属 Agent 的管理状态不是可用且运行时，仍由管理生命周期处理。只有不存在 `active`、`waiting` 或 `unknown` 执行，且停止屏障和上一轮生命周期均已确认时才能写入回收意图；
-所有执行还必须已经进入终态；任一执行活跃、等待或待核实时保留占用。回收完成后，下一条消息触发现有会话准备流程，在原 Sandbox 和 PVC 上恢复，
+所有执行还必须已经进入终态；任一执行活跃、等待或待核实时保留占用。回收完成后，下一条消息触发现有会话准备流程，在原 Sandbox 按原存储形态恢复，
 不新建 Session 或以新实例重放任务。恢复按 Agent 当前已验证部署准备：回收时 policy 已过期的 Sandbox 因此在恢复时
 使用新 policy；Agent Workload 未就绪时，会话保持“会话准备中”，就绪后再准备。升级仍只由已验证 Workload policy
 变化触发，沿 `reason: upgrade` 的排空、`stopReceipt` 和重新准备规则执行；已满足空闲回收条件的过期 Sandbox
@@ -1076,11 +1085,11 @@ Sandbox policy 是否过期无关；所属 Agent 的管理状态不是可用且�
 Session Sandbox Pod 被平台之外删除（驱逐、节点丢失或手工删除）时，Store 仍保留着之前的 ready 回执。Worker
 在路由失效后重开的重新调谐中读回记录的 Pod 已不存在，只上报这一证据（`sandbox.pod_lost`），不在原
 fence 下直接重建。没有执行占用该 Sandbox 时，Store 写入与空闲回收相同形状的生命周期并立即请求恢复：排空时把已不存在的
-Pod 记为 absent、保留 PVC，再在原 Sandbox 和 PVC 上按替换准备恢复。仍有活跃或待核实的执行时保持占用，不据资源缺失
-释放。同名但身份不同的 Pod 不算丢失，仍按冲突处理。
+Pod 记为 absent，再在原 Sandbox 按所选存储形态替换准备。仍有活跃或待核实的执行时保持
+占用，沿原执行核实及恢复路径处理。同名但身份不同的 Pod 仍按冲突处理。
 
-**已停止 Session 的工作区回收。** 部署 owner 可按部署数据政策显式回收工作区；这不是用户删除会话功能，
-也不适用于 Agent 级 PVC、Postgres 或平台存储。正式入口先 dry-run 列候选，再按候选中的显式 Session/Sandbox ID
+**已停止 Session 的 PVC 工作区回收。** 部署 owner 可按部署数据政策显式回收 PVC 形态的工作区；
+这不是用户删除会话功能，也不适用于检查点、Agent 级 PVC、Postgres 或平台存储。正式入口先 dry-run 列候选，再按候选中的显式 Session/Sandbox ID
 及 PVC UID/resourceVersion 执行。资格必须同时满足：Sandbox 与期望状态均为 stopped，当前 generation/resourceFence
 的 stopReceipt 已确认，计算资源已按该证明释放，全部执行终态且没有 active、waiting、unknown 执行或未完成调谐，
 停止时间超过部署配置阈值，并且不在部署保留名单中。保留名单按 Agent、Session、Sandbox 精确身份配置，
@@ -1117,6 +1126,56 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
 本契约不授予数据删除或破坏性迁移权限。历史与实施交接见
 [ADR: Session-owned Sandbox](../adr/0017-session-owned-sandbox-isolation.md)。
 
+##### 会话工作区检查点
+
+取舍见 [ADR-0060](../adr/0060-checkpoint-session-workspaces.md)。Pi 试点使用每 Pod 独占的 ECI
+磁盘型 `emptyDir`，随 Pod 消失。可信部署的存储 profile 必须显式设置该卷的 `sizeLimit`，
+并同时为本地卷、缓存和归档/恢复临时用量预留足够的 Pod 临时存储。该容量要能容纳
+[PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 规定的检查点上限，还须留出超限后
+清理和重新保存的余量；上限按完整可恢复工作区的实际文件字节总数计算，压缩和增量格式不改变计量。
+具体目录与记录归属见 [Runtime HLD §6](HLD-agent-runtime-M1.md#6-数据归属与标识)。
+
+- **平台确认。** Platform DB 保存每会话的已确认检查点序号及当前、上一个检查点的固定对象版本、
+  摘要和增量依赖，绑定原 allocation 和产生该版本的代次、`resourceFence`。首次投递前平台
+  持久保存原 Execution 需要的检查点序号，该序号高于投递时的已确认序号；同一原执行的核实或
+  幂等重试沿用该绑定。上传后按固定版本核实内容，再按原 allocation、当前代次、fence 及基序号
+  条件提交确认，已确认序号只增不减。序号绑定原写入意图，不能改绑给其他轮次。相同写入的
+  重试返回原结果；不一致或过期写入拒绝。传输结果未知沿原写入核实。
+  会话消息、事件和 Execution 继续以 Platform DB 为权威。
+- **写入顺序。** 每轮结束时 Host 将执行侧记录连同会话工作区写入同一时点的检查点。即使工作文件未改动，
+  也要确认该轮的执行侧记录。平台确认序号后 Host 才报告该轮终态，平台持久化终态前复核该确认。
+  超限是 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 规定的例外：原轮结果照常
+  发布并标记未保存，已确认序号不前进。其他写入失败沿原意图核实和重试，不能伪造已保存终态。
+- **归档与保留。** 已确认基线之后的轮次只上传变化文件和删除清单；达到部署规定的增量个数或
+  累计体积阈值时合并为完整包。逻辑上只保留当前和上一个可恢复检查点。切换引用前须确认新链完整，
+  只按固定版本条件清理两条恢复链都不再引用的对象。合并、清理或回写中断时，保留原引用并按
+  原意图恢复。存储装配见[文件存储部署](FILE-storage-deployment.md#会话工作区检查点)。
+- **传输与授权。** 检查点使用独立于附件/result 的 Platform API 文件数据面操作，复用流式校验、
+  条件写入及按固定版本读取的对象存储边界。受信 Host 或 Worker 管理的恢复 init 使用当前
+  Sandbox 的 `file-exchange-token`。Platform API 从持久分配和受信的当前操作解析主体、Agent、
+  Session、Sandbox、代次、`resourceFence` 与可操作的序号和对象引用；只凭 token 或调用方
+  自报字段不能选择目标。每次传输及完成确认复核对应的轮末保存、空闲回收或初始化用途。
+  初始化仅可在当前 prepare 下按原 allocation 读取已确认版本，可读取原 fence 生成且仍有效的固定版本，
+  不能读取附件、写检查点或投递执行。该用途依赖当前 prepare 的受信授权，恢复须先于业务
+  readiness。跨会话、跨主体、
+  旧代次、旧 fence 或用途不符时拒绝，响应与对象不存在不可区分。S3 地址、存储凭据、授权令牌
+  和归档内容不得进入回复、日志、审计或普通事件。Connection 继续按
+  [Connection PRD §6](../prd/PRD-connection-M1.md#6-principalconsumer-与授权) 和
+  [Connection HLD §6](HLD-connection-M1.md#6-catalog-与授权) 判断当前授权。
+- **初始化恢复。** 冷续接时由 Worker 管理的 init 按原分配读取最新已确认版本，验证
+  固定对象版本、摘要、序号、完整增量链及文件路径后恢复到 Pod 本地卷，再启动 Host。恢复目标
+  限于本会话数据目录，拒绝路径穿越、链接越界和受保护目录覆盖。首次分配从空工作区开始。
+  若原会话从未确认过检查点，序号 0 表示空基线；原执行若曾投递，仍按 Runtime HLD 的证据
+  缺失规则核实。DB 已有确认引用但对象缺失、不匹配或无法恢复时保持未就绪、报告脱敏原因，
+  不启动 Host，不回落到更早版本、PVC 或新会话。就绪回执绑定当前 Pod UID、初始化恢复的
+  序号/摘要（空基线单独记录）及 Host 报告的同一序号。原执行的证据和副作用确认仍按
+  [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复) 收敛。
+- **空闲回收。** 停止计算前再写一次检查点，并等待当前分配下的确认。仍处于超限时，从首次
+  持久记录该次连续超限起，按 PRD 的 24 小时上限延后空闲回收；重试或再次超限不重置期限。
+  保存成功清除超限状态。到期仍超限且满足上述空闲、执行终态及停止屏障条件时，按原生命周期
+  回收并保留最后确认的检查点，记录未保存改动丢失供界面展示。该期限不授权跳过执行核实或
+  停止屏障。尚未确认的普通写入失败不作为超限放行。
+
 ##### 新会话预留实例
 
 部署总预算只约束未领取的预留实例：备用池的最大数量、补充和并发创建仍受
@@ -1127,9 +1186,9 @@ Agent 级授权、幂等、锁顺序、resourceFence、执行容量或预留池�
 资源口径、预算/PVC 占用和告警语义统一引用 #4176 / Spec §18.2；本节不另定义指标名。
 
 预留实例只减少新 Session 的计算、镜像和 Host 准备等待。Platform DB 保存独立预留事实，
-现有 Worker 调谐原六类 Kubernetes 资源；不新增调度服务、CRD、Redis 权威或 Runtime 身份重绑接口。
+现有 Worker 调谐所选存储形态的必需 Kubernetes 资源；不新增调度服务、CRD、Redis 权威或 Runtime 身份重绑接口。
 默认关闭。部署显式批准可用 Agent/模板、不可变配置和资源预算后，才允许准备未领取实例。
-已存在或空闲回收的 Session 继续使用原 Sandbox/PVC，不从此路径替换实例或重放执行。
+已存在或空闲回收的 Session 继续使用原 Sandbox 和原存储形态，不从此路径替换实例或重放执行。
 决策取舍和实施验收见 [ADR-0036](../adr/0036-bounded-session-sandbox-reserves.md)。
 
 **预留身份与授权。** 服务端为每个预留事实生成最终 `sessionId`、`sandboxId`，
@@ -1142,7 +1201,7 @@ Agent 级授权、幂等、锁顺序、resourceFence、执行容量或预留池�
 第一阶段只接受当前获准标准模板的 verified V4 无 Key 模型投影；每项预留固定到一个 Agent，
 不能跨 Agent 共用。匹配依据包括 Runtime/Workload 修订、管理 fence、镜像 Digest、资源与存储
 规格、env 摘要、模型投影、只读 Skill generation、Connection Consumer 配置、网络策略及
-Runtime 签名/传输配置版本；任一影响实际 Pod 输入或授权的修订改变，未领取项立即失去领取资格。
+Runtime 签名/传输配置版本；匹配还须核对本次分配的存储形态，检查点形态不得领取 PVC 预留。任一影响实际 Pod 输入或授权的修订改变，未领取项立即失去领取资格。
 独立 executor 模式按可信模板投影判定。Codex profile 须另外固定双容器布局、镜像、工作区挂载、
 身份交付配置及合计资源摘要。这些事实沿用部署配置 profile 的现有字段，不新增 executor
 配置版本：是否装配 executor 及其资源、临时卷和放置归 `resourceConfigurationHash`，
@@ -1154,8 +1213,8 @@ executor 镜像随模板镜像 Digest 固定，工作区挂载由 §11.2.1 的�
 custom Owner Secret、自有交互入口及不满足这些条件的模板保持原准备路径，不自动扩展预热资格。
 未领取实例不预先持有 Owner Secret 的决定与重新评估条件见 [ADR-0038](../adr/0038-no-owner-secret-in-session-reserves.md)。
 
-未领取实例只有全新专属 PVC、原临时目录及已验证的只读 Skill 挂载；不复制业务工作区、
-原生会话历史或个人记忆。Secret 只能包含该 Sandbox 的派生服务凭据、无 Key 模型投影及
+未领取实例只有其 profile 指定的全新专属 PVC 或空本地工作区、原临时目录及已验证的只读 Skill 挂载；不复制业务工作区、
+原生会话历史或个人记忆。检查点形态的预留以空基线启动，领取前不请求读取或保存检查点。Secret 只能包含该 Sandbox 的派生服务凭据、无 Key 模型投影及
 适用的文件交换 token/容器边界 attestation 或 Session scope attestation；独立 executor 预留另含 §11.2.1 的 Worker-owned
 executor 绑定及其 attestation。一次性启动身份投影是下文单独记录的临时 Secret。
 Secret 不包含部署级服务 token、个人/默认 Relay Key、
@@ -1169,7 +1228,7 @@ fence 交付。独立 executor 的非业务启动可在领取前按 [§11.2.1](#
 固定检查复核本代挂载和执行边界。检查只使用独立合成 scratch，结束后复核工作区与业务状态为空。
 预留就绪额外要求实际两容器、挂载、实例认证、活性和固定检查均已确认。禁止在此期间建立原生业务
 Session、接受工具请求、调用模型或写入用户数据。
-未装配独立 executor 的预留只验证实际六资源、Host bootstrap `/healthz` 及无业务状态。
+未装配独立 executor 的预留只验证对应存储形态的实际资源、Host bootstrap `/healthz` 及无业务状态。
 所有预留在领取前均不得建立业务 Execution。Session Pod 未装配 Agent 级 `READINESS_BINDING`，
 其 JWS 绑定 Agent/Workload。独立 executor 预留使用
 [Runtime HLD §10.3.2](HLD-agent-runtime-M1.md#1032-session-实例只读合同-v1)
@@ -1178,7 +1237,7 @@ Session、接受工具请求、调用模型或写入用户数据。
 **创建、领取与回收。** 预留事实包含不可变 ID/profile、`preparing/ready/claimed/retiring/unknown`
 状态、当前 lease/delivery fence、逐资源 UID/resourceVersion、待核实操作及期限。它只负责未领取
 资源；业务会话状态仍只由原 Conversation/allocation 保存。创建前持久化资源意图，调谐采用
-固定名称的幂等 create，不修改未知或不同 UID 的对象。六类资源、Host bootstrap、隔离及全部
+固定名称的幂等 create，不修改未知或不同 UID 的对象。对应存储形态的必需资源、Host bootstrap、隔离及全部
 创建意图已确认、没有未完成或结果不明的资源写操作时，才能以当前 lease/CAS 标记 `ready`。
 启动时产生的受控 Host 元数据可以保留，但不得存在业务 Session、Execution 或用户文件。
 
@@ -1206,7 +1265,7 @@ generation/resource fence 及原期限写入预留事实。同一提交固定本
 领取保留它们以及已回读的逐资源身份；不能重置为 0、盲目加一使 immutable Secret 失配，或把
 旧 Pod 的观测复制成新 Pod。预留 lease/delivery fence 是另一项控制权限，领取时撤销；
 后续 Session 生命周期按原 generation/resourceFence 与 stopReceipt 推进。领取后的 Worker
-必须沿当前主体授权重读实际六类资源、profile、路由，并完成原会话准备路径的全部检查后才写入
+必须沿当前主体授权重读所选存储形态的实际资源、profile、路由，并完成原会话准备路径的全部检查后才写入
 业务 `ready`。首次实际投递仍执行原 Runtime 授权、准入与原生准备，耗时计入真实可执行指标；
 不以预留 `ready` 声称原生进程已暖，也不能为满足延迟目标跳过检查或提前记就绪。
 独立 executor 预留须在原领取提交后复核同一 Pod、PVC、原六类资源和 Host/runner 实例。
@@ -1226,19 +1285,19 @@ fence 为条件持久化回执，回执确认后才可写入业务 `ready`。首
 预留清理器永远不再操作该组资源，包括因禁用预热、缩容、过期或 Worker 重启触发的清理。
 领取提交结果不明时，沿原幂等记录和预留行核实是否已提交，不尝试领取另一项。
 已领取实例的晋升确认缺失、失败或漂移时关闭业务准入，保留原 Conversation、allocation、
-PVC 和占用，沿原领取与会话恢复有界收口。只在既有代次退休、Stop 屏障与所有权条件满足后，
-按原会话恢复规则使用同一 PVC。恢复时若产生新 Pod，须回读其新 UID 并重新做实例准入，
+原存储形态和占用，沿原领取与会话恢复有界收口。既有代次退休、Stop 屏障和所有权条件
+全部满足后，才能按原绑定恢复会话。恢复时若产生新 Pod，须回读其新 UID 并重新做实例准入，
 不得沿用旧实例证明或向宿主切回本地执行。无法安全恢复时只标记原会话不可用。
 已领取资源不得归还池或重新领取。
 
-未领取项退出时，按自身原始 UID/resourceVersion 删除六类资源，包括从未交付用户的空 PVC，
+未领取项退出时，按自身原始 UID/resourceVersion 删除该形态的全部必需资源，包括适用时从未交付用户的空 PVC，
 独立 executor 同时收口原临时身份投影。淘汰 CAS 获胜后持久化条件删除意图，在当前淘汰
 fence 下核对原发布 attempt、目标 Pod UID 和投影 UID/resourceVersion，只删除原对象。
-须确认原创建和投影发布均已结束且不会迟到写入，并回读六类长期资源及原投影均不存在，
+须确认原创建和适用的投影发布均已结束且不会迟到写入，并回读本次应有的长期资源和投影均不存在，
 才能释放占用。一次 GET absence、lease 失效或凭证过期都不足以确认未决 create 已结束；
 等到请求超时后再读到一次 absence 也不能证明没有迟到写入。
 结果不明时保留原 attempt、不可领取状态和预算，仅沿原意图有界核实，迟到的原对象按原条件清理。发现已领取、
-业务绑定或同名不同 UID 时拒绝清理。正式 Session 的 PVC 保留规则不变。
+业务绑定或同名不同 UID 时拒绝清理。正式 Session 的持久数据按原存储形态保留。
 启用任何独立 executor 的 Codex profile 前，部署须先有经评审、可执行的人工核实与恢复手册，
 覆盖上述结果不明的创建、投影发布和删除：告警入口、核实所需证据、由部署负责人执行的步骤，
 以及核实前继续保留占用。手册未就位时该 profile 保持未批准。手册见
@@ -1263,7 +1322,7 @@ CPU、内存、PVC 存储和会话数量对已领取与续接资源只做整体�
 多 Worker 用持久 lease/CAS 与同一预算避免重复补充，失败退避、并发限制和 profile 公平性均保留。
 缩容只淘汰未领取实例，使用冷却窗口防止反复创建/删除；一次停用以总目标 0 排空，已领取会话不受影响。
 
-业务就绪、首次实际投递、模型首字分别测量。预热命中只指实际使用了同一预留 Pod/PVC UID，
+业务就绪、首次实际投递、模型首字分别测量。预热命中须实际使用同一预留 Pod UID，并在 PVC 形态核对原 PVC UID，
 不能用提前返回 202、镜像缓存命中或领取后重建 Pod 代替。按四模板、空池、突发耗尽和旧会话
 恢复分别报告命中率、阶段耗时、成功率及资源占用；池补满期间仍可能冷启动。
 
@@ -1305,7 +1364,7 @@ Platform DB 保存：
 
 1. 读取待处理的 Runtime 修订及其配置。
 2. 通过 ImageRegistryAdapter 解析并校验获准 OCI Digest、Runtime Manifest 和访问政策。
-3. 按已提交 Sandbox 分配生成或更新 §10.1.1 的六类资源和内部路由；实际使用 StatefulSet 时一并调谐并核验。自有入口与独立验证 Workload 保留原 StatefulSet 规则。
+3. 按已提交 Sandbox 分配生成或更新 §10.1.1 中所选存储形态的资源和内部路由；实际使用 StatefulSet 时一并调谐并核验。自有入口与独立验证 Workload 保留原 StatefulSet 规则。
 4. 根据探针和 Workload 状态计算产品服务可用性。
 5. 写回已应用的 Runtime 修订、可用性和脱敏失败原因。
 
@@ -1398,7 +1457,7 @@ Pod 重建后核对原 PVC/工作区和当前资源归属，RuntimeHost 按 SDK 
 - Manifest 预检通过后，`platform-worker` 应用候选 Workload 并验证健康检查；`platform-adapter` 还必须重新执行 ACP 核心探测。候选 Workload 在验证完成前不加入用户路由或原渠道；无法与旧修订隔离运行时，先关闭用户路由再应用候选 Workload。
 - 全部验证通过后，`platform-worker` 按候选修订号执行可重入提升。Platform DB 保存期望修订和切换进度，Workload、用户路由和渠道确认均绑定该修订号；这些跨 PostgreSQL 与 Kubernetes 的操作不要求分布式原子事务。每一步必须幂等，Worker 重启或部分切换后根据 Platform DB 和 Kubernetes 资源上的修订号继续收敛；用户路由配置始终只指向一个已验证修订，判定失败的候选修订不能继续接收流量。任一步失败时，把旧 Digest 和 Workload 配置写成新的期望修订并重新调谐，保持或恢复旧路由，保留原渠道绑定和平台历史。
 - 标准模板升级失败时，平台把旧 Digest 和 Workload 配置写成新的期望修订，再由 `platform-worker` 通过 Kubernetes API 重新调谐；不能把 Kubernetes 当前状态当作回滚来源。
-- 平台会话的升级和回滚只复用目标 Sandbox 自己的原 PVC；自有入口保留原部署由平台管理的持久卷和数据。两者均保留 Platform DB 中的配置、渠道和会话数据。M1 不自动创建 PVC 快照，也不承诺 Runtime 自有数据兼容旧版本。
+- 平台会话的升级和回滚按 §10.1.1 从自身原存储形态恢复；自有入口保留原部署由平台管理的持久卷和数据。两者均保留 Platform DB 中的配置、渠道和会话数据。M1 不自动创建 PVC 快照，也不承诺 Runtime 自有数据兼容旧版本。
 - 升级期间产品显示“更新中”；旧修订也无法恢复时才显示 Agent 级“暂时不可用”。任何阶段都不能接受后静默丢弃消息。
 
 调谐状态分别持久化管理 fence 与 Workload revision；新状态绑定管理 fence，本地漂移和重试只推进 Workload revision，所有 Kubernetes 操作使用所绑定的 fence。历史 V1 状态缺失 fence 时，Store 在既有 Agent 行锁事务内以 `max(management.fence, state.revision) + 1` 执行一次技术 epoch 接管，经安全整数校验及 application id、旧 fence、管理与 Workload 修订 CAS 后，原子更新管理 fence 和状态 fence，保留 Workload revision。该兼容接管不表示产品生命周期变化，不生成虚构的生命周期历史；事务失败可重试，出现更高 Kubernetes fence 时仍拒绝，不以 Kubernetes 反推产品期望。
@@ -1562,7 +1621,7 @@ Manifest 字段、交互模式、Runtime 探测顺序和 capability 派生规则
 
 审批通过后，只有 ImageRegistryAdapter 准入与 Manifest 预检通过才启动 Workload。自有入口与 §10.1.1 的独立验证 Workload 沿既有规则，由 `platform-worker` 创建 StatefulSet、Service、部署访问路由、NetworkPolicy、Kubernetes 配置、Secret 和新 PVC，验证健康检查，再请求 HLD 定义的 Runtime 探测；自有入口的访问路由只有在健康检查和所需核心探测通过后才接收用户流量，独立验证 Workload 不加入业务路由。任一步失败时产品状态为“创建失败”，并返回脱敏且可修复的原因。
 
-业务 Session Sandbox 消费已验证修订，资源准备与就绪遵循 §10.1.1；StatefulSet 可选，不能用 Agent 级验证 Workload 或其就绪结果替代 Session 的六类实际资源证据。
+业务 Session Sandbox 消费已验证修订，资源准备与就绪遵循 §10.1.1；StatefulSet 可选，不能用 Agent 级验证 Workload 或其就绪结果替代 Session 所选存储形态的实际资源证据。
 
 启动 Workload 后创建失败时，`platform-worker` 必须先关闭访问路由，再幂等清理本次创建的 Kubernetes Workload、访问资源、配置、Secret 和尚未进入“可用”的新 PVC；Platform DB 中的申请、Agent 配置、失败原因和审计保留，重试时重新创建运行资源。升级的候选修订、路由切换和失败恢复见 10.4。
 
@@ -4672,7 +4731,7 @@ Connection DB 保存自己的用户/应用及客户端身份、授权、Provider
 - 可接受的媒体类型和大小取 15.4.1 的 FileLimits 交集。Driver 自身的上限为单文件 50 MiB、单条消息 32 个；超限在 native side effect 之前拒绝。
 - 原生输入在用户消息之后附加平台生成的附件清单，列出名称、媒体类型、大小和工作区相对路径。清单不改写平台消息，也不进入事件、审计或遥测。
 - 图片仍按各 Runtime 的原生图片输入交给模型。
-- 附件属于该会话的工作区数据，保留到 Session 结束，随 Sandbox PVC 回收。
+- 附件副本随会话工作区按 §10.1.1 保留和恢复，权威附件仍遵循 §15.4.3。
 - 重试或重新生成时，按新的 Grant 重新读取并核对内容，复用同一路径。
 - Host 临时路径、对象引用和 File Grant 不进入 journal、事件或日志。
 
@@ -5432,7 +5491,7 @@ query_too_large，不能截断后给出部分反馈率。私有 API 的 `evaluat
 - PostgreSQL 与对象存储使用容器化真实依赖。
 - Conversation、Execution、outbox、双 Worker 和 Pod 重启的集成与故障注入测试执行 [Agent Runtime M1 HLD 验证矩阵](HLD-agent-runtime-M1.md#11-验证)。
 - Kubernetes `kind` 测试覆盖创建失败后无可路由入口、运行中 Workload 或遗留新 PVC，自有入口与独立验证 Workload 停止或停用后 StatefulSet 缩容到 0、重启后从 0 恢复且保留原 PVC 与 Platform DB 状态，候选 Service/健康检查变更，候选提升任一步骤的 Worker 重启和部分切换恢复，升级失败后恢复旧 Digest、路由、渠道和平台历史，切换期间不出现双路由或失败候选继续接收流量，原 PVC 复用，以及第 17 节的安全与网络边界。自有交互入口的两种身份责任选择分别只产生一条用户路由；切换并重新调谐后旧路由被删除，Agent Service、Pod 地址和未选入口均不可达。Pod 重启和 Session 恢复执行 [Agent Runtime M1 HLD 验证矩阵](HLD-agent-runtime-M1.md#11-验证)。
-- Session Sandbox 的 `kind` 验证覆盖 §10.1.1 六类实际资源及使用时的 StatefulSet 身份与控制关系；未使用 StatefulSet 时不得要求或合成其 receipt。覆盖逐资源 UID/resourceVersion 漂移、旧 resourceFence、同名外部对象、停止删除前置条件与 absence 回读、原 PVC 保留、Pod 重建的旧执行源排除与 Store CAS，以及 unknown 保留原身份和占用而不重放业务。
+- Session Sandbox 的 `kind` 验证覆盖 §10.1.1 各存储形态的实际资源、恢复回执及使用时的 StatefulSet 身份与控制关系；未使用 StatefulSet 时不得要求或合成其 receipt。覆盖逐资源 UID/resourceVersion 漂移、旧 resourceFence、同名外部对象、停止删除前置条件与 absence 回读、原 PVC 保留、Pod 重建的旧执行源排除与 Store CAS，以及 unknown 保留原身份和占用而不重放业务。
 - API 受理事务、同会话串行、双 Worker/取消竞态、等待容量/到期、服务重启与未知结果验证持久状态不丢失；凭证失效任务继续与主体撤权系统取消分别注入故障验证。
 - 审计事务失败、执行前意图保存失败、查询故障、Trace 采样/导出失败与事件重放分别验证，不能丢必要审计、伪造成功或重复计数。Eval 评分失败、版本变化、数据撤权/删除与用量缺失使用受控样本验证。
 - Identity、OCI Registry、模型端点、对象存储和企微边界提供可控 Fake；Fake 使用与正式 Contract 相同的 Schema，不维护第二套接口。
