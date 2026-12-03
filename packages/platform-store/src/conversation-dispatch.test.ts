@@ -857,6 +857,39 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				from platform.session_sandbox_allocations where conversation_id=${work.conversationId}`).resolves.toEqual(
 				[{ current: null }],
 			);
+			const runtimeEventId = randomUUID();
+			await client`insert into platform.conversation_events
+				(event_id, conversation_id, execution_id, adapter_event_key, sequence, conversation_cursor,
+				 event_type, event_payload, event_digest, source, runtime_cursor, occurred_at)
+				values (${runtimeEventId}, ${work.conversationId}, ${work.executionId},
+					'platform:workspace-checkpoint-over-limit', 2, 2, 'execution.detail',
+					'{"type":"execution.detail","category":"status","summary":"本轮改动未保存"}',
+					${"a".repeat(64)}, 'runtime', 'runtime-cursor', now())`;
+			const query = new PostgresConversationQueryV1({ databaseUrl });
+			try {
+				const detail = await query.getExecution(
+					{ actorId: owned.actorId, channelId: owned.channelId },
+					work.conversationId,
+					work.executionId,
+				);
+				expect(detail?.events).toHaveLength(2);
+				expect(
+					detail?.events.filter((event) => event.workspaceCheckpointOverLimit),
+				).toHaveLength(1);
+				expect(
+					detail?.events.find((event) => event.eventId === runtimeEventId)
+						?.workspaceCheckpointOverLimit,
+				).toBeUndefined();
+				if (!detail) throw new Error("Expected execution detail");
+				expect(projectConversationExecutionV1(detail).processSummary).toEqual([
+					expect.objectContaining({
+						kind: "agent_summary",
+						summary: "本轮改动未保存",
+					}),
+				]);
+			} finally {
+				await query.close();
+			}
 		} finally {
 			await checkpoints.close();
 			await store.close();
@@ -980,6 +1013,82 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			).toBe(false);
 			await expect(target()).resolves.toEqual([{ pod: "managed-host-pod-b" }]);
 		} finally {
+			await first.store.close();
+		}
+	});
+
+	it("repins an explicitly unsent checkpoint Execution to the replacement fence and current base", async () => {
+		const work = await seed();
+		await client`update platform.session_sandbox_allocations set workspace_storage='checkpoint'
+			where conversation_id=${work.conversationId}`;
+		const first = await claim(work.itemId);
+		const checkpoints = new PostgresWorkspaceCheckpointStoreV1(databaseUrl);
+		try {
+			if (first.decision.outcome !== "claimed")
+				throw new Error("Expected a claim");
+			const original = first.decision.claim;
+			expect(
+				await first.store.prepareRuntimeDispatch({
+					claim: original,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			const previous =
+				await first.store.readWorkspaceCheckpointDispatch(original);
+			if (!previous)
+				throw new Error("Expected the original checkpoint binding");
+			expect(previous).toMatchObject({ sequence: 1, baseSequence: 0 });
+			expect(
+				await first.store.releaseUnsentDispatch({
+					claim: original,
+					retryDelayMs: 0,
+					errorCode: "RUNTIME_TURN_NOT_SUBMITTED",
+				}),
+			).toBe(true);
+			await client`update platform.session_sandbox_allocations
+				set resource_fence=resource_fence+1, checkpoint_last_sequence=2,
+					checkpoint_state='{"current":{"sequence":2,"chain":[]}}'
+				where conversation_id=${work.conversationId}`;
+			const retry = await first.store.claim({
+				schemaVersion: 1,
+				itemId: work.itemId,
+				workerId: "replacement",
+				leaseDurationMs: 30_000,
+			});
+			if (retry.outcome !== "claimed") throw new Error("Expected a new claim");
+			expect(retry.claim.executionId).toBe(original.executionId);
+			expect(
+				await first.store.prepareRuntimeDispatch({
+					claim: retry.claim,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			const fresh = await first.store.readWorkspaceCheckpointDispatch(
+				retry.claim,
+			);
+			if (!fresh)
+				throw new Error("Expected checkpoint authority for the retry");
+			expect(fresh).toMatchObject({ sequence: 3, baseSequence: 2 });
+			expect(fresh.operationId).not.toBe(previous.operationId);
+			const scope = {
+				sessionId: work.conversationId,
+				purpose: "round" as const,
+				authorize: () => true,
+			};
+			expect(
+				await checkpoints.isCurrent({
+					...scope,
+					operationId: previous.operationId,
+				}),
+			).toBe(false);
+			expect(
+				await checkpoints.isCurrent({
+					...scope,
+					operationId: fresh.operationId,
+				}),
+			).toBe(true);
+		} finally {
+			await checkpoints.close();
 			await first.store.close();
 		}
 	});

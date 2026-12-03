@@ -14,6 +14,7 @@ const execFile = promisify(callback);
 export async function startMinioFileFixtureV1(
 	contentPolicy: "file" | "skill-package" | "workspace-checkpoint" = "file",
 	purpose?: "eval",
+	maxObjectBytes = 1024 * 1024,
 ) {
 	const prefix =
 		purpose === "eval"
@@ -85,7 +86,7 @@ export async function startMinioFileFixtureV1(
 			bucket: "file-contract",
 			prefix,
 			contentPolicy,
-			maxObjectBytes: 1024 * 1024,
+			maxObjectBytes,
 			timeoutMs: 10000,
 		});
 		return {
@@ -95,7 +96,7 @@ export async function startMinioFileFixtureV1(
 				region: "us-east-1",
 				credentials,
 				bucket: "file-contract",
-				maxObjectBytes: 1024 * 1024,
+				maxObjectBytes,
 				timeoutMs: 10000,
 			},
 			storage,

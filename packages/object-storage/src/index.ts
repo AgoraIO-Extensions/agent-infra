@@ -44,10 +44,19 @@ function sameContent(actual: StoredFileObjectV1, expected: FileDescriptorV1) {
 // Fake keeps bytes only for bounded contract tests; production uses streaming S3 I/O.
 export class FakeObjectStorageV1 implements ObjectStorageDataV1 {
 	readonly #contentPolicy: ObjectContentPolicyV1;
+	readonly #maxObjectBytes: number;
 	constructor(
-		options: { readonly contentPolicy?: ObjectContentPolicyV1 } = {},
+		options: {
+			readonly contentPolicy?: ObjectContentPolicyV1;
+			readonly maxObjectBytes?: number;
+		} = {},
 	) {
 		this.#contentPolicy = options.contentPolicy ?? "file";
+		this.#maxObjectBytes =
+			options.maxObjectBytes ??
+			(this.#contentPolicy === "workspace-checkpoint" ? 1024 ** 3 : 1024 ** 2);
+		if (!Number.isSafeInteger(this.#maxObjectBytes) || this.#maxObjectBytes < 1)
+			throw new ObjectStorageError("invalid");
 	}
 	private objects = new Map<
 		string,
@@ -113,6 +122,15 @@ export class FakeObjectStorageV1 implements ObjectStorageDataV1 {
 	async upload(request: ObjectUploadV1) {
 		requireReference(request.objectRef);
 		requireActive(request.expiresAt, request.signal);
+		if (
+			!Number.isSafeInteger(request.descriptor.sizeBytes) ||
+			request.descriptor.sizeBytes < 0 ||
+			request.descriptor.sizeBytes > this.#maxObjectBytes ||
+			!/^[a-f0-9]{64}$/.test(request.descriptor.sha256)
+		) {
+			await request.body.cancel().catch(() => undefined);
+			throw new ObjectStorageError("invalid");
+		}
 		if (this.fences.has(request.objectRef)) {
 			await request.body.cancel();
 			throw new ObjectStorageError("conflict");
@@ -123,8 +141,6 @@ export class FakeObjectStorageV1 implements ObjectStorageDataV1 {
 			sameContent(existing.metadata, request.descriptor);
 			return structuredClone(existing.metadata);
 		}
-		if (request.descriptor.sizeBytes > 1024 * 1024)
-			throw new ObjectStorageError("invalid");
 		const chunks: Uint8Array[] = [];
 		const probe = createContentProbe(
 			request.descriptor.sizeBytes,

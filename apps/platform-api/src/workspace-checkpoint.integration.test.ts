@@ -20,6 +20,8 @@ import { PostgresWorkspaceCheckpointStoreV1 } from "../../../packages/platform-s
 import { HttpProtocolError } from "./http/common.js";
 import { registerWorkspaceCheckpointRoutesV1 } from "./http/workspace-checkpoint-routes.js";
 
+const maxPartBytes = 2 * 1024 ** 2;
+
 let database: Awaited<ReturnType<typeof startPostgresTestDatabase>>;
 let minio: Awaited<ReturnType<typeof startMinioFileFixtureV1>>;
 let sql: ReturnType<typeof openPostgresTestClient>;
@@ -28,7 +30,11 @@ let store: PostgresWorkspaceCheckpointStoreV1;
 beforeAll(async () => {
 	database = await startPostgresTestDatabase("checkpoint-data-plane");
 	await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
-	minio = await startMinioFileFixtureV1("workspace-checkpoint");
+	minio = await startMinioFileFixtureV1(
+		"workspace-checkpoint",
+		undefined,
+		maxPartBytes,
+	);
 	sql = openPostgresTestClient(database);
 	store = new PostgresWorkspaceCheckpointStoreV1(database.databaseUrl);
 }, 120_000);
@@ -58,7 +64,7 @@ function appFor(storage: ObjectStorageDataV1) {
 		timeoutMs: 10_000,
 		maxDeltas: 2,
 		maxDeltaBytes: 4 * 1024,
-		maxPartBytes: 1024,
+		maxPartBytes,
 		services: [{ token, agentIds: ["checkpoint-agent"] }],
 	});
 	return app;
@@ -91,21 +97,24 @@ function headers(
 it.each(["fake", "s3"] as const)(
 	"transfers a confirmed checkpoint over %s and fences out foreign, stale and wrong-purpose callers",
 	async (backend) => {
-		const app = appFor(
+		const storage =
 			backend === "fake"
-				? new FakeObjectStorageV1({ contentPolicy: "workspace-checkpoint" })
-				: minio.storage,
-		);
+				? new FakeObjectStorageV1({
+						contentPolicy: "workspace-checkpoint",
+						maxObjectBytes: maxPartBytes,
+					})
+				: minio.storage;
+		const app = appFor(storage);
 		const own = await seedWorkspaceCheckpointExecution(sql);
 		const other = await seedWorkspaceCheckpointExecution(sql, "another-owner");
 		const sandboxId = await binding(own.sessionId);
 		const otherSandbox = await binding(other.sessionId);
 		const round = `${root}/${own.sessionId}/checkpoints/round`;
-		const bytes = Buffer.from([0, 255, 17, 253]);
+		const bytes = Buffer.alloc(1024 ** 2 + 19, 253);
 		const manifest = {
 			kind: "full",
 			baseSequence: 0,
-			workspaceBytes: 4,
+			workspaceBytes: bytes.length,
 			parts: [
 				{
 					sizeBytes: bytes.length,
@@ -165,7 +174,7 @@ it.each(["fake", "s3"] as const)(
 			headers: {
 				...auth,
 				"Content-Type": "application/octet-stream",
-				"Content-Length": "4",
+				"Content-Length": String(bytes.length),
 			},
 			body: bytes,
 		});
@@ -214,14 +223,65 @@ it.each(["fake", "s3"] as const)(
 			).status,
 		).toBe(404);
 		expect((await post(round, restoreAuth)).status).toBe(404);
+		for (const [target, credentials] of [
+			[restorePath, headers(otherSandbox, restore.operationId, 2)],
+			[restorePath.replace(own.sessionId, other.sessionId), restoreAuth],
+			[restorePath, headers(sandboxId, restore.operationId, 2, 2)],
+		] as const) {
+			for (const suffix of ["", "/parts/0"]) {
+				const rejected = await app.request(`${target}${suffix}`, {
+					headers: credentials,
+				});
+				expect(rejected.status).toBe(404);
+				expect(await rejected.text()).toBe(denialBody);
+			}
+		}
 		const download = await app.request(`${restorePath}/parts/0`, {
 			headers: restoreAuth,
 		});
 		expect(download.status).toBe(200);
-		expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
+		expect(Buffer.from(await download.arrayBuffer()).equals(bytes)).toBe(true);
 		await sql`update platform.outbox_items set status='succeeded', lease_owner=null, lease_expires_at=null where id=${itemId}`;
 		expect(
 			(await app.request(restorePath, { headers: restoreAuth })).status,
 		).toBe(404);
+		// A process can lose its SQL write after the object adapter accepted the bytes.
+		const orphan = await seedWorkspaceCheckpointExecution(sql);
+		const orphanRequest = {
+			sessionId: orphan.sessionId,
+			purpose: "round" as const,
+			operationId: orphan.operationId,
+			authorize: () => true,
+		};
+		const reserved = await store.reserve(orphanRequest, manifest, {
+			maxPartBytes,
+			maxDeltas: 2,
+			maxDeltaBytes: maxPartBytes,
+		});
+		if (reserved?.outcome !== "upload" || !reserved.intent.parts[0])
+			throw new Error("Expected reserved part");
+		const orphanPart = reserved.intent.parts[0];
+		const putPending = () =>
+			storage.upload({
+				objectRef: orphanPart.objectRef,
+				expiresAt: new Date(Date.now() + 10_000).toISOString(),
+				descriptor: {
+					sizeBytes: orphanPart.sizeBytes,
+					sha256: orphanPart.sha256,
+					name: "checkpoint-part",
+					mediaType: "application/octet-stream",
+				},
+				body: new Response(bytes).body as ReadableStream<Uint8Array>,
+			});
+		const accepted = await putPending();
+		await sql`update platform.session_sandbox_allocations set resource_fence=2 where conversation_id=${orphan.sessionId}`;
+		expect(
+			await store.recordPart(orphanRequest, 0, orphanPart.objectRef, accepted),
+		).toBe(false);
+		expect(await store.cleanupPending(storage)).toBe(true);
+		expect(
+			await storage.inspect(orphanPart.objectRef, accepted.version),
+		).toBeNull();
+		await expect(putPending()).rejects.toMatchObject({ code: "conflict" });
 	},
 );

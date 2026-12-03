@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type {
+	FileReconciliationStorageV1,
 	SessionSandboxFileExchangeBindingV1,
 	SessionSandboxReconciliationClaimV1,
 	StoredFileObjectV1,
@@ -102,13 +103,17 @@ type State = {
 	>;
 	readonly lifecycle?: LifecycleAdmission;
 	readonly overLimitSince?: string;
-	readonly cleanup?: readonly ConfirmedPart[];
+	readonly cleanup?: readonly ReservedPart[];
+	readonly cleanupAttemptedAt?: string;
 };
+type CheckpointSql = Transaction | postgres.ReservedSql;
+
 type Allocation = {
 	sandbox_id: string;
 	agent_id: string;
 	actor_id: string;
 	session_generation: string;
+	conversation_generation: string;
 	resource_fence: string;
 	authorization_revision: string;
 	namespace: string | null;
@@ -172,13 +177,17 @@ function validUpload(
 	);
 }
 
-async function allocation(transaction: Transaction, sessionId: string) {
+async function allocation(
+	transaction: CheckpointSql,
+	sessionId: string,
+	includeStale = false,
+) {
 	const [conversation] =
 		await transaction`select id from platform.conversations where id = ${sessionId} for update`;
 	if (!conversation) return undefined;
 	const [row] = await transaction<Allocation[]>`
 		select a.sandbox_id, a.agent_id, a.actor_id, a.session_generation::text,
-			a.resource_fence::text, c.authorization_revision, a.status, a.desired_state,
+			a.resource_fence::text, c.session_generation::text as conversation_generation, c.authorization_revision, a.status, a.desired_state,
 			a.resource_observation->>'status' as observation,
 			a.resource_policy->>'namespace' as namespace,
 			(select case when count(*)=1 then min(r->>'uid') end
@@ -189,7 +198,8 @@ async function allocation(transaction: Transaction, sessionId: string) {
 		from platform.session_sandbox_allocations a
 		join platform.conversations c on c.id=a.conversation_id and c.agent_id=a.agent_id
 			and c.actor_id=a.actor_id and c.principal_type=a.principal_type
-			and c.channel_id=a.channel_id and c.session_generation=a.session_generation
+			and c.channel_id=a.channel_id
+			and (${includeStale} or c.session_generation=a.session_generation)
 		where a.conversation_id=${sessionId} and a.workspace_storage='checkpoint'
 		for update of a
 	`;
@@ -297,7 +307,7 @@ async function operation(
 }
 
 async function writeState(
-	transaction: Transaction,
+	transaction: CheckpointSql,
 	sandboxId: string,
 	state: State,
 ) {
@@ -343,6 +353,73 @@ function confirmed(part: ReservedPart): part is ConfirmedPart {
 	return part.stored !== undefined;
 }
 
+function retirePending(state: State): State {
+	if (!state.pending) return state;
+	const { pending, ...retained } = state;
+	return { ...retained, cleanup: [...(state.cleanup ?? []), ...pending.parts] };
+}
+
+async function retireStalePending(
+	transaction: CheckpointSql,
+	sessionId: string,
+	row: Allocation,
+	state: State,
+): Promise<State> {
+	const { pending } = state;
+	if (!pending) return state;
+	if (
+		pending.generation !== Number(row.session_generation) ||
+		pending.generation !== Number(row.conversation_generation) ||
+		pending.resourceFence !== Number(row.resource_fence)
+	)
+		return retirePending(state);
+	const [settled] = await transaction`
+		select 1 from platform.conversation_executions
+		where conversation_id=${sessionId} and sandbox_id=${row.sandbox_id}
+			and checkpoint_admission->>'operationId'=${pending.operationId}
+			and status in ('failed','cancelled') and checkpoint_result is null
+	`;
+	return settled ? retirePending(state) : state;
+}
+
+// The dispatch transaction has already proved the Runtime never submitted this Turn.
+export async function retireUnsentWorkspaceCheckpoint(
+	transaction: Transaction,
+	sessionId: string,
+	executionId: string,
+) {
+	const [execution] = await transaction<{ operation_id: string | null }[]>`
+		select checkpoint_admission->>'operationId' as operation_id
+		from platform.conversation_executions where execution_id=${executionId}
+	`;
+	if (!execution?.operation_id) return;
+	const row = await allocation(transaction, sessionId);
+	if (row?.state?.pending?.operationId === execution.operation_id)
+		await writeState(transaction, row.sandbox_id, retirePending(row.state));
+}
+
+type CleanupStorage = FileReconciliationStorageV1 & {
+	fenceUpload(objectRef: string): Promise<{ readonly version: string }>;
+};
+
+async function removeRetiredPart(storage: CleanupStorage, part: ReservedPart) {
+	if (part.stored) {
+		await storage.remove(part.objectRef, part.stored.version);
+		return true;
+	}
+	// The retired intent never pinned a version. Fence any late conditional PUT
+	// before enumerating the immutable versions for this one reserved key.
+	const fence = await storage.fenceUpload(part.objectRef);
+	const page = await storage.scan(null, 16, part.objectRef);
+	for (const object of page.objects) {
+		if (object.objectRef !== part.objectRef)
+			throw new Error("Checkpoint cleanup scope mismatch");
+		if (object.version !== fence.version)
+			await storage.remove(part.objectRef, object.version);
+	}
+	return page.cursor === null;
+}
+
 export class PostgresWorkspaceCheckpointStoreV1 {
 	readonly #client;
 
@@ -363,37 +440,23 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 			const context = await operation(transaction, request);
 			if (!context || request.purpose === "restore") return undefined;
 			const { state, sequence } = context;
-			if (!validUpload(upload, limits)) return { outcome: "invalid" } as const;
 			if (context.result)
 				return context.result.requestDigest === requestDigest(upload)
 					? ({ outcome: context.result.outcome, sequence } as const)
 					: ({ outcome: "conflict" } as const);
-			const pending = state.pending;
-			if (
-				pending &&
-				pending.generation === Number(context.allocation.session_generation) &&
-				pending.resourceFence === Number(context.allocation.resource_fence)
-			) {
-				if (pending.operationId === request.operationId)
-					return isDeepStrictEqual(pending.upload, upload)
-						? ({ outcome: "upload", intent: pending } as const)
-						: ({ outcome: "conflict" } as const);
-				const [settled] = await transaction`
-					select 1 from platform.conversation_executions
-					where conversation_id=${request.sessionId} and sandbox_id=${context.allocation.sandbox_id}
-						and checkpoint_admission->>'operationId'=${pending.operationId}
-						and status in ('failed','cancelled') and checkpoint_result is null
-				`;
-				if (!settled) return { outcome: "conflict" } as const;
+			const cleared = await retireStalePending(
+				transaction,
+				request.sessionId,
+				context.allocation,
+				state,
+			);
+			if (cleared.pending) {
+				return cleared.pending.operationId === request.operationId &&
+					isDeepStrictEqual(cleared.pending.upload, upload)
+					? ({ outcome: "upload", intent: cleared.pending } as const)
+					: ({ outcome: "conflict" } as const);
 			}
-			const { pending: _pending, ...retained } = state;
-			const cleared = {
-				...retained,
-				cleanup: [
-					...(state.cleanup ?? []),
-					...(pending?.parts.filter(confirmed) ?? []),
-				],
-			};
+			if (!validUpload(upload, limits)) return { outcome: "invalid" } as const;
 			const base = state.current?.sequence ?? 0;
 			if (
 				upload.baseSequence !== base ||
@@ -477,7 +540,12 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 			};
 			if (!(await currentLifecycleLease(transaction, sessionId, admission)))
 				return undefined;
-			const { lifecycle: _lifecycle, ...restorable } = state;
+			const cleared =
+				state.pending &&
+				state.pending.operationId === state.lifecycle?.operationId
+					? retirePending(state)
+					: await retireStalePending(transaction, sessionId, row, state);
+			const { lifecycle: _lifecycle, ...restorable } = cleared;
 			await writeState(transaction, row.sandbox_id, {
 				...restorable,
 				restore: admission,
@@ -515,7 +583,12 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 				row.desired_state !== "stopped"
 			)
 				return undefined;
-			const state = row.state ?? {};
+			const state = await retireStalePending(
+				transaction,
+				sessionId,
+				row,
+				row.state ?? {},
+			);
 			const original = state.lifecycle;
 			const existing =
 				original?.generation === claim.sandbox.generation &&
@@ -719,26 +792,82 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 		});
 	}
 
-	async cleanup(
-		sessionId: string,
-		remove: (ref: string, version: string) => Promise<void>,
-	) {
-		const candidates = await this.#client.begin(async (transaction) => {
-			const row = await allocation(transaction, sessionId);
-			return row?.state?.cleanup?.slice(0, 16) ?? [];
-		});
-		for (const part of candidates) {
-			await remove(part.objectRef, part.stored.version);
-			await this.#client.begin(async (transaction) => {
-				const row = await allocation(transaction, sessionId);
-				if (!row?.state?.cleanup) return;
-				await writeState(transaction, row.sandbox_id, {
-					...row.state,
-					cleanup: row.state.cleanup.filter(
-						(candidate) => candidate.objectRef !== part.objectRef,
-					),
-				});
-			});
+	async cleanupPending(storage: CleanupStorage) {
+		const [target] = await this.#client<
+			{ sandbox_id: string; conversation_id: string }[]
+		>`
+			select a.sandbox_id, a.conversation_id from platform.session_sandbox_allocations a
+			join platform.conversations c on c.id=a.conversation_id
+			where a.workspace_storage='checkpoint' and (
+				jsonb_array_length(coalesce(a.checkpoint_state->'cleanup','[]')) > 0 or
+				(a.checkpoint_state ? 'pending' and (
+					a.checkpoint_state->'pending'->>'resourceFence' <> a.resource_fence::text or
+					a.checkpoint_state->'pending'->>'generation' <> a.session_generation::text or
+					a.checkpoint_state->'pending'->>'generation' <> c.session_generation::text or
+					exists (select 1 from platform.conversation_executions e where e.sandbox_id=a.sandbox_id
+						and e.checkpoint_admission->>'operationId'=a.checkpoint_state->'pending'->>'operationId'
+						and e.status in ('failed','cancelled') and e.checkpoint_result is null)
+				))
+			)
+			order by a.checkpoint_state->>'cleanupAttemptedAt' nulls first, a.sandbox_id
+			limit 1
+		`;
+		if (!target) return false;
+		const lockKey = `workspace-checkpoint-cleanup:${target.sandbox_id}`;
+		const client = await this.#client.reserve();
+		try {
+			const [claim] = await client<{ owned: boolean }[]>`
+				select pg_try_advisory_lock(hashtextextended(${lockKey},0)) as owned`;
+			if (!claim?.owned) return false;
+			try {
+				await client`begin`;
+				let parts: readonly ReservedPart[];
+				try {
+					const row = await allocation(client, target.conversation_id, true);
+					if (!row || row.sandbox_id !== target.sandbox_id) {
+						await client`rollback`;
+						return false;
+					}
+					const state = await retireStalePending(
+						client,
+						target.conversation_id,
+						row,
+						row.state ?? {},
+					);
+					await writeState(client, row.sandbox_id, {
+						...state,
+						cleanupAttemptedAt: new Date().toISOString(),
+					});
+					parts = state.cleanup?.slice(0, 16) ?? [];
+					await client`commit`;
+				} catch (error) {
+					await client`rollback`;
+					throw error;
+				}
+				const attempted: string[] = [];
+				const removed: string[] = [];
+				for (const part of parts) {
+					attempted.push(part.objectRef);
+					try {
+						if (await removeRetiredPart(storage, part))
+							removed.push(part.objectRef);
+					} catch {
+						// Keep the durable candidate so another pass can resume after I/O failure.
+					}
+				}
+				if (attempted.length)
+					await client`update platform.session_sandbox_allocations a
+						set checkpoint_state=jsonb_set(a.checkpoint_state,'{cleanup}',(
+							select coalesce(jsonb_agg(item order by item->>'objectRef'=any(${attempted}::text[]), ordinal),'[]')
+							from jsonb_array_elements(a.checkpoint_state->'cleanup') with ordinality as entries(item,ordinal)
+							where not (item->>'objectRef'=any(${removed}::text[]))
+						)) where a.sandbox_id=${target.sandbox_id}`;
+				return parts.length > 0;
+			} finally {
+				await client`select pg_advisory_unlock(hashtextextended(${lockKey},0))`;
+			}
+		} finally {
+			client.release();
 		}
 	}
 }

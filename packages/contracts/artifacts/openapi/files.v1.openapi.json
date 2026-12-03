@@ -897,6 +897,12 @@
         ],
         "type": "object"
       }
+    },
+    "securitySchemes": {
+      "WorkspaceCheckpointBearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
     }
   },
   "info": {
@@ -1352,14 +1358,6 @@
             "name": "conversationId",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {}
-                ],
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
               "minLength": 1,
               "type": "string"
             }
@@ -1369,27 +1367,7 @@
             "name": "purpose",
             "required": true,
             "schema": {
-              "def": {
-                "type": "literal",
-                "values": [
-                  "restore"
-                ]
-              },
-              "type": "literal",
-              "values": {}
-            }
-          },
-          {
-            "in": "header",
-            "name": "Authorization",
-            "required": true,
-            "schema": {
-              "def": {
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
-              "minLength": null,
+              "const": "restore",
               "type": "string"
             }
           },
@@ -1398,16 +1376,8 @@
             "name": "X-Platform-Checkpoint-Operation",
             "required": true,
             "schema": {
-              "def": {
-                "abort": false,
-                "check": "string_format",
-                "format": "uuid",
-                "pattern": {},
-                "type": "string"
-              },
               "format": "uuid",
-              "maxLength": null,
-              "minLength": null,
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
               "type": "string"
             }
           }
@@ -1492,7 +1462,12 @@
           "404": {
             "description": "Operation, authorization or selected object unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "WorkspaceCheckpointBearer": []
+          }
+        ]
       },
       "post": {
         "operationId": "reserveWorkspaceCheckpoint",
@@ -1502,14 +1477,6 @@
             "name": "conversationId",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {}
-                ],
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
               "minLength": 1,
               "type": "string"
             }
@@ -1519,35 +1486,10 @@
             "name": "purpose",
             "required": true,
             "schema": {
-              "def": {
-                "entries": {
-                  "lifecycle": "lifecycle",
-                  "round": "round"
-                },
-                "type": "enum"
-              },
-              "enum": {
-                "lifecycle": "lifecycle",
-                "round": "round"
-              },
-              "options": [
+              "enum": [
                 "round",
                 "lifecycle"
               ],
-              "type": "enum"
-            }
-          },
-          {
-            "in": "header",
-            "name": "Authorization",
-            "required": true,
-            "schema": {
-              "def": {
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
-              "minLength": null,
               "type": "string"
             }
           },
@@ -1556,16 +1498,8 @@
             "name": "X-Platform-Checkpoint-Operation",
             "required": true,
             "schema": {
-              "def": {
-                "abort": false,
-                "check": "string_format",
-                "format": "uuid",
-                "pattern": {},
-                "type": "string"
-              },
               "format": "uuid",
-              "maxLength": null,
-              "minLength": null,
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
               "type": "string"
             }
           }
@@ -1735,7 +1669,12 @@
           "404": {
             "description": "Operation, authorization or selected object unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "WorkspaceCheckpointBearer": []
+          }
+        ]
       }
     },
     "/internal/v1/files/conversations/{conversationId}/checkpoints/{purpose}/confirm": {
@@ -1747,14 +1686,6 @@
             "name": "conversationId",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {}
-                ],
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
               "minLength": 1,
               "type": "string"
             }
@@ -1764,35 +1695,10 @@
             "name": "purpose",
             "required": true,
             "schema": {
-              "def": {
-                "entries": {
-                  "lifecycle": "lifecycle",
-                  "round": "round"
-                },
-                "type": "enum"
-              },
-              "enum": {
-                "lifecycle": "lifecycle",
-                "round": "round"
-              },
-              "options": [
+              "enum": [
                 "round",
                 "lifecycle"
               ],
-              "type": "enum"
-            }
-          },
-          {
-            "in": "header",
-            "name": "Authorization",
-            "required": true,
-            "schema": {
-              "def": {
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
-              "minLength": null,
               "type": "string"
             }
           },
@@ -1801,16 +1707,8 @@
             "name": "X-Platform-Checkpoint-Operation",
             "required": true,
             "schema": {
-              "def": {
-                "abort": false,
-                "check": "string_format",
-                "format": "uuid",
-                "pattern": {},
-                "type": "string"
-              },
               "format": "uuid",
-              "maxLength": null,
-              "minLength": null,
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
               "type": "string"
             }
           }
@@ -1848,7 +1746,12 @@
           "404": {
             "description": "Operation, authorization or selected object unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "WorkspaceCheckpointBearer": []
+          }
+        ]
       }
     },
     "/internal/v1/files/conversations/{conversationId}/checkpoints/{purpose}/parts/{part}": {
@@ -1861,14 +1764,6 @@
             "name": "conversationId",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {}
-                ],
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
               "minLength": 1,
               "type": "string"
             }
@@ -1878,45 +1773,7 @@
             "name": "purpose",
             "required": true,
             "schema": {
-              "def": {
-                "type": "literal",
-                "values": [
-                  "restore"
-                ]
-              },
-              "type": "literal",
-              "values": {}
-            }
-          },
-          {
-            "in": "header",
-            "name": "Authorization",
-            "required": true,
-            "schema": {
-              "def": {
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
-              "minLength": null,
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-Platform-Checkpoint-Operation",
-            "required": true,
-            "schema": {
-              "def": {
-                "abort": false,
-                "check": "string_format",
-                "format": "uuid",
-                "pattern": {},
-                "type": "string"
-              },
-              "format": "uuid",
-              "maxLength": null,
-              "minLength": null,
+              "const": "restore",
               "type": "string"
             }
           },
@@ -1925,32 +1782,19 @@
             "name": "part",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {
-                    "def": {
-                      "abort": false,
-                      "check": "number_format",
-                      "format": "safeint",
-                      "type": "number"
-                    },
-                    "format": "safeint",
-                    "isFinite": true,
-                    "isInt": true,
-                    "maxValue": 9007199254740991,
-                    "minValue": -9007199254740991,
-                    "type": "number"
-                  },
-                  {}
-                ],
-                "type": "number"
-              },
-              "format": "safeint",
-              "isFinite": true,
-              "isInt": true,
-              "maxValue": 9007199254740991,
-              "minValue": 0,
-              "type": "number"
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Platform-Checkpoint-Operation",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
             }
           }
         ],
@@ -1969,7 +1813,12 @@
           "404": {
             "description": "Operation, authorization or selected object unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "WorkspaceCheckpointBearer": []
+          }
+        ]
       },
       "put": {
         "operationId": "uploadWorkspaceCheckpointPart",
@@ -1979,14 +1828,6 @@
             "name": "conversationId",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {}
-                ],
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
               "minLength": 1,
               "type": "string"
             }
@@ -1996,53 +1837,10 @@
             "name": "purpose",
             "required": true,
             "schema": {
-              "def": {
-                "entries": {
-                  "lifecycle": "lifecycle",
-                  "round": "round"
-                },
-                "type": "enum"
-              },
-              "enum": {
-                "lifecycle": "lifecycle",
-                "round": "round"
-              },
-              "options": [
+              "enum": [
                 "round",
                 "lifecycle"
               ],
-              "type": "enum"
-            }
-          },
-          {
-            "in": "header",
-            "name": "Authorization",
-            "required": true,
-            "schema": {
-              "def": {
-                "type": "string"
-              },
-              "format": null,
-              "maxLength": null,
-              "minLength": null,
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-Platform-Checkpoint-Operation",
-            "required": true,
-            "schema": {
-              "def": {
-                "abort": false,
-                "check": "string_format",
-                "format": "uuid",
-                "pattern": {},
-                "type": "string"
-              },
-              "format": "uuid",
-              "maxLength": null,
-              "minLength": null,
               "type": "string"
             }
           },
@@ -2051,32 +1849,19 @@
             "name": "part",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {
-                    "def": {
-                      "abort": false,
-                      "check": "number_format",
-                      "format": "safeint",
-                      "type": "number"
-                    },
-                    "format": "safeint",
-                    "isFinite": true,
-                    "isInt": true,
-                    "maxValue": 9007199254740991,
-                    "minValue": -9007199254740991,
-                    "type": "number"
-                  },
-                  {}
-                ],
-                "type": "number"
-              },
-              "format": "safeint",
-              "isFinite": true,
-              "isInt": true,
-              "maxValue": 9007199254740991,
-              "minValue": 0,
-              "type": "number"
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Platform-Checkpoint-Operation",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
             }
           },
           {
@@ -2084,32 +1869,9 @@
             "name": "Content-Length",
             "required": true,
             "schema": {
-              "def": {
-                "checks": [
-                  {
-                    "def": {
-                      "abort": false,
-                      "check": "number_format",
-                      "format": "safeint",
-                      "type": "number"
-                    },
-                    "format": "safeint",
-                    "isFinite": true,
-                    "isInt": true,
-                    "maxValue": 9007199254740991,
-                    "minValue": -9007199254740991,
-                    "type": "number"
-                  },
-                  {}
-                ],
-                "type": "number"
-              },
-              "format": "safeint",
-              "isFinite": true,
-              "isInt": true,
-              "maxValue": 9007199254740991,
-              "minValue": 0,
-              "type": "number"
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
             }
           }
         ],
@@ -2131,7 +1893,12 @@
           "404": {
             "description": "Operation, authorization or selected object unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "WorkspaceCheckpointBearer": []
+          }
+        ]
       }
     },
     "/internal/v1/files/exchange": {

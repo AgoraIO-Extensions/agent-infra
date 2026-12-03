@@ -3691,3 +3691,32 @@ describe("Runtime safety evidence read (Spec §18.5.1, #4358 I1)", () => {
 		});
 	});
 });
+
+it("projects only a Platform checkpoint receipt as the structured unsaved fact", () => {
+	const summary = {
+		eventType: "execution.detail",
+		eventPayload: {
+			type: "execution.detail",
+			category: "status",
+			summary: "本轮改动未保存",
+		},
+		eventId: "event-checkpoint",
+		executionId: "execution-checkpoint",
+		conversationId: "conversation-checkpoint",
+		conversationCursor: "cursor-checkpoint",
+		sequence: 1,
+		occurredAt: new Date("2026-12-03T00:00:00Z"),
+		traceId: null,
+	} as const;
+	expect(eventProjection(summary)).toMatchObject({ type: "execution.detail" });
+	expect(
+		eventProjection({ ...summary, workspaceCheckpointOverLimit: true }),
+	).toMatchObject({
+		schemaVersion: 2,
+		type: "execution.workspace_checkpoint",
+		payload: { outcome: "over_limit" },
+	});
+	expect(
+		eventProjectionV1({ ...summary, workspaceCheckpointOverLimit: true }),
+	).toBeUndefined();
+});

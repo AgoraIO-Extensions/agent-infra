@@ -118,6 +118,8 @@ import {
 	workspaceCheckpointAllowsHostTerminal,
 } from "./workspace-checkpoint-dispatch.js";
 
+import { retireUnsentWorkspaceCheckpoint } from "./workspace-checkpoint-store.js";
+
 export interface PostgresConversationDispatchOptionsV1 {
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly evaluationPolicy?: EvaluationCurrentPolicyReaderV1;
@@ -1647,14 +1649,20 @@ export class PostgresConversationDispatchStoreV1
 				`;
 				if (recorded.length !== 1) throw new StaleDispatchLease();
 			}
+			await retireUnsentWorkspaceCheckpoint(
+				transaction,
+				input.claim.conversationId,
+				input.claim.executionId,
+			);
 			const rows = await transaction<{ execution_id: string }[]>`
 				update platform.conversation_executions
-				set status = ${original}, managed_runtime_target = null, updated_at = clock_timestamp()
+				set status = ${original}, managed_runtime_target = null,
+					required_checkpoint_sequence=null, checkpoint_admission=null, updated_at = clock_timestamp()
 				where execution_id = ${input.claim.executionId}
 					and conversation_id = ${input.claim.conversationId}
 					and session_generation = ${input.claim.sessionGeneration}
 					and delivery_fence = ${input.claim.executionDeliveryFence}
-					and status = 'unknown'
+					and status = 'unknown' and checkpoint_result is null
 				returning execution_id
 			`;
 			if (rows.length !== 1) throw new StaleDispatchLease();

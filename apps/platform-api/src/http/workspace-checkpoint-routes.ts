@@ -150,13 +150,6 @@ export function registerWorkspaceCheckpointRoutesV1(
 			release,
 		};
 	}
-	async function clean(request: WorkspaceCheckpointAccessV1) {
-		await store
-			.cleanup(request.sessionId, (objectRef, version) =>
-				storage.remove(objectRef, version),
-			)
-			.catch(() => {});
-	}
 	app.post(
 		root,
 		scope(async (context) => {
@@ -244,7 +237,6 @@ export function registerWorkspaceCheckpointRoutesV1(
 				});
 				if (!result) return fail(context);
 				if (result.outcome === "incomplete") return fail(context, "CONFLICT");
-				await clean(request);
 				return context.json(result);
 			} finally {
 				release();

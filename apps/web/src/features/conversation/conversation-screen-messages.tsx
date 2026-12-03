@@ -357,9 +357,8 @@ export function ConversationMessages({
 			workspaceUnsaved={events.some(
 				(event) =>
 					event.executionId === executionId &&
-					event.type === "execution.detail" &&
-					event.payload.category === "status" &&
-					event.payload.summary === "本轮改动未保存",
+					event.type === "execution.workspace_checkpoint" &&
+					event.payload.outcome === "over_limit",
 			)}
 			fallback={executionId ? fallbacks.get(executionId) : undefined}
 			earlier={

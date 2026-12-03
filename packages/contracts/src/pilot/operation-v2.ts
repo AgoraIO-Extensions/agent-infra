@@ -134,6 +134,13 @@ export const ResultFileEventV2Schema = z.strictObject({
 	}),
 });
 
+/** Published only from the Platform's committed over-limit checkpoint receipt. */
+export const WorkspaceCheckpointEventV2Schema =
+	ExecutionOperationEventV2Schema.extend({
+		type: z.literal("execution.workspace_checkpoint"),
+		payload: z.strictObject({ outcome: z.literal("over_limit") }),
+	});
+
 /** Mixed history preserves each original event version and stable reference. */
 export const PersistedConversationEventV2Schema = z.union([
 	PersistedConversationEventV1Schema,
@@ -142,6 +149,7 @@ export const PersistedConversationEventV2Schema = z.union([
 	BrowserSideEffectEventV2Schema,
 	ModelSelectionFallbackEventV2Schema,
 	ResultFileEventV2Schema,
+	WorkspaceCheckpointEventV2Schema,
 ]);
 
 /**

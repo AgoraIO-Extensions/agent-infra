@@ -2465,7 +2465,20 @@ export type PersistedConversationEventV1 = {
     type: 'conversation.error';
 } | ModelSelectionFallbackEventV1;
 
-export type PersistedConversationEventV2 = PersistedConversationEventV1 | ExecutionOperationEventV2 | BrowserHandoffEventV2 | BrowserSideEffectEventV2 | ModelSelectionFallbackEventV2 | ResultFileEventV2;
+export type PersistedConversationEventV2 = PersistedConversationEventV1 | ExecutionOperationEventV2 | BrowserHandoffEventV2 | BrowserSideEffectEventV2 | ModelSelectionFallbackEventV2 | ResultFileEventV2 | {
+    conversationCursor: string;
+    conversationId: string;
+    eventId: SseEventIdV1;
+    executionId: string;
+    kind: 'event';
+    occurredAt: string;
+    payload: {
+        outcome: 'over_limit';
+    };
+    schemaVersion: 2;
+    sequence: number;
+    type: 'execution.workspace_checkpoint';
+};
 
 export type PersonalApiCredentialIssueRequestV1 = {
     expiresAt: string | null;

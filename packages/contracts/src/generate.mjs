@@ -18,6 +18,7 @@ import {
 	fileSchemasV1,
 	runtimeFileExchangeOpenApiPathsV1,
 	workspaceCheckpointFilePathsV1,
+	workspaceCheckpointFileSecurityV1,
 } from "./files.ts";
 import {
 	IdempotencyKeyV1Schema,
@@ -1273,7 +1274,10 @@ function buildArtifacts() {
 				...runtimeFileExchangeOpenApiPathsV1,
 				...workspaceCheckpointFilePathsV1,
 			},
-			components: { schemas: fileSchemasV1 },
+			components: {
+				schemas: fileSchemasV1,
+				securitySchemes: workspaceCheckpointFileSecurityV1,
+			},
 		}),
 		platformAuthOpenapi: createDocument({
 			openapi: "3.1.0",

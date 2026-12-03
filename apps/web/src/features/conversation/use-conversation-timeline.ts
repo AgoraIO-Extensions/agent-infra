@@ -80,6 +80,7 @@ export function useConversationTimeline({
 				event.type === "task.status" ||
 				event.type === "execution.operation" ||
 				event.type === "execution.detail" ||
+				event.type === "execution.workspace_checkpoint" ||
 				event.type === "conversation.error"),
 	)?.eventId;
 	const execution = useQuery({

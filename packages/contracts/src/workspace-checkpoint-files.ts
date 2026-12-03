@@ -44,35 +44,25 @@ export const WorkspaceCheckpointRestoreV1Schema = z.strictObject({
 
 const root =
 	"/internal/v1/files/conversations/{conversationId}/checkpoints/{purpose}";
-const parameters = (purpose: z.ZodType) => [
-	{
-		name: "conversationId",
-		in: "path" as const,
-		required: true,
-		schema: OpaqueIdV1Schema,
-	},
-	{ name: "purpose", in: "path" as const, required: true, schema: purpose },
-	{
-		name: "Authorization",
-		in: "header" as const,
-		required: true,
-		schema: z.string(),
-	},
-	{
-		name: "X-Platform-Checkpoint-Operation",
-		in: "header" as const,
-		required: true,
-		schema: WorkspaceCheckpointOperationIdV1Schema,
-	},
-];
-const writeParameters = parameters(z.enum(["round", "lifecycle"]));
-const restoreParameters = parameters(z.literal("restore"));
-const partIndex = {
-	name: "part",
-	in: "path" as const,
-	required: true,
-	schema: size,
+export const workspaceCheckpointFileSecurityV1 = {
+	WorkspaceCheckpointBearer: { type: "http", scheme: "bearer" },
+} as const;
+const security = [{ WorkspaceCheckpointBearer: [] }];
+const operationHeader = {
+	"X-Platform-Checkpoint-Operation": WorkspaceCheckpointOperationIdV1Schema,
 };
+const writePurpose = z.enum(["round", "lifecycle"]);
+const restorePurpose = z.literal("restore");
+const path = (purpose: z.ZodType, parts = {}) =>
+	z.strictObject({
+		conversationId: OpaqueIdV1Schema,
+		purpose,
+		...parts,
+	});
+const requestParams = (purpose: z.ZodType) => ({
+	path: path(purpose),
+	header: z.strictObject(operationHeader),
+});
 const bytes = {
 	"application/octet-stream": { schema: z.string().meta({ format: "binary" }) },
 };
@@ -88,7 +78,8 @@ export const workspaceCheckpointFilePathsV1 = {
 	[root]: {
 		post: {
 			operationId: "reserveWorkspaceCheckpoint",
-			parameters: writeParameters,
+			security,
+			requestParams: requestParams(writePurpose),
 			requestBody: {
 				required: true,
 				content: {
@@ -102,7 +93,8 @@ export const workspaceCheckpointFilePathsV1 = {
 		},
 		get: {
 			operationId: "readWorkspaceCheckpointRestore",
-			parameters: restoreParameters,
+			security,
+			requestParams: requestParams(restorePurpose),
 			responses: {
 				"200": jsonResponse(WorkspaceCheckpointRestoreV1Schema),
 				"404": unavailable,
@@ -112,16 +104,14 @@ export const workspaceCheckpointFilePathsV1 = {
 	[`${root}/parts/{part}`]: {
 		put: {
 			operationId: "uploadWorkspaceCheckpointPart",
-			parameters: [
-				...writeParameters,
-				partIndex,
-				{
-					name: "Content-Length",
-					in: "header" as const,
-					required: true,
-					schema: size,
-				},
-			],
+			security,
+			requestParams: {
+				path: path(writePurpose, { part: size }),
+				header: z.strictObject({
+					...operationHeader,
+					"Content-Length": size,
+				}),
+			},
 			requestBody: { required: true, content: bytes },
 			responses: {
 				"204": { description: "Part fixed to an object version" },
@@ -132,7 +122,11 @@ export const workspaceCheckpointFilePathsV1 = {
 			operationId: "downloadWorkspaceCheckpointPart",
 			description:
 				"Index is zero-based across the ordered recovery chain, including all parts of each archive in order.",
-			parameters: [...restoreParameters, partIndex],
+			security,
+			requestParams: {
+				...requestParams(restorePurpose),
+				path: path(restorePurpose, { part: size }),
+			},
 			responses: {
 				"200": {
 					description: "Part bytes from the fixed version",
@@ -145,7 +139,8 @@ export const workspaceCheckpointFilePathsV1 = {
 	[`${root}/confirm`]: {
 		post: {
 			operationId: "confirmWorkspaceCheckpoint",
-			parameters: writeParameters,
+			security,
+			requestParams: requestParams(writePurpose),
 			responses: {
 				"200": jsonResponse(WorkspaceCheckpointWriteResultV1Schema),
 				"404": unavailable,

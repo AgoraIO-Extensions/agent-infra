@@ -2447,16 +2447,26 @@ function isWorkspaceCheckpointFileOpenApiAddition(previous, current) {
 		)
 	)
 		return false;
-	const added = Object.fromEntries(
-		paths.map((path) => [path, current.paths[path]]),
-	);
+	const scheme = "WorkspaceCheckpointBearer";
+	if (previous.components?.securitySchemes?.[scheme] !== undefined)
+		return false;
+	const added = {
+		paths: Object.fromEntries(paths.map((path) => [path, current.paths[path]])),
+		scheme: current.components?.securitySchemes?.[scheme],
+	};
 	if (
 		createHash("sha256").update(JSON.stringify(added)).digest("hex") !==
-		"c6bc5a69886453b71ede30d3b72d6ed98d415ee25ee92a7e4fa3b24744232298"
+		"b8c4ca02944399bcc5d6420836a7fd56e4107f2a44371da689c8b8b6a0cdfea4"
 	)
 		return false;
 	const normalized = structuredClone(current);
 	for (const path of paths) delete normalized.paths[path];
+	delete normalized.components.securitySchemes[scheme];
+	if (
+		!Object.keys(normalized.components.securitySchemes).length &&
+		previous.components?.securitySchemes === undefined
+	)
+		delete normalized.components.securitySchemes;
 	return sameValue(previous, normalized);
 }
 
@@ -8080,6 +8090,41 @@ function normalizeMaterialDelivery4264(document) {
 	return invalid ? document : copy;
 }
 
+// #4989 adds the exact, Platform-authored checkpoint fact to the mixed event read models.
+function normalizeWorkspaceCheckpointFact(previous, current) {
+	const copy = structuredClone(current);
+	const schema = copy.components?.schemas ?? copy.$defs;
+	if (!schema) return current;
+	const previousSchema = previous.components?.schemas ?? previous.$defs;
+	const slots = (schemas) => [
+		schemas?.PersistedConversationEventV2?.anyOf,
+		schemas?.ConversationSseMessageV2?.anyOf?.[1]?.anyOf,
+		schemas?.TaskProjectionV1?.properties?.events?.items?.anyOf?.[0]?.anyOf,
+		schemas?.TaskSseMessageV1?.anyOf?.[0]?.anyOf?.[0]?.anyOf,
+	];
+	const isCheckpoint = (option) =>
+		option?.properties?.type?.const === "execution.workspace_checkpoint";
+	const prior = slots(previousSchema);
+	if (prior.some((options) => options?.some(isCheckpoint))) return current;
+	let changed = false;
+	const expected = copy.$defs
+		? "cf7e9e37b69cddd064e1bd7aa5940e7d0dda2200945fd349ec113525861e0360"
+		: "aa4af93cc8a799629db668aa7ea7511522b035b900c7a32350e47f23a110bd0f";
+	for (const options of slots(schema)) {
+		if (!options?.some(isCheckpoint)) continue;
+		const addition = options.at(-1);
+		if (
+			!isCheckpoint(addition) ||
+			createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
+				expected
+		)
+			return current;
+		options.pop();
+		changed = true;
+	}
+	return changed ? copy : current;
+}
+
 // #4266: only the explicitly negotiated archive projection/control addition.
 // Pin the new leaves; all existing authority, cursor and response fields still
 // pass through the historical compatibility checks below.
@@ -8476,6 +8521,12 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	)
 		return ["removed published application material audit action"];
 
+	const withoutCheckpoint = normalizeWorkspaceCheckpointFact(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (withoutCheckpoint !== originalCurrent)
+		return findBreakingChanges(originalPrevious, withoutCheckpoint);
 	const beforeArchive = normalizeConversationArchive4266(originalPrevious);
 	const afterArchive = normalizeConversationArchive4266(originalCurrent);
 	if (

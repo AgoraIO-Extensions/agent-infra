@@ -579,6 +579,13 @@ export function eventProjection(
 		conversationCursor: input.conversationCursor,
 		occurredAt: input.occurredAt.toISOString(),
 	};
+	if (input.workspaceCheckpointOverLimit)
+		return PersistedConversationEventV2Schema.parse({
+			...base,
+			schemaVersion: 2,
+			type: "execution.workspace_checkpoint",
+			payload: { outcome: "over_limit" },
+		});
 	if (input.eventType === "execution.operation") {
 		if (input.eventSchemaVersion !== 2)
 			throw new Error("Operation event schema is invalid");

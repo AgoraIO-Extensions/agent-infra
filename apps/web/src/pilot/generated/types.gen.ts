@@ -1319,6 +1319,19 @@ export type TaskProjectionV1 = {
         schemaVersion: 2;
         sequence: number;
         type: 'result.file';
+    } | {
+        conversationCursor: string;
+        conversationId: string;
+        eventId: SseEventIdV1;
+        executionId: string;
+        kind: 'event';
+        occurredAt: string;
+        payload: {
+            outcome: 'over_limit';
+        };
+        schemaVersion: 2;
+        sequence: number;
+        type: 'execution.workspace_checkpoint';
     } | TaskStatusEventV1>;
     executionId: string;
     output: string;
@@ -1501,6 +1514,19 @@ export type TaskSseMessageV1 = PersistedConversationEventV1 | {
     schemaVersion: 2;
     sequence: number;
     type: 'result.file';
+} | {
+    conversationCursor: string;
+    conversationId: string;
+    eventId: SseEventIdV1;
+    executionId: string;
+    kind: 'event';
+    occurredAt: string;
+    payload: {
+        outcome: 'over_limit';
+    };
+    schemaVersion: 2;
+    sequence: number;
+    type: 'execution.workspace_checkpoint';
 } | TaskStatusEventV1 | HeartbeatSignalV1 | TimelineReloadSignalV1 | AuthorizationRevokedSignalV1;
 
 export type TaskStatusEventV1 = {

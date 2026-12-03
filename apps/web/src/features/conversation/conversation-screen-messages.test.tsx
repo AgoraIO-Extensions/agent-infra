@@ -389,3 +389,49 @@ it.each(["pending", "unavailable"] as const)(
 		expect(screen.queryByText("执行完成")).toBeNull();
 	},
 );
+
+it.each([false, true])(
+	"marks the reply only for the Platform checkpoint event (%s)",
+	(platform) => {
+		const status = fact("execution-checkpoint", 1, { status: "completed" });
+		const event = PersistedConversationEventV2Schema.parse({
+			...status,
+			eventId: "event-checkpoint",
+			sequence: 2,
+			conversationCursor: "cursor-checkpoint",
+			...(platform
+				? {
+						schemaVersion: 2,
+						type: "execution.workspace_checkpoint",
+						payload: { outcome: "over_limit" },
+					}
+				: {
+						schemaVersion: 1,
+						type: "execution.detail",
+						payload: { category: "status", summary: "本轮改动未保存" },
+					}),
+		});
+		timeline(
+			[
+				message(
+					"user-1",
+					"user",
+					"处理工作区",
+					"completed",
+					"execution-checkpoint",
+				),
+				message(
+					"reply-1",
+					"assistant",
+					"处理完成",
+					"completed",
+					"execution-checkpoint",
+					"user-1",
+				),
+			],
+			[status, event],
+		);
+		const notice = screen.queryByText("本轮改动未保存");
+		expect(notice !== null).toBe(platform);
+	},
+);
