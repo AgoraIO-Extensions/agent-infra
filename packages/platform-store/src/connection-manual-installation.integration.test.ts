@@ -221,7 +221,7 @@ beforeEach(async () => {
 	await associate("agent-b", "connection-agent-b", 1);
 });
 
-async function begin(user = "alice", suffix = "a", key = randomUUID()) {
+async function begin(user = "alice", suffix = "a", key: string = randomUUID()) {
 	return use.executeInstallation({
 		userId: user,
 		identityRevision: "identity-r1",
@@ -429,7 +429,111 @@ async function claimFirst(
 		attemptId,
 		attemptOwner: worker,
 	});
+
 	return { item, attemptId, claimed };
+}
+
+it("expires an unknown supply without leaving the installation preparing", async () => {
+	const run = await fixSupply();
+	expect(
+		await manual.settleSupply({
+			commandId: run.prepare.item.commandId,
+			attemptId: run.prepare.attemptId,
+			attemptOwner: "worker-a",
+			command: "prepare",
+			authorizationId: run.authorizationId,
+			supplyAttemptId: run.supplyAttemptId,
+			outcome: "unknown",
+		}),
+	).toBe(true);
+	await client`update platform.connection_installation_authorizations
+		set expires_at=clock_timestamp()-interval '1 second'
+		where id=${run.authorizationId}`;
+
+	expect(await manual.listPending(32, ["execution-a"])).toEqual([]);
+	const [row] = await client`
+		select a.status, m.supply_state, m.registration_state,
+			c.status as prepare_status
+		from platform.connection_installation_authorizations a
+		join platform.connection_manual_installations m on m.authorization_id=a.id
+		join platform.connection_installation_commands c on c.authorization_id=a.id
+			and c.command='prepare'
+		where a.id=${run.authorizationId}`;
+	expect(row).toEqual({
+		status: "expired",
+		supply_state: "unknown",
+		registration_state: "unknown",
+		prepare_status: "unknown",
+	});
+	expect(
+		await use.executeInstallation({
+			userId: "alice",
+			identityRevision: "identity-r1",
+			command: "status",
+			authorizationId: run.authorizationId,
+			requestId: "request",
+			traceId: "trace",
+		}),
+	).toMatchObject({ status: "expired" });
+	expect(await expiryAudit(run.authorizationId)).toEqual([
+		{ reason: "authorization-expired" },
+	]);
+	await manual.listPending(32, ["execution-a"]);
+	expect(await expiryAudit(run.authorizationId)).toHaveLength(1);
+});
+
+it("expires a registered awaiting-confirmation installation and queues its revoke", async () => {
+	const { run } = await mapFirstBegin();
+	await client`update platform.connection_installation_authorizations
+		set expires_at=clock_timestamp()-interval '1 second'
+		where id=${run.authorizationId}`;
+
+	expect(await manual.listPending(32, ["execution-a"])).toMatchObject([
+		{ command: "revoke", authorizationId: run.authorizationId },
+	]);
+	const [row] = await client`
+		select a.status, m.registration_state, m.revoke_state,
+			(select status from platform.connection_installation_commands
+				where authorization_id=a.id and command='revoke') as revoke_status
+		from platform.connection_installation_authorizations a
+		join platform.connection_manual_installations m on m.authorization_id=a.id
+		where a.id=${run.authorizationId}`;
+	expect(row).toEqual({
+		status: "expired",
+		registration_state: "registered",
+		revoke_state: "pending",
+		revoke_status: "pending",
+	});
+	expect(
+		await use.executeInstallation({
+			userId: "alice",
+			identityRevision: "identity-r1",
+			command: "status",
+			authorizationId: run.authorizationId,
+			requestId: "request",
+			traceId: "trace",
+		}),
+	).toMatchObject({ status: "expired" });
+	expect(await expiryAudit(run.authorizationId)).toEqual([
+		{ reason: "authorization-expired" },
+	]);
+	await manual.listPending(32, ["execution-a"]);
+	expect(await expiryAudit(run.authorizationId)).toHaveLength(1);
+	await expect(
+		use.executeInstallation({
+			userId: "alice",
+			identityRevision: "identity-r1",
+			command: "status",
+			authorizationId: run.authorizationId,
+			requestId: "request",
+			traceId: "trace",
+		}),
+	).resolves.not.toHaveProperty("authorizationUrl");
+});
+
+async function expiryAudit(authorizationId: string) {
+	return client`select details->>'reason' as reason from platform.audit_events
+		where action='connection.installation.expired' and details->>'authorizationId'=${authorizationId}`;
 }
 
 async function templateFor(
@@ -804,6 +908,27 @@ async function callbackStatus(authorizationId: string) {
 	return row?.status;
 }
 
+it("reads a mapped authorization link after the same begin was replayed", async () => {
+	const { run } = await mapFirstBegin();
+	const [receipt] =
+		await client`select idempotency_key from platform.idempotency_records
+		where scope_type='connection_installation' and command_type='begin' and result->>'authorizationId'=${run.authorizationId}`;
+	const replay = await begin("alice", "a", receipt?.idempotency_key as string);
+	expect(replay).not.toHaveProperty("authorizationUrl");
+	const ready = await use.executeInstallation({
+		userId: "alice",
+		identityRevision: "identity-r1",
+		command: "status",
+		authorizationId: run.authorizationId,
+		requestId: "request",
+		traceId: "trace",
+	});
+	expect(ready).toMatchObject({
+		status: "awaiting_confirmation",
+		authorizationUrl: expect.any(String),
+	});
+});
+
 /** Consumed first-begin callback and the original user's explicit confirm. */
 it("persists the earlier OAuth deadline so a restarted Worker cannot refresh installation authority", async () => {
 	const { run } = await mapFirstBegin();
@@ -838,6 +963,24 @@ async function confirmed(user = "alice", suffix = "a", worker = "worker-a") {
 	expect(projection).toMatchObject({ manual: true, status: "confirmed" });
 	return { run, key, user, suffix, worker };
 }
+
+it("preserves a confirmed installation after its delivery authorization expires without returning its link", async () => {
+	const { run } = await confirmed();
+	await client`update platform.connection_installation_authorizations
+		set expires_at=clock_timestamp()-interval '1 second' where id=${run.authorizationId}`;
+	await manual.listPending(32, ["execution-a"]);
+	const status = await use.executeInstallation({
+		userId: "alice",
+		identityRevision: "identity-r1",
+		command: "status",
+		authorizationId: run.authorizationId,
+		requestId: "request",
+		traceId: "trace",
+	});
+	expect(status).toMatchObject({ status: "confirmed" });
+	expect(status).not.toHaveProperty("authorizationUrl");
+	expect(await expiryAudit(run.authorizationId)).toEqual([]);
+});
 
 /** Claims the logical confirm and opens phase 1 with a committed delivery. */
 async function bindingReadback(flow: Awaited<ReturnType<typeof confirmed>>) {
@@ -5435,6 +5578,44 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		expect(
 			await client`select id from platform.connection_historical_revocation_receipts`,
 		).toHaveLength(0);
+	});
+
+	it("preserves an unknown supply when the Owner association is removed", async () => {
+		const run = await fixSupply();
+		expect(
+			await manual.settleSupply({
+				commandId: run.prepare.item.commandId,
+				attemptId: run.prepare.attemptId,
+				attemptOwner: "worker-a",
+				command: "prepare",
+				authorizationId: run.authorizationId,
+				supplyAttemptId: run.supplyAttemptId,
+				outcome: "unknown",
+			}),
+		).toBe(true);
+		expect(
+			await associations.execute((transaction) =>
+				transaction.deleteManual("agent-a", 1),
+			),
+		).toBe(true);
+		const [row] = await client`
+			select a.status, m.supply_state, m.registration_state
+			from platform.connection_installation_authorizations a
+			join platform.connection_manual_installations m on m.authorization_id=a.id
+			where a.id=${run.authorizationId}`;
+		expect(row).toEqual({
+			status: "revoked",
+			supply_state: "unknown",
+			registration_state: "closed",
+		});
+		expect(await admin.readInstallation(run.authorizationId)).toEqual({
+			authorizationId: run.authorizationId,
+			status: "revoked",
+			supplyState: "unknown",
+			registrationState: "closed",
+			revokeState: "not_required",
+			reason: null,
+		});
 	});
 
 	it("binds a lost registration to the Consumer already settled for that association", async () => {

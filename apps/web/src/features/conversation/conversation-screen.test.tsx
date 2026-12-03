@@ -4146,7 +4146,9 @@ describe("session context, command feedback and reply cards (design alignment)",
 		expect(screen.queryByRole("link", { name: "打开 Connection" })).toBeNull();
 		expect(installations()).toHaveLength(0);
 		fireEvent.click(screen.getByRole("button", { name: "去授权" }));
-		await screen.findByText("等待 Connection 确认");
+		await screen.findByText("正在准备授权入口");
+		expect(screen.queryByRole("button", { name: "打开授权页" })).toBeNull();
+		expect(screen.queryByRole("button", { name: "确认安装" })).toBeNull();
 		expect(installations()).toHaveLength(1);
 		expect(await installations()[0]?.json()).toEqual({
 			schemaVersion: 1,

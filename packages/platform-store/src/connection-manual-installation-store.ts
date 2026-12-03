@@ -51,12 +51,14 @@ import {
 	readLockedManualConsumers,
 } from "./connection-manual-installations.js";
 import {
+	closeConnectionExceptionInstallationsV1,
 	connectionEmployeePinAllowsInstallationSql,
 	connectionManualExceptionLiveV1,
 	connectionPrincipalPinDeadlineSql,
 	connectionPrincipalPinPermitsSql,
 	insertConnectionPrincipalPinAuditV1,
 	lockEmployeeConnectionPins,
+	recordConnectionInstallationExpiryV1,
 	sweepConnectionPrincipalPinRulesV1,
 } from "./connection-principal-pin-rules.js";
 import postgres from "./observed-postgres.js";
@@ -296,9 +298,55 @@ export class PostgresConnectionManualInstallationStoreV1 {
 		});
 	}
 
+	/**
+	 * Close manual authorizations whose delivery deadline has passed. A lost
+	 * supply stays unknown forever once the authorization can no longer be
+	 * recovered; a registered client is closed with an explicit expired status
+	 * and the original key's revoke command.
+	 */
+	async #expireManualInstallations() {
+		await this.#transaction(async (tx) => {
+			const expiredUnknown = await tx.execute(sql`
+				select a.id
+				from platform.connection_installation_authorizations a
+				join platform.connection_manual_installations m on m.authorization_id=a.id
+				where a.status='preparing' and a.expires_at <= clock_timestamp()
+					and m.supply_state='unknown' and m.registration_state='pending'
+				order by a.id limit 64
+				for update of a, m skip locked
+			`);
+			for (const { id } of expiredUnknown) {
+				const authorizationId = id as string;
+				await tx.execute(sql`
+					update platform.connection_installation_authorizations
+					set status='expired', revision=revision+1, updated_at=clock_timestamp()
+					where id=${authorizationId} and status='preparing' and expires_at <= clock_timestamp()
+				`);
+				await tx.execute(sql`
+					update platform.connection_manual_installations
+					set registration_state='unknown', revision=revision+1, updated_at=clock_timestamp()
+					where authorization_id=${authorizationId} and supply_state='unknown'
+						and registration_state='pending'
+				`);
+				await tx.execute(sql`
+					update platform.connection_installation_commands
+					set status='rejected', updated_at=clock_timestamp()
+					where authorization_id=${authorizationId} and status='pending' and attempt_id is null
+						and command <> 'revoke'
+				`);
+				await recordConnectionInstallationExpiryV1(tx, authorizationId);
+			}
+			await closeConnectionExceptionInstallationsV1(tx, {
+				reason: "authorization-expired",
+				terminalStatus: "expired",
+			});
+		});
+	}
+
 	/** Expired attempts become unknown, including the registration they were sending. */
 	async #sweep(signal?: AbortSignal) {
-		// §13.5.1 exception items 4, 6 and 8: deadlines, expiry and pending releases.
+		// §13.5.1 exception items 4 and 8: deadlines, expiry and pending releases.
+		await this.#expireManualInstallations();
 		await this.#transaction((tx) =>
 			sweepConnectionPrincipalPinRulesV1(tx, this.#policy),
 		);

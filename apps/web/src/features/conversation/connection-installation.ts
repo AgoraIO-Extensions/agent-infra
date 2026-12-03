@@ -24,6 +24,7 @@ export type ConnectionInstallationProjectionV1 =
 export type ConnectionInstallationState =
 	| { kind: "idle" }
 	| { kind: "loading" }
+	| { kind: "preparing"; projection: ConnectionInstallationProjectionV1 }
 	| {
 			kind: "awaiting_confirmation";
 			projection: ConnectionInstallationProjectionV1;
@@ -94,7 +95,13 @@ export function invalidInstallationResponse(error: unknown) {
 function stateFromProjection(
 	value: ConnectionInstallationProjectionV1,
 ): ConnectionInstallationState {
-	return { kind: value.status, projection: value };
+	return {
+		kind:
+			value.status === "awaiting_confirmation" && !value.authorizationUrl
+				? "preparing"
+				: value.status,
+		projection: value,
+	};
 }
 
 function retryable(status: number | undefined) {

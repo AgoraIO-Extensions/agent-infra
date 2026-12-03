@@ -9,6 +9,7 @@ import { serialize } from "node:v8";
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = resolve(packageRoot, "../..");
 const artifactRelativePaths = [
+	"packages/contracts/artifacts/openapi/connection-installation-administration.v1.openapi.json",
 	"packages/contracts/artifacts/json-schema/browser-capability.v1.schema.json",
 	"packages/contracts/artifacts/openapi/enterprise-directory.v1.openapi.json",
 	"packages/contracts/artifacts/json-schema/files.v1.schema.json",

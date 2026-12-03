@@ -562,3 +562,21 @@ it("preserves both the original begin key and locator after a lost response and 
 		first.headers["Idempotency-Key"],
 	);
 });
+
+it("polls a preparing installation until its authorization link is ready", async () => {
+	vi.useFakeTimers();
+	api.beginPlatformConnectionInstallationV1.mockResolvedValue(
+		response(202, { ...projection(), authorizationUrl: undefined }),
+	);
+	render(<ConnectionInstallationPanel executionId="execution-1" />);
+	await begin();
+	expect(screen.getByText("正在准备授权入口")).toBeTruthy();
+	expect(screen.queryByRole("button", { name: "打开授权页" })).toBeNull();
+	expect(screen.queryByRole("button", { name: "确认安装" })).toBeNull();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(2_000);
+	});
+	expect(screen.getByRole("button", { name: "打开授权页" })).toBeTruthy();
+	expect(api.beginPlatformConnectionInstallationV1).toHaveBeenCalledTimes(1);
+	expect(api.confirmPlatformConnectionInstallationV1).not.toHaveBeenCalled();
+});

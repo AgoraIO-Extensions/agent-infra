@@ -165,6 +165,7 @@ import {
 } from "./runtime/index.ts";
 import {
 	ConnectionInstallationV1SchemaDefinitions,
+	connectionInstallationAdministrationOpenApiPathsV1,
 	connectionInstallationOpenApiPathsV1,
 } from "./runtime/installation.ts";
 import { RuntimeOAuthV1SchemaDefinitions } from "./runtime/oauth.ts";
@@ -186,6 +187,10 @@ if (rootOption !== -1 && !process.argv[rootOption + 1]) {
 	throw new Error("--root requires a directory");
 }
 const artifactPaths = {
+	connectionInstallationAdministrationOpenapi: resolve(
+		artifactRoot,
+		"openapi/connection-installation-administration.v1.openapi.json",
+	),
 	runtimeOAuthJsonSchema: resolve(
 		artifactRoot,
 		"json-schema/runtime-oauth.v1.schema.json",
@@ -1309,6 +1314,23 @@ function buildArtifacts() {
 			components: {
 				securitySchemes: {
 					ConnectionOwnerReader: { type: "http", scheme: "bearer" },
+				},
+			},
+		}),
+		connectionInstallationAdministrationOpenapi: createDocument({
+			openapi: "3.1.0",
+			info: {
+				title: "Platform Connection installation administration",
+				version: "1.0.0",
+			},
+			paths: connectionInstallationAdministrationOpenApiPathsV1,
+			components: {
+				securitySchemes: {
+					PlatformSession: {
+						type: "apiKey",
+						in: "cookie",
+						name: "__Host-platform-session",
+					},
 				},
 			},
 		}),
