@@ -229,6 +229,8 @@ describe("platform-store package surface", () => {
 				"dist/migrations/meta/0044_snapshot.json",
 				"dist/migrations/0046_commit_wakeups.sql",
 				"dist/migrations/meta/0046_snapshot.json",
+				"dist/migrations/0116_web_conversation_title.sql",
+				"dist/migrations/meta/0116_snapshot.json",
 				"dist/migrations/0117_workspace_checkpoints.sql",
 				"dist/migrations/meta/0117_snapshot.json",
 			]),

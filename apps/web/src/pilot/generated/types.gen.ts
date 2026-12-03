@@ -667,6 +667,10 @@ export type MessageCommandRequestV1 = {
     attachments?: Array<string>;
     schemaVersion: 1;
     text: string;
+} | {
+    attachments: Array<string>;
+    schemaVersion: 1;
+    text: '';
 };
 
 export type MessageProjectionV1 = {
@@ -897,7 +901,7 @@ export type RuntimeFileExchangeRequestV2 = {
     workspaceReference?: string | null;
 };
 
-export type ScopedPlatformAuditActionV1 = 'task.feedback.updated' | 'skill.version.register' | 'skill.version.review' | 'skill.version.revoke' | 'skill.version.read' | 'skill.version.refused' | 'connection.installation.begin' | 'connection.installation.confirm' | 'agent.application.submitted' | 'agent.application.updated' | 'agent.application.resubmitted' | 'agent.application.withdrawn' | 'agent.application.approved' | 'agent.application.rejected' | 'agent.lifecycle.stopped' | 'agent.lifecycle.restarted' | 'agent.lifecycle.creation_retried' | 'agent.lifecycle.disabled' | 'agent.workload.creation_succeeded' | 'agent.workload.creation_failed' | 'agent.workload.service_starting' | 'agent.workload.service_ready' | 'agent.workload.service_updating' | 'agent.workload.service_unavailable' | 'agent.configuration.revised' | 'agent.access.updated' | 'api.access.rejected' | 'api.application.created' | 'api.credential.issued' | 'api.credential.revoked' | 'api.credential.narrowed' | 'api.credential.metadata.read' | 'api.credential.identity.read' | 'api.credential.delivery.granted' | 'api.credential.delivery.revoked' | 'api.agent.grant.granted' | 'api.agent.grant.revoked' | 'api.agent.metadata.read' | 'api.agent.state.read' | 'api.agent.manager.granted' | 'api.agent.manager.revoked' | 'api.agent.manager.replayed' | 'api.agent.lifecycle.refused' | 'api.agent.manager.refused' | 'api.agent.use.granted' | 'api.agent.use.revoked' | 'api.agent.use.replayed' | 'api.agent.use.refused' | 'api.agent.state.refused' | 'platform.user.disabled' | 'platform.user.reenabled' | 'relay_key.personal.read' | 'relay_key.personal.replace' | 'relay_key.personal.revoke' | 'task.api.access' | 'task.api.subscription.started' | 'task.api.subscription.ended' | 'task.authorization.accepted' | 'task.status.changed' | 'task.control.created' | 'execution.operation.observed' | 'conversation.task.accepted' | 'conversation.message.accepted' | 'conversation.regeneration.accepted' | 'conversation.stop.accepted' | 'conversation.model_selection.updated' | 'conversation.model_selection.fell_back' | 'conversation.task.status' | 'secret.decrypt' | 'secret.activate' | 'secret.rewrap' | 'secret.retire-key' | 'audit.query.completed' | 'audit.query.failed' | 'wecom.setup_started' | 'wecom.credentials_submitted' | 'wecom.setup_cancelled' | 'wecom.setup_expired' | 'wecom.setup_failed' | 'wecom.callback_verified' | 'wecom.setup_activated' | 'wecom.connection_verifying' | 'wecom.connection_connected' | 'wecom.connection_disconnected' | 'wecom.connection_auth_failed' | 'wecom.denied' | 'wecom.unavailable' | 'wecom.conflict' | 'wecom.accepted' | 'wecom.unknown' | 'wecom.sending' | 'wecom.sent' | 'wecom.failed' | 'wecom.cancelled' | 'wecom.expired' | 'wecom.abandoned' | 'api.agent.create.accepted' | 'api.agent.create.replayed' | 'api.agent.create.refused' | 'relay_key.agent_default.replace' | 'skill.project.create' | 'skill.project.update' | 'skill.project.list' | 'skill.project.read' | 'relay_key.agent_default.read' | 'relay_key.agent_default.candidates' | 'wecom.conversation_started' | 'wecom.conversation_unavailable' | 'wecom.media_rejected' | 'evaluation.dataset.list' | 'evaluation.dataset.create' | 'evaluation.version.reserve' | 'evaluation.grant.create' | 'evaluation.grant.revoke' | 'evaluation.content.write' | 'evaluation.content.confirm' | 'evaluation.content.read' | 'evaluation.content.delete' | 'evaluation.experiment.create' | 'evaluation.experiment.cancel' | 'evaluation.derived.confirm' | 'evaluation.score.completed' | 'evaluation.score.human' | 'evaluation.score.reviewed' | 'application.credential.issued' | 'application.credential.rotated' | 'application.credential.delivery' | 'application.credential.material.intent' | 'application.credential.material.claimed' | 'application.credential.material.issued' | 'application.credential.material.rotated' | 'application.credential.material.transmitted' | 'application.credential.material.accepted' | 'application.credential.material.unknown' | 'application.credential.material.expired' | 'application.credential.metadata.read' | 'application.credential.revoked';
+export type ScopedPlatformAuditActionV1 = 'task.feedback.updated' | 'skill.version.register' | 'skill.version.review' | 'skill.version.revoke' | 'skill.version.read' | 'skill.version.refused' | 'connection.installation.begin' | 'connection.installation.confirm' | 'agent.application.submitted' | 'agent.application.updated' | 'agent.application.resubmitted' | 'agent.application.withdrawn' | 'agent.application.approved' | 'agent.application.rejected' | 'agent.lifecycle.stopped' | 'agent.lifecycle.restarted' | 'agent.lifecycle.creation_retried' | 'agent.lifecycle.disabled' | 'agent.workload.creation_succeeded' | 'agent.workload.creation_failed' | 'agent.workload.service_starting' | 'agent.workload.service_ready' | 'agent.workload.service_updating' | 'agent.workload.service_unavailable' | 'agent.configuration.revised' | 'agent.access.updated' | 'api.access.rejected' | 'api.application.created' | 'api.credential.issued' | 'api.credential.revoked' | 'api.credential.narrowed' | 'api.credential.metadata.read' | 'api.credential.identity.read' | 'api.credential.delivery.granted' | 'api.credential.delivery.revoked' | 'api.agent.grant.granted' | 'api.agent.grant.revoked' | 'api.agent.metadata.read' | 'api.agent.state.read' | 'api.agent.manager.granted' | 'api.agent.manager.revoked' | 'api.agent.manager.replayed' | 'api.agent.lifecycle.refused' | 'api.agent.manager.refused' | 'api.agent.use.granted' | 'api.agent.use.revoked' | 'api.agent.use.replayed' | 'api.agent.use.refused' | 'api.agent.state.refused' | 'platform.user.disabled' | 'platform.user.reenabled' | 'relay_key.personal.read' | 'relay_key.personal.replace' | 'relay_key.personal.revoke' | 'task.api.access' | 'task.api.subscription.started' | 'task.api.subscription.ended' | 'task.authorization.accepted' | 'task.status.changed' | 'task.control.created' | 'execution.operation.observed' | 'conversation.task.accepted' | 'conversation.message.accepted' | 'conversation.regeneration.accepted' | 'conversation.stop.accepted' | 'conversation.model_selection.updated' | 'conversation.title.renamed' | 'conversation.model_selection.fell_back' | 'conversation.task.status' | 'secret.decrypt' | 'secret.activate' | 'secret.rewrap' | 'secret.retire-key' | 'audit.query.completed' | 'audit.query.failed' | 'wecom.setup_started' | 'wecom.credentials_submitted' | 'wecom.setup_cancelled' | 'wecom.setup_expired' | 'wecom.setup_failed' | 'wecom.callback_verified' | 'wecom.setup_activated' | 'wecom.connection_verifying' | 'wecom.connection_connected' | 'wecom.connection_disconnected' | 'wecom.connection_auth_failed' | 'wecom.denied' | 'wecom.unavailable' | 'wecom.conflict' | 'wecom.accepted' | 'wecom.unknown' | 'wecom.sending' | 'wecom.sent' | 'wecom.failed' | 'wecom.cancelled' | 'wecom.expired' | 'wecom.abandoned' | 'api.agent.create.accepted' | 'api.agent.create.replayed' | 'api.agent.create.refused' | 'relay_key.agent_default.replace' | 'skill.project.create' | 'skill.project.update' | 'skill.project.list' | 'skill.project.read' | 'relay_key.agent_default.read' | 'relay_key.agent_default.candidates' | 'wecom.conversation_started' | 'wecom.conversation_unavailable' | 'wecom.media_rejected' | 'evaluation.dataset.list' | 'evaluation.dataset.create' | 'evaluation.version.reserve' | 'evaluation.grant.create' | 'evaluation.grant.revoke' | 'evaluation.content.write' | 'evaluation.content.confirm' | 'evaluation.content.read' | 'evaluation.content.delete' | 'evaluation.experiment.create' | 'evaluation.experiment.cancel' | 'evaluation.derived.confirm' | 'evaluation.score.completed' | 'evaluation.score.human' | 'evaluation.score.reviewed' | 'application.credential.issued' | 'application.credential.rotated' | 'application.credential.delivery' | 'application.credential.material.intent' | 'application.credential.material.claimed' | 'application.credential.material.issued' | 'application.credential.material.rotated' | 'application.credential.material.transmitted' | 'application.credential.material.accepted' | 'application.credential.material.unknown' | 'application.credential.material.expired' | 'application.credential.metadata.read' | 'application.credential.revoked';
 
 export type ScopedPlatformAuditPageV1 = {
     items: Array<ScopedPlatformAuditProjectionV1>;
@@ -2300,6 +2304,7 @@ export type ListConversationsData = {
     query?: {
         cursor?: string;
         limit?: number;
+        includeReadOnly?: boolean;
     };
     url: '/api/v1/agents/{agentId}/conversations';
 };
@@ -4121,6 +4126,66 @@ export type StreamAgentTaskEventsResponses = {
 };
 
 export type StreamAgentTaskEventsResponse = StreamAgentTaskEventsResponses[keyof StreamAgentTaskEventsResponses];
+
+export type RenameConversationData = {
+    body: {
+        schemaVersion: 1;
+        title: string;
+    };
+    headers: {
+        'Idempotency-Key': string;
+    };
+    path: {
+        conversationId: string;
+    };
+    query?: never;
+    url: '/api/v1/conversations/{conversationId}/title';
+};
+
+export type RenameConversationErrors = {
+    /**
+     * Invalid request
+     */
+    400: PilotProtocolErrorV1;
+    /**
+     * Authentication required
+     */
+    401: PilotProtocolErrorV1;
+    /**
+     * Request is not authorized
+     */
+    403: PilotProtocolErrorV1;
+    /**
+     * Resource is unavailable
+     */
+    404: PilotProtocolErrorV1;
+    /**
+     * Request conflicts with current state
+     */
+    409: PilotProtocolErrorV1;
+    /**
+     * Internal error
+     */
+    500: PilotInternalErrorV1;
+    /**
+     * Dependency is temporarily unavailable
+     */
+    503: PilotProtocolErrorV1;
+};
+
+export type RenameConversationError = RenameConversationErrors[keyof RenameConversationErrors];
+
+export type RenameConversationResponses = {
+    /**
+     * Conversation renamed
+     */
+    200: {
+        schemaVersion: 1;
+        title: string;
+    };
+};
+
+export type RenameConversationResponse = RenameConversationResponses[keyof RenameConversationResponses];
 
 export type WithdrawQueuedMessageData = {
     body: WithdrawCommandRequestV1;

@@ -7,10 +7,12 @@ import { parseAgentManagementPortState } from "./agent-management-input.js";
 import {
 	type CurrentTaskUserV1,
 	parseCurrentTaskUserV1,
+	type TaskPrincipalV1,
 } from "./task-authorization.js";
 import { isPlatformConversationChannelCurrentV1 } from "./task-runtime-authorization.js";
 
 export interface RecentPersonalConversationProjectionV1 {
+	readonly title?: string | null;
 	readonly conversationId: string;
 	readonly agentId: string;
 	readonly status: "ready" | "active" | "unavailable";
@@ -30,12 +32,13 @@ export interface RecentPersonalConversationPositionV1 {
 export interface RecentPersonalConversationsQueryV1 {
 	readonly user: CurrentTaskUserV1;
 	readonly limit: number;
+	readonly includeReadOnly?: boolean;
 	readonly after?: RecentPersonalConversationPositionV1;
 }
 
 export interface RecentPersonalConversationRecordV1 {
 	readonly projection: RecentPersonalConversationProjectionV1;
-	readonly actorId: string;
+	readonly principal: TaskPrincipalV1;
 	readonly channelId: string;
 	readonly position: RecentPersonalConversationPositionV1;
 	readonly agent: AgentManagementStateV1;
@@ -80,7 +83,11 @@ export interface RecentPersonalConversationsPageV1 {
 export interface RecentPersonalConversationsUseCaseV1 {
 	list(
 		actorId: string,
-		page: { readonly limit?: number; readonly cursor?: string },
+		page: {
+			readonly limit?: number;
+			readonly cursor?: string;
+			readonly includeReadOnly?: boolean;
+		},
 	): Promise<RecentPersonalConversationsPageV1>;
 }
 
@@ -184,7 +191,12 @@ export function createRecentPersonalConversationsUseCaseV1(options: {
 				!page ||
 				typeof page !== "object" ||
 				Array.isArray(page) ||
-				Object.keys(page).some((key) => key !== "limit" && key !== "cursor")
+				Object.keys(page).some(
+					(key) =>
+						key !== "limit" && key !== "cursor" && key !== "includeReadOnly",
+				) ||
+				(page.includeReadOnly !== undefined &&
+					typeof page.includeReadOnly !== "boolean")
 			)
 				return fail("invalid_request");
 			const limit = page.limit === undefined ? 50 : page.limit;
@@ -203,6 +215,9 @@ export function createRecentPersonalConversationsUseCaseV1(options: {
 				const read = await options.query.readRecentPersonalConversations({
 					user,
 					limit: limit + 1,
+					...(page.includeReadOnly === undefined
+						? {}
+						: { includeReadOnly: page.includeReadOnly }),
 					...(after === undefined ? {} : { after }),
 				});
 				const records = read?.records;
@@ -226,7 +241,8 @@ export function createRecentPersonalConversationsUseCaseV1(options: {
 				for (const record of records) {
 					const agent = parseAgentManagementPortState(record.agent);
 					if (
-						record.actorId !== actorId ||
+						record.principal.kind !== "user" ||
+						record.principal.id !== actorId ||
 						record.channelId !== "web" ||
 						!historyStatuses.has(agent.status) ||
 						agent.agentId !== record.projection.agentId ||
@@ -264,6 +280,9 @@ export function createRecentPersonalConversationsUseCaseV1(options: {
 				}
 				const items = records.slice(0, limit).map(({ projection }) => ({
 					conversationId: projection.conversationId,
+					...(projection.title === undefined
+						? {}
+						: { title: projection.title }),
 					agentId: projection.agentId,
 					status: projection.status,
 					selectedModelOptionId: projection.selectedModelOptionId,

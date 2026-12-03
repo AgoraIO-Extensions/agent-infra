@@ -919,6 +919,9 @@ export class FakeConversationExecutionV1
 	accept: ConversationExecutionUseCaseV1["accept"] = (command) =>
 		this.#interface.accept(command);
 
+	renameTitle: ConversationExecutionUseCaseV1["renameTitle"] = (command) =>
+		this.#interface.renameTitle(command);
+
 	selectModel: ConversationExecutionUseCaseV1["selectModel"] = (command) =>
 		this.#interface.selectModel(command);
 

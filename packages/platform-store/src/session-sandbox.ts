@@ -423,6 +423,23 @@ export const sessionSandboxResumableSql = `exists (
    )
 )`;
 
+/** Current Web admission facts for history lists. Aliases: c = Conversation, s = Sandbox, a = Agent application. */
+export const webConversationContinuableSql = `
+ a.status = 'available' and c.status <> 'unavailable'
+ and not exists (select 1 from platform.conversation_generation_tombstones t
+   where t.conversation_id = c.id and t.session_generation = c.session_generation and t.status = 'pending')
+ and (
+   (s.sandbox_id is not null and a.service_availability = 'ready'
+     and platform.current_personal_runtime(c.agent_id) is null and c.personal_runtime_target is null
+     and ((s.status = 'ready' and s.desired_state = 'running'
+       and s.resource_fence between 1 and 9007199254740991 and s.resource_observation->>'status' = 'ready')
+       or (${sessionSandboxResumableSql})))
+   or (s.sandbox_id is null and c.personal_runtime_target is not null
+     and platform.personal_runtime_admission_allowed(
+       platform.current_personal_runtime(c.agent_id), c.agent_id, c.actor_id, c.principal_type, c.channel_id, c.id))
+ )
+`;
+
 export async function readSessionSandboxResumable(
 	transaction: Transaction,
 	conversationId: string,

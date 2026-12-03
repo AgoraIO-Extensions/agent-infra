@@ -1015,6 +1015,121 @@ describe("Conversation HTTP routes", () => {
 		expect(peak).toBe(4);
 	});
 
+	it("defaults both Web history routes to continuable sessions until asked for read-only rows", async () => {
+		const list = vi.fn().mockResolvedValue({
+			items: [],
+			nextCursor: null,
+			unavailableAgentIds: [],
+		});
+		const input = dependencies({ recent: { list } });
+		const { app } = testApp(input);
+		for (const includeReadOnly of [false, true]) {
+			const suffix = includeReadOnly ? "?includeReadOnly=true" : "";
+			expect(
+				(await app.request("/api/v1/agents/agent-1/conversations" + suffix))
+					.status,
+			).toBe(200);
+			expect(input.query.list).toHaveBeenLastCalledWith(
+				{ actorId: identity.userId, channelId: "web" },
+				"agent-1",
+				{ limit: 50, includeReadOnly },
+			);
+			expect(
+				(await app.request("/api/v2/me/conversations/recent" + suffix)).status,
+			).toBe(200);
+			expect(list).toHaveBeenLastCalledWith(identity.userId, {
+				includeReadOnly,
+			});
+		}
+	});
+
+	it("authorizes file inputs before submitting a Web message with no text", async () => {
+		const authorizeInputs = vi.fn().mockResolvedValue(undefined);
+		const fileAuthorization = {};
+		const input = dependencies({
+			files: {
+				service: { authorizeInputs },
+				authorization: () => fileAuthorization,
+			} as unknown as NonNullable<ConversationRoutesDependencies["files"]>,
+		});
+		const { app } = testApp(input);
+		const send = (attachments: string[]) =>
+			app.request("/api/v1/conversations/conversation-1/messages", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"Idempotency-Key": "attachment-only-key",
+				},
+				body: JSON.stringify({ schemaVersion: 1, text: "", attachments }),
+			});
+		expect((await send([])).status).toBe(400);
+		expect(authorizeInputs).not.toHaveBeenCalled();
+		expect((await send(["file-1"])).status).toBe(202);
+		expect(authorizeInputs).toHaveBeenCalledWith(
+			"conversation-1",
+			["file-1"],
+			fileAuthorization,
+		);
+		const accept = input.commands(identity).accept;
+		expect(accept).toHaveBeenCalledWith(
+			expect.objectContaining({ text: "", attachments: ["file-1"] }),
+		);
+		authorizeInputs.mockRejectedValueOnce(new Error("File unavailable"));
+		expect((await send(["other-actor-file"])).status).toBe(404);
+		expect(accept).toHaveBeenCalledTimes(1);
+	});
+
+	it("renames a Web conversation only within the current owner's scope", async () => {
+		const input = dependencies();
+		const renameTitle = vi.fn().mockResolvedValue("accepted");
+		const { app } = testApp({
+			...input,
+			commands: () => ({ ...input.commands(identity), renameTitle }),
+		});
+		const rename = (id: string, title: string) =>
+			app.request(`/api/v1/conversations/${id}/title`, {
+				method: "PUT",
+				headers: {
+					"content-type": "application/json",
+					"Idempotency-Key": "rename-request",
+				},
+				body: JSON.stringify({ schemaVersion: 1, title }),
+			});
+		const renamed = await rename("conversation-1", "工具使用记录");
+		expect(renamed.status).toBe(200);
+		expect(await renamed.json()).toEqual({
+			schemaVersion: 1,
+			title: "工具使用记录",
+		});
+		expect(renameTitle).toHaveBeenCalledWith(
+			expect.objectContaining({
+				conversationId: "conversation-1",
+				title: "工具使用记录",
+				idempotencyKey: "rename-request",
+			}),
+		);
+		renameTitle.mockResolvedValueOnce("conflict");
+		expect((await rename("conversation-1", "另一个标题")).status).toBe(409);
+
+		const tooLong = "𠮷".repeat(61);
+		const invalid = await rename("conversation-1", tooLong);
+		expect(invalid.status).toBe(400);
+		expect(await invalid.text()).not.toContain(tooLong);
+
+		vi.mocked(input.commands(identity).readConversation).mockResolvedValue({
+			outcome: "denied",
+		});
+		renameTitle.mockResolvedValue("denied");
+		for (const id of ["another-actor-conversation", "missing-conversation"]) {
+			const rejected = await rename(id, "不可见标题");
+			expect(rejected.status).toBe(404);
+			expect(await rejected.text()).not.toContain("不可见标题");
+			const read = await app.request(`/api/v2/conversations/${id}`);
+			expect(read.status).toBe(404);
+		}
+		expect(renameTitle).toHaveBeenCalledTimes(4);
+	});
+
 	it("returns actor-scoped history, timeline, and execution details", async () => {
 		const { app, dependencies: input } = testApp();
 		const list = await app.request("/api/v1/agents/agent-1/conversations");

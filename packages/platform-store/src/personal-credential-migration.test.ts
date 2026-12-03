@@ -211,7 +211,8 @@ beforeAll(async () => {
 		{ idx: 113, tag: "0113_wecom_final_route" },
 		{ idx: 114, tag: "0114_personal_runtime_continuation" },
 		{ idx: 115, tag: "0115_agent_relay_selection" },
-		{ idx: 116, tag: "0117_workspace_checkpoints" },
+		{ idx: 116, tag: "0116_web_conversation_title" },
+		{ idx: 117, tag: "0117_workspace_checkpoints" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
@@ -512,6 +513,7 @@ describe("personal credential disable authority append", () => {
 			...(row as Record<string, unknown>),
 			personal_runtime_target: null,
 			wecom_content_closed: false,
+			title: "Synthetic historical input",
 		}));
 		if (!expectedData.conversation_messages)
 			throw new Error("Missing checkpoint messages");

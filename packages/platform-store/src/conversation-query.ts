@@ -41,6 +41,7 @@ import {
 	type SessionSandboxWorkerPolicyV1,
 	sessionSandboxResumableSql,
 	sessionSandboxUpgradingSql,
+	webConversationContinuableSql,
 } from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
@@ -61,9 +62,11 @@ export interface ConversationQueryScopeV1 {
 export interface ConversationQueryPageV1 {
 	readonly limit: number;
 	readonly cursor?: string;
+	readonly includeReadOnly?: boolean;
 }
 
 export interface ConversationQueryProjectionV1 {
+	readonly title?: string | null;
 	readonly sandbox?: SessionSandboxBindingV1;
 	readonly sandboxReady?: boolean;
 	/** Present only while the not-ready Sandbox is being upgraded (ADR 0023). */
@@ -320,6 +323,7 @@ export interface PlatformQueueResourceSnapshot {
 }
 
 interface ConversationRow {
+	readonly title: string | null;
 	readonly sandbox_status: string | null;
 	readonly sandbox_desired_state: string | null;
 	readonly sandbox_resource_fence: number | string | null;
@@ -628,7 +632,12 @@ function parsePage(input: ConversationQueryPageV1): ConversationQueryPageV1 {
 			typeof input !== "object" ||
 			input === null ||
 			Array.isArray(input) ||
-			Object.keys(input).some((key) => key !== "limit" && key !== "cursor") ||
+			Object.keys(input).some(
+				(key) =>
+					key !== "limit" && key !== "cursor" && key !== "includeReadOnly",
+			) ||
+			(input.includeReadOnly !== undefined &&
+				typeof input.includeReadOnly !== "boolean") ||
 			!Number.isSafeInteger(input.limit) ||
 			input.limit < 1 ||
 			input.limit > 100
@@ -637,6 +646,9 @@ function parsePage(input: ConversationQueryPageV1): ConversationQueryPageV1 {
 		}
 		return {
 			limit: input.limit,
+			...(input.includeReadOnly === undefined
+				? {}
+				: { includeReadOnly: input.includeReadOnly }),
 			...(input.cursor === undefined
 				? {}
 				: { cursor: requestText(input.cursor, 4096) }),
@@ -735,6 +747,7 @@ function projection(row: ConversationRow): ConversationQueryProjectionV1 {
 	});
 	return {
 		conversationId: text(row.id),
+		title: row.channel_id === "web" ? row.title : null,
 		agentId: text(row.agent_id),
 		...(row.sandbox_id === null
 			? {}
@@ -825,8 +838,8 @@ function event(row: EventRow): ConversationQueryEventV1 {
 	};
 }
 
-const conversationSelection = `
- select id, agent_id, status, last_conversation_cursor, created_at, updated_at,
+const conversationSelection = (additionalFilter = "") => `
+ select id, agent_id, status, title, last_conversation_cursor, created_at, updated_at,
    sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, actor_id, principal_type, channel_id, session_generation
  from (select c.*, s.sandbox_id, s.resource_name, s.workspace_scope,
    s.status as sandbox_status, s.desired_state as sandbox_desired_state,
@@ -835,7 +848,7 @@ const conversationSelection = `
    ${sessionSandboxResumableSql} as sandbox_resumable
    from platform.conversations c left join platform.session_sandbox_allocations s
      on s.conversation_id = c.id
-   where ${conversationSandboxReadBindingSql}
+   where ${conversationSandboxReadBindingSql} ${additionalFilter}
  ) as conversations
 `;
 
@@ -895,7 +908,7 @@ async function readConversation(
 ): Promise<ConversationRow | undefined> {
 	const rows = await run(
 		database.unsafe<ConversationRow[]>(
-			`${conversationSelection}
+			`${conversationSelection()}
 		 where id = $1 and actor_id = $2 and channel_id = $3 and principal_type = $4
 		 limit 1`,
 			[
@@ -2300,7 +2313,10 @@ export class PostgresConversationQueryV1 {
 		}
 		try {
 			const rows = await this.#client.unsafe<ConversationRow[]>(
-				`${conversationSelection}
+				`${conversationSelection(`and ($7::boolean or exists (
+					select 1 from platform.agent_applications a
+					where a.agent_id = c.agent_id and ${webConversationContinuableSql}
+				))`)}
 				 where actor_id = $1 and channel_id = $2 and agent_id = $3 and principal_type = $6
 					and ($4::text is null or id > $4)
 				 order by id
@@ -2312,6 +2328,7 @@ export class PostgresConversationQueryV1 {
 					afterId ?? null,
 					page.limit + 1,
 					readScope.principal?.kind ?? "user",
+					readScope.channelId !== "web" || page.includeReadOnly === true,
 				],
 			);
 			const items = rows.slice(0, page.limit).map(projection);

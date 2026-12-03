@@ -3713,30 +3713,62 @@
         "type": "object"
       },
       "MessageCommandRequestV1": {
-        "additionalProperties": false,
-        "properties": {
-          "attachments": {
-            "items": {
-              "minLength": 1,
-              "type": "string"
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "schemaVersion": {
+                "const": 1,
+                "type": "number"
+              },
+              "text": {
+                "minLength": 1,
+                "type": "string"
+              }
             },
-            "maxItems": 32,
-            "type": "array"
+            "required": [
+              "schemaVersion",
+              "text"
+            ],
+            "type": "object"
           },
-          "schemaVersion": {
-            "const": 1,
-            "type": "number"
-          },
-          "text": {
-            "minLength": 1,
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "schemaVersion": {
+                "const": 1,
+                "type": "number"
+              },
+              "text": {
+                "const": "",
+                "type": "string"
+              }
+            },
+            "required": [
+              "schemaVersion",
+              "text",
+              "attachments"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "schemaVersion",
-          "text"
-        ],
-        "type": "object"
+        ]
       },
       "MessageProjectionV1": {
         "oneOf": [
@@ -5061,6 +5093,7 @@
           "conversation.regeneration.accepted",
           "conversation.stop.accepted",
           "conversation.model_selection.updated",
+          "conversation.title.renamed",
           "conversation.model_selection.fell_back",
           "conversation.task.status",
           "secret.decrypt",
@@ -10308,6 +10341,13 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "includeReadOnly",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -14979,6 +15019,163 @@
           "controlId": null,
           "persistedEventId": "eventId"
         }
+      }
+    },
+    "/api/v1/conversations/{conversationId}/title": {
+      "put": {
+        "description": "Rename the current user's Web conversation",
+        "operationId": "renameConversation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversationId",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9._~-]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "schemaVersion": {
+                    "const": 1,
+                    "type": "number"
+                  },
+                  "title": {
+                    "maxLength": 60,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "schemaVersion",
+                  "title"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "schemaVersion": {
+                      "const": 1,
+                      "type": "number"
+                    },
+                    "title": {
+                      "maxLength": 60,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "title"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Conversation renamed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Request is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Resource is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Request conflicts with current state"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotInternalErrorV1"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PilotProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Dependency is temporarily unavailable"
+          }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ]
       }
     },
     "/api/v1/conversations/{conversationId}/withdrawals": {

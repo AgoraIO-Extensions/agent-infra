@@ -1,6 +1,7 @@
 import {
 	type AgentManagementStateV1,
 	parseCurrentTaskUserV1,
+	parseTaskPrincipalV1,
 	type RecentPersonalConversationRecordV1,
 	RecentPersonalConversationsError,
 	type RecentPersonalConversationsQueryV1,
@@ -10,10 +11,14 @@ import {
 import type postgres from "postgres";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
 import type { ConversationQueryProjectionV1 } from "./conversation-query.js";
-import { conversationSandboxReadBindingSql } from "./session-sandbox.js";
+import {
+	conversationSandboxReadBindingSql,
+	webConversationContinuableSql,
+} from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
 interface Row {
+	readonly title: string | null;
 	readonly sandbox_status: string | null;
 	readonly sandbox_desired_state: string | null;
 	readonly sandbox_resource_fence: number | string | null;
@@ -152,7 +157,10 @@ function readPage(
 					from current_agents a
 					where a.channel_state = 'unknown' and exists (
 						select 1 from platform.conversations c
-						where c.agent_id = a.agent_id and c.actor_id = $1 and c.channel_id = 'web'
+						left join platform.session_sandbox_allocations s on s.conversation_id = c.id
+						where c.agent_id = a.agent_id and c.actor_id = $1
+							and c.principal_type = 'user' and c.channel_id = 'web'
+							and ($7::boolean or (${conversationSandboxReadBindingSql} and ${webConversationContinuableSql}))
 							and ($3::text::timestamptz is null or (c.updated_at, c.id) < ($3::text::timestamptz, $4::text))
 					)
 					order by a.agent_id
@@ -162,7 +170,7 @@ function readPage(
 			select page.*, unavailable.unavailable_agents
 			from unavailable
 			left join lateral (
-				select c.id, c.agent_id, c.actor_id, c.channel_id, c.status,
+				select c.id, c.agent_id, c.actor_id, c.channel_id, c.status, c.title,
 					c.principal_type, c.session_generation,
 					s.sandbox_id, s.resource_name, s.workspace_scope,
 					s.status as sandbox_status, s.desired_state as sandbox_desired_state,
@@ -175,8 +183,9 @@ function readPage(
 				from platform.conversations c
 				left join platform.session_sandbox_allocations s on s.conversation_id = c.id
 				join current_agents a on a.agent_id = c.agent_id and a.channel_state = 'included'
-				where c.actor_id = $1 and c.channel_id = 'web'
+				where c.actor_id = $1 and c.principal_type = 'user' and c.channel_id = 'web'
 					and ${conversationSandboxReadBindingSql}
+					and ($7::boolean or (${webConversationContinuableSql}))
 					and ($3::text::timestamptz is null or (c.updated_at, c.id) < ($3::text::timestamptz, $4::text))
 				order by c.updated_at desc, c.id desc
 				limit $5
@@ -190,6 +199,7 @@ function readPage(
 			input.after?.conversationId ?? null,
 			input.limit,
 			client.array([...demoted], 1009),
+			input.includeReadOnly === true,
 		],
 	);
 }
@@ -219,7 +229,10 @@ function toRecord(
 			selectedModelOptionId: row.selected_model_option_id,
 			selectedReasoningLevel: row.selected_reasoning_level,
 		},
-		actorId: row.actor_id,
+		principal: parseTaskPrincipalV1({
+			kind: row.principal_type,
+			id: row.actor_id,
+		}),
 		channelId: row.channel_id,
 		position: { updatedAt: row.exact_updated_at, conversationId: row.id },
 		agent: row.management,

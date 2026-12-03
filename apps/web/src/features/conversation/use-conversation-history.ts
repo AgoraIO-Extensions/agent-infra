@@ -10,10 +10,12 @@ import {
 /** identityKey changes on every login/logout/principal change, including a new
  * login by the same user. It isolates cache lifetime; it is not authorization. */
 export function useConversationHistory({
+	includeReadOnly = false,
 	identityKey,
 	agentId,
 	client,
 }: {
+	includeReadOnly?: boolean;
 	identityKey: string;
 	agentId: string;
 	client?: Client;
@@ -24,9 +26,10 @@ export function useConversationHistory({
 		() => ({
 			queryKey: [
 				"conversation-history",
-				instanceId,
 				identityKey,
 				agentId,
+				includeReadOnly,
+				instanceId,
 				crypto.randomUUID(),
 			],
 			client,
@@ -34,7 +37,7 @@ export function useConversationHistory({
 			pending: false,
 			blocked: null as ConversationReadFailure | null,
 		}),
-		[instanceId, identityKey, agentId, client],
+		[instanceId, identityKey, agentId, client, includeReadOnly],
 	);
 	const [, render] = useState(0);
 	const clear = useCallback(() => {
@@ -70,6 +73,7 @@ export function useConversationHistory({
 					cursor: pageParam,
 					signal,
 					client: scope.client,
+					includeReadOnly,
 				});
 			} catch (error) {
 				if (

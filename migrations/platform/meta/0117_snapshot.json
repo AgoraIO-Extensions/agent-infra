@@ -1,6 +1,6 @@
 {
   "id": "907fa2f4-fcac-4e63-96b0-f7861640ebaf",
-  "prevId": "ff799665-66bc-427c-91a1-205b8fbcad8a",
+  "prevId": "3401bccd-c15f-43bf-b8fc-0d96791935f1",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4263,24 +4263,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "required_checkpoint_sequence": {
-          "name": "required_checkpoint_sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checkpoint_admission": {
-          "name": "checkpoint_admission",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checkpoint_result": {
-          "name": "checkpoint_result",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "unknown_since": {
           "name": "unknown_since",
           "type": "timestamp with time zone",
@@ -4344,6 +4326,24 @@
         "personal_previous_execution_id": {
           "name": "personal_previous_execution_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "required_checkpoint_sequence": {
+          "name": "required_checkpoint_sequence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "checkpoint_admission": {
+          "name": "checkpoint_admission",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "checkpoint_result": {
+          "name": "checkpoint_result",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }
@@ -5282,6 +5282,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -5330,6 +5336,10 @@
       },
       "policies": {},
       "checkConstraints": {
+        "conversation_web_title": {
+          "name": "conversation_web_title",
+          "value": "\"platform\".\"conversations\".\"title\" IS NULL OR (\"platform\".\"conversations\".\"channel_id\" = 'web' AND \"platform\".\"conversations\".\"principal_type\" = 'user' AND char_length(\"platform\".\"conversations\".\"title\") BETWEEN 1 AND 60)"
+        },
         "conversation_id_non_empty": {
           "name": "conversation_id_non_empty",
           "value": "char_length(\"platform\".\"conversations\".\"id\") > 0"
@@ -8902,26 +8912,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "workspace_storage": {
-          "name": "workspace_storage",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pvc'"
-        },
-        "checkpoint_last_sequence": {
-          "name": "checkpoint_last_sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "checkpoint_state": {
-          "name": "checkpoint_state",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "status": {
           "name": "status",
           "type": "varchar(16)",
@@ -8987,6 +8977,26 @@
         },
         "maintenance_view_receipt": {
           "name": "maintenance_view_receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "workspace_storage": {
+          "name": "workspace_storage",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pvc'"
+        },
+        "checkpoint_last_sequence": {
+          "name": "checkpoint_last_sequence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "checkpoint_state": {
+          "name": "checkpoint_state",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

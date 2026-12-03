@@ -76,6 +76,7 @@ conversationCommandConformanceV1("Fake", async () => {
 			return decision;
 		},
 		regenerate: (command) => fake.regenerate(command),
+		renameTitle: (command) => fake.renameTitle(command),
 		selectModel: (command) => fake.selectModel(command),
 		stop: (command) => fake.stop(command),
 		withdraw: (command) => fake.withdraw(command),

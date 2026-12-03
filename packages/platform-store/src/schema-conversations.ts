@@ -56,8 +56,13 @@ export const conversations = platformSchema.table(
 		wecomContentClosed: boolean("wecom_content_closed")
 			.notNull()
 			.default(false),
+		title: text("title"),
 	},
 	(table) => [
+		check(
+			"conversation_web_title",
+			sql`${table.title} IS NULL OR (${table.channelId} = 'web' AND ${table.principalType} = 'user' AND char_length(${table.title}) BETWEEN 1 AND 60)`,
+		),
 		check("conversation_id_non_empty", sql`char_length(${table.id}) > 0`),
 		check(
 			"conversation_principal_type_valid",

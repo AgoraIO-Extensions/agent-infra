@@ -25,12 +25,15 @@ import {
 import { PostgresAgentConfigurationTransactionV1 } from "./agent-configuration.ts";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.ts";
 import { lockAgentConfiguration } from "./conversation-execution-sql.ts";
+import { PostgresConversationQueryV1 } from "./conversation-query.ts";
 import { readRecentPersonalConversations } from "./conversation-recent-query.ts";
+import { ExternalServiceStore } from "./external-services.ts";
 import { migratePlatformDatabase } from "./migrate.ts";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.ts";
+import { seedSessionSandboxFixture } from "./session-sandbox.fixture.ts";
 import { openPostgresWorkloadReconciliationStoreV1 } from "./workload-reconciliation.ts";
 
 /**
@@ -372,6 +375,41 @@ describe("Runtime revision (ADR-0028)", () => {
 			runtime: runtime(),
 		});
 		await untilReady(worker);
+		await sql`insert into platform.conversations
+			(id, agent_id, actor_id, principal_type, channel_id, status, session_generation,
+			 authorization_revision, last_conversation_cursor, created_at, updated_at)
+			values
+			 ('conversation-r', ${agentId}, ${ownerId}, 'user', 'web', 'ready', 1,
+			  'authorization-r', 0, now(), now()),
+			 ('conversation-unavailable', ${agentId}, ${ownerId}, 'user', 'web', 'unavailable', 1,
+			  'authorization-r', 0, now(), now() + interval '1 second')`;
+		await seedSessionSandboxFixture(sql, "conversation-r");
+		await sql`insert into platform.conversations
+			(id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision, updated_at)
+			values ('conversation-legacy', ${agentId}, ${ownerId}, 'web', 'ready', 1, 'authorization-r', now() + interval '2 seconds')`;
+		const recent = (includeReadOnly?: boolean, limit = 10) =>
+			readRecentPersonalConversations(
+				sql,
+				{
+					user: {
+						schemaVersion: 1,
+						userId: ownerId,
+						accountStatus: "active",
+						organizationIds: [],
+						authorizationRevision: "identity-r",
+					},
+					limit,
+					includeReadOnly,
+				},
+				(row) => ({ conversationId: row.id }) as never,
+			);
+		await expect(recent(undefined, 1)).resolves.toMatchObject({
+			records: [{ projection: { conversationId: "conversation-r" } }],
+		});
+		await expect(recent(true, 1)).resolves.toMatchObject({
+			records: [{ projection: { conversationId: "conversation-legacy" } }],
+		});
+
 		const transaction = new PostgresAgentManagementTransactionV1({
 			databaseUrl: database.databaseUrl,
 		});
@@ -409,26 +447,6 @@ describe("Runtime revision (ADR-0028)", () => {
 			phase: "stopped",
 			sourceConfigurationRevision: 1,
 		});
-		await sql`insert into platform.conversations
-			(id, agent_id, actor_id, principal_type, channel_id, status, session_generation,
-			 authorization_revision, last_conversation_cursor, created_at, updated_at)
-			values ('conversation-r', ${agentId}, ${ownerId}, 'user', 'web', 'ready', 1,
-			 'authorization-r', 0, now(), now())`;
-		const recent = () =>
-			readRecentPersonalConversations(
-				sql,
-				{
-					user: {
-						schemaVersion: 1,
-						userId: ownerId,
-						accountStatus: "active",
-						organizationIds: [],
-						authorizationRevision: "identity-r",
-					},
-					limit: 10,
-				},
-				(row) => ({ conversationId: row.id }) as never,
-			);
 
 		await bindChannel();
 		await unbindChannel();
@@ -438,8 +456,11 @@ describe("Runtime revision (ADR-0028)", () => {
 		for (let attempt = 0; attempt < 3; attempt += 1) await tick(worker);
 		// No reset to closing with a stale candidate: the Workload still matches.
 		expect(await workload()).toEqual(stopped);
-		await expect(recent()).resolves.toMatchObject({
+		await expect(recent()).resolves.toMatchObject({ records: [] });
+		await expect(recent(true)).resolves.toMatchObject({
 			records: [
+				{ projection: { conversationId: "conversation-legacy" } },
+				{ projection: { conversationId: "conversation-unavailable" } },
 				{
 					projection: { conversationId: "conversation-r" },
 					channel: { configurationRevision: 1 },
@@ -447,6 +468,84 @@ describe("Runtime revision (ADR-0028)", () => {
 			],
 			unavailableAgents: [],
 		});
+	});
+
+	it("lists a current personal Runtime separately from hosted readiness in both Web lists", async () => {
+		const worker = createWorkloadReconciliationV1({
+			store: workloads,
+			runtime: runtime(),
+		});
+		await untilReady(worker);
+		const query = new PostgresConversationQueryV1({
+			databaseUrl: database.databaseUrl,
+		});
+		const service = new ExternalServiceStore(database.databaseUrl);
+		const scope = { actorId: ownerId, channelId: "web" };
+		const user = {
+			schemaVersion: 1 as const,
+			userId: ownerId,
+			accountStatus: "active" as const,
+			organizationIds: [],
+			authorizationRevision: "identity-r",
+		};
+		try {
+			const seed = (id: string) => sql`insert into platform.conversations
+				(id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision)
+				values (${id}, ${agentId}, ${ownerId}, 'web', 'ready', 1, 'authorization-r')`;
+			await seed("legacy");
+			const admin = { actorId: "admin", traceId: "personal-setup" };
+			const serviceId = "personal-list-fixture";
+			const revision = await service.candidate(
+				serviceId,
+				0,
+				"https://runtime.example.test",
+				() => ({}),
+				admin,
+			);
+			await service.tested(serviceId, revision, true, admin, true);
+			await service.change(serviceId, revision, "enable", admin);
+			await sql`insert into platform.agent_personal_runtime_bindings (agent_id, revision, owner_id, service_id, target)
+				values (${agentId}, 1, ${ownerId}, ${serviceId},
+					'{"deviceRef":"device","runtimeRef":"runtime","deviceName":"Mac","runtimeName":"Codex"}'::jsonb)`;
+			await seed("personal");
+			await sql`update platform.agent_applications set service_availability = 'starting' where agent_id = ${agentId}`;
+			expect(
+				(await query.list(scope, agentId, { limit: 1 })).items.map(
+					(i) => i.conversationId,
+				),
+			).toEqual(["personal"]);
+			expect(
+				(
+					await query.readRecentPersonalConversations({ user, limit: 1 })
+				).records.map((r) => r.projection.conversationId),
+			).toEqual(["personal"]);
+			expect(
+				(
+					await query.list(scope, agentId, { limit: 10, includeReadOnly: true })
+				).items.map((i) => i.conversationId),
+			).toEqual(["legacy", "personal"]);
+			expect(
+				(
+					await query.readRecentPersonalConversations({
+						user,
+						limit: 10,
+						includeReadOnly: true,
+					})
+				).records
+					.map((r) => r.projection.conversationId)
+					.sort(),
+			).toEqual(["legacy", "personal"]);
+			await service.change(serviceId, revision, "disable", admin);
+			expect((await query.list(scope, agentId, { limit: 10 })).items).toEqual(
+				[],
+			);
+			expect(
+				(await query.readRecentPersonalConversations({ user, limit: 10 }))
+					.records,
+			).toEqual([]);
+		} finally {
+			await Promise.all([query.close(), service.close()]);
+		}
 	});
 
 	it("pins new Executions to the Runtime revision that carries their model configuration", async () => {

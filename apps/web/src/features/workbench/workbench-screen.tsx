@@ -44,6 +44,7 @@ import type {
 	CollectionReadUnavailable,
 } from "../collection-read-failure.js";
 import { conversationDisplayTitle } from "../conversation/conversation-display-title.js";
+import { ConversationReadOnlyToggle } from "../conversation/conversation-history-item.js";
 import type { MyAgentApplicationsState } from "../my-agents/my-agent-applications.js";
 import { ReloginButton } from "../page-state-card.js";
 import { RecoveryButton } from "../recovery-button.js";
@@ -76,6 +77,7 @@ export type WorkbenchScreenProps = {
 	pending: PendingAgentApplicationsState | Loading;
 	adminAgents: AdminAgentsState;
 	recent: WorkbenchRecentState;
+	readOnlyHistory?: { checked: boolean; onChange: (checked: boolean) => void };
 	administrator: boolean;
 	onRetry: () => void;
 	/** 任一分区返回 401 时页面唯一的「重新登录」：由壳层重新确认浏览器会话。 */
@@ -353,6 +355,7 @@ export function WorkbenchScreen(props: WorkbenchScreenProps) {
 		pending,
 		adminAgents,
 		recent,
+		readOnlyHistory,
 		administrator,
 		onRetry,
 		onRelogin,
@@ -443,6 +446,9 @@ export function WorkbenchScreen(props: WorkbenchScreenProps) {
 						)
 					}
 				>
+					{readOnlyHistory && (
+						<ConversationReadOnlyToggle {...readOnlyHistory} />
+					)}
 					{recent.kind === "ready" ? (
 						<>
 							<RecentUnavailableAgentsNotice

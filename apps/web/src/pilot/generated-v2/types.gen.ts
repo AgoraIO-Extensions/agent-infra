@@ -10349,6 +10349,7 @@ export type ListRecentPersonalConversationsV2Data = {
     query?: {
         cursor?: string;
         limit?: number;
+        includeReadOnly?: boolean;
     };
     url: '/api/v2/me/conversations/recent';
 };
