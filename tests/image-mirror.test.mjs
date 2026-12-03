@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	assertSourceOnMain,
 	copyFailureReason,
@@ -910,6 +915,31 @@ test("classifies an exhausted source platform timeout", () => {
 	assert.equal(receipt.images[0].reason, "MIRROR_SOURCE_TIMEOUT");
 });
 
+test("copies from the same source after two copy timeouts", () => {
+	const digest = digestOf("manifest-of-web");
+	const source = `${ghcr}/web@${digest}`;
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	const attempts = [];
+	registry.copy = (reference, ...rest) => {
+		attempts.push(reference);
+		if (attempts.length < 3) throw new Error("MIRROR_SOURCE_TIMEOUT");
+		copy(reference, ...rest);
+	};
+	const receipt = mirrorImages(
+		{
+			schemaVersion: 1,
+			status: "planned",
+			images: [{ name: "web", digest, source }],
+		},
+		"registry.example/x",
+		registry,
+		() => 0,
+	);
+	assert.deepEqual(attempts, [source, source, source]);
+	assert.equal(receipt.images[0].status, "copied");
+});
+
 test("classifies one timed-out copy and continues the remaining images", () => {
 	const planned = ["web", "platform-api"].map((name) => ({
 		name,
@@ -966,6 +996,36 @@ test("stops starting images after the bounded mirror budget", () => {
 	);
 });
 
+test("stops retrying copy when the mirror budget is exhausted", () => {
+	const digest = digestOf("manifest-of-web");
+	const source = `${ghcr}/web@${digest}`;
+	const registry = fakeRegistry();
+	let elapsed = 0;
+	let attempts = 0;
+	const platform = registry.platform;
+	registry.platform = (reference) => {
+		elapsed = mirrorBudgetMs - 2 * mirrorCommandTimeoutMs;
+		return platform(reference);
+	};
+	registry.copy = () => {
+		attempts++;
+		elapsed += mirrorCommandTimeoutMs;
+		throw new Error("MIRROR_SOURCE_TIMEOUT");
+	};
+	const receipt = mirrorImages(
+		{
+			schemaVersion: 1,
+			status: "planned",
+			images: [{ name: "web", digest, source }],
+		},
+		"registry.example/x",
+		registry,
+		() => elapsed,
+	);
+	assert.equal(attempts, 2);
+	assert.equal(receipt.images[0].reason, "MIRROR_TOTAL_TIMEOUT");
+});
+
 test("fails when the registry holds different bytes for the digest", () => {
 	const digest = digestOf("manifest-of-platform-api");
 	const images = [
@@ -992,9 +1052,12 @@ test("reports a failed copy without stopping the remaining images", () => {
 	}));
 	const registry = fakeRegistry();
 	const copy = registry.copy;
+	let attempts = 0;
 	registry.copy = (source, ...rest) => {
-		if (source.includes("/web@"))
+		if (source.includes("/web@")) {
+			attempts++;
 			throw new Error("registry said: secret-token");
+		}
 		copy(source, ...rest);
 	};
 	const receipt = mirrorImages(
@@ -1003,6 +1066,7 @@ test("reports a failed copy without stopping the remaining images", () => {
 		registry,
 		() => 0,
 	);
+	assert.equal(attempts, 3);
 	assert.equal(receipt.status, "failed");
 	assert.deepEqual(
 		receipt.images.map((image) => [image.name, image.status, image.reason]),
@@ -1100,7 +1164,7 @@ test("mirrors a tag release only when its source is on main", () => {
 		);
 });
 
-test("names the failing side and kind of a copy without the host or message", () => {
+test("classifies copy failures without exposing the host or message", () => {
 	const host = "registry.example";
 	for (const [output, reason] of [
 		[
@@ -1110,6 +1174,10 @@ test("names the failing side and kind of a copy without the host or message", ()
 		[
 			`Error: HEAD https://${host}/v2/x/manifests/y: unexpected status code 403 Forbidden`,
 			"MIRROR_TARGET_DENIED",
+		],
+		[
+			`Error: PUT https://${host}/v2/x/blobs/uploads/y: DIGEST_INVALID: provided digest did not match uploaded content`,
+			"MIRROR_DIGEST_MISMATCH",
 		],
 		[
 			`Error: Get "https://${host}/v2/": dial tcp 1.2.3.4:443: i/o timeout`,
@@ -1264,6 +1332,109 @@ test("falls back to the next source mirror and keeps mirrors out of the receipt"
 	);
 });
 
+test("falls back immediately after a deterministic copy failure", () => {
+	const digest = digestOf("manifest-of-web");
+	const source = `${ghcr}/web@${digest}`;
+	const fallback = "mirror.example/agent-infra";
+	for (const reason of ["MIRROR_SOURCE_DENIED", "MIRROR_DIGEST_MISMATCH"]) {
+		const registry = fakeRegistry();
+		const copy = registry.copy;
+		const attempts = [];
+		registry.copy = (reference, ...rest) => {
+			attempts.push(reference);
+			if (reference === source) throw new Error(reason);
+			copy(reference, ...rest);
+		};
+		const receipt = mirrorImages(
+			{
+				schemaVersion: 1,
+				status: "planned",
+				images: [{ name: "web", digest, source }],
+			},
+			"registry.example/x",
+			registry,
+			() => 0,
+			[ghcr, fallback],
+		);
+		assert.deepEqual(attempts, [source, `${fallback}/web@${digest}`]);
+		assert.equal(receipt.images[0].status, "copied");
+	}
+});
+
+test("copy CLI falls back without retrying an OCI DIGEST_INVALID response", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const plan = join(directory, "plan.json");
+	const receipt = join(directory, "receipt.json");
+	const crane = join(directory, "crane");
+	const calls = join(directory, "calls.log");
+	const manifest = '{"mediaType":"application/vnd.oci.image.manifest.v1+json"}';
+	const digest = digestOf(manifest);
+	const sources = ["first.example/agent-infra", "second.example/agent-infra"];
+	writeFileSync(
+		plan,
+		JSON.stringify({
+			schemaVersion: 1,
+			status: "planned",
+			images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
+		}),
+	);
+	writeFileSync(
+		crane,
+		`#!/bin/sh
+case "$1" in
+	auth) exit 0 ;;
+	manifest)
+		case "$2" in
+			registry.example/*) test -f "$DOCKER_CONFIG/copied" || exit 1 ;;
+		esac
+		printf '%s' '${manifest}'
+		;;
+	config) printf '%s' '{"os":"linux","architecture":"amd64"}' ;;
+	copy)
+		printf '%s\\n' "$2" >> "$COPY_CALLS"
+		case "$2" in
+			first.example/*)
+				printf '%s\\n' 'DIGEST_INVALID: provided digest did not match uploaded content' >&2
+				exit 1 ;;
+		esac
+		: > "$DOCKER_CONFIG/copied"
+		;;
+esac
+`,
+		{ mode: 0o700 },
+	);
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(
+				new URL("../deploy/release/image-mirror.ts", import.meta.url),
+			),
+			"copy",
+			plan,
+			receipt,
+		],
+		{
+			env: {
+				CRANE_BIN: crane,
+				COPY_CALLS: calls,
+				MIRROR_REPOSITORY_PREFIX: "registry.example/team/agent-infra",
+				MIRROR_SOURCE_PREFIXES: sources.join(" "),
+			},
+			encoding: "utf8",
+		},
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(
+		readFileSync(calls, "utf8").trim().split("\n"),
+		sources.map((source) => `${source}/web@${digest}`),
+	);
+	assert.equal(
+		JSON.parse(readFileSync(receipt, "utf8")).images[0].status,
+		"copied",
+	);
+});
+
 test("rejects bytes a source mirror altered", () => {
 	const digest = digestOf("manifest-of-web");
 	const plan = {
@@ -1272,12 +1443,14 @@ test("rejects bytes a source mirror altered", () => {
 		sourceSha: sha,
 		images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
 	};
-	const receipt = mirrorImages(
-		plan,
-		"registry.example/x",
-		fakeRegistry({}, { copied: "tampered" }),
-		() => 0,
-		["mirror-a.example/agoraio-extensions/agent-infra"],
+	const registry = fakeRegistry({}, { copied: "tampered" });
+	const receipt = mirrorImages(plan, "registry.example/x", registry, () => 0, [
+		"mirror-a.example/agoraio-extensions/agent-infra",
+		ghcr,
+	]);
+	assert.equal(
+		registry.calls.filter(([operation]) => operation === "copy").length,
+		1,
 	);
 	assert.deepEqual(
 		receipt.images.map((image) => image.reason),

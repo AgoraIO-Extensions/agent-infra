@@ -290,20 +290,23 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 				continue;
 			}
 			if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
-			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-			try {
-				registry.copy(reference, target.tag, target.pinned);
-			} catch (error) {
+			for (let attempt = 0; attempt < 3; attempt++) {
 				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-				const message = error instanceof Error
-					? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
-					: "";
-				reason = /^MIRROR_[A-Z_]+$/u.test(message) ? message : "MIRROR_COPY_FAILED";
-				continue;
+				try {
+					registry.copy(reference, target.tag, target.pinned);
+				} catch (error) {
+					if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					const message = error instanceof Error
+						? [error.message, (error as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
+						: "";
+					reason = /^MIRROR_[A-Z_]+$/u.test(message) ? message : "MIRROR_COPY_FAILED";
+					if (reason === "MIRROR_COPY_FAILED" || /^MIRROR_(?:SOURCE|TARGET|REGISTRY)_TIMEOUT$/u.test(reason)) continue;
+					break;
+				}
+				const copied = registry.manifest(target.pinned);
+				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				return copied !== undefined && sha256(copied) === image.digest ? result("copied") : result("failed", "MIRROR_DIGEST_MISMATCH");
 			}
-			const copied = registry.manifest(target.pinned);
-			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-			return copied !== undefined && sha256(copied) === image.digest ? result("copied") : result("failed", "MIRROR_DIGEST_MISMATCH");
 		}
 		return result("failed", reason);
 	});
@@ -323,6 +326,7 @@ const failureClasses: [RegExp, string][] = [
 
 /** Turns crane output into a fixed code that names the failing side and kind, never the host or the raw message. */
 export function copyFailureReason(output: string, targetHost: string, sourceHosts: string[] = ["ghcr.io"]) {
+	if (/\bDIGEST_INVALID\b/u.test(output)) return "MIRROR_DIGEST_MISMATCH";
 	const side = output.includes(targetHost)
 		? "TARGET"
 		: sourceHosts.some((host) => output.includes(host)) || /githubusercontent\.com/u.test(output)
