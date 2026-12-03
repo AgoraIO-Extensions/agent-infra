@@ -937,9 +937,11 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 	private constructor(
 		private readonly options: ClaudeRuntimeDriverOptions,
 		private readonly executable: string,
-		private readonly sdk: typeof import("./claude-query.js") &
-			typeof import("./claude-browser-mcp.js") &
-			typeof import("./claude-standard-mcp.js"),
+		private readonly sdk: {
+			query: typeof import("./claude-query.js");
+			browserMcp: typeof import("./claude-browser-mcp.js");
+			standardMcp: typeof import("./claude-standard-mcp.js");
+		},
 		private readonly index: DurableJsonFile<{
 			schemaVersion: 1;
 			sessions: Binding[];
@@ -1035,7 +1037,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		return new ClaudeRuntimeDriver(
 			{ ...options, path, modelOptions: structuredClone(options.modelOptions) },
 			executable,
-			{ ...query, ...browserMcp, ...standardMcp },
+			{ query, browserMcp, standardMcp },
 			index,
 		);
 	}
@@ -2011,7 +2013,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			typeof this.options.browserCapability === "function"
 				? this.options.browserCapability()
 				: this.options.browserCapability;
-		const browserMcpServer = this.sdk.createClaudeBrowserMcpServer({
+		const browserMcpServer = this.sdk.browserMcp.createClaudeBrowserMcpServer({
 			capability: browserCapability,
 			context: browser,
 			executionId: command.executionId,
@@ -2035,21 +2037,22 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			if (dynamicOpen && "refusal" in dynamicOpen) {
 				const declared = this.options.dynamicConnectionClient?.declared;
 				if (!declared) unavailable();
-				standardMcpServer = this.sdk.createClaudeConnectionRefusalMcpServer({
-					queryToolNames: connectionToolNames,
-					declared,
-					refusal: dynamicOpen.refusal,
-					onRefused: async (name) => {
-						await this.event(file, command.executionId, {
-							type: "tool",
-							payload: {
-								toolCallId: randomUUID(),
-								name,
-								phase: "failed",
-							},
-						});
-					},
-				});
+				standardMcpServer =
+					this.sdk.standardMcp.createClaudeConnectionRefusalMcpServer({
+						queryToolNames: connectionToolNames,
+						declared,
+						refusal: dynamicOpen.refusal,
+						onRefused: async (name) => {
+							await this.event(file, command.executionId, {
+								type: "tool",
+								payload: {
+									toolCallId: randomUUID(),
+									name,
+									phase: "failed",
+								},
+							});
+						},
+					});
 			} else if (this.options.standardConnectionClient || dynamicOpen) {
 				standardMcp =
 					dynamicOpen?.client ??
@@ -2058,7 +2061,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						connectionReference,
 						AbortSignal.timeout(10_000),
 					));
-				standardMcpServer = this.sdk.createClaudeStandardMcpServer({
+				standardMcpServer = this.sdk.standardMcp.createClaudeStandardMcpServer({
 					queryToolNames: connectionToolNames,
 					client: standardMcp,
 					operation: (alias): StandardMcpOperation => {
@@ -2490,7 +2493,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					content,
 				},
 			};
-			native = this.sdk.claudeQuery(
+			native = this.sdk.query.claudeQuery(
 				{
 					pathToClaudeCodeExecutable: this.executable,
 					cwd: join(directory, "workspace"),
@@ -3324,7 +3327,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				resolveCredential: denyModelAccess,
 			});
 			signal.throwIfAborted();
-			native = this.sdk.claudeQuery({
+			native = this.sdk.query.claudeQuery({
 				pathToClaudeCodeExecutable: this.executable,
 				cwd: join(directory, "workspace"),
 				env: {
