@@ -288,6 +288,7 @@ export async function openCodePodConfig(
 	skills?: { folders: readonly string[]; instructions: string },
 	workspaceReadRoot?: string,
 	mutations?: string,
+	includeTodoWrite = false,
 ) {
 	const instructions = await deploymentInstructions(root);
 	const files = [instructions, skills?.instructions].filter(
@@ -349,14 +350,14 @@ export async function openCodePodConfig(
 			: {}),
 		tools: {
 			"*": false,
-			...(permit.textOnly ? {} : { todowrite: true }),
+			...(includeTodoWrite && !permit.textOnly ? { todowrite: true } : {}),
 			...Object.fromEntries(browserTools.map((name) => [name, true])),
 			...(skills ? { read: true } : {}),
 			...(mutations ? { write: true, edit: true } : {}),
 		},
 		permission: {
 			"*": "deny",
-			...(permit.textOnly ? {} : { todowrite: "ask" }),
+			...(includeTodoWrite && !permit.textOnly ? { todowrite: "ask" } : {}),
 			...Object.fromEntries(browserTools.map((name) => [name, "allow"])),
 			...(skills
 				? {
@@ -1012,6 +1013,7 @@ export async function runPaseoPodCompanion(
 							: undefined,
 						readRoot,
 						mutations,
+						true,
 					),
 				),
 			};
