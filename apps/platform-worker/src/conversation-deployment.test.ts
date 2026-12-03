@@ -2163,6 +2163,93 @@ function drainClaim(
 	};
 }
 
+it.each([
+	["idle_reclaim", 200],
+	["stop", 503],
+	["stop", 409],
+] as const)(
+	"samples Session volume usage before %s and preserves cleanup",
+	async (reason, status) => {
+		const f = fixture();
+		const signal = new AbortController().signal;
+		const ready = await f.receive(f.claim, signal);
+		const pod = ready.resources.find((r) => r.kind === "Pod");
+		if (!pod) throw new Error("Missing source Pod");
+		const drain = drainClaim(f, ready);
+		if (!drain.lifecycle) throw new Error("Missing lifecycle");
+		const observe = vi.fn();
+		const recordDelete = vi.fn(async () => "committed" as const);
+		const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+			expect(f.resources.has(`Pod/${pod.name}`)).toBe(true);
+			expect(
+				new Headers(init?.headers).get("x-agent-infra-session-pod-uid"),
+			).toBe(pod.uid);
+			const live = await f.client.read<V1Pod>("Pod", pod.name);
+			if (!live) throw new Error("Expected live Pod");
+			await f.client.replace(live);
+
+			return status === 200
+				? Response.json({ schemaVersion: 1, usedBytes: 4096, usedInodes: 3 })
+				: new Response("private filesystem details", { status });
+		});
+		const receive = createProductionSessionSandboxReceiverV1(
+			{ ...f.options, fetch },
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			},
+		);
+		const stopped = await receive(
+			{
+				...drain,
+				sessionCreatedAt: Date.now() - 60_000,
+				lifecycle: {
+					...drain.lifecycle,
+					...(reason === "idle_reclaim" ? { reason } : {}),
+					authority: {
+						...drain.lifecycle.authority,
+						targetDesiredState: "stopped",
+					},
+				},
+			},
+			signal,
+			recordDelete,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			observe,
+		);
+		expect(stopped.status).toBe("stopped");
+		expect(f.resources.has(`Pod/${pod.name}`)).toBe(false);
+		expect(fetch).toHaveBeenCalledOnce();
+		expect(observe.mock.invocationCallOrder[0]).toBeGreaterThan(
+			recordDelete.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+		);
+		expect(observe).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				operationRef: "workspace.volume.sample",
+				agentId: f.claim.sandbox.agentId,
+				sandboxResourceUid: pod.uid,
+				outcome: status === 200 ? "completed" : "failed",
+				volumeUsage: expect.objectContaining({
+					stopReason: reason,
+					sessionAgeMs: expect.any(Number),
+					...(status === 200 ? { usedBytes: 4096, usedInodes: 3 } : {}),
+				}),
+				...(status === 503
+					? { failureStep: "workspace.volume.statfs_unavailable" }
+					: {}),
+				...(status === 409
+					? { failureStep: "workspace.volume.source_unverified" }
+					: {}),
+			}),
+		);
+		expect(JSON.stringify(observe.mock.calls)).not.toContain(
+			"private filesystem details",
+		);
+	},
+);
+
 let ownerSecretKeys:
 	| { readonly publicDer: Buffer; readonly privateDer: Buffer }
 	| undefined;
@@ -2461,7 +2548,8 @@ async function executorInstanceFixtureV2() {
 	});
 	let state: ExecutorInstanceStateV2 | null = null;
 	const history: ExecutorInstanceStateV2[] = [];
-	const behavior = { unresolved: false };
+	const behavior = { unresolved: false, volumeStatus: 200 };
+	let sampledPodResourceVersion: string | undefined;
 	const ledger = async (mutation: ExecutorInstanceMutationV2) => {
 		const result = transitionExecutorInstanceV2({
 			state,
@@ -2508,6 +2596,29 @@ async function executorInstanceFixtureV2() {
 		.spyOn(globalThis, "fetch")
 		.mockImplementation(async (url, init) => {
 			const path = new URL(String(url)).pathname;
+			if (path === "/internal/runtime/v1/session-volume-usage") {
+				expect(state?.phase).toBe("closing");
+				expect(f.resources.has(`Pod/${claim.sandbox.resourceName}`)).toBe(true);
+				expect(f.resources.has(`Service/${claim.sandbox.resourceName}`)).toBe(
+					true,
+				);
+				expect(
+					new Headers(init?.headers).get("x-agent-infra-session-pod-uid"),
+				).toBe(state?.podUid);
+				const live = await f.client.read<V1Pod>(
+					"Pod",
+					claim.sandbox.resourceName,
+				);
+				if (!live) throw new Error("Expected live executor Pod");
+				sampledPodResourceVersion = (await f.client.replace(live)).metadata
+					?.resourceVersion;
+
+				return behavior.volumeStatus === 200
+					? Response.json({ schemaVersion: 1, usedBytes: 4096, usedInodes: 3 })
+					: new Response("private filesystem details", {
+							status: behavior.volumeStatus,
+						});
+			}
 			if (path === "/control/status") {
 				if (!runner) throw new Error("missing original runner");
 				const request = verifyExecutorControlV1(
@@ -2548,7 +2659,37 @@ async function executorInstanceFixtureV2() {
 		history,
 		binding,
 		run,
+		drain(
+			ready: SessionSandboxObservationV1,
+			reason: "stop" | "idle_reclaim",
+			observe: NonNullable<Parameters<typeof receive>[7]>,
+		) {
+			const claimToStop = drainClaim({ ...f, claim }, ready);
+			const lifecycle = claimToStop.lifecycle;
+			if (!lifecycle) throw new Error("Missing drain lifecycle");
+			return receive(
+				{
+					...claimToStop,
+					lifecycle: {
+						...lifecycle,
+						...(reason === "idle_reclaim" ? { reason } : {}),
+						authority: {
+							...lifecycle.authority,
+							targetDesiredState: "stopped",
+						},
+					},
+				},
+				new AbortController().signal,
+				async () => "committed",
+				undefined,
+				undefined,
+				undefined,
+				ledger,
+				observe,
+			);
+		},
 		state: () => state,
+		sampledVersion: () => sampledPodResourceVersion,
 		restartWorker() {
 			receive = receiver();
 		},
@@ -2616,6 +2757,68 @@ async function executorInstanceFixtureV2() {
 }
 
 describe("production SessionSandbox resource receiver", () => {
+	it.each([
+		["idle_reclaim", 200],
+		["stop", 503],
+	] as const)(
+		"samples volume before retiring a persisted executor for %s (HTTP %s)",
+		async (reason, status) => {
+			const f = await executorInstanceFixtureV2();
+			try {
+				const first = await f.run();
+				await f.boot();
+				const ready = await f.run(first);
+				expect(ready.status).toBe("ready");
+				expect(f.state()?.phase).toBe("adopted");
+				f.behavior.volumeStatus = status;
+				let publishedAfterDeleteIntent = false;
+				const observe = vi.fn(() => {
+					publishedAfterDeleteIntent =
+						f
+							.state()
+							?.retirement.some(
+								(entry) => entry.callResult === "not-attempted",
+							) === true;
+				});
+				const stopped = await f.drain(ready, reason, observe);
+				expect(stopped.status).toBe("stopped");
+				expect(publishedAfterDeleteIntent).toBe(true);
+				expect(f.state()?.phase).toBe("retired");
+				expect(f.sampledVersion()).toBeTypeOf("string");
+				expect(
+					f.state()?.retirement.find((entry) => entry.resource.kind === "Pod")
+						?.resource.resourceVersion,
+				).toBe(f.sampledVersion());
+				expect(observe).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining(
+						status === 200
+							? {
+									outcome: "completed",
+									volumeUsage: expect.objectContaining({
+										usedBytes: 4096,
+										usedInodes: 3,
+									}),
+								}
+							: {
+									outcome: "failed",
+									failureStep: "workspace.volume.statfs_unavailable",
+								},
+					),
+				);
+				expect(JSON.stringify(observe.mock.calls)).not.toContain(
+					"private filesystem details",
+				);
+				expect(
+					f.resources.has(
+						`PersistentVolumeClaim/${f.claim.sandbox.resourceName}`,
+					),
+				).toBe(true);
+			} finally {
+				await f.close();
+			}
+		},
+	);
+
 	it("rebuilds an authorized executor on the same fence with a fresh reference and preserves the original deadline/history", async () => {
 		const f = await executorInstanceFixtureV2();
 		try {
@@ -3640,7 +3843,7 @@ describe("production SessionSandbox resource receiver", () => {
 			expect(f.resources.has(sessionSecret)).toBe(false);
 		});
 
-		it("drains a custom Session without decrypting or reading Owner Secrets", async () => {
+		it("keeps custom volume self-reports out of trusted metrics and continues cleanup", async () => {
 			const f = fixture();
 			const o = customOwnerSecretFixture(f);
 			const signal = new AbortController().signal;
@@ -3658,12 +3861,34 @@ describe("production SessionSandbox resource receiver", () => {
 			);
 			expect(ready.status).toBe("ready");
 			const reads = o.reads.length;
-			const stopped = await o.receive(
+			const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+				Response.json({ schemaVersion: 1, usedBytes: 4096, usedInodes: 3 }),
+			);
+			const observe = vi.fn();
+			const receive = createProductionSessionSandboxReceiverV1(
+				{ ...o.options, fetch },
+				{
+					serviceToken: sessionSandboxDeploymentTokenFixture,
+				},
+			);
+			const stopped = await receive(
 				drainClaim({ ...f, claim: o.claim }, ready),
 				signal,
 				async () => "committed",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				observe,
 			);
 			expect(stopped.status).toBe("stopped");
+			expect(fetch).not.toHaveBeenCalled();
+			expect(observe).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					outcome: "failed",
+					failureStep: "workspace.volume.source_unapproved",
+				}),
+			);
 			expect(o.decryptions).toHaveLength(1);
 			expect(o.resolved).toHaveLength(2);
 			expect(o.reads.slice(reads)).not.toContain(

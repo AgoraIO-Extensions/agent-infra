@@ -145,7 +145,7 @@ export async function lockConversation(
 ): Promise<ConversationRow | undefined> {
 	const rows = await transaction<ConversationRow[]>`
 		select id, agent_id, actor_id, principal_type, channel_id, status, session_generation::text,
-			host_session_ref, authorization_revision, personal_runtime_target
+			host_session_ref, authorization_revision, personal_runtime_target, created_at
 		from platform.conversations where id = ${conversationId} for update
 	`;
 	const row = rows[0];

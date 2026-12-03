@@ -59,6 +59,7 @@ export interface OutboxRow {
 }
 
 export interface ConversationRow {
+	created_at: Date;
 	personal_runtime_target: unknown;
 	sandbox?: SessionSandboxBindingV1;
 	sandbox_ready: boolean;

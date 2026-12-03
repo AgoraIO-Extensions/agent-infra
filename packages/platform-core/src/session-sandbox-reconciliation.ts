@@ -100,6 +100,8 @@ export interface SessionSandboxReconciliationClaimV1 {
 	readonly deliveryFence: number;
 	/** Current durable outbox attempt (1-based); used only for bounded diagnostics. */
 	readonly attemptCount?: number;
+	/** Platform DB conversation creation time, in Unix milliseconds, for volume telemetry. */
+	readonly sessionCreatedAt?: number;
 	readonly sandbox: SessionSandboxBindingV1;
 	readonly resourceFence: number;
 	readonly resourceStatus: "applying" | "unknown";
