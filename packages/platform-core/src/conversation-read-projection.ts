@@ -57,6 +57,7 @@ export type ConversationMessageQueueStateV1 =
 	  };
 
 export interface ConversationReadEventV1 {
+	readonly workspaceCheckpointOverLimit?: true;
 	readonly executionId: string;
 	readonly sequence: number;
 	readonly eventType: string;
@@ -435,6 +436,7 @@ export function projectConversationExecutionV1(
 	const processSummary = input.events
 		.toSorted((left, right) => eventSequence(left) - eventSequence(right))
 		.flatMap<ConversationExecutionProcessSummaryV1>((item) => {
+			if (item.workspaceCheckpointOverLimit) return [];
 			if (
 				item.eventType !== "execution.status" &&
 				item.eventType !== "execution.detail" &&

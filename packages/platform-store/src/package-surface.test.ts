@@ -116,6 +116,7 @@ describe("platform-store package surface", () => {
 			"PostgresWecomChannelV1",
 			"PostgresWecomConnectionsV1",
 			"PostgresWecomSetupV1",
+			"PostgresWorkspaceCheckpointStoreV1",
 			"PostgresWorkspaceSnapshotBindingStoreV1",
 			"PostgresWorkspaceSnapshotStoreV1",
 			"PostgresWorkspaceSnapshotUploadStoreV1",
@@ -228,6 +229,10 @@ describe("platform-store package surface", () => {
 				"dist/migrations/meta/0044_snapshot.json",
 				"dist/migrations/0046_commit_wakeups.sql",
 				"dist/migrations/meta/0046_snapshot.json",
+				"dist/migrations/0116_web_conversation_title.sql",
+				"dist/migrations/meta/0116_snapshot.json",
+				"dist/migrations/0117_workspace_checkpoints.sql",
+				"dist/migrations/meta/0117_snapshot.json",
 			]),
 		);
 		expect(

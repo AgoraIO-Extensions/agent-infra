@@ -1,6 +1,5 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-
 import {
 	type ConversationEventCommandV1,
 	type ConversationEventDecisionV1,
@@ -26,6 +25,10 @@ import {
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
 import postgres from "./observed-postgres.js";
 import { readSessionSandboxBinding } from "./session-sandbox.js";
+import {
+	recordUnsavedWorkspaceDetail,
+	workspaceCheckpointAllowsHostTerminal,
+} from "./workspace-checkpoint-dispatch.js";
 
 // postgres.js 3.4.9 src/connection.js and src/index.js emit ordinary Error objects;
 // socket errors preserve the Node system code. Only these exact codes classify transport failure.
@@ -1022,6 +1025,15 @@ export class PostgresConversationEventTransactionV1
 				return unavailable();
 			}
 			const plan = validatePlan(decision, persistedRequest, state);
+			if (
+				event.type === "execution.status" &&
+				["completed", "failed", "cancelled"].includes(event.status) &&
+				!(await workspaceCheckpointAllowsHostTerminal(
+					transaction,
+					plan.event.executionId,
+				))
+			)
+				unavailable();
 			if (plan.event.event.type === "execution.operation") {
 				if (!state.operationHistory || !execution) unavailable();
 				requireConversationOperationSuccessorV2(
@@ -1122,6 +1134,11 @@ export class PostgresConversationEventTransactionV1
 						plan.transition.executionStatus,
 					)
 				) {
+					await recordUnsavedWorkspaceDetail(
+						transaction,
+						plan.event.conversationId,
+						plan.event.executionId,
+					);
 					// Confirm the pending stop with the original Turn's persisted terminal event.
 					await transaction`
 						update platform.conversation_stops

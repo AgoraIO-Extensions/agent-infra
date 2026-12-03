@@ -948,7 +948,20 @@ export type ConversationDetailProjectionV2 = {
         updatedAt: string;
     };
     eventWindow?: ConversationEventWindowV1;
-    events: Array<PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1>;
+    events: Array<PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1 | {
+        conversationCursor: string;
+        conversationId: string;
+        eventId: SseEventIdV1;
+        executionId: string;
+        kind: 'event';
+        occurredAt: string;
+        payload: {
+            outcome: 'over_limit';
+        };
+        schemaVersion: 2;
+        sequence: number;
+        type: 'execution.workspace_checkpoint';
+    }>;
     messages: Array<{
         answerVersion: number | null;
         archive?: {
@@ -1006,7 +1019,20 @@ export type ConversationSseMessageV2 = {
     kind: 'control';
     schemaVersion: 1;
     type: 'execution.archive';
-} | PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1 | HeartbeatSignalV1 | TimelineReloadSignalV1 | AuthorizationRevokedSignalV1;
+} | PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1 | HeartbeatSignalV1 | TimelineReloadSignalV1 | AuthorizationRevokedSignalV1 | {
+    conversationCursor: string;
+    conversationId: string;
+    eventId: SseEventIdV1;
+    executionId: string;
+    kind: 'event';
+    occurredAt: string;
+    payload: {
+        outcome: 'over_limit';
+    };
+    schemaVersion: 2;
+    sequence: number;
+    type: 'execution.workspace_checkpoint';
+};
 
 export type DeploymentConfigurationProjectionV2 = {
     modelCatalog: DeploymentModelCatalogProjectionV2;
@@ -1768,7 +1794,20 @@ export type ExecutionDetailProjectionV2 = {
     };
     conversationId: string;
     error: null;
-    events: Array<PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1>;
+    events: Array<PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1 | {
+        conversationCursor: string;
+        conversationId: string;
+        eventId: SseEventIdV1;
+        executionId: string;
+        kind: 'event';
+        occurredAt: string;
+        payload: {
+            outcome: 'over_limit';
+        };
+        schemaVersion: 2;
+        sequence: number;
+        type: 'execution.workspace_checkpoint';
+    }>;
     executionId: string;
     finishedAt: string | null;
     processSummary: Array<{
@@ -1811,7 +1850,20 @@ export type ExecutionDetailProjectionV2 = {
     };
     conversationId: string;
     error: PilotProtocolErrorV1;
-    events: Array<PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1>;
+    events: Array<PersistedConversationEventV2 | ReasoningDeltaEventV2 | TaskStatusEventV1 | {
+        conversationCursor: string;
+        conversationId: string;
+        eventId: SseEventIdV1;
+        executionId: string;
+        kind: 'event';
+        occurredAt: string;
+        payload: {
+            outcome: 'over_limit';
+        };
+        schemaVersion: 2;
+        sequence: number;
+        type: 'execution.workspace_checkpoint';
+    }>;
     executionId: string;
     finishedAt: string | null;
     processSummary: Array<{
@@ -8344,6 +8396,7 @@ export type GetConversationV2Data = {
     body?: never;
     headers?: {
         'x-platform-conversation-archive'?: '1';
+        'x-platform-workspace-checkpoint-events'?: '1';
     };
     path: {
         conversationId: string;
@@ -8401,6 +8454,7 @@ export type StreamConversationEventsV2Data = {
     headers?: {
         'Last-Event-ID'?: SseEventIdV1;
         'x-platform-conversation-archive'?: '1';
+        'x-platform-workspace-checkpoint-events'?: '1';
     };
     path: {
         conversationId: string;
@@ -8453,6 +8507,7 @@ export type GetExecutionDetailV2Data = {
     body?: never;
     headers?: {
         'x-platform-conversation-archive'?: '1';
+        'x-platform-workspace-checkpoint-events'?: '1';
     };
     path: {
         conversationId: string;

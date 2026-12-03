@@ -96,23 +96,17 @@ it("admits the reviewed browser page and scoped revoke while preserving prior op
 	}
 });
 
-/** Build a baseline before Platform task facts were published to Web readers. */
-function removeConversationTaskStatus(document: {
-	components: { schemas: Record<string, unknown> };
-}) {
-	const schemas = document.components.schemas;
-	if (schemas.TaskStatusEventV1 === undefined) return;
-	delete schemas.TaskStatusEventV1;
-	const reference = JSON.stringify({
-		$ref: "#/components/schemas/TaskStatusEventV1",
-	});
+function removeConversationReadOption(
+	schemas: Record<string, unknown>,
+	matches: (option: unknown) => boolean,
+) {
 	const remove = (value: unknown): unknown => {
 		if (Array.isArray(value)) return value.map(remove);
 		if (value === null || typeof value !== "object") return value;
 		const object = value as Record<string, unknown>;
 		if (Array.isArray(object.anyOf)) {
 			const options = object.anyOf.filter(
-				(option: unknown) => JSON.stringify(option) !== reference,
+				(option: unknown) => !matches(option),
 			);
 			if (options.length !== object.anyOf.length) {
 				if (options.length === 1 && Object.keys(object).length === 1)
@@ -130,6 +124,22 @@ function removeConversationTaskStatus(document: {
 		"ExecutionDetailProjectionV2",
 	])
 		if (schemas[host] !== undefined) schemas[host] = remove(schemas[host]);
+}
+
+/** Build a baseline before Platform task facts were published to Web readers. */
+function removeConversationTaskStatus(document: {
+	components: { schemas: Record<string, unknown> };
+}) {
+	const schemas = document.components.schemas;
+	if (schemas.TaskStatusEventV1 === undefined) return;
+	delete schemas.TaskStatusEventV1;
+	const reference = JSON.stringify({
+		$ref: "#/components/schemas/TaskStatusEventV1",
+	});
+	removeConversationReadOption(
+		schemas,
+		(option) => JSON.stringify(option) === reference,
+	);
 }
 
 /** #3184 / #3227 extend the historical message status enum. */
@@ -4323,7 +4333,10 @@ describe("contract compatibility command", () => {
 
 	it("admits only the pinned reasoning events in their reviewed hosts (#2979)", async () => {
 		type Schema = Record<string, unknown>;
-		type Document = { components: { schemas: Record<string, Schema> } };
+		type Document = {
+			components: { schemas: Record<string, Schema> };
+			paths: Record<string, { get?: { parameters?: { name: string }[] } }>;
+		};
 		const persisted = {
 			$ref: "#/components/schemas/PersistedConversationEventV2",
 		};
@@ -4376,6 +4389,27 @@ describe("contract compatibility command", () => {
 						"utf8",
 					),
 				) as Document;
+				if (item.artifact === "pilot-browser.v2") {
+					// This historical fixture predates the negotiated checkpoint event.
+					removeConversationReadOption(
+						current.components.schemas,
+						(option) =>
+							(option as { properties?: { type?: { const?: string } } } | null)
+								?.properties?.type?.const === "execution.workspace_checkpoint",
+					);
+					for (const path of [
+						"/api/v2/conversations/{conversationId}",
+						"/api/v2/conversations/{conversationId}/events",
+						"/api/v2/conversations/{conversationId}/executions/{executionId}",
+					]) {
+						const operation = current.paths[path]?.get;
+						if (operation?.parameters)
+							operation.parameters = operation.parameters.filter(
+								(parameter) =>
+									parameter.name !== "x-platform-workspace-checkpoint-events",
+							);
+					}
+				}
 				const previous = structuredClone(current);
 				removeConversationTaskStatus(previous);
 				const schemas = previous.components.schemas;

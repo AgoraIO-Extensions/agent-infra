@@ -115,6 +115,9 @@ describe("0033 typed generation tombstone upgrade", () => {
 				personal_session_ref: null,
 				personal_workspace_ref: null,
 				managed_runtime_target: null,
+				required_checkpoint_sequence: null,
+				checkpoint_admission: null,
+				checkpoint_result: null,
 			})),
 		);
 		expect(

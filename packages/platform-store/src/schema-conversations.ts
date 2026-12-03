@@ -182,8 +182,23 @@ export const conversationExecutions = platformSchema.table(
 		personalWorkspaceRef: text("personal_workspace_ref"),
 		managedRuntimeTarget: jsonb("managed_runtime_target"),
 		personalPreviousExecutionId: text("personal_previous_execution_id"),
+		requiredCheckpointSequence: bigint("required_checkpoint_sequence", {
+			mode: "number",
+		}),
+		checkpointAdmission: jsonb("checkpoint_admission"),
+		checkpointResult: jsonb("checkpoint_result"),
 	},
 	(table) => [
+		check(
+			"conversation_execution_checkpoint_sequence_safe",
+			sql`${table.requiredCheckpointSequence} between 1 and 9007199254740991`,
+		),
+		check(
+			"conversation_execution_checkpoint_binding",
+			sql`(${table.requiredCheckpointSequence} is null or ${table.sandboxId} is not null)
+				and ((${table.checkpointAdmission} is null) = (${table.requiredCheckpointSequence} is null))
+				and (${table.checkpointResult} is null or ${table.requiredCheckpointSequence} is not null)`,
+		),
 		foreignKey({
 			columns: [table.externalServiceId, table.externalServiceRevision],
 			foreignColumns: [
@@ -624,6 +639,11 @@ export const conversationEvents = platformSchema.table(
 						OR (
 							${table.eventType} = 'execution.status'
 							AND (${table.eventPayload}->>'status' in ('cancelled', 'failed', 'unknown')) IS TRUE
+						) OR (
+							${table.eventType} = 'execution.detail'
+							AND ${table.adapterEventKey} = 'platform:workspace-checkpoint-over-limit'
+							AND (${table.eventPayload}->>'category' = 'status'
+								AND ${table.eventPayload}->>'summary' = '本轮改动未保存') IS TRUE
 						)
 					)
 				)`,

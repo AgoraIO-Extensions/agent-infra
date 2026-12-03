@@ -31,7 +31,13 @@ import {
 	requestMetadata,
 } from "./common.js";
 
+import {
+	registerWorkspaceCheckpointRoutesV1,
+	type WorkspaceCheckpointRoutesV1,
+} from "./workspace-checkpoint-routes.js";
+
 export interface FileRoutesDependenciesV1 {
+	readonly checkpoints?: WorkspaceCheckpointRoutesV1;
 	readonly service: ReturnType<typeof createFileAuthorityV1>;
 	readonly storage: ObjectStorageDataV1;
 	readonly codec: ReturnType<typeof createFileGrantCodecV1>;
@@ -107,6 +113,8 @@ export function registerFileRoutesV1(
 		dependencies.maxConcurrentTransfers < 1
 	)
 		throw new Error("File transfer limit is invalid");
+	if (dependencies.checkpoints)
+		registerWorkspaceCheckpointRoutesV1(app, dependencies.checkpoints);
 	let activeTransfers = 0;
 	const root = "/api/v1/conversations/:conversationId/files";
 	const target = (context: Context) => ({

@@ -48,6 +48,13 @@ export const sessionSandboxAllocations = platformSchema.table(
 			claimUid: string;
 			digest: string;
 		}>(),
+		workspaceStorage: text("workspace_storage").notNull().default("pvc"),
+		checkpointLastSequence: bigint("checkpoint_last_sequence", {
+			mode: "number",
+		})
+			.notNull()
+			.default(0),
+		checkpointState: jsonb("checkpoint_state"),
 	},
 	(table) => [
 		uniqueIndex("session_sandbox_conversation_unique").on(table.conversationId),
@@ -85,6 +92,14 @@ export const sessionSandboxAllocations = platformSchema.table(
 		check(
 			"session_sandbox_workspace_binding",
 			sql`${table.workspaceScope} = ${table.sandboxId}`,
+		),
+		check(
+			"session_sandbox_workspace_storage_valid",
+			sql`${table.workspaceStorage} in ('pvc', 'checkpoint')`,
+		),
+		check(
+			"session_sandbox_checkpoint_sequence_safe",
+			sql`${table.checkpointLastSequence} between 0 and 9007199254740991`,
 		),
 		check(
 			"session_sandbox_status_valid",

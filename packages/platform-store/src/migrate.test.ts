@@ -2367,6 +2367,7 @@ describe("published Relay authority migration", () => {
 			114,
 			115,
 			116,
+			117,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2576,9 +2577,13 @@ describe("published Relay authority migration", () => {
 			idx: 115,
 			tag: "0115_agent_relay_selection",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 116)).toMatchObject({
 			idx: 116,
 			tag: "0116_web_conversation_title",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 117,
+			tag: "0117_workspace_checkpoints",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2591,7 +2596,11 @@ describe("published Relay authority migration", () => {
 				await readFile(resolve(compiledFolder, `${entry.tag}.sql`)),
 			).toEqual(await readFile(resolve(sourceFolder, `${entry.tag}.sql`)));
 		}
-		for (const name of ["0030_snapshot.json", "0116_snapshot.json"]) {
+		for (const name of [
+			"0030_snapshot.json",
+			"0116_snapshot.json",
+			"0117_snapshot.json",
+		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
 			);
@@ -3638,6 +3647,20 @@ describe("published Relay authority migration", () => {
 				"template_publications:template_publication_template",
 				"template_publications:template_publications_pkey",
 			);
+			expectedDelta.columns.push(
+				"conversation_executions:required_checkpoint_sequence",
+				"conversation_executions:checkpoint_admission",
+				"conversation_executions:checkpoint_result",
+				"session_sandbox_allocations:workspace_storage",
+				"session_sandbox_allocations:checkpoint_last_sequence",
+				"session_sandbox_allocations:checkpoint_state",
+			);
+			expectedDelta.checks.push(
+				"conversation_executions:conversation_execution_checkpoint_binding",
+				"conversation_executions:conversation_execution_checkpoint_sequence_safe",
+				"session_sandbox_allocations:session_sandbox_checkpoint_sequence_safe",
+				"session_sandbox_allocations:session_sandbox_workspace_storage_valid",
+			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,
 				columns: [
@@ -3898,7 +3921,9 @@ describe("published Relay authority migration", () => {
 			).toEqual([{ count: 0 }]);
 			expect(
 				await client`select count(*)::int as count from platform.conversation_executions
-					where sandbox_id is not null or accepted_original_host_session_ref is not null`,
+					where sandbox_id is not null or accepted_original_host_session_ref is not null
+						or required_checkpoint_sequence is not null or checkpoint_admission is not null
+						or checkpoint_result is not null`,
 			).toEqual([{ count: 0 }]);
 			expect(await records(kind !== "original27")).toEqual(data);
 			await builtStore.migratePlatformDatabase({ databaseUrl });

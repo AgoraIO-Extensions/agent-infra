@@ -2434,6 +2434,42 @@ function isRuntimeFileExchangeV2OpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// #4989 adds only the protected workspace checkpoint operations.
+function isWorkspaceCheckpointFileOpenApiAddition(previous, current) {
+	const root =
+		"/internal/v1/files/conversations/{conversationId}/checkpoints/{purpose}";
+	const paths = [root, `${root}/parts/{part}`, `${root}/confirm`];
+	if (
+		paths.some(
+			(path) =>
+				previous.paths?.[path] !== undefined ||
+				current.paths?.[path] === undefined,
+		)
+	)
+		return false;
+	const scheme = "WorkspaceCheckpointBearer";
+	if (previous.components?.securitySchemes?.[scheme] !== undefined)
+		return false;
+	const added = {
+		paths: Object.fromEntries(paths.map((path) => [path, current.paths[path]])),
+		scheme: current.components?.securitySchemes?.[scheme],
+	};
+	if (
+		createHash("sha256").update(JSON.stringify(added)).digest("hex") !==
+		"b8c4ca02944399bcc5d6420836a7fd56e4107f2a44371da689c8b8b6a0cdfea4"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	for (const path of paths) delete normalized.paths[path];
+	delete normalized.components.securitySchemes[scheme];
+	if (
+		!Object.keys(normalized.components.securitySchemes).length &&
+		previous.components?.securitySchemes === undefined
+	)
+		delete normalized.components.securitySchemes;
+	return sameValue(previous, normalized);
+}
+
 // Only the reviewed #442 additive file surface may differ; every old contract remains exact.
 function isFileAuthorityOpenApiAddition(previous, current) {
 	const paths = [
@@ -8149,6 +8185,66 @@ function normalizeMaterialDelivery4264(document) {
 	return invalid ? document : copy;
 }
 
+// #4989 allows the exact fact on Conversation reads gated by the V2 opt-in.
+function normalizeWorkspaceCheckpointFact(document) {
+	const copy = structuredClone(document);
+	const schema = copy.components?.schemas ?? copy.$defs;
+	const slots = [
+		schema?.ConversationSseMessageV2?.anyOf,
+		schema?.ConversationDetailProjectionV2?.properties?.events?.items?.anyOf,
+		...(schema?.ExecutionDetailProjectionV2?.oneOf ?? []).map(
+			(variant) => variant.properties?.events?.items?.anyOf,
+		),
+	];
+	const isCheckpoint = (option) =>
+		option?.properties?.type?.const === "execution.workspace_checkpoint";
+	const additions = slots.filter((options) => options?.some(isCheckpoint));
+	const name = "x-platform-workspace-checkpoint-events";
+	const operations = [
+		"/api/v2/conversations/{conversationId}",
+		"/api/v2/conversations/{conversationId}/events",
+		"/api/v2/conversations/{conversationId}/executions/{executionId}",
+	].map((path) => copy.paths?.[path]?.get);
+	const headers = operations.map(
+		(operation) =>
+			operation?.parameters?.filter((parameter) => parameter.name === name) ??
+			[],
+	);
+	if (additions.length === 0 && headers.every((values) => values.length === 0))
+		return { document, found: false, invalid: false };
+	if (
+		additions.length !== (copy.$defs ? 1 : 4) ||
+		(copy.openapi &&
+			!headers.every((values) =>
+				sameValue(values, [
+					{ in: "header", name, schema: { const: "1", type: "string" } },
+				]),
+			))
+	)
+		return { document, found: true, invalid: true };
+	const expected = copy.$defs
+		? "cf7e9e37b69cddd064e1bd7aa5940e7d0dda2200945fd349ec113525861e0360"
+		: "aa4af93cc8a799629db668aa7ea7511522b035b900c7a32350e47f23a110bd0f";
+	for (const options of additions) {
+		const addition = options.at(-1);
+		if (
+			!isCheckpoint(addition) ||
+			options.filter(isCheckpoint).length !== 1 ||
+			createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
+				expected
+		)
+			return { document, found: true, invalid: true };
+		options.pop();
+	}
+	for (const operation of operations) {
+		if (operation?.parameters)
+			operation.parameters = operation.parameters.filter(
+				(parameter) => parameter.name !== name,
+			);
+	}
+	return { document: copy, found: true, invalid: false };
+}
+
 // #4266: only the explicitly negotiated archive projection/control addition.
 // Pin the new leaves; all existing authority, cursor and response fields still
 // pass through the historical compatibility checks below.
@@ -8554,8 +8650,22 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	)
 		return ["removed published application material audit action"];
 
-	const beforeArchive = normalizeConversationArchive4266(originalPrevious);
-	const afterArchive = normalizeConversationArchive4266(originalCurrent);
+	const beforeCheckpoint = normalizeWorkspaceCheckpointFact(originalPrevious);
+	const afterCheckpoint = normalizeWorkspaceCheckpointFact(originalCurrent);
+	if (
+		beforeCheckpoint.invalid ||
+		afterCheckpoint.invalid ||
+		(beforeCheckpoint.found && !afterCheckpoint.found)
+	)
+		return [
+			"removed or changed negotiated workspace checkpoint event contract",
+		];
+	const beforeArchive = normalizeConversationArchive4266(
+		beforeCheckpoint.document,
+	);
+	const afterArchive = normalizeConversationArchive4266(
+		afterCheckpoint.document,
+	);
 	if (
 		beforeArchive.invalid ||
 		afterArchive.invalid ||
@@ -9009,6 +9119,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!isScopedAuditCredentialSecurityAddition(previous, current) &&
 			!isRuntimeFileExchangeOpenApiAddition(previous, current) &&
 			!isRuntimeFileExchangeV2OpenApiAddition(previous, current) &&
+			!isWorkspaceCheckpointFileOpenApiAddition(previous, current) &&
 			!isFileAuthorityOpenApiAddition(previous, current) &&
 			!isCustomAgentModelSelectionOpenApiAddition(previous, current) &&
 			!isRuntimeOperationIdentityOpenApiAddition(previous, current) &&

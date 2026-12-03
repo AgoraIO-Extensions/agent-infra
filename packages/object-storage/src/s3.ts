@@ -142,9 +142,10 @@ export function createS3ObjectStorageV1(
 	async function inspect(
 		objectRef: string,
 		version?: string,
+		parentSignal?: AbortSignal,
 	): Promise<StoredFileObjectV1 | null> {
 		try {
-			const abortSignal = signal();
+			const abortSignal = signal(undefined, parentSignal);
 			const head = await client.send(
 				new HeadObjectCommand({
 					Bucket: options.bucket,
@@ -187,11 +188,12 @@ export function createS3ObjectStorageV1(
 				head.ContentType,
 				options.contentPolicy,
 			);
-			for await (const chunk of object.Body.transformToWebStream().pipeThrough(
-				new TransformStream<Uint8Array, Uint8Array>(),
+			await object.Body.transformToWebStream().pipeTo(
+				new WritableStream<Uint8Array>({
+					write: (chunk) => probe.write(chunk),
+				}),
 				{ signal: abortSignal },
-			))
-				probe.write(chunk);
+			);
 			const measured = await probe.finish().catch(() => {
 				throw new ObjectStorageError("conflict");
 			});
@@ -389,7 +391,11 @@ export function createS3ObjectStorageV1(
 					!/^[a-f0-9]{64}$/.test(request.descriptor.sha256)
 				)
 					throw new ObjectStorageError("invalid");
-				const existing = await inspect(request.objectRef);
+				const existing = await inspect(
+					request.objectRef,
+					undefined,
+					abortSignal,
+				);
 				if (existing) {
 					await request.body.cancel();
 					if (
@@ -474,7 +480,7 @@ export function createS3ObjectStorageV1(
 					throw new ObjectStorageError(
 						response.status >= 500 ? "unavailable" : "conflict",
 					);
-				const object = await inspect(request.objectRef);
+				const object = await inspect(request.objectRef, undefined, abortSignal);
 				if (
 					!object ||
 					object.sha256 !== request.descriptor.sha256 ||
@@ -487,6 +493,12 @@ export function createS3ObjectStorageV1(
 				if (!request.body.locked)
 					await request.body.cancel().catch(() => undefined);
 				if (error instanceof ObjectStorageError) throw error;
+				// Fetch wraps errors raised by the request body stream in TypeError.
+				if (
+					error instanceof TypeError &&
+					error.cause instanceof ObjectStorageError
+				)
+					throw error.cause;
 				throw new ObjectStorageError("unavailable");
 			}
 		},

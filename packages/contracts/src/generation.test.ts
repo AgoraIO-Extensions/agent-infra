@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -834,4 +834,53 @@ describe("standard contract artifacts", () => {
 			await rm(root, { recursive: true });
 		}
 	}, 30_000);
+});
+
+it("publishes checkpoint parameters as JSON Schema and requires sandbox bearer authentication", async () => {
+	const artifact = JSON.parse(
+		await readFile(
+			new URL("../artifacts/openapi/files.v1.openapi.json", import.meta.url),
+			"utf8",
+		),
+	);
+	const paths = Object.entries(
+		artifact.paths as Record<
+			string,
+			Record<
+				string,
+				{
+					parameters: {
+						name: string;
+						in: string;
+						required: boolean;
+						schema: object;
+					}[];
+					security: unknown;
+				}
+			>
+		>,
+	).filter(([path]) => path.includes("/checkpoints/"));
+	expect(paths).toHaveLength(3);
+	expect(artifact.components.securitySchemes.WorkspaceCheckpointBearer).toEqual(
+		{ type: "http", scheme: "bearer" },
+	);
+	const ajv = new Ajv2020({ strict: true, validateFormats: false });
+	for (const [, path] of paths) {
+		for (const [method, operation] of Object.entries(path)) {
+			expect(operation.security).toEqual([{ WorkspaceCheckpointBearer: [] }]);
+			expect(operation.parameters.map(({ name }) => name)).not.toContain(
+				"Authorization",
+			);
+			for (const parameter of operation.parameters) {
+				expect(parameter.required).toBe(true);
+				const validate = ajv.compile(parameter.schema);
+				if (parameter.name === "purpose") {
+					expect(validate("restore")).toBe(method === "get");
+					expect(validate("round")).toBe(method !== "get");
+					expect(validate("lifecycle")).toBe(method !== "get");
+					expect(validate("unrecognized")).toBe(false);
+				}
+			}
+		}
+	}
 });

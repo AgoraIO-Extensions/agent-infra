@@ -1,6 +1,7 @@
 import {
 	ExecutionDetailProjectionV2Schema,
 	PilotProtocolErrorV1Schema,
+	WORKSPACE_CHECKPOINT_EVENTS_HEADER,
 } from "@agent-infra/contracts/pilot";
 import type { Client } from "../../pilot/generated-v2/client/index.js";
 import { getExecutionDetailV2 } from "../../pilot/generated-v2/sdk.gen.js";
@@ -54,6 +55,7 @@ export async function loadExecutionDetail({
 }) {
 	const result = await getExecutionDetailV2({
 		client,
+		headers: { [WORKSPACE_CHECKPOINT_EVENTS_HEADER]: "1" },
 		path: { conversationId, executionId },
 		signal,
 		responseStyle: "fields",

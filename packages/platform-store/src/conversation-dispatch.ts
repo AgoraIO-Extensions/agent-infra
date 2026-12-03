@@ -112,6 +112,13 @@ import {
 	decodePersistedWorkloadStateV1,
 	verifiedSessionDeploymentV1,
 } from "./workload-reconciliation.ts";
+import {
+	pinWorkspaceCheckpointForExecution,
+	recordUnsavedWorkspaceDetail,
+	workspaceCheckpointAllowsHostTerminal,
+} from "./workspace-checkpoint-dispatch.js";
+
+import { retireUnsentWorkspaceCheckpoint } from "./workspace-checkpoint-store.js";
 
 export interface PostgresConversationDispatchOptionsV1 {
 	readonly maximumWaitingTasksPerAgent?: number;
@@ -1416,9 +1423,13 @@ export class PostgresConversationDispatchStoreV1
 						const binding = state.conversation.sandbox;
 						const [allocation] = binding
 							? await transaction<
-									{ resource_policy: unknown; pod_uid: string | null }[]
+									{
+										resource_policy: unknown;
+										pod_uid: string | null;
+										workspace_storage: string;
+									}[]
 								>`
-								select resource_policy, (select case when count(*)=1 then min(r->>'uid') end from jsonb_array_elements(resource_observation->'resources') as r
+								select resource_policy, workspace_storage, (select case when count(*)=1 then min(r->>'uid') end from jsonb_array_elements(resource_observation->'resources') as r
 							where r->>'kind'='Pod' and r->>'name'=resource_name and r->>'namespace'=resource_policy->>'namespace') as pod_uid
 							from platform.session_sandbox_allocations
 								where sandbox_id = ${binding.sandboxId}
@@ -1486,9 +1497,25 @@ export class PostgresConversationDispatchStoreV1
 								: original.runtimeSubmitProtocol !== "v2")
 						)
 							throw new DispatchCapacityUnavailable("capacity_unavailable");
+						const checkpointSequence =
+							allocation.workspace_storage === "checkpoint"
+								? await pinWorkspaceCheckpointForExecution(
+										transaction,
+										input.claim,
+									)
+								: null;
 						const rows = await transaction<{ execution_id: string }[]>`
 					update platform.conversation_executions
 					set status = 'unknown', runtime_submit_protocol = ${original.runtimeSubmitProtocol},
+							required_checkpoint_sequence = ${checkpointSequence},
+								checkpoint_admission = case when ${checkpointSequence}::bigint is null then null
+									else coalesce(checkpoint_admission, jsonb_build_object(
+										'operationId', ${randomUUID()}::text,
+										'resourceFence', ${input.claim.sandboxResourceFence ?? null}::bigint,
+										'baseSequence', coalesce((select (checkpoint_state->'current'->>'sequence')::bigint
+											from platform.session_sandbox_allocations where sandbox_id = ${binding?.sandboxId ?? null}), 0),
+										'authorizationRevision', ${input.claim.authorizationRevision}::text
+									)) end,
 							managed_runtime_target = jsonb_build_object('registration',${transaction.json(agent.registered_target)}::jsonb,'sessionPodUid',${allocation.pod_uid}::text),
 						original_operation_digest = ${original.originalOperationDigest},
 						original_submit_host_session_ref = ${original.originalSubmitHostSessionRef},
@@ -1521,6 +1548,41 @@ export class PostgresConversationDispatchStoreV1
 			if (error instanceof DispatchCapacityUnavailable) return error.outcome;
 			throw error;
 		}
+	}
+
+	/** Read original checkpoint authority after the dispatch write-ahead. */
+	async readWorkspaceCheckpointDispatch(claim: ConversationDispatchClaimV1) {
+		requireClaim(claim);
+		return databaseOperation(() =>
+			this.#client.begin(async (transaction) => {
+				const state = await ownedState(transaction, claim, true);
+				if (
+					!state ||
+					claim.metadataRecovery ||
+					!isExecutionOperation(claim.operation) ||
+					!state.conversation.sandbox
+				)
+					return undefined;
+				const [admission] = await transaction<
+					{ operation_id: string; sequence: string; base_sequence: string }[]
+				>`
+				select e.checkpoint_admission->>'operationId' as operation_id,
+					e.required_checkpoint_sequence::text as sequence,
+					e.checkpoint_admission->>'baseSequence' as base_sequence
+				from platform.conversation_executions e join platform.session_sandbox_allocations a on a.sandbox_id=e.sandbox_id
+				where e.execution_id=${claim.executionId} and e.required_checkpoint_sequence is not null
+					and e.checkpoint_admission->>'resourceFence' = a.resource_fence::text
+					and a.workspace_storage='checkpoint'
+			`;
+				return admission
+					? {
+							operationId: admission.operation_id,
+							sequence: requireSafeCounter(admission.sequence, 1),
+							baseSequence: requireSafeCounter(admission.base_sequence),
+						}
+					: undefined;
+			}),
+		);
 	}
 
 	/**
@@ -1587,14 +1649,20 @@ export class PostgresConversationDispatchStoreV1
 				`;
 				if (recorded.length !== 1) throw new StaleDispatchLease();
 			}
+			await retireUnsentWorkspaceCheckpoint(
+				transaction,
+				input.claim.conversationId,
+				input.claim.executionId,
+			);
 			const rows = await transaction<{ execution_id: string }[]>`
 				update platform.conversation_executions
-				set status = ${original}, managed_runtime_target = null, updated_at = clock_timestamp()
+				set status = ${original}, managed_runtime_target = null,
+					required_checkpoint_sequence=null, checkpoint_admission=null, updated_at = clock_timestamp()
 				where execution_id = ${input.claim.executionId}
 					and conversation_id = ${input.claim.conversationId}
 					and session_generation = ${input.claim.sessionGeneration}
 					and delivery_fence = ${input.claim.executionDeliveryFence}
-					and status = 'unknown'
+					and status = 'unknown' and checkpoint_result is null
 				returning execution_id
 			`;
 			if (rows.length !== 1) throw new StaleDispatchLease();
@@ -1723,6 +1791,16 @@ export class PostgresConversationDispatchStoreV1
 				throw new StaleDispatchLease();
 			}
 			if (
+				["completed", "failed", "cancelled"].includes(
+					input.transition.executionStatus ?? "",
+				) &&
+				!(await workspaceCheckpointAllowsHostTerminal(
+					transaction,
+					input.claim.executionId,
+				))
+			)
+				throw new StaleDispatchLease();
+			if (
 				input.originalOperationAccepted &&
 				state.execution.runtime_submit_protocol === "v4"
 			) {
@@ -1750,6 +1828,11 @@ export class PostgresConversationDispatchStoreV1
 					input.transition.executionStatus ?? "",
 				)
 			) {
+				await recordUnsavedWorkspaceDetail(
+					transaction,
+					input.claim.conversationId,
+					input.claim.executionId,
+				);
 				// Only this positive Runtime response transaction can attest its source.
 				// Legacy enum-only rows never acquire a fabricated source on re-claim.
 				const proofId = `conversation.runtime.terminal:${input.claim.executionId}:${input.claim.executionDeliveryFence}`;

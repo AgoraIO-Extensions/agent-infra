@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import { readEvaluationBaseline } from "./test/evaluation-baseline.js";
 
-it("admits only the pinned negotiated archive addition and preserves cursor/authority contracts", async () => {
+it("admits only the pinned negotiated archive and checkpoint additions and preserves cursor/authority contracts", async () => {
 	const repo = resolve(import.meta.dirname, "../../..");
 	const after = JSON.parse(
 		await readFile(
@@ -55,6 +55,19 @@ it("admits only the pinned negotiated archive addition and preserves cursor/auth
 			},
 			(v: typeof after) => {
 				v.paths["/api/v2/conversations/{conversationId}"].get.security = [];
+			},
+			(v: typeof after) => {
+				const operation =
+					v.paths["/api/v2/conversations/{conversationId}/events"].get;
+				operation.parameters = operation.parameters.filter(
+					(p: { name: string }) =>
+						p.name !== "x-platform-workspace-checkpoint-events",
+				);
+			},
+			(v: typeof after) => {
+				v.components.schemas.ConversationSseMessageV2.anyOf.at(
+					-1,
+				).properties.payload.properties.outcome.const = "changed";
 			},
 		]) {
 			const invalid = structuredClone(after);

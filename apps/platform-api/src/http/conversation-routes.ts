@@ -30,6 +30,8 @@ import {
 	TaskStatusEventV1Schema,
 	WithdrawalAcceptedProjectionV1Schema,
 	WithdrawCommandRequestV1Schema,
+	WORKSPACE_CHECKPOINT_EVENTS_HEADER,
+	WorkspaceCheckpointEventV2Schema,
 } from "@agent-infra/contracts/pilot";
 import {
 	projectIsolationEvidenceForPrincipalV1,
@@ -582,8 +584,14 @@ function project<T>(projection: () => T, traceId: string): T {
 	}
 }
 
+function checkpointEventsRequested(context: Context) {
+	context.header("Vary", WORKSPACE_CHECKPOINT_EVENTS_HEADER, { append: true });
+	return context.req.header(WORKSPACE_CHECKPOINT_EVENTS_HEADER) === "1";
+}
+
 export function eventProjection(
 	input: ConversationQueryEventV1,
+	includeCheckpoint = false,
 ): ReturnType<typeof ConversationSseMessageV2Schema.parse> {
 	const base = {
 		schemaVersion: 1,
@@ -595,6 +603,13 @@ export function eventProjection(
 		conversationCursor: input.conversationCursor,
 		occurredAt: input.occurredAt.toISOString(),
 	};
+	if (includeCheckpoint && input.workspaceCheckpointOverLimit)
+		return WorkspaceCheckpointEventV2Schema.parse({
+			...base,
+			schemaVersion: 2,
+			type: "execution.workspace_checkpoint",
+			payload: { outcome: "over_limit" },
+		});
 	if (input.eventType === "execution.operation") {
 		if (input.eventSchemaVersion !== 2)
 			throw new Error("Operation event schema is invalid");
@@ -729,6 +744,7 @@ export function eventProjectionV1(
 	input: ConversationQueryEventV1,
 ): SseMessage | undefined {
 	const message = eventProjection(input);
+	if (input.workspaceCheckpointOverLimit) return undefined;
 	if (message.type === "execution.archive") return undefined;
 	if (message.type === "task.status") return undefined;
 	if (message.schemaVersion === 1) return message;
@@ -1262,6 +1278,7 @@ export function registerConversationRoutes(
 				context.header("Cache-Control", "no-store");
 				const v2 = version === 2;
 				if (v2) {
+					const includeCheckpoint = checkpointEventsRequested(context);
 					return context.json(
 						project(() => {
 							const conversation = conversationProjection(
@@ -1276,7 +1293,9 @@ export function registerConversationRoutes(
 									2,
 									context.req.header("x-platform-conversation-archive") === "1",
 								),
-								events: detail.events.map(eventProjection),
+								events: detail.events.map((event) =>
+									eventProjection(event, includeCheckpoint),
+								),
 								...(detail.eventWindow === undefined
 									? {}
 									: { eventWindow: detail.eventWindow }),
@@ -1750,6 +1769,7 @@ export function registerConversationRoutes(
 					);
 					if (!result) return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
 					if (version === 2) {
+						const includeCheckpoint = checkpointEventsRequested(context);
 						const projection = project(
 							() => executionProjection(result),
 							metadata.traceId,
@@ -1765,7 +1785,9 @@ export function registerConversationRoutes(
 										) === "1" && result.execution.archive
 											? { archive: result.execution.archive }
 											: {}),
-										events: result.events.map(eventProjection),
+										events: result.events.map((event) =>
+											eventProjection(event, includeCheckpoint),
+										),
 									}),
 								metadata.traceId,
 							),
@@ -1901,6 +1923,7 @@ export function registerConversationRoutes(
 			(context) =>
 				boundary(context, async (metadata) => {
 					const v2 = version === 2;
+					const includeCheckpoint = v2 && checkpointEventsRequested(context);
 					const identity = await resolveIdentity(
 						dependencies.identity,
 						context.req.raw,
@@ -1935,7 +1958,8 @@ export function registerConversationRoutes(
 						);
 					if (initialReplay.outcome === "events") {
 						try {
-							initialReplay.events.forEach(eventProjection);
+							for (const event of initialReplay.events)
+								eventProjection(event, includeCheckpoint);
 						} catch {
 							return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
 						}
@@ -2080,7 +2104,7 @@ export function registerConversationRoutes(
 												if (v2)
 													await writeSseMessageV2(
 														output,
-														eventProjection(persisted),
+														eventProjection(persisted, includeCheckpoint),
 													);
 												else {
 													// V1 skips V2 facts but advances the durable cursor;

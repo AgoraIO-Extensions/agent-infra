@@ -112,6 +112,7 @@ export interface ConversationQueryExecutionV1 {
 
 export interface ConversationQueryEventV1 {
 	readonly eventSchemaVersion?: 2;
+	readonly workspaceCheckpointOverLimit?: true;
 	readonly eventId: string;
 	readonly conversationId: string;
 	readonly executionId: string;
@@ -376,6 +377,7 @@ interface EventRow {
 	readonly sequence: string | number;
 	readonly conversation_cursor: string | number;
 	readonly event_type: string;
+	readonly workspace_checkpoint_over_limit?: boolean;
 	readonly event_payload: unknown;
 	readonly occurred_at: Date;
 	readonly trace_id: string | null;
@@ -821,6 +823,9 @@ function event(row: EventRow): ConversationQueryEventV1 {
 			: undefined;
 	return {
 		...(operation ? { eventSchemaVersion: 2 as const } : {}),
+		...(row.workspace_checkpoint_over_limit
+			? { workspaceCheckpointOverLimit: true as const }
+			: {}),
 		eventId: text(row.event_id),
 		conversationId: text(row.conversation_id),
 		executionId: text(row.execution_id),
@@ -1036,7 +1041,12 @@ async function readEvents(
 	const rows = await run(database<EventRow[]>`
 		with page as materialized (
 			select e.event_id, e.conversation_id, e.execution_id, e.sequence,
-				e.conversation_cursor, e.event_type, e.event_payload, e.occurred_at
+				e.conversation_cursor, e.event_type, e.event_payload, e.occurred_at,
+				(e.source='platform' and e.event_type='execution.detail'
+					and e.adapter_event_key='platform:workspace-checkpoint-over-limit'
+					and x.checkpoint_result->>'outcome'='over_limit'
+					and x.checkpoint_result->>'sequence'=x.required_checkpoint_sequence::text
+					and x.status in ('completed','failed','cancelled')) as workspace_checkpoint_over_limit
 			from platform.conversation_events e
 			join platform.conversation_executions x
 				on x.execution_id = e.execution_id and x.conversation_id = e.conversation_id
