@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "vitest";
-import type { ObjectStorageDataV1 } from "./types.js";
+import type { ObjectDownloadV1, ObjectStorageDataV1 } from "./types.js";
 
-export async function objectStorageConformanceV1(storage: ObjectStorageDataV1) {
+export function createObjectStorageConformanceFixtureV1() {
 	const bytes = Buffer.from("bounded contract fixture");
 	const request = {
 		objectRef: randomUUID(),
@@ -21,6 +21,17 @@ export async function objectStorageConformanceV1(storage: ObjectStorageDataV1) {
 				c.close();
 			},
 		});
+	return { bytes, request, body };
+}
+
+type ConformanceFixtureV1 = ReturnType<
+	typeof createObjectStorageConformanceFixtureV1
+>;
+
+export async function assertObjectStorageUploadV1(
+	storage: ObjectStorageDataV1,
+	{ request, body, bytes }: ConformanceFixtureV1,
+) {
 	expect(await storage.inspect(request.objectRef)).toBeNull();
 	const stored = await storage.upload({ ...request, body: body() });
 	expect(stored).toMatchObject({
@@ -30,14 +41,23 @@ export async function objectStorageConformanceV1(storage: ObjectStorageDataV1) {
 	});
 	expect(stored.version.length).toBeGreaterThan(0);
 	expect(await storage.inspect(request.objectRef)).toEqual(stored);
+	return stored;
+}
+
+export async function assertObjectStorageReplayV1(
+	storage: ObjectStorageDataV1,
+	{ request, body }: ConformanceFixtureV1,
+	stored: Awaited<ReturnType<ObjectStorageDataV1["upload"]>>,
+) {
 	// Retry after loss of the successful upload response preserves object identity/version.
 	expect(await storage.upload({ ...request, body: body() })).toEqual(stored);
-	const read = {
-		objectRef: request.objectRef,
-		version: stored.version,
-		etag: stored.etag,
-		expiresAt: request.expiresAt,
-	};
+}
+
+export async function assertObjectStoragePinnedReadV1(
+	storage: ObjectStorageDataV1,
+	read: ObjectDownloadV1,
+	bytes: Buffer,
+) {
 	expect(
 		Buffer.from(await new Response(await storage.download(read)).arrayBuffer()),
 	).toEqual(bytes);
@@ -64,6 +84,23 @@ export async function objectStorageConformanceV1(storage: ObjectStorageDataV1) {
 	await expect(
 		storage.download({ ...read, signal: AbortSignal.abort() }),
 	).rejects.toMatchObject({ code: "expired" });
+}
+
+export async function objectStorageConformanceV1(storage: ObjectStorageDataV1) {
+	const fixture = createObjectStorageConformanceFixtureV1();
+	const { request, body, bytes } = fixture;
+	const stored = await assertObjectStorageUploadV1(storage, fixture);
+	await assertObjectStorageReplayV1(storage, fixture, stored);
+	await assertObjectStoragePinnedReadV1(
+		storage,
+		{
+			objectRef: request.objectRef,
+			version: stored.version,
+			etag: stored.etag,
+			expiresAt: request.expiresAt,
+		},
+		bytes,
+	);
 	await expect(
 		storage.upload({
 			...request,
@@ -161,11 +198,14 @@ export async function objectTextDeclarationConformanceV1(
 	}
 }
 
-export async function objectCleanupConformanceV1(storage: ObjectStorageDataV1) {
+export async function listObjectStorageConformanceVersionsV1(
+	storage: ObjectStorageDataV1,
+	objectRef?: string,
+) {
 	const found: { objectRef: string; version: string }[] = [];
 	let cursor: string | null = null;
 	for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
-		const page = await storage.scan(cursor, 1);
+		const page = await storage.scan(cursor, 1, objectRef);
 		expect(page.objects.length).toBeLessThanOrEqual(1);
 		for (const object of page.objects) {
 			expect(Number.isFinite(Date.parse(object.createdAt))).toBe(true);
@@ -175,6 +215,11 @@ export async function objectCleanupConformanceV1(storage: ObjectStorageDataV1) {
 		if (cursor === null) break;
 	}
 	expect(cursor).toBeNull();
+	return found;
+}
+
+export async function objectCleanupConformanceV1(storage: ObjectStorageDataV1) {
+	const found = await listObjectStorageConformanceVersionsV1(storage);
 	expect(found.length).toBeGreaterThan(0);
 	for (const object of found) {
 		await storage.remove(object.objectRef, object.version);
