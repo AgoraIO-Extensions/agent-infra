@@ -16,7 +16,10 @@ import {
 	openPostgresTestClient,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.js";
-import { seedWorkspaceCheckpointExecution } from "../../../packages/platform-store/src/workspace-checkpoint.fixture.js";
+import {
+	seedNextWorkspaceCheckpointExecution,
+	seedWorkspaceCheckpointExecution,
+} from "../../../packages/platform-store/src/workspace-checkpoint.fixture.js";
 import { PostgresWorkspaceCheckpointStoreV1 } from "../../../packages/platform-store/src/workspace-checkpoint-store.js";
 import { HttpProtocolError } from "./http/common.js";
 import { registerWorkspaceCheckpointRoutesV1 } from "./http/workspace-checkpoint-routes.js";
@@ -78,6 +81,15 @@ function appFor(storage: ObjectStorageDataV1, admissionLimit = maxPartBytes) {
 	return app;
 }
 
+function storageFor(backend: "fake" | "s3") {
+	return backend === "fake"
+		? new FakeObjectStorageV1({
+				contentPolicy: "workspace-checkpoint",
+				maxObjectBytes: maxPartBytes,
+			})
+		: s3;
+}
+
 async function binding(sessionId: string) {
 	const [row] = await sql<{ sandbox_id: string }[]>`select sandbox_id
 		from platform.session_sandbox_allocations where conversation_id=${sessionId}`;
@@ -105,13 +117,7 @@ function headers(
 it.each(["fake", "s3"] as const)(
 	"transfers a confirmed checkpoint over %s and fences out foreign, stale and wrong-purpose callers",
 	async (backend) => {
-		const storage =
-			backend === "fake"
-				? new FakeObjectStorageV1({
-						contentPolicy: "workspace-checkpoint",
-						maxObjectBytes: maxPartBytes,
-					})
-				: s3;
+		const storage = storageFor(backend);
 		let app = appFor(storage);
 		const own = await seedWorkspaceCheckpointExecution(sql);
 		const other = await seedWorkspaceCheckpointExecution(sql, "another-owner");
@@ -330,4 +336,172 @@ it.each(["fake", "s3"] as const)(
 			await expect(putPending()).rejects.toMatchObject({ code: "conflict" });
 		}
 	},
+);
+
+it.each(["fake", "s3"] as const)(
+	"fences an in-flight duplicate after its confirmed archive leaves both %s recovery chains",
+	async (backend) => {
+		const storage = storageFor(backend);
+		const app = appFor(storage);
+		const fixture = await seedWorkspaceCheckpointExecution(sql);
+		const sandboxId = await binding(fixture.sessionId);
+		const path = `${root}/${fixture.sessionId}/checkpoints/round`;
+		const bytes = Buffer.from("checkpoint archive bytes");
+		const descriptor = {
+			sizeBytes: bytes.length,
+			sha256: createHash("sha256").update(bytes).digest("hex"),
+		};
+		async function reserve(
+			operationId: string,
+			sequence: number,
+			partCount: number,
+		) {
+			const response = await app.request(path, {
+				method: "POST",
+				headers: {
+					...headers(sandboxId, operationId),
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					kind: "full",
+					baseSequence: sequence - 1,
+					workspaceBytes: bytes.length,
+					parts: Array.from({ length: partCount }, () => descriptor),
+				}),
+			});
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({
+				outcome: "upload",
+				sequence,
+			});
+		}
+		async function selectedPart(operationId: string, index: number) {
+			const part = await store.uploadPart(
+				{
+					sessionId: fixture.sessionId,
+					purpose: "round",
+					operationId,
+					authorize: () => true,
+				},
+				index,
+			);
+			if (!part) throw new Error("Expected a reserved part");
+			return part;
+		}
+		async function put(
+			operationId: string,
+			index: number,
+			body: Buffer | ReadableStream<Uint8Array> = bytes,
+		) {
+			const request: RequestInit & { duplex: "half" } = {
+				method: "PUT",
+				headers: {
+					...headers(sandboxId, operationId),
+					"Content-Type": "application/octet-stream",
+					"Content-Length": String(bytes.length),
+				},
+				body,
+				duplex: "half",
+			};
+			return app.request(`${path}/parts/${index}`, request);
+		}
+		async function confirm(operationId: string, sequence: number) {
+			const response = await app.request(`${path}/confirm`, {
+				method: "POST",
+				headers: headers(sandboxId, operationId),
+			});
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual({ outcome: "saved", sequence });
+		}
+
+		await reserve(fixture.operationId, 1, 2);
+		const read = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const delayed = new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					read.resolve();
+					await resume.promise;
+					controller.enqueue(bytes);
+					controller.close();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const duplicate = put(fixture.operationId, 0, delayed);
+		try {
+			await Promise.race([
+				read.promise,
+				duplicate.then(() => {
+					throw new Error("Duplicate PUT ended before reading its body");
+				}),
+			]);
+			expect((await put(fixture.operationId, 0)).status).toBe(204);
+			expect((await put(fixture.operationId, 1)).status).toBe(204);
+			const retired = await selectedPart(fixture.operationId, 0);
+			const replaced = await selectedPart(fixture.operationId, 1);
+			if (!retired.stored || !replaced.stored)
+				throw new Error("Expected recorded versions");
+			await confirm(fixture.operationId, 1);
+
+			if (backend === "s3")
+				await minio.replace(
+					replaced.objectRef,
+					Buffer.from("other version"),
+					"application/octet-stream",
+				);
+			const replacement =
+				backend === "s3" && (await storage.inspect(replaced.objectRef));
+			if (backend === "s3" && !replacement)
+				throw new Error("Expected same-key replacement");
+
+			const retainedParts: Awaited<ReturnType<typeof selectedPart>>[] = [];
+			for (const sequence of [2, 3]) {
+				const operation = await seedNextWorkspaceCheckpointExecution(
+					sql,
+					fixture,
+					sequence,
+				);
+				await reserve(operation, sequence, 1);
+				expect((await put(operation, 0)).status).toBe(204);
+				retainedParts.push(await selectedPart(operation, 0));
+				await confirm(operation, sequence);
+				expect(await store.cleanupPending(storage)).toBe(sequence === 3);
+				if (sequence === 2)
+					expect(
+						await storage.inspect(retired.objectRef, retired.stored.version),
+					).toEqual(retired.stored);
+			}
+			for (const part of retainedParts) {
+				if (!part.stored) throw new Error("Expected a retained version");
+				expect(
+					await storage.inspect(part.objectRef, part.stored.version),
+				).toEqual(part.stored);
+			}
+			expect(
+				await storage.inspect(retired.objectRef, retired.stored.version),
+			).toBeNull();
+			expect(
+				await storage.inspect(replaced.objectRef, replaced.stored.version),
+			).toBeNull();
+			if (replacement)
+				expect(
+					await storage.inspect(replaced.objectRef, replacement.version),
+				).toEqual(replacement);
+
+			resume.resolve();
+			const late = await duplicate;
+			await expect(storage.inspect(retired.objectRef)).rejects.toMatchObject({
+				code: "conflict",
+			});
+			expect(late.status).toBe(409);
+			const remaining = await storage.scan(null, 16, retired.objectRef);
+			expect(remaining.objects).toHaveLength(1);
+			expect(await store.cleanupPending(storage)).toBe(false);
+		} finally {
+			resume.resolve();
+			await duplicate;
+		}
+	},
+	30_000,
 );

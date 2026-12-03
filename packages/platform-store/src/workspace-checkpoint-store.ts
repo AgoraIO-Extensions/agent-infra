@@ -413,12 +413,13 @@ type CleanupStorage = FileReconciliationStorageV1 & {
 };
 
 async function removeRetiredPart(storage: CleanupStorage, part: RetiredPart) {
+	// Deleting the last version would let a PUT admitted before retirement recreate the key.
+	const fence = await storage.fenceUpload(part.objectRef);
+	// Abandoned intents can leave versions absent from the confirmation record.
 	if (part.stored && !part.requiresUploadFence) {
 		await storage.remove(part.objectRef, part.stored.version);
 		return true;
 	}
-	// An abandoned intent can still have a PUT in flight, even after recording a part.
-	const fence = await storage.fenceUpload(part.objectRef);
 	const page = await storage.scan(null, 16, part.objectRef);
 	for (const object of page.objects) {
 		if (object.objectRef !== part.objectRef)

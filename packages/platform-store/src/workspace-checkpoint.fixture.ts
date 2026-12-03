@@ -27,3 +27,23 @@ export async function seedWorkspaceCheckpointExecution(
 		where execution_id=${executionId}`;
 	return { sessionId, executionId, operationId };
 }
+
+export async function seedNextWorkspaceCheckpointExecution(
+	sql: ReturnType<typeof openPostgresTestClient>,
+	fixture: { sessionId: string; executionId: string },
+	sequence: number,
+) {
+	const executionId = randomUUID();
+	const operationId = randomUUID();
+	await sql`update platform.conversation_executions set status='completed' where conversation_id=${fixture.sessionId}`;
+	await sql`insert into platform.conversation_executions
+		(execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status,
+		 session_generation, authorization_revision, created_at, sandbox_id, managed_runtime_target,
+		 required_checkpoint_sequence, checkpoint_admission)
+		select ${executionId}, conversation_id, agent_id, actor_id, channel_id, ${executionId},
+			'processing', session_generation, authorization_revision, now(), sandbox_id, managed_runtime_target,
+			${sequence}, checkpoint_admission || jsonb_build_object('operationId', ${operationId}::text, 'baseSequence', ${sequence - 1}::bigint)
+		from platform.conversation_executions where execution_id=${fixture.executionId}`;
+	await sql`update platform.session_sandbox_allocations set checkpoint_last_sequence=${sequence} where conversation_id=${fixture.sessionId}`;
+	return operationId;
+}

@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { SessionSandboxReconciliationClaimV1 } from "@agent-infra/platform-core";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { migratePlatformDatabase } from "./migrate.js";
@@ -7,7 +6,10 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
-import { seedWorkspaceCheckpointExecution } from "./workspace-checkpoint.fixture.js";
+import {
+	seedNextWorkspaceCheckpointExecution,
+	seedWorkspaceCheckpointExecution,
+} from "./workspace-checkpoint.fixture.js";
 import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 let database: PostgresTestDatabase;
@@ -119,19 +121,14 @@ it("keeps both recovery chains across a failed compaction and deletes only retir
 		}
 	}
 	async function next(sequence: number) {
-		const executionId = randomUUID();
-		const operationId = randomUUID();
-		await sql`update platform.conversation_executions set status='completed' where conversation_id=${fixture.sessionId}`;
-		await sql`insert into platform.conversation_executions
-			(execution_id, conversation_id, agent_id, actor_id, channel_id, turn_id, status,
-			 session_generation, authorization_revision, created_at, sandbox_id, managed_runtime_target,
-			 required_checkpoint_sequence, checkpoint_admission)
-			select ${executionId}, conversation_id, agent_id, actor_id, channel_id, ${executionId},
-				'processing', session_generation, authorization_revision, now(), sandbox_id, managed_runtime_target,
-				${sequence}, checkpoint_admission || jsonb_build_object('operationId', ${operationId}::text, 'baseSequence', ${sequence - 1}::bigint)
-			from platform.conversation_executions where execution_id=${fixture.executionId}`;
-		await sql`update platform.session_sandbox_allocations set checkpoint_last_sequence=${sequence} where conversation_id=${fixture.sessionId}`;
-		request = { ...request, operationId };
+		request = {
+			...request,
+			operationId: await seedNextWorkspaceCheckpointExecution(
+				sql,
+				fixture,
+				sequence,
+			),
+		};
 	}
 
 	await stage(1, 0, "full");
@@ -159,23 +156,26 @@ it("keeps both recovery chains across a failed compaction and deletes only retir
 	const removal = vi
 		.fn<(ref: string, version: string) => Promise<void>>()
 		.mockResolvedValue();
+	const fenceUpload = vi.fn(async (_objectRef: string) => ({
+		version: "fence",
+	}));
 	const storage = {
 		remove: removal,
-		fenceUpload: async () => {
-			throw new Error("confirmed parts already have versions");
-		},
+		fenceUpload,
 		scan: async () => {
 			throw new Error("confirmed parts already have versions");
 		},
 	};
 	await store.cleanupPending(storage);
 	expect(removal).not.toHaveBeenCalled();
+	expect(fenceUpload).not.toHaveBeenCalled();
 	await expect(store.confirm(request, verify)).resolves.toEqual({
 		outcome: "saved",
 		sequence: 3,
 	});
 	await store.cleanupPending(storage);
 	expect(removal).not.toHaveBeenCalled();
+	expect(fenceUpload).not.toHaveBeenCalled();
 
 	await next(4);
 	await stage(4, 3, "delta");
@@ -202,6 +202,11 @@ it("keeps both recovery chains across a failed compaction and deletes only retir
 		.map(({ objectRef, version }) => [objectRef, version]);
 	expect(removal.mock.calls).toHaveLength(retired.length + 1);
 	expect(removal.mock.calls).toEqual(expect.arrayContaining(retired));
+	expect(fenceUpload.mock.calls).toEqual(
+		removal.mock.calls.map(([ref]) => [ref]),
+	);
+	for (const [index, fenced] of fenceUpload.mock.invocationCallOrder.entries())
+		expect(fenced).toBeLessThan(removal.mock.invocationCallOrder[index] ?? 0);
 	expect(
 		removal.mock.calls.filter(([ref]) => ref === selected[0]?.objectRef),
 	).toHaveLength(2);
