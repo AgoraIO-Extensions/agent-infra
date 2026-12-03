@@ -36,7 +36,7 @@
    - 平台生成的附件清单只追加到原生输入，不改写平台消息、事件或审计。
    - 图片仍同时走原生图片输入。
    - 可接受的类型和大小取 FileLimits 三方交集，不再由 Driver 写死图片集合。
-   - 附件属于该会话的工作区数据，保留到 Session 结束、随 Sandbox PVC 回收。重试或重新生成时，用新 Grant 重新核对内容并复用同一路径。
+   - 附件副本随会话工作区保留及恢复，见[工程 Spec §15.4.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1544-会话-sandbox-文件交换)。重试或重新生成时，用新 Grant 重新核对内容并复用同一路径。
    - Host 内部临时路径、对象引用和 File Grant 不进入 journal 或事件。Codex Skill 的执行期文本输入不变。
 2. **回答内文件引用协议。**
    - Agent 要把文件交给用户，就在最终回答里用专用 scheme 写 Markdown 链接或图片，路径相对工作区根目录：`[说明](sandbox:out/report.pdf)`、`![说明](sandbox:out/chart.png)`。

@@ -2,6 +2,10 @@
 
 状态：Accepted for #1251 implementation seam
 
+本文记录 #1251 的 PVC 形态交接。现行存储形态、必需资源及生命周期以
+[工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#1011-session-owned-sandbox-权威与资源绑定)
+为准。检查点试点的取舍见 [ADR-0060](../adr/0060-checkpoint-session-workspaces.md)。
+
 ## 决策
 
 Platform Worker 只消费 Platform Store 提供的当前 `Session → Sandbox` allocation，不读取 allocation 表，也不创建第二套事务或调度循环。当前 #1250 尚未合并时，交接使用 `SessionSandboxAllocationV1` typed boundary，字段必须包含：`agentId`、`sessionId`、`sandboxId`、`generation`、`fence`、namespace、六个资源名、不可变 image digest、容器端口、workspace mount path，以及 Worker 组装的 Runtime 投影输入（#1466）。

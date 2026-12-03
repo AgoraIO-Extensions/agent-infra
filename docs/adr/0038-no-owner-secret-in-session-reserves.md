@@ -18,12 +18,12 @@
 
 1. 备用实例继续只用于标准模板，PRD §3 不变。`platform-adapter` 自定义 Agent、自有交互入口和多服务 Agent 走原准备路径；多服务只支持 self-managed，见[工程 Spec §10.12](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1012-builder-与多服务自定义-agent)。
 2. 未领取实例不预先持有 Owner Secret，也不采用限定数量、TTL 或轮换淘汰的受限持有方案。
-3. 未领取实例“没有业务状态”的证明保持 ADR-0036 首版：实际六类资源、Host bootstrap `/healthz`、全新 PVC 和原始资源 UID。这组证明只适用于获准的标准模板镜像，不用于证明客户镜像没有产生外部副作用。
+3. 未领取实例“没有业务状态”的证明按[工程 Spec §10.1.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#新会话预留实例) 核对所选形态的实际资源、Host bootstrap 与空工作区。这组证明只适用于获准的标准模板镜像，不用于证明客户镜像没有产生外部副作用。
 4. custom 冷路径的优化只采用不改变凭据边界的方式：发布与部署阶段的 ECI 镜像缓存（[#3931](https://github.com/AgoraIO-Extensions/agent-infra/issues/3931)，不算预留命中），以及 #3921 的同源阶段测量。
 
 ## 理由
 
-- 客户镜像是 Owner 提供的代码。它持有凭据后，可以在领取前访问外部系统，平台既观察不到也撤销不了这类副作用。`/healthz`、全新 PVC 和原始 UID 只能证明平台侧的资源是干净的。
+- 客户镜像是 Owner 提供的代码。它持有凭据后，可以在领取前访问外部系统，平台既观察不到也撤销不了这类副作用。`/healthz`、空工作区和原始资源 UID 只能证明平台侧的资源是干净的。
 - 预先持有会扩大凭据暴露面。每个备用实例在空闲期间都持有一份可用的 Owner 凭据；Secret 轮换、Agent 停用或 Owner 变更时，必须先淘汰全部未领取实例，否则旧凭据会继续运行。
 - 收益未知。custom 首轮中 Pod 创建、镜像拉取、Host 启动和原生准备各占多少尚未测量，镜像缓存可能已经覆盖其中的主要部分。
 
