@@ -138,17 +138,7 @@ export function requireAgentApiCreatePermissionV1(
 	)
 		throw new PersonalApiCredentialErrorV1("forbidden");
 }
-export function agentApiCreationIdsV1(principal: ApiPrincipalV1, key: string) {
-	const digest = platformIdempotencyV1.canonicalRequestDigest({
-		operation: "agent.api.create.v1",
-		principal: { ...principal },
-		key,
-	});
-	return {
-		agentId: `agent_api_${digest}`,
-		applicationId: `application_api_${digest}`,
-	};
-}
+export { agentApiCreationIdsV1 } from "./agent-api-creation-ids.ts";
 
 function parseCommand(input: unknown): {
 	command: AgentApiCreationCommandV1;

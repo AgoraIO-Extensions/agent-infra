@@ -5,14 +5,14 @@ import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PilotProtocolErrorV1Schema } from "../../packages/contracts/src/pilot/errors.ts";
 
 type Binding = { name: string; agentId: string; ready: boolean };
 type Clock = {
 	now: () => number;
 	wait: (milliseconds: number) => Promise<void>;
 };
-type Hooks = {
+type RequestControl = { request?: typeof fetch; signal?: AbortSignal };
+type Hooks = RequestControl & {
 	onBinding?: (binding: Binding) => Promise<void>;
 	bindings?: Record<string, string>;
 	materials?: Record<string, { token: string; body: unknown }>;
@@ -68,6 +68,7 @@ async function requestJson(
 	attemptLimit: number,
 	time: Clock,
 	evidence: ReturnType<typeof diagnostics>,
+	{ request = fetch, signal }: RequestControl,
 	retry = true,
 ) {
 	for (;;) {
@@ -78,9 +79,12 @@ async function requestJson(
 		}
 		evidence.attempts++;
 		try {
-			const response = await fetch(url, {
+			const timeout = AbortSignal.timeout(Math.min(attemptLimit, remaining));
+			const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+			bounded.throwIfAborted();
+			const response = await request(url, {
 				...init,
-				signal: AbortSignal.timeout(Math.min(attemptLimit, remaining)),
+				signal: bounded,
 				redirect: "error",
 			});
 			// Gateway timeout does not tell us whether the API transaction committed.
@@ -106,18 +110,23 @@ async function requestJson(
 				evidence.budgetExhausted = true;
 				return { response, body: null, error: "REQUEST_BUDGET_EXHAUSTED" };
 			}
-			const failure = PilotProtocolErrorV1Schema.safeParse(body);
+			// Match the existing strict PilotProtocolErrorV1 shape at this cold Node entry.
 			if (
 				response.status !== 503 ||
-				!failure.success ||
-				failure.data.code !== "DEPENDENCY_UNAVAILABLE" ||
-				!failure.data.retryable
+				body?.schemaVersion !== 1 ||
+				body.code !== "DEPENDENCY_UNAVAILABLE" ||
+				body.retryable !== true ||
+				typeof body.message !== "string" ||
+				!body.message.length ||
+				typeof body.traceId !== "string" ||
+				!body.traceId.length ||
+				Object.keys(body).length !== 5
 			)
 				return { response, body };
 			evidence.dependencyUnavailableResponses++;
 			if (!retry) return { response, body };
 		} catch (error) {
-			const code = transportCode(error);
+			const code = signal?.aborted ? "REQUEST_ABORTED" : transportCode(error);
 			if (!evidence.transportFailures.includes(code))
 				evidence.transportFailures.push(code);
 			if (!transientCodes.has(code) || !retry)
@@ -251,6 +260,7 @@ async function waitForReady(
 	agentId: string,
 	waitSeconds: number,
 	time: Clock,
+	control: RequestControl,
 ) {
 	const deadline = time.now() + waitSeconds * 1000;
 	const evidence = diagnostics();
@@ -279,6 +289,7 @@ async function waitForReady(
 			10_000,
 			time,
 			evidence,
+			control,
 			waitSeconds !== 0,
 		);
 		if (error || response?.status !== 200)
@@ -318,7 +329,13 @@ async function waitForReady(
 
 export async function provisionAgents(
 	input: unknown,
-	{ onBinding, bindings = {}, materials = {}, clock: time = clock }: Hooks = {},
+	{
+		onBinding,
+		bindings = {},
+		materials = {},
+		clock: time = clock,
+		...control
+	}: Hooks = {},
 ) {
 	const parsed = parseInput(input);
 	const results = [];
@@ -359,6 +376,7 @@ export async function provisionAgents(
 						creationBudgetMs,
 						time,
 						creation,
+						control,
 					);
 			const { response, body: responseBody } = creationResult;
 			const agentId =
@@ -383,6 +401,7 @@ export async function provisionAgents(
 						agentId,
 						parsed.waitSeconds,
 						time,
+						control,
 					)
 				: {
 						pass: false,
