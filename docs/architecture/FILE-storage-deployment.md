@@ -95,6 +95,33 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 沿既有受保护路径注入。部署分别设置检查点数据面的大小、时间和并发边界，支持工程合同规定
 的恢复链和 PRD 配额，附件与结果文件的 FileLimits 继续单独应用。
 
+### OSS 契约探测
+
+由部署提供独占且为空的测试前缀、endpoint、region、bucket 和该前缀的最小权限凭据。把
+`endpoint`、`region`、`bucket`、`testPrefix`、`credentialsFile` 写入仓库外的私有配置文件；
+`credentialsFile` 引用部署供应的独立凭据文件，格式与生产装配一致。测试前缀使用 Adapter
+支持的单段形式并以 `/` 结尾。使用与实际部署相同的 S3 地址和凭据供应方式。
+
+先在当前源码执行仓库构建，再设置 `PLATFORM_CHECKPOINT_S3_CONTRACT_FILE` 指向该私有配置
+文件并执行：
+
+```bash
+pnpm --filter @agent-infra/object-storage exec vitest run src/s3-checkpoint-contract.test.ts
+```
+
+探测先读回版本控制并检查前缀为空。写入后清理本次生成的对象版本和删除标记，再回读前缀。
+回执仅包含固定步骤名和结果。前置检查失败时，写入相关项保持未验证。
+
+现有 Adapter 固定使用路径式寻址。阿里云的 OSS S3 兼容文档仅支持虚拟主机式寻址，
+`GetBucketVersioning` 和 `ListObjectVersions` 未列入 S3 兼容操作。OSS 原生
+`x-oss-forbid-overwrite` 在启用版本控制后无效。部署需以原样运行的契约探测作为启用证据。
+[OSS S3 兼容性](https://www.alibabacloud.com/help/en/oss/developer-reference/compatibility-with-amazon-s3) ·
+[OSS PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject)
+
+OSS 的 `NoncurrentDays` 按对象变为非当前版本的时间计算。配置前须证明规则只覆盖已退出
+当前和上一个检查点恢复链的版本，再回读生效范围与保留期限。
+[OSS 生命周期配置](https://www.alibabacloud.com/help/en/oss/developer-reference/putbucketlifecycle)
+
 ## Worker 与恢复
 
 ### Runtime 文件交换注入
