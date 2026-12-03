@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import { standardTemplateRegistryFromDeploymentV1 } from "../../packages/image-registry/src/deployment.ts";
+import { createOciImageRegistryAdapterV1 } from "../../packages/image-registry/src/oci-image-registry.ts";
 
 type Image = { repository: string; digest: string };
 type Template = { templateId: string; imageRepository: string; imageDigest: string };
@@ -18,7 +19,6 @@ function moduleBindings(
 	source: string,
 	role: "api" | "worker",
 	imagePullSecretName: string,
-	registryBinding: Pick<RegistryBinding, "endpoint" | "imageReferencePrefix">,
 ) {
 	assert(!ts.transpileModule(source, { fileName: "configuration.mjs", compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }, reportDiagnostics: true }).diagnostics?.some((entry) => entry.category === ts.DiagnosticCategory.Error));
 	const file = ts.createSourceFile("configuration.mjs", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -87,11 +87,12 @@ function moduleBindings(
 	const registry = property(root, "registry");
 	assert(ts.isObjectLiteralExpression(registry) && !registry.properties.some((entry) => entry.name &&
 		(ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)) && entry.name.text === "standardTemplates"));
-	assert(text(property(registry, "endpoint")) === registryBinding.endpoint);
-	assert(
-		text(property(registry, "imageReferencePrefix")) ===
-			registryBinding.imageReferencePrefix,
-	);
+	// Validate the custom Registry without making requests or passing standard credentials.
+	createOciImageRegistryAdapterV1({
+		endpoint: text(property(registry, "endpoint")),
+		imageReferencePrefix: text(property(registry, "imageReferencePrefix")),
+		policy: { authorize: async () => ({ status: "rejected" }) },
+	});
 	const templates = property(root, role === "api" ? "templates" : "templateModelBindings");
 	assert(ts.isArrayLiteralExpression(templates));
 	const result = templates.elements.map((entry): Template => {
@@ -267,7 +268,6 @@ export function validateStandardTemplateRegistryDeploymentV1(input: {
 				configurationSource(documents, pod, container, role),
 				role,
 				imagePullSecretName,
-				binding,
 			);
 			assert(bindings.length > 0 && bindings.every((entry) => approved.has(key(entry))));
 			for (const entry of current) assert(bindings.some((binding) => key(entry) === key(binding)));
