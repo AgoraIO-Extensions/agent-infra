@@ -19,7 +19,7 @@ function record(
 		source: { kind: "standard" },
 	} as AgentConfigurationRecordV2;
 	return {
-		actorId: "user",
+		principal: { kind: "user", id: "user" },
 		channelId: "web",
 		projection: {
 			conversationId: id,
@@ -104,6 +104,16 @@ function harness(
 }
 
 describe("recent personal Web conversations Core", () => {
+	it("fails closed when an application row has the same ID as the user", async () => {
+		const application = {
+			...record("acceptance"),
+			principal: { kind: "application" as const, id: "user" },
+		};
+		await expect(
+			harness([application]).useCase.list("user", {}),
+		).rejects.toMatchObject({ code: "unavailable" });
+	});
+
 	it("requests one extra authorized row and transports full PostgreSQL cursor precision", async () => {
 		const h = harness([
 			record("a"),
@@ -234,7 +244,7 @@ describe("recent personal Web conversations Core", () => {
 			if (!workload) throw new Error("Fixture workload is absent");
 			const bad =
 				kind === "actor"
-					? { ...value, actorId: "another-user" }
+					? { ...value, principal: { ...value.principal, id: "another-user" } }
 					: kind === "channel"
 						? { ...value, channelId: "wecom" }
 						: kind === "grant"

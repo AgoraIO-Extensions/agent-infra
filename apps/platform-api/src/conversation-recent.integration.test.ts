@@ -162,10 +162,11 @@ async function seedConversation(
 	updatedAt: string,
 	actor = "owner",
 	channel = "web",
+	principalType: "user" | "application" = "user",
 ) {
 	await sql`insert into platform.conversations
-    (id, agent_id, actor_id, channel_id, status, session_generation, authorization_revision, created_at, updated_at)
-    values (${id}, ${agentId}, ${actor}, ${channel}, 'ready', 1, 'old-grants', '2026-09-01T00:00:00Z', ${updatedAt}::text::timestamptz)`;
+    (id, agent_id, actor_id, principal_type, channel_id, status, session_generation, authorization_revision, created_at, updated_at)
+    values (${id}, ${agentId}, ${actor}, ${principalType}, ${channel}, 'ready', 1, 'old-grants', '2026-09-01T00:00:00Z', ${updatedAt}::text::timestamptz)`;
 }
 
 function client(actor = "owner") {
@@ -355,6 +356,44 @@ describe("recent generated client → production assembly/HTTP/Core → PostgreS
 			"api-created",
 			"web-created",
 		]);
+	});
+
+	it("keeps application acceptance sessions out of the Owner and same-ID user's default lists", async () => {
+		await sql`update platform.agent_applications
+			set creation_channel = 'api', creator_principal_type = 'application',
+				creator_principal_id = 'other', approval_revision = null
+			where agent_id = 'a'`;
+		await seedConversation("owner-web", "a", "2026-10-01T00:00:00Z");
+		await seedConversation("other-web", "a", "2026-10-01T00:00:00Z", "other");
+		await seedConversation(
+			"acceptance-task",
+			"a",
+			"2026-10-02T00:00:00Z",
+			"other",
+			"api:application",
+			"application",
+		);
+		await seedConversation(
+			"legacy-acceptance-task",
+			"a",
+			"2026-10-03T00:00:00Z",
+			"other",
+			"api",
+			"application",
+		);
+		for (const actor of ["owner", "other"]) {
+			await seedSessionSandboxFixture(sql, `${actor}-web`);
+			for (const path of [recentPath, "/api/v1/agents/a/conversations"]) {
+				const response = await fetch(`${origin}${path}?limit=1`, {
+					headers: { Cookie: `fixture-session=${actor}` },
+				});
+				expect(response.status).toBe(200);
+				expect(await response.json()).toMatchObject({
+					items: [{ conversationId: `${actor}-web` }],
+					nextCursor: null,
+				});
+			}
+		}
 	});
 
 	it("uses PostgreSQL microseconds across a millisecond boundary instead of the public Date projection", async () => {

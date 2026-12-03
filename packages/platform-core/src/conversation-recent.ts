@@ -7,6 +7,7 @@ import { parseAgentManagementPortState } from "./agent-management-input.js";
 import {
 	type CurrentTaskUserV1,
 	parseCurrentTaskUserV1,
+	type TaskPrincipalV1,
 } from "./task-authorization.js";
 import { isPlatformConversationChannelCurrentV1 } from "./task-runtime-authorization.js";
 
@@ -37,7 +38,7 @@ export interface RecentPersonalConversationsQueryV1 {
 
 export interface RecentPersonalConversationRecordV1 {
 	readonly projection: RecentPersonalConversationProjectionV1;
-	readonly actorId: string;
+	readonly principal: TaskPrincipalV1;
 	readonly channelId: string;
 	readonly position: RecentPersonalConversationPositionV1;
 	readonly agent: AgentManagementStateV1;
@@ -240,7 +241,8 @@ export function createRecentPersonalConversationsUseCaseV1(options: {
 				for (const record of records) {
 					const agent = parseAgentManagementPortState(record.agent);
 					if (
-						record.actorId !== actorId ||
+						record.principal.kind !== "user" ||
+						record.principal.id !== actorId ||
 						record.channelId !== "web" ||
 						!historyStatuses.has(agent.status) ||
 						agent.agentId !== record.projection.agentId ||
