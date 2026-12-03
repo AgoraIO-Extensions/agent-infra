@@ -37,6 +37,20 @@ const viewports = [
 	{ width: 1440, height: 900 },
 	{ width: 390, height: 844 },
 ] as const;
+const modelOptions = [
+	{
+		optionId: "model-primary",
+		displayName: "Primary model",
+		modelId: "gpt-5",
+		reasoningLevels: ["medium", "high"],
+	},
+	{
+		optionId: "model-secondary",
+		displayName: "Secondary model",
+		modelId: "claude",
+		reasoningLevels: ["high"],
+	},
+];
 
 type Scenario = {
 	name: string;
@@ -433,20 +447,7 @@ for (const viewport of viewports)
 			page,
 			{ name: "模型设置失败", text: "", executionStatus: "completed" },
 			{
-				options: [
-					{
-						optionId: "model-primary",
-						displayName: "Primary model",
-						modelId: "gpt-5",
-						reasoningLevels: ["medium", "high"],
-					},
-					{
-						optionId: "model-secondary",
-						displayName: "Secondary model",
-						modelId: "claude",
-						reasoningLevels: ["high"],
-					},
-				],
+				options: modelOptions,
 				onSelection: (route) =>
 					route.fulfill({
 						status: 409,
@@ -508,6 +509,119 @@ for (const viewport of viewports)
 			`PUT /api/v1/conversations/${conversationId}/model-selection`,
 		]);
 	});
+
+for (const height of [370, 500]) {
+	test(`keeps pointer model selection and retry available at 320 by ${height}`, async ({
+		page,
+	}, info) => {
+		test.skip(info.project.name !== "desktop", "The viewport list runs once.");
+		await page.setViewportSize({ width: 320, height });
+		const firstSave = Promise.withResolvers<void>();
+		const attempts: { model: string; key: string | undefined }[] = [];
+		const { input } = await chatFixture(
+			page,
+			{ name: "模型设置可重试失败", text: "", executionStatus: "completed" },
+			{
+				options: modelOptions,
+				onSelection: async (route) => {
+					const request = route.request();
+					const selected = request.postDataJSON();
+					attempts.push({
+						model: selected.modelOptionId,
+						key: request.headers()["idempotency-key"],
+					});
+					if (attempts.length === 1) await firstSave.promise;
+					if (selected.modelOptionId === "model-secondary") {
+						return route.fulfill({
+							status: 503,
+							json: {
+								schemaVersion: 1,
+								code: "RUNTIME_UNAVAILABLE",
+								message: "Controlled model save failure",
+								retryable: true,
+								traceId: "trace-retryable-model-selection",
+							},
+						});
+					}
+					return route.fulfill({
+						json: {
+							...history(conversationId, []).conversation,
+							agentId,
+							selectedModelOptionId: selected.modelOptionId,
+							selectedReasoningLevel: selected.reasoningLevel,
+						},
+					});
+				},
+			},
+		);
+		const trigger = page.getByRole("button", { name: /^选择模型，当前/ });
+		const menu = page.getByRole("menu", { name: "模型与思考设置" });
+		const retry = page.getByRole("button", { name: "设置未保存，点击重试" });
+		const widths: Record<string, number> = {};
+		async function checkControls(phase: string) {
+			widths[phase] = (await trigger.boundingBox())?.width ?? 0;
+			expect(widths[phase], phase).toBeGreaterThanOrEqual(44);
+			await expect(trigger).toBeEnabled();
+			await expect(trigger).toBeInViewport({ ratio: 1 });
+			await expect(input).toBeInViewport({ ratio: 1 });
+			await expect(input).toBeEditable();
+			expect(
+				await input.evaluate((element) => {
+					const style = getComputedStyle(element);
+					return (
+						element.clientWidth -
+						Number.parseFloat(style.paddingLeft) -
+						Number.parseFloat(style.paddingRight)
+					);
+				}),
+			).toBeGreaterThanOrEqual(64);
+		}
+		await checkControls("idle");
+		await trigger.click();
+		await menu.getByRole("menuitemradio", { name: "Secondary model" }).click();
+		try {
+			await expect(
+				page.getByRole("status", { name: "模型设置保存中" }),
+			).toBeVisible();
+			await checkControls("saving");
+		} finally {
+			firstSave.resolve();
+		}
+		await expect(retry).toBeInViewport({ ratio: 1 });
+		await checkControls("failed");
+		await input.click({ position: { x: 24, y: 16 } });
+		await page.keyboard.type("保留草稿");
+		await retry.click();
+		await expect.poll(() => attempts.length).toBe(2);
+		await expect(retry).toBeInViewport({ ratio: 1 });
+		await trigger.click({ timeout: 3_000 });
+		await menu.getByRole("menuitemradio", { name: "Primary model" }).click();
+		await expect(page.getByText("设置已保存，对下一条消息生效")).toHaveCount(1);
+		await expect(trigger).toHaveAccessibleName(/当前 Primary model/);
+		await expect(retry).toHaveCount(0);
+		await checkControls("saved");
+		await expect(input).toHaveValue("保留草稿");
+		await expect(
+			page.getByRole("button", { name: "发送", exact: true }),
+		).toBeEnabled();
+		await expect(
+			page.getByRole("button", { name: "发送", exact: true }),
+		).toBeInViewport({ ratio: 1 });
+		expect(attempts.map((attempt) => attempt.model)).toEqual([
+			"model-secondary",
+			"model-secondary",
+			"model-primary",
+		]);
+		expect(attempts[0]?.key).toBeTruthy();
+		expect(attempts[1]?.key).toBe(attempts[0]?.key);
+		expect(attempts[2]?.key).toBeTruthy();
+		expect(attempts[2]?.key).not.toBe(attempts[0]?.key);
+		await info.attach("model-trigger-widths", {
+			body: JSON.stringify(widths),
+			contentType: "application/json",
+		});
+	});
+}
 
 // #3433（轮询全量收口）：会话准备中时每 500ms 重读会话投影（active-conversation.tsx）。可重试的失败（503、网络中断）
 // 之后历史与草稿保留并继续重读，读到就绪（终态）后「发送」可用、不再重读；不可重试的失败（401、404）停止重读并显示

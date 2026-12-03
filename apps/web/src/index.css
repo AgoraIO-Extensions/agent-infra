@@ -1477,7 +1477,7 @@ html {
 	white-space: nowrap;
 }
 .composer-setting-trigger .compact-thinking {
-	flex: none;
+	margin-inline-start: 5px;
 	color: var(--muted-foreground);
 	font-size: 12px;
 	white-space: nowrap;
@@ -2604,16 +2604,25 @@ html {
 		min-height: 80px;
 		padding-block: 8px;
 	}
-	/* 输入框和工具栏共享一行，模型名缩略显示，输入框保留可编辑宽度。 */
+	/* 输入框和工具栏共享一行，为输入文字保留空间，工具栏按控件宽度缩放。 */
 	.chat-thread:has(> .conversation-title) > .composer-zone {
 		display: grid;
-		grid-template-columns: minmax(0, 1fr) fit-content(56%);
+		grid-template-columns: minmax(6rem, 1fr) auto;
 		align-items: end;
 		& > :not([data-slot="textarea"], .composer-controls) {
 			grid-column: 1 / -1;
 		}
 		& > [data-slot="textarea"]:placeholder-shown {
 			white-space: nowrap;
+		}
+		&[data-compact="true"] {
+			& > .composer-controls {
+				padding-inline: 0;
+			}
+			/* 保存状态和重试旁的模型入口仍保留完整命中区。 */
+			& .composer-setting-trigger {
+				min-width: 44px;
+			}
 		}
 	}
 	/* 折叠条摘要保持一行：短视口省略「按需查看」提示，摘要内容与展开状态不变。 */

@@ -118,8 +118,10 @@ export function ComposerModelControls({
 				>
 					<span className="control-face">
 						{!compact && <Bot aria-hidden="true" className="control-glyph" />}
-						<span className="control-value">{modelName}</span>
-						{compact && <span className="compact-thinking">· {level}</span>}
+						<span className="control-value">
+							{modelName}
+							{compact && <span className="compact-thinking">· {level}</span>}
+						</span>
 						{!compact && (
 							<ChevronDown aria-hidden="true" className="control-caret" />
 						)}
