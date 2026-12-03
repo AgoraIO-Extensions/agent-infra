@@ -990,7 +990,8 @@ Driver/Host 装配、Agent/Worker 身份、端口、Grant key ID、公钥与 iss
 恢复仍沿原 Sandbox、所选存储形态及既有授权流程，不改变历史归属。
 
 部署 token 轮换须沿现有 Agent 管理停止/重启意图进行：先关闭业务路由并确认原执行和停止
-屏障，再以原资源 UID/resourceVersion 回收 Pod 和 Secret；轮换后在同一 Sandbox 按原存储形态
+屏障。检查点形态先按[受控删除前保存](#会话工作区检查点)完成原 Pod 的保存确认或符合条件的
+超限收口，再以原资源 UID/resourceVersion 回收 Pod 和 Secret；随后在同一 Sandbox 按原存储形态
 重新准备专属 Secret 和 Pod，并取得新的逐资源就绪回执。轮换尚未完成时不继续发送新业务。
 原执行或删除结果仍为 unknown 时保留占用，不能把 token 内容漂移当作自动替换资源的授权。
 drain 保留原 V4 投影、资源身份与删除 CAS 校验，但不重新要求原模板处于当前 prepare allowlist；
@@ -1017,8 +1018,9 @@ intent 重试。每次 progress 写回必须重新取得并校验当前 outbox l
 版本；lease 换手、stale context、同名新 UID 或 fence 变化时拒绝旧写入并沿原意图重新认领。
 只有全部计算、路由和身份对象均有上述 removed 证据，且原执行和停止屏障满足时，才能生成
 完整 `stopReceipt`。PVC 形态另核实保留卷的原 UID/resourceVersion；检查点形态记录原会话
-最后确认的检查点序号。空闲回收还须回读本次回收前保存的确认或符合条件的超限到期记录。部分成功、失败或未知仍保留原
-占用和可恢复意图，不得以永久 `unknown` 结束收敛。
+最后确认的检查点序号。受控删除还须回读本次删除前保存的确认或符合条件的超限到期记录，
+并将该记录与停止回执绑定。部分成功、失败或未知仍保留原占用和可恢复意图，不得以永久
+`unknown` 结束收敛。
 
 业务、控制、readiness 与执行文件授权分别在既有用途内绑定目标 Sandbox；Host 校验服务身份、
 已签名对象绑定和部署注入的本机 Sandbox/Session/代次，不能信任孤立的 `sandbox_id`。
@@ -1062,8 +1064,10 @@ generation/fence 绑定的 `conversation.sandbox.observed` 审计 occurred_at �
 fence、unknown 或恢复屏障。每次 claim 保留一次 apply 和一次完整 observe，不能以高频读取替代持久重试。
 
 新的已验证 Workload 状态提交时，同一事务按 Agent → 会话 → Sandbox 分配 → 调谐 outbox 的
-加锁顺序，为 policy 已过期的空闲 Sandbox 写入升级意图：`resourceFence + 1`、目标保持运行，
-沿上文排空规则生成 `stopReceipt` 后，以新 policy 按同一 Sandbox ID、资源名和原存储形态重新准备。
+加锁顺序，为 policy 已过期的空闲 Sandbox 写入目标保持运行的升级意图。PVC 形态写入意图时执行
+`resourceFence + 1`；检查点形态先在原 fence 下登记[受控删除前保存](#会话工作区检查点)，
+满足保存条件后才推进 fence。沿上文排空规则生成 `stopReceipt` 后，以新 policy 按同一 Sandbox ID、
+资源名和原存储形态重新准备。
 policy 已过期指 Sandbox 记录的 Runtime 修订（§10.2）、管理 fence 或已验证部署（Workload revision、镜像
 Digest、资源配置）与当前不一致；只改变非 Runtime 输入的配置修订不使 policy 过期，也不阻止新 Sandbox 准备。
 存在 `processing`/`unknown` 执行、待确认代次 tombstone 或未完成生命周期的 Sandbox 不排空，
@@ -1154,7 +1158,7 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   条件写入及按固定版本读取的对象存储边界。受信 Host 或 Worker 管理的恢复 init 使用当前
   Sandbox 的 `file-exchange-token`。Platform API 从持久分配和受信的当前操作解析主体、Agent、
   Session、Sandbox、代次、`resourceFence` 与可操作的序号和对象引用；只凭 token 或调用方
-  自报字段不能选择目标。每次传输及完成确认复核对应的轮末保存、空闲回收或初始化用途。
+  自报字段不能选择目标。每次传输及完成确认复核对应的轮末保存、受控删除前保存或初始化用途。
   初始化仅可在当前 prepare 下按原 allocation 读取已确认版本，可读取原 fence 生成且仍有效的固定版本，
   不能读取附件、写检查点或投递执行。该用途依赖当前 prepare 的受信授权，恢复须先于业务
   readiness。跨会话、跨主体、
@@ -1170,11 +1174,32 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   不启动 Host，不回落到更早版本、PVC 或新会话。就绪回执绑定当前 Pod UID、初始化恢复的
   序号/摘要（空基线单独记录）及 Host 报告的同一序号。原执行的证据和副作用确认仍按
   [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复) 收敛。
-- **空闲回收。** 停止计算前再写一次检查点，并等待当前分配下的确认。仍处于超限时，从首次
-  持久记录该次连续超限起，按 PRD 的 24 小时上限延后空闲回收；重试或再次超限不重置期限。
-  保存成功清除超限状态。到期仍超限且满足上述空闲、执行终态及停止屏障条件时，按原生命周期
-  回收并保留最后确认的检查点，记录未保存改动丢失供界面展示。该期限不授权跳过执行核实或
-  停止屏障。尚未确认的普通写入失败不作为超限放行。
+**受控删除前保存。** 空闲回收、升级或回滚、关闭会话、停止或停用 Agent、受控重启和凭据轮换
+在删除承载工作区的 Pod 前均遵循以下顺序。原 Pod 已丢失时，按上文核实原 UID 的 absence，
+沿丢失恢复处理。
+
+1. 在既有生命周期和加锁顺序下持久登记保存意图，绑定原 allocation、Session 代次、当前
+   `resourceFence`、Pod UID、管理意图与当前租约。同一事务封闭新业务投递，随后按触发场景确认原执行、
+   停止和排空屏障。Host 停止所有会话工作区变更，包括后台任务及执行侧记录，并向 Worker 返回
+   绑定本次保存意图与 Pod UID 的冻结证明。Store 持久记录该证明，保留原 `resourceFence` 和专属
+   Secret；从此步骤到保存确认，原 Pod 仍在位。
+2. Host 用原分配上的 `file-exchange-token` 保存冻结后的工作区。在此用途下，Platform API 只接受
+   绑定当前生命周期保存意图和冻结证明的检查点写入与完成确认，逐次复核原 Pod、代次、fence 与
+   管理授权。该用途可在业务路由已关闭时运行，不授予附件读取、业务投递或 Connection 调用权。计划轮换时，
+   保留原凭据派生所需的验证材料至此保存意图收口；已停用的业务凭据和其他文件操作不因轮换
+   重新获准。
+3. 收到与本次保存意图绑定的 DB 检查点确认后，保持写入冻结。Store 在同一事务中复核管理意图、
+   lease、代次、原 fence、Pod UID 和冻结后的保存确认，再推进 `resourceFence` 并提交删除意图。
+   然后 Worker 才能按原资源 UID/resourceVersion 条件删除。事务提交后原 token 失效；迟到的
+   上传或确认不得继续写入。重试或 Worker 换手仅核实原保存意图和已确认序号，不重复推进 fence。
+4. 普通保存失败、响应不明或凭据无法验证时，保持原 Pod 和保存意图，在当前授权允许时重试或核实。
+   最近一次检查点存在、等待超时或轮次已显示终态均不授予删除资格。确认超限时，从该次持续超限
+   首次持久记录起计算 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 的 24 小时。
+   保存成功清除超限状态，重复超限或重试不延长时限。原会话仍具备业务准入资格、删除意图尚未
+   提交时，Store 可在同一 CAS 边界撤销本次保存意图及冻结证明，允许后续轮次清理工作区。再次
+   请求删除时须重新冻结并核实。管理停止、撤权或 policy 已阻止业务时，继续封闭投递。到期仍确认本次冻结的工作区超限，且本次生命周期所需执行与停止
+   屏障均已满足时，才可在步骤 3 的事务中记录超限到期及未保存改动丢失，保留最后确认的检查点并推进
+   删除。此例外不适用于普通保存失败，也不释放仍待核实的执行占用。
 
 ##### 新会话预留实例
 
@@ -2477,7 +2502,7 @@ Pod 停止与代次退休同时覆盖两容器及所有后台子进程；新增 
 
 ### 11.3 数据与生命周期边界
 
-Platform DB 是 Conversation、Message、Execution 和规范化事件的权威来源，托管会话保存 worker 侧 Client Adapter 使用的不透明 RuntimeHost Session Ref；外接会话按[外部服务接入契约](#923-外部服务接入契约)保存供应方、目标和外部会话引用。RuntimeHost 在所属 Sandbox PVC 上保存该引用与 `agentId`、`conversationId`、`sessionGeneration`、§10.1.1 的 Sandbox 归属及 Native Session ID 的绑定；Native Session ID 和原生事件细节不能跨出 RuntimeHost。Host Session Ref 和 Native Session ID 都不能成为浏览器、API、渠道或 Agent 请求中的身份与授权依据。API 与 Eval 复用这套权威关系，不新增 Session 或调度服务。
+Platform DB 是 Conversation、Message、Execution 和规范化事件的权威来源，托管会话保存 worker 侧 Client Adapter 使用的不透明 RuntimeHost Session Ref；外接会话按[外部服务接入契约](#923-外部服务接入契约)保存供应方、目标和外部会话引用。RuntimeHost 的引用映射与存储位置见 [Runtime HLD §6](HLD-agent-runtime-M1.md#6-数据归属与标识)，原生标识及事件边界见 [Runtime HLD §12.1](HLD-agent-runtime-M1.md#121-moduleinterface-与依赖方向)。Host Session Ref 和 Native Session ID 都不能成为浏览器、API、渠道或 Agent 请求中的身份与授权依据。API 与 Eval 复用这套权威关系，不新增 Session 或调度服务。
 
 Session/Turn/Event 映射、并发、幂等、SSE 补发和 Pod 重启恢复的完整契约见 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md)，本文不重复定义协议字段。
 

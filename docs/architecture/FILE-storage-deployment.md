@@ -123,7 +123,9 @@ Worker 只有同时拿到精确的 Platform API origin 与 runtime-auth service 
 
 令牌轮换：更新 deployment-owned runtime-auth Secret，并重启 Worker 与 Agent Workload；Platform API 的 `services[].tokenFile` 必须同时登记该令牌和允许的 Agent。会话 Sandbox 的派生凭据随部署令牌变化，Platform API 用同一登记令牌重新计算，无需另行登记。不得把令牌复制到 Pod env 字面量、Helm values、日志或错误。
 
-已有会话 Sandbox：开启、关闭或修改 origin 会改变 Sandbox Pod 的 env 与 Secret 键，origin 或其出站声明的变化还会改变 Sandbox 的 NetworkPolicy。这些变化按 Spec §10.1.1 判为漂移（unknown/conflict），不原地修复，也不会自动替换。新建会话直接使用新配置；已有会话需对所属 Agent 执行一次停止再启动（管理意图，按原存储形态重建），或等空闲回收后由下一条消息恢复。部署配置了 Connection 投递时，漂移的 Sandbox 在替换前拒绝新 Turn（可重试）；未配置时仍路由到旧 Pod，旧 Pod 的 FileBridge 保持关闭。部署令牌轮换同样沿 §10.1.1 的受控停止与重建流程更新 Sandbox。
+已有会话 Sandbox：开启、关闭或修改 origin 会改变 Sandbox Pod 的 env 与 Secret 键，origin 或其出站声明的变化还会改变 Sandbox 的 NetworkPolicy。这些变化按 Spec §10.1.1 判为漂移（unknown/conflict），不原地修复，也不会自动替换。新建会话直接使用新配置；已有会话需对所属 Agent 执行一次停止再启动（管理意图，按原存储形态重建），或等空闲回收后由下一条消息恢复。部署配置了 Connection 投递时，漂移的 Sandbox 在替换前拒绝新 Turn（可重试）；未配置时仍路由到旧 Pod，旧 Pod 的 FileBridge 保持关闭。部署令牌轮换同样沿 §10.1.1 的受控停止与重建流程更新 Sandbox。检查点形态的计划轮换按
+[受控删除前保存](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点) 保留原保存意图
+所需的凭据验证材料，直至该意图收口。
 
 已有 Agent Workload：同样的变化使 Agent Pod 的 env 或 NetworkPolicy 与期望不符，Worker 下一次监测判为 drifted，先关闭路由，再以新的生命周期修订原地替换 NetworkPolicy 并在原 PVC 上滚动重建 Agent Pod。重建完成前，该 Agent 的业务 Turn（含会话 Sandbox 上的 Turn）以可重试错误拒绝。
 

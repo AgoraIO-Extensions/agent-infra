@@ -12,7 +12,7 @@ Agent 的配置修订或已验证 Workload（镜像 Digest、资源配置）变�
 
 ## 决策
 
-1. **复用管理排空路径，不新增状态机。** 升级意图沿现有管理生命周期写入同一会话的 Sandbox 调谐 outbox：`resourceFence + 1`、`desired_state = stopped`，目标仍为 `running`。排空按原资源 UID/resourceVersion 回收 Pod、Secret、Service 等计算与路由对象，保留原持久数据并生成 `stopReceipt`。随后以新 policy、同一 `sandboxId` 和资源名按原存储形态重新准备。PVC 形态复用原卷 UID；检查点形态见 [ADR-0060](0060-checkpoint-session-workspaces.md)。生命周期内标记 `reason: upgrade`，只用于审计和“更新中”展示，不改变授权判断。
+1. **复用管理排空路径，不新增状态机。** 升级意图沿现有管理生命周期写入同一会话的 Sandbox 调谐 outbox，目标仍为 `running`。PVC 形态直接推进 `resourceFence` 并设 `desired_state = stopped`；检查点形态按[工程 Spec §10.1.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)先完成受控删除前保存，再推进 fence。排空按原资源 UID/resourceVersion 回收 Pod、Secret、Service 等计算与路由对象，保留原持久数据并生成 `stopReceipt`。随后以新 policy、同一 `sandboxId` 和资源名按原存储形态重新准备。PVC 形态复用原卷 UID；检查点形态见 [ADR-0060](0060-checkpoint-session-workspaces.md)。生命周期内标记 `reason: upgrade`，只用于审计和“更新中”展示，不改变授权判断。
 2. **只升级空闲 Sandbox。** 写入意图时，存在 `processing`/`unknown` 执行、待确认的代次 tombstone、未完成的上一轮生命周期、或缺少完整原 deployment 的 Sandbox 不排空；原执行的恢复与停止路由保持可用。
 3. **“尚未交给 Runtime”的任务不阻止升级。** `submitted`/`waiting` 状态表示任务从未交给 Runtime，或经 #1522 证明未发送后退回原位置；这类任务不产生 Runtime 副作用，升级排空与重新准备均不因其阻止，任务保留原顺序，在 Sandbox 就绪后投递。`processing`、`unknown` 仍阻止排空并保持占用。
    - 判定只看执行状态，不看投递 fence。认领在检查 policy 之前递增执行的投递 fence，因此每个因 `SESSION_SANDBOX_UPDATING` 等待的 Turn 都已有 `deliveryFence ≥ 1`；沿用现有重新准备判定中的 `deliveryFence = 0` 条件，会让该 Turn 反过来阻止它所等待的升级。排空与重新准备因此使用同一判定，并去掉该条件。

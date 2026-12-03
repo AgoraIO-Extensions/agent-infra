@@ -23,9 +23,10 @@ Platform Session 没有用户删除入口。会话关闭、Agent 停止或管理
    和专属 Secret 等计算与路由资源，保留原卷或已确认检查点。检查点形态的回收条件见
    [ADR-0060](0060-checkpoint-session-workspaces.md) 引用的工程合同。删除部分失败或结果
    未知时保留原意图和占用，不创建替代 Sandbox。
-4. **下一条消息恢复原会话。** 回收完成后，下一条 Web、企微或 API 消息沿现有会话准备流程重新
-   按同一 Sandbox 和原存储形态准备，再按原会话归属投递；平台历史、工作区和合法授权保持不变。准备失败
-   时按既有会话不可用和恢复规则反馈，不能静默丢弃消息或新建会话重放。
+4. **下一条消息恢复原会话。** 回收完成后，下一条 Web、企微或 API 消息沿现有会话准备流程按原存储形态
+   准备同一 Sandbox，再按原会话归属和当前授权投递。平台历史继续保留，工作区使用原卷或最近确认的检查点；
+   试点超限到期和界面提示见 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式)。准备失败
+   时按既有会话不可用和恢复规则反馈。
 5. **与升级严格区分。** idle reclaim 由空闲阈值触发，只负责释放计算资源；已验证 Workload
    policy 变化触发的升级仍使用 [ADR 0023](./0023-upgrade-idle-session-sandboxes.md) 的
    `reason: upgrade`、排空、`stopReceipt` 和重新准备规则。idle reclaim 不改变 policy 或
