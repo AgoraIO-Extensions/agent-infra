@@ -112,7 +112,7 @@ it.each(["fake", "s3"] as const)(
 		const round = `${root}/${own.sessionId}/checkpoints/round`;
 		const bytes = Buffer.alloc(1024 ** 2 + 19, 253);
 		const manifest = {
-			kind: "full",
+			kind: "full" as const,
 			baseSequence: 0,
 			workspaceBytes: bytes.length,
 			parts: [
