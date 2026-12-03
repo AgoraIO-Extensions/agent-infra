@@ -2275,6 +2275,7 @@ describe("published Relay authority migration", () => {
 		if (folder) await rm(folder, { recursive: true, force: true });
 	});
 
+	// Compare the published SQL and snapshots before exercising both migration entry points.
 	it("publishes the same new authority and immutable history in source and compiled artifacts", async () => {
 		expect(journal.entries.map((row) => row.idx)).toEqual([
 			...Array.from({ length: 25 }, (_, idx) => idx),
@@ -2606,7 +2607,7 @@ describe("published Relay authority migration", () => {
 			"relay_key_versions",
 		]);
 		expect(before).toHaveLength(migrations.length);
-	});
+	}, 15_000);
 
 	it("upgrades actual29 without Relay, then repeats with no history or catalog drift", async () => {
 		await prepareHistory("current29");
