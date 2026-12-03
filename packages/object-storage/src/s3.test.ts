@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { buffer } from "node:stream/consumers";
+import { setTimeout as delay } from "node:timers/promises";
 import { HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { expect, it } from "vitest";
 import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.ts";
@@ -105,6 +106,61 @@ it("keeps S3 service failures unavailable", async () => {
 		});
 	}
 });
+
+it.each(["HEAD", "GET"] as const)(
+	"closes an in-flight S3 verification %s when the caller cancels",
+	async (stalled) => {
+		const started = Promise.withResolvers<void>();
+		const closed = Promise.withResolvers<boolean>();
+		const server = createServer((request, response) => {
+			const headers = {
+				"Content-Length": "5",
+				"Content-Type": "application/octet-stream",
+				ETag: '"test-etag"',
+				"x-amz-version-id": "v1",
+			};
+			if (request.method !== stalled) {
+				response.writeHead(200, headers).end();
+				return;
+			}
+			response.once("close", () => closed.resolve(true));
+			if (stalled === "GET") response.writeHead(200, headers).write("h");
+			started.resolve();
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address = server.address();
+		if (!address || typeof address === "string")
+			throw new Error("Missing port");
+		const storage = createS3ObjectStorageV1({
+			endpoint: `http://127.0.0.1:${address.port}`,
+			region: "us-east-1",
+			credentials: { accessKeyId: "test", secretAccessKey: "test" },
+			bucket: "file-contract",
+			prefix: "workspace-checkpoints/",
+			contentPolicy: "workspace-checkpoint",
+			maxObjectBytes: 1024,
+			timeoutMs: 10_000,
+		});
+		const controller = new AbortController();
+		const outcome = storage.inspect(randomUUID(), "v1", controller.signal).then(
+			() => null,
+			(error: unknown) => error,
+		);
+		try {
+			await started.promise;
+			controller.abort();
+			expect(await Promise.race([closed.promise, delay(2000, false)])).toBe(
+				true,
+			);
+			expect(await outcome).toMatchObject({ code: "unavailable" });
+		} finally {
+			storage.close();
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	},
+);
 
 it.each([true, false])(
 	"sends both competing uploads through the Adapter's signed conditional PUT when the provider enforces the precondition: %s",

@@ -108,8 +108,9 @@ export class FakeObjectStorageV1 implements ObjectStorageDataV1 {
 		if (this.objects.get(objectRef)?.metadata.version === version)
 			this.objects.delete(objectRef);
 	}
-	async inspect(objectRef: string, version?: string) {
+	async inspect(objectRef: string, version?: string, signal?: AbortSignal) {
 		requireReference(objectRef);
+		if (signal?.aborted) throw new ObjectStorageError("expired");
 		const fence = this.fences.get(objectRef);
 		if (fence && (version === undefined || version === fence.version))
 			throw new ObjectStorageError("conflict");

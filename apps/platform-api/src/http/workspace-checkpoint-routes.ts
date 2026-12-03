@@ -139,11 +139,8 @@ export function registerWorkspaceCheckpointRoutesV1(
 		const release = () => {
 			if (released) return;
 			released = true;
-			signal.removeEventListener("abort", release);
 			active--;
 		};
-		signal.addEventListener("abort", release, { once: true });
-		if (signal.aborted) release();
 		return {
 			expiresAt: new Date(Date.now() + dependencies.timeoutMs).toISOString(),
 			signal,
@@ -219,10 +216,12 @@ export function registerWorkspaceCheckpointRoutesV1(
 				const result = await store.confirm(request, async (parts) => {
 					for (const part of parts) {
 						if (signal.aborted) return false;
-						const actual = await storage.inspect(
-							part.objectRef,
-							part.stored.version,
-						);
+						const actual = await storage
+							.inspect(part.objectRef, part.stored.version, signal)
+							.catch((error: unknown) => {
+								if (signal.aborted) return null;
+								throw error;
+							});
 						if (
 							!actual ||
 							actual.version !== part.stored.version ||
@@ -271,8 +270,9 @@ export function registerWorkspaceCheckpointRoutesV1(
 			const part = restore?.chain.flatMap((archive) => archive.parts)[index];
 			if (!part) return fail(context);
 			const { release, ...options } = transfer(context);
+			let download: ReadableStream<Uint8Array> | undefined;
 			try {
-				const download = await storage.download({
+				download = await storage.download({
 					...options,
 					objectRef: part.objectRef,
 					version: part.stored.version,
@@ -280,29 +280,46 @@ export function registerWorkspaceCheckpointRoutesV1(
 					expectedMetadata: { mediaType, sizeBytes: part.sizeBytes },
 				});
 				const current = await store.restore(request);
-				if (current?.sequence !== restore?.sequence) {
-					await download.cancel().catch(() => undefined);
+				if (options.signal.aborted || current?.sequence !== restore?.sequence)
 					return fail(context);
-				}
 				const reader = download.getReader();
+				let interrupt: (() => void) | undefined;
+				let cancellation: Promise<void> | undefined;
+				const finish = () => {
+					if (interrupt) options.signal.removeEventListener("abort", interrupt);
+					release();
+				};
+				const cancelDownload = () =>
+					(cancellation ??= reader
+						.cancel()
+						.catch(() => undefined)
+						.finally(finish));
 				const stream = new ReadableStream<Uint8Array>({
+					start(controller) {
+						interrupt = () => {
+							if (cancellation) return;
+							void cancelDownload();
+							controller.error(new Error("Checkpoint download interrupted"));
+						};
+						options.signal.addEventListener("abort", interrupt, { once: true });
+						if (options.signal.aborted) interrupt();
+					},
 					async pull(controller) {
 						try {
 							const next = await reader.read();
+							if (cancellation) return;
 							if (!next.done) {
 								controller.enqueue(next.value);
 								return;
 							}
 							controller.close();
 						} catch {
+							if (cancellation) return;
 							controller.error(new Error("Checkpoint download interrupted"));
 						}
-						release();
+						finish();
 					},
-					async cancel() {
-						release();
-						await reader.cancel();
-					},
+					cancel: cancelDownload,
 				});
 				return new Response(stream, {
 					headers: {
@@ -313,6 +330,7 @@ export function registerWorkspaceCheckpointRoutesV1(
 					},
 				});
 			} catch (error) {
+				await download?.cancel().catch(() => undefined);
 				release();
 				throw error;
 			}

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	createS3ObjectStorageV1,
 	FakeObjectStorageV1,
@@ -8,8 +9,9 @@ import {
 	type SessionSandboxReconciliationClaimV1,
 	sessionSandboxFileExchangeTokenV1,
 } from "@agent-infra/platform-core";
+import { serve } from "@hono/node-server";
 import { Hono } from "hono";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { startMinioFileFixtureV1 } from "../../../packages/object-storage/src/minio.test-support.js";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
 import {
@@ -61,7 +63,11 @@ const token = "workspace-checkpoint-test-service-value";
 const namespace = "fixture-sandboxes";
 const root = "/internal/v1/files/conversations";
 
-function appFor(storage: ObjectStorageDataV1, admissionLimit = maxPartBytes) {
+function appFor(
+	storage: ObjectStorageDataV1,
+	admissionLimit = maxPartBytes,
+	transferLimits = { maxConcurrentTransfers: 2, timeoutMs: 10_000 },
+) {
 	const app = new Hono();
 	app.onError((error, context) => {
 		if (error instanceof HttpProtocolError)
@@ -71,8 +77,7 @@ function appFor(storage: ObjectStorageDataV1, admissionLimit = maxPartBytes) {
 	registerWorkspaceCheckpointRoutesV1(app, {
 		store,
 		storage,
-		maxConcurrentTransfers: 2,
-		timeoutMs: 10_000,
+		...transferLimits,
 		maxDeltas: 2,
 		maxDeltaBytes: 4 * 1024,
 		maxPartBytes: admissionLimit,
@@ -113,6 +118,129 @@ function headers(
 		"X-Platform-Checkpoint-Operation": operationId,
 	};
 }
+
+it.each([
+	["fake", "cancel"],
+	["fake", "timeout"],
+	["s3", "cancel"],
+	["s3", "timeout"],
+] as const)(
+	"keeps the %s verification slot until inspect settles after %s",
+	async (backend, interruption) => {
+		const storage = storageFor(backend);
+		const fixture = await seedWorkspaceCheckpointExecution(sql);
+		const auth = headers(await binding(fixture.sessionId), fixture.operationId);
+		const path = `${root}/${fixture.sessionId}/checkpoints/round`;
+		const bytes = Buffer.from("checkpoint part");
+		const setup = appFor(storage);
+		const intent = await setup.request(path, {
+			method: "POST",
+			headers: { ...auth, "Content-Type": "application/json" },
+			body: JSON.stringify({
+				kind: "full",
+				baseSequence: 0,
+				workspaceBytes: bytes.length,
+				parts: [
+					{
+						sizeBytes: bytes.length,
+						sha256: createHash("sha256").update(bytes).digest("hex"),
+					},
+				],
+			}),
+		});
+		expect(intent.status).toBe(200);
+		const write = await setup.request(`${path}/parts/0`, {
+			method: "PUT",
+			headers: {
+				...auth,
+				"Content-Type": "application/octet-stream",
+				"Content-Length": String(bytes.length),
+			},
+			body: bytes,
+		});
+		expect(write.status).toBe(204);
+
+		const timeoutMs = 750;
+		const app = appFor(storage, maxPartBytes, {
+			maxConcurrentTransfers: 1,
+			timeoutMs,
+		});
+		const entered = Promise.withResolvers<AbortSignal | undefined>();
+		const drain = Promise.withResolvers<void>();
+		const inspect = storage.inspect.bind(storage);
+		const slow = vi
+			.spyOn(storage, "inspect")
+			.mockImplementationOnce(async (ref, version, signal) => {
+				entered.resolve(signal);
+				await drain.promise;
+				return inspect(ref, version, signal);
+			});
+		const disconnected = Promise.withResolvers<void>();
+		const serverSettled = Promise.withResolvers<void>();
+		const listening = Promise.withResolvers<number>();
+		const server = serve(
+			{
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: (request) => {
+					request.signal.addEventListener(
+						"abort",
+						() => disconnected.resolve(),
+						{ once: true },
+					);
+					return Promise.resolve(app.fetch(request)).finally(() =>
+						serverSettled.resolve(),
+					);
+				},
+			},
+			({ port }) => listening.resolve(port),
+		);
+		const controller = new AbortController();
+		const request = { method: "POST", headers: auth };
+		const first = fetch(
+			`http://127.0.0.1:${await listening.promise}${path}/confirm`,
+			{
+				...request,
+				signal: controller.signal,
+			},
+		);
+		try {
+			const signal = await Promise.race([
+				entered.promise,
+				first.then(() => {
+					throw new Error("Expected confirmation to start inspecting");
+				}),
+			]);
+			if (interruption === "timeout") {
+				await delay(timeoutMs);
+				if (signal) expect(signal.aborted).toBe(true);
+			}
+			controller.abort();
+			await expect(first).rejects.toMatchObject({ name: "AbortError" });
+			await disconnected.promise;
+			for (let attempt = 0; attempt < 2; attempt++)
+				expect((await app.request(`${path}/confirm`, request)).status).toBe(
+					503,
+				);
+			expect(slow).toHaveBeenCalledTimes(1);
+			expect(signal?.aborted).toBe(true);
+
+			drain.resolve();
+			await serverSettled.promise;
+			const retry = await app.request(`${path}/confirm`, request);
+			expect(retry.status).toBe(200);
+			expect(await retry.json()).toEqual({ outcome: "saved", sequence: 1 });
+		} finally {
+			controller.abort();
+			drain.resolve();
+			await first.catch(() => undefined);
+			await serverSettled.promise;
+			slow.mockRestore();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	},
+	10_000,
+);
 
 it.each(["fake", "s3"] as const)(
 	"transfers a confirmed checkpoint over %s and fences out foreign, stale and wrong-purpose callers",
@@ -274,6 +402,57 @@ it.each(["fake", "s3"] as const)(
 		});
 		expect(download.status).toBe(200);
 		expect(Buffer.from(await download.arrayBuffer()).equals(bytes)).toBe(true);
+		if (backend === "fake") {
+			const single = appFor(storage, maxPartBytes, {
+				maxConcurrentTransfers: 1,
+				timeoutMs: 10_000,
+			});
+			const cancelStarted = Promise.withResolvers<void>();
+			const drain = Promise.withResolvers<void>();
+			const delayedDownload = vi
+				.spyOn(storage, "download")
+				.mockResolvedValueOnce(
+					new ReadableStream<Uint8Array>({
+						cancel() {
+							cancelStarted.resolve();
+							return drain.promise;
+						},
+					}),
+				);
+			const controller = new AbortController();
+			const path = `${restorePath}/parts/0`;
+			try {
+				const interrupted = await single.request(path, {
+					headers: restoreAuth,
+					signal: controller.signal,
+				});
+				expect(interrupted.status).toBe(200);
+				controller.abort();
+				await expect(interrupted.arrayBuffer()).rejects.toThrow(
+					"Checkpoint download interrupted",
+				);
+				await cancelStarted.promise;
+				expect(
+					(await single.request(path, { headers: restoreAuth })).status,
+				).toBe(503);
+
+				drain.resolve();
+				await expect
+					.poll(async () => {
+						const retry = await single.request(path, { headers: restoreAuth });
+						if (retry.ok)
+							expect(Buffer.from(await retry.arrayBuffer()).equals(bytes)).toBe(
+								true,
+							);
+						return retry.status;
+					})
+					.toBe(200);
+			} finally {
+				controller.abort();
+				drain.resolve();
+				delayedDownload.mockRestore();
+			}
+		}
 		await sql`update platform.outbox_items set status='succeeded', lease_owner=null, lease_expires_at=null where id=${itemId}`;
 		expect(
 			(await app.request(restorePath, { headers: restoreAuth })).status,

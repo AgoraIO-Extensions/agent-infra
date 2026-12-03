@@ -38,6 +38,11 @@ export interface ObjectDownloadV1 {
 export interface ObjectStorageDataV1
 	extends ObjectStoragePortV1,
 		FileReconciliationStorageV1 {
+	inspect(
+		objectRef: string,
+		version?: string,
+		signal?: AbortSignal,
+	): Promise<StoredFileObjectV1 | null>;
 	upload(request: ObjectUploadV1): Promise<StoredFileObjectV1>;
 	download(request: ObjectDownloadV1): Promise<ReadableStream<Uint8Array>>;
 	/** Trusted recovery only: retain a zero-byte current version that blocks conditional uploads. */
