@@ -119,6 +119,143 @@ function headers(
 	};
 }
 
+async function stageCheckpoint(storage: ObjectStorageDataV1, record = true) {
+	const fixture = await seedWorkspaceCheckpointExecution(sql);
+	const auth = headers(await binding(fixture.sessionId), fixture.operationId);
+	const path = `${root}/${fixture.sessionId}/checkpoints/round`;
+	const bytes = Buffer.from("checkpoint part");
+	const setup = appFor(storage);
+	const intent = await setup.request(path, {
+		method: "POST",
+		headers: { ...auth, "Content-Type": "application/json" },
+		body: JSON.stringify({
+			kind: "full",
+			baseSequence: 0,
+			workspaceBytes: bytes.length,
+			parts: [
+				{
+					sizeBytes: bytes.length,
+					sha256: createHash("sha256").update(bytes).digest("hex"),
+				},
+			],
+		}),
+	});
+	expect(intent.status).toBe(200);
+	const upload = {
+		method: "PUT",
+		headers: {
+			...auth,
+			"Content-Type": "application/octet-stream",
+			"Content-Length": String(bytes.length),
+		},
+		body: bytes,
+	};
+	if (record)
+		expect((await setup.request(`${path}/parts/0`, upload)).status).toBe(204);
+	return { fixture, path, upload, confirm: { method: "POST", headers: auth } };
+}
+
+it("lets another session verify while confirmation waits on a PostgreSQL row lock past its deadline", async () => {
+	const storage = storageFor("fake");
+	const blocked = await stageCheckpoint(storage);
+	const other = await stageCheckpoint(storage);
+	const locked = Promise.withResolvers<void>();
+	const unlock = Promise.withResolvers<void>();
+	const lock = sql.begin(async (transaction) => {
+		await transaction`select id from platform.conversations where id=${blocked.fixture.sessionId} for update`;
+		locked.resolve();
+		await unlock.promise;
+	});
+	await locked.promise;
+	const confirm = store.confirm.bind(store);
+	const entered = Promise.withResolvers<void>();
+	const exited = Promise.withResolvers<void>();
+	const storeCall = vi
+		.spyOn(store, "confirm")
+		.mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			try {
+				return await confirm(...args);
+			} finally {
+				exited.resolve();
+			}
+		});
+	const inspected = vi.spyOn(storage, "inspect");
+	const timeoutMs = 500;
+	const app = appFor(storage, maxPartBytes, {
+		maxConcurrentTransfers: 1,
+		timeoutMs,
+	});
+	const first = app.request(`${blocked.path}/confirm`, blocked.confirm);
+	try {
+		await entered.promise;
+		await delay(timeoutMs);
+		expect(inspected).not.toHaveBeenCalled();
+		expect(
+			(await app.request(`${other.path}/confirm`, other.confirm)).status,
+		).toBe(200);
+		const failure = await Promise.race([first, delay(500, null)]);
+		expect(failure?.status).toBe(503);
+		unlock.resolve();
+		await exited.promise;
+		expect(inspected).toHaveBeenCalledTimes(1);
+		expect(
+			(await app.request(`${blocked.path}/confirm`, blocked.confirm)).status,
+		).toBe(200);
+	} finally {
+		unlock.resolve();
+		await lock;
+		await first;
+		await exited.promise;
+		inspected.mockRestore();
+		storeCall.mockRestore();
+	}
+});
+
+it("releases the completed upload while its checkpoint receipt waits for the Store", async () => {
+	const storage = storageFor("fake");
+	const blocked = await stageCheckpoint(storage, false);
+	const other = await stageCheckpoint(storage, false);
+	const entered = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const exited = Promise.withResolvers<void>();
+	const record = store.recordPart.bind(store);
+	const bookkeeping = vi
+		.spyOn(store, "recordPart")
+		.mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await resume.promise;
+			try {
+				return await record(...args);
+			} finally {
+				exited.resolve();
+			}
+		});
+	const app = appFor(storage, maxPartBytes, {
+		maxConcurrentTransfers: 1,
+		timeoutMs: 500,
+	});
+	const first = app.request(`${blocked.path}/parts/0`, blocked.upload);
+	try {
+		await entered.promise;
+		expect(
+			(await app.request(`${other.path}/parts/0`, other.upload)).status,
+		).toBe(204);
+		const failure = await Promise.race([first, delay(1500, null)]);
+		expect(failure?.status).toBe(503);
+		resume.resolve();
+		await exited.promise;
+		expect(
+			(await app.request(`${blocked.path}/confirm`, blocked.confirm)).status,
+		).toBe(200);
+	} finally {
+		resume.resolve();
+		await first;
+		await exited.promise;
+		bookkeeping.mockRestore();
+	}
+});
+
 it.each([
 	["fake", "cancel"],
 	["fake", "timeout"],
@@ -128,37 +265,7 @@ it.each([
 	"keeps the %s verification slot until inspect settles after %s",
 	async (backend, interruption) => {
 		const storage = storageFor(backend);
-		const fixture = await seedWorkspaceCheckpointExecution(sql);
-		const auth = headers(await binding(fixture.sessionId), fixture.operationId);
-		const path = `${root}/${fixture.sessionId}/checkpoints/round`;
-		const bytes = Buffer.from("checkpoint part");
-		const setup = appFor(storage);
-		const intent = await setup.request(path, {
-			method: "POST",
-			headers: { ...auth, "Content-Type": "application/json" },
-			body: JSON.stringify({
-				kind: "full",
-				baseSequence: 0,
-				workspaceBytes: bytes.length,
-				parts: [
-					{
-						sizeBytes: bytes.length,
-						sha256: createHash("sha256").update(bytes).digest("hex"),
-					},
-				],
-			}),
-		});
-		expect(intent.status).toBe(200);
-		const write = await setup.request(`${path}/parts/0`, {
-			method: "PUT",
-			headers: {
-				...auth,
-				"Content-Type": "application/octet-stream",
-				"Content-Length": String(bytes.length),
-			},
-			body: bytes,
-		});
-		expect(write.status).toBe(204);
+		const { path, confirm: request } = await stageCheckpoint(storage);
 
 		const timeoutMs = 750;
 		const app = appFor(storage, maxPartBytes, {
@@ -196,7 +303,6 @@ it.each([
 			({ port }) => listening.resolve(port),
 		);
 		const controller = new AbortController();
-		const request = { method: "POST", headers: auth };
 		const first = fetch(
 			`http://127.0.0.1:${await listening.promise}${path}/confirm`,
 			{
@@ -212,12 +318,13 @@ it.each([
 				}),
 			]);
 			if (interruption === "timeout") {
-				await delay(timeoutMs);
-				if (signal) expect(signal.aborted).toBe(true);
+				expect((await first).status).toBe(503);
+			} else {
+				controller.abort();
+				await expect(first).rejects.toMatchObject({ name: "AbortError" });
+				await disconnected.promise;
 			}
-			controller.abort();
-			await expect(first).rejects.toMatchObject({ name: "AbortError" });
-			await disconnected.promise;
+			await serverSettled.promise;
 			for (let attempt = 0; attempt < 2; attempt++)
 				expect((await app.request(`${path}/confirm`, request)).status).toBe(
 					503,
@@ -226,10 +333,17 @@ it.each([
 			expect(signal?.aborted).toBe(true);
 
 			drain.resolve();
-			await serverSettled.promise;
-			const retry = await app.request(`${path}/confirm`, request);
-			expect(retry.status).toBe(200);
-			expect(await retry.json()).toEqual({ outcome: "saved", sequence: 1 });
+			await expect
+				.poll(async () => {
+					const retry = await app.request(`${path}/confirm`, request);
+					if (retry.ok)
+						expect(await retry.json()).toEqual({
+							outcome: "saved",
+							sequence: 1,
+						});
+					return retry.status;
+				})
+				.toBe(200);
 		} finally {
 			controller.abort();
 			drain.resolve();
@@ -451,6 +565,57 @@ it.each(["fake", "s3"] as const)(
 				controller.abort();
 				drain.resolve();
 				delayedDownload.mockRestore();
+			}
+
+			const bounded = appFor(storage, maxPartBytes, {
+				maxConcurrentTransfers: 1,
+				timeoutMs: 750,
+			});
+			const revalidationStarted = Promise.withResolvers<void>();
+			const resumeRevalidation = Promise.withResolvers<void>();
+			const revalidationFinished = Promise.withResolvers<void>();
+			const restore = store.restore.bind(store);
+			const revalidation = vi
+				.spyOn(store, "restore")
+				.mockImplementationOnce(restore)
+				.mockImplementationOnce(async (...args) => {
+					revalidationStarted.resolve();
+					await resumeRevalidation.promise;
+					try {
+						return await restore(...args);
+					} finally {
+						revalidationFinished.resolve();
+					}
+				});
+			const closeStarted = Promise.withResolvers<void>();
+			const closeFinished = Promise.withResolvers<void>();
+			const heldDownload = vi.spyOn(storage, "download").mockResolvedValueOnce(
+				new ReadableStream<Uint8Array>({
+					cancel() {
+						closeStarted.resolve();
+						return closeFinished.promise;
+					},
+				}),
+			);
+			const waiting = bounded.request(path, { headers: restoreAuth });
+			try {
+				await revalidationStarted.promise;
+				await closeStarted.promise;
+				expect(
+					(await bounded.request(path, { headers: restoreAuth })).status,
+				).toBe(503);
+				closeFinished.resolve();
+				expect((await waiting).status).toBe(503);
+				const retry = await bounded.request(path, { headers: restoreAuth });
+				expect(retry.status).toBe(200);
+				expect(Buffer.from(await retry.arrayBuffer()).equals(bytes)).toBe(true);
+			} finally {
+				resumeRevalidation.resolve();
+				closeFinished.resolve();
+				await waiting;
+				await revalidationFinished.promise;
+				heldDownload.mockRestore();
+				revalidation.mockRestore();
 			}
 		}
 		await sql`update platform.outbox_items set status='succeeded', lease_owner=null, lease_expires_at=null where id=${itemId}`;

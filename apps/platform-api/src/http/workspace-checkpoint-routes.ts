@@ -127,25 +127,49 @@ export function registerWorkspaceCheckpointRoutesV1(
 		const part = context.req.param("part");
 		return part && /^(?:0|[1-9]\d{0,3})$/.test(part) ? Number(part) : -1;
 	}
-	function transfer(context: Context) {
+	function transferDeadline(context: Context) {
+		return {
+			expiresAt: new Date(Date.now() + dependencies.timeoutMs).toISOString(),
+			signal: AbortSignal.any([
+				context.req.raw.signal,
+				AbortSignal.timeout(dependencies.timeoutMs),
+			]),
+		};
+	}
+	function acquireTransfer(context: Context, signal: AbortSignal) {
+		signal.throwIfAborted();
 		if (active >= dependencies.maxConcurrentTransfers)
 			return fail(context, "DEPENDENCY_UNAVAILABLE");
 		active++;
 		let released = false;
-		const signal = AbortSignal.any([
-			context.req.raw.signal,
-			AbortSignal.timeout(dependencies.timeoutMs),
-		]);
-		const release = () => {
+		return () => {
 			if (released) return;
 			released = true;
 			active--;
 		};
-		return {
-			expiresAt: new Date(Date.now() + dependencies.timeoutMs).toISOString(),
-			signal,
-			release,
-		};
+	}
+	async function transfer<T>(
+		context: Context,
+		signal: AbortSignal,
+		run: () => Promise<T>,
+	) {
+		const release = acquireTransfer(context, signal);
+		try {
+			return await run();
+		} finally {
+			release();
+		}
+	}
+	async function waitForStore<T>(signal: AbortSignal, run: () => Promise<T>) {
+		signal.throwIfAborted();
+		const aborted = Promise.withResolvers<never>();
+		const interrupt = () => aborted.reject(signal.reason);
+		signal.addEventListener("abort", interrupt, { once: true });
+		try {
+			return await Promise.race([run(), aborted.promise]);
+		} finally {
+			signal.removeEventListener("abort", interrupt);
+		}
 	}
 	app.post(
 		root,
@@ -177,7 +201,10 @@ export function registerWorkspaceCheckpointRoutesV1(
 		scope(async (context) => {
 			const request = access(context, "write");
 			const index = partIndex(context);
-			const part = await store.uploadPart(request, index);
+			const options = transferDeadline(context);
+			const part = await waitForStore(options.signal, () =>
+				store.uploadPart(request, index),
+			);
 			if (!part) return fail(context);
 			const { body } = context.req.raw;
 			if (
@@ -186,9 +213,8 @@ export function registerWorkspaceCheckpointRoutesV1(
 				context.req.header("Content-Length") !== String(part.sizeBytes)
 			)
 				return fail(context, "INVALID_REQUEST");
-			const { release, ...options } = transfer(context);
-			try {
-				const stored = await storage.upload({
+			const stored = await transfer(context, options.signal, () =>
+				storage.upload({
 					...options,
 					objectRef: part.objectRef,
 					body,
@@ -198,48 +224,50 @@ export function registerWorkspaceCheckpointRoutesV1(
 						sizeBytes: part.sizeBytes,
 						sha256: part.sha256,
 					},
-				});
-				if (!(await store.recordPart(request, index, part.objectRef, stored)))
-					return fail(context);
-				return context.body(null, 204);
-			} finally {
-				release();
-			}
+				}),
+			);
+			if (
+				!(await waitForStore(options.signal, () =>
+					store.recordPart(request, index, part.objectRef, stored),
+				))
+			)
+				return fail(context);
+			return context.body(null, 204);
 		}),
 	);
 	app.post(
 		`${root}/confirm`,
 		scope(async (context) => {
 			const request = access(context, "write");
-			const { release, signal } = transfer(context);
-			try {
-				const result = await store.confirm(request, async (parts) => {
-					for (const part of parts) {
-						if (signal.aborted) return false;
-						const actual = await storage
-							.inspect(part.objectRef, part.stored.version, signal)
-							.catch((error: unknown) => {
-								if (signal.aborted) return null;
-								throw error;
-							});
-						if (
-							!actual ||
-							actual.version !== part.stored.version ||
-							actual.etag !== part.stored.etag ||
-							actual.sha256 !== part.sha256 ||
-							actual.sizeBytes !== part.sizeBytes ||
-							actual.mediaType !== mediaType
-						)
-							return false;
-					}
-					return !signal.aborted;
-				});
-				if (!result) return fail(context);
-				if (result.outcome === "incomplete") return fail(context, "CONFLICT");
-				return context.json(result);
-			} finally {
-				release();
-			}
+			const { signal } = transferDeadline(context);
+			const result = await waitForStore(signal, () =>
+				store.confirm(request, (parts) =>
+					transfer(context, signal, async () => {
+						for (const part of parts) {
+							signal.throwIfAborted();
+							const actual = await storage.inspect(
+								part.objectRef,
+								part.stored.version,
+								signal,
+							);
+							if (
+								!actual ||
+								actual.version !== part.stored.version ||
+								actual.etag !== part.stored.etag ||
+								actual.sha256 !== part.sha256 ||
+								actual.sizeBytes !== part.sizeBytes ||
+								actual.mediaType !== mediaType
+							)
+								return false;
+						}
+						signal.throwIfAborted();
+						return true;
+					}),
+				),
+			);
+			if (!result) return fail(context);
+			if (result.outcome === "incomplete") return fail(context, "CONFLICT");
+			return context.json(result);
 		}),
 	);
 	app.get(
@@ -266,10 +294,13 @@ export function registerWorkspaceCheckpointRoutesV1(
 		scope(async (context) => {
 			const request = access(context, "restore");
 			const index = partIndex(context);
-			const restore = await store.restore(request);
+			const options = transferDeadline(context);
+			const restore = await waitForStore(options.signal, () =>
+				store.restore(request),
+			);
 			const part = restore?.chain.flatMap((archive) => archive.parts)[index];
 			if (!part) return fail(context);
-			const { release, ...options } = transfer(context);
+			const release = acquireTransfer(context, options.signal);
 			let download: ReadableStream<Uint8Array> | undefined;
 			try {
 				download = await storage.download({
@@ -279,7 +310,9 @@ export function registerWorkspaceCheckpointRoutesV1(
 					etag: part.stored.etag,
 					expectedMetadata: { mediaType, sizeBytes: part.sizeBytes },
 				});
-				const current = await store.restore(request);
+				const current = await waitForStore(options.signal, () =>
+					store.restore(request),
+				);
 				if (options.signal.aborted || current?.sequence !== restore?.sequence)
 					return fail(context);
 				const reader = download.getReader();
