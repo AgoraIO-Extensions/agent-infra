@@ -16,14 +16,14 @@
 
 1. 从 [issue-status-tracking.md](issue-status-tracking.md) 找到目标 Issue，重新读取完整正文、评论、依赖、关联 PR 和当前 `origin/main`；表格快照不授权实现。
 2. 只接收正文具备 `Problem`、`Scope`、稳定 `AC-N`、`Validation` 和 `Blocked by` 的 Issue。缺失任一项时补充只读交接，不自行发明验收条件。
-3. 刷新 `origin/main`，建立独立 worktree 和分支；冻结本 lane 的 Issue、文件和部署资源所有权。不得覆盖其他 lane 的脏工作树或分支。
+3. 刷新 `origin/main`，建立独立 worktree 和分支；冻结本主会话负责的 Issue、文件和部署资源所有权。不得覆盖其他主会话的脏工作树或分支。
 4. 实现最小直接改动，优先补边界和负向测试；把受控 fixture、focused test、Hosted CI、真实部署/浏览器/外部账号证据分开记录。
 5. 提交 Conventional Commit，创建 PR 时带 Issue 链接、变更边界、验证命令、剩余 blocker 和回滚风险；PR 创建后交给 CI watcher，合并确认后交给 merged-PR cleanup。
 6. 完整开发工作完成即可关闭 development Issue；创建 PR 或部分 slice 不足以证明完整开发范围完成。真实验收 AC 保留原状态，在关闭说明中链接继续持有验收的 owner 与后续票；不得把开发关闭写成验收通过。父 Issue 只有在全部开发子项完成且无自身独立开发缺口时关闭。
 
 ## 并行分派入口
 
-当前 lane、primary Issue/PR、文件 owner 和下一交付点集中维护在
+当前主会话、primary Issue/PR、文件 owner 和下一交付点集中维护在
 [状态跟进的分派表](issue-status-tracking.md#当前分派与文件所有权)。该表带采集窗口；认领前回读
 GitHub、当前 branch/worktree 和最新 main，再完成两次交叉确认：
 
@@ -45,7 +45,7 @@ GitHub、当前 branch/worktree 和最新 main，再完成两次交叉确认：
 已接收。原 owner 未实际接收时，按明确交接重新分派并通知对方，避免双方互等。
 父 Issue 拆分出独立开发子项时，子项必须有自己的 primary Issue、来源标签和 PR 关闭引用；子项合入只关闭子项，父票的真实验收和剩余范围继续跟踪。子项合入不能代替父票的真实验收。
 
-每条 lane 独占已声明文件。缺失内部接口若已在 Issue Scope 中授权，属于待实现内容；只有实际
+每个主会话独占已声明文件。缺失内部接口若已在 Issue Scope 中授权，属于待实现内容；只有实际
 产品/架构冲突或外部输入缺失才记录 blocker，不将缺失代码本身当作外部审批门禁。
 
 ## 分派与状态更新规则
@@ -55,7 +55,7 @@ GitHub、当前 branch/worktree 和最新 main，再完成两次交叉确认：
 - `needs-triage` 先由协调者补齐问题、范围、验证和 blocker；不得直接认领。
 - `ready-for-human` 按 [Triage Labels](triage-labels.md) 仅作人工处理/验证标记；真实部署、浏览器、外部账号与人工决策按各票签收要求取证，代码测试不代替。
 - 同一文件、同一部署单元或同一 Issue 只能有一个写 owner；依赖关系写回 Issue 或 PR，不在状态表里推测。
-- 每次状态更新必须带采集窗口、证据链接、准确的 head/merge/PR 状态和未完成 AC；业务待办与本次治理票分别计数。已结束的 lane 移入交付记录，当前分派表只保留实际责任。
+- 每次状态更新必须带采集窗口、证据链接、准确的 head/merge/PR 状态和未完成 AC；业务待办与本次治理票分别计数。已结束的负责项移入交付记录，当前分派表只保留实际责任。
 
 ## 权威来源
 
@@ -82,5 +82,5 @@ GitHub、当前 branch/worktree 和最新 main，再完成两次交叉确认：
 [工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接) 写交接评论。
 优先级按实际开发顺序设置，标签不替代依赖和权限判断。
 
-共享环境排队时，负责 lane 在依赖该环境的 AC 记录候选 SHA、运行链接和可继续执行的条件，
-继续推进本 MAP 的其余子 Issue。验收采用该 lane 的独立业务回执。
+共享环境排队时，负责的主会话在依赖该环境的 AC 记录候选 SHA、运行链接和可继续执行的条件，
+继续推进本地图的其余子 Issue。验收采用该主会话发起的独立业务回执。

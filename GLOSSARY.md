@@ -22,4 +22,8 @@
 
 **Release Candidate** 记录待发布的源码、镜像 digest、目标和门禁回执。**Release Queue** 按目标串行处理环境写入。
 
-**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 由负责 AC 的 lane 在已部署版本上发起，使用该次业务验收回执签收。
+**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 由负责 AC 的主会话在已部署版本上发起，使用该次业务验收回执签收。
+
+**主会话** 是由人发起、负责推进 Issue 或地图的 Codex 会话，按 [deliver](.agents/skills/deliver/SKILL.md) 派出实现、评审、发布和验收 Agent。工作会话不称为 lane；lane 只指部署环境，例如生产 lane、预览 lane。
+
+**地图** 是带 `wayfinder:map` 标签、子项为 GitHub sub-issue 的 Issue。子项分为**决策票**（正文没有 `AC-N`，解决一个待定问题）和**交付票**（正文有 `AC-N`，交付并验收一项改动）。
