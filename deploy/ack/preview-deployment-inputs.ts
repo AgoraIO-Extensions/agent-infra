@@ -37,7 +37,7 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: st
 
 // Read Git blobs from one commit. Resolve aliases only inside the same delivery subtree.
 // Neither the checkout nor Git metadata are included in the slot's input.
-export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1"): Buffer {
+export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1", acceptance?: Record<string, unknown>): Buffer {
 	const paths = slotPaths(previewSlot(slot));
 	check(/^[a-f0-9]{40}$/u.test(commit));
 	const git = (...args: string[]) => run("git", ["-C", repo, ...args], process.env);
@@ -70,7 +70,29 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(size <= maxBytes / 2);
 		files[path] = bytes.toString("base64");
 	}
-	const packed = gzipSync(JSON.stringify(files));
+	if (slot === "p1" && acceptance) {
+		for (const [key, path] of Object.entries({
+			"oidc-acceptance.json": "environments/p1/oidc-acceptance.json",
+			"task-acceptance.json": ".secrets/p1/material/task-acceptance.json",
+		})) {
+			if (!Object.hasOwn(acceptance, key)) continue;
+			check(!Object.keys(files).some(file => file.startsWith(path + "/") || path.startsWith(file + "/")));
+			const bytes = decode(acceptance[key]);
+			check(bytes.length <= maxBytes / 2);
+			size += bytes.length - Buffer.byteLength(files[path] ?? "", "base64");
+			try {
+				const input: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+				check(input && typeof input === "object" && !Array.isArray(input));
+			} catch {
+				throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
+			}
+			files[path] = bytes.toString("base64");
+		}
+		check(size <= maxBytes / 2);
+	}
+	const json = JSON.stringify(files);
+	check(Buffer.byteLength(json) <= maxBytes);
+	const packed = gzipSync(json);
 	check(packed.length < 1024 * 1024 - 1024);
 	return packed;
 }
@@ -137,7 +159,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const repo = join(work, "repo");
 		run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
 		check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
-		const bytes = packInputs(repo, commit, slot);
+		const bytes = packInputs(repo, commit, slot, inputs.command === "accept" ? source : undefined);
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
 		const bind = { ...id, slot, commit, sha256: sha(bytes) };
