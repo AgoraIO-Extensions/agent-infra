@@ -174,6 +174,9 @@ const idempotencyHeader = z.strictObject({
 const optionalIdempotencyHeader = z.strictObject({
 	"Idempotency-Key": IdempotencyKeyV1Schema.optional(),
 });
+const conversationTitleSecurity: Record<string, never[]>[] = [
+	{ PlatformSession: [] },
+];
 const personalCredentialSecurity: Record<string, never[]>[] = [
 	{ PlatformSession: [] },
 ];
@@ -1703,6 +1706,7 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 	"/api/v1/conversations/{conversationId}/title": {
 		put: {
 			operationId: "renameConversation",
+			security: conversationTitleSecurity,
 			description: "Rename the current user's Web conversation",
 			requestParams: { path: conversationPath },
 			requestBody: requiredJsonRequestBody(ConversationTitleV1Schema),

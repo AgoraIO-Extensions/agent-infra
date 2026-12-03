@@ -15,7 +15,7 @@ export type ConversationHistoryPage = ListConversationsResponse;
 export async function loadConversationHistoryPage({
 	agentId,
 	cursor = null,
-	includeReadOnly = false,
+	includeReadOnly,
 	signal,
 	client,
 }: {
@@ -37,7 +37,7 @@ export async function loadConversationHistoryPage({
 			path: { agentId },
 			query: {
 				limit: 50,
-				includeReadOnly,
+				...(includeReadOnly === undefined ? {} : { includeReadOnly }),
 				...(cursor === null ? {} : { cursor }),
 			},
 			signal,

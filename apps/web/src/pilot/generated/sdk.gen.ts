@@ -275,6 +275,11 @@ export const streamAgentTaskEvents = <ThrowOnError extends boolean = false>(opti
  * Rename the current user's Web conversation
  */
 export const renameConversation = <ThrowOnError extends boolean = false>(options: Options<RenameConversationData, ThrowOnError>): RequestResult<RenameConversationResponses, RenameConversationErrors, ThrowOnError> => (options.client ?? client).put<RenameConversationResponses, RenameConversationErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-platform-session',
+            type: 'apiKey'
+        }],
     url: '/api/v1/conversations/{conversationId}/title',
     ...options,
     headers: {

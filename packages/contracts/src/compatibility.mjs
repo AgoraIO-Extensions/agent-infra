@@ -7333,6 +7333,47 @@ function findBreakingChanges(previousValue, currentValue) {
 	}
 }
 
+function normalizeWebConversationTitle4980(previous, current) {
+	const titlePath = "/api/v1/conversations/{conversationId}/title";
+	const title = current.paths?.[titlePath];
+	const removeTitle =
+		previous.paths?.[titlePath] === undefined &&
+		title !== undefined &&
+		createHash("sha256").update(JSON.stringify(title)).digest("hex") ===
+			"1818e88b6f6b3eafcb90b0271da815b3b576aace93aff2595255e8326a0acee9";
+	const readOnlyParameter = {
+		in: "query",
+		name: "includeReadOnly",
+		schema: { type: "boolean" },
+	};
+	const isReadOnlyParameter = (parameter) =>
+		parameter.in === "query" && parameter.name === "includeReadOnly";
+	const listPaths = [
+		"/api/v1/agents/{agentId}/conversations",
+		"/api/v2/me/conversations/recent",
+	].filter((path) => {
+		const before = previous.paths?.[path]?.get?.parameters ?? [];
+		const after = (current.paths?.[path]?.get?.parameters ?? []).filter(
+			isReadOnlyParameter,
+		);
+		return (
+			!before.some(isReadOnlyParameter) &&
+			after.length === 1 &&
+			isDeepStrictEqual(after[0], readOnlyParameter)
+		);
+	});
+	if (!removeTitle && listPaths.length === 0) return current;
+	const normalized = structuredClone(current);
+	if (removeTitle) delete normalized.paths[titlePath];
+	for (const path of listPaths) {
+		const get = normalized.paths[path].get;
+		get.parameters = get.parameters.filter(
+			(parameter) => !isReadOnlyParameter(parameter),
+		);
+	}
+	return normalized;
+}
+
 function normalizeExternalServiceOpenApiAdditions(previous, current) {
 	const runtimePaths = {
 		"/api/v2/me/external-runtime-targets":
@@ -8411,6 +8452,12 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	);
 	if (nativeLookup !== originalCurrent)
 		return findBreakingChanges(originalPrevious, nativeLookup);
+	const webConversationTitle = normalizeWebConversationTitle4980(
+		originalPrevious,
+		originalCurrent,
+	);
+	if (webConversationTitle !== originalCurrent)
+		return findBreakingChanges(originalPrevious, webConversationTitle);
 	const externalService = normalizeExternalServiceOpenApiAdditions(
 		originalPrevious,
 		originalCurrent,

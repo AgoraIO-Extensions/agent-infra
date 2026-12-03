@@ -15126,7 +15126,12 @@
             },
             "description": "Dependency is temporarily unavailable"
           }
-        }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ]
       }
     },
     "/api/v1/conversations/{conversationId}/withdrawals": {

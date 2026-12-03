@@ -27,7 +27,7 @@ export const recentPersonalConversationsPageLimit = 50;
 /** Identity, Web channel and global ordering are resolved by the producer. */
 export async function loadRecentPersonalConversationsPage({
 	cursor = null,
-	includeReadOnly = false,
+	includeReadOnly,
 	signal,
 	client,
 	limit = recentPersonalConversationsPageLimit,
@@ -51,7 +51,11 @@ export async function loadRecentPersonalConversationsPage({
 	try {
 		const result = await listRecentPersonalConversationsV2({
 			client,
-			query: { limit, includeReadOnly, ...(cursor === null ? {} : { cursor }) },
+			query: {
+				limit,
+				...(includeReadOnly === undefined ? {} : { includeReadOnly }),
+				...(cursor === null ? {} : { cursor }),
+			},
 			signal,
 			responseStyle: "fields",
 			throwOnError: false,
