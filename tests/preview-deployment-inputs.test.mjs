@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	packInputs,
@@ -21,6 +22,10 @@ import {
 } from "../deploy/ack/preview-deployment-inputs.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
+const b64 = (value) => Buffer.from(value).toString("base64");
+const cli = fileURLToPath(
+	new URL("../deploy/ack/preview-deployment-inputs.ts", import.meta.url),
+);
 function inputs(t, slots = ["p1"]) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-package-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -61,9 +66,9 @@ function inputs(t, slots = ["p1"]) {
 	return { dir, file, commit };
 }
 
-test("publisher and consumer use the selected p2 inputs, binding and control Secret", (t) => {
-	const { dir, commit } = inputs(t, ["p1", "p2"]);
-	const sha = commit();
+function publisher(t, slot, command) {
+	const fixture = inputs(t, ["p1", "p2"]);
+	const { dir } = fixture;
 	const bin = join(dir, "fake-bin");
 	mkdirSync(bin);
 	const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
@@ -90,18 +95,21 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 		},
 		data,
 	});
-	const b64 = (str) => Buffer.from(str).toString("base64");
-	writeFileSync(
-		join(dir, "source.json"),
-		JSON.stringify(
-			obj("p2-input-source", {
-				"helm-repository": b64(remote),
-				"helm-deploy-key": b64("fixture"),
-				"known-hosts": b64("fixture"),
-			}),
-		),
-	);
-	writeFileSync(secretFile, JSON.stringify(obj("p2-deploy-input", {})));
+	const sourceFile = join(dir, "source.json");
+	const writeSource = (extra = {}) =>
+		writeFileSync(
+			sourceFile,
+			JSON.stringify(
+				obj(`${slot}-input-source`, {
+					"helm-repository": b64(remote),
+					"helm-deploy-key": b64("fixture"),
+					"known-hosts": b64("fixture"),
+					...extra,
+				}),
+			),
+		);
+	writeSource();
+	writeFileSync(secretFile, JSON.stringify(obj(`${slot}-deploy-input`, {})));
 	writeFileSync(
 		join(bin, "kubectl"),
 		"#!" +
@@ -110,21 +118,20 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 			`
 		const fs=require("node:fs"),args=process.argv.slice(2), target=${JSON.stringify(secretFile)};
 		if(args.includes("patch")){
-			if(!args.includes("p2-deploy-input"))process.exit(1);
+			if(!args.includes(${JSON.stringify(`${slot}-deploy-input`)}))process.exit(1);
 			const patch=args[args.indexOf("--patch-file")+1],s=fs.lstatSync(patch);
 			if(!s.isFile()||(s.mode&0o777)!==0o600)process.exit(1);
 			const v=JSON.parse(fs.readFileSync(patch)),t=JSON.parse(fs.readFileSync(target));
 			if(v.metadata.resourceVersion!==t.metadata.resourceVersion)process.exit(1);
-			t.data=v.data;fs.writeFileSync(target,JSON.stringify(t));console.log("secret/p2-deploy-input");
-		}else{process.stdout.write(fs.readFileSync(args.includes("p2-input-source")?${JSON.stringify(join(dir, "source.json"))}:target));}
+			t.data=v.data;fs.writeFileSync(target,JSON.stringify(t));console.log("secret");
+		}else if(args.includes(${JSON.stringify(`${slot}-input-source`)})){process.stdout.write(fs.readFileSync(${JSON.stringify(sourceFile)}));}
+		else if(args.includes(${JSON.stringify(`${slot}-deploy-input`)})){process.stdout.write(fs.readFileSync(target));}
+		else process.exit(1);
 	`,
 		{ mode: 0o700 },
 	);
 	const event = join(dir, "event.json");
-	writeFileSync(
-		event,
-		JSON.stringify({ inputs: { command: "deploy", slot: "p2" } }),
-	);
+	writeFileSync(event, JSON.stringify({ inputs: { command, slot } }));
 	const env = {
 		PATH: bin + ":" + process.env.PATH,
 		RUNNER_TEMP: dir,
@@ -139,6 +146,17 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 		GITHUB_RUN_ATTEMPT: "2",
 		KUBERNETES_OIDC_AUDIENCE: "test",
 	};
+	return { ...fixture, env, event, secretFile, writeSource };
+}
+
+test("publisher and consumer use the selected p2 inputs, binding and control Secret", (t) => {
+	const { dir, commit, env, event, secretFile, writeSource } = publisher(
+		t,
+		"p2",
+		"deploy",
+	);
+	const sha = commit();
+	writeSource({ "task-acceptance.json": "p2-must-ignore-this" });
 	assert.equal(publishInputs(env), sha);
 	const saved = readFileSync(secretFile);
 	const target = JSON.parse(saved);
@@ -197,6 +215,147 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 		/PREVIEW_SLOT_INVALID/u,
 	);
 	assert.deepEqual(readFileSync(secretFile), saved);
+});
+
+test("#5013 official p1 accept binds both Secret inputs and preserves Git fallback", (t) => {
+	const { dir, file, commit, env, event, secretFile, writeSource } = publisher(
+		t,
+		"p1",
+		"accept",
+	);
+	const oidcKey = "oidc-acceptance.json";
+	const taskKey = "task-acceptance.json";
+	const oidcPath = `environments/p1/${oidcKey}`;
+	const taskPath = `.secrets/p1/material/${taskKey}`;
+	const gitTask = JSON.stringify({ fixture: "git-task" });
+	const oidc = JSON.stringify({ fixture: "secret-oidc" });
+	const task = JSON.stringify({ fixture: "secret-task" });
+	writeFileSync(file(taskPath), gitTask);
+	const source = commit();
+	const gitFiles = JSON.parse(gunzipSync(packInputs(dir, source)));
+	writeSource({
+		[oidcKey]: b64(oidc),
+		[taskKey]: b64(task),
+		"environments/p1/lane.json": b64("must-not-override-lane"),
+	});
+	const cli = fileURLToPath(
+		new URL("../deploy/ack/preview-deployment-inputs.ts", import.meta.url),
+	);
+	const output = join(dir, "github-output");
+	assert.equal(
+		execFileSync(process.execPath, [cli], {
+			env: { ...env, GITHUB_OUTPUT: output },
+			encoding: "utf8",
+		}),
+		"",
+	);
+	assert.equal(
+		readFileSync(output, "utf8"),
+		`private_sha=${source}
+`,
+	);
+	const saved = readFileSync(secretFile);
+	const target = JSON.parse(saved);
+	const packed = Buffer.from(target.data["inputs.gz"], "base64");
+	assert.deepEqual(
+		JSON.parse(Buffer.from(target.data["binding.json"], "base64")),
+		{
+			run: env.GITHUB_RUN_ID,
+			attempt: env.GITHUB_RUN_ATTEMPT,
+			slot: "p1",
+			commit: source,
+			sha256: createHash("sha256").update(packed).digest("hex"),
+		},
+	);
+	assert.deepEqual(JSON.parse(gunzipSync(packed)), {
+		...gitFiles,
+		[oidcPath]: b64(oidc),
+		[taskPath]: b64(task),
+	});
+	const unpack = (path, runEnv) => {
+		const work = join(dir, path);
+		mkdirSync(work);
+		return readInputs(work, "fake", source, runEnv);
+	};
+	const root = unpack("accept", env);
+	assert.equal(readFileSync(join(root, oidcPath), "utf8"), oidc);
+	assert.equal(readFileSync(join(root, taskPath), "utf8"), task);
+	assert.throws(
+		() => unpack("wrong-attempt", { ...env, GITHUB_RUN_ATTEMPT: "3" }),
+		/PREVIEW_DEPLOY_INPUT_INVALID/u,
+	);
+	assert.deepEqual(readFileSync(secretFile), saved);
+
+	writeSource({ [oidcKey]: b64(oidc) });
+	const fallbackEnv = { ...env, GITHUB_RUN_ID: "43" };
+	assert.equal(publishInputs(fallbackEnv), source);
+	const fallback = unpack("fallback", fallbackEnv);
+	assert.equal(readFileSync(join(fallback, oidcPath), "utf8"), oidc);
+	assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
+
+	writeSource({ [oidcKey]: "not-base64!" });
+	writeFileSync(
+		event,
+		JSON.stringify({ inputs: { command: "deploy", slot: "p1" } }),
+	);
+	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
+	assert.equal(publishInputs(deployEnv), source);
+	const deploy = unpack("deploy", deployEnv);
+	assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
+	assert.equal(existsSync(join(deploy, oidcPath)), false);
+});
+
+test("#5013 invalid or oversized p1 accept material is never published or logged", (t) => {
+	const { dir, file, commit, env, secretFile, writeSource } = publisher(
+		t,
+		"p1",
+		"accept",
+	);
+	const marker = "synthetic-private-marker";
+	writeFileSync(file(".secrets/p1/material/example"), randomBytes(600 * 1024));
+	commit();
+	const previous = readFileSync(secretFile);
+	const output = join(dir, "github-output");
+	for (const extra of [
+		{ "oidc-acceptance.json": `!${marker}` },
+		{ "task-acceptance.json": b64(`{"${marker}"`) },
+		{ "task-acceptance.json": b64("[]") },
+		{ "oidc-acceptance.json": b64(Buffer.from([0xff])) },
+		{
+			"task-acceptance.json": b64(
+				JSON.stringify({
+					fixture: marker.repeat(300 * 1024),
+				}),
+			),
+		},
+		{
+			"task-acceptance.json": b64(
+				JSON.stringify({
+					fixture: b64(randomBytes(490 * 1024)),
+				}),
+			),
+		},
+	]) {
+		writeSource(extra);
+		const result = spawnSync(process.execPath, [cli], {
+			env: { ...env, GITHUB_OUTPUT: output },
+			encoding: "utf8",
+		});
+		assert.deepEqual(
+			[result.status, result.stdout, result.stderr],
+			[1, "", "PREVIEW_INPUT_PUBLICATION_FAILED\n"],
+		);
+		assert.equal(existsSync(output), false);
+		assert.deepEqual(readFileSync(secretFile), previous);
+	}
+
+	const conflicting = file("environments/p1/oidc-acceptance.json/existing");
+	mkdirSync(dirname(conflicting), { recursive: true });
+	writeFileSync(conflicting, "preexisting Git material");
+	commit();
+	writeSource({ "oidc-acceptance.json": b64("{}") });
+	assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/u);
+	assert.deepEqual(readFileSync(secretFile), previous);
 });
 
 test("the consumer receives only p1 files from the bound commit, including schema and in-slot aliases", (t) => {
