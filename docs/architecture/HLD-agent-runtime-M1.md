@@ -199,7 +199,7 @@ ingress 只放行 Worker，且只在已证执行 NetworkPolicy 的运行形态�
 
 **kubelet 探针与 Worker 验证分离。** Adapter 的 `readinessProbe.httpGet` 使用 HTTP；`hasDriftedPodSpec`（[Pod drift 校验](../../apps/platform-worker/src/kubernetes-runtime-pod-validation.ts)）按 HTTP 比较 scheme、原 path/port 与禁止覆盖项；部署注入的固定 placement 属于期望规格，其他来源的调度字段仍按漂移处理；现存对象的逐 Agent 采用与保留态见 [工程 Spec §10.1“运行形态与调度”](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。该探针只判断容器可用性，不携带 service token 或 Grant；promotion 和 Runtime 调用仍须经过 Worker 的精确 origin 与 signed readiness。
 
-**业务 Session Sandbox。** Agent 级上述现状不能证明平台会话已按独立 Sandbox 路由。Session 的分配、Service、原 PVC、resourceFence 与真实 UID/version 继续以 [Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#1011-session-owned-sandbox-权威与资源绑定) 为准；六类必需资源（#1466 增加该 Sandbox 专属 Secret）及可选 StatefulSet 的澄清归 #1322。Worker 只消费该分配已有 Service 的实际 DNS/端口 `http://<sandbox Service>.NS.svc:P` 与原 Session/Sandbox/代次绑定，不套用 Agent 级 `N`/`N-probe`，不新增 Sandbox probe Service，不让两个 Session 共享后端。缺少有效分配时拒绝该路由，不能回退到 Agent 级 Service。
+**业务 Session Sandbox。** Agent 级上述现状不能证明平台会话已按独立 Sandbox 路由。Session 的分配、Service、存储形态、resourceFence、逐资源 UID/version 与可选 StatefulSet 以 [Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#1011-session-owned-sandbox-权威与资源绑定) 为准。Worker 只消费该分配已有 Service 的实际 DNS/端口 `http://<sandbox Service>.NS.svc:P` 与原 Session/Sandbox/代次绑定，不套用 Agent 级 `N`/`N-probe`，不新增 Sandbox probe Service，不让两个 Session 共享后端。缺少有效分配时拒绝该路由，不能回退到 Agent 级 Service。
 
 ### 4.2 Browser Capability
 
@@ -445,14 +445,29 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 | Conversation、Message | Platform DB | Web/API/Channel 只使用平台 ID，绑定服务端解析的提交主体与类型 |
 | Execution、回答版本、API 等待顺序/期限及调度状态 | Platform DB | API task 对应一个 Execution，等待不占原生 Turn，重试不重复创建或改绑 |
 | 规范化事件与 SSE 游标、平台执行审计 | Platform DB | 事件与必要审计可靠保存后确认/推送，受控正文不进入审计或遥测 |
-| 模型/工具原操作与未确认事实 | 执行侧持久记录 | RuntimeHost/Driver 在现有 PVC 持久层记录意图与结果，按原操作向平台确认；不成为第二套平台任务或审计查询权威 |
+| 模型/工具原操作与未确认事实 | 执行侧持久记录 | RuntimeHost/Driver 在会话的执行侧存储记录意图与结果，按原操作向平台确认；不成为第二套平台任务或审计查询权威 |
 | Eval 数据集、实验、评分与反馈 | Platform DB/受控对象存储 | 用途授权、版本和内容读取由 Platform 负责，Runtime 只处理获准任务 |
 | RuntimeHost Session 引用 | Platform DB 的 Client Adapter 内部存储 | 保存不透明、不可猜测且不能作为授权依据的 Host Session Ref 和单调递增的 `sessionGeneration`，调用方不能解释或覆盖该引用 |
-| Host Session 到原生 Session 的映射 | Sandbox PVC 上的 RuntimeHost 状态 | 保存 Host Session Ref 与 `agentId`、`conversationId`、Sandbox、`sessionGeneration` 及原生 Session ID 的绑定；只有对应 Driver 解释原生 Session ID |
-| Runtime 工作区和原生 Session 数据 | 所属 Sandbox PVC | Runtime 自己解释，平台不读取内容 |
+| Host Session 到原生 Session 的映射 | 会话工作区中的 RuntimeHost 状态 | 保存 Host Session Ref 与 `agentId`、`conversationId`、Sandbox、`sessionGeneration` 及原生 Session ID 的绑定；只有对应 Driver 解释原生 Session ID |
+| Runtime 工作文件、个人记忆、Harness 原生状态和附件副本 | 会话工作区 | Runtime 解释归档内容，平台文件数据面负责绑定和传输 |
 | Skill、Skill Version、发布/审核/安装/绑定/同步状态 | Platform DB | 版本与关系是唯一业务权威；Agent Version 固定具体 Skill Version，不静默升级 |
 | Skill ZIP、manifest、digest/signature | 版本化 S3 兼容对象存储 | 对象不可变；Worker 只消费不可变对象版本和受控摘要 |
 | Agent project 的 Skill materialization | Worker 管理的固定 generation | 按工程 Spec §11.6 只读装配到 Sandbox，Runtime 按需读取，平台不以工作区文件反推业务授权 |
+
+按检查点保存的会话在 Pod 本地卷运行。归档包含会话工作文件、个人记忆、附件副本、Harness
+原生状态（`runtime/paseo/state`、`runtime/paseo/home`、`runtime/paseo/config` 中的会话状态）
+及 RuntimeHost/Driver 的 Host-to-native 映射、执行请求、已见 fence、事件日志与确认记录。
+运行期执行侧记录携带原操作所需的检查点序号，随该轮检查点保存。PVC 形态的相同状态继续
+直接保存在所属会话原 PVC。
+
+归档使用固定数据范围，只纳入非敏感的 Harness 配置。依赖与构建缓存、临时文件、socket、
+过程凭据、受保护的客户端存储和授权证明均不归档。受保护目录不得位于可归档路径，归档与
+恢复不通过链接读取或覆盖这些目录或其他挂载。Connection 原始凭据、安装 token、PAT 和
+Grant 均不随检查点复制。恢复执行时只按
+[工程 Spec §13.5.3](SPEC-agent-infra-M1-engineering-architecture.md#1353-secretref权威与交付边界)
+重新核对当前安装、受保护交付与原调用授权，并遵循
+[Connection PRD §8](../prd/PRD-connection-M1.md#8-凭证与隔离) 和
+[Connection HLD §5–§6](HLD-connection-M1.md#5-身份与-oauth)。恢复证据不能授予新的工具调用。
 
 Session/Sandbox 的标识、分配、资源和授权权威统一遵循
 [工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#1011-session-owned-sandbox-权威与资源绑定)。
@@ -461,7 +476,7 @@ Platform Session 使用 Conversation 的稳定 ID；Host Session Ref 与 Native 
 Driver 只能使用该 Sandbox 的进程、HOME/cwd、工作区和受保护客户端，不能按 Agent 选择共享实例。
 Runtime 事件与 Platform 写入绑定同一归属，原 fence、持久事务及 ACK 不因增加 Sandbox 而旁路。
 
-一个 Platform Conversation 最多映射一个当前 RuntimeHost Session Ref。创建 Conversation 时，Platform DB 原子初始化 `sessionGeneration = 1` 和“Host Session 未创建”状态；RuntimeHost 创建或恢复 Session 时在所属 Sandbox PVC 中维护该引用及其绑定，worker 只持久化和回传不透明引用。每次调用必须先验证服务身份，以及按工程 Spec §9.3 区分业务执行或平台控制用途的当前 Grant；Host 再校验引用保存的 `agentId`、`conversationId` 和 `sessionGeneration` 与 Grant 及请求完全一致，并校验 Execution 相关请求中的 `executionId` 与 Grant 和持久化请求记录一致。Host Session Ref 泄露、错配或跨 Conversation 重放都不能获得访问权。首个及后续 outbox 在创建时保存当前代次。Web/API、Channel、自定义镜像和 Connection 请求都不能提交或覆盖 Host Session Ref、原生 Session ID 或代次。
+一个 Platform Conversation 最多映射一个当前 RuntimeHost Session Ref。创建 Conversation 时，Platform DB 原子初始化 `sessionGeneration = 1` 和“Host Session 未创建”状态；RuntimeHost 创建或恢复 Session 时在所属会话工作区中维护该引用及其绑定，worker 只持久化和回传不透明引用。每次调用必须先验证服务身份，以及按工程 Spec §9.3 区分业务执行或平台控制用途的当前 Grant；Host 再校验引用保存的 `agentId`、`conversationId` 和 `sessionGeneration` 与 Grant 及请求完全一致，并校验 Execution 相关请求中的 `executionId` 与 Grant 和持久化请求记录一致。Host Session Ref 泄露、错配或跨 Conversation 重放都不能获得访问权。首个及后续 outbox 在创建时保存当前代次。Web/API、Channel、自定义镜像和 Connection 请求都不能提交或覆盖 Host Session Ref、原生 Session ID 或代次。
 
 API 默认新建提交主体在目标 Agent 下的 Conversation；显式续接须匹配同主体、同 Agent 及渠道边界。主体类型与稳定 ID 由服务端解析，应用不映射成其自然人责任人。任务输入、已有输出、结果、附件及审计查询使用各自的当前权限，Owner/责任人角色不授予其他主体的任务访问或取消权。
 
@@ -471,7 +486,7 @@ API 默认新建提交主体在目标 Agent 下的 Conversation；显式续接�
 
 ### 7.1 Session 生命周期
 
-1. 对托管目标，首个实际投递的 Execution 由 RuntimeHost Driver 创建 Runtime Session；尚在平台等待的任务不提前创建原生 Session。RuntimeHost 在所属 Sandbox PVC 中持久化 Host Session Ref 到原生 Session 的映射，worker 侧 Client Adapter 只保存 Conversation 到不透明 Host Session Ref 的映射。
+1. 对托管目标，首个实际投递的 Execution 由 RuntimeHost Driver 创建 Runtime Session；尚在平台等待的任务不提前创建原生 Session。RuntimeHost 按 §6 持久化 Host Session Ref 到原生 Session 的映射，worker 侧 Client Adapter 只保存 Conversation 到不透明 Host Session Ref 的映射。
 2. 后续 Execution 必须恢复同一个 Session，不能以新 Session 代替恢复。
 3. Conversation 关闭或 Agent 停用时，按工程 Spec §10.1.1 拒绝新业务并停止/核实原执行；确认无剩余副作用后关闭原生 Session 和回收对应计算资源，保留原持久映射与历史。M1 不向用户提供删除 Conversation。
 
@@ -501,8 +516,16 @@ Host 将该视图中的 Agent 自有 Skill 作为独立只读来源加入当前�
 - Generic ACP 使用未修改的原生 Runtime。原 Session 映射、已确认请求结果和首次转发前持久化的事件日志按 §§8.1–8.2 恢复；原生 `session/prompt` 的最终响应先持久化，才能发布对应终态。原生进程退出或最终响应丢失且没有可靠结果证据时，原 Turn 保持 `unknown`，不把进程退出、`cancel` 通知发送成功或 `loadSession` 成功推断为原任务完成、失败或取消。后续查询和同请求重放不重发 prompt，未知 Turn 仍占用该 Conversation 的活跃位置；只有取得可靠终态证据才能接受下一 Turn。用户可以明确新建 Conversation，平台不自动替换 Session；渠道 `/new` 建立的新轮仍按工程 Spec §14.2.2 保留未解除的前驱停止条件，不能借新引用绕过原执行 unknown。单次结果未知不等于 Session 无法恢复，不因此执行代次隔离；只有实际 Session 或持久状态恢复失败才进入本节的隔离流程。该边界不要求维护原生源码 fork 或增加专用协议扩展；Conformance 必须同时证明已确认终态、事件和游标可恢复，以及不确定窗口不会被伪造为确定结果。
 - `platform-worker` 重启后从 Platform DB 恢复 Execution、outbox 和不透明 Host Session Ref；未开始的 API 任务保留原顺序与等待期限，按当前授权继续调度。运行中任务沿原 Execution/Session 查询，不能因进程重启生成新任务。
 - 标准模板运行中 Execution 的 Key 用途、引用与版本从原受理记录恢复；Worker 在当前业务 Grant 与原执行一致时重交同一版本，Host 只恢复该执行的内存传输能力。Key 替换不改变旧执行；旧密文已被错误回收、原供应方授权版本无法取得、Key 用途不符或原授权不能确认时拒绝模型转发，不用 Pod 静态 Key、当前个人 Key 或 Agent 默认 Key 补位。历史事件与无正文控制查询仍按原执行权限读取。
-- Worker 的 Runtime 调用、Adapter 恢复查询、规范化事件和 Execution 状态写入必须携带 outbox 保存的 `sessionGeneration` 与当前 Execution `deliveryFence`；补充指令和 stop 调用还分别携带自身的 `messageId` fence 或 `stopRequestId` fence。Platform DB 对规范化事件按 8.2 的重复事件优先规则处理，仅允许当前 Conversation 代次和相应 fence 产生新事件或状态写；Agent Service、Runtime Host 或 Bridge 在所属 Sandbox PVC 中按 Session 和投递标识持久化已见的最高 token，并拒绝更低 token 的迟到调用。
-- Sandbox Pod 重启后仅复用该 Sandbox 的原 PVC；Pod 就绪后，RuntimeHost 必须使用已保存的 Host-to-native Session 映射恢复原 Session，并查询未完成 Turn 状态。
+- Worker 的 Runtime 调用、Adapter 恢复查询、规范化事件和 Execution 状态写入必须携带 outbox 保存的 `sessionGeneration` 与当前 Execution `deliveryFence`；补充指令和 stop 调用还分别携带自身的 `messageId` fence 或 `stopRequestId` fence。Platform DB 对规范化事件按 8.2 的重复事件优先规则处理，仅允许当前 Conversation 代次和相应 fence 产生新事件或状态写；Agent Service、Runtime Host 或 Bridge 在 §6 定义的执行侧存储中按 Session 和投递标识持久化已见的最高 token，并拒绝更低 token 的迟到调用。
+- Sandbox Pod 重建按 [工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)
+  使用原存储形态。Host 从恢复的数据核对并使用原 Host-to-native Session 映射，再查询原未完成
+  Turn。检查点形态的 Host 报告本次恢复的序号；核实时以 Platform DB 持久的原 Execution 序号
+  为比较基准，并核对原操作身份、请求摘要和执行 fence。序号早于原已投递执行所需序号，或
+  恢复记录缺少原操作证据时，报告证据缺失，沿下面的 `unknown` 和有界恢复预算收敛，超时以
+  `RUNTIME_RECOVERY_TIMEOUT` 失败，不重放原操作。不得以序号落后或证据缺失证明未提交、
+  可靠终态或原生 Session 拒绝恢复。序号覆盖原执行时，也须由原映射、原操作的持久日志及
+  终态证明确认实际结果；轮末检查点已确认但终态尚未送达时，沿原操作补读。
+  无法核实原映射或剩余副作用时，继续按本节适用的会话隔离、停止和占用规则处理。
 - 首次安装供应随原 Host 绑定失效；会话授权入口仍按
   [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth) 保留，安装命令与
   已发送的不明结果沿[工程 Spec §13.5.7](SPEC-agent-infra-M1-engineering-architecture.md#1357-agent-关联与-oauth-安装准备)
@@ -536,7 +559,7 @@ Host 将该视图中的 Agent 自有 Skill 作为独立只读来源加入当前�
 
 - `platform-api` 先按服务端命令入口确定不依赖 Conversation 状态的 `commandType`，再在同一 Conversation 数据库锁内优先执行幂等查询；仅未命中时才查询活跃 Execution，完成普通消息/渠道打断/补充指令/排队/重新生成/繁忙分支判定及对应写入，提交事务后才释放锁。stop 命令复用同一把锁。两个并发请求都不能基于“无活跃 Execution”的旧快照各自创建 Execution。
 - 所有会调用 Runtime 的 outbox 使用 Platform DB 中的 durable lease，至少保存 `leaseOwner`、`leaseExpiresAt` 和操作作用域内单调递增的 `deliveryFence`。初始 Turn 使用 `executionId` 作用域的 Execution fence，stop 使用 `stopRequestId` 作用域的独立 fence，每条补充指令使用 `messageId` 作用域的独立 fence。Worker 通过条件更新认领或续租；首次认领和租约到期后的重新认领只提升对应作用域的 fence。stop 认领不得提升 Execution fence；已被 Runtime 接受的 Turn 在停止确认前继续以当前 Execution fence 写入事件和真实终态。只有 Turn lease 接管或本地取消屏障可以提升 Execution fence；租约过期后旧 Worker 的 Runtime 调用、事件和状态写入必须被 Agent Service 与 Platform DB 拒绝，不能仅凭进程内“正在处理”状态判断所有权。
-- RuntimeHost 在调用 Driver 前，必须以 Host Session Ref 和 operation scope 为键，通过 PVC 上 durable store 的原子事务或 compare-and-set，在同一次 durable commit 中比较并提升当前最高 fence、插入或读取请求记录；同一 Session 的 Driver 命令分派通过串行执行器保持提交顺序。只有赢得原子更新且请求记录已持久化的调用才能进入 Driver，低 fence 或并发重复调用必须在任何 Driver 副作用前拒绝或返回已有结果。记录至少包含 Host Session Ref、`agentId`、`conversationId`、`sessionGeneration`、`executionId`、请求作用域的 `deliveryFence`、请求内容摘要，以及由初始 Turn 的 `executionId`、补充指令的 `messageId` 或停止命令的 `stopRequestId` 形成的稳定 `operationId`；初始 Turn 的请求摘要还必须包含完整 `RuntimeSelectionV1`。调用方 `Idempotency-Key` 不跨入 Host Contract。同一 `operationId` 和相同输入及选择的重试返回已保存状态或结果，任一输入或选择字段不同都返回冲突。
+- RuntimeHost 在调用 Driver 前，必须以 Host Session Ref 和 operation scope 为键，通过 §6 定义的执行侧存储原子事务或 compare-and-set，在同一次提交中比较并提升当前最高 fence、插入或读取请求记录；同一 Session 的 Driver 命令分派通过串行执行器保持提交顺序。只有赢得原子更新且请求记录已持久化的调用才能进入 Driver，低 fence 或并发重复调用必须在任何 Driver 副作用前拒绝或返回已有结果。记录至少包含 Host Session Ref、`agentId`、`conversationId`、`sessionGeneration`、`executionId`、请求作用域的 `deliveryFence`、请求内容摘要，以及由初始 Turn 的 `executionId`、补充指令的 `messageId` 或停止命令的 `stopRequestId` 形成的稳定 `operationId`；初始 Turn 的请求摘要还必须包含完整 `RuntimeSelectionV1`。调用方 `Idempotency-Key` 不跨入 Host Contract。同一 `operationId` 和相同输入及选择的重试返回已保存状态或结果，任一输入或选择字段不同都返回冲突。
 - `durable commit` 必须由底层 store 完成数据和所需元数据的崩溃一致性确认，例如 fsync 或等价机制；内存状态或尚未确认稳定落盘的普通文件写入不满足该语义。请求记录提交后才能调用 Driver。RuntimeHost 只有在原生 Session/Turn 标识、恢复游标和 `accepted` 状态已持久化，或 Driver/Bridge 能按同一 `operationId` 持久查询原接受结果时，才能返回 `accepted`；`busy` 和 `rejected` 也必须持久化并在重试时返回原结果，可重试的未提交结果按 [§5](#5-platform-conversation-contract) 处理。RuntimeHost 启动时必须扫描非终态或状态不完整的记录，按 `operationId` 查询并收敛；进程在 Driver 调用前后崩溃或响应丢失而无法确认接受状态时保持 `unknown`，不能盲目再次产生 Runtime 副作用。损坏或无法恢复的记录使对应 Session fail closed，不能静默丢弃或创建新 Session。不能提供该恢复能力的 Driver 不通过 M1 Conformance。
 - 新消息和重新生成请求必须携带非空 `Idempotency-Key`，值只允许 `1..128` 个 ASCII 字母、数字、`.`、`_`、`~` 或 `-`，并作为区分大小写的不透明字符串处理。浏览器为一次逻辑提交生成 Key 并在传输重试时复用；Channel 层从可信渠道消息 ID 派生符合该格式的稳定 Key。`platform-api` 在任何写入前拒绝缺失或格式无效的 Key；新消息入口使用 `commandType = message`，重新生成入口使用 `commandType = regenerate`，并以非空字段建立 `(conversationId, actorId, commandType, Idempotency-Key)` 唯一约束。补充指令不是调用方选择的独立命令类型，而是 `message` 请求在锁内根据当前活跃 Execution 得出的处理结果。`actorId` 和 `commandType` 均由服务端生成，不能接受调用方提交或覆盖。
 - 幂等重放必须在查询活跃 Execution 和判定处理分支前，使用上述完整元组查找已保存结果。同一 `actorId` 和 `commandType` 下，同一 Key 和相同请求内容再次提交时，`message` 返回首次提交保存的 Message，以及原初始 Execution 或原补充指令绑定的 Execution；排队消息与已转入排队的补充指令返回该 Message 当前绑定的等待 Execution 或其后续状态；`regenerate` 返回原新建 Execution。重放不能根据已经变化的活跃状态重新判定分支。同一 Key 对应不同内容时返回冲突；不同 `actorId` 或 `commandType` 的 Key 独立生效。
@@ -582,7 +605,7 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
 - Runtime 来源与 Platform 来源事件共享 Execution `sequence` 和 Conversation `conversationCursor`，数据库保存不可由 Runtime 命令选择的来源判别。Runtime 来源必须保存非空 Runtime cursor，且 Runtime 事件 Interface 不接受 Platform 来源类型。平台任务的受理、等待、取消请求/确认、失败和待核实等状态事件，以及 `model.selection.fell_back`，只由 Core 的对应事务写入并保存空 Runtime cursor（Worker 失败/待核实收敛见 [8.1](#81-消息与命令幂等)）；Platform 操作的每次持久状态转换生成稳定事件引用，重试复用原引用，不同事件类型或不同状态转换不能共用去重键，也不能伪造 Runtime cursor。标准模板所选模型或推理强度失效时，消息准入事务将 notice 和对应审计绑定到本次消息的 Execution：初始消息与重新生成绑定事务内新建 Execution，补充指令绑定已锁定的活跃 Execution；payload 只保存实际采用的 `modelOptionId`、`reasoningLevel`、固定 `selection_unavailable` 原因，以及会话原所选选项的 ID 与受理时的显示名（取值与事件版本见[工程 Spec §8.2](SPEC-agent-infra-M1-engineering-architecture.md#82-sse)）。该事务同时分配并推进下一 Execution `sequence` 和 Conversation `conversationCursor`，但不改变最后确认的 Runtime cursor；幂等重放返回原消息结果且不重复事件，后续或并发 Runtime 事件从已推进的平台计数器继续分配。事件、审计、消息、Execution、outbox、幂等记录或任一计数器写入失败时全部回滚。
 - Turn 的事件 outbox 只有在 Runtime 终态事件已持久化、且既有 ACK 义务完成后才能成功（`succeeded`）。状态查询返回的终态只证明 Runtime 已结束，不代替事件流排空；Host 按页回放事件时，Worker 在读到终态事件前持续续读，不能因 Platform DB 已记录终态而提前结束。已可靠终态但事件归档不可得时，按 [8.2.1](#821-已终态原-turn-的有界控制归档) 有界终结自动归档工作，不作为归档成功。
 - 同一次认领的续读与 ACK 沿用排空已完成的准备：每次请求离开 Worker 前，仍从 Platform DB 重读租约、fence、Session 状态与授权记录并重新评估当前授权，除已确认游标外任一状态变化都重新完整准备，授权或路由记录变化即拒绝或改签控制用途 Grant。只有对 Workload 与 Session Service 的 Kubernetes 实际路由观测可以复用：授权评估后距上次观测开始不足 2 秒即沿用，否则重新观测，观测结果变化或不可用时不发送；Turn 提交、补充指令和 Connection 安装请求不复用该观测。业务用途的事件续读、ACK 与执行续期重新观测时，签名 readiness 可沿用同一 Worker 进程内 Workload 监测或完整观测最近一次通过的结果：该结果绑定同一 Workload UID/generation、Workload revision 和 fence，距通过不超过一个监测周期（30 秒），且 Workload 当前为 ready、无未消化的探测失败；此时仍核对 Kubernetes 实际路由、漂移、Pod 就绪与 `/healthz`。任一条件不满足、或任何一次完整观测未通过时，回到完整签名 readiness。Turn 提交、补充指令、状态核实和 Connection 安装的每次准备在最后一次路由解析执行完整签名 readiness；同一次准备中此前用于核对路由记录的解析，以及发送前的复核，可沿用同一 Pod 的该次结果。
-- 控制用途的每次完整准备在最后一次路由解析执行完整签名 readiness，绑定原已核实 Workload 的 UID/generation、revision、fence、镜像 Digest 和当前 Pod；不消费业务 readiness 缓存，也不复用其他控制准备的签名探测结果。同次准备固定为有界三阶段：前两次只核对 verified Workload 的实际所有权、UID/generation、revision、Digest、当前 Pod、Service、漂移、Pod 就绪、`/healthz` 与精确路由，并在每次返回前重读当前授权、`agentId`、`conversationId`、`executionId`、`sessionGeneration`、Host Session Ref、Native Session ID、Sandbox ID/PVC、Turn、operation/attempt、Execution deliveryFence、`stopRequestId` 及独立 stop fence；前两次不产生 readiness Grant。第三次（发送前）必须以新生成的 readiness `requestId`/`grantId` 完成完整签名探测，探测后再次复核上述绑定、租约和 fence。每次准备独立消费本次探测结果；Readiness Grant 继续遵循工程 Spec §9.3 的独立用途，不增加 Conversation/Execution/Action 或 stop 字段，控制对象绑定仍由 control Grant 与既有 Store/Host 校验完成。探测缺失、失败、超时、不可达或任一绑定变化只结束本次 prepare：按原 lease/CAS 条件进入重试或恢复，保留原 stop intent、stop barrier 和 Session/Execution 占用，运行中停止进入 pending/unknown 并按原执行恢复，未开始停止沿原未投递取消路径收敛；若最终探测后到发送前自然完成、generation tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不得发 stopReceipt、释放占用、创建新 Session/Execution 或开始下一任务。续读与 ACK 仍仅按上一条的同认领、同状态和 2 秒实际路由观测边界复用已完成的准备；需要重新完整准备时，必须重新完成控制签名 readiness。并发控制请求各自满足这一门禁，不能合并为一次跨请求许可，也不能读取业务 readiness ledger。
+- 控制用途的每次完整准备在最后一次路由解析执行完整签名 readiness，绑定原已核实 Workload 的 UID/generation、revision、fence、镜像 Digest 和当前 Pod；不消费业务 readiness 缓存，也不复用其他控制准备的签名探测结果。同次准备固定为有界三阶段：前两次只核对 verified Workload 的实际所有权、UID/generation、revision、Digest、当前 Pod、Service、漂移、Pod 就绪、`/healthz` 与精确路由，并在每次返回前重读当前授权、`agentId`、`conversationId`、`executionId`、`sessionGeneration`、Host Session Ref、Native Session ID、Sandbox ID/原存储绑定、Turn、operation/attempt、Execution deliveryFence、`stopRequestId` 及独立 stop fence；前两次不产生 readiness Grant。第三次（发送前）必须以新生成的 readiness `requestId`/`grantId` 完成完整签名探测，探测后再次复核上述绑定、租约和 fence。每次准备独立消费本次探测结果；Readiness Grant 继续遵循工程 Spec §9.3 的独立用途，不增加 Conversation/Execution/Action 或 stop 字段，控制对象绑定仍由 control Grant 与既有 Store/Host 校验完成。探测缺失、失败、超时、不可达或任一绑定变化只结束本次 prepare：按原 lease/CAS 条件进入重试或恢复，保留原 stop intent、stop barrier 和 Session/Execution 占用，运行中停止进入 pending/unknown 并按原执行恢复，未开始停止沿原未投递取消路径收敛；若最终探测后到发送前自然完成、generation tombstone 或 cancellation barrier 变化，保留实际终态/unknown，不以迟到 stop 覆盖；不得发 stopReceipt、释放占用、创建新 Session/Execution 或开始下一任务。续读与 ACK 仍仅按上一条的同认领、同状态和 2 秒实际路由观测边界复用已完成的准备；需要重新完整准备时，必须重新完成控制签名 readiness。并发控制请求各自满足这一门禁，不能合并为一次跨请求许可，也不能读取业务 readiness ledger。
 - Runtime 在事件读完前结束时，Host 不再续期原业务授权。Worker 以状态核实取得终态证明并在同一租约内持久化后，于同一次认领中改用控制用途 Grant 续读至终态事件，outbox 不重新排队（工程 Spec 9.3）；续期被拒但无法证明终态时，沿原恢复路径重新认领。每次认领在首个事件读取或确认前先续期一次业务授权：中断后重新认领时，原授权可能已过期，此时只续期仍在运行的原执行，并按上述规则处理续期被拒；业务授权已因停止或撤权失效时不续期，只经控制用途的状态核实闩住 Host，并用控制用途 Grant 续读；续期请求本身失败时重新认领，不把该 Turn 判为失败。
 - Worker 只能在上述事务提交后向 Runtime Host、Bridge 或原生 Runtime 确认已处理游标。Runtime 事件连接中断、Worker/Pod 重启或事件事务失败时，Adapter 从 Platform DB 最后已确认游标重放；事务已提交但 Runtime 确认前崩溃会产生可去重的重放，不能丢失事件。浏览器 SSE 连接状态不得推进该 Runtime 游标。确认是累计的：确认某个已提交游标即确认其前的全部事件，Worker 可以按批只确认最后已提交游标；Runtime 等待确认才继续的事实（如标准工具调用事实）和终态事件提交后立即确认，未确认事件数保持在 Host 上限以内。
 - 跨 Execution 或迟到的首次事件按实际持久化顺序追加。重复事件返回已有平台事件及原 `sequence` 和 `conversationCursor`，不能重新分配游标。
@@ -604,7 +627,7 @@ execution/turn/digest 不匹配时整次拒绝。映射由部署提供受保护�
 核实”，不因此获得可靠终态归档的成功资格。业务仍为 `submitted` / `waiting` / `processing` /
 `unknown` 的任务不在本节内；接受未确认的事实、未完成的 stop、代次或独立 executor 屏障继续
 遵守 [7.3](#73-重启恢复) 和各自合同，不因本节处置释放占用。Pod/Service 已回收只表示当前
-控制目标不可用，不证明原 PVC journal 永久丢失；本节不因此宣告原结果丢失。
+控制目标不可用。原执行日志和结果仍按存储形态及 §7.3 的证据核实规则处理。
 
 **预算与进展。** Worker 首次认领此类原 Turn 时，在原 Conversation/outbox 锁和当前 lease 的
 事务内保存版本化的控制归档记录，绑定原 outbox、Execution 和可靠终态来源。预算时长取当次部署
@@ -625,7 +648,7 @@ ACK 得到确认并记录；重复事件、空页、HTTP 成功但未提交、�
 收口，不以迟到的超时处置覆盖它；旧 lease 或漂移绑定不得写入归档失败。
 
 归档记录及每轮历史保留原主体类型/稳定 ID、Agent、渠道、Conversation、Execution/Turn、
-Session/Sandbox/PVC 归属与已核实 UID、generation、原 Execution fence、当前控制 lease/fence、
+Session/Sandbox 归属、原存储绑定与已核实 UID、generation、原 Execution fence、当前控制 lease/fence、
 Host Session Ref、原请求摘要、原接受/终态证明引用、持久 Runtime cursor、ACK 进展、预算及受限
 失败原因。它们来自原权威记录，不能从当前 Owner、调用方字段或新 Session 回填；已有事件、未知
 工具事实、原 outbox 键和原提交幂等记录不删除。仅保存固定错误类别与控制引用，不保存凭据、
@@ -655,12 +678,12 @@ ACK 未持久事件、释放未证屏障、开放下一任务、重放模型/工
 不扩大，来源不足时不能绕过正面证明要求续传或确认事件。
 
 预算内后来取得合法原 Host 的可靠终态来源时，保留来源缺失的旧观察，沿同一预算转入可靠终态
-归档；不重置起点或截止，同样遵守上述真实完成优先规则。预算后原 Host/PVC 恢复的，沿下文
+归档；不重置起点或截止，同样遵守上述真实完成优先规则。预算后原 Host 或原会话恢复的，沿下文
 “正常控制续接”核实原操作、取得缺失来源并恢复同键控制归档；读取表达沿用下文“历史读取”。
 本条不覆盖 submitted 的未投递目标解析失败，该分支仍遵守
 [8.4](#84-api-任务受理等待与取消) 的现有门禁；额外的有界处置须另行明确合同，不能套用本节。
 
-**正常控制续接。** 原 Host 或同一原 PVC 上的合法恢复实例重新可用后，沿 Core 现有恢复用例
+**正常控制续接。** 原 Host 或按 §7.3 恢复的合法实例重新可用后，沿 Core 现有恢复用例
 `requestMetadataRecovery` 增加显式版本化的“原 Turn 控制归档”用途，与既有 Connection 工具
 元数据用途区分；不能把缺失原终态事件的记录按旧用途解释成已见终态。请求先校验原主体当前的
 会话读取权限和原任务归属；平台来源的恢复则仅沿既有持久控制记录授权，不能用管理员/Owner
@@ -670,9 +693,9 @@ ACK 未持久事件、释放未证屏障、开放下一任务、重放模型/工
 Turn 或提交键。原绑定、当前控制来源和新鲜的合法原目标证明全部核实后，Store 在与原归档失败
 互斥的锁/CAS 边界内，把同一原 outbox 重开为独立记录的一轮控制续接，并固定该轮预算；同意图
 重放返回原轮，不延长期限，不并行认领。新目标仍须经过本节的精确路由及签名 readiness，并由
-原 Host 持久映射核实同一操作；同 PVC 或 Pod Ready 不能单独代替该证明。复核期间的每次等待后
+原 Host 持久映射核实同一操作；存储身份、恢复序号或 Pod Ready 均不能单独代替该证明。复核期间的每次等待后
 在提交前重验权限、绑定、lease/fence 和原失败修订；缺失、跨主体/Agent/Conversation、旧
-代次/fence、换 HostRef/PVC 或无法核实原操作均拒绝，不改旧事实。
+代次/fence、HostRef 或原存储绑定错配、无法核实原操作均拒绝，不改旧事实。
 
 续接只从原已持久游标读原 journal、去重保存并确认已保存事件；保留原 Execution fence 和请求
 摘要，不重发 submit、补充指令、模型或工具。每轮失败历史与缺口保留，后来取得真正终态与 ACK
@@ -694,7 +717,7 @@ Runtime 终态事件时，Execution 的 `finishedAt` 仍为 `null`，不得取�
 不空转、业务终态与未知工具不变；原主体显式同键续接、保留旧失败、后来可靠终态的真实时间；
 旧记录及新路径业务已记终态而无可靠来源、目标准备失败仍固定预算、到期只终结归档、后来补齐
 来源不延期、真正 terminal+ACK 完成优先，且不从业务枚举或 stop ACK 补造来源；
-跨主体/Agent/Conversation/Sandbox/PVC、generation/fence/HostRef/请求摘要错配拒绝。每项证明
+跨主体/Agent/Conversation/Sandbox、存储绑定、generation/fence/HostRef/请求摘要错配拒绝。每项证明
 没有 submit/模型/工具重放、未确认事件 ACK、屏障或占用的无证释放。源码测试不代替 ACK 原样本
 的持久结果验收。
 
