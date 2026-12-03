@@ -1393,9 +1393,17 @@ async function prepareCoreSdkSession(
 				runtimeConnectionConsumerAnnotation
 			];
 		await f.client.replace(changedPod);
+		const refreshed = await drain(drainClaim({ ...f, claim }, ready), signal);
+		expect(refreshed.status).toBe("observed");
+		expect(
+			refreshed.resources.find((resource) => resource.kind === "Pod")?.uid,
+		).toBe(livePod.metadata?.uid);
 		await expect(
 			drain(
-				drainClaim({ ...f, claim }, ready),
+				drainClaim(
+					{ ...f, claim },
+					{ ...ready, resources: refreshed.resources },
+				),
 				signal,
 				async () => "committed",
 			),
