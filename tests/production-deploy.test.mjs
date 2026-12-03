@@ -2643,7 +2643,12 @@ test("#4562 a link outside the environment or an oversized baseline fails before
 	assert.equal(existsSync(h.clusterBaseline), false);
 	rmSync(link);
 	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
-	writeFileSync(join(h.baseline, "too-large"), Buffer.alloc(1024 * 1024));
+	const oversized = randomBytes(1100 * 1024);
+	const packed = gzipSync(
+		JSON.stringify({ "too-large": oversized.toString("base64") }),
+	);
+	assert.ok(packed.length > 1024 * 1024);
+	writeFileSync(join(h.baseline, "too-large"), oversized);
 	assert.equal(h.run("apply", opts), 1);
 	assert.equal(existsSync(h.clusterBaseline), false);
 });
