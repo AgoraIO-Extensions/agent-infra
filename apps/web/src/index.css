@@ -2603,6 +2603,9 @@ html {
 		min-height: 80px;
 		padding-block: 8px;
 	}
+	.chat-thread:has(> .conversation-title) > .timeline {
+		min-height: 72px;
+	}
 	/* 折叠条摘要保持一行：短视口省略「按需查看」提示，摘要内容与展开状态不变。 */
 	.chat-disclosure-hint {
 		display: none;
@@ -2636,6 +2639,18 @@ html {
 	.composer-controls {
 		padding-block: 0;
 	}
+	/* 输入框与工具栏共用一行，为标题留出空间。命令卡和错误说明仍占整行。 */
+	.chat-thread:has(> .conversation-title) > .composer-zone {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		align-items: end;
+		& > :not([data-slot="textarea"], .composer-controls) {
+			grid-column: 1 / -1;
+		}
+		& > [data-slot="textarea"]:placeholder-shown {
+			white-space: nowrap;
+		}
+	}
 	/* 两条折叠条并排成一行、摘要只留标题（失败时留简短提示），时间线仍放得下一条完整消息；
 	 * 展开任一条时恢复上下排列，由对话列滚动（CH-03、CH-11）。 */
 	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
@@ -2645,33 +2660,31 @@ html {
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 		grid-template-rows: auto minmax(0, 1fr);
 		column-gap: 6px;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> * {
-		grid-column: 1 / -1;
-		margin-top: 0;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> .chat-context {
-		grid-column: 1;
-		grid-row: 1;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> .chat-files {
-		grid-column: 2;
-		grid-row: 1;
-	}
-	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files):not(
-			:has(> :is(.chat-context, .chat-files) > [aria-expanded="true"])
-		)
-		> .timeline {
-		grid-row: 2;
+		&:has(> .conversation-title) {
+			grid-template-rows: auto auto minmax(80px, 1fr);
+			--chat-disclosure-row: 2;
+			--chat-timeline-row: 3;
+		}
+		& > * {
+			grid-column: 1 / -1;
+			margin-top: 0;
+		}
+		& > .conversation-title {
+			grid-row: 1;
+		}
+		& > .chat-context,
+		& > .chat-files {
+			grid-row: var(--chat-disclosure-row, 1);
+		}
+		& > .chat-context {
+			grid-column: 1;
+		}
+		& > .chat-files {
+			grid-column: 2;
+		}
+		& > .timeline {
+			grid-row: var(--chat-timeline-row, 2);
+		}
 	}
 	.chat-thread:not([hidden]):has(> .chat-context):has(> .chat-files)
 		.chat-disclosure-detail {

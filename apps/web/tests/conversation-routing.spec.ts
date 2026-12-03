@@ -1507,6 +1507,7 @@ test("preserves native slash commands when the directory cannot be read", async 
 });
 
 for (const viewport of [
+	{ width: 1366, height: 499 },
 	{ width: 1366, height: 500 },
 	{ width: 820, height: 600 },
 	{ width: 390, height: 560 },
@@ -1550,9 +1551,10 @@ for (const viewport of [
 		expect(scroll.scrollers).toEqual(["会话时间线"]);
 		expect(scroll.workspaceOverflow).toBeLessThanOrEqual(0);
 		expect(scroll.maxHeight).toBe("none");
-		if (viewport.height > 420) {
-			// D2-56：折叠条上下排列时，现有会话区之间统一保持 6px。
-			const gaps = await page.locator(".chat-thread").evaluate((thread) => {
+		// D2-56：短视口各行之间保持 6px。极短视口的两条折叠条并排，位于标题和时间线之间。
+		const gaps = await page
+			.locator(".chat-thread")
+			.evaluate((thread, compact) => {
 				const rect = (selector: string) => {
 					const node = thread.querySelector(`:scope > ${selector}`);
 					if (!node) throw new Error(`Missing ${selector}`);
@@ -1562,14 +1564,22 @@ for (const viewport of [
 				const timeline = rect(".timeline");
 				const files = rect(".chat-files");
 				const composer = rect(".composer-zone");
+				if (compact) {
+					if (context.top !== files.top || context.right > files.left)
+						throw new Error("Expected the two disclosures in one row");
+					return [
+						context.top - rect(".conversation-title").bottom,
+						timeline.top - Math.max(context.bottom, files.bottom),
+						composer.top - timeline.bottom,
+					];
+				}
 				return [
 					timeline.top - context.bottom,
 					files.top - timeline.bottom,
 					composer.top - files.bottom,
 				];
-			});
-			expect(gaps).toEqual([6, 6, 6]);
-		}
+			}, viewport.height <= 420);
+		expect(gaps).toEqual([6, 6, 6]);
 		await expect(input).toBeInViewport({ ratio: 1 });
 		await expect(send).toBeInViewport({ ratio: 1 });
 		const before = await input.boundingBox();
@@ -1589,6 +1599,110 @@ for (const viewport of [
 		expect(
 			await page.evaluate(() => document.documentElement.scrollHeight),
 		).toBeLessThanOrEqual(viewport.height);
+		expect(fixture.unexpected).toEqual([]);
+	});
+}
+
+for (const viewport of [
+	{ width: 320, height: 370 },
+	{ width: 1366, height: 499 },
+	{ width: 1366, height: 500 },
+	{ width: 390, height: 844 },
+	{ width: 1440, height: 900 },
+]) {
+	test(`keeps the title and selected command reachable at ${viewport.width} by ${viewport.height}`, async ({
+		page,
+	}, info) => {
+		test.skip(info.project.name !== "desktop", "The viewport list runs once.");
+		await page.setViewportSize(viewport);
+		const fixture = await routingFixture(page, {
+			nativeCapabilities: 4,
+		});
+		const completed = history(fixture.conversationId, [
+			{
+				...event(1, fixture.conversationId),
+				type: "execution.status",
+				payload: { status: "completed" },
+			},
+		]);
+		await page.route(
+			`**/api/v2/conversations/${fixture.conversationId}`,
+			(route) =>
+				route.fulfill({
+					json: {
+						...completed,
+						conversation: { ...completed.conversation, title: "受控会话标题" },
+					},
+				}),
+		);
+		await page.goto(canonical(fixture.agentId, fixture.conversationId));
+		await assertChat(page);
+		const title = page.locator(".conversation-title");
+		const context = page.getByRole("button", { name: /^会话上下文/ });
+		const timeline = page.getByRole("region", { name: "会话时间线" });
+		await expect(
+			title.getByRole("heading", { name: "受控会话标题" }),
+		).toBeVisible();
+		const titleBox = await title.boundingBox();
+		const contextBox = await context.boundingBox();
+		const timelineBox = await timeline.boundingBox();
+		if (!titleBox || !contextBox || !timelineBox)
+			throw new Error("Expected title, context and timeline");
+		expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(contextBox.y);
+		expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(timelineBox.y);
+
+		const rename = title.getByRole("button", { name: "重命名会话" });
+		await rename.click();
+		const dialog = page.getByRole("dialog", { name: "重命名会话" });
+		await expect(
+			dialog.getByRole("textbox", { name: "会话标题" }),
+		).toBeFocused();
+		await page.keyboard.press("Escape");
+		await expect(dialog).toHaveCount(0);
+		await expect(rename).toBeFocused();
+		await page.keyboard.press("Tab");
+		await expect(context).toBeFocused();
+		if (viewport.height <= 420) {
+			const files = page.getByRole("button", { name: /^会话文件/ });
+			for (const disclosure of [context, files]) {
+				await disclosure.press("Enter");
+				await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+				await disclosure.press("Space");
+				await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+			}
+		}
+
+		const input = page.getByLabel("消息", { exact: true });
+		await input.fill("/");
+		await expect(
+			page
+				.getByRole("listbox", { name: "命令与 Skill 搜索结果" })
+				.getByRole("option"),
+		).toHaveCount(4);
+		await page.keyboard.press("ArrowDown");
+		await page.keyboard.press("Enter");
+		await expect(page.locator(".capability-selection")).toBeVisible();
+		await expect(input).toBeFocused();
+		await expect(input).toBeEditable();
+		await input.scrollIntoViewIfNeeded();
+		await expect(input).toBeInViewport({ ratio: 1 });
+		const send = page.getByRole("button", { name: "确认发送", exact: true });
+		await expect(send).toBeEnabled();
+		await send.focus();
+		await expect(send).toBeFocused();
+		await expect(send).toBeInViewport({ ratio: 1 });
+		await expect(input).toBeInViewport({ ratio: 1 });
+		await send.click({ trial: true });
+		const selectedTimeline = await timeline.boundingBox();
+		const composer = await page.locator("form.composer-zone").boundingBox();
+		if (!selectedTimeline || !composer)
+			throw new Error("Expected the timeline and selected composer");
+		expect(selectedTimeline.y + selectedTimeline.height).toBeLessThanOrEqual(
+			composer.y,
+		);
+		expect(fixture.requests.every((request) => request.method === "GET")).toBe(
+			true,
+		);
 		expect(fixture.unexpected).toEqual([]);
 	});
 }
