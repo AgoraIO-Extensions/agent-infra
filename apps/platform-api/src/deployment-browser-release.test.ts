@@ -248,7 +248,7 @@ it("reports the missing check or a measured blocker in a bound partial journey",
 });
 
 it.each(["manifest", "config", "policy digest", "runtime path"] as const)(
-	"rejects a different %s for Pi without changing Codex",
+	"rejects a different %s for Pi while keeping Codex Paseo Browser blocked",
 	async (change) => {
 		const entry = adoptionRecord.templates.pi;
 		if (change === "manifest") entry.ociManifest = images.claude.ociManifest;
@@ -264,7 +264,10 @@ it.each(["manifest", "config", "policy digest", "runtime path"] as const)(
 		await save(adoptionFile, adoptionRecord);
 		const rows = await reader()();
 		expect(rows.get("pi")).toEqual(mismatch);
-		expect(rows.get("codex")).toEqual(available);
+		expect(rows.get("codex")).toEqual({
+			status: "unavailable",
+			reason: "blocked",
+		});
 	},
 );
 
@@ -290,7 +293,10 @@ it("rejects a model binding for a different registered template without an image
 	pi.modelBinding.templateId = "claude";
 	const rows = await reader(current)();
 	expect(rows.get("pi")).toEqual(mismatch);
-	expect(rows.get("codex")).toEqual(available);
+	expect(rows.get("codex")).toEqual({
+		status: "unavailable",
+		reason: "blocked",
+	});
 });
 
 it("uses an opaque registration ID shared by the template and its model binding", async () => {

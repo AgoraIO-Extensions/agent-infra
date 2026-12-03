@@ -112,6 +112,12 @@ function templateBrowserStatus(
 			...(verified.check ? { check: verified.check } : {}),
 		};
 	}
+	// The standard Codex Paseo path still rejects Browser sessions because the
+	// pinned provider does not expose the protected native tool callback. Keep
+	// the capability unavailable even when a complete Browser receipt exists;
+	// the existing directory UI will show the blocked reason.
+	if (binding.driver === "codex" && binding.transport === "paseo-sdk-pod")
+		return { status: "unavailable", reason: "blocked" };
 	const declaration = readPublishedDeclaration(
 		template.imageDigest,
 		Buffer.from(original.ociManifest),
