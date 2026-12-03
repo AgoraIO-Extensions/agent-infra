@@ -1,0 +1,52 @@
+name: CI runner image
+run-name: ${{ github.event_name }} | ci-runner-image | ${{ github.sha }}
+
+# Builds the ECI CI runner image (deploy/images/ci-runner) on a hosted runner and pushes it by
+# commit. The deployment repository pins the resulting digest in agent-infra-runners.
+on:
+  push:
+    branches: [main]
+    paths:
+      - deploy/images/ci-runner/**
+      - .github/workflows/ci-runner-image.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-runner-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'
+    name: Publish CI runner image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push the image
+        env:
+          IMAGE: ghcr.io/agoraio-extensions/agent-infra/ci-runner
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --provenance=false --push \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            --tag "$IMAGE:$GITHUB_SHA" deploy/images/ci-runner
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          node_version=$(docker run --rm --entrypoint bash "$IMAGE@$digest" -c '"$RUNNER_TOOL_CACHE"/node/*/x64/bin/node --version')
+          echo "Published \`$IMAGE@$digest\` (Node.js $node_version in the tool cache)." >> "$GITHUB_STEP_SUMMARY"

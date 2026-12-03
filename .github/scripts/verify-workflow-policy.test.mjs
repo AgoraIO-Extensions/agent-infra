@@ -83,7 +83,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 20);
+  assert.equal(Object.keys(workflows).length, 21);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -530,6 +530,22 @@ test("PR Gate refresh only reruns PR Gate for body edits with minimal permission
   const workflows = await actualWorkflows();
   workflows["pr-gate-refresh.yml"].jobs.refresh.steps[0].with.ref = "${{ github.event.pull_request.head.sha }}";
   assert(validateWorkflowDocuments(workflows).some((error) => error.includes("must not execute PR head")));
+});
+
+test("CI runner image builds only main on a hosted runner without Secrets", async () => {
+  for (const mutate of [
+    (workflow) => { workflow.on.pull_request = { types: ["opened"] }; },
+    (workflow) => { workflow.on.push.branches.push("release/*"); },
+    (workflow) => { workflow.permissions = { packages: "write" }; },
+    (workflow) => { workflow.jobs.publish.if = "true"; },
+    (workflow) => { workflow.jobs.publish["runs-on"] = "ack-eci"; },
+    (workflow) => { workflow.jobs.publish.permissions["id-token"] = "write"; },
+    (workflow) => { workflow.jobs.publish.steps[1].env.GITHUB_TOKEN = "${{ secrets.GHCR_TOKEN }}"; },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["ci-runner-image.yml"]);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI runner image")));
+  }
 });
 
 test("privileged pull_request_target jobs never run on the shared ECI pool", async () => {
