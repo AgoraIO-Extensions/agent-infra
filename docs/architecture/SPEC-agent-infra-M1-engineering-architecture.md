@@ -700,9 +700,11 @@ Worker 的控制请求仍须对原 verified 目标完成完整签名 readiness�
 同一次准备中的前置路由核对与最终签名探测按
 [Runtime HLD §8.2](HLD-agent-runtime-M1.md#82-事件去重) 分工；前置观测不是授权或就绪证明，
 固定为有界三阶段，并在每次返回前复核当前授权、`agentId`、`conversationId`、`executionId`、
-`sessionGeneration`、Host Session Ref、Native Session ID、Sandbox ID、原存储绑定、
-Turn、operation/attempt、Execution deliveryFence、`stopRequestId`、独立 stop fence、
-Workload UID/generation/revision/Digest、当前 Pod 和精确路由。原存储绑定取自
+`sessionGeneration`、适用的 Host Session Ref、Sandbox ID、原存储绑定、Turn、
+operation/attempt、Execution deliveryFence、`stopRequestId`、独立 stop fence、
+Workload UID/generation/revision/Digest、当前 Pod 和精确路由。Worker 按原分配和持久执行
+记录核对不透明的 Host Session Ref；原生映射由 RuntimeHost 按 Runtime HLD §8.2 核对。
+原存储绑定取自
 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定) 的原 allocation。PVC 形态核对原卷
 UID 与实际挂载；检查点形态核对当前 Pod UID 绑定的本地工作区及该 Pod 初始化时的恢复证据，
 包含适用的空基线。原执行证据缺失时，按 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)
