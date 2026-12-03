@@ -134,7 +134,10 @@ export const ResultFileEventV2Schema = z.strictObject({
 	}),
 });
 
-/** Published only from the Platform's committed over-limit checkpoint receipt. */
+export const WORKSPACE_CHECKPOINT_EVENTS_HEADER =
+	"x-platform-workspace-checkpoint-events";
+
+/** Published from a committed over-limit receipt for readers opting in to these facts. */
 export const WorkspaceCheckpointEventV2Schema =
 	ExecutionOperationEventV2Schema.extend({
 		type: z.literal("execution.workspace_checkpoint"),
@@ -149,7 +152,6 @@ export const PersistedConversationEventV2Schema = z.union([
 	BrowserSideEffectEventV2Schema,
 	ModelSelectionFallbackEventV2Schema,
 	ResultFileEventV2Schema,
-	WorkspaceCheckpointEventV2Schema,
 ]);
 
 /**
@@ -179,6 +181,7 @@ const conversationEvents = z.array(
 		PersistedConversationEventV2Schema,
 		ReasoningDeltaEventV2Schema,
 		TaskStatusEventV1Schema,
+		WorkspaceCheckpointEventV2Schema,
 	]),
 );
 
@@ -203,6 +206,7 @@ export const ConversationSseMessageV2Schema = z.union([
 	HeartbeatSignalV1Schema,
 	TimelineReloadSignalV1Schema,
 	AuthorizationRevokedSignalV1Schema,
+	WorkspaceCheckpointEventV2Schema,
 ]);
 
 export const ConversationEventWindowV1Schema = z.strictObject({
@@ -356,6 +360,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				...conversationRead.requestParams,
 				header: z.object({
 					"x-platform-conversation-archive": z.literal("1").optional(),
+					[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: z.literal("1").optional(),
 				}),
 				query: z.strictObject({
 					beforeCursor: OpaqueCursorV1Schema.optional(),
@@ -383,6 +388,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				...executionRead.requestParams,
 				header: z.object({
 					"x-platform-conversation-archive": z.literal("1").optional(),
+					[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: z.literal("1").optional(),
 				}),
 			},
 			responses: {
@@ -405,6 +411,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				...streamRead.requestParams,
 				header: streamRead.requestParams.header.extend({
 					"x-platform-conversation-archive": z.literal("1").optional(),
+					[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: z.literal("1").optional(),
 				}),
 			},
 			responses: {

@@ -1,5 +1,7 @@
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -125,6 +127,58 @@ function builder(configurationFile: string) {
 			actorId === "actor-a" ? { userId: "actor-a" } : null,
 	});
 }
+
+it("keeps the storage envelope for an admitted part when new admissions use a lower limit", async () => {
+	const fixture = await workspace();
+	const maxPartBytes = 128 * 1024 ** 2;
+	const sizeBytes = maxPartBytes + 1;
+	const server = createServer((_request, response) => {
+		response.writeHead(200, {
+			"Content-Length": sizeBytes,
+			"Content-Type": "application/octet-stream",
+			ETag: '"checkpoint-etag"',
+			"x-amz-version-id": "original-version",
+		});
+		response.flushHeaders();
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	try {
+		const address = server.address();
+		if (!address || typeof address === "string")
+			throw new Error("Missing test endpoint");
+		await fixture.write({
+			...fixture.configuration,
+			checkpoints: {
+				region: "us-east-1",
+				bucket: "checkpoint-contract",
+				prefix: "workspace-checkpoints/",
+				endpoint: `http://127.0.0.1:${address.port}`,
+				credentialsFile: fixture.files.credentials,
+				maxPartBytes,
+				maxDeltas: 2,
+				maxDeltaBytes: 1024 ** 3,
+				maxConcurrentTransfers: 8,
+				timeoutMs: 10_000,
+			},
+		});
+		const { checkpoints } = await builder(fixture.configurationFile);
+		if (!checkpoints) throw new Error("Missing deployed checkpoints");
+		expect(checkpoints.maxPartBytes).toBe(maxPartBytes);
+		const body = await checkpoints.storage.download({
+			objectRef: randomUUID(),
+			version: "original-version",
+			etag: '"checkpoint-etag"',
+			expiresAt: new Date(Date.now() + 10_000).toISOString(),
+			expectedMetadata: { sizeBytes, mediaType: "application/octet-stream" },
+		});
+		await body.cancel();
+	} finally {
+		server.close();
+		server.closeAllConnections();
+		await once(server, "close");
+	}
+});
 
 it("assembles the file data plane from deployment-owned configuration files", async () => {
 	const fixture = await workspace();

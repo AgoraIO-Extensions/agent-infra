@@ -98,7 +98,8 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 Platform API 的文件部署配置可添加 `checkpoints`，指定独占的 `region`、`bucket` 和
 `prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
 `maxConcurrentTransfers`。自定义后端可同时指定 `endpoint`、`credentialsFile`。
-`maxPartBytes` 允许 128 MiB 至 1 GiB，一个归档至多 128 段。协议见
+`maxPartBytes` 允许 128 MiB 至 1 GiB，一个归档至多 128 段。该配置只限制新意图。
+已有意图仍可按原分段清单完成上传和确认，已确认分段仍按固定版本读取。协议见
 [文件数据面 OpenAPI](../../packages/contracts/artifacts/openapi/files.v1.openapi.json)。
 受信控制面分发的 `X-Platform-Checkpoint-Operation` 与会话专属 token 一起使用，按凭据处理。
 `full_required` 要求沿同一操作上传完整包。恢复元数据按链顺序列出归档与各段摘要和大小，
@@ -106,7 +107,10 @@ Platform API 的文件部署配置可添加 `checkpoints`，指定独占的 `reg
 
 Platform API 后台逐批重试持久化的退役对象，成功后才移除清理记录。已确认分段只删除解除引用的
 固定版本。未确认意图撤销后，先在原对象键阻止迟到的写入，再列举并逐版本清理，保留写入屏障。
-会话 V2 事件用 `execution.workspace_checkpoint` 发布已记账的轮次超限。
+即使一个分段已经记账，撤销其未确认意图时也需要该屏障。
+会话 V2 历史、执行详情及 SSE 仅在请求携带 `x-platform-workspace-checkpoint-events: 1` 时，
+用 `execution.workspace_checkpoint` 发布已记账的轮次超限。旧 V2 客户端和任务读取沿用
+`execution.detail` 事件形状。
 
 ### OSS 契约探测
 

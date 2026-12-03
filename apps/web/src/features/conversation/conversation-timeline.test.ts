@@ -446,6 +446,12 @@ describe("Conversation generated-client data consumer", () => {
 		expect(
 			requests.filter((request) => route(request) === "history"),
 		).toHaveLength(1);
+		expect(
+			requests.every(
+				(request) =>
+					request.headers.get("x-platform-workspace-checkpoint-events") === "1",
+			),
+		).toBe(true);
 		expect(requests.every((request) => request.method === "GET")).toBe(true);
 	});
 

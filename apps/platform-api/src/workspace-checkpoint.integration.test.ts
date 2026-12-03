@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+	createS3ObjectStorageV1,
 	FakeObjectStorageV1,
 	type ObjectStorageDataV1,
 } from "@agent-infra/object-storage";
@@ -24,6 +25,7 @@ const maxPartBytes = 2 * 1024 ** 2;
 
 let database: Awaited<ReturnType<typeof startPostgresTestDatabase>>;
 let minio: Awaited<ReturnType<typeof startMinioFileFixtureV1>>;
+let s3: ReturnType<typeof createS3ObjectStorageV1>;
 let sql: ReturnType<typeof openPostgresTestClient>;
 let store: PostgresWorkspaceCheckpointStoreV1;
 
@@ -35,6 +37,11 @@ beforeAll(async () => {
 		undefined,
 		maxPartBytes,
 	);
+	s3 = createS3ObjectStorageV1({
+		...minio.configuration,
+		prefix: minio.prefix,
+		contentPolicy: "workspace-checkpoint",
+	});
 	sql = openPostgresTestClient(database);
 	store = new PostgresWorkspaceCheckpointStoreV1(database.databaseUrl);
 }, 120_000);
@@ -42,6 +49,7 @@ beforeAll(async () => {
 afterAll(async () => {
 	await store?.close();
 	await sql?.end();
+	s3?.close();
 	await minio?.close();
 	await database?.stop();
 });
@@ -50,7 +58,7 @@ const token = "workspace-checkpoint-test-service-value";
 const namespace = "fixture-sandboxes";
 const root = "/internal/v1/files/conversations";
 
-function appFor(storage: ObjectStorageDataV1) {
+function appFor(storage: ObjectStorageDataV1, admissionLimit = maxPartBytes) {
 	const app = new Hono();
 	app.onError((error, context) => {
 		if (error instanceof HttpProtocolError)
@@ -64,7 +72,7 @@ function appFor(storage: ObjectStorageDataV1) {
 		timeoutMs: 10_000,
 		maxDeltas: 2,
 		maxDeltaBytes: 4 * 1024,
-		maxPartBytes,
+		maxPartBytes: admissionLimit,
 		services: [{ token, agentIds: ["checkpoint-agent"] }],
 	});
 	return app;
@@ -103,8 +111,8 @@ it.each(["fake", "s3"] as const)(
 						contentPolicy: "workspace-checkpoint",
 						maxObjectBytes: maxPartBytes,
 					})
-				: minio.storage;
-		const app = appFor(storage);
+				: s3;
+		let app = appFor(storage);
 		const own = await seedWorkspaceCheckpointExecution(sql);
 		const other = await seedWorkspaceCheckpointExecution(sql, "another-owner");
 		const sandboxId = await binding(own.sessionId);
@@ -159,6 +167,22 @@ it.each(["fake", "s3"] as const)(
 			sequence: 1,
 			received: [false],
 		});
+		app = appFor(storage, maxPartBytes / 2);
+		const reopened = await post(round, auth);
+		expect(reopened.status).toBe(200);
+		expect(await reopened.json()).toEqual({
+			outcome: "upload",
+			sequence: 1,
+			received: [false],
+		});
+		expect(
+			(
+				await post(
+					`${root}/${other.sessionId}/checkpoints/round`,
+					headers(otherSandbox, other.operationId),
+				)
+			).status,
+		).toBe(400);
 		const storedPart = await store.uploadPart(
 			{
 				sessionId: own.sessionId,
@@ -169,16 +193,19 @@ it.each(["fake", "s3"] as const)(
 			0,
 		);
 		if (!storedPart) throw new Error("Expected a reserved part");
-		const put = await app.request(`${round}/parts/0`, {
-			method: "PUT",
-			headers: {
-				...auth,
-				"Content-Type": "application/octet-stream",
-				"Content-Length": String(bytes.length),
-			},
-			body: bytes,
-		});
-		expect(put.status).toBe(204);
+		const upload = (body: Buffer) =>
+			app.request(`${round}/parts/0`, {
+				method: "PUT",
+				headers: {
+					...auth,
+					"Content-Type": "application/octet-stream",
+					"Content-Length": String(bytes.length),
+				},
+				body,
+			});
+		expect((await upload(Buffer.alloc(bytes.length, 252))).status).toBe(409);
+		expect((await upload(bytes)).status).toBe(204);
+		expect((await upload(bytes)).status).toBe(204);
 		for (let i = 0; i < 2; i++) {
 			const result = await app.request(`${round}/confirm`, {
 				method: "POST",
@@ -245,43 +272,62 @@ it.each(["fake", "s3"] as const)(
 		expect(
 			(await app.request(restorePath, { headers: restoreAuth })).status,
 		).toBe(404);
-		// A process can lose its SQL write after the object adapter accepted the bytes.
-		const orphan = await seedWorkspaceCheckpointExecution(sql);
-		const orphanRequest = {
-			sessionId: orphan.sessionId,
-			purpose: "round" as const,
-			operationId: orphan.operationId,
-			authorize: () => true,
-		};
-		const reserved = await store.reserve(orphanRequest, manifest, {
-			maxPartBytes,
-			maxDeltas: 2,
-			maxDeltaBytes: maxPartBytes,
-		});
-		if (reserved?.outcome !== "upload" || !reserved.intent.parts[0])
-			throw new Error("Expected reserved part");
-		const orphanPart = reserved.intent.parts[0];
-		const putPending = () =>
-			storage.upload({
-				objectRef: orphanPart.objectRef,
-				expiresAt: new Date(Date.now() + 10_000).toISOString(),
-				descriptor: {
-					sizeBytes: orphanPart.sizeBytes,
-					sha256: orphanPart.sha256,
-					name: "checkpoint-part",
-					mediaType: "application/octet-stream",
-				},
-				body: new Response(bytes).body as ReadableStream<Uint8Array>,
+		// A request can lose its SQL write, or be in flight after a prior PUT was recorded.
+		for (const recorded of [false, true]) {
+			const orphan = await seedWorkspaceCheckpointExecution(sql);
+			const orphanRequest = {
+				sessionId: orphan.sessionId,
+				purpose: "round" as const,
+				operationId: orphan.operationId,
+				authorize: () => true,
+			};
+			const reserved = await store.reserve(orphanRequest, manifest, {
+				maxPartBytes,
+				maxDeltas: 2,
+				maxDeltaBytes: maxPartBytes,
 			});
-		const accepted = await putPending();
-		await sql`update platform.session_sandbox_allocations set resource_fence=2 where conversation_id=${orphan.sessionId}`;
-		expect(
-			await store.recordPart(orphanRequest, 0, orphanPart.objectRef, accepted),
-		).toBe(false);
-		expect(await store.cleanupPending(storage)).toBe(true);
-		expect(
-			await storage.inspect(orphanPart.objectRef, accepted.version),
-		).toBeNull();
-		await expect(putPending()).rejects.toMatchObject({ code: "conflict" });
+			if (reserved?.outcome !== "upload" || !reserved.intent.parts[0])
+				throw new Error("Expected reserved part");
+			const orphanPart = reserved.intent.parts[0];
+			const putPending = () =>
+				storage.upload({
+					objectRef: orphanPart.objectRef,
+					expiresAt: new Date(Date.now() + 10_000).toISOString(),
+					descriptor: {
+						sizeBytes: orphanPart.sizeBytes,
+						sha256: orphanPart.sha256,
+						name: "checkpoint-part",
+						mediaType: "application/octet-stream",
+					},
+					body: new Response(bytes).body as ReadableStream<Uint8Array>,
+				});
+			const accepted = await putPending();
+			if (recorded) {
+				expect(
+					await store.recordPart(
+						orphanRequest,
+						0,
+						orphanPart.objectRef,
+						accepted,
+					),
+				).toBe(true);
+			}
+			const retry = await store.uploadPart(orphanRequest, 0);
+			expect(retry?.objectRef).toBe(orphanPart.objectRef);
+			await sql`update platform.session_sandbox_allocations set resource_fence=2 where conversation_id=${orphan.sessionId}`;
+			expect(
+				await store.recordPart(
+					orphanRequest,
+					0,
+					orphanPart.objectRef,
+					accepted,
+				),
+			).toBe(false);
+			expect(await store.cleanupPending(storage)).toBe(true);
+			expect(
+				await storage.inspect(orphanPart.objectRef, accepted.version),
+			).toBeNull();
+			await expect(putPending()).rejects.toMatchObject({ code: "conflict" });
+		}
 	},
 );

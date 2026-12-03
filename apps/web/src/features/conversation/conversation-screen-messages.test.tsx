@@ -1,6 +1,7 @@
 import {
 	ConversationDetailProjectionV2Schema,
 	PersistedConversationEventV2Schema,
+	WorkspaceCheckpointEventV2Schema,
 } from "@agent-infra/contracts/pilot";
 import {
 	cleanup,
@@ -13,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { client } from "../../pilot/generated-v2/client.gen.js";
 import { ConversationMessages } from "./conversation-screen-messages.js";
 import { history, timestamp } from "./conversation-test-fixtures.js";
+import type { ConversationTimelineEventV2 } from "./conversation-timeline.js";
 
 afterEach(() => {
 	cleanup();
@@ -70,7 +72,7 @@ function timeline(
 			deadlineAt: string;
 		};
 	})[],
-	events: ReturnType<typeof fact>[],
+	events: ConversationTimelineEventV2[],
 	stopExecution?: string,
 	feedbackIdentity?: string,
 ) {
@@ -394,7 +396,10 @@ it.each([false, true])(
 	"marks the reply only for the Platform checkpoint event (%s)",
 	(platform) => {
 		const status = fact("execution-checkpoint", 1, { status: "completed" });
-		const event = PersistedConversationEventV2Schema.parse({
+		const schema = platform
+			? WorkspaceCheckpointEventV2Schema
+			: PersistedConversationEventV2Schema;
+		const event = schema.parse({
 			...status,
 			eventId: "event-checkpoint",
 			sequence: 2,

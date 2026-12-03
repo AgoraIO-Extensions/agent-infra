@@ -8090,39 +8090,64 @@ function normalizeMaterialDelivery4264(document) {
 	return invalid ? document : copy;
 }
 
-// #4989 adds the exact, Platform-authored checkpoint fact to the mixed event read models.
-function normalizeWorkspaceCheckpointFact(previous, current) {
-	const copy = structuredClone(current);
+// #4989 allows the exact fact on Conversation reads gated by the V2 opt-in.
+function normalizeWorkspaceCheckpointFact(document) {
+	const copy = structuredClone(document);
 	const schema = copy.components?.schemas ?? copy.$defs;
-	if (!schema) return current;
-	const previousSchema = previous.components?.schemas ?? previous.$defs;
-	const slots = (schemas) => [
-		schemas?.PersistedConversationEventV2?.anyOf,
-		schemas?.ConversationSseMessageV2?.anyOf?.[1]?.anyOf,
-		schemas?.TaskProjectionV1?.properties?.events?.items?.anyOf?.[0]?.anyOf,
-		schemas?.TaskSseMessageV1?.anyOf?.[0]?.anyOf?.[0]?.anyOf,
+	const slots = [
+		schema?.ConversationSseMessageV2?.anyOf,
+		schema?.ConversationDetailProjectionV2?.properties?.events?.items?.anyOf,
+		...(schema?.ExecutionDetailProjectionV2?.oneOf ?? []).map(
+			(variant) => variant.properties?.events?.items?.anyOf,
+		),
 	];
 	const isCheckpoint = (option) =>
 		option?.properties?.type?.const === "execution.workspace_checkpoint";
-	const prior = slots(previousSchema);
-	if (prior.some((options) => options?.some(isCheckpoint))) return current;
-	let changed = false;
+	const additions = slots.filter((options) => options?.some(isCheckpoint));
+	const name = "x-platform-workspace-checkpoint-events";
+	const operations = [
+		"/api/v2/conversations/{conversationId}",
+		"/api/v2/conversations/{conversationId}/events",
+		"/api/v2/conversations/{conversationId}/executions/{executionId}",
+	].map((path) => copy.paths?.[path]?.get);
+	const headers = operations.map(
+		(operation) =>
+			operation?.parameters?.filter((parameter) => parameter.name === name) ??
+			[],
+	);
+	if (additions.length === 0 && headers.every((values) => values.length === 0))
+		return { document, found: false, invalid: false };
+	if (
+		additions.length !== (copy.$defs ? 1 : 4) ||
+		(copy.openapi &&
+			!headers.every((values) =>
+				sameValue(values, [
+					{ in: "header", name, schema: { const: "1", type: "string" } },
+				]),
+			))
+	)
+		return { document, found: true, invalid: true };
 	const expected = copy.$defs
 		? "cf7e9e37b69cddd064e1bd7aa5940e7d0dda2200945fd349ec113525861e0360"
 		: "aa4af93cc8a799629db668aa7ea7511522b035b900c7a32350e47f23a110bd0f";
-	for (const options of slots(schema)) {
-		if (!options?.some(isCheckpoint)) continue;
+	for (const options of additions) {
 		const addition = options.at(-1);
 		if (
 			!isCheckpoint(addition) ||
+			options.filter(isCheckpoint).length !== 1 ||
 			createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
 				expected
 		)
-			return current;
+			return { document, found: true, invalid: true };
 		options.pop();
-		changed = true;
 	}
-	return changed ? copy : current;
+	for (const operation of operations) {
+		if (operation?.parameters)
+			operation.parameters = operation.parameters.filter(
+				(parameter) => parameter.name !== name,
+			);
+	}
+	return { document: copy, found: true, invalid: false };
 }
 
 // #4266: only the explicitly negotiated archive projection/control addition.
@@ -8521,14 +8546,22 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 	)
 		return ["removed published application material audit action"];
 
-	const withoutCheckpoint = normalizeWorkspaceCheckpointFact(
-		originalPrevious,
-		originalCurrent,
+	const beforeCheckpoint = normalizeWorkspaceCheckpointFact(originalPrevious);
+	const afterCheckpoint = normalizeWorkspaceCheckpointFact(originalCurrent);
+	if (
+		beforeCheckpoint.invalid ||
+		afterCheckpoint.invalid ||
+		(beforeCheckpoint.found && !afterCheckpoint.found)
+	)
+		return [
+			"removed or changed negotiated workspace checkpoint event contract",
+		];
+	const beforeArchive = normalizeConversationArchive4266(
+		beforeCheckpoint.document,
 	);
-	if (withoutCheckpoint !== originalCurrent)
-		return findBreakingChanges(originalPrevious, withoutCheckpoint);
-	const beforeArchive = normalizeConversationArchive4266(originalPrevious);
-	const afterArchive = normalizeConversationArchive4266(originalCurrent);
+	const afterArchive = normalizeConversationArchive4266(
+		afterCheckpoint.document,
+	);
 	if (
 		beforeArchive.invalid ||
 		afterArchive.invalid ||

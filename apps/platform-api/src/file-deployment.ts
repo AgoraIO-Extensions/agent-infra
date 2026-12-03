@@ -21,6 +21,7 @@ import type { PlatformFileDeploymentV1 } from "./file-assembly.js";
  */
 export const PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE =
 	"PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE";
+const MAX_CHECKPOINT_PART_BYTES = 1024 ** 3;
 
 const CONFIGURATION_INVALID = "PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID";
 const MAX_CONFIGURATION_BYTES = 1024 * 1024;
@@ -521,7 +522,7 @@ export async function createProductionPlatformFileDeploymentV1(
 					const maxPartBytes = integer(
 						source.maxPartBytes,
 						128 * 1024 ** 2,
-						1024 ** 3,
+						MAX_CHECKPOINT_PART_BYTES,
 						"checkpoints.maxPartBytes",
 					);
 					const timeoutMs = integer(
@@ -559,7 +560,8 @@ export async function createProductionPlatformFileDeploymentV1(
 								region,
 								bucket,
 								prefix,
-								maxObjectBytes: maxPartBytes,
+								// Keep every admitted part usable after a policy decrease.
+								maxObjectBytes: MAX_CHECKPOINT_PART_BYTES,
 								timeoutMs,
 								contentPolicy: "workspace-checkpoint",
 								...(keys && { credentials: keys }),

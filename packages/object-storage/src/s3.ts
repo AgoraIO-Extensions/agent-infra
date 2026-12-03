@@ -487,6 +487,12 @@ export function createS3ObjectStorageV1(
 				if (!request.body.locked)
 					await request.body.cancel().catch(() => undefined);
 				if (error instanceof ObjectStorageError) throw error;
+				// Fetch wraps errors raised by the request body stream in TypeError.
+				if (
+					error instanceof TypeError &&
+					error.cause instanceof ObjectStorageError
+				)
+					throw error.cause;
 				throw new ObjectStorageError("unavailable");
 			}
 		},

@@ -55,6 +55,7 @@ type ReservedPart = WorkspaceCheckpointPartV1 & {
 	readonly stored?: StoredFileObjectV1;
 };
 type ConfirmedPart = ReservedPart & { readonly stored: StoredFileObjectV1 };
+type RetiredPart = ReservedPart & { readonly requiresUploadFence?: true };
 type Result = {
 	readonly outcome: "saved" | "over_limit";
 	readonly requestDigest: string;
@@ -103,7 +104,7 @@ type State = {
 	>;
 	readonly lifecycle?: LifecycleAdmission;
 	readonly overLimitSince?: string;
-	readonly cleanup?: readonly ReservedPart[];
+	readonly cleanup?: readonly RetiredPart[];
 	readonly cleanupAttemptedAt?: string;
 };
 type CheckpointSql = Transaction | postgres.ReservedSql;
@@ -356,7 +357,16 @@ function confirmed(part: ReservedPart): part is ConfirmedPart {
 function retirePending(state: State): State {
 	if (!state.pending) return state;
 	const { pending, ...retained } = state;
-	return { ...retained, cleanup: [...(state.cleanup ?? []), ...pending.parts] };
+	return {
+		...retained,
+		cleanup: [
+			...(state.cleanup ?? []),
+			...pending.parts.map((part) => ({
+				...part,
+				requiresUploadFence: true as const,
+			})),
+		],
+	};
 }
 
 async function retireStalePending(
@@ -402,13 +412,12 @@ type CleanupStorage = FileReconciliationStorageV1 & {
 	fenceUpload(objectRef: string): Promise<{ readonly version: string }>;
 };
 
-async function removeRetiredPart(storage: CleanupStorage, part: ReservedPart) {
-	if (part.stored) {
+async function removeRetiredPart(storage: CleanupStorage, part: RetiredPart) {
+	if (part.stored && !part.requiresUploadFence) {
 		await storage.remove(part.objectRef, part.stored.version);
 		return true;
 	}
-	// The retired intent never pinned a version. Fence any late conditional PUT
-	// before enumerating the immutable versions for this one reserved key.
+	// An abandoned intent can still have a PUT in flight, even after recording a part.
 	const fence = await storage.fenceUpload(part.objectRef);
 	const page = await storage.scan(null, 16, part.objectRef);
 	for (const object of page.objects) {
@@ -821,7 +830,7 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 			if (!claim?.owned) return false;
 			try {
 				await client`begin`;
-				let parts: readonly ReservedPart[];
+				let parts: readonly RetiredPart[];
 				try {
 					const row = await allocation(client, target.conversation_id, true);
 					if (!row || row.sandbox_id !== target.sandbox_id) {

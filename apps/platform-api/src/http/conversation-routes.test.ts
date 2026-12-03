@@ -9,8 +9,10 @@ import {
 	ConversationSseMessageV2Schema,
 	ExecutionDetailProjectionV1Schema,
 	ExecutionDetailProjectionV2Schema,
+	PersistedConversationEventV2Schema,
 	PilotProtocolErrorV1Schema,
 	runtimeEvidenceOpenApiPathsV1,
+	TaskSseMessageV1Schema,
 } from "@agent-infra/contracts/pilot";
 import { ConversationExecutionError } from "@agent-infra/platform-core";
 import { ConversationEventWakeHubV1 } from "@agent-infra/platform-store";
@@ -25,6 +27,7 @@ import {
 	eventProjectionV1,
 	registerConversationRoutes,
 } from "./conversation-routes.js";
+import { taskEventProjection } from "./task-route-support.js";
 
 const identity = {
 	schemaVersion: 1 as const,
@@ -3692,31 +3695,112 @@ describe("Runtime safety evidence read (Spec §18.5.1, #4358 I1)", () => {
 	});
 });
 
-it("projects only a Platform checkpoint receipt as the structured unsaved fact", () => {
-	const summary = {
-		eventType: "execution.detail",
-		eventPayload: {
+it.each([false, true])(
+	"negotiates the trusted checkpoint event for V2 history, detail and SSE (opt-in %s)",
+	async (negotiated) => {
+		const summary = {
+			eventType: "execution.detail",
+			eventPayload: {
+				type: "execution.detail",
+				category: "status",
+				summary: "本轮改动未保存",
+			},
+			eventId: "event-checkpoint",
+			executionId: "execution-1",
+			conversationId: "conversation-1",
+			conversationCursor: "cursor-checkpoint",
+			sequence: 1,
+			occurredAt: new Date("2026-12-03T00:00:00Z"),
+			traceId: null,
+		} as const;
+		const status = {
+			...summary,
+			eventId: "event-terminal",
+			sequence: 3,
+			conversationCursor: "cursor-terminal",
+			eventType: "execution.status",
+			eventPayload: { type: "execution.status", status: "completed" },
+		};
+		const checkpoint = {
+			...summary,
+			eventId: "event-trusted-checkpoint",
+			sequence: 2,
+			conversationCursor: "cursor-trusted-checkpoint",
+			workspaceCheckpointOverLimit: true as const,
+		};
+		const events = [summary, checkpoint, status];
+		const input = dependencies();
+		const scope = { actorId: identity.userId, channelId: "web" };
+		const detail = await input.query.get(scope, conversation.conversationId);
+		const execution = await input.query.getExecution(
+			scope,
+			conversation.conversationId,
+			"execution-1",
+		);
+		if (!detail || !execution) throw new Error("Missing projection fixtures");
+		vi.mocked(input.query.get).mockResolvedValue({ ...detail, events });
+		vi.mocked(input.query.getExecution).mockResolvedValue({
+			...execution,
+			events,
+		});
+		input.query.replay = vi
+			.fn()
+			.mockResolvedValueOnce({
+				outcome: "events",
+				events,
+				resumeCursor: status.conversationCursor,
+			})
+			.mockResolvedValue({
+				outcome: "reload",
+				reason: "cursor_expired",
+				resumeCursor: status.conversationCursor,
+			});
+		const { app } = testApp(input);
+		const headers = negotiated
+			? { "x-platform-workspace-checkpoint-events": "1" }
+			: {};
+		const path = "/api/v2/conversations/conversation-1";
+		const history = ConversationDetailProjectionV2Schema.parse(
+			await (await app.request(path, { headers })).json(),
+		);
+		const projected = ExecutionDetailProjectionV2Schema.parse(
+			await (
+				await app.request(`${path}/executions/execution-1`, { headers })
+			).json(),
+		);
+		const sse = await (await app.request(`${path}/events`, { headers })).text();
+		const streamed = sse
+			.split("\n")
+			.filter((line) => line.startsWith("data: "))
+			.map((line) =>
+				ConversationSseMessageV2Schema.parse(JSON.parse(line.slice(6))),
+			)
+			.filter((event) => event.kind === "event");
+		expect(streamed).toEqual(history.events);
+		expect(projected.events).toEqual(history.events);
+		expect(
+			history.events.map((event) => [event.type, event.conversationCursor]),
+		).toEqual([
+			["execution.detail", summary.conversationCursor],
+			[
+				negotiated ? "execution.workspace_checkpoint" : "execution.detail",
+				checkpoint.conversationCursor,
+			],
+			["execution.status", status.conversationCursor],
+		]);
+		if (negotiated)
+			expect(history.events[1]).toMatchObject({
+				payload: { outcome: "over_limit" },
+			});
+		else
+			for (const event of history.events)
+				PersistedConversationEventV2Schema.parse(event);
+		expect(eventProjectionV1(checkpoint)).toBeUndefined();
+		expect(
+			TaskSseMessageV1Schema.parse(taskEventProjection(checkpoint)),
+		).toMatchObject({
 			type: "execution.detail",
-			category: "status",
-			summary: "本轮改动未保存",
-		},
-		eventId: "event-checkpoint",
-		executionId: "execution-checkpoint",
-		conversationId: "conversation-checkpoint",
-		conversationCursor: "cursor-checkpoint",
-		sequence: 1,
-		occurredAt: new Date("2026-12-03T00:00:00Z"),
-		traceId: null,
-	} as const;
-	expect(eventProjection(summary)).toMatchObject({ type: "execution.detail" });
-	expect(
-		eventProjection({ ...summary, workspaceCheckpointOverLimit: true }),
-	).toMatchObject({
-		schemaVersion: 2,
-		type: "execution.workspace_checkpoint",
-		payload: { outcome: "over_limit" },
-	});
-	expect(
-		eventProjectionV1({ ...summary, workspaceCheckpointOverLimit: true }),
-	).toBeUndefined();
-});
+			conversationCursor: checkpoint.conversationCursor,
+		});
+	},
+);

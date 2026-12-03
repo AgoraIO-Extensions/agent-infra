@@ -1,6 +1,7 @@
 import {
 	ConversationDetailProjectionV2Schema,
 	ConversationSseMessageV2Schema,
+	WORKSPACE_CHECKPOINT_EVENTS_HEADER,
 } from "@agent-infra/contracts/pilot";
 import type { Client } from "../../pilot/generated-v2/client/index.js";
 import { client as defaultClient } from "../../pilot/generated-v2/client.gen.js";
@@ -14,6 +15,11 @@ import {
 	type ConversationReadFailure,
 	responseFailure,
 } from "./execution-detail.js";
+
+const timelineHeaders = {
+	"x-platform-conversation-archive": "1",
+	[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: "1",
+} as const;
 
 /** Use the generated history union for both history and streamed events. */
 export type ConversationTimelineEventV2 =
@@ -361,7 +367,7 @@ export function createConversationTimeline({
 		try {
 			result = await getConversationV2({
 				client,
-				headers: { "x-platform-conversation-archive": "1" },
+				headers: timelineHeaders,
 				path: { conversationId: session.conversationId },
 				signal: request.signal,
 				responseStyle: "fields",
@@ -452,7 +458,7 @@ export function createConversationTimeline({
 		try {
 			result = await getConversationV2({
 				client,
-				headers: { "x-platform-conversation-archive": "1" },
+				headers: timelineHeaders,
 				path: { conversationId: session.conversationId },
 				query: { beforeCursor },
 				signal: request.signal,
@@ -533,7 +539,7 @@ export function createConversationTimeline({
 		try {
 			const { stream } = await streamConversationEventsV2({
 				client,
-				headers: { "x-platform-conversation-archive": "1" },
+				headers: timelineHeaders,
 				path: { conversationId: session.conversationId },
 				query: session.cursor === null ? undefined : { cursor: session.cursor },
 				signal: request.signal,
