@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import {
 	CreateBucketCommand,
 	PutBucketVersioningCommand,
+	PutObjectCommand,
 	S3Client,
 } from "@aws-sdk/client-s3";
 import { createEvaluationObjectStorageV1 } from "./evaluation-storage.js";
@@ -11,9 +12,18 @@ import { createS3ObjectStorageV1 } from "./s3.ts";
 
 const execFile = promisify(callback);
 export async function startMinioFileFixtureV1(
-	contentPolicy: "file" | "skill-package" = "file",
+	contentPolicy: "file" | "skill-package" | "workspace-checkpoint" = "file",
 	purpose?: "eval",
 ) {
+	const prefix =
+		purpose === "eval"
+			? "eval/"
+			: contentPolicy === "skill-package"
+				? "skill-packages/"
+				: contentPolicy === "workspace-checkpoint"
+					? "workspace-checkpoints/"
+					: "files/";
+
 	const name = `agent-infra-442-s3-${randomUUID()}`;
 	const credentials = {
 		accessKeyId: "file_contract",
@@ -73,12 +83,7 @@ export async function startMinioFileFixtureV1(
 			region: "us-east-1",
 			credentials,
 			bucket: "file-contract",
-			prefix:
-				purpose === "eval"
-					? "eval/"
-					: contentPolicy === "skill-package"
-						? "skill-packages/"
-						: "files/",
+			prefix,
 			contentPolicy,
 			maxObjectBytes: 1024 * 1024,
 			timeoutMs: 10000,
@@ -96,12 +101,18 @@ export async function startMinioFileFixtureV1(
 			storage,
 			client,
 			bucket: "file-contract",
-			prefix:
-				purpose === "eval"
-					? "eval/"
-					: contentPolicy === "skill-package"
-						? "skill-packages/"
-						: "files/",
+			prefix,
+			async replace(objectRef: string, body: Buffer, mediaType: string) {
+				if (!client) throw new Error("Missing fixture client");
+				await client.send(
+					new PutObjectCommand({
+						Bucket: "file-contract",
+						Key: `${prefix}${objectRef}`,
+						Body: body,
+						ContentType: mediaType,
+					}),
+				);
+			},
 			async close() {
 				storage.close();
 				client?.destroy();

@@ -83,6 +83,7 @@ import {
 	TaskAuthorizationStoreError,
 } from "./task-authorization.ts";
 import { openPostgresWorkloadReconciliationStoreV1 } from "./workload-reconciliation.ts";
+import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
 let databaseUrl = "";
 let client: ReturnType<typeof postgres>;
@@ -705,6 +706,162 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			}
 		},
 	);
+
+	it("pins the original checkpoint sequence before dispatch and holds a Host terminal response until it is saved", async () => {
+		const work = await seed();
+		await client`update platform.session_sandbox_allocations
+			set workspace_storage = 'checkpoint' where conversation_id = ${work.conversationId}`;
+		const { store, decision } = await claim(work.itemId);
+		try {
+			if (decision.outcome !== "claimed") throw new Error("Expected claim");
+			expect(
+				await store.prepareRuntimeDispatch({
+					claim: decision.claim,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			await expect(
+				client`select required_checkpoint_sequence::int as sequence
+					from platform.conversation_executions where execution_id = ${work.executionId}`,
+			).resolves.toEqual([{ sequence: 1 }]);
+			expect(
+				await store.recordRuntimeResponse({
+					claim: decision.claim,
+					hostSessionRef: "checkpoint-host",
+					transition: {
+						executionStatus: "completed",
+						conversationStatus: "ready",
+					},
+				}),
+			).toBe(false);
+			expect((await dispatchState(work))?.execution_status).toBe("unknown");
+			const admission = await store.readWorkspaceCheckpointDispatch(
+				decision.claim,
+			);
+			if (!admission) throw new Error("Expected checkpoint authority");
+			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(databaseUrl);
+			try {
+				const request = {
+					sessionId: work.conversationId,
+					purpose: "round" as const,
+					operationId: admission.operationId,
+					authorize: () => true,
+				};
+				const part = { sizeBytes: 4, sha256: "a".repeat(64) };
+				const reserved = await checkpoints.reserve(
+					request,
+					{ kind: "full", baseSequence: 0, workspaceBytes: 4, parts: [part] },
+					{ maxDeltas: 2, maxDeltaBytes: 1024, maxPartBytes: 1024 },
+				);
+				if (reserved?.outcome !== "upload" || !reserved.intent.parts[0])
+					throw new Error("Expected a checkpoint part");
+				expect(
+					await checkpoints.recordPart(
+						request,
+						0,
+						reserved.intent.parts[0].objectRef,
+						{
+							...part,
+							mediaType: "application/octet-stream",
+							etag: "fake-etag",
+							version: "fixed-version",
+						},
+					),
+				).toBe(true);
+				await expect(
+					checkpoints.confirm(request, async () => true),
+				).resolves.toEqual({ outcome: "saved", sequence: 1 });
+				await expect(
+					store.recordRuntimeResponse({
+						claim: decision.claim,
+						hostSessionRef: "checkpoint-host",
+						transition: {
+							executionStatus: "completed",
+							conversationStatus: "ready",
+						},
+					}),
+				).resolves.toBe(true);
+			} finally {
+				await checkpoints.close();
+			}
+		} finally {
+			await store.close();
+		}
+	});
+
+	it("publishes the original Host result with an unsaved notice only for a confirmed over-limit measurement", async () => {
+		const work = await seed();
+		await client`update platform.session_sandbox_allocations
+			set workspace_storage = 'checkpoint' where conversation_id = ${work.conversationId}`;
+		const { store, decision } = await claim(work.itemId);
+		const checkpoints = new PostgresWorkspaceCheckpointStoreV1(databaseUrl);
+		try {
+			if (decision.outcome !== "claimed") throw new Error("Expected claim");
+			const owned = decision.claim;
+			expect(
+				await store.prepareRuntimeDispatch({
+					claim: owned,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			const admission = await store.readWorkspaceCheckpointDispatch(owned);
+			if (!admission) throw new Error("Expected original checkpoint authority");
+			const terminal = () =>
+				store.recordRuntimeResponse({
+					claim: owned,
+					hostSessionRef: "checkpoint-host",
+					transition: {
+						executionStatus: "completed",
+						conversationStatus: "ready",
+					},
+				});
+			const request = {
+				sessionId: work.conversationId,
+				operationId: admission.operationId,
+				purpose: "round" as const,
+				authorize: () => true,
+			};
+			const limits = { maxDeltas: 3, maxDeltaBytes: 1024, maxPartBytes: 1024 };
+			const atLimit = 10 * 1024 ** 3;
+			await expect(
+				checkpoints.reserve(
+					request,
+					{
+						kind: "over_limit",
+						baseSequence: 0,
+						workspaceBytes: atLimit,
+					},
+					limits,
+				),
+			).resolves.toEqual({ outcome: "invalid" });
+			await expect(terminal()).resolves.toBe(false);
+			await expect(
+				checkpoints.reserve(
+					request,
+					{
+						kind: "over_limit",
+						baseSequence: 0,
+						workspaceBytes: atLimit + 1,
+					},
+					limits,
+				),
+			).resolves.toEqual({ outcome: "over_limit", sequence: 1 });
+			await expect(terminal()).resolves.toBe(true);
+			await expect(terminal()).resolves.toBe(true);
+			expect((await dispatchState(work))?.execution_status).toBe("completed");
+			await expect(client`select event_payload->>'summary' as notice
+				from platform.conversation_events where execution_id=${work.executionId} and event_type='execution.detail'`).resolves.toEqual(
+				[{ notice: "本轮改动未保存" }],
+			);
+			await expect(client`select checkpoint_state->'current' as current
+				from platform.session_sandbox_allocations where conversation_id=${work.conversationId}`).resolves.toEqual(
+				[{ current: null }],
+			);
+		} finally {
+			await checkpoints.close();
+			await store.close();
+		}
+	});
 
 	it("pins the registered managed instance on first dispatch and rejects a late registration after replacement", async () => {
 		const work = await seed();

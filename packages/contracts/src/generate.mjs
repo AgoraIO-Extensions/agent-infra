@@ -17,6 +17,7 @@ import {
 	fileOpenApiPathsV1,
 	fileSchemasV1,
 	runtimeFileExchangeOpenApiPathsV1,
+	workspaceCheckpointFilePathsV1,
 } from "./files.ts";
 import {
 	IdempotencyKeyV1Schema,
@@ -1270,6 +1271,7 @@ function buildArtifacts() {
 				...fileOpenApiPathsV1,
 				...fileExchangeOpenApiPathsV1,
 				...runtimeFileExchangeOpenApiPathsV1,
+				...workspaceCheckpointFilePathsV1,
 			},
 			components: { schemas: fileSchemasV1 },
 		}),

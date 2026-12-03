@@ -161,6 +161,11 @@ export const conversationExecutions = platformSchema.table(
 		taskWaitDeadline: timestamp("task_wait_deadline", { withTimezone: true }),
 		// Legacy rows remain unbound and cannot be dispatched as isolated Sessions.
 		sandboxId: text("sandbox_id"),
+		requiredCheckpointSequence: bigint("required_checkpoint_sequence", {
+			mode: "number",
+		}),
+		checkpointAdmission: jsonb("checkpoint_admission"),
+		checkpointResult: jsonb("checkpoint_result"),
 		// #3373：本次进入 unknown 的时间，由触发器随状态迁移维护，离开 unknown 时清除；
 		// 墙钟恢复预算只读这一列。
 		unknownSince: timestamp("unknown_since", { withTimezone: true }),
@@ -179,6 +184,16 @@ export const conversationExecutions = platformSchema.table(
 		personalPreviousExecutionId: text("personal_previous_execution_id"),
 	},
 	(table) => [
+		check(
+			"conversation_execution_checkpoint_sequence_safe",
+			sql`${table.requiredCheckpointSequence} between 1 and 9007199254740991`,
+		),
+		check(
+			"conversation_execution_checkpoint_binding",
+			sql`(${table.requiredCheckpointSequence} is null or ${table.sandboxId} is not null)
+				and ((${table.checkpointAdmission} is null) = (${table.requiredCheckpointSequence} is null))
+				and (${table.checkpointResult} is null or ${table.requiredCheckpointSequence} is not null)`,
+		),
 		foreignKey({
 			columns: [table.externalServiceId, table.externalServiceRevision],
 			foreignColumns: [
@@ -619,6 +634,11 @@ export const conversationEvents = platformSchema.table(
 						OR (
 							${table.eventType} = 'execution.status'
 							AND (${table.eventPayload}->>'status' in ('cancelled', 'failed', 'unknown')) IS TRUE
+						) OR (
+							${table.eventType} = 'execution.detail'
+							AND ${table.adapterEventKey} = 'platform:workspace-checkpoint-over-limit'
+							AND (${table.eventPayload}->>'category' = 'status'
+								AND ${table.eventPayload}->>'summary' = '本轮改动未保存') IS TRUE
 						)
 					)
 				)`,

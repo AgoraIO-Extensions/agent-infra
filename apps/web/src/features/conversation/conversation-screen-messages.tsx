@@ -354,6 +354,13 @@ export function ConversationMessages({
 					? executionNotice.text
 					: undefined
 			}
+			workspaceUnsaved={events.some(
+				(event) =>
+					event.executionId === executionId &&
+					event.type === "execution.detail" &&
+					event.payload.category === "status" &&
+					event.payload.summary === "本轮改动未保存",
+			)}
 			fallback={executionId ? fallbacks.get(executionId) : undefined}
 			earlier={
 				bodyKind === "not_loaded"
@@ -809,6 +816,7 @@ function AssistantReply({
 	onExecution,
 	stop,
 	notice,
+	workspaceUnsaved,
 	fallback,
 	earlier,
 	versions,
@@ -838,6 +846,7 @@ function AssistantReply({
 	onExecution: (id: string) => void;
 	stop?: ConversationStopControl;
 	notice?: string;
+	workspaceUnsaved?: boolean;
 	fallback?: ModelFallback;
 	earlier?: { loading: boolean; failed: boolean; onLoad: () => void };
 	versions?: ReactNode;
@@ -930,6 +939,12 @@ function AssistantReply({
 	} else if (status === undefined) {
 		segments.push("消息已保存；回复状态以执行记录为准");
 	}
+	if (workspaceUnsaved)
+		segments.push(
+			<span key="workspace-unsaved" role="status">
+				本轮改动未保存
+			</span>,
+		);
 	if (notice)
 		segments.push(
 			<span key="notice" role="status">

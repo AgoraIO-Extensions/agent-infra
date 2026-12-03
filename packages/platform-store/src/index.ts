@@ -328,6 +328,14 @@ export {
 	type PostgresWorkloadStateReaderV1,
 	verifiedSessionDeploymentV1,
 } from "./workload-reconciliation.js";
+export {
+	PostgresWorkspaceCheckpointStoreV1,
+	type WorkspaceCheckpointAccessV1,
+	type WorkspaceCheckpointLimitsV1,
+	type WorkspaceCheckpointPartV1,
+	type WorkspaceCheckpointScopeV1,
+	type WorkspaceCheckpointUploadV1,
+} from "./workspace-checkpoint-store.js";
 export { PostgresWorkspaceSnapshotBindingStoreV1 } from "./workspace-snapshot-bindings.ts";
 export {
 	openPostgresWorkspaceSnapshotMaterializationReaderV1,

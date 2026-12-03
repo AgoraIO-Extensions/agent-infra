@@ -17,7 +17,10 @@ export * from "./text.js";
  * 文件用途带声明类型时（Adapter 写入与完成确认），纯文本按 `resolveFileMediaTypeV1` 采用平台
  * 白名单内的声明子类型（#3257）；没有声明类型的调用（企微入站、结果发布）得到字节识别结果。
  */
-export type ObjectContentPolicyV1 = "file" | "skill-package";
+export type ObjectContentPolicyV1 =
+	| "file"
+	| "skill-package"
+	| "workspace-checkpoint";
 
 export interface FileContentFactsV1 {
 	readonly sizeBytes: number;
@@ -40,6 +43,7 @@ export function createContentProbe(
 			sizeBytes += chunk.byteLength;
 			if (sizeBytes > maxBytes) throw new Error("File content limit exceeded");
 			hash.update(chunk);
+			if (policy === "workspace-checkpoint") return;
 			if (
 				policy === "skill-package" &&
 				declaredMediaType === "application/json"
@@ -56,6 +60,15 @@ export function createContentProbe(
 			text.write(chunk);
 		},
 		async finish() {
+			if (policy === "workspace-checkpoint") {
+				if (declaredMediaType !== "application/octet-stream" || sizeBytes === 0)
+					throw new Error("Invalid checkpoint archive part");
+				return {
+					sizeBytes,
+					mediaType: declaredMediaType,
+					sha256: hash.digest("hex"),
+				};
+			}
 			if (
 				policy === "skill-package" &&
 				declaredMediaType !== "application/zip" &&

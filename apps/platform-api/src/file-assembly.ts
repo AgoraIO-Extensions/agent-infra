@@ -22,6 +22,7 @@ import {
 	PostgresConversationQueryV1,
 	PostgresFileLimitDeclarationStoreV1,
 	PostgresFileStoreV1,
+	PostgresWorkspaceCheckpointStoreV1,
 	type RuntimeFileExchangeCredentialScopeRequestV1,
 	type RuntimeFileExchangeCredentialScopeResponseV1,
 } from "@agent-infra/platform-store";
@@ -43,7 +44,10 @@ import {
 	resolveIdentity,
 } from "./http/identity.js";
 
+import type { WorkspaceCheckpointFileDeploymentV1 } from "./http/workspace-checkpoint-routes.js";
+
 export interface PlatformFileDeploymentV1 {
+	readonly checkpoints?: WorkspaceCheckpointFileDeploymentV1;
 	readonly storage: ObjectStorageDataV1;
 	readonly issuer: string;
 	readonly keyVersion: string;
@@ -337,7 +341,18 @@ export function assemblePlatformFilesV1(input: {
 			},
 		};
 	}
+	const checkpointStore =
+		deployment.checkpoints &&
+		new PostgresWorkspaceCheckpointStoreV1(input.databaseUrl);
 	const dependencies: FileRoutesDependenciesV1 = {
+		...(deployment.checkpoints &&
+			checkpointStore && {
+				checkpoints: {
+					...deployment.checkpoints,
+					store: checkpointStore,
+					services: serviceMappings,
+				},
+			}),
 		service,
 		storage: deployment.storage,
 		codec,
@@ -557,6 +572,7 @@ export function assemblePlatformFilesV1(input: {
 		readLimits,
 		close: async () => {
 			await store.close();
+			await checkpointStore?.close();
 			await ownedLimitDeclarations?.close();
 			await ownedSandboxCredentials?.close();
 		},

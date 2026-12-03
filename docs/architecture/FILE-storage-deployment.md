@@ -95,6 +95,15 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 沿既有受保护路径注入。部署分别设置检查点数据面的大小、时间和并发边界，支持工程合同规定
 的恢复链和 PRD 配额，附件与结果文件的 FileLimits 继续单独应用。
 
+Platform API 的文件部署配置可添加 `checkpoints`，指定独占的 `region`、`bucket` 和
+`prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
+`maxConcurrentTransfers`。自定义后端可同时指定 `endpoint`、`credentialsFile`。
+`maxPartBytes` 允许 128 MiB 至 1 GiB，一个归档至多 128 段。协议见
+[文件数据面 OpenAPI](../../packages/contracts/artifacts/openapi/files.v1.openapi.json)。
+受信控制面分发的 `X-Platform-Checkpoint-Operation` 与会话专属 token 一起使用，按凭据处理。
+`full_required` 要求沿同一操作上传完整包。恢复元数据按链顺序列出归档与各段摘要和大小，
+内容按整条链的从零开始段号读取。档案格式和工作区实测用量由受信 Host 与恢复 init 共同遵守。
+
 ### OSS 契约探测
 
 由部署提供独占且为空的测试前缀、endpoint、region、bucket 和该前缀的最小权限凭据。把

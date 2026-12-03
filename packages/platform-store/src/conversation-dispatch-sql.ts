@@ -766,6 +766,31 @@ async function insertPlatformExecutionStatus(
 		limit 1
 	`;
 	if (existing) return;
+	await insertPlatformConversationEvent(
+		transaction,
+		conversationId,
+		executionId,
+		{ type: "execution.status", status },
+	);
+}
+
+export async function insertPlatformConversationEvent(
+	transaction: Transaction,
+	conversationId: string,
+	executionId: string,
+	event:
+		| { type: "execution.status"; status: "cancelled" | "failed" | "unknown" }
+		| { type: "execution.detail"; category: "status"; summary: string },
+	idempotencyKey?: string,
+) {
+	if (
+		idempotencyKey &&
+		(
+			await transaction`select 1 from platform.conversation_events
+		where execution_id=${executionId} and source='platform' and adapter_event_key=${idempotencyKey}`
+		).length > 0
+	)
+		return;
 	const [sequence] = await transaction<{ value: string }[]>`
 		update platform.conversation_executions
 		set last_event_sequence = last_event_sequence + 1
@@ -781,13 +806,12 @@ async function insertPlatformExecutionStatus(
 	`;
 	if (!sequence || !cursor) throw new StaleDispatchLease();
 	const eventId = randomUUID();
-	const event = { type: "execution.status", status } as const;
 	await transaction`
 		insert into platform.conversation_events
 			(event_id, conversation_id, execution_id, adapter_event_key, sequence,
 			 conversation_cursor, event_type, event_payload, event_digest, source,
 			 runtime_cursor, occurred_at)
-		values (${eventId}, ${conversationId}, ${executionId}, ${`platform:${eventId}`},
+		values (${eventId}, ${conversationId}, ${executionId}, ${idempotencyKey ?? `platform:${eventId}`},
 			${sequence.value}, ${cursor.value}, ${event.type}, ${transaction.json(event)},
 			${createHash("sha256").update(JSON.stringify(event)).digest("hex")},
 			'platform', null, clock_timestamp())

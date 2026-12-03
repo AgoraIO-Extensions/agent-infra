@@ -8,6 +8,7 @@ import { ExecutionGrantV1Schema } from "./pilot/delegated.ts";
 import { RuntimeExecutionGrantV4Schema } from "./runtime/host-v4.ts";
 import { SandboxWorkspaceReferenceV1Schema } from "./workspace-reference.ts";
 
+export * from "./workspace-checkpoint-files.ts";
 export * from "./workspace-reference.ts";
 
 export const FileDescriptorV1Schema = z.strictObject({

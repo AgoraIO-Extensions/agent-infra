@@ -2434,6 +2434,32 @@ function isRuntimeFileExchangeV2OpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// #4989 adds only the protected workspace checkpoint operations.
+function isWorkspaceCheckpointFileOpenApiAddition(previous, current) {
+	const root =
+		"/internal/v1/files/conversations/{conversationId}/checkpoints/{purpose}";
+	const paths = [root, `${root}/parts/{part}`, `${root}/confirm`];
+	if (
+		paths.some(
+			(path) =>
+				previous.paths?.[path] !== undefined ||
+				current.paths?.[path] === undefined,
+		)
+	)
+		return false;
+	const added = Object.fromEntries(
+		paths.map((path) => [path, current.paths[path]]),
+	);
+	if (
+		createHash("sha256").update(JSON.stringify(added)).digest("hex") !==
+		"c6bc5a69886453b71ede30d3b72d6ed98d415ee25ee92a7e4fa3b24744232298"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	for (const path of paths) delete normalized.paths[path];
+	return sameValue(previous, normalized);
+}
+
 // Only the reviewed #442 additive file surface may differ; every old contract remains exact.
 function isFileAuthorityOpenApiAddition(previous, current) {
 	const paths = [
@@ -8905,6 +8931,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!isScopedAuditCredentialSecurityAddition(previous, current) &&
 			!isRuntimeFileExchangeOpenApiAddition(previous, current) &&
 			!isRuntimeFileExchangeV2OpenApiAddition(previous, current) &&
+			!isWorkspaceCheckpointFileOpenApiAddition(previous, current) &&
 			!isFileAuthorityOpenApiAddition(previous, current) &&
 			!isCustomAgentModelSelectionOpenApiAddition(previous, current) &&
 			!isRuntimeOperationIdentityOpenApiAddition(previous, current) &&

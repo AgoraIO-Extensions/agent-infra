@@ -275,14 +275,11 @@ export async function createProductionPlatformFileDeploymentV1(
 	} catch {
 		invalid("configurationFile");
 	}
-	const root = strictRecord(parsed, [
-		"schemaVersion",
-		"storage",
-		"signing",
-		"runtime",
-		"limits",
-		"services",
-	]);
+	const root = strictRecord(
+		parsed,
+		["schemaVersion", "storage", "signing", "runtime", "limits", "services"],
+		["checkpoints"],
+	);
 	if (root.schemaVersion !== 1) invalid("schemaVersion");
 
 	const storage = strictRecord(
@@ -480,8 +477,103 @@ export async function createProductionPlatformFileDeploymentV1(
 		invalid("storage");
 	}
 
+	const checkpoints =
+		root.checkpoints === undefined
+			? undefined
+			: await (async () => {
+					const source = strictRecord(
+						root.checkpoints,
+						[
+							"region",
+							"bucket",
+							"prefix",
+							"maxPartBytes",
+							"timeoutMs",
+							"maxConcurrentTransfers",
+							"maxDeltas",
+							"maxDeltaBytes",
+						],
+						["endpoint", "credentialsFile"],
+					);
+					const region = printable(source.region, "checkpoints.region");
+					const bucket = text(source.bucket, 255, "checkpoints.bucket");
+					const prefix = text(source.prefix, 256, "checkpoints.prefix");
+					if (
+						/[\s/]/.test(bucket) ||
+						!PREFIX.test(prefix) ||
+						(bucket === storageBucket && prefix === storagePrefix)
+					)
+						invalid("checkpoints.storage");
+					const url =
+						source.endpoint === undefined
+							? undefined
+							: endpoint(source.endpoint, "checkpoints.endpoint");
+					const keys =
+						source.credentialsFile === undefined
+							? undefined
+							: await credentials(
+									read,
+									absolutePath(
+										source.credentialsFile,
+										"checkpoints.credentialsFile",
+									),
+								);
+					const maxPartBytes = integer(
+						source.maxPartBytes,
+						128 * 1024 ** 2,
+						1024 ** 3,
+						"checkpoints.maxPartBytes",
+					);
+					const timeoutMs = integer(
+						source.timeoutMs,
+						1,
+						600_000,
+						"checkpoints.timeoutMs",
+					);
+					const maxConcurrentTransfers = integer(
+						source.maxConcurrentTransfers,
+						1,
+						512,
+						"checkpoints.maxConcurrentTransfers",
+					);
+					const maxDeltas = integer(
+						source.maxDeltas,
+						1,
+						64,
+						"checkpoints.maxDeltas",
+					);
+					const maxDeltaBytes = integer(
+						source.maxDeltaBytes,
+						1,
+						10 * 1024 ** 3,
+						"checkpoints.maxDeltaBytes",
+					);
+					try {
+						return {
+							maxPartBytes,
+							timeoutMs,
+							maxConcurrentTransfers,
+							maxDeltas,
+							maxDeltaBytes,
+							storage: createS3ObjectStorageV1({
+								region,
+								bucket,
+								prefix,
+								maxObjectBytes: maxPartBytes,
+								timeoutMs,
+								contentPolicy: "workspace-checkpoint",
+								...(keys && { credentials: keys }),
+								...(url && { endpoint: url }),
+							}),
+						};
+					} catch {
+						return invalid("checkpoints.storage");
+					}
+				})();
+
 	return {
 		storage: objectStorage,
+		...(checkpoints && { checkpoints }),
 		issuer: signingIssuer,
 		keyVersion: signingKeyVersion,
 		privateKey,
