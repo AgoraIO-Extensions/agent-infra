@@ -593,10 +593,23 @@ export class PostgresConnectionAssociationSourceV1 {
 		this.#client = postgres(input.databaseUrl, { max: 2 });
 	}
 
-	async persistent(agentId: string): Promise<boolean> {
+	async persistent(
+		agentId: string,
+		allowUnverifiedRegistration = false,
+	): Promise<boolean> {
 		const [row] = await this.#client<{ persistent: boolean }[]>`
 			select exists(
-				select 1 from platform.connection_consumer_registrations r where r.agent_id = ${agentId}
+				select 1 from platform.connection_consumer_registrations r
+				where r.agent_id = ${agentId} and (
+					not ${allowUnverifiedRegistration}::boolean
+					or r.status not in ('pending', 'failed', 'unknown')
+					or r.association_revision <> 0 or r.consumer_id is not null
+					or r.receipt is not null or r.consumer_revision is not null or r.registered_at is not null
+					or exists (
+						select 1 from platform.connection_consumer_disables d
+						where d.agent_id = r.agent_id and d.status <> 'not_required'
+					)
+				)
 			) or exists(
 				select 1 from platform.connection_association_generations g where g.agent_id = ${agentId}
 			) as persistent

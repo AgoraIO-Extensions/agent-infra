@@ -643,14 +643,17 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 	(driver) => prepareCoreSdkSession(false, driver, true),
 );
 
-it("routes an ordinary Web submit when the Agent has no Connection association", () =>
-	prepareCoreSdkSession(false, "codex", false, true));
+it("routes an ordinary Web submit when the original Session has no Consumer and registration is unavailable", () =>
+	prepareCoreSdkSession(false, "codex", false, "dispatch"));
+
+it("drains the original Core Session after the Worker loads a new Consumer", () =>
+	prepareCoreSdkSession(false, "codex", false, "drain"));
 
 async function prepareCoreSdkSession(
 	trial: boolean,
 	driver: "codex" | "pi" | "claude" | "acp" = "codex",
 	browser = false,
-	unconfiguredConnection = false,
+	unconfiguredConnection?: "dispatch" | "drain",
 ) {
 	const browserAvailableForDriver = browser && driver !== "codex";
 	const template = driver === "acp" ? "opencode" : driver;
@@ -1225,9 +1228,9 @@ async function prepareCoreSdkSession(
 		candidateUserId: claim.sandbox.principal.id,
 	} as const;
 	const readStandardBrowserRelease = vi.fn(async () => browserRelease);
-	const connectionCurrent = vi.fn(
-		async (agentId: string) => agentId === claim.sandbox.agentId,
-	);
+	const connectionCurrent = vi.fn<
+		NonNullable<WorkloadRuntimeOptionsV1["connectionUnconfiguredCurrent"]>
+	>(async (agentId) => agentId === claim.sandbox.agentId);
 	const businessOptions = {
 		workload: {
 			...f.options,
@@ -1285,7 +1288,29 @@ async function prepareCoreSdkSession(
 	const businessTarget = await businessResolver(businessRequest);
 	if (unconfiguredConnection) {
 		expect(businessTarget.connectionConsumer).toBeUndefined();
-		expect(connectionCurrent).toHaveBeenCalledWith(claim.sandbox.agentId);
+		expect(connectionCurrent).toHaveBeenCalledWith(claim.sandbox.agentId, true);
+		if (unconfiguredConnection === "dispatch") {
+			connectionCurrent.mockImplementation(
+				async (agentId, allow) =>
+					agentId === claim.sandbox.agentId && allow === true,
+			);
+			await expect(businessResolver(businessRequest)).resolves.toEqual(
+				businessTarget,
+			);
+			await expect(
+				businessResolver({
+					...businessRequest,
+					principal: { kind: "user", id: "actor-other" },
+				}),
+			).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+			const receiveWithoutConsumer = createProductionSessionSandboxReceiverV1(
+				businessOptions.workload,
+				{ serviceToken: sessionSandboxDeploymentTokenFixture },
+			);
+			await expect(receiveWithoutConsumer(claim, signal)).rejects.toMatchObject(
+				{ code: "policy" },
+			);
+		}
 		connectionCurrent.mockResolvedValue(false);
 		await expect(businessResolver(businessRequest)).rejects.toMatchObject({
 			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
@@ -1296,9 +1321,34 @@ async function prepareCoreSdkSession(
 		await expect(businessResolver(businessRequest)).rejects.toMatchObject({
 			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
 		});
+		if (unconfiguredConnection === "dispatch") return;
+		const profile = {
+			schemaVersion: 1 as const,
+			publicOrigin: "https://connection.example.test",
+			mcpPath: "/mcp",
+			consumerId: "later-consumer",
+			audience: "connection-api",
+			egressProfile: { ref: "egress", revision: "r1" },
+		};
+		const snapshot = createRuntimeConnectionConsumerSnapshotV1(profile, {
+			schemaVersion: 1,
+			configFingerprint: connectionConsumerProfileFingerprintV1(profile),
+			egressEnforced: true,
+			source: { ref: "platform-deployment", revision: "r1" },
+		});
+		if (!snapshot) throw new Error("Missing approved Consumer fixture");
 		const drain = createProductionSessionSandboxReceiverV1(
 			{
 				...businessOptions.workload,
+				policy: {
+					...businessOptions.workload.policy,
+					connectionConsumerSnapshotsByAgent: {
+						[claim.sandbox.agentId]: snapshot,
+					},
+					connectionInstallationRevisionsByAgent: {
+						[claim.sandbox.agentId]: '["same-source","r1"]',
+					},
+				},
 				client: {
 					...businessOptions.workload.client,
 					async deleteResult(object) {
@@ -1319,6 +1369,27 @@ async function prepareCoreSdkSession(
 			(resource) => resource.kind === "PersistentVolumeClaim",
 		);
 		expect(pvc).toBeDefined();
+		const sandbox = f.resources.get(`Sandbox/${name}`) as
+			| { spec?: { podTemplate: V1Pod } }
+			| undefined;
+		const container = sandbox?.spec?.podTemplate.spec?.containers[0];
+		if (!container) throw new Error("Missing original Core runtime container");
+		const image = container.image;
+		container.image = "unapproved-runtime-image";
+		await expect(
+			drain(drainClaim({ ...f, claim }, ready), signal),
+		).rejects.toMatchObject({ code: "conflict" });
+		container.image = image;
+		const livePod = await f.client.read<V1Pod>("Pod", name);
+		const annotations = livePod?.metadata?.annotations;
+		if (!livePod || !annotations) throw new Error("Missing original Core Pod");
+		annotations[runtimeConnectionConsumerAnnotation] = snapshot;
+		await f.client.replace(livePod);
+		await expect(
+			drain(drainClaim({ ...f, claim }, ready), signal),
+		).rejects.toMatchObject({ code: "conflict" });
+		delete annotations[runtimeConnectionConsumerAnnotation];
+		await f.client.replace(livePod);
 		await expect(
 			drain(
 				drainClaim({ ...f, claim }, ready),

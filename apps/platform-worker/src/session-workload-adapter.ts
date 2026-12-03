@@ -87,6 +87,8 @@ import {
 	runtimeConnectionConsumerAnnotation,
 	runtimeConnectionConsumerControlPodV1,
 	runtimeConnectionConsumerProjectionV1,
+	runtimeConnectionInstallationRevisionEnvironment,
+	runtimeConnectionOAuthPublicationEnvironment,
 } from "./connection-consumer-projection.js";
 import {
 	connectionInstallInitializerV1,
@@ -3114,6 +3116,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 		pod: V1Pod,
 		previous: readonly SessionSandboxResourceIdentityV1[],
 		create: boolean,
+		controlPod?: V1Pod | null,
 	) => {
 		const pvc = await options.client.read(
 			"PersistentVolumeClaim",
@@ -3185,10 +3188,58 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			current.metadata.annotations?.[pvcUidAnnotation] !== pvcUid ||
 			current.spec.service !== false ||
 			current.spec.operatingMode !== "Running" ||
-			current.spec.volumeClaimTemplates?.length ||
-			stableJson(current.spec.podTemplate) !==
-				stableJson(expected.spec.podTemplate)
+			current.spec.volumeClaimTemplates?.length
 		)
+			throw new WorkloadKubernetesError("conflict");
+		let expectedTemplate = expected.spec.podTemplate;
+		if (controlPod !== undefined) {
+			// Re-render the owned original Core template without using a newer Consumer map.
+			const original = current.spec.podTemplate;
+			const connectionProjection = ({
+				metadata,
+				spec,
+			}: Pick<V1Pod, "metadata" | "spec">) => {
+				const env = spec?.containers.find(
+					(container) => container.name === sessionSandboxRuntimeContainerName,
+				)?.env;
+				return {
+					connectionConsumerSnapshot:
+						metadata?.annotations?.[runtimeConnectionConsumerAnnotation],
+					connectionInstallationRevision: env?.find(
+						(entry) =>
+							entry.name === runtimeConnectionInstallationRevisionEnvironment,
+					)?.value,
+					connectionInstallationOAuthPublication:
+						env?.find(
+							(entry) =>
+								entry.name === runtimeConnectionOAuthPublicationEnvironment,
+						)?.value === "true",
+				};
+			};
+			const connection = connectionProjection(original);
+			const recordedPodUid = previous.find(
+				(resource) => resource.kind === "Pod",
+			)?.uid;
+			if (
+				controlPod &&
+				recordedPodUid &&
+				controlPod.metadata?.uid === recordedPodUid &&
+				!isDeepStrictEqual(connection, connectionProjection(controlPod))
+			)
+				throw new WorkloadKubernetesError("conflict");
+			const observedPod = sessionSandboxResourcesV1({
+				...allocation,
+				...connection,
+			})[5];
+			expectedTemplate = {
+				metadata: {
+					labels: observedPod.metadata?.labels,
+					annotations: observedPod.metadata?.annotations,
+				},
+				spec: observedPod.spec,
+			};
+		}
+		if (stableJson(current.spec.podTemplate) !== stableJson(expectedTemplate))
 			throw new WorkloadKubernetesError("conflict");
 		return {
 			kind: "Sandbox" as const,
@@ -3817,9 +3868,10 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			const controller = allocation.podController
 				? await coreBinding(
 						allocation,
-						sessionSandboxResourcesV1(allocation)[5],
+						expectedPod,
 						previous,
 						false,
+						pod as V1Pod,
 					)
 				: undefined;
 			return (
@@ -3916,11 +3968,13 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 			const core = needsCoreBinding
 				? await coreBinding(
 						allocation,
-						purpose === "business"
-							? expectedResources[5]
-							: sessionSandboxResourcesV1(allocation)[5],
+						expectedResources[5],
 						previous,
 						false,
+						purpose === "control"
+							? ((observed.find(({ kind }) => kind === "Pod")?.current ??
+									null) as V1Pod | null)
+							: undefined,
 					)
 				: undefined;
 			if (core) resources.push(core);

@@ -174,7 +174,10 @@ export function openStartupConnectionDeliveryGuardV1(input: {
 	readonly startupLegacyAgentIds?: ReadonlySet<string>;
 }): {
 	readonly current: (agentId: string) => Promise<boolean>;
-	readonly unconfigured: (agentId: string) => Promise<boolean>;
+	readonly unconfigured: (
+		agentId: string,
+		allowUnverifiedRegistration?: boolean,
+	) => Promise<boolean>;
 	readonly manual: (agentId: string) => Promise<boolean>;
 	readonly close: () => Promise<void>;
 } {
@@ -182,7 +185,8 @@ export function openStartupConnectionDeliveryGuardV1(input: {
 		databaseUrl: input.databaseUrl,
 	});
 	return {
-		unconfigured: async (agentId) => !(await source.persistent(agentId)),
+		unconfigured: async (agentId, allowUnverifiedRegistration) =>
+			!(await source.persistent(agentId, allowUnverifiedRegistration)),
 		manual: (agentId) => source.manual(agentId),
 		current: createStartupConnectionSelectionGuardV1({
 			source,

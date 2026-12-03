@@ -155,10 +155,19 @@ function approvedConnectionConsumerTarget(
 	};
 }
 
-function emptyConnectionProjection(
-	policy: WorkloadRuntimeOptionsV1["policy"],
+async function currentEmptyConnection(
+	workload: Pick<
+		WorkloadRuntimeOptionsV1,
+		"policy" | "connectionManualCurrent" | "connectionUnconfiguredCurrent"
+	>,
 	agentId: string,
+	allow: {
+		readonly unconfigured: boolean;
+		readonly manual: boolean;
+		readonly unverifiedRegistration?: boolean;
+	},
 ) {
+	const { policy } = workload;
 	return (
 		policy.connectionConsumerSnapshot !== null &&
 		policy.connectionInstallationRevision !== null &&
@@ -171,24 +180,14 @@ function emptyConnectionProjection(
 				policy.connectionInstallationOAuthPublicationsByAgent,
 				agentId,
 			),
-		)
-	);
-}
-
-async function currentEmptyConnection(
-	workload: Pick<
-		WorkloadRuntimeOptionsV1,
-		"policy" | "connectionManualCurrent" | "connectionUnconfiguredCurrent"
-	>,
-	agentId: string,
-	allow: { readonly unconfigured: boolean; readonly manual: boolean },
-) {
-	return (
-		emptyConnectionProjection(workload.policy, agentId) &&
+		) &&
 		((allow.manual &&
 			(await workload.connectionManualCurrent?.(agentId)) === true) ||
 			(allow.unconfigured &&
-				(await workload.connectionUnconfiguredCurrent?.(agentId)) === true))
+				(await workload.connectionUnconfiguredCurrent?.(
+					agentId,
+					allow.unverifiedRegistration,
+				)) === true))
 	);
 }
 
@@ -303,7 +302,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			options.requireConnectionConsumerProfile,
 		);
 	}
-	const connectionConsumerFor = async (agentId: string, session: boolean) => {
+	const connectionConsumerFor = async (
+		agentId: string,
+		session: boolean,
+		readySession: boolean,
+	) => {
 		const perAgent = perAgentProfiles?.[agentId];
 		const perAgentSnapshots =
 			workload.policy?.connectionConsumerSnapshotsByAgent;
@@ -318,6 +321,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				(await currentEmptyConnection(workload, agentId, {
 					unconfigured: session,
 					manual: options.connectionInstallBootstrap !== undefined,
+					unverifiedRegistration: readySession,
 				}))
 			)
 				return undefined;
@@ -460,10 +464,18 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	};
 	return async (input) => {
 		try {
+			const readySession =
+				input.purpose === "business" &&
+				input.sandboxResource?.status === "ready" &&
+				input.sandboxResource?.observation?.status === "ready";
 			const connectionConsumer =
 				input.purpose === "control"
 					? undefined
-					: await connectionConsumerFor(input.agentId, !!input.conversationId);
+					: await connectionConsumerFor(
+							input.agentId,
+							!!input.conversationId,
+							readySession,
+						);
 			input.signal.throwIfAborted();
 			const state = input.workload;
 			const controlSource = input.sandboxResource?.controlSource;
@@ -827,7 +839,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						true,
 						// The recorded Session Secret is re-checked by identity (#3938).
 						resources?.find((resource) => resource.kind === "Secret"),
-						{ maintenanceBinding },
+						{ maintenanceBinding, readyForBusiness: readySession },
 						resources?.find((resource) => resource.kind === "Sandbox"),
 					);
 					if (sandboxResource.executorInstance) {
@@ -1661,6 +1673,7 @@ function createSessionSandboxAllocationResolverV1(
 		/** Store-recorded identity of this Sandbox's Session Secret, if any. */
 		recordedSecret?: SessionSandboxResourceIdentityV1,
 		observation?: {
+			readyForBusiness?: boolean;
 			maintenanceBinding: Awaited<
 				ReturnType<
 					NonNullable<WorkloadRuntimeOptionsV1["readMaintenanceBinding"]>
@@ -1812,15 +1825,13 @@ function createSessionSandboxAllocationResolverV1(
 		);
 		if (
 			desiredState === "running" &&
-			(requireCurrentTemplateTrust
-				? await currentEmptyConnection(workload, binding.agentId, {
-						unconfigured: true,
-						manual: resource.connectionInstallBootstrap !== undefined,
-					})
-				: workload.connectionUnconfiguredCurrent !== undefined &&
-					emptyConnectionProjection(workload.policy, binding.agentId))
+			requireCurrentTemplateTrust &&
+			(await currentEmptyConnection(workload, binding.agentId, {
+				unconfigured: true,
+				manual: resource.connectionInstallBootstrap !== undefined,
+				unverifiedRegistration: observation?.readyForBusiness,
+			}))
 		) {
-			// Drain checks the original Core Pod spec and UID without current delivery authority.
 			resource = {
 				...resource,
 				connectionConsumerSnapshot: undefined,

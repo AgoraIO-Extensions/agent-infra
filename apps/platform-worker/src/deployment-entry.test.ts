@@ -478,9 +478,10 @@ export async function readConnectionConsumerSourceSelectionV1() {
 }
 export class PostgresConnectionAssociationSourceV1 {
  constructor(input) { globalThis.associationSourceDatabase = input.databaseUrl; globalThis.associationSourceOpens = (globalThis.associationSourceOpens ?? 0) + 1; }
- async persistent(agentId) {
+ async persistent(agentId, allowUnverifiedRegistration) {
   (globalThis.associationReads ??= []).push(agentId);
   if (globalThis.associationSourceFailed) throw Error('controlled association source unavailable');
+  if ((globalThis.pendingConnectionAgents ?? []).includes(agentId)) return allowUnverifiedRegistration !== true;
   return (globalThis.persistentConnectionAgents ?? []).includes(agentId);
  }
  async manual(agentId) {
@@ -770,6 +771,10 @@ try {
      for (const agentId of ['agent-unconfigured', 'agent-registered']) {
        results[agentId] = await unconfigured(agentId);
      }
+     if (globalThis.pendingConnectionAgents) {
+       results.newSession = await unconfigured('agent-pending');
+       results.readySession = await unconfigured('agent-pending', true);
+     }
      globalThis.associationSourceFailed = true;
      try {
        results.unavailable = await unconfigured('agent-unconfigured');
@@ -1014,15 +1019,25 @@ it.each([
 		results: {
 			"agent-unconfigured": true,
 			"agent-registered": false,
+			newSession: false,
+			readySession: true,
 			unavailable: "rejected",
 		},
-		reads: ["agent-unconfigured", "agent-registered", "agent-unconfigured"],
+		reads: [
+			"agent-unconfigured",
+			"agent-registered",
+			"agent-pending",
+			"agent-pending",
+			"agent-unconfigured",
+		],
 	},
 	{
 		startup: "resolver failure",
 		results: {
 			"agent-unconfigured": false,
 			"agent-registered": false,
+			newSession: false,
+			readySession: false,
 			unavailable: false,
 		},
 		reads: [],
@@ -1057,6 +1072,7 @@ export async function resolveConnectionConsumerBindingsByAgent() { return {}; }
 				`${original}
 workloadInput.connectionConsumerRegistration = { policy: ${JSON.stringify(policy)} };
 globalThis.persistentConnectionAgents = ["agent-registered"];
+globalThis.pendingConnectionAgents = ["agent-pending"];
 ${resolver}
 `,
 			);

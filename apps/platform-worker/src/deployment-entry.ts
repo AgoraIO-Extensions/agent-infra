@@ -900,7 +900,10 @@ async function createPreparedOwning(
 		legacySelectionRequired && connectionDelivery
 			? connectionDelivery.current(agentId)
 			: true;
-	const connectionUnconfiguredCurrent = async (agentId: string) =>
+	const connectionUnconfiguredCurrent = async (
+		agentId: string,
+		allowUnverifiedRegistration?: boolean,
+	) =>
 		automaticRegistrationPolicy !== undefined &&
 		!registrationBindingsReadFailed &&
 		runtimeConnectionInstallationOAuthPublicationForAgentV1(
@@ -909,7 +912,10 @@ async function createPreparedOwning(
 			agentId,
 		) !== true &&
 		connectionDelivery !== undefined &&
-		(await connectionDelivery.unconfigured(agentId));
+		(await connectionDelivery.unconfigured(
+			agentId,
+			allowUnverifiedRegistration,
+		));
 	let resolvedProfilesByAgent = resolvedBindings
 		? Object.fromEntries(
 				Object.entries(resolvedBindings).map(([agentId, binding]) => {

@@ -141,4 +141,31 @@ describe("#4199 C2 current Owner manual association (real PostgreSQL)", () => {
 			expect(await source.manual("agent-a")).toBe(false);
 		}
 	});
+
+	it("ignores an unverified registration only for the original Session's empty projection", async () => {
+		const intent = planConnectionConsumerRegistrationV1({
+			policy: {
+				schemaVersion: 1,
+				sourceNamespace: "session-route-test",
+				revision: "policy-1",
+				callbackUrl: "https://platform.test/callback",
+				resource: "https://connection.test/mcp",
+				scope: "mcp",
+			},
+			platformAgentId: "agent-b",
+			platformOwnerId: "bob",
+			consumerName: "agent-b",
+		});
+		await sql`insert into platform.connection_consumer_registrations
+			(operation_id,agent_id,source_namespace,source_key,request_digest,idempotency_key,request)
+			values (${intent.operationId},'agent-b',${intent.sourceNamespace},${intent.sourceKey},${intent.requestDigest},${intent.idempotencyKey},${sql.json({ ...intent })})`;
+		for (const status of ["pending", "failed", "unknown"]) {
+			await sql`update platform.connection_consumer_registrations set status=${status} where agent_id='agent-b'`;
+			expect(await source.persistent("agent-b")).toBe(true);
+			expect(await source.persistent("agent-b", true)).toBe(false);
+			expect(await source.persistent("agent-a", true)).toBe(true);
+		}
+		await sql`insert into platform.connection_association_generations(agent_id,last_revision) values ('agent-b',1)`;
+		expect(await source.persistent("agent-b", true)).toBe(true);
+	});
 });

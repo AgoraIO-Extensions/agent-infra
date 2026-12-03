@@ -164,9 +164,10 @@ export interface WorkloadRuntimeOptionsV1 {
 	 * thrown error closes that delivery. Stop, drain, cleanup and control never call it.
 	 */
 	readonly connectionDeliveryCurrent?: (agentId: string) => Promise<boolean>;
-	/** A successful current read proves this Agent never selected a persistent Consumer. */
+	/** A bound ready Session may retain its empty projection during unverified registration. */
 	readonly connectionUnconfiguredCurrent?: (
 		agentId: string,
+		allowUnverifiedRegistration?: boolean,
 	) => Promise<boolean>;
 	/** Current verified Owner manual route with the approved empty install receiver. */
 	readonly connectionManualCurrent?: (agentId: string) => Promise<boolean>;
