@@ -10,7 +10,10 @@ import {
 import type postgres from "postgres";
 import { agentManagementStateJsonSql } from "./agent-management-state-sql.js";
 import type { ConversationQueryProjectionV1 } from "./conversation-query.js";
-import { conversationSandboxReadBindingSql } from "./session-sandbox.js";
+import {
+	conversationSandboxReadBindingSql,
+	webConversationContinuableSql,
+} from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
 interface Row {
@@ -153,8 +156,9 @@ function readPage(
 					from current_agents a
 					where a.channel_state = 'unknown' and exists (
 						select 1 from platform.conversations c
+						left join platform.session_sandbox_allocations s on s.conversation_id = c.id
 						where c.agent_id = a.agent_id and c.actor_id = $1 and c.channel_id = 'web'
-							and ($7::boolean or (a.status = 'available' and a.service_availability = 'ready' and c.status <> 'unavailable'))
+							and ($7::boolean or (${conversationSandboxReadBindingSql} and ${webConversationContinuableSql}))
 							and ($3::text::timestamptz is null or (c.updated_at, c.id) < ($3::text::timestamptz, $4::text))
 					)
 					order by a.agent_id
@@ -179,7 +183,7 @@ function readPage(
 				join current_agents a on a.agent_id = c.agent_id and a.channel_state = 'included'
 				where c.actor_id = $1 and c.channel_id = 'web'
 					and ${conversationSandboxReadBindingSql}
-					and ($7::boolean or (a.status = 'available' and a.service_availability = 'ready' and c.status <> 'unavailable'))
+					and ($7::boolean or (${webConversationContinuableSql}))
 					and ($3::text::timestamptz is null or (c.updated_at, c.id) < ($3::text::timestamptz, $4::text))
 				order by c.updated_at desc, c.id desc
 				limit $5
@@ -193,7 +197,7 @@ function readPage(
 			input.after?.conversationId ?? null,
 			input.limit,
 			client.array([...demoted], 1009),
-			input.includeReadOnly !== false,
+			input.includeReadOnly === true,
 		],
 	);
 }

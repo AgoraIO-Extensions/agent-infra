@@ -2801,6 +2801,7 @@ describe("functional conversation screen", () => {
 
 	it("hides read-only conversations until requested and updates a renamed title", async () => {
 		let title = "首条用户消息";
+		const keys: Array<string | null> = [];
 		setup(async (request) => {
 			const url = new URL(request.url);
 			if (
@@ -2808,6 +2809,8 @@ describe("functional conversation screen", () => {
 				request.method === "PUT"
 			) {
 				const body = await request.json();
+				keys.push(request.headers.get("Idempotency-Key"));
+				if (keys.length === 1) return new Response(null, { status: 503 });
 				title = body.title;
 				return Response.json(body);
 			}
@@ -2848,7 +2851,10 @@ describe("functional conversation screen", () => {
 		expect(title).toBe("首条用户消息");
 		fireEvent.change(input, { target: { value: "验收讨论" } });
 		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+		await within(dialog).findByText("暂时无法重命名会话，请重试。");
+		fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
 		await within(list).findByRole("link", { name: /验收讨论/ });
+		expect(keys).toEqual([expect.any(String), keys[0]]);
 	});
 
 	it("labels personal history items with the shared time format and current marker", async () => {

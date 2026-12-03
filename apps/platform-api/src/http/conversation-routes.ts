@@ -157,12 +157,6 @@ export interface ConversationQuery {
 		conversationId: string,
 		signal?: AbortSignal,
 	): Promise<ConversationQueryProjectionV1 | undefined>;
-	renameTitle?(
-		scope: ConversationQueryScopeV1,
-		conversationId: string,
-		title: string,
-		metadata: Pick<RequestMetadata, "requestId" | "traceId">,
-	): Promise<boolean>;
 	getExecution(
 		scope: ConversationQueryScopeV1,
 		conversationId: string,
@@ -196,7 +190,7 @@ export interface ConversationRoutesDependencies {
 		| "selectModel"
 		| "stop"
 	> &
-		Partial<Pick<ConversationExecutionUseCaseV1, "withdraw">>;
+		Partial<Pick<ConversationExecutionUseCaseV1, "withdraw" | "renameTitle">>;
 	/** Deployment-owned Browser command bridge; the API remains the identity authority. */
 	readonly browserCommands?: ConversationBrowserCommandPortV1;
 	readonly query: ConversationQuery;
@@ -310,7 +304,7 @@ function conversationPageQuery(request: Request, traceId: string) {
 	search.delete("includeReadOnly");
 	return {
 		...parsePageSearchParams(search, traceId),
-		...(history.length === 1 ? { includeReadOnly: history[0] === "true" } : {}),
+		includeReadOnly: history[0] === "true",
 	};
 }
 
@@ -1329,31 +1323,24 @@ export function registerConversationRoutes(
 				metadata.traceId,
 			);
 			const conversationId = context.req.param("conversationId");
-			const effective = await effectiveConversation(
-				dependencies.commands(identity),
-				conversationId,
-				metadata.traceId,
-			);
-			if (
-				effective.conversation.actorId !== identity.userId ||
-				effective.conversation.channelId !== "web"
-			)
-				return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
 			const { value: body } = await parseJson(
 				context.req.raw,
 				ConversationTitleV1Schema,
 				metadata.traceId,
 			);
-			const renameTitle = dependencies.query.renameTitle?.bind(
-				dependencies.query,
-			);
-			if (!renameTitle) return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
-			const renamed = await query(
-				() =>
-					renameTitle(scope(identity), conversationId, body.title, metadata),
-				metadata.traceId,
-			);
-			if (!renamed) return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+			const commands = dependencies.commands(identity);
+			if (!commands.renameTitle)
+				return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
+			const result = await commands.renameTitle({
+				...body,
+				conversationId,
+				idempotencyKey: parseIdempotencyKey(context.req.raw, metadata.traceId),
+				traceId: metadata.traceId,
+				requestId: metadata.requestId,
+			});
+			if (result === "denied")
+				return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+			if (result === "conflict") return fail("CONFLICT", metadata.traceId);
 			context.header("Cache-Control", "no-store");
 			return context.json(body);
 		}),

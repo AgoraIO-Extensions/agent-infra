@@ -536,7 +536,7 @@ describe("API Conversation principal binding", () => {
 });
 
 describe("PostgreSQL Conversation query", () => {
-	it("initializes and backfills only the first Web message, and audits owner rename without content", async () => {
+	it("initializes and backfills only the first Web message", async () => {
 		const owner = { actorId: "title-owner", channelId: "web" };
 		const firstTitle =
 			"一二三四五六七八九十甲乙丙丁戊己庚辛壬癸春夏秋冬东南西北𠮷界";
@@ -575,24 +575,10 @@ describe("PostgreSQL Conversation query", () => {
 			}
 		}
 
-		const metadata = { traceId: "rename-trace", requestId: "rename-request" };
-		expect(
-			await query.renameTitle(actorOne, "title-renamed", "其他主体", metadata),
-		).toBe(false);
 		expect(
 			await query.getProjection(actorOne, "title-renamed"),
 		).toBeUndefined();
-		expect(
-			await query.renameTitle(
-				{ ...owner, channelId: "wecom" },
-				"title-renamed",
-				"其他渠道",
-				metadata,
-			),
-		).toBe(false);
-		expect(
-			await query.renameTitle(owner, "title-renamed", "手动标题", metadata),
-		).toBe(true);
+		await client`update platform.conversations set title = '手动标题' where id = 'title-renamed'`;
 
 		// 模拟尚未回填的旧行，并重放迁移中的回填语句。
 		await client`update platform.conversations set title = null where id = 'title-text'`;
@@ -606,7 +592,10 @@ describe("PostgreSQL Conversation query", () => {
 		const backfill = migration.split("--> statement-breakpoint").at(-1) ?? "";
 		for (const _ of [1, 2]) {
 			await client.unsafe(backfill);
-			const list = await query.list(owner, "agent-1", { limit: 5 });
+			const list = await query.list(owner, "agent-1", {
+				limit: 5,
+				includeReadOnly: true,
+			});
 			expect(
 				list.items.map(({ conversationId, title }) => [conversationId, title]),
 			).toEqual([
@@ -615,17 +604,6 @@ describe("PostgreSQL Conversation query", () => {
 				["title-text", firstTitle],
 			]);
 		}
-		expect(
-			await client`
-			select actor_id, action, details from platform.audit_events where request_id = 'rename-request'
-		`,
-		).toEqual([
-			{
-				actor_id: owner.actorId,
-				action: "conversation.title.renamed",
-				details: null,
-			},
-		]);
 	});
 
 	it("reads authorization ownership without waiting for lifecycle display data", async () => {
@@ -782,7 +760,10 @@ describe("PostgreSQL Conversation query", () => {
 	});
 
 	it("binds list, history, and execution detail to actor and channel", async () => {
-		const page = await query.list(actorOne, "agent-1", { limit: 1 });
+		const page = await query.list(actorOne, "agent-1", {
+			limit: 1,
+			includeReadOnly: true,
+		});
 		expect(page.items).toEqual([
 			expect.objectContaining({
 				conversationId: "conversation-1",
@@ -869,7 +850,10 @@ describe("PostgreSQL Conversation query", () => {
 					from platform.session_sandbox_allocations s
 					where e.conversation_id = ${entry.id} and s.conversation_id = e.conversation_id`;
 			}
-			const webList = await query.list(actorOne, "agent-1", { limit: 20 });
+			const webList = await query.list(actorOne, "agent-1", {
+				limit: 20,
+				includeReadOnly: true,
+			});
 			const webIds = webList.items.map((item) => item.conversationId);
 			expect(webIds).toContain(entries[0].id);
 			for (const entry of entries.slice(1))
@@ -1076,7 +1060,10 @@ describe("PostgreSQL Conversation query", () => {
 			outcome: "reload",
 			reason: "cross_conversation_cursor",
 		});
-		const page = await query.list(actorOne, "agent-1", { limit: 1 });
+		const page = await query.list(actorOne, "agent-1", {
+			limit: 1,
+			includeReadOnly: true,
+		});
 		if (!page.nextCursor) throw new Error("Expected a bound list cursor");
 		await expect(
 			query.list({ actorId: "actor-2", channelId: "web" }, "agent-1", {
@@ -1909,7 +1896,12 @@ it("preserves unallocated history and replay without treating missing or corrupt
 	});
 	expect(detail?.conversation.sandbox).toBeUndefined();
 	expect(
-		(await query.list(scope, "legacy-agent", { limit: 10 })).items,
+		(
+			await query.list(scope, "legacy-agent", {
+				limit: 10,
+				includeReadOnly: true,
+			})
+		).items,
 	).toHaveLength(1);
 	expect(await query.getAuthorizationTarget(scope, "legacy-history")).toEqual({
 		agentId: "legacy-agent",
@@ -1939,9 +1931,14 @@ it("preserves unallocated history and replay without treating missing or corrupt
 			await query.replay(denied, "legacy-history", undefined),
 		).toBeUndefined();
 	}
-	expect((await query.list(scope, "other-agent", { limit: 10 })).items).toEqual(
-		[],
-	);
+	expect(
+		(
+			await query.list(scope, "other-agent", {
+				limit: 10,
+				includeReadOnly: true,
+			})
+		).items,
+	).toEqual([]);
 	expect(
 		await client`select count(*)::int as count from platform.session_sandbox_allocations where conversation_id='legacy-history'`,
 	).toEqual([{ count: 0 }]);
@@ -1954,7 +1951,12 @@ it("preserves unallocated history and replay without treating missing or corrupt
 		await query.replay(scope, "legacy-history", undefined),
 	).toBeUndefined();
 	expect(
-		(await query.list(scope, "legacy-agent", { limit: 10 })).items,
+		(
+			await query.list(scope, "legacy-agent", {
+				limit: 10,
+				includeReadOnly: true,
+			})
+		).items,
 	).toEqual([]);
 });
 
@@ -1973,9 +1975,10 @@ it("does not treat a newly allocated empty Session with a missing allocation as 
 	expect(
 		await query.replay(scope, "lost-allocation", undefined),
 	).toBeUndefined();
-	expect((await query.list(scope, "new-agent", { limit: 10 })).items).toEqual(
-		[],
-	);
+	expect(
+		(await query.list(scope, "new-agent", { limit: 10, includeReadOnly: true }))
+			.items,
+	).toEqual([]);
 	expect(
 		await client`select sandbox_id from platform.session_sandbox_allocations where conversation_id='lost-allocation'`,
 	).toEqual([]);

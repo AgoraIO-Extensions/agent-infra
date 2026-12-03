@@ -4,6 +4,7 @@ import {
 	type ApiPrincipalV1,
 	type ConversationOperationFactV2,
 	captureTaskAuthorizationBoundaryV1,
+	conversationTitleRenamedActionV1,
 	evaluationAuditActionsV1,
 	type PersonalApiCredentialErrorCodeV1,
 	PersonalApiCredentialErrorV1,
@@ -266,7 +267,7 @@ function candidates(
 				actor_type as "actorType", actor_id as "actorId", action, target_type as "targetType", target_id as "targetId",
 				outcome, agent_id as "agentId", occurred_at as "occurredAt", details,
 				case when target_type = 'execution' then target_id else null end as "executionId",
-				null::text as "conversationId",
+				case when action = ${conversationTitleRenamedActionV1} then target_id else null end as "conversationId",
 				case when action = 'execution.operation.observed' then coalesce(details -> 'fact' ->> 'phase', 'unknown')
 					when action = 'task.status.changed' then coalesce(details ->> 'status', 'unknown')
 					when action in ('task.authorization.accepted','task.control.created') and outcome = 'succeeded' then 'accepted'
@@ -846,6 +847,18 @@ function project(
 		].includes(row.result)
 	)
 		throw new PlatformAuditScopeErrorV1("unavailable");
+	if (
+		row.action === conversationTitleRenamedActionV1 &&
+		(scope.kind !== "administrator" ||
+			row.source !== "platform" ||
+			row.actorType !== "user" ||
+			row.targetType !== "conversation" ||
+			row.agentId === null ||
+			row.requestId === null ||
+			row.details !== null ||
+			row.result !== "succeeded")
+	)
+		throw new PlatformAuditScopeErrorV1("unavailable");
 	const binding = executionBinding(row);
 	if (
 		binding &&
@@ -962,6 +975,7 @@ function project(
 			: null);
 	const legacy =
 		executionActions.has(row.action) ||
+		row.action === conversationTitleRenamedActionV1 ||
 		metadataSummary !== null ||
 		mutationSummary !== null ||
 		agentSummary !== null ||

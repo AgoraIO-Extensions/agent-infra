@@ -1012,6 +1012,34 @@ describe("Conversation HTTP routes", () => {
 		expect(peak).toBe(4);
 	});
 
+	it("defaults both Web history routes to continuable sessions until asked for read-only rows", async () => {
+		const list = vi.fn().mockResolvedValue({
+			items: [],
+			nextCursor: null,
+			unavailableAgentIds: [],
+		});
+		const input = dependencies({ recent: { list } });
+		const { app } = testApp(input);
+		for (const includeReadOnly of [false, true]) {
+			const suffix = includeReadOnly ? "?includeReadOnly=true" : "";
+			expect(
+				(await app.request("/api/v1/agents/agent-1/conversations" + suffix))
+					.status,
+			).toBe(200);
+			expect(input.query.list).toHaveBeenLastCalledWith(
+				{ actorId: identity.userId, channelId: "web" },
+				"agent-1",
+				{ limit: 50, includeReadOnly },
+			);
+			expect(
+				(await app.request("/api/v2/me/conversations/recent" + suffix)).status,
+			).toBe(200);
+			expect(list).toHaveBeenLastCalledWith(identity.userId, {
+				includeReadOnly,
+			});
+		}
+	});
+
 	it("authorizes file inputs before submitting a Web message with no text", async () => {
 		const authorizeInputs = vi.fn().mockResolvedValue(undefined);
 		const fileAuthorization = {};
@@ -1050,15 +1078,18 @@ describe("Conversation HTTP routes", () => {
 
 	it("renames a Web conversation only within the current owner's scope", async () => {
 		const input = dependencies();
-		const renameTitle = vi.fn().mockResolvedValue(true);
+		const renameTitle = vi.fn().mockResolvedValue("accepted");
 		const { app } = testApp({
 			...input,
-			query: { ...input.query, renameTitle },
+			commands: () => ({ ...input.commands(identity), renameTitle }),
 		});
 		const rename = (id: string, title: string) =>
 			app.request(`/api/v1/conversations/${id}/title`, {
 				method: "PUT",
-				headers: { "content-type": "application/json" },
+				headers: {
+					"content-type": "application/json",
+					"Idempotency-Key": "rename-request",
+				},
 				body: JSON.stringify({ schemaVersion: 1, title }),
 			});
 		const renamed = await rename("conversation-1", "工具使用记录");
@@ -1068,14 +1099,14 @@ describe("Conversation HTTP routes", () => {
 			title: "工具使用记录",
 		});
 		expect(renameTitle).toHaveBeenCalledWith(
-			{ actorId: identity.userId, channelId: "web" },
-			"conversation-1",
-			"工具使用记录",
 			expect.objectContaining({
-				requestId: expect.any(String),
-				traceId: expect.any(String),
+				conversationId: "conversation-1",
+				title: "工具使用记录",
+				idempotencyKey: "rename-request",
 			}),
 		);
+		renameTitle.mockResolvedValueOnce("conflict");
+		expect((await rename("conversation-1", "另一个标题")).status).toBe(409);
 
 		const tooLong = "𠮷".repeat(61);
 		const invalid = await rename("conversation-1", tooLong);
@@ -1085,6 +1116,7 @@ describe("Conversation HTTP routes", () => {
 		vi.mocked(input.commands(identity).readConversation).mockResolvedValue({
 			outcome: "denied",
 		});
+		renameTitle.mockResolvedValue("denied");
 		for (const id of ["another-actor-conversation", "missing-conversation"]) {
 			const rejected = await rename(id, "不可见标题");
 			expect(rejected.status).toBe(404);
@@ -1092,7 +1124,7 @@ describe("Conversation HTTP routes", () => {
 			const read = await app.request(`/api/v2/conversations/${id}`);
 			expect(read.status).toBe(404);
 		}
-		expect(renameTitle).toHaveBeenCalledTimes(1);
+		expect(renameTitle).toHaveBeenCalledTimes(4);
 	});
 
 	it("returns actor-scoped history, timeline, and execution details", async () => {

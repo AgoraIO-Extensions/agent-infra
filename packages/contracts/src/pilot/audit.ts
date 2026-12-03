@@ -97,6 +97,7 @@ export const ScopedPlatformAuditActionV1Schema = z.enum([
 	"conversation.regeneration.accepted",
 	"conversation.stop.accepted",
 	"conversation.model_selection.updated",
+	"conversation.title.renamed",
 	"conversation.model_selection.fell_back",
 	"conversation.task.status",
 	"secret.decrypt",

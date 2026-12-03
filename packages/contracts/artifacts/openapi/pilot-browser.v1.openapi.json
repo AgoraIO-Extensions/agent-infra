@@ -5093,6 +5093,7 @@
           "conversation.regeneration.accepted",
           "conversation.stop.accepted",
           "conversation.model_selection.updated",
+          "conversation.title.renamed",
           "conversation.model_selection.fell_back",
           "conversation.task.status",
           "secret.decrypt",
@@ -15031,6 +15032,17 @@
             "required": true,
             "schema": {
               "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9._~-]+$",
               "type": "string"
             }
           }

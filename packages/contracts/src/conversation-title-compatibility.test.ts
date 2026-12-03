@@ -30,6 +30,10 @@ it.each([
 			const schemas = before.components.schemas;
 			schemas.MessageCommandRequestV1 =
 				schemas.MessageCommandRequestV1.anyOf[0];
+			schemas.ScopedPlatformAuditActionV1.enum =
+				schemas.ScopedPlatformAuditActionV1.enum.filter(
+					(action: string) => action !== "conversation.title.renamed",
+				);
 		}
 		before.paths[list].get.parameters = before.paths[
 			list
@@ -64,6 +68,9 @@ it.each([
 				const withoutSession = structuredClone(current);
 				delete withoutSession.paths[title].put.security;
 				expect(await compare(before, withoutSession)).toBe(1);
+				const withoutIdempotency = structuredClone(current);
+				withoutIdempotency.paths[title].put.parameters.pop();
+				expect(await compare(before, withoutIdempotency)).toBe(1);
 				const optionalAttachments = structuredClone(current);
 				optionalAttachments.components.schemas.MessageCommandRequestV1.anyOf[1].required =
 					["schemaVersion", "text"];

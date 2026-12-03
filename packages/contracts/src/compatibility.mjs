@@ -7340,7 +7340,7 @@ function normalizeWebConversationTitle4980(previous, current) {
 		previous.paths?.[titlePath] === undefined &&
 		title !== undefined &&
 		createHash("sha256").update(JSON.stringify(title)).digest("hex") ===
-			"1818e88b6f6b3eafcb90b0271da815b3b576aace93aff2595255e8326a0acee9";
+			"26bacff21a42759fc95713638ea7d75d137eed8a21b4f4fbb96b94030d40ade9";
 	const readOnlyParameter = {
 		in: "query",
 		name: "includeReadOnly",
@@ -7375,10 +7375,31 @@ function normalizeWebConversationTitle4980(previous, current) {
 			.update(JSON.stringify(message.anyOf[1]))
 			.digest("hex") ===
 			"bc8bca82a1dd6de3d2982ed6bd99d02cca7f93def3fa0647295144b20a4af321";
-	if (!removeTitle && listPaths.length === 0 && !removeAttachmentOnly)
+	const auditSchema = "ScopedPlatformAuditActionV1";
+	const action = "conversation.title.renamed";
+	const oldActions = previous.components?.schemas?.[auditSchema]?.enum;
+	const actions = current.components?.schemas?.[auditSchema]?.enum;
+	const removeAuditAction =
+		Array.isArray(oldActions) &&
+		!oldActions.includes(action) &&
+		Array.isArray(actions) &&
+		actions.indexOf(action) > 0 &&
+		actions.indexOf(action) === actions.lastIndexOf(action) &&
+		actions[actions.indexOf(action) - 1] ===
+			"conversation.model_selection.updated";
+	if (
+		!removeTitle &&
+		listPaths.length === 0 &&
+		!removeAttachmentOnly &&
+		!removeAuditAction
+	)
 		return current;
 	const normalized = structuredClone(current);
 	if (removeTitle) delete normalized.paths[titlePath];
+	if (removeAuditAction)
+		normalized.components.schemas[auditSchema].enum = actions.filter(
+			(value) => value !== action,
+		);
 	if (removeAttachmentOnly)
 		normalized.components.schemas[messageSchema] = message.anyOf[0];
 	for (const path of listPaths) {

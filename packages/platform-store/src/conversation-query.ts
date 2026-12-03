@@ -41,6 +41,7 @@ import {
 	type SessionSandboxWorkerPolicyV1,
 	sessionSandboxResumableSql,
 	sessionSandboxUpgradingSql,
+	webConversationContinuableSql,
 } from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
@@ -832,7 +833,7 @@ function event(row: EventRow): ConversationQueryEventV1 {
 	};
 }
 
-const conversationSelection = `
+const conversationSelection = (additionalFilter = "") => `
  select id, agent_id, status, title, last_conversation_cursor, created_at, updated_at,
    sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, actor_id, principal_type, channel_id, session_generation
  from (select c.*, s.sandbox_id, s.resource_name, s.workspace_scope,
@@ -842,7 +843,7 @@ const conversationSelection = `
    ${sessionSandboxResumableSql} as sandbox_resumable
    from platform.conversations c left join platform.session_sandbox_allocations s
      on s.conversation_id = c.id
-   where ${conversationSandboxReadBindingSql}
+   where ${conversationSandboxReadBindingSql} ${additionalFilter}
  ) as conversations
 `;
 
@@ -902,7 +903,7 @@ async function readConversation(
 ): Promise<ConversationRow | undefined> {
 	const rows = await run(
 		database.unsafe<ConversationRow[]>(
-			`${conversationSelection}
+			`${conversationSelection()}
 		 where id = $1 and actor_id = $2 and channel_id = $3 and principal_type = $4
 		 limit 1`,
 			[
@@ -2272,50 +2273,6 @@ export class PostgresConversationQueryV1 {
 		}
 	}
 
-	/** Write the title and the content-free audit fact in one statement. */
-	async renameTitle(
-		inputScope: ConversationQueryScopeV1,
-		conversationIdInput: string,
-		titleInput: string,
-		metadata: { readonly requestId: string; readonly traceId: string },
-	): Promise<boolean> {
-		const current = scope(inputScope);
-		if (
-			current.channelId !== "web" ||
-			(current.principal?.kind ?? "user") !== "user"
-		)
-			return false;
-		const conversationId = requestText(conversationIdInput);
-		const title = titleInput.trim();
-		if (
-			!title ||
-			!title.isWellFormed() ||
-			title.includes("\0") ||
-			[...title].length > 60
-		)
-			return invalidRequest();
-		try {
-			const rows = await this.#client<{ id: string }[]>`
-				with renamed as (
-					update platform.conversations set title = ${title}
-					where id = ${conversationId} and actor_id = ${current.actorId}
-						and channel_id = 'web' and principal_type = 'user'
-					returning id, agent_id, actor_id
-				)
-				insert into platform.audit_events
-					(id, target_id, target_type, agent_id, actor_id, actor_type, outcome, action,
-					 trace_id, request_id, occurred_at, details)
-				select ${randomUUID()}, id, 'conversation', agent_id, actor_id, 'user', 'succeeded',
-					'conversation.title.renamed', ${metadata.traceId}, ${metadata.requestId}, clock_timestamp(), null
-				from renamed
-				returning id
-			`;
-			return rows.length === 1;
-		} catch {
-			return unavailable();
-		}
-	}
-
 	async list(
 		inputScope: ConversationQueryScopeV1,
 		agentIdInput: string,
@@ -2346,13 +2303,12 @@ export class PostgresConversationQueryV1 {
 		}
 		try {
 			const rows = await this.#client.unsafe<ConversationRow[]>(
-				`${conversationSelection}
+				`${conversationSelection(`and ($7::boolean or exists (
+					select 1 from platform.agent_applications a
+					where a.agent_id = c.agent_id and ${webConversationContinuableSql}
+				))`)}
 				 where actor_id = $1 and channel_id = $2 and agent_id = $3 and principal_type = $6
 					and ($4::text is null or id > $4)
-					and ($7::boolean or (status <> 'unavailable' and exists (
-						select 1 from platform.agent_applications a
-						where a.agent_id = $3 and a.status = 'available' and a.service_availability = 'ready'
-					)))
 				 order by id
 				 limit $5`,
 				[
@@ -2362,7 +2318,7 @@ export class PostgresConversationQueryV1 {
 					afterId ?? null,
 					page.limit + 1,
 					readScope.principal?.kind ?? "user",
-					page.includeReadOnly !== false,
+					readScope.channelId !== "web" || page.includeReadOnly === true,
 				],
 			);
 			const items = rows.slice(0, page.limit).map(projection);

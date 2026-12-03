@@ -30,6 +30,7 @@ export function ConversationTitle({
 	const [error, setError] = useState("");
 	const [saving, setSaving] = useState(false);
 	const request = useRef<AbortController | null>(null);
+	const attempt = useRef<{ title: string; key: string }>(null);
 	const input = useRef<HTMLInputElement>(null);
 	const inputId = useId();
 	useEffect(() => () => request.current?.abort(), []);
@@ -46,6 +47,9 @@ export function ConversationTitle({
 			input.current?.focus();
 			return;
 		}
+		if (attempt.current?.title !== body.data.title) {
+			attempt.current = { title: body.data.title, key: crypto.randomUUID() };
+		}
 		const controller = new AbortController();
 		request.current = controller;
 		setSaving(true);
@@ -54,12 +58,14 @@ export function ConversationTitle({
 			const result = await renameConversation({
 				path: { conversationId },
 				body: body.data,
+				headers: { "Idempotency-Key": attempt.current.key },
 				signal: controller.signal,
 				responseStyle: "fields",
 				throwOnError: false,
 			});
 			if (result.response?.status !== 200) throw new Error("Rename rejected");
 			if (controller.signal.aborted) return;
+			attempt.current = null;
 			setOpen(false);
 			setDraft("");
 			void onSaved();

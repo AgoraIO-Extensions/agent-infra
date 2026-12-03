@@ -1715,7 +1715,7 @@ export const pilotBrowserHttpOpenApiPathsV1 = {
 			operationId: "renameConversation",
 			security: conversationTitleSecurity,
 			description: "Rename the current user's Web conversation",
-			requestParams: { path: conversationPath },
+			requestParams: { path: conversationPath, header: idempotencyHeader },
 			requestBody: requiredJsonRequestBody(ConversationTitleV1Schema),
 			responses: {
 				"200": jsonResponse("Conversation renamed", ConversationTitleV1Schema),
