@@ -187,7 +187,7 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 两个发布入口读到两种算力的回执时会按 Session 的架构、缓存和保护配置保留可用后端，并逐节点验证。单一算力回执仅允许对应算力创建 Session Pod；
 另一算力上的原 allocation 和 PVC 可在覆盖其算力的发布后继续恢复。Helm 可能先启动新 Worker，再安装新的 Session 准入策略。现场尚未限定恢复算力时，即使旧副本已排空，切换窗口也须有两种算力的逐节点回执。缺少回执时返回 `EVIDENCE_REQUIRED`、
 `networkPolicy: unknown`、渲染摘要和现场资源数。普通 SDK 业务操作的准入由
-[#4646](https://github.com/AgoraIO-Extensions/agent-infra/issues/4646) 跟踪。
+[#4539](https://github.com/AgoraIO-Extensions/agent-infra/issues/4539) 的 AC-6 跟踪。
 
 在 [#4405 隔离 SDK 试验](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#隔离环境的-sig-core-冷启动试验)中，
 使用 `sigCorePilot: new` 并将 `sigCoreSdkTrialImage` 设为该次发布的官方 Codex 完整镜像引用。

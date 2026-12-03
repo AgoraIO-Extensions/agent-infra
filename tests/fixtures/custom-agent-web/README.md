@@ -134,4 +134,4 @@ docker build --build-arg SAMPLE_VERSION=sample-platform-auth \
 标准模板 tag。唯一 publisher 执行前按正常流程去重、绑定新有限 scope，镜像仍以 immutable digest
 准入。发布会上传 `signed-own-entry-amd64-<sourceSha>-<attempt>` receipt。该 receipt 只可用于同一
 source SHA 的私有 ACK capsule；本 fixture 不提供 Platform Task API、Connection supply、
-Ingress 或 DNS 证据，相关门禁继续由 #3870 与 #3874 的独立验收处理。
+Ingress 或 DNS 证据，相关门禁继续由 [#3874](https://github.com/AgoraIO-Extensions/agent-infra/issues/3874) 的独立验收处理。
