@@ -5,6 +5,7 @@ import type {
 } from "@agent-infra/contracts/runtime";
 import type {
 	ObservabilitySpan,
+	OperationalEvent,
 	startObservability,
 } from "@agent-infra/observability";
 import { createObservedConversationEvents } from "@agent-infra/observability/worker";
@@ -96,6 +97,7 @@ export interface PlatformConversationWorkerOptionsV2
 		executorInstances?: (
 			mutation: ExecutorInstanceMutationV2,
 		) => Promise<{ state: ExecutorInstanceStateV2; permit: boolean } | null>,
+		observeVolumeUsage?: (event: OperationalEvent) => void,
 	) => Promise<SessionSandboxObservationV1>;
 	readonly pollIntervalMs?: number;
 	/** Discover work as soon as an outbox commit wakes the Worker (#1561);
@@ -388,6 +390,10 @@ export function createPlatformConversationWorkerV2(
 					);
 				},
 			}
+		: undefined;
+	const telemetry = options.observability;
+	const observeVolumeUsage = telemetry
+		? (event: OperationalEvent) => record(telemetry, event)
 		: undefined;
 	const observeSnapshot = createWorkspaceSnapshotObserverV1((event) => {
 		if (options.observability) record(options.observability, event);
@@ -1004,6 +1010,7 @@ export function createPlatformConversationWorkerV2(
 					if (result) claim = result.claim as typeof claim;
 					return result ? { state: result.state, permit: result.permit } : null;
 				},
+				observeVolumeUsage,
 			);
 			clearInterval(renewal);
 			renewal = undefined;

@@ -4143,6 +4143,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				readonly recordDeletionProgress?: (
 					progress: SessionSandboxDeletionProgressV1,
 				) => Promise<"committed" | "stale" | "unknown">;
+				readonly beforeComputeDelete?: () => Promise<void>;
 				/** 来源只记录了部分资源（准备中断，#2918）：未记录且不存在的种类视为从未创建。 */
 				readonly partialSource?: boolean;
 			} = {},
@@ -4262,6 +4263,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				existing.deleteCallResult !== "failed" &&
 				current.metadata?.uid === existing.resource.uid &&
 				!!current.metadata.deletionTimestamp;
+			const computeKind = allocation.podController ? "Sandbox" : "Pod";
 			const resources = cleanupResources
 				.filter((resource) => resource.kind !== "PersistentVolumeClaim")
 				.reverse();
@@ -4306,8 +4308,10 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 						namespace: identity.namespace,
 						name: identity.name,
 					};
-					if (!existing)
+					if (!existing) {
 						await record(identity, "delete-requested", "not-attempted");
+						if (kind === computeKind) await context.beforeComputeDelete?.();
+					}
 					await record(identity, "absent", "unknown", absence);
 					deletedResources.push({
 						resource: identity,
@@ -4417,6 +4421,9 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 						};
 				if (!existing?.deleteAttempted)
 					await record(identity, "delete-requested", "not-attempted");
+				// The first durable delete intent owns the best-effort observation.
+				if (!existing && kind === computeKind)
+					await context.beforeComputeDelete?.();
 				if (terminatingRetry(current, existing))
 					throw new WorkloadKubernetesError("unavailable");
 				let callResult: SessionSandboxDeletionProgressV1["deleteCallResult"];

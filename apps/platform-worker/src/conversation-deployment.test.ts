@@ -2163,6 +2163,85 @@ function drainClaim(
 	};
 }
 
+it.each([
+	["idle_reclaim", 200],
+	["stop", 503],
+	["stop", 409],
+] as const)(
+	"samples Session volume usage before %s and preserves cleanup",
+	async (reason, status) => {
+		const f = fixture();
+		const signal = new AbortController().signal;
+		const ready = await f.receive(f.claim, signal);
+		const pod = ready.resources.find((r) => r.kind === "Pod");
+		if (!pod) throw new Error("Missing source Pod");
+		const drain = drainClaim(f, ready);
+		if (!drain.lifecycle) throw new Error("Missing lifecycle");
+		const observe = vi.fn();
+		const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+			expect(f.resources.has(`Pod/${pod.name}`)).toBe(true);
+			expect(
+				new Headers(init?.headers).get("x-agent-infra-session-pod-uid"),
+			).toBe(pod.uid);
+			return status === 200
+				? Response.json({ schemaVersion: 1, usedBytes: 4096, usedInodes: 3 })
+				: new Response("private filesystem details", { status });
+		});
+		const receive = createProductionSessionSandboxReceiverV1(
+			{ ...f.options, fetch },
+			{
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			},
+		);
+		const stopped = await receive(
+			{
+				...drain,
+				sessionCreatedAt: Date.now() - 60_000,
+				lifecycle: {
+					...drain.lifecycle,
+					...(reason === "idle_reclaim" ? { reason } : {}),
+					authority: {
+						...drain.lifecycle.authority,
+						targetDesiredState: "stopped",
+					},
+				},
+			},
+			signal,
+			async () => "committed",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			observe,
+		);
+		expect(stopped.status).toBe("stopped");
+		expect(f.resources.has(`Pod/${pod.name}`)).toBe(false);
+		expect(fetch).toHaveBeenCalledOnce();
+		expect(observe).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				operationRef: "workspace.volume.sample",
+				agentId: f.claim.sandbox.agentId,
+				sandboxResourceUid: pod.uid,
+				outcome: status === 200 ? "completed" : "failed",
+				volumeUsage: expect.objectContaining({
+					stopReason: reason,
+					sessionAgeMs: expect.any(Number),
+					...(status === 200 ? { usedBytes: 4096, usedInodes: 3 } : {}),
+				}),
+				...(status === 503
+					? { failureStep: "workspace.volume.statfs_unavailable" }
+					: {}),
+				...(status === 409
+					? { failureStep: "workspace.volume.source_unverified" }
+					: {}),
+			}),
+		);
+		expect(JSON.stringify(observe.mock.calls)).not.toContain(
+			"private filesystem details",
+		);
+	},
+);
+
 let ownerSecretKeys:
 	| { readonly publicDer: Buffer; readonly privateDer: Buffer }
 	| undefined;

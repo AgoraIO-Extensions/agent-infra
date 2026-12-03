@@ -11,6 +11,7 @@ afterEach(async () => {
 
 it("exports correlated traces and bounded metrics to a local OTLP collector", async () => {
 	const requests: Array<{ path: string; body: Buffer }> = [];
+	const logs: string[] = [];
 	const collector = createServer(async (request, response) => {
 		const chunks: Buffer[] = [];
 		for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -31,7 +32,8 @@ it("exports correlated traces and bounded metrics to a local OTLP collector", as
 			otlpEndpoint: `http://127.0.0.1:${address.port}`,
 			metricIntervalMs: 1000,
 			output: new Writable({
-				write(_chunk, _encoding, done) {
+				write(chunk, _encoding, done) {
+					logs.push(String(chunk));
 					done();
 				},
 			}),
@@ -54,6 +56,38 @@ it("exports correlated traces and bounded metrics to a local OTLP collector", as
 			operationRef: "drain.prepare",
 			durationMs: 300,
 		});
+		telemetry.record({
+			stage: "workload",
+			outcome: "completed",
+			agentId: "123e4567-e89b-42d3-a456-426614174001",
+			sandboxResourceUid: "123e4567-e89b-42d3-a456-426614174004",
+			operationRef: "workspace.volume.sample",
+			volumeUsage: {
+				source: "statfs",
+				namespace: "agent-infra",
+				stopReason: "idle_reclaim",
+				templateId: "template-codex",
+				sessionAgeMs: 86_400_000,
+				sampledAt: 1_800_000_000_000,
+				usedBytes: 152 * 1024,
+				usedInodes: 0,
+				path: "PRIVATE_SENTINEL",
+			} as NonNullable<Parameters<typeof telemetry.record>[0]["volumeUsage"]>,
+		});
+		const usageLog = logs
+			.map((line) => JSON.parse(line))
+			.find((line) => line.operationRef === "workspace.volume.sample");
+		expect(usageLog).toMatchObject({
+			agentId: "123e4567-e89b-42d3-a456-426614174001",
+			namespace: "agent-infra",
+			stopReason: "idle_reclaim",
+			templateId: "template-codex",
+			sessionAgeMs: 86_400_000,
+			usedBytes: 152 * 1024,
+			usedInodes: 0,
+		});
+		expect(JSON.stringify(usageLog)).not.toContain("PRIVATE_SENTINEL");
+
 		const deadline = Date.now() + 5000;
 		while (
 			(!requests.some((item) => item.path === "/v1/traces") ||
@@ -80,6 +114,11 @@ it("exports correlated traces and bounded metrics to a local OTLP collector", as
 			.map((item) => item.body.toString())
 			.join("");
 		expect(metrics).toContain("drain.prepare");
+		expect(metrics).toContain("agent_platform_session_volume_used_bytes");
+		expect(metrics).toContain("agent_platform_session_volume_used_inodes");
+		expect(metrics).toContain("idle_reclaim");
+		expect(metrics).not.toContain("template-codex");
+		expect(metrics).not.toContain("123e4567-e89b-42d3-a456-426614174004");
 		expect(metrics).not.toContain("operation-1");
 		expect(telemetry.status().exportFailures).toBe(0);
 	} finally {

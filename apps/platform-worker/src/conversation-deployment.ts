@@ -33,6 +33,7 @@ import {
 	runtimeModelInjectionV4,
 	validateRuntimeModelProjectionV4,
 } from "@agent-infra/model-catalog";
+import type { OperationalEvent } from "@agent-infra/observability";
 import type {
 	SessionSandboxDeletionProgressV1,
 	SessionSandboxResourceIdentityV1,
@@ -85,6 +86,7 @@ import { workloadResourceNameV1 } from "./kubernetes-runtime-adapter.js";
 import { skillHubRuntimeBindingV1 } from "./kubernetes-runtime-skill-mount.js";
 import { isOpenCodePaseoPodBinding } from "./pi-pod.js";
 import { selectSessionOAuthProvisioningV1 } from "./session-oauth-provisioning-selection.js";
+import { observeSessionVolumeUsageV1 } from "./session-volume-observation.js";
 import {
 	bindSessionSandboxCustomSecretMaterializationV1,
 	createSessionSandboxWorkloadAdapterV1,
@@ -1966,6 +1968,7 @@ export function createProductionSessionSandboxReceiverV1(
 		executorInstances?: (
 			mutation: ExecutorInstanceMutationV2,
 		) => Promise<{ state: ExecutorInstanceStateV2; permit: boolean } | null>,
+		observeVolumeUsage?: (event: OperationalEvent) => void,
 	): Promise<SessionSandboxObservationV1> => {
 		signal.throwIfAborted();
 		if (claim.execution !== null)
@@ -2055,6 +2058,26 @@ export function createProductionSessionSandboxReceiverV1(
 				}).retire();
 			};
 			const sourceResources = source.observation?.resources ?? [];
+			const beforeComputeDelete =
+				observeVolumeUsage &&
+				(() =>
+					observeSessionVolumeUsageV1({
+						allocation: sourceAllocation,
+						resources: sourceResources,
+						sessionCreatedAt: claim.sessionCreatedAt,
+						modelProjection: source.modelProjection,
+						stopReason:
+							lifecycle.reason === "idle_reclaim"
+								? "idle_reclaim"
+								: lifecycle.authority.targetDesiredState === "stopped"
+									? "stop"
+									: "upgrade",
+						observeSource: () =>
+							adapter.observe(sourceAllocation, sourceResources, "control"),
+						record: observeVolumeUsage,
+						fetch: workload.fetch ?? fetch,
+						signal,
+					}));
 			if (lifecycle.stopReceipt) {
 				await closeSourceInstance();
 				return {
@@ -2205,6 +2228,7 @@ export function createProductionSessionSandboxReceiverV1(
 								managementFence: lifecycle.authority.managementFence,
 								deletionProgress: lifecycle.deletionProgress,
 								recordDeletionProgress,
+								beforeComputeDelete,
 								partialSource: true,
 							},
 						);
@@ -2340,6 +2364,7 @@ export function createProductionSessionSandboxReceiverV1(
 				managementFence: lifecycle.authority.managementFence,
 				deletionProgress: lifecycle.deletionProgress,
 				recordDeletionProgress,
+				beforeComputeDelete,
 			});
 			signal.throwIfAborted();
 			return {
@@ -2390,6 +2415,23 @@ export function createProductionSessionSandboxReceiverV1(
 				managementFence: claim.lifecycle?.authority.managementFence,
 				deletionProgress: claim.lifecycle?.deletionProgress,
 				recordDeletionProgress,
+				beforeComputeDelete:
+					observeVolumeUsage &&
+					(() => {
+						const running = { ...allocation, desiredState: "running" as const };
+						return observeSessionVolumeUsageV1({
+							allocation: running,
+							resources: previous,
+							sessionCreatedAt: claim.sessionCreatedAt,
+							modelProjection: claim.modelProjection,
+							stopReason: "stop",
+							observeSource: () =>
+								adapter.observe(running, previous, "control"),
+							record: observeVolumeUsage,
+							fetch: workload.fetch ?? fetch,
+							signal,
+						});
+					}),
 			});
 			signal.throwIfAborted();
 			return {

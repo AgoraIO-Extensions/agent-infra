@@ -171,6 +171,51 @@ afterEach(async () => {
 	);
 });
 
+it("serves only bounded filesystem usage for its authenticated Session Pod", async () => {
+	const { host } = await setup();
+	const statfs = vi.fn(async () => ({
+		bsize: 4096n,
+		blocks: 100n,
+		bfree: 75n,
+		bavail: 70n,
+		files: 500n,
+		ffree: 485n,
+		type: 0n,
+	}));
+	const app = createRuntimeHostApp({
+		host,
+		serviceToken: "synthetic-service-proof",
+		registeredPodUid: "session-pod",
+		sessionVolumeStatfs: statfs,
+	});
+	const request = (podUid: string, token: string) =>
+		app.request("/internal/runtime/v1/session-volume-usage?path=/untrusted", {
+			headers: {
+				authorization: `Bearer ${token}`,
+				"x-agent-infra-session-pod-uid": podUid,
+			},
+		});
+	const token = registeredSessionPodToken(
+		"synthetic-service-proof",
+		"session-pod",
+	);
+	expect((await request("session-pod", "invalid")).status).toBe(401);
+	expect((await request("other-pod", token)).status).toBe(409);
+	expect(statfs).not.toHaveBeenCalled();
+	const response = await request("session-pod", token);
+	expect(response.status).toBe(200);
+	expect(await response.json()).toEqual({
+		schemaVersion: 1,
+		usedBytes: 102400,
+		usedInodes: 15,
+	});
+	expect(statfs).toHaveBeenCalledWith("/workspace", { bigint: true });
+	statfs.mockRejectedValueOnce(new Error("private filesystem details"));
+	const failed = await request("session-pod", token);
+	expect(failed.status).toBe(503);
+	expect(await failed.text()).toBe("");
+});
+
 describe("RuntimeHost HTTP/SSE adapter", () => {
 	it("keeps the deployment host file bridge fail-closed when absent", async () => {
 		const { host } = await setup();

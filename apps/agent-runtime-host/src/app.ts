@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { statfs } from "node:fs/promises";
 import {
 	type admittedCorePod,
 	corePodAdmissionPath,
@@ -56,6 +57,9 @@ import {
 	runtimeNativeCommandRefusalHeader,
 	runtimeNativeCommandRefusalReasonHeader,
 	SessionInstanceEvidenceV1Schema,
+	sessionVolumeMountPath,
+	sessionVolumePodUidHeader,
+	sessionVolumeUsagePath,
 	type VerifiedExecutionGrantV1,
 	type VerifiedRuntimeExecutionGrantV2,
 	WorkloadReadinessRequestV1Schema,
@@ -75,6 +79,10 @@ export const runtimeHostService = "agent-runtime-host";
 interface RuntimeHostAppOptions {
 	validationPurpose?: "agent-revision" | "template-model";
 	capacityEvidence?: RuntimeCapacityEvidenceV1;
+	sessionVolumeStatfs?: (
+		path: string,
+		options: { bigint: true },
+	) => Promise<import("node:fs").BigIntStatsFs>;
 	sessionInstanceRead?: (
 		request: import("@agent-infra/contracts/runtime").SessionInstanceReadRequestV1,
 		signal?: AbortSignal,
@@ -291,6 +299,39 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 		}
 		await next();
 	});
+
+	const sessionPodUid = options.registeredPodUid;
+	if (sessionPodUid) {
+		const sample = options.sessionVolumeStatfs ?? statfs;
+		app.get(sessionVolumeUsagePath, async (context) => {
+			context.header("cache-control", "no-store");
+			if (context.req.header(sessionVolumePodUidHeader) !== sessionPodUid)
+				return context.body(null, 409);
+			try {
+				const { bsize, blocks, bfree, files, ffree } = await sample(
+					sessionVolumeMountPath,
+					{ bigint: true },
+				);
+				const usedBytes = Number(bsize * (blocks - bfree));
+				const usedInodes = Number(files - ffree);
+				if (
+					bsize <= 0n ||
+					blocks <= 0n ||
+					bfree < 0n ||
+					files <= 0n ||
+					ffree < 0n ||
+					!Number.isSafeInteger(usedBytes) ||
+					usedBytes < 0 ||
+					!Number.isSafeInteger(usedInodes) ||
+					usedInodes < 0
+				)
+					return context.body(null, 503);
+				return context.json({ schemaVersion: 1, usedBytes, usedInodes });
+			} catch {
+				return context.body(null, 503);
+			}
+		});
+	}
 
 	if (options.capacityEvidence) {
 		const evidence = options.capacityEvidence;

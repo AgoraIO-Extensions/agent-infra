@@ -4944,6 +4944,17 @@ Zod 和 Core 语义校验执行，不能以生成产物校验成功替代上述�
 
 Agent、Session、Sandbox、Workload 与容器的聚合通过 Platform DB 的归属关系和服务端验证的 Kubernetes 身份关联，核对对象 UID 及适用的 generation、revision、resourceFence。重建对象不能沿用同名旧对象的样本；无法关联的资源单列为归属未知，不按名称猜测或均摊。平台 API、Worker、数据库等共享组件单独展示实测及积压、延迟，单个 Agent 的专属用量不包含共享组件整体用量。
 
+会话 Sandbox 停止、升级排空或空闲回收时，Worker 在首次删除计算资源前采样。Worker 核对原
+Pod、PVC 和归属围栏，经已认证且绑定原 Pod UID 的 Runtime 内部入口读取现有 workspace 挂载的
+`statfs`。已用字节为块大小乘以总块数减空闲块数，已用 inode 为总数减空闲数。没有有效样本时保留
+有界失败原因并继续回收。已停止或已进入删除的来源不再采样，保留卷不另行挂载。
+
+`workspace.volume.sample` 日志保留 Agent、已验证模板（如有）、会话年龄（自 Platform DB 的
+会话创建时间计算）、采样时间、namespace、来源与 Pod UID。按时间窗用成功样本计算 n、p50、p95、
+max。已用字节与 inode 分别记录到 `agent_platform_session_volume_used_bytes` 与
+`agent_platform_session_volume_used_inodes` 直方图，指标标签只使用服务与停止原因。Runtime
+响应、日志与指标均不采集文件名、路径或内容。
+
 ImageCache 库存读取部署批准的缓存管理范围；库存上限、phase、镜像 digest、到期与删除状态沿现有缓存管理事实投影。缓存就绪、准入镜像覆盖与 Pod 实际命中分别表达；命中沿同一 Pod UID、精确镜像及现有启动证据关联，证据缺失保持未知。ECI 缓存证据不能用于证明 ECS Workload 已命中。
 
 #### 18.2.2 查询入口与数据时效
