@@ -837,3 +837,40 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 		},
 	);
 });
+
+it("reads only non-secret installation facts for the current system administrator", async () => {
+	await sql`update platform.connection_manual_installations set supply_state='unknown', registration_state='closed'
+		where authorization_id='alice-on-a'`;
+	const path = "/internal/platform/v1/connection-manual-installations";
+	const before = await state();
+	const result = await call("/alice-on-a", undefined, {}, path);
+	expect(result.status).toBe(200);
+	expect(await result.json()).toEqual({
+		schemaVersion: 1,
+		installation: {
+			authorizationId: "alice-on-a",
+			status: "confirmed",
+			supplyState: "unknown",
+			registrationState: "closed",
+			revokeState: "not_required",
+			reason: null,
+		},
+	});
+	expect((await call("/absent", undefined, {}, path)).status).toBe(404);
+	expect(
+		(await call("/alice-on-a?userId=bob", undefined, {}, path)).status,
+	).toBe(400);
+	expect(
+		(
+			await call(
+				"/alice-on-a",
+				undefined,
+				{ Authorization: "Bearer fixture" },
+				path,
+			)
+		).status,
+	).toBe(401);
+	account = { ...admin, roles: ["employee"] };
+	expect((await call("/alice-on-a", undefined, {}, path)).status).toBe(403);
+	expect(await state()).toEqual(before);
+});

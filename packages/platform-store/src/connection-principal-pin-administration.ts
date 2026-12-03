@@ -1,5 +1,6 @@
 import {
 	ConnectionInstallationErrorV1,
+	type ConnectionManualInstallationViewV1,
 	type ConnectionPrincipalPinAdministrationStoreV1,
 } from "@agent-infra/platform-core";
 import { sql } from "drizzle-orm";
@@ -156,6 +157,35 @@ export class PostgresConnectionPrincipalPinAdministrationV1 {
 		return this.#transaction((tx) =>
 			readHistoricalRevocationTarget(tx, authorizationId),
 		);
+	}
+
+	async readInstallation(
+		authorizationId: string,
+	): Promise<ConnectionManualInstallationViewV1 | null> {
+		if (!text(authorizationId))
+			throw new ConnectionInstallationErrorV1("invalid_input");
+		const [row] = await this.#transaction((tx) =>
+			tx.execute(sql`
+			select a.id, a.status, m.supply_state, m.registration_state, m.revoke_state,
+				exists (select 1 from platform.audit_events e
+					where e.action='connection.installation.expired'
+						and e.details->>'authorizationId'=a.id
+						and e.details->>'reason'='authorization-expired') as expired
+			from platform.connection_installation_authorizations a
+			join platform.connection_manual_installations m on m.authorization_id=a.id
+			where a.id=${authorizationId}
+		`),
+		);
+		return row
+			? {
+					authorizationId: row.id as string,
+					status: row.status as string,
+					supplyState: row.supply_state as string,
+					registrationState: row.registration_state as string,
+					revokeState: row.revoke_state as string,
+					reason: row.expired === true ? "authorization-expired" : null,
+				}
+			: null;
 	}
 
 	async archiveRevocation(

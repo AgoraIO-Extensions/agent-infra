@@ -407,6 +407,42 @@ function requireManualSaved(
 	if (record?.status !== "preparing") denied();
 	return requireManualOriginal(record, current, now);
 }
+
+/**
+ * Status is the original user's read-only recovery path. Once the Store has
+ * durably closed an expired manual installation, its terminal projection must
+ * remain readable even though the authorization deadline has passed.
+ */
+function requireManualStatus(
+	record: ConnectionManualInstallationSavedV1 | null,
+	current:
+		| ConnectionManualInstallationCurrentV1
+		| ConnectionInstallationCurrentV1,
+	now: number,
+) {
+	if (
+		!record ||
+		!(
+			[
+				"preparing",
+				"awaiting_confirmation",
+				"confirmed",
+				"revoked",
+				"expired",
+				"unknown",
+			] as const
+		).includes(record.status) ||
+		record.identityRevision !== current.user.authorizationRevision ||
+		record.agentAuthorizationRevision !== current.agentAuthorizationRevision ||
+		!isDeepStrictEqual(record.reference, current.reference) ||
+		("preparation" in current &&
+			!isDeepStrictEqual(record.preparation, current.preparation)) ||
+		record.principal.id !== current.user.userId ||
+		(record.status === "preparing" && record.expiresAt <= now)
+	)
+		denied();
+	return record;
+}
 /**
  * The original manual installation still belongs to this user, Execution, Host
  * preparation and current authorization. Its own stage is not checked: an
@@ -441,15 +477,17 @@ function manualProjection(
 		authorizationId: record.authorizationId,
 		// No link exists before the receipt CAS; an unverified registration is unknown.
 		status:
-			record.registrationState === "unknown" ||
-			record.registrationState === "sending"
-				? "unknown"
-				: record.registrationState === "failed" ||
-						record.registrationState === "closed"
-					? "revoked"
-					: record.status === "confirmed"
-						? "confirmed"
-						: "awaiting_confirmation",
+			record.status === "expired" || record.status === "revoked"
+				? record.status
+				: record.registrationState === "unknown" ||
+						record.registrationState === "sending"
+					? "unknown"
+					: record.registrationState === "failed" ||
+							record.registrationState === "closed"
+						? "revoked"
+						: record.status === "confirmed"
+							? "confirmed"
+							: "awaiting_confirmation",
 		expiresAt: record.expiresAt,
 	};
 }
@@ -532,7 +570,9 @@ export function createConnectionInstallationAuthorizationV1(options: {
 					);
 					if (current.user.authorizationRevision !== request.identityRevision)
 						denied();
-					requireManualSaved(manual, current, await transaction.now());
+					if (request.command === "status")
+						requireManualStatus(manual, current, await transaction.now());
+					else requireManualSaved(manual, current, await transaction.now());
 					await transaction.requestManualStatus?.(
 						request.userId,
 						manual.authorizationId,
@@ -715,9 +755,25 @@ export function createConnectionInstallationAuthorizationV1(options: {
 				if (current.user.authorizationRevision !== request.identityRevision)
 					denied();
 				const now = await transaction.now();
-				if (existing) requireSaved(existing, current, now);
+				if (existing) {
+					if (request.command === "status" && manualRecord) {
+						requireManualStatus(manualRecord, current, now);
+						if (!isDeepStrictEqual(existing.authorization.scope, current.scope))
+							denied();
+					} else requireSaved(existing, current, now);
+				}
 				if (request.command === "status") {
 					if (!existing) denied();
+					if (
+						manualRecord &&
+						(manualRecord.status === "expired" ||
+							manualRecord.status === "revoked" ||
+							manualRecord.expiresAt <= now)
+					)
+						return manualProjection({
+							...manualRecord,
+							status: manualRecord.status === "revoked" ? "revoked" : "expired",
+						});
 					// A bound manual install may verify a lost first begin read-only.
 					if (manualRoute)
 						await transaction.requestManualStatus?.(

@@ -29,6 +29,7 @@ const statusLabels: Record<
 	>,
 	string
 > = {
+	preparing: "正在准备授权入口",
 	awaiting_confirmation: "等待 Connection 确认",
 	confirmed: "已提交确认",
 	revoked: "已撤销",
@@ -240,7 +241,9 @@ export function ConnectionInstallationPanel({
 	);
 
 	const pollable =
-		state.kind === "awaiting_confirmation" || state.kind === "confirmed";
+		state.kind === "preparing" ||
+		state.kind === "awaiting_confirmation" ||
+		state.kind === "confirmed";
 	useEffect(() => {
 		if (
 			!authorizationId ||
@@ -353,7 +356,8 @@ export function ConnectionInstallationPanel({
 					)}
 				</div>
 			)}
-			{state.kind === "awaiting_confirmation" && (
+			{(state.kind === "preparing" ||
+				state.kind === "awaiting_confirmation") && (
 				<p className="text-muted-foreground text-sm">
 					{authorizationUrl
 						? "请在授权页完成授权，再确认将此安装用于当前会话。"

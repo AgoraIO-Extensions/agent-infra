@@ -1,0 +1,149 @@
+{
+  "components": {
+    "securitySchemes": {
+      "PlatformSession": {
+        "in": "cookie",
+        "name": "__Host-platform-session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "title": "Platform Connection installation administration",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/internal/platform/v1/connection-manual-installations/{authorizationId}": {
+      "get": {
+        "operationId": "readConnectionManualInstallationV1",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "authorizationId",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "installation": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "authorizationId": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "reason": {
+                          "anyOf": [
+                            {
+                              "const": "authorization-expired",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "registrationState": {
+                          "enum": [
+                            "pending",
+                            "sending",
+                            "registered",
+                            "failed",
+                            "unknown",
+                            "closed"
+                          ],
+                          "type": "string"
+                        },
+                        "revokeState": {
+                          "enum": [
+                            "not_required",
+                            "pending",
+                            "sending",
+                            "revoked",
+                            "unknown"
+                          ],
+                          "type": "string"
+                        },
+                        "status": {
+                          "enum": [
+                            "preparing",
+                            "awaiting_confirmation",
+                            "confirmed",
+                            "revoked",
+                            "expired",
+                            "unknown"
+                          ],
+                          "type": "string"
+                        },
+                        "supplyState": {
+                          "enum": [
+                            "pending",
+                            "sending",
+                            "confirmed",
+                            "unknown",
+                            "closed"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "authorizationId",
+                        "status",
+                        "supplyState",
+                        "registrationState",
+                        "revokeState",
+                        "reason"
+                      ],
+                      "type": "object"
+                    },
+                    "schemaVersion": {
+                      "const": 1,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "installation"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Retained local facts only; no credentials or remote-state claim"
+          },
+          "400": {
+            "description": "Invalid authorization reference or query"
+          },
+          "401": {
+            "description": "Current Platform browser session required; bearer authentication rejected"
+          },
+          "403": {
+            "description": "Current configured system administrator required"
+          },
+          "404": {
+            "description": "Installation unavailable"
+          },
+          "503": {
+            "description": "Current authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ],
+        "summary": "Read retained non-secret installation facts as a current system administrator"
+      }
+    }
+  }
+}

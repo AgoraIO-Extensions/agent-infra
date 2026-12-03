@@ -115,12 +115,20 @@ export async function closeConnectionExceptionInstallationsV1(
 		readonly userId?: string;
 		readonly reason: string;
 		readonly limit?: number;
+		/** Natural authorization expiry keeps the terminal status explicit. */
+		readonly terminalStatus?: "revoked" | "expired";
 	},
 ): Promise<number> {
+	const terminalStatus = input.terminalStatus ?? "revoked";
+	const eligible =
+		terminalStatus === "expired"
+			? sql`a.status = 'awaiting_confirmation' and a.expires_at <= clock_timestamp()
+				and m.revoke_state='not_required' and m.registration_state='registered'`
+			: closable;
 	const closed = await tx.execute(sql`
 		select a.id from platform.connection_installation_authorizations a
 		join platform.connection_manual_installations m on m.authorization_id=a.id
-		where ${closable}
+		where ${eligible}
 			and (${input.userId ?? null}::text is null or m.user_id=${input.userId ?? null})
 		order by a.id
 		limit ${input.limit ?? 64}
@@ -129,7 +137,7 @@ export async function closeConnectionExceptionInstallationsV1(
 	for (const { id } of closed) {
 		const authorizationId = id as string;
 		await tx.execute(sql`
-			update platform.connection_installation_authorizations set status='revoked', revision=revision+1,
+			update platform.connection_installation_authorizations set status=${terminalStatus}, revision=revision+1,
 				updated_at=clock_timestamp() where id=${authorizationId} and status in ('awaiting_confirmation', 'confirmed')
 		`);
 		await tx.execute(sql`
@@ -148,8 +156,25 @@ export async function closeConnectionExceptionInstallationsV1(
 				${sha256(JSON.stringify(["revoke", input.reason, authorizationId]))}, 'pending')
 			on conflict (authorization_id, command, idempotency_key) do nothing
 		`);
+		if (terminalStatus === "expired")
+			await recordConnectionInstallationExpiryV1(tx, authorizationId);
 	}
 	return closed.length;
+}
+
+export async function recordConnectionInstallationExpiryV1(
+	tx: Transaction,
+	authorizationId: string,
+) {
+	const id = randomUUID();
+	await tx.execute(sql`
+		insert into platform.audit_events
+			(id, trace_id, actor_type, actor_id, action, target_type, target_id, outcome, request_id, details)
+		select ${id}, ${id}, 'system', 'platform-worker', 'connection.installation.expired',
+			'agent', m.agent_id, 'succeeded', ${id},
+			jsonb_build_object('authorizationId', m.authorization_id, 'reason', 'authorization-expired')
+		from platform.connection_manual_installations m where m.authorization_id=${authorizationId}
+	`);
 }
 
 export async function insertConnectionPrincipalPinAuditV1(

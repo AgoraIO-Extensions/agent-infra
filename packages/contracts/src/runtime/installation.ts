@@ -12,6 +12,80 @@ export type ConnectionInstallationReferenceV1 = z.infer<
 	typeof ConnectionInstallationReferenceV1Schema
 >;
 
+export const ConnectionManualInstallationReadResponseV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	installation: z.strictObject({
+		authorizationId: OpaqueIdV1Schema,
+		status: z.enum([
+			"preparing",
+			"awaiting_confirmation",
+			"confirmed",
+			"revoked",
+			"expired",
+			"unknown",
+		]),
+		supplyState: z.enum([
+			"pending",
+			"sending",
+			"confirmed",
+			"unknown",
+			"closed",
+		]),
+		registrationState: z.enum([
+			"pending",
+			"sending",
+			"registered",
+			"failed",
+			"unknown",
+			"closed",
+		]),
+		revokeState: z.enum([
+			"not_required",
+			"pending",
+			"sending",
+			"revoked",
+			"unknown",
+		]),
+		reason: z.literal("authorization-expired").nullable(),
+	}),
+});
+
+export const connectionInstallationAdministrationOpenApiPathsV1 = {
+	"/internal/platform/v1/connection-manual-installations/{authorizationId}": {
+		get: {
+			operationId: "readConnectionManualInstallationV1",
+			summary:
+				"Read retained non-secret installation facts as a current system administrator",
+			security: [{ PlatformSession: [] }],
+			requestParams: {
+				path: z.strictObject({ authorizationId: OpaqueIdV1Schema }),
+				query: z.strictObject({}),
+			},
+			responses: {
+				200: {
+					description:
+						"Retained local facts only; no credentials or remote-state claim",
+					content: {
+						"application/json": {
+							schema: ConnectionManualInstallationReadResponseV1Schema,
+						},
+					},
+				},
+				400: { description: "Invalid authorization reference or query" },
+				401: {
+					description:
+						"Current Platform browser session required; bearer authentication rejected",
+				},
+				403: {
+					description: "Current configured system administrator required",
+				},
+				404: { description: "Installation unavailable" },
+				503: { description: "Current authority unavailable" },
+			},
+		},
+	},
+};
+
 export const connectionInstallationRefusalReasonHeader =
 	"x-connection-installation-refusal-reason";
 

@@ -45,6 +45,16 @@ export interface ConnectionPrincipalPinViewV1 {
 	readonly ruleRevision: number;
 }
 
+/** Non-secret installation facts retained after Owner unlink. */
+export interface ConnectionManualInstallationViewV1 {
+	readonly authorizationId: string;
+	readonly status: string;
+	readonly supplyState: string;
+	readonly registrationState: string;
+	readonly revokeState: string;
+	readonly reason: "authorization-expired" | null;
+}
+
 type StoreRecordInput = {
 	readonly pinId: string;
 	readonly expectedRuleRevision: number;
@@ -65,6 +75,9 @@ type StoreRecordResult =
 
 /** The exception pin Store (§13.5.1 items 4 and 6); it owns the transaction. */
 export interface ConnectionPrincipalPinAdministrationStoreV1 {
+	readInstallation(
+		authorizationId: string,
+	): Promise<ConnectionManualInstallationViewV1 | null>;
 	read(userId: string): Promise<readonly ConnectionPrincipalPinViewV1[]>;
 	readRevocationTarget(
 		authorizationId: string,
@@ -111,6 +124,11 @@ export interface ConnectionPrincipalPinRecordResultV1 {
 }
 
 export interface ConnectionPrincipalPinAdministrationUseCaseV1 {
+	readInstallation(
+		request: OperatorRequestV1 & {
+			readonly authorizationId: string;
+		},
+	): Promise<ConnectionManualInstallationViewV1>;
 	archiveRevocation(
 		request: OperatorRequestV1 & {
 			readonly authorizationId: string;
@@ -256,6 +274,17 @@ export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 		};
 	};
 	return {
+		async readInstallation(request) {
+			assertOperator(request);
+			if (!text(request.authorizationId)) fail("invalid_input");
+			await assertCurrent(request.operator);
+			const result = await store(() =>
+				dependencies.store.readInstallation(request.authorizationId),
+			);
+			if (!result) fail("not_found");
+			await assertCurrent(request.operator);
+			return result;
+		},
 		async archiveRevocation(request) {
 			assertOperator(request);
 			if (

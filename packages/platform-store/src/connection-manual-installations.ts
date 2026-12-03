@@ -676,7 +676,10 @@ export async function fenceRetiredConnectionManualInstallationsV1(
 	`);
 	await tx.execute(sql`
 		update platform.connection_manual_installations
-		set supply_state = case when template is null then 'pending' else 'closed' end,
+		set supply_state = case
+				when template is null then 'pending'
+				when supply_state = 'unknown' then 'unknown'
+				else 'closed' end,
 			registration_state = case when registration_state in ('pending') then 'closed' else registration_state end,
 			revoke_state = case
 				when revoke_state in ('pending','sending')

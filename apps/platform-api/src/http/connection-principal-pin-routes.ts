@@ -1,4 +1,5 @@
 import { OpaqueIdV1Schema } from "@agent-infra/contracts";
+import { ConnectionManualInstallationReadResponseV1Schema } from "@agent-infra/contracts/runtime";
 import type {
 	ConnectionPrincipalPinAdministrationUseCaseV1,
 	ConnectionPrincipalPinOperatorV1,
@@ -119,6 +120,26 @@ export function registerConnectionPrincipalPinRoutesV1(
 					sourceReference: value.sourceReference,
 				});
 				return { schemaVersion: 1 as const, receiptId };
+			}),
+	);
+	app.get(
+		"/internal/platform/v1/connection-manual-installations/:authorizationId",
+		(context) =>
+			handle(context, async (operator, metadata) => {
+				const id = OpaqueIdV1Schema.safeParse(
+					context.req.param("authorizationId"),
+				);
+				if (!id.success || new URL(context.req.url).search)
+					throw new HttpProtocolError("INVALID_REQUEST", metadata.traceId);
+				const installation = await dependencies.pins.readInstallation({
+					operator,
+					...metadata,
+					authorizationId: id.data,
+				});
+				return ConnectionManualInstallationReadResponseV1Schema.parse({
+					schemaVersion: 1,
+					installation,
+				});
 			}),
 	);
 	app.get(base, (context) =>
