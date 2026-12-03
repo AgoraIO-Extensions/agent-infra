@@ -18,7 +18,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 1. 本会话 ID：`printenv CODEX_THREAD_ID`。交接评论、`state.mjs own --session` 和 PR provenance 都用它。
 2. 读 #N：`gh issue view N --json state,labels,milestone,body`，以及
    `gh api --paginate repos/{owner}/{repo}/issues/N/sub_issues`。
-3. 有 sub-issue 就是地图，缺 `wayfinder:map` 标签时补上；没有 sub-issue 就是单个 Issue，把 #N 当作唯一子项。
+3. 有 sub-issue 就是地图（缺 `wayfinder:map` 标签时在第 3 步补上）；没有 sub-issue 就是单个 Issue，把 #N 当作唯一子项。
 
 完成条件：知道本会话 ID，入口是单个 Issue 还是地图。
 
@@ -44,7 +44,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 ## 3. 接手
 
-1. 地图：第一次推进时认领地图本身，规则同下一条。正文有「Lane 分工」一节时，整节替换为一行
+1. 地图：第一次推进时认领地图本身，规则同下一条；缺 `wayfinder:map` 标签时补上。正文有「Lane 分工」一节时，整节替换为一行
    `负责会话：<本会话 ID>`；编辑前重新读取正文，只替换这一节，改完回读。
 2. 本批每个子 Issue 在派出 Agent 之前认领：当前认领会话不是本会话时，按 §5.3 发交接评论
    （`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话），然后
@@ -57,7 +57,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
-3. 第 2 步算不出 frontier 时进入第 5 步。
+3. 第 2 步算不出 frontier 时：入口是地图且子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，汇报结果并结束；
+   仍有未关闭的子 Issue 时进入第 5 步。
 
 完成条件：本批每个子 Issue 都已派出 Agent，或已记下在等什么。
 
