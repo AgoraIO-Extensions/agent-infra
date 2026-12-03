@@ -43,6 +43,7 @@ import {
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
 import { PostgresRelayKeyVersionStoreV1 } from "./relay-key-versions.js";
+import { markSessionSandboxReadyFixture } from "./session-sandbox.fixture.js";
 
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
@@ -2519,6 +2520,7 @@ it("keeps an Eval Task waiting across unavailable policy reads and cancels only 
 	);
 	const [task] = await experiments.samples(experiment.experimentId, 10);
 	if (!task) throw new Error("missing unavailable-policy task");
+	await markSessionSandboxReadyFixture(sql, task.conversationId);
 	const outboxId = `conversation:turn:${task.executionId}`;
 	await sql`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${outboxId}`;
 
@@ -2567,7 +2569,7 @@ it("keeps an Eval Task waiting across unavailable policy reads and cancels only 
 			workerId: "eval-recovered-worker",
 			leaseDurationMs: 30_000,
 		});
-		expect(recovered.outcome).not.toBe("failed");
+		expect(recovered).toMatchObject({ outcome: "claimed" });
 	} finally {
 		await recoveredStore.close();
 	}
@@ -2582,6 +2584,7 @@ it("keeps an Eval Task waiting across unavailable policy reads and cancels only 
 		10,
 	);
 	if (!deniedTask) throw new Error("missing denied-policy task");
+	await markSessionSandboxReadyFixture(sql, deniedTask.conversationId);
 	const deniedOutboxId = `conversation:turn:${deniedTask.executionId}`;
 	await sql`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${deniedOutboxId}`;
 	const deniedPolicy = {
