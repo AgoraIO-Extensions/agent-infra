@@ -326,6 +326,7 @@ const failureClasses: [RegExp, string][] = [
 
 /** Turns crane output into a fixed code that names the failing side and kind, never the host or the raw message. */
 export function copyFailureReason(output: string, targetHost: string, sourceHosts: string[] = ["ghcr.io"]) {
+	if (/\bDIGEST_INVALID\b/u.test(output)) return "MIRROR_DIGEST_MISMATCH";
 	const side = output.includes(targetHost)
 		? "TARGET"
 		: sourceHosts.some((host) => output.includes(host)) || /githubusercontent\.com/u.test(output)

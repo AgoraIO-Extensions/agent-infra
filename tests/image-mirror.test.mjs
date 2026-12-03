@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	assertSourceOnMain,
 	copyFailureReason,
@@ -1159,7 +1164,7 @@ test("mirrors a tag release only when its source is on main", () => {
 		);
 });
 
-test("names the failing side and kind of a copy without the host or message", () => {
+test("classifies copy failures without exposing the host or message", () => {
 	const host = "registry.example";
 	for (const [output, reason] of [
 		[
@@ -1169,6 +1174,10 @@ test("names the failing side and kind of a copy without the host or message", ()
 		[
 			`Error: HEAD https://${host}/v2/x/manifests/y: unexpected status code 403 Forbidden`,
 			"MIRROR_TARGET_DENIED",
+		],
+		[
+			`Error: PUT https://${host}/v2/x/blobs/uploads/y: DIGEST_INVALID: provided digest did not match uploaded content`,
+			"MIRROR_DIGEST_MISMATCH",
 		],
 		[
 			`Error: Get "https://${host}/v2/": dial tcp 1.2.3.4:443: i/o timeout`,
@@ -1350,6 +1359,80 @@ test("falls back immediately after a deterministic copy failure", () => {
 		assert.deepEqual(attempts, [source, `${fallback}/web@${digest}`]);
 		assert.equal(receipt.images[0].status, "copied");
 	}
+});
+
+test("copy CLI falls back without retrying an OCI DIGEST_INVALID response", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const plan = join(directory, "plan.json");
+	const receipt = join(directory, "receipt.json");
+	const crane = join(directory, "crane");
+	const calls = join(directory, "calls.log");
+	const manifest = '{"mediaType":"application/vnd.oci.image.manifest.v1+json"}';
+	const digest = digestOf(manifest);
+	const sources = ["first.example/agent-infra", "second.example/agent-infra"];
+	writeFileSync(
+		plan,
+		JSON.stringify({
+			schemaVersion: 1,
+			status: "planned",
+			images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
+		}),
+	);
+	writeFileSync(
+		crane,
+		`#!/bin/sh
+case "$1" in
+	auth) exit 0 ;;
+	manifest)
+		case "$2" in
+			registry.example/*) test -f "$DOCKER_CONFIG/copied" || exit 1 ;;
+		esac
+		printf '%s' '${manifest}'
+		;;
+	config) printf '%s' '{"os":"linux","architecture":"amd64"}' ;;
+	copy)
+		printf '%s\\n' "$2" >> "$COPY_CALLS"
+		case "$2" in
+			first.example/*)
+				printf '%s\\n' 'DIGEST_INVALID: provided digest did not match uploaded content' >&2
+				exit 1 ;;
+		esac
+		: > "$DOCKER_CONFIG/copied"
+		;;
+esac
+`,
+		{ mode: 0o700 },
+	);
+	const result = spawnSync(
+		process.execPath,
+		[
+			fileURLToPath(
+				new URL("../deploy/release/image-mirror.ts", import.meta.url),
+			),
+			"copy",
+			plan,
+			receipt,
+		],
+		{
+			env: {
+				CRANE_BIN: crane,
+				COPY_CALLS: calls,
+				MIRROR_REPOSITORY_PREFIX: "registry.example/team/agent-infra",
+				MIRROR_SOURCE_PREFIXES: sources.join(" "),
+			},
+			encoding: "utf8",
+		},
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(
+		readFileSync(calls, "utf8").trim().split("\n"),
+		sources.map((source) => `${source}/web@${digest}`),
+	);
+	assert.equal(
+		JSON.parse(readFileSync(receipt, "utf8")).images[0].status,
+		"copied",
+	);
 });
 
 test("rejects bytes a source mirror altered", () => {
