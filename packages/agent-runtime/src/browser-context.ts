@@ -1,10 +1,6 @@
 import { join, resolve } from "node:path";
 import type { BrowserCapabilityProjectionV1 } from "@agent-infra/contracts/runtime";
-import {
-	type BrowserContext,
-	type BrowserType,
-	chromium,
-} from "playwright-core";
+import type { BrowserContext, BrowserType } from "playwright-core";
 import { verifyChromiumInstallationV1 } from "./browser-installation.js";
 import { readOnlyBrowserNetwork } from "./browser-origin.js";
 
@@ -224,6 +220,7 @@ export function createChromiumBrowserContextManagerV1(
 		browserType: {
 			async launchPersistentContext(profileRoot, launchOptions) {
 				const installation = await verifyChromiumInstallationV1();
+				const { chromium } = await import("playwright-core");
 				return chromium.launchPersistentContext(profileRoot, {
 					...launchOptions,
 					// Crashpad needs writable configuration even with a read-only HOME.

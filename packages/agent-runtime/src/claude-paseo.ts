@@ -7,7 +7,7 @@ import {
 } from "./paseo-model-request.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
-import { PaseoTransport } from "./paseo-transport.js";
+import type { PaseoTransport } from "./paseo-transport.js";
 import {
 	openPiPaseoBrowser,
 	paseoBrowserAcceptsAttachments,
@@ -165,6 +165,7 @@ export function openPaseoClaudeRuntime(options: PaseoClaudeRuntimeOptions) {
 					...(browser ? { browser: browser.permit } : {}),
 				});
 				const model = option.model;
+				const { PaseoTransport } = await import("./paseo-transport.js");
 				const client = new PaseoTransport({
 					template: "claude",
 					model,

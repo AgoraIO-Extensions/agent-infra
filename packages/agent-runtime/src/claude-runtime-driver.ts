@@ -48,7 +48,6 @@ import type {
 	EffortLevel,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { BrowserHandoffRecordV1 } from "./browser-handoff.js";
-import { createClaudeBrowserMcpServer } from "./claude-browser-mcp.js";
 import {
 	claudeDeploymentPluginName,
 	createClaudeDeploymentPlugin,
@@ -57,16 +56,13 @@ import {
 	CLAUDE_NATIVE_PROVENANCE,
 	verifyClaudeInstallation,
 } from "./claude-installation.js";
-import { claudeQuery } from "./claude-query.js";
+import type { claudeQuery } from "./claude-query.js";
 import { readClaudeSessionHistory } from "./claude-session-history.js";
 import {
 	claudeShellAvailable,
 	claudeShellEnvironment,
 } from "./claude-shell.js";
-import {
-	createClaudeConnectionRefusalMcpServer,
-	createClaudeStandardMcpServer,
-} from "./claude-standard-mcp.js";
+import type { createClaudeStandardMcpServer } from "./claude-standard-mcp.js";
 import {
 	type ClaudeToolOperationCallbacks,
 	claudeWorkspaceTools,
@@ -941,6 +937,9 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 	private constructor(
 		private readonly options: ClaudeRuntimeDriverOptions,
 		private readonly executable: string,
+		private readonly sdk: typeof import("./claude-query.js") &
+			typeof import("./claude-browser-mcp.js") &
+			typeof import("./claude-standard-mcp.js"),
 		private readonly index: DurableJsonFile<{
 			schemaVersion: 1;
 			sessions: Binding[];
@@ -994,6 +993,11 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				throw new Error("RUNTIME_CONFIGURATION_INVALID");
 		}
 		const { executable } = await verifyClaudeInstallation();
+		const [query, browserMcp, standardMcp] = await Promise.all([
+			import("./claude-query.js"),
+			import("./claude-browser-mcp.js"),
+			import("./claude-standard-mcp.js"),
+		]);
 		await mkdir(options.path, { recursive: true, mode: 0o700 });
 		const path = await realpath(options.path);
 		const existing = await readdir(path);
@@ -1031,6 +1035,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 		return new ClaudeRuntimeDriver(
 			{ ...options, path, modelOptions: structuredClone(options.modelOptions) },
 			executable,
+			{ ...query, ...browserMcp, ...standardMcp },
 			index,
 		);
 	}
@@ -2006,7 +2011,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			typeof this.options.browserCapability === "function"
 				? this.options.browserCapability()
 				: this.options.browserCapability;
-		const browserMcpServer = createClaudeBrowserMcpServer({
+		const browserMcpServer = this.sdk.createClaudeBrowserMcpServer({
 			capability: browserCapability,
 			context: browser,
 			executionId: command.executionId,
@@ -2030,7 +2035,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 			if (dynamicOpen && "refusal" in dynamicOpen) {
 				const declared = this.options.dynamicConnectionClient?.declared;
 				if (!declared) unavailable();
-				standardMcpServer = createClaudeConnectionRefusalMcpServer({
+				standardMcpServer = this.sdk.createClaudeConnectionRefusalMcpServer({
 					queryToolNames: connectionToolNames,
 					declared,
 					refusal: dynamicOpen.refusal,
@@ -2053,7 +2058,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						connectionReference,
 						AbortSignal.timeout(10_000),
 					));
-				standardMcpServer = createClaudeStandardMcpServer({
+				standardMcpServer = this.sdk.createClaudeStandardMcpServer({
 					queryToolNames: connectionToolNames,
 					client: standardMcp,
 					operation: (alias): StandardMcpOperation => {
@@ -2485,7 +2490,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 					content,
 				},
 			};
-			native = claudeQuery(
+			native = this.sdk.claudeQuery(
 				{
 					pathToClaudeCodeExecutable: this.executable,
 					cwd: join(directory, "workspace"),
@@ -3319,7 +3324,7 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 				resolveCredential: denyModelAccess,
 			});
 			signal.throwIfAborted();
-			native = claudeQuery({
+			native = this.sdk.claudeQuery({
 				pathToClaudeCodeExecutable: this.executable,
 				cwd: join(directory, "workspace"),
 				env: {

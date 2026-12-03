@@ -7,11 +7,11 @@ import {
 	type OpenCodePaseoRead,
 	openPaseoReadTurn,
 } from "./opencode-paseo-read.js";
+import type { PaseoTransport } from "./paseo-transport.js";
 import {
 	isPaseoSubmissionConflict,
-	type PaseoTransport,
 	PaseoTransportError,
-} from "./paseo-transport.js";
+} from "./paseo-transport-error.js";
 import {
 	piPaseoTurnText,
 	piPaseoWorkspaceReadFacts,

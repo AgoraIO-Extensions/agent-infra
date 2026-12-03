@@ -34,7 +34,6 @@ import {
 	piSkillFolderName,
 } from "./pi-deployment-skills.js";
 import { verifyPiInstallation } from "./pi-installation.js";
-import { writePiConfiguration } from "./pi-launch-configuration.js";
 import {
 	type PiPaseoBrowserPermit,
 	piPaseoBrowserLaunch,
@@ -840,6 +839,9 @@ export async function runPaseoPodCompanion(
 		let command: readonly string[];
 		let env: Record<string, string>;
 		if (pi) {
+			const { writePiConfiguration } = await import(
+				"./pi-launch-configuration.js"
+			);
 			await writePiConfiguration(
 				config,
 				permit.model,

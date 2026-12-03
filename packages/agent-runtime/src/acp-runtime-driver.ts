@@ -9,7 +9,7 @@ import type {
 	RuntimeStatusV1,
 } from "@agent-infra/contracts/runtime";
 import { retireAcpProcess } from "./acp-process.js";
-import { type AcpLaunch, openAcpSession } from "./acp-session.js";
+import type { AcpLaunch } from "./acp-session.js";
 import {
 	type BrowserMcpGatewayV1,
 	createBrowserMcpGatewayV1,
@@ -99,6 +99,7 @@ export interface GenericAcpRuntimeDriverOptions {
 export type GenericAcpRuntimeDriver = SessionRuntimeDriver;
 export const GenericAcpRuntimeDriver = {
 	async open(options: GenericAcpRuntimeDriverOptions) {
+		const { openAcpSession } = await import("./acp-session.js");
 		const browserCapability =
 			typeof options.browserCapability === "function"
 				? options.browserCapability()
@@ -512,7 +513,11 @@ export const GenericAcpRuntimeDriver = {
 				if (signal.aborted) throw new Error("RUNTIME_READINESS_UNAVAILABLE");
 				// Concurrent authenticated checks share one native initialization.
 				// Retire it on completion or failure; never cache a ready result.
-				readinessProbe ??= probeAcpReadiness(options, signal).finally(() => {
+				readinessProbe ??= probeAcpReadiness(
+					options,
+					signal,
+					openAcpSession,
+				).finally(() => {
 					readinessProbe = undefined;
 				});
 				const capabilities = await readinessProbe;
@@ -535,6 +540,7 @@ export const GenericAcpRuntimeDriver = {
 async function probeAcpReadiness(
 	options: GenericAcpRuntimeDriverOptions,
 	signal: AbortSignal,
+	openAcpSession: typeof import("./acp-session.js").openAcpSession,
 ): Promise<RuntimeCapabilitiesV1> {
 	if (signal.aborted) throw new Error("RUNTIME_READINESS_UNAVAILABLE");
 	const directory = await mkdtemp(join(tmpdir(), "agent-infra-acp-probe-"));
