@@ -296,6 +296,7 @@ const operationalFailureSteps = new Set([
 	"runtime.startup",
 	"runtime.configuration",
 	"workspace.materialization",
+	"workspace.volume.source_unapproved",
 	"workspace.volume.source_unverified",
 	"workspace.volume.runtime_unavailable",
 	"workspace.volume.statfs_unavailable",

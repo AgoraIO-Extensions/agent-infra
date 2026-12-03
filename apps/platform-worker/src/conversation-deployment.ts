@@ -86,7 +86,7 @@ import { workloadResourceNameV1 } from "./kubernetes-runtime-adapter.js";
 import { skillHubRuntimeBindingV1 } from "./kubernetes-runtime-skill-mount.js";
 import { isOpenCodePaseoPodBinding } from "./pi-pod.js";
 import { selectSessionOAuthProvisioningV1 } from "./session-oauth-provisioning-selection.js";
-import { observeSessionVolumeUsageV1 } from "./session-volume-observation.js";
+import { collectSessionVolumeUsageV1 } from "./session-volume-observation.js";
 import {
 	bindSessionSandboxCustomSecretMaterializationV1,
 	createSessionSandboxWorkloadAdapterV1,
@@ -2031,7 +2031,7 @@ export function createProductionSessionSandboxReceiverV1(
 					executorInstance: sourceInstance.state,
 				};
 			const closeSourceInstance = async (
-				beforeComputeDelete?: () => Promise<void>,
+				collectVolumeUsage?: () => Promise<() => void>,
 			) => {
 				if (!sourceInstance) return;
 				if (sourceInstance.state.phase === "retired") {
@@ -2057,13 +2057,13 @@ export function createProductionSessionSandboxReceiverV1(
 					allocation: sourceAllocation,
 					ledger: executorInstances,
 					signal,
-				}).retire(beforeComputeDelete);
+				}).retire(collectVolumeUsage);
 			};
 			const sourceResources = source.observation?.resources ?? [];
-			const beforeComputeDelete =
+			const collectVolumeUsage =
 				observeVolumeUsage &&
 				(() =>
-					observeSessionVolumeUsageV1({
+					collectSessionVolumeUsageV1({
 						allocation: sourceAllocation,
 						resources: sourceResources,
 						sessionCreatedAt: claim.sessionCreatedAt,
@@ -2081,18 +2081,28 @@ export function createProductionSessionSandboxReceiverV1(
 								source.policy.workloadRevision &&
 							sourceDeployment.configRevision ===
 								source.policy.configurationRevision &&
+							(!sourceInstance ||
+								sourceInstance.state.resources.every((original) =>
+									sourceResources.some(
+										(recorded) =>
+											recorded.kind === original.kind &&
+											recorded.namespace === original.namespace &&
+											recorded.name === original.name &&
+											recorded.uid === original.uid,
+									),
+								)) &&
 							adapter.verifyVolumeSource(sourceAllocation, sourceResources),
 						record: observeVolumeUsage,
 						fetch: workload.fetch ?? fetch,
 						signal,
 					}));
 			const executorRetiresCompute = !!sourceInstance?.state.resources.length;
-			const sampleAtExecutorRetirement = executorRetiresCompute
-				? beforeComputeDelete
+			const collectBeforeExecutorRetirement = executorRetiresCompute
+				? collectVolumeUsage
 				: undefined;
-			const sampleAtCleanup = executorRetiresCompute
+			const collectBeforeCleanup = executorRetiresCompute
 				? undefined
-				: beforeComputeDelete;
+				: collectVolumeUsage;
 			if (lifecycle.stopReceipt) {
 				await closeSourceInstance();
 				return {
@@ -2222,7 +2232,7 @@ export function createProductionSessionSandboxReceiverV1(
 							return { status: "unknown" as const, resources: sourceResources };
 						if (!recordDeletionProgress)
 							throw new Error("Session Sandbox deletion CAS is unavailable");
-						await closeSourceInstance(sampleAtExecutorRetirement);
+						await closeSourceInstance(collectBeforeExecutorRetirement);
 						const stopReceipt = await adapter.cleanup(
 							await allocationFor(
 								claim.sandbox,
@@ -2243,7 +2253,7 @@ export function createProductionSessionSandboxReceiverV1(
 								managementFence: lifecycle.authority.managementFence,
 								deletionProgress: lifecycle.deletionProgress,
 								recordDeletionProgress,
-								beforeComputeDelete: sampleAtCleanup,
+								collectVolumeUsage: collectBeforeCleanup,
 								partialSource: true,
 							},
 						);
@@ -2370,7 +2380,7 @@ export function createProductionSessionSandboxReceiverV1(
 			);
 			if (!recordDeletionProgress)
 				throw new Error("Session Sandbox deletion CAS is unavailable");
-			await closeSourceInstance(sampleAtExecutorRetirement);
+			await closeSourceInstance(collectBeforeExecutorRetirement);
 			const stopReceipt = await adapter.cleanup(allocation, sourceResources, {
 				sourceGeneration: source.sandbox.generation,
 				sourceResourceFence: source.resourceFence,
@@ -2379,7 +2389,7 @@ export function createProductionSessionSandboxReceiverV1(
 				managementFence: lifecycle.authority.managementFence,
 				deletionProgress: lifecycle.deletionProgress,
 				recordDeletionProgress,
-				beforeComputeDelete: sampleAtCleanup,
+				collectVolumeUsage: collectBeforeCleanup,
 			});
 			signal.throwIfAborted();
 			return {
@@ -2430,11 +2440,11 @@ export function createProductionSessionSandboxReceiverV1(
 				managementFence: claim.lifecycle?.authority.managementFence,
 				deletionProgress: claim.lifecycle?.deletionProgress,
 				recordDeletionProgress,
-				beforeComputeDelete:
+				collectVolumeUsage:
 					observeVolumeUsage &&
 					(() => {
 						const running = { ...allocation, desiredState: "running" as const };
-						return observeSessionVolumeUsageV1({
+						return collectSessionVolumeUsageV1({
 							allocation: running,
 							resources: previous,
 							sessionCreatedAt: claim.sessionCreatedAt,

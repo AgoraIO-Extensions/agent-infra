@@ -15,7 +15,7 @@ import type { SessionSandboxResourceIdentityV1 } from "@agent-infra/platform-cor
 import { boundedResponseText } from "./runtime-host-client.js";
 import type { SessionSandboxAllocationV1 } from "./session-workload-adapter.js";
 
-export async function observeSessionVolumeUsageV1(input: {
+export async function collectSessionVolumeUsageV1(input: {
 	readonly allocation: SessionSandboxAllocationV1;
 	readonly resources: readonly SessionSandboxResourceIdentityV1[];
 	readonly modelProjection: unknown;
@@ -43,9 +43,12 @@ export async function observeSessionVolumeUsageV1(input: {
 			allocation.workspaceMountPath !== sessionVolumeMountPath
 		)
 			return;
-		if (!runtime.custom && input.modelProjection != null)
-			templateId = validateRuntimeModelProjectionV4(input.modelProjection)
-				.standardTemplateBinding.templateId;
+		if (runtime.custom || input.modelProjection == null) {
+			failureStep = "workspace.volume.source_unapproved";
+			return;
+		}
+		templateId = validateRuntimeModelProjectionV4(input.modelProjection)
+			.standardTemplateBinding.templateId;
 		if (!(await input.verifySource())) return;
 		signal.throwIfAborted();
 		const base = `http://${allocation.serviceName}.${allocation.namespace}.svc:${allocation.containerPort}`;
@@ -101,29 +104,32 @@ export async function observeSessionVolumeUsageV1(input: {
 		deadline.abort();
 	}
 	const sampledAt = Date.now();
-	try {
-		input.record({
-			stage: "workload",
-			operationRef: "workspace.volume.sample",
-			outcome: sample ? "completed" : "failed",
-			agentId: allocation.agentId,
-			sandboxResourceUid: pod?.uid,
-			...(sample ? {} : { failureStep }),
-			volumeUsage: {
-				source: "statfs",
-				namespace: allocation.namespace,
-				stopReason,
-				sampledAt,
-				...(templateId ? { templateId } : {}),
-				...(input.sessionCreatedAt === undefined
-					? {}
-					: {
-							sessionAgeMs: Math.max(0, sampledAt - input.sessionCreatedAt),
-						}),
-				...sample,
-			},
-		});
-	} catch {
-		// Telemetry cannot change cleanup decisions.
-	}
+	const event: OperationalEvent = {
+		stage: "workload",
+		operationRef: "workspace.volume.sample",
+		outcome: sample ? "completed" : "failed",
+		agentId: allocation.agentId,
+		sandboxResourceUid: pod?.uid,
+		...(sample ? {} : { failureStep }),
+		volumeUsage: {
+			source: "statfs",
+			namespace: allocation.namespace,
+			stopReason,
+			sampledAt,
+			...(templateId ? { templateId } : {}),
+			...(input.sessionCreatedAt === undefined
+				? {}
+				: {
+						sessionAgeMs: Math.max(0, sampledAt - input.sessionCreatedAt),
+					}),
+			...sample,
+		},
+	};
+	return () => {
+		try {
+			input.record(event);
+		} catch {
+			// Telemetry cannot change cleanup decisions.
+		}
+	};
 }

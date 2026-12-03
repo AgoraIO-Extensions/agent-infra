@@ -2215,11 +2215,7 @@ function podSecurityContextMatches(
 	);
 }
 
-function volumeSourcePodMatches(
-	current: V1Pod,
-	expected: V1Pod,
-	allocation: SessionSandboxAllocationV1,
-) {
+function volumeSourcePodMatches(current: V1Pod, expected: V1Pod) {
 	const live = current.spec?.containers.find(
 		(c) => c.name === sessionSandboxRuntimeContainerName,
 	);
@@ -2236,35 +2232,6 @@ function volumeSourcePodMatches(
 		stableJson(live.envFrom ?? []) !== stableJson(wanted.envFrom ?? [])
 	)
 		return false;
-	if (allocation.runtime?.custom) {
-		// The recorded Pod UID pins the immutable environment. Check only the
-		// additional same-Sandbox references, which carry no Secret values.
-		const expectedNames = new Set(wanted.env?.map((entry) => entry.name));
-		const references = (live.env ?? []).filter(
-			(entry) => !expectedNames.has(entry.name),
-		);
-		if (
-			references.length !== allocation.runtime.custom.secretRefs.length ||
-			new Set(references.map((entry) => entry.name)).size !==
-				references.length ||
-			references.some(
-				({ name, value, valueFrom }) =>
-					!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
-					name.startsWith("AGENT_INFRA_") ||
-					!!value ||
-					stableJson(valueFrom) !==
-						stableJson({
-							secretKeyRef: {
-								name: allocation.secretName,
-								key: name,
-								optional: false,
-							},
-						}),
-			)
-		)
-			return false;
-		wanted.env = [...(wanted.env ?? []), ...references];
-	}
 	return podSpecMatches(current, expected);
 }
 
@@ -3870,7 +3837,6 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					runtimeConnectionConsumerControlPodV1(
 						withoutOAuthProvisioning(expectedPod, allocation),
 					),
-					allocation,
 				)
 			);
 		},
@@ -4273,7 +4239,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				readonly recordDeletionProgress?: (
 					progress: SessionSandboxDeletionProgressV1,
 				) => Promise<"committed" | "stale" | "unknown">;
-				readonly beforeComputeDelete?: () => Promise<void>;
+				readonly collectVolumeUsage?: () => Promise<() => void>;
 				/** 来源只记录了部分资源（准备中断，#2918）：未记录且不存在的种类视为从未创建。 */
 				readonly partialSource?: boolean;
 			} = {},
@@ -4394,6 +4360,10 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				current.metadata?.uid === existing.resource.uid &&
 				!!current.metadata.deletionTimestamp;
 			const computeKind = allocation.podController ? "Sandbox" : "Pod";
+			const publishVolumeUsage =
+				previousByKind.has(computeKind) && !progressByKind.has(computeKind)
+					? await context.collectVolumeUsage?.()
+					: undefined;
 			const resources = cleanupResources
 				.filter((resource) => resource.kind !== "PersistentVolumeClaim")
 				.reverse();
@@ -4440,7 +4410,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 					};
 					if (!existing) {
 						await record(identity, "delete-requested", "not-attempted");
-						if (kind === computeKind) await context.beforeComputeDelete?.();
+						if (kind === computeKind) publishVolumeUsage?.();
 					}
 					await record(identity, "absent", "unknown", absence);
 					deletedResources.push({
@@ -4552,8 +4522,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				if (!existing?.deleteAttempted)
 					await record(identity, "delete-requested", "not-attempted");
 				// The first durable delete intent owns the best-effort observation.
-				if (!existing && kind === computeKind)
-					await context.beforeComputeDelete?.();
+				if (!existing && kind === computeKind) publishVolumeUsage?.();
 				if (terminatingRetry(current, existing))
 					throw new WorkloadKubernetesError("unavailable");
 				let callResult: SessionSandboxDeletionProgressV1["deleteCallResult"];

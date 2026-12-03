@@ -4944,10 +4944,12 @@ Zod 和 Core 语义校验执行，不能以生成产物校验成功替代上述�
 
 Agent、Session、Sandbox、Workload 与容器的聚合通过 Platform DB 的归属关系和服务端验证的 Kubernetes 身份关联，核对对象 UID 及适用的 generation、revision、resourceFence。重建对象不能沿用同名旧对象的样本；无法关联的资源单列为归属未知，不按名称猜测或均摊。平台 API、Worker、数据库等共享组件单独展示实测及积压、延迟，单个 Agent 的专属用量不包含共享组件整体用量。
 
-会话 Sandbox 停止、升级排空或空闲回收时，Worker 在首次删除计算资源前采样。Worker 核对原
-Pod、PVC 和归属围栏，经已认证且绑定原 Pod UID 的 Runtime 内部入口读取现有 workspace 挂载的
-`statfs`。已用字节为块大小乘以总块数减空闲块数，已用 inode 为总数减空闲数。没有有效样本时保留
-有界失败原因并继续回收。已停止或已进入删除的来源不再采样，保留卷不另行挂载。
+会话 Sandbox 停止、升级排空或空闲回收时，Worker 在读取首次条件删除所用的对象版本前采样。
+Worker 核对原 Pod、PVC、Service 和归属围栏，经已认证且绑定原 Pod UID 的平台标准 Runtime
+内部入口读取现有 workspace 挂载的 `statfs`。已用字节为块大小乘以总块数减空闲块数，已用
+inode 为总数减空闲数。自定义 Runtime 的镜像与 ACP 接入验证不覆盖卷统计来源，记录来源未获准
+并继续回收。其他采样失败保留有界原因并继续回收。已停止或已进入删除的来源不再采样，保留卷
+不另行挂载。
 
 `workspace.volume.sample` 日志保留 Agent、已验证模板（如有）、会话年龄（自 Platform DB 的
 会话创建时间计算）、采样时间、namespace、来源与 Pod UID。按时间窗用成功样本计算 n、p50、p95、
