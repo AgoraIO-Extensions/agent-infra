@@ -67,6 +67,7 @@ import {
 } from "./codex-session-executor.js";
 import {
 	createRuntimeConnectionConsumerSnapshotV1,
+	isRuntimeConnectionEnvironmentV1,
 	runtimeConnectionConsumerAnnotation,
 	runtimeConnectionInstallationRevisionEnvironment,
 } from "./connection-consumer-projection.js";
@@ -4131,6 +4132,289 @@ describe("production SessionSandbox resource receiver", () => {
 		expect(missing.connectionInstallationOAuthPublication).toBeUndefined();
 	});
 
+	it("prepares and routes a turn to the original Codex container-boundary Session without Connection", async () => {
+		const f = fixture();
+		const keys = generateKeyPairSync("ed25519");
+		const signing = {
+			workerId: sessionSandboxRuntimeAuthFixture.workerId,
+			issuer: sessionSandboxRuntimeAuthFixture.grantIssuer,
+			keyId: sessionSandboxRuntimeAuthFixture.grantKeyId,
+			privateKey: keys.privateKey,
+		};
+		const policy = {
+			...f.options.policy,
+			runtimeAuth: {
+				...sessionSandboxRuntimeAuthFixture,
+				grantPublicKey: keys.publicKey
+					.export({ type: "spki", format: "pem" })
+					.toString(),
+			},
+			codexContainerBoundaryEnabled: true,
+			connectionConsumerSnapshotsByAgent: {},
+			connectionInstallationRevisionsByAgent: {},
+		};
+		const deployment = validateAgentWorkloadDesiredV1(f.claim.deployment);
+		const projection = sessionSandboxModelProjectionFixture({
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+		});
+		const resourceConfigurationHash =
+			workloadResourceConfigurationHashV1(policy);
+		const capacity = {
+			schemaVersion: 1 as const,
+			imageDigest: deployment.imageDigest,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash,
+			conformanceEvidenceHash: "c".repeat(64),
+			maximumConcurrentExecutions: 1,
+		};
+		let connectionState: "unconfigured" | "associated" | "unavailable" =
+			"unconfigured";
+		const connectionUnconfiguredCurrent = async (agentId: string) => {
+			if (connectionState === "unavailable")
+				throw new Error("association read failed");
+			return (
+				agentId === deployment.agentId && connectionState === "unconfigured"
+			);
+		};
+		const workload = {
+			...f.options,
+			policy,
+			connectionUnconfiguredCurrent,
+			containerBoundaryServiceToken: sessionSandboxDeploymentTokenFixture,
+			executionCapacityProfiles: [capacity],
+			modelCatalog: createFakeModelCatalogAdapterV1({
+				schemaVersion: 1,
+				revision: projection.catalogRevision,
+				validUntil: Date.now() + 60_000,
+				endpoints: projection.options.map((option) => option.endpoint),
+			}),
+			fetch: async () => new Response("ok"),
+		};
+		const resolverOptions = {
+			workload,
+			signing,
+			connectionConsumerProfilesByAgent: {},
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+		};
+		const receive = createProductionSessionSandboxReceiverV1(
+			workload,
+			resolverOptions,
+		);
+		const signal = new AbortController().signal;
+		const claim = {
+			...f.claim,
+			policy: { ...f.claim.policy, resourceConfigurationHash },
+		};
+		const initial = await receive(claim, signal);
+		const pod = f.resources.get(`Pod/${claim.sandbox.resourceName}`) as
+			| V1Pod
+			| undefined;
+		if (!pod) throw new Error("Session Pod was not prepared");
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const ready = await receive(
+			{ ...claim, previousObservation: initial },
+			signal,
+		);
+		expect(ready.status).toBe("ready");
+		expect(
+			pod?.metadata?.annotations?.[runtimeConnectionConsumerAnnotation],
+		).toBeUndefined();
+		expect(pod?.spec?.volumes?.map((volume) => volume.name)).not.toContain(
+			"connection-consumer",
+		);
+		const env = pod?.spec?.containers[0]?.env;
+		expect(env).toContainEqual({
+			name: "AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE",
+			value: "agent-a:conversation-a",
+		});
+		expect(
+			env?.filter(({ name }) => isRuntimeConnectionEnvironmentV1(name)),
+		).toEqual([]);
+
+		const agentAdapter = createKubernetesRuntimeAdapterV1({
+			client: f.client,
+			policy,
+			connectionUnconfiguredCurrent,
+			containerBoundaryServiceToken: sessionSandboxDeploymentTokenFixture,
+			modelProjection: projection,
+			standardTemplateBinding: projection.standardTemplateBinding,
+			probe: async () => true,
+		});
+		const identity = await agentAdapter.apply(deployment);
+		if (!identity || identity === "pending")
+			throw new Error("Agent was not prepared");
+		await agentAdapter.promote(deployment, identity);
+		const version = {
+			configuration: {
+				schemaVersion: 3 as const,
+				agentId: deployment.agentId,
+				revision: deployment.configRevision,
+				source: {
+					kind: "standard" as const,
+					templateId: projection.standardTemplateBinding.templateId,
+					imageDigest: deployment.imageDigest,
+					admissionRevision: "admitted",
+					allowedEnvironmentKeys: [],
+					allowedSecretKeys: [],
+					platformManagedKeys: [],
+					connectionEnabled: false,
+				},
+				modelConfiguration: {
+					catalogRevision: projection.catalogRevision,
+					defaultOptionId: projection.defaultOptionId,
+					defaultReasoningLevel: projection.defaultReasoningLevel,
+					options: projection.options.map(
+						({ optionId, endpoint, modelId, reasoningLevels }) => ({
+							optionId,
+							endpointId: endpoint.endpointId,
+							modelId,
+							reasoningLevels,
+						}),
+					),
+				},
+				environment: [],
+				secrets: [],
+				channels: [],
+				channelRevision: "channels-1",
+			},
+			deployment,
+			modelProjection: projection,
+			executionCapacity: capacity,
+		};
+		const resolve =
+			createProductionConversationRuntimeResolverV2(resolverOptions);
+		const turn: Parameters<typeof resolve>[0] = {
+			agentId: claim.sandbox.agentId,
+			conversationId: claim.sandbox.sessionId,
+			sessionGeneration: claim.sandbox.generation,
+			purpose: "business",
+			command: "turn.submit",
+			principal: claim.sandbox.principal,
+			signal,
+			workload: {
+				schemaVersion: 1,
+				agentId: deployment.agentId,
+				sourceConfigurationRevision: deployment.configRevision,
+				sourceLifecycleRevision: 1,
+				revision: 1,
+				fence: 1,
+				phase: "ready",
+				candidate: version,
+				verified: version,
+				verifiedRevision: 1,
+				identity,
+				rollback: false,
+				failureCode: null,
+				attempts: 0,
+			},
+			sandboxResource: {
+				sandbox: claim.sandbox,
+				resourceFence: claim.resourceFence,
+				desiredState: "running",
+				status: "ready",
+				policy: claim.policy,
+				observation: ready,
+			},
+		};
+		await expect(resolve(turn)).resolves.toMatchObject({
+			baseUrl: `http://${claim.sandbox.resourceName}.${policy.namespace}.svc:${deployment.service.port}`,
+			connectionConsumer: undefined,
+		});
+		await expect(
+			resolve({ ...turn, conversationId: undefined }),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+		const requireProfile = createProductionConversationRuntimeResolverV2({
+			...resolverOptions,
+			requireConnectionConsumerProfile: true,
+		});
+		await expect(requireProfile(turn)).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		for (const state of ["associated", "unavailable"] as const) {
+			connectionState = state;
+			await expect(resolve(turn)).rejects.toMatchObject({
+				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+			});
+		}
+	});
+
+	it.each<{
+		reason: string;
+		policy?: Partial<WorkloadRuntimeOptionsV1["policy"]>;
+		current?: WorkloadRuntimeOptionsV1["connectionUnconfiguredCurrent"];
+		code?: "unavailable";
+	}>([
+		{ reason: "no live association check is configured" },
+		{
+			reason: "the live check finds existing or historical association state",
+			current: async () => false,
+		},
+		{
+			reason: "the live association read fails",
+			current: async () => {
+				throw new Error("association read failed");
+			},
+			code: "unavailable",
+		},
+		{
+			reason: "the Agent snapshot is explicitly invalid",
+			policy: { connectionConsumerSnapshotsByAgent: { "agent-a": null } },
+			current: async () => true,
+		},
+		{
+			reason: "the Agent installation revision is explicitly invalid",
+			policy: { connectionInstallationRevisionsByAgent: { "agent-a": null } },
+			current: async () => true,
+		},
+		{
+			reason: "the shared snapshot is explicitly invalid",
+			policy: { connectionConsumerSnapshot: null },
+			current: async () => true,
+		},
+		{
+			reason: "OAuth publication is requested for the Agent",
+			policy: {
+				connectionInstallationOAuthPublicationsByAgent: { "agent-a": true },
+			},
+			current: async () => true,
+		},
+	])(
+		"rejects the ordinary Session before writes when $reason",
+		async ({ policy: overrides, current, code = "policy" }) => {
+			const f = fixture();
+			const policy = {
+				...f.options.policy,
+				codexContainerBoundaryEnabled: true,
+				connectionConsumerSnapshotsByAgent: {},
+				connectionInstallationRevisionsByAgent: {},
+				...overrides,
+			};
+			const receive = createProductionSessionSandboxReceiverV1(
+				{ ...f.options, policy, connectionUnconfiguredCurrent: current },
+				{ serviceToken: sessionSandboxDeploymentTokenFixture },
+			);
+			await expect(
+				receive(
+					{
+						...f.claim,
+						policy: {
+							...f.claim.policy,
+							resourceConfigurationHash:
+								workloadResourceConfigurationHashV1(policy),
+						},
+					},
+					new AbortController().signal,
+				),
+			).rejects.toMatchObject({ code });
+			expect(f.resources.size).toBe(0);
+		},
+	);
+
 	it("preserves the approved Connection snapshot through the production control resolver", async () => {
 		const f = fixture();
 		const signal = new AbortController().signal;
@@ -6455,9 +6739,10 @@ it("routes the original Session the production receiver rendered with the instal
 	const rejectedManual: {
 		policy?: Partial<WorkloadRuntimeOptionsV1["policy"]>;
 		current?: NonNullable<WorkloadRuntimeOptionsV1["connectionManualCurrent"]>;
+		unconfigured?: true;
 		receiver?: boolean;
 	}[] = [
-		{ current: async () => false },
+		{ current: async () => false, unconfigured: true },
 		{
 			current: async () => {
 				throw new Error("current source unavailable");
@@ -6482,6 +6767,8 @@ it("routes the original Session the production receiver rendered with the instal
 					...rejected.policy,
 				},
 				connectionManualCurrent: rejected.current ?? (async () => true),
+				connectionUnconfiguredCurrent: async () =>
+					rejected.unconfigured === true,
 			},
 			{
 				serviceToken: sessionSandboxDeploymentTokenFixture,

@@ -155,6 +155,26 @@ function approvedConnectionConsumerTarget(
 	};
 }
 
+function missingSessionConnectionSelection(
+	policy: WorkloadRuntimeOptionsV1["policy"],
+	agentId: string,
+) {
+	return (
+		policy.connectionConsumerSnapshot !== null &&
+		policy.connectionInstallationRevision !== null &&
+		runtimeConnectionUnconfiguredForAgentV1(
+			policy.connectionConsumerSnapshotsByAgent,
+			policy.connectionInstallationRevisionsByAgent,
+			agentId,
+			runtimeConnectionInstallationOAuthPublicationForAgentV1(
+				policy.connectionInstallationOAuthPublication,
+				policy.connectionInstallationOAuthPublicationsByAgent,
+				agentId,
+			),
+		)
+	);
+}
+
 async function currentManualEmptyConnection(
 	workload: Pick<
 		WorkloadRuntimeOptionsV1,
@@ -163,20 +183,22 @@ async function currentManualEmptyConnection(
 	agentId: string,
 ) {
 	return (
-		workload.policy.connectionConsumerSnapshot !== null &&
-		workload.policy.connectionInstallationRevision !== null &&
-		runtimeConnectionUnconfiguredForAgentV1(
-			workload.policy.connectionConsumerSnapshotsByAgent,
-			workload.policy.connectionInstallationRevisionsByAgent,
-			agentId,
-			runtimeConnectionInstallationOAuthPublicationForAgentV1(
-				workload.policy.connectionInstallationOAuthPublication,
-				workload.policy.connectionInstallationOAuthPublicationsByAgent,
-				agentId,
-			),
-		) &&
+		missingSessionConnectionSelection(workload.policy, agentId) &&
 		(await workload.connectionManualCurrent?.(agentId)) === true
 	);
+}
+
+async function currentUnconfiguredSessionConnection(
+	workload: WorkloadRuntimeOptionsV1,
+	agentId: string,
+) {
+	if (!missingSessionConnectionSelection(workload.policy, agentId))
+		return false;
+	try {
+		return (await workload.connectionUnconfiguredCurrent?.(agentId)) === true;
+	} catch {
+		throw new WorkloadKubernetesError("unavailable");
+	}
 }
 
 /** Resolve the immutable target prepared from a deployment-owned profile. */
@@ -290,7 +312,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			options.requireConnectionConsumerProfile,
 		);
 	}
-	const connectionConsumerFor = async (agentId: string) => {
+	const connectionConsumerFor = async (
+		agentId: string,
+		ordinarySession: boolean,
+	) => {
 		const perAgent = perAgentProfiles?.[agentId];
 		const perAgentSnapshots =
 			workload.policy?.connectionConsumerSnapshotsByAgent;
@@ -301,9 +326,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				!Object.hasOwn(perAgentSnapshots, agentId))
 		) {
 			if (
-				options.connectionInstallBootstrap &&
 				!options.requireConnectionConsumerProfile &&
-				(await currentManualEmptyConnection(workload, agentId))
+				(options.connectionInstallBootstrap
+					? await currentManualEmptyConnection(workload, agentId)
+					: ordinarySession &&
+						(await currentUnconfiguredSessionConnection(workload, agentId)))
 			)
 				return undefined;
 			throw new Error("CONNECTION_CONSUMER_PROFILE_UNAVAILABLE");
@@ -445,12 +472,20 @@ export function createProductionConversationRuntimeResolverV2(options: {
 	};
 	return async (input) => {
 		try {
+			const state = input.workload;
+			const ordinarySession =
+				input.purpose === "business" &&
+				input.conversationId !== undefined &&
+				state?.candidate.configuration.source.kind === "standard" &&
+				input.sandboxResource?.status === "ready" &&
+				!!input.sandboxResource.policy &&
+				input.sandboxResource.policy.podController === undefined &&
+				input.sandboxResource.executorInstance === undefined;
 			const connectionConsumer =
 				input.purpose === "control"
 					? undefined
-					: await connectionConsumerFor(input.agentId);
+					: await connectionConsumerFor(input.agentId, ordinarySession);
 			input.signal.throwIfAborted();
-			const state = input.workload;
 			const controlSource = input.sandboxResource?.controlSource;
 			if (
 				input.purpose === "control" &&
@@ -1795,18 +1830,34 @@ function createSessionSandboxAllocationResolverV1(
 			requireCurrentTemplateTrust,
 			retainedTextOnly,
 		);
-		if (
-			desiredState === "running" &&
-			requireCurrentTemplateTrust &&
-			resource.connectionInstallBootstrap !== undefined &&
-			(await currentManualEmptyConnection(workload, binding.agentId))
-		) {
-			// The manual empty receiver gets its own source at begin, never an automatic snapshot.
-			resource = {
-				...resource,
-				connectionConsumerSnapshot: undefined,
-				connectionInstallationRevision: undefined,
-			};
+		if (desiredState === "running" && requireCurrentTemplateTrust) {
+			let omitConnection = false;
+			if (resource.connectionInstallBootstrap) {
+				// The manual receiver gets its own source at begin.
+				omitConnection = await currentManualEmptyConnection(
+					workload,
+					binding.agentId,
+				);
+			} else if (
+				resource.runtime &&
+				!resource.runtime.custom &&
+				!resource.runtime.sessionExecutor &&
+				!resource.podController &&
+				!selectedProvisioning
+			) {
+				// Ordinary Sessions need a current absence proof before omitting Connection.
+				omitConnection = await currentUnconfiguredSessionConnection(
+					workload,
+					binding.agentId,
+				);
+			}
+			if (omitConnection) {
+				resource = {
+					...resource,
+					connectionConsumerSnapshot: undefined,
+					connectionInstallationRevision: undefined,
+				};
+			}
 		}
 		const material: SessionSandboxAllocationV1 =
 			await withConnectionManualPublicationV1(
