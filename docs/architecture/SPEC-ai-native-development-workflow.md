@@ -154,16 +154,17 @@ Fork PR 使用托管 runner。
 
 `overflow` 的判定读取本仓库最近 15 个进行中或排队运行的 job：有托管 job 排队超过 3 分钟，或本仓库托管 job
 进行中与排队合计达到 20 个（组织为 GitHub Free，托管 runner 全组织最多 20 个 job 并发），视为饱和；有 ECI job
-排队超过 120 秒视为 ECI 积压。ECI runner 为 2 核，一次 CI 在 ECI 上的关键路径比托管长约 15 分钟（合约测试约
-45 分钟，托管上最长的重型校验约 30 分钟），而托管模式的一次 CI 要经过约四次托管排队，因此只在等待已经明显时
-溢出。读取失败或超过 45 秒时使用托管 runner。判定和计数
+排队超过 120 秒视为 ECI 积压。ECI runner 为计算型 4 核实例，合约测试用时与托管 runner 相当（约 18 分钟），
+但每个 job 都要从 github.com 完整拉取仓库，跨境连接常被重置；托管模式的一次 CI 要经过约四次托管排队，因此只在
+等待已经明显时溢出。读取失败或超过 45 秒时使用托管 runner。判定和计数
 写入 `Check CI exemption` 的 Step Summary。`PR_CI_RUNNER` 为 `self-hosted` 或 `overflow` 时，`Check CI exemption`
 本身运行在 ECI，不在托管队列中等待；ECI 镜像没有 `gh`，标签和运行状态用 `curl` 与 `jq` 读取。
 Secret scan 与 `PR Gate` 使用同一次选择的结果。
 
-同仓 PR 作者本来就能修改自己分支中的 workflow 并把 job 指向 ECI，选择 ECI 不扩大其能力。ECI runner 常驻且
-不挂载 service account token，同一 pod 先后执行的 job 能互相影响；因此运行默认分支代码并持有写权限的
-`pull_request_target` job 只使用托管 runner，由 workflow 规则校验强制。
+同仓 PR 作者本来就能修改自己分支中的 workflow 并把 job 指向 ECI，选择 ECI 不扩大其能力。ECI runner 由 ARC
+按需创建，每个 job 使用一个新 pod，用完即删；pod 不挂载凭证，网络只放行集群 DNS 与公网地址，私有网段、
+Kubernetes API、Platform API 与云元数据服务不可达。机池定义在部署仓库的 `agent-infra-runners`。运行默认分支
+代码并持有写权限的 `pull_request_target` job 只使用托管 runner，不与 PR 代码共用机池，由 workflow 规则校验强制。
 
 `ci:skip` 独立控制 CI 豁免。main push 在每次运行时读取仓库变量 `MAIN_CI_RUNNER`，
 取值 `self-hosted` 时普通任务进入 ECI。两种机池下，Docker、kind、需要 PostgreSQL 容器的后端测试及浏览器
