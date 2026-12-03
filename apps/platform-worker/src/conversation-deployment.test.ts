@@ -643,10 +643,14 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 	(driver) => prepareCoreSdkSession(false, driver, true),
 );
 
+it("routes an ordinary Web submit when the Agent has no Connection association", () =>
+	prepareCoreSdkSession(false, "codex", false, true));
+
 async function prepareCoreSdkSession(
 	trial: boolean,
 	driver: "codex" | "pi" | "claude" | "acp" = "codex",
 	browser = false,
+	unconfiguredConnection = false,
 ) {
 	const browserAvailableForDriver = browser && driver !== "codex";
 	const template = driver === "acp" ? "opencode" : driver;
@@ -1221,12 +1225,24 @@ async function prepareCoreSdkSession(
 		candidateUserId: claim.sandbox.principal.id,
 	} as const;
 	const readStandardBrowserRelease = vi.fn(async () => browserRelease);
+	const connectionCurrent = vi.fn(
+		async (agentId: string) => agentId === claim.sandbox.agentId,
+	);
 	const businessOptions = {
 		workload: {
 			...f.options,
 			readStandardBrowserRelease,
 			probeRuntime,
-			policy,
+			policy: unconfiguredConnection
+				? {
+						...policy,
+						connectionConsumerSnapshotsByAgent: {},
+						connectionInstallationRevisionsByAgent: {},
+					}
+				: policy,
+			connectionUnconfiguredCurrent: unconfiguredConnection
+				? connectionCurrent
+				: undefined,
 			client: { ...f.client, namespace },
 			templateModelBindings: [projection.standardTemplateBinding],
 			executionCapacityProfiles: [capacity],
@@ -1267,6 +1283,55 @@ async function prepareCoreSdkSession(
 		},
 	};
 	const businessTarget = await businessResolver(businessRequest);
+	if (unconfiguredConnection) {
+		expect(businessTarget.connectionConsumer).toBeUndefined();
+		expect(connectionCurrent).toHaveBeenCalledWith(claim.sandbox.agentId);
+		connectionCurrent.mockResolvedValue(false);
+		await expect(businessResolver(businessRequest)).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		connectionCurrent.mockRejectedValue(
+			new Error("current source unavailable"),
+		);
+		await expect(businessResolver(businessRequest)).rejects.toMatchObject({
+			code: "RUNTIME_WORKLOAD_UNAVAILABLE",
+		});
+		const drain = createProductionSessionSandboxReceiverV1(
+			{
+				...businessOptions.workload,
+				client: {
+					...businessOptions.workload.client,
+					async deleteResult(object) {
+						const result = await f.client.deleteResult(object);
+						if (
+							object.kind === "Sandbox" &&
+							object.metadata?.uid === controllerUid
+						)
+							f.resources.delete(`Pod/${name}`);
+						return result;
+					},
+				},
+			},
+			{ serviceToken: sessionSandboxDeploymentTokenFixture },
+		);
+		connectionCurrent.mockClear();
+		const pvc = ready.resources.find(
+			(resource) => resource.kind === "PersistentVolumeClaim",
+		);
+		expect(pvc).toBeDefined();
+		await expect(
+			drain(
+				drainClaim({ ...f, claim }, ready),
+				signal,
+				async () => "committed",
+			),
+		).resolves.toMatchObject({
+			status: "stopped",
+			resources: [{ kind: "PersistentVolumeClaim", uid: pvc?.uid }],
+		});
+		expect(connectionCurrent).not.toHaveBeenCalled();
+		return;
+	}
 	const drainOptions = {
 		...businessOptions,
 		workload: {
@@ -6365,6 +6430,65 @@ it("never provisions a startup shared Consumer snapshot after the Agent is assoc
 		await database.stop();
 	}
 }, 180_000);
+
+it("renders an ordinary Web Session when the Agent has no Connection association", async () => {
+	const f = fixture();
+	const receive = createProductionSessionSandboxReceiverV1(
+		{
+			...f.options,
+			policy: {
+				...f.options.policy,
+				connectionConsumerSnapshotsByAgent: { "agent-other": null },
+				connectionInstallationRevisionsByAgent: { "agent-other": null },
+			},
+			connectionUnconfiguredCurrent: async (agentId) =>
+				agentId === f.claim.sandbox.agentId,
+		},
+		{ serviceToken: sessionSandboxDeploymentTokenFixture },
+	);
+	await expect(
+		receive(f.claim, new AbortController().signal),
+		"ordinary Web Session should leave policy admission and create resources",
+	).resolves.toMatchObject({ status: "observed" });
+	const pod = await f.client.read<V1Pod>("Pod", f.claim.sandbox.resourceName);
+	expect(pod).not.toBeNull();
+	expect(JSON.stringify(pod)).not.toContain("connection-consumer");
+});
+
+it("rejects Web Session preparation without current proof that Connection is unconfigured", async () => {
+	const sources = [
+		{ current: undefined },
+		{ current: async (agentId: string) => agentId === "agent-other" },
+		{
+			current: async () => {
+				throw new Error("current source unavailable");
+			},
+		},
+		{
+			current: async () => true,
+			snapshots: { "agent-a": null },
+		},
+	];
+	for (const source of sources) {
+		const f = fixture();
+		const receive = createProductionSessionSandboxReceiverV1(
+			{
+				...f.options,
+				policy: {
+					...f.options.policy,
+					connectionConsumerSnapshotsByAgent: source.snapshots ?? {},
+					connectionInstallationRevisionsByAgent: {},
+				},
+				connectionUnconfiguredCurrent: source.current,
+			},
+			{ serviceToken: sessionSandboxDeploymentTokenFixture },
+		);
+		await expect(
+			receive(f.claim, new AbortController().signal),
+		).rejects.toThrow();
+		expect(f.resources.size).toBe(0);
+	}
+});
 
 it("routes the original Session the production receiver rendered with the install listener (#4199)", async () => {
 	const f = fixture();
