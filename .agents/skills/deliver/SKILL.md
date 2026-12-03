@@ -1,0 +1,91 @@
+---
+name: deliver
+description: 推进一个 Issue 或一张地图到合入、部署与验收，或只列出推进计划。主会话收到 `/deliver #N` 或「处理 #N」时使用。
+---
+
+# 交付
+
+主会话自己执行本流程，派出的 Agent 及其边界见 AGENTS.md「Codex Agents」，地图、决策票和交付票的含义见
+[术语表](../../../GLOSSARY.md)。GitHub 上的 Issue 状态、原生依赖与在途 PR 是唯一事实源；
+`node scripts/dev-agents/state.mjs` 只记负责关系、卡点和在等什么。认领规则见
+[工作流 Spec §5.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)。
+
+- **计划模式**：用户要求只列计划时（例如 `/deliver #N 只列计划`），只执行第 1、2 步并输出结果，全程只读 GitHub 与本地状态。
+- **续跑**：compact 后或新会话从第 1 步重新执行，以 GitHub 当前状态为准。
+
+## 1. 身份与入口
+
+1. 本会话 ID：`printenv CODEX_THREAD_ID`。交接评论、`state.mjs own --session` 和 PR provenance 都用它。
+2. 读 #N：`gh issue view N --json state,labels,milestone,body`，以及
+   `gh api --paginate repos/{owner}/{repo}/issues/N/sub_issues`。
+3. 有 sub-issue 就是地图（缺 `wayfinder:map` 标签时在第 3 步补上）；没有 sub-issue 就是单个 Issue，把 #N 当作唯一子项。
+
+完成条件：知道本会话 ID，入口是单个 Issue 还是地图。
+
+## 2. 计算 frontier
+
+1. 展开地图：逐层读取 sub-issue，子项本身有 sub-issue 时继续展开。地图本身不进 frontier。
+2. 给每个子 Issue 分类，按下列顺序取第一个命中的结果：
+   - **已关闭**：以 not planned 关闭的单独记下。
+   - **等依赖**：`gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by` 中有未关闭项。
+   - **决策票**：正文没有 `AC-N`。只报告，留给 wayfinder。
+   - **需先处理**：带 `needs-triage`（契约未补齐）或 `session-owned`（由原会话持有）标签。只报告。
+   - **他人在推进**：§5.3 计算出的当前认领会话不是本会话，并且有在途 PR（`gh pr list --state open --search "<n> in:body"`），
+     或 `state.mjs owner <n>` 指向另一会话且 `state.mjs show <n>` 的 `updated` 在 24 小时内（与巡检判断会话空闲的阈值一致）。
+     用户明确说明原会话已停止时不算。跳过并报告。
+   - **卡住**：`state.mjs blocker list` 中有在等它的未解决卡点，或它的 PR 检查、部署运行仍在进行。本轮不派单。
+   - **frontier**：其余交付票。
+3. 排序：milestone 在前（`M1 - …` 先于 `Post-M1 (deferred)`，无 milestone 的最后），同一 milestone 内按
+   `priority:P0`、`P1`、`P2`。
+4. 分批：按顺序逐个加入本批，修改范围与本批已有项不重叠才加入。修改范围取子 Issue Scope 列出的文件、目录和部署资源；
+   已有 PR 时加上 `gh pr diff <PR> --name-only`。说不清修改范围的子 Issue 单独成批。
+
+完成条件：每个子 Issue 都有分类和原因；frontier 有顺序，第一批已确定。
+
+## 3. 接手
+
+1. 地图：第一次推进时认领地图本身，规则同下一条；缺 `wayfinder:map` 标签时补上。正文有「Lane 分工」一节时，整节替换为一行
+   `负责会话：<本会话 ID>`；编辑前重新读取正文，只替换这一节，改完回读。
+2. 本批每个子 Issue 在派出 Agent 之前认领：当前认领会话不是本会话时，按 §5.3 发交接评论
+   （`Claimed-By-Session` 填本会话 ID，`Handoff-From` 填当前认领会话），然后
+   `state.mjs own <n> --session <本会话 ID>`；原负责会话已不在推进（第 2 步“他人在推进”不成立）时加 `--force`。
+3. 用户点名的地图视为授权接手它的全部子项。
+
+完成条件：回读确认本批每个子 Issue 的交接评论满足 §5.3 生效条件，`state.mjs owner` 指向本会话。
+
+## 4. 推进
+
+1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
+2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
+3. 第 2 步算不出 frontier 时：入口是地图且子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，汇报结果并结束；
+   仍有未关闭的子 Issue 时进入第 5 步。
+
+完成条件：本批每个子 Issue 都已派出 Agent，或已记下在等什么。
+
+## 5. 卡住
+
+1. PR 合不进去交 reviewer，部署卡点交 releaser，它们按各自的定义登记和排查卡点。
+2. 人工门禁（等用户确认、授权或现场条件）：`state.mjs blocker open human-<n> --agent main --issue <n>`；
+   处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
+3. 仍有未关闭子项却没有 frontier 时，向用户汇报每个卡点、需要谁处理、处理后从哪一步继续，并用
+   `state.mjs log <N> "已汇报卡点：<清单>" --agent main` 记下；卡点清单与上次汇报相同时不再汇报。
+   然后结束本轮，巡检通知会把会话叫回来。
+
+完成条件：每个卡住的子 Issue 都有卡点记录或在等说明，变化过的卡点清单已汇报。
+
+## 6. 新工作
+
+- 缺口在地图 Scope 内：按 to-tickets 新建子 Issue，正文结构按
+  [Issue 工作指导](../../../docs/agents/issue-work-guidance.md#通用执行顺序)，来源标签与 provenance 按
+  [Issue Tracker](../../../docs/agents/issue-tracker.md#agent-provenance)；挂到地图，补原生依赖，回到第 2 步。
+- 缺口超出地图 Scope：在地图下评论记录，问用户。
+
+完成条件：缺口已成为子 Issue，或已记录并交给用户决定。
+
+## 7. 关闭地图
+
+1. 下层地图先关闭，规则相同。
+2. 子 Issue 全部关闭后：地图正文有 `AC-N` 时派 verifier，用子 Issue 的证据逐条验收。
+3. 地图没有 AC 或全部 AC 通过时，在地图正文写明以 not planned 关闭的子 Issue 及原因，然后关闭地图。
+
+完成条件：地图已关闭，或正文列出了仍未满足的子项与 AC。
