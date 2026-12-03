@@ -1550,6 +1550,26 @@ for (const viewport of [
 		expect(scroll.scrollers).toEqual(["会话时间线"]);
 		expect(scroll.workspaceOverflow).toBeLessThanOrEqual(0);
 		expect(scroll.maxHeight).toBe("none");
+		if (viewport.height > 420) {
+			// D2-56：折叠条上下排列时，现有会话区之间统一保持 6px。
+			const gaps = await page.locator(".chat-thread").evaluate((thread) => {
+				const rect = (selector: string) => {
+					const node = thread.querySelector(`:scope > ${selector}`);
+					if (!node) throw new Error(`Missing ${selector}`);
+					return node.getBoundingClientRect();
+				};
+				const context = rect(".chat-context");
+				const timeline = rect(".timeline");
+				const files = rect(".chat-files");
+				const composer = rect(".composer-zone");
+				return [
+					timeline.top - context.bottom,
+					files.top - timeline.bottom,
+					composer.top - files.bottom,
+				];
+			});
+			expect(gaps).toEqual([6, 6, 6]);
+		}
 		await expect(input).toBeInViewport({ ratio: 1 });
 		await expect(send).toBeInViewport({ ratio: 1 });
 		const before = await input.boundingBox();

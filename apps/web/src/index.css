@@ -2573,6 +2573,10 @@ html {
 		flex-wrap: nowrap;
 		margin-bottom: 8px;
 	}
+	/* 会话标题单独占一行，压缩页头下边距以保留时间线最小高度。 */
+	.chat-layout:has(.conversation-title) > .conversation-header {
+		margin-bottom: 6px;
+	}
 	.chat-layout .conversation-header .conversation-eyebrow,
 	.chat-layout .conversation-header .conversation-subtitle {
 		display: none;
@@ -2588,9 +2592,6 @@ html {
 	}
 	.chat-thread:not([hidden]) {
 		gap: 6px;
-	}
-	.chat-thread:not([hidden]):has(> .conversation-title) {
-		row-gap: 4px;
 	}
 	/* 浏览器卡、提示等额外内容在对话列内滚动，不撑出整页；对话视图本身恰好放下，不产生第二处滚动。 */
 	.conversation-columns > .chat-workspace {
