@@ -212,6 +212,7 @@ beforeAll(async () => {
 	await sql`insert into platform.agents(id,current_configuration_revision,authorization_revision)values(${configuration.agentId},${configuration.revision},'agent-1')`;
 	await sql`insert into platform.agent_configuration_revisions(agent_id,revision,source_reference,created_at,configuration)values(${configuration.agentId},${configuration.revision},${sourceReference},now(),${sql.json(configuration as unknown as postgres.JSONValue)})`;
 	await sql`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,service_availability,desired_state,workload_revision,fence)values('fixture-agent',${configuration.agentId},'admin','Eval fixture','fixture','available','seed','seed',now(),1,1,'ready','running',1,1)`;
+	await sql`insert into platform.agent_owners(agent_id,owner_id,created_at)values(${configuration.agentId},'admin',now()) on conflict do nothing`;
 	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version)values('agent-default',${configuration.agentId},1,1)`;
 	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext)values('agent-default',${configuration.agentId},1,'eval-default',${sql.json({ schemaVersion: 1, purpose: "agent-default", subjectId: configuration.agentId, keyId: "eval-default", keyVersion: 1 })})`;
 	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${configuration.agentId},'user','runner')`;
@@ -2504,6 +2505,119 @@ it.each(["user", "application"] as const)(
 	},
 	30000,
 );
+
+it("keeps an Eval Task waiting across unavailable policy reads and cancels only on denial", async () => {
+	const { PostgresConversationDispatchStoreV1 } = await import(
+		"./conversation-dispatch.js"
+	);
+
+	const command = await dataset();
+	const experiment = await core.create(
+		request("runner"),
+		randomUUID(),
+		command,
+	);
+	const [task] = await experiments.samples(experiment.experimentId, 10);
+	if (!task) throw new Error("missing unavailable-policy task");
+	const outboxId = `conversation:turn:${task.executionId}`;
+	await sql`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${outboxId}`;
+
+	const unavailableStore = new PostgresConversationDispatchStoreV1({
+		...database,
+		userDirectory: directory,
+		evaluationPolicy: {
+			data: async () => {
+				throw new Error("synthetic evaluation policy outage");
+			},
+			experiment: async () => experimentPolicy,
+		},
+	});
+	try {
+		await expect(
+			unavailableStore.claim({
+				schemaVersion: 1,
+				itemId: outboxId,
+				workerId: "eval-unavailable-worker",
+				leaseDurationMs: 30_000,
+			}),
+		).rejects.toMatchObject({ code: "CONVERSATION_DISPATCH_STORE_ERROR" });
+	} finally {
+		await unavailableStore.close();
+	}
+
+	await expect(
+		sql`select status from platform.conversation_executions where execution_id=${task.executionId}`,
+	).resolves.toEqual([{ status: "waiting" }]);
+	await expect(
+		sql`select id from platform.task_control_records where execution_id=${task.executionId}`,
+	).resolves.toEqual([]);
+
+	const recoveredStore = new PostgresConversationDispatchStoreV1({
+		...database,
+		userDirectory: directory,
+		evaluationPolicy: {
+			data: async () => policy,
+			experiment: async () => experimentPolicy,
+		},
+	});
+	try {
+		const recovered = await recoveredStore.claim({
+			schemaVersion: 1,
+			itemId: outboxId,
+			workerId: "eval-recovered-worker",
+			leaseDurationMs: 30_000,
+		});
+		expect(recovered.outcome).not.toBe("failed");
+	} finally {
+		await recoveredStore.close();
+	}
+
+	const deniedExperiment = await core.create(
+		request("runner"),
+		randomUUID(),
+		command,
+	);
+	const [deniedTask] = await experiments.samples(
+		deniedExperiment.experimentId,
+		10,
+	);
+	if (!deniedTask) throw new Error("missing denied-policy task");
+	const deniedOutboxId = `conversation:turn:${deniedTask.executionId}`;
+	await sql`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${deniedOutboxId}`;
+	const deniedPolicy = {
+		...experimentPolicy,
+		variants: experimentPolicy.variants.map((variant) => ({
+			...variant,
+			agentId: "different-agent",
+		})),
+	};
+	const deniedStore = new PostgresConversationDispatchStoreV1({
+		...database,
+		userDirectory: directory,
+		evaluationPolicy: {
+			data: async () => policy,
+			experiment: async () => deniedPolicy,
+		},
+	});
+	try {
+		expect(
+			await deniedStore.claim({
+				schemaVersion: 1,
+				itemId: deniedOutboxId,
+				workerId: "eval-denied-worker",
+				leaseDurationMs: 30_000,
+			}),
+		).toEqual({ outcome: "failed" });
+	} finally {
+		await deniedStore.close();
+	}
+	await expect(
+		sql`select status from platform.conversation_executions where execution_id=${deniedTask.executionId}`,
+	).resolves.toEqual([{ status: "cancelled" }]);
+	await expect(
+		sql`select count(*)::int as count from platform.task_control_records where execution_id=${deniedTask.executionId}`,
+	).resolves.toEqual([{ count: 1 }]);
+});
 
 it.each([
 	"post-send-unknown",
