@@ -163,7 +163,7 @@ Secret scan 与 `PR Gate` 使用同一次选择的结果。
 
 同仓 PR 作者本来就能修改自己分支中的 workflow 并把 job 指向 ECI，选择 ECI 不扩大其能力。ECI runner 由 ARC
 按需创建，每个 job 使用一个新 pod，用完即删；pod 不挂载凭证，网络只放行集群 DNS 与公网地址，私有网段、
-Kubernetes API、Platform API 与云元数据服务不可达。机池定义在部署仓库的 `agent-infra-runners`。运行默认分支
+Kubernetes API、Platform API 与云元数据服务不可达。机池定义在部署仓库的 `agent-infra/runners/`。运行默认分支
 代码并持有写权限的 `pull_request_target` job 只使用托管 runner，不与 PR 代码共用机池，由 workflow 规则校验强制。
 
 `ci:skip` 独立控制 CI 豁免。main push 在每次运行时读取仓库变量 `MAIN_CI_RUNNER`，
@@ -407,6 +407,10 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
   Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
   运行期间产生的模板验证与容量结果由集群持久保存。
+- **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 位于
+  `agent-infra/runners/`，监控 chart 位于 `agent-infra/observability/`。`environments/` 与 `.secrets/`
+  只含 `prod` 与 preview 槽位 `p1`–`p5`；测试 namespace、探针和一次性验收 lane 的输入不提交到部署仓库。
+  执行器克隆部署仓库 main 后在回执中列出不符合的条目，不改变部署结论。
 - **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
   Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。

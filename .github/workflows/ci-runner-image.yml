@@ -2,7 +2,7 @@ name: CI runner image
 run-name: ${{ github.event_name }} | ci-runner-image | ${{ github.sha }}
 
 # Builds the ECI CI runner image (deploy/ci-runner) on a hosted runner and pushes it by
-# commit. The deployment repository pins the resulting digest in agent-infra-runners.
+# commit. The deployment repository pins the resulting digest in agent-infra/runners.
 on:
   push:
     branches: [main]
