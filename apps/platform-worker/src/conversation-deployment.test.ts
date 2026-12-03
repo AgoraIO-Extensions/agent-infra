@@ -1384,12 +1384,15 @@ async function prepareCoreSdkSession(
 		const annotations = livePod?.metadata?.annotations;
 		if (!livePod || !annotations) throw new Error("Missing original Core Pod");
 		annotations[runtimeConnectionConsumerAnnotation] = snapshot;
-		await f.client.replace(livePod);
+		const changedPod = await f.client.replace(livePod);
 		await expect(
 			drain(drainClaim({ ...f, claim }, ready), signal),
 		).rejects.toMatchObject({ code: "conflict" });
-		delete annotations[runtimeConnectionConsumerAnnotation];
-		await f.client.replace(livePod);
+		if (changedPod.metadata?.annotations)
+			delete changedPod.metadata.annotations[
+				runtimeConnectionConsumerAnnotation
+			];
+		await f.client.replace(changedPod);
 		await expect(
 			drain(
 				drainClaim({ ...f, claim }, ready),
