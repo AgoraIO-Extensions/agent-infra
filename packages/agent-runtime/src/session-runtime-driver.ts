@@ -80,7 +80,7 @@ import {
 	projectNativeMetadataSkillsV1,
 } from "./native-metadata-projection.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
-import { isPaseoSubmissionConflict } from "./paseo-transport.js";
+import { isPaseoSubmissionConflict } from "./paseo-transport-error.js";
 import {
 	type RuntimeOriginalExecutionRef,
 	runtimeAuthorizationDenied,

@@ -11,7 +11,7 @@ import {
 } from "./paseo-model-request.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
-import { PaseoTransport } from "./paseo-transport.js";
+import type { PaseoTransport } from "./paseo-transport.js";
 import { piDeploymentFiles } from "./pi-tools.js";
 import { openPublishedDeploymentSkills } from "./published-deployment-skills.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
@@ -252,6 +252,7 @@ export async function openPaseoCodexRuntime(options: PaseoCodexRuntimeOptions) {
 					endpoint: access.endpoint,
 					proxyToken: access.credential,
 				});
+				const { PaseoTransport } = await import("./paseo-transport.js");
 				transport = new PaseoTransport({
 					socketPath: daemon.socketPath,
 					password: daemon.password,

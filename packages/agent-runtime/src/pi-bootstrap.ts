@@ -18,16 +18,12 @@ import {
 } from "./paseo-model-request.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
-import { PaseoTransport } from "./paseo-transport.js";
+import type { PaseoTransport } from "./paseo-transport.js";
 import {
 	openPiDeploymentSkills,
 	piSessionSkillReader,
 } from "./pi-deployment-skills.js";
 import { verifyPiInstallation } from "./pi-installation.js";
-import {
-	piCatalogModel,
-	writePiConfiguration,
-} from "./pi-launch-configuration.js";
 import {
 	openPiPaseoBrowser,
 	type PiPaseoBrowserPermit,
@@ -136,6 +132,9 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	}
 	const installed = await verifyPiInstallation();
+	const { piCatalogModel, writePiConfiguration } = await import(
+		"./pi-launch-configuration.js"
+	);
 	const prepare = async (
 		...[
 			directory,
@@ -450,6 +449,7 @@ export async function openPiRuntime(options: PiRuntimeOptions) {
 										provider: "pi",
 									});
 							const model = `configured/${option.model}`;
+							const { PaseoTransport } = await import("./paseo-transport.js");
 							transport = new PaseoTransport({
 								socketPath: daemon.socketPath,
 								password: daemon.password,
