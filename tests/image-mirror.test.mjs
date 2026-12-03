@@ -7,6 +7,8 @@ import {
 	mirrorBudgetMs,
 	mirrorCommandTimeoutMs,
 	mirrorImages,
+	mirrorSourceReadAttempts,
+	mirrorSourceReadTimeoutMs,
 	parseMirrorReferences,
 	parseSourcePrefixes,
 	planFromAdmittedPreview,
@@ -846,11 +848,66 @@ test("copies every planned image and preserves each digest", () => {
 
 test("keeps crane commands and the complete copy within bounded time", () => {
 	assert.equal(mirrorCommandTimeoutMs, 5 * 60_000);
+	assert.equal(mirrorSourceReadTimeoutMs, 60_000);
+	assert.equal(mirrorSourceReadAttempts, 2);
 	assert.equal(mirrorBudgetMs, 75 * 60_000);
 	assert.equal(
 		copyFailureReason("spawnSync crane ETIMEDOUT", "registry.example"),
 		"MIRROR_REGISTRY_TIMEOUT",
 	);
+});
+
+test("retries a transient source platform read on the same source", () => {
+	const digest = digestOf("manifest-of-web");
+	const plan = {
+		schemaVersion: 1,
+		status: "planned",
+		sourceSha: sha,
+		images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
+	};
+	let reads = 0;
+	const registry = fakeRegistry(
+		{},
+		{
+			platform() {
+				reads++;
+				if (reads === 1) throw new Error("spawnSync crane ETIMEDOUT");
+				return {
+					mediaType: "application/vnd.oci.image.manifest.v1+json",
+					os: "linux",
+					architecture: "amd64",
+				};
+			},
+		},
+	);
+	const receipt = mirrorImages(plan, "registry.example/x", registry, () => 0);
+	assert.equal(receipt.status, "passed");
+	assert.equal(reads, 2);
+	assert.equal(receipt.images[0].status, "copied");
+});
+
+test("classifies an exhausted source platform timeout", () => {
+	const digest = digestOf("manifest-of-web");
+	const plan = {
+		schemaVersion: 1,
+		status: "planned",
+		sourceSha: sha,
+		images: [{ name: "web", digest, source: `${ghcr}/web@${digest}` }],
+	};
+	let reads = 0;
+	const registry = fakeRegistry(
+		{},
+		{
+			platform() {
+				reads++;
+				throw new Error("spawnSync crane ETIMEDOUT");
+			},
+		},
+	);
+	const receipt = mirrorImages(plan, "registry.example/x", registry, () => 0);
+	assert.equal(receipt.status, "failed");
+	assert.equal(reads, 2);
+	assert.equal(receipt.images[0].reason, "MIRROR_SOURCE_TIMEOUT");
 });
 
 test("classifies one timed-out copy and continues the remaining images", () => {
@@ -1029,7 +1086,7 @@ test("rejects arm64 manifests and multi-architecture indexes before copying", ()
 		mirrorImages(plan, "registry.example/x", unreadable, () => 0).images.map(
 			(image) => image.reason,
 		),
-		["MIRROR_SOURCE_UNREADABLE"],
+		["MIRROR_SOURCE_DENIED"],
 	);
 });
 

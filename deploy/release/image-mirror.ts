@@ -36,6 +36,8 @@ export type MirrorRegistry = {
 const imageManifestTypes = new Set(["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]);
 const sha256 = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 export const mirrorCommandTimeoutMs = 5 * 60_000;
+export const mirrorSourceReadTimeoutMs = 60_000;
+export const mirrorSourceReadAttempts = 2;
 const mirrorAuthTimeoutMs = 5 * 60_000;
 export const mirrorBudgetMs = 75 * 60_000;
 
@@ -252,6 +254,7 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 	if (plan.status === "skipped") return { schemaVersion: 1, status: "skipped", reason: plan.reason, sourceSha: plan.sourceSha, images: [] };
 	assert(plan.previewSlot === undefined || plan.previewSlot === "p1", "MIRROR_PLAN_INVALID");
 	const destination = plan.previewSlot ? prefix + "/preview/" + plan.previewSlot : prefix;
+	const sourceHosts = sources.map((source) => source.split("/")[0] as string);
 	const started = now();
 	const images: MirrorResult[] = plan.images.map((image) => {
 		const begin = now();
@@ -266,14 +269,27 @@ export function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorR
 		for (const source of sources) {
 			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			const reference = `${source}/${image.name}@${image.digest}`;
-			try {
-				const platform = registry.platform(reference);
-				if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
-			} catch {
-				if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-				reason = "MIRROR_SOURCE_UNREADABLE";
+			let platform;
+			let sourceReadError: unknown;
+			for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
+				try {
+					platform = registry.platform(reference);
+					sourceReadError = undefined;
+					break;
+				} catch (error) {
+					sourceReadError = error;
+					if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				}
+			}
+			if (sourceReadError !== undefined || platform === undefined) {
+				const message = sourceReadError instanceof Error
+					? [reference, sourceReadError.message, (sourceReadError as NodeJS.ErrnoException).code].filter(Boolean).join(" ")
+					: reference;
+				const classified = copyFailureReason(message, prefix.split("/")[0] as string, sourceHosts);
+				reason = classified === "MIRROR_COPY_FAILED" ? "MIRROR_SOURCE_UNREADABLE" : classified;
 				continue;
 			}
+			if (!imageManifestTypes.has(platform.mediaType ?? "") || platform.os !== "linux" || platform.architecture !== "amd64") return result("failed", "MIRROR_PLATFORM_INVALID");
 			if (now() - started >= mirrorBudgetMs) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 			try {
 				registry.copy(reference, target.tag, target.pinned);
@@ -439,9 +455,9 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				}
 			},
 			platform(source) {
-				const manifest = JSON.parse(command(crane, ["manifest", source], { env }).toString("utf8"));
+				const manifest = JSON.parse(command(crane, ["manifest", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
 				if (!imageManifestTypes.has(manifest.mediaType)) return { mediaType: manifest.mediaType };
-				const config = JSON.parse(command(crane, ["config", source], { env }).toString("utf8"));
+				const config = JSON.parse(command(crane, ["config", source], { env, timeoutMs: mirrorSourceReadTimeoutMs }).toString("utf8"));
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture };
 			},
 			copy(source, tag) {
