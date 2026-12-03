@@ -17,7 +17,7 @@
 
 结果是四个标准模板都不能执行命令、列出或搜索目录。固定 E2E 中，模型回答“当前环境没有终端工具”，于是改为猜文件名反复调用读工具，又触发了 #3176 和 #3196。这与 PRD §11.3 “缺口须有明确原因及后续交付责任，不以全部隐藏作为四模板完成”冲突，也违背 Owner 的要求：平台不能削减标准 Agent 的原生能力。
 
-上述收紧的前提已经改变。ADR-0017 之后，每个平台会话都有独立的 Session Sandbox，包括独立的 Pod、PVC、ServiceAccount 和默认拒绝的 NetworkPolicy。工程 Spec §10.9 也写明，Codex 进程/文件边界不再是 Agent 共享 Pod/PVC 的隔离依据。在 Sandbox 内执行命令或修改文件，只影响该会话自己的工作区。
+上述收紧的前提已经改变。ADR-0017 之后，每个平台会话都有独立的 Session Sandbox，包括独立的 Pod、ServiceAccount 和默认拒绝的 NetworkPolicy。会话工作区的存储形态见 [ADR-0060](0060-checkpoint-session-workspaces.md)。工程 Spec §10.9 也写明，Codex 进程/文件边界不再是 Agent 共享 Pod/PVC 的隔离依据。在 Sandbox 内执行命令或修改文件，只影响该会话自己的工作区。
 
 ## 决策
 

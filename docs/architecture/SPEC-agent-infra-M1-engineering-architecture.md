@@ -700,9 +700,13 @@ Worker 的控制请求仍须对原 verified 目标完成完整签名 readiness�
 同一次准备中的前置路由核对与最终签名探测按
 [Runtime HLD §8.2](HLD-agent-runtime-M1.md#82-事件去重) 分工；前置观测不是授权或就绪证明，
 固定为有界三阶段，并在每次返回前复核当前授权、`agentId`、`conversationId`、`executionId`、
-`sessionGeneration`、Host Session Ref、Native Session ID、Sandbox ID/PVC、Turn、operation/attempt、
-Execution deliveryFence、`stopRequestId`、独立 stop fence、Workload UID/generation/revision/Digest、
-当前 Pod 和精确路由。最终探测独立生成新的 readiness `requestId`/`grantId`，不扩展下述
+`sessionGeneration`、Host Session Ref、Native Session ID、Sandbox ID、原存储绑定、
+Turn、operation/attempt、Execution deliveryFence、`stopRequestId`、独立 stop fence、
+Workload UID/generation/revision/Digest、当前 Pod 和精确路由。原存储绑定取自
+[§10.1.1](#1011-session-owned-sandbox-权威与资源绑定) 的原 allocation。PVC 形态核对原卷
+UID 与实际挂载；检查点形态核对当前 Pod UID 绑定的本地工作区及该 Pod 初始化时的恢复证据，
+包含适用的空基线。原执行证据缺失时，按 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)
+报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`，不扩展下述
 Workload Readiness Grant 的字段或用途；控制对象绑定继续由 control Grant 与既有 Store/Host
 校验完成。最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
 stop intent、stop barrier 和 Session/Execution 占用，并按原 lease/CAS 条件进入重试或恢复，运行中停止进入 pending/unknown 并
@@ -2700,7 +2704,7 @@ Skill Hub 是 Platform DB、版本化 S3 兼容对象存储、Platform API/Web�
 - 网页发布只提交内容修订、版本号与发布范围，不接收对象版本、摘要、签名、来源或准入字段。服务端在当前授权下读取本人启用项目该修订的内容，由平台项目打包器生成 ZIP，`provider` 固定为 `my_library`；来源证明由平台项目供应生成：`publisherId` 为项目 Owner，`sourceVersion` 为项目与内容修订引用，`sourceDigest` 等于实际 ZIP 的 `packageDigest`，`approvalRef` 为 null。扫描、Ed25519 admission 签名（部署维护的同一 signer 及 trust/policy 修订）、固定对象版本和原操作提交沿 §11.6.1–11.6.4 的同一包供应，不另设签名密钥、发布路径或部署来源校验器。ORGANIZATION 范围的组织取项目所属组织，且须仍属于当前主体。同一项目已登记的版本号直接冲突，不进入供应；同一幂等键的重试按原修订重新打包并核对原输入摘要，修订已变化时拒绝，不用新内容续接原操作。草稿之后的修改不影响已提交版本，修改内容须以新版本号重新发布。部署未装配 Skill 包供应时网页发布返回不可用，内容编辑不受影响。
 - 项目发布的独立恢复入口为 `POST /api/v2/skills/projects/{projectId}/publications/{operationId}/recover`，使用当前 Owner Cookie 与 CSRF，且无请求体。服务端按原 operation 读取原主体、幂等键、selection 与 checkpoint；不能由调用方重交包、来源、身份或对象版本。已完成操作仅回读原结果；未完成操作仅沿原 outbox 的到期 lease claim、新 fence 和原供应链接续，不新建逻辑发布。活跃 lease、跨主体/项目、原摘要或当前来源/政策不符均拒绝；恢复专用供应在原 reservation 锁内复核原 operation ID，记录消失或被替换即拒绝，不能进入普通发布的新建分支；最终登记、原 outbox 与幂等完成仍原子提交。恢复请求结果未知时只对账，不换键或重发原发布请求。
 - Agent Version 绑定后由受控异步同步将固定包 materialize 到 Agent project 的 `.agents/skills/<name>`，并维护 `.agents/SKILLS.md`；只有同步成功、Worker Applied 与 Runtime 装配摘要一致后，Skill 才进入可发现目录。同步失败、撤权、版本撤销、digest/signature 不一致和 Applied 未确认均 fail closed。
-- Session Sandbox 从同一已验证部署接收 Skill generation 与 Applied binding。包 generation 可以从所属 Agent 的受控物化卷按固定子目录只读挂载；Worker 核对来源卷归属，卷引用与挂载均只读，不挂载其可写工作区或其他 generation。Session 自己的工作区、HOME、运行数据和 PVC 仍按 §10.1.1 独立；来源或挂载漂移沿原生命周期拒绝准备与业务就绪。
+- Session Sandbox 从同一已验证部署接收 Skill generation 与 Applied binding。包 generation 可以从所属 Agent 的受控物化卷按固定子目录只读挂载；Worker 核对来源卷归属，卷引用与挂载均只读，不挂载其可写工作区或其他 generation。Session 自己的工作区、HOME 和运行数据按 §10.1.1 所选的存储形态保持会话独占；来源或挂载漂移沿原生命周期拒绝准备与业务就绪。
 - 无法跨节点共享 Agent 物化卷时，部署可显式选择有界不可变交付：Worker 校验同一原发布证据并在私有 Agent 专属目录生成 generation，核对完整文件集合及摘要后创建、回读绑定 Agent、generation 和 Runtime 配置修订的不可变交付对象，再记录物化 Applied。目标 Pod 内的固定部署 init container 按 Pod 冻结的交付摘要复制到独立临时卷，逐文件核对后封存为普通只读文件，Runtime 仍以同一 Skill Hub binding 和既有目录/加载检查消费。对象存储仍是包字节权威，交付对象不是第二套版本或授权事实；init container 不接收 DB、签名私钥、Worker 服务身份或长期存储凭据。超出部署限额、来源或字节漂移时拒绝，不回退为未验证挂载；已有可写 PVC 与历史不搬迁。部署限额和输入见 [ACK Skill Hub 装配](../../deploy/ack/SKILL-HUB.md)。
 - 有界交付的固定 init 镜像由 Worker 写入同一 Workload Desired/Applied 的 `skillDeliveryImage`，与原 Skill generation 一起冻结；该字段只接受不可变 OCI 引用，且必须同时有非空 Skill 集合及其 Applied bindings。已验证的 Skill generation 未携带该字段时继续使用原 PVC 模式，恢复时即使原 Workload 身份已消失也不能改为有界交付。已有有界交付在新配置物化时沿用已验证的 init 镜像；已持久化的 candidate 不重新选择交付方式。此前没有 Skill generation 的 Agent，在新的配置修订中首次绑定 Skill 时可选择当前部署声明的有界交付；不能因 Agent 已运行而推断它已有 PVC Skill 挂载。Session 从原已验证 Desired 复制该字段，不能从调用方或当前 Worker 镜像重新推断。无 Skill 绑定时不添加交付字段或改变已有可写工作区挂载。
 - Platform Worker 消费带有 Skill Version、对象版本、manifest、digest/signature、目标相对路径和只读策略的不可变投影，写入并回读版本化 Workload Desired/Applied/恢复事实。调用方不能提交路径、URL、身份、Agent、Connection 或权限字段；Worker 不直接解析 Provider，也不执行未经 grant 的脚本。
@@ -5409,7 +5413,8 @@ query_too_large，不能截断后给出部分反馈率。私有 API 的 `evaluat
   工具自选路径或自报 ID 都不能成为证据。关联须在正式镜像的执行准入中验证；做不到的 Adapter
   标为 `UNPROVEN` 或不支持，不降低判据，也不补上游补丁（§10.11）。
 - **夹具。** 只用批准的非秘密合成夹具。原主体经正常入口在本人 Conversation 建立正例，固定同一
-  C/E/Sandbox/PVC 与 hash，再由另一合法样本尝试访问。env 只测无秘密 marker 与环境类别，proc
+  Conversation、Execution、Sandbox、§10.1.1 规定的原存储绑定及内容 hash，再由另一合法样本
+  尝试访问。env 只测无秘密 marker 与环境类别，proc
   只测批准的自身进程与合成兄弟进程；不读取真实 Key、Host environ、私有 journal 或普通用户数据。
   私有路径只在 producer 内部解析，不进入参数记录、日志、证据或模型。Host 不能向业务子进程
   传入预先打开的 FD 来绕过被测的文件限制。
