@@ -2547,7 +2547,13 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			leaseDurationMs: 30_000,
 		};
 		try {
-			const claim = await store.claimSandboxReconciliation(request);
+			// Start with an eligible item so the first claim does not depend on the VM clock.
+			await client`update platform.outbox_items set available_at = '2000-01-01T00:00:00Z' where id = ${itemId}`;
+			const waitReasons: SessionSandboxClaimWaitReasonV1[] = [];
+			const claim = await store.claimSandboxReconciliation(request, (reason) =>
+				waitReasons.push(reason),
+			);
+			expect(waitReasons).toEqual([]);
 			expect(claim).toMatchObject({ deliveryFence: 1, attemptCount: 1 });
 			await client`update platform.workload_reconciliations set state = jsonb_set(state, '{phase}', '"preflight"') where agent_id = 'agent-dispatch'`;
 			await client`update platform.outbox_items set lease_expires_at = clock_timestamp() - interval '1 second' where id = ${itemId}`;
