@@ -80,8 +80,8 @@ function fixture(t, store = new Map()) {
 				revision: state.revision,
 				version: null,
 				sourceSha: state.sourceSha,
-				distinctPrincipals: true,
-				principalsActive: true,
+				subjectCount: 1,
+				primarySubjectVerified: true,
 				oidcReceiptSha256: "c".repeat(64),
 				passed: true,
 				templates: Object.fromEntries(
@@ -117,7 +117,8 @@ test("p1 accept seals the original run and a retry reads the same Tasks", (t) =>
 	const fresh = fixture(t);
 	const passed = acceptPreview(fresh.ctx, fresh.io);
 	assert.equal(passed.outcome.passed, true);
-	assert.equal(Object.keys(passed.outcome.templates).length, 4);
+	assert.equal(passed.outcome.subjectCount, 1);
+	assert.equal(passed.outcome.passedTemplateCount, 4);
 	assert.doesNotMatch(JSON.stringify(passed), /private-input|opaque-task/);
 	const sealed = fresh.store.get("preview-accept-91-1");
 	assert.equal(sealed.immutable, true);
