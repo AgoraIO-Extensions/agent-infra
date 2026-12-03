@@ -67,18 +67,22 @@ Codex SDK 的 Agent candidate Host 沿 Agent readiness binding 只做健康与�
 
 M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 插件发现。Paseo SDK 只调度已登记的 Codex、Claude、Pi 和 Generic ACP/OpenCode。Skill Provider Registry 仍是独立的受控来源目录。
 
-| 固定 Harness | `driver` | Paseo SDK Provider | SDK 原生命令与现场回执 | 保留的旧路径及用途 |
+| 固定 Harness | `driver` | Paseo SDK Provider | SDK 原生命令与现场回执 | 保留路径、调用方与退役条件 |
 | --- | --- | --- | --- | --- |
-| Codex 0.153.0 | `codex` | 内置 Codex app-server | 已接入 `/compact`，员工 Web 的真实对话、压缩与恢复待验。M1 的 `/goal` 不可调用。[#4515](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515) | Codex Native 保留给未迁移的会话及回退。受保护的 Connection 工具使用 app-server 的动态工具接口，见 §11.2。业务 SDK 的 Full Access 另见 §2.1。 |
-| Claude Code 2.1.246 | `claude` | 内置 Claude | 员工 Web 已验证原会话 `/compact` 和刷新回读。上游将 `goal` 归为 Skill。[#4516 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4516#issuecomment-7244962442) | 四模板生产发布默认 Claude Native。受保护的 Connection 工具依赖 Claude Agent SDK 0.3.246 的进程内 MCP server 和 Host 授权回调。 |
-| OpenCode 1.19.0 | `acp` | Generic ACP 启动 `opencode acp` | 员工 Web 已验证原会话 `/review`。此版本 ACP 目录没有 `/compact` 或 `/goal`。[#4518 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4518#issuecomment-7194559706) | 直接 Generic ACP Driver 提供回退，受保护的 Connection 工具沿用 `acp-loopback-v1`。 |
-| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | 直接 Pi JSONL RPC Driver 提供回退，受保护的 Connection 工具沿用 `pi-extension-loopback-v1`。 |
+| Codex 0.153.0 | `codex` | 内置 Codex app-server | #4515 已验收员工 Web 真实对话、原线程 `/compact`、刷新回读、`/goal` 不可用、重启恢复和回退。Landlock ABI、NetworkPolicy 数据面及跨会话隔离按各自验收记录。[命令回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7328460335) · [恢复与回退回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7339247370) | Codex Native 服务原绑定会话及关闭新会话 SDK 分流后的请求。退役前须完成该模板的共同条件，并验证 SDK 原生 MCP 能替代 §11.2 的 app-server 动态工具。业务 SDK 的 Full Access 另见 §2.1。 |
+| Claude Code 2.1.246 | `claude` | 内置 Claude | 员工 Web 已验证原会话 `/compact` 和刷新回读。上游将 `goal` 归为 Skill。[#4516 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4516#issuecomment-7244962442) | 四模板生产发布默认 Claude Native。受保护的 Connection 工具依赖 Claude Agent SDK 0.3.246 的进程内 MCP server 和 Host 授权回调。退役前须替换生产默认路径并验收原生工具和受保护的 Connection，随后满足共同条件。 |
+| OpenCode 1.19.6（ACP SDK 1.4.0） | `acp` | Generic ACP 启动 `opencode acp` | 当前锁定版本在 ACK 员工 Web 完成真实首轮和 `/review`，模拟受理响应丢失后按原键查回同一已完成执行，重登后可重放原结果。目录未提供 `/compact`，1.19.0 的新员工会话回退仍待验。1.19.0 的原会话 `/review` 回执保留为历史证据。[1.19.6 与回退记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/4404#issuecomment-7340519463) · [1.19.0 历史回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4518#issuecomment-7194559706) | 直接 Generic ACP Driver 服务旧绑定、回退和 `acp-loopback-v1` 的受保护 Connection 工具。退役前须完成该模板共同条件并验证 SDK 原生 MCP 的等价授权与恢复。 |
+| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | 直接 Pi JSONL RPC Driver 服务旧绑定、回退及 `pi-extension-loopback-v1` 的受保护 Connection 工具。单容器 SDK 仍用 Host 生成的启动配置。退役前须迁移各自调用方、完成共同条件，并验证 SDK 原生 MCP 的等价授权与恢复。 |
 
 Registry 同时保存模板标识、当前镜像 Digest、Adapter 类型、Service/健康检查、capability 和 Owner 可配置的 env/Secret 键。每个模板的 `supplementaryInstruction` 只作为 capability 集合中的一个布尔键维护，不存在独立的第二声明源；缺失时按 `false` 处理，只有对应 Adapter 通过持久幂等 Conformance 后才能设为 `true`，不能按协议名称推断。补充指令按 Driver 分别开启：Codex 按 [§5](#5-platform-conversation-contract) 的 `turn/steer` 映射通过 Conformance 后首先开启；Claude、OpenCode、Pi 通过各自 Conformance 前保持 `false`，执行中消息按[工程 Spec §12.5](SPEC-agent-infra-M1-engineering-architecture.md#125-执行中消息的补充指令与排队)排队。Owner 不选择或覆盖标准模板的 Adapter，也不能提交 Registry 未声明的 env/Secret。
 
 四个标准模板均已接入 `paseo-sdk-pod`。选用该传输时，调用路径为 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。客户端与 daemon 均固定为 0.17.4，RuntimeHost 按模板选择上表的 Provider。[Driver Registry](../../packages/agent-runtime/src/provider-registry.ts) · [客户端版本](../../packages/agent-runtime/package.json) · [daemon 配置](../../deploy/runtime/paseo/config.mjs)
 Worker 使用 RuntimeHost HTTP/SSE 合同。RuntimeHost 将平台 Conversation、generation 与其拥有的 Paseo Agent 绑定，
 将本次操作的原生事件归入对应 Execution，重新连接时回读原绑定。平台授权业务操作，Sandbox 内的原生工具由 Harness 执行。外部 Connection 操作遵循[工程 Spec §13.5](SPEC-agent-infra-M1-engineering-architecture.md#135-platform-外部-connection-consumer-配置契约)。
+SDK 客户端和 daemon 接管 Harness 启动、原生命令目录、会话交互和上游重连。Host 继续负责路径校验、逐次模型授权及代理、平台原会话绑定和故障收口。Pi Pod 的 companion 根据本次 permit 生成 Pi CLI 参数及 `settings.json`、`models.json`。Host 校验会话目录，并交付模型选项、工具许可、回环代理地址及短期代理令牌。代理随本次执行关闭。
+
+Agent candidate Host 继续提供健康和签名就绪探针。按模板核对部署配置、就绪入口、Native 回退和实际会话绑定，仅在无调用方且旧会话依赖与在途操作已经收口后退役对应路径。新会话通过 ACK Web 的对话、原生命令、恢复、隔离与回退后，才能判定该模板是否满足 §2.1 的退役条件。现有回执按会话和镜像记录，旧绑定与在途操作须另行核对。
+
 Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配置只可包含非敏感配置。
 各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。替换表中受保护的 Connection 适配前，须用该模板的原生 MCP 客户端验证同一用户、Agent 和会话的授权、凭据隔离、撤权、执行回执与 `unknown` 恢复。若替换会改变凭据持有方或工具调用方，先评审工程 Spec §13.5、Connection HLD、本 HLD 和关于受保护 Driver 的 ADR-0019。与现行契约冲突时，先修订并通过评审再实施。[现有 MCP 适配](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility) · [ADR-0019](../adr/0019-run-standard-mcp-in-protected-runtime-driver.md) · [实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
 
