@@ -671,7 +671,7 @@ case "$*" in
     if [[ "\${LOSE_WRITE_RESPONSE:-}" == 1 ]]; then exit 1; fi
     if [[ "\${EXECUTION_AFTER_PATCH:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
     if [[ "\${FAIL_MATERIALIZE:-}" == 1 ]]; then rm "$RUNNER_TEMP/deploy-executor/helm/agent-infra/.secrets/prod/config/api/key"; fi
-    if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.json"]=Buffer.from("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
+    if [[ "\${CORRUPT_BASELINE_READBACK:-}" == 1 ]]; then node -e 'const fs=require("node:fs"), f=process.argv[1], s=JSON.parse(fs.readFileSync(f)); s.data["files.gz"]=require("node:zlib").gzipSync("{}").toString("base64"); fs.writeFileSync(f,JSON.stringify(s));' ${JSON.stringify(clusterBaseline)}; fi ;;
 
   *"get secret production-preflight-results"*) if test -f ${JSON.stringify(join(root, "cache.json"))}; then cat ${JSON.stringify(join(root, "cache.json"))}; else printf '%s' '{"metadata":{"resourceVersion":"1"}}'; fi ;;
   *"patch secret production-preflight-results"*)
@@ -2506,7 +2506,7 @@ test("#4562 apply verifies exact cluster bytes and publishes only changed paths 
 	});
 	const secret = JSON.parse(readFileSync(h.clusterBaseline));
 	const files = JSON.parse(
-		Buffer.from(secret.data["files.json"], "base64").toString("utf8"),
+		gunzipSync(Buffer.from(secret.data["files.gz"], "base64")).toString("utf8"),
 	);
 	assert.deepEqual(files, {
 		"config/api/key": syntheticSecret.toString("base64"),
@@ -3019,11 +3019,11 @@ test("#4562 standalone verify restores the deployed baseline when private main c
 		h.receipt().error,
 	);
 	const stored = JSON.parse(readFileSync(h.clusterBaseline));
-	const files = JSON.parse(Buffer.from(stored.data["files.json"], "base64"));
-	files["material/key"] = Buffer.from("unaudited change").toString("base64");
-	stored.data["files.json"] = Buffer.from(JSON.stringify(files)).toString(
-		"base64",
+	const files = JSON.parse(
+		gunzipSync(Buffer.from(stored.data["files.gz"], "base64")),
 	);
+	files["material/key"] = Buffer.from("unaudited change").toString("base64");
+	stored.data["files.gz"] = gzipSync(JSON.stringify(files)).toString("base64");
 	writeFileSync(h.clusterBaseline, JSON.stringify(stored));
 	rmSync(join(h.env().RUNNER_TEMP, "deploy-executor"), { recursive: true });
 	const initialCalls = h.calls().length;
@@ -3142,6 +3142,182 @@ test("#4562 active and rolled-back revisions can verify after the next baseline 
 		h.run("plan", { DEPLOY_COMMAND: "verify", CHECK_ADOPTED_KEY: "1" }),
 		0,
 		h.receipt().error,
+	);
+});
+
+test("#5011 compressed current files fit with all retained rollback baselines", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-compressed-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	const file = join(root, "material/key");
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	const entries = (bytes) => [
+		["material/key", bytes.toString("base64")],
+		["secrets.json", encodedManifest],
+	];
+	const hash = (bytes) =>
+		createHash("sha256")
+			.update(JSON.stringify(entries(bytes)))
+			.digest("hex");
+	const older = randomBytes(450 * 1024);
+	const old = Buffer.from("legacy active");
+	const next = Buffer.alloc(500 * 1024, "x");
+	const history = {
+		[hash(older)]: Object.fromEntries(entries(older)),
+	};
+	const store = (data, resourceVersion) => ({
+		type: "Opaque",
+		data,
+		metadata: { resourceVersion },
+	});
+	let live = store(
+		{
+			"files.json": Buffer.from(
+				JSON.stringify(Object.fromEntries(entries(old))),
+			).toString("base64"),
+			"history.gz": gzipSync(JSON.stringify(history)).toString("base64"),
+		},
+		"7",
+	);
+	let writes = 0;
+	const kube = (args, body) => {
+		if (args[0] === "get") return JSON.stringify(live);
+		assert.deepEqual(args, [
+			"apply",
+			"--server-side",
+			"--field-manager=secret-baseline",
+			"-f",
+			"-",
+		]);
+		const update = JSON.parse(body);
+		assert.equal(
+			update.metadata.resourceVersion,
+			live.metadata.resourceVersion,
+		);
+		live = store(update.data, String(8 + writes++));
+		return "";
+	};
+	restoreSecretBaseline(root, sourceSha, false, hash(old), kube);
+	assert.deepEqual(readFileSync(file), old);
+	writeFileSync(file, next);
+	assert.ok(
+		Buffer.byteLength(JSON.stringify(Object.fromEntries(entries(next)))) +
+			gzipSync(
+				JSON.stringify({
+					...history,
+					[hash(old)]: Object.fromEntries(entries(old)),
+				}),
+			).length >
+			1024 * 1024,
+	);
+
+	const retained = [older, old, next];
+	const sync = () =>
+		syncSecretBaseline(
+			root,
+			"fixture",
+			kube,
+			() => new Set(retained.map(hash)),
+			() => {},
+			() => {},
+		);
+	const updated = sync();
+	assert.equal(updated.sha256, hash(next));
+	assert.equal(writes, 1);
+	assert.deepEqual(Object.keys(live.data).sort(), ["files.gz", "history.gz"]);
+	updated.confirm();
+	assert.equal(sync().sha256, hash(next));
+	assert.equal(writes, 1);
+
+	for (const bytes of retained) {
+		restoreSecretBaseline(root, sourceSha, false, hash(bytes), kube);
+		assert.deepEqual(readFileSync(file), bytes);
+	}
+});
+
+test("#5011 invalid encoded baselines fail before local restore or deployment admission", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-invalid-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	const file = join(root, "material/key");
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	writeFileSync(file, "untouched");
+	const entries = [
+		["material/key", "dW50b3VjaGVk"],
+		["secrets.json", encodedManifest],
+	];
+	const expected = createHash("sha256")
+		.update(JSON.stringify(entries))
+		.digest("hex");
+	const encoded = JSON.stringify(Object.fromEntries(entries));
+	const broken = Buffer.from("broken gzip").toString("base64");
+	const overflow = gzipSync(
+		" ".repeat(12 * 1024 * 1024 + 1) + encoded,
+	).toString("base64");
+	const packed = gzipSync(encoded).toString("base64");
+	for (const data of [
+		{
+			"files.json": Buffer.from(encoded).toString("base64"),
+			"files.gz": packed,
+		},
+		{ "files.gz": broken },
+		{ "files.gz": `${packed}!` },
+		{ "files.gz": gzipSync(Buffer.from([0xff])).toString("base64") },
+		{ "files.gz": overflow },
+		{ "files.gz": packed, "history.gz": broken },
+		{ "files.gz": packed, "history.gz": overflow },
+	]) {
+		const kube = (args) => {
+			assert.equal(args[0], "get");
+			return JSON.stringify({
+				type: "Opaque",
+				data,
+				metadata: { resourceVersion: "7" },
+			});
+		};
+		assert.throws(
+			() => restoreSecretBaseline(root, sourceSha, false, expected, kube),
+			/cluster secret baseline is invalid/u,
+		);
+		assert.throws(
+			() =>
+				syncSecretBaseline(
+					root,
+					"fixture",
+					kube,
+					() => new Set(),
+					() => assert.fail("admission reached"),
+					() => {},
+				),
+			/cluster secret baseline is invalid/u,
+		);
+		assert.equal(readFileSync(file, "utf8"), "untouched");
+	}
+});
+
+test("#5011 rejects an overlarge decoded baseline before admission even if it fits compressed", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-write-limit-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	mkdirSync(join(root, "material"), { recursive: true });
+	writeFileSync(join(root, "secrets.json"), materialManifest);
+	writeFileSync(join(root, "material/key"), Buffer.alloc(9 * 1024 * 1024));
+	assert.throws(
+		() =>
+			syncSecretBaseline(
+				root,
+				"fixture",
+				(args) => {
+					assert.equal(args[0], "get");
+					return "";
+				},
+				() => new Set(),
+				() => assert.fail("admission reached"),
+				() => {},
+			),
+		/decoded size limit/u,
 	);
 });
 

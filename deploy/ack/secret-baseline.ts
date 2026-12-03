@@ -72,7 +72,26 @@ function validateFiles(value: unknown): asserts value is Files {
 }
 
 const secretBytes = 1024 * 1024;
+const maxDecodedBytes = 12 * secretBytes;
 type History = Record<string, Files>;
+
+function pack(value: Files | History): Buffer {
+	const bytes = Buffer.from(JSON.stringify(value));
+	if (bytes.length > maxDecodedBytes) throw new Error("secret baseline or required history exceeds decoded size limit");
+	return gzipSync(bytes);
+}
+
+function decodeBase64(encoded: unknown): Buffer {
+	if (typeof encoded !== "string" || encoded.length > Math.ceil(secretBytes / 3) * 4) throw new Error();
+	const bytes = Buffer.from(encoded, "base64");
+	if (bytes.toString("base64") !== encoded) throw new Error();
+	return bytes;
+}
+
+function unpack(bytes: Buffer, compressed: boolean): unknown {
+	const json = compressed ? gunzipSync(bytes, { maxOutputLength: maxDecodedBytes }) : bytes;
+	return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+}
 
 function readCluster(kubectl: Kubectl): { files: Files; history: History; resourceVersion: string } | undefined {
 	const raw = kubectl(["get", "secret", name, "--ignore-not-found", "-o", "json"]).trim();
@@ -82,18 +101,26 @@ function readCluster(kubectl: Kubectl): { files: Files; history: History; resour
 		const resourceVersion = secret.metadata?.resourceVersion;
 		if (secret.type !== "Opaque" || typeof resourceVersion !== "string" || !resourceVersion) throw new Error();
 		// The restricted runner installation creates only metadata, leaving ownership of data to this field manager.
-		if (!Object.keys(secret.data ?? {}).length) return { files: {}, history: {}, resourceVersion };
-		if (Object.keys(secret.data).some(key => key !== "files.json" && key !== "history.gz")) throw new Error();
-		const files = JSON.parse(Buffer.from(secret.data["files.json"], "base64").toString("utf8"));
+		const data = secret.data ?? {};
+		if (typeof data !== "object" || Array.isArray(data)) throw new Error();
+		const keys = Object.keys(data);
+		if (keys.length === 0) return { files: {}, history: {}, resourceVersion };
+		if (keys.some(key => key !== "files.json" && key !== "files.gz" && key !== "history.gz")) throw new Error();
+		const compressed = Object.hasOwn(data, "files.gz");
+		if (compressed === Object.hasOwn(data, "files.json")) throw new Error();
+		const current = decodeBase64(data[compressed ? "files.gz" : "files.json"]);
+		const archive = Object.hasOwn(data, "history.gz") ? decodeBase64(data["history.gz"]) : undefined;
+		if (current.length + (archive?.length ?? 0) > secretBytes) throw new Error();
+
+		const files = unpack(current, compressed);
 		validateFiles(files);
-		const encoded = secret.data["history.gz"];
-		const history = encoded === undefined ? {} : JSON.parse(gunzipSync(Buffer.from(encoded, "base64"), { maxOutputLength: 12 * secretBytes }).toString("utf8"));
+		const history = archive ? unpack(archive, true) : {};
 		if (!history || typeof history !== "object" || Array.isArray(history)) throw new Error();
 		for (const [hash, archived] of Object.entries(history)) {
 			validateFiles(archived);
 			if (baselineHash(archived) !== hash) throw new Error();
 		}
-		return { files, history, resourceVersion };
+		return { files, history: history as History, resourceVersion };
 	} catch {
 		throw new Error("cluster secret baseline is invalid");
 	}
@@ -167,15 +194,16 @@ export function syncSecretBaseline(
 			if (!archived) throw new Error("retained Helm revision lacks its secret baseline");
 			history[hash] = archived;
 		}
-		const packed = Buffer.from(JSON.stringify(wanted));
-		const archive = Object.keys(history).length ? gzipSync(JSON.stringify(history)) : undefined;
+		const packed = pack(wanted);
+		const archive = Object.keys(history).length ? pack(history) : undefined;
 		if (packed.length + (archive?.length ?? 0) > secretBytes) throw new Error("secret baseline and required history exceed Kubernetes Secret size limit");
 		admitDeployment();
 		try {
+			// The existing field manager drops its legacy files.json key in this apply.
 			kubectl(["apply", "--server-side", "--field-manager=secret-baseline", "-f", "-"], JSON.stringify({
 				apiVersion: "v1", kind: "Secret", type: "Opaque",
 				metadata: { name, namespace, ...(stored ? { resourceVersion: stored.resourceVersion } : {}) },
-				data: { "files.json": packed.toString("base64"), ...(archive ? { "history.gz": archive.toString("base64") } : {}) },
+				data: { "files.gz": packed.toString("base64"), ...(archive ? { "history.gz": archive.toString("base64") } : {}) },
 			}));
 		} catch (error) {
 			// A failed client can lose the server's acknowledgement. Reconcile this write once.
