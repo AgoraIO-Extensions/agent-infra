@@ -703,7 +703,7 @@ function connect(context: Context): void {
 	if (writes(context.inputs.command)) prepareNetworkPolicyVerifier(context);
 	if (writes(context.inputs.command)) {
 		const workspace = context.env.GITHUB_WORKSPACE!;
-		const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
+		const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
 		const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
 		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd: workspace });
 		capture(context, "pnpm", [...packages, "run", "build"], { env, cwd: workspace });
@@ -789,7 +789,7 @@ function connect(context: Context): void {
 	}
 	// verify loads packages/model-catalog/dist; build only that package and its workspace dependencies.
 	// The lockfile pins every package's integrity, so the registry mirror cannot change what is installed.
-	const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
+	const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
 	if (needs.build) {
 		const filters = ["--filter", "@agent-infra/model-catalog..."];
 		if (lane.standardTemplateRegistry !== undefined) filters.push("--filter", "@agent-infra/image-registry...");
@@ -877,7 +877,7 @@ function preparation(context: Context) {
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
 					throw new DeployError("DEPLOY_PREFLIGHT_RELAY_MISSING", "preflight needs its protected Relay key");
 				// The real-model runner imports the selected Worker's pod builders and the built runtime.
-				const env = { ...context.env, npm_config_registry: "https://registry.npmmirror.com" };
+				const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
 				capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
 					"--filter", "@agent-infra/platform-worker..."], { env, cwd: context.source });
 				capture(context, "pnpm", ["--filter", "@agent-infra/agent-runtime...", "run", "build"], { env, cwd: context.source });
