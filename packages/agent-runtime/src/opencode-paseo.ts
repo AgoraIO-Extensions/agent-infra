@@ -19,7 +19,7 @@ import {
 	openPiPodDaemon,
 	piPodPaths,
 } from "./paseo-pod.js";
-import { PaseoTransport } from "./paseo-transport.js";
+import type { PaseoTransport } from "./paseo-transport.js";
 import { piDeploymentFiles } from "./pi-deployment-skills.js";
 import {
 	openPiPaseoBrowser,
@@ -238,6 +238,7 @@ export function openOpenCodePaseoRuntime(options: OpenCodeRuntimeOptions) {
 					...(browser ? { browser: browser.permit } : {}),
 				});
 				const model = "anthropic/" + option.model;
+				const { PaseoTransport } = await import("./paseo-transport.js");
 				transport = new PaseoTransport({
 					template: "opencode",
 					model,

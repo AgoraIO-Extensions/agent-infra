@@ -124,9 +124,40 @@ await deployment.browserAuth.close();`,
 	}
 }
 
+function verifyPackagedRuntimeHostDefersSdks() {
+	const entry = new URL(
+		"../apps/agent-runtime-host/dist/index.mjs",
+		import.meta.url,
+	);
+	const probe = spawnSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"--eval",
+			String.raw`import { registerHooks } from "node:module";
+			const sdks = new Set();
+			const hook = registerHooks({
+				load(url, context, nextLoad) {
+					const match = url.match(/\/node_modules\/(@(?:agentclientprotocol|anthropic-ai|earendil-works|getpaseo)\/[^/]+|playwright-core)\//);
+					if (match) sdks.add(match[1]);
+					return nextLoad(url, context);
+				},
+			});
+			try { await import(process.argv[1]); }
+			finally { hook.deregister(); }
+			process.stdout.write(JSON.stringify([...sdks].sort()));`,
+			entry.href,
+		],
+		{ encoding: "utf8", timeout: 10_000 },
+	);
+	assert.equal(probe.status, 0, probe.stderr);
+	assert.deepEqual(JSON.parse(probe.stdout), []);
+}
+
 await verifyPlatformApi();
 verifyPackagedApiEntrypoint();
 await verifyPackagedApiDeployment();
+verifyPackagedRuntimeHostDefersSdks();
 
 const workerMessages = [];
 const worker = startPlatformWorker({

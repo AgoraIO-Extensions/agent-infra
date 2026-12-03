@@ -1,6 +1,6 @@
 # 文件存储部署与验收
 
-文件权威与授权以[工程 Spec §15.4](SPEC-agent-infra-M1-engineering-architecture.md#154-文件)为准；本页说明装配和操作，不改变产品保留政策。
+文件权威与授权见[工程 Spec §15.4](SPEC-agent-infra-M1-engineering-architecture.md#154-文件)。会话工作区检查点的生命周期和授权见[工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)。本页说明部署装配和操作。
 
 ## 装配
 
@@ -68,7 +68,7 @@ Platform API 通过 `PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE` 指向部�
 
 文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）重新从 LDAP 当前目录与 Platform 停用状态解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。
 
-文件数据面只接受平台路径和 `X-Platform-File-Grant` Header。浏览器同时携带当前会话；Worker 同时携带服务身份。S3 签名地址仅用于平台内部上传，不返回给用户或 Runtime。
+附件和结果文件数据面只接受平台路径和 `X-Platform-File-Grant` Header。浏览器同时携带当前会话；Worker 同时携带服务身份。S3 签名地址仅用于平台内部上传，不返回给用户或 Runtime。
 
 `readLimits` 按当前 Agent configuration revision 和 Channel 返回 Agent、Channel、deployment 三方声明；平台再次检查已验证 capability，取支持类型与大小的交集。声明需要版本和有效期，缺失或过期拒绝。S3 Adapter 对实际内容探测类型、计数并计算 SHA-256；支持的声明必须与部署选择的可验证格式一致。普通历史读取不以 Agent 运行状态或新的执行输入限制为前提。
 
@@ -79,6 +79,21 @@ Platform API 通过 `PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE` 指向部�
 Agent 与 Channel 声明通过 `/api/v2/agents/{agentId}/file-limits`、`/api/v2/agents/{agentId}/channels/{channelId}/file-limits` 写入，只有当前 Owner/Co-owner 或 system_admin 可以读写；Deployment 声明通过 `/api/v2/admin/deployment/file-limits` 写入，只有 system_admin 可以读写。部署声明选择 Platform DB 行而非部署常量：它同样需要 revision、有效期和审计，固定环境可以在不新增部署环境变量的情况下通过正式 API 配置，是否装配文件面仍由部署决定。所有路由拒绝 `Authorization` Header、查询串和调用方提交的主体字段；Actor 由服务端会话解析，已撤销的管理员在下一次请求即被拒绝。
 
 `PlatformFileDeploymentV1.readLimits` 保留为部署覆盖点；缺省时 Platform API 装配用 Platform DB 读取器读取三方声明，并以 `agents.current_configuration_revision` 作为配置修订事实。读取器返回的修订与调用方已验证的配置修订不一致时装配层拒绝；`resolveFileLimitsV1` 继续执行三方交集，缺失、过期或空交集返回 `null`；声明读取不可用会拒绝请求而不是放行。
+
+### 会话工作区检查点
+
+Pi 试点给 Platform API 文件数据面增加工作区检查点用途，沿用 S3 Adapter 边界接入阿里云 OSS。
+由部署指定 bucket 和独占前缀，并在启用前核实 versioning、条件创建、按固定版本读取及 Adapter
+所需的版本列举和删除。差异与证据由 [OSS 后端验证](https://github.com/AgoraIO-Extensions/agent-infra/issues/4988)
+记录；不满足现有 Adapter 合同的部署不可启用。配置并验证非当前版本生命周期规则，保留所有
+当前和上一个检查点恢复链仍引用的版本。应用对账负责按引用清理过期链，生命周期规则清理
+不再需要的非当前版本，两者的效果都纳入试点存储费用验证。
+
+配置文件数据面的精确 origin 和出站规则后才可启用试点。签名地址和对象存储凭据留在平台
+Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点操作使用会话专属
+`file-exchange-token` 与[检查点用途授权](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点)，
+沿既有受保护路径注入。部署分别设置检查点数据面的大小、时间和并发边界，支持工程合同规定
+的恢复链和 PRD 配额，附件与结果文件的 FileLimits 继续单独应用。
 
 ## Worker 与恢复
 
@@ -108,7 +123,9 @@ Worker 只有同时拿到精确的 Platform API origin 与 runtime-auth service 
 
 令牌轮换：更新 deployment-owned runtime-auth Secret，并重启 Worker 与 Agent Workload；Platform API 的 `services[].tokenFile` 必须同时登记该令牌和允许的 Agent。会话 Sandbox 的派生凭据随部署令牌变化，Platform API 用同一登记令牌重新计算，无需另行登记。不得把令牌复制到 Pod env 字面量、Helm values、日志或错误。
 
-已有会话 Sandbox：开启、关闭或修改 origin 会改变 Sandbox Pod 的 env 与 Secret 键，origin 或其出站声明的变化还会改变 Sandbox 的 NetworkPolicy。这些变化按 Spec §10.1.1 判为漂移（unknown/conflict），不原地修复，也不会自动替换。新建会话直接使用新配置；已有会话需对所属 Agent 执行一次停止再启动（管理意图，在原 PVC 上重建），或等空闲回收后由下一条消息恢复。部署配置了 Connection 投递时，漂移的 Sandbox 在替换前拒绝新 Turn（可重试）；未配置时仍路由到旧 Pod，旧 Pod 的 FileBridge 保持关闭。部署令牌轮换同样沿 §10.1.1 的受控停止与重建流程更新 Sandbox。
+已有会话 Sandbox：开启、关闭或修改 origin 会改变 Sandbox Pod 的 env 与 Secret 键，origin 或其出站声明的变化还会改变 Sandbox 的 NetworkPolicy。这些变化按 Spec §10.1.1 判为漂移（unknown/conflict），不原地修复，也不会自动替换。新建会话直接使用新配置；已有会话需对所属 Agent 执行一次停止再启动（管理意图，按原存储形态重建），或等空闲回收后由下一条消息恢复。部署配置了 Connection 投递时，漂移的 Sandbox 在替换前拒绝新 Turn（可重试）；未配置时仍路由到旧 Pod，旧 Pod 的 FileBridge 保持关闭。部署令牌轮换同样沿 §10.1.1 的受控停止与重建流程更新 Sandbox。检查点形态的计划轮换按
+[受控删除前保存](SPEC-agent-infra-M1-engineering-architecture.md#会话工作区检查点) 保留原保存意图
+所需的凭据验证材料，直至该意图收口。
 
 已有 Agent Workload：同样的变化使 Agent Pod 的 env 或 NetworkPolicy 与期望不符，Worker 下一次监测判为 drifted，先关闭路由，再以新的生命周期修订原地替换 NetworkPolicy 并在原 PVC 上滚动重建 Agent Pod。重建完成前，该 Agent 的业务 Turn（含会话 Sandbox 上的 Turn）以可重试错误拒绝。
 

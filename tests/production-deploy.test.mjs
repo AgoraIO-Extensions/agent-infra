@@ -23,6 +23,7 @@ import { preflightCapacityInputSha256 } from "../deploy/ack/preflight-results.ts
 import {
 	acceptOutcome,
 	admissionError,
+	deploymentRepositoryLayout,
 	diffChanges,
 	failClosedReasons,
 	gateSummary,
@@ -372,6 +373,7 @@ function harness({
 	livePreflightMismatch = false,
 	logStorage = false,
 	racedLog = false,
+	outsideLayout = [],
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
 	const bin = join(root, "bin");
@@ -523,6 +525,10 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		join(fixture, "agent-infra/environments/prod/release-migration.json"),
 		JSON.stringify(current),
 	);
+	for (const path of outsideLayout) {
+		mkdirSync(join(fixture, path), { recursive: true });
+		writeFileSync(join(fixture, path, "README.md"), "fixture\n");
+	}
 	const calls = join(root, "calls");
 	writeFileSync(calls, "");
 	writeFileSync(
@@ -745,6 +751,10 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
 if [[ "$*" == *"@agent-infra/web..."* ]]; then exit 19; fi
+if [[ -n "$PNPM_REGISTRY_PROBE_PATH" ]]; then
+  registry=$(PATH="$PNPM_REGISTRY_PROBE_PATH" HOME="$RUNNER_TEMP" XDG_CONFIG_HOME="$RUNNER_TEMP" pnpm config get registry) || exit $?
+  printf 'registry %s\\n' "$registry" >> ${JSON.stringify(toolCalls)}
+fi
 `,
 	);
 	const rows = Object.values(manifests).flatMap((m) => Object.values(m.images));
@@ -1297,6 +1307,24 @@ test("full capacity changes remeasure current and retained profiles before final
 	);
 });
 
+test("the production executor selects the mirror for pnpm installs and builds", (t) => {
+	const h = harness({ acceptance: true, capacity: '{"storageSize":"2Gi"}' });
+	t.after(h.cleanup);
+	const probe = { PNPM_REGISTRY_PROBE_PATH: process.env.PATH };
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy", ...probe }), 0);
+	assert.equal(
+		h.run("apply", { ...deployApply, ...probe }),
+		0,
+		h.receipt().error,
+	);
+	const registries = h.toolCalls().match(/^registry .+$/gmu);
+	// Both phases build the executor workspace and App source. Apply also builds for measurement.
+	assert.deepEqual(
+		registries,
+		Array(10).fill("registry https://registry.npmmirror.com/"),
+	);
+});
+
 test("a retained-only miss that cannot be measured stops before storing or deploying", (t) => {
 	const h = harness({
 		acceptance: true,
@@ -1382,6 +1410,93 @@ test("status reads the cluster and keeps command output out of the public receip
 	for (const text of [JSON.stringify(receipt), h.summary()])
 		assert.doesNotMatch(text, /10\.0\.1|deploy\.invalid|KEY/u);
 	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deployer");
+});
+
+test("#4975 the receipt reports deployment repository entries outside the agent-infra/ layout without blocking", (t) => {
+	const clean = harness();
+	t.after(clean.cleanup);
+	assert.equal(clean.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	assert.deepEqual(clean.receipt().deploymentRepositoryLayout, []);
+	assert.match(clean.summary(), /^\| Deployment repository layout \| ok \|$/mu);
+
+	const h = harness({
+		outsideLayout: [
+			"agent-infra-ack",
+			"agent-infra/environments/oidc-4436",
+			"agent-infra/.secrets/oidc-4436",
+			"agent-infra/environments/p2",
+		],
+	});
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	assert.equal(h.receipt().passed, true);
+	assert.deepEqual(h.receipt().deploymentRepositoryLayout, [
+		"agent-infra-ack/",
+		"agent-infra/.secrets/oidc-4436",
+		"agent-infra/environments/oidc-4436",
+	]);
+	assert.match(
+		h.summary(),
+		/\| Deployment repository layout \| 3 outside agent-infra\/ prod and preview slots \(not blocking\)<br><code>agent-infra-ack\/<\/code>/u,
+	);
+	assert.match(
+		summaryMarkdown({
+			schemaVersion: 1,
+			kind: "agent-infra-production-deploy",
+			phase: "plan",
+			deploymentRepositoryLayout: ["agent-infra-a|b<i>/"],
+			steps: [],
+		}),
+		/<code>agent-infra-a&#124;b&#60;i&#62;\/<\/code>/u,
+	);
+});
+
+test("#4975 the layout check uses entry types, does not follow symlinks and never throws", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "deploy-layout-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const outsideCheckout = join(root, "outside");
+	mkdirSync(join(outsideCheckout, "private-child"), { recursive: true });
+	const repo = join(root, "repo");
+	mkdirSync(join(repo, "agent-infra", "environments", "prod"), {
+		recursive: true,
+	});
+	writeFileSync(
+		join(repo, "agent-infra", "environments", "p2"),
+		"not a directory\n",
+	);
+	symlinkSync(outsideCheckout, join(repo, "agent-infra", ".secrets"));
+	writeFileSync(join(repo, "agent-infra-notes.md"), "file\n");
+	const expected = [
+		"agent-infra-notes.md",
+		"agent-infra/.secrets",
+		"agent-infra/environments/p2",
+	];
+	assert.deepEqual(deploymentRepositoryLayout(repo), expected);
+	assert.doesNotMatch(
+		JSON.stringify(deploymentRepositoryLayout(repo)),
+		/private-child/u,
+	);
+	rmSync(join(repo, "agent-infra", ".secrets"));
+	writeFileSync(join(repo, "agent-infra", ".secrets"), "file\n");
+	assert.deepEqual(deploymentRepositoryLayout(repo), expected);
+	assert.deepEqual(deploymentRepositoryLayout(join(root, "missing")), [
+		". (unreadable)",
+	]);
+	const secrets = join(repo, "agent-infra", ".secrets");
+	rmSync(secrets);
+	mkdirSync(join(secrets, "prod"), { recursive: true });
+	// Root reads a mode 000 directory, so the unreadable case only holds for other users.
+	if (process.getuid?.() === 0) return;
+	chmodSync(secrets, 0o000);
+	try {
+		assert.deepEqual(deploymentRepositoryLayout(repo), [
+			"agent-infra-notes.md",
+			"agent-infra/.secrets (unreadable)",
+			"agent-infra/environments/p2",
+		]);
+	} finally {
+		chmodSync(secrets, 0o700);
+	}
 });
 
 test("separate log storage retains 30 across locations during the transition", (t) => {
