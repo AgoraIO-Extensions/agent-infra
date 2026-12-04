@@ -1305,7 +1305,9 @@ describe("WeCom fixed final route (#4587)", () => {
 					await sql`update platform.wecom_receipts set stream_frame_seq=1,created_at=now()-interval '331 seconds' where id=${receiptId}`;
 				await sql`update platform.wecom_connections set binding_reference='other_binding' where bot_id=${botId}`;
 				expect(await successor.claim()).toBeNull();
-				await sql`update platform.wecom_connections set binding_reference=${message.bindingReference} where bot_id=${botId}`;
+				await sql`update platform.wecom_connections set binding_reference=${message.bindingReference},status='disconnected' where bot_id=${botId}`;
+				expect(await successor.claim()).toBeNull();
+				await sql`update platform.wecom_connections set status='connected' where bot_id=${botId}`;
 				const final = await successor.claim();
 				if (!final) throw new Error("Expected successor claim");
 				expect(final).toMatchObject({

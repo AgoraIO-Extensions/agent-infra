@@ -292,8 +292,8 @@ function receiptConnectionCurrent(
 	return sql`(r.connection_bot_id is null or exists (
         select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id
           and w.agent_id=r.scope->>'agentId' and w.binding_reference=r.scope->>'bindingReference'
-          and w.holder_id=${holderId} and w.status<>'auth_failed' and w.lease_until>clock_timestamp()
-          and ${allowSuccessor ? sql`(w.fence=r.connection_fence or r.stream_status<>'open' or ${wecomStreamDeadline(sql)}<=clock_timestamp())` : sql`w.fence=r.connection_fence`}
+          and w.holder_id=${holderId} and w.lease_until>clock_timestamp()
+          and ${allowSuccessor ? sql`w.status='connected' and (w.fence=r.connection_fence or r.stream_status<>'open' or ${wecomStreamDeadline(sql)}<=clock_timestamp())` : sql`w.status<>'auth_failed' and w.fence=r.connection_fence`}
     ))`;
 }
 

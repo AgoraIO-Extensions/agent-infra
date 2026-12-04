@@ -1221,12 +1221,17 @@ it("opens native waiting and delivers only cumulative answers on the original st
 				/(?:隔离|外层|内层|相交)样本/u.test(frame.stream.content),
 			),
 		).toBe(false);
-		const [saved] =
-			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
-		expect(saved).toMatchObject({
-			delivery_status: route === stale ? "expired" : "sent",
-			stream_frame_seq: route === other ? 4 : 2,
-		});
+		await expect
+			.poll(async () => {
+				if (route === stale) await worker.dispatch();
+				const [saved] =
+					await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
+				return saved;
+			}, poll)
+			.toMatchObject({
+				delivery_status: route === stale ? "expired" : "sent",
+				stream_frame_seq: route === other ? 4 : 2,
+			});
 	}
 
 	const stopCutoffSender = "stream_interrupt_cutoff";
