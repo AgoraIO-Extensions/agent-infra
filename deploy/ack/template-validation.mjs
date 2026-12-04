@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { assertSdkCapacityContainers, assertTemplateCapacityComputeInstance, assertTemplateCapacityIdentity, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -11,6 +12,8 @@ import {
 	templateValidationContextV1Schema,
 	templateValidationWindowCoversV1,
 } from "../../packages/model-catalog/dist/index.mjs";
+
+import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
 const templates = standardTemplateDefinitionsV1.map(({ templateId }) => templateId);
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
@@ -236,18 +239,41 @@ export async function readTemplateValidationAdoptionInputs(input, expectedContex
 		readTargetedTemplateReceipts(expected, expectations.sourceSha, context)));
 }
 
-/** Bind the cloud instance measured in the capacity receipt to this SDK execution's result. */
-export function assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, sessionCompute) {
-	if (sessionCompute) {
-		const instance = sessionCompute === "acs" ? /^acs-[a-z0-9]{1,64}$/u : /^eci-[a-z0-9]{1,64}$/u;
-		if (!instance.test(measured.computeInstanceId ?? "")) fail("RUNTIME_INPUT_COMPUTE_DRIFT");
-	}
+/** Bind the source receipt to the SDK execution that produced it. */
+export function assertTemplateCapacityExecution(measured, preflight, expected, sourceSha, sessionCompute) {
 	if (measured.scope !== "ack-runtime-capacity" || measured.sourceCommit !== sourceSha ||
 		measured.transport !== expected.transport || preflight.transport !== expected.transport ||
 		measured.imageDigest !== expected.imageDigest || measured.completedAt !== preflight.validatedAt ||
 		measured.modelOperationCount !== preflight.modelOperationCount ||
 		measured.terminalStatus !== "completed" || measured.replyMatched !== true)
 		fail("RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
+	if (sessionCompute !== undefined)
+		assertTemplateCapacityComputeInstance(measured.computeInstanceId, sessionCompute, "RUNTIME_INPUT_COMPUTE_DRIFT");
+}
+
+/** Bind the source execution and capacity to the selected deployment policy. */
+export function assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, sessionCompute, policy) {
+	assertTemplateCapacityExecution(measured, preflight, expected, sourceSha);
+	if ((expected.templateId === "codex" && expected.transport === "paseo-sdk-pod") || sessionCompute !== undefined) {
+		if (typeof policy?.resourceProfileRef !== "string" || !policy.resourceProfileRef)
+			fail("RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
+		const sessionRuntimePlacement = policy.sessionRuntimePlacement;
+		if (sessionCompute !== undefined && sessionCompute !== (sessionRuntimePlacement?.compute ?? "eci"))
+			fail("RUNTIME_INPUT_COMPUTE_DRIFT");
+		assertTemplateCapacityIdentity(measured, {
+			sourceSha, sessionCompute: sessionCompute ?? sessionRuntimePlacement?.compute, sessionRuntimePlacement,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		}, "RUNTIME_INPUT_COMPUTE_DRIFT");
+	}
+	if (expected.templateId === "codex") {
+		const required = Boolean(sessionCompute || expected.transport);
+		assertTemplateCapacityStorage(measured, policy, required);
+		if (required) {
+			assertTemplateCapacityResources(measured, policy);
+			if (expected.transport === "paseo-sdk-pod")
+				assertSdkCapacityContainers(measured, policy, expected.templateId, expected.companionCpuLimitPercent);
+		}
+	}
 }
 
 /**
@@ -256,8 +282,9 @@ export function assertTemplateCapacityReceipt(measured, preflight, expected, sou
  * @param {string} templateId
  * @param {object} expectedContext
  * @param {"acs"|"eci"} [sessionCompute] Session compute required by an ACS deployment.
+ * @param {object} [policy] Deployment-owned resource profile, PVC configuration, and optional Session placement.
  */
-export async function readSingleAgentTemplateValidationInput(input, templateId, expectedContext, sessionCompute = undefined) {
+export async function readSingleAgentTemplateValidationInput(input, templateId, expectedContext, sessionCompute = undefined, policy = undefined) {
 	if (!templates.includes(templateId)) fail("TEMPLATE_EXPECTATION_INVALID");
 	const expectations = parseExpectations(input, [templateId], Boolean(sessionCompute));
 	const context = templateValidationContextV1Schema.parse(expectedContext);
@@ -269,13 +296,17 @@ export async function readSingleAgentTemplateValidationInput(input, templateId, 
 		fail("VALIDATION_EXPIRED_OR_CLOCK_INVALID");
 	if (!sessionCompute) return receipts;
 	const bytes = await privateFile(join(dirname(expected.validationFile), "runtime-capacity.receipt.json"), "CAPACITY");
-	assertTemplateCapacityReceipt(JSON.parse(bytes), receipts.preflight, expected, expectations.sourceSha, sessionCompute);
+	assertTemplateCapacityReceipt(JSON.parse(bytes), receipts.preflight, expected, expectations.sourceSha, sessionCompute, policy);
 	return { ...receipts, sessionCompute, capacityFileSha256: hash(bytes) };
 }
 
 async function checkSingleAgentPreflight(input, templateId, expectedContext, placement) {
+	const policy = placement
+		? await privateJson(process.env.ACK_WORKLOAD_CAPACITY_FILE, "CAPACITY")
+		: undefined;
+	if (policy && policy.sourceSha !== expectedContext.sourceCommit) fail("PREFLIGHT_TARGET_INVALID");
 	const { candidate, candidateFileSha256, preflightFileSha256, sessionCompute, capacityFileSha256 } =
-		await readSingleAgentTemplateValidationInput(input, templateId, expectedContext, placement?.session);
+		await readSingleAgentTemplateValidationInput(input, templateId, expectedContext, placement?.session, policy);
 	return {
 		schemaVersion: 1, kind: "single-agent-template-preflight-check", templateId,
 		sourceCommit: candidate.sourceCommit, imageDigest: candidate.imageDigest,
