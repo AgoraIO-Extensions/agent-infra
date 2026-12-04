@@ -461,6 +461,47 @@ export function parseRuntimeEvent(
 			const { type, ...payload } = browser;
 			return { ...base, schemaVersion: 2, type, payload };
 		}
+		if (input.type === "text") {
+			const payload = exactObject(
+				input.payload,
+				["phase", "delta"],
+				["itemRef"],
+			);
+			const version = {
+				...base,
+				schemaVersion: 2 as const,
+				type: "text" as const,
+			};
+			if (payload.phase === "pending") {
+				return {
+					...version,
+					payload: {
+						phase: payload.phase,
+						delta: text(payload.delta, 65_536),
+						itemRef: text(payload.itemRef),
+					},
+				};
+			}
+			if (
+				payload.delta === "" &&
+				(payload.phase === "commentary" || payload.phase === "final_answer")
+			) {
+				return {
+					...version,
+					payload: {
+						phase: payload.phase,
+						delta: "",
+						itemRef: text(payload.itemRef),
+					},
+				};
+			}
+			if (payload.phase !== "commentary" || payload.itemRef !== undefined)
+				return unavailable();
+			return {
+				...version,
+				payload: { phase: payload.phase, delta: text(payload.delta, 65_536) },
+			};
+		}
 		if (input.type === "reasoning") {
 			const payload = exactObject(input.payload, ["kind", "delta"]);
 			if (payload.kind !== "raw" && payload.kind !== "summary")

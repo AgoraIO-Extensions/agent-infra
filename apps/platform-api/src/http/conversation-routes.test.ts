@@ -190,7 +190,7 @@ const persistedEvent = {
 	sequence: 1,
 	conversationCursor: "cursor-1",
 	eventType: "text.delta",
-	eventPayload: { type: "text.delta", text: "Hello" },
+	eventPayload: { type: "text.delta", text: "Hello", phase: "commentary" },
 	occurredAt: new Date("2026-09-06T00:00:02.000Z"),
 	traceId: "trace-1",
 };
@@ -2296,6 +2296,68 @@ describe("Conversation persisted SSE", () => {
 			expect.any(AbortSignal),
 		);
 	});
+
+	it.each([1, 2])(
+		"advances V%d replay past an internal text phase at the end of a batch",
+		async (version) => {
+			const input = dependencies({ streamPollIntervalMs: 10 });
+			input.query.replay = vi
+				.fn<ConversationRoutesDependencies["query"]["replay"]>()
+				.mockResolvedValueOnce({
+					outcome: "events",
+					events: [persistedEvent],
+					resumeCursor: "cursor-1",
+				})
+				.mockResolvedValueOnce({
+					outcome: "events",
+					events: [
+						{
+							...persistedEvent,
+							eventId: "internal-phase",
+							sequence: 2,
+							conversationCursor: "cursor-2",
+							eventType: "text.phase",
+							eventPayload: {
+								type: "text.phase",
+								phase: "commentary",
+								itemRef: "item",
+							},
+						},
+					],
+					resumeCursor: "cursor-2",
+				})
+				.mockImplementationOnce(async (_scope, _conversationId, after) =>
+					after?.kind === "cursor" && after.value === "cursor-2"
+						? {
+								outcome: "events",
+								events: [
+									{
+										...persistedEvent,
+										eventId: "event-3",
+										sequence: 3,
+										conversationCursor: "cursor-3",
+										eventPayload: { type: "text.delta", text: "later answer" },
+									},
+								],
+								resumeCursor: "cursor-3",
+							}
+						: {
+								outcome: "reload",
+								reason: "cursor_expired",
+								resumeCursor: "cursor-2",
+							},
+				)
+				.mockResolvedValue(undefined);
+			const response = await testApp(input).app.request(
+				`/api/v${version}/conversations/conversation-1/events?cursor=cursor-0`,
+			);
+			const body = await response.text();
+			expect(body).toContain("id: event-1");
+			expect(body).toContain("id: event-3");
+			expect(body).not.toContain("internal-phase");
+			expect(body).not.toContain("timeline.reload");
+		},
+	);
 
 	it.each([1, 2])(
 		"discards authorization resolved after disconnect on V%d",
