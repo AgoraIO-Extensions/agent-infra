@@ -686,6 +686,30 @@ it.each([
 	[["İstanbul<Th", "InK>隔离样本</think>正文"], "İstanbul正文"],
 	[["前文</th", "ink> <think>隔离样本</think>后文"], "前文后文"],
 	[["前文</think> <Th", "InK>隔离样本</think>正文"], "前文正文"],
+	[
+		[
+			"前文<think>外层样本甲<think>内层样本乙",
+			"</think>外层样本丙",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>外层样本甲<thought>内层样本乙",
+			"</thought>外层样本丙",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>外层样本甲<thought>内层样本乙",
+			"</think>相交样本丙",
+			"</thought>后文",
+		],
+		"前文后文",
+	],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],
@@ -702,7 +726,7 @@ it.each([
 	[["甲\nprocess_manage<arg_key>私有\n乙"], "甲\n乙"],
 	[[`<think>${"长".repeat(7_000)}</think>答案`], "答案"],
 ])(
-	"sends the pinned Hermes completed answer for a native stream",
+	"sends the cleaned authoritative answer for a native stream",
 	async (textDeltas, expected) => {
 		const { f, input } = await sentFor({ textDeltas, nativeStream: true });
 		expect(input?.text).toBe(expected);
@@ -743,15 +767,22 @@ it("finalizes an unready reply with the answer so far and the timeout notice (#3
 	});
 	expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
 });
-it("keeps an ambiguous inline suffix out of the native stream window notice", async () => {
-	const { input } = await sentFor({
-		answerReady: false,
-		executionStatus: "processing",
-		nativeStream: true,
-		textDeltas: ["前文<think>隔离样本", "仍待闭合"],
-	});
-	expect(input?.text).toBe(`前文\n\n${wecomReplyTimeoutTextV1}`);
-});
+it.each([
+	["前文<think>隔离样本", "仍待闭合"],
+	["前文<think>外层样本<think>内层样本", "</think>仍待闭合"],
+	["前文<think>外层样本<thought>相交样本", "</think>仍待闭合"],
+])(
+	"keeps an unfinished reasoning block out of the native stream window notice",
+	async (initial, continuation) => {
+		const { input } = await sentFor({
+			answerReady: false,
+			executionStatus: "processing",
+			nativeStream: true,
+			textDeltas: [initial, continuation],
+		});
+		expect(input?.text).toBe(`前文\n\n${wecomReplyTimeoutTextV1}`);
+	},
+);
 it("sends only the timeout notice when nothing has been answered yet (#3077)", async () => {
 	const { input } = await sentFor({
 		answerReady: false,

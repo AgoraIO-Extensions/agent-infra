@@ -185,6 +185,33 @@ describe("normal WeCom stream", () => {
 			updates: ["前文", null, "前文正文", null, "前文正文尾段🙂"],
 		},
 		{
+			name: "same-name nested reasoning tags",
+			deltas: [
+				"前文<think>外层样本甲<think>内层样本乙",
+				"</think>外层样本丙",
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "different-name nested reasoning tags",
+			deltas: [
+				"前文<think>外层样本甲<thought>内层样本乙",
+				"</thought>外层样本丙",
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "crossed reasoning tags",
+			deltas: [
+				"前文<think>外层样本甲<thought>内层样本乙",
+				"</think>相交样本丙",
+				"</thought>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
 			name: "a bare literal opening tag stays ambiguous until completion",
 			deltas: ["请使用 <think> 标签", "说明规则"],
 			updates: ["请使用 ", null],

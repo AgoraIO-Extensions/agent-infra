@@ -816,8 +816,19 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		await other.appendText(delta);
 		expect(await worker.progress()).toBe(0);
 	}
+	for (const delta of [
+		"ink><think>外层样本甲<think>内层样本乙",
+		"</think>外层样本丙",
+		"</think><think>外层样本甲<thought>内层样本乙",
+		"</thought>外层样本丙",
+		"</think><think>外层样本甲<thought>内层样本乙",
+		"</think>相交样本丙",
+	]) {
+		await other.appendText(delta);
+		expect(await worker.progress()).toBe(0);
+	}
 	const otherPrefix = "回答[other]🙂后文\n  ";
-	await other.appendText("ink>后文\n  ");
+	await other.appendText("</thought>后文\n  ");
 	await expect
 		.poll(async () => {
 			await worker.progress();
@@ -969,7 +980,9 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			expect(finals[0]?.stream.content).toBe(`${answer}\u200b`);
 		}
 		expect(
-			frames.some((frame) => frame.stream.content.includes("隔离样本")),
+			frames.some((frame) =>
+				/(?:隔离|外层|内层|相交)样本/u.test(frame.stream.content),
+			),
 		).toBe(false);
 		const [saved] =
 			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;

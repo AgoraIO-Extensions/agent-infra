@@ -40,49 +40,69 @@ const closingTags = reasoningNames.map((name) => `</${name}>`);
 const reasoningTags = [...openingTags, ...closingTags];
 const reasoningTag = reasoningNames.join("|");
 const closingPattern = closingTags.join("|");
-const findOpen = new RegExp(openingTags.join("|"), "iu");
 const findReasoningTag = new RegExp(`<(/?)(${reasoningTag})>`, "giu");
 const orphanClosingTag = new RegExp(
 	`(?:${closingPattern})[ \\t\\n\\r]*`,
 	"giu",
 );
 
-// Index complete pairs in one pass so unmatched inline openings cannot cause repeated searches.
-function pairedReasoningTags(text: string): Map<number, number> {
-	const pairEnds = new Map<number, number>();
-	const nextClose = new Map<string, number>();
-	for (const tag of Array.from(text.matchAll(findReasoningTag)).reverse()) {
+type ReasoningRange = { start: number; end: number };
+type ReasoningOpening = { start: number; end?: number };
+
+function reasoningRanges(
+	text: string,
+	hideUnclosed: boolean,
+): ReasoningRange[] {
+	const openings: ReasoningOpening[] = [];
+	const openByName = new Map<string, ReasoningOpening[]>();
+	for (const tag of text.matchAll(findReasoningTag)) {
 		const name = tag[2]?.toLowerCase() ?? "";
+		const stack = openByName.get(name) ?? [];
 		if (tag[1]) {
-			nextClose.set(name, tag.index + tag[0].length);
+			const matched = stack.pop();
+			if (matched) matched.end = tag.index + tag[0].length;
 		} else {
-			const end = nextClose.get(name);
-			if (end !== undefined) pairEnds.set(tag.index, end);
+			const opening = { start: tag.index };
+			openings.push(opening);
+			stack.push(opening);
+			openByName.set(name, stack);
 		}
 	}
-	return pairEnds;
+
+	// Crossed pairs may overlap. Keep the text hidden until all covering pairs end.
+	const ranges: ReasoningRange[] = [];
+	for (const opening of openings) {
+		if (opening.end === undefined && !hideUnclosed) continue;
+		const end = opening.end ?? text.length;
+		const previous = ranges.at(-1);
+		if (previous && previous.end >= opening.start)
+			previous.end = Math.max(previous.end, end);
+		else ranges.push({ start: opening.start, end });
+	}
+	return ranges;
 }
 
 /** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 	const text = deltas.join("");
-	const pairEnds = pairedReasoningTags(text);
+	const ranges = reasoningRanges(text, true);
 	let visible = "";
 	let cursor = 0;
 	let deltaEnd = 0;
+	let nextRange = 0;
 	for (const delta of deltas) {
 		deltaEnd += delta.length;
 		while (cursor < deltaEnd) {
-			const buffer = text.slice(cursor, deltaEnd);
-			const open = findOpen.exec(buffer);
-			if (open) {
-				const pairEnd = pairEnds.get(cursor + open.index);
-				visible += buffer.slice(0, open.index).replace(orphanClosingTag, "");
-				// Only emit the suffix once a later delta makes it safe to do so.
-				if (pairEnd === undefined) return visible;
-				cursor = pairEnd;
+			const range = ranges[nextRange];
+			if (range && range.start < deltaEnd) {
+				visible += text
+					.slice(cursor, range.start)
+					.replace(orphanClosingTag, "");
+				cursor = range.end;
+				nextRange++;
 				continue;
 			}
+			const buffer = text.slice(cursor, deltaEnd);
 			// Keep the original delta boundaries when removing orphan closing tags.
 			const lastAngle = buffer.lastIndexOf("<");
 			const suffix = lastAngle < 0 ? "" : buffer.slice(lastAngle).toLowerCase();
@@ -114,7 +134,6 @@ const namespace = "(?:[\\p{L}\\p{N}_.-]+:)?";
 const boundary = "(?![\\p{L}\\p{N}_])";
 const toolTag = `${namespace}(?:${toolNames.join("|")})`;
 const finalPatterns = [
-	...reasoningNames.map((name) => new RegExp(`<${name}>.*?</${name}>`, "gisu")),
 	...toolNames.map(
 		(name) =>
 			new RegExp(
@@ -140,9 +159,15 @@ const finalPatterns = [
 	),
 ];
 
-/** Clean the authoritative completed answer in Hermes' final-response order. */
+/** Hide matched reasoning ranges, then retain Hermes' remaining final-response rules. */
 export function cleanWecomFinalAnswer(text: string): string {
-	let visible = text;
+	let visible = "";
+	let cursor = 0;
+	for (const range of reasoningRanges(text, false)) {
+		visible += text.slice(cursor, range.start);
+		cursor = range.end;
+	}
+	visible += text.slice(cursor);
 	for (const pattern of finalPatterns) visible = visible.replace(pattern, "");
 	return visible.trim();
 }
