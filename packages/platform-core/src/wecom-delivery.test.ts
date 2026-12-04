@@ -678,6 +678,11 @@ async function sentFor(changes: Partial<WecomDeliveryClaimV1>) {
 
 it.each([
 	[["<Th", "ink>私有</th", "ink>答案🙂"], "答案🙂"],
+	[
+		["前文<Th", "InK>隔离样本</think>正文🙂<thought>隐藏</THOUGHT>尾段"],
+		"前文正文🙂尾段",
+	],
+	[["前文\n  ", "<Th", "ink>隔离样本", "</think>正文"], "前文\n  正文"],
 	[["请使用 <think> 标签"], "请使用 标签"],
 	[["甲\n<思考>隐藏</思考>乙\n<thought>未结束"], "甲\n乙"],
 	[["甲 <TOOL_CALL>隐藏</tool_call>乙"], "甲 乙"],

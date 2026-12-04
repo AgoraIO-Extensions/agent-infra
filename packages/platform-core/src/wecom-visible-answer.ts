@@ -22,7 +22,7 @@
  * SOFTWARE.
  */
 // Hermes ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea:
-// gateway/stream_consumer_think.py and agent/agent_runtime_helpers.py.
+// agent/think_scrubber.py, gateway/stream_consumer_think.py and agent/agent_runtime_helpers.py.
 const reasoningNames = [
 	"think",
 	"thinking",
@@ -37,14 +37,32 @@ const reasoningNames = [
 ];
 const openingTags = reasoningNames.map((name) => `<${name}>`);
 const closingTags = reasoningNames.map((name) => `</${name}>`);
+const reasoningTag = reasoningNames.join("|");
 const closingPattern = closingTags.join("|");
 const findClose = new RegExp(closingPattern, "iu");
 const findOpen = new RegExp(openingTags.join("|"), "giu");
+const findReasoningTag = new RegExp(`<(/?)(${reasoningTag})>`, "giu");
 const longestClosingTag = Math.max(...closingTags.map((tag) => tag.length));
 const orphanClosingTag = new RegExp(
 	`(?:${closingPattern})[ \\t\\n\\r]*`,
 	"giu",
 );
+
+// Index complete pairs in one pass so unmatched inline openings cannot cause repeated searches.
+function pairedReasoningTags(text: string): Map<number, number> {
+	const pairEnds = new Map<number, number>();
+	const nextClose = new Map<string, number>();
+	for (const tag of Array.from(text.matchAll(findReasoningTag)).reverse()) {
+		const name = tag[2]?.toLowerCase() ?? "";
+		if (tag[1]) {
+			nextClose.set(name, tag.index + tag[0].length);
+		} else {
+			const end = nextClose.get(name);
+			if (end !== undefined) pairEnds.set(tag.index, end);
+		}
+	}
+	return pairEnds;
+}
 
 function isBlockBoundary(
 	visible: string,
@@ -68,6 +86,10 @@ export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 	for (const delta of deltas) {
 		let buffer = held + delta;
 		held = "";
+		const bufferedLength = buffer.length;
+		const pairEnds = findClose.test(buffer)
+			? pairedReasoningTags(buffer)
+			: null;
 		while (buffer) {
 			if (inside) {
 				const close = findClose.exec(buffer);
@@ -79,13 +101,24 @@ export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 				buffer = buffer.slice(close.index + close[0].length);
 				continue;
 			}
+			const offset = bufferedLength - buffer.length;
+			// The Agent scrubber removes complete pairs even in the middle of a line.
 			const open = buffer
 				.matchAll(findOpen)
-				.find((match) => isBlockBoundary(visible, buffer, match.index));
+				.find(
+					(match) =>
+						pairEnds?.has(offset + match.index) ||
+						isBlockBoundary(visible, buffer, match.index),
+				);
 			if (open) {
-				visible += buffer.slice(0, open.index);
-				inside = true;
-				buffer = buffer.slice(open.index + open[0].length);
+				const pairEnd = pairEnds?.get(offset + open.index);
+				visible += buffer.slice(0, open.index).replace(orphanClosingTag, "");
+				inside = pairEnd === undefined;
+				buffer = buffer.slice(
+					pairEnd === undefined
+						? open.index + open[0].length
+						: pairEnd - offset,
+				);
 				continue;
 			}
 			// Hermes holds partial opening tags and removes orphan closing tags.
@@ -117,7 +150,6 @@ const toolNames = [
 ];
 const namespace = "(?:[\\p{L}\\p{N}_.-]+:)?";
 const boundary = "(?![\\p{L}\\p{N}_])";
-const reasoningTag = reasoningNames.join("|");
 const toolTag = `${namespace}(?:${toolNames.join("|")})`;
 const finalPatterns = [
 	...reasoningNames.map((name) => new RegExp(`<${name}>.*?</${name}>`, "gisu")),
