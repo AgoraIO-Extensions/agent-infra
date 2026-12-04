@@ -4,7 +4,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
+import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
+
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -308,7 +310,10 @@ function validateDeployProduction(errors, workflows) {
       const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName));
 
       const maintenanceJob = name === "maintain-ack-4405.yml" && jobName === "maintain";
+      const assemblyJob = name === assemblyWorkflow && jobName === "assemble";
       const environment = job.environment?.name ?? job.environment;
+      if (environment === assemblyEnvironment && !assemblyJob)
+        errors.push(`${name}/${jobName}: only isolated publication assembly may use its Environment`);
       if (environment === "ack-4405-maintenance" && !maintenanceJob)
         errors.push(`${name}/${jobName}: only isolated maintenance may use the 4405 Environment`);
       if (environment === "preview" && !((previewWorkflow && jobName === "status") || (writer && jobName === "apply")))
@@ -317,8 +322,8 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only the p1 inputs publisher may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob)
-        errors.push(`${name}/${jobName}: only the protected production, p1 and isolated maintenance jobs may use the ${DEPLOY_RUNNER} runner`);
+      if (onDeployRunner && !deployJob && !previewJob && !maintenanceJob && !assemblyJob)
+        errors.push(`${name}/${jobName}: only the protected production, p1 and isolated 4405 jobs may use the ${DEPLOY_RUNNER} runner`);
       if (environment === "production" && !deployJob)
         errors.push(`${name}/${jobName}: only the deploy-production plan and apply jobs may use the production Environment`);
     }
@@ -349,6 +354,8 @@ function validateDeployProduction(errors, workflows) {
           ACK_4405_COMMAND: "${{ inputs.command }}",
         }, run: "exec node deploy/ack/isolated-maintenance.ts"},
       ])) errors.push("Isolated ACK maintenance requires the fixed 4405 queue, protected identity and bounded command");
+  if (!validAssemblyWorkflow(workflows[assemblyWorkflow], deploySetupSteps))
+    errors.push("Isolated ACK publication assembly requires its fixed queue, protected identity and bounded command");
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};

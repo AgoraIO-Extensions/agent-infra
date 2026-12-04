@@ -1,0 +1,69 @@
+name: Assemble isolated ACK publication channel
+run-name: ack-4405-publication | ${{ inputs.command }}
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Plan assembly, apply the approved plan, or read one bound publication
+        required: true
+        type: choice
+        options: [plan, apply, status]
+        default: plan
+      plan_sha256:
+        description: Exact SHA-256 from the approved plan receipt (apply only)
+        type: string
+permissions: {}
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && github.ref_protected && 'maintain-ack-4405' || format('untrusted-4405-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  assemble:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main'
+    runs-on: agent-infra-deploy
+    environment: ack-4405-publication-assembly
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Download trusted executor code
+        env:
+          EXECUTOR_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          archive="$RUNNER_TEMP/executor.tar.gz"
+          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
+          metadata="$RUNNER_TEMP/executor-commit.json"
+          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+            --connect-timeout 10 --max-time 20 --retry 3 --retry-all-errors \
+            "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/git/commits/$EXECUTOR_SOURCE_SHA" --output "$metadata"
+          expected_tree=$(/home/runner/externals/node24/bin/node -e '
+            const m=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));
+            if(m.sha!==process.env.EXECUTOR_SOURCE_SHA||!/^[a-f0-9]{40}$/.test(m.tree?.sha??""))throw new Error("EXECUTOR_SOURCE_COMMIT_MISMATCH");
+            process.stdout.write(m.tree.sha);' "$metadata")
+          tar -xzf "$archive" --strip-components=1 -C "$GITHUB_WORKSPACE"
+          git -C "$GITHUB_WORKSPACE" init --quiet
+          git -C "$GITHUB_WORKSPACE" -c core.autocrlf=false -c core.filemode=true add --force --all
+          if [[ "$(git -C "$GITHUB_WORKSPACE" write-tree)" != "$expected_tree" ]]; then
+            echo "EXECUTOR_SOURCE_TREE_MISMATCH" >&2
+            exit 1
+          fi
+          runner_node=/home/runner/externals/node24/bin
+          "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
+          echo "$runner_node" >> "$GITHUB_PATH"
+      - name: Install deploy tools
+        run: bash deploy/ack/install-deploy-tools.sh
+      - name: Install executor dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build publication dependencies
+        run: pnpm build
+      - name: Assemble original ACK publication channel
+        env:
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          ACK_4405_PUBLICATION_COMMAND: ${{ inputs.command }}
+          ACK_4405_PUBLICATION_PLAN: ${{ inputs.plan_sha256 }}
+        run: exec node deploy/ack/isolated-publication-assembly.ts
