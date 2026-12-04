@@ -17,7 +17,7 @@ const pr = {
 	head: { sha: head, ref: "topic", repo: { id: 3 } },
 	labels: [],
 	merged_at: "2026-11-30T01:00:00Z",
-	base: { ref: "main", repo: { full_name: repository } },
+	base: { ref: "main", repo: { id: 3, full_name: repository } },
 	merge_commit_sha: sha,
 };
 const run = {
@@ -32,6 +32,54 @@ const run = {
 	head_repository: { id: 3 },
 	pull_requests: [{ number: 7 }],
 };
+const nativeRun = {
+	...run,
+	check_suite_id: 13,
+	check_suite_node_id: "suite-node",
+	workflow_id: 14,
+	repository: { id: 3, full_name: repository },
+};
+const nativeCheck = {
+	name: "PR Gate",
+	databaseId: 11,
+	repository: { nameWithOwner: repository },
+	detailsUrl: `https://github.com/${repository}/actions/runs/9/job/11`,
+	status: "COMPLETED",
+	conclusion: "SUCCESS",
+};
+const nativeSuite = {
+	id: nativeRun.check_suite_node_id,
+	databaseId: nativeRun.check_suite_id,
+	app: { databaseId: 15368 },
+	commit: { oid: head },
+	repository: { nameWithOwner: repository },
+	workflowRun: {
+		databaseId: nativeRun.id,
+		runAttempt: nativeRun.run_attempt,
+		event: nativeRun.event,
+		file: { path: nativeRun.path },
+		workflow: { databaseId: nativeRun.workflow_id },
+	},
+	checkRuns: {
+		totalCount: 1,
+		pageInfo: { hasNextPage: false },
+		nodes: [nativeCheck],
+	},
+};
+const nativeReceipt = {
+	state: "success",
+	pull: 7,
+	head,
+	run: 9,
+	attempt: 1,
+	job: 11,
+};
+
+function jobsError(status = 502) {
+	const stderr = `gh: Server Error (HTTP ${status})\n`;
+	return Object.assign(new Error(stderr.trim()), { stderr });
+}
+
 const actual =
 	(jobConclusion = "success", latest = run) =>
 	(path) => {
@@ -39,10 +87,15 @@ const actual =
 		if (path.startsWith("commits/")) return [[pr]];
 		if (path.startsWith("pulls/")) return pr;
 		if (path.startsWith("actions/workflows/ci.yml"))
-			return [{ workflow_runs: [run, latest] }];
+			return [
+				latest === run
+					? { total_count: 1, workflow_runs: [run] }
+					: { total_count: 2, workflow_runs: [run, latest] },
+			];
 		if (path.includes("/jobs?"))
 			return [
 				{
+					total_count: 1,
 					jobs: [
 						{
 							name: "PR Gate",
@@ -53,7 +106,7 @@ const actual =
 					],
 				},
 			];
-		return [{ workflow_runs: [] }];
+		return [{ total_count: 0, workflow_runs: [] }];
 	};
 test("a release binds the squash commit to the checks of its merged PR head", () => {
 	assert.equal(mergedPull(sha, repository, actual()).head, head);
@@ -74,6 +127,266 @@ test("a missing or failing current attempt cannot inherit a successful older CI"
 		"pending",
 	);
 });
+const latestJobsPath = "actions/runs/9/jobs?filter=latest&per_page=100";
+const gateJob = {
+	name: "PR Gate",
+	id: 11,
+	head_sha: head,
+	conclusion: "success",
+};
+
+function candidateApi({ jobs, readSuite, selected = nativeRun }) {
+	return (path, options) => {
+		if (path.startsWith("actions/workflows/ci.yml")) {
+			return [{ total_count: 1, workflow_runs: [selected] }];
+		}
+		if (path === latestJobsPath) {
+			assert.deepEqual(options, ["--paginate", "--slurp"]);
+			return jobs();
+		}
+		if (path === "graphql") {
+			assert(options.includes("id=suite-node"));
+			assert(readSuite, "unexpected native check lookup");
+			return { data: { node: readSuite() } };
+		}
+		return actual()(path);
+	};
+}
+
+test("a release reads the same native PR Gate when the latest jobs return 502", () => {
+	const requests = [];
+	const receipt = mergedPull(
+		sha,
+		repository,
+		candidateApi({
+			jobs: () => {
+				requests.push("jobs");
+				throw jobsError();
+			},
+			readSuite: () => {
+				requests.push("suite");
+				return nativeSuite;
+			},
+		}),
+	);
+	assert.deepEqual(receipt, nativeReceipt);
+	assert.deepEqual(requests, ["jobs", "jobs", "suite"]);
+});
+
+test("a successful retry of latest jobs preserves paginated inherited results", () => {
+	let reads = 0;
+	const selected = { ...nativeRun, run_attempt: 2 };
+	const receipt = inspectPull(
+		pr,
+		candidateApi({
+			selected,
+			jobs: () => {
+				if (++reads === 1) throw jobsError(503);
+				return [
+					{ total_count: 2, jobs: [{ ...gateJob, id: 10, name: "CI" }] },
+					{ total_count: 2, jobs: [{ ...gateJob, run_attempt: 1 }] },
+				];
+			},
+		}),
+	);
+	assert.equal(reads, 2);
+	assert.deepEqual(receipt, { ...nativeReceipt, attempt: 2 });
+});
+
+test("partial latest jobs cannot qualify or fall back to the check suite", () => {
+	assert.throws(
+		() =>
+			inspectPull(
+				pr,
+				candidateApi({
+					jobs: () => [{ total_count: 2, jobs: [gateJob] }],
+				}),
+			),
+		/Latest Actions jobs listing is incomplete/,
+	);
+});
+
+test("a truncated workflow runs listing cannot bind the release to an older run", () => {
+	assert.throws(
+		() =>
+			inspectPull(pr, (path) => {
+				assert.match(path, /^actions\/workflows\/ci.yml\/runs/);
+				return [{ total_count: 2, workflow_runs: [nativeRun] }];
+			}),
+		/Actions workflow runs listing is incomplete/,
+	);
+});
+
+test("a non-transient Jobs error never permits a retry or native fallback", () => {
+	for (const statuses of [[401], [403], [429], [502, 403]]) {
+		const remaining = [...statuses];
+		assert.throws(
+			() =>
+				inspectPull(
+					pr,
+					candidateApi({
+						jobs: () => {
+							assert(remaining.length, "unexpected retry");
+							throw jobsError(remaining.shift());
+						},
+					}),
+				),
+			new RegExp(`HTTP ${statuses.at(-1)}`),
+		);
+		assert.deepEqual(remaining, []);
+	}
+});
+
+test("the native PR Gate and its own run must both succeed", () => {
+	for (const [gate, selected] of [
+		[{ ...nativeCheck, conclusion: "FAILURE" }, nativeRun],
+		[nativeCheck, { ...nativeRun, conclusion: "failure" }],
+	]) {
+		assert.deepEqual(
+			inspectPull(
+				pr,
+				candidateApi({
+					selected,
+					jobs: () => {
+						throw jobsError(504);
+					},
+					readSuite: () => ({
+						...nativeSuite,
+						checkRuns: { ...nativeSuite.checkRuns, nodes: [gate] },
+					}),
+				}),
+			),
+			{ ...nativeReceipt, state: "failure" },
+		);
+	}
+});
+
+test("unavailable or mismatched native evidence cannot replace Jobs metadata", () => {
+	const checks = nativeSuite.checkRuns;
+	const workflowRun = nativeSuite.workflowRun;
+	for (const [label, suite] of [
+		["unavailable suite", null],
+		["another suite", { ...nativeSuite, databaseId: 20 }],
+		["another app", { ...nativeSuite, app: { databaseId: 20 } }],
+		["another SHA", { ...nativeSuite, commit: { oid: sha } }],
+		[
+			"another repository",
+			{ ...nativeSuite, repository: { nameWithOwner: "other/repo" } },
+		],
+		...Object.entries({
+			databaseId: 24,
+			runAttempt: 2,
+			event: "push",
+			file: { path: ".github/workflows/other.yml" },
+			workflow: { databaseId: 22 },
+		}).map(([key, value]) => [
+			key,
+			{ ...nativeSuite, workflowRun: { ...workflowRun, [key]: value } },
+		]),
+		[
+			"missing PR Gate",
+			{ ...nativeSuite, checkRuns: { ...checks, totalCount: 0, nodes: [] } },
+		],
+		[
+			"partial latest checks",
+			{
+				...nativeSuite,
+				checkRuns: { ...checks, pageInfo: { hasNextPage: true } },
+			},
+		],
+		[
+			"inconsistent count",
+			{ ...nativeSuite, checkRuns: { ...checks, totalCount: 2 } },
+		],
+		...Object.entries({
+			name: "CI",
+			detailsUrl: "https://github.com/other/repo/actions/runs/1/job/11",
+			repository: { nameWithOwner: "other/repo" },
+			status: "IN_PROGRESS",
+			conclusion: null,
+		}).map(([key, value]) => [
+			key,
+			{
+				...nativeSuite,
+				checkRuns: { ...checks, nodes: [{ ...nativeCheck, [key]: value }] },
+			},
+		]),
+	]) {
+		assert.throws(
+			() =>
+				inspectPull(
+					pr,
+					candidateApi({
+						jobs: () => {
+							throw jobsError();
+						},
+						readSuite: () => suite,
+					}),
+				),
+			/Native PR Gate.*bound Actions run|Latest native PR Gate listing/,
+			label,
+		);
+	}
+});
+
+test("historical CI preserves explicit waivers and waits when ci:skip was removed", () => {
+	const waivedCi = {
+		...gateJob,
+		name: "CI",
+		steps: [{ name: "Report CI waiver", conclusion: "success" }],
+	};
+	const workload = {
+		...gateJob,
+		id: 12,
+		name: "Workload kind",
+		conclusion: "skipped",
+	};
+	const historical = (ci) => (path) => {
+		for (const [file, event, name, id] of [
+			["ci.yml", "pull_request", "CI", 9],
+			["pr-gates.yml", "pull_request_target", "Issue Gate", 10],
+			["secret-scan.yml", "pull_request", "gitleaks", 11],
+		]) {
+			if (path.startsWith(`actions/workflows/${file}/runs?`))
+				return [
+					{
+						total_count: 1,
+						workflow_runs: [
+							{ ...run, path: `.github/workflows/${file}`, event, id },
+						],
+					},
+				];
+			if (path === `actions/runs/${id}/jobs?filter=latest&per_page=100`)
+				return id === 9
+					? [{ total_count: 2, jobs: [ci, workload] }]
+					: [{ total_count: 1, jobs: [{ ...gateJob, name }] }];
+		}
+		assert.fail(`unexpected API request: ${path}`);
+	};
+	assert.equal(
+		inspectPull({ ...pr, labels: [{ name: "ci:skip" }] }, historical(waivedCi))
+			.state,
+		"success",
+	);
+	const removed = inspectPull(pr, historical(waivedCi));
+	assert.equal(removed.state, "pending");
+	assert.equal(removed.rows[0].detail, "waiver removed, waiting for normal CI");
+	assert.throws(
+		() => inspectPull(pr, historical({ ...waivedCi, steps: undefined })),
+		/waiver steps are unavailable/,
+	);
+	assert.equal(
+		inspectPull(
+			pr,
+			historical({
+				...waivedCi,
+				steps: [{ name: "Report CI waiver", conclusion: "skipped" }],
+			}),
+		).state,
+		"success",
+	);
+});
+
 test("a successful Daily for another SHA, workflow or repository cannot qualify", () => {
 	const daily = {
 		...run,
