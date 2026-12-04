@@ -91,8 +91,9 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - 全局：GitHub 凭证失效或配额用尽，磁盘剩余不足 50 GiB。
 
 发现按 `owners.json` 中 Issue 的负责主会话写成通知；负责会话 24 小时以上没有活动、已归档或找不到，以及没有负责会话的
-事项，合成一条消息经 `--notify` 命令发给人，消息从 stdin 传入。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
-消失后再出现时重新送达。最近一次结果写在本地状态目录的 `patrol/last.json`。
+事项，合成一条消息经 `--notify` 命令发给人，消息从 stdin 传入。会话按 rollout 文件名中的线程 ID 识别，续写分段
+（`<线程 ID>_<分段 ID>.jsonl`）和压缩的 `.jsonl.zst` 都算，活动时间取其中最近的修改时间。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
+消失后再出现时重新送达；GitHub 仍在计算可合并状态（`UNKNOWN`）的 PR 本轮跳过，已送达记录保留。最近一次结果写在本地状态目录的 `patrol/last.json`。
 
 巡检每 15 分钟由 macOS launchd 运行一次。脚本本身不需要模型；Codex Desktop 的 cron automation 只支持按小时或按周
 的周期，15 分钟只能用挂在某个会话上的 heartbeat，而且要求 Desktop 保持打开。在用户级 `~/Library/LaunchAgents/` 放一个
