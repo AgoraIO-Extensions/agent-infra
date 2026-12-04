@@ -13,8 +13,9 @@ Agent 文件里的 `sandbox_mode` 在用户全局为 full-access 时不阻止写
 主仓库根目录加载项目级 hooks，不读取 worktree 中的副本（2026-12-02 实测），所以规则代码放在仓库
 `scripts/dev-agents/`，由用户级 hooks 文件指向最新 main 的 checkout 调用，登记方式见
 [开发 Harness](../agents/development-harness.md#codex-hooks)。
-部署写操作只允许发布 Agent 执行，这一条对主会话同样生效；评审 Agent 只用
-`gh pr merge --auto --squash --match-head-commit` 登记 GitHub 原生 auto-merge。
+部署写操作只允许发布 Agent 执行，这一条对主会话同样生效。合入命令只允许评审 Agent 执行，
+撤销已有 auto-merge 允许主会话和评审 Agent 执行。执行顺序与命令见
+[工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
 
 按命令匹配的 hook 只能防止误操作，刻意改写的等价命令可以绕过它（实测中被拒绝的 `rm -f` 被模型
 改写为脚本完成）。生产与预览的真正保护仍是 GitHub Environment、分支保护与集群 RBAC；hook 不能

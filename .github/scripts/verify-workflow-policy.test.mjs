@@ -162,14 +162,10 @@ test("rejects an untrusted PR checkout in PR Gates", async () => {
   );
 });
 
-test("defines the minimal native auto-merge enrollment workflow", async () => {
+test("defines the minimal native auto-merge cancellation workflow", async () => {
   const workflows = await actualWorkflows();
   const workflow = workflows["auto-merge.yml"];
-  assert.deepEqual(workflow.on.pull_request_target.types, [
-    "opened",
-    "reopened",
-    "ready_for_review",
-  ]);
+  assert.deepEqual(workflow.on.pull_request_target.types, ["synchronize"]);
   assert.deepEqual(workflow.on.pull_request_review.types, [
     "submitted",
     "edited",
@@ -184,36 +180,36 @@ test("defines the minimal native auto-merge enrollment workflow", async () => {
     group: "auto-merge-${{ github.event.pull_request.number }}",
     "cancel-in-progress": true,
   });
-  assert.deepEqual(workflow.jobs.enroll.permissions, {
+  assert.deepEqual(workflow.jobs.cancel.permissions, {
     contents: "read",
   });
-  const enrollment = workflow.jobs.enroll.steps.find(
-    (step) => step.name === "Enable native Squash auto-merge",
+  const cancellation = workflow.jobs.cancel.steps.find(
+    (step) => step.name === "Cancel native auto-merge",
   );
-  assert.equal(enrollment.env.GITHUB_TOKEN, "${{ secrets.GH_TOKEN }}");
-  assert.match(workflow.jobs.enroll.if, /head\.repo\.full_name/);
-  assert.match(workflow.jobs.enroll.if, /repository\.default_branch/);
+  assert.equal(cancellation.env.GITHUB_TOKEN, "${{ secrets.GH_TOKEN }}");
+  assert.match(workflow.jobs.cancel.if, /head\.repo\.full_name/);
+  assert.match(workflow.jobs.cancel.if, /repository\.default_branch/);
 });
 
-test("allows the organization token only in auto-merge enrollment", async () => {
+test("allows the organization token only in auto-merge cancellation", async () => {
   const workflows = await actualWorkflows();
-  const setup = workflows["auto-merge.yml"].jobs.enroll.steps.find(
+  const setup = workflows["auto-merge.yml"].jobs.cancel.steps.find(
     (step) => step.name === "Set up Node.js",
   );
   setup.env = { GH_TOKEN: "${{ secrets.GH_TOKEN }}" };
   assert.ok(
     validateWorkflowDocuments(workflows).some((error) =>
-      error.includes("fixed Auto-merge Enrollment step"),
+      error.includes("fixed Auto-merge Protection step"),
     ),
   );
 });
 
-test("rejects the default workflow token for auto-merge enrollment", async () => {
+test("rejects the default workflow token for auto-merge cancellation", async () => {
   const workflows = await actualWorkflows();
-  const enrollment = workflows["auto-merge.yml"].jobs.enroll.steps.find(
-    (step) => step.name === "Enable native Squash auto-merge",
+  const cancellation = workflows["auto-merge.yml"].jobs.cancel.steps.find(
+    (step) => step.name === "Cancel native auto-merge",
   );
-  enrollment.env.GITHUB_TOKEN = "${{ github.token }}";
+  cancellation.env.GITHUB_TOKEN = "${{ github.token }}";
   assert.ok(
     validateWorkflowDocuments(workflows).some((error) =>
       error.includes("must use the fixed repository Secret"),
@@ -223,7 +219,7 @@ test("rejects the default workflow token for auto-merge enrollment", async () =>
 
 test("rejects PR-head execution in every pull-request-target workflow", async () => {
   const workflows = await actualWorkflows();
-  const checkout = workflows["auto-merge.yml"].jobs.enroll.steps.find((step) =>
+  const checkout = workflows["auto-merge.yml"].jobs.cancel.steps.find((step) =>
     step.uses?.startsWith("actions/checkout@"),
   );
   checkout.with.ref = "${{ github.event.pull_request.head.sha }}";
@@ -236,23 +232,25 @@ test("rejects PR-head execution in every pull-request-target workflow", async ()
 
 test("rejects expanded auto-merge permissions", async () => {
   const workflows = await actualWorkflows();
-  workflows["auto-merge.yml"].jobs.enroll.permissions.checks = "write";
+  workflows["auto-merge.yml"].jobs.cancel.permissions.checks = "write";
   assert.ok(
     validateWorkflowDocuments(workflows).some((error) =>
-      error.includes("Auto-merge Enrollment permissions"),
+      error.includes("Auto-merge Protection permissions"),
     ),
   );
 });
 
-test("rejects direct merge or administrative bypass commands", async () => {
-  const workflows = await actualWorkflows();
-  const run = workflows["auto-merge.yml"].jobs.enroll.steps.find((step) => step.run);
-  run.run = "gh pr merge --admin";
-  assert.ok(
-    validateWorkflowDocuments(workflows).some((error) =>
-      error.includes("must only enroll native auto-merge"),
-    ),
-  );
+test("rejects auto-merge enrollment and administrative bypass commands", async () => {
+  for (const command of ["gh pr merge --admin", "gh pr merge --auto", "gh api graphql -f query=enablePullRequestAutoMerge"]) {
+    const workflows = await actualWorkflows();
+    const run = workflows["auto-merge.yml"].jobs.cancel.steps.find((step) => step.run);
+    run.run = command;
+    assert.ok(
+      validateWorkflowDocuments(workflows).some((error) =>
+        error.includes("must only cancel native auto-merge"),
+      ),
+    );
+  }
 });
 
 test("main image publication rejects business images, ambiguous tags and invalid setup-node pins", async () => {
@@ -549,7 +547,7 @@ test("CI runner image builds only main on a hosted runner without Secrets", asyn
 });
 
 test("privileged pull_request_target jobs never run on the shared ECI pool", async () => {
-  for (const [name, job] of [["pr-gate-refresh.yml", "refresh"], ["ci-waiver.yml", "rerun"], ["pr-gates.yml", "issue"], ["auto-merge.yml", "enroll"]]) {
+  for (const [name, job] of [["pr-gate-refresh.yml", "refresh"], ["ci-waiver.yml", "rerun"], ["pr-gates.yml", "issue"], ["auto-merge.yml", "cancel"]]) {
     const workflows = await actualWorkflows();
     workflows[name].jobs[job]["runs-on"] = "ack-eci";
     assert(validateWorkflowDocuments(workflows).some((error) => error === `${name}/${job}: pull_request_target jobs must run on GitHub-hosted ubuntu-24.04`), name);
