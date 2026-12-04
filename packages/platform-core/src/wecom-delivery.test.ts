@@ -759,11 +759,14 @@ it.each([
 		"function_call",
 		"function_calls",
 		"toolcall",
-	].map((tag) => [
-		`completed ${tag}`,
-		`前文<ns:${tag} role="sample">工具样本${crossingReasoning}</ns:${tag}>后文`,
-		"前文后文",
-	]),
+	].map(
+		(tag) =>
+			[
+				`completed ${tag}`,
+				`前文<ns:${tag} role="sample">工具样本${crossingReasoning}</ns:${tag}>后文`,
+				"前文后文",
+			] as const,
+	),
 	[
 		"completed named function",
 		`前文. <function name="sample">工具样本${crossingReasoning}</function>后文`,
