@@ -19,18 +19,31 @@ const state = {
 };
 const uid = "aaaaaaaa-1111-2222-3333-444444444444";
 const templates = ["codex", "claude", "opencode", "pi"];
+const ownerCredential = `papi_${"a".repeat(43)}`;
+
+function taskInput(recheck) {
+	return {
+		owner: ownerCredential,
+		agents: Object.fromEntries(
+			templates.map((id) => [
+				id,
+				{ agentId: `agent-${id}`, submitAs: "owner" },
+			]),
+		),
+		...(recheck && { recheck }),
+	};
+}
 
 function fixture(t, store = new Map(), selected = "p1") {
-	const namespace = "agent-infra-preview-" + selected;
+	const namespace = `agent-infra-preview-${selected}`;
 	const work = mkdtempSync(join(tmpdir(), "accept-p1-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const env = { GITHUB_RUN_ID: "91", GITHUB_RUN_ATTEMPT: "1" };
 	const dir = join(work, ".secrets", selected, "material");
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(
-		join(dir, "task-acceptance.json"),
-		JSON.stringify({ owner: "private-input" }),
-	);
+	const setTask = (input) =>
+		writeFileSync(join(dir, "task-acceptance.json"), JSON.stringify(input));
+	setTask(taskInput());
 	const environment = join(work, "environments", selected);
 	mkdirSync(environment, { recursive: true });
 	const origin = `https://${selected}.example.test`;
@@ -93,7 +106,7 @@ function fixture(t, store = new Map(), selected = "p1") {
 			const evidence = join(
 				work,
 				"state/acceptance",
-				selected + "-task-original",
+				`${selected}-task-original`,
 			);
 			mkdirSync(evidence, { recursive: true });
 			const receipt = {
@@ -133,7 +146,7 @@ function fixture(t, store = new Map(), selected = "p1") {
 		restorePreviewMaterial: () => ({ identity: { uid } }),
 		installedPreviewRelease: () => {},
 	};
-	return { ctx, io, calls, store };
+	return { ctx, io, calls, store, setTask };
 }
 
 test("p1 accept seals the original run and a retry reads the same Tasks", (t) => {
@@ -142,7 +155,8 @@ test("p1 accept seals the original run and a retry reads the same Tasks", (t) =>
 	assert.equal(passed.outcome.passed, true);
 	assert.equal(passed.outcome.subjectCount, 1);
 	assert.equal(passed.outcome.passedTemplateCount, 4);
-	assert.doesNotMatch(JSON.stringify(passed), /private-input|opaque-task/);
+	assert(!JSON.stringify(passed).includes(ownerCredential));
+	assert(!JSON.stringify(passed).includes("opaque-task"));
 	const sealed = fresh.store.get("preview-accept-91-1");
 	assert.equal(sealed.immutable, true);
 	assert.equal(sealed.metadata.ownerReferences[0].uid, uid);
@@ -201,16 +215,11 @@ test("a retried run keeps its first selection across private configuration chang
 	const other = { run: "82", attempt: "2" };
 	for (const firstRecheck of [true, false]) {
 		const first = fixture(t);
-		const setRecheck = (f, value) =>
-			writeFileSync(
-				join(f.ctx.work, ".secrets/p1/material/task-acceptance.json"),
-				JSON.stringify({ owner: "input", recheck: value }),
-			);
-		if (firstRecheck) setRecheck(first, other);
+		if (firstRecheck) first.setTask(taskInput(other));
 		acceptPreview(first.ctx, first.io);
 		const retry = fixture(t, first.store);
 		retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
-		if (!firstRecheck) setRecheck(retry, other);
+		if (!firstRecheck) retry.setTask(taskInput(other));
 		acceptPreview(retry.ctx, retry.io);
 		assert.deepEqual(
 			retry.calls[0].recheck,
@@ -287,3 +296,58 @@ for (const missing of ["certificate.json", "oidc-acceptance.json"]) {
 		assert.equal(f.calls.length, 0);
 	});
 }
+
+for (const selected of ["p1", "p5"]) {
+	test(`${selected} validates fresh Task material before any claim, evidence or Task command`, (t) => {
+		const missingAgent = taskInput();
+		delete missingAgent.agents.pi;
+		const otherSubmitter = taskInput();
+		otherSubmitter.agents.pi.submitAs = "other";
+		const missingOwner = taskInput();
+		delete missingOwner.owner;
+		for (const invalid of [{}, missingOwner, missingAgent, otherSubmitter]) {
+			const f = fixture(t, new Map(), selected);
+			f.setTask(invalid);
+			assert.throws(
+				() => acceptPreview(f.ctx, f.io),
+				/PREVIEW_ACCEPT_INPUT_REQUIRED/,
+			);
+			assert.equal(f.store.size, 0);
+			assert.equal(f.calls.length, 0);
+
+			const retry = fixture(t, f.store, selected);
+			retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+			acceptPreview(retry.ctx, retry.io);
+			assert.equal(retry.calls[0].recheck, undefined);
+			assert.equal(retry.store.get("preview-accept-91-2").immutable, true);
+		}
+	});
+}
+
+test("explicit and claimed rechecks preserve a historical other submitter without pending evidence", (t) => {
+	const first = fixture(t, new Map(), "p5");
+	const original = { run: "82", attempt: "2" };
+	const input = taskInput(original);
+	input.agents.pi.submitAs = "other";
+	first.setTask(input);
+	acceptPreview(first.ctx, first.io);
+	assert.deepEqual(first.calls, [input]);
+	assert.deepEqual([...first.store.keys()], ["preview-accept-91-started"]);
+	assert.equal(
+		first.ctx.env.AGENT_INFRA_PREVIEW_ADMISSION_CHECKPOINT,
+		undefined,
+	);
+
+	for (const recheck of [undefined, { run: "83", attempt: "3" }]) {
+		const retry = fixture(t, first.store, "p5");
+		retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+		retry.setTask({ ...input, recheck });
+		acceptPreview(retry.ctx, retry.io);
+		assert.deepEqual(retry.calls, [input]);
+		assert.deepEqual([...retry.store.keys()], ["preview-accept-91-started"]);
+		assert.equal(
+			retry.ctx.env.AGENT_INFRA_PREVIEW_ADMISSION_CHECKPOINT,
+			undefined,
+		);
+	}
+});

@@ -8,7 +8,7 @@ import { previewImagePullContext, readPreviewInput } from "./preview-render-valu
 import { previewSlot } from "./preview-slot.ts";
 import { hostedWriter } from "./preview-slot-writer.ts";
 import {
-	acceptanceRunKey, previewNewAgent, previewOidcEvidence, previewOriginalTaskHandles, previewTaskCheckpoint, previewTaskTemplates,
+	acceptanceRunKey, parsePreviewTaskInput, previewNewAgent, previewOidcEvidence, previewOriginalTaskHandles, previewTaskCheckpoint, previewTaskTemplates,
 } from "./preview-task-evidence.ts";
 import { runTaskJourney, safeId, sha256 } from "./preview-task-journey.ts";
 import { acceptanceAgentBinding, provisionAcceptanceAgents } from "./task-acceptance-provision.ts";
@@ -74,25 +74,16 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 		const { origin, ownerId, oidcReceiptSha256, issuerSha256 } = previewOidcEvidence(selected, live, attestation, certificate);
 		receipt.oidcReceiptSha256 = oidcReceiptSha256;
 		const record = { ...binding, oidcReceiptSha256, issuerSha256 };
-		const input = await privateJson(inputFile);
-		const recheck = input?.recheck;
-		const previewCreate = input?.previewCreate;
-		assert(input && !input.application && !Object.hasOwn(input, "previewSample") && input.agents &&
-			typeof input.owner === "string" && /^papi_[A-Za-z0-9_-]{43}$/u.test(input.owner) &&
-			(!recheck || [recheck.run, recheck.attempt].every(value => typeof value === "string" && /^[1-9][0-9]{0,19}$/u.test(value))) &&
-			(!previewCreate || previewTaskTemplates.includes(previewCreate.template) && previewCreate.body &&
-				typeof previewCreate.key === "string" && /^accept-[a-f0-9]{32}$/u.test(previewCreate.key)), invalid);
-		const options = { origin, credential: input.owner, ownerId, signal: controller.signal };
+		const { owner, recheck, previewCreate, checks } = parsePreviewTaskInput(await privateJson(inputFile), invalid);
+		const options = { origin, credential: owner, ownerId, signal: controller.signal };
 		const readback = taskAcceptanceReadback(options);
 		assert(await readback.verifyOwner() === true, invalid);
-		const checks = previewTaskTemplates.map(template => ({ id: template as string, template, agent: input.agents[template] }));
 		if (previewCreate) {
-			const template = previewCreate.template as typeof previewTaskTemplates[number];
+			const { template } = previewCreate;
 			const { agentId } = acceptanceAgentBinding({ templateId: template, principalId: ownerId, previewRunKey: previewCreate.key });
+			assert(safeId(agentId) && !checks.some(check => check.agent.agentId === agentId), invalid);
 			checks.push({ id: previewNewAgent, template, agent: { agentId, submitAs: "owner" } });
 		}
-		assert(checks.every(({ agent }) => safeId(agent?.agentId) && (agent.submitAs === "owner" || (recheck && agent.submitAs === "other"))) &&
-			new Set(checks.map(({ agent }) => agent.agentId)).size === checks.length, invalid);
 		const refs = Object.fromEntries(previewTaskTemplates.map(template => [template, reference("agent-runtime-" + template)]));
 		assert(Object.values(refs).every(pin => live.imageCaches?.images?.includes(pin)), invalid);
 		const agents = Object.fromEntries(checks.map(check => [check.id, { ...check.agent, template: check.template }]));
@@ -110,7 +101,7 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 			if (agent.submitAs !== "owner") { results[id] = { passed: false, stage: "original-task-owned-by-other" }; continue; }
 			try {
 				checkState();
-				if (id === previewNewAgent && !prior) {
+				if (id === previewNewAgent && previewCreate && !prior) {
 					const provisioned = await provisionAcceptanceAgents({ ...options, bodies: { [template]: previewCreate.body }, inputFile, previewRunKey: previewCreate.key });
 					const selector = "agent-infra.agora.io/agent=agent-" + sha256(agent.agentId).slice(0, 32);
 					if (provisioned[template] !== agent.agentId || !agentTemplateImageMatches(podItems(selector), agent.agentId, refs[template]!)) {
@@ -125,7 +116,7 @@ export async function runPreviewTaskAcceptance(laneRoot: string, env: NodeJS.Pro
 				let observedSubject = false;
 				let verifyControl: (() => Promise<boolean>) | undefined;
 				const result = await runTaskJourney({
-					origin, agentId: agent.agentId, owner: input.owner, key: key + "-" + id, priorTask: prior?.[id],
+					origin, agentId: agent.agentId, owner, key: key + "-" + id, priorTask: prior?.[id],
 					signal: controller.signal,
 					retainAdmission: checkpoint && ((task, proof) => {
 						try { checkpoint(id, task, id === previewNewAgent ? { ...proof, template } : proof); }

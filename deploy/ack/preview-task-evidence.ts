@@ -12,6 +12,29 @@ type Binding = Job & {
 	slot: PreviewSlot; namespace: string; revision: number; sourceSha: string; version: null; oidcReceiptSha256: string; issuerSha256: string;
 };
 type Samples = Record<string, { agentId: string; submitAs: string; template?: string }>;
+type Template = typeof previewTaskTemplates[number];
+type TaskInput = {
+	owner?: string;
+	agents?: Samples;
+	recheck?: Job;
+	previewCreate?: { template: Template; body: unknown; key: string };
+	application?: unknown;
+};
+
+export function parsePreviewTaskInput(value: unknown, invalid: string) {
+	assert(value && typeof value === "object" && !Array.isArray(value), invalid);
+	const { owner, agents, recheck, previewCreate, application } = value as TaskInput;
+	assert(!application && !Object.hasOwn(value, "previewSample") && agents &&
+		typeof owner === "string" && /^papi_[A-Za-z0-9_-]{43}$/u.test(owner) &&
+		(recheck == null || [recheck.run, recheck.attempt].every(part => typeof part === "string" && /^[1-9][0-9]{0,19}$/u.test(part))) &&
+		(!previewCreate || previewTaskTemplates.includes(previewCreate.template) && previewCreate.body &&
+			typeof previewCreate.key === "string" && /^accept-[a-f0-9]{32}$/u.test(previewCreate.key)), invalid);
+	const checks = previewTaskTemplates.map(template => ({ id: template as string, template, agent: agents[template]! }));
+	assert(checks.every(({ agent }) => safeId(agent?.agentId) && (agent.submitAs === "owner" || (recheck && agent.submitAs === "other"))) &&
+		new Set(checks.map(({ agent }) => agent.agentId)).size === checks.length, invalid);
+	return { owner, recheck, previewCreate, checks };
+}
+
 type Client = (args: string[], input?: string) => string;
 
 export const acceptanceRunKey = (run: string, attempt: string, revision: number, sourceSha: string) =>
