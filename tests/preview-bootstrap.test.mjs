@@ -12,11 +12,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
 import {
 	bootstrapPreviewInstallation,
 	prepareReplacementNamespace,
 } from "../deploy/ack/preview-bootstrap.ts";
+import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
 
 function fixture(t, id) {
 	const work = mkdtempSync(join(tmpdir(), "preview-bootstrap-"));
@@ -357,7 +357,9 @@ test("a completed replacement creates only its new empty namespace and recovers 
 		delete next.metadata.annotations[mark + "p2-replacement"];
 		assert.deepEqual(next, backup);
 		backup.metadata.annotations[mark + "p2-replacement"] = annotation;
-		backup.metadata.resourceVersion = "6";
+		backup.metadata.resourceVersion = String(
+			Number(backup.metadata.resourceVersion) + 1,
+		);
 		writeFileSync(backupPath, JSON.stringify(backup));
 		return "secret/p2-certificate-backup";
 	});
@@ -387,6 +389,13 @@ test("a completed replacement creates only its new empty namespace and recovers 
 		namespaceUid: f.uid,
 		sourceSha: replacement.sourceSha,
 	});
+	reserve.bindSuccessor(replacement, result.namespaceUid);
+	const bound = { ...replacement, newUid: f.uid };
+	assert.deepEqual(reserve.read(), bound);
+	assert.throws(
+		() => reserve.bindSuccessor(bound, "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+		/PREVIEW_REPLACE_TARGET_CHANGED/,
+	);
 	assert.deepEqual(create({ ...f.env, GITHUB_RUN_ATTEMPT: "2" }), result);
 	assert.throws(
 		() => create({ ...f.env, GITHUB_RUN_ID: "20" }),

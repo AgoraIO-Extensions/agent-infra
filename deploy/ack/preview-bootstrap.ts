@@ -139,7 +139,7 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let live = read();
 	if (!live) {
-		assert(!installed.namespaceUid, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+		assert(!installed.namespaceUid && !replacement?.newUid, "PREVIEW_NAMESPACE_PREPARE_INVALID");
 		live = createNamespace(installed, writer, branchHash, kube, sourceSha, replacement);
 	}
 	const current = read();
@@ -152,7 +152,7 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 		current.annotations?.[key + selected + "-created-branch-sha256"] === branchHash &&
 		current.annotations[key + selected + "-prepared-source"] === sourceSha &&
 		current.annotations[key + selected + "-previous-uid"] === (replacement?.oldUid ?? "") &&
-		(!replacement || (current.uid !== replacement.oldUid && current.annotations[key + selected + "-created-attempt"]?.startsWith(writer.runId + "/"))), "PREVIEW_NAMESPACE_PREPARE_INVALID");
+		(!replacement || (current.uid !== replacement.oldUid && (!replacement.newUid || current.uid === replacement.newUid) && current.annotations[key + selected + "-created-attempt"]?.startsWith(writer.runId + "/"))), "PREVIEW_NAMESPACE_PREPARE_INVALID");
 	return { slot: selected, state: replacement ? "replacement-prepared" as const : "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
 }
 

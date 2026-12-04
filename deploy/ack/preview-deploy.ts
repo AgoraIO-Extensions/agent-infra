@@ -237,7 +237,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 		const prepareReplacement = (claim: PreviewReplacement) => {
 			assert(inputs.command === "deploy" && inputs.replace && claim.runId === writer.runId && claim.sourceSha === inputs.sourceSha &&
 				claim.branchSha256 === branchHash(inputs.branch), "PREVIEW_REPLACE_TARGET_CHANGED");
-			Object.assign(result, prepareReplacementNamespace(slot, env, kube, claim, inputs.branch), { passed: true });
+			const prepared = prepareReplacementNamespace(slot, env, kube, claim, inputs.branch);
+			record.bindSuccessor(claim, prepared.namespaceUid);
+			Object.assign(result, prepared, { passed: true });
 		};
 		let resumePreparation: PreviewReplacement | undefined;
 		let continuedUid: string | undefined;
@@ -261,7 +263,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				(inputs.replace && live.annotations[annotation("created-branch-sha256")] !== branchHash(inputs.branch))) return;
 			const [creatorRun, creatorAttempt] = (live.annotations[annotation("created-attempt")] ?? "").split("/");
 			const creator = previewRun(creatorRun, creatorAttempt);
-			assert(!inputs.replace && claimed && claimed.oldUid === live.annotations[annotation("previous-uid")] && claimed.runId === creator.runId &&
+			assert(!inputs.replace && claimed && claimed.newUid === live.uid && claimed.oldUid === live.annotations[annotation("previous-uid")] && claimed.runId === creator.runId &&
 				claimed.sourceSha === inputs.sourceSha && claimed.branchSha256 === branchHash(inputs.branch) &&
 				live.annotations[annotation("prepared-source")] === inputs.sourceSha &&
 				claimed.installationId === live.labels["agent-infra.agora.io/bootstrap-id"] &&
@@ -285,7 +287,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			}
 			if (inputs.replace && claimed?.runId === writer.runId && (!live || (live.uid !== claimed.oldUid && predecessor === claimed.oldUid))) {
 				assert(Number(claimed.attempt) <= Number(writer.attempt) && claimed.sourceSha === inputs.sourceSha &&
-					claimed.branchSha256 === branchHash(inputs.branch), "PREVIEW_REPLACE_TARGET_CHANGED");
+					claimed.branchSha256 === branchHash(inputs.branch) && (!claimed.newUid || live?.uid === claimed.newUid), "PREVIEW_REPLACE_TARGET_CHANGED");
 				if (!live) checkEvidence(claimed.oldUid);
 				resumePreparation = claimed;
 			} else {

@@ -1630,6 +1630,11 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		assert.equal(prepared.status, 0, prepared.stderr);
 		assert.equal(JSON.parse(prepared.stdout).state, "replacement-prepared");
 		assert.equal(JSON.parse(prepared.stdout).namespaceUid, newUid);
+		assert.equal(
+			JSON.parse(current().backup.metadata.annotations[mark + "p2-replacement"])
+				.newUid,
+			newUid,
+		);
 		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
 		assert.deepEqual(current().business, []);
 		assert.equal(
@@ -1655,10 +1660,29 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		writeEvidence(newUid);
 		const nextCommit = f.commit();
 		assert.notEqual(nextCommit, firstCommit);
-		const wrongSource = run("44", nextCommit, false, "1", "b".repeat(40));
+		const successor = current();
+		const laterUid = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+		writeFileSync(
+			state,
+			JSON.stringify({
+				...successor,
+				live: { metadata: { ...successor.live.metadata, uid: laterUid } },
+			}),
+		);
+		writeEvidence(laterUid);
+		const displacedCommit = f.commit();
+		assert.match(
+			run("44", displacedCommit, false).stderr,
+			/PREVIEW_REPLACE_TARGET_CHANGED/,
+		);
+		assert.deepEqual(current().business, []);
+		writeFileSync(state, JSON.stringify(successor));
+		writeEvidence(newUid);
+		const restoredCommit = f.commit();
+		const wrongSource = run("45", restoredCommit, false, "1", "b".repeat(40));
 		assert.match(wrongSource.stderr, /PREVIEW_REPLACE_TARGET_CHANGED/);
 		assert.deepEqual(current().business, []);
-		const continued = run("45", nextCommit, false);
+		const continued = run("46", restoredCommit, false);
 		assert.equal(continued.status, 0, continued.stderr);
 		assert.equal(JSON.parse(continued.stdout).revision, 1);
 		assert.deepEqual(current().business, [newUid]);
