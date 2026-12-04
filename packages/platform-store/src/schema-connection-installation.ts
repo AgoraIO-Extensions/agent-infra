@@ -5,6 +5,7 @@ import type {
 import { sql } from "drizzle-orm";
 import {
 	bigint,
+	boolean,
 	check,
 	foreignKey,
 	index,
@@ -251,6 +252,38 @@ export const connectionManualInstallations = platformSchema.table(
 );
 
 /** §13.5.7 authenticated lifecycle supplement, separate from Worker command history. */
+export const connectionHistoricalRevocationTrust = platformSchema.table(
+	"connection_historical_revocation_trust",
+	{
+		id: text("id").primaryKey(),
+		scope: jsonb("scope").notNull(),
+		kind: text("kind").notNull(),
+		value: text("value").notNull(),
+		keyThumbprint: text("key_thumbprint"),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.defaultNow()
+			.notNull(),
+	},
+	(table) => [
+		uniqueIndex("connection_historical_revocation_trust_scope_unique").on(
+			table.scope,
+			table.kind,
+			table.value,
+		),
+		uniqueIndex("connection_historical_revocation_trust_key_unique").on(
+			table.scope,
+			table.keyThumbprint,
+		),
+		check(
+			"connection_historical_revocation_trust_kind",
+			sql`(
+			(${table.kind}='approved_key' and ${table.keyThumbprint} ~ '^[0-9a-f]{64}$')
+			or (${table.kind} in ('kid', 'reference') and ${table.keyThumbprint} is null)
+		) is true`,
+		),
+	],
+);
+
 export const connectionHistoricalRevocationReceipts = platformSchema.table(
 	"connection_historical_revocation_receipts",
 	{
@@ -260,6 +293,10 @@ export const connectionHistoricalRevocationReceipts = platformSchema.table(
 		target: jsonb("target").notNull(),
 		evidence: jsonb("evidence").notNull(),
 		administratorId: text("administrator_id").notNull(),
+		supersedesId: text("supersedes_id"),
+		closedDuringArchive: boolean("closed_during_archive")
+			.default(false)
+			.notNull(),
 		createdAt: timestamp("created_at", { withTimezone: true })
 			.defaultNow()
 			.notNull(),
@@ -275,7 +312,15 @@ export const connectionHistoricalRevocationReceipts = platformSchema.table(
 			columns: [table.commandId],
 			foreignColumns: [connectionInstallationCommands.id],
 		}),
-		uniqueIndex("connection_historical_revocation_install_unique").on(
+		foreignKey({
+			name: "connection_historical_revocation_supersedes_fk",
+			columns: [table.supersedesId],
+			foreignColumns: [table.id],
+		}),
+		uniqueIndex("connection_historical_revocation_supersedes_unique").on(
+			table.supersedesId,
+		),
+		index("connection_historical_revocation_install_idx").on(
 			table.authorizationId,
 		),
 		uniqueIndex("connection_historical_revocation_source_unique").on(

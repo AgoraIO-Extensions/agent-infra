@@ -1,5 +1,9 @@
 import { OpaqueIdV1Schema } from "@agent-infra/contracts";
-import { ConnectionManualInstallationReadResponseV1Schema } from "@agent-infra/contracts/runtime";
+import {
+	ConnectionHistoricalRevocationDistrustV1Schema,
+	ConnectionHistoricalRevocationSelectorV1Schema,
+	ConnectionManualInstallationReadResponseV1Schema,
+} from "@agent-infra/contracts/runtime";
 import type {
 	ConnectionPrincipalPinAdministrationUseCaseV1,
 	ConnectionPrincipalPinOperatorV1,
@@ -103,6 +107,45 @@ export function registerConnectionPrincipalPinRoutesV1(
 		return parsed.data;
 	}
 
+	app.get(
+		"/internal/platform/v1/connection-manual-installations/:authorizationId/revocation-selector",
+		(context) =>
+			handle(context, async (operator, metadata) => {
+				const id = OpaqueIdV1Schema.safeParse(
+					context.req.param("authorizationId"),
+				);
+				if (!id.success || new URL(context.req.url).search)
+					throw new HttpProtocolError("INVALID_REQUEST", metadata.traceId);
+				const selector = await dependencies.pins.readRevocationSelector({
+					operator,
+					...metadata,
+					authorizationId: id.data,
+				});
+				return {
+					schemaVersion: 1 as const,
+					selector:
+						ConnectionHistoricalRevocationSelectorV1Schema.parse(selector),
+				};
+			}),
+	);
+	app.post(
+		"/internal/platform/v1/connection-historical-revocation/distrust",
+		(context) =>
+			handle(context, async (operator, metadata) => {
+				const { value } = await parseJson(
+					context.req.raw,
+					ConnectionHistoricalRevocationDistrustV1Schema,
+					metadata.traceId,
+				);
+				const { distrustId } =
+					await dependencies.pins.recordHistoricalRevocationDistrust({
+						operator,
+						...metadata,
+						distrust: value,
+					});
+				return { schemaVersion: 1 as const, distrustId };
+			}),
+	);
 	app.post(
 		"/internal/platform/v1/connection-manual-installations/:authorizationId/revocation-receipt",
 		(context) =>

@@ -1,7 +1,8 @@
 import {
-	requireAgentManagementExactKeys,
-	snapshotAgentManagementDataObject,
-} from "./agent-management-input.js";
+	ConnectionHistoricalRevocationReceiptV1Schema,
+	ConnectionHistoricalRevocationReferenceV1Schema,
+	type ConnectionHistoricalRevocationScopeV1,
+} from "@agent-infra/contracts/runtime";
 import type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
 
 type OriginalRegistration = Pick<
@@ -19,45 +20,32 @@ export type ConnectionHistoricalRevocationSourceV1 = (input: {
 	readonly target: OriginalRegistration;
 }) => Promise<unknown>;
 
-/** Nonsecret facts about one original registration, normalized by the approved reader. */
-export interface ConnectionHistoricalRevocationReceiptV1 {
-	readonly sourceReference: string;
-	readonly sourceContract: string;
-	readonly observedAt: string;
-	readonly connectionAgentId: string;
-	readonly registrationKeyHash: string;
-	readonly consumerId: string;
-	readonly clientId: string;
-	readonly instanceId: string;
-	readonly registrationState: "revoked";
-	readonly clientState: "revoked";
-	readonly instanceState: "revoked";
-	readonly uniqueRegistrationBinding: true;
+export interface ConnectionHistoricalRevocationDeploymentV1 {
+	readonly scope: ConnectionHistoricalRevocationScopeV1;
+	readonly read: ConnectionHistoricalRevocationSourceV1;
 }
+
+export type ConnectionHistoricalRevocationReceiptV1 = ReturnType<
+	typeof ConnectionHistoricalRevocationReceiptV1Schema.parse
+>;
 
 export function isConnectionHistoricalRevocationReferenceV1(
 	value: unknown,
 ): value is string {
-	return (
-		typeof value === "string" &&
-		/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}$/.test(value)
-	);
-}
-
-// Connection registration uses the same opaque alphabet, with a 128-character limit.
-function isRegistrationIdentifier(value: unknown): value is string {
-	return (
-		isConnectionHistoricalRevocationReferenceV1(value) && value.length <= 128
-	);
+	return ConnectionHistoricalRevocationReferenceV1Schema.safeParse(value)
+		.success;
 }
 
 export async function resolveConnectionHistoricalRevocationReceiptV1(input: {
-	readonly source?: ConnectionHistoricalRevocationSourceV1 | undefined;
+	readonly deployment?: ConnectionHistoricalRevocationDeploymentV1;
 	readonly sourceReference: string;
 	readonly target: ConnectionHistoricalRevocationTargetV1;
 }): Promise<ConnectionHistoricalRevocationReceiptV1 | null> {
-	const { source, sourceReference, target } = input;
-	if (!source || !isConnectionHistoricalRevocationReferenceV1(sourceReference))
+	const { deployment, sourceReference, target } = input;
+	if (
+		!deployment ||
+		!isConnectionHistoricalRevocationReferenceV1(sourceReference)
+	)
 		return null;
 	const {
 		connectionAgentId,
@@ -67,7 +55,7 @@ export async function resolveConnectionHistoricalRevocationReceiptV1(input: {
 		instanceId,
 	} = target;
 	try {
-		const value = await source({
+		const value = await deployment.read({
 			sourceReference,
 			target: {
 				connectionAgentId,
@@ -77,11 +65,16 @@ export async function resolveConnectionHistoricalRevocationReceiptV1(input: {
 				instanceId,
 			},
 		});
-		return parseConnectionHistoricalRevocationReceiptV1(
+		const receipt = parseConnectionHistoricalRevocationReceiptV1(
 			value,
 			sourceReference,
 			target,
 		);
+		return receipt?.publisherId === deployment.scope.publisherId &&
+			receipt.sourceEnvironment === deployment.scope.sourceEnvironment &&
+			receipt.audience === deployment.scope.audience
+			? receipt
+			: null;
 	} catch {
 		return null;
 	}
@@ -90,74 +83,20 @@ export async function resolveConnectionHistoricalRevocationReceiptV1(input: {
 export function parseConnectionHistoricalRevocationReceiptV1(
 	value: unknown,
 	sourceReference: string,
-	target: ConnectionHistoricalRevocationTargetV1,
+	target: OriginalRegistration,
 ): ConnectionHistoricalRevocationReceiptV1 | null {
-	const {
-		connectionAgentId,
-		registrationKeyHash,
-		consumerId,
-		clientId,
-		instanceId,
-	} = target;
-	try {
-		const facts = snapshotAgentManagementDataObject(value);
-		requireAgentManagementExactKeys(facts, [
-			"sourceReference",
-			"sourceContract",
-			"observedAt",
-			"connectionAgentId",
-			"registrationKeyHash",
-			"consumerId",
-			"clientId",
-			"instanceId",
-			"registrationState",
-			"clientState",
-			"instanceState",
-			"uniqueRegistrationBinding",
-		]);
-		if (
-			!isConnectionHistoricalRevocationReferenceV1(sourceReference) ||
-			facts.sourceReference !== sourceReference ||
-			!isConnectionHistoricalRevocationReferenceV1(facts.sourceContract) ||
-			typeof facts.observedAt !== "string" ||
-			!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(facts.observedAt) ||
-			facts.connectionAgentId !== connectionAgentId ||
-			facts.registrationKeyHash !== registrationKeyHash ||
-			!isRegistrationIdentifier(facts.consumerId) ||
-			!isRegistrationIdentifier(facts.clientId) ||
-			!isRegistrationIdentifier(facts.instanceId) ||
-			(consumerId !== null && facts.consumerId !== consumerId) ||
-			(clientId !== null && facts.clientId !== clientId) ||
-			(instanceId !== null && facts.instanceId !== instanceId) ||
-			facts.registrationState !== "revoked" ||
-			facts.clientState !== "revoked" ||
-			facts.instanceState !== "revoked" ||
-			facts.uniqueRegistrationBinding !== true
-		)
-			return null;
-		const observed = new Date(facts.observedAt);
-		const canonical = observed.toISOString();
-		if (
-			observed.getTime() > Date.now() ||
-			(canonical !== facts.observedAt &&
-				canonical.replace(".000Z", "Z") !== facts.observedAt)
-		)
-			return null;
-		return {
-			sourceReference,
-			sourceContract: facts.sourceContract,
-			observedAt: canonical,
-			connectionAgentId,
-			registrationKeyHash,
-			consumerId: facts.consumerId,
-			clientId: facts.clientId,
-			instanceId: facts.instanceId,
-			registrationState: "revoked",
-			clientState: "revoked",
-			instanceState: "revoked",
-			uniqueRegistrationBinding: true,
-		};
-	} catch {
+	const parsed = ConnectionHistoricalRevocationReceiptV1Schema.safeParse(value);
+	if (!parsed.success) return null;
+	const receipt = parsed.data;
+	if (
+		receipt.sourceReference !== sourceReference ||
+		Date.parse(receipt.observedAt) > Date.now() ||
+		receipt.connectionAgentId !== target.connectionAgentId ||
+		receipt.registrationKeyHash !== target.registrationKeyHash ||
+		(target.consumerId !== null && receipt.consumerId !== target.consumerId) ||
+		(target.clientId !== null && receipt.clientId !== target.clientId) ||
+		(target.instanceId !== null && receipt.instanceId !== target.instanceId)
+	)
 		return null;
-	}
+	return receipt;
 }

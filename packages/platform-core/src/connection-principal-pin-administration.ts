@@ -1,7 +1,12 @@
+import type {
+	ConnectionHistoricalRevocationDistrustV1,
+	ConnectionHistoricalRevocationScopeV1,
+	ConnectionHistoricalRevocationSelectorV1Schema,
+} from "@agent-infra/contracts/runtime";
 import type { ApplicationMaterialGrantActorV1 } from "./application-material-grant.js";
 import {
+	type ConnectionHistoricalRevocationDeploymentV1,
 	type ConnectionHistoricalRevocationReceiptV1,
-	type ConnectionHistoricalRevocationSourceV1,
 	isConnectionHistoricalRevocationReferenceV1,
 	resolveConnectionHistoricalRevocationReceiptV1,
 } from "./connection-historical-revocation-source.js";
@@ -55,6 +60,16 @@ export interface ConnectionManualInstallationViewV1 {
 	readonly reason: "authorization-expired" | null;
 }
 
+type OperatorAudit = {
+	readonly administratorId: string;
+	readonly requestId: string;
+	readonly traceId: string;
+	readonly beforeCommit: () => Promise<void>;
+};
+
+type RevocationSelector = ReturnType<
+	typeof ConnectionHistoricalRevocationSelectorV1Schema.parse
+>;
 type StoreRecordInput = {
 	readonly pinId: string;
 	readonly expectedRuleRevision: number;
@@ -81,6 +96,7 @@ export interface ConnectionPrincipalPinAdministrationStoreV1 {
 	read(userId: string): Promise<readonly ConnectionPrincipalPinViewV1[]>;
 	readRevocationTarget(
 		authorizationId: string,
+		operation?: OperatorAudit,
 	): Promise<ConnectionHistoricalRevocationTargetV1 | null>;
 	archiveRevocation(input: {
 		readonly target: ConnectionHistoricalRevocationTargetV1;
@@ -93,6 +109,13 @@ export interface ConnectionPrincipalPinAdministrationStoreV1 {
 		| { readonly outcome: "recorded"; readonly receiptId: string }
 		| { readonly outcome: "stale" | "not_found" }
 	>;
+
+	recordHistoricalRevocationDistrust(
+		input: OperatorAudit & {
+			readonly scope: ConnectionHistoricalRevocationScopeV1;
+			readonly distrust: ConnectionHistoricalRevocationDistrustV1;
+		},
+	): Promise<{ readonly distrustId: string }>;
 
 	requestRelease(input: StoreRecordInput): Promise<StoreRecordResult>;
 	recordVerification(
@@ -124,6 +147,14 @@ export interface ConnectionPrincipalPinRecordResultV1 {
 }
 
 export interface ConnectionPrincipalPinAdministrationUseCaseV1 {
+	readRevocationSelector(
+		request: OperatorRequestV1 & { readonly authorizationId: string },
+	): Promise<RevocationSelector>;
+	recordHistoricalRevocationDistrust(
+		request: OperatorRequestV1 & {
+			readonly distrust: ConnectionHistoricalRevocationDistrustV1;
+		},
+	): Promise<{ readonly distrustId: string }>;
 	readInstallation(
 		request: OperatorRequestV1 & {
 			readonly authorizationId: string;
@@ -202,7 +233,7 @@ function assertOperator(request: OperatorRequestV1): void {
  */
 export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 	readonly store: ConnectionPrincipalPinAdministrationStoreV1;
-	readonly historicalRevocationSource?: ConnectionHistoricalRevocationSourceV1;
+	readonly historicalRevocation?: ConnectionHistoricalRevocationDeploymentV1;
 	/** Current first-party operator facts; missing verification fails closed. */
 	readonly resolveCurrentOperator: (
 		userId: string,
@@ -273,7 +304,56 @@ export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 			closedInstallations: result.closed,
 		};
 	};
+	const audit = (request: OperatorRequestV1): OperatorAudit => ({
+		administratorId: request.operator.userId,
+		requestId: request.requestId,
+		traceId: request.traceId,
+		beforeCommit: () => assertCurrent(request.operator),
+	});
 	return {
+		async readRevocationSelector(request) {
+			assertOperator(request);
+			if (!text(request.authorizationId)) fail("invalid_input");
+			await assertCurrent(request.operator);
+			const scope = dependencies.historicalRevocation?.scope;
+			if (!scope) fail("unavailable");
+			const target = await store(() =>
+				dependencies.store.readRevocationTarget(
+					request.authorizationId,
+					audit(request),
+				),
+			);
+			if (!target) fail("not_found");
+			const {
+				connectionAgentId,
+				registrationKeyHash,
+				consumerId,
+				clientId,
+				instanceId,
+			} = target;
+			return {
+				connectionAgentId,
+				registrationKeyHash,
+				consumerId,
+				clientId,
+				instanceId,
+				sourceEnvironment: scope.sourceEnvironment,
+				audience: scope.audience,
+			};
+		},
+		async recordHistoricalRevocationDistrust(request) {
+			assertOperator(request);
+			await assertCurrent(request.operator);
+			const scope = dependencies.historicalRevocation?.scope;
+			if (!scope) fail("unavailable");
+			return store(() =>
+				dependencies.store.recordHistoricalRevocationDistrust({
+					...audit(request),
+					scope,
+					distrust: request.distrust,
+				}),
+			);
+		},
 		async readInstallation(request) {
 			assertOperator(request);
 			if (!text(request.authorizationId)) fail("invalid_input");
@@ -293,14 +373,14 @@ export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 			)
 				fail("invalid_input");
 			await assertCurrent(request.operator);
-			const source = dependencies.historicalRevocationSource;
+			const source = dependencies.historicalRevocation;
 			if (!source) fail("unavailable");
 			const target = await store(() =>
 				dependencies.store.readRevocationTarget(request.authorizationId),
 			);
 			if (!target) fail("not_found");
 			const receipt = await resolveConnectionHistoricalRevocationReceiptV1({
-				source,
+				deployment: source,
 				sourceReference: request.sourceReference,
 				target,
 			});

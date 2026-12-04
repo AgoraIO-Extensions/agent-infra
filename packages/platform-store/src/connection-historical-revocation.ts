@@ -14,6 +14,12 @@ import {
 } from "@agent-infra/platform-core";
 import { sql } from "drizzle-orm";
 import {
+	admitHistoricalReceipt,
+	historicalSourceScope,
+	lockHistoricalReceiptSources,
+	trustedHistoricalReceipt,
+} from "./connection-historical-revocation-trust.js";
+import {
 	connectionManualCommandEligibleSql,
 	templateSessionHolds,
 } from "./connection-manual-installation-store.js";
@@ -64,16 +70,6 @@ async function original(tx: Transaction, authorizationId: string) {
 		) for update of a, m
 	`);
 	if (!row) return null;
-	const [archive] =
-		await tx.execute(sql`select id, target, evidence from platform.connection_historical_revocation_receipts
-		where authorization_id=${authorizationId}`);
-	if (archive)
-		return {
-			target: archive.target as Target,
-			archive,
-			preparing: false,
-			lastDelivery: null,
-		};
 
 	// The authorization lock prevents a new employee command from appearing after this read.
 	const commands: CommandRow[] =
@@ -212,13 +208,17 @@ async function original(tx: Transaction, authorizationId: string) {
 		instanceId: registered?.instanceId ?? null,
 	};
 	// A later delivery (including a status readback) makes an older observation unsuitable.
-	const lastDelivery = Math.max(
-		Number(row.callback_deadline_ms),
+	const lastCommandDelivery = Math.max(
 		...commands
 			.filter((c) => c.attempt_id !== null || c.id === command.id)
 			.map((c) => Number(c.last_possible_delivery_ms)),
 	);
-	return { target, archive: null, preparing, lastDelivery };
+	return {
+		target,
+		preparing,
+		lastCommandDelivery,
+		callbackDeadline: Number(row.callback_deadline_ms),
+	};
 }
 
 export async function readHistoricalRevocationTarget(
@@ -236,30 +236,86 @@ export async function archiveHistoricalRevocation(
 > {
 	const current = await original(tx, input.target.authorizationId);
 	if (!current) return { outcome: "not_found" };
-	if (!isDeepStrictEqual(current.target, input.target))
-		return { outcome: "stale" };
+	const [previous] =
+		await tx.execute(sql`select r.id, r.target, r.evidence, r.closed_during_archive
+		from platform.connection_historical_revocation_receipts r
+		where r.authorization_id=${current.target.authorizationId}
+			and not exists (select 1 from platform.connection_historical_revocation_receipts later
+				where later.supersedes_id=r.id)`);
 	const receipt = parseConnectionHistoricalRevocationReceiptV1(
 		input.receipt,
 		input.receipt.sourceReference,
 		current.target,
 	);
 	if (!receipt) return { outcome: "stale" };
-	if (current.archive) {
-		return isDeepStrictEqual(current.archive.evidence, receipt)
-			? { outcome: "recorded", receiptId: current.archive.id as string }
+	const previousId = (previous?.id as string | undefined) ?? null;
+	const evidence = JSON.stringify(receipt);
+	const locked = await lockHistoricalReceiptSources(
+		tx,
+		sql`
+		select ${historicalSourceScope(sql`r.evidence`)} as scope
+		from platform.connection_historical_revocation_receipts r where r.id=${previousId}
+		union select ${historicalSourceScope(sql`(${evidence}::jsonb)`)} as scope
+	`,
+	);
+	const previousEvidence = previous?.evidence as
+		| Record<string, unknown>
+		| undefined;
+	const sameReference =
+		previousEvidence?.sourceReference === receipt.sourceReference;
+	if (sameReference && previousId) {
+		const originalTarget = previous.target as Target;
+		const archivedTarget =
+			previous.closed_during_archive === true
+				? {
+						...originalTarget,
+						authorizationRevision: originalTarget.authorizationRevision + 1,
+						installationRevision: originalTarget.installationRevision + 1,
+					}
+				: originalTarget;
+		const sameTarget =
+			isDeepStrictEqual(current.target, archivedTarget) &&
+			(isDeepStrictEqual(input.target, archivedTarget) ||
+				isDeepStrictEqual(input.target, originalTarget));
+		const priorTrust =
+			await tx.execute(sql`select ${trustedHistoricalReceipt(sql`evidence`, locked)} as trusted
+			from platform.connection_historical_revocation_receipts where id=${previousId}`);
+		return sameTarget &&
+			priorTrust[0]?.trusted === true &&
+			Date.parse(receipt.observedAt) >=
+				Math.max(
+					current.lastCommandDelivery,
+					previous.closed_during_archive === true
+						? 0
+						: current.callbackDeadline,
+				) &&
+			isDeepStrictEqual(
+				{ ...previousEvidence, approvalRevision: receipt.approvalRevision },
+				receipt,
+			)
+			? { outcome: "recorded", receiptId: previousId }
 			: { outcome: "stale" };
 	}
 	if (
-		current.lastDelivery &&
-		Date.parse(receipt.observedAt) < current.lastDelivery
+		!isDeepStrictEqual(current.target, input.target) ||
+		Date.parse(receipt.observedAt) <
+			Math.max(current.lastCommandDelivery, current.callbackDeadline)
 	)
 		return { outcome: "stale" };
+	if (previousId) {
+		const [prior] =
+			await tx.execute(sql`select ${trustedHistoricalReceipt(sql`evidence`, locked)} as trusted
+			from platform.connection_historical_revocation_receipts where id=${previousId}`);
+		if (prior?.trusted !== false) return { outcome: "stale" };
+	}
+	if (!(await admitHistoricalReceipt(tx, receipt))) return { outcome: "stale" };
 	const receiptId = randomUUID();
 	const [inserted] =
 		await tx.execute(sql`insert into platform.connection_historical_revocation_receipts
-		(id, authorization_id, command_id, target, evidence, administrator_id)
+		(id, authorization_id, command_id, target, evidence, administrator_id, supersedes_id, closed_during_archive)
 		values (${receiptId}, ${current.target.authorizationId}, ${current.target.commandId},
-			${JSON.stringify(current.target)}::jsonb, ${JSON.stringify(receipt)}::jsonb, ${input.administratorId})
+			${JSON.stringify(current.target)}::jsonb, ${evidence}::jsonb, ${input.administratorId},
+			${previousId}, ${current.preparing})
 		on conflict do nothing returning id`);
 	if (!inserted) return { outcome: "stale" };
 	if (current.preparing) {
@@ -272,6 +328,18 @@ export async function archiveHistoricalRevocation(
 		(id, trace_id, actor_type, actor_id, action, target_type, target_id, outcome, request_id, details)
 		values (${randomUUID()}, ${input.traceId}, 'user', ${input.administratorId}, 'connection.installation.historical_revocation_archived',
 			'connection_installation', ${current.target.authorizationId}, 'succeeded', ${input.requestId},
-			${JSON.stringify({ receiptId, commandId: current.target.commandId, sourceContract: receipt.sourceContract, sourceReference: receipt.sourceReference })}::jsonb)`);
+			${JSON.stringify({
+				receiptId,
+				commandId: current.target.commandId,
+				supersedesId: previousId,
+				sourceContract: receipt.sourceContract,
+				sourceReference: receipt.sourceReference,
+				publisherId: receipt.publisherId,
+				sourceEnvironment: receipt.sourceEnvironment,
+				audience: receipt.audience,
+				kid: receipt.kid,
+				approvalRevision: receipt.approvalRevision,
+				jwsDigest: receipt.jwsDigest,
+			})}::jsonb)`);
 	return { outcome: "recorded", receiptId };
 }

@@ -103,6 +103,12 @@ let assemble: (
 	manualInstallation: typeof policy | undefined,
 	historicalSource?: ConnectionHistoricalRevocationSourceV1,
 ) => PlatformApiAssembly;
+const historicalScope = {
+	publisherId: "fixture-publisher",
+	sourceEnvironment: "connection-test",
+	audience: "platform-test",
+};
+const receiptReference = "chr-aabbccdd-eeff-4444-8999-abcdef012345";
 let account: EmployeeAccount | null;
 let disabled: boolean;
 let sessionLive: boolean;
@@ -224,6 +230,7 @@ beforeEach(async () => {
 	sessionLive = true;
 	currentByUserId.mockReset().mockImplementation(async () => account);
 	await sql`delete from platform.connection_historical_revocation_receipts`;
+	await sql`delete from platform.connection_historical_revocation_trust`;
 	await sql`delete from platform.connection_principal_pin_receipts`;
 	await sql`delete from platform.connection_principal_pins`;
 	await sql`delete from platform.connection_manual_installations`;
@@ -270,7 +277,9 @@ beforeEach(async () => {
 			},
 			databaseUrl: database.databaseUrl,
 			identity: browser.identityAdapter,
-			connectionHistoricalRevocationSource: historicalSource,
+			connectionHistoricalRevocation: historicalSource
+				? { scope: historicalScope, read: historicalSource }
+				: undefined,
 			admissions: {
 				authorizationAdmission: { authorize: unused },
 				imageAdmission: { admitImage: unused },
@@ -338,7 +347,7 @@ function call(
 	});
 }
 
-function archive(sourceReference = "receipt-1", extra = {}, headers = {}) {
+function archive(sourceReference = receiptReference, extra = {}, headers = {}) {
 	return call(
 		"/alice-on-a/revocation-receipt",
 		{ schemaVersion: 1, sourceReference, ...extra },
@@ -364,7 +373,7 @@ function historicalReceiptEndpoint(
 				},
 				body: JSON.stringify({
 					schemaVersion: 1,
-					sourceReference: "fixture-record-1",
+					sourceReference: receiptReference,
 				}),
 			},
 		);
@@ -381,7 +390,13 @@ function verifiedRevocation(
 	return {
 		...target,
 		sourceReference,
-		sourceContract: "fixture-lifecycle-v1",
+		schemaVersion: 1,
+		sourceContract: "connection-historical-revocation-v1",
+		...historicalScope,
+		kid: "fixture-key",
+		approvalRevision: "approved-r1",
+		keyThumbprint: "ab".repeat(32),
+		jwsDigest: "ba".repeat(32),
 		observedAt,
 		registrationState: "revoked",
 		clientState: "revoked",
@@ -492,20 +507,123 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 			(await archive("https://connection.example.test/lifecycle")).status,
 		).toBe(400);
 		expect(
-			(await archive("receipt-1", { registrationState: "revoked" })).status,
+			(await archive(receiptReference, { registrationState: "revoked" }))
+				.status,
 		).toBe(400);
-		expect((await archive("receipt-1", { userId: "alice" })).status).toBe(400);
+		expect((await archive(receiptReference, { userId: "alice" })).status).toBe(
+			400,
+		);
 		expect(
-			(await archive("receipt-1", {}, { Authorization: "Bearer fixture" }))
+			(await archive(receiptReference, {}, { Authorization: "Bearer fixture" }))
 				.status,
 		).toBe(401);
 		expect(
-			(await archive("receipt-1", {}, { Origin: "https://other.example.test" }))
-				.status,
+			(
+				await archive(
+					receiptReference,
+					{},
+					{ Origin: "https://other.example.test" },
+				)
+			).status,
 		).toBe(401);
 		account = { ...admin, roles: ["employee"] };
 		expect((await archive()).status).toBe(403);
 		expect(await state()).toEqual(before);
+	});
+
+	it("projects and audits the selector for the current browser system administrator", async () => {
+		expect((await release("pin-alice", 1)).status).toBe(200);
+		await settleRevoke("alice-on-a", "unknown");
+		const trusted = assemble(policy, async () => null);
+		const app = createPlatformApp(trusted.dependencies);
+		const selector = (headers: Record<string, string> = {}) =>
+			app.request(
+				"/internal/platform/v1/connection-manual-installations/alice-on-a/revocation-selector",
+				{
+					headers: {
+						Cookie: `__Host-platform-session=${"a".repeat(43)}`,
+						Origin: origin,
+						...headers,
+					},
+				},
+			);
+		const distrust = (
+			headers: Record<string, string> = {},
+			body: Record<string, unknown> = {},
+		) =>
+			app.request(
+				"/internal/platform/v1/connection-historical-revocation/distrust",
+				{
+					method: "POST",
+					headers: {
+						Cookie: `__Host-platform-session=${"a".repeat(43)}`,
+						Origin: origin,
+						"Content-Type": "application/json",
+						...headers,
+					},
+					body: JSON.stringify({
+						schemaVersion: 1,
+						kind: "kid",
+						kid: "fixture-key",
+						...body,
+					}),
+				},
+			);
+		try {
+			expect((await selector({ Cookie: "" })).status).toBe(401);
+			expect(
+				(await selector({ Authorization: "Bearer personal-fixture" })).status,
+			).toBe(401);
+			expect(
+				(await distrust({ Authorization: "Bearer personal-fixture" })).status,
+			).toBe(401);
+			account = { ...admin, roles: ["employee"] };
+			expect((await selector()).status).toBe(403);
+			expect((await distrust()).status).toBe(403);
+			account = admin;
+			currentByUserId.mockImplementation(async () => ({
+				...admin,
+				userId: "another-subject",
+			}));
+			expect((await selector()).status).toBe(401);
+			currentByUserId
+				.mockReset()
+				.mockResolvedValueOnce(admin)
+				.mockResolvedValueOnce(admin)
+				.mockResolvedValue({ ...admin, roles: ["employee"] });
+			expect((await selector()).status).toBe(401);
+			expect(
+				await sql`select id from platform.audit_events where action='connection.installation.historical_revocation_selector_read'`,
+			).toEqual([]);
+			currentByUserId.mockReset().mockResolvedValue(admin);
+			const response = await selector();
+			expect(response.status).toBe(200);
+			expect(response.headers.get("cache-control")).toBe("no-store");
+			expect(await response.json()).toEqual({
+				schemaVersion: 1,
+				selector: {
+					connectionAgentId: "connection-agent-a",
+					registrationKeyHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+					consumerId: "consumer-alice-on-a",
+					clientId: "client-alice-on-a",
+					instanceId: "instance-alice-on-a",
+					sourceEnvironment: historicalScope.sourceEnvironment,
+					audience: historicalScope.audience,
+				},
+			});
+			expect(
+				await sql`select actor_id, target_id from platform.audit_events where action='connection.installation.historical_revocation_selector_read'`,
+			).toEqual([{ actor_id: admin.userId, target_id: "alice-on-a" }]);
+			expect(
+				(await distrust({}, { publisherId: "another-source" })).status,
+			).toBe(400);
+			expect((await distrust()).status).toBe(200);
+			expect(
+				await sql`select actor_id from platform.audit_events where action='connection.installation.historical_revocation_distrusted'`,
+			).toEqual([{ actor_id: admin.userId }]);
+		} finally {
+			await trusted.close();
+		}
 	});
 
 	it("archives one verified receipt once and vetoes writes when the operator changes during lookup", async () => {

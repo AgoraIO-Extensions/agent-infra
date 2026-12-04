@@ -35,6 +35,11 @@ import {
 import { sql } from "drizzle-orm";
 import type { drizzle } from "drizzle-orm/postgres-js";
 import { readAgentManagementState } from "./agent-management.js";
+import {
+	historicalSourceScope,
+	lockHistoricalReceiptSources,
+	trustedHistoricalReceipt,
+} from "./connection-historical-revocation-trust.js";
 import { connectionCredentialAssociationUsableSqlV2 } from "./connection-manual-association-reader.js";
 
 import {
@@ -155,13 +160,22 @@ export async function readLockedManualConsumers(
 	await tx.execute(
 		sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`,
 	);
+	const locked = await lockHistoricalReceiptSources(
+		tx,
+		sql`
+		select ${historicalSourceScope(sql`r.evidence`)} as scope
+		from platform.connection_historical_revocation_receipts r
+		join platform.connection_manual_installations m on m.authorization_id=r.authorization_id
+		where m.agent_id=${agentId} and m.association_revision=${revision} and m.authorization_id<>${authorizationId}`,
+	);
 	const rows = await tx.execute(sql`
 		select consumer_id from platform.connection_manual_installations
 		where agent_id=${agentId} and association_revision=${revision} and authorization_id<>${authorizationId} and consumer_id is not null
 		union select r.evidence->>'consumerId' from platform.connection_historical_revocation_receipts r
 		join platform.connection_manual_installations m on m.authorization_id=r.authorization_id
 		where m.agent_id=${agentId} and m.association_revision=${revision} and m.authorization_id<>${authorizationId}
-			and r.target->>'clientId' is null`);
+			and r.target->>'clientId' is null
+			and ${trustedHistoricalReceipt(sql`r.evidence`, locked)}`);
 	return rows.map((row) => row.consumer_id as string);
 }
 
