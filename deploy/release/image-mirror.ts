@@ -417,7 +417,25 @@ function pinnedPreviewText(api: GitHubApi, path: string, commit: string) {
 	return bytes.toString("utf8");
 }
 
-// Old published Prepare runs have two immutable layouts. Only the new workflow can issue a target proof.
+function historicalPreviewSource(source: string, title: string) {
+	const invalid = "MIRROR_PREVIEW_PRODUCER_INVALID";
+	const declarations = [...source.matchAll(/^\s*const\s+plan\s*=\s*\{([^{}]*)\}\s*;/gmu)];
+	assert(declarations.length === 1, invalid);
+	const members = declarations[0]![1]!.split(",").map(member =>
+		member.trim().replace(/\s*:\s*/gu, ":").replace(/admission\s*\.\s*previewSlot/gu, "admission.previewSlot"));
+	if (members.at(-1) === "") members.pop();
+	const fields = new Set(members);
+	assert(fields.size === members.length && ["mainSha", "sourceSha", "branchTipSha"].every(name => fields.delete(name)), invalid);
+	const fixedP1 = fields.delete('slot:"p1"') || fields.delete("slot:'p1'");
+	const selected = fields.delete("slot");
+	assert(fixedP1 !== selected && (!fixedP1 || title === "preview-images | p1"), invalid);
+	const scoped = fields.delete("previewSlot:admission.previewSlot");
+	const browser = fields.delete("browserDeclarationSha256");
+	assert(fields.size === 0 && (!scoped || selected) && (!browser || scoped), invalid);
+	return scoped && title === "preview-images | p1" ? "p1" : undefined;
+}
+
+// Historical Prepare sources emitted four shapes covering two Registry layouts.
 export async function planForMirrorPublication(id: string, attempt: string, api: GitHubApi,
 	downloadReceipt: (name: string, file: string) => Promise<string>): Promise<MirrorPlan> {
 	assert(/^[1-9]\d*$/u.test(id) && /^[1-9]\d*$/u.test(attempt), "MIRROR_RUN_INVALID");
@@ -435,12 +453,9 @@ export async function planForMirrorPublication(id: string, attempt: string, api:
 	}
 	assert(plan.previewRegistryPrefixSha256 === undefined, "MIRROR_PREVIEW_TARGET_INVALID");
 	const source = pinnedPreviewText(api, "deploy/ack/preview-source.ts", producer.head_sha);
-	const scopedEmitter = /^\s*const plan = \{[^\n]*previewSlot: admission\.previewSlot[^\n]*\};$/mu.test(source);
-	const sharedEmitter = /^\s*const plan = \{ slot, mainSha, sourceSha, branchTipSha \};$/mu.test(source);
-	assert(scopedEmitter || sharedEmitter, "MIRROR_PREVIEW_PRODUCER_INVALID");
-	const scoped = scopedEmitter && producer.display_title === "preview-images | p1";
-	assert(plan.previewSlot === (scoped ? "p1" : undefined), "MIRROR_PREVIEW_TARGET_INVALID");
-	return scoped ? { ...plan, historicalScopedPreview: true } : plan;
+	const historicalSlot = historicalPreviewSource(source, producer.display_title);
+	assert(plan.previewSlot === historicalSlot, "MIRROR_PREVIEW_TARGET_INVALID");
+	return historicalSlot ? { ...plan, historicalScopedPreview: true } : plan;
 }
 
 async function planCommand(output: string) {

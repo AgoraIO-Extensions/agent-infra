@@ -386,10 +386,14 @@ test("preview copy plans inherit protected target evidence from the producer and
 	await assert.rejects(plan, /MIRROR_PREVIEW_ARTIFACT_MISSING/);
 });
 
-test("Mirror classifies all three Registry contracts from the pinned producer without treating missing proof as legacy", async () => {
+test("Mirror recognizes four historical producer formats and does not treat missing modern proof as legacy", async () => {
 	const entry = ".github/workflows/prepare-preview-images.yml";
 	const sourcePath = "deploy/ack/preview-source.ts";
+	const hardcoded =
+		'const plan = { slot: "p1", mainSha, sourceSha, branchTipSha };';
 	const sourcePlan = "const plan = { slot, mainSha, sourceSha, branchTipSha };";
+	const scopedWithoutBrowser =
+		"const plan = { previewSlot: admission.previewSlot, slot, mainSha, sourceSha, branchTipSha, };";
 	const scopedPlan =
 		"const plan = { slot, mainSha, sourceSha, branchTipSha, browserDeclarationSha256, previewSlot: admission.previewSlot };";
 	const knownPlan = "        run: node deploy/ack/preview-source.ts plan";
@@ -406,7 +410,9 @@ test("Mirror classifies all three Registry contracts from the pinned producer wi
 		};
 	}
 	for (const [contract, planSource] of [
+		["shared", hardcoded],
 		["shared", sourcePlan],
+		["scoped", scopedWithoutBrowser],
 		["scoped", scopedPlan],
 		["protected", scopedPlan],
 	]) {
@@ -431,6 +437,16 @@ test("Mirror classifies all three Registry contracts from the pinned producer wi
 		const resolve = () =>
 			planForMirrorPublication(String(run.id), "1", f.api, f.download);
 		if (contract === "shared") {
+			const sourceKey = `contents/${sourcePath}?ref=${executorSha}`;
+			f.replies.set(
+				sourceKey,
+				file(
+					sourcePath,
+					"const plan = { slot, mainSha, sourceSha, branchTipSha, unknownMember };",
+				),
+			);
+			await assert.rejects(resolve, /MIRROR_PREVIEW_PRODUCER_INVALID/);
+			f.replies.set(sourceKey, file(sourcePath, planSource));
 			assert.equal((await resolve()).previewSlot, undefined);
 			source.previewSlot = "p1";
 			await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
@@ -438,9 +454,21 @@ test("Mirror classifies all three Registry contracts from the pinned producer wi
 		}
 		source.previewSlot = "p1";
 		if (contract === "scoped") {
+			if (planSource === scopedPlan) {
+				const browser = digestOf("historical declaration").slice(7);
+				source.browserDeclarationSha256 = browser;
+				for (const template of ["pi", "claude", "opencode"]) {
+					f.artifacts.get(
+						`preview-agent-runtime-${template}-${sha}-1`,
+					).browserDeclarationSha256 = browser;
+				}
+			}
 			assert.equal((await resolve()).historicalScopedPreview, true);
 			delete source.previewSlot;
-			await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
+			await assert.rejects(
+				resolve,
+				/MIRROR_PREVIEW_(SOURCE_MISMATCH|TARGET_INVALID)/,
+			);
 			continue;
 		}
 		for (const slot of ["p1", "p2"]) {
@@ -451,6 +479,32 @@ test("Mirror classifies all three Registry contracts from the pinned producer wi
 			await assert.rejects(resolve, /MIRROR_PREVIEW_ARTIFACT_MISSING/);
 			delete source.previewSlot;
 			await assert.rejects(resolve, /MIRROR_PREVIEW_ARTIFACT_MISSING/);
+			const proof = {
+				slot,
+				sourceSha: sha,
+				run: String(run.id),
+				attempt: "1",
+				prefixSha256: digestOf(
+					`registry.example/team/agent-infra/preview/${slot}`,
+				).slice(7),
+			};
+			f.artifacts.set("preview-registry-target-1", proof);
+			await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
+			source.previewSlot = slot;
+			assert.equal(
+				(await resolve()).previewRegistryPrefixSha256,
+				proof.prefixSha256,
+			);
+			for (const binding of [
+				{ slot: slot === "p1" ? "p2" : "p1" },
+				{ sourceSha: "f".repeat(40) },
+				{ run: "99" },
+				{ attempt: "2" },
+			]) {
+				f.artifacts.set("preview-registry-target-1", { ...proof, ...binding });
+				await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
+			}
+			f.artifacts.delete("preview-registry-target-1");
 		}
 		const unreported = allJobs(1);
 		f.replies.set(runPath + "/attempts/1/jobs?per_page=100", [
