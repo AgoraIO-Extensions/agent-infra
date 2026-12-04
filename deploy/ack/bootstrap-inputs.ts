@@ -5,11 +5,17 @@ import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { validateHistoricalReceiptBundle } from "../../apps/platform-api/src/connection-historical-revocation-bundle.ts";
 import { initializationFromResources } from "./database-initialization.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 type Kind = "Secret" | "ConfigMap";
-type Requirement = { kind: Kind; name: string; keys: Set<string> };
+type Requirement = {
+	kind: Kind;
+	name: string;
+	namespace?: string;
+	keys: Set<string>;
+};
 type ObjectRecord = Record<string, any>;
 type Kubectl = (args: string[], input?: string) => string;
 const ownerLabel = "agent-infra.agora.io/bootstrap-id";
@@ -19,20 +25,79 @@ const namePattern = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/u;
 const uidPattern =
 	/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
 
-export function requiredInputs(rendered: string) {
+type HistoricalReceiptReference = {
+	name: string;
+	namespace?: string;
+	digest: string;
+};
+
+function historicalReceiptSource(deployment: ObjectRecord) {
+	if (
+		deployment?.kind !== "Deployment" ||
+		deployment.metadata?.name !== "agent-infra-api"
+	)
+		return undefined;
+	const pod = deployment.spec?.template?.spec;
+	const init = pod?.initContainers?.find(
+		(container: ObjectRecord) => container.name === "connection-historical-receipt-bundle",
+	);
+	const volume = pod?.volumes?.find(
+		(candidate: ObjectRecord) => candidate.name === "connection-historical-receipt-source",
+	);
+	if (!init && !volume) return undefined;
+	assert(init && volume?.configMap);
+	const { name, items, optional } = volume.configMap;
+	const namespace = deployment.metadata.namespace;
+	const digest = init.env?.find(
+		(entry: ObjectRecord) => entry.name === "HISTORICAL_RECEIPT_BUNDLE_DIGEST",
+	)?.value;
+	assert(
+		typeof name === "string" &&
+			name.length <= 253 &&
+			/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$/u.test(name) &&
+			items === undefined &&
+			optional !== true &&
+			(namespace === undefined ||
+				(typeof namespace === "string" &&
+					/^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/u.test(namespace))) &&
+			typeof digest === "string" &&
+			/^[a-f0-9]{64}$/u.test(digest),
+	);
+	return {
+		volume,
+		reference: { name, namespace, digest },
+	};
+}
+
+function resourceKey(kind: Kind, name: string, namespace?: string) {
+	return `${namespace ?? ""}/${kind}/${name}`;
+}
+
+function inputRequirements(
+	rendered: string | readonly string[],
+	defaultNamespace?: string,
+) {
+	const historySources = new Map<string, HistoricalReceiptReference>();
+	let resourceNamespace: string | undefined;
+	let externallyManagedVolume: ObjectRecord | undefined;
 	const requirements = new Map<string, Requirement>();
 	const add = (kind: Kind, name: string, keys: string[] = []) => {
 		assert(typeof name === "string" && namePattern.test(name));
-		const key = `${kind}/${name}`;
+		const key = resourceKey(kind, name, resourceNamespace);
 		if (!requirements.has(key))
-			requirements.set(key, { kind, name, keys: new Set() });
+			requirements.set(key, {
+				kind,
+				name,
+				namespace: resourceNamespace,
+				keys: new Set(),
+			});
 		for (const field of keys) {
 			assert(typeof field === "string" && /^[A-Za-z0-9._-]+$/u.test(field));
 			requirements.get(key)!.keys.add(field);
 		}
 	};
 	const walk = (value: any, resourceKind?: string): void => {
-		if (!value || typeof value !== "object") return;
+		if (!value || typeof value !== "object" || value === externallyManagedVolume) return;
 		if (value.secretKeyRef)
 			add("Secret", value.secretKeyRef.name, [value.secretKeyRef.key]);
 		if (value.configMapKeyRef)
@@ -74,7 +139,7 @@ export function requiredInputs(rendered: string) {
 						(item: any) => item.name === mount.name,
 					);
 					const source = volume?.secret ?? volume?.configMap;
-					if (!source) continue;
+					if (!source || volume === externallyManagedVolume) continue;
 					const requirePath = (path: string) => {
 						const key = source.items
 							? source.items.find((item: any) => item.path === path)?.key
@@ -106,12 +171,38 @@ export function requiredInputs(rendered: string) {
 		}
 		for (const child of Object.values(value)) walk(child, resourceKind);
 	};
-	for (const doc of parseAllDocuments(rendered)) {
-		assert.equal(doc.errors.length, 0);
-		const value = doc.toJSON();
-		walk(value, value?.kind);
+	for (const manifest of typeof rendered === "string" ? [rendered] : rendered) {
+		let historyFound = false;
+		for (const doc of parseAllDocuments(manifest)) {
+			assert.equal(doc.errors.length, 0);
+			const value = doc.toJSON();
+			resourceNamespace = value?.metadata?.namespace || defaultNamespace;
+			const source = historicalReceiptSource(value);
+			if (source) {
+				assert(!historyFound);
+				historyFound = true;
+				const history = { ...source.reference, namespace: resourceNamespace };
+				historySources.set(
+					resourceKey("ConfigMap", history.name, history.namespace),
+					history,
+				);
+			}
+			externallyManagedVolume = source?.volume;
+			walk(value, value?.kind);
+		}
 	}
-	return [...requirements.values()];
+	// Reject an ordinary reference to the externally managed ConfigMap before
+	// any consumer of the dependency list can fetch or persist its contents.
+	for (const key of historySources.keys())
+		assert(!requirements.has(key), "HISTORICAL_RECEIPT_BUNDLE_ALIAS");
+	return { dependencies: [...requirements.values()], historySources };
+}
+
+export function requiredInputs(
+	rendered: string | readonly string[],
+	namespace?: string,
+) {
+	return inputRequirements(rendered, namespace).dependencies;
 }
 
 export async function prepareBootstrapInputs(config: any, rendered: string, mountedConfigurations?: ReadonlySet<string>) {
@@ -150,7 +241,11 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 	if (mountedConfigurations)
 		assert(!config.initializeDatabase && config.objects.length === mountedConfigurations.size &&
 			config.objects.every((entry: any) => entry.kind === "Secret" && mountedConfigurations.has(entry.name)));
-	const seen = new Set();
+	const { dependencies, historySources } = inputRequirements(
+		rendered,
+		config.namespace,
+	);
+	const seen = new Set<string>();
 	const objects: ObjectRecord[] = [];
 	let bytes = 0;
 	for (const entry of config.objects) {
@@ -162,7 +257,8 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 		);
 		assert(["Secret", "ConfigMap"].includes(entry.kind));
 		assert(typeof entry.name === "string" && namePattern.test(entry.name));
-		const id = `${entry.kind}/${entry.name}`;
+		const id = resourceKey(entry.kind, entry.name, config.namespace);
+		assert(!historySources.has(id), "HISTORICAL_RECEIPT_BUNDLE_ALIAS");
 		assert(!seen.has(id));
 		seen.add(id);
 		assert(
@@ -231,7 +327,7 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 		);
 		assert(
 			namePattern.test(initialization.secretName) &&
-				!seen.has(`Secret/${initialization.secretName}`),
+				!seen.has(resourceKey("Secret", initialization.secretName, config.namespace)),
 		);
 		objects.push({
 			apiVersion: "v1",
@@ -247,7 +343,7 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 			},
 		});
 	}
-	for (const required of requiredInputs(rendered)) {
+	for (const required of dependencies) {
 		if (mountedConfigurations && (required.kind !== "Secret" || !mountedConfigurations.has(required.name))) continue;
 		const supplied = objects.find(
 			(object) =>
@@ -277,11 +373,33 @@ export function checkExistingInputs(
 	kubectl: Kubectl,
 	namespace: string,
 ) {
-	const requirements = requiredInputs(rendered);
-	for (const required of requirements) {
+	const { dependencies, historySources } = inputRequirements(rendered, namespace);
+	const [history] = historySources.values();
+	if (history) {
+		const workloadNamespace = history.namespace ?? namespace;
+		const observed = JSON.parse(
+			kubectl(["-n", workloadNamespace, "get", "ConfigMap", history.name, "-o", "json"]),
+		);
+		assert(
+			observed?.kind === "ConfigMap" &&
+				observed.metadata?.name === history.name &&
+				observed.metadata?.namespace === workloadNamespace &&
+				observed.immutable === true &&
+				observed.binaryData === undefined &&
+				observed.data !== null &&
+				typeof observed.data === "object" &&
+				!Array.isArray(observed.data),
+		);
+		assert(
+			validateHistoricalReceiptBundle(Object.entries(observed.data)).digest ===
+				history.digest,
+		);
+	}
+	for (const required of dependencies) {
+		const dependencyNamespace = required.namespace ?? namespace;
 		const raw = kubectl([
 			"-n",
-			namespace,
+			dependencyNamespace,
 			"get",
 			required.kind,
 			required.name,
@@ -291,7 +409,7 @@ export function checkExistingInputs(
 		const observed = JSON.parse(raw);
 		assert(
 			observed.kind === required.kind &&
-				observed.metadata?.namespace === namespace &&
+				observed.metadata?.namespace === dependencyNamespace &&
 				observed.metadata?.name === required.name,
 		);
 		assert(
@@ -303,7 +421,7 @@ export function checkExistingInputs(
 	return {
 		schemaVersion: 1,
 		kind: "ack-dependency-readback",
-		objectCount: requirements.length,
+		objectCount: dependencies.length + Number(Boolean(history)),
 	};
 }
 

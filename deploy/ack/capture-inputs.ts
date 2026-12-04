@@ -201,7 +201,11 @@ async function captureObjects(
 			kubeconfig,
 		);
 		const object = JSON.parse(raw);
-		assert(object.kind === requirement.kind && object.metadata?.name === requirement.name);
+		assert(
+			object.kind === requirement.kind &&
+				object.metadata?.name === requirement.name &&
+				object.metadata?.namespace === namespace,
+		);
 		assert([...requirement.keys].every((key) => Object.hasOwn(object.data ?? {}, key)));
 		objects.push(await objectFiles(output, object, requirement.kind, requirement.name));
 	}
@@ -327,17 +331,17 @@ export async function captureInputs(options: {
 	const accounts = freshDatabaseAccounts(options.namespace);
 	const freshValues = freshDatabaseValues(values, installationId);
 	const renderedFresh = render(freshValues);
-	const requirementMap = new Map<string, Requirement>();
-	for (const requirement of [...requiredInputs(renderedReuse), ...requiredInputs(renderedFresh)]) {
-		const key = `${requirement.kind}/${requirement.name}`;
-		const existing = requirementMap.get(key);
-		if (!existing) requirementMap.set(key, { ...requirement, keys: new Set(requirement.keys) });
-		else for (const keyName of requirement.keys) existing.keys.add(keyName);
-	}
-	const requirements = [...requirementMap.values()].filter(
+	// The bootstrap capsule is scoped to its target namespace. Check both
+	// renders together before capture so neither can alias the other's bundle.
+	const requirements = requiredInputs(
+		[renderedReuse, renderedFresh],
+		options.namespace,
+	).filter(
 		(requirement) =>
+			requirement.namespace === options.namespace &&
 			!(requirement.kind === "Secret" &&
-				["agent-infra-postgres-admin", "agent-infra-postgres-initialization"].includes(requirement.name)),
+				["agent-infra-postgres-admin", "agent-infra-postgres-initialization"]
+					.includes(requirement.name)),
 	);
 	const objects = await captureObjects(options.output, options.kubeconfig, options.namespace, requirements);
 	const reuseObjects = await copyObjectFiles(objects, options.output);
