@@ -236,6 +236,40 @@ test("p1 Helm provenance binds the trusted dispatch branch, source SHA, run ID a
 	}
 	assert.deepEqual(f.actions, []);
 });
+test("p5 provenance rejects p2 releases and mismatched namespaces before any API request", (t) => {
+	const f = fixture(t, [], {});
+	const namespace = "agent-infra-preview-p5";
+	writeFileSync(
+		f.eventFile,
+		JSON.stringify({
+			inputs: {
+				slot: "p5",
+				branch: next.branch,
+				source_sha: next.sourceSha,
+			},
+		}),
+	);
+	const run = (candidate = namespace) =>
+		updateSlot("values", candidate, "agent-infra", f.env, () =>
+			assert.fail("provenance must not make Kubernetes requests"),
+		);
+	const source = { repository, branch: next.branch, sha: next.sourceSha };
+	writeFileSync(
+		f.releaseFile,
+		JSON.stringify({ source: { ...source, previewSlot: "p5" } }),
+	);
+	assert.deepEqual(run(), { previewSlot: { ...next, slot: "p5" } });
+	for (const other of ["p2", "p1", undefined]) {
+		writeFileSync(
+			f.releaseFile,
+			JSON.stringify({ source: { ...source, previewSlot: other } }),
+		);
+		assert.throws(run, /PREVIEW_SOURCE_INVALID/u);
+	}
+	assert.throws(() => run("agent-infra-preview-p2"), /PREVIEW_TARGET_INVALID/u);
+	assert.throws(() => run("agent-infra"), /PREVIEW_TARGET_INVALID/u);
+});
+
 test("recovery cannot publish revision 6 or steal the live lock while a writer upgrades to 7", (t) => {
 	const history = [{ revision: 6, status: "deployed" }];
 	const f = fixture(t, history, {
