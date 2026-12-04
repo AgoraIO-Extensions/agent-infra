@@ -251,3 +251,42 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
 				persistPreviewMaterial(slot, prepared);
 				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, browserSite, assertMaterialsCurrent });
+				const after = previewStatus("status", env);
+				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
+					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===
+					"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
+					"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
+				result.revision = after.revision;
+				result.sourceSha = after.sourceSha;
+			}
+		}
+		result.passed = true;
+	} finally {
+		closeSync(fd);
+		try {
+			if (logsReady) result.logParts = savePreviewLog(log, original.GITHUB_RUN_ID!, original.GITHUB_RUN_ATTEMPT!,
+				body => { kube(["create", "-n", logNamespace, "-f", "-", "-o", "name"], body); }, inputs.slot);
+		} catch {
+			result.passed = false;
+			throw new Error("PREVIEW_LOG_WRITE_FAILED");
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+			console.log(JSON.stringify(result));
+			if (original.GITHUB_STEP_SUMMARY) appendFileSync(original.GITHUB_STEP_SUMMARY, JSON.stringify(result) + "\n");
+		}
+	}
+}
+
+if (import.meta.main) {
+	try {
+		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
+		else {
+			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
+			await deployPreview(process.env);
+		}
+	} catch (error) {
+		const message = error instanceof Error ? error.message : "";
+		console.error(/^PREVIEW_[A-Z_]+$/u.test(message) ? message : "PREVIEW_DEPLOYMENT_FAILED");
+		process.exitCode = 1;
+	}
+}
