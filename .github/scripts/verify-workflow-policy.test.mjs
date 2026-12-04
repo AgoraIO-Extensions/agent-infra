@@ -83,7 +83,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 21);
+  assert.equal(Object.keys(workflows).length, 22);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -701,8 +701,27 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the deploy-production plan and apply jobs")), name);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, p1 and isolated maintenance jobs")), name);
   }
+});
+
+test("keeps isolated maintenance on protected main and the original 4405 queue", async () => {
+  for (const mutate of [
+    workflow => { workflow.jobs.maintain.if = "true"; },
+    workflow => { workflow.jobs.maintain.environment = "preview"; },
+    workflow => { workflow.jobs.maintain["runs-on"] = "ubuntu-24.04"; },
+    workflow => { workflow.jobs.maintain.env = { NODE_OPTIONS: "--inspect" }; },
+    workflow => { workflow.jobs.maintain.steps.push({ run: "env" }); },
+    workflow => { workflow.on.workflow_dispatch.inputs.namespace = { type: "string" }; },
+    workflow => { workflow.concurrency.group = "deploy-production"; },
+  ]) {
+    const workflows = await actualWorkflows();
+    mutate(workflows["maintain-ack-4405.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.startsWith("Isolated ACK maintenance")));
+  }
+  const workflows = await actualWorkflows();
+  workflows["ci.yml"].jobs.ci.environment = "ack-4405-maintenance";
+  assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("4405 Environment")));
 });
 
 test("p1 status accepts only trusted protected main and a read-only executor on the preview identity", async () => {

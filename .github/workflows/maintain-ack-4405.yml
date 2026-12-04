@@ -11,7 +11,7 @@ on:
         default: status
 permissions: {}
 concurrency:
-  group: maintain-ack-4405
+  group: ${{ github.ref == 'refs/heads/main' && github.ref_protected && 'maintain-ack-4405' || format('untrusted-4405-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   maintain:

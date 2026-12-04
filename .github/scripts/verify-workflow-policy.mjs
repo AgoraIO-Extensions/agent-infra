@@ -326,11 +326,17 @@ function validateDeployProduction(errors, workflows) {
   const maintenance = workflows["maintain-ack-4405.yml"];
   const maintenanceInputs = maintenance?.on?.workflow_dispatch?.inputs;
   const maintenanceJob = maintenance?.jobs?.maintain;
+  const maintenanceConcurrency = {
+    group: "${{ github.ref == 'refs/heads/main' && github.ref_protected && 'maintain-ack-4405' || format('untrusted-4405-{0}', github.run_id) }}",
+    "cancel-in-progress": false,
+  };
   if (!sameObjectKeys(maintenance?.on, ["workflow_dispatch"]) || !sameObjectKeys(maintenanceInputs, ["command"]) ||
       !isDeepStrictEqual(maintenanceInputs?.command?.options, ["status", "repair-runtime-host", "qualify-codex"]) ||
       maintenanceInputs?.command?.type !== "choice" || maintenanceInputs?.command?.required !== true ||
       maintenanceInputs?.command?.default !== "status" || !sameObjectKeys(maintenance?.jobs, ["maintain"]) ||
-      !sameObject(maintenance?.permissions, {}) || !sameObject(maintenance?.concurrency, {group: "maintain-ack-4405", "cancel-in-progress": false}) ||
+      !sameObject(maintenance?.permissions, {}) || !sameObject(maintenance?.concurrency, maintenanceConcurrency) ||
+      maintenance?.env !== undefined || maintenance?.defaults !== undefined ||
+      maintenanceJob?.env !== undefined || maintenanceJob?.defaults !== undefined || maintenanceJob?.concurrency !== undefined ||
       maintenanceJob?.if !== "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main'" ||
       maintenanceJob?.["runs-on"] !== DEPLOY_RUNNER || maintenanceJob?.environment !== "ack-4405-maintenance" ||
       !sameObject(maintenanceJob?.permissions, DEPLOY_JOB_PERMISSIONS) || !isDeepStrictEqual(maintenanceJob?.steps, [

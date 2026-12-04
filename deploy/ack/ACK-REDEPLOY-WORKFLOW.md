@@ -1307,7 +1307,8 @@ revision、Worker 和镜像绑定，再根据实际状态安排后续操作。
 `qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
 不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
 资格使用独立 ECI Pod、用途凭据和临时工作区。NetworkPolicy 声明按原试验校验，回执记录
-`networkDataplaneVerified: false`。结果表示本次单模板实测，后续模板采用和业务验收沿既有入口。
+`networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
+候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
 
 #### 受保护供给
 
