@@ -3,8 +3,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import YAML from "yaml";
+import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-directory-tls-policy.mjs";
 
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", "auto-merge.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -307,7 +308,8 @@ function validateDeployProduction(errors, workflows) {
       const writer = name === "preview-writer.yml";
       const previewJob = (previewWorkflow && jobName === "status") || (writer && ["publish_inputs", "apply"].includes(jobName));
 
-      const maintenanceJob = name === "maintain-ack-4405.yml" && jobName === "maintain";
+      const maintenanceJob = (name === "maintain-ack-4405.yml" && jobName === "maintain") ||
+        (name === directoryTlsWorkflow && jobName === "renew");
       const environment = job.environment?.name ?? job.environment;
       if (environment === "ack-4405-maintenance" && !maintenanceJob)
         errors.push(`${name}/${jobName}: only isolated maintenance may use the 4405 Environment`);
@@ -349,6 +351,7 @@ function validateDeployProduction(errors, workflows) {
           ACK_4405_COMMAND: "${{ inputs.command }}",
         }, run: "exec node deploy/ack/isolated-maintenance.ts"},
       ])) errors.push("Isolated ACK maintenance requires the fixed 4405 queue, protected identity and bounded command");
+  validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], deploySetupSteps);
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};
