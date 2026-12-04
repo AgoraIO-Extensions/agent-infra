@@ -47,7 +47,12 @@ function fixture(
 	const repository = "AgoraIO-Extensions/agent-infra";
 	const branch = "topic/helm-fence";
 	const run = { runId: "42", attempt: "1" };
-	const provenance = { slot: id, branch, sourceSha, ...run };
+	const provenance = {
+		...(id === "p1" ? {} : { slot: id }),
+		branch,
+		sourceSha,
+		...run,
+	};
 	const siteImage = `registry.example.test/preview/${id}/platform-api@sha256:${"d".repeat(64)}`;
 	const executorSha = "e".repeat(40);
 	const release = {
@@ -84,14 +89,17 @@ function fixture(
 			}),
 		);
 	const prior = { ...provenance, runId: "41", sourceSha: "8".repeat(40) };
-	let fixtureActive = !!priorFixture;
+	const hadFixture = Boolean(priorFixture && priorFixture !== "omitted");
+	let fixtureActive = hadFixture && priorFixture !== "revoked";
 	saveMarker(
 		priorFixture
 			? {
 					...prior,
 					state: "deployed",
 					revision: "2",
-					browserSite: JSON.stringify({ fixture: priorFixture }),
+					...(hadFixture && {
+						browserSite: JSON.stringify({ fixture: priorFixture }),
+					}),
 				}
 			: { state: "initializing", freshDestroy: "true" },
 	);
@@ -332,7 +340,33 @@ function fixture(
 			},
 		}),
 	);
-	const kube = (args) => {
+	const kube = (args, input) => {
+		if (
+			args[0] === "create" &&
+			args[2]?.endsWith("/selfsubjectaccessreviews")
+		) {
+			const { apiVersion, kind, spec } = JSON.parse(input);
+			assert.deepEqual(spec.resourceAttributes, {
+				namespace,
+				group: "rbac.authorization.k8s.io",
+				resource: "rolebindings",
+				name: "browser-acceptance-site-reader",
+				verb: "get",
+			});
+			state("read site authorization");
+			return JSON.stringify({
+				apiVersion,
+				kind,
+				status: { allowed: fixtureActive },
+			});
+		}
+		if (args.includes("--ignore-not-found")) {
+			assert(
+				!["rolebindings", "roles"].includes(args[1]),
+				"ordinary writer must not probe forbidden fixture RBAC",
+			);
+			return "";
+		}
 		if (args[2] === "kube-system") return "test-cluster";
 		if (args[1] === "ingress") return JSON.stringify({ items: [] });
 		assert.equal(args[2], namespace);
@@ -570,6 +604,18 @@ for (const state of ["rotated", "revoked", "expired"]) {
 		);
 	});
 }
+
+test("ordinary p1 rollback does not require inspection of unregistered fixture RBAC", async (t) => {
+	const f = fixture(t, "p1", "fixture upgrade failure", undefined, "omitted");
+	await assert.rejects(f.run(), /fixture upgrade failure/);
+	assert.ok(f.phase.includes("read site authorization"));
+	assert.ok(!f.phase.includes("retire browser site"));
+	assert.equal(
+		Buffer.from(f.marker().data.state, "base64").toString(),
+		"deployed",
+	);
+	assert.equal(Buffer.from(f.marker().data.revision, "base64").toString(), "4");
+});
 
 test("a rotating protected material source cannot publish the new verified revision", async (t) => {
 	const f = fixture(t, "p2", "material version changed");

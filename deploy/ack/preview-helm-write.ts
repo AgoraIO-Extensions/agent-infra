@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runPreviewCertificate } from "./preview-certificate.ts";
-import { installBrowserSite, projectBrowserSite, retireBrowserSite, verifyBrowserSiteAdmission, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
+import { installBrowserSite, previewBrowserSiteNeedsRetirement, projectBrowserSite, retireBrowserSite, verifyBrowserSiteAdmission, type PreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { verifyPreviewBrowserSite, type BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { previewImagePullContext } from "./preview-render-values.ts";
 import { renderPreviewChart } from "./preview-chart.ts";
@@ -129,7 +129,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	let startedSite = false;
 	try {
 		checkState();
-		if (installed || fixture) retireBrowserSite(namespace, namespaceUid, kube, checkState);
+		if (fixture || installed && previewBrowserSiteNeedsRetirement(namespace, namespaceUid, kube))
+			retireBrowserSite(namespace, namespaceUid, kube, checkState);
 		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
 		single.prepare(firstInstall);
 		assertMaterialsCurrent?.();

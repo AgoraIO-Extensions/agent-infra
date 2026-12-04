@@ -385,6 +385,29 @@ test("the fixed writer installs one revision and retires only its own namespace 
 	]);
 	assert.equal(deleted.at(-1), "configmaps");
 	assert.equal(live.size, 0);
+
+	const abandonedPolicy = resources.find(
+		(object) =>
+			object?.kind === "NetworkPolicy" &&
+			object.metadata.name === "browser-acceptance-site",
+	);
+	abandonedPolicy.metadata.uid = "policy-uid";
+	abandonedPolicy.metadata.resourceVersion = "5";
+	abandonedPolicy.metadata.ownerReferences = [
+		{ apiVersion: "v1", kind: "Namespace", name: site.namespace, uid },
+	];
+	abandonedPolicy.metadata.labels = {
+		"app.kubernetes.io/managed-by": browserSiteWriter,
+	};
+	live.set("networkpolicies", abandonedPolicy);
+	live.set("pod", { metadata: { name: "browser-acceptance-site-0" } });
+	const before = deleted.length;
+	assert.throws(
+		() => retireBrowserSite(site.namespace, uid, kube, check),
+		/PREVIEW_BROWSER_SITE_INVALID/,
+	);
+	assert.equal(deleted.length, before);
+	assert.ok(live.has("networkpolicies"));
 });
 
 test("the host-keyed protected registration is unique across slots and binds the namespace UID", async (t) => {
@@ -701,12 +724,28 @@ test("the installer admits a registered fixture, grants only named access, and r
 		apiVersion: "rbac.authorization.k8s.io/v1",
 		rules: [{ apiGroups: [""], resources: ["pods"], verbs: ["get"] }],
 	});
+	const singular = new Map([
+		["rolebindings", "rolebinding"],
+		["ingresses", "ingress"],
+		["statefulsets", "statefulset"],
+		["certificates", "certificate"],
+		["services", "service"],
+		["networkpolicies", "networkpolicy"],
+		["roles", "role"],
+		["configmaps", "configmap"],
+	]);
+	let unreadable;
 	const kube = (args, input) => {
 		if (args[0] === "get" && args[2] === "kube-system") return site.clusterUid;
 		if (args[0] === "get") {
 			const at = args.indexOf("-n");
+			if (args[1] === unreadable) throw Error("configured read unavailable");
 			const object = objects.get(
-				key(args[1], args[2], at === -1 ? "" : args[at + 1]),
+				key(
+					singular.get(args[1]) ?? args[1],
+					args[2],
+					at === -1 ? "" : args[at + 1],
+				),
 			);
 			return object ? JSON.stringify(object) : "";
 		}
@@ -797,13 +836,68 @@ test("the installer admits a registered fixture, grants only named access, and r
 	const before = changes.length;
 	configurePreviewBrowserSite(site, registration, "configure", kube);
 	assert.equal(changes.length, before);
+	const target = put("Namespace", namespace, "", {
+		apiVersion: "v1",
+		metadata: { labels: { "agent-infra.agora.io/environment": site.slot } },
+	});
+	const workload = [
+		[
+			"RoleBinding",
+			"rbac.authorization.k8s.io/v1",
+			"browser-acceptance-site-reader",
+		],
+		["Ingress", "networking.k8s.io/v1", "browser-acceptance-site"],
+		["StatefulSet", "apps/v1", "browser-acceptance-site"],
+	].map(([kind, apiVersion, name]) =>
+		put(kind, name, namespace, {
+			apiVersion,
+			metadata: {
+				labels: { "app.kubernetes.io/managed-by": browserSiteWriter },
+				ownerReferences: [
+					{
+						apiVersion: "v1",
+						kind: "Namespace",
+						name: namespace,
+						uid: target.metadata.uid,
+					},
+				],
+			},
+		}),
+	);
+	assert.equal(
+		objects.has(key("ConfigMap", "browser-acceptance-site", namespace)),
+		false,
+	);
+	const [grant, route] = workload;
+	const owner = route.metadata.ownerReferences[0];
+	owner.uid = "other-namespace-instance";
+	assert.throws(
+		() => configurePreviewBrowserSite(site, registration, "revoke", kube),
+		/PREVIEW_BROWSER_SITE_INVALID/,
+	);
+	assert.ok(objects.has(grant.metadata.uid));
+	assert.ok(objects.has(route.metadata.uid));
+	assert.ok(objects.has(ingress.metadata.uid));
+	owner.uid = target.metadata.uid;
+	unreadable = "statefulsets";
+	assert.throws(
+		() => configurePreviewBrowserSite(site, registration, "revoke", kube),
+		/configured read unavailable/,
+	);
+	assert.ok(workload.every((item) => objects.has(item.metadata.uid)));
+	assert.ok(objects.has(ingress.metadata.uid));
+	unreadable = undefined;
 	configurePreviewBrowserSite(site, registration, "revoke", kube);
+	assert.ok(workload.every((item) => !objects.has(item.metadata.uid)));
 	assert.deepEqual(original.spec.matchConditions, [
 		{ name: "slot-scope", expression: "original" },
 	]);
 	assert.equal(deployer.rules.length, 1);
-	assert.equal(objects.size, 2);
+	assert.equal(objects.size, 3);
 	assert.equal(objects.has(key("ConfigMap", receiptName, control)), false);
+	const after = changes.length;
+	configurePreviewBrowserSite(site, registration, "revoke", kube);
+	assert.equal(changes.length, after);
 });
 
 test("independent site UID pins survive precheck and reject cross-branch replacement", async (t) => {

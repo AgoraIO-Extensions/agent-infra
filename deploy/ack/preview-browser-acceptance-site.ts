@@ -206,12 +206,30 @@ function readSiteResource([kind, apiVersion, resource, name]: SiteResource, name
 	return value;
 }
 
+function sitePodExists(namespace: string, kube: SiteClient) {
+	return Boolean(kube(["get", "pod", browserSiteName + "-0", "-n", namespace, "--ignore-not-found", "-o", "name"]).trim());
+}
+
+export function previewBrowserSiteNeedsRetirement(namespace: string, namespaceUid: string, kube: SiteClient) {
+	const apiVersion = "authorization.k8s.io/v1";
+	const kind = "SelfSubjectAccessReview";
+	const response = JSON.parse(kube(["create", "--raw", "/apis/" + apiVersion + "/selfsubjectaccessreviews", "-f", "-"], JSON.stringify({
+		apiVersion, kind,
+		spec: { resourceAttributes: { namespace, group: "rbac.authorization.k8s.io", resource: "rolebindings", name: browserSiteName + "-reader", verb: "get" } },
+	})));
+	assert(response?.apiVersion === apiVersion && response.kind === kind && !response.status?.evaluationError &&
+		typeof response.status?.allowed === "boolean" && !(response.status.allowed && response.status.denied), invalid);
+	// Ordinary slots have no named reader grant. An unreadable grant cannot hide other live fixture resources.
+	return response.status.allowed || siteResources.some(descriptor =>
+		!descriptor[1].startsWith("rbac.authorization.k8s.io/") && readSiteResource(descriptor, namespace, namespaceUid, kube)) ||
+		sitePodExists(namespace, kube);
+}
+
 export function retireBrowserSite(namespace: string, namespaceUid: string, kube: SiteClient, check: () => void) {
-	// The ConfigMap is installed first and retired last, including interrupted installs.
-	const anchor = siteResources.at(-1)!;
-	if (!readSiteResource(anchor, namespace, namespaceUid, kube)) return;
-	for (const descriptor of siteResources) {
-		const value = readSiteResource(descriptor, namespace, namespaceUid, kube);
+	const inventory = siteResources.map(descriptor => [descriptor, readSiteResource(descriptor, namespace, namespaceUid, kube)] as const);
+	for (const [descriptor, value] of inventory) {
+		// Foreground StatefulSet deletion also waits for its Pod. Keep isolation intact if an orphan remains.
+		if (descriptor[0] === "NetworkPolicy") assert(!sitePodExists(namespace, kube), invalid);
 		if (!value) continue;
 		const [, apiVersion, resource, name] = descriptor;
 		const scope = apiVersion === "v1" ? "/api/" : "/apis/";
@@ -223,6 +241,8 @@ export function retireBrowserSite(namespace: string, namespaceUid: string, kube:
 			kube(["wait", "--for=delete", resource + "/" + name, "-n", namespace, "--timeout=30s"]);
 		assert(!readSiteResource(descriptor, namespace, namespaceUid, kube), invalid);
 	}
+	for (const descriptor of siteResources) assert(!readSiteResource(descriptor, namespace, namespaceUid, kube), invalid);
+	assert(!sitePodExists(namespace, kube), invalid);
 	check();
 }
 
