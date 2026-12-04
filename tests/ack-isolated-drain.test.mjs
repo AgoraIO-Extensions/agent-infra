@@ -922,6 +922,23 @@ test("the original operation preserves distinct observed rejection and unavailab
 	}
 });
 
+test("a connected probe with an unavailable target restart count cannot plan drain", async (t) => {
+	const h = harness(t);
+	h.options.probeTargetChange = "restart-count-unavailable";
+	await assert.rejects(h.execute("plan-core-drain"), /PROBE_UNCONFIRMED/u);
+	await h.execute("core-drain-status", "d");
+	assert.equal(h.report.at(-1).networkPolicy, "unknown");
+	assert.equal(h.report.at(-1).code, "PROBE_TARGET_UNVERIFIED");
+	assert.equal(h.report.at(-1).cleanup, "confirmed");
+	assert.equal(h.report.at(-1).remainingProbeObjects, 0);
+	const record = JSON.parse(
+		Buffer.from(h.slot().data["operation.json"], "base64"),
+	);
+	assert.equal(record.probeResult.samples[0].outcome, "connected");
+	await assert.rejects(h.execute("drain-core"), /EVIDENCE_REQUIRED/u);
+	assert.equal(h.writes(), 0);
+});
+
 test("the maintenance entry reads the adopted catalog using only the supplied Ready API Pod", async (t) => {
 	const publicationId = "original-codex-publication";
 	const imageDigest = sdkImage.split("@")[1];

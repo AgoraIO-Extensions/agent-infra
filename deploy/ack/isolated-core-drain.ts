@@ -250,16 +250,15 @@ type ProbeMeasurement = {
 type ProbeResult = ProbeMeasurement & { cleanup: "confirmed" | "unconfirmed" };
 
 function probeFailure(dir: string, code: string, node?: { index: number; step: string }): ProbeMeasurement {
-	if (!node || !["PROBE_NOT_CONNECTED", "PROBE_NOT_BLOCKED"].includes(code))
-		return { networkPolicy: "unknown", code };
+	if (!node) return { networkPolicy: "unknown", code };
 	try {
 		const { failed } = JSON.parse(readFileSync(join(dir, "results", `n${node.index}.json`), "utf8"));
 		const samples: ProbeMeasurement["samples"] = failed?.samples;
 		if (failed?.code === code && failed.step === node.step && Array.isArray(samples) &&
 			samples.length && samples.every(sample => Number.isFinite(Date.parse(sample?.at)) && probeOutcomes.has(sample?.outcome))) {
-			const observedFailure = (outcome: string) => code === "PROBE_NOT_CONNECTED"
-				? blockedOutcomes.has(outcome)
-				: outcome === "connected";
+			const observedFailure = (outcome: string) =>
+				(code === "PROBE_NOT_CONNECTED" && blockedOutcomes.has(outcome)) ||
+				(code === "PROBE_NOT_BLOCKED" && outcome === "connected");
 			const observed = failed.targetVerified === true && samples.some(sample => observedFailure(sample.outcome));
 			return { networkPolicy: observed ? "failed" : "unknown",
 				code, step: node.step, nodeIndex: node.index, samples };

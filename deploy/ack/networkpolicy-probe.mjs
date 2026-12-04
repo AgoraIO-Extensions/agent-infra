@@ -604,14 +604,13 @@ export async function recordProbeStepV1({
 		fail("STEP_OUT_OF_ORDER");
 
 	const pod = targetPod(kubectl, run, entry);
-	const restartCount = pod.status.containerStatuses?.[0]?.restartCount;
 	const snapshot = {
 		pod: pod.metadata.name,
 		uid: pod.metadata.uid,
 		podIP: pod.status.podIP,
-		restartCount: restartCount ?? 0,
+		restartCount: pod.status.containerStatuses?.[0]?.restartCount,
 	};
-	if (snapshot.restartCount !== 0) fail("PROBE_TARGET_CHANGED");
+	if ((snapshot.restartCount ?? 0) !== 0) fail("PROBE_TARGET_CHANGED");
 	if (!results.target) results.target = snapshot;
 	else if (results.target.uid !== snapshot.uid) fail("PROBE_TARGET_CHANGED");
 	for (const source of ["sourceWorker", "sourceOther"]) {
@@ -648,7 +647,8 @@ export async function recordProbeStepV1({
 		const afterRestartCount = after.status.containerStatuses?.[0]?.restartCount;
 		if (after.metadata.uid !== snapshot.uid || (afterRestartCount ?? 0) !== 0)
 			fail("PROBE_TARGET_CHANGED");
-		return Boolean(snapshot.uid) && restartCount === 0 && afterRestartCount === 0;
+		if (!snapshot.uid || snapshot.restartCount !== 0 || afterRestartCount !== 0)
+			fail("PROBE_TARGET_UNVERIFIED");
 	};
 	let settled;
 	try {
@@ -668,21 +668,25 @@ export async function recordProbeStepV1({
 			settleMs,
 			intervalMs,
 		});
+		verifyTarget();
 	} catch (error) {
-		if (error instanceof NetworkPolicyProbeError && error.samples) {
+		if (!(error instanceof NetworkPolicyProbeError)) throw error;
+		const samples = settled?.samples ?? error.samples;
+		if (samples) {
 			let targetVerified = false;
-			try {
-				targetVerified = verifyTarget();
-			} catch {
-				// Preserve the sampling failure even when the target cannot be confirmed.
+			if (!settled) {
+				try {
+					verifyTarget();
+					targetVerified = true;
+				} catch {
+					// Preserve the sampling failure even when the target cannot be confirmed.
+				}
 			}
-			results.failed = { step, code: error.code, samples: error.samples, targetVerified };
+			results.failed = { step, code: error.code, samples, targetVerified };
 			writeJson(resultsFile(dir, index), results);
 		}
 		throw error;
 	}
-	// The target must have stayed the same Pod while the probe ran.
-	verifyTarget();
 	results.steps[step] = {
 		at: settled.at,
 		outcome: settled.outcome,
