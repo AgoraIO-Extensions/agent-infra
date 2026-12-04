@@ -70,5 +70,5 @@ node scripts/dev-agents/state.mjs blocker list
 ## helm 部署仓库
 
 - helm 仓库的 PR 由发布 Agent 负责；评审 Agent PASS 后才合入。
-- 只改环境配置、私有渲染入口与密钥；脚本、chart 和测试放进 agent-infra。
+- 改动范围与冻结规则见[工作流 Spec §10.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署仓库内容」。
 - Draft 用标题前缀 `[DRAFT]` 表示。

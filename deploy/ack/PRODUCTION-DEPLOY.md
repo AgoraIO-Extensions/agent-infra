@@ -1,7 +1,8 @@
 # 生产部署执行器
 
 `Deploy production` workflow 在 ACK 集群内的临时 runner（标签 `agent-infra-deploy`）上执行 Helm
-部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 来自执行器同一 main 提交。规则以
+部署仓库的环境配置与 `agent-infra/deploy.sh prod <command>`，chart 来自执行器同一 main 提交。部署逻辑正按
+[ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md) 分批迁入本仓库，迁移完成的命令由执行器直接运行。规则以
 [工作流 Spec §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)
 为准，本文只说明用法。
 
@@ -19,7 +20,7 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
 | `accept` | 业务验收冒烟 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
-| `deploy` | 审批检查（`deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
+| `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；部署负责人随后在部署仓库 revert 对应提交 |
 
 `version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。
@@ -103,7 +104,7 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 - 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
   `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
-  RBAC 与部署 Secret 由 Helm 部署仓库的 `agent-infra/runners/` 安装，说明见该目录的 README。
+  RBAC 与部署 Secret 在 runner 安装逻辑迁入本仓库之前，由 Helm 部署仓库的 `agent-infra/runners/` 安装，说明见该目录的 README。
 
 执行器启动使用官方 codeload 的固定 main SHA 归档和 runner 自带 Node.js 24，
 执行脚本前通过 GitHub API 核对请求 SHA 与归档完整 tree。

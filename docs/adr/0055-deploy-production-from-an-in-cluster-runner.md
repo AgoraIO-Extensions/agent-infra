@@ -1,6 +1,7 @@
 # 由集群内 runner 执行生产部署，标准镜像从内部 Registry 拉取
 
 状态：工作流 Spec §10.3 与 §10.4 随本变更评审；实现见 [#4502](https://github.com/AgoraIO-Extensions/agent-infra/issues/4502) 的子 Issue。
+部署仓库分工已被 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md) 取代，包括开头「执行 Helm 部署仓库的既有入口」与「按 tag 部署与 chart 分工」一节。
 
 生产 lane 的 Helm 部署本身只需约 1 分钟，但每次升级都由 Agent 会话手工串联预热、部署、验证和验收，
 并手写交接，会话停顿会让一次升级拖到数小时。标准镜像从 GHCR 冷拉也慢且不稳定：2026-11-24 在生产
@@ -36,6 +37,9 @@ GitHub 侧新增一个只能写入单个 project 的 Registry 推送凭据。镜
 实测无法在可用时间内推送到内部 Registry，后改为同一集群内另一组专用 runner，原因见 §10.4。
 
 ## 按 tag 部署与 chart 分工
+
+> 本节的部署仓库分工已被 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md) 取代：部署逻辑也由本仓库提供，
+> 部署仓库只保存环境数据、密钥与环境适配代码。版本解析规则不变。
 
 本仓库 main 提供可信执行器与通用 chart；Helm 部署仓库 main 只提供环境配置、私有渲染入口与
 密钥。版本从成功的 `Publish images` 正式 tag 回执解析，渲染引用的全部 digest 必须通过内部 Registry

@@ -350,7 +350,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
 之后的版本只做一次回归冒烟，不因升级重新执行已签收 AC 的整套矩阵。最小冒烟包含：
 
 1. 在该部署通过正式业务验收入口新建 Session，完成一次执行并回读 `completed` 和结果；
-   生产使用 `deploy.sh prod accept`，预览使用目标槽位的 `accept`。
+   生产使用 `Deploy production` workflow 的 `accept` 命令，预览使用目标槽位的 `accept`。
 2. 按该 Issue 已批准的场景、权限和样本约束，执行一条关键路径并保存可回读结果。
 
 升级冒烟按上述环境规则记录本次部署的版本标识、Helm revision、Session/Execution、关键路径和结果，
@@ -361,7 +361,8 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
 
 生产 lane（namespace/release 均为 `agent-infra`）的部署由本仓库的部署 workflow 触发，
 在 ACK 集群内的临时 self-hosted runner 上执行本仓库 main 的通用 chart 与 Helm 部署仓库 main 的环境配置。决策背景见
-[ADR-0055](../adr/0055-deploy-production-from-an-in-cluster-runner.md)。
+[ADR-0055](../adr/0055-deploy-production-from-an-in-cluster-runner.md)；部署逻辑与部署仓库的分工见
+[ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)。
 
 - **执行位置**：runner 由集群内的 runner controller 按需创建，运行在专用 namespace，以仓库级
   runner 注册到本仓库，只接受部署 workflow 使用的专用标签。组织当前套餐不能建立自定义 runner group，
@@ -400,7 +401,7 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
 - **发布通道的回滚恢复**。回滚沿用原历史资格、`production-approval` 和唯一生产写入队列。若目标早于
   专用端口，Plan 将恢复范围及需要滚动 API 一并纳入原审批。Apply 先通过现有 TLS 端口完成前置核对，
   执行正式 Helm rollback 并确认回滚后的 revision 已部署。专用端口随旧声明移除时暂停生产发布。在同一
-  已批准窗口内，集群安装者使用既有安装身份与 kubeconfig 执行部署仓库中已评审的基础设施恢复步骤。
+  已批准窗口内，集群安装者使用既有安装身份与 kubeconfig 执行已评审的基础设施恢复步骤；这些步骤迁入本仓库之前位于部署仓库。
   该步骤只在原代理 ConfigMap 补 TLS 监听、在原 API Deployment 的 TLS sidecar 补容器端口并等待滚动就绪，
   随后在原 ClusterIP Service 补端口。保留回滚目标的 App source、tag、publication ID、原镜像、其余容器字段、
   业务配置和 PVC。
@@ -433,24 +434,44 @@ OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述
   `deploymentRelease` 读回版本与镜像；旧 release 首次迁移须逐镜像核对现场与迁移回执一致，
   不从 `lane.json` 推断版本。较新的 failed/pending revision 须先由部署 owner 处置。
   计划绑定生产 revision 与发布回执，Apply 重新解析且必须一致。
-  环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与私有 `scripts/render-values.mjs`
-  输出；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
+  环境输入依次为 `values-prod.yaml`、`values-generic-chart-prod.yaml` 与渲染输出。渲染输出在迁移到本仓库之前
+  仍由部署仓库 `scripts/render-values.mjs` 生成；域名授权与公共仓库变量由环境目录提供。Operations 配置继续使用内容哈希不可变 Secret，
   全新安装先以 `bootstrap.databaseOnly=true` 创建数据库与 bootstrap Secrets，再完整 upgrade 执行
   migration Hooks。部署计划读取该环境在集群中保存的模板验证与容量结果，核对发布来源、目标环境、
   模板及保留镜像的 digest、完整容量配置和证据内容。已有生产结果须与当前 revision 的实装配置匹配方可导入。
   Apply 在既有审批后补齐缺失或失效的测量，重新核对门禁并执行完整 diff 后才部署。
   运行期间产生的模板验证与容量结果由集群持久保存。
-- **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 位于
-  `agent-infra/runners/`，监控 chart 位于 `agent-infra/observability/`。`environments/` 与 `.secrets/`
+- **部署仓库目录**：本仓库在 Helm 部署仓库只使用顶层目录 `agent-infra/`；集群内 runner 与监控的部署输入分别位于
+  `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
   只含 `prod` 与 preview 槽位 `p1`–`p5`；测试 namespace、探针和一次性验收 lane 的输入不提交到部署仓库。
   执行器克隆部署仓库 main 后在回执中列出不符合的条目，不改变部署结论。
+- **部署仓库内容**：部署仓库只保存环境数据（`values-*.yaml`、`environments/` 下的环境声明，以及 runner 与监控的
+  values 和各集群声明）、`.secrets/`，以及两类环境适配代码：员工目录源 `environments/<env>/directory-source/`，以及 chart 挂载给 API 与
+  Worker 的环境配置模块：`.secrets/<env>/config/{api,worker}/` 下的 `configuration.mjs` 及同目录辅助模块。部署逻辑、chart，以及 runner 与监控的安装逻辑
+  都由本仓库提供，执行器运行所在受保护 main 提交的实现。`deploy.sh` 各命令与 `scripts/*.mjs` 改写为 TypeScript；
+  在验收 Pod 内运行或供人工使用的 shell 可保留，`verify-source.mjs` 与 `scripts/vendor/` 随自带 chart 删除。
+  迁入的代码和本仓库已有的部署代码、chart 都不写域名、namespace、IngressClass、Registry 前缀或预览槽位等环境取值，
+  一律从环境数据读取，p1–p5 都能配置。生产与 p1 只渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
+  - **迁移**按命令分批进行，依次为渲染输入、只读命令、写命令、预检和验收、手工运维命令，最后删除部署仓库入口与
+    自带 chart，并迁移 runner 与监控。每批先在 p1 跑通，再在生产成功运行一次，然后删除部署仓库中的旧代码。不设新旧
+    双跑期，渲染以离线逐字节对比证明新旧一致。迁移完成前，尚未迁移的命令与安装步骤仍由部署仓库
+    `agent-infra/deploy.sh`、`scripts/`、`runners/` 和 `observability/` 提供；`deploy.sh` 与 `scripts/` 不再增加功能，
+    生产发版必需的缺陷修复与迁移后的删除除外。
+  - 迁移后的代码能读取 Helm 历史中所有保留 revision 的部署仓库数据格式；某种旧格式不再被保留的 revision 使用后，
+    删除对它的兼容。
+  - 只服务于已不存在状态的代码直接删除，不迁移：旧 release 首次迁移及 `release-migration.json`，`cutover` 与
+    `cutover-rollback`；v0.1.7 的 revision 移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定。删除时一并移除本节
+    对应的规则，包括「部署输入」中的旧 release 首次迁移和「回执」中旧 release 迁移的无 tag 记录。
+  - 迁移完成后，目录检查同时列出两类环境适配代码以外的可执行文件，仍只写入回执。
 - **密钥基准**：部署计划与审批复检以 Helm 部署仓库 main 的 `.secrets/prod/` 预渲染。
   Apply 通过审批、镜像检查与 main 复核后，将变更同步到执行器 namespace 的专用 Secret。
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
   预检证据、已采纳的模板验证与实测容量结果独立保存。同步回执只列变化的相对路径和 SHA-256，
   删除项记录原内容摘要。
 - **命令**：只开放 `diff`、`deploy`、`verify`、`status`、`accept` 冒烟和 `rollback`。
-  `cutover`、`cutover-rollback` 和 `destroy` 继续由部署负责人人工执行。
+  `destroy` 继续由部署负责人人工执行；`cutover` 与 `cutover-rollback` 在删除前同样只由部署负责人人工执行。其余运维命令（`publication-status`、
+  `publication-resume`、`reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
+  迁入本仓库后也不加入执行器。
 - **审批模式**按开发和正式发版阶段配置。以下三种情况都经过 `production-approval`。开发阶段
   将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：

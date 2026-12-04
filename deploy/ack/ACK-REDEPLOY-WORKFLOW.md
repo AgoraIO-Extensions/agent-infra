@@ -13,14 +13,14 @@ API Agent 创建和入口验收入口；每次真实运行仍必须以当前 sou
 
 ## 部署仓库交付与失败反馈
 
-将 ACK Helm 交付到独立部署仓库时，保存完整 chart、上游 exact source SHA、逐文件 SHA-256、
-同一次 full release 的 run/attempt 和镜像 manifest。部署仓库入口显式设置 `ACK_CHART_DIR`，
-再调用对应 clean source checkout 的 `redeploy.sh`；source/image/config、ownership 和实际回读
+chart 与部署逻辑由本仓库提供，不再向部署仓库交付 chart 副本；部署仓库现有的自带 chart 在迁移完成时删除，见
+[ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。每次运行记录上游 exact source SHA、chart 逐文件 SHA-256、
+同一次 full release 的 run/attempt 和镜像 manifest。`redeploy.sh` 默认使用所在 clean source checkout 的 chart；
+使用其他 chart 目录时显式设置 `ACK_CHART_DIR`。source/image/config、ownership 和实际回读
 门禁继续适用。`run-capsule.ts` 会清除继承的 `ACK_*` 变量，仅在父进程设置该路径不能证明
-使用了部署仓库 chart。私有输入仍保存在仓库外，不将配置模块、凭据或浏览器状态混入 chart。
+使用了指定的 chart。私有输入仍保存在仓库外，不将配置模块、凭据或浏览器状态混入 chart。
 capsule 可显式设置 `ACK_CHART_DIR` 为包内私有目录，并将该目录列入 `directories`；入口保留完整 chart 的原目录路径。
-部署仓库单独修正 Helm 运维内容时，分别保存上游 chart 基线和最终文件 hash，并记录变更原因；
-不将 Helm 修正伪装成上游应用源码，也不改写镜像 manifest 的 source SHA。
+Helm 运维内容的修正作为 chart 变更在本仓库提交，不改写镜像 manifest 的 source SHA。
 
 已有环境的 values 回放须保留 raw user overrides 中显式 `null` 的含义，比较最终渲染与现场
 manifest，避免默认调度条件重新出现；不能只依据合并后的 `helm get values -a`。部署前回读
@@ -33,7 +33,7 @@ dry-run 不会替 Job controller 创建 Pod，不能覆盖 quota 对实际 Pod �
 SKI/AKI 扩展；单个客户端兼容模式下的成功不能覆盖严格客户端的真实失败。
 
 每次执行单独保存成功或失败 attempt。任一阶段失败后停止后续步骤，先核对写入状态并将
-错误类别、根因或 unknown、修正和新增预检反哺流程与部署内容，再从部署仓库入口执行完整
+错误类别、根因或 unknown、修正和新增预检反哺流程与部署内容，再从入口执行完整
 的新 attempt。保留原失败结果，不以临时补丁、后来恢复或 Helm 成功代替原 attempt 的结果。
 
 ## 收尾与定向变更
@@ -937,7 +937,7 @@ ACK_RUNTIME_INPUT_SUCCESSOR_FILE=/private/ack/attempt/successor.private.json \
 
 它执行与 `apply` 相同的模板采用、容量和 owner/UID/namespace 校验，并复用冻结的采用记录，
 但不写 Secret、不改 Deployment、不提升本地文件。输出列出每个挂载 Secret 的名称、UID、
-resourceVersion、消费组件、变化键、Deployment revision 和完整最终数据。部署仓库的发布器据此
+resourceVersion、消费组件、变化键、Deployment revision 和完整最终数据。发布器据此
 创建新的不可变 Secret，通过 Helm 改绑并回读挂载字节；原 Secret 保持不变。
 
 原模板候选过期后，`successor-plan` 仍复用已采用记录的前提是：每个挂载 Secret 中的记录都与候选、
