@@ -154,7 +154,7 @@ export async function publishSingleAgentTemplateValidation<T>(deployment: {
 		await verifyBinding();
 		const sessionCompute = readSingleAgentSessionCompute(expected.kubeconfig, expected.context.namespace);
 		assert.equal(sessionCompute, measured.sessionCompute, "RUNTIME_INPUT_COMPUTE_DRIFT");
-		const observed = await readSingleAgentTemplateValidationInput(measured.expectations, expected.templateId, expected.context, sessionCompute);
+		const observed = await readSingleAgentTemplateValidationInput(measured.expectations, expected.templateId, expected.context, sessionCompute, measured.capacityPolicy);
 		assert(observed.candidateBytes.equals(measured.candidateBytes) && observed.preflightBytes.equals(measured.preflightBytes)
 			&& observed.capacityFileSha256 === measured.capacityFileSha256,
 			"RUNTIME_INPUT_LOCAL_DRIFT");
@@ -458,7 +458,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 		const measuredBytes = await privateBytes(file);
 		const measured = JSON.parse(measuredBytes.toString("utf8"));
 		const preflight = await privateJson(expected.preflightFile);
-		assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, acs?.session);
+		assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, acs?.session, capacity);
 		const request = bodies.find((b: any) => b.source?.kind === "standard" && b.source.templateId === expected.templateId);
 		await adoptMeasuredProfile(request, expected, file, measuredBytes);
 	}

@@ -4787,6 +4787,9 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 		);
 	await assert.rejects(publish(), /RUNTIME_INPUT_TRIAL_TARGET_INVALID/u);
 	assert.deepEqual(f.mutations, []);
+	f.capacity.storageSize = "20Gi";
+	f.capacity.storageClassName = "disk";
+	await f.save(f.files.capacity, f.capacity);
 	const entry = f.templates[0];
 	entry.transport = "paseo-sdk-pod";
 	const list = JSON.parse(await readFile(f.files.templates));
@@ -4810,6 +4813,8 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 	};
 	await f.save(capacityFile, {
 		...measured,
+		storageSize: f.capacity.storageSize,
+		storageClassName: f.capacity.storageClassName,
 		transport: entry.transport,
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
@@ -4959,6 +4964,8 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 		transport: entry.transport,
 		sessionRuntimePlacement,
 		computeInstanceId: "acs-sample",
+		storageSize: f.capacity.storageSize,
+		storageClassName: f.capacity.storageClassName,
 		resourceConfigurationHash: workloadResourceConfigurationHashV1({
 			...f.capacity,
 			sessionRuntimePlacement,
@@ -4989,6 +4996,29 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 	await assert.rejects(publish(), /RUNTIME_INPUT_CODEX_CONSUMER_INVALID/u);
 	assert.deepEqual(f.mutations, []);
 	f.httpState.consumerFailure = undefined;
+	const sdkReceipt = await loadJson(measuredFile);
+	const beforeSdkDrift = f.mutations.length;
+	for (const drift of [
+		{ storageSize: "25Gi" },
+		{ storageClassName: "wrong-storage" },
+		{
+			observedResources: {
+				...sdkReceipt.observedResources,
+				requests: {
+					...sdkReceipt.observedResources.requests,
+					"ephemeral-storage": "2Gi",
+				},
+			},
+		},
+	]) {
+		await f.save(measuredFile, { ...sdkReceipt, ...drift });
+		await assert.rejects(
+			publish(),
+			(error) => error.receipt?.mutationStatus === "not-applied",
+		);
+		assert.equal(f.mutations.length, beforeSdkDrift);
+	}
+	await f.save(measuredFile, sdkReceipt);
 	const otherRetained = {
 		templateId: "claude",
 		imageDigest: "sha256:" + "9".repeat(64),

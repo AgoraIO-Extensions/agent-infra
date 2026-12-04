@@ -1,4 +1,5 @@
-import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { assertSdkCapacityContainers, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
+import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -6,11 +7,9 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { privateBytes, privateJson } from "./private-input.ts";
 import {
-	piContainerResources,
 	sessionSandboxResourceCostsV1,
 	openCodeCompanionResourceProfileRefV1,
 	parseWorkloadExecutionCapacityV1,
-	resourceQuantityEqualsV1,
 	validateCodexSessionExecutorResourcePolicyV1,
 	validateWorkloadControlResourcesV1,
 	workloadControlResourcesEqualV1,
@@ -82,7 +81,7 @@ function verifyMeasurement(
 		: Array.isArray(facts) && facts.some((fact: any) => fact.phase === "completed") &&
 			!facts.some((fact: any) => ["failed", "unknown"].includes(fact.phase)),
 		"CAPACITY_MODEL_FACT_MISSING");
-	assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedResources, policy.resources) : value.observedResources, policy.resources), "CAPACITY_MEASURED_RESOURCES_DRIFT");
+	assertTemplateCapacityResources(value, policy);
 if (policy.sessionRuntimePlacement) {
   assert.deepEqual(value.sessionRuntimePlacement, policy.sessionRuntimePlacement, "CAPACITY_COMPUTE_DRIFT");
   assert(/^acs-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
@@ -92,31 +91,21 @@ if (policy.sessionRuntimePlacement) {
 			/^eci-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
 		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
 	}
-	if (policy.retainedNativeEci === true || policy.validateRetainedNativeStorage === true) {
-		assert(resourceQuantityEqualsV1(value.storageSize, policy.storageSize), "CAPACITY_STORAGE_SIZE_DRIFT");
-		assert(typeof policy.storageClassName === "string" && policy.storageClassName &&
-			value.storageClassName === policy.storageClassName, "CAPACITY_STORAGE_CLASS_DRIFT");
-	}
 	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
-	if (transport === "paseo-sdk-pod") {
-		const binding = paseoTemplateBinding(templateId, transport);
-		const rows=value.observedContainerResources;
-		assert(Array.isArray(rows) && rows.length===2 &&
-			rows[0]?.name==="runtime" && rows[1]?.name===binding.companionName &&
-			workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(rows[0].resources, piContainerResources(policy.resources,"host",companionCpuLimitPercent)) : rows[0].resources,piContainerResources(policy.resources,"host",companionCpuLimitPercent)) &&
-			workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(rows[1].resources, piContainerResources(policy.resources,"pi",companionCpuLimitPercent)) : rows[1].resources,piContainerResources(policy.resources,"pi",companionCpuLimitPercent)), "CAPACITY_PI_LAYOUT_DRIFT");
-	}
+	if (transport === "paseo-sdk-pod")
+		assertSdkCapacityContainers(value, policy, templateId, companionCpuLimitPercent);
 	const executorMode = templateId === "codex" && transport === undefined && policy.codexSessionExecutor !== undefined;
 	if (policy.sessionRuntimePlacement !== undefined || value.resourceConfigurationHash !== undefined || policy.codexSessionExecutor !== undefined || policy.workspaceSnapshotEgress !== undefined)
 		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
+	if (templateId === "codex")
+		assertTemplateCapacityStorage(value, policy, executorMode || transport !== undefined ||
+			policy.retainedNativeEci === true || policy.sessionRuntimePlacement !== undefined);
 	if (policy.codexSessionExecutor !== undefined) {
 		validateCodexSessionExecutorResourcePolicyV1(policy.codexSessionExecutor);
 		assert.deepEqual(value.codexSessionExecutor, policy.codexSessionExecutor, "CAPACITY_EXECUTOR_POLICY_DRIFT");
-		assert.equal(value.storageSize, policy.storageSize, "CAPACITY_STORAGE_SIZE_DRIFT");
+		if (templateId !== "codex") assert.equal(value.storageSize, policy.storageSize, "CAPACITY_STORAGE_SIZE_DRIFT");
 		assert.deepEqual(value.resourceCosts, expectedCosts(policy, templateId, transport), "CAPACITY_RESOURCE_COST_DRIFT");
 		if (executorMode) {
-			assert(typeof policy.storageClassName === "string" && /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(policy.storageClassName), "CAPACITY_STORAGE_CLASS_MISSING");
-			assert.equal(value.storageClassName, policy.storageClassName, "CAPACITY_STORAGE_CLASS_DRIFT");
 			assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedExecutorResources) : value.observedExecutorResources, policy.codexSessionExecutor.resources), "CAPACITY_EXECUTOR_RESOURCES_DRIFT");
 			assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedInitResources) : value.observedInitResources, policy.codexSessionExecutor.resources), "CAPACITY_INIT_RESOURCES_DRIFT");
 		} else {
@@ -200,8 +189,6 @@ export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemp
 			continue;
 		if (policy.sessionRuntimePlacement && isRetainedNativeCodexBinding(binding, current))
 			policies.set(binding.imageDigest, { ...policy, sessionRuntimePlacement: undefined, retainedNativeEci: true });
-		else if (!policy.sessionRuntimePlacement && policy.storageSize !== undefined && policy.storageClassName !== undefined)
-			policies.set(binding.imageDigest, { ...policy, validateRetainedNativeStorage: true });
 	}
 	return policies;
 }

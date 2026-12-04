@@ -153,6 +153,21 @@ export async function runSingleAgentTemplatePreflight(
 	const preflightFile = join(dir, "preflight.json");
 	await writeFile(validationFile, JSON.stringify(candidate), { mode: 0o600 });
 	await writeFile(preflightFile, JSON.stringify(preflight), { mode: 0o600 });
+	const capacityPolicy = {
+		resources: {
+			requests: { cpu: "100m", memory: "128Mi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "20Gi",
+		storageClassName: "fixture-storage",
+		...(sessionCompute === "acs" && {
+			sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+		}),
+	};
+	const half = {
+		requests: { cpu: "50m", memory: "64Mi" },
+		limits: { cpu: "500m", memory: "1Gi" },
+	};
 	if (sessionCompute)
 		await writeFile(
 			join(dir, "runtime-capacity.receipt.json"),
@@ -162,6 +177,13 @@ export async function runSingleAgentTemplatePreflight(
 				imageDigest: expected.imageDigest,
 				transport: expected.transport,
 				computeInstanceId: sessionCompute + "-test01",
+				storageSize: capacityPolicy.storageSize,
+				storageClassName: capacityPolicy.storageClassName,
+				observedResources: capacityPolicy.resources,
+				observedContainerResources: [
+					{ name: "runtime", resources: half },
+					{ name: "pi-paseo", resources: half },
+				],
 				completedAt: validatedAt,
 				modelOperationCount: 1,
 				terminalStatus: "completed",
@@ -187,8 +209,9 @@ export async function runSingleAgentTemplatePreflight(
 		expected.templateId,
 		context,
 		sessionCompute,
+		capacityPolicy,
 	);
-	return { ...input, expectations, sessionCompute };
+	return { ...input, expectations, sessionCompute, capacityPolicy };
 }
 
 async function loadFixturePublisher() {

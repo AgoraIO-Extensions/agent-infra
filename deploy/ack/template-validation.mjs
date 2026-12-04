@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { assertSdkCapacityContainers, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
 import { renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { createHash } from "node:crypto";
@@ -238,7 +239,7 @@ export async function readTemplateValidationAdoptionInputs(input, expectedContex
 }
 
 /** Bind the cloud instance measured in the capacity receipt to this SDK execution's result. */
-export function assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, sessionCompute) {
+export function assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, sessionCompute, policy) {
 	if (sessionCompute) {
 		const instance = sessionCompute === "acs" ? /^acs-[a-z0-9]{1,64}$/u : /^eci-[a-z0-9]{1,64}$/u;
 		if (!instance.test(measured.computeInstanceId ?? "")) fail("RUNTIME_INPUT_COMPUTE_DRIFT");
@@ -249,6 +250,15 @@ export function assertTemplateCapacityReceipt(measured, preflight, expected, sou
 		measured.modelOperationCount !== preflight.modelOperationCount ||
 		measured.terminalStatus !== "completed" || measured.replyMatched !== true)
 		fail("RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
+	if (expected.templateId === "codex") {
+		const required = Boolean(sessionCompute || expected.transport);
+		assertTemplateCapacityStorage(measured, policy, required);
+		if (required) {
+			assertTemplateCapacityResources(measured, policy);
+			if (expected.transport === "paseo-sdk-pod")
+				assertSdkCapacityContainers(measured, policy, expected.templateId, expected.companionCpuLimitPercent);
+		}
+	}
 }
 
 /**
@@ -257,8 +267,9 @@ export function assertTemplateCapacityReceipt(measured, preflight, expected, sou
  * @param {string} templateId
  * @param {object} expectedContext
  * @param {"acs"|"eci"} [sessionCompute] Session compute required by an ACS deployment.
+ * @param {object} [policy] Deployment-owned resources, PVC configuration, and optional Session placement.
  */
-export async function readSingleAgentTemplateValidationInput(input, templateId, expectedContext, sessionCompute = undefined) {
+export async function readSingleAgentTemplateValidationInput(input, templateId, expectedContext, sessionCompute = undefined, policy = undefined) {
 	if (!templates.includes(templateId)) fail("TEMPLATE_EXPECTATION_INVALID");
 	const expectations = parseExpectations(input, [templateId], Boolean(sessionCompute));
 	const context = templateValidationContextV1Schema.parse(expectedContext);
@@ -270,13 +281,17 @@ export async function readSingleAgentTemplateValidationInput(input, templateId, 
 		fail("VALIDATION_EXPIRED_OR_CLOCK_INVALID");
 	if (!sessionCompute) return receipts;
 	const bytes = await privateFile(join(dirname(expected.validationFile), "runtime-capacity.receipt.json"), "CAPACITY");
-	assertTemplateCapacityReceipt(JSON.parse(bytes), receipts.preflight, expected, expectations.sourceSha, sessionCompute);
+	assertTemplateCapacityReceipt(JSON.parse(bytes), receipts.preflight, expected, expectations.sourceSha, sessionCompute, policy);
 	return { ...receipts, sessionCompute, capacityFileSha256: hash(bytes) };
 }
 
 async function checkSingleAgentPreflight(input, templateId, expectedContext, placement) {
+	const policy = placement
+		? await privateJson(process.env.ACK_WORKLOAD_CAPACITY_FILE, "CAPACITY")
+		: undefined;
+	if (policy && policy.sourceSha !== expectedContext.sourceCommit) fail("PREFLIGHT_TARGET_INVALID");
 	const { candidate, candidateFileSha256, preflightFileSha256, sessionCompute, capacityFileSha256 } =
-		await readSingleAgentTemplateValidationInput(input, templateId, expectedContext, placement?.session);
+		await readSingleAgentTemplateValidationInput(input, templateId, expectedContext, placement?.session, policy);
 	return {
 		schemaVersion: 1, kind: "single-agent-template-preflight-check", templateId,
 		sourceCommit: candidate.sourceCommit, imageDigest: candidate.imageDigest,

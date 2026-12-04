@@ -910,8 +910,14 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 		templates: [{ templateId, driver, imageDigest, configurationRevision, modelId,
 			transport, companionCpuLimitPercent, validationFile, preflightFile }],
 	};
-	const input = await readSingleAgentTemplateValidationInput(expectations, templateId, context, sessionCompute);
-	return { ...input, expectations, outputDirectory, sessionCompute };
+	const capacityPolicy = {
+		resources: controlResources(job),
+		sessionRuntimePlacement: job.sessionRuntimePlacement,
+		storageSize: job.storageSize,
+		storageClassName: job.storageClassName,
+	};
+	const input = await readSingleAgentTemplateValidationInput(expectations, templateId, context, sessionCompute, capacityPolicy);
+	return { ...input, expectations, outputDirectory, sessionCompute, capacityPolicy };
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication) {

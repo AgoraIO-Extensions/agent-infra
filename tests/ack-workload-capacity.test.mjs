@@ -83,8 +83,10 @@ test("Codex SDK capacity binds the actual shared companion and both measured res
 		requests: { cpu: "50m", memory: "64Mi" },
 		limits: { cpu: "500m", memory: "1Gi" },
 	};
+	const storage = { storageSize: "20Gi", storageClassName: "fixture-storage" };
 	const receipt = {
 		...measurement,
+		...storage,
 		transport: "paseo-sdk-pod",
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
@@ -97,6 +99,7 @@ test("Codex SDK capacity binds the actual shared companion and both measured res
 	) => {
 		const bytes = Buffer.from(JSON.stringify(value));
 		return check([{ ...profile, conformanceEvidenceHash: hash(bytes) }], {
+			policy: { ...policy, ...storage },
 			requests: [standard],
 			templates: [selected],
 			evidence: new Map([[imageDigest, bytes]]),
@@ -1157,8 +1160,10 @@ test("the mounted gate requires each retained image's measured profile in the ac
 });
 
 test("ACS capacity requires its own hash, placement and observed ACS instance", () => {
+	const storage = { storageSize: "20Gi", storageClassName: "fixture-storage" };
 	const acs = {
 		...policy,
+		...storage,
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
 	};
 	assert.throws(
@@ -1167,6 +1172,7 @@ test("ACS capacity requires its own hash, placement and observed ACS instance", 
 	);
 	const measured = {
 		...measurement,
+		...storage,
 		resourceConfigurationHash: workloadResourceConfigurationHashV1(acs),
 		sessionRuntimePlacement: acs.sessionRuntimePlacement,
 		computeInstanceId: "acs-synthetic01",
@@ -1200,6 +1206,8 @@ test("ACS capacity requires its own hash, placement and observed ACS instance", 
 test("Codex SDK ACS capacity binds both measured containers without double charging", () => {
 	const acs = {
 		...policy,
+		storageSize: "20Gi",
+		storageClassName: "fixture-storage",
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
 	};
 	const containerResources = {
@@ -1212,13 +1220,15 @@ test("Codex SDK ACS capacity binds both measured containers without double charg
 		resourceConfigurationHash: workloadResourceConfigurationHashV1(acs),
 		sessionRuntimePlacement: acs.sessionRuntimePlacement,
 		computeInstanceId: "acs-sdk01",
+		storageSize: acs.storageSize,
+		storageClassName: acs.storageClassName,
 		observedContainerResources: [
 			{ name: "runtime", resources: structuredClone(containerResources) },
 			{ name: "pi-paseo", resources: structuredClone(containerResources) },
 		],
 	};
-	const verify = () => {
-		const bytes = Buffer.from(JSON.stringify(measured));
+	const verify = (receipt = measured) => {
+		const bytes = Buffer.from(JSON.stringify(receipt));
 		return check(
 			[
 				{
@@ -1236,6 +1246,14 @@ test("Codex SDK ACS capacity binds both measured containers without double charg
 		);
 	};
 	assert.equal(verify().imageCount, 1);
+	assert.throws(
+		() => verify({ ...measured, storageSize: "25Gi" }),
+		/CAPACITY_STORAGE_SIZE_DRIFT/u,
+	);
+	assert.throws(
+		() => verify({ ...measured, storageClassName: "wrong-storage" }),
+		/CAPACITY_STORAGE_CLASS_DRIFT/u,
+	);
 	measured.observedContainerResources[1].resources.limits.cpu = "501m";
 	assert.throws(verify, /CAPACITY_PI_LAYOUT_DRIFT/);
 });
