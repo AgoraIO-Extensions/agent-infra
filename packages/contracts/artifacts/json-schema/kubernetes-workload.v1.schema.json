@@ -1334,37 +1334,44 @@
               "type": "object"
             },
             "persistentVolume": {
-              "additionalProperties": false,
-              "properties": {
-                "accessMode": {
-                  "const": "ReadWriteOnce",
-                  "type": "string"
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "accessMode": {
+                      "const": "ReadWriteOnce",
+                      "type": "string"
+                    },
+                    "mountPath": {
+                      "pattern": "^\\/.*",
+                      "type": "string"
+                    },
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "retention": {
+                      "const": "retain",
+                      "type": "string"
+                    },
+                    "storageProfileRef": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "mountPath",
+                    "storageProfileRef",
+                    "accessMode",
+                    "retention"
+                  ],
+                  "type": "object"
                 },
-                "mountPath": {
-                  "pattern": "^\\/.*",
-                  "type": "string"
-                },
-                "name": {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "retention": {
-                  "const": "retain",
-                  "type": "string"
-                },
-                "storageProfileRef": {
-                  "minLength": 1,
-                  "type": "string"
+                {
+                  "type": "null"
                 }
-              },
-              "required": [
-                "name",
-                "mountPath",
-                "storageProfileRef",
-                "accessMode",
-                "retention"
-              ],
-              "type": "object"
+              ]
             },
             "registryAdmission": {
               "additionalProperties": false,
@@ -3937,37 +3944,44 @@
               "type": "object"
             },
             "persistentVolume": {
-              "additionalProperties": false,
-              "properties": {
-                "accessMode": {
-                  "const": "ReadWriteOnce",
-                  "type": "string"
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "accessMode": {
+                      "const": "ReadWriteOnce",
+                      "type": "string"
+                    },
+                    "mountPath": {
+                      "pattern": "^\\/.*",
+                      "type": "string"
+                    },
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "retention": {
+                      "const": "retain",
+                      "type": "string"
+                    },
+                    "storageProfileRef": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "mountPath",
+                    "storageProfileRef",
+                    "accessMode",
+                    "retention"
+                  ],
+                  "type": "object"
                 },
-                "mountPath": {
-                  "pattern": "^\\/.*",
-                  "type": "string"
-                },
-                "name": {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "retention": {
-                  "const": "retain",
-                  "type": "string"
-                },
-                "storageProfileRef": {
-                  "minLength": 1,
-                  "type": "string"
+                {
+                  "type": "null"
                 }
-              },
-              "required": [
-                "name",
-                "mountPath",
-                "storageProfileRef",
-                "accessMode",
-                "retention"
-              ],
-              "type": "object"
+              ]
             },
             "registryAdmission": {
               "additionalProperties": false,
@@ -6540,37 +6554,44 @@
               "type": "object"
             },
             "persistentVolume": {
-              "additionalProperties": false,
-              "properties": {
-                "accessMode": {
-                  "const": "ReadWriteOnce",
-                  "type": "string"
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "accessMode": {
+                      "const": "ReadWriteOnce",
+                      "type": "string"
+                    },
+                    "mountPath": {
+                      "pattern": "^\\/.*",
+                      "type": "string"
+                    },
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "retention": {
+                      "const": "retain",
+                      "type": "string"
+                    },
+                    "storageProfileRef": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "mountPath",
+                    "storageProfileRef",
+                    "accessMode",
+                    "retention"
+                  ],
+                  "type": "object"
                 },
-                "mountPath": {
-                  "pattern": "^\\/.*",
-                  "type": "string"
-                },
-                "name": {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "retention": {
-                  "const": "retain",
-                  "type": "string"
-                },
-                "storageProfileRef": {
-                  "minLength": 1,
-                  "type": "string"
+                {
+                  "type": "null"
                 }
-              },
-              "required": [
-                "name",
-                "mountPath",
-                "storageProfileRef",
-                "accessMode",
-                "retention"
-              ],
-              "type": "object"
+              ]
             },
             "registryAdmission": {
               "additionalProperties": false,
@@ -23927,41 +23948,55 @@
                       "type": "integer"
                     },
                     "persistentVolume": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "accessMode": {
-                          "const": "ReadWriteOnce",
-                          "type": "string"
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "accessMode": {
+                              "const": "ReadWriteOnce",
+                              "type": "string"
+                            },
+                            "mountPath": {
+                              "pattern": "^\\/.*",
+                              "type": "string"
+                            },
+                            "name": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "retention": {
+                              "const": "retain",
+                              "type": "string"
+                            },
+                            "storageProfileRef": {
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "mountPath",
+                            "storageProfileRef",
+                            "accessMode",
+                            "retention"
+                          ],
+                          "type": "object"
                         },
-                        "mountPath": {
-                          "pattern": "^\\/.*",
-                          "type": "string"
-                        },
-                        "name": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "retention": {
-                          "const": "retain",
-                          "type": "string"
-                        },
-                        "storageProfileRef": {
-                          "minLength": 1,
-                          "type": "string"
+                        {
+                          "type": "null"
                         }
-                      },
-                      "required": [
-                        "name",
-                        "mountPath",
-                        "storageProfileRef",
-                        "accessMode",
-                        "retention"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     "persistentVolumeRef": {
-                      "minLength": 1,
-                      "type": "string"
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "readyReplicas": {
                       "anyOf": [
@@ -24640,41 +24675,55 @@
                       "type": "integer"
                     },
                     "persistentVolume": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "accessMode": {
-                          "const": "ReadWriteOnce",
-                          "type": "string"
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "accessMode": {
+                              "const": "ReadWriteOnce",
+                              "type": "string"
+                            },
+                            "mountPath": {
+                              "pattern": "^\\/.*",
+                              "type": "string"
+                            },
+                            "name": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "retention": {
+                              "const": "retain",
+                              "type": "string"
+                            },
+                            "storageProfileRef": {
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "mountPath",
+                            "storageProfileRef",
+                            "accessMode",
+                            "retention"
+                          ],
+                          "type": "object"
                         },
-                        "mountPath": {
-                          "pattern": "^\\/.*",
-                          "type": "string"
-                        },
-                        "name": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "retention": {
-                          "const": "retain",
-                          "type": "string"
-                        },
-                        "storageProfileRef": {
-                          "minLength": 1,
-                          "type": "string"
+                        {
+                          "type": "null"
                         }
-                      },
-                      "required": [
-                        "name",
-                        "mountPath",
-                        "storageProfileRef",
-                        "accessMode",
-                        "retention"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     "persistentVolumeRef": {
-                      "minLength": 1,
-                      "type": "string"
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "readyReplicas": {
                       "const": 1,
@@ -25578,41 +25627,55 @@
                       "type": "integer"
                     },
                     "persistentVolume": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "accessMode": {
-                          "const": "ReadWriteOnce",
-                          "type": "string"
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "accessMode": {
+                              "const": "ReadWriteOnce",
+                              "type": "string"
+                            },
+                            "mountPath": {
+                              "pattern": "^\\/.*",
+                              "type": "string"
+                            },
+                            "name": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "retention": {
+                              "const": "retain",
+                              "type": "string"
+                            },
+                            "storageProfileRef": {
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "mountPath",
+                            "storageProfileRef",
+                            "accessMode",
+                            "retention"
+                          ],
+                          "type": "object"
                         },
-                        "mountPath": {
-                          "pattern": "^\\/.*",
-                          "type": "string"
-                        },
-                        "name": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "retention": {
-                          "const": "retain",
-                          "type": "string"
-                        },
-                        "storageProfileRef": {
-                          "minLength": 1,
-                          "type": "string"
+                        {
+                          "type": "null"
                         }
-                      },
-                      "required": [
-                        "name",
-                        "mountPath",
-                        "storageProfileRef",
-                        "accessMode",
-                        "retention"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     "persistentVolumeRef": {
-                      "minLength": 1,
-                      "type": "string"
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "readyReplicas": {
                       "const": 0,
@@ -26277,41 +26340,55 @@
                       "type": "integer"
                     },
                     "persistentVolume": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "accessMode": {
-                          "const": "ReadWriteOnce",
-                          "type": "string"
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "accessMode": {
+                              "const": "ReadWriteOnce",
+                              "type": "string"
+                            },
+                            "mountPath": {
+                              "pattern": "^\\/.*",
+                              "type": "string"
+                            },
+                            "name": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "retention": {
+                              "const": "retain",
+                              "type": "string"
+                            },
+                            "storageProfileRef": {
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "mountPath",
+                            "storageProfileRef",
+                            "accessMode",
+                            "retention"
+                          ],
+                          "type": "object"
                         },
-                        "mountPath": {
-                          "pattern": "^\\/.*",
-                          "type": "string"
-                        },
-                        "name": {
-                          "minLength": 1,
-                          "type": "string"
-                        },
-                        "retention": {
-                          "const": "retain",
-                          "type": "string"
-                        },
-                        "storageProfileRef": {
-                          "minLength": 1,
-                          "type": "string"
+                        {
+                          "type": "null"
                         }
-                      },
-                      "required": [
-                        "name",
-                        "mountPath",
-                        "storageProfileRef",
-                        "accessMode",
-                        "retention"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     "persistentVolumeRef": {
-                      "minLength": 1,
-                      "type": "string"
+                      "anyOf": [
+                        {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "readyReplicas": {
                       "const": 0,

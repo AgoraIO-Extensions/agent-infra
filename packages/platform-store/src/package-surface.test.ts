@@ -60,6 +60,7 @@ describe("platform-store package surface", () => {
 			"PostgresAgentDefaultRelayKeyStoreV1",
 			"PostgresAgentManagementQueryV1",
 			"PostgresAgentManagementTransactionV1",
+			"PostgresAgentVolumeReclamationStoreV1",
 			"PostgresApplicationApiCredentialIssuerStoreV1",
 			"PostgresApplicationCredentialMaterialStoreV1",
 			"PostgresApplicationFoundationTransactionV1",

@@ -155,6 +155,7 @@ describe("platform-core package surface", () => {
 			"createAgentConnectionAssociationUseCaseV1",
 			"createAgentDefaultRelayKeyUseCaseV1",
 			"createAgentManagementV1",
+			"createAgentVolumeReclamationV1",
 			"createApplicationApiCredentialIssuerV1",
 			"createApplicationApiCredentialManagementV1",
 			"createApplicationCredentialMaterialDeliveryV1",

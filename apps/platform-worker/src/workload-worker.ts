@@ -317,7 +317,7 @@ export function createPlatformWorkloadWorkerV1(
 							desired.agentId !== state.agentId ||
 							desired.namespaceRef !== options.policy.namespaceRef ||
 							options.client.namespace !== options.policy.namespace ||
-							desired.persistentVolume.retention !== "retain"
+							desired.persistentVolume?.retention !== "retain"
 						)
 							return undefined;
 						const claim = await options.client.read<V1PersistentVolumeClaim>(
