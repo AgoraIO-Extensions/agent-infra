@@ -1,9 +1,9 @@
 import { Buffer } from "node:buffer";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	maximumRuntimeEventReplayPageBytesV4,
 	NativeMetadataCommandsProjectionV2Schema,
@@ -21,6 +21,7 @@ import {
 	RuntimeRestoreExecutionKeyRequestV4Schema,
 	RuntimeSubmitTurnRequestV4Schema,
 	runtimeEventRequestDigestV4,
+	runtimeOperationDigestInputV4,
 	runtimeRequestDigestV5,
 	runtimeRequestSigningPayloadV4,
 	runtimeRestoreExecutionKeyRequestDigestV4,
@@ -40,7 +41,7 @@ import {
 	fakeNativeCommandCapabilityId,
 	fakeNativeCommandDirectoryRevision,
 } from "./fake-runtime-driver.js";
-import { FileRuntimeStore } from "./file-runtime-store.js";
+import { FileRuntimeStore, requestDigest } from "./file-runtime-store.js";
 import { createRuntimeExecutionGrantVerifierV2 } from "./grant-v2.js";
 import {
 	signV3Fixture,
@@ -255,9 +256,11 @@ async function setup(
 		expire: () => {
 			clock = now + 30_000;
 		},
-		reopen: async () => {
+		reopen: async (
+			restored?: Partial<import("./runtime-host.js").RuntimeHostOptions>,
+		) => {
 			await host.close();
-			host = await RuntimeHost.open(options);
+			host = await RuntimeHost.open({ ...options, ...restored });
 			return host;
 		},
 	};
@@ -2011,6 +2014,93 @@ it("withholds the terminal event and status until the original checkpoint is con
 	});
 	expect(save).toHaveBeenCalledWith("execution-1", 1, expect.any(Function));
 	expect(await f.driver.sideEffectCount()).toBe(1);
+});
+
+it("queries the original completed result when the Pod is lost after checkpoint confirmation and before the terminal reply", async () => {
+	const restored = await mkdtemp(join(tmpdir(), "runtime-host-v4-restored-"));
+	cleanups.push(() => rm(restored, { recursive: true, force: true }));
+	let hostPath = "";
+	const checkpoint = {
+		sequence: 0,
+		assertBinding() {},
+		async prepare() {},
+		settle: vi.fn(async () => {
+			throw new Error("checkpoint was already confirmed");
+		}),
+	};
+	const f = await setup(undefined, undefined, undefined, undefined, undefined, {
+		...checkpoint,
+		async settle() {
+			await copyFile(hostPath, join(restored, "host.json"));
+			await copyFile(
+				join(dirname(hostPath), "driver.json"),
+				join(restored, "driver.json"),
+			);
+			throw new Error("terminal reply did not reach the Worker");
+		},
+	});
+	hostPath = f.path;
+	const transport = delivery({
+		...submission(),
+		workspaceCheckpoint: {
+			operationId: "91d8e547-c710-427e-b6cd-9b6ce8c0c191",
+			sequence: 5,
+			baseSequence: 4,
+		},
+	});
+	const accepted = await f.host.submitTurnV4(transport);
+	await f.driver.setOperationStatus("execution-1", "completed");
+	await expect(f.host.submitTurnV4(transport)).rejects.toThrow(
+		"terminal reply did not reach the Worker",
+	);
+
+	const store = await FileRuntimeStore.open(join(restored, "host.json"));
+	cleanups.push(() => store.close());
+	const driver = await FakeRuntimeDriver.open(join(restored, "driver.json"));
+	const execute = vi.spyOn(driver, "execute");
+	const host = await f.reopen({
+		store,
+		driver,
+		workspaceCheckpoint: {
+			...checkpoint,
+			sequence: 5,
+			async settle(_executionId, sequence) {
+				expect(sequence).toBe(5);
+			},
+		},
+	});
+	const {
+		keyBinding: _key,
+		grant: _grant,
+		executionSource: _source,
+		input: _input,
+		selection: _selection,
+		workspaceCheckpoint: _checkpoint,
+		...binding
+	} = transport.businessRequest;
+	const request = signV3Fixture(
+		{
+			...binding,
+			schemaVersion: 3,
+			requestId: "recover-confirmed-workspace",
+			hostSessionRef: accepted.hostSessionRef,
+			requiredCheckpointSequence: 5,
+			originalOperationDigest: requestDigest(
+				runtimeOperationDigestInputV4(transport.businessRequest),
+			),
+		},
+		"session.status",
+		{ now, purpose: "control", reason: "recovery" },
+	);
+	await expect(
+		host.recoverStatusV3(request, verifyRuntimeV2Fixture(request.grant)),
+	).resolves.toMatchObject({
+		outcome: "found",
+		status: "completed",
+		hostSessionRef: accepted.hostSessionRef,
+	});
+	expect(execute).not.toHaveBeenCalled();
+	expect(await driver.sideEffectCount()).toBe(1);
 });
 
 it("uses original Driver terminal evidence during event-only delivery and never reinstalls its Key", async () => {
