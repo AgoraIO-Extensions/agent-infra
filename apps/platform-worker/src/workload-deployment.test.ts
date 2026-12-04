@@ -942,8 +942,12 @@ describe("authenticated Workload Runtime probe", () => {
 							headers,
 						});
 						observedStatus = response.status;
-						if (!response.ok)
-							observedCode = (await response.clone().json()).code;
+						if (!response.ok) {
+							const failure = (await response.clone().json()) as {
+								code: string;
+							};
+							observedCode = failure.code;
+						}
 						if (scenario === "body read failure")
 							return new Response(
 								new ReadableStream({
@@ -956,7 +960,10 @@ describe("authenticated Workload Runtime probe", () => {
 						if (scenario === "invalid schema")
 							return Response.json({ private: canary });
 						if (scenario === "wrong response binding") {
-							const payload = await response.json();
+							const payload = (await response.json()) as Record<
+								string,
+								unknown
+							>;
 							return Response.json({ ...payload, fence: 2 });
 						}
 						return response;
