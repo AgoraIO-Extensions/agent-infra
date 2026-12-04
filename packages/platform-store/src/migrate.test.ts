@@ -2368,7 +2368,6 @@ describe("published Relay authority migration", () => {
 			115,
 			116,
 			117,
-			118,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2582,13 +2581,9 @@ describe("published Relay authority migration", () => {
 			idx: 116,
 			tag: "0116_web_conversation_title",
 		});
-		expect(journal.entries.find((entry) => entry.idx === 117)).toMatchObject({
+		expect(journal.entries.at(-1)).toMatchObject({
 			idx: 117,
 			tag: "0117_workspace_checkpoints",
-		});
-		expect(journal.entries.at(-1)).toMatchObject({
-			idx: 118,
-			tag: "0118_workspace_checkpoint_deployment_profile",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2605,7 +2600,6 @@ describe("published Relay authority migration", () => {
 			"0030_snapshot.json",
 			"0116_snapshot.json",
 			"0117_snapshot.json",
-			"0118_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),

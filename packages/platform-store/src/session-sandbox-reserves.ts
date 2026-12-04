@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import {
 	type ExecutorInstanceMutationV2,
 	type ExecutorInstanceStateV2,
@@ -59,7 +60,7 @@ import {
 } from "./workload-reconciliation.js";
 import {
 	approvedWorkspaceCheckpointProfile,
-	readWorkspaceCheckpointDeploymentApproval,
+	readApprovedWorkspaceCheckpointProfile,
 } from "./workspace-checkpoint-profile.js";
 
 type Json = Parameters<Transaction["json"]>[0];
@@ -175,6 +176,7 @@ export interface SessionSandboxAdmissionV1 {
 	readonly binding: SessionSandboxBindingV1;
 	readonly admissionProfileDigest: string | null;
 	readonly profile: SessionSandboxReserveProfileV1 | null;
+	readonly checkpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly observation: SessionSandboxObservationV1 | null;
 	/** Original executor startup facts handed to the business path on claim (Spec §10.1.1 G6). */
 	readonly executorStartup?: SessionSandboxReserveExecutorStartupV1 | null;
@@ -298,6 +300,7 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 	tx: Transaction,
 	agentId: string,
 	config: SessionSandboxReserveConfigurationV1,
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ) {
 	const approved = config.profiles.find((p) => p.agentId === agentId);
 	if (!config.enabled || !approved) return null;
@@ -369,12 +372,8 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			projection.standardTemplateBinding.imageDigest !== approved.imageDigest
 		)
 			return null;
-		const checkpointApproval =
-			approved.templateId === "pi"
-				? await readWorkspaceCheckpointDeploymentApproval(tx)
-				: undefined;
 		const checkpoint = approvedWorkspaceCheckpointProfile(
-			checkpointApproval?.profile ?? undefined,
+			workspaceCheckpointProfile,
 			deployment,
 			projection.standardTemplateBinding,
 		);
@@ -419,9 +418,6 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 			storageConfigurationVersion: approved.storageConfigurationVersion,
 			digest: sessionSandboxReserveDigestV1({
 				...mount,
-				...(checkpoint && {
-					workspaceCheckpointApprovalRevision: checkpointApproval?.revision,
-				}),
 				policy,
 				approved,
 				deploymentDigest,
@@ -584,14 +580,21 @@ export async function admitNewSessionSandboxV1(
 	authority: ConversationExecutionAuthorityV1,
 	fallback: SessionSandboxBindingV1,
 	configured?: SessionSandboxReserveConfigurationV1,
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ): Promise<SessionSandboxAdmissionV1> {
 	const current = configured
 		? await readCurrentSessionSandboxReserveProfileV1(
 				tx,
 				authority.agentId,
 				configured,
+				workspaceCheckpointProfile,
 			)
 		: null;
+	const checkpointProfile = await readApprovedWorkspaceCheckpointProfile(
+		tx,
+		authority.agentId,
+		workspaceCheckpointProfile,
+	);
 	const config = await lockBudget(tx, configured);
 	// A live DB policy cannot silently enable new cold Sessions when the API
 	// deployment did not provide the matching reserve configuration.
@@ -626,6 +629,7 @@ export async function admitNewSessionSandboxV1(
 				binding,
 				admissionProfileDigest: current.profile.digest,
 				profile: current.profile,
+				checkpointProfile: current.profile.policy.workspaceCheckpoint,
 				observation: {
 					status: "observed",
 					resources: row.operations.map((o) => o.resource ?? unavailable()),
@@ -640,6 +644,7 @@ export async function admitNewSessionSandboxV1(
 		binding: fallback,
 		admissionProfileDigest: current?.profile.digest ?? null,
 		profile: null,
+		checkpointProfile,
 		observation: null,
 	};
 }
@@ -946,10 +951,15 @@ export async function releaseSessionSandboxComputeBudgetV1(
 export class PostgresSessionSandboxReserveStoreV1 {
 	readonly #client: ReturnType<typeof postgres>;
 	readonly #configuration: SessionSandboxReserveConfigurationV1;
+	readonly #workspaceCheckpointProfile:
+		| WorkspaceCheckpointPodProfileV1
+		| undefined;
 	constructor(options: {
 		databaseUrl: string;
 		configuration: SessionSandboxReserveConfigurationV1;
+		workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	}) {
+		this.#workspaceCheckpointProfile = options.workspaceCheckpointProfile;
 		this.#configuration = parseSessionSandboxReserveConfigurationV1(
 			options.configuration,
 		);
@@ -1025,6 +1035,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 				tx,
 				row.agent_id,
 				await this.#readConfiguration(tx),
+				this.#workspaceCheckpointProfile,
 			);
 			return {
 				sandboxId: row.sandbox_id,
@@ -1065,6 +1076,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 						tx,
 						hint.agent_id,
 						this.#configuration,
+						this.#workspaceCheckpointProfile,
 					)
 				: null;
 			await lockBudget(tx, this.#configuration);
@@ -1136,6 +1148,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 					tx,
 					agentId,
 					configuration,
+					this.#workspaceCheckpointProfile,
 				);
 				currentDigests.set(agentId, current?.profile.digest ?? null);
 			}
@@ -1222,6 +1235,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 				tx,
 				agentId,
 				this.#configuration,
+				this.#workspaceCheckpointProfile,
 			);
 			const config = await lockBudget(tx, this.#configuration);
 			if (!current || !config?.enabled) return null;
@@ -1261,6 +1275,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 				tx,
 				agentId,
 				this.#configuration,
+				this.#workspaceCheckpointProfile,
 			);
 			const config = await lockBudget(tx, this.#configuration);
 			if (!current || !config?.enabled)
@@ -1358,6 +1373,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 				tx,
 				hint.agent_id,
 				this.#configuration,
+				this.#workspaceCheckpointProfile,
 			);
 			await lockBudget(tx, this.#configuration);
 			const [row] = await tx<
@@ -2333,6 +2349,7 @@ export class PostgresSessionSandboxReserveStoreV1 {
 						tx,
 						hint.agent_id,
 						this.#configuration,
+						this.#workspaceCheckpointProfile,
 					)
 				: null;
 			await lockBudget(tx, this.#configuration);

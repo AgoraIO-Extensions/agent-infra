@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import {
 	type ConversationTaskAdmissionPolicyV1,
 	createConversationExecutionUseCaseV1,
@@ -40,6 +41,7 @@ export interface EvaluationExperimentStoreOptionsV1 {
 	loadDataPolicy: () => Promise<EvaluationPolicyV1>;
 	loadExperimentPolicy: () => Promise<unknown>;
 	storage: EvaluationStorageV1;
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	taskPolicy: ConversationTaskAdmissionPolicyV1;
 }
 export class PostgresEvaluationExperimentsV1
@@ -521,6 +523,7 @@ export class PostgresEvaluationExperimentsV1
 						transaction: tx,
 						userDirectory: this.options.directory,
 						relayDirectory: this.options.relayDirectory,
+						workspaceCheckpointProfile: this.options.workspaceCheckpointProfile,
 						evaluationPolicy: {
 							data: this.options.loadDataPolicy,
 							experiment: this.options.loadExperimentPolicy,

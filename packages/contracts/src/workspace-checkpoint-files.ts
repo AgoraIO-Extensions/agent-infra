@@ -61,14 +61,6 @@ export type WorkspaceCheckpointPodProfileV1 = z.infer<
 	typeof WorkspaceCheckpointPodProfileV1Schema
 >;
 
-export const WorkspaceCheckpointDeploymentApprovalV1Schema = z.strictObject({
-	revision: z.number().int().positive(),
-	profile: WorkspaceCheckpointPodProfileV1Schema.nullable(),
-});
-export type WorkspaceCheckpointDeploymentApprovalV1 = z.infer<
-	typeof WorkspaceCheckpointDeploymentApprovalV1Schema
->;
-
 export const WorkspaceCheckpointRestoreAdmissionV1Schema = z.union([
 	z.strictObject({
 		operationId: WorkspaceCheckpointOperationIdV1Schema,
@@ -163,6 +155,10 @@ export const WorkspaceCheckpointControlGrantV1Schema = z
 	.string()
 	.max(16384)
 	.regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+
+// A 16 KiB base64url grant contains at most 12 KiB of JSON. This bound
+// leaves room to escape every echoed code unit plus the bounded action result.
+export const workspaceCheckpointHostResponseLimitBytesV1 = 96 * 1024;
 
 export const workspaceCheckpointHostControlPathV1 =
 	"/internal/runtime/v1/workspace-checkpoints/control";

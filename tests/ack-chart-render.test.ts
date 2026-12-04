@@ -323,6 +323,87 @@ test("production shape renders configuration, credentials, certificates, directo
 	);
 });
 
+test("Pi checkpoint profile rolls back with both immutable configuration mounts", async () => {
+	const previous = productionChartValues();
+	const workspaceCheckpointProfile = {
+		namespace: "agent-infra",
+		templateImage: `registry.example.test/pi@sha256:${"a".repeat(64)}`,
+		initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
+		volumeBytes: 16 * 1024 ** 3,
+		ephemeralStorageBytes: 20 * 1024 ** 3,
+	};
+	previous.configuration.api["api-storage-fixture.json"] = b64("{}");
+	const candidate = { ...previous, workspaceCheckpointProfile };
+	const mountedConfigurations = (values: unknown) => {
+		const documents = render(values);
+		return ["api", "worker"].map((role) => {
+			const deployment = documents.find(
+				(document) =>
+					document.kind === "Deployment" &&
+					document.metadata.name === `agent-infra-${role}`,
+			);
+			const volume = deployment.spec.template.spec.volumes.find(
+				(volume) => volume.name === `${role}-configuration`,
+			);
+			const name = volume.secret.secretName;
+			const secret = documents.find(
+				(document) =>
+					document.kind === "Secret" && document.metadata.name === name,
+			);
+			assert.equal(secret.immutable, true);
+			const configuration = Buffer.from(
+				secret.data["configuration.mjs"],
+				"base64",
+			).toString();
+			const projection = configuration
+				.split("\n")
+				.find((line) =>
+					line.startsWith("export const workspaceCheckpointProfile="),
+				);
+			return {
+				name,
+				profile:
+					projection === undefined
+						? undefined
+						: JSON.parse(
+								projection.slice(
+									"export const workspaceCheckpointProfile=".length,
+									-1,
+								),
+							),
+				storageFixture: secret.data["api-storage-fixture.json"],
+			};
+		});
+	};
+	const before = mountedConfigurations(previous);
+	const upgraded = mountedConfigurations(candidate);
+	const rolledBack = mountedConfigurations(previous);
+	assert.deepEqual(
+		upgraded.map(({ profile }) => profile),
+		[workspaceCheckpointProfile, workspaceCheckpointProfile],
+	);
+	assert.deepEqual(
+		upgraded.map(({ storageFixture }) => storageFixture),
+		[b64("{}"), undefined],
+	);
+	assert.notEqual(upgraded[0].name, before[0].name);
+	assert.notEqual(upgraded[1].name, before[1].name);
+	assert.deepEqual(rolledBack, before);
+	assert.deepEqual(
+		rolledBack.map(({ profile }) => profile),
+		[undefined, undefined],
+	);
+	const invalid = renderAckChart({
+		...candidate,
+		workspaceCheckpointProfile: {
+			...workspaceCheckpointProfile,
+			namespace: "other",
+		},
+	});
+	assert.notEqual(invalid.status, 0);
+	assert.match(invalid.stderr, /namespace must match the workload namespace/);
+});
+
 test("executor approvals require an explicit environment allowlist", () => {
 	const values = productionChartValues();
 	values.worker = {

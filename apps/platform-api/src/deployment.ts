@@ -97,6 +97,7 @@ export interface ProductionPlatformApiInputV1
 	readonly operations?: PlatformApiAssemblyInput["operations"];
 	/** Trusted deployment-owned reserve policy; never populated from an HTTP request. */
 	readonly sessionSandboxReserves?: PlatformApiAssemblyInput["sessionSandboxReserves"];
+	readonly workspaceCheckpointProfile?: PlatformApiAssemblyInput["workspaceCheckpointProfile"];
 	readonly agentApiCreation?: {
 		readonly allowedPrincipals: NonNullable<
 			PlatformApiAssemblyInput["agentApiCreation"]
@@ -712,6 +713,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 		...(input.sessionSandboxReserves
 			? { sessionSandboxReserves: input.sessionSandboxReserves }
 			: {}),
+		workspaceCheckpointProfile: input.workspaceCheckpointProfile,
 		...(input.operations ? { operations: input.operations } : {}),
 		// System access never carries a static or shared Consumer installation.
 		...(standardInstallation && !systemAccessMode

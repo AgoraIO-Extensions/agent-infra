@@ -1673,6 +1673,7 @@
   "paths": {
     "/internal/runtime/v1/workspace-checkpoints/control": {
       "post": {
+        "description": "The decoded HTTP success response body is UTF-8 JSON and is at most 98304 bytes before JSON parsing.",
         "operationId": "controlWorkspaceCheckpoint",
         "requestBody": {
           "content": {

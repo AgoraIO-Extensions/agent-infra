@@ -2,6 +2,7 @@ import { generateKeyPairSync, randomUUID } from "node:crypto";
 import {
 	WorkspaceCheckpointHostRequestV1Schema,
 	WorkspaceCheckpointHostResponseV1Schema,
+	workspaceCheckpointHostResponseLimitBytesV1,
 } from "@agent-infra/contracts/files";
 import { expect, it } from "vitest";
 import { fakeKubernetesApi } from "./kubernetes.fixture.js";
@@ -84,7 +85,17 @@ it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 						result: { proofId: "x".repeat(257) },
 					}).success,
 				).toBe(false);
-			return Response.json(result);
+			const body = JSON.stringify(result);
+			if (proofId.length < 256) return Response.json(result);
+			const escaped = body
+				.replaceAll("_".repeat(256), "\\u005f".repeat(256))
+				.replace("w".repeat(4096), "\\u0077".repeat(4096));
+			expect(
+				WorkspaceCheckpointHostResponseV1Schema.parse(JSON.parse(escaped)),
+			).toEqual(result);
+			return new Response(escaped, {
+				headers: { "content-type": "application/json" },
+			});
 		}) satisfies typeof fetch,
 	};
 	await expect(
@@ -111,4 +122,32 @@ it.each(proofs)("round-trips opaque proof (%s)", async (proofId) => {
 			action: { action: "resume", expectedPhase: "resuming", proofId },
 		}),
 	).resolves.toEqual({ outcome: "resumed", proofId });
+	if (proofId.length !== 256) return;
+	for (const extraBytes of [0, 1]) {
+		const paddedFetch: typeof fetch = async (input, init) => {
+			const body = await (await options.fetch(input, init)).text();
+			const padding = " ".repeat(
+				workspaceCheckpointHostResponseLimitBytesV1 -
+					Buffer.byteLength(body) +
+					extraBytes,
+			);
+			const encoder = new TextEncoder();
+			return new Response(
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(encoder.encode(padding));
+						controller.enqueue(encoder.encode(body));
+						controller.close();
+					},
+				}),
+			);
+		};
+		await expect(
+			requestWorkspaceCheckpointControlV1({
+				...options,
+				fetch: paddedFetch,
+				action: { action: "freeze", expectedPhase: "freezing" },
+			}),
+		).resolves.toEqual(extraBytes === 0 ? { proofId } : undefined);
+	}
 });

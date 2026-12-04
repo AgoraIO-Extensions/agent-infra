@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
 import {
 	parseSessionSandboxReserveConfigurationV1,
@@ -201,6 +202,7 @@ function input(operation: Operation): SessionSandboxReserveOperationInputV1 {
 export function createPlatformSessionReserveWorkerV1(options: {
 	readonly databaseUrl: string;
 	readonly configuration: SessionSandboxReserveConfigurationV1;
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly adapter: SessionReserveAdapterV1;
 	readonly store?: SessionReserveStoreV1 &
 		Partial<SessionReserveExecutorStoreV1>;
@@ -233,6 +235,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		new PostgresSessionSandboxReserveStoreV1({
 			databaseUrl: options.databaseUrl,
 			configuration,
+			workspaceCheckpointProfile: options.workspaceCheckpointProfile,
 		});
 	const adapter = options.adapter;
 	const executorStore = (): SessionReserveExecutorStoreV1 => {

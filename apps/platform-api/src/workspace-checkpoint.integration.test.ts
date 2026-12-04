@@ -25,7 +25,6 @@ import {
 import { PostgresWorkspaceCheckpointStoreV1 } from "../../../packages/platform-store/src/workspace-checkpoint-store.js";
 import { HttpProtocolError } from "./http/common.js";
 import { registerWorkspaceCheckpointRoutesV1 } from "./http/workspace-checkpoint-routes.js";
-import { loadPlatformApiAssembly } from "./index.js";
 
 const maxPartBytes = 2 * 1024 ** 2;
 
@@ -63,57 +62,6 @@ afterAll(async () => {
 const token = "workspace-checkpoint-test-service-value";
 const namespace = "fixture-sandboxes";
 const root = "/internal/v1/files/conversations";
-
-it("keeps the latest Pi approval when an older API starts again during rollout or rollback", async () => {
-	const fixture = new URL(
-		"../../../tests/fixtures/platform-api-deployment.mjs",
-		import.meta.url,
-	).href;
-	const profile = {
-		namespace,
-		templateImage: `registry.example.test/pi@sha256:${"a".repeat(64)}`,
-		initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
-		volumeBytes: 16 * 1024 ** 3,
-		ephemeralStorageBytes: 20 * 1024 ** 3,
-	};
-	const start = async (
-		revision?: number,
-		configured: typeof profile | null = null,
-		fail = false,
-	) => {
-		const source = `
-			import { createPlatformApiAssemblyInput as fixture } from ${JSON.stringify(fixture)};
-			export function createPlatformApiAssemblyInput() {
-				return { ...fixture(), databaseUrl: ${JSON.stringify(database.databaseUrl)}, ${fail ? "wecomApplicationSetup: {}" : ""} };
-			}
-			export const workspaceCheckpointDeploymentApproval = ${revision === undefined ? "undefined" : JSON.stringify({ revision, profile: configured })};
-		`;
-		const assembly = await loadPlatformApiAssembly(
-			`data:text/javascript,${encodeURIComponent(source)}`,
-		);
-		await assembly.close();
-	};
-	const expectApproval = async (revision: number, profile: unknown) =>
-		expect(
-			await sql`select revision::int as revision, profile from platform.workspace_checkpoint_deployment_profiles where template_id='pi'`,
-		).toEqual([{ revision, profile }]);
-	await start(10);
-	await start(11, profile);
-	await start(10);
-	await start();
-	await start(11, profile);
-	await expectApproval(11, profile);
-	await expect(start(11, null)).rejects.toThrow(
-		"Platform API deployment dependencies are unavailable",
-	);
-	await expect(start(12, null, true)).rejects.toThrow(
-		"WeCom application setup requires encryption keys",
-	);
-	await expectApproval(11, profile);
-	await start(13);
-	await start(11, profile);
-	await expectApproval(13, null);
-});
 
 function appFor(
 	storage: ObjectStorageDataV1,

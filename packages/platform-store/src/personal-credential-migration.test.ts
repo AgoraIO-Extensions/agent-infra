@@ -213,7 +213,6 @@ beforeAll(async () => {
 		{ idx: 115, tag: "0115_agent_relay_selection" },
 		{ idx: 116, tag: "0116_web_conversation_title" },
 		{ idx: 117, tag: "0117_workspace_checkpoints" },
-		{ idx: 118, tag: "0118_workspace_checkpoint_deployment_profile" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({

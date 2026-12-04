@@ -8194,7 +8194,7 @@ function normalizeWorkspaceCheckpointAdmission(document) {
 		],
 		[
 			"/internal/runtime/v1/workspace-checkpoints/control",
-			"3425e885735e7f7997f38032c9f755d3bc431b2c0c6f3ec4add8689edcc3bc87",
+			"e4f8649977d0a13aed699995aa3a9305763363dc1d59b808c1aa4021d3d4feb9",
 		],
 	];
 	const binding = paths.find(([path]) => document.paths?.[path] !== undefined);

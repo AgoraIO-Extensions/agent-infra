@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import type {
 	ConversationExecutionAuthorityV1,
@@ -264,6 +265,7 @@ export async function submitConversationTask(
 	sessionSandboxReserves?: SessionSandboxReserveConfigurationV1,
 	relayDirectory?: import("./personal-relay-selection.js").RelayDirectoryReader,
 	confirmSavedPersonalRelayKey?: ConfirmSavedPersonalRelayKeyV1,
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ): ReturnType<ConversationTaskAdmissionTransactionPortV1["submitTask"]> {
 	const authority = parseAuthority(request.authority);
 	const principal = authority.taskBoundary?.principal;
@@ -415,6 +417,7 @@ export async function submitConversationTask(
 					authority,
 					parseSessionSandboxBindingV1(plan.sandbox),
 					sessionSandboxReserves,
+					workspaceCheckpointProfile,
 				)
 			: null;
 	if (admission && admission.binding.sandboxId !== plan.sandbox?.sandboxId) {
@@ -483,7 +486,7 @@ export async function submitConversationTask(
 		if (binding)
 			await insertSessionSandboxBinding(transaction, binding, {
 				cold: admission?.profile === null,
-				checkpointProfile: admission?.profile?.policy.workspaceCheckpoint,
+				checkpointProfile: admission?.checkpointProfile,
 				requestId: request.command.requestId,
 				traceId: request.command.traceId,
 				occurredAt: plan.acceptedAt,

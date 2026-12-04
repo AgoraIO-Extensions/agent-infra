@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import { ConversationProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
 	createFakeModelCatalogAdapterV1,
@@ -26,6 +28,8 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { createPlatformApp } from "../../../apps/platform-api/src/app.js";
+import { loadPlatformApiAssembly } from "../../../apps/platform-api/src/index.js";
 import {
 	fakeKubernetesApi,
 	workloadTestPolicy,
@@ -130,7 +134,6 @@ function authority(
 let database: PostgresTestDatabase;
 let sql: ReturnType<typeof postgres>;
 const stores: { close(): Promise<void> }[] = [];
-let checkpointApprovalRevision = 0;
 function reserves(configuration = config) {
 	const store = new PostgresSessionSandboxReserveStoreV1({
 		databaseUrl: database.databaseUrl,
@@ -141,11 +144,13 @@ function reserves(configuration = config) {
 }
 function execution(
 	configuration: SessionSandboxReserveConfigurationV1 | null = config,
+	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 ) {
 	const store = new PostgresConversationExecutionTransactionV1({
 		databaseUrl: database.databaseUrl,
 		userDirectory: directory,
 		sessionSandboxReserves: configuration ?? undefined,
+		workspaceCheckpointProfile,
 	});
 	stores.push(store);
 	return store;
@@ -442,7 +447,7 @@ async function seedReserveAgent(
 beforeEach(() => seedReserveAgent());
 
 describe("real PostgreSQL reserve/Conversation transactions", () => {
-	it("prepares and claims a five-resource Pi reserve from the published API profile", async () => {
+	it("prepares and claims a five-resource Pi reserve from the shared deployment profile", async () => {
 		const repository = "registry.example.test/runtime/pi";
 		const cluster = fakeKubernetesApi();
 		const policy = {
@@ -475,6 +480,8 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			repository,
 			hash,
 		);
+		// Publish the managed target through the existing readiness-triggered registration.
+		await sql`update platform.workload_reconciliations set registered_pod_uid='fixture-agent-pod' where agent_id='agent'`;
 		const cost = {
 			cpuMillis: 1000,
 			memoryBytes: 128 * 1024 ** 2,
@@ -496,10 +503,6 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				maximum: 1,
 			})),
 		};
-		const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
-			database.databaseUrl,
-		);
-		stores.push(checkpoints);
 		const profile = {
 			namespace: policy.namespace,
 			templateImage: `${repository}@${imageDigest}`,
@@ -507,10 +510,6 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			volumeBytes: 16 * 1024 ** 3,
 			ephemeralStorageBytes: cost.storageBytes,
 		};
-		await checkpoints.publishDeploymentProfile({
-			revision: ++checkpointApprovalRevision,
-			profile,
-		});
 		const client = {
 			...cluster.client,
 			namespace: policy.namespace,
@@ -594,9 +593,68 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		const worker = createPlatformSessionReserveWorkerV1({
 			databaseUrl: database.databaseUrl,
 			configuration,
+			workspaceCheckpointProfile: profile,
 			adapter,
 		});
+		const createThroughApi = async (
+			key: string,
+			workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
+		) => {
+			const fixture = new URL(
+				"../../../tests/fixtures/platform-api-deployment.mjs",
+				import.meta.url,
+			).href;
+			const module = `
+				import { createPlatformApiAssemblyInput as fixture } from ${JSON.stringify(fixture)};
+				export function createPlatformApiAssemblyInput() {
+					const input = fixture();
+					return {
+						...input,
+						databaseUrl: ${JSON.stringify(database.databaseUrl)},
+						identity: {
+							...input.identity,
+							async resolve() {
+								return { ...await input.identity.resolve(), userId: 'user-a' };
+							},
+							async resolveUser(userId) {
+								return {
+									schemaVersion: 1,
+									userId,
+									accountStatus: 'active',
+									organizationIds: [],
+									authorizationRevision: 'user-1',
+								};
+							},
+						},
+						sessionSandboxReserves: ${JSON.stringify(configuration)},
+						workspaceCheckpointProfile: ${JSON.stringify(workspaceCheckpointProfile)},
+					};
+				}
+			`;
+			const assembly = await loadPlatformApiAssembly(
+				`data:text/javascript,${encodeURIComponent(module)}`,
+			);
+			try {
+				const response = await createPlatformApp(assembly.dependencies).request(
+					"/api/v1/agents/agent/conversations",
+					{
+						method: "POST",
+						headers: {
+							"Idempotency-Key": key,
+							"Content-Type": "application/json",
+						},
+						body: JSON.stringify({ schemaVersion: 1 }),
+					},
+				);
+				expect(response.status).toBe(201);
+				return ConversationProjectionV1Schema.parse(await response.json())
+					.conversationId;
+			} finally {
+				await assembly.close();
+			}
+		};
 		try {
+			const before = await createThroughApi("previous-deployment");
 			await worker.reconcile();
 			expect(await worker.reconcile()).toMatchObject({ unavailable: 0 });
 			const [ready] =
@@ -609,13 +667,10 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				"Service",
 				"ServiceAccount",
 			]);
-			const created = await create(execution(configuration));
-			expect(created).toMatchObject({
-				outcome: "accepted",
-				result: { conversationId: ready?.session_id },
-			});
+			const candidate = await createThroughApi("candidate-deployment", profile);
+			expect(candidate).toBe(ready?.session_id);
 			expect(
-				await sql`select sandbox_id,workspace_storage,checkpoint_state from platform.session_sandbox_allocations`,
+				await sql`select sandbox_id,workspace_storage,checkpoint_state from platform.session_sandbox_allocations where conversation_id=${candidate}`,
 			).toMatchObject([
 				{
 					sandbox_id: ready?.sandbox_id,
@@ -628,26 +683,36 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			const [stale] =
 				await sql`select session_id from platform.session_sandbox_reserves where status='ready'`;
 			if (!stale) throw new Error("Expected a second ready reserve");
-			await checkpoints.publishDeploymentProfile({
-				revision: ++checkpointApprovalRevision,
-				profile,
-			});
-			const replacement = await create(
-				execution(configuration),
-				"user-b",
-				"web",
-				"approval-changed",
+			const restored = await createThroughApi("restored-deployment");
+			expect(restored).not.toBe(stale.session_id);
+			const after =
+				await sql`select conversation_id, workspace_storage, checkpoint_state
+				from platform.session_sandbox_allocations where conversation_id in (${before}, ${candidate}, ${restored})`;
+			expect(after).toHaveLength(3);
+			expect(after).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						conversation_id: before,
+						workspace_storage: "pvc",
+						checkpoint_state: null,
+					}),
+					expect.objectContaining({
+						conversation_id: candidate,
+						workspace_storage: "checkpoint",
+						checkpoint_state: { profile },
+					}),
+					expect.objectContaining({
+						conversation_id: restored,
+						workspace_storage: "pvc",
+						checkpoint_state: null,
+					}),
+				]),
 			);
-			expect(replacement.outcome).toBe("accepted");
-			expect(replacement).not.toMatchObject({
-				result: { conversationId: stale.session_id },
-			});
+			expect(
+				await sql`select status from platform.session_sandbox_reserves where session_id=${stale.session_id}`,
+			).toEqual([{ status: "ready" }]);
 		} finally {
 			await worker.stop();
-			await checkpoints.publishDeploymentProfile({
-				revision: ++checkpointApprovalRevision,
-				profile: null,
-			});
 		}
 	});
 
@@ -666,13 +731,8 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
 				database.databaseUrl,
 			);
-			stores.push(checkpoints);
-			await checkpoints.publishDeploymentProfile({
-				revision: ++checkpointApprovalRevision,
-				profile,
-			});
 			try {
-				const created = await create(execution(null));
+				const created = await create(execution(null, profile));
 				if (created.outcome !== "accepted")
 					throw new Error("Expected created Session");
 				const id = created.result.conversationId;
@@ -798,8 +858,8 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 				else {
 					await sql`update platform.conversations set updated_at=now()-interval '31 minutes' where id=${id}`;
 					await sql`update platform.session_sandbox_allocations
-						set checkpoint_state=checkpoint_state || jsonb_build_object('overLimitSince',now()-interval '2 days')
-						where conversation_id=${id}`;
+							set checkpoint_state=checkpoint_state || jsonb_build_object('overLimitSince',now()-interval '2 days')
+							where conversation_id=${id}`;
 					const reclaim = await sql.begin(async (tx) => {
 						await tx`select id from platform.agents where id='agent' for update`;
 						return persistSessionSandboxUpgradeIntents(tx, {
@@ -946,17 +1006,15 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 					).resolves.toMatchObject({ sequence: restore.sequence });
 					const [state] =
 						await sql`select checkpoint_state->>'overLimitSince' as since,
-						checkpoint_state ? 'overLimitDiscardedAt' as discarded
-						from platform.session_sandbox_allocations where conversation_id=${id}`;
+							checkpoint_state ? 'overLimitDiscardedAt' as discarded
+							from platform.session_sandbox_allocations where conversation_id=${id}`;
 					expect(state).toEqual({ since: null, discarded: true });
 				}
 			} finally {
-				await checkpoints.publishDeploymentProfile({
-					revision: ++checkpointApprovalRevision,
-					profile: null,
-				});
+				await checkpoints.close();
 			}
 		},
+		15_000,
 	);
 
 	it("creates a cold Pi browser Session even when its Agent has an approved reserve profile", async () => {

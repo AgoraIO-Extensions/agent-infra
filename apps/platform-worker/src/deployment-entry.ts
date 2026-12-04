@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import {
+	type WorkspaceCheckpointPodProfileV1,
+	WorkspaceCheckpointPodProfileV1Schema,
+} from "@agent-infra/contracts/files";
 import { RuntimeOAuthConfigurationV1Schema } from "@agent-infra/contracts/runtime";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
@@ -131,6 +135,7 @@ type DeploymentConfiguration = (
 	};
 	readonly oidcEmployees?: WecomEmployeeConfiguration;
 	readonly maintenanceAcsNetworkEvidence?: import("./maintenance-terminal-workload.js").MaintenanceWorkloadOptions["maintenanceAcsNetworkEvidence"];
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: SessionSandboxReserveConfigurationV1;
 	readonly automaticTemplatePublications?: readonly import("./template-publication-worker.js").WorkerTemplatePublicationV1[];
 	readonly evaluationPolicy?: {
@@ -336,6 +341,7 @@ function resolveWorkerCredentials(
 }
 const {
 	sessionSandboxReserves: configuredSessionSandboxReservesFromModule,
+	workspaceCheckpointProfile: configuredWorkspaceCheckpointProfile,
 	automaticTemplatePublications,
 	evaluationPolicy,
 	workloadInput: configuredWorkloadInputFromModule,
@@ -441,6 +447,11 @@ const configuredSessionSandboxReserves =
 const { sourceSha: _reserveSource, ...reserveConfiguration } =
 	(configuredSessionSandboxReserves ??
 		{}) as SessionSandboxReserveConfigurationV1 & { sourceSha?: string };
+const workspaceCheckpointProfile =
+	WorkspaceCheckpointPodProfileV1Schema.optional().parse(
+		configuredWorkspaceCheckpointProfile,
+	);
+
 const sessionSandboxReserves =
 	configuredSessionSandboxReserves === undefined
 		? undefined
@@ -1219,6 +1230,7 @@ async function createPreparedOwning(
 		confirmSavedPersonalRelayKey: savedPersonalKeyConfirmation?.confirm,
 		employeeAuthority,
 		sessionSandboxReserves,
+		workspaceCheckpointProfile,
 	});
 	const executorStartupTimeout =
 		process.env.PLATFORM_WORKER_EXECUTOR_DRAIN_STARTUP_TIMEOUT_MS;
@@ -1589,6 +1601,7 @@ export async function createPlatformSessionReserveWorkerOptionsV1(
 	return {
 		databaseUrl: deployment.workload.databaseUrl,
 		configuration: sessionSandboxReserves,
+		workspaceCheckpointProfile,
 		// B3b only prepares a separately testable adapter. Production retains A's Codex rejection;
 		// enabling its factory requires Host evidence and the separately gated adoption step.
 		adapter: createSessionSandboxReserveAdapterV1({

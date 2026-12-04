@@ -6,6 +6,7 @@ import {
 	WorkspaceCheckpointHostRequestV1Schema,
 	WorkspaceCheckpointHostResponseV1Schema,
 	workspaceCheckpointHostControlPathV1,
+	workspaceCheckpointHostResponseLimitBytesV1,
 } from "@agent-infra/contracts/files";
 import type { SessionSandboxReconciliationClaimV1 } from "@agent-infra/platform-core";
 import type { V1Endpoints, V1Pod } from "@kubernetes/client-node";
@@ -123,12 +124,6 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 		return undefined;
 	}
 	const reader = response.body.getReader();
-	// The reply echoes the request and adds one bounded result, including the
-	// Pod UID again in restore evidence.
-	const responseLimit =
-		Buffer.byteLength(JSON.stringify(request)) +
-		Buffer.byteLength(JSON.stringify(podUid)) +
-		512;
 	const chunks: Uint8Array[] = [];
 	let length = 0;
 	try {
@@ -136,12 +131,17 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 			const { value, done } = await reader.read();
 			if (done) break;
 			length += value.byteLength;
-			if (length > responseLimit) return undefined;
+			if (length > workspaceCheckpointHostResponseLimitBytesV1)
+				return undefined;
 			chunks.push(value);
 		}
 		const { result, ...binding } =
 			WorkspaceCheckpointHostResponseV1Schema.parse(
-				JSON.parse(Buffer.concat(chunks, length).toString("utf8")),
+				JSON.parse(
+					new TextDecoder("utf-8", { fatal: true }).decode(
+						Buffer.concat(chunks, length),
+					),
+				),
 			);
 		return isDeepStrictEqual(binding, request) ? result : undefined;
 	} catch {

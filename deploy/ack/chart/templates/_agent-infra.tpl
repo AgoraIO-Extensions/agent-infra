@@ -117,8 +117,25 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
 {{- end -}}
 {{- end -}}
 
+{{/* Append one approved, non-secret Pi profile to each release-owned configuration. */}}
+{{- define "agentInfra.addWorkspaceCheckpointProfile" -}}
+{{- $root := .root -}}
+{{- with $root.Values.workspaceCheckpointProfile -}}
+{{- if not $root.Values.configuration.enabled -}}
+{{- fail "workspaceCheckpointProfile requires configuration.enabled" -}}
+{{- end -}}
+{{- if ne .namespace (include "ack.workloadNamespace" $root) -}}
+{{- fail "workspaceCheckpointProfile namespace must match the workload namespace" -}}
+{{- end -}}
+{{- $files := $.files -}}
+{{- $module := required "workspaceCheckpointProfile requires configuration.mjs for both API and Worker" (index $files "configuration.mjs") | b64dec -}}
+{{- $_ := set $files "configuration.mjs" (printf "%s\nexport const workspaceCheckpointProfile=%s;\n" $module (toJson .) | b64enc) -}}
+{{- end -}}
+{{- end }}
+
 {{- define "agentInfra.apiConfigurationFiles" -}}
 {{- $files := deepCopy (.Values.configuration.api | default dict) -}}
+{{- include "agentInfra.addWorkspaceCheckpointProfile" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "api") -}}
 {{- $policy := .Values.applicationCredentialMaterialDelivery | default dict -}}
 {{- if $policy.enabled -}}
@@ -391,6 +408,7 @@ paths, and its keyring is read from the 0440 Secret mount at import, never from 
 */}}
 {{- define "agentInfra.workerConfigurationFiles" -}}
 {{- $files := deepCopy (.Values.configuration.worker | default dict) -}}
+{{- include "agentInfra.addWorkspaceCheckpointProfile" (dict "root" . "files" $files) -}}
 {{- include "agentInfra.addBrowserReleaseConfiguration" (dict "root" . "files" $files "role" "worker") -}}
 {{- $manual := .Values.connectionManualInstallation | default dict -}}
 {{- if eq ($manual.enabled | default false) true -}}

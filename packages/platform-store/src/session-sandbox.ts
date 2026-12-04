@@ -19,7 +19,6 @@ import {
 	decodePersistedWorkloadStateV1,
 	supportsMaintenanceConsumerV1,
 } from "./workload-reconciliation.js";
-import { readApprovedWorkspaceCheckpointProfile } from "./workspace-checkpoint-profile.js";
 
 /** Read-only history: missing allocation is not Runtime readiness or command authority.
  * Fixed aliases: c is Conversation; s is the allocation joined only by conversation_id.
@@ -539,14 +538,7 @@ export async function insertSessionSandboxBinding(
 		transaction,
 		binding.agentId,
 	);
-	const checkpointProfile =
-		audit.checkpointProfile ??
-		(audit.cold
-			? await readApprovedWorkspaceCheckpointProfile(
-					transaction,
-					binding.agentId,
-				)
-			: undefined);
+	const { checkpointProfile } = audit;
 	const pilot =
 		audit.cold &&
 		!checkpointProfile &&

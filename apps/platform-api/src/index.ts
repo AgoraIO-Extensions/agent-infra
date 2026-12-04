@@ -1,5 +1,4 @@
 import { pathToFileURL } from "node:url";
-import type { WorkspaceCheckpointDeploymentApprovalV1 } from "@agent-infra/contracts/files";
 import {
 	type ObservabilityOptions,
 	startObservability,
@@ -8,7 +7,6 @@ import { recordHttpFailureContext } from "@agent-infra/observability/http";
 import {
 	configureStorePoolMax,
 	configureStoreQueryObservability,
-	PostgresWorkspaceCheckpointStoreV1,
 	type StoreQueryObservability,
 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
@@ -92,7 +90,6 @@ interface PlatformApiDeploymentModule {
 	createPlatformApiAssemblyInput():
 		| PlatformApiAssemblyInput
 		| Promise<PlatformApiAssemblyInput>;
-	readonly workspaceCheckpointDeploymentApproval?: WorkspaceCheckpointDeploymentApprovalV1;
 	browserAuth?: BrowserAuthHandler;
 	standardTemplateReleaseApp?:
 		| StandardTemplateReleaseApp
@@ -293,22 +290,6 @@ export async function loadPlatformApiAssembly(
 			throw diagnostic ? withDeploymentDiagnosticV1(error, diagnostic) : error;
 		}
 		assembly = assemblePlatformApi(input);
-		const approval = deployment.workspaceCheckpointDeploymentApproval;
-		if (approval !== undefined) {
-			const checkpoints = new PostgresWorkspaceCheckpointStoreV1(
-				input.databaseUrl,
-			);
-			try {
-				try {
-					await checkpoints.publishDeploymentProfile(approval);
-				} finally {
-					await checkpoints.close();
-				}
-			} catch {
-				await assembly.close().catch(() => {});
-				throw new Error("Platform API deployment dependencies are unavailable");
-			}
-		}
 	} catch (error) {
 		try {
 			try {

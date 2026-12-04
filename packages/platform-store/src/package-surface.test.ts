@@ -233,8 +233,6 @@ describe("platform-store package surface", () => {
 				"dist/migrations/meta/0116_snapshot.json",
 				"dist/migrations/0117_workspace_checkpoints.sql",
 				"dist/migrations/meta/0117_snapshot.json",
-				"dist/migrations/0118_workspace_checkpoint_deployment_profile.sql",
-				"dist/migrations/meta/0118_snapshot.json",
 			]),
 		);
 		expect(

@@ -14,25 +14,6 @@ import {
 import { platformSchema } from "./schema-common";
 import { conversations } from "./schema-conversations";
 
-export const workspaceCheckpointDeploymentProfiles = platformSchema.table(
-	"workspace_checkpoint_deployment_profiles",
-	{
-		templateId: text("template_id").primaryKey(),
-		revision: bigint("revision", { mode: "number" }).notNull(),
-		profile: jsonb("profile"),
-	},
-	(table) => [
-		check(
-			"workspace_checkpoint_deployment_profile_pi",
-			sql`${table.templateId} = 'pi'`,
-		),
-		check(
-			"workspace_checkpoint_deployment_revision_safe",
-			sql`${table.revision} between 1 and 9007199254740991`,
-		),
-	],
-);
-
 export const sessionSandboxAllocations = platformSchema.table(
 	"session_sandbox_allocations",
 	{

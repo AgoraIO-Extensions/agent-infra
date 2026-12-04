@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { types } from "node:util";
-import { WorkspaceCheckpointDeploymentApprovalV1Schema } from "@agent-infra/contracts/files";
 import {
 	createDirectoryClient,
 	requireCurrentSnapshot,
@@ -94,6 +93,7 @@ const {
 	applicationCredentialDelivery,
 	applicationCredentialMaterialDelivery,
 	apiInput: apiInputFromModule,
+	workspaceCheckpointProfile,
 	customAgentGateway,
 	modelSelection,
 	modelDirectory,
@@ -156,14 +156,6 @@ const sessionReserveDeployment =
 		apiInput?.sessionSandboxReserves,
 		process.env.PLATFORM_API_SESSION_RESERVES_FILE,
 	);
-/** Private deployment input published by the API before it accepts traffic. */
-export const workspaceCheckpointDeploymentApproval =
-	apiInput.workspaceCheckpointDeploymentApproval === undefined
-		? undefined
-		: WorkspaceCheckpointDeploymentApprovalV1Schema.parse(
-				apiInput.workspaceCheckpointDeploymentApproval,
-			);
-
 /** Private deployment readback; never registered as an HTTP route. */
 export function readPlatformSessionReserveDeploymentV1() {
 	return structuredClone(sessionReserveDeployment);
@@ -597,6 +589,7 @@ export function createPlatformApiAssemblyInput() {
 	});
 	const productionInput: ProductionPlatformApiInputV1 = {
 		...configuredApiInput,
+		workspaceCheckpointProfile,
 		committedModelBinding:
 			manualStandardTemplateRelease?.readCommittedModelBinding ??
 			(async (agentId, source) => {
