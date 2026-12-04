@@ -1,10 +1,10 @@
-name: Auto-merge Enrollment
+name: Auto-merge Protection
 run-name: >-
   ${{ format('PR #{0} | auto-merge | {1}', github.event.pull_request.number, github.event.action) }}
 
 on:
   pull_request_target:
-    types: [opened, reopened, ready_for_review]
+    types: [synchronize]
   pull_request_review:
     types: [submitted, edited, dismissed]
   pull_request_review_comment:
@@ -13,12 +13,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: auto-merge-${{ github.event.pull_request.number }}
+  group: auto-merge-${{ github.event.pull_request.number }}-${{ github.event.after || 'discussion' }}
   cancel-in-progress: true
 
 jobs:
-  enroll:
-    name: Enroll PR in auto-merge
+  cancel:
+    name: Cancel stale or blocked auto-merge
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == github.event.repository.default_branch &&
@@ -40,7 +40,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Enable native Squash auto-merge
+      - name: Cancel native auto-merge
         env:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
         run: node .github/scripts/auto-merge.mjs

@@ -219,17 +219,12 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 
 当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
 人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
-保留 GitHub 原生 Squash Auto-merge enrollment；它只登记 auto-merge，不直接 Merge、不绕过门禁，
-也不替人 Approve。登记前 Harness 通过 GraphQL
-回读当前 PR 的 review threads；存在任何未解决 thread 时不登记，并在 review/review-comment 事件
-后重新判断；已有 auto-merge request 会先取消。最终合并仍以 GitHub 的 required conversation
-resolution 为准。
+由独立评审 Agent 在当前完整 head 通过 Standards 和 Spec 评审、当前 head 的 PR-Agent 已完成、
+所有讨论均已解决后，执行 `gh pr merge --auto --squash --match-head-commit <已评审的完整 head SHA>`。
+GitHub 分支保护继续执行 required checks 和 required conversation resolution。
 
-GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次未登记。后续受支持的事件会重新判断。
-若重新判断后仍未登记，有合并权限的维护者须确认当前 head 与已评审的提交一致，并独立核实本节要求的
-全部合并门禁，包括 required checks 和 conversation resolution。确认后可按常规流程
-执行 Squash，例如 `gh pr merge --squash --match-head-commit <已评审的完整 head SHA>`。
-合并仍受 GitHub 分支保护约束。
+`auto-merge.yml` 只负责撤销已有登记。检测到未解决讨论或 head 变更时撤销相应登记，讨论解决后由
+评审 Agent 再次确认才能重新登记。head 变更后，评审 Agent 按新 head 复核并显式登记。
 
 ## 10. 安全与验证
 

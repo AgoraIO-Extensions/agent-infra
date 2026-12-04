@@ -1,25 +1,11 @@
 import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-const ENROLLMENT_ACTIONS = new Map([
-  ["pull_request_target", ["opened", "reopened", "ready_for_review"]],
+const CANCELLATION_ACTIONS = new Map([
+  ["pull_request_target", ["synchronize"]],
   ["pull_request_review", ["submitted", "edited", "dismissed"]],
   ["pull_request_review_comment", ["created", "edited", "deleted"]],
 ]);
-const ENABLE_AUTO_MERGE_MUTATION = `
-  mutation EnablePullRequestAutoMerge($pullRequestId: ID!) {
-    enablePullRequestAutoMerge(
-      input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH }
-    ) {
-      pullRequest {
-        number
-        autoMergeRequest {
-          enabledAt
-        }
-      }
-    }
-  }
-`;
 
 const DISABLE_AUTO_MERGE_MUTATION = `
   mutation DisablePullRequestAutoMerge($pullRequestId: ID!) {
@@ -42,7 +28,7 @@ const REVIEW_THREADS_QUERY = `
   }
 `;
 
-export function countUnresolvedReviewThreads(threads = []) {
+function countUnresolvedReviewThreads(threads = []) {
   return threads.filter((thread) => thread?.isResolved !== true).length;
 }
 
@@ -69,82 +55,43 @@ export async function unresolvedReviewThreadCount({ repository, number, request 
   throw new Error("Review thread pagination limit exceeded");
 }
 
-export function evaluateAutoMergeEligibility({
-  eventName,
-  action,
-  pullRequest,
-  repository,
-  defaultBranch,
-  unresolvedReviewThreads = 0,
-}) {
-  if (!ENROLLMENT_ACTIONS.get(eventName)?.includes(action)) {
-    return { eligible: false, reason: "unsupported action" };
-  }
-  if (pullRequest.state !== "open") {
-    return { eligible: false, reason: "pull request is not open" };
-  }
-  if (pullRequest.draft) {
-    return { eligible: false, reason: "pull request is draft" };
-  }
-  if (pullRequest.base?.ref !== defaultBranch) {
-    return { eligible: false, reason: "base branch is not the default branch" };
-  }
-  if (pullRequest.head?.repo?.full_name !== repository) {
-    return { eligible: false, reason: "pull request head is outside this repository" };
-  }
-  if (unresolvedReviewThreads > 0) {
-    return {
-      eligible: false,
-      reason: `${unresolvedReviewThreads} unresolved review thread${unresolvedReviewThreads === 1 ? "" : "s"}`,
-    };
-  }
-  if (pullRequest.auto_merge) {
-    return { eligible: false, reason: "already enrolled" };
-  }
-  return { eligible: true, reason: "eligible" };
+async function registeredBeforeUpdate({ repository, number, updatedAt, request }) {
+  const [owner, repo] = repository.split("/");
+  const response = await request("/graphql", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: `
+        query PullRequestAutoMergeRequest($owner: String!, $repo: String!, $number: Int!) {
+          repository(owner: $owner, name: $repo) {
+            pullRequest(number: $number) {
+              autoMergeRequest { enabledAt }
+            }
+          }
+        }
+      `,
+      variables: { owner, repo, number },
+    }),
+  });
+  const pullRequest = response.data?.repository?.pullRequest;
+  if (!pullRequest) throw new Error("GitHub did not return the pull request");
+  if (!pullRequest.autoMergeRequest) return false;
+  // A delayed synchronize run must preserve a request made after the head update.
+  return !(Date.parse(pullRequest.autoMergeRequest.enabledAt) > Date.parse(updatedAt));
 }
 
-export async function enrollPullRequest({ pullRequest, request }) {
-  if (pullRequest.auto_merge) return "already-enrolled";
-  if (!pullRequest.node_id) throw new Error("Pull request node_id is required");
-
-  try {
-    const response = await request("/graphql", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        query: ENABLE_AUTO_MERGE_MUTATION,
-        variables: { pullRequestId: pullRequest.node_id },
-      }),
-    });
-    if (!response.data?.enablePullRequestAutoMerge?.pullRequest) {
-      throw new Error("GitHub did not confirm auto-merge enrollment");
-    }
-    return "enrolled";
-  } catch (error) {
-    const errors = error?.cause;
-    if (Array.isArray(errors) && errors.length === 1) {
-      const status = /^Pull request (?:Pull request )?is in (clean|unstable) status$/.exec(errors[0]?.message);
-      if (status) return `not enrolled: GitHub reported ${status[1]} status`;
-    }
-    throw error;
+async function disableAutoMerge({ pullRequest, request }) {
+  const response = await request("/graphql", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: DISABLE_AUTO_MERGE_MUTATION,
+      variables: { pullRequestId: pullRequest.node_id },
+    }),
+  });
+  if (!response.data?.disablePullRequestAutoMerge?.pullRequest) {
+    throw new Error("GitHub did not confirm auto-merge cancellation");
   }
-}
-
-export async function disableAutoMerge({ pullRequest, request }) {
-	if (!pullRequest.auto_merge) return "not-enrolled";
-	const response = await request("/graphql", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			query: DISABLE_AUTO_MERGE_MUTATION,
-			variables: { pullRequestId: pullRequest.node_id },
-		}),
-	});
-	if (!response.data?.disablePullRequestAutoMerge?.pullRequest) {
-		throw new Error("GitHub did not confirm auto-merge cancellation");
-	}
-	return "disabled";
 }
 
 function requiredEnvironment(name) {
@@ -170,9 +117,7 @@ async function githubRequest(path, options = {}) {
     throw new Error(`GitHub API ${options.method ?? "GET"} ${path}: ${response.status}`);
   }
   if (payload.errors?.length) {
-    throw new Error(`GitHub GraphQL: ${payload.errors.map((error) => error.message).join("; ")}`, {
-      cause: payload.errors,
-    });
+    throw new Error(`GitHub GraphQL: ${payload.errors.map((error) => error.message).join("; ")}`);
   }
   return payload;
 }
@@ -181,37 +126,40 @@ async function main() {
   const event = JSON.parse(
     await fs.readFile(requiredEnvironment("GITHUB_EVENT_PATH"), "utf8"),
   );
+  const eventName = requiredEnvironment("GITHUB_EVENT_NAME");
+  if (!CANCELLATION_ACTIONS.get(eventName)?.includes(event.action)) return;
+
   const repository = requiredEnvironment("GITHUB_REPOSITORY");
   const number = event.pull_request?.number;
   if (!number) throw new Error("Pull request event is required");
 
   const pullRequest = await githubRequest(`/repos/${repository}/pulls/${number}`);
-  const unresolvedReviewThreads = await unresolvedReviewThreadCount({
-    repository,
-    number,
-    request: githubRequest,
-  });
-  const eligibility = evaluateAutoMergeEligibility({
-    eventName: requiredEnvironment("GITHUB_EVENT_NAME"),
-    action: event.action,
-    pullRequest,
-    repository,
-    defaultBranch: event.repository?.default_branch,
-    unresolvedReviewThreads,
-  });
-  if (!eligibility.eligible && eligibility.reason !== "unsupported action"
-      && unresolvedReviewThreads > 0 && pullRequest.auto_merge) {
-		const result = await disableAutoMerge({ pullRequest, request: githubRequest });
-		console.log(`Auto-merge ${result}: ${eligibility.reason}`);
-		return;
-	}
-  if (!eligibility.eligible) {
-    console.log(`Auto-merge not enrolled: ${eligibility.reason}`);
+  if (
+    !pullRequest.auto_merge ||
+    pullRequest.state !== "open" ||
+    pullRequest.draft ||
+    pullRequest.base?.ref !== event.repository?.default_branch ||
+    pullRequest.head?.repo?.full_name !== repository
+  ) return;
+
+  const request = githubRequest;
+  if (
+    eventName === "pull_request_target" &&
+    event.before &&
+    event.before !== event.after &&
+    event.after === pullRequest.head.sha &&
+    await registeredBeforeUpdate({ repository, number, updatedAt: event.pull_request.updated_at, request })
+  ) {
+    await disableAutoMerge({ pullRequest, request });
+    console.log(`Auto-merge disabled for PR #${number}: head changed`);
     return;
   }
 
-  const result = await enrollPullRequest({ pullRequest, request: githubRequest });
-  console.log(`Auto-merge ${result} for PR #${number}`);
+  const unresolved = await unresolvedReviewThreadCount({ repository, number, request });
+  if (unresolved > 0) {
+    await disableAutoMerge({ pullRequest, request });
+    console.log(`Auto-merge disabled for PR #${number}: ${unresolved} unresolved review thread(s)`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
