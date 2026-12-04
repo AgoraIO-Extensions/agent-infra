@@ -6,6 +6,8 @@
 [文档任务 #4582](https://github.com/AgoraIO-Extensions/agent-infra/issues/4582)。
 本 ADR 修订 [ADR-0033](0033-in-flight-messages-wecom-ordering-and-streaming-progress.md) 的企微默认模式、
 附件合并窗口、`/new`、流式收口与主动最终结果取舍；既有 Web 默认、持久等待和 supplementary 幂等责任保留。
+[契约任务 #5075](https://github.com/AgoraIO-Extensions/agent-infra/issues/5075) 更新长连接展示，并修订
+[ADR-0026](0026-show-model-reasoning-as-conversation-content.md) 的企微投影。
 
 ## 背景
 
@@ -56,6 +58,34 @@ Hermes 基线为提交 `ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea`。下表是行
 其[固定发布包](https://registry.npmjs.org/@wecom/wecom-openclaw-plugin/-/wecom-openclaw-plugin-2026.10.30.tgz)
 不构成可直接接管本平台 Channel 的独立 SDK。
 
+## 企微长连接回复生命周期
+
+固定 Hermes 提交沿用上文。对照配置为流式开启、企微 `low`、`show_reasoning=false`、
+`thinking_progress=false`、`stream_keepalive_enabled=false`。`low` 关闭工具进度、中途助手说明、
+长任务周期通知与忙时回执明细。普通忙时回执和 steer 回执仍启用。中文文案以固定上游中文 locale 对照。
+独立回调和自建应用沿各自传输契约验证，Web、Task API 和 Runtime 持久事件沿原契约验证。
+
+下表记录固定源码、上游可观察结果和平台目标。实跑输出来自固定提交的 Gateway/企微 Adapter、
+合成输入与受控发送或时钟。只归一化 ID、时间戳及资源名，保留次数、内容、final 标志和相对顺序。
+表中平台目标待后续实现与验收。
+
+| 切片与场景 | 固定上游依据及结果 | 平台可观察预期 |
+| --- | --- | --- |
+| 正常文本 · 首 token 前 | [企微 seed 与 typing](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L321-L370)。实跑第一帧为 `finish=false`、内容 `<think></think>`，尚无正文。typing 调用不产生额外帧 | 获准受理且达到执行顺序后原消息出现一次原生等待，不额外发普通消息；首个正文 token 后用同一 req_id 与 stream_id 累计更新 |
+| 正常文本 · 累计、慢 ACK 和 final | [帧及 ACK](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L89-L143)、[收口与上限](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L235-L343)。实跑正文依次为 `答案🙂`、`答案🙂。`，相同 final 追加 U+200B | 前一 ACK 未回时跳过或合并中间帧，恢复后只发最新累计正文；有界等待后最多一次 final。沿用 20,480 字节上限、UTF-8 码点边界与现有 85 中间帧预算，长连接为相同 final 保留 U+200B 所需的 3 字节 |
+| 正常文本 · 思考隐藏 | [独立 reasoning 路由](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_turn_runner.py#L550-L560)、[增量过滤](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/stream_consumer_think.py#L18-L101)、[固定标签](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/agent/think_scrubber.py#L18-L29)。实跑分片 `<Th`、`ink>隔离样本</th`、`ink>答案🙂`，只有 `答案🙂` 进入正文 | 同一语义适用于中间、final 和主动正文；覆盖大小写、行首或换行后可选空白、拆分起止标签、多块交替、未闭合块、孤立闭标签和正文中对标签的字面提及。独立推理摘要和原始推理不进入用户帧 |
+| 正常文本 · 工具、无更新和长暂停 | [企微档位](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/adapter.py#L848-L866)、[档位默认](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/display_config.py#L18-L76)、[保活与重复过滤](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L197-L233)。关闭保活时不会靠重发文本刷新窗口 | 首帧后等待、工具运行和正文暂停均不生成计时、阶段、重复帧或额外说明；连接心跳不产生聊天消息，下一段可见正文恢复累计更新 |
+| 控制与终态 · 入队、变位、出队 | [普通文字 queue 分流](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_inbound.py#L824-L847)、[持久入队](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_inbound.py#L1320-L1350)、[FIFO 推进](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_busy.py#L117-L141)。实跑普通文字 queue 的忙时出站为空；处理位次变化与推进没有对应文案。上游独立 [`/queue` 命令](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_busy.py#L1216-L1230)的 depth 属于命令回执 | 普通文字 queue 静默入队；具备活跃执行且进入通用 queue 回执分支的非文字消息和明确失败的 steer 可按部署说明发一条排队回执。位次变化无出站，出队直接建立原生等待。排队超时和取消按平台实际状态提示 |
+| 控制与终态 · 补充、打断 | [分支处理与回执](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_busy.py#L875-L945)、[30 秒抑制](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_busy.py#L1026-L1062)、[中文 locale](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/locales/zh.yaml#L740-L767)。实跑先确定分支，再发一次中文回执。引导成功为“⏩ 已引导至当前运行。你的消息将在下一次工具调用后送达。”，转排队为“⏳ 已排队至下一回合。当前任务完成后我会回复。”，打断为“⚡ 正在中断当前任务。我很快就会回复你的消息。”。30 秒内同会话下一普通回执省略 | 按部署说明在可靠受理并明确分支后回复，成功补充不另起正文，待核实沿原操作恢复。只抑制普通回执；上游引导的工具时机或打断后的快速回复承诺改用平台已知事实 |
+| 控制与终态 · 完成、空结果、失败 | [空流收尾](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/stream_consumer.py#L1002-L1028)、[失败及空响应区分](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_turn_persistence.py#L120-L161)。实跑常规空流只有 seed 和 `finish=true` 的 `✅`；重开段无正文时依是否已开泡选择空终帧或静默 | 正常答案收口一次。成功空结果用协议占位关闭已经打开的常规流，不计为答案正文，也不主动补发占位；有已确认结果文件时沿 File Authority 处理。失败用平台已持久的分类和恢复指引结束等待，不把模型故障当作成功空答 |
+| 控制与终态 · 交互、取消、停止与 `/new` | [交互边界](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/stream_consumer.py#L405-L459)、[取消收尾](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/stream_consumer.py#L1100-L1117)、[忙时控制](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/run_busy.py#L1193-L1215)、[新会话文案来源](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/gateway/slash_commands_session.py#L289-L362)。上游切段释放等待，审批后只发送一次最终结果，澄清答复后可开新流。停止或重置后确认，重置可附宿主元数据 | 仅覆盖已有交互边界。等待用户期间关闭生成指示。只有可重开流的澄清类继续生成时才重开；审批类边界在结束后仅走获准的结果路径。取消/停止在获准路径收尾。`/new` 发一条与真实停止状态匹配的确认，不再发旧轮业务内容，新轮按前驱门禁等待 |
+| 长任务 · 安全截止和结果去向 | [330 秒定义及计算](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L300-L319)。keepalive 关闭实跑中，流龄 329 秒提交原流 final，330 秒拒绝原流 final 并返回回退判定 | 观察供应商截止较短与本地 330 秒各自命中，并检查重启不重置。仍有安全余量时按部署说明结束旧流；只向已验证且仍授权的目标交付一次尚未发送的原任务结果，否则提示回平台查看 |
+| 长任务 · 不确定交付与复核 | [ACK 超时与版本冲突](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L112-L128)、[final 处理](https://github.com/NousResearch/hermes-agent/blob/ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea/plugins/platforms/wecom/streaming.py#L241-L258)。上游允许部分乐观成功或回退 | ACK 缺失、断线或竞争无法证明未提交时保持 `unknown`，晚 ACK 和重启复用原决策。不得调用另一发送路径补发；授权、租约、轮次与文件发布状态每次发送前复核 |
+
+后续正常文本、控制与终态、长任务各按表中对应行比较同一组合成输入的出站 trace。
+固定 SDK 对 ACK 的可区分性及实测提醒见[企微部署](../architecture/WECOM-text-deployment.md#共用执行与回复)。
+实际原生等待和安全窗口在当前绑定上取证，真实客户端证据与软件对照分别记录。
+
 ## 平台保留差异
 
 | Hermes 基线或实现选择 | 平台取舍及原因 |
@@ -65,6 +95,9 @@ Hermes 基线为提交 `ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea`。下表是行
 | 本地媒体缓存与宿主凭证 | File Authority 及 Worker-only 加密凭证继续生效，不向模型或 Runtime 交付原始渠道凭证 |
 | final ACK 超时/版本冲突的乐观成功，普通被动异常尝试主动发送 | 无可靠受理证据保留 unknown，不盲目重发；同一业务回复的被动/主动 final 互斥 |
 | 流式安全阈值、可选 keepalive 及进程内发送预算 | 不充当官方窗口或群聊主动能力证明；窗口与业务期限分离，实际能力须绑定目标及配置修订验证 |
+| 短消息重定向、按下次工具调用承诺送达与上游子代理／压缩状态 | 平台使用已确认的 stop 屏障、已验证的 supplementary 接受状态和持久 FIFO；回执只描述这些可核实事实。不以内部模型进度推断送达时机 |
+| 首次忙时引导、启动卡滞的分钟提示与 `/new` 的模型/宿主提示 | 平台已有 `/busy` 用法与分类失败提示；不加上游宿主专有命令、准备耗时或随机提示。等待中的停旧与待核实保留平台固定说明 |
+| 收口窗口和回复字节预算 | 平台在已验证窗口内为结束说明和最终路径预留空间，相同 final 预留零宽字符字节，原生 seed 纳入现有 85 个中间帧总预算。供应商不支持主动路径时指向平台保存的结果 |
 | 非 TUI 默认 interrupt | 仅改变企微及后续 IM 默认；Web 补充优先、API 有界等待和现有部署单元不变 |
 
 ## 验证与维护后果
