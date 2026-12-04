@@ -6,7 +6,7 @@
 
 ## 决策
 
-标准模板保留既有 ModelCatalog、固定 Driver、模型选项和单一任务循环，但不再把每个选项的 Key 注入长期 Agent Pod。Web、企微和个人 API 绑定实际使用者的个人授权；应用 API 和 Eval 绑定 Agent 默认授权。自动发现与手动覆盖均在受理前解析。受理时把 供应方实例和配置版本、付费主体、Key 用途、授权引用和版本与 Execution 一起固定，Worker 在当前授权下获取固定版本的受限凭据并按执行交付 Host。当前 Key 替换不改写旧执行，不能自动回退到另一主体的 Key。
+标准模板保留既有 ModelCatalog、固定 Driver、模型选项和单一任务循环。Relay Key 按 Execution 交付，不注入长期 Agent Pod。受理时将供应方实例和配置版本、付费主体、Key 用途、授权引用和版本同 Execution 一起固定。Worker 按当前授权和原绑定解密版本化 Secret，再按执行交付 Host。
 
 产品规则以 [Platform PRD 第 8 节](../prd/PRD-agent-platform-M1.md#8-标准模板的模型配置)为准；版本、交付、恢复与旧 V2/V3 配置迁移以[工程 Spec §10.7](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)和[Runtime HLD §5](../architecture/HLD-agent-runtime-M1.md#5-platform-conversation-contract)为准。
 
@@ -18,4 +18,4 @@
 
 ## 维护与退出
 
-优先在现有 Store/Worker/Host/Driver 边界与版本化 Contract 中实施，复用原有授权、调谐、幂等和停止屏障。Key 交付、恢复和隔离须有跨用户、Agent、Execution、渠道及版本的负向证据；完成迁移前旧配置不接纳新业务执行。供应方支持受限令牌交换时，可按绑定换取执行期材料；手动覆盖继续使用版本化 Secret。两条路径均核对目标与授权版本。供应方的资源组织和排序留在 Adapter 内。
+优先在现有 Store/Worker/Host/Driver 边界与版本化 Contract 中实施，复用原有授权、调谐、幂等和停止屏障。Key 交付、恢复和隔离须有跨用户、Agent、Execution、渠道及版本的负向证据；完成迁移前旧配置不接纳新业务执行。可选供应方接缝及接入条件见[工程 Spec §10.7](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。
