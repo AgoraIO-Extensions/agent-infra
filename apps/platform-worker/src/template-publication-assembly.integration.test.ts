@@ -5,6 +5,18 @@ import { startPostgresTestDatabase } from "../../../packages/platform-store/src/
 import { createWorkerTemplatePublicationV1 } from "./template-publication-worker.js";
 
 it("the assembly configuration leaves the original C1 assignment stopped with no new conversation or prepared publication", async () => {
+	const assemblyFile = new URL(
+		"../../../deploy/ack/isolated-publication-assembly.ts",
+		import.meta.url,
+	).href;
+	const configurationFile = new URL(
+		"../../../deploy/ack/chart/files/template-publication.mjs",
+		import.meta.url,
+	).href;
+	const { assemblyValues } = await import(/* @vite-ignore */ assemblyFile);
+	const { createWorkerPublicationConfiguration } = await import(
+		/* @vite-ignore */ configurationFile
+	);
 	const sandboxId = "c1000000-0000-4000-8000-000000000001";
 	const database = await startPostgresTestDatabase("4405-assembly");
 	const sql = postgres(database.databaseUrl, { max: 2, onnotice: () => {} });
@@ -41,9 +53,6 @@ it("the assembly configuration leaves the original C1 assignment stopped with no
 				await sql`select id,status from platform.template_publications order by id`,
 		});
 		const before = await snapshot();
-		const assemblyFile: string =
-			"../../../deploy/ack/isolated-publication-assembly.ts";
-		const { assemblyValues } = await import(assemblyFile);
 		const values = assemblyValues(
 			{
 				publicOrigin: "https://localhost:18451",
@@ -52,11 +61,6 @@ it("the assembly configuration leaves the original C1 assignment stopped with no
 				images: { runtimeHost: { digest: "previous" } },
 			},
 			"codex-fixture",
-		);
-		const configurationFile =
-			"../../../deploy/ack/chart/files/template-publication.mjs";
-		const { createWorkerPublicationConfiguration } = await import(
-			configurationFile
 		);
 		const selected = Object.values(
 			values.automaticTemplatePublication.publicationIds,
