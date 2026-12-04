@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
@@ -432,7 +433,7 @@ test("executor approvals require an explicit environment allowlist", () => {
 
 for (const [key, limit] of [
 	["extraImages", 25],
-	["groups", 94],
+	["groups", 98],
 ] as const) {
 	test(`ImageCache ${key} supports the retained production set and rejects overflow`, () => {
 		const references = Array.from(
@@ -442,26 +443,47 @@ for (const [key, limit] of [
 		);
 		const entries =
 			key === "groups"
-				? references.map((reference) => [reference, image])
+				? references.map((reference, index) =>
+						index < 94
+							? [reference, image]
+							: [
+									reference,
+									image,
+									image.replace("/image@", "/scanner@"),
+									image.replace("/image@", "/runtime-host@"),
+								],
+					)
 				: references;
-		const documents = render({
+		const values = {
 			agentVersion: "1.0.0",
 			skillHub: { enabled: true, scannerImage: image },
-			imageCaches: { enabled: true, [key]: entries.slice(0, limit) },
-		});
-		const caches = documents.filter(
-			(resource) => resource.kind === "ImageCache",
-		);
-		assert.deepEqual(
-			caches.map((cache) => cache.spec.images),
-			entries
-				.slice(0, limit)
-				.map((entry) => (Array.isArray(entry) ? entry : [entry])),
-		);
+		};
+		for (const count of key === "groups" ? [94, limit] : [limit]) {
+			const selected = entries.slice(0, count);
+			const caches = render({
+				...values,
+				imageCaches: { enabled: true, [key]: selected },
+			}).filter((resource) => resource.kind === "ImageCache");
+			assert.deepEqual(
+				caches.map((cache) => ({
+					name: cache.metadata.name,
+					images: cache.spec.images,
+				})),
+				selected.map((entry) => {
+					const images = Array.isArray(entry) ? entry : [entry];
+					const hash = createHash("sha256")
+						.update(images.join(","))
+						.digest("hex");
+					return { name: `agent-infra-cache-${hash.slice(0, 20)}`, images };
+				}),
+			);
+		}
 		const overflow = renderAckChart({
+			...values,
 			imageCaches: { enabled: true, [key]: entries },
 		});
 		assert.notEqual(overflow.status, 0);
+		assert.match(overflow.stderr, new RegExp(`imageCaches[./]${key}`));
 		assert.match(overflow.stderr, /maxItems/);
 	});
 }
@@ -508,6 +530,7 @@ test("explicit ImageCache groups have a separate finite budget and require immut
 	for (const invalid of [
 		groups,
 		[[image]],
+		[[image, ...groups.slice(0, 4).map((group) => group[1])]],
 		[[image, image]],
 		[[image, "registry.example.test/worker:latest"]],
 	]) {
