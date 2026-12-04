@@ -769,8 +769,28 @@ function connect(context: Context): void {
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
 	context.initialLogNamespace = resolveLogNamespace(context);
 
-	const secret = JSON.parse(capture(context, "kubectl", ["--request-timeout=30s", "-n", secretNamespace, "get", "secret", secretName, "-o", "json"])) as { data?: Record<string, string> };
-	const value = (key: string) => (secret.data?.[key] ? Buffer.from(secret.data[key], "base64").toString("utf8") : undefined);
+	const readsNetworkEvidence = writes(context.inputs.command) || context.inputs.command === "diff";
+	const readsAcceptance = context.inputs.command === "accept" ||
+		(context.inputs.command === "deploy" && context.phase === "apply");
+	const keys = [
+		"helm-repository", "helm-deploy-key", "known-hosts",
+		...(readsNetworkEvidence ? Object.values(networkEvidenceFiles) : []),
+		...(readsAcceptance ? ["acceptance.json"] : []),
+	];
+	// Keep fields unrelated to this command outside the executor. Secret GET
+	// authorization remains at the Kubernetes object boundary.
+	const projection = keys.map(key => `{.data.${key.replaceAll(".", "\\.")}}`).join('{"\\n"}');
+	const values = capture(context, "kubectl", [
+		"--request-timeout=30s", "-n", secretNamespace, "get", "secret", secretName,
+		"-o", `jsonpath=${projection}`,
+	], { secret: true }).split("\n");
+	if (values.length !== keys.length)
+		throw new DeployError("DEPLOY_SECRET_MISSING", "cannot read the fixed deployment credential fields");
+	const material = new Map(keys.map((key, index) => [key, values[index]]));
+	const value = (key: string) => {
+		const encoded = material.get(key);
+		return encoded ? Buffer.from(encoded, "base64").toString("utf8") : undefined;
+	};
 	const deployKey = value("helm-deploy-key");
 	const knownHosts = value("known-hosts");
 	const helmRepository = value("helm-repository")?.trim();
@@ -782,7 +802,7 @@ function connect(context: Context): void {
 	writeFileSync(knownHostsFile, knownHosts, { mode: 0o600 });
 	delete context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
 	for (const name of Object.keys(networkEvidenceFiles)) delete context.env[name];
-	if (writes(context.inputs.command) || context.inputs.command === "diff")
+	if (readsNetworkEvidence)
 		context.networkEvidence = Object.fromEntries(Object.values(networkEvidenceFiles).map(key => [key, value(key)]));
 	if (writes(context.inputs.command)) prepareNetworkPolicyVerifier(context);
 	if (writes(context.inputs.command)) {
@@ -795,7 +815,7 @@ function connect(context: Context): void {
 	delete context.env.AGENT_INFRA_TASK_ACCEPTANCE_FILE;
 	delete context.env.AGENT_INFRA_RELAY_KEY_FILE;
 	delete context.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
-	if (context.inputs.command === "accept" || (context.inputs.command === "deploy" && context.phase === "apply")) {
+	if (readsAcceptance) {
 		const acceptance = value("acceptance.json");
 		if (acceptance) {
 			let taskApi: unknown;

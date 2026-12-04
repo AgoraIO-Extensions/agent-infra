@@ -376,6 +376,7 @@ function harness({
 	livePreflightMismatch = false,
 	logStorage = false,
 	racedLog = false,
+	historyInput,
 	outsideLayout = [],
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
@@ -631,6 +632,9 @@ fi
 				"helm-repository": "ssh://git@deploy.invalid/ai/helm.git",
 				"helm-deploy-key": "KEY",
 				"known-hosts": "deploy.invalid ssh-ed25519 AAAA",
+				...(historyInput && {
+					"connection-historical-revocation-receipt-bundle-v1": historyInput,
+				}),
 				...(networkEvidence && { "evidence.json": networkEvidence }),
 				...(rollbackEvidence && { "rollback-evidence.json": rollbackEvidence }),
 				...(networkConfig && { "networkpolicy-config.json": networkConfig }),
@@ -649,6 +653,18 @@ fi
 			}).map(([key, value]) => [key, Buffer.from(value).toString("base64")]),
 		),
 	};
+	const readProjectedMaterial = String.raw`
+const prefix = "jsonpath=";
+const fileField = "{.data.";
+const [output, raw] = process.argv.slice(1);
+if (!output.startsWith(prefix)) process.exit(1);
+const { data } = JSON.parse(raw);
+const fields = output.slice(prefix.length).split("{" + JSON.stringify("\n") + "}");
+process.stdout.write(fields.map(field => {
+	if (!field.startsWith(fileField) || !field.endsWith("}")) process.exit(1);
+	return data[field.slice(fileField.length, -1).replaceAll("\\.", ".")] ?? "";
+}).join("\n"));
+`;
 	const logState = join(root, "log-state");
 	writeFileSync(logState, logStorage ? "ready" : "absent");
 	const logCalls = join(root, "log-calls");
@@ -690,7 +706,8 @@ case "$*" in
       update.metadata.resourceVersion=String(1+Number(current.metadata.resourceVersion));
       fs.writeFileSync(file,JSON.stringify(update));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
-  *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi; printf '%s' '${JSON.stringify(secret)}' ;;
+  *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi
+    node -e '${readProjectedMaterial}' "\${@: -1}" '${JSON.stringify(secret)}' ;;
   *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
     ready) echo agent-infra-deploy-logs/production-deployer/deploy-executor-logs ;;
     quarantine) echo agent-infra-deploy-logs/production-deployer/ ;;
@@ -1398,6 +1415,27 @@ test("apply rejects an identity change or missing plan before contacting Kuberne
 		assert.match(h.receipt().error, /DEPLOY_IDENTITY_CHANGED/);
 		assert.equal(h.kubeCalls(), "");
 	}
+});
+
+test("regular deployment credentials are read without projecting inactive history material", (t) => {
+	const h = harness({ historyInput: "synthetic-history-value" });
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "status" }),
+		0,
+		h.receipt().error,
+	);
+	const calls = h
+		.kubeCalls()
+		.split("\n")
+		.filter((line) => line.includes("get secret production-deployer"));
+	assert.equal(calls.length, 1);
+	assert.match(calls[0], /-o jsonpath=/u);
+	for (const key of ["helm-repository", "helm-deploy-key", "known-hosts"])
+		assert(calls[0].includes(`.data.${key}}`));
+	assert(
+		!calls[0].includes("connection-historical-revocation-receipt-bundle-v1"),
+	);
 });
 
 test("status reads the cluster and keeps command output out of the public receipt", (t) => {
