@@ -4963,15 +4963,19 @@ describe("production SessionSandbox resource receiver", () => {
 		expect(f.writes).toHaveLength(0);
 	});
 
-	it.each(["eci", "acs"] as const)(
-		"keeps an existing %s Session on its original compute after the default changes",
-		async (original) => {
+	it.each([
+		["Native", "eci"],
+		["SDK", "eci"],
+		["SDK", "acs"],
+	] as const)(
+		"keeps an existing %s Session on %s after the default changes",
+		async (runtime, original) => {
 			const f = fixture();
 			const projection = sessionSandboxModelProjectionFixture({
 				agentId: "agent-a",
 				configurationRevision: 1,
 				imageDigest: f.claim.policy.imageDigest,
-				transport: "paseo-sdk-pod",
+				...(runtime === "SDK" ? { transport: "paseo-sdk-pod" } : {}),
 			});
 			const originalPolicy = {
 				...f.options.policy,
@@ -5030,6 +5034,25 @@ describe("production SessionSandbox resource receiver", () => {
 			expect(pod.metadata?.labels?.["alibabacloud.com/acs"]).toBe(
 				original === "acs" ? "true" : undefined,
 			);
+			expect(pod.spec?.containers.map(({ name }) => name)).toEqual(
+				runtime === "SDK" ? ["runtime", "pi-paseo"] : ["runtime"],
+			);
+			if (runtime === "Native") {
+				await expect(
+					receive(
+						{
+							...claim,
+							policy: {
+								...claim.policy,
+								resourceConfigurationHash: workloadResourceConfigurationHashV1(
+									next.policy,
+								),
+							},
+						},
+						signal,
+					),
+				).rejects.toThrow();
+			}
 			const changedResources = createProductionSessionSandboxReceiverV1(
 				{
 					...next,

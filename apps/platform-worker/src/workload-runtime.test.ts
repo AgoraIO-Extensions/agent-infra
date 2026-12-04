@@ -5551,6 +5551,98 @@ describe("full-key execution capacity", () => {
 			),
 		).toBe(false);
 	});
+	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {
+		const acsPolicy = {
+			...workloadTestPolicy,
+			sessionRuntimePlacement: {
+				architecture: "amd64",
+				compute: "acs",
+			} as const,
+		};
+		const eciCapacity = {
+			...capacity,
+			resourceProfileRef: workloadTestPolicy.resourceProfileRef,
+			resourceConfigurationHash:
+				workloadResourceConfigurationHashV1(workloadTestPolicy),
+		};
+		const acsCapacity = {
+			...eciCapacity,
+			imageDigest: `sha256:${"b".repeat(64)}`,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(acsPolicy),
+		};
+		const native = {
+			templateId: "codex",
+			imageDigest: eciCapacity.imageDigest,
+			driver: "codex",
+			protocol: "openai-responses-v1",
+		} as const;
+		const sdk = {
+			...native,
+			imageDigest: acsCapacity.imageDigest,
+			transport: "paseo-sdk-pod",
+		} as const;
+		const original = standardModelConfiguration();
+		assert(original.source.kind === "standard" && original.modelConfiguration);
+		const catalog = catalogFixture();
+		catalog.endpoints = catalog.endpoints.map((endpoint) => ({
+			...endpoint,
+			authentication: "bearer",
+		}));
+		const run = async (
+			binding: typeof native | typeof sdk,
+			bindings = [native, sdk],
+			profiles = [eciCapacity, acsCapacity],
+		) => {
+			const worker = fixture(
+				{
+					policy: acsPolicy,
+					runtimeModelVersion: 4,
+					templateModelBindings: bindings,
+					modelCatalog: createFakeModelCatalogAdapterV1(catalog),
+					executionCapacityProfiles: profiles,
+				},
+				{
+					configuration: decodeAgentConfigurationRecordV3({
+						...original,
+						schemaVersion: 3,
+						source: {
+							...original.source,
+							templateId: binding.templateId,
+							imageDigest: binding.imageDigest,
+						},
+						modelConfiguration: {
+							...original.modelConfiguration,
+							options: original.modelConfiguration?.options.map(
+								({ credential: _, ...option }) => option,
+							),
+						},
+					}),
+				},
+			);
+			await worker.tick(8);
+			worker.roundTripState();
+			expect(worker.state?.phase).toBe("ready");
+			return worker.state?.verified?.executionCapacity;
+		};
+		expect(await run(native)).toEqual(eciCapacity);
+		expect(await run(sdk)).toEqual(acsCapacity);
+		expect(await run(native, [native])).toBeUndefined();
+		expect(
+			await run(
+				native,
+				[native, sdk],
+				[{ ...acsCapacity, imageDigest: native.imageDigest }],
+			),
+		).toBeUndefined();
+		expect(
+			await run(
+				sdk,
+				[native, sdk],
+				[{ ...eciCapacity, imageDigest: sdk.imageDigest }],
+			),
+		).toBeUndefined();
+	});
+
 	it("retains the exact full key through candidate and verified JSON persistence", async () => {
 		const f = fixture({ policy, executionCapacityProfiles: [capacity] });
 		await f.tick(2);
