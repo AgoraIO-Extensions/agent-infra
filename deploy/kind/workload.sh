@@ -110,4 +110,4 @@ kubectl wait nodes --all --for=condition=Ready --timeout=300s
 export WORKLOAD_KIND_TEST=1
 pnpm --filter @agent-infra/platform-worker exec vitest run src/workload.kind.test.ts
 export WORKLOAD_KIND_SESSION_TEST=1
-pnpm --filter @agent-infra/platform-worker exec vitest run src/session-workload.kind.test.ts
+pnpm --filter @agent-infra/platform-worker exec vitest run --maxWorkers=1 src/session-workload.kind.test.ts src/pi-workspace-checkpoint.kind.test.ts

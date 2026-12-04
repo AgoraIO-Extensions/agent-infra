@@ -1097,7 +1097,7 @@ export class FileRuntimeStore {
 				state.checkpointControlFences?.[checkpointControlKey(input.binding)] !==
 					undefined
 			)
-				runtimeAuthorizationDenied("business-control-latched");
+				runtimeAuthorizationDenied("prepare-checkpoint-control-latched");
 			if (keyScopeV4) {
 				if (
 					input.kind !== "submit-turn" &&
@@ -1714,7 +1714,7 @@ export class FileRuntimeStore {
 				state.checkpointControlFences?.[checkpointControlKey(claims)] !==
 					undefined
 			)
-				runtimeAuthorizationDenied("business-control-latched");
+				runtimeAuthorizationDenied("authorize-checkpoint-control-latched");
 			if (!claims.hostSessionRef)
 				runtimeAuthorizationDenied("host-session-ref-missing");
 			const session = sessionFor(

@@ -1,0 +1,663 @@
+import assert from "node:assert/strict";
+import { execFile as execFileCallback, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import {
+	canonicalWorkspaceCheckpointChainV1,
+	WorkspaceCheckpointRestoreV1Schema,
+} from "@agent-infra/contracts/files";
+import {
+	RuntimeStatusResponseV3Schema,
+	RuntimeSubmitTurnTransportV4Schema,
+	runtimeOperationDigestInputV4,
+} from "@agent-infra/contracts/runtime";
+import {
+	type ConversationDispatchStorePortV1,
+	sessionSandboxFileExchangeTokenV1,
+} from "@agent-infra/platform-core";
+import {
+	KubeConfig,
+	type V1ConfigMap,
+	type V1Pod,
+	type V1Service,
+} from "@kubernetes/client-node";
+import { expect, it } from "vitest";
+import { requestDigest } from "../../../packages/agent-runtime/src/file-runtime-store.js";
+import { createConversationDispatchUseCaseV1 } from "../../../packages/platform-core/src/conversation-dispatch.js";
+import { sessionScopeAttestationV1 } from "./container-boundary-attestation.js";
+import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
+import {
+	createSessionSandboxWorkloadAdapterV1,
+	type SessionSandboxAllocationV1,
+} from "./session-workload-adapter.js";
+import {
+	keySentinel,
+	runtimeV4Harness,
+	signing,
+	signingKeys,
+} from "./test-support/runtime-v4.js";
+import {
+	sessionSandboxDeploymentTokenFixture,
+	sessionSandboxRuntimeInputFixture,
+} from "./test-support/session-sandbox-v4.js";
+import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.js";
+
+const execFile = promisify(execFileCallback);
+const name = "pi-checkpoint";
+const fixtureName = "platform-api";
+const scope = { agentId: "agent", sessionId: "conversation", sandboxId: name };
+const entrypoint = "/fixture/checkpoint-service.mjs";
+const fixtureVolume = {
+	name: "checkpoint-fixture",
+	configMap: { name: "checkpoint-fixture" },
+};
+const fixtureMount = {
+	name: fixtureVolume.name,
+	mountPath: "/fixture",
+	readOnly: true,
+};
+
+async function until<T>(
+	read: () => Promise<T>,
+	accepted: (value: T) => boolean,
+) {
+	for (let attempt = 0; attempt < 90; attempt++) {
+		const value = await read();
+		if (accepted(value)) return value;
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+	}
+	throw new Error("Pi checkpoint fixture did not converge");
+}
+
+async function forward(kubeArgs: string[], pod: string, port: number) {
+	const child = spawn(
+		"kubectl",
+		[...kubeArgs, "port-forward", `pod/${pod}`, `:${port}`],
+		{
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	);
+	let output = "";
+	try {
+		const address = await new Promise<string>((resolve, reject) => {
+			const timeout = setTimeout(
+				() => reject(new Error("Port-forward did not start")),
+				15_000,
+			);
+			timeout.unref();
+			child.on("error", reject);
+			child.once("exit", () => reject(new Error("Port-forward exited")));
+			child.stdout.on("data", (data) => {
+				output += String(data);
+				const match = /Forwarding from 127\.0\.0\.1:(\d+)/.exec(output);
+				if (!match) return;
+				clearTimeout(timeout);
+				resolve(`http://127.0.0.1:${match[1]}`);
+			});
+			child.stderr.resume();
+		});
+		return { address, close: () => child.kill() };
+	} catch (error) {
+		child.kill();
+		throw error;
+	}
+}
+
+function recoveryStore(h: ReturnType<typeof runtimeV4Harness>) {
+	const errorCodes: string[] = [];
+	const store: ConversationDispatchStorePortV1 = {
+		async claim() {
+			return { outcome: "claimed", claim: { ...h.claim } };
+		},
+		async renew() {
+			return true;
+		},
+		async prepareRuntimeDispatch() {
+			return true;
+		},
+		async cancelUnaccepted() {
+			throw new Error("Delivered Pi Turn cannot be cancelled as unsent");
+		},
+		async releaseUnsentDispatch() {
+			throw new Error("Delivered Pi Turn cannot be rearmed");
+		},
+		async recordRuntimeResponse({ hostSessionRef, transition }) {
+			Object.assign(h.claim, { hostSessionRef }, transition);
+			Object.assign(h.state, { hostSessionRef }, transition);
+			return true;
+		},
+		async finish({ transition, errorCode }) {
+			Object.assign(h.claim, transition);
+			Object.assign(h.state, transition);
+			if (errorCode) errorCodes.push(errorCode);
+			return true;
+		},
+		async retry({ transition, errorCode }) {
+			Object.assign(h.claim, transition);
+			Object.assign(h.state, transition);
+			errorCodes.push(errorCode);
+			return true;
+		},
+	};
+	const dispatch = createConversationDispatchUseCaseV1(
+		{
+			store,
+			authorization: h.runtime.authorization,
+			runtimeHost: h.runtime.runtimeHost,
+			events: {
+				async persist() {
+					throw new Error("No event commit during binding-only recovery");
+				},
+			},
+		},
+		{ retryDelayMs: 0 },
+	);
+	return {
+		errorCodes,
+		dispatch: () => {
+			h.setNow(Date.now());
+			return dispatch.dispatch({
+				schemaVersion: 1,
+				itemId: h.claim.itemId,
+				workerId: h.claim.leaseOwner,
+			});
+		},
+	};
+}
+
+it
+	.skipIf(process.env.WORKLOAD_KIND_SESSION_TEST !== "1")
+	.each(["midturn", "after-confirm"] as const)(
+	"recovers a real Pi Turn after Pod loss %s",
+	async (boundary) => {
+		const env = process.env;
+		const {
+			KUBECONFIG: kubeconfig,
+			WORKLOAD_KIND_CONTEXT: context,
+			WORKLOAD_KIND_REPOSITORY: repository,
+			WORKLOAD_KIND_IMAGE_A: fixtureDigest,
+			WORKLOAD_KIND_HOST_IMAGE: hostDigest,
+			WORKLOAD_KIND_CHECKPOINT_INIT_IMAGE: initImage,
+			WORKLOAD_KIND_EVIDENCE_DIR: evidence,
+		} = env;
+		assert(
+			kubeconfig &&
+				context &&
+				context.startsWith("kind-workload-") &&
+				repository &&
+				fixtureDigest &&
+				hostDigest &&
+				initImage &&
+				evidence,
+		);
+		const namespace = `pi-checkpoint-${randomUUID().slice(0, 8)}`;
+		const baseArgs = ["--kubeconfig", kubeconfig, "--context", context];
+		const kubeArgs = [...baseArgs, "--namespace", namespace];
+		const kubectl = (...args: string[]) =>
+			execFile("kubectl", [...kubeArgs, ...args], { timeout: 120_000 });
+		const config = new KubeConfig();
+		config.loadFromFile(kubeconfig);
+		config.setCurrentContext(context);
+		const client = createWorkerKubernetesClientV1(namespace, config);
+		const origin = `http://${fixtureName}.${namespace}.svc:3000`;
+		const fixtureImage = `${repository}@${fixtureDigest}`;
+		const identity = {
+			namespace,
+			sandboxId: scope.sandboxId,
+			generation: 1,
+			resourceFence: 1,
+		};
+		const fileToken = sessionSandboxFileExchangeTokenV1(
+			sessionSandboxDeploymentTokenFixture,
+			identity,
+		);
+		const restoreOperation = randomUUID();
+		const runtime = sessionSandboxRuntimeInputFixture({ ...scope, namespace });
+		const { serviceToken } = runtime;
+		const harnesses: ReturnType<typeof runtimeV4Harness>[] = [];
+		let runtimeForward: Awaited<ReturnType<typeof forward>> | undefined;
+		let fixtureForward: Awaited<ReturnType<typeof forward>> | undefined;
+		await execFile("kubectl", [...baseArgs, "create", "namespace", namespace]);
+		try {
+			const script = await readFile(
+				new URL(
+					"../../../tests/fixtures/workload/checkpoint-service.mjs",
+					import.meta.url,
+				),
+				"utf8",
+			);
+			await client.create({
+				apiVersion: "v1",
+				kind: "ConfigMap",
+				metadata: { namespace, name: fixtureVolume.configMap.name },
+				data: { "checkpoint-service.mjs": script },
+			} as V1ConfigMap);
+			const fixtureLabels = { component: fixtureName };
+			await client.create({
+				apiVersion: "v1",
+				kind: "Pod",
+				metadata: { namespace, name: fixtureName, labels: fixtureLabels },
+				spec: {
+					volumes: [fixtureVolume],
+					containers: [
+						{
+							name: fixtureName,
+							image: fixtureImage,
+							command: ["node", entrypoint],
+							args: [
+								"data",
+								origin,
+								fileToken,
+								restoreOperation,
+								boundary === "midturn" ? "2" : "0",
+							],
+							volumeMounts: [fixtureMount],
+							readinessProbe: { httpGet: { path: "/healthz", port: 3000 } },
+						},
+					],
+				},
+			} as V1Pod);
+			await client.create({
+				apiVersion: "v1",
+				kind: "Service",
+				metadata: { namespace, name: fixtureName },
+				spec: {
+					selector: fixtureLabels,
+					ports: [{ port: 3000, targetPort: 3000 }],
+				},
+			} as V1Service);
+			await kubectl("wait", "--for=condition=Ready", `pod/${fixtureName}`);
+			fixtureForward = await forward(kubeArgs, fixtureName, 3000);
+			const dataAddress = fixtureForward.address;
+			const stats = async () => {
+				const response = await fetch(`${dataAddress}/fixture`);
+				expect(response.ok).toBe(true);
+				const value = (await response.json()) as {
+					modelRequests: number;
+					restore: unknown;
+				};
+				return {
+					modelRequests: value.modelRequests,
+					restore: WorkspaceCheckpointRestoreV1Schema.parse(value.restore),
+				};
+			};
+			const adapter = createSessionSandboxWorkloadAdapterV1({
+				client: {
+					...client,
+					create: (object) => {
+						if (object.kind === "Pod" && object.metadata?.name === name) {
+							const pod = object as V1Pod;
+							assert(pod.spec?.volumes);
+							pod.spec.volumes.push(fixtureVolume);
+							pod.spec.containers.push({
+								name: "fixture-model-proxy",
+								image: fixtureImage,
+								command: ["node", entrypoint],
+								args: ["model-proxy", origin, keySentinel],
+								volumeMounts: [fixtureMount],
+								resources: {
+									requests: { cpu: "25m", memory: "32Mi" },
+									limits: { cpu: "100m", memory: "128Mi" },
+								},
+							});
+						}
+						return client.create(object);
+					},
+				},
+			});
+			const checkpoint = {
+				volumeBytes: 16 * 1024 ** 3,
+				ephemeralStorageBytes: 20 * 1024 ** 3,
+				initImage,
+			};
+			const allocation: SessionSandboxAllocationV1 = {
+				...identity,
+				...scope,
+				checkpoint,
+				schemaVersion: 1,
+				channelId: "web",
+				principal: { kind: "user", id: "user" },
+				resourceName: name,
+				workspaceScope: name,
+				podName: name,
+				serviceName: name,
+				serviceAccountName: name,
+				pvcName: name,
+				networkPolicyName: name,
+				secretName: name,
+				imageDigest: `${repository}@${hostDigest}`,
+				containerPort: 8080,
+				workspaceMountPath: "/workspace",
+				authorizedIngressSelector: { component: "worker" },
+				resources: {
+					requests: { cpu: "400m", memory: "512Mi" },
+					limits: { cpu: "2", memory: "2Gi" },
+				},
+				storageSize: "1Gi",
+				desiredState: "running",
+				egress: {
+					dnsEgress: [
+						{ namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
+					],
+					fileExchangeEgress: [
+						{
+							destination: { namespace, podLabels: fixtureLabels },
+							port: 3000,
+						},
+					],
+				},
+				runtime: {
+					...runtime,
+					driver: "pi",
+					transport: "paseo-sdk-pod",
+					workerId: signing.workerId,
+					grantIssuer: signing.issuer,
+					grantKeyId: signing.keyId,
+					grantPublicKey: signingKeys.publicKey
+						.export({ type: "spki", format: "pem" })
+						.toString(),
+					sessionScopeAttestation: sessionScopeAttestationV1(
+						serviceToken,
+						`${scope.agentId}:${scope.sessionId}`,
+					),
+					fileExchange: { origin, serviceToken: fileToken },
+					modelConfiguration: JSON.stringify({
+						schemaVersion: 4,
+						configVersion: "pi-kind-checkpoint",
+						defaultModelOptionId: "option",
+						defaultReasoningLevel: "high",
+						modelOptions: [
+							{
+								modelOptionId: "option",
+								protocol: "anthropic-messages-v1",
+								authentication: "bearer",
+								endpoint: "http://127.0.0.1:3006",
+								model: "claude-opus-5",
+								reasoningLevels: ["high"],
+							},
+						],
+					}),
+				},
+			};
+			async function startPod(next: SessionSandboxAllocationV1) {
+				await adapter.apply(next);
+				await kubectl(
+					"wait",
+					"--for=condition=Ready",
+					`pod/${name}`,
+					"--timeout=100s",
+				);
+				const pod = await client.read<V1Pod>("Pod", name);
+				assert(pod?.metadata?.uid);
+				runtimeForward = await forward(kubeArgs, name, 8080);
+				const health = await fetch(`${runtimeForward.address}/healthz`);
+				expect(health.ok).toBe(true);
+				return pod;
+			}
+			const original = await startPod(allocation);
+			let submitted = 0;
+			let loseTerminalReply = false;
+			let terminalReplyDropped = false;
+			function execution(sequence: number, hostSessionRef: string | null) {
+				const h = runtimeV4Harness();
+				harnesses.push(h);
+				const executionId = sequence === 1 ? "execution" : "execution-next";
+				const turnId = sequence === 1 ? "turn" : "turn-next";
+				const input = {
+					text: `Pi checkpoint turn ${sequence}`,
+					attachments: [],
+				};
+				Object.assign(h.claim, {
+					executionId,
+					turnId,
+					hostSessionRef,
+					input,
+					executionStatus: "submitted",
+				});
+				Object.assign(h.state, {
+					hostSessionRef,
+					originalSubmitHostSessionRef: hostSessionRef,
+					executionStatus: "submitted",
+					requiredCheckpointSequence: sequence,
+					workspaceCheckpoint: {
+						baseSequence: sequence - 1,
+						operationId: randomUUID(),
+						sequence,
+					},
+				});
+				h.setRecord({ ...h.record(), executionId });
+				const pinned = h.accepted();
+				assert(pinned);
+				h.setAccepted({
+					...pinned,
+					scope: { ...pinned.scope, executionId, turnId, hostSessionRef },
+					trustedHostSessionRef: hostSessionRef,
+				});
+				h.resolveRuntimeHost.mockImplementation(async () => {
+					assert(runtimeForward);
+					return {
+						baseUrl: runtimeForward.address,
+						serviceToken,
+						workerId: signing.workerId,
+					};
+				});
+				h.fetcher.mockImplementation(async (url, init) => {
+					const path = String(url);
+					if (path.endsWith("/v4/turns")) {
+						submitted++;
+						const { businessRequest } =
+							RuntimeSubmitTurnTransportV4Schema.parse(
+								JSON.parse(String(init?.body)),
+							);
+						Object.assign(h.state, {
+							originalOperationDigest: requestDigest(
+								runtimeOperationDigestInputV4(businessRequest),
+							),
+						});
+					}
+					const response = await fetch(url, init);
+					if (loseTerminalReply && path.endsWith("/status") && response.ok) {
+						const status = RuntimeStatusResponseV3Schema.parse(
+							await response.clone().json(),
+						);
+						if (status.outcome === "found" && status.status === "completed") {
+							terminalReplyDropped = true;
+							await response.body?.cancel();
+							throw new Error(
+								"Synthetic transport lost the original terminal response",
+							);
+						}
+					}
+					return response;
+				});
+				const authorize = async () => {
+					h.setNow(Date.now());
+					return h.authorize();
+				};
+				const read = async () => {
+					const query = h.runtime.runtimeHost.recoverOriginalStatus;
+					assert(query);
+					return query({
+						...h.events(await authorize()),
+						schemaVersion: 2,
+						executionId,
+						turnId,
+						hostSessionRef: h.state.hostSessionRef,
+					});
+				};
+				async function submit() {
+					const { hostSessionRef: _fixtureRef, ...request } = h.request(
+						await authorize(),
+					);
+					return h.runtime.runtimeHost.dispatch({
+						...request,
+						executionId,
+						turnId,
+						...(hostSessionRef && { hostSessionRef }),
+						input,
+					});
+				}
+				function accept(ref: string) {
+					Object.assign(h.claim, { hostSessionRef: ref });
+					Object.assign(h.state, { hostSessionRef: ref });
+					const current = h.accepted();
+					assert(current);
+					h.setAccepted({ ...current, trustedHostSessionRef: ref });
+				}
+				return { h, submit, read, accept, authorize };
+			}
+			const first = execution(1, null);
+			const accepted = await first.submit();
+			// Retain the receipt only as the test oracle. Platform recovery starts
+			// without a persisted Host Session Ref.
+			expect(accepted.result.outcome).toBe("accepted");
+			Object.assign(first.h.claim, { executionStatus: "unknown" });
+			Object.assign(first.h.state, { executionStatus: "unknown" });
+			let lost = first;
+			if (boundary === "midturn") {
+				const firstStatus = await until(
+					first.read,
+					(value) => value.outcome === "binding_found",
+				);
+				assert(firstStatus.hostSessionRef);
+				first.accept(firstStatus.hostSessionRef);
+				await until(
+					first.read,
+					(value) => value.outcome === "found" && value.status === "completed",
+				);
+				lost = execution(2, firstStatus.hostSessionRef);
+				expect((await lost.submit()).result.outcome).toBe("accepted");
+				Object.assign(lost.h.claim, { executionStatus: "unknown" });
+				Object.assign(lost.h.state, { executionStatus: "unknown" });
+				await until(stats, (value) => value.modelRequests === 2);
+			} else {
+				loseTerminalReply = true;
+				await until(async () => {
+					try {
+						await first.read();
+					} catch (error) {
+						if (!terminalReplyDropped) throw error;
+					}
+					return terminalReplyDropped;
+				}, Boolean);
+				loseTerminalReply = false;
+				expect(first.h.state.hostSessionRef).toBeNull();
+			}
+			const checkpointData = await stats();
+			expect(checkpointData.restore.sequence).toBe(1);
+			const requiredSequence = boundary === "midturn" ? 2 : 1;
+			expect(lost.h.state.requiredCheckpointSequence).toBe(requiredSequence);
+			const originalUid = original.metadata?.uid;
+			const current = await client.read<V1Pod>("Pod", name);
+			assert(current && current.metadata?.uid === originalUid);
+			await client.delete(current);
+			await until(
+				() => client.read<V1Pod>("Pod", name),
+				(pod) => pod === null,
+			);
+			runtimeForward?.close();
+			runtimeForward = undefined;
+			const restore = {
+				operationId: restoreOperation,
+				sequence: checkpointData.restore.sequence,
+				chainSha256: createHash("sha256")
+					.update(canonicalWorkspaceCheckpointChainV1(checkpointData.restore))
+					.digest("hex"),
+			};
+			const replacement = await startPod({
+				...allocation,
+				checkpoint: { ...checkpoint, restore },
+			});
+			expect(replacement.metadata?.uid).not.toBe(originalUid);
+			expect(
+				observeWorkspaceCheckpointRestoreV1(replacement, restore),
+			).toMatchObject({
+				status: "complete",
+				proof: { sequence: 1, podUid: replacement.metadata?.uid },
+			});
+			const recovery = recoveryStore(lost.h);
+			let recoveredOutcome: string;
+			if (boundary === "midturn") {
+				expect(await lost.read()).toMatchObject({
+					outcome: "evidence_missing",
+					restoredCheckpointSequence: 1,
+				});
+				expect(await recovery.dispatch()).toMatchObject({ outcome: "unknown" });
+				expect(lost.h.claim.executionStatus).toBe("unknown");
+				Object.assign(lost.h.claim, { recoveryElapsedMs: 300_000 });
+				expect(await recovery.dispatch()).toMatchObject({
+					outcome: "rejected",
+				});
+				expect(recovery.errorCodes).toEqual([
+					"RUNTIME_CHECKPOINT_EVIDENCE_MISSING",
+					"RUNTIME_RECOVERY_TIMEOUT",
+				]);
+				recoveredOutcome = "evidence_missing";
+			} else {
+				expect(await recovery.dispatch()).toMatchObject({ outcome: "unknown" });
+				assert(first.h.state.hostSessionRef);
+				expect(first.h.state.hostSessionRef).toBe(accepted.hostSessionRef);
+				first.accept(first.h.state.hostSessionRef);
+				recoveredOutcome = "completed";
+			}
+			expect(await first.read()).toMatchObject({
+				outcome: "found",
+				status: "completed",
+				hostSessionRef: accepted.hostSessionRef,
+			});
+			const resultEvents = [];
+			assert(first.h.state.hostSessionRef);
+			for await (const event of first.h.runtime.runtimeHost.events(
+				{
+					...first.h.events(await first.authorize()),
+					hostSessionRef: first.h.state.hostSessionRef,
+				},
+				AbortSignal.timeout(15_000),
+			)) {
+				resultEvents.push(event);
+				if (event.type === "completed") break;
+			}
+			expect(resultEvents.some((event) => event.type === "completed")).toBe(
+				true,
+			);
+			expect(
+				resultEvents
+					.filter((event) => event.type === "text")
+					.map((event) => event.payload.delta)
+					.join(""),
+			).toContain("Pi checkpoint answer 1");
+			const final = await stats();
+			expect(final.modelRequests).toBe(requiredSequence);
+			expect(submitted).toBe(requiredSequence);
+			await writeFile(
+				join(evidence, `pi-checkpoint-${boundary}.json`),
+				JSON.stringify(
+					{
+						sourceCommit: env.WORKLOAD_SOURCE_COMMIT,
+						hostDigest,
+						initImage,
+						originalUid,
+						replacementUid: replacement.metadata?.uid,
+						restoredSequence: restore.sequence,
+						requiredSequence,
+						recoveredOutcome,
+						terminalReplyDropped,
+						modelRequests: final.modelRequests,
+						turnSubmissions: submitted,
+						recoveryErrors: recovery.errorCodes,
+					},
+					null,
+					2,
+				),
+			);
+		} finally {
+			for (const h of harnesses) h.runtime.close();
+			runtimeForward?.close();
+			fixtureForward?.close();
+			await kubectl("delete", "namespace", namespace, "--wait=true");
+		}
+	},
+	360_000,
+);

@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
 import { buffer } from "node:stream/consumers";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
@@ -13,10 +11,7 @@ import {
 	createCodexSessionExecutorBindingV1,
 	issueExecutorStartIdentityV1,
 } from "@agent-infra/agent-runtime";
-import {
-	canonicalWorkspaceCheckpointChainV1,
-	type WorkspaceCheckpointRestoreV1,
-} from "@agent-infra/contracts/files";
+import { canonicalWorkspaceCheckpointChainV1 } from "@agent-infra/contracts/files";
 import { executorInstanceStartV2 } from "@agent-infra/contracts/runtime";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
@@ -33,10 +28,6 @@ import {
 import postgres from "postgres";
 import { pack } from "tar-stream";
 import { describe, expect, it } from "vitest";
-import {
-	archiveWorkspaceCheckpoint,
-	collectWorkspaceCheckpoint,
-} from "../../../apps/agent-runtime-host/src/workspace-checkpoint-archive.js";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
 import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
 import { seedSessionSandboxFixture } from "../../../packages/platform-store/src/session-sandbox.fixture.js";
@@ -124,32 +115,15 @@ async function expectServiceRetained(probePod: string, target: string) {
 	}
 }
 
-const checkpointResultPath =
-	"pi-paseo-workspaces/00000000-0000-4000-8000-000000000011/workspace/result.txt";
-const checkpointHostPath = "runtime/host.json";
-const sha256 = (content: string | Buffer) =>
-	createHash("sha256").update(content).digest("hex");
-
-function checkpointData(
-	bytes: Buffer,
-	sequence: number,
-	workspaceBytes: number,
+async function createCheckpointDataFixture(
+	client: ReturnType<typeof createWorkerKubernetesClientV1>,
+	image: string,
+	token: string,
 ) {
-	const metadata: WorkspaceCheckpointRestoreV1 = {
-		sequence,
-		chain: [
-			{
-				sequence,
-				kind: "full",
-				workspaceBytes,
-				parts: [{ sizeBytes: bytes.length, sha256: sha256(bytes) }],
-			},
-		],
-	};
-	return { bytes, metadata };
-}
-
-async function coldCheckpointFixture() {
+	const name = "platform-api";
+	const labels = { component: name };
+	const operationId = "00000000-0000-4000-8000-000000000021";
+	const entry = "runtime/host.json";
 	const contents = '{"fixture":"restored"}';
 	const archive = pack();
 	archive.entry(
@@ -162,70 +136,22 @@ async function coldCheckpointFixture() {
 			deletePaths: [],
 		}),
 	);
-	archive.entry({ name: `files/${checkpointHostPath}` }, contents);
+	archive.entry({ name: `files/${entry}` }, contents);
 	archive.finalize();
-	return {
-		...checkpointData(
-			gzipSync(await buffer(archive)),
-			2,
-			Buffer.byteLength(contents),
-		),
-		contents,
+	const bytes = gzipSync(await buffer(archive));
+	const sha256 = (content: string | Buffer) =>
+		createHash("sha256").update(content).digest("hex");
+	const metadata = {
+		sequence: 2,
+		chain: [
+			{
+				sequence: 2,
+				kind: "full" as const,
+				workspaceBytes: Buffer.byteLength(contents),
+				parts: [{ sizeBytes: bytes.length, sha256: sha256(bytes) }],
+			},
+		],
 	};
-}
-
-async function writeCheckpointPodFile(
-	pod: string,
-	path: string,
-	contents: string,
-) {
-	await kubectl(
-		"exec",
-		pod,
-		"--",
-		"node",
-		"-e",
-		`const fs=require('node:fs'); const [file,contents]=process.argv.slice(1);
-		 fs.mkdir(require('node:path').dirname(file),{recursive:true});
-		 fs.writeFileSync(file,contents);`,
-		`/workspace/${path}`,
-		contents,
-	);
-}
-
-function readCheckpointPodFile(pod: string, path: string) {
-	return kubectl("exec", pod, "--", "cat", `/workspace/${path}`);
-}
-
-async function captureCheckpointPod(pod: string, sequence: number) {
-	const snapshotDirectory = await mkdtemp(join(tmpdir(), "kind-checkpoint-"));
-	try {
-		for (const path of [checkpointHostPath, checkpointResultPath]) {
-			const file = join(snapshotDirectory, path);
-			await mkdir(dirname(file), { recursive: true });
-			await writeFile(file, await readCheckpointPodFile(pod, path));
-		}
-		const snapshot = await collectWorkspaceCheckpoint(snapshotDirectory);
-		const archive = archiveWorkspaceCheckpoint(snapshot, sequence, 0);
-		return checkpointData(
-			await buffer(archive.body),
-			sequence,
-			snapshot.workspaceBytes,
-		);
-	} finally {
-		await rm(snapshotDirectory, { recursive: true, force: true });
-	}
-}
-
-async function serveCheckpointData(
-	client: ReturnType<typeof createWorkerKubernetesClientV1>,
-	image: string,
-	token: string,
-	{ bytes, metadata }: ReturnType<typeof checkpointData>,
-) {
-	const name = "platform-api";
-	const labels = { component: name };
-	const operationId = "00000000-0000-4000-8000-000000000021";
 	const serve = `require('node:http').createServer((req,res)=>{
 		if(req.url==='/healthz') return res.end('ok');
 		const [token, operation, metadata, data] = process.argv.slice(1);
@@ -272,14 +198,18 @@ async function serveCheckpointData(
 		"--timeout=60s",
 	);
 	return {
-		sequence: metadata.sequence,
-		operationId,
-		chainSha256: sha256(canonicalWorkspaceCheckpointChainV1(metadata)),
+		restore: {
+			sequence: 2,
+			operationId,
+			chainSha256: sha256(canonicalWorkspaceCheckpointChainV1(metadata)),
+		},
+		entry,
+		contents,
 	};
 }
 
 describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
-	const modes = ["new", "cold", "loss-midturn", "loss-after-confirm"] as const;
+	const modes = ["new", "cold"] as const;
 	it.each(modes)(
 		"%s checkpoint init",
 		async (mode) => {
@@ -320,13 +250,15 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					sessionSandboxDeploymentTokenFixture,
 					identity,
 				);
-				const image = `${repository}@${imageDigest}`;
-				const cold =
-					mode === "cold" ? await coldCheckpointFixture() : undefined;
-				let restoreBinding = cold
-					? await serveCheckpointData(client, image, token, cold)
-					: undefined;
-				let allocation: SessionSandboxAllocationV1 = {
+				const archive =
+					mode === "cold"
+						? await createCheckpointDataFixture(
+								client,
+								`${repository}@${imageDigest}`,
+								token,
+							)
+						: undefined;
+				const allocation: SessionSandboxAllocationV1 = {
 					...identity,
 					schemaVersion: 1,
 					principal: { kind: "user", id: "kind-user" },
@@ -341,7 +273,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					pvcName: name,
 					networkPolicyName: name,
 					secretName: name,
-					imageDigest: image,
+					imageDigest: `${repository}@${imageDigest}`,
 					authorizedIngressSelector: { component: "worker" },
 					containerPort: 8080,
 					workspaceMountPath: "/workspace",
@@ -355,7 +287,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 						volumeBytes: 16 * 1024 ** 3,
 						ephemeralStorageBytes: 20 * 1024 ** 3,
 						initImage,
-						...(restoreBinding && { restore: restoreBinding }),
+						...(archive && { restore: archive.restore }),
 					},
 					egress: {
 						dnsEgress: [
@@ -385,106 +317,41 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 					},
 				};
 				const adapter = createSessionSandboxWorkloadAdapterV1({ client });
-				const readyPod = () =>
-					eventually(
-						() => client.read<V1Pod>("Pod", name),
-						(current) =>
-							Boolean(
-								current?.status?.conditions?.some(
-									(condition) =>
-										condition.type === "Ready" && condition.status === "True",
-								),
-							),
-					);
 				await adapter.apply(allocation);
-				let pod = await readyPod();
-				assert(pod?.metadata?.uid);
-				let lostPodUid: string | undefined;
-				let expectedResult: string | undefined;
-				let expectedHost = cold?.contents;
-				if (mode === "loss-midturn" || mode === "loss-after-confirm") {
-					lostPodUid = pod.metadata.uid;
-					const deliveredSequence = 2;
-					const completedSequence =
-						mode === "loss-midturn" ? 1 : deliveredSequence;
-					expectedResult = `completed round ${completedSequence}`;
-					expectedHost = JSON.stringify({
-						terminalExecution: completedSequence,
-					});
-					await writeCheckpointPodFile(name, checkpointHostPath, expectedHost);
-					await writeCheckpointPodFile(
-						name,
-						checkpointResultPath,
-						expectedResult,
-					);
-					const checkpoint = await captureCheckpointPod(
-						name,
-						completedSequence,
-					);
-					restoreBinding = await serveCheckpointData(
-						client,
-						image,
-						token,
-						checkpoint,
-					);
-
-					if (mode === "loss-midturn") {
-						const inFlightResult = `unconfirmed round ${deliveredSequence}`;
-						await writeCheckpointPodFile(
-							name,
-							checkpointHostPath,
-							JSON.stringify({ activeExecution: deliveredSequence }),
-						);
-						await writeCheckpointPodFile(
-							name,
-							checkpointResultPath,
-							inFlightResult,
-						);
-						expect(
-							await readCheckpointPodFile(name, checkpointResultPath),
-						).toBe(inFlightResult);
-					}
-					// Simulate real EmptyDir loss after the next task starts or
-					// after confirmation but before a terminal response is sent.
-					const original = await client.read<V1Pod>("Pod", name);
-					assert(original?.metadata?.uid === lostPodUid);
-					await client.delete(original);
-					await eventually(
-						() => client.read<V1Pod>("Pod", name),
-						(current) => current === null,
-					);
-					assert(allocation.checkpoint);
-					allocation = {
-						...allocation,
-						checkpoint: { ...allocation.checkpoint, restore: restoreBinding },
-					};
-					await adapter.apply(allocation);
-					pod = await readyPod();
-					assert(pod?.metadata?.uid);
-					expect(pod.metadata.uid).not.toBe(lostPodUid);
-					expect(restoreBinding.sequence).toBe(completedSequence);
-				}
+				const pod = await eventually(
+					() => client.read<V1Pod>("Pod", name),
+					(current) =>
+						Boolean(
+							current?.status?.conditions?.some(
+								(condition) =>
+									condition.type === "Ready" && condition.status === "True",
+							),
+						),
+				);
+				assert(pod);
 				const restore = observeWorkspaceCheckpointRestoreV1(
 					pod,
-					restoreBinding,
+					archive?.restore,
 				);
 				expect(restore).toEqual({
 					status: "complete",
 					proof: {
 						schemaVersion: 1,
-						podUid: pod.metadata.uid,
-						sequence: restoreBinding?.sequence ?? 0,
-						...(restoreBinding && { chainSha256: restoreBinding.chainSha256 }),
+						podUid: pod.metadata?.uid,
+						sequence: archive?.restore.sequence ?? 0,
+						...(archive && { chainSha256: archive.restore.chainSha256 }),
 					},
 				});
-				if (expectedHost)
-					expect(await readCheckpointPodFile(name, checkpointHostPath)).toBe(
-						expectedHost,
-					);
-				if (expectedResult)
-					expect(await readCheckpointPodFile(name, checkpointResultPath)).toBe(
-						expectedResult,
-					);
+				if (archive)
+					expect(
+						await kubectl(
+							"exec",
+							name,
+							"--",
+							"cat",
+							`/workspace/${archive.entry}`,
+						),
+					).toBe(archive.contents);
 				expect(
 					pod.spec?.volumes?.filter((volume) => volume.persistentVolumeClaim),
 				).toEqual([]);
@@ -508,7 +375,7 @@ describe.skipIf(!enabled)("real SessionSandbox Worker isolation", () => {
 				await writeFile(
 					`${evidenceDirectory}/checkpoint-init-${mode}.json`,
 					JSON.stringify(
-						{ initImage, lostPodUid, resources: readback.resources, restore },
+						{ initImage, resources: readback.resources, restore },
 						null,
 						2,
 					),

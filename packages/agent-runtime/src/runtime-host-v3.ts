@@ -1082,6 +1082,7 @@ export class RuntimeHostV3 {
 			async () => {
 				this.assertOpen();
 				this.validate(request, "session.status", verification);
+				let verifiedCheckpointBinding = false;
 				if (this.options.checkpoint) {
 					const checkpoint = this.options.checkpoint;
 					checkpoint.assertBinding(request);
@@ -1133,9 +1134,14 @@ export class RuntimeHostV3 {
 							},
 						};
 					}
+					// The restored Store proved the original session and exact
+					// operation. A lost acceptance reply leaves the caller's ref empty.
+					verifiedCheckpointBinding =
+						claims.purpose === "business" || latchControl;
 				}
 				if (
 					!request.hostSessionRef &&
+					!verifiedCheckpointBinding &&
 					!(claims.purpose === "control" && claims.reason === "recovery")
 				)
 					nativeRequired("assertOpen:unbound");

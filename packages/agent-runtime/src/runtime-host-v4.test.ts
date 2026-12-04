@@ -2064,7 +2064,22 @@ it("withholds the terminal event and status until the original checkpoint is con
 	expect(await f.driver.sideEffectCount()).toBe(1);
 });
 
-it("queries the original completed result when the Pod is lost after checkpoint confirmation and before the terminal reply", async () => {
+const checkpointRecoveryAuthorities = [
+	"known-ref",
+	"business",
+	"recovery",
+	"stop",
+	"authorization_revoked",
+] as const;
+
+it.each(checkpointRecoveryAuthorities)(
+	"queries the original completed result after checkpoint confirmation and a lost reply (%s)",
+	expectConfirmedCheckpointRecovery,
+);
+
+async function expectConfirmedCheckpointRecovery(
+	authority: (typeof checkpointRecoveryAuthorities)[number],
+) {
 	const source = await mkdtemp(join(tmpdir(), "runtime-host-v4-source-"));
 	const restored = await mkdtemp(join(tmpdir(), "runtime-host-v4-restored-"));
 	for (const directory of [source, restored])
@@ -2219,19 +2234,26 @@ it("queries the original completed result when the Pod is lost after checkpoint 
 		workspaceCheckpoint: _checkpoint,
 		...binding
 	} = transport.businessRequest;
+	const statusBody = {
+		...binding,
+		schemaVersion: 3 as const,
+		requestId: "recover-confirmed-workspace",
+		hostSessionRef: authority === "known-ref" ? accepted.hostSessionRef : null,
+		requiredCheckpointSequence: 5,
+		originalOperationDigest: requestDigest(
+			runtimeOperationDigestInputV4(transport.businessRequest),
+		),
+	};
 	const request = signV3Fixture(
-		{
-			...binding,
-			schemaVersion: 3,
-			requestId: "recover-confirmed-workspace",
-			hostSessionRef: accepted.hostSessionRef,
-			requiredCheckpointSequence: 5,
-			originalOperationDigest: requestDigest(
-				runtimeOperationDigestInputV4(transport.businessRequest),
-			),
-		},
+		statusBody,
 		"session.status",
-		{ now, purpose: "control", reason: "recovery" },
+		authority === "business"
+			? { now, claims: { authorizationRecordId: "authorization-1" } }
+			: {
+					now,
+					purpose: "control",
+					reason: authority === "known-ref" ? "recovery" : authority,
+				},
 	);
 	await expect(
 		host.recoverStatusV3(request, verifyRuntimeV2Fixture(request.grant)),
@@ -2240,9 +2262,19 @@ it("queries the original completed result when the Pod is lost after checkpoint 
 		status: "completed",
 		hostSessionRef: accepted.hostSessionRef,
 	});
+	if (authority === "stop" || authority === "authorization_revoked") {
+		const business = signV3Fixture(
+			{ ...statusBody, requestId: "recover-after-latch" },
+			"session.status",
+			{ now, claims: { authorizationRecordId: "authorization-1" } },
+		);
+		await expect(
+			host.recoverStatusV3(business, verifyRuntimeV2Fixture(business.grant)),
+		).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+	}
 	expect(execute).not.toHaveBeenCalled();
 	expect(await driver.sideEffectCount()).toBe(1);
-});
+}
 
 it("uses original Driver terminal evidence during event-only delivery and never reinstalls its Key", async () => {
 	const f = await setup();
@@ -2641,13 +2673,15 @@ it("refuses a whole page past the delivered-cursor bound without recording any o
 });
 
 it.each([
-	["stop", false],
-	["authorization_revoked", false],
-	["stop", true],
-	["authorization_revoked", true],
+	["stop", false, false],
+	["authorization_revoked", false, false],
+	["stop", true, false],
+	["authorization_revoked", true, false],
+	["stop", true, true],
+	["authorization_revoked", true, true],
 ] as const)(
-	"latches %s from a historically signed request when the local record is missing=%s",
-	async (reason, missing) => {
+	"latches %s with original record missing=%s and reference unreceived=%s",
+	async (reason, missing, unreceived) => {
 		const f = await setup(
 			undefined,
 			undefined,
@@ -2689,7 +2723,8 @@ it.each([
 			...base,
 			schemaVersion: 3 as const,
 			requestId: "legacy-status",
-			hostSessionRef,
+			hostSessionRef: unreceived ? null : hostSessionRef,
+			...(unreceived ? { requiredCheckpointSequence: 1 } : {}),
 			originalOperationDigest: requestDigest(
 				runtimeOperationDigestInputV4(transport.businessRequest),
 			),
@@ -2712,16 +2747,25 @@ it.each([
 			reason,
 			claims: { requestDigest: legacyDigest },
 		});
-		expect(status).not.toHaveProperty("requiredCheckpointSequence");
+		if (!unreceived)
+			expect(status).not.toHaveProperty("requiredCheckpointSequence");
 		const latch = f.host.recoverStatusV3(
 			status,
 			verifyRuntimeV2Fixture(status.grant),
 		);
 		if (missing) {
-			await expect(latch).rejects.toMatchObject({
-				code: "RUNTIME_ACCEPTANCE_UNKNOWN",
-				httpStatus: 503,
-			});
+			if (unreceived) {
+				await expect(latch).resolves.toMatchObject({
+					outcome: "evidence_missing",
+					hostSessionRef: null,
+					restoredCheckpointSequence: 0,
+				});
+			} else {
+				await expect(latch).rejects.toMatchObject({
+					code: "RUNTIME_ACCEPTANCE_UNKNOWN",
+					httpStatus: 503,
+				});
+			}
 			const restoredStore = await FileRuntimeStore.open(f.path);
 			cleanups.push(() => restoredStore.close());
 			const reopened = await f.reopen({ store: restoredStore });
