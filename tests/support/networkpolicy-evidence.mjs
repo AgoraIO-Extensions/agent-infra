@@ -91,8 +91,8 @@ export function probePolicyEvidence(
 	};
 }
 
-/** The rendered objects the gate reads: Worker placement env and Session ECI admission. */
-export function platformSessionAdmission(namespace) {
+/** Platform-owned p1 admission objects as read from the API server. */
+export function previewPlatformAdmission(namespace) {
 	const rendered = execFileSync(
 		"helm",
 		[
@@ -105,8 +105,10 @@ export function platformSessionAdmission(namespace) {
 			"1.36.0",
 			"--show-only",
 			"templates/session-eci-placement.yaml",
+			"--show-only",
+			"templates/agent-workload-eci.yaml",
 			"--set",
-			"sessionRuntimeScheduling.enabled=true",
+			"sessionRuntimeScheduling.enabled=true,agentWorkloadScheduling.enabled=true",
 		],
 		{ encoding: "utf8" },
 	);

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
 import {
@@ -74,6 +77,83 @@ test("an enabled value renders the exact Worker env the preflight binds", () => 
 		renderedWorkloadPlacementV1(result.stdout, "tenant-workloads")
 			.sessionArchitecture,
 		"amd64",
+	);
+});
+
+test("p1 generic chart with generated runtime inputs leaves Agent admission to the platform", (t) => {
+	const namespace = "agent-infra-preview-p1";
+	const name = namespace + "-agent-workload-eci";
+	const temp = mkdtempSync(join(tmpdir(), "p1-agent-admission-"));
+	t.after(() => rmSync(temp, { recursive: true, force: true }));
+	const values = (file, content) => {
+		const path = join(temp, file);
+		writeFileSync(path, JSON.stringify(content));
+		return path;
+	};
+	const lane = values("lane.yaml", {
+		agentWorkloadScheduling: { enabled: true },
+		sessionRuntimeScheduling: { enabled: true },
+	});
+	const generic = values("generic.yaml", {
+		agentWorkloadScheduling: { manageAdmissionPolicy: false },
+		sessionRuntimeScheduling: { manageAdmissionPolicy: false },
+	});
+	const module = {
+		"configuration.mjs": Buffer.from("export default {};").toString("base64"),
+	};
+	const inputs = values("runtime-inputs.json", {
+		configuration: { enabled: true, api: module, worker: module },
+	});
+	const read = (result) => {
+		assert.equal(result.status, 0, result.stderr);
+		return parseAllDocuments(result.stdout)
+			.map((doc) => doc.toJSON())
+			.filter(Boolean);
+	};
+	const args = [
+		"--namespace",
+		namespace,
+		"-f",
+		lane,
+		"-f",
+		generic,
+		"-f",
+		inputs,
+	];
+	const application = read(render(...args));
+	const platform = read(
+		render(
+			...args,
+			"--set",
+			"agentWorkloadScheduling.manageAdmissionPolicy=true",
+		),
+	);
+	const policies = platform.filter((doc) => doc.metadata?.name === name);
+	assert.deepEqual(
+		policies.map(({ kind }) => kind),
+		["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"],
+	);
+	assert.deepEqual(
+		application,
+		platform.filter((doc) => doc.metadata?.name !== name),
+	);
+	const production = read(
+		render("--namespace", "agent-infra", "-f", lane, "-f", inputs),
+	);
+	const productionPolicies = production.filter(
+		(doc) => doc.metadata?.name === "agent-infra-agent-workload-eci",
+	);
+	assert.deepEqual(
+		productionPolicies.map(({ kind }) => kind),
+		policies.map(({ kind }) => kind),
+	);
+	assert.deepEqual(
+		productionPolicies.map(({ spec }) =>
+			spec.validations?.map(({ expression }) => expression),
+		),
+		policies.map(({ spec }) =>
+			spec.validations?.map(({ expression }) => expression),
+		),
 	);
 });
 
