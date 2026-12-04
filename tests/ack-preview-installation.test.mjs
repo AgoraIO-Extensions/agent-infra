@@ -293,10 +293,12 @@ test("#5016 preflight reports the failed preparation step and logs only allowed 
 					INPUTS: JSON.stringify(inputs),
 					...override,
 				},
-				timeout: 5000,
+				// Allow the nested Node and CLI shims to start on a busy runner.
+				timeout: 30_000,
 				encoding: "utf8",
 			},
 		);
+		assert.equal(result.error, undefined);
 		assert.deepEqual(
 			[result.status, result.stdout, result.stderr],
 			[1, "", "PREVIEW_PREFLIGHT_PREPARATION_FAILED\n"],
