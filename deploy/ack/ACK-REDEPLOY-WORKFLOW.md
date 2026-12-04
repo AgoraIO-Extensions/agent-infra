@@ -1323,8 +1323,18 @@ pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历
 分流，并回读同一资源版本。真实测量启动前复查紧邻后继。沿原门禁从现场 Worker Pod spec
 和它挂载的配置验证 NetworkPolicy
 声明，同时拒绝 ACS 维护网络证据。子进程沿用模板工具的 Pod 就绪、模型测量与资源清理时限，
-外层执行使用现有 90 分钟 workflow 作业预算。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
-候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
+外层执行使用现有 90 分钟 workflow 作业预算。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。
+
+原 SDK 恢复候选的接线合同使用受保护入口的独立测量用途，范围见
+[工程 Spec §10.3](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#隔离环境的-sig-core-冷启动试验)。
+先回读原业务绑定与 NetworkPolicy 声明，再核对候选的官方发布、架构和精确镜像仓引用。
+候选资格只挂载测量临时卷。成功回执及其原始输入进入原安装的私有供给，公开回执只报告
+脱敏状态与绑定。已失败或待核实的原操作沿原键回读，不重发。
+
+候选回执在有效期内交给原 `runtime-inputs` 以及批准的正式模板目录发布流程。采用需核对原
+安装、目录基线、版本条件及 API/Worker 实际装配，再回读正式发布记录。中断后先核实原
+发布操作及实际部署。停止态保留原会话、工作区和执行状态。实际业务恢复与回退回收由原
+恢复验收记录取证。
 
 #### 受保护供给
 
