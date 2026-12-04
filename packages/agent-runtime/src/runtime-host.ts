@@ -189,7 +189,32 @@ import {
 import { RuntimeHostV3 } from "./runtime-host-v3.js";
 import { RuntimeHostV4 } from "./runtime-host-v4.js";
 
+export interface RuntimeWorkspaceCheckpointV1 {
+	readonly sequence: number;
+	hasLocalRound?(executionId: string, sequence: number): boolean;
+	assertBinding(request: {
+		conversationId: string;
+		agentId: string;
+		sessionGeneration: number;
+	}): void;
+	prepare(
+		request: {
+			conversationId: string;
+			agentId: string;
+			sessionGeneration: number;
+			executionId: string;
+		},
+		binding: import("@agent-infra/contracts/files").WorkspaceCheckpointRoundBindingV1,
+	): Promise<void>;
+	settle(
+		executionId: string,
+		sequence: number,
+		quiesce: () => Promise<void>,
+	): Promise<void>;
+}
+
 export interface RuntimeHostOptions {
+	workspaceCheckpoint?: RuntimeWorkspaceCheckpointV1;
 	/** Fixed Runtime Driver metadata selected by deployment admission. */
 	runtimeDriverBinding?: RuntimeDriverBinding;
 	/** Complete Platform-owned binding and evidence. Missing evidence fails closed. */
@@ -1005,6 +1030,7 @@ export class RuntimeHost {
 				store: options.store,
 				driver: options.driver,
 				grantValidation: options.grantValidationV2,
+				checkpoint: options.workspaceCheckpoint,
 				dispatch: (ref, operation, allowBusinessExecution, context) =>
 					this.dispatch(ref, operation, allowBusinessExecution, context),
 				serialize: (key, work) => this.serialize(key, work),
@@ -1024,6 +1050,8 @@ export class RuntimeHost {
 					if (this.closed) runtimeAuthorizationDenied();
 				},
 				validateGrant: options.validateGrantV4,
+				assertCheckpointBinding: options.workspaceCheckpoint?.assertBinding,
+				prepareCheckpoint: options.workspaceCheckpoint?.prepare,
 				validateRecoveryGrant: async (request) => {
 					if (!options.validateRecoveryGrantV4) runtimeAuthorizationDenied();
 					return options.validateRecoveryGrantV4(request);
@@ -1654,7 +1682,16 @@ export class RuntimeHost {
 							"Native capability is no longer current",
 							409,
 						);
+					const checkpoint = request.workspaceCheckpoint;
+					if (Boolean(checkpoint) !== Boolean(this.options.workspaceCheckpoint))
+						runtimeAuthorizationDenied();
+					if (checkpoint)
+						await this.options.workspaceCheckpoint?.prepare(
+							request,
+							checkpoint,
+						);
 					const prepared = await this.options.store.prepareOperation({
+						requiredCheckpointSequence: checkpoint?.sequence,
 						authorization: this.businessAuthorityForV5(revalidated.claims),
 						now,
 						requestedHostSessionRef: request.hostSessionRef,
@@ -1954,7 +1991,16 @@ export class RuntimeHost {
 						await read.revalidate();
 						capabilityName = capability.name;
 					}
+					const checkpoint = request.workspaceCheckpoint;
+					if (Boolean(checkpoint) !== Boolean(this.options.workspaceCheckpoint))
+						runtimeAuthorizationDenied();
+					if (checkpoint)
+						await this.options.workspaceCheckpoint?.prepare(
+							request,
+							checkpoint,
+						);
 					const prepared = await this.options.store.prepareOperation({
+						requiredCheckpointSequence: checkpoint?.sequence,
 						authorization: businessAuthorityV6(reverified.claims),
 						now,
 						requestedHostSessionRef: request.hostSessionRef,
@@ -2368,11 +2414,46 @@ export class RuntimeHost {
 					replay.data.some((event) => event.executionId !== request.executionId)
 				)
 					driverInvalid();
-				await this.finalizeEventExecutionKey(
-					request.hostSessionRef,
-					request.executionId,
+				if (!this.options.workspaceCheckpoint)
+					await this.finalizeEventExecutionKey(
+						request.hostSessionRef,
+						request.executionId,
+					);
+				let events = replayPage(replay.data);
+				const completion = events.findIndex(
+					(event) =>
+						event.type === "completed" ||
+						(event.type === "status" &&
+							["completed", "cancelled", "failed"].includes(
+								event.payload.status,
+							)),
 				);
-				const events = replayPage(replay.data);
+				if (this.options.workspaceCheckpoint && completion >= 0) {
+					const original = session.operations[request.executionId];
+					if (!original?.requiredCheckpointSequence)
+						runtimeAuthorizationDenied();
+					try {
+						const observed = await this.dispatch(
+							request.hostSessionRef,
+							original,
+							false,
+						);
+						if (
+							observed.result.outcome !== "accepted" ||
+							!["completed", "cancelled", "failed"].includes(
+								observed.result.status,
+							)
+						)
+							events = events.slice(0, completion);
+					} catch (error) {
+						if (
+							!(error instanceof RuntimeHostError) ||
+							error.code !== "WORKSPACE_CHECKPOINT_PENDING"
+						)
+							throw error;
+						events = events.slice(0, completion);
+					}
+				}
 				if (events.length > 0) {
 					// One authority check and one durable write cover the whole page.
 					await this.eventAuthorityV4(request, verification);
@@ -3981,6 +4062,29 @@ export class RuntimeHost {
 		await this.dispatch(hostSessionRef, original.operation, false);
 	}
 
+	private async checkpointTerminal(
+		operation: StoredOperation,
+		result: RuntimeOperationResponse["result"],
+	) {
+		if (
+			operation.requiredCheckpointSequence === undefined ||
+			result.outcome !== "accepted" ||
+			!["completed", "cancelled", "failed"].includes(result.status)
+		)
+			return;
+		const checkpoint = this.options.workspaceCheckpoint;
+		if (!checkpoint) runtimeAuthorizationDenied();
+		await checkpoint.settle(
+			operation.executionId,
+			operation.requiredCheckpointSequence,
+			async () => {
+				const driver = this.options.driver;
+				if (!driver.quiesceWorkspaceCheckpoint) runtimeAuthorizationDenied();
+				await driver.quiesceWorkspaceCheckpoint();
+			},
+		);
+	}
+
 	private async dispatch(
 		hostSessionRef: string,
 		operation: StoredOperation,
@@ -4013,6 +4117,7 @@ export class RuntimeHost {
 				);
 			}
 			this.clearFinishedExecutionKey(operation, result);
+			await this.checkpointTerminal(operation, result);
 			return operationResponse(hostSessionRef, operation, result);
 		}
 		await this.options.afterOperationPrepared?.(operation.operationId);
@@ -4242,6 +4347,7 @@ export class RuntimeHost {
 		);
 		this.clearFinishedExecutionKey(operation, result);
 		await this.options.afterOperationResolved?.(operation.operationId);
+		await this.checkpointTerminal(operation, result);
 		return operationResponse(hostSessionRef, operation, result);
 	}
 

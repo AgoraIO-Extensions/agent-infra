@@ -34,6 +34,7 @@ afterEach(async () => {
 async function setup(
 	logDiagnostic?: (entry: Record<string, string>) => void,
 	controlObserver?: ReturnType<typeof createRuntimeControlObserverV1>,
+	workspaceCheckpoint?: import("@agent-infra/agent-runtime").RuntimeHostOptions["workspaceCheckpoint"],
 ) {
 	const directory = await mkdtemp(join(tmpdir(), "runtime-http-v3-"));
 	directories.push(directory);
@@ -41,6 +42,7 @@ async function setup(
 	const host = await RuntimeHost.open({
 		...(controlObserver ? { controlObserver } : {}),
 		driver,
+		workspaceCheckpoint,
 		store: await FileRuntimeStore.open(join(directory, "host.json")),
 		grantValidation: {
 			expectedIssuer: "agent-platform",
@@ -201,6 +203,58 @@ describe("Runtime V3 authenticated HTTP", () => {
 		});
 		expect(await driver.sideEffectCount()).toBe(1);
 	});
+
+	it.each([0, 4, 5])(
+		"reports missing evidence from restored sequence %i without an absence fence",
+		async (sequence) => {
+			const fixture = submitV3Fixture();
+			const { app, driver } = await setup(undefined, undefined, {
+				sequence,
+				assertBinding(request) {
+					if (request.conversationId !== fixture.conversationId)
+						throw new RuntimeHostError(
+							"WORKSPACE_CHECKPOINT_UNAUTHORIZED",
+							"Workspace checkpoint is unavailable",
+							403,
+						);
+				},
+				async prepare() {},
+				async settle() {},
+			});
+			const { input: _input, ...base } = fixture;
+			const request = {
+				...base,
+				hostSessionRef: "old-pod-session",
+				requiredCheckpointSequence: 5,
+				originalOperationDigest: requestDigest({
+					executionId: fixture.executionId,
+				}),
+			};
+			const recovery = { purpose: "control", reason: "recovery" } as const;
+			const response = await app.request(
+				"/internal/runtime/v3/status",
+				post(signV3Fixture(request, "session.status", recovery)),
+			);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({
+				outcome: "evidence_missing",
+				restoredCheckpointSequence: sequence,
+				hostSessionRef: "old-pod-session",
+			});
+			const foreign = await app.request(
+				"/internal/runtime/v3/status",
+				post(
+					signV3Fixture(
+						{ ...request, conversationId: "another-session" },
+						"session.status",
+						recovery,
+					),
+				),
+			);
+			expect(foreign.status).toBe(403);
+			expect(await driver.sideEffectCount()).toBe(0);
+		},
+	);
 
 	it("accepts a signed V3 Turn and recovers through a body-free control request", async () => {
 		const { app, driver } = await setup();

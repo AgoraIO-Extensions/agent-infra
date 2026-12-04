@@ -9,6 +9,14 @@ const part = z.strictObject({
 	sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
 export const WorkspaceCheckpointOperationIdV1Schema = z.uuid();
+export const WorkspaceCheckpointRoundBindingV1Schema = z.strictObject({
+	operationId: WorkspaceCheckpointOperationIdV1Schema,
+	sequence: size.positive(),
+	baseSequence: size,
+});
+export type WorkspaceCheckpointRoundBindingV1 = z.infer<
+	typeof WorkspaceCheckpointRoundBindingV1Schema
+>;
 const uploadAttributes = { baseSequence: size, workspaceBytes: size };
 export const WorkspaceCheckpointUploadV1Schema = z.union([
 	z.strictObject({
@@ -18,10 +26,16 @@ export const WorkspaceCheckpointUploadV1Schema = z.union([
 	}),
 	z.strictObject({ kind: z.literal("over_limit"), ...uploadAttributes }),
 ]);
+export type WorkspaceCheckpointUploadV1 = z.infer<
+	typeof WorkspaceCheckpointUploadV1Schema
+>;
 export const WorkspaceCheckpointWriteResultV1Schema = z.strictObject({
 	outcome: z.enum(["saved", "over_limit"]),
 	sequence: size,
 });
+export type WorkspaceCheckpointWriteResultV1 = z.infer<
+	typeof WorkspaceCheckpointWriteResultV1Schema
+>;
 export const WorkspaceCheckpointReserveResultV1Schema = z.union([
 	z.strictObject({
 		outcome: z.literal("upload"),
@@ -101,6 +115,9 @@ export const WorkspaceCheckpointArchiveManifestV1Schema = z.strictObject({
 	deletePaths: z.array(z.string()),
 });
 
+export type WorkspaceCheckpointArchiveManifestV1 = z.infer<
+	typeof WorkspaceCheckpointArchiveManifestV1Schema
+>;
 export const WorkspaceCheckpointControlBindingV1Schema = z.strictObject({
 	schemaVersion: z.literal(1),
 	requestId: OpaqueIdV1Schema,

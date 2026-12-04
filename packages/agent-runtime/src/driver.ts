@@ -377,6 +377,7 @@ export interface RuntimeOriginalEvidenceReadContext {
 }
 
 export interface RuntimeDriver {
+	quiesceWorkspaceCheckpoint?(): Promise<void>;
 	/** Read one request-local native metadata projection; no business activity. */
 	readNativeMetadataV1?(
 		selector: NativeMetadataSelectorV1,

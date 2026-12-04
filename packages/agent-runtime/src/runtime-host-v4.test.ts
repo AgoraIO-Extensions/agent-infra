@@ -5,6 +5,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	canonicalWorkspaceCheckpointChainV1,
+	type WorkspaceCheckpointRestoreV1,
+	WorkspaceCheckpointUploadV1Schema,
+} from "@agent-infra/contracts/files";
+import {
 	maximumRuntimeEventReplayPageBytesV4,
 	NativeMetadataCommandsProjectionV2Schema,
 	type RuntimeBusinessGrantClaimsV4,
@@ -21,11 +26,14 @@ import {
 	RuntimeRestoreExecutionKeyRequestV4Schema,
 	RuntimeSubmitTurnRequestV4Schema,
 	runtimeEventRequestDigestV4,
+	runtimeOperationDigestInputV4,
 	runtimeRequestDigestV5,
 	runtimeRequestSigningPayloadV4,
 	runtimeRestoreExecutionKeyRequestDigestV4,
 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
+import { WorkspaceCheckpointWriter } from "../../../apps/agent-runtime-host/src/workspace-checkpoint-write.js";
+import { restoreWorkspaceCheckpointV1 } from "../../../apps/platform-worker/src/workspace-checkpoint-init.js";
 import { browserConformanceCapability } from "./browser-conformance.test-support.js";
 import { createBrowserHandoffControllerV1 } from "./browser-handoff.js";
 import type {
@@ -40,7 +48,7 @@ import {
 	fakeNativeCommandCapabilityId,
 	fakeNativeCommandDirectoryRevision,
 } from "./fake-runtime-driver.js";
-import { FileRuntimeStore } from "./file-runtime-store.js";
+import { FileRuntimeStore, requestDigest } from "./file-runtime-store.js";
 import { createRuntimeExecutionGrantVerifierV2 } from "./grant-v2.js";
 import {
 	signV3Fixture,
@@ -208,17 +216,30 @@ async function setup(
 	}>,
 	validateGrantV5?: import("./runtime-host.js").RuntimeHostOptions["validateGrantV5"],
 	validateRecoveryGrantV5?: import("./runtime-host.js").RuntimeHostOptions["validateRecoveryGrantV5"],
+	workspaceCheckpoint?: import("./runtime-host.js").RuntimeHostOptions["workspaceCheckpoint"],
+	workspaceRoot?: string,
 ) {
 	const directory = await mkdtemp(join(tmpdir(), "runtime-host-v4-consumer-"));
 	cleanups.push(() => rm(directory, { recursive: true, force: true }));
-	const path = join(directory, "host.json");
+	const path = workspaceRoot
+		? join(workspaceRoot, "runtime", "host.json")
+		: join(directory, "host.json");
 	const store = await FileRuntimeStore.open(path);
 	cleanups.push(() => store.close());
-	const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
+	const driver = await FakeRuntimeDriver.open(
+		workspaceRoot
+			? join(workspaceRoot, "runtime", "pi-driver", "fixture.json")
+			: join(directory, "driver.json"),
+	);
 	let clock = now;
 	const options = {
 		store,
-		driver,
+		driver: workspaceCheckpoint
+			? Object.assign(driver, {
+					async quiesceWorkspaceCheckpoint() {},
+				})
+			: driver,
+		workspaceCheckpoint,
 		grantValidation: { expectedIssuer: "platform-fixture" },
 		grantValidationV2: {
 			expectedIssuer: "platform-fixture",
@@ -249,9 +270,11 @@ async function setup(
 		expire: () => {
 			clock = now + 30_000;
 		},
-		reopen: async () => {
+		reopen: async (
+			restored?: Partial<import("./runtime-host.js").RuntimeHostOptions>,
+		) => {
 			await host.close();
-			host = await RuntimeHost.open(options);
+			host = await RuntimeHost.open({ ...options, ...restored });
 			return host;
 		},
 	};
@@ -278,6 +301,7 @@ async function event(
 	cursor?: string,
 	afterCursor: string | null = null,
 	issuedAt = now,
+	controlRecordId?: string,
 ) {
 	const base = {
 		schemaVersion: request.schemaVersion,
@@ -339,10 +363,14 @@ async function event(
 		hostSessionRef,
 		operation: parsed.operation,
 		requestDigest: await runtimeEventRequestDigestV4(parsed),
-		purpose: "business",
-		authorizationRecordId: "authorization-1",
+		...(controlRecordId
+			? { purpose: "control", reason: "recovery", controlRecordId }
+			: {
+					purpose: "business",
+					authorizationRecordId: "authorization-1",
+					attachments: [],
+				}),
 		allowedCommands: [eventAccess.command],
-		attachments: [],
 		eventAccess,
 	});
 	return {
@@ -1567,6 +1595,40 @@ it("persists a Driver-declared unsubmitted Turn and re-executes it only under a 
 	expect(execute).toHaveBeenCalledTimes(2);
 });
 
+it("re-arms a proven unsubmitted Pi Turn using the new checkpoint binding", async () => {
+	const prepare = vi.fn(async () => {});
+	const f = await setup(undefined, undefined, undefined, undefined, undefined, {
+		sequence: 0,
+		assertBinding() {},
+		prepare,
+		async settle() {},
+	});
+	const execute = vi
+		.spyOn(f.driver, "execute")
+		.mockRejectedValueOnce(
+			new RuntimeTurnNotSubmittedError("file_input_unavailable"),
+		);
+	const send = (fence: number, operationId: string) =>
+		delivery({
+			...resubmission(fence).businessRequest,
+			workspaceCheckpoint: { operationId, sequence: fence, baseSequence: 0 },
+		});
+	const first = send(1, "91d8e547-c710-427e-b6cd-9b6ce8c0c191");
+	const second = send(2, "91d8e547-c710-427e-b6cd-9b6ce8c0c192");
+	await expect(f.host.submitTurnV4(first)).resolves.toMatchObject({
+		result: turnNotSubmittedResult,
+	});
+	await expect(f.host.submitTurnV4(second)).resolves.toMatchObject({
+		result: { outcome: "accepted", status: "running" },
+	});
+	await expect(
+		f.host.submitTurnV4(send(3, "91d8e547-c710-427e-b6cd-9b6ce8c0c193")),
+	).rejects.toMatchObject({ code: "RUNTIME_OPERATION_CONFLICT" });
+	expect(prepare).toHaveBeenCalledTimes(2);
+	expect(execute).toHaveBeenCalledTimes(2);
+	expect(await f.driver.sideEffectCount()).toBe(1);
+});
+
 it("re-arms an unsubmitted Turn only for the same principal and content (#3373)", async () => {
 	const f = await setup();
 	const execute = vi
@@ -1942,6 +2004,333 @@ it("releases closed Host Key references without advancing the running receipt", 
 	).toEqual({ outcome: "accepted", status: "running" });
 	expect(await f.driver.sideEffectCount()).toBe(1);
 });
+
+it("withholds the terminal event and status until the original checkpoint is confirmed", async () => {
+	let confirmed = false;
+	const save = vi.fn(async () => {
+		if (!confirmed)
+			throw new RuntimeHostError(
+				"WORKSPACE_CHECKPOINT_PENDING",
+				"Workspace checkpoint is unavailable",
+				503,
+				true,
+			);
+	});
+	const f = await setup(undefined, undefined, undefined, undefined, undefined, {
+		sequence: 0,
+		assertBinding() {},
+		async prepare() {},
+		settle: save,
+	});
+	const transport = delivery({
+		...submission(),
+		workspaceCheckpoint: {
+			baseSequence: 0,
+			sequence: 1,
+			operationId: "91d8e547-c710-427e-b6cd-9b6ce8c0c191",
+		},
+	});
+	const accepted = await f.host.submitTurnV4(transport);
+	await f.driver.setOperationStatus("execution-1", "completed");
+	const originalReplay = f.driver.replayEvents.bind(f.driver);
+	vi.spyOn(f.driver, "replayEvents").mockImplementation(async (...args) => [
+		...(await originalReplay(...args)),
+		{
+			schemaVersion: 1,
+			executionId: "execution-1",
+			cursor: "terminal-cursor",
+			adapterEventKey: "terminal-event",
+			occurredAt: new Date(now).toISOString(),
+			type: "completed",
+			payload: { status: "completed" },
+		},
+	]);
+	const read = await event(transport.businessRequest, accepted.hostSessionRef);
+	const replay = () =>
+		f.host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(read.request),
+			read.verification,
+		);
+	expect(
+		(await replay()).events.some((event) => event.type === "completed"),
+	).toBe(false);
+	await expect(f.host.submitTurnV4(transport)).rejects.toMatchObject({
+		code: "WORKSPACE_CHECKPOINT_PENDING",
+	});
+	confirmed = true;
+	expect(
+		(await replay()).events.some((event) => event.type === "completed"),
+	).toBe(true);
+	expect((await f.host.submitTurnV4(transport)).result).toEqual({
+		outcome: "accepted",
+		status: "completed",
+	});
+	expect(save).toHaveBeenCalledWith("execution-1", 1, expect.any(Function));
+	expect(await f.driver.sideEffectCount()).toBe(1);
+});
+
+const checkpointRecoveryAuthorities = [
+	"known-ref",
+	"business",
+	"recovery",
+	"stop",
+	"authorization_revoked",
+] as const;
+
+it.each(checkpointRecoveryAuthorities)(
+	"queries the original completed result after checkpoint confirmation and a lost reply (%s)",
+	expectConfirmedCheckpointRecovery,
+);
+
+async function expectConfirmedCheckpointRecovery(
+	authority: (typeof checkpointRecoveryAuthorities)[number],
+) {
+	const source = await mkdtemp(join(tmpdir(), "runtime-host-v4-source-"));
+	const restored = await mkdtemp(join(tmpdir(), "runtime-host-v4-restored-"));
+	for (const directory of [source, restored])
+		cleanups.push(() => rm(directory, { recursive: true, force: true }));
+	const sessionId = submission().conversationId;
+	const origin = "https://platform.example.test";
+	const serviceToken = "synthetic-file-token";
+	const write = {
+		operationId: "91d8e547-c710-427e-b6cd-9b6ce8c0c191",
+		sequence: 5,
+		baseSequence: 4,
+	};
+	const restoreId = "91d8e547-c710-427e-b6cd-9b6ce8c0c192";
+	let archive: WorkspaceCheckpointRestoreV1["chain"][number] | undefined;
+	let payload: ArrayBuffer | undefined;
+	let confirmed = false;
+	const root = `${origin}/internal/v1/files/conversations/${sessionId}/checkpoints`;
+	const api: typeof fetch = async (url, options) => {
+		const request = new Request(url, options);
+		const operation = request.headers.get("x-platform-checkpoint-operation");
+		expect(request.headers.get("authorization")).toBe(`Bearer ${serviceToken}`);
+		if (operation === restoreId && confirmed && archive) {
+			if (request.url === `${root}/restore`)
+				return Response.json({ sequence: 5, chain: [archive] });
+			if (request.url === `${root}/restore/parts/0`)
+				return new Response(payload);
+		}
+		expect(operation).toBe(write.operationId);
+		if (request.url === `${root}/round`) {
+			const body = WorkspaceCheckpointUploadV1Schema.parse(
+				await request.json(),
+			);
+			expect(body.baseSequence).toBe(4);
+			if (body.kind !== "full") throw new Error("Expected a full archive");
+			archive = {
+				sequence: 5,
+				kind: body.kind,
+				workspaceBytes: body.workspaceBytes,
+				parts: body.parts,
+			};
+			return Response.json({
+				outcome: "upload",
+				sequence: 5,
+				received: [false],
+			});
+		}
+		if (request.url === `${root}/round/parts/0`) {
+			expect(archive?.parts[0]?.sizeBytes).toBe(
+				Number(request.headers.get("content-length")),
+			);
+			payload = await request.arrayBuffer();
+			expect(
+				createHash("sha256").update(Buffer.from(payload)).digest("hex"),
+			).toBe(archive?.parts[0]?.sha256);
+			return new Response(null, { status: 204 });
+		}
+		expect(request.url).toBe(`${root}/round/confirm`);
+		if (!payload) return new Response(null, { status: 409 });
+		confirmed = true;
+		return Response.json({ outcome: "saved", sequence: 5 });
+	};
+	const writer = new WorkspaceCheckpointWriter({
+		workspace: source,
+		origin,
+		serviceToken,
+		sessionId,
+		fetch: api,
+	});
+	await writer.initialize(0);
+	const checkpoint = { sequence: 0, assertBinding() {}, async prepare() {} };
+	const f = await setup(
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		{
+			...checkpoint,
+			async settle(_executionId, sequence) {
+				expect(sequence).toBe(write.sequence);
+				await expect(writer.save("round", write)).resolves.toEqual({
+					outcome: "saved",
+					sequence: 5,
+				});
+				throw new Error("terminal reply did not reach the Worker");
+			},
+		},
+		source,
+	);
+	const transport = delivery({
+		...submission(),
+		workspaceCheckpoint: write,
+	});
+	const accepted = await f.host.submitTurnV4(transport);
+	await f.driver.setOperationStatus("execution-1", "completed");
+	await expect(f.host.submitTurnV4(transport)).rejects.toThrow(
+		"terminal reply did not reach the Worker",
+	);
+
+	if (!archive || !confirmed)
+		throw new Error("Expected checkpoint confirmation");
+	const chainSha256 = createHash("sha256")
+		.update(
+			canonicalWorkspaceCheckpointChainV1({ sequence: 5, chain: [archive] }),
+		)
+		.digest("hex");
+	const restoredEvidence = await restoreWorkspaceCheckpointV1({
+		workspacePath: restored,
+		podUid: "replacement-pod",
+		source: {
+			origin,
+			sessionId,
+			token: serviceToken,
+			operationId: restoreId,
+			sequence: 5,
+			chainSha256,
+		},
+		fetch: api,
+	});
+	expect(restoredEvidence).toEqual({
+		schemaVersion: 1,
+		podUid: "replacement-pod",
+		sequence: 5,
+		chainSha256,
+	});
+
+	const store = await FileRuntimeStore.open(
+		join(restored, "runtime", "host.json"),
+	);
+	cleanups.push(() => store.close());
+	const driver = await FakeRuntimeDriver.open(
+		join(restored, "runtime", "pi-driver", "fixture.json"),
+	);
+	const execute = vi.spyOn(driver, "execute");
+	const host = await f.reopen({
+		store,
+		driver,
+		workspaceCheckpoint: {
+			...checkpoint,
+			sequence: restoredEvidence.sequence,
+			async settle(_executionId, sequence) {
+				expect(sequence).toBe(5);
+			},
+		},
+	});
+	const {
+		keyBinding: _key,
+		grant: _grant,
+		executionSource: _source,
+		input: _input,
+		selection: _selection,
+		workspaceCheckpoint: _checkpoint,
+		...binding
+	} = transport.businessRequest;
+	const statusBody = {
+		...binding,
+		schemaVersion: 3 as const,
+		requestId: "recover-confirmed-workspace",
+		hostSessionRef: authority === "known-ref" ? accepted.hostSessionRef : null,
+		requiredCheckpointSequence: 5,
+		originalOperationDigest: requestDigest(
+			runtimeOperationDigestInputV4(transport.businessRequest),
+		),
+	};
+	const request = signV3Fixture(
+		statusBody,
+		"session.status",
+		authority === "business"
+			? { now, claims: { authorizationRecordId: "authorization-1" } }
+			: {
+					now,
+					purpose: "control",
+					reason: authority === "known-ref" ? "recovery" : authority,
+				},
+	);
+	await expect(
+		host.recoverStatusV3(request, verifyRuntimeV2Fixture(request.grant)),
+	).resolves.toMatchObject({
+		outcome: "found",
+		status: "completed",
+		hostSessionRef: accepted.hostSessionRef,
+	});
+	if (authority === "business") {
+		f.expire();
+		const later = now + 30_000;
+		const originalRead = await event(
+			transport.businessRequest,
+			accepted.hostSessionRef,
+			undefined,
+			null,
+			later,
+		);
+		await expect(
+			host.readEventsV4(
+				RuntimeEventReadRequestV4Schema.parse(originalRead.request),
+				originalRead.verification,
+			),
+		).rejects.toMatchObject({
+			code: "RUNTIME_GRANT_INVALID",
+			diagnostic: "event-authority-expired",
+		});
+		const read = await event(
+			transport.businessRequest,
+			accepted.hostSessionRef,
+			undefined,
+			null,
+			later,
+			"checkpoint-recovery",
+		);
+		const replay = await host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(read.request),
+			read.verification,
+		);
+		expect(replay.events).toContainEqual(
+			expect.objectContaining({ cursor: "fake-cursor-1" }),
+		);
+		const last = replay.events.at(-1);
+		if (!last) throw new Error("Missing restored event cursor");
+		const ack = await event(
+			transport.businessRequest,
+			accepted.hostSessionRef,
+			last.cursor,
+			null,
+			later,
+			"checkpoint-recovery",
+		);
+		await expect(
+			host.acknowledgeEventsV4(
+				RuntimeEventAckRequestV4Schema.parse(ack.request),
+				ack.verification,
+			),
+		).resolves.toMatchObject({ confirmedCursor: last.cursor });
+	}
+	if (authority === "stop" || authority === "authorization_revoked") {
+		const business = signV3Fixture(
+			{ ...statusBody, requestId: "recover-after-latch" },
+			"session.status",
+			{ now, claims: { authorizationRecordId: "authorization-1" } },
+		);
+		await expect(
+			host.recoverStatusV3(business, verifyRuntimeV2Fixture(business.grant)),
+		).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+	}
+	expect(execute).not.toHaveBeenCalled();
+	expect(await driver.sideEffectCount()).toBe(1);
+}
 
 it("uses original Driver terminal evidence during event-only delivery and never reinstalls its Key", async () => {
 	const f = await setup();
@@ -2337,6 +2726,181 @@ it("refuses a whole page past the delivered-cursor bound without recording any o
 			refused.verification,
 		),
 	).rejects.toThrow();
+});
+
+it.each([
+	["stop", false, false],
+	["authorization_revoked", false, false],
+	["stop", true, false],
+	["authorization_revoked", true, false],
+	["stop", true, true],
+	["authorization_revoked", true, true],
+] as const)(
+	"latches %s with original record missing=%s and reference unreceived=%s",
+	async (reason, missing, unreceived) => {
+		const f = await setup(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				sequence: 0,
+				assertBinding() {},
+				hasLocalRound: (_, sequence) => sequence === 1,
+				async prepare() {},
+				async settle() {},
+			},
+		);
+		const transport = delivery({
+			...submission(),
+			workspaceCheckpoint: {
+				operationId: "91d8e547-c710-427e-b6cd-9b6ce8c0c191",
+				sequence: 1,
+				baseSequence: 0,
+			},
+		});
+		const accepted = missing ? undefined : await f.host.submitTurnV4(transport);
+		const hostSessionRef = accepted?.hostSessionRef ?? "prior-pod-host-session";
+		const nativeRef = missing
+			? undefined
+			: f.store.nativeSessionRef(hostSessionRef);
+		const key =
+			nativeRef && (await f.host.authorizeExternalAction(action(nativeRef)));
+		const {
+			input: _input,
+			selection: _selection,
+			executionSource: _source,
+			keyBinding: _key,
+			grant: _grant,
+			...base
+		} = submission();
+		const body = {
+			...base,
+			schemaVersion: 3 as const,
+			requestId: "legacy-status",
+			hostSessionRef: unreceived ? null : hostSessionRef,
+			...(unreceived ? { requiredCheckpointSequence: 1 } : {}),
+			originalOperationDigest: requestDigest(
+				runtimeOperationDigestInputV4(transport.businessRequest),
+			),
+		};
+		// Freeze the old RuntimeStatusRequestV3 signing input. No current request
+		// schema or signing helper determines the digest accepted by the Host.
+		const signedBody = JSON.stringify(body, (_field, value: unknown) =>
+			value && typeof value === "object" && !Array.isArray(value)
+				? Object.fromEntries(
+						Object.entries(value).sort(([a], [b]) =>
+							a < b ? -1 : a > b ? 1 : 0,
+						),
+					)
+				: value,
+		);
+		const legacyDigest = createHash("sha256").update(signedBody).digest("hex");
+		const status = signV3Fixture(body, "session.status", {
+			now,
+			purpose: "control",
+			reason,
+			claims: { requestDigest: legacyDigest },
+		});
+		if (!unreceived)
+			expect(status).not.toHaveProperty("requiredCheckpointSequence");
+		const latch = f.host.recoverStatusV3(
+			status,
+			verifyRuntimeV2Fixture(status.grant),
+		);
+		if (missing) {
+			if (unreceived) {
+				await expect(latch).resolves.toMatchObject({
+					outcome: "evidence_missing",
+					hostSessionRef: null,
+					restoredCheckpointSequence: 0,
+				});
+			} else {
+				await expect(latch).rejects.toMatchObject({
+					code: "RUNTIME_ACCEPTANCE_UNKNOWN",
+					httpStatus: 503,
+				});
+			}
+			const restoredStore = await FileRuntimeStore.open(f.path);
+			cleanups.push(() => restoredStore.close());
+			const reopened = await f.reopen({ store: restoredStore });
+			await expect(reopened.submitTurnV4(transport)).rejects.toMatchObject({
+				code: "RUNTIME_GRANT_INVALID",
+			});
+			expect(await f.driver.sideEffectCount()).toBe(0);
+		} else {
+			await expect(latch).resolves.toMatchObject({
+				outcome: "found",
+				status: "running",
+			});
+			expect(() => key && key.revalidate()).toThrow();
+			expect(await f.driver.sideEffectCount()).toBe(1);
+		}
+	},
+);
+
+it("waits for the original Pi checkpoint before exposing terminal stop evidence", async () => {
+	let confirmed = false;
+	const settle = vi.fn(async () => {
+		if (!confirmed)
+			throw new RuntimeHostError(
+				"WORKSPACE_CHECKPOINT_PENDING",
+				"Workspace checkpoint is unavailable",
+				503,
+				true,
+			);
+	});
+	const f = await setup(undefined, undefined, undefined, undefined, undefined, {
+		sequence: 0,
+		assertBinding() {},
+		async prepare() {},
+		settle,
+	});
+	const transport = delivery({
+		...submission(),
+		workspaceCheckpoint: {
+			operationId: "91d8e547-c710-427e-b6cd-9b6ce8c0c191",
+			sequence: 1,
+			baseSequence: 0,
+		},
+	});
+	const accepted = await f.host.submitTurnV4(transport);
+	const effects = vi.spyOn(f.driver, "execute");
+	const {
+		input: _input,
+		selection: _selection,
+		executionSource: _source,
+		keyBinding: _key,
+		grant: _grant,
+		...base
+	} = submission();
+	const stop = signV3Fixture(
+		{
+			...base,
+			schemaVersion: 3,
+			requestId: "stop-1",
+			hostSessionRef: accepted.hostSessionRef,
+			operation: {
+				kind: "stop",
+				id: "stop-1",
+				deliveryFence: 1,
+				executionDeliveryFence: 1,
+			},
+		},
+		"turn.stop",
+		{ now, purpose: "control", reason: "stop" },
+	);
+	const request = () => f.host.stopV3(stop, verifyRuntimeV2Fixture(stop.grant));
+	await expect(request()).rejects.toMatchObject({
+		code: "WORKSPACE_CHECKPOINT_PENDING",
+	});
+	confirmed = true;
+	await expect(request()).resolves.toMatchObject({
+		result: { outcome: "accepted", status: "cancelled" },
+	});
+	expect(settle).toHaveBeenCalledWith("execution-1", 1, expect.any(Function));
+	expect(effects).toHaveBeenCalledTimes(1);
 });
 
 it("keeps the pinned Key when stop is accepted but original request drain is still running", async () => {

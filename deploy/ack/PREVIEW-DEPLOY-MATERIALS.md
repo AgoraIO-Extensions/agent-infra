@@ -52,6 +52,10 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 enforcer 配置。验收归档包含所选证书描述，用来验证 OIDC origin。非 p1 的具名 Task 通过 `accept` 的控制输入供给，
 其余命令不接收该值。p1 保留原有部署和验收归档合同。
 
+预览槽位配置 `platformApi.oidcClientSecretRef` 时，API 目录快照 Adapter 从
+`/var/run/agent-infra/directory-snapshot/read-token` 读取同槽位 `secrets.directoryRuntime` 的 `read-token`。
+该键为必需的 API 专用只读投影，文件模式 `0440`。目录 TLS 密钥及其他键仍由目录服务使用。
+
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；
 缺少确认的旧镜像无法通过该探针。固定文件分支仍沿用正常健康响应。

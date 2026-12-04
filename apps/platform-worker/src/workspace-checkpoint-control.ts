@@ -1,10 +1,13 @@
 import { randomUUID, sign } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
 import {
 	type WorkspaceCheckpointControlActionV1,
 	WorkspaceCheckpointControlActionV1Schema,
 	WorkspaceCheckpointHostRequestV1Schema,
 	WorkspaceCheckpointHostResponseV1Schema,
+	type WorkspaceCheckpointRestoreEvidenceV1,
+	WorkspaceCheckpointRestoreEvidenceV1Schema,
 	workspaceCheckpointHostControlPathV1,
 	workspaceCheckpointHostResponseLimitBytesV1,
 } from "@agent-infra/contracts/files";
@@ -33,9 +36,12 @@ type Action<T = WorkspaceCheckpointControlActionV1> =
 			>
 		: never;
 
-export async function requestWorkspaceCheckpointControlV1(input: {
+interface CheckpointControlRequest {
 	readonly allocation: SessionSandboxAllocationV1;
-	readonly claim: SessionSandboxReconciliationClaimV1;
+	readonly claim: Pick<
+		SessionSandboxReconciliationClaimV1,
+		"itemId" | "leaseOwner" | "deliveryFence"
+	>;
 	readonly intentId: string;
 	readonly podUid: string;
 	readonly action: Action;
@@ -44,7 +50,11 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 	readonly getLeaseExpiry: () => Promise<number | undefined>;
 	readonly fetch: typeof fetch;
 	readonly signal: AbortSignal;
-}) {
+}
+
+export async function requestWorkspaceCheckpointControlV1(
+	input: CheckpointControlRequest,
+) {
 	const { allocation, claim, intentId, podUid, signing } = input;
 	const [pod, endpoints] = await Promise.all([
 		input.client.read<V1Pod>("Pod", allocation.podName),
@@ -106,7 +116,7 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 		{
 			method: "POST",
 			headers: {
-				authorization: `Bearer ${allocation.runtime.serviceToken}`,
+				authorization: `Bearer ${registeredSessionPodToken(allocation.runtime.serviceToken, podUid)}`,
 				"content-type": "application/json",
 			},
 			body: JSON.stringify(
@@ -149,4 +159,19 @@ export async function requestWorkspaceCheckpointControlV1(input: {
 	} finally {
 		await reader.cancel().catch(() => {});
 	}
+}
+
+export async function confirmWorkspaceCheckpointRestoreV1(
+	input: Omit<CheckpointControlRequest, "action" | "podUid"> & {
+		readonly proof: WorkspaceCheckpointRestoreEvidenceV1;
+	},
+) {
+	const { proof, ...control } = input;
+	const result = await requestWorkspaceCheckpointControlV1({
+		...control,
+		podUid: proof.podUid,
+		action: { action: "read_restore", expectedPhase: "prepare" },
+	}).catch(() => undefined);
+	const response = WorkspaceCheckpointRestoreEvidenceV1Schema.safeParse(result);
+	return response.success && isDeepStrictEqual(response.data, proof);
 }

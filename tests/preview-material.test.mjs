@@ -92,6 +92,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		ingress: { host, tlsSecret: "test-tls" },
 	});
 	const name = "fixture-secret";
+	const directoryRuntime = "selected-directory-runtime";
 	const field = (key) => ({ name, key });
 	const tls = { name, certKey: "tls.crt", keyKey: "tls.key" };
 	const keys = [
@@ -113,13 +114,25 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		"oidc",
 		"callback",
 	];
-	write(".secrets/p2/secrets.json", {
-		items: {
-			[name]: {
-				keys: Object.fromEntries(keys.map((key) => [key, "material/fixture"])),
+	const directoryKeys = {
+		"read-token": "material/directory-token",
+		"tls.crt": "material/fixture",
+		"tls.key": "material/fixture",
+		"corp-secret": "material/fixture",
+	};
+	const writeSecrets = () =>
+		write(".secrets/p2/secrets.json", {
+			items: {
+				[name]: {
+					keys: Object.fromEntries(
+						keys.map((key) => [key, "material/fixture"]),
+					),
+				},
+				[directoryRuntime]: { keys: directoryKeys },
 			},
-		},
-	});
+		});
+	writeSecrets();
+	write(".secrets/p2/material/directory-token", "d".repeat(40));
 	write(".secrets/p2/material/fixture", "fixture-not-a-secret");
 	write("values-generic-chart-p2.yaml", {});
 	const file = "values-p2.yaml";
@@ -171,6 +184,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 			].map((key) => [key, name]),
 		),
 	};
+	values.secrets.directoryRuntime = directoryRuntime;
 	const slot = { id: "p2", laneRoot: work, kubeconfig: join(work, "unused") };
 	const render = () =>
 		verifyPreviewMaterialProjection(slot, chart, work, (args) =>
@@ -191,6 +205,21 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 	values.connectionManualInstallation = { enabled: false };
 	write(file, values);
 	await assert.doesNotReject(render);
+	values.secrets.directoryRuntime = "another-directory-runtime";
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.secrets.directoryRuntime = directoryRuntime;
+	write(file, values);
+	delete directoryKeys["read-token"];
+	directoryKeys["other-token"] = "material/directory-token";
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	directoryKeys["read-token"] = "config/api/unavailable-directory-token";
+	writeSecrets();
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	directoryKeys["read-token"] = "material/directory-token";
+	writeSecrets();
+	await assert.doesNotReject(render);
 	values.platformApi.connectionSystemAccess = {
 		enabled: true,
 		oauthCallbackUrl: `${origin}/api/connection-installations/callback`,
@@ -207,13 +236,7 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 	values.platformApi.connectionSystemAccess = { enabled: false };
 	write(file, values);
 	keys.splice(keys.indexOf("keyring.pem"), 1);
-	write(".secrets/p2/secrets.json", {
-		items: {
-			[name]: {
-				keys: Object.fromEntries(keys.map((key) => [key, "material/fixture"])),
-			},
-		},
-	});
+	writeSecrets();
 	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
 });
 
