@@ -302,6 +302,9 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			check(keys && typeof keys === "object" && !Array.isArray(keys));
 			for (const path of Object.values(keys)) required.add(path);
 		}
+		const identities = "config/api/deployment-identities.json";
+		check(!Object.hasOwn(descriptor.files, identities));
+		read(paths.secrets + identities);
 		const fileConfigPath = "config/api/file-deployment.json";
 		check(!Object.hasOwn(descriptor.files, fileConfigPath));
 		const fileConfig = read(paths.secrets + fileConfigPath);

@@ -62,6 +62,24 @@ export function acceptPreview(context: Context, io = services) {
 	const { slot, work, env, releaseFile, kube, command } = context;
 	const selected = previewSlot(slot.id);
 	const namespace = previewNamespace(selected);
+	const environment = join(slot.laneRoot, "environments", selected);
+	const read = (file: string) => {
+		try {
+			const value = JSON.parse(readFileSync(file, "utf8"));
+			assert(value && typeof value === "object" && !Array.isArray(value));
+			return value;
+		} catch {
+			throw new Error("PREVIEW_ACCEPT_INPUT_REQUIRED");
+		}
+	};
+	const inputs = read(join(slot.laneRoot, ".secrets", selected, "material", "task-acceptance.json"));
+	const certificate = read(join(environment, "certificate.json"));
+	const oidc = read(join(environment, "oidc-acceptance.json"));
+	const origin = typeof certificate.publicOrigin === "string" ? URL.parse(certificate.publicOrigin) : null;
+	assert(origin?.protocol === "https:" && origin.origin === certificate.publicOrigin && origin.hostname === certificate.ingress?.host &&
+		oidc.origin === origin.origin && typeof oidc.receiptSha256 === "string" && /^[a-f0-9]{64}$/u.test(oidc.receiptSha256) &&
+		oidc.users?.boundInDeploymentIdentities === true && typeof oidc.users.owner === "string" && /^[a-f0-9]{16}$/u.test(oidc.users.owner),
+	"PREVIEW_ACCEPT_INPUT_REQUIRED");
 	const state = io.deployed(context);
 	const installed = io.restorePreviewMaterial(slot).identity;
 	assert(installed, "PREVIEW_ACCEPT_INSTALLATION_MISSING");
@@ -77,16 +95,6 @@ export function acceptPreview(context: Context, io = services) {
 		attempt,
 	};
 	io.installedPreviewRelease(releaseFile, state, env);
-	const inputs = JSON.parse(
-		readFileSync(
-			join(slot.laneRoot, ".secrets", selected, "material", "task-acceptance.json"),
-			"utf8",
-		),
-	);
-	assert(
-		inputs && typeof inputs === "object" && !Array.isArray(inputs),
-		"PREVIEW_ACCEPT_INPUT_REQUIRED",
-	);
 
 	// Reserve a fresh admission before POST. A failed runner can only resume the original Tasks.
 	const claimName = "preview-accept-" + run + "-started";
