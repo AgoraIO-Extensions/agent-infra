@@ -50,7 +50,8 @@ Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/pr
 回读确认后保留变化摘要。若仍无法确认，回执标记 `writeOutcome: unknown`，路径与摘要表示尝试写入的变更。
 采用基准的 Helm revision 记录整套文件的 SHA-256。单独运行 `verify` 时，执行器从专用 Secret
 还原该 revision 的基准及模板目录布局，并从该 revision 记录的私有仓库提交恢复环境配置。专用 Secret 在更新前，按摘要保留最近十个 revision 中仍可回滚的
-基准。当前基准和所需历史压缩后合计超过 Secret 容量时，该次同步失败，原有副本仍可读取。
+基准。gzip 合计超过 Secret 容量时，对历史基准尝试 Brotli 压缩，保留同一份历史及摘要。
+两种历史编码均可读取。压缩后仍超限时该次同步失败，原有副本仍可读取。
 集群副本缺失或摘要不符时验证停止。接入基准前的 revision 沿用原有的实装容量核对。
 `readbackVerified` 表示已成功读回并核对全部基准字节。运维机可在对应部署仓库提交上，用运维 kubeconfig
 把集群副本与本地文件逐字节核对。下面的命令兼容新旧存储格式，在内容一致时返回 0。
