@@ -154,7 +154,7 @@ test("redeploy reaches the prepared check with separate approved App and Codex s
 		[worker, api, web, directorySync, ...other]
 			.map((doc) =>
 				stringify(doc).replace(
-					/^(    agent-infra\.agora\.io\/template-publication-config: )(.+)$/mu,
+					/^( {4}agent-infra\.agora\.io\/template-publication-config: )(.+)$/mu,
 					'$1"$2"',
 				),
 			)
@@ -167,9 +167,29 @@ test("redeploy reaches the prepared check with separate approved App and Codex s
 	const binding = (imageDigest) =>
 		JSON.stringify({ templateId: "codex", imageDigest });
 	const apiConfiguration = (imageDigest) =>
-		`const templates=[${binding(imageDigest)}];export const apiInput={templates};`;
+		`const publishedTemplates=Object.freeze([${binding(imageDigest)}]);const codex=publishedTemplates[0];
+export const apiInput=Object.freeze({templates:[{templateId:codex.templateId,imageDigest:codex.imageDigest,modelBinding:codex}]});
+export function authorize(){const descriptor=apiInput.templates[0];return {decisionRef:"fixture:"+descriptor.templateId};}`;
 	const workerConfiguration = (imageDigest) =>
-		`const runtimeDigest="${appDigest}";if(runtimeDigest!=="${appDigest}")throw Error();\n${workerModule.replace("policy: {", `templateModelBindings:[${binding(imageDigest)}], policy: { runtimeAuth: {},`)}`;
+		`import { createRequire } from "node:module";
+import { join } from "node:path";
+const require=createRequire(import.meta.url);
+const packageFile=name=>join(process.env.AGENT_INFRA_WORKER_PACKAGE_ROOT ?? "/app/node_modules/@agent-infra",name,"dist/index.mjs");
+const models=()=>require(packageFile("model-catalog"));
+const runtimeDigest="${appDigest}";if(runtimeDigest!=="${appDigest}")throw Error();
+const publishedTemplates=Object.freeze([${binding(imageDigest)}]);
+function codexBinding(){
+  const record={};
+  if(!Object.keys(record).length)return [];
+  const binding=publishedTemplates[0];
+  if(models().standardTemplateReadinessV1({templateId:binding.templateId,imageDigest:binding.imageDigest,binding,validation:record}).state!=="ready")throw Error();
+  return [binding];
+}
+export function authorize(){
+  const descriptor=publishedTemplates[0];
+  return {decisionRef:\`fixture:\${descriptor.templateId}\`};
+}
+${workerModule.replace("policy: {", "get templateModelBindings(){return codexBinding();}, policy: { runtimeAuth: {},")}`;
 	await writeFile(workerPath, workerConfiguration(digest));
 	await writeFile(
 		bootstrapFile,
@@ -467,6 +487,24 @@ fs.writeFileSync(join(dir,platform?"published-platform-indexes.jsonl":"published
 	await writeFile(
 		apiConfigPath,
 		`export const apiInput={templates:[{templateId:"codex"},{imageDigest:"${digest}"}]};`,
+	);
+	assert.match(run().stderr, /CODEX_TRIAL_CONFIGURATION_BINDING_MISMATCH/u);
+	assert.equal(await readFile(trace, "utf8"), "");
+
+	await writeFile(
+		apiConfigPath,
+		`${apiConfiguration(digest)}\nconst alias = codex; alias.imageDigest="${activeDigest}";`,
+	);
+	assert.match(run().stderr, /CODEX_TRIAL_CONFIGURATION_BINDING_MISMATCH/u);
+	assert.equal(await readFile(trace, "utf8"), "");
+
+	await writeFile(apiConfigPath, apiConfiguration(digest));
+	await writeFile(
+		workerPath,
+		workerConfiguration(digest).replace(
+			'packageFile("model-catalog")',
+			'packageFile("unverified-catalog")',
+		),
 	);
 	assert.match(run().stderr, /CODEX_TRIAL_CONFIGURATION_BINDING_MISMATCH/u);
 	assert.equal(await readFile(trace, "utf8"), "");

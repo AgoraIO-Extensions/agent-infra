@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import ts from "typescript";
 import { codexTrialImageDigest, codexTrialRepository } from "./active-codex-trial.ts";
+import { assertConfigurationBindingsReadOnly } from "./configuration-binding-guard.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 const failureCodes = [
@@ -124,45 +125,209 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 			}
 		}
 	}
-	const resolve = (expression: ts.Expression | undefined) => {
-		const seen = new Set<string>();
-		while (expression && ts.isIdentifier(expression)) {
-			assert(!seen.has(expression.text), invalid);
-			seen.add(expression.text);
-			expression = constants.get(expression.text);
-		}
-		assert(expression, invalid);
-		return expression;
+	const protectedNames = new Map<string, "root" | "value">();
+	const identityCalls = new Set<ts.Node>();
+	const verifiedCalls = new Set<ts.Node>();
+	const verifiedReturns = new Set<ts.Node>();
+	const declarations: [string, ts.Expression][] = [];
+	let shadowsObject = false;
+	const freezeCall = (node: ts.Node): node is ts.CallExpression =>
+		ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression) &&
+		!node.expression.questionDotToken && ts.isIdentifier(node.expression.expression) &&
+		node.expression.expression.text === "Object" && node.expression.name.text === "freeze" &&
+		node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0]!);
+	const objectKeysCall = (node: ts.Node) => ts.isCallExpression(node) && !node.questionDotToken &&
+		ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken &&
+		ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" &&
+		node.expression.name.text === "keys" && node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0]!);
+	const collect = (node: ts.Node) => {
+		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer)
+			declarations.push([node.name.text, node.initializer]);
+		if (ts.isBindingElement(node) || ts.isVariableDeclaration(node) || ts.isParameter(node) ||
+			ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) ||
+			ts.isImportClause(node) || ts.isImportSpecifier(node) || ts.isNamespaceImport(node))
+			shadowsObject ||= node.name !== undefined && ts.isIdentifier(node.name) && node.name.text === "Object";
+		if (freezeCall(node)) {
+			identityCalls.add(node);
+			verifiedCalls.add(node);
+		} else if (objectKeysCall(node)) verifiedCalls.add(node);
+		ts.forEachChild(node, collect);
 	};
+	collect(file);
+	if (verifiedCalls.size) {
+		assert(!shadowsObject, invalid);
+		protectedNames.set("Object", "root");
+	}
+
 	const property = (expression: ts.Expression, name: string, binding: boolean) => {
 		assert(ts.isObjectLiteralExpression(expression), invalid);
-		let match: ts.Expression | undefined;
+		let match: ts.ObjectLiteralElementLike | undefined;
 		for (const entry of expression.properties) {
 			const key = entry.name;
 			if (!key || (!ts.isIdentifier(key) && !ts.isStringLiteral(key))) {
 				// A preceding root spread cannot shadow the explicit list.
 				assert(!binding && !match, invalid);
 			} else if (key.text === name) {
-				assert(!match && (ts.isPropertyAssignment(entry) || ts.isShorthandPropertyAssignment(entry)), invalid);
-				match = ts.isPropertyAssignment(entry) ? entry.initializer : entry.name;
+				assert(!match, invalid);
+				match = entry;
 			}
 		}
-		return resolve(match);
+		assert(match, invalid);
+		return match;
 	};
+	const initializer = (entry: ts.ObjectLiteralElementLike) => {
+		assert(ts.isPropertyAssignment(entry) || ts.isShorthandPropertyAssignment(entry), invalid);
+		return ts.isPropertyAssignment(entry) ? entry.initializer : entry.name;
+	};
+	const resolve = (
+		start: ts.Expression | undefined,
+		locals: ReadonlyMap<string, ts.Expression> = constants,
+		kind: "root" | "value" = "value",
+		seen = new Set<ts.Expression>(),
+	): ts.Expression => {
+		let expression = start;
+		while (expression) {
+			assert(!seen.has(expression), invalid);
+			seen.add(expression);
+			if (ts.isIdentifier(expression)) {
+				const name = expression.text;
+				if (protectedNames.get(name) !== "value") protectedNames.set(name, kind);
+				expression = locals.get(name) ?? constants.get(name);
+			} else if (ts.isParenthesizedExpression(expression)) {
+				expression = expression.expression;
+			} else if (freezeCall(expression)) {
+				expression = expression.arguments[0];
+			} else if (ts.isPropertyAccessExpression(expression) && !expression.questionDotToken) {
+				const object = resolve(expression.expression, locals, "value", seen);
+				expression = initializer(property(object, expression.name.text, true));
+			} else if (ts.isElementAccessExpression(expression) && !expression.questionDotToken) {
+				const list = resolve(expression.expression, locals, "value", seen);
+				const index = expression.argumentExpression;
+				assert(ts.isArrayLiteralExpression(list) && ts.isNumericLiteral(index) && /^\d+$/u.test(index.text) &&
+					list.elements.every(entry => !ts.isSpreadElement(entry)), invalid);
+				expression = list.elements[Number(index.text)];
+			} else return expression;
+		}
+		throw new Error(invalid);
+	};
+
 	assert(exportedRoot, invalid);
-	const entries = property(resolve(constants.get(exportedRoot)), bindingsKey, false);
+	protectedNames.set(exportedRoot, "root");
+	const exported = resolve(constants.get(exportedRoot), constants, "root");
+	const bindingList = property(exported, bindingsKey, false);
+	let locals: ReadonlyMap<string, ts.Expression> = constants;
+	let listExpression: ts.Expression;
+	if (component === "worker" && ts.isGetAccessor(bindingList)) {
+		const getterReturn = bindingList.body?.statements[0];
+		assert(bindingList.body?.statements.length === 1 && getterReturn && ts.isReturnStatement(getterReturn) &&
+			getterReturn.expression && ts.isCallExpression(getterReturn.expression), invalid);
+		const call = getterReturn.expression;
+		assert(!call.questionDotToken && !call.arguments.length && ts.isIdentifier(call.expression) &&
+			call.expression.text === "codexBinding", invalid);
+		const helpers = file.statements.filter((statement): statement is ts.FunctionDeclaration =>
+			ts.isFunctionDeclaration(statement) && statement.name?.text === "codexBinding");
+		const helper = helpers[0];
+		assert(helpers.length === 1 && helper?.body && !helper.parameters.length && !helper.asteriskToken &&
+			!helper.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword), invalid);
+		const result = helper.body.statements.at(-1);
+		assert(result && ts.isReturnStatement(result) && result.expression && ts.isArrayLiteralExpression(result.expression) &&
+			result.expression.elements.length === 1, invalid);
+		const helperLocals = new Map<string, ts.Expression>();
+		for (const statement of helper.body.statements.slice(0, -1)) {
+			if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Const) {
+				for (const declaration of statement.declarationList.declarations) {
+					assert(ts.isIdentifier(declaration.name) && declaration.initializer && !helperLocals.has(declaration.name.text), invalid);
+					helperLocals.set(declaration.name.text, declaration.initializer);
+				}
+			} else {
+				// The installed helper uses guard clauses to fail closed before returning its binding.
+				assert(ts.isIfStatement(statement) && !statement.elseStatement, invalid);
+				const guard = ts.isBlock(statement.thenStatement) ? statement.thenStatement.statements : [statement.thenStatement];
+				const outcome = guard[0];
+				assert(guard.length === 1 && outcome && (ts.isThrowStatement(outcome) ||
+					(ts.isReturnStatement(outcome) && outcome.expression && ts.isArrayLiteralExpression(outcome.expression) &&
+						outcome.expression.elements.length === 0)), invalid);
+			}
+		}
+		// The original readiness guard calls the packaged model-catalog implementation.
+		// Leave the statement under the mutation guard, except for that known read-only invocation.
+		const named = (node: ts.Node | undefined, name: string) => node && ts.isIdentifier(node) && node.text === name;
+		const text = (node: ts.Node | undefined, value: string) => node && ts.isStringLiteral(node) && node.text === value;
+		const callTo = (node: ts.Node | undefined, name: string, arity: number): node is ts.CallExpression =>
+			!!node && ts.isCallExpression(node) && !node.questionDotToken && !!named(node.expression, name) && node.arguments.length === arity;
+		const readinessCalls: ts.CallExpression[] = [];
+		const findReadiness = (node: ts.Node) => {
+			if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression) &&
+				!node.expression.questionDotToken && node.expression.name.text === "standardTemplateReadinessV1" &&
+				callTo(node.expression.expression, "models", 0)) readinessCalls.push(node);
+			ts.forEachChild(node, findReadiness);
+		};
+		findReadiness(helper.body);
+		if (readinessCalls.length) {
+			assert(!helperLocals.has("models"), invalid);
+			const models = constants.get("models");
+			const require = constants.get("require");
+			const packageFile = constants.get("packageFile");
+			const imported = (name: string, path: string) => file.statements.some(statement => {
+				if (!ts.isImportDeclaration(statement) || !text(statement.moduleSpecifier, path)) return false;
+				const bindings = statement.importClause?.namedBindings;
+				return bindings && ts.isNamedImports(bindings) &&
+					bindings.elements.some(element => element.name.text === name && !element.propertyName);
+			});
+			assert(models && ts.isArrowFunction(models) && !models.parameters.length && callTo(models.body, "require", 1) &&
+				callTo(models.body.arguments[0], "packageFile", 1) && text(models.body.arguments[0].arguments[0], "model-catalog"), invalid);
+			assert(callTo(require, "createRequire", 1) && ts.isPropertyAccessExpression(require.arguments[0]!) &&
+				require.arguments[0]!.name.text === "url" && ts.isMetaProperty(require.arguments[0]!.expression) &&
+				require.arguments[0]!.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+				require.arguments[0]!.expression.name.text === "meta" && imported("createRequire", "node:module"), invalid);
+			assert(packageFile && ts.isArrowFunction(packageFile) && packageFile.parameters.length === 1 &&
+				named(packageFile.parameters[0]!.name, "name") && !packageFile.parameters[0]!.initializer &&
+				callTo(packageFile.body, "join", 3) && named(packageFile.body.arguments[1], "name") &&
+				text(packageFile.body.arguments[2], "dist/index.mjs") && imported("join", "node:path"), invalid);
+			const root = packageFile.body.arguments[0]!;
+			assert(ts.isBinaryExpression(root) && root.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+				text(root.right, "/app/node_modules/@agent-infra") && ts.isPropertyAccessExpression(root.left) &&
+				root.left.name.text === "AGENT_INFRA_WORKER_PACKAGE_ROOT" && ts.isPropertyAccessExpression(root.left.expression) &&
+				root.left.expression.name.text === "env" && named(root.left.expression.expression, "process"), invalid);
+			// The const loader returns the ES module namespace. Only the readiness call
+			// may receive a reference to the selected binding.
+			for (const readiness of readinessCalls) {
+				assert(readiness.arguments.length === 1 && ts.isObjectLiteralExpression(readiness.arguments[0]!), invalid);
+				verifiedCalls.add(readiness);
+			}
+		}
+		protectedNames.set("codexBinding", "value");
+		verifiedCalls.add(call);
+		verifiedReturns.add(getterReturn);
+		verifiedReturns.add(result);
+		locals = helperLocals;
+		listExpression = result.expression;
+	} else listExpression = initializer(bindingList);
+	const entries = resolve(listExpression, locals);
 	assert(ts.isArrayLiteralExpression(entries), invalid);
 	const digests = new Map<string, Set<string>>();
 	for (const element of entries.elements) {
-		const binding = resolve(element);
-		const template = property(binding, "templateId", true);
-		const digest = property(binding, "imageDigest", true);
+		const binding = resolve(element, locals);
+		const template = resolve(initializer(property(binding, "templateId", true)), locals);
+		const digest = resolve(initializer(property(binding, "imageDigest", true)), locals);
 		assert(ts.isStringLiteralLike(template) && ts.isStringLiteralLike(digest) && immutableDigest.test(digest.text), invalid);
 		const values = digests.get(template.text) ?? new Set<string>();
 		assert(!values.has(digest.text), invalid);
 		values.add(digest.text);
 		digests.set(template.text, values);
 	}
+	assertConfigurationBindingsReadOnly({
+		file, declarations, protectedNames, verifiedCalls, verifiedReturns, identityCalls, failureCode: invalid,
+		rootProperties: new Set([bindingsKey, "freeze", "keys"]),
+		// Decision references and profile comparisons consume fields without returning their objects.
+		isPrimitiveRead: node => ts.isTemplateExpression(node) ||
+			(ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) ||
+			(ts.isBinaryExpression(node) && [
+				ts.SyntaxKind.PlusToken,
+				ts.SyntaxKind.EqualsEqualsEqualsToken,
+				ts.SyntaxKind.ExclamationEqualsEqualsToken,
+			].includes(node.operatorToken.kind)),
+	});
 	return digests;
 }
 
