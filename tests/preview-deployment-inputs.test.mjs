@@ -233,46 +233,38 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 	assert.deepEqual(readFileSync(secretFile), saved);
 });
 
-test("the protected Registry resolver hashes the selected private lane and rejects a foreign prefix", async (t) => {
-	const { env, secretFile, commit, file } = publisher(t, "p2", "deploy");
+test("the protected Prepare resolver hashes the selected lane and rejects a foreign prefix", (t) => {
+	const { env, event, secretFile, commit, file } = publisher(t, "p2", "deploy");
 	const runner = {
 		...env,
-		GITHUB_EVENT_NAME: "workflow_run",
 		GITHUB_WORKFLOW_REF:
-			repository + "/.github/workflows/mirror-images.yml@refs/heads/main",
-		PUBLISH_RUN_ID: "53",
-		PUBLISH_ATTEMPT: "1",
-		GH_TOKEN: "fixture",
+			repository +
+			"/.github/workflows/prepare-preview-images.yml@refs/heads/main",
+		PREVIEW_SHA: "a".repeat(40),
 	};
-	const producer = {
-		id: 53,
-		run_attempt: 1,
-		status: "completed",
-		conclusion: "success",
-		head_branch: "main",
-		head_sha: "a".repeat(40),
-		path: ".github/workflows/prepare-preview-images.yml",
-		event: "workflow_dispatch",
-		display_title: "preview-images | p2",
-		repository: { full_name: repository },
-		head_repository: { full_name: repository },
-	};
-	const metadata = async (target) => {
-		assert.equal(
-			target,
-			"https://api.github.com/repos/" +
-				repository +
-				"/actions/runs/53/attempts/1",
-		);
-		return Response.json(producer);
-	};
+	writeFileSync(
+		event,
+		JSON.stringify({
+			inputs: { command: "deploy", slot: "p2", source_sha: runner.PREVIEW_SHA },
+		}),
+	);
+	assert.throws(
+		() =>
+			resolvePreviewRegistryTarget({ ...runner, PREVIEW_SHA: "b".repeat(40) }),
+		/PREVIEW_REGISTRY_ORIGIN_INVALID/,
+	);
+	assert.throws(
+		() => resolvePreviewRegistryTarget(env),
+		/PREVIEW_REGISTRY_ORIGIN_INVALID/,
+	);
 	const saved = readFileSync(secretFile);
 	commit();
-	const binding = await resolvePreviewRegistryTarget(runner, metadata);
+	const binding = resolvePreviewRegistryTarget(runner);
 	assert.deepEqual(binding, {
 		run: "42",
 		attempt: "2",
 		slot: "p2",
+		sourceSha: runner.PREVIEW_SHA,
 		prefixSha256: createHash("sha256")
 			.update("registry.example/project/agent-infra/preview/p2")
 			.digest("hex"),
@@ -292,8 +284,8 @@ test("the protected Registry resolver hashes the selected private lane and rejec
 			}),
 		);
 		commit();
-		await assert.rejects(
-			resolvePreviewRegistryTarget(runner, metadata),
+		assert.throws(
+			() => resolvePreviewRegistryTarget(runner),
 			/PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED/,
 		);
 		assert.throws(

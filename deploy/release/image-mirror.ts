@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, previewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
+import { previewArtifactReader } from "./preview-artifact.ts";
 
 // Copies standard images byte-for-byte from GHCR to the internal registry (workflow Spec §10.4).
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -22,7 +23,7 @@ const maximumReferences = 200;
 
 export type MirrorImage = { name: string; digest: string; source: string };
 export type MirrorPlan =
-	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; sourceSha?: string; images: MirrorImage[] }
+	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; sourceSha?: string; images: MirrorImage[] }
 	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] };
 export type MirrorResult = { name: string; digest: string; status: "copied" | "present" | "failed"; reason?: string; durationSeconds: number };
 export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; durationSeconds?: number; images: MirrorResult[] | [] };
@@ -113,7 +114,7 @@ function previewProducerAttempts(run: PreviewRun, api: GitHubApi) {
 		const jobs = previewAttemptJobs(run.id, attempt, api);
 		const seen = new Set<string>();
 		for (const job of jobs) {
-			if (job.name !== "plan" && !previewBuildJobs.has(job.name)) continue;
+			if (job.name !== "plan" && job.name !== "registry_target" && !previewBuildJobs.has(job.name)) continue;
 			assert(job.head_sha === run.head_sha &&
 				Number.isSafeInteger(job.id) && job.id > 0 && !seen.has(job.name), "MIRROR_PREVIEW_JOB_INVALID");
 			seen.add(job.name);
@@ -153,7 +154,10 @@ function previewProducerAttempts(run: PreviewRun, api: GitHubApi) {
 		assert(attempt >= planAttempt, "MIRROR_PREVIEW_JOB_INVALID");
 		return { name, attempt };
 	});
-	return { planAttempt, builds };
+	const registryAttempt = latest.has("registry_target") ? successfulAttempt("registry_target") : undefined;
+	assert(registryAttempt === undefined || (registryAttempt >= planAttempt && builds.every(build => build.attempt >= registryAttempt)),
+		"MIRROR_PREVIEW_JOB_INVALID");
+	return { planAttempt, registryAttempt, builds };
 }
 
 async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<typeof previewProducerAttempts>, artifactNames: Set<string>,
@@ -170,6 +174,18 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 	assert(source.previewSlot === undefined || source.previewSlot === source.slot, "MIRROR_PREVIEW_SOURCE_MISMATCH");
 	assert(source.browserDeclarationSha256 === undefined || (source.previewSlot === source.slot && typeof source.browserDeclarationSha256 === "string" &&
 		/^[a-f0-9]{64}$/u.test(source.browserDeclarationSha256)), "MIRROR_PREVIEW_SOURCE_MISMATCH");
+	let previewRegistryPrefixSha256: string | undefined;
+	const hasRegistryEvidence = [...artifactNames].some(name => name.startsWith("preview-registry-target-"));
+	if (producers.registryAttempt !== undefined) {
+		const proof = await producedReceipt(producers.registryAttempt, "preview-registry-target-", "preview-registry-target.json");
+		assert(source.previewSlot === source.slot && proof?.slot === source.previewSlot &&
+			proof.sourceSha === source.sourceSha && proof.run === String(run.id) &&
+			proof.attempt === String(producers.registryAttempt) && typeof proof.prefixSha256 === "string" &&
+			/^[a-f0-9]{64}$/u.test(proof.prefixSha256), "MIRROR_PREVIEW_TARGET_INVALID");
+		previewRegistryPrefixSha256 = proof.prefixSha256;
+	} else {
+		assert(!hasRegistryEvidence, "MIRROR_PREVIEW_TARGET_INVALID");
+	}
 	const images: MirrorImage[] = [];
 	for (const { name, attempt } of producers.builds) {
 		const row = await producedReceipt(attempt, `preview-${name}-${source.sourceSha}-`, "preview-image.json");
@@ -179,7 +195,8 @@ async function planFromPreviewArtifacts(run: PreviewRun, producers: ReturnType<t
 			"MIRROR_PREVIEW_IMAGE_MISMATCH");
 		images.push({ name, digest: row.digest, source: row.source });
 	}
-	return { schemaVersion: 1, status: "planned", sourceSha: source.sourceSha, ...(source.previewSlot ? { previewSlot: source.previewSlot } : {}), images };
+	return { schemaVersion: 1, status: "planned", sourceSha: source.sourceSha, ...(source.previewSlot ? { previewSlot: source.previewSlot } : {}),
+		...(previewRegistryPrefixSha256 ? { previewRegistryPrefixSha256 } : {}), images };
 }
 
 /** The comparison uses the admitted commit as base and the main branch tip as head. */
@@ -400,7 +417,13 @@ async function planCommand(output: string) {
 		const api: GitHubApi = (path, paginate) => JSON.parse(gh(["api", ...(paginate ? ["--paginate", "--slurp"] : []), `repos/${repository}/${path}`]));
 		const directory = await mkdtemp(join(tmpdir(), "image-mirror-"));
 		try {
+			const verified = previewArtifactReader(process.env, process.env.GH_TOKEN, directory);
 			plan = await planFromRun(id, attempt, api, async (name, file) => {
+				if (file === "preview-registry-target.json") {
+					const proof = verified.read(Number(id), name, file);
+					assert(proof, "MIRROR_PREVIEW_ARTIFACT_MISSING");
+					return proof;
+				}
 				gh(["run", "download", id, "--repo", repository, "--name", name, "--dir", join(directory, name)]);
 				const path = join(directory, name, file);
 				const stat = await lstat(path);
@@ -438,14 +461,21 @@ export function planFromAdmittedPreview(encoded: string, sourceSha: string, slot
 function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.ProcessEnv) {
 	const slot = plan.status === "planned" ? plan.previewSlot : undefined;
 	const encoded = env.PREVIEW_REGISTRY_BINDING;
-	if (!slot && !encoded) return;
+	const proof = plan.status === "planned" ? plan.previewRegistryPrefixSha256 : undefined;
+	if (!slot && !encoded && proof === undefined) return;
 	const error = "MIRROR_PREVIEW_TARGET_INVALID";
-	assert(isPreviewSlot(slot) && encoded && prefixPattern.test(prefix), error);
+	assert(isPreviewSlot(slot) && prefixPattern.test(prefix), error);
+	const expected = sha256(prefix + "/preview/" + slot).slice(7);
+	if (proof !== undefined) {
+		assert(!encoded && proof === expected, error);
+		return;
+	}
+	assert(encoded, error);
 	let binding;
 	try { binding = JSON.parse(encoded); } catch { throw new Error(error); }
 	assert(binding?.slot === slot && binding.run === env.GITHUB_RUN_ID && binding.attempt === env.GITHUB_RUN_ATTEMPT &&
 		/^[1-9]\d{0,15}$/u.test(binding.run) && /^[1-9]\d{0,8}$/u.test(binding.attempt) &&
-		binding.prefixSha256 === sha256(prefix + "/preview/" + slot).slice(7), error);
+		binding.prefixSha256 === expected, error);
 }
 
 async function copyCommand(plan: MirrorPlan, output: string) {
