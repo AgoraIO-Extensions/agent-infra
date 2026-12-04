@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import {
+	readPlatformAgentAdmissionV1,
 	renderedCodexAcsPlacementV1,
 	renderedWorkloadPlacementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
@@ -155,6 +156,70 @@ test("p1 generic chart with generated runtime inputs leaves Agent admission to t
 			spec.validations?.map(({ expression }) => expression),
 		),
 	);
+});
+
+test("p1 preflight rejects application-owned Agent admission objects", async (t) => {
+	const namespace = "agent-infra-preview-p1";
+	const name = `${namespace}-agent-workload-eci`;
+	const enabled = ["--set", "agentWorkloadScheduling.enabled=true"];
+	const result = render("--namespace", namespace, ...enabled);
+	assert.equal(result.status, 0, result.stderr);
+	const documents = parseAllDocuments(result.stdout)
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+	const [policy, binding] = documents.filter(
+		(doc) => doc.metadata?.name === name,
+	);
+	const application = documents.filter((doc) => doc.metadata?.name !== name);
+	const renamedBinding = structuredClone(binding);
+	renamedBinding.metadata.name = `${name}-extra`;
+	const kubectl = () =>
+		assert.fail("preflight must reject the render before any cluster read");
+	for (const [description, reserved] of [
+		["VAP only", [policy]],
+		["Binding only", [binding]],
+		["VAP and Binding", [policy, binding]],
+		["alternate Binding referencing the reserved VAP", [renamedBinding]],
+	]) {
+		await t.test(description, () => {
+			const manifest = [...application, ...reserved]
+				.map((doc) => stringify(doc))
+				.join("---\n");
+			assert.throws(
+				() => readPlatformAgentAdmissionV1(manifest, namespace, kubectl),
+				{
+					code: "AGENT_ADMISSION_UNPROVEN",
+				},
+			);
+		});
+	}
+});
+
+test("Agent admission preflight leaves production, p1 bootstrap, and p1 without placement on their existing paths", () => {
+	const p1 = "agent-infra-preview-p1";
+	const kubectl = () =>
+		assert.fail("no external Agent admission reads required");
+	for (const [namespace, ...values] of [
+		["agent-infra", "agentWorkloadScheduling.enabled=true"],
+		[
+			p1,
+			"agentWorkloadScheduling.enabled=true",
+			"bootstrap.databaseOnly=true",
+			"postgres.enabled=true",
+		],
+		[p1],
+	]) {
+		const result = render(
+			"--namespace",
+			namespace,
+			...values.flatMap((value) => ["--set", value]),
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			readPlatformAgentAdmissionV1(result.stdout, namespace, kubectl),
+			undefined,
+		);
+	}
 });
 
 test("the chart schema rejects unsupported placement values", () => {

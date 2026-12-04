@@ -486,11 +486,12 @@ export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubect
 	if (namespace !== previewPlatformNamespace) return undefined;
 	const name = namespace + "-agent-workload-eci";
 	const documents = renderedDocuments(renderedManifest);
+	// p1 reserves this pair for the platform even when the values overlay is missing.
 	if (documents.some((doc) =>
 		(doc.kind === "ValidatingAdmissionPolicy" && doc.metadata?.name === name) ||
 		(doc.kind === "ValidatingAdmissionPolicyBinding" &&
 			(doc.metadata?.name === name || doc.spec?.policyName === name))
-	)) return undefined;
+	)) fail("AGENT_ADMISSION_UNPROVEN");
 	const workers = documents.filter((doc) => doc.kind === "Deployment" &&
 		doc.spec?.template?.metadata?.labels?.["app.kubernetes.io/component"] === "platform-worker");
 	if (workers.length === 0) return undefined;
