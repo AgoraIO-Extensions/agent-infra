@@ -10,6 +10,7 @@ import { configurationMount } from "./configuration-source-preflight.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { assertTarget } from "./isolated-maintenance.ts";
+import { assemblyCreateGuard, assemblyCreateGuardName, assemblyWriter, assertAssemblyCreateGuard } from "./isolated-publication-admission.ts";
 import { matchesManagedResource, verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { renderedPolicy } from "./template-publication-deploy.ts";
 
@@ -664,9 +665,11 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 	};
 	const before = snapshot(supply, baseline);
 	const render = renderedHash(prepared.manifest);
-	const plan = hash(JSON.stringify([env.GITHUB_SHA, helmVersion, release, revision, baselineReleaseHash, hash(values), render, before, writes]));
+	const createGuard = { actor: assemblyWriter(env), namespaceUid: supply.settings.target.namespaceUid as string };
+	const plan = hash(JSON.stringify([env.GITHUB_SHA, helmVersion, release, revision, baselineReleaseHash, hash(values), render, before, writes, createGuard]));
 	const summary = { namespace, release, revision, appSource, originalCodex, runtimeDigest, helmVersion,
-		executorSource: env.GITHUB_SHA, publicationId: supply.binding.publicationId, publicationIds: {}, writes, plan };
+		executorSource: env.GITHUB_SHA!, publicationId: supply.binding.publicationId, publicationIds: {}, writes, createGuard, plan };
+	const createPolicy = assemblyCreateGuard({ ...summary, status: "planned" });
 	if (operation === "plan") {
 		console.log(JSON.stringify({ ...summary, status: "planned" }));
 		return;
@@ -678,6 +681,13 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 			if (response.status !== 0) return undefined;
 			try { return JSON.parse(response.stdout); } catch { return undefined; }
 		});
+		try {
+			assertAssemblyCreateGuard(createPolicy,
+				(kind) => get(kind, assemblyCreateGuardName, false),
+				(path, object) => kube(["create", "--raw", path, "-f", "-"], JSON.stringify(object)));
+		} catch {
+			requireAssembly(false, "CREATE_GUARD_UNVERIFIED");
+		}
 	}, () => {
 		checkAbsent();
 		const material = readSupply();

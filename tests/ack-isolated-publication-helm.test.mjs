@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import { decodeHelmRelease } from "../deploy/ack/copy-helm-history.ts";
+import { assemblyCreateGuard } from "../deploy/ack/isolated-publication-admission.ts";
 import * as assembly from "../deploy/ack/isolated-publication-assembly.ts";
 
 const namespace = "ack-community-m1-4405";
@@ -352,13 +353,14 @@ async function fixture(t) {
 	]);
 	const denied = new Set();
 	const reviewRequests = [];
+	const createProbes = [];
 	const reads = [];
 	const behavior = {};
 	const baselineReleaseHash = createHash("sha256")
 		.update(r29.data.release)
 		.digest("hex");
 	const server = createServer(async (request, response) => {
-		const { pathname } = new URL(request.url, "http://127.0.0.1");
+		const { pathname, searchParams } = new URL(request.url, "http://127.0.0.1");
 		const method = request.method;
 		if (method === "GET")
 			reads.push({ path: pathname, reviews: reviewRequests.length });
@@ -401,6 +403,31 @@ async function fixture(t) {
 				behavior.afterReview?.();
 				response.writeHead(201, { "Content-Type": "application/json" });
 				response.end(JSON.stringify({ ...query, status: { allowed } }));
+				return;
+			}
+			if (method === "POST" && searchParams.get("dryRun") === "All") {
+				const object = JSON.parse(bytes.toString());
+				createProbes.push({ pathname, object });
+				const denied =
+					!behavior.ignoreCreateGuard && object.metadata.name !== history(30);
+				response.writeHead(denied ? 403 : 201, {
+					"Content-Type": "application/json",
+				});
+				response.end(
+					JSON.stringify(
+						denied
+							? {
+									apiVersion: "v1",
+									kind: "Status",
+									status: "Failure",
+									reason: "Forbidden",
+									code: 403,
+									message:
+										"ValidatingAdmissionPolicy 'ack4405-publication-assembly-create' with binding 'ack4405-publication-assembly-create' denied request: ACK_4405_PUBLICATION_CREATE_OUTSIDE_APPROVED_PLAN",
+								}
+							: object,
+					),
+				);
 				return;
 			}
 			const historyRequest =
@@ -584,7 +611,7 @@ process.exitCode = result.status ?? 1;
 			await runAssemblyOperation(kubeconfig, {
 				GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main",
 				GITHUB_REF_PROTECTED: "true", GITHUB_WORKFLOW_REF: repo + "/.github/workflows/assemble-ack-4405-publication.yml@refs/heads/main",
-				GITHUB_SHA: "a".repeat(40), ACK_4405_PUBLICATION_COMMAND: operation, ACK_4405_PUBLICATION_PLAN: approved,
+				GITHUB_SHA: "a".repeat(40), GITHUB_REPOSITORY_OWNER_ID: "123", GITHUB_REPOSITORY_ID: "456", ACK_4405_PUBLICATION_COMMAND: operation, ACK_4405_PUBLICATION_PLAN: approved,
 			}, hash).catch(error => { console.error(error.message); process.exitCode = 1; });
 		`,
 					kubeconfig,
@@ -621,6 +648,7 @@ process.exitCode = result.status ?? 1;
 		live,
 		denied,
 		reviewRequests,
+		createProbes,
 		reads,
 		behavior,
 		directory,
@@ -1109,6 +1137,7 @@ function addFixtureSupply(client) {
 		cert,
 	]);
 	const installationId = "fixture-installation";
+	const namespaceUid = "11111111-2222-4333-8444-555555555555";
 	const install = (kind, name, data = {}, metadata = {}) => {
 		const object = {
 			apiVersion: "v1",
@@ -1131,7 +1160,10 @@ function addFixtureSupply(client) {
 		"Namespace",
 		namespace,
 		{},
-		{ labels: { "agent-infra.agora.io/bootstrap-id": installationId } },
+		{
+			uid: namespaceUid,
+			labels: { "agent-infra.agora.io/bootstrap-id": installationId },
+		},
 	);
 	install("PersistentVolumeClaim", "fixture-c1-pvc", {
 		status: { phase: "Bound" },
@@ -1146,7 +1178,7 @@ function addFixtureSupply(client) {
 				releaseSha256: baselineReleaseHash,
 				target: {
 					namespace,
-					namespaceUid: `${namespace}-uid`,
+					namespaceUid,
 					clusterUid: "kube-system-uid",
 					installationId,
 				},
@@ -1221,6 +1253,30 @@ test("the assembly entry reads real authorization reviews and rejects collisions
 	}
 	delete client.behavior.deny;
 
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
+		/CREATE_GUARD_UNVERIFIED/,
+	);
+	assert.deepEqual(client.writes, []);
+	const { items } = assemblyCreateGuard(receipt);
+	for (const item of items) {
+		Object.assign(item.metadata, {
+			uid: `${item.kind}-guard-uid`,
+			resourceVersion: "1",
+			generation: 1,
+		});
+		if (item.kind === "ValidatingAdmissionPolicy")
+			item.status = { observedGeneration: 1, typeChecking: {} };
+		client.live.set(objectPath(item), item);
+	}
+	client.behavior.ignoreCreateGuard = true;
+	await assert.rejects(
+		client.startOperation("apply", receipt.plan),
+		/CREATE_GUARD_UNVERIFIED/,
+	);
+	assert.deepEqual(client.writes, []);
+	delete client.behavior.ignoreCreateGuard;
+
 	const pending = receipt.writes.find(
 		({ verb, purpose }) => verb === "create" && purpose === "assembly",
 	);
@@ -1237,6 +1293,13 @@ test("the assembly entry reads real authorization reviews and rejects collisions
 		/CREATE_TARGET_NOT_CONFIRMED_ABSENT/,
 	);
 	assert.deepEqual(client.writes, []);
+	assert.ok(
+		client.createProbes.some(
+			({ object }) =>
+				object.metadata.name === history(30) &&
+				object.metadata.labels.status === "pending-upgrade",
+		),
+	);
 	client.live.delete(occupied);
 
 	client.behavior.afterReview = () => {

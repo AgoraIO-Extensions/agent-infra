@@ -58,14 +58,46 @@ SelfSubjectAccessReview。该 API 返回授权判定，调用本身不持久化�
 | 集群 | `PATCH` MutatingAdmissionPolicy 与 MutatingAdmissionPolicyBinding `ack-community-m1-4405-session-eci` | 只重申已有 `meta.helm.sh/release-name` 和 `meta.helm.sh/release-namespace` 注解。 |
 | 集群 | `PATCH` ValidatingAdmissionPolicy `ack-community-m1-4405-agent-workload-eci` | `spec.matchConstraints.resourceRules` 的原数组。规则匹配范围、校验表达式和绑定保持。 |
 
-对具名写使用 `resourceNames`，不授权其他 StatefulSet、admission 对象或其他 namespace。
-Kubernetes RBAC 用集合授权 `POST` 和 Helm history `LIST`，无法按请求体名字或标签限制。
-对这些请求仅在原 namespace 授予相应集合权限，由现有准入边界把新增对象限制到批准
-回执的五个配置/Service 对象和原 v30。三个集群 `PATCH` 和 PostgreSQL `PATCH` 的字段、
-原对象 UID 及不变语义由计划和读回绑定；RBAC 按对象授权，字段约束由部署保护和准入执行。
-窗口内禁止删除或替换原对象、改变原准入行为/存储语义，以及 RBAC、PVC、数据库、业务
-会话、Pod exec 或 port-forward 写权限。发布者只读核对原 C1 停止态和具名 PVC，窗口完成
-后撤回 Helm 写权限。
+对具名写分别授予表中的 verb、API group、resource 和 `resourceNames`。原 namespace
+的集合 `CREATE` 只授予 Secret、ConfigMap、Service。Helm Secret `LIST` 是原 namespace
+的集合读取，Helm 在客户端指定 release 标签。RBAC 和准入均不按该标签过滤读取结果。
+历史保留依赖具名 `UPDATE` 仅限 v29/v30、`DELETE` 仅限两个原配置 Secret，以及 Helm
+`--history-max 0`。
+
+三个集群 `PATCH` 和 PostgreSQL `PATCH` 由受保护的 main、具名 RBAC、精确字段和渲染、
+原对象 UID、前后读回共同限定。RBAC 不限制请求字段；写前读回与 Helm 写不是 API 原子
+条件。Kubernetes 动态准入策略豁免 admission 配置对象，本入口对它们保留具名授权。
+窗口禁止 RBAC、PVC、数据库、业务会话、Pod exec、port-forward 写权限和其他 namespace 的
+写权限。原 C1 停止态和具名 PVC 由发布者只读核对。
+
+### 集合 CREATE 的短时准入
+
+原发布者先在 `ack-4405-publication-assembly` 的受保护 `main` 运行 `plan`，取本次批准的
+原始计划 JSON。`createGuard.actor` 是按 GitHub repository owner ID、repository ID 和
+固定 Environment 组成的 Kubernetes OIDC 用户名，开窗时核对它与该 Environment 的实际
+身份及专用 RoleBinding 主体一致。`createGuard.namespaceUid` 必须是原 namespace 的 UID。
+
+原发布者在计划对应的完整 executor commit 从已合入源码生成两个同名对象
+`ack4405-publication-assembly-create`，分别为 `ValidatingAdmissionPolicy` 和
+`ValidatingAdmissionPolicyBinding`。源、批准指纹、允许名称、身份和 namespace UID 直接
+写入策略，无额外参数对象。生成文件只含计划的非秘密字段。
+
+```bash
+node deploy/ack/isolated-publication-admission.ts \
+  "$ACK_4405_PLAN_JSON" "$ACK_4405_APPROVED_PLAN" > "$ACK_4405_GUARD_JSON"
+kubectl --kubeconfig "$ACK_4405_ADMIN_KUBECONFIG" create -f "$ACK_4405_GUARD_JSON"
+```
+
+短时写权限生效前，原发布者回读两个对象，核对名称、计划/source 注解、当前 spec、
+`Deny` 绑定，以及策略 `status.observedGeneration` 与 `metadata.generation` 相等且
+`status.typeChecking` 已出现、无表达式警告。执行主体仅有这两个具名准入对象的 `get` 权限，
+由原发布者持有创建及收口权限。
+
+开通专用最小授权后，批准入口会在任何 Helm 写之前用真实 OIDC 身份读回同一规则和绑定，
+分别发送 Secret、ConfigMap、Service 的越界 `dryRun=All` 合成请求，并验证错误确实来自该
+Policy/Binding。它还对具名 r30 的合成 `pending-upgrade` 历史元数据做一次允许的
+`dryRun=All`，确认规则可接受批准目标。API dry-run 不持久化探针对象。规则缺失、错误、不
+生效或无法核验时，实际 Helm 写保持关闭。窗口收口先撤回专用写权限，再撤去本次具名规则和绑定。
 
 ```bash
 gh workflow run assemble-ack-4405-publication.yml --ref main -f command=plan
@@ -83,7 +115,8 @@ Helm 3.18.5 对未注册类型重申目标的 release 注解，对原生类型�
 正式命令保留 TLS 和 OpenAPI 校验。
 
 指纹绑定完整 executor commit、Helm 版本、固定目标/安装身份、原 release、所有具名写、
-渲染结果、私有供给和原清单对象的 UID 与资源版本，以及原历史和 PVC。批准后从同一源
+CREATE 准入身份和 namespace UID、渲染结果、私有供给和原清单对象的 UID 与资源版本，
+以及原历史和 PVC。批准后从同一源
 执行 apply。授权查询通过后，按原身份重新读取私有供给、历史和原清单对象，再复核
 指纹。新建目标必须明确返回 NotFound。任一未授权、未确认的权限、对象碰撞或漂移在
 启动真实 Helm 写之前拒绝。实际写入仍由
