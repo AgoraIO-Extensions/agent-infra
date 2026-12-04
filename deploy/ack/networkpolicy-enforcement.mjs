@@ -1768,16 +1768,22 @@ async function readCodexRecoveryTransition(namespace, renderedManifest, kubectl)
 			image: candidate.binding.imageReference, liveTrialImage: candidate.binding.activeImage,
 			workerImage, workerPublication, renderedManifest, liveApi: get("deployment", "agent-infra-api"), get,
 		});
-		await runRecoveryCatalogPhase({
-			phase: "check", run: (args, input) => {
-				if (input !== undefined)
-					return execFileSync("kubectl", args, { input, encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "pipe"] });
-				return kubectl(args);
-			},
-			manifest: renderedManifest, candidateSource: target.sourceCommit,
-			operation: files.ACK_4405_CANDIDATE_OPERATION, publicationFile: files.ACK_4405_RECOVERY_CATALOG_FILE,
-			targetFile: files.ACK_TRUSTED_TRIAL_TARGET_FILE, templateImages: files.ACK_TEMPLATE_IMAGE_MANIFEST,
-		});
+		try {
+			await runRecoveryCatalogPhase({
+				phase: "check", run: (args, input) => {
+					if (input !== undefined)
+						return execFileSync("kubectl", args, { input, encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "pipe"] });
+					return kubectl(args);
+				},
+				manifest: renderedManifest, candidateSource: target.sourceCommit,
+				operation: files.ACK_4405_CANDIDATE_OPERATION, publicationFile: files.ACK_4405_RECOVERY_CATALOG_FILE,
+				targetFile: files.ACK_TRUSTED_TRIAL_TARGET_FILE, templateImages: files.ACK_TEMPLATE_IMAGE_MANIFEST,
+			});
+		} catch (error) {
+			if (error?.message === "RUNTIME_INPUT_RECOVERY_CATALOG_CHANNEL_UNAVAILABLE") fail("CODEX_TRIAL_CATALOG_CHANNEL_UNAVAILABLE");
+			if (error?.message === "RUNTIME_INPUT_RECOVERY_CATALOG_NOT_PREPARED") fail("CODEX_TRIAL_CATALOG_NOT_PREPARED");
+			throw error;
+		}
 		candidate.assertCurrent();
 		return checked;
 	} finally {
