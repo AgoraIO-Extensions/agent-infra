@@ -41,6 +41,24 @@ export function acceptanceAgentBinding({
 	return { agentId, idempotencyKey };
 }
 
+export function requireAcceptanceAgentBody(
+	templateId: TemplateId,
+	value: unknown,
+	invalid = "TASK_ACCEPTANCE_PROVISION_INPUT_INVALID",
+) {
+	const body = value as {
+		schemaVersion?: number;
+		source?: { kind?: string; templateId?: string };
+	};
+	if (
+		body?.schemaVersion !== 3 ||
+		body.source?.kind !== "standard" ||
+		body.source.templateId !== templateId
+	)
+		throw new Error(invalid);
+	return body;
+}
+
 /** Provision only the deployment-selected acceptance Agents. Rechecks call readback only. */
 export async function provisionAcceptanceAgents({
 	inputFile,
@@ -64,16 +82,7 @@ export async function provisionAcceptanceAgents({
 
 	const token = application?.credential ?? credential;
 	const requests = selected.map((templateId) => {
-		const body = structuredClone(bodies[templateId]) as {
-			schemaVersion?: number;
-			source?: { kind?: string; templateId?: string };
-		};
-		if (
-			body?.schemaVersion !== 3 ||
-			body.source?.kind !== "standard" ||
-			body.source.templateId !== templateId
-		)
-			throw new Error("TASK_ACCEPTANCE_PROVISION_INPUT_INVALID");
+		const body = requireAcceptanceAgentBody(templateId, structuredClone(bodies[templateId]));
 		const binding = acceptanceAgentBinding({
 			templateId,
 			principalId: application?.id ?? ownerId,
