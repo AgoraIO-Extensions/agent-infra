@@ -342,7 +342,7 @@ function assertRepairBase(inputs: Inputs, state: ReturnType<typeof readInstallat
 async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceServices, report: Reporter) {
 	assertMaintenanceSource(env);
 	const selected = env.ACK_4405_COMMAND ?? "";
-	requireValue(["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"].includes(selected), "COMMAND_INVALID");
+	requireValue(["status", "repair-runtime-host", "qualify-codex", "qualify-codex-recovery", "plan-codex-recovery", "adopt-codex-recovery", "codex-recovery-status"].includes(selected), "COMMAND_INVALID");
 	requireValue(/^[\w.:-]{1,128}$/u.test(env.KUBERNETES_OIDC_AUDIENCE ?? "") && caExists(ca) && env.RUNNER_TEMP, "EXECUTOR_CONFIGURATION");
 	const directory = mkdtempSync(join(env.RUNNER_TEMP, "ack-4405-"));
 	const privateFile = (name: string, contents: string | Buffer) => {
@@ -467,7 +467,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		} catch {
 			throw new MaintenanceError("ACK_4405_TRIAL_SCOPE_REJECTED");
 		}
-		const adopting = selected === "adopt-codex-recovery";
+		const adopting = selected === "plan-codex-recovery" || selected === "adopt-codex-recovery";
 		const candidate = recovery || adopting
 			? (await officialPublication(recoveryPublication, mkdtempSync(join(directory, "recovery-publication-")), run)).get("agent-runtime-codex")
 			: initial.codexImage;
@@ -483,13 +483,18 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
 				const result = await recoverOriginalCodex({
+					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
 					request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
 					previous: readRelease(30), get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
-					helm: (dryRun, values) => JSON.parse(run("helm", [
+					helm: (dryRun, values, expectedHash) => JSON.parse(run("helm", [
 						"upgrade", release, join(root, "deploy/ack/chart"), "--namespace", namespace, "--kubeconfig", kubeconfig,
 						"--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json",
-						...(dryRun ? ["--dry-run=server"] : ["--wait", "--timeout", "10m"]),
+						...(dryRun ? ["--dry-run=server"] : [
+							"--wait", "--timeout", "10m", "--post-renderer", process.execPath,
+							"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),
+							"--post-renderer-args", "assert-rendered", "--post-renderer-args", expectedHash!,
+						]),
 					], { input: values, timeout: dryRun ? 90_000 : 630_000 })),
 					verifyTransition: (renderedManifest, image) => {
 						assertCodexTrialNetworkScope({

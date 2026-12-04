@@ -713,6 +713,7 @@ test("keeps isolated maintenance on protected main and the original 4405 queue",
     workflow => { workflow.jobs.maintain.steps.push({ run: "env" }); },
     workflow => { workflow.on.workflow_dispatch.inputs.namespace = { type: "string" }; },
     workflow => { workflow.on.workflow_dispatch.inputs.command.options.push("adopt-any-target"); },
+    workflow => { workflow.on.workflow_dispatch.inputs.command.options = workflow.on.workflow_dispatch.inputs.command.options.filter(command => command !== "plan-codex-recovery"); },
     workflow => { workflow.concurrency.group = "deploy-production"; },
   ]) {
     const workflows = await actualWorkflows();

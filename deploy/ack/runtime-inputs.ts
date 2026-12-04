@@ -611,7 +611,7 @@ async function recoveryCapacityEvidence(capacityFile: string, bytes: Buffer, app
 
 // A successor plan targets mounted immutable configuration Secrets. It adopts and validates the same final
 // bytes as apply, but writes no Secret or Deployment; the Helm-owned publisher must create new Secrets and rebind.
-export type PublicationOptions = { successor?: boolean; recoverySuccessorReadback?: boolean };
+export type PublicationOptions = { successor?: boolean; recoverySuccessorReadback?: boolean; recoveryPlannedValidation?: Buffer; recoveryValidationRef?: string };
 
 export async function publishRuntimeInputs(files: RuntimeInputFiles, rendered: string, sourceSha: string, kubectl: Kubectl, apply = false, timeout = "300s", options: PublicationOptions = {}) {
 	const progress: PublicationProgress = { phase: "preflight", mutationStatus: "not-applied" };
@@ -619,12 +619,13 @@ export async function publishRuntimeInputs(files: RuntimeInputFiles, rendered: s
 	try {
 		assert(!apply || files.login, "RUNTIME_INPUT_LOGIN_REQUIRED");
 		assert(!apply || !options.successor, "RUNTIME_INPUTS_INVALID");
-		assert(!options.recoverySuccessorReadback || (options.successor && files.recoveryOperation), "RUNTIME_INPUTS_INVALID");
+		assert(!(options.recoverySuccessorReadback || options.recoveryPlannedValidation || options.recoveryValidationRef) ||
+			(options.successor && files.recoveryOperation), "RUNTIME_INPUTS_INVALID");
 		assert(!(files.codexTrial && files.externalServiceTrial), "RUNTIME_INPUT_TRIAL_TARGET_INVALID");
 		// Both isolated scopes use the same Codex-only gates, with distinct fixed targets.
 		const scoped = files.externalServiceTrial ? { ...files, codexTrial: true } : files;
 		if (files.recoveryOperation) recoveryDirectory = await mkdtemp(join(tmpdir(), "ack-4405-adoption-"));
-		const result = await publishRuntimeInputsWithProgress(scoped, rendered, sourceSha, kubectl, apply, timeout, progress, options.successor === true, recoveryDirectory, options.recoverySuccessorReadback === true);
+		const result = await publishRuntimeInputsWithProgress(scoped, rendered, sourceSha, kubectl, apply, timeout, progress, options.successor === true, recoveryDirectory, options);
 		return { ...result, mutationStatus: progress.mutationStatus };
 	} catch (error) {
 		throw new RuntimeInputPublicationError(error, progress);
@@ -633,7 +634,8 @@ export async function publishRuntimeInputs(files: RuntimeInputFiles, rendered: s
 	}
 }
 
-async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, rendered: string, sourceSha: string, kubectl: Kubectl, apply: boolean, timeout: string, progress: PublicationProgress, successor = false, recoveryDirectory?: string, recoveryReadback = false) {
+async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, rendered: string, sourceSha: string, kubectl: Kubectl, apply: boolean, timeout: string, progress: PublicationProgress, successor = false, recoveryDirectory?: string, options: PublicationOptions = {}) {
+	const recoveryReadback = options.recoverySuccessorReadback === true;
 	// Operator-provided authority, independent of the bootstrap and measurement files.
 	const trusted = files.codexTrial && files.trustedTrialTarget
 		? templateValidationContextV1Schema.parse(await privateJson(files.trustedTrialTarget)) : undefined;
@@ -829,7 +831,11 @@ async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, render
 		assert(!attemptInsideGit, "RUNTIME_INPUT_FILE_INSIDE_WORKTREE");
 		let frozen: any;
 		if (!fullyAdopted) {
-			try { frozen = await privateJson(attemptFile); }
+			try {
+				frozen = options.recoveryPlannedValidation
+					? { schemaVersion: 1, kind: "template-adoption-attempt", records: [{ templateId: "codex", bytes: options.recoveryPlannedValidation.toString("base64") }] }
+					: await privateJson(attemptFile);
+			}
 			catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 			if (frozen) assert(frozen.schemaVersion === 1 && frozen.kind === "template-adoption-attempt" && Array.isArray(frozen.records) && frozen.records.length === adoptionInputs.length, "RUNTIME_INPUT_TEMPLATE_VALIDATION_FAILED");
 		}
@@ -898,7 +904,7 @@ async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, render
 				profile.resourceProfileRef === plan.capacity.resourceProfileRef && profile.resourceConfigurationHash === plan.resourceConfigurationHash);
 			assert.equal(activeProfiles.length, 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 			const expected = { record, profile: activeProfiles[0], profiles: plan.profiles,
-				...(recoveryReadback && { recordSha256: hash(recordBytes) }),
+				...(recoveryReadback && { recordSha256: hash(recordBytes), validationRef: options.recoveryValidationRef }),
 				retainedPairs: plan.retained.map(({ templateId, imageDigest }) => ({ templateId, imageDigest })),
 				bindingOnly, acsRepository: plan.acsRepository, acsPlacement: plan.acs, externalServiceTrial: files.externalServiceTrial === true };
 			const probe = await readFile(new URL("./trial-consumer-readback.mjs", import.meta.url), "utf8");

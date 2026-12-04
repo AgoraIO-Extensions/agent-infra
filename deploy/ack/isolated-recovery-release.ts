@@ -75,9 +75,11 @@ export async function runRecoveryCatalogPhase({
 	const publication: PublicationPlanItem = {
 		templateId: "codex", publicationId: approval.publicationId, imageDigest: image.digest,
 		catalogRevision: approval.catalogRevision, deploymentRef: target.installationId, origin: policy.origin,
-		change: true, expectedPreviousPublicationId: approval.previousPublicationId,
+		validationRef: approval.validationRef,
+		change: true, expectedPreviousPublicationId: approval.previousPublicationId ?? (approval.validationRef ? null : undefined),
 	};
 	assert(typeof publication.catalogRevision === "string" && publication.catalogRevision.length > 0);
+	if (publication.validationRef !== undefined) assert(/^template-[a-f0-9]{64}$/u.test(publication.validationRef));
 	const privateDirectory = phase === "status" ? undefined : await mkdtemp(join(tmpdir(), "ack-4405-catalog-"));
 	try {
 		if (privateDirectory) {

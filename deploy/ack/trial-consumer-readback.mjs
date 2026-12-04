@@ -9,6 +9,37 @@ const [component, raw] = process.argv.slice(2);
 const expected = JSON.parse(raw);
 const context = expected.record.adoption.target;
 const candidate = expected.record.candidate;
+// Match readTemplateReadiness in the fixed original Platform API.
+function apiValidationRef(template, validationRevision) {
+	const registration = {
+		templateId: template.templateId,
+		imageDigest: template.imageDigest,
+		modelBinding: template.modelBinding,
+		configurationRevision: template.configurationRevision,
+	};
+	return `template-${createHash("sha256").update(JSON.stringify({ registration, validation: validationRevision })).digest("hex")}`;
+}
+
+if (component === "candidate-reference") {
+	// Calculate with the original API image and its currently mounted model binding.
+	const { apiInput } = await import(process.env.PLATFORM_API_CONFIGURATION_MODULE);
+	const templates = apiInput.templates.filter(template => template.templateId === "codex");
+	assert(templates.length === 1 && candidate.templateId === "codex");
+	const [current] = templates;
+	assert(current.imageDigest === expected.previousDigest && current.modelBinding?.imageDigest === expected.previousDigest);
+	const proposed = {
+		templateId: candidate.templateId, imageDigest: candidate.imageDigest,
+		modelBinding: { ...current.modelBinding, imageDigest: candidate.imageDigest },
+		configurationRevision: candidate.configurationRevision,
+	};
+	const readiness = standardTemplateReadinessV1({
+		...proposed, binding: proposed.modelBinding, validationContext: context,
+		validation: expected.record, now: Date.now(),
+	});
+	assert.equal(readiness.state, "ready");
+	process.stdout.write(apiValidationRef(proposed, readiness.revision));
+	process.exit(0);
+}
 async function assertMountedRecord() {
 	if (expected.recordSha256)
 		assert.equal(createHash("sha256").update(await readFile(expected.recordFile)).digest("hex"), expected.recordSha256);
@@ -75,11 +106,13 @@ if (component === "api") {
 	const validation = await template.loadValidation(AbortSignal.timeout(10000));
 	assert.deepEqual(validation, expected.record);
 	assert.deepEqual(template.validationContext, context);
-	assert.equal(standardTemplateReadinessV1({
+	const readiness = standardTemplateReadinessV1({
 		templateId: template.templateId, imageDigest: template.imageDigest,
 		binding: template.modelBinding, configurationRevision: template.configurationRevision,
 		validation, validationContext: template.validationContext, now: Date.now(),
-	}).state, "ready");
+	});
+	assert.equal(readiness.state, "ready");
+	if (expected.validationRef) assert.equal(apiValidationRef(template, readiness.revision), expected.validationRef);
 	await assertMountedRecord();
 	process.stdout.write("verified");
 } else {
