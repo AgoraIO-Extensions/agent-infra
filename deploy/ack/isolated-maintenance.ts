@@ -51,6 +51,7 @@ type Inputs = {
 	workerConfiguration: { name: string; sha256: string };
 	repair: {
 		revision: number;
+		helmHistoryRetained?: boolean;
 		releaseSha256: string;
 		previousDigest: string;
 		runtimeHostDigest: string;
@@ -121,7 +122,7 @@ function parseInputs(bytes: Buffer): Inputs {
 		validPublication(value.app) && validPublication(value.codex) &&
 		/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/u.test(value.workerConfiguration?.name) &&
 		digestPattern.test(value.workerConfiguration?.sha256) &&
-		Number.isSafeInteger(value.repair?.revision) && value.repair.revision > 0 &&
+		Number.isSafeInteger(value.repair?.revision) && value.repair.revision > 0 && value.repair.revision < Number.MAX_SAFE_INTEGER &&
 		[value.repair?.releaseSha256, value.repair?.previousDigest, value.repair?.runtimeHostDigest].every((v) => digestPattern.test(v)) &&
 		value.repair.previousDigest !== value.repair.runtimeHostDigest, "INPUT_INVALID");
 	return value;
@@ -244,6 +245,24 @@ function readStoredRevision(get: ReadKubernetes, revision: number) {
 	return { secret, record, status, digest: sha256(encoded) };
 }
 
+type HelmSuccessorState = "present" | "not-found" | "unavailable";
+
+function readHelmSuccessor(kube: (args: string[]) => string, revision: number): HelmSuccessorState {
+	const name = historyName(revision + 1);
+	try {
+		return kube(["get", "secret", name, "-o", "name"]).trim() === `secret/${name}`
+			? "present"
+			: "unavailable";
+	} catch (cause) {
+		const error = cause as { status?: number; stderr?: string } | null;
+		// Only the API's NotFound for this exact object authorizes a write.
+		if (error?.status === 1 && typeof error.stderr === "string" &&
+			error.stderr.trim() === `Error from server (NotFound): secrets "${name}" not found`)
+			return "not-found";
+		return "unavailable";
+	}
+}
+
 function readInstallation(inputs: Inputs, get: ReadKubernetes, app: Map<string, Image>, codex: Map<string, Image>) {
 	const cluster = get("namespace", "kube-system");
 	const installed = get("namespace", namespace);
@@ -284,7 +303,7 @@ function secretBytes(secret: RecordValue, key: string) {
 	return Buffer.from(value, "base64");
 }
 
-function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string, input: Inputs, state: ReturnType<typeof readInstallation>, qualification?: { modelOperationCount: number; durationMs: number }) {
+function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string, input: Inputs, state: ReturnType<typeof readInstallation>, successorState: HelmSuccessorState, qualification?: { modelOperationCount: number; durationMs: number }) {
 	const replicas = state.liveWorker.spec.replicas ?? 1;
 	const status = state.liveWorker.status;
 	const generation = state.liveWorker.metadata.generation;
@@ -296,6 +315,7 @@ function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string,
 		appSource: input.app.source, codexSource: input.codex.source, codexDigest: state.codexImage.digest,
 		workerImage: state.workerImage, workerPublication: state.workerPublication,
 		boundRevision: state.boundRevision, boundReleaseStatus: state.boundReleaseStatus,
+		successorRevision: state.boundRevision + 1, successorState,
 		latestRevision: null, latestReleaseStatus: "unknown",
 		releaseSha256: state.releaseSha256, runtimeHostDigest: state.runtimeDigest,
 		liveRuntimeHostDigest: state.liveRuntimeDigest, liveDiffersFromHelm: state.liveRuntimeDigest !== state.runtimeDigest,
@@ -349,12 +369,22 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 				isDeepStrictEqual(resourceStamp(get("secret", inputSecret)), resourceStamp(secret)), "RESOURCE_CHANGED");
 			return observed;
 		};
+		const observeSuccessor = (state: ReturnType<typeof readInstallation>) =>
+			inputs.repair.helmHistoryRetained === true && state.releaseSha256 === inputs.repair.releaseSha256
+				? readHelmSuccessor(kube, state.boundRevision)
+				: "unavailable";
+		const assertSuccessorNotFound = (state: ReturnType<typeof readInstallation>) => {
+			const successor = observeSuccessor(state);
+			requireValue(successor !== "present", "HELM_SUCCESSOR_PRESENT");
+			requireValue(successor === "not-found", "HELM_SUCCESSOR_UNAVAILABLE");
+		};
 		if (selected === "status") {
-			safeReceipt(report, env, selected, inputs, initial);
+			safeReceipt(report, env, selected, inputs, initial, observeSuccessor(initial));
 			return;
 		}
 		if (selected === "repair-runtime-host") {
 			assertRepairBase(inputs, initial);
+			assertSuccessorNotFound(initial);
 			const { previousDigest, runtimeHostDigest } = inputs.repair;
 			if (initial.liveRuntimeDigest === previousDigest) {
 				const patchFile = privateFile("runtime-host-patch.json", JSON.stringify(
@@ -371,19 +401,20 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					}
 				};
 				assertOnlyWorkerDigestChanged(initial.liveWorker, patch(true), runtimeHostDigest);
-				assertCurrent(initial);
+				assertSuccessorNotFound(assertCurrent(initial));
 				assertOnlyWorkerDigestChanged(initial.liveWorker, patch(false), runtimeHostDigest);
 			}
 			kube(["rollout", "status", `deployment/${workerName}`, "--timeout=10m"], 620_000);
 			const result = read();
 			assertRepairBase(inputs, result);
 			assertOnlyWorkerDigestChanged(initial.liveWorker, result.liveWorker, runtimeHostDigest, true);
-			safeReceipt(report, env, selected, inputs, result);
+			safeReceipt(report, env, selected, inputs, result, observeSuccessor(result));
 			return;
 		}
 		requireValue(initial.boundReleaseStatus === "deployed" && initial.releaseSha256 === inputs.repair.releaseSha256 &&
 			initial.liveRuntimeDigest === inputs.repair.runtimeHostDigest, "RUNTIME_REPAIR_REQUIRED");
 		if (initial.runtimeDigest !== initial.liveRuntimeDigest) assertRepairBase(inputs, initial);
+		assertSuccessorNotFound(initial);
 		const { assertCodexTrialNetworkScope, assertCodexTrialNetworkConfiguration, deriveNetworkPolicyDeploymentConfigV1 } =
 			await import("./networkpolicy-enforcement.mjs");
 		const networkFiles = Object.fromEntries(
@@ -434,7 +465,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile }, initial.manifest);
 		requireValue(job, "QUALIFICATION_INPUT");
 
-		assertCurrent(initial);
+		assertSuccessorNotFound(assertCurrent(initial));
 		run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job, "--codex-trial"], {
 			// The template tool owns readiness, measurement and cleanup deadlines.
 			timeout: 0,
@@ -452,7 +483,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			Number.isSafeInteger(measurement.modelOperationCount) && measurement.modelOperationCount > 0 &&
 			Number.isSafeInteger(measurement.completedAt) && Number.isSafeInteger(measurement.submittedAt) &&
 			measurement.completedAt >= measurement.submittedAt, "QUALIFICATION_READBACK");
-		safeReceipt(report, env, selected, inputs, result, {
+		safeReceipt(report, env, selected, inputs, result, observeSuccessor(result), {
 			modelOperationCount: measurement.modelOperationCount, durationMs: measurement.completedAt - measurement.submittedAt,
 		});
 	} finally {

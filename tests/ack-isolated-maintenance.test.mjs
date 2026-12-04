@@ -191,6 +191,7 @@ const release = "ack4519-d215";
 const configSecret = "worker-config";
 const privateMarker = "synthetic-private-marker";
 const digestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
+const successorSecret = `sh.helm.release.v1.${release}.v30`;
 const deploymentRevision = "deployment.kubernetes.io/revision";
 const exchangeEgress = "PLATFORM_WORKER_FILE_EXCHANGE_EGRESS";
 
@@ -200,6 +201,10 @@ function maintenanceFixture(
 		action = "repair-runtime-host",
 		publishedSource = source,
 		boundStatus = "deployed",
+		helmHistoryRetained = true,
+		successor = "not-found",
+		successorAfterDryRun,
+		successorAfterFirstRead,
 		staleFingerprint = false,
 		apiPilotDrift,
 		qualificationWaitSeconds,
@@ -359,6 +364,7 @@ function maintenanceFixture(
 		},
 		repair: {
 			revision: 29,
+			...(helmHistoryRetained === null ? {} : { helmHistoryRetained }),
 			releaseSha256: staleFingerprint ? codeDigest : hash(encoded),
 			previousDigest: oldDigest,
 			runtimeHostDigest: newDigest,
@@ -418,6 +424,7 @@ function maintenanceFixture(
 	const patches = [];
 	const secretReads = [];
 	const qualificationRuns = [];
+	let dryRunCompleted = false;
 	const run = (file, args, options) => {
 		if (file === process.execPath) {
 			assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
@@ -487,6 +494,7 @@ function maintenanceFixture(
 				live.set(name, response);
 				writes.push({ kind, name, patch: operations });
 			}
+			if (dry) dryRunCompleted = true;
 			return JSON.stringify(response);
 		}
 		assert.equal(verb, "get");
@@ -523,6 +531,28 @@ function maintenanceFixture(
 			return JSON.stringify({ items: [] });
 		assert.equal(kind, "secret");
 		secretReads.push(name);
+		if (name === successorSecret) {
+			assert.equal(args[args.indexOf("-o") + 1], "name");
+			let observed = successor;
+			if (dryRunCompleted && successorAfterDryRun)
+				observed = successorAfterDryRun;
+			if (
+				successorAfterFirstRead &&
+				secretReads.filter((read) => read === name).length > 1
+			)
+				observed = successorAfterFirstRead;
+			if (["pending-upgrade", "failed", "deployed"].includes(observed))
+				return `secret/${name}\n`;
+			if (observed === "empty") return "";
+			const stderr =
+				observed === "forbidden"
+					? `Error from server (Forbidden): secrets "${name}" is forbidden\n`
+					: `Error from server (NotFound): secrets "${observed === "not-found" ? name : name + "-other"}" not found\n`;
+			throw Object.assign(new Error("kubectl get failed"), {
+				status: 1,
+				stderr,
+			});
+		}
 		if (childError)
 			throw Object.assign(new Error(privateMarker), {
 				stdout: privateMarker,
@@ -664,6 +694,7 @@ test("the repair writes a guarded Worker digest patch and reports the original H
 	assert.equal(receipt.runtimeHostDigest, oldDigest);
 	assert.equal(receipt.liveRuntimeHostDigest, newDigest);
 	assert.equal(receipt.liveDiffersFromHelm, true);
+	assert.equal(receipt.successorState, "not-found");
 	assert.equal(await fixture.start(), 0, fixture.stderr.join("\n"));
 	assert.equal(fixture.writes.length, 1);
 });
@@ -825,8 +856,11 @@ test("named Secret access supports the maintenance entry and never claims the gl
 			"ack4405-maintenance",
 			configSecret,
 			`sh.helm.release.v1.${release}.v29`,
+			successorSecret,
 		]),
 	);
+	assert.equal(receipt.successorRevision, 30);
+	assert.equal(receipt.successorState, "not-found");
 });
 
 test("qualification refuses live API trial-routing drift before starting the template job", async (t) => {
@@ -863,4 +897,80 @@ test("maintenance leaves the maximum Pod readiness budget and cleanup with the t
 	]);
 	assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
 	assert.deepEqual(fixture.stdout, []);
+});
+
+test("a pending or failed immediate Helm successor blocks repair and qualification", async (t) => {
+	for (const successor of ["pending-upgrade", "failed"]) {
+		for (const action of ["repair-runtime-host", "qualify-codex"]) {
+			const fixture = maintenanceFixture(t, {
+				action,
+				successor,
+				...(action === "qualify-codex" && { liveDigest: newDigest }),
+			});
+			assert.equal(await fixture.start(), 1);
+			assert.deepEqual(fixture.stderr, ["ACK_4405_HELM_SUCCESSOR_PRESENT"]);
+			assert.deepEqual(fixture.writes, []);
+			assert.deepEqual(fixture.patches, []);
+			assert.deepEqual(fixture.qualificationRuns, []);
+		}
+	}
+});
+
+test("forbidden, empty or misdirected Helm successor reads cannot authorize a repair", async (t) => {
+	for (const successor of ["forbidden", "empty", "wrong-not-found"]) {
+		const fixture = maintenanceFixture(t, { successor });
+		assert.equal(await fixture.start(), 1);
+		assert.deepEqual(fixture.stderr, ["ACK_4405_HELM_SUCCESSOR_UNAVAILABLE"]);
+		assert.deepEqual(fixture.patches, []);
+		assert.deepEqual(fixture.writes, []);
+	}
+});
+
+test("repair rejects a successor that appears after dry-run", async (t) => {
+	const fixture = maintenanceFixture(t, {
+		successorAfterDryRun: "pending-upgrade",
+	});
+	assert.equal(await fixture.start(), 1);
+	assert.deepEqual(fixture.stderr, ["ACK_4405_HELM_SUCCESSOR_PRESENT"]);
+	assert.equal(fixture.patches.length, 1);
+	assert.deepEqual(fixture.writes, []);
+	assert.equal(
+		fixture.secretReads.filter((name) => name === successorSecret).length,
+		2,
+	);
+});
+
+test("unconfirmed Helm history makes status unavailable and stops repair", async (t) => {
+	for (const helmHistoryRetained of [false, null]) {
+		const status = maintenanceFixture(t, {
+			action: "status",
+			helmHistoryRetained,
+		});
+		assert.equal(await status.start(), 0);
+		const receipt = JSON.parse(status.stdout[0]);
+		assert.equal(receipt.successorState, "unavailable");
+		assert.equal(receipt.latestReleaseStatus, "unknown");
+		assert.ok(!status.secretReads.includes(successorSecret));
+
+		const fixture = maintenanceFixture(t, { helmHistoryRetained });
+		assert.equal(await fixture.start(), 1);
+		assert.deepEqual(fixture.stderr, ["ACK_4405_HELM_SUCCESSOR_UNAVAILABLE"]);
+		assert.deepEqual(fixture.writes, []);
+	}
+});
+
+test("qualification rechecks the successor after preparation before invoking the template tool", async (t) => {
+	const fixture = maintenanceFixture(t, {
+		action: "qualify-codex",
+		liveDigest: newDigest,
+		qualificationWaitSeconds: 2_700,
+		successorAfterFirstRead: "pending-upgrade",
+	});
+	assert.equal(await fixture.start(), 1);
+	assert.deepEqual(fixture.qualificationRuns, []);
+	assert.deepEqual(fixture.stderr, ["ACK_4405_HELM_SUCCESSOR_PRESENT"]);
+	assert.equal(
+		fixture.secretReads.filter((name) => name === successorSecret).length,
+		2,
+	);
 });
