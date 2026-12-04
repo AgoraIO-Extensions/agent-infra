@@ -1286,7 +1286,7 @@ export function createWecomWebSocketV1(options: {
 			if (
 				!enqueueFrame(route, ws, {
 					text: input.text,
-					countsAgainstBudget: !first,
+					countsAgainstBudget: false,
 					prepare: input.prepare,
 					settle: resolve,
 				})

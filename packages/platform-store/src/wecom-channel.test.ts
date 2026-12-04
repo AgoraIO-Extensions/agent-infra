@@ -308,9 +308,7 @@ it("preserves personal WeCom authority and hides revoked replies", async () => {
 				actorId: "another_employee",
 			}),
 		).toBeNull();
-		expect(await personalStore.listQueueNotices()).toContainEqual(
-			expect.objectContaining({ receiptId: pending.receiptId }),
-		);
+		expect(await personalStore.listQueueNotices()).toEqual([]);
 
 		async function claimCompleted(threadId: string) {
 			const receipt = await accept(threadId);

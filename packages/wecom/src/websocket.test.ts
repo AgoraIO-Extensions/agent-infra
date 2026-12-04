@@ -694,6 +694,21 @@ it.each(streamTraces)(
 		const route = { scope: message, replyHandle: message.replyHandle };
 		const id = JSON.parse(message.replyHandle).websocket.streamId;
 		const frames = provider(s.socket);
+		if (trace.name === "budget-86") {
+			expect(
+				await s.adapter.updateNotice({
+					...route,
+					text: "已收到，正在停止上一轮",
+					prepare: async () => true,
+				}),
+			).toBe("sent");
+			expect(frames.shift()?.body.stream).toEqual({
+				id,
+				finish: false,
+				content: "已收到，正在停止上一轮",
+			});
+			instant += 3_000;
+		}
 		const seed = "<think></think>";
 		expect(
 			await s.adapter.sender.update({
