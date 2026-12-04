@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
+import { readPreviewBrowserSite, verifyBrowserSiteAdmission } from "./preview-browser-acceptance-site.ts";
 import { bootstrapPreviewInstallation, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
@@ -220,6 +221,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
 				Object.assign(env, networkPolicyEnvironment(laneRoot, inputs.slot));
+				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
+				const browserSite = await readPreviewBrowserSite(slot, liveUid);
+				if (browserSite) verifyBrowserSiteAdmission(browserSite, liveUid(), kube);
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
@@ -242,7 +246,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				appendFileSync(fd, "bootstrap\n");
 				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd });
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, browserSite });
 				const after = previewStatus("status", env);
 				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
 					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===

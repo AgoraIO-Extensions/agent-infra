@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import type { BrowserSiteEvidence } from "./preview-browser-acceptance-evidence.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
@@ -48,7 +49,7 @@ function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
 	}
 }
 
-export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string, verifiedRevision?: number) {
+export function updateSlot(phase: string, namespace: string, release: string, env: NodeJS.ProcessEnv, run: Execute = execute, expectedVersion?: string, verifiedRevision?: number, browserSite?: BrowserSiteEvidence) {
 	const writer = hostedWriter(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
 	const selected = previewSlot(inputs?.slot);
@@ -200,7 +201,12 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				return;
 			}
 		}
-		patch({ state: "deployed", ...source, ...installedWriter, revision: String(revision) });
+		if (browserSite && (verifiedRevision !== revision || browserSite.binding.slot !== selected ||
+			browserSite.binding.namespace !== namespace || browserSite.binding.namespaceUid !== expectedUid ||
+			browserSite.binding.revision !== revision || browserSite.binding.sourceSha !== source.sourceSha ||
+			browserSite.binding.executorSha !== env.GITHUB_SHA)) throw new Error();
+		patch({ state: "deployed", ...source, ...installedWriter, revision: String(revision),
+			...(browserSite ? { browserSite: JSON.stringify(browserSite) } : {}) });
 	} catch {
 		throw new Error("PREVIEW_STATE_UNAVAILABLE");
 	}

@@ -15,7 +15,7 @@ import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 
-function fixture(t, id, failure = "") {
+function fixture(t, id, failure = "", site = undefined) {
 	const work = mkdtempSync(join(tmpdir(), "preview-helm-write-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
@@ -41,6 +41,8 @@ function fixture(t, id, failure = "") {
 	const branch = "topic/helm-fence";
 	const run = { runId: "42", attempt: "1" };
 	const provenance = { slot: id, branch, sourceSha, ...run };
+	const siteImage = `registry.example.test/preview/${id}/platform-api@sha256:${"d".repeat(64)}`;
+	const executorSha = "e".repeat(40);
 	const release = {
 		source: { repository, branch, sha: sourceSha, previewSlot: id },
 	};
@@ -74,6 +76,7 @@ function fixture(t, id, failure = "") {
 	const env = {
 		...process.env,
 		GITHUB_WORKSPACE: work,
+		GITHUB_SHA: executorSha,
 		GITHUB_REPOSITORY: repository,
 		GITHUB_REF: "refs/heads/main",
 		GITHUB_REF_PROTECTED: "true",
@@ -94,17 +97,67 @@ function fixture(t, id, failure = "") {
 			assert.deepEqual(target, { id, namespace, laneRoot: work });
 			state("platform access");
 		},
-		renderPreviewChart({ slot: target, options, provenance: observed }) {
+		renderPreviewChart({
+			slot: target,
+			options,
+			provenance: observed,
+			browserSite,
+		}) {
 			assert.deepEqual(target, slot);
 			assert.deepEqual(observed, { previewSlot: provenance });
 			assert.equal(options.expectedUid, uid);
 			state(options.pending ? "preflight render" : "deployment render");
+			assert.deepEqual(browserSite, options.pending ? undefined : site);
 			return {
 				manifest: "",
 				manifestPath: work + "/manifest",
 				valuesArgs: ["-f", `values-${id}.yaml`],
 				documents: [],
 				values: { values: { deploymentRelease: release } },
+			};
+		},
+		verifyBrowserSiteAdmission(target, expectedUid) {
+			assert.deepEqual(target, site);
+			assert.equal(expectedUid, uid);
+			state("site admission");
+		},
+		previewImagePullContext(target, receipt) {
+			assert.deepEqual(target, slot);
+			assert.deepEqual(receipt, release);
+			return {
+				reference(name) {
+					assert.equal(name, "platform-api");
+					return siteImage;
+				},
+			};
+		},
+		projectBrowserSite(target, installed) {
+			assert.deepEqual(target, site);
+			assert.deepEqual(installed, {
+				namespaceUid: uid,
+				executorSha,
+				sourceSha,
+				image: siteImage,
+			});
+			return site;
+		},
+		verifyPreviewBrowserSite(target, revision) {
+			assert.deepEqual(target, site);
+			assert.equal(revision, 2);
+			state("verify browser site");
+			if (failure === "verify browser site") throw Error(failure);
+			return {
+				binding: {
+					slot: id,
+					namespace,
+					namespaceUid: uid,
+					executorSha,
+					sourceSha,
+					revision,
+					image: siteImage,
+				},
+				podUid: "fixture-pod",
+				instance: "fixture-instance",
 			};
 		},
 		async verifyRenderedPreviewRegistry(target) {
@@ -270,6 +323,7 @@ esac
 	return {
 		sourceSha,
 		phase,
+		marker: () => JSON.parse(readFileSync(markerFile, "utf8")),
 		status: () =>
 			previewStatus("status", {
 				...env,
@@ -280,7 +334,16 @@ esac
 			}),
 		run: () =>
 			applyPreviewHelm(
-				{ slot, work, env, namespaceUid: uid, kube, helm, log },
+				{
+					slot,
+					work,
+					env,
+					namespaceUid: uid,
+					kube,
+					helm,
+					log,
+					browserSite: site,
+				},
 				io,
 			),
 	};
@@ -343,5 +406,33 @@ for (const failedGate of [
 		assert.ok(f.phase.includes("upgrade workload"));
 		assert.equal(f.phase.at(-1), "reconcile");
 		assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
+	});
+}
+
+for (const failure of ["", "verify browser site"]) {
+	test(`fixture verification ${failure ? "failure retains incomplete" : "publishes the confirmed fixture instance"}`, async (t) => {
+		const f = fixture(t, "p5", failure, { slot: "p5" });
+		const outcome = f.run();
+		if (failure) {
+			await assert.rejects(outcome, /verify browser site/);
+			assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
+			assert.equal(f.marker().data.browserSite, undefined);
+		} else {
+			assert.equal((await outcome).revision, 2);
+			assert.equal(f.status().state, "deployed");
+			assert.equal(
+				JSON.parse(
+					Buffer.from(f.marker().data.browserSite, "base64").toString(),
+				).instance,
+				"fixture-instance",
+			);
+		}
+		assert.ok(
+			f.phase.indexOf("verify browser site") >
+				f.phase.indexOf("verify measured revision"),
+		);
+		assert.ok(
+			f.phase.indexOf("verify browser site") < f.phase.indexOf("reconcile"),
+		);
 	});
 }
