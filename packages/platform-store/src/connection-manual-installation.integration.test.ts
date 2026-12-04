@@ -5662,6 +5662,60 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		});
 	});
 
+	it("keeps Worker registration unknown when its association's only Consumer evidence is distrusted", async () => {
+		const lost = await prepareDelivered();
+		await manual.settleRegistration({
+			commandId: lost.prepare.item.commandId,
+			attemptId: lost.prepare.attemptId,
+			attemptOwner: "worker-a",
+			authorizationId: lost.authorizationId,
+			command: "prepare",
+		});
+		await client`update platform.connection_installation_commands set attempt_expires_at=now()-interval '1 second'
+			where id=${lost.prepare.item.commandId}`;
+		await client`update platform.connection_installation_authorizations set status='revoked' where id=${lost.authorizationId}`;
+		const target = await admin.readRevocationTarget(lost.authorizationId);
+		if (!target) throw new Error("missing lost registration");
+		expect(target.consumerId).toBeNull();
+		const first = await archiveRequest(target);
+		expect(await admin.archiveRevocation(first)).toMatchObject({
+			outcome: "recorded",
+		});
+		const {
+			publisherId,
+			sourceEnvironment,
+			audience,
+			sourceReference,
+			consumerId,
+		} = first.receipt;
+		await admin.recordHistoricalRevocationDistrust({
+			...first,
+			scope: { publisherId, sourceEnvironment, audience },
+			distrust: { schemaVersion: 1, kind: "reference", sourceReference },
+		});
+		const other = await prepareDelivered("bob", "bob", "worker-b");
+		expect(
+			await settlePrepared(other, { consumerId: "different-consumer" }),
+		).toBe("unknown");
+		expect(
+			await client`select registration_state, consumer_id from platform.connection_manual_installations
+			where authorization_id=${other.authorizationId}`,
+		).toEqual([{ registration_state: "unknown", consumer_id: null }]);
+		expect(
+			await client`select status from platform.connection_installation_commands
+			where id=${other.prepare.item.commandId}`,
+		).toEqual([{ status: "unknown" }]);
+
+		const replacement = await archiveRequest(target);
+		expect(replacement.receipt.consumerId).toBe(consumerId);
+		expect(await admin.archiveRevocation(replacement)).toMatchObject({
+			outcome: "recorded",
+		});
+		// The original signed relation can now govern other installations again.
+		const next = await prepareDelivered();
+		expect(await settlePrepared(next, { consumerId })).toBe("registered");
+	});
+
 	it("archives an Owner-disconnected registered installation against its completed prepare without sending a revoke", async () => {
 		const first = await pinned();
 		const second = await pinned("alice", "b");

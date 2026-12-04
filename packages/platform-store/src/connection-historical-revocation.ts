@@ -184,7 +184,7 @@ async function original(tx: Transaction, authorizationId: string) {
 				template.association.revision,
 				authorizationId,
 			);
-	if (verifiedConsumers.length > 1) return null;
+	if (verifiedConsumers && verifiedConsumers.length > 1) return null;
 	const target: Target = {
 		authorizationId,
 		authorizationRevision: Number(row.authorization_revision),
@@ -203,7 +203,7 @@ async function original(tx: Transaction, authorizationId: string) {
 			.update(command.idempotency_key as string)
 			.digest("hex"),
 		commandRequestDigest: command.request_digest as string,
-		consumerId: registered?.consumerId ?? verifiedConsumers[0] ?? null,
+		consumerId: registered?.consumerId ?? verifiedConsumers?.[0] ?? null,
 		clientId: registered?.clientId ?? null,
 		instanceId: registered?.instanceId ?? null,
 	};

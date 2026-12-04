@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isAbsolute, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
 	ConnectionHistoricalRevocationIdentifierV1Schema,
@@ -65,41 +66,13 @@ const configuration = ConnectionHistoricalRevocationScopeV1Schema.extend({
 		.min(1),
 });
 
-// The child alone changes cwd. Relative I/O stays anchored to that directory
-// after chdir, and the parent enforces a deadline even for stalled filesystem I/O.
-const readProgram = `
-const fs = require("node:fs");
-const [directory, leaf, maximum] = process.argv.slice(1);
-const limit = Number(maximum);
-try {
-	if (fs.realpathSync(directory) !== directory) throw Error();
-	process.chdir(directory);
-	if (process.cwd() !== directory) throw Error();
-	const flags = fs.constants;
-	const fd = fs.openSync(leaf, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK);
-	try {
-		const before = fs.fstatSync(fd, { bigint: true });
-		if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(limit)) throw Error();
-		const bytes = Buffer.alloc(limit + 1);
-		let count = 0;
-		while (count < bytes.length) {
-			const read = fs.readSync(fd, bytes, count, bytes.length - count, count);
-			if (read === 0) break;
-			count += read;
-		}
-		const after = fs.fstatSync(fd, { bigint: true });
-		if (count > limit || BigInt(count) !== before.size ||
-			after.size !== before.size || after.mtimeNs !== before.mtimeNs ||
-			after.ctimeNs !== before.ctimeNs) throw Error();
-		process.stdout.write(bytes.subarray(0, count));
-	} finally {
-		fs.closeSync(fd);
-	}
-} catch {
-	process.exitCode = 1;
-}
-`;
-
+// Local TypeScript runs can launch the same entrypoint directly on Node 24.
+const fileReader = new URL(
+	import.meta.url.endsWith(".ts")
+		? "./connection-historical-revocation-file.ts"
+		: "./connection-historical-revocation-file.mjs",
+	import.meta.url,
+);
 async function readReceiptFile(directory: string, sourceReference: string) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<null>((resolve) => {
@@ -108,14 +81,7 @@ async function readReceiptFile(directory: string, sourceReference: string) {
 	try {
 		const read = readProcess(
 			process.execPath,
-			[
-				"--eval",
-				readProgram,
-				"--",
-				directory,
-				`${sourceReference}.jws`,
-				String(maxBytes),
-			],
+			[fileURLToPath(fileReader), directory, `${sourceReference}.jws`],
 			{
 				encoding: "buffer",
 				env: {},

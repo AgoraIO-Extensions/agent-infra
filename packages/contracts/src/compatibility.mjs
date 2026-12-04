@@ -6545,6 +6545,36 @@ function isConnectionInstallationOpenApiAddition(previous, current) {
 	return changed && findBreakingChanges(previous, normalized).length === 0;
 }
 
+// #5092 adds two administrator operations to the existing installation contract.
+function isConnectionHistoricalRevocationAdministrationOpenApiAddition(
+	previous,
+	current,
+) {
+	const paths = [
+		"/internal/platform/v1/connection-manual-installations/{authorizationId}/revocation-selector",
+		"/internal/platform/v1/connection-historical-revocation/distrust",
+	];
+	if (
+		paths.some(
+			(path) =>
+				previous.paths?.[path] !== undefined ||
+				current.paths?.[path] === undefined,
+		)
+	)
+		return false;
+	const operations = Object.fromEntries(
+		paths.map((path) => [path, current.paths[path]]),
+	);
+	if (
+		createHash("sha256").update(JSON.stringify(operations)).digest("hex") !==
+		"09a72bc77cc63d10477d62977e4e9d025921fb75a71b183ad7f66713d5b5d5e0"
+	)
+		return false;
+	const normalized = structuredClone(current);
+	for (const path of paths) delete normalized.paths[path];
+	return sameValue(previous, normalized);
+}
+
 // #1756 adds the administrator employee disable/reenable operation, its
 // status/result schemas, and the two bounded user governance audit actions.
 function isPlatformUserDisableOpenApiAddition(previous, current) {
@@ -9060,6 +9090,13 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			delete current.components.schemas
 				.AgentApplicationModelCandidatesResponseV2;
 		}
+		if (
+			isConnectionHistoricalRevocationAdministrationOpenApiAddition(
+				previous,
+				current,
+			)
+		)
+			return changes;
 		if (
 			!sameValue(previous, current) &&
 			!isAgentApplicationUseGrantOpenApiAddition(previous, current) &&

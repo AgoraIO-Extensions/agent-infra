@@ -1,5 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	connectionSystemAccessFingerprintV1,
 	resolveApprovedConnectionSystemAccessV1,
@@ -12,12 +15,16 @@ import type {
 	EmployeeAccount,
 	EmployeeIdentityDirectory,
 } from "@agent-infra/identity";
-import type { ConnectionHistoricalRevocationSourceV1 } from "@agent-infra/platform-core";
+import type {
+	ConnectionHistoricalRevocationDeploymentV1,
+	ConnectionHistoricalRevocationSourceV1,
+} from "@agent-infra/platform-core";
 import {
 	migratePlatformDatabase,
 	PostgresConnectionPrincipalPinAdministrationV1,
 } from "@agent-infra/platform-store";
 import { serve } from "@hono/node-server";
+import { CompactSign, exportJWK, generateKeyPair } from "jose";
 import postgres from "postgres";
 import {
 	afterAll,
@@ -36,6 +43,7 @@ import {
 import { createPlatformApp } from "./app.js";
 import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.js";
 import { createBrowserSessionAdapter } from "./browser-session.js";
+import { createConnectionHistoricalRevocationV1 } from "./connection-historical-revocation.js";
 
 // §13.5.1 exception items 4 and 6: the audited operations entry for exception
 // pins. Real HTTP, assembly, Core and PostgreSQL; LDAP and the session store
@@ -101,7 +109,9 @@ let rules: PostgresConnectionPrincipalPinAdministrationV1;
 /** The API assembled with or without the approved exception. */
 let assemble: (
 	manualInstallation: typeof policy | undefined,
-	historicalSource?: ConnectionHistoricalRevocationSourceV1,
+	historicalSource?:
+		| ConnectionHistoricalRevocationSourceV1
+		| ConnectionHistoricalRevocationDeploymentV1,
 ) => PlatformApiAssembly;
 const historicalScope = {
 	publisherId: "fixture-publisher",
@@ -282,9 +292,10 @@ beforeEach(async () => {
 			},
 			databaseUrl: database.databaseUrl,
 			identity: browser.identityAdapter,
-			connectionHistoricalRevocation: historicalSource
-				? { scope: historicalScope, read: historicalSource }
-				: undefined,
+			connectionHistoricalRevocation:
+				typeof historicalSource === "function"
+					? { scope: historicalScope, read: historicalSource }
+					: historicalSource,
 			admissions: {
 				authorizationAdmission: { authorize: unused },
 				imageAdmission: { admitImage: unused },
@@ -715,6 +726,140 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 			await close();
 		}
 	});
+	it("records a first release as outstanding after distrust and completes it after a newly signed receipt", async () => {
+		const directory = await mkdtemp(
+			join(await realpath(tmpdir()), "pin-history-"),
+		);
+		const makeKey = async (kid: string) => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			return { kid, privateKey, jwk: await exportJWK(publicKey) };
+		};
+		const [firstKey, secondKey] = await Promise.all([
+			makeKey("key-a"),
+			makeKey("key-b"),
+		]);
+		const deployment = createConnectionHistoricalRevocationV1({
+			schemaVersion: 1,
+			sourceContract: "connection-historical-revocation-v1",
+			algorithm: "Ed25519",
+			approvalRevision: "approved-r1",
+			...historicalScope,
+			directory,
+			keys: [firstKey, secondKey].map(({ kid, jwk }) => ({ kid, jwk })),
+		});
+		if (!deployment) throw new Error("missing signed test source");
+		const trusted = assemble(policy, deployment);
+		try {
+			// The overdue sweep closes the installations before any release is requested.
+			await sql`update platform.connection_principal_pins
+				set verification_deadline=clock_timestamp()-interval '1 second' where id='pin-alice'`;
+			await rules.sweep();
+			await settleRevoke("alice-on-a", "unknown");
+			await settleRevoke("alice-on-b", "revoked");
+
+			const app = createPlatformApp(trusted.dependencies);
+			const installation =
+				"/internal/platform/v1/connection-manual-installations/alice-on-a";
+			const invoke = (path: string, body?: unknown) =>
+				app.request(path, {
+					method: body === undefined ? "GET" : "POST",
+					headers: {
+						Cookie: `__Host-platform-session=${"a".repeat(43)}`,
+						Origin: origin,
+						"Content-Type": "application/json",
+					},
+					body: body === undefined ? undefined : JSON.stringify(body),
+				});
+			const selected = await invoke(`${installation}/revocation-selector`);
+			expect(selected.status).toBe(200);
+			const { selector } = (await selected.json()) as {
+				selector: Record<string, unknown>;
+			};
+			const sign = async (key: typeof firstKey) => {
+				const sourceReference = `chr-${randomUUID()}`;
+				const compact = await new CompactSign(
+					Buffer.from(
+						JSON.stringify({
+							...selector,
+							...historicalScope,
+							schemaVersion: 1,
+							sourceContract: "connection-historical-revocation-v1",
+							sourceReference,
+							observedAt: new Date().toISOString(),
+							registrationState: "revoked",
+							clientState: "revoked",
+							instanceState: "revoked",
+							uniqueRegistrationBinding: true,
+						}),
+					),
+				)
+					.setProtectedHeader({
+						alg: "Ed25519",
+						typ: "connection-historical-revocation+jws",
+						kid: key.kid,
+					})
+					.sign(key.privateKey);
+				await writeFile(join(directory, `${sourceReference}.jws`), compact);
+				return { schemaVersion: 1, sourceReference };
+			};
+			const a = await sign(firstKey);
+			const old = await invoke(`${installation}/revocation-receipt`, a);
+			expect(old.status).toBe(200);
+			const { receiptId: oldId } = (await old.json()) as { receiptId: string };
+			const distrust = await invoke(
+				"/internal/platform/v1/connection-historical-revocation/distrust",
+				{ schemaVersion: 1, kind: "kid", kid: "key-a" },
+			);
+			expect(distrust.status).toBe(200);
+			const [{ ruleRevision }] = (await pins("alice")) as [
+				{ ruleRevision: number },
+			];
+			const release = await invoke(`${base}/pin-alice/release`, {
+				schemaVersion: 1,
+				expectedRuleRevision: ruleRevision,
+				reference,
+			});
+			expect(release.status).toBe(200);
+			expect(
+				await sql`select details->'outstandingRevocations' as outstanding from platform.audit_events
+				where action='connection.principal_pin.release_requested' and target_id='pin-alice'`,
+			).toEqual([{ outstanding: true }]);
+			await rules.sweep();
+			expect((await pins("alice"))[0]).toMatchObject({
+				releasing: true,
+				released: false,
+			});
+			expect(
+				(await invoke(`${installation}/revocation-receipt`, a)).status,
+			).toBe(409);
+
+			const b = await sign(secondKey);
+			const replacement = await invoke(`${installation}/revocation-receipt`, b);
+			expect(replacement.status).toBe(200);
+			const { receiptId: replacementId } = (await replacement.json()) as {
+				receiptId: string;
+			};
+			expect(
+				await sql`select id, supersedes_id, evidence->>'kid' as kid
+				from platform.connection_historical_revocation_receipts order by created_at`,
+			).toEqual([
+				{ id: oldId, supersedes_id: null, kid: "key-a" },
+				{ id: replacementId, supersedes_id: oldId, kid: "key-b" },
+			]);
+			await rules.sweep();
+			expect((await pins("alice"))[0]).toMatchObject({ released: true });
+			expect(
+				await sql`select status from platform.connection_installation_commands
+				where authorization_id='alice-on-a' and command='revoke'`,
+			).toEqual([{ status: "unknown" }]);
+		} finally {
+			await trusted.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("records a verification and unpins only after every revoke of the user settles", async () => {
 		expect(await pins("alice")).toEqual([
 			{

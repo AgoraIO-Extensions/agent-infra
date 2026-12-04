@@ -14,6 +14,135 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/internal/platform/v1/connection-historical-revocation/distrust": {
+      "post": {
+        "operationId": "recordConnectionHistoricalRevocationDistrustV1",
+        "parameters": [
+          {
+            "description": "Exact configured Platform browser origin",
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "description": "Exact configured Platform browser origin",
+              "format": "uri",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kid": {
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "kid",
+                        "type": "string"
+                      },
+                      "schemaVersion": {
+                        "const": 1,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "schemaVersion",
+                      "kind",
+                      "kid"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "reference",
+                        "type": "string"
+                      },
+                      "schemaVersion": {
+                        "const": 1,
+                        "type": "number"
+                      },
+                      "sourceReference": {
+                        "pattern": "^chr-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "schemaVersion",
+                      "kind",
+                      "sourceReference"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distrustId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "schemaVersion": {
+                      "const": 1,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "distrustId"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Identifier of the stored source-scoped distrust record",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Current Platform browser session required; bearer authentication rejected"
+          },
+          "403": {
+            "description": "Current configured system administrator required"
+          },
+          "503": {
+            "description": "Current authority or approved historical source unavailable"
+          }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ],
+        "summary": "Record distrust of a key or receipt in the approved source as a current system administrator"
+      }
+    },
     "/internal/platform/v1/connection-manual-installations/{authorizationId}": {
       "get": {
         "operationId": "readConnectionManualInstallationV1",
@@ -143,6 +272,138 @@
           }
         ],
         "summary": "Read retained non-secret installation facts as a current system administrator"
+      }
+    },
+    "/internal/platform/v1/connection-manual-installations/{authorizationId}/revocation-selector": {
+      "get": {
+        "operationId": "readConnectionHistoricalRevocationSelectorV1",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "authorizationId",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "schemaVersion": {
+                      "const": 1,
+                      "type": "number"
+                    },
+                    "selector": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "audience": {
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                          "type": "string"
+                        },
+                        "clientId": {
+                          "anyOf": [
+                            {
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "connectionAgentId": {
+                          "pattern": "^[a-z0-9][a-z0-9-]{2,79}$",
+                          "type": "string"
+                        },
+                        "consumerId": {
+                          "anyOf": [
+                            {
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "instanceId": {
+                          "anyOf": [
+                            {
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "registrationKeyHash": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "sourceEnvironment": {
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "connectionAgentId",
+                        "registrationKeyHash",
+                        "consumerId",
+                        "clientId",
+                        "instanceId",
+                        "sourceEnvironment",
+                        "audience"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "selector"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Non-secret selector with original identifiers where known",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Current Platform browser session required; bearer authentication rejected"
+          },
+          "403": {
+            "description": "Current configured system administrator required"
+          },
+          "404": {
+            "description": "Historical registration target unavailable"
+          },
+          "503": {
+            "description": "Current authority or approved historical source unavailable"
+          }
+        },
+        "security": [
+          {
+            "PlatformSession": []
+          }
+        ],
+        "summary": "Read the original registration selector as a current system administrator"
       }
     }
   }
