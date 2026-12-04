@@ -144,7 +144,7 @@ function releaseObjects(runtimeDigest = oldDigest) {
 }
 
 test("the repair digest, live Platform images and independent Codex binding match the official image set", () => {
-	const values = { repair: { runtimeHostDigest: newDigest } };
+	const values = { app: { source }, repair: { runtimeHostDigest: newDigest } };
 	const deployed = releaseObjects();
 	assert.equal(
 		assertMaintenanceImages(values, app, codex, deployed, deployed)
@@ -206,6 +206,8 @@ function maintenanceFixture(
 		rolloutRevision,
 		rolloutUserAnnotation = false,
 		networkEnvironmentDrift = false,
+		workerImage = app.get("platform-worker").source,
+		activeWorkerImage = workerImage,
 		liveDigest = oldDigest,
 	} = {},
 ) {
@@ -213,9 +215,9 @@ function maintenanceFixture(
 	t.after(() => rmSync(directory, { force: true, recursive: true }));
 	const target = {
 		namespace,
-		namespaceUid: "original-uid",
-		installationId: "original-install",
-		clusterUid: "original-cluster",
+		namespaceUid: "11111111-1111-4111-8111-111111111111",
+		installationId: "22222222-2222-4222-8222-222222222222",
+		clusterUid: "33333333-3333-4333-8333-333333333333",
 	};
 	const stamp = { uid: "fixture", resourceVersion: "1" };
 	const workerConfiguration =
@@ -236,6 +238,7 @@ function maintenanceFixture(
 		);
 	const declared = releaseObjects();
 	const workerSpec = declared[2].spec.template.spec;
+	workerSpec.containers[0].image = workerImage;
 	workerSpec.containers[0].env.push({
 		name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
 		value: "file:///app/dist/deployment.mjs",
@@ -252,6 +255,10 @@ function maintenanceFixture(
 		{ name: "worker-config", secret: { secretName: configSecret } },
 	];
 	if (action === "qualify-codex") {
+		declared[1].spec.template.spec.containers[0].env.push({
+			name: "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
+			value: namespace,
+		});
 		const [networkWorker, ...networkResources] = parseAllDocuments(
 			renderedEnforcementManifest(
 				namespace,
@@ -484,6 +491,22 @@ function maintenanceFixture(
 							},
 			});
 		if (kind === "deployment") return JSON.stringify(live.get(name));
+		if (kind === "pods,deployments,replicasets") {
+			const active = structuredClone(
+				live.get("agent-infra-worker").spec.template.spec,
+			);
+			active.containers[0].image = activeWorkerImage;
+			return JSON.stringify({ items: [{ kind: "Pod", spec: active }] });
+		}
+		if (
+			[
+				"pods,statefulsets,deployments,replicasets,jobs",
+				"pods,statefulsets",
+				"pods",
+				"sandboxes.agents.x-k8s.io",
+			].includes(kind)
+		)
+			return JSON.stringify({ items: [] });
 		assert.equal(kind, "secret");
 		if (childError)
 			throw Object.assign(new Error(privateMarker), {
@@ -665,4 +688,48 @@ test("qualification derives NetworkPolicy from the live Worker and rejects drift
 	assert.deepEqual(drifted.stderr, ["ACK_4405_NETWORK_DECLARATION_REJECTED"]);
 	assert.deepEqual(drifted.writes, []);
 	assert.deepEqual(drifted.stdout, []);
+});
+
+test("original internal Worker image reaches the qualification job gate only with the official digest", async (t) => {
+	const mirror = "hub.agoralab.co/server/eep/agent-infra";
+	const workerImage = `${mirror}/platform-worker@${newDigest}`;
+	const options = {
+		action: "qualify-codex",
+		liveDigest: newDigest,
+		workerImage,
+	};
+	const mirrored = maintenanceFixture(t, options);
+	assert.equal(await mirrored.start(), 1);
+	assert.deepEqual(mirrored.stderr, ["ACK_4405_PRIVATE_INPUT_UNAVAILABLE"]);
+
+	const status = maintenanceFixture(t, { action: "status", workerImage });
+	assert.equal(await status.start(), 0);
+	const receipt = JSON.parse(status.stdout[0]);
+	assert.equal(receipt.workerImage, workerImage);
+	assert.deepEqual(receipt.workerPublication, {
+		commitSha: source,
+		source: app.get("platform-worker").source,
+		digest: newDigest,
+	});
+
+	for (const reference of [
+		`unexpected.example.test/server/eep/agent-infra/platform-worker@${newDigest}`,
+		`${mirror}/platform-worker@${oldDigest}`,
+	]) {
+		const release = maintenanceFixture(t, {
+			...options,
+			workerImage: reference,
+		});
+		assert.equal(await release.start(), 1);
+		assert.deepEqual(release.stderr, ["ACK_4405_APP_IMAGE_MISMATCH"]);
+		assert.deepEqual(release.writes, []);
+
+		const active = maintenanceFixture(t, {
+			...options,
+			activeWorkerImage: reference,
+		});
+		assert.equal(await active.start(), 1);
+		assert.deepEqual(active.stderr, ["ACK_4405_TRIAL_SCOPE_REJECTED"]);
+		assert.deepEqual(active.writes, []);
+	}
 });

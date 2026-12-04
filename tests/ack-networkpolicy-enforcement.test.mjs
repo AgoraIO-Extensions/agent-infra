@@ -3231,6 +3231,28 @@ test("fresh Core SDK deployment scopes the unmeasured network capability to the 
 	const receipt = gate.validateCodexTrialNetworkScope(input);
 	assert.equal(receipt.networkDataplaneVerified, false);
 	assert.equal(receipt.fieldAcceptanceSigned, false);
+
+	const mirror = `hub.agoralab.co/server/eep/agent-infra/platform-worker@${digest}`;
+	const mirrored = structuredClone(input);
+	mirrored.workerImage = mirror;
+	const mirroredSpec = mirrored.rendered.worker.spec.template.spec;
+	mirroredSpec.containers[0].image = mirror;
+	mirrored.observed.workers = [mirroredSpec];
+	assert.throws(() => gate.validateCodexTrialNetworkScope(mirrored), {
+		code: "CODEX_TRIAL_SCOPE_UNPROVEN",
+	});
+	const workerPublication = {
+		commitSha: "c".repeat(40),
+		source: workerImage,
+		digest,
+	};
+	const mirroredReceipt = gate.validateCodexTrialNetworkScope({
+		...mirrored,
+		workerPublication,
+	});
+	assert.equal(mirroredReceipt.workerImage, mirror);
+	assert.deepEqual(mirroredReceipt.workerPublication, workerPublication);
+
 	for (const change of [
 		{ namespace: "another" },
 		{ rendered: { ...rendered, computes: { agent: "acs", session: "eci" } } },

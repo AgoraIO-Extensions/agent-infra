@@ -231,6 +231,9 @@ export function parseMirrorReferences(text: string): MirrorPlan {
 	return { schemaVersion: 1, status: "planned", images };
 }
 
+// Fixed mirror for the original isolated ACK installation.
+export const isolatedAckMirrorPrefix = "hub.agoralab.co/server/eep/agent-infra";
+
 export function targetReference(prefix: string, image: Pick<MirrorImage, "name" | "digest">) {
 	assert(prefixPattern.test(prefix), "MIRROR_PREFIX_INVALID");
 	return { tag: `${prefix}/${image.name}:sha256-${image.digest.slice(7)}`, pinned: `${prefix}/${image.name}@${image.digest}` };

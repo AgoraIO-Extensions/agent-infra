@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { privateJson } from "./private-input.ts";
+import { isolatedAckMirrorPrefix, targetReference } from "../release/image-mirror.ts";
 import { configurationMount, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
 import {
@@ -1649,9 +1650,17 @@ export function assertCodexTrialNetworkConfiguration(projected) {
 
 /** Scope of a first-message trial before any candidate or Session workload is running. */
 export function validateCodexTrialNetworkScope({
-	namespace, source, target, bootstrap, image, workerImage, rendered, observed,
+	namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered, observed,
 }) {
 	const reject = () => fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const officialWorker = "ghcr.io/agoraio-extensions/agent-infra/platform-worker";
+	const validWorkerImage = workerPublication === undefined
+		? /^ghcr\.io\/agoraio-extensions\/agent-infra\/platform-worker@sha256:[a-f0-9]{64}$/u.test(workerImage)
+		: /^[a-f0-9]{40}$/u.test(workerPublication?.commitSha) &&
+			/^sha256:[a-f0-9]{64}$/u.test(workerPublication.digest) &&
+			workerPublication.source === officialWorker + "@" + workerPublication.digest &&
+			(workerImage === workerPublication.source ||
+				workerImage === targetReference(isolatedAckMirrorPrefix, { name: "platform-worker", digest: workerPublication.digest }).pinned);
 	if (namespace !== "ack-community-m1-4405" || !/^[a-f0-9]{40}$/u.test(source) ||
 		target?.sourceCommit !== source || target.namespace !== namespace || bootstrap?.namespace !== namespace ||
 		!uidPattern.test(target.clusterUid) || !uidPattern.test(target.namespaceUid) || !uidPattern.test(target.installationId) ||
@@ -1660,7 +1669,7 @@ export function validateCodexTrialNetworkScope({
 		observed.namespace.metadata.name !== namespace || observed.namespace.metadata.deletionTimestamp ||
 		observed.namespace.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== target.installationId ||
 		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/agent-runtime-codex@sha256:[a-f0-9]{64}$/u.test(image) ||
-		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/platform-worker@sha256:[a-f0-9]{64}$/u.test(workerImage) ||
+		!validWorkerImage ||
 		rendered.placement?.architecture !== "amd64" || rendered.sessionArchitecture !== "amd64" ||
 		!same(rendered.computes, defaultComputes)) reject();
 	// Old writers continue processing persisted work during a rollout. The desired
@@ -1678,7 +1687,7 @@ export function validateCodexTrialNetworkScope({
 	}
 	if (!Array.isArray(observed.workloads) || observed.workloads.length) reject();
 	return { schemaVersion: 1, scope: "4405-codex-sdk-first-message", source, target,
-		image, workerImage, networkDataplaneVerified: false, fieldAcceptanceSigned: false };
+		image, workerImage, ...(workerPublication && { workerPublication }), networkDataplaneVerified: false, fieldAcceptanceSigned: false };
 }
 
 async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
@@ -1703,7 +1712,7 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 	});
 }
 
-export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, renderedManifest, get }) {
+export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, workerPublication, renderedManifest, get }) {
 	const list = (resources, selector) => {
 		const {items} = get(resources, ...(selector ? ["-l",selector] : []));
 		if (!Array.isArray(items)) fail("READ_FAILED");
@@ -1724,7 +1733,7 @@ export function assertCodexTrialNetworkScope({ namespace, source, target, bootst
 	if (api.length !== 1 || pilot?.length !== 1 || pilot[0].value !== namespace || pilot[0].valueFrom)
 		fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	return validateCodexTrialNetworkScope({
-		namespace, source, target, bootstrap, image, workerImage, rendered,
+		namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered,
 		observed: { namespace: get("namespace", namespace), clusterUid: get("namespace", "kube-system").metadata?.uid, workers, workloads },
 	});
 }

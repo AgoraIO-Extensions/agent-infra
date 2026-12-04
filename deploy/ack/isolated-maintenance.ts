@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
-import { planFromRun, validatePublicationRun } from "../release/image-mirror.ts";
+import { isolatedAckMirrorPrefix, planFromRun, targetReference, validatePublicationRun } from "../release/image-mirror.ts";
 import { configurationMount, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { decodeHelmRelease } from "./copy-helm-history.ts";
@@ -24,7 +24,6 @@ const workerName = "agent-infra-worker";
 const workflowRef = repository + "/.github/workflows/maintain-ack-4405.yml@refs/heads/main";
 const ca = "/etc/agent-infra/kube-ca/ca.crt";
 const ghcr = "ghcr.io/agoraio-extensions/agent-infra";
-const mirror = "hub.agoralab.co/server/eep/agent-infra";
 const sourcePattern = /^[a-f0-9]{40}$/u;
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const numberPattern = /^[1-9][0-9]*$/u;
@@ -150,7 +149,7 @@ export function assertMaintenanceImages(inputs: Inputs, app: Map<string, Image>,
 	for (const [imageName, [deploymentName, containerName]] of Object.entries(deployments)) {
 		const image = app.get(imageName);
 		const declared = container(deployment(manifest, deploymentName), containerName).image;
-		requireValue(image && (declared === image.source || declared === `${mirror}/${imageName}@${image.digest}`) &&
+		requireValue(image && (declared === image.source || declared === targetReference(isolatedAckMirrorPrefix, image).pinned) &&
 			container(deployment(live, deploymentName), containerName).image === declared, "APP_IMAGE_MISMATCH");
 	}
 	const worker = container(deployment(manifest, "agent-infra-worker"), "platform-worker");
@@ -166,7 +165,12 @@ export function assertMaintenanceImages(inputs: Inputs, app: Map<string, Image>,
 		variable(running, runtimeRepositoryEnv).value === runtimeRepository, "RUNTIME_IMAGE_MISMATCH");
 	requireValue(codexImage && variable(worker, codexImageEnv).value === codexImage.source &&
 		variable(running, codexImageEnv).value === codexImage.source, "CODEX_IMAGE_MISMATCH");
-	return { worker, runtimeDigest, liveRuntimeDigest, codexImage };
+	const publishedWorker = app.get("platform-worker")!;
+	return {
+		workerImage: running.image,
+		workerPublication: { commitSha: inputs.app.source, source: publishedWorker.source, digest: publishedWorker.digest },
+		runtimeDigest, liveRuntimeDigest, codexImage,
+	};
 }
 
 function runtimeDigestPath(resource: RecordValue) {
@@ -294,6 +298,7 @@ function safeReceipt(report: Reporter, env: NodeJS.ProcessEnv, selected: string,
 		kind: "ack-4405-maintenance", command: selected, namespace, namespaceUid: state.target.namespaceUid, release,
 		run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, executorSource: env.GITHUB_SHA,
 		appSource: input.app.source, codexSource: input.codex.source, codexDigest: state.codexImage.digest,
+		workerImage: state.workerImage, workerPublication: state.workerPublication,
 		revision: state.revision, deployedRevision: state.deployed?.revision ?? null,
 		latestRevision: state.latest.revision, latestReleaseStatus: state.latest.status,
 		releaseSha256: state.releaseSha256, runtimeHostDigest: state.runtimeDigest,
@@ -409,6 +414,15 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		} catch {
 			throw new MaintenanceError("ACK_4405_NETWORK_DECLARATION_REJECTED");
 		}
+		try {
+			assertCodexTrialNetworkScope({
+				namespace, source: inputs.codex.source, target: initial.target, bootstrap: initial.target,
+				image: initial.codexImage.source, workerImage: initial.workerImage,
+				workerPublication: initial.workerPublication, renderedManifest: initial.manifest, get,
+			});
+		} catch {
+			throw new MaintenanceError("ACK_4405_TRIAL_SCOPE_REJECTED");
+		}
 		const targetFile = privateFile("target.json", JSON.stringify(initial.target));
 		const templateManifest = privateFile("templates.json", JSON.stringify({
 			schemaVersion: 1, commitSha: inputs.codex.source, platform: "linux/amd64",
@@ -426,10 +440,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		const [job] = await prepareTemplatePreflight(list, templateManifest, directory, root, inputs.codex.source,
 			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile }, initial.manifest);
 		requireValue(job, "QUALIFICATION_INPUT");
-		assertCodexTrialNetworkScope({
-			namespace, source: inputs.codex.source, target: initial.target, bootstrap: initial.target,
-			image: initial.codexImage.source, workerImage: initial.worker.image, renderedManifest: initial.manifest, get,
-		});
+
 		assertCurrent(initial);
 		run(process.execPath, [fileURLToPath(new URL("./template-model-preflight.mjs", import.meta.url)), job, "--codex-trial"], {
 			timeout: 2_400_000,

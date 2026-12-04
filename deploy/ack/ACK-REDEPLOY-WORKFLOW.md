@@ -1313,6 +1313,8 @@ overlay 带入仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。
 
 `qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
 不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
+原 Worker 可使用正式 GHCR 引用或固定内部镜像仓的同一已发布 amd64 digest。范围检查按原
+引用核验已部署和活动 Worker，回执同时记录现场引用及正式发布的 source 和 digest。
 资格使用独立 ECI Pod、用途凭据和临时工作区。沿原门禁从现场 Worker Pod spec 和它挂载的
 配置推导并验证 NetworkPolicy 声明，同时拒绝 ACS 维护网络证据。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
 候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
