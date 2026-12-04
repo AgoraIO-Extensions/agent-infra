@@ -21,6 +21,7 @@ import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
 import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
+import { assertMaintenanceSource } from "../deploy/ack/isolated-maintenance.ts";
 import {
 	originalCodexRecoveryStatus,
 	recoverOriginalCodex,
@@ -5028,6 +5029,8 @@ for (const outcome of [
 	"activation-unknown",
 	"validation-ref-mismatch",
 	"expired-plan",
+	"wrong-plan-target",
+	"tampered-plan-source",
 	"web-drift",
 	"web-reread-drift",
 ]) {
@@ -5569,10 +5572,37 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			},
 			pvc: { name: "c1-original", uid: "original-pvc" },
 		};
+		const protectedExecution = (sha, command) => {
+			const env = {
+				GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+				GITHUB_EVENT_NAME: "workflow_dispatch",
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_WORKFLOW_REF:
+					"AgoraIO-Extensions/agent-infra/.github/workflows/maintain-ack-4405.yml@refs/heads/main",
+				GITHUB_SHA: sha,
+				ACK_4405_COMMAND: command,
+			};
+			assertMaintenanceSource(env);
+			return env.GITHUB_SHA;
+		};
+		const planExecutorSource = protectedExecution(
+			request.executorSource,
+			"plan-codex-recovery",
+		);
+		const adoptionExecutorSource = protectedExecution(
+			"d".repeat(40),
+			"adopt-codex-recovery",
+		);
+		const statusExecutorSource = protectedExecution(
+			"e".repeat(40),
+			"codex-recovery-status",
+		);
 		let planning = true;
 		let frozenValidation;
 		const adoption = {
 			operation: "adopt",
+			executorSource: adoptionExecutorSource,
 			request,
 			directory: join(directory, "adopt"),
 			target: trusted,
@@ -5647,18 +5677,29 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 		const planDir = join(directory, "plan");
 		await mkdir(planDir, { mode: 0o700 });
 		await mkdir(adoption.directory, { mode: 0o700 });
+		await assert.rejects(
+			recoverOriginalCodex({
+				...adoption,
+				operation: "plan",
+				directory: planDir,
+			}),
+			/ACK_4405_ADOPTION_EXECUTOR_SOURCE_INVALID/u,
+		);
 		const plan = await recoverOriginalCodex({
 			...adoption,
 			operation: "plan",
+			executorSource: planExecutorSource,
 			directory: planDir,
 		});
 		assert.equal(plan.status, "planned");
+		assert.equal(plan.planExecutorSource, planExecutorSource);
 		assert.match(plan.validationRef, /^template-[a-f0-9]{64}$/u);
 		assert.deepEqual(order.splice(0), ["claim"]);
 		await assert.rejects(
 			recoverOriginalCodex({
 				...adoption,
 				operation: "plan",
+				executorSource: planExecutorSource,
 				directory: planDir,
 			}),
 			/ACK_4405_ADOPTION_ALREADY_PLANNED/u,
@@ -5672,6 +5713,7 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 			const snapshot = await f.save(join(directory, "named-slot.json"), {
 				slot,
 				request,
+				executorSource: statusExecutorSource,
 				target: trusted,
 			});
 			const recovered = execFileSync(
@@ -5682,15 +5724,23 @@ catch (error) { if(error.message !== "fixture reached transport") throw error; }
 					`
 import { readFileSync } from "node:fs";
 import { originalCodexRecoveryStatus } from "./deploy/ack/isolated-recovery-adoption.ts";
-const { slot, request, target } = JSON.parse(readFileSync(process.argv[1]));
-const result = await originalCodexRecoveryStatus({ request, target, get: () => slot, successorState: "not-found" });
-process.stdout.write(result.validationRef);
+const { slot, request, executorSource, target } = JSON.parse(readFileSync(process.argv[1]));
+const result = await originalCodexRecoveryStatus({ request, executorSource, target, get: () => slot, successorState: "not-found" });
+process.stdout.write(JSON.stringify(result));
 `,
 					snapshot,
 				],
 				{ cwd: repositoryRoot, encoding: "utf8" },
 			);
-			assert.equal(recovered, plan.validationRef);
+			assert.equal(JSON.parse(recovered).validationRef, plan.validationRef);
+			assert.equal(
+				JSON.parse(recovered).planExecutorSource,
+				planExecutorSource,
+			);
+			assert.equal(
+				JSON.parse(recovered).statusExecutorSource,
+				statusExecutorSource,
+			);
 		}
 		planning = false;
 		if (outcome === "expired-plan") {
@@ -5703,7 +5753,26 @@ process.stdout.write(result.validationRef);
 				: plan.validationRef;
 		if (outcome === "web-drift")
 			f.cluster.get("deployment/agent-infra-web").spec.replicas += 1;
-		const result = recoverOriginalCodex(adoption);
+		if (outcome === "tampered-plan-source") {
+			const candidateSlot = f.cluster.get(`secret/${candidateReceiptName}`);
+			const marker = JSON.parse(
+				Buffer.from(candidateSlot.data[recoveryAdoptionAttemptKey], "base64"),
+			);
+			candidateSlot.data[recoveryAdoptionAttemptKey] = Buffer.from(
+				JSON.stringify({
+					...marker,
+					executorSource: adoptionExecutorSource,
+				}),
+			).toString("base64");
+		}
+		const result = recoverOriginalCodex(
+			outcome === "wrong-plan-target"
+				? {
+						...adoption,
+						target: { ...trusted, namespaceUid: "different-namespace-uid" },
+					}
+				: adoption,
+		);
 		if (outcome.startsWith("adopted") || outcome === "activation-unknown") {
 			if (outcome === "activation-unknown")
 				await assert.rejects(
@@ -5714,6 +5783,8 @@ process.stdout.write(result.validationRef);
 				const receipt = await result;
 				assert.equal(receipt.status, "active");
 				assert.equal(receipt.observedRevision, 31);
+				assert.equal(receipt.planExecutorSource, planExecutorSource);
+				assert.equal(receipt.adoptionExecutorSource, adoptionExecutorSource);
 			}
 			assert.deepEqual(order, [
 				"check",
@@ -5745,6 +5816,8 @@ process.stdout.write(result.validationRef);
 					["check"],
 				],
 				"expired-plan": [/ACK_4405_CANDIDATE_BINDING_INVALID/u, []],
+				"wrong-plan-target": [/ACK_4405_ADOPTION_PLAN_DRIFT/u, []],
+				"tampered-plan-source": [/ACK_4405_ADOPTION_PLAN_DRIFT/u, []],
 				"web-drift": [/ACK_4405_BASELINE_OBJECT_DRIFT/u, []],
 				"web-reread-drift": [/ACK_4405_BASELINE_OBJECT_DRIFT/u, ["check"]],
 			};
@@ -5757,15 +5830,25 @@ process.stdout.write(result.validationRef);
 				recoverOriginalCodex(adoption),
 				/ACK_4405_ADOPTION_ALREADY_ATTEMPTED/u,
 			);
-		const status = await originalCodexRecoveryStatus({
+		const statusInput = {
 			request,
+			executorSource: statusExecutorSource,
 			target: trusted,
 			directory,
 			successorState: successor ? "present" : "not-found",
 			installed: successor,
 			get,
 			kubectl,
-		});
+		};
+		if (outcome === "tampered-plan-source") {
+			await assert.rejects(originalCodexRecoveryStatus(statusInput));
+			return;
+		}
+		const status = await originalCodexRecoveryStatus(statusInput);
+		assert.equal(status.planExecutorSource, planExecutorSource);
+		assert.equal(status.statusExecutorSource, statusExecutorSource);
+		if (successor)
+			assert.equal(status.adoptionExecutorSource, adoptionExecutorSource);
 		assert.equal(
 			status.status,
 			outcome.startsWith("adopted") || outcome === "activation-unknown"

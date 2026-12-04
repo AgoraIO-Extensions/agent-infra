@@ -372,7 +372,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 			const successorState = readHelmSuccessor(kube, 30);
 			report.stdout(JSON.stringify(await originalCodexRecoveryStatus({
-				request, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory, successorState,
+				request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory, successorState,
 				installed: successorState === "present" ? readStoredRevision(get, 31) : undefined,
 				get, kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
 			})));
@@ -478,13 +478,13 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			requireValue(candidate.digest !== initial.codexImage.digest && initial.boundRevision === 30 &&
 				initial.runtimeDigest === initial.liveRuntimeDigest, "ADOPTION_BASELINE_INVALID");
 			const { recoverOriginalCodex, readRecoveryAdoptionRequest } = await import("./isolated-recovery-adoption.ts");
-			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"), env.GITHUB_SHA);
+			const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 			const readRelease = (revision: number) => readStoredRevision(get, revision);
 			let phase: "preflight" | "claim" | "helm" | "consumer-readback" | "activate" = "preflight";
 			try {
 				const result = await recoverOriginalCodex({
 					operation: selected === "plan-codex-recovery" ? "plan" : "adopt",
-					request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
+					executorSource: env.GITHUB_SHA!, request, target, directory, imageDigest: candidate.digest, activeImage: initial.codexImage.source,
 					previous: readRelease(30), get, readRelease,
 					kubectl: (args, input) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], { input, timeout: 330_000 }),
 					helm: (dryRun, values, expectedHash) => JSON.parse(run("helm", [
@@ -519,7 +519,8 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			} catch (error) {
 				if (phase === "preflight") throw error;
 				report.stdout(JSON.stringify({ kind: "ack-4405-recovery-adoption", publicationId: request.publicationId,
-					candidateOperation: request.candidateOperation, status: "unconfirmed", phase, businessVerified: false }));
+					candidateOperation: request.candidateOperation, status: "unconfirmed", phase,
+					planExecutorSource: request.executorSource, executorSource: env.GITHUB_SHA, businessVerified: false }));
 				throw new MaintenanceError("ACK_4405_ADOPTION_UNCONFIRMED");
 			}
 			return;

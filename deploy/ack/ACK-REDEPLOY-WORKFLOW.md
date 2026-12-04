@@ -1389,8 +1389,8 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 
 在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，发布者通过原私有
 供给在 `ack4405-maintenance` 加入具名
-`codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（运行受保护
-main 的完整 SHA）、`candidateOperation`（资格 workflow 的 `run/attempt`）、具名
+`codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（制定计划时
+受保护 main 的完整 SHA）、`candidateOperation`（资格 workflow 的 `run/attempt`）、具名
 `publicationId`、原 C1 的 `pvc.name` 和 `pvc.uid`，以及从原 Worker 策略读取的 `capacity`。
 容量对象使用 `schemaVersion: 1`、`resourceProfileRef`、`resources`，按实际策略提供
 `storageSize`、`storageClassName`、`workspaceSnapshotEgress` 和
@@ -1404,7 +1404,9 @@ main 的完整 SHA）、`candidateOperation`（资格 workflow 的 `run/attempt`
    采用字节、`validationRef` 和 r31 渲染指纹，回执状态为 `planned`。
 2. 私有供给维护者把计划的 `validationRef` 写入同一 `publicationId` 的原授权供给。原管理员
    从原同源入口确认该候选仍获批准后，创建 prepared 记录。所有后续操作沿用该计划；
-   已有计划或计划过期、漂移时停止并回读原操作。
+   已有计划或计划过期、漂移时停止并回读原操作。main 正常推进时保留原供给的
+   `executorSource` 和原批准引用。采用和状态查询各自核验本次受保护 main 的执行提交，
+   并独立记录计划、采用或查询的完整 SHA。
 3. 在同一队列派发 `adopt-codex-recovery`。执行器从具名目标恢复计划中的验证字节，
    核对原批准引用、prepared 记录和剩余有效期。写前复读 r30 清单中的全部现场对象，拒绝
    范围外漂移。按原资源版本 CAS 标记采用尝试，再复读 r30/r31、现场对象和 prepared。
