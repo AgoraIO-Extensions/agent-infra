@@ -1,0 +1,65 @@
+# 本机设置
+
+为本机启用巡检定时任务和 Codex hooks。每人每台机器执行一次；换了 checkout 位置、通知方式或重装 Codex 后再执行一次。
+只写用户级配置，不改仓库。
+
+在 Codex Desktop 里新开一个专用对话执行。巡检 heartbeat 挂在这个对话上，每 15 分钟在这里跑一轮，这个对话只用于巡检。
+巡检的行为和 hooks 的入口见[开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)。
+
+## 1. 探查
+
+只读，逐项记下结果：
+
+- 工具：本对话能否调用 `automation_update`。不能调用时停下，请用户在 Codex Desktop 新开对话再执行 `/deliver setup`。
+- 本对话 ID：`printenv CODEX_THREAD_ID`。
+- main checkout：已有 hooks 指向的 checkout 位置；它是否干净、是否停在 `origin/main` 的 detached HEAD。
+- hooks：`$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`）里 `SessionStart`、`PreToolUse`、`UserPromptSubmit`、`Stop`
+  是否都指向 `<checkout>/scripts/dev-agents/hook.mjs`。
+- 定时任务：`automation_update` 查看是否已有名为 `agent-infra 巡检` 的任务，记下 id、目标对话和状态。
+- 命令：`command -v node gh git codex` 都有结果。`codex` 用于唤醒。
+- 通知：用户级共享信息里给人的发送命令（例如企业微信），消息从 stdin 传入。
+- 旧任务：macOS 上 `launchctl list | grep -i agent-infra` 列出的巡检或唤醒任务。
+- 状态目录：`node <checkout>/scripts/dev-agents/state.mjs --help` 第一行给出的目录。
+
+完成条件：每一项都有结果。
+
+## 2. 逐节确认
+
+按下列顺序逐节问用户，一节得到回答再问下一节。每节先给推荐答案，让用户一个字就能接受；探查结果已经符合推荐的节直接跳过。
+
+- **A. main checkout**：推荐仓库同级目录下的 `agent-infra-main`，干净，停在 `origin/main` 的 detached HEAD。已有 checkout 停在
+  分支上时，推荐 `git switch --detach origin/main`；有未提交改动时只报告，不改动它。
+- **B. hooks**：推荐按开发 Harness 的四个入口登记，合并进已有 `hooks.json`，保留其他条目。
+- **C. 巡检**：推荐 heartbeat，每 15 分钟一次，目标为本对话。
+- **D. 通知**：推荐使用探查到的发送命令；没有就不配，需要人处理的事项只写本地。
+- **E. 旧任务**：推荐在首次 heartbeat 巡检成功后卸载探查到的旧巡检和唤醒任务。
+
+完成条件：每节都有用户确认的答案。
+
+## 3. 写入
+
+已有的条目原地更新，不重复创建。
+
+1. A：checkout 不存在时从本仓库的 origin `git clone`，再 `git switch --detach origin/main`。
+2. B：合并写入 `hooks.json`，写完回读确认是合法 JSON，原有其他条目仍在。
+3. C：调用 `automation_update`。已有任务用 `mode: "update"` 和原 id，否则用 `mode: "create"`；`kind: "heartbeat"`、
+   `destination: "thread"`、`targetThreadId` 为本对话 ID、`name: "agent-infra 巡检"`、`rrule: "FREQ=MINUTELY;INTERVAL=15"`、
+   `status: "ACTIVE"`。prompt 写成下面这段，`--notify` 只在 D 配了命令时加：
+
+   ```text
+   运行 node <checkout>/scripts/dev-agents/patrol.mjs --refresh --wake --notify '<发送命令>'，把输出的第一行原样汇报一句。
+   若 <状态目录>/patrol/retire-launchd.txt 存在且本次巡检退出码为 0，对其中每行的 label 执行
+   launchctl bootout gui/$(id -u)/<label>，再删除该文件。然后结束本轮；输出里的发现已按负责关系通知到各会话，不在本对话处理。
+   ```
+
+4. E：确认卸载且探查到旧任务时，把它们的 label 逐行写入 `<状态目录>/patrol/retire-launchd.txt`。
+
+完成条件：A、B、C 已写入并回读一致；E 的文件已写入或无需写入。
+
+## 4. 验证
+
+1. 用 `automation_update` 回读任务：状态 ACTIVE、目标为本对话，rrule 和 prompt 与第 3 步一致。
+2. 手动运行一次 prompt 里的巡检命令：退出码为 0（2 表示有读取失败，按输出的“未完成”项排查后重跑），
+   `<状态目录>/patrol/last.json` 的 `at` 是本次运行时间。
+
+完成条件：两项都通过。向用户汇报写入了什么，并说明首次 heartbeat 会在 15 分钟内于本对话运行，成功后按 E 卸载旧任务。

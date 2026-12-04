@@ -2,8 +2,10 @@
 // Periodic patrol for this repository's Codex sessions. It reads open PRs,
 // unresolved blockers in local state, deploy targets and global conditions,
 // writes notices for the owning main sessions, and sends one message to a
-// human for items no live session can act on. It never writes GitHub, never
-// dispatches work and never triggers deploys; it only writes local state.
+// human for items no live session can act on. With --wake it also queues one
+// fixed message to the sessions whose Issues waited on a blocker that was
+// resolved. It never writes GitHub, never dispatches work and never triggers
+// deploys.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -11,6 +13,7 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statfsSync,
@@ -39,6 +42,7 @@ export const REPOSITORY = "AgoraIO-Extensions/agent-infra";
 export const STALE_DRAFT_HOURS = 12;
 export const MAX_BEHIND = 20;
 export const IDLE_SESSION_HOURS = 24;
+export const WAKE_WINDOW_HOURS = 24;
 export const MIN_FREE_GIB = 50;
 export const DEPLOY_TARGETS = ["production", "p1"];
 const QUEUED_ALERT_MINUTES = 60;
@@ -567,6 +571,93 @@ export function deliver(
 	return result;
 }
 
+// wakeups() is pure: for each blocker resolved within the window, one wake-up
+// per owner session of the Issues that waited on it. Only Codex sessions that
+// still exist are woken, and a resolution already woken is skipped.
+export function wakeups(blockers, { owners, sessionStatus, woken = {}, now }) {
+	const due = [];
+	for (const record of blockers) {
+		if (record.status !== "resolved") continue;
+		const at = Date.parse(record.updatedAt ?? "");
+		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000)) continue;
+		const issues = new Map();
+		for (const issue of record.waiting ?? []) {
+			const session = owners[issue]?.session;
+			if (!["active", "idle"].includes(sessionStatus(session))) continue;
+			issues.set(session, [...(issues.get(session) ?? []), issue]);
+		}
+		for (const [session, waited] of issues) {
+			const id = `${session}|${record.key}|${record.updatedAt}`;
+			if (woken[id]) continue;
+			const conclusion = String(record.conclusion ?? "").slice(0, 200);
+			due.push({
+				id,
+				session,
+				key: record.key,
+				issues: waited,
+				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${waited.map((issue) => `#${issue}`).join("、")} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
+			});
+		}
+	}
+	return due;
+}
+
+// wake() sends each due wake-up through `run` and records it in local state,
+// so a failed send is retried next round and a sent one is not repeated.
+export function wake(
+	due,
+	{ dir = stateDir(), now = new Date(), dryRun = false, run } = {},
+) {
+	const list = (items) =>
+		items.map(({ session, key, issues }) => ({ session, key, issues }));
+	if (dryRun) return { woken: list(due), errors: [] };
+	const folder = join(dir, "patrol");
+	const path = join(folder, "woken.json");
+	const woken = readJson(path, {});
+	const sent = [];
+	const errors = [];
+	for (const item of due) {
+		const outcome = run(item.session, item.text);
+		if (outcome === true) {
+			woken[item.id] = utcNow(now);
+			sent.push(item);
+		} else errors.push(`wake ${item.key} → ${item.session}: ${outcome}`);
+	}
+	for (const id of Object.keys(woken)) {
+		const at = Date.parse(id.slice(id.lastIndexOf("|") + 1));
+		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000))
+			delete woken[id];
+	}
+	mkdirSync(folder, { recursive: true, mode: 0o700 });
+	writeJson(path, woken);
+	return { woken: list(sent), errors };
+}
+
+// The Desktop app server answers on the control socket; without it, codex
+// falls back to its local daemon.
+export function codexQueue({
+	home = codexHome(),
+	bin = process.env.CODEX_BIN || "codex",
+} = {}) {
+	const socket = join(home, "app-server-control", "app-server-control.sock");
+	return (session, message) => {
+		const args = [
+			"queue",
+			"--thread",
+			session,
+			"--resume",
+			"--message",
+			message,
+		];
+		if (existsSync(socket))
+			args.push("--remote", `unix://${realpathSync(socket)}`);
+		const result = spawnSync(bin, args, { encoding: "utf8", timeout: 120_000 });
+		return result.status === 0
+			? true
+			: `codex queue 退出码 ${result.status ?? result.signal ?? result.error?.code}：${(result.stderr ?? "").split("\n").find(Boolean)?.slice(0, 200) ?? ""}`;
+	};
+}
+
 function gh(args, timeout = 60_000) {
 	return execFileSync("gh", args, {
 		encoding: "utf8",
@@ -676,6 +767,7 @@ export async function patrol({
 	diskPath = homedir(),
 	targets = DEPLOY_TARGETS,
 	notify = null,
+	wake: send = null,
 	dryRun = false,
 	now = new Date(),
 } = {}) {
@@ -723,6 +815,19 @@ export async function patrol({
 					now,
 				});
 		const delivery = deliver(outcome, { dir, now, notify, dryRun });
+		// Blockers are re-read so resolutions made in this round, and those a
+		// session recorded since the last round, both wake their waiters.
+		const wakes = send
+			? wake(
+					wakeups(listBlockers({ dir }), {
+						owners: snapshot.owners,
+						sessionStatus: (id) => sessionStatus(id, snapshot.sessions, now),
+						woken: readJson(join(dir, "patrol", "woken.json"), {}),
+						now,
+					}),
+					{ dir, now, dryRun, run: send },
+				)
+			: { woken: [], errors: [] };
 		const report = {
 			at: utcNow(now),
 			dryRun,
@@ -737,8 +842,9 @@ export async function patrol({
 			),
 			resolutions: outcome.resolutions,
 			delivery,
+			wakes: wakes.woken,
 			evaluated: outcome.evaluated,
-			errors: [...outcome.errors, ...(delivery.errors ?? [])],
+			errors: [...outcome.errors, ...(delivery.errors ?? []), ...wakes.errors],
 		};
 		if (!dryRun) writeJson(join(dir, "patrol", "last.json"), report);
 		return report;
@@ -761,6 +867,10 @@ export function formatReport(report) {
 	}
 	for (const item of report.resolutions)
 		lines.push(`- 已解决卡点 ${item.key}：${item.conclusion}`);
+	for (const item of report.wakes ?? [])
+		lines.push(
+			`- ${report.dryRun ? "将唤醒" : "已唤醒"}会话 ${item.session}：卡点 ${item.key} 已解除（${item.issues.map((issue) => `#${issue}`).join("、")}）`,
+		);
 	lines.push(
 		`通知：会话 ${report.delivery.notices.length} 条；需要人处理 ${report.delivery.human.length} 项${
 			report.delivery.human.length
@@ -774,10 +884,11 @@ export function formatReport(report) {
 	return lines.join("\n");
 }
 
-const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
+const usage = `用法：node scripts/dev-agents/patrol.mjs [--refresh] [--wake] [--notify '<shell 命令>'] [--targets production,p1] [--dry-run] [--json]
   --refresh  先把脚本所在的 checkout 快进到最新 main（仅当它干净且停在 detached HEAD），供下一轮使用。
+  --wake     卡点解除后用 \`codex queue --resume\` 唤醒在等它的负责会话，每次解除只唤醒一次；\`CODEX_BIN\` 可指定 codex 路径。
   --notify   需要人处理的事项通过该命令发送，消息从 stdin 传入；同一事项同一状态只发送一次。
-  --dry-run  只输出发现，不写通知、不发送、不更新卡点。`;
+  --dry-run  只输出发现和将唤醒的会话，不写通知、不发送、不唤醒、不更新卡点。`;
 
 export async function main(argv = process.argv.slice(2), out = console.log) {
 	if (argv.includes("--help")) {
@@ -800,6 +911,7 @@ export async function main(argv = process.argv.slice(2), out = console.log) {
 		.filter(Boolean);
 	const report = await patrol({
 		notify: shellNotifier(value("--notify")),
+		wake: argv.includes("--wake") ? codexQueue() : null,
 		targets: targets ?? DEPLOY_TARGETS,
 		dryRun: argv.includes("--dry-run"),
 	});
