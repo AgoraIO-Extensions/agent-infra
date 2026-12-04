@@ -175,6 +175,9 @@ spec:
             {{- end }}
             {{- if .Values.files.enabled }}
             - {name: PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE, value: {{ .Values.files.configurationFile | quote }} }
+            {{- if .Values.postgres.bootstrapInstallationId }}
+            - {name: PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS, value: "true"}
+            {{- end }}
             {{- end }}
             {{- if .Values.operations.enabled }}
             - {name: AGENT_INFRA_OPERATIONS_CONFIG_FILE, value: /var/run/agent-infra/operations/configuration.json}

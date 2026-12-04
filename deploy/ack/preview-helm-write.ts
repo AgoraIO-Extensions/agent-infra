@@ -83,6 +83,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	const staged = await render(true);
 	await gate(staged);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
+	assertMaterialsCurrent?.();
 	bootstrapPreviewRegistryPull(pullSecret, staged.documents, kube);
 	assertMaterialsCurrent?.();
 	const archive = await measurePreviewTemplatePreflight({
@@ -114,6 +115,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 	try {
 		runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv);
 		single.prepare(firstInstall);
+		assertMaterialsCurrent?.();
 		bootstrapPreviewRegistryPull(pullSecret, final.documents, kube);
 		checkState();
 		const fenced = updateSlot("helm-start", namespace, release, {
@@ -141,8 +143,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, kube, he
 				const live = livePlan.find(item => item.templateId === expected.templateId);
 				assert(live && pinnedFields.every(field => live[field] === expected[field]), "PREVIEW_PUBLICATION_CHANGED");
 			}
+			assertMaterialsCurrent?.();
 			publicationPhase("activate");
 		}
+		assertMaterialsCurrent?.();
 		single.publish();
 		const revision = deployedPreviewRevision(slot);
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);

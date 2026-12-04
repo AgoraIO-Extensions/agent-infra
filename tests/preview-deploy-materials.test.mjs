@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -12,7 +13,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
+import { parseAllDocuments } from "yaml";
 import {
 	projectPreviewDeployMaterials,
 	provisionPreviewDeployMaterials,
@@ -68,6 +71,17 @@ function fixture(t, id = "p2") {
 		"material/oidc-client-secret": encode("synthetic-oidc-secret"),
 	};
 	const { files, ...binding } = descriptor;
+	const configSha256 = createHash("sha256")
+		.update(
+			JSON.stringify({
+				files: Object.entries(files).sort(),
+				keys: [
+					JSON.stringify(["oidc", "secret", "material/oidc-client-secret"]),
+				],
+			}),
+		)
+		.digest("hex");
+	Object.assign(binding, { configSha256, clusterUid: "cluster-fixture" });
 	const secret = {
 		apiVersion: "v1",
 		kind: "Secret",
@@ -82,7 +96,7 @@ function fixture(t, id = "p2") {
 			},
 		},
 		data: {
-			"binding.json": encode({ ...binding, privateCommit }),
+			"binding.json": encode(binding),
 			"material.json": encode(data),
 		},
 	};
@@ -204,12 +218,12 @@ test("rejects foreign scope, untrusted caller, stale binding, unselected paths a
 		{ namespaceUid: uid },
 		{ installationId: version },
 		{ version: uid },
-		{ privateCommit: "a".repeat(40) },
+		{ configSha256: "a".repeat(64) },
+		{ clusterUid: "another-cluster" },
 	]) {
 		const f = fixture(t);
 		f.secret.data["binding.json"] = encode({
 			...f.binding,
-			privateCommit,
 			...change,
 		});
 		await assert.rejects(f.project(), invalid);
@@ -368,10 +382,10 @@ test("Postgres role material supplies values to the approved SQL template", asyn
 		[path]: encode({ PLATFORM: "synthetic-password-45678" }),
 	});
 	await f.project();
-	assert.equal(
-		readFileSync(join(f.root, ".secrets/p2", path), "utf8"),
-		"ALTER ROLE platform PASSWORD 'synthetic-password-45678';\n",
-	);
+	const sql = readFileSync(join(f.root, ".secrets/p2", path), "utf8");
+	assert.ok(!sql.includes("synthetic-password-45678"));
+	assert.match(sql, /ALTER ROLE platform PASSWORD 'SCRAM-SHA-256/);
+	assert.match(sql, /SET log_min_error_statement = 'panic'/);
 });
 
 test("a pinned installation requires the same live UID before reading raw values", async (t) => {
@@ -386,7 +400,6 @@ test("a pinned installation requires the same live UID before reading raw values
 	});
 	f.secret.data["binding.json"] = encode({
 		...f.binding,
-		privateCommit,
 		namespaceUid: uid,
 	});
 	await assert.rejects(
@@ -404,4 +417,277 @@ test("a pinned installation requires the same live UID before reading raw values
 	const current = await f.project();
 	f.env.GITHUB_RUN_ATTEMPT = "2";
 	assert.throws(current, invalid);
+});
+
+test("an unrelated approved private commit does not rotate selected deployment materials", async (t) => {
+	const f = fixture(t);
+	f.clear();
+	await f.provision();
+	const writes = f.calls.filter(([command]) =>
+		["create", "replace"].includes(command),
+	).length;
+	f.env.PREVIEW_PRIVATE_SHA = "a".repeat(40);
+	await f.project();
+	assert.equal(
+		f.calls.filter(([command]) => ["create", "replace"].includes(command))
+			.length,
+		writes,
+	);
+});
+
+// Explicit opt-in for a temporary PostgreSQL process, matching the existing database bootstrap fixture.
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: Direct node --test fixture outside Turbo.
+const pgBin = process.env.ACK_NATIVE_PG_BIN;
+test("failed preview role initialization keeps password and verifier out of client and server logs", {
+	skip: !pgBin,
+	timeout: 30_000,
+}, async (t) => {
+	const f = fixture(t);
+	const path = "material/postgres-initialization.sql";
+	const password = "synthetic-preview-role-password";
+	f.put(".secrets/p2/secrets.json", {
+		items: {
+			oidc: { keys: { secret: "material/oidc-client-secret" } },
+			init: { keys: { "01-roles.sql": path } },
+		},
+	});
+	f.put(f.descriptorPath, {
+		...f.descriptor,
+		files: { ...f.descriptor.files, [path]: "role-passwords" },
+	});
+	writeFileSync(
+		join(f.root, "environments/p2/postgres-initialization.sql"),
+		"CREATE ROLE slot_login LOGIN PASSWORD '@@PASSWORD_SLOT@@';\n\\connect postgres\nALTER ROLE missing_role PASSWORD '@@PASSWORD_SLOT@@';\n",
+		{ mode: 0o600 },
+	);
+	f.clear();
+	await f.provision({ ...f.data, [path]: encode({ SLOT: password }) });
+	await f.project();
+	const archive = join(f.root, ".secrets/p2", path);
+	const run = (name, args, env = {}) =>
+		spawnSync(join(pgBin, name), args, {
+			env: { ...process.env, ...env },
+			encoding: "utf8",
+			timeout: 15_000,
+		});
+	const directory = join(f.root, "pg");
+	const log = join(f.root, "pg.log");
+	const admin = "synthetic-preview-admin-password";
+	const passwordFile = join(f.root, "admin-password");
+	writeFileSync(passwordFile, admin + "\n", { mode: 0o600 });
+	assert.equal(
+		run("initdb", [
+			"-D",
+			directory,
+			"-U",
+			"bootstrap",
+			"--auth-local=scram-sha-256",
+			"--auth-host=scram-sha-256",
+			"--pwfile",
+			passwordFile,
+			"--no-locale",
+			"--encoding=UTF8",
+		]).status,
+		0,
+	);
+	assert.equal(
+		run("pg_ctl", [
+			"-D",
+			directory,
+			"-l",
+			log,
+			"-o",
+			`-c listen_addresses='' -k ${f.root} -c log_statement=all`,
+			"-w",
+			"start",
+		]).status,
+		0,
+	);
+	try {
+		const failed = run(
+			"psql",
+			["-X", "-h", f.root, "-U", "bootstrap", "-d", "postgres", "-f", archive],
+			{ PGPASSWORD: admin },
+		);
+		assert.equal(failed.status, 3);
+		assert.match(failed.stderr, /42704/);
+		assert.equal(
+			run(
+				"psql",
+				[
+					"-X",
+					"-h",
+					f.root,
+					"-U",
+					"slot_login",
+					"-d",
+					"postgres",
+					"-c",
+					"SELECT 1;",
+				],
+				{ PGPASSWORD: password },
+			).status,
+			0,
+		);
+		for (const output of [
+			failed.stdout,
+			failed.stderr,
+			readFileSync(log, "utf8"),
+		]) {
+			assert.ok(
+				!output.includes(password) && !output.includes("SCRAM-SHA-256$"),
+			);
+		}
+	} finally {
+		assert.equal(
+			run("pg_ctl", ["-D", directory, "-m", "fast", "-w", "stop"]).status,
+			0,
+		);
+	}
+});
+
+// Explicit opt-in to a locally available, immutable PostgreSQL 16 image.
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: Direct node --test fixture outside Turbo.
+const pgImage = process.env.ACK_PREVIEW_POSTGRES16_IMAGE;
+test("the PostgreSQL 16 entrypoint and rendered startup probe keep failed role initialization incomplete", {
+	skip: !pgImage,
+	timeout: 120_000,
+}, async (t) => {
+	assert.match(pgImage, /^[a-z0-9./-]+@sha256:[a-f0-9]{64}$/);
+	const db = (...args) =>
+		spawnSync("docker", args, { encoding: "utf8", timeout: 15_000 });
+	const rendered = execFileSync(
+		"helm",
+		[
+			"template",
+			"fixture",
+			"deploy/ack/chart",
+			"--namespace",
+			"agent-infra-preview-p2",
+			"--show-only",
+			"templates/postgres.yaml",
+			"--set",
+			"postgres.enabled=true",
+			"--set",
+			"postgres.initializationSecret=fixture-init",
+			"--set",
+			"postgres.requireRoleInitialization=true",
+			"--set",
+			"postgres.bootstrapInstallationId=" + installationId,
+		],
+		{ encoding: "utf8" },
+	);
+	const manifest = parseAllDocuments(rendered)
+		.map((doc) => doc.toJSON())
+		.find((doc) => doc.kind === "StatefulSet");
+	const startupProbe =
+		manifest.spec.template.spec.containers[0].startupProbe.exec.command;
+	const admin = "synthetic-preview-container-admin";
+	const password = "synthetic-preview-container-role";
+	const path = "material/postgres-initialization.sql";
+	for (const shouldFail of [false, true]) {
+		const f = fixture(t);
+		f.put(".secrets/p2/secrets.json", {
+			items: {
+				oidc: { keys: { secret: "material/oidc-client-secret" } },
+				init: { keys: { "01-roles.sql": path } },
+			},
+		});
+		f.put(f.descriptorPath, {
+			...f.descriptor,
+			files: { ...f.descriptor.files, [path]: "role-passwords" },
+		});
+		writeFileSync(
+			join(f.root, "environments/p2/postgres-initialization.sql"),
+			"CREATE ROLE slot_login LOGIN PASSWORD '@@PASSWORD_SLOT@@';\n" +
+				(shouldFail
+					? "\\connect postgres\nALTER ROLE missing_role PASSWORD '@@PASSWORD_SLOT@@';\n"
+					: ""),
+			{ mode: 0o600 },
+		);
+		f.clear();
+		await f.provision({ ...f.data, [path]: encode({ SLOT: password }) });
+		await f.project();
+		const copy = join(f.root, "role-init.sql");
+		writeFileSync(copy, readFileSync(join(f.root, ".secrets/p2", path)), {
+			mode: 0o644,
+		});
+		const created = db(
+			"create",
+			"--pull=never",
+			"--network=none",
+			"-e",
+			"POSTGRES_USER=bootstrap",
+			"-e",
+			"POSTGRES_PASSWORD=" + admin,
+			pgImage,
+			"-c",
+			"log_statement=all",
+		);
+		assert.equal(created.status, 0, "isolated PostgreSQL container setup");
+		const container = created.stdout.trim();
+		try {
+			assert.equal(
+				db("cp", copy, container + ":/docker-entrypoint-initdb.d/01-roles.sql")
+					.status,
+				0,
+			);
+			assert.equal(db("start", container).status, 0);
+			const state = () =>
+				db(
+					"inspect",
+					"--format",
+					"{{.State.Status}}/{{.State.ExitCode}}",
+					container,
+				).stdout.trim();
+			const probe = () => db("exec", container, ...startupProbe);
+			const wait = async (condition) => {
+				for (let tries = 0; tries < 150; tries++) {
+					if (condition()) return;
+					await delay(200);
+				}
+				assert.fail("isolated PostgreSQL did not reach the expected state");
+			};
+			if (shouldFail) {
+				await wait(() => state() === "exited/3");
+				const failure = db("logs", container);
+				assert.match(failure.stderr, /42704/);
+				assert.equal(db("start", container).status, 0);
+			}
+			const login = () =>
+				db(
+					"exec",
+					"-e",
+					"PGPASSWORD=" + password,
+					container,
+					"psql",
+					"-XwAt",
+					"-h",
+					"127.0.0.1",
+					"-U",
+					"slot_login",
+					"-d",
+					"postgres",
+					"-c",
+					"SELECT current_user",
+				);
+			await wait(() => login().stdout.trim() === "slot_login");
+			assert.equal(probe().status, shouldFail ? 1 : 0);
+			const logs = db("logs", container);
+			for (const output of [
+				logs.stdout,
+				logs.stderr,
+				probe().stdout,
+				probe().stderr,
+			]) {
+				assert.ok(
+					!output.includes(password) &&
+						!output.includes(admin) &&
+						!output.includes("SCRAM-SHA-256$"),
+				);
+			}
+		} finally {
+			assert.equal(db("rm", "-fv", container).status, 0);
+		}
+	}
 });

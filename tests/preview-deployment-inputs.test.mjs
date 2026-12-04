@@ -83,7 +83,40 @@ function inputs(t, slots = ["p1"]) {
 
 function publisher(t, slot, command) {
 	const fixture = inputs(t, [...new Set(["p1", "p2", slot])]);
-	const { dir } = fixture;
+	const { dir, file } = fixture;
+	const requests = join(dir, "git-requests");
+	const kubeRequests = join(dir, "kube-requests");
+	if (slot !== "p1") {
+		const installation = {
+			schemaVersion: 1,
+			namespace: `agent-infra-preview-${slot}`,
+			installationId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		};
+		writeFileSync(
+			file(`.secrets/${slot}/material/installation.json`),
+			JSON.stringify({ ...installation, environment: slot }),
+		);
+		writeFileSync(
+			file(`environments/${slot}/deploy-materials.json`),
+			JSON.stringify({
+				...installation,
+				slot,
+				version: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+				files: {
+					"material/relay-key": "text",
+					"material/file-signing.pem": "pem",
+					"material/skill-signer.pem": "pem",
+					"material/oidc-client-secret": "text",
+				},
+			}),
+		);
+		writeFileSync(
+			file(`.secrets/${slot}/secrets.json`),
+			JSON.stringify({
+				items: { oidc: { keys: { secret: "material/oidc-client-secret" } } },
+			}),
+		);
+	}
 	const bin = join(dir, "fake-bin");
 	mkdirSync(bin);
 	const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
@@ -95,7 +128,10 @@ function publisher(t, slot, command) {
 			"\n" +
 			`
 		const {spawnSync}=require("node:child_process");
-		const args=process.argv.slice(2).map(arg=>arg===${JSON.stringify(remote)}?${JSON.stringify("file://" + dir)}:arg);
+		const source=${JSON.stringify(remote)}, local=${JSON.stringify("file://" + dir)};
+		const request=process.argv.slice(2);
+		require("node:fs").appendFileSync(${JSON.stringify(requests)},JSON.stringify(request)+"\\n");
+		const args=request.map(arg=>arg===source ? local : arg==="--remote="+source ? "--remote="+local : arg);
 		const r=spawnSync(${JSON.stringify(git)},args,{stdio:"inherit"});process.exit(r.status ?? 1);
 	`,
 		{ mode: 0o700 },
@@ -132,6 +168,7 @@ function publisher(t, slot, command) {
 			"\n" +
 			`
 		const fs=require("node:fs"),args=process.argv.slice(2), target=${JSON.stringify(secretFile)};
+		fs.appendFileSync(${JSON.stringify(kubeRequests)},JSON.stringify(args)+"\\n");
 		if(args.includes("patch")){
 			if(!args.includes(${JSON.stringify(`${slot}-deploy-input`)}))process.exit(1);
 			const patch=args[args.indexOf("--patch-file")+1],s=fs.lstatSync(patch);
@@ -161,7 +198,15 @@ function publisher(t, slot, command) {
 		GITHUB_RUN_ATTEMPT: "2",
 		KUBERNETES_OIDC_AUDIENCE: "test",
 	};
-	return { ...fixture, env, event, secretFile, writeSource };
+	return {
+		...fixture,
+		env,
+		event,
+		secretFile,
+		writeSource,
+		requests,
+		kubeRequests,
+	};
 }
 
 test("publisher and consumer use the selected p2 inputs, binding and control Secret", (t) => {
@@ -199,9 +244,10 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 	}
 	writeFileSync(secretFile, saved);
 	const unpacked = readInputs(consumer, "fake", sha, env, "p2");
+	assert.equal(existsSync(join(unpacked, ".secrets/p2/same-material")), false);
 	assert.equal(
-		readFileSync(join(unpacked, ".secrets/p2/same-material"), "utf8"),
-		".secrets/p2/material/example",
+		existsSync(join(unpacked, "environments/p2/deploy-materials.json")),
+		true,
 	);
 	assert.ok(!existsSync(join(unpacked, ".secrets/p1")));
 	assert.ok(!existsSync(join(unpacked, ".secrets/prod")));
@@ -234,7 +280,11 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 });
 
 test("the protected Prepare resolver hashes the selected lane and rejects a foreign prefix", (t) => {
-	const { env, event, secretFile, commit, file } = publisher(t, "p2", "deploy");
+	const { env, event, secretFile, commit, file, requests } = publisher(
+		t,
+		"p2",
+		"deploy",
+	);
 	const runner = {
 		...env,
 		GITHUB_WORKFLOW_REF:
@@ -260,6 +310,18 @@ test("the protected Prepare resolver hashes the selected lane and rejects a fore
 	const saved = readFileSync(secretFile);
 	commit();
 	const binding = resolvePreviewRegistryTarget(runner);
+	const calls = readFileSync(requests, "utf8")
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	assert.equal(
+		calls.some((args) => args[0] === "clone"),
+		false,
+	);
+	assert.deepEqual(
+		calls.filter((args) => args[0] === "archive").map((args) => args.at(-1)),
+		[":(literal)agent-infra/environments/p2/lane.json"],
+	);
 	assert.deepEqual(binding, {
 		run: "42",
 		attempt: "2",
@@ -312,6 +374,12 @@ function checkSelectedAcceptanceInputs(slot, t) {
 	writeFileSync(file(taskPath), gitTask);
 	const source = commit();
 	const gitFiles = JSON.parse(gunzipSync(packInputs(dir, source, slot)));
+	if (slot !== "p1") {
+		delete gitFiles[taskPath];
+		delete gitFiles[`environments/${slot}/deploy-materials.json`];
+		delete gitFiles[`.secrets/${slot}/material/example`];
+		delete gitFiles[`.secrets/${slot}/same-material`];
+	}
 	writeSource({
 		[oidcKey]: b64(oidc),
 		[taskKey]: b64(task),
@@ -366,19 +434,23 @@ function checkSelectedAcceptanceInputs(slot, t) {
 	assert.equal(publishInputs(fallbackEnv).commit, source);
 	const fallback = unpack("fallback", fallbackEnv);
 	assert.equal(readFileSync(join(fallback, oidcPath), "utf8"), oidc);
-	assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
+	if (slot === "p1")
+		assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
+	else assert.equal(existsSync(join(fallback, taskPath)), false);
 
 	writeSource({ [oidcKey]: "not-base64!" });
 	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy", slot } }));
 	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
 	assert.equal(publishInputs(deployEnv).commit, source);
 	const deploy = unpack("deploy", deployEnv);
-	assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
+	if (slot === "p1")
+		assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
+	else assert.equal(existsSync(join(deploy, taskPath)), false);
 	assert.equal(existsSync(join(deploy, oidcPath)), false);
 }
 
 for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
-	test(`${slot} accept binds both selected Secret inputs and preserves selected Git fallback`, (t) =>
+	test(`${slot} accept binds both selected Secret inputs and keeps historical p1 Git fallback`, (t) =>
 		checkSelectedAcceptanceInputs(slot, t));
 }
 
@@ -575,3 +647,53 @@ test("each configured slot packs its own values and material and rejects absent 
 		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/u,
 	);
 });
+
+for (const scenario of ["missing", "omitted", "committed"]) {
+	test(`p2 publication rejects ${scenario} protected material before reading its bytes or touching the delivery Secret`, (t) => {
+		const f = publisher(t, "p2", "deploy");
+		const descriptor = f.file("environments/p2/deploy-materials.json");
+		const material = ".secrets/p2/material/oidc-client-secret";
+		writeFileSync(f.file(material), "synthetic confidential canary");
+		if (scenario === "missing") rmSync(descriptor);
+		if (scenario === "omitted") {
+			const approved = JSON.parse(readFileSync(descriptor));
+			delete approved.files["material/oidc-client-secret"];
+			writeFileSync(descriptor, JSON.stringify(approved));
+		}
+		f.commit();
+		const saved = readFileSync(f.secretFile);
+		assert.throws(
+			() => publishInputs(f.env),
+			/PREVIEW_(DEPLOY_INPUT_INVALID|SLOT_CONFIGURATION_NOT_READY)/,
+		);
+		const calls = readFileSync(f.requests, "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse);
+		assert.equal(
+			calls.some((args) => args[0] === "clone"),
+			false,
+		);
+		const probe = calls.filter(
+			(args) =>
+				args[0] === "archive" &&
+				args.includes(":(literal)agent-infra/" + material),
+		);
+		assert.equal(probe.length, scenario === "committed" ? 1 : 0);
+		assert.ok(
+			probe.every((args) =>
+				args.includes(":(exclude,literal)agent-infra/" + material),
+			),
+		);
+		assert.ok(
+			readFileSync(f.kubeRequests, "utf8")
+				.split("\n")
+				.every(
+					(line) =>
+						!line.includes("p2-deploy-input") &&
+						!line.includes("p2-deploy-material-source"),
+				),
+		);
+		assert.deepEqual(readFileSync(f.secretFile), saved);
+	});
+}

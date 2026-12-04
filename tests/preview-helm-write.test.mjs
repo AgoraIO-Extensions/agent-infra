@@ -288,13 +288,17 @@ esac
 					kube,
 					helm,
 					log,
-					assertMaterialsCurrent:
-						failure === "material version changed"
-							? () => {
-									if (phase.includes("verify measured revision"))
-										throw Error(failure);
-								}
-							: undefined,
+					assertMaterialsCurrent: failure.startsWith("material version changed")
+						? () => {
+								const boundary = {
+									"material version changed during initial preflight":
+										"network policy",
+									"material version changed during Helm test": "Helm test",
+									"material version changed": "verify measured revision",
+								}[failure];
+								if (phase.includes(boundary)) throw Error(failure);
+							}
+						: undefined,
 				},
 				io,
 			),
@@ -367,4 +371,28 @@ test("a rotating protected material source cannot publish the new verified revis
 	assert.ok(f.phase.includes("upgrade workload"));
 	assert.ok(f.phase.includes("verify measured revision"));
 	assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
+});
+
+test("a material rotation during the initial preflight prevents creating the pull Secret", async (t) => {
+	const f = fixture(
+		t,
+		"p2",
+		"material version changed during initial preflight",
+	);
+	await assert.rejects(
+		f.run(),
+		/material version changed during initial preflight/,
+	);
+	assert.ok(f.phase.includes("network policy"));
+	assert.equal(f.phase.includes("pull secret"), false);
+	assert.equal(f.phase.includes("changing"), false);
+});
+
+test("a material rotation during Helm test prevents publication and reconciles incomplete", async (t) => {
+	const f = fixture(t, "p5", "material version changed during Helm test");
+	await assert.rejects(f.run(), /material version changed during Helm test/);
+	assert.ok(f.phase.includes("Helm test"));
+	assert.equal(f.phase.includes("confirm grant"), false);
+	assert.equal(f.phase.at(-1), "reconcile");
+	assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
 });
