@@ -30,6 +30,17 @@ function isSubdomain(value: unknown): value is string {
 	);
 }
 
+function readGroupVersion(value: unknown, name: string): string {
+	if (
+		!isRecord(value) ||
+		typeof value.version !== "string" ||
+		!dnsLabel.test(value.version) ||
+		value.groupVersion !== `${name}/${value.version}`
+	)
+		throw new Error(discoveryUnknown);
+	return value.version;
+}
+
 async function discoverSandboxGroup(config: KubeConfig): Promise<boolean> {
 	const cluster = config.getCurrentCluster();
 	if (!cluster) throw new Error(discoveryUnknown);
@@ -39,7 +50,11 @@ async function discoverSandboxGroup(config: KubeConfig): Promise<boolean> {
 	request.setHeaderParam("Accept", "application/json");
 	await config.applySecurityAuthentication(request);
 	const response = await httpApi.send(request).toPromise();
-	if (response.httpStatusCode !== 200) throw new Error(discoveryUnknown);
+	if (
+		response.httpStatusCode !== 200 ||
+		response.headers["content-range"] !== undefined
+	)
+		throw new Error(discoveryUnknown);
 	// The typed SDK decoder can turn a malformed groups value into an empty array.
 	const discovery: unknown = JSON.parse(await response.body.text());
 	if (
@@ -48,18 +63,45 @@ async function discoverSandboxGroup(config: KubeConfig): Promise<boolean> {
 			discovery.apiVersion !== "" &&
 			discovery.apiVersion !== "v1") ||
 		discovery.kind !== "APIGroupList" ||
-		!Array.isArray(discovery.groups) ||
-		!discovery.groups.every(
-			(entry: unknown) => isRecord(entry) && isSubdomain(entry.name),
-		)
+		!Array.isArray(discovery.groups)
 	)
 		throw new Error(discoveryUnknown);
-	return discovery.groups.some(({ name }) => name === group);
+	const names = new Set<string>();
+	for (const entry of discovery.groups as unknown[]) {
+		if (
+			!isRecord(entry) ||
+			!isSubdomain(entry.name) ||
+			names.has(entry.name) ||
+			!Array.isArray(entry.versions) ||
+			!entry.versions.length
+		)
+			throw new Error(discoveryUnknown);
+		const { name } = entry;
+		const versions = new Set(
+			entry.versions.map((advertised: unknown) =>
+				readGroupVersion(advertised, name),
+			),
+		);
+		if (
+			versions.size !== entry.versions.length ||
+			(entry.preferredVersion !== undefined &&
+				!versions.has(readGroupVersion(entry.preferredVersion, name))) ||
+			(name === group && !versions.has(version))
+		)
+			throw new Error(discoveryUnknown);
+		names.add(name);
+	}
+	return names.has(group);
 }
 
-function sandboxVolumes(item: unknown): unknown[] {
+function optionalList(value: unknown): unknown[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) throw new Error(declarationUnknown);
+	return value;
+}
+
+function sandboxClaims(item: Record<string, unknown>, name: string) {
 	if (
-		!isRecord(item) ||
 		(item.apiVersion !== undefined &&
 			item.apiVersion !== `${group}/${version}`) ||
 		(item.kind !== undefined && item.kind !== "Sandbox") ||
@@ -68,29 +110,76 @@ function sandboxVolumes(item: unknown): unknown[] {
 		!isRecord(item.spec.podTemplate.spec)
 	)
 		throw new Error(declarationUnknown);
-	const { containers, volumes } = item.spec.podTemplate.spec;
-	if (
-		!Array.isArray(containers) ||
-		!containers.length ||
-		!containers.every(
-			(container: unknown) =>
-				isRecord(container) &&
-				typeof container.name === "string" &&
-				dnsLabel.test(container.name),
-		) ||
-		(volumes !== undefined && !Array.isArray(volumes))
-	)
-		throw new Error(declarationUnknown);
-	return volumes ?? [];
+	const pod = item.spec.podTemplate.spec;
+	const claims = new Set<string>();
+	const podVolumeNames = new Set<string>();
+	for (const volume of optionalList(pod.volumes)) {
+		if (
+			!isRecord(volume) ||
+			typeof volume.name !== "string" ||
+			!dnsLabel.test(volume.name) ||
+			podVolumeNames.has(volume.name)
+		)
+			throw new Error(declarationUnknown);
+		podVolumeNames.add(volume.name);
+		const claim = volumeClaim(volume);
+		if (claim) claims.add(claim);
+	}
+
+	const templateNames = new Set<string>();
+	for (const template of optionalList(item.spec.volumeClaimTemplates)) {
+		if (
+			!isRecord(template) ||
+			!isRecord(template.metadata) ||
+			typeof template.metadata.name !== "string" ||
+			!dnsLabel.test(template.metadata.name) ||
+			templateNames.has(template.metadata.name) ||
+			!isRecord(template.spec) ||
+			template.spec.dataSource !== undefined ||
+			template.spec.dataSourceRef !== undefined
+		)
+			throw new Error(declarationUnknown);
+		// SIG Sandbox v1.0.12 materializes this claim even while the Pod is absent.
+		const prefix = template.metadata.name;
+		const claim = `${prefix}-${name}`;
+		if (!isSubdomain(claim)) throw new Error(declarationUnknown);
+		templateNames.add(prefix);
+		claims.add(claim);
+	}
+
+	const containers = optionalList(pod.containers);
+	if (!containers.length) throw new Error(declarationUnknown);
+	for (const container of [
+		...containers,
+		...optionalList(pod.initContainers),
+		...optionalList(pod.ephemeralContainers),
+	]) {
+		if (
+			!isRecord(container) ||
+			typeof container.name !== "string" ||
+			!dnsLabel.test(container.name)
+		)
+			throw new Error(declarationUnknown);
+		for (const [field, path] of [
+			["volumeMounts", "mountPath"],
+			["volumeDevices", "devicePath"],
+		] as const) {
+			for (const mount of optionalList(container[field])) {
+				if (
+					!isRecord(mount) ||
+					typeof mount.name !== "string" ||
+					typeof mount[path] !== "string" ||
+					!mount[path] ||
+					(!podVolumeNames.has(mount.name) && !templateNames.has(mount.name))
+				)
+					throw new Error(declarationUnknown);
+			}
+		}
+	}
+	return claims;
 }
 
-function volumeClaim(volume: unknown): string | undefined {
-	if (
-		!isRecord(volume) ||
-		typeof volume.name !== "string" ||
-		!dnsLabel.test(volume.name)
-	)
-		throw new Error(declarationUnknown);
+function volumeClaim(volume: Record<string, unknown>): string | undefined {
 	const sources = Object.entries(volume).filter(([key]) => key !== "name");
 	const [source] = sources;
 	if (
@@ -122,15 +211,20 @@ export async function agentVolumeHasSandboxDeclarationV1(
 	let snapshot: string | undefined;
 	let expectedItems: number | undefined;
 	const seen = new Set<string>();
+	const sandboxNames = new Set<string>();
+	const sandboxUids = new Set<string>();
 	do {
-		const page: unknown = await api.listNamespacedCustomObject({
+		const response = await api.listNamespacedCustomObjectWithHttpInfo({
 			group,
 			version,
 			namespace,
 			plural: "sandboxes",
 			_continue: cursor,
 		});
+		const page: unknown = response.data;
 		if (
+			response.httpStatusCode !== 200 ||
+			response.headers["content-range"] !== undefined ||
 			!isRecord(page) ||
 			page.apiVersion !== `${group}/${version}` ||
 			page.kind !== "SandboxList" ||
@@ -169,10 +263,21 @@ export async function agentVolumeHasSandboxDeclarationV1(
 		expectedItems = remainingItemCount ?? expectedItems;
 		if (!next && expectedItems) throw new Error(declarationUnknown);
 		snapshot = resourceVersion;
-		for (const item of page.items) {
-			for (const volume of sandboxVolumes(item)) {
-				if (volumeClaim(volume) === claimName) return true;
-			}
+		for (const item of page.items as unknown[]) {
+			if (
+				!isRecord(item) ||
+				!isRecord(item.metadata) ||
+				item.metadata.namespace !== namespace ||
+				!isSubdomain(item.metadata.name) ||
+				typeof item.metadata.uid !== "string" ||
+				!/^\S+$/u.test(item.metadata.uid) ||
+				sandboxNames.has(item.metadata.name) ||
+				sandboxUids.has(item.metadata.uid)
+			)
+				throw new Error(declarationUnknown);
+			sandboxNames.add(item.metadata.name);
+			sandboxUids.add(item.metadata.uid);
+			if (sandboxClaims(item, item.metadata.name).has(claimName)) return true;
 		}
 		cursor = next;
 		if (cursor) seen.add(cursor);

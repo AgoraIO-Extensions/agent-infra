@@ -12,9 +12,15 @@ const discovery = (groups: unknown) => ({
 	kind: "APIGroupList",
 	groups,
 });
-const sandbox = (spec: unknown) => ({
+const apiGroup = (name: string, version: string) => ({
+	name,
+	versions: [{ groupVersion: `${name}/${version}`, version }],
+	preferredVersion: { groupVersion: `${name}/${version}`, version },
+});
+const sandbox = (spec: unknown, name = "fixture", uid = `uid-${name}`) => ({
 	apiVersion: "agents.x-k8s.io/v1beta1",
 	kind: "Sandbox",
+	metadata: { name, uid, namespace },
 	spec: { podTemplate: { spec } },
 });
 const podSpec = (volumes: unknown[]) => ({
@@ -31,8 +37,10 @@ const page = (
 	metadata,
 });
 
+type ApiReply = { body: unknown; status?: number; contentRange?: string };
+
 async function withSandboxApi(
-	responses: Record<string, { body: unknown; status?: number }>,
+	responses: Record<string, ApiReply>,
 	run: (check: () => Promise<boolean>, paths: string[]) => Promise<void>,
 ) {
 	const paths: string[] = [];
@@ -42,6 +50,8 @@ async function withSandboxApi(
 		const response = responses[path];
 		reply.statusCode = response?.status ?? (response ? 200 : 404);
 		reply.setHeader("Content-Type", "application/json");
+		if (response?.contentRange)
+			reply.setHeader("Content-Range", response.contentRange);
 		reply.end(JSON.stringify(response?.body ?? {}));
 	});
 	try {
@@ -76,7 +86,7 @@ async function withSandboxApi(
 }
 
 const discovered = {
-	body: discovery([{ name: "agents.x-k8s.io" }]),
+	body: discovery([apiGroup("agents.x-k8s.io", "v1beta1")]),
 };
 const firstPage = {
 	body: page([], { resourceVersion: "42", continue: "next" }),
@@ -107,7 +117,11 @@ it("runs the declaration scan across every page and finds a dormant claim", asyn
 
 it("confirms absence for complete discovery or a fully read list with no matching claim", async () => {
 	await withSandboxApi(
-		{ "/apis": { body: { kind: "APIGroupList", groups: [{ name: "apps" }] } } },
+		{
+			"/apis": {
+				body: { kind: "APIGroupList", groups: [apiGroup("apps", "v1")] },
+			},
+		},
 		async (check, paths) => {
 			await expect(check()).resolves.toBe(false);
 			expect(paths).toEqual(["/apis"]);
@@ -119,15 +133,12 @@ it("confirms absence for complete discovery or a fully read list with no matchin
 			[listPath]: firstPage,
 			[nextPagePath]: {
 				body: page([
-					{
-						spec: {
-							podTemplate: {
-								spec: {
-									containers: [{ name: "fixture", image: "fixture:latest" }],
-								},
-							},
+					sandbox(
+						{
+							containers: [{ name: "fixture", image: "fixture:latest" }],
 						},
-					},
+						"storage-less",
+					),
 					sandbox(
 						podSpec([
 							{ name: "ephemeral-workspace", emptyDir: {} },
@@ -147,9 +158,59 @@ it("confirms absence for complete discovery or a fully read list with no matchin
 	);
 });
 
-const unknownReads: Array<
-	[string, Record<string, { body: unknown; status?: number }>]
-> = [
+const generatedVolume = "agent-a51d7389ba2cb760d233154216317fce";
+const claimTemplate = {
+	metadata: { name: generatedVolume },
+	spec: {
+		accessModes: ["ReadWriteOnce"],
+		resources: { requests: { storage: "1Gi" } },
+	},
+};
+
+function sandboxWithClaimTemplate(name: string, template: unknown) {
+	return {
+		...sandbox(podSpec([]), name),
+		spec: {
+			podTemplate: {
+				spec: {
+					containers: [
+						{
+							name: "fixture",
+							image: "fixture:latest",
+							volumeMounts: [
+								{ name: generatedVolume, mountPath: "/workspace" },
+							],
+						},
+					],
+				},
+			},
+			operatingMode: "Suspended",
+			volumeClaimTemplates: [template],
+		},
+	};
+}
+
+it.each([
+	["data", true],
+	["foreign", false],
+] as const)(
+	"resolves a suspended Sandbox claim template for %s",
+	async (name, referenced) => {
+		await withSandboxApi(
+			{
+				"/apis": discovered,
+				[listPath]: {
+					body: page([sandboxWithClaimTemplate(name, claimTemplate)]),
+				},
+			},
+			async (check) => {
+				await expect(check()).resolves.toBe(referenced);
+			},
+		);
+	},
+);
+
+const unknownReads: Array<[string, Record<string, ApiReply>]> = [
 	["discovery group without a name", { "/apis": { body: discovery([{}]) } }],
 	["string in discovery groups", { "/apis": { body: discovery("") } }],
 	[
@@ -157,11 +218,150 @@ const unknownReads: Array<
 		{ "/apis": { body: discovery([{ name: 3 }]) } },
 	],
 	["untyped discovery envelope", { "/apis": { body: { groups: [] } } }],
+	[
+		"discovery versions missing",
+		{ "/apis": { body: discovery([{ name: "apps" }]) } },
+	],
+	[
+		"discovery version contradicts its group name",
+		{
+			"/apis": {
+				body: discovery([
+					{ ...apiGroup("agents.x-k8s.io", "v1beta1"), name: "apps" },
+				]),
+			},
+		},
+	],
+	[
+		"discovery preferred version was not advertised",
+		{
+			"/apis": {
+				body: discovery([
+					{
+						...apiGroup("apps", "v1"),
+						preferredVersion: { groupVersion: "apps/v9", version: "v9" },
+					},
+				]),
+			},
+		},
+	],
+	[
+		"Sandbox group omits the deployed API version",
+		{
+			"/apis": { body: discovery([apiGroup("agents.x-k8s.io", "v1alpha1")]) },
+			[listPath]: { body: page([]) },
+		},
+	],
+	["partial Sandbox list", { [listPath]: { body: page([]), status: 206 } }],
+	[
+		"Sandbox list with a partial range",
+		{ [listPath]: { body: page([]), contentRange: "items 0-0/2" } },
+	],
+	[
+		"repeated Sandbox across pages with matching version and count",
+		{
+			[listPath]: {
+				body: page([sandbox(podSpec([]))], {
+					resourceVersion: "42",
+					continue: "next",
+					remainingItemCount: 1,
+				}),
+			},
+			[nextPagePath]: { body: page([sandbox(podSpec([]))]) },
+		},
+	],
+	[
+		"Sandbox UID repeated under another name",
+		{
+			[listPath]: {
+				body: page([sandbox(podSpec([]), "first", "shared-uid")], {
+					resourceVersion: "42",
+					continue: "next",
+					remainingItemCount: 1,
+				}),
+			},
+			[nextPagePath]: {
+				body: page([sandbox(podSpec([]), "second", "shared-uid")]),
+			},
+		},
+	],
 	["denied list", { [listPath]: { body: {}, status: 403 } }],
 	["missing template spec", { [listPath]: { body: page([{ spec: {} }]) } }],
 	["primitive template spec", { [listPath]: { body: page([sandbox(1)]) } }],
 	["array template spec", { [listPath]: { body: page([sandbox([])]) } }],
 	["missing pod fields", { [listPath]: { body: page([sandbox({})]) } }],
+	[
+		"container mount without a declared volume",
+		{
+			[listPath]: {
+				body: page([
+					sandbox({
+						containers: [
+							{
+								name: "fixture",
+								volumeMounts: [{ name: "workspace", mountPath: "/workspace" }],
+							},
+						],
+					}),
+				]),
+			},
+		},
+	],
+	[
+		"init container device without a declared volume",
+		{
+			[listPath]: {
+				body: page([
+					sandbox({
+						...podSpec([]),
+						initContainers: [
+							{
+								name: "init",
+								volumeDevices: [{ name: "data", devicePath: "/dev/data" }],
+							},
+						],
+					}),
+				]),
+			},
+		},
+	],
+	[
+		"ephemeral container mount without a declared volume",
+		{
+			[listPath]: {
+				body: page([
+					sandbox({
+						...podSpec([]),
+						ephemeralContainers: [
+							{
+								name: "debug",
+								volumeMounts: [{ name: "data", mountPath: "/data" }],
+							},
+						],
+					}),
+				]),
+			},
+		},
+	],
+	[
+		"claim template missing its prefix",
+		{
+			[listPath]: {
+				body: page([
+					{
+						...sandbox(podSpec([])),
+						spec: {
+							podTemplate: { spec: podSpec([]) },
+							volumeClaimTemplates: [
+								{ metadata: {}, spec: claimTemplate.spec },
+							],
+						},
+					},
+				]),
+			},
+		},
+	],
+
 	[
 		"invalid volume",
 		{ [listPath]: { body: page([sandbox(podSpec([false]))]) } },
