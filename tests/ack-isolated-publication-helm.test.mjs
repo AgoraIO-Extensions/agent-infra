@@ -360,6 +360,7 @@ async function fixture(t) {
 	const denied = new Set();
 	const reviewRequests = [];
 	const createProbes = [];
+	const rolloutReads = [];
 	const reads = [];
 	const behavior = {};
 	const baselineReleaseHash = createHash("sha256")
@@ -397,12 +398,34 @@ async function fixture(t) {
 			pathname === named("apps", "deployments", "").slice(0, -1)
 		) {
 			const selector = searchParams.get("fieldSelector");
+			rolloutReads.push({
+				selector,
+				watch: searchParams.get("watch"),
+				initial: searchParams.get("sendInitialEvents"),
+			});
 			const item = selector?.startsWith("metadata.name=")
 				? live.get(`${pathname}/${selector.slice(14)}`)
 				: undefined;
-			if (searchParams.get("watch") === "true" && item) {
+			if (searchParams.get("watch") === "true") {
+				const events = item ? [{ type: "ADDED", object: item }] : [];
+				if (searchParams.get("sendInitialEvents") === "true") {
+					// Streaming list clients publish their initial cache only after this bookmark.
+					events.push({
+						type: "BOOKMARK",
+						object: {
+							apiVersion: "apps/v1",
+							kind: "Deployment",
+							metadata: {
+								resourceVersion: "2",
+								annotations: { "k8s.io/initial-events-end": "true" },
+							},
+						},
+					});
+				}
 				response.writeHead(200, { "Content-Type": "application/json" });
-				response.end(`${JSON.stringify({ type: "ADDED", object: item })}\n`);
+				response.end(
+					events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+				);
 				return;
 			}
 			result = {
@@ -658,6 +681,8 @@ process.exitCode = result.status ?? 1;
 	);
 	const startOperation = (operation, approved = "") =>
 		new Promise((resolve, reject) => {
+			const writesBefore = writes.length;
+			const rolloutsBefore = rolloutReads.length;
 			const module = new URL(
 				"../deploy/ack/isolated-publication-assembly.ts",
 				import.meta.url,
@@ -683,7 +708,11 @@ process.exitCode = result.status ?? 1;
 					approved,
 				],
 				{
-					env: { ...env, PATH: `${bin}:${env.PATH}` },
+					env: {
+						...env,
+						PATH: `${bin}:${env.PATH}`,
+						KUBE_FEATURE_WatchListClient: "true",
+					},
 					timeout: 90_000,
 					killSignal: "SIGKILL",
 				},
@@ -697,9 +726,26 @@ process.exitCode = result.status ?? 1;
 				stderr += data;
 			});
 			child.on("error", reject);
-			child.on("close", (code) =>
-				code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)),
-			);
+			child.on("close", (code, signal) => {
+				if (code === 0) {
+					try {
+						resolve(JSON.parse(stdout));
+					} catch (error) {
+						reject(error);
+					}
+					return;
+				}
+				const detail = stderr.trim().slice(0, 500);
+				const rollout =
+					rolloutReads.length > rolloutsBefore
+						? ` lastRollout=${JSON.stringify(rolloutReads.at(-1))}`
+						: "";
+				reject(
+					new Error(
+						`assembly ${operation} exited code=${code} signal=${signal} nativeWrites=${writes.length - writesBefore}${rollout}${detail ? `: ${detail}` : ""}`,
+					),
+				);
+			});
 		});
 	return {
 		invoke,
@@ -712,6 +758,7 @@ process.exitCode = result.status ?? 1;
 		denied,
 		reviewRequests,
 		createProbes,
+		rolloutReads,
 		reads,
 		behavior,
 		directory,
@@ -834,6 +881,20 @@ test("the official plan and apply succeed with the exact permissions and all 17 
 	assert.equal(applied.plan, receipt.plan);
 	assert.deepEqual(client.reviewRequests.map(accessKey).sort(), allowed.sort());
 	assert.equal(client.createProbes.length, 4);
+	assert.deepEqual(
+		[
+			...new Set(
+				client.rolloutReads
+					.filter(({ initial }) => initial === "true")
+					.map(({ selector }) => selector),
+			),
+		].sort(),
+		[
+			"metadata.name=agent-infra-api",
+			"metadata.name=agent-infra-web",
+			"metadata.name=agent-infra-worker",
+		],
+	);
 	assert.equal(client.writes.length, 17);
 	const methods = {
 		create: "POST",
