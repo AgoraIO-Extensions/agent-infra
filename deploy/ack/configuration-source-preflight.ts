@@ -3,6 +3,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import ts from "typescript";
+import { codexTrialImageDigest, codexTrialRepository } from "./active-codex-trial.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 
 const failureCodes = [
@@ -84,12 +86,84 @@ type RecoveryConfiguration = {
 	live: { api: string; worker: string };
 };
 const templateIds = ["codex", "claude", "opencode", "pi"] as const;
-const codexRepository = "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
 const immutableDigest = /^sha256:[a-f0-9]{64}$/u;
 
-function templateDigests(configuration: string, templateId: typeof templateIds[number]) {
-	const binding = new RegExp(`["']?templateId["']?\\s*[:=]\\s*["']${templateId}["'][\\s\\S]{0,300}?["']?imageDigest["']?\\s*[:=]\\s*["'](sha256:[a-f0-9]{64})["']`, "gu");
-	return [...new Set([...configuration.matchAll(binding)].map(match => match[1]))].sort();
+/** Read the actual consumer's literal bindings without executing deployment configuration. */
+function templateDigests(configuration: string, component: "api" | "worker") {
+	const invalid = "CONFIG_TEMPLATE_DIGEST_MISMATCH";
+	const { diagnostics } = ts.transpileModule(configuration, {
+		fileName: "configuration.mjs",
+		compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+		reportDiagnostics: true,
+	});
+	assert(!diagnostics?.some(entry => entry.category === ts.DiagnosticCategory.Error), invalid);
+	const file = ts.createSourceFile("configuration.mjs", configuration, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+	const root = component === "api" ? "apiInput" : "workloadInput";
+	const bindingsKey = component === "api" ? "templates" : "templateModelBindings";
+	const constants = new Map<string, ts.Expression>();
+	let exportedRoot: string | undefined;
+	const exportRoot = (name: string) => {
+		assert(exportedRoot === undefined, invalid);
+		exportedRoot = name;
+	};
+	for (const statement of file.statements) {
+		if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Const) {
+			for (const declaration of statement.declarationList.declarations) {
+				if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
+				const name = declaration.name.text;
+				assert(!constants.has(name), invalid);
+				constants.set(name, declaration.initializer);
+				if (name === root && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword))
+					exportRoot(name);
+			}
+		} else if (ts.isExportDeclaration(statement) && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+			for (const specifier of statement.exportClause.elements) {
+				if (specifier.name.text !== root) continue;
+				assert(!statement.moduleSpecifier, invalid);
+				exportRoot(specifier.propertyName?.text ?? root);
+			}
+		}
+	}
+	const resolve = (expression: ts.Expression | undefined) => {
+		const seen = new Set<string>();
+		while (expression && ts.isIdentifier(expression)) {
+			assert(!seen.has(expression.text), invalid);
+			seen.add(expression.text);
+			expression = constants.get(expression.text);
+		}
+		assert(expression, invalid);
+		return expression;
+	};
+	const property = (expression: ts.Expression, name: string, binding: boolean) => {
+		assert(ts.isObjectLiteralExpression(expression), invalid);
+		let match: ts.Expression | undefined;
+		for (const entry of expression.properties) {
+			const key = entry.name;
+			if (!key || (!ts.isIdentifier(key) && !ts.isStringLiteral(key))) {
+				// A preceding root spread cannot shadow the explicit list.
+				assert(!binding && !match, invalid);
+			} else if (key.text === name) {
+				assert(!match && (ts.isPropertyAssignment(entry) || ts.isShorthandPropertyAssignment(entry)), invalid);
+				match = ts.isPropertyAssignment(entry) ? entry.initializer : entry.name;
+			}
+		}
+		return resolve(match);
+	};
+	assert(exportedRoot, invalid);
+	const entries = property(resolve(constants.get(exportedRoot)), bindingsKey, false);
+	assert(ts.isArrayLiteralExpression(entries), invalid);
+	const digests = new Map<string, Set<string>>();
+	for (const element of entries.elements) {
+		const binding = resolve(element);
+		const template = property(binding, "templateId", true);
+		const digest = property(binding, "imageDigest", true);
+		assert(ts.isStringLiteralLike(template) && ts.isStringLiteralLike(digest) && immutableDigest.test(digest.text), invalid);
+		const values = digests.get(template.text) ?? new Set<string>();
+		assert(!values.has(digest.text), invalid);
+		values.add(digest.text);
+		digests.set(template.text, values);
+	}
+	return digests;
 }
 
 function matchesRuntime(worker: string, api: string, digest: string) {
@@ -124,18 +198,23 @@ export async function validateConfigurationSourceBindings(
 		if (!matchesRuntime(worker, api, runtimeDigest))
 			return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "worker or API runtime binding differs from the published RuntimeHost digest");
 		if (recovery) {
-			const activeDigest = recovery.activeImage.split("@").at(-1)!;
+			const activeDigest = codexTrialImageDigest(recovery.activeImage);
 			assert(runtime.platform === "linux/amd64" && templates.schemaVersion === 1 && templates.platform === "linux/amd64" &&
 				/^[a-f0-9]{40}$/u.test(recovery.sourceCommit) && immutableDigest.test(recovery.imageDigest) &&
-				immutableDigest.test(activeDigest) && activeDigest !== recovery.imageDigest &&
-				recovery.activeImage === `${codexRepository}@${activeDigest}` &&
-				templates.images?.codex?.repository === codexRepository && expectedTemplates.codex === recovery.imageDigest);
+				activeDigest && activeDigest !== recovery.imageDigest &&
+				templates.images?.codex?.repository === codexTrialRepository && expectedTemplates.codex === recovery.imageDigest);
 			if (!matchesRuntime(recovery.live.worker, recovery.live.api, runtimeDigest))
 				return failure("CONFIG_RUNTIME_DIGEST_MISMATCH", "installed runtime binding differs from the published RuntimeHost digest");
-			for (const [proposed, active] of [[worker, recovery.live.worker], [api, recovery.live.api]]) {
-				if (templateDigests(proposed!, "codex").join() !== recovery.imageDigest ||
-					templateDigests(active!, "codex").join() !== activeDigest ||
-					templateIds.slice(1).some(id => templateDigests(proposed!, id).join() !== templateDigests(active!, id).join()))
+			for (const [component, proposedSource] of [["worker", worker], ["api", api]] as const) {
+				const proposed = templateDigests(proposedSource, component);
+				const active = templateDigests(recovery.live[component], component);
+				if (proposed.get("codex")?.size !== 1 || !proposed.get("codex")?.has(recovery.imageDigest) ||
+					active.get("codex")?.size !== 1 || !active.get("codex")?.has(activeDigest) ||
+					templateIds.slice(1).some(id => {
+						const old = [...(active.get(id) ?? [])].sort();
+						const next = [...(proposed.get(id) ?? [])].sort();
+						return old.join() !== next.join();
+					}))
 					return failure("CONFIG_TEMPLATE_DIGEST_MISMATCH", "installed or proposed template binding differs from the approved recovery transition");
 			}
 			return { schemaVersion: 1, kind: "ack-configuration-source-preflight", status: "passed", sourceSha,

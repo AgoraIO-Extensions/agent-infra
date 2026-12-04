@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { codexTrialImageDigest } from "./active-codex-trial.ts";
 import type { templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
 
 export const recoveryNamespace = "ack-community-m1-4405";
@@ -12,9 +13,7 @@ export const recoveryPublication = {
 	attempt: "1",
 	source: "d07e8894b2f382596522ef9e6877326ba3320381",
 } as const;
-const codexRepository = "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
 const receiptKey = "receipt.json";
-const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const operationPattern = /^[1-9][0-9]*\/[1-9][0-9]*$/u;
 const filenames = [
 	"template-validation-codex.candidate.json",
@@ -37,10 +36,11 @@ type Job = { outputDirectory: string; configurationRevision: string; modelId: st
 export class RecoveryCandidateError extends Error {}
 
 function validateBinding({ target, imageReference, imageDigest, activeImage, operation }: Binding) {
+	const measuredDigest = codexTrialImageDigest(imageReference);
 	assert(target.namespace === recoveryNamespace && target.sourceCommit === recoveryPublication.source &&
-		operationPattern.test(`${operation.run}/${operation.attempt}`) && digestPattern.test(imageDigest) &&
-		imageReference === `${codexRepository}@${imageDigest}` && imageReference !== activeImage &&
-		activeImage.startsWith(codexRepository + "@") && digestPattern.test(activeImage.split("@")[1]),
+		operationPattern.test(`${operation.run}/${operation.attempt}`) &&
+		measuredDigest && measuredDigest === imageDigest && codexTrialImageDigest(activeImage) &&
+		imageReference !== activeImage,
 		"ACK_4405_CANDIDATE_BINDING_INVALID");
 }
 

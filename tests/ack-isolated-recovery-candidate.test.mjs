@@ -292,6 +292,22 @@ test("recovered CAS response hands off the exact model and capacity bytes only t
 		),
 		/CANDIDATE_BINDING_INVALID/,
 	);
+	const validReceipt = slot.secret.data["receipt.json"];
+	const damagedReceipt = JSON.parse(Buffer.from(validReceipt, "base64"));
+	for (const activeImage of [
+		`${candidate.activeImage}@extra`,
+		`${candidate.activeImage}\n`,
+	]) {
+		damagedReceipt.binding.activeImage = activeImage;
+		slot.secret.data["receipt.json"] = Buffer.from(
+			JSON.stringify(damagedReceipt),
+		).toString("base64");
+		await assert.rejects(
+			readRecoveryCandidate(slot.read, target, "11/1", imageDigest, adopted),
+			/CANDIDATE_BINDING_INVALID/,
+		);
+	}
+	slot.secret.data["receipt.json"] = validReceipt;
 	const readback = await readRecoveryCandidate(
 		slot.read,
 		target,

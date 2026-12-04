@@ -166,8 +166,10 @@ test("redeploy reaches the prepared check with separate approved App and Codex s
 	const workerModule = await readFile(workerPath, "utf8");
 	const binding = (imageDigest) =>
 		JSON.stringify({ templateId: "codex", imageDigest });
+	const apiConfiguration = (imageDigest) =>
+		`const templates=[${binding(imageDigest)}];export const apiInput={templates};`;
 	const workerConfiguration = (imageDigest) =>
-		`const runtimeDigest="${appDigest}";if(runtimeDigest!=="${appDigest}")throw Error();\n${workerModule.replace("policy: {", "policy: { runtimeAuth: {},")}\nconst binding=${binding(imageDigest)};`;
+		`const runtimeDigest="${appDigest}";if(runtimeDigest!=="${appDigest}")throw Error();\n${workerModule.replace("policy: {", `templateModelBindings:[${binding(imageDigest)}], policy: { runtimeAuth: {},`)}`;
 	await writeFile(workerPath, workerConfiguration(digest));
 	await writeFile(
 		bootstrapFile,
@@ -182,7 +184,7 @@ test("redeploy reaches the prepared check with separate approved App and Codex s
 					files: {
 						"configuration.mjs": await save(
 							"api.mjs",
-							`const binding=${binding(digest)};`,
+							apiConfiguration(digest),
 						),
 					},
 				},
@@ -277,7 +279,7 @@ test("redeploy reaches the prepared check with separate approved App and Codex s
 			]),
 		),
 		"secret/api-config": secret("api-config", {
-			"configuration.mjs": encoded(`const binding=${binding(activeDigest)};`),
+			"configuration.mjs": encoded(apiConfiguration(activeDigest)),
 		}),
 		[`secret/${bootstrap.objects[0].name}`]: secret(bootstrap.objects[0].name, {
 			"configuration.mjs": encoded(workerConfiguration(activeDigest)),
@@ -459,5 +461,13 @@ fs.writeFileSync(join(dir,platform?"published-platform-indexes.jsonl":"published
 		run({ ACK_4405_EXECUTOR_SOURCE: source }).stderr,
 		/approved isolated recovery executor/u,
 	);
+	assert.equal(await readFile(trace, "utf8"), "");
+
+	const apiConfigPath = join(directory, "api.mjs");
+	await writeFile(
+		apiConfigPath,
+		`export const apiInput={templates:[{templateId:"codex"},{imageDigest:"${digest}"}]};`,
+	);
+	assert.match(run().stderr, /CODEX_TRIAL_CONFIGURATION_BINDING_MISMATCH/u);
 	assert.equal(await readFile(trace, "utf8"), "");
 });

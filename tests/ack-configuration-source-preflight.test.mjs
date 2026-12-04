@@ -38,9 +38,12 @@ async function fixture(t, versioned = false) {
 		.join(",");
 	const worker = await save(
 		"worker.mjs",
-		`const runtimeDigest=process.env.AGENT_INFRA_RUNTIME_IMAGE_DIGEST;if(runtimeDigest!=="${`sha256:${"9".repeat(64)}`}")throw Error();const templateModelBindings:[${templateBindings}],`,
+		`const runtimeDigest=process.env.AGENT_INFRA_RUNTIME_IMAGE_DIGEST;if(runtimeDigest!=="${`sha256:${"9".repeat(64)}`}")throw Error();export const workloadInput={templateModelBindings:[${templateBindings}]};`,
 	);
-	const api = await save("api.mjs", `const templates: [${templateBindings}],`);
+	const api = await save(
+		"api.mjs",
+		`export const apiInput = { templates: [${templateBindings}] };`,
+	);
 	const secretNames = Object.fromEntries(
 		["api", "worker"].map((component) => [
 			component,
@@ -421,4 +424,14 @@ test("recovery checks separate RuntimeHost, active Codex and candidate sources",
 		).status,
 		"failed",
 	);
+	for (const api of [
+		`const unrelated={templateId:"codex",imageDigest:"${candidateDigest}"};export const apiInput={templates:[{templateId:"codex"}]};`,
+		`export const apiInput={templates:[{templateId:"codex",imageDigest:"${candidateDigest}",imageDigest:"${digests.codex}"}]};`,
+	]) {
+		await writeFile(f.api, api);
+		assert.equal(
+			(await check(transition)).failureCode,
+			"CONFIG_TEMPLATE_DIGEST_MISMATCH",
+		);
+	}
 });
