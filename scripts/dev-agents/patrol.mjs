@@ -75,7 +75,13 @@ export function supersededBy(texts) {
 	return null;
 }
 
-// Codex keeps one rollout file per thread; archiving moves it out of sessions/.
+const ROLLOUT =
+	/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
+
+// A Codex thread has one or more rollout files: a continued thread writes
+// `<thread>_<segment>.jsonl` and older segments may be compressed to `.zst`.
+// The thread is as recent as its newest file; archiving moves files out of
+// sessions/, so archived only counts when no live file remains.
 export function codexSessions(codexHome) {
 	const found = new Map();
 	const walk = (folder, archived) => {
@@ -84,12 +90,13 @@ export function codexSessions(codexHome) {
 			const path = join(folder, entry.name);
 			if (entry.isDirectory()) walk(path, archived);
 			else {
-				const match =
-					/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(
-						entry.name,
-					);
-				if (!match || (archived && found.has(match[1]))) continue;
-				found.set(match[1], { archived, mtimeMs: statSync(path).mtimeMs });
+				const match = ROLLOUT.exec(entry.name);
+				if (!match) continue;
+				const known = found.get(match[1]);
+				if (known && archived) continue;
+				const mtimeMs = statSync(path).mtimeMs;
+				if (!known || mtimeMs > known.mtimeMs)
+					found.set(match[1], { archived, mtimeMs });
 			}
 		}
 	};
@@ -382,12 +389,20 @@ export function evaluate(snapshot, now = new Date()) {
 	const findings = globalFindings(snapshot, activeSessions);
 	context.globalKeys = new Set(findings.map((item) => item.key));
 	const evaluated = new Set(["disk"]);
+	const unsettled = [];
 	const errors = [...(snapshot.errors ?? [])];
 	if (snapshot.github && snapshot.github.error !== "network")
 		evaluated.add("github");
 	if (snapshot.pulls) {
 		evaluated.add("pulls");
 		for (const pull of snapshot.pulls) {
+			// GitHub computes mergeability lazily and answers UNKNOWN meanwhile.
+			// Such a PR is skipped this round and keeps what was delivered, so a
+			// conflict that is still there is not sent again next round.
+			if (pull.mergeable === "UNKNOWN") {
+				unsettled.push(`pr-${pull.number}`);
+				continue;
+			}
 			const finding = pullFinding(pull, context, now);
 			if (finding) findings.push(finding);
 		}
@@ -443,7 +458,13 @@ export function evaluate(snapshot, now = new Date()) {
 			);
 		}
 	}
-	return { findings, resolutions, evaluated: [...evaluated], errors };
+	return {
+		findings,
+		resolutions,
+		evaluated: [...evaluated],
+		unsettled,
+		errors,
+	};
 }
 
 function readJson(path, fallback) {
@@ -466,9 +487,10 @@ const scopeOf = (key) =>
 // deliver() sends each (channel, key, state) once. Sessions get a notice in
 // local state; human items are batched into one message through `notify`.
 // Entries for findings that disappeared are forgotten, but only for scopes
-// evaluated in this run, so a failed read does not cause a repeat later.
+// evaluated in this run and keys not left unsettled, so a failed or pending
+// read does not cause a repeat later.
 export function deliver(
-	{ findings, evaluated },
+	{ findings, evaluated, unsettled = [] },
 	{ dir = stateDir(), now = new Date(), notify = null, dryRun = false } = {},
 ) {
 	const folder = join(dir, "patrol");
@@ -534,9 +556,11 @@ export function deliver(
 		}
 	}
 	const done = new Set(evaluated);
+	const pending = new Set(unsettled);
 	for (const id of Object.keys(sent)) {
 		const key = id.slice(id.indexOf("|") + 1);
-		if (!seen.has(id) && done.has(scopeOf(key))) delete sent[id];
+		if (!seen.has(id) && done.has(scopeOf(key)) && !pending.has(key))
+			delete sent[id];
 	}
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
 	writeJson(sentPath, sent);
