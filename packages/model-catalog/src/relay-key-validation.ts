@@ -225,12 +225,34 @@ export function createSub2ApiManualRelayKeyConfirmationV1(input: {
 		return response;
 	}
 
+	async function readKeyPage(
+		userPath: string,
+		page: number,
+		signal: AbortSignal,
+	) {
+		const response = await read(
+			`${userPath}/api-keys?page=${page}&page_size=100&sort_by=id&sort_order=asc`,
+			signal,
+		);
+		const body = await readRelayJson(response, signal, 1_048_576);
+		return sub2ApiKeyPage.parse(sub2ApiSuccess.parse(body).data);
+	}
+
 	return async ({ subjectId, keyValue }, signal) => {
 		const accountId = accounts.get(subjectId);
 		if (accountId === undefined) return "denied";
+		const firstPageController = new AbortController();
 		try {
 			const userPath = `/api/v1/admin/users/${accountId}`;
-			const accountResponse = await read(userPath, signal, true);
+			// Both reads count toward admission's shared deadline. Verify the account
+			// before using any Key metadata, even when the page arrives first.
+			const accountRead = read(userPath, signal, true);
+			const firstPage = readKeyPage(
+				userPath,
+				1,
+				AbortSignal.any([signal, firstPageController.signal]),
+			).catch(() => null);
+			const accountResponse = await accountRead;
 			const accountBody = await readRelayJson(
 				accountResponse,
 				signal,
@@ -249,13 +271,11 @@ export function createSub2ApiManualRelayKeyConfirmationV1(input: {
 			const expected = createHash("sha256").update(keyValue).digest();
 			let totalSeen = 0;
 			for (let page = 1; page <= 10; page++) {
-				const keysResponse = await read(
-					`${userPath}/api-keys?page=${page}&page_size=100&sort_by=id&sort_order=asc`,
-					signal,
-				);
-				const keysBody = await readRelayJson(keysResponse, signal, 1_048_576);
-				const keys = sub2ApiKeyPage.parse(sub2ApiSuccess.parse(keysBody).data);
+				const keys = await (page === 1
+					? firstPage
+					: readKeyPage(userPath, page, signal));
 				signal.throwIfAborted();
+				if (!keys) return "unavailable";
 				if (keys.items.some((key) => key.user_id !== accountId))
 					return "unavailable";
 				const matches = keys.items.some(
@@ -280,6 +300,8 @@ export function createSub2ApiManualRelayKeyConfirmationV1(input: {
 			}
 		} catch {
 			return "unavailable";
+		} finally {
+			firstPageController.abort();
 		}
 		return "unavailable";
 	};
