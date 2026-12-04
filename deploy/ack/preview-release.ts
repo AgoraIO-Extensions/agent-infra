@@ -296,9 +296,20 @@ async function poll<T>(read: () => T | undefined | Promise<T | undefined>, wait:
 	throw new Error("PREVIEW_CHILD_TIMEOUT");
 }
 
+function mirrorUploadPending(job: ReturnType<typeof previewAttemptJobs>[number]) {
+	const uploads = job.steps?.filter((step) => step.name === "Upload mirror receipt") ?? [];
+	const upload = uploads[0];
+	assert(uploads.length <= 1, "PREVIEW_MIRROR_JOB_INVALID");
+	if (!upload) return true;
+	if (upload.status === "completed" && upload.conclusion === "success") return false;
+	assert(["queued", "pending", "in_progress"].includes(upload.status) && upload.conclusion == null, "PREVIEW_MIRROR_JOB_INVALID");
+	return true;
+}
+
 function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepare: Run) {
 	const manual = definition.event === "workflow_dispatch";
 	let inherited: { started_at: string; completed_at: string | null } | undefined;
+	let uploadPending = false;
 	for (let attempt = run.run_attempt; attempt >= 1; attempt--) {
 		const path = `actions/runs/${run.id}/attempts/${attempt}`;
 		const metadata: Run = actions.api(path);
@@ -313,29 +324,24 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 		if (!jobs.length) continue;
 		const job = jobs[0];
 		assert(jobs.length === 1 && job && positive(job.id) && job.head_sha === run.head_sha, "PREVIEW_MIRROR_JOB_INVALID");
-		if (manual) {
-			completed(run);
-			assert(job.status === "completed" && job.conclusion === "success" &&
-				job.steps?.some((step) => step.name === "Upload mirror receipt" &&
-					step.status === "completed" && step.conclusion === "success"), "PREVIEW_MIRROR_JOB_INVALID");
-			return attempt;
-		}
-		const bound = /^mirror preview ([1-9]\d*) attempt ([1-9]\d*)$/u.exec(job.name);
-		assert(bound && bound[1] === String(prepare.id), "PREVIEW_MIRROR_JOB_INVALID");
-		// Even failed/skipped jobs identify the completion event that scheduled them.
-		if (bound[2] !== String(prepare.run_attempt)) {
-			assert(!inherited && Number(bound[2]) < prepare.run_attempt, "PREVIEW_MIRROR_JOB_INVALID");
-			return;
+		if (!manual) {
+			const bound = /^mirror preview ([1-9]\d*) attempt ([1-9]\d*)$/u.exec(job.name);
+			assert(bound && bound[1] === String(prepare.id), "PREVIEW_MIRROR_JOB_INVALID");
+			// Even failed/skipped jobs identify the completion event that scheduled them.
+			if (bound[2] !== String(prepare.run_attempt)) {
+				assert(!inherited && Number(bound[2]) < prepare.run_attempt, "PREVIEW_MIRROR_JOB_INVALID");
+				return;
+			}
 		}
 		completed(run);
-		assert(job.status === "completed" &&
-			job.conclusion === "success" && job.steps?.some((step) => step.name === "Upload mirror receipt" &&
-				step.status === "completed" && step.conclusion === "success"), "PREVIEW_MIRROR_JOB_INVALID");
+		assert(job.status === "completed" && job.conclusion === "success", "PREVIEW_MIRROR_JOB_INVALID");
+		if (manual) return mirrorUploadPending(job) ? null : attempt;
 		const start = Date.parse(job.started_at);
 		const end = Date.parse(job.completed_at ?? "");
 		assert(start <= end &&
 			(!inherited || (job.started_at === inherited.started_at && job.completed_at === inherited.completed_at)), "PREVIEW_MIRROR_JOB_INVALID");
-		if (start >= attemptStart) return attempt;
+		uploadPending = mirrorUploadPending(job) || uploadPending;
+		if (start >= attemptStart) return uploadPending ? null : attempt;
 		assert(end <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
 		inherited = job;
 	}
@@ -515,6 +521,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
 	};
 	const stale = new Set<number>();
+	let pendingMirror: { run: Run; definition: Workflow; historical: boolean } | undefined;
 	const findReceipt = (runs: Run[], definition: Workflow, historical = false) => {
 		for (const run of runs) {
 			if (!trusted(run, definition) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed" ||
@@ -522,7 +529,11 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 			try {
 				assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
 				const attempt = mirrorProducer(actions, run, definition, prepare);
-				if (!attempt) {
+				if (attempt === null) {
+					pendingMirror = { run, definition, historical };
+					return;
+				}
+				if (attempt === undefined) {
 					stale.add(run.id);
 					continue;
 				}
@@ -542,13 +553,18 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 	let dispatchedAt: string | undefined;
 	const result = await poll(() => {
 		polls++;
+		if (pendingMirror) {
+			const { run, definition, historical } = pendingMirror;
+			pendingMirror = undefined;
+			return findReceipt([run], definition, historical);
+		}
 		const runs = runsSince(mirror, finished);
 		const automatic = findReceipt(runs, mirror);
-		if (automatic) return automatic;
+		if (automatic || pendingMirror) return automatic;
 		// A prior attempt's manual mirror can finish even while the automatic one is queued.
 		if (!dispatchedAt && binding.parentAttempt > 1) {
 			const previous = findReceipt(runsSince(manualMirror, finished), manualMirror, true);
-			if (previous) return previous;
+			if (previous || pendingMirror) return previous;
 		}
 		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
