@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { previewPiCheckpointSqlReader } from "./pi-checkpoint-readonly.ts";
 
 const namespace = "agent-infra-preview-p1";
 const label = "agent-infra.agora.io/";
@@ -431,6 +433,7 @@ where e.execution_id = :'execution' and e.conversation_id = :'session'
 	and a.workspace_storage = 'checkpoint' and a.desired_state = 'running' and a.status = 'ready'
 	and a.resource_policy->>'namespace' = '${namespace}'
 	and a.resource_observation->'workspaceCheckpointRestore'->>'podUid' = :'pod'
+	and current_user = session_user
 	and exists (select 1 from pg_roles where rolname = current_user
 		and not (rolsuper or rolcreaterole or rolcreatedb or rolbypassrls))
 	and not exists (
@@ -442,24 +445,20 @@ where e.execution_id = :'execution' and e.conversation_id = :'session'
 rollback;
 `;
 
-function execute(
-	tool: string,
+function executeKube(
 	args: string[],
 	env: NodeJS.ProcessEnv,
 	input?: string,
 	timeout = 7000,
 ) {
-	const result = spawnSync(tool, args, {
+	const result = spawnSync("kubectl", args, {
 		encoding: "utf8",
 		input,
 		timeout,
 		env,
 		maxBuffer: 512 * 1024,
 	});
-	requireFact(
-		result.status === 0,
-		tool === "psql" ? "STORE_READ_FAILED" : "KUBERNETES_COMMAND_UNCONFIRMED",
-	);
+	requireFact(result.status === 0, "KUBERNETES_COMMAND_UNCONFIRMED");
 	return result.stdout.trim();
 }
 
@@ -469,17 +468,37 @@ type PreviewSample = {
 	binding: Binding;
 };
 
-// Input comes from the existing attempt-bound task acceptance material, never dispatch inputs.
-export function previewPiCheckpointSample(
-	material: unknown,
-	now = Date.now(),
-): PreviewSample | undefined {
+// A queued run keeps its original dispatch inputs across all attempts.
+export function previewPiCheckpointSelection(
+	inputs:
+		| {
+				command?: unknown;
+				slot?: unknown;
+				pi_checkpoint_sample_sha256?: unknown;
+		  }
+		| undefined,
+	attempt: string | undefined,
+) {
+	const digest = inputs?.pi_checkpoint_sample_sha256;
+	if (digest === undefined || digest === "") return undefined;
+	requireFact(
+		inputs?.command === "accept" &&
+			(inputs.slot === "p1" || inputs.slot === undefined) &&
+			attempt === "1" &&
+			typeof digest === "string" &&
+			/^[a-f0-9]{64}$/u.test(digest),
+		"DISPATCH_SELECTION_INVALID",
+	);
+	return digest;
+}
+
+function parsePreviewSample(material: unknown, now: number): PreviewSample {
 	requireFact(
 		material && typeof material === "object" && !Array.isArray(material),
 		"ACCEPTANCE_INPUT_INVALID",
 	);
-	if (!Object.hasOwn(material, "piCheckpointPodLoss")) return undefined;
-	const sample = (material as { piCheckpointPodLoss: PreviewSample })
+	requireFact(!Object.hasOwn(material, "recheck"), "RECHECK_NOT_WRITABLE");
+	const sample = (material as { piCheckpointPodLoss?: PreviewSample })
 		.piCheckpointPodLoss;
 	requireFact(
 		sample &&
@@ -500,16 +519,49 @@ export function previewPiCheckpointSample(
 	return { ...sample, binding };
 }
 
+function sampleDigest({ applicationId, expiresAt, binding }: PreviewSample) {
+	const fields = Object.keys(binding).sort() as (keyof Binding)[];
+	const canonical = JSON.stringify([
+		1,
+		applicationId,
+		expiresAt,
+		fields.map((key) => [key, binding[key]]),
+	]);
+	return createHash("sha256").update(canonical).digest("hex");
+}
+
+export function previewPiCheckpointSampleSha256(
+	material: unknown,
+	now = Date.now(),
+) {
+	return sampleDigest(parsePreviewSample(material, now));
+}
+
+// Compare protected material against the exact sample selected when the run was queued.
+export function previewPiCheckpointSample(
+	material: unknown,
+	selectedSha256: string,
+	now = Date.now(),
+) {
+	const sample = parsePreviewSample(material, now);
+	requireFact(
+		sampleDigest(sample) === selectedSha256,
+		"ACCEPTANCE_SAMPLE_MISMATCH",
+	);
+	return sample;
+}
+
 type PreviewExecution = {
 	env: NodeJS.ProcessEnv;
 	kubeconfig: string;
+	sqlMaterial: Buffer;
 	deployed: { namespaceUid: string; sourceSha: string; revision: number };
 	journal: (entry: string) => void;
 };
 
 export async function acceptPreviewPiCheckpointPodLoss(
 	sample: PreviewSample,
-	{ env, kubeconfig, deployed, journal }: PreviewExecution,
+	{ env, kubeconfig, sqlMaterial, deployed, journal }: PreviewExecution,
 ) {
 	const { binding } = sample;
 	requireFact(
@@ -528,32 +580,23 @@ export async function acceptPreviewPiCheckpointPodLoss(
 			binding.revision === deployed.revision,
 		"DEPLOYMENT_MISMATCH",
 	);
-	const { PATH, PGSERVICE, PGSERVICEFILE, PGPASSFILE } = env;
-	requireFact(
-		PGSERVICE &&
-			id.test(PGSERVICE) &&
-			PGSERVICEFILE &&
-			isAbsolute(PGSERVICEFILE) &&
-			(PGPASSFILE === undefined || isAbsolute(PGPASSFILE)),
-		"READ_ONLY_SERVICE_REQUIRED",
-	);
-	const postgresEnv = { PATH, PGSERVICE, PGSERVICEFILE, PGPASSFILE };
+	const kube: IO["kube"] = (args, data, timeout) =>
+		executeKube(
+			[
+				"--kubeconfig",
+				kubeconfig,
+				"--request-timeout=" + (timeout ?? 6000) + "ms",
+				...args,
+			],
+			env,
+			data,
+			timeout,
+		);
+	const readSql = previewPiCheckpointSqlReader(kube, sqlMaterial);
 	const receipt = await runPiCheckpointPodLoss(
 		binding,
 		{
-			kube: (args, data, timeout) =>
-				execute(
-					"kubectl",
-					[
-						"--kubeconfig",
-						kubeconfig,
-						`--request-timeout=${timeout ?? 6000}ms`,
-						...args,
-					],
-					env,
-					data,
-					timeout,
-				),
+			kube,
 			readRound(b) {
 				const args = {
 					execution: b.executionId,
@@ -567,22 +610,7 @@ export async function acceptPreviewPiCheckpointPodLoss(
 					pod: b.podUid,
 					sandbox: b.sandboxId,
 				};
-				const result = execute(
-					"psql",
-					[
-						"-X",
-						"-w",
-						"-qAt",
-						"-v",
-						"ON_ERROR_STOP=1",
-						...Object.entries(args).flatMap(([key, value]) => [
-							"-v",
-							`${key}=${value}`,
-						]),
-					],
-					postgresEnv,
-					query,
-				);
+				const result = readSql(query, args);
 				return result ? JSON.parse(result) : null;
 			},
 			beforeDelete: (value) =>

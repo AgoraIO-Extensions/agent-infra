@@ -13,8 +13,14 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { rootCertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { previewPiCheckpointSampleSha256 } from "../deploy/ack/pi-checkpoint-pod-loss.ts";
+import {
+	piCheckpointSqlKey,
+	piCheckpointSqlPath,
+} from "../deploy/ack/pi-checkpoint-readonly.ts";
 import {
 	packInputs,
 	publishInputs,
@@ -573,4 +579,114 @@ test("each configured slot packs its own values and material and rejects absent 
 		() => packInputs(dir, commit(), "p3"),
 		/PREVIEW_DEPLOY_INPUT_INVALID/u,
 	);
+});
+
+test("the dispatched first p1 fault sample alone seals and opens the PostgreSQL profile", (t) => {
+	const { dir, commit, env, event, secretFile, writeSource } = publisher(
+		t,
+		"p1",
+		"accept",
+	);
+	const source = commit();
+	const applicationId = "acceptance-app";
+	const uid = (suffix) => "00000000-0000-4000-8000-00000000000" + suffix;
+	const material = {
+		piCheckpointPodLoss: {
+			applicationId,
+			expiresAt: Date.now() + 5 * 60_000,
+			binding: {
+				namespaceUid: uid("1"),
+				sessionId: uid("2"),
+				podUid: uid("3"),
+				sandboxId: uid("4"),
+				agentId: "fixture-pi",
+				actorId: applicationId,
+				executionId: "fixture-execution",
+				sessionGeneration: 1,
+				resourceFence: 1,
+				sourceSha: "a".repeat(40),
+				revision: 1,
+				hostImageDigest: "sha256:" + "b".repeat(64),
+				sequence: 3,
+				baseSequence: 1,
+				boundary: "midturn",
+			},
+		},
+	};
+	const profile = JSON.stringify({
+		schemaVersion: 1,
+		host: "agent-infra-postgres.agent-infra-preview-p1.svc",
+		port: 5432,
+		database: "platform",
+		user: "readonly_fixture",
+		password: "synthetic-fixture",
+		caCertificate: rootCertificates[0],
+	});
+	const digest = previewPiCheckpointSampleSha256(material);
+	const checkpointEnv = {
+		...env,
+		GITHUB_RUN_ID: "43",
+		GITHUB_RUN_ATTEMPT: "1",
+	};
+	const trusted = {
+		command: "accept",
+		slot: "p1",
+		pi_checkpoint_sample_sha256: digest,
+	};
+	const sampleInput = { "task-acceptance.json": b64(JSON.stringify(material)) };
+	const select = (inputs) => writeFileSync(event, JSON.stringify({ inputs }));
+	const setSource = (extra = {}) => writeSource({ ...sampleInput, ...extra });
+	const archiveFiles = () =>
+		JSON.parse(
+			gunzipSync(
+				Buffer.from(
+					JSON.parse(readFileSync(secretFile)).data["inputs.gz"],
+					"base64",
+				),
+			),
+		);
+	const unpack = (label, runEnv) => {
+		const work = join(dir, label);
+		mkdirSync(work);
+		return readInputs(work, "fake", source, runEnv);
+	};
+	setSource({ [piCheckpointSqlKey]: b64(profile) });
+	assert.equal(publishInputs(env).commit, source);
+	assert.equal(archiveFiles()[piCheckpointSqlPath], undefined);
+	assert.equal(
+		existsSync(join(unpack("ordinary", env), piCheckpointSqlPath)),
+		false,
+	);
+	const original = readFileSync(secretFile);
+	select({ ...trusted, pi_checkpoint_sample_sha256: "f".repeat(64) });
+	assert.throws(
+		() => publishInputs(checkpointEnv),
+		/ACCEPTANCE_SAMPLE_MISMATCH/,
+	);
+	assert.deepEqual(readFileSync(secretFile), original);
+	select(trusted);
+	setSource();
+	assert.throws(
+		() => publishInputs(checkpointEnv),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.deepEqual(readFileSync(secretFile), original);
+	setSource({ [piCheckpointSqlKey]: b64(profile) });
+	assert.equal(publishInputs(checkpointEnv).commit, source);
+	const file = join(unpack("selected", checkpointEnv), piCheckpointSqlPath);
+	assert.ok(
+		readFileSync(file, "utf8") === profile,
+		"the selected reader must receive its sealed SQL profile",
+	);
+	const selected = readFileSync(secretFile);
+	assert.throws(
+		() => publishInputs({ ...checkpointEnv, GITHUB_RUN_ATTEMPT: "2" }),
+		/DISPATCH_SELECTION_INVALID/,
+	);
+	select({ command: "accept", slot: "p1" });
+	assert.throws(
+		() => unpack("no-selection", checkpointEnv),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.deepEqual(readFileSync(secretFile), selected);
 });

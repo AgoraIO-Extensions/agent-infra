@@ -5,9 +5,11 @@
 各实际镜像摘要和 [S3 Adapter 契约回执](../../docs/architecture/FILE-storage-deployment.md#会话工作区检查点)。
 使用包含专用验收入口的同源 App、RuntimeHost 与 Worker 镜像，并新建本次的 p1 检查点 Pod。
 故障注入由受保护 main 的 `Deploy preview` 执行 `accept`，与 p1 部署和销毁共用槽位队列。
-它使用现有预览 Kubernetes 身份。发布方为该 runner 提供原路径的 Platform DB 只读 libpq 服务，
-通过 `PGSERVICE`、`PGSERVICEFILE` 和适用的 `PGPASSFILE` 传入。该角色仅能读取验收所需的
-Agent 创建记录、Session、执行、Sandbox 和事件。缺少受保护服务或现有权限时，验收入口停止。
+它使用现有预览 Kubernetes 身份和发布方供应的专用 PostgreSQL 只读角色。
+该角色仅能读取验收所需的 Agent 创建记录、Session、执行、Sandbox 和事件。
+现有 runner 通过 Kubernetes API 的受保护身份 exec 进入 p1 具名 PostgreSQL 控制器的唯一数据库容器。
+容器自带的 `psql` 对本机 TCP 5432 使用 SCRAM 登录，按 p1 Service DNS 执行 `verify-full`。
+原发布方核准这一实际证书与专用登录。CA 与口令经 stdin 进入容器私有临时文件，随退出清理。
 
 ## 提交与绑定
 
@@ -25,9 +27,15 @@ Agent 创建记录、Session、执行、Sandbox 和事件。缺少受保护服�
 3. 由原发布方在受保护的 `p1-input-source` 中更新 `task-acceptance.json`，加入一个
    `piCheckpointPodLoss` 样本。其 `applicationId` 是部署登记的专用应用稳定 ID，`binding` 为上一步精确绑定，
    `expiresAt` 为绝对 UTC 毫秒时间，距本次执行至多 30 分钟。应用 ID 必须与 `actorId` 相同。
-   选择 `p1` 和 `accept` 发起一次正常队列请求。验收材料随原配置归档绑定当前运行编号、attempt、
-   私有提交和归档摘要，故障目标从该归档读取。一次请求仅覆盖一个样本。
-   样本结束后由原发布方清除该可选项，再安排另一个样本或恢复常规四模板验收。
+   用同源代码的 `previewPiCheckpointSampleSha256` 对只含此样本的 JSON 计算摘要，
+   选择 `p1` 和 `accept`，将摘要填入 `pi_checkpoint_sample_sha256` 后发起队列请求。
+   省略摘要时执行原四模板验收或原样本复核。专用模式只准首次 attempt，
+   且归档内不能同时指定 `recheck`。专用样本须与排队时固定的摘要一致。
+4. 原发布方在既有 `p1-input-source` 提供独立键 `pi-checkpoint-readonly.json`。
+   它包含 `schemaVersion: 1`、`host`、`port: 5432`、`database`、`user`、`password` 与
+   服务端信任链的 `caCertificate`。主机限 p1 PostgreSQL Service 的完整 DNS。
+   只有明确选择且通过样本核对的阶段消费此键。密封归档沿现行规则绑定槽位、运行编号、
+   attempt、私有提交与摘要。普通四模板验收和复核沿原材料路径。
 
 ## 判定和取证
 

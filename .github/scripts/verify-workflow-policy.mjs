@@ -219,6 +219,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
     command: {description: "Preview action", type: "choice", options: ["status", "deploy", "accept", "destroy"], default: "status", required: true},
+    pi_checkpoint_sample_sha256: {description: "Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt", type: "string"},
     browser_declaration: {description: "Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images", type: "string"},
     branch: {description: "Repository branch for deploy", type: "string"},
     source_sha: {description: "Exact commit for deploy", type: "string"},

@@ -5,6 +5,7 @@ import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSy
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
+import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { installedPreviewImages, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
@@ -18,7 +19,7 @@ const namespace = "agent-infra-preview-p1";
 const logNamespace = namespace + "-logs";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept" };
+type Inputs = { command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept"; checkpoint?: string };
 
 type NetworkPolicyEnvironment = Pick<NodeJS.ProcessEnv,
 	"AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE" | "AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE">;
@@ -64,7 +65,8 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
 	const slot = previewSlot(inputs?.slot);
 	assert(slot === "p1", "PREVIEW_SLOT_CONFIGURATION_NOT_READY");
-	if (inputs?.command === "accept") return { command: "accept" };
+	const checkpoint = previewPiCheckpointSelection(inputs, env.GITHUB_RUN_ATTEMPT);
+	if (inputs?.command === "accept") return { command: "accept", ...(checkpoint === undefined ? {} : { checkpoint }) };
 	if (inputs?.command === "destroy") {
 		assert(inputs.confirm_slot === slot, "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 		return { command: "destroy" };
@@ -191,7 +193,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 		};
 		if (inputs.command === "accept") {
 			const checkpoint = await acceptPreviewPiCheckpointIfSelected({
-				slot, env, releaseFile, kube,
+				slot, env, releaseFile, kube, selectedSha256: inputs.checkpoint,
 				journal: entry => appendFileSync(fd, entry + "\n"),
 			});
 			if (checkpoint) {

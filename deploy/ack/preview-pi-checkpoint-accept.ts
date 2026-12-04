@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	acceptPreviewPiCheckpointPodLoss,
 	previewPiCheckpointSample,
 } from "./pi-checkpoint-pod-loss.ts";
+import { piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { deployedPreviewRevision } from "./preview-installation.ts";
 import {
 	installedManifestImages,
@@ -14,24 +15,29 @@ import { main as previewStatus } from "./preview-status.ts";
 
 export async function acceptPreviewPiCheckpointIfSelected({
 	slot,
+	selectedSha256,
 	releaseFile,
 	env,
 	kube,
 	journal,
 }: {
 	slot: { laneRoot: string; kubeconfig: string };
+	selectedSha256?: string;
 	releaseFile: string;
 	env: NodeJS.ProcessEnv;
 	kube: (args: string[]) => string;
 	journal: (entry: string) => void;
 }) {
-	const path = join(slot.laneRoot, ".secrets/p1/material/task-acceptance.json");
-	if (!existsSync(path)) return undefined;
+	if (selectedSha256 === undefined) return undefined;
 	try {
-		const sample = previewPiCheckpointSample(
-			JSON.parse(readFileSync(path, "utf8")),
+		const material = join(
+			slot.laneRoot,
+			".secrets/p1/material/task-acceptance.json",
 		);
-		if (!sample) return undefined;
+		const sample = previewPiCheckpointSample(
+			JSON.parse(readFileSync(material, "utf8")),
+			selectedSha256,
+		);
 		const state = previewStatus("status", env);
 		assert(
 			"state" in state &&
@@ -66,6 +72,7 @@ export async function acceptPreviewPiCheckpointIfSelected({
 		const outcome = await acceptPreviewPiCheckpointPodLoss(sample, {
 			env,
 			kubeconfig: slot.kubeconfig,
+			sqlMaterial: readFileSync(join(slot.laneRoot, piCheckpointSqlPath)),
 			deployed: {
 				namespaceUid,
 				sourceSha: state.sourceSha,

@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { rootCertificates } from "node:tls";
 import {
 	acceptPreviewPiCheckpointPodLoss,
 	previewPiCheckpointSample,
+	previewPiCheckpointSampleSha256,
+	previewPiCheckpointSelection,
 	runPiCheckpointPodLoss,
 } from "../deploy/ack/pi-checkpoint-pod-loss.ts";
+import {
+	previewPiCheckpointSqlProfile,
+	previewPiCheckpointSqlReader,
+} from "../deploy/ack/pi-checkpoint-readonly.ts";
 import { acceptPreviewPiCheckpointIfSelected } from "../deploy/ack/preview-pi-checkpoint-accept.ts";
 
 const namespace = "agent-infra-preview-p1";
@@ -395,32 +404,55 @@ test("rejects a same-ID user Session and a different registered application befo
 	assert.equal(g.armed(), false);
 });
 
-test("the protected accept material selects only one unexpired registered sample", () => {
+test("a first queued p1 accept binds one unexpired protected sample", () => {
 	const now = 1_770_000_000_000;
 	const sample = { applicationId, expiresAt: now + 25_000, binding };
+	const material = { piCheckpointPodLoss: sample };
+	const digest = previewPiCheckpointSampleSha256(material, now);
+	const dispatch = {
+		command: "accept",
+		slot: "p1",
+		pi_checkpoint_sample_sha256: digest,
+	};
 	assert.equal(
-		previewPiCheckpointSample({ existingAcceptInput: {} }, now),
+		previewPiCheckpointSelection({ command: "accept" }, "2"),
 		undefined,
 	);
-	assert.deepEqual(
-		previewPiCheckpointSample({ piCheckpointPodLoss: sample }, now),
-		sample,
+	assert.equal(previewPiCheckpointSelection(dispatch, "1"), digest);
+	assert.throws(
+		() => previewPiCheckpointSelection(dispatch, "2"),
+		/DISPATCH_SELECTION_INVALID/,
+	);
+	assert.throws(
+		() => previewPiCheckpointSelection({ ...dispatch, slot: "p2" }, "1"),
+		/DISPATCH_SELECTION_INVALID/,
+	);
+	assert.throws(
+		() => previewPiCheckpointSelection({ ...dispatch, command: "deploy" }, "1"),
+		/DISPATCH_SELECTION_INVALID/,
+	);
+	assert.deepEqual(previewPiCheckpointSample(material, digest, now), sample);
+	assert.throws(
+		() =>
+			previewPiCheckpointSample(
+				{ piCheckpointPodLoss: { ...sample, expiresAt: now + 26_000 } },
+				digest,
+				now,
+			),
+		/ACCEPTANCE_SAMPLE_MISMATCH/,
 	);
 	assert.throws(
 		() =>
 			previewPiCheckpointSample(
-				{ piCheckpointPodLoss: { ...sample, expiresAt: now } },
+				{ ...material, recheck: { run: "20", attempt: "1" } },
+				digest,
 				now,
 			),
+		/RECHECK_NOT_WRITABLE/,
+	);
+	assert.throws(
+		() => previewPiCheckpointSample(material, digest, sample.expiresAt),
 		/ACCEPTANCE_INPUT_INVALID/,
-	);
-	assert.throws(
-		() =>
-			previewPiCheckpointSample(
-				{ piCheckpointPodLoss: { ...sample, applicationId: "other" } },
-				now,
-			),
-		/ACCEPTANCE_PROVENANCE_MISMATCH/,
 	);
 });
 
@@ -429,6 +461,7 @@ test("the Pod-loss phase rejects standalone execution and a protected run on ano
 	const options = {
 		env: {},
 		kubeconfig: "/synthetic/queued-preview-kubeconfig",
+		sqlMaterial: Buffer.from("{}"),
 		deployed: {
 			namespaceUid: binding.namespaceUid,
 			revision: binding.revision,
@@ -497,7 +530,11 @@ test("queued p1 acceptance ignores ordinary material and fails closed on a malfo
 			'{"piCheckpointPodLoss":{"untrusted":"SYNTHETIC-PRIVATE-MATERIAL"}}',
 		);
 		await assert.rejects(
-			() => acceptPreviewPiCheckpointIfSelected(options),
+			() =>
+				acceptPreviewPiCheckpointIfSelected({
+					...options,
+					selectedSha256: "a".repeat(64),
+				}),
 			/PREVIEW_PI_CHECKPOINT_POD_LOSS_FAILED/,
 		);
 		assert.deepEqual(
@@ -511,5 +548,229 @@ test("queued p1 acceptance ignores ordinary material and fails closed on a malfo
 		);
 	} finally {
 		await rm(laneRoot, { recursive: true, force: true });
+	}
+});
+
+test("normal and recheck runs keep the existing acceptance route with an approved fault sample present", async () => {
+	const laneRoot = await mkdtemp(join(tmpdir(), "preview-pi-checkpoint-"));
+	try {
+		const directory = join(laneRoot, ".secrets/p1/material");
+		await mkdir(directory, { recursive: true, mode: 0o700 });
+		const file = join(directory, "task-acceptance.json");
+		const options = {
+			slot: { laneRoot, kubeconfig: join(laneRoot, "kubeconfig") },
+			releaseFile: join(laneRoot, "release.json"),
+			env: {},
+			kube: () =>
+				assert.fail("ordinary accept must not enter the Pod-loss path"),
+			journal: () => assert.fail("ordinary accept must not journal a Pod loss"),
+		};
+		const piCheckpointPodLoss = {
+			applicationId,
+			expiresAt: Date.now() + 60_000,
+			binding,
+		};
+		for (const material of [
+			{ piCheckpointPodLoss },
+			{ recheck: { run: "11", attempt: "1" }, piCheckpointPodLoss },
+		]) {
+			await writeFile(file, JSON.stringify(material), { mode: 0o600 });
+			assert.equal(
+				await acceptPreviewPiCheckpointIfSelected(options),
+				undefined,
+			);
+		}
+	} finally {
+		await rm(laneRoot, { recursive: true, force: true });
+	}
+});
+
+function readOnlyDatabaseFixture() {
+	const namespace = "agent-infra-preview-p1";
+	const name = "agent-infra-postgres";
+	const image = "registry.example/postgres@sha256:" + "a".repeat(64);
+	const sts = {
+		kind: "StatefulSet",
+		metadata: {
+			namespace,
+			name,
+			uid: "database-controller-uid",
+			generation: 2,
+		},
+		spec: {
+			replicas: 1,
+			template: { spec: { containers: [{ name: "postgres", image }] } },
+		},
+		status: { observedGeneration: 2, readyReplicas: 1 },
+	};
+	const pod = {
+		kind: "Pod",
+		metadata: {
+			namespace,
+			name: name + "-0",
+			uid: "database-pod-uid",
+			ownerReferences: [
+				{
+					apiVersion: "apps/v1",
+					kind: "StatefulSet",
+					name,
+					uid: sts.metadata.uid,
+					controller: true,
+				},
+			],
+		},
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{
+					name: "postgres",
+					ready: true,
+					state: { running: {} },
+					imageID: "docker-pullable://" + image,
+					containerID: "database-container-id",
+				},
+			],
+		},
+	};
+	const profile = {
+		schemaVersion: 1,
+		host: name + "." + namespace + ".svc",
+		port: 5432,
+		database: "platform",
+		user: "readonly_fixture",
+		password: "synthetic:pass\\fixture",
+		caCertificate: rootCertificates[0],
+	};
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
+	const exec: { args: string[]; input: string }[] = [];
+	const kube = (args: string[], input?: string) => {
+		if (args[0] === "get" && args[1] === "statefulset") {
+			assert.equal(args[2], name);
+			return JSON.stringify(sts);
+		}
+		if (args[0] === "get" && args[1] === "pod") {
+			assert.equal(args[2], pod.metadata.name);
+			return JSON.stringify(pod);
+		}
+		assert.equal(args[0], "exec");
+		assert(input);
+		exec.push({ args, input });
+		return '{"status":"processing"}';
+	};
+	return { pod, profile, kube, exec, encode };
+}
+
+test("p1 SQL exec uses only the fixed controller container and authenticates Service DNS over loopback", () => {
+	const { profile, kube, exec, encode } = readOnlyDatabaseFixture();
+	for (const invalid of [
+		{ ...profile, host: "agent-infra-postgres.agent-infra.svc" },
+		{ ...profile, port: 443 },
+		{ ...profile, caCertificate: "bad-ca" },
+		{ ...profile, sslmode: "disable" },
+		{ ...profile, password: "synthetic\nfixture" },
+	]) {
+		assert.throws(
+			() => previewPiCheckpointSqlProfile(encode(invalid)),
+			/READ_ONLY_SERVICE_REQUIRED/,
+		);
+	}
+	const read = previewPiCheckpointSqlReader(kube, encode(profile));
+	assert.equal(
+		read("begin read only;\nselect 1;\nrollback;", { execution: "fixture" }),
+		'{"status":"processing"}',
+	);
+	const request = exec[0];
+	assert(request);
+	assert.deepEqual(request.args.slice(0, 10), [
+		"exec",
+		"-i",
+		"-n",
+		"agent-infra-preview-p1",
+		"agent-infra-postgres-0",
+		"-c",
+		"postgres",
+		"--",
+		"/usr/bin/env",
+		"-i",
+	]);
+	const source = request.args[13];
+	assert(
+		source?.includes("hostaddr=127.0.0.1") &&
+			source.includes("sslmode=verify-full") &&
+			source.includes("gssencmode=disable") &&
+			source.includes("require_auth=scram-sha-256"),
+	);
+	assert(
+		!request.args.some(
+			(value) =>
+				value.includes(profile.password) || value.includes("BEGIN CERTIFICATE"),
+		),
+	);
+	const [pass, ca, ...query] = request.input.split("\n");
+	assert(pass && ca);
+	assert.ok(
+		Buffer.from(pass, "base64")
+			.toString("utf8")
+			.endsWith(":synthetic\\:pass\\\\fixture\n"),
+	);
+	assert.ok(
+		Buffer.from(ca, "base64").toString("utf8") === profile.caCertificate,
+	);
+	assert.equal(query.join("\n"), "begin read only;\nselect 1;\nrollback;");
+});
+
+test("a replacement database container or mismatched owner cannot receive the protected SQL bytes", () => {
+	const { kube, profile, encode, pod, exec } = readOnlyDatabaseFixture();
+	const read = previewPiCheckpointSqlReader(kube, encode(profile));
+	const container = pod.status.containerStatuses[0];
+	const owner = pod.metadata.ownerReferences[0];
+	assert(container && owner);
+	container.containerID = "other-container";
+	assert.throws(() => read("select 1", {}), /DATABASE_TARGET_MISMATCH/);
+	owner.uid = "different-controller";
+	assert.throws(
+		() => previewPiCheckpointSqlReader(kube, encode(profile)),
+		/DATABASE_TARGET_MISMATCH/,
+	);
+	assert.equal(exec.length, 0);
+});
+
+test("the fixed database shell clears ambient PG credentials, forwards the script intact and cleans temporary material", async () => {
+	const { kube, profile, encode, exec } = readOnlyDatabaseFixture();
+	const read = previewPiCheckpointSqlReader(kube, encode(profile));
+	const sql = "begin read only;\nselect 1;\nrollback;\n";
+	read(sql, {});
+	const request = exec[0];
+	assert(request);
+	const bin = await mkdtemp(join(tmpdir(), "preview-pi-psql-fixture-"));
+	try {
+		const fake = [
+			"#!" + process.execPath,
+			'const fs=require("node:fs");',
+			"const env=process.env;",
+			"const mode=path=>fs.statSync(path).mode & 0o777;",
+			'process.stdout.write(JSON.stringify({sql:fs.readFileSync(0,"utf8"),pass:env.PGPASSFILE,ca:env.PGSSLROOTCERT,passMode:mode(env.PGPASSFILE),caMode:mode(env.PGSSLROOTCERT),ambient:!!env.POSTGRES_PASSWORD}));',
+		].join("\n");
+		await writeFile(join(bin, "psql"), fake, { mode: 0o700 });
+		const [program, ...args] = request.args.slice(
+			request.args.indexOf("--") + 1,
+		);
+		assert(program && args[1]?.startsWith("PATH="));
+		args[1] = "PATH=" + bin + ":/usr/bin:/bin";
+		const result = JSON.parse(
+			execFileSync(program, args, {
+				env: { POSTGRES_PASSWORD: "synthetic-bootstrap-password" },
+				input: request.input,
+				encoding: "utf8",
+			}),
+		);
+		assert.equal(result.sql, sql);
+		assert.equal(result.ambient, false);
+		assert.equal(result.passMode, 0o600);
+		assert.equal(result.caMode, 0o600);
+		assert.equal(existsSync(result.pass), false);
+		assert.equal(existsSync(result.ca), false);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
 	}
 });

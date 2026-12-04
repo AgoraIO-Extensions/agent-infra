@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { prefixPattern } from "../release/image-mirror.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
+import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
+import { piCheckpointSqlKey, piCheckpointSqlPath, previewPiCheckpointSqlProfile } from "./pi-checkpoint-readonly.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -38,7 +40,7 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: st
 
 // Read Git blobs from one commit. Resolve aliases only inside the same delivery subtree.
 // Neither the checkout nor Git metadata are included in the slot's input.
-export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1", acceptance?: Record<string, unknown>): Buffer {
+export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1", acceptance?: Record<string, unknown>, checkpoint?: string): Buffer {
 	const paths = slotPaths(previewSlot(slot));
 	check(/^[a-f0-9]{40}$/u.test(commit));
 	const git = (...args: string[]) => run("git", ["-C", repo, ...args], process.env);
@@ -46,7 +48,7 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 	const blobs = new Map<string, { mode: string; object: string }>();
 	for (const row of rows) {
 		const match = /^(100644|100755|120000) blob ([a-f0-9]{40})\tagent-infra\/(.+)$/u.exec(row);
-		check(match && paths.allowed(match[3]!));
+		check(match && paths.allowed(match[3]!) && match[3] !== piCheckpointSqlPath);
 		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
 	}
 	check(paths.required.every(path => blobs.has(path)));
@@ -90,6 +92,14 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 			files[path] = bytes.toString("base64");
 		}
 		check(size <= maxBytes / 2);
+	}
+	if (checkpoint !== undefined) {
+		check(slot === "p1" && acceptance && Object.hasOwn(acceptance, "task-acceptance.json") &&
+			!Object.keys(files).some(file => file.startsWith(piCheckpointSqlPath + "/") || piCheckpointSqlPath.startsWith(file + "/")));
+		previewPiCheckpointSample(JSON.parse(decode(acceptance["task-acceptance.json"]).toString("utf8")), checkpoint);
+		const material = decode(acceptance[piCheckpointSqlKey]);
+		previewPiCheckpointSqlProfile(material);
+		files[piCheckpointSqlPath] = material.toString("base64");
 	}
 	const json = JSON.stringify(files);
 	check(Buffer.byteLength(json) <= maxBytes);
@@ -186,6 +196,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	const slot = previewSlot(inputs?.slot);
+	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
 	const name = slot + "-deploy-input";
 	if (inputs?.command === "destroy" && inputs.confirm_slot !== slot) throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 	check(inputs?.command === "deploy" || inputs?.command === "destroy" || inputs?.command === "accept");
@@ -195,17 +206,21 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const data = checkoutPreviewData(work, config, slot, env);
 		const { repo, commit, source, remoteHead } = data;
 		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
-		const bytes = packInputs(repo, commit, slot, inputs.command === "accept" ? source : undefined);
+		const bytes = packInputs(repo, commit, slot, inputs.command === "accept" ? source : undefined, checkpoint);
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
-		const bind = { ...id, slot, commit, sha256: sha(bytes) };
+		const bind = {
+			...id, slot, commit, sha256: sha(bytes),
+			...(checkpoint === undefined ? {} : { piCheckpointSampleSha256: checkpoint }),
+		};
 		if (target.data?.["binding.json"] !== undefined) {
 			const last = JSON.parse(decode(target.data["binding.json"]).toString("utf8"));
 			check(previewSlot(last.slot) === slot);
 			check(/^[1-9]\d{0,15}$/u.test(last.run) && /^[1-9]\d{0,8}$/u.test(last.attempt));
 			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
-					last.commit === commit && last.sha256 === bind.sha256))));
+					last.commit === commit && last.sha256 === bind.sha256 &&
+					last.piCheckpointSampleSha256 === checkpoint))));
 		}
 		const patch = join(work, "patch.json");
 		writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
@@ -225,17 +240,23 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	check(inputs && typeof inputs === "object");
 	const slot = previewSlot(inputs.slot);
+	const checkpoint = previewPiCheckpointSelection(inputs, id.attempt);
 	check(slot === expectedSlot);
 	const paths = slotPaths(slot);
 	const data = getSecret(config, slot + "-deploy-input", env).data;
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
-	check(previewSlot(bind.slot) === slot);
+	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint);
 	check(/^[a-f0-9]{40}$/u.test(expectedCommit) && bind.commit === expectedCommit && bind.run === id.run && bind.attempt === id.attempt);
 	const packed = decode(data?.["inputs.gz"]);
 	check(sha(packed) === bind.sha256);
 	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
 	check(files && typeof files === "object" && !Array.isArray(files) && paths.required.every(path=>Object.hasOwn(files,path)));
-	check(Object.keys(files).every(paths.allowed));
+	check(Object.keys(files).every(paths.allowed) &&
+		Object.hasOwn(files, piCheckpointSqlPath) === (checkpoint !== undefined));
+	if (checkpoint !== undefined) {
+		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);
+		previewPiCheckpointSqlProfile(decode(files[piCheckpointSqlPath]));
+	}
 	const root = join(work, "agent-infra");
 	mkdirSync(root, {mode:0o700});
 	for (const [path, content] of Object.entries(files)) {
