@@ -2,18 +2,25 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createServer } from "node:tls";
 import {
 	directoryTlsDigest,
 	directoryTlsSecretBaseline,
-	probeDirectoryLeaf,
 	runDirectoryTls,
 	validateDirectoryCertificates,
 } from "../deploy/ack/isolated-directory-tls.ts";
+import { verifyDirectoryTls } from "../deploy/ack/verify-isolated-directory-tls.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "synthetic-directory-tls-"));
 after(() => rmSync(temp, { recursive: true, force: true }));
@@ -102,12 +109,111 @@ function leaf(
 	);
 	return read(`${name}.pem`);
 }
+const timestamp = (days) =>
+	`${new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 19).replace(/[-:T]/gu, "")}Z`;
+
+function signWithDates(
+	name,
+	csr,
+	start,
+	end,
+	extensions,
+	section,
+	selfSign = false,
+) {
+	openssl(
+		"ca",
+		"-config",
+		"ca.cnf",
+		"-batch",
+		"-in",
+		csr,
+		"-out",
+		name,
+		"-notext",
+		"-startdate",
+		timestamp(start),
+		"-enddate",
+		timestamp(end),
+		"-extfile",
+		extensions,
+		"-extensions",
+		section,
+		...(selfSign ? ["-selfsign"] : []),
+	);
+	return read(name);
+}
+
 ca("original");
 ca("other");
+writeFileSync(join(temp, "index"), "");
+writeFileSync(join(temp, "serial"), "10\n");
+writeFileSync(
+	join(temp, "ca.cnf"),
+	`${[
+		"[ca]",
+		"default_ca=test",
+		"[test]",
+		"database=index",
+		"serial=serial",
+		"new_certs_dir=.",
+		"certificate=original.pem",
+		"private_key=original.key",
+		"default_md=sha256",
+		"policy=subject",
+		"unique_subject=no",
+		"[subject]",
+		"commonName=supplied",
+	].join("\n")}\n`,
+);
+writeFileSync(
+	join(temp, "ca-ext.cnf"),
+	"[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+);
+openssl(
+	"req",
+	"-new",
+	"-key",
+	"original.key",
+	"-subj",
+	"/CN=original",
+	"-out",
+	"original.csr",
+);
+signWithDates(
+	"original-backdated.pem",
+	"original.csr",
+	-10,
+	120,
+	"ca-ext.cnf",
+	"ca",
+	true,
+);
+renameSync(join(temp, "original-backdated.pem"), join(temp, "original.pem"));
 csr("directory");
 csr("other-key");
 const oldLeaf = leaf("old", { days: "1" });
 const newLeaf = leaf("new");
+writeFileSync(
+	join(temp, "server-ext.cnf"),
+	`[server]\n${read("ext").toString()}`,
+);
+const expiredLeaf = signWithDates(
+	"expired.pem",
+	"directory.csr",
+	-3,
+	-2,
+	"server-ext.cnf",
+	"server",
+);
+const futureLeaf = signWithDates(
+	"future.pem",
+	"directory.csr",
+	1,
+	2,
+	"server-ext.cnf",
+	"server",
+);
 const caBundle = Buffer.concat([read("original.pem"), read("other.pem")]);
 const signerSha256 = sha256(new X509Certificate(read("original.pem")).raw);
 const originalKey = read("directory.key");
@@ -120,7 +226,6 @@ test("only a current server leaf for the original names, signer, and key is admi
 		leaf("wrong-key", { key: "other-key" }),
 		leaf("missing-name", { san: names.slice(1) }),
 		leaf("wrong-usage", { usage: "clientAuth" }),
-		leaf("expired", { days: "-1" }),
 		leaf("past-ca", { days: "180" }),
 		Buffer.concat([newLeaf, read("original.pem")]),
 		oldLeaf,
@@ -134,58 +239,21 @@ test("only a current server leaf for the original names, signer, and key is admi
 	assert.throws(() =>
 		validateDirectoryCertificates({ ...valid, originalKey: undefined }),
 	);
+});
 
-	const timestamp = (days) =>
-		`${new Date(Date.now() + days * 86_400_000)
-			.toISOString()
-			.slice(0, 19)
-			.replace(/[-:T]/gu, "")}Z`;
-	writeFileSync(join(temp, "index"), "");
-	writeFileSync(join(temp, "serial"), "10\n");
-	writeFileSync(
-		join(temp, "ca.cnf"),
-		`${[
-			"[ca]",
-			"default_ca=test",
-			"[test]",
-			"database=index",
-			"serial=serial",
-			"new_certs_dir=.",
-			"certificate=original.pem",
-			"private_key=original.key",
-			"default_md=sha256",
-			"policy=subject",
-			"[subject]",
-			"commonName=supplied",
-		].join("\n")}\n`,
-	);
-	leaf("extension-template");
-	writeFileSync(
-		join(temp, "future-ext"),
-		`[server]\n${read("ext").toString()}`,
-	);
-	openssl(
-		"ca",
-		"-config",
-		"ca.cnf",
-		"-batch",
-		"-in",
-		"directory.csr",
-		"-out",
-		"future.pem",
-		"-notext",
-		"-startdate",
-		timestamp(1),
-		"-enddate",
-		timestamp(2),
-		"-extfile",
-		"future-ext",
-		"-extensions",
-		"server",
-	);
-	assert.throws(() =>
-		validateDirectoryCertificates({ ...valid, newLeaf: read("future.pem") }),
-	);
+test("standard verification rejects real expired and future leaves still inside the original CA lifetime", () => {
+	assert.ok(new X509Certificate(expiredLeaf).validToDate < new Date());
+	assert.ok(new X509Certificate(futureLeaf).validFromDate > new Date());
+	for (const leaf of [expiredLeaf, futureLeaf]) {
+		assert.ok(
+			new X509Certificate(leaf).validFromDate >
+				new X509Certificate(read("original.pem")).validFromDate,
+		);
+		assert.throws(
+			() => validateDirectoryCertificates({ ...valid, newLeaf: leaf }),
+			/openssl verify/u,
+		);
+	}
 });
 
 const release = "ack4519-d215";
@@ -399,10 +467,33 @@ function fixture() {
 			assert.ok(current, key);
 			return JSON.stringify(current);
 		}
-		calls.push([args, JSON.parse(body)]);
 		if (verb === "patch") {
 			assert.equal(key, `secret/${runtime}`);
-			const [uid, version, old, next] = JSON.parse(body);
+			assert.equal(body, undefined);
+			const path = args
+				.find((flag) => flag.startsWith("--patch-file="))
+				?.slice("--patch-file=".length);
+			assert.ok(path && path !== "/dev/stdin");
+			// The real child reopens a regular file by path, like kubectl on Linux.
+			const patch = JSON.parse(
+				execFileSync(
+					process.execPath,
+					[
+						"-e",
+						`
+				const { readFileSync, statSync } = require("node:fs");
+				const path = process.argv[1];
+				const stat = statSync(path);
+				if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) process.exit(1);
+				process.stdout.write(readFileSync(path));
+			`,
+						path,
+					],
+					{ encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+				),
+			);
+			calls.push([args, patch, path]);
+			const [uid, version, old, next] = patch;
 			assert.deepEqual(
 				[uid, version, old],
 				[
@@ -440,6 +531,7 @@ function fixture() {
 			}
 			return JSON.stringify(changed);
 		}
+		calls.push([args, JSON.parse(body)]);
 		assert.equal(verb, "delete");
 		assert.equal(kind, "--raw");
 		assert.equal(id, `/api/v1/namespaces/${namespace}/pods/${oldPod}`);
@@ -488,7 +580,6 @@ function fixture() {
 		run: () =>
 			runDirectoryTls(env, report, {
 				kube,
-				probe: (...args) => faults.probe?.(...args) ?? Promise.resolve(true),
 				wait: async () => {},
 			}),
 	};
@@ -503,13 +594,17 @@ test("read back the cert-only CAS before replacing the one bound Pod", async () 
 		["patch", "patch", "delete"],
 	);
 	assert.equal(directoryTlsSecretBaseline(f.runtimeSecret), baseline);
+	assert.equal(f.calls[0][2], f.calls[1][2]);
+	assert.deepEqual(f.calls[0][1], f.calls[1][1]);
+	assert.equal(existsSync(f.calls[0][2]), false);
 	assert.deepEqual(f.receipts[0], {
 		kind: "ack-4405-directory-tls",
 		executorSource: "a".repeat(40),
 		certificateUpdate: "confirmed",
 		oldPodOperation: "accepted",
 		replacementReady: true,
-		leafAdopted: true,
+		replacementPodUid: f.replacement.metadata.uid,
+		leafAdoption: "awaiting-api-tls",
 		apiDirectoryTlsVerified: false,
 		administratorLoginVerified: false,
 		c1OwnerVerified: false,
@@ -620,7 +715,7 @@ test("lost patch and delete replies are resolved by readback of the same operati
 	assert.equal(await f.run(), 0);
 	assert.equal(f.receipts[0].certificateUpdate, "confirmed");
 	assert.equal(f.receipts[0].oldPodOperation, "original-absent");
-	assert.equal(f.receipts[0].leafAdopted, true);
+	assert.equal(f.receipts[0].leafAdoption, "awaiting-api-tls");
 	assert.ok(!JSON.stringify(f.receipts).includes("private-fixture-token"));
 	assert.deepEqual(
 		f.calls.map(([args]) => args[0]),
@@ -659,55 +754,62 @@ test("failed CAS, unavailable readback, and unconfirmed delete never trigger a l
 	);
 });
 
-test("replacement Ready without verified TLS stays pending and retry leaves it running", async () => {
+test("a replacement that does not become Ready stays unconfirmed and retry leaves it running", async () => {
 	const f = fixture();
-	f.faults.probe = async () => false;
+	f.replacement.status.conditions[0].status = "False";
 	assert.equal(await f.run(), 1);
-	assert.equal(f.receipts.at(-1).replacementReady, true);
-	assert.equal(f.receipts.at(-1).leafAdopted, false);
+	assert.equal(f.receipts.at(-1).certificateUpdate, "confirmed");
+	assert.equal(f.receipts.at(-1).replacementReady, false);
+	assert.equal(f.receipts.at(-1).leafAdoption, "unconfirmed");
 	f.calls.length = 0;
-	assert.equal(await f.run(), 1);
+	f.replacement.status.conditions[0].status = "True";
+	assert.equal(await f.run(), 0);
+	assert.equal(f.receipts.at(-1).leafAdoption, "awaiting-api-tls");
 	assert.deepEqual(f.calls, []);
 });
 
-test("real TLS probe requires the original CA, hostname, and expected leaf fingerprint", async () => {
-	const server = createServer({ key: originalKey, cert: newLeaf }, (socket) =>
-		socket.end(),
+test("original API HTTPS readback separates peer trust, leaf match, and HTTP readiness", async () => {
+	let status = 200;
+	const server = createServer(
+		{ key: originalKey, cert: newLeaf },
+		(_request, response) => {
+			response.writeHead(status).end("synthetic");
+		},
 	);
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
 	try {
-		const { port } = server.address();
+		const target = { hostname: "127.0.0.1", port: server.address().port };
 		const expected = sha256(new X509Certificate(newLeaf).raw);
-		assert.equal(
-			await probeDirectoryLeaf("127.0.0.1", caBundle, expected, port),
-			true,
-		);
-		assert.equal(
-			await probeDirectoryLeaf("127.0.0.1", read("other.pem"), expected, port),
-			false,
-		);
-		assert.equal(
-			await probeDirectoryLeaf(
-				"127.0.0.1",
-				caBundle,
-				sha256("other leaf"),
-				port,
-			),
-			false,
-		);
-		server.setSecureContext({
-			key: originalKey,
-			cert: leaf("wrong-dns", { san: ["unrelated-service"] }),
+		assert.deepEqual(await verifyDirectoryTls(caBundle, expected, target), {
+			tlsVerified: true,
+			leafMatches: true,
+			status: 200,
 		});
-		assert.equal(
-			await probeDirectoryLeaf(
-				"127.0.0.1",
+		status = 503;
+		assert.deepEqual(await verifyDirectoryTls(caBundle, expected, target), {
+			tlsVerified: true,
+			leafMatches: true,
+			status: 503,
+		});
+		await assert.rejects(
+			verifyDirectoryTls(read("other.pem"), expected, target),
+		);
+		server.setSecureContext({ key: originalKey, cert: oldLeaf });
+		assert.deepEqual(await verifyDirectoryTls(caBundle, expected, target), {
+			tlsVerified: true,
+			leafMatches: false,
+			status: 503,
+		});
+		const wrongHost = leaf("wrong-dns", { san: ["unrelated-service"] });
+		server.setSecureContext({ key: originalKey, cert: wrongHost });
+		await assert.rejects(
+			verifyDirectoryTls(
 				caBundle,
-				sha256(new X509Certificate(read("wrong-dns.pem")).raw),
-				port,
+				sha256(new X509Certificate(wrongHost).raw),
+				target,
 			),
-			false,
+			{ code: "ERR_TLS_CERT_ALTNAME_INVALID" },
 		);
 	} finally {
 		await new Promise((resolve, reject) =>

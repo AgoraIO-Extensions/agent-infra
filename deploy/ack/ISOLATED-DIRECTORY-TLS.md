@@ -64,46 +64,32 @@ gh workflow run renew-ack-4405-directory-tls.yml --ref main
 
 回执中的 `certificateUpdate: confirmed` 表示已回读同一 runtime Secret 和新证书字节，
 其他数据和用户元数据的摘要与原值一致。Kubernetes 维护自身的资源版本和字段管理记录。
-`oldPodOperation` 记录删除请求或回读发现的状态。替换 Pod 的 owner 与 Ready
-分别核对。执行器尝试直连替换 Pod 的 HTTPS 端口，以原 CA bundle 校验 hostname
-并匹配本次叶证书的 DER 指纹。取到证据才报告 `leafAdopted: true`。
+`oldPodOperation` 记录删除请求或回读发现的状态。`replacementReady: true` 与
+`replacementPodUid` 表示执行器已核对原 Pod 离场和同一 ReplicaSet 管理的新 Pod 就绪。
+写入阶段此时成功结束，`leafAdoption: awaiting-api-tls` 交给原发布 Agent 完成严格 TLS 回读。
+部署 runner 沿用现有网络隔离，访问原 Directory 的 TLS 证据来自这两个 API 副本。
 
 响应丢失时按同一 Secret、旧 Pod 名和 UID 读取真实结果。若日志为 `unknown`，
 先用原只读渠道核对这两个对象，再在同一绑定和私有材料下手动重新触发。保留原输入，避免
-重复签发。若仅 Pod 已就绪但 runner 当前无法访问其 HTTPS 端口，使用下面的两个原 API
-连接核对，记录执行器所见的叶状态和发布者实际验证结果。
+重复签发或删除已经替换的新 Pod。确认两个 API 的 TLS 前，原发布验收保持待核对。
 
 ## 从两个原 API 副本验证
 
 从原发布者已获授权的 Kubernetes 运维渠道列出两个具名 API Pod，确认它们均 Ready 且由
 原 `agent-infra-api` Deployment 的活动 ReplicaSet 管理。在其中每个 Pod 运行一次
-下列严格握手。将 `api_pod` 设为该具名 Pod，`leaf_sha256` 设为新证书 DER 的
-`sha256:<hex>` 摘要。命令仅输出匹配及 HTTP 状态，读取该 API 实例配置的 CA。
+[只读 HTTPS 回读脚本](verify-isolated-directory-tls.mjs)。将 `api_pod` 设为该具名 Pod，
+`leaf_sha256` 设为新证书 DER 的 `sha256:<hex>` 摘要。
+脚本使用该实例配置的 CA 和原服务名校验 TLS，仅输出校验结果、叶指纹是否匹配及 HTTP 状态。
 
 ```bash
-kubectl --kubeconfig "$ack_kubeconfig" -n ack-community-m1-4405 exec "$api_pod" -c platform-api --   node -e '
-    const { request } = require("node:https");
-    const { createHash } = require("node:crypto");
-    const { readFileSync } = require("node:fs");
-    const expected = process.argv[1];
-    const req = request("https://agent-infra-directory:3004/readyz", {
-      ca: readFileSync(process.env.NODE_EXTRA_CA_CERTS),
-      rejectUnauthorized: true,
-      timeout: 10000,
-    }, (res) => {
-      const raw = res.socket.getPeerCertificate().raw;
-      const matches = !!raw && "sha256:" + createHash("sha256").update(raw).digest("hex") === expected;
-      res.resume();
-      console.log(JSON.stringify({ matches, status: res.statusCode }));
-      if (!matches || res.statusCode !== 200) process.exitCode = 1;
-    });
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => { process.exitCode = 1; });
-    req.end();
-  ' "$leaf_sha256"
+kubectl --kubeconfig "$ack_kubeconfig" -n ack-community-m1-4405 \
+  exec -i "$api_pod" -c platform-api -- node --input-type=module - "$leaf_sha256" \
+  < deploy/ack/verify-isolated-directory-tls.mjs
 ```
+
+两个副本均须报告 `tlsVerified: true`、`leafMatches: true` 与 `status: 200`。
+只收到其中一个结果、仍提供旧证书或请求失败时，保留 TLS 待核对状态。
 
 之后从原 Web/Dex 用具名管理员完成正常 OIDC 登录，确认回调成功及当前管理员权限。
 另用原 C1 Owner 登录，确认原只读范围。将两个 API 的 HTTPS 观察、登录结果和 C1
 读取结果记入原恢复验收 Issue。证书、供给、快照和凭据正文保留在原私有边界。
-`replacementReady` 与 `leafAdopted` 仅描述 Directory 的观察结果。

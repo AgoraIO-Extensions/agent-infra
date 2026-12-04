@@ -1,11 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { createHash, createPrivateKey, X509Certificate } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { connect } from "node:tls";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { canonicalJsonValueV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
@@ -141,7 +139,6 @@ type JsonObject = Record<string, any>;
 type Kubectl = (args: string[], body?: string) => string;
 type Services = {
 	kube: Kubectl;
-	probe?: typeof probeDirectoryLeaf;
 	wait?: () => Promise<void>;
 };
 type Binding = ReturnType<typeof readBinding>;
@@ -221,7 +218,6 @@ function readBinding(kube: Kubectl) {
 		newLeaf,
 		oldValue: oldLeaf.toString("base64"),
 		newValue: newLeaf.toString("base64"),
-		newFingerprint: sha256(new X509Certificate(newLeaf).raw),
 		supplyUid: supply.metadata.uid,
 		supplyVersion: supply.metadata.resourceVersion,
 	};
@@ -456,38 +452,16 @@ function sourceAllowed(env: NodeJS.ProcessEnv) {
 	);
 }
 
-export function probeDirectoryLeaf(
-	ip: string,
-	ca: Buffer,
-	fingerprint: string,
-	port = 3004,
-): Promise<boolean> {
-	if (!isIP(ip)) return Promise.resolve(false);
-	return new Promise((resolve) => {
-		const socket = connect({
-			host: ip,
-			port,
-			servername: directoryName,
-			ca,
-			rejectUnauthorized: true,
-		});
-		const finish = (verified: boolean) => {
-			socket.destroy();
-			resolve(verified);
-		};
-		socket.once("error", () => finish(false));
-		socket.setTimeout(5_000, () => finish(false));
-		socket.once("secureConnect", () => {
-			const leaf = socket.getPeerCertificate().raw;
-			finish(socket.authorized && !!leaf && sha256(leaf) === fingerprint);
-		});
-	});
+function podReady(pod: JsonObject | undefined) {
+	return pod?.status?.conditions?.some(
+		(condition: JsonObject) => condition.type === "Ready" && condition.status === "True",
+	) === true;
 }
 
 export async function runDirectoryTls(
 	env: NodeJS.ProcessEnv,
 	report: { stdout: (line: string) => void; stderr: (line: string) => void },
-	{ kube, probe = probeDirectoryLeaf, wait = () => delay(5000) }: Services,
+	{ kube, wait = () => delay(5000) }: Services,
 ) {
 	const receipt = {
 		kind: "ack-4405-directory-tls",
@@ -495,11 +469,13 @@ export async function runDirectoryTls(
 		certificateUpdate: "not-attempted",
 		oldPodOperation: "not-attempted",
 		replacementReady: false,
-		leafAdopted: false,
+		replacementPodUid: null as string | null,
+		leafAdoption: "unconfirmed",
 		apiDirectoryTlsVerified: false,
 		administratorLoginVerified: false,
 		c1OwnerVerified: false,
 	};
+	let patchDirectory: string | undefined;
 	try {
 		requireValue(sourceAllowed(env), "UNTRUSTED_SOURCE");
 		receipt.executorSource = env.GITHUB_SHA!;
@@ -529,8 +505,12 @@ export async function runDirectoryTls(
 				{ op: "test", path: "/data/tls.crt", value: binding.oldValue },
 				{ op: "replace", path: "/data/tls.crt", value: binding.newValue },
 			]);
-			const args = ["patch", "secret", runtimeName, "--type=json", "--patch-file=/dev/stdin", "-o", "json"];
-			const preview = JSON.parse(kube([...args, "--dry-run=server"], patch));
+			// kubectl reopens --patch-file by path. Node's Linux child stdin is a socket.
+			patchDirectory = mkdtempSync(join(env.RUNNER_TEMP ?? tmpdir(), "ack-directory-patch-"));
+			const patchFile = join(patchDirectory, "certificate.json");
+			writeFileSync(patchFile, patch, { mode: 0o600, flag: "wx" });
+			const args = ["patch", "secret", runtimeName, "--type=json", "--patch-file=" + patchFile, "-o", "json"];
+			const preview = JSON.parse(kube([...args, "--dry-run=server"]));
 			requireValue(
 				directoryTlsSecretBaseline(preview) === binding.input.runtimeSecret.baselineSha256 &&
 					preview.data["tls.crt"] === binding.newValue,
@@ -548,7 +528,7 @@ export async function runDirectoryTls(
 			);
 			receipt.certificateUpdate = "unknown";
 			try {
-				kube(args, patch);
+				kube(args);
 			} catch {
 				/* The named Secret readback settles the write. */
 			}
@@ -588,37 +568,30 @@ export async function runDirectoryTls(
 		}
 		for (let attempt = 0; attempt < 48; attempt++) {
 			const { old, replacement } = readPods(kube, binding);
-			receipt.replacementReady =
-				!old &&
-				replacement?.status?.conditions?.some(
-					(condition: JsonObject) => condition.type === "Ready" && condition.status === "True",
-				) === true;
-			if (
-				receipt.replacementReady &&
-				(await probe(replacement.status.podIP, confirmed.caBundle, binding.newFingerprint))
-			) {
+			if (!old && replacement && podReady(replacement)) {
 				const result = readBaseline(kube, binding);
 				const again = readPods(kube, binding);
 				requireValue(
 					result.runtime.data["tls.crt"] === binding.newValue &&
 						!again.old &&
 						again.replacement?.metadata.uid === replacement.metadata.uid &&
-						again.replacement.status?.podIP === replacement.status.podIP &&
-						again.replacement.status?.conditions?.some(
-							(condition: JsonObject) => condition.type === "Ready" && condition.status === "True",
-						),
-					"POST_ADOPTION_DRIFT",
+						podReady(again.replacement),
+					"POST_REPLACEMENT_DRIFT",
 				);
-				receipt.leafAdopted = true;
+				receipt.replacementReady = true;
+				receipt.replacementPodUid = again.replacement.metadata.uid;
+				// Only the two original API instances can reach this TLS endpoint.
+				receipt.leafAdoption = "awaiting-api-tls";
 				return 0;
 			}
 			await wait();
 		}
-		throw new DirectoryTlsError("ACK_4405_DIRECTORY_TLS_ADOPTION_UNCONFIRMED");
+		throw new DirectoryTlsError("ACK_4405_DIRECTORY_TLS_REPLACEMENT_UNCONFIRMED");
 	} catch (error) {
 		report.stderr(error instanceof DirectoryTlsError ? error.message : "ACK_4405_DIRECTORY_TLS_FAILED");
 		return 1;
 	} finally {
+		if (patchDirectory) rmSync(patchDirectory, { recursive: true, force: true });
 		report.stdout(JSON.stringify(receipt));
 	}
 }
