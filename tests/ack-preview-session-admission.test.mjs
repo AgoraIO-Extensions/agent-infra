@@ -400,6 +400,14 @@ test("rejects wrong source, production, unknown request fields, unauthorized ide
 	assert.deepEqual(state.writes, []);
 });
 
+test("an approved plan cannot follow a changed namespace predecessor", (t) => {
+	const { plan, install, state } = installation(t);
+	plan();
+	state.namespace.metadata.annotations[`${key}p2-previous-uid`] = randomUUID();
+	assert.throws(install, /SESSION_ECI_PLAN_CHANGED/u);
+	assert.deepEqual(state.writes, []);
+});
+
 test("does not write when the named binding is foreign or an installed resource was recreated", (t) => {
 	const { plan, install, state } = installation(t);
 	plan();

@@ -55,7 +55,7 @@ type Request = {
 	prepareAttempt: string;
 };
 type Revision = { uid: string; resourceVersion: string };
-type Plan = { request: Request; resources: (Revision | null)[]; clusterUid: string; definitions: string; nonce: string };
+type Plan = { request: Request; resources: (Revision | null)[]; clusterUid: string; predecessor: string | null; definitions: string; nonce: string };
 
 function record(value: unknown): Record<string, any> {
 	assert(value && typeof value === "object" && !Array.isArray(value), "SESSION_ECI_INPUT_INVALID");
@@ -87,14 +87,16 @@ function revision(value: unknown): Revision {
 
 function parsePlan(text: string): Plan {
 	const value = record(JSON.parse(text));
-	keys(value, ["request", "resources", "clusterUid", "definitions", "nonce"]);
+	keys(value, ["request", "resources", "clusterUid", "predecessor", "definitions", "nonce"]);
 	assert(typeof value.clusterUid === "string" && uid.test(value.clusterUid) &&
+		(value.predecessor === null || (typeof value.predecessor === "string" && uid.test(value.predecessor))) &&
 		typeof value.definitions === "string" && digest.test(value.definitions) &&
 		typeof value.nonce === "string" && uid.test(value.nonce) &&
 		Array.isArray(value.resources) && value.resources.length === kinds.length, "SESSION_ECI_INPUT_INVALID");
 	return {
 		request: request(value.request),
 		clusterUid: value.clusterUid,
+		predecessor: value.predecessor,
 		definitions: value.definitions,
 		nonce: value.nonce,
 		resources: value.resources.map(object => {
@@ -369,6 +371,7 @@ function install(
 	}
 	verifyPrivate();
 	assert(snapshot().every(state => state.current && !state.verb), "SESSION_ECI_OBJECT_CHANGED");
+	target.verify();
 }
 
 export function main(args: string[], env: NodeJS.ProcessEnv, run = command(env)) {
@@ -397,7 +400,8 @@ export function main(args: string[], env: NodeJS.ProcessEnv, run = command(env))
 		const { worker, objects } = renderSessionAdmission(input.slot, source.overlays, work, params => run("helm", params), kubeVersion);
 		const definitions = hash(JSON.stringify(objects));
 		if (plan) {
-			assert(plan.clusterUid === source.clusterUid && definitions === plan.definitions, "SESSION_ECI_PLAN_CHANGED");
+			assert(plan.clusterUid === source.clusterUid && (target.predecessor ?? null) === plan.predecessor &&
+				definitions === plan.definitions, "SESSION_ECI_PLAN_CHANGED");
 			const planId = workDirOrDigest!;
 			install(kube, input, worker, objects, plan, planId, directory, target, source.verifyPrivate);
 			return { state: "supplied", slot: input.slot, namespaceUid: input.namespaceUid, planSha256: planId };
@@ -407,7 +411,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, run = command(env))
 		const live = livePair(kube, input, worker, objects, target.predecessor);
 		const approved: Plan = {
 			request: input, resources: live.map(object => object ? revision(object.metadata) : null),
-			clusterUid: source.clusterUid, definitions, nonce: randomUUID(),
+			clusterUid: source.clusterUid, predecessor: target.predecessor ?? null, definitions, nonce: randomUUID(),
 		};
 		const contents = JSON.stringify(approved) + "\n";
 		writeFileSync(planFile, contents, { flag: "wx", mode: 0o600, flush: true });
