@@ -747,6 +747,12 @@ export function validateAgentWorkloadAppliedV1(
 	const appliedSecrets = applied.secretRefs.toSorted((left, right) =>
 		left.name.localeCompare(right.name),
 	);
+	const claimName = desired.persistentVolume?.name;
+	const volumeRefMatches =
+		claimName === undefined
+			? applied.persistentVolumeRef === null
+			: applied.persistentVolumeRef === claimName ||
+				applied.persistentVolumeRef === `pvc/${claimName}`;
 	if (
 		applied.requestId !== desired.requestId ||
 		applied.traceId !== desired.traceId ||
@@ -764,7 +770,7 @@ export function validateAgentWorkloadAppliedV1(
 		JSON.stringify(applied.routeIntent) !== JSON.stringify(desired.route) ||
 		JSON.stringify(applied.persistentVolume) !==
 			JSON.stringify(desired.persistentVolume) ||
-		applied.persistentVolumeRef !== (desired.persistentVolume?.name ?? null) ||
+		!volumeRefMatches ||
 		JSON.stringify(applied.serviceAccount) !==
 			JSON.stringify(desired.serviceAccount) ||
 		JSON.stringify(applied.networkPolicy) !==

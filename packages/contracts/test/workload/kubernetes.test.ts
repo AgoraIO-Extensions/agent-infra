@@ -501,6 +501,36 @@ describe("KubernetesRuntimeAdapter V1 contract", () => {
 		).toBe(false);
 	});
 
+	it("correlates qualified and bare references to the desired claim and forbids claims for emptyDir", () => {
+		expect(validateAgentWorkloadAppliedV1(desired, applied)).toEqual(applied);
+		const bare = {
+			...applied,
+			persistentVolumeRef: desired.persistentVolume.name,
+		};
+		expect(validateAgentWorkloadAppliedV1(desired, bare)).toEqual(bare);
+		expect(() =>
+			validateAgentWorkloadAppliedV1(desired, {
+				...applied,
+				persistentVolumeRef: "pvc/agent-other-data",
+			}),
+		).toThrow("Applied Workload correlation mismatch");
+		const ephemeral = { ...desired, persistentVolume: null };
+		const observed = {
+			...applied,
+			persistentVolume: null,
+			persistentVolumeRef: null,
+		};
+		expect(validateAgentWorkloadAppliedV1(ephemeral, observed)).toEqual(
+			observed,
+		);
+		expect(() =>
+			validateAgentWorkloadAppliedV1(ephemeral, {
+				...observed,
+				persistentVolumeRef: applied.persistentVolumeRef,
+			}),
+		).toThrow("Applied Workload correlation mismatch");
+	});
+
 	it("rejects stale or mismatched applied state", () => {
 		expect(AgentWorkloadAppliedV1Schema.parse(applied)).toEqual(applied);
 		expect(
