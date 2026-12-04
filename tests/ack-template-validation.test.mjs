@@ -14,6 +14,8 @@ import {
 	validateTemplateValidationExpectations,
 } from "../deploy/ack/template-validation.mjs";
 
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+
 const sourceSha = "a".repeat(40);
 const imageDigest = `sha256:${"b".repeat(64)}`;
 const validationContext = {
@@ -109,7 +111,8 @@ test("current Codex SDK preflight receipts bind the deployment PVC configuration
 		imageDigest,
 		transport: "paseo-sdk-pod",
 	};
-	const policy = {
+	const basePolicy = {
+		resourceProfileRef: "fixture",
 		storageSize: "20Gi",
 		storageClassName: "fixture-storage",
 		resources: {
@@ -130,12 +133,21 @@ test("current Codex SDK preflight receipts bind the deployment PVC configuration
 		["acs", "acs-test1"],
 		["eci", "eci-test1"],
 	]) {
+		const policy = {
+			...basePolicy,
+			...(compute === "acs" && {
+				sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+			}),
+		};
 		const measured = {
-			...policy,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			sessionRuntimePlacement: policy.sessionRuntimePlacement,
 			scope: "ack-runtime-capacity",
 			sourceCommit: sourceSha,
 			imageDigest,
 			transport: binding.transport,
+			storageSize: policy.storageSize,
+			storageClassName: policy.storageClassName,
 			completedAt: preflight.validatedAt,
 			modelOperationCount: 1,
 			observedResources: policy.resources,
@@ -486,6 +498,7 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 	const policyFile = join(directory, "capacity-policy.json");
 	const policy = {
 		sourceSha,
+		resourceProfileRef: "fixture",
 		sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
 		resources: {
 			requests: { cpu: "100m", memory: "128Mi" },
@@ -535,6 +548,8 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 		imageDigest,
 		transport: codex.transport,
 		computeInstanceId: "acs-example01",
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		sessionRuntimePlacement: policy.sessionRuntimePlacement,
 		storageSize: policy.storageSize,
 		storageClassName: policy.storageClassName,
 		observedResources: policy.resources,
@@ -550,6 +565,10 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 	assert.equal((await runSingle(expectations)).status, 1);
 	for (const change of [
 		{ computeInstanceId: "eci-example01" },
+		{ computeInstanceId: [capacity.computeInstanceId] },
+		{ resourceConfigurationHash: "f".repeat(64) },
+		{ resourceConfigurationHash: undefined },
+		{ sessionRuntimePlacement: undefined },
 		{ storageSize: "25Gi" },
 		{ storageClassName: "wrong-storage" },
 		{ completedAt: capacity.completedAt - 1 },
@@ -558,7 +577,8 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 		await writeFile(capacityFile, JSON.stringify({ ...capacity, ...change }), {
 			mode: 0o600,
 		});
-		assert.equal((await runSingle(expectations)).status, 1);
+		const rejected = await runSingle(expectations);
+		assert.equal(rejected.status, 1, JSON.stringify(change));
 	}
 	await writeFile(capacityFile, JSON.stringify(capacity), { mode: 0o600 });
 	const single = await runSingle(expectations);

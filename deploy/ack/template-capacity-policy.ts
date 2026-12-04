@@ -5,6 +5,33 @@ import {
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { paseoTemplateBinding } from "./paseo-template.mjs";
 
+type CapacityIdentity = {
+	scope?: unknown;
+	sourceCommit?: unknown;
+	resourceConfigurationHash?: unknown;
+	sessionRuntimePlacement?: unknown;
+	computeInstanceId?: unknown;
+};
+
+/** Bind a measured SDK or retained capacity result to its selected source and compute policy. */
+export function assertTemplateCapacityIdentity(measured: CapacityIdentity, expected: {
+	sourceSha?: string;
+	resourceConfigurationHash: string;
+	sessionRuntimePlacement?: unknown;
+	sessionCompute?: "eci" | "acs";
+}, computeDrift = "CAPACITY_COMPUTE_DRIFT") {
+	if (expected.sourceSha !== undefined || expected.sessionCompute !== undefined)
+		assert(measured.scope === "ack-runtime-capacity" && typeof expected.sourceSha === "string" &&
+			/^[a-f0-9]{40}$/u.test(expected.sourceSha) && measured.sourceCommit === expected.sourceSha, computeDrift);
+	assert.deepEqual(measured.sessionRuntimePlacement, expected.sessionRuntimePlacement, computeDrift);
+	if (expected.sessionCompute !== undefined) {
+		const instance = expected.sessionCompute === "acs" ? /^acs-[a-z0-9]{1,64}$/u : /^eci-[a-z0-9]{1,64}$/u;
+		assert(typeof measured.computeInstanceId === "string" &&
+			instance.test(measured.computeInstanceId), computeDrift);
+	}
+	assert.equal(measured.resourceConfigurationHash, expected.resourceConfigurationHash, "CAPACITY_RESOURCE_HASH_MISMATCH");
+}
+
 type StorageBinding = { storageSize?: unknown; storageClassName?: unknown };
 
 /** Compare the measured PVC with the deployment's declarations outside the portable resource hash. */

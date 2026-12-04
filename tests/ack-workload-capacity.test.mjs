@@ -1271,7 +1271,6 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 				resourceConfigurationHash: eciHash,
 				computeInstanceId: "eci-native01",
 			};
-			const sdkFile = await save("sdk", sdkReceipt);
 			const requestFile = await save("request", standard);
 			const requestsFile = await save("requests", {
 				schemaVersion: 1,
@@ -1283,13 +1282,14 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 				templates: [sdk],
 			});
 			const workerSecretRef = { name: "worker-config", key: "capacity.json" };
-			const check = async (receipt) => {
+			const check = async (receipt, sdkMeasurement = sdkReceipt) => {
+				const sdkFile = await save("sdk", sdkMeasurement);
 				const eciFile = await save("native", receipt);
 				const profiles = [
 					{
 						...profile,
 						resourceConfigurationHash: sdkHash,
-						conformanceEvidenceHash: hash(JSON.stringify(sdkReceipt)),
+						conformanceEvidenceHash: hash(JSON.stringify(sdkMeasurement)),
 					},
 					{
 						...profile,
@@ -1356,6 +1356,30 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 					await assert.rejects(check({ ...nativeReceipt, ...drift }), code);
 				});
 			}
+			for (const [name, drift, code] of [
+				[
+					"foreign source",
+					{ sourceCommit: "d".repeat(40) },
+					/CAPACITY_COMPUTE_DRIFT/u,
+				],
+				[
+					"missing resource hash",
+					{ resourceConfigurationHash: undefined },
+					/CAPACITY_RESOURCE_HASH_MISMATCH/u,
+				],
+				[
+					"contradictory instance",
+					{ computeInstanceId: agent + "-wrong01" },
+					/CAPACITY_COMPUTE_DRIFT/u,
+				],
+			]) {
+				await t.test("current SDK " + name, async () => {
+					await assert.rejects(
+						check(nativeReceipt, { ...sdkReceipt, ...drift }),
+						code,
+					);
+				});
+			}
 		});
 	}
 });
@@ -1407,6 +1431,7 @@ test("ACS capacity requires its own hash, placement and observed ACS instance", 
 test("Codex SDK ACS capacity binds both measured containers without double charging", () => {
 	const acs = {
 		...policy,
+		sourceSha: "a".repeat(40),
 		storageSize: "20Gi",
 		storageClassName: "fixture-storage",
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
@@ -1417,6 +1442,7 @@ test("Codex SDK ACS capacity binds both measured containers without double charg
 	};
 	const measured = {
 		...measurement,
+		sourceCommit: acs.sourceSha,
 		transport: "paseo-sdk-pod",
 		resourceConfigurationHash: workloadResourceConfigurationHashV1(acs),
 		sessionRuntimePlacement: acs.sessionRuntimePlacement,

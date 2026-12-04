@@ -409,13 +409,14 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	// Returns the new approval, if any.
 	const adoptMeasuredProfile = async (request: any, template: { templateId: string; imageDigest: string; companionCpuLimitPercent?: 80 }, file: string, measuredBytes: Buffer) => {
 		const policy = retainedPolicies.get(template.imageDigest) ?? capacity;
+		const sessionCompute = policy === capacity ? acs?.session : undefined;
 		const selectedHash = policy === capacity ? resourceConfigurationHash : workloadResourceConfigurationHashV1(policy);
 		const freshProfile = {
 			schemaVersion: 1, imageDigest: template.imageDigest,
 			resourceProfileRef: template.companionCpuLimitPercent === 80 ? openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef) : capacity.resourceProfileRef,
 			resourceConfigurationHash: selectedHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(measuredBytes),
 		};
-		validateCapacityBindings([request], [template], policy, [freshProfile], new Map([[template.imageDigest, measuredBytes]]));
+		validateCapacityBindings([request], [template], policy, [freshProfile], new Map([[template.imageDigest, measuredBytes]]), sessionCompute);
 		const matches = (p: any) => p.imageDigest === template.imageDigest && (p.resourceProfileRef === capacity.resourceProfileRef || p.resourceProfileRef === openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef)) && p.resourceConfigurationHash === selectedHash;
 		const approved = profiles.filter(matches);
 		if (files.codexTrial && !files.externalServiceTrial && profiles.length) {
@@ -444,7 +445,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 			assert(previousBytes, "RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
 			const previous = JSON.parse(previousBytes.toString("utf8"));
 			assert(previous.scope === "ack-runtime-capacity" && previous.sourceCommit === sourceSha, "RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
-			validateCapacityBindings([request], [template], policy, approved, new Map([[template.imageDigest, previousBytes]]));
+			validateCapacityBindings([request], [template], policy, approved, new Map([[template.imageDigest, previousBytes]]), sessionCompute);
 		}
 		return undefined;
 	};
@@ -513,7 +514,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 			evidenceFiles.every((entry) => digests.has(entry.imageDigest)) && new Set(evidenceFiles.map(e => e.imageDigest)).size === evidenceFiles.length, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 	}
 	assert(evidenceFiles.length <= 64 && profiles.length <= 64);
-	validateCapacityBindings(bodies, templates.templates, capacity, profiles, evidence);
+	validateCapacityBindings(bodies, templates.templates, capacity, profiles, evidence, acs?.session);
 	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence, retainedPolicies);
 	const worker = consumers.find((c) => c.component === "worker")!;
 	assert(capacity.workerSecretRef?.name === worker.secretName);

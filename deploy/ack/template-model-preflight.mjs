@@ -420,7 +420,7 @@ function readMountedPreflightInput(job, component, project) {
 		const secretName = volume?.secret?.secretName;
 		assert(mounts.length === 1 && secretName && !volume.secret.items, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
 		const secret = kubectl("get", "secret", secretName, "--show-managed-fields=true", "-o", "json");
-		assertMountedPreflightRevision(job, deployment, replica, pod, secret, secretName);
+		assertMountedPreflightRevision(job, deployment, replica, pod, secret, secretName, mounts[0].subPath);
 		const mountedKeys = mounts[0].subPath ? ["configuration.mjs"] : Object.keys(secret.data);
 		assert(mountedKeys.every(key => /^[-._a-zA-Z0-9]+$/.test(key) && ![".", ".."].includes(key)),
 			"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
@@ -461,7 +461,7 @@ function readMountedPreflightInput(job, component, project) {
 	return inputs[0];
 }
 
-function assertMountedPreflightRevision(job, deployment, replica, pod, secret, secretName) {
+function assertMountedPreflightRevision(job, deployment, replica, pod, secret, secretName, subPath) {
 	const start = Date.parse(pod.status?.startTime);
 	const creation = Date.parse(secret.metadata?.creationTimestamp);
 	assert(secret.metadata?.name === secretName && secret.metadata.namespace === job.namespace &&
@@ -478,7 +478,9 @@ function assertMountedPreflightRevision(job, deployment, replica, pod, secret, s
 	}
 	const revision = hashRuntimeInputsSecret(secret.data);
 	const updates = secret.metadata.managedFields?.map(field => Date.parse(field.time)) ?? [];
-	assert(secret.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === job.validationContext.installationId &&
+	// A mutable directory mount can change after the application imports its startup module.
+	assert(subPath === "configuration.mjs" && Object.keys(secret.data).length === 1 &&
+		secret.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === job.validationContext.installationId &&
 		updates.length > 0 && start > Math.max(creation, ...updates) &&
 		[deployment.spec.template.metadata, replica.spec?.template?.metadata, pod.metadata]
 			.every(metadata => metadata?.annotations?.[runtimeInputsHashAnnotation] === revision),
@@ -910,12 +912,7 @@ export async function runSingleAgentTemplatePreflight(jobFile, expected, attempt
 		templates: [{ templateId, driver, imageDigest, configurationRevision, modelId,
 			transport, companionCpuLimitPercent, validationFile, preflightFile }],
 	};
-	const capacityPolicy = {
-		resources: controlResources(job),
-		sessionRuntimePlacement: job.sessionRuntimePlacement,
-		storageSize: job.storageSize,
-		storageClassName: job.storageClassName,
-	};
+	const capacityPolicy = { ...projectTemplatePreflightWorkerPolicy(job), resources: controlResources(job) };
 	const input = await readSingleAgentTemplateValidationInput(expectations, templateId, context, sessionCompute, capacityPolicy);
 	return { ...input, expectations, outputDirectory, sessionCompute, capacityPolicy };
 }

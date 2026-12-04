@@ -1,4 +1,4 @@
-import { assertSdkCapacityContainers, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
+import { assertSdkCapacityContainers, assertTemplateCapacityIdentity, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
 import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -64,6 +64,7 @@ function verifyMeasurement(
 	templateId: string,
 	transport?: string,
 	companionCpuLimitPercent?: 80,
+	sessionCompute?: "eci" | "acs",
 ) {
 	assert(validCompanionCpuLimit(templateId, transport, companionCpuLimitPercent), "CAPACITY_PI_LAYOUT_DRIFT");
 	const input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -82,22 +83,27 @@ function verifyMeasurement(
 			!facts.some((fact: any) => ["failed", "unknown"].includes(fact.phase)),
 		"CAPACITY_MODEL_FACT_MISSING");
 	assertTemplateCapacityResources(value, policy);
-if (policy.sessionRuntimePlacement) {
-  assert.deepEqual(value.sessionRuntimePlacement, policy.sessionRuntimePlacement, "CAPACITY_COMPUTE_DRIFT");
-  assert(/^acs-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
- }
-	if (policy.retainedNativeEci === true) {
-		assert(value.scope === "ack-runtime-capacity" && typeof policy.sourceSha === "string" &&
-			/^[a-f0-9]{40}$/u.test(policy.sourceSha) && value.sourceCommit === policy.sourceSha &&
-			value.sessionRuntimePlacement === undefined && /^eci-[a-z0-9]{1,64}$/u.test(value.computeInstanceId ?? ""),
-			"CAPACITY_COMPUTE_DRIFT");
-		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
+	const sdk = transport === "paseo-sdk-pod";
+	const retainedNative = policy.retainedNativeEci === true;
+	const bindIdentity = (sdk && templateId === "codex") || retainedNative;
+	if (bindIdentity) {
+		const placement = policy.sessionRuntimePlacement;
+		assert(sessionCompute === undefined || sessionCompute === (placement?.compute ?? "eci"), "CAPACITY_COMPUTE_DRIFT");
+		assertTemplateCapacityIdentity(value, {
+			sourceSha: policy.sourceSha,
+			sessionCompute: retainedNative ? "eci" : sessionCompute ?? placement?.compute,
+			sessionRuntimePlacement: placement,
+			resourceConfigurationHash: resourceHash(policy),
+		});
+	} else if (policy.sessionRuntimePlacement) {
+		assert.deepEqual(value.sessionRuntimePlacement, policy.sessionRuntimePlacement, "CAPACITY_COMPUTE_DRIFT");
+		assert(/^acs-[a-z0-9]{1,64}$/u.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
 	}
 	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
-	if (transport === "paseo-sdk-pod")
+	if (sdk)
 		assertSdkCapacityContainers(value, policy, templateId, companionCpuLimitPercent);
 	const executorMode = templateId === "codex" && transport === undefined && policy.codexSessionExecutor !== undefined;
-	if (policy.sessionRuntimePlacement !== undefined || value.resourceConfigurationHash !== undefined || policy.codexSessionExecutor !== undefined || policy.workspaceSnapshotEgress !== undefined)
+	if (!bindIdentity && (policy.sessionRuntimePlacement !== undefined || value.resourceConfigurationHash !== undefined || policy.codexSessionExecutor !== undefined || policy.workspaceSnapshotEgress !== undefined))
 		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
 	if (templateId === "codex")
 		assertTemplateCapacityStorage(value, policy, executorMode || transport !== undefined ||
@@ -117,7 +123,7 @@ if (policy.sessionRuntimePlacement) {
 }
 
 /** Read-only gate: Agent readiness does not prove that a Session can be allocated. */
-export function validateCapacityBindings(requests: any[], templates: any[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>) {
+export function validateCapacityBindings(requests: any[], templates: any[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, sessionCompute?: "eci" | "acs") {
 	assert(Array.isArray(requests) && requests.length > 0 && requests.length <= 20);
 	assert(Array.isArray(templates) && Array.isArray(profiles));
 	for (const profile of profiles) parseWorkloadExecutionCapacityV1(profile);
@@ -149,7 +155,7 @@ export function validateCapacityBindings(requests: any[], templates: any[], poli
 		assert(profile.schemaVersion === 1 && profile.maximumConcurrentExecutions === 1 && /^[a-f0-9]{64}$/u.test(profile.conformanceEvidenceHash) && !/^0+$/u.test(profile.conformanceEvidenceHash), "CAPACITY_PROFILE_UNMEASURED");
 		const bytes = evidence.get(imageDigest);
 		assert(bytes && hash(bytes) === profile.conformanceEvidenceHash, "CAPACITY_EVIDENCE_MISMATCH");
-		verifyMeasurement(bytes, imageDigest, policy, profile.maximumConcurrentExecutions, source.kind === "standard" ? source.templateId : "custom", matches[0]?.transport, matches[0]?.companionCpuLimitPercent);
+		verifyMeasurement(bytes, imageDigest, policy, profile.maximumConcurrentExecutions, source.kind === "standard" ? source.templateId : "custom", matches[0]?.transport, matches[0]?.companionCpuLimitPercent, sessionCompute);
 		checked.add(imageDigest);
 	}
 	return { schemaVersion: 1, kind: "ack-workload-capacity", imageCount: checked.size, resourceConfigurationHash: resourcesHash, businessVerified: false };
@@ -311,6 +317,7 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	assertWorkerCapacityPolicy(actual, input, receipt.resourceConfigurationHash);
 	assert.deepEqual(actual.profiles, profiles.profiles, "CAPACITY_WORKER_PROFILES_DRIFT");
 	if (actual.agentRuntimeCompute === "acs" && input.sessionRuntimePlacement === undefined) {
+		validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence, "eci");
 		const mountedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, input, { agent: "acs", session: "eci" });
 		if (mountedPolicies.size) validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, mountedPolicies);
 	}

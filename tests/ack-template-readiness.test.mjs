@@ -3717,9 +3717,21 @@ console.log(JSON.stringify(value));`,
 	const run = (
 		release,
 		workerBindings,
-		{ staleProjection = false, policyOverride = {}, immutable = false } = {},
+		{
+			staleProjection = false,
+			policyOverride = {},
+			immutable = false,
+			apiStartPinned = true,
+		} = {},
 	) => {
 		const mountedPods = structuredClone(pods);
+		if (apiStartPinned)
+			mountedPods.api.spec.containers[0].volumeMounts[0] = {
+				name: "config",
+				mountPath: "/app/dist/configuration.mjs",
+				subPath: "configuration.mjs",
+				readOnly: true,
+			};
 		if (immutable) {
 			const suffix = createHash("sha256")
 				.update(JSON.stringify(data))
@@ -3786,6 +3798,10 @@ console.log(JSON.stringify(value));`,
 	);
 	assert.equal(
 		run(sdk, [sdk, native], { staleProjection: true }).stderr,
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE\n",
+	);
+	assert.equal(
+		run(sdk, [sdk, native], { apiStartPinned: false }).stderr,
 		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE\n",
 	);
 	for (const policyOverride of [

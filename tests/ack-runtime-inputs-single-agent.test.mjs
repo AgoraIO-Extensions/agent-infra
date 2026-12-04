@@ -15,6 +15,8 @@ import { templateValidationPayloadHashV1 } from "../packages/model-catalog/dist/
 
 export { readSingleAgentSessionCompute };
 
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+
 const context = {
 	sourceCommit: "a".repeat(40),
 	clusterUid: "cluster-test",
@@ -154,6 +156,7 @@ export async function runSingleAgentTemplatePreflight(
 	await writeFile(validationFile, JSON.stringify(candidate), { mode: 0o600 });
 	await writeFile(preflightFile, JSON.stringify(preflight), { mode: 0o600 });
 	const capacityPolicy = {
+		resourceProfileRef: "fixture",
 		resources: {
 			requests: { cpu: "100m", memory: "128Mi" },
 			limits: { cpu: "1", memory: "2Gi" },
@@ -177,6 +180,9 @@ export async function runSingleAgentTemplatePreflight(
 				imageDigest: expected.imageDigest,
 				transport: expected.transport,
 				computeInstanceId: sessionCompute + "-test01",
+				resourceConfigurationHash:
+					workloadResourceConfigurationHashV1(capacityPolicy),
+				sessionRuntimePlacement: capacityPolicy.sessionRuntimePlacement,
 				storageSize: capacityPolicy.storageSize,
 				storageClassName: capacityPolicy.storageClassName,
 				observedResources: capacityPolicy.resources,
