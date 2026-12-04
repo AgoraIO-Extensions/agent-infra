@@ -1,3 +1,4 @@
+import { completedAttempt } from "./preview-slot-writer.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -873,6 +874,11 @@ export function preparePreviewDeployment(
 				check(replace, "PREVIEW_SLOT_OCCUPIED");
 				check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
 				check(installed.namespaceUid === undefined, "PREVIEW_INSTALLATION_ID_MISMATCH");
+				if (meta.annotations?.[`agent-infra.agora.io/${selected}-prepared-source`]) {
+					const [run, attempt] = (meta.annotations[`agent-infra.agora.io/${selected}-created-attempt`] ?? "").split("/");
+					check(validWriter(run, attempt) && BigInt(run!) < BigInt(writer.runId) &&
+						completedAttempt(run!, attempt!, undefined, selected, false, true), "PREVIEW_REPLACE_TARGET_CHANGED");
+				}
 			}
 			// Namespace creation precedes the RoleBinding needed to read Helm history.
 			check(meta.finalizers?.includes(`agent-infra.agora.io/${selected}-bootstrap`) &&

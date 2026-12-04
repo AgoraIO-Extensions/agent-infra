@@ -12,6 +12,7 @@ import {
 	type SessionSandboxPolicyV1,
 	type SessionSandboxRuntimeStateV1,
 	type WorkloadExecutionCapacityV1,
+	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
@@ -46,6 +47,10 @@ export const conversationSandboxReadBindingSql = `
 `;
 
 export interface SessionSandboxWorkerPolicyV1 extends SessionSandboxPolicyV1 {
+	/** Checks the Worker-selected deployment approval for an unprepared allocation. */
+	readonly selectedCapacityCurrent?: (
+		state: WorkloadReconciliationStateV1,
+	) => boolean;
 	/** Compatibility with the current Worker even after a capacity approval is withdrawn. */
 	readonly sessionComputeCompatible?: (
 		retained: string,

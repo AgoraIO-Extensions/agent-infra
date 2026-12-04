@@ -379,11 +379,18 @@ async function lockedContext(
 		deployment.configRevision !== runtimeRevision
 	)
 		return waiting("configuration_pending");
-	let resourceConfigurationHash = policy.resourceConfigurationHash;
-	const retainedPolicy = allocation.resource_policy;
 	const capacity = verified.executionCapacity;
 	if (!capacity) return waiting("capacity_mismatch");
-	if (retainedPolicy && !preparationAllowed) {
+	// Resume from the stopped source. A preparation that already started has
+	// its own persisted policy and may have written resources at that fence.
+	const retainedPolicy =
+		preparationAllowed && allocation.desired_state === "stopped"
+			? (lifecycle?.source.policy ?? allocation.resource_policy)
+			: allocation.resource_policy;
+	const resourceConfigurationHash =
+		retainedPolicy?.resourceConfigurationHash ??
+		capacity.resourceConfigurationHash;
+	if (retainedPolicy) {
 		if (retainedPolicy.namespace !== policy.namespace)
 			return waiting("policy_changed");
 		if (
@@ -395,6 +402,7 @@ async function lockedContext(
 		)
 			return waiting("capacity_mismatch");
 		if (
+			!preparationAllowed &&
 			!isSessionSandboxPolicyCurrentV1({
 				agentId: sandbox.agentId,
 				policy: retainedPolicy,
@@ -406,8 +414,12 @@ async function lockedContext(
 			})
 		)
 			return waiting("policy_changed");
-		resourceConfigurationHash = retainedPolicy.resourceConfigurationHash;
-	} else if (capacity.resourceConfigurationHash !== resourceConfigurationHash) {
+	} else if (
+		!(
+			policy.selectedCapacityCurrent?.(state) ??
+			capacity.resourceConfigurationHash === policy.resourceConfigurationHash
+		)
+	) {
 		return waiting("capacity_mismatch");
 	}
 

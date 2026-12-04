@@ -376,7 +376,7 @@ function validateDeployProduction(errors, workflows) {
       ])) errors.push("Isolated ACK maintenance requires the fixed 4405 queue, protected identity and bounded command");
   if (!validAssemblyWorkflow(workflows[assemblyWorkflow], deploySetupSteps))
     errors.push("Isolated ACK publication assembly requires its fixed queue, protected identity and bounded command");
-  validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], deploySetupSteps);
+  validateDirectoryTlsWorkflow(errors, workflows[directoryTlsWorkflow], TRUSTED_EXECUTOR_BOOTSTRAP);
   validatePreviewDeployment(errors, workflows["deploy-preview.yml"], workflows["preview-writer.yml"]);
   const deploy = workflows["deploy-production.yml"];
   const jobs = deploy?.jobs ?? {};

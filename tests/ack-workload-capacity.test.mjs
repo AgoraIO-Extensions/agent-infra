@@ -9,6 +9,7 @@ import {
 	assertWorkerMount,
 	checkWorkloadCapacity,
 	currentCapacityEvidence,
+	groupRetainedCapacityOutcomes,
 	parseRetainedTemplateMeasurements,
 	validateCapacityBindings,
 	validateRetainedTemplateCapacity,
@@ -83,9 +84,12 @@ test("Codex SDK capacity binds the actual shared companion and both measured res
 		requests: { cpu: "50m", memory: "64Mi" },
 		limits: { cpu: "500m", memory: "1Gi" },
 	};
+	const storage = { storageSize: "20Gi", storageClassName: "fixture-storage" };
 	const receipt = {
 		...measurement,
+		...storage,
 		transport: "paseo-sdk-pod",
+		resourceConfigurationHash: profile.resourceConfigurationHash,
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
 			{ name: "pi-paseo", resources: half },
@@ -97,6 +101,7 @@ test("Codex SDK capacity binds the actual shared companion and both measured res
 	) => {
 		const bytes = Buffer.from(JSON.stringify(value));
 		return check([{ ...profile, conformanceEvidenceHash: hash(bytes) }], {
+			policy: { ...policy, ...storage },
 			requests: [standard],
 			templates: [selected],
 			evidence: new Map([[imageDigest, bytes]]),
@@ -1091,7 +1096,14 @@ test("the mounted gate requires each retained image's measured profile in the ac
 			reads++;
 			return {
 				...policy,
-				templateModelBindings: [...templates, retainedEntry],
+				templateModelBindings: [
+					...templates,
+					{
+						...retainedEntry,
+						driver: "codex",
+						protocol: "openai-responses-v1",
+					},
+				],
 				profiles,
 				secretRef,
 				bytes: Buffer.from(JSON.stringify(document)),
@@ -1149,9 +1161,290 @@ test("the mounted gate requires each retained image's measured profile in the ac
 	}
 });
 
+test("retained capacity report groups keep each outcome and use the original name for one hash", () => {
+	const setup = [
+		{
+			binding: { imageDigest, templateId: "codex" },
+			resourceConfigurationHash: "a".repeat(64),
+		},
+		{
+			binding: { imageDigest: retainedDigest, templateId: "codex" },
+			resourceConfigurationHash: "b".repeat(64),
+		},
+	];
+	const measured = {
+		status: "measured",
+		attempts: 1,
+		conformanceEvidenceHash: "d".repeat(64),
+	};
+	const failed = {
+		status: "failed",
+		attempts: 2,
+		code: "RETAINED_CAPACITY_MEASUREMENT_INVALID",
+	};
+	const outcomes = new Map([
+		[imageDigest, measured],
+		[retainedDigest, failed],
+	]);
+	assert.deepEqual(
+		groupRetainedCapacityOutcomes(setup, outcomes),
+		setup.map(({ binding, resourceConfigurationHash }) => ({
+			targets: [binding],
+			resourceConfigurationHash,
+			suffix: `-${resourceConfigurationHash}`,
+			outcomes: new Map([
+				[binding.imageDigest, outcomes.get(binding.imageDigest)],
+			]),
+		})),
+	);
+	assert.deepEqual(groupRetainedCapacityOutcomes([setup[0]], outcomes), [
+		{
+			targets: [setup[0].binding],
+			resourceConfigurationHash: setup[0].resourceConfigurationHash,
+			suffix: "",
+			outcomes: new Map([[imageDigest, measured]]),
+		},
+	]);
+});
+
+test("mounted capacity binds Native and SDK receipts in both ACS combinations", async (t) => {
+	for (const [agent, session] of [
+		["acs", "eci"],
+		["eci", "acs"],
+	]) {
+		await t.test(`Agent ${agent} / Session ${session}`, async (t) => {
+			const directory = await mkdtemp(join(tmpdir(), "ack-retained-compute-"));
+			t.after(() => rm(directory, { recursive: true, force: true }));
+			const save = async (name, input) => {
+				const file = join(directory, name + ".json");
+				await writeFile(file, JSON.stringify(input), { mode: 0o600 });
+				return file;
+			};
+			const sourceSha = "c".repeat(40);
+			const storage = {
+				storageSize: "20Gi",
+				storageClassName: "fixture-storage",
+			};
+			const eci = { ...policy, ...storage, sourceSha };
+			const deployment = {
+				...eci,
+				...(session === "acs" && {
+					sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
+				}),
+			};
+			const sdk = {
+				templateId: "codex",
+				imageDigest,
+				driver: "codex",
+				protocol: "openai-responses-v1",
+				transport: "paseo-sdk-pod",
+			};
+			const native = {
+				templateId: "codex",
+				imageDigest: retainedDigest,
+				driver: "codex",
+				protocol: "openai-responses-v1",
+			};
+			const half = {
+				requests: { cpu: "50m", memory: "64Mi" },
+				limits: { cpu: "500m", memory: "1Gi" },
+			};
+			const eciHash = workloadResourceConfigurationHashV1(eci);
+			const sdkHash = workloadResourceConfigurationHashV1(deployment);
+			const sdkReceipt = {
+				...measurement,
+				...storage,
+				sourceCommit: sourceSha,
+				transport: sdk.transport,
+				resourceConfigurationHash: sdkHash,
+				sessionRuntimePlacement: deployment.sessionRuntimePlacement,
+				computeInstanceId: `${session}-test01`,
+				observedContainerResources: [
+					{ name: "runtime", resources: half },
+					{ name: "pi-paseo", resources: half },
+				],
+			};
+			const nativeReceipt = {
+				...measurement,
+				...storage,
+				sourceCommit: sourceSha,
+				imageDigest: native.imageDigest,
+				resourceConfigurationHash: eciHash,
+				computeInstanceId: "eci-native01",
+			};
+			const requestFile = await save("request", standard);
+			const requestsFile = await save("requests", {
+				schemaVersion: 1,
+				requests: [{ bodyFile: requestFile }],
+			});
+			const templatesFile = await save("templates", {
+				schemaVersion: 1,
+				sourceSha,
+				templates: [sdk],
+			});
+			const workerSecretRef = { name: "worker-config", key: "capacity.json" };
+			const check = async (
+				receipt,
+				{
+					sdkMeasurement = sdkReceipt,
+					retainedBinding = native,
+					agentCompute = agent,
+				} = {},
+			) => {
+				const sdkFile = await save("sdk", sdkMeasurement);
+				const retainedFile = await save("retained", receipt);
+				const profiles = [
+					{
+						...profile,
+						resourceConfigurationHash: sdkHash,
+						conformanceEvidenceHash: hash(JSON.stringify(sdkMeasurement)),
+					},
+					{
+						...profile,
+						imageDigest: retainedBinding.imageDigest,
+						resourceConfigurationHash: retainedBinding.transport
+							? sdkHash
+							: eciHash,
+						conformanceEvidenceHash: hash(JSON.stringify(receipt)),
+					},
+				];
+				const document = { schemaVersion: 1, profiles };
+				const profilesFile = await save("profiles", document);
+				const capacityFile = await save("capacity", {
+					schemaVersion: 1,
+					...deployment,
+					profilesFile,
+					workerSecretRef,
+					evidence: [
+						{ imageDigest: sdk.imageDigest, file: sdkFile },
+						{ imageDigest: retainedBinding.imageDigest, file: retainedFile },
+					],
+					retainedTemplateMeasurements: [
+						{
+							templateId: retainedBinding.templateId,
+							imageDigest: retainedBinding.imageDigest,
+							transport: retainedBinding.transport,
+							measurementDirectory: directory,
+						},
+					],
+				});
+				return checkWorkloadCapacity(
+					capacityFile,
+					requestsFile,
+					templatesFile,
+					sourceSha,
+					(secretRef) => ({
+						...deployment,
+						agentRuntimeCompute: agentCompute,
+						secretRef,
+						profiles,
+						templateModelBindings: [sdk, retainedBinding],
+						bytes: Buffer.from(JSON.stringify(document)),
+					}),
+				);
+			};
+			assert.equal((await check(nativeReceipt)).retainedImageCount, 1);
+			for (const [name, drift, code] of [
+				[
+					"foreign source",
+					{ sourceCommit: "d".repeat(40) },
+					/CAPACITY_COMPUTE_DRIFT/u,
+				],
+				[
+					"missing resource hash",
+					{ resourceConfigurationHash: undefined },
+					/CAPACITY_RESOURCE_HASH_MISMATCH/u,
+				],
+				[
+					"ACS placement",
+					{
+						sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
+					},
+					/CAPACITY_COMPUTE_DRIFT/u,
+				],
+			]) {
+				await t.test(name, async () => {
+					await assert.rejects(check({ ...nativeReceipt, ...drift }), code);
+				});
+			}
+			for (const [name, drift, code] of [
+				[
+					"foreign source",
+					{ sourceCommit: "d".repeat(40) },
+					/CAPACITY_COMPUTE_DRIFT/u,
+				],
+				[
+					"missing resource hash",
+					{ resourceConfigurationHash: undefined },
+					/CAPACITY_RESOURCE_HASH_MISMATCH/u,
+				],
+				[
+					"contradictory instance",
+					{ computeInstanceId: agent + "-wrong01" },
+					/CAPACITY_COMPUTE_DRIFT/u,
+				],
+			]) {
+				await t.test("current SDK " + name, async () => {
+					await assert.rejects(
+						check(nativeReceipt, {
+							sdkMeasurement: { ...sdkReceipt, ...drift },
+						}),
+						code,
+					);
+				});
+			}
+			if (session === "eci") {
+				const retainedBinding = { ...sdk, imageDigest: retainedDigest };
+				const retainedReceipt = {
+					...sdkReceipt,
+					imageDigest: retainedBinding.imageDigest,
+				};
+				for (const computeInstanceId of [
+					"eci-retained01",
+					"acs-retained01",
+					undefined,
+				]) {
+					await t.test(
+						`retained SDK instance ${computeInstanceId ?? "missing"}`,
+						async () => {
+							const result = check(
+								{ ...retainedReceipt, computeInstanceId },
+								{ retainedBinding },
+							);
+							if (computeInstanceId === "eci-retained01") {
+								const report = await result;
+								assert.equal(report.retainedImageCount, 1);
+								assert.equal(report.mountedInputVerified, true);
+							} else {
+								await assert.rejects(result, /CAPACITY_COMPUTE_DRIFT/u);
+							}
+						},
+					);
+				}
+				await t.test(
+					"ordinary ECI retains SDK evidence without an explicit placement instance",
+					async () => {
+						const report = await check(
+							{ ...retainedReceipt, computeInstanceId: undefined },
+							{
+								retainedBinding,
+								agentCompute: "eci",
+							},
+						);
+						assert.equal(report.retainedImageCount, 1);
+						assert.equal(report.mountedInputVerified, true);
+					},
+				);
+			}
+		});
+	}
+});
+
 test("ACS capacity requires its own hash, placement and observed ACS instance", () => {
+	const storage = { storageSize: "20Gi", storageClassName: "fixture-storage" };
 	const acs = {
 		...policy,
+		...storage,
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
 	};
 	assert.throws(
@@ -1160,6 +1453,7 @@ test("ACS capacity requires its own hash, placement and observed ACS instance", 
 	);
 	const measured = {
 		...measurement,
+		...storage,
 		resourceConfigurationHash: workloadResourceConfigurationHashV1(acs),
 		sessionRuntimePlacement: acs.sessionRuntimePlacement,
 		computeInstanceId: "acs-synthetic01",
@@ -1193,6 +1487,9 @@ test("ACS capacity requires its own hash, placement and observed ACS instance", 
 test("Codex SDK ACS capacity binds both measured containers without double charging", () => {
 	const acs = {
 		...policy,
+		sourceSha: "a".repeat(40),
+		storageSize: "20Gi",
+		storageClassName: "fixture-storage",
 		sessionRuntimePlacement: { architecture: "amd64", compute: "acs" },
 	};
 	const containerResources = {
@@ -1201,17 +1498,20 @@ test("Codex SDK ACS capacity binds both measured containers without double charg
 	};
 	const measured = {
 		...measurement,
+		sourceCommit: acs.sourceSha,
 		transport: "paseo-sdk-pod",
 		resourceConfigurationHash: workloadResourceConfigurationHashV1(acs),
 		sessionRuntimePlacement: acs.sessionRuntimePlacement,
 		computeInstanceId: "acs-sdk01",
+		storageSize: acs.storageSize,
+		storageClassName: acs.storageClassName,
 		observedContainerResources: [
 			{ name: "runtime", resources: structuredClone(containerResources) },
 			{ name: "pi-paseo", resources: structuredClone(containerResources) },
 		],
 	};
-	const verify = () => {
-		const bytes = Buffer.from(JSON.stringify(measured));
+	const verify = (receipt = measured) => {
+		const bytes = Buffer.from(JSON.stringify(receipt));
 		return check(
 			[
 				{
@@ -1229,6 +1529,14 @@ test("Codex SDK ACS capacity binds both measured containers without double charg
 		);
 	};
 	assert.equal(verify().imageCount, 1);
+	assert.throws(
+		() => verify({ ...measured, storageSize: "25Gi" }),
+		/CAPACITY_STORAGE_SIZE_DRIFT/u,
+	);
+	assert.throws(
+		() => verify({ ...measured, storageClassName: "wrong-storage" }),
+		/CAPACITY_STORAGE_CLASS_DRIFT/u,
+	);
 	measured.observedContainerResources[1].resources.limits.cpu = "501m";
 	assert.throws(verify, /CAPACITY_PI_LAYOUT_DRIFT/);
 });

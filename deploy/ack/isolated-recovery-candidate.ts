@@ -115,7 +115,10 @@ export async function publishRecoveryCandidate({
 }: Slot & { claim: ReturnType<typeof claimRecoveryCandidate>; job: Job }) {
 	const { binding } = claim;
 	const { readSingleAgentTemplateValidationInput } = await import("./template-validation.mjs");
-	const validation = await readSingleAgentTemplateValidationInput(expectation(binding, job), "codex", binding.target, "eci");
+	const { templatePreflightJobCapacityPolicy } = await import("./template-model-preflight.mjs");
+	const validation = await readSingleAgentTemplateValidationInput(
+		expectation(binding, job), "codex", binding.target, "eci", templatePreflightJobCapacityPolicy(job),
+	);
 	const capacityBytes = await readFile(join(job.outputDirectory, filenames[2]));
 	const content = [validation.candidateBytes, validation.preflightBytes, capacityBytes] as Buffer[];
 	assert(sha256(capacityBytes) === validation.capacityFileSha256, "ACK_4405_CANDIDATE_FILES_CHANGED");
@@ -155,8 +158,9 @@ export async function readRecoveryCandidate(
 	for (const [index, name] of filenames.entries())
 		await writeFile(join(directory, name), bytes[index], { mode: 0o600, flag: "wx" });
 	const expected = expectation(binding, { ...value, outputDirectory: directory });
-	const { readSingleAgentTemplateValidationInput } = await import("./template-validation.mjs");
-	const validation = await readSingleAgentTemplateValidationInput(expected, "codex", target, "eci");
+	const { assertTemplateCapacityExecution, readSingleAgentTemplateValidationInput } = await import("./template-validation.mjs");
+	const validation = await readSingleAgentTemplateValidationInput(expected, "codex", target);
+	assertTemplateCapacityExecution(JSON.parse(bytes[2].toString("utf8")), validation.preflight, expected.templates[0], target.sourceCommit, "eci");
 	assert(validation.candidate.validUntil === value.validUntil, "ACK_4405_CANDIDATE_BINDING_INVALID");
 	return {
 		expected, binding,

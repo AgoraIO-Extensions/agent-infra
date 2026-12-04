@@ -17,6 +17,8 @@ import {
 	renderTemplatePreflightPod,
 } from "../deploy/ack/template-model-preflight.mjs";
 
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+
 const repository = "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex";
 const activeImage = repository + "@sha256:" + "a".repeat(64);
 const imageDigest = "sha256:" + "b".repeat(64);
@@ -225,6 +227,14 @@ test("recovered CAS response hands off the exact model and capacity bytes only t
 		"template-model-validation.receipt.json",
 		"runtime-capacity.receipt.json",
 	];
+	const resources = {
+		requests: { cpu: "100m", memory: "128Mi" },
+		limits: job.expectedResourceLimits,
+	};
+	const half = {
+		requests: { cpu: "50m", memory: "64Mi" },
+		limits: { cpu: "500m", memory: "1Gi" },
+	};
 	const evidence = [
 		{
 			...identity,
@@ -255,6 +265,17 @@ test("recovered CAS response hands off the exact model and capacity bytes only t
 			transport: job.transport,
 			replyMatched: true,
 			computeInstanceId: "eci-test",
+			resourceConfigurationHash: workloadResourceConfigurationHashV1({
+				...job,
+				resources,
+			}),
+			storageSize: job.storageSize,
+			storageClassName: job.storageClassName,
+			observedResources: resources,
+			observedContainerResources: ["runtime", "pi-paseo"].map((name) => ({
+				name,
+				resources: half,
+			})),
 		},
 	];
 	for (const [index, name] of names.entries())
@@ -263,11 +284,23 @@ test("recovered CAS response hands off the exact model and capacity bytes only t
 			JSON.stringify(evidence[index]) + "\n",
 			{ mode: 0o600 },
 		);
-	await publishRecoveryCandidate({
-		...slot,
-		claim,
-		job: { ...job, outputDirectory: produced },
-	});
+	const publish = () =>
+		publishRecoveryCandidate({
+			...slot,
+			claim,
+			job: { ...job, outputDirectory: produced },
+		});
+	const capacityFile = join(produced, names[2]);
+	await writeFile(
+		capacityFile,
+		JSON.stringify({
+			...evidence[2],
+			resourceConfigurationHash: "f".repeat(64),
+		}),
+	);
+	await assert.rejects(publish(), /CAPACITY_RESOURCE_HASH_MISMATCH/u);
+	await writeFile(capacityFile, JSON.stringify(evidence[2]) + "\n");
+	await publish();
 	await assert.rejects(
 		readRecoveryCandidate(
 			slot.read,

@@ -21,3 +21,16 @@ export function validCompanionCpuLimit(templateId, transport, percent) {
 export function paseoTemplateEvidence(template, transport) {
 	return paseoTemplateBinding(template, transport).evidence;
 }
+
+/** Standard Native and SDK bindings for a template use the same Driver and protocol. */
+export function matchesTemplateDriverProtocol(binding) {
+	const expected = sdkTemplates.get(binding?.templateId);
+	return expected !== undefined && binding.driver === expected.driver && binding.protocol === expected.protocol;
+}
+
+/** A distinct Native Codex digest retained alongside the published SDK binding. */
+export function isRetainedNativeCodexBinding(binding, releaseBinding) {
+	return binding.templateId === "codex" && binding.transport === undefined &&
+		releaseBinding?.templateId === "codex" && releaseBinding.transport === "paseo-sdk-pod" &&
+		binding.imageDigest !== releaseBinding.imageDigest;
+}
