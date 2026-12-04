@@ -90,8 +90,8 @@ GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
 例外是仓库 `.codex/agents/` 定义的四个 Codex Agent：它们由人发起的主会话派出，按
-[ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 只登记
-GitHub 原生 auto-merge，不直接合入。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
+[ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 按
+[§9](#9-合并) 执行原生合入。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
 不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
@@ -198,7 +198,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   required conversation resolution 保持原样，人工 Approve 不是合并条件。
 - PR-Agent 不 Approve、不 Merge、不修改 branch/label，也不解决自己的线程。PR-Agent
   原生讨论由评审 Agent 逐条处理：值得改的退回实现，不改的回复理由后标为已解决；其他作者的讨论
-  留给人处理。不接入自定义 repair 或 Workflow Outcome 通知。
+  留给人处理。评审 Agent 在合入前确认 PR-Agent 对当前 head 的评审已完成，合入顺序见 [§9](#9-合并)。
+  不接入自定义 repair 或 Workflow Outcome 通知。
 - 迁移时移除旧 required context 并回读剩余 Check 的 App 绑定。工作流替换合入后，用默认分支
   重新启用 `pr-agent-review.yml`，再使用后续测试 PR 核验自动 Review/Suggestions 和两个评论命令。实现 PR 的静态检查不替代
   hosted 发布证据。
@@ -219,17 +220,15 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 
 当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
 人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
-保留 GitHub 原生 Squash Auto-merge enrollment；它只登记 auto-merge，不直接 Merge、不绕过门禁，
-也不替人 Approve。登记前 Harness 通过 GraphQL
-回读当前 PR 的 review threads；存在任何未解决 thread 时不登记，并在 review/review-comment 事件
-后重新判断；已有 auto-merge request 会先取消。最终合并仍以 GitHub 的 required conversation
-resolution 为准。
+由独立评审 Agent 完成当前 head 的 Standards 和 Spec 评审、PR-Agent 与讨论处理。
+required checks 尚未通过时，主会话等待并在检查通过后唤醒同一评审 Agent。等待期间不登记 auto-merge。
+评审 Agent 合入前回读当前完整 head、评审 PASS、讨论状态和全部 required checks。确认条件均满足后，
+执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。
+GitHub 校验 expected head、required checks 和 required conversation resolution。head 变更时按新 head 复核。
 
-GitHub 以 `clean` 或 `unstable` 状态拒绝登记时，结果仅表示本次未登记。后续受支持的事件会重新判断。
-若重新判断后仍未登记，有合并权限的维护者须确认当前 head 与已评审的提交一致，并独立核实本节要求的
-全部合并门禁，包括 required checks 和 conversation resolution。确认后可按常规流程
-执行 Squash，例如 `gh pr merge --squash --match-head-commit <已评审的完整 head SHA>`。
-合并仍受 GitHub 分支保护约束。
+主会话与评审 Agent 可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
+`auto-merge.yml` 在检测到未解决讨论时异步撤销遗留或人工登记。异步撤销只提供补充防护，
+精确 head 的合入保障由上述原生命令提供。
 
 ## 10. 安全与验证
 

@@ -73,13 +73,13 @@ function pullRequest(
 const kinds = (result) =>
 	result.blockers.map((item) => `${item.kind}:${item.owner}`);
 
-test("a green PR without auto-merge goes to the reviewer", () => {
+test("a green PR goes to the reviewer and legacy requests are flagged for cancellation", () => {
 	const result = diagnose(
 		{ repository: rules(), pullRequest: pullRequest() },
 		now,
 	);
-	assert.deepEqual(kinds(result), ["auto-merge:reviewer"]);
-	assert.match(result.summary, /该谁处理：reviewer/);
+	assert.deepEqual(kinds(result), ["reviewer-merge:reviewer"]);
+	assert.match(result.summary, /--squash --match-head-commit/);
 	const enrolled = diagnose(
 		{
 			repository: rules(),
@@ -87,8 +87,8 @@ test("a green PR without auto-merge goes to the reviewer", () => {
 		},
 		now,
 	);
-	assert.deepEqual(enrolled.blockers, []);
-	assert.match(enrolled.summary, /GitHub 会在门禁通过后合入/);
+	assert.deepEqual(kinds(enrolled), ["legacy-auto-merge:reviewer"]);
+	assert.match(enrolled.summary, /--disable-auto/);
 });
 
 test("drafts, conflicts and stale bases go back to the implementer", () => {
@@ -115,7 +115,7 @@ test("drafts, conflicts and stale bases go back to the implementer", () => {
 	const behind = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }),
+			pullRequest: pullRequest({}),
 			behindBy: 31,
 		},
 		now,
@@ -127,19 +127,17 @@ test("failed and queued checks are named with who acts", () => {
 	const failed = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
-				check("CI heavy validation", "COMPLETED", "FAILURE"),
-			]),
+			pullRequest: pullRequest({}, [check("PR Gate", "COMPLETED", "FAILURE")]),
 		},
 		now,
 	);
 	assert.deepEqual(kinds(failed), ["check-failed:implementer"]);
-	assert.match(failed.summary, /CI heavy validation/);
+	assert.match(failed.summary, /PR Gate/);
 	const queued = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
-				check("Web validation", "QUEUED", null, "2026-12-02T04:30:00Z"),
+			pullRequest: pullRequest({}, [
+				check("PR Gate", "QUEUED", null, "2026-12-02T04:30:00Z"),
 			]),
 		},
 		now,
@@ -148,21 +146,48 @@ test("failed and queued checks are named with who acts", () => {
 	const running = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({}, [check("CI", "IN_PROGRESS", null)]),
+			pullRequest: pullRequest({}, [check("PR Gate", "IN_PROGRESS", null)]),
 		},
 		now,
 	);
-	assert.deepEqual(kinds(running), [
-		"checks-running:github",
-		"auto-merge:reviewer",
-	]);
+	assert.deepEqual(kinds(running), ["checks-running:github"]);
+	assert.match(running.blockers[0].next, /主会话/);
+	assert.doesNotMatch(running.blockers[0].next, /gh pr merge/);
+});
+
+test("optional checks cannot delay waking the reviewer after the required check passes", () => {
+	for (const optional of [
+		check("Preview", "IN_PROGRESS", null),
+		check("Preview", "QUEUED", null, "2026-12-02T04:30:00Z"),
+		check("Preview", "COMPLETED", "FAILURE"),
+	]) {
+		const result = diagnose(
+			{
+				repository: rules(),
+				pullRequest: pullRequest({ mergeStateStatus: "UNSTABLE" }, [
+					check("PR Gate", "COMPLETED", "SUCCESS"),
+					optional,
+				]),
+			},
+			now,
+		);
+		assert.deepEqual(kinds(result), ["reviewer-merge:reviewer"]);
+	}
+	const blocked = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ mergeStateStatus: "BLOCKED" }),
+		},
+		now,
+	);
+	assert.doesNotMatch(blocked.summary, /--match-head-commit/);
 });
 
 test("PR-Agent threads go to the reviewer and other threads to the user", () => {
 	const result = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, undefined, [
+			pullRequest: pullRequest({}, undefined, [
 				thread("github-actions"),
 				thread("github-actions", true),
 				thread("LichKing-2234"),
@@ -184,7 +209,7 @@ test("a required approval is reported as a rule conflict, not a wait", () => {
 				requiresApprovingReviews: true,
 				requiredApprovingReviewCount: 1,
 			}),
-			pullRequest: pullRequest({ autoMergeRequest: {} }),
+			pullRequest: pullRequest({}),
 		},
 		now,
 	);
@@ -224,18 +249,18 @@ test("reruns, grouped failures and missing required checks", () => {
 	const rerun = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+			pullRequest: pullRequest({}, [
 				check("PR Gate", "COMPLETED", "CANCELLED", "2026-12-02T03:00:00Z"),
 				check("PR Gate", "COMPLETED", "SUCCESS", "2026-12-02T04:00:00Z"),
 			]),
 		},
 		now,
 	);
-	assert.deepEqual(rerun.blockers, []);
+	assert.deepEqual(kinds(rerun), ["reviewer-merge:reviewer"]);
 	const two = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+			pullRequest: pullRequest({}, [
 				check("CI", "COMPLETED", "CANCELLED"),
 				check("PR Gate", "COMPLETED", "FAILURE"),
 			]),
@@ -247,8 +272,12 @@ test("reruns, grouped failures and missing required checks", () => {
 	const cancelled = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
-				check("Enroll PR in auto-merge", "COMPLETED", "CANCELLED"),
+			pullRequest: pullRequest({}, [
+				check(
+					"Cancel auto-merge with unresolved discussions",
+					"COMPLETED",
+					"CANCELLED",
+				),
 				check("PR Gate", "COMPLETED", "CANCELLED"),
 			]),
 		},
@@ -261,9 +290,7 @@ test("reruns, grouped failures and missing required checks", () => {
 	const missing = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
-				check("CI", "COMPLETED", "SUCCESS"),
-			]),
+			pullRequest: pullRequest({}, [check("CI", "COMPLETED", "SUCCESS")]),
 		},
 		now,
 	);
@@ -281,7 +308,7 @@ test("reruns, grouped failures and missing required checks", () => {
 	const restarted = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({ autoMergeRequest: {} }, [
+			pullRequest: pullRequest({}, [
 				run("CI", "COMPLETED", "CANCELLED", 1, "2026-12-02T04:50:00Z"),
 				run("PR Gate", "COMPLETED", "FAILURE", 1, "2026-12-02T04:50:00Z"),
 				run("Backend tests", "QUEUED", null, 2, "2026-12-02T04:58:00Z"),
