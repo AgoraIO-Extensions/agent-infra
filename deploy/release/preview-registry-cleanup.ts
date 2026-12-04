@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
+import { previewSlot } from "../ack/preview-slot.ts";
 import { prefixPattern, previewImageNames } from "./image-mirror.ts";
 
 type Image = { name: string; digest: string };
@@ -37,8 +38,9 @@ function installedImages(encoded: string | undefined): InstalledImage[] {
 	return [...installed.values()];
 }
 
-/** The protected writer runs this after the slot is empty. Shared images live outside preview/p1. */
+/** The protected writer runs this after the slot is empty. Shared images live outside the selected slot repository. */
 export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fetch) {
+	const slot = previewSlot(env.PREVIEW_SLOT);
 	const images = installedImages(env.PREVIEW_CLEANUP_IMAGES);
 	const deleted: Image[] = [];
 	let preserved = 0;
@@ -46,7 +48,7 @@ export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fet
 
 	const prefix = env.MIRROR_REPOSITORY_PREFIX ?? "";
 	assert(prefixPattern.test(prefix), "PREVIEW_REGISTRY_PREFIX_INVALID");
-	const slotPrefixSha256 = createHash("sha256").update(prefix + "/preview/p1").digest("hex");
+	const slotPrefixSha256 = createHash("sha256").update(prefix + "/preview/" + slot).digest("hex");
 	const candidates = images.filter(image => image.prefixSha256 === slotPrefixSha256);
 	preserved = images.length - candidates.length;
 	if (!candidates.length) return { deleted, preserved };
@@ -64,7 +66,7 @@ export async function cleanPreviewImages(env: NodeJS.ProcessEnv, fetchImpl = fet
 	}
 
 	for (const { name, digest } of candidates) {
-		const repository = [...repositoryPath, "preview", "p1", name].join("/");
+		const repository = [...repositoryPath, "preview", slot, name].join("/");
 		const target = `https://${host}/api/v2.0/projects/${project}/repositories/${encodeURIComponent(encodeURIComponent(repository))}/artifacts/${digest}`;
 		const current = await request(target + "?with_tag=true");
 		if (!current) continue;
