@@ -13,11 +13,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
-import { packInputs } from "../deploy/ack/preview-deployment-inputs.ts";
 import {
 	projectPreviewDeployMaterials,
 	provisionPreviewDeployMaterials,
 } from "../deploy/ack/preview-deploy-materials.ts";
+import { packInputs } from "../deploy/ack/preview-deployment-inputs.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const privateCommit = "b".repeat(40);
