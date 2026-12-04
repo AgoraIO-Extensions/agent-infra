@@ -75,6 +75,10 @@ export async function runRecoveryCatalogPhase({
 		assert(api.metadata.namespace === recoveryNamespace &&
 			api.metadata.annotations?.["meta.helm.sh/release-name"] === "ack4519-d215" &&
 			api.metadata.annotations?.["meta.helm.sh/release-namespace"] === recoveryNamespace);
+		const serving = api.spec?.template?.spec?.containers?.find((c: any) => c.name === "platform-api");
+		if (!serving?.volumeMounts?.some((mount: any) => mount.name === "template-publication" &&
+			mount.mountPath === "/var/run/agent-infra/template-publication" && mount.readOnly))
+			throw new Error("RUNTIME_INPUT_RECOVERY_CATALOG_CHANNEL_UNAVAILABLE");
 		if (phase === "activate") {
 			const annotation = api.metadata.annotations?.["agent-infra.agora.io/template-publication-config"];
 			assert(typeof annotation === "string");
@@ -83,9 +87,16 @@ export async function runRecoveryCatalogPhase({
 				livePolicy.publicationIds?.codex === publication.publicationId);
 		}
 		const tool = await readFile(new URL("./template-publication-deploy.ts", import.meta.url), "utf8");
-		const response = JSON.parse(run(["-n", recoveryNamespace, "exec", "-i", "deployment/agent-infra-api",
-			"-c", "platform-api", "--", "node", "--input-type=module-typescript", "-", phase,
-			JSON.stringify([publication])], tool));
+		let response;
+		try {
+			response = JSON.parse(run(["-n", recoveryNamespace, "exec", "-i", "deployment/agent-infra-api",
+				"-c", "platform-api", "--", "node", "--input-type=module-typescript", "-", phase,
+				JSON.stringify([publication])], tool));
+		} catch {
+			throw new Error(phase === "check"
+				? "RUNTIME_INPUT_RECOVERY_CATALOG_NOT_PREPARED"
+				: "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED");
+		}
 		assert(Array.isArray(response) && response.length === 1 && response[0].publicationId === publication.publicationId &&
 			(phase !== "check" || response[0].status === "prepared") &&
 			(phase !== "activate" || ["active", "partial", "completed"].includes(response[0].status)));

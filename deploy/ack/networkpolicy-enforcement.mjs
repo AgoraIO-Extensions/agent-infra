@@ -1672,7 +1672,7 @@ export function validateCodexTrialNetworkScope({
 		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/agent-runtime-codex@sha256:[a-f0-9]{64}$/u.test(liveTrialImage) ||
 		!validWorkerImage ||
 		rendered.placement?.architecture !== "amd64" || rendered.sessionArchitecture !== "amd64" ||
-		!same(rendered.computes, defaultComputes)) reject();
+		!same(rendered.computes, defaultComputes) || (liveTrialImage !== image && !observed.workers.length)) reject();
 	// Old writers continue processing persisted work during a rollout. The desired
 	// Deployment alone cannot attest that the running Worker already enforces this scope.
 	const desired = rendered.worker.spec.template.spec;
