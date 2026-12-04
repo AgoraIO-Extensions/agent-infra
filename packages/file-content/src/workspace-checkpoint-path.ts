@@ -1,3 +1,5 @@
+import { posix } from "node:path";
+
 export const workspaceCheckpointRoots = [
 	"runtime",
 	"pi-paseo-state",
@@ -82,4 +84,42 @@ export function workspaceCheckpointPathScope(path: string) {
 	)
 		return undefined;
 	return { root: `${root}/${branch}/${leaf}`, directory: parts.length === 3 };
+}
+
+// Resolve only archived symbolic links. A missing component or a component
+// replaced by a regular file can make a relative link temporarily dangling.
+export function workspaceCheckpointLinksStayInScope(
+	links: ReadonlyMap<string, string>,
+) {
+	for (const [path, value] of links) {
+		const scope = workspaceCheckpointPathScope(path)?.root;
+		let directory = posix.dirname(path);
+		let followed = 0;
+		const pending = [value];
+		while (pending.length) {
+			const part = pending.shift();
+			if (part === undefined || part === "" || part === ".") continue;
+			if (part.startsWith("/") || part.includes("\\") || /\p{Cc}/u.test(part))
+				return false;
+			if (part.includes("/")) {
+				pending.unshift(...part.split("/"));
+				continue;
+			}
+			directory =
+				part === ".." ? posix.dirname(directory) : `${directory}/${part}`;
+			if (
+				!scope ||
+				(directory !== scope && !directory.startsWith(`${scope}/`)) ||
+				!workspaceCheckpointPathScope(directory)
+			)
+				return false;
+			const target = links.get(directory);
+			if (target !== undefined) {
+				if (++followed > 40) return false;
+				pending.unshift(target);
+				directory = posix.dirname(directory);
+			}
+		}
+	}
+	return true;
 }

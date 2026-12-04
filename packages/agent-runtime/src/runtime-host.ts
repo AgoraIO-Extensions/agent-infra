@@ -1050,6 +1050,7 @@ export class RuntimeHost {
 					if (this.closed) runtimeAuthorizationDenied();
 				},
 				validateGrant: options.validateGrantV4,
+				assertCheckpointBinding: options.workspaceCheckpoint?.assertBinding,
 				prepareCheckpoint: options.workspaceCheckpoint?.prepare,
 				validateRecoveryGrant: async (request) => {
 					if (!options.validateRecoveryGrantV4) runtimeAuthorizationDenied();

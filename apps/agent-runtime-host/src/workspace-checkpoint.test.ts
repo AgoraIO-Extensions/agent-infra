@@ -1,9 +1,12 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import {
 	mkdir,
 	mkdtemp,
 	readFile,
+	readlink,
 	rm,
+	symlink,
 	truncate,
 	writeFile,
 } from "node:fs/promises";
@@ -160,6 +163,10 @@ it("recovers committed files, reuses the original write after a lost reply, and 
 		};
 		await mkdir(join(workspace, file, ".."), { recursive: true });
 		await writeFile(join(workspace, file), "saved turn");
+		await symlink(
+			"result.txt/child",
+			join(workspace, file, "..", "relative-link"),
+		);
 		const options = {
 			workspace,
 			origin,
@@ -221,6 +228,9 @@ it("recovers committed files, reuses the original write after a lost reply, and 
 		expect(await readFile(join(recovered, file), "utf8")).toBe(
 			"next saved turn",
 		);
+		expect(await readlink(join(recovered, file, "..", "relative-link"))).toBe(
+			"result.txt/child",
+		);
 		await expect(
 			restoreWorkspaceCheckpointV1({
 				workspacePath: recovered,
@@ -245,82 +255,145 @@ it("recovers committed files, reuses the original write after a lost reply, and 
 	}
 });
 
-it("returns only the original Pod evidence under the matching signed control", async () => {
-	const workspace = await mkdtemp(join(tmpdir(), "checkpoint-control-"));
-	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-	const scope = {
-		agentId: "pi-agent",
-		sessionId: "checkpoint-session",
-		sandboxId: "checkpoint-sandbox",
-		podUid: "replacement-pod",
-		sessionGeneration: 1,
-		resourceFence: 2,
-	};
-	try {
-		const evidencePath = join(workspace, "restore.json");
-		await writeFile(
-			evidencePath,
-			JSON.stringify({ schemaVersion: 1, podUid: scope.podUid, sequence: 0 }),
-		);
-		const fetcher = vi.fn<typeof fetch>();
-		const checkpoint = await openRuntimeWorkspaceCheckpoint({
-			scope,
-			evidencePath,
-			dataDirectory: join(workspace, "runtime"),
-			fileExchange: {
-				origin: "https://platform.example.test",
-				serviceToken: "synthetic-file-token",
-			},
-			serviceToken: "synthetic-runtime-token",
-			issuer: "worker",
-			keyId: "key",
-			publicKey,
-			quiesce: async () => {},
-			fetch: fetcher,
-		});
-		const request = {
-			...scope,
-			schemaVersion: 1,
-			requestId: "signed-request",
-			expectedPhase: "prepare",
-			action: "read_restore",
-			intentId: "91d8e547-c710-427e-b6cd-9b6ce8c0c195",
-			itemId: "prepare-outbox",
-			leaseOwner: "current-worker",
-			deliveryFence: 1,
+it.each(["restore", "resume"] as const)(
+	"enforces the original signed checkpoint control (%s)",
+	async (mode) => {
+		const workspace = await mkdtemp(join(tmpdir(), "checkpoint-control-"));
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const scope = {
+			agentId: "pi-agent",
+			sessionId: "checkpoint-session",
+			sandboxId: "checkpoint-sandbox",
+			podUid: "replacement-pod",
+			sessionGeneration: 1,
+			resourceFence: 2,
 		};
-		const withGrant = (action: typeof request) => {
-			const issuedAt = Date.now();
-			const encode = (value: unknown) =>
-				Buffer.from(JSON.stringify(value)).toString("base64url");
-			const payload = `${encode({ alg: "EdDSA", kid: "key" })}.${encode({
-				issuer: "worker",
-				audience: "session_workspace_checkpoint_control",
-				issuedAt,
-				expiresAt: issuedAt + 8000,
-				request: action,
-			})}`;
-			return {
-				...action,
-				grant: `${payload}.${sign(null, Buffer.from(payload), privateKey).toString("base64url")}`,
+		try {
+			const evidencePath = join(workspace, "restore.json");
+			await writeFile(
+				evidencePath,
+				JSON.stringify({ schemaVersion: 1, podUid: scope.podUid, sequence: 0 }),
+			);
+			const fetcher = vi.fn<typeof fetch>();
+			const open = () =>
+				openRuntimeWorkspaceCheckpoint({
+					scope,
+					evidencePath,
+					dataDirectory: join(workspace, "runtime"),
+					fileExchange: {
+						origin: "https://platform.example.test",
+						serviceToken: "synthetic-file-token",
+					},
+					serviceToken: "synthetic-runtime-token",
+					issuer: "worker",
+					keyId: "key",
+					publicKey,
+					quiesce: async () => {},
+					fetch: fetcher,
+				});
+			const checkpoint = await open();
+			const request = {
+				...scope,
+				schemaVersion: 1,
+				requestId: "signed-request",
+				expectedPhase: "prepare",
+				action: "read_restore",
+				intentId: "91d8e547-c710-427e-b6cd-9b6ce8c0c195",
+				itemId: "prepare-outbox",
+				leaseOwner: "current-worker",
+				deliveryFence: 1,
 			};
-		};
-		const result = await checkpoint.handle(withGrant(request));
-		expect(result).toEqual({
-			...request,
-			result: { schemaVersion: 1, podUid: scope.podUid, sequence: 0 },
-		});
-		await expect(
-			checkpoint.handle(withGrant({ ...request, sessionId: "other-session" })),
-		).rejects.toMatchObject({
-			code: "WORKSPACE_CHECKPOINT_UNAUTHORIZED",
-			message: "Workspace checkpoint is unavailable",
-		});
-		await expect(
-			checkpoint.handle({ ...withGrant(request), resourceFence: 1 }),
-		).rejects.toMatchObject({ code: "WORKSPACE_CHECKPOINT_UNAUTHORIZED" });
-		expect(fetcher).not.toHaveBeenCalled();
-	} finally {
-		await rm(workspace, { recursive: true, force: true });
-	}
-});
+			const withGrant = (action: typeof request) => {
+				const issuedAt = Date.now();
+				const encode = (value: unknown) =>
+					Buffer.from(JSON.stringify(value)).toString("base64url");
+				const payload = `${encode({ alg: "EdDSA", kid: "key" })}.${encode({
+					issuer: "worker",
+					audience: "session_workspace_checkpoint_control",
+					issuedAt,
+					expiresAt: issuedAt + 8000,
+					request: action,
+				})}`;
+				return {
+					...action,
+					grant: `${payload}.${sign(null, Buffer.from(payload), privateKey).toString("base64url")}`,
+				};
+			};
+			if (mode === "resume") {
+				const instant = Date.now();
+				const statePath = join(workspace, ".runtime-checkpoint/control.json");
+				fetcher.mockResolvedValueOnce(Response.json({ outcome: "execute" }));
+				const frozen = await checkpoint.handle(
+					withGrant({
+						...request,
+						action: "freeze",
+						expectedPhase: "freezing",
+					}),
+				);
+				if (frozen.action !== "freeze") throw new Error("Expected freeze");
+				const resume = {
+					...request,
+					action: "resume",
+					expectedPhase: "resuming",
+					proofId: frozen.result.proofId,
+				};
+				const signed = withGrant(resume);
+				fetcher.mockResolvedValueOnce(Response.json({ outcome: "execute" }));
+				const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+					const registered =
+						existsSync(statePath) &&
+						JSON.parse(readFileSync(statePath, "utf8")).control?.phase ===
+							"resume";
+					return registered ? instant + 9000 : instant;
+				});
+				try {
+					await expect(checkpoint.handle(signed)).rejects.toMatchObject({
+						code: "WORKSPACE_CHECKPOINT_UNAUTHORIZED",
+					});
+				} finally {
+					clock.mockRestore();
+				}
+				const restarted = await open();
+				fetcher.mockResolvedValueOnce(Response.json({ outcome: "verify" }));
+				await expect(restarted.handle(withGrant(resume))).rejects.toMatchObject(
+					{ code: "WORKSPACE_CHECKPOINT_UNAUTHORIZED" },
+				);
+				await expect(restarted.guard(async () => {})).rejects.toMatchObject({
+					code: "WORKSPACE_CHECKPOINT_PENDING",
+				});
+				fetcher.mockResolvedValueOnce(Response.json({ outcome: "execute" }));
+				await expect(
+					restarted.handle(
+						withGrant({
+							...resume,
+							requestId: "successor-resume",
+							deliveryFence: 2,
+						}),
+					),
+				).resolves.toMatchObject({
+					result: { outcome: "resumed", proofId: frozen.result.proofId },
+				});
+				return;
+			}
+			const result = await checkpoint.handle(withGrant(request));
+			expect(result).toEqual({
+				...request,
+				result: { schemaVersion: 1, podUid: scope.podUid, sequence: 0 },
+			});
+			await expect(
+				checkpoint.handle(
+					withGrant({ ...request, sessionId: "other-session" }),
+				),
+			).rejects.toMatchObject({
+				code: "WORKSPACE_CHECKPOINT_UNAUTHORIZED",
+				message: "Workspace checkpoint is unavailable",
+			});
+			await expect(
+				checkpoint.handle({ ...withGrant(request), resourceFence: 1 }),
+			).rejects.toMatchObject({ code: "WORKSPACE_CHECKPOINT_UNAUTHORIZED" });
+			expect(fetcher).not.toHaveBeenCalled();
+		} finally {
+			await rm(workspace, { recursive: true, force: true });
+		}
+	},
+);

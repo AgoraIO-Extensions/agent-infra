@@ -25,6 +25,7 @@ import {
 	WorkspaceCheckpointRestoreV1Schema,
 } from "@agent-infra/contracts/files";
 import {
+	workspaceCheckpointLinksStayInScope,
 	workspaceCheckpointPathScope,
 	workspaceCheckpointRoots,
 } from "@agent-infra/file-content";
@@ -76,35 +77,10 @@ async function destination(root: string, path: string, createParents: boolean) {
 	return join(directory, name);
 }
 
-async function resolveLink(root: string, path: string, value: string) {
-	const scope = pathScope(path).root;
-	const pending = [value];
-	let resolved = posix.dirname(path);
-	let links = 0;
-	while (pending.length) {
-		const part = pending.shift();
-		if (!part || part === ".") continue;
-		if (part.startsWith("/") || part.includes("\\") || /\p{Cc}/u.test(part))
-			invalid();
-		if (part.includes("/")) {
-			pending.unshift(...part.split("/"));
-			continue;
-		}
-		resolved = part === ".." ? posix.dirname(resolved) : `${resolved}/${part}`;
-		if (resolved !== scope && !resolved.startsWith(`${scope}/`)) invalid();
-		pathScope(resolved);
-		const entry = await status(join(root, resolved));
-		if (entry?.isSymbolicLink()) {
-			if (++links > 40) invalid();
-			pending.unshift(await readlink(join(root, resolved)));
-			resolved = posix.dirname(resolved);
-		}
-	}
-}
-
 async function verifyTree(directory: string) {
 	let bytes = 0;
 	let entries = 0;
+	const links = new Map<string, string>();
 	async function walk(prefix: string) {
 		for (const entry of await readdir(join(directory, prefix), {
 			withFileTypes: true,
@@ -113,8 +89,7 @@ async function verifyTree(directory: string) {
 			const name = posix.join(prefix, entry.name);
 			const path = join(directory, name);
 			if (entry.isDirectory()) await walk(name);
-			else if (entry.isSymbolicLink())
-				await resolveLink(directory, name, await readlink(path));
+			else if (entry.isSymbolicLink()) links.set(name, await readlink(path));
 			else {
 				bytes += (await lstat(path)).size;
 				if (bytes > maxWorkspaceBytes) invalid();
@@ -122,6 +97,7 @@ async function verifyTree(directory: string) {
 		}
 	}
 	await walk("");
+	if (!workspaceCheckpointLinksStayInScope(links)) invalid();
 	return bytes;
 }
 

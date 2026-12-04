@@ -204,7 +204,7 @@ describe("Runtime V3 authenticated HTTP", () => {
 		expect(await driver.sideEffectCount()).toBe(1);
 	});
 
-	it.each([0, 4])(
+	it.each([0, 4, 5])(
 		"reports missing evidence from restored sequence %i without an absence fence",
 		async (sequence) => {
 			const fixture = submitV3Fixture();

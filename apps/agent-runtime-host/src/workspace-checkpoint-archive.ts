@@ -10,6 +10,7 @@ import {
 	workspaceCheckpointLimitBytesV1,
 } from "@agent-infra/contracts/files";
 import {
+	workspaceCheckpointLinksStayInScope,
 	workspaceCheckpointPathScope,
 	workspaceCheckpointRoots,
 } from "@agent-infra/file-content";
@@ -50,38 +51,11 @@ async function* fileBytes(file: Awaited<ReturnType<typeof openFile>>) {
 	}
 }
 
-function verifyLinks(entries: ReadonlyMap<string, Entry>) {
-	for (const [name, entry] of entries) {
-		if (entry.type !== "symlink") continue;
-		const scope = workspaceCheckpointPathScope(name)?.root;
-		const pending = entry.target.split("/");
-		let resolved = posix.dirname(name);
-		let links = 0;
-		while (pending.length) {
-			const part = pending.shift();
-			if (!part || part === ".") continue;
-			resolved =
-				part === ".." ? posix.dirname(resolved) : `${resolved}/${part}`;
-			if (
-				!scope ||
-				(resolved !== scope && !resolved.startsWith(`${scope}/`)) ||
-				!workspaceCheckpointPathScope(resolved)
-			)
-				checkpointUnavailable();
-			const target = entries.get(resolved);
-			if (target?.type === "symlink") {
-				if (++links > 40) checkpointUnavailable();
-				pending.unshift(...target.target.split("/"));
-				resolved = posix.dirname(resolved);
-			}
-		}
-	}
-}
-
 export async function collectWorkspaceCheckpoint(root: string) {
 	try {
 		const workspace = await realpath(root);
 		const entries = new Map<string, Entry>();
+		const links = new Map<string, string>();
 		const files: { path: string; size: number; mode: number }[] = [];
 		let workspaceBytes = 0;
 		async function visit(path: string) {
@@ -106,12 +80,13 @@ export async function collectWorkspaceCheckpoint(root: string) {
 				if (target.startsWith("/") || Buffer.byteLength(target) > 4096)
 					checkpointUnavailable();
 				entries.set(path, { type: "symlink", target });
+				links.set(path, target);
 			}
 		}
 		const existing = new Set(await readdir(workspace));
 		for (const path of workspaceCheckpointRoots)
 			if (existing.has(path)) await visit(path);
-		verifyLinks(entries);
+		if (!workspaceCheckpointLinksStayInScope(links)) checkpointUnavailable();
 		if (workspaceBytes > workspaceCheckpointLimitBytesV1)
 			return { workspace, workspaceBytes, entries };
 		for (const { path, size, mode } of files) {

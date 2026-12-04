@@ -1562,14 +1562,20 @@ export function createConversationRuntimeV2(
 			assertCurrent,
 		).acknowledgeEvents({ ...v4, grant }, signal);
 	}
+	function originalStatusBody(prepared: Awaited<ReturnType<typeof prepare>>) {
+		return {
+			...prepared.base,
+			originalOperationDigest: prepared.state.originalOperationDigest,
+			...(prepared.state.requiredCheckpointSequence && {
+				requiredCheckpointSequence: prepared.state.requiredCheckpointSequence,
+			}),
+		};
+	}
 	async function latch(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		signal: AbortSignal,
 	) {
-		const body = {
-			...prepared.base,
-			originalOperationDigest: prepared.state.originalOperationDigest,
-		};
+		const body = originalStatusBody(prepared);
 		await prepared.client.recoverStatus(
 			{
 				...body,
@@ -1707,13 +1713,7 @@ export function createConversationRuntimeV2(
 				}
 			}
 		}
-		const body = {
-			...base,
-			originalOperationDigest: state.originalOperationDigest,
-			...(state.requiredCheckpointSequence && {
-				requiredCheckpointSequence: state.requiredCheckpointSequence,
-			}),
-		};
+		const body = originalStatusBody(prepared);
 		if (
 			state.hostSessionRef === null &&
 			authority.purpose === "control" &&

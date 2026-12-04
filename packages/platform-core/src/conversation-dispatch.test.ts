@@ -1265,6 +1265,42 @@ describe("bounded unknown recovery", () => {
 		expect(store.current.executionStatus).toBe("failed");
 	});
 
+	it("queries the delivered Turn with missing checkpoint evidence until recovery times out", async () => {
+		const store = new MemoryDispatchStore(
+			claim({ executionStatus: "unknown", hostSessionRef: "original-host" }),
+		);
+		const runtimeHost =
+			new FakeConversationRuntimeHostV1() as unknown as ConversationRuntimeHostPortV1;
+		const submit = vi.spyOn(runtimeHost, "dispatch");
+		const recover = vi.fn(async () => ({
+			schemaVersion: 2 as const,
+			outcome: "evidence_missing" as const,
+			executionId: "execution-1",
+			hostSessionRef: "original-host",
+			restoredCheckpointSequence: 4,
+		}));
+		runtimeHost.recoverOriginalStatus = recover;
+		const h = setup({ store, runtimeHost });
+
+		await expect(dispatch(h.useCase)).resolves.toMatchObject({
+			outcome: "unknown",
+		});
+		expect(store.current.executionStatus).toBe("unknown");
+		expect(store.errorCode).toBe("RUNTIME_CHECKPOINT_EVIDENCE_MISSING");
+		expect(store.outboxStatus).toBe("retry_scheduled");
+		expect(store.released).toBe(0);
+
+		store.current = { ...store.current, recoveryElapsedMs: 300_000 };
+		await expect(dispatch(h.useCase)).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		expect(store.current.executionStatus).toBe("failed");
+		expect(store.errorCode).toBe("RUNTIME_RECOVERY_TIMEOUT");
+		expect(store.outboxStatus).toBe("failed");
+		expect(recover).toHaveBeenCalledOnce();
+		expect(submit).not.toHaveBeenCalled();
+	});
+
 	// #3373：预算按 Execution 进入 unknown 以来的墙钟时间计，不按认领次数计。
 	it.each([
 		["below the default budget after many claims", 299_999, undefined],

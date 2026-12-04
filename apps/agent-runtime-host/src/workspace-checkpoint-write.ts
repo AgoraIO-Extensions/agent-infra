@@ -87,6 +87,7 @@ type WriterState = {
 		]
 	>;
 	pending?: Prepared;
+	completedLifecycleOperation?: string;
 };
 
 export class WorkspaceCheckpointWriter {
@@ -124,6 +125,14 @@ export class WorkspaceCheckpointWriter {
 
 	get sequence() {
 		return this.state?.snapshot().sequence ?? 0;
+	}
+
+	lifecycleProgress(operationId: string) {
+		const state = this.state?.snapshot();
+		if (state?.completedLifecycleOperation === operationId) return "completed";
+		return state?.pending?.key === `lifecycle:${operationId}`
+			? "started"
+			: "registered";
 	}
 
 	async save(
@@ -191,6 +200,8 @@ export class WorkspaceCheckpointWriter {
 						draft.index = pending?.entries ?? [];
 					}
 					if (pending) delete draft.pending;
+					if (purpose === "lifecycle")
+						draft.completedLifecycleOperation = operationId;
 				},
 				{ skipUnchanged: true },
 			);
@@ -318,6 +329,8 @@ export class WorkspaceCheckpointWriter {
 				draft.index = complete.entries;
 			}
 			delete draft.pending;
+			if (purpose === "lifecycle")
+				draft.completedLifecycleOperation = operationId;
 		});
 		this.confirmed.set(key, result);
 		await rm(path, { force: true });

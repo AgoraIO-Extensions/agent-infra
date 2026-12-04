@@ -48,7 +48,10 @@ type AcceptedRecoveryV4 = {
 	readonly claims: import("@agent-infra/contracts/runtime").RuntimeRestoreExecutionKeyGrantClaimsV4;
 };
 
+import type { RuntimeWorkspaceCheckpointV1 } from "./runtime-host.js";
+
 interface Options {
+	assertCheckpointBinding?: RuntimeWorkspaceCheckpointV1["assertBinding"];
 	prepareCheckpoint?: (
 		request: {
 			conversationId: string;
@@ -599,8 +602,7 @@ export class RuntimeHostV4 {
 					Boolean(checkpoint) !== Boolean(this.options.prepareCheckpoint)
 				)
 					runtimeAuthorizationDenied();
-				if (checkpoint)
-					await this.options.prepareCheckpoint?.(request, checkpoint);
+				if (checkpoint) this.options.assertCheckpointBinding?.(request);
 				const pinned = original?.scope ?? scope(request);
 				const authority = businessAuthority(claims);
 				const prepared = await this.options.store.prepareOperation({
@@ -649,6 +651,8 @@ export class RuntimeHostV4 {
 					},
 				});
 				this.options.assertOpen();
+				if (checkpoint)
+					await this.options.prepareCheckpoint?.(request, checkpoint);
 				if (prepared.operation.state === "resolved") {
 					const replayed = RuntimeOperationResponseV4Schema.parse({
 						schemaVersion: 4,

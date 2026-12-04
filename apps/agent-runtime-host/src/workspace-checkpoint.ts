@@ -1,6 +1,7 @@
 import { type KeyObject, randomUUID, verify } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
 	DurableJsonFile,
@@ -31,7 +32,7 @@ type Control = {
 	intentId: string;
 	proofId: string;
 	phase: "freeze" | "save" | "resume";
-	done: boolean;
+	progress: "registered" | "started" | "completed";
 	operationId?: string;
 	sequence?: number;
 };
@@ -40,6 +41,7 @@ type CheckpointState = {
 	rounds: Record<string, WorkspaceCheckpointRoundBindingV1>;
 	fences: Record<string, number>;
 	control?: Control;
+	frozen?: true;
 };
 type LocalBinding = {
 	conversationId: string;
@@ -91,7 +93,7 @@ export async function openRuntimeWorkspaceCheckpoint(input: {
 	await writer.initialize(evidence.sequence);
 	const runs = new Map<string, Promise<unknown>>();
 	let queue = Promise.resolve();
-	let freezing = false;
+	let saveJob: Promise<void> | undefined;
 	const active = new Set<Promise<unknown>>();
 	function assertBinding(request: LocalBinding) {
 		if (
@@ -117,7 +119,12 @@ export async function openRuntimeWorkspaceCheckpoint(input: {
 				(state) => {
 					const key = `execution:${request.executionId}`;
 					const existing = state.rounds[key];
-					if (existing && !isDeepStrictEqual(existing, binding))
+					// The Host Store only advances this sequence on a durable, proven-unsubmitted rearm.
+					if (
+						existing &&
+						existing.sequence >= binding.sequence &&
+						!isDeepStrictEqual(existing, binding)
+					)
 						rejectControl();
 					state.rounds[key] = binding;
 				},
@@ -219,92 +226,158 @@ export async function openRuntimeWorkspaceCheckpoint(input: {
 		return claims.expiresAt;
 	}
 
+	function continueStartedSave(control: Control) {
+		const { operationId, sequence } = control;
+		if (!operationId || sequence === undefined || saveJob) return;
+		const run = async () => {
+			while (isDeepStrictEqual(local.snapshot().control, control)) {
+				try {
+					// A started save keeps its original file operation. The file
+					// data plane independently rechecks the live lifecycle authority.
+					await writer.save("lifecycle", { operationId, sequence });
+					await local.update((draft) => {
+						if (isDeepStrictEqual(draft.control, control))
+							draft.control = { ...control, progress: "completed" };
+					});
+					return;
+				} catch {
+					await delay(1000, undefined, { ref: false });
+				}
+			}
+		};
+		saveJob = run().finally(() => {
+			saveJob = undefined;
+		});
+		void saveJob.catch(() => undefined);
+	}
+
 	async function control(value: unknown) {
 		const { grant, ...request } =
 			WorkspaceCheckpointHostRequestV1Schema.parse(value);
 		const expiresAt = authenticate(request, grant);
 		if (request.action === "read_restore")
 			return { ...request, result: evidence };
-
+		const assertCurrent = () => {
+			if (Date.now() >= expiresAt) rejectControl();
+		};
 		const state = local.snapshot();
 		if (request.deliveryFence < (state.fences[request.itemId] ?? 0))
 			rejectControl();
 		const original = state.control;
 		const same = original?.intentId === request.intentId;
-		const started = same && original.phase === request.action;
+		const sameAction = same && original.phase === request.action;
+		const resumed =
+			sameAction &&
+			request.action === "resume" &&
+			original.progress === "completed";
 		if (
 			(request.action !== "freeze" &&
-				(!same || original.proofId !== request.proofId)) ||
-			(started &&
+				(!same ||
+					original.proofId !== request.proofId ||
+					(!state.frozen && !resumed))) ||
+			(sameAction &&
 				request.action === "save" &&
 				(original.operationId !== request.operationId ||
 					original.sequence !== request.sequence)) ||
-			(request.action === "freeze" &&
-				original &&
-				original.phase !== "resume" &&
-				!same)
+			(request.action === "freeze" && state.frozen && !same)
 		)
 			rejectControl();
-		const decision = await admission(request, grant, !started);
-		if (Date.now() >= expiresAt || (decision === "verify" && !started))
-			rejectControl();
+
+		const decision = await admission(
+			request,
+			grant,
+			!sameAction || original.progress === "registered",
+		);
+		assertCurrent();
 		const proofId = same ? original.proofId : randomUUID();
-		const next = {
+		const result =
+			request.action === "freeze"
+				? { proofId }
+				: request.action === "resume"
+					? { proofId, outcome: "resumed" }
+					: { outcome: "accepted" };
+		if (decision === "verify") {
+			if (!sameAction || original.progress === "registered") rejectControl();
+			const observedFreeze =
+				original.phase === "freeze" && original.progress === "started";
+			if (observedFreeze) {
+				if (active.size || !input.verifyQuiescence) rejectControl(503);
+				await input.verifyQuiescence();
+			}
+			if (original.phase === "resume" && original.progress !== "completed")
+				rejectControl();
+			await local.update((draft) => {
+				assertCurrent();
+				draft.fences[request.itemId] = request.deliveryFence;
+				if (observedFreeze)
+					draft.control = { ...original, progress: "completed" };
+			});
+			return { ...request, result };
+		}
+		if (sameAction && original.progress !== "registered") rejectControl();
+		const next: Control = {
 			intentId: request.intentId,
 			phase: request.action,
 			proofId,
-			done: started && original.done,
+			progress: "registered",
 			...(request.action === "save" && {
 				operationId: request.operationId,
 				sequence: request.sequence,
 			}),
 		};
 		await local.update((draft) => {
+			assertCurrent();
 			draft.fences[request.itemId] = request.deliveryFence;
 			draft.control = next;
 		});
-		if (Date.now() >= expiresAt) rejectControl();
-		if (request.action === "freeze") {
-			if (!next.done) {
-				freezing = true;
-				try {
-					await Promise.allSettled([...active]);
-					if (Date.now() >= expiresAt) rejectControl();
-					await input.quiesce();
-					await input.verifyQuiescence?.();
-					await local.update((draft) => {
-						draft.control = { ...next, done: true };
-					});
-				} finally {
-					freezing = false;
-				}
-			}
-			return { ...request, result: { proofId } };
-		}
 		if (request.action === "resume") {
-			if (!next.done) {
-				await Promise.allSettled([...runs.values()]);
-				if (Date.now() >= expiresAt) rejectControl();
+			await Promise.allSettled([...runs.values(), saveJob]);
+			await local.update((draft) => {
+				assertCurrent();
+				draft.control = { ...next, progress: "completed" };
+				delete draft.frozen;
+			});
+			return { ...request, result };
+		}
+		const started = { ...next, progress: "started" } as const;
+		await local.update((draft) => {
+			assertCurrent();
+			draft.control = started;
+			if (request.action === "freeze") draft.frozen = true;
+		});
+		if (request.action === "freeze") {
+			await Promise.allSettled([...active]);
+			assertCurrent();
+			await input.quiesce();
+			await input.verifyQuiescence?.();
+			await local.update((draft) => {
+				draft.control = { ...started, progress: "completed" };
+			});
+		} else {
+			if (Date.now() >= expiresAt) {
 				await local.update((draft) => {
-					draft.control = { ...next, done: true };
+					draft.control = next;
 				});
+				rejectControl();
 			}
-			return { ...request, result: { proofId, outcome: "resumed" } };
+			continueStartedSave(started);
 		}
-		if (next.sequence === undefined || !next.operationId) rejectControl();
-		const key = `lifecycle:${next.operationId}`;
-		if (!runs.has(key)) {
-			const save = writer.save("lifecycle", {
-				operationId: next.operationId,
-				sequence: next.sequence,
-			});
-			runs.set(key, save);
-			void save.catch(() => {
-				runs.delete(key);
-			});
-		}
-		return { ...request, result: { outcome: "accepted" } };
+		return { ...request, result };
 	}
+	const previous = local.snapshot().control;
+	if (
+		previous?.phase === "save" &&
+		previous.progress === "started" &&
+		previous.operationId
+	) {
+		const progress = writer.lifecycleProgress(previous.operationId);
+		if (progress === "started") continueStartedSave(previous);
+		else
+			await local.update((draft) => {
+				draft.control = { ...previous, progress };
+			});
+	}
+
 	return {
 		workspaceCheckpoint,
 		async handle(value: unknown) {
@@ -321,9 +394,7 @@ export async function openRuntimeWorkspaceCheckpoint(input: {
 			}
 		},
 		async guard(run: () => Promise<unknown>) {
-			const frozen = local.snapshot().control;
-			if (freezing || (frozen && !(frozen.phase === "resume" && frozen.done)))
-				rejectControl(503);
+			if (local.snapshot().frozen) rejectControl(503);
 			const current = run();
 			active.add(current);
 			try {
