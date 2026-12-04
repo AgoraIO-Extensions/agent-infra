@@ -854,7 +854,7 @@ test("replace clears only the verified foreign installation, then bootstrap rece
 		destroy,
 		attempt = "1",
 		state = "incomplete",
-		requiredUid,
+		requiredUid = undefined,
 	) =>
 		preparePreviewDeployment(
 			f.options,
