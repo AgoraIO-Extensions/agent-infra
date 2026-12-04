@@ -5510,15 +5510,8 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				{ matches: true },
 				{ matches: true },
 			]);
-			// 位次从持久等待顺序派生，只给持有该连接的 Worker。
-			expect(await owner.listQueueNotices()).toEqual(
-				queued.map((receipt, index) => ({
-					receiptId: receipt.receiptId,
-					scope: expect.objectContaining({ senderId: "queue_sender" }),
-					replyHandle: `handle-queue_${index + 1}`,
-					position: index + 1,
-				})),
-			);
+			// 普通文字静默排队。
+			expect(await owner.listQueueNotices()).toEqual([]);
 			expect(await other.listQueueNotices()).toEqual([]);
 
 			// 繁忙回执带当前排队条数，用于“排队已满”提示。
@@ -5545,15 +5538,7 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				where e.execution_id = ${first.executionId}`;
 			await sql`update platform.conversation_executions set status='failed' where execution_id=${second.executionId}`;
 			await sql`update platform.conversation_messages set status='failed', failure_code='TASK_WAIT_TIMEOUT' where execution_id=${second.executionId}`;
-			expect(
-				(await owner.listQueueNotices()).map(({ receiptId, position }) => [
-					receiptId,
-					position,
-				]),
-			).toEqual([
-				[first.receiptId, null],
-				[third.receiptId, 1],
-			]);
+			expect(await owner.listQueueNotices()).toEqual([]);
 			// 排队超时的回执立即可领取，并带上未开始即结束的原因。
 			const timedOut = await owner.claim();
 			expect(timedOut).toMatchObject({
@@ -5578,17 +5563,25 @@ describe("WeCom bounded queue receipts (#3376)", () => {
 				interrupt: true,
 				queuePosition: 1,
 			});
-			expect(
+			const findNotice = async () =>
 				(await owner.listQueueNotices()).find(
 					(notice) => notice.receiptId === replacement.receipt.receiptId,
-				),
-			).toMatchObject({ predecessorStop: "stopping" });
+				);
+			const stopping = await findNotice();
+			expect(stopping).toMatchObject({
+				executionId: predecessor.receipt.executionId,
+				kind: "interrupt",
+			});
+			if (!stopping) throw new Error("Expected stop control");
+			expect(await other.reserveBusyNotice(stopping)).toBe("stale");
+			expect(await owner.reserveBusyNotice(stopping)).toBe("send");
+			expect(await owner.reserveBusyNotice(stopping)).toBe("stale");
 			await sql`update platform.conversation_stops set confirmation_timed_out_at=now() where execution_id=${predecessor.receipt.executionId}`;
-			expect(
-				(await owner.listQueueNotices()).find(
-					(notice) => notice.receiptId === replacement.receipt.receiptId,
-				),
-			).toMatchObject({ predecessorStop: "unknown", position: 1 });
+			const unknown = await findNotice();
+			expect(unknown).toMatchObject({ kind: "stop_unknown" });
+			if (!unknown) throw new Error("Expected stop confirmation pending");
+			expect(await owner.reserveBusyNotice(unknown)).toBe("send");
+			expect(await findNotice()).toBeUndefined();
 		} finally {
 			await Promise.all([owner.close(), other.close()]);
 		}

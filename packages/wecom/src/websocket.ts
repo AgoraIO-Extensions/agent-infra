@@ -834,6 +834,9 @@ export function createWecomWebSocketV1(options: {
 				providerId: config.botId,
 				eventId: body.msgid,
 				text: content as string,
+				...(body.msgtype !== "text" && !media
+					? { nativeNonText: true as const }
+					: {}),
 				...(media ? { media } : {}),
 				replyHandle,
 				replyExpiresAt: expiresAt,
@@ -948,7 +951,11 @@ export function createWecomWebSocketV1(options: {
 				}
 			};
 			const expiresAt = Date.parse(route.expiresAt);
-			if (input.authorizeNativeFrame && !stream?.nativeWaitingAccepted) {
+			if (
+				input.authorizeNativeFrame &&
+				!input.closeEmptyStream &&
+				!stream?.nativeWaitingAccepted
+			) {
 				if (!stream) return retryUnsubmitted("retry_unsubmitted");
 				if (stream.intermediateFrames >= maximumIntermediateFrames)
 					return "failed";
@@ -992,6 +999,8 @@ export function createWecomWebSocketV1(options: {
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (expiresAt <= now().getTime()) return "expired_unaccepted";
+			if (input.closeEmptyStream && stream?.lastAcceptedText === undefined)
+				return "sent";
 			conversationWindow(route.scope).take(now().getTime());
 			const ack = await client.replyStream(
 				{ headers: { req_id: ws.requestId } },

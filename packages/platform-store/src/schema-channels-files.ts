@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
 	bigint,
+	boolean,
 	char,
 	check,
 	foreignKey,
@@ -52,6 +53,14 @@ export const wecomReceipts = platformSchema.table(
 		pendingMediaHintKey: text("pending_media_hint_key"),
 		streamStatus: text("stream_status").notNull().default("open"),
 		finalRoute: text("final_route"),
+		controlExecutionId: text("control_execution_id"),
+		busyNoticeExecutionId: text("busy_notice_execution_id"),
+		busyNoticeStartedAt: timestamp("busy_notice_started_at", {
+			withTimezone: true,
+		}),
+		stopUnknownNoticeHandled: boolean("stop_unknown_notice_handled")
+			.notNull()
+			.default(false),
 	},
 	(table) => [
 		check(
@@ -86,6 +95,9 @@ export const wecomReceipts = platformSchema.table(
 		index("wecom_delivery_pending").on(table.deliveryStatus, table.createdAt),
 		// #3374：投递领取按 Execution 判定附件消息是否已与随后的消息合并（同一 Execution 的回执）。
 		index("wecom_receipt_execution").on(table.executionId),
+		index("wecom_busy_notice_started")
+			.on(table.busyNoticeExecutionId, table.busyNoticeStartedAt)
+			.where(sql`${table.busyNoticeStartedAt} is not null`),
 	],
 );
 
