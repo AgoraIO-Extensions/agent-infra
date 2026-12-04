@@ -51,6 +51,14 @@
       "then": {"required": ["origin", "secretRef"]},
       "allOf": [{"if": {"required": ["bootstrapPrepareIds"]}, "then": {"properties": {"enabled": {"const": true}, "publicationIds": {"maxProperties": 0}}}}]
     },
+    "connectionHistoricalRevocationReceiptBundle": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["configMapName", "contentDigest"],
+      "properties": {
+        "configMapName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+        "contentDigest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
     "personalRelayKeyMetadataSecretRef": {
       "type": ["object", "null"],
       "additionalProperties": false,
