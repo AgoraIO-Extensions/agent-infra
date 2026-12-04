@@ -1,5 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { join } from "node:path";
 import {
 	connectionSystemAccessFingerprintV1,
 	resolveApprovedConnectionSystemAccessV1,
@@ -33,9 +36,14 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "../../../packages/platform-store/src/postgres-test.ts";
+import { runtimeTlsFixture } from "../../../tests/runtime-tls-fixture.js";
 import { createPlatformApp } from "./app.js";
 import { assemblePlatformApi, type PlatformApiAssembly } from "./assembly.js";
 import { createBrowserSessionAdapter } from "./browser-session.js";
+import {
+	createConnectionHistoricalRevocationSourceV1,
+	historicalRevocationEp1060ContractV1,
+} from "./connection-historical-revocation-source.js";
 
 // §13.5.1 exception items 4 and 6: the audited operations entry for exception
 // pins. Real HTTP, assembly, Core and PostgreSQL; LDAP and the session store
@@ -127,12 +135,22 @@ async function seedPin(id: string, userId: string, principalId: string) {
 }
 
 /** A confirmed exception installation that holds a Connection client. */
-async function seedInstallation(id: string, userId: string, agentId: string) {
+async function seedInstallation(
+	id: string,
+	userId: string,
+	agentId: string,
+	connectionOrigin = system.publicOrigin,
+) {
 	const registrationKey = `mi-${randomBytes(16).toString("hex")}`;
-	const access = resolveApprovedConnectionSystemAccessV1(
-		system,
-		systemApproval,
-	);
+	const parameters = {
+		...system,
+		publicOrigin: connectionOrigin,
+		issuer: `${connectionOrigin}/`,
+	};
+	const access = resolveApprovedConnectionSystemAccessV1(parameters, {
+		...systemApproval,
+		configFingerprint: connectionSystemAccessFingerprintV1(parameters),
+	});
 	if (access.status !== "available") throw new Error("Invalid fixture");
 	const template = buildConnectionRegistrationTemplateV1({
 		access,
@@ -194,6 +212,7 @@ async function seedInstallation(id: string, userId: string, agentId: string) {
 			${registration.registrationKeyHash}, ${`supply-${id}`}, 'confirmed', 'registered', ${sql.json(receipt)},
 			${`consumer-${id}`}, ${`client-${id}`}, ${`instance-${id}`}, ${sql.json({})}, 'not_required',
 			${sql.json({})}, ${randomBytes(32).toString("hex")})`;
+	return { receipt, registrationKeyHash: registration.registrationKeyHash };
 }
 
 /** The Worker's DELETE with the original key settled as given. */
@@ -349,6 +368,7 @@ function archive(sourceReference = "receipt-1", extra = {}, headers = {}) {
 
 function historicalReceiptEndpoint(
 	source: ConnectionHistoricalRevocationSourceV1,
+	sourceReference = "fixture-record-1",
 ) {
 	const trusted = assemble(policy, source);
 	const app = createPlatformApp(trusted.dependencies);
@@ -364,7 +384,7 @@ function historicalReceiptEndpoint(
 				},
 				body: JSON.stringify({
 					schemaVersion: 1,
-					sourceReference: "fixture-record-1",
+					sourceReference,
 				}),
 			},
 		);
@@ -379,7 +399,11 @@ function verifiedRevocation(
 	observedAt: string,
 ) {
 	return {
-		...target,
+		connectionAgentId: target.connectionAgentId,
+		registrationKeyHash: target.registrationKeyHash,
+		consumerId: target.consumerId,
+		clientId: target.clientId,
+		instanceId: target.instanceId,
 		sourceReference,
 		sourceContract: "fixture-lifecycle-v1",
 		observedAt,
@@ -539,6 +563,104 @@ describe("exception pin operations entry (§13.5.1 items 4 and 6)", () => {
 			expect((await pins("alice"))[0]).toMatchObject({ released: false });
 		} finally {
 			await close();
+		}
+	});
+
+	it("archives the original EP-1060 record over TLS after Host retirement and retains unknown command history", async () => {
+		const tls = await runtimeTlsFixture();
+		const credentialFile = join(tls.directory, "agent-service");
+		const credential = "conn_consumer_fixture_principal_pin";
+		const authorizationId = "alice-on-a";
+		let observation: Awaited<ReturnType<typeof seedInstallation>>;
+		let upstreamReads = 0;
+		let remoteInstanceState = "ACTIVE";
+		const connection = createServer(tls, (request, response) => {
+			upstreamReads++;
+			const authenticated =
+				request.method === "GET" &&
+				request.url ===
+					`/connection/v1/agents/connection-agent-a/oauth-clients/${observation.receipt.registrationKey}` &&
+				request.headers.authorization === `Bearer ${credential}`;
+			response.writeHead(authenticated ? 200 : 401, {
+				"Content-Type": "application/json",
+			});
+			response.end(
+				JSON.stringify({
+					registrationVersion: 1,
+					outcome: "KNOWN",
+					registration: {
+						...observation.receipt,
+						status: "REVOKED",
+						clientStatus: "REVOKED",
+						instanceStatus: remoteInstanceState,
+					},
+				}),
+			);
+		}).listen(0, "127.0.0.1");
+		try {
+			await once(connection, "listening");
+			const address = connection.address();
+			if (!address || typeof address === "string")
+				throw new Error("Missing fixture listener");
+			const connectionOrigin = `https://localhost:${address.port}`;
+			await writeFile(credentialFile, credential, { mode: 0o600 });
+			await sql`delete from platform.connection_manual_installations where authorization_id=${authorizationId}`;
+			await sql`delete from platform.connection_installation_authorizations where id=${authorizationId}`;
+			observation = await seedInstallation(
+				authorizationId,
+				"alice",
+				"agent-a",
+				connectionOrigin,
+			);
+			expect((await release("pin-alice", 1)).status).toBe(200);
+			await settleRevoke(authorizationId, "unknown");
+
+			const source = createConnectionHistoricalRevocationSourceV1({
+				publicOrigin: connectionOrigin,
+				approvedContract: historicalRevocationEp1060ContractV1,
+				ca: tls.ca,
+				credentials: [
+					{
+						connectionAgentId: "connection-agent-a",
+						consumerId: observation.receipt.consumerId,
+						file: credentialFile,
+					},
+				],
+			});
+			if (!source) throw new Error("Fixture source disabled");
+			const { submit, close } = historicalReceiptEndpoint(
+				source,
+				`ep1060:${observation.registrationKeyHash}`,
+			);
+			try {
+				expect((await submit()).status).toBe(503);
+				expect(
+					await sql`select id from platform.connection_historical_revocation_receipts`,
+				).toEqual([]);
+				remoteInstanceState = "REVOKED";
+				const accepted = await submit();
+				expect(accepted.status).toBe(200);
+				const receipt = await accepted.json();
+				expect(await (await submit()).json()).toEqual(receipt);
+				expect(upstreamReads).toBe(3);
+				expect(
+					await sql`select status from platform.connection_installation_commands
+					where authorization_id=${authorizationId} and command='revoke'`,
+				).toEqual([{ status: "unknown" }]);
+				const archived =
+					await sql`select target, evidence from platform.connection_historical_revocation_receipts`;
+				expect(archived).toHaveLength(1);
+				expect(JSON.stringify(archived)).not.toContain(
+					observation.receipt.registrationKey,
+				);
+				expect(JSON.stringify(archived)).not.toContain(credential);
+				expect((await pins("alice"))[0]).toMatchObject({ released: false });
+			} finally {
+				await close();
+			}
+		} finally {
+			await new Promise<void>((resolve) => connection.close(() => resolve()));
+			await tls.cleanup();
 		}
 	});
 

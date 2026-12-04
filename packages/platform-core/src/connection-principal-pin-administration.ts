@@ -5,7 +5,10 @@ import {
 	isConnectionHistoricalRevocationReferenceV1,
 	resolveConnectionHistoricalRevocationReceiptV1,
 } from "./connection-historical-revocation-source.js";
-import type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
+import type {
+	ConnectionHistoricalRevocationReadTargetV1,
+	ConnectionHistoricalRevocationTargetV1,
+} from "./connection-historical-revocation-target.js";
 import { ConnectionInstallationErrorV1 } from "./connection-installation.js";
 
 export type ConnectionPrincipalPinAdministrationErrorCodeV1 =
@@ -81,7 +84,7 @@ export interface ConnectionPrincipalPinAdministrationStoreV1 {
 	read(userId: string): Promise<readonly ConnectionPrincipalPinViewV1[]>;
 	readRevocationTarget(
 		authorizationId: string,
-	): Promise<ConnectionHistoricalRevocationTargetV1 | null>;
+	): Promise<ConnectionHistoricalRevocationReadTargetV1 | null>;
 	archiveRevocation(input: {
 		readonly target: ConnectionHistoricalRevocationTargetV1;
 		readonly receipt: ConnectionHistoricalRevocationReceiptV1;
@@ -133,6 +136,7 @@ export interface ConnectionPrincipalPinAdministrationUseCaseV1 {
 		request: OperatorRequestV1 & {
 			readonly authorizationId: string;
 			readonly sourceReference: string;
+			readonly signal?: AbortSignal;
 		},
 	): Promise<{ readonly receiptId: string }>;
 	read(
@@ -303,11 +307,13 @@ export function createConnectionPrincipalPinAdministrationV1(dependencies: {
 				source,
 				sourceReference: request.sourceReference,
 				target,
+				...(request.signal && { signal: request.signal }),
 			});
-			if (!receipt) fail("unavailable");
+			if (!receipt || request.signal?.aborted) fail("unavailable");
+			const { lookup: _lookup, ...archiveTarget } = target;
 			const result = await store(() =>
 				dependencies.store.archiveRevocation({
-					target,
+					target: archiveTarget,
 					receipt,
 					administratorId: request.operator.userId,
 					requestId: request.requestId,

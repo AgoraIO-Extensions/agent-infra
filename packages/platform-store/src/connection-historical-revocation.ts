@@ -7,6 +7,7 @@ import {
 	matchConnectionRegistrationReceiptV1,
 } from "@agent-infra/contracts/runtime/connection-install-node";
 import {
+	type ConnectionHistoricalRevocationReceiptV1,
 	type ConnectionHistoricalRevocationTargetV1,
 	type ConnectionPrincipalPinAdministrationStoreV1,
 	connectionInstallationCallbackLeaseMs,
@@ -67,13 +68,40 @@ async function original(tx: Transaction, authorizationId: string) {
 	const [archive] =
 		await tx.execute(sql`select id, target, evidence from platform.connection_historical_revocation_receipts
 		where authorization_id=${authorizationId}`);
-	if (archive)
-		return {
-			target: archive.target as Target,
-			archive,
-			preparing: false,
-			lastDelivery: null,
-		};
+	const fixed = ConnectionRegistrationTemplateV1Schema.safeParse(row.template);
+	if (!fixed.success || typeof row.registration_key !== "string") return null;
+	const template = fixed.data;
+	const binding = row.binding as { principal: unknown; reference: unknown };
+	if (
+		template.authorizationId !== authorizationId ||
+		template.confirmationRevision !== row.confirmation_revision ||
+		template.reference.executionId !== row.execution_id ||
+		template.reference.agentId !== row.agent_id ||
+		template.principal.id !== row.user_id ||
+		!isDeepStrictEqual(template.principal, binding.principal) ||
+		!isDeepStrictEqual(template.reference, binding.reference) ||
+		template.association.connectionAgentId !== row.connection_agent_id ||
+		template.association.revision !== Number(row.association_revision) ||
+		connectionRegistrationTemplateDigestV1(template) !== row.template_digest ||
+		template.registration.registrationKeyHash !== row.registration_key_hash ||
+		connectionRegistrationKeyHashV1(row.registration_key) !==
+			row.registration_key_hash
+	)
+		return null;
+
+	const lookup = {
+		registrationKey: row.registration_key,
+		registration: template.registration,
+	};
+	if (archive) {
+		const target = archive.target as Target;
+		if (
+			target.registrationKeyHash !== lookup.registration.registrationKeyHash ||
+			target.templateDigest !== row.template_digest
+		)
+			return null;
+		return { target, lookup, archive, preparing: false, lastDelivery: null };
+	}
 
 	// The authorization lock prevents a new employee command from appearing after this read.
 	const commands: CommandRow[] =
@@ -96,26 +124,6 @@ async function original(tx: Transaction, authorizationId: string) {
 					(c.attempt_id !== null || c.claimable === true)),
 		) ||
 		(row.registration_state !== "unknown" && row.revoke_state !== "unknown")
-	)
-		return null;
-	const fixed = ConnectionRegistrationTemplateV1Schema.safeParse(row.template);
-	if (!fixed.success || typeof row.registration_key !== "string") return null;
-	const template = fixed.data;
-	const binding = row.binding as { principal: unknown; reference: unknown };
-	if (
-		template.authorizationId !== authorizationId ||
-		template.confirmationRevision !== row.confirmation_revision ||
-		template.reference.executionId !== row.execution_id ||
-		template.reference.agentId !== row.agent_id ||
-		template.principal.id !== row.user_id ||
-		!isDeepStrictEqual(template.principal, binding.principal) ||
-		!isDeepStrictEqual(template.reference, binding.reference) ||
-		template.association.connectionAgentId !== row.connection_agent_id ||
-		template.association.revision !== Number(row.association_revision) ||
-		connectionRegistrationTemplateDigestV1(template) !== row.template_digest ||
-		template.registration.registrationKeyHash !== row.registration_key_hash ||
-		connectionRegistrationKeyHashV1(row.registration_key) !==
-			row.registration_key_hash
 	)
 		return null;
 
@@ -218,14 +226,17 @@ async function original(tx: Transaction, authorizationId: string) {
 			.filter((c) => c.attempt_id !== null || c.id === command.id)
 			.map((c) => Number(c.last_possible_delivery_ms)),
 	);
-	return { target, archive: null, preparing, lastDelivery };
+	return { target, lookup, archive: null, preparing, lastDelivery };
 }
 
 export async function readHistoricalRevocationTarget(
 	tx: Transaction,
 	authorizationId: string,
 ) {
-	return (await original(tx, authorizationId))?.target ?? null;
+	const originalInstallation = await original(tx, authorizationId);
+	return originalInstallation
+		? { ...originalInstallation.target, lookup: originalInstallation.lookup }
+		: null;
 }
 
 export async function archiveHistoricalRevocation(
@@ -245,7 +256,13 @@ export async function archiveHistoricalRevocation(
 	);
 	if (!receipt) return { outcome: "stale" };
 	if (current.archive) {
-		return isDeepStrictEqual(current.archive.evidence, receipt)
+		// A fresh authenticated GET can observe the same terminal facts later.
+		const firstObservation = current.archive
+			.evidence as ConnectionHistoricalRevocationReceiptV1;
+		return isDeepStrictEqual(firstObservation, {
+			...receipt,
+			observedAt: firstObservation.observedAt,
+		})
 			? { outcome: "recorded", receiptId: current.archive.id as string }
 			: { outcome: "stale" };
 	}

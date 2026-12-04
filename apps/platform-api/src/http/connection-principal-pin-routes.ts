@@ -118,6 +118,7 @@ export function registerConnectionPrincipalPinRoutesV1(
 					traceId: metadata.traceId,
 					authorizationId: context.req.param("authorizationId"),
 					sourceReference: value.sourceReference,
+					signal: context.req.raw.signal,
 				});
 				return { schemaVersion: 1 as const, receiptId };
 			}),

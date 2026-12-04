@@ -25,6 +25,21 @@ const target: ConnectionHistoricalRevocationTargetV1 = {
 	clientId: null,
 	instanceId: null,
 };
+const lookup = {
+	registrationKey: "original-registration",
+	registration: {
+		endpoint:
+			"https://connection.example.test/connection/v1/agents/consumer-owner-a/oauth-clients",
+		clientName: "Agent Infra",
+		redirectUri: "https://platform.example.test/callback",
+		resource: "https://connection.example.test/mcp",
+		scope: "mcp" as const,
+		source: { ref: "fixture", revision: "1" },
+		configFingerprint: "5".repeat(64),
+		registrationKeyHash: target.registrationKeyHash,
+	},
+};
+const readTarget = { ...target, lookup };
 const sourceReference = "receipt-784";
 const receipt = {
 	sourceContract: "test-lifecycle-v1",
@@ -48,7 +63,7 @@ describe("historical Connection revocation evidence", () => {
 			resolveConnectionHistoricalRevocationReceiptV1({
 				source,
 				sourceReference,
-				target,
+				target: readTarget,
 			}),
 		).resolves.toEqual(receipt);
 		expect(source).toHaveBeenCalledExactlyOnceWith({
@@ -59,6 +74,7 @@ describe("historical Connection revocation evidence", () => {
 				clientId: null,
 				instanceId: null,
 				consumerId: null,
+				...lookup,
 			},
 		});
 	});
@@ -104,13 +120,13 @@ describe("historical Connection revocation evidence", () => {
 		await expect(
 			resolveConnectionHistoricalRevocationReceiptV1({
 				sourceReference,
-				target,
+				target: readTarget,
 			}),
 		).resolves.toBeNull();
 		await expect(
 			resolveConnectionHistoricalRevocationReceiptV1({
 				sourceReference: "https://example.invalid/r",
-				target,
+				target: readTarget,
 				source,
 			}),
 		).resolves.toBeNull();
@@ -118,7 +134,7 @@ describe("historical Connection revocation evidence", () => {
 		await expect(
 			resolveConnectionHistoricalRevocationReceiptV1({
 				sourceReference,
-				target,
+				target: readTarget,
 				source,
 			}),
 		).resolves.toBeNull();

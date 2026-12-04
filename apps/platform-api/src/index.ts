@@ -462,6 +462,10 @@ export {
 	createBrowserSessionAdapter,
 } from "./browser-session.js";
 export {
+	createConnectionHistoricalRevocationSourceV1,
+	historicalRevocationEp1060ContractV1,
+} from "./connection-historical-revocation-source.js";
+export {
 	createPlatformEntryContextSignerV1,
 	createPlatformEntryContextVerifierV1,
 } from "./custom-agent-auth.js";

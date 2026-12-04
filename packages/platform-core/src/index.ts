@@ -89,7 +89,10 @@ export {
 	type ConnectionHistoricalRevocationSourceV1,
 	parseConnectionHistoricalRevocationReceiptV1,
 } from "./connection-historical-revocation-source.js";
-export type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
+export type {
+	ConnectionHistoricalRevocationReadTargetV1,
+	ConnectionHistoricalRevocationTargetV1,
+} from "./connection-historical-revocation-target.js";
 export * from "./connection-installation.js";
 export * from "./connection-principal-pin-administration.js";
 export * from "./connection-registration-owner.js";

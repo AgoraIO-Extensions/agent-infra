@@ -2,7 +2,10 @@ import {
 	requireAgentManagementExactKeys,
 	snapshotAgentManagementDataObject,
 } from "./agent-management-input.js";
-import type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
+import type {
+	ConnectionHistoricalRevocationReadTargetV1,
+	ConnectionHistoricalRevocationTargetV1,
+} from "./connection-historical-revocation-target.js";
 
 type OriginalRegistration = Pick<
 	ConnectionHistoricalRevocationTargetV1,
@@ -11,12 +14,14 @@ type OriginalRegistration = Pick<
 	| "consumerId"
 	| "clientId"
 	| "instanceId"
->;
+> &
+	ConnectionHistoricalRevocationReadTargetV1["lookup"];
 
 /** The deployed reader authenticates the Connection record identified by this reference. */
 export type ConnectionHistoricalRevocationSourceV1 = (input: {
 	readonly sourceReference: string;
 	readonly target: OriginalRegistration;
+	readonly signal?: AbortSignal;
 }) => Promise<unknown>;
 
 /** Nonsecret facts about one original registration, normalized by the approved reader. */
@@ -54,9 +59,10 @@ function isRegistrationIdentifier(value: unknown): value is string {
 export async function resolveConnectionHistoricalRevocationReceiptV1(input: {
 	readonly source?: ConnectionHistoricalRevocationSourceV1 | undefined;
 	readonly sourceReference: string;
-	readonly target: ConnectionHistoricalRevocationTargetV1;
+	readonly target: ConnectionHistoricalRevocationReadTargetV1;
+	readonly signal?: AbortSignal;
 }): Promise<ConnectionHistoricalRevocationReceiptV1 | null> {
-	const { source, sourceReference, target } = input;
+	const { source, sourceReference, target, signal } = input;
 	if (!source || !isConnectionHistoricalRevocationReferenceV1(sourceReference))
 		return null;
 	const {
@@ -75,7 +81,9 @@ export async function resolveConnectionHistoricalRevocationReceiptV1(input: {
 				consumerId,
 				clientId,
 				instanceId,
+				...target.lookup,
 			},
+			...(signal && { signal }),
 		});
 		return parseConnectionHistoricalRevocationReceiptV1(
 			value,

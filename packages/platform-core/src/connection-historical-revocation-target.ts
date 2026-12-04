@@ -1,3 +1,5 @@
+import type { ConnectionRegistrationTemplateV1 } from "@agent-infra/contracts/runtime";
+
 /** The persisted original installation and command selected before lifecycle source lookup (§13.5.7). */
 export interface ConnectionHistoricalRevocationTargetV1 {
 	readonly authorizationId: string;
@@ -19,3 +21,12 @@ export interface ConnectionHistoricalRevocationTargetV1 {
 	readonly clientId: string | null;
 	readonly instanceId: string | null;
 }
+
+/** Used only for the protected source read; the archive persists the target without this lookup. */
+export type ConnectionHistoricalRevocationReadTargetV1 =
+	ConnectionHistoricalRevocationTargetV1 & {
+		readonly lookup: {
+			readonly registrationKey: string;
+			readonly registration: ConnectionRegistrationTemplateV1["registration"];
+		};
+	};

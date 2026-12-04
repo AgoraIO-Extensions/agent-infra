@@ -1,7 +1,5 @@
 import { X509Certificate } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, open, readFile } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
 import {
 	RuntimeOAuthCallbackRequestV1Schema,
 	RuntimeOAuthResponseV1Schema,
@@ -9,40 +7,9 @@ import {
 import { Client } from "undici";
 import type { ConnectionInstallationCallbackRouteDependenciesV1 } from "./http/connection-installation-callback-routes.js";
 
-const tokenPattern = /^[\x21-\x7e]{16,4096}$/;
-const callbackPath = "/internal/runtime/oauth/v1/callback" as const;
+import { readProtectedCredentialFile } from "./protected-credential-file.js";
 
-async function readProtectedCallbackToken(path: string) {
-	if (!isAbsolute(path) || resolve(path) !== path) throw new Error();
-	const stats = await lstat(path);
-	if (
-		!stats.isFile() ||
-		stats.uid !== process.getuid?.() ||
-		(stats.mode & 0o777) !== 0o600 ||
-		stats.size < 16 ||
-		stats.size > 4096
-	)
-		throw new Error();
-	const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-	try {
-		const openedStats = await file.stat();
-		if (
-			openedStats.dev !== stats.dev ||
-			openedStats.ino !== stats.ino ||
-			!openedStats.isFile() ||
-			openedStats.uid !== process.getuid?.() ||
-			(openedStats.mode & 0o777) !== 0o600 ||
-			openedStats.size < 16 ||
-			openedStats.size > 4096
-		)
-			throw new Error();
-		const value = (await file.readFile("utf8")) as string;
-		if (!tokenPattern.test(value)) throw new Error();
-		return value;
-	} finally {
-		await file.close();
-	}
-}
+const callbackPath = "/internal/runtime/oauth/v1/callback" as const;
 
 export type ProtectedConnectionInstallationForwarder = NonNullable<
 	ConnectionInstallationCallbackRouteDependenciesV1["forward"]
@@ -63,7 +30,7 @@ export async function isProtectedConnectionCallbackTransportReadyV1(
 ): Promise<boolean> {
 	if (!authFile || !hostCaFile) return false;
 	try {
-		await readProtectedCallbackToken(authFile);
+		await readProtectedCredentialFile(authFile);
 		await readHostCa(hostCaFile);
 		return true;
 	} catch {
@@ -93,7 +60,7 @@ export function createProtectedConnectionInstallationForwarder(options: {
 			target.expiresAt <= Date.now()
 		)
 			throw new Error();
-		const token = await readProtectedCallbackToken(options.authFile);
+		const token = await readProtectedCredentialFile(options.authFile);
 		const body = JSON.stringify(
 			RuntimeOAuthCallbackRequestV1Schema.parse(request),
 		);

@@ -5354,9 +5354,10 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 		).toEqual([]);
 	});
 
-	async function archiveRequest(
-		target: NonNullable<Awaited<ReturnType<typeof admin.readRevocationTarget>>>,
-	) {
+	async function archiveRequest({
+		lookup: _lookup,
+		...target
+	}: NonNullable<Awaited<ReturnType<typeof admin.readRevocationTarget>>>) {
 		const [clock] =
 			await client`select ceil(extract(epoch from clock_timestamp()) * 1000)::bigint as milliseconds`;
 		await vi.waitFor(() =>
@@ -5486,7 +5487,7 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 				await admin.archiveRevocation({
 					...request,
 					target: {
-						...target,
+						...request.target,
 						installationRevision: target.installationRevision + 1,
 					},
 				}),
@@ -5518,9 +5519,18 @@ describe("exception pin rules: verification, unpin and notAfter (§13.5.1 items 
 				await client`select id from platform.connection_historical_revocation_receipts where authorization_id=${id}`,
 			).toHaveLength(0);
 			expect(await admin.readRevocationTarget(id)).toEqual(target);
+			await vi.waitFor(() =>
+				expect(Date.now()).toBeGreaterThan(
+					Date.parse(request.receipt.observedAt),
+				),
+			);
+			const repeatedObservation = {
+				...request,
+				receipt: { ...request.receipt, observedAt: new Date().toISOString() },
+			};
 			const results = await Promise.all([
 				admin.archiveRevocation(request),
-				admin.archiveRevocation(request),
+				admin.archiveRevocation(repeatedObservation),
 			]);
 			expect(results[0]?.outcome).toBe("recorded");
 			expect(results[1]).toEqual(results[0]);
