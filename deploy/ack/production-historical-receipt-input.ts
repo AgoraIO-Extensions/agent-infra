@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parseDocument } from "yaml";
 
 const maxEnvelopeBytes = 256 * 1024;
@@ -50,7 +51,7 @@ export function decodeProductionHistoricalReceiptInput(
 
 export function readProductionHistoricalReceiptInput(
 	kubectl: (args: string[], maxBuffer: number) => string,
-): Record<string, string> {
+) {
 	let encoded: string;
 	try {
 		encoded = kubectl(
@@ -69,5 +70,8 @@ export function readProductionHistoricalReceiptInput(
 		throw new Error("DEPLOY_HISTORICAL_RECEIPT_INPUT_UNAVAILABLE");
 	}
 	if (!encoded) throw new Error("DEPLOY_HISTORICAL_RECEIPT_INPUT_MISSING");
-	return decodeProductionHistoricalReceiptInput(encoded);
+	return {
+		files: decodeProductionHistoricalReceiptInput(encoded),
+		inputDigest: createHash("sha256").update(encoded, "ascii").digest("hex"),
+	};
 }

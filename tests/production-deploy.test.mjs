@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import {
+	createHash,
+	generateKeyPairSync,
+	randomBytes,
+	sign,
+} from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -8,6 +13,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -377,6 +383,7 @@ function harness({
 	logStorage = false,
 	racedLog = false,
 	historyInput,
+	historyManifest,
 	outsideLayout = [],
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
@@ -533,6 +540,12 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		mkdirSync(join(fixture, path), { recursive: true });
 		writeFileSync(join(fixture, path, "README.md"), "fixture\n");
 	}
+	const historyMaterial = join(root, "history-material");
+	const historyConfigMap = join(root, "history-configmap.json");
+	if (historyInput !== undefined) writeFileSync(historyMaterial, historyInput);
+	const renderedHistory = join(root, "history-manifest");
+	if (historyManifest !== undefined)
+		writeFileSync(renderedHistory, historyManifest);
 	const calls = join(root, "calls");
 	writeFileSync(calls, "");
 	writeFileSync(
@@ -540,7 +553,11 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		`#!/usr/bin/env bash
 set -e
 if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
-if [[ "$2" == preflight-manifest ]]; then echo 'fixture worker manifest' > "$3"; exit 0; fi
+if [[ "$2" == preflight-manifest ]]; then
+  if [[ -f ${JSON.stringify(renderedHistory)} ]]; then cat ${JSON.stringify(renderedHistory)} > "$3"; else echo 'fixture worker manifest' > "$3"; fi
+  exit 0
+fi
+if [[ "$2" == deploy && -f ${JSON.stringify(renderedHistory)} && ! -f ${JSON.stringify(historyConfigMap)} ]]; then exit 13; fi
 echo "deploy.sh $*" >> ${JSON.stringify(calls)}
 if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
   node -e 'const fs=require("node:fs"),e=process.env;
@@ -706,6 +723,20 @@ case "$*" in
       update.metadata.resourceVersion=String(1+Number(current.metadata.resourceVersion));
       fs.writeFileSync(file,JSON.stringify(update));' "$2" ${JSON.stringify(join(root, "cache.json"))} || exit 1
     if [[ "\${EXECUTION_AFTER_RESULTS:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi ;;
+  *"get namespace agent-infra -o jsonpath="*) printf '%s' "11111111-1111-4111-8111-111111111111" ;;
+  *"auth can-i create configmaps"*) if [[ "$HISTORY_CREATE_DENIED" == 1 ]]; then echo no; else echo yes; fi ;;
+  *"get configmap fixture-history"*) if [[ -f ${JSON.stringify(historyConfigMap)} ]]; then cat ${JSON.stringify(historyConfigMap)}; fi ;;
+  *"get ConfigMap ordinary-settings"*) if [[ "$HISTORY_ORDINARY_MISSING" == 1 ]]; then exit 1; fi
+    printf '%s\n' ConfigMap agent-infra ordinary-settings
+    if [[ "$HISTORY_ORDINARY_NO_KEY" != 1 ]]; then echo settings; fi ;;
+  *"create -f - -o name"*) if [[ -f ${JSON.stringify(historyConfigMap)} ]]; then exit 1; fi
+    cat > ${JSON.stringify(historyConfigMap)}
+    if [[ "\${HISTORY_CREATE_RESPONSE_LOST:-}" == 1 ]]; then exit 1; fi
+    echo configmap/fixture-history ;;
+  *"get secret production-deployer"*"connection-historical-revocation-receipt-bundle-v1"*)
+    if [[ -f ${JSON.stringify(historyMaterial)} ]]; then
+      node -e 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]).toString("base64"))' ${JSON.stringify(historyMaterial)}
+    fi ;;
   *"get secret production-deployer"*) if [[ "$QUARANTINE_AFTER_INPUT" == yes ]]; then echo quarantine > ${JSON.stringify(logState)}; fi
     node -e '${readProjectedMaterial}' "\${@: -1}" '${JSON.stringify(secret)}' ;;
   *"get namespace agent-infra-deploy-logs"*) case "$(cat ${JSON.stringify(logState)})" in
@@ -873,6 +904,8 @@ esac`,
 		env,
 		baseline,
 		clusterBaseline,
+		historyConfigMap,
+		historyMaterial,
 		replaceSettings: () => writeFileSync(settings, "future settings"),
 		deployedRelease: () =>
 			readFileSync(join(root, "applied-release.json"), "utf8"),
@@ -1415,6 +1448,431 @@ test("apply rejects an identity change or missing plan before contacting Kuberne
 		assert.match(h.receipt().error, /DEPLOY_IDENTITY_CHANGED/);
 		assert.equal(h.kubeCalls(), "");
 	}
+});
+
+const historyLeaf = "chr-00000000-0000-4000-8000-000000000001.jws";
+const historyBytes = "e30.e30.YQ";
+const historyDigest = createHash("sha256")
+	.update(
+		`connection-historical-revocation-bundle-v1\0${historyLeaf}\0${historyBytes}\0`,
+	)
+	.digest("hex");
+const historyEnvelope = JSON.stringify({
+	schemaVersion: 1,
+	files: { [historyLeaf]: historyBytes },
+});
+
+function renderHistory(digest = historyDigest) {
+	return JSON.stringify({
+		apiVersion: "apps/v1",
+		kind: "Deployment",
+		metadata: { name: "agent-infra-api", namespace: "agent-infra" },
+		spec: {
+			template: {
+				spec: {
+					initContainers: [
+						{
+							name: "connection-historical-receipt-bundle",
+							env: [
+								{ name: "HISTORICAL_RECEIPT_BUNDLE_DIGEST", value: digest },
+							],
+						},
+					],
+					volumes: [
+						{
+							name: "connection-historical-receipt-source",
+							configMap: { name: "fixture-history" },
+						},
+					],
+				},
+			},
+		},
+	});
+}
+
+test("production plan binds history material and apply creates the immutable API input once", (t) => {
+	const h = harness({
+		historyInput: historyEnvelope,
+		historyManifest: renderHistory(),
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	assert.equal(existsSync(h.historyConfigMap), false);
+	const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+	assert.match(planned ?? "", /^[a-f0-9]{64}:[a-f0-9]{64}$/u);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			PLANNED_HISTORY_RECEIPT: planned,
+			HISTORY_CREATE_RESPONSE_LOST: "1",
+		}),
+		0,
+		h.receipt().error,
+	);
+	assert.deepEqual(JSON.parse(readFileSync(h.historyConfigMap, "utf8")), {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: { name: "fixture-history", namespace: "agent-infra" },
+		immutable: true,
+		data: { [historyLeaf]: historyBytes },
+	});
+	assert.equal(h.kubeCalls().match(/create -f - -o name/gu)?.length, 1);
+	const privateLog = gunzipSync(
+		Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+	).toString();
+	for (const text of [
+		h.stdout(),
+		h.stderr(),
+		h.summary(),
+		JSON.stringify(h.receipt()),
+		privateLog,
+	]) {
+		assert(!text.includes(historyBytes));
+		assert(!text.includes(Buffer.from(historyEnvelope).toString("base64")));
+	}
+});
+
+test("production refuses invalid history references or ordinary inputs before any deployment write", (t) => {
+	const api = JSON.parse(renderHistory());
+	api.spec.template.spec.volumes.push({
+		name: "ordinary",
+		configMap: { name: "ordinary-settings", items: [{ key: "settings" }] },
+	});
+	const manifest = JSON.stringify(api);
+	for (const [source, candidate, env] of [
+		[undefined, manifest, {}],
+		[historyEnvelope, renderHistory("0".repeat(64)), {}],
+		[historyEnvelope, manifest, { HISTORY_ORDINARY_MISSING: "1" }],
+		[historyEnvelope, manifest, { HISTORY_ORDINARY_NO_KEY: "1" }],
+		[historyEnvelope, manifest, { HISTORY_CREATE_DENIED: "1" }],
+		[
+			historyEnvelope,
+			manifest.replace('"namespace":"agent-infra"', '"namespace":"elsewhere"'),
+			{},
+		],
+	]) {
+		const h = harness({ historyInput: source, historyManifest: candidate });
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy", ...env }), 1);
+		assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/create -f - -o name|--field-manager=secret-baseline|patch secret production-preflight-results/u,
+		);
+		assert.doesNotMatch(
+			`${h.stdout()}${h.stderr()}${h.summary()}`,
+			/e30\.e30\.YQ/u,
+		);
+	}
+});
+
+test("production apply rejects changed history bytes or moved private main before writes", (t) => {
+	const h = harness({
+		historyInput: historyEnvelope,
+		historyManifest: renderHistory(),
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+	assert(planned);
+	writeFileSync(h.historyMaterial, `${historyEnvelope} `);
+	assert.equal(
+		h.run("apply", { ...deployApply, PLANNED_HISTORY_RECEIPT: planned }),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+	writeFileSync(h.historyMaterial, historyEnvelope);
+	assert.equal(
+		h.run("apply", {
+			...deployApply,
+			PLANNED_HISTORY_RECEIPT: planned,
+			LATEST_ENV_SHA: otherSha,
+		}),
+		1,
+	);
+	assert.match(h.receipt().error, /DEPLOY_HELM_MAIN_MOVED/u);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/create -f - -o name|--field-manager=secret-baseline|patch secret production-preflight-results/u,
+	);
+	assert.equal(existsSync(h.historyConfigMap), false);
+});
+
+test("production reuses retained historical bytes without re-reading old Secret material", (t) => {
+	const h = harness({ historyManifest: renderHistory() });
+	t.after(h.cleanup);
+	const retained = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		metadata: { name: "fixture-history", namespace: "agent-infra" },
+		immutable: true,
+		data: { [historyLeaf]: historyBytes },
+	};
+	writeFileSync(
+		h.historyConfigMap,
+		JSON.stringify({ ...retained, immutable: false }),
+	);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+	writeFileSync(h.historyConfigMap, JSON.stringify(retained));
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const planned = h.output().match(/^history_receipt_plan=(.*:reuse)$/mu)?.[1];
+	assert(planned);
+	assert.equal(
+		h.run("apply", { ...deployApply, PLANNED_HISTORY_RECEIPT: planned }),
+		0,
+		h.receipt().error,
+	);
+	assert.doesNotMatch(
+		h.kubeCalls(),
+		/create -f - -o name|connection-historical-revocation-receipt-bundle-v1/u,
+	);
+	assert.deepEqual(
+		JSON.parse(readFileSync(h.historyConfigMap, "utf8")),
+		retained,
+	);
+});
+
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: This opt-in proof runs directly with node --test outside Turborepo.
+const historyReceiptTestImage = process.env.HISTORY_RECEIPT_TEST_IMAGE;
+// biome-ignore lint/suspicious/noUndeclaredEnvVars: This opt-in proof runs directly with node --test outside Turborepo.
+const historyReceiptTestContext =
+	process.env.HISTORY_RECEIPT_TEST_DOCKER_CONTEXT;
+
+test("the exact API image reads the signed bytes produced by protected deploy", {
+	skip: !historyReceiptTestImage,
+}, async (t) => {
+	const image = historyReceiptTestImage;
+	const context = historyReceiptTestContext;
+	assert.match(image, /^sha256:[a-f0-9]{64}$/u);
+	assert(context, "an isolated Docker context must be declared");
+	const docker = (args, input) =>
+		execFileSync("docker", ["--context", context, ...args], {
+			input,
+			stdio: ["pipe", "pipe", "pipe"],
+			timeout: 30_000,
+		});
+	const run = (mounts, command, input, root = false) =>
+		docker(
+			[
+				"run",
+				"--rm",
+				"--network",
+				"none",
+				"--read-only",
+				...(input === undefined ? [] : ["-i"]),
+				...(root ? ["--user", "0"] : []),
+				...mounts.flatMap((mount) => ["--mount", mount]),
+				"--entrypoint",
+				"node",
+				image,
+				...command,
+			],
+			input,
+		);
+
+	const artifacts = [
+		"connection-historical-revocation-bundle.mjs",
+		"connection-historical-revocation-file.mjs",
+	];
+	const hashes = run(
+		[],
+		[
+			"-e",
+			`
+		const fs = require("node:fs");
+		const { createHash } = require("node:crypto");
+		console.log(JSON.stringify(process.argv.slice(1).map(file =>
+			createHash("sha256").update(fs.readFileSync("dist/" + file)).digest("hex")
+		)));
+	`,
+			...artifacts,
+		],
+	);
+	assert.deepEqual(
+		JSON.parse(hashes),
+		artifacts.map((file) =>
+			createHash("sha256")
+				.update(
+					readFileSync(
+						new URL(`../apps/platform-api/dist/${file}`, import.meta.url),
+					),
+				)
+				.digest("hex"),
+		),
+	);
+
+	const sourceReference = historyLeaf.slice(0, -4);
+	const sourceContract = "connection-historical-revocation-v1";
+	const publisherId = "fixture-publisher";
+	const sourceEnvironment = "fixture-connection";
+	const audience = "fixture-platform";
+	const kid = "fixture-key";
+	const target = {
+		connectionAgentId: "example-agent",
+		registrationKeyHash: "ab".repeat(32),
+		consumerId: "original-consumer",
+		clientId: "original-client",
+		instanceId: "original-instance",
+	};
+	const payload = {
+		schemaVersion: 1,
+		sourceContract,
+		sourceReference,
+		publisherId,
+		sourceEnvironment,
+		audience,
+		observedAt: "2026-01-01T00:00:00.000Z",
+		...target,
+		registrationState: "revoked",
+		clientState: "revoked",
+		instanceState: "revoked",
+		uniqueRegistrationBinding: true,
+	};
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+	const encode = (object) =>
+		Buffer.from(JSON.stringify(object)).toString("base64url");
+	const content = [
+		encode({
+			typ: "connection-historical-revocation+jws",
+			alg: "Ed25519",
+			kid,
+		}),
+		encode(payload),
+	].join(".");
+	const compact =
+		content +
+		"." +
+		sign(null, Buffer.from(content), privateKey).toString("base64url");
+	const digest = createHash("sha256")
+		.update("connection-historical-revocation-bundle-v1\0")
+		.update(historyLeaf)
+		.update("\0")
+		.update(compact)
+		.update("\0")
+		.digest("hex");
+
+	const h = harness({
+		historyManifest: renderHistory(digest),
+		historyInput: JSON.stringify({
+			schemaVersion: 1,
+			files: { [historyLeaf]: compact },
+		}),
+	});
+	t.after(h.cleanup);
+	assert.equal(
+		h.run("plan", { DEPLOY_COMMAND: "deploy" }),
+		0,
+		h.receipt().error,
+	);
+	const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+	assert(planned);
+	assert.equal(
+		h.run("apply", { ...deployApply, PLANNED_HISTORY_RECEIPT: planned }),
+		0,
+		h.receipt().error,
+	);
+	const configMap = JSON.parse(readFileSync(h.historyConfigMap, "utf8"));
+
+	const volume = () => {
+		const name = `ai-5145-history-${randomBytes(8).toString("hex")}`;
+		docker(["volume", "create", name]);
+		t.after(() => docker(["volume", "rm", name]));
+		return name;
+	};
+	const projection = volume();
+	const output = volume();
+	const sourceMount = `type=volume,source=${projection},target=/bundle-source`;
+	const destinationMount = `type=volume,source=${output},target=/bundle-output`;
+	run(
+		[sourceMount, destinationMount],
+		[
+			"-e",
+			`
+		const fs = require("node:fs");
+		const generation = "..2026_12_04_17_00_00.123456";
+		fs.mkdirSync("/bundle-source/" + generation);
+		fs.symlinkSync(generation, "/bundle-source/..data");
+		for (const [name, body] of Object.entries(JSON.parse(fs.readFileSync(0, "utf8")))) {
+			fs.writeFileSync("/bundle-source/" + generation + "/" + name, body);
+			fs.symlinkSync("..data/" + name, "/bundle-source/" + name);
+		}
+		fs.chownSync("/bundle-output", 1000, 1000);
+	`,
+		],
+		JSON.stringify(configMap.data),
+		true,
+	);
+	const init = (expected) =>
+		run(
+			[`${sourceMount},readonly`, destinationMount],
+			[
+				`dist/${artifacts[0]}`,
+				"materialize",
+				"/bundle-source",
+				"/bundle-output",
+				expected,
+			],
+		);
+	assert.throws(() => init("0".repeat(64)), { status: 1 });
+	init(digest);
+	const mountedDirectory = "/run/agent-infra/connections/history";
+	const bytes = run(
+		[
+			`type=volume,source=${output},target=${mountedDirectory},volume-subpath=history,readonly`,
+		],
+		[`dist/${artifacts[1]}`, mountedDirectory, historyLeaf],
+	);
+	assert(bytes.equals(Buffer.from(compact)));
+
+	const directory = mkdtempSync(
+		join(realpathSync(tmpdir()), "ai-5145-verified-"),
+	);
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	writeFileSync(join(directory, historyLeaf), bytes);
+	const { createConnectionHistoricalRevocationV1 } = await import(
+		"../apps/platform-api/src/connection-historical-revocation.ts"
+	);
+	assert.equal(
+		createConnectionHistoricalRevocationV1({ directory }),
+		undefined,
+	);
+	const trust = {
+		schemaVersion: 1,
+		sourceContract,
+		algorithm: "Ed25519",
+		approvalRevision: "fixture-approval",
+		directory,
+		publisherId,
+		sourceEnvironment,
+		audience,
+		keys: [{ kid, jwk: publicKey.export({ format: "jwk" }) }],
+	};
+	const source = createConnectionHistoricalRevocationV1(trust);
+	assert(source);
+	assert.equal(
+		(await source.read({ sourceReference, target })).sourceReference,
+		sourceReference,
+	);
+	assert.equal(
+		await source.read({
+			sourceReference,
+			target: { ...target, clientId: "other-client" },
+		}),
+		null,
+	);
 });
 
 test("regular deployment credentials are read without projecting inactive history material", (t) => {

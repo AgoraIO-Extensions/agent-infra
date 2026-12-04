@@ -410,10 +410,10 @@ type Context = {
 };
 
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
-function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean } = {}): string {
+function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number } = {}): string {
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
 	const result = spawnSync(command, args, {
-		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
 	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
@@ -976,6 +976,7 @@ function preparation(context: Context) {
 	context.receipt.preflight = current && retained ? (selected ? "reuse" : "import") : "required";
 	return {
 		ready: current && retained,
+		manifest,
 		releaseScoped: checked.releaseScoped,
 		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
@@ -1104,6 +1105,27 @@ function publicationRollback(context: Context): string[] {
 	return [];
 }
 
+async function historyReceiptDeployment(context: Context, manifest: string) {
+	try {
+		const rendered = readFileSync(manifest, "utf8");
+		const planned = context.phase === "apply" ? context.env.PLANNED_HISTORY_RECEIPT ?? "" : undefined;
+		// Keep deployments without the dedicated API projection on their existing path.
+		if (!rendered.includes("connection-historical-receipt-") && !planned) return;
+		const { prepareProductionHistoricalReceiptDeployment } = await import("./production-historical-receipt-deploy.ts");
+		return prepareProductionHistoricalReceiptDeployment(
+			rendered,
+			context.lane!.namespace,
+			planned,
+			(args, input, maxBuffer) => capture(
+				context, "kubectl", ["--request-timeout=30s", ...args],
+				{ input, maxBuffer, secret: true },
+			),
+		);
+	} catch {
+		throw new DeployError("DEPLOY_HISTORY_RECEIPT_INVALID", "historical receipt reference, material, or deployment inputs could not be verified");
+	}
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	context.receipt.revisionBefore = currentRevision(context);
@@ -1132,6 +1154,8 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
+		const history = await historyReceiptDeployment(context, preflight!.manifest);
+		if (history) output(context, "history_receipt_plan", history.binding);
 		reasons = gate(context,!preflight?.ready);
 		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
 	}
@@ -1209,6 +1233,7 @@ async function apply(context: Context): Promise<void> {
 			}), { mode: 0o400, flag: "wx" });
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const preflight = preparation(context);
+			const history = await historyReceiptDeployment(context, preflight.manifest);
 			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
 			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
 				baselineKubectl(context), () => retainedBaselineHashes(context),
@@ -1225,7 +1250,20 @@ async function apply(context: Context): Promise<void> {
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
 			const resultPublished = preflight.publish(diff, () => beforeWrite(measured));
-			if (measured || resultPublished) beforeWrite();
+			if (history) {
+				const rendered = join(context.work, "history-before-write.yaml");
+				capture(context, join(context.helm, "agent-infra", "deploy.sh"), ["prod", "preflight-manifest", rendered], { secret: true });
+				const current = await historyReceiptDeployment(context, rendered);
+				if (!current) throw new DeployError("DEPLOY_HISTORY_RECEIPT_INVALID", "the planned historical receipt reference is missing");
+				beforeWrite();
+				try {
+					current.create?.();
+				} catch {
+					throw new DeployError("DEPLOY_HISTORY_RECEIPT_WRITE_FAILED", "immutable historical receipt ConfigMap was not confirmed");
+				}
+			} else if (measured || resultPublished) {
+				beforeWrite();
+			}
 			const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE!;
 			const release = JSON.parse(readFileSync(releaseFile, "utf8"));
 			writeFileSync(releaseFile, JSON.stringify({ ...release, secretBaselineSha256: baseline.sha256, secretBaselineReleaseScoped: preflight.releaseScoped, environmentCommit: context.receipt.helmCommit }), { mode: 0o600 });

@@ -29,7 +29,8 @@ test("reads only the fixed material field with a bounded command response", () =
 		calls.push([args, limit]);
 		return encoded(json);
 	});
-	assert.deepEqual(observed, files);
+	assert.deepEqual(observed.files, files);
+	assert.match(observed.inputDigest, /^[a-f0-9]{64}$/u);
 	assert.deepEqual(calls, [
 		[
 			[
