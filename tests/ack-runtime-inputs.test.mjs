@@ -4224,7 +4224,23 @@ test("a legacy owned-resource ledger without templateId is adopted through its o
 						...capacity,
 						templateModelBindings: [
 							...f.templates,
-							...capacity.retainedTemplateMeasurements,
+							...capacity.retainedTemplateMeasurements.map(
+								({ templateId, imageDigest }) => {
+									const published = f.templates.find(
+										(template) => template.templateId === templateId,
+									);
+									assert(published);
+									return {
+										templateId,
+										imageDigest,
+										driver: published.driver,
+										protocol:
+											templateId === "codex"
+												? "openai-responses-v1"
+												: "anthropic-messages-v1",
+									};
+								},
+							),
 						],
 						bytes,
 						profiles: JSON.parse(bytes).profiles,
