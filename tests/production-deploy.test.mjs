@@ -887,7 +887,9 @@ esac`,
 		"helm",
 		`if [[ "$1" == template ]]; then
   if [[ "$HISTORY_TEST_HELM_FAILURE" == status && "$*" != *publicationAdminIngress=null* ]]; then echo synthetic-helm-failure >&2; exit 41; fi
-  if [[ "$HISTORY_TEST_HELM_FAILURE" == signal && "$*" != *publicationAdminIngress=null* ]]; then kill -TERM "$$"; fi
+  if [[ "$HISTORY_TEST_HELM_FAILURE" == TERM || "$HISTORY_TEST_HELM_FAILURE" == PIPE ]] && [[ "$*" != *publicationAdminIngress=null* ]]; then
+    kill -s "$HISTORY_TEST_HELM_FAILURE" "$$"
+  fi
   ${formalHelm ? `exec "${formalHelm.binary}" "$@"` : `cat ${JSON.stringify(renderedHistory)} && exit 0`}
 fi
 if [[ "$1" == lint && -f "$2/Chart.yaml" ]]; then
@@ -1757,7 +1759,8 @@ test("production rejects missing ordinary keys from the full Helm render before 
 		if (volume.name === "publication-tls") {
 			for (const [failure, status] of [
 				["status", 41],
-				["signal", 143],
+				["TERM", 143],
+				["PIPE", 141],
 			]) {
 				assert.equal(
 					h.run("apply", {

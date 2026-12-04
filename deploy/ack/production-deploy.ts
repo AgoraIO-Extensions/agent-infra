@@ -1168,7 +1168,7 @@ const fd = openSync(manifest, "wx", 0o600);
 try {
 	const result = spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
 	process.exitCode = result.status ?? 1;
-	if (result.signal) process.kill(process.pid, result.signal);
+	if (result.signal) writeFileSync(manifest + ".signal", result.signal.slice(3) + "\\n", { mode: 0o600 });
 	if (result.status === 0) process.stdout.write(readFileSync(manifest));
 } finally {
 	closeSync(fd);
@@ -1177,7 +1177,13 @@ try {
 		writeFileSync(join(directory, "helm"), `#!/bin/sh
 if [ "$1" = template ] && [ "$2" = "$AGENT_INFRA_FORMAL_RELEASE" ] && [ "$3" = "$AGENT_INFRA_CHART_DIR" ] &&
    [ "$4" = -n ] && [ "$5" = "$AGENT_INFRA_FORMAL_NAMESPACE" ]; then
-	exec "$AGENT_INFRA_FORMAL_NODE" "$AGENT_INFRA_FORMAL_LAUNCHER" "$@"
+	"$AGENT_INFRA_FORMAL_NODE" "$AGENT_INFRA_FORMAL_LAUNCHER" "$@"
+	status=$?
+	if [ -f "$AGENT_INFRA_FORMAL_MANIFEST.signal" ]; then
+		IFS= read -r signal < "$AGENT_INFRA_FORMAL_MANIFEST.signal"
+		kill -s "$signal" "$$"
+	fi
+	exit "$status"
 fi
 exec "$AGENT_INFRA_FORMAL_HELM" "$@"
 `, { mode: 0o700 });
