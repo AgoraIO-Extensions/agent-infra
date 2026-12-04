@@ -257,7 +257,9 @@ function blockerFinding(record, context, now) {
 		[...states, ...(expired.length ? [`expired:${record.claimedAt}`] : [])]
 			.sort()
 			.join(",");
-	if (record.kind === "pr") {
+	// Only `pr-<number>` names a PR in this repository; other PR blockers (for
+	// example in the private deployment repository) are handled like global ones.
+	if (record.kind === "pr" && /^pr-\d+$/.test(key)) {
 		const result = context.pullDiagnosis(Number(key.slice(3)));
 		if (result.state && result.state !== "OPEN")
 			return { resolve: `巡检：PR 已 ${result.state}` };
