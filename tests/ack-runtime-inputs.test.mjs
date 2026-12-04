@@ -4851,6 +4851,8 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 test("product publication binds the Codex SDK receipt to the rendered and live ACS placement", async (t) => {
 	const namespace = "ack-community-m1-4405";
 	const f = await fixture(t, 1, false, namespace);
+	f.capacity.storageSize = "20Gi";
+	f.capacity.storageClassName = "disk";
 	const entry = { ...f.templates[0], transport: "paseo-sdk-pod" };
 	const loadJson = async (file) => JSON.parse(await readFile(file));
 	const expectations = await loadJson(f.files.templates);
@@ -5029,6 +5031,8 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 			observedContainerResources: undefined,
 			observedResources: f.capacity.resources,
 			computeInstanceId: "eci-sample",
+			storageSize: f.capacity.storageSize,
+			storageClassName: f.capacity.storageClassName,
 			resourceConfigurationHash: eciHash,
 		},
 		target: { namespace },
@@ -5049,6 +5053,19 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 		],
 	};
 	await f.save(f.files.capacity, mixedCapacity);
+	const beforeWrongStorage = f.mutations.length;
+	for (const drift of [
+		{ storageSize: "30Gi" },
+		{ storageClassName: "other-disk" },
+	]) {
+		await f.save(native.receiptFile, { ...native.receipt, ...drift });
+		await assert.rejects(
+			publish(),
+			(error) => error.receipt?.mutationStatus === "not-applied",
+		);
+		assert.equal(f.mutations.length, beforeWrongStorage);
+	}
+	await f.save(native.receiptFile, native.receipt);
 	await publish();
 	const mixedProfiles = JSON.parse(
 		Buffer.from(worker()["capacity.json"], "base64"),
@@ -5065,6 +5082,7 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 	);
 	const check = (
 		nativeBinding = { driver: "codex", protocol: "openai-responses-v1" },
+		policyOverride = {},
 	) =>
 		checkWorkloadCapacity(
 			f.files.capacity,
@@ -5073,6 +5091,7 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 			source,
 			(secretRef) => ({
 				...mixedCapacity,
+				...policyOverride,
 				templateModelBindings: [
 					{ ...entry, driver: "codex", protocol: "openai-responses-v1" },
 					{
@@ -5087,6 +5106,15 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 			}),
 		);
 	assert.equal((await check()).retainedImageCount, 1);
+	const adoptedCapacity = await loadJson(f.files.capacity);
+	for (const [drift, code] of [
+		[{ storageSize: "30Gi" }, /CAPACITY_STORAGE_SIZE_DRIFT/u],
+		[{ storageClassName: "other-disk" }, /CAPACITY_STORAGE_CLASS_DRIFT/u],
+	]) {
+		await f.save(f.files.capacity, { ...adoptedCapacity, ...drift });
+		await assert.rejects(check(undefined, drift), code);
+	}
+	await f.save(f.files.capacity, adoptedCapacity);
 	for (const binding of [
 		{},
 		{ driver: "claude", protocol: "openai-responses-v1" },

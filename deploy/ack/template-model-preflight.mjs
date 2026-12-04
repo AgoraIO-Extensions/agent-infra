@@ -2,9 +2,9 @@
 
 import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { targetReference } from "../release/image-mirror.ts";
-import { privateBytes } from "./private-input.ts";
+import { hashRuntimeInputsSecret, privateBytes, runtimeInputsHashAnnotation } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
-import { codexAcsPlacementV1, singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
+import { codexAcsPlacementV1, eciPlacementFieldsV1, singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
 import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -324,14 +324,41 @@ export function selectDeployedTemplatePreflightPolicy({ templateId, imageDigest,
 	};
 }
 
+const workerPreflightPolicyFields = [
+	"resourceProfileRef", "resources", "sessionRuntimePlacement", "codexSessionExecutor",
+	"workspaceSnapshotEgress", "storageSize", "storageClassName", "modelEgress", "dnsEgress",
+	"allowedPodTopologyLabelValues",
+];
+
+/** Project the resource and network fields shared with a protected preflight candidate. */
+export function projectTemplatePreflightWorkerPolicy(policy) {
+	return Object.fromEntries(workerPreflightPolicyFields.map(key => [key, policy[key]]));
+}
+
 /** Build and validate the job with exactly the resource tuple used for capacity lookup. */
-export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBinding, workerBindings }) {
+export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBinding, workerBindings, trustedPolicy }) {
 	assert(job.transport === undefined && job.companionCpuLimitPercent === undefined &&
 		job.retainedNativeEci === undefined && matchesTemplateDriverProtocol(job), "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	const jobPolicy = projectTemplatePreflightWorkerPolicy({ ...job, resources: controlResources(job) });
+	let policy = jobPolicy;
+	if (compute) {
+		assert(trustedPolicy, "PREFLIGHT_RESOURCE_POLICY_DRIFT");
+		policy = projectTemplatePreflightWorkerPolicy(trustedPolicy);
+		assert(workloadControlResourcesEqualV1(jobPolicy.resources, policy.resources) &&
+			resourceQuantityEqualsV1(jobPolicy.storageSize, policy.storageSize) &&
+			jobPolicy.storageClassName === policy.storageClassName, "PREFLIGHT_RESOURCE_POLICY_DRIFT");
+		for (const field of workerPreflightPolicyFields.filter(key =>
+			key !== "resources" && key !== "storageSize" && key !== "storageClassName"))
+			assert.deepEqual(jobPolicy[field], policy[field], "PREFLIGHT_RESOURCE_POLICY_DRIFT");
+		assert.deepEqual(job.placement, eciPlacementFieldsV1("amd64"), "PREFLIGHT_RESOURCE_POLICY_DRIFT");
+		assert(job.expectedNodePrefix === undefined || job.expectedNodePrefix === "virtual-kubelet-",
+			"PREFLIGHT_RESOURCE_POLICY_DRIFT");
+	}
 	const { fields, resourceConfigurationHash } = selectDeployedTemplatePreflightPolicy({
-		templateId: job.templateId, imageDigest: job.imageDigest, compute, releaseBinding, workerBindings,
-		policy: { ...job, resources: controlResources(job) },
+		templateId: job.templateId, imageDigest: job.imageDigest, compute, releaseBinding, workerBindings, policy,
 	});
+	assert.equal(workloadResourceConfigurationHashV1({ ...jobPolicy, sessionRuntimePlacement: fields.sessionRuntimePlacement }),
+		resourceConfigurationHash, "PREFLIGHT_RESOURCE_POLICY_DRIFT");
 	const { sessionRuntimePlacement: _defaultPlacement, ...base } = job;
 	const selected = { ...base, ...fields };
 	if (compute && !fields.retainedNativeEci) assertAcsTemplatePreflightJob(selected, compute.session);
@@ -386,25 +413,76 @@ function readMountedPreflightInput(job, component, project) {
 			!env[0].valueFrom, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
 		const url = component === "api" ? env[0].value : new URL("./configuration.mjs", env[0].value).href;
 		const path = fileURLToPath(url);
-		assert(container.volumeMounts?.some(mount => mount.readOnly &&
+		const mounts = container.volumeMounts?.filter(mount => mount.readOnly &&
 			((mount.mountPath === path && mount.subPath === "configuration.mjs") ||
-				(!mount.subPath && path === `${mount.mountPath}/configuration.mjs`)) &&
-			pod.spec.volumes?.some(volume => volume.name === mount.name && volume.secret?.secretName)),
+				(!mount.subPath && path === `${mount.mountPath}/configuration.mjs`))) ?? [];
+		const volume = pod.spec.volumes?.find(entry => entry.name === mounts[0]?.name);
+		const secretName = volume?.secret?.secretName;
+		assert(mounts.length === 1 && secretName && !volume.secret.items, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const secret = kubectl("get", "secret", secretName, "--show-managed-fields=true", "-o", "json");
+		assertMountedPreflightRevision(job, deployment, replica, pod, secret, secretName);
+		const mountedKeys = mounts[0].subPath ? ["configuration.mjs"] : Object.keys(secret.data);
+		assert(mountedKeys.every(key => /^[-._a-zA-Z0-9]+$/.test(key) && ![".", ".."].includes(key)),
 			"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
-		const result = kubectl("exec", pod.metadata.name, "-c", name, "--",
-			"node", "--input-type=module", "-e", `const { ${project.exportName}: input } = await import(${JSON.stringify(url)});
-			console.log(JSON.stringify(${project.expression})); process.exit(0);`);
+		const mountedHashes = Object.fromEntries(mountedKeys.map(key => [
+			key, createHash("sha256").update(Buffer.from(secret.data[key], "base64")).digest("hex"),
+		]));
+		const expectedHash = mountedHashes["configuration.mjs"];
+		const proof = kubectl("exec", pod.metadata.name, "-c", name, "--",
+			"node", "--input-type=module", "-e", `import { readFileSync } from "node:fs";
+			import { createHash } from "node:crypto";
+			const url = new URL(${JSON.stringify(url)});
+			const fileHash = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+			const matches = () => Object.entries(${JSON.stringify(mountedHashes)}).every(([key, hash]) =>
+				fileHash(new URL(key, url)) === hash);
+			if (!matches()) process.exit(1);
+			const { ${project.exportName}: input } = await import(url.href);
+			const result = ${project.expression};
+			const configurationHash = fileHash(url);
+			if (!matches()) process.exit(1);
+			console.log(JSON.stringify({ configurationHash, input: result })); process.exit(0);`);
 		const current = kubectl("get", "pod", pod.metadata.name, "-o", "json");
-		assert(current.metadata.uid === pod.metadata.uid && !current.metadata.deletionTimestamp &&
-			current.metadata.resourceVersion === pod.metadata.resourceVersion, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const currentSecret = kubectl("get", "secret", secretName, "-o", "json");
+		assert(proof.configurationHash === expectedHash && current.metadata.uid === pod.metadata.uid &&
+			!current.metadata.deletionTimestamp && current.metadata.resourceVersion === pod.metadata.resourceVersion &&
+			currentSecret.metadata.uid === secret.metadata.uid && !currentSecret.metadata.deletionTimestamp &&
+			currentSecret.metadata.resourceVersion === secret.metadata.resourceVersion, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const result = proof.input;
 		return component === "api" ? result : {
 			...result, compute: codexAcsPlacementV1({ metadata: pod.metadata, spec: { template: { spec: pod.spec } } }, job.namespace),
 		};
 	});
+	const currentDeployment = kubectl("get", "deployment", `agent-infra-${component}`, "-o", "json");
+	assert(currentDeployment.metadata.uid === deployment.metadata.uid && !currentDeployment.metadata.deletionTimestamp &&
+		currentDeployment.metadata.resourceVersion === deployment.metadata.resourceVersion, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
 	if (component === "worker")
 		assert.deepEqual(inputs[0].compute, codexAcsPlacementV1(deployment, job.namespace), "PREFLIGHT_ACS_JOB_INVALID");
 	for (const input of inputs) assert.deepEqual(input, inputs[0], "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
 	return inputs[0];
+}
+
+function assertMountedPreflightRevision(job, deployment, replica, pod, secret, secretName) {
+	const start = Date.parse(pod.status?.startTime);
+	const creation = Date.parse(secret.metadata?.creationTimestamp);
+	assert(secret.metadata?.name === secretName && secret.metadata.namespace === job.namespace &&
+		secret.metadata.uid && secret.metadata.resourceVersion && !secret.metadata.deletionTimestamp &&
+		secret.type === "Opaque" && typeof secret.data?.["configuration.mjs"] === "string" &&
+		Number.isFinite(start) && Number.isFinite(creation) && start >= creation,
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+
+	if (secret.immutable === true) {
+		// Helm's immutable configuration Secret name is derived from the file map.
+		const files = Object.keys(secret.data).sort().map(key => [key, secret.data[key]]);
+		const suffix = createHash("sha256").update(JSON.stringify(Object.fromEntries(files))).digest("hex").slice(0, 10);
+		if (secretName.endsWith(`-${suffix}`)) return;
+	}
+	const revision = hashRuntimeInputsSecret(secret.data);
+	const updates = secret.metadata.managedFields?.map(field => Date.parse(field.time)) ?? [];
+	assert(secret.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === job.validationContext.installationId &&
+		updates.length > 0 && start > Math.max(creation, ...updates) &&
+		[deployment.spec.template.metadata, replica.spec?.template?.metadata, pod.metadata]
+			.every(metadata => metadata?.annotations?.[runtimeInputsHashAnnotation] === revision),
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
 }
 
 async function runRetainedNativePreflight(job) {
@@ -425,18 +503,15 @@ async function runRetainedNativePreflight(job) {
 		exportName: "workloadInput",
 		expression: `{
 			workerBindings: input.templateModelBindings.filter(binding => binding.templateId === "codex"),
-			policy: { resourceProfileRef: input.policy.resourceProfileRef, resources: input.policy.resources,
-				codexSessionExecutor: input.policy.codexSessionExecutor, workspaceSnapshotEgress: input.policy.workspaceSnapshotEgress,
+			policy: { ...Object.fromEntries(${JSON.stringify(workerPreflightPolicyFields)}.map(key => [key, input.policy[key]])),
 				sessionRuntimePlacement: JSON.parse(process.env.AGENT_INFRA_SESSION_RUNTIME_PLACEMENT ?? "null") ?? undefined }
 		}`,
 	});
-	const deployment = { compute, releaseBinding: api[0].modelBinding, workerBindings };
-	const selected = selectDeployedTemplatePreflightPolicy({ ...deployment, templateId: job.templateId, imageDigest: job.imageDigest, policy });
-	assert(selected.fields.retainedNativeEci === true, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	const prepared = prepareDeployedTemplatePreflightJob({
-		...deployment, job: { ...job, sessionRuntimePlacement: policy.sessionRuntimePlacement },
+		compute, releaseBinding: api[0].modelBinding, workerBindings,
+		job: { ...job, sessionRuntimePlacement: policy.sessionRuntimePlacement }, trustedPolicy: policy,
 	});
-	assert.equal(prepared.resourceConfigurationHash, selected.resourceConfigurationHash, "PREFLIGHT_RESOURCE_POLICY_DRIFT");
+	assert(prepared.job.retainedNativeEci === true, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	await runTemplatePreflight(prepared.job, false);
 	return templatePreflightPassed(prepared.job);
 }

@@ -3391,10 +3391,15 @@ test("deployed preflight constructs ACS SDK and original ECI Native jobs from tr
 			compute,
 			releaseBinding: sdk,
 			workerBindings: [sdk, native],
+			trustedPolicy: preflight.projectTemplatePreflightWorkerPolicy(job),
 			...overrides,
 		});
 	};
 	const mixed = { agent: "eci", session: "acs" };
+	assert.throws(
+		() => make(mixed, native, { trustedPolicy: undefined }),
+		/PREFLIGHT_RESOURCE_POLICY_DRIFT/,
+	);
 	for (const change of [
 		{ driver: "claude" },
 		{ protocol: "anthropic-messages-v1" },
@@ -3580,6 +3585,13 @@ test("standalone retained preflight binds the installed API release and Worker t
 	const outputDirectory = join(dir, "output");
 	const job = {
 		...executorJob,
+		resources: {
+			...executorJob.resources,
+			requests: {
+				...executorJob.resources.requests,
+				"ephemeral-storage": "1Gi",
+			},
+		},
 		codexSessionExecutor: undefined,
 		validationContext: target,
 		outputDirectory,
@@ -3587,14 +3599,30 @@ test("standalone retained preflight binds the installed API release and Worker t
 	};
 	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
 	await writeFile(grantPrivateKeyFile, "synthetic", { mode: 0o644 });
+	const revision = "agent-infra.agora.io/runtime-inputs-hash";
+	const data = {
+		"configuration.mjs": Buffer.from("synthetic configuration").toString(
+			"base64",
+		),
+	};
+	const adoptedRevision = createHash("sha256")
+		.update(JSON.stringify(Object.entries(data)))
+		.digest("hex");
+	const configurationHash = createHash("sha256")
+		.update(Buffer.from(data["configuration.mjs"], "base64"))
+		.digest("hex");
 	const pods = Object.fromEntries(
 		["api", "worker"].map((component) => {
 			const api = component === "api";
 			const mounts = [
 				{
 					name: "config",
-					mountPath: "/app/dist/configuration.mjs",
-					subPath: "configuration.mjs",
+					...(api
+						? { mountPath: "/app/dist" }
+						: {
+								mountPath: "/app/dist/configuration.mjs",
+								subPath: "configuration.mjs",
+							}),
 					readOnly: true,
 				},
 			];
@@ -3631,11 +3659,15 @@ test("standalone retained preflight binds the installed API release and Worker t
 						uid: name,
 						namespace: job.namespace,
 						resourceVersion: "1",
+						annotations: { [revision]: adoptedRevision },
 						ownerReferences: [
 							{ kind: "ReplicaSet", controller: true, name, uid: `${name}-rs` },
 						],
 					},
-					status: { containerStatuses: [{ name, ready: true }] },
+					status: {
+						startTime: "2026-01-02T00:00:00Z",
+						containerStatuses: [{ name, ready: true }],
+					},
 					spec: {
 						containers: [{ name, env, volumeMounts: mounts }],
 						volumes: [{ name: "config", secret: { secretName: name } }],
@@ -3652,23 +3684,29 @@ const args = process.argv.slice(6);
 const requestTimeout = args[0] === "--request-timeout=15s";
 if (requestTimeout) args.shift();
 const [operation, kind, name, selector] = args;
-const component = (operation === "exec" ? kind : name ?? kind).endsWith("worker") ? "worker" : "api";
+const component = (operation === "exec" ? kind : name ?? kind).includes("worker") ? "worker" : "api";
 const pod = state.pods[component];
 let value;
 if (operation === "exec") {
 	const separator = args.indexOf("--");
 	if (!requestTimeout || separator < 0 || args.slice(separator + 1).some(arg => arg.startsWith("--request-timeout"))) process.exit(92);
-	value = component === "api" ? state.api : state.worker;
+	value = { configurationHash: state.staleProjection && component === "api" ? state.updatedHash : state.configurationHash,
+		input: component === "api" ? state.api : state.worker };
 } else if (operation === "get") {
 	if (kind === "namespace") value = { metadata: name === "kube-system" ? { uid: state.target.clusterUid } : {
 		name, uid: state.target.namespaceUid, labels: { "agent-infra.agora.io/bootstrap-id": state.target.installationId },
 	} };
-	else if (kind === "deployment") value = { metadata: { uid: component, generation: 1 }, status: {
+	else if (kind === "deployment") value = { metadata: { uid: component, generation: 1, resourceVersion: "1" }, status: {
 		observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1,
-	}, spec: { template: { spec: pod.spec } } };
+	}, spec: { template: { metadata: { annotations: pod.metadata.annotations }, spec: pod.spec } } };
 	else if (kind === "pods") value = { items: [state.pods[selector.endsWith("worker") ? "worker" : "api"]] };
 	else if (kind === "replicaset") value = { metadata: { uid: pod.metadata.uid + "-rs",
-		ownerReferences: [{ kind: "Deployment", controller: true, uid: component }] } };
+		ownerReferences: [{ kind: "Deployment", controller: true, uid: component }] },
+		spec: { template: { metadata: { annotations: pod.metadata.annotations } } } };
+	else if (kind === "secret") value = { metadata: { name, uid: name + "-secret", resourceVersion: "1", namespace: pod.metadata.namespace,
+		creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{ time: "2026-01-01T00:00:00Z" }],
+		labels: { "agent-infra.agora.io/bootstrap-id": state.target.installationId } },
+		immutable: state.immutable, type: "Opaque", data: state.staleProjection && component === "api" ? { "configuration.mjs": "bmV3" } : state.data };
 	else if (kind === "pod") value = pod;
 }
 if (!value) process.exit(91);
@@ -3676,29 +3714,58 @@ console.log(JSON.stringify(value));`,
 		{ mode: 0o700 },
 	);
 
-	const run = (release, workerBindings) =>
-		spawnSync(process.execPath, [script, path, "--retained-native-eci"], {
-			encoding: "utf8",
-			env: {
-				...process.env,
-				PATH: dir,
-				MOCK_INPUTS: JSON.stringify({
-					target,
-					pods,
-					api: [
-						{
-							imageDigest: release.imageDigest,
-							modelBinding: release,
-							validationContext: target,
+	const run = (
+		release,
+		workerBindings,
+		{ staleProjection = false, policyOverride = {}, immutable = false } = {},
+	) => {
+		const mountedPods = structuredClone(pods);
+		if (immutable) {
+			const suffix = createHash("sha256")
+				.update(JSON.stringify(data))
+				.digest("hex")
+				.slice(0, 10);
+			for (const pod of Object.values(mountedPods)) {
+				pod.spec.volumes[0].secret.secretName += `-${suffix}`;
+				delete pod.metadata.annotations;
+			}
+		}
+		return spawnSync(
+			process.execPath,
+			[script, path, "--retained-native-eci"],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: dir,
+					MOCK_INPUTS: JSON.stringify({
+						target,
+						pods: mountedPods,
+						data,
+						configurationHash,
+						updatedHash: createHash("sha256").update("new").digest("hex"),
+						staleProjection,
+						immutable,
+						api: [
+							{
+								imageDigest: release.imageDigest,
+								modelBinding: release,
+								validationContext: target,
+							},
+						],
+						worker: {
+							workerBindings,
+							policy: {
+								...job,
+								sessionRuntimePlacement: placement,
+								...policyOverride,
+							},
 						},
-					],
-					worker: {
-						workerBindings,
-						policy: { ...job, sessionRuntimePlacement: placement },
-					},
-				}),
+					}),
+				},
 			},
-		});
+		);
+	};
 	for (const [release, bindings, expected] of [
 		[sdk, [sdk], "PREFLIGHT_TEMPLATE_BINDING_INVALID"],
 		[
@@ -3712,5 +3779,28 @@ console.log(JSON.stringify(value));`,
 		const result = run(release, bindings);
 		assert.equal(result.status, 1);
 		assert.equal(result.stderr, `${expected}\n`);
+	}
+	assert.equal(
+		run(sdk, [sdk, native], { immutable: true }).stderr,
+		"GRANT_KEY_FILE_INVALID\n",
+	);
+	assert.equal(
+		run(sdk, [sdk, native], { staleProjection: true }).stderr,
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE\n",
+	);
+	for (const policyOverride of [
+		{
+			resources: {
+				...job.resources,
+				requests: { ...job.resources.requests, "ephemeral-storage": "2Gi" },
+			},
+		},
+		{ storageSize: "2Gi" },
+		{ storageClassName: "other-disk" },
+	]) {
+		assert.equal(
+			run(sdk, [sdk, native], { policyOverride }).stderr,
+			"PREFLIGHT_RESOURCE_POLICY_DRIFT\n",
+		);
 	}
 });

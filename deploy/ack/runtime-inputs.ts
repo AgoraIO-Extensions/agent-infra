@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "./bootstrap-inputs.ts";
 import { codexAcsPlacementV1, renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
-import { privateBytes, privateJson } from "./private-input.ts";
+import { hashRuntimeInputsSecret, privateBytes, privateJson, runtimeInputsHashAnnotation as revisionAnnotation } from "./private-input.ts";
 import { assertTemplateCapacityReceipt, readSingleAgentTemplateValidationInput, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
 import { readSingleAgentSessionCompute, runSingleAgentTemplatePreflight } from "./template-model-preflight.mjs";
 import { adoptTemplateValidationV2, parseAdoptedTemplateValidationV2, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
@@ -71,7 +71,6 @@ class RuntimeInputPublicationError extends Error {
 	}
 }
 const ownerLabel = "agent-infra.agora.io/bootstrap-id";
-const revisionAnnotation = "agent-infra.agora.io/runtime-inputs-hash";
 const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value: unknown) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
 
@@ -719,7 +718,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 				const current = read("deployment", consumer.name);
 				// Check the completed published generation before any independent login refresh.
 				const data = readSecrets.find((secret) => secret.desired.metadata.name === consumer.secretName)!.current.data;
-				const revision = hash(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b))));
+				const revision = hashRuntimeInputsSecret(data);
 				return current.kind === "Deployment" && current.metadata?.name === consumer.name && current.metadata.namespace === namespace &&
 					current.metadata.uid && current.metadata.resourceVersion && configurationSecret(current, consumer.component) === consumer.secretName &&
 					consumerRolledOut(current, revision, consumer.replicas);
@@ -790,7 +789,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 			configurationSecret(current, entry.component) === entry.secretName, "RUNTIME_INPUT_CONSUMER_DRIFT");
 		assert((current.spec?.replicas ?? 1) === entry.replicas, "RUNTIME_INPUT_REPLICA_DRIFT");
 		const data = secrets.find((s) => s.desired.metadata.name === entry.secretName)!.desired.data;
-		const revision = hash(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b))));
+		const revision = hashRuntimeInputsSecret(data);
 		return { ...entry, current, observed: current, revision, changed: current.spec.template.metadata?.annotations?.[revisionAnnotation] !== revision };
 	});
 	const assertPublishedSecrets = () => {
@@ -951,7 +950,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		name: secret.current.metadata.name as string, uid: secret.current.metadata.uid as string, resourceVersion: secret.current.metadata.resourceVersion as string,
 		components: consumers.filter((c) => c.secretName === secret.current.metadata.name).map((c) => c.component),
 		changedKeys: Object.keys(secret.desired.data).filter((key) => secret.current.data[key] !== secret.desired.data[key]).sort(),
-		revision: hash(JSON.stringify(Object.entries(secret.desired.data).sort(([a], [b]) => a.localeCompare(b)))),
+		revision: hashRuntimeInputsSecret(secret.desired.data),
 		data: secret.desired.data as Record<string, string>,
 	})) : undefined;
 	if (successors) assert(successors.every((s) => Object.keys(secrets.find((x) => x.current.metadata.name === s.name)!.current.data).sort().join() === Object.keys(s.data).sort().join()), "RUNTIME_INPUT_SECRET_DRIFT");

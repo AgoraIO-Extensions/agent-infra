@@ -10,6 +10,7 @@ import {
 	sessionSandboxResourceCostsV1,
 	openCodeCompanionResourceProfileRefV1,
 	parseWorkloadExecutionCapacityV1,
+	resourceQuantityEqualsV1,
 	validateCodexSessionExecutorResourcePolicyV1,
 	validateWorkloadControlResourcesV1,
 	workloadControlResourcesEqualV1,
@@ -90,6 +91,11 @@ if (policy.sessionRuntimePlacement) {
 		assert(value.sourceCommit === policy.sourceSha && value.sessionRuntimePlacement === undefined &&
 			/^eci-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
 		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
+	}
+	if (policy.retainedNativeEci === true || policy.validateRetainedNativeStorage === true) {
+		assert(resourceQuantityEqualsV1(value.storageSize, policy.storageSize), "CAPACITY_STORAGE_SIZE_DRIFT");
+		assert(typeof policy.storageClassName === "string" && policy.storageClassName &&
+			value.storageClassName === policy.storageClassName, "CAPACITY_STORAGE_CLASS_DRIFT");
 	}
 	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
 	if (transport === "paseo-sdk-pod") {
@@ -188,11 +194,14 @@ export function parseRetainedTemplateMeasurements(value: unknown, templates: any
 /** Retained Native measurements in an ACS Session rollout still prove the ECI tuple. */
 export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemplateMeasurement[], templates: any[], policy: any) {
 	const policies = new Map<string, typeof policy>();
-	if (policy.sessionRuntimePlacement === undefined) return policies;
 	const current = templates.find(template => template.templateId === "codex");
 	for (const binding of retained) {
-		if (isRetainedNativeCodexBinding(binding, current) && policy.codexSessionExecutor === undefined)
+		if (binding.templateId !== "codex" || binding.transport !== undefined || policy.codexSessionExecutor !== undefined)
+			continue;
+		if (policy.sessionRuntimePlacement && isRetainedNativeCodexBinding(binding, current))
 			policies.set(binding.imageDigest, { ...policy, sessionRuntimePlacement: undefined, retainedNativeEci: true });
+		else if (!policy.sessionRuntimePlacement && policy.storageSize !== undefined && policy.storageClassName !== undefined)
+			policies.set(binding.imageDigest, { ...policy, validateRetainedNativeStorage: true });
 	}
 	return policies;
 }
