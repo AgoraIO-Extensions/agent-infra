@@ -344,7 +344,6 @@ export async function prepareBootstrapInputs(config: any, rendered: string, moun
 		});
 	}
 	for (const required of dependencies) {
-		if (required.namespace !== config.namespace) continue;
 		if (mountedConfigurations && (required.kind !== "Secret" || !mountedConfigurations.has(required.name))) continue;
 		const supplied = objects.find(
 			(object) =>
