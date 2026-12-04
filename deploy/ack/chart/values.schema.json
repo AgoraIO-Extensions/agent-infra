@@ -60,6 +60,7 @@
         "key": {"type": "string", "maxLength": 253, "pattern": "^[A-Za-z0-9._-]+$"}
       }
     },
+    "isolatedPublicationAdminId": {"type": ["string", "null"], "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"},
     "publicationAdminIngress": {
       "description": "Optional human approval on the existing Web origin, restricted to a trusted source network.",
       "type": ["object", "null"], "additionalProperties": false, "required": ["publicationIds", "sourceNetwork"],

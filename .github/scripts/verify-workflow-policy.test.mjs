@@ -95,7 +95,7 @@ test("publishes repository validation through the CI workflow and check", async 
 test("requires safe machine-parseable run names for every workflow", async () => {
   const workflows = await actualWorkflows();
   assert.ok(Object.hasOwn(workflows, "deploy-preview.yml"));
-  assert.equal(Object.keys(workflows).length, 22);
+  assert.equal(Object.keys(workflows).length, 23);
   assert.ok(
     Object.values(workflows).every(
       (workflow) =>
@@ -726,7 +726,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the protected production, preview and isolated maintenance jobs") ||
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only protected production, preview, isolated maintenance and isolated publication assembly jobs") ||
       error.includes("only the deploy-production plan and apply jobs may use the production Environment")), name);
   }
 });
