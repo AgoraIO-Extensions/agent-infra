@@ -55,7 +55,10 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (namespacePhase !== "ready") {
 			const prepared = /^[a-f0-9]{40}$/u.test(current.annotations?.[`agent-infra.agora.io/${slot}-prepared-source`] ?? "") &&
 				!current.annotations?.[`agent-infra.agora.io/${slot}-bootstrap-attempt`];
-			return { slot, state: "incomplete", ...(namespacePhase === "initializing" && prepared ? { namespacePrepared: true } : {}) };
+			return { slot, state: "incomplete", ...(namespacePhase === "initializing" && prepared ? {
+				namespacePrepared: true,
+				...(current.annotations?.[`agent-infra.agora.io/${slot}-previous-uid`] ? { replacementPrepared: true } : {}),
+			} : {}) };
 		}
 		function namespaceTransition(): "terminating" | "empty" | "incomplete" | undefined {
 			const live = readNamespace();

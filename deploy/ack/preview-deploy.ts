@@ -9,13 +9,15 @@ import { assertSourceOnMain } from "../release/image-mirror.ts";
 import { previewArtifactReader } from "../release/preview-artifact.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
-import { bootstrapPreviewInstallation, preparePreviewNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
+import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -189,7 +191,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" | "namespace-prepared"; namespace?: string; namespaceUid?: string } = {
+	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" | "namespace-prepared" | "replacement-prepared"; namespace?: string; namespaceUid?: string } = {
 		slot: inputs.slot, command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -219,20 +221,79 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets", inputs.slot, "material/relay-key"),
 			AGENT_INFRA_PREVIEW_LOG_FILE: log,
 		};
-		const network = inputs.command === "deploy" ? networkPolicyEnvironment(laneRoot, inputs.slot) : undefined;
+		let network = inputs.command === "deploy" && !inputs.replace ? networkPolicyEnvironment(laneRoot, inputs.slot) : undefined;
 		Object.assign(env, network);
-		const assertEvidenceCurrent = (allowTerminating = false) => {
-			if (!network || inputs.command !== "deploy") return;
+		const record = previewReplacementRecord(inputs.slot, kube);
+		const writer = previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT);
+		const readNamespace = () => {
 			const live = kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]);
-			const metadata = live ? JSON.parse(live).metadata : undefined;
-			const preparedSource = metadata?.annotations?.[`agent-infra.agora.io/${inputs.slot}-prepared-source`];
-			if (inputs.slot === "p1" && !preparedSource) return;
-			assert(metadata?.name === namespace && metadata.labels?.["agent-infra.agora.io/environment"] === inputs.slot &&
-				(allowTerminating || !metadata.deletionTimestamp) && (!preparedSource || metadata.labels["agent-infra.agora.io/preview-status"] !== "initializing" ||
-					preparedSource === inputs.sourceSha), "PREVIEW_NAMESPACE_PREPARE_INVALID");
-			verifyPreviewEvidenceNamespace(network.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, inputs.slot, lane.cluster.kubeSystemUid, metadata.uid);
+			return live ? JSON.parse(live).metadata : undefined;
 		};
-		if (inputs.command === "deploy") assertEvidenceCurrent(inputs.replace);
+		const annotation = (name: string) => `agent-infra.agora.io/${inputs.slot}-${name}`;
+		const checkEvidence = (uid: string | undefined) => {
+			assert(network, "PREVIEW_NETWORKPOLICY_INPUT_INVALID");
+			verifyPreviewEvidenceNamespace(network.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, inputs.slot, lane.cluster.kubeSystemUid, uid);
+		};
+		const prepareReplacement = (claim: PreviewReplacement) => {
+			assert(inputs.command === "deploy" && inputs.replace && claim.runId === writer.runId && claim.sourceSha === inputs.sourceSha &&
+				claim.branchSha256 === branchHash(inputs.branch), "PREVIEW_REPLACE_TARGET_CHANGED");
+			const prepared = prepareReplacementNamespace(slot, env, kube, claim, inputs.branch);
+			record.bindSuccessor(claim, prepared.namespaceUid);
+			Object.assign(result, prepared, { passed: true });
+		};
+		let resumePreparation: PreviewReplacement | undefined;
+		let continuedUid: string | undefined;
+		const assertEvidenceCurrent = () => {
+			if (!network || inputs.command !== "deploy") return;
+			const metadata = readNamespace();
+			const preparedSource = metadata?.annotations?.[annotation("prepared-source")];
+			if (inputs.slot === "p1" && !preparedSource && !continuedUid) return;
+			assert(metadata?.name === namespace && metadata.labels?.["agent-infra.agora.io/environment"] === inputs.slot &&
+				!metadata.deletionTimestamp, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+			if (preparedSource && metadata.labels["agent-infra.agora.io/preview-status"] === "initializing") {
+				const branchMatches = metadata.annotations[annotation("created-branch-sha256")] === branchHash(inputs.branch);
+				assert(inputs.replace && !branchMatches || (preparedSource === inputs.sourceSha && branchMatches), "PREVIEW_NAMESPACE_PREPARE_INVALID");
+			}
+			assert(!continuedUid || metadata.uid === continuedUid, "PREVIEW_REPLACE_TARGET_CHANGED");
+			checkEvidence(metadata.uid);
+		};
+		function bindContinuation(live: ReturnType<typeof readNamespace>, claimed: PreviewReplacement | undefined) {
+			if (inputs.command !== "deploy" || !live?.annotations?.[annotation("previous-uid")] ||
+				!live.annotations[annotation("prepared-source")] ||
+				(inputs.replace && live.annotations[annotation("created-branch-sha256")] !== branchHash(inputs.branch))) return;
+			const [creatorRun, creatorAttempt] = (live.annotations[annotation("created-attempt")] ?? "").split("/");
+			const creator = previewRun(creatorRun, creatorAttempt);
+			assert(!inputs.replace && claimed && claimed.newUid === live.uid && claimed.oldUid === live.annotations[annotation("previous-uid")] && claimed.runId === creator.runId &&
+				claimed.sourceSha === inputs.sourceSha && claimed.branchSha256 === branchHash(inputs.branch) &&
+				live.annotations[annotation("prepared-source")] === inputs.sourceSha &&
+				claimed.installationId === live.labels["agent-infra.agora.io/bootstrap-id"] &&
+				BigInt(writer.runId) > BigInt(creator.runId) && completedAttempt(creator.runId, creator.attempt, undefined, inputs.slot), "PREVIEW_REPLACE_TARGET_CHANGED");
+			continuedUid = live.uid;
+		}
+		if (inputs.command === "deploy") {
+			const live = readNamespace();
+			const predecessor = live?.annotations?.[annotation("previous-uid")];
+			const preparedSource = live?.annotations?.[annotation("prepared-source")];
+			assert(inputs.replace || !live?.annotations?.["agent-infra.agora.io/preview-replace-run"], "PREVIEW_REPLACE_TARGET_CHANGED");
+			// The backup claim survives the gap between deleting the old namespace and creating the replacement.
+			const claimed = inputs.replace || (predecessor && preparedSource) || (!live && inputs.slot === "p1") ? record.read() : undefined;
+			if (!live && !inputs.replace && claimed) {
+				assert(updateSlot("destroy-receipt", namespace, lane.release, { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: claimed.oldUid }) !== "yes",
+					"PREVIEW_REPLACE_TARGET_CHANGED");
+			}
+			if (inputs.replace && claimed?.oldUid === live?.uid && claimed) {
+				assert(claimed.runId === writer.runId && Number(claimed.attempt) <= Number(writer.attempt) && claimed.sourceSha === inputs.sourceSha &&
+					claimed.branchSha256 === branchHash(inputs.branch), "PREVIEW_REPLACE_TARGET_CHANGED");
+			}
+			if (inputs.replace && claimed?.runId === writer.runId && (!live || (live.uid !== claimed.oldUid && predecessor === claimed.oldUid))) {
+				assert(Number(claimed.attempt) <= Number(writer.attempt) && claimed.sourceSha === inputs.sourceSha &&
+					claimed.branchSha256 === branchHash(inputs.branch) && (!claimed.newUid || live?.uid === claimed.newUid), "PREVIEW_REPLACE_TARGET_CHANGED");
+				resumePreparation = claimed;
+			} else {
+				if (live?.labels?.["agent-infra.agora.io/preview-status"] === "initializing") bindContinuation(live, claimed);
+				assertEvidenceCurrent();
+			}
+		}
 		const destroy = (uid: string) => {
 			appendFileSync(fd, "destroy\n");
 			destroyPreviewInstallation(slot, uid, work, { ...env, CONFIRM_DESTROY: namespace + "/" + uid }, kube);
@@ -268,6 +329,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				assert(receipt.outcome.passed, "PREVIEW_ACCEPT_FAILED");
 			} else {
 				writeRelease(releaseFile, original.PREVIEW_RELEASE ?? "", inputs.branch, inputs.sourceSha, lane.images, inputs.slot);
+				if (resumePreparation) {
+					prepareReplacement(resumePreparation);
+					return;
+				}
 				const target = JSON.parse(readFileSync(releaseFile, "utf8"));
 				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
@@ -288,11 +353,36 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
+				if (before.state !== "deployed" && !continuedUid) {
+					const live = readNamespace();
+					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {
+						const ready = live.labels?.["agent-infra.agora.io/preview-status"] === "ready";
+						const rawMarker = ready ? kube(["get", "secret", "preview-slot-status", "-n", namespace, "--ignore-not-found", "-o", "json"]) : "";
+						const marker = rawMarker && JSON.parse(rawMarker);
+						const previous = marker && Buffer.from(marker.data?.previousDeployment ?? "", "base64").toString("utf8");
+						if (!previous || Buffer.from(marker.data?.namespaceUid ?? "", "base64").toString("utf8") !== live.uid)
+							bindContinuation(live, record.read());
+					}
+				}
 				assertMaterialsCurrent?.();
-				assertEvidenceCurrent(inputs.replace);
-				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace,
-					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), uid => { assertMaterialsCurrent?.(); destroy(uid); },
-					(runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
+				assertEvidenceCurrent();
+				let replacement: PreviewReplacement | undefined;
+				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
+					assertMaterialsCurrent?.();
+					const installed = JSON.parse(readFileSync(join(laneRoot, ".secrets", inputs.slot, "material", "installation.json"), "utf8"));
+					assert(installed.namespaceUid === uid, "PREVIEW_REPLACE_TARGET_CHANGED");
+					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
+						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
+					destroy(uid);
+				}, (runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
+				if (replacement) {
+					prepareReplacement(replacement);
+					return;
+				}
+				// A same-branch request, even with replace selected, proceeds as a normal deployment.
+				network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+				Object.assign(env, network);
+				assertEvidenceCurrent();
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();

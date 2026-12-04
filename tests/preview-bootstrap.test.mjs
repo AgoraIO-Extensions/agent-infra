@@ -12,7 +12,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootstrapPreviewInstallation } from "../deploy/ack/preview-bootstrap.ts";
+import {
+	bootstrapPreviewInstallation,
+	prepareReplacementNamespace,
+} from "../deploy/ack/preview-bootstrap.ts";
+import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
 
 function fixture(t, id) {
 	const work = mkdtempSync(join(tmpdir(), "preview-bootstrap-"));
@@ -248,6 +252,9 @@ esac
 		installFile,
 		calls,
 		uid,
+		env,
+		kube,
+		slot: { laneRoot: work, kubeconfig: kubecfg, id },
 		main: () =>
 			bootstrapPreviewInstallation(
 				{ laneRoot: work, kubeconfig: kubecfg, id },
@@ -280,4 +287,122 @@ test("a production RoleBinding cannot be applied by a prepared p2 bootstrap", (t
 	writeFileSync(f.accessFile, JSON.stringify(access));
 	assert.throws(f.main, /PREVIEW_BOOTSTRAP_ACCESS_INVALID/);
 	assert.deepEqual(f.calls, []);
+});
+
+test("a completed replacement creates only its new empty namespace and recovers an acknowledged or lost create", (t) => {
+	const f = fixture(t, "p2");
+	const oldUid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+	const replacement = {
+		slot: "p2",
+		namespace: "agent-infra-preview-p2",
+		oldUid,
+		installationId: JSON.parse(readFileSync(f.installFile)).installationId,
+		branchSha256: createHash("sha256").update("main").digest("hex"),
+		sourceSha: "a".repeat(40),
+		runId: "19",
+		attempt: "1",
+	};
+	const mark = "agent-infra.agora.io/";
+	const data = {};
+	const backup = {
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name: "p2-certificate-backup",
+			namespace: "agent-infra-preview-control",
+			uid: oldUid,
+			resourceVersion: "5",
+			annotations: {
+				[mark + "certificate-backup"]: "p2",
+				[mark + "p2-destroy-uid"]: oldUid,
+				[mark + "p2-destroy-certificate"]: "never-issued",
+				[mark + "p2-destroy-certificate-sha256"]: createHash("sha256")
+					.update("")
+					.digest("hex"),
+			},
+		},
+		data,
+	};
+	const backupPath = join(f.slot.laneRoot, "replacement-backup.json");
+	writeFileSync(backupPath, JSON.stringify(backup));
+	const kubectl = join(f.slot.laneRoot, "kubectl");
+	writeFileSync(
+		kubectl,
+		`#!${process.execPath}\nconst fs=require('node:fs');const a=process.argv.slice(2);if(!a.includes('p2-certificate-backup')||!a.includes('get'))process.exit(1);process.stdout.write(fs.readFileSync(${JSON.stringify(backupPath)}));\n`,
+		{ mode: 0o700 },
+	);
+	const path = process.env.PATH;
+	process.env.PATH = f.env.PATH;
+	t.after(() => {
+		process.env.PATH = path;
+	});
+	const reserve = previewReplacementRecord("p2", (args, input) => {
+		if (args[0] === "get") {
+			assert(args.includes("p2-certificate-backup"));
+			assert(args.includes("agent-infra-preview-control"));
+			if (args.at(-1) === "json") return JSON.stringify(backup);
+			return [
+				"Secret",
+				"Opaque",
+				oldUid,
+				backup.metadata.resourceVersion,
+				"",
+				"p2",
+				backup.metadata.annotations[mark + "p2-replacement"] ?? "",
+			].join("|");
+		}
+		assert.deepEqual(args, ["replace", "-f", "-", "-o", "name"]);
+		const next = JSON.parse(input);
+		const annotation = next.metadata.annotations[mark + "p2-replacement"];
+		delete next.metadata.annotations[mark + "p2-replacement"];
+		const expected = structuredClone(backup);
+		delete expected.metadata.annotations[mark + "p2-replacement"];
+		assert.deepEqual(next, expected);
+		backup.metadata.annotations[mark + "p2-replacement"] = annotation;
+		backup.metadata.resourceVersion = String(
+			Number(backup.metadata.resourceVersion) + 1,
+		);
+		writeFileSync(backupPath, JSON.stringify(backup));
+		return "secret/p2-certificate-backup";
+	});
+	assert.deepEqual(reserve.reserve(replacement), replacement);
+	assert.deepEqual(
+		reserve.reserve({ ...replacement, attempt: "2" }),
+		replacement,
+	);
+	assert.throws(
+		() => reserve.reserve({ ...replacement, sourceSha: "c".repeat(40) }),
+		/PREVIEW_REPLACE_TARGET_CHANGED/,
+	);
+	assert.deepEqual(JSON.parse(readFileSync(backupPath)).data, data);
+	const create = (env = f.env) =>
+		prepareReplacementNamespace(f.slot, env, f.kube, replacement, "main");
+	assert.throws(
+		() =>
+			prepareReplacementNamespace(f.slot, f.env, f.kube, replacement, "other"),
+		/PREVIEW_REPLACE_TARGET_CHANGED/,
+	);
+	assert.deepEqual(f.calls, []);
+	const result = create();
+	assert.deepEqual(result, {
+		slot: "p2",
+		state: "replacement-prepared",
+		namespace: replacement.namespace,
+		namespaceUid: f.uid,
+		sourceSha: replacement.sourceSha,
+	});
+	reserve.bindSuccessor(replacement, result.namespaceUid);
+	const bound = { ...replacement, newUid: f.uid };
+	assert.deepEqual(reserve.read(), bound);
+	assert.throws(
+		() => reserve.bindSuccessor(bound, "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+		/PREVIEW_REPLACE_TARGET_CHANGED/,
+	);
+	assert.deepEqual(create({ ...f.env, GITHUB_RUN_ATTEMPT: "2" }), result);
+	assert.throws(
+		() => create({ ...f.env, GITHUB_RUN_ID: "20" }),
+		/PREVIEW_BOOTSTRAP_PREDECESSOR_UNVERIFIED/,
+	);
+	assert.deepEqual(f.calls, ["create namespace"]);
+	assert.equal(JSON.parse(readFileSync(f.installFile)).namespaceUid, undefined);
 });
