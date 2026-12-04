@@ -41,15 +41,31 @@ deployed 的 r29 开始，在同一 release 写入 r30。应用镜像沿正式
 发布者开窗前确认没有其他原安装的 Helm 或管理写手，保留 r29 及更早历史，
 持续核对无 r30 后继直到获准 apply。原维护身份继续执行自己的入口。
 
-为该 Environment 的专用 ACK 主体限定权限。集群范围只读取 `kube-system`、
-原 namespace、API discovery 和原试验已在 Helm 中的 admission policy 及其 binding。
-原 namespace 范围授权具名读取基线、私有供给、TLS、原 C1 PVC 和原 release 清单对象。
-Helm Secret driver 在原 namespace 需要查询本 release 历史并创建后继。Kubernetes
-RBAC 的 list 和 create 权限无法按标签或对象名限制，发布窗口应在原 namespace 使用
-独立、短时的授权，并用准入规则限制新增对象及发布历史。写入只需要三个具名 Deployment，
-两个内容寻址配置 Secret 的交接、发布 ConfigMap/Service 和此 release 的 Helm 历史。
-写手不得持有其他 namespace、RBAC、数据库、业务会话、PVC、Pod exec 或 port-forward
-写权限。具名 C1 PVC 由发布者只读核对。窗口结束撤回本次 Helm 写权限。
+为该 Environment 的专用 ACK 主体限定权限。现有 plan-only 权限用于读取；本合同和守卫
+独立评审合入后，由发布者在专用短时窗口设置下表权限。集群读取限于原 namespace、
+`kube-system`、API discovery 和原 release 清单中的具名 admission 对象。namespace 内
+读取绑定的私有供给、原 C1 PVC、原 release 清单和新建目标。就绪读回只对三个具名
+Deployment 使用 `list`/`watch`，以 `metadata.name` 为选择器。写前用同一专用身份调用
+SelfSubjectAccessReview。该 API 返回授权判定，调用本身不持久化对象。
+
+| 范围 | 请求和目标 | 限制 |
+| --- | --- | --- |
+| 原 namespace | `PATCH` `agent-infra-api`、`agent-infra-worker`、`agent-infra-web` 三个 Deployment | 发布配置、控制通道和已生效的 RuntimeHost digest 入账。 |
+| 原 namespace | `POST` 两个新内容寻址配置 Secret、`DELETE` 两个原内容寻址配置 Secret | 两对名字分别来自原和目标 API/Worker 的实际配置挂载。 |
+| 原 namespace | `POST` 两个发布 ConfigMap 和 `agent-infra-template-publication` Service | 用批准回执中的精确名字。 |
+| 原 namespace | `LIST` Helm Secret 历史、`POST` `sh.helm.release.v1.ack4519-d215.v30`、`PUT` 具名 v29 和 v30 | 在同一 release 保留历史。新 r30 先记为 pending，成功后更新 v29 和 v30。 |
+| 原 namespace | `PATCH` StatefulSet `agent-infra-postgres` | `spec.volumeClaimTemplates` 的原数组。存储类、申请量、访问模式和原 PVC 保持。 |
+| 集群 | `PATCH` MutatingAdmissionPolicy 与 MutatingAdmissionPolicyBinding `ack-community-m1-4405-session-eci` | 只重申已有 `meta.helm.sh/release-name` 和 `meta.helm.sh/release-namespace` 注解。 |
+| 集群 | `PATCH` ValidatingAdmissionPolicy `ack-community-m1-4405-agent-workload-eci` | `spec.matchConstraints.resourceRules` 的原数组。规则匹配范围、校验表达式和绑定保持。 |
+
+对具名写使用 `resourceNames`，不授权其他 StatefulSet、admission 对象或其他 namespace。
+Kubernetes RBAC 用集合授权 `POST` 和 Helm history `LIST`，无法按请求体名字或标签限制。
+对这些请求仅在原 namespace 授予相应集合权限，由现有准入边界把新增对象限制到批准
+回执的五个配置/Service 对象和原 v30。三个集群 `PATCH` 和 PostgreSQL `PATCH` 的字段、
+原对象 UID 及不变语义由计划和读回绑定；RBAC 按对象授权，字段约束由部署保护和准入执行。
+窗口内禁止删除或替换原对象、改变原准入行为/存储语义，以及 RBAC、PVC、数据库、业务
+会话、Pod exec 或 port-forward 写权限。发布者只读核对原 C1 停止态和具名 PVC，窗口完成
+后撤回 Helm 写权限。
 
 ```bash
 gh workflow run assemble-ack-4405-publication.yml --ref main -f command=plan
@@ -57,12 +73,24 @@ gh workflow run assemble-ack-4405-publication.yml --ref main -f command=apply \
   -f plan_sha256="$ACK_4405_APPROVED_PLAN"
 ```
 
-计划回执公开字段包含原发布、已采用 Codex、RuntimeHost digest、批准候选的 publication ID、
-变化的对象名及计划指纹。计划固定 executor commit、渲染结果、原清单内全部现场对象和私有供给的资源版本。校验只折叠明确的 Kubernetes 默认与控制器元数据。
-发布者核准后使用同一源指纹执行 apply。漂移在写入前拒绝。写后核对 r30、API/Worker/Web
-就绪、原活动 Codex、空 publicationIds、原 C1 停止及原 PVC UID。计划和部署回执不签现场
-prepared、资格或采用。写入响应无法确认时，先按原 r30 和原 Deployment UID 检查实际结果，
-保留待核实，勿再次发送 apply。
+计划回执包含原发布、已采用 Codex、RuntimeHost digest、批准候选的 publication ID、
+Helm 版本和 `writes`。`writes` 逐条列出 10 项语义变化、3 笔历史请求和 4 笔附带 PATCH。
+Helm 3.18.5 对未注册类型重申目标的 release 注解，对原生类型重申与服务端默认形态不同的
+数组。附带项绑定原对象 UID，计划复用原 release 清单和 Kubernetes 默认值归一化比较，
+原声明、原对象和目标声明必须语义一致。server dry-run 校验渲染和读取路径，实际请求集
+由同源 Chart 的合成回归覆盖。正式命令保留 TLS 和 OpenAPI 校验。
+
+指纹绑定完整 executor commit、Helm 版本、固定目标/安装身份、原 release、所有具名写、
+渲染结果、私有供给和原清单对象的 UID 与资源版本，以及原历史和 PVC。批准后从同一源
+执行 apply。新建目标必须明确不存在，所有权限通过后再读当前原对象和供给比对指纹。
+任一未授权、未确认的权限、对象碰撞或漂移在启动真实 Helm 写之前拒绝。实际写入仍由
+原生 Helm 执行，post-renderer 检查最终渲染摘要。旧源计划需从新合入的可信 main 重新生成。
+
+写后读回 r29 `superseded`、r30 `deployed`、两个原配置 Secret 已移除、四个附带对象的 UID
+和语义、API/Worker/Web 就绪、原活动 Codex、空 `publicationIds` 和原 PVC UID。发布者另行
+读回原 C1 停止态。计划和部署回执不签现场 prepared、资格或采用。写入响应或读回无法确认时，
+保留本次原尝试，按原 release 的 r30、r29、原 Deployment UID 和原/新配置对象核对实际状态。
+结果待核实期间不再次发送 apply，也不自动回滚。
 
 ## 把新基线交给原维护入口
 

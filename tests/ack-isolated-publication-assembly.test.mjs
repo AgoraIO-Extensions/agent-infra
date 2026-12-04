@@ -310,7 +310,14 @@ test("the assembly apply gate stops before Helm if a live baseline object goes m
 		mutate(live);
 		assert.throws(
 			() =>
-				applyApprovedPlan("plan", "plan", before, () => snapshot(live), write),
+				applyApprovedPlan(
+					"plan",
+					"plan",
+					before,
+					() => {},
+					() => snapshot(live),
+					write,
+				),
 			/BASELINE_OBJECT_(MISSING|DRIFT)|PLAN_DRIFT/,
 		);
 	}
@@ -319,6 +326,7 @@ test("the assembly apply gate stops before Helm if a live baseline object goes m
 		"plan",
 		"plan",
 		before,
+		() => {},
 		() => snapshot(installedFixture()),
 		write,
 	);
