@@ -943,6 +943,9 @@ function createAgentConfigurationUseCaseV1Internal(
 				authorization.accessAuthority?.state.revision ?? null,
 			expectedAuthorizationRevision: readDecision.record.authorizationRevision,
 			nextAuthorizationRevision: authorization.authorizationRevision,
+			...(keyless?.schemaVersion === 4
+				? { expectedDefaultRelayKeyVersion: keyless.expectedKeyVersion }
+				: {}),
 			configuration,
 			accessUpdate,
 			result,
@@ -1024,9 +1027,11 @@ function createAgentConfigurationUseCaseV1Internal(
 					identity.accountStatus !== "active"
 				)
 					throw new AgentConfigurationError("not_authorized");
-				if (
-					identity.authorizationRevision !== authorization.authorizationRevision
-				)
+				const expectedIdentityRevision =
+					keyless.schemaVersion === 4
+						? actorContext.identityRevision
+						: authorization.authorizationRevision;
+				if (identity.authorizationRevision !== expectedIdentityRevision)
 					throw new AgentConfigurationError("stale_revision");
 				if ("defaultRelayKey" in keyless)
 					defaultRelayKey = {
@@ -1192,6 +1197,8 @@ function createAgentConfigurationUseCaseV1Internal(
 			) {
 				const command = parseSavedKeyUpdateCommand(commandInput);
 				const actor = parseActorContext(actorContextInput);
+				if (actor.identityRevision === undefined)
+					throw new AgentConfigurationError("invalid_command");
 				const { modelConfiguration: _model, ...commonChanges } =
 					command.changes;
 				const digest = platformIdempotencyV1.canonicalRequestDigest({

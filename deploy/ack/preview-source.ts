@@ -51,7 +51,7 @@ async function parentSource(env: NodeJS.ProcessEnv, slot: PreviewSlot, parentRun
 				claim.browserDeclarationSha256 === browserDeclarationSha256 && claim.prepareRunId === childId && claim.mainSha === parent.head_sha && claim.sourceSha === sourceSha &&
 				claim.branchSha256 === branchHash && typeof claim.branchTipSha === "string" && sha40.test(claim.branchTipSha), "PREVIEW_PARENT_SOURCE_MISMATCH");
 			requireAncestor(sourceSha, claim.branchTipSha);
-			assert(claim.previewSlot === undefined || (slot === "p1" && claim.previewSlot === slot), "PREVIEW_PARENT_SOURCE_MISMATCH");
+			assert(claim.previewSlot === undefined || claim.previewSlot === slot, "PREVIEW_PARENT_SOURCE_MISMATCH");
 			return { mainSha: parent.head_sha as string, previewSlot: claim.previewSlot };
 		}
 		if (current.status === "completed" || poll === maxPolls) break;
@@ -86,7 +86,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv, wait: Wait = (
 	const delegated = parentId !== "" || parentAttempt !== "";
 	const admission = delegated
 		? await parentSource(env, slot, runNumber(parentId), runNumber(parentAttempt), branch, sourceSha, browserDeclarationSha256, wait)
-		: { mainSha, previewSlot: slot === "p1" ? slot : undefined };
+		: { mainSha, previewSlot: slot };
 
 	// A commit can be visible through the shared fork network. Require reachability
 	// from the explicit heads ref fetched from the canonical public repository.
