@@ -78,6 +78,7 @@ function discoverDailyRun(definition, sha, repo, api, sleep, afterId) {
 }
 
 function selectedDailyRun(id, definition, sha, repo, api, sleep) {
+	let sawMetadata = false;
 	for (let attempt = 0; attempt < dailyPollAttempts; attempt += 1) {
 		let selected;
 		try {
@@ -86,14 +87,13 @@ function selectedDailyRun(id, definition, sha, repo, api, sleep) {
 			const details = [error?.message, error?.stderr?.toString()].filter(Boolean).join(" ");
 			if (!/\b404\b/u.test(details)) throw error;
 		}
-		if (selected !== undefined) {
-			assert(selected.id === id && selected.workflow_id === definition.id && matchesDaily(selected, sha, repo),
-				"Daily Gate selected run metadata mismatch: " + id);
+		if (selected?.id === id && selected.workflow_id === definition.id && matchesDaily(selected, sha, repo))
 			return selected;
-		}
+		if (selected !== undefined) sawMetadata = true;
 		if (attempt + 1 < dailyPollAttempts) sleep();
 	}
-	assert.fail("Daily Gate selected run metadata unavailable: " + id);
+	const reason = sawMetadata ? "mismatch" : "unavailable";
+	assert.fail(`Daily Gate selected run metadata ${reason}: ${id}`);
 }
 
 export function requireDaily(sha, repo, options = {}) {

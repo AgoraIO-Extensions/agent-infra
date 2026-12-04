@@ -232,63 +232,78 @@ test("a successful Daily artifact wins over a newer in-progress attempt", () => 
 	});
 });
 
+const dailyDefinition = { id: 61, path: ".github/workflows/daily-gate.yml" };
+const queuedDaily = {
+	id: 42,
+	workflow_id: dailyDefinition.id,
+	path: dailyDefinition.path,
+	event: "workflow_dispatch",
+	repository: { full_name: repository },
+	head_repository: { full_name: repository },
+	head_branch: "main",
+	display_title: `main | daily-gate | ${sha}`,
+	status: "queued",
+	conclusion: null,
+	head_sha: head,
+	run_attempt: 1,
+};
+
 test("a dispatched Daily waits for trusted metadata before watching the fixed run", () => {
-	const definition = { id: 61, path: ".github/workflows/daily-gate.yml" };
-	const queued = {
-		id: 42,
-		workflow_id: definition.id,
-		path: definition.path,
-		event: "workflow_dispatch",
-		repository: { full_name: repository },
-		head_repository: { full_name: repository },
-		head_branch: "main",
-		display_title: `main | daily-gate | ${sha}`,
-		status: "queued",
-		conclusion: null,
-		head_sha: head,
-		run_attempt: 1,
+	const completed = {
+		...queuedDaily,
+		status: "completed",
+		conclusion: "success",
 	};
-	const completed = { ...queued, status: "completed", conclusion: "success" };
+	let dispatches = 0;
 	let reads = 0;
 	let watched;
 	let polls = 0;
 	const api = (path) => {
-		if (path === "actions/workflows/daily-gate.yml") return definition;
+		if (path === "actions/workflows/daily-gate.yml") return dailyDefinition;
 		if (path === "actions/workflows/61/runs?branch=main&per_page=100")
 			return { workflow_runs: [] };
-		if (path === "actions/workflows/61/dispatches")
+		if (path === "actions/workflows/61/dispatches") {
+			dispatches += 1;
 			return { workflow_run_id: 42 };
+		}
 		if (path === "actions/runs/42") {
 			reads += 1;
 			if (reads === 1) throw new Error("gh: Not Found (HTTP 404)");
-			return reads === 2 ? queued : completed;
+			if (reads === 2) return { ...queuedDaily, display_title: undefined };
+			return reads === 3 ? queuedDaily : completed;
 		}
-		if (path.startsWith("actions/runs/42/artifacts?"))
+		if (path.startsWith("actions/runs/42/artifacts?")) {
+			assert.equal(watched, 42);
 			return {
 				artifacts: [{ id: 7, name: `daily-gate-${sha}-1`, expired: false }],
 			};
+		}
 		assert.fail(`unexpected API request: ${path}`);
 	};
 	const receipt = requireDaily(sha, repository, {
 		api,
 		reader: {
-			read: () =>
-				JSON.stringify({
+			read: () => {
+				assert.equal(watched, 42);
+				return JSON.stringify({
 					sourceSha: sha,
 					validatorSha: head,
 					result: "success",
 					run: "42",
 					attempt: "1",
-				}),
+				});
+			},
 		},
 		sleep: () => {
 			polls += 1;
 		},
 		watch: (id) => {
+			assert.equal(reads, 3);
 			watched = id;
 		},
 	});
-	assert.equal(polls, 1);
+	assert.equal(dispatches, 1);
+	assert.equal(polls, 2);
 	assert.equal(watched, 42);
 	assert.deepEqual(receipt, {
 		run: 42,
@@ -300,44 +315,107 @@ test("a dispatched Daily waits for trusted metadata before watching the fixed ru
 
 for (const [label, metadata] of [
 	["substituted run ID", { id: 43 }],
-	["wrong workflow", { workflow_id: 62 }],
+	["wrong workflow ID", { workflow_id: 62 }],
+	["wrong workflow path", { path: run.path }],
+	["wrong repository", { repository: { full_name: "another/repo" } }],
+	["wrong head repository", { head_repository: { full_name: "another/repo" } }],
+	["wrong event", { event: "pull_request" }],
+	["wrong branch", { head_branch: "topic" }],
+	["wrong candidate binding", { display_title: `main | daily-gate | ${head}` }],
+	["persistent 404", undefined],
 ]) {
-	test(`a dispatched Daily rejects ${label} metadata`, () => {
-		const definition = { id: 61, path: ".github/workflows/daily-gate.yml" };
-		const selected = {
-			id: 42,
-			workflow_id: definition.id,
-			path: definition.path,
-			event: "workflow_dispatch",
-			repository: { full_name: repository },
-			head_repository: { full_name: repository },
-			head_branch: "main",
-			display_title: `main | daily-gate | ${sha}`,
-			status: "queued",
-			conclusion: null,
-			head_sha: head,
-			run_attempt: 1,
-			...metadata,
-		};
+	test(`a dispatched Daily exhausts the existing budget on ${label}`, () => {
+		let reads = 0;
+		let polls = 0;
+		let dispatches = 0;
 		const api = (path) => {
-			if (path === "actions/workflows/daily-gate.yml") return definition;
+			if (path === "actions/workflows/daily-gate.yml") return dailyDefinition;
 			if (path === "actions/workflows/61/runs?branch=main&per_page=100")
 				return { workflow_runs: [] };
-			if (path === "actions/workflows/61/dispatches")
+			if (path === "actions/workflows/61/dispatches") {
+				dispatches += 1;
 				return { workflow_run_id: 42 };
-			if (path === "actions/runs/42") return selected;
+			}
+			if (path === "actions/runs/42") {
+				reads += 1;
+				if (!metadata) throw new Error("gh: Not Found (HTTP 404)");
+				return { ...queuedDaily, ...metadata };
+			}
 			assert.fail(`unexpected API request: ${path}`);
 		};
 		assert.throws(
 			() =>
 				requireDaily(sha, repository, {
 					api,
-					sleep: () => assert.fail("untrusted metadata was retried"),
+					reader: { read: () => assert.fail("unexpected receipt read") },
+					sleep: () => {
+						polls += 1;
+					},
+					watch: () => assert.fail("unexpected watch"),
 				}),
-			/selected run metadata mismatch/,
+			{
+				message: `Daily Gate selected run metadata ${metadata ? "mismatch" : "unavailable"}: 42`,
+			},
 		);
+		assert.equal(dispatches, 1);
+		assert.equal(reads, 60);
+		assert.equal(polls, 59);
 	});
 }
+
+test("a selected Daily must finish successfully with an exact receipt", () => {
+	const completed = {
+		...queuedDaily,
+		status: "completed",
+		conclusion: "success",
+	};
+	const receipt = {
+		sourceSha: sha,
+		validatorSha: head,
+		result: "success",
+		run: "42",
+		attempt: "1",
+	};
+	const requireCompleted = (finished, receiptChanges) => {
+		let watched = false;
+		return requireDaily(sha, repository, {
+			api: (path) => {
+				if (path === "actions/workflows/daily-gate.yml") return dailyDefinition;
+				if (path === "actions/workflows/61/runs?branch=main&per_page=100")
+					return { workflow_runs: [queuedDaily] };
+				if (path === "actions/runs/42") return watched ? finished : queuedDaily;
+				if (path.startsWith("actions/runs/42/artifacts?")) {
+					assert.equal(finished.conclusion, "success");
+					return {
+						artifacts: [{ id: 7, name: `daily-gate-${sha}-1`, expired: false }],
+					};
+				}
+				assert.fail(`unexpected API request: ${path}`);
+			},
+			reader: { read: () => JSON.stringify({ ...receipt, ...receiptChanges }) },
+			sleep: () => assert.fail("unexpected retry"),
+			watch: (id) => {
+				assert.equal(id, 42);
+				watched = true;
+			},
+		});
+	};
+	assert.throws(
+		() => requireCompleted({ ...completed, conclusion: "failure" }),
+		/Daily Gate has not passed/,
+	);
+	for (const changes of [
+		{ sourceSha: head },
+		{ validatorSha: sha },
+		{ result: "failure" },
+		{ run: "43" },
+		{ attempt: "2" },
+	])
+		assert.throws(
+			() => requireCompleted(completed, changes),
+			/Daily Gate receipt binding mismatch/,
+		);
+});
 
 test("the environment release uses digests bound to its exact source", () => {
 	const image = {
