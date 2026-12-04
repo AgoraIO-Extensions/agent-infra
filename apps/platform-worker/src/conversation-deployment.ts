@@ -2218,20 +2218,12 @@ export function createProductionSessionSandboxReceiverV1(
 						action: "freeze",
 						expectedPhase: "freezing",
 					});
-					const proofId =
-						result &&
-						typeof result === "object" &&
-						"proofId" in result &&
-						result.proofId;
-					if (
-						typeof proofId === "string" &&
-						/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(proofId)
-					)
+					if (result && "proofId" in result)
 						await checkpoints.recordLifecycleControlResult({
 							claim,
 							intentId: plan.intentId,
 							podUid: prior.uid,
-							result: { action: "freeze", proofId },
+							result: { action: "freeze", proofId: result.proofId },
 						});
 				} else if (plan.proofId && plan.phase === "saving") {
 					const save = await checkpoints.authorizeFrozenSave({

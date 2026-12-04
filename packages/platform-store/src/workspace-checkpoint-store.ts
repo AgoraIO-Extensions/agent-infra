@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	canonicalWorkspaceCheckpointChainV1,
 	type WorkspaceCheckpointControlActionV1,
+	type WorkspaceCheckpointPodProfileV1,
+	WorkspaceCheckpointPodProfileV1Schema,
 	type WorkspaceCheckpointRestoreAdmissionV1,
 	workspaceCheckpointLimitBytesV1,
 } from "@agent-infra/contracts/files";
@@ -129,7 +131,7 @@ type State = {
 	readonly lifecycle?: LifecycleAdmission;
 	readonly control?: LifecycleControl;
 	readonly overLimitSince?: string;
-	readonly overLimitExpiredAt?: string;
+	readonly overLimitDiscardedAt?: string;
 	readonly cleanup?: readonly RetiredPart[];
 	readonly cleanupAttemptedAt?: string;
 };
@@ -395,11 +397,11 @@ async function commitCheckpointDeletion(
 			...(expiredAt && { expiredAt }),
 		},
 	};
-	if (expiredAt) {
+	if (expiredAt || (outcome === "pod_lost" && context.state.overLimitSince)) {
 		const { overLimitSince: _expired, ...state } = context.state;
 		await writeState(transaction, request.sandboxId, {
 			...state,
-			overLimitExpiredAt: expiredAt,
+			overLimitDiscardedAt: expiredAt ?? new Date(context.now).toISOString(),
 		});
 	}
 	await transaction`update platform.session_sandbox_allocations set resource_fence=resource_fence+1,
@@ -639,6 +641,23 @@ export class PostgresWorkspaceCheckpointStoreV1 {
 
 	async close() {
 		await this.#client.end();
+	}
+
+	async publishDeploymentProfile(
+		profile: WorkspaceCheckpointPodProfileV1 | null,
+	) {
+		const value =
+			profile === null
+				? null
+				: this.#client.json(
+						WorkspaceCheckpointPodProfileV1Schema.parse(profile),
+					);
+		await this.#client`
+			insert into platform.workspace_checkpoint_deployment_profiles(template_id, profile)
+			values ('pi', ${value})
+			on conflict (template_id) do update set profile = excluded.profile
+			where workspace_checkpoint_deployment_profiles.profile is distinct from excluded.profile
+		`;
 	}
 
 	async readControlLease(claim: SessionSandboxReconciliationClaimV1) {

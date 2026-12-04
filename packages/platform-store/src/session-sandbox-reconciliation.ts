@@ -577,6 +577,18 @@ async function settleRetainedStopReceipt(
 	return true;
 }
 
+function reconciliationPolicyMatches(
+	persisted: SessionSandboxVerifiedPolicyV1 | null,
+	policy: SessionSandboxVerifiedPolicyV1,
+	purpose: "prepare" | "drain",
+) {
+	if (persisted && policy.workspaceCheckpoint && purpose === "prepare") {
+		const { workspaceCheckpointRestore: _restore, ...base } = persisted;
+		return isDeepStrictEqual(base, policy);
+	}
+	return isDeepStrictEqual(persisted, policy);
+}
+
 export async function claimSandboxReconciliation(
 	transaction: Transaction,
 	input: SandboxClaimRequest,
@@ -637,7 +649,11 @@ export async function claimSandboxReconciliation(
 	}
 	if (
 		allocation.resource_policy &&
-		!isDeepStrictEqual(allocation.resource_policy, context.policy) &&
+		!reconciliationPolicyMatches(
+			allocation.resource_policy,
+			context.policy,
+			context.purpose,
+		) &&
 		!(
 			context.purpose === "prepare" &&
 			context.lifecycle?.stopReceipt &&
@@ -704,6 +720,7 @@ export async function claimSandboxReconciliation(
 		lease_expires_at = clock_timestamp() + (${input.leaseDurationMs}::bigint * interval '1 millisecond'),
 		delivery_fence = ${deliveryFence}, attempt_count = attempt_count + 1, updated_at = clock_timestamp() where id = ${input.itemId}`;
 	const priorRestore =
+		allocation.desired_state === "running" &&
 		context.policy.workspaceCheckpoint &&
 		allocation.resource_policy?.workspaceCheckpointRestore;
 	const policyToPersist =
@@ -763,9 +780,6 @@ async function ownedContext(
 				{ ...context.lifecycle, resumeRequested: undefined },
 				{ ...claim.lifecycle, resumeRequested: undefined },
 			));
-	const persistedPolicy = context?.allocation.resource_policy;
-	const { workspaceCheckpointRestore: _restore, ...persistedBasePolicy } =
-		persistedPolicy ?? {};
 	if (
 		context?.outbox.status !== "processing" ||
 		context.outbox.lease_owner !== claim.leaseOwner ||
@@ -787,11 +801,10 @@ async function ownedContext(
 		!isDeepStrictEqual(context.policy, claim.policy) ||
 		!isDeepStrictEqual(context.deployment, claim.deployment) ||
 		!isDeepStrictEqual(context.modelProjection, claim.modelProjection) ||
-		!isDeepStrictEqual(
-			claim.purpose === "prepare" && claim.policy.workspaceCheckpoint
-				? persistedBasePolicy
-				: persistedPolicy,
+		!reconciliationPolicyMatches(
+			context.allocation.resource_policy,
 			claim.policy,
+			claim.purpose,
 		)
 	)
 		return null;

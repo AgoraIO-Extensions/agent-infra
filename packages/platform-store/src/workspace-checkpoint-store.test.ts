@@ -37,7 +37,7 @@ afterAll(async () => {
 	await database?.stop();
 });
 
-it.each(["resume", "expire", "saved", "revoked"] as const)(
+it.each(["resume", "expire", "saved", "revoked", "lost"] as const)(
 	"fences an idle checkpoint through takeover and %s",
 	async (disposition) => {
 		const fixture = await seedWorkspaceCheckpointExecution(sql);
@@ -140,7 +140,7 @@ it.each(["resume", "expire", "saved", "revoked"] as const)(
 			deliveryFence: 2,
 		};
 		await expect(admit(current)).resolves.toEqual({ outcome: "verify" });
-		const proofId = "frozen-workspace-proof";
+		const proofId = "_proof";
 		await expect(
 			store.recordLifecycleControlResult({
 				claim: successor,
@@ -228,27 +228,32 @@ it.each(["resume", "expire", "saved", "revoked"] as const)(
 				limits,
 			),
 		).resolves.toMatchObject({ outcome: "over_limit" });
-		if (disposition === "expire") {
+		if (disposition === "expire" || disposition === "lost") {
+			const lost = disposition === "lost";
 			await store.planLifecycleCheckpoint(successor, source);
 			expect(await readFence()).toBe(1);
 			await sql`update platform.session_sandbox_allocations set checkpoint_state=jsonb_set(checkpoint_state,'{overLimitSince}', to_jsonb(${new Date(Date.now() - 86_400_001).toISOString()}::text)) where sandbox_id=${sandbox.sandboxId}`;
-			await store.planLifecycleCheckpoint(successor, source);
+			await store.planLifecycleCheckpoint(successor, { podUid, absent: lost });
 			expect(await readFence()).toBe(2);
 			const [result] =
 				await sql`select (payload->'lifecycle'->'checkpointDeletion') as deletion from platform.outbox_items where id=${itemId}`;
 			expect(result?.deletion).toMatchObject({
-				outcome: "over_limit",
+				outcome: lost ? "pod_lost" : "over_limit",
 				podUid,
 				sequence: 0,
-				operationId: save.operationId,
-				intentId: plan.intentId,
-				expiredAt: expect.any(String),
+				...(lost
+					? {}
+					: {
+							operationId: save.operationId,
+							intentId: plan.intentId,
+							expiredAt: expect.any(String),
+						}),
 			});
 			const [expired] =
-				await sql`select checkpoint_state->>'overLimitSince' as since, checkpoint_state->>'overLimitExpiredAt' as expired from platform.session_sandbox_allocations where sandbox_id=${sandbox.sandboxId}`;
+				await sql`select checkpoint_state->>'overLimitSince' as since, checkpoint_state->>'overLimitDiscardedAt' as expired from platform.session_sandbox_allocations where sandbox_id=${sandbox.sandboxId}`;
 			expect(expired).toEqual({
 				since: null,
-				expired: result?.deletion.expiredAt,
+				expired: lost ? expect.any(String) : result?.deletion.expiredAt,
 			});
 			await sql`update platform.session_sandbox_allocations set desired_state='running',status='applying' where sandbox_id=${sandbox.sandboxId}`;
 			await sql`update platform.outbox_items set status='processing', payload=payload-'lifecycle',lease_owner='replacement',delivery_fence=3,lease_expires_at=now()+interval '30 seconds' where id=${itemId}`;
@@ -261,9 +266,15 @@ it.each(["resume", "expire", "saved", "revoked"] as const)(
 					resourceFence: 2,
 				}),
 			).resolves.toMatchObject({ sequence: 0 });
-			await sql`update platform.session_sandbox_allocations set status='ready', resource_observation=jsonb_set(resource_observation,'{status}','"ready"') where sandbox_id=${sandbox.sandboxId}`;
+			const replacementPodUid = `${podUid}-replacement`;
+			await sql`update platform.session_sandbox_allocations set status='ready', resource_observation=jsonb_build_object('status', 'ready', 'resources', (
+				select jsonb_agg(case when r->>'kind'='Pod' then r || jsonb_build_object('uid',${replacementPodUid}::text) else r end)
+				from jsonb_array_elements(resource_observation->'resources') r
+			)) where sandbox_id=${sandbox.sandboxId}`;
 			const next = await seedNextWorkspaceCheckpointExecution(sql, fixture, 3);
-			await sql`update platform.conversation_executions set checkpoint_admission=checkpoint_admission || '{"resourceFence":2,"baseSequence":0}'::jsonb where checkpoint_admission->>'operationId'=${next}`;
+			await sql`update platform.conversation_executions set checkpoint_admission=checkpoint_admission || '{"resourceFence":2,"baseSequence":0}'::jsonb,
+				managed_runtime_target=managed_runtime_target || jsonb_build_object('sessionPodUid', ${replacementPodUid}::text)
+				where checkpoint_admission->>'operationId'=${next}`;
 			await expect(
 				store.reserve(
 					{
@@ -281,7 +292,7 @@ it.each(["resume", "expire", "saved", "revoked"] as const)(
 				),
 			).resolves.toMatchObject({ outcome: "over_limit" });
 			const [active] =
-				await sql`select (checkpoint_state->>'overLimitSince') >= (checkpoint_state->>'overLimitExpiredAt') as restarting from platform.session_sandbox_allocations where sandbox_id=${sandbox.sandboxId}`;
+				await sql`select (checkpoint_state->>'overLimitSince') >= (checkpoint_state->>'overLimitDiscardedAt') as restarting from platform.session_sandbox_allocations where sandbox_id=${sandbox.sandboxId}`;
 			expect(active?.restarting).toBe(true);
 		} else {
 			await expect(

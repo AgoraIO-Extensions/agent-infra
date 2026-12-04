@@ -98,8 +98,9 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 Platform API 使用 `PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON` 批准新 Pi 分配。配置包含
 `namespace`、已验证的 `templateImage`、带恢复入口的 Worker `initImage`、`volumeBytes` 和
 `ephemeralStorageBytes`。两个镜像均为不可变 digest 引用，容量以字节为单位。临时存储额度须高于
-本地卷容量，本地卷留出超限后清理的空间。Worker 使用分配时保存在 Store 的 profile，并使用已批准的
-Pi ECI 放置。旧分配继续使用原存储；未设置该配置时，新分配继续使用 PVC。
+本地卷容量，本地卷留出超限后清理的空间。Platform API 在启动时向 Store 发布当前 profile。
+预留准备、回读、领取和新会话分配均读取这份配置。Worker 使用固定在分配上的 profile 和已批准的
+Pi ECI 放置。未设置该配置时，Platform API 关闭新分配的检查点选择。已有分配继续使用原存储。
 
 生命周期控制的内部入口使用相同 Platform API origin，复用 `runtime` 中的 Worker 签名验证公钥及
 相应 Sandbox 服务认证。其用途以 [Runtime HLD §7.3.1](HLD-agent-runtime-M1.md#731-pi-检查点恢复与生命周期接口)

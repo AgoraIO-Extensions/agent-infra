@@ -307,6 +307,7 @@ export const platformInfrastructureTables = [
 	conversations,
 	conversationExecutions,
 	sessionSandboxAllocations,
+	workspaceCheckpointDeploymentProfiles,
 	sessionSandboxBudgets,
 	sessionSandboxReserves,
 	sessionSandboxResourceCharges,
@@ -355,7 +356,10 @@ export const platformInfrastructureTables = [
 	runtimeSafetyEvidence,
 ] as const;
 
-import { sessionSandboxAllocations } from "./schema-session-sandboxes";
+import {
+	sessionSandboxAllocations,
+	workspaceCheckpointDeploymentProfiles,
+} from "./schema-session-sandboxes";
 
 export {
 	evaluationDatasets,
@@ -370,4 +374,7 @@ export {
 	taskFeedback,
 } from "./schema-evaluation.js";
 export * from "./schema-session-sandbox-reserves.js";
-export { sessionSandboxAllocations } from "./schema-session-sandboxes";
+export {
+	sessionSandboxAllocations,
+	workspaceCheckpointDeploymentProfiles,
+} from "./schema-session-sandboxes";

@@ -1,4 +1,7 @@
-import { WorkspaceCheckpointPodProfileV1Schema } from "@agent-infra/contracts/files";
+import {
+	type WorkspaceCheckpointPodProfileV1,
+	WorkspaceCheckpointPodProfileV1Schema,
+} from "@agent-infra/contracts/files";
 import {
 	type RuntimeModelProjectionV4,
 	validateRuntimeModelProjectionV4,
@@ -11,23 +14,20 @@ import {
 } from "./workload-reconciliation.js";
 
 export function approvedWorkspaceCheckpointProfile(
+	profile: WorkspaceCheckpointPodProfileV1 | undefined,
 	deployment: {
 		imageDigest: string;
 		runtimeManifest: { interactionMode: string };
 	},
 	template: RuntimeModelProjectionV4["standardTemplateBinding"],
 ) {
-	const configured = process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON;
 	if (
-		!configured ||
+		!profile ||
 		template.templateId !== "pi" ||
 		template.driver !== "pi" ||
 		deployment.runtimeManifest.interactionMode !== "platform-adapter"
 	)
 		return undefined;
-	const profile = WorkspaceCheckpointPodProfileV1Schema.parse(
-		JSON.parse(configured),
-	);
 	return template.imageRepository &&
 		template.imageDigest === deployment.imageDigest &&
 		profile.templateImage ===
@@ -36,13 +36,24 @@ export function approvedWorkspaceCheckpointProfile(
 		: undefined;
 }
 
+export async function readWorkspaceCheckpointDeploymentProfile(
+	tx: Transaction,
+) {
+	const [row] = await tx<{ profile: unknown }[]>`
+		select profile from platform.workspace_checkpoint_deployment_profiles where template_id='pi' for share
+	`;
+	return row?.profile == null
+		? undefined
+		: WorkspaceCheckpointPodProfileV1Schema.parse(row.profile);
+}
+
 /** The caller is admitting a new allocation in the Conversation transaction. */
 export async function readApprovedWorkspaceCheckpointProfile(
 	tx: Transaction,
 	agentId: string,
 ) {
-	if (!process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON)
-		return undefined;
+	const profile = await readWorkspaceCheckpointDeploymentProfile(tx);
+	if (!profile) return undefined;
 	const agent = await lockAgentConfiguration(tx, agentId);
 	if (
 		agent?.runtimeConfiguration?.source.kind !== "standard" ||
@@ -65,6 +76,7 @@ export async function readApprovedWorkspaceCheckpointProfile(
 	)
 		return undefined;
 	return approvedWorkspaceCheckpointProfile(
+		profile,
 		verifiedSessionDeploymentV1(state.verified),
 		validateRuntimeModelProjectionV4(
 			state.verified.modelProjection,

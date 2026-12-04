@@ -57,7 +57,10 @@ import {
 	decodePersistedWorkloadStateV1,
 	verifiedSessionDeploymentV1,
 } from "./workload-reconciliation.js";
-import { approvedWorkspaceCheckpointProfile } from "./workspace-checkpoint-profile.js";
+import {
+	approvedWorkspaceCheckpointProfile,
+	readWorkspaceCheckpointDeploymentProfile,
+} from "./workspace-checkpoint-profile.js";
 
 type Json = Parameters<Transaction["json"]>[0];
 export interface SessionSandboxReserveWorkerClaimV1
@@ -367,6 +370,9 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 		)
 			return null;
 		const checkpoint = approvedWorkspaceCheckpointProfile(
+			approved.templateId === "pi"
+				? await readWorkspaceCheckpointDeploymentProfile(tx)
+				: undefined,
 			deployment,
 			projection.standardTemplateBinding,
 		);

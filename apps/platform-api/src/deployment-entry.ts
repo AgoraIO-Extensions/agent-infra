@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { types } from "node:util";
+import { WorkspaceCheckpointPodProfileV1Schema } from "@agent-infra/contracts/files";
 import {
 	createDirectoryClient,
 	requireCurrentSnapshot,
@@ -155,6 +156,15 @@ const sessionReserveDeployment =
 		apiInput?.sessionSandboxReserves,
 		process.env.PLATFORM_API_SESSION_RESERVES_FILE,
 	);
+const checkpointProfile =
+	process.env.PLATFORM_PI_WORKSPACE_CHECKPOINT_PROFILE_JSON;
+/** Private deployment input published by the API before it accepts traffic. */
+export const workspaceCheckpointDeploymentProfile =
+	checkpointProfile === undefined
+		? null
+		: WorkspaceCheckpointPodProfileV1Schema.parse(
+				JSON.parse(checkpointProfile),
+			);
 
 /** Private deployment readback; never registered as an HTTP route. */
 export function readPlatformSessionReserveDeploymentV1() {

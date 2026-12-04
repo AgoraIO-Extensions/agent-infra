@@ -25,6 +25,7 @@ import {
 import { PostgresWorkspaceCheckpointStoreV1 } from "../../../packages/platform-store/src/workspace-checkpoint-store.js";
 import { HttpProtocolError } from "./http/common.js";
 import { registerWorkspaceCheckpointRoutesV1 } from "./http/workspace-checkpoint-routes.js";
+import { loadPlatformApiAssembly } from "./index.js";
 
 const maxPartBytes = 2 * 1024 ** 2;
 
@@ -62,6 +63,39 @@ afterAll(async () => {
 const token = "workspace-checkpoint-test-service-value";
 const namespace = "fixture-sandboxes";
 const root = "/internal/v1/files/conversations";
+
+it("publishes the API deployment profile before returning the serving assembly and clears it when disabled", async () => {
+	const fixture = new URL(
+		"../../../tests/fixtures/platform-api-deployment.mjs",
+		import.meta.url,
+	).href;
+	const profile = {
+		namespace,
+		templateImage: `registry.example.test/pi@sha256:${"a".repeat(64)}`,
+		initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
+		volumeBytes: 16 * 1024 ** 3,
+		ephemeralStorageBytes: 20 * 1024 ** 3,
+	};
+	for (const configured of [profile, null]) {
+		const source = `
+			import { createPlatformApiAssemblyInput as fixture } from ${JSON.stringify(fixture)};
+			export function createPlatformApiAssemblyInput() {
+				return { ...fixture(), databaseUrl: ${JSON.stringify(database.databaseUrl)} };
+			}
+			export const workspaceCheckpointDeploymentProfile = ${JSON.stringify(configured)};
+		`;
+		const assembly = await loadPlatformApiAssembly(
+			`data:text/javascript,${encodeURIComponent(source)}`,
+		);
+		try {
+			expect(
+				await sql`select profile from platform.workspace_checkpoint_deployment_profiles where template_id='pi'`,
+			).toEqual([{ profile: configured }]);
+		} finally {
+			await assembly.close();
+		}
+	}
+});
 
 function appFor(
 	storage: ObjectStorageDataV1,
