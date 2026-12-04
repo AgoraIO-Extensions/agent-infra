@@ -403,7 +403,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	const evidenceFiles: { imageDigest: string; file: string }[] = [...capacity.evidence];
 	const retained = parseRetainedTemplateMeasurements(capacity.retainedTemplateMeasurements, templates.templates, Boolean(acs));
 	if (files.codexTrial) assert(retained.every((entry) => entry.templateId === "codex"), "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
-	const retainedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, capacity);
+	const retainedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, capacity, acs);
 	const evidence = await currentCapacityEvidence(evidenceFiles, profiles, capacity, retainedPolicies);
 	// One measured receipt either becomes the first full-key approval or re-verifies the existing one.
 	// Returns the new approval, if any.

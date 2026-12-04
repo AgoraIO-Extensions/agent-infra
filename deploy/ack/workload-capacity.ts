@@ -87,8 +87,10 @@ if (policy.sessionRuntimePlacement) {
   assert(/^acs-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
  }
 	if (policy.retainedNativeEci === true) {
-		assert(value.sourceCommit === policy.sourceSha && value.sessionRuntimePlacement === undefined &&
-			/^eci-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
+		assert(value.scope === "ack-runtime-capacity" && typeof policy.sourceSha === "string" &&
+			/^[a-f0-9]{40}$/u.test(policy.sourceSha) && value.sourceCommit === policy.sourceSha &&
+			value.sessionRuntimePlacement === undefined && /^eci-[a-z0-9]{1,64}$/u.test(value.computeInstanceId ?? ""),
+			"CAPACITY_COMPUTE_DRIFT");
 		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
 	}
 	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
@@ -180,17 +182,38 @@ export function parseRetainedTemplateMeasurements(value: unknown, templates: any
 	}).filter(entry => !codexOnly || entry.templateId === "codex");
 }
 
-/** Retained Native measurements in an ACS Session rollout still prove the ECI tuple. */
-export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemplateMeasurement[], templates: any[], policy: any) {
+type DeployedCompute = { agent: "acs" | "eci"; session: "acs" | "eci" };
+
+/** An ACS rollout on either side still requires ECI evidence for retained Native. */
+export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemplateMeasurement[], templates: any[], policy: any, compute?: DeployedCompute) {
 	const policies = new Map<string, typeof policy>();
+	const session = policy.sessionRuntimePlacement?.compute ?? "eci";
+	if (compute) assert(compute.session === session, "CAPACITY_WORKER_COMPUTE_DRIFT");
+	if (policy.codexSessionExecutor !== undefined || (compute?.agent !== "acs" && session !== "acs"))
+		return policies;
 	const current = templates.find(template => template.templateId === "codex");
 	for (const binding of retained) {
-		if (binding.templateId !== "codex" || binding.transport !== undefined || policy.codexSessionExecutor !== undefined)
-			continue;
-		if (policy.sessionRuntimePlacement && isRetainedNativeCodexBinding(binding, current))
+		if (isRetainedNativeCodexBinding(binding, current))
 			policies.set(binding.imageDigest, { ...policy, sessionRuntimePlacement: undefined, retainedNativeEci: true });
 	}
 	return policies;
+}
+
+/** Keep each retained report's outcomes bound to one selected resource hash. */
+export function groupRetainedCapacityOutcomes<Binding extends { imageDigest: string }, Outcome>(
+	targets: readonly { binding: Binding; resourceConfigurationHash: string }[],
+	outcomes: ReadonlyMap<string, Outcome>,
+) {
+	const groups = Map.groupBy(targets, target => target.resourceConfigurationHash);
+	return Array.from(groups, ([resourceConfigurationHash, group]) => {
+		const bindings = group.map(target => target.binding);
+		return {
+			resourceConfigurationHash,
+			targets: bindings,
+			outcomes: new Map(bindings.map(binding => [binding.imageDigest, outcomes.get(binding.imageDigest)])),
+			suffix: groups.size === 1 ? "" : `-${resourceConfigurationHash}`,
+		};
+	});
 }
 
 /** Each retained image needs exactly one full-key profile backed by its measured receipt bytes. */
@@ -287,6 +310,10 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	assert.deepEqual(Buffer.from(actual.bytes), bytes, "CAPACITY_SECRET_DRIFT");
 	assertWorkerCapacityPolicy(actual, input, receipt.resourceConfigurationHash);
 	assert.deepEqual(actual.profiles, profiles.profiles, "CAPACITY_WORKER_PROFILES_DRIFT");
+	if (actual.agentRuntimeCompute === "acs" && input.sessionRuntimePlacement === undefined) {
+		const mountedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, input, { agent: "acs", session: "eci" });
+		if (mountedPolicies.size) validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, mountedPolicies);
+	}
 	const requested = new Set(bodies.filter(body => body.source?.kind === "standard").map(body => body.source.templateId));
 	const current = templates.templates.filter((entry: {templateId: string}) => requested.has(entry.templateId));
 	for (const expected of [...current, ...retained]) {
