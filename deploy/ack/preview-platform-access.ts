@@ -71,8 +71,10 @@ export function verifyPreviewPlatformAccess(
 	const objects: PlatformObject[] = rendered.split(/^---[ \t]*$/mu).filter(part => part.trim()).map(part =>
 		JSON.parse(kube(["create", "--dry-run=client", "--validate=false", "-f", "-", "-o", "json"], part)));
 	const resources = objects.filter(object => expected.has(object.kind));
-	assert(resources.length === expected.size && new Set(resources.map(object => object.kind)).size === expected.size,
-		"PREVIEW_PLATFORM_TEMPLATE_INVALID");
+	const kinds = new Set(resources.map(object => object.kind));
+	assert(resources.length === kinds.size &&
+		kinds.has("MutatingAdmissionPolicy") === kinds.has("MutatingAdmissionPolicyBinding") &&
+		kinds.has("ClusterRole") === kinds.has("ClusterRoleBinding"), "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 	for (const object of resources) {
 		assert(object.metadata.name === expected.get(object.kind) && !object.metadata.namespace, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 		const api = object.apiVersion.split("/")[0];

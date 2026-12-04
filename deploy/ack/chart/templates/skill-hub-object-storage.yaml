@@ -1,8 +1,8 @@
 {{- $skillHub := .Values.skillHub | default dict -}}
 {{- $objectStorage := $skillHub.objectStorage | default dict -}}
 {{- if $objectStorage.enabled }}
-{{- if not $skillHub.enabled }}
-{{- fail "skillHub.objectStorage.enabled requires skillHub.enabled" }}
+{{- if not (or $skillHub.enabled .Values.files.enabled) }}
+{{- fail "skillHub.objectStorage.enabled requires skillHub.enabled or files.enabled" }}
 {{- end }}
 apiVersion: v1
 kind: Service

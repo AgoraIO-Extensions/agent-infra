@@ -109,7 +109,10 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
 {{- if and (hasKey $files $key) (ne (get $files $key) (get $api $key)) -}}{{- fail (printf "%s must match the same release evidence in configuration.api" $key) -}}{{- end -}}
 {{- if hasKey $api $key -}}{{- $_ := set $files $key (get $api $key) -}}{{- end -}}
 {{- end -}}
-{{- $candidate := and (eq .role "worker") (hasKey $files "browser-conformance-candidate.json") -}}
+{{- $candidate := hasKey $files "browser-conformance-candidate.json" -}}
+{{- if and $candidate (ne .role "worker") -}}
+{{- fail "browser-conformance-candidate.json is only accepted for the Worker" -}}
+{{- end -}}
 {{- if and (or (hasKey $api "browser-conformance-adoption.json") $candidate) $root.Values.deploymentRelease -}}
 {{- $release := pick $root.Values.deploymentRelease "source" "version" -}}
 {{- $_ := set $release "manifests" (pick ($root.Values.deploymentRelease.manifests | default dict) "templates-amd64") -}}

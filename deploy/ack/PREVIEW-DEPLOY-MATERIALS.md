@@ -49,12 +49,19 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 `deploy-materials.json` 必须列出 `secrets.json` 引用的部署材料及固定私有材料。写入投递 Secret 前，
 发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突，归档不包含被检查的材料内容。
 每个返回归档核对远端 commit，发布时再校验 `main`。部署归档包含所选槽位的 NetworkPolicy 证据及可选
-enforcer 配置。验收归档包含所选证书描述，用来验证 OIDC origin。非 p1 的具名 Task 通过 `accept` 的控制输入供给，
+enforcer 配置。空槽首装先按工作流 Spec §10.2 运行 `prepare-namespace`。用其准备回执里的真实 UID，
+沿 [NetworkPolicy 操作入口](ACK-REDEPLOY-WORKFLOW.md) 的已批准探针取证，随后按所选槽位发布证据。
+准备归档只含 `environments/<slot>/lane.json` 和 `.secrets/<slot>/material/installation.json`。
+正常部署在业务写入前重新校验该 UID；若替换安装后 UID 已变，需要对新 UID 重新取证。验收归档包含所选证书描述，用来验证 OIDC origin。非 p1 的具名 Task 通过 `accept` 的控制输入供给，
 其余命令不接收该值。p1 保留原有部署和验收归档合同。
 
 预览槽位配置 `platformApi.oidcClientSecretRef` 时，API 目录快照 Adapter 从
 `/var/run/agent-infra/directory-snapshot/read-token` 读取同槽位 `secrets.directoryRuntime` 的 `read-token`。
 该键为必需的 API 专用只读投影，文件模式 `0440`。目录 TLS 密钥及其他键仍由目录服务使用。
+
+非 p1 部署可选的 `config/worker/browser-conformance-candidate.json` 使用候选 Scope schema，
+在归档时与所选 namespace、请求 source SHA 和有效期核对。部署 release 文件由 Chart 派生，
+Worker 根据实际 Prepare run/attempt、当前用户和模板 digest 复核。该候选 Scope 只投影给 Worker。
 
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；

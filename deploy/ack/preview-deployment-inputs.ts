@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { prefixPattern } from "../release/image-mirror.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
-import { parseNetworkPolicyEvidence } from "./networkpolicy-evidence.ts";
+import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -259,7 +260,45 @@ const modelEvidenceFiles = new Map([
 const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
 const identityPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
-function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, acceptance?: Record<string, unknown>) {
+function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknown, env: NodeJS.ProcessEnv) {
+	const module = new URL("../../packages/contracts/src/runtime/browser-release-adoption.ts", import.meta.url);
+	const require = createRequire(module);
+	try {
+		require.resolve("zod");
+	} catch {
+		execFileSync("pnpm", ["--filter", "@agent-infra/contracts", "install", "--prod", "--frozen-lockfile", "--ignore-scripts"], {
+			cwd: fileURLToPath(new URL("../../", import.meta.url)), env, timeout: 10 * 60_000, stdio: "ignore",
+		});
+	}
+	const { BrowserReleaseCandidateV1Schema } = require(fileURLToPath(module)) as typeof import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
+	const parsed = BrowserReleaseCandidateV1Schema.safeParse(JSON.parse(bytes.toString("utf8")));
+	check(parsed.success && parsed.data.namespace === namespace && parsed.data.source === source && parsed.data.validUntil > Date.now());
+}
+
+const namespaceInputs = (slot: PreviewSlot) => [
+	`environments/${slot}/lane.json`, `.secrets/${slot}/material/installation.json`,
+];
+
+function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot) {
+	const [lanePath, installationPath] = namespaceInputs(slot) as [string, string];
+	const required = (path: string) => {
+		const bytes = data.read(path);
+		if (!bytes) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+		return bytes;
+	};
+	const laneBytes = required(lanePath);
+	const installationBytes = required(installationPath);
+	const lane = JSON.parse(laneBytes.toString("utf8"));
+	const identity = JSON.parse(installationBytes.toString("utf8"));
+	check(lane.namespace === `agent-infra-preview-${slot}` && lane.release === "agent-infra" &&
+		(lane.environment === slot || (slot === "p1" && lane.environment === undefined)) &&
+		identityPattern.test(lane.cluster?.kubeSystemUid) && identity.schemaVersion === 1 &&
+		identity.environment === slot && identity.namespace === lane.namespace && identityPattern.test(identity.installationId) &&
+		(identity.namespaceUid === undefined || identityPattern.test(identity.namespaceUid)));
+	return packedInputs({ [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") }, slot);
+}
+
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>) {
 	const paths = slotPaths(slot);
 	const environment = `environments/${slot}/`;
 	const files: Record<string, string> = Object.create(null);
@@ -277,6 +316,7 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 	if (command === "deploy") {
 		const evidence = parseNetworkPolicyEvidence(JSON.parse(read(paths.secrets + "evidence.json", true)!.toString("utf8")));
 		check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
+		verifyNetworkPolicyEvidenceTime(evidence, Date.now());
 		const optional = read(paths.secrets + "networkpolicy-config.json");
 		if (optional) parseNetworkPolicyDeploymentConfigV1(JSON.parse(optional.toString("utf8")));
 		const descriptorFile = read(environment + "deploy-materials.json", true)!;
@@ -289,9 +329,18 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			descriptor.installationId === identity?.installationId && identity.schemaVersion === 1 && identity.environment === slot &&
 			identity.namespace === descriptor.namespace && descriptor.namespaceUid === identity.namespaceUid &&
 			identityPattern.test(descriptor.installationId) && identityPattern.test(descriptor.version) &&
-			(descriptor.namespaceUid === undefined || identityPattern.test(descriptor.namespaceUid)) &&
+			(descriptor.namespaceUid === undefined || (identityPattern.test(descriptor.namespaceUid) && descriptor.namespaceUid === evidence.namespace.uid)) &&
 			descriptor.files && typeof descriptor.files === "object" && !Array.isArray(descriptor.files) &&
 			manifest?.items && typeof manifest.items === "object" && !Array.isArray(manifest.items));
+		const candidateName = "browser-conformance-candidate.json";
+		const workerCandidate = "config/worker/" + candidateName;
+		check(!Object.hasOwn(descriptor.files, workerCandidate));
+		for (const path of ["config/api/" + candidateName, "config/api/browser-deployment-release.json", "config/worker/browser-deployment-release.json"]) {
+			check(!Object.hasOwn(descriptor.files, path) && !data.contains(paths.secrets + path));
+		}
+		const scope = read(paths.secrets + workerCandidate);
+		if (scope) verifyBrowserCandidate(scope, lane.namespace, sourceSha, env);
+
 		const targets = Object.keys(descriptor.files);
 		check(targets.length > 0 && targets.length <= 64 && targets.every(path =>
 			materialTarget.test(path) && path !== "material/installation.json" &&
@@ -376,7 +425,10 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const slot = previewSlot(inputs?.slot);
 	const name = slot + "-deploy-input";
 	if (inputs?.command === "destroy" && inputs.confirm_slot !== slot) throw new Error("PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
-	check(inputs?.command === "deploy" || inputs?.command === "destroy" || inputs?.command === "accept");
+	check(inputs?.command === "deploy" || inputs?.command === "destroy" || inputs?.command === "accept" || inputs?.command === "prepare-namespace");
+	if (inputs.command === "prepare-namespace") {
+		check([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot);
+	}
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);
@@ -384,8 +436,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const { commit, source, remoteHead } = data;
 		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
-		const bytes = slot === "p1" ? packInputs(data.legacy(), commit, slot, acceptance)
-			: publishableInputs(data, slot, inputs.command, inputs.source_sha, acceptance);
+		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
+			: slot === "p1" ? packInputs(data.legacy(), commit, slot, acceptance)
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance);
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
 		const bind = { ...id, slot, commit, sha256: sha(bytes) };
@@ -424,8 +477,10 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	const packed = decode(data?.["inputs.gz"]);
 	check(sha(packed) === bind.sha256);
 	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
-	check(files && typeof files === "object" && !Array.isArray(files) && paths.required.every(path=>Object.hasOwn(files,path)));
-	check(Object.keys(files).every(paths.allowed));
+	const preparing = inputs.command === "prepare-namespace";
+	const required = preparing ? namespaceInputs(slot) : paths.required;
+	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path => Object.hasOwn(files, path)));
+	check(Object.keys(files).every(preparing ? path => required.includes(path) : paths.allowed));
 	const root = join(work, "agent-infra");
 	mkdirSync(root, {mode:0o700});
 	for (const [path, content] of Object.entries(files)) {

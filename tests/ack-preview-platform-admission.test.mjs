@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { readPlatformSessionAdmissionV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import { verifyPreviewPlatformAccess } from "../deploy/ack/preview-platform-access.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
 const render = (namespace) =>
@@ -70,3 +74,74 @@ for (const slot of ["p2", "p5"]) {
 		},
 	);
 }
+
+test("preview platform access checks only the installed contracts selected by the Helm values", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "preview-platform-access-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	for (const [id, session, operations] of [
+		["p2", false, false],
+		["p2", true, false],
+		["p2", false, true],
+		["p1", true, true],
+	]) {
+		const namespace = `agent-infra-preview-${id}`;
+		const target = { id, namespace, laneRoot: root };
+		const values = {
+			sessionRuntimeScheduling: {
+				enabled: session,
+				manageAdmissionPolicy: false,
+			},
+			operations: {
+				enabled: operations,
+				clusterReads: false,
+				namespacePrefixedRoleName: true,
+			},
+		};
+		const saved = {};
+		const reads = [];
+		let owner = id;
+		const kube = (args, input) => {
+			if (args[0] === "create") {
+				const object = parseAllDocuments(input).at(0).toJSON();
+				saved[object.kind] = object;
+				return JSON.stringify(object);
+			}
+			assert.equal(args[0], "get");
+			const kind = args[1].split(".")[0];
+			const object = saved[kind];
+			assert.equal(args[2], object.metadata.name);
+			reads.push(kind);
+			return JSON.stringify({
+				...object,
+				metadata: {
+					...object.metadata,
+					annotations: { [`agent-infra.agora.io/${owner}-platform`]: owner },
+					labels: {
+						"app.kubernetes.io/managed-by": "agent-infra-preview-installer",
+					},
+				},
+			});
+		};
+		writeFileSync(join(root, `values-${id}.yaml`), JSON.stringify(values));
+		writeFileSync(join(root, `values-generic-chart-${id}.yaml`), "{}");
+		const verify = () =>
+			verifyPreviewPlatformAccess(target, chart, root, process.env, kube);
+		assert.doesNotThrow(verify);
+		assert.deepEqual(reads, [
+			...(operations ? ["ClusterRole", "ClusterRoleBinding"] : []),
+			...(session
+				? ["MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"]
+				: []),
+		]);
+		if (session || operations) {
+			owner = "p5";
+			assert.throws(verify, /PREVIEW_PLATFORM_ACCESS_INVALID/);
+		}
+		if (operations) {
+			owner = id;
+			values.operations.namespacePrefixedRoleName = false;
+			writeFileSync(join(root, `values-${id}.yaml`), JSON.stringify(values));
+			assert.throws(verify, /PREVIEW_PLATFORM_TEMPLATE_INVALID/);
+		}
+	}
+});

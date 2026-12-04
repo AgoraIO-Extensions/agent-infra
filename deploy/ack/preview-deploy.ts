@@ -5,8 +5,11 @@ import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSy
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { assertSourceOnMain } from "../release/image-mirror.ts";
+import { previewArtifactReader } from "../release/preview-artifact.ts";
+import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewAcceptance } from "./preview-accept.ts";
-import { bootstrapPreviewInstallation, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { bootstrapPreviewInstallation, preparePreviewNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
@@ -19,7 +22,7 @@ import { checkoutSource } from "./source-checkout.ts";
 const repository = "AgoraIO-Extensions/agent-infra";
 const gitSha = /^[a-f0-9]{40}$/u;
 const branchHash = (branch: string) => createHash("sha256").update(branch).digest("hex");
-type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "destroy" } | { command: "accept" });
+type Inputs = { slot: PreviewSlot } & ({ command: "deploy"; branch: string; sourceSha: string; replace: boolean } | { command: "prepare-namespace"; branch: string; sourceSha: string } | { command: "destroy" } | { command: "accept" });
 
 type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: string;
@@ -70,6 +73,10 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 	if (inputs?.command === "destroy") {
 		assert(inputs.confirm_slot === slot, "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 		return { slot, command: "destroy" };
+	}
+	if (inputs?.command === "prepare-namespace") {
+		assert([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+		return { slot, command: "prepare-namespace", ...previewSource(inputs.branch, inputs.source_sha) };
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");
 	assert([undefined, false, true, "false", "true"].includes(inputs.replace), "PREVIEW_REPLACE_INPUT_INVALID");
@@ -153,6 +160,26 @@ export function confirmDestroyTarget(target: DestroyTarget, live: DestroyObserva
 	return uid;
 }
 
+function verifyPreparationSource(branch: string, sourceSha: string, env: NodeJS.ProcessEnv) {
+	assert(env.GH_TOKEN, "PREVIEW_SOURCE_INVALID");
+	const { json } = previewArtifactReader(env, env.GH_TOKEN);
+	const ref = json("git/ref/heads/" + branch.split("/").map(encodeURIComponent).join("/"));
+	assert(ref.ref === "refs/heads/" + branch && ref.object?.type === "commit" && gitSha.test(ref.object.sha), "PREVIEW_SOURCE_INVALID");
+	for (const head of new Set([ref.object.sha, env.GITHUB_SHA!])) {
+		if (head !== sourceSha) assertSourceOnMain(json(`compare/${sourceSha}...${head}?per_page=1`));
+	}
+}
+
+export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: PreviewSlot, clusterUid: string, uid: string | undefined, now = Date.now()) {
+	try {
+		const evidence = parseNetworkPolicyEvidence(JSON.parse(readFileSync(evidenceFile, "utf8")));
+		assert(uid && evidence.cluster.kubeSystemNamespaceUid === clusterUid && evidence.namespace.name === previewNamespace(slot) && evidence.namespace.uid === uid);
+		verifyNetworkPolicyEvidenceTime(evidence, now);
+	} catch {
+		throw new Error("PREVIEW_NETWORKPOLICY_INPUT_INVALID");
+	}
+}
+
 export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const inputs = previewCommand(original);
 	const namespace = previewNamespace(inputs.slot);
@@ -162,7 +189,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 	const fd = openPreviewLog(log);
 	let config: string | undefined;
 	let logsReady = false;
-	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" } = {
+	const result: { slot: PreviewSlot; command: string; passed: boolean; revision?: number; sourceSha?: string; logParts?: number; accept?: PreviewAcceptance; state?: "destroyed" | "empty" | "namespace-prepared"; namespace?: string; namespaceUid?: string } = {
 		slot: inputs.slot, command: inputs.command, passed: false,
 	};
 	const kube = (args: string[], input?: string) => execFileSync("kubectl",
@@ -170,6 +197,12 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim();
 	try {
 		config = slotKubeconfig(work, original);
+		if (inputs.command === "prepare-namespace") {
+			verifyPreparationSource(inputs.branch, inputs.sourceSha, original);
+			const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot);
+			Object.assign(result, preparePreviewNamespace({ id: inputs.slot, laneRoot, kubeconfig: config }, original, kube), { passed: true });
+			return;
+		}
 		assert(kube(["auth", "can-i", "create", "secrets", "-n", logNamespace]) === "yes", "PREVIEW_LOG_STORAGE_UNAVAILABLE");
 		logsReady = true;
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
@@ -186,6 +219,20 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets", inputs.slot, "material/relay-key"),
 			AGENT_INFRA_PREVIEW_LOG_FILE: log,
 		};
+		const network = inputs.command === "deploy" ? networkPolicyEnvironment(laneRoot, inputs.slot) : undefined;
+		Object.assign(env, network);
+		const assertEvidenceCurrent = (allowTerminating = false) => {
+			if (!network || inputs.command !== "deploy") return;
+			const live = kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]);
+			const metadata = live ? JSON.parse(live).metadata : undefined;
+			const preparedSource = metadata?.annotations?.[`agent-infra.agora.io/${inputs.slot}-prepared-source`];
+			if (inputs.slot === "p1" && !preparedSource) return;
+			assert(metadata?.name === namespace && metadata.labels?.["agent-infra.agora.io/environment"] === inputs.slot &&
+				(allowTerminating || !metadata.deletionTimestamp) && (!preparedSource || metadata.labels["agent-infra.agora.io/preview-status"] !== "initializing" ||
+					preparedSource === inputs.sourceSha), "PREVIEW_NAMESPACE_PREPARE_INVALID");
+			verifyPreviewEvidenceNamespace(network.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, inputs.slot, lane.cluster.kubeSystemUid, metadata.uid);
+		};
+		if (inputs.command === "deploy") assertEvidenceCurrent(inputs.replace);
 		const destroy = (uid: string) => {
 			appendFileSync(fd, "destroy\n");
 			destroyPreviewInstallation(slot, uid, work, { ...env, CONFIRM_DESTROY: namespace + "/" + uid }, kube);
@@ -226,7 +273,6 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
 				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
-				Object.assign(env, networkPolicyEnvironment(laneRoot, inputs.slot));
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
@@ -243,6 +289,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
 				assertMaterialsCurrent?.();
+				assertEvidenceCurrent(inputs.replace);
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace,
 					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), uid => { assertMaterialsCurrent?.(); destroy(uid); },
 					(runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
@@ -250,6 +297,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
 				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
+				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
 				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, assertMaterialsCurrent });
 				const after = previewStatus("status", env);

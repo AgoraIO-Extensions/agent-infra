@@ -1,3 +1,4 @@
+import { networkEvidenceMaxAgeMsV1 } from "../../packages/platform-core/src/maintenance-network-evidence.ts";
 import { splitNetworkPolicyVariantV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { matchesComputeLabelsV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
@@ -261,4 +262,19 @@ export function parseNetworkPolicyEvidence(value: unknown) {
 			record(probe.deny, ["at", "outcome", "policyUid"], "EVIDENCE_INVALID");
 	}
 	return evidence;
+}
+
+export function instant(value: unknown, code: string): number {
+	const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
+	if (!Number.isFinite(time) || new Date(time).toISOString() !== value) fail(code);
+	return time;
+}
+
+export function verifyNetworkPolicyEvidenceTime(evidence: Record<string, unknown>, now: number) {
+	const observedAt = instant(evidence.observedAt, "EVIDENCE_INVALID");
+	const expiresAt = instant(evidence.expiresAt, "EVIDENCE_INVALID");
+	if (observedAt > now || expiresAt <= observedAt) fail("EVIDENCE_INVALID");
+	if (now >= expiresAt || now - observedAt > networkEvidenceMaxAgeMsV1 || expiresAt - observedAt > networkEvidenceMaxAgeMsV1)
+		fail("EVIDENCE_EXPIRED");
+	return { observedAt, expiresAt };
 }
