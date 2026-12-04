@@ -130,8 +130,18 @@ describe("Workload readiness proof isolation", () => {
 			).toThrow();
 		},
 	);
+	it("reports invalid claims in a correctly signed grant as a grant denial", () => {
+		expect(() =>
+			verify(signed({ ...claims, purpose: "turn.submit" }), "worker-a"),
+		).toThrow(
+			expect.objectContaining({
+				code: "RUNTIME_READINESS_GRANT_INVALID",
+				diagnostic: "grant",
+				httpStatus: 403,
+			}),
+		);
+	});
 	it.each([
-		["purpose", "turn.submit"],
 		["audience", "runtime_host"],
 		["issuer", "foreign"],
 		["workerId", "worker-b"],

@@ -829,6 +829,7 @@ describe("authenticated Workload Runtime probe", () => {
 		["throwing loggers", "http", 403, "binding", 0],
 		["grant binding", "http", 403, "binding", 0],
 		["grant signature", "http", 403, "signature", 0],
+		["grant issuer", "http", 403, "grant", 0],
 		["grant validity", "http", 403, "validity", 0],
 		["native probe failure", "http", 503, null, 1],
 		["body read failure", "response_read", 200, null, 1],
@@ -901,7 +902,10 @@ describe("authenticated Workload Runtime probe", () => {
 						scenario === "grant signature"
 							? new Map()
 							: new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
-					expectedIssuer: runtimeAuth.grantIssuer,
+					expectedIssuer:
+						scenario === "grant issuer"
+							? "another-readiness-issuer"
+							: runtimeAuth.grantIssuer,
 					...(scenario === "grant validity" ? { now: () => 0 } : {}),
 				}),
 				store: await FileRuntimeStore.open(join(directory, "host.json")),

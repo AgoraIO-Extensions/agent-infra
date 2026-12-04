@@ -9,7 +9,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { RuntimeHostError } from "./errors.js";
 
-type ReadinessGrantDenial = "signature" | "validity" | "binding";
+type ReadinessGrantDenial = "signature" | "grant" | "validity" | "binding";
 
 function denied(reason?: ReadinessGrantDenial): never {
 	throw new RuntimeHostError(
@@ -70,6 +70,7 @@ export function createWorkloadReadinessVerifierV1(options: {
 				)
 			)
 				denied();
+			reason = "grant";
 			const claims = WorkloadReadinessGrantClaimsV1Schema.parse(
 				JSON.parse(utf8.decode(decode(payloadPart))),
 			);
