@@ -355,7 +355,7 @@ function templatePreflightPassed(job) {
 function readMountedPreflightInput(job, component, project) {
 	const name = `platform-${component}`;
 	const kubectl = (...args) => JSON.parse(run([
-		"--kubeconfig", job.kubeconfig, "-n", job.namespace, ...args, "--request-timeout=15s",
+		"--kubeconfig", job.kubeconfig, "-n", job.namespace, "--request-timeout=15s", ...args,
 	], undefined, 20_000));
 	const deployment = kubectl("get", "deployment", `agent-infra-${component}`, "-o", "json");
 	const count = deployment.spec?.replicas ?? 1;

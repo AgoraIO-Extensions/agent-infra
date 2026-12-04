@@ -3648,19 +3648,25 @@ test("standalone retained preflight binds the installed API release and Worker t
 		join(dir, "kubectl"),
 		`#!${process.execPath}
 const state = JSON.parse(process.env.MOCK_INPUTS);
-const [operation, kind, name] = process.argv.slice(6);
+const args = process.argv.slice(6);
+const requestTimeout = args[0] === "--request-timeout=15s";
+if (requestTimeout) args.shift();
+const [operation, kind, name, selector] = args;
 const component = (operation === "exec" ? kind : name ?? kind).endsWith("worker") ? "worker" : "api";
 const pod = state.pods[component];
 let value;
-if (operation === "exec") value = component === "api" ? state.api : state.worker;
-else if (operation === "get") {
+if (operation === "exec") {
+	const separator = args.indexOf("--");
+	if (!requestTimeout || separator < 0 || args.slice(separator + 1).some(arg => arg.startsWith("--request-timeout"))) process.exit(92);
+	value = component === "api" ? state.api : state.worker;
+} else if (operation === "get") {
 	if (kind === "namespace") value = { metadata: name === "kube-system" ? { uid: state.target.clusterUid } : {
 		name, uid: state.target.namespaceUid, labels: { "agent-infra.agora.io/bootstrap-id": state.target.installationId },
 	} };
 	else if (kind === "deployment") value = { metadata: { uid: component, generation: 1 }, status: {
 		observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1,
 	}, spec: { template: { spec: pod.spec } } };
-	else if (kind === "pods") value = { items: [state.pods[process.argv[9].endsWith("worker") ? "worker" : "api"]] };
+	else if (kind === "pods") value = { items: [state.pods[selector.endsWith("worker") ? "worker" : "api"]] };
 	else if (kind === "replicaset") value = { metadata: { uid: pod.metadata.uid + "-rs",
 		ownerReferences: [{ kind: "Deployment", controller: true, uid: component }] } };
 	else if (kind === "pod") value = pod;
