@@ -130,7 +130,9 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
 
    `ACK_4438_INSTALLER_KUBECONFIG` 只在现有安装者执行位置引用原路径。
    跨 namespace 的 Ingress 列表权限只读，用于排除相同主机或通配主机占用。
-   恢复回执只保存该检查的固定范围及共享路由摘要。
+   原 Ingress Controller 的 Deployment、ConfigMap 和发布 Service 仅允许具名读取。
+   恢复回执保存入口、签发方和共享路由摘要。续做和清理必须匹配原恢复回执的边界，
+   现场读取结果中的就绪状态与单独登记的清理授权可独立变化。
 2. 配置只允许受保护 main 的 `ack-4438-receivers` Environment，使用原 runner
    的 audience 和 CA。该 Environment 的 `ACK_4438_INSTALLATION` 先仅设置
    `namespaceUid` 和 `declarationDigest`。声明摘要从同一已评审源码计算。
@@ -144,7 +146,10 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
 
    此时 `status` 校验真实专用 OIDC、准入和具名目标，提交合法与越界服务端 dry-run。
    它保留实际运行及拒绝回执。安装者收齐旧生产及其他无权路径的真实回执前，恢复与
-   清理入口保持停用。旧生产授权由其负责人收窄后，用旧主体的真实会话重复检查。
+   清理入口保持停用。旧生产授权由原生产权限负责人按
+   [#4630](https://github.com/AgoraIO-Extensions/agent-infra/issues/4630) 的 AC-1 与 AC-2
+   收窄。该负责人交付专用身份和已撤旧授权的回执，经旧生产主体与现用生产身份
+   的真实会话补核对本接收端具名写入和 Secret 读取的拒绝。
    用 `kubectl auth whoami -o json` 核对身份。用原具名对象的合法样本验证
    create、update、patch 和 delete 获得授权或准入拒绝，输入不含真实材料。
    用实际身份提交具名 `SelfSubjectAccessReview`，确认两个认证 Secret 和 TLS
@@ -155,7 +160,10 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
    端口与有效入出站策略完成安装预检。用受控探针等效布置获取允许对照，验证
    原 Ingress 控制器可达、其他来源不可直连及未放行出站被拒。按证据中的 UID
    回收探针。把有效策略及实际配置、源与目标、允许和拒绝结果留在受保护回执。
-   发现放置、策略或入口来源变更时重新验证。
+   预检前后执行 `node deploy/ack/external-service-acceptance/materials.ts network-controller`，
+   确认两次摘要一致，连同探针结果一起留存，并将同一摘要登记为
+   `networkControllerDigest`。入口 Deployment 的 selector 和 Pod 模板、Ingress
+   配置及发布 Service 发生变更时，须重新验证现场网络边界。
 4. 权限与配额门禁通过后，从原验收 Owner 的受保护交接提供 A/B 材料文件。
    文件各含固定 `side`、独立 `credential` 和 `subjects`。每个批准项只含
    `subjectId`、`ref`、`displayName`、`version`。只提供该侧获准合成材料。
@@ -166,8 +174,10 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
      "$namespace_uid" "$protected_material_a" "$protected_material_b" > "$protected_material_receipt"
    ```
 
-   若只成功写入一侧，留存已写侧创建回执，安装者先核对并完成该次装配，再补
-   齐未创建的一侧。既有同名 Secret 须核对原创建证据。将真实授权、网络、材料
+   若只成功写入一侧，重跑时把原受保护材料回执作为最后一个参数，并将输出写到
+   新回执文件。工具核对已写侧原 UID 和不可变内容，仅对缺失侧执行 dry-run 与
+   创建。续做保留缺失认证 Secret 及两个签发用 Secret 的容量。同名对象没有原
+   创建回执时停止。将真实授权、网络、材料
    回执各自的 SHA-256 随原两项绑定字段写入受保护 Environment 变量，字段依次为
    `accessReceiptSha256`、`networkReceiptSha256`、`materialReceiptSha256`。
    权限、数据面和材料回执由安装者保留，工作流只取脱敏摘要。
@@ -182,8 +192,8 @@ gh workflow run restore-ack-4438-receivers.yml --ref main -f operation=status \
 
 工作流只创建缺失对象。续做时为 `restore` 提供同样的两个原运行参数。
 已记录对象必须与原回执的创建 UID 和声明一致。若请求结果未返回且没有可信的
-创建回执，暂停并由安装者用该原运行的 API 审计证据核实。已有对象发生漂移时
-暂停，不在原位更新。每次运行的 `receiver-receipt-<run>-<attempt>` 留有
+创建回执，暂停并由安装者用该原运行的 API 审计证据核实。成功创建的 UID 经审计
+确认后，按下文清理该次恢复，再重新发起恢复。已有对象发生漂移时暂停。每次运行的 `receiver-receipt-<run>-<attempt>` 留有
 写前计划、写入时的版本及现场回读，`status` 可以绑定原写入作就绪对账。
 
 从受控网络用原材料核对标准 TLS、v1 manifest、授权查询和跨侧拒绝。
@@ -200,9 +210,21 @@ node deploy/ack/external-service-acceptance/materials.ts verify \
 
 ### 清理执行
 
-安装者为同一受保护绑定登记 `cleanup`，只包含原 `runId`、`attempt`、
+安装者为同一受保护绑定登记 `cleanup`，包含原 `runId`、`attempt`、
 `ownershipReceiptSha256` 和 `fieldEvidenceSha256`。核对认证 Secret 的创建 UID，
-以及 TLS Secret UID 与原 Certificate UID 的签发关系，独立保留材料归属证据。
+以及已签发 TLS Secret UID 与原 Certificate UID 的关系，独立保留材料归属证据。
+未完成的恢复记录当时实际就绪和签发情况。
+
+若原恢复回执保留写前记录但 API 创建响应丢失，安装者从原保护路径取得该次
+成功创建的 API 审计事件，核对其响应对象、专用 OIDC 和运行标识。用下列命令
+提取脱敏核对结果，并将结果对象登记为 `cleanup.auditedCreation`。清理执行器
+核对该对象与原待写目标、现场 UID 和状态摘要后，以该 UID 为前置条件删除。
+审计事件与原回执留在受保护路径。
+
+```bash
+node deploy/ack/external-service-acceptance/materials.ts audit-create \
+  "$protected_audit_event" "$protected_restore_receipt" "$owner_id" "$repository_id"
+```
 
 ```bash
 gh workflow run restore-ack-4438-receivers.yml --ref main -f operation=cleanup \

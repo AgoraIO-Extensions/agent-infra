@@ -81,6 +81,67 @@ export function ordered(value: unknown): unknown {
 
 export const digest = (value: unknown) =>
 	sha256(JSON.stringify(ordered(value)));
+type RoutingResource = {
+	metadata: {
+		name: string;
+		namespace?: string;
+		uid: string;
+		deletionTimestamp?: string;
+		annotations?: Record<string, string>;
+		labels?: Record<string, string>;
+	};
+	spec?: Record<string, unknown>;
+	data?: Record<string, string>;
+	binaryData?: Record<string, string>;
+	status?: { loadBalancer?: unknown };
+};
+
+export function routeDefinition({ metadata, spec }: RoutingResource) {
+	return {
+		name: metadata.name,
+		uid: metadata.uid,
+		annotations: metadata.annotations,
+		labels: metadata.labels,
+		terminating: Boolean(metadata.deletionTimestamp),
+		spec,
+	};
+}
+
+export function ingressControllerDigest(
+	controller: RoutingResource,
+	config: RoutingResource,
+	publishService: RoutingResource,
+) {
+	const { metadata, spec } = controller;
+	if (
+		[metadata, config.metadata, publishService.metadata].some(
+			(object) =>
+				object.name !== controllerDeployment ||
+				object.namespace !== controllerNamespace ||
+				!object.uid ||
+				object.deletionTimestamp,
+		) ||
+		digest(spec?.selector ?? null) !==
+			digest({ matchLabels: controllerSelector }) ||
+		!spec?.template
+	)
+		return null;
+	return digest({
+		uid: metadata.uid,
+		selector: spec.selector,
+		template: spec.template,
+		config: {
+			...routeDefinition(config),
+			data: config.data,
+			binaryData: config.binaryData,
+		},
+		publishService: {
+			...routeDefinition(publishService),
+			loadBalancer: publishService.status?.loadBalancer,
+		},
+	});
+}
+
 export const resourceId = ({ kind, name }: Descriptor) => `${kind}/${name}`;
 export const resourceName = (side: Side) => `aa4438-mock-${side}`;
 export const materialName = (side: Side) => `${resourceName(side)}-auth`;

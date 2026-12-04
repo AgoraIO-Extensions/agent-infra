@@ -6,10 +6,18 @@ import {
 	bootstrapObjects,
 	writerIdentity,
 } from "../deploy/ack/external-service-acceptance/bootstrap.ts";
-import { workflowInput } from "../deploy/ack/external-service-acceptance/executor.ts";
 import {
+	installationBoundaryDigest,
+	workflowInput,
+} from "../deploy/ack/external-service-acceptance/executor.ts";
+import {
+	controllerDeployment,
+	controllerNamespace,
+	controllerSelector,
 	declaredObjects,
+	ingressControllerDigest,
 	repository,
+	routeDefinition,
 	workflowPath,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 
@@ -110,4 +118,118 @@ test("installer render binds only non-secret writer operations and the fixed can
 		/inputs\.operation != 'status' && 'ack-4438-receivers-write'/,
 	);
 	assert.equal(workflow.concurrency["cancel-in-progress"], false);
+});
+
+test("installation evidence binds ingress inputs and issuer spec independently of cleanup approval", () => {
+	const metadata = {
+		name: controllerDeployment,
+		namespace: controllerNamespace,
+		uid: "controller-uid",
+	};
+	const controller = {
+		metadata,
+		spec: {
+			selector: { matchLabels: controllerSelector },
+			template: { name: "controller" },
+		},
+	};
+	const config = { metadata, data: { "ssl-redirect": "true" } };
+	const service = {
+		metadata,
+		spec: { externalTrafficPolicy: "Cluster" },
+		status: { loadBalancer: { ingress: [{ ip: "192.0.2.10" }] } },
+	};
+	const controllerDigest = ingressControllerDigest(controller, config, service);
+	assert.ok(controllerDigest);
+	assert.notEqual(
+		ingressControllerDigest(
+			controller,
+			{ ...config, data: { "ssl-redirect": "false" } },
+			service,
+		),
+		controllerDigest,
+	);
+	assert.notEqual(
+		ingressControllerDigest(controller, config, {
+			...service,
+			spec: { externalTrafficPolicy: "Local" },
+		}),
+		controllerDigest,
+	);
+	assert.equal(
+		ingressControllerDigest(
+			{ ...controller, spec: { ...controller.spec, selector: {} } },
+			config,
+			service,
+		),
+		null,
+	);
+	const binding = {
+		namespaceUid: "namespace-uid",
+		declarationDigest: "declaration",
+		accessReceiptSha256: "access",
+		networkReceiptSha256: "network",
+		materialReceiptSha256: "material",
+		networkControllerDigest: controllerDigest,
+	};
+	const ingressClass = {
+		metadata: { name: "class", uid: "class-uid" },
+		spec: { controller: "approved" },
+	};
+	const issuer = {
+		metadata: { name: "issuer", uid: "issuer-uid" },
+		spec: { acme: { server: "https://issuer.invalid" } },
+	};
+	const baseline = installationBoundaryDigest(
+		binding,
+		controllerDigest,
+		ingressClass,
+		issuer,
+	);
+	assert.equal(
+		installationBoundaryDigest(
+			{
+				...binding,
+				cleanup: {
+					runId: "1",
+					attempt: "2",
+					ownershipReceiptSha256: "ownership",
+					fieldEvidenceSha256: "field",
+				},
+			},
+			controllerDigest,
+			ingressClass,
+			issuer,
+		),
+		baseline,
+	);
+	assert.notEqual(
+		installationBoundaryDigest(
+			binding,
+			controllerDigest,
+			{
+				...ingressClass,
+				spec: { ...ingressClass.spec, parameters: { name: "new" } },
+			},
+			issuer,
+		),
+		baseline,
+	);
+	assert.notEqual(
+		installationBoundaryDigest(binding, controllerDigest, ingressClass, {
+			...issuer,
+			spec: { acme: { server: "https://changed.invalid" } },
+		}),
+		baseline,
+	);
+	assert.notDeepEqual(
+		routeDefinition(service),
+		routeDefinition({
+			...service,
+			metadata: {
+				...metadata,
+				annotations: { "nginx.ingress.kubernetes.io/rewrite-target": "/" },
+			},
+		}),
+	);
 });

@@ -1,6 +1,8 @@
 import { pathToFileURL } from "node:url";
 import {
 	type Declaration,
+	controllerDeployment,
+	controllerNamespace,
 	declaredObjects,
 	ingressClass,
 	issuer,
@@ -80,11 +82,13 @@ function deploymentChecks(object: Declaration) {
 		securityContext,
 		...pod
 	} = podSpec;
-	const { resources: _resources, ...knownContainer } = receiver!;
+	const { resources, ...knownContainer } = receiver!;
+	const { requests, limits } = resources as Record<string, unknown>;
 	const p = "object.spec.template.spec";
 	const c = `${p}.containers[0]`;
 	return [
 		...declaredFields("object.spec", deployment),
+		empty("object.spec.selector.matchExpressions"),
 		...declaredFields("object.spec.template.metadata", metadata),
 		...declaredFields(p, pod),
 		...declaredFields(`${p}.securityContext`, securityContext),
@@ -99,10 +103,15 @@ function deploymentChecks(object: Declaration) {
 			"imagePullSecrets",
 			"initContainers",
 			"ephemeralContainers",
+			"resources",
+			"resourceClaims",
 		].map((field) => absent(`${p}.${field}`)),
 		`(!has(${p}.serviceAccountName) || ${p}.serviceAccountName == "default")`,
 		size(`${p}.containers`, 1),
 		...declaredFields(c, knownContainer),
+		equal(`${c}.resources.requests`, requests),
+		equal(`${c}.resources.limits`, limits),
+		empty(`${c}.resources.claims`),
 		...[
 			"env",
 			"envFrom",
@@ -310,6 +319,36 @@ export function bootstrapObjects(namespaceUid: string, writer: string) {
 			apiVersion: rbac,
 			kind: "RoleBinding",
 			metadata: { name: bootstrapName, namespace },
+			roleRef: {
+				apiGroup: "rbac.authorization.k8s.io",
+				kind: "Role",
+				name: bootstrapName,
+			},
+			subjects: [subject],
+		},
+		{
+			apiVersion: rbac,
+			kind: "Role",
+			metadata: { name: bootstrapName, namespace: controllerNamespace },
+			rules: [
+				{
+					apiGroups: ["apps"],
+					resources: ["deployments"],
+					verbs: ["get"],
+					resourceNames: [controllerDeployment],
+				},
+				{
+					apiGroups: [""],
+					resources: ["configmaps", "services"],
+					verbs: ["get"],
+					resourceNames: [controllerDeployment],
+				},
+			],
+		},
+		{
+			apiVersion: rbac,
+			kind: "RoleBinding",
+			metadata: { name: bootstrapName, namespace: controllerNamespace },
 			roleRef: {
 				apiGroup: "rbac.authorization.k8s.io",
 				kind: "Role",

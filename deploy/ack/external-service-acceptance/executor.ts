@@ -19,22 +19,29 @@ import {
 } from "./bootstrap.ts";
 import {
 	controllerClass,
+	controllerDeployment,
+	controllerNamespace,
 	type Declaration,
 	declaredObjects,
 	type Descriptor,
 	digest,
 	ingressClass,
+	ingressControllerDigest,
 	issuer,
 	namespace,
 	qualified,
 	repository,
 	restPath,
 	resourceName,
+	resourceTypes,
+	routeDefinition,
 	workflow,
 	workflowPath,
 } from "./objects.ts";
 import { hostFor, sides } from "./receiver.ts";
 import {
+	type AuditedCreation,
+	createFieldManager,
 	type LiveObject,
 	type Operation,
 	ReceiptError,
@@ -121,12 +128,14 @@ type Installation = {
 	declarationDigest: string;
 	accessReceiptSha256: string;
 	networkReceiptSha256: string;
+	networkControllerDigest: string;
 	materialReceiptSha256: string;
 	cleanup?: {
 		runId: string;
 		attempt: string;
 		ownershipReceiptSha256: string;
 		fieldEvidenceSha256: string;
+		auditedCreation?: AuditedCreation;
 	};
 };
 
@@ -164,6 +173,18 @@ function readInstallation(
 				digestPattern.test(binding.cleanup.fieldEvidenceSha256),
 			"ACK_4438_CLEANUP_EVIDENCE_REQUIRED",
 		);
+		const audit = binding.cleanup.auditedCreation;
+		if (audit !== undefined) {
+			ensure(
+				audit &&
+					Object.hasOwn(resourceTypes, audit.kind) &&
+					/^[a-z0-9-]+$/u.test(audit.name) &&
+					namespaceUidPattern.test(audit.uid) &&
+					namespaceUidPattern.test(audit.auditId) &&
+					digestPattern.test(audit.stateDigest),
+				"ACK_4438_AUDIT_EVIDENCE_INVALID",
+			);
+		}
 	}
 	return binding;
 }
@@ -172,6 +193,7 @@ function activationComplete(binding: Installation) {
 	return [
 		binding.accessReceiptSha256,
 		binding.networkReceiptSha256,
+		binding.networkControllerDigest,
 		binding.materialReceiptSha256,
 	].every((value) => typeof value === "string" && digestPattern.test(value));
 }
@@ -238,20 +260,40 @@ type ReadResource = {
 		resourceVersion?: string;
 		deletionTimestamp?: string;
 		labels?: Record<string, string>;
+		annotations?: Record<string, string>;
 	};
 	spec?: Record<string, unknown>;
+	data?: Record<string, string>;
+	binaryData?: Record<string, string>;
 	status?: {
+		loadBalancer?: unknown;
 		phase?: string;
 		conditions?: { type: string; status: string }[];
 		typeChecking?: { expressionWarnings?: unknown[] };
 	};
 };
 
+export function installationBoundaryDigest(
+	binding: Installation,
+	controller: string,
+	liveClass: ReadResource,
+	liveIssuer: ReadResource,
+) {
+	const { cleanup: _cleanup, ...installation } = binding;
+	return digest({
+		installation,
+		controller,
+		ingressClass: routeDefinition(liveClass),
+		issuer: routeDefinition(liveIssuer),
+	});
+}
+
 function kubernetes(
 	config: string,
 	writer: string,
 	binding: Installation,
 	objects: Declaration[],
+	run: Run,
 ) {
 	function request(args: string[], input?: object, ns = namespace) {
 		return spawnSync(
@@ -273,8 +315,8 @@ function kubernetes(
 			},
 		);
 	}
-	function call<T>(args: string[], input?: object): T {
-		const result = request(args, input);
+	function call<T>(args: string[], input?: object, ns = namespace): T {
+		const result = request(args, input, ns);
 		ensure(result.status === 0, "ACK_4438_KUBERNETES_REQUEST_FAILED");
 		return (result.stdout.trim() ? JSON.parse(result.stdout) : null) as T;
 	}
@@ -286,8 +328,8 @@ function kubernetes(
 			"-o",
 			"json",
 		]).items;
-	const read = (name: string) =>
-		call<ReadResource>(["get", name, "-o", "json"]);
+	const read = (name: string, ns = namespace) =>
+		call<ReadResource>(["get", name, "-o", "json"], undefined, ns);
 	const actual = call<{ status?: { userInfo?: { username?: string } } }>([
 		"auth",
 		"whoami",
@@ -324,13 +366,26 @@ function kubernetes(
 		const liveNamespace = read(`namespace/${namespace}`);
 		const liveClass = read(`ingressclass/${ingressClass}`);
 		const liveIssuer = read(`clusterissuer/${issuer}`);
+		const controller = ingressControllerDigest(
+			read(`deployment/${controllerDeployment}`, controllerNamespace),
+			read(`configmap/${controllerDeployment}`, controllerNamespace),
+			read(`service/${controllerDeployment}`, controllerNamespace),
+		);
+		ensure(
+			controller &&
+				(!activationComplete(binding) ||
+					controller === binding.networkControllerDigest),
+			"ACK_4438_NETWORK_EVIDENCE_DRIFT",
+		);
 		ensure(
 			liveNamespace.metadata.uid === binding.namespaceUid &&
 				liveNamespace.metadata.labels?.[namespaceBindingLabel] ===
 					binding.namespaceUid &&
 				liveNamespace.status?.phase === "Active" &&
 				!liveNamespace.metadata.deletionTimestamp &&
+				!liveClass.metadata.deletionTimestamp &&
 				liveClass.spec?.controller === controllerClass &&
+				!liveIssuer.metadata.deletionTimestamp &&
 				liveIssuer.status?.conditions?.some(
 					(condition) =>
 						condition.type === "Ready" && condition.status === "True",
@@ -378,18 +433,13 @@ function kubernetes(
 		);
 		return {
 			namespaceUid: liveNamespace.metadata.uid,
-			installationDigest: digest({
-				installation: binding,
-				ingressClassUid: liveClass.metadata.uid,
-				issuerUid: liveIssuer.metadata.uid,
-			}),
-			sharedRouteDigest: digest(
-				shared.map(({ metadata, spec }) => ({
-					name: metadata.name,
-					uid: metadata.uid,
-					spec,
-				})),
+			installationDigest: installationBoundaryDigest(
+				binding,
+				controller,
+				liveClass,
+				liveIssuer,
 			),
+			sharedRouteDigest: digest(shared.map(routeDefinition)),
 		};
 	}
 	const get = (resource: Descriptor) =>
@@ -420,7 +470,18 @@ function kubernetes(
 			}[];
 			pod.spec.volumes[1]!.secret!.secretName = "aa4438-mock-b-auth";
 			rules[0]!.http.paths[0]!.backend.service.name = "aa4438-mock-b";
-			for (const object of [
+			const extraSelector = structuredClone(deployment);
+			(
+				extraSelector.spec!.selector as Record<string, unknown>
+			).matchExpressions = [
+				{ key: "agent-infra.agora.io/receiver-side", operator: "Exists" },
+			];
+			const wrongResources = structuredClone(deployment);
+			const template = wrongResources.spec!.template as {
+				spec: { containers: { resources: { requests: { cpu: string } } }[] };
+			};
+			template.spec.containers[0]!.resources.requests.cpu = "101m";
+			const denied = [
 				{
 					...map,
 					metadata: { ...map.metadata, name: "aa4438-forbidden-dry-run" },
@@ -428,7 +489,10 @@ function kubernetes(
 				{ ...map, metadata: { ...map.metadata, namespace: "agent-infra" } },
 				wrongMount,
 				wrongRoute,
-			]) {
+				extraSelector,
+				wrongResources,
+			];
+			for (const object of denied) {
 				const result = request(args, object, object.metadata.namespace);
 				ensure(
 					result.status === 1 &&
@@ -438,12 +502,26 @@ function kubernetes(
 					"ACK_4438_NEGATIVE_DRY_RUN_UNCONFIRMED",
 				);
 			}
-			return { positive: objects.length, rejected: 4, identity: writer };
+			return {
+				positive: objects.length,
+				rejected: denied.length,
+				identity: writer,
+			};
 		},
 		create(object: Declaration) {
 			verifyAdmission(object.kind);
 			call(["create", "--dry-run=server", "-f", "-", "-o", "json"], object);
-			return call<LiveObject>(["create", "-f", "-", "-o", "json"], object);
+			return call<LiveObject>(
+				[
+					"create",
+					`--field-manager=${createFieldManager(run)}`,
+					"-f",
+					"-",
+					"-o",
+					"json",
+				],
+				object,
+			);
 		},
 		delete(resource: Descriptor, uid: string) {
 			verifyAdmission(resource.kind);
@@ -515,7 +593,13 @@ async function main() {
 		),
 		{ mode: 0o600 },
 	);
-	const kube = kubernetes(config, writer, binding, candidate.objects);
+	const kube = kubernetes(
+		config,
+		writer,
+		binding,
+		candidate.objects,
+		request.run,
+	);
 	const installationDigest = kube.readBoundary().installationDigest;
 	const preflight =
 		request.operation === "status" && !activationComplete(binding)
@@ -526,6 +610,10 @@ async function main() {
 			...request,
 			...candidate,
 			original,
+			auditedCreation:
+				request.operation === "cleanup"
+					? binding.cleanup?.auditedCreation
+					: undefined,
 			namespaceUid: binding.namespaceUid,
 			installationDigest,
 		},

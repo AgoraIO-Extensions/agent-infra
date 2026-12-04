@@ -2,8 +2,15 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { connect } from "node:tls";
 import { pathToFileURL } from "node:url";
-import { namespaceUidPattern } from "./bootstrap.ts";
-import { materialName, namespace } from "./objects.ts";
+import { namespaceUidPattern, writerIdentity } from "./bootstrap.ts";
+import {
+	controllerDeployment,
+	controllerNamespace,
+	ingressControllerDigest,
+	materialName,
+	namespace,
+	receiverName,
+} from "./objects.ts";
 import {
 	authorizationsPath,
 	hostFor,
@@ -12,6 +19,8 @@ import {
 	readMaterial,
 	sides,
 } from "./receiver.ts";
+
+import { auditedCreationFromEvent } from "./restore.ts";
 
 const installerConfig = process.env.ACK_4438_INSTALLER_KUBECONFIG;
 const quota = "agent-infra-ack-quota";
@@ -69,10 +78,10 @@ function kubectl(args: string[], data?: object) {
 	return result.stdout.trim();
 }
 
-function verifyNamespace(namespaceUid: string) {
+function verifyNamespace(namespaceUid: string, kube = kubectl) {
 	check(
 		namespaceUidPattern.test(namespaceUid) &&
-			kubectl([
+			kube([
 				"get",
 				"namespace",
 				namespace,
@@ -83,10 +92,10 @@ function verifyNamespace(namespaceUid: string) {
 	);
 }
 
-function quotaPlan(namespaceUid: string) {
-	verifyNamespace(namespaceUid);
+function quotaPlan(namespaceUid: string, needed = 4, kube = kubectl) {
+	verifyNamespace(namespaceUid, kube);
 	const resource = JSON.parse(
-		kubectl(["get", "resourcequota", quota, "-o", "json"]),
+		kube(["get", "resourcequota", quota, "-o", "json"]),
 	);
 	const hard = Number(resource.status?.hard?.[secretsCount]);
 	const used = Number(resource.status?.used?.[secretsCount]);
@@ -101,19 +110,27 @@ function quotaPlan(namespaceUid: string) {
 		quota,
 		hard,
 		used,
-		requestedHard: Math.max(hard, used + 4),
+		requestedHard: Math.max(hard, used + needed),
 		resourceVersion: resource.metadata.resourceVersion,
 	};
 }
 
-function stage(namespaceUid: string, paths: string[]) {
-	const materials = pairedInputs(paths);
-	const plan = quotaPlan(namespaceUid);
-	check(
-		plan.hard === plan.requestedHard,
-		"ACK_4438_INSTALLER_SECRET_QUOTA_REQUIRED",
-	);
-	const secrets = materials.map(({ side, raw }) => ({
+type MaterialReceipt = {
+	kind: "Secret";
+	name: string;
+	namespaceUid: string;
+	uid: string;
+};
+
+export function stageMaterials(
+	namespaceUid: string,
+	paths: string[],
+	previous: MaterialReceipt[] = [],
+	kube = kubectl,
+	emit = (record: MaterialReceipt) => console.log(JSON.stringify(record)),
+) {
+	verifyNamespace(namespaceUid, kube);
+	const secrets = pairedInputs(paths).map(({ side, raw }) => ({
 		apiVersion: "v1",
 		kind: "Secret",
 		immutable: true,
@@ -121,17 +138,62 @@ function stage(namespaceUid: string, paths: string[]) {
 		metadata: {
 			namespace,
 			name: materialName(side),
-			labels: {
-				"agent-infra.agora.io/acceptance-receiver": "aa4438-mock-receiver",
-			},
+			labels: { "agent-infra.agora.io/acceptance-receiver": receiverName },
 		},
 		stringData: { "material.json": JSON.stringify(raw) },
 	}));
+	check(
+		previous.length <= sides.length &&
+			new Set(previous.map(({ name }) => name)).size === previous.length &&
+			previous.every(
+				(record) =>
+					record.kind === "Secret" &&
+					record.namespaceUid === namespaceUid &&
+					namespaceUidPattern.test(record.uid) &&
+					secrets.some(({ metadata }) => metadata.name === record.name),
+			),
+		"ACK_4438_MATERIAL_RECEIPT_INVALID",
+	);
+	const missing = [];
 	for (const object of secrets) {
-		kubectl(["create", "--dry-run=server", "-f", "-", "-o", "name"], object);
+		const { name, labels } = object.metadata;
+		const known = previous.find((record) => record.name === name);
+		const raw = kube([
+			"get",
+			"secret",
+			name,
+			"--ignore-not-found",
+			"-o",
+			"json",
+		]);
+		const live = raw ? JSON.parse(raw) : null;
+		check(
+			known
+				? live?.metadata?.uid === known.uid &&
+						live.immutable === true &&
+						live.type === object.type &&
+						Object.entries(labels).every(
+							([key, value]) => live.metadata.labels?.[key] === value,
+						) &&
+						live.data?.["material.json"] ===
+							Buffer.from(object.stringData["material.json"]).toString("base64")
+				: !live,
+			"ACK_4438_MATERIAL_OWNERSHIP_MISMATCH",
+		);
+		if (known) emit({ kind: "Secret", name, namespaceUid, uid: known.uid });
+		else missing.push(object);
 	}
-	for (const object of secrets) {
-		const uid = kubectl(
+	const plan = quotaPlan(namespaceUid, missing.length + 2, kube);
+	check(
+		plan.hard === plan.requestedHard,
+		"ACK_4438_INSTALLER_SECRET_QUOTA_REQUIRED",
+	);
+	for (const object of missing) {
+		kube(["create", "--dry-run=server", "-f", "-", "-o", "name"], object);
+	}
+	for (const object of missing) {
+		verifyNamespace(namespaceUid, kube);
+		const uid = kube(
 			["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"],
 			object,
 		);
@@ -139,14 +201,7 @@ function stage(namespaceUid: string, paths: string[]) {
 			namespaceUidPattern.test(uid),
 			"ACK_4438_INSTALLER_SECRET_UID_MISSING",
 		);
-		console.log(
-			JSON.stringify({
-				kind: "Secret",
-				name: object.metadata.name,
-				namespaceUid,
-				uid,
-			}),
-		);
+		emit({ kind: "Secret", name: object.metadata.name, namespaceUid, uid });
 	}
 }
 
@@ -257,9 +312,58 @@ if (
 			case "quota-plan":
 				console.log(JSON.stringify(quotaPlan(args[0] ?? "")));
 				break;
-			case "stage":
-				stage(args[0] ?? "", args.slice(1));
+			case "stage": {
+				check(
+					args.length === 3 || args.length === 4,
+					"ACK_4438_MATERIAL_FILES_REQUIRED",
+				);
+				const previous = args[3] ? readFileSync(args[3], "utf8").trim() : "";
+				stageMaterials(
+					args[0] ?? "",
+					args.slice(1, 3),
+					previous ? previous.split("\n").map((line) => JSON.parse(line)) : [],
+				);
 				break;
+			}
+			case "network-controller": {
+				const read = (kind: string) =>
+					JSON.parse(
+						kubectl([
+							"get",
+							kind,
+							controllerDeployment,
+							"--namespace",
+							controllerNamespace,
+							"-o",
+							"json",
+						]),
+					);
+				const digest = ingressControllerDigest(
+					read("deployment"),
+					read("configmap"),
+					read("service"),
+				);
+				check(digest, "ACK_4438_NETWORK_EVIDENCE_DRIFT");
+				console.log(digest);
+				break;
+			}
+			case "audit-create": {
+				const [eventPath, receiptPath, ownerId, repositoryId] = args;
+				check(
+					eventPath && receiptPath && ownerId && repositoryId,
+					"ACK_4438_AUDIT_INPUT_REQUIRED",
+				);
+				console.log(
+					JSON.stringify(
+						auditedCreationFromEvent(
+							JSON.parse(readFileSync(eventPath, "utf8")),
+							JSON.parse(readFileSync(receiptPath, "utf8")),
+							writerIdentity(ownerId, repositoryId),
+						),
+					),
+				);
+				break;
+			}
 			case "verify":
 				await checkField(args);
 				break;

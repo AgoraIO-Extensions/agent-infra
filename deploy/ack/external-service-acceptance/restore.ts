@@ -3,13 +3,22 @@ import {
 	type Descriptor,
 	digest,
 	image,
+	namespace,
 	resourceId,
+	restPath,
 } from "./objects.ts";
 
 export type Operation = "restore" | "status" | "cleanup";
 export type Run = { runId: string; attempt: string };
 export type Source = { sha: string; tree: string };
 export type Version = { uid: string; resourceVersion: string };
+export type AuditedCreation = Descriptor & {
+	uid: string;
+	stateDigest: string;
+	auditId: string;
+};
+export const createFieldManager = ({ runId, attempt }: Run) =>
+	`ack4438-${runId}-${attempt}`;
 export type LiveObject = Omit<Declaration, "metadata"> & {
 	metadata: Declaration["metadata"] &
 		Version & { deletionTimestamp?: string; generation?: number };
@@ -44,7 +53,9 @@ export type RestoreReceipt = {
 	plan: (Descriptor & { live: Observation | null })[];
 	resources: ResourceReceipt[];
 	observations: (Descriptor & { live: Observation | null })[];
-	sharedRouteDigest?: string;
+	sharedRouteDigest: string;
+	pendingCreate?: Descriptor;
+	auditedCreation?: AuditedCreation;
 	complete: boolean;
 };
 
@@ -58,6 +69,7 @@ type Input = {
 	codeDigest: string;
 	objects: Declaration[];
 	original?: RestoreReceipt;
+	auditedCreation?: AuditedCreation;
 };
 type Kubernetes = {
 	readBoundary: () => Boundary;
@@ -155,6 +167,56 @@ function observe(
 	};
 }
 
+export function auditedCreationFromEvent(
+	event: {
+		verb?: string;
+		stage?: string;
+		requestURI?: string;
+		auditID?: string;
+		user?: { username?: string };
+		impersonatedUser?: unknown;
+		responseStatus?: { code?: number };
+		responseObject?: LiveObject;
+	},
+	original: RestoreReceipt,
+	writer: string,
+): AuditedCreation {
+	const target = original.pendingCreate;
+	requireValue(
+		target &&
+			original.operation === "restore" &&
+			!original.complete &&
+			event.verb === "create" &&
+			event.stage === "ResponseComplete" &&
+			event.user?.username === writer &&
+			!event.impersonatedUser &&
+			event.responseStatus?.code === 201 &&
+			typeof event.auditID === "string" &&
+			/^[a-f0-9-]{36}$/u.test(event.auditID) &&
+			event.responseObject?.metadata?.namespace === namespace &&
+			typeof event.requestURI === "string" &&
+			event.requestURI.startsWith("/"),
+		"ACK_4438_AUDIT_EVENT_MISMATCH",
+	);
+	const request = new URL(event.requestURI, "https://kubernetes.default.svc");
+	const path = restPath(target);
+	requireValue(
+		request.pathname === path.slice(0, path.lastIndexOf("/")) &&
+			request.searchParams.get("fieldManager") ===
+				createFieldManager(original.run) &&
+			!request.searchParams.has("dryRun"),
+		"ACK_4438_AUDIT_EVENT_MISMATCH",
+	);
+	const observed = observe(event.responseObject, target);
+	requireValue(observed, "ACK_4438_AUDIT_EVENT_MISMATCH");
+	return {
+		...target,
+		uid: observed.uid,
+		stateDigest: observed.stateDigest,
+		auditId: event.auditID,
+	};
+}
+
 function confirmedReceipt(input: Input, keys: Set<string>) {
 	const { original } = input;
 	if (!original) return new Map<string, ResourceReceipt>();
@@ -246,6 +308,13 @@ export function runOperation(
 	report.plan = before;
 	report.observations = before;
 	const recorded = confirmedReceipt(input, new Set(targets.map(resourceId)));
+	if (input.original && operation !== "status") {
+		requireValue(
+			input.original.installationDigest === boundary.installationDigest &&
+				input.original.sharedRouteDigest === boundary.sharedRouteDigest,
+			"ACK_4438_ORIGINAL_BOUNDARY_DRIFT",
+		);
+	}
 	if (operation === "status") {
 		for (const target of before) {
 			const entry = recorded.get(resourceId(target));
@@ -265,10 +334,39 @@ export function runOperation(
 		operation !== "cleanup" || input.original,
 		"ACK_4438_ORIGINAL_RECEIPT_REQUIRED",
 	);
+	const audit = input.auditedCreation;
+	const auditedTarget =
+		audit && before.find((target) => resourceId(target) === resourceId(audit));
+	if (audit) {
+		const pending = input.original?.pendingCreate;
+		requireValue(
+			operation === "cleanup" &&
+				pending &&
+				!input.original?.complete &&
+				auditedTarget &&
+				resourceId(pending) === resourceId(audit) &&
+				!recorded.has(resourceId(audit)) &&
+				input.original?.plan.some(
+					(target) => resourceId(target) === resourceId(audit) && !target.live,
+				) &&
+				(!auditedTarget.live ||
+					(auditedTarget.live.uid === audit.uid &&
+						auditedTarget.live.stateDigest === audit.stateDigest)),
+			"ACK_4438_AUDIT_OWNERSHIP_MISMATCH",
+		);
+		report.auditedCreation = {
+			kind: audit.kind,
+			name: audit.name,
+			uid: audit.uid,
+			stateDigest: audit.stateDigest,
+			auditId: audit.auditId,
+		};
+	}
 	report.resources = [...recorded.values()];
 	persist(report);
 
 	for (const target of before) {
+		if (target === auditedTarget) continue;
 		const owned = recorded.get(resourceId(target));
 		requireValue(
 			target.live
@@ -303,6 +401,8 @@ export function runOperation(
 					object.kind === target.kind && object.metadata.name === target.name,
 			);
 			requireValue(declaration, "ACK_4438_RESOURCE_DECLARATION");
+			report.pendingCreate = { kind: target.kind, name: target.name };
+			persist(report);
 			const live = observe(kube.create(declaration), target);
 			requireValue(live, "ACK_4438_RESOURCE_RESPONSE_INVALID");
 			const { uid, resourceVersion, stateDigest } = live;
@@ -313,6 +413,7 @@ export function runOperation(
 			};
 			recorded.set(resourceId(target), entry);
 			report.resources.push(entry);
+			delete report.pendingCreate;
 			persist(report);
 		}
 	}

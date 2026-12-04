@@ -5,8 +5,11 @@ import {
 	type Descriptor,
 	declaredObjects,
 	resourceId,
+	restPath,
 } from "../deploy/ack/external-service-acceptance/objects.ts";
 import {
+	auditedCreationFromEvent,
+	createFieldManager,
 	type LiveObject,
 	type RestoreReceipt,
 	runOperation,
@@ -64,16 +67,22 @@ function fixture() {
 		operation: "restore" | "status" | "cleanup",
 		original?: RestoreReceipt,
 		options?: { runId: string; attempt: string },
+		auditedCreation?: Descriptor & {
+			uid: string;
+			stateDigest: string;
+			auditId: string;
+		},
 	) =>
 		runOperation(
 			{
 				...candidate,
 				operation,
 				namespaceUid,
-				installationDigest,
+				installationDigest: kube.readBoundary().installationDigest,
 				source,
 				run: options ?? { runId: "10", attempt: "1" },
 				original,
+				auditedCreation,
 			},
 			kube,
 			(receipt) => receipts.push(structuredClone(receipt)),
@@ -185,4 +194,95 @@ test("uncertain writes are never adopted from a matching label without a creatio
 		/OWNERSHIP/,
 	);
 	assert.equal(writes.length, 1);
+});
+
+test("writes refuse installation and shared-route drift across restore runs", () => {
+	for (const changed of ["installationDigest", "sharedRouteDigest"] as const) {
+		for (const operation of ["restore", "cleanup"] as const) {
+			const { execute, kube, writes } = fixture();
+			const original = execute("restore");
+			const before = kube.readBoundary();
+			kube.readBoundary = () => ({ ...before, [changed]: "changed" });
+			assert.throws(
+				() => execute(operation, original, { runId: "14", attempt: "1" }),
+				/ORIGINAL_BOUNDARY_DRIFT/,
+			);
+			assert.equal(writes.length, 9);
+		}
+	}
+});
+
+test("audit-confirmed lost creation can be cleaned up only as the pending target with the original UID", () => {
+	const { execute, kube, live, receipts, writes } = fixture();
+	const create = kube.create;
+	kube.create = (object) => {
+		create(object);
+		throw Error("lost acknowledgment");
+	};
+	assert.throws(() => execute("restore"), /lost acknowledgment/);
+	const original = receipts.at(-1);
+	assert.ok(original);
+	const target = execute("status").observations[0];
+	assert.ok(target?.live);
+	const created = live.get(resourceId(target));
+	assert.ok(created);
+	const path = restPath(target);
+	const writer = "dedicated-test-writer";
+	const event = {
+		verb: "create",
+		stage: "ResponseComplete",
+		user: { username: writer },
+		responseStatus: { code: 201 },
+		auditID: "12345678-1234-1234-1234-123456789abc",
+		requestURI: `${path.slice(0, path.lastIndexOf("/"))}?fieldManager=${createFieldManager(original.run)}`,
+		responseObject: created,
+	};
+	for (const changed of [
+		{ requestURI: `${event.requestURI}&dryRun=All` },
+		{
+			requestURI: event.requestURI.replace(
+				createFieldManager(original.run),
+				"other-run",
+			),
+		},
+		{ user: { username: "other-identity" } },
+		{ impersonatedUser: { username: "unexpected-identity" } },
+	])
+		assert.throws(
+			() =>
+				auditedCreationFromEvent({ ...event, ...changed }, original, writer),
+			/AUDIT_EVENT_MISMATCH/,
+		);
+	const audit = auditedCreationFromEvent(event, original, writer);
+	for (const change of [
+		{ name: "other" },
+		{ uid: "wrong" },
+		{ stateDigest: "changed" },
+	]) {
+		assert.throws(
+			() =>
+				execute(
+					"cleanup",
+					original,
+					{ runId: "13", attempt: "1" },
+					{ ...audit, ...change },
+				),
+			/AUDIT/,
+		);
+	}
+	assert.equal(writes.length, 1);
+	const cleaned = execute(
+		"cleanup",
+		original,
+		{ runId: "14", attempt: "1" },
+		audit,
+	);
+	assert.deepEqual(cleaned.auditedCreation, audit);
+	assert.equal(live.size, 0);
+	kube.create = create;
+	assert.equal(
+		execute("restore", undefined, { runId: "15", attempt: "1" }).resources
+			.length,
+		9,
+	);
 });
