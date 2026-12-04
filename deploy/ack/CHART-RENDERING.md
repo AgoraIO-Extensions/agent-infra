@@ -24,7 +24,7 @@ node --test tests/ack-*.test.ts
 ## 生产 release 等价核对
 
 在 clean checkout 中，使用固定的私有环境版本、release revision、Kubernetes 版本和具名 kubeconfig。
-先按私有仓库规则生成 values，再只读获取该 release 的普通 manifest、Hook 和 metadata。
+先生成该环境的 values（渲染迁入本仓库之前，按部署仓库的 `scripts/render-values.mjs` 生成），再只读获取该 release 的普通 manifest、Hook 和 metadata。
 使用同一 release 名称及 namespace 渲染公共 chart，核对前后 metadata 的 revision 未发生变化。
 
 ```bash

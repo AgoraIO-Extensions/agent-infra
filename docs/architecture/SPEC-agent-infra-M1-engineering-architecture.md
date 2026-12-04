@@ -5639,15 +5639,11 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 #### 21.2.1 正式 lane 发布流程
 
 正式生产 lane 的 namespace/release、chart Secret 归属和迁移顺序遵循[§4.1.1 正式 Helm-native 部署单元](#411-正式-helm-native-部署单元)。
-部署 owner 从干净、source-bound 的 chart checkout 生成非敏感 values 与私有 Secret 文件，先完成目标 cluster、namespace
-标签、release/CAS、镜像 Digest、迁移历史和 hooks 的离线检查，再执行：
-
-```bash
-helm upgrade --install agent-infra ./agent-infra \
-  --namespace agent-infra --create-namespace \
-  -f agent-infra/values.yaml -f agent-infra/values-prod.yaml \
-  --atomic --wait --timeout 15m
-```
+生产发布由[生产部署执行器](SPEC-ai-native-development-workflow.md#103-生产部署执行器)执行：chart 取执行器所在受保护
+main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与渲染输出，分工见
+[ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)。执行器先完成目标 cluster、namespace
+标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
+`agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 
 生产迁移 hooks 必须保持启用；Platform 与 Directory 的迁移在应用 rollout 前按 chart 声明执行。升级失败由 Helm 的
 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
@@ -5657,8 +5653,8 @@ rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 rel
 如果旧 Worker 无法安全接管新版持久状态，部署 owner 先发布可读取并处理该状态、但默认不写入该状态的兼容版本。
 兼容版本通过健康检查后，下一次 Helm 升级才能启用写入，且 `--atomic` 的回退目标仍须能处理已经提交的新版状态。
 证书调谐及不兼容路由的保留状态采用这一顺序。手动回退到兼容版本之前的版本时，由 owner 先停用受影响的 Agent，
-回读其停用与 fence 收敛后再回退。具体步骤见
-私有 Helm 部署手册的升级与回滚章节。
+回读其停用与 fence 收敛后再回退。具体步骤见部署手册的升级与回滚章节；该章节迁入本仓库 `deploy/ack/` 之前
+位于私有 Helm 部署手册。
 
 ### 21.3 本地开发
 
