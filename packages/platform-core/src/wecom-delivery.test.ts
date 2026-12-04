@@ -686,6 +686,9 @@ it.each([
 	[["İstanbul<Th", "InK>隔离样本</think>正文"], "İstanbul正文"],
 	[["前文</th", "ink> <think>隔离样本</think>后文"], "前文后文"],
 	[["前文</think> <Th", "InK>隔离样本</think>正文"], "前文正文"],
+	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
+	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
+	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],
 	[["请使用 <think> 标签"], "请使用 标签"],
 	[["甲\n<思考>隐藏</思考>乙\n<thought>未结束"], "甲\n乙"],
 	[["甲 <TOOL_CALL>隐藏</tool_call>乙"], "甲 乙"],
@@ -739,6 +742,15 @@ it("finalizes an unready reply with the answer so far and the timeout notice (#3
 		revalidate: expect.any(Function),
 	});
 	expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
+});
+it("keeps an ambiguous inline suffix out of the native stream window notice", async () => {
+	const { input } = await sentFor({
+		answerReady: false,
+		executionStatus: "processing",
+		nativeStream: true,
+		textDeltas: ["前文<think>隔离样本", "仍待闭合"],
+	});
+	expect(input?.text).toBe(`前文\n\n${wecomReplyTimeoutTextV1}`);
 });
 it("sends only the timeout notice when nothing has been answered yet (#3077)", async () => {
 	const { input } = await sentFor({

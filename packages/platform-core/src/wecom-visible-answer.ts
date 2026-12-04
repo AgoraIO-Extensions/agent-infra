@@ -40,10 +40,8 @@ const closingTags = reasoningNames.map((name) => `</${name}>`);
 const reasoningTags = [...openingTags, ...closingTags];
 const reasoningTag = reasoningNames.join("|");
 const closingPattern = closingTags.join("|");
-const findClose = new RegExp(closingPattern, "iu");
-const findOpen = new RegExp(openingTags.join("|"), "giu");
+const findOpen = new RegExp(openingTags.join("|"), "iu");
 const findReasoningTag = new RegExp(`<(/?)(${reasoningTag})>`, "giu");
-const longestClosingTag = Math.max(...closingTags.map((tag) => tag.length));
 const orphanClosingTag = new RegExp(
 	`(?:${closingPattern})[ \\t\\n\\r]*`,
 	"giu",
@@ -65,64 +63,27 @@ function pairedReasoningTags(text: string): Map<number, number> {
 	return pairEnds;
 }
 
-function isBlockBoundary(
-	visible: string,
-	buffer: string,
-	index: number,
-): boolean {
-	const preceding = buffer.slice(0, index);
-	const newline = preceding.lastIndexOf("\n");
-	if (newline !== -1) return !preceding.slice(newline + 1).trim();
-	// Indentation may already have been emitted before the split tag arrives.
-	return (
-		!visible.slice(visible.lastIndexOf("\n") + 1).trim() && !preceding.trim()
-	);
-}
-
-/** Replay the original delta boundaries. A trailing possible tag stays hidden until its next delta. */
+/** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
+	const text = deltas.join("");
+	const pairEnds = pairedReasoningTags(text);
 	let visible = "";
-	let held = "";
-	let inside = false;
+	let cursor = 0;
+	let deltaEnd = 0;
 	for (const delta of deltas) {
-		let buffer = held + delta;
-		held = "";
-		const bufferedLength = buffer.length;
-		const pairEnds = findClose.test(buffer)
-			? pairedReasoningTags(buffer)
-			: null;
-		while (buffer) {
-			if (inside) {
-				const close = findClose.exec(buffer);
-				if (!close) {
-					held = buffer.slice(-longestClosingTag);
-					break;
-				}
-				inside = false;
-				buffer = buffer.slice(close.index + close[0].length);
-				continue;
-			}
-			const offset = bufferedLength - buffer.length;
-			// The Agent scrubber removes complete pairs even in the middle of a line.
-			const open = buffer
-				.matchAll(findOpen)
-				.find(
-					(match) =>
-						pairEnds?.has(offset + match.index) ||
-						isBlockBoundary(visible, buffer, match.index),
-				);
+		deltaEnd += delta.length;
+		while (cursor < deltaEnd) {
+			const buffer = text.slice(cursor, deltaEnd);
+			const open = findOpen.exec(buffer);
 			if (open) {
-				const pairEnd = pairEnds?.get(offset + open.index);
+				const pairEnd = pairEnds.get(cursor + open.index);
 				visible += buffer.slice(0, open.index).replace(orphanClosingTag, "");
-				inside = pairEnd === undefined;
-				buffer = buffer.slice(
-					pairEnd === undefined
-						? open.index + open[0].length
-						: pairEnd - offset,
-				);
+				// Only emit the suffix once a later delta makes it safe to do so.
+				if (pairEnd === undefined) return visible;
+				cursor = pairEnd;
 				continue;
 			}
-			// The Agent scrubber holds partial tags and removes completed orphan closers.
+			// Keep the original delta boundaries when removing orphan closing tags.
 			const lastAngle = buffer.lastIndexOf("<");
 			const suffix = lastAngle < 0 ? "" : buffer.slice(lastAngle).toLowerCase();
 			if (
@@ -130,9 +91,10 @@ export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 				reasoningTags.some((tag) => tag !== suffix && tag.startsWith(suffix))
 			) {
 				visible += buffer.slice(0, lastAngle).replace(orphanClosingTag, "");
-				held = buffer.slice(lastAngle);
+				cursor += lastAngle;
 			} else {
 				visible += buffer.replace(orphanClosingTag, "");
+				cursor = deltaEnd;
 			}
 			break;
 		}

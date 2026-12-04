@@ -812,8 +812,12 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		.toBe(true);
 	await other.appendText("<think>隔离样本</think>");
 	expect(await worker.progress()).toBe(0);
-	const otherPrefix = "回答[other]🙂\n  ";
-	await other.appendText("\n  ");
+	for (const delta of ["<ThInK>隔离样本", "继续隐藏</th"]) {
+		await other.appendText(delta);
+		expect(await worker.progress()).toBe(0);
+	}
+	const otherPrefix = "回答[other]🙂后文\n  ";
+	await other.appendText("ink>后文\n  ");
 	await expect
 		.poll(async () => {
 			await worker.progress();

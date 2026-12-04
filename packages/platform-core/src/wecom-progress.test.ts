@@ -122,7 +122,7 @@ describe("normal WeCom stream", () => {
 			"前文正文\n",
 		],
 		[["甲\n<thought>未闭合", "继续隐藏"], "甲\n"],
-		[["请使用 <think> 标签"], "请使用 <think> 标签"],
+		[["请使用 <think> 标签"], "请使用 "],
 		[["</thinking> \n答案"], "答案"],
 		[["前缀", "</THINK>正文"], "前缀正文"],
 		[["<THINKING>只有隐藏文本"], ""],
@@ -167,6 +167,32 @@ describe("normal WeCom stream", () => {
 			name: "an orphan closing tag before a partial opening tag",
 			deltas: ["前文</think> <Th", "InK>隔离样本</think>正文"],
 			updates: ["前文", "前文正文"],
+		},
+		{
+			name: "an inline opening tag that closes in a later delta",
+			deltas: ["前文<think>隔离样本", "</think>正文"],
+			updates: ["前文", "前文正文"],
+		},
+		{
+			name: "alternating inline blocks with split closing tags",
+			deltas: [
+				"前文<THINK>样本甲",
+				"继续隐藏</th",
+				"ink>正文<思考>样本乙",
+				"</思",
+				"考>尾段🙂",
+			],
+			updates: ["前文", null, "前文正文", null, "前文正文尾段🙂"],
+		},
+		{
+			name: "a bare literal opening tag stays ambiguous until completion",
+			deltas: ["请使用 <think> 标签", "说明规则"],
+			updates: ["请使用 ", null],
+		},
+		{
+			name: "a tag prefix that resolves to ordinary text",
+			deltas: ["请使用 <th", "reshold> 参数"],
+			updates: ["请使用 ", "请使用 <threshold> 参数"],
 		},
 		{
 			name: "the approved split-indentation exception",
