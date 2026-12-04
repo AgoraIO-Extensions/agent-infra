@@ -757,6 +757,32 @@ test("keeps the producing mirror attempt when a newer attempt's job appears duri
 	assert.equal(JSON.parse(readFileSync(f.output, "utf8")).source.attempt, 2);
 });
 
+test("rejects a terminal failure in a previously bound inherited upload view", async (t) => {
+	const f = fixture(t);
+	rerun(f);
+	f.prior.push(f.replies.get("actions/runs/71"));
+	const inherited = f.replies.get(
+		"actions/runs/81/attempts/2/jobs?per_page=100",
+	)[0].jobs[0];
+	const [upload] = f.mirrorJob.steps;
+	inherited.steps = [{ ...upload, status: "pending", conclusion: null }];
+	f.mirrorJob.steps = inherited.steps;
+	let waits = 0;
+
+	await assert.rejects(
+		f.execute(() => {
+			assert.equal(++waits, 1);
+			f.mirrorJob.steps = [upload];
+			inherited.steps = [{ ...upload, conclusion: "failure" }];
+		}),
+		/PREVIEW_MIRROR_JOB_INVALID/,
+	);
+
+	assert.equal(waits, 1);
+	assert.deepEqual(f.mirrorDispatches, []);
+	assert.equal(existsSync(f.output), false);
+});
+
 test("a delayed mirror of the previous prepare attempt cannot shadow the current attempt's mirror", async (t) => {
 	const f = fixture(t);
 	rerun(f);
@@ -927,6 +953,42 @@ test("rejects a replacement job in the selected historical mirror attempt", asyn
 	assert.equal(waits, 1);
 	assert.deepEqual(f.mirrorDispatches, []);
 	assert.equal(existsSync(f.output), false);
+});
+
+test("a parent retry skips a bound historical mirror whose completed upload has the wrong digest", async (t) => {
+	const f = fixture(t);
+	f.env.GITHUB_RUN_ATTEMPT = "2";
+	f.prior.push(f.prepare);
+	f.mirrors.length = 0;
+	const mismatched = structuredClone(f.receipt);
+	mismatched.images[0].digest = digestOf("other build");
+	addManualMirror(f, 82, 5, mismatched);
+	const job = f.replies.get("actions/runs/82/attempts/1/jobs?per_page=100")[0]
+		.jobs[0];
+	const [upload] = job.steps;
+	job.steps = [{ ...upload, status: "pending", conclusion: null }];
+	const reads = [];
+	const read = f.actions.read;
+	f.actions.read = (artifact, file) => {
+		if (file === "mirror-receipt.json") reads.push(artifact.workflow_run.id);
+		return read(artifact, file);
+	};
+	let waits = 0;
+
+	await f.execute(() => {
+		assert.equal(++waits, 1);
+		assert.deepEqual(reads, []);
+		job.steps = [upload];
+		addManualMirror(f, 83, 6, f.receipt);
+	});
+
+	assert.equal(waits, 1);
+	assert.deepEqual(reads, [82, 83]);
+	assert.deepEqual(f.mirrorDispatches, []);
+	assert.equal(
+		JSON.parse(readFileSync(f.output, "utf8")).source.releaseRun,
+		71,
+	);
 });
 
 test("a parent retry consumes a manual mirror that finished after the parent timed out", async (t) => {
