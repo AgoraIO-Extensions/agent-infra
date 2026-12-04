@@ -1,3 +1,4 @@
+import { isPreviewSlot } from "../ack/preview-slot.ts";
 import { sha256 } from "./image-manifest.mjs";
 
 export function supportsStandardBrowser(template) {
@@ -19,7 +20,7 @@ export function readBrowserDeclaration(input) {
 
 export function previewBrowserBinding(input, slot) {
 	const declaration = readBrowserDeclaration(input);
-	if (declaration && slot !== "p1") throw new Error("PREVIEW_BROWSER_SLOT_INVALID");
+	if (declaration && !isPreviewSlot(slot)) throw new Error("PREVIEW_BROWSER_SLOT_INVALID");
 	return declaration ? sha256(declaration) : undefined;
 }
 

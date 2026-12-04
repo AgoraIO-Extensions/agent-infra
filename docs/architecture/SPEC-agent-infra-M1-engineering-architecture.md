@@ -5672,6 +5672,47 @@ rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 rel
 回读其停用与 fence 收敛后再回退。具体步骤见部署手册的升级与回滚章节；该章节迁入本仓库 `deploy/ack/` 之前
 位于私有 Helm 部署手册。
 
+#### 21.2.2 Agents Anywhere 供应方部署
+
+Agents Anywhere 外接 Runtime 沿[外部服务接入契约](#923-外部服务接入契约)登记与派发。供应方在现有 HCI
+release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redis、卷和现有配置。供应方发布的固定目标、
+触发审批、Portal 接口和恢复流程由[工作流 Spec §10.5](SPEC-ai-native-development-workflow.md#105-agents-anywhere-hci-供应方发布)定义。
+
+- **制品来源。** Portal 将 Chart 描述为 Git repo、branch、commit、chart path 和 values files 交给 Demeter。
+  首次候选固定使用供应方已发布 Chart 0.2.7 对应的 Git commit `5c3f22d1d4b7d264290a6a1a6105544b08bfbb61`
+  及 `agents-anywhere` Chart 路径。对照发布回执的 OCI manifest
+  `sha256:04c050c521d660eba172c74f73a2a06d7e4684368d672172e98b5b62e715c80c` 和 Chart 包
+  `sha256:64efb5ab420beed10ff2f1f1f337e02745f1f4ba5efba3b23b9e7221366f3dc8` 核对实际加载的完整 Chart
+  文件清单和内容。比较 `Chart.yaml` 的解析值，其余文件逐字节比较。已比对的 16 个文件只覆盖发布包文件。
+  该 Git Chart 目录包含受保护材料目录，且没有 `.helmignore`。启用前由供应方验证实际 Portal/Demeter 加载
+  边界，确认完整清单与发布包一致，且材料未进入加载、归档或渲染。无法证明排除材料时暂停 Portal 候选。
+  Portal 实际采用 Git Chart，发布包只作来源证明。私有仓只保存环境配置和受保护材料引用。
+- **镜像。** 使用已发布的 Adapter，source `17da63a6f600c844d5365290c1e754ae2554a6b2`。固定引用如下，发布时核对实际 Pod 的镜像 digest。
+
+  ```text
+  ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab
+  ```
+
+- **材料与原生资源。** Adapter 模板挂载 `agents-anywhere-adapter-accounts` 的 `accounts.json`、`employee-grant.json`、
+  `worker-token` 和独立操作 PVC `agents-anywhere-adapter-operations`，两者由受保护材料入口预先供应。
+  Secret 只读挂载到 `/run/agents-anywhere`，PVC 挂载到 `/var/lib/agents-anywhere-adapter`。
+  Adapter 使用单副本 Recreate 并禁用 ServiceAccount Token 自动挂载。员工与设备、Runtime、项目的映射
+  及认证复用原获准材料。原生 Chart 把服务器、数据库与 Redis 等凭据渲染为 Secret 的 `stringData`，
+  Portal 的 Git values file 标记为非秘密。优先复用原受保护渲染，核对现有 Secret 语义和生效值。
+  在启用 Portal 前，供应方须证明秘密沿获准私有渠道供给，明文不会进入 Portal 请求载荷、Git values、
+  release/cluster custom values、task override 或 Portal/Demeter 服务端日志、错误和审计记录。
+  Portal 会保存 Demeter 返回的 Diff、Manifests 和 Updates，并可经任务详情查询。须验证预检和提交产物在
+  进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
+  上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
+- **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
+  PodDisruptionBudget 与现有 Kong CRD。预检核对原生对象、服务配置和已有卷的保留，确认候选差异仅包含
+  获准的 Adapter Workload、Service、路由及具名材料。共享 namespace 中，顶层 create 不能由
+  `resourceNames` 限名，Helm Secret history 涉及按标签查询及创建动态 revision Secret，能写 Pod 模板的
+  身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
+  准入规则验证，不能用标签、名称限制或 Adapter 禁用 Token 自动挂载来证明 release 隔离。
+  [Kubernetes RBAC](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)、
+  [工作负载权限边界](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#workload-creation)。
+
 ### 21.3 本地开发
 
 - Docker Compose 提供 PostgreSQL、对象存储和部署边界 Fake。

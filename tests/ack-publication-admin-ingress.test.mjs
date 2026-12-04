@@ -208,3 +208,91 @@ test("admin access requires existing HTTPS nginx host and a non-global network",
 	assert.equal(result.status, 0, result.stderr);
 	assert.match(result.stdout, /whitelist-source-range: "2001:db8::\/64"/);
 });
+
+function isolatedOptions() {
+	const values = options();
+	values.publicOrigin = "https://localhost:18451";
+	values.ingress = { enabled: false };
+	values.publicationAdminIngress = null;
+	values.isolatedPublicationAdminId = "codex-recovery-1";
+	values.automaticTemplatePublication.origin =
+		"https://agent-infra-template-publication.ack-community-m1-4405.svc";
+	values.automaticTemplatePublication.clusterTLS = {
+		serverSecretName: "ack4405-publication-tls",
+		caConfigMapName: "ack4405-publication-ca",
+	};
+	return values;
+}
+
+function renderIsolated(
+	values,
+	release = "ack4519-d215",
+	namespace = "ack-community-m1-4405",
+) {
+	return spawnSync(
+		"helm",
+		["template", release, chart, "--namespace", namespace, "-f", "-"],
+		{
+			input: JSON.stringify(values),
+			encoding: "utf8",
+		},
+	);
+}
+
+test("the original localhost login can reach only named approval through a pod loopback listener", () => {
+	const result = renderIsolated(isolatedOptions());
+	assert.equal(result.status, 0, result.stderr);
+	const objects = parseAllDocuments(result.stdout).map((doc) => doc.toJSON());
+	assert.ok(objects.every((o) => o.kind !== "Ingress"));
+	const service = objects.find(
+		(o) => o.kind === "Service" && o.metadata.name === "agent-infra-web",
+	);
+	assert.ok(service.spec.ports.every((p) => p.port !== 8081));
+	const config = objects.find(
+		(o) =>
+			o.kind === "ConfigMap" &&
+			o.metadata.name.startsWith("agent-infra-publication-admin-"),
+	).data["admin.conf"];
+	assert.match(config, /listen 127\.0\.0\.1:8081;/);
+	assert.match(
+		config,
+		/if \(\$http_origin != "https:\/\/localhost:18451"\) \{ return 403; \}/,
+	);
+	assert.match(config, /if \(\$request_method != POST\) \{ return 405; \}/);
+	assert.match(
+		config,
+		/if \(\$request_uri != "\/internal\/ops\/standard-template-releases\/codex-recovery-1\/prepare-automatic"\)/,
+	);
+	assert.match(config, /location ~\* \^\/internal\/ \{ return 404; \}/);
+	assert.match(config, /proxy_pass http:\/\/127\.0\.0\.1:8080;/);
+	assert.doesNotMatch(
+		config,
+		/activate-automatic|worker-ready|X-Platform-Template-Publication/,
+	);
+});
+
+test("the localhost approval listener is fixed to the original installation and origin", () => {
+	assert.notEqual(renderIsolated(isolatedOptions(), "foreign").status, 0);
+	assert.notEqual(
+		renderIsolated(isolatedOptions(), "ack4519-d215", "agent-infra").status,
+		0,
+	);
+	for (const change of [
+		(v) => {
+			v.publicOrigin = "https://localhost:18452";
+		},
+		(v) => {
+			v.ingress = options().ingress;
+		},
+		(v) => {
+			v.automaticTemplatePublication.clusterTLS = null;
+		},
+		(v) => {
+			v.isolatedPublicationAdminId = "invalid/id";
+		},
+	]) {
+		const values = isolatedOptions();
+		change(values);
+		assert.notEqual(renderIsolated(values).status, 0);
+	}
+});
