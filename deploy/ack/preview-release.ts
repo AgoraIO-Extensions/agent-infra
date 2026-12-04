@@ -296,10 +296,29 @@ async function poll<T>(read: () => T | undefined | Promise<T | undefined>, wait:
 	throw new Error("PREVIEW_CHILD_TIMEOUT");
 }
 
-function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepare: Run) {
+function mirrorUploadStatus(job: ReturnType<typeof previewAttemptJobs>[number]) {
+	const uploads = job.steps?.filter((step) => step.name === "Upload mirror receipt") ?? [];
+	const upload = uploads[0];
+	assert(uploads.length <= 1, "PREVIEW_MIRROR_JOB_INVALID");
+	if (!upload) return "pending";
+	if (upload.status === "completed" && typeof upload.conclusion === "string" && upload.conclusion) {
+		return upload.conclusion === "success" ? "success" : "failed";
+	}
+	assert(["queued", "pending", "in_progress"].includes(upload.status) && upload.conclusion == null, "PREVIEW_MIRROR_JOB_INVALID");
+	return "pending";
+}
+
+type MirrorProducerIdentity = { attempt: number; jobIdsByAttempt: Map<number, number> };
+
+function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepare: Run, selected?: MirrorProducerIdentity) {
 	const manual = definition.event === "workflow_dispatch";
 	let inherited: { started_at: string; completed_at: string | null } | undefined;
-	for (let attempt = run.run_attempt; attempt >= 1; attempt--) {
+	let uploadStatus: ReturnType<typeof mirrorUploadStatus> = "success";
+	const oldestAttempt = selected?.attempt ?? 1;
+	const jobIdsByAttempt = selected?.jobIdsByAttempt ?? new Map<number, number>();
+	for (let attempt = run.run_attempt; attempt >= oldestAttempt; attempt--) {
+		const selectedJobId = selected?.jobIdsByAttempt.get(attempt);
+		if (selected && selectedJobId === undefined) continue;
 		const path = `actions/runs/${run.id}/attempts/${attempt}`;
 		const metadata: Run = actions.api(path);
 		assert(trusted(metadata, definition) && metadata.id === run.id && metadata.run_attempt === attempt &&
@@ -310,32 +329,33 @@ function mirrorProducer(actions: Actions, run: Run, definition: Workflow, prepar
 		assert(Date.parse(run.created_at) <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
 		const attemptJobs = previewAttemptJobs(run.id, attempt, actions.api);
 		const jobs = attemptJobs.filter((job) => manual ? job.name === "mirror" : job.name.startsWith("mirror preview "));
-		if (!jobs.length) continue;
+		if (!jobs.length && !selected) continue;
 		const job = jobs[0];
-		assert(jobs.length === 1 && job && positive(job.id) && job.head_sha === run.head_sha, "PREVIEW_MIRROR_JOB_INVALID");
-		if (manual) {
-			completed(run);
-			assert(job.status === "completed" && job.conclusion === "success" &&
-				job.steps?.some((step) => step.name === "Upload mirror receipt" &&
-					step.status === "completed" && step.conclusion === "success"), "PREVIEW_MIRROR_JOB_INVALID");
-			return attempt;
-		}
-		const bound = /^mirror preview ([1-9]\d*) attempt ([1-9]\d*)$/u.exec(job.name);
-		assert(bound && bound[1] === String(prepare.id), "PREVIEW_MIRROR_JOB_INVALID");
-		// Even failed/skipped jobs identify the completion event that scheduled them.
-		if (bound[2] !== String(prepare.run_attempt)) {
-			assert(!inherited && Number(bound[2]) < prepare.run_attempt, "PREVIEW_MIRROR_JOB_INVALID");
-			return;
+		assert(jobs.length === 1 && job && positive(job.id) && job.head_sha === run.head_sha &&
+			(selectedJobId === undefined || job.id === selectedJobId), "PREVIEW_MIRROR_JOB_INVALID");
+		if (!manual) {
+			const bound = /^mirror preview ([1-9]\d*) attempt ([1-9]\d*)$/u.exec(job.name);
+			assert(bound && bound[1] === String(prepare.id), "PREVIEW_MIRROR_JOB_INVALID");
+			// Even failed/skipped jobs identify the completion event that scheduled them.
+			if (bound[2] !== String(prepare.run_attempt)) {
+				assert(!selected && !inherited && Number(bound[2]) < prepare.run_attempt, "PREVIEW_MIRROR_JOB_INVALID");
+				return;
+			}
 		}
 		completed(run);
-		assert(job.status === "completed" &&
-			job.conclusion === "success" && job.steps?.some((step) => step.name === "Upload mirror receipt" &&
-				step.status === "completed" && step.conclusion === "success"), "PREVIEW_MIRROR_JOB_INVALID");
+		assert(job.status === "completed" && job.conclusion === "success", "PREVIEW_MIRROR_JOB_INVALID");
+		if (!selected) jobIdsByAttempt.set(attempt, job.id);
+		const jobUpload = mirrorUploadStatus(job);
+		if (jobUpload === "failed" || uploadStatus === "success") uploadStatus = jobUpload;
+		if (manual) return { attempt, jobIdsByAttempt, uploadStatus };
 		const start = Date.parse(job.started_at);
 		const end = Date.parse(job.completed_at ?? "");
 		assert(start <= end &&
 			(!inherited || (job.started_at === inherited.started_at && job.completed_at === inherited.completed_at)), "PREVIEW_MIRROR_JOB_INVALID");
-		if (start >= attemptStart) return attempt;
+		if (start >= attemptStart) {
+			assert(!selected || selected.attempt === attempt, "PREVIEW_MIRROR_JOB_INVALID");
+			return { attempt, jobIdsByAttempt, uploadStatus };
+		}
 		assert(end <= attemptStart, "PREVIEW_MIRROR_JOB_INVALID");
 		inherited = job;
 	}
@@ -515,40 +535,67 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, actions: 
 		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
 	};
 	const stale = new Set<number>();
+	let pendingMirror: { run: Run; definition: Workflow; historical: boolean; producer: MirrorProducerIdentity } | undefined;
+	const readMirror = (run: Run, definition: Workflow, historical: boolean, selected?: MirrorProducerIdentity) => {
+		let producer: ReturnType<typeof mirrorProducer>;
+		try {
+			assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
+			producer = mirrorProducer(actions, run, definition, prepare, selected);
+		} catch (error) {
+			if (selected || !historical || !(error instanceof Error) || ![
+				"PREVIEW_ARTIFACT_MISSING", "PREVIEW_MIRROR_JOB_INVALID", "PREVIEW_MIRROR_UNTRUSTED",
+				"MIRROR_PREVIEW_JOB_INVALID", "MIRROR_RUN_SOURCE_NOT_ON_MAIN",
+			].includes(error.message)) throw error;
+			return;
+		}
+		if (!producer) {
+			stale.add(run.id);
+			return;
+		}
+		const { attempt, jobIdsByAttempt, uploadStatus } = producer;
+		if (uploadStatus === "pending") {
+			pendingMirror ??= { run, definition, historical, producer: { attempt, jobIdsByAttempt } };
+			return;
+		}
+		try {
+			assert(uploadStatus === "success", "PREVIEW_MIRROR_JOB_INVALID");
+			const text = readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json");
+			const receipt = jsonObject(text, "PREVIEW_MIRROR_RECEIPT_INVALID") as MirrorReceipt;
+			return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
+		} catch (error) {
+			if (!historical || !(error instanceof Error) || ![
+				"PREVIEW_ARTIFACT_MISSING", "PREVIEW_ARTIFACT_INVALID", "PREVIEW_ARTIFACT_DIGEST_INVALID",
+				"PREVIEW_MIRROR_IMAGE_MISMATCH", "PREVIEW_MIRROR_RECEIPT_INVALID", "PREVIEW_MIRROR_JOB_INVALID",
+			].includes(error.message)) throw error;
+			pendingMirror = undefined;
+		}
+	};
 	const findReceipt = (runs: Run[], definition: Workflow, historical = false) => {
 		for (const run of runs) {
 			if (!trusted(run, definition) || !(Date.parse(run.created_at) >= finished) || stale.has(run.id) || run.status !== "completed" ||
 				(historical && run.conclusion !== "success")) continue;
-			try {
-				assertSourceOnMain(actions.api(`compare/${run.head_sha}...${mainHead(actions)}`));
-				const attempt = mirrorProducer(actions, run, definition, prepare);
-				if (!attempt) {
-					stale.add(run.id);
-					continue;
-				}
-				const text = readReceipt(actions, run, artifacts(actions, run), `mirror-receipt-${attempt}`, "mirror-receipt.json");
-				const receipt = jsonObject(text, "PREVIEW_MIRROR_RECEIPT_INVALID") as MirrorReceipt;
-				return { release: deploymentRelease(binding.branchSha256, sourceSha, prepare, plan, receipt), mirrorRun: run.id, mirrorAttempt: attempt };
-			} catch (error) {
-				if (!historical || !(error instanceof Error) || ![
-					"PREVIEW_ARTIFACT_MISSING", "PREVIEW_ARTIFACT_INVALID", "PREVIEW_ARTIFACT_DIGEST_INVALID",
-					"PREVIEW_MIRROR_IMAGE_MISMATCH", "PREVIEW_MIRROR_RECEIPT_INVALID", "PREVIEW_MIRROR_JOB_INVALID",
-					"PREVIEW_MIRROR_UNTRUSTED", "MIRROR_PREVIEW_JOB_INVALID", "MIRROR_RUN_SOURCE_NOT_ON_MAIN",
-				].includes(error.message)) throw error;
-			}
+			const receipt = readMirror(run, definition, historical);
+			if (receipt || pendingMirror) return receipt;
 		}
 	};
 	let polls = 0;
 	let dispatchedAt: string | undefined;
 	const result = await poll(() => {
 		polls++;
+		const pending = pendingMirror;
+		if (pending) {
+			const { run, definition, historical, producer } = pending;
+			const receipt = readMirror(run, definition, historical, producer);
+			if (receipt || pendingMirror) return receipt;
+		}
 		const runs = runsSince(mirror, finished);
 		const automatic = findReceipt(runs, mirror);
-		if (automatic) return automatic;
+		if (automatic || pendingMirror) return automatic;
 		// A prior attempt's manual mirror can finish even while the automatic one is queued.
 		if (!dispatchedAt && binding.parentAttempt > 1) {
-			const previous = findReceipt(runsSince(manualMirror, finished), manualMirror, true);
-			if (previous) return previous;
+			const historical = runsSince(manualMirror, finished).filter((run) => run.id !== pending?.run.id);
+			const previous = findReceipt(historical, manualMirror, true);
+			if (previous || pendingMirror) return previous;
 		}
 		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
