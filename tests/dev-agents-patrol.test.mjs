@@ -99,6 +99,12 @@ function snapshot() {
 		],
 		blockers: [
 			{ key: "pr-50", kind: "pr", status: "located", waiting: [101] },
+			{
+				key: "pr-connector-453",
+				kind: "pr",
+				status: "located",
+				waiting: [101],
+			},
 			{ key: "pr-51", kind: "pr", status: "investigating", waiting: [101] },
 			{
 				key: "pr-52",
