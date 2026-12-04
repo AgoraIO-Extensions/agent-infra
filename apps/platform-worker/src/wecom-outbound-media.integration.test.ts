@@ -1609,16 +1609,28 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 	);
 }, 60_000);
 
-it.each(["passive", "active"] as const)(
-	"hands off the original unsubmitted %s result after the sending lease changes holders",
-	async (route) => {
-		const senderId = `lease-handoff-${route}`;
+it.each([
+	["passive", "handoff"],
+	["active", "handoff"],
+	["active", "identity-unavailable"],
+	["active", "receipt-error"],
+	["active", "receipt-error-and-handoff"],
+	["passive", "identity-unavailable"],
+	["passive", "receipt-error"],
+	["passive", "receipt-denied"],
+	["active", "receipt-denied"],
+	["passive", "final-ack-unknown"],
+	["active", "final-ack-unknown"],
+] as const)(
+	"settles the original %s result after %s",
+	async (route, fault) => {
+		const senderId = `lease-handoff-${route}-${fault}`;
 		await seedSender(senderId);
 		const binding = {
 			agentId: base.agentId,
 			bindingReference: base.bindingReference,
 			credentialVersion: "v1",
-			botId: `lease-handoff-bot-${route}`,
+			botId: `lease-handoff-bot-${route}-${fault}`,
 			secret: "fixture",
 		};
 		const dir = await mkdtemp(join(tmpdir(), "wecom-lease-handoff-"));
@@ -1651,9 +1663,22 @@ it.each(["passive", "active"] as const)(
 				},
 			]),
 		);
+		let injected = false;
 		const activeTexts: unknown[] = [];
 		const provider = await startWecomLoopback((frame) => {
-			if (frame.cmd === "aibot_send_msg") activeTexts.push(frame.body.markdown);
+			const activeText = frame.cmd === "aibot_send_msg";
+			if (activeText) activeTexts.push(frame.body.markdown);
+			const passiveFinal =
+				frame.cmd === "aibot_respond_msg" &&
+				(frame.body.stream as { finish?: boolean } | undefined)?.finish ===
+					true;
+			if (fault === "final-ack-unknown" && (activeText || passiveFinal)) {
+				injected = true;
+				queueMicrotask(() =>
+					provider.connections.get(binding.botId)?.at(-1)?.terminate(),
+				);
+				return null;
+			}
 			return {};
 		});
 		onTestFinished(() => provider.close());
@@ -1693,24 +1718,31 @@ it.each(["passive", "active"] as const)(
 			select id,execution_id,conversation_id,delivery_status,final_route from platform.wecom_receipts
 			where connection_bot_id=${binding.botId}
 		`;
-		let transferred = false;
+		const handoff =
+			fault === "handoff" || fault === "receipt-error-and-handoff";
+		const transfer = async () => {
+			await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${binding.botId}`;
+			await successor.reconcile();
+			await expect
+				.poll(async () => (await readLease())?.status)
+				.toBe("connected");
+		};
 		const original = worker({
 			...identity,
 			async resolveSender(scope) {
 				if (
-					!transferred &&
+					!injected &&
+					(fault === "handoff" || fault === "identity-unavailable") &&
 					scope.senderId === senderId &&
 					(await readReceipts()).some(
 						(row) =>
 							row.delivery_status === "sending" && row.final_route === route,
 					)
 				) {
-					transferred = true;
-					await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${binding.botId}`;
-					await successor.reconcile();
-					await expect
-						.poll(async () => (await readLease())?.status)
-						.toBe("connected");
+					injected = true;
+					if (fault === "identity-unavailable")
+						throw new Error("Fixture identity unavailable");
+					await transfer();
 				}
 				return identity.resolveSender(scope);
 			},
@@ -1744,11 +1776,82 @@ it.each(["passive", "active"] as const)(
 		);
 		if (route === "active")
 			await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${originalReceipt.id}`;
+		if (
+			fault === "receipt-error" ||
+			fault === "receipt-error-and-handoff" ||
+			fault === "receipt-denied"
+		) {
+			const maySend = PostgresWecomChannelV1.prototype.maySendContent;
+			const query = vi
+				.spyOn(PostgresWecomChannelV1.prototype, "maySendContent")
+				.mockImplementation(async function (
+					this: PostgresWecomChannelV1,
+					claim,
+					purpose,
+				) {
+					if (!injected && claim.receiptId === originalReceipt.id) {
+						injected = true;
+						if (fault === "receipt-denied") return false;
+						if (handoff) await transfer();
+						throw new Error("Fixture receipt lookup unavailable");
+					}
+					return maySend.call(this, claim, purpose);
+				});
+			onTestFinished(() => {
+				query.mockRestore();
+			});
+		}
 		await original.dispatch();
-		expect(transferred).toBe(true);
+		expect(injected).toBe(true);
+		if (fault === "receipt-denied" || fault === "final-ack-unknown") {
+			const submitted = fault === "final-ack-unknown";
+			const status = submitted
+				? "unknown"
+				: route === "active"
+					? "failed"
+					: "cancelled";
+			const passiveFinals = () =>
+				provider.replies
+					.filter((frame) => frame.stream.finish)
+					.map((frame) => frame.stream.content);
+			expect(passiveFinals()).toEqual(
+				submitted && route === "passive" ? ["Original result"] : [],
+			);
+			expect(activeTexts).toEqual(
+				submitted && route === "active" ? [{ content: "Original result" }] : [],
+			);
+			expect(await readReceipts()).toMatchObject([
+				{ delivery_status: status, final_route: route },
+			]);
+			if (submitted) {
+				await transfer();
+				expect((await readLease())?.fence).toBeGreaterThan(old.fence);
+				await successor.dispatch();
+			} else {
+				await original.dispatch();
+			}
+			expect(await readReceipts()).toMatchObject([
+				{
+					id: originalReceipt.id,
+					execution_id: originalReceipt.execution_id,
+					delivery_status: status,
+					final_route: route,
+				},
+			]);
+			expect(passiveFinals()).toHaveLength(
+				submitted && route === "passive" ? 1 : 0,
+			);
+			expect(activeTexts).toHaveLength(submitted && route === "active" ? 1 : 0);
+			return;
+		}
 		const next = await readLease();
-		expect(next?.holder_id).not.toBe(old.holder_id);
-		expect(next?.fence).toBeGreaterThan(old.fence);
+		if (handoff) {
+			expect(next?.holder_id).not.toBe(old.holder_id);
+			expect(next?.fence).toBeGreaterThan(old.fence);
+		} else {
+			expect(next?.holder_id).toBe(old.holder_id);
+			expect(next?.fence).toBe(old.fence);
+		}
 		expect(provider.replies).toHaveLength(0);
 		expect(activeTexts).toHaveLength(0);
 		expect(await readReceipts()).toMatchObject([
@@ -1759,16 +1862,31 @@ it.each(["passive", "active"] as const)(
 				final_route: null,
 			},
 		]);
-		await successor.dispatch();
-		await successor.dispatch();
-		expect(provider.replies).toHaveLength(0);
-		expect(activeTexts).toEqual([{ content: "Original result" }]);
+		if (fault !== "handoff") {
+			expect(
+				await sql`select lease_until>updated_at and lease_until<=updated_at+interval '15 seconds' as bounded
+				from platform.wecom_receipts where id=${originalReceipt.id}`,
+			).toEqual([{ bounded: true }]);
+		}
+		await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${originalReceipt.id}`;
+		const recipient = handoff ? successor : original;
+		await recipient.dispatch();
+		await recipient.dispatch();
+		const activeFinal = route === "active" || handoff;
+		expect(
+			provider.replies
+				.filter((frame) => frame.stream.finish)
+				.map((frame) => frame.stream.content),
+		).toEqual(activeFinal ? [] : ["Original result"]);
+		expect(activeTexts).toEqual(
+			activeFinal ? [{ content: "Original result" }] : [],
+		);
 		expect(await readReceipts()).toMatchObject([
 			{
 				id: originalReceipt.id,
 				execution_id: originalReceipt.execution_id,
 				delivery_status: "sent",
-				final_route: "active",
+				final_route: activeFinal ? "active" : "passive",
 			},
 		]);
 	},

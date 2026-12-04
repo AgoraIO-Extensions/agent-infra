@@ -1261,6 +1261,37 @@ it.each(["passive", "active"] as const)(
 	},
 );
 
+it.each(["unavailable", "lookup error"] as const)(
+	"keeps a managed passive status unsubmitted when revalidation reports %s",
+	async (fault) => {
+		const s = await admitted();
+		const frames = provider(s.socket);
+		const input = {
+			scope: s.message,
+			replyHandle: s.message.replyHandle,
+			streamExpiresAt: s.message.replyExpiresAt,
+			text: "Original status",
+		};
+		expect(
+			await s.adapter.sender.send({
+				...input,
+				revalidate: async () => {
+					if (fault === "lookup error")
+						throw new Error("Fixture lookup unavailable");
+					return "unavailable";
+				},
+			}),
+		).toBe("revalidation_unavailable");
+		expect(frames).toHaveLength(0);
+		expect(
+			await s.adapter.sender.send({ ...input, revalidate: async () => true }),
+		).toBe("sent");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ content: "Original status", finish: true }),
+		]);
+	},
+);
+
 it("retires a managed passive path when the local lease expires during waiting-frame authorization", async () => {
 	let leaseCurrent = true;
 	const s = await setup({ isLocallyCurrent: () => leaseCurrent });

@@ -1101,8 +1101,8 @@ export interface WecomSendPortV1 {
 		readonly appendToAcceptedStream?: true;
 		/** Reserves a successful steer acknowledgement after the final route and authorization checks. */
 		readonly reserveNativeControl?: () => Promise<WecomBusyNoticeReservationV1>;
-		/** Checks original authority and, for managed delivery, the receipt's content eligibility and lease before sending. */
-		readonly revalidate?: () => Promise<boolean>;
+		/** Checks original authority and the managed receipt's eligibility and lease. Unavailable can be retried before submission. */
+		readonly revalidate?: () => Promise<boolean | "unavailable">;
 		/** Checks authority, content eligibility and lease for each managed frame, and reserves the waiting frame if needed. */
 		readonly authorizeNativeFrame?: (
 			frame: "waiting" | "final",
@@ -1737,9 +1737,15 @@ export function createWecomDeliveryV1(dependencies: {
 					)
 				: await dependencies.store.prepare(claim, current.authority, media);
 			if (!prepared) return true;
-			const revalidate = async () =>
-				sameAuthority(claim, await authorizeClaim(claim)) &&
-				(await dependencies.store.maySendContent(claim));
+			const revalidate = async (reserveWaitingFrame?: true) => {
+				const authorization = await authorizeClaim(claim);
+				if (claim.nativeStream && authorization.outcome === "unavailable")
+					return "unavailable" as const;
+				return (
+					sameAuthority(claim, authorization) &&
+					(await dependencies.store.maySendContent(claim, reserveWaitingFrame))
+				);
+			};
 			let status: Awaited<ReturnType<WecomSendPortV1["send"]>>;
 			try {
 				status = await dependencies.sender.send({
@@ -1760,17 +1766,12 @@ export function createWecomDeliveryV1(dependencies: {
 					...(claim.nativeStream && answered && !active
 						? {
 								authorizeNativeFrame: async (frame) => {
-									const authorization = await authorizeClaim(claim);
-									if (authorization.outcome === "unavailable")
-										return "unavailable";
-									if (!sameAuthority(claim, authorization)) return "denied";
 									try {
-										return (await dependencies.store.maySendContent(
-											claim,
+										const decision = await revalidate(
 											frame === "waiting" ? true : undefined,
-										))
-											? "allowed"
-											: "denied";
+										);
+										if (decision === "unavailable") return decision;
+										return decision ? "allowed" : "denied";
 									} catch {
 										return "unavailable";
 									}
@@ -1782,7 +1783,7 @@ export function createWecomDeliveryV1(dependencies: {
 			} catch {
 				status = "unknown";
 			}
-			if (status === "revalidation_unavailable") {
+			if (status === "revalidation_unavailable" && !active) {
 				await retryRevalidation(
 					claim,
 					expiresAt,
@@ -1800,7 +1801,10 @@ export function createWecomDeliveryV1(dependencies: {
 				else await dependencies.store.defer(claim, 0, "stream_ack_unknown");
 				return true;
 			}
-			if (status === "retry_unsubmitted") {
+			if (
+				status === "retry_unsubmitted" ||
+				status === "revalidation_unavailable"
+			) {
 				const delay = wecomRevalidationBackoffMsV1(claim.fence);
 				await dependencies.store.defer(
 					claim,

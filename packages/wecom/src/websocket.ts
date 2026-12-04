@@ -934,7 +934,7 @@ export function createWecomWebSocketV1(options: {
 			if (!resolved)
 				return authenticated && !closed ? "failed" : transportUnavailable;
 			if (sending.has(resolved.ws.requestId)) return "failed";
-			if (!(await current(Boolean(input.authorizeNativeFrame))))
+			if (!(await current(managed || Boolean(input.authorizeNativeFrame))))
 				return managed
 					? terminalReason === "ownership_lost"
 						? "expired_unaccepted"
@@ -944,7 +944,7 @@ export function createWecomWebSocketV1(options: {
 						: "failed";
 			({ route, ws } = resolved);
 		} catch {
-			return input.authorizeNativeFrame
+			return managed || input.authorizeNativeFrame
 				? "revalidation_unavailable"
 				: transportUnavailable;
 		}
@@ -1001,13 +1001,19 @@ export function createWecomWebSocketV1(options: {
 			};
 			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
-					const retryLookup = Boolean(input.authorizeNativeFrame);
+					const retryLookup = managed || Boolean(input.authorizeNativeFrame);
 					if (!(await current(retryLookup))) return "denied";
-					const decision = input.authorizeNativeFrame
+					const authorization = input.authorizeNativeFrame
 						? await input.authorizeNativeFrame(frame)
-						: !input.revalidate || (await input.revalidate())
-							? "allowed"
-							: "denied";
+						: input.revalidate
+							? await input.revalidate()
+							: true;
+					const decision =
+						typeof authorization === "boolean"
+							? authorization
+								? "allowed"
+								: "denied"
+							: authorization;
 					// Managed authorization checks both the receipt and its lease. Only a
 					// non-allowed decision needs another lease lookup to classify a handoff.
 					if (
@@ -1018,7 +1024,7 @@ export function createWecomWebSocketV1(options: {
 						return "denied";
 					return routeCurrent() ? decision : "denied";
 				} catch {
-					return input.authorizeNativeFrame && routeCurrent()
+					return (managed || input.authorizeNativeFrame) && routeCurrent()
 						? "unavailable"
 						: "denied";
 				}
@@ -1147,7 +1153,9 @@ export function createWecomWebSocketV1(options: {
 			)
 				return "failed";
 			if (!(await current()) || !available()) return interrupted();
-			if (!(await input.revalidate())) {
+			const authorization = await input.revalidate();
+			if (authorization === "unavailable") return "revalidation_unavailable";
+			if (!authorization) {
 				await current();
 				return available() ? "failed" : interrupted();
 			}
@@ -1160,7 +1168,7 @@ export function createWecomWebSocketV1(options: {
 				return "failed";
 			window.take(now().getTime());
 		} catch {
-			return available() ? "failed" : interrupted();
+			return "revalidation_unavailable";
 		}
 		try {
 			const ack = await client.sendMessage(input.scope.peerId, {
