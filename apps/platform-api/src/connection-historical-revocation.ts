@@ -7,8 +7,8 @@ import {
 	ConnectionHistoricalRevocationPayloadV1Schema,
 	ConnectionHistoricalRevocationReferenceV1Schema,
 	ConnectionHistoricalRevocationScopeV1Schema,
-	parseSessionInstanceJsonV1,
-} from "@agent-infra/contracts/runtime";
+} from "@agent-infra/contracts";
+import { parseSessionInstanceJsonV1 } from "@agent-infra/contracts/runtime";
 import {
 	type ConnectionHistoricalRevocationDeploymentV1,
 	parseConnectionHistoricalRevocationReceiptV1,

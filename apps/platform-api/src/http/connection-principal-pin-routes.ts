@@ -1,9 +1,9 @@
-import { OpaqueIdV1Schema } from "@agent-infra/contracts";
 import {
 	ConnectionHistoricalRevocationDistrustV1Schema,
 	ConnectionHistoricalRevocationSelectorV1Schema,
-	ConnectionManualInstallationReadResponseV1Schema,
-} from "@agent-infra/contracts/runtime";
+	OpaqueIdV1Schema,
+} from "@agent-infra/contracts";
+import { ConnectionManualInstallationReadResponseV1Schema } from "@agent-infra/contracts/runtime";
 import type {
 	ConnectionPrincipalPinAdministrationUseCaseV1,
 	ConnectionPrincipalPinOperatorV1,

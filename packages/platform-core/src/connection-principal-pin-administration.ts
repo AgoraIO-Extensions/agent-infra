@@ -2,7 +2,7 @@ import type {
 	ConnectionHistoricalRevocationDistrustV1,
 	ConnectionHistoricalRevocationScopeV1,
 	ConnectionHistoricalRevocationSelectorV1Schema,
-} from "@agent-infra/contracts/runtime";
+} from "@agent-infra/contracts";
 import type { ApplicationMaterialGrantActorV1 } from "./application-material-grant.js";
 import {
 	type ConnectionHistoricalRevocationDeploymentV1,

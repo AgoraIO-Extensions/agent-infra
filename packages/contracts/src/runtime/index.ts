@@ -355,7 +355,6 @@ export const RuntimeHostV3SchemaDefinitions = {
 	RuntimeEventAckResponseV3: RuntimeEventAckResponseV3Schema,
 };
 
-export * from "./connection-historical-revocation.ts";
 export * from "./connection-install.ts";
 export * from "./executor-startup.ts";
 export * from "./installation.ts";

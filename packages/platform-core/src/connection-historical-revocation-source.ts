@@ -2,7 +2,7 @@ import {
 	ConnectionHistoricalRevocationReceiptV1Schema,
 	ConnectionHistoricalRevocationReferenceV1Schema,
 	type ConnectionHistoricalRevocationScopeV1,
-} from "@agent-infra/contracts/runtime";
+} from "@agent-infra/contracts";
 import type { ConnectionHistoricalRevocationTargetV1 } from "./connection-historical-revocation-target.js";
 
 type OriginalRegistration = Pick<

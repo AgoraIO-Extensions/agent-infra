@@ -3,7 +3,7 @@ import {
 	ConnectionHistoricalRevocationDistrustV1Schema,
 	type ConnectionHistoricalRevocationScopeV1,
 	ConnectionHistoricalRevocationScopeV1Schema,
-} from "@agent-infra/contracts/runtime";
+} from "@agent-infra/contracts";
 import {
 	type ConnectionHistoricalRevocationReceiptV1,
 	ConnectionInstallationErrorV1,
