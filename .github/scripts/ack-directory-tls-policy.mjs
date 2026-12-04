@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 export const directoryTlsWorkflow = "renew-ack-4405-directory-tls.yml";
 
-export function validateDirectoryTlsWorkflow(errors, workflow, executorSetup) {
+export function validateDirectoryTlsWorkflow(errors, workflow, trustedExecutorBootstrap) {
 	const expected = {
 		name: "Renew isolated ACK Directory TLS",
 		"run-name": "${{ github.event_name }} | renew-ack-4405-directory-tls",
@@ -21,9 +21,15 @@ export function validateDirectoryTlsWorkflow(errors, workflow, executorSetup) {
 				"timeout-minutes": 15,
 				permissions: { "id-token": "write" },
 				steps: [
-					...executorSetup,
+					{ ...trustedExecutorBootstrap, "timeout-minutes": 2 },
+					{
+						name: "Install Directory TLS tools",
+						"timeout-minutes": 3,
+						run: "bash deploy/ack/install-deploy-tools.sh directory-tls",
+					},
 					{
 						name: "Install executor dependencies",
+						"timeout-minutes": 5,
 						run: "pnpm install --frozen-lockfile --ignore-scripts",
 					},
 					{
