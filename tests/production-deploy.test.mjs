@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { execCredential } from "../deploy/ack/github-oidc-credential.ts";
 import { preflightCapacityInputSha256 } from "../deploy/ack/preflight-results.ts";
 import {
@@ -3241,7 +3241,98 @@ test("#5011 compressed current files fit with all retained rollback baselines", 
 	}
 });
 
-test("#5011 invalid encoded baselines fail before local restore or deployment admission", (t) => {
+test("#5049 retains all rollback baselines when repeated large files overflow gzip", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-repeated-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".secrets", "prod");
+	mkdirSync(join(root, "material"), { recursive: true });
+	const shared = createHash("shake256", { outputLength: 69_928 })
+		.update("synthetic repeated identity bindings")
+		.digest("base64");
+	const snapshots = Array.from({ length: 8 }, (_, revision) => ({
+		"material/api-bindings": shared,
+		"material/key": Buffer.from(`configuration ${revision}`).toString("base64"),
+		"material/worker-bindings": shared,
+		"secrets.json": encodedManifest,
+	}));
+	const hashes = snapshots.map((files) =>
+		createHash("sha256")
+			.update(JSON.stringify(Object.entries(files)))
+			.digest("hex"),
+	);
+	const history = Object.fromEntries(
+		hashes.slice(0, 6).map((hash, i) => [hash, snapshots[i]]),
+	);
+	const packed = (value) => gzipSync(JSON.stringify(value));
+	const current = packed(snapshots[6]);
+	const previous = packed(history);
+	const limit = 1024 * 1024;
+	assert.ok(current.length + previous.length <= limit);
+	assert.ok(
+		packed(snapshots[7]).length +
+			packed({ ...history, [hashes[6]]: snapshots[6] }).length >
+			limit,
+	);
+	let live = {
+		type: "Opaque",
+		data: {
+			"files.gz": current.toString("base64"),
+			"history.gz": previous.toString("base64"),
+		},
+		metadata: { resourceVersion: "7" },
+	};
+	let writes = 0;
+	const kube = (args, body) => {
+		if (args[0] === "get") return JSON.stringify(live);
+		assert.equal(args[0], "apply");
+		const next = JSON.parse(body);
+		assert.equal(next.metadata.resourceVersion, live.metadata.resourceVersion);
+		assert.ok(
+			Object.values(next.data).reduce(
+				(sum, value) => sum + Buffer.from(value, "base64").length,
+				0,
+			) <= limit,
+		);
+		live = next;
+		live.metadata.resourceVersion = String(8 + writes++);
+		return "";
+	};
+	const sync = () =>
+		syncSecretBaseline(
+			root,
+			"fixture",
+			kube,
+			() => new Set(hashes.slice(0, -1)),
+			() => {},
+			() => {},
+		);
+
+	// Restore the previously deployed baseline from the old format before updating it.
+	restoreSecretBaseline(root, sourceSha, false, hashes[6], kube);
+	assert.equal(
+		readFileSync(join(root, "material/key"), "utf8"),
+		"configuration 6",
+	);
+	writeFileSync(join(root, "material/key"), "configuration 7");
+
+	const installed = sync();
+	assert.deepEqual(Object.keys(live.data).sort(), ["files.gz", "history.br"]);
+	assert.equal(installed.sha256, hashes[7]);
+	installed.confirm();
+	assert.equal(sync().sha256, hashes[7]);
+	assert.equal(writes, 1);
+	for (const [index, hash] of hashes.entries()) {
+		restoreSecretBaseline(root, sourceSha, false, hash, kube);
+		for (const [path, bytes] of Object.entries(snapshots[index])) {
+			assert.deepEqual(
+				readFileSync(join(root, path)),
+				Buffer.from(bytes, "base64"),
+			);
+		}
+	}
+});
+
+test("#5011 and #5049 invalid encoded baselines fail before local restore or deployment admission", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "deploy-baseline-invalid-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const root = join(dir, ".secrets", "prod");
@@ -3264,6 +3355,8 @@ test("#5011 invalid encoded baselines fail before local restore or deployment ad
 	const packed = gzipSync(encoded).toString("base64");
 	const duplicateFile = `{"material/key":"YQ==",${encoded.slice(1)}`;
 	const duplicateHistory = `{"${expected}":{"material/key":"YQ=="},"${expected}":${encoded}}`;
+	const brotliHistory = (json) => brotliCompressSync(json).toString("base64");
+	const archive = brotliCompressSync(`{"${expected}":${encoded}}`);
 	for (const data of [
 		{
 			"files.json": Buffer.from(encoded).toString("base64"),
@@ -3280,6 +3373,28 @@ test("#5011 invalid encoded baselines fail before local restore or deployment ad
 		{
 			"files.gz": packed,
 			"history.gz": gzipSync(duplicateHistory).toString("base64"),
+		},
+		{
+			"files.gz": packed,
+			"history.gz": gzipSync("{}").toString("base64"),
+			"history.br": archive.toString("base64"),
+		},
+		{
+			"files.gz": packed,
+			"history.br": archive.subarray(0, -1).toString("base64"),
+		},
+		{
+			"files.gz": packed,
+			"history.br": Buffer.concat([archive, Buffer.of(0)]).toString("base64"),
+		},
+		{
+			"files.gz": packed,
+			"history.br": brotliHistory(" ".repeat(12 * 1024 * 1024 + 1)),
+		},
+		{ "files.gz": packed, "history.br": brotliHistory(duplicateHistory) },
+		{
+			"files.gz": packed,
+			"history.br": brotliHistory(`{"${"0".repeat(64)}":${encoded}}`),
 		},
 	]) {
 		const kube = (args) => {
@@ -3350,19 +3465,22 @@ test("#4562 verifies with the adopted global/scoped layout and preserves rollbac
 		stored.metadata.resourceVersion = String(++writes);
 		return "";
 	};
-	const sync = (hashes = []) =>
+	const sync = (hashes = [], admit = () => {}) =>
 		syncSecretBaseline(
 			root,
 			"fixture",
 			kube,
 			() => new Set(hashes),
-			() => {},
+			admit,
 			() => {},
 		);
 	const first = sync();
 	const old = JSON.stringify(stored);
 	writeFileSync(file, randomBytes(550 * 1024));
-	assert.throws(() => sync([first.sha256]), /size limit/u);
+	assert.throws(
+		() => sync([first.sha256], () => assert.fail("admission reached")),
+		/size limit/u,
+	);
 	assert.equal(JSON.stringify(stored), old);
 	assert.equal(writes, 1);
 	const releaseDir = join(root, "release-config", sourceSha);
