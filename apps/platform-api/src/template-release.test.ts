@@ -1989,7 +1989,10 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			[original.agentId],
 		);
 	}
-	async function publishAndVerifyCapacity(state: "running" | "stopped") {
+	async function publishAndVerifyCapacity(
+		state: "running" | "stopped",
+		workspace: "legacy" | "emptyDir",
+	) {
 		const catalog = catalogFixture();
 		const configuration = {
 			...original,
@@ -2190,11 +2193,43 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			expect((await automaticRequest(app, "prepare-automatic")).status).toBe(
 				202,
 			);
+			if (workspace === "legacy") {
+				// Restore the Desired recorded by a pre-emptyDir Worker. The real
+				// Worker below applies it and verifies the resulting legacy claim.
+				for (let attempt = 0; attempt < 8; attempt++) {
+					await worker.tick();
+					if (
+						(await reader.readCurrentState(original.agentId))?.phase ===
+						"closing"
+					)
+						break;
+				}
+				const previous = await reader.readCurrentState(original.agentId);
+				expect(previous?.phase).toBe("closing");
+				expect(previous?.candidate.deployment).toMatchObject({
+					persistentVolume: null,
+				});
+				await db.unsafe(
+					"update platform.workload_reconciliations set state=jsonb_set(state,'{candidate,deployment,persistentVolume}',$2::text::jsonb) where agent_id=$1",
+					[
+						original.agentId,
+						JSON.stringify({
+							name: `${name}-data`,
+							mountPath: "/workspace",
+							storageProfileRef: basePolicy.storageProfileRef,
+							accessMode: "ReadWriteOnce",
+							retention: "retain",
+						}),
+					],
+				);
+			}
 			worker.start();
 			const oldWorkload = await waitForPhase("ready");
 			await waitForImage(target.expectedImageDigest);
-			const uid = (await volume())?.metadata?.uid;
-			expect(uid).toBeTruthy();
+			const originalVolume = await volume();
+			if (workspace === "legacy")
+				expect(originalVolume?.metadata?.uid).toBeTruthy();
+			else expect(originalVolume).toBeNull();
 			expect(oldWorkload.verified?.executionCapacity).toEqual(oldCapacity);
 			await expect(submitTarget(oldWorkload)).rejects.toMatchObject({
 				code: "RUNTIME_WORKLOAD_UNAVAILABLE",
@@ -2206,7 +2241,9 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 					timeout: 8_000,
 					interval: 25,
 				});
-				expect((await volume())?.metadata?.uid).toBe(uid);
+				expect((await volume())?.metadata?.uid).toBe(
+					originalVolume?.metadata?.uid,
+				);
 			}
 			await worker.stop();
 			worker = createPlatformWorkloadWorkerV1(workerOptions);
@@ -2258,14 +2295,19 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 				},
 				{ timeout: 8_000, interval: 25 },
 			);
-			expect((await volume())?.metadata?.uid).toBe(uid);
+			expect((await volume())?.metadata?.uid).toBe(
+				originalVolume?.metadata?.uid,
+			);
 			expect(await readPriorHistory()).toEqual(priorHistory);
 			expect(await pod()).toMatchObject({
 				spec: {
 					volumes: expect.arrayContaining([
-						expect.objectContaining({
-							persistentVolumeClaim: { claimName: name + "-data" },
-						}),
+						workspace === "legacy" && state === "running"
+							? {
+									name: "data",
+									persistentVolumeClaim: { claimName: `${name}-data` },
+								}
+							: { name: "data", emptyDir: {} },
 					]),
 				},
 			});
@@ -2276,8 +2318,13 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			await app.close();
 		}
 	}
-	it.each(["running", "stopped"] as const)(
-		"publishes the new digest and dispatch capacity to a %s Agent while retaining its PVC and history",
+	it.each([
+		["running", "legacy"],
+		["stopped", "legacy"],
+		["running", "emptyDir"],
+		["stopped", "emptyDir"],
+	] as const)(
+		"publishes the new digest and dispatch capacity to a %s Agent with %s workspace and retains history",
 		publishAndVerifyCapacity,
 		35_000,
 	);

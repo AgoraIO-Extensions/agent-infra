@@ -14,6 +14,7 @@ import {
 	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveOperationInputV1,
+	sessionSandboxReserveDigestV1,
 	sessionSandboxReserveResourceKindsV1,
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
@@ -41,6 +42,7 @@ import {
 	sessionSandboxRuntimeAuthFixture,
 } from "../../../apps/platform-worker/src/test-support/session-sandbox-v4.js";
 import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.js";
+import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.query.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
@@ -1171,6 +1173,48 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 		).toBe(false);
 		expect(await reserve.store.retire(reserve.sandboxId)).toBe(false);
 	});
+	it("keeps legacy Skill PVC reserves out of new Session admission and allows retirement", async () => {
+		const historical = await ready();
+		const [workload] =
+			await sql`select state from platform.workload_reconciliations where agent_id='agent'`;
+		const state = workload?.state;
+		const skill = workloadSkillFixtureV1("agent", 1);
+		for (const version of [state.candidate, state.verified])
+			Object.assign(version.deployment, skill);
+		await sql`update platform.workload_reconciliations set state=${sql.json(state)} where agent_id='agent'`;
+		const profile = historical.lease.profile;
+		const deployment = validateAgentWorkloadDesiredV1(
+			state.verified.deployment,
+		);
+		const deploymentDigest = sessionSandboxReserveDigestV1(deployment);
+		const skillsDigest = sessionSandboxReserveDigestV1(skill.skills);
+		const legacyProfile = {
+			...profile,
+			deploymentDigest,
+			skillsDigest,
+			digest: sessionSandboxReserveDigestV1({
+				policy: profile.policy,
+				approved: config.profiles[0],
+				deploymentDigest,
+				modelProjectionDigest: profile.modelProjectionDigest,
+				environmentDigest: profile.environmentDigest,
+				skillsDigest,
+				configurationRevision: config.revision,
+			}),
+		};
+		await sql`update platform.session_sandbox_reserves set profile=${sql.json(legacyProfile as unknown as Parameters<typeof sql.json>[0])},profile_digest=${legacyProfile.digest} where sandbox_id=${historical.sandboxId}`;
+		const result = await create(execution(), "user-a", "web", "legacy-refused");
+		expect(result).toMatchObject({ outcome: "accepted" });
+		expect(result).not.toMatchObject({
+			result: { conversationId: historical.sessionId },
+		});
+		expect(
+			await sql`select admission_profile_digest from platform.session_sandbox_allocations`,
+		).toEqual([{ admission_profile_digest: null }]);
+		expect(await historical.store.prepare("agent")).toBeNull();
+		expect(await historical.store.retire(historical.sandboxId)).toBe(true);
+	});
+
 	it("gives different authorized users only one reserve and isolates the other cold allocation", async () => {
 		const reserve = await ready();
 		const results = await Promise.all([

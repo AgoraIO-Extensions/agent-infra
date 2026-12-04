@@ -1323,10 +1323,14 @@ export function createSessionSandboxResourceInputResolverV1(
 			throw new WorkloadKubernetesError("policy");
 		if (retainedTextOnly && !trialBinding)
 			throw new WorkloadKubernetesError("policy");
-		const skillHub = skillHubRuntimeBindingV1(deployment);
+		const skillSource = policy.frozenSkillSource ?? deployment;
+		if (skillSource.agentId !== binding.agentId)
+			throw new WorkloadKubernetesError("policy");
+		const skillHub = skillHubRuntimeBindingV1(skillSource);
 		if (
 			skillHub &&
-			deployment.persistentVolume.name !==
+			!skillSource.skillDeliveryImage &&
+			skillSource.persistentVolume?.name !==
 				`${workloadResourceNameV1(binding.agentId)}-data`
 		)
 			throw new WorkloadKubernetesError("policy");
@@ -1427,8 +1431,8 @@ export function createSessionSandboxResourceInputResolverV1(
 					}
 				: {}),
 			...(skillHub ? { skillHub } : {}),
-			...(deployment.skillDeliveryImage
-				? { skillDeliveryImage: deployment.skillDeliveryImage }
+			...(skillHub && skillSource.skillDeliveryImage
+				? { skillDeliveryImage: skillSource.skillDeliveryImage }
 				: {}),
 			schemaVersion: binding.schemaVersion,
 			agentId: binding.agentId,

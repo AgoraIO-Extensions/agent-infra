@@ -231,7 +231,12 @@ function compareSchema(previous, current, path, changes) {
 		const previousOptions = previous[keyword];
 		const currentOptions = current[keyword];
 		if (!Array.isArray(previousOptions) && Array.isArray(currentOptions)) {
-			changes.push(`narrowed ${path} ${keyword}`);
+			// An anyOf adds no restriction when one branch accepts the entire previous schema.
+			if (
+				keyword !== "anyOf" ||
+				!currentOptions.some((option) => schemaIsWidening(previous, option))
+			)
+				changes.push(`narrowed ${path} ${keyword}`);
 		} else if (
 			Array.isArray(previousOptions) &&
 			Array.isArray(currentOptions)
