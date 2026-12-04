@@ -125,6 +125,7 @@ describe("platform-core package surface", () => {
 			"classifyStandardTemplateUpgradeCompatibilityV1",
 			"cleanupUnactivatedSecretCandidateV1",
 			"compileWorkloadEgressRulesV1",
+			"composeWecomBoundedTextV1",
 			"composeWecomProgressTextV1",
 			"confirmAgentDefaultRelayKeyUsage",
 			"connectionConsumerDisableOperationV1",
