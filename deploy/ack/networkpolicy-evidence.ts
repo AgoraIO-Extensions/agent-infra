@@ -28,7 +28,7 @@ export const record = (value: unknown, keys: readonly string[], code: string): R
 	return value as Record<string, any>;
 };
 export const text = (value: unknown, pattern: RegExp, code: string): string => {
-	if (typeof value !== "string" || !pattern.test(value)) fail(code);
+	if (typeof value !== "string" || !pattern.test(value)) return fail(code);
 	return value;
 };
 
