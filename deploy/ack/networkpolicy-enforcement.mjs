@@ -1711,7 +1711,7 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 	});
 }
 
-export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, workerPublication, renderedManifest, get }) {
+export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, workerPublication, renderedManifest, liveApi, get }) {
 	const list = (resources, selector) => {
 		const {items} = get(resources, ...(selector ? ["-l",selector] : []));
 		if (!Array.isArray(items)) fail("READ_FAILED");
@@ -1727,9 +1727,14 @@ export function assertCodexTrialNetworkScope({ namespace, source, target, bootst
 	];
 	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
 	const api = rendered.documents.filter(doc => doc.kind === "Deployment" && doc.metadata?.name === "agent-infra-api");
-	const pilot = api[0]?.spec?.template?.spec?.containers?.find(c => c.name === "platform-api")?.env
-		?.filter(entry => entry.name === "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE");
-	if (api.length !== 1 || pilot?.length !== 1 || pilot[0].value !== namespace || pilot[0].valueFrom)
+	const routesNewSessions = (deployment) => {
+		const containers = deployment?.spec?.template?.spec?.containers?.filter(c => c.name === "platform-api");
+		const pilot = containers?.[0]?.env?.filter(entry => entry.name === "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE");
+		return containers?.length === 1 && pilot?.length === 1 && pilot[0].value === namespace && !pilot[0].valueFrom;
+	};
+	if (api.length !== 1 || !routesNewSessions(api[0]) ||
+		(liveApi !== undefined && (liveApi?.metadata?.name !== "agent-infra-api" ||
+			liveApi.metadata.namespace !== namespace || !routesNewSessions(liveApi))))
 		fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	return validateCodexTrialNetworkScope({
 		namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered,

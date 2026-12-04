@@ -1304,19 +1304,22 @@ Worker UID、resourceVersion 和原字段值，保留现场副本数、凭据引
 控制器更新 `deployment.kubernetes.io/revision`，并核对 Worker spec、UID 和其他元数据。
 已应用相同 overlay 的重试只回读。
 
-Helm revision 与历史保留原值。回执同时报告 `runtimeHostDigest`、`liveRuntimeHostDigest`、
-`liveDiffersFromHelm`、`deployedRevision`、`latestRevision` 和 `latestReleaseStatus`。如果最新
-revision 为 failed 或 pending，先用 `status` 核对仍部署的记录和 Worker，再按原发布流程
-处理未完成的 Helm 操作。下一次正式部署或回退前，发布 Agent 须读取原受保护供给，把该
-overlay 带入仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。切换到其他组合时，
+Helm revision 与历史保留原值。回执报告 `boundRevision`、`boundReleaseStatus`、原记录指纹、
+Helm 值中的 `runtimeHostDigest`、现场 `liveRuntimeHostDigest` 和 `liveDiffersFromHelm`。
+`latestRevision` 为 `null`、`latestReleaseStatus` 为 `unknown`，因为维护身份只读取绑定的具名记录。
+如果绑定记录为 failed 或 pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历史
+通过原发布工具核对。下一次正式部署或回退前，发布 Agent 须读取原受保护供给，把该 overlay 带入
+仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。切换到其他组合时，
 须明确核对其官方镜像、配置断言与渲染值。正式操作完成后回读 revision、Worker digest 与原引用。
 
 `qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
 不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
 原 Worker 可使用正式 GHCR 引用或固定内部镜像仓的同一已发布 amd64 digest。范围检查按原
 引用核验已部署和活动 Worker，回执同时记录现场引用及正式发布的 source 和 digest。
-资格使用独立 ECI Pod、用途凭据和临时工作区。沿原门禁从现场 Worker Pod spec 和它挂载的
-配置推导并验证 NetworkPolicy 声明，同时拒绝 ACS 维护网络证据。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
+资格使用独立 ECI Pod、用途凭据和临时工作区。检查现场 API Deployment 仍声明原 Codex
+分流，并回读同一资源版本。沿原门禁从现场 Worker Pod spec 和它挂载的配置验证 NetworkPolicy
+声明，同时拒绝 ACS 维护网络证据。子进程沿用模板工具的 Pod 就绪、模型测量与资源清理时限，
+外层执行使用现有 90 分钟 workflow 作业预算。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
 候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
 
 #### 受保护供给
@@ -1339,18 +1342,21 @@ overlay 带入仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。
   Secret 内 `configuration.mjs` 原字节的 `sha256:<hex>` 摘要。
 - `repair` 含已核实的 `revision`（正整数）、`releaseSha256`、`previousDigest`
   和 `runtimeHostDigest`。`releaseSha256` 是同一 revision 具名 Helm history Secret 的
-  `data.release` 原始编码字符串的 SHA-256，可从 `status` 回执取得。
+  `data.release` 原始编码字符串的 SHA-256，可从 `status` 回执取得。维修和资格操作要求
+  该具名记录的状态为 deployed 且指纹仍匹配。
 - 资格操作还读取 `codex-job.json`、`grant-key`、`service-token` 和 `relay-key`。
   沿用原模板资格 job 合同及已核实的原用途材料。执行器生成本次 kubeconfig、工作目录及
   凭据文件路径，覆盖输入中的对应路径。部署的原 Secret 引用继续由已部署 Helm 值提供。
 
 最小权限按用途核对。集群读取包括两个具名 Namespace 和既有资格测量所需的 Node。
 原 namespace 中允许读取四个部署、具名供给和 Worker 配置 Secret，以及隔离范围检查需要的
-Pod、Deployment、ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm 只读历史时会在该
-namespace 以标签列举 Secret，并按 revision 具名读取。唯一持久资源写权限为具名 Worker
-Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/list/watch`。
+Pod、Deployment、ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm 记录使用具名 Secret
+`sh.helm.release.v1.ack4519-d215.v<revision>` 的 `get`，如 `v29`。维修与资格所需的持久
+Secret 读取均以 `resourceNames` 限定。唯一持久资源写权限为具名 Worker Deployment 的
+`patch`。Worker rollout 要求具名 Deployment 的 `get/list/watch`。
 
 测量还需要创建、读取和清理其自有临时 Pod、Secret、PVC、ServiceAccount 和 NetworkPolicy，
 执行 Pod/相关资源的 `wait` 所需的 `get/list/watch`，以及测量 Pod 的 `pods/exec` 和
 `pods/portforward`。现有测量工具核对 ownership。首次启用须验证所列权限和原供给。
+若既有授权无法限制临时 Secret 的读写范围，保留资格启用缺口用于现场核对。
 回执仅输出固定字段，私有文件和子进程输出留在该次执行器的私有临时目录。

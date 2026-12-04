@@ -199,7 +199,10 @@ function maintenanceFixture(
 	{
 		action = "repair-runtime-host",
 		publishedSource = source,
-		latestStatus,
+		boundStatus = "deployed",
+		staleFingerprint = false,
+		apiPilotDrift,
+		qualificationWaitSeconds,
 		childError = false,
 		changeAtWrite,
 		changeInDryRun = false,
@@ -292,7 +295,7 @@ function maintenanceFixture(
 				name: release,
 				namespace,
 				version: 29,
-				info: { status: "deployed" },
+				info: { status: boundStatus },
 				chart,
 				config: { images: { runtimeHost: { digest: oldDigest } } },
 				manifest: declared
@@ -315,6 +318,14 @@ function maintenanceFixture(
 				"meta.helm.sh/release-namespace": namespace,
 			},
 		});
+	if (apiPilotDrift) {
+		const api = live.get("agent-infra-api").spec.template.spec.containers[0];
+		const index = api.env.findIndex(
+			(entry) => entry.name === "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
+		);
+		assert.notEqual(index, -1);
+		api.env.splice(index, 1, ...apiPilotDrift);
+	}
 	const worker = live.get("agent-infra-worker");
 	// Existing scale and unrelated Secret references are legitimate live drift to preserve.
 	worker.spec.replicas = 4;
@@ -348,15 +359,11 @@ function maintenanceFixture(
 		},
 		repair: {
 			revision: 29,
-			releaseSha256: hash(encoded),
+			releaseSha256: staleFingerprint ? codeDigest : hash(encoded),
 			previousDigest: oldDigest,
 			runtimeHostDigest: newDigest,
 		},
 	};
-	const status = [
-		{ revision: 29, status: "deployed" },
-		...(latestStatus ? [{ revision: 30, status: latestStatus }] : []),
-	];
 	const marker = "published-indexes";
 	const platformMarker = "published-platform-indexes";
 	const artifact = (name) => `${name}-${source}-1`;
@@ -409,7 +416,18 @@ function maintenanceFixture(
 	const stderr = [];
 	const writes = [];
 	const patches = [];
-	const run = (file, args) => {
+	const secretReads = [];
+	const qualificationRuns = [];
+	const run = (file, args, options) => {
+		if (file === process.execPath) {
+			assert.ok(args[0].endsWith("/template-model-preflight.mjs"));
+			qualificationRuns.push({
+				timeout: options.timeout,
+				podReadyTimeoutSeconds: JSON.parse(readFileSync(args[1], "utf8"))
+					.podReadyTimeoutSeconds,
+			});
+			throw new Error("TEMPLATE_POD_READINESS_FAILED");
+		}
 		if (file === "gh") {
 			if (args[0] === "api")
 				return JSON.stringify(
@@ -434,10 +452,6 @@ function maintenanceFixture(
 				rows(names),
 			);
 			return "";
-		}
-		if (file === "helm") {
-			assert.equal(args[4], "history");
-			return JSON.stringify(status);
 		}
 		const [verb, kind, name] = args.slice(5);
 		assert.equal(file, "kubectl");
@@ -508,14 +522,56 @@ function maintenanceFixture(
 		)
 			return JSON.stringify({ items: [] });
 		assert.equal(kind, "secret");
+		secretReads.push(name);
 		if (childError)
 			throw Object.assign(new Error(privateMarker), {
 				stdout: privateMarker,
 				stderr: privateMarker,
 			});
+		const qualification =
+			qualificationWaitSeconds === undefined
+				? {}
+				: {
+						"codex-job.json": JSON.stringify({
+							schemaVersion: 1,
+							scope: "isolated-template-real-model",
+							namespace,
+							sourceCommit: source,
+							templateId: "codex",
+							driver: "codex",
+							protocol: "openai-responses-v1",
+							transport: "paseo-sdk-pod",
+							operatorApprovalRef: "fixture-approval",
+							imageReference: codex.get("agent-runtime-codex").source,
+							imageDigest: codeDigest,
+							modelId: "fixture",
+							modelOptionId: "fixture",
+							reasoningLevel: "high",
+							configurationRevision: "fixture",
+							runtimeConfigVersion: "fixture",
+							approvedRelayOrigin: "https://relay.example.test",
+							expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+							placement: { nodeSelector: { type: "virtual-kubelet" } },
+							podReadyTimeoutSeconds: qualificationWaitSeconds,
+							resourceProfileRef: "small",
+							storageSize: "1Gi",
+							storageClassName: "test-essd",
+							modelEgress: [
+								{ destination: { ip: "198.51.100.10" }, port: 443 },
+							],
+							dnsEgress: [{ ip: "198.51.100.53" }],
+							validationContext: { ...target, sourceCommit: source },
+						}),
+						"grant-key": "synthetic-key",
+						"service-token": "synthetic-token",
+						"relay-key": "synthetic-relay",
+					};
 		const secrets = {
 			"ack4405-maintenance": {
-				data: seal({ "maintenance.json": JSON.stringify(supply) }),
+				data: seal({
+					"maintenance.json": JSON.stringify(supply),
+					...qualification,
+				}),
 			},
 			[configSecret]: {
 				data: seal({ "configuration.mjs": workerConfiguration }),
@@ -526,7 +582,7 @@ function maintenanceFixture(
 				metadata: {
 					labels: {
 						name: release,
-						status: "deployed",
+						status: boundStatus,
 						version: "29",
 						owner: "helm",
 					},
@@ -544,6 +600,8 @@ function maintenanceFixture(
 		stderr,
 		writes,
 		patches,
+		secretReads,
+		qualificationRuns,
 		live,
 		start: () =>
 			runMaintenance(
@@ -601,7 +659,8 @@ test("the repair writes a guarded Worker digest patch and reports the original H
 		"existing-reference",
 	);
 	const receipt = JSON.parse(fixture.stdout[0]);
-	assert.equal(receipt.deployedRevision, 29);
+	assert.equal(receipt.boundRevision, 29);
+	assert.equal(receipt.boundReleaseStatus, "deployed");
 	assert.equal(receipt.runtimeHostDigest, oldDigest);
 	assert.equal(receipt.liveRuntimeHostDigest, newDigest);
 	assert.equal(receipt.liveDiffersFromHelm, true);
@@ -631,23 +690,41 @@ test("admission drift and a resource version change at patch time produce no wri
 	}
 });
 
-test("status distinguishes pending or failed history from the installed revision and live digest", async (t) => {
-	for (const latest of ["pending-upgrade", "failed"]) {
-		const fixture = maintenanceFixture(t, {
+test("status reads a failed or pending bound record and rejects repair", async (t) => {
+	for (const boundStatus of ["pending-upgrade", "failed"]) {
+		const status = maintenanceFixture(t, {
 			action: "status",
-			latestStatus: latest,
+			boundStatus,
 			liveDigest: newDigest,
 		});
-		assert.equal(await fixture.start(), 0, fixture.stderr.join("\n"));
-		const receipt = JSON.parse(fixture.stdout[0]);
-		assert.equal(receipt.latestRevision, 30);
-		assert.equal(receipt.latestReleaseStatus, latest);
-		assert.equal(receipt.deployedRevision, 29);
+		assert.equal(await status.start(), 0, status.stderr.join("\n"));
+		const receipt = JSON.parse(status.stdout[0]);
+		assert.equal(receipt.boundRevision, 29);
+		assert.equal(receipt.boundReleaseStatus, boundStatus);
+		assert.equal(receipt.latestRevision, null);
+		assert.equal(receipt.latestReleaseStatus, "unknown");
 		assert.equal(receipt.liveRuntimeHostDigest, newDigest);
-		const repair = maintenanceFixture(t, { latestStatus: latest });
+		const repair = maintenanceFixture(t, { boundStatus });
 		assert.equal(await repair.start(), 1);
 		assert.deepEqual(repair.stderr, ["ACK_4405_STALE_REPAIR"]);
 		assert.deepEqual(repair.writes, []);
+	}
+});
+
+test("repair and qualification reject a changed bound release fingerprint", async (t) => {
+	for (const [action, code] of [
+		["repair-runtime-host", "ACK_4405_STALE_REPAIR"],
+		["qualify-codex", "ACK_4405_RUNTIME_REPAIR_REQUIRED"],
+	]) {
+		const fixture = maintenanceFixture(t, {
+			action,
+			staleFingerprint: true,
+			liveDigest: newDigest,
+		});
+		assert.equal(await fixture.start(), 1);
+		assert.deepEqual(fixture.stderr, [code]);
+		assert.deepEqual(fixture.writes, []);
+		assert.deepEqual(fixture.qualificationRuns, []);
 	}
 });
 
@@ -732,4 +809,58 @@ test("original internal Worker image reaches the qualification job gate only wit
 		assert.deepEqual(active.stderr, ["ACK_4405_TRIAL_SCOPE_REJECTED"]);
 		assert.deepEqual(active.writes, []);
 	}
+});
+
+test("named Secret access supports the maintenance entry and never claims the global latest revision", async (t) => {
+	const status = maintenanceFixture(t, { action: "status" });
+	assert.equal(await status.start(), 0, status.stderr.join("\n"));
+	const receipt = JSON.parse(status.stdout[0]);
+	assert.equal(receipt.boundRevision, 29);
+	assert.equal(receipt.boundReleaseStatus, "deployed");
+	assert.equal(receipt.latestRevision, null);
+	assert.equal(receipt.latestReleaseStatus, "unknown");
+	assert.deepEqual(
+		new Set(status.secretReads),
+		new Set([
+			"ack4405-maintenance",
+			configSecret,
+			`sh.helm.release.v1.${release}.v29`,
+		]),
+	);
+});
+
+test("qualification refuses live API trial-routing drift before starting the template job", async (t) => {
+	for (const env of [
+		[],
+		[{ name: "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE", value: "another" }],
+		[
+			{
+				name: "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE",
+				valueFrom: { secretKeyRef: { name: "api-env", key: "scope" } },
+			},
+		],
+	]) {
+		const fixture = maintenanceFixture(t, {
+			action: "qualify-codex",
+			liveDigest: newDigest,
+			apiPilotDrift: env,
+		});
+		assert.equal(await fixture.start(), 1);
+		assert.deepEqual(fixture.stderr, ["ACK_4405_TRIAL_SCOPE_REJECTED"]);
+		assert.deepEqual(fixture.qualificationRuns, []);
+	}
+});
+
+test("maintenance leaves the maximum Pod readiness budget and cleanup with the template tool", async (t) => {
+	const fixture = maintenanceFixture(t, {
+		action: "qualify-codex",
+		liveDigest: newDigest,
+		qualificationWaitSeconds: 2_700,
+	});
+	assert.equal(await fixture.start(), 1);
+	assert.deepEqual(fixture.qualificationRuns, [
+		{ podReadyTimeoutSeconds: 2_700, timeout: 0 },
+	]);
+	assert.deepEqual(fixture.stderr, ["ACK_4405_MAINTENANCE_FAILED"]);
+	assert.deepEqual(fixture.stdout, []);
 });
