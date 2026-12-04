@@ -5,7 +5,7 @@ import { appendFileSync, closeSync, lstatSync, mkdtempSync, openSync, readFileSy
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
+import type { PreviewAcceptance } from "./preview-accept.ts";
 import { bootstrapPreviewInstallation, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
@@ -202,8 +202,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 		} else {
 			checkoutSource(original.GITHUB_SHA!, checkout);
 			if (inputs.command === "accept") {
+				const { acceptPreview }: typeof import("./preview-accept.ts") = await import(pathToFileURL(join(checkout, "deploy/ack/preview-accept.ts")).href);
 				const receipt = acceptPreview({
 					slot, env, releaseFile, work, kube,
+					prepareAgentSchema() {
+						execFileSync("pnpm", ["--filter", "@agent-infra/contracts", "install", "--prod", "--frozen-lockfile", "--ignore-scripts"],
+							{ env, cwd: checkout, timeout: 15 * 60_000, stdio: ["ignore", "pipe", "pipe"] });
+					},
 					command(phase) {
 						assert(phase === "accept", "PREVIEW_COMMAND_INVALID");
 						execFileSync(process.execPath, [join(checkout, "deploy/ack/preview-task-acceptance.ts"), laneRoot], { env, cwd: checkout,

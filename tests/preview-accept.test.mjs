@@ -327,7 +327,26 @@ for (const selected of ["p1", "p5"]) {
 const optionalAgent = { template: "codex", key: `accept-${"b".repeat(32)}` };
 const optionalAgentBody = {
 	schemaVersion: 3,
+	name: "Preview browser Agent",
+	description: "Synthetic Agent creation contract",
 	source: { kind: "standard", templateId: "codex" },
+	coOwnerIds: [],
+	availability: [],
+	environment: [],
+	secrets: [],
+	defaultRelayKey: "controlled-key-material",
+	modelConfiguration: {
+		options: [
+			{
+				optionId: "model",
+				endpointId: "relay",
+				modelId: "model-a",
+				reasoningLevels: ["low"],
+			},
+		],
+		defaultOptionId: "model",
+		defaultReasoningLevel: "low",
+	},
 };
 
 for (const selected of ["p1", "p5"]) {
@@ -337,10 +356,16 @@ for (const selected of ["p1", "p5"]) {
 			undefined,
 			{ schemaVersion: 2, source: optionalAgentBody.source },
 			{ schemaVersion: 3, source: { kind: "custom", templateId: "codex" } },
-			{ schemaVersion: 3, source: { kind: "standard", templateId: "pi" } },
+			{ ...optionalAgentBody, source: { kind: "standard", templateId: "pi" } },
+			{ ...optionalAgentBody, defaultRelayKey: undefined },
+			{ ...optionalAgentBody, modelConfiguration: undefined },
 		];
 		for (const body of invalidBodies) {
 			const first = fixture(t, new Map(), selected);
+			first.ctx.prepareAgentSchema = () => {
+				assert.equal(first.store.size, 0);
+				assert.equal(first.calls.length, 0);
+			};
 			first.setTask({
 				...taskInput(),
 				previewCreate: { ...optionalAgent, body },
@@ -358,8 +383,14 @@ for (const selected of ["p1", "p5"]) {
 				...taskInput(),
 				previewCreate: { ...optionalAgent, body: optionalAgentBody },
 			};
+			let prepared = false;
+			retry.ctx.prepareAgentSchema = () => {
+				assert.equal(retry.store.size, 0);
+				prepared = true;
+			};
 			retry.setTask(valid);
 			acceptPreview(retry.ctx, retry.io);
+			assert.equal(prepared, true);
 			assert.deepEqual(retry.calls, [valid]);
 			assert.equal(retry.store.get("preview-accept-91-2").immutable, true);
 		}
@@ -371,6 +402,8 @@ test("explicit and claimed rechecks preserve a historical other submitter withou
 	const original = { run: "82", attempt: "2" };
 	const input = { ...taskInput(original), previewCreate: optionalAgent };
 	input.agents.pi.submitAs = "other";
+	first.ctx.prepareAgentSchema = () =>
+		assert.fail("recheck loaded creation dependencies");
 	first.setTask(input);
 	acceptPreview(first.ctx, first.io);
 	assert.deepEqual(first.calls, [input]);
@@ -383,6 +416,7 @@ test("explicit and claimed rechecks preserve a historical other submitter withou
 	for (const recheck of [undefined, { run: "83", attempt: "3" }]) {
 		const retry = fixture(t, first.store, "p5");
 		retry.ctx.env.GITHUB_RUN_ATTEMPT = "2";
+		retry.ctx.prepareAgentSchema = first.ctx.prepareAgentSchema;
 		retry.setTask({ ...input, recheck });
 		acceptPreview(retry.ctx, retry.io);
 		assert.deepEqual(retry.calls, [input]);

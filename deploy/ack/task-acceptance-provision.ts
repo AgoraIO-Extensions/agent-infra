@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { agentApiCreationIdsV1 } from "../../packages/platform-core/src/agent-api-creation-ids.ts";
 import { provisionAgents } from "./provision-agents.ts";
@@ -41,7 +42,7 @@ export function acceptanceAgentBinding({
 	return { agentId, idempotencyKey };
 }
 
-export function requireAcceptanceAgentBody(
+function requireAcceptanceAgentBody(
 	templateId: TemplateId,
 	value: unknown,
 	invalid = "TASK_ACCEPTANCE_PROVISION_INPUT_INVALID",
@@ -57,6 +58,20 @@ export function requireAcceptanceAgentBody(
 	)
 		throw new Error(invalid);
 	return body;
+}
+
+export function requirePreviewAcceptanceAgentBody(templateId: TemplateId, value: unknown, invalid: string, prepare?: () => void) {
+	const body = requireAcceptanceAgentBody(templateId, value, invalid);
+	try {
+		prepare?.();
+		const require = createRequire(import.meta.url);
+		const { AgentApiCreationRequestV1Schema }: typeof import("../../packages/contracts/src/pilot/browser.ts") =
+			require("../../packages/contracts/src/pilot/browser.ts");
+		if (AgentApiCreationRequestV1Schema.safeParse(body).success) return body;
+	} catch {
+		// Runner dependency and schema errors must not include the protected input.
+	}
+	throw new Error(invalid);
 }
 
 /** Provision only the deployment-selected acceptance Agents. Rechecks call readback only. */

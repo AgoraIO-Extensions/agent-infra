@@ -18,6 +18,7 @@ type Context = {
 	releaseFile: string;
 	kube: (args: string[], input?: string) => string;
 	command: (phase: string, ...args: string[]) => void;
+	prepareAgentSchema?: () => void;
 };
 export type PreviewAcceptance = ReturnType<typeof acceptOutcome>;
 
@@ -152,7 +153,7 @@ export function acceptPreview(context: Context, io = services) {
 		previewRun(selected.run, selected.attempt);
 		inputs.recheck = selected;
 	}
-	const { recheck } = parsePreviewTaskInput(inputs, "PREVIEW_ACCEPT_INPUT_REQUIRED");
+	const { recheck } = parsePreviewTaskInput(inputs, "PREVIEW_ACCEPT_INPUT_REQUIRED", context.prepareAgentSchema);
 	if (!claim) {
 		const { runId, attempt: originalAttempt } = previewRun(recheck?.run ?? run, recheck?.attempt ?? attempt);
 		create(
