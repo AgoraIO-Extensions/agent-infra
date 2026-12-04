@@ -177,7 +177,7 @@ test("defines the minimal native auto-merge cancellation workflow", async () => 
     "deleted",
   ]);
   assert.deepEqual(workflow.concurrency, {
-    group: "auto-merge-${{ github.event.pull_request.number }}-${{ github.event.after || 'discussion' }}",
+    group: "auto-merge-${{ github.event.pull_request.number }}",
     "cancel-in-progress": true,
   });
   assert.deepEqual(workflow.jobs.cancel.permissions, {

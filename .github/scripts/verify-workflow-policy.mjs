@@ -503,7 +503,7 @@ export function validateWorkflowDocuments(workflows) {
       JSON.stringify(autoMerge?.on?.pull_request_target?.types) !== JSON.stringify(["synchronize"]) ||
       JSON.stringify(autoMerge?.on?.pull_request_review?.types) !== JSON.stringify(["submitted", "edited", "dismissed"]) ||
       JSON.stringify(autoMerge?.on?.pull_request_review_comment?.types) !== JSON.stringify(["created", "edited", "deleted"]) ||
-      !sameObject(autoMerge?.concurrency, {group: "auto-merge-${{ github.event.pull_request.number }}-${{ github.event.after || 'discussion' }}", "cancel-in-progress": true})) {
+      !sameObject(autoMerge?.concurrency, {group: "auto-merge-${{ github.event.pull_request.number }}", "cancel-in-progress": true})) {
     errors.push("Auto-merge Protection events and concurrency must stay fixed");
   }
   if (!sameObject(cancellation?.permissions, {contents: "read"})) {

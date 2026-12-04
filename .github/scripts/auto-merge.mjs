@@ -55,31 +55,6 @@ export async function unresolvedReviewThreadCount({ repository, number, request 
   throw new Error("Review thread pagination limit exceeded");
 }
 
-async function registeredBeforeUpdate({ repository, number, updatedAt, request }) {
-  const [owner, repo] = repository.split("/");
-  const response = await request("/graphql", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      query: `
-        query PullRequestAutoMergeRequest($owner: String!, $repo: String!, $number: Int!) {
-          repository(owner: $owner, name: $repo) {
-            pullRequest(number: $number) {
-              autoMergeRequest { enabledAt }
-            }
-          }
-        }
-      `,
-      variables: { owner, repo, number },
-    }),
-  });
-  const pullRequest = response.data?.repository?.pullRequest;
-  if (!pullRequest) throw new Error("GitHub did not return the pull request");
-  if (!pullRequest.autoMergeRequest) return false;
-  // A delayed synchronize run must preserve a request made after the head update.
-  return !(Date.parse(pullRequest.autoMergeRequest.enabledAt) > Date.parse(updatedAt));
-}
-
 async function disableAutoMerge({ pullRequest, request }) {
   const response = await request("/graphql", {
     method: "POST",
@@ -143,18 +118,6 @@ async function main() {
   ) return;
 
   const request = githubRequest;
-  if (
-    eventName === "pull_request_target" &&
-    event.before &&
-    event.before !== event.after &&
-    event.after === pullRequest.head.sha &&
-    await registeredBeforeUpdate({ repository, number, updatedAt: event.pull_request.updated_at, request })
-  ) {
-    await disableAutoMerge({ pullRequest, request });
-    console.log(`Auto-merge disabled for PR #${number}: head changed`);
-    return;
-  }
-
   const unresolved = await unresolvedReviewThreadCount({ repository, number, request });
   if (unresolved > 0) {
     await disableAutoMerge({ pullRequest, request });

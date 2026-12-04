@@ -13,12 +13,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: auto-merge-${{ github.event.pull_request.number }}-${{ github.event.after || 'discussion' }}
+  group: auto-merge-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   cancel:
-    name: Cancel stale or blocked auto-merge
+    name: Cancel auto-merge with unresolved discussions
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == github.event.repository.default_branch &&

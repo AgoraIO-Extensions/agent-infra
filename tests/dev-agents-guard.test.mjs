@@ -63,22 +63,79 @@ test("force push and non-conventional commits are refused", async () => {
 	);
 });
 
-test("merges only enrol auto-merge pinned to a head", async () => {
-	assert.match(await evaluate(bash("gh pr merge 12 --squash")), /--auto/);
-	assert.match(
-		await evaluate(bash("gh pr merge 12 --auto --squash")),
-		/--auto/,
-	);
+const sha = "8b7a6c5d4e3f2a1098b7a6c5d4e3f2a1098b7a6c";
+
+test("only a reviewer can squash merge with a complete head SHA", async () => {
+	const exactMerge = `gh pr merge 12 --squash --match-head-commit ${sha}`;
+	assert.equal(await evaluate(bash(exactMerge, "reviewer")), null);
 	assert.equal(
 		await evaluate(
-			bash("gh pr merge 12 --auto --squash --match-head-commit abc"),
+			bash(`gh pr merge --squash --match-head-commit ${sha}`, "reviewer"),
 		),
 		null,
 	);
+	for (const actor of [undefined, "implementer", "releaser", "verifier"]) {
+		assert.match(await evaluate(bash(exactMerge, actor)), /评审 Agent/);
+	}
+	for (const command of [
+		"gh pr merge 12 --squash",
+		"gh pr merge 12 --squash --match-head-commit abcdef0",
+		`gh pr merge 12 --squash --match-head-commit ${"z".repeat(40)}`,
+		`gh pr merge 12 --auto --squash --match-head-commit ${sha}`,
+		`gh pr merge 12 --merge --match-head-commit ${sha}`,
+		`${exactMerge} --admin`,
+		`${exactMerge} --force`,
+		`${exactMerge} --match-head-commit ${"0".repeat(40)}`,
+	]) {
+		assert.match(
+			await evaluate(bash(command, "reviewer")),
+			/--match-head-commit/,
+			command,
+		);
+	}
+});
+
+test("only the main session and reviewer can cancel legacy auto-merge", async () => {
+	for (const actor of [undefined, "reviewer"]) {
+		assert.equal(
+			await evaluate(bash("gh pr merge 12 --disable-auto", actor)),
+			null,
+		);
+	}
+	for (const actor of ["implementer", "releaser", "verifier"]) {
+		assert.match(
+			await evaluate(bash("gh pr merge 12 --disable-auto", actor)),
+			/主会话/,
+		);
+	}
 	assert.match(
-		await evaluate(bash("gh api -X PUT repos/o/r/pulls/12/merge")),
-		/--auto/,
+		await evaluate(bash("gh pr merge 12 --disable-auto --admin")),
+		/--match-head-commit/,
 	);
+});
+
+test("direct API merges and native auto-merge mutations are refused", async () => {
+	for (const command of [
+		"gh api -X PUT repos/o/r/pulls/12/merge",
+		"gh api graphql -f 'query=mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+		"gh api graphql -f 'query=mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+		"gh api graphql -f 'query=mutation { disablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+	]) {
+		assert.match(
+			await evaluate(bash(command, "reviewer")),
+			/--match-head-commit/,
+			command,
+		);
+	}
+	assert.equal(
+		await evaluate(
+			bash("gh api graphql -f 'query={ viewer { login } }'", "reviewer"),
+		),
+		null,
+	);
+});
+
+test("CI waivers still belong to maintainers", async () => {
 	assert.match(
 		await evaluate(bash("gh pr edit 12 --add-label ci:skip")),
 		/维护者/,

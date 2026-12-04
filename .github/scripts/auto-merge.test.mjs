@@ -8,9 +8,6 @@ import { fileURLToPath } from "node:url";
 
 import { unresolvedReviewThreadCount } from "./auto-merge.mjs";
 
-const previousHead = "1".repeat(40);
-const currentHead = "2".repeat(40);
-const headUpdatedAt = "2026-12-04T03:00:00Z";
 const registered = { enabled_by: { login: "reviewer" } };
 
 function pullRequest(overrides = {}) {
@@ -21,7 +18,7 @@ function pullRequest(overrides = {}) {
     draft: false,
     auto_merge: null,
     base: { ref: "main" },
-    head: { repo: { full_name: "example/agent-infra" }, sha: currentHead },
+    head: { repo: { full_name: "example/agent-infra" } },
     ...overrides,
   };
 }
@@ -62,10 +59,7 @@ function runProtection(t, {
   eventName,
   action,
   pr = pullRequest(),
-  before = previousHead,
-  after = currentHead,
   unresolved = false,
-  enabledAt = "2026-12-04T02:00:00Z",
   cancellationErrors = [],
 }) {
   const directory = mkdtempSync(join(tmpdir(), "auto-merge-"));
@@ -73,9 +67,7 @@ function runProtection(t, {
   const event = join(directory, "event.json");
   writeFileSync(event, JSON.stringify({
     action,
-    before,
-    after,
-    pull_request: { number: pr.number, updated_at: headUpdatedAt },
+    pull_request: { number: pr.number },
     repository: { default_branch: "main" },
   }));
   const transport = join(directory, "transport.mjs");
@@ -87,11 +79,6 @@ function runProtection(t, {
       }
       if (url !== "https://api.github.com/graphql") throw new Error("Unexpected URL");
       const operation = JSON.parse(options.body).query;
-      if (operation.includes("query PullRequestAutoMergeRequest(")) {
-        return Response.json({ data: { repository: { pullRequest: {
-          autoMergeRequest: { enabledAt: ${JSON.stringify(enabledAt)} },
-        } } } });
-      }
       if (operation.includes("query PullRequestReviewThreads(")) {
         console.log("review threads read");
         return Response.json({ data: { repository: { pullRequest: {
@@ -178,30 +165,18 @@ test("a discussion event preserves an active request when all threads are resolv
   assert.doesNotMatch(run.stdout, /enrollment attempted|cancellation attempted/);
 });
 
-test("a head change cancels its previous request even with all discussions resolved", (t) => {
-  const run = runProtection(t, {
-    eventName: "pull_request_target",
-    action: "synchronize",
-    pr: pullRequest({ auto_merge: registered }),
-  });
-  assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /cancellation attempted/);
-  assert.doesNotMatch(run.stdout, /enrollment attempted/);
-});
-
-test("a synchronize event preserves requests for a later head or registered after the update", (t) => {
-  for (const overrides of [
-    { after: "3".repeat(40) },
-    { enabledAt: "2026-12-04T03:10:00Z" },
-  ]) {
+test("synchronize rechecks discussion on legacy requests and never enrolls", (t) => {
+  for (const unresolved of [false, true]) {
     const run = runProtection(t, {
       eventName: "pull_request_target",
       action: "synchronize",
       pr: pullRequest({ auto_merge: registered }),
-      ...overrides,
+      unresolved,
     });
     assert.equal(run.status, 0, run.stderr);
-    assert.doesNotMatch(run.stdout, /enrollment attempted|cancellation attempted/);
+    assert.match(run.stdout, /review threads read/);
+    assert.equal(/cancellation attempted/.test(run.stdout), unresolved);
+    assert.doesNotMatch(run.stdout, /enrollment attempted/);
   }
 });
 
@@ -209,7 +184,7 @@ test("closed, draft, fork, and non-default-branch PRs cannot be mutated", (t) =>
   for (const overrides of [
     { state: "closed" },
     { draft: true },
-    { head: { repo: { full_name: "outside/fork" }, sha: currentHead } },
+    { head: { repo: { full_name: "outside/fork" } } },
     { base: { ref: "release" } },
   ]) {
     for (const [eventName, action] of [
@@ -233,6 +208,7 @@ test("a rejected cancellation fails the workflow", (t) => {
     eventName: "pull_request_target",
     action: "synchronize",
     pr: pullRequest({ auto_merge: registered }),
+    unresolved: true,
     cancellationErrors: [{ message: "Resource not accessible by integration" }],
   });
   assert.equal(run.status, 1, run.stdout);

@@ -193,7 +193,7 @@ export function diagnose(
 			"checks-running",
 			"检查仍在运行。",
 			"github",
-			"不在会话里等待；记下「等待 CI」后交回主会话。",
+			"记录当前 head 和待通过的检查，由主会话等待并在通过后唤醒评审 Agent。",
 		);
 	} else if (!running && missing.length > 0 && failed.length === 0) {
 		add(
@@ -230,25 +230,25 @@ export function diagnose(
 			"确认分支保护设置；不要停下来等待批准。",
 		);
 	}
-	if (
-		!pr.isDraft &&
-		!pr.autoMergeRequest &&
-		blockers.every((item) => item.kind === "checks-running")
-	) {
+	if (pr.autoMergeRequest) {
 		add(
-			"auto-merge",
-			"尚未登记自动合入。",
+			"legacy-auto-merge",
+			"存在已有的 auto-merge 登记。",
 			"reviewer",
-			"评审 PASS 后执行 `gh pr merge --auto --squash --match-head-commit <head>`。",
+			"由主会话或评审 Agent 执行 `gh pr merge <PR> --disable-auto`，再按工作流 Spec §9 推进。",
+		);
+	} else if (blockers.length === 0 && pr.mergeStateStatus === "CLEAN") {
+		add(
+			"reviewer-merge",
+			"GitHub 显示当前 PR 可合入。",
+			"reviewer",
+			"回读当前完整 head、独立评审 PASS、PR-Agent、讨论和全部必需检查。全部通过后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。",
 		);
 	}
-	const actionable = blockers.filter((item) => item.owner !== "github");
 	const summary =
-		actionable.length === 0
-			? pr.autoMergeRequest
-				? "没有阻塞项，已登记自动合入，GitHub 会在门禁通过后合入。"
-				: "没有阻塞项。"
-			: actionable
+		blockers.length === 0
+			? "没有检测到阻塞项。请回读 GitHub 合入状态。"
+			: blockers
 					.map(
 						(item) =>
 							`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`,

@@ -47,7 +47,7 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | Agent | 何时派出 |
 | --- | --- |
 | `implementer` | 主 Issue 正文已有可验证的 `AC-N`，需要写代码并开 PR |
-| `reviewer` | PR 已开出，需要评审、处理 PR-Agent 讨论并登记自动合入 |
+| `reviewer` | PR 已开出，需要独立评审、处理 PR-Agent 讨论并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
 | `releaser` | 已合入的 PR 在等预览或生产部署；部署写操作只由它执行 |
 | `verifier` | 部署已完成，需要在真实环境按 AC 验收并关闭 Issue |
 
