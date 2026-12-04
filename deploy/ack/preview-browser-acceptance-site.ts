@@ -195,8 +195,10 @@ export function ownedBrowserSiteObject(value: any, name: string, namespace: stri
 	return metadata.uid as string;
 }
 
-function readSiteResource([kind, apiVersion, resource, name]: SiteResource, namespace: string, namespaceUid: string, kube: SiteClient) {
-	const raw = kube(["get", resource, name, "-n", namespace, "--ignore-not-found", "-o", "json"]).trim();
+function readSiteResource([kind, apiVersion, resource, name]: SiteResource, namespace: string, namespaceUid: string, kube: SiteClient, timeoutMs?: number) {
+	const args = ["get", resource, name, "-n", namespace, "--ignore-not-found", "-o", "json"];
+	if (timeoutMs !== undefined) args.push("--request-timeout=" + Math.ceil(timeoutMs) + "ms");
+	const raw = kube(args).trim();
 	if (!raw) return;
 	const value = JSON.parse(raw);
 	const { metadata } = value;
@@ -227,6 +229,7 @@ export function previewBrowserSiteNeedsRetirement(namespace: string, namespaceUi
 
 export function retireBrowserSite(namespace: string, namespaceUid: string, kube: SiteClient, check: () => void) {
 	const inventory = siteResources.map(descriptor => [descriptor, readSiteResource(descriptor, namespace, namespaceUid, kube)] as const);
+	const delay = new Int32Array(new SharedArrayBuffer(4));
 	for (const [descriptor, value] of inventory) {
 		// Foreground StatefulSet deletion also waits for its Pod. Keep isolation intact if an orphan remains.
 		if (descriptor[0] === "NetworkPolicy") assert(!sitePodExists(namespace, kube), invalid);
@@ -237,9 +240,18 @@ export function retireBrowserSite(namespace: string, namespaceUid: string, kube:
 		check();
 		kube(["delete", "--raw", scope + apiVersion + "/namespaces/" + namespace + "/" + resource + "/" + name, "-f", "-"],
 			JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid, resourceVersion }, propagationPolicy: "Foreground" }));
-		if (readSiteResource(descriptor, namespace, namespaceUid, kube))
-			kube(["wait", "--for=delete", resource + "/" + name, "-n", namespace, "--timeout=30s"]);
-		assert(!readSiteResource(descriptor, namespace, namespaceUid, kube), invalid);
+		// The writer can get a named RoleBinding. kubectl wait requires LIST/WATCH while it terminates.
+		const deadline = performance.now() + 30_000;
+		while (true) {
+			check();
+			const requestMs = deadline - performance.now();
+			assert(requestMs > 0, invalid);
+			const current = readSiteResource(descriptor, namespace, namespaceUid, kube, requestMs);
+			const remaining = deadline - performance.now();
+			assert(remaining > 0 && (!current || current.metadata.uid === uid), invalid);
+			if (!current) break;
+			Atomics.wait(delay, 0, 0, Math.min(250, remaining));
+		}
 	}
 	for (const descriptor of siteResources) assert(!readSiteResource(descriptor, namespace, namespaceUid, kube), invalid);
 	assert(!sitePodExists(namespace, kube), invalid);

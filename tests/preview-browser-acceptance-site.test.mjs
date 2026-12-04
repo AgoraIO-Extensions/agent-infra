@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -11,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 import { parseAllDocuments } from "yaml";
 import { configurePreviewBrowserSite } from "../deploy/ack/preview-browser-acceptance-control.ts";
 import {
@@ -377,7 +379,7 @@ test("the fixed writer installs one revision and retires only its own namespace 
 	);
 	assert.deepEqual(deleted, []);
 	retireBrowserSite(site.namespace, uid, kube, check);
-	assert.equal(checks, 18);
+	assert.equal(checks, 26);
 	assert.deepEqual(deleted.slice(0, 3), [
 		"rolebindings",
 		"ingresses",
@@ -408,6 +410,156 @@ test("the fixed writer installs one revision and retires only its own namespace 
 	);
 	assert.equal(deleted.length, before);
 	assert.ok(live.has("networkpolicies"));
+});
+
+test("the real kubectl retires a terminating reader with named GET permissions", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "browser-acceptance-kubectl-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const version = spawnSync("kubectl", ["version", "--client"], {
+		encoding: "utf8",
+	});
+	if (version.error?.code === "ENOENT") {
+		t.skip("kubectl unavailable");
+		return;
+	}
+	assert.equal(version.status, 0, version.stderr);
+	const namespace = "agent-infra-preview-p2";
+	const role = `/apis/rbac.authorization.k8s.io/v1/namespaces/${namespace}/rolebindings/browser-acceptance-site-reader`;
+	const route = `/apis/networking.k8s.io/v1/namespaces/${namespace}/ingresses/browser-acceptance-site`;
+	const serverSource = String.raw`
+const {createServer} = require("node:http");
+const {parentPort,workerData} = require("node:worker_threads");
+const { namespace, uid, role, route, scenario } = workerData;
+const groups = {
+  "": { configmaps: "ConfigMap", pods: "Pod", services: "Service" },
+  "rbac.authorization.k8s.io": { rolebindings: "RoleBinding", roles: "Role" },
+  "networking.k8s.io": { ingresses: "Ingress", networkpolicies: "NetworkPolicy" },
+  "apps": { statefulsets: "StatefulSet" },
+  "cert-manager.io": { certificates: "Certificate" },
+};
+let roleDeleted = false, routeDeleted = false, reads = 0, roleGone = false;
+const object = (kind, apiVersion, name, objectUid, resourceVersion, extra = {}) => ({
+  kind, apiVersion, metadata: {
+    name, namespace, uid: objectUid, resourceVersion, ...extra,
+    labels: {"app.kubernetes.io/managed-by": "agent-infra-preview-writer"},
+    ownerReferences: [{kind:"Namespace", apiVersion:"v1", name:namespace, uid}],
+  }
+});
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const {pathname} = url;
+  const respond = (value, code = 200) => res.writeHead(code, {"content-type":"application/json"}).end(JSON.stringify(value));
+  const status = (reason, code) => respond({kind:"Status",apiVersion:"v1",status:"Failure",reason,message:reason,code}, code);
+  if (req.method === "GET" && pathname === "/observed") return respond({roleGone,routeDeleted,reads});
+  if (req.method === "GET" && pathname === "/api/v1/namespaces/" + namespace)
+    return respond({apiVersion:"v1",kind:"Namespace",metadata:{name:namespace,uid:roleDeleted && scenario === "namespace-replaced" ? "replacement" : uid}});
+  if (req.method === "GET" && pathname === "/api")
+    return respond({apiVersion:"v1",kind:"APIVersions",versions:["v1"]});
+  if (req.method === "GET" && pathname === "/apis")
+    return respond({apiVersion:"v1",kind:"APIGroupList",groups:Object.keys(groups).filter(Boolean).map(name=>({
+      name, versions:[{groupVersion:name+"/v1",version:"v1"}], preferredVersion:{groupVersion:name+"/v1",version:"v1"},
+    }))});
+  if (req.method === "GET" && !pathname.includes("/namespaces/")) {
+    const group = pathname === "/api/v1" ? "" : /^\/apis\/(.+)\/v1$/.exec(pathname)?.[1];
+    if (group !== undefined && groups[group]) return respond({
+      apiVersion:"v1",kind:"APIResourceList",groupVersion:group ? group+"/v1" : "v1",
+      resources:Object.entries(groups[group]).map(([name,kind])=>({name,kind,namespaced:true,verbs:["get","delete","list","watch"]})),
+    });
+  }
+  if (pathname === role && req.method === "GET") {
+    if (roleDeleted) {
+      reads++;
+      if (scenario === "forbidden") return status("Forbidden",403);
+      if (scenario === "unavailable") return status("ServiceUnavailable",503);
+      if (scenario === "gone" && reads > 2) {
+        roleGone = true;
+        return status("NotFound",404);
+      }
+    }
+    return respond(object("RoleBinding","rbac.authorization.k8s.io/v1","browser-acceptance-site-reader",
+      roleDeleted && scenario === "replaced" ? "replacement" : "role-uid", roleDeleted ? "6" : "5",
+      roleDeleted ? {deletionTimestamp:"2026-12-04T00:00:00Z"} : {}));
+  }
+  if (pathname === route && req.method === "GET")
+    return routeDeleted ? status("NotFound",404) : respond(object("Ingress","networking.k8s.io/v1","browser-acceptance-site","route-uid","9"));
+  if ((pathname === role || pathname === route) && req.method === "DELETE") {
+    if (pathname === route && !roleGone) return status("Forbidden",403);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { preconditions, propagationPolicy } = JSON.parse(body);
+    if (propagationPolicy !== "Foreground" || preconditions.uid !== (pathname === role ? "role-uid" : "route-uid") ||
+        preconditions.resourceVersion !== (pathname === role ? "5" : "9")) return status("Conflict",409);
+    if (pathname === role) roleDeleted = true;
+    else routeDeleted = true;
+    return respond({apiVersion:"v1",kind:"Status",status:"Success"});
+  }
+  if (req.method === "GET" && /\/namespaces\/[^/]+\/[^/]+\/[^/]+$/.test(pathname)) return status("NotFound",404);
+  status("Forbidden",403);
+});
+server.listen(0,"127.0.0.1",()=>parentPort.postMessage(server.address().port));
+`;
+	for (const scenario of [
+		"gone",
+		"forbidden",
+		"unavailable",
+		"replaced",
+		"namespace-replaced",
+		"timeout",
+	]) {
+		await t.test(scenario, async (subtest) => {
+			const server = new Worker(serverSource, {
+				eval: true,
+				workerData: { namespace, uid, role, route, scenario },
+			});
+			subtest.after(() => server.terminate());
+			const [port] = await once(server, "message");
+			const kube = (args, input) => {
+				const result = spawnSync(
+					"kubectl",
+					[
+						"--kubeconfig=/dev/null",
+						`--server=http://127.0.0.1:${port}`,
+						`--cache-dir=${join(dir, scenario)}`,
+						"--request-timeout=3s",
+						...args,
+					],
+					{ input, encoding: "utf8" },
+				);
+				assert.equal(result.status, 0, result.stderr);
+				return result.stdout;
+			};
+			if (scenario === "timeout") {
+				let reads = 0;
+				subtest.mock.method(performance, "now", () =>
+					reads++ < 2 ? 0 : 31_000,
+				);
+			}
+			const retire = () =>
+				retireBrowserSite(namespace, uid, kube, () => {
+					const live = JSON.parse(
+						kube(["get", "--raw", "/api/v1/namespaces/" + namespace]),
+					);
+					assert.equal(live.metadata.uid, uid, "PREVIEW_BROWSER_SITE_INVALID");
+				});
+			if (scenario === "gone") assert.doesNotThrow(retire);
+			else
+				assert.throws(
+					retire,
+					scenario === "forbidden"
+						? /Forbidden/
+						: scenario === "unavailable"
+							? /ServiceUnavailable/
+							: /PREVIEW_BROWSER_SITE_INVALID/,
+				);
+			const status = await fetch(`http://127.0.0.1:${port}/observed`).then(
+				(response) => response.json(),
+			);
+			assert.equal(status.roleGone, scenario === "gone");
+			assert.equal(status.routeDeleted, scenario === "gone");
+			if (scenario === "namespace-replaced") assert.equal(status.reads, 0);
+			else assert.ok(status.reads >= (scenario === "gone" ? 3 : 1));
+		});
+	}
 });
 
 test("the host-keyed protected registration is unique across slots and binds the namespace UID", async (t) => {
