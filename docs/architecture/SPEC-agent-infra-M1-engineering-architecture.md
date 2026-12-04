@@ -5695,10 +5695,10 @@ release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redi
   `worker-token` 和独立操作 PVC `agents-anywhere-adapter-operations`，两者由受保护材料入口预先供应。
   Secret 只读挂载到 `/run/agents-anywhere`，PVC 挂载到 `/var/lib/agents-anywhere-adapter`。
   Adapter 使用单副本 Recreate 并禁用 ServiceAccount Token 自动挂载。员工与设备、Runtime、项目的映射
-  及认证复用原获准材料。原生应用 Secret 仍由 Chart 渲染；Portal 的 Git values file 标记为非秘密，
+  及认证复用原获准材料。原生应用 Secret 仍由 Chart 渲染。Portal 的 Git values file 标记为非秘密，
   须先核实原生机密可沿已批准的供应渠道进入 Demeter 渲染，且现有 Secret 语义和生效值保持一致。
   该核对是 Portal 路径的启用条件，覆盖 Chart 中必须提供的服务器、数据库与 Redis 凭据。
-  优先复用已有私有配置和受保护渲染；缺少当前支持的秘密供应方式时暂停启用 Portal。
+  优先复用已有私有配置和受保护渲染。缺少当前支持的秘密供应方式时暂停启用 Portal。
   明文不得作为 Git values、Portal task override 或普通配置进入发布。
 - **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
   PodDisruptionBudget 与现有 Kong CRD。预检核对原生对象、服务配置和已有卷的保留，确认候选差异仅包含

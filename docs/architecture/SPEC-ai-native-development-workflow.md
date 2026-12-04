@@ -554,7 +554,7 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 发布 Agent 从本仓库受保护的 `main` 派发 `.github/workflows/deploy-agents-anywhere-hci.yml`。
 目标固定为 HCI shanghai3s、Kubernetes `1.16.14`、namespace `sh3-static-spaces-prod`、现有 release
 `agents-anywhere-prod`。Portal 候选登记为 project `static-spaces`、env `prod`、单一 selector
-`shanghai3s-bgp`。发布前由获准主体回读 Portal 登记和 HCI 实际 namespace、release 与集群身份；
+`shanghai3s-bgp`。发布前由获准主体回读 Portal 登记和 HCI 实际 namespace、release 与集群身份。
 与固定目标不符或无法唯一匹配时拒绝。优先核实原批准的供应方执行通道能否沿 Portal 完成发布并复用
 原受保护渲染。若 Portal 方案无法保留原生配置和保护边界，由供应方发布负责人核实现有受控通道，
 在启用其他通道前更新并独立评审本节及其任务恢复合同。供应方接入范围见
@@ -580,7 +580,7 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
   commit 核对 `commit`。普通 project developer 按实际 `prod` env ID 授权两项，避免 project admin、
   全环境授权或 scale 权限。Portal 由服务端以调用者身份发起 Demeter 操作。授权实际覆盖项目环境，
   单 release 限制由执行器和供应方写入控制实施。若授权方要求凭据自身严格限定单 release，须先验证服务端限制。
-- `prepare` 由同一 workflow 通过获准的供应方材料执行器供应两件具名对象；优先复用既有受保护写入入口。
+- `prepare` 由同一 workflow 通过获准的供应方材料执行器供应两件具名对象。优先复用既有受保护写入入口。
   材料执行器以获准的机器身份使用 HCI Kubernetes API，校验 cluster 身份、namespace UID 和待发布候选，
   只接受固定 Secret/PVC 的具体操作，回读保存 UID、resourceVersion、材料版本引用与存储规格。
   它从获准的只读具名文件取得原三份材料，在进程内通过 TLS 创建 Secret，并按已评审容量、StorageClass、
@@ -619,24 +619,24 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 1. `prepare`、`plan`、`apply` 共用 `agents-anywhere-hci-publish` Actions concurrency，运行中不取消。
    供应方发布负责人还须从原 Portal、原流水线与直接运维通道核对排队、运行、未决任务，取得涵盖这些写入者的
    排他窗口。执行器回读窗口归属并记录候选，窗口持续到现场确认完成或未知写入已对账。
-   Actions 只串行本仓入口；无法验证外部占用、排他窗口或未决任务时停止写入。
+   Actions 只串行本仓入口。无法验证外部占用、排他窗口或未决任务时停止写入。
 2. 从源和现场生成不可变计划，绑定执行器 SHA、已评审的私有配置 commit、Chart Git repo/path/commit、
    Chart 0.2.7 发布包摘要、Adapter 镜像 digest、Portal 主体和完整目标、现行 Helm revision、具名材料版本
    与对象身份、允许的差异和候选摘要。首次核对时的现场基线为 Chart 0.2.5 / revision 23，每次计划以
    实时回读为准。先持久保存计划、排他窗口和分配的 task ID，再调用 Portal。
    计划、阶段、每次写入意图与结果存入受保护执行端的持久记录，以版本条件更新。恢复按候选查询同一记录，
-   不依赖 runner 磁盘、GitHub Artifact 或仅有的 Portal ID。摘要使用固定字段的规范编码；敏感字段以内部
+   不依赖 runner 磁盘、GitHub Artifact 或仅有的 Portal ID。摘要使用固定字段的规范编码。敏感字段以内部
    版本引用绑定。记录任务的创建者、目标和有效候选摘要，状态推进与配置漂移分别校验。
 3. 创建后回读原任务绑定与有效配置，再发送 dryrun。预检会写 Portal 的任务状态和产生供应方预检记录。
    确认 `dryrun-successful` 及具体差异符合计划后才允许 `apply`。apply 在同一排他窗口重验身份、目标、
    私有候选、原生配置和发布 revision、Chart/镜像、材料及任务内容和预检结果。任务变为 `modified`、
    作者/配置/目标变动、候选漂移、预检失败，或无法取得相同证据时拒绝提交。
 4. 提交前持久记录对原 task 的提交意图。响应断开、超时、runner 重启或结果不明时，查询原 task 和现场
-   release；执行器不得新建 task 或再次发送 commit。创建和 dryrun 的未决结果也先沿原 task 对账，
+   release。执行器不得新建 task 或再次发送 commit。创建和 dryrun 的未决结果也先沿原 task 对账，
    禁止用同 ID 的创建覆盖现有任务。只有权威记录能证明上一操作未发生且链接仍有效，才由供应方负责人
-   核实及解除未知状态。有效任务继续走原记录；失败候选须结束原窗口后重新评审。
+   核实及解除未知状态。有效任务继续走原记录。失败候选须结束原窗口后重新评审。
 5. `committing` 与 `committed-successful` 均未完成部署，后者表示提交到 Demeter 成功。
-   `deployed-successful` 后仍须现场回读；`canceled`、`dryrun-failed`、`committed-failed`、
+   `deployed-successful` 后仍须现场回读。`canceled`、`dryrun-failed`、`committed-failed`、
    `deployed-failed` 保留真实失败阶段。未知或有部分变更时保持排他窗口，只允许查询和经批准的供应方
    恢复路径。首次实现不开放 rollback 或任意 Helm 写入命令。
 
@@ -645,10 +645,10 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 | 责任方 | 写入前需要补齐的现场输入 |
 | --- | --- |
 | 供应方发布负责人、Portal Project Admin | 确认目标登记、现有可复用主体的 project/实际 env 权限和供应方其他写入通道的占用控制。经核实缺失才补最小登记或角色。 |
-| 仓库管理员、执行设施负责人 | 配置上述 workflow 的 Environment、runner 和受保护持久记录，核实原取材门禁；确认实际连通性、精确授权和拒绝非受信任 job。 |
-| 供应方材料与基础设施负责人 | 提供可执行的受保护材料入口和原材料引用，发出具名对象回执，核实原生秘密的原保护方式；实际缺少授权时，由 HCI/Demeter 管理员补齐相应权限。 |
+| 仓库管理员、执行设施负责人 | 配置上述 workflow 的 Environment、runner 和受保护持久记录，核实原取材门禁。确认实际连通性、精确授权和拒绝非受信任 job。 |
+| 供应方材料与基础设施负责人 | 提供可执行的受保护材料入口和原材料引用，发出具名对象回执，核实原生秘密的原保护方式。实际缺少授权时，由 HCI/Demeter 管理员补齐相应权限。 |
 
-这些是启用条件。源码合同已确认接口形状；实际 Portal 登记、主体、执行位置与取材授权、其他通道的排他窗口、
+这些是启用条件。源码合同已确认接口形状。实际 Portal 登记、主体、执行位置与取材授权、其他通道的排他窗口、
 Portal 渲染沿用原秘密供应方式的证明和材料回读仍待装配。缺任一前置时，在创建 Portal task 前拒绝，
 允许独立完成离线验证。
 合同先独立评审并合入，再实现和评审涉及身份、执行位置与秘密供应的代码。
