@@ -252,8 +252,8 @@ function request(path: string, body?: object, administrator = false) {
 		...(body && { body: JSON.stringify(body) }),
 	});
 }
-async function publicState() {
-	const response = await request(`/api/v2/agents/${agentId}/state`);
+async function publicState(targetAgentId = agentId) {
+	const response = await request(`/api/v2/agents/${targetAgentId}/state`);
 	expect(response.status).toBe(200);
 	return AgentApiStateResponseV1Schema.parse(await response.json());
 }
@@ -305,6 +305,52 @@ async function expectDispatchHeld() {
 		},
 	]);
 }
+
+it("keeps the registered Agent ready while another Agent awaits registration", async () => {
+	const pendingAgentId = "managed-pending";
+	await sql`insert into platform.agents(id,current_configuration_revision,authorization_revision) values(${pendingAgentId},1,'auth-1')`;
+	await sql`insert into platform.agent_applications(id,agent_id,applicant_id,name,description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,workload_revision,fence,service_availability)
+		select 'application-pending',${pendingAgentId},applicant_id,'Pending availability',description,status,trace_id,request_id,submitted_at,management_revision,approval_revision,desired_state,workload_revision,fence,service_availability
+		from platform.agent_applications where agent_id=${agentId}`;
+	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${pendingAgentId},'application','client')`;
+	await sql`insert into platform.agent_principal_grants(agent_id,principal_type,principal_id,grant_type,authorization_revision)
+		values(${pendingAgentId},'application','client','use','use-1')`;
+	await sql`insert into platform.workload_reconciliations(agent_id,revision,state)
+		select ${pendingAgentId},revision,state || jsonb_build_object('agentId',${pendingAgentId}::text)
+		from platform.workload_reconciliations where agent_id=${agentId}`;
+
+	expect(await publicState(pendingAgentId)).toMatchObject({
+		agentId: pendingAgentId,
+		status: "available",
+		serviceAvailability: "updating",
+	});
+	expect(await publicState()).toMatchObject({
+		agentId,
+		status: "available",
+		serviceAvailability: "ready",
+	});
+
+	await sql`insert into platform.agent_availability(agent_id,target_type,target_id) values(${agentId},'user','admin')`;
+	const expected = {
+		agentId,
+		serviceAvailability: "ready",
+		capabilities: { browser },
+	};
+	const list = await request("/api/v2/agents", undefined, true);
+	const detail = await request(`/api/v2/agents/${agentId}`, undefined, true);
+	expect({ status: list.status, body: await list.json() }).toMatchObject({
+		status: 200,
+		body: { items: [expected] },
+	});
+	expect({ status: detail.status, body: await detail.json() }).toMatchObject({
+		status: 200,
+		body: expected,
+	});
+
+	const task = await accepted();
+	await markSessionSandboxReadyFixture(sql, task.conversationId);
+	expect(await claim(task.executionId)).toMatchObject({ outcome: "claimed" });
+});
 
 it.each(["stop", "disable"] as const)(
 	"projects %s and rejects new Tasks without enqueueing a delivery",
