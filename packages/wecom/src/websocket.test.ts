@@ -1201,6 +1201,29 @@ it.each(["capability lookup", "waiting frame", "active submit"] as const)(
 	15_000,
 );
 
+it("retires a managed passive path when the local lease expires during waiting-frame authorization", async () => {
+	let leaseCurrent = true;
+	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const [message] = s.messages;
+	if (!message) throw new Error("Missing admitted message");
+	const frames = provider(s.socket);
+	expect(
+		await s.adapter.sender.send({
+			scope: message,
+			replyHandle: message.replyHandle,
+			streamExpiresAt: message.replyExpiresAt,
+			text: "original final",
+			authorizeNativeFrame: async () => {
+				leaseCurrent = false;
+				return "allowed";
+			},
+		}),
+	).toBe("expired_unaccepted");
+	expect(frames).toHaveLength(0);
+});
 it("does not submit the reserved waiting frame after the local lease has expired", async () => {
 	let leaseCurrent = true;
 	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
@@ -2454,10 +2477,17 @@ it("sends the active final and authorized media to the original group after its 
 	]);
 	expect(sent.map((f) => f.headers.req_id)).not.toContain("request-1");
 	expect(sent.map((f) => f.headers.req_id)).not.toContain("new-request");
-	s.revoke();
 	expect(
-		await s.adapter.sender.send({ ...input, activeChannelRevision: "rev1" }),
-	).toBe("failed");
+		await s.adapter.sender.send({
+			...input,
+			activeChannelRevision: "rev1",
+			revalidate: async () => {
+				s.revoke();
+				return true;
+			},
+		}),
+	).toBe("retry_unsubmitted");
+	expect(frames.filter((f) => f.cmd === "aibot_send_msg")).toEqual(sent);
 });
 it.each([
 	[1, 1000],

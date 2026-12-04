@@ -663,9 +663,11 @@ export function createWecomWebSocketV1(options: {
 			if (
 				!closed &&
 				options.isLocallyCurrent?.() !== false &&
-				(await options.isCurrent())
+				(await options.isCurrent()) &&
+				!closed &&
+				options.isLocallyCurrent?.() !== false
 			)
-				return !closed && options.isLocallyCurrent?.() !== false;
+				return true;
 		} catch (error) {
 			if (
 				retryOnLookupFailure &&
@@ -934,7 +936,9 @@ export function createWecomWebSocketV1(options: {
 			if (sending.has(resolved.ws.requestId)) return "failed";
 			if (!(await current(Boolean(input.authorizeNativeFrame))))
 				return managed
-					? transportUnavailable
+					? terminalReason === "ownership_lost"
+						? "expired_unaccepted"
+						: transportUnavailable
 					: input.authorizeNativeFrame
 						? "cancelled"
 						: "failed";
@@ -986,23 +990,27 @@ export function createWecomWebSocketV1(options: {
 			};
 			const frameTransportFailure = () => {
 				if (deadline() <= now().getTime()) return "expired_unaccepted";
-				if (managed && ws.connectionId !== connectionId)
+				if (!managed) return undefined;
+				if (options.isLocallyCurrent?.() === false) close("ownership_lost");
+				if (
+					ws.connectionId !== connectionId ||
+					terminalReason === "ownership_lost"
+				)
 					return "expired_unaccepted";
-				if (managed && !transportReady())
-					return retryUnsubmitted("retry_unsubmitted");
+				if (!transportReady()) return retryUnsubmitted("retry_unsubmitted");
 			};
 			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
-					if (!(await current(Boolean(input.authorizeNativeFrame))))
-						return "denied";
-					if (input.authorizeNativeFrame) {
-						const decision = await input.authorizeNativeFrame(frame);
-						return routeCurrent() ? decision : "denied";
-					}
-					return (!input.revalidate || (await input.revalidate())) &&
-						routeCurrent()
-						? "allowed"
-						: "denied";
+					const retryLookup = Boolean(input.authorizeNativeFrame);
+					if (!managed && !(await current(retryLookup))) return "denied";
+					const decision = input.authorizeNativeFrame
+						? await input.authorizeNativeFrame(frame)
+						: !input.revalidate || (await input.revalidate())
+							? "allowed"
+							: "denied";
+					// A declined receipt can mean its socket fence changed during authorization.
+					if (managed && !(await current(retryLookup))) return "denied";
+					return routeCurrent() ? decision : "denied";
 				} catch {
 					return input.authorizeNativeFrame && routeCurrent()
 						? "unavailable"
@@ -1114,9 +1122,7 @@ export function createWecomWebSocketV1(options: {
 		const generation = connectionId;
 		const available = () => transportReady() && generation === connectionId;
 		const interrupted = () =>
-			terminalReason === "ownership_lost" || terminalReason === "auth_failed"
-				? "failed"
-				: "retry_unsubmitted";
+			terminalReason === "auth_failed" ? "failed" : "retry_unsubmitted";
 		if (!available()) return interrupted();
 		try {
 			const limits = await activeLimits({
@@ -1131,11 +1137,13 @@ export function createWecomWebSocketV1(options: {
 				!input.revalidate
 			)
 				return "failed";
-			const allowed = (await input.revalidate()) && (await current());
+			const allowed = await input.revalidate();
+			const holdsLease = await current();
 			if (!available()) return interrupted();
 			const window = conversationWindow(input.scope);
 			if (
 				!allowed ||
+				!holdsLease ||
 				!window.available(now().getTime(), limits.perMinute, limits.perHour) ||
 				!window.available(now().getTime())
 			)

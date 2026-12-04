@@ -24,7 +24,15 @@ import {
 	parseWecomAnswerReferencesV1,
 } from "@agent-infra/wecom/worker";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import { transitionFromEvent } from "../../../packages/platform-core/src/conversation-dispatch-transition.js";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
 import {
@@ -1547,3 +1555,169 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 		0,
 	);
 }, 60_000);
+
+it.each(["passive", "active"] as const)(
+	"hands off the original unsubmitted %s result after the sending lease changes holders",
+	async (route) => {
+		const senderId = `lease-handoff-${route}`;
+		await seedSender(senderId);
+		const binding = {
+			agentId: base.agentId,
+			bindingReference: base.bindingReference,
+			credentialVersion: "v1",
+			botId: `lease-handoff-bot-${route}`,
+			secret: "fixture",
+		};
+		const dir = await mkdtemp(join(tmpdir(), "wecom-lease-handoff-"));
+		onTestFinished(() => rm(dir, { recursive: true, force: true }));
+		const evidenceFile = join(dir, "evidence.json");
+		await writeFile(
+			evidenceFile,
+			JSON.stringify([
+				{
+					scope: {
+						agentId: base.agentId,
+						bindingReference: base.bindingReference,
+						kind: base.kind,
+						senderId,
+						peerId: senderId,
+						conversationType: "single",
+						threadId: null,
+					},
+					kind: "text",
+					channelRevision: configuration.channelRevision,
+					credentialVersion: binding.credentialVersion,
+					protocol: "@wecom/aibot-node-sdk@1.0.7",
+					status: "available",
+					verifiedAt: "2020-01-01",
+					validUntil: "2099-01-01",
+					evidenceReference: "loopback-lease-handoff",
+					maxBytes: 1024,
+					perMinute: 30,
+					perHour: 1000,
+				},
+			]),
+		);
+		const activeTexts: unknown[] = [];
+		const provider = await startWecomLoopback((frame) => {
+			if (frame.cmd === "aibot_send_msg") activeTexts.push(frame.body.markdown);
+			return {};
+		});
+		onTestFinished(() => provider.close());
+		const keys = generateKeyPairSync("rsa", {
+			modulusLength: 3072,
+			publicKeyEncoding: { format: "pem", type: "spki" },
+			privateKeyEncoding: { format: "pem", type: "pkcs8" },
+		});
+		const worker = (authority: WecomIdentityPortV1) =>
+			createPlatformWecomWorkerV1({
+				...db,
+				confirmSavedPersonalRelayKey: async () => true,
+				identity: authority,
+				userDirectory,
+				observe: () => {},
+				sender: {
+					send: async () => {
+						throw new Error("Unexpected callback fallback");
+					},
+				},
+				connections: {
+					bindings: async () => [binding],
+					endpoint: provider.endpoint,
+					protectReply: createWecomReplyEncryptorV1(keys.publicKey),
+					revealReply: createWecomReplyDecryptorV1(keys.privateKey),
+					activeResultEvidenceFile: evidenceFile,
+				},
+			});
+		const successor = worker(identity);
+		const readLease = async () =>
+			(
+				await sql`
+			select holder_id, fence::int, status from platform.wecom_connections where bot_id=${binding.botId}
+		`
+			)[0];
+		const readReceipts = () => sql`
+			select id,execution_id,conversation_id,delivery_status,final_route from platform.wecom_receipts
+			where connection_bot_id=${binding.botId}
+		`;
+		let transferred = false;
+		const original = worker({
+			...identity,
+			async resolveSender(scope) {
+				if (
+					!transferred &&
+					scope.senderId === senderId &&
+					(await readReceipts()).some(
+						(row) =>
+							row.delivery_status === "sending" && row.final_route === route,
+					)
+				) {
+					transferred = true;
+					await sql`update platform.wecom_connections set lease_until=now()-interval '1 second' where bot_id=${binding.botId}`;
+					await successor.reconcile();
+					await expect
+						.poll(async () => (await readLease())?.status)
+						.toBe("connected");
+				}
+				return identity.resolveSender(scope);
+			},
+		});
+		onTestFinished(async () => {
+			await Promise.all([original.close(), successor.close()]);
+		});
+		await original.reconcile();
+		await expect
+			.poll(async () => (await readLease())?.status)
+			.toBe("connected");
+		const old = await readLease();
+		if (!old) throw new Error("Expected original holder");
+		provider.push(
+			binding.botId,
+			senderId,
+			"original-request",
+			"original-message",
+			{ chattype: "single" },
+		);
+		await expect.poll(async () => (await readReceipts()).length).toBe(1);
+		const [originalReceipt] = await readReceipts();
+		if (!originalReceipt?.execution_id)
+			throw new Error("Expected original execution");
+		await persistResults(
+			senderId,
+			"Original result",
+			[],
+			originalReceipt.execution_id,
+			originalReceipt.conversation_id,
+		);
+		if (route === "active")
+			await sql`update platform.wecom_receipts set expires_at=now()-interval '1 second' where id=${originalReceipt.id}`;
+		await original.dispatch();
+		expect(transferred).toBe(true);
+		const next = await readLease();
+		expect(next?.holder_id).not.toBe(old.holder_id);
+		expect(next?.fence).toBeGreaterThan(old.fence);
+		expect(provider.replies).toHaveLength(0);
+		expect(activeTexts).toHaveLength(0);
+		expect(await readReceipts()).toMatchObject([
+			{
+				id: originalReceipt.id,
+				execution_id: originalReceipt.execution_id,
+				delivery_status: expect.stringMatching(/^(claimed|pending)$/u),
+				final_route: null,
+			},
+		]);
+		await successor.dispatch();
+		await successor.dispatch();
+		expect(provider.replies).toHaveLength(0);
+		expect(activeTexts).toEqual([{ content: "Original result" }]);
+		expect(await readReceipts()).toMatchObject([
+			{
+				id: originalReceipt.id,
+				execution_id: originalReceipt.execution_id,
+				delivery_status: "sent",
+				final_route: "active",
+			},
+		]);
+	},
+	30_000,
+);
