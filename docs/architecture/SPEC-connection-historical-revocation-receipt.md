@@ -64,11 +64,16 @@ header 和载荷解码后均为无 BOM 的严格 UTF-8 JSON 对象。两者均�
 | `observedAt` | UTC 核对时间，真实日期且格式为 `YYYY-MM-DDTHH:mm:ss.sssZ`，不得晚于 Platform 当前时间 |
 | `connectionAgentId` | 原 Connection Agent 标识，匹配 `^[a-z0-9][a-z0-9-]{2,79}$`，与 Platform 原关联相同 |
 | `registrationKeyHash` | 原登记键的 64 位小写十六进制 SHA-256，与 Platform 原登记相同 |
-| `consumerId`, `clientId`, `instanceId` | 同一历史登记内的三个原标识，各自匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`，与 Platform 已持久确认的值相符 |
+| `consumerId`, `instanceId` | 同一历史登记内的原 Consumer 和实例，各自匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`，与 Platform 已持久确认的值相符 |
+| `clientId` | 同一历史登记内的原 client，匹配 `^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$`，与 Platform 已持久确认的值相符 |
 | `registrationState`, `clientState`, `instanceState` | 均为 `"revoked"`，分别证明原登记、原 client 及原实例撤销 |
 | `uniqueRegistrationBinding` | 布尔值 `true`，由发布器根据第 1 节的持久关系确认 |
 
-`kid`、发布者、环境和 audience 使用与上述 Consumer 标识相同的字符集及长度限制。
+EP-1060 从 32 个随机字节生成无填充的 base64url `clientId`，首字符可以是 `-` 或 `_`。
+历史回执 V1 的 `clientId` 语法兼容原先以字母或数字开头的合法值，长度仍为 1–128 个字符。
+权威读取结果、选择器中的已知 `clientId` 和签名载荷均保留原值并精确比较。
+
+`kid`、`publisherId`、`sourceEnvironment` 和 `audience` 各自匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`。
 不同 Connection 环境和 Platform 部署不得共用同一组部署身份。同一发布者、来源环境和
 audience 下的 `kid` 固定指向同一公钥，轮换须用新 ID。回执不含原登记键、凭据、个人标识、
 Platform 内部命令或用户资料。
@@ -158,6 +163,25 @@ API 归档、管理员解除固定入口和完成解除的巡检均读取同一�
 | Connection 发布端 | 对 `example-agent` 的原登记，在 Host 已退役、profile inactive 时，仍能从一致的历史关系核实三态撤销并发布。相同选择器对应活跃、未知、缺少原历史、重复绑定、错 Consumer 或人工填报时无回执。 |
 | Platform 消费端 | 当前系统管理员读取选择器，按原引用验真并归档一次。原登记响应丢失时可补齐同一登记关系内的缺失 ID。篡改、错环境/audience/对象、未批准的公钥、裸 JSON、超限、路径逃逸、已失权及投递修订变化均无法结清。可信回执重试返回原归档 ID，冲突保留原审计。 |
 | Platform 消费端与解除巡检 | 原安装凭公钥 A 的回执归档且解除已请求，巡检完成前将 A 登记为失信。管理员入口与并发巡检都将该安装视为未决并保留固定。Connection 重新核实原登记并用获准公钥 B 发布新引用，管理员追加新证据及审计后，巡检仅在全部原安装满足原门禁时解除。原归档、失信记录和原命令 `unknown` 可回读。 |
+
+### EP-1060 原生 clientId 互操作样例
+
+在隔离 PostgreSQL 中，分别为真实 EP-1060 登记的 client ID 生成器提供以下合成字节。
+每组恰好 32 字节，首字节之后的 31 字节均为零。
+
+| 首字节（十六进制） | 原 `clientId` |
+| --- | --- |
+| `f8` | `-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA` |
+| `fc` | `_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA` |
+
+对每组执行实际登记 POST 和原键撤销 DELETE。发布端从权威持久记录读取并确认原三态撤销，
+按原选择器签发包含该 `clientId` 的测试回执。Platform 的管理员选择器投影同一个原值；
+验签和对象核对通过后，沿原归档入口归档。两个首字符均须确定性覆盖，
+全程使用原生生成值，不加人工前缀或通过随机重跑换 ID。
+
+同一原登记的反例仅把已知 `clientId` 改成另一条合法向量。发布端拒绝该选择器；
+消费端用签名有效且其余事实相同的合成回执，在首次归档前核对并因原对象不匹配拒绝。
+空值、超长值和非法字符继续拒绝。这些样例只用于开发互操作取证。
 
 正式启用另行取证。核验实际发布版本和公钥交付、原历史权威可读性、管理员入口、
 真实回执归档与读回、历史 `unknown` 保留以及原固定解除门禁。真实撤销、OAuth 和 MCP READ
