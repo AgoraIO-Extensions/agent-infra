@@ -748,16 +748,32 @@ test("the environment release uses digests bound to its exact source", () => {
 		digest: `sha256:${"a".repeat(64)}`,
 	};
 	const release = {
-		source: { sha, repository },
+		source: { sha, repository, previewSlot: "p2" },
 		manifests: { platform: { commitSha: sha, images: { web: image } } },
 	};
 	assert.equal(
-		releaseInputs(release, "p1", repository).images[image.repository],
+		releaseInputs(release, "p2", repository).images[image.repository],
 		image.digest,
 	);
+	for (const target of ["p1", "p3", "production"]) {
+		assert.throws(
+			() => releaseInputs(release, target, repository),
+			/Release slot differs from candidate/,
+		);
+	}
+	delete release.source.previewSlot;
+	assert.throws(
+		() => releaseInputs(release, "p2", repository),
+		/Release slot differs from candidate/,
+	);
+	assert.equal(
+		releaseInputs(release, "production", repository).target,
+		"production",
+	);
+	release.source.previewSlot = "p2";
 	release.manifests.platform.commitSha = head;
 	assert.throws(
-		() => releaseInputs(release, "p1", repository),
+		() => releaseInputs(release, "p2", repository),
 		/differs from candidate/,
 	);
 });

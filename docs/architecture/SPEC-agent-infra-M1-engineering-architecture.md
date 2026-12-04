@@ -684,6 +684,21 @@ Connection 的外部账号凭证、独立 Grant 与撤权仍由 Connection 管�
 [Connection PRD](../prd/PRD-connection-M1.md) 和 [Connection HLD §6](HLD-connection-M1.md#6-catalog-与授权)。
 供应方登记、模型授权和平台 Execution Grant 均不授予 Connection 调用权限。
 
+原外部服务管理验收的两个专用 Adapter 使用同一登记实例
+`aa4438-mock-20261127`，由各自的 HTTPS origin 和服务凭据区分。只声明
+`model-authorization`，实现 Worker 查询用的
+`GET /.well-known/agent-infra-adapter` 和 `POST /v1/model-authorizations`。
+两个接口均验证当前侧的服务凭据。授权查询接受严格的 v1 请求，只能返回该侧已批准的
+测试主体及授权引用。逐侧装配凭据、主体及授权版本，拒绝跨侧凭据、未获准的主体
+和不支持的协议。Worker 仍逐次核对 manifest 的实例与所需能力，并核对授权结果的
+实例和主体。接收记录只保留时间、侧别、查询类别、脱敏结论、随机收件标识和适用的
+测试授权版本。该接收端仅用于管理验收，实际模型调用沿受信目录及原 Execution
+的授权冻结。专用 Pod 只能放置在经实际数据面验证会执行 NetworkPolicy 的 ACK 算力上。
+[§10.1](#101-workload-形态) 所述 flannel ECS 节点不满足该条件。策略仅允许原 Ingress
+Controller 从固定 namespace 和 Pod selector 访问声明的接收端 TCP 端口，出站默认拒绝。
+仅在确有需要时按固定集群 DNS 目标和端口放行。放置、真实入口连通及拒绝证据按
+[专用接收端恢复](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)核对。
+
 ### 9.3 服务端授权上下文
 
 Web 和企微仍按可信用户、当前 Agent 可用范围及渠道权限校验；API 按[§9.2](#92-权限顺序)的范围与授权规则校验。每次 Turn 或补充指令实际投递前，平台重验当前主体和 Agent 使用权，再生成短期、不可篡改且版本化的 Runtime Execution Grant；Web/渠道排队消息出队时同样在首次 Runtime 准备前重验（[§12.5](#125-执行中消息的补充指令与排队)）。Grant 绑定签发方、RuntimeHost audience、签发/过期时间、唯一 `grantId`、Execution、Agent、提交主体及类型、渠道、Conversation/Turn、允许命令和附件操作；标准模板业务 Grant 还绑定该 Execution 已固化的 Relay Key 用途、引用与版本，但不含原值。执行范围受原受理授权边界约束，不能因后台 Worker 的服务权限而扩张；Platform API 凭证的后续失效按 9.2 处理，Relay Key 的执行期规则按 10.7 处理。
@@ -5671,6 +5686,47 @@ rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 rel
 证书调谐及不兼容路由的保留状态采用这一顺序。手动回退到兼容版本之前的版本时，由 owner 先停用受影响的 Agent，
 回读其停用与 fence 收敛后再回退。具体步骤见部署手册的升级与回滚章节；该章节迁入本仓库 `deploy/ack/` 之前
 位于私有 Helm 部署手册。
+
+#### 21.2.2 Agents Anywhere 供应方部署
+
+Agents Anywhere 外接 Runtime 沿[外部服务接入契约](#923-外部服务接入契约)登记与派发。供应方在现有 HCI
+release 并列部署独立 Adapter，保留原生 API、OIDC、PostgreSQL、Redis、卷和现有配置。供应方发布的固定目标、
+触发审批、Portal 接口和恢复流程由[工作流 Spec §10.5](SPEC-ai-native-development-workflow.md#105-agents-anywhere-hci-供应方发布)定义。
+
+- **制品来源。** Portal 将 Chart 描述为 Git repo、branch、commit、chart path 和 values files 交给 Demeter。
+  首次候选固定使用供应方已发布 Chart 0.2.7 对应的 Git commit `5c3f22d1d4b7d264290a6a1a6105544b08bfbb61`
+  及 `agents-anywhere` Chart 路径。对照发布回执的 OCI manifest
+  `sha256:04c050c521d660eba172c74f73a2a06d7e4684368d672172e98b5b62e715c80c` 和 Chart 包
+  `sha256:64efb5ab420beed10ff2f1f1f337e02745f1f4ba5efba3b23b9e7221366f3dc8` 核对实际加载的完整 Chart
+  文件清单和内容。比较 `Chart.yaml` 的解析值，其余文件逐字节比较。已比对的 16 个文件只覆盖发布包文件。
+  该 Git Chart 目录包含受保护材料目录，且没有 `.helmignore`。启用前由供应方验证实际 Portal/Demeter 加载
+  边界，确认完整清单与发布包一致，且材料未进入加载、归档或渲染。无法证明排除材料时暂停 Portal 候选。
+  Portal 实际采用 Git Chart，发布包只作来源证明。私有仓只保存环境配置和受保护材料引用。
+- **镜像。** 使用已发布的 Adapter，source `17da63a6f600c844d5365290c1e754ae2554a6b2`。固定引用如下，发布时核对实际 Pod 的镜像 digest。
+
+  ```text
+  ghcr.io/agoraio-extensions/agent-infra/agents-anywhere-adapter@sha256:c5df85a90ba4e84110e7e444c127126e9807cd30a459ad0cefd2d8091dada6ab
+  ```
+
+- **材料与原生资源。** Adapter 模板挂载 `agents-anywhere-adapter-accounts` 的 `accounts.json`、`employee-grant.json`、
+  `worker-token` 和独立操作 PVC `agents-anywhere-adapter-operations`，两者由受保护材料入口预先供应。
+  Secret 只读挂载到 `/run/agents-anywhere`，PVC 挂载到 `/var/lib/agents-anywhere-adapter`。
+  Adapter 使用单副本 Recreate 并禁用 ServiceAccount Token 自动挂载。员工与设备、Runtime、项目的映射
+  及认证复用原获准材料。原生 Chart 把服务器、数据库与 Redis 等凭据渲染为 Secret 的 `stringData`，
+  Portal 的 Git values file 标记为非秘密。优先复用原受保护渲染，核对现有 Secret 语义和生效值。
+  在启用 Portal 前，供应方须证明秘密沿获准私有渠道供给，明文不会进入 Portal 请求载荷、Git values、
+  release/cluster custom values、task override 或 Portal/Demeter 服务端日志、错误和审计记录。
+  Portal 会保存 Demeter 返回的 Diff、Manifests 和 Updates，并可经任务详情查询。须验证预检和提交产物在
+  进入 Portal 持久化、日志和详情响应之前已移除凭据，包含 Secret 与 diff 中的历史值。CI 侧脱敏不能替代
+  上游保护。任何一段缺少获准路径的证据即暂停 Portal 候选。
+- **兼容与写入范围。** 对 Kubernetes 1.16.14 检查渲染清单及实际 discovery/准入，包括旧版 Ingress、
+  PodDisruptionBudget 与现有 Kong CRD。预检核对原生对象、服务配置和已有卷的保留，确认候选差异仅包含
+  获准的 Adapter Workload、Service、路由及具名材料。共享 namespace 中，顶层 create 不能由
+  `resourceNames` 限名，Helm Secret history 涉及按标签查询及创建动态 revision Secret，能写 Pod 模板的
+  身份可以间接接触同 namespace 可挂载的 Secret、PVC 和 ServiceAccount。实际权限须基于所选执行身份和
+  准入规则验证，不能用标签、名称限制或 Adapter 禁用 Token 自动挂载来证明 release 隔离。
+  [Kubernetes RBAC](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)、
+  [工作负载权限边界](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#workload-creation)。
 
 ### 21.3 本地开发
 

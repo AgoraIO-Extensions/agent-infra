@@ -8,6 +8,7 @@ import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { installedPreviewImages, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, preparePreviewPreflight, restorePreviewMaterial, verifyPreviewPreflight } from "./preview-installation.ts";
 import { bootstrapBranchHash, readDestroyTarget } from "./preview-release.ts";
+import { previewSlot } from "./preview-slot.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
 import { checkoutSource } from "./source-checkout.ts";
 
@@ -60,9 +61,11 @@ export function previewCommand(env: NodeJS.ProcessEnv): Inputs {
 		"PREVIEW_EXECUTOR_UNTRUSTED");
 	previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 	const inputs = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs;
+	const slot = previewSlot(inputs?.slot);
+	assert(slot === "p1", "PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 	if (inputs?.command === "accept") return { command: "accept" };
 	if (inputs?.command === "destroy") {
-		assert(inputs.confirm_slot === "p1", "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
+		assert(inputs.confirm_slot === slot, "PREVIEW_DESTROY_CONFIRMATION_REQUIRED");
 		return { command: "destroy" };
 	}
 	assert(inputs?.command === "deploy", "PREVIEW_COMMAND_INVALID");

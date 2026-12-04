@@ -389,18 +389,20 @@ test("the automatic mirror binds its attempt when GitHub reports a later attempt
 	assert.equal(JSON.parse(readFileSync(f.output)).source.sha, sha);
 });
 
-test("a changed Browser declaration dispatches a new Prepare and binds its parent receipt", async (t) => {
+test("a p5 Browser declaration dispatches a p5 Prepare and binds its parent receipt", async (t) => {
 	const x = fixture(t);
 	x.previousPrepare();
 	const declaration = JSON.stringify({ capabilityVersion: 1 });
 	writeFileSync(
 		x.env.GITHUB_EVENT_PATH,
 		JSON.stringify({
-			inputs: { ...x.inputs, browser_declaration: declaration },
+			inputs: { ...x.inputs, slot: "p5", browser_declaration: declaration },
 		}),
 	);
 	await x.select();
 	assert.equal(x.dispatches.length, 1);
+	assert.equal(x.dispatches[0].inputs.slot, "p5");
+	assert.equal(JSON.parse(readFileSync(x.parentFile)).previewSlot, "p5");
 	assert.equal(x.dispatches[0].inputs.browser_declaration, declaration);
 	assert.equal(
 		JSON.parse(readFileSync(x.parentFile)).browserDeclarationSha256,
@@ -416,15 +418,16 @@ test("the parent selects, dispatches and verifies the build for its own slot", a
 	);
 	f.previousPrepare();
 	f.prepare.display_title = "preview-images | p3";
-	delete f.files.get(f.prepareArtifacts[0].id).value.previewSlot;
-	delete f.receipt.previewSlot;
-	f.receipt.schemaVersion = 1;
+	f.files.get(f.prepareArtifacts[0].id).value.previewSlot = "p3";
+	f.receipt.previewSlot = "p3";
 	f.files.get(f.prepareArtifacts[0].id).value.slot = "p3";
 	await f.execute();
 	assert.deepEqual(f.dispatches, [
 		{ ...dispatchBody, inputs: { ...dispatchBody.inputs, slot: "p3" } },
 	]);
 	assert.equal(JSON.parse(readFileSync(f.parentFile)).slot, "p3");
+	assert.equal(JSON.parse(readFileSync(f.parentFile)).previewSlot, "p3");
+	assert.equal(JSON.parse(readFileSync(f.output)).source.previewSlot, "p3");
 	assert.equal(JSON.parse(readFileSync(f.output)).source.sha, sha);
 	f.files.get(f.prepareArtifacts[0].id).value.slot = "p1";
 	await assert.rejects(f.execute(), /PREVIEW_PLAN_INVALID/);
@@ -1863,6 +1866,8 @@ test("installed p1 release restores only the selected successful deploy attempt 
 	run.display_title = "deploy-preview | p5 | deploy";
 	assert.throws(recover, /PREVIEW_INSTALLED_RELEASE_INVALID/);
 	delete release.source.previewSlot;
+	assert.throws(recover, /PREVIEW_INSTALLED_RELEASE_INVALID/);
+	release.source.previewSlot = "p5";
 	recover();
 	assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), release);
 	rmSync(output);

@@ -18,6 +18,7 @@ import {
 	PostgresConversationExecutionTransactionV1,
 	PostgresConversationQueryV1,
 	PostgresRelayKeyVersionStoreV1,
+	PostgresScopedPlatformAuditQueryV1,
 } from "@agent-infra/platform-store";
 import { Hono } from "hono";
 import postgres from "postgres";
@@ -103,6 +104,7 @@ const agentSupplierDirectory = vi.fn(
 );
 let transaction: PostgresConversationExecutionTransactionV1;
 let query: PostgresConversationQueryV1;
+let auditQuery: PostgresScopedPlatformAuditQueryV1;
 let router: Hono;
 const directory: TaskUserDirectoryV1 = {
 	async resolveUser() {
@@ -173,6 +175,9 @@ beforeAll(async () => {
 	query = new PostgresConversationQueryV1({
 		databaseUrl: database.databaseUrl,
 	});
+	auditQuery = new PostgresScopedPlatformAuditQueryV1({
+		databaseUrl: database.databaseUrl,
+	});
 	router = new Hono();
 	registerTaskRoutes(
 		router,
@@ -209,9 +214,93 @@ beforeEach(async () => {
 afterAll(async () => {
 	await transaction?.close();
 	await query?.close();
+	await auditQuery?.close();
 	await sql?.end();
 	await database?.stop();
 });
+it.each(["user", "application"] as const)(
+	"returns the original authorization audit for a new %s Task admitted on api",
+	async (kind) => {
+		const task = await submit(kind, "scoped-authorization-audit");
+		const authorizations = await sql<
+			{ auditId: string; authorizationRecordId: string; channelId: string }[]
+		>`
+			select a.id as "auditId", r.id as "authorizationRecordId", e.channel_id as "channelId"
+			from platform.conversation_executions e
+			join platform.task_authorization_records r on r.execution_id = e.execution_id
+			join platform.audit_events a on a.target_id = e.execution_id
+				and a.action = 'task.authorization.accepted'
+			where e.execution_id = ${task.executionId}
+		`;
+		expect(authorizations).toHaveLength(1);
+		const [original] = authorizations;
+		if (!original) throw new Error("Missing original Task authorization");
+		expect(original.channelId).toBe("api");
+
+		const identity = {
+			kind: "api-credential" as const,
+			material: material[kind],
+			userDirectory: directory,
+		};
+		const metadata = { traceId: "scoped-audit", requestId: "scoped-audit" };
+		const filters = {
+			agentId: configuration.agentId,
+			action: "task.authorization.accepted",
+		};
+		const expected = {
+			auditId: original.auditId,
+			authorizationRecordId: original.authorizationRecordId,
+			action: "task.authorization.accepted",
+			result: "accepted",
+			agentId: configuration.agentId,
+			executionId: task.executionId,
+			conversationId: task.conversationId,
+			actor: { kind, actorId: "same-id" },
+			originalPrincipal: { kind, id: "same-id" },
+		};
+		await expect(
+			auditQuery.listAudit(identity, { limit: 10, filters }, metadata),
+		).resolves.toMatchObject({ items: [expected] });
+		await expect(
+			auditQuery.getAudit(
+				identity,
+				original.auditId,
+				{ limit: 1, filters },
+				metadata,
+			),
+		).resolves.toMatchObject(expected);
+
+		// Both principal kinds have the same stable ID and a valid grant.
+		const otherIdentity = {
+			...identity,
+			material: material[kind === "application" ? "user" : "application"],
+		};
+		await expect(
+			auditQuery.listAudit(otherIdentity, { limit: 10, filters }, metadata),
+		).resolves.toMatchObject({ items: [] });
+		await expect(
+			auditQuery.getAudit(
+				otherIdentity,
+				original.auditId,
+				{ limit: 1, filters },
+				metadata,
+			),
+		).rejects.toMatchObject({ code: "access_denied" });
+
+		await sql`update platform.agent_principal_grants set revoked_at = now()
+			where agent_id = ${configuration.agentId} and principal_type = ${kind}
+				and principal_id = 'same-id' and grant_type = 'use'`;
+		await expect(
+			auditQuery.getAudit(
+				identity,
+				original.auditId,
+				{ limit: 1, filters },
+				metadata,
+			),
+		).rejects.toMatchObject({ code: "access_denied" });
+	},
+);
+
 it("rejects a revoked saved Key on new personal API tasks and replays the original task", async () => {
 	const original = await submit("user", "original-manual-task");
 	confirmSavedPersonalRelayKey.mockReset().mockResolvedValue(false);

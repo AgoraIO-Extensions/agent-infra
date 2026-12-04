@@ -69,6 +69,32 @@ test("only the protected workflow and exact slot confirmation can select destroy
 	);
 });
 
+test("a slot without a compatible write executor fails before a p1 command can run", (t) => {
+	const { env, event } = fixture(t);
+	for (const slot of ["p2", "p3", "p4", "p5", "prod"]) {
+		for (const command of ["deploy", "accept", "destroy"]) {
+			writeFileSync(
+				event,
+				JSON.stringify({
+					inputs: {
+						slot,
+						command,
+						branch: "main",
+						source_sha: env.GITHUB_SHA,
+						confirm_slot: "p1",
+					},
+				}),
+			);
+			assert.throws(
+				() => previewCommand(env),
+				slot === "prod"
+					? /PREVIEW_SLOT_INVALID/u
+					: /PREVIEW_SLOT_CONFIGURATION_NOT_READY/u,
+			);
+		}
+	}
+});
+
 test("the private release reconstructs the event branch after checking the approved source and branch hash", (t) => {
 	const { dir, repository, env, event } = fixture(t);
 	const branch = "work/preview";
