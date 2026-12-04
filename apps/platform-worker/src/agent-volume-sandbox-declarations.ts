@@ -6,6 +6,10 @@ import {
 	ServerConfiguration,
 	V1Volume,
 } from "@kubernetes/client-node";
+import {
+	assertIndependentClaimTemplateV1,
+	assertIndependentEphemeralVolumeV1,
+} from "./agent-volume-controller-declarations.js";
 
 const group = "agents.x-k8s.io";
 const version = "v1beta1";
@@ -133,12 +137,10 @@ function sandboxClaims(item: Record<string, unknown>, name: string) {
 			!isRecord(template.metadata) ||
 			typeof template.metadata.name !== "string" ||
 			!dnsLabel.test(template.metadata.name) ||
-			templateNames.has(template.metadata.name) ||
-			!isRecord(template.spec) ||
-			template.spec.dataSource !== undefined ||
-			template.spec.dataSourceRef !== undefined
+			templateNames.has(template.metadata.name)
 		)
 			throw new Error(declarationUnknown);
+		assertIndependentClaimTemplateV1(template);
 		// SIG Sandbox v1.0.12 materializes this claim even while the Pod is absent.
 		const prefix = template.metadata.name;
 		const claim = `${prefix}-${name}`;
@@ -190,6 +192,7 @@ function volumeClaim(volume: Record<string, unknown>): string | undefined {
 	)
 		throw new Error(declarationUnknown);
 	const [kind, spec] = source;
+	if (kind === "ephemeral") assertIndependentEphemeralVolumeV1(spec);
 	if (kind !== "persistentVolumeClaim") return undefined;
 	if (
 		!isSubdomain(spec.claimName) ||

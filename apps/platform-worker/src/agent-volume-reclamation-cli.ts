@@ -10,9 +10,9 @@ import {
 	KubeConfig,
 	type V1PersistentVolumeClaim,
 	type V1Pod,
-	type V1PodSpec,
 	type V1StatefulSet,
 } from "@kubernetes/client-node";
+import { agentVolumeHasControllerDeclarationV1 } from "./agent-volume-controller-declarations.js";
 import { agentVolumeHasSandboxDeclarationV1 } from "./agent-volume-sandbox-declarations.js";
 import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
@@ -85,11 +85,6 @@ async function main() {
 				},
 				async unreferenced(binding) {
 					const namespace = policy.namespace;
-					const referencesClaim = (spec: V1PodSpec | undefined) =>
-						spec?.volumes?.some(
-							(volume) =>
-								volume.persistentVolumeClaim?.claimName === binding.name,
-						);
 					const [
 						pods,
 						controllers,
@@ -141,20 +136,22 @@ async function main() {
 					return (
 						!sandboxReference &&
 						controllers.some(isStoppedAgent) &&
-						!pods.some(({ spec }) => referencesClaim(spec)) &&
-						!controllers.some(
-							(controller) =>
-								referencesClaim(controller.spec?.template.spec) &&
-								!isStoppedAgent(controller),
-						) &&
-						![
-							...deployments.items,
-							...replicaSets.items,
-							...daemonSets.items,
-							...jobs.items,
-						].some(({ spec }) => referencesClaim(spec?.template?.spec)) &&
-						!cronJobs.items.some(({ spec }) =>
-							referencesClaim(spec?.jobTemplate.spec?.template.spec),
+						!agentVolumeHasControllerDeclarationV1(
+							binding.name,
+							[
+								...pods.map(({ spec }) => spec),
+								...[
+									...deployments.items,
+									...replicaSets.items,
+									...daemonSets.items,
+									...jobs.items,
+								].map(({ spec }) => spec?.template?.spec),
+								...cronJobs.items.map(
+									({ spec }) => spec?.jobTemplate.spec?.template.spec,
+								),
+							],
+							controllers,
+							isStoppedAgent,
 						)
 					);
 				},

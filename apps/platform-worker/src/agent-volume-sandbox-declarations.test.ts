@@ -210,7 +210,45 @@ it.each([
 	},
 );
 
+function ephemeralVolume(spec: unknown) {
+	return { name: "cache", ephemeral: { volumeClaimTemplate: { spec } } };
+}
+
+it("permits a Sandbox with a generic ephemeral claim that declares no data source", async () => {
+	await withSandboxApi(
+		{
+			"/apis": discovered,
+			[listPath]: {
+				body: page([sandbox(podSpec([ephemeralVolume(claimTemplate.spec)]))]),
+			},
+		},
+		async (check) => {
+			await expect(check()).resolves.toBe(false);
+		},
+	);
+});
+
 const unknownReads: Array<[string, Record<string, ApiReply>]> = [
+	...(["dataSource", "dataSourceRef"] as const).map(
+		(field): [string, Record<string, ApiReply>] => [
+			`an ephemeral volume with a PVC ${field}`,
+			{
+				[listPath]: {
+					body: page([
+						sandbox(
+							podSpec([
+								ephemeralVolume({
+									...claimTemplate.spec,
+									[field]: { kind: "PersistentVolumeClaim", name: claimName },
+								}),
+							]),
+						),
+					]),
+				},
+			},
+		],
+	),
+
 	["discovery group without a name", { "/apis": { body: discovery([{}]) } }],
 	["string in discovery groups", { "/apis": { body: discovery("") } }],
 	[
