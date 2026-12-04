@@ -5,7 +5,6 @@ import {
 	acceptPreviewPiCheckpointPodLoss,
 	previewPiCheckpointSample,
 } from "./pi-checkpoint-pod-loss.ts";
-import { piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { deployedPreviewRevision } from "./preview-installation.ts";
 import {
 	installedManifestImages,
@@ -72,7 +71,6 @@ export async function acceptPreviewPiCheckpointIfSelected({
 		const outcome = await acceptPreviewPiCheckpointPodLoss(sample, {
 			env,
 			kubeconfig: slot.kubeconfig,
-			sqlMaterial: readFileSync(join(slot.laneRoot, piCheckpointSqlPath)),
 			deployed: {
 				namespaceUid,
 				sourceSha: state.sourceSha,

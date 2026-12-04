@@ -7,7 +7,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { prefixPattern } from "../release/image-mirror.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
-import { piCheckpointSqlKey, piCheckpointSqlPath, previewPiCheckpointSqlProfile } from "./pi-checkpoint-readonly.ts";
+import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -27,7 +27,7 @@ function slotPaths(slot: PreviewSlot) {
 	const required = [...fixed, environment + "lane.json", secrets + "secrets.json"];
 	function allowed(path: string) {
 		const parts = path.split("/");
-		return parts.every(part => part.length > 0 && part !== ".." && part !== "." &&
+		return path !== piCheckpointSqlPath && parts.every(part => part.length > 0 && part !== ".." && part !== "." &&
 			part.toLowerCase() !== ".git" && !/[\\\p{C}]/u.test(part)) &&
 			(fixed.includes(path) || directories.some(prefix => path.startsWith(prefix)));
 	}
@@ -48,7 +48,7 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 	const blobs = new Map<string, { mode: string; object: string }>();
 	for (const row of rows) {
 		const match = /^(100644|100755|120000) blob ([a-f0-9]{40})\tagent-infra\/(.+)$/u.exec(row);
-		check(match && paths.allowed(match[3]!) && match[3] !== piCheckpointSqlPath);
+		check(match && paths.allowed(match[3]!));
 		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
 	}
 	check(paths.required.every(path => blobs.has(path)));
@@ -94,12 +94,8 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(size <= maxBytes / 2);
 	}
 	if (checkpoint !== undefined) {
-		check(slot === "p1" && acceptance && Object.hasOwn(acceptance, "task-acceptance.json") &&
-			!Object.keys(files).some(file => file.startsWith(piCheckpointSqlPath + "/") || piCheckpointSqlPath.startsWith(file + "/")));
+		check(slot === "p1" && acceptance && Object.hasOwn(acceptance, "task-acceptance.json"));
 		previewPiCheckpointSample(JSON.parse(decode(acceptance["task-acceptance.json"]).toString("utf8")), checkpoint);
-		const material = decode(acceptance[piCheckpointSqlKey]);
-		previewPiCheckpointSqlProfile(material);
-		files[piCheckpointSqlPath] = material.toString("base64");
 	}
 	const json = JSON.stringify(files);
 	check(Buffer.byteLength(json) <= maxBytes);
@@ -143,6 +139,7 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 
 function checkoutPreviewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
 	const source = getSecret(config, slot + "-input-source", env).data;
+	check(source && !Object.hasOwn(source, piCheckpointSqlKey));
 	const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
 	check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
 	const key = join(work, "id"), hosts = join(work, "known_hosts");
@@ -251,11 +248,9 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(sha(packed) === bind.sha256);
 	const files = JSON.parse(gunzipSync(packed,{maxOutputLength:maxBytes}).toString("utf8"));
 	check(files && typeof files === "object" && !Array.isArray(files) && paths.required.every(path=>Object.hasOwn(files,path)));
-	check(Object.keys(files).every(paths.allowed) &&
-		Object.hasOwn(files, piCheckpointSqlPath) === (checkpoint !== undefined));
+	check(Object.keys(files).every(paths.allowed));
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);
-		previewPiCheckpointSqlProfile(decode(files[piCheckpointSqlPath]));
 	}
 	const root = join(work, "agent-infra");
 	mkdirSync(root, {mode:0o700});

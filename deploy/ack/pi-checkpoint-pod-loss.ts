@@ -1,9 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { previewPiCheckpointSqlReader } from "./pi-checkpoint-readonly.ts";
+import {
+	installPreviewPiCheckpointSqlClient,
+	type PiCheckpointSqlReference,
+	previewPiCheckpointSqlReader,
+	readPreviewPiCheckpointSqlMaterial,
+} from "./pi-checkpoint-readonly.ts";
 
 const namespace = "agent-infra-preview-p1";
 const label = "agent-infra.agora.io/";
@@ -465,6 +470,7 @@ function executeKube(
 type PreviewSample = {
 	applicationId: string;
 	expiresAt: number;
+	databaseSecret: PiCheckpointSqlReference;
 	binding: Binding;
 };
 
@@ -503,7 +509,14 @@ function parsePreviewSample(material: unknown, now: number): PreviewSample {
 	requireFact(
 		sample &&
 			typeof sample === "object" &&
-			Object.keys(sample).length === 3 &&
+			Object.keys(sample).length === 4 &&
+			sample.databaseSecret &&
+			typeof sample.databaseSecret === "object" &&
+			Object.keys(sample.databaseSecret).length === 2 &&
+			typeof sample.databaseSecret.uid === "string" &&
+			uuid.test(sample.databaseSecret.uid) &&
+			typeof sample.databaseSecret.resourceVersion === "string" &&
+			/^[1-9][0-9]{0,30}$/u.test(sample.databaseSecret.resourceVersion) &&
 			typeof sample.applicationId === "string" &&
 			id.test(sample.applicationId) &&
 			Number.isSafeInteger(sample.expiresAt) &&
@@ -519,12 +532,18 @@ function parsePreviewSample(material: unknown, now: number): PreviewSample {
 	return { ...sample, binding };
 }
 
-function sampleDigest({ applicationId, expiresAt, binding }: PreviewSample) {
+function sampleDigest({
+	applicationId,
+	expiresAt,
+	binding,
+	databaseSecret,
+}: PreviewSample) {
 	const fields = Object.keys(binding).sort() as (keyof Binding)[];
 	const canonical = JSON.stringify([
-		1,
+		2,
 		applicationId,
 		expiresAt,
+		[databaseSecret.uid, databaseSecret.resourceVersion],
 		fields.map((key) => [key, binding[key]]),
 	]);
 	return createHash("sha256").update(canonical).digest("hex");
@@ -554,14 +573,13 @@ export function previewPiCheckpointSample(
 type PreviewExecution = {
 	env: NodeJS.ProcessEnv;
 	kubeconfig: string;
-	sqlMaterial: Buffer;
 	deployed: { namespaceUid: string; sourceSha: string; revision: number };
 	journal: (entry: string) => void;
 };
 
 export async function acceptPreviewPiCheckpointPodLoss(
 	sample: PreviewSample,
-	{ env, kubeconfig, sqlMaterial, deployed, journal }: PreviewExecution,
+	{ env, kubeconfig, deployed, journal }: PreviewExecution,
 ) {
 	const { binding } = sample;
 	requireFact(
@@ -569,6 +587,7 @@ export async function acceptPreviewPiCheckpointPodLoss(
 			env.GITHUB_REF === "refs/heads/main" &&
 			env.GITHUB_REF_PROTECTED === "true" &&
 			env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+			env.GITHUB_RUN_ATTEMPT === "1" &&
 			env.GITHUB_WORKFLOW_REF ===
 				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main" &&
 			isAbsolute(kubeconfig),
@@ -592,32 +611,44 @@ export async function acceptPreviewPiCheckpointPodLoss(
 			data,
 			timeout,
 		);
-	const readSql = previewPiCheckpointSqlReader(kube, sqlMaterial);
-	const receipt = await runPiCheckpointPodLoss(
-		binding,
-		{
-			kube,
-			readRound(b) {
-				const args = {
-					execution: b.executionId,
-					session: b.sessionId,
-					agent: b.agentId,
-					actor: b.actorId,
-					generation: b.sessionGeneration,
-					sequence: b.sequence,
-					base: b.baseSequence,
-					fence: b.resourceFence,
-					pod: b.podUid,
-					sandbox: b.sandboxId,
-				};
-				const result = readSql(query, args);
-				return result ? JSON.parse(result) : null;
-			},
-			beforeDelete: (value) =>
-				journal(JSON.stringify({ phase: "delete-attempt", ...value })),
-		},
-		sample.applicationId,
-		sample.expiresAt,
+	const work = dirname(kubeconfig);
+	const client = installPreviewPiCheckpointSqlClient(work, env);
+	requireFact(sample.expiresAt > Date.now(), "ACCEPTANCE_EXPIRED");
+	const sqlMaterial = readPreviewPiCheckpointSqlMaterial(
+		kube,
+		sample.databaseSecret,
+	);
+	const receipt = await previewPiCheckpointSqlReader(
+		kube,
+		sqlMaterial,
+		{ work, kubeconfig, env, client },
+		(readSql) =>
+			runPiCheckpointPodLoss(
+				binding,
+				{
+					kube,
+					readRound(b) {
+						const args = {
+							execution: b.executionId,
+							session: b.sessionId,
+							agent: b.agentId,
+							actor: b.actorId,
+							generation: b.sessionGeneration,
+							sequence: b.sequence,
+							base: b.baseSequence,
+							fence: b.resourceFence,
+							pod: b.podUid,
+							sandbox: b.sandboxId,
+						};
+						const result = readSql(query, args);
+						return result ? JSON.parse(result) : null;
+					},
+					beforeDelete: (value) =>
+						journal(JSON.stringify({ phase: "delete-attempt", ...value })),
+				},
+				sample.applicationId,
+				sample.expiresAt,
+			),
 	);
 	journal(JSON.stringify({ phase: "delete-accepted", ...receipt }));
 	return { boundary: binding.boundary, deletion: "accepted" as const };
