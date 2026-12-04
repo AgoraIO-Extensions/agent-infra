@@ -999,22 +999,33 @@ export function createWecomWebSocketV1(options: {
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (expiresAt <= now().getTime()) return "expired_unaccepted";
-			if (input.closeEmptyStream && !stream?.lastAcceptedText) return "sent";
+			if (input.closeEmptyStream && !stream?.lastAcceptedText)
+				return "not_sent";
+			if (input.reserveNativeControl) {
+				const decision = await input
+					.reserveNativeControl()
+					.catch(() => "stale");
+				if (decision !== "send" || !routeCurrent()) return "not_sent";
+				if (expiresAt <= now().getTime()) return "not_sent";
+			}
 			conversationWindow(route.scope).take(now().getTime());
-			const ack = await client.replyStream(
-				{ headers: { req_id: ws.requestId } },
-				ws.streamId,
-				(() => {
-					const stream = streams.get(ws.requestId);
-					if (
-						stream?.lastAcceptedText === content &&
+			let submitted: ReturnType<typeof client.replyStream>;
+			try {
+				const last = streams.get(ws.requestId)?.lastAcceptedText;
+				submitted = client.replyStream(
+					{ headers: { req_id: ws.requestId } },
+					ws.streamId,
+					last === content &&
 						Buffer.byteLength(content) <= wecomProgressMaximumBytesV1
-					)
-						return `${content}\u200b`;
-					return content;
-				})(),
-				true,
-			);
+						? `${content}\u200b`
+						: content,
+					true,
+				);
+			} catch (error) {
+				if (input.reserveNativeControl) return "not_sent";
+				throw error;
+			}
+			const ack = await submitted;
 			return ack.errcode === 0 ? "sent" : "unknown";
 		} catch (error) {
 			return providerRejected(error) ? "failed" : "unknown";

@@ -448,6 +448,33 @@ it("updates queued notices on the original stream and drops a frame when /new cl
 	expect(frames.map((frame) => frame.content)).toEqual(["queued", "stopping"]);
 	expect(frames[0]?.id).toBe(frames[1]?.id);
 });
+it("an unauthorized steer leaves the first authorized control reply available", async () => {
+	const s = await setup();
+	await s.authenticate();
+	const requests = ["steer-revoked", "steer-current", "steer-suppressed"];
+	for (const request of requests) s.push({}, request);
+	await expect.poll(() => s.messages.length).toBe(requests.length);
+	const frames = provider(s.socket);
+	let reserved = false;
+	for (const [index, scope] of s.messages.entries()) {
+		const status = await s.adapter.sender.send({
+			scope,
+			replyHandle: scope.replyHandle,
+			text: "已接受补充",
+			revalidate: async () => index !== 0,
+			reserveNativeControl: async () => {
+				if (reserved) return "suppressed";
+				reserved = true;
+				return "send";
+			},
+		});
+		expect(status).toBe(["failed", "sent", "not_sent"][index]);
+	}
+	expect(frames.map((frame) => frame.headers.req_id)).toEqual([
+		"steer-current",
+	]);
+});
+
 it("does not acknowledge a stream whose final reply has started", async () => {
 	const s = await setup();
 	await s.authenticate();

@@ -10926,6 +10926,13 @@
           "notNull": true,
           "default": 0
         },
+        "control_frame_count": {
+          "name": "control_frame_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "busy_mode": {
           "name": "busy_mode",
           "type": "text",
@@ -11087,6 +11094,10 @@
         "wecom_stream_frame_seq": {
           "name": "wecom_stream_frame_seq",
           "value": "\"platform\".\"wecom_receipts\".\"stream_frame_seq\" >= 0"
+        },
+        "wecom_control_frame_count": {
+          "name": "wecom_control_frame_count",
+          "value": "\"platform\".\"wecom_receipts\".\"control_frame_count\" between 0 and \"platform\".\"wecom_receipts\".\"stream_frame_seq\""
         },
         "wecom_delivery_status": {
           "name": "wecom_delivery_status",

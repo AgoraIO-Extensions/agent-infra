@@ -961,6 +961,7 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	expect(
 		provider.replies.some((frame) => frame.requestId === unusedStream.request),
 	).toBe(false);
+	expect(await deliveryStatus(unusedStream.receiptId)).toBe("cancelled");
 	const queueSender = "stream_queue";
 	await seedSender(queueSender);
 	const active = await admit(

@@ -235,6 +235,16 @@ export function wecomContentOpen(sql: postgres.ISql) {
 	return sql`not exists (select 1 from platform.conversations closed
 		where closed.id=r.conversation_id and closed.wecom_content_closed)`;
 }
+/** A completed Runtime answer is ready only once its terminal event is durable. */
+function wecomAnswerReady(sql: postgres.ISql) {
+	return sql`coalesce(e.status in ('failed','cancelled') or (e.status='completed' and exists (
+		select 1 from platform.conversation_events t
+		where t.conversation_id=e.conversation_id and t.execution_id=e.execution_id
+			and t.source='runtime' and t.event_type='execution.status'
+			and t.event_payload->>'status'='completed' and t.runtime_cursor is not null
+	)),false)`;
+}
+
 /** Follow the same unresolved predecessor as Conversation dispatch. */
 function wecomStopState(sql: postgres.ISql) {
 	return sql`case when p.status not in ('submitted','processing','unknown') then null
@@ -272,6 +282,13 @@ function receiptConnectionCurrent(
           and w.holder_id=${holderId} and w.status<>'auth_failed' and w.lease_until>clock_timestamp()
           and ${allowSuccessor ? sql`(w.fence=r.connection_fence or r.stream_status<>'open' or r.expires_at<=clock_timestamp())` : sql`w.fence=r.connection_fence`}
     ))`;
+}
+
+function wecomReceiptRevisionsCurrent(sql: postgres.ISql) {
+	return sql`exists (select 1 from platform.agents a join platform.agent_configuration_revisions c
+		on c.agent_id=a.id and c.revision=a.current_configuration_revision
+		where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision
+			and c.configuration->>'channelRevision'=r.channel_revision)`;
 }
 
 /** The write-ahead route, socket lease and original authorization are checked on each content send. */
@@ -1506,6 +1523,7 @@ export class PostgresWecomChannelV1
 					ExecutionFailureFactRowV1 & {
 						execution_status: string | null;
 						predecessor_stop: WecomStopStateV1 | null;
+						execution_stop: WecomStopStateV1 | null;
 						confirmed_stop: boolean;
 						answer_ready: boolean;
 						merged: boolean;
@@ -1520,20 +1538,22 @@ export class PostgresWecomChannelV1
 						queued_count: string | null;
 					})[]
 			>`select r.*,e.status as execution_status,ready.answer_ready,merging.merged,owner.has_text,supplementing.supplement_state,supplementing.supplement_failure_code,c.status as conversation_status,exists (select 1 from platform.conversation_generation_tombstones t where t.conversation_id=r.conversation_id and t.status='pending') as conversation_isolation_pending,(select a.trace_id from platform.conversation_audit_events a where a.execution_id=r.execution_id order by a.occurred_at,a.id limit 1) as trace_id,${executionFailureFactsSql(sql)},
-    coalesce((
+    case when r.acceptance_status='new_conversation' then (
       select ${wecomStopState(sql)} from platform.conversation_executions p
       left join platform.conversation_stops s on s.execution_id=p.execution_id
-      where p.execution_id=case when r.acceptance_status='new_conversation' then r.control_execution_id
-        when exists (select 1 from platform.conversation_stops own_stop where own_stop.execution_id=e.execution_id and own_stop.status='submitted')
-          then e.execution_id end
-    ),waiting_stop.state) as predecessor_stop,
+      where p.execution_id=r.control_execution_id
+    ) else waiting_stop.state end as predecessor_stop,
+    (select ${wecomStopState(sql)} from platform.conversation_executions p
+      join platform.conversation_stops s on s.execution_id=p.execution_id
+      where p.execution_id=e.execution_id and s.status='submitted'
+    ) as execution_stop,
     exists (select 1 from platform.conversation_stops s where s.execution_id=e.execution_id and s.status='completed') as confirmed_stop,
     coalesce(e.task_wait_order is not null,false) as queued,
     (select m.failure_code from platform.conversation_messages m where m.execution_id=e.execution_id and m.conversation_id=e.conversation_id order by m.created_at,m.message_id limit 1) as queue_failure_code,
     case when r.acceptance_status='busy' then (select count(*)::text from platform.conversation_executions q where q.conversation_id=r.conversation_id and q.status='waiting') end as queued_count
     from platform.wecom_receipts r left join platform.conversation_executions e on e.execution_id=r.execution_id left join platform.conversations c on c.id=r.conversation_id
     left join lateral ${wecomWaitingStop(sql)} waiting_stop on true
-    cross join lateral (select coalesce(e.status in ('failed','cancelled') or (e.status='completed' and exists (select 1 from platform.conversation_events t where t.conversation_id=e.conversation_id and t.execution_id=e.execution_id and t.source='runtime' and t.event_type='execution.status' and t.event_payload->>'status'='completed' and t.runtime_cursor is not null)),false) as answer_ready) ready
+    cross join lateral (select ${wecomAnswerReady(sql)} as answer_ready) ready
     left join lateral ${answerReceipt(sql)} owner on true
     cross join lateral (select r.acceptance_status='accepted' and r.id<>owner.id
       and not exists (select 1 from platform.outbox_items s where s.request_id=r.id
@@ -1646,6 +1666,7 @@ export class PostgresWecomChannelV1
 				...(row.predecessor_stop
 					? { predecessorStop: row.predecessor_stop }
 					: {}),
+				...(row.execution_stop ? { executionStop: row.execution_stop } : {}),
 				...(row.confirmed_stop ? { confirmedStop: true as const } : {}),
 				answerReady: row.answer_ready,
 				...(row.merged
@@ -1735,6 +1756,39 @@ export class PostgresWecomChannelV1
 		await this
 			.#sql`update platform.wecom_receipts set lease_until=now()+(${delayMs}::bigint*interval '1 millisecond'),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed'`;
 	}
+	async #canPrepareNativeWindowNotice(
+		sql: postgres.TransactionSql,
+		claim: WecomDeliveryClaimV1,
+		unsubmitted?: "unsubmitted",
+	): Promise<boolean> {
+		if (
+			!claim.nativeStream ||
+			!claim.executionId ||
+			claim.answerReady !== false
+		)
+			return true;
+		const [execution] =
+			await sql`select execution_id from platform.conversation_executions
+			where execution_id=${claim.executionId} for share skip locked`;
+		if (execution) {
+			const [snapshot] = await sql<
+				{ ready: boolean }[]
+			>`select ${wecomAnswerReady(sql)} as ready
+				from platform.conversation_executions e where e.execution_id=${claim.executionId}`;
+			if (snapshot && !snapshot.ready) return true;
+		}
+		// Release only this claim. The next read can use the exact terminal on the same open stream.
+		const [released] = await sql`update platform.wecom_receipts r
+			set delivery_status='pending',final_route=null,lease_until=null,updated_at=clock_timestamp()
+			where r.id=${claim.receiptId} and r.execution_id=${claim.executionId}
+				and r.fence=${claim.fence} and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
+				and ${unsubmitted ? unsubmittedPassiveReceipt(sql) : sql`r.delivery_status='claimed' and r.stream_status='open'`}
+			returning r.id`;
+		if (released && unsubmitted)
+			await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
+		return false;
+	}
+
 	/**
 	 * #3377：有效期将尽仍不能完成复核时，为不含业务内容的固定失败说明推进到 `sending`。只核对已持久
 	 * 的事实：本次领取仍持有回执、未过期且长连接持有者未变；Agent 授权修订与渠道修订仍是受理时的值。
@@ -1746,6 +1800,11 @@ export class PostgresWecomChannelV1
 		unsubmitted?: "unsubmitted",
 	): Promise<"prepared" | "changed" | "stale"> {
 		return this.#sql.begin(async (sql) => {
+			if (
+				intent === "window_notice" &&
+				!(await this.#canPrepareNativeWindowNotice(sql, claim, unsubmitted))
+			)
+				return "stale";
 			const [row] = await sql<{ current: boolean }[]>`select exists (
     select 1 from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
     where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision and c.configuration->>'channelRevision'=${claim.channelRevision} and r.channel_revision=${claim.channelRevision}
@@ -1786,9 +1845,11 @@ export class PostgresWecomChannelV1
 				connection_authorization_fact: WecomConnectionAuthorizationFactV1 | null;
 				reply_handle: string;
 				stream_frame_seq: number;
+				native_waiting_reserved: boolean;
 				last_sequence: string | null;
 			}[]
-		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and (t.event_type='text.phase' or (t.event_type='text.delta' and t.event_payload->>'phase' is distinct from 'commentary')))::text as last_sequence
+		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,
+    r.stream_frame_seq>r.control_frame_count as native_waiting_reserved,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and (t.event_type='text.phase' or (t.event_type='text.delta' and t.event_payload->>'phase' is distinct from 'commentary')))::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
     join platform.wecom_connections w on w.bot_id=r.connection_bot_id
     where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
@@ -1805,6 +1866,7 @@ export class PostgresWecomChannelV1
 				: {}),
 			replyHandle: row.reply_handle,
 			streamFrameSeq: row.stream_frame_seq,
+			nativeWaitingReserved: row.native_waiting_reserved,
 			revision: row.last_sequence ?? "",
 		}));
 	}
@@ -1847,7 +1909,7 @@ export class PostgresWecomChannelV1
 					and r.channel_revision=${candidate.channelRevision}
 					and e.execution_id=${candidate.executionId}
 					and e.execution_id=r.execution_id and w.bot_id=r.connection_bot_id
-					and (r.stream_frame_seq=0) = ${candidate.streamFrameSeq === 0}
+					and (r.stream_frame_seq>r.control_frame_count) = ${candidate.nativeWaitingReserved}
 					and ${progressReceiptEligible(sql, holderId)}
 				returning r.stream_frame_seq`;
 			return row ? row.stream_frame_seq : null;
@@ -1897,6 +1959,11 @@ export class PostgresWecomChannelV1
 		)
 			throw new TaskAuthorizationStoreError();
 		return this.#sql.begin(async (sql) => {
+			if (
+				intent === "window_notice" &&
+				!(await this.#canPrepareNativeWindowNotice(sql, claim))
+			)
+				return false;
 			// 20,480 bytes can need eleven UTF-8 parts with 10-second sends.
 			const rows =
 				await sql`update platform.wecom_receipts r set delivery_status='sending',
@@ -1962,7 +2029,7 @@ export class PostgresWecomChannelV1
 			join platform.conversation_executions e on e.execution_id=r.execution_id
 			left join lateral ${wecomWaitingStop(sql)} stop on true
 			left join lateral (
-				select o.operation,o.payload->>'executionId' as execution_id
+				select o.operation,o.payload->>'executionId' as execution_id,o.payload->>'messageId' as message_id
 				from platform.outbox_items o
 				where o.scope_type='conversation' and o.scope_id=e.conversation_id and o.request_id=r.id
 					and o.operation in ('conversation.turn.stop.v1','conversation.turn.supplement.v1')
@@ -1975,7 +2042,10 @@ export class PostgresWecomChannelV1
 				when r.busy_notice_execution_id is null and source.operation='conversation.turn.stop.v1'
 					and stop.state='stopping' and stop.execution_id=busy.execution_id then 'interrupt'
 				when r.busy_notice_execution_id is null and stop.state is distinct from 'unknown'
-					and busy.status in ('submitted','processing','unknown')
+					and e.status='waiting'
+					and (busy.status in ('submitted','processing','unknown')
+						or (source.operation='conversation.turn.supplement.v1'
+							and source.message_id=e.queued_supplement_message_id))
 					and source.operation is distinct from 'conversation.turn.stop.v1' then 'queued'
 				end as kind) notice
 			where notice.kind is not null and r.acceptance_status='accepted'
@@ -1985,10 +2055,7 @@ export class PostgresWecomChannelV1
 				and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
 				and ${wecomContentOpen(sql)}
 				and ${receiptConnectionCurrent(sql, this.#connectionHolderId)}
-				and exists (select 1 from platform.agents a join platform.agent_configuration_revisions c
-					on c.agent_id=a.id and c.revision=a.current_configuration_revision
-					where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision
-						and c.configuration->>'channelRevision'=r.channel_revision)
+				and ${wecomReceiptRevisionsCurrent(sql)}
 		`;
 	}
 
@@ -2038,10 +2105,12 @@ export class PostgresWecomChannelV1
 				notice.kind === "steered"
 					? await sql`select r.id from platform.wecom_receipts r
 					where r.id=${notice.receiptId} and r.execution_id=${notice.executionId} and r.fence=${notice.fence ?? -1}
-						and r.delivery_status='claimed' and r.lease_until>clock_timestamp() and r.expires_at>clock_timestamp()
+						and r.delivery_status='sending' and r.final_route='passive'
+						and r.lease_until>clock_timestamp() and r.expires_at>clock_timestamp()
 						and r.stream_status='open' and r.busy_notice_execution_id is null
 						and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
 						and ${wecomContentOpen(sql)} and ${receiptConnectionCurrent(sql, this.#connectionHolderId)}
+						and ${wecomReceiptRevisionsCurrent(sql)}
 					for update of r`
 					: await sql`select r.id ${this.#busyNotices(sql)}
 					and r.id=${notice.receiptId} and notice.kind=${notice.kind}
@@ -2049,18 +2118,24 @@ export class PostgresWecomChannelV1
 					for update of r`;
 			if (!eligible) return "stale";
 			if (notice.kind === "stop_unknown") {
-				await sql`update platform.wecom_receipts set stop_unknown_notice_handled=true where id=${notice.receiptId}`;
+				await sql`update platform.wecom_receipts set stop_unknown_notice_handled=true,
+					stream_frame_seq=stream_frame_seq+1,control_frame_count=control_frame_count+1
+					where id=${notice.receiptId}`;
 				return "send";
 			}
-			const [settled] = await sql<{ send: boolean }[]>`
-				update platform.wecom_receipts set busy_notice_execution_id=${notice.executionId},
-					busy_notice_started_at=case when not exists (
-						select 1 from platform.wecom_receipts previous
-						where previous.busy_notice_execution_id=${notice.executionId}
-							and previous.busy_notice_started_at>clock_timestamp()-interval '30 seconds'
-					) then clock_timestamp() end
-				where id=${notice.receiptId} returning busy_notice_started_at is not null as send`;
-			return settled?.send ? "send" : "suppressed";
+			const [previous] = await sql`
+				select 1 from platform.wecom_receipts previous
+				join platform.conversation_executions busy on busy.execution_id=previous.busy_notice_execution_id
+				where previous.busy_notice_execution_id=${notice.executionId}
+					and busy.status in ('submitted','processing','unknown')
+					and previous.busy_notice_started_at>clock_timestamp()-interval '30 seconds'
+				limit 1`;
+			const frames = !previous && notice.kind !== "steered" ? 1 : 0;
+			await sql`update platform.wecom_receipts set busy_notice_execution_id=${notice.executionId},
+				busy_notice_started_at=case when ${!previous} then clock_timestamp() end,
+				stream_frame_seq=stream_frame_seq+${frames},control_frame_count=control_frame_count+${frames}
+				where id=${notice.receiptId}`;
+			return previous ? "suppressed" : "send";
 		});
 	}
 
@@ -2110,7 +2185,11 @@ export class PostgresWecomChannelV1
 				}
 			}
 			const terminal = status === "expired_unaccepted" ? "unknown" : status;
-			await sql`update platform.wecom_receipts set delivery_status=${terminal},lease_until=null,updated_at=now() where id=${claim.receiptId}`;
+			const steerNotSubmitted =
+				status === "cancelled" && claim.supplement?.status === "accepted";
+			await sql`update platform.wecom_receipts set delivery_status=${terminal},lease_until=null,
+				busy_notice_started_at=case when ${steerNotSubmitted} then null else busy_notice_started_at end,
+				updated_at=now() where id=${claim.receiptId}`;
 			await settleReceiptMedia(sql, [claim.receiptId]);
 			await audit(sql, claim.receiptId, terminal, metadata, "platform-worker");
 			return terminal;

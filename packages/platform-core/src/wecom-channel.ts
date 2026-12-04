@@ -959,6 +959,7 @@ export interface WecomDeliveryClaimV1 {
 	readonly busyCommand?: "query" | "set" | "invalid";
 	readonly executionStatus: string | null;
 	readonly predecessorStop?: WecomStopStateV1;
+	readonly executionStop?: WecomStopStateV1;
 	readonly confirmedStop?: true;
 	/**
 	 * 经排队受理的执行（工程 Spec §12.5）。`failureCode` 是排队消息未开始即结束时的原因
@@ -1088,6 +1089,10 @@ export interface WecomSendPortV1 {
 		readonly text: string;
 		/** Close an existing native stream for an empty result, without opening a new stream. */
 		readonly closeEmptyStream?: true;
+		/** Reserves a successful steer acknowledgement after the final route and authorization checks. */
+		readonly reserveNativeControl?: () => Promise<
+			"send" | "suppressed" | "stale"
+		>;
 		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
 		readonly revalidate?: () => Promise<boolean>;
 		/** Revalidates each native frame and reserves the waiting frame when final wins the race. */
@@ -1096,6 +1101,7 @@ export interface WecomSendPortV1 {
 		) => Promise<"allowed" | "denied" | "unavailable">;
 	}): Promise<
 		| "sent"
+		| "not_sent"
 		| "failed"
 		| "cancelled"
 		| "unknown"
@@ -1493,12 +1499,14 @@ export function createWecomDeliveryV1(dependencies: {
 		}
 		await dependencies.store.finish(
 			claim,
-			status === "expired_unaccepted" ||
-				status === "retry_unsubmitted" ||
-				status === "revalidation_unavailable" ||
-				status === "stream_ack_unknown"
-				? "failed"
-				: status,
+			status === "not_sent"
+				? "cancelled"
+				: status === "expired_unaccepted" ||
+						status === "retry_unsubmitted" ||
+						status === "revalidation_unavailable" ||
+						status === "stream_ack_unknown"
+					? "failed"
+					: status,
 		);
 	}
 	async function hasActiveResultRoute(claim: WecomDeliveryClaimV1) {
@@ -1575,26 +1583,20 @@ export function createWecomDeliveryV1(dependencies: {
 			// #3437：仍绑定原 Execution 的补充指令只发补充结果，不读取答案；回复由原消息承担。
 			const supplement =
 				claim.acceptanceStatus === "accepted" ? claim.supplement : undefined;
-			if (
-				supplement?.status === "accepted" &&
+			const steer =
 				claim.nativeStream &&
-				claim.executionId &&
-				dependencies.store.reserveBusyNotice
-			) {
-				const decision = await dependencies.store.reserveBusyNotice({
-					receiptId: claim.receiptId,
-					executionId: claim.executionId,
-					kind: "steered",
-					fence: claim.fence,
-				});
-				if (decision !== "send") {
-					await dependencies.store.finish(
-						claim,
-						decision === "suppressed" ? "sent" : "cancelled",
-					);
-					return true;
-				}
-			}
+				supplement?.status === "accepted" &&
+				claim.executionId
+					? {
+							receiptId: claim.receiptId,
+							executionId: claim.executionId,
+							kind: "steered" as const,
+							fence: claim.fence,
+						}
+					: undefined;
+			const reserveBusyNotice = dependencies.store.reserveBusyNotice?.bind(
+				dependencies.store,
+			);
 			const supplementText = !supplement
 				? undefined
 				: supplement.status === "accepted"
@@ -1627,12 +1629,23 @@ export function createWecomDeliveryV1(dependencies: {
 				);
 				return true;
 			}
-			const stoppingNotice =
-				timedOut && claim.nativeStream && claim.predecessorStop
-					? claim.predecessorStop === "unknown"
-						? wecomInterruptUnknownTextV1
-						: wecomInterruptProcessingTextV1
-					: undefined;
+			const stopState =
+				timedOut && claim.nativeStream && claim.executionStop
+					? claim.executionStop === "unknown"
+						? "本次任务停止待核实"
+						: "本次任务正在停止，等待确认"
+					: timedOut && claim.nativeStream && claim.predecessorStop
+						? claim.predecessorStop === "unknown"
+							? wecomInterruptUnknownTextV1
+							: wecomInterruptProcessingTextV1
+						: undefined;
+			const stoppingNotice = stopState
+				? `${stopState}。当前回复窗口已结束，${
+						activeTarget
+							? "结果就绪后将在本会话发送"
+							: "请到平台查看任务状态或结果"
+					}`
+				: undefined;
 			const windowNotice = timedOut
 				? activeTarget
 					? "当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果"
@@ -1673,7 +1686,7 @@ export function createWecomDeliveryV1(dependencies: {
 			}
 			const emptyNativeAnswer = answered && claim.nativeStream && !text.trim();
 			if (emptyNativeAnswer && active) {
-				await dependencies.store.finish(claim, "sent");
+				await dependencies.store.finish(claim, "cancelled");
 				return true;
 			}
 			if (emptyNativeAnswer) text = "✅";
@@ -1702,6 +1715,9 @@ export function createWecomDeliveryV1(dependencies: {
 					text,
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
 					...(emptyNativeAnswer ? { closeEmptyStream: true as const } : {}),
+					...(steer && reserveBusyNotice
+						? { reserveNativeControl: () => reserveBusyNotice(steer) }
+						: {}),
 					...(claim.nativeStream && answered && !active
 						? {
 								authorizeNativeFrame: async (frame) => {
@@ -1756,7 +1772,11 @@ export function createWecomDeliveryV1(dependencies: {
 				status = await deliverMedia(claim, media, revalidate, active);
 			await dependencies.store.finish(
 				claim,
-				active && status === "expired_unaccepted" ? "failed" : status,
+				status === "not_sent"
+					? "cancelled"
+					: active && status === "expired_unaccepted"
+						? "failed"
+						: status,
 			);
 			return true;
 		},

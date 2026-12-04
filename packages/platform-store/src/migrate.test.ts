@@ -2370,6 +2370,7 @@ describe("published Relay authority migration", () => {
 			116,
 			117,
 			118,
+			119,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -3679,6 +3680,16 @@ describe("published Relay authority migration", () => {
 				"session_sandbox_allocations:session_sandbox_checkpoint_sequence_safe",
 				"session_sandbox_allocations:session_sandbox_workspace_storage_valid",
 			);
+			// 0119: durable WeCom control receipts and their native frame reservations.
+			expectedDelta.columns.push(
+				"wecom_receipts:control_execution_id",
+				"wecom_receipts:busy_notice_execution_id",
+				"wecom_receipts:busy_notice_started_at",
+				"wecom_receipts:stop_unknown_notice_handled",
+				"wecom_receipts:control_frame_count",
+			);
+			expectedDelta.checks.push("wecom_receipts:wecom_control_frame_count");
+			expectedDelta.indexes.push("wecom_receipts:wecom_busy_notice_started");
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,
 				columns: [

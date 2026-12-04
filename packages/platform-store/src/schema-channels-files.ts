@@ -48,6 +48,7 @@ export const wecomReceipts = platformSchema.table(
 		// #3377：长连接流式进度已持久化的最后一帧序号（工程 Spec §14.2.4）。每帧发送前在当前连接
 		// 持有者租约与隔离令牌下递增；持有者切换后新持有者从这里之后继续，旧持有者的迟到帧不被采用。
 		streamFrameSeq: integer("stream_frame_seq").notNull().default(0),
+		controlFrameCount: integer("control_frame_count").notNull().default(0),
 		busyMode: text("busy_mode"),
 		busyCommand: text("busy_command"),
 		pendingMediaHintKey: text("pending_media_hint_key"),
@@ -88,6 +89,10 @@ export const wecomReceipts = platformSchema.table(
 			.on(table.pendingMediaHintKey)
 			.where(sql`${table.pendingMediaHintKey} is not null`),
 		check("wecom_stream_frame_seq", sql`${table.streamFrameSeq} >= 0`),
+		check(
+			"wecom_control_frame_count",
+			sql`${table.controlFrameCount} between 0 and ${table.streamFrameSeq}`,
+		),
 		check(
 			"wecom_delivery_status",
 			sql`${table.deliveryStatus} in ('pending','claimed','sending','sent','failed','unknown','cancelled','expired','abandoned')`,
