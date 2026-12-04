@@ -36,7 +36,9 @@ if (mode === "model-proxy") {
 		} catch {
 			response.writeHead(502).end();
 		}
-	}).listen(3006, "127.0.0.1");
+	}).listen(3006, "127.0.0.1", () =>
+		process.stdout.write("MODEL_PROXY_READY\n"),
+	);
 } else {
 	const uploads = new Map();
 	let chain = [];

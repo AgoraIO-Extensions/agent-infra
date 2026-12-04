@@ -301,6 +301,7 @@ async function event(
 	cursor?: string,
 	afterCursor: string | null = null,
 	issuedAt = now,
+	controlRecordId?: string,
 ) {
 	const base = {
 		schemaVersion: request.schemaVersion,
@@ -362,10 +363,14 @@ async function event(
 		hostSessionRef,
 		operation: parsed.operation,
 		requestDigest: await runtimeEventRequestDigestV4(parsed),
-		purpose: "business",
-		authorizationRecordId: "authorization-1",
+		...(controlRecordId
+			? { purpose: "control", reason: "recovery", controlRecordId }
+			: {
+					purpose: "business",
+					authorizationRecordId: "authorization-1",
+					attachments: [],
+				}),
 		allowedCommands: [eventAccess.command],
-		attachments: [],
 		eventAccess,
 	});
 	return {
@@ -2262,6 +2267,57 @@ async function expectConfirmedCheckpointRecovery(
 		status: "completed",
 		hostSessionRef: accepted.hostSessionRef,
 	});
+	if (authority === "business") {
+		f.expire();
+		const later = now + 30_000;
+		const originalRead = await event(
+			transport.businessRequest,
+			accepted.hostSessionRef,
+			undefined,
+			null,
+			later,
+		);
+		await expect(
+			host.readEventsV4(
+				RuntimeEventReadRequestV4Schema.parse(originalRead.request),
+				originalRead.verification,
+			),
+		).rejects.toMatchObject({
+			code: "RUNTIME_GRANT_INVALID",
+			diagnostic: "event-authority-expired",
+		});
+		const read = await event(
+			transport.businessRequest,
+			accepted.hostSessionRef,
+			undefined,
+			null,
+			later,
+			"checkpoint-recovery",
+		);
+		const replay = await host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(read.request),
+			read.verification,
+		);
+		expect(replay.events).toContainEqual(
+			expect.objectContaining({ cursor: "fake-cursor-1" }),
+		);
+		const last = replay.events.at(-1);
+		if (!last) throw new Error("Missing restored event cursor");
+		const ack = await event(
+			transport.businessRequest,
+			accepted.hostSessionRef,
+			last.cursor,
+			null,
+			later,
+			"checkpoint-recovery",
+		);
+		await expect(
+			host.acknowledgeEventsV4(
+				RuntimeEventAckRequestV4Schema.parse(ack.request),
+				ack.verification,
+			),
+		).resolves.toMatchObject({ confirmedCursor: last.cursor });
+	}
 	if (authority === "stop" || authority === "authorization_revoked") {
 		const business = signV3Fixture(
 			{ ...statusBody, requestId: "recover-after-latch" },

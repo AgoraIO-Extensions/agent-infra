@@ -4,12 +4,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { registeredSessionPodToken } from "@agent-infra/agent-runtime";
+import {
+	createRuntimeExecutionGrantVerifierV2,
+	registeredSessionPodToken,
+} from "@agent-infra/agent-runtime";
 import {
 	canonicalWorkspaceCheckpointChainV1,
 	WorkspaceCheckpointRestoreV1Schema,
+	workspaceCheckpointHostControlPathV1,
 } from "@agent-infra/contracts/files";
 import {
+	RuntimeEventReplayResponseV4Schema,
+	RuntimeExecutionGrantV2Schema,
 	RuntimeModelConfigurationV4Schema,
 	RuntimeStatusResponseV3Schema,
 	RuntimeSubmitTurnTransportV4Schema,
@@ -17,6 +23,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import {
 	type ConversationDispatchStorePortV1,
+	type ConversationNormalizedEventV1,
 	sessionSandboxFileExchangeTokenV1,
 } from "@agent-infra/platform-core";
 import {
@@ -46,7 +53,7 @@ import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxRuntimeInputFixture,
 } from "./test-support/session-sandbox-v4.js";
-import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.js";
+import { confirmWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-control.js";
 
 const execFile = promisify(execFileCallback);
 const fixtureName = "platform-api";
@@ -272,8 +279,69 @@ async function forward(kubeArgs: string[], pod: string, port: number) {
 	}
 }
 
+async function startModelProxy(
+	kubeArgs: string[],
+	script: string,
+	origin: string,
+) {
+	// Inject only the model fixture process. Keep the Pod spec observed by the
+	// Worker identical to its production allocation.
+	const proxy = spawn(
+		"kubectl",
+		[
+			...kubeArgs,
+			"exec",
+			"-i",
+			`pod/${name}`,
+			"-c",
+			"pi-paseo",
+			"--",
+			"/usr/local/bin/node",
+			"--input-type=module",
+			"-",
+			"model-proxy",
+			origin,
+			keySentinel,
+		],
+		{ stdio: ["pipe", "pipe", "ignore"] },
+	);
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const timeout = setTimeout(
+				() => reject(new Error("Model proxy did not start")),
+				15_000,
+			);
+			timeout.unref();
+			proxy.once("error", reject);
+			proxy.once("exit", () => reject(new Error("Model proxy exited")));
+			proxy.stdin.once("error", reject);
+			let output = "";
+			proxy.stdout.on("data", (data) => {
+				output += String(data);
+				if (output.includes("MODEL_PROXY_READY\n")) {
+					clearTimeout(timeout);
+					resolve();
+				}
+			});
+			proxy.stdin.end(script);
+		});
+		return proxy;
+	} catch (error) {
+		proxy.kill();
+		throw error;
+	}
+}
+
 function recoveryStore(h: ReturnType<typeof runtimeV4Harness>) {
 	const errorCodes: string[] = [];
+	const persistedEvents: ConversationNormalizedEventV1[] = [];
+	function persistExecutionStatus(
+		executionStatus: typeof h.claim.executionStatus | undefined,
+	) {
+		if (executionStatus === undefined) return;
+		Object.assign(h.claim, { executionStatus });
+		Object.assign(h.state, { executionStatus });
+	}
 	const store: ConversationDispatchStorePortV1 = {
 		async claim() {
 			return { outcome: "claimed", claim: { ...h.claim } };
@@ -291,19 +359,18 @@ function recoveryStore(h: ReturnType<typeof runtimeV4Harness>) {
 			throw new Error("Delivered Pi Turn cannot be rearmed");
 		},
 		async recordRuntimeResponse({ hostSessionRef, transition }) {
-			Object.assign(h.claim, { hostSessionRef }, transition);
-			Object.assign(h.state, { hostSessionRef }, transition);
+			Object.assign(h.claim, { hostSessionRef });
+			Object.assign(h.state, { hostSessionRef });
+			persistExecutionStatus(transition.executionStatus);
 			return true;
 		},
 		async finish({ transition, errorCode }) {
-			Object.assign(h.claim, transition);
-			Object.assign(h.state, transition);
+			persistExecutionStatus(transition.executionStatus);
 			if (errorCode) errorCodes.push(errorCode);
 			return true;
 		},
 		async retry({ transition, errorCode }) {
-			Object.assign(h.claim, transition);
-			Object.assign(h.state, transition);
+			persistExecutionStatus(transition.executionStatus);
 			errorCodes.push(errorCode);
 			return true;
 		},
@@ -314,8 +381,24 @@ function recoveryStore(h: ReturnType<typeof runtimeV4Harness>) {
 			authorization: h.runtime.authorization,
 			runtimeHost: h.runtime.runtimeHost,
 			events: {
-				async persist() {
-					throw new Error("No event commit during binding-only recovery");
+				async persist(command) {
+					persistedEvents.push(command.event);
+					Object.assign(h.claim, { runtimeCursor: command.runtimeCursor });
+					Object.assign(h.state, { runtimeCursor: command.runtimeCursor });
+					persistExecutionStatus(command.transition?.executionStatus);
+					return {
+						outcome: "accepted",
+						event: {
+							schemaVersion: 1,
+							eventId: command.adapterEventKey,
+							conversationId: command.conversationId,
+							executionId: command.executionId,
+							sequence: persistedEvents.length,
+							conversationCursor: persistedEvents.length,
+							occurredAt: command.occurredAt,
+							event: command.event,
+						},
+					};
 				},
 			},
 		},
@@ -323,6 +406,7 @@ function recoveryStore(h: ReturnType<typeof runtimeV4Harness>) {
 	);
 	return {
 		errorCodes,
+		persistedEvents,
 		dispatch: () => {
 			h.setNow(Date.now());
 			return dispatch.dispatch({
@@ -333,6 +417,105 @@ function recoveryStore(h: ReturnType<typeof runtimeV4Harness>) {
 		},
 	};
 }
+
+it("reclaims a delivered Pi Turn after its checkpoint evidence is missing", async () => {
+	const h = runtimeV4Harness();
+	try {
+		Object.assign(h.claim, { executionStatus: "unknown" });
+		Object.assign(h.state, {
+			executionStatus: "unknown",
+			requiredCheckpointSequence: 2,
+		});
+		h.fetcher.mockResolvedValueOnce(
+			Response.json({
+				schemaVersion: 3,
+				hostSessionRef: h.state.hostSessionRef,
+				executionId: h.claim.executionId,
+				outcome: "evidence_missing",
+				restoredCheckpointSequence: 1,
+			}),
+		);
+		const recovery = recoveryStore(h);
+		expect(await recovery.dispatch()).toMatchObject({ outcome: "unknown" });
+		Object.assign(h.claim, { recoveryElapsedMs: 300_000 });
+		expect(await recovery.dispatch()).toMatchObject({ outcome: "rejected" });
+		expect(recovery.errorCodes).toEqual([
+			"RUNTIME_CHECKPOINT_EVIDENCE_MISSING",
+			"RUNTIME_RECOVERY_TIMEOUT",
+		]);
+		expect(h.fetcher).toHaveBeenCalledTimes(1);
+	} finally {
+		h.runtime.close();
+	}
+});
+
+it("drains a confirmed Pi Turn using the terminal recovery authority", async () => {
+	const h = runtimeV4Harness();
+	const verify = createRuntimeExecutionGrantVerifierV2(
+		new Map([[signing.keyId, signingKeys.publicKey]]),
+	);
+	const commands: string[] = [];
+	try {
+		Object.assign(h.claim, { executionStatus: "unknown" });
+		Object.assign(h.state, {
+			executionStatus: "unknown",
+			requiredCheckpointSequence: 1,
+		});
+		h.fetcher.mockImplementation(async (url, init) => {
+			const path = new URL(String(url)).pathname;
+			const body = JSON.parse(String(init?.body));
+			const { claims } = verify(
+				RuntimeExecutionGrantV2Schema.parse(body.grant),
+			);
+			if (path.endsWith("/status"))
+				return Response.json({
+					schemaVersion: 3,
+					hostSessionRef: h.state.hostSessionRef,
+					executionId: h.claim.executionId,
+					outcome: "found",
+					status: "completed",
+				});
+			expect(claims).toMatchObject({
+				purpose: "control",
+				reason: "recovery",
+				controlRecordId: "control-recovery",
+			});
+			expect(h.state.executionStatus).toBe("completed");
+			commands.push(...claims.allowedCommands);
+			if (path.endsWith("/events/read"))
+				return Response.json({
+					schemaVersion: 4,
+					hostSessionRef: h.state.hostSessionRef,
+					executionId: h.claim.executionId,
+					events: [
+						{
+							schemaVersion: 1,
+							adapterEventKey: "terminal-event",
+							cursor: "terminal-cursor",
+							executionId: h.claim.executionId,
+							occurredAt: new Date().toISOString(),
+							type: "completed",
+							payload: { status: "completed" },
+						},
+					],
+				});
+			expect(path).toMatch(/\/events\/ack$/);
+			return Response.json({
+				schemaVersion: 4,
+				executionId: h.claim.executionId,
+				confirmedCursor: body.confirmedCursor,
+			});
+		});
+		const archive = recoveryStore(h);
+		expect(await archive.dispatch()).toMatchObject({ outcome: "accepted" });
+		expect(archive.persistedEvents).toEqual([
+			{ type: "execution.status", status: "completed" },
+		]);
+		expect(commands).toEqual(["events.persist", "events.ack"]);
+	} finally {
+		h.runtime.close();
+	}
+});
 
 it
 	.skipIf(process.env.WORKLOAD_KIND_SESSION_TEST !== "1")
@@ -381,6 +564,7 @@ it
 			| (Awaited<ReturnType<typeof forward>> & { podUid: string })
 			| undefined;
 		let fixtureForward: Awaited<ReturnType<typeof forward>> | undefined;
+		let modelProxy: Awaited<ReturnType<typeof startModelProxy>> | undefined;
 		await execFile("kubectl", [...baseArgs, "create", "namespace", namespace]);
 		try {
 			const script = await readFile(
@@ -445,30 +629,7 @@ it
 					restore: WorkspaceCheckpointRestoreV1Schema.parse(value.restore),
 				};
 			};
-			const adapter = createSessionSandboxWorkloadAdapterV1({
-				client: {
-					...client,
-					create: (object) => {
-						if (object.kind === "Pod" && object.metadata?.name === name) {
-							const pod = object as V1Pod;
-							assert(pod.spec?.volumes);
-							pod.spec.volumes.push(fixtureVolume);
-							pod.spec.containers.push({
-								name: "fixture-model-proxy",
-								image: fixtureImage,
-								command: ["node", entrypoint],
-								args: ["model-proxy", origin, keySentinel],
-								volumeMounts: [fixtureMount],
-								resources: {
-									requests: { cpu: "25m", memory: "32Mi" },
-									limits: { cpu: "100m", memory: "128Mi" },
-								},
-							});
-						}
-						return client.create(object);
-					},
-				},
-			});
+			const adapter = createSessionSandboxWorkloadAdapterV1({ client });
 			async function startPod(next: SessionSandboxAllocationV1) {
 				await adapter.apply(next);
 				await kubectl(
@@ -478,21 +639,76 @@ it
 					"--timeout=100s",
 				);
 				const pod = await client.read<V1Pod>("Pod", name);
-				assert(pod?.metadata?.uid);
+				const podUid = pod?.metadata?.uid;
+				assert(podUid);
 				runtimeForward = {
 					...(await forward(kubeArgs, name, 8080)),
-					podUid: pod.metadata.uid,
+					podUid,
 				};
 				const health = await fetch(`${runtimeForward.address}/healthz`);
 				expect(health.ok).toBe(true);
-				return pod;
+				const hostAddress = runtimeForward.address;
+				const controlOrigin = `http://${next.serviceName}.${next.namespace}.svc:${next.containerPort}`;
+				const observation = await until(
+					() =>
+						adapter.observe(next, [], "business", (proof) =>
+							confirmWorkspaceCheckpointRestoreV1({
+								allocation: next,
+								claim: {
+									itemId: "prepare",
+									leaseOwner: "instance",
+									deliveryFence: 1,
+								},
+								intentId:
+									next.checkpoint?.restore?.operationId ?? restoreOperation,
+								proof,
+								signing,
+								client,
+								getLeaseExpiry: async () => Date.now() + 20_000,
+								signal: AbortSignal.timeout(20_000),
+								fetch: (url, init) => {
+									expect(String(url)).toBe(
+										`${controlOrigin}${workspaceCheckpointHostControlPathV1}`,
+									);
+									return fetch(
+										`${hostAddress}${workspaceCheckpointHostControlPathV1}`,
+										init,
+									);
+								},
+							}),
+						),
+					(value) => value.status === "ready",
+				);
+				modelProxy = await startModelProxy(kubeArgs, script, origin);
+				return { podUid, observation };
 			}
 			const original = await startPod(allocation);
+			const workspaceFile = `/workspace/pi-paseo-workspaces/${scope.sandboxId}/workspace/round-one.txt`;
+			const workspaceContent = "Pi checkpoint workspace before Pod loss";
+			const workspaceCommand = (script: string, ...args: string[]) =>
+				kubectl(
+					"exec",
+					`pod/${name}`,
+					"-c",
+					"runtime",
+					"--",
+					"/usr/local/bin/node",
+					"-e",
+					script,
+					...args,
+				);
+			await workspaceCommand(
+				'const fs = require("node:fs"); const file = process.argv[1]; fs.mkdirSync(require("node:path").dirname(file), {recursive:true}); fs.writeFileSync(file, process.argv[2], {flag:"wx"});',
+				workspaceFile,
+				workspaceContent,
+			);
 			let submitted = 0;
 			let loseTerminalReply = false;
 			let terminalReplyDropped = false;
 			function execution(sequence: number, hostSessionRef: string | null) {
 				const h = runtimeV4Harness();
+				let terminalEventRead = false;
+				let acknowledged = false;
 				harnesses.push(h);
 				const executionId = sequence === 1 ? "execution" : "execution-next";
 				const turnId = sequence === 1 ? "turn" : "turn-next";
@@ -545,6 +761,15 @@ it
 						});
 					}
 					const response = await fetch(url, init);
+					if (response.ok && path.endsWith("/events/read")) {
+						const body = RuntimeEventReplayResponseV4Schema.parse(
+							await response.clone().json(),
+						);
+						terminalEventRead ||= body.events.some(
+							(event) => event.type === "completed",
+						);
+					}
+					if (response.ok && path.endsWith("/events/ack")) acknowledged = true;
 					if (loseTerminalReply && path.endsWith("/status") && response.ok) {
 						const status = RuntimeStatusResponseV3Schema.parse(
 							await response.clone().json(),
@@ -593,7 +818,14 @@ it
 					assert(current);
 					h.setAccepted({ ...current, trustedHostSessionRef: ref });
 				}
-				return { h, submit, read, accept, authorize };
+				return {
+					h,
+					submit,
+					read,
+					accept,
+					terminalEventRead: () => terminalEventRead,
+					acknowledged: () => acknowledged,
+				};
 			}
 			const first = execution(1, null);
 			const accepted = await first.submit();
@@ -636,7 +868,7 @@ it
 			expect(checkpointData.restore.sequence).toBe(1);
 			const requiredSequence = boundary === "midturn" ? 2 : 1;
 			expect(lost.h.state.requiredCheckpointSequence).toBe(requiredSequence);
-			const originalUid = original.metadata?.uid;
+			const originalUid = original.podUid;
 			const current = await client.read<V1Pod>("Pod", name);
 			assert(current && current.metadata?.uid === originalUid);
 			await client.delete(current);
@@ -646,6 +878,8 @@ it
 			);
 			runtimeForward?.close();
 			runtimeForward = undefined;
+			modelProxy?.kill();
+			modelProxy = undefined;
 			const restore = {
 				operationId: restoreOperation,
 				sequence: checkpointData.restore.sequence,
@@ -657,13 +891,20 @@ it
 				...allocation,
 				checkpoint: { ...checkpoint, restore },
 			});
-			expect(replacement.metadata?.uid).not.toBe(originalUid);
-			expect(
-				observeWorkspaceCheckpointRestoreV1(replacement, restore),
-			).toMatchObject({
-				status: "complete",
-				proof: { sequence: 1, podUid: replacement.metadata?.uid },
+			expect(replacement.podUid).not.toBe(originalUid);
+			expect(replacement.observation).toMatchObject({
+				status: "ready",
+				workspaceCheckpointRestore: {
+					sequence: 1,
+					podUid: replacement.podUid,
+					chainSha256: restore.chainSha256,
+				},
 			});
+			const restoredFile = await workspaceCommand(
+				'process.stdout.write(require("node:fs").readFileSync(process.argv[1]));',
+				workspaceFile,
+			);
+			expect(restoredFile.stdout).toBe(workspaceContent);
 			const recovery = recoveryStore(lost.h);
 			let recoveredOutcome: string;
 			if (boundary === "midturn") {
@@ -694,25 +935,22 @@ it
 				status: "completed",
 				hostSessionRef: accepted.hostSessionRef,
 			});
-			const resultEvents = [];
 			assert(first.h.state.hostSessionRef);
-			for await (const event of first.h.runtime.runtimeHost.events(
-				{
-					...first.h.events(await first.authorize()),
-					hostSessionRef: first.h.state.hostSessionRef,
-				},
-				AbortSignal.timeout(15_000),
-			)) {
-				resultEvents.push(event);
-				if (event.type === "completed") break;
-			}
-			expect(resultEvents.some((event) => event.type === "completed")).toBe(
-				true,
-			);
+			// Core commits the proven terminal status, then the Worker signs the
+			// archive read and ACK under the persisted recovery control.
+			const archive = recoveryStore(first.h);
+			expect(await archive.dispatch()).toMatchObject({ outcome: "accepted" });
+			expect(archive.errorCodes).toEqual([]);
+			expect(first.terminalEventRead()).toBe(true);
+			expect(first.acknowledged()).toBe(true);
+			expect(archive.persistedEvents).toContainEqual({
+				type: "execution.status",
+				status: "completed",
+			});
 			expect(
-				resultEvents
-					.filter((event) => event.type === "text")
-					.map((event) => event.payload.delta)
+				archive.persistedEvents
+					.filter((event) => event.type === "text.delta")
+					.map((event) => event.text)
 					.join(""),
 			).toContain("Pi checkpoint answer 1");
 			const final = await stats();
@@ -726,13 +964,22 @@ it
 						hostDigest,
 						initImage,
 						originalUid,
-						replacementUid: replacement.metadata?.uid,
+						replacementUid: replacement.podUid,
 						restoredSequence: restore.sequence,
+						confirmedHostRestore:
+							replacement.observation.workspaceCheckpointRestore,
+						restoredWorkspaceFileSha256: createHash("sha256")
+							.update(restoredFile.stdout)
+							.digest("hex"),
 						requiredSequence,
 						recoveredOutcome,
 						terminalReplyDropped,
 						modelRequests: final.modelRequests,
 						turnSubmissions: submitted,
+						archivedEvents: archive.persistedEvents.length,
+						archivedExecutionStatus: first.h.state.executionStatus,
+						terminalEventRead: first.terminalEventRead(),
+						eventsAcknowledged: first.acknowledged(),
 						recoveryErrors: recovery.errorCodes,
 					},
 					null,
@@ -741,6 +988,7 @@ it
 			);
 		} finally {
 			for (const h of harnesses) h.runtime.close();
+			modelProxy?.kill();
 			runtimeForward?.close();
 			fixtureForward?.close();
 			await kubectl("delete", "namespace", namespace, "--wait=true");
