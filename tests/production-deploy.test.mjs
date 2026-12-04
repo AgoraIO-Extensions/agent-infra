@@ -50,6 +50,9 @@ const otherSha = "b".repeat(40);
 const sourceSha = "c".repeat(40);
 const executorSha = "d".repeat(40);
 const executorTree = "e".repeat(40);
+const executorChart = fileURLToPath(
+	new URL("../deploy/ack/chart", import.meta.url),
+);
 
 test("inputs accept only known commands, a full main commit and a rollback revision", () => {
 	assert.deepEqual(parseInputs({ DEPLOY_COMMAND: "status" }), {
@@ -542,6 +545,7 @@ if [[ "$2" == gate || "$2" == rollback || "$2" == deploy ]]; then
   node -e 'const fs=require("node:fs"),e=process.env;
     const receipt=p=>p && {bytes:fs.readFileSync(p,"utf8"),mode:fs.statSync(p).mode & 0o777,path:p};
     fs.appendFileSync(process.argv[1], JSON.stringify({command:process.argv[2],tree:e.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE,
+      chartDir:e.AGENT_INFRA_CHART_DIR,releaseFile:e.AGENT_INFRA_RELEASE_FILE,
       publicationWorkerValues:receipt(e.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE),
       workspace:e.GITHUB_WORKSPACE,revisions:receipt(e.AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS),evidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE),
       rollbackEvidence:receipt(e.AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE),enforcerConfig:receipt(e.AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE)})+"\\n");' ${JSON.stringify(join(root, "network-inputs"))} "$2"
@@ -1748,6 +1752,8 @@ test("the production deploy and rollback use the protected executor tree and pri
 					AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE: "/untrusted",
 					AGENT_INFRA_NETWORKPOLICY_RELEASE_REVISIONS: "/untrusted",
 					AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: "/untrusted",
+					AGENT_INFRA_CHART_DIR: "/untrusted",
+					AGENT_INFRA_RELEASE_FILE: "/untrusted",
 				}),
 				0,
 				h.receipt().error,
@@ -1757,6 +1763,14 @@ test("the production deploy and rollback use the protected executor tree and pri
 					...h.output().matchAll(/^release_identity=([a-f0-9]{64})$/gmu),
 				].at(-1)?.[1];
 			const input = h.networkInputs().at(-1);
+			// #5096: deploy.sh requires the executor chart for deploy and rollback publication checks.
+			assert.equal(input.chartDir, executorChart, `${command} ${phase}`);
+			if (command === "rollback") assert.equal(input.releaseFile, undefined);
+			else
+				assert.ok(
+					input.releaseFile && input.releaseFile !== "/untrusted",
+					input.releaseFile,
+				);
 			assert.equal(input.tree, executorTree);
 			assert.equal(input.workspace, h.env().GITHUB_WORKSPACE);
 			assert.deepEqual(JSON.parse(input.revisions.bytes), {
