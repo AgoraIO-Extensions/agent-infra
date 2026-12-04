@@ -274,6 +274,86 @@ it.each([true, false])(
 	},
 );
 
+it("preserves a queued original result when its stream closes before the wait deadline", async () => {
+	const f = fixture();
+	let now = Date.parse("2030-01-01T00:05:00Z");
+	const useCase = createWecomDeliveryV1({
+		...f,
+		answerReferences,
+		now: () => new Date(now),
+	});
+	Object.assign(f.sender, { resolveActiveCapability: async () => true });
+	const waiting = {
+		...claim,
+		nativeStream: true as const,
+		executionStatus: "waiting",
+		executionId: "original-execution",
+		answerReady: false,
+		queue: { failureCode: null },
+		replyExpiresAt: "2030-01-01T00:05:30Z",
+	};
+	const completed = {
+		...waiting,
+		fence: waiting.fence + 1,
+		executionStatus: "completed",
+		answerReady: true,
+		streamClosed: true,
+	};
+	f.store.claim.mockResolvedValueOnce(waiting).mockResolvedValueOnce(completed);
+	await useCase.dispatch();
+	now += 90_000; // The original task can still start and finish before the 10 minute wait bound.
+	await useCase.dispatch();
+	expect(
+		f.store.prepare.mock.calls.map(([receipt, , , intent]) => [
+			receipt.executionId,
+			intent,
+		]),
+	).toEqual([
+		["original-execution", "window_notice"],
+		["original-execution", "active"],
+	]);
+	expect(
+		f.sender.send.mock.calls.map(([input]) => [
+			input.activeChannelRevision,
+			input.text,
+		]),
+	).toEqual([
+		[
+			undefined,
+			"当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果",
+		],
+		[claim.channelRevision, "final reply"],
+	]);
+});
+
+it("defers a closed result when its transport disappears during capability lookup", async () => {
+	const f = fixture();
+	const original = {
+		...claim,
+		nativeStream: true as const,
+		streamClosed: true,
+	};
+	const recovered = { ...original, fence: original.fence + 1 };
+	f.store.claim
+		.mockResolvedValueOnce(original)
+		.mockResolvedValueOnce(recovered);
+	const resolve = vi.fn(async () => true as boolean | "unavailable");
+	resolve.mockResolvedValueOnce("unavailable");
+	Object.assign(f.sender, { resolveActiveCapability: resolve });
+	await f.useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledWith(original, expect.any(Number));
+	expect(f.store.finish).not.toHaveBeenCalled();
+	expect(f.sender.send).not.toHaveBeenCalled();
+	await f.useCase.dispatch();
+	expect(f.sender.send).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({
+			replyHandle: original.replyHandle,
+			activeChannelRevision: original.channelRevision,
+		}),
+	);
+	expect(f.store.finish).toHaveBeenCalledExactlyOnceWith(recovered, "sent");
+});
+
 it("records a window notice independently of the later active business answer", async () => {
 	const f = fixture();
 	Object.assign(f.sender, { resolveActiveCapability: async () => true });
@@ -1857,9 +1937,10 @@ it.each([
 		{
 			executionStatus: "waiting",
 			answerReady: false,
+			textDeltas: [],
 			queue: { failureCode: null },
 		},
-		wecomQueueTimeoutTextV1,
+		wecomReplyTimeoutTextV1,
 	],
 	[
 		"timed out in the queue",

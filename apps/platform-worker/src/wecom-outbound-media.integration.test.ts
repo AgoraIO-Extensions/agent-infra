@@ -1352,11 +1352,28 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 		publicKeyEncoding: { format: "pem", type: "spki" },
 		privateKeyEncoding: { format: "pem", type: "pkcs8" },
 	});
+	let disconnectBeforeActive = false;
 	const worker = () =>
 		createPlatformWecomWorkerV1({
 			confirmSavedPersonalRelayKey: async () => true,
 			...db,
-			identity,
+			identity: {
+				...identity,
+				async resolveSender(scope) {
+					if (disconnectBeforeActive && scope.senderId === senderId) {
+						const [attempt] = await sql`select 1 from platform.wecom_receipts
+							where connection_bot_id=${binding.botId} and delivery_status='sending' and final_route='active'`;
+						if (attempt) {
+							disconnectBeforeActive = false;
+							provider.connections.get(binding.botId)?.at(-1)?.terminate();
+							await expect
+								.poll(async () => (await claims())[0]?.status)
+								.toBe("disconnected");
+						}
+					}
+					return identity.resolveSender(scope);
+				},
+			},
 			userDirectory,
 			observe: () => {},
 			media: { storage },
@@ -1453,6 +1470,23 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 	await sql`update platform.wecom_receipts set
 		stream_started_at=now()-interval '331 seconds', lease_until=now()-interval '1 second'
 		where id=${receipt.id}`;
+	disconnectBeforeActive = true;
+	await current.dispatch();
+	expect(disconnectBeforeActive).toBe(false);
+	expect(active).toEqual([]);
+	expect(await receipts()).toMatchObject([
+		{
+			id: receipt.id,
+			execution_id: receipt.execution_id,
+			delivery_status: "claimed",
+			final_route: null,
+		},
+	]);
+	expect(await receiptMedia(receipt.id)).toEqual([]);
+	await expect
+		.poll(async () => (await claims())[0]?.status, { timeout: 8_000 })
+		.toBe("connected");
+	await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
 	const dispatch = current.dispatch();
 	await expect
 		.poll(() => active.map((frame) => frame.type))

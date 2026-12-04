@@ -1109,6 +1109,98 @@ it("closes with the acknowledged cumulative answer and a result location", async
 	});
 });
 
+it.each(["capability lookup", "waiting frame", "active submit"] as const)(
+	"keeps an unsubmitted original result across a disconnect at %s",
+	async (point) => {
+		const s = await setup({
+			readActiveResultEvidence: async (target) => ({
+				...target,
+				status: "available",
+				evidenceReference: "fixture-record",
+				verifiedAt: "2020-01-01",
+				validUntil: "2099-01-01",
+				maxBytes: 1024,
+				perMinute: 30,
+				perHour: 1000,
+			}),
+		});
+		await s.authenticate();
+		s.push({ chattype: "single" });
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const original = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "original answer",
+		};
+		const active = {
+			...original,
+			activeChannelRevision: "c1",
+			revalidate: async () => true,
+		};
+		const capability = {
+			...original,
+			channelRevision: "c1",
+			kind: "text" as const,
+		};
+		const frames = provider(s.socket);
+		const reconnected = once(s.server, "connection");
+		const disconnect = async () => {
+			s.socket.terminate();
+			await expect.poll(() => s.states.at(-1)).toBe("disconnected");
+		};
+		if (point === "capability lookup") {
+			await disconnect();
+			expect(await s.adapter.sender.resolveActiveCapability(capability)).toBe(
+				"unavailable",
+			);
+		} else if (point === "waiting frame") {
+			expect(
+				await s.adapter.sender.send({
+					...original,
+					streamExpiresAt: message.replyExpiresAt,
+					authorizeNativeFrame: async () => {
+						await disconnect();
+						return "allowed";
+					},
+				}),
+			).toBe("retry_unsubmitted");
+		} else {
+			expect(
+				await s.adapter.sender.send({
+					...active,
+					revalidate: async () => {
+						await disconnect();
+						return true;
+					},
+				}),
+			).toBe("retry_unsubmitted");
+		}
+		expect(frames).toHaveLength(0);
+		const [next] = (await reconnected) as [WebSocket];
+		const [auth] = await once(next, "message");
+		const nextFrames = provider(next);
+		next.send(
+			JSON.stringify({
+				headers: JSON.parse(auth.toString()).headers,
+				errcode: 0,
+			}),
+		);
+		await expect
+			.poll(() => s.states.filter((status) => status === "connected").length)
+			.toBe(2);
+		expect(await s.adapter.sender.resolveActiveCapability(capability)).toBe(
+			true,
+		);
+		expect(await s.adapter.sender.send(active)).toBe("sent");
+		expect(nextFrames.map((frame) => frame.body.markdown)).toEqual([
+			{ content: "original answer" },
+		]);
+	},
+	15_000,
+);
+
 it("does not submit the reserved waiting frame after the local lease has expired", async () => {
 	let leaseCurrent = true;
 	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
@@ -1698,6 +1790,59 @@ function mediaInput(
 	};
 }
 
+it.each([
+	[330_000, "sent"],
+	[540_000, "failed"],
+] as const)(
+	"uses the provider window for passive media after text ACK, at %d ms",
+	async (fileReadyAt, outcome) => {
+		const start = Date.parse("2026-01-01");
+		let now = start;
+		const s = await setup({ now: () => new Date(now) });
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const frames = provider(s.socket);
+		expect(
+			await s.adapter.acknowledge({
+				scope: message,
+				replyHandle: message.replyHandle,
+				text: "<think></think>",
+			}),
+		).toBe("sent");
+		now = start + 329_999;
+		expect(
+			await s.adapter.sender.send({
+				scope: message,
+				replyHandle: message.replyHandle,
+				text: "report.pdf",
+			}),
+		).toBe("sent");
+		const bytes = fileBytes(64);
+		expect(
+			await s.adapter.sender.sendMedia(
+				mediaInput(
+					message,
+					{ kind: "file", name: "report.pdf", bytes },
+					{
+						read: async () => {
+							now = start + fileReadyAt;
+							return bytes;
+						},
+					},
+				),
+			),
+		).toBe(outcome);
+		expect(
+			frames.filter((frame) => frame.body.msgtype === "file"),
+		).toHaveLength(outcome === "sent" ? 1 : 0);
+		expect(
+			frames.filter((frame) => frame.cmd === "aibot_upload_media_init"),
+		).toHaveLength(outcome === "sent" ? 1 : 0);
+	},
+);
 it("AC-1: uploads in 512KB chunks and replies image, file and video after the text stream", async () => {
 	const s = await admitted();
 	const frames = provider(s.socket);

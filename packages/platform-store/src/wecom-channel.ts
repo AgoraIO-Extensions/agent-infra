@@ -309,11 +309,12 @@ function receiptSendCurrent(
 	sql: postgres.Sql | postgres.TransactionSql,
 	holderId: string | null,
 	claim: WecomDeliveryClaimV1,
+	media = false,
 ) {
 	return sql`r.id=${claim.receiptId} and r.fence=${claim.fence}
       and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
       and r.delivery_status='sending' and r.lease_until>clock_timestamp()
-      and (r.final_route='active' or ${wecomStreamDeadline(sql)}>clock_timestamp())
+      and (r.final_route='active' or ${media ? sql`(r.final_route='passive' and r.expires_at>clock_timestamp())` : sql`${wecomStreamDeadline(sql)}>clock_timestamp()`})
       and ${receiptConnectionCurrent(sql, holderId)}
       and platform.personal_runtime_reply_allowed(r.execution_id,r.actor_id,r.scope->>'conversationType')
       and ${wecomContentOpen(sql)}
@@ -323,8 +324,10 @@ function receiptSendCurrent(
         and c.configuration->>'channelRevision'=r.channel_revision)`;
 }
 /** Applies only when the sender has confirmed the business final was never submitted. */
-function unsubmittedPassiveReceipt(sql: postgres.ISql) {
-	return sql`r.final_route='passive' and r.delivery_status='sending' and r.stream_status='open'
+function unsubmittedReceipt(sql: postgres.ISql, allowActive = false) {
+	return sql`((r.final_route='passive' and r.stream_status='open')
+		or (${allowActive} and r.final_route='active' and r.stream_status<>'open'))
+		and r.delivery_status='sending'
 		and not exists (select 1 from platform.wecom_receipt_media m
 			where m.receipt_id=r.id and m.status<>'pending')`;
 }
@@ -1755,12 +1758,13 @@ export class PostgresWecomChannelV1
 			await this.#sql.begin(async (sql) => {
 				const [receipt] = await sql`
 					update platform.wecom_receipts r
-					set delivery_status='claimed',final_route=null,stream_status='open',
+					set delivery_status='claimed',final_route=null,
+						stream_status=case when r.stream_status='notice_sending' then 'open' else r.stream_status end,
 						lease_until=case when ${blockedByStreamAck} then greatest(${wecomStreamDeadline(sql)},now())
 							else now()+(${delayMs}::bigint*interval '1 millisecond') end, updated_at=now()
 					where r.id=${claim.receiptId} and r.fence=${claim.fence}
 						and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
-						and (${unsubmittedPassiveReceipt(sql)} or
+						and (${unsubmittedReceipt(sql, !blockedByStreamAck)} or
 							(not ${blockedByStreamAck} and r.delivery_status='sending'
 							and r.stream_status='notice_sending' and r.final_route is null))
 					returning r.id`;
@@ -1798,7 +1802,7 @@ export class PostgresWecomChannelV1
 			set delivery_status='pending',final_route=null,lease_until=null,updated_at=clock_timestamp()
 			where r.id=${claim.receiptId} and r.execution_id=${claim.executionId}
 				and r.fence=${claim.fence} and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
-				and ${unsubmitted ? unsubmittedPassiveReceipt(sql) : sql`r.delivery_status='claimed' and r.stream_status='open'`}
+				and ${unsubmitted ? unsubmittedReceipt(sql) : sql`r.delivery_status='claimed' and r.stream_status='open'`}
 			returning r.id`;
 		if (released && unsubmitted)
 			await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
@@ -1825,7 +1829,7 @@ export class PostgresWecomChannelV1
     select 1 from platform.agents a join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
     where a.id=r.scope->>'agentId' and a.authorization_revision=r.authorization_revision and c.configuration->>'channelRevision'=${claim.channelRevision} and r.channel_revision=${claim.channelRevision}
    ) as current from platform.wecom_receipts r where r.id=${claim.receiptId} and r.fence=${claim.fence} and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
-     and ${unsubmitted ? unsubmittedPassiveReceipt(sql) : sql`r.delivery_status='claimed'`}
+     and ${unsubmitted ? unsubmittedReceipt(sql) : sql`r.delivery_status='claimed'`}
      and ${wecomContentOpen(sql)} and r.lease_until>now() and r.stream_status='open' and ${wecomStreamDeadline(sql)}>now() and (r.connection_bot_id is null or exists (select 1 from platform.wecom_connections w where w.bot_id=r.connection_bot_id and w.fence=r.connection_fence and w.holder_id=${this.#connectionHolderId} and w.lease_until>clock_timestamp())) for update of r`;
 			if (!row) return "stale";
 			if (!row.current) return "changed";
@@ -1933,16 +1937,22 @@ export class PostgresWecomChannelV1
 	}
 	async maySendContent(
 		claim: WecomDeliveryClaimV1,
-		reserveWaitingFrame?: true,
+		purpose?: true | "media",
 	): Promise<boolean> {
 		const sql = this.#sql;
-		const eligible = receiptSendCurrent(sql, this.#connectionHolderId, claim);
-		const [row] = reserveWaitingFrame
-			? await sql`update platform.wecom_receipts r
+		const eligible = receiptSendCurrent(
+			sql,
+			this.#connectionHolderId,
+			claim,
+			purpose === "media",
+		);
+		const [row] =
+			purpose === true
+				? await sql`update platform.wecom_receipts r
 				set stream_frame_seq=r.stream_frame_seq+1,stream_started_at=${wecomStreamStart(sql)}
 				where r.final_route='passive' and r.connection_bot_id is not null and ${eligible}
 				returning id`
-			: await sql`select id from platform.wecom_receipts r where ${eligible}`;
+				: await sql`select id from platform.wecom_receipts r where ${eligible}`;
 		return Boolean(row);
 	}
 	async prepare(
@@ -2027,7 +2037,7 @@ export class PostgresWecomChannelV1
 		const starting = status === "sending";
 		return this.#sql.begin(async (sql) => {
 			const [receipt] = starting
-				? await sql`select id from platform.wecom_receipts r where ${receiptSendCurrent(sql, this.#connectionHolderId, claim)} and r.stream_status<>'notice_sending' for update`
+				? await sql`select id from platform.wecom_receipts r where ${receiptSendCurrent(sql, this.#connectionHolderId, claim, true)} and r.stream_status<>'notice_sending' for update`
 				: await sql`select id from platform.wecom_receipts where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='sending' for update`;
 			if (!receipt) return false;
 			const changed =

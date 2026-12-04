@@ -233,18 +233,20 @@ export function createPlatformWecomConnectionsV1(
 	};
 	const sender: WecomWebSocketSenderV1 = {
 		async resolveActiveCapability(input) {
-			const entry = await entryFor(input.scope);
+			const entry = await entryFor(input.scope).catch(() => undefined);
 			return (
-				(await entry?.connection.sender.resolveActiveCapability(input)) ?? false
+				entry?.connection.sender.resolveActiveCapability(input) ?? "unavailable"
 			);
 		},
 		async send(input) {
+			const managed =
+				input.streamExpiresAt !== undefined ||
+				input.activeChannelRevision !== undefined;
 			const entry = await entryFor(input.scope).catch((error: unknown) => {
-				if (!input.streamExpiresAt) throw error;
-				return null;
+				if (!managed) throw error;
+				return undefined;
 			});
-			if (entry === null) return "retry_unsubmitted";
-			if (!entry) return input.streamExpiresAt ? "retry_unsubmitted" : "failed";
+			if (!entry) return managed ? "retry_unsubmitted" : "failed";
 			return entry.connection.sender.send(input);
 		},
 		// #3377：进度帧只经本 Worker 持有当前租约的连接发送；每帧发送前另由 prepare 复核。

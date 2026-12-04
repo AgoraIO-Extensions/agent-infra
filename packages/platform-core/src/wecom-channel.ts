@@ -632,7 +632,7 @@ export function createWecomChannelV1(dependencies: {
 				...(connectionFence
 					? {
 							connectionFence,
-							...(!activeText
+							...(activeText !== true
 								? { limitQueueToReplyWindow: true as const }
 								: {}),
 						}
@@ -740,7 +740,7 @@ export function createWecomChannelV1(dependencies: {
 						traceId: eventKey,
 						...(attachments ? { attachments } : {}),
 						// 已验证可主动回原目标时，沿用业务排队自身的十分钟期限（§12.5）。
-						...(activeText
+						...(activeText === true
 							? {}
 							: {
 									queueDeadlineLimit: conversationQueueDeadlineLimitV1(
@@ -1022,7 +1022,7 @@ export interface WecomDeliveryStorePortV1 {
 	/** Recheck the owning receipt and rotation before each external send. */
 	maySendContent(
 		claim: WecomDeliveryClaimV1,
-		reserveWaitingFrame?: true,
+		purpose?: true | "media",
 	): Promise<boolean>;
 	claim(): Promise<WecomDeliveryClaimV1 | null>;
 	reserveBusyNotice?(
@@ -1080,12 +1080,13 @@ export interface WecomDeliveryStorePortV1 {
 	): Promise<"prepared" | "changed" | "stale">;
 }
 export interface WecomSendPortV1 {
+	/** Unavailable means the current transport cannot resolve the target capability yet. */
 	resolveActiveCapability?(input: {
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly channelRevision: string;
 		readonly kind: "text" | WecomOutboundMediaV1["kind"];
-	}): Promise<boolean>;
+	}): Promise<boolean | "unavailable">;
 	send(input: {
 		/** Set only for a durably selected active result. */
 		readonly activeChannelRevision?: string;
@@ -1243,20 +1244,15 @@ export function wecomQueueFullTextV1(queuedCount: number): string {
 		: "Agent 正忙，请稍后重试";
 }
 /**
- * 排队消息未开始即结束时的固定说明。会话不可用时附 `/new` 指引；仍在排队却已到回复时限的
- * 消息按排队超时处理（企微排队期限不晚于回复有效期结束前 30 秒）。
+ * 排队消息未开始即结束时的固定说明。回复窗口到期时，仍在排队的任务可以继续等到原期限。
  */
 function wecomQueueOutcomeTextV1(
 	claim: WecomDeliveryClaimV1,
 ): string | undefined {
 	if (!claim.queue || claim.acceptanceStatus !== "accepted") return undefined;
-	if (
-		(claim.executionStatus === "waiting" &&
-			(!claim.nativeStream || !claim.predecessorStop)) ||
-		claim.queue.failureCode === "TASK_WAIT_TIMEOUT"
-	)
-		return wecomQueueTimeoutTextV1;
 	switch (claim.queue.failureCode) {
+		case "TASK_WAIT_TIMEOUT":
+			return wecomQueueTimeoutTextV1;
 		case "CONVERSATION_UNAVAILABLE":
 			return wecomConversationUnavailableTextV1;
 		case "AGENT_UNAVAILABLE":
@@ -1513,6 +1509,14 @@ export function createWecomDeliveryV1(dependencies: {
 		} catch {
 			status = "unknown";
 		}
+		if (claim.nativeStream && status === "retry_unsubmitted") {
+			await dependencies.store.defer(
+				claim,
+				wecomRevalidationBackoffMsV1(claim.fence),
+				"unsubmitted",
+			);
+			return;
+		}
 		await dependencies.store.finish(
 			claim,
 			status === "not_sent"
@@ -1525,7 +1529,7 @@ export function createWecomDeliveryV1(dependencies: {
 					: status,
 		);
 	}
-	async function hasActiveResultRoute(claim: WecomDeliveryClaimV1) {
+	async function resolveActiveResultRoute(claim: WecomDeliveryClaimV1) {
 		return (
 			(await dependencies.sender
 				.resolveActiveCapability?.({
@@ -1534,9 +1538,10 @@ export function createWecomDeliveryV1(dependencies: {
 					replyHandle: claim.replyHandle,
 					kind: "text",
 				})
-				.catch(() => false)) === true
+				.catch(() => "unavailable" as const)) ?? false
 		);
 	}
+
 	async function retryRevalidation(
 		claim: WecomDeliveryClaimV1,
 		expiresAt: number,
@@ -1573,8 +1578,16 @@ export function createWecomDeliveryV1(dependencies: {
 				(closed ||
 					claim.answerReady === false ||
 					expiresAt - clock() <= wecomReplyTimeoutNoticeLeadMsV1);
-			const activeTarget =
-				needsCapability && (await hasActiveResultRoute(claim));
+			const capability =
+				needsCapability && (await resolveActiveResultRoute(claim));
+			const activeTarget = capability === true;
+			if (closed && capability === "unavailable") {
+				await dependencies.store.defer(
+					claim,
+					wecomRevalidationBackoffMsV1(claim.fence),
+				);
+				return true;
+			}
 			if (closed && !activeTarget) {
 				await dependencies.store.finish(claim, "expired");
 				return true;
@@ -1773,7 +1786,10 @@ export function createWecomDeliveryV1(dependencies: {
 				await retryRevalidation(
 					claim,
 					expiresAt,
-					() => (needsCapability ? activeTarget : hasActiveResultRoute(claim)),
+					async () =>
+						needsCapability
+							? activeTarget
+							: (await resolveActiveResultRoute(claim)) === true,
 					"unsubmitted",
 				);
 				return true;
@@ -1785,19 +1801,17 @@ export function createWecomDeliveryV1(dependencies: {
 				return true;
 			}
 			if (status === "retry_unsubmitted") {
+				const delay = wecomRevalidationBackoffMsV1(claim.fence);
 				await dependencies.store.defer(
 					claim,
-					Math.min(
-						wecomRevalidationBackoffMsV1(claim.fence),
-						Math.max(1, expiresAt - clock()),
-					),
+					active ? delay : Math.min(delay, Math.max(1, expiresAt - clock())),
 					"unsubmitted",
 				);
 				return true;
 			}
 			// 文本未明确受理时不发送媒体，ACK 丢失保持 unknown。
 			if (status === "sent" && media.length)
-				status = await deliverMedia(claim, media, revalidate, active);
+				status = await deliverMedia(claim, media, active);
 			await dependencies.store.finish(
 				claim,
 				status === "not_sent"
@@ -1921,9 +1935,11 @@ export function createWecomDeliveryV1(dependencies: {
 	async function deliverMedia(
 		claim: WecomDeliveryClaimV1,
 		media: readonly WecomOutboundMediaV1[],
-		revalidate: () => Promise<boolean>,
 		active: boolean,
 	): Promise<"sent" | "unknown"> {
+		const revalidate = async () =>
+			sameAuthority(claim, await authorizeClaim(claim)) &&
+			(await dependencies.store.maySendContent(claim, "media"));
 		const { conversationId, executionId } = claim;
 		const sendMedia = dependencies.sender.sendMedia;
 		if (!conversationId || !executionId || !sendMedia) return "unknown";

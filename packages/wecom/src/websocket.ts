@@ -591,11 +591,12 @@ export function createWecomWebSocketV1(options: {
 			clearTimeout(timer);
 		}
 	}
-	/** 揭开回复路由并核对它仍属于当前连接、绑定和会话，且未过期；有正文时同时核对正文。 */
+	const transportReady = () => authenticated && !closed;
+	/** 揭开回复路由并核对原绑定与会话。被动 stream 和媒体使用各自的截止。 */
 	async function currentRoute(
 		input: { readonly scope: WecomScopeV1; readonly replyHandle: string },
 		content?: string,
-		active = false,
+		mode: "stream" | "media" | "active" = "stream",
 	) {
 		const route = await options.revealReply(input.replyHandle);
 		const ws = route.websocket;
@@ -603,7 +604,7 @@ export function createWecomWebSocketV1(options: {
 			!authenticated ||
 			closed ||
 			!ws ||
-			(!active && ws.connectionId !== connectionId) ||
+			(mode !== "active" && ws.connectionId !== connectionId) ||
 			!text(ws.requestId) ||
 			!text(ws.streamId) ||
 			route.bindingReference !== config.bindingReference ||
@@ -612,10 +613,12 @@ export function createWecomWebSocketV1(options: {
 			route.scope.kind !== "wecom_bot" ||
 			wecomScopeKeyV1(route.scope) !== wecomScopeKeyV1(input.scope) ||
 			!Number.isFinite(Date.parse(route.expiresAt)) ||
-			(!active &&
+			(mode !== "active" &&
 				Math.min(
 					Date.parse(route.expiresAt),
-					streams.get(ws.requestId)?.expiresAt ?? Number.POSITIVE_INFINITY,
+					(mode === "stream"
+						? streams.get(ws.requestId)?.expiresAt
+						: undefined) ?? Number.POSITIVE_INFINITY,
 				) <= now().getTime()) ||
 			(content !== undefined && !text(content, 20480))
 		)
@@ -623,7 +626,7 @@ export function createWecomWebSocketV1(options: {
 		return { route, ws };
 	}
 	async function activeLimits(input: ActiveCapabilityInput) {
-		const resolved = await currentRoute(input, undefined, true);
+		const resolved = await currentRoute(input, undefined, "active");
 		if (!resolved || !(await current())) return null;
 		return readWecomActiveResultLimitsV1(
 			options.readActiveResultEvidence,
@@ -925,12 +928,16 @@ export function createWecomWebSocketV1(options: {
 		let route: WecomReplyRouteV1;
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
-			const resolved = await currentRoute(input, content, true);
+			const resolved = await currentRoute(input, content, "active");
 			if (!resolved)
 				return authenticated && !closed ? "failed" : transportUnavailable;
 			if (sending.has(resolved.ws.requestId)) return "failed";
 			if (!(await current(Boolean(input.authorizeNativeFrame))))
-				return input.authorizeNativeFrame ? "cancelled" : "failed";
+				return managed
+					? transportUnavailable
+					: input.authorizeNativeFrame
+						? "cancelled"
+						: "failed";
 			({ route, ws } = resolved);
 		} catch {
 			return input.authorizeNativeFrame
@@ -977,6 +984,13 @@ export function createWecomWebSocketV1(options: {
 				replied.delete(ws.requestId);
 				return status;
 			};
+			const frameTransportFailure = () => {
+				if (deadline() <= now().getTime()) return "expired_unaccepted";
+				if (managed && ws.connectionId !== connectionId)
+					return "expired_unaccepted";
+				if (managed && !transportReady())
+					return retryUnsubmitted("retry_unsubmitted");
+			};
 			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
 					if (!(await current(Boolean(input.authorizeNativeFrame))))
@@ -1004,11 +1018,11 @@ export function createWecomWebSocketV1(options: {
 				if (stream.intermediateFrames >= maximumIntermediateFrames)
 					return "failed";
 				const waiting = await authorizeFrame("waiting");
+				const waitingFailure = frameTransportFailure();
+				if (waitingFailure) return waitingFailure;
 				if (waiting === "unavailable")
 					return retryUnsubmitted("revalidation_unavailable");
-				if (deadline() <= now().getTime()) return "expired_unaccepted";
-				if (waiting === "denied") return "cancelled";
-				if (!routeCurrent()) return "cancelled";
+				if (waiting === "denied" || !routeCurrent()) return "cancelled";
 				stream.expiresAt = Math.min(
 					stream.expiresAt,
 					now().getTime() + wecomNativeStreamSafeDurationMsV1,
@@ -1043,13 +1057,10 @@ export function createWecomWebSocketV1(options: {
 				}
 			}
 			const final = await authorizeFrame("final");
+			const finalFailure = frameTransportFailure();
+			if (finalFailure) return finalFailure;
 			if (final === "unavailable")
 				return retryUnsubmitted("revalidation_unavailable");
-			if (deadline() <= now().getTime()) return "expired_unaccepted";
-			if (managed && ws.connectionId !== connectionId)
-				return "expired_unaccepted";
-			if (managed && !authenticated && options.isLocallyCurrent?.() !== false)
-				return retryUnsubmitted("retry_unsubmitted");
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (input.closeEmptyStream && !stream?.lastAcceptedText)
@@ -1100,28 +1111,38 @@ export function createWecomWebSocketV1(options: {
 		input: Parameters<WecomSendPortV1["send"]>[0],
 		channelRevision: string,
 	): ReturnType<WecomSendPortV1["send"]> {
+		const generation = connectionId;
+		const available = () => transportReady() && generation === connectionId;
+		const interrupted = () =>
+			terminalReason === "ownership_lost" || terminalReason === "auth_failed"
+				? "failed"
+				: "retry_unsubmitted";
+		if (!available()) return interrupted();
 		try {
 			const limits = await activeLimits({
 				...input,
 				channelRevision,
 				kind: "text",
 			});
-			const window = conversationWindow(input.scope);
+			if (!available()) return interrupted();
 			if (
 				!limits ||
 				!text(input.text, Math.min(20480, limits.maxBytes)) ||
-				!input.revalidate ||
-				!(await input.revalidate()) ||
-				!(await current()) ||
-				!authenticated ||
-				closed ||
+				!input.revalidate
+			)
+				return "failed";
+			const allowed = (await input.revalidate()) && (await current());
+			if (!available()) return interrupted();
+			const window = conversationWindow(input.scope);
+			if (
+				!allowed ||
 				!window.available(now().getTime(), limits.perMinute, limits.perHour) ||
 				!window.available(now().getTime())
 			)
 				return "failed";
 			window.take(now().getTime());
 		} catch {
-			return "failed";
+			return available() ? "failed" : interrupted();
 		}
 		try {
 			const ack = await client.sendMessage(input.scope.peerId, {
@@ -1134,8 +1155,15 @@ export function createWecomWebSocketV1(options: {
 		}
 	}
 	const sender: WecomWebSocketSenderV1 = {
-		resolveActiveCapability: async (input) =>
-			Boolean(await activeLimits(input).catch(() => null)),
+		async resolveActiveCapability(input) {
+			if (!transportReady()) return "unavailable";
+			try {
+				const limits = await activeLimits(input);
+				return transportReady() ? Boolean(limits) : "unavailable";
+			} catch {
+				return "unavailable";
+			}
+		},
 		update: (input) => update(input),
 		async send(input) {
 			const status =
@@ -1153,7 +1181,11 @@ export function createWecomWebSocketV1(options: {
 		async planMedia(input) {
 			try {
 				const active = input.activeChannelRevision !== undefined;
-				const resolved = await currentRoute(input, undefined, active);
+				const resolved = await currentRoute(
+					input,
+					undefined,
+					active ? "active" : "stream",
+				);
 				if (!resolved || !(await current())) return null;
 				releaseReservation(input);
 				const textLimits =
@@ -1251,7 +1283,11 @@ export function createWecomWebSocketV1(options: {
 			let route: WecomReplyRouteV1;
 			let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 			try {
-				const resolved = await currentRoute(input, undefined, active);
+				const resolved = await currentRoute(
+					input,
+					undefined,
+					active ? "active" : "media",
+				);
 				if (
 					!resolved ||
 					sending.has(resolved.ws.requestId) ||
@@ -1287,11 +1323,7 @@ export function createWecomWebSocketV1(options: {
 						!closed &&
 						(active ||
 							(ws.connectionId === connectionId &&
-								Math.min(
-									Date.parse(route.expiresAt),
-									streams.get(ws.requestId)?.expiresAt ??
-										Number.POSITIVE_INFINITY,
-								) > now().getTime()))
+								Date.parse(route.expiresAt) > now().getTime()))
 					);
 				} catch {
 					return false;
