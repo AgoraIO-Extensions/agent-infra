@@ -20,6 +20,7 @@ async function setup(
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
 		readonly isLocallyCurrent?: () => boolean;
+		readonly isCurrent?: () => Promise<boolean>;
 	} = {},
 ) {
 	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -40,7 +41,7 @@ async function setup(
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
 		readActiveResultEvidence: options.readActiveResultEvidence,
-		isCurrent: async () => current,
+		isCurrent: options.isCurrent ?? (async () => current),
 		receive: async (message) => {
 			messages.push(message);
 			await options.receive?.(message);
@@ -348,46 +349,6 @@ it("only reports sent after provider ACK and rejects a swapped sender", async ()
 	s.socket.send(
 		JSON.stringify({ headers: JSON.parse(raw.toString()).headers, errcode: 0 }),
 	);
-	expect(await result).toBe("sent");
-});
-// #2982：长连接 stream 回复带 `<think>` 思考过程；带思考的文本不合规时退回只发答案。
-it.each([
-	[
-		"the thinking block above the answer",
-		"<think>先读题</think>\n\nfixture answer",
-		"<think>先读题</think>\n\nfixture answer",
-	],
-	[
-		"only the answer when the thinking text exceeds the bound",
-		"x".repeat(20_481),
-		"fixture answer",
-	],
-	[
-		"only the answer when the thinking text is not well-formed",
-		"<think>\ud800</think>\n\nfixture answer",
-		"fixture answer",
-	],
-])("streams %s", async (_name, textWithThinking, content) => {
-	const s = await setup();
-	await s.authenticate();
-	s.push();
-	await expect.poll(() => s.messages.length).toBe(1);
-	const message = s.messages[0];
-	if (!message) throw new Error("Missing admitted message");
-	const reply = once(s.socket, "message");
-	const result = s.adapter.sender.send({
-		scope: message,
-		replyHandle: message.replyHandle,
-		text: "fixture answer",
-		textWithThinking,
-	});
-	const [raw] = await reply;
-	const frame = JSON.parse(raw.toString());
-	expect(frame).toMatchObject({
-		cmd: "aibot_respond_msg",
-		body: { msgtype: "stream", stream: { finish: true, content } },
-	});
-	s.socket.send(JSON.stringify({ headers: frame.headers, errcode: 0 }));
 	expect(await result).toBe("sent");
 });
 // #3077：受理后立即发 finish=false 的处理中提示，最终回复在同一 stream 上 finish=true 覆盖它。
@@ -733,15 +694,20 @@ it.each(streamTraces)(
 		const route = { scope: message, replyHandle: message.replyHandle };
 		const id = JSON.parse(message.replyHandle).websocket.streamId;
 		const frames = provider(s.socket);
-		const control = "processing";
-		expect(await s.adapter.acknowledge({ ...route, text: control })).toBe(
-			"sent",
-		);
+		const seed = "<think></think>";
+		expect(
+			await s.adapter.sender.update({
+				...route,
+				text: seed,
+				prepare: async () => true,
+			}),
+		).toBe("queued");
+		await expect.poll(() => frames.length).toBe(1);
 		// Hermes emits the full boundary progress. The Adapter reserves three UTF-8
 		// bytes there for a possible zero-width final suffix.
 		const expectedProgress =
 			trace.name === "budget-86"
-				? cumulative.slice(0, 85)
+				? cumulative.slice(0, 84)
 				: [`${"中".repeat(6_824)}🙂x`];
 		const prepare = vi.fn(async () => true);
 		for (const [index, step] of trace.steps.entries()) {
@@ -767,7 +733,7 @@ it.each(streamTraces)(
 			]),
 		);
 		expect(frames.map((frame) => frame.body.stream)).toEqual([
-			{ id, content: control, finish: false },
+			{ id, content: seed, finish: false },
 			...expectedProgress.map((content) => ({ id, content, finish: false })),
 			{
 				id,
@@ -808,6 +774,224 @@ it.each([
 		]);
 	},
 );
+it.each(["late ACK", "revoked authorization"] as const)(
+	"does not send a final after native waiting with %s",
+	async (failure) => {
+		const s = await admitted();
+		const frames: {
+			headers: { req_id: string };
+			body: { stream: { finish: boolean; content: string } };
+		}[] = [];
+		s.socket.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			if (frame.cmd === "aibot_respond_msg") frames.push(frame);
+		});
+		const route = { scope: s.message, replyHandle: s.message.replyHandle };
+		const authorizeNativeFrame = vi.fn(async (frame: "waiting" | "final") =>
+			frame === "waiting" ? ("allowed" as const) : ("denied" as const),
+		);
+		const result = s.adapter.sender.send({
+			...route,
+			text: "private final",
+			authorizeNativeFrame,
+		});
+		await expect.poll(() => frames.length).toBe(1);
+		const [seed] = frames;
+		expect(seed?.body.stream).toMatchObject({
+			content: "<think></think>",
+			finish: false,
+		});
+		const acknowledge = () =>
+			s.socket.send(JSON.stringify({ headers: seed?.headers, errcode: 0 }));
+		if (failure === "revoked authorization") acknowledge();
+		expect(await result).toBe(
+			failure === "late ACK" ? "stream_ack_unknown" : "cancelled",
+		);
+		if (failure === "late ACK") acknowledge();
+		expect(authorizeNativeFrame.mock.calls.map(([frame]) => frame)).toEqual(
+			failure === "revoked authorization" ? ["waiting", "final"] : ["waiting"],
+		);
+		expect(
+			await s.adapter.sender.send({ ...route, text: "private final" }),
+		).toBe("failed");
+		expect(frames).toHaveLength(1);
+	},
+	15_000,
+);
+
+it("retries a known rejected waiting frame and then sends cumulative text", async () => {
+	const s = await admitted();
+	let refused = false;
+	const frames = provider(s.socket, () => {
+		if (!refused) {
+			refused = true;
+			return { errcode: 40008, errmsg: "rejected" };
+		}
+		return { errcode: 0 };
+	});
+	const route = { scope: s.message, replyHandle: s.message.replyHandle };
+	const rejected = vi.fn();
+	const prepare = async () => true;
+	await s.adapter.sender.update({
+		...route,
+		text: "<think></think>",
+		prepare,
+		onWaitingUnaccepted: rejected,
+	});
+	await expect.poll(() => rejected.mock.calls.length).toBe(1);
+	await s.adapter.sender.update({
+		...route,
+		text: "<think></think>",
+		prepare,
+		onWaitingUnaccepted: rejected,
+	});
+	await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(2);
+	await s.adapter.sender.update({
+		...route,
+		text: "累计正文",
+		prepare,
+		requiresNativeWaiting: true,
+	});
+	await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(3);
+	expect(frames.map((frame) => frame.body.stream)).toEqual([
+		expect.objectContaining({ content: "<think></think>", finish: false }),
+		expect.objectContaining({ content: "<think></think>", finish: false }),
+		expect.objectContaining({ content: "累计正文", finish: false }),
+	]);
+});
+
+it.each(["waiting", "final"] as const)(
+	"keeps the waiting frame and reclaims an unsubmitted final when %s authorization recovers",
+	async (unavailableFrame) => {
+		const s = await admitted();
+		const frames = provider(s.socket);
+		const request = {
+			scope: s.message,
+			replyHandle: s.message.replyHandle,
+			text: "最终正文",
+		};
+		expect(
+			await s.adapter.sender.send({
+				...request,
+				authorizeNativeFrame: async (frame) =>
+					frame === unavailableFrame ? "unavailable" : "allowed",
+			}),
+		).toBe("revalidation_unavailable");
+		expect(
+			await s.adapter.sender.send({
+				...request,
+				authorizeNativeFrame: async () => "allowed",
+			}),
+		).toBe("sent");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ content: "<think></think>", finish: false }),
+			expect.objectContaining({ content: "最终正文", finish: true }),
+		]);
+	},
+);
+
+it.each([1, 2, 3])(
+	"retries a native reply after a transient failure on lease lookup %i",
+	async (failingLookup) => {
+		let lookupsUntilFailure = 0;
+		const s = await setup({
+			isCurrent: async () => {
+				if (--lookupsUntilFailure === 0) throw new Error("lease unavailable");
+				return true;
+			},
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const frames = provider(s.socket);
+		const request = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "最终正文",
+			authorizeNativeFrame: async () => "allowed" as const,
+		};
+		lookupsUntilFailure = failingLookup;
+		expect(await s.adapter.sender.send(request)).toBe(
+			"revalidation_unavailable",
+		);
+		expect(await s.adapter.sender.send(request)).toBe("sent");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ content: "<think></think>", finish: false }),
+			expect.objectContaining({ content: "最终正文", finish: true }),
+		]);
+	},
+);
+
+it("does not submit the reserved waiting frame after the local lease has expired", async () => {
+	let leaseCurrent = true;
+	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const [message] = s.messages;
+	if (!message) throw new Error("Missing admitted message");
+	const frames = provider(s.socket);
+	expect(
+		await s.adapter.sender.send({
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "private final",
+			authorizeNativeFrame: async () => {
+				leaseCurrent = false;
+				return "allowed";
+			},
+		}),
+	).toBe("cancelled");
+	expect(frames).toHaveLength(0);
+});
+
+it("keeps the original reply when two messages carry the same request ID", async () => {
+	const s = await admitted();
+	const frames = provider(s.socket);
+	const first = { scope: s.message, replyHandle: s.message.replyHandle };
+	s.push({ msgid: "distinct-message", chatid: "other-peer" }, "request-1");
+	await expect.poll(() => s.messages.length).toBe(2);
+	const other = s.messages[1];
+	if (!other) throw new Error("Missing second message");
+	const prepare = async () => true;
+	await expect(
+		Promise.all([
+			s.adapter.sender.update({ ...first, text: "<think></think>", prepare }),
+			s.adapter.sender.update({
+				scope: other,
+				replyHandle: other.replyHandle,
+				text: "other answer",
+				prepare,
+			}),
+		]),
+	).resolves.toEqual(["queued", "failed"]);
+	await expect.poll(() => frames.length).toBe(1);
+	expect(
+		await s.adapter.sender.send({
+			scope: other,
+			replyHandle: other.replyHandle,
+			text: "other final",
+		}),
+	).toBe("failed");
+	expect(
+		await s.adapter.sender.send({ ...first, text: "original answer" }),
+	).toBe("sent");
+	expect(frames.map(({ body }) => body.stream)).toEqual([
+		{
+			id: JSON.parse(first.replyHandle).websocket.streamId,
+			content: "<think></think>",
+			finish: false,
+		},
+		{
+			id: JSON.parse(first.replyHandle).websocket.streamId,
+			content: "original answer",
+			finish: true,
+		},
+	]);
+});
+
 it("retains an ambiguous stream across context saturation and never falsely confirms final", async () => {
 	const s = await setup();
 	await s.authenticate();
@@ -882,10 +1066,13 @@ it("streams progress as overwrites of one reply, gated by ACK and at most one fr
 		);
 	});
 	const route = { scope: message, replyHandle: message.replyHandle };
-	const acknowledged = s.adapter.acknowledge({
-		...route,
-		text: "已收到，正在处理…",
-	});
+	expect(
+		await s.adapter.sender.update({
+			...route,
+			text: "<think></think>",
+			prepare: async () => true,
+		}),
+	).toBe("queued");
 	await expect.poll(() => frames.length).toBe(1);
 	const prepared: string[] = [];
 	const prepare = (label: string) => async () => {
@@ -895,18 +1082,17 @@ it("streams progress as overwrites of one reply, gated by ACK and at most one fr
 	expect(
 		await s.adapter.sender.update({
 			...route,
-			text: "准备会话 · 已用 0 秒",
+			text: "正在",
 			prepare: prepare("a"),
 		}),
 	).toBe("queued");
 	expect(
 		await s.adapter.sender.update({
 			...route,
-			text: "执行中 · 已用 1 秒",
+			text: "正在写🙂",
 			prepare: prepare("b"),
 		}),
 	).toBe("queued");
-	expect(await acknowledged).toBe("sent");
 	await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(2);
 	// 中间的内容被最新全量合并，只复核并发送最后一帧。
 	expect(prepared).toEqual(["b"]);
@@ -925,8 +1111,8 @@ it("streams progress as overwrites of one reply, gated by ACK and at most one fr
 		frame.body.stream.finish,
 	]);
 	expect(contents).toEqual([
-		["已收到，正在处理…", false],
-		["执行中 · 已用 1 秒", false],
+		["<think></think>", false],
+		["正在写🙂", false],
 		["最终答案", true],
 	]);
 	expect(new Set(frames.map(({ frame }) => frame.body.stream.id)).size).toBe(1);
@@ -937,7 +1123,7 @@ it("streams progress as overwrites of one reply, gated by ACK and at most one fr
 	expect((second?.at ?? 0) - (first?.at ?? 0)).toBeGreaterThanOrEqual(950);
 	// 最终回复在第二帧 ACK（延迟 300ms）之后才发出。
 	expect((third?.at ?? 0) - (second?.at ?? 0)).toBeGreaterThanOrEqual(280);
-	// 处理中提示是这个 stream 的第一帧，之后不再重复发送。
+	// 终态发送后，控制提示不能再使用该 stream。
 	expect(
 		await s.adapter.acknowledge({ ...route, text: "已收到，正在处理…" }),
 	).toBe("failed");

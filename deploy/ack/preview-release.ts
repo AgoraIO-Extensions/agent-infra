@@ -132,7 +132,7 @@ async function preparePlan(actions: Actions, run: Run, listed: Artifact[], slot:
 		const text = readReceipt(actions, run, listed, name, file);
 		const row = jsonObject(text, "PREVIEW_ARTIFACT_INVALID");
 		if (file === "preview-source.json") assert(matchesSource(row, slot, run.head_sha, sourceSha, browserDeclarationSha256), "PREVIEW_PLAN_INVALID");
-		else assert(file === "preview-image.json" && typeof row.digest === "string", "PREVIEW_PLAN_INVALID");
+		else if (file !== "preview-registry-target.json") assert(file === "preview-image.json" && typeof row.digest === "string", "PREVIEW_PLAN_INVALID");
 		return text;
 	});
 	assert(plan.status === "planned" && plan.images.length === 10 && plan.sourceSha === sourceSha, "PREVIEW_PLAN_INVALID");

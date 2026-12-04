@@ -580,18 +580,18 @@ test("image mirror requires the pinned tool installer before copying", async () 
   assert(validateWorkflowDocuments(workflows).some(error => error.includes("verified main archive")));
 });
 
-test("preview Registry authorization stays outside the Registry writer", async () => {
+test("preview Registry authorization is produced by protected Prepare rather than the Mirror workflow", async () => {
   const original = await actualWorkflows();
   for (const mutate of [
-    w => { delete w.jobs.mirror.needs; },
-    w => { delete w.jobs.registry_target.permissions["id-token"]; },
-    w => { w.jobs.registry_target.if += " || true"; },
-    w => { w.jobs.registry_target.steps[2].env.PUBLISH_RUN_ID = "${{ inputs.references }}"; },
-    w => { delete w.jobs.mirror.steps[3].env.PREVIEW_REGISTRY_BINDING; },
+    w => { w["mirror-images.yml"].jobs.registry_target = w["prepare-preview-images.yml"].jobs.registry_target; },
+    w => { delete w["prepare-preview-images.yml"].jobs.registry_target.permissions["id-token"]; },
+    w => { w["prepare-preview-images.yml"].jobs.registry_target.if += " || true"; },
+    w => { w["prepare-preview-images.yml"].jobs.registry_target.steps[2].env.PREVIEW_SHA = "${{ inputs.source_sha }}"; },
+    w => { w["prepare-preview-images.yml"].jobs.build.needs = ["plan"]; },
   ]) {
     const workflows = structuredClone(original);
-    mutate(workflows["mirror-images.yml"]);
-    assert(validateWorkflowDocuments(workflows).some(error => /Mirror (preview Registry|images must)/.test(error)));
+    mutate(workflows);
+    assert(validateWorkflowDocuments(workflows).some(error => /Preview (Registry|image builds)|Mirror images must/.test(error)));
   }
 });
 
