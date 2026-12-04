@@ -3503,6 +3503,7 @@ export function createSessionSandboxWorkloadAdapterV1(options: {
 				return { ...receipt, retainedPVC: null };
 			}
 			if (
+				!prior ||
 				!pvc?.metadata?.resourceVersion ||
 				pvc.metadata.uid !== prior.uid ||
 				pvc.metadata.deletionTimestamp ||

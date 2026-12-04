@@ -2264,8 +2264,11 @@ export function createProductionSessionSandboxReceiverV1(
 				}
 				return held;
 			}
+			const recordSourceVolumeUsage = sourceAllocation.checkpoint
+				? undefined
+				: observeVolumeUsage;
 			const collectVolumeUsage =
-				(sourceAllocation.checkpoint ? undefined : observeVolumeUsage) &&
+				recordSourceVolumeUsage &&
 				(() =>
 					collectSessionVolumeUsageV1({
 						allocation: sourceAllocation,
@@ -2296,7 +2299,7 @@ export function createProductionSessionSandboxReceiverV1(
 									),
 								)) &&
 							adapter.verifyVolumeSource(sourceAllocation, sourceResources),
-						record: observeVolumeUsage,
+						record: recordSourceVolumeUsage,
 						fetch: workload.fetch ?? fetch,
 						signal,
 					}));
