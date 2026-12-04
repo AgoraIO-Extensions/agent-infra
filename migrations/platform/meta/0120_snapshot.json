@@ -10961,8 +10961,7 @@
           "name": "stream_revalidation_notice",
           "type": "boolean",
           "primaryKey": false,
-          "notNull": true,
-          "default": false
+          "notNull": false
         },
         "stream_status": {
           "name": "stream_status",

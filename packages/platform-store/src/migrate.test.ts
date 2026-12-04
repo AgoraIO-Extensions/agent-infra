@@ -172,7 +172,7 @@ describe("Platform PostgreSQL migration foundation", () => {
 					pending_media_hint_key: status,
 					reply_handle: "original-handle",
 					stream_status: "open",
-					stream_revalidation_notice: false,
+					stream_revalidation_notice: null,
 					final_route: null,
 				})),
 			);

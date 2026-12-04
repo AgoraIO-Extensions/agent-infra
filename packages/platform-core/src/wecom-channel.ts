@@ -1767,8 +1767,7 @@ export function createWecomDeliveryV1(dependencies: {
 					)
 				: await dependencies.store.prepare(claim, current.authority, media);
 			if (!prepared) {
-				if (resumingWindowNotice)
-					await dependencies.store.finish(claim, "expired_unaccepted");
+				if (resumingWindowNotice) await deferUnsubmittedNotice(claim);
 				return true;
 			}
 			const revalidate = async (reserveWaitingFrame?: true) => {
