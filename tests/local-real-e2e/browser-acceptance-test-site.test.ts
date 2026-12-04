@@ -149,7 +149,7 @@ test("bounds file transfers and returns an immutable upload receipt", async (t) 
 	const streamingRequest = {
 		method: "POST",
 		body: streamingBody,
-		duplex: "half",
+		duplex: "half" as const,
 		headers: { "content-type": "multipart/form-data; boundary=synthetic" },
 	};
 	assert.equal((await fetch(upload, streamingRequest)).status, 413);
