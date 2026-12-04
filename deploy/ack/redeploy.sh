@@ -786,6 +786,12 @@ JSON
 
 command=${1:-help}
 trial_scope=${2:-}
+if [[ -n "${ACK_4405_CANDIDATE_OPERATION:-}" || -n "${ACK_4405_RECOVERY_CATALOG_FILE:-}" ]]; then
+	[[ "$command" == deploy && "$trial_scope" == --codex-trial &&
+		"$namespace" == ack-community-m1-4405 && "$release" == ack4519-d215 &&
+		-n "${ACK_4405_CANDIDATE_OPERATION:-}" && -n "${ACK_4405_RECOVERY_CATALOG_FILE:-}" ]] ||
+		die "invalid isolated Codex recovery transition target"
+fi
 if [[ -n "$trial_scope" ]]; then
 	[[ $# == 2 && "$trial_scope" == "--codex-trial" && "$namespace" == "ack-community-m1-4405" ]] || die "invalid trial scope"
 	case "$command" in deploy|runtime-inputs|template-preflight) ;; *) die "trial scope does not apply to this command" ;; esac
