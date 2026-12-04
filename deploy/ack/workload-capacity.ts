@@ -88,6 +88,7 @@ function verifyMeasurement(
 	const bindIdentity = (sdk && templateId === "codex") || retainedNative;
 	if (bindIdentity) {
 		const placement = policy.sessionRuntimePlacement;
+		assert(!retainedNative || placement === undefined, "CAPACITY_COMPUTE_DRIFT");
 		assert(sessionCompute === undefined || sessionCompute === (placement?.compute ?? "eci"), "CAPACITY_COMPUTE_DRIFT");
 		assertTemplateCapacityIdentity(value, {
 			sourceSha: policy.sourceSha,

@@ -89,6 +89,7 @@ test("Codex SDK capacity binds the actual shared companion and both measured res
 		...measurement,
 		...storage,
 		transport: "paseo-sdk-pod",
+		resourceConfigurationHash: profile.resourceConfigurationHash,
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
 			{ name: "pi-paseo", resources: half },
