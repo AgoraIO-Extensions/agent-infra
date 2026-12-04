@@ -17,10 +17,12 @@ const program = fileURLToPath(
 );
 const namespace = "agent-infra-preview-p1";
 const control = "agent-infra-preview-control";
-const name = "p1-tls";
 const host = "preview.example.test";
 
-function fixture(t) {
+function fixture(t, slot = "p1") {
+	const namespace = "agent-infra-preview-" + slot;
+	const name = slot + "-tls";
+	const backupName = slot + "-certificate-backup";
 	const dir = mkdtempSync(join(tmpdir(), "preview-certificate-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	writeFileSync(
@@ -28,7 +30,7 @@ function fixture(t) {
 		JSON.stringify({
 			previewCertificateBackup: {
 				namespace: control,
-				name: "p1-certificate-backup",
+				name: backupName,
 			},
 			ingress: { host, tlsSecret: name },
 			certificates: [
@@ -92,10 +94,10 @@ function fixture(t) {
 		type: "Opaque",
 		metadata: {
 			namespace: control,
-			name: "p1-certificate-backup",
+			name: backupName,
 			uid: "backup-uid",
 			resourceVersion: "4",
-			annotations: { "agent-infra.agora.io/certificate-backup": "p1" },
+			annotations: { "agent-infra.agora.io/certificate-backup": slot },
 		},
 	};
 	const db = join(dir, "cluster.json");
@@ -110,7 +112,7 @@ const fs=require("node:fs"); const args=process.argv.slice(2); const file=proces
 const input=()=>JSON.parse(fs.readFileSync(0, "utf8")); const db=JSON.parse(fs.readFileSync(file));
 if (args.includes("get")) {
 	const ns=args[args.indexOf("-n")+1]; const pos=args.indexOf("get"); const v=db[ns];
-	if (args[pos+1]!=="secret" || args[pos+2] !== (ns === "${control}" ? "p1-certificate-backup" : "${name}")) process.exit(1);
+	if (args[pos+1]!=="secret" || args[pos+2] !== (ns === "${control}" ? "${backupName}" : "${name}")) process.exit(1);
 	if (v) process.stdout.write(JSON.stringify(v));
 	else if (!args.includes("--ignore-not-found")) process.exit(1);
 } else {
@@ -141,7 +143,7 @@ if (args.includes("get")) {
 				preload,
 				program,
 				action,
-				"p1",
+				slot,
 				namespace,
 				join(dir, "values.json"),
 				uid,
@@ -166,6 +168,7 @@ if (args.includes("get")) {
 		return result.status;
 	}
 	return {
+		namespace,
 		run,
 		save,
 		read,
@@ -176,8 +179,9 @@ if (args.includes("get")) {
 	};
 }
 
-test("saving and restoring the slot preserves the issued TLS pair and issuer annotations without the old owner", (t) => {
-	const f = fixture(t);
+function checkCertificateRecovery(t, slot) {
+	const f = fixture(t, slot);
+	const namespace = f.namespace;
 	assert.equal(f.run("save"), 0);
 	const saved = f.read();
 	assert.equal(saved[control].type, "Opaque");
@@ -194,7 +198,11 @@ test("saving and restoring the slot preserves the issued TLS pair and issuer ann
 	);
 	assert.equal(restored.metadata.ownerReferences, undefined);
 	assert.equal(f.run("restore"), 0);
-});
+}
+for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
+	test(`${slot} saves and restores its issued TLS pair and issuer without the old owner`, (t) =>
+		checkCertificateRecovery(t, slot));
+}
 
 test("an absent, mismatched or unowned certificate never authorizes destructive backup", (t) => {
 	const f = fixture(t);

@@ -2163,6 +2163,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 	const companionPath = "deploy/ack/chart/files/" + companion;
 	const real = [
 		gate,
+		"deploy/ack/networkpolicy-evidence.ts",
 		policy,
 		"packages/platform-core/src/maintenance-network-evidence.ts",
 		"apps/platform-worker/Dockerfile",
@@ -2600,6 +2601,8 @@ test("a headless executor archive must match the real release checkout and its o
 	const gatePath = "deploy/ack/networkpolicy-enforcement.mjs";
 	await mkdir(join(target, "deploy/ack/chart/files"), { recursive: true });
 	await copyFile(join(root, gatePath), join(target, gatePath));
+	const evidencePath = "deploy/ack/networkpolicy-evidence.ts";
+	await copyFile(join(root, evidencePath), join(target, evidencePath));
 	for (const name of [
 		"worker-network-fields.mjs",
 		"worker-network-assertion.mjs",

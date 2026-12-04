@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-	adoptionKeys,
 	exportSnapshot,
 	pack,
 	parseStatus,
+	preflightCapacityInputSha256,
 	profileKey,
 	restore,
+	snapshotAdoptionKeys,
 	unpack,
 } from "./preflight-results.ts";
 import {
@@ -28,8 +29,8 @@ import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { prefixPattern } from "../release/image-mirror.ts";
 import { installedManifestImages } from "./preview-release.ts";
+import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
-const namespace = "agent-infra-preview-p1";
 const storeName = "preview-installation-material";
 const uidKey = "agent-infra.agora.io/namespace-uid";
 const installationKey = "agent-infra.agora.io/bootstrap-id";
@@ -62,7 +63,9 @@ const generatedFiles = new Set([
 	"directory-tls.key",
 	"directory-tls.crt",
 ]);
-type Slot = { laneRoot: string; kubeconfig: string };
+export type PreviewInstallationSlot = { laneRoot: string; kubeconfig: string; id?: PreviewSlot };
+type Slot = PreviewInstallationSlot;
+const selection = (slot: Slot) => previewSlot(slot.id);
 type Identity = { uid: string; installationId: string; createdAt: string };
 type Materials = Record<string, string>;
 type Prepared = {
@@ -112,15 +115,17 @@ function kube(slot: Slot, args: string[], input?: string) {
 		input,
 	);
 }
-function lane(slot: Slot) {
+export function loadPreviewLane(slot: Slot) {
+	const selected = selection(slot);
 	const settings = json(
 		readFileSync(
-			join(slot.laneRoot, "environments", "p1", "lane.json"),
+			join(slot.laneRoot, "environments", selected, "lane.json"),
 			"utf8",
 		),
 	);
 	check(
-		settings?.namespace === namespace &&
+		settings?.namespace === previewNamespace(selected) &&
+			(settings.environment === selected || (selected === "p1" && settings.environment === undefined)) &&
 			settings.release === "agent-infra" &&
 			settings.cluster?.kubeSystemUid,
 		"PREVIEW_INSTALLATION_LANE_INVALID",
@@ -128,11 +133,12 @@ function lane(slot: Slot) {
 	return settings;
 }
 function liveNamespace(slot: Slot) {
+	const { namespace, cluster } = loadPreviewLane(slot);
 	const system = json(
 		kube(slot, ["get", "namespace", "kube-system", "-o", "json"]),
 	);
 	check(
-		system?.metadata?.uid === lane(slot).cluster.kubeSystemUid,
+		system?.metadata?.uid === cluster.kubeSystemUid,
 		"PREVIEW_INSTALLATION_CLUSTER_MISMATCH",
 	);
 	const live = json(
@@ -153,15 +159,16 @@ function liveNamespace(slot: Slot) {
 	return live.metadata;
 }
 function namespaceIdentity(
+	slot: Slot,
 	meta: ReturnType<typeof liveNamespace>,
 ): Identity | undefined {
 	if (!meta) return undefined;
 	const installationId = meta?.labels?.[installationKey];
 	check(
-		meta?.name === namespace &&
+		meta?.name === loadPreviewLane(slot).namespace &&
 			uuid.test(meta.uid) &&
 			uuid.test(installationId) &&
-			meta.labels["agent-infra.agora.io/environment"] === "p1" &&
+			meta.labels["agent-infra.agora.io/environment"] === selection(slot) &&
 			Number.isFinite(Date.parse(meta.creationTimestamp)),
 		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
 	);
@@ -170,10 +177,10 @@ function namespaceIdentity(
 function identity(slot: Slot): Identity | undefined {
 	const meta = liveNamespace(slot);
 	check(!meta?.deletionTimestamp, "PREVIEW_INSTALLATION_NAMESPACE_MISMATCH");
-	return namespaceIdentity(meta);
+	return namespaceIdentity(slot, meta);
 }
 function materialDir(slot: Slot) {
-	const dir = join(realpathSync(slot.laneRoot), ".secrets", "p1", "material");
+	const dir = join(realpathSync(slot.laneRoot), ".secrets", selection(slot), "material");
 	check(realpathSync(dir) === dir, "PREVIEW_INSTALLATION_PATH_INVALID");
 	return dir;
 }
@@ -191,6 +198,7 @@ function materialFile(dir: string, name: string) {
 	return file;
 }
 function readStore(slot: Slot, id: Identity): Materials | undefined {
+	const { namespace } = loadPreviewLane(slot);
 	const object = json(
 		kube(slot, [
 			"-n",
@@ -245,7 +253,7 @@ function validateMaterials(data: Materials): Materials {
 	return data;
 }
 function revisions(slot: Slot) {
-	const release = lane(slot).release;
+	const { release, namespace } = loadPreviewLane(slot);
 	const rows = json(
 		capture("helm", [
 			"--kubeconfig",
@@ -278,12 +286,13 @@ export function deployedPreviewRevision(slot: Slot): number {
 	return revision;
 }
 
-function installationMarker(file: string, id: Identity) {
+function installationMarker(slot: Slot, file: string, id: Identity) {
+	const { namespace } = loadPreviewLane(slot);
 	const value = existsSync(file)
 		? json(readFileSync(file, "utf8"))
 		: {
 				schemaVersion: 1,
-				environment: "p1",
+				environment: selection(slot),
 				namespace,
 				installationId: id.installationId,
 				createdAt: id.createdAt,
@@ -292,15 +301,15 @@ function installationMarker(file: string, id: Identity) {
 		value?.installationId === id.installationId &&
 			(value.namespaceUid === undefined || value.namespaceUid === id.uid) &&
 			value.namespace === namespace &&
-			value.environment === "p1" &&
+			value.environment === selection(slot) &&
 			value.schemaVersion === 1,
 		"PREVIEW_INSTALLATION_ID_MISMATCH",
 	);
 	return value;
 }
-function bindInstallation(dir: string, id: Identity) {
+function bindInstallation(slot: Slot, dir: string, id: Identity) {
 	const file = materialFile(dir, marker);
-	const value = installationMarker(file, id);
+	const value = installationMarker(slot, file, id);
 	writeFileSync(
 		file,
 		JSON.stringify({ ...value, namespaceUid: id.uid }, null, 2) + "\n",
@@ -327,7 +336,7 @@ export function restorePreviewMaterial(slot: Slot, expectedUid?: string | null):
 	const stored = readStore(slot, id);
 	if (!stored)
 		check(revisions(slot).length === 0, "PREVIEW_INSTALLATION_STORE_MISSING");
-	bindInstallation(dir, id);
+	bindInstallation(slot, dir, id);
 	for (const [name, value] of Object.entries(stored ?? {})) {
 		const file = materialFile(dir, name);
 		const bytes = Buffer.from(value, "base64");
@@ -347,6 +356,7 @@ export function restorePreviewMaterial(slot: Slot, expectedUid?: string | null):
 
 // Keep the bytes generated between projection and bootstrap. Source credentials always come from the protected input.
 export function persistPreviewMaterial(slot: Slot, prepared: Prepared): void {
+	const { namespace } = loadPreviewLane(slot);
 	const dir = materialDir(slot);
 	const id = identity(slot);
 	check(
@@ -358,7 +368,7 @@ export function persistPreviewMaterial(slot: Slot, prepared: Prepared): void {
 		file?.namespaceUid === id.uid &&
 			file.installationId === id.installationId &&
 			file.namespace === namespace &&
-			file.environment === "p1" &&
+			file.environment === selection(slot) &&
 			file.schemaVersion === 1,
 		"PREVIEW_INSTALLATION_ID_MISMATCH",
 	);
@@ -417,7 +427,8 @@ type Preflight = {
 	work: string;
 	env: NodeJS.ProcessEnv;
 };
-function activeArchive(slot: Slot) {
+export function activeArchive(slot: Slot) {
+	const { namespace } = loadPreviewLane(slot);
 	const [row] = revisions(slot);
 	if (!row) return undefined;
 	const revision = String(row.revision);
@@ -444,15 +455,17 @@ function activeArchive(slot: Slot) {
 	const snapshots = unpack(values.deploymentPreflightResults);
 	const snapshot = snapshots[0];
 	const capacity = values.configuration?.worker?.["session-capacity.json"];
+	const agent = values.agentWorkloadScheduling?.enabled === true && values.agentWorkloadScheduling.compute === "acs" ? "acs" : "eci";
+	const session = values.sessionRuntimeScheduling?.enabled === true && values.sessionRuntimeScheduling.compute === "acs" ? "acs" : "eci";
 	check(
 		snapshots.length === 1 &&
 			snapshot &&
 			typeof capacity === "string" &&
+			matchesInstalledPreviewSlot(values.previewSlot?.slot, selection(slot)) &&
 			values.previewSlot?.sourceSha === snapshot.source &&
-			createHash("sha256")
-				.update(Buffer.from(capacity, "base64"))
-				.digest("hex") === snapshot.capacity &&
-			[profileKey, ...adoptionKeys].every((key) => {
+			Boolean(snapshot.codexOnly) === (agent === "acs" || session === "acs") &&
+			preflightCapacityInputSha256(Buffer.from(capacity, "base64"), { agent, session }) === snapshot.capacity &&
+			[profileKey, ...snapshotAdoptionKeys(snapshot)].every((key) => {
 				const [role, name] = key.split("/");
 				return values.configuration?.[role!]?.[name!] === snapshot.files[key];
 			}),
@@ -639,6 +652,7 @@ export function preparePreviewPreflight({
 
 // Helm's Secret driver silently skips unreadable release records. Compare metadata before trusting its decoded history.
 function helmRecords(slot: Slot) {
+	const { namespace, release } = loadPreviewLane(slot);
 	const columns = [
 		"{{.metadata.name}}",
 		"{{.metadata.uid}}",
@@ -656,7 +670,7 @@ function helmRecords(slot: Slot) {
 		"-o",
 		"go-template={{range .items}}" + columns.join("|") + '{{"\\n"}}{{end}}',
 	]);
-	const prefix = "sh.helm.release.v1." + lane(slot).release + ".v";
+	const prefix = "sh.helm.release.v1." + release + ".v";
 	return output
 		.split("\n")
 		.filter((line) => {
@@ -681,7 +695,7 @@ function helmRecords(slot: Slot) {
 }
 
 function helm(slot: Slot, args: string[]) {
-	return json(capture("helm", ["--kubeconfig", slot.kubeconfig, ...args, "-n", namespace, "-o", "json"]));
+	return json(capture("helm", ["--kubeconfig", slot.kubeconfig, ...args, "-n", loadPreviewLane(slot).namespace, "-o", "json"]));
 }
 
 function validWriter(runId: unknown, attempt: unknown): boolean {
@@ -694,13 +708,14 @@ function validWriter(runId: unknown, attempt: unknown): boolean {
 }
 
 function readStatusMarker(slot: Slot) {
-	return json(kube(slot, ["get", "secret", "preview-slot-status", "-n", namespace, "--ignore-not-found", "-o", "json"]));
+	return json(kube(slot, ["get", "secret", "preview-slot-status", "-n", loadPreviewLane(slot).namespace, "--ignore-not-found", "-o", "json"]));
 }
 
 /** The namespace's data belongs to a branch until the namespace is destroyed. */
 export function assertPreviewBranch(slot: Slot, expected?: string, initial = liveNamespace(slot)): string | undefined {
+	const { namespace } = loadPreviewLane(slot);
 	if (!initial) return;
-	const id = namespaceIdentity(initial);
+	const id = namespaceIdentity(slot, initial);
 	check(
 		id && !initial.deletionTimestamp,
 		"PREVIEW_INSTALLATION_NAMESPACE_MISMATCH",
@@ -750,7 +765,7 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 			]);
 			const owner = values?.previewSlot;
 			check(
-				owner &&
+				owner && matchesInstalledPreviewSlot(owner.slot, selection(slot)) &&
 					typeof owner.branch === "string" && owner.branch.length > 0 &&
 					(expected === undefined || owner.branch === expected) &&
 					(branch === undefined || owner.branch === branch) &&
@@ -804,14 +819,15 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 const replaceRun = "agent-infra.agora.io/preview-replace-run";
 
 function initialBranchHash(
+	selected: PreviewSlot,
 	meta: ReturnType<typeof liveNamespace>,
 	writer: { runId: string; attempt: string },
 	requestedHash: string,
 	lookup: (runId: string, attempt: string) => string,
 ): string {
-	const creator = /^([1-9]\d{0,15})\/([1-9]\d{0,8})$/u.exec(meta.annotations?.["agent-infra.agora.io/p1-created-attempt"] ?? "");
+	const creator = /^([1-9]\d{0,15})\/([1-9]\d{0,8})$/u.exec(meta.annotations?.[`agent-infra.agora.io/${selected}-created-attempt`] ?? "");
 	check(creator && (creator[1] !== writer.runId || Number(creator[2]) <= Number(writer.attempt)), "PREVIEW_SLOT_HISTORY_INVALID");
-	const recorded = meta.annotations?.["agent-infra.agora.io/p1-created-branch-sha256"];
+	const recorded = meta.annotations?.[`agent-infra.agora.io/${selected}-created-branch-sha256`];
 	if (recorded === undefined) return creator[1] === writer.runId ? requestedHash : lookup(creator[1]!, creator[2]!);
 	check(typeof recorded === "string" && /^[0-9a-f]{64}$/u.test(recorded), "PREVIEW_SLOT_HISTORY_INVALID");
 	check(creator[1] !== writer.runId || recorded === requestedHash, "PREVIEW_SLOT_HISTORY_CHANGED");
@@ -828,12 +844,14 @@ export function preparePreviewDeployment(
 	destroy: (uid: string) => void,
 	creatorBranchHash: (runId: string, attempt: string) => string,
 ): string | null {
+	const { namespace } = loadPreviewLane(slot);
+	const selected = selection(slot);
 	const meta = liveNamespace(slot);
 	if (!meta) {
 		check(status.state === "empty", "PREVIEW_SLOT_HISTORY_CHANGED");
 		return null;
 	}
-	const id = namespaceIdentity(meta);
+	const id = namespaceIdentity(slot, meta);
 	check(id && validWriter(writer.runId, writer.attempt), "PREVIEW_REPLACE_TARGET_INVALID");
 	const reserved = meta.annotations?.[replaceRun] === writer.runId + "/" + id.uid;
 	const file = materialFile(materialDir(slot), marker);
@@ -844,25 +862,25 @@ export function preparePreviewDeployment(
 		const initializing = meta.labels["agent-infra.agora.io/preview-status"] === "initializing";
 		let creatorHash: string | undefined;
 		if (initializing) {
-			creatorHash = initialBranchHash(meta, writer, requestedHash, creatorBranchHash);
+			creatorHash = initialBranchHash(selected, meta, writer, requestedHash, creatorBranchHash);
 			check(!status.branchSha256 || status.branchSha256 === creatorHash, "PREVIEW_SLOT_HISTORY_CHANGED");
-			const installed = installationMarker(file, id);
+			const installed = installationMarker(slot, file, id);
 			if (creatorHash !== requestedHash) {
 				check(replace, "PREVIEW_SLOT_OCCUPIED");
 				check(writer.attempt === "1", "PREVIEW_REPLACE_TARGET_CHANGED");
 				check(installed.namespaceUid === undefined, "PREVIEW_INSTALLATION_ID_MISMATCH");
 			}
 			// Namespace creation precedes the RoleBinding needed to read Helm history.
-			check(meta.finalizers?.includes("agent-infra.agora.io/p1-bootstrap") &&
-				!meta.annotations?.["agent-infra.agora.io/p1-destroy-uid"] &&
+			check(meta.finalizers?.includes(`agent-infra.agora.io/${selected}-bootstrap`) &&
+				!meta.annotations?.[`agent-infra.agora.io/${selected}-destroy-uid`] &&
 				isDeepStrictEqual(meta, liveNamespace(slot)), "PREVIEW_SLOT_HISTORY_CHANGED");
 			kube(slot, ["apply", "--server-side", "--field-manager=agent-infra-preview-deploy", "-f",
-				join(slot.laneRoot, "environments", "p1", "deploy-access.yaml")]);
+				join(slot.laneRoot, "environments", selected, "deploy-access.yaml")]);
 		}
 		const owner = assertPreviewBranch(slot, replace ? undefined : branch, meta);
 		if (owner) check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
 		const ownerHash = owner ? createHash("sha256").update(owner).digest("hex") :
-			(creatorHash ?? initialBranchHash(meta, writer, requestedHash, creatorBranchHash));
+			(creatorHash ?? initialBranchHash(selected, meta, writer, requestedHash, creatorBranchHash));
 		check((!creatorHash || ownerHash === creatorHash) && (!status.branchSha256 || ownerHash === status.branchSha256), "PREVIEW_SLOT_HISTORY_CHANGED");
 		if (ownerHash === requestedHash) return id.uid;
 		check(replace, "PREVIEW_SLOT_OCCUPIED");
@@ -875,7 +893,8 @@ export function preparePreviewDeployment(
 					name: "preview-slot-status", namespace,
 					ownerReferences: [{ apiVersion: "v1", kind: "Namespace", name: namespace, uid: id.uid }],
 				},
-				stringData: { state: "initializing", freshDestroy: "true", inventoryComplete: "true" },
+				stringData: { state: "initializing", freshDestroy: "true", inventoryComplete: "true",
+					...(selected === "p1" ? {} : { slot: selected, namespaceUid: id.uid }) },
 			}));
 		}
 	}
@@ -907,6 +926,7 @@ export function preparePreviewDeployment(
 }
 
 function recordedDestroyUid(slot: Slot): string | undefined {
+	const selected = selection(slot);
 	const fields = [
 		"{{.kind}}",
 		"{{.type}}",
@@ -916,12 +936,12 @@ function recordedDestroyUid(slot: Slot): string | undefined {
 		"{{.metadata.resourceVersion}}",
 		"{{if .metadata.deletionTimestamp}}deleting{{end}}",
 		'{{index .metadata.annotations "agent-infra.agora.io/certificate-backup"}}',
-		'{{with index .metadata.annotations "agent-infra.agora.io/p1-destroy-uid"}}{{.}}{{end}}',
-		'{{with index .metadata.annotations "agent-infra.agora.io/p1-destroy-certificate"}}{{.}}{{end}}',
+		`{{with index .metadata.annotations "agent-infra.agora.io/${selected}-destroy-uid"}}{{.}}{{end}}`,
+		`{{with index .metadata.annotations "agent-infra.agora.io/${selected}-destroy-certificate"}}{{.}}{{end}}`,
 		"{{if .data}}populated{{end}}",
 	];
 	const control = "agent-infra-preview-control",
-		name = "p1-certificate-backup";
+		name = selected + "-certificate-backup";
 	const parts = kube(slot, [
 		"get",
 		"secret",
@@ -940,7 +960,7 @@ function recordedDestroyUid(slot: Slot): string | undefined {
 			uuid.test(parts[4]!) &&
 			parts[5] &&
 			!parts[6] &&
-			parts[7] === "p1",
+			parts[7] === selected,
 		"PREVIEW_DESTROY_RECEIPT_INVALID",
 	);
 	const [, , , , , , , , recorded, state, data] = parts;
@@ -965,19 +985,19 @@ function optionalHistoryRead<T>(read: () => T): T | undefined {
 	}
 }
 
-function revisionImages(values: any, installationId: string): InstalledImage[] {
+function revisionImages(values: any, installationId: string, selected: PreviewSlot): InstalledImage[] {
 	const release = values?.deploymentRelease;
 	const source = release?.source;
 	if (values?.bootstrap?.databaseOnly === true || source?.previewSlot === undefined) return [];
 	const invalid = "PREVIEW_DESTROY_IMAGE_PROVENANCE_INVALID";
-	check(source.previewSlot === "p1" && source.repository === "AgoraIO-Extensions/agent-infra", invalid);
+	check(source.previewSlot === selected && source.repository === "AgoraIO-Extensions/agent-infra", invalid);
 	const owner = values.previewSlot;
 	const refs = values.images;
 	if (values.postgres?.bootstrapInstallationId) check(values.postgres.bootstrapInstallationId === installationId, invalid);
 	if (!owner?.branch || !owner.sourceSha || !owner.runId || !owner.attempt || !source.sha || !source.branch || !source.branchSha256 ||
 		!values.postgres?.bootstrapInstallationId || !values.imageCaches?.images || !release.manifests ||
 		!refs?.api || !refs.worker || !refs.web || !refs.directory || !refs.runtimeHost?.repository || !refs.runtimeHost.digest) return [];
-	check(typeof owner.branch === "string" &&
+	check(matchesInstalledPreviewSlot(owner.slot, selected) && typeof owner.branch === "string" &&
 		owner.branch.length > 0 && owner.branch === source.branch && validWriter(owner.runId, owner.attempt) &&
 		/^[a-f0-9]{40}$/u.test(source.sha) && owner.sourceSha === source.sha &&
 		createHash("sha256").update(owner.branch).digest("hex") === source.branchSha256, invalid);
@@ -986,7 +1006,7 @@ function revisionImages(values: any, installationId: string): InstalledImage[] {
 	const suffix = "/agent-runtime-host";
 	check(typeof host === "string" && host.endsWith(suffix), invalid);
 	const prefix = host.slice(0, -suffix.length);
-	check(prefixPattern.test(prefix) && prefix.endsWith("/preview/p1") && Array.isArray(values.imageCaches.images), invalid);
+	check(prefixPattern.test(prefix) && prefix.endsWith("/preview/" + selected) && Array.isArray(values.imageCaches.images), invalid);
 	const prefixSha256 = createHash("sha256").update(prefix).digest("hex");
 	const physical: Record<string, string> = {web: refs.web, "platform-api": refs.api, "platform-worker": refs.worker,
 		"enterprise-directory-sync": refs.directory, "agent-runtime-host": host + "@" + refs.runtimeHost.digest};
@@ -1001,11 +1021,11 @@ function revisionImages(values: any, installationId: string): InstalledImage[] {
 
 /** Snapshot installed image references before removing this namespace and its retained Helm history. */
 export function installedPreviewImages(slot: Slot, expectedUidHash: string): InstalledImage[] {
-	const id = namespaceIdentity(liveNamespace(slot));
+	const id = namespaceIdentity(slot, liveNamespace(slot));
 	check(id && createHash("sha256").update(id.uid).digest("hex") === expectedUidHash, "PREVIEW_DESTROY_TARGET_CHANGED");
 	const records = optionalHistoryRead(() => helmRecords(slot));
 	if (!records?.length) return [];
-	const release = lane(slot).release;
+	const release = loadPreviewLane(slot).release;
 	const history = optionalHistoryRead(() => helm(slot, ["history", release, "--max", String(records.length)]));
 	if (!history) return [];
 	check(Array.isArray(history), "PREVIEW_SLOT_HISTORY_INVALID");
@@ -1015,18 +1035,19 @@ export function installedPreviewImages(slot: Slot, expectedUidHash: string): Ins
 		check(record && record.status === entry.status, "PREVIEW_SLOT_HISTORY_INVALID");
 		if (!["deployed", "superseded"].includes(record.status)) continue;
 		const values = optionalHistoryRead(() => helm(slot, ["get", "values", release, "--revision", String(record.revision)]));
-		for (const image of revisionImages(values, id.installationId)) candidates.set(image.prefixSha256 + "/" + image.name + "@" + image.digest, image);
+		for (const image of revisionImages(values, id.installationId, selection(slot))) candidates.set(image.prefixSha256 + "/" + image.name + "@" + image.digest, image);
 	}
 	const finalRecords = optionalHistoryRead(() => helmRecords(slot));
 	if (!finalRecords) return [];
-	check(isDeepStrictEqual(records, finalRecords) && isDeepStrictEqual(id, namespaceIdentity(liveNamespace(slot))), "PREVIEW_DESTROY_TARGET_CHANGED");
+	check(isDeepStrictEqual(records, finalRecords) && isDeepStrictEqual(id, namespaceIdentity(slot, liveNamespace(slot))), "PREVIEW_DESTROY_TARGET_CHANGED");
 	return [...candidates.values()];
 }
 
 /** Capture only opaque fingerprints for the public destroy target. Private state stays in the slot. */
 export function observeDestroyTarget(slot: Slot, runId: string) {
+	const { namespace } = loadPreviewLane(slot);
 	const before = liveNamespace(slot);
-	const id = namespaceIdentity(before);
+	const id = namespaceIdentity(slot, before);
 	const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 	if (!id) return { namespaceHash: null, versionHash: null, resuming: false };
 	// Until the reader RoleBinding exists the namespace's own version identifies bootstrap progress.
@@ -1052,15 +1073,16 @@ export function observeDestroyTarget(slot: Slot, runId: string) {
 
 /** An empty slot has no destruction receipt. A resumed private destroy revalidates the recorded UID and certificate. */
 export function preparePreviewDestroy(slot: Slot): string | undefined {
+	const { namespace } = loadPreviewLane(slot);
 	const live = liveNamespace(slot);
-	const id = namespaceIdentity(live);
+	const id = namespaceIdentity(slot, live);
 	const dir = materialDir(slot);
 	if (id && !live.deletionTimestamp) {
 		check(
 			isDeepStrictEqual(id, identity(slot)),
 			"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
 		);
-		bindInstallation(dir, id);
+		bindInstallation(slot, dir, id);
 		return id.uid;
 	}
 	const uid = recordedDestroyUid(slot);
@@ -1072,7 +1094,7 @@ export function preparePreviewDestroy(slot: Slot): string | undefined {
 			!Array.isArray(installed) &&
 			(installed.namespace === undefined ||
 				installed.namespace === namespace) &&
-			(installed.environment === undefined || installed.environment === "p1") &&
+			(installed.environment === undefined || installed.environment === selection(slot)) &&
 			(installed.namespaceUid === undefined ||
 				installed.namespaceUid === uid) &&
 			(!id || id.uid === uid),
@@ -1086,7 +1108,7 @@ export function preparePreviewDestroy(slot: Slot): string | undefined {
 		"PREVIEW_INSTALLATION_NAMESPACE_CHANGED",
 	);
 	if (uid) {
-		if (id) bindInstallation(dir, id);
+		if (id) bindInstallation(slot, dir, id);
 		else
 			writeFileSync(
 				file,
@@ -1110,8 +1132,8 @@ export function verifyPreviewPreflight(
 		);
 		check(
 			id &&
-				bound?.namespace === namespace &&
-				bound?.environment === "p1" &&
+				bound?.namespace === loadPreviewLane(slot).namespace &&
+				bound?.environment === selection(slot) &&
 				bound?.namespaceUid === id.uid &&
 				bound.installationId === id.installationId &&
 				readStore(slot, id),

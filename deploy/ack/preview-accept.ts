@@ -5,26 +5,30 @@ import { acceptOutcome } from "./production-deploy.ts";
 import {
 	deployedPreviewRevision,
 	restorePreviewMaterial,
+	type PreviewInstallationSlot,
 } from "./preview-installation.ts";
 import { installedPreviewRelease } from "./preview-release.ts";
+import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as previewStatus, previewRun } from "./preview-status.ts";
-
-const namespace = "agent-infra-preview-p1";
+import { parsePreviewTaskInput } from "./preview-task-evidence.ts";
 type Context = {
-	slot: { laneRoot: string; kubeconfig: string };
+	slot: PreviewInstallationSlot;
 	work: string;
 	env: NodeJS.ProcessEnv;
 	releaseFile: string;
 	kube: (args: string[], input?: string) => string;
 	command: (phase: string, ...args: string[]) => void;
+	prepareAgentSchema?: () => void;
 };
 export type PreviewAcceptance = ReturnType<typeof acceptOutcome>;
 
 function deployed(context: Context) {
-	const state = previewStatus("status", context.env);
+	const selected = previewSlot(context.slot.id);
+	const state = previewStatus("status", { ...context.env, PREVIEW_SLOT: selected });
 	assert(
 		"state" in state &&
 			state.state === "deployed" &&
+			state.slot === selected &&
 			state.revision &&
 			state.sourceSha &&
 			state.branchSha256 &&
@@ -43,11 +47,11 @@ function deployed(context: Context) {
 	};
 }
 
-function receiptFrom(work: string) {
+function receiptFrom(work: string, selected: PreviewSlot) {
 	const dir = join(work, "state", "acceptance");
 	const entries = existsSync(dir)
 		? readdirSync(dir, { withFileTypes: true }).filter(
-				(e) => e.isDirectory() && e.name.startsWith("p1-task-"),
+				(e) => e.isDirectory() && e.name.startsWith(selected + "-task-"),
 			)
 		: [];
 	assert(entries.length === 1, "PREVIEW_ACCEPT_RECEIPT_UNAVAILABLE");
@@ -58,6 +62,26 @@ const services = { deployed, restorePreviewMaterial, installedPreviewRelease };
 
 export function acceptPreview(context: Context, io = services) {
 	const { slot, work, env, releaseFile, kube, command } = context;
+	const selected = previewSlot(slot.id);
+	const namespace = previewNamespace(selected);
+	const environment = join(slot.laneRoot, "environments", selected);
+	const read = (file: string) => {
+		try {
+			const value = JSON.parse(readFileSync(file, "utf8"));
+			assert(value && typeof value === "object" && !Array.isArray(value));
+			return value;
+		} catch {
+			throw new Error("PREVIEW_ACCEPT_INPUT_REQUIRED");
+		}
+	};
+	const inputs = read(join(slot.laneRoot, ".secrets", selected, "material", "task-acceptance.json"));
+	const certificate = read(join(environment, "certificate.json"));
+	const oidc = read(join(environment, "oidc-acceptance.json"));
+	const origin = typeof certificate.publicOrigin === "string" ? URL.parse(certificate.publicOrigin) : null;
+	assert(origin?.protocol === "https:" && origin.origin === certificate.publicOrigin && origin.hostname === certificate.ingress?.host &&
+		oidc.origin === origin.origin && typeof oidc.receiptSha256 === "string" && /^[a-f0-9]{64}$/u.test(oidc.receiptSha256) &&
+		oidc.users?.boundInDeploymentIdentities === true && typeof oidc.users.owner === "string" && /^[a-f0-9]{16}$/u.test(oidc.users.owner),
+	"PREVIEW_ACCEPT_INPUT_REQUIRED");
 	const state = io.deployed(context);
 	const installed = io.restorePreviewMaterial(slot).identity;
 	assert(installed, "PREVIEW_ACCEPT_INSTALLATION_MISSING");
@@ -73,16 +97,6 @@ export function acceptPreview(context: Context, io = services) {
 		attempt,
 	};
 	io.installedPreviewRelease(releaseFile, state, env);
-	const inputs = JSON.parse(
-		readFileSync(
-			join(slot.laneRoot, ".secrets/p1/material/task-acceptance.json"),
-			"utf8",
-		),
-	);
-	assert(
-		inputs && typeof inputs === "object" && !Array.isArray(inputs),
-		"PREVIEW_ACCEPT_INPUT_REQUIRED",
-	);
 
 	// Reserve a fresh admission before POST. A failed runner can only resume the original Tasks.
 	const claimName = "preview-accept-" + run + "-started";
@@ -135,15 +149,17 @@ export function acceptPreview(context: Context, io = services) {
 		const selected = JSON.parse(
 			Buffer.from(saved.data?.selection ?? "", "base64").toString("utf8"),
 		);
+		assert(selected && typeof selected === "object", "PREVIEW_ACCEPT_CLAIM_INVALID");
 		previewRun(selected.run, selected.attempt);
 		inputs.recheck = selected;
-	} else {
-		const selected = inputs.recheck ?? { run, attempt };
-		previewRun(selected.run, selected.attempt);
+	}
+	const { recheck } = parsePreviewTaskInput(inputs, "PREVIEW_ACCEPT_INPUT_REQUIRED", context.prepareAgentSchema);
+	if (!claim) {
+		const { runId, attempt: originalAttempt } = previewRun(recheck?.run ?? run, recheck?.attempt ?? attempt);
 		create(
 			secret(claimName, {
 				selection: Buffer.from(
-					JSON.stringify({ run: selected.run, attempt: selected.attempt }),
+					JSON.stringify({ run: runId, attempt: originalAttempt }),
 				).toString("base64"),
 			}),
 		);
@@ -165,7 +181,7 @@ export function acceptPreview(context: Context, io = services) {
 	);
 	const name = "preview-accept-" + run + "-" + attempt;
 	let evidenceUid: string | undefined;
-	if (!inputs.recheck) {
+	if (!recheck) {
 		const pending = JSON.stringify({
 			apiVersion: "v1",
 			kind: "Secret",
@@ -192,8 +208,12 @@ export function acceptPreview(context: Context, io = services) {
 	} catch {
 		// The private harness also writes a bounded receipt for business failures.
 	}
-	const raw = receiptFrom(work);
+	const raw = receiptFrom(work, selected);
 	const receipt = JSON.parse(raw);
+	assert(selected === "p1" && receipt.slot === undefined ||
+		(receipt.slot === selected && receipt.namespace === namespace &&
+			typeof receipt.primarySubjectVerified === "boolean" && receipt.subjectCount === (receipt.primarySubjectVerified ? 1 : 0)),
+		"PREVIEW_ACCEPT_RECEIPT_INVALID");
 	const outcome = acceptOutcome(receipt, expected);
 	assert.deepEqual(
 		io.deployed(context),
@@ -205,7 +225,7 @@ export function acceptPreview(context: Context, io = services) {
 			installed.uid,
 		"PREVIEW_ACCEPT_INSTALLATION_CHANGED",
 	);
-	if (!inputs.recheck) {
+	if (!recheck) {
 		assert(
 			receipt.kind === "agent-infra-hosted-task-accept" &&
 				receipt.sourceSha === expected.sourceSha &&
@@ -225,6 +245,7 @@ export function acceptPreview(context: Context, io = services) {
 		assert(
 			evidenceUid &&
 				object.metadata?.uid === evidenceUid &&
+				object.metadata.name === name && object.metadata.namespace === namespace &&
 				object.metadata.resourceVersion &&
 				!object.metadata.deletionTimestamp,
 			"PREVIEW_ACCEPT_INSTALLATION_CHANGED",

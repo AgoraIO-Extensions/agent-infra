@@ -25,17 +25,19 @@ if [[ ${1:-} == kubectl ]]; then
 	exit 0
 fi
 
-fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 \
-	4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz"
-tar -xzf "$tools/download/gh.tgz" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
+if [[ ${1:-} != kubectl-pnpm ]]; then
+	fetch https://api.github.com/repos/cli/cli/releases/assets/679195621 \
+		4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d "$tools/download/gh.tgz"
+	tar -xzf "$tools/download/gh.tgz" -C "$tools/bin" --strip-components=2 gh_2.103.3_linux_amd64/bin/gh
 
-fetch https://get.helm.sh/helm-v3.18.5-linux-amd64.tar.gz \
-	9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/download/helm.tgz"
-tar -xzf "$tools/download/helm.tgz" -C "$tools/bin" --strip-components=1 linux-amd64/helm
+	fetch https://get.helm.sh/helm-v3.18.5-linux-amd64.tar.gz \
+		9879bf9c471cdecbbee5ee17cf1de1849b0ffd12871ea01f17ede6861d7134f5 "$tools/download/helm.tgz"
+	tar -xzf "$tools/download/helm.tgz" -C "$tools/bin" --strip-components=1 linux-amd64/helm
 
-fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 \
-	504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9 "$tools/download/helm-diff.tgz"
-tar -xzf "$tools/download/helm-diff.tgz" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
+	fetch https://api.github.com/repos/databus23/helm-diff/releases/assets/589788383 \
+		504e99410611daa70702362e1b10dc74929df8a912cb3f6b5d21d1ee9d0cb7d9 "$tools/download/helm-diff.tgz"
+	tar -xzf "$tools/download/helm-diff.tgz" -C "$tools/helm-plugins" diff/plugin.yaml diff/bin/diff
+fi
 
 fetch https://registry.npmmirror.com/pnpm/-/pnpm-11.20.0.tgz \
 	34e198cb1e43237517ecedfd31f9ae26a6c0a3e5366ce58a2d05f4b21fb5f19a "$tools/download/pnpm.tgz"
@@ -46,4 +48,6 @@ chmod 0755 "$tools/bin/pnpm"
 
 rm -rf "$tools/download"
 echo "$tools/bin" >> "${GITHUB_PATH:?}"
-echo "HELM_PLUGINS=$tools/helm-plugins" >> "${GITHUB_ENV:?}"
+if [[ ${1:-} != kubectl-pnpm ]]; then
+	echo "HELM_PLUGINS=$tools/helm-plugins" >> "${GITHUB_ENV:?}"
+fi

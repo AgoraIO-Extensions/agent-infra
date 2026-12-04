@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { fail, instant, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
@@ -32,7 +33,6 @@ import {
 	networkPolicyVariantsV1,
 	parseNetworkPolicyDeploymentConfigV1,
 	resolveWorkerEffectiveEgressV1,
-	splitNetworkPolicyVariantV1,
 } from "../../packages/platform-core/src/workload-network-policy.ts";
 
 import {
@@ -43,18 +43,12 @@ import {
 	validateSessionRuntimePlacementV1,
 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 
-export { labelsSatisfySelectorV1, matchesComputeLabelsV1, networkPolicySpecSha256V1 };
+export { labelsSatisfySelectorV1, matchesComputeLabelsV1, networkPolicySpecSha256V1, NetworkPolicyEnforcementError };
 
 const defaultComputes = { agent: "eci", session: "eci" };
 export function probedRuntime(probes) {
 	const providers = new Set(probes.map((probe) => probe.destination.compute ?? "eci"));
 	return providers.size > 1 ? "mixed" : [...providers][0];
-}
-function validateComputes(value) {
-	record(value, ["agent", "session"], "EVIDENCE_INVALID");
-	if (Object.values(value).some((compute) => !["eci", "acs"].includes(compute)))
-		fail("EVIDENCE_INVALID");
-	return value;
 }
 
 export { maxEvidenceAgeMs };
@@ -63,9 +57,6 @@ const ownerLabel = agentNetworkPolicyOwnerLabelV1;
 const placementAnnotation = "agent-infra.agora.io/agent-workload-placement";
 const placementEnvironment = "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT";
 const maintenancePlacementEnvironment = "AGENT_INFRA_MAINTENANCE_PLACEMENT";
-const uidPattern =
-	/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const namePattern = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
 const providerToleration = {
 	key: "virtual-kubelet.io/provider",
 	operator: "Equal",
@@ -74,36 +65,6 @@ const providerToleration = {
 };
 const blocked = new Set(["timeout", "refused", "reset"]);
 
-export class NetworkPolicyEnforcementError extends Error {
-	constructor(code, facts) {
-		super(code);
-		this.code = code;
-		this.facts = facts;
-	}
-}
-const fail = (code) => {
-	throw new NetworkPolicyEnforcementError(code);
-};
-const record = (value, keys, code) => {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).sort().join(",") !== [...keys].sort().join(",")
-	)
-		fail(code);
-	return value;
-};
-const text = (value, pattern, code) => {
-	if (typeof value !== "string" || !pattern.test(value)) fail(code);
-	return value;
-};
-const instant = (value, code) => {
-	const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
-	if (!Number.isFinite(time) || new Date(time).toISOString() !== value)
-		fail(code);
-	return time;
-};
 const canonical = canonicalJsonValueV1;
 const same = (a, b) =>
 	JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
@@ -465,11 +426,12 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 	};
 }
 
-const platformSessionNamespace = "agent-infra-preview-p1";
+const platformPreviewSlot = (namespace) => /^agent-infra-preview-(p[1-5])$/u.exec(namespace)?.[1];
 
 export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kubectl) {
 	const production = namespace === "agent-infra";
-	if (!production && namespace !== platformSessionNamespace) return undefined;
+	const preview = platformPreviewSlot(namespace);
+	if (!production && !preview) return undefined;
 	const name = namespace + "-session-eci";
 	const documents = renderedDocuments(renderedManifest);
 	if (documents.some((doc) =>
@@ -496,7 +458,7 @@ export function readPlatformSessionAdmissionV1(renderedManifest, namespace, kube
 			? manager === "Helm" && release === "agent-infra" &&
 				metadata?.annotations?.["meta.helm.sh/release-namespace"] === "agent-infra"
 			: manager === "agent-infra-preview-installer" && release === undefined &&
-				metadata?.annotations?.["agent-infra.agora.io/p1-platform"] === "p1";
+				metadata?.annotations?.[`agent-infra.agora.io/${preview}-platform`] === preview;
 		if (object?.kind !== kind || object.apiVersion !== "admissionregistration.k8s.io/v1" ||
 			metadata?.name !== expectedName || metadata.namespace || metadata.deletionTimestamp || !owned)
 			fail("SESSION_PLACEMENT_UNPROVEN");
@@ -546,7 +508,7 @@ export function renderedWorkloadPlacementV1(renderedManifest, namespace, platfor
 	if (!target.placement) fail("WORKER_PLACEMENT_MISSING");
 	let admissionDocuments = target.documents;
 	if (platformSessionAdmission) {
-		if (![platformSessionNamespace, "agent-infra"].includes(namespace) || target.requiredComputes.includes("acs") ||
+		if ((!platformPreviewSlot(namespace) && namespace !== "agent-infra") || target.requiredComputes.includes("acs") ||
 			target.computes.session !== "eci") fail("SESSION_PLACEMENT_UNPROVEN");
 		admissionDocuments = [...admissionDocuments, ...platformSessionAdmission];
 	}
@@ -789,19 +751,6 @@ export function assertSessionEciAdmissionRenderedV1(
 }
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
-const hex64 = /^[a-f0-9]{64}$/;
-const labelMap = (value, code) => {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).length > 64 ||
-		Object.values(value).some((label) => typeof label !== "string")
-	)
-		fail(code);
-	return value;
-};
-
 /** SHA-256 of the normalized Worker placement fields (`placement.selectorSha256`). */
 export function placementSelectorSha256V1(
 	architecture,
@@ -817,217 +766,6 @@ export function placementSelectorSha256V1(
 			}),
 		),
 	);
-}
-
-const variantSubstitutionKeys = (variant) => {
-	const { base } = splitNetworkPolicyVariantV1(variant);
-	if (base === "multi-service-migration") return ["agentSelector"];
-	if (base.startsWith("multi-service-")) return ["agentSelector", "service"];
-	return ["agentSelector", "port", "workerSource"];
-};
-
-function parseEvidence(value) {
-	const evidence = record(
-		value,
-		[
-			"schemaVersion",
-			"kind",
-			"cluster",
-			"namespace",
-			"enforcer",
-			"placement",
-			"nodes",
-			"probes",
-			"networkPolicy",
-			"observedAt",
-			"expiresAt",
-		],
-		"EVIDENCE_INVALID",
-	);
-	if (
-		evidence.schemaVersion !== 1 ||
-		evidence.kind !== "agent-infra-networkpolicy-enforcement-evidence"
-	)
-		fail("EVIDENCE_INVALID");
-	record(
-		evidence.cluster,
-		["kubeSystemNamespaceUid", "clusterId"],
-		"EVIDENCE_INVALID",
-	);
-	text(evidence.cluster.kubeSystemNamespaceUid, uidPattern, "EVIDENCE_INVALID");
-	text(evidence.cluster.clusterId, /^[A-Za-z0-9-]{1,64}$/, "EVIDENCE_INVALID");
-	record(evidence.namespace, ["name", "uid"], "EVIDENCE_INVALID");
-	text(
-		evidence.namespace.name,
-		/^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/,
-		"EVIDENCE_INVALID",
-	);
-	text(evidence.namespace.uid, uidPattern, "EVIDENCE_INVALID");
-	// The managed Poseidon configuration is unobservable; there is no readback to bind.
-	record(
-		evidence.enforcer,
-		["runtime", "component", "version"],
-		"EVIDENCE_INVALID",
-	);
-	if (evidence.enforcer.version !== "unobservable") fail("EVIDENCE_INVALID");
-	record(
-		evidence.placement,
-		[
-			"architecture",
-			"legacyUnplaced",
-			"selectorSha256",
-			...(evidence.placement?.computes === undefined ? [] : ["computes"]),
-		],
-		"EVIDENCE_INVALID",
-	);
-	text(evidence.placement.selectorSha256, hex64, "EVIDENCE_INVALID");
-	if (evidence.placement.computes !== undefined)
-		validateComputes(evidence.placement.computes);
-	if (
-		!["amd64", "arm64"].includes(evidence.placement.architecture) ||
-		!["retain-until-lifecycle", "reject"].includes(
-			evidence.placement.legacyUnplaced,
-		)
-	)
-		fail("EVIDENCE_INVALID");
-	for (const list of [evidence.nodes, evidence.probes])
-		if (!Array.isArray(list) || list.length > 512) fail("EVIDENCE_INVALID");
-	for (const node of evidence.nodes) {
-		record(node, ["name", "uid"], "EVIDENCE_INVALID");
-		text(node.name, namePattern, "EVIDENCE_INVALID");
-		text(node.uid, uidPattern, "EVIDENCE_INVALID");
-	}
-	record(evidence.networkPolicy, ["templateSha256"], "EVIDENCE_INVALID");
-	labelMap(evidence.networkPolicy.templateSha256, "EVIDENCE_INVALID");
-	for (const digest of Object.values(evidence.networkPolicy.templateSha256))
-		text(digest, hex64, "EVIDENCE_INVALID");
-	for (const probe of evidence.probes) {
-		record(
-			probe,
-			["destination", "policy", "allow", "deny", "recovery", "nonWorker"],
-			"EVIDENCE_INVALID",
-		);
-		record(
-			probe.destination,
-			[
-				"pod",
-				"uid",
-				"nodeName",
-				"port",
-				"controller",
-				...(evidence.placement.computes === undefined
-					? []
-					: ["compute", "instanceId"]),
-			],
-			"EVIDENCE_INVALID",
-		);
-		if (evidence.placement.computes !== undefined) {
-			if (!["eci", "acs"].includes(probe.destination.compute))
-				fail("EVIDENCE_INVALID");
-			text(
-				probe.destination.instanceId,
-				new RegExp(`^${probe.destination.compute}-[a-z0-9]{1,64}$`),
-				"EVIDENCE_INVALID",
-			);
-			if (
-				!matchesComputeLabelsV1(
-					probe.destination.compute,
-					probe.policy?.podLabels?.target,
-				)
-			)
-				fail("PROBE_COMPUTE_MISMATCH");
-		}
-		text(probe.destination.pod, namePattern, "EVIDENCE_INVALID");
-		text(probe.destination.uid, uidPattern, "EVIDENCE_INVALID");
-		text(probe.destination.nodeName, namePattern, "EVIDENCE_INVALID");
-		if (
-			!Number.isSafeInteger(probe.destination.port) ||
-			probe.destination.port < 1 ||
-			probe.destination.port > 65_535
-		)
-			fail("EVIDENCE_INVALID");
-		record(
-			probe.destination.controller,
-			["kind", "name", "uid"],
-			"EVIDENCE_INVALID",
-		);
-		if (
-			!["StatefulSet", "Deployment", "Job"].includes(
-				probe.destination.controller.kind,
-			)
-		)
-			fail("EVIDENCE_INVALID");
-		text(probe.destination.controller.name, namePattern, "EVIDENCE_INVALID");
-		text(probe.destination.controller.uid, uidPattern, "EVIDENCE_INVALID");
-		record(
-			probe.policy,
-			[
-				"name",
-				"uid",
-				"variant",
-				"substitutions",
-				"podLabels",
-				"instantiatedSha256",
-			],
-			"EVIDENCE_INVALID",
-		);
-		text(probe.policy.name, namePattern, "EVIDENCE_INVALID");
-		text(probe.policy.uid, uidPattern, "EVIDENCE_INVALID");
-		text(probe.policy.instantiatedSha256, hex64, "EVIDENCE_INVALID");
-		if (typeof probe.policy.variant !== "string") fail("EVIDENCE_INVALID");
-		try {
-			splitNetworkPolicyVariantV1(probe.policy.variant);
-		} catch {
-			fail("PROBE_POLICY_MISMATCH");
-		}
-		const substitutions = record(
-			probe.policy.substitutions,
-			variantSubstitutionKeys(probe.policy.variant),
-			"PROBE_SUBSTITUTION_INVALID",
-		);
-		record(
-			substitutions.agentSelector,
-			["key", "value"],
-			"PROBE_SUBSTITUTION_INVALID",
-		);
-		if (
-			typeof substitutions.agentSelector.key !== "string" ||
-			typeof substitutions.agentSelector.value !== "string" ||
-			!substitutions.agentSelector.key ||
-			!substitutions.agentSelector.value
-		)
-			fail("PROBE_SUBSTITUTION_INVALID");
-		if ("workerSource" in substitutions) {
-			labelMap(substitutions.workerSource, "PROBE_SUBSTITUTION_INVALID");
-			if (Object.keys(substitutions.workerSource).length === 0)
-				fail("PROBE_SUBSTITUTION_INVALID");
-		}
-		if (
-			"port" in substitutions &&
-			(!Number.isSafeInteger(substitutions.port) ||
-				substitutions.port < 1 ||
-				substitutions.port > 65_535)
-		)
-			fail("PROBE_SUBSTITUTION_INVALID");
-		if (
-			"service" in substitutions &&
-			(typeof substitutions.service !== "string" || !substitutions.service)
-		)
-			fail("PROBE_SUBSTITUTION_INVALID");
-		record(
-			probe.policy.podLabels,
-			["target", "workerSource", "nonWorkerSource"],
-			"EVIDENCE_INVALID",
-		);
-		for (const labels of Object.values(probe.policy.podLabels))
-			labelMap(labels, "EVIDENCE_INVALID");
-		for (const step of ["allow", "recovery", "nonWorker"])
-			if (probe[step] !== null)
-				record(probe[step], ["at", "outcome"], "EVIDENCE_INVALID");
-		if (probe.deny !== null)
-			record(probe.deny, ["at", "outcome", "policyUid"], "EVIDENCE_INVALID");
-	}
-	return evidence;
 }
 
 // Runs in an isolated child: no network, no child processes, only the copied module readable.
@@ -1352,7 +1090,7 @@ export function validateNetworkPolicyEnforcementV1({
 	publicationCompanionForImage,
 	now = Date.now(),
 }) {
-	const evidence = parseEvidence(input);
+	const evidence = parseNetworkPolicyEvidence(input);
 	const rendered = renderedWorkloadPlacementV1(
 		renderedManifest,
 		evidence.namespace.name,
@@ -1378,15 +1116,7 @@ export function validateNetworkPolicyEnforcementV1({
 	if (evidence.enforcer.component !== "poseidon" || !["eci", "acs", "mixed"].includes(evidence.enforcer.runtime))
 		fail("ENFORCER_UNSUPPORTED");
 
-	const observedAt = instant(evidence.observedAt, "EVIDENCE_INVALID");
-	const expiresAt = instant(evidence.expiresAt, "EVIDENCE_INVALID");
-	if (observedAt > now || expiresAt <= observedAt) fail("EVIDENCE_INVALID");
-	if (
-		now >= expiresAt ||
-		now - observedAt > maxEvidenceAgeMs ||
-		expiresAt - observedAt > maxEvidenceAgeMs
-	)
-		fail("EVIDENCE_EXPIRED");
+	const { observedAt } = verifyNetworkPolicyEvidenceTime(evidence, now);
 
 	if (
 		observed.kubeSystemNamespaceUid !==
