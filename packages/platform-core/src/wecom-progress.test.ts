@@ -126,7 +126,7 @@ describe("normal WeCom stream", () => {
 		[["</thinking> \n答案"], "答案"],
 		[["前缀", "</THINK>正文"], "前缀正文"],
 		[["<THINKING>只有隐藏文本"], ""],
-	])("projects the pinned Hermes preview for %j", (textDeltas, expected) => {
+	])("projects the visible WeCom preview for %j", (textDeltas, expected) => {
 		expect(
 			composeWecomProgressTextV1({
 				snapshot: { textDeltas, answerComplete: true },
