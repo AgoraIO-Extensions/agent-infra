@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -8,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
 	validatePreviewCapacity,
 	verifyPreviewMaterialProjection,
+	verifyPreviewSlotMaterial,
 } from "../deploy/ack/preview-material.ts";
 
 const capacity = {
@@ -178,4 +185,117 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 		"https://p1.example.test/api/connection-installations/callback";
 	write(file, values);
 	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.wecom.enabled = false;
+	values.platformApi.connectionSystemAccess = { enabled: false };
+	delete values.platformApi.connectionCallbackAuthSecretRef;
+	values.connectionManualInstallation = { enabled: false };
+	write(file, values);
+	await assert.doesNotReject(render);
+	values.platformApi.connectionSystemAccess = {
+		enabled: true,
+		oauthCallbackUrl: `${origin}/api/connection-installations/callback`,
+	};
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.platformApi.connectionCallbackAuthSecretRef = field("callback");
+	write(file, values);
+	await assert.doesNotReject(render);
+	values.connectionManualInstallation = { enabled: true };
+	write(file, values);
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+	values.connectionManualInstallation = { enabled: false };
+	values.platformApi.connectionSystemAccess = { enabled: false };
+	write(file, values);
+	keys.splice(keys.indexOf("keyring.pem"), 1);
+	write(".secrets/p2/secrets.json", {
+		items: {
+			[name]: {
+				keys: Object.fromEntries(keys.map((key) => [key, "material/fixture"])),
+			},
+		},
+	});
+	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+});
+
+test("Web-only slot keeps OIDC and verifies the configured userid factory independently of messaging", async (t) => {
+	const work = realpathSync(
+		mkdtempSync(join(tmpdir(), "preview-web-material-")),
+	);
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	function write(relative, data) {
+		const file = join(work, relative);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof data === "string" ? data : JSON.stringify(data),
+			{ mode: 0o600 },
+		);
+	}
+	const base = ".secrets/p2";
+	const namespace = "agent-infra-preview-p2";
+	write("environments/p2/lane.json", {
+		environment: "p2",
+		namespace,
+		release: "agent-infra",
+		cluster: { kubeSystemUid: "synthetic" },
+	});
+	write("environments/p2/template-preflight.json", approved);
+	write(`${base}/material/installation.json`, {
+		schemaVersion: 1,
+		environment: "p2",
+		namespace,
+		installationId: "aaaa1111-2222-3333-4444-aaaa22223333",
+	});
+	write(`${base}/secrets.json`, { items: {} });
+	write(`${base}/config/worker/session-capacity.json`, capacity);
+	for (const role of ["api", "worker"]) {
+		write(`${base}/config/${role}/oidc.json`, {
+			corporationId: "synthetic-corp",
+			directorySource: "enterprise-tools",
+			issuer: "https://oidc.example.test",
+			clientId: "synthetic",
+		});
+		write(
+			`${base}/config/${role}/configuration.mjs`,
+			"export const setting = 'no sender converter'\n",
+		);
+	}
+	for (const name of [
+		"encryption-public.json",
+		"runtime-grant-public.pem",
+		"object-storage-credentials.json",
+		"file-signing.pem",
+		"file-signing-public.pem",
+		"skill-signer.pem",
+		"skill-signer-public.pem",
+		"relay-key",
+	])
+		write(`${base}/material/${name}`, "a".repeat(40));
+	const slot = { id: "p2", laneRoot: work, kubeconfig: "unused" };
+	await assert.doesNotReject(() => verifyPreviewSlotMaterial(slot, false));
+	await assert.rejects(
+		() => verifyPreviewSlotMaterial(slot, true),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	write(
+		`${base}/config/worker/configuration.mjs`,
+		'export const converter = read("wecom-userid-app.json");',
+	);
+	await assert.rejects(
+		() => verifyPreviewSlotMaterial(slot, false),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
+	write(`${base}/config/worker/wecom-userid-app.json`, {
+		corpId: "synthetic-corp",
+		corpSecret: "synthetic",
+	});
+	await assert.doesNotReject(() => verifyPreviewSlotMaterial(slot, false));
+	write(`${base}/config/api/oidc.json`, {
+		issuer: "https://oidc.example.test",
+		clientId: "synthetic",
+	});
+	await assert.rejects(
+		() => verifyPreviewSlotMaterial(slot, false),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/,
+	);
 });

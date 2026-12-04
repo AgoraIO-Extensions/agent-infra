@@ -50,6 +50,19 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
 	}
 	if (!paths.required.every(path => blobs.has(path))) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+	const reference = blobs.get(`environments/${slot}/deploy-materials.json`);
+	if (reference) {
+		// A declared non-Git target must not be in the repository. Check tree names before reading any payload blob.
+		check(reference.mode === "100644");
+		let descriptor;
+		try { descriptor = JSON.parse(git("cat-file", "blob", reference.object).toString("utf8")); }
+		catch { throw new Error("PREVIEW_DEPLOY_INPUT_INVALID"); }
+		check(descriptor?.files && typeof descriptor.files === "object" && !Array.isArray(descriptor.files));
+		for (const file of Object.keys(descriptor.files)) {
+			const path = paths.secrets + file;
+			check(paths.allowed(path) && ![...blobs.keys()].some(key => key === path || key.startsWith(path + "/") || path.startsWith(key + "/")));
+		}
+	}
 	let size = 0;
 	const files: Record<string,string> = Object.create(null);
 	for (const [path, blob] of blobs) {

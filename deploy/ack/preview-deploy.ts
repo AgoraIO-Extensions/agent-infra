@@ -8,6 +8,7 @@ import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
 import { readPreviewBrowserSite, verifyBrowserSiteAdmission } from "./preview-browser-acceptance-site.ts";
 import { bootstrapPreviewInstallation, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, restorePreviewMaterial } from "./preview-installation.ts";
@@ -220,6 +221,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
+				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
 				Object.assign(env, networkPolicyEnvironment(laneRoot, inputs.slot));
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
 				const browserSite = await readPreviewBrowserSite(slot, liveUid);
@@ -227,8 +229,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
-				await verifyPreviewSlotMaterial(slot);
-				await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				const messagingEnabled = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
+				await verifyPreviewSlotMaterial(slot, messagingEnabled);
 				appendFileSync(fd, "check release images\n");
 				await verifyPreviewPullImages(slot, target);
 				const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
@@ -239,50 +241,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const { applyPreviewHelm } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-helm-write.ts")).href);
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
+				assertMaterialsCurrent?.();
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace,
-					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), destroy,
+					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), uid => { assertMaterialsCurrent?.(); destroy(uid); },
 					(runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
+				assertMaterialsCurrent?.();
 				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
 				persistPreviewMaterial(slot, prepared);
-				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, browserSite });
-				const after = previewStatus("status", env);
-				assert("state" in after && after.state === "deployed" && after.slot === inputs.slot && after.sourceSha === inputs.sourceSha &&
-					after.branchSha256 === branchHash(inputs.branch) && after.revision === rollout.revision && after.sourceRun ===
-					"https://github.com/" + repository + "/actions/runs/" + original.GITHUB_RUN_ID + "/attempts/" + original.GITHUB_RUN_ATTEMPT,
-					"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
-				result.revision = after.revision;
-				result.sourceSha = after.sourceSha;
-			}
-		}
-		result.passed = true;
-	} finally {
-		closeSync(fd);
-		try {
-			if (logsReady) result.logParts = savePreviewLog(log, original.GITHUB_RUN_ID!, original.GITHUB_RUN_ATTEMPT!,
-				body => { kube(["create", "-n", logNamespace, "-f", "-", "-o", "name"], body); }, inputs.slot);
-		} catch {
-			result.passed = false;
-			throw new Error("PREVIEW_LOG_WRITE_FAILED");
-		} finally {
-			rmSync(work, { recursive: true, force: true });
-			console.log(JSON.stringify(result));
-			if (original.GITHUB_STEP_SUMMARY) appendFileSync(original.GITHUB_STEP_SUMMARY, JSON.stringify(result) + "\n");
-		}
-	}
-}
-
-if (import.meta.main) {
-	try {
-		if (process.argv[2] === "plan-destroy") captureDestroyTarget(process.env);
-		else {
-			assert(process.argv.length === 2, "PREVIEW_COMMAND_INVALID");
-			await deployPreview(process.env);
-		}
-	} catch (error) {
-		const message = error instanceof Error ? error.message : "";
-		console.error(/^PREVIEW_[A-Z_]+$/u.test(message) ? message : "PREVIEW_DEPLOYMENT_FAILED");
-		process.exitCode = 1;
-	}
-}
+				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, browserSite, assertMaterialsCurrent });

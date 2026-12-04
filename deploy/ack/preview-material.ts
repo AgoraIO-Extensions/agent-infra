@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { isAbsolute, join, posix } from "node:path";
 import {
@@ -61,7 +61,7 @@ export function validatePreviewCapacity(capacity: any, settings: any) {
 	} catch { throw new Error("PREVIEW_SLOT_CAPACITY_INVALID"); }
 }
 
-export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot) {
+export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, messagingEnabled = false) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const secrets = join(root, ".secrets", selected);
@@ -93,8 +93,15 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot) {
 			"file-signing.pem", "file-signing-public.pem", "skill-signer.pem", "skill-signer-public.pem"])
 			assert(supplied(await read("material/" + name)));
 		for (const role of ["api", "worker"]) {
-			const app = await input("config/" + role + "/wecom-userid-app.json");
-			assert(app.corpId === api.corporationId && supplied(app.corpSecret));
+			const directory = "config/" + role;
+			const credentials = directory + "/wecom-userid-app.json";
+			// The deployed configuration factory can construct the userid converter even with messaging disabled.
+			const modules = readdirSync(join(secrets, directory)).filter(name => name.endsWith(".mjs"));
+			const factoryInputs = await Promise.all(modules.map(name => read(directory + "/" + name)));
+			if (messagingEnabled || existsSync(join(secrets, credentials)) || factoryInputs.some(module => module.includes("wecom-userid-app.json"))) {
+				const app = await input(credentials);
+				assert(app.corpId === api.corporationId && supplied(app.corpSecret));
+			}
 		}
 		assert(/^[!-~]{32,4096}$/u.test((await read("material/relay-key")).trim()));
 	} catch (error) {
@@ -147,9 +154,10 @@ export async function verifyPreviewMaterialProjection(
 		const values = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
 		assert(values.origin === origin && values.ingress?.enabled === true && values.ingress?.host === host &&
 			values.ingress?.className === "new-magic-nginx" && values.ingress.tlsSecret === certificate.ingress.tlsSecret &&
-			values.chartSecrets === true && values.configuration === true && values.wecom === true && values.loginMode === "oidc");
-		assert(values.callback === origin + "/api/connection-installations/callback" &&
-			typeof values.systemAccess === "boolean" && values.manual?.enabled === values.systemAccess);
+			values.chartSecrets === true && values.configuration === true && typeof values.wecom === "boolean" && values.loginMode === "oidc");
+		assert(typeof values.systemAccess === "boolean" && typeof values.manual?.enabled === "boolean" &&
+			(!values.manual.enabled || values.systemAccess) &&
+			(!values.systemAccess && !values.callback || values.callback === origin + "/api/connection-installations/callback"));
 		const manifest = JSON.parse((await readPreviewInput(secrets, "secrets.json")).toString("utf8"));
 		const getSecret = async (ref: { name?: string; key?: string }) => {
 			assert(ref && supplied(ref.name) && supplied(ref.key));
@@ -159,14 +167,17 @@ export async function verifyPreviewMaterialProjection(
 			return text;
 		};
 		await getSecret(values.oidc);
-		assert(/^[!-~]{16,4096}$/u.test(await getSecret(values.callbackAuth)));
+		if (values.systemAccess || values.callbackAuth?.name || values.callbackAuth?.key)
+			assert(/^[!-~]{16,4096}$/u.test(await getSecret(values.callbackAuth)));
 		const { manual, secrets: names, postgres, storage } = values;
-		for (const ref of [manual.hostCaSecretRef, manual.workerCaSecretRef]) await getSecret(ref);
-		for (const ref of [manual.readbackTlsSecretRef, manual.hostTlsSecretRef]) {
-			await getSecret({ name: ref.name, key: ref.certKey });
-			await getSecret({ name: ref.name, key: ref.keyKey });
+		if (manual.enabled) {
+			for (const ref of [manual.hostCaSecretRef, manual.workerCaSecretRef]) await getSecret(ref);
+			for (const ref of [manual.readbackTlsSecretRef, manual.hostTlsSecretRef]) {
+				await getSecret({ name: ref.name, key: ref.certKey });
+				await getSecret({ name: ref.name, key: ref.keyKey });
+			}
+			if (manual.keyringSecretRef?.name || manual.keyringSecretRef?.key) await getSecret(manual.keyringSecretRef);
 		}
-		await getSecret(manual.keyringSecretRef?.name ? manual.keyringSecretRef : { name: names.workerKeyring, key: "keyring.pem" });
 		for (const [name, ...keyNames] of [
 			[postgres.adminSecret, "password"], [postgres.initializationSecret, "01-roles.sql"],
 			[names.database, "url"], [names.directoryDatabase, "url"], [names.directoryMigrationDatabase, "url"],
@@ -198,6 +209,7 @@ export async function verifyPreviewMaterialProjection(
 				for (const entry of services) await projectedFile(entry.tokenFile);
 			}
 		}
+		return values.wecom as boolean;
 	} catch { throw new Error(invalid); }
 	finally { rmSync(directory, { recursive: true, force: true }); }
 }

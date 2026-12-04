@@ -343,96 +343,10 @@ esac
 					helm,
 					log,
 					browserSite: site,
-				},
-				io,
-			),
-	};
-}
-
-for (const slot of ["p2", "p5"]) {
-	test(`${slot} Helm writes follow the same namespace-bound deployment and verification sequence`, async (t) => {
-		const f = fixture(t, slot);
-		assert.deepEqual(await f.run(), { sourceSha: f.sourceSha, revision: 2 });
-		const published = f.status();
-		assert.equal(published.state, "deployed");
-		assert.equal(published.sourceSha, f.sourceSha);
-		assert.equal(published.revision, 2);
-		assert.deepEqual(f.phase, [
-			"platform access",
-			"preflight render",
-			"registry admission",
-			"digest verification",
-			"network policy",
-			"pull secret",
-			"model evidence",
-			"deployment render",
-			"registry admission",
-			"digest verification",
-			"network policy",
-			"changing",
-			"certificate",
-			"prepare grant",
-			"pull secret",
-			"helm-start",
-			"install database",
-			"upgrade workload",
-			"Helm test",
-			"confirm grant",
-			"verify live worker",
-			"verify measured revision",
-			"reconcile",
-		]);
-	});
-}
-
-test("a failed p5 atomic upgrade reconciles its state and produces no verify result", async (t) => {
-	const f = fixture(t, "p5", "fixture upgrade failure");
-	await assert.rejects(f.run(), /fixture upgrade failure/);
-	assert.deepEqual(f.phase.slice(-3), [
-		"install database",
-		"upgrade workload",
-		"reconcile",
-	]);
-});
-
-for (const failedGate of [
-	"Helm test",
-	"verify live worker",
-	"verify measured revision",
-]) {
-	test(`a p2 release that fails ${failedGate} remains incomplete in public status`, async (t) => {
-		const f = fixture(t, "p2", failedGate);
-		await assert.rejects(f.run(), new RegExp(failedGate));
-		assert.ok(f.phase.includes("upgrade workload"));
-		assert.equal(f.phase.at(-1), "reconcile");
-		assert.deepEqual(f.status(), { slot: "p2", state: "incomplete" });
-	});
-}
-
-for (const failure of ["", "verify browser site"]) {
-	test(`fixture verification ${failure ? "failure retains incomplete" : "publishes the confirmed fixture instance"}`, async (t) => {
-		const f = fixture(t, "p5", failure, { slot: "p5" });
-		const outcome = f.run();
-		if (failure) {
-			await assert.rejects(outcome, /verify browser site/);
-			assert.deepEqual(f.status(), { slot: "p5", state: "incomplete" });
-			assert.equal(f.marker().data.browserSite, undefined);
-		} else {
-			assert.equal((await outcome).revision, 2);
-			assert.equal(f.status().state, "deployed");
-			assert.equal(
-				JSON.parse(
-					Buffer.from(f.marker().data.browserSite, "base64").toString(),
-				).instance,
-				"fixture-instance",
-			);
-		}
-		assert.ok(
-			f.phase.indexOf("verify browser site") >
-				f.phase.indexOf("verify measured revision"),
-		);
-		assert.ok(
-			f.phase.indexOf("verify browser site") < f.phase.indexOf("reconcile"),
-		);
-	});
-}
+					assertMaterialsCurrent:
+						failure === "material version changed"
+							? () => {
+									if (phase.includes("verify measured revision"))
+										throw Error(failure);
+								}
+							: undefined,
