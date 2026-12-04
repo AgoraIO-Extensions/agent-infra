@@ -852,6 +852,34 @@ it.each([
 		],
 		"前文后文",
 	],
+	[['前文<think a·b="sample">思考样本', "</think>后文"], "前文后文"],
+	[["前文<think a‿b='sample'>思考样本", "</think>后文"], "前文后文"],
+	[
+		[
+			"前文<think>隐藏",
+			'</thought a·b="示例</think>">隐藏尾段',
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>隐藏",
+			"</thought a‿b='示例</think>'>隐藏尾段",
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	[["前文<think \uD801", '\uDC00="sample">隐藏', "</think>后文"], "前文后文"],
+	[['前文<think a\u{EFFFF}="sample">隐藏</think>后文'], "前文后文"],
+	[
+		['前文<think \u{F0000}="sample">字面后文'],
+		'前文<think \u{F0000}="sample">字面后文',
+	],
+	[
+		['前文<think \u0345a="sample">字面后文'],
+		'前文<think \u0345a="sample">字面后文',
+	],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],

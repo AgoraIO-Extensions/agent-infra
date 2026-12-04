@@ -39,7 +39,14 @@ const reasoningTag = reasoningNames.join("|");
 const reasoningTagAlternatives = reasoningNames
 	.map((name) => `(${name})`)
 	.join("|");
-const attributeName = "[\\p{L}_:][\\p{L}\\p{M}\\p{N}_.:-]*";
+// XML 1.0 NameStartChar and NameChar. Case folding applies to tag names only.
+// https://www.w3.org/TR/xml/#NT-Name
+const xmlNameStartChars = String.raw`:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}`;
+const xmlNameChars =
+	xmlNameStartChars + String.raw`0-9.\u00B7\u0300-\u036F\u203F-\u2040-`;
+const attributeName = `(?-i:[${xmlNameStartChars}][${xmlNameChars}]*)`;
+// U+D800–U+DB7F can begin a UTF-16 pair in the XML name range U+10000–U+EFFFF.
+const splitAttributeName = String.raw`\s+(?:${attributeName})?[\uD800-\uDB7F]`;
 const attributeValueStart = `\\s+${attributeName}\\s*=\\s*`;
 const quotedAttribute = `(?:"[^"]*"|'[^']*')`;
 const attributeValue = `(?:${quotedAttribute}|[^\\s"'<>]+)`;
@@ -61,7 +68,7 @@ const reasoningNamePrefixes = new Set(
 );
 const trailingNamePrefix = `(?:${[...reasoningNamePrefixes].join("|")})$`;
 const incompleteAttributeValue = `(?:"([^"]*)|'([^']*))`;
-const incompleteTag = `${trailingNamePrefix}|</(?:${reasoningTag})\\s*$|<(?:${reasoningTag})${attributes}(?:${attributeValueStart}${incompleteAttributeValue}?|\\s*/?)$`;
+const incompleteTag = `${trailingNamePrefix}|</(?:${reasoningTag})\\s*$|<(?:${reasoningTag})${attributes}(?:${attributeValueStart}${incompleteAttributeValue}?|${splitAttributeName}|\\s*/?)$`;
 const incompleteClosingValue = `</(?:${reasoningTag})${attributes}${attributeValueStart}${incompleteAttributeValue}$`;
 const possibleReasoningTag = new RegExp(
 	`</?(?:${reasoningTag})(?=[\\s/>]|$)|${trailingNamePrefix}`,

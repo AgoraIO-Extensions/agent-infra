@@ -135,7 +135,7 @@ describe("normal WeCom stream", () => {
 		).toBe(expected);
 	});
 
-	it.each([
+	it.each<[body: string, visibleBody: string]>([
 		['<THINK source="a>b">隐藏<reaſoning/>仍隐藏</thinK >', ""],
 		["<think>隐藏<THINK source='a>b'>内层</think >仍隐藏</think>", ""],
 		[
@@ -163,6 +163,19 @@ describe("normal WeCom stream", () => {
 			"<think>隐藏</thought data-note = '示例</think>’'>仍隐藏</think>正文",
 			"正文",
 		],
+		...[
+			"a·b",
+			"a‿b",
+			"a⁀b",
+			"a\u0300",
+			"\u200C",
+			"a\u{10000}",
+			"\u{EFFFF}",
+		].map<[string, string]>((attribute) => [
+			`<think ${attribute}="sample">隐藏</think>正文`,
+			"正文",
+		]),
+		['<think data-note="first" a\u{EFFFF}="sample">隐藏</think>正文', "正文"],
 		['<thought source="a>b"/>正常后文', "正常后文"],
 		['<threshold source="a>b">普通标记', '<threshold source="a>b">普通标记'],
 	])("preserves visibility for every split of %s", (body, visibleBody) => {
@@ -355,6 +368,32 @@ describe("normal WeCom stream", () => {
 				null,
 				'前文 </think note="字面<think>示例</think>"> 后文',
 			],
+		},
+		...["a·b", "a‿b"].flatMap((attribute) => [
+			{
+				name: `an opening with XML attribute ${attribute}`,
+				deltas: [`前文<think ${attribute}="sample">思考样本`, "</think>后文"],
+				updates: ["前文", "前文后文"],
+			},
+			{
+				name: `a closing lookalike quoting a close in attribute ${attribute}`,
+				deltas: [
+					"前文<think>隐藏",
+					`</thought ${attribute}="示例</think>">隐藏尾段`,
+					"</think>后文",
+				],
+				updates: ["前文", null, "前文后文"],
+			},
+		]),
+		{
+			name: "a supplementary attribute initial split between UTF-16 code units",
+			deltas: ["前文<think \uD801", '\uDC00="sample">隐藏', "</think>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a supplementary attribute continuation split between UTF-16 code units",
+			deltas: ["前文<think attr\uD801", '\uDC00="sample">隐藏', "</think>后文"],
+			updates: ["前文", null, "前文后文"],
 		},
 		{
 			name: "a self-closing closing lookalike",
