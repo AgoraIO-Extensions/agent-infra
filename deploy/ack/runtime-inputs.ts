@@ -12,12 +12,12 @@ import { prepareBootstrapInputs } from "./bootstrap-inputs.ts";
 import { codexAcsPlacementV1, renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { codexTrialImageDigest } from "./active-codex-trial.ts";
 import { candidateReceiptName, readRecoveryCandidate, recoveryNamespace } from "./isolated-recovery-candidate.ts";
-import { privateBytes, privateJson } from "./private-input.ts";
+import { hashRuntimeInputsSecret, privateBytes, privateJson, runtimeInputsHashAnnotation as revisionAnnotation } from "./private-input.ts";
 import { assertTemplateCapacityReceipt, readSingleAgentTemplateValidationInput, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
 import { readSingleAgentSessionCompute, runSingleAgentTemplatePreflight } from "./template-model-preflight.mjs";
 import { adoptTemplateValidationV2, parseAdoptedTemplateValidationV2, templateValidationContextV1Schema } from "../../packages/model-catalog/dist/index.mjs";
 import { runRecoveryCatalogPhase } from "./isolated-recovery-release.ts";
-import { assertWorkerCapacityPolicy, currentCapacityEvidence, parseRetainedTemplateMeasurements, validateCapacityBindings, validateRetainedTemplateCapacity } from "./workload-capacity.ts";
+import { assertWorkerCapacityPolicy, currentCapacityEvidence, parseRetainedTemplateMeasurements, retainedTemplateCapacityPolicies, validateCapacityBindings, validateRetainedTemplateCapacity } from "./workload-capacity.ts";
 import { ApiRolloutObservationError, apiReplicaTarget, apiRolloutTools, observeApiRollout } from "./api-rollout-observation.ts";
 import { prepareReserveInput, readReserveApi, readReserveWorker } from "./session-reserve-inputs.ts";
 import { sessionSandboxReserveDigestV1 } from "../../packages/platform-core/src/session-sandbox-reserves.ts";
@@ -76,7 +76,6 @@ class RuntimeInputPublicationError extends Error {
 	}
 }
 const ownerLabel = "agent-infra.agora.io/bootstrap-id";
-const revisionAnnotation = "agent-infra.agora.io/runtime-inputs-hash";
 const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value: unknown) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
 
@@ -160,7 +159,7 @@ export async function publishSingleAgentTemplateValidation<T>(deployment: {
 		await verifyBinding();
 		const sessionCompute = readSingleAgentSessionCompute(expected.kubeconfig, expected.context.namespace);
 		assert.equal(sessionCompute, measured.sessionCompute, "RUNTIME_INPUT_COMPUTE_DRIFT");
-		const observed = await readSingleAgentTemplateValidationInput(measured.expectations, expected.templateId, expected.context, sessionCompute);
+		const observed = await readSingleAgentTemplateValidationInput(measured.expectations, expected.templateId, expected.context, sessionCompute, measured.capacityPolicy);
 		assert(observed.candidateBytes.equals(measured.candidateBytes) && observed.preflightBytes.equals(measured.preflightBytes)
 			&& observed.capacityFileSha256 === measured.capacityFileSha256,
 			"RUNTIME_INPUT_LOCAL_DRIFT");
@@ -304,6 +303,8 @@ async function prepare(files: RuntimeInputFiles, rendered: string, sourceSha: st
 		assert(templates.templates?.length === 1 && templates.templates[0]?.transport === "paseo-sdk-pod" &&
 			capacity.codexSessionExecutor === undefined, "RUNTIME_INPUT_TRIAL_TARGET_INVALID");
 	const acs = renderedCodexAcsPlacementV1(rendered, bootstrap.namespace);
+	if (capacity.sessionRuntimePlacement !== undefined)
+		assert(acs?.session === "acs", "RUNTIME_INPUT_COMPUTE_DRIFT");
 	let acsRepository: string | undefined;
 	if (acs) {
 		assert(!files.codexTrial && !files.externalServiceTrial && capacity.codexSessionExecutor === undefined &&
@@ -418,17 +419,23 @@ async function prepare(files: RuntimeInputFiles, rendered: string, sourceSha: st
 	}
 	if (recoveryReadback && !evidenceFiles.length)
 		evidenceFiles.push({ imageDigest: templates.templates[0].imageDigest, file: recoveryCapacityFile! });
-	const evidence = await currentCapacityEvidence(evidenceFiles, profiles, capacity);
+	const retained = parseRetainedTemplateMeasurements(capacity.retainedTemplateMeasurements, templates.templates, Boolean(acs));
+	if (files.codexTrial) assert(retained.every((entry) => entry.templateId === "codex"), "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
+	const retainedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, capacity, acs);
+	const evidence = await currentCapacityEvidence(evidenceFiles, profiles, capacity, retainedPolicies);
 	// One measured receipt either becomes the first full-key approval or re-verifies the existing one.
 	// Returns the new approval, if any.
 	const adoptMeasuredProfile = async (request: any, template: { templateId: string; imageDigest: string; companionCpuLimitPercent?: 80 }, file: string, measuredBytes: Buffer) => {
+		const policy = retainedPolicies.get(template.imageDigest) ?? capacity;
+		const sessionCompute = policy === capacity ? acs?.session : undefined;
+		const selectedHash = policy === capacity ? resourceConfigurationHash : workloadResourceConfigurationHashV1(policy);
 		const freshProfile = {
 			schemaVersion: 1, imageDigest: template.imageDigest,
 			resourceProfileRef: template.companionCpuLimitPercent === 80 ? openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef) : capacity.resourceProfileRef,
-			resourceConfigurationHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(measuredBytes),
+			resourceConfigurationHash: selectedHash, maximumConcurrentExecutions: 1, conformanceEvidenceHash: hash(measuredBytes),
 		};
-		validateCapacityBindings([request], [template], capacity, [freshProfile], new Map([[template.imageDigest, measuredBytes]]));
-		const matches = (p: any) => p.imageDigest === template.imageDigest && (p.resourceProfileRef === capacity.resourceProfileRef || p.resourceProfileRef === openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef)) && p.resourceConfigurationHash === resourceConfigurationHash;
+		validateCapacityBindings([request], [template], policy, [freshProfile], new Map([[template.imageDigest, measuredBytes]]), sessionCompute);
+		const matches = (p: any) => p.imageDigest === template.imageDigest && (p.resourceProfileRef === capacity.resourceProfileRef || p.resourceProfileRef === openCodeCompanionResourceProfileRefV1(capacity.resourceProfileRef)) && p.resourceConfigurationHash === selectedHash;
 		const approved = profiles.filter(matches);
 		if (files.codexTrial && !files.externalServiceTrial && profiles.length) {
 			assert(profiles.length === 1 && approved.length === 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
@@ -456,7 +463,7 @@ async function prepare(files: RuntimeInputFiles, rendered: string, sourceSha: st
 			assert(previousBytes, "RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
 			const previous = JSON.parse(previousBytes.toString("utf8"));
 			assert(previous.scope === "ack-runtime-capacity" && previous.sourceCommit === sourceSha, "RUNTIME_INPUT_CAPACITY_TUPLE_INVALID");
-			validateCapacityBindings([request], [template], capacity, approved, new Map([[template.imageDigest, previousBytes]]));
+			validateCapacityBindings([request], [template], policy, approved, new Map([[template.imageDigest, previousBytes]]), sessionCompute);
 		}
 		return undefined;
 	};
@@ -470,13 +477,11 @@ async function prepare(files: RuntimeInputFiles, rendered: string, sourceSha: st
 		const measuredBytes = await privateBytes(file);
 		const measured = JSON.parse(measuredBytes.toString("utf8"));
 		const preflight = await privateJson(expected.preflightFile);
-		assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, acs?.session);
+		assertTemplateCapacityReceipt(measured, preflight, expected, sourceSha, recoveryTemplates ? "eci" : acs?.session, capacity);
 		const request = bodies.find((b: any) => b.source?.kind === "standard" && b.source.templateId === expected.templateId);
 		await adoptMeasuredProfile(request, expected, recoveryCapacityFile ?? file, measuredBytes);
 	}
 	// Active standard Agents may stay on a retained image; their capacity needs that image's own measurement.
-	const retained = parseRetainedTemplateMeasurements(capacity.retainedTemplateMeasurements, templates.templates, Boolean(acs));
-	if (files.codexTrial) assert(retained.every((entry) => entry.templateId === "codex"), "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 	const retainedTargets: unknown[] = [];
 	for (const entry of retained) {
 		const file = join(entry.measurementDirectory, "runtime-capacity.receipt.json");
@@ -527,8 +532,8 @@ async function prepare(files: RuntimeInputFiles, rendered: string, sourceSha: st
 			evidenceFiles.every((entry) => digests.has(entry.imageDigest)) && new Set(evidenceFiles.map(e => e.imageDigest)).size === evidenceFiles.length, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 	}
 	assert(evidenceFiles.length <= 64 && profiles.length <= 64);
-	validateCapacityBindings(bodies, templates.templates, capacity, profiles, evidence);
-	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence);
+	validateCapacityBindings(bodies, templates.templates, capacity, profiles, evidence, acs?.session);
+	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence, retainedPolicies, acs?.session);
 	const worker = consumers.find((c) => c.component === "worker")!;
 	assert(capacity.workerSecretRef?.name === worker.secretName);
 	const workerSecret = secrets.find((s) => s.desired.metadata.name === worker.secretName)!;
@@ -804,7 +809,7 @@ async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, render
 				const current = read("deployment", consumer.name);
 				// Check the completed published generation before any independent login refresh.
 				const data = readSecrets.find((secret) => secret.desired.metadata.name === consumer.secretName)!.current.data;
-				const revision = hash(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b))));
+				const revision = hashRuntimeInputsSecret(data);
 				return current.kind === "Deployment" && current.metadata?.name === consumer.name && current.metadata.namespace === namespace &&
 					current.metadata.uid && current.metadata.resourceVersion && configurationSecret(current, consumer.component) === consumer.secretName &&
 					consumerRolledOut(current, revision, consumer.replicas);
@@ -880,7 +885,7 @@ async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, render
 			configurationSecret(current, entry.component) === entry.secretName, "RUNTIME_INPUT_CONSUMER_DRIFT");
 		assert((current.spec?.replicas ?? 1) === entry.replicas, "RUNTIME_INPUT_REPLICA_DRIFT");
 		const data = secrets.find((s) => s.desired.metadata.name === entry.secretName)!.desired.data;
-		const revision = hash(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b))));
+		const revision = hashRuntimeInputsSecret(data);
 		return { ...entry, current, observed: current, revision, changed: current.spec.template.metadata?.annotations?.[revisionAnnotation] !== revision };
 	});
 	const assertPublishedSecrets = () => {
@@ -905,7 +910,7 @@ async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, render
 			assert.equal(activeProfiles.length, 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 			const expected = { record, profile: activeProfiles[0], profiles: plan.profiles,
 				...(recoveryReadback && { recordSha256: hash(recordBytes), validationRef: options.recoveryValidationRef }),
-				retainedPairs: plan.retained.map(({ templateId, imageDigest }) => ({ templateId, imageDigest })),
+				retainedPairs: plan.retained.map(({ templateId, imageDigest, transport }) => ({ templateId, imageDigest, transport })),
 				bindingOnly, acsRepository: plan.acsRepository, acsPlacement: plan.acs, externalServiceTrial: files.externalServiceTrial === true };
 			const probe = await readFile(new URL("./trial-consumer-readback.mjs", import.meta.url), "utf8");
 			for (const pod of pods) {
@@ -1057,7 +1062,7 @@ async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, render
 		name: secret.current.metadata.name as string, uid: secret.current.metadata.uid as string, resourceVersion: secret.current.metadata.resourceVersion as string,
 		components: consumers.filter((c) => c.secretName === secret.current.metadata.name).map((c) => c.component),
 		changedKeys: Object.keys(secret.desired.data).filter((key) => secret.current.data[key] !== secret.desired.data[key]).sort(),
-		revision: hash(JSON.stringify(Object.entries(secret.desired.data).sort(([a], [b]) => a.localeCompare(b)))),
+		revision: hashRuntimeInputsSecret(secret.desired.data),
 		data: secret.desired.data as Record<string, string>,
 	})) : undefined;
 	if (successors) assert(successors.every((s) => Object.keys(secrets.find((x) => x.current.metadata.name === s.name)!.current.data).sort().join() === Object.keys(s.data).sort().join()), "RUNTIME_INPUT_SECRET_DRIFT");
