@@ -293,12 +293,12 @@ export const connectionHistoricalRevocationReceipts = platformSchema.table(
 		target: jsonb("target").notNull(),
 		evidence: jsonb("evidence").notNull(),
 		administratorId: text("administrator_id").notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.defaultNow()
+			.notNull(),
 		supersedesId: text("supersedes_id"),
 		closedDuringArchive: boolean("closed_during_archive")
 			.default(false)
-			.notNull(),
-		createdAt: timestamp("created_at", { withTimezone: true })
-			.defaultNow()
 			.notNull(),
 	},
 	(table) => [
