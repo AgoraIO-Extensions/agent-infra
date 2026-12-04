@@ -142,6 +142,35 @@ test("the p1 writer restores only the admitted release digests after a queued de
 		);
 	}
 });
+test("the write queue only fills the selected preview repository", () => {
+	const release = {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			sha,
+			previewSlot: "p5",
+		},
+		manifests: {
+			all: {
+				commitSha: sha,
+				platform: "linux/amd64",
+				images: Object.fromEntries(
+					[...platformNames, ...templateNames].map((name) => [
+						name,
+						{ repository: ghcr + "/" + name, digest: digestOf(name) },
+					]),
+				),
+			},
+		},
+	};
+	const encoded = Buffer.from(JSON.stringify(release)).toString("base64");
+	assert.equal(planFromAdmittedPreview(encoded, sha, "p5").previewSlot, "p5");
+	for (const selected of ["p1", "p2", "prod"]) {
+		assert.throws(
+			() => planFromAdmittedPreview(encoded, sha, selected),
+			/MIRROR_PREVIEW_RELEASE_INVALID/,
+		);
+	}
+});
 
 const lines = (names, ...args) =>
 	names.map((name) => indexLine(name, ...args)).join("\n");
@@ -744,38 +773,51 @@ function fakeRegistry(initial = {}, overrides = {}) {
 	};
 }
 
-test("a scoped p1 build copies into p1 even when its exact manifest already exists in production", async () => {
-	const { artifacts, plan } = previewFixture(allJobs(1));
+test("a scoped preview build copies into its own slot even when its exact manifest already exists in production", async () => {
+	const { artifacts, plan, replies } = previewFixture(allJobs(1));
 	const source = artifacts.get("preview-source-1");
 	const prefix = "registry.example/server/agent-infra";
 	const legacy = await plan();
 	assert.equal(legacy.previewSlot, undefined);
-	source.previewSlot = "p1";
-	const scoped = await plan();
-	assert.equal(scoped.previewSlot, "p1");
+	const builds = [];
+	const runMetadata = replies.get(runPath + "/attempts/1");
+	const slots = ["p1", "p2", "p3", "p4", "p5"];
+	for (const slot of slots) {
+		runMetadata.display_title = "preview-images | " + slot;
+		source.slot = slot;
+		source.previewSlot = slot;
+		builds.push(await plan());
+	}
 	const registry = fakeRegistry({}, { copied: "web-1" });
-	const web = scoped.images.find((image) => image.name === "web");
+	const web = legacy.images.find((image) => image.name === "web");
 	const run = (p) =>
 		mirrorImages({ ...p, images: [web] }, prefix, registry, () => 0);
 	assert.equal(run(legacy).images[0].status, "copied");
-	const first = run(scoped);
-	assert.equal(first.schemaVersion, 2);
-	assert.equal(first.previewSlot, "p1");
-	assert.equal(first.images[0].status, "copied");
-	assert.equal(run(scoped).images[0].status, "present");
+	for (const [index, build] of builds.entries()) {
+		const receipt = run(build);
+		assert.equal(receipt.schemaVersion, 2);
+		assert.equal(receipt.previewSlot, slots[index]);
+		assert.equal(receipt.images[0].status, "copied");
+		assert.equal(run(build).images[0].status, "present");
+		assert.ok(!JSON.stringify(receipt).includes(prefix));
+	}
 	assert.equal(run(legacy).images[0].status, "present");
 	assert.deepEqual(
 		registry.calls
 			.filter(([verb]) => verb === "copy")
 			.map(([, , tag]) => tag.split(":")[0]),
-		[prefix + "/web", prefix + "/preview/p1/web"],
+		[
+			prefix + "/web",
+			...slots.map((slot) => prefix + "/preview/" + slot + "/web"),
+		],
 	);
-	assert.ok(!JSON.stringify(first).includes(prefix));
-	for (const value of ["p2", "../prod", null]) {
+	source.previewSlot = "p3";
+	await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/);
+	for (const value of ["prod", "../prod", null]) {
 		source.previewSlot = value;
 		await assert.rejects(plan, /MIRROR_PREVIEW_SOURCE_MISMATCH/);
 		assert.throws(
-			() => run({ ...scoped, previewSlot: value }),
+			() => run({ ...builds[0], previewSlot: value }),
 			/MIRROR_PLAN_INVALID/,
 		);
 	}

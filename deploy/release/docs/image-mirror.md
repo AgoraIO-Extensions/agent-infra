@@ -33,8 +33,8 @@ runner 不挂载集群凭据。该组上线前，触发的运行会排队等待 
   `ghcr.io/agoraio-extensions/agent-infra/<name>@sha256:<digest>`，最多 200 个。用于当前生产与保留模板
   绑定的 digest。
 
-正式发布与手动补同步写到 `<前缀>/<name>:sha256-<digest>`。p1 来源回执含 `previewSlot: p1` 时，
-十个发布镜像写到同一项目的 `<前缀>/preview/p1/<name>:sha256-<digest>`。
+正式发布与手动补同步写到 `<前缀>/<name>:sha256-<digest>`。预览来源回执标明槽位时，
+十个发布镜像写到同一项目的 `<前缀>/preview/<slot>/<name>:sha256-<digest>`。
 父部署、构建与镜像同步回执绑定同一槽位。旧构建回执沿用共享路径。
 复制前已存在且字节一致的记为 present，复制后回读字节并核对
 digest，不一致记为失败。重复运行是幂等的。Summary 和 `mirror-receipt-<attempt>` artifact 记录每个镜像的结果和

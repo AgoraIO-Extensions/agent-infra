@@ -10,7 +10,7 @@ on:
         default: p1
         options: [p1, p2, p3, p4, p5]
       browser_declaration:
-        description: Optional browser capability JSON for the p1 Pi, Claude and OpenCode runtime images
+        description: Optional browser capability JSON for the preview Pi, Claude and OpenCode runtime images
         type: string
       branch:
         description: Branch name in this repository

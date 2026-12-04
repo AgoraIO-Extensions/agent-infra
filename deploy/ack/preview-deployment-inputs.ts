@@ -70,10 +70,10 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(size <= maxBytes / 2);
 		files[path] = bytes.toString("base64");
 	}
-	if (slot === "p1" && acceptance) {
+	if (acceptance) {
 		for (const [key, path] of Object.entries({
-			"oidc-acceptance.json": "environments/p1/oidc-acceptance.json",
-			"task-acceptance.json": ".secrets/p1/material/task-acceptance.json",
+			"oidc-acceptance.json": `environments/${slot}/oidc-acceptance.json`,
+			"task-acceptance.json": `.secrets/${slot}/material/task-acceptance.json`,
 		})) {
 			if (!Object.hasOwn(acceptance, key)) continue;
 			check(!Object.keys(files).some(file => file.startsWith(path + "/") || path.startsWith(file + "/")));

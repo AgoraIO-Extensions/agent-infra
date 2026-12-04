@@ -76,6 +76,7 @@ jobs:
         env:
           PREVIEW_RELEASE: ${{ inputs.release }}
           PREVIEW_SHA: ${{ github.event.inputs.source_sha }}
+          PREVIEW_SLOT: ${{ github.event.inputs.slot || 'p1' }}
           GHCR_TOKEN: ${{ github.token }}
           MIRROR_REPOSITORY_PREFIX: ${{ secrets.MIRROR_REPOSITORY_PREFIX }}
           MIRROR_REGISTRY_USERNAME: ${{ secrets.MIRROR_REGISTRY_USERNAME }}
@@ -148,6 +149,7 @@ jobs:
         env:
           DESTROY_ATTEMPT: ${{ needs.apply.outputs.attempt }}
           PREVIEW_CLEANUP_IMAGES: ${{ needs.apply.outputs.cleanup_images }}
+          PREVIEW_SLOT: ${{ github.event.inputs.slot || 'p1' }}
           MIRROR_REPOSITORY_PREFIX: ${{ secrets.MIRROR_REPOSITORY_PREFIX }}
           MIRROR_REGISTRY_USERNAME: ${{ secrets.MIRROR_REGISTRY_USERNAME }}
           MIRROR_REGISTRY_PASSWORD: ${{ secrets.MIRROR_REGISTRY_PASSWORD }}

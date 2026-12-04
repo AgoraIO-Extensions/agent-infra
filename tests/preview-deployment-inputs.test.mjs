@@ -67,7 +67,7 @@ function inputs(t, slots = ["p1"]) {
 }
 
 function publisher(t, slot, command) {
-	const fixture = inputs(t, ["p1", "p2"]);
+	const fixture = inputs(t, [...new Set(["p1", "p2", slot])]);
 	const { dir } = fixture;
 	const bin = join(dir, "fake-bin");
 	mkdirSync(bin);
@@ -170,7 +170,7 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 		() => readInputs(consumer, "fake", sha, env),
 		/PREVIEW_DEPLOY_INPUT_INVALID/u,
 	);
-	for (const previousSlot of [undefined, "p1"]) {
+	for (const previousSlot of [undefined, "p1", "p3", "prod"]) {
 		target.data["binding.json"] = b64(
 			JSON.stringify({ ...binding, slot: previousSlot }),
 		);
@@ -217,26 +217,26 @@ test("publisher and consumer use the selected p2 inputs, binding and control Sec
 	assert.deepEqual(readFileSync(secretFile), saved);
 });
 
-test("#5013 official p1 accept binds both Secret inputs and preserves Git fallback", (t) => {
+function checkSelectedAcceptanceInputs(slot, t) {
 	const { dir, file, commit, env, event, secretFile, writeSource } = publisher(
 		t,
-		"p1",
+		slot,
 		"accept",
 	);
 	const oidcKey = "oidc-acceptance.json";
 	const taskKey = "task-acceptance.json";
-	const oidcPath = `environments/p1/${oidcKey}`;
-	const taskPath = `.secrets/p1/material/${taskKey}`;
+	const oidcPath = `environments/${slot}/${oidcKey}`;
+	const taskPath = `.secrets/${slot}/material/${taskKey}`;
 	const gitTask = JSON.stringify({ fixture: "git-task" });
 	const oidc = JSON.stringify({ fixture: "secret-oidc" });
 	const task = JSON.stringify({ fixture: "secret-task" });
 	writeFileSync(file(taskPath), gitTask);
 	const source = commit();
-	const gitFiles = JSON.parse(gunzipSync(packInputs(dir, source)));
+	const gitFiles = JSON.parse(gunzipSync(packInputs(dir, source, slot)));
 	writeSource({
 		[oidcKey]: b64(oidc),
 		[taskKey]: b64(task),
-		"environments/p1/lane.json": b64("must-not-override-lane"),
+		[`environments/${slot}/lane.json`]: b64("must-not-override-lane"),
 	});
 	const cli = fileURLToPath(
 		new URL("../deploy/ack/preview-deployment-inputs.ts", import.meta.url),
@@ -249,11 +249,7 @@ test("#5013 official p1 accept binds both Secret inputs and preserves Git fallba
 		}),
 		"",
 	);
-	assert.equal(
-		readFileSync(output, "utf8"),
-		`private_sha=${source}
-`,
-	);
+	assert.equal(readFileSync(output, "utf8"), `private_sha=${source}\n`);
 	const saved = readFileSync(secretFile);
 	const target = JSON.parse(saved);
 	const packed = Buffer.from(target.data["inputs.gz"], "base64");
@@ -262,7 +258,7 @@ test("#5013 official p1 accept binds both Secret inputs and preserves Git fallba
 		{
 			run: env.GITHUB_RUN_ID,
 			attempt: env.GITHUB_RUN_ATTEMPT,
-			slot: "p1",
+			slot,
 			commit: source,
 			sha256: createHash("sha256").update(packed).digest("hex"),
 		},
@@ -275,7 +271,7 @@ test("#5013 official p1 accept binds both Secret inputs and preserves Git fallba
 	const unpack = (path, runEnv) => {
 		const work = join(dir, path);
 		mkdirSync(work);
-		return readInputs(work, "fake", source, runEnv);
+		return readInputs(work, "fake", source, runEnv, slot);
 	};
 	const root = unpack("accept", env);
 	assert.equal(readFileSync(join(root, oidcPath), "utf8"), oidc);
@@ -294,16 +290,18 @@ test("#5013 official p1 accept binds both Secret inputs and preserves Git fallba
 	assert.equal(readFileSync(join(fallback, taskPath), "utf8"), gitTask);
 
 	writeSource({ [oidcKey]: "not-base64!" });
-	writeFileSync(
-		event,
-		JSON.stringify({ inputs: { command: "deploy", slot: "p1" } }),
-	);
+	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy", slot } }));
 	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
 	assert.equal(publishInputs(deployEnv), source);
 	const deploy = unpack("deploy", deployEnv);
 	assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
 	assert.equal(existsSync(join(deploy, oidcPath)), false);
-});
+}
+
+for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {
+	test(`${slot} accept binds both selected Secret inputs and preserves selected Git fallback`, (t) =>
+		checkSelectedAcceptanceInputs(slot, t));
+}
 
 test("#5013 invalid or oversized p1 accept material is never published or logged", (t) => {
 	const { dir, file, commit, env, secretFile, writeSource } = publisher(

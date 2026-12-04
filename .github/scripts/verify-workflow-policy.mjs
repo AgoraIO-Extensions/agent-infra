@@ -60,14 +60,14 @@ const MIRROR_COPY_STEP = {
 
 const PREVIEW_ENSURE_STEP = {
   name: "Ensure admitted p1 images", id: "ensure",
-  env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}"},
+  env: {...MIRROR_COPY_STEP.env, PREVIEW_RELEASE: "${{ inputs.release }}", PREVIEW_SHA: "${{ github.event.inputs.source_sha }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}"},
   run: 'set -euo pipefail\nnode deploy/release/image-mirror.ts ensure-preview "$RUNNER_TEMP/mirror-receipt.json"\necho "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"\n',
 };
 const PREVIEW_CLEANUP_STEP = {
   name: "Clean destroyed p1 image repositories",
   env: {
     DESTROY_ATTEMPT: "${{ needs.apply.outputs.attempt }}", MIRROR_REPOSITORY_PREFIX: MIRROR_COPY_STEP.env.MIRROR_REPOSITORY_PREFIX,
-    PREVIEW_CLEANUP_IMAGES: "${{ needs.apply.outputs.cleanup_images }}",
+    PREVIEW_CLEANUP_IMAGES: "${{ needs.apply.outputs.cleanup_images }}", PREVIEW_SLOT: "${{ github.event.inputs.slot || 'p1' }}",
     MIRROR_REGISTRY_USERNAME: MIRROR_COPY_STEP.env.MIRROR_REGISTRY_USERNAME, MIRROR_REGISTRY_PASSWORD: MIRROR_COPY_STEP.env.MIRROR_REGISTRY_PASSWORD,
   },
   run: 'set -euo pipefail\nif [[ "$DESTROY_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then\n  echo "The destroy target must be rechecked in this writer attempt." >&2\n  exit 1\nfi\nexec node deploy/release/preview-registry-cleanup.ts\n',
