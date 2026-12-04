@@ -24,10 +24,12 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 ## 2. 计算 frontier
 
-1. 展开地图：逐层读取 sub-issue，子项本身有 sub-issue 时继续展开。地图本身不进 frontier。
+1. 展开地图：逐层读取 sub-issue，子项本身有 sub-issue 时继续展开。入口地图不参与分类，下层地图与其他子 Issue 一样分类。
 2. 给每个子 Issue 分类，按下列顺序取第一个命中的结果：
    - **已关闭**：以 not planned 关闭的单独记下。
    - **等依赖**：`gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by` 中有未关闭项。
+   - **等子项**：自身还有未关闭的 sub-issue。先推进它的子项。
+   - **待关闭地图**：有 sub-issue 且全部已关闭，正文没有 `AC-N`。在第 7 步关闭。
    - **决策票**：正文没有 `AC-N`。只报告，留给 wayfinder。
    - **需先处理**：带 `needs-triage`（契约未补齐）或 `session-owned`（由原会话持有）标签。只报告。
    - **他人在推进**：§5.3 计算出的当前认领会话不是本会话，并且有在途 PR（`gh pr list --state open --search "<n> in:body"`），
@@ -56,9 +58,10 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 ## 4. 推进
 
 1. 按 AGENTS.md「Codex Agents」的表，为本批每个子 Issue 派出它所处阶段的下一个 Agent。
+   sub-issue 全部关闭的下层地图：AC 已由子项证据覆盖时派 verifier，还需要自身改动时从 implementer 开始。
 2. Agent 交回后，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态，回到第 2 步重新计算并派出下一批。
-3. 第 2 步算不出 frontier 时：入口是地图且子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，汇报结果并结束；
-   仍有未关闭的子 Issue 时进入第 5 步。
+3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
+   汇报结果并结束；其余进入第 5 步。
 
 完成条件：本批每个子 Issue 都已派出 Agent，或已记下在等什么。
 
@@ -84,8 +87,8 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 ## 7. 关闭地图
 
-1. 下层地图先关闭，规则相同。
-2. 子 Issue 全部关闭后：地图正文有 `AC-N` 时派 verifier，用子 Issue 的证据逐条验收。
-3. 地图没有 AC 或全部 AC 通过时，在地图正文写明以 not planned 关闭的子 Issue 及原因，然后关闭地图。
+1. 逐个关闭待关闭地图：在正文写明以 not planned 关闭的子 Issue 及原因，然后关闭。
+2. 入口地图的子 Issue 全部关闭后：正文有 `AC-N` 时，把入口地图当作交付票按第 3、4 步推进；没有 AC 时按上一条关闭。
+3. 仍有未关闭的子 Issue 时回到第 2 步。
 
-完成条件：地图已关闭，或正文列出了仍未满足的子项与 AC。
+完成条件：本轮关闭的地图正文都写明了 not planned 子项及原因；入口地图已关闭或已作为交付票派出，或已回到第 2 步。
