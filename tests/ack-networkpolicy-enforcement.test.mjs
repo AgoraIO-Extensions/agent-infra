@@ -46,7 +46,7 @@ import {
 	workerConfigurationSource,
 	workerPodLabels,
 	writeNetworkPolicyEvidence,
-} from "./support/networkpolicy-evidence.ts";
+} from "./support/networkpolicy-evidence.mjs";
 
 // #4351 / #4383: every incomplete or mismatched input fails closed.
 const now = Date.parse("2026-11-21T18:00:00.000Z");
@@ -3337,7 +3337,7 @@ test("CLI admits only the isolated SDK scope without dataplane evidence", async 
 		namespaceUid: uid(2),
 		installationId: uid(3),
 	};
-	const files = await import("./support/networkpolicy-evidence.ts").then(
+	const files = await import("./support/networkpolicy-evidence.mjs").then(
 		({ writeNetworkPolicyEvidence }) =>
 			writeNetworkPolicyEvidence(directory, {
 				namespace,
