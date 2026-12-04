@@ -5628,8 +5628,8 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 生产发布由[生产部署执行器](SPEC-ai-native-development-workflow.md#103-生产部署执行器)执行：chart 取执行器所在受保护
 main 提交的 `deploy/ack/chart`，values 来自部署仓库的环境数据与渲染输出，分工见
 [ADR-0061](../adr/0061-keep-deploy-logic-in-this-repository.md)。执行器先完成目标 cluster、namespace
-标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再以 `--atomic --wait` 方式升级 `agent-infra` release，
-保持迁移 hooks 启用；具体命令参数与升级前后的步骤以执行器实现为准。
+标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
+`agent-infra` release；具体用法见[生产部署执行器说明](../../deploy/ack/PRODUCTION-DEPLOY.md)。
 
 生产迁移 hooks 必须保持启用；Platform 与 Directory 的迁移在应用 rollout 前按 chart 声明执行。升级失败由 Helm 的
 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
