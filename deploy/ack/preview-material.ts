@@ -111,12 +111,14 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, m
 }
 
 const materialProjection = `{{- $v := .Values -}}
+{{- $browserFiles := list "browser-conformance-candidate.json" "browser-deployment-release.json" -}}
+{{- $privateBrowserFiles := or (hasKey $v.configuration.api (index $browserFiles 0)) (hasKey $v.configuration.api (index $browserFiles 1)) (hasKey $v.configuration.worker (index $browserFiles 0)) (hasKey $v.configuration.worker (index $browserFiles 1)) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: preview-material}
 data:
   values: {{ dict "origin" $v.publicOrigin "ingress" $v.ingress "loginMode" $v.platformWeb.loginMode
-    "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets
+    "chartSecrets" $v.chartSecrets.enabled "configuration" $v.configuration.enabled "secrets" $v.secrets "privateBrowserFiles" $privateBrowserFiles
     "postgres" (pick $v.postgres "adminSecret" "initializationSecret")
     "storage" (pick $v.skillHub.objectStorage "secretName" "accessKeyKey" "secretKeyKey") "files" $v.files
     "oidc" $v.platformApi.oidcClientSecretRef "callback" $v.platformApi.connectionSystemAccess.oauthCallbackUrl
@@ -154,7 +156,7 @@ export async function verifyPreviewMaterialProjection(
 		const values = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
 		assert(values.origin === origin && values.ingress?.enabled === true && values.ingress?.host === host &&
 			values.ingress?.className === "new-magic-nginx" && values.ingress.tlsSecret === certificate.ingress.tlsSecret &&
-			values.chartSecrets === true && values.configuration === true && typeof values.wecom === "boolean" && values.loginMode === "oidc");
+			values.chartSecrets === true && values.configuration === true && (selected === "p1" || !values.privateBrowserFiles) && typeof values.wecom === "boolean" && values.loginMode === "oidc");
 		assert(typeof values.systemAccess === "boolean" && typeof values.manual?.enabled === "boolean" &&
 			(!values.manual.enabled || values.systemAccess) &&
 			(!values.systemAccess && !values.callback || values.callback === origin + "/api/connection-installations/callback"));

@@ -107,6 +107,33 @@ test("all five slots select the same public command and reject foreign or unconf
 	}
 });
 
+test("namespace preparation uses the protected selected-slot writer and rejects replace", (t) => {
+	const { env, event } = fixture(t);
+	const request = {
+		command: "prepare-namespace",
+		slot: "p2",
+		branch: "main",
+		source_sha: env.GITHUB_SHA,
+	};
+	writeFileSync(event, JSON.stringify({ inputs: request }));
+	assert.deepEqual(previewCommand(env), {
+		command: "prepare-namespace",
+		slot: "p2",
+		branch: "main",
+		sourceSha: env.GITHUB_SHA,
+	});
+	for (const input of [
+		{ ...request, replace: true },
+		{ ...request, confirm_slot: "p2" },
+	]) {
+		writeFileSync(event, JSON.stringify({ inputs: input }));
+		assert.throws(
+			() => previewCommand(env),
+			/PREVIEW_NAMESPACE_PREPARE_INVALID/,
+		);
+	}
+});
+
 test("the private release reconstructs the event branch after checking the approved source and branch hash", (t) => {
 	const { dir, repository, env, event } = fixture(t);
 	const branch = "work/preview";

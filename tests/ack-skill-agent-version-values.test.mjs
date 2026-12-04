@@ -73,6 +73,40 @@ test("ACK Skill delivery requires a version and separates Worker from Runtime UI
 	);
 });
 
+test("ACK File Exchange uses the slot-local MinIO without enabling Skill delivery", () => {
+	assert.notEqual(
+		render("--set", "skillHub.objectStorage.enabled=true").status,
+		0,
+	);
+	const result = render(
+		"--namespace",
+		"agent-infra-preview-p2",
+		"--set",
+		"files.enabled=true,skillHub.objectStorage.enabled=true",
+	);
+	assert.equal(result.status, 0, result.stderr);
+	const resources = parseAllDocuments(result.stdout).map((doc) => doc.toJSON());
+	assert.deepEqual(
+		resources
+			.filter(({ metadata }) => metadata.name === "agent-infra-minio")
+			.map(({ kind }) => kind)
+			.sort(),
+		["Deployment", "PersistentVolumeClaim", "Service"],
+	);
+	const bucket = resources.find(
+		({ metadata }) => metadata.name === "agent-infra-minio-bucket",
+	);
+	assert.equal(bucket.kind, "Job");
+	assert.equal(
+		bucket.metadata.annotations["helm.sh/hook"],
+		"post-install,post-upgrade",
+	);
+	assert.doesNotMatch(
+		result.stdout,
+		/skill-scanner-runtime|PLATFORM_WORKER_SKILL_MATERIALIZATION_REQUIRED|AGENT_INFRA_AGENT_VERSION/,
+	);
+});
+
 test("ACK Skill Hub projects the pinned scanner and namespace-local object store", () => {
 	const result = render(
 		"--set",

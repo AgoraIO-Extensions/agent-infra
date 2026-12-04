@@ -10,7 +10,7 @@ import { previewDeployments, reviewPreviewAccess } from "./preview-access.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot } from "./preview-slot.ts";
 const secretName = "preview-slot-status";
 
-type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; generation?: number };
+type ObjectMetadata = { name?: string; namespace?: string; uid?: string; resourceVersion?: string; creationTimestamp?: string; deletionTimestamp?: string; labels?: Record<string, string>; annotations?: Record<string, string>; generation?: number };
 type Resource = { metadata: ObjectMetadata; data?: Record<string, string>; spec?: { replicas?: number }; status?: { readyReplicas?: number; observedGeneration?: number } };
 
 export function previewSource(branch: unknown, sourceSha: unknown): { branch: string; sourceSha: string } {
@@ -51,8 +51,12 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (current === undefined) return { slot, state: "empty" };
 		if (current.name !== namespace || !current.uid || current.labels?.["agent-infra.agora.io/environment"] !== slot) throw new Error();
 		if (current.deletionTimestamp) return { slot, state: "terminating" };
-		if (current.labels["agent-infra.agora.io/preview-status"] !== "ready")
-			return { slot, state: "incomplete" };
+		const namespacePhase = current.labels["agent-infra.agora.io/preview-status"];
+		if (namespacePhase !== "ready") {
+			const prepared = /^[a-f0-9]{40}$/u.test(current.annotations?.[`agent-infra.agora.io/${slot}-prepared-source`] ?? "") &&
+				!current.annotations?.[`agent-infra.agora.io/${slot}-bootstrap-attempt`];
+			return { slot, state: "incomplete", ...(namespacePhase === "initializing" && prepared ? { namespacePrepared: true } : {}) };
+		}
 		function namespaceTransition(): "terminating" | "empty" | "incomplete" | undefined {
 			const live = readNamespace();
 			if (!live) return "empty";

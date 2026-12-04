@@ -8,18 +8,22 @@ import { fencePreviewNamespace } from "./preview-namespace-fence.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { hostedWriter, updateSlot } from "./preview-slot-writer.ts";
+import { previewSource } from "./preview-status.ts";
 
 type Client = (args: string[], input?: string) => string;
+type Writer = ReturnType<typeof hostedWriter>;
 type Installation = { schemaVersion: 1; environment: string; namespace: string; installationId: string; namespaceUid?: string };
 type Metadata = {
 	name: string;
 	uid: string;
 	resourceVersion: string;
 	deletionTimestamp?: string;
+	finalizers?: string[];
 	annotations?: Record<string, string>;
 	labels?: Record<string, string>;
 };
 const key = "agent-infra.agora.io/";
+const invalid = "PREVIEW_BOOTSTRAP_TARGET_INVALID";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const field = (data: Record<string, string> | undefined, name: string) => Buffer.from(data?.[name] ?? "", "base64").toString("utf8");
 
@@ -65,8 +69,76 @@ function verifyClusterObjects(namespace: string, release: string, kube: Client) 
 	}
 }
 
+function installation(slot: PreviewInstallationSlot, selected: string, namespace: string) {
+	const file = join(slot.laneRoot, ".secrets", selected, "material", "installation.json");
+	const value: Installation = JSON.parse(readFileSync(file, "utf8"));
+	assert(value.schemaVersion === 1 && value.namespace === namespace && value.environment === selected &&
+		uuid.test(value.installationId) && (value.namespaceUid === undefined || uuid.test(value.namespaceUid)), invalid);
+	return { file, value };
+}
+
+function readNamespaceMetadata(raw: string, installed: Installation): Metadata | undefined {
+	if (!raw) return;
+	const { metadata } = JSON.parse(raw) as { metadata: Metadata };
+	assert(metadata?.name === installed.namespace && uuid.test(metadata.uid) && !metadata.deletionTimestamp &&
+		metadata.labels?.[key + "environment"] === installed.environment && metadata.labels[key + "bootstrap-id"] === installed.installationId &&
+		[undefined, "initializing", "ready"].includes(metadata.labels[key + "preview-status"]), invalid);
+	return metadata;
+}
+
+function createNamespace(installed: Installation, writer: Writer, branchHash: string, kube: Client, preparedSource?: string) {
+	const { namespace, environment: selected, installationId, namespaceUid } = installed;
+	const attempt = writer.runId + "/" + writer.attempt;
+	return readNamespaceMetadata(kube(["create", "-f", "-", "-o", "json"], JSON.stringify({
+		apiVersion: "v1", kind: "Namespace",
+		metadata: {
+			name: namespace,
+			annotations: {
+				[key + selected + "-created-attempt"]: attempt,
+				[key + selected + "-previous-uid"]: namespaceUid ?? "",
+				[key + selected + "-created-branch-sha256"]: branchHash,
+				...(preparedSource ? { [key + selected + "-prepared-source"]: preparedSource }
+					: { [key + selected + "-bootstrap-attempt"]: attempt }),
+			},
+			finalizers: [key + selected + "-bootstrap"],
+			labels: {
+				[key + "environment"]: selected, [key + "bootstrap-id"]: installationId, [key + "preview-status"]: "initializing",
+				"pod-security.kubernetes.io/enforce": "baseline", "pod-security.kubernetes.io/enforce-version": "v1.36",
+			},
+		},
+	})), installed);
+}
+
+export function preparePreviewNamespace(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Client) {
+	const writer = hostedWriter(env);
+	const selected = previewSlot(slot.id);
+	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
+	assert(inputs?.command === "prepare-namespace" && previewSlot(inputs.slot) === selected &&
+		[undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+	const { branch, sourceSha } = previewSource(inputs.branch, inputs.source_sha);
+	const { namespace, cluster } = loadPreviewLane(slot);
+	const { value: installed } = installation(slot, selected, namespace);
+	assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === cluster.kubeSystemUid, invalid);
+	const branchHash = createHash("sha256").update(branch).digest("hex");
+	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
+	let live = read();
+	if (!live) {
+		assert(!installed.namespaceUid, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+		live = createNamespace(installed, writer, branchHash, kube, sourceSha);
+	}
+	const current = read();
+	assert(live && current && live.uid === current.uid && current.resourceVersion &&
+		(!installed.namespaceUid || current.uid === installed.namespaceUid) &&
+		current.labels?.[key + "preview-status"] === "initializing" &&
+		current.finalizers?.includes(key + selected + "-bootstrap") &&
+		!current.annotations?.[key + selected + "-bootstrap-attempt"] &&
+		!current.annotations?.[key + selected + "-destroy-uid"] &&
+		current.annotations?.[key + selected + "-created-branch-sha256"] === branchHash &&
+		current.annotations[key + selected + "-prepared-source"] === sourceSha, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+	return { slot: selected, state: "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
+}
+
 export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client) {
-	const invalid = "PREVIEW_BOOTSTRAP_TARGET_INVALID";
 	const selected = previewSlot(slot.id);
 	const { namespace, release, cluster, productionHosts } = loadPreviewLane(slot);
 	const writer = hostedWriter(env);
@@ -84,25 +156,14 @@ export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work
 	assert(typeof host === "string" && host && overlay.publicOrigin === "https://" + host &&
 		Array.isArray(productionHosts) && productionHosts.every(name => typeof name === "string") &&
 		!productionHosts.includes(host), "PREVIEW_BOOTSTRAP_HOST_INVALID");
-	const installFile = join(slot.laneRoot, ".secrets", selected, "material", "installation.json");
-	const installed: Installation = JSON.parse(readFileSync(installFile, "utf8"));
-	assert(installed.schemaVersion === 1 && installed.namespace === namespace && installed.environment === selected &&
-		uuid.test(installed.installationId) && (installed.namespaceUid === undefined || uuid.test(installed.namespaceUid)), invalid);
+	const { file: installFile, value: installed } = installation(slot, selected, namespace);
 	const { deployAccess, statusAccess } = validatePreviewRoleBindings(slot, kube);
 	runPreviewCertificate(["check", selected, namespace, certificate], env);
 	assert(env.AGENT_INFRA_CHART_DIR, invalid);
 	verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
 	verifyClusterObjects(namespace, release, kube);
 
-	function namespaceMetadata(raw: string): Metadata | undefined {
-		if (!raw) return;
-		const { metadata } = JSON.parse(raw) as { metadata: Metadata };
-		assert(metadata?.name === namespace && uuid.test(metadata.uid) && !metadata.deletionTimestamp &&
-			metadata.labels?.[key + "environment"] === selected && metadata.labels[key + "bootstrap-id"] === installed.installationId &&
-			[undefined, "initializing", "ready"].includes(metadata.labels[key + "preview-status"]), invalid);
-		return metadata;
-	}
-	const read = () => namespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]));
+	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let metadata = read();
 	const previousUid = installed.namespaceUid;
 	const target = (uid: string) => ({ slot: selected, namespace, uid, installationId: installed.installationId, previousUid });
@@ -111,26 +172,7 @@ export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work
 			"PREVIEW_BOOTSTRAP_PREDECESSOR_UNVERIFIED");
 		if (metadata) fencePreviewNamespace("recover", target(metadata.uid), env, kube);
 	}
-	if (!metadata) {
-		const attempt = writer.runId + "/" + writer.attempt;
-		metadata = namespaceMetadata(kube(["create", "-f", "-", "-o", "json"], JSON.stringify({
-			apiVersion: "v1", kind: "Namespace",
-			metadata: {
-				name: namespace,
-				annotations: {
-					[key + selected + "-bootstrap-attempt"]: attempt,
-					[key + selected + "-created-attempt"]: attempt,
-					[key + selected + "-previous-uid"]: previousUid ?? "",
-					[key + selected + "-created-branch-sha256"]: branchHash,
-				},
-				finalizers: [key + selected + "-bootstrap"],
-				labels: {
-					[key + "environment"]: selected, [key + "bootstrap-id"]: installed.installationId, [key + "preview-status"]: "initializing",
-					"pod-security.kubernetes.io/enforce": "baseline", "pod-security.kubernetes.io/enforce-version": "v1.36",
-				},
-			},
-		})));
-	}
+	if (!metadata) metadata = createNamespace(installed, writer, branchHash, kube);
 	assert(metadata?.uid, invalid);
 	const uid = metadata.uid;
 	fencePreviewNamespace("hold", target(uid), env, kube);

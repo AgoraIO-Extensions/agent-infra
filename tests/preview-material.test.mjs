@@ -205,6 +205,16 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 	values.connectionManualInstallation = { enabled: false };
 	write(file, values);
 	await assert.doesNotReject(render);
+	for (const [role, path] of [
+		["worker", "browser-conformance-candidate.json"],
+		["api", "browser-conformance-candidate.json"],
+		["worker", "browser-deployment-release.json"],
+	]) {
+		values.configuration[role] = { [path]: "e30=" };
+		write(file, values);
+		await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
+		delete values.configuration[role];
+	}
 	values.secrets.directoryRuntime = "another-directory-runtime";
 	write(file, values);
 	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);

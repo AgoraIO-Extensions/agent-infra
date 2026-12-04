@@ -51,8 +51,8 @@ jobs:
           runner_node=/home/runner/externals/node24/bin
           "$runner_node/node" -e 'if(process.versions.node.split(".")[0]!=="24")process.exit(1)'
           echo "$runner_node" >> "$GITHUB_PATH"
-      - name: Install kubectl
-        run: bash deploy/ack/install-deploy-tools.sh kubectl
+      - name: Install kubectl and pnpm
+        run: bash deploy/ack/install-deploy-tools.sh kubectl-pnpm
       - name: Publish selected preview inputs
         id: publish
         env:
@@ -96,7 +96,7 @@ jobs:
   apply:
     needs: [publish_inputs, ensure_images]
     if: >-
-      !cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'accept' ||
+      !cancelled() && needs.publish_inputs.result == 'success' && ((github.event.inputs.command == 'deploy' && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' ||
       (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))
     runs-on: agent-infra-deploy
     environment: preview

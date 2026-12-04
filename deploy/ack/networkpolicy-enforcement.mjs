@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
-import { fail, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern } from "./networkpolicy-evidence.ts";
+import { fail, instant, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
 import { workerNetworkFields } from "./chart/files/worker-network-fields.mjs";
@@ -65,12 +65,6 @@ const providerToleration = {
 };
 const blocked = new Set(["timeout", "refused", "reset"]);
 
-const instant = (value, code) => {
-	const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
-	if (!Number.isFinite(time) || new Date(time).toISOString() !== value)
-		fail(code);
-	return time;
-};
 const canonical = canonicalJsonValueV1;
 const same = (a, b) =>
 	JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
@@ -1122,15 +1116,7 @@ export function validateNetworkPolicyEnforcementV1({
 	if (evidence.enforcer.component !== "poseidon" || !["eci", "acs", "mixed"].includes(evidence.enforcer.runtime))
 		fail("ENFORCER_UNSUPPORTED");
 
-	const observedAt = instant(evidence.observedAt, "EVIDENCE_INVALID");
-	const expiresAt = instant(evidence.expiresAt, "EVIDENCE_INVALID");
-	if (observedAt > now || expiresAt <= observedAt) fail("EVIDENCE_INVALID");
-	if (
-		now >= expiresAt ||
-		now - observedAt > maxEvidenceAgeMs ||
-		expiresAt - observedAt > maxEvidenceAgeMs
-	)
-		fail("EVIDENCE_EXPIRED");
+	const { observedAt } = verifyNetworkPolicyEvidenceTime(evidence, now);
 
 	if (
 		observed.kubeSystemNamespaceUid !==
