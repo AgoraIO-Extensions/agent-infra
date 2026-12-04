@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -12,14 +15,24 @@ import { join } from "node:path";
 import test from "node:test";
 import { handle } from "../scripts/dev-agents/hook.mjs";
 import {
+	codexQueue,
 	codexSessions,
 	deliver,
 	evaluate,
 	githubStatus,
 	sessionStatus,
 	supersededBy,
+	wake,
+	wakeups,
+	withResolutions,
 } from "../scripts/dev-agents/patrol.mjs";
-import { addNotice, takeNotices } from "../scripts/dev-agents/state.mjs";
+import {
+	addNotice,
+	listBlockers,
+	openBlocker,
+	takeNotices,
+	updateBlocker,
+} from "../scripts/dev-agents/state.mjs";
 
 const now = new Date("2026-12-02T12:00:00Z");
 const hoursAgo = (hours) =>
@@ -422,6 +435,141 @@ test("a PR whose mergeability is still being computed is not sent again", () =>
 		assert.deepEqual(round("MERGEABLE").human, []);
 		assert.deepEqual(round("CONFLICTING").human, ["pr-8"]);
 		assert.equal(messages.length, 2);
+	}));
+
+test("a resolved blocker wakes the sessions that waited on it once", () =>
+	withDir((dir) => {
+		const at = (hours) => new Date(now.getTime() - hours * 3_600_000);
+		// One blocker resolved by the patrol this round, one by a session two
+		// hours ago, one a day and a half ago, and one still open.
+		for (const [key, hours] of [
+			["deploy-production", 0],
+			["pr-60", 2],
+			["deploy-p1", 36],
+			["pr-61", null],
+		]) {
+			openBlocker(key, { agent: "releaser", issue: 103, dir, now: at(40) });
+			openBlocker(key, { agent: "releaser", issue: 102, dir, now: at(40) });
+			if (hours !== null)
+				updateBlocker(key, {
+					status: "resolved",
+					conclusion: `${key} 已恢复`,
+					dir,
+					now: at(hours),
+				});
+		}
+		const woken = () => {
+			try {
+				return JSON.parse(
+					readFileSync(join(dir, "patrol", "woken.json"), "utf8"),
+				);
+			} catch {
+				return {};
+			}
+		};
+		const plan = () =>
+			wakeups(listBlockers({ dir }), {
+				owners: { 102: { session: ARCHIVED }, 103: { session: IDLE } },
+				sessionStatus: (id) => sessionStatus(id, snapshot().sessions, now),
+				woken: woken(),
+				now,
+			});
+		const due = plan();
+		assert.deepEqual(
+			due.map((item) => [item.session, item.key, item.issues]).sort(),
+			[
+				[IDLE, "deploy-production", [103]],
+				[IDLE, "pr-60", [103]],
+			],
+		);
+		assert.match(
+			due.find((item) => item.key === "pr-60").text,
+			/卡点 pr-60 已解除（pr-60 已恢复）。本会话负责的 #103 在等它/,
+		);
+
+		const calls = [];
+		const preview = wake(due, { dir, now, dryRun: true, run: () => true });
+		assert.equal(preview.woken.length, 2);
+		assert.deepEqual(woken(), {});
+		assert.equal(plan().length, 2);
+
+		let fail = true;
+		const run = (session, text) => {
+			calls.push([session, text]);
+			return fail && text.includes("pr-60") ? "codex queue 退出码 1" : true;
+		};
+		const first = wake(plan(), { dir, now, run });
+		assert.equal(calls.length, 2);
+		assert.deepEqual(
+			first.woken.map((item) => item.key),
+			["deploy-production"],
+		);
+		assert.match(first.errors[0], /^wake pr-60 → .*codex queue 退出码 1$/);
+		fail = false;
+		const retry = wake(plan(), { dir, now, run });
+		assert.deepEqual(
+			retry.woken.map((item) => item.key),
+			["pr-60"],
+		);
+		assert.deepEqual(plan(), []);
+		assert.equal(calls.length, 3);
+
+		// A dry run shows the wake-up a resolution in this round would cause.
+		const preview2 = wakeups(
+			withResolutions(
+				listBlockers({ dir }),
+				[{ key: "pr-61", conclusion: "巡检：PR 已 MERGED" }],
+				now,
+			),
+			{
+				owners: { 103: { session: IDLE } },
+				sessionStatus: (id) => sessionStatus(id, snapshot().sessions, now),
+				woken: woken(),
+				now,
+			},
+		);
+		assert.deepEqual(
+			preview2.map((item) => item.key),
+			["pr-61"],
+		);
+		assert.equal(
+			listBlockers({ dir }).find((item) => item.key === "pr-61").status,
+			"investigating",
+		);
+	}));
+
+test("wake-ups are queued through codex on the Desktop control socket", () =>
+	withDir((home) => {
+		const bin = join(home, "fake-codex");
+		const log = join(home, "args.txt");
+		writeFileSync(
+			bin,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\n[ "$3" = bad ] && { echo 'no rollout' >&2; exit 1; }\nexit 0\n`,
+		);
+		chmodSync(bin, 0o755);
+		const run = codexQueue({ home, bin });
+		assert.equal(run("thread-1", "巡检：卡点已解除"), true);
+		assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
+			"queue",
+			"--thread",
+			"thread-1",
+			"--resume",
+			"--message",
+			"巡检：卡点已解除",
+		]);
+		const control = join(home, "app-server-control");
+		mkdirSync(control);
+		writeFileSync(join(home, "app.sock"), "");
+		symlinkSync(
+			join(home, "app.sock"),
+			join(control, "app-server-control.sock"),
+		);
+		run("thread-1", "x");
+		assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").slice(-2), [
+			"--remote",
+			`unix://${realpathSync(join(home, "app.sock"))}`,
+		]);
+		assert.equal(run("bad", "x"), "codex queue 退出码 1：no rollout");
 	}));
 
 test("prompt submit and stop hooks inject unread notices once", async () =>
