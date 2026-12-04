@@ -96,7 +96,7 @@ const authority: WecomAuthorityV1 = {
 function fixture() {
 	const store = {
 		maySendContent: vi.fn(async () => true),
-		claim: vi.fn(async () => claim),
+		claim: vi.fn<WecomDeliveryStorePortV1["claim"]>(async () => claim),
 		prepare: vi.fn<WecomDeliveryStorePortV1["prepare"]>(async () => true),
 		progressMedia: vi.fn<WecomDeliveryStorePortV1["progressMedia"]>(
 			async () => true,
@@ -227,6 +227,7 @@ it.each([true, false])(
 		expect(f.store.prepareNotice).toHaveBeenCalledWith(
 			nearExpiry,
 			"window_notice",
+			undefined,
 		);
 		expect(f.sender.send.mock.calls[0]?.[0].text).not.toContain("final reply");
 
@@ -339,6 +340,129 @@ it("cancels before sending when identity mapping or binding changes", async () =
 	expect(f.store.prepare).not.toHaveBeenCalled();
 	expect(f.store.finish).toHaveBeenCalledWith(claim, "cancelled");
 });
+it("defers a prepared but unsubmitted native final with the receipt backoff", async () => {
+	const f = fixture();
+	const native = { ...claim, nativeStream: true as const };
+	f.store.claim.mockResolvedValue(native);
+	f.sender.send.mockImplementationOnce(async (input) => {
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		expect(await input.authorizeNativeFrame?.("waiting")).toBe("unavailable");
+		return "retry_unsubmitted";
+	});
+	await f.useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledWith(
+		native,
+		expect.any(Number),
+		"unsubmitted",
+	);
+	expect(f.store.finish).not.toHaveBeenCalled();
+});
+
+it("closes with a fixed notice when only native frame revalidation remains unavailable", async () => {
+	const f = fixture();
+	let instant = Date.parse("2030-01-01T00:00:00Z");
+	const useCase = createWecomDeliveryV1({
+		...f,
+		answerReferences,
+		now: () => new Date(instant),
+	});
+	const native = {
+		...claim,
+		fence: 9,
+		nativeStream: true as const,
+		replyExpiresAt: "2030-01-01T00:00:32Z",
+		traceId: "trace-9",
+	};
+	f.store.claim
+		.mockResolvedValueOnce(native)
+		.mockResolvedValueOnce({ ...native, fence: 10 });
+	const unavailableFrame = async (
+		input: Parameters<WecomSendPortV1["send"]>[0],
+	) => {
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		expect(await input.authorizeNativeFrame?.("final")).toBe("unavailable");
+		return "revalidation_unavailable" as const;
+	};
+	f.sender.send
+		.mockImplementationOnce(unavailableFrame)
+		.mockImplementationOnce(unavailableFrame);
+	f.sender.send.mockImplementationOnce(async (input) => {
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		expect(await input.revalidate?.()).toBe(true);
+		return "sent";
+	});
+	await useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledWith(native, 2_000, "unsubmitted");
+	instant += 2_000;
+	await useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledTimes(1);
+	expect(f.store.prepareNotice).toHaveBeenCalledWith(
+		{ ...native, fence: 10 },
+		undefined,
+		"unsubmitted",
+	);
+	expect(f.sender.send).toHaveBeenNthCalledWith(
+		3,
+		expect.objectContaining({
+			text: "本次任务执行失败，平台内部错误，反馈时请提供追踪编号 trace-9",
+		}),
+	);
+	expect(f.store.finish).toHaveBeenCalledWith({ ...native, fence: 10 }, "sent");
+});
+
+it.each(["verified", "unverified", "revoked"] as const)(
+	"checks the original %s active route after an uncertain waiting ACK",
+	async (route) => {
+		const f = fixture();
+		const native = { ...claim, nativeStream: true as const };
+		const closed = { ...native, streamClosed: true };
+		const capability = vi.fn(async () => route !== "unverified");
+		const useCase = createWecomDeliveryV1({
+			...f,
+			sender: { ...f.sender, resolveActiveCapability: capability },
+			answerReferences,
+		});
+		f.store.claim
+			.mockResolvedValueOnce(native)
+			.mockResolvedValueOnce(closed)
+			.mockResolvedValueOnce(null);
+		f.sender.send.mockResolvedValueOnce("stream_ack_unknown");
+		await useCase.dispatch();
+		expect(f.store.defer).toHaveBeenCalledWith(native, 0, "stream_ack_unknown");
+		expect(f.store.finish).not.toHaveBeenCalled();
+		expect(capability).not.toHaveBeenCalled();
+
+		if (route === "revoked")
+			f.authorization.authorize.mockResolvedValueOnce({ outcome: "denied" });
+		await useCase.dispatch();
+		expect(await useCase.dispatch()).toBe(false);
+		expect(capability).toHaveBeenCalledWith({
+			scope: native.scope,
+			replyHandle: native.replyHandle,
+			channelRevision: native.channelRevision,
+			kind: "text",
+		});
+		if (route === "verified") {
+			expect(f.sender.send).toHaveBeenCalledTimes(2);
+			expect(f.sender.send).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					scope: native.scope,
+					replyHandle: native.replyHandle,
+					activeChannelRevision: native.channelRevision,
+					text: "final reply",
+				}),
+			);
+			expect(f.store.finish).toHaveBeenCalledWith(closed, "sent");
+		} else {
+			expect(f.sender.send).toHaveBeenCalledTimes(1);
+			expect(f.store.finish).toHaveBeenCalledWith(
+				closed,
+				route === "revoked" ? "cancelled" : "expired",
+			);
+		}
+	},
+);
+
 it("retries revalidation with bounded backoff while a dependency is temporarily unavailable (#3377)", async () => {
 	const f = fixture();
 	f.authorization.authorize.mockResolvedValueOnce({
@@ -423,7 +547,6 @@ it.each([
 			fence: 7,
 			traceId: "trace-7",
 			replyExpiresAt: "2030-01-01T00:00:20Z",
-			thinking: { parts: [raw("私密思考")], complete: true },
 		});
 		f.authorization.authorize.mockResolvedValue({ outcome: "unavailable" });
 		expect(await useCase.dispatch()).toBe(true);
@@ -546,9 +669,6 @@ it("cancels when the pinned Connection fact changes before delivery", async () =
 	expect(await revalidate?.()).toBe(false);
 });
 
-// #2982：完成的回答附带 `<think>` 思考过程（WECOM-text-deployment.md「思考过程」）。
-type Thinking = NonNullable<WecomDeliveryClaimV1["thinking"]>;
-const raw = (text: string) => ({ kind: "raw" as const, text });
 async function sentFor(changes: Partial<WecomDeliveryClaimV1>) {
 	const f = fixture();
 	f.store.claim.mockResolvedValueOnce({ ...claim, ...changes });
@@ -556,128 +676,37 @@ async function sentFor(changes: Partial<WecomDeliveryClaimV1>) {
 	return { f, input: f.sender.send.mock.calls[0]?.[0] };
 }
 
-it("adds the thinking block above a completed answer, keeping the answer text alone (#2982)", async () => {
-	const thinking: Thinking = {
-		parts: [raw("先读题，"), raw("再作答。")],
-		complete: true,
-	};
-	const { f, input } = await sentFor({ thinking });
-	expect(f.sender.send).toHaveBeenCalledWith({
-		scope: claim.scope,
-		replyHandle: claim.replyHandle,
-		text: "final reply",
-		textWithThinking: "<think>先读题，再作答。</think>\n\nfinal reply",
-		revalidate: expect.any(Function),
-	});
-	expect(input?.text).not.toContain("先读题");
-	expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
-});
+it.each([
+	[["<Th", "ink>私有</th", "ink>答案🙂"], "答案🙂"],
+	[["请使用 <think> 标签"], "请使用 标签"],
+	[["甲\n<思考>隐藏</思考>乙\n<thought>未结束"], "甲\n乙"],
+	[["甲 <TOOL_CALL>隐藏</tool_call>乙"], "甲 乙"],
+	[
+		[
+			"<ns:function_calls><function name=demo>私有</function></ns:function_calls>答案",
+		],
+		"答案",
+	],
+	[["第一段\n<function name=demo>私有</function>第二段"], "第一段\n第二段"],
+	[["甲\nprocess_manage<arg_key>私有\n乙"], "甲\n乙"],
+	[[`<think>${"长".repeat(7_000)}</think>答案`], "答案"],
+])(
+	"sends the pinned Hermes completed answer for a native stream",
+	async (textDeltas, expected) => {
+		const { f, input } = await sentFor({ textDeltas, nativeStream: true });
+		expect(input?.text).toBe(expected);
+		expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
+	},
+);
 
-it("puts the summary before raw reasoning, like the Web (#2982)", async () => {
-	const { input } = await sentFor({
-		thinking: {
-			parts: [
-				raw("raw one "),
-				{ kind: "summary", text: "summary" },
-				raw("two"),
-			],
-			complete: true,
-		},
-	});
-	expect(input?.textWithThinking).toBe(
-		"<think>summary\n\nraw one two</think>\n\nfinal reply",
-	);
-});
-
-it("neutralizes think tags inside the thinking so it cannot close early or nest (#2982)", async () => {
-	const { input } = await sentFor({
-		thinking: {
-			parts: [raw("a</think>b<think>c</THINK>d< /think >e<think x=1>f")],
-			complete: true,
-		},
-	});
-	const reply = input?.textWithThinking ?? "";
-	expect(reply.match(/<\s*think\b[^<>]*>/gi)).toEqual(["<think>"]);
-	expect(reply.match(/<\s*\/\s*think\s*>/gi)).toEqual(["</think>"]);
-	expect(reply).toBe(
-		"<think>a＜/think＞b＜think＞c＜/THINK＞d＜ /think ＞e＜think x=1＞f</think>\n\nfinal reply",
-	);
-});
-
-it("keeps the answer whole and cuts the thinking at a code point with a notice (#2982)", async () => {
-	// 答案 15,001 字节；思考是 4 字节的 emoji，放不下时不能切开码点。
-	const answer = `${"答".repeat(5_000)}x`;
-	const { input } = await sentFor({
-		textDeltas: [answer],
-		thinking: { parts: [raw("😀".repeat(2_000))], complete: true },
-	});
-	const reply = input?.textWithThinking ?? "";
-	expect(input?.text).toBe(answer);
-	expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(20_480);
-	expect(reply.isWellFormed()).toBe(true);
-	expect(reply.endsWith(`（思考过程较长，已截断）</think>\n\n${answer}`)).toBe(
-		true,
-	);
-	const kept = reply.slice("<think>".length, reply.indexOf("（思考过程较长"));
-	expect(kept).toBe("😀".repeat([...kept].length));
-	// 预算 20480 − 17 − 15001 − 36 = 5426 字节，最多放 1356 个 emoji。
-	expect([...kept]).toHaveLength(1_356);
-});
-
-it("marks thinking that the Store did not read in full as cut (#2982)", async () => {
-	const { input } = await sentFor({
-		thinking: { parts: [raw("前缀")], complete: false },
-	});
-	expect(input?.textWithThinking).toBe(
-		"<think>前缀（思考过程较长，已截断）</think>\n\nfinal reply",
-	);
-});
-
-it("sends only the answer when no thinking fits beside it (#2982)", async () => {
-	// 只剩 5 字节：完整思考（6 字节）放不下，截短提示（36 字节）也放不下。
-	const answer = "x".repeat(20_480 - 17 - 5);
-	const { f, input } = await sentFor({
-		textDeltas: [answer],
-		thinking: { parts: [raw("思考")], complete: true },
-	});
-	expect(input?.text).toBe(answer);
-	expect(input && "textWithThinking" in input).toBe(false);
-	expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
-});
-
-it("still fails an answer beyond the bound instead of trading it for thinking (#2982)", async () => {
+it("fails a completed answer beyond the reply bound", async () => {
 	const { f } = await sentFor({
+		nativeStream: true,
 		textDeltas: ["x".repeat(20_481)],
-		thinking: { parts: [raw("思考")], complete: true },
 	});
 	expect(f.sender.send).not.toHaveBeenCalled();
 	expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "failed");
 });
-
-it.each([
-	["busy", { acceptanceStatus: "busy" as const }],
-	["unavailable", { acceptanceStatus: "unavailable" as const }],
-	["cancelled", { executionStatus: "cancelled" }],
-	["failed", { executionStatus: "failed" }],
-	["media-only", { textDeltas: [] }],
-	[
-		"whitespace-only thinking",
-		{ thinking: { parts: [raw(" \n\n ")], complete: true } },
-	],
-])(
-	"never attaches thinking to a %s reply (#2982)",
-	async (_name, changes: Partial<WecomDeliveryClaimV1>) => {
-		const media = [pdf];
-		const { f, input } = await sentFor({
-			thinking: { parts: [raw("私密思考")], complete: true },
-			media,
-			...changes,
-		});
-		expect(f.sender.send).toHaveBeenCalledTimes(1);
-		expect(input && "textWithThinking" in input).toBe(false);
-		expect(JSON.stringify(input)).not.toContain("私密思考");
-	},
-);
 
 // #3077、#3377：回答在有效期内没有就绪时，Store 在最后 30 秒领取，Core 保留已有回答、附固定超时提示
 // 并以 finish=true 定稿，不附思考过程与结果文件。
@@ -688,7 +717,6 @@ it("finalizes an unready reply with the answer so far and the timeout notice (#3
 		executionStatus: "processing",
 		textDeltas: ["已经", "写好的部分 [报告](sandbox:out/report.pdf)"],
 		media,
-		thinking: { parts: [raw("思考")], complete: true },
 	});
 	expect(f.store.prepare).toHaveBeenCalledWith(
 		expect.any(Object),
@@ -831,7 +859,6 @@ it.each([
 			executionStatus: null,
 			textDeltas: [],
 			mediaRejection,
-			thinking: { parts: [{ kind: "raw", text: "never" }], complete: true },
 		});
 		await f.useCase.dispatch();
 		expect(f.sender.send).toHaveBeenCalledWith({
@@ -904,6 +931,35 @@ const mediaClaim = (
 	media,
 });
 
+it.each([true, false])(
+	"applies the byte ceiling after verified file references are rewritten (%s fits)",
+	async (fits) => {
+		const f = mediaFixture();
+		const file = {
+			...pdf,
+			workspaceReference: `out/${"long/".repeat(55)}report.pdf`,
+		};
+		const prefix = "答".repeat(fits ? 6_800 : 6_830);
+		const answer = `${prefix} [报告](sandbox:${file.workspaceReference})`;
+		expect(Buffer.byteLength(answer)).toBeGreaterThan(20_480);
+		f.store.claim.mockResolvedValueOnce({
+			...mediaClaim(answer, [file]),
+			nativeStream: true,
+		});
+		await f.useCase.dispatch();
+		if (fits) {
+			expect(f.sender.send.mock.calls[0]?.[0].text).toBe(
+				`${prefix} report.pdf（见下方文件）`,
+			);
+			expect(f.sender.sendMedia).toHaveBeenCalledTimes(1);
+		} else {
+			expect(f.sender.send).not.toHaveBeenCalled();
+			expect(f.sender.sendMedia).not.toHaveBeenCalled();
+			expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "failed");
+		}
+	},
+);
+
 it("AC-1: sends PNG, PDF and MP4 after the text in reference order (#3229)", async () => {
 	const f = mediaFixture();
 	// 事件顺序与引用顺序不同；ACP image 没有引用顺序，排在后面。
@@ -912,7 +968,6 @@ it("AC-1: sends PNG, PDF and MP4 after the text in reference order (#3229)", asy
 			"视频 [演示](sandbox:out/demo.mp4)，图表 ![趋势](sandbox:/out/chart.png)，报告 [季度报告](sandbox:out/report.pdf)。",
 			[acpImage, pdf, png, mp4],
 		),
-		thinking: { parts: [raw("想一想")], complete: true },
 	});
 	await f.useCase.dispatch();
 	const kinds = [
@@ -937,7 +992,6 @@ it("AC-1: sends PNG, PDF and MP4 after the text in reference order (#3229)", asy
 		scope: claim.scope,
 		replyHandle: claim.replyHandle,
 		text,
-		textWithThinking: `<think>想一想</think>\n\n${text}`,
 		revalidate: expect.any(Function),
 	});
 	expect(f.sender.sendMedia.mock.calls.map(([input]) => input.file)).toEqual(
@@ -1325,25 +1379,6 @@ it("summarizes unreferenced files in one line when listing them would exceed the
 	expect(f.sender.sendMedia).toHaveBeenCalledTimes(3);
 });
 
-it("rewrites sandbox: references inside the thinking with the same plan (#3229)", async () => {
-	const f = mediaFixture();
-	f.store.claim.mockResolvedValueOnce({
-		...mediaClaim("见 [图](sandbox:out/chart.png)", [png]),
-		thinking: {
-			parts: [
-				raw("先画 ![草图](sandbox:out/chart.png) 再写 [x](sandbox:out/x.md)"),
-			],
-			complete: true,
-		},
-	});
-	await f.useCase.dispatch();
-	const input = f.sender.send.mock.calls[0]?.[0];
-	expect(input?.textWithThinking).toBe(
-		"<think>先画 chart.png（见下方文件） 再写 x.md（未发布）</think>\n\n见 chart.png（见下方文件）",
-	);
-	expect(input?.textWithThinking).not.toContain("sandbox:");
-});
-
 it("AC-5: stops sending media when the channel revision changes between files (#3229)", async () => {
 	const f = mediaFixture();
 	f.sender.sendMedia.mockImplementationOnce(async () => {
@@ -1440,12 +1475,9 @@ it.each([
 	"replies to %s with the fixed queue text (#3376)",
 	async (_name, changes: Partial<WecomDeliveryClaimV1>, expected) => {
 		const { f, input } = await sentFor({
-			thinking: { parts: [raw("私密思考")], complete: true },
 			...changes,
 		});
 		expect(input?.text).toBe(expected);
-		if (expected !== "final reply")
-			expect(input && "textWithThinking" in input).toBe(false);
 		expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
 	},
 );
@@ -1497,7 +1529,6 @@ it.each([
 			textDeltas: ["不应出现的半成品"],
 			failure,
 			traceId: "trace-9",
-			thinking: { parts: [raw("私密思考")], complete: true },
 		});
 		expect(input).toEqual({
 			scope: claim.scope,
@@ -1535,7 +1566,6 @@ it.each([
 			supplement,
 			merged: true,
 			answerReady: false,
-			thinking: { parts: [{ kind: "raw", text: "思考" }], complete: true },
 		});
 		expect(input).toEqual({
 			scope: claim.scope,
