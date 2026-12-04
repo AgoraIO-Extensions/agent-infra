@@ -230,6 +230,11 @@ describe("task projection excludes reasoning (#2979)", () => {
 			kind: "summary",
 			text: "private summary",
 		}),
+		event(5, "text.phase", {
+			type: "text.phase",
+			phase: "commentary",
+			itemRef: "phase-fixture",
+		}),
 	];
 
 	it("keeps the task stream open for a bounded slow Store replay", async () => {
@@ -373,7 +378,7 @@ describe("task projection excludes reasoning (#2979)", () => {
 		expect(JSON.stringify(body)).not.toContain("private");
 	});
 
-	it("skips reasoning on the task stream while advancing the durable cursor", async () => {
+	it("skips reasoning and text phases on the task stream while advancing the durable cursor", async () => {
 		const deps: TaskRoutesDependencies = {
 			...dependencies(),
 			authorize: vi.fn().mockResolvedValue(readAuthority),
@@ -383,12 +388,12 @@ describe("task projection excludes reasoning (#2979)", () => {
 			.mockResolvedValueOnce({
 				outcome: "events",
 				events,
-				resumeCursor: "cursor-4",
+				resumeCursor: "cursor-5",
 			})
 			.mockResolvedValue({
 				outcome: "reload",
 				reason: "cursor_expired",
-				resumeCursor: "cursor-4",
+				resumeCursor: "cursor-5",
 			});
 		deps.query.replayExecution = replayExecution;
 		const response = await app(deps).request(eventsPath, { headers });
@@ -402,13 +407,13 @@ describe("task projection excludes reasoning (#2979)", () => {
 			.map((message) => message.eventId);
 		expect(ids).toEqual(["event-1", "event-3"]);
 		expect(stream).not.toContain("private");
-		// 末尾的思考过程虽被跳过，续读仍从它之后开始，不会重复回放。
+		// 续读从最后一条内部阶段事件之后开始。
 		expect(replayExecution).toHaveBeenNthCalledWith(
 			2,
 			expect.anything(),
 			"conversation-1",
 			"execution-1",
-			{ kind: "cursor", value: "cursor-4" },
+			{ kind: "cursor", value: "cursor-5" },
 		);
 	});
 

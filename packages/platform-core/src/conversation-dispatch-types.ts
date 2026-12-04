@@ -147,10 +147,18 @@ export type ConversationRuntimeEvent =
 	| (Omit<ConversationRuntimeEventBaseV1, "schemaVersion"> & {
 			readonly schemaVersion: 2;
 			readonly type: "text";
-			readonly payload: {
-				readonly delta: string;
-				readonly phase: "commentary";
-			};
+			readonly payload:
+				| { readonly delta: string; readonly phase: "commentary" }
+				| {
+						readonly delta: string;
+						readonly phase: "pending";
+						readonly itemRef: string;
+				  }
+				| {
+						readonly delta: "";
+						readonly phase: "commentary" | "final_answer";
+						readonly itemRef: string;
+				  };
 	  })
 	| ConversationRuntimeFileEventV2
 	| (Omit<ConversationRuntimeEventBaseV1, "schemaVersion"> & {

@@ -46,7 +46,7 @@ export interface WecomProgressStorePortV1 {
 	): Promise<WecomProgressSnapshotV1 | null>;
 	/**
 	 * 发送一帧之前持久化下一个 `streamFrameSeq`。只有回执仍未进入终态回复、未过期、回复路由仍是
-	 * 这一个且长连接持有者租约与隔离令牌仍属于当前 Worker 时才成功。首帧只能从 0 预留一次。
+	 * 这一个且长连接持有者租约与隔离令牌仍属于当前 Worker 时才成功。明确未受理的帧使用下一帧序号重试。
 	 * 复核失败时返回 null。
 	 */
 	reserveStreamFrame(
@@ -81,6 +81,7 @@ export function createWecomProgressV1(dependencies: {
 			pushedRevision: string | null;
 			pushedText: string | null;
 			stopped: boolean;
+			retryWaiting: boolean;
 		}
 	>();
 	async function authorized(
@@ -123,11 +124,16 @@ export function createWecomProgressV1(dependencies: {
 				try {
 					let stream = streams.get(candidate.receiptId);
 					if (!stream) {
-						stream = { pushedRevision: null, pushedText: null, stopped: false };
+						stream = {
+							pushedRevision: null,
+							pushedText: null,
+							stopped: false,
+							retryWaiting: false,
+						};
 						streams.set(candidate.receiptId, stream);
 					}
 					if (stream.stopped) continue;
-					const opening = candidate.streamFrameSeq === 0;
+					const opening = candidate.streamFrameSeq === 0 || stream.retryWaiting;
 					let text = wecomNativeWaitingTextV1;
 					if (!opening) {
 						if (stream.pushedRevision === candidate.revision) continue;
@@ -148,7 +154,13 @@ export function createWecomProgressV1(dependencies: {
 						scope: candidate.scope,
 						replyHandle: candidate.replyHandle,
 						text,
-						...(opening ? {} : { requiresNativeWaiting: true }),
+						...(opening
+							? {
+									onWaitingUnaccepted: () => {
+										current.retryWaiting = true;
+									},
+								}
+							: { requiresNativeWaiting: true }),
 						prepare: async () => {
 							if (current.stopped) return false;
 							const decision = await authorized(candidate);
@@ -160,7 +172,8 @@ export function createWecomProgressV1(dependencies: {
 									null
 								)
 									return false;
-								if (!opening) {
+								if (opening) current.retryWaiting = false;
+								else {
 									current.pushedRevision = candidate.revision;
 									current.pushedText = text;
 								}

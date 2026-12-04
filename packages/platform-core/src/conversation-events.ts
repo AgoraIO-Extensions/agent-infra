@@ -104,7 +104,13 @@ export type ConversationNormalizedEventV1 =
 	| {
 			readonly type: "text.delta";
 			readonly text: string;
-			readonly phase?: "commentary";
+			readonly phase?: "commentary" | "pending";
+			readonly itemRef?: string;
+	  }
+	| {
+			readonly type: "text.phase";
+			readonly phase: "commentary" | "final_answer";
+			readonly itemRef: string;
 	  }
 	| {
 			readonly type: "reasoning.delta";
@@ -558,17 +564,40 @@ function parseEvent(input: unknown): ConversationNormalizedEventV1 {
 		}
 	}
 	if (type === "text.delta") {
-		const values = snapshotObject(input, ["type", "text"], ["phase"]);
+		const values = snapshotObject(
+			input,
+			["type", "text"],
+			["phase", "itemRef"],
+		);
+		if (!isText(values.text, 65_536)) invalidInput();
+		if (values.phase === "pending") {
+			if (!isText(values.itemRef)) invalidInput();
+			return {
+				type,
+				text: values.text,
+				phase: "pending",
+				itemRef: values.itemRef,
+			};
+		}
 		if (
-			!isText(values.text, 65_536) ||
+			values.itemRef !== undefined ||
 			(values.phase !== undefined && values.phase !== "commentary")
 		)
 			invalidInput();
 		return {
-			type: "text.delta",
+			type,
 			text: values.text,
 			...(values.phase ? { phase: values.phase } : {}),
 		};
+	}
+	if (type === "text.phase") {
+		const values = snapshotObject(input, ["type", "phase", "itemRef"]);
+		if (
+			!isText(values.itemRef) ||
+			(values.phase !== "commentary" && values.phase !== "final_answer")
+		)
+			invalidInput();
+		return { type, itemRef: values.itemRef, phase: values.phase };
 	}
 	if (type === "reasoning.delta") {
 		const values = snapshotObject(input, ["type", "kind", "text"]);

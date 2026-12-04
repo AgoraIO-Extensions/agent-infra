@@ -101,13 +101,16 @@ export function createPlatformWecomWorkerV1(
 	async function resolveSender(
 		input: Pick<
 			Parameters<WecomSendPortV1["send"]>[0],
-			"scope" | "replyHandle"
+			"scope" | "replyHandle" | "authorizeNativeFrame"
 		>,
 	): Promise<WecomSendPortV1 | undefined> {
 		if (connections && options.connections) {
 			const route = await options.connections
 				.revealReply(input.replyHandle)
-				.catch(() => null);
+				.catch((error: unknown) => {
+					if (input.authorizeNativeFrame) throw error;
+					return null;
+				});
 			if (!route) return undefined;
 			if (route.websocket) return connections.sender;
 		}
@@ -191,7 +194,11 @@ export function createPlatformWecomWorkerV1(
 		sender: {
 			resolveActiveCapability,
 			async send(input) {
-				const sender = await resolveSender(input);
+				const sender = await resolveSender(input).catch((error: unknown) => {
+					if (!input.authorizeNativeFrame) throw error;
+					return null;
+				});
+				if (sender === null) return "retry_unsubmitted";
 				if (!sender) return "failed";
 				if (
 					input.activeChannelRevision !== undefined &&

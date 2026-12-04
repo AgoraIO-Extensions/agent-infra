@@ -310,6 +310,7 @@ export function createWecomWebSocketV1(options: {
 		/** 固定控制提示可保留独立额度。 */
 		readonly countsAgainstBudget?: boolean;
 		readonly requiresNativeWaiting?: true;
+		readonly onWaitingUnaccepted?: () => void;
 		readonly settle?: (outcome: "sent" | "failed" | "unknown") => void;
 	};
 	const streams = new Map<
@@ -357,21 +358,18 @@ export function createWecomWebSocketV1(options: {
 				wecomScopeKeyV1(stream.scope) === wecomScopeKeyV1(scope))
 		);
 	}
-	function enqueueFrame(
+	function streamFor(
 		route: WecomReplyRouteV1,
 		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
-		frame: StreamFrame,
-	): boolean {
-		const expiresAt = Date.parse(route.expiresAt);
-		if (!streamUsable(ws, expiresAt)) return false;
+	) {
 		for (const [id, entry] of streams)
 			if (entry.expiresAt <= now().getTime() && !entry.running)
 				streams.delete(id);
-		if (!matchesOriginalStream(ws, route.scope)) return false;
+		if (!matchesOriginalStream(ws, route.scope)) return undefined;
 		let stream = streams.get(ws.requestId);
 		if (!stream) {
 			// Never discard a live route's frame budget or ambiguous ACK fence.
-			if (streams.size >= 256) return false;
+			if (streams.size >= 256) return undefined;
 			stream = {
 				latest: null,
 				running: false,
@@ -380,12 +378,22 @@ export function createWecomWebSocketV1(options: {
 				lastAcceptedText: null,
 				nativeWaitingAccepted: false,
 				acknowledgementUnknown: false,
-				expiresAt,
+				expiresAt: Date.parse(route.expiresAt),
 				scope: route.scope,
 				ws,
 			};
 			streams.set(ws.requestId, stream);
 		}
+		return stream;
+	}
+	function enqueueFrame(
+		route: WecomReplyRouteV1,
+		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
+		frame: StreamFrame,
+	): boolean {
+		if (!streamUsable(ws, Date.parse(route.expiresAt))) return false;
+		const stream = streamFor(route, ws);
+		if (!stream) return false;
 		stream.latest?.settle?.("failed");
 		stream.latest = frame;
 		if (!stream.running) {
@@ -457,7 +465,10 @@ export function createWecomWebSocketV1(options: {
 				}
 				// 保留同正文 final 的零宽字符预算；可见进度未变时无需预留持久帧序号。
 				const content = truncateUtf8V1(frame.text, wecomProgressMaximumBytesV1);
-				if (frame.requiresNativeWaiting && !stream.nativeWaitingAccepted)
+				if (
+					(frame.requiresNativeWaiting && !stream.nativeWaitingAccepted) ||
+					(frame.onWaitingUnaccepted && stream.nativeWaitingAccepted)
+				)
 					continue;
 				if (
 					!frame.settle &&
@@ -492,6 +503,7 @@ export function createWecomWebSocketV1(options: {
 					);
 				} catch {
 					frame.settle?.("failed");
+					frame.onWaitingUnaccepted?.();
 					continue;
 				}
 				acknowledging.set(requestId, pending);
@@ -520,6 +532,7 @@ export function createWecomWebSocketV1(options: {
 						drop();
 						return;
 					}
+					frame.onWaitingUnaccepted?.();
 					if (frameCountsAgainstBudget(frame)) {
 						stream.intermediateFrames++;
 					}
@@ -608,7 +621,7 @@ export function createWecomWebSocketV1(options: {
 		client.disconnect();
 		observe("disconnected");
 	}
-	async function current() {
+	async function current(retryOnLookupFailure = false) {
 		try {
 			if (
 				!closed &&
@@ -616,8 +629,13 @@ export function createWecomWebSocketV1(options: {
 				(await options.isCurrent())
 			)
 				return !closed && options.isLocallyCurrent?.() !== false;
-		} catch {
-			/* Fail closed on lease lookup failure. */
+		} catch (error) {
+			if (
+				retryOnLookupFailure &&
+				!closed &&
+				options.isLocallyCurrent?.() !== false
+			)
+				throw error;
 		}
 		close("ownership_lost");
 		return false;
@@ -870,11 +888,12 @@ export function createWecomWebSocketV1(options: {
 		let ws: NonNullable<WecomReplyRouteV1["websocket"]>;
 		try {
 			const resolved = await currentRoute(input, content, true);
-			if (!resolved || sending.has(resolved.ws.requestId) || !(await current()))
-				return "failed";
+			if (!resolved || sending.has(resolved.ws.requestId)) return "failed";
+			if (!(await current(Boolean(input.authorizeNativeFrame))))
+				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			({ route, ws } = resolved);
 		} catch {
-			return "failed";
+			return input.authorizeNativeFrame ? "retry_unsubmitted" : "failed";
 		}
 		if (
 			!authenticated ||
@@ -892,52 +911,81 @@ export function createWecomWebSocketV1(options: {
 		try {
 			// 标记之后不会再开始新的中间帧；已经在途的先等它结束。
 			await settleAcknowledgement(ws.requestId);
-			const stream = streams.get(ws.requestId);
+			const stream = input.authorizeNativeFrame
+				? streamFor(route, ws)
+				: streams.get(ws.requestId);
 			if (stream?.acknowledgementUnknown || acknowledging.has(ws.requestId)) {
 				if (stream) stream.acknowledgementUnknown = true;
-				// No final frame has been submitted; only the progress ACK is unknown.
 				return "failed";
 			}
 			const routeCurrent = () =>
-				authenticated && !closed && ws.connectionId === connectionId;
-			const authorizeFinal = async () => {
+				authenticated &&
+				!closed &&
+				ws.connectionId === connectionId &&
+				options.isLocallyCurrent?.() !== false;
+			const retryUnsubmitted = () => {
+				replied.delete(ws.requestId);
+				return "retry_unsubmitted" as const;
+			};
+			const authorizeFrame = async (frame: "waiting" | "final") => {
 				try {
-					return (
-						(await current()) &&
-						(!input.revalidate || (await input.revalidate())) &&
+					if (!(await current(Boolean(input.authorizeNativeFrame))))
+						return "denied";
+					if (input.authorizeNativeFrame) {
+						const decision = await input.authorizeNativeFrame(frame);
+						return routeCurrent() ? decision : "denied";
+					}
+					return (!input.revalidate || (await input.revalidate())) &&
 						routeCurrent()
-					);
+						? "allowed"
+						: "denied";
 				} catch {
-					return false;
+					return input.authorizeNativeFrame && routeCurrent()
+						? "unavailable"
+						: "denied";
 				}
 			};
 			const expiresAt = Date.parse(route.expiresAt);
-			if (input.prepareNativeWaiting && !stream?.nativeWaitingAccepted) {
-				try {
-					if (
-						!(await current()) ||
-						!(await input.prepareNativeWaiting()) ||
-						!routeCurrent()
-					)
-						return "failed";
-				} catch {
+			if (input.authorizeNativeFrame && !stream?.nativeWaitingAccepted) {
+				if (!stream) return retryUnsubmitted();
+				if (stream.intermediateFrames >= maximumIntermediateFrames)
 					return "failed";
-				}
+				const waiting = await authorizeFrame("waiting");
+				if (waiting === "unavailable") return retryUnsubmitted();
+				if (waiting === "denied") return "cancelled";
 				if (expiresAt <= now().getTime()) return "expired_unaccepted";
+				if (!routeCurrent()) return "cancelled";
+				let seed: ReturnType<typeof client.replyStream>;
 				try {
-					const seedAck = await client.replyStream(
+					seed = client.replyStream(
 						{ headers: { req_id: ws.requestId } },
 						ws.streamId,
 						wecomNativeWaitingTextV1,
 						false,
 					);
-					if (seedAck.errcode !== 0) return "failed";
 				} catch {
-					// The final has not been submitted. A late waiting ACK must not confirm it.
-					return "failed";
+					return retryUnsubmitted();
+				}
+				try {
+					stream.sentAt = now().getTime();
+					stream.intermediateFrames++;
+					const seedAck = await seed;
+					if (seedAck.errcode !== 0) {
+						stream.acknowledgementUnknown = true;
+						return "unknown";
+					}
+					stream.nativeWaitingAccepted = true;
+					stream.lastAcceptedText = wecomNativeWaitingTextV1;
+				} catch (error) {
+					if (providerRejected(error)) return retryUnsubmitted();
+					stream.acknowledgementUnknown = true;
+					return "unknown";
 				}
 			}
-			if (!(await authorizeFinal())) return "failed";
+			const final = await authorizeFrame("final");
+			if (final === "unavailable") return retryUnsubmitted();
+			if (final === "denied" || !routeCurrent())
+				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (expiresAt <= now().getTime()) return "expired_unaccepted";
 			conversationWindow(route.scope).take(now().getTime());
 			const ack = await client.replyStream(
@@ -1252,6 +1300,7 @@ export function createWecomWebSocketV1(options: {
 			text: input.text,
 			prepare: input.prepare,
 			requiresNativeWaiting: input.requiresNativeWaiting,
+			onWaitingUnaccepted: input.onWaitingUnaccepted,
 		})
 			? "queued"
 			: "failed";

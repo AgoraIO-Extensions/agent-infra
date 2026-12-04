@@ -339,6 +339,20 @@ it("cancels before sending when identity mapping or binding changes", async () =
 	expect(f.store.prepare).not.toHaveBeenCalled();
 	expect(f.store.finish).toHaveBeenCalledWith(claim, "cancelled");
 });
+it("defers a prepared but unsubmitted native final with the receipt backoff", async () => {
+	const f = fixture();
+	const native = { ...claim, nativeStream: true as const };
+	f.store.claim.mockResolvedValue(native);
+	f.sender.send.mockImplementationOnce(async (input) => {
+		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
+		expect(await input.authorizeNativeFrame?.("waiting")).toBe("unavailable");
+		return "retry_unsubmitted";
+	});
+	await f.useCase.dispatch();
+	expect(f.store.defer).toHaveBeenCalledWith(native, expect.any(Number), true);
+	expect(f.store.finish).not.toHaveBeenCalled();
+});
+
 it("retries revalidation with bounded backoff while a dependency is temporarily unavailable (#3377)", async () => {
 	const f = fixture();
 	f.authorization.authorize.mockResolvedValueOnce({

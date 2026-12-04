@@ -604,7 +604,18 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	const alice = "stream_alice";
 	const bob = "stream_bob";
 	await Promise.all([seedSender(alice), seedSender(bob)]);
-	const provider = await startWecomLoopback();
+	let seedRejected = false;
+	const provider = await startWecomLoopback((frame) => {
+		if (
+			frame.cmd === "aibot_respond_msg" &&
+			frame.headers.req_id === "seed-retry" &&
+			!seedRejected
+		) {
+			seedRejected = true;
+			return { errcode: 40008, errmsg: "fixture rejection" };
+		}
+		return {};
+	});
 	onTestFinished(() => provider.close());
 	const keys = generateKeyPairSync("rsa", {
 		modulusLength: 3072,
@@ -614,6 +625,8 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	const revealReply = createWecomReplyDecryptorV1(keys.privateKey);
 	let connected = 0;
 	let pauseProgressFor: string | undefined;
+	let unavailableFor: string | undefined;
+	let authorizationChecks = 0;
 	const progressAuthorizing = Promise.withResolvers<void>();
 	const releaseProgress = Promise.withResolvers<void>();
 	onTestFinished(() => releaseProgress.resolve());
@@ -623,6 +636,8 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		identity: {
 			...identity,
 			async resolveSender(scope) {
+				if (scope.senderId === unavailableFor && ++authorizationChecks === 2)
+					throw new Error("Fixture directory temporarily unavailable");
 				if (scope.senderId === pauseProgressFor) {
 					pauseProgressFor = undefined;
 					progressAuthorizing.resolve();
@@ -729,12 +744,18 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		await persist({
 			type: "text.delta",
 			text: "interim commentary",
-			phase: "commentary",
+			phase: "pending",
+			itemRef: "pending-commentary",
 		});
 		if (waitForSeed) await worker.progress();
 		expect(
 			provider.replies.filter((frame) => frame.requestId === request),
 		).toHaveLength(waitForSeed ? 1 : 0);
+		await persist({
+			type: "text.phase",
+			phase: "commentary",
+			itemRef: "pending-commentary",
+		});
 		return {
 			request,
 			socket,
@@ -745,8 +766,19 @@ it("opens native waiting and delivers only cumulative answers on the original st
 				await persist({ type: "text.delta", text: "<Th" });
 				await persist({ type: "text.delta", text: "Ink>不展示</th" });
 			},
-			answer: () =>
-				persist({ type: "text.delta", text: `ink>回答[${request}]🙂` }),
+			answer: async () => {
+				await persist({
+					type: "text.delta",
+					text: `ink>回答[${request}]🙂`,
+					phase: "pending",
+					itemRef: "pending-answer",
+				});
+				await persist({
+					type: "text.phase",
+					phase: "final_answer",
+					itemRef: "pending-answer",
+				});
+			},
 			finish: () => persist({ type: "execution.status", status: "completed" }),
 		};
 	}
@@ -784,7 +816,22 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	await quickest.hidden();
 	await quickest.answer();
 	await quickest.finish();
+	unavailableFor = quickestSender;
 	await worker.dispatch();
+	expect(
+		provider.replies.some((frame) => frame.requestId === quickest.request),
+	).toBe(false);
+	const [deferred] =
+		await sql`select delivery_status, final_route from platform.wecom_receipts where id=${quickest.receiptId}`;
+	expect(deferred).toEqual({ delivery_status: "claimed", final_route: null });
+	await expect
+		.poll(async () => {
+			await worker.dispatch();
+			return provider.replies.filter(
+				(frame) => frame.requestId === quickest.request,
+			).length;
+		}, poll)
+		.toBe(2);
 	expect(
 		provider.replies
 			.filter((frame) => frame.requestId === quickest.request)
@@ -812,12 +859,37 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		{ id: racing.stream, finish: false, content: "<think></think>" },
 		{ id: racing.stream, finish: true, content: "回答[racing]🙂" },
 	]);
+	const retrySender = "stream_seed_retry";
+	await seedSender(retrySender);
+	const retried = await admit(second.botId, retrySender, "seed-retry", false);
+	await retried.hidden();
+	await retried.answer();
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(retried.request);
+		}, poll)
+		.toBe(true);
+	await retried.finish();
+	await worker.dispatch();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === retried.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: retried.stream, finish: false, content: "<think></think>" },
+		{ id: retried.stream, finish: false, content: "<think></think>" },
+		{ id: retried.stream, finish: false, content: "回答[seed-retry]🙂" },
+		{ id: retried.stream, finish: true, content: "回答[seed-retry]🙂\u200b" },
+	]);
 	const routes = [stale, other, fresh];
 	expect(new Set(routes.map((route) => route.stream)).size).toBe(routes.length);
 	await Promise.all(routes.map((route) => route.finish()));
 	await worker.dispatch();
 	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
-		new Set([...routes, quickest, racing].map((route) => route.request)),
+		new Set(
+			[...routes, quickest, racing, retried].map((route) => route.request),
+		),
 	);
 	for (const route of routes) {
 		const frames = provider.replies.filter(

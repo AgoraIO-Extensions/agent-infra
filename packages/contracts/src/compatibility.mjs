@@ -3099,8 +3099,8 @@ const conversationEventAdditions = [
 		itemHosts: [],
 	},
 	{
-		name: "RuntimeCommentaryEventV2",
-		digest: "83efc51ee238ff0c8f7ab9e88fbed30e47f3d0019cd7d1eef1aed356f0333229",
+		name: "RuntimePhasedTextEventV2",
+		digest: "b756411b8771ac02e0f624381522bda80595b82e596d341e97ecc857c32fa7f1",
 		unionHosts: ["RuntimeEvent"],
 		itemHosts: [],
 	},

@@ -30,12 +30,25 @@ export function normalizedEvent(
 			type: "execution.operation",
 			fact: parseConversationOperationFactV2(event.payload),
 		};
-	if (event.type === "text")
-		return {
-			type: "text.delta",
-			text: event.payload.delta,
-			...(event.schemaVersion === 2 ? { phase: event.payload.phase } : {}),
-		};
+	if (event.type === "text") {
+		if (event.schemaVersion === 1)
+			return { type: "text.delta", text: event.payload.delta };
+		const payload = event.payload;
+		if (payload.phase === "pending")
+			return {
+				type: "text.delta",
+				text: payload.delta,
+				phase: payload.phase,
+				itemRef: payload.itemRef,
+			};
+		if ("itemRef" in payload)
+			return {
+				type: "text.phase",
+				itemRef: payload.itemRef,
+				phase: payload.phase,
+			};
+		return { type: "text.delta", text: payload.delta, phase: payload.phase };
+	}
 	if (event.type === "reasoning")
 		return {
 			type: "reasoning.delta",

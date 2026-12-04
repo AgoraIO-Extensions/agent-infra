@@ -20,6 +20,7 @@ async function setup(
 		readonly receive?: (message: WecomMessageV1) => Promise<void>;
 		readonly now?: () => Date;
 		readonly isLocallyCurrent?: () => boolean;
+		readonly isCurrent?: () => Promise<boolean>;
 	} = {},
 ) {
 	const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -40,7 +41,7 @@ async function setup(
 		},
 		endpoint: `ws://127.0.0.1:${address.port}`,
 		readActiveResultEvidence: options.readActiveResultEvidence,
-		isCurrent: async () => current,
+		isCurrent: options.isCurrent ?? (async () => current),
 		receive: async (message) => {
 			messages.push(message);
 			await options.receive?.(message);
@@ -786,12 +787,13 @@ it.each(["late ACK", "revoked authorization"] as const)(
 			if (frame.cmd === "aibot_respond_msg") frames.push(frame);
 		});
 		const route = { scope: s.message, replyHandle: s.message.replyHandle };
-		const revalidate = vi.fn(async () => false);
+		const authorizeNativeFrame = vi.fn(async (frame: "waiting" | "final") =>
+			frame === "waiting" ? ("allowed" as const) : ("denied" as const),
+		);
 		const result = s.adapter.sender.send({
 			...route,
 			text: "private final",
-			prepareNativeWaiting: async () => true,
-			revalidate,
+			authorizeNativeFrame,
 		});
 		await expect.poll(() => frames.length).toBe(1);
 		const [seed] = frames;
@@ -802,10 +804,10 @@ it.each(["late ACK", "revoked authorization"] as const)(
 		const acknowledge = () =>
 			s.socket.send(JSON.stringify({ headers: seed?.headers, errcode: 0 }));
 		if (failure === "revoked authorization") acknowledge();
-		expect(await result).toBe("failed");
+		expect(await result).toBe(failure === "late ACK" ? "unknown" : "cancelled");
 		if (failure === "late ACK") acknowledge();
-		expect(revalidate).toHaveBeenCalledTimes(
-			failure === "revoked authorization" ? 1 : 0,
+		expect(authorizeNativeFrame.mock.calls.map(([frame]) => frame)).toEqual(
+			failure === "revoked authorization" ? ["waiting", "final"] : ["waiting"],
 		);
 		expect(
 			await s.adapter.sender.send({ ...route, text: "private final" }),
@@ -814,6 +816,132 @@ it.each(["late ACK", "revoked authorization"] as const)(
 	},
 	15_000,
 );
+
+it("retries a known rejected waiting frame and then sends cumulative text", async () => {
+	const s = await admitted();
+	let refused = false;
+	const frames = provider(s.socket, () => {
+		if (!refused) {
+			refused = true;
+			return { errcode: 40008, errmsg: "rejected" };
+		}
+		return { errcode: 0 };
+	});
+	const route = { scope: s.message, replyHandle: s.message.replyHandle };
+	const rejected = vi.fn();
+	const prepare = async () => true;
+	await s.adapter.sender.update({
+		...route,
+		text: "<think></think>",
+		prepare,
+		onWaitingUnaccepted: rejected,
+	});
+	await expect.poll(() => rejected.mock.calls.length).toBe(1);
+	await s.adapter.sender.update({
+		...route,
+		text: "<think></think>",
+		prepare,
+		onWaitingUnaccepted: rejected,
+	});
+	await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(2);
+	await s.adapter.sender.update({
+		...route,
+		text: "累计正文",
+		prepare,
+		requiresNativeWaiting: true,
+	});
+	await expect.poll(() => frames.length, { timeout: 3_000 }).toBe(3);
+	expect(frames.map((frame) => frame.body.stream)).toEqual([
+		expect.objectContaining({ content: "<think></think>", finish: false }),
+		expect.objectContaining({ content: "<think></think>", finish: false }),
+		expect.objectContaining({ content: "累计正文", finish: false }),
+	]);
+});
+
+it.each(["waiting", "final"] as const)(
+	"keeps the waiting frame and reclaims an unsubmitted final when %s authorization recovers",
+	async (unavailableFrame) => {
+		const s = await admitted();
+		const frames = provider(s.socket);
+		const request = {
+			scope: s.message,
+			replyHandle: s.message.replyHandle,
+			text: "最终正文",
+		};
+		expect(
+			await s.adapter.sender.send({
+				...request,
+				authorizeNativeFrame: async (frame) =>
+					frame === unavailableFrame ? "unavailable" : "allowed",
+			}),
+		).toBe("retry_unsubmitted");
+		expect(
+			await s.adapter.sender.send({
+				...request,
+				authorizeNativeFrame: async () => "allowed",
+			}),
+		).toBe("sent");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ content: "<think></think>", finish: false }),
+			expect.objectContaining({ content: "最终正文", finish: true }),
+		]);
+	},
+);
+
+it.each([1, 2, 3])(
+	"retries a native reply after a transient failure on lease lookup %i",
+	async (failingLookup) => {
+		let lookupsUntilFailure = 0;
+		const s = await setup({
+			isCurrent: async () => {
+				if (--lookupsUntilFailure === 0) throw new Error("lease unavailable");
+				return true;
+			},
+		});
+		await s.authenticate();
+		s.push();
+		await expect.poll(() => s.messages.length).toBe(1);
+		const [message] = s.messages;
+		if (!message) throw new Error("Missing admitted message");
+		const frames = provider(s.socket);
+		const request = {
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "最终正文",
+			authorizeNativeFrame: async () => "allowed" as const,
+		};
+		lookupsUntilFailure = failingLookup;
+		expect(await s.adapter.sender.send(request)).toBe("retry_unsubmitted");
+		expect(await s.adapter.sender.send(request)).toBe("sent");
+		expect(frames.map((frame) => frame.body.stream)).toEqual([
+			expect.objectContaining({ content: "<think></think>", finish: false }),
+			expect.objectContaining({ content: "最终正文", finish: true }),
+		]);
+	},
+);
+
+it("does not submit the reserved waiting frame after the local lease has expired", async () => {
+	let leaseCurrent = true;
+	const s = await setup({ isLocallyCurrent: () => leaseCurrent });
+	await s.authenticate();
+	s.push();
+	await expect.poll(() => s.messages.length).toBe(1);
+	const [message] = s.messages;
+	if (!message) throw new Error("Missing admitted message");
+	const frames = provider(s.socket);
+	expect(
+		await s.adapter.sender.send({
+			scope: message,
+			replyHandle: message.replyHandle,
+			text: "private final",
+			authorizeNativeFrame: async () => {
+				leaseCurrent = false;
+				return "allowed";
+			},
+		}),
+	).toBe("cancelled");
+	expect(frames).toHaveLength(0);
+});
 
 it("keeps the original reply when two messages carry the same request ID", async () => {
 	const s = await admitted();

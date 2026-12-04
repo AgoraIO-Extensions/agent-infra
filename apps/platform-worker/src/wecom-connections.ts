@@ -268,7 +268,11 @@ export function createPlatformWecomConnectionsV1(
 			);
 		},
 		async send(input) {
-			const entry = await entryFor(input.scope);
+			const entry = await entryFor(input.scope).catch((error: unknown) => {
+				if (!input.authorizeNativeFrame) throw error;
+				return null;
+			});
+			if (entry === null) return "retry_unsubmitted";
 			if (!entry) return "failed";
 			return entry.connection.sender.send(input);
 		},

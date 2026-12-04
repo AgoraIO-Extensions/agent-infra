@@ -2261,22 +2261,75 @@
                     "type": "string"
                   },
                   "payload": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "delta": {
-                        "minLength": 1,
-                        "type": "string"
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "delta": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "phase": {
+                            "const": "commentary",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "phase",
+                          "delta"
+                        ],
+                        "type": "object"
                       },
-                      "phase": {
-                        "const": "commentary",
-                        "type": "string"
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "delta": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "itemRef": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "phase": {
+                            "const": "pending",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "phase",
+                          "delta",
+                          "itemRef"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "delta": {
+                            "const": "",
+                            "type": "string"
+                          },
+                          "itemRef": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "phase": {
+                            "enum": [
+                              "commentary",
+                              "final_answer"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "phase",
+                          "delta",
+                          "itemRef"
+                        ],
+                        "type": "object"
                       }
-                    },
-                    "required": [
-                      "phase",
-                      "delta"
-                    ],
-                    "type": "object"
+                    ]
                   },
                   "schemaVersion": {
                     "const": 2,

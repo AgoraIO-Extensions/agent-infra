@@ -307,7 +307,14 @@ async function readTextPrefix(
 			from platform.conversation_events e
 			where e.execution_id=${executionId}
 				and e.event_type='text.delta'
-					and (not ${nativeStream} or e.event_payload->>'phase' is distinct from 'commentary')
+					and (not ${nativeStream} or e.event_payload->>'phase' is null or
+						(e.event_payload->>'phase'='pending' and (
+							select classified.event_payload->>'phase'
+							from platform.conversation_events classified
+							where classified.execution_id=e.execution_id and classified.event_type='text.phase'
+								and classified.event_payload->>'itemRef'=e.event_payload->>'itemRef'
+							order by classified.sequence desc limit 1
+						)='final_answer'))
 		) answer where before_bytes<${sourceBytes} order by sequence limit 10000`;
 	const texts = rows.map((row) => row.text ?? "");
 	return {
@@ -1629,12 +1636,33 @@ export class PostgresWecomChannelV1
 		return claim;
 	}
 	/**
-	 * #3377：复核依赖暂时不可用时把这次领取留到 `delayMs` 之后再被领取；回执状态与发送意图不变。
-	 * 回执已不由本次领取持有时不做任何事。
+	 * #3377：把仍由本次领取持有的回执延迟到 `delayMs` 之后再领取。
+	 * 已进入发送状态时，只有确认未提交终帧才撤销发送意图和待发送的媒体计划。
 	 */
-	async defer(claim: WecomDeliveryClaimV1, delayMs: number): Promise<void> {
+	async defer(
+		claim: WecomDeliveryClaimV1,
+		delayMs: number,
+		unsubmitted?: true,
+	): Promise<void> {
 		if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > 60_000)
 			throw new TaskAuthorizationStoreError();
+		if (unsubmitted) {
+			await this.#sql.begin(async (sql) => {
+				const [receipt] = await sql`
+					update platform.wecom_receipts r
+					set delivery_status='claimed',final_route=null,
+						lease_until=now()+(${delayMs}::bigint*interval '1 millisecond'),updated_at=now()
+					where r.id=${claim.receiptId} and r.fence=${claim.fence}
+						and r.actor_id=${claim.actorId} and r.scope=${sql.json({ ...claim.scope })}
+						and r.final_route='passive' and r.delivery_status='sending' and r.stream_status='open'
+						and not exists (select 1 from platform.wecom_receipt_media m
+							where m.receipt_id=r.id and m.status<>'pending')
+					returning r.id`;
+				if (receipt)
+					await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
+			});
+			return;
+		}
 		await this
 			.#sql`update platform.wecom_receipts set lease_until=now()+(${delayMs}::bigint*interval '1 millisecond'),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and delivery_status='claimed'`;
 	}
@@ -1686,7 +1714,7 @@ export class PostgresWecomChannelV1
 				stream_frame_seq: number;
 				last_sequence: string | null;
 			}[]
-		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and t.event_type='text.delta' and t.event_payload->>'phase' is distinct from 'commentary')::text as last_sequence
+		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and (t.event_type='text.phase' or (t.event_type='text.delta' and t.event_payload->>'phase' is distinct from 'commentary')))::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
     join platform.wecom_connections w on w.bot_id=r.connection_bot_id
     where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}

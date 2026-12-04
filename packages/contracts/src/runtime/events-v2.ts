@@ -183,18 +183,30 @@ export const RuntimeReasoningEventV2Schema = z.strictObject({
 	}),
 });
 
-/** Assistant commentary retains its text and cursor for conversation readers. */
-export const RuntimeCommentaryEventV2Schema = z.strictObject({
+/** Assistant text and a classification fact preserve the Runtime cursor order. */
+export const RuntimePhasedTextEventV2Schema = z.strictObject({
 	schemaVersion: z.literal(2),
 	adapterEventKey: OpaqueIdV1Schema,
 	executionId: OpaqueIdV1Schema,
 	cursor: OpaqueCursorV1Schema,
 	occurredAt: Rfc3339TimestampV1Schema,
 	type: z.literal("text"),
-	payload: z.strictObject({
-		phase: z.literal("commentary"),
-		delta: z.string().min(1),
-	}),
+	payload: z.union([
+		z.strictObject({
+			phase: z.literal("commentary"),
+			delta: z.string().min(1),
+		}),
+		z.strictObject({
+			phase: z.literal("pending"),
+			delta: z.string().min(1),
+			itemRef: OpaqueIdV1Schema,
+		}),
+		z.strictObject({
+			phase: z.enum(["commentary", "final_answer"]),
+			delta: z.literal(""),
+			itemRef: OpaqueIdV1Schema,
+		}),
+	]),
 });
 
 /**
@@ -263,7 +275,7 @@ export const RuntimeEventSchema = z.union([
 	RuntimeEventV1Schema,
 	RuntimeEventV2Schema,
 	RuntimeReasoningEventV2Schema,
-	RuntimeCommentaryEventV2Schema,
+	RuntimePhasedTextEventV2Schema,
 	RuntimeFileEventV2Schema,
 	RuntimeBrowserRequestEventV2Schema,
 ]);
@@ -284,7 +296,7 @@ export const RuntimeEventV2SchemaDefinitions = {
 	RuntimeOperationFactV2: RuntimeOperationFactV2Schema,
 	RuntimeEventV2: RuntimeEventV2Schema,
 	RuntimeReasoningEventV2: RuntimeReasoningEventV2Schema,
-	RuntimeCommentaryEventV2: RuntimeCommentaryEventV2Schema,
+	RuntimePhasedTextEventV2: RuntimePhasedTextEventV2Schema,
 	RuntimeFileEventV2: RuntimeFileEventV2Schema,
 	RuntimeBrowserRequestEventV2: RuntimeBrowserRequestEventV2Schema,
 	RuntimeEvent: RuntimeEventSchema,

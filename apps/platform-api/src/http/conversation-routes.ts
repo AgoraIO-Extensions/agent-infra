@@ -743,6 +743,7 @@ export function eventProjection(
 export function eventProjectionV1(
 	input: ConversationQueryEventV1,
 ): SseMessage | undefined {
+	if (input.eventType === "text.phase") return undefined;
 	const message = eventProjection(input);
 	if (input.workspaceCheckpointOverLimit) return undefined;
 	if (message.type === "execution.archive") return undefined;
@@ -1293,9 +1294,9 @@ export function registerConversationRoutes(
 									2,
 									context.req.header("x-platform-conversation-archive") === "1",
 								),
-								events: detail.events.map((event) =>
-									eventProjection(event, includeCheckpoint),
-								),
+								events: detail.events
+									.filter((event) => event.eventType !== "text.phase")
+									.map((event) => eventProjection(event, includeCheckpoint)),
 								...(detail.eventWindow === undefined
 									? {}
 									: { eventWindow: detail.eventWindow }),
@@ -1790,9 +1791,11 @@ export function registerConversationRoutes(
 										) === "1" && result.execution.archive
 											? { archive: result.execution.archive }
 											: {}),
-										events: result.events.map((event) =>
-											eventProjection(event, includeCheckpoint),
-										),
+										events: result.events
+											.filter((event) => event.eventType !== "text.phase")
+											.map((event) =>
+												eventProjection(event, includeCheckpoint),
+											),
 									}),
 								metadata.traceId,
 							),
@@ -1964,7 +1967,8 @@ export function registerConversationRoutes(
 					if (initialReplay.outcome === "events") {
 						try {
 							for (const event of initialReplay.events)
-								eventProjection(event, includeCheckpoint);
+								if (event.eventType !== "text.phase")
+									eventProjection(event, includeCheckpoint);
 						} catch {
 							return fail("DEPENDENCY_UNAVAILABLE", metadata.traceId);
 						}
@@ -2106,6 +2110,7 @@ export function registerConversationRoutes(
 												return;
 											}
 											for (const persisted of batch.events) {
+												if (persisted.eventType === "text.phase") continue;
 												if (v2)
 													await writeSseMessageV2(
 														output,

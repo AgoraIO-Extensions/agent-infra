@@ -1043,10 +1043,14 @@ export interface WecomDeliveryStorePortV1 {
 			| "expired_unaccepted",
 	): Promise<void>;
 	/**
-	 * #3377：投递前复核遇到依赖暂时不可用时，不放弃也不推进回执，只把这次领取留到 `delayMs`
-	 * 之后再被领取。只有回执仍由本次领取持有（fence、claimed）时生效。
+	 * #3377：把仍由本次领取持有的回执延迟到 `delayMs` 之后再领取。
+	 * 已登记发送意图时，仅在确认未提交终帧后重新领取。
 	 */
-	defer(claim: WecomDeliveryClaimV1, delayMs: number): Promise<void>;
+	defer(
+		claim: WecomDeliveryClaimV1,
+		delayMs: number,
+		unsubmitted?: true,
+	): Promise<void>;
 	/**
 	 * #3377：有效期将尽仍不能完成复核时，为不含业务内容的固定失败说明把回执推进到 `sending`。
 	 * 只按已持久的事实核对：回执仍由本次领取持有且未过期、长连接持有者未变，Agent 授权修订与
@@ -1073,9 +1077,18 @@ export interface WecomSendPortV1 {
 		readonly text: string;
 		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
 		readonly revalidate?: () => Promise<boolean>;
-		/** Reserves the empty native waiting frame when final wins the progress race. */
-		readonly prepareNativeWaiting?: () => Promise<boolean>;
-	}): Promise<"sent" | "failed" | "unknown" | "expired_unaccepted">;
+		/** Revalidates each native frame and reserves the waiting frame when final wins the race. */
+		readonly authorizeNativeFrame?: (
+			frame: "waiting" | "final",
+		) => Promise<"allowed" | "denied" | "unavailable">;
+	}): Promise<
+		| "sent"
+		| "failed"
+		| "cancelled"
+		| "unknown"
+		| "expired_unaccepted"
+		| "retry_unsubmitted"
+	>;
 	/**
 	 * #3377：覆盖式更新同一条回复（`finish=false`，工程 Spec §14.2.4）。每个 stream 只有一个发送者：
 	 * 上一帧收到 ACK 后才发送下一帧，相邻两帧至少间隔 1 秒，等待期间只保留最新的全量内容。
@@ -1089,6 +1102,7 @@ export interface WecomSendPortV1 {
 		readonly replyHandle: string;
 		readonly text: string;
 		readonly requiresNativeWaiting?: true;
+		readonly onWaitingUnaccepted?: () => void;
 		readonly prepare: () => Promise<boolean>;
 	}): Promise<"queued" | "failed">;
 	/**
@@ -1447,7 +1461,9 @@ export function createWecomDeliveryV1(dependencies: {
 		}
 		await dependencies.store.finish(
 			claim,
-			status === "expired_unaccepted" ? "failed" : status,
+			status === "expired_unaccepted" || status === "retry_unsubmitted"
+				? "failed"
+				: status,
 		);
 	}
 	return {
@@ -1598,9 +1614,22 @@ export function createWecomDeliveryV1(dependencies: {
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
 					...(claim.nativeStream && answered && !active
 						? {
-								prepareNativeWaiting: async () =>
-									sameAuthority(claim, await authorizeClaim(claim)) &&
-									(await dependencies.store.maySendContent(claim, true)),
+								authorizeNativeFrame: async (frame) => {
+									const authorization = await authorizeClaim(claim);
+									if (authorization.outcome === "unavailable")
+										return "unavailable";
+									if (!sameAuthority(claim, authorization)) return "denied";
+									try {
+										return (await dependencies.store.maySendContent(
+											claim,
+											frame === "waiting" ? true : undefined,
+										))
+											? "allowed"
+											: "denied";
+									} catch {
+										return "unavailable";
+									}
+								},
 							}
 						: {}),
 					revalidate,
@@ -1608,7 +1637,18 @@ export function createWecomDeliveryV1(dependencies: {
 			} catch {
 				status = "unknown";
 			}
-			// 文本未明确受理时不发送媒体：什么都没发出为 failed，ACK 丢失保持 unknown。
+			if (status === "retry_unsubmitted") {
+				await dependencies.store.defer(
+					claim,
+					Math.min(
+						wecomRevalidationBackoffMsV1(claim.fence),
+						Math.max(1, expiresAt - clock()),
+					),
+					true,
+				);
+				return true;
+			}
+			// 文本未明确受理时不发送媒体，ACK 丢失保持 unknown。
 			if (status === "sent" && media.length)
 				status = await deliverMedia(claim, media, revalidate, active);
 			await dependencies.store.finish(

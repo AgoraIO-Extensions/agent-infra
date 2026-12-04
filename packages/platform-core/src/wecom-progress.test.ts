@@ -255,6 +255,24 @@ describe("normal WeCom stream", () => {
 		expect(f.update).toHaveBeenCalledTimes(1);
 	});
 
+	it("reserves a new waiting frame after a confirmed rejection advanced the receipt sequence", async () => {
+		const f = fixture();
+		f.store.progressCandidates.mockResolvedValueOnce([
+			{ ...candidate, streamFrameSeq: 0 },
+		]);
+		expect(await f.progress.tick()).toBe(1);
+		const opening = f.update.mock.calls[0]?.[0];
+		expect(await opening?.prepare()).toBe(true);
+		opening?.onWaitingUnaccepted?.();
+		expect(await f.progress.tick()).toBe(1);
+		const retry = f.update.mock.calls[1]?.[0];
+		expect(retry?.text).toBe("<think></think>");
+		expect(await retry?.prepare()).toBe(true);
+		expect(f.store.reserveStreamFrame).toHaveBeenLastCalledWith(candidate);
+		expect(await f.progress.tick()).toBe(1);
+		expect(f.update.mock.calls[2]?.[0].text).toBe("正在回答");
+	});
+
 	it("retries unchanged cumulative text after a queued frame could not be prepared", async () => {
 		const f = fixture();
 		await f.progress.tick();
