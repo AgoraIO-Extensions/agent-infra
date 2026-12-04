@@ -24,6 +24,8 @@ import {
 	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
 import { resolvePreviewRegistryTarget } from "../deploy/ack/preview-registry-target.ts";
+import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
+import { previewOidcEvidence } from "../deploy/ack/preview-task-evidence.ts";
 import { networkPolicyDeploymentConfig } from "./support/networkpolicy-evidence.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -878,33 +880,91 @@ test("published fixture inputs require approved host registration and reject a f
 	const laneFile = f.file("environments/p2/lane.json");
 	const lane = JSON.parse(readFileSync(laneFile));
 	const site = {
-		origin: "https://" + host, accessRule: "controlled-fixture", issuer: "letsencrypt-http01",
-		controllerNamespace: "ingress-system", sandboxCidrs: ["192.0.2.1/32"], operatorCidrs: ["192.0.2.2/32"],
+		origin: "https://" + host,
+		accessRule: "controlled-fixture",
+		issuer: "letsencrypt-http01",
+		controllerNamespace: "ingress-system",
+		sandboxCidrs: ["192.0.2.1/32"],
+		operatorCidrs: ["192.0.2.2/32"],
 		operatorUser: "browser-receipt-operator",
 	};
-	writeFileSync(laneFile, JSON.stringify({ ...lane, productionHosts: ["production.example.test"], browserAcceptanceSite: site }));
-	writeFileSync(f.file("environments/p2/browser-acceptance-site.json"), JSON.stringify({
-		schemaVersion: 1, slot: "p2", origin: site.origin, accessRule: site.accessRule,
-		expiresAt: new Date(Date.now() + 30 * 60_000).toISOString().replace(/\.\d+Z$/, "Z"),
-		runs: ["claude", "opencode"].map((template, i) => ({ template, id: uid.slice(0, -1) + i, readDelayMs: 0 })),
-	}));
+	writeFileSync(
+		laneFile,
+		JSON.stringify({
+			...lane,
+			productionHosts: ["production.example.test"],
+			browserAcceptanceSite: site,
+		}),
+	);
+	writeFileSync(
+		f.file("environments/p2/browser-acceptance-site.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			slot: "p2",
+			origin: site.origin,
+			accessRule: site.accessRule,
+			expiresAt: new Date(Date.now() + 30 * 60_000)
+				.toISOString()
+				.replace(/\.\d+Z$/, "Z"),
+			runs: ["claude", "opencode"].map((template, i) => ({
+				template,
+				id: uid.slice(0, -1) + i,
+				readDelayMs: 0,
+			})),
+		}),
+	);
 	const source = f.commit();
-	const request = (branch) => writeFileSync(f.event, JSON.stringify({ inputs: { command: "deploy", slot: "p2", branch, replace: true } }));
+	const request = (branch) =>
+		writeFileSync(
+			f.event,
+			JSON.stringify({
+				inputs: { command: "deploy", slot: "p2", branch, replace: true },
+			}),
+		);
 	const branch = "feature/approved";
 	request(branch);
-	const registered = { apiVersion: "v1", kind: "ConfigMap", immutable: true,
-		metadata: { name: browserSiteAdmissionName(host), namespace: "agent-infra-preview-control", uid: "trusted-registration" },
-		data: { "registration.json": JSON.stringify({ schemaVersion: 1, slot: "p2", namespace, namespaceUid: uid,
-			clusterUid: lane.cluster.kubeSystemUid, ...site }) } };
+	const registered = {
+		apiVersion: "v1",
+		kind: "ConfigMap",
+		immutable: true,
+		metadata: {
+			name: browserSiteAdmissionName(host),
+			namespace: "agent-infra-preview-control",
+			uid: "trusted-registration",
+		},
+		data: {
+			"registration.json": JSON.stringify({
+				schemaVersion: 1,
+				slot: "p2",
+				namespace,
+				namespaceUid: uid,
+				clusterUid: lane.cluster.kubeSystemUid,
+				...site,
+			}),
+		},
+	};
 	const live = {
 		clusterUid: lane.cluster.kubeSystemUid,
-		namespace: { metadata: { uid, name: namespace, labels: { "agent-infra.agora.io/environment": "p2" },
-			annotations: { "agent-infra.agora.io/p2-created-branch-sha256": createHash("sha256").update(branch).digest("hex") } } },
+		namespace: {
+			metadata: {
+				uid,
+				name: namespace,
+				labels: { "agent-infra.agora.io/environment": "p2" },
+				annotations: {
+					"agent-infra.agora.io/p2-created-branch-sha256": createHash("sha256")
+						.update(branch)
+						.digest("hex"),
+				},
+			},
+		},
 	};
 	const saved = readFileSync(f.secretFile);
 	writeFileSync(f.browserControl, JSON.stringify(live));
 	assert.throws(() => publishInputs(f.env));
-	writeFileSync(f.browserControl, JSON.stringify({ ...live, registration: registered }));
+	writeFileSync(
+		f.browserControl,
+		JSON.stringify({ ...live, registration: registered }),
+	);
 	request("feature/other");
 	assert.throws(() => publishInputs(f.env), /PREVIEW_BROWSER_SITE_INVALID/);
 	assert.deepEqual(readFileSync(f.secretFile), saved);
@@ -912,4 +972,168 @@ test("published fixture inputs require approved host registration and reject a f
 	request(branch);
 	assert.equal(publishInputs(f.env).commit, source);
 	assert.ok(readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+});
+
+test("the approved Git Owner identity survives publication and Helm projection without permitting material overrides", async (t) => {
+	const f = publisher(t, "p5", "deploy");
+	const environment = "environments/p5/";
+	const base = ".secrets/p5/";
+	const scope = "config/api/deployment-identities.json";
+	const owner = { subjects: { owner: { userId: "fixture-owner" } } };
+	const uid = "abcdef12-1111-1111-1111-111111111111";
+	const digest = "sha256:" + "a".repeat(64);
+	const sourceSha = "c".repeat(40);
+	const templates = ["claude", "codex", "opencode", "pi"];
+	const lanePath = f.file(environment + "lane.json");
+	const lane = JSON.parse(readFileSync(lanePath));
+	const pull = lane.images.pullPrefix;
+	writeFileSync(
+		lanePath,
+		JSON.stringify({
+			...lane,
+			release: "agent-infra",
+			images: {
+				...lane.images,
+				pullSecret: "preview-pull",
+				retainedTemplateReleases: [],
+			},
+			standardTemplateRegistry: {
+				repositories: templates.map(
+					(template) => "project/agent-infra/agent-runtime-" + template,
+				),
+			},
+		}),
+	);
+	const install = f.file(base + "material/installation.json");
+	writeFileSync(
+		install,
+		JSON.stringify({ ...JSON.parse(readFileSync(install)), namespaceUid: uid }),
+	);
+	const descriptor = f.file(environment + "deploy-materials.json");
+	const approved = {
+		...JSON.parse(readFileSync(descriptor)),
+		namespaceUid: uid,
+	};
+	writeFileSync(descriptor, JSON.stringify(approved));
+	writeFileSync(f.file(base + "secrets.json"), JSON.stringify({ items: {} }));
+	for (const role of ["api", "worker"]) {
+		const directory = f.file(base + "config/" + role);
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(
+			join(directory, "oidc.json"),
+			JSON.stringify({
+				corporationId: "fixture",
+				issuer: "https://oidc.example.test",
+			}),
+		);
+		writeFileSync(
+			join(directory, "configuration.mjs"),
+			[
+				`const digest = ${JSON.stringify(digest)};`,
+				"const templateModelBindings=[];",
+				"const config = {skillDeliveryImage:" +
+					JSON.stringify(pull + "/preview/p5/platform-worker@" + digest) +
+					"};",
+			].join("\n"),
+		);
+	}
+	writeFileSync(f.file(base + scope), JSON.stringify(owner));
+	const original = f.commit();
+	assert.equal(publishInputs(f.env).commit, original);
+	const work = join(realpathSync(f.dir), "issuer-projection");
+	mkdirSync(work, { mode: 0o700 });
+	const root = readInputs(work, "fake", original, f.env, "p5");
+	const familyImages = {
+		"platform-amd64": {
+			web: "web",
+			platformApi: "platform-api",
+			platformWorker: "platform-worker",
+			enterpriseDirectorySync: "enterprise-directory-sync",
+		},
+		"runtime-host": {
+			runtimeHost: "agent-runtime-host",
+			customBase: "custom-agent-base",
+		},
+		"templates-amd64": Object.fromEntries(
+			templates.map((template) => [template, "agent-runtime-" + template]),
+		),
+	};
+	const release = {
+		source: { repository, sha: sourceSha, previewSlot: "p5" },
+		manifests: Object.fromEntries(
+			Object.entries(familyImages).map(([family, entries]) => [
+				family,
+				{
+					schemaVersion: 1,
+					commitSha: sourceSha,
+					platform: "linux/amd64",
+					images: Object.fromEntries(
+						Object.entries(entries).map(([role, name]) => [
+							role,
+							{
+								repository: "ghcr.io/agoraio-extensions/agent-infra/" + name,
+								digest,
+							},
+						]),
+					),
+				},
+			]),
+		),
+	};
+	const chart = fileURLToPath(new URL("../deploy/ack/chart", import.meta.url));
+	const rendered = await renderPreviewValues(
+		{ id: "p5", laneRoot: root, kubeconfig: "unused" },
+		release,
+		chart,
+		{ expectedUid: uid },
+	);
+	assert.deepEqual(
+		JSON.parse(
+			Buffer.from(
+				rendered.values.configuration.api["deployment-identities.json"],
+				"base64",
+			),
+		),
+		owner,
+	);
+	const certificate = JSON.parse(
+		readFileSync(join(root, environment, "certificate.json")),
+	);
+	const origin = certificate.publicOrigin;
+	const sha = createHash("sha256")
+		.update(owner.subjects.owner.userId)
+		.digest("hex");
+	assert.equal(
+		previewOidcEvidence(
+			"p5",
+			{
+				...rendered.values,
+				publicOrigin: origin,
+				platformWeb: { loginMode: "oidc" },
+				previewSlot: { slot: "p5" },
+			},
+			{
+				origin,
+				users: { owner: sha.slice(0, 16), boundInDeploymentIdentities: true },
+				receiptSha256: "1".repeat(64),
+			},
+			certificate,
+		).ownerId,
+		owner.subjects.owner.userId,
+	);
+	const previousRequests = readFileSync(f.kubeRequests, "utf8");
+	writeFileSync(
+		descriptor,
+		JSON.stringify({
+			...approved,
+			files: { ...approved.files, [scope]: "json" },
+		}),
+	);
+	f.commit();
+	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.ok(
+		!readFileSync(f.kubeRequests, "utf8")
+			.slice(previousRequests.length)
+			.includes("p5-deploy-input"),
+	);
 });

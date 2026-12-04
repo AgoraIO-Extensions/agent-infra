@@ -31,6 +31,24 @@ function fixture(t, store = new Map(), selected = "p1") {
 		join(dir, "task-acceptance.json"),
 		JSON.stringify({ owner: "private-input" }),
 	);
+	const environment = join(work, "environments", selected);
+	mkdirSync(environment, { recursive: true });
+	const origin = `https://${selected}.example.test`;
+	writeFileSync(
+		join(environment, "certificate.json"),
+		JSON.stringify({
+			publicOrigin: origin,
+			ingress: { host: new URL(origin).hostname },
+		}),
+	);
+	writeFileSync(
+		join(environment, "oidc-acceptance.json"),
+		JSON.stringify({
+			origin,
+			users: { owner: "a".repeat(16), boundInDeploymentIdentities: true },
+			receiptSha256: "c".repeat(64),
+		}),
+	);
 	const calls = [];
 	const ctx = {
 		work,
@@ -256,3 +274,16 @@ test("p1 accept cannot seal a replacement for the original receipt Secret", (t) 
 	);
 	assert.equal(first.store.get(name).immutable, undefined);
 });
+
+for (const missing of ["certificate.json", "oidc-acceptance.json"]) {
+	test(`p1 with a valid historical Task input and missing ${missing} writes no acceptance claim or evidence`, (t) => {
+		const f = fixture(t);
+		rmSync(join(f.ctx.work, "environments/p1", missing));
+		assert.throws(
+			() => acceptPreview(f.ctx, f.io),
+			/PREVIEW_ACCEPT_INPUT_REQUIRED/,
+		);
+		assert.equal(f.store.size, 0);
+		assert.equal(f.calls.length, 0);
+	});
+}

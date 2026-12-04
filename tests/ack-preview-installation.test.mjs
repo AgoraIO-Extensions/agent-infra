@@ -879,8 +879,14 @@ test("replace clears only the verified foreign installation, then bootstrap rece
 	f.set(occupied);
 	assert.equal(select("work/A", true, finish), uid);
 	assert.equal(select("work/A", true, finish, "1", "incomplete", uid), uid);
-	assert.throws(() => select("work/B", true, finish, "1", "incomplete", uid), /ID_MISMATCH/);
-	assert.throws(() => select("work/A", true, finish, "1", "incomplete", "stale-uid"), /ID_MISMATCH/);
+	assert.throws(
+		() => select("work/B", true, finish, "1", "incomplete", uid),
+		/ID_MISMATCH/,
+	);
+	assert.throws(
+		() => select("work/A", true, finish, "1", "incomplete", "stale-uid"),
+		/ID_MISMATCH/,
+	);
 	assert.equal(f.state().namespace.metadata.annotations, undefined);
 	assert.deepEqual(attempts, []);
 	assert.throws(() => select("work/B", false, finish), /SLOT_OCCUPIED/);
