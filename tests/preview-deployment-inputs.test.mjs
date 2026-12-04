@@ -1647,7 +1647,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		);
 		const waiting = run(
 			"42",
-			firstCommit,
+			retryCommit,
 			true,
 			String(preparationAttempt + 1),
 		);
