@@ -173,6 +173,107 @@ it.each([true, false])(
 		}
 	},
 );
+it.each([
+	["send", "⏩ 已引导至当前运行。随原消息的回复查看结果。"],
+	["suppressed", null],
+] as const)(
+	"settles an accepted native supplement without another answer (%s)",
+	async (decision, text) => {
+		const f = fixture();
+		Object.assign(f.store, { reserveBusyNotice: async () => decision });
+		f.store.claim.mockResolvedValue({
+			...claim,
+			nativeStream: true,
+			executionId: "current-execution",
+			supplement: { status: "accepted", failureCode: null },
+		});
+		const outgoing: string[] = [];
+		f.sender.send.mockImplementation(async (input) => {
+			if ((await input.reserveNativeControl?.()) === "suppressed")
+				return "not_sent";
+			outgoing.push(input.text);
+			return "sent";
+		});
+		await f.useCase.dispatch();
+		expect(outgoing).toEqual(text ? [text] : []);
+		expect(f.store.finish).toHaveBeenCalledWith(
+			expect.objectContaining({ executionId: "current-execution" }),
+			text ? "sent" : "cancelled",
+		);
+	},
+);
+
+it("does not start the supplement cooldown when final preparation fails", async () => {
+	const f = fixture();
+	const reserve = vi.fn(async () => "send" as const);
+	Object.assign(f.store, { reserveBusyNotice: reserve });
+	f.store.claim.mockResolvedValue({
+		...claim,
+		nativeStream: true,
+		executionId: "current-execution",
+		supplement: { status: "accepted", failureCode: null },
+	});
+	f.store.prepare.mockResolvedValue(false);
+	await f.useCase.dispatch();
+	expect(reserve).not.toHaveBeenCalled();
+	expect(f.sender.send).not.toHaveBeenCalled();
+});
+
+it("records an empty active result without marking a provider acceptance", async () => {
+	const f = fixture();
+	Object.assign(f.sender, { resolveActiveCapability: async () => true });
+	const empty = {
+		...claim,
+		nativeStream: true as const,
+		streamClosed: true,
+		answerReady: true,
+		textDeltas: [],
+	};
+	f.store.claim.mockResolvedValue(empty);
+	await f.useCase.dispatch();
+	expect(f.sender.send).not.toHaveBeenCalled();
+	expect(f.store.finish).toHaveBeenCalledWith(empty, "cancelled");
+});
+
+it("does not turn an unconfirmed native supplement into a successful reply", async () => {
+	const f = fixture();
+	f.store.claim.mockResolvedValue({
+		...claim,
+		nativeStream: true,
+		executionId: "current-execution",
+		supplement: { status: "pending", failureCode: null },
+	});
+	await f.useCase.dispatch();
+	expect(f.sender.send).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ text: "补充指令的投递结果待核实，请等待。" }),
+	);
+});
+
+it.each([true, false])(
+	"preserves direction for the original stop notice at cutoff (%s)",
+	async (active) => {
+		const f = fixture();
+		Object.assign(f.sender, { resolveActiveCapability: async () => active });
+		f.store.claim.mockResolvedValue({
+			...claim,
+			nativeStream: true,
+			executionStatus: "processing",
+			answerReady: false,
+			executionStop: "unknown",
+			textDeltas: ["尚未发送的正文"],
+		});
+		await f.useCase.dispatch();
+		const direction = active
+			? "结果就绪后将在本会话发送"
+			: "请到平台查看任务状态或结果";
+		expect(f.sender.send).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				text: `本次任务停止待核实。当前回复窗口已结束，${direction}`,
+			}),
+		);
+	},
+);
+
 it("records a window notice independently of the later active business answer", async () => {
 	const f = fixture();
 	Object.assign(f.sender, { resolveActiveCapability: async () => true });

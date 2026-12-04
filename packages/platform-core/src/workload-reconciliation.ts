@@ -174,6 +174,8 @@ export interface WorkloadReconciliationStateV1 {
 	readonly rollback: boolean;
 	/** A newer accepted intent is waiting for failed-candidate Secret cleanup. */
 	readonly cleanupInterrupted?: true;
+	/** This preflight was opened by a formal Agent restart. */
+	readonly restartWorkspaceAdoption?: true;
 	readonly failureCode: "reconciliation_failed" | "health_check_failed" | null;
 	readonly attempts: number;
 	/** Latest bounded swallowed-step failure; absent on legacy states. */
@@ -562,6 +564,13 @@ export function createWorkloadReconciliationV1(dependencies: {
 					state.sourceLifecycleRevision !== management.workloadRevision ||
 					state.fence !== management.fence
 				) {
+					const restartWorkspaceAdoption =
+						!stopped &&
+						management.status === "available" &&
+						configuration.source.kind === "standard" &&
+						state &&
+						management.workloadRevision > state.sourceLifecycleRevision &&
+						management.fence > state.fence;
 					const supersedesUnverifiedCandidate =
 						state &&
 						state.candidate.deployment !== null &&
@@ -587,7 +596,11 @@ export function createWorkloadReconciliationV1(dependencies: {
 							) ||
 							(!state.rollback && supersedesUnverifiedCandidate))
 					) {
-						const { certificateWait: _, ...retained } = state;
+						const {
+							certificateWait: _,
+							restartWorkspaceAdoption: __,
+							...retained
+						} = state;
 						const interruptedState: WorkloadReconciliationStateV1 = {
 							...retained,
 							phase: "cleaning",
@@ -595,6 +608,9 @@ export function createWorkloadReconciliationV1(dependencies: {
 							sourceLifecycleRevision: management.workloadRevision,
 							fence: management.fence,
 							cleanupInterrupted: true,
+							...(restartWorkspaceAdoption
+								? { restartWorkspaceAdoption: true as const }
+								: {}),
 						};
 						await runtime.closeRoute(interruptedState);
 						return interruptedState;
@@ -607,6 +623,9 @@ export function createWorkloadReconciliationV1(dependencies: {
 						revision: nextRevision(state?.revision ?? 0),
 						fence: management.fence,
 						phase: stopped ? "closing" : "preflight",
+						...(restartWorkspaceAdoption
+							? { restartWorkspaceAdoption: true as const }
+							: {}),
 						candidate:
 							stopped && state
 								? state.candidate.deployment === null
@@ -839,7 +858,11 @@ export function createWorkloadReconciliationV1(dependencies: {
 								};
 							}
 							if (!identity && !stopped) throw new Error();
-							return advance(stopped ? "stopped" : "observing", { identity });
+							const { restartWorkspaceAdoption: _, ...applied } = advance(
+								stopped ? "stopped" : "observing",
+								{ identity },
+							);
+							return applied;
 						}
 						case "observing": {
 							const health = await observeWorkload();

@@ -64,6 +64,7 @@ const candidate: WecomProgressCandidateV1 = {
 	taskBoundary: boundary,
 	replyHandle: "encrypted",
 	streamFrameSeq: 1,
+	nativeWaitingReserved: true,
 	revision: "processing:3",
 };
 const snapshot: WecomProgressSnapshotV1 = {
@@ -510,7 +511,7 @@ describe("normal WeCom stream", () => {
 	it("opens with an empty think seed and only updates when the visible answer changes", async () => {
 		const f = fixture();
 		f.store.progressCandidates.mockResolvedValueOnce([
-			{ ...candidate, streamFrameSeq: 0 },
+			{ ...candidate, streamFrameSeq: 0, nativeWaitingReserved: false },
 		]);
 		expect(await f.progress.tick()).toBe(1);
 		expect(f.update.mock.calls[0]?.[0]?.text).toBe("<think></think>");
@@ -537,6 +538,14 @@ describe("normal WeCom stream", () => {
 		expect(await f.progress.tick()).toBe(0);
 	});
 
+	it("opens native waiting after a queued reply's control frames", async () => {
+		const f = fixture();
+		f.store.progressCandidates.mockResolvedValue([
+			{ ...candidate, streamFrameSeq: 2, nativeWaitingReserved: false },
+		]);
+		expect(await f.progress.tick()).toBe(1);
+		expect(f.update.mock.calls[0]?.[0]?.text).toBe("<think></think>");
+	});
 	it("revalidates and persists the frame sequence right before each frame", async () => {
 		const f = fixture();
 		await f.progress.tick();
@@ -604,7 +613,7 @@ describe("normal WeCom stream", () => {
 	it("reserves a new waiting frame after a confirmed rejection advanced the receipt sequence", async () => {
 		const f = fixture();
 		f.store.progressCandidates.mockResolvedValueOnce([
-			{ ...candidate, streamFrameSeq: 0 },
+			{ ...candidate, streamFrameSeq: 0, nativeWaitingReserved: false },
 		]);
 		expect(await f.progress.tick()).toBe(1);
 		const opening = f.update.mock.calls[0]?.[0];

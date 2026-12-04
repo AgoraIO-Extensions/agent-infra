@@ -451,12 +451,19 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 						) ?? false,
 				);
 				const pod = await client.read<V1Pod>("Pod", `${name}-0`);
-				const pvc = await client.read<V1PersistentVolumeClaim>(
-					"PersistentVolumeClaim",
-					deployment.persistentVolume.name,
-				);
-				assert(pod?.metadata?.uid && pvc?.metadata?.uid);
-				expect(pvc.status?.phase).toBe("Bound");
+				assert(pod?.metadata?.uid);
+				expect(deployment.persistentVolume).toBeNull();
+				expect(
+					await client.read("PersistentVolumeClaim", `${name}-data`),
+				).toBeNull();
+				expect(pod.spec?.volumes).toContainEqual({
+					name: "data",
+					emptyDir: {},
+				});
+				expect(pod.spec?.containers[0]?.volumeMounts).toContainEqual({
+					name: "data",
+					mountPath: "/workspace",
+				});
 				expect(
 					pod.metadata.ownerReferences?.some(
 						(owner) => owner.uid === workload.metadata?.uid && owner.controller,
@@ -520,7 +527,7 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 							fingerprint: projection.fingerprint,
 							statefulSetUid: workload.metadata?.uid,
 							podUid: pod.metadata.uid,
-							pvcUid: pvc.metadata.uid,
+							agentDataPvcAbsent: true,
 							modelSecretUid: modelSecret.metadata.uid,
 							modelSecretSha256: createHash("sha256")
 								.update(modelBytes)
@@ -685,7 +692,7 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 			});
 			const pvc = await client.read<V1PersistentVolumeClaim>(
 				"PersistentVolumeClaim",
-				a.persistentVolume.name,
+				`${a.service.name}-data`,
 			);
 			const pod = (
 				await client.list<V1Pod>(
@@ -806,7 +813,7 @@ describe.skipIf(process.env.WORKLOAD_KIND_TEST !== "1")(
 				secretPresent: true,
 			});
 			expect(
-				(await client.read("PersistentVolumeClaim", a.persistentVolume.name))
+				(await client.read("PersistentVolumeClaim", `${a.service.name}-data`))
 					?.metadata?.uid,
 			).toBe(pvc?.metadata?.uid);
 			expect(

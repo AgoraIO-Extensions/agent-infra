@@ -28,8 +28,10 @@ export interface WecomProgressCandidateV1 {
 	readonly taskBoundary: TaskAuthorizationBoundaryV1;
 	readonly connectionAuthorizationFact?: WecomConnectionAuthorizationFactV1;
 	readonly replyHandle: string;
-	/** 当前回复已预留的正文流帧数，包括原生等待首帧。 */
+	/** 当前回复已有的持久帧序号，包括忙时控制帧。 */
 	readonly streamFrameSeq: number;
+	/** 已有原生等待首帧的发送意图。控制帧不能代替。 */
+	readonly nativeWaitingReserved: boolean;
 	/** 不透明的变化标记（最新正文事件序号）；不变时沿用上次读取的内容。 */
 	readonly revision: string;
 }
@@ -133,7 +135,8 @@ export function createWecomProgressV1(dependencies: {
 						streams.set(candidate.receiptId, stream);
 					}
 					if (stream.stopped) continue;
-					const opening = candidate.streamFrameSeq === 0 || stream.retryWaiting;
+					const opening =
+						!candidate.nativeWaitingReserved || stream.retryWaiting;
 					let text = wecomNativeWaitingTextV1;
 					if (!opening) {
 						if (stream.pushedRevision === candidate.revision) continue;

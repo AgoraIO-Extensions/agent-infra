@@ -366,6 +366,7 @@ export async function readCurrentSessionSandboxReserveProfileV1(
 				projection.standardTemplateBinding.driver !== "codex" &&
 				projection.standardTemplateBinding.transport !== undefined) ||
 			deployment.multiService ||
+			(deployment.skills?.length && !deployment.skillDeliveryImage) ||
 			verified.executionCapacity?.resourceConfigurationHash !==
 				approved.resourceConfigurationHash ||
 			projection.standardTemplateBinding.templateId !== approved.templateId ||

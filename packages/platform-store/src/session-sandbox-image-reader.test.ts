@@ -1,4 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 
 const database = vi.hoisted(() => ({
 	query: vi.fn(),
@@ -133,6 +134,41 @@ it("reads stored current inputs and UID/RV metadata in an enforced read-only sna
 	}
 	await reader.close();
 	expect(database.end).toHaveBeenCalledOnce();
+});
+
+it("keeps the frozen Skill source in the private Worker projection", async () => {
+	const stored = row();
+	const frozenSkillSource = {
+		...workloadSkillFixtureV1("agent", 1),
+		agentId: "agent",
+		configRevision: 1,
+		persistentVolume: {
+			name: "agent-fixture-data",
+			mountPath: "/workspace",
+			storageProfileRef: "persistent",
+			accessMode: "ReadWriteOnce",
+			retention: "retain",
+		},
+	};
+	pages([
+		{
+			...stored,
+			resource_policy: { ...stored.resource_policy, frozenSkillSource },
+		},
+	]);
+	const reader = openPostgresSessionSandboxImageReaderV1({
+		databaseUrl: "postgresql://synthetic",
+	});
+	try {
+		const result = await reader.read("runtime");
+		expect(
+			result.items[0]?.workerProjectionInputs()[0]?.policy.frozenSkillSource,
+		).toEqual(frozenSkillSource);
+		expect(JSON.stringify(result)).not.toContain("frozenSkillSource");
+		expect(JSON.stringify(result)).not.toContain("test-skill");
+	} finally {
+		await reader.close();
+	}
 });
 
 it("enumerates all pages across principals and channels without manufacturing future Sessions", async () => {
