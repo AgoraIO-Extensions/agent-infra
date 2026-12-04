@@ -355,7 +355,9 @@ test("a completed replacement creates only its new empty namespace and recovers 
 		const next = JSON.parse(input);
 		const annotation = next.metadata.annotations[mark + "p2-replacement"];
 		delete next.metadata.annotations[mark + "p2-replacement"];
-		assert.deepEqual(next, backup);
+		const expected = structuredClone(backup);
+		delete expected.metadata.annotations[mark + "p2-replacement"];
+		assert.deepEqual(next, expected);
 		backup.metadata.annotations[mark + "p2-replacement"] = annotation;
 		backup.metadata.resourceVersion = String(
 			Number(backup.metadata.resourceVersion) + 1,
