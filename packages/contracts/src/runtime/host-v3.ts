@@ -50,6 +50,7 @@ export const RuntimeStopRequestV3Schema = z.strictObject({
 });
 export const RuntimeStatusRequestV3Schema = z.strictObject({
 	...context,
+	requiredCheckpointSequence: z.number().int().positive().optional(),
 	originalOperationDigest: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 export const RuntimeGenerationCancelRequestV3Schema = z.strictObject({
@@ -99,6 +100,13 @@ export const RuntimeStatusResponseV3Schema = z.discriminatedUnion("outcome", [
 		hostSessionRef: OpaqueIdV1Schema.nullable(),
 		executionId: OpaqueIdV1Schema,
 		outcome: z.literal("not_found"),
+	}),
+	z.strictObject({
+		schemaVersion: z.literal(3),
+		hostSessionRef: OpaqueIdV1Schema.nullable(),
+		executionId: OpaqueIdV1Schema,
+		outcome: z.literal("evidence_missing"),
+		restoredCheckpointSequence: z.number().int().nonnegative(),
 	}),
 ]);
 export const RuntimeOriginalBindingResponseV3Schema = z.strictObject({

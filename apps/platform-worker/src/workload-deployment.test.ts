@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RuntimeBrowserCapabilityAssemblyV1 } from "@agent-infra/agent-runtime";
 import {
+	createWorkloadReadinessVerifierV1,
 	FakeRuntimeDriver,
 	FileRuntimeStore,
 	RuntimeHost,
@@ -17,7 +18,6 @@ import type {
 import { KubeConfig } from "@kubernetes/client-node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createExecutionGrantVerifier } from "../../../packages/agent-runtime/src/grant.js";
-import { createWorkloadReadinessVerifierV1 } from "../../../packages/agent-runtime/src/readiness.js";
 import { catalogFixture } from "../../../packages/model-catalog/src/catalog.fixture.js";
 import { createRuntimeHostApp } from "../../agent-runtime-host/src/app.js";
 import * as browserReleaseAdmission from "./browser-release-admission.js";
@@ -822,75 +822,261 @@ describe("authenticated Workload Runtime probe", () => {
 			await host.close();
 		},
 	);
-	it("checks the real RuntimeHost endpoint using the Worker readiness signer without business side effects", async () => {
-		const directory = await temporaryDirectory();
-		const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
-		const coreProbe = vi.fn(async () => driver.getCapabilities());
-		const execute = vi.spyOn(driver, "execute");
-		const target = probeInput();
-		const host = await RuntimeHost.open({
-			readinessVerifier: createWorkloadReadinessVerifierV1({
-				binding: {
-					workerId: "worker-a",
-					agentId: target.agentId,
-					workloadRevision: target.workloadRevision,
-					fence: target.fence,
-					imageDigest: target.imageDigest,
+	it.each([
+		["success", null, 200, null, 1],
+		["service token", "http", 401, "service_authentication", 0],
+		["untrusted trace", "http", 401, "service_authentication", 0],
+		["throwing loggers", "http", 403, "binding", 0],
+		["grant binding", "http", 403, "binding", 0],
+		["grant signature", "http", 403, "signature", 0],
+		["grant issuer", "http", 403, "grant", 0],
+		["grant validity", "http", 403, "validity", 0],
+		["native probe failure", "http", 503, null, 1],
+		["body read failure", "response_read", 200, null, 1],
+		["invalid JSON", "response_format", 200, null, 1],
+		["invalid schema", "response_schema", 200, null, 1],
+		["wrong response binding", "response_binding", 200, null, 1],
+		["transport failure", "transport", null, null, 0],
+		["unclassified transport", "transport", null, null, 0],
+		["authorization failure", "authorization", null, null, 0],
+		["invalid origin", "preflight", null, null, 0],
+		["already aborted", "preflight", null, null, 0],
+	] as const)(
+		"records the real RuntimeHost readiness exchange for %s",
+		async (scenario, phase, httpStatus, hostReason, nativeProbes) => {
+			const reason =
+				scenario === "transport failure"
+					? "connection"
+					: scenario === "already aborted"
+						? "timeout"
+						: httpStatus === 503
+							? "unavailable"
+							: "response";
+			const requests =
+				phase === "preflight" || phase === "authorization" ? 0 : 1;
+			const publicCodes = {
+				401: "RUNTIME_SERVICE_UNAUTHORIZED",
+				403: "RUNTIME_READINESS_GRANT_INVALID",
+				503: "RUNTIME_READINESS_UNAVAILABLE",
+			};
+			const publicCode =
+				httpStatus === null || httpStatus === 200
+					? undefined
+					: publicCodes[httpStatus];
+			const directory = await temporaryDirectory();
+			const driver = await FakeRuntimeDriver.open(
+				join(directory, "driver.json"),
+			);
+			const canary = "private-material-must-not-appear";
+			const coreProbe = vi.fn(async () => {
+				if (scenario === "native probe failure") throw new Error(canary);
+				return driver.getCapabilities();
+			});
+			const execute = vi.spyOn(driver, "execute");
+			const agentId = `agent_${"ab".repeat(32)}`;
+			const input = probeInput();
+			const target = {
+				...input,
+				agentId,
+				workloadRevision: 1,
+				fence: 1,
+				baseUrl: `http://${workloadResourceNameV1(agentId)}-probe.${workloadTestPolicy.namespace}.svc:3003`,
+				manifest: {
+					...input.manifest,
+					service: { port: 3003 },
 				},
-				publicKeys: new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
-				expectedIssuer: runtimeAuth.grantIssuer,
-			}),
-			store: await FileRuntimeStore.open(join(directory, "host.json")),
-			driver: Object.assign(driver, { probeReadiness: coreProbe }),
-			grantValidation: { expectedIssuer: runtimeAuth.grantIssuer },
-		});
-		const app = createRuntimeHostApp({
-			host,
-			readinessWorkerId: "worker-a",
-			serviceToken: "synthetic-runtime-transport",
-			verifyGrant: createExecutionGrantVerifier(
-				new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
-			),
-		});
-		const fetcher = vi.fn(
-			async (url: string | URL | Request, init?: RequestInit) =>
-				app.request(String(url), init),
-		);
-		const probe = createWorkloadRuntimeProbeV1({
-			namespace: workloadTestPolicy.namespace,
-			workerId: "worker-a",
-			authorization: authorize(),
-			fetch: fetcher,
-		});
-		await expect(probe(probeInput())).resolves.toEqual({
-			core: "passed",
-			capabilities: {
-				modelSelection: true,
-				attachments: true,
-				resultFiles: true,
-				connection: true,
-				supplementaryInstruction: true,
-			},
-		});
-		expect(coreProbe).toHaveBeenCalledOnce();
-		expect(execute).not.toHaveBeenCalled();
-		expect(fetcher).toHaveBeenCalledOnce();
-		expect(fetcher.mock.calls[0]?.[1]?.redirect).toBe("error");
-		const denied = createWorkloadRuntimeProbeV1({
-			namespace: workloadTestPolicy.namespace,
-			workerId: "worker-a",
-			authorization: {
-				authorize: async (input, signal) => ({
-					...(await authorize().authorize(input, signal)),
-					serviceToken: "wrong-token",
+			};
+			const host = await RuntimeHost.open({
+				readinessVerifier: createWorkloadReadinessVerifierV1({
+					binding: {
+						workerId: "worker-a",
+						agentId,
+						workloadRevision: target.workloadRevision,
+						fence:
+							scenario === "grant binding" || scenario === "throwing loggers"
+								? 2
+								: target.fence,
+						imageDigest: target.imageDigest,
+					},
+					publicKeys:
+						scenario === "grant signature"
+							? new Map()
+							: new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
+					expectedIssuer:
+						scenario === "grant issuer"
+							? "another-readiness-issuer"
+							: runtimeAuth.grantIssuer,
+					...(scenario === "grant validity" ? { now: () => 0 } : {}),
 				}),
-			},
-			fetch: fetcher,
-		});
-		await expect(denied(probeInput())).rejects.toThrow(
-			"WORKER_RUNTIME_PROBE_FAILED",
-		);
-	});
+				store: await FileRuntimeStore.open(join(directory, "host.json")),
+				driver: Object.assign(driver, { probeReadiness: coreProbe }),
+				grantValidation: { expectedIssuer: runtimeAuth.grantIssuer },
+			});
+			const hostLog = vi.fn(() => {
+				if (scenario === "throwing loggers") throw new Error(canary);
+			});
+			const workerLog = vi.fn((_message: string) => {
+				if (scenario === "throwing loggers") throw new Error(canary);
+			});
+			try {
+				const app = createRuntimeHostApp({
+					host,
+					logDiagnostic: hostLog,
+					readinessWorkerId: "worker-a",
+					serviceToken: "synthetic-runtime-transport",
+					verifyGrant: createExecutionGrantVerifier(
+						new Map([[runtimeAuth.grantKeyId, keys.publicKey]]),
+					),
+				});
+				expect((await app.request("/healthz")).status).toBe(200);
+				let observedStatus: number | undefined;
+				let observedCode: string | undefined;
+				let grant: string | undefined;
+				const fetcher = vi.fn(
+					async (url: string | URL | Request, init?: RequestInit) => {
+						if (scenario === "transport failure")
+							throw Object.assign(new Error(canary), { code: "ECONNREFUSED" });
+						if (scenario === "unclassified transport") throw new Error(canary);
+						grant = JSON.parse(String(init?.body)).grant.token;
+						const headers = new Headers(init?.headers);
+						if (scenario === "untrusted trace")
+							headers.set("x-trace-id", canary);
+						const response = await app.request(String(url), {
+							...init,
+							headers,
+						});
+						observedStatus = response.status;
+						if (!response.ok) {
+							const failure = (await response.clone().json()) as {
+								code: string;
+							};
+							observedCode = failure.code;
+						}
+						if (scenario === "body read failure")
+							return new Response(
+								new ReadableStream({
+									start(controller) {
+										controller.error(new Error(canary));
+									},
+								}),
+							);
+						if (scenario === "invalid JSON") return new Response(canary);
+						if (scenario === "invalid schema")
+							return Response.json({ private: canary });
+						if (scenario === "wrong response binding") {
+							const payload = (await response.json()) as Record<
+								string,
+								unknown
+							>;
+							return Response.json({ ...payload, fence: 2 });
+						}
+						return response;
+					},
+				);
+				const authorization: WorkloadRuntimeProbeAuthorizationV1 = {
+					async authorize(input, signal) {
+						if (scenario === "authorization failure") throw new Error(canary);
+						const signed = await authorize().authorize(input, signal);
+						return scenario === "service token" ||
+							scenario === "untrusted trace"
+							? { ...signed, serviceToken: canary }
+							: signed;
+					},
+				};
+				const probe = createWorkloadRuntimeProbeV1({
+					namespace: workloadTestPolicy.namespace,
+					workerId: "worker-a",
+					authorization,
+					fetch: fetcher,
+					log: workerLog,
+				});
+				const pending = probe({
+					...target,
+					...(scenario === "invalid origin"
+						? { baseUrl: "http://wrong.invalid" }
+						: {}),
+					...(scenario === "already aborted"
+						? { signal: AbortSignal.abort() }
+						: {}),
+				});
+				if (phase === null) {
+					await expect(pending).resolves.toEqual({
+						core: "passed",
+						capabilities: {
+							modelSelection: true,
+							attachments: true,
+							resultFiles: true,
+							connection: true,
+							supplementaryInstruction: true,
+						},
+					});
+					expect(workerLog).not.toHaveBeenCalled();
+				} else {
+					await expect(pending).rejects.toThrow("WORKER_RUNTIME_PROBE_FAILED");
+					expect(
+						workloadProbeIncompleteReasonV1(
+							await pending.catch((error) => error),
+						),
+					).toBe(reason === "response" ? undefined : reason);
+					const entries = workerLog.mock.calls.map(([line]) =>
+						JSON.parse(line),
+					);
+					const traceId = entries[0]?.traceId;
+					expect(traceId).toMatch(/^[0-9a-f-]{36}$/);
+					expect(entries).toEqual([
+						{
+							service: "platform-worker",
+							code: "WORKLOAD_READINESS_PROBE_FAILED",
+							agentId,
+							workloadRevision: 1,
+							traceId,
+							phase,
+							reason,
+							...(httpStatus === null ? {} : { httpStatus }),
+						},
+					]);
+					if (requests)
+						expect(traceId).toBe(
+							new Headers(fetcher.mock.lastCall?.[1]?.headers).get(
+								"x-trace-id",
+							),
+						);
+					expect(hostLog.mock.calls).toEqual(
+						hostReason === null
+							? []
+							: [
+									[
+										{
+											service: "agent-runtime-host",
+											code: "RUNTIME_READINESS_AUTHORIZATION_DENIED",
+											reason: hostReason,
+											path: "/internal/runtime/v1/readiness",
+											...(scenario === "untrusted trace" ? {} : { traceId }),
+										},
+									],
+								],
+					);
+				}
+				if (phase === null) expect(hostLog).not.toHaveBeenCalled();
+				expect(observedStatus).toBe(httpStatus ?? undefined);
+				expect(observedCode).toBe(publicCode ?? undefined);
+				expect(fetcher).toHaveBeenCalledTimes(requests);
+				if (requests)
+					expect(fetcher.mock.lastCall?.[1]?.redirect).toBe("error");
+				expect(coreProbe).toHaveBeenCalledTimes(nativeProbes);
+				expect(execute).not.toHaveBeenCalled();
+				const logs = JSON.stringify({
+					worker: workerLog.mock.calls,
+					host: hostLog.mock.calls,
+				});
+				expect(logs).not.toContain(canary);
+				expect(logs).not.toContain("synthetic-runtime-transport");
+				if (grant) expect(logs).not.toContain(grant);
+			} finally {
+				await host.close();
+			}
+		},
+	);
 	it.each(["scope", "agent", "audience", "attachments"])(
 		"rejects a probe grant with a foreign %s before transport",
 		async (failure) => {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { OpaqueIdV1Schema, RequestIdV1Schema } from "../index.ts";
+import { WorkspaceCheckpointRoundBindingV1Schema } from "../workspace-checkpoint-files.ts";
 import {
 	RuntimeBusinessGrantClaimsV2Schema,
 	RuntimeExecutionGrantV2Schema,
@@ -165,6 +166,7 @@ export const RuntimeSubmitTurnRequestV4Schema = z.strictObject({
 	...context,
 	input: RuntimeInputV1Schema,
 	selection: RuntimeSelectionV1Schema,
+	workspaceCheckpoint: WorkspaceCheckpointRoundBindingV1Schema.optional(),
 });
 
 export const RuntimeSupplementRequestV4Schema = z.strictObject({
@@ -176,6 +178,7 @@ export const RuntimeSupplementRequestV4Schema = z.strictObject({
 /** Authenticated Worker -> RuntimeHost native capability invocation over V4. */
 export const RuntimeNativeCapabilityRequestV4Schema = z.strictObject({
 	...context,
+	workspaceCheckpoint: WorkspaceCheckpointRoundBindingV1Schema.optional(),
 	hostSessionRef: OpaqueIdV1Schema,
 	operation: RuntimeOperationBindingV2Schema,
 	capabilityId: digest,

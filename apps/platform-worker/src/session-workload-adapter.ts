@@ -1994,6 +1994,9 @@ function renderSessionSandboxResourcesV1(
 			settings: allocation.checkpoint,
 			pod: pod.spec,
 			sessionId: allocation.sessionId,
+			sandboxId: allocation.sandboxId,
+			sessionGeneration: allocation.generation,
+			resourceFence: allocation.resourceFence,
 			secretName: allocation.secretName,
 			origin: allocation.runtime?.fileExchange?.origin,
 		});

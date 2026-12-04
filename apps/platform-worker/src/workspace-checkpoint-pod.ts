@@ -59,6 +59,9 @@ export function addWorkspaceCheckpointRestoreV1(input: {
 	settings: CheckpointPodSettingsV1;
 	pod: V1PodSpec;
 	sessionId: string;
+	sandboxId: string;
+	sessionGeneration: number;
+	resourceFence: number;
 	secretName: string;
 	origin?: string;
 }) {
@@ -73,10 +76,25 @@ export function addWorkspaceCheckpointRestoreV1(input: {
 		limits: { ...host.resources?.limits, ...storage },
 	};
 	host.volumeMounts?.push({ ...receipt, readOnly: true });
-	host.env?.push({
-		name: "AGENT_INFRA_RUNTIME_CHECKPOINT_RESTORE",
-		value: `${receipt.mountPath}/restore.json`,
-	});
+	host.env?.push(
+		{
+			name: "AGENT_INFRA_RUNTIME_CHECKPOINT_RESTORE",
+			value: `${receipt.mountPath}/restore.json`,
+		},
+		{
+			name: "AGENT_INFRA_RUNTIME_CHECKPOINT_BINDING",
+			value: JSON.stringify({
+				sessionId,
+				sandboxId: input.sandboxId,
+				sessionGeneration: input.sessionGeneration,
+				resourceFence: input.resourceFence,
+			}),
+		},
+		{
+			name: "AGENT_INFRA_RUNTIME_CHECKPOINT_POD_UID",
+			valueFrom: { fieldRef: { apiVersion: "v1", fieldPath: "metadata.uid" } },
+		},
+	);
 	pod.volumes.push({
 		name: receipt.name,
 		emptyDir: { medium: "Memory", sizeLimit: "1Mi" },

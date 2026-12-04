@@ -2006,6 +2006,7 @@ describe("Trusted conversation Runtime adapter", () => {
 	it("turns post-authorization revocation into body-free persisted control", async () => {
 		const h = harness();
 		const context = await h.authorize();
+		Object.assign(h.state, { requiredCheckpointSequence: 5 });
 		h.setUser(null);
 		await expect(
 			h.runtime.runtimeHost.dispatch(h.request(context)),
@@ -2018,6 +2019,7 @@ describe("Trusted conversation Runtime adapter", () => {
 			}),
 		);
 		expect(h.sent().url).toContain("/v3/status");
+		expect(h.sent().body).toHaveProperty("requiredCheckpointSequence", 5);
 		expect(h.sent().body).not.toHaveProperty("input");
 		expect(h.sent().claims).toMatchObject({
 			purpose: "control",

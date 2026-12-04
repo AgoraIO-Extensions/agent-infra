@@ -24,30 +24,17 @@ import {
 	type WorkspaceCheckpointRestoreV1,
 	WorkspaceCheckpointRestoreV1Schema,
 } from "@agent-infra/contracts/files";
+import {
+	workspaceCheckpointLinksStayInScope,
+	workspaceCheckpointPathScope,
+	workspaceCheckpointRoots,
+} from "@agent-infra/file-content";
 import { extract, type Header as TarHeader } from "tar-stream";
 
 const maxWorkspaceBytes = 10 * 1024 ** 3;
 const maxManifestBytes = 8 * 1024 ** 2;
 const maxEntries = 250_000;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
-const rootNames = ["runtime", "pi-paseo-state", "pi-paseo-workspaces"];
-const excluded = new Set([
-	"tmp",
-	"node_modules",
-	".cache",
-	".npm",
-	".pnpm-store",
-	"__pycache__",
-]);
-const nativeProtected = new Set([
-	".ssh",
-	".gnupg",
-	".config",
-	"credentials.json",
-	"auth.json",
-	".npmrc",
-]);
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 type RestoreSource = {
 	origin: string;
@@ -65,43 +52,7 @@ function invalid(): never {
 }
 
 function pathScope(path: string) {
-	const parts = path.split("/");
-	const [root, branch, leaf] = parts;
-	if (
-		Buffer.byteLength(path) > 4096 ||
-		/\p{Cc}/u.test(path) ||
-		path.includes("\\") ||
-		parts.some(
-			(name) => !name || name === "." || name === ".." || excluded.has(name),
-		) ||
-		!root ||
-		!rootNames.includes(root)
-	)
-		invalid();
-	if (!branch) return { root, directory: true };
-	if (root === "runtime") {
-		if (branch === "host.json" && parts.length === 2)
-			return { root: path, directory: false };
-		if (branch !== "pi-driver" && branch !== "paseo") invalid();
-		if (parts.slice(2).some((name) => nativeProtected.has(name))) invalid();
-		if (
-			branch === "paseo" &&
-			leaf &&
-			!["home", "state", "config"].includes(leaf)
-		)
-			invalid();
-		return { root: `${root}/${branch}`, directory: !leaf };
-	}
-	if (!uuid.test(branch)) invalid();
-	if (!leaf) return { root: `${root}/${branch}`, directory: true };
-	if (root === "pi-paseo-workspaces" && leaf !== "workspace") invalid();
-	if (
-		root === "pi-paseo-state" &&
-		(!["home", "state", "paseo", "config"].includes(leaf) ||
-			parts.slice(3).some((name) => nativeProtected.has(name)))
-	)
-		invalid();
-	return { root: `${root}/${branch}/${leaf}`, directory: parts.length === 3 };
+	return workspaceCheckpointPathScope(path) ?? invalid();
 }
 
 async function status(path: string) {
@@ -126,35 +77,10 @@ async function destination(root: string, path: string, createParents: boolean) {
 	return join(directory, name);
 }
 
-async function resolveLink(root: string, path: string, value: string) {
-	const scope = pathScope(path).root;
-	const pending = [value];
-	let resolved = posix.dirname(path);
-	let links = 0;
-	while (pending.length) {
-		const part = pending.shift();
-		if (!part || part === ".") continue;
-		if (part.startsWith("/") || part.includes("\\") || /\p{Cc}/u.test(part))
-			invalid();
-		if (part.includes("/")) {
-			pending.unshift(...part.split("/"));
-			continue;
-		}
-		resolved = part === ".." ? posix.dirname(resolved) : `${resolved}/${part}`;
-		if (resolved !== scope && !resolved.startsWith(`${scope}/`)) invalid();
-		pathScope(resolved);
-		const entry = await status(join(root, resolved));
-		if (entry?.isSymbolicLink()) {
-			if (++links > 40) invalid();
-			pending.unshift(await readlink(join(root, resolved)));
-			resolved = posix.dirname(resolved);
-		}
-	}
-}
-
 async function verifyTree(directory: string) {
 	let bytes = 0;
 	let entries = 0;
+	const links = new Map<string, string>();
 	async function walk(prefix: string) {
 		for (const entry of await readdir(join(directory, prefix), {
 			withFileTypes: true,
@@ -163,8 +89,7 @@ async function verifyTree(directory: string) {
 			const name = posix.join(prefix, entry.name);
 			const path = join(directory, name);
 			if (entry.isDirectory()) await walk(name);
-			else if (entry.isSymbolicLink())
-				await resolveLink(directory, name, await readlink(path));
+			else if (entry.isSymbolicLink()) links.set(name, await readlink(path));
 			else {
 				bytes += (await lstat(path)).size;
 				if (bytes > maxWorkspaceBytes) invalid();
@@ -172,6 +97,7 @@ async function verifyTree(directory: string) {
 		}
 	}
 	await walk("");
+	if (!workspaceCheckpointLinksStayInScope(links)) invalid();
 	return bytes;
 }
 
@@ -415,7 +341,7 @@ export async function restoreWorkspaceCheckpointV1(input: {
 	const stage = join(workspacePath, ".checkpoint-restore");
 	await rm(stage, { recursive: true, force: true });
 	// Only a Pod without a completed receipt may retry publication.
-	for (const root of rootNames)
+	for (const root of workspaceCheckpointRoots)
 		await rm(join(workspacePath, root), { recursive: true, force: true });
 	await mkdir(stage, { mode: 0o700 });
 	try {
@@ -428,7 +354,7 @@ export async function restoreWorkspaceCheckpointV1(input: {
 				signal,
 			}));
 		signal.throwIfAborted();
-		for (const root of rootNames) {
+		for (const root of workspaceCheckpointRoots) {
 			const path = join(workspacePath, root);
 			const restored = join(stage, root);
 			if (await status(restored)) await rename(restored, path);

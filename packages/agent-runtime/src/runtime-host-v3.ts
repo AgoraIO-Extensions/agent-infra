@@ -88,6 +88,12 @@ function controlBindingV1(
 }
 
 interface Options {
+	checkpoint?: {
+		sequence: number;
+		hasLocalRound?(executionId: string, sequence: number): boolean;
+		assertBinding(request: RuntimeStatusRequestV3): void;
+	};
+
 	store: FileRuntimeStore;
 	driver: RuntimeDriver;
 	grantValidation: RuntimeGrantValidationOptionsV2;
@@ -1004,24 +1010,49 @@ export class RuntimeHostV3 {
 							? "original_result_read"
 							: "latch_commit_confirmed",
 					);
-					return {
-						...(await withRuntimeControlObservationV1(
-							observer && mark ? { observer, binding, mark } : undefined,
-							() =>
-								this.options.dispatch(
-									prepared.session.hostSessionRef,
-									prepared.operation,
-									true,
-									{
-										executorStopAuthorization: {
-											fence: prepared.operation.deliveryFence,
-											expiresAt: claims.expiresAt,
-										},
+					const response = await withRuntimeControlObservationV1(
+						observer && mark ? { observer, binding, mark } : undefined,
+						() =>
+							this.options.dispatch(
+								prepared.session.hostSessionRef,
+								prepared.operation,
+								true,
+								{
+									executorStopAuthorization: {
+										fence: prepared.operation.deliveryFence,
+										expiresAt: claims.expiresAt,
 									},
-								),
-						)),
-						schemaVersion: 3 as const,
-					};
+								},
+							),
+					);
+					if (
+						this.options.checkpoint &&
+						response.result.outcome === "accepted" &&
+						["completed", "failed", "cancelled"].includes(
+							response.result.status,
+						)
+					) {
+						const original = prepared.session.operations[request.executionId];
+						const terminal =
+							original?.requiredCheckpointSequence !== undefined
+								? await this.options.dispatch(
+										prepared.session.hostSessionRef,
+										original,
+										false,
+									)
+								: undefined;
+						if (
+							terminal?.result.outcome !== "accepted" ||
+							terminal.result.status !== response.result.status
+						)
+							throw new RuntimeHostError(
+								"WORKSPACE_CHECKPOINT_PENDING",
+								"Workspace checkpoint is unavailable",
+								503,
+								true,
+							);
+					}
+					return { ...response, schemaVersion: 3 as const };
 				},
 			);
 			if (
@@ -1045,13 +1076,72 @@ export class RuntimeHostV3 {
 		this.assertOpen();
 		const request = parseRequest(RuntimeStatusRequestV3Schema, value);
 		const claims = this.validate(request, "session.status", verification);
-		const { session, found } = await this.options.serialize(
+
+		const recovered = await this.options.serialize(
 			this.options.store.sessionQueueKey(request),
 			async () => {
 				this.assertOpen();
 				this.validate(request, "session.status", verification);
+				let verifiedCheckpointBinding = false;
+				if (this.options.checkpoint) {
+					const checkpoint = this.options.checkpoint;
+					checkpoint.assertBinding(request);
+					const original = this.options.store.checkpointOperationV1(claims);
+					if (
+						original &&
+						(original.turnId !== request.turnId ||
+							original.requestDigest !== request.originalOperationDigest)
+					)
+						runtimeAuthorizationDenied();
+					const latchControl =
+						claims.purpose === "control" &&
+						(claims.reason === "stop" ||
+							claims.reason === "authorization_revoked");
+					const legacyLatch =
+						request.requiredCheckpointSequence === undefined && latchControl;
+					if (request.requiredCheckpointSequence === undefined && !legacyLatch)
+						runtimeAuthorizationDenied();
+					const expected = legacyLatch
+						? original?.requiredCheckpointSequence
+						: request.requiredCheckpointSequence;
+					if (
+						!original ||
+						expected === undefined ||
+						(checkpoint.sequence < expected &&
+							!checkpoint.hasLocalRound?.(request.executionId, expected)) ||
+						original.requiredCheckpointSequence !== expected
+					) {
+						if (latchControl)
+							await this.options.store.latchMissingWorkspaceCheckpointV1(
+								claims,
+								this.options.grantValidation.now ?? Date.now,
+							);
+						// Older signed latch requests retain the old response contract.
+						if (legacyLatch)
+							throw new RuntimeHostError(
+								"RUNTIME_ACCEPTANCE_UNKNOWN",
+								"Runtime command acceptance could not be confirmed",
+								503,
+								true,
+							);
+						return {
+							missing: {
+								schemaVersion: 3 as const,
+								hostSessionRef: request.hostSessionRef,
+								executionId: request.executionId,
+								outcome: "evidence_missing" as const,
+								restoredCheckpointSequence: checkpoint.sequence,
+							},
+						};
+					}
+					// The restored Store proved the original session and exact
+					// operation. A lost acceptance reply leaves the caller's ref empty.
+					verifiedCheckpointBinding =
+						claims.purpose === "business" || latchControl;
+				}
 				if (
 					!request.hostSessionRef &&
+					!verifiedCheckpointBinding &&
 					!(claims.purpose === "control" && claims.reason === "recovery")
 				)
 					nativeRequired("assertOpen:unbound");
@@ -1062,6 +1152,8 @@ export class RuntimeHostV3 {
 				);
 			},
 		);
+		if ("missing" in recovered) return recovered.missing;
+		const { session, found } = recovered;
 		if (!found)
 			return {
 				schemaVersion: 3,

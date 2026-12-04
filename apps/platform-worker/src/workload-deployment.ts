@@ -268,6 +268,7 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			workerId: input.workerId,
 			authorization: input.runtimeProbe,
 			fetch: runtimeFetch,
+			log: input.log ?? console.info,
 			...(input.browserBinding ? { browserBinding: input.browserBinding } : {}),
 		});
 		signal.throwIfAborted();
@@ -332,12 +333,23 @@ export async function createProductionWorkloadWorkerOptionsV1(
 	}
 }
 
+type ReadinessFailurePhase =
+	| "preflight"
+	| "authorization"
+	| "transport"
+	| "http"
+	| "response_read"
+	| "response_format"
+	| "response_schema"
+	| "response_binding";
+
 /** Readiness is an authenticated, bounded RuntimeHost protocol exchange. */
 export function createWorkloadRuntimeProbeV1(options: {
 	readonly namespace: string;
 	readonly workerId: string;
 	readonly authorization: WorkloadRuntimeProbeAuthorizationV1;
 	readonly fetch?: typeof fetch;
+	readonly log?: (message: string) => void;
 }): PlatformWorkloadWorkerOptionsV1["probeRuntime"] {
 	return async (input) => {
 		const timeoutMs = input.sessionSandboxId
@@ -347,6 +359,9 @@ export function createWorkloadRuntimeProbeV1(options: {
 			input.signal,
 			AbortSignal.timeout(timeoutMs),
 		]);
+		const traceId = randomUUID();
+		let phase: ReadinessFailurePhase = "preflight";
+		let httpStatus: number | undefined;
 		let abort = () => {};
 		try {
 			signal.throwIfAborted();
@@ -377,7 +392,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 					const request = WorkloadReadinessRequestBindingV1Schema.parse({
 						schemaVersion: 1,
 						requestId: randomUUID(),
-						traceId: randomUUID(),
+						traceId,
 						workerId: options.workerId,
 						agentId: input.agentId,
 						workloadRevision: input.workloadRevision,
@@ -403,6 +418,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 							input.browserBinding.imageDigest !== input.imageDigest)
 					)
 						throw new Error();
+					phase = "authorization";
 					const authorization = await options.authorization.authorize(
 						{ request },
 						signal,
@@ -451,6 +467,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 								input.registeredSessionPodUid,
 							);
 					}
+					phase = "transport";
 					const response = await (options.fetch ?? inClusterRuntimeFetch)(
 						`${origin}/internal/runtime/v1/readiness`,
 						{
@@ -465,6 +482,11 @@ export function createWorkloadRuntimeProbeV1(options: {
 							body: JSON.stringify(body),
 						},
 					);
+					const status = response.status;
+					if (Number.isInteger(status) && status >= 100 && status <= 599)
+						httpStatus = status;
+					if (httpStatus !== undefined)
+						phase = response.ok ? "response_read" : "http";
 					const reader = response.body?.getReader();
 					const cancelRead = () => {
 						void reader?.cancel().catch(() => undefined);
@@ -473,7 +495,7 @@ export function createWorkloadRuntimeProbeV1(options: {
 					try {
 						signal.throwIfAborted();
 						// 5xx 是暂时性故障（#2252）；其余异常应答仍是探测失败（#2046）。
-						if (isTransientProbeStatusV1(response.status))
+						if (isTransientProbeStatusV1(status))
 							throw new WorkloadProbeIncompleteErrorV1(
 								"readiness",
 								"unavailable",
@@ -496,13 +518,15 @@ export function createWorkloadRuntimeProbeV1(options: {
 							}
 							if (next.done) break;
 						}
-						const result = WorkloadReadinessResponseV1Schema.parse(
-							JSON.parse(
-								new TextDecoder("utf8", { fatal: true }).decode(
-									Buffer.concat(chunks, bytes),
-								),
+						phase = "response_format";
+						const value = JSON.parse(
+							new TextDecoder("utf8", { fatal: true }).decode(
+								Buffer.concat(chunks, bytes),
 							),
 						);
+						phase = "response_schema";
+						const result = WorkloadReadinessResponseV1Schema.parse(value);
+						phase = "response_binding";
 						if (
 							Object.entries(request).some(
 								([field, value]) =>
@@ -527,6 +551,22 @@ export function createWorkloadRuntimeProbeV1(options: {
 			const reason = signal.aborted
 				? "timeout"
 				: workloadProbeIncompleteReasonV1(error);
+			try {
+				options.log?.(
+					JSON.stringify({
+						service: "platform-worker",
+						code: "WORKLOAD_READINESS_PROBE_FAILED",
+						agentId: input.agentId,
+						workloadRevision: input.workloadRevision,
+						traceId,
+						phase,
+						reason: reason ?? "response",
+						httpStatus,
+					}),
+				);
+			} catch {
+				// Diagnostics are observational and must not change probe results.
+			}
 			throw new WorkloadDeploymentErrorV1(
 				"WORKER_RUNTIME_PROBE_FAILED",
 				reason
