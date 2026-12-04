@@ -23,7 +23,7 @@ const maximumReferences = 200;
 
 export type MirrorImage = { name: string; digest: string; source: string };
 export type MirrorPlan =
-	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; sourceSha?: string; images: MirrorImage[] }
+	| { schemaVersion: 1; status: "planned"; previewSlot?: PreviewSlot; previewRegistryPrefixSha256?: string; historicalScopedPreview?: true; sourceSha?: string; images: MirrorImage[] }
 	| { schemaVersion: 1; status: "skipped"; reason: string; sourceSha?: string; images: [] };
 export type MirrorResult = { name: string; digest: string; status: "copied" | "present" | "failed"; reason?: string; durationSeconds: number };
 export type MirrorReceipt = { schemaVersion: 1 | 2; previewSlot?: PreviewSlot; status: "passed" | "failed" | "skipped"; reason?: string; sourceSha?: string; durationSeconds?: number; images: MirrorResult[] | [] };
@@ -404,6 +404,45 @@ export async function planFromRun(id: string, attempt: string, api: GitHubApi,
 	return planFromPublication(templates, platform, sourceSha);
 }
 
+function pinnedPreviewText(api: GitHubApi, path: string, commit: string) {
+	const error = "MIRROR_PREVIEW_PRODUCER_INVALID";
+	assert(/^[a-f0-9]{40}$/u.test(commit), error);
+	const blob = api(`contents/${path}?ref=${commit}`);
+	assert(blob?.type === "file" && blob.path === path && blob.encoding === "base64" &&
+		typeof blob.content === "string" && Number.isSafeInteger(blob.size) && blob.size > 0 && blob.size <= 64 * 1024, error);
+	const encoded = blob.content.replaceAll("\n", "");
+	const bytes = Buffer.from(encoded, "base64");
+	assert(bytes.length === blob.size && bytes.toString("base64") === encoded &&
+		createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") === blob.sha, error);
+	return bytes.toString("utf8");
+}
+
+// Old published Prepare runs have two immutable layouts. Only the new workflow can issue a target proof.
+export async function planForMirrorPublication(id: string, attempt: string, api: GitHubApi,
+	downloadReceipt: (name: string, file: string) => Promise<string>): Promise<MirrorPlan> {
+	assert(/^[1-9]\d*$/u.test(id) && /^[1-9]\d*$/u.test(attempt), "MIRROR_RUN_INVALID");
+	const attemptPath = `actions/runs/${id}/attempts/${attempt}`;
+	const producer: PreviewRun = api(attemptPath);
+	const plan = await planFromRun(id, attempt,
+		(path, paginate) => path === attemptPath ? producer : api(path, paginate), downloadReceipt);
+	if (!hasWorkflowPath(producer, previewWorkflow) || plan.status !== "planned") return plan;
+
+	const workflow = pinnedPreviewText(api, previewWorkflow, producer.head_sha);
+	assert(/^ +run: node deploy\/ack\/preview-source\.ts plan$/mu.test(workflow), "MIRROR_PREVIEW_PRODUCER_INVALID");
+	if (/^  registry_target:$/mu.test(workflow)) {
+		assert(plan.previewRegistryPrefixSha256 && plan.previewSlot, "MIRROR_PREVIEW_TARGET_INVALID");
+		return plan;
+	}
+	assert(plan.previewRegistryPrefixSha256 === undefined, "MIRROR_PREVIEW_TARGET_INVALID");
+	const source = pinnedPreviewText(api, "deploy/ack/preview-source.ts", producer.head_sha);
+	const scopedEmitter = /^\s*const plan = \{[^\n]*previewSlot: admission\.previewSlot[^\n]*\};$/mu.test(source);
+	const sharedEmitter = /^\s*const plan = \{ slot, mainSha, sourceSha, branchTipSha \};$/mu.test(source);
+	assert(scopedEmitter || sharedEmitter, "MIRROR_PREVIEW_PRODUCER_INVALID");
+	const scoped = scopedEmitter && producer.display_title === "preview-images | p1";
+	assert(plan.previewSlot === (scoped ? "p1" : undefined), "MIRROR_PREVIEW_TARGET_INVALID");
+	return scoped ? { ...plan, historicalScopedPreview: true } : plan;
+}
+
 async function planCommand(output: string) {
 	const id = process.env.PUBLISH_RUN_ID ?? "";
 	const attempt = process.env.PUBLISH_ATTEMPT ?? "";
@@ -414,15 +453,20 @@ async function planCommand(output: string) {
 		plan = parseMirrorReferences(references);
 	} else {
 		const gh = (args: string[]) => command("gh", args).toString("utf8");
-		const api: GitHubApi = (path, paginate) => JSON.parse(gh(["api", ...(paginate ? ["--paginate", "--slurp"] : []), `repos/${repository}/${path}`]));
+		const api: GitHubApi = (path, paginate) => {
+			if (path.startsWith("compare/")) return JSON.parse(gh([
+				"api", `repos/${repository}/${path}?per_page=1`, "--jq", "{status}",
+			]));
+			return JSON.parse(gh(["api", ...(paginate ? ["--paginate", "--slurp"] : []), `repos/${repository}/${path}`]));
+		};
 		const directory = await mkdtemp(join(tmpdir(), "image-mirror-"));
 		try {
 			const verified = previewArtifactReader(process.env, process.env.GH_TOKEN, directory);
-			plan = await planFromRun(id, attempt, api, async (name, file) => {
-				if (file === "preview-registry-target.json") {
-					const proof = verified.read(Number(id), name, file);
-					assert(proof, "MIRROR_PREVIEW_ARTIFACT_MISSING");
-					return proof;
+			plan = await planForMirrorPublication(id, attempt, api, async (name, file) => {
+				if (file.startsWith("preview-")) {
+					const receipt = verified.read(Number(id), name, file);
+					assert(receipt, "MIRROR_PREVIEW_ARTIFACT_MISSING");
+					return receipt;
 				}
 				gh(["run", "download", id, "--repo", repository, "--name", name, "--dir", join(directory, name)]);
 				const path = join(directory, name, file);
@@ -462,10 +506,16 @@ function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.Pr
 	const slot = plan.status === "planned" ? plan.previewSlot : undefined;
 	const encoded = env.PREVIEW_REGISTRY_BINDING;
 	const proof = plan.status === "planned" ? plan.previewRegistryPrefixSha256 : undefined;
-	if (!slot && !encoded && proof === undefined) return;
+	const historical = plan.status === "planned" && plan.historicalScopedPreview;
+	if (!slot && !encoded && proof === undefined && !historical) return;
 	const error = "MIRROR_PREVIEW_TARGET_INVALID";
 	assert(isPreviewSlot(slot) && prefixPattern.test(prefix), error);
 	const expected = sha256(prefix + "/preview/" + slot).slice(7);
+	if (historical) {
+		assert(historical === true && slot === "p1" && !encoded && proof === undefined &&
+			/^[a-f0-9]{40}$/u.test(plan.sourceSha ?? ""), error);
+		return;
+	}
 	if (proof !== undefined) {
 		assert(!encoded && proof === expected, error);
 		return;

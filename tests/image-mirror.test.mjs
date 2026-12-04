@@ -16,6 +16,7 @@ import {
 	mirrorSourceReadTimeoutMs,
 	parseMirrorReferences,
 	parseSourcePrefixes,
+	planForMirrorPublication,
 	planFromAdmittedPreview,
 	planFromPublication,
 	planFromRun,
@@ -325,7 +326,7 @@ function previewFixture(...attempts) {
 	}
 	const plan = () =>
 		planFromRun(String(run.id), String(attempts.length), api, download);
-	return { replies, artifacts, imageReceipt, downloads, plan };
+	return { replies, artifacts, imageReceipt, downloads, plan, api, download };
 }
 
 test("mirror requires a supported slot title and a source receipt for precisely that slot", async () => {
@@ -383,6 +384,83 @@ test("preview copy plans inherit protected target evidence from the producer and
 	artifacts.delete("preview-registry-target-1");
 	source.previewSlot = "p2";
 	await assert.rejects(plan, /MIRROR_PREVIEW_ARTIFACT_MISSING/);
+});
+
+test("Mirror classifies all three Registry contracts from the pinned producer without treating missing proof as legacy", async () => {
+	const entry = ".github/workflows/prepare-preview-images.yml";
+	const sourcePath = "deploy/ack/preview-source.ts";
+	const sourcePlan = "const plan = { slot, mainSha, sourceSha, branchTipSha };";
+	const scopedPlan =
+		"const plan = { slot, mainSha, sourceSha, branchTipSha, browserDeclarationSha256, previewSlot: admission.previewSlot };";
+	const knownPlan = "        run: node deploy/ack/preview-source.ts plan";
+	function file(path, content) {
+		return {
+			type: "file",
+			path,
+			encoding: "base64",
+			size: Buffer.byteLength(content),
+			sha: createHash("sha1")
+				.update(`blob ${Buffer.byteLength(content)}\0${content}`)
+				.digest("hex"),
+			content: Buffer.from(content).toString("base64"),
+		};
+	}
+	for (const [contract, planSource] of [
+		["shared", sourcePlan],
+		["scoped", scopedPlan],
+		["protected", scopedPlan],
+	]) {
+		const registry =
+			contract === "protected"
+				? [{ ...job("registry_target", 1), id: 198 }]
+				: [];
+		const f = previewFixture([...allJobs(1), ...registry]);
+		const source = f.artifacts.get("preview-source-1");
+		const path = `contents/${entry}?ref=${executorSha}`;
+		f.replies.set(
+			path,
+			file(
+				entry,
+				knownPlan + (registry.length ? "\n  registry_target:\n" : "\n"),
+			),
+		);
+		f.replies.set(
+			`contents/${sourcePath}?ref=${executorSha}`,
+			file(sourcePath, planSource),
+		);
+		const resolve = () =>
+			planForMirrorPublication(String(run.id), "1", f.api, f.download);
+		if (contract === "shared") {
+			assert.equal((await resolve()).previewSlot, undefined);
+			source.previewSlot = "p1";
+			await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
+			continue;
+		}
+		source.previewSlot = "p1";
+		if (contract === "scoped") {
+			assert.equal((await resolve()).historicalScopedPreview, true);
+			delete source.previewSlot;
+			await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
+			continue;
+		}
+		for (const slot of ["p1", "p2"]) {
+			f.replies.get(runPath + "/attempts/1").display_title =
+				"preview-images | " + slot;
+			source.slot = slot;
+			source.previewSlot = slot;
+			await assert.rejects(resolve, /MIRROR_PREVIEW_ARTIFACT_MISSING/);
+			delete source.previewSlot;
+			await assert.rejects(resolve, /MIRROR_PREVIEW_ARTIFACT_MISSING/);
+		}
+		const unreported = allJobs(1);
+		f.replies.set(runPath + "/attempts/1/jobs?per_page=100", [
+			{
+				total_count: unreported.length,
+				jobs: unreported,
+			},
+		]);
+		await assert.rejects(resolve, /MIRROR_PREVIEW_TARGET_INVALID/);
+	}
 });
 
 test("mirror requires the declaration from the plan on each eligible template", async () => {
@@ -1509,7 +1587,10 @@ test("copy requires the slot's authorized physical prefix before invoking crane"
 	}
 });
 
-function runCopyCli(t, { sources, stderr, timeout = false, targetSlot }) {
+function runCopyCli(
+	t,
+	{ sources, stderr, timeout = false, targetSlot, historical = false },
+) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const plan = join(directory, "plan.json");
@@ -1523,6 +1604,9 @@ function runCopyCli(t, { sources, stderr, timeout = false, targetSlot }) {
 		JSON.stringify({
 			schemaVersion: 1,
 			status: "planned",
+			...(historical
+				? { previewSlot: "p1", historicalScopedPreview: true, sourceSha: sha }
+				: {}),
 			...(targetSlot
 				? {
 						previewSlot: targetSlot,
@@ -1618,6 +1702,19 @@ test("copy accepts the exact protected p2 target and publishes a slot-scoped rec
 	assert.equal(saved.schemaVersion, 2);
 	assert.equal(saved.previewSlot, "p2");
 	assert(!JSON.stringify(saved).includes("registry.example"));
+});
+
+test("a verified historical p1 plan can still publish a scoped receipt without target proof", (t) => {
+	const { result, saved } = runCopyCli(t, {
+		sources: ["second.example/agent-infra"],
+		stderr: "",
+		historical: true,
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(saved.status, "passed");
+	assert.equal(saved.previewSlot, "p1");
+	assert.equal(saved.schemaVersion, 2);
+	assert.equal(saved.sourceSha, sha);
 });
 
 test("copy CLI falls back without retrying an OCI DIGEST_INVALID response", (t) => {
