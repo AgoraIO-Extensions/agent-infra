@@ -84,6 +84,8 @@ const secretName = "production-deployer";
 const caFile = "/etc/agent-infra/kube-ca/ca.crt";
 const sha40 = /^[0-9a-f]{40}$/u;
 const keptLogs = 30;
+// deploy.sh publication commands accept only this executor's generic chart.
+const executorChart = fileURLToPath(new URL("./chart", import.meta.url));
 const networkEvidenceFiles = {
 	AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: "evidence.json",
 	AGENT_INFRA_NETWORKPOLICY_ROLLBACK_EVIDENCE_FILE: "rollback-evidence.json",
@@ -609,6 +611,8 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 		throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "the migrated production Helm history lacks the requested revision");
 	if (command === "status" || command === "rollback") {
 		if (command === "rollback") {
+			// Rollback renders nothing, so it gets the chart for its publication check but no release receipt.
+			context.env.AGENT_INFRA_CHART_DIR = executorChart;
 			const revision = history.at(-1)?.revision;
 			if (!revision) throw new DeployError("DEPLOY_HISTORY_UNREADABLE", "cannot bind rollback to the current Helm revision");
 			bindReleasePlan(context, revision, { rollbackTo: context.inputs.revision! });
@@ -703,7 +707,7 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 	const file = join(context.work, "release.json");
 	writeFileSync(file, JSON.stringify(release), { mode: 0o600 });
 	context.env.AGENT_INFRA_RELEASE_FILE = file;
-	context.env.AGENT_INFRA_CHART_DIR = fileURLToPath(new URL("./chart", import.meta.url));
+	context.env.AGENT_INFRA_CHART_DIR = executorChart;
 }
 
 function resolveLogNamespace(context: Context): string {
@@ -1312,6 +1316,9 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env):
 	delete context.env.KUBECONFIG;
 	delete context.env.AGENT_INFRA_KUBECONFIG;
 	delete context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE;
+	// The chart and release receipt come only from this run.
+	delete context.env.AGENT_INFRA_CHART_DIR;
+	delete context.env.AGENT_INFRA_RELEASE_FILE;
 	try {
 		context.inputs = parseInputs(env);
 		receipt.command = context.inputs.command;
