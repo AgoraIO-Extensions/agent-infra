@@ -314,6 +314,7 @@ export interface UpdateAgentConfigurationCommandV4
 		"schemaVersion" | "defaultRelayKey"
 	> {
 	readonly schemaVersion: 4;
+	readonly expectedKeyVersion: number;
 }
 
 export interface AgentConfigurationRelayKeyAttachmentV1 {
