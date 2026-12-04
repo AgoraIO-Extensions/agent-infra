@@ -1091,7 +1091,14 @@ test("the mounted gate requires each retained image's measured profile in the ac
 			reads++;
 			return {
 				...policy,
-				templateModelBindings: [...templates, retainedEntry],
+				templateModelBindings: [
+					...templates,
+					{
+						...retainedEntry,
+						driver: "codex",
+						protocol: "openai-responses-v1",
+					},
+				],
 				profiles,
 				secretRef,
 				bytes: Buffer.from(JSON.stringify(document)),

@@ -3447,7 +3447,11 @@ test("a retained template image publishes its own full-key capacity beside the c
 			...capacity,
 			templateModelBindings: [
 				...f.templates,
-				...capacity.retainedTemplateMeasurements,
+				...capacity.retainedTemplateMeasurements.map((binding) => ({
+					...binding,
+					driver: "codex",
+					protocol: "openai-responses-v1",
+				})),
 			],
 			bytes,
 			profiles: JSON.parse(bytes).profiles,
@@ -5043,7 +5047,9 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 			?.resourceConfigurationHash,
 		workloadResourceConfigurationHashV1(mixedCapacity),
 	);
-	const check = () =>
+	const check = (
+		nativeBinding = { driver: "codex", protocol: "openai-responses-v1" },
+	) =>
 		checkWorkloadCapacity(
 			f.files.capacity,
 			f.files.requests,
@@ -5053,7 +5059,11 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 				...mixedCapacity,
 				templateModelBindings: [
 					{ ...entry, driver: "codex", protocol: "openai-responses-v1" },
-					{ templateId: "codex", imageDigest: retainedDigest },
+					{
+						templateId: "codex",
+						imageDigest: retainedDigest,
+						...nativeBinding,
+					},
 				],
 				bytes: Buffer.from(worker()["capacity.json"], "base64"),
 				profiles: mixedProfiles,
@@ -5061,6 +5071,12 @@ test("product publication binds the Codex SDK receipt to the rendered and live A
 			}),
 		);
 	assert.equal((await check()).retainedImageCount, 1);
+	for (const binding of [
+		{},
+		{ driver: "claude", protocol: "openai-responses-v1" },
+		{ driver: "codex", protocol: "anthropic-messages-v1" },
+	])
+		await assert.rejects(check(binding), /CAPACITY_WORKER_TEMPLATE_DRIFT/u);
 	const beforeDrift = f.mutations.length;
 	await f.save(native.receiptFile, {
 		...native.receipt,

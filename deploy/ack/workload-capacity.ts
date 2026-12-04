@@ -1,4 +1,4 @@
-import { isRetainedNativeCodexBinding, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -296,10 +296,8 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	for (const expected of [...current, ...retained]) {
 		const bindings = actual.templateModelBindings?.filter(entry => entry.templateId === expected.templateId && entry.imageDigest === expected.imageDigest);
 		assert(bindings?.length === 1 && bindings[0].transport === expected.transport, "CAPACITY_WORKER_TEMPLATE_DRIFT");
-		if (expected.transport !== undefined) {
-			const provider = paseoTemplateBinding(expected.templateId, expected.transport);
-			assert(bindings[0].driver === provider.driver && bindings[0].protocol === provider.protocol, "CAPACITY_WORKER_TEMPLATE_DRIFT");
-		}
+		if (expected.transport !== undefined || retained.includes(expected))
+			assert(matchesTemplateDriverProtocol(bindings[0]), "CAPACITY_WORKER_TEMPLATE_DRIFT");
 	}
 	return { ...receipt, retainedImageCount, profilesHash: hash(bytes), mountedInputVerified: true };
 }

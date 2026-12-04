@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
-import { isRetainedNativeCodexBinding, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { targetReference } from "../release/image-mirror.ts";
 import { privateBytes } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
-import { singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
+import { codexAcsPlacementV1, singleAgentSessionComputeV1 } from "./networkpolicy-enforcement.mjs";
 import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -13,7 +13,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_ATTESTATION_ENV, CODEX_SESSION_EXECUTOR_BINDING_ENV, codexSessionExecutorAttestationV1, createCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import { acsPodMetadataV1, observedComputeInstanceIdV1, validateSessionRuntimePlacementV1, withoutAcsStorageDefaultV1, workloadResourceConfigurationHashV1, validateCodexSessionExecutorResourcePolicyV1, validateWorkloadControlResourcesV1, sessionSandboxResourceCostsV1, resourceQuantityEqualsV1, workloadResourcesEqualV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { readSingleAgentTemplateValidationInput, templatePreflightValidationReceipt } from "./template-validation.mjs";
@@ -287,13 +287,15 @@ export function assertAcsTemplatePreflightJob(job, sessionCompute) {
 
 /** Select the deployment-owned tuple before checking cached or measured capacity. */
 export function selectDeployedTemplatePreflightPolicy({ templateId, imageDigest, compute, releaseBinding, workerBindings, policy }) {
+	assert(Array.isArray(workerBindings), "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	const bindingFor = (digest) => {
 		const matches = workerBindings.filter((binding) =>
 			binding.templateId === templateId && binding.imageDigest === digest);
-		assert(matches.length === 1, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+		assert(matches.length === 1 && matchesTemplateDriverProtocol(matches[0]), "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 		return matches[0];
 	};
-	assert(releaseBinding?.templateId === templateId && digestPattern.test(releaseBinding.imageDigest),
+	assert(releaseBinding?.templateId === templateId && digestPattern.test(releaseBinding.imageDigest) &&
+		matchesTemplateDriverProtocol(releaseBinding),
 		"PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	const current = bindingFor(releaseBinding.imageDigest);
 	assert(current.transport === releaseBinding.transport &&
@@ -325,7 +327,7 @@ export function selectDeployedTemplatePreflightPolicy({ templateId, imageDigest,
 /** Build and validate the job with exactly the resource tuple used for capacity lookup. */
 export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBinding, workerBindings }) {
 	assert(job.transport === undefined && job.companionCpuLimitPercent === undefined &&
-		job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+		job.retainedNativeEci === undefined && matchesTemplateDriverProtocol(job), "PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	const { fields, resourceConfigurationHash } = selectDeployedTemplatePreflightPolicy({
 		templateId: job.templateId, imageDigest: job.imageDigest, compute, releaseBinding, workerBindings,
 		policy: { ...job, resources: controlResources(job) },
@@ -334,6 +336,109 @@ export function prepareDeployedTemplatePreflightJob({ job, compute, releaseBindi
 	const selected = { ...base, ...fields };
 	if (compute && !fields.retainedNativeEci) assertAcsTemplatePreflightJob(selected, compute.session);
 	return { job: validateTemplatePreflightJob(selected), resourceConfigurationHash };
+}
+
+/**
+ * Execute a job from the release operator's protected API/Worker inputs. The
+ * standalone CLI obtains its own deployment bindings before entering here.
+ */
+export async function runDeployedTemplatePreflightJob(input) {
+	const { job } = prepareDeployedTemplatePreflightJob(input);
+	await runTemplatePreflight(job, false);
+	return templatePreflightPassed(job);
+}
+
+function templatePreflightPassed(job) {
+	return { schemaVersion: 1, kind: "ack-template-preflight", templateId: job.templateId, status: "passed" };
+}
+
+function readMountedPreflightInput(job, component, project) {
+	const name = `platform-${component}`;
+	const kubectl = (...args) => JSON.parse(run([
+		"--kubeconfig", job.kubeconfig, "-n", job.namespace, ...args, "--request-timeout=15s",
+	], undefined, 20_000));
+	const deployment = kubectl("get", "deployment", `agent-infra-${component}`, "-o", "json");
+	const count = deployment.spec?.replicas ?? 1;
+	const ready = deployment.status;
+	assert(deployment.metadata?.uid && !deployment.metadata.deletionTimestamp &&
+		Number.isSafeInteger(count) && count > 0 && count <= 10 &&
+		ready?.observedGeneration === deployment.metadata.generation &&
+		ready.replicas === count && ready.updatedReplicas === count && ready.readyReplicas === count,
+		"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+	const { items } = kubectl("get", "pods", "-l",
+		`app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=${name}`, "-o", "json");
+	const pods = items.filter(pod => !pod.metadata.deletionTimestamp);
+	assert(pods.length === count, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+
+	const inputs = pods.map(pod => {
+		const owner = pod.metadata.ownerReferences?.find(ref => ref.kind === "ReplicaSet" && ref.controller);
+		const container = pod.spec?.containers?.find(candidate => candidate.name === name);
+		const ready = pod.status?.containerStatuses?.find(candidate => candidate.name === name);
+		assert(pod.metadata.uid && pod.metadata.namespace === job.namespace && owner?.uid && ready?.ready === true &&
+			!container?.envFrom?.length, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const replica = kubectl("get", "replicaset", owner.name, "-o", "json");
+		assert(replica.metadata?.uid === owner.uid && replica.metadata.ownerReferences?.some(ref =>
+			ref.kind === "Deployment" && ref.controller && ref.uid === deployment.metadata.uid),
+			"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const variable = component === "api" ? "PLATFORM_API_CONFIGURATION_MODULE" : "PLATFORM_WORKER_DEPLOYMENT_MODULE";
+		const env = container?.env?.filter(entry => entry.name === variable);
+		assert(env?.length === 1 && typeof env[0].value === "string" && env[0].value.startsWith("file:///") &&
+			!env[0].valueFrom, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const url = component === "api" ? env[0].value : new URL("./configuration.mjs", env[0].value).href;
+		const path = fileURLToPath(url);
+		assert(container.volumeMounts?.some(mount => mount.readOnly &&
+			((mount.mountPath === path && mount.subPath === "configuration.mjs") ||
+				(!mount.subPath && path === `${mount.mountPath}/configuration.mjs`)) &&
+			pod.spec.volumes?.some(volume => volume.name === mount.name && volume.secret?.secretName)),
+			"PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		const result = kubectl("exec", pod.metadata.name, "-c", name, "--",
+			"node", "--input-type=module", "-e", `const { ${project.exportName}: input } = await import(${JSON.stringify(url)});
+			console.log(JSON.stringify(${project.expression})); process.exit(0);`);
+		const current = kubectl("get", "pod", pod.metadata.name, "-o", "json");
+		assert(current.metadata.uid === pod.metadata.uid && !current.metadata.deletionTimestamp &&
+			current.metadata.resourceVersion === pod.metadata.resourceVersion, "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+		return component === "api" ? result : {
+			...result, compute: codexAcsPlacementV1({ metadata: pod.metadata, spec: { template: { spec: pod.spec } } }, job.namespace),
+		};
+	});
+	if (component === "worker")
+		assert.deepEqual(inputs[0].compute, codexAcsPlacementV1(deployment, job.namespace), "PREFLIGHT_ACS_JOB_INVALID");
+	for (const input of inputs) assert.deepEqual(input, inputs[0], "PREFLIGHT_DEPLOYED_BINDINGS_UNAVAILABLE");
+	return inputs[0];
+}
+
+async function runRetainedNativePreflight(job) {
+	assert(job.templateId === "codex" && job.transport === undefined && job.sessionRuntimePlacement === undefined &&
+		job.validationContext, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	const args = ["--kubeconfig", job.kubeconfig, "-n", job.namespace];
+	assertTemplatePreflightTarget(job,
+		JSON.parse(run([...args, "get", "namespace", "kube-system", "-o", "json"], undefined, 20_000)),
+		JSON.parse(run([...args, "get", "namespace", job.namespace, "-o", "json"], undefined, 20_000)));
+	const api = readMountedPreflightInput(job, "api", {
+		exportName: "apiInput",
+		expression: 'input.templates.filter(entry => entry.templateId === "codex").map(({ imageDigest, modelBinding, validationContext }) => ({ imageDigest, modelBinding, validationContext }))',
+	});
+	assert(api.length === 1 && api[0].imageDigest === api[0].modelBinding?.imageDigest &&
+		api[0].validationContext, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	assert.deepEqual(api[0].validationContext, job.validationContext, "PREFLIGHT_TARGET_INVALID");
+	const { compute, workerBindings, policy } = readMountedPreflightInput(job, "worker", {
+		exportName: "workloadInput",
+		expression: `{
+			workerBindings: input.templateModelBindings.filter(binding => binding.templateId === "codex"),
+			policy: { resourceProfileRef: input.policy.resourceProfileRef, resources: input.policy.resources,
+				codexSessionExecutor: input.policy.codexSessionExecutor, workspaceSnapshotEgress: input.policy.workspaceSnapshotEgress,
+				sessionRuntimePlacement: JSON.parse(process.env.AGENT_INFRA_SESSION_RUNTIME_PLACEMENT ?? "null") ?? undefined }
+		}`,
+	});
+	const deployment = { compute, releaseBinding: api[0].modelBinding, workerBindings };
+	const selected = selectDeployedTemplatePreflightPolicy({ ...deployment, templateId: job.templateId, imageDigest: job.imageDigest, policy });
+	assert(selected.fields.retainedNativeEci === true, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	const prepared = prepareDeployedTemplatePreflightJob({
+		...deployment, job: { ...job, sessionRuntimePlacement: policy.sessionRuntimePlacement },
+	});
+	assert.equal(prepared.resourceConfigurationHash, selected.resourceConfigurationHash, "PREFLIGHT_RESOURCE_POLICY_DRIFT");
+	await runTemplatePreflight(prepared.job, false);
+	return templatePreflightPassed(prepared.job);
 }
 
 /** An inherited job observes an approved ordinary node without pinning the Pod to it. */
@@ -1027,10 +1132,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	const path = process.argv[2];
 	if (!path) throw new Error("JOB_REQUIRED");
 	const scope = process.argv[3];
-	assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial"), "PREFLIGHT_TRIAL_JOB_INVALID");
+	assert(process.argv.length <= 4 && (scope === undefined || scope === "--codex-trial" || scope === "--retained-native-eci"), "PREFLIGHT_TRIAL_JOB_INVALID");
 	const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
-	await runTemplatePreflight(job, scope === "--codex-trial");
-	process.stdout.write(JSON.stringify({ schemaVersion: 1, kind: "ack-template-preflight", templateId: job.templateId, status: "passed" }) + "\n");
+	assert(job.retainedNativeEci === undefined, "PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	let result;
+	if (scope === "--retained-native-eci") result = await runRetainedNativePreflight(job);
+	else {
+		await runTemplatePreflight(job, scope === "--codex-trial");
+		result = templatePreflightPassed(job);
+	}
+	process.stdout.write(JSON.stringify(result) + "\n");
 } catch (error) {
 	process.stderr.write(`${error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "ACK_TEMPLATE_PREFLIGHT_FAILED"}\n`);
 	process.exitCode = 1;

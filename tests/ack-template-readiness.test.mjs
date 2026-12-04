@@ -3356,9 +3356,14 @@ test("retained native Codex capacity binds its original ECI instance and rejects
 test("deployed preflight constructs ACS SDK and original ECI Native jobs from trusted bindings", () => {
 	const imageReference = (digest) =>
 		`ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@${digest}`;
-	const native = { templateId: "codex", imageDigest: baseJob.imageDigest };
-	const sdk = {
+	const native = {
 		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		imageDigest: baseJob.imageDigest,
+	};
+	const sdk = {
+		...native,
 		imageDigest: `sha256:${"d".repeat(64)}`,
 		transport: "paseo-sdk-pod",
 	};
@@ -3390,6 +3395,23 @@ test("deployed preflight constructs ACS SDK and original ECI Native jobs from tr
 		});
 	};
 	const mixed = { agent: "eci", session: "acs" };
+	for (const change of [
+		{ driver: "claude" },
+		{ protocol: "anthropic-messages-v1" },
+		{ driver: undefined },
+	]) {
+		assert.throws(
+			() =>
+				make(mixed, native, {
+					workerBindings: [sdk, { ...native, ...change }],
+				}),
+			/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+		);
+		assert.throws(
+			() => make(mixed, sdk, { releaseBinding: { ...sdk, ...change } }),
+			/PREFLIGHT_TEMPLATE_BINDING_INVALID/,
+		);
+	}
 	const selectedSdk = make(mixed, sdk);
 	const selectedNative = make(mixed, native);
 	const cachedNative = preflight.selectDeployedTemplatePreflightPolicy({
@@ -3475,6 +3497,8 @@ test("deployed preflight constructs ACS SDK and original ECI Native jobs from tr
 	const claude = {
 		...native,
 		templateId: "claude",
+		driver: "claude",
+		protocol: "anthropic-messages-v1",
 		transport: "paseo-sdk-pod",
 	};
 	assert.throws(
@@ -3499,4 +3523,188 @@ test("deployed preflight constructs ACS SDK and original ECI Native jobs from tr
 			make(mixed, sdk, { releaseBinding: { ...sdk, transport: undefined } }),
 		/PREFLIGHT_TEMPLATE_TRANSPORT_MISMATCH/,
 	);
+});
+
+test("standalone preflight refuses a job that claims retained Native identity by itself", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "ack-retained-cli-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const path = join(dir, "job.json");
+	const job = {
+		...executorJob,
+		namespace: baseJob.namespace,
+		outputDirectory: join(dir, "must-stay-absent"),
+		codexSessionExecutor: undefined,
+		retainedNativeEci: true,
+		validationContext: {
+			sourceCommit: baseJob.sourceCommit,
+			clusterUid: "cluster-a",
+			namespace: baseJob.namespace,
+			namespaceUid: "namespace-a",
+			installationId: "installation-a",
+		},
+	};
+	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
+	const result = spawnSync(process.execPath, [script, path], {
+		encoding: "utf8",
+		env: { ...process.env, PATH: dir },
+	});
+	assert.equal(result.status, 1);
+	assert.equal(result.stderr, "PREFLIGHT_TEMPLATE_BINDING_INVALID\n");
+	assert.deepEqual(await readdir(dir), ["job.json"]);
+});
+
+test("standalone retained preflight binds the installed API release and Worker template before measuring", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "ack-retained-installed-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const placement = { compute: "acs", architecture: "amd64" };
+	const target = {
+		sourceCommit: baseJob.sourceCommit,
+		clusterUid: "cluster-a",
+		namespace: baseJob.namespace,
+		namespaceUid: "namespace-a",
+		installationId: "installation-a",
+	};
+	const native = {
+		templateId: "codex",
+		driver: "codex",
+		protocol: "openai-responses-v1",
+		imageDigest: baseJob.imageDigest,
+	};
+	const sdk = {
+		...native,
+		imageDigest: `sha256:${"d".repeat(64)}`,
+		transport: "paseo-sdk-pod",
+	};
+	const path = join(dir, "job.json");
+	const grantPrivateKeyFile = join(dir, "wrong-key-permissions");
+	const outputDirectory = join(dir, "output");
+	const job = {
+		...executorJob,
+		codexSessionExecutor: undefined,
+		validationContext: target,
+		outputDirectory,
+		grantPrivateKeyFile,
+	};
+	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
+	await writeFile(grantPrivateKeyFile, "synthetic", { mode: 0o644 });
+	const pods = Object.fromEntries(
+		["api", "worker"].map((component) => {
+			const api = component === "api";
+			const mounts = [
+				{
+					name: "config",
+					mountPath: "/app/dist/configuration.mjs",
+					subPath: "configuration.mjs",
+					readOnly: true,
+				},
+			];
+			const name = `platform-${component}`;
+			const env = api
+				? [
+						{
+							name: "PLATFORM_API_CONFIGURATION_MODULE",
+							value: "file:///app/dist/configuration.mjs",
+						},
+					]
+				: [
+						{
+							name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+							value: "file:///app/dist/deployment.mjs",
+						},
+						{
+							name: "AGENT_INFRA_AGENT_WORKLOAD_PLACEMENT",
+							value: JSON.stringify({
+								architecture: "amd64",
+								legacyUnplaced: "retain-until-lifecycle",
+							}),
+						},
+						{
+							name: "AGENT_INFRA_SESSION_RUNTIME_PLACEMENT",
+							value: JSON.stringify(placement),
+						},
+					];
+			return [
+				component,
+				{
+					metadata: {
+						name,
+						uid: name,
+						namespace: job.namespace,
+						resourceVersion: "1",
+						ownerReferences: [
+							{ kind: "ReplicaSet", controller: true, name, uid: `${name}-rs` },
+						],
+					},
+					status: { containerStatuses: [{ name, ready: true }] },
+					spec: {
+						containers: [{ name, env, volumeMounts: mounts }],
+						volumes: [{ name: "config", secret: { secretName: name } }],
+					},
+				},
+			];
+		}),
+	);
+	await writeFile(
+		join(dir, "kubectl"),
+		`#!${process.execPath}
+const state = JSON.parse(process.env.MOCK_INPUTS);
+const [operation, kind, name] = process.argv.slice(6);
+const component = (operation === "exec" ? kind : name ?? kind).endsWith("worker") ? "worker" : "api";
+const pod = state.pods[component];
+let value;
+if (operation === "exec") value = component === "api" ? state.api : state.worker;
+else if (operation === "get") {
+	if (kind === "namespace") value = { metadata: name === "kube-system" ? { uid: state.target.clusterUid } : {
+		name, uid: state.target.namespaceUid, labels: { "agent-infra.agora.io/bootstrap-id": state.target.installationId },
+	} };
+	else if (kind === "deployment") value = { metadata: { uid: component, generation: 1 }, status: {
+		observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1,
+	}, spec: { template: { spec: pod.spec } } };
+	else if (kind === "pods") value = { items: [state.pods[process.argv[9].endsWith("worker") ? "worker" : "api"]] };
+	else if (kind === "replicaset") value = { metadata: { uid: pod.metadata.uid + "-rs",
+		ownerReferences: [{ kind: "Deployment", controller: true, uid: component }] } };
+	else if (kind === "pod") value = pod;
+}
+if (!value) process.exit(91);
+console.log(JSON.stringify(value));`,
+		{ mode: 0o700 },
+	);
+
+	const run = (release, workerBindings) =>
+		spawnSync(process.execPath, [script, path, "--retained-native-eci"], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: dir,
+				MOCK_INPUTS: JSON.stringify({
+					target,
+					pods,
+					api: [
+						{
+							imageDigest: release.imageDigest,
+							modelBinding: release,
+							validationContext: target,
+						},
+					],
+					worker: {
+						workerBindings,
+						policy: { ...job, sessionRuntimePlacement: placement },
+					},
+				}),
+			},
+		});
+	for (const [release, bindings, expected] of [
+		[sdk, [sdk], "PREFLIGHT_TEMPLATE_BINDING_INVALID"],
+		[
+			sdk,
+			[sdk, { ...native, driver: "claude" }],
+			"PREFLIGHT_TEMPLATE_BINDING_INVALID",
+		],
+		[native, [sdk, native], "PREFLIGHT_ACS_JOB_INVALID"],
+		[sdk, [sdk, native], "GRANT_KEY_FILE_INVALID"],
+	]) {
+		const result = run(release, bindings);
+		assert.equal(result.status, 1);
+		assert.equal(result.stderr, `${expected}\n`);
+	}
 });
