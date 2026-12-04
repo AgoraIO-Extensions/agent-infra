@@ -55,6 +55,10 @@ const findReasoningTag = new RegExp(
 	`<(/?)(?:${reasoningTagAlternatives.join("|")})>`,
 	"giu",
 );
+const reasoningTagWithAttributes = new RegExp(
+	`<(/?)(?:${reasoningTagAlternatives.join("|")})(?:\\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>`,
+	"giu",
+);
 const orphanClosingTag = new RegExp(
 	`(?:${closingPattern})[ \\t\\n\\r]*`,
 	"giu",
@@ -63,18 +67,18 @@ const orphanClosingTag = new RegExp(
 type ReasoningRange = { start: number; end: number };
 const boundary = "(?![\\p{L}\\p{N}_])";
 const lineReasoningOpening = `(?:^|\\n)[ \\t]*<(?:${reasoningTag})${boundary}[^>]*>`;
-const findLineReasoningOpening = new RegExp(lineReasoningOpening, "giu");
+const lineTagBoundary = /(?:^|\n)[ \t]*(?=<)/gu;
 
 type ReasoningOpening = { start: number; end?: number; firstClose?: number };
 
-function reasoningRanges(
+function reasoningOpenings(
 	text: string,
-	hideUnclosed: boolean,
-): ReasoningRange[] {
+	matcher = findReasoningTag,
+): ReasoningOpening[] {
 	const openings: ReasoningOpening[] = [];
 	const pending = new Map<number, number[]>();
 	const firstCloseByName = new Map<number, number>();
-	for (const tag of Array.from(text.matchAll(findReasoningTag)).reverse()) {
+	for (const tag of Array.from(text.matchAll(matcher)).reverse()) {
 		// The matched alternative is the same even for Unicode-equivalent spellings.
 		const nameIndex = tag.findIndex(
 			(value, index) => index >= 2 && value !== undefined,
@@ -88,41 +92,29 @@ function reasoningRanges(
 		} else {
 			openings.push({
 				start: tag.index,
-				end: closers.pop(),
+				end: tag[0].endsWith("/>") ? tag.index + tag[0].length : closers.pop(),
 				firstClose: firstCloseByName.get(nameIndex),
 			});
 		}
 	}
 
+	return openings.reverse();
+}
+
+function reasoningRanges(
+	openings: readonly ReasoningOpening[],
+	textLength: number,
+	hideUnclosed: boolean,
+): ReasoningRange[] {
 	const ranges: ReasoningRange[] = [];
-	const completedStarts = new Set<number>();
-	for (const opening of openings.reverse()) {
+	for (const opening of openings) {
 		// A final with only an inner close still hides the prefix the legacy rule removed.
-		const end =
-			opening.end ?? (hideUnclosed ? text.length : opening.firstClose);
+		const end = opening.end ?? (hideUnclosed ? textLength : opening.firstClose);
 		if (end === undefined) continue;
-		completedStarts.add(opening.start);
 		const previous = ranges.at(-1);
 		if (previous && previous.end >= opening.start)
 			previous.end = Math.max(previous.end, end);
 		else ranges.push({ start: opening.start, end });
-	}
-
-	if (!hideUnclosed && ranges.length > 0) {
-		// A removed block can cover the start of an unfinished, crossing line block.
-		let nextRange = 0;
-		for (const opening of text.matchAll(findLineReasoningOpening)) {
-			const start = opening.index + opening[0].indexOf("<");
-			if (completedStarts.has(start)) continue;
-			while ((ranges[nextRange]?.end ?? Number.POSITIVE_INFINITY) <= start)
-				nextRange++;
-			const range = ranges[nextRange];
-			if (range && range.start <= start) {
-				range.end = text.length;
-				ranges.length = nextRange + 1;
-				break;
-			}
-		}
 	}
 	return ranges;
 }
@@ -130,7 +122,7 @@ function reasoningRanges(
 /** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 	const text = deltas.join("");
-	const ranges = reasoningRanges(text, true);
+	const ranges = reasoningRanges(reasoningOpenings(text), text.length, true);
 	let visible = "";
 	let cursor = 0;
 	let deltaEnd = 0;
@@ -173,7 +165,7 @@ const toolNames = [
 ];
 const namespace = "(?:[\\p{L}\\p{N}_.-]+:)?";
 const toolTag = `${namespace}(?:${toolNames.join("|")})`;
-const finalPatterns = [
+const completedToolPatterns = [
 	...toolNames.map(
 		(name) =>
 			new RegExp(
@@ -182,6 +174,8 @@ const finalPatterns = [
 			),
 	),
 	/(?<![^\n\r.!?:])[ \t]*<function\b[^>]*\bname\s*=[^>]*>.*?<\/function>/gisu,
+];
+const finalPatterns = [
 	new RegExp(`${lineReasoningOpening}.*$`, "gisu"),
 	new RegExp(`</?(?:${reasoningTag})>\\s*`, "giu"),
 	new RegExp(
@@ -196,15 +190,95 @@ const finalPatterns = [
 	),
 ];
 
-/** Hide matched reasoning ranges, then retain Hermes' remaining final-response rules. */
+// Store the offsets of unfinished original line openings covered by removed reasoning.
+function coveredLineBoundaries(
+	text: string,
+	openings: readonly ReasoningOpening[],
+	ranges: readonly ReasoningRange[],
+): number[] {
+	if (ranges.length === 0) return [];
+	const resolved = new Set(
+		openings
+			.filter((opening) => opening.firstClose !== undefined)
+			.map((opening) => opening.start),
+	);
+	const unfinished = new Set(
+		reasoningOpenings(text, reasoningTagWithAttributes)
+			.filter(
+				(opening) => opening.end === undefined && !resolved.has(opening.start),
+			)
+			.map((opening) => opening.start),
+	);
+
+	const boundaries: number[] = [];
+	let nextRange = 0;
+	let removed = 0;
+	for (const linePrefix of text.matchAll(lineTagBoundary)) {
+		const start = linePrefix.index + linePrefix[0].length;
+		if (!unfinished.has(start)) continue;
+		let range = ranges[nextRange];
+		while (range && range.end <= start) {
+			removed += range.end - range.start;
+			range = ranges[++nextRange];
+		}
+		if (!range) break;
+		if (range.start <= start) {
+			const offset = range.start - removed;
+			if (boundaries.at(-1) !== offset) boundaries.push(offset);
+		}
+	}
+	return boundaries;
+}
+
+function stripCompletedTools(
+	initialText: string,
+	initialBoundaries: readonly number[],
+): { text: string; boundaries: readonly number[] } {
+	let text = initialText;
+	let boundaries = initialBoundaries;
+	for (const pattern of completedToolPatterns) {
+		if (boundaries.length === 0) {
+			text = text.replace(pattern, "");
+			continue;
+		}
+		let cursor = 0;
+		let nextBoundary = 0;
+		let removed = 0;
+		let visible = "";
+		const carried: number[] = [];
+		for (const match of text.matchAll(pattern)) {
+			const end = match.index + match[0].length;
+			visible += text.slice(cursor, match.index);
+			let offset = boundaries[nextBoundary];
+			while (offset !== undefined && offset < end) {
+				if (offset <= match.index) carried.push(offset - removed);
+				offset = boundaries[++nextBoundary];
+			}
+			removed += match[0].length;
+			cursor = end;
+		}
+		for (const offset of boundaries.slice(nextBoundary))
+			carried.push(offset - removed);
+		text = visible + text.slice(cursor);
+		boundaries = carried;
+	}
+	return { text, boundaries };
+}
+
+/** Hide matched reasoning and keep the remaining Hermes completion stages in order. */
 export function cleanWecomFinalAnswer(text: string): string {
+	const openings = reasoningOpenings(text);
+	const ranges = reasoningRanges(openings, text.length, false);
+	const boundaries = coveredLineBoundaries(text, openings, ranges);
 	let visible = "";
 	let cursor = 0;
-	for (const range of reasoningRanges(text, false)) {
+	for (const range of ranges) {
 		visible += text.slice(cursor, range.start);
 		cursor = range.end;
 	}
 	visible += text.slice(cursor);
+	const cleaned = stripCompletedTools(visible, boundaries);
+	visible = cleaned.text.slice(0, cleaned.boundaries[0]);
 	for (const pattern of finalPatterns) visible = visible.replace(pattern, "");
 	return visible.trim();
 }

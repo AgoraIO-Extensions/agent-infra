@@ -712,6 +712,18 @@ it.each([
 	],
 	[["前文<think>外层样本<think>内层样本", "</think>仍待闭合"], "前文仍待闭合"],
 	[["前文<think>外层\n<thought>内层", "</think>相交样本丙"], "前文"],
+	[
+		[
+			"前文<tool_call>工具样本<think>外层\n<thought>内层",
+			"</think></tool_call>后文",
+		],
+		"前文后文",
+	],
+	[
+		['前文<think>外层\n<thought type="sample">内层</thought>', "</think>后文"],
+		"前文后文",
+	],
+	[["前文<think>外层\n<thought/>内层", "</think>后文"], "前文后文"],
 	[["前文<reaſoning>合成样本</reasoning>后文"], "前文后文"],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
@@ -732,6 +744,104 @@ it.each([
 	"sends the cleaned authoritative answer for a native stream",
 	async (textDeltas, expected) => {
 		const { f, input } = await sentFor({ textDeltas, nativeStream: true });
+		expect(input?.text).toBe(expected);
+		expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
+	},
+);
+
+const crossingReasoning = "<think>外层\n<thought>内层</think>";
+
+it.each([
+	...[
+		"tool_call",
+		"tool_calls",
+		"tool_result",
+		"function_call",
+		"function_calls",
+		"toolcall",
+	].map((tag) => [
+		`completed ${tag}`,
+		`前文<ns:${tag} role="sample">工具样本${crossingReasoning}</ns:${tag}>后文`,
+		"前文后文",
+	]),
+	[
+		"completed named function",
+		`前文. <function name="sample">工具样本${crossingReasoning}</function>后文`,
+		"前文.后文",
+	],
+	[
+		"attributed inner pair",
+		'前文<think>外层\n<thought type="sample">内层</thought></think>后文',
+		"前文后文",
+	],
+	[
+		"attributed inner pair with a quoted angle",
+		'前文<think>外层\n<thought type="a>b">内层</thought></think>后文',
+		"前文后文",
+	],
+	[
+		"a quoted attribute containing a line that looks like a tag",
+		'前文<think>外层\n<thought type="a>b\n<thought>">内层</thought></think>后文',
+		"前文后文",
+	],
+	[
+		"self-closing inner marker",
+		"前文<think>外层\n<thought/>内层</think>后文",
+		"前文后文",
+	],
+	[
+		"attributed unclosed line marker",
+		'前文<think>外层\n<thought type="sample">内层</think>隐藏尾段',
+		"前文",
+	],
+	[
+		"visible unclosed reasoning line",
+		"前文<think>隐藏</think>后文\n<thought>隐藏尾段",
+		"前文后文",
+	],
+	[
+		"orphan reasoning tags",
+		"前文<think>隐藏</think> 请使用 <thought> 标签</reasoning> 后文",
+		"前文 请使用 标签后文",
+	],
+	["orphan tool close", "前文<think>隐藏</think></tool_call> 后文", "前文后文"],
+	[
+		"unclosed tool block",
+		"前文<think>隐藏</think>后文\n<tool_calls>工具样本",
+		"前文后文",
+	],
+	[
+		"tool argument opener",
+		"前文<think>隐藏</think>\nprocess_manage<arg_key>工具样本\n后文",
+		"前文\n后文",
+	],
+	[
+		"tool argument closer",
+		"前文<think>隐藏</think>\n工具样本</arg_value>\n后文",
+		"前文\n后文",
+	],
+	[
+		"unmasked crossing after completed tool",
+		`前文<tool_call>工具样本</tool_call>${crossingReasoning}隐藏尾段`,
+		"前文",
+	],
+	[
+		"a covered boundary followed by a tool",
+		`前文${crossingReasoning}<tool_call>工具样本</tool_call>隐藏尾段`,
+		"前文",
+	],
+	[
+		"a tool-covered boundary followed by an unclosed boundary",
+		`前文<tool_call>${crossingReasoning}</tool_call>中段${crossingReasoning}隐藏尾段`,
+		"前文中段",
+	],
+] as const)(
+	"preserves completion cleaning with %s and reasoning ranges",
+	async (_name, text, expected) => {
+		const { f, input } = await sentFor({
+			textDeltas: [text],
+			nativeStream: true,
+		});
 		expect(input?.text).toBe(expected);
 		expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "sent");
 	},
