@@ -380,6 +380,50 @@ test("each finding is delivered once per state to sessions and to the human", ()
 		);
 	}));
 
+test("a PR whose mergeability is still being computed is not sent again", () =>
+	withDir((dir) => {
+		const messages = [];
+		const notify = (message) => {
+			messages.push(message);
+			return true;
+		};
+		const round = (mergeable) => {
+			const outcome = evaluate(
+				{
+					viewer: "owner",
+					owners: { 103: { session: IDLE } },
+					sessions: new Map([
+						[
+							IDLE,
+							{ archived: false, mtimeMs: now.getTime() - 30 * 3_600_000 },
+						],
+					]),
+					github: {},
+					disk: { freeBytes: 100 * 1024 ** 3 },
+					pulls: [pull(8, { mergeable, body: "Refs #103" })],
+				},
+				now,
+			);
+			return deliver(outcome, { dir, now, notify });
+		};
+		const first = round("CONFLICTING");
+		assert.deepEqual(first.human, ["pr-8"]);
+		assert.deepEqual(
+			first.notices.map((item) => item.key),
+			["pr-8"],
+		);
+		const pending = round("UNKNOWN");
+		assert.deepEqual(pending.human, []);
+		assert.deepEqual(pending.notices, []);
+		const again = round("CONFLICTING");
+		assert.deepEqual(again.human, []);
+		assert.deepEqual(again.notices, []);
+		assert.equal(messages.length, 1);
+		assert.deepEqual(round("MERGEABLE").human, []);
+		assert.deepEqual(round("CONFLICTING").human, ["pr-8"]);
+		assert.equal(messages.length, 2);
+	}));
+
 test("prompt submit and stop hooks inject unread notices once", async () =>
 	withDir(async (dir) => {
 		const cwd = process.cwd();
@@ -449,10 +493,45 @@ test("Codex sessions are found by rollout file, and idle or archived ones are to
 		utimesSync(active, now, now);
 		const old = new Date(now.getTime() - 30 * 3_600_000);
 		utimesSync(idle, old, old);
+		// A continued thread keeps its first file and writes later segments as
+		// `<thread>_<segment>.jsonl`; older segments may be compressed.
+		const CONTINUED = "55555555-5555-4555-8555-555555555555";
+		const SEGMENT = "66666666-6666-4666-8666-666666666666";
+		const first = join(day, `rollout-2026-11-20T01-00-00-${CONTINUED}.jsonl`);
+		const zst = join(
+			day,
+			`rollout-2026-11-21T01-00-00-${CONTINUED}_${SEGMENT}.jsonl.zst`,
+		);
+		const latest = join(
+			day,
+			`rollout-2026-11-22T01-00-00-${CONTINUED}_${SEGMENT}.jsonl`,
+		);
+		for (const path of [first, zst, latest]) writeFileSync(path, "{}\n");
+		utimesSync(first, old, old);
+		utimesSync(zst, old, old);
+		utimesSync(latest, now, now);
+		const COMPRESSED = "77777777-7777-4777-8777-777777777777";
+		const packed = join(
+			day,
+			`rollout-2026-11-23T01-00-00-${COMPRESSED}.jsonl.zst`,
+		);
+		writeFileSync(packed, "{}\n");
+		utimesSync(packed, old, old);
+		writeFileSync(
+			join(
+				home,
+				"archived_sessions",
+				`rollout-2026-11-19T01-00-00-${CONTINUED}.jsonl`,
+			),
+			"{}\n",
+		);
 		const sessions = codexSessions(home);
 		assert.equal(sessionStatus(ACTIVE, sessions, now), "active");
 		assert.equal(sessionStatus(IDLE, sessions, now), "idle");
 		assert.equal(sessionStatus(ARCHIVED, sessions, now), "gone");
+		assert.equal(sessionStatus(CONTINUED, sessions, now), "active");
+		assert.equal(sessionStatus(SEGMENT, sessions, now), "gone");
+		assert.equal(sessionStatus(COMPRESSED, sessions, now), "idle");
 		assert.equal(
 			sessionStatus("44444444-4444-4444-8444-444444444444", sessions, now),
 			"gone",
