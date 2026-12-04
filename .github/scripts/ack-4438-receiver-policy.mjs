@@ -13,7 +13,7 @@ export function validReceiverWorkflow(workflow, bootstrap) {
     "run-name": "${{ github.event_name }} | ack-4438-receivers | ${{ inputs.operation }}",
     on: { workflow_dispatch: { inputs: {
       operation: { description: "Fixed receiver operation", required: true, type: "choice", options: ["status", "restore", "cleanup"], default: "status" },
-      "original-run-id": { description: "Original receiver restore run for resuming or cleaning up", type: "string", required: false },
+      "original-run-id": { description: "Original restore run for status correlation, resume or cleanup", type: "string", required: false },
       "original-attempt": { description: "Attempt that produced the original restore receipt", type: "string", required: false },
     } } },
     permissions: {},

@@ -1,0 +1,338 @@
+import {
+	type Declaration,
+	type Descriptor,
+	digest,
+	image,
+	resourceId,
+} from "./objects.ts";
+
+export type Operation = "restore" | "status" | "cleanup";
+export type Run = { runId: string; attempt: string };
+export type Source = { sha: string; tree: string };
+export type Version = { uid: string; resourceVersion: string };
+export type LiveObject = Omit<Declaration, "metadata"> & {
+	metadata: Declaration["metadata"] &
+		Version & { deletionTimestamp?: string; generation?: number };
+	status?: Record<string, unknown>;
+};
+type Boundary = {
+	namespaceUid: string;
+	installationDigest: string;
+	sharedRouteDigest: string;
+};
+type Observation = Descriptor &
+	Version & {
+		ready: boolean | null;
+		terminating: boolean;
+		stateDigest: string;
+	};
+type ResourceReceipt = Descriptor & {
+	created: Version & Run & { source: Source; stateDigest: string };
+	observed?: Observation | null;
+};
+export type RestoreReceipt = {
+	schemaVersion: 1;
+	operation: Operation;
+	run: Run;
+	source: Source;
+	namespaceUid: string;
+	installationDigest: string;
+	declarationDigest: string;
+	codeDigest: string;
+	runtimeImage: string;
+	originalRun?: Run;
+	plan: (Descriptor & { live: Observation | null })[];
+	resources: ResourceReceipt[];
+	observations: (Descriptor & { live: Observation | null })[];
+	sharedRouteDigest?: string;
+	complete: boolean;
+};
+
+type Input = {
+	operation: Operation;
+	run: Run;
+	source: Source;
+	namespaceUid: string;
+	installationDigest: string;
+	declarationDigest: string;
+	codeDigest: string;
+	objects: Declaration[];
+	original?: RestoreReceipt;
+};
+type Kubernetes = {
+	readBoundary: () => Boundary;
+	get: (resource: Descriptor) => LiveObject | null;
+	create: (object: Declaration) => LiveObject;
+	delete: (resource: Descriptor, uid: string) => void;
+};
+
+export class ReceiptError extends Error {}
+
+function requireValue(value: unknown, error: string): asserts value {
+	if (!value) throw new ReceiptError(error);
+}
+
+function ready(object: LiveObject): boolean | null {
+	if (object.metadata.deletionTimestamp) return false;
+	switch (object.kind) {
+		case "Deployment":
+			return (
+				object.metadata.generation === object.status?.observedGeneration &&
+				object.status?.updatedReplicas === 1 &&
+				object.status?.availableReplicas === 1
+			);
+		case "Service":
+			return (
+				typeof object.spec?.clusterIP === "string" &&
+				object.spec.clusterIP !== "" &&
+				object.spec.clusterIP !== "None"
+			);
+		case "Ingress": {
+			const loadBalancer = object.status?.loadBalancer as
+				| { ingress?: unknown[] }
+				| undefined;
+			return (loadBalancer?.ingress?.length ?? 0) > 0;
+		}
+		case "Certificate":
+			return (
+				Array.isArray(object.status?.conditions) &&
+				object.status.conditions.some(
+					(condition) =>
+						condition.type === "Ready" &&
+						condition.status === "True" &&
+						condition.observedGeneration === object.metadata.generation,
+				)
+			);
+		default:
+			return null;
+	}
+}
+
+function observe(
+	object: LiveObject | null,
+	expected: Descriptor,
+): Observation | null {
+	if (!object) return null;
+	const {
+		metadata: {
+			name,
+			uid,
+			resourceVersion,
+			labels,
+			annotations,
+			deletionTimestamp,
+		},
+		kind,
+		spec,
+		data,
+		immutable,
+	} = object;
+	requireValue(
+		kind === expected.kind &&
+			name === expected.name &&
+			typeof uid === "string" &&
+			uid &&
+			typeof resourceVersion === "string" &&
+			resourceVersion,
+		"ACK_4438_RESOURCE_RESPONSE_INVALID",
+	);
+	const recordedAnnotations = { ...annotations };
+	delete recordedAnnotations["deployment.kubernetes.io/revision"];
+	return {
+		kind,
+		name,
+		uid,
+		resourceVersion,
+		ready: ready(object),
+		terminating: Boolean(deletionTimestamp),
+		stateDigest: digest({
+			labels,
+			annotations: recordedAnnotations,
+			spec,
+			data,
+			immutable,
+		}),
+	};
+}
+
+function confirmedReceipt(input: Input, keys: Set<string>) {
+	const { original } = input;
+	if (!original) return new Map<string, ResourceReceipt>();
+	requireValue(
+		original.schemaVersion === 1 &&
+			original.operation === "restore" &&
+			original.namespaceUid === input.namespaceUid &&
+			original.declarationDigest === input.declarationDigest &&
+			original.codeDigest === input.codeDigest &&
+			original.runtimeImage === image &&
+			(original.run.runId !== input.run.runId ||
+				Number(original.run.attempt) < Number(input.run.attempt)) &&
+			Array.isArray(original.resources),
+		"ACK_4438_ORIGINAL_RECEIPT_MISMATCH",
+	);
+	const resources = new Map<string, ResourceReceipt>();
+	for (const entry of original.resources) {
+		const id = resourceId(entry);
+		requireValue(
+			keys.has(id) &&
+				!resources.has(id) &&
+				typeof entry.created?.uid === "string" &&
+				entry.created.uid &&
+				/^[1-9][0-9]*$/u.test(entry.created.resourceVersion) &&
+				/^[a-f0-9]{64}$/u.test(entry.created.stateDigest) &&
+				/^[1-9][0-9]*$/u.test(entry.created.runId) &&
+				/^[1-9][0-9]*$/u.test(entry.created.attempt) &&
+				/^[a-f0-9]{40}$/u.test(entry.created.source?.sha) &&
+				/^[a-f0-9]{40}$/u.test(entry.created.source?.tree),
+			"ACK_4438_ORIGINAL_RECEIPT_MISMATCH",
+		);
+		resources.set(id, {
+			kind: entry.kind,
+			name: entry.name,
+			created: entry.created,
+		});
+	}
+	return resources;
+}
+
+export function runOperation(
+	input: Input,
+	kube: Kubernetes,
+	persist: (receipt: RestoreReceipt) => void,
+) {
+	const {
+		operation,
+		run,
+		source,
+		namespaceUid,
+		installationDigest,
+		declarationDigest,
+		codeDigest,
+		objects,
+	} = input;
+	const targets = objects.map(({ kind, metadata: { name } }) => ({
+		kind,
+		name,
+	}));
+	const boundary = kube.readBoundary();
+	requireValue(
+		boundary.namespaceUid === namespaceUid &&
+			boundary.installationDigest === installationDigest,
+		"ACK_4438_BOUNDARY_MISMATCH",
+	);
+	const report: RestoreReceipt = {
+		schemaVersion: 1,
+		operation,
+		run,
+		source,
+		namespaceUid,
+		installationDigest,
+		declarationDigest,
+		codeDigest,
+		...(input.original ? { originalRun: input.original.run } : {}),
+		runtimeImage: image,
+		plan: [],
+		resources: [],
+		observations: [],
+		sharedRouteDigest: boundary.sharedRouteDigest,
+		complete: false,
+	};
+	const snapshot = () =>
+		targets.map((target) => ({
+			...target,
+			live: observe(kube.get(target), target),
+		}));
+	const before = snapshot();
+	report.plan = before;
+	report.observations = before;
+	const recorded = confirmedReceipt(input, new Set(targets.map(resourceId)));
+	if (operation === "status") {
+		for (const target of before) {
+			const entry = recorded.get(resourceId(target));
+			if (!entry) continue;
+			requireValue(
+				entry.created.uid === target.live?.uid &&
+					entry.created.stateDigest === target.live.stateDigest,
+				"ACK_4438_RESOURCE_OWNERSHIP",
+			);
+			report.resources.push({ ...entry, observed: target.live });
+		}
+		report.complete = true;
+		persist(report);
+		return report;
+	}
+	requireValue(
+		operation !== "cleanup" || input.original,
+		"ACK_4438_ORIGINAL_RECEIPT_REQUIRED",
+	);
+	report.resources = [...recorded.values()];
+	persist(report);
+
+	for (const target of before) {
+		const owned = recorded.get(resourceId(target));
+		requireValue(
+			target.live
+				? (operation === "cleanup" || !target.live.terminating) &&
+						owned?.created.uid === target.live.uid &&
+						owned.created.stateDigest === target.live.stateDigest
+				: operation === "cleanup" || !owned,
+			"ACK_4438_RESOURCE_OWNERSHIP",
+		);
+	}
+	const assertBoundary = () =>
+		requireValue(
+			digest(kube.readBoundary()) === digest(boundary),
+			"ACK_4438_BOUNDARY_DRIFT",
+		);
+	assertBoundary();
+	const recheck = snapshot();
+	requireValue(digest(recheck) === digest(before), "ACK_4438_RESOURCE_DRIFT");
+	const work = operation === "cleanup" ? before.toReversed() : before;
+	for (const target of work) {
+		if (operation === "cleanup" ? !target.live : target.live) continue;
+		assertBoundary();
+		requireValue(
+			digest(observe(kube.get(target), target)) === digest(target.live),
+			"ACK_4438_RESOURCE_DRIFT",
+		);
+		if (operation === "cleanup" && target.live) {
+			kube.delete(target, target.live.uid);
+		} else if (operation === "restore") {
+			const declaration = objects.find(
+				(object) =>
+					object.kind === target.kind && object.metadata.name === target.name,
+			);
+			requireValue(declaration, "ACK_4438_RESOURCE_DECLARATION");
+			const live = observe(kube.create(declaration), target);
+			requireValue(live, "ACK_4438_RESOURCE_RESPONSE_INVALID");
+			const { uid, resourceVersion, stateDigest } = live;
+			const entry = {
+				kind: target.kind,
+				name: target.name,
+				created: { ...run, source, uid, resourceVersion, stateDigest },
+			};
+			recorded.set(resourceId(target), entry);
+			report.resources.push(entry);
+			persist(report);
+		}
+	}
+	assertBoundary();
+	report.observations = snapshot();
+	for (const target of report.observations) {
+		const entry = recorded.get(resourceId(target));
+		if (operation === "restore") {
+			requireValue(
+				target.live &&
+					entry?.created.uid === target.live.uid &&
+					entry.created.stateDigest === target.live.stateDigest,
+				"ACK_4438_RESOURCE_DRIFT",
+			);
+		} else {
+			requireValue(!target.live, "ACK_4438_CLEANUP_UNCONFIRMED");
+		}
+		if (entry) entry.observed = target.live;
+	}
+	report.complete = true;
+	persist(report);
+	return report;
+}

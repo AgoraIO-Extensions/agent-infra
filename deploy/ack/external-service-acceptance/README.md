@@ -105,3 +105,111 @@ aa4439、生产 Sub2API 或其他 Agent 的资源。
   Secret。原 Certificate 删除后，若 TLS Secret 仍存在，安装者核对原签发
   归属并按记录的 UID 删除。材料清理完成前不得重新恢复。完成后发布 Agent
   再次回读原共享路由和版本。保留原 namespace、PVC 和业务数据。
+
+## 执行步骤
+
+### 安装者
+
+1. 从已评审 main 回读安装源码 SHA。以原安装记录核对 `namespace_uid`，从 GitHub
+   回读组织和仓库不可变 ID。下列命令只渲染专用授权和准入，留存输出供安装者审阅。
+   `materials.ts quota-plan` 按配额的实际使用量计算最小增量并输出资源版本。用该
+   版本作配额修改前置条件。安装者用 namespace 的现场资源版本登记
+   `agent-infra.agora.io/ack-4438-namespace-uid` 标签，值为原 UID。
+   准入校验该唯一绑定标签，执行器同时回读标签与实际 UID。部署顺序为
+   先建立 Deny 准入，再给专用身份绑定授权。
+
+   ```bash
+   owner_id=$(gh api repos/AgoraIO-Extensions/agent-infra --jq '.owner.id')
+   repository_id=$(gh api repos/AgoraIO-Extensions/agent-infra --jq '.id')
+   node deploy/ack/external-service-acceptance/bootstrap.ts \
+     "$namespace_uid" "$owner_id" "$repository_id" > "$protected_bootstrap_plan"
+   node deploy/ack/external-service-acceptance/materials.ts quota-plan "$namespace_uid"
+   kubectl --kubeconfig "$ACK_4438_INSTALLER_KUBECONFIG" label namespace agent-infra-ext4425 \
+     "agent-infra.agora.io/ack-4438-namespace-uid=$namespace_uid" --resource-version="$namespace_version"
+   ```
+
+   `ACK_4438_INSTALLER_KUBECONFIG` 只在现有安装者执行位置引用原路径。
+   跨 namespace 的 Ingress 列表权限只读，用于排除相同主机或通配主机占用。
+   恢复回执只保存该检查的固定范围及共享路由摘要。
+2. 配置只允许受保护 main 的 `ack-4438-receivers` Environment，使用原 runner
+   的 audience 和 CA。该 Environment 的 `ACK_4438_INSTALLATION` 先仅设置
+   `namespaceUid` 和 `declarationDigest`。声明摘要从同一已评审源码计算。
+
+   ```bash
+   node --input-type=module -e '
+     import { declaredObjects } from "./deploy/ack/external-service-acceptance/objects.ts";
+     console.log(declaredObjects().declarationDigest);
+   '
+   ```
+
+   此时 `status` 校验真实专用 OIDC、准入和具名目标，提交合法与越界服务端 dry-run。
+   它保留实际运行及拒绝回执。安装者收齐旧生产及其他无权路径的真实回执前，恢复与
+   清理入口保持停用。旧生产授权由其负责人收窄后，用旧主体的真实会话重复检查。
+   用 `kubectl auth whoami -o json` 核对身份。用原具名对象的合法样本验证
+   create、update、patch 和 delete 获得授权或准入拒绝，输入不含真实材料。
+   用实际身份提交具名 `SelfSubjectAccessReview`，确认两个认证 Secret 和 TLS
+   Secret 的读取权限被拒，覆盖 namespace 级 LIST/WATCH 与具名条件。保存
+   具名对象、verb、身份和拒绝原因。失效 token、样本格式错误、配额不足或无资源
+   都不能当作拒绝证据。
+3. 回读虚拟节点实际算力及 Poseidon 执行能力，使用与专用声明相同的放置、
+   端口与有效入出站策略完成安装预检。用受控探针等效布置获取允许对照，验证
+   原 Ingress 控制器可达、其他来源不可直连及未放行出站被拒。按证据中的 UID
+   回收探针。把有效策略及实际配置、源与目标、允许和拒绝结果留在受保护回执。
+   发现放置、策略或入口来源变更时重新验证。
+4. 权限与配额门禁通过后，从原验收 Owner 的受保护交接提供 A/B 材料文件。
+   文件各含固定 `side`、独立 `credential` 和 `subjects`。每个批准项只含
+   `subjectId`、`ref`、`displayName`、`version`。只提供该侧获准合成材料。
+   通过以下命令装配并保留创建 UID 回执。
+
+   ```bash
+   node deploy/ack/external-service-acceptance/materials.ts stage \
+     "$namespace_uid" "$protected_material_a" "$protected_material_b" > "$protected_material_receipt"
+   ```
+
+   若只成功写入一侧，留存已写侧创建回执，安装者先核对并完成该次装配，再补
+   齐未创建的一侧。既有同名 Secret 须核对原创建证据。将真实授权、网络、材料
+   回执各自的 SHA-256 随原两项绑定字段写入受保护 Environment 变量，字段依次为
+   `accessReceiptSha256`、`networkReceiptSha256`、`materialReceiptSha256`。
+   权限、数据面和材料回执由安装者保留，工作流只取脱敏摘要。
+
+### 发布与验收
+
+```bash
+gh workflow run restore-ack-4438-receivers.yml --ref main -f operation=restore
+gh workflow run restore-ack-4438-receivers.yml --ref main -f operation=status \
+  -f original-run-id="$restore_run_id" -f original-attempt="$restore_attempt"
+```
+
+工作流只创建缺失对象。续做时为 `restore` 提供同样的两个原运行参数。
+已记录对象必须与原回执的创建 UID 和声明一致。若请求结果未返回且没有可信的
+创建回执，暂停并由安装者用该原运行的 API 审计证据核实。已有对象发生漂移时
+暂停，不在原位更新。每次运行的 `receiver-receipt-<run>-<attempt>` 留有
+写前计划、写入时的版本及现场回读，`status` 可以绑定原写入作就绪对账。
+
+从受控网络用原材料核对标准 TLS、v1 manifest、授权查询和跨侧拒绝。
+凭据由本地文件读入内存。命令输出两侧收件标识和适用的授权版本。
+
+```bash
+node deploy/ack/external-service-acceptance/materials.ts verify \
+  "$protected_material_a" "$protected_material_b" > "$protected_field_receipt"
+```
+
+安装者沿原受保护日志路径按原具名 Deployment 查询脱敏收件。用
+`x-agent-infra-receipt-id` 对账实际响应，交验收 Owner 两侧各自的认证引用和
+收件回读方式。两个工作负载的真实放置、实际 TLS/授权和启用回执均通过后再交接。
+
+### 清理执行
+
+安装者为同一受保护绑定登记 `cleanup`，只包含原 `runId`、`attempt`、
+`ownershipReceiptSha256` 和 `fieldEvidenceSha256`。核对认证 Secret 的创建 UID，
+以及 TLS Secret UID 与原 Certificate UID 的签发关系，独立保留材料归属证据。
+
+```bash
+gh workflow run restore-ack-4438-receivers.yml --ref main -f operation=cleanup \
+  -f original-run-id="$restore_run_id" -f original-attempt="$restore_attempt"
+```
+
+执行器移除这对接收端的专用具名对象。安装者随后通过原权限路径，按各自原
+创建回执及服务器端 UID 删除前置条件回收尚存的三个专用 Secret。只对安装者
+已查证原归属及 UID 的具名对象执行，TLS Secret 须与原签发记录一致。
+关闭清理登记前回读共享路由。若后续须再次恢复，先重新验证并登记材料回执。

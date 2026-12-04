@@ -10,7 +10,7 @@ on:
         options: [status, restore, cleanup]
         default: status
       original-run-id:
-        description: Original receiver restore run for resuming or cleaning up
+        description: Original restore run for status correlation, resume or cleanup
         type: string
         required: false
       original-attempt:
