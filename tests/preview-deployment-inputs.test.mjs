@@ -1616,14 +1616,7 @@ for (const oldPhase of ["deployed", "prepared"]) {
 				encoding: "utf8",
 			});
 		};
-		writeEvidence(fixtureNamespaceUid, epoch - 1);
-		const expiredOld = f.commit();
-		assert.match(
-			run("41", expiredOld, true).stderr,
-			/PREVIEW_NETWORKPOLICY_INPUT_INVALID/,
-		);
-		assert.deepEqual(current().deletes, []);
-		writeEvidence(fixtureNamespaceUid);
+		if (oldPhase === "prepared") rmSync(evidencePath);
 		const firstCommit = f.commit();
 		let preparationAttempt = 1;
 		let retryCommit = firstCommit;

@@ -314,10 +314,12 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		typeof certificate.ingress?.host === "string" && certificate.publicOrigin === "https://" + certificate.ingress.host &&
 		!lane.productionHosts?.includes(certificate.ingress.host));
 	if (command === "deploy") {
-		const evidence = parseNetworkPolicyEvidence(JSON.parse(read(paths.secrets + "evidence.json", true)!.toString("utf8")));
-		check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
-		// A replace rerun may only be completing namespace preparation after the proven old UID is gone.
-		if (!replacing) verifyNetworkPolicyEvidenceTime(evidence, Date.now());
+		const evidenceFile = read(paths.secrets + "evidence.json", !replacing);
+		const evidence = evidenceFile && parseNetworkPolicyEvidence(JSON.parse(evidenceFile.toString("utf8")));
+		if (evidence) {
+			check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
+			if (!replacing) verifyNetworkPolicyEvidenceTime(evidence, Date.now());
+		}
 		const optional = read(paths.secrets + "networkpolicy-config.json");
 		if (optional) parseNetworkPolicyDeploymentConfigV1(JSON.parse(optional.toString("utf8")));
 		const descriptorFile = read(environment + "deploy-materials.json", true)!;
@@ -330,7 +332,7 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			descriptor.installationId === identity?.installationId && identity.schemaVersion === 1 && identity.environment === slot &&
 			identity.namespace === descriptor.namespace && descriptor.namespaceUid === identity.namespaceUid &&
 			identityPattern.test(descriptor.installationId) && identityPattern.test(descriptor.version) &&
-			(descriptor.namespaceUid === undefined || (identityPattern.test(descriptor.namespaceUid) && descriptor.namespaceUid === evidence.namespace.uid)) &&
+			(descriptor.namespaceUid === undefined || (identityPattern.test(descriptor.namespaceUid) && (!evidence || descriptor.namespaceUid === evidence.namespace.uid))) &&
 			descriptor.files && typeof descriptor.files === "object" && !Array.isArray(descriptor.files) &&
 			manifest?.items && typeof manifest.items === "object" && !Array.isArray(manifest.items));
 		const candidateName = "browser-conformance-candidate.json";
