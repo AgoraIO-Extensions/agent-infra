@@ -89,7 +89,7 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, m
 			api.corporationId !== "ww0000000000000000" && api.directorySource === "enterprise-tools" &&
 			worker.corporationId === api.corporationId && worker.directorySource === api.directorySource);
 		httpsUrl(api.issuer);
-		for (const name of ["encryption-public.json", "runtime-grant-public.pem", "object-storage-credentials.json",
+		for (const name of ["encryption-public.json", "runtime-grant-public.pem",
 			"file-signing.pem", "file-signing-public.pem", "skill-signer.pem", "skill-signer-public.pem"])
 			assert(supplied(await read("material/" + name)));
 		for (const role of ["api", "worker"]) {

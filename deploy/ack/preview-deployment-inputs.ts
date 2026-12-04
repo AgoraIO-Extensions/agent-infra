@@ -32,7 +32,7 @@ function slotPaths(slot: PreviewSlot) {
 	return { secrets, required, allowed, gitPaths: [...fixed, ...directories] };
 }
 
-function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string) {
+function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string | Buffer) {
 	return execFileSync(command, args, { env, input, timeout: 120_000, maxBuffer: maxBytes, stdio: ["pipe", "pipe", "pipe"] });
 }
 
@@ -84,6 +84,12 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(size <= maxBytes / 2);
 		files[path] = bytes.toString("base64");
 	}
+	return packedInputs(files, slot, acceptance);
+}
+
+function packedInputs(files: Record<string, string>, slot: PreviewSlot, acceptance?: Record<string, unknown>) {
+	let size = Object.values(files).reduce((total, value) => total + Buffer.byteLength(value, "base64"), 0);
+	check(size <= maxBytes / 2);
 	if (acceptance) {
 		for (const [key, path] of Object.entries({
 			"oidc-acceptance.json": `environments/${slot}/oidc-acceptance.json`,
@@ -144,7 +150,7 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 	return object;
 }
 
-function checkoutPreviewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
+function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
 	const source = getSecret(config, slot + "-input-source", env).data;
 	const remote = decode(source?.["helm-repository"]).toString("utf8").trim();
 	check(/^ssh:\/\/[a-zA-Z0-9._@:/-]+$/u.test(remote));
@@ -161,17 +167,53 @@ function checkoutPreviewData(work: string, config: string, slot: PreviewSlot, en
 		return match[1]!;
 	};
 	const commit = remoteHead();
-	const repo = join(work, "repo");
-	run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
-	check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
-	return { repo, commit, source, remoteHead, gitEnv };
+	const archive = (paths: string[], exclude = false): Buffer | undefined => {
+		const include = paths.map(path => ":(literal)agent-infra/" + path);
+		const excludePaths = exclude ? paths.map(path => ":(exclude,literal)agent-infra/" + path) : [];
+		let tar: Buffer;
+		try {
+			tar = run("git", ["archive", "--remote=" + remote, "--format=tar", "refs/heads/main", "--", ...include, ...excludePaths], gitEnv);
+		} catch (error) {
+			const stderr = (error as { stderr?: Buffer }).stderr?.toString() ?? "";
+			if (paths.length === 1 && stderr.split("\n").some(line =>
+				line.trim().endsWith("pathspec '" + include[0] + "' did not match any files"))) return;
+			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
+		}
+		check(run("git", ["get-tar-commit-id"], gitEnv, tar).toString().trim() === commit);
+		return tar;
+	};
+	const read = (path: string) => {
+		const payload = archive([path]);
+		if (!payload) return;
+		const file = "agent-infra/" + path;
+		const contents = run("tar", ["-tf", "-"], gitEnv, payload).toString().trimEnd().split("\n");
+		check(contents.filter(name => !name.endsWith("/")).join("\n") === file);
+		const value = run("tar", ["-xOf", "-", "--", file], gitEnv, payload);
+		check(value.length > 0);
+		return value;
+	};
+	const contains = (path: string) => {
+		// A matching include is validated by upload-archive before its paired exclusion removes the blob.
+		const payload = archive([path], true);
+		if (!payload) return false;
+		check(!run("tar", ["-tf", "-"], gitEnv, payload).toString().trim());
+		return true;
+	};
+	const legacy = () => {
+		const repo = join(work, "repo");
+		run("git", ["clone", "--quiet", "--bare", "--depth=1", "--single-branch", "--branch", "main", "--no-tags", remote, repo], gitEnv);
+		check(run("git", ["-C", repo, "rev-parse", "refs/heads/main"], gitEnv).toString().trim() === commit);
+		return repo;
+	};
+	return { commit, source, remoteHead, legacy, read, contains };
 }
 
-function configuredRegistryBinding(data: ReturnType<typeof checkoutPreviewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
+function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
 	const error = "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED";
 	try {
-		const path = `${data.commit}:agent-infra/environments/${slot}/lane.json`;
-		const lane = JSON.parse(run("git", ["-C", data.repo, "show", path], data.gitEnv).toString("utf8"));
+		const bytes = data.read(`environments/${slot}/lane.json`);
+		check(bytes);
+		const lane = JSON.parse(bytes.toString("utf8"));
 		const base = lane.images?.pullPrefix;
 		const prefix = lane.images?.releasePullPrefix;
 		if (lane.environment !== slot || lane.namespace !== "agent-infra-preview-" + slot ||
@@ -186,13 +228,111 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-registry-target-"));
 	try {
 		const config = slotKubeconfig(work, env);
-		const data = checkoutPreviewData(work, config, slot, env);
+		const data = previewData(work, config, slot, env);
 		const binding = configuredRegistryBinding(data, slot, id);
 		check(data.remoteHead() === data.commit);
 		return binding;
 	} finally {
 		rmSync(work, {recursive:true,force:true});
 	}
+}
+
+const configurationFiles = [
+	"certificate.json", "deploy-access.yaml", "status-access.yaml", "template-preflight.json",
+	"browser-acceptance-site.json", "postgres-initialization.sql", "operator/single-agent-template-release.json",
+	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
+];
+const roleFiles = [
+	"configuration.mjs", "oidc.json", "encryption-public.json", "session-capacity.json",
+	"session-reserves.json", "single-agent-release-reader.mjs", "skill-hub-api.mjs", "skill-hub-worker.mjs",
+	"skill-policy.mjs", "skill-scanner.mjs", "worker-network.mjs", "wecom-production.mjs",
+	"template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json",
+	"template-validation-pi.json", "execution-capacity-profiles.json", "file-signing-public.pem",
+	"file-runtime-grant-public.pem", "skill-signer-public.pem",
+];
+const modelEvidenceFiles = new Map([
+	["api", ["template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json", "template-validation-pi.json"]],
+	["worker", ["execution-capacity-profiles.json"]],
+]);
+const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
+const identityPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, acceptance?: Record<string, unknown>) {
+	const paths = slotPaths(slot);
+	const environment = `environments/${slot}/`;
+	const files: Record<string, string> = Object.create(null);
+	const read = (path: string, required = false) => {
+		const bytes = data.read(path);
+		if (!bytes && required) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+		if (bytes) files[path] = bytes.toString("base64");
+		return bytes;
+	};
+	if (command === "deploy") {
+		const descriptorFile = read(environment + "deploy-materials.json", true)!;
+		const identityFile = read(paths.secrets + "material/installation.json", true)!;
+		const manifestFile = read(paths.secrets + "secrets.json", true)!;
+		const descriptor = JSON.parse(descriptorFile.toString("utf8"));
+		const identity = JSON.parse(identityFile.toString("utf8"));
+		const manifest = JSON.parse(manifestFile.toString("utf8"));
+		check(descriptor?.schemaVersion === 1 && descriptor.slot === slot && descriptor.namespace === "agent-infra-preview-" + slot &&
+			descriptor.installationId === identity?.installationId && identity.schemaVersion === 1 && identity.environment === slot &&
+			identity.namespace === descriptor.namespace && descriptor.namespaceUid === identity.namespaceUid &&
+			identityPattern.test(descriptor.installationId) && identityPattern.test(descriptor.version) &&
+			(descriptor.namespaceUid === undefined || identityPattern.test(descriptor.namespaceUid)) &&
+			descriptor.files && typeof descriptor.files === "object" && !Array.isArray(descriptor.files) &&
+			manifest?.items && typeof manifest.items === "object" && !Array.isArray(manifest.items));
+		const targets = Object.keys(descriptor.files);
+		check(targets.length > 0 && targets.length <= 64 && targets.every(path =>
+			materialTarget.test(path) && path !== "material/installation.json" &&
+			["text", "json", "pem", "role-passwords"].includes(descriptor.files[path])));
+		const required = new Set(["material/relay-key", "material/file-signing.pem", "material/skill-signer.pem"]);
+		for (const item of Object.values(manifest.items)) {
+			const keys = (item as { keys?: Record<string, string> })?.keys;
+			check(keys && typeof keys === "object" && !Array.isArray(keys));
+			for (const path of Object.values(keys)) required.add(path);
+		}
+		const fileConfigPath = "config/api/file-deployment.json";
+		check(!Object.hasOwn(descriptor.files, fileConfigPath));
+		const fileConfig = read(paths.secrets + fileConfigPath);
+		if (fileConfig) {
+			const files = JSON.parse(fileConfig.toString("utf8"));
+			const references = [files.storage?.credentialsFile, files.signing?.privateKeyFile,
+				...(files.services ?? []).map((service: { tokenFile?: string }) => service.tokenFile)];
+			for (const path of references) {
+				if (typeof path === "string" && path.startsWith("/app/deployment/")) required.add("config/api/" + path.slice(16));
+			}
+		}
+		check([...required].every(path => Object.hasOwn(descriptor.files, path)));
+		for (const path of targets) check(!data.contains(paths.secrets + path));
+		for (const name of configurationFiles) read(environment + name,
+			name === "postgres-initialization.sql" && Object.hasOwn(descriptor.files, "material/postgres-initialization.sql"));
+		for (const role of ["api", "worker"]) {
+			for (const name of roleFiles) {
+				const path = `config/${role}/${name}`;
+				if (!Object.hasOwn(descriptor.files, path)) read(paths.secrets + path);
+			}
+		}
+		if (typeof sourceSha === "string" && /^[a-f0-9]{40}$/u.test(sourceSha)) {
+			for (const [role, names] of modelEvidenceFiles) {
+				for (const name of names) read(paths.secrets + `release-config/${sourceSha}/${role}/${name}`);
+			}
+		}
+		read(paths.secrets + "config/operations/configuration.json");
+		for (const name of ["encryption-public.json", "runtime-grant-public.pem", "file-signing-public.pem", "skill-signer-public.pem"]) {
+			const path = "material/" + name;
+			if (!Object.hasOwn(descriptor.files, path)) read(paths.secrets + path);
+		}
+	} else {
+		read(paths.secrets + "material/installation.json");
+		if (command === "destroy") {
+			read(environment + "certificate.json");
+			read(environment + "deploy-access.yaml");
+		} else {
+			read(environment + "oidc-acceptance.json");
+		}
+	}
+	for (const path of paths.required) if (!Object.hasOwn(files, path)) read(path, true);
+	return packedInputs(files, slot, acceptance);
 }
 
 export function publishInputs(env: NodeJS.ProcessEnv) {
@@ -205,10 +345,12 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
 	try {
 		const config = slotKubeconfig(work, env);
-		const data = checkoutPreviewData(work, config, slot, env);
-		const { repo, commit, source, remoteHead } = data;
+		const data = previewData(work, config, slot, env);
+		const { commit, source, remoteHead } = data;
 		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
-		const bytes = packInputs(repo, commit, slot, inputs.command === "accept" ? source : undefined);
+		const acceptance = inputs.command === "accept" ? source : undefined;
+		const bytes = slot === "p1" ? packInputs(data.legacy(), commit, slot, acceptance)
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, acceptance);
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
 		const bind = { ...id, slot, commit, sha256: sha(bytes) };

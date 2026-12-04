@@ -21,6 +21,7 @@ import type { PlatformFileDeploymentV1 } from "./file-assembly.js";
  */
 export const PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_FILE =
 	"PLATFORM_API_FILE_DEPLOYMENT_CONFIGURATION_FILE";
+const VERIFY_FILE_SDK_CREDENTIALS = "PLATFORM_API_VERIFY_FILE_SDK_CREDENTIALS";
 const MAX_CHECKPOINT_PART_BYTES = 1024 ** 3;
 
 const CONFIGURATION_INVALID = "PLATFORM_FILE_DEPLOYMENT_CONFIGURATION_INVALID";
@@ -44,6 +45,7 @@ export interface ProductionPlatformFileDeploymentOptionsV1 {
 	resolveActor(actorId: string): Promise<unknown | null>;
 	/** Test/deployment seam; defaults to `node:fs/promises` readFile. */
 	readonly readFile?: ReadTextFile;
+	readonly verifySdkCredentials?: boolean;
 }
 
 function invalid(field?: string): never {
@@ -478,6 +480,15 @@ export async function createProductionPlatformFileDeploymentV1(
 		invalid("storage");
 	}
 
+	if (options.verifySdkCredentials && storageCredentialsPath === undefined) {
+		try {
+			await objectStorage.verifyCredentials();
+		} catch {
+			objectStorage.close();
+			invalid("storage.credentials");
+		}
+	}
+
 	const checkpoints =
 		root.checkpoints === undefined
 			? undefined
@@ -608,6 +619,7 @@ export async function createProductionPlatformFileDeploymentFromEnvironmentV1(in
 		return undefined;
 	return createProductionPlatformFileDeploymentV1({
 		configurationFile,
+		verifySdkCredentials: environment[VERIFY_FILE_SDK_CREDENTIALS] === "true",
 		resolveActor: input.resolveActor,
 		...(input.readFile ? { readFile: input.readFile } : {}),
 	});

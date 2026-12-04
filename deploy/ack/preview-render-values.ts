@@ -224,12 +224,18 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	assert(typeof corpId === "string" && corpId.trim() && json(plain(worker["oidc.json"])).corporationId === corpId, "PREVIEW_RENDER_CORPORATION_INVALID");
 	const operations = await directory(secrets, "config/operations", (_, bytes) => encode(bytes));
 	const configuredOperations = Object.keys(operations).length > 0;
+	const materials = existsSync(join(environment, "deploy-materials.json"))
+		? json(await readPreviewInput(environment, "deploy-materials.json"))
+		: undefined;
 	if (configuredOperations) configuration.operations = operations;
 	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, values: {
 		directory: { corpId }, ...(registry ? { standardTemplateRegistry: registry } : {}), deploymentRelease: release, images,
 		imageCaches: { pullSecret: lane.images.pullSecret, images: [...templateIds.map(id => reference("agent-runtime-" + id)),
 			reference("agent-runtime-host"), images.api, images.worker], groups: [...templates].map(image => [image, images.worker]) },
-		postgres: { bootstrapInstallationId: installed.installationId }, chartSecrets: { items }, configuration,
+		postgres: {
+			bootstrapInstallationId: installed.installationId,
+			requireRoleInitialization: materials?.files?.["material/postgres-initialization.sql"] === "role-passwords",
+		}, chartSecrets: { items }, configuration,
 		...(configuredOperations ? { operations: { configurationSecret: "agent-infra-operations-configuration-" +
 			createHash("sha256").update(JSON.stringify(operations)).digest("hex").slice(0, 10) } } : {}),
 		directorySource: { files: await directory(environment, "directory-source", (_, bytes) => bytes.toString("utf8")) },

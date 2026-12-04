@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { postgresScramVerifier } from "./database-initialization.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes } from "./private-input.ts";
@@ -45,7 +47,7 @@ function json(content: Buffer | string) {
 	return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(typeof content === "string" ? Buffer.from(content) : content));
 }
 
-async function profile(slot: PreviewInstallationSlot, provisioning = false) {
+async function profile(slot: PreviewInstallationSlot, provisioning = false, approved?: (path: string) => Buffer) {
 	const id = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const lane = loadPreviewLane(slot);
@@ -59,9 +61,11 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false) {
 	const read = async (base: string, path: string) => {
 		if (!provisioning) return readPreviewInput(base, path);
 		const name = join(base, path);
+		if (approved) return approved(relative(root, name));
 		assert(realpathSync(name) === name && lstatSync(name).isFile(), invalid);
 		return readFileSync(name);
 	};
+	if (approved) assert((await read(environment, "lane.json")).equals(readFileSync(join(environment, "lane.json"))), invalid);
 	const spec: Descriptor = json(await read(environment, file));
 	const identity = json(await read(materials, "material/installation.json"));
 	assert(object(spec) && Object.keys(spec).every(key => ["schemaVersion", "slot", "namespace", "installationId", "namespaceUid", "version", "files"].includes(key)) &&
@@ -98,14 +102,24 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false) {
 	const initialization = Object.hasOwn(spec.files, databaseInitialization)
 		? (await read(environment, "postgres-initialization.sql")).toString("utf8")
 		: undefined;
-	return { spec, materials, initialization, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source" };
+	const referencedKeys = Object.entries(manifest.items).flatMap(([name, item]) =>
+		object(item) && object(item.keys)
+			? Object.entries(item.keys).filter(([, path]) => typeof path === "string" && Object.hasOwn(spec.files, path))
+				.map(([key, path]) => JSON.stringify([name, key, path]))
+			: []);
+	const configSha256 = createHash("sha256").update(JSON.stringify({
+		files: Object.keys(spec.files).sort().map(path => [path, spec.files[path]]),
+		keys: referencedKeys.sort(),
+		initialization,
+	})).digest("hex");
+	return { spec, materials, initialization, configSha256, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source" };
 }
 
 type Profile = NonNullable<Awaited<ReturnType<typeof profile>>>;
 
-function binding(spec: Descriptor, privateCommit: string) {
+function binding({ spec, configSha256, clusterUid }: Profile) {
 	const { schemaVersion, slot, namespace, installationId, namespaceUid, version } = spec;
-	return { schemaVersion, slot, namespace, installationId, ...(namespaceUid ? { namespaceUid } : {}), version, privateCommit };
+	return { schemaVersion, slot, namespace, installationId, ...(namespaceUid ? { namespaceUid } : {}), version, configSha256, clusterUid };
 }
 
 function verifyCluster(target: Profile, kube: Kube) {
@@ -125,19 +139,41 @@ function source(target: Profile, kube: Kube, optional = false) {
 	return secret;
 }
 
-function postgresInitialization(input: string, template: string | undefined) {
+function postgresInitialization(input: string, template: string | undefined, installationId: string) {
 	assert(template && Buffer.byteLength(template) <= maxFile, invalid);
 	const roles = json(input);
-	const token = /'@@PASSWORD_([A-Z][A-Z0-9_]{0,31})@@'/gu;
-	const names = new Set([...template.matchAll(token)].map(match => match[1]!));
+	const token = /(\bPASSWORD\s+)'@@PASSWORD_([A-Z][A-Z0-9_]{0,31})@@'/giu;
+	const names = new Set([...template.matchAll(token)].map(match => match[2]!));
 	assert(object(roles) && names.size > 0 && names.size <= 16 && Object.keys(roles).length === names.size, invalid);
-	const rendered = template.replaceAll(token, (_, name: string) => {
+	const sql = template.replaceAll(token, (_, keyword: string, name: string) => {
 		const password = roles[name];
 		assert(Object.hasOwn(roles, name) && typeof password === "string" && /^[A-Za-z0-9_+/.~=-]{16,256}$/u.test(password), invalid);
-		return "'" + password + "'";
+		return keyword + "'" + postgresScramVerifier(password, installationId, name) + "'";
 	});
-	assert(!rendered.includes("@@PASSWORD_") && Buffer.byteLength(rendered) <= maxFile, invalid);
-	return Buffer.from(rendered);
+	const quietServer = [
+		"SET log_statement = 'none';",
+		"SET log_min_error_statement = 'panic';",
+		"SET log_min_messages = 'panic';",
+	].join("\n") + "\n";
+	const connect = /^[ 	]*\\(?:connect|c)[ 	]+(?:"[a-z_][a-z0-9_]{0,62}"|[a-z_][a-z0-9_]{0,62})[ 	]*$/u;
+	const guarded = sql.split("\n").map(line => {
+		const command = line.trim();
+		if (!command.startsWith("\\")) return line;
+		if (command === "\\set ON_ERROR_STOP on") return "";
+		assert(connect.test(line), invalid);
+		return line + "\n" + quietServer.trimEnd();
+	}).join("\n");
+	const receipt = [
+		"\\connect postgres",
+		quietServer.trimEnd(),
+		"CREATE SCHEMA agent_infra_preview_bootstrap;",
+		"REVOKE ALL ON SCHEMA agent_infra_preview_bootstrap FROM PUBLIC;",
+		"CREATE TABLE agent_infra_preview_bootstrap.roles (installation_id uuid PRIMARY KEY);",
+		"INSERT INTO agent_infra_preview_bootstrap.roles VALUES ('" + installationId + "');",
+	].join("\n");
+	const script = "\\set ON_ERROR_STOP on\n\\set ECHO none\n\\set VERBOSITY sqlstate\n" + quietServer + guarded + "\n" + receipt + "\n";
+	assert(!/@@PASSWORD_/iu.test(script) && Buffer.byteLength(script) <= maxFile, invalid);
+	return Buffer.from(script);
 }
 
 function validateFiles({ spec, initialization }: Profile, contents: unknown) {
@@ -149,7 +185,7 @@ function validateFiles({ spec, initialization }: Profile, contents: unknown) {
 		const text = new TextDecoder("utf-8", { fatal: true }).decode(value);
 		assert(text.trim() && !text.includes("\0"), invalid);
 		if (format === "json") assert(object(json(text)), invalid);
-		if (format === "role-passwords") return [path, postgresInitialization(text, initialization)] as const;
+		if (format === "role-passwords") return [path, postgresInitialization(text, initialization, spec.installationId)] as const;
 		if (format === "pem") assert(/^-----BEGIN [A-Z0-9 ]+-----\r?\n/u.test(text) && /\r?\n-----END [A-Z0-9 ]+-----\s*$/u.test(text), invalid);
 		return [path, value] as const;
 	});
@@ -167,7 +203,7 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 		if (!target) return;
 		verifyCluster(target, kube);
 		const secret = source(target, kube);
-		assert(isDeepStrictEqual(json(bytes(secret.data["binding.json"])), binding(target.spec, privateCommit)), invalid);
+		assert(isDeepStrictEqual(json(bytes(secret.data["binding.json"])), binding(target)), invalid);
 		const staged = validateFiles(target, json(bytes(secret.data["material.json"])));
 		const assertCurrent = () => {
 			try {
@@ -214,14 +250,14 @@ function readerPermission(target: Profile, kube: Kube) {
 	};
 }
 
-export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube) {
+export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube, approved?: (path: string) => Buffer) {
 	try {
 		assert(commit.test(privateCommit), invalid);
-		const target = await profile(slot, true);
+		const target = await profile(slot, true, approved);
 		assert(target, invalid);
 		verifyCluster(target, kube);
 		validateFiles(target, input);
-		const expected = binding(target.spec, privateCommit);
+		const expected = binding(target);
 		const grantReader = readerPermission(target, kube);
 		const before = source(target, kube, true);
 		if (before) {
@@ -248,14 +284,27 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 
 function assertPrivateCheckout(slot: PreviewSlot, laneRoot: string, privateCommit: string) {
 	assert(commit.test(privateCommit), invalid);
-	const git = (...args: string[]) => execFileSync("git", ["-C", laneRoot, ...args], {
+	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", laneRoot, ...args], {
 		encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
 	}).trim();
 	const root = git("rev-parse", "--show-toplevel");
 	assert(join(root, "agent-infra") === realpathSync(laneRoot) && git("rev-parse", "HEAD") === privateCommit &&
 		["ssh://git@git.agoralab.co/ai/helm.git", "git@git.agoralab.co:ai/helm.git"].includes(git("remote", "get-url", "origin")) &&
 		!git("status", "--porcelain", "--untracked-files=all", "--", join(laneRoot, "environments", slot), join(laneRoot, ".secrets", slot)), invalid);
+	const canonical = "ssh://git@git.agoralab.co/ai/helm.git";
+	const published = execFileSync("git", ["ls-remote", "--exit-code", canonical, "refs/heads/main"], {
+		cwd: tmpdir(), encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
+		timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+	assert(published === privateCommit + "\trefs/heads/main", invalid);
 	git("cat-file", "-e", `${privateCommit}:agent-infra/environments/${slot}/deploy-materials.json`);
+	return (path: string) => {
+		const name = `${privateCommit}:agent-infra/${path}`;
+		assert(git("cat-file", "-t", name) === "blob", invalid);
+		return execFileSync("git", ["--no-replace-objects", "-C", laneRoot, "cat-file", "blob", name], {
+			timeout: 15_000, maxBuffer: maxBundle, stdio: ["ignore", "pipe", "pipe"],
+		});
+	};
 }
 
 if (import.meta.main) {
@@ -264,7 +313,7 @@ if (import.meta.main) {
 		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
 		assert(process.argv.length === 7 && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) && privateCommit && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
 		const slot = previewSlot(id);
-		assertPrivateCheckout(slot, laneRoot, privateCommit);
+		const approved = assertPrivateCheckout(slot, laneRoot, privateCommit);
 		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 		const directory = lstatSync(inbox);
 		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);
@@ -275,7 +324,7 @@ if (import.meta.main) {
 		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
 			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 		}).trim();
-		await provisionPreviewDeployMaterials({ id: slot, laneRoot, kubeconfig }, privateCommit, json(await privateBytes(inboxFile)), kube);
+		await provisionPreviewDeployMaterials({ id: slot, laneRoot, kubeconfig }, privateCommit, json(await privateBytes(inboxFile)), kube, approved);
 		console.log("PREVIEW_DEPLOY_MATERIAL_PROVISIONED");
 	} catch {
 		console.error(invalid);
