@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
+import { parseAllDocuments } from "yaml";
+import {
+	networkPolicyDeploymentConfig,
+	renderedEnforcementManifest,
+	workerConfigurationSource,
+} from "./support/networkpolicy-evidence.mjs";
 
 test("the maintenance CLI rejects unprotected sources before it needs any private inputs", () => {
 	const repository = "AgoraIO-Extensions/agent-infra";
@@ -177,6 +191,8 @@ const release = "ack4519-d215";
 const configSecret = "worker-config";
 const privateMarker = "synthetic-private-marker";
 const digestEnv = "AGENT_INFRA_RUNTIME_IMAGE_DIGEST";
+const deploymentRevision = "deployment.kubernetes.io/revision";
+const exchangeEgress = "PLATFORM_WORKER_FILE_EXCHANGE_EGRESS";
 
 function maintenanceFixture(
 	t,
@@ -187,6 +203,9 @@ function maintenanceFixture(
 		childError = false,
 		changeAtWrite,
 		changeInDryRun = false,
+		rolloutRevision,
+		rolloutUserAnnotation = false,
+		networkEnvironmentDrift = false,
 		liveDigest = oldDigest,
 	} = {},
 ) {
@@ -199,7 +218,13 @@ function maintenanceFixture(
 		clusterUid: "original-cluster",
 	};
 	const stamp = { uid: "fixture", resourceVersion: "1" };
-	const workerConfiguration = `if(runtimeDigest!=="${newDigest}")throw Error("wrong digest");\n// ${privateMarker}`;
+	const workerConfiguration =
+		`const runtimeDigest = "${newDigest}";\nif(runtimeDigest!=="${newDigest}")throw Error("wrong digest");\n// ${privateMarker}\n` +
+		workerConfigurationSource(networkPolicyDeploymentConfig()).replace(
+			"policy: {",
+			"policy: { runtimeAuth: {},",
+		);
+
 	const hash = (value) =>
 		`sha256:${createHash("sha256").update(value).digest("hex")}`;
 	const seal = (values) =>
@@ -226,6 +251,33 @@ function maintenanceFixture(
 	workerSpec.volumes = [
 		{ name: "worker-config", secret: { secretName: configSecret } },
 	];
+	if (action === "qualify-codex") {
+		const [networkWorker, ...networkResources] = parseAllDocuments(
+			renderedEnforcementManifest(
+				namespace,
+				{ architecture: "amd64", legacyUnplaced: "reject" },
+				"amd64",
+				[
+					{
+						name: "PLATFORM_WORKER_FILE_EXCHANGE_ORIGIN",
+						value: "https://files.example.test",
+					},
+					{
+						name: exchangeEgress,
+						value: JSON.stringify({ ip: "198.51.100.7" }),
+					},
+				],
+			),
+		).map((doc) => doc.toJSON());
+		declared[2].spec.selector = networkWorker.spec.selector;
+		declared[2].spec.template.metadata = networkWorker.spec.template.metadata;
+		workerSpec.containers[0].env.push(
+			...networkWorker.spec.template.spec.containers[0].env.filter(
+				(entry) => entry.name !== "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+			),
+		);
+		declared.push(...networkResources);
+	}
 	const chart = { metadata: { name: "agent-infra-ack" }, files: null };
 	const encoded = Buffer.from(
 		gzipSync(
@@ -243,7 +295,9 @@ function maintenanceFixture(
 		).toString("base64"),
 	).toString("base64");
 	const live = new Map(
-		declared.map((object) => [object.metadata.name, structuredClone(object)]),
+		declared
+			.filter((object) => object.kind === "Deployment")
+			.map((object) => [object.metadata.name, structuredClone(object)]),
 	);
 	for (const [name, item] of live)
 		Object.assign(item.metadata, stamp, {
@@ -264,6 +318,16 @@ function maintenanceFixture(
 	worker.spec.template.spec.containers[0].env.find(
 		(entry) => entry.name === digestEnv,
 	).value = liveDigest;
+	if (rolloutRevision) worker.metadata.annotations[deploymentRevision] = "29";
+	if (networkEnvironmentDrift) {
+		const env = worker.spec.template.spec.containers[0].env;
+		const position = env.findIndex((entry) => entry.name === exchangeEgress);
+		assert.notEqual(position, -1);
+		env[position] = {
+			name: exchangeEgress,
+			valueFrom: { secretKeyRef: { name: "runtime-input", key: "egress" } },
+		};
+	}
 	const publication = { run: "10", attempt: "1", source };
 	const supply = {
 		schemaVersion: 1,
@@ -337,7 +401,8 @@ function maintenanceFixture(
 	const stdout = [];
 	const stderr = [];
 	const writes = [];
-	const run = (file, args, options = {}) => {
+	const patches = [];
+	const run = (file, args) => {
 		if (file === "gh") {
 			if (args[0] === "api")
 				return JSON.stringify(
@@ -369,25 +434,37 @@ function maintenanceFixture(
 		}
 		const [verb, kind, name] = args.slice(5);
 		assert.equal(file, "kubectl");
-		if (verb === "rollout") return "";
+		if (verb === "rollout") {
+			const annotations = live.get("agent-infra-worker").metadata.annotations;
+			if (rolloutRevision) annotations[deploymentRevision] = rolloutRevision;
+			if (rolloutUserAnnotation) annotations["example.test/user"] = "changed";
+			return "";
+		}
 		if (verb === "patch") {
 			assert.equal(kind, "deployment");
 			assert.equal(name, "agent-infra-worker");
 			const dry = args.includes("--dry-run=server");
 			if (!dry && changeAtWrite)
 				worker.metadata[changeAtWrite] = "changed-at-write";
+			const patchFile = args[args.indexOf("--patch-file") + 1];
+			assert.ok(patchFile.startsWith(directory + "/"));
+			assert.equal(statSync(patchFile).mode & 0o777, 0o600);
+			const operations = JSON.parse(readFileSync(patchFile, "utf8"));
+			patches.push(patchFile);
 			const response = structuredClone(worker);
-			for (const { op, path, value } of JSON.parse(options.input)) {
+			for (const { op, path, value } of operations) {
 				const parts = path.slice(1).split("/");
 				const key = parts.pop();
 				const parent = parts.reduce((object, part) => object[part], response);
 				if (op === "replace") parent[key] = value;
 				else assert.equal(parent[key], value);
 			}
-			if (dry && changeInDryRun) response.spec.replicas = 2;
+			if (dry && changeInDryRun === "revision")
+				response.metadata.annotations[deploymentRevision] = "30";
+			if (dry && changeInDryRun === true) response.spec.replicas = 2;
 			if (!dry) {
 				live.set(name, response);
-				writes.push({ kind, name, patch: JSON.parse(options.input) });
+				writes.push({ kind, name, patch: operations });
 			}
 			return JSON.stringify(response);
 		}
@@ -443,6 +520,7 @@ function maintenanceFixture(
 		stdout,
 		stderr,
 		writes,
+		patches,
 		live,
 		start: () =>
 			runMaintenance(
@@ -511,6 +589,7 @@ test("the repair writes a guarded Worker digest patch and reports the original H
 test("admission drift and a resource version change at patch time produce no writes", async (t) => {
 	for (const [options, code] of [
 		[{ changeInDryRun: true }, "ACK_4405_WORKER_PATCH_DRIFT"],
+		[{ changeInDryRun: "revision" }, "ACK_4405_WORKER_PATCH_DRIFT"],
 		[{ changeAtWrite: "resourceVersion" }, "ACK_4405_WORKER_PATCH_REJECTED"],
 		[{ changeAtWrite: "uid" }, "ACK_4405_WORKER_PATCH_REJECTED"],
 	]) {
@@ -547,4 +626,43 @@ test("status distinguishes pending or failed history from the installed revision
 		assert.deepEqual(repair.stderr, ["ACK_4405_STALE_REPAIR"]);
 		assert.deepEqual(repair.writes, []);
 	}
+});
+
+test("after rollout the Deployment controller revision may advance but a user annotation change is rejected", async (t) => {
+	const clean = maintenanceFixture(t, { rolloutRevision: "30" });
+	assert.equal(await clean.start(), 0, clean.stderr.join("\n"));
+	assert.equal(
+		clean.live.get("agent-infra-worker").metadata.annotations[
+			deploymentRevision
+		],
+		"30",
+	);
+	assert.equal(clean.patches.length, 2);
+	assert.equal(clean.patches[0], clean.patches[1]);
+	assert.equal(existsSync(clean.patches[0]), false);
+	assert.equal(JSON.parse(clean.stdout[0]).liveRuntimeHostDigest, newDigest);
+
+	const drifted = maintenanceFixture(t, {
+		rolloutRevision: "30",
+		rolloutUserAnnotation: true,
+	});
+	assert.equal(await drifted.start(), 1);
+	assert.deepEqual(drifted.stderr, ["ACK_4405_WORKER_PATCH_DRIFT"]);
+	assert.deepEqual(drifted.stdout, []);
+});
+
+test("qualification derives NetworkPolicy from the live Worker and rejects drift to valueFrom", async (t) => {
+	const options = { action: "qualify-codex", liveDigest: newDigest };
+	const declared = maintenanceFixture(t, options);
+	assert.equal(await declared.start(), 1);
+	assert.deepEqual(declared.stderr, ["ACK_4405_PRIVATE_INPUT_UNAVAILABLE"]);
+
+	const drifted = maintenanceFixture(t, {
+		...options,
+		networkEnvironmentDrift: true,
+	});
+	assert.equal(await drifted.start(), 1);
+	assert.deepEqual(drifted.stderr, ["ACK_4405_NETWORK_DECLARATION_REJECTED"]);
+	assert.deepEqual(drifted.writes, []);
+	assert.deepEqual(drifted.stdout, []);
 });

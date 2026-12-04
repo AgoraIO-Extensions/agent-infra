@@ -79,7 +79,7 @@ function sha256(bytes: string | Buffer) {
 }
 
 function command(file: string, args: string[], options: {
-	input?: string; env?: NodeJS.ProcessEnv; timeout?: number; cwd?: string;
+	env?: NodeJS.ProcessEnv; timeout?: number; cwd?: string;
 } = {}) {
 	// Child stderr and exceptions can include Helm values, credential paths or response bodies.
 	return execFileSync(file, args, {
@@ -189,11 +189,15 @@ function workerDigestPatch(worker: RecordValue, previous: string, corrected: str
 	];
 }
 
-function assertOnlyWorkerDigestChanged(previous: RecordValue, observed: RecordValue, corrected: string) {
+function assertOnlyWorkerDigestChanged(previous: RecordValue, observed: RecordValue, corrected: string, afterRollout = false) {
 	const expected = structuredClone(previous.spec);
 	variable(container({ spec: expected }, "platform-worker"), runtimeDigestEnv).value = corrected;
 	const identity = ({ metadata }: RecordValue) => {
 		const { generation, resourceVersion, managedFields, ...fields } = metadata;
+		if (afterRollout && fields.annotations) {
+			const { ["deployment.kubernetes.io/revision"]: revision, ...annotations } = fields.annotations;
+			fields.annotations = annotations;
+		}
 		return fields;
 	};
 	requireValue(isDeepStrictEqual(identity(previous), identity(observed)) &&
@@ -326,9 +330,9 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		const kubeconfig = privateFile("kubeconfig", oidcKubeconfig(
 			env.KUBERNETES_OIDC_AUDIENCE!, fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url)), ca,
 		));
-		const kube = (args: string[], timeout?: number, input?: string) => run("kubectl", [
+		const kube = (args: string[], timeout?: number) => run("kubectl", [
 			"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
-		], { timeout, input });
+		], { timeout });
 		const get = (...args: string[]) => JSON.parse(kube(["get", ...args, "-o", "json"]));
 		const helm = (args: string[], timeout?: number) => run("helm", ["--kubeconfig", kubeconfig, "--namespace", namespace, ...args], {
 			timeout, env: { ...env, HELM_DRIVER: "secret" },
@@ -356,13 +360,14 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			assertRepairBase(inputs, initial);
 			const { previousDigest, runtimeHostDigest } = inputs.repair;
 			if (initial.liveRuntimeDigest === previousDigest) {
-				const changes = workerDigestPatch(initial.liveWorker, previousDigest, runtimeHostDigest);
+				const patchFile = privateFile("runtime-host-patch.json", JSON.stringify(
+					workerDigestPatch(initial.liveWorker, previousDigest, runtimeHostDigest),
+				));
 				const patch = (dryRun: boolean) => {
 					try {
 						return JSON.parse(kube(
-							["patch", "deployment", workerName, "--type=json", "--patch-file=/dev/stdin", "-o", "json",
+							["patch", "deployment", workerName, "--type=json", "--patch-file", patchFile, "-o", "json",
 								...(dryRun ? ["--dry-run=server"] : [])],
-							undefined, JSON.stringify(changes),
 						));
 					} catch {
 						throw new MaintenanceError("ACK_4405_WORKER_PATCH_REJECTED");
@@ -375,13 +380,35 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			kube(["rollout", "status", `deployment/${workerName}`, "--timeout=10m"], 620_000);
 			const result = read();
 			assertRepairBase(inputs, result);
-			assertOnlyWorkerDigestChanged(initial.liveWorker, result.liveWorker, runtimeHostDigest);
+			assertOnlyWorkerDigestChanged(initial.liveWorker, result.liveWorker, runtimeHostDigest, true);
 			safeReceipt(report, env, selected, inputs, result);
 			return;
 		}
 		requireValue(initial.latest.status === "deployed" && initial.latest.revision === initial.deployed?.revision &&
 			initial.liveRuntimeDigest === inputs.repair.runtimeHostDigest, "RUNTIME_REPAIR_REQUIRED");
 		if (initial.runtimeDigest !== initial.liveRuntimeDigest) assertRepairBase(inputs, initial);
+		const { assertCodexTrialNetworkScope, assertCodexTrialNetworkConfiguration, deriveNetworkPolicyDeploymentConfigV1 } =
+			await import("./networkpolicy-enforcement.mjs");
+		const networkFiles = Object.fromEntries(
+			["configuration.mjs", "deployment.mjs", "template-publication.mjs", ...workerNetworkFiles]
+				.filter((key) => Object.hasOwn(initial.workerConfiguration.data, key))
+				.map((key) => [key, privateFile(key, secretBytes(initial.workerConfiguration, key))]),
+		);
+		const bootstrapFile = privateFile("network-source.json", JSON.stringify({
+			schemaVersion: 1, ...initial.target,
+			objects: [{ kind: "Secret", name: inputs.workerConfiguration.name, files: networkFiles }],
+		}));
+		const observedDocuments = documents(initial.manifest);
+		deployment(observedDocuments, workerName).spec.template.spec = initial.liveWorker.spec.template.spec;
+		try {
+			const { projected } = await deriveNetworkPolicyDeploymentConfigV1({
+				namespace, renderedManifest: observedDocuments.map((doc) => JSON.stringify(doc)).join("\n---\n"),
+				bootstrapInputsFile: bootstrapFile,
+			});
+			assertCodexTrialNetworkConfiguration(projected);
+		} catch {
+			throw new MaintenanceError("ACK_4405_NETWORK_DECLARATION_REJECTED");
+		}
 		const targetFile = privateFile("target.json", JSON.stringify(initial.target));
 		const templateManifest = privateFile("templates.json", JSON.stringify({
 			schemaVersion: 1, commitSha: inputs.codex.source, platform: "linux/amd64",
@@ -396,21 +423,6 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 		}));
 		const list = privateFile("template-jobs.json", JSON.stringify({ schemaVersion: 1, jobs: [jobPath] }));
 		const { prepareTemplatePreflight } = await import("./prepare-template-preflight.ts");
-		const { assertCodexTrialNetworkScope, assertCodexTrialNetworkConfiguration, deriveNetworkPolicyDeploymentConfigV1 } =
-			await import("./networkpolicy-enforcement.mjs");
-		const networkFiles = Object.fromEntries(
-			["configuration.mjs", "deployment.mjs", "template-publication.mjs", ...workerNetworkFiles]
-				.filter((key) => Object.hasOwn(initial.workerConfiguration.data, key))
-				.map((key) => [key, privateFile(key, secretBytes(initial.workerConfiguration, key))]),
-		);
-		const bootstrapFile = privateFile("network-source.json", JSON.stringify({
-			schemaVersion: 1, ...initial.target,
-			objects: [{ kind: "Secret", name: inputs.workerConfiguration.name, files: networkFiles }],
-		}));
-		const { projected } = await deriveNetworkPolicyDeploymentConfigV1({
-			namespace, renderedManifest: initial.manifest, bootstrapInputsFile: bootstrapFile,
-		});
-		assertCodexTrialNetworkConfiguration(projected);
 		const [job] = await prepareTemplatePreflight(list, templateManifest, directory, root, inputs.codex.source,
 			kubeconfig, namespace, targetFile, { trustedTrialTarget: targetFile }, initial.manifest);
 		requireValue(job, "QUALIFICATION_INPUT");

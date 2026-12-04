@@ -1300,7 +1300,9 @@ Deployment 的 digest 环境值。执行器核对已部署 Helm revision、relea
 正式 App 发布的 linux/amd64 回执，以及原挂载配置的字节摘要和 digest 断言。服务端 dry-run
 须确认现场 Worker 的 spec 只有该字段发生变化。真实 patch 通过 Kubernetes JSON Patch 测试
 Worker UID、resourceVersion 和原字段值，保留现场副本数、凭据引用和其他字段。安装身份、
-原 Helm 记录和供给在 patch 前再次回读。已应用相同 overlay 的重试只回读。
+原 Helm 记录和供给在 patch 前再次回读。两次 patch 调用读取同一私有文件。rollout 回读允许
+控制器更新 `deployment.kubernetes.io/revision`，并核对 Worker spec、UID 和其他元数据。
+已应用相同 overlay 的重试只回读。
 
 Helm revision 与历史保留原值。回执同时报告 `runtimeHostDigest`、`liveRuntimeHostDigest`、
 `liveDiffersFromHelm`、`deployedRevision`、`latestRevision` 和 `latestReleaseStatus`。如果最新
@@ -1311,8 +1313,8 @@ overlay 带入仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。
 
 `qualify-codex` 复用单模板准备、隔离范围核对和真实模型资格工具。App 与 Codex 可以引用
 不同的官方发布，资格输入中的 Codex digest 必须匹配已部署和活动 Worker 的原试验绑定。
-资格使用独立 ECI Pod、用途凭据和临时工作区。沿原门禁从当前挂载 Worker 配置推导和验证
-NetworkPolicy 声明，并拒绝 ACS 维护网络证据。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
+资格使用独立 ECI Pod、用途凭据和临时工作区。沿原门禁从现场 Worker Pod spec 和它挂载的
+配置推导并验证 NetworkPolicy 声明，同时拒绝 ACS 维护网络证据。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
 候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
 
 #### 受保护供给
