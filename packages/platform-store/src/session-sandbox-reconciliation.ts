@@ -360,6 +360,17 @@ async function lockedContext(
 	const verified = state.verified;
 	if (!verified) return waiting("workload_not_ready");
 	const deployment = verifiedSessionDeploymentV1(verified);
+	// A lease that already froze this source may finish against the original
+	// generation. A newly queued Session cannot acquire a legacy Agent PVC.
+	if (
+		deployment.skills?.length &&
+		!deployment.skillDeliveryImage &&
+		!isDeepStrictEqual(
+			(payload as { deployment?: unknown }).deployment,
+			deployment,
+		)
+	)
+		return waiting("configuration_pending");
 	if (
 		state.phase !== "ready" ||
 		state.verifiedRevision === null ||

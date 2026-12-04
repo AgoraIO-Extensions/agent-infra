@@ -516,9 +516,12 @@ export function createKubernetesRuntimeAdapterV1(options: {
 		object: T,
 		value: AgentWorkloadDesiredV1,
 		recovery = false,
+		expectedUid?: string,
 	): Promise<T> {
 		const kind = object.kind as WorkloadResourceKind;
 		const current = await client.read<T>(kind, object.metadata?.name ?? "");
+		if (expectedUid !== undefined && current?.metadata?.uid !== expectedUid)
+			throw new WorkloadKubernetesError("conflict");
 		if (current) {
 			own(current, value.agentId, value.workloadRevision, value.fence);
 			if (current.metadata?.deletionTimestamp)
@@ -2131,7 +2134,14 @@ export function createKubernetesRuntimeAdapterV1(options: {
 				);
 			}
 			// Recovery can create or adopt an exact object; it never repairs an unbound UID.
-			const applied = await put(workload, value, recovery);
+			const applied = await put(
+				workload,
+				value,
+				recovery,
+				workspaceAdoption && !value.persistentVolume
+					? current?.metadata?.uid
+					: undefined,
+			);
 			if (!applied.metadata?.uid || !applied.metadata.generation)
 				throw new WorkloadKubernetesError("unavailable");
 			return {

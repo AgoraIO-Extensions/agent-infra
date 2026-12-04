@@ -1670,6 +1670,75 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		return { work, itemId, store };
 	}
 
+	it("waits for bounded Skill delivery before preparing a new Session while resuming a frozen PVC claim", async () => {
+		const { itemId, work, store } =
+			await seedSandboxPrepareIntent("skill-delivery");
+		const sha = "a".repeat(64);
+		const skill = {
+			schemaVersion: 1,
+			agentId: "agent-dispatch",
+			agentVersion: "version-1",
+			skillVersion: {
+				schemaVersion: 1,
+				skillId: "skill",
+				skillVersionId: "version",
+				provider: "system",
+				version: "1.0.0",
+				packageObjectVersion: "bytes",
+				packageDigest: sha,
+				manifestDigest: sha,
+				signatureDigest: sha,
+			},
+			manifest: {
+				schemaVersion: 1,
+				name: "test-skill",
+				version: "1.0.0",
+				entryPath: "SKILL.md",
+				files: [{ path: "SKILL.md", sizeBytes: 1, sha256: sha }],
+				packageDigest: sha,
+			},
+			targetPath: ".agents/skills/test-skill",
+			readOnly: true,
+			grant: {
+				schemaVersion: 1,
+				tools: [],
+				connections: [],
+				fileRoots: [],
+				networkOrigins: [],
+				scripts: false,
+			},
+		};
+		try {
+			const [row] =
+				await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
+			const legacy = {
+				...row?.state.verified.deployment,
+				skillGenerationId: sha,
+				skills: [skill],
+			};
+			await client`update platform.workload_reconciliations set state=jsonb_set(state,'{verified,deployment}',${client.json(legacy)}) where agent_id='agent-dispatch'`;
+			await client`update platform.outbox_items set payload=payload-'deployment'-'modelProjection' where id=${itemId}`;
+			await client`update platform.session_sandbox_allocations set resource_policy=null, resource_observation=null, status='allocated' where conversation_id=${work.conversationId}`;
+			const request = {
+				schemaVersion: 1 as const,
+				itemId,
+				workerId: "skill-delivery",
+				leaseDurationMs: 30_000,
+			};
+			await expect(
+				store.claimSandboxReconciliation(request),
+			).resolves.toBeNull();
+			await client`update platform.outbox_items set available_at=now(), payload=payload || jsonb_build_object('deployment', ${client.json(legacy)}::jsonb) where id=${itemId}`;
+			await expect(
+				store.claimSandboxReconciliation(request),
+			).resolves.toMatchObject({
+				deployment: { skillGenerationId: sha, skills: [skill] },
+			});
+		} finally {
+			await store.close();
+		}
+	});
+
 	it("freezes a versioned executor instance before Pod creation and rejects another UID under its original attempt", async () => {
 		const { itemId, work, store } = await seedSandboxPrepareIntent(
 			"executor-instance-v2",
