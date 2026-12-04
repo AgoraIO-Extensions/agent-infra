@@ -1323,8 +1323,18 @@ pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历
 分流，并回读同一资源版本。真实测量启动前复查紧邻后继。沿原门禁从现场 Worker Pod spec
 和它挂载的配置验证 NetworkPolicy
 声明，同时拒绝 ACS 维护网络证据。子进程沿用模板工具的 Pod 就绪、模型测量与资源清理时限，
-外层执行使用现有 90 分钟 workflow 作业预算。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。当前 Worker 绑定之外的恢复候选及其既有 unknown 资格沿原
-候选资格和采用流程处理，后续业务验收在原恢复 Issue 取证。
+外层执行使用现有 90 分钟 workflow 作业预算。回执记录 `networkDataplaneVerified: false`。结果表示本次单模板实测。
+
+原 SDK 恢复候选的接线合同使用受保护入口的独立测量用途，范围见
+[工程 Spec §10.3](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#隔离环境的-sig-core-冷启动试验)。
+先回读原业务绑定与 NetworkPolicy 声明，再核对候选的官方发布、架构和精确镜像仓引用。
+候选资格只挂载测量临时卷。实际测量成功并完成原资源清理核对后，按下述受保护供给交付
+本次候选采用所需的原始回执。公开回执只报告脱敏状态与绑定。
+
+候选回执在有效期内交给原 `runtime-inputs` 以及批准的正式模板目录发布流程。采用需核对原
+安装、目录基线、版本条件及 API/Worker 实际装配，再回读正式发布记录。中断后先核实原
+发布操作及实际部署。已停止的原会话分配保持停止，等待原授权入口恢复。实际业务恢复与
+回退回收由原恢复验收记录取证。
 
 #### 受保护供给
 
@@ -1360,11 +1370,31 @@ pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历
 Pod、Deployment、ReplicaSet、StatefulSet、Job 和 Sandbox 列表。Helm 记录使用两个具名 Secret
 的 `get`，即绑定记录和紧邻后继。原绑定为 `v29` 时，授权名称固定为
 `sh.helm.release.v1.ack4519-d215.v29` 和 `sh.helm.release.v1.ack4519-d215.v30`。
-维修与资格所需的持久 Secret 读取均以 `resourceNames` 限定。唯一持久资源写权限为具名 Worker Deployment 的
-`patch`。Worker rollout 要求具名 Deployment 的 `get/list/watch`。
+维修与资格所需的持久 Secret 读取均以 `resourceNames` 限定。维修的持久资源写权限为具名
+Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/list/watch`。
 
 测量还需要创建、读取和清理其自有临时 Pod、Secret、PVC、ServiceAccount 和 NetworkPolicy，
 执行 Pod/相关资源的 `wait` 所需的 `get/list/watch`，以及测量 Pod 的 `pods/exec` 和
 `pods/portforward`。现有测量工具核对 ownership。首次启用须验证所列权限和原供给。
 若既有授权无法限制临时 Secret 的读写范围，保留资格启用缺口用于现场核对。
-回执仅输出固定字段，私有文件和子进程输出留在该次执行器的私有临时目录。
+私有文件和子进程输出留在该次执行器的私有临时目录，候选采用回执按以下合同交付。
+
+#### 候选回执交付合同
+
+原安装供给维护者通过原私有渠道预置 `ack-community-m1-4405` 内的具名 Secret
+`ack4405-codex-candidate-receipt`。受保护 main 上的 `ack-4405-maintenance` OIDC 主体
+负责向该目标交付，使用该命名空间内对该 Secret 的 `get`、`patch`，以
+`resourceNames` 限定。原正式发布执行身份仅需该目标的具名 `get`，把读取的原始字节
+写入发布进程私有临时文件供 `runtime-inputs` 消费。两端无需为交付取得 Secret 的
+`list`、`watch`、`create` 或 `delete` 权限，原 `ack4405-maintenance` 输入继续只读。
+
+测量前固定原操作引用（workflow run 与 attempt）、安装与 namespace UID、候选来源和
+`linux/amd64` Digest。证据按原验证生命周期确定有效期。完成后用目标 UID、resourceVersion
+和原登记值进行 CAS，将成功候选验证文件、模板预检及容量回执的原始字节和摘要作为同一组
+提交。交付只含原采用入口所需证据，凭据、完整测量输出与原始会话内容留在执行边界。
+
+成功路径在清理执行器私有临时目录前，从具名目标回读并核对同一 UID、原操作引用、绑定和
+各文件的原始字节摘要，匹配后才能报告交付成功。失败、错绑定、已过期或交付无法确认时
+保持不可采用。异常退出后依原规则清理临时凭据；若写入结果不明，以原操作引用回读具名
+目标核实原提交，禁止以新测量重发。发布侧读取时复核同一组绑定、摘要与有效期，再进入
+原正式采用检查。
