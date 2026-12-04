@@ -154,6 +154,21 @@ describe("normal WeCom stream", () => {
 			updates: ["前文", null, "前文正文🙂"],
 		},
 		{
+			name: "a split opening tag after Unicode text",
+			deltas: ["İstanbul<Th", "InK>隔离样本</think>正文"],
+			updates: ["İstanbul", "İstanbul正文"],
+		},
+		{
+			name: "a split orphan closing tag before an inline block",
+			deltas: ["前文</th", "ink> <think>隔离样本</think>后文"],
+			updates: ["前文", "前文后文"],
+		},
+		{
+			name: "an orphan closing tag before a partial opening tag",
+			deltas: ["前文</think> <Th", "InK>隔离样本</think>正文"],
+			updates: ["前文", "前文正文"],
+		},
+		{
 			name: "the approved split-indentation exception",
 			deltas: ["前文\n  ", "<Th", "ink>隔离样本", "</think>正文"],
 			updates: ["前文\n  ", null, null, "前文\n  正文"],

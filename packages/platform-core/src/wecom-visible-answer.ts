@@ -37,6 +37,7 @@ const reasoningNames = [
 ];
 const openingTags = reasoningNames.map((name) => `<${name}>`);
 const closingTags = reasoningNames.map((name) => `</${name}>`);
+const reasoningTags = [...openingTags, ...closingTags];
 const reasoningTag = reasoningNames.join("|");
 const closingPattern = closingTags.join("|");
 const findClose = new RegExp(closingPattern, "iu");
@@ -121,15 +122,14 @@ export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 				);
 				continue;
 			}
-			// Hermes holds partial opening tags and removes orphan closing tags.
-			const lower = buffer.toLowerCase();
-			const lastAngle = lower.lastIndexOf("<");
-			const suffix = lastAngle < 0 ? "" : lower.slice(lastAngle);
+			// The Agent scrubber holds partial tags and removes completed orphan closers.
+			const lastAngle = buffer.lastIndexOf("<");
+			const suffix = lastAngle < 0 ? "" : buffer.slice(lastAngle).toLowerCase();
 			if (
 				suffix &&
-				openingTags.some((tag) => tag !== suffix && tag.startsWith(suffix))
+				reasoningTags.some((tag) => tag !== suffix && tag.startsWith(suffix))
 			) {
-				visible += buffer.slice(0, lastAngle);
+				visible += buffer.slice(0, lastAngle).replace(orphanClosingTag, "");
 				held = buffer.slice(lastAngle);
 			} else {
 				visible += buffer.replace(orphanClosingTag, "");
