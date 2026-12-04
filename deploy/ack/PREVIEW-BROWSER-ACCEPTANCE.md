@@ -11,16 +11,29 @@
 Claude 和 OpenCode 各有独立 run。Codex 和 Pi 可各加一条。每条 UUID 都须唯一。有效期最多八小时。
 
 同槽位 `lane.json.browserAcceptanceSite` 登记 `origin`、`accessRule`、`controllerNamespace`、
-证书 `issuer`（具名 ClusterIssuer）、`sandboxCidrs` 和 `operatorCidrs`。每组最多八条，IPv4 为 `/24` 到 `/32`，
+证书 `issuer`（具名 ClusterIssuer）、`sandboxCidrs`、`operatorCidrs` 和具名 `operatorUser`。每组最多八条，IPv4 为 `/24` 到 `/32`，
 IPv6 为 `/64` 到 `/128`。核对应为 `new-magic-nginx` 控制器实际看到的浏览器 Sandbox 出口、授权测试人员和
 部署验证端来源，核对控制器 namespace 中 `app.kubernetes.io/name=ingress-nginx` 的入口路径。
 TLS 使用该命名空间的 `browser-acceptance-site-tls`；实际 DNS、证书授权和来源由发布负责人取证。
 
-集群准入维护方在 `agent-infra-preview-control` 下维护具名、不可变 ConfigMap。名称为
-`browser-acceptance-` 加 hostname UTF-8 SHA-256 的前 40 字符。`data["registration.json"]` 含
-`schemaVersion: 1`、`slot`、`namespace`、`clusterUid`、可选 `namespaceUid` 和上述 lane 登记六字段。
-该对象由获准的准入身份管理，预览 writer 仅需读取该具名对象。host 对应唯一对象，跨槽位请求无法借用。
-已有安装可固定 UID；初次安装可省略该项，执行器在有 UID 的 namespace 上绑定运行及回执。
+集群准入维护方使用 [现有集群 UID 验证的材料安装者](PREVIEW-DEPLOY-MATERIALS.md) 和独立确认的登记文件。
+文件含 `schemaVersion: 1`、`slot`、`namespace`、`clusterUid`、可选 `namespaceUid` 和上述 lane 登记字段。
+
+```bash
+AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/preview-browser-acceptance-control.ts \
+  configure p2 /absolute/path/approved-private-config <private-commit> /absolute/path/registration.json
+```
+
+供应命令校验私有 main 提交、独立登记和现场集群。先安装并回读仅覆盖具名 fixture Ingress、Certificate 和
+RoleBinding 的准入与读权限，再配置同槽位既有准入的窄范围例外，最后发布
+`agent-infra-preview-control/browser-acceptance-<hostname-sha256-prefix>` 不可变 ConfigMap。
+名称后缀为 hostname UTF-8 SHA-256 前 40 字符。每个 host 只能绑定一个槽位。配置投递和 writer 写入前
+都重新验证该具名对象。配置或登记固定的 UID 都须与实际匹配，跨分支替换在销毁前拒绝。
+初次安装可省略两个固定 UID，执行器在创建后用实际 UID 绑定运行及回执。
+
+撤销使用同一命令的 `revoke` 操作和原登记文件。可使用仍属于私有 main 历史的原批准提交。
+撤销时先用 UID 和 resourceVersion 移除登记和现场匹配的固定入口权限，恢复原准入规则，再移除 fixture 读权限。
+改变 host、UID 或 operator 主体时，先撤销已有登记，再供应新登记。
 
 入口只公开 `/runs/<uuid>` 与该次 run 的具体子路径。来源范围由 Ingress 执行，网络策略仅接收具名
 Ingress 控制器的 TCP 8080 并禁止站点外联。run UUID 用于证据关联。发起实际普通 Web 验收前，从候选
@@ -28,8 +41,8 @@ Sandbox 正向核实访问，从规则外来源核实拒绝。部署验证端按
 
 ## 具名 operator 证据
 
-为已授权的 operator 在同槽位绑定 `browser-acceptance-site-reader` Role，并提供既有的具名 namespace 读权限。
-在可信的公有源码 checkout 上使用该只读身份。
+部署时为登记的 operator 绑定同槽位 `browser-acceptance-site-reader` Role。安装命令提供该槽位具名
+namespace 的最小读取权限。使用可信的公有源码 checkout 和此只读身份。
 
 ```bash
 node deploy/ack/preview-browser-acceptance-evidence.ts p2 /absolute/path/kubeconfig /absolute/path/evidence.jsonl

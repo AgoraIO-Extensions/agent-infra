@@ -145,5 +145,19 @@ rules:
     resources: [secrets]
     resourceNames: [preview-slot-status]
     verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-reader
+  namespace: {{ $namespace }}
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: {{ .operatorUser | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-reader
 {{- end }}
 {{- end }}

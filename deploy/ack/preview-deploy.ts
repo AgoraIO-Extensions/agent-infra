@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { acceptPreview, type PreviewAcceptance } from "./preview-accept.ts";
-import { readPreviewBrowserSite, verifyBrowserSiteAdmission } from "./preview-browser-acceptance-site.ts";
+import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { bootstrapPreviewInstallation, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
@@ -225,7 +225,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				Object.assign(env, networkPolicyEnvironment(laneRoot, inputs.slot));
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
 				const browserSite = await readPreviewBrowserSite(slot, liveUid);
-				if (browserSite) verifyBrowserSiteAdmission(browserSite, liveUid(), kube);
+				const fixtureUid = browserSite && precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube);
 				validatePreviewRoleBindings(slot, kube);
 				const { verifyPreviewSlotMaterial, verifyPreviewMaterialProjection } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-material.ts")).href);
 				const { verifyPreviewPullImages } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-registry-pull.ts")).href);
@@ -242,13 +242,15 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
 				assertMaterialsCurrent?.();
+				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace,
 					previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT), uid => { assertMaterialsCurrent?.(); destroy(uid); },
-					(runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot));
+					(runId, attempt) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot), fixtureUid);
 				const prepared = restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
 				assertMaterialsCurrent?.();
 				const uid = bootstrapPreviewInstallation(slot, work, env, kube);
+				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				persistPreviewMaterial(slot, prepared);
 				const rollout = await applyPreviewHelm({ slot, env, work, namespaceUid: uid, kube, helm, log: fd, browserSite, assertMaterialsCurrent });
 				const after = previewStatus("status", env);

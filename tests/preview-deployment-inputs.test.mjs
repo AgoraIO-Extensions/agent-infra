@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { browserSiteAdmissionName } from "../deploy/ack/preview-browser-acceptance-site.ts";
 import { networkPolicyEnvironment } from "../deploy/ack/preview-deploy.ts";
 import {
 	packInputs,
@@ -191,6 +192,7 @@ function publisher(t, slot, command) {
 		data,
 	});
 	const sourceFile = join(dir, "source.json");
+	const browserControl = join(dir, "browser-control.json");
 	const writeSource = (extra = {}) =>
 		writeFileSync(
 			sourceFile,
@@ -222,7 +224,14 @@ function publisher(t, slot, command) {
 			t.data=v.data;fs.writeFileSync(target,JSON.stringify(t));console.log("secret");
 		}else if(args.includes(${JSON.stringify(`${slot}-input-source`)})){process.stdout.write(fs.readFileSync(${JSON.stringify(sourceFile)}));}
 		else if(args.includes(${JSON.stringify(`${slot}-deploy-input`)})){process.stdout.write(fs.readFileSync(target));}
-		else process.exit(1);
+		else if(fs.existsSync(${JSON.stringify(browserControl)})){
+			const live=JSON.parse(fs.readFileSync(${JSON.stringify(browserControl)}));
+			if(args.includes("get")&&args.includes("namespace")&&args.includes("kube-system"))process.stdout.write(live.clusterUid);
+			else if(args.includes("get")&&args.includes("namespace")&&args.includes(${JSON.stringify("agent-infra-preview-" + slot)})){
+				if(live.namespace)process.stdout.write(JSON.stringify(live.namespace));
+			}else if(args.includes("get")&&args.includes("configmap")&&live.registration&&args.includes(live.registration.metadata.name))process.stdout.write(JSON.stringify(live.registration));
+			else process.exit(1);
+		}else process.exit(1);
 	`,
 		{ mode: 0o700 },
 	);
@@ -250,6 +259,7 @@ function publisher(t, slot, command) {
 		writeSource,
 		requests,
 		kubeRequests,
+		browserControl,
 	};
 }
 
@@ -858,4 +868,48 @@ test("custom File Exchange public keys are delivered without fetching checkpoint
 			.filter((args) => args.includes(":(literal)" + credential))
 			.every((args) => args.includes(":(exclude,literal)" + credential)),
 	);
+});
+
+test("published fixture inputs require approved host registration and reject a fixed-UID replacement before Secret access", (t) => {
+	const f = publisher(t, "p2", "deploy");
+	const namespace = "agent-infra-preview-p2";
+	const uid = "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff";
+	const host = "approved-browser.example.test";
+	const laneFile = f.file("environments/p2/lane.json");
+	const lane = JSON.parse(readFileSync(laneFile));
+	const site = {
+		origin: "https://" + host, accessRule: "controlled-fixture", issuer: "letsencrypt-http01",
+		controllerNamespace: "ingress-system", sandboxCidrs: ["192.0.2.1/32"], operatorCidrs: ["192.0.2.2/32"],
+		operatorUser: "browser-receipt-operator",
+	};
+	writeFileSync(laneFile, JSON.stringify({ ...lane, productionHosts: ["production.example.test"], browserAcceptanceSite: site }));
+	writeFileSync(f.file("environments/p2/browser-acceptance-site.json"), JSON.stringify({
+		schemaVersion: 1, slot: "p2", origin: site.origin, accessRule: site.accessRule,
+		expiresAt: new Date(Date.now() + 30 * 60_000).toISOString().replace(/\.\d+Z$/, "Z"),
+		runs: ["claude", "opencode"].map((template, i) => ({ template, id: uid.slice(0, -1) + i, readDelayMs: 0 })),
+	}));
+	const source = f.commit();
+	const request = (branch) => writeFileSync(f.event, JSON.stringify({ inputs: { command: "deploy", slot: "p2", branch, replace: true } }));
+	const branch = "feature/approved";
+	request(branch);
+	const registered = { apiVersion: "v1", kind: "ConfigMap", immutable: true,
+		metadata: { name: browserSiteAdmissionName(host), namespace: "agent-infra-preview-control", uid: "trusted-registration" },
+		data: { "registration.json": JSON.stringify({ schemaVersion: 1, slot: "p2", namespace, namespaceUid: uid,
+			clusterUid: lane.cluster.kubeSystemUid, ...site }) } };
+	const live = {
+		clusterUid: lane.cluster.kubeSystemUid,
+		namespace: { metadata: { uid, name: namespace, labels: { "agent-infra.agora.io/environment": "p2" },
+			annotations: { "agent-infra.agora.io/p2-created-branch-sha256": createHash("sha256").update(branch).digest("hex") } } },
+	};
+	const saved = readFileSync(f.secretFile);
+	writeFileSync(f.browserControl, JSON.stringify(live));
+	assert.throws(() => publishInputs(f.env));
+	writeFileSync(f.browserControl, JSON.stringify({ ...live, registration: registered }));
+	request("feature/other");
+	assert.throws(() => publishInputs(f.env), /PREVIEW_BROWSER_SITE_INVALID/);
+	assert.deepEqual(readFileSync(f.secretFile), saved);
+	assert.ok(!readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
+	request(branch);
+	assert.equal(publishInputs(f.env).commit, source);
+	assert.ok(readFileSync(f.kubeRequests, "utf8").includes("p2-deploy-input"));
 });

@@ -5,6 +5,7 @@ import { request } from "node:https";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { labelsSatisfySelectorV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { browserSiteName, validateBrowserSiteIngress, type BrowserSiteProjection } from "./preview-browser-acceptance-site.ts";
 import { previewNamespace, previewSlot } from "./preview-slot.ts";
 
@@ -18,11 +19,46 @@ export type BrowserSiteEvidence = {
 	binding: Binding; podUid: string; instance: string; expiresAt: string; runs: BrowserSiteProjection["runs"];
 };
 
+function helmOwned(object: any, name: string, namespace: string) {
+	const { metadata } = object;
+	assert(metadata?.name === name && metadata.namespace === namespace && metadata.uid && !metadata.deletionTimestamp &&
+		metadata.labels?.["app.kubernetes.io/managed-by"] === "Helm" &&
+		metadata.annotations?.["meta.helm.sh/release-name"] === "agent-infra" &&
+		metadata.annotations["meta.helm.sh/release-namespace"] === namespace, invalid);
+	return metadata.uid as string;
+}
+
+function verifyBrowserIsolation(site: BrowserSiteProjection, labels: Record<string, string>, kube: Kube) {
+	const namespace = site.binding.namespace;
+	const read = (kind: string, name: string) => JSON.parse(kube(["get", kind, name, "-n", namespace, "-o", "json"]));
+	const policy = read("networkpolicy", browserSiteName);
+	const uid = helmOwned(policy, browserSiteName, namespace);
+	assert(isDeepStrictEqual({ ...policy.spec, egress: policy.spec?.egress ?? [] }, {
+		podSelector: { matchLabels: { "app.kubernetes.io/name": browserSiteName } },
+		policyTypes: ["Ingress", "Egress"],
+		ingress: [{
+			from: [{
+				namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": site.controllerNamespace } },
+				podSelector: { matchLabels: { "app.kubernetes.io/name": "ingress-nginx" } },
+			}],
+			ports: [{ port: 8080, protocol: "TCP" }],
+		}],
+		egress: [],
+	}), invalid);
+	const list = JSON.parse(kube(["get", "networkpolicy", "-n", namespace, "-o", "json"])).items;
+	assert(Array.isArray(list) && list.some(item => item.metadata?.uid === uid) && list.every(item =>
+		item.metadata?.namespace === namespace &&
+		(item.metadata.uid === uid || !labelsSatisfySelectorV1(labels, item.spec?.podSelector) ||
+			(!item.spec?.ingress?.length && !item.spec?.egress?.length))), invalid);
+	return uid;
+}
+
 function installedPod(binding: Binding, kube: Kube) {
 	const { namespace, namespaceUid, image } = binding;
 	const ns = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
 	const read = (kind: string, name: string) => JSON.parse(kube(["get", kind, name, "-n", namespace, "-o", "json"]));
 	const owner = read("statefulset", browserSiteName);
+	helmOwned(owner, browserSiteName, namespace);
 	const pod = read("pod", podName);
 	const [container] = pod.spec?.containers ?? [];
 	const [status] = pod.status?.containerStatuses ?? [];
@@ -32,6 +68,7 @@ function installedPod(binding: Binding, kube: Kube) {
 		owner.metadata?.namespace === namespace && owner.metadata.name === browserSiteName && owner.metadata.uid && !owner.metadata.deletionTimestamp &&
 		owner.spec?.replicas === 1 && owner.status?.readyReplicas === 1 && owner.status.observedGeneration === owner.metadata.generation &&
 		pod.metadata?.namespace === namespace && pod.metadata.name === podName && pod.metadata.uid && !pod.metadata.deletionTimestamp &&
+		pod.metadata.labels?.["app.kubernetes.io/name"] === browserSiteName &&
 		pod.metadata.ownerReferences?.length === 1 && pod.metadata.ownerReferences[0].kind === "StatefulSet" &&
 		pod.metadata.ownerReferences[0].name === browserSiteName && pod.metadata.ownerReferences[0].uid === owner.metadata.uid &&
 		pod.spec.automountServiceAccountToken === false && !pod.spec.initContainers?.length && pod.spec.containers.length === 1 &&
@@ -52,7 +89,7 @@ function installedPod(binding: Binding, kube: Kube) {
 		]) &&
 		pod.status.containerStatuses.length === 1 && status.name === "site" && status.containerID && status.ready === true && status.restartCount === 0 &&
 		(realImage === image || realImage === digest), invalid);
-	return { uid: pod.metadata.uid as string, containerId: status.containerID as string, projection: pod.spec.volumes[0].configMap.name as string };
+	return { uid: pod.metadata.uid as string, containerId: status.containerID as string, projection: pod.spec.volumes[0].configMap.name as string, labels: pod.metadata.labels as Record<string, string> };
 }
 
 function validReceipt(value: any, runs: BrowserSiteEvidence["runs"]) {
@@ -122,13 +159,29 @@ export function probeBrowserSiteHttps(host: string, path: string, port = 443): P
 export async function verifyPreviewBrowserSite(site: BrowserSiteProjection, revision: number, kube: Kube, probe = probeBrowserSiteHttps): Promise<BrowserSiteEvidence> {
 	const binding = { ...site.binding, revision };
 	const read = (kind: string, name: string) => JSON.parse(kube(["get", kind, name, "-n", binding.namespace, "-o", "json"]));
-	validateBrowserSiteIngress(site, read("ingress", browserSiteName), true);
+	const ingress = read("ingress", browserSiteName);
+	const ingressUid = helmOwned(ingress, browserSiteName, binding.namespace);
+	validateBrowserSiteIngress(site, ingress, true);
 	const service = read("service", browserSiteName);
+	helmOwned(service, browserSiteName, binding.namespace);
 	assert(service.metadata?.name === browserSiteName && service.metadata.namespace === binding.namespace && service.spec?.type === "ClusterIP" &&
 		isDeepStrictEqual(service.spec.selector, { "app.kubernetes.io/name": browserSiteName }) && service.spec.ports?.length === 1 &&
 		service.spec.ports[0].port === 8080 && service.spec.ports[0].targetPort === "http", invalid);
 	const evidence = { binding, runs: site.runs, expiresAt: site.expiresAt };
 	const installed = readEvidence(evidence, kube);
+	const isolationUid = verifyBrowserIsolation(site, installed.pod.labels, kube);
+	const reader = browserSiteName + "-reader";
+	const role = read("role", reader);
+	const grant = read("rolebinding", reader);
+	helmOwned(role, reader, binding.namespace);
+	helmOwned(grant, reader, binding.namespace);
+	const group = "rbac.authorization.k8s.io";
+	assert(isDeepStrictEqual(role.rules, [
+		{ apiGroups: [""], resources: ["pods", "pods/log"], resourceNames: [podName], verbs: ["get"] },
+		{ apiGroups: ["apps"], resources: ["statefulsets"], resourceNames: [browserSiteName], verbs: ["get"] },
+		{ apiGroups: [""], resources: ["secrets"], resourceNames: ["preview-slot-status"], verbs: ["get"] },
+	]) && isDeepStrictEqual(grant.roleRef, { apiGroup: group, kind: "Role", name: reader }) &&
+		isDeepStrictEqual(grant.subjects, [{ apiGroup: group, kind: "User", name: site.operatorUser }]), invalid);
 	const endpoints = read("endpoints", browserSiteName);
 	const subset = endpoints.subsets?.[0];
 	const address = subset?.addresses?.[0];
@@ -137,11 +190,13 @@ export async function verifyPreviewBrowserSite(site: BrowserSiteProjection, revi
 		address?.targetRef?.name === podName && address.targetRef.namespace === binding.namespace && address.targetRef.uid === installed.pod.uid &&
 		subset.ports?.length === 1 && subset.ports[0].port === 8080 && subset.ports[0].protocol === "TCP", invalid);
 	const program = read("configmap", installed.pod.projection);
+	helmOwned(program, installed.pod.projection, binding.namespace);
 	assert(program.metadata?.name === installed.pod.projection && program.metadata.namespace === binding.namespace && program.immutable === true &&
 		isDeepStrictEqual(program.binaryData, site.files) && program.data?.["package.json"] === '{"type":"module"}' &&
 		isDeepStrictEqual(JSON.parse(program.data["config.json"]), evidence), invalid);
 	for (let attempts = 0; attempts < 12; attempts++) {
 		const cert = read("certificate", browserSiteName);
+		helmOwned(cert, browserSiteName, binding.namespace);
 		assert(cert.metadata?.namespace === binding.namespace && cert.metadata.name === browserSiteName && !cert.metadata.deletionTimestamp &&
 			cert.spec.secretName === browserSiteName + "-tls" && isDeepStrictEqual(cert.spec.dnsNames, [site.host]) &&
 			cert.spec.issuerRef?.kind === "ClusterIssuer" && cert.spec.issuerRef?.name === site.issuer, invalid);
@@ -155,7 +210,11 @@ export async function verifyPreviewBrowserSite(site: BrowserSiteProjection, revi
 	}
 	const denied = await probe(site.host, "/runs/not-registered");
 	assert(denied.code === 404 && denied.instance === undefined, invalid);
-	assert(isDeepStrictEqual(installed.pod, installedPod(binding, kube)), invalid);
+	const finalRoute = read("ingress", browserSiteName);
+	assert(helmOwned(finalRoute, browserSiteName, binding.namespace) === ingressUid, invalid);
+	validateBrowserSiteIngress(site, finalRoute, true);
+	assert(isolationUid === verifyBrowserIsolation(site, installed.pod.labels, kube) &&
+		isDeepStrictEqual(installed.pod, installedPod(binding, kube)), invalid);
 	return { ...evidence, podUid: installed.pod.uid, instance: installed.instance };
 }
 

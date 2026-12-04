@@ -14,6 +14,7 @@
         "host",
         "issuer",
         "controllerNamespace",
+        "operatorUser",
         "accessCidrs",
         "expiresAt",
         "runs",
@@ -76,6 +77,10 @@
         "controllerNamespace": {
           "type": "string",
           "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "operatorUser": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9@:+_.-]{1,159}$"
         },
         "accessCidrs": {
           "type": "array",

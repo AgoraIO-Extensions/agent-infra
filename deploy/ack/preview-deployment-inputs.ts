@@ -8,6 +8,7 @@ import { parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-co
 import { prefixPattern } from "../release/image-mirror.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { parseNetworkPolicyEvidence } from "./networkpolicy-evidence.ts";
+import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -379,6 +380,20 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const config = slotKubeconfig(work, env);
 		const data = previewData(work, config, slot, env);
 		const { commit, source, remoteHead } = data;
+		if (inputs.command === "deploy") {
+			const directory = `environments/${slot}/`;
+			const fixture = data.read(directory + "browser-acceptance-site.json");
+			if (fixture) {
+				const lane = data.read(directory + "lane.json");
+				const certificate = data.read(directory + "certificate.json");
+				check(lane && certificate && typeof inputs.branch === "string" && inputs.branch &&
+					[undefined, false, true, "false", "true"].includes(inputs.replace));
+				const site = parsePreviewBrowserSite(slot, JSON.parse(fixture.toString("utf8")),
+					JSON.parse(lane.toString("utf8")), JSON.parse(certificate.toString("utf8")));
+				precheckBrowserSite(site, inputs.branch, inputs.replace === true || inputs.replace === "true",
+					args => client(config, args, env));
+			}
+		}
 		const registryBinding = inputs.command === "deploy" ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
 		const bytes = slot === "p1" ? packInputs(data.legacy(), commit, slot, acceptance)
@@ -440,7 +455,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
 			(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
 	} catch (error) {
-		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY"].includes(error.message)
+		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID"].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}

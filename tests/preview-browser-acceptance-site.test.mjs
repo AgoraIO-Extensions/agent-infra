@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
 	mkdirSync,
@@ -22,6 +23,9 @@ import {
 	validateBrowserSiteIngress,
 	verifyBrowserSiteAdmission,
 } from "../deploy/ack/preview-browser-acceptance-site.ts";
+
+import { configurePreviewBrowserSite } from "../deploy/ack/preview-browser-acceptance-control.ts";
+import { precheckBrowserSite } from "../deploy/ack/preview-browser-acceptance-site.ts";
 
 const uid = "27834f22-bc75-4d66-bf56-ff28f4a87570";
 const now = Date.parse("2026-12-04T14:00:00Z");
@@ -56,6 +60,7 @@ function laneFixture(t, id) {
 		issuer: "preview-dns",
 		sandboxCidrs: ["192.0.2.2/32"],
 		operatorCidrs: ["192.0.2.3/32"],
+		operatorUser: "preview-browser-verifier",
 	};
 	const lane = {
 		namespace,
@@ -344,6 +349,12 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		rendered.find(
 			(object) => object?.kind === kind && object.metadata?.name === name,
 		);
+	for (const object of rendered.filter(item => item?.metadata?.name?.startsWith(name))) {
+		object.metadata.uid = object.kind + "-uid";
+		object.metadata.labels = { ...object.metadata.labels, "app.kubernetes.io/managed-by": "Helm" };
+		object.metadata.annotations = { ...object.metadata.annotations,
+			"meta.helm.sh/release-name": "agent-infra", "meta.helm.sh/release-namespace": ns };
+	}
 	const owner = find("StatefulSet");
 	Object.assign(owner.metadata, { uid: "set-uid", generation: 1 });
 	owner.status = { readyReplicas: 1, observedGeneration: 1 };
@@ -352,6 +363,7 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 			name: name + "-0",
 			namespace: ns,
 			uid: podUid,
+			labels: owner.spec.template.metadata.labels,
 			ownerReferences: [{ name, kind: "StatefulSet", uid: "set-uid" }],
 		},
 		spec: structuredClone(owner.spec.template.spec),
@@ -383,6 +395,11 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 			object.metadata?.name === pod.spec.volumes[0].configMap.name,
 	);
 	const service = find("Service");
+	const policy = find("NetworkPolicy");
+	const reader = kind => rendered.find(object => object?.kind === kind && object.metadata?.name === name + "-reader");
+	const role = reader("Role");
+	const rolebinding = reader("RoleBinding");
+	const additional = [];
 	const binding = { ...project.binding, revision: 1 };
 	const startup = { binding, podUid, instance, sequence: 0 };
 	const readback = {
@@ -408,6 +425,9 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		certificate: cert,
 		configmap: program,
 		service,
+		networkpolicy: policy,
+		role,
+		rolebinding,
 		endpoints,
 		namespace: {
 			metadata: {
@@ -443,6 +463,7 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 			assert.equal(args[4], ns);
 			return JSON.stringify(marker);
 		}
+		if (args[1] === "networkpolicy" && args[2] === "-n") return JSON.stringify({ items: [policy, ...additional] });
 		const object = objects[args[1]];
 		assert.ok(object, args.join(" "));
 		assert.equal(args[2], object.metadata.name);
@@ -481,6 +502,9 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		[startup, "instance", "restarted"],
 		[ingress.spec.tls[0], "secretName", "wrong-tls"],
 		[program.binaryData, "handler", "drift"],
+		[service.metadata.annotations, "meta.helm.sh/release-namespace", "production"],
+		[rolebinding.subjects[0], "name", "foreign-user"],
+		[policy.spec, "egress", [{}]],
 		[endpoints.subsets[0].addresses[0].targetRef, "uid", "foreign-pod"],
 		[readback.receipt, "businessBody", "untrusted-log-line"],
 	]) {
@@ -489,6 +513,9 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		await assert.rejects(verifyPreviewBrowserSite(project, 1, kube, probe));
 		object[key] = previous;
 	}
+	additional.push({ metadata: { namespace: ns, uid: "extra" }, spec: { podSelector: {}, ingress: [{}] } });
+	await assert.rejects(verifyPreviewBrowserSite(project, 1, kube, probe), /PREVIEW_BROWSER_SITE_UNVERIFIED/);
+	additional.pop();
 	await assert.rejects(
 		verifyPreviewBrowserSite(project, 1, kube, () => {
 			throw Error("certificate hostname mismatch");
@@ -500,4 +527,114 @@ test("installed TLS, route, executable bytes, container and evidence must match 
 		() => readPreviewBrowserEvidence("p2", kube),
 		/PREVIEW_BROWSER_SITE_UNVERIFIED/,
 	);
+});
+
+test("the installer admits a registered fixture, grants only named access, and reverses its existing-policy exceptions", async (t) => {
+	const f = await chartFixture(t, "p2");
+	const site = { ...f.site, namespaceUid: undefined };
+	const namespace = site.namespace;
+	const control = "agent-infra-preview-control";
+	const alias = "agent-infra-preview-p2";
+	const registration = {
+		schemaVersion: 1, slot: site.slot, namespace, clusterUid: site.clusterUid, ...site.registration,
+	};
+	const key = (kind, name, ns = "") => [kind.toLowerCase(), ns, name].join("/");
+	const objects = new Map();
+	const changes = [];
+	const put = (kind, name, ns, body) => {
+		const object = { kind, ...body, metadata: { ...body.metadata, ...(ns && { namespace: ns }), name,
+			uid: key(kind, name, ns), resourceVersion: "1", generation: 1 } };
+		if (kind === "ValidatingAdmissionPolicy") object.status = { observedGeneration: 1, typeChecking: {} };
+		objects.set(key(kind, name, ns), object);
+		return object;
+	};
+	const original = put("ValidatingAdmissionPolicy", alias + "-resource-scope", "", {
+		apiVersion: "admissionregistration.k8s.io/v1",
+		spec: { failurePolicy: "Fail", matchConditions: [{ name: "slot-scope", expression: "original" }],
+			validations: [{ message: "P2_INGRESS_SCOPE", expression: "original" }] },
+	});
+	const deployer = put("ClusterRole", alias + "-deployer", "", {
+		apiVersion: "rbac.authorization.k8s.io/v1", rules: [{ apiGroups: [""], resources: ["pods"], verbs: ["get"] }],
+	});
+	const kube = (args, input) => {
+		if (args[0] === "get" && args[2] === "kube-system") return site.clusterUid;
+		if (args[0] === "get") {
+			const at = args.indexOf("-n");
+			const object = objects.get(key(args[1], args[2], at === -1 ? "" : args[at + 1]));
+			return object ? JSON.stringify(object) : "";
+		}
+		if (args[0] === "wait") return "observed";
+		changes.push(args[0]);
+		if (args[0] === "create") {
+			const { kind, metadata, ...fields } = JSON.parse(input);
+			assert.ok(!objects.has(key(kind, metadata.name, metadata.namespace)));
+			put(kind, metadata.name, metadata.namespace, { ...fields, metadata });
+			changes.push(kind);
+			return metadata.name;
+		}
+		if (args[0] === "patch") {
+			const object = objects.get(key(args[1], args[2]));
+			const [uid, version, patch] = JSON.parse(args[args.indexOf("-p") + 1]);
+			assert.equal(uid.value, object.metadata.uid);
+			assert.equal(version.value, object.metadata.resourceVersion);
+			if (patch.path === "/rules") object.rules = patch.value;
+			else object.spec.matchConditions = patch.value;
+			return args[2];
+		}
+		assert.deepEqual(args.slice(0, 2), ["delete", "--raw"]);
+		const { preconditions } = JSON.parse(input);
+		const target = objects.get(preconditions.uid);
+		assert.equal(target.metadata.resourceVersion, preconditions.resourceVersion);
+		assert.ok(args[2].endsWith("/" + target.metadata.name));
+		if (target.metadata.namespace) assert.ok(args[2].includes("/namespaces/" + target.metadata.namespace + "/"));
+		objects.delete(preconditions.uid);
+		return target.metadata.name;
+	};
+	assert.throws(() => configurePreviewBrowserSite(site, { ...registration, slot: "p5" }, "configure", kube), /CONTROL_INVALID/);
+	assert.throws(() => configurePreviewBrowserSite(site, { ...registration, namespaceUid: uid }, "configure", kube), /CONTROL_INVALID/);
+	assert.deepEqual(changes, []);
+	configurePreviewBrowserSite(site, registration, "configure", kube);
+	assert.equal(changes.at(-1), "ConfigMap");
+	assert.equal(original.spec.matchConditions[0].expression, "original");
+	assert.match(original.spec.matchConditions[1].expression, /agent-infra-preview-p2.*ingresses.*browser-acceptance-site/);
+	const receiptName = browserSiteAdmissionName(site.host);
+	assert.equal(precheckBrowserSite(site, "feature", false, kube), undefined);
+	const permit = objects.get(key("Role", alias + "-browser-acceptance", control));
+	assert.deepEqual(permit.rules, [{ apiGroups: [""], resources: ["configmaps"], resourceNames: [receiptName], verbs: ["get"] }]);
+	const ingress = objects.get(key("ValidatingAdmissionPolicy", alias + "-browser-acceptance-ingress"));
+	assert.match(ingress.spec.validations[1].expression, /new-magic-nginx/);
+	assert.ok(ingress.spec.validations[1].expression.includes(site.host));
+	const binding = objects.get(key("ValidatingAdmissionPolicyBinding", ingress.metadata.name));
+	assert.equal(binding.spec.paramRef.parameterNotFoundAction, "Deny");
+	assert.equal(binding.spec.paramRef.name, receiptName);
+	const before = changes.length;
+	configurePreviewBrowserSite(site, registration, "configure", kube);
+	assert.equal(changes.length, before);
+	configurePreviewBrowserSite(site, registration, "revoke", kube);
+	assert.deepEqual(original.spec.matchConditions, [{ name: "slot-scope", expression: "original" }]);
+	assert.equal(deployer.rules.length, 1);
+	assert.equal(objects.size, 2);
+	assert.equal(objects.has(key("ConfigMap", receiptName, control)), false);
+});
+
+test("independent site UID pins survive precheck and reject cross-branch replacement", async (t) => {
+	const f = await chartFixture(t, "p5");
+	const branch = "feature/current";
+	const live = { name: f.site.namespace, uid, labels: { "agent-infra.agora.io/environment": "p5" },
+		annotations: { "agent-infra.agora.io/p5-created-branch-sha256": createHash("sha256").update(branch).digest("hex") } };
+	for (const [sitePin, admissionPin] of [[uid, undefined], [undefined, uid], [uid, uid], [undefined, undefined]]) {
+		const site = { ...f.site, namespaceUid: sitePin };
+		const caller = (args) => {
+			if (args[2] === "kube-system") return site.clusterUid;
+			if (args[1] === "namespace") return JSON.stringify({ metadata: live });
+			assert.equal(args[2], browserSiteAdmissionName(site.host));
+			return JSON.stringify({ apiVersion: "v1", kind: "ConfigMap", immutable: true,
+				metadata: { name: args[2], namespace: "agent-infra-preview-control", uid: "registration" },
+				data: { "registration.json": JSON.stringify({ schemaVersion: 1, slot: site.slot,
+					namespace: site.namespace, clusterUid: site.clusterUid, namespaceUid: admissionPin, ...site.registration }) } });
+		};
+		assert.equal(precheckBrowserSite(site, branch, true, caller), sitePin ?? admissionPin);
+		if (sitePin || admissionPin) assert.throws(() => precheckBrowserSite(site, "feature/foreign", true, caller), /PREVIEW_BROWSER_SITE_INVALID/);
+		else assert.equal(precheckBrowserSite(site, "feature/foreign", true, caller), undefined);
+	}
 });
