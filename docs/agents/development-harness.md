@@ -80,8 +80,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 - `UserPromptSubmit`、`Stop`：把巡检写给本会话的未读通知注入上下文，每条只送达一次。`Stop` 有未读通知时请求再跑一轮，
   `stop_hook_active` 为真时不再请求。
 
-巡检用 `node scripts/dev-agents/patrol.mjs [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，只写本地状态，
-不派单、不触发部署：
+巡检用 `node scripts/dev-agents/patrol.mjs [--wake] [--notify '<shell 命令>'] [--dry-run]`。它只读 GitHub 与集群状态，
+只写本地状态，`--wake` 时另给会话发唤醒消息；不派单、不触发部署：
 
 - 本仓库的 open PR：超过 12 小时没有动静的 Draft、与 main 冲突或落后超过 20 个提交、正文或评论写明已被替代却未关闭、
   负责会话已归档或找不到。
@@ -95,17 +95,15 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
 （`<线程 ID>_<分段 ID>.jsonl`）和压缩的 `.jsonl.zst` 都算，活动时间取其中最近的修改时间。同一事项同一状态对每个会话、对人都只送达一次，状态变化或
 消失后再出现时重新送达；GitHub 仍在计算可合并状态（`UNKNOWN`）的 PR 本轮跳过，已送达记录保留。最近一次结果写在本地状态目录的 `patrol/last.json`。
 
-巡检每 15 分钟由 macOS launchd 运行一次。脚本本身不需要模型；Codex Desktop 的 cron automation 只支持按小时或按周
-的周期，15 分钟只能用挂在某个会话上的 heartbeat，而且要求 Desktop 保持打开。在用户级 `~/Library/LaunchAgents/` 放一个
-LaunchAgent：
+通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：卡点标为 resolved 后（巡检自己解除，或会话执行
+`state.mjs blocker update <key> resolved`），用 `codex queue --resume` 给在等它的 Issue 的负责会话各发一条固定的唤醒消息，
+消息只写卡点、解除结论和在等的 Issue，不指定要做的工作。只处理 24 小时内解除的卡点，每个会话每次解除只发一次，跳过已归档、
+找不到或不是 Codex 线程 ID 的会话；发送失败记入本轮错误，下一轮重试。
 
-- `ProgramArguments`：`node <最新 main checkout>/scripts/dev-agents/patrol.mjs --refresh --notify '<发给人的命令>'`。
-  `--refresh` 在 checkout 干净且停在 detached HEAD 时先快进到最新 main，新代码从下一轮生效。
-- `StartInterval` 为 `900`；`EnvironmentVariables` 的 `PATH` 包含 node、gh、git 和发送命令所在的目录。
-- `StandardOutPath`、`StandardErrorPath` 指向本地状态目录下的 `patrol/launchd.log`，作为运行记录。
-
-用 `launchctl bootstrap gui/$(id -u) <plist 文件>` 加载，`launchctl kickstart gui/$(id -u)/<Label>` 立即运行一次。
-`<发给人的命令>` 写本机的企业微信发送命令，位置见用户级共享信息。
+巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，
+按 [Setup](../../.agents/skills/deliver/SETUP.md) 登记 hooks、巡检用的 main checkout 和定时任务。heartbeat 每次是一轮
+模型调用，要求 Desktop 保持打开；`automation_update` 工具登记的定时任务才会生效，直接写 `$CODEX_HOME/automations/` 下的
+文件不会。不用 Codex Desktop 时，用系统定时器（macOS launchd、Linux systemd 用户定时器）每 15 分钟运行同一条命令。
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
 namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在

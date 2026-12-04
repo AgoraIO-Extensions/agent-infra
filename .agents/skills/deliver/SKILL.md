@@ -1,6 +1,6 @@
 ---
 name: deliver
-description: 推进一个 Issue 或一张地图到合入、部署与验收，或只列出推进计划。主会话收到 `/deliver #N` 或「处理 #N」时使用。
+description: 推进一个 Issue 或一张地图到合入、部署与验收，或只列出推进计划；`/deliver setup` 为本机启用巡检定时任务与 hooks。主会话收到 `/deliver #N`、「处理 #N」或 `/deliver setup` 时使用。
 ---
 
 # 交付
@@ -12,15 +12,18 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
 
 - **计划模式**：用户要求只列计划时（例如 `/deliver #N 只列计划`），只执行第 1、2 步并输出结果，全程只读 GitHub 与本地状态。
 - **续跑**：compact 后或新会话从第 1 步重新执行，以 GitHub 当前状态为准。
+- **设置**：`/deliver setup` 按 [SETUP.md](SETUP.md) 为本机启用巡检定时任务与 hooks，不执行下面的步骤。
 
 ## 1. 身份与入口
 
 1. 本会话 ID：`printenv CODEX_THREAD_ID`。交接评论、`state.mjs own --session` 和 PR provenance 都用它。
-2. 读 #N：`gh issue view N --json state,labels,milestone,body`，以及
+2. 巡检：状态目录下的 `patrol/last.json` 不存在或 `at` 早于 30 分钟前时，告诉用户本机巡检没有在运行，请在 Codex Desktop
+   新开对话执行 `/deliver setup`；然后继续本流程。
+3. 读 #N：`gh issue view N --json state,labels,milestone,body`，以及
    `gh api --paginate repos/{owner}/{repo}/issues/N/sub_issues`。
-3. 有 sub-issue 就是地图（缺 `wayfinder:map` 标签时在第 3 步补上）；没有 sub-issue 就是单个 Issue，把 #N 当作唯一子项。
+4. 有 sub-issue 就是地图（缺 `wayfinder:map` 标签时在第 3 步补上）；没有 sub-issue 就是单个 Issue，把 #N 当作唯一子项。
 
-完成条件：知道本会话 ID，入口是单个 Issue 还是地图。
+完成条件：知道本会话 ID 和本机巡检是否在运行，入口是单个 Issue 还是地图。
 
 ## 2. 计算 frontier
 
@@ -72,7 +75,7 @@ description: 推进一个 Issue 或一张地图到合入、部署与验收，或
    处理完后 `state.mjs blocker update human-<n> resolved --conclusion "<结果>"`。
 3. 仍有未关闭子项却没有 frontier 时，向用户汇报每个卡点、需要谁处理、处理后从哪一步继续，并用
    `state.mjs log <N> "已汇报卡点：<清单>" --agent main` 记下；卡点清单与上次汇报相同时不再汇报。
-   然后结束本轮，巡检通知会把会话叫回来。
+   然后结束本轮。卡点标为 resolved 后，巡检的 `--wake` 会把本会话叫回来。
 
 完成条件：每个卡住的子 Issue 都有卡点记录或在等说明，变化过的卡点清单已汇报。
 
