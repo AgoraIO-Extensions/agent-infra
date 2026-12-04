@@ -238,9 +238,11 @@ function validatePublicationProjection(resources: Resource[], publicationId: str
 	const text = admin.data?.["admin.conf"];
 	const routes = "/internal/ops/standard-template-releases/";
 	requireAssembly(typeof proxy.data?.["nginx.conf"] === "string" && hash(proxy.data["nginx.conf"]) === publicationProxyHash &&
-		typeof text === "string" && text.endsWith("\n") &&
-		admin.metadata.name === "agent-infra-publication-admin-" + hash(text.slice(0, -1)).slice(0, 12) &&
-		hash(text.replaceAll(routes + publicationId + "/", routes + "__PUBLICATION_ID__/")) === publicationAdminHash, "MANIFEST_DRIFT");
+		typeof text === "string" && text.endsWith("\n"), "MANIFEST_DRIFT");
+	const bound = text.split(routes + publicationId + "/");
+	// Each of prepare and revoke appears in both the location and its exact request URI check.
+	requireAssembly(bound.length === 5 && hash(bound.join(routes + "__PUBLICATION_ID__/")) === publicationAdminHash &&
+		admin.metadata.name === "agent-infra-publication-admin-" + hash(text.slice(0, -1)).slice(0, 12), "MANIFEST_DRIFT");
 	const runtimeDir = "/var/run/agent-infra/";
 	const file = (key: string) => ({ key, path: key });
 	const ca = { name: "publication-ca", configMap: { name: caMap, items: [file("ca.crt")] } };
@@ -281,7 +283,42 @@ function validatePublicationProjection(resources: Resource[], publicationId: str
 	}
 }
 
-export function assemblyWriteSet(previous: string, desired: string, live: Resource[], publicationId: string) {
+function configurationName(base: string, data: Record<string, string>) {
+	// The Chart hashes Go JSON of the file map. ASCII file keys and base64 values
+	// have identical encodings when sorted bytewise before JSON.stringify.
+	for (const [key, value] of Object.entries(data)) requireAssembly(/^[-._a-zA-Z0-9]+$/u.test(key) &&
+		typeof value === "string" && Buffer.from(value, "base64").toString("base64") === value, "CONFIGURATION_DRIFT");
+	const files = Object.keys(data).sort().map((key) => `${JSON.stringify(key)}:${JSON.stringify(data[key])}`);
+	return `${base}-${hash(`{${files.join(",")}}`).slice(0, 10)}`;
+}
+
+function publicationConfigurationSecret(component: "api" | "worker", original: Resource, baselineValues: Resource) {
+	const worker = component === "worker";
+	const base = baselineValues.secrets?.[worker ? "workerConfiguration" : "apiConfiguration"];
+	requireAssembly(typeof base === "string" && configurationName(base, original.data) === original.metadata.name, "CONFIGURATION_DRIFT");
+	const companion = "template-publication.mjs";
+	requireAssembly(!Object.hasOwn(original.data, companion), "CONFIGURATION_DRIFT");
+	const wrappedWorker = worker && Boolean(baselineValues.worker?.executorInstanceStartupApprovals?.length);
+	const file = wrappedWorker ? "executor-base-configuration.mjs" : "configuration.mjs";
+	const previous = secretField(original, file);
+	const networkSuffix = worker && !wrappedWorker && Object.hasOwn(original.data, "worker-network.mjs")
+		? Buffer.concat([Buffer.from("\n"), readFileSync(new URL("./chart/files/worker-network-assertion.mjs", import.meta.url))])
+		: Buffer.alloc(0);
+	const end = previous.length - networkSuffix.length;
+	requireAssembly(end >= 0 && previous.subarray(end).equals(networkSuffix), "CONFIGURATION_DRIFT");
+	const addition = worker
+		? `import {createWorkerPublicationConfiguration} from './template-publication.mjs';\nexport const automaticTemplatePublications=process.env.AGENT_INFRA_CACHE_PLAN_COLLECTOR === 'true' ? [] : await createWorkerPublicationConfiguration(${JSON.stringify(controlOrigin)},[]);`
+		: "import {createApiPublicationConfiguration,createTemplatePublicationImageAuthorization} from './template-publication.mjs';\nexport const automaticTemplatePublication=createApiPublicationConfiguration();\nconst authorizeTemplatePublicationImage=createTemplatePublicationImageAuthorization([]);";
+	const data = {
+		...original.data,
+		[file]: Buffer.concat([previous.subarray(0, end), Buffer.from(`\n${addition}\n`), networkSuffix]).toString("base64"),
+		[companion]: (worker ? baselineValues.configuration?.worker?.[companion] : undefined) ||
+			readFileSync(new URL("./chart/files/template-publication.mjs", import.meta.url), "base64"),
+	};
+	return { ...original, metadata: { ...original.metadata, name: configurationName(base, data) }, data };
+}
+
+export function assemblyWriteSet(previous: string, desired: string, live: Resource[], publicationId: string, baselineValues: Resource) {
 	const before = lines(previous);
 	const after = lines(desired);
 	validatePublicationProjection(after, publicationId);
@@ -294,14 +331,19 @@ export function assemblyWriteSet(previous: string, desired: string, live: Resour
 	}
 	for (const name of assemblyDeployments) declare("patch", apps, "deployments", byName(after, "Deployment", name));
 	for (const component of ["api", "worker"] as const) {
-		for (const [objects, verb] of [[before, "delete"], [after, "create"]] as const) {
+		const mountedConfiguration = (objects: Resource[]) => {
 			const deployment = byName(objects, "Deployment", "agent-infra-" + component);
 			const mount = configurationMount(deployment.spec.template.spec, component);
 			const secret = byName(objects, "Secret", mount.name);
 			requireAssembly(configurationResource(secret) && secret.type === "Opaque" &&
 				secret.metadata.labels["app.kubernetes.io/component"] === "platform-" + component, "WRITE_SET_DRIFT");
-			declare(verb, "", "secrets", secret);
-		}
+			return secret;
+		};
+		const prior = mountedConfiguration(before);
+		const next = mountedConfiguration(after);
+		requireAssembly(isDeepStrictEqual(next, publicationConfigurationSecret(component, prior, baselineValues)), "CONFIGURATION_DRIFT");
+		declare("delete", "", "secrets", prior);
+		declare("create", "", "secrets", next);
 	}
 	declare("create", "", "services", byName(after, "Service", "agent-infra-template-publication"));
 	declare("create", "", "configmaps", byName(after, "ConfigMap", "agent-infra-publication-proxy"));
@@ -648,7 +690,7 @@ export async function runAssemblyOperation(kubeconfig: string, env: NodeJS.Proce
 	const upgrade = ["upgrade", release, chart, ...scope, "--reset-values", "--no-hooks", "--history-max", "0", "-f", "-", "-o", "json"];
 	const prepared = JSON.parse(output(execute("helm", [...upgrade, "--dry-run=server"], values), "PLAN_REJECTED"));
 	requireAssembly(prepared.name === release && prepared.namespace === namespace && prepared.version === revision + 1, "BASELINE_RELEASE");
-	const writes = assemblyWriteSet(baseline.record.manifest, prepared.manifest, baseline.installed, supply.binding.publicationId);
+	const writes = assemblyWriteSet(baseline.record.manifest, prepared.manifest, baseline.installed, supply.binding.publicationId, baseline.record.config);
 	const creates = writes.filter(({ verb }) => verb === "create");
 	const checkAbsent = () => {
 		for (const write of creates) {

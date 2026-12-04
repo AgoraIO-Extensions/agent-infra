@@ -54,7 +54,7 @@ export function assemblyCreateGuard(receipt: Receipt) {
 	return { apiVersion: "v1", kind: "List", items: [
 		{ apiVersion, kind: "ValidatingAdmissionPolicy", metadata, spec: {
 			failurePolicy: "Fail",
-			matchConstraints: { matchPolicy: "Exact", resourceRules: [
+			matchConstraints: { matchPolicy: "Exact", namespaceSelector: {}, objectSelector: {}, resourceRules: [
 				{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: Object.keys(kinds), scope: "Namespaced" },
 			] },
 			matchConditions: [{ name: "assembly-writer", expression: `request.userInfo.username == ${JSON.stringify(createGuard.actor)}` }],

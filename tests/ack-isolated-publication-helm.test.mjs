@@ -55,8 +55,14 @@ const original = {
 	agentWorkloadScheduling: { enabled: true },
 	configuration: {
 		enabled: true,
-		api: { "configuration.mjs": config },
-		worker: { "configuration.mjs": config },
+		api: { "configuration.mjs": config, 2: config, 10: config },
+		worker: {
+			"configuration.mjs": Buffer.from(
+				'if(runtimeDigest!=="sha256:b9a23f5d9fc8c386f399da598f55183e867d4a4df39a68f3bc747674063a6183") throw Error();',
+			).toString("base64"),
+			"worker-network.mjs": config,
+			"template-publication.mjs": config,
+		},
 	},
 };
 const definitions = {
@@ -264,7 +270,7 @@ async function fixture(t) {
 			chart,
 			"-n",
 			namespace,
-			"--kube-version=1.36.0",
+			"--kube-version=1.36.1",
 			"--no-hooks",
 			"-f",
 			"-",
@@ -320,7 +326,7 @@ async function fixture(t) {
 		),
 	];
 	const discovery = new Map([
-		["/version", { gitVersion: "v1.36.0", major: "1", minor: "36" }],
+		["/version", { gitVersion: "v1.36.1", major: "1", minor: "36" }],
 		["/api", { apiVersion: "v1", kind: "APIVersions", versions: ["v1"] }],
 		[
 			"/apis",
@@ -385,6 +391,25 @@ async function fixture(t) {
 				items: [...live.values()].filter(
 					(object) => object.type === "helm.sh/release.v1",
 				),
+			};
+		} else if (
+			method === "GET" &&
+			pathname === named("apps", "deployments", "").slice(0, -1)
+		) {
+			const selector = searchParams.get("fieldSelector");
+			const item = selector?.startsWith("metadata.name=")
+				? live.get(`${pathname}/${selector.slice(14)}`)
+				: undefined;
+			if (searchParams.get("watch") === "true" && item) {
+				response.writeHead(200, { "Content-Type": "application/json" });
+				response.end(`${JSON.stringify({ type: "ADDED", object: item })}\n`);
+				return;
+			}
+			result = {
+				apiVersion: "apps/v1",
+				kind: "DeploymentList",
+				metadata: { resourceVersion: "2" },
+				items: item ? [item] : [],
 			};
 		} else if (method === "GET") {
 			result ??= live.get(pathname);
@@ -451,12 +476,41 @@ async function fixture(t) {
 				);
 				return;
 			}
-			// This fixture records native requests. It does not model admission or persist their patches.
+			// Capture native requests before simulating admission and server readback.
+			// Readiness is supplied only for deployments reached by an actual PATCH.
 			if (method === "DELETE") {
 				live.delete(path);
 				result = { apiVersion: "v1", kind: "Status", status: "Success" };
 			} else if (method === "PATCH") {
 				result = live.get(path);
+				if (behavior.deploymentReadback && result?.kind === "Deployment") {
+					const pending = live.get(named("", "secrets", history(30)));
+					const declared = docs(
+						decodeHelmRelease(pending.data.release).manifest,
+					).find((object) => objectPath(object) === path);
+					const { metadata, spec } = declared;
+					result = {
+						...declared,
+						metadata: {
+							...metadata,
+							namespace,
+							uid: result.metadata.uid,
+							resourceVersion: "2",
+							generation: 2,
+							annotations: {
+								...result.metadata.annotations,
+								...metadata.annotations,
+							},
+						},
+						status: {
+							observedGeneration: 2,
+							updatedReplicas: spec.replicas ?? 1,
+							replicas: spec.replicas ?? 1,
+							availableReplicas: spec.replicas ?? 1,
+						},
+					};
+					live.set(path, result);
+				}
 			} else {
 				if (body.type === "helm.sh/release.v1") {
 					const uid =
@@ -471,7 +525,16 @@ async function fixture(t) {
 							resourceVersion: "2",
 						},
 					};
-				} else result = body;
+				} else
+					result = {
+						...body,
+						metadata: {
+							...body.metadata,
+							namespace,
+							uid: `fixture-${body.metadata.name}`,
+							resourceVersion: "2",
+						},
+					};
 				live.set(path, result);
 			}
 		}
@@ -732,6 +795,7 @@ function approved(
 		prepared.manifest,
 		client.installed,
 		"fixture-publication",
+		original,
 	);
 	return assembly.applyApprovedPlan(
 		approval,
@@ -745,21 +809,31 @@ function approved(
 	);
 }
 
-test("the 10 semantic changes and four reassertions plus history match the 17 native Helm writes", async (t) => {
+test("the official plan and apply succeed with the exact permissions and all 17 native Helm requests", async (t) => {
 	const client = await fixture(t);
 	const prepared = await client.invoke(true);
 	assert.equal(prepared.version, 30);
 	assert.deepEqual(client.writes, []);
-	const plan = assembly.assemblyWriteSet(
-		client.baseline,
-		prepared.manifest,
-		client.installed,
-		"fixture-publication",
-	);
-	const observed = [];
+	addFixtureSupply(client);
+	const receipt = await client.startOperation("plan");
+	const plan = receipt.writes;
+	assert.deepEqual(client.writes, []);
+	installCreateGuard(client, receipt);
+	client.behavior.deploymentReadback = true;
 	const allowed = exactPermissions(client.baseline).map(key);
-	await approved(client, prepared, reviewWith(new Set(allowed), observed));
-	assert.deepEqual(observed.sort(), allowed.sort());
+	const accessKey = ({ verb, group, resource, namespace, name }) =>
+		key(
+			name === undefined
+				? [verb, group, resource, namespace]
+				: [verb, group, resource, namespace, name],
+		);
+	client.behavior.deny = (attrs) => !allowed.includes(accessKey(attrs));
+	const applied = await client.startOperation("apply", receipt.plan);
+	assert.equal(applied.status, "deployed");
+	assert.equal(applied.observedRevision, 30);
+	assert.equal(applied.plan, receipt.plan);
+	assert.deepEqual(client.reviewRequests.map(accessKey).sort(), allowed.sort());
+	assert.equal(client.createProbes.length, 4);
 	assert.equal(client.writes.length, 17);
 	const methods = {
 		create: "POST",
@@ -860,15 +934,15 @@ test("the 10 semantic changes and four reassertions plus history match the 17 na
 			({ method, path }) =>
 				method === "PATCH" && path === named(...definitions[kind], name),
 		).body;
-	const original = (kind, name) =>
+	const fromBaseline = (kind, name) =>
 		docs(client.baseline).find(
 			(object) => object.kind === kind && object.metadata.name === name,
 		);
-	const postgres = original("StatefulSet", "agent-infra-postgres");
+	const postgres = fromBaseline("StatefulSet", "agent-infra-postgres");
 	assert.deepEqual(patch(postgres.kind, postgres.metadata.name), {
 		spec: { volumeClaimTemplates: postgres.spec.volumeClaimTemplates },
 	});
-	const validation = original(
+	const validation = fromBaseline(
 		"ValidatingAdmissionPolicy",
 		`${namespace}-agent-workload-eci`,
 	);
@@ -920,6 +994,94 @@ test("denying each minimum permission leaves the real Helm client at zero writes
 					reviewWith(new Set(allowed.map(key)), [], key(rule)),
 				),
 			/PERMISSION_CHECK_FAILED unknown\//,
+		);
+	}
+	assert.deepEqual(client.writes, []);
+});
+
+test("the planned admin ID must actually appear in both routes and request URI checks", async (t) => {
+	const client = await fixture(t);
+	const prepared = await client.invoke(true);
+	const objects = docs(prepared.manifest);
+	const admin = objects.find(({ metadata }) =>
+		metadata.name.startsWith("agent-infra-publication-admin-"),
+	);
+	const oldName = admin.metadata.name;
+	admin.data["admin.conf"] = admin.data["admin.conf"].replaceAll(
+		"fixture-publication",
+		"__PUBLICATION_ID__",
+	);
+	const digest = createHash("sha256")
+		.update(admin.data["admin.conf"].slice(0, -1))
+		.digest("hex");
+	admin.metadata.name = `agent-infra-publication-admin-${digest.slice(0, 12)}`;
+	const web = objects.find(
+		({ kind, metadata }) =>
+			kind === "Deployment" && metadata.name === "agent-infra-web",
+	);
+	const mount = web.spec.template.spec.volumes.find(
+		({ configMap }) => configMap?.name === oldName,
+	);
+	mount.configMap.name = admin.metadata.name;
+	assert.throws(
+		() =>
+			assembly.assemblyWriteSet(
+				client.baseline,
+				manifestOf(objects),
+				client.installed,
+				"fixture-publication",
+				original,
+			),
+		/MANIFEST_DRIFT/,
+	);
+	assert.deepEqual(client.writes, []);
+});
+
+test("only the exact derived configuration Secret data, metadata and content name are allowed", async (t) => {
+	const client = await fixture(t);
+	const prepared = await client.invoke(true);
+	for (const mutate of [
+		(secret) => {
+			secret.metadata.annotations = { "fixture.invalid/extra": "drift" };
+		},
+		(secret) => {
+			secret.data["unexpected.mjs"] = config;
+		},
+		(secret) => {
+			secret.data["configuration.mjs"] = config;
+		},
+		(secret) => {
+			secret.metadata.name = secret.metadata.name.replace(
+				/-[a-f0-9]{10}$/u,
+				"-0000000000",
+			);
+		},
+	]) {
+		const objects = docs(prepared.manifest);
+		const secret = objects.find(
+			({ kind, metadata }) =>
+				kind === "Secret" &&
+				metadata.labels["app.kubernetes.io/component"] === "platform-api",
+		);
+		const oldName = secret.metadata.name;
+		mutate(secret);
+		const api = objects.find(
+			({ kind, metadata }) =>
+				kind === "Deployment" && metadata.name === "agent-infra-api",
+		);
+		api.spec.template.spec.volumes.find(
+			({ secret }) => secret?.secretName === oldName,
+		).secret.secretName = secret.metadata.name;
+		assert.throws(
+			() =>
+				assembly.assemblyWriteSet(
+					client.baseline,
+					manifestOf(objects),
+					client.installed,
+					"fixture-publication",
+					original,
+				),
+			/CONFIGURATION_DRIFT/,
 		);
 	}
 	assert.deepEqual(client.writes, []);
@@ -1047,6 +1209,7 @@ test("a delete refusal after Helm starts preserves the original attempt for read
 		prepared.manifest,
 		client.installed,
 		"fixture-publication",
+		original,
 	);
 	const removal = writes.find(({ verb }) => verb === "delete");
 	client.denied.add(`DELETE ${named("", "secrets", removal.name)}`);
@@ -1227,6 +1390,25 @@ function addFixtureSupply(client) {
 	});
 }
 
+function installCreateGuard(client, receipt) {
+	for (const item of assemblyCreateGuard(receipt).items) {
+		Object.assign(item.metadata, {
+			uid: `${item.kind}-guard-uid`,
+			resourceVersion: "1",
+			generation: 1,
+		});
+		if (item.kind === "ValidatingAdmissionPolicy") {
+			// The Kubernetes API defaults both selectors to empty LabelSelectors.
+			Object.assign(item.spec.matchConstraints, {
+				namespaceSelector: {},
+				objectSelector: {},
+			});
+			item.status = { observedGeneration: 1, typeChecking: {} };
+		}
+		client.live.set(objectPath(item), item);
+	}
+}
+
 test("the assembly entry reads real authorization reviews and rejects collisions and supply drift before Helm writes", async (t) => {
 	const client = await fixture(t);
 	addFixtureSupply(client);
@@ -1258,17 +1440,7 @@ test("the assembly entry reads real authorization reviews and rejects collisions
 		/CREATE_GUARD_UNVERIFIED/,
 	);
 	assert.deepEqual(client.writes, []);
-	const { items } = assemblyCreateGuard(receipt);
-	for (const item of items) {
-		Object.assign(item.metadata, {
-			uid: `${item.kind}-guard-uid`,
-			resourceVersion: "1",
-			generation: 1,
-		});
-		if (item.kind === "ValidatingAdmissionPolicy")
-			item.status = { observedGeneration: 1, typeChecking: {} };
-		client.live.set(objectPath(item), item);
-	}
+	installCreateGuard(client, receipt);
 	client.behavior.ignoreCreateGuard = true;
 	await assert.rejects(
 		client.startOperation("apply", receipt.plan),

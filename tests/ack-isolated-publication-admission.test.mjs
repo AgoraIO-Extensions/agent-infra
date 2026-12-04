@@ -91,6 +91,9 @@ test("the writer requires the exact current bound policy and its named denial fo
 	const expected = assemblyCreateGuard(receipt);
 	const live = structuredClone(expected.items);
 	live[0].metadata.generation = 2;
+	// MatchResources defaulted by Kubernetes 1.36.1 before API readback.
+	live[0].spec.matchConstraints.namespaceSelector = {};
+	live[0].spec.matchConstraints.objectSelector = {};
 	live[0].status = { observedGeneration: 2, typeChecking: {} };
 	const paths = [];
 	const check = (probe) =>
@@ -122,6 +125,13 @@ test("the writer requires the exact current bound policy and its named denial fo
 		/CREATE_GUARD_UNVERIFIED/,
 	);
 	assert.throws(() => check(() => deny), /CREATE_GUARD_UNVERIFIED/);
+	for (const selector of ["namespaceSelector", "objectSelector"]) {
+		live[0].spec.matchConstraints[selector] = {
+			matchLabels: { other: "scope" },
+		};
+		assert.throws(() => check(() => deny), /CREATE_GUARD_UNVERIFIED/);
+		live[0].spec.matchConstraints[selector] = {};
+	}
 	live[1].spec.validationActions = ["Warn"];
 	assert.throws(() => check(() => deny), /CREATE_GUARD_UNVERIFIED/);
 });

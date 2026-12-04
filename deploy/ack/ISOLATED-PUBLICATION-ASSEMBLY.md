@@ -89,7 +89,7 @@ kubectl --kubeconfig "$ACK_4405_ADMIN_KUBECONFIG" create -f "$ACK_4405_GUARD_JSO
 ```
 
 短时写权限生效前，原发布者回读两个对象，核对名称、计划/source 注解、当前 spec、
-`Deny` 绑定，以及策略 `status.observedGeneration` 与 `metadata.generation` 相等且
+`Deny` 绑定、两个 API 默认的空 selector，以及策略 `status.observedGeneration` 与 `metadata.generation` 相等且
 `status.typeChecking` 已出现、无表达式警告。执行主体仅有这两个具名准入对象的 `get` 权限，
 由原发布者持有创建及收口权限。
 
@@ -110,7 +110,9 @@ Helm 版本和 `writes`。`writes` 逐条列出 10 项语义变化、3 笔历史
 Helm 3.18.5 对未注册类型重申目标的 release 注解，对原生类型重申与服务端默认形态不同的
 数组。附带项绑定原对象 UID，计划复用原 release 清单和 Kubernetes 默认值归一化比较，
 原声明、原对象和目标声明必须语义一致。计划核对发布卷和挂载的完整形态、TLS/CA/授权
-与代理供给的引用，以及两份 nginx 配置的精确内容和批准的管理路径。server dry-run 校验
+与代理供给的引用，以及两份 nginx 配置的精确内容。两条管理路径及其精确 URI 校验必须
+包含供给中的实际 publication ID。两个新配置 Secret 的完整数据、元数据和内容寻址名称
+从受信 r29 配置及本次发布投影推导。server dry-run 校验
 渲染和读取路径。使用同源 Chart 的合成回归解码实际 Helm 历史请求并核对所有请求目标；
 正式命令保留 TLS 和 OpenAPI 校验。
 
