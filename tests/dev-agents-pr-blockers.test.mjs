@@ -127,19 +127,17 @@ test("failed and queued checks are named with who acts", () => {
 	const failed = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({}, [
-				check("CI heavy validation", "COMPLETED", "FAILURE"),
-			]),
+			pullRequest: pullRequest({}, [check("PR Gate", "COMPLETED", "FAILURE")]),
 		},
 		now,
 	);
 	assert.deepEqual(kinds(failed), ["check-failed:implementer"]);
-	assert.match(failed.summary, /CI heavy validation/);
+	assert.match(failed.summary, /PR Gate/);
 	const queued = diagnose(
 		{
 			repository: rules(),
 			pullRequest: pullRequest({}, [
-				check("Web validation", "QUEUED", null, "2026-12-02T04:30:00Z"),
+				check("PR Gate", "QUEUED", null, "2026-12-02T04:30:00Z"),
 			]),
 		},
 		now,
@@ -148,13 +146,41 @@ test("failed and queued checks are named with who acts", () => {
 	const running = diagnose(
 		{
 			repository: rules(),
-			pullRequest: pullRequest({}, [check("CI", "IN_PROGRESS", null)]),
+			pullRequest: pullRequest({}, [check("PR Gate", "IN_PROGRESS", null)]),
 		},
 		now,
 	);
 	assert.deepEqual(kinds(running), ["checks-running:github"]);
 	assert.match(running.blockers[0].next, /主会话/);
 	assert.doesNotMatch(running.blockers[0].next, /gh pr merge/);
+});
+
+test("optional checks cannot delay waking the reviewer after the required check passes", () => {
+	for (const optional of [
+		check("Preview", "IN_PROGRESS", null),
+		check("Preview", "QUEUED", null, "2026-12-02T04:30:00Z"),
+		check("Preview", "COMPLETED", "FAILURE"),
+	]) {
+		const result = diagnose(
+			{
+				repository: rules(),
+				pullRequest: pullRequest({ mergeStateStatus: "UNSTABLE" }, [
+					check("PR Gate", "COMPLETED", "SUCCESS"),
+					optional,
+				]),
+			},
+			now,
+		);
+		assert.deepEqual(kinds(result), ["reviewer-merge:reviewer"]);
+	}
+	const blocked = diagnose(
+		{
+			repository: rules(),
+			pullRequest: pullRequest({ mergeStateStatus: "BLOCKED" }),
+		},
+		now,
+	);
+	assert.doesNotMatch(blocked.summary, /--match-head-commit/);
 });
 
 test("PR-Agent threads go to the reviewer and other threads to the user", () => {

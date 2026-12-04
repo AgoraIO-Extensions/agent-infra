@@ -127,8 +127,8 @@ function gitRule(argv) {
 
 async function ghRule(argv, actor, context) {
 	const [, group, action] = argv;
-	if (group === "pr" && action === "merge") {
-		const args = argv.slice(3);
+	const [mergeGroup, mergeAction, ...args] = ghArgsWithoutRepository(argv);
+	if (mergeGroup === "pr" && mergeAction === "merge") {
 		if (args[0] && !args[0].startsWith("-")) args.shift();
 		if (args.length === 1 && args[0] === "--disable-auto")
 			return actor === "" || actor === "reviewer"
@@ -171,6 +171,19 @@ async function ghRule(argv, actor, context) {
 	}
 	if (group === "api") return apiRule(argv, actor, context);
 	return null;
+}
+
+// GitHub CLI inherits repository selection at any level of the PR command.
+function ghArgsWithoutRepository(argv) {
+	const args = [];
+	for (let index = 1; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "--") return [...args, ...argv.slice(index)];
+		if (word === "-R" || word === "--repo") index += 1;
+		else if (!word.startsWith("-R") && !word.startsWith("--repo="))
+			args.push(word);
+	}
+	return args;
 }
 
 async function deployRunRule(runId, context) {

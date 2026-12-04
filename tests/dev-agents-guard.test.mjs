@@ -114,6 +114,45 @@ test("only the main session and reviewer can cancel legacy auto-merge", async ()
 	);
 });
 
+test("inherited repository selectors preserve pull request merge restrictions", async () => {
+	for (const command of [
+		"gh -R owner/repo pr merge 12",
+		"gh --repo=owner/repo pr merge 12",
+		"gh pr --repo owner/repo merge 12",
+		"gh pr merge -Rowner/repo 12",
+		"gh pr merge 12 -R=owner/repo",
+		"gh pr merge 12 --repo=owner/repo",
+	]) {
+		const exact = `${command} --squash --match-head-commit ${sha}`;
+		assert.equal(await evaluate(bash(exact, "reviewer")), null, command);
+		assert.match(
+			await evaluate(bash(exact, "implementer")),
+			/评审 Agent/,
+			command,
+		);
+		assert.match(
+			await evaluate(bash(`${exact} --admin`, "reviewer")),
+			/--match-head-commit/,
+			command,
+		);
+		assert.match(
+			await evaluate(bash(`${command} --squash`, "reviewer")),
+			/--match-head-commit/,
+			command,
+		);
+		assert.equal(
+			await evaluate(bash(`${command} --disable-auto`)),
+			null,
+			command,
+		);
+		assert.match(
+			await evaluate(bash(`${command} --disable-auto`, "implementer")),
+			/主会话/,
+			command,
+		);
+	}
+});
+
 test("direct API merges and native auto-merge mutations are refused", async () => {
 	for (const command of [
 		"gh api -X PUT repos/o/r/pulls/12/merge",
