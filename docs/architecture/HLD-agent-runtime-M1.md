@@ -111,7 +111,7 @@ env/Secret、模型配置或 Skill 不能提供或覆盖 selector；Host 保留�
 [工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#104-模板与自定义镜像升级)
 和本文的恢复契约。
 
-标准 Runtime 的 active 配置只包含获准 Relay endpoint、模型、reasoning 和 Driver 能力，不含个人或 Agent 默认 Relay Key。Worker 按 Execution 固化的授权类型取得执行材料：手动录入时解密原版本 Secret，自动授权时按工程 Spec §10.7 获取原版本受限材料，经受认证的私有接口交付本次 Key；Host/Driver 仅在该执行内存中使用，不能跨用户或执行复用。模板只有真实镜像、Driver 和模型链路各自验证后才标记就绪；未就绪时目录显示原因并拒绝申请。权威配置与迁移边界见工程 Spec 10.7；RuntimeHost 不读取 ModelCatalog、SecretRef、Platform DB 或部署解密 keyring。
+标准 Runtime 的 active 配置只包含获准 Relay endpoint、模型、reasoning 和 Driver 能力，不含个人或 Agent 默认 Relay Key。当前 Worker 按 Execution 的冻结绑定解密原版本 Secret，经受认证的私有接口交付本次 Key。Host/Driver 仅在该执行内存中使用，不能跨用户或执行复用。模板只有真实镜像、Driver 和模型链路各自验证后才标记就绪；未就绪时目录显示原因并拒绝申请。执行材料、配置与迁移边界见[工程 Spec §10.7](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。RuntimeHost 不读取 ModelCatalog、SecretRef、Platform DB 或部署解密 keyring。
 
 标准模板的模型协议与原生 Driver 协议是不同边界。SDK 路径的 Codex 使用 Responses，Claude、OpenCode 与 Pi 使用 Messages。部署预检逐模板验证模型端点。[模板协议绑定](../../deploy/ack/paseo-template.mjs)
 Host 只消费 Worker 已验证的
@@ -1828,7 +1828,7 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 [统一注册实验](https://github.com/AgoraIO-Extensions/agent-infra/issues/4402)验证了实验实例的注册和网络重连。
 [WSS 会话实验](https://github.com/AgoraIO-Extensions/agent-infra/issues/4413)验证了真实 Worker、隔离 PostgreSQL 和本机 ACP 的单轮回传。
 [Agents Anywhere 实验](https://github.com/AgoraIO-Extensions/agent-infra/issues/4421)验证了预选 Mac Connector 的真实 Codex 回复；
-项目 ID 回读与请求不同，实际工作目录一致。后台配置切换、自动发现、持久绑定、个人隔离、正式托管注册、重启恢复和 Relay 自动授权仍待正式验收。
+项目 ID 回读与请求不同，实际工作目录一致。后台配置切换、执行目标自动发现、持久绑定、个人隔离、正式托管注册和重启恢复仍待正式验收。
 
 ## 12. RuntimeHost 未来抽取与维护标准
 
