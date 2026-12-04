@@ -1,6 +1,6 @@
 import { z } from "zod";
-
 import { OpaqueIdV1Schema, RequestIdV1Schema } from "../index.ts";
+import { WorkspaceCheckpointRoundBindingV1Schema } from "../workspace-checkpoint-files.ts";
 import {
 	RuntimeOperationBindingV2Schema,
 	RuntimePrincipalV1Schema,
@@ -76,6 +76,7 @@ const context = {
  */
 export const RuntimeNativeCapabilityRequestV5Schema = z.strictObject({
 	...context,
+	workspaceCheckpoint: WorkspaceCheckpointRoundBindingV1Schema.optional(),
 	hostSessionRef: OpaqueIdV1Schema,
 	grant: RuntimeExecutionGrantV4Schema,
 	capabilityKind: z.literal("skill"),

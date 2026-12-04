@@ -558,6 +558,12 @@ V1 请求包含 `schemaVersion`、`requestId`、`action`、`agentId`、`sessionI
 `sessionGeneration`、`resourceFence`、`intentId`、`expectedPhase`、`itemId`、`leaseOwner`、`deliveryFence`
 和签名授权。授权覆盖该动作的全部输入与有效期。`intentId` 标识一次持久准备或一次删除前保存；Worker
 换手后保留原 `intentId`、`proofId` 和文件操作 `operationId`，以新租约重新签发请求。
+轮次投递时，Worker 从 Platform DB 读取原保存操作及基序号，作为 `workspaceCheckpoint` 随
+已签名的业务请求传输。Host 的执行侧记录只保留该轮需要的序号，保存操作标识留在 Pod 本地控制记录。
+核实请求以 `requiredCheckpointSequence` 携带 Platform DB 中原执行所需序号。证据缺失时，Host 以
+`evidence_missing` 回报本次 Pod 启动时实际恢复的 `restoredCheckpointSequence`，Worker 沿 §7.3
+保留原执行和恢复预算。
+
 响应回传请求标识、动作、原会话及 Pod 绑定和对应动作结果。动作或输入不匹配时拒绝，失败仅返回固定代码。
 请求与回执见 [RuntimeHost OpenAPI](../../packages/contracts/artifacts/openapi/runtime-host.v6.openapi.json)
 的检查点控制操作。Host 成功响应使用 UTF-8 JSON，解压后的正文上限为 96 KiB。该上限允许

@@ -573,6 +573,19 @@ export async function openPiPodDaemon(input: {
 	}
 }
 
+/** A real idle receipt also covers a Host that lost its in-memory native handle. */
+export async function assertPiCompanionQuiescentV1() {
+	const socket = createConnection({ host: "127.0.0.1", port });
+	socket.on("error", () => socket.destroy());
+	try {
+		const result = frame(socket, 1, 3000);
+		socket.write("Q");
+		if ((await result).toString() !== "R") throw failure();
+	} finally {
+		socket.destroy();
+	}
+}
+
 /** Dedicated PID namespace, read-only Host permits, fixed Pi executable and local model proxy. */
 export async function runPiPodCompanion(
 	template: "pi" | "codex" | "claude" | "opencode" = "pi",
@@ -764,8 +777,8 @@ export async function runPaseoPodCompanion(
 		socket.on("error", () => socket.destroy());
 		void (async () => {
 			const initial = (await frame(socket, 1, 2000)).toString();
-			if (initial === "?") {
-				socket.end(preparing ? "" : "R");
+			if (initial === "?" || (pi && initial === "Q")) {
+				socket.end(preparing || (initial === "Q" && busy) ? "" : "R");
 				return;
 			}
 			if (initial !== "L" || busy || preparing) throw failure();

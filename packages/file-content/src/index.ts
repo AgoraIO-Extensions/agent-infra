@@ -7,6 +7,7 @@ import {
 } from "./text.js";
 
 export * from "./text.js";
+export * from "./workspace-checkpoint-path.js";
 
 /**
  * 按实际字节识别文件内容的唯一实现（工程 Spec §15.4.1、§15.4.4）。

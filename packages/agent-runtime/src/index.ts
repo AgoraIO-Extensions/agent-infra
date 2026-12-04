@@ -35,6 +35,7 @@ export {
 } from "./connection-install-tls.js";
 export * from "./core-pod-admission.js";
 export * from "./driver.js";
+export { DurableJsonFile } from "./durable-json.js";
 export * from "./dynamic-connection.js";
 export * from "./errors.js";
 export * from "./fake-runtime-driver.js";
@@ -54,6 +55,7 @@ export * from "./opencode-installation.js";
 export * from "./paseo-codex-runtime.js";
 export * from "./paseo-daemon.js";
 export {
+	assertPiCompanionQuiescentV1,
 	piPodPaths,
 	runPaseoPodCompanion,
 	runPiPodCompanion,
