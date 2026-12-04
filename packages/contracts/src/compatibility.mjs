@@ -1334,6 +1334,79 @@ function isRuntimeStatusRecoveryOpenApiAddition(previous, current) {
 	return sameValue(previous, normalized);
 }
 
+// Checkpoint-capable Workers opt in with the original Execution sequence.
+function isRuntimeCheckpointRecoveryOpenApiAddition(previous, current) {
+	const normalized = structuredClone(current);
+	const schemas = normalized.components?.schemas;
+	const request = schemas?.RuntimeStatusRequestV3;
+	const response = schemas?.RuntimeStatusResponseV3;
+	const field = "requiredCheckpointSequence";
+	if (
+		!sameValue(request?.properties?.[field], {
+			exclusiveMinimum: 0,
+			maximum: Number.MAX_SAFE_INTEGER,
+			type: "integer",
+		}) ||
+		request.required?.includes(field) ||
+		!Array.isArray(response?.oneOf)
+	)
+		return false;
+	const missing = response.oneOf.findIndex(
+		(option) => option?.properties?.outcome?.const === "evidence_missing",
+	);
+	const notFound = response.oneOf.find(
+		(option) => option?.properties?.outcome?.const === "not_found",
+	);
+	if (missing < 0 || !notFound) return false;
+	const addition = structuredClone(notFound);
+	addition.properties.outcome.const = "evidence_missing";
+	addition.properties.restoredCheckpointSequence = {
+		maximum: Number.MAX_SAFE_INTEGER,
+		minimum: 0,
+		type: "integer",
+	};
+	addition.properties = Object.fromEntries(
+		Object.entries(addition.properties).sort(([a], [b]) => a.localeCompare(b)),
+	);
+	addition.required.push("restoredCheckpointSequence");
+	if (!sameValue(addition, response.oneOf[missing])) return false;
+	delete request.properties[field];
+	response.oneOf.splice(missing, 1);
+	return sameValue(previous, normalized);
+}
+
+// Only the exact optional CheckpointWrite binding may extend these Host requests.
+function isRuntimeCheckpointWriteOpenApiAddition(previous, current) {
+	const normalized = structuredClone(current);
+	const priorSchemas = previous.components?.schemas;
+	const schemas = normalized.components?.schemas;
+	const names = [
+		"RuntimeSubmitTurnRequestV4",
+		"RuntimeNativeCapabilityRequestV4",
+		"RuntimeNativeCapabilityRequestV5",
+		"RuntimeNativeCapabilityRequestV6",
+	];
+	let removed = false;
+	for (const name of names) {
+		const schema = schemas?.[name];
+		const field = schema?.properties?.workspaceCheckpoint;
+		if (!field || priorSchemas?.[name]?.properties?.workspaceCheckpoint)
+			continue;
+		const digest = createHash("sha256")
+			.update(JSON.stringify(field))
+			.digest("hex");
+		if (
+			schema.required?.includes("workspaceCheckpoint") ||
+			digest !==
+				"f23963fda2ab1a7ab5fa7e353658aa12e312cbd9115f84c1136a8861856ecc58"
+		)
+			return false;
+		delete schema.properties.workspaceCheckpoint;
+		removed = true;
+	}
+	return removed && sameValue(previous, normalized);
+}
+
 // #2097 adds an optional durable busy outcome to the V3 recovery projection.
 function isRuntimeStatusBusyOutcomeOpenApiAddition(previous, current) {
 	const responseName = "RuntimeStatusResponseV3";
@@ -9077,6 +9150,8 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!isAgentSummaryOpenApiAddition(previous, current) &&
 			!isRuntimeStatusRecoveryOpenApiAddition(previous, current) &&
 			!isRuntimeStatusBusyOutcomeOpenApiAddition(previous, current) &&
+			!isRuntimeCheckpointRecoveryOpenApiAddition(previous, current) &&
+			!isRuntimeCheckpointWriteOpenApiAddition(previous, current) &&
 			!isRuntimeSessionBlockedOpenApiAddition(previous, current) &&
 			!isRuntimeFileInputRejectedOpenApiAddition(previous, current) &&
 			!isRuntimeTurnNotSubmittedOpenApiAddition(previous, current) &&

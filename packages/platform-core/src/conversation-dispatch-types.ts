@@ -570,6 +570,10 @@ export type ConversationRuntimeStatusResponseV2 = {
 	  }
 	| { readonly outcome: "not_found" }
 	| {
+			readonly outcome: "evidence_missing";
+			readonly restoredCheckpointSequence: number;
+	  }
+	| {
 			readonly outcome: "binding_found";
 			readonly hostSessionRef: string;
 	  }

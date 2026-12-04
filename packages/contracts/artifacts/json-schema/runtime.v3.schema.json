@@ -6437,6 +6437,11 @@
           "minLength": 1,
           "type": "string"
         },
+        "requiredCheckpointSequence": {
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991,
+          "type": "integer"
+        },
         "schemaVersion": {
           "const": 3,
           "type": "number"
@@ -6585,6 +6590,47 @@
             "hostSessionRef",
             "executionId",
             "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "executionId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "hostSessionRef": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "outcome": {
+              "const": "evidence_missing",
+              "type": "string"
+            },
+            "restoredCheckpointSequence": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "schemaVersion": {
+              "const": 3,
+              "type": "number"
+            }
+          },
+          "required": [
+            "schemaVersion",
+            "hostSessionRef",
+            "executionId",
+            "outcome",
+            "restoredCheckpointSequence"
           ],
           "type": "object"
         }

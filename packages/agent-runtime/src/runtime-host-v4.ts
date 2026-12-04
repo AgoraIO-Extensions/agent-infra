@@ -49,6 +49,15 @@ type AcceptedRecoveryV4 = {
 };
 
 interface Options {
+	prepareCheckpoint?: (
+		request: {
+			conversationId: string;
+			executionId: string;
+			agentId: string;
+			sessionGeneration: number;
+		},
+		checkpoint: import("@agent-infra/contracts/files").WorkspaceCheckpointRoundBindingV1,
+	) => Promise<void>;
 	readonly store: FileRuntimeStore;
 	readonly driver: RuntimeDriver;
 	readonly assertOpen: () => void;
@@ -358,7 +367,13 @@ export class RuntimeHostV4 {
 							"Native capability is no longer current",
 							409,
 						);
+					const checkpoint = request.workspaceCheckpoint;
+					if (Boolean(checkpoint) !== Boolean(this.options.prepareCheckpoint))
+						runtimeAuthorizationDenied();
+					if (checkpoint)
+						await this.options.prepareCheckpoint?.(request, checkpoint);
 					const prepared = await this.options.store.prepareOperation({
+						requiredCheckpointSequence: checkpoint?.sequence,
 						authorization: businessAuthority(claims),
 						now,
 						requestedHostSessionRef: request.hostSessionRef,
@@ -575,6 +590,17 @@ export class RuntimeHostV4 {
 					requestDigest: claims.requestDigest,
 				});
 				const digest = requestDigest(runtimeOperationDigestInputV4(request));
+				const checkpoint =
+					"workspaceCheckpoint" in request
+						? request.workspaceCheckpoint
+						: undefined;
+				if (
+					submit &&
+					Boolean(checkpoint) !== Boolean(this.options.prepareCheckpoint)
+				)
+					runtimeAuthorizationDenied();
+				if (checkpoint)
+					await this.options.prepareCheckpoint?.(request, checkpoint);
 				const pinned = original?.scope ?? scope(request);
 				const authority = businessAuthority(claims);
 				const prepared = await this.options.store.prepareOperation({
@@ -593,6 +619,7 @@ export class RuntimeHostV4 {
 									request.operation.executionDeliveryFence,
 							}),
 					requestDigest: digest,
+					requiredCheckpointSequence: checkpoint?.sequence,
 					keyScopeV4: pinned,
 					command: (nativeSessionRef) => {
 						const base = {

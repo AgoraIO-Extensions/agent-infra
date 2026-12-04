@@ -66,6 +66,7 @@ export interface StoredOperation {
 	scope: string;
 	deliveryFence: number;
 	requestDigest: string;
+	requiredCheckpointSequence?: number;
 	keyScopeV4?: RuntimePinnedExecutionKeyScopeV4;
 	command: RuntimeDriverCommandV1 | RuntimeDriverCommandV2;
 	state: "prepared" | "resolved";
@@ -110,6 +111,7 @@ interface PrepareOperation {
 	scope: string;
 	deliveryFence: number;
 	requestDigest: string;
+	requiredCheckpointSequence?: number;
 	keyScopeV4?: RuntimePinnedExecutionKeyScopeV4;
 	executionDeliveryFence?: number;
 	command: (
@@ -297,6 +299,7 @@ function assertSessionRecord(hostSessionRef: string, session: StoredSession) {
 				"scope",
 				"deliveryFence",
 				"requestDigest",
+				"requiredCheckpointSequence",
 				"keyScopeV4",
 				"command",
 				"state",
@@ -307,6 +310,11 @@ function assertSessionRecord(hostSessionRef: string, session: StoredSession) {
 			!operation.turnId ||
 			!operation.scope ||
 			!operation.requestDigest ||
+			(operation.requiredCheckpointSequence !== undefined &&
+				(!Number.isSafeInteger(operation.requiredCheckpointSequence) ||
+					operation.requiredCheckpointSequence < 1 ||
+					(operation.kind !== "submit-turn" &&
+						operation.kind !== "native-command"))) ||
 			(operation.kind === "supplement" &&
 				!isDeepStrictEqual(
 					session.operations[operation.executionId]?.keyScopeV4,
@@ -1187,6 +1195,8 @@ export class FileRuntimeStore {
 				if (
 					operation.requestDigest !== input.requestDigest ||
 					operation.kind !== input.kind ||
+					operation.requiredCheckpointSequence !==
+						input.requiredCheckpointSequence ||
 					!isDeepStrictEqual(operation.keyScopeV4, keyScopeV4)
 				) {
 					throw new RuntimeHostError(
@@ -1259,6 +1269,9 @@ export class FileRuntimeStore {
 				scope: input.scope,
 				deliveryFence: input.deliveryFence,
 				requestDigest: input.requestDigest,
+				...(input.requiredCheckpointSequence && {
+					requiredCheckpointSequence: input.requiredCheckpointSequence,
+				}),
 				...(keyScopeV4 ? { keyScopeV4 } : {}),
 				command: input.command(session.nativeSessionRef),
 				state: "prepared",
@@ -1516,6 +1529,24 @@ export class FileRuntimeStore {
 	}
 
 	// Persist an absence fence even when the first submit response and Host reference were lost.
+	/** Read the original operation without establishing an absence fence. */
+	checkpointOperationV1(claims: RuntimeExecutionGrantClaimsV2) {
+		const state = this.file.read();
+		assertStoreState(state);
+		const indexed = state.sessionBindings[sessionBindingKey(claims)];
+		if (!indexed) return undefined;
+		if (claims.hostSessionRef !== null && claims.hostSessionRef !== indexed)
+			runtimeAuthorizationDenied();
+		const session = sessionFor(state, indexed, claims, true);
+		assertSessionAuthority(session.authority, claims);
+		if (
+			claims.operation.executionDeliveryFence <
+			(session.highestFences[`execution:${claims.executionId}`] ?? 0)
+		)
+			runtimeAuthorizationDenied();
+		return session.operations[claims.executionId];
+	}
+
 	recoverOperationV3(
 		claims: RuntimeExecutionGrantClaimsV2,
 		originalOperationDigest: string,

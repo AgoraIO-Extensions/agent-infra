@@ -88,6 +88,12 @@ function controlBindingV1(
 }
 
 interface Options {
+	checkpoint?: {
+		sequence: number;
+		hasLocalRound?(executionId: string, sequence: number): boolean;
+		assertBinding(request: RuntimeStatusRequestV3): void;
+	};
+
 	store: FileRuntimeStore;
 	driver: RuntimeDriver;
 	grantValidation: RuntimeGrantValidationOptionsV2;
@@ -1045,6 +1051,36 @@ export class RuntimeHostV3 {
 		this.assertOpen();
 		const request = parseRequest(RuntimeStatusRequestV3Schema, value);
 		const claims = this.validate(request, "session.status", verification);
+		if (this.options.checkpoint) {
+			const checkpoint = this.options.checkpoint;
+			checkpoint.assertBinding(request);
+			const original = this.options.store.checkpointOperationV1(claims);
+			if (
+				original &&
+				(original.turnId !== request.turnId ||
+					original.requestDigest !== request.originalOperationDigest)
+			)
+				runtimeAuthorizationDenied();
+			if (!request.requiredCheckpointSequence) runtimeAuthorizationDenied();
+			if (
+				!original ||
+				(checkpoint.sequence < request.requiredCheckpointSequence &&
+					!checkpoint.hasLocalRound?.(
+						request.executionId,
+						request.requiredCheckpointSequence,
+					)) ||
+				original.requiredCheckpointSequence !==
+					request.requiredCheckpointSequence
+			) {
+				return {
+					schemaVersion: 3,
+					hostSessionRef: request.hostSessionRef,
+					executionId: request.executionId,
+					outcome: "evidence_missing",
+					restoredCheckpointSequence: checkpoint.sequence,
+				};
+			}
+		}
 		const { session, found } = await this.options.serialize(
 			this.options.store.sessionQueueKey(request),
 			async () => {

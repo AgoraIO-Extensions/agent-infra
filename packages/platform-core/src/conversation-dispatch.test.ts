@@ -1668,6 +1668,13 @@ describe("Conversation Worker dispatch", () => {
 		],
 		[{ outcome: "not_found" }, "retry", "submitted", "retry_scheduled", 0],
 		[
+			{ outcome: "evidence_missing", restoredCheckpointSequence: 0 },
+			"unknown",
+			"unknown",
+			"retry_scheduled",
+			0,
+		],
+		[
 			{ outcome: "found", status: "unknown", operationOutcome: "busy" },
 			"rejected",
 			"failed",

@@ -208,6 +208,7 @@ async function setup(
 	}>,
 	validateGrantV5?: import("./runtime-host.js").RuntimeHostOptions["validateGrantV5"],
 	validateRecoveryGrantV5?: import("./runtime-host.js").RuntimeHostOptions["validateRecoveryGrantV5"],
+	workspaceCheckpoint?: import("./runtime-host.js").RuntimeHostOptions["workspaceCheckpoint"],
 ) {
 	const directory = await mkdtemp(join(tmpdir(), "runtime-host-v4-consumer-"));
 	cleanups.push(() => rm(directory, { recursive: true, force: true }));
@@ -218,7 +219,12 @@ async function setup(
 	let clock = now;
 	const options = {
 		store,
-		driver,
+		driver: workspaceCheckpoint
+			? Object.assign(driver, {
+					async quiesceWorkspaceCheckpoint() {},
+				})
+			: driver,
+		workspaceCheckpoint,
 		grantValidation: { expectedIssuer: "platform-fixture" },
 		grantValidationV2: {
 			expectedIssuer: "platform-fixture",
@@ -1940,6 +1946,70 @@ it("releases closed Host Key references without advancing the running receipt", 
 	expect(
 		f.store.readOriginalExecutionKeyScopeV4(submission())?.operation.result,
 	).toEqual({ outcome: "accepted", status: "running" });
+	expect(await f.driver.sideEffectCount()).toBe(1);
+});
+
+it("withholds the terminal event and status until the original checkpoint is confirmed", async () => {
+	let confirmed = false;
+	const save = vi.fn(async () => {
+		if (!confirmed)
+			throw new RuntimeHostError(
+				"WORKSPACE_CHECKPOINT_PENDING",
+				"Workspace checkpoint is unavailable",
+				503,
+				true,
+			);
+	});
+	const f = await setup(undefined, undefined, undefined, undefined, undefined, {
+		sequence: 0,
+		assertBinding() {},
+		async prepare() {},
+		settle: save,
+	});
+	const transport = delivery({
+		...submission(),
+		workspaceCheckpoint: {
+			baseSequence: 0,
+			sequence: 1,
+			operationId: "91d8e547-c710-427e-b6cd-9b6ce8c0c191",
+		},
+	});
+	const accepted = await f.host.submitTurnV4(transport);
+	await f.driver.setOperationStatus("execution-1", "completed");
+	const originalReplay = f.driver.replayEvents.bind(f.driver);
+	vi.spyOn(f.driver, "replayEvents").mockImplementation(async (...args) => [
+		...(await originalReplay(...args)),
+		{
+			schemaVersion: 1,
+			executionId: "execution-1",
+			cursor: "terminal-cursor",
+			adapterEventKey: "terminal-event",
+			occurredAt: new Date(now).toISOString(),
+			type: "completed",
+			payload: { status: "completed" },
+		},
+	]);
+	const read = await event(transport.businessRequest, accepted.hostSessionRef);
+	const replay = () =>
+		f.host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(read.request),
+			read.verification,
+		);
+	expect(
+		(await replay()).events.some((event) => event.type === "completed"),
+	).toBe(false);
+	await expect(f.host.submitTurnV4(transport)).rejects.toMatchObject({
+		code: "WORKSPACE_CHECKPOINT_PENDING",
+	});
+	confirmed = true;
+	expect(
+		(await replay()).events.some((event) => event.type === "completed"),
+	).toBe(true);
+	expect((await f.host.submitTurnV4(transport)).result).toEqual({
+		outcome: "accepted",
+		status: "completed",
+	});
+	expect(save).toHaveBeenCalledWith("execution-1", 1, expect.any(Function));
 	expect(await f.driver.sideEffectCount()).toBe(1);
 });
 
