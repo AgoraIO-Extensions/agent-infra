@@ -22,7 +22,7 @@
  * SOFTWARE.
  */
 // Hermes ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea:
-// gateway/stream_consumer_think.py and agent/agent_runtime_helpers.py.
+// agent/think_scrubber.py, gateway/stream_consumer_think.py and agent/agent_runtime_helpers.py.
 const reasoningNames = [
 	"think",
 	"thinking",
@@ -37,69 +37,64 @@ const reasoningNames = [
 ];
 const openingTags = reasoningNames.map((name) => `<${name}>`);
 const closingTags = reasoningNames.map((name) => `</${name}>`);
+const reasoningTags = [...openingTags, ...closingTags];
+const reasoningTag = reasoningNames.join("|");
 const closingPattern = closingTags.join("|");
-const findClose = new RegExp(closingPattern, "iu");
-const findOpen = new RegExp(openingTags.join("|"), "giu");
-const longestClosingTag = Math.max(...closingTags.map((tag) => tag.length));
+const findOpen = new RegExp(openingTags.join("|"), "iu");
+const findReasoningTag = new RegExp(`<(/?)(${reasoningTag})>`, "giu");
 const orphanClosingTag = new RegExp(
 	`(?:${closingPattern})[ \\t\\n\\r]*`,
 	"giu",
 );
 
-function isBlockBoundary(
-	visible: string,
-	buffer: string,
-	index: number,
-): boolean {
-	const preceding = buffer.slice(0, index);
-	const newline = preceding.lastIndexOf("\n");
-	if (newline !== -1) return !preceding.slice(newline + 1).trim();
-	// Indentation may already have been emitted before the split tag arrives.
-	return (
-		!visible.slice(visible.lastIndexOf("\n") + 1).trim() && !preceding.trim()
-	);
+// Index complete pairs in one pass so unmatched inline openings cannot cause repeated searches.
+function pairedReasoningTags(text: string): Map<number, number> {
+	const pairEnds = new Map<number, number>();
+	const nextClose = new Map<string, number>();
+	for (const tag of Array.from(text.matchAll(findReasoningTag)).reverse()) {
+		const name = tag[2]?.toLowerCase() ?? "";
+		if (tag[1]) {
+			nextClose.set(name, tag.index + tag[0].length);
+		} else {
+			const end = nextClose.get(name);
+			if (end !== undefined) pairEnds.set(tag.index, end);
+		}
+	}
+	return pairEnds;
 }
 
-/** Replay the original delta boundaries. A trailing possible tag stays hidden until its next delta. */
+/** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
+	const text = deltas.join("");
+	const pairEnds = pairedReasoningTags(text);
 	let visible = "";
-	let held = "";
-	let inside = false;
+	let cursor = 0;
+	let deltaEnd = 0;
 	for (const delta of deltas) {
-		let buffer = held + delta;
-		held = "";
-		while (buffer) {
-			if (inside) {
-				const close = findClose.exec(buffer);
-				if (!close) {
-					held = buffer.slice(-longestClosingTag);
-					break;
-				}
-				inside = false;
-				buffer = buffer.slice(close.index + close[0].length);
-				continue;
-			}
-			const open = buffer
-				.matchAll(findOpen)
-				.find((match) => isBlockBoundary(visible, buffer, match.index));
+		deltaEnd += delta.length;
+		while (cursor < deltaEnd) {
+			const buffer = text.slice(cursor, deltaEnd);
+			const open = findOpen.exec(buffer);
 			if (open) {
-				visible += buffer.slice(0, open.index);
-				inside = true;
-				buffer = buffer.slice(open.index + open[0].length);
+				const pairEnd = pairEnds.get(cursor + open.index);
+				visible += buffer.slice(0, open.index).replace(orphanClosingTag, "");
+				// Only emit the suffix once a later delta makes it safe to do so.
+				if (pairEnd === undefined) return visible;
+				cursor = pairEnd;
 				continue;
 			}
-			// Hermes holds partial opening tags and removes orphan closing tags.
-			const lower = buffer.toLowerCase();
-			const lastAngle = lower.lastIndexOf("<");
-			const suffix = lastAngle < 0 ? "" : lower.slice(lastAngle);
+			// Keep the original delta boundaries when removing orphan closing tags.
+			const lastAngle = buffer.lastIndexOf("<");
+			const suffix = lastAngle < 0 ? "" : buffer.slice(lastAngle).toLowerCase();
 			if (
 				suffix &&
-				openingTags.some((tag) => tag !== suffix && tag.startsWith(suffix))
+				reasoningTags.some((tag) => tag !== suffix && tag.startsWith(suffix))
 			) {
-				visible += buffer.slice(0, lastAngle);
-				held = buffer.slice(lastAngle);
+				visible += buffer.slice(0, lastAngle).replace(orphanClosingTag, "");
+				cursor += lastAngle;
 			} else {
 				visible += buffer.replace(orphanClosingTag, "");
+				cursor = deltaEnd;
 			}
 			break;
 		}
@@ -117,7 +112,6 @@ const toolNames = [
 ];
 const namespace = "(?:[\\p{L}\\p{N}_.-]+:)?";
 const boundary = "(?![\\p{L}\\p{N}_])";
-const reasoningTag = reasoningNames.join("|");
 const toolTag = `${namespace}(?:${toolNames.join("|")})`;
 const finalPatterns = [
 	...reasoningNames.map((name) => new RegExp(`<${name}>.*?</${name}>`, "gisu")),

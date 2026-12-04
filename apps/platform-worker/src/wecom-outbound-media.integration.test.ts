@@ -776,7 +776,7 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			answer: async () => {
 				await persist({
 					type: "text.delta",
-					text: `ink>回答[${request}]🙂`,
+					text: `ink>回答[${request}]<ThInK>隔离样本</think>🙂`,
 					phase: "pending",
 					itemRef: "pending-answer",
 				});
@@ -786,15 +786,16 @@ it("opens native waiting and delivers only cumulative answers on the original st
 					itemRef: "pending-answer",
 				});
 			},
+			appendText: (text: string) => persist({ type: "text.delta", text }),
 			finish: () => persist({ type: "execution.status", status: "completed" }),
 		};
 	}
-	const hasProgress = (request: string) =>
+	const hasProgress = (request: string, content = `回答[${request}]🙂`) =>
 		provider.replies.some(
 			(f) =>
 				f.requestId === request &&
 				!f.stream.finish &&
-				f.stream.content === `回答[${request}]🙂`,
+				f.stream.content === content,
 		);
 	await worker.reconcile();
 	await expect.poll(() => connected, poll).toBe(2);
@@ -808,6 +809,32 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	await worker.progress();
 	await expect
 		.poll(() => hasProgress(stale.request) && hasProgress(other.request), poll)
+		.toBe(true);
+	await other.appendText("<think>隔离样本</think>");
+	expect(await worker.progress()).toBe(0);
+	for (const delta of ["<ThInK>隔离样本", "继续隐藏</th"]) {
+		await other.appendText(delta);
+		expect(await worker.progress()).toBe(0);
+	}
+	const otherPrefix = "回答[other]🙂后文\n  ";
+	await other.appendText("ink>后文\n  ");
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(other.request, otherPrefix);
+		}, poll)
+		.toBe(true);
+	for (const delta of ["<Th", "ink>隔离样本"]) {
+		await other.appendText(delta);
+		expect(await worker.progress()).toBe(0);
+	}
+	await other.appendText("</think>正文");
+	const otherAnswer = `${otherPrefix}正文`;
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(other.request, otherAnswer);
+		}, poll)
 		.toBe(true);
 	stale.socket.terminate();
 	await expect.poll(() => connected, poll).toBe(3);
@@ -937,13 +964,18 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			for (const otherRoute of routes.filter((r) => r !== route))
 				expect(frame.stream.content).not.toContain(`[${otherRoute.request}]`);
 		}
-		if (route !== stale)
-			expect(finals[0]?.stream.content).toBe(`回答[${route.request}]🙂\u200b`);
+		if (route !== stale) {
+			const answer = route === other ? otherAnswer : `回答[${route.request}]🙂`;
+			expect(finals[0]?.stream.content).toBe(`${answer}\u200b`);
+		}
+		expect(
+			frames.some((frame) => frame.stream.content.includes("隔离样本")),
+		).toBe(false);
 		const [saved] =
 			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
 		expect(saved).toMatchObject({
 			delivery_status: route === stale ? "failed" : "sent",
-			stream_frame_seq: 2,
+			stream_frame_seq: route === other ? 4 : 2,
 		});
 	}
 }, 60_000);

@@ -113,12 +113,20 @@ describe("normal WeCom stream", () => {
 			["甲\n  <思考>隐藏</思考>乙\n", "<mm:think>隐藏</mm:think>丙"],
 			"甲\n  乙\n丙",
 		],
+		[
+			["前文<Th", "InK>隔离样本</think>正文🙂<thought>隐藏</THOUGHT>尾段"],
+			"前文正文🙂尾段",
+		],
+		[
+			["前文<think>隔离样本</think>正文\n<reasoning>未闭合", "仍应隐藏"],
+			"前文正文\n",
+		],
 		[["甲\n<thought>未闭合", "继续隐藏"], "甲\n"],
-		[["请使用 <think> 标签"], "请使用 <think> 标签"],
+		[["请使用 <think> 标签"], "请使用 "],
 		[["</thinking> \n答案"], "答案"],
 		[["前缀", "</THINK>正文"], "前缀正文"],
 		[["<THINKING>只有隐藏文本"], ""],
-	])("projects the pinned Hermes preview for %j", (textDeltas, expected) => {
+	])("projects the visible WeCom preview for %j", (textDeltas, expected) => {
 		expect(
 			composeWecomProgressTextV1({
 				snapshot: { textDeltas, answerComplete: true },
@@ -137,6 +145,80 @@ describe("normal WeCom stream", () => {
 				answerReferences,
 			}),
 		).toBe("前文\n  正文");
+	});
+
+	it.each([
+		{
+			name: "closed inline think blocks",
+			deltas: ["前文", "<ThInK>隔离样本</think>", "正文🙂"],
+			updates: ["前文", null, "前文正文🙂"],
+		},
+		{
+			name: "a split opening tag after Unicode text",
+			deltas: ["İstanbul<Th", "InK>隔离样本</think>正文"],
+			updates: ["İstanbul", "İstanbul正文"],
+		},
+		{
+			name: "a split orphan closing tag before an inline block",
+			deltas: ["前文</th", "ink> <think>隔离样本</think>后文"],
+			updates: ["前文", "前文后文"],
+		},
+		{
+			name: "an orphan closing tag before a partial opening tag",
+			deltas: ["前文</think> <Th", "InK>隔离样本</think>正文"],
+			updates: ["前文", "前文正文"],
+		},
+		{
+			name: "an inline opening tag that closes in a later delta",
+			deltas: ["前文<think>隔离样本", "</think>正文"],
+			updates: ["前文", "前文正文"],
+		},
+		{
+			name: "alternating inline blocks with split closing tags",
+			deltas: [
+				"前文<THINK>样本甲",
+				"继续隐藏</th",
+				"ink>正文<思考>样本乙",
+				"</思",
+				"考>尾段🙂",
+			],
+			updates: ["前文", null, "前文正文", null, "前文正文尾段🙂"],
+		},
+		{
+			name: "a bare literal opening tag stays ambiguous until completion",
+			deltas: ["请使用 <think> 标签", "说明规则"],
+			updates: ["请使用 ", null],
+		},
+		{
+			name: "a tag prefix that resolves to ordinary text",
+			deltas: ["请使用 <th", "reshold> 参数"],
+			updates: ["请使用 ", "请使用 <threshold> 参数"],
+		},
+		{
+			name: "the approved split-indentation exception",
+			deltas: ["前文\n  ", "<Th", "ink>隔离样本", "</think>正文"],
+			updates: ["前文\n  ", null, null, "前文\n  正文"],
+		},
+	])("sends only new visible text for $name", async ({ deltas, updates }) => {
+		const f = fixture();
+		for (const [index, expected] of updates.entries()) {
+			f.store.progressCandidates.mockResolvedValue([
+				{ ...candidate, revision: `processing:${index}` },
+			]);
+			f.store.progressSnapshot.mockResolvedValue({
+				textDeltas: deltas.slice(0, index + 1),
+				answerComplete: true,
+			});
+			const previous = f.update.mock.calls.length;
+			expect(await f.progress.tick()).toBe(expected === null ? 0 : 1);
+			if (expected === null) {
+				expect(f.update).toHaveBeenCalledTimes(previous);
+			} else {
+				const [frame] = f.update.mock.calls[previous] ?? [];
+				expect(frame?.text).toBe(expected);
+				expect(await frame?.prepare()).toBe(true);
+			}
+		}
 	});
 
 	it("rewrites staged file references and preserves the UTF-8 final marker budget", () => {
