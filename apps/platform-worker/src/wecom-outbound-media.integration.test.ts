@@ -1612,6 +1612,8 @@ it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACK
 it.each([
 	["window", "recover"],
 	["fallback", "recover"],
+	["fallback-processing", "recover"],
+	["window", "late-result"],
 	["window", "denied"],
 	["fallback", "denied"],
 	["window", "ack-unknown"],
@@ -1619,6 +1621,7 @@ it.each([
 	["fallback", "ack-crash"],
 	["window", "revoked"],
 	["fallback", "handoff"],
+	["window", "handoff"],
 	["window", "deadline"],
 ] as const)(
 	"settles a %s notice after %s",
@@ -1653,11 +1656,11 @@ it.each([
 			publicKeyEncoding: { format: "pem", type: "spki" },
 			privateKeyEncoding: { format: "pem", type: "pkcs8" },
 		});
-		const worker = () =>
+		const worker = (authority: WecomIdentityPortV1 = identity) =>
 			createPlatformWecomWorkerV1({
 				...db,
 				confirmSavedPersonalRelayKey: async () => true,
-				identity,
+				identity: authority,
 				userDirectory,
 				observe: () => {},
 				sender: {
@@ -1672,7 +1675,17 @@ it.each([
 					revealReply: createWecomReplyDecryptorV1(keys.privateKey),
 				},
 			});
-		const original = worker();
+		let failIdentityBeforeClaim = false;
+		const original = worker({
+			...identity,
+			async resolveSender(scope) {
+				if (failIdentityBeforeClaim && scope.senderId === senderId) {
+					failIdentityBeforeClaim = false;
+					throw new Error("Fixture sender lookup unavailable");
+				}
+				return identity.resolveSender(scope);
+			},
+		});
 		const successor = worker();
 		onTestFinished(async () => {
 			await Promise.all([original.close(), successor.close()]);
@@ -1710,13 +1723,14 @@ it.each([
 						conversation_id: string;
 						fence: number;
 						stream_status: string;
+						stream_revalidation_notice: boolean;
 						final_route: string | null;
 						delivery_status: string;
 						deadline: string;
 						bounded: boolean | null;
 					}[]
 				>`
-				select id, execution_id, conversation_id, fence::int, stream_status, final_route, delivery_status,
+				select id, execution_id, conversation_id, fence::int, stream_status, stream_revalidation_notice, final_route, delivery_status,
 					expires_at::text as deadline,
 					lease_until>updated_at and lease_until<=updated_at+interval '15 seconds' and lease_until<=least(expires_at,stream_started_at+interval '330 seconds') as bounded
 				from platform.wecom_receipts where connection_bot_id=${binding.botId}
@@ -1727,14 +1741,32 @@ it.each([
 			.toMatchObject({ delivery_status: "pending" });
 		const receipt = await readReceipt();
 		if (!receipt) throw new Error("Expected original receipt");
-		if (kind === "fallback")
+		const displayedText = "已展示的部分回复";
+		const recoverWindow =
+			kind === "window" && (fault === "recover" || fault === "late-result");
+		const sentAfterRetry = fault === "recover" || fault === "late-result";
+		if (kind === "fallback" || recoverWindow)
 			await persistResults(
 				senderId,
-				"fixture business result",
+				recoverWindow ? displayedText : "fixture business result",
 				[],
 				receipt.execution_id,
 				receipt.conversation_id,
 			);
+		if (recoverWindow || kind === "fallback-processing")
+			await sql`update platform.conversation_executions set status='processing'
+				where execution_id=${receipt.execution_id}`;
+		if (recoverWindow) {
+			await expect
+				.poll(
+					async () => {
+						await original.progress();
+						return provider.replies.map(({ stream }) => stream.content);
+					},
+					{ timeout: 10_000 },
+				)
+				.toEqual(["<think></think>", displayedText]);
+		}
 		if (fault === "deadline")
 			await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '310 seconds' where id=${receipt.id}`;
 		else
@@ -1794,6 +1826,7 @@ it.each([
 			expect(finalFrames()).toHaveLength(1);
 			return;
 		}
+		failIdentityBeforeClaim = kind === "fallback-processing";
 		await original.dispatch();
 		expect(noticeLookups).toBe(1);
 		if (fault === "denied" || fault === "ack-unknown") {
@@ -1819,6 +1852,7 @@ it.each([
 			deadline,
 			delivery_status: "claimed",
 			stream_status: "notice_sending",
+			stream_revalidation_notice: kind !== "window",
 			final_route: null,
 			bounded: true,
 		});
@@ -1828,6 +1862,9 @@ it.each([
 		}
 		if (fault === "deadline")
 			await sql`update platform.wecom_receipts set stream_started_at=now()-interval '331 seconds' where id=${receipt.id}`;
+		if (fault === "late-result")
+			await sql`update platform.conversation_executions set status='completed'
+				where execution_id=${receipt.execution_id}`;
 		await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
 		const recipient = fault === "handoff" ? successor : original;
 		await recipient.dispatch();
@@ -1835,18 +1872,30 @@ it.each([
 		expect(await readReceipt()).toMatchObject({
 			id: receipt.id,
 			execution_id: receipt.execution_id,
-			stream_status: fault === "recover" ? "notice_sent" : "notice_failed",
+			stream_status: sentAfterRetry ? "notice_sent" : "notice_failed",
+			stream_revalidation_notice: kind !== "window",
 			deadline,
 		});
-		expect(finalFrames().map((frame) => frame.stream.content)).toEqual(
-			fault === "recover"
-				? [
-						expect.stringMatching(
-							/^本次任务执行失败，平台内部错误，反馈时请提供追踪编号 .+$/u,
-						),
-					]
-				: [],
-		);
+		const contents = finalFrames().map((frame) => frame.stream.content);
+		if (recoverWindow) {
+			expect(contents).toEqual([
+				`${displayedText}\n\n当前回复窗口已结束，请到平台查看后续结果`,
+			]);
+			expect(
+				await sql`select status from platform.conversation_executions
+				where execution_id=${receipt.execution_id}`,
+			).toEqual([
+				{ status: fault === "late-result" ? "completed" : "processing" },
+			]);
+		} else if (fault === "recover") {
+			expect(contents).toEqual([
+				expect.stringMatching(
+					/^本次任务执行失败，平台内部错误，反馈时请提供追踪编号 .+$/u,
+				),
+			]);
+		} else {
+			expect(contents).toEqual([]);
+		}
 	},
 	60_000,
 );

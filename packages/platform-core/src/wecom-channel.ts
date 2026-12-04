@@ -981,7 +981,7 @@ export interface WecomDeliveryClaimV1 {
 	/** The original passive stream was closed by a notice or a confirmed protocol refusal. */
 	readonly streamClosed?: boolean;
 	/** A window notice was prepared and the sender confirmed it was never submitted. */
-	readonly noticeUnsubmitted?: true;
+	readonly noticeUnsubmitted?: "window" | "revalidation";
 	/**
 	 * 此消息与其他消息共用一个初始 Turn，另一条原消息承担结果。
 	 */
@@ -1585,13 +1585,18 @@ export function createWecomDeliveryV1(dependencies: {
 			const claim = await dependencies.store.claim();
 			if (!claim) return false;
 			const expiresAt = Date.parse(claim.replyExpiresAt);
-			if (claim.noticeUnsubmitted) {
-				if (expiresAt <= clock())
-					await dependencies.store.finish(claim, "expired_unaccepted");
-				else await deliverRevalidationNotice(claim, false);
+			if (claim.noticeUnsubmitted && expiresAt <= clock()) {
+				await dependencies.store.finish(claim, "expired_unaccepted");
 				return true;
 			}
-			const closed = claim.streamClosed === true || expiresAt <= clock();
+			if (claim.noticeUnsubmitted === "revalidation") {
+				await deliverRevalidationNotice(claim, false);
+				return true;
+			}
+			const resumingWindowNotice = claim.noticeUnsubmitted === "window";
+			const closed =
+				!resumingWindowNotice &&
+				(claim.streamClosed === true || expiresAt <= clock());
 			const ownsResult =
 				claim.acceptanceStatus === "accepted" &&
 				!claim.merged &&
@@ -1669,11 +1674,12 @@ export function createWecomDeliveryV1(dependencies: {
 			// 排队消息未开始即结束（含排队到回复时限）时给出排队结果，不按回复超时处理（§12.5）。
 			const queueOutcome = wecomQueueOutcomeTextV1(claim);
 			const timedOut =
-				claim.acceptanceStatus === "accepted" &&
-				!supplement &&
-				!merged &&
-				claim.answerReady === false &&
-				queueOutcome === undefined;
+				resumingWindowNotice ||
+				(claim.acceptanceStatus === "accepted" &&
+					!supplement &&
+					!merged &&
+					claim.answerReady === false &&
+					queueOutcome === undefined);
 			if (timedOut && active) {
 				await dependencies.store.defer(
 					claim,
@@ -1698,11 +1704,11 @@ export function createWecomDeliveryV1(dependencies: {
 							: "请到平台查看任务状态或结果"
 					}`
 				: undefined;
-			const windowNotice = timedOut
-				? activeTarget
-					? "当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果"
-					: wecomReplyTimeoutTextV1
-				: undefined;
+			const windowNotice = activeTarget
+				? claim.answerReady === true
+					? "当前回复窗口已结束，最终结果将在本会话发送"
+					: "当前回复窗口已结束，任务继续处理，完成后将在本会话发送最终结果"
+				: wecomReplyTimeoutTextV1;
 			const answered =
 				claim.acceptanceStatus === "accepted" &&
 				!supplement &&
@@ -1711,17 +1717,18 @@ export function createWecomDeliveryV1(dependencies: {
 				queueOutcome === undefined &&
 				claim.executionStatus === "completed";
 			// 补充指令结果、合并说明与排队结果优先，其余按回执状态与执行结果组合（#3437、#3374、#3376、#3377）。
-			let text =
-				supplementText ??
-				(merged
-					? claim.mergedIntoAttachment
-						? "已合并处理，回复见本批最后一条附件消息"
-						: wecomAttachmentMergedTextV1
-					: (queueOutcome ??
-						stoppingNotice ??
-						(claim.nativeStream && windowNotice
-							? windowNotice
-							: replyText(claim, windowNotice))));
+			let text = resumingWindowNotice
+				? (stoppingNotice ?? windowNotice)
+				: (supplementText ??
+					(merged
+						? claim.mergedIntoAttachment
+							? "已合并处理，回复见本批最后一条附件消息"
+							: wecomAttachmentMergedTextV1
+						: (queueOutcome ??
+							stoppingNotice ??
+							(claim.nativeStream && timedOut
+								? windowNotice
+								: replyText(claim, timedOut ? windowNotice : undefined)))));
 			// #3229：只有完成的回答带结果文件。先规划哪些文件会发送（文本先于媒体），再把回答中的
 			// `sandbox:` 引用改写为文件名与说明；不支持媒体的回复方式去掉结果文件，文本照常发送。
 			let media: readonly WecomOutboundMediaV1[] = [];
@@ -1759,7 +1766,11 @@ export function createWecomDeliveryV1(dependencies: {
 						intent,
 					)
 				: await dependencies.store.prepare(claim, current.authority, media);
-			if (!prepared) return true;
+			if (!prepared) {
+				if (resumingWindowNotice)
+					await dependencies.store.finish(claim, "expired_unaccepted");
+				return true;
+			}
 			const revalidate = async (reserveWaitingFrame?: true) => {
 				const authorization = await authorizeClaim(claim);
 				if (claim.nativeStream && authorization.outcome === "unavailable")

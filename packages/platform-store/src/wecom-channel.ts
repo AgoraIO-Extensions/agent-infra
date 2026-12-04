@@ -181,6 +181,7 @@ interface Row {
 	reply_handle: string;
 	expires_at: Date;
 	stream_status: string;
+	stream_revalidation_notice: boolean;
 	connection_bot_id: string | null;
 	connection_fence: string | null;
 	delivery_status: WecomDeliveryStatusV1;
@@ -1668,7 +1669,11 @@ export class PostgresWecomChannelV1
 				replyExpiresAt: row.reply_deadline.toISOString(),
 				...(leased.stream_status !== "open" ? { streamClosed: true } : {}),
 				...(leased.stream_status === "notice_sending"
-					? { noticeUnsubmitted: true as const }
+					? {
+							noticeUnsubmitted: row.stream_revalidation_notice
+								? ("revalidation" as const)
+								: ("window" as const),
+						}
 					: {}),
 				taskBoundary: parseTaskAuthorizationBoundaryV1(row.task_boundary),
 				...(row.connection_authorization_fact
@@ -1850,6 +1855,7 @@ export class PostgresWecomChannelV1
 				await sql`delete from platform.wecom_receipt_media where receipt_id=${claim.receiptId} and status='pending'`;
 			await sql`update platform.wecom_receipts set delivery_status='sending',final_route=null,
 				stream_status=case when ${intent === "window_notice"} then 'notice_sending' else stream_status end,
+				stream_revalidation_notice=${intent === "window_notice"},
 				lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence}`;
 			await audit(
 				sql,
@@ -1997,9 +2003,12 @@ export class PostgresWecomChannelV1
 			)
 		)
 			throw new TaskAuthorizationStoreError();
+		const resumingWindowNotice =
+			intent === "window_notice" && claim.noticeUnsubmitted === "window";
 		return this.#sql.begin(async (sql) => {
 			if (
 				intent === "window_notice" &&
+				!resumingWindowNotice &&
 				!(await this.#canPrepareNativeWindowNotice(sql, claim))
 			)
 				return false;
@@ -2008,7 +2017,8 @@ export class PostgresWecomChannelV1
 				await sql`update platform.wecom_receipts r set delivery_status='sending',
                     final_route=${intent === "window_notice" ? null : (intent ?? "passive")},
                     stream_status=case when ${intent === "window_notice"} then 'notice_sending' else stream_status end,
-                    lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and final_route is null and ${intent === "active" ? sql`stream_status<>'open'` : sql`stream_status='open' and ${wecomStreamDeadline(sql)}>clock_timestamp()`} and ${receiptConnectionCurrent(sql, this.#connectionHolderId)} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and ${wecomContentOpen(sql)} and exists (
+                    stream_revalidation_notice=case when ${intent === "window_notice"} then false else stream_revalidation_notice end,
+                    lease_until=now()+(case when scope->>'kind'='wecom_app' then interval '3 minutes' else interval '30 seconds' end),updated_at=now() where id=${claim.receiptId} and fence=${claim.fence} and actor_id=${authority.actor.actorId} and scope=${sql.json({ ...claim.scope })} and delivery_status='claimed' and lease_until>now() and final_route is null and ${intent === "active" ? sql`stream_status<>'open'` : sql`stream_status=${resumingWindowNotice ? "notice_sending" : "open"} and ${wecomStreamDeadline(sql)}>clock_timestamp()`} and ${receiptConnectionCurrent(sql, this.#connectionHolderId)} and platform.personal_runtime_reply_allowed(execution_id,actor_id,scope->>'conversationType') and ${wecomContentOpen(sql)} and exists (
     select 1 from platform.agents a join platform.agent_applications m on m.agent_id=a.id join platform.agent_configuration_revisions c on c.agent_id=a.id and c.revision=a.current_configuration_revision
 				where a.id=${claim.scope.agentId} and a.authorization_revision=${authority.actor.authorizationRevision} and a.authorization_revision=r.authorization_revision and c.configuration->>'channelRevision'=r.channel_revision and m.management_revision=${authority.managementRevision} and m.status='available' and (m.service_availability='ready' or (m.desired_state='running' and exists(select 1 from platform.conversation_executions e where e.execution_id=r.execution_id and e.personal_runtime_target is not null))) and c.configuration->>'channelRevision'=${claim.channelRevision}
    ) returning id`;

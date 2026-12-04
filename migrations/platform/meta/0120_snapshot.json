@@ -10957,6 +10957,13 @@
           "notNull": true,
           "default": false
         },
+        "stream_revalidation_notice": {
+          "name": "stream_revalidation_notice",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "stream_status": {
           "name": "stream_status",
           "type": "text",

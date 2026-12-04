@@ -163,7 +163,7 @@ describe("Platform PostgreSQL migration foundation", () => {
 			await builtStore.migratePlatformDatabase(database);
 			await builtStore.migratePlatformDatabase(database);
 			expect(
-				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,final_route from platform.wecom_receipts order by id`,
+				await client`select id,delivery_status,fence,pending_media_hint_key,reply_handle,stream_status,stream_revalidation_notice,final_route from platform.wecom_receipts order by id`,
 			).toEqual(
 				statuses.map((status) => ({
 					id: status,
@@ -172,6 +172,7 @@ describe("Platform PostgreSQL migration foundation", () => {
 					pending_media_hint_key: status,
 					reply_handle: "original-handle",
 					stream_status: "open",
+					stream_revalidation_notice: false,
 					final_route: null,
 				})),
 			);
@@ -3704,6 +3705,7 @@ describe("published Relay authority migration", () => {
 			expectedDelta.columns.push(
 				"wecom_receipts:stream_started_at",
 				"wecom_receipts:queue_reply_limited",
+				"wecom_receipts:stream_revalidation_notice",
 			);
 			expect(schemaDelta(catalog, afterCatalog)).toEqual({
 				...expectedDelta,
