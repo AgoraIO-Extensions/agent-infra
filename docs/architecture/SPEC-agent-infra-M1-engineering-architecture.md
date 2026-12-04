@@ -693,7 +693,11 @@ Connection 的外部账号凭证、独立 Grant 与撤权仍由 Connection 管�
 和不支持的协议。Worker 仍逐次核对 manifest 的实例与所需能力，并核对授权结果的
 实例和主体。接收记录只保留时间、侧别、查询类别、脱敏结论、随机收件标识和适用的
 测试授权版本。该接收端仅用于管理验收，实际模型调用沿受信目录及原 Execution
-的授权冻结。验收和清理按[专用接收端恢复](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)执行。
+的授权冻结。专用 Pod 只能放置在经实际数据面验证会执行 NetworkPolicy 的 ACK 算力上。
+[§10.1](#101-workload-形态) 所述 flannel ECS 节点不满足该条件。策略仅允许原 Ingress
+Controller 从固定 namespace 和 Pod selector 访问声明的接收端 TCP 端口，出站默认拒绝。
+仅在确有需要时按固定集群 DNS 目标和端口放行。放置、真实入口连通及拒绝证据按
+[专用接收端恢复](SPEC-ai-native-development-workflow.md#1032-外部服务管理验收接收端恢复)核对。
 
 ### 9.3 服务端授权上下文
 
