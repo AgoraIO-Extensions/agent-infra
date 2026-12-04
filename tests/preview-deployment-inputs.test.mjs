@@ -1616,17 +1616,28 @@ for (const oldPhase of ["deployed", "prepared"]) {
 				encoding: "utf8",
 			});
 		};
+		writeEvidence(fixtureNamespaceUid, epoch - 1);
+		const expiredOld = f.commit();
+		assert.match(
+			run("41", expiredOld, true).stderr,
+			/PREVIEW_NETWORKPOLICY_INPUT_INVALID/,
+		);
+		assert.deepEqual(current().deletes, []);
+		writeEvidence(fixtureNamespaceUid);
 		const firstCommit = f.commit();
 		let preparationAttempt = 1;
+		let retryCommit = firstCommit;
 		if (oldPhase === "prepared") {
 			const interrupted = run("42", firstCommit, true, "1", source, true);
 			assert.match(interrupted.stderr, /PREVIEW_DESTROY_INCOMPLETE/);
 			assert.equal(current().live, undefined);
 			assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
 			assert.deepEqual(current().business, []);
+			writeEvidence(fixtureNamespaceUid, epoch - 1);
+			retryCommit = f.commit();
 			preparationAttempt++;
 		}
-		const prepared = run("42", firstCommit, true, String(preparationAttempt));
+		const prepared = run("42", retryCommit, true, String(preparationAttempt));
 		assert.equal(prepared.status, 0, prepared.stderr);
 		assert.equal(JSON.parse(prepared.stdout).state, "replacement-prepared");
 		assert.equal(JSON.parse(prepared.stdout).namespaceUid, newUid);
@@ -1650,7 +1661,9 @@ for (const oldPhase of ["deployed", "prepared"]) {
 		assert.equal(waiting.status, 0, waiting.stderr);
 		assert.equal(JSON.parse(waiting.stdout).state, "replacement-prepared");
 		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
-		const stale = run("43", firstCommit, false);
+		writeEvidence(fixtureNamespaceUid);
+		const staleCommit = oldPhase === "prepared" ? f.commit() : firstCommit;
+		const stale = run("43", staleCommit, false);
 		assert.match(stale.stderr, /PREVIEW_NETWORKPOLICY_INPUT_INVALID/);
 		assert.deepEqual(current().business, []);
 		writeEvidence(newUid, epoch - 1);

@@ -298,7 +298,7 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 	return packedInputs({ [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") }, slot);
 }
 
-function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>) {
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false) {
 	const paths = slotPaths(slot);
 	const environment = `environments/${slot}/`;
 	const files: Record<string, string> = Object.create(null);
@@ -316,7 +316,8 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 	if (command === "deploy") {
 		const evidence = parseNetworkPolicyEvidence(JSON.parse(read(paths.secrets + "evidence.json", true)!.toString("utf8")));
 		check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
-		verifyNetworkPolicyEvidenceTime(evidence, Date.now());
+		// A replace rerun may only be completing namespace preparation after the proven old UID is gone.
+		if (!replacing) verifyNetworkPolicyEvidenceTime(evidence, Date.now());
 		const optional = read(paths.secrets + "networkpolicy-config.json");
 		if (optional) parseNetworkPolicyDeploymentConfigV1(JSON.parse(optional.toString("utf8")));
 		const descriptorFile = read(environment + "deploy-materials.json", true)!;
@@ -438,7 +439,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const acceptance = inputs.command === "accept" ? source : undefined;
 		const bytes = inputs.command === "prepare-namespace" ? packNamespaceInputs(data, slot)
 			: slot === "p1" ? packInputs(data.legacy(), commit, slot, acceptance)
-			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance);
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true");
 		const target = getSecret(config, name, env);
 		check(remoteHead() === commit);
 		const bind = { ...id, slot, commit, sha256: sha(bytes) };

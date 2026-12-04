@@ -172,11 +172,11 @@ function verifyPreparationSource(branch: string, sourceSha: string, env: NodeJS.
 	}
 }
 
-export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: PreviewSlot, clusterUid: string, uid: string | undefined, now = Date.now()) {
+export function verifyPreviewEvidenceNamespace(evidenceFile: string, slot: PreviewSlot, clusterUid: string, uid: string | undefined, now: number | null = Date.now()) {
 	try {
 		const evidence = parseNetworkPolicyEvidence(JSON.parse(readFileSync(evidenceFile, "utf8")));
 		assert(uid && evidence.cluster.kubeSystemNamespaceUid === clusterUid && evidence.namespace.name === previewNamespace(slot) && evidence.namespace.uid === uid);
-		verifyNetworkPolicyEvidenceTime(evidence, now);
+		if (now !== null) verifyNetworkPolicyEvidenceTime(evidence, now);
 	} catch {
 		throw new Error("PREVIEW_NETWORKPOLICY_INPUT_INVALID");
 	}
@@ -230,9 +230,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			return live ? JSON.parse(live).metadata : undefined;
 		};
 		const annotation = (name: string) => `agent-infra.agora.io/${inputs.slot}-${name}`;
-		const checkEvidence = (uid: string | undefined) => {
+		const checkEvidence = (uid: string | undefined, now?: number | null) => {
 			assert(network, "PREVIEW_NETWORKPOLICY_INPUT_INVALID");
-			verifyPreviewEvidenceNamespace(network.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, inputs.slot, lane.cluster.kubeSystemUid, uid);
+			verifyPreviewEvidenceNamespace(network.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, inputs.slot, lane.cluster.kubeSystemUid, uid, now);
 		};
 		const prepareReplacement = (claim: PreviewReplacement) => {
 			assert(inputs.command === "deploy" && inputs.replace && claim.runId === writer.runId && claim.sourceSha === inputs.sourceSha &&
@@ -288,7 +288,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv) {
 			if (inputs.replace && claimed?.runId === writer.runId && (!live || (live.uid !== claimed.oldUid && predecessor === claimed.oldUid))) {
 				assert(Number(claimed.attempt) <= Number(writer.attempt) && claimed.sourceSha === inputs.sourceSha &&
 					claimed.branchSha256 === branchHash(inputs.branch) && (!claimed.newUid || live?.uid === claimed.newUid), "PREVIEW_REPLACE_TARGET_CHANGED");
-				if (!live) checkEvidence(claimed.oldUid);
+				// The original writer must still match the recorded scope. The existing destroy receipt,
+				// verified before namespace creation, authorizes completing this preparation after evidence expiry.
+				if (!live) checkEvidence(claimed.oldUid, null);
 				resumePreparation = claimed;
 			} else {
 				if (live?.labels?.["agent-infra.agora.io/preview-status"] === "initializing") bindContinuation(live, claimed);
