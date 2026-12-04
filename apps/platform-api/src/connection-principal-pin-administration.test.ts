@@ -120,6 +120,8 @@ const currentByUserId = vi.fn(
 async function seedFoundation() {
 	for (const agentId of ["agent-a", "agent-b"])
 		await sql`insert into platform.agents(id,authorization_revision) values (${agentId},'agent-r1')`;
+	await sql`insert into platform.agent_owners(agent_id,owner_id,created_at)
+		values ('agent-a','alice',clock_timestamp())`;
 	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values ('personal','alice',1,1)`;
 	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext) values ('personal','alice',1,'fixture-key-alice',${sql.json({ purpose: "personal", subjectId: "alice", keyId: "fixture-key-alice", keyVersion: 1 })})`;
 	await sql`insert into platform.conversations(id,agent_id,actor_id,channel_id,status,session_generation,authorization_revision,host_session_ref) values ('conversation-a','agent-a','alice','web','active',1,'agent-r1','host-a')`;
