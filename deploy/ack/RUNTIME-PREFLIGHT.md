@@ -200,6 +200,50 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 已有 Core 会话沿原 Sandbox 模板恢复，新会话使用普通部署的准入和调度。
 切换使用普通部署入口及目标环境的 NetworkPolicy 执行证据。排空试验会话后，设置 `sigCorePilot: "off"` 并清空镜像引用。
 
+### 原 #4405 安装的受保护 drain
+
+在原隔离安装已采用 Codex 恢复候选后，通过 [原维护 workflow](../../.github/workflows/maintain-ack-4405.yml)
+操作 `ack-community-m1-4405` 中的 `ack4519-d215`。派发固定命令，沿用受保护 main、
+`ack-4405-maintenance` Environment、OIDC 身份和串行队列。执行期间保留 Helm 历史，
+冻结其他发布、回滚和裁剪操作。每次运行核对当前执行器的完整提交与 Git tree，
+计划和执行分别记录本次来源。
+
+发布者从当前实际已采用的 Helm 记录读回 revision、Secret UID 和编码记录 SHA-256，
+通过具名 `ack4405-maintenance` Secret 的 `core-drain.json` 提供
+`{schemaVersion: 1, revision, releaseUid, releaseSha256}`。摘要带 `sha256:` 前缀。
+沿用现有的原安装身份和 `codex-recovery-adoption.json`。
+专用 Opaque Secret `ack4405-core-drain` 归同一安装，初始无 data。
+其 `operation.json` 保存计划来源、证据、审批摘要和原操作状态，
+发布者复核后以 `approval.json` 交付 `{schemaVersion: 1, planSha256}`。
+通过私有渠道读取证据与供给，公开回执只保留结果和绑定摘要。
+
+1. **`plan-core-drain`** 从当前 Helm 记录的 chart、values 和 manifest 渲染候选并检查所有已管理对象。
+   按原 Worker 发布回执和 Pod 装配选定单一不可变探针镜像。
+   同一保护窗口内，为探针计划内的每个可落节点创建具名目标、Worker 来源、非 Worker 来源和原策略。
+   三个 Pod Ready 后依次记录 `allow`、`nonWorker`，以临时 deny-all 替换该组原策略记录 `deny`，
+   复建原策略、撤回该组 deny-all 后记录 `recovery`。
+   使用现有探针工具组装证据，按 UID 和资源版本清理本次创建的对象，确认无残留后通过普通 ACK preflight。
+   只保存通过的计划，由部署 owner 和非实现 lane 复核原节点、配置、证据、期限及计划摘要。
+2. **`drain-core`** 核对已批准计划，重读原 release、现行目录采用、全量 Helm 对象和依赖，
+   再以原证据运行普通 ACK preflight。写前复读并按具名操作槽的 UID/资源版本登记尝试。
+   Helm 值只切换 `sigCorePilot=drain`，保留获准 SDK 镜像、配置和原来源。
+   写后核对原对象 UID、后继记录、API/Worker rollout、普通调度策略与原 PVC。
+3. **`core-drain-status`** 只读查询同一计划、探针清理状态、原尝试与后继 release。
+   发生超时、断线或不完整回读时先查原操作。已登记的 Helm 尝试禁止重新提交。
+   探针创建响应未确认时，状态记录剩余对象数量，由原发布者核对本 run 的归属和 UID 后清理。
+   尚未登记 Helm 尝试的过期或中断计划，在原探针全部消失后可显式重新派发 `plan-core-drain`。
+   新计划须重新测量并复核其摘要。
+
+维护身份只读原命名空间、具名 release/供给/配置/依赖与原 PVC，按预检读取节点及原 namespace 调度视图。
+操作槽仅对此具名 Secret 使用 get/patch。临时探针权限限于原 namespace 中计划所需的
+Deployment、Pod、`pods/exec` 与 NetworkPolicy，以及读取其 ReplicaSet。
+探针没有 API service account token 或 PVC。审批后的 Helm 写权限限于原发布的必要历史、
+具名 API/Worker Deployment 和该命名空间的具名 Session 算力准入策略及绑定，
+沿用 Helm 的既有读取权限。身份不承担 Session 生命周期写入或 PVC 删除。
+普通新会话受理、原 Core 会话恢复、保留卷和最终回收仍按 [#4520](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520) 现场取证。
+
+### NetworkPolicy 证据
+
 探针何时重跑、其余部署做哪些静态检查、残余风险，只在工程 Spec 该条维护，本节只写文件字段与拒绝条件。
 
 | 环境变量 | 内容 |

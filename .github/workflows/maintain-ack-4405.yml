@@ -7,7 +7,7 @@ on:
         description: Operation on the original isolated installation
         required: true
         type: choice
-        options: [status, repair-runtime-host, qualify-codex, qualify-codex-recovery, plan-codex-recovery, adopt-codex-recovery, codex-recovery-status]
+        options: [status, repair-runtime-host, qualify-codex, qualify-codex-recovery, plan-codex-recovery, adopt-codex-recovery, codex-recovery-status, plan-core-drain, drain-core, core-drain-status]
         default: status
 permissions: {}
 concurrency:

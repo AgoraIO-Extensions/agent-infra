@@ -1,0 +1,743 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { parse, parseAllDocuments } from "yaml";
+import { requiredInputs } from "../deploy/ack/bootstrap-inputs.ts";
+import {
+	runCoreDrain,
+	validateCoreDrainManifest,
+} from "../deploy/ack/isolated-core-drain.ts";
+import { runMaintenance } from "../deploy/ack/isolated-maintenance.ts";
+import { probeLabelKeysV1 } from "../deploy/ack/networkpolicy-probe.mjs";
+import {
+	networkPolicyDeploymentConfig,
+	workerConfigurationSource,
+} from "./support/networkpolicy-evidence.mjs";
+import { cluster } from "./support/networkpolicy-probe-cluster.mjs";
+
+const namespace = "ack-community-m1-4405";
+const release = "ack4519-d215";
+const appSource = "822f676d592daec87c3e6613468d32023e972353";
+const chartSource = "a0e7df136a18543e1d799bb85e6c2d129f027f1e";
+const sdkImage = `ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex@sha256:${"a".repeat(64)}`;
+const probeImage = `registry.example.test/platform-worker@sha256:${"b".repeat(64)}`;
+const docs = (manifest) =>
+	parseAllDocuments(manifest)
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+const b64 = (value) => Buffer.from(value).toString("base64");
+const key = (object) => `${object.kind}/${object.metadata.name}`;
+
+test("the fixed maintenance status command uses the protected source and reads the original release", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "isolated-core-status-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const env = {
+		GITHUB_REPOSITORY: repository,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/maintain-ack-4405.yml@refs/heads/main`,
+		GITHUB_SHA: "a".repeat(40),
+		GITHUB_RUN_ID: "1",
+		GITHUB_RUN_ATTEMPT: "1",
+		ACK_4405_COMMAND: "core-drain-status",
+		KUBERNETES_OIDC_AUDIENCE: "test",
+		RUNNER_TEMP: dir,
+	};
+	const target = {
+		namespace,
+		clusterUid: "cluster-uid",
+		namespaceUid: "namespace-uid",
+		installationId: "original",
+	};
+	const original = { run: "1", attempt: "1", source: appSource };
+	const revision = 45;
+	const binding = {
+		type: "helm.sh/release.v1",
+		namespace,
+		release,
+		revision,
+		releaseUid: "release-uid",
+	};
+	const version = `sh.helm.release.v1.${release}.v${revision}`;
+	const releaseBytes = b64(
+		b64(
+			JSON.stringify({
+				name: release,
+				namespace,
+				version: revision,
+				info: { status: "deployed" },
+				manifest: "",
+			}),
+		),
+	);
+	const releaseSha256 = `sha256:${createHash("sha256").update(releaseBytes).digest("hex")}`;
+	const secret = (name, details = {}) => ({
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name,
+			namespace,
+			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
+			uid: name,
+			resourceVersion: "1",
+			...details,
+		},
+	});
+	const objects = {
+		"namespace/kube-system": {
+			metadata: {
+				name: "kube-system",
+				uid: target.clusterUid,
+				resourceVersion: "1",
+			},
+		},
+		[`namespace/${namespace}`]: {
+			metadata: {
+				name: namespace,
+				uid: target.namespaceUid,
+				resourceVersion: "1",
+				labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
+			},
+		},
+		"secret/ack4405-maintenance": {
+			...secret("ack4405-maintenance"),
+			data: {
+				"maintenance.json": b64(
+					JSON.stringify({
+						schemaVersion: 1,
+						release,
+						target,
+						app: original,
+						codex: original,
+						workerConfiguration: { name: "old-config", sha256: releaseSha256 },
+						repair: {
+							revision,
+							releaseSha256,
+							previousDigest: `sha256:${"1".repeat(64)}`,
+							runtimeHostDigest: `sha256:${"2".repeat(64)}`,
+						},
+					}),
+				),
+				"core-drain.json": b64(
+					JSON.stringify({
+						schemaVersion: 1,
+						revision,
+						releaseUid: binding.releaseUid,
+						releaseSha256,
+					}),
+				),
+			},
+		},
+		"secret/ack4405-core-drain": secret("ack4405-core-drain"),
+		[`secret/${version}`]: {
+			...secret(version, {
+				uid: binding.releaseUid,
+				labels: {
+					owner: "helm",
+					name: release,
+					version: String(revision),
+					status: "deployed",
+				},
+			}),
+			type: binding.type,
+			data: { release: releaseBytes },
+		},
+	};
+	const output = [];
+	const errors = [];
+	const calls = [];
+	const service = {
+		caExists: () => true,
+		run: (command, args) => {
+			calls.push([command, args]);
+			if (command === "git") {
+				assert.equal(args.at(-1), "write-tree");
+				return `${"b".repeat(40)}\n`;
+			}
+			assert.equal(command, "kubectl");
+			const [verb, kind, name, flag, format] = args.slice(-5);
+			assert.equal(verb, "get");
+			assert.equal(flag, "-o");
+			if (format === "json") return JSON.stringify(objects[`${kind}/${name}`]);
+			assert.equal(name, `sh.helm.release.v1.${release}.v${revision + 1}`);
+			throw Object.assign(new Error("absent"), {
+				status: 1,
+				stderr: `Error from server (NotFound): secrets "${name}" not found`,
+			});
+		},
+	};
+	const report = {
+		stdout: (message) => output.push(JSON.parse(message)),
+		stderr: (message) => errors.push(message),
+	};
+	assert.equal(
+		await runMaintenance(
+			{ ...env, GITHUB_REF_PROTECTED: "false" },
+			report,
+			service,
+		),
+		1,
+	);
+	assert.deepEqual(calls, []);
+	assert.deepEqual(errors, ["ACK_4405_UNTRUSTED_SOURCE"]);
+	assert.equal(await runMaintenance(env, report, service), 0);
+	assert.equal(output[0].status, "not-planned");
+	assert.equal(output[0].baselineReleaseUid, binding.releaseUid);
+	assert.equal(output[0].successorState, "not-found");
+	assert.deepEqual(output[0].executor, {
+		source: env.GITHUB_SHA,
+		tree: "b".repeat(40),
+		operation: "1/1",
+	});
+});
+
+function renderOriginal(t) {
+	const dir = mkdtempSync(join(tmpdir(), "isolated-core-drain-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const archive = execFileSync("git", [
+		"archive",
+		chartSource,
+		"deploy/ack/chart",
+	]);
+	execFileSync("tar", ["-x", "-C", dir], { input: archive });
+	const chart = join(dir, "deploy/ack/chart");
+	const values = {
+		workloadNamespace: namespace,
+		agentWorkloadScheduling: { enabled: true },
+		sessionRuntimeScheduling: { enabled: true },
+		sigCorePilot: "new",
+		sigCoreSdkTrialImage: sdkImage,
+	};
+	const render = (config, chartDir = chart) => {
+		const file = join(dir, "values.json");
+		writeFileSync(file, JSON.stringify(config));
+		return execFileSync(
+			"helm",
+			[
+				"template",
+				release,
+				chartDir,
+				"--namespace",
+				namespace,
+				"--kube-version",
+				"1.36.0",
+				"--is-upgrade",
+				"-f",
+				file,
+			],
+			{ encoding: "utf8" },
+		);
+	};
+	const files = (part) =>
+		readdirSync(join(chart, part), { recursive: true, withFileTypes: true })
+			.filter((item) => item.isFile())
+			.map((item) => ({
+				name: join(item.parentPath, item.name).slice(chart.length + 1),
+				data: b64(readFileSync(join(item.parentPath, item.name))),
+			}));
+	const storedChart = {
+		metadata: parse(readFileSync(join(chart, "Chart.yaml"), "utf8")),
+		values: parse(readFileSync(join(chart, "values.yaml"), "utf8")),
+		schema: b64(readFileSync(join(chart, "values.schema.json"))),
+		templates: files("templates"),
+		files: files("files"),
+	};
+	return { values, render, storedChart, dir };
+}
+
+test("the installed chart switches new sessions back to ordinary placement and retains the exact SDK image", (t) => {
+	const { values, render } = renderOriginal(t);
+	const original = render(values);
+	const next = render({ ...values, sigCorePilot: "drain" });
+	assert.deepEqual(validateCoreDrainManifest(original, next, sdkImage), [
+		"ValidatingAdmissionPolicy/ack-community-m1-4405-session-network-compute",
+		"ValidatingAdmissionPolicyBinding/ack-community-m1-4405-session-network-compute",
+	]);
+	const objects = parseAllDocuments(next)
+		.map((doc) => doc.toJSON())
+		.filter(Boolean);
+	const web = objects.find(
+		(item) =>
+			item.kind === "Deployment" && item.metadata.name === "agent-infra-web",
+	);
+	web.spec.replicas += 1;
+	assert.throws(
+		() =>
+			validateCoreDrainManifest(
+				original,
+				objects.map((doc) => JSON.stringify(doc)).join("\n---\n"),
+				sdkImage,
+			),
+		/ACK_4405_DRAIN_MANIFEST_DRIFT/u,
+	);
+	assert.throws(
+		() =>
+			validateCoreDrainManifest(
+				original,
+				next,
+				sdkImage.replace(/a{64}$/u, "b".repeat(64)),
+			),
+		/ACK_4405_DRAIN_RETAINED_IMAGE_MISMATCH/u,
+	);
+});
+
+function harness(t) {
+	const { values, render, storedChart, dir } = renderOriginal(t);
+	const projection = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	).replace("export const workloadInput = {", "const workloadInput = {");
+	const config = {
+		...values,
+		configuration: {
+			enabled: true,
+			api: {
+				"configuration.mjs": b64(
+					"const configure = (options) => options; export default configure({});\n",
+				),
+			},
+			worker: {
+				"configuration.mjs": b64(projection + "export { workloadInput };\n"),
+			},
+		},
+	};
+	const manifest = render(config);
+	const world = cluster();
+	const target = {
+		namespace,
+		namespaceUid: world.state.namespaceUid,
+		clusterUid: world.state.kubeSystemUid,
+		installationId: "original",
+	};
+	const releaseUid = "a1111111-1111-4111-8111-111111111111";
+	const releaseSha256 = "sha256:" + "1".repeat(64);
+	const revision = 47;
+	const authority = {
+		target,
+		supply: { schemaVersion: 1, revision, releaseUid, releaseSha256 },
+		stamp: "initial",
+	};
+	const initial = {
+		secret: {
+			kind: "Secret",
+			metadata: { name: "helm-history", uid: releaseUid, resourceVersion: "1" },
+		},
+		record: {
+			name: release,
+			namespace,
+			version: revision,
+			config,
+			manifest,
+			chart: storedChart,
+		},
+		status: "deployed",
+		digest: releaseSha256,
+	};
+	const stored = new Map([[revision, initial]]);
+	const pvc = {
+		name: "original-pvc",
+		uid: "a2222222-2222-4222-8222-222222222222",
+	};
+	const live = new Map();
+	function store(object, seq) {
+		const old = live.get(key(object));
+		const metadata = {
+			...(object.kind.endsWith("Policy") ||
+			object.kind.endsWith("PolicyBinding")
+				? {}
+				: { namespace }),
+			...object.metadata,
+			uid: old?.metadata.uid ?? `managed-${seq}`,
+			resourceVersion: String(seq),
+			generation: 1,
+			annotations: {
+				...object.metadata.annotations,
+				"meta.helm.sh/release-name": release,
+				"meta.helm.sh/release-namespace": namespace,
+			},
+		};
+		const replicas = object.spec?.replicas ?? 1;
+		const status = {
+			observedGeneration: 1,
+			replicas,
+			readyReplicas: replicas,
+			availableReplicas: replicas,
+			updatedReplicas: replicas,
+		};
+		live.set(key(object), {
+			...object,
+			metadata,
+			...(object.kind === "Deployment" ? { status } : {}),
+			...(object.kind === "ValidatingAdmissionPolicy"
+				? {
+						status: {
+							observedGeneration: 1,
+							typeChecking: { expressionWarnings: [] },
+						},
+					}
+				: {}),
+		});
+	}
+	docs(manifest).forEach(store);
+	for (const dep of requiredInputs(manifest)) {
+		const id = `${dep.kind}/${dep.name}`;
+		if (!live.has(id))
+			live.set(id, {
+				kind: dep.kind,
+				metadata: {
+					name: dep.name,
+					namespace,
+					uid: "external-" + dep.name,
+					resourceVersion: "1",
+				},
+				data: Object.fromEntries([...dep.keys].map((name) => [name, "unused"])),
+			});
+	}
+	live.set("pvc/" + pvc.name, {
+		kind: "PersistentVolumeClaim",
+		metadata: { ...pvc, namespace, resourceVersion: "1" },
+		status: { phase: "Bound" },
+	});
+	live.set("secret/ack4405-core-drain", {
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name: "ack4405-core-drain",
+			namespace,
+			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
+			uid: "original-receipt",
+			resourceVersion: "1",
+		},
+	});
+	const slot = () => live.get("secret/ack4405-core-drain");
+	const quota = live.get("ResourceQuota/agent-infra-ack-quota");
+	const report = [];
+	const deleted = [];
+	const options = {
+		nodeUidChanged: false,
+		unknown: false,
+		driftAfterPreflight: false,
+		lostProbeUid: false,
+	};
+	const snapshot = join(dir, "cluster.json");
+	const bin = join(dir, "kubectl");
+	// The child CLI and preflight see the same synthetic Kubernetes state as the orchestrator.
+	writeFileSync(
+		bin,
+		`#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { cluster } from ${JSON.stringify(new URL("./support/networkpolicy-probe-cluster.mjs", import.meta.url).href)};
+const state = JSON.parse(readFileSync(${JSON.stringify(snapshot)}, "utf8"));
+const world = cluster();
+Object.assign(world.state, state.world);
+for (const [key, object] of state.probes) world.objects.set(key, object);
+const args = process.argv.slice(2);
+const call = args.slice(args.findIndex(arg => arg === "get" || arg === "exec"));
+try {
+	if (call[0] === "get" && call[1] === "nodes") {
+		process.stdout.write(JSON.stringify({ items: state.nodes }));
+	} else if (call[0] === "get" && ["Secret", "ConfigMap"].includes(call[1])) {
+		process.stdout.write(JSON.stringify(state.live[call[1] + "/" + call[2]]));
+	} else if (call[0] === "exec") {
+		process.stdout.write(await world.exec({ pod: call[1], host: call[8] }));
+	} else {
+		process.stdout.write(world.kubectl(call));
+	}
+} catch (error) { process.stderr.write(error.stderr ?? error.message); process.exitCode = 1; }
+`,
+		{ mode: 0o700 },
+	);
+	const kube = (args, input) => {
+		const [verb, noun, name] = args;
+		if (verb === "patch") {
+			assert.equal(noun, "secret");
+			assert.equal(name, "ack4405-core-drain");
+			const patch = JSON.parse(input);
+			assert.equal(patch[0].value, slot().metadata.uid);
+			assert.equal(patch[1].value, slot().metadata.resourceVersion);
+			slot().data = patch[2].value;
+			slot().metadata.resourceVersion = String(
+				Number(slot().metadata.resourceVersion) + 1,
+			);
+			return name;
+		}
+		if (verb === "create") {
+			const object = parse(input);
+			assert.match(object.metadata.name, /^np-probe-[a-f0-9]{12}-n0-/u);
+			assert.equal(object.metadata.namespace, namespace);
+			const created = world.apply(object);
+			created.metadata.resourceVersion = "1";
+			quota.metadata.resourceVersion = String(
+				Number(quota.metadata.resourceVersion) + 1,
+			);
+			quota.status = { used: { pods: "9" } };
+			if (options.lostProbeUid) {
+				options.lostProbeUid = false;
+				throw new Error("create response was lost");
+			}
+			return JSON.stringify(created);
+		}
+		if (verb === "delete") {
+			assert.equal(noun, "--raw");
+			const parts = name.split("/");
+			const resource = {
+				deployments: "deployment",
+				networkpolicies: "networkpolicy",
+				pods: "pod",
+			}[parts.at(-2)];
+			const nameOfObject = parts.at(-1);
+			const object = world.objects.get(`${resource}/${nameOfObject}`);
+			assert.equal(parts.at(-3), namespace);
+			assert.deepEqual(JSON.parse(input).preconditions, {
+				uid: object.metadata.uid,
+				resourceVersion: object.metadata.resourceVersion,
+			});
+			assert.match(nameOfObject, /^np-probe-[a-f0-9]{12}-n0-/u);
+			deleted.push([resource, nameOfObject]);
+			quota.metadata.resourceVersion = String(
+				Number(quota.metadata.resourceVersion) + 1,
+			);
+			quota.status = { used: { pods: "8" } };
+			return world.kubectl(["delete", resource, nameOfObject]);
+		}
+		if (verb === "rollout" || verb === "wait") return "";
+		assert.equal(verb, "get");
+		if (noun.includes("/")) {
+			const requested = args.slice(
+				1,
+				args.findIndex((arg) => arg.startsWith("-")),
+			);
+			if (args.includes("--ignore-not-found"))
+				return live.has(noun) ? JSON.stringify(live.get(noun)) : "";
+			return JSON.stringify({ items: requested.map((id) => live.get(id)) });
+		}
+		if (live.has(`${noun}/${name}`))
+			return JSON.stringify(live.get(`${noun}/${name}`));
+		if (
+			args.includes("--ignore-not-found") &&
+			!world.objects.has(`${noun}/${name}`)
+		)
+			return "";
+		return world.kubectl(args);
+	};
+	let helmWrites = 0;
+	const run = (binary, args, settings) => {
+		if (binary !== "helm") {
+			writeFileSync(
+				snapshot,
+				JSON.stringify({
+					world: world.state,
+					live: Object.fromEntries(live),
+					probes: [...world.objects],
+					nodes: [
+						options.nodeUidChanged
+							? {
+									...world.nodes[0],
+									metadata: {
+										...world.nodes[0].metadata,
+										uid: target.namespaceUid,
+									},
+								}
+							: world.nodes[0],
+					],
+				}),
+			);
+			const result = execFileSync(binary, args, {
+				encoding: "utf8",
+				...settings,
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+			if (binary === "bash" && options.driftAfterPreflight) {
+				const web = live.get("Deployment/agent-infra-web");
+				web.spec.replicas += 1;
+			}
+			return result;
+		}
+		const desired = JSON.parse(settings.input);
+		assert.deepEqual(desired, { ...config, sigCorePilot: "drain" });
+		const nextManifest = render(desired, args[2]);
+		const next = {
+			...initial.record,
+			config: desired,
+			manifest: nextManifest,
+			version: revision + 1,
+		};
+		if (!args.includes("--dry-run=server")) {
+			helmWrites++;
+			assert(args.includes("--wait"));
+			assert(args.includes("--no-hooks"));
+			assert(args.includes("--post-renderer"));
+			docs(nextManifest).forEach(store);
+			stored.set(revision, {
+				...initial,
+				status: "superseded",
+				digest: "superseded-record",
+			});
+			stored.set(revision + 1, {
+				...initial,
+				record: next,
+				secret: {
+					...initial.secret,
+					metadata: {
+						...initial.secret.metadata,
+						name: "helm-history-successor",
+						uid: "a3333333-3333-4333-8333-333333333333",
+					},
+				},
+			});
+			if (options.unknown) throw new Error("helm response was lost");
+		}
+		return JSON.stringify(next);
+	};
+	let count = 0;
+	const execute = (command, source = "a") => {
+		const directory = mkdtempSync(join(dir, "operation-"));
+		return runCoreDrain({
+			command,
+			environment: {
+				PATH: `${dir}:${process.env.PATH}`,
+				GITHUB_SHA: source.repeat(40),
+				GITHUB_RUN_ID: String(++count),
+				GITHUB_RUN_ATTEMPT: "1",
+			},
+			executorTree: source.repeat(40),
+			directory,
+			kubeconfig: join(dir, "mock-kubeconfig"),
+			kube,
+			run,
+			readAuthority: () => structuredClone(authority),
+			readRelease: (version) => structuredClone(stored.get(version)),
+			successorState: (version) =>
+				stored.has(version + 1) ? "present" : "not-found",
+			adoption: async () => ({ sdkImage, probeImage, appSource, pvc }),
+			report: (receipt) => report.push(receipt),
+		});
+	};
+	const approve = () => {
+		slot().data["approval.json"] = b64(
+			JSON.stringify({
+				schemaVersion: 1,
+				planSha256: report.at(-1).planSha256,
+			}),
+		);
+		slot().metadata.resourceVersion = String(
+			Number(slot().metadata.resourceVersion) + 1,
+		);
+	};
+	return {
+		execute,
+		options,
+		live,
+		report,
+		approve,
+		slot,
+		deleted,
+		world,
+		target,
+		writes: () => helmWrites,
+	};
+}
+
+test("the original release plans using the real probe and ordinary preflight, then resolves a lost drain response on a newer source", async (t) => {
+	const h = harness(t);
+	await assert.rejects(h.execute("drain-core"), /EVIDENCE_REQUIRED/u);
+	assert.equal(h.report.at(-1).networkPolicy, "unknown");
+	await h.execute("core-drain-status");
+	assert.equal(h.report.at(-1).status, "not-planned");
+	await h.execute("plan-core-drain");
+	assert.equal(h.report.at(-1).status, "planned");
+	assert.equal(h.report.at(-1).networkPolicy, "passed");
+	assert.equal(h.world.objects.size, 0);
+	assert.equal(h.deleted.length, 6);
+	assert.equal(h.writes(), 0);
+	h.approve();
+	const original = h.slot().data["operation.json"];
+	const tampered = JSON.parse(Buffer.from(original, "base64").toString("utf8"));
+	tampered.plan.chartSha256 = "sha256:" + "2".repeat(64);
+	h.slot().data["operation.json"] = b64(JSON.stringify(tampered));
+	await assert.rejects(h.execute("drain-core", "b"), /PLAN_BINDING_DRIFT/u);
+	h.slot().data["operation.json"] = original;
+	const uid = h.target.namespaceUid;
+	h.target.namespaceUid = h.target.clusterUid;
+	await assert.rejects(
+		h.execute("drain-core", "b"),
+		/OPERATION_BINDING_DRIFT/u,
+	);
+	h.target.namespaceUid = uid;
+	const clock = t.mock.method(
+		Date,
+		"now",
+		() => Date.parse(tampered.plan.expiresAt) + 1,
+	);
+	await assert.rejects(h.execute("drain-core", "b"), /EVIDENCE_EXPIRED/u);
+	clock.mock.restore();
+	h.options.nodeUidChanged = true;
+	await assert.rejects(h.execute("drain-core", "b"), /PREFLIGHT_REJECTED/u);
+	assert.equal(h.report.at(-1).code, "CANDIDATE_NODE_DRIFT");
+	assert.equal(h.writes(), 0);
+	h.options.nodeUidChanged = false;
+	h.options.driftAfterPreflight = true;
+	await assert.rejects(h.execute("drain-core", "b"), /BASELINE_OBJECT_DRIFT/u);
+	assert.equal(h.writes(), 0);
+	h.options.driftAfterPreflight = false;
+	h.live.get("Deployment/agent-infra-web").spec.replicas--;
+	h.options.unknown = true;
+	await assert.rejects(h.execute("drain-core", "b"), /APPLY_UNCONFIRMED/u);
+	assert.equal(h.report.at(-1).status, "unconfirmed");
+	assert.equal(h.writes(), 1);
+	await assert.rejects(
+		h.execute("drain-core", "d"),
+		/OPERATION_NOT_AVAILABLE/u,
+	);
+	const policy = h.live.get(
+		`ValidatingAdmissionPolicy/${namespace}-session-network-compute`,
+	);
+	const settled = policy.status;
+	delete policy.status;
+	await h.execute("core-drain-status", "d");
+	assert.equal(h.report.at(-1).status, "unconfirmed");
+	policy.status = settled;
+	await h.execute("core-drain-status", "d");
+	assert.equal(h.report.at(-1).status, "drained");
+	assert.equal(
+		h.report.at(-1).releaseUid,
+		"a3333333-3333-4333-8333-333333333333",
+	);
+	assert.equal(h.report.at(-1).retainedSdkImage, sdkImage);
+	assert.equal(h.report.at(-1).planExecutor.source, "a".repeat(40));
+	assert.equal(h.report.at(-1).planExecutor.tree, "a".repeat(40));
+	assert.equal(h.report.at(-1).drainExecutor.source, "b".repeat(40));
+	assert.equal(h.report.at(-1).drainExecutor.tree, "b".repeat(40));
+	assert.equal(h.report.at(-1).executor.source, "d".repeat(40));
+	assert.equal(h.writes(), 1);
+});
+
+test("an interrupted probe leaves unconfirmed ownership for read-only status", async (t) => {
+	const h = harness(t);
+	h.options.lostProbeUid = true;
+	await assert.rejects(
+		h.execute("plan-core-drain"),
+		/PROBE_CLEANUP_UNCONFIRMED/u,
+	);
+	await h.execute("core-drain-status", "d");
+	assert.equal(h.report.at(-1).status, "probe-unconfirmed");
+	assert.equal(h.report.at(-1).remainingProbeObjects, 1);
+	assert.equal(h.deleted.length, 0);
+	assert.equal(h.writes(), 0);
+	const object = h.world.objects.values().next().value;
+	assert.equal(
+		object.metadata.labels[probeLabelKeysV1.run],
+		h.report.at(-1).probeRun,
+	);
+});
