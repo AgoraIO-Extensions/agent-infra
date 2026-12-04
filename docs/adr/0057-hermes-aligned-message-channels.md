@@ -128,6 +128,13 @@ Unicode 等价标签单段用例在平台发 `"前文后文"`，拆分用例先�
 | `["前文<think>外层\n<thought/>内层", "</think>后文"]` | `["前文<think>外层\n<thought/>内层", "前文<think>外层\n<thought/>内层后文"]` | `"前文后文"` | `"前文后文"` |
 | `["前文<think>外层\n<thought type=\"sample\">内层", "</think>隐藏尾段"]` | `["前文<think>外层\n<thought type=\"sample\">内层", "前文<think>外层\n<thought type=\"sample\">内层隐藏尾段"]` | `"前文隐藏尾段"` | `"前文"` |
 
+属性开标签和带空白闭标签的交错样例，平台两例中间帧均为 `["前文", "前文后文"]`，同正文终帧均为 `"前文后文\u200b"`。
+
+| 合成输入分片 | Hermes 实跑出站正文 | Hermes 实跑终帧 |
+| --- | --- | --- |
+| `["前文<think>外层\n<thought type=\"sample\">内层", "</think>隐藏尾段", "</thought>后文"]` | `["前文<think>外层\n<thought type=\"sample\">内层", "前文<think>外层\n<thought type=\"sample\">内层隐藏尾段", "前文<think>外层\n<thought type=\"sample\">内层隐藏尾段后文"]` | `"前文隐藏尾段后文"` |
+| `["前文<think>外层\n<thought>内层", "</think>隐藏尾段", "</thought >后文"]` | `["前文<think>外层\n", "前文<think>外层\n隐藏尾段", "前文<think>外层\n隐藏尾段</thought >后文"]` | `"前文隐藏尾段</thought >后文"` |
+
 长任务临界用例使用固定时钟、健康发送链路、明确 ACK，且已验证原目标主动能力。供应商截止晚于本地 330 秒，
 流龄 300 秒时已有部分正文且终态未就绪。平台预期以当前累计正文和窗口结束说明发送唯一的原流收口帧，
 流龄 310 秒就绪后发送一次主动业务结果。若终态在流龄 300 秒的收口决策前已提交，则原流直接发送业务终帧，

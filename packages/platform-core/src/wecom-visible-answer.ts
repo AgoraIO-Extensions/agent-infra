@@ -35,124 +35,145 @@ const reasoningNames = [
 	"推敲",
 	"mm:think",
 ];
-const openingTags = reasoningNames.map((name) => `<${name}>`);
-const closingTags = reasoningNames.map((name) => `</${name}>`);
-const reasoningTagPrefixes = new Set(
-	[...openingTags, ...closingTags].flatMap((tag) =>
-		Array.from({ length: tag.length - 1 }, (_, index) =>
-			tag.slice(0, index + 1),
+const reasoningTag = reasoningNames.join("|");
+const reasoningTagAlternatives = reasoningNames.map((name) => `(${name})`);
+const attributeAtom = `(?:[^"'<>]|"[^"]*"|'[^']*')`;
+const attributes = `(?:\\s${attributeAtom}*)?`;
+const tagEnd = `${attributes}/?>`;
+const reasoningNamePrefixes = new Set(
+	reasoningNames.flatMap((name) =>
+		[`<${name}`, `</${name}`].flatMap((start) =>
+			Array.from({ length: start.length }, (_, index) =>
+				start.slice(0, index + 1),
+			),
 		),
 	),
 );
-const partialReasoningTag = new RegExp(
-	`^(?:${[...reasoningTagPrefixes].join("|")})$`,
-	"iu",
-);
-const reasoningTag = reasoningNames.join("|");
-const closingPattern = closingTags.join("|");
-const reasoningTagAlternatives = reasoningNames.map((name) => `(${name})`);
+const incompleteTag = `(?:${[...reasoningNamePrefixes].join("|")}|</?(?:${reasoningTag})(?:\\s${attributeAtom}*(?:"[^"]*|'[^']*)?|/))$`;
 const findReasoningTag = new RegExp(
-	`<(/?)(?:${reasoningTagAlternatives.join("|")})>`,
-	"giu",
-);
-const reasoningTagWithAttributes = new RegExp(
-	`<(/?)(?:${reasoningTagAlternatives.join("|")})(?:\\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>`,
-	"giu",
-);
-const orphanClosingTag = new RegExp(
-	`(?:${closingPattern})[ \\t\\n\\r]*`,
+	`<(/?)(?:${reasoningTagAlternatives.join("|")})${tagEnd}|${incompleteTag}`,
 	"giu",
 );
 
-type ReasoningRange = { start: number; end: number };
 const boundary = "(?![\\p{L}\\p{N}_])";
-const lineReasoningOpening = `(?:^|\\n)[ \\t]*<(?:${reasoningTag})${boundary}[^>]*>`;
+const lineReasoningOpening = `(?:^|\\n)[ \\t]*<(?:${reasoningTag})${attributes}(?<!/)>`;
 const lineTagBoundary = /(?:^|\n)[ \t]*(?=<)/gu;
 
+type ReasoningRange = { start: number; end: number };
 type ReasoningOpening = { start: number; end?: number; firstClose?: number };
 
-function reasoningOpenings(
-	text: string,
-	matcher = findReasoningTag,
-): ReasoningOpening[] {
+function parseReasoningTags(text: string) {
 	const openings: ReasoningOpening[] = [];
-	const pending = new Map<number, number[]>();
+	const pending = new Map<number, ReasoningRange[]>();
 	const firstCloseByName = new Map<number, number>();
-	for (const tag of Array.from(text.matchAll(matcher)).reverse()) {
+	let incompleteStart: number | undefined;
+	for (const tag of Array.from(text.matchAll(findReasoningTag)).reverse()) {
+		const slash = tag[1];
+		if (slash === undefined) {
+			incompleteStart = tag.index;
+			continue;
+		}
 		// The matched alternative is the same even for Unicode-equivalent spellings.
 		const nameIndex = tag.findIndex(
 			(value, index) => index >= 2 && value !== undefined,
 		);
 		const closers = pending.get(nameIndex) ?? [];
-		if (tag[1]) {
-			const end = tag.index + tag[0].length;
-			closers.push(end);
+		const end = tag.index + tag[0].length;
+		if (slash) {
+			closers.push({ start: tag.index, end });
 			pending.set(nameIndex, closers);
 			firstCloseByName.set(nameIndex, end);
 		} else {
 			openings.push({
 				start: tag.index,
-				end: tag[0].endsWith("/>") ? tag.index + tag[0].length : closers.pop(),
+				end: tag[0].endsWith("/>") ? end : closers.pop()?.end,
 				firstClose: firstCloseByName.get(nameIndex),
 			});
 		}
 	}
+	return {
+		openings: openings.reverse(),
+		orphanClosers: [...pending.values()]
+			.flat()
+			.sort((left, right) => left.start - right.start),
+		incompleteStart,
+	};
+}
 
-	return openings.reverse();
+function mergeReasoningRanges(ranges: ReasoningRange[]): ReasoningRange[] {
+	const merged: ReasoningRange[] = [];
+	for (const range of ranges.sort((left, right) => left.start - right.start)) {
+		const previous = merged.at(-1);
+		if (previous && previous.end >= range.start)
+			previous.end = Math.max(previous.end, range.end);
+		else merged.push({ ...range });
+	}
+	return merged;
 }
 
 function reasoningRanges(
 	openings: readonly ReasoningOpening[],
-	textLength: number,
-	hideUnclosed: boolean,
+	pendingEnd?: number,
 ): ReasoningRange[] {
 	const ranges: ReasoningRange[] = [];
 	for (const opening of openings) {
 		// A final with only an inner close still hides the prefix the legacy rule removed.
-		const end = opening.end ?? (hideUnclosed ? textLength : opening.firstClose);
-		if (end === undefined) continue;
-		const previous = ranges.at(-1);
-		if (previous && previous.end >= opening.start)
-			previous.end = Math.max(previous.end, end);
-		else ranges.push({ start: opening.start, end });
+		const end = opening.end ?? pendingEnd ?? opening.firstClose;
+		if (end !== undefined) ranges.push({ start: opening.start, end });
 	}
-	return ranges;
+	return mergeReasoningRanges(ranges);
+}
+
+function removeReasoningRanges(
+	text: string,
+	ranges: readonly ReasoningRange[],
+): string {
+	let visible = "";
+	let cursor = 0;
+	for (const range of ranges) {
+		visible += text.slice(cursor, range.start);
+		cursor = range.end;
+	}
+	return visible + text.slice(cursor);
 }
 
 /** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 	const text = deltas.join("");
-	const ranges = reasoningRanges(reasoningOpenings(text), text.length, true);
-	let visible = "";
-	let cursor = 0;
-	let deltaEnd = 0;
+	const { openings, orphanClosers, incompleteStart } = parseReasoningTags(text);
+	const ranges = reasoningRanges(openings, text.length);
+	const extraRanges: ReasoningRange[] = [];
+	if (incompleteStart !== undefined)
+		extraRanges.push({ start: incompleteStart, end: text.length });
+
 	let nextRange = 0;
+	let nextCloser = 0;
+	let deltaEnd = 0;
 	for (const delta of deltas) {
 		deltaEnd += delta.length;
-		while (cursor < deltaEnd) {
-			const range = ranges[nextRange];
-			if (range && range.start < deltaEnd) {
-				visible += text
-					.slice(cursor, range.start)
-					.replace(orphanClosingTag, "");
-				cursor = range.end;
+		let closer = orphanClosers[nextCloser];
+		while (closer && closer.end <= deltaEnd) {
+			while (
+				(ranges[nextRange]?.end ?? Number.POSITIVE_INFINITY) <= closer.start
+			)
 				nextRange++;
-				continue;
+			if (
+				(ranges[nextRange]?.start ?? Number.POSITIVE_INFINITY) > closer.start
+			) {
+				// Preserve whitespace from later deltas after an orphan close.
+				const suffix = /^[ \t\n\r]*/u.exec(text.slice(closer.end, deltaEnd));
+				extraRanges.push({
+					start: closer.start,
+					end: closer.end + (suffix?.[0].length ?? 0),
+				});
 			}
-			const buffer = text.slice(cursor, deltaEnd);
-			// Keep the original delta boundaries when removing orphan closing tags.
-			const lastAngle = buffer.lastIndexOf("<");
-			if (lastAngle >= 0 && partialReasoningTag.test(buffer.slice(lastAngle))) {
-				visible += buffer.slice(0, lastAngle).replace(orphanClosingTag, "");
-				cursor += lastAngle;
-			} else {
-				visible += buffer.replace(orphanClosingTag, "");
-				cursor = deltaEnd;
-			}
-			break;
+			closer = orphanClosers[++nextCloser];
 		}
 	}
-	return visible;
+	return removeReasoningRanges(
+		text,
+		mergeReasoningRanges([...ranges, ...extraRanges]),
+	);
 }
 
 const toolNames = [
@@ -177,7 +198,7 @@ const completedToolPatterns = [
 ];
 const finalPatterns = [
 	new RegExp(`${lineReasoningOpening}.*$`, "gisu"),
-	new RegExp(`</?(?:${reasoningTag})>\\s*`, "giu"),
+	new RegExp(`</?(?:${reasoningTag})${tagEnd}\\s*`, "giu"),
 	new RegExp(
 		`</${namespace}(?:${[...toolNames, "function"].join("|")})>\\s*`,
 		"giu",
@@ -197,15 +218,11 @@ function coveredLineBoundaries(
 	ranges: readonly ReasoningRange[],
 ): number[] {
 	if (ranges.length === 0) return [];
-	const resolved = new Set(
-		openings
-			.filter((opening) => opening.firstClose !== undefined)
-			.map((opening) => opening.start),
-	);
 	const unfinished = new Set(
-		reasoningOpenings(text, reasoningTagWithAttributes)
+		openings
 			.filter(
-				(opening) => opening.end === undefined && !resolved.has(opening.start),
+				(opening) =>
+					opening.end === undefined && opening.firstClose === undefined,
 			)
 			.map((opening) => opening.start),
 	);
@@ -267,18 +284,14 @@ function stripCompletedTools(
 
 /** Hide matched reasoning and keep the remaining Hermes completion stages in order. */
 export function cleanWecomFinalAnswer(text: string): string {
-	const openings = reasoningOpenings(text);
-	const ranges = reasoningRanges(openings, text.length, false);
+	const { openings } = parseReasoningTags(text);
+	const ranges = reasoningRanges(openings);
 	const boundaries = coveredLineBoundaries(text, openings, ranges);
-	let visible = "";
-	let cursor = 0;
-	for (const range of ranges) {
-		visible += text.slice(cursor, range.start);
-		cursor = range.end;
-	}
-	visible += text.slice(cursor);
-	const cleaned = stripCompletedTools(visible, boundaries);
-	visible = cleaned.text.slice(0, cleaned.boundaries[0]);
+	const cleaned = stripCompletedTools(
+		removeReasoningRanges(text, ranges),
+		boundaries,
+	);
+	let visible = cleaned.text.slice(0, cleaned.boundaries[0]);
 	for (const pattern of finalPatterns) visible = visible.replace(pattern, "");
 	return visible.trim();
 }

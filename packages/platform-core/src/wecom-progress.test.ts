@@ -135,6 +135,36 @@ describe("normal WeCom stream", () => {
 		).toBe(expected);
 	});
 
+	it.each([
+		['<THINK source="a>b">隐藏<reaſoning/>仍隐藏</thinK >', ""],
+		["<think>隐藏<THINK source='a>b'>内层</think >仍隐藏</think>", ""],
+		[
+			'<think>隐藏<thought source="a>b\n<think>">内层</think>仍隐藏</thought >',
+			"",
+		],
+		["<think>隐藏<THINK source='a>b'>内层</think >仍隐藏", ""],
+		['<thought source="a>b"/>正常后文', "正常后文"],
+		['<threshold source="a>b">普通标记', '<threshold source="a>b">普通标记'],
+	])("preserves visibility for every split of %s", (body, visibleBody) => {
+		const prefix = "İstanbul🙂前文";
+		const text = prefix + body;
+		const expected = prefix + visibleBody;
+		for (let offset = 1; offset < text.length; offset++) {
+			const textDeltas = [text.slice(0, offset), text.slice(offset)];
+			const prefixPreview = composeWecomProgressTextV1({
+				snapshot: { textDeltas: textDeltas.slice(0, 1), answerComplete: true },
+				answerReferences,
+			});
+			expect(expected.startsWith(prefixPreview)).toBe(true);
+			expect(
+				composeWecomProgressTextV1({
+					snapshot: { textDeltas, answerComplete: true },
+					answerReferences,
+				}),
+			).toBe(expected);
+		}
+	});
+
 	it("hides split reasoning tags after indentation from an earlier delta", () => {
 		expect(
 			composeWecomProgressTextV1({
@@ -219,6 +249,24 @@ describe("normal WeCom stream", () => {
 		{
 			name: "a split Unicode-equivalent reasoning tag name",
 			deltas: ["前文<reaſ", "oning>合成样本", "</reasoning>后文"],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an attributed opening crossed with a bare opening",
+			deltas: [
+				'前文<think>外层\n<thought type="sample">内层',
+				"</think>隐藏尾段",
+				"</thought>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "a closing tag with whitespace crossed with a bare closing tag",
+			deltas: [
+				"前文<think>外层\n<thought>内层",
+				"</think>隐藏尾段",
+				"</thought >后文",
+			],
 			updates: ["前文", null, "前文后文"],
 		},
 		{

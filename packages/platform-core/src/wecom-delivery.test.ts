@@ -724,7 +724,29 @@ it.each([
 		"前文后文",
 	],
 	[["前文<think>外层\n<thought/>内层", "</think>后文"], "前文后文"],
+	[['前文<THINK source="a>b">隐藏<reaſoning/>仍隐藏</thinK >后文'], "前文后文"],
+	[
+		["前文<think>隐藏<THINK source='a>b'>内层</think >仍隐藏</think>后文"],
+		"前文后文",
+	],
+	[
+		["前文<think>隐藏<THINK source='a>b'>内层</think >已知普通尾段"],
+		"前文已知普通尾段",
+	],
+	[['前文\n<thought source="a>b"/>后文'], "前文\n后文"],
 	[["前文<reaſoning>合成样本</reasoning>后文"], "前文后文"],
+	[
+		[
+			'前文<think>外层\n<thought type="sample">内层',
+			"</think>隐藏尾段",
+			"</thought>后文",
+		],
+		"前文后文",
+	],
+	[
+		["前文<think>外层\n<thought>内层", "</think>隐藏尾段", "</thought >后文"],
+		"前文后文",
+	],
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],
@@ -887,6 +909,7 @@ it.each([
 	["前文<think>隔离样本", "仍待闭合"],
 	["前文<think>外层样本<think>内层样本", "</think>仍待闭合"],
 	["前文<think>外层样本<thought>相交样本", "</think>仍待闭合"],
+	['前文<think>外层\n<thought type="sample">内层', "</think>隐藏尾段"],
 ])(
 	"keeps an unfinished reasoning block out of the native stream window notice",
 	async (initial, continuation) => {
