@@ -773,6 +773,48 @@ it.each([
 		]);
 	},
 );
+it.each(["late ACK", "revoked authorization"] as const)(
+	"does not send a final after native waiting with %s",
+	async (failure) => {
+		const s = await admitted();
+		const frames: {
+			headers: { req_id: string };
+			body: { stream: { finish: boolean; content: string } };
+		}[] = [];
+		s.socket.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			if (frame.cmd === "aibot_respond_msg") frames.push(frame);
+		});
+		const route = { scope: s.message, replyHandle: s.message.replyHandle };
+		const revalidate = vi.fn(async () => false);
+		const result = s.adapter.sender.send({
+			...route,
+			text: "private final",
+			prepareNativeWaiting: async () => true,
+			revalidate,
+		});
+		await expect.poll(() => frames.length).toBe(1);
+		const [seed] = frames;
+		expect(seed?.body.stream).toMatchObject({
+			content: "<think></think>",
+			finish: false,
+		});
+		const acknowledge = () =>
+			s.socket.send(JSON.stringify({ headers: seed?.headers, errcode: 0 }));
+		if (failure === "revoked authorization") acknowledge();
+		expect(await result).toBe("failed");
+		if (failure === "late ACK") acknowledge();
+		expect(revalidate).toHaveBeenCalledTimes(
+			failure === "revoked authorization" ? 1 : 0,
+		);
+		expect(
+			await s.adapter.sender.send({ ...route, text: "private final" }),
+		).toBe("failed");
+		expect(frames).toHaveLength(1);
+	},
+	15_000,
+);
+
 it("keeps the original reply when two messages carry the same request ID", async () => {
 	const s = await admitted();
 	const frames = provider(s.socket);
