@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -106,14 +106,14 @@ test("does not bootstrap the pre-created bundle or include its bytes in captured
 		clusterUid: "11111111-1111-1111-1111-111111111111",
 		namespace: workloadNamespace,
 		objects: [
-			{ kind: "Secret", name: "normal-input", files: { token: ordinary } },
+			{ kind: "Secret", name: configMapName, files: { token: ordinary } },
 		],
 	};
 	assert.deepEqual(
 		(await prepareBootstrapInputs(config, rendered)).map(
 			({ kind, metadata }) => [kind, metadata.name],
 		),
-		[["Secret", "normal-input"]],
+		[["Secret", configMapName]],
 	);
 	config.objects.push({
 		kind: "ConfigMap",
@@ -124,6 +124,22 @@ test("does not bootstrap the pre-created bundle or include its bytes in captured
 		assert(!String(error).includes(data[firstFile]));
 		return true;
 	});
+	const otherNamespace = "ordinary-input";
+	const otherConfig = {
+		...config,
+		namespace: otherNamespace,
+		objects: [
+			{
+				kind: "ConfigMap",
+				name: configMapName,
+				files: { "config.mjs": ordinary },
+			},
+		],
+	};
+	const ordinaryRender = `${rendered}---\n${ordinaryVolume("ConfigMap", otherNamespace)}`;
+	const [prepared] = await prepareBootstrapInputs(otherConfig, ordinaryRender);
+	assert.equal(prepared.metadata.namespace, otherNamespace);
+	assert.equal(prepared.data["config.mjs"], "test-only-input");
 });
 
 test("redacts receipt bytes from a failed preflight command", async (t) => {
@@ -164,4 +180,131 @@ cat "$ACK_HISTORY_TEST_READBACK"
 	assert.equal(result.status, 1);
 	assert.equal(result.stdout, "");
 	assert.equal(result.stderr, "ACK_BOOTSTRAP_INPUTS_FAILED\n");
+});
+
+function ordinaryVolume(kind, namespace) {
+	return stringify({
+		kind: "Deployment",
+		metadata: { name: "enterprise-directory-sync", namespace },
+		spec: {
+			template: {
+				spec: {
+					volumes: [
+						{
+							name: "source",
+							...(kind === "ConfigMap"
+								? { configMap: { name: configMapName } }
+								: { secret: { secretName: configMapName } }),
+						},
+					],
+				},
+			},
+		},
+	});
+}
+
+test("capture rejects an ordinary alias before reading or persisting receipt bytes", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "ack-history-capture-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const manifest = join(directory, "manifest.yaml");
+	const readbackFile = join(directory, "configmap.json");
+	const calls = join(directory, "kubectl-calls");
+	const output = join(directory, "output");
+	const aliased = `${ordinaryVolume("ConfigMap", workloadNamespace)}---\n${rendered}`;
+	await writeFile(manifest, aliased);
+	await writeFile(readbackFile, JSON.stringify(object));
+	await writeFile(join(directory, "values.schema.json"), "{}");
+	await writeFile(
+		join(directory, "helm"),
+		`#!/bin/sh
+case " $* " in
+	*" history "*) printf '[{"revision":1}]';;
+	*" template "*) cat "$ACK_HISTORY_TEST_RENDERED";;
+	*" get values "*) printf '{}';;
+	*) exit 1;;
+esac
+`,
+		{ mode: 0o700 },
+	);
+	await writeFile(
+		join(directory, "kubectl"),
+		`#!/bin/sh
+printf '%s\n' "$*" >>"$ACK_HISTORY_TEST_CALLS"
+case " $* " in
+	*" version "*) printf '{"serverVersion":{"gitVersion":"v1.36.1"}}';;
+	*" get namespace kube-system "*) printf '{"metadata":{"uid":"11111111-1111-1111-1111-111111111111"}}';;
+	*" get ConfigMap "*) cat "$ACK_HISTORY_TEST_READBACK";;
+	*) exit 1;;
+esac
+`,
+		{ mode: 0o700 },
+	);
+
+	const result = spawnSync(
+		process.execPath,
+		[join(import.meta.dirname, "../deploy/ack/capture-inputs.ts"), output],
+		{
+			encoding: "utf8",
+			env: {
+				PATH: `${directory}:${process.env.PATH}`,
+				ACK_CHART_DIR: directory,
+				ACK_KUBECONFIG: join(directory, "unused-kubeconfig"),
+				ACK_NAMESPACE: workloadNamespace,
+				ACK_HISTORY_TEST_RENDERED: manifest,
+				ACK_HISTORY_TEST_READBACK: readbackFile,
+				ACK_HISTORY_TEST_CALLS: calls,
+			},
+		},
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "ACK_INPUT_CAPTURE_FAILED\n");
+	const captured = await readdir(join(output, "objects"));
+	const readBundle = (await readFile(calls, "utf8")).includes(
+		`get ConfigMap ${configMapName}`,
+	);
+	assert.deepEqual(
+		{ readBundle, captured },
+		{ readBundle: false, captured: [] },
+	);
+});
+
+test("detects aliases across the two capture renders using the release namespace", () => {
+	assert.throws(
+		() =>
+			requiredInputs(
+				[ordinaryVolume("ConfigMap"), rendered],
+				workloadNamespace,
+			),
+		/HISTORICAL_RECEIPT_BUNDLE_ALIAS/,
+	);
+});
+
+test("ordinary same-name resources in another namespace or of another kind remain eligible", () => {
+	const ordinaryNamespace = "ordinary-input";
+	const manifest = [
+		ordinaryVolume("ConfigMap", ordinaryNamespace),
+		ordinaryVolume("Secret", workloadNamespace),
+		rendered,
+	].join("---\n");
+	const calls = [];
+	const receipt = checkExistingInputs(
+		manifest,
+		(args) => {
+			const [, namespace, , kind, name] = args;
+			calls.push([namespace, kind, name]);
+			return JSON.stringify(
+				kind === "ConfigMap" && namespace === workloadNamespace
+					? object
+					: { kind, metadata: { namespace, name } },
+			);
+		},
+		ordinaryNamespace,
+	);
+	assert.equal(receipt.objectCount, 3);
+	assert.deepEqual(calls, [
+		[workloadNamespace, "ConfigMap", configMapName],
+		[ordinaryNamespace, "ConfigMap", configMapName],
+		[workloadNamespace, "Secret", configMapName],
+	]);
 });
