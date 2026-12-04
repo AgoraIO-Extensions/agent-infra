@@ -71,6 +71,9 @@ function dispatchCommand(argv, key = "command") {
 const releaseOnly =
 	"部署写操作只由发布 Agent（releaser）执行，主会话和其他 Agent 请派发布 Agent 处理（ADR-0059）。";
 
+const mergeOnly =
+	"只允许评审 Agent 在独立评审与全部必需检查通过后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。撤销已有登记使用 `gh pr merge <PR> --disable-auto`。";
+
 function positionals(argv, start) {
 	const values = [];
 	for (let index = start; index < argv.length; index += 1) {
@@ -124,10 +127,21 @@ function gitRule(argv) {
 
 async function ghRule(argv, actor, context) {
 	const [, group, action] = argv;
-	if (group === "pr" && action === "merge") {
-		if (!hasFlag(argv, ["--auto"]) || !hasFlag(argv, ["--match-head-commit"])) {
-			return "只允许 `gh pr merge --auto --squash --match-head-commit <head>` 登记自动合入，由 GitHub 在门禁通过后合入。";
-		}
+	const [mergeGroup, mergeAction, ...args] = ghArgsWithoutRepository(argv);
+	if (mergeGroup === "pr" && mergeAction === "merge") {
+		if (args[0] && !args[0].startsWith("-")) args.shift();
+		if (args.length === 1 && args[0] === "--disable-auto")
+			return actor === "" || actor === "reviewer"
+				? null
+				: "只有主会话与评审 Agent 可以撤销已有 auto-merge。";
+		if (
+			actor !== "reviewer" ||
+			args.length !== 3 ||
+			args[0] !== "--squash" ||
+			args[1] !== "--match-head-commit" ||
+			!/^[0-9a-f]{40}$/i.test(args[2])
+		)
+			return mergeOnly;
 	}
 	if ((group === "pr" || group === "issue") && action === "edit") {
 		const labels = optionValues(argv, ["--add-label"]).flatMap((value) =>
@@ -159,6 +173,19 @@ async function ghRule(argv, actor, context) {
 	return null;
 }
 
+// GitHub CLI inherits repository selection at any level of the PR command.
+function ghArgsWithoutRepository(argv) {
+	const args = [];
+	for (let index = 1; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "--") return [...args, ...argv.slice(index)];
+		if (word === "-R" || word === "--repo") index += 1;
+		else if (!word.startsWith("-R") && !word.startsWith("--repo="))
+			args.push(word);
+	}
+	return args;
+}
+
 async function deployRunRule(runId, context) {
 	if (!runId || !context.workflowPathOfRun) return null;
 	try {
@@ -181,9 +208,14 @@ async function apiRule(argv, actor, context) {
 	const labelText = argv.join(" ");
 	if (/\/labels\b/.test(path) && /ci:skip/.test(labelText))
 		return "`ci:skip` 只能由维护者添加。";
-	if (/\/pulls\/\d+\/merge$/.test(path)) {
-		return "只允许 `gh pr merge --auto --squash --match-head-commit <head>` 登记自动合入。";
-	}
+	if (
+		/\/pulls\/\d+\/merge(?:[/?#]|$)/.test(path) ||
+		(/^\/?graphql$/.test(path) &&
+			/\b(?:mergePullRequest|enablePullRequestAutoMerge|disablePullRequestAutoMerge|enqueuePullRequest)\b/.test(
+				labelText,
+			))
+	)
+		return mergeOnly;
 	if (actor === "releaser") return null;
 	const dispatch = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
 	if (

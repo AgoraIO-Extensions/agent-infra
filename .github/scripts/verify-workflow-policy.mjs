@@ -109,14 +109,14 @@ function validateStepSecrets(errors, workflowName, jobName, step) {
     if (secret === "GH_TOKEN") {
       if (
         workflowName !== "auto-merge.yml" ||
-        jobName !== "enroll" ||
-        step.name !== "Enable native Squash auto-merge" ||
+        jobName !== "cancel" ||
+        step.name !== "Cancel native auto-merge" ||
         step.run !== "node .github/scripts/auto-merge.mjs" ||
         step.env?.GITHUB_TOKEN !== "${{ secrets.GH_TOKEN }}" ||
         occurrences !== 1
       ) {
         errors.push(
-          `${workflowName}/${jobName}: GH_TOKEN is allowed only in the fixed Auto-merge Enrollment step`,
+          `${workflowName}/${jobName}: GH_TOKEN is allowed only in the fixed Auto-merge Protection step`,
         );
       }
       continue;
@@ -497,28 +497,29 @@ export function validateWorkflowDocuments(workflows) {
       errors.push(name + ": release writes require admission for the resolved release");
   }
   const autoMerge = workflows["auto-merge.yml"];
-  const enrollment = autoMerge?.jobs?.enroll;
-  if (Object.keys(autoMerge?.jobs ?? {}).join() !== "enroll" ||
-      JSON.stringify(autoMerge?.on?.pull_request_target?.types) !== JSON.stringify(["opened", "reopened", "ready_for_review"]) ||
+  const cancellation = autoMerge?.jobs?.cancel;
+  if (Object.keys(autoMerge?.jobs ?? {}).join() !== "cancel" ||
+      Object.keys(autoMerge?.on ?? {}).sort().join() !== "pull_request_review,pull_request_review_comment,pull_request_target" ||
+      JSON.stringify(autoMerge?.on?.pull_request_target?.types) !== JSON.stringify(["synchronize"]) ||
       JSON.stringify(autoMerge?.on?.pull_request_review?.types) !== JSON.stringify(["submitted", "edited", "dismissed"]) ||
       JSON.stringify(autoMerge?.on?.pull_request_review_comment?.types) !== JSON.stringify(["created", "edited", "deleted"]) ||
       !sameObject(autoMerge?.concurrency, {group: "auto-merge-${{ github.event.pull_request.number }}", "cancel-in-progress": true})) {
-    errors.push("Auto-merge Enrollment events and concurrency must stay fixed");
+    errors.push("Auto-merge Protection events and concurrency must stay fixed");
   }
-  if (!sameObject(enrollment?.permissions, {contents: "read"})) {
-    errors.push("Auto-merge Enrollment permissions must stay minimal");
+  if (!sameObject(cancellation?.permissions, {contents: "read"})) {
+    errors.push("Auto-merge Protection permissions must stay minimal");
   }
-  const enrollmentText = JSON.stringify(enrollment ?? {});
-  if (/\bgh pr merge\b|\bmergePullRequest\b|--admin/.test(enrollmentText)) {
-    errors.push("Auto-merge Enrollment must only enroll native auto-merge");
+  const cancellationText = JSON.stringify(cancellation ?? {});
+  if (/\bgh pr merge\b|\b(?:mergePullRequest|enablePullRequestAutoMerge)\b|--admin/.test(cancellationText)) {
+    errors.push("Auto-merge Protection must only cancel native auto-merge");
   }
-  if (!enrollmentText.includes("head.repo.full_name") || !enrollmentText.includes("repository.default_branch")) {
-    errors.push("Auto-merge Enrollment must restrict eligibility");
+  if (!cancellationText.includes("head.repo.full_name") || !cancellationText.includes("repository.default_branch")) {
+    errors.push("Auto-merge Protection must restrict cancellation to eligible pull requests");
   }
-  const enrollmentStep = enrollment?.steps?.find((step) => step.name === "Enable native Squash auto-merge");
-  if (enrollmentStep?.run !== "node .github/scripts/auto-merge.mjs" ||
-      !sameObject(enrollmentStep?.env, {GITHUB_TOKEN: "${{ secrets.GH_TOKEN }}"})) {
-    errors.push("Auto-merge Enrollment must use the fixed repository Secret");
+  const cancellationStep = cancellation?.steps?.find((step) => step.name === "Cancel native auto-merge");
+  if (cancellationStep?.run !== "node .github/scripts/auto-merge.mjs" ||
+      !sameObject(cancellationStep?.env, {GITHUB_TOKEN: "${{ secrets.GH_TOKEN }}"})) {
+    errors.push("Auto-merge Protection must use the fixed repository Secret");
   }
   const preview = workflows["prepare-preview-images.yml"];
   const sourcePlan = preview?.jobs?.plan;

@@ -37,6 +37,7 @@ const FAILED = new Set([
 	"STALE",
 	"ERROR",
 ]);
+const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 
 function minutesSince(iso, now) {
 	const time = Date.parse(iso ?? "");
@@ -150,14 +151,9 @@ export function diagnose(
 	}
 	const commit = pr.commits.nodes[0]?.commit;
 	const checks = latestChecks(commit?.statusCheckRollup?.contexts?.nodes ?? []);
-	// A cancelled optional check is a concurrency artifact and does not block
-	// merging; a cancelled required check still does.
 	const required = new Set(rule?.requiredStatusCheckContexts ?? []);
-	const failed = checks.filter(
-		(check) =>
-			FAILED.has(check.conclusion) &&
-			(check.conclusion !== "CANCELLED" || required.has(check.name)),
-	);
+	const requiredChecks = checks.filter((check) => required.has(check.name));
+	const failed = requiredChecks.filter((check) => FAILED.has(check.conclusion));
 	if (failed.length > 0) {
 		const first = failed.find((check) => check.url)?.url;
 		add(
@@ -167,7 +163,7 @@ export function diagnose(
 			"读失败 job 的日志并修复；全部为 CANCELLED 且没有新提交时，重跑一次即可。",
 		);
 	}
-	const queued = checks
+	const queued = requiredChecks
 		.filter((check) =>
 			["QUEUED", "PENDING", "WAITING", "REQUESTED"].includes(check.status),
 		)
@@ -183,17 +179,19 @@ export function diagnose(
 			"runner 容量不足，登记全局卡点 `runner`，不要反复重跑。",
 		);
 	}
-	const running = checks.some((check) => !check.completed);
-	const names = new Set(checks.map((check) => check.name));
-	const missing = (rule?.requiredStatusCheckContexts ?? []).filter(
-		(name) => !names.has(name),
-	);
+	const names = new Set(requiredChecks.map((check) => check.name));
+	const missing = [...required].filter((name) => !names.has(name));
+	const pending = (check) =>
+		!check.completed || check.conclusion === "EXPECTED";
+	const running =
+		requiredChecks.some(pending) ||
+		(missing.length > 0 && checks.some(pending));
 	if (running && queued.length === 0) {
 		add(
 			"checks-running",
-			"检查仍在运行。",
+			"仍在等待必需检查通过。",
 			"github",
-			"不在会话里等待；记下「等待 CI」后交回主会话。",
+			"记录当前 head 和待通过的检查，由主会话等待并在通过后唤醒评审 Agent。",
 		);
 	} else if (!running && missing.length > 0 && failed.length === 0) {
 		add(
@@ -230,25 +228,29 @@ export function diagnose(
 			"确认分支保护设置；不要停下来等待批准。",
 		);
 	}
-	if (
-		!pr.isDraft &&
-		!pr.autoMergeRequest &&
-		blockers.every((item) => item.kind === "checks-running")
+	if (pr.autoMergeRequest) {
+		add(
+			"legacy-auto-merge",
+			"存在已有的 auto-merge 登记。",
+			"reviewer",
+			"由主会话或评审 Agent 执行 `gh pr merge <PR> --disable-auto`，再按工作流 Spec §9 推进。",
+		);
+	} else if (
+		blockers.length === 0 &&
+		requiredChecks.every((check) => PASSED.has(check.conclusion)) &&
+		["CLEAN", "UNSTABLE"].includes(pr.mergeStateStatus)
 	) {
 		add(
-			"auto-merge",
-			"尚未登记自动合入。",
+			"reviewer-merge",
+			"GitHub 显示当前 PR 可合入。",
 			"reviewer",
-			"评审 PASS 后执行 `gh pr merge --auto --squash --match-head-commit <head>`。",
+			"回读当前完整 head、独立评审 PASS、PR-Agent、讨论和全部必需检查。全部通过后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。",
 		);
 	}
-	const actionable = blockers.filter((item) => item.owner !== "github");
 	const summary =
-		actionable.length === 0
-			? pr.autoMergeRequest
-				? "没有阻塞项，已登记自动合入，GitHub 会在门禁通过后合入。"
-				: "没有阻塞项。"
-			: actionable
+		blockers.length === 0
+			? "没有检测到阻塞项。请回读 GitHub 合入状态。"
+			: blockers
 					.map(
 						(item) =>
 							`原因：${item.detail} 该谁处理：${item.owner}。下一步：${item.next}`,
