@@ -9,6 +9,7 @@ import {
 	createConversationExecutionUseCaseV1,
 	createConversationTaskAdmissionUseCaseV1,
 	decodeAgentConfigurationRecordV3,
+	type SessionSandboxReconciliationClaimV1,
 	type SessionSandboxReserveConfigurationV1,
 	type SessionSandboxReserveOperationInputV1,
 	sessionSandboxReserveResourceKindsV1,
@@ -792,7 +793,7 @@ describe("real PostgreSQL reserve/Conversation transactions", () => {
 							requestSessionSandboxResume(tx, id, new Date()),
 						),
 					).toBe(true);
-					let cleanup = await vi.waitFor(
+					let cleanup: SessionSandboxReconciliationClaimV1 = await vi.waitFor(
 						async () => {
 							const fresh = await claimAs("loss-delete");
 							if (!fresh?.lifecycle?.checkpointDeletion)
