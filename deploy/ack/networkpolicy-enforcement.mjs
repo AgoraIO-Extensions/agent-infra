@@ -2,7 +2,7 @@
 // Read-only NetworkPolicy enforcement gate (Engineering Spec §10.1, ADR-0049, #4351).
 // It never creates probes or writes to the cluster; it only checks approved evidence.
 import { networkEvidenceMaxAgeMsV1 as maxEvidenceAgeMs, verifiedMaintenanceAcsSampleV1 } from "../../packages/platform-core/src/maintenance-network-evidence.ts";
-import { activeWorkerSpecs } from "./active-codex-trial.ts";
+import { activeWorkerSpecs, isolatedAckMirrorPrefix } from "./active-codex-trial.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -1643,11 +1643,23 @@ export function validateNetworkPolicyEnforcementV1({
 	};
 }
 
+export function assertCodexTrialNetworkConfiguration(projected) {
+	if (projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
+}
+
 /** Scope of a first-message trial before any candidate or Session workload is running. */
 export function validateCodexTrialNetworkScope({
-	namespace, source, target, bootstrap, image, workerImage, rendered, observed,
+	namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered, observed,
 }) {
 	const reject = () => fail("CODEX_TRIAL_SCOPE_UNPROVEN");
+	const officialWorker = "ghcr.io/agoraio-extensions/agent-infra/platform-worker";
+	const validWorkerImage = workerPublication === undefined
+		? /^ghcr\.io\/agoraio-extensions\/agent-infra\/platform-worker@sha256:[a-f0-9]{64}$/u.test(workerImage)
+		: /^[a-f0-9]{40}$/u.test(workerPublication?.commitSha) &&
+			/^sha256:[a-f0-9]{64}$/u.test(workerPublication.digest) &&
+			workerPublication.source === officialWorker + "@" + workerPublication.digest &&
+			(workerImage === workerPublication.source ||
+				workerImage === `${isolatedAckMirrorPrefix}/platform-worker@${workerPublication.digest}`);
 	if (namespace !== "ack-community-m1-4405" || !/^[a-f0-9]{40}$/u.test(source) ||
 		target?.sourceCommit !== source || target.namespace !== namespace || bootstrap?.namespace !== namespace ||
 		!uidPattern.test(target.clusterUid) || !uidPattern.test(target.namespaceUid) || !uidPattern.test(target.installationId) ||
@@ -1656,7 +1668,7 @@ export function validateCodexTrialNetworkScope({
 		observed.namespace.metadata.name !== namespace || observed.namespace.metadata.deletionTimestamp ||
 		observed.namespace.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== target.installationId ||
 		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/agent-runtime-codex@sha256:[a-f0-9]{64}$/u.test(image) ||
-		!/^ghcr\.io\/agoraio-extensions\/agent-infra\/platform-worker@sha256:[a-f0-9]{64}$/u.test(workerImage) ||
+		!validWorkerImage ||
 		rendered.placement?.architecture !== "amd64" || rendered.sessionArchitecture !== "amd64" ||
 		!same(rendered.computes, defaultComputes)) reject();
 	// Old writers continue processing persisted work during a rollout. The desired
@@ -1674,7 +1686,7 @@ export function validateCodexTrialNetworkScope({
 	}
 	if (!Array.isArray(observed.workloads) || observed.workloads.length) reject();
 	return { schemaVersion: 1, scope: "4405-codex-sdk-first-message", source, target,
-		image, workerImage, networkDataplaneVerified: false, fieldAcceptanceSigned: false };
+		image, workerImage, ...(workerPublication && { workerPublication }), networkDataplaneVerified: false, fieldAcceptanceSigned: false };
 }
 
 async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
@@ -1692,7 +1704,14 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 		return entry.repository + "@" + entry.digest;
 	};
 	record(target, ["namespace", "sourceCommit", "installationId", "clusterUid", "namespaceUid"], "CODEX_TRIAL_SCOPE_UNPROVEN");
-	const get = (...args) => JSON.parse(kubectl(["get", ...args, "-o", "json"]));
+	return assertCodexTrialNetworkScope({
+		namespace, source, target, bootstrap, image: imageRef(templates, "codex"),
+		workerImage: imageRef(platform, "platformWorker"), renderedManifest,
+		get: (...args) => JSON.parse(kubectl(["get", ...args, "-o", "json"])),
+	});
+}
+
+export function assertCodexTrialNetworkScope({ namespace, source, target, bootstrap, image, workerImage, workerPublication, renderedManifest, liveApi, get }) {
 	const list = (resources, selector) => {
 		const {items} = get(resources, ...(selector ? ["-l",selector] : []));
 		if (!Array.isArray(items)) fail("READ_FAILED");
@@ -1708,13 +1727,17 @@ async function readCodexTrialScope(namespace, renderedManifest, kubectl) {
 	];
 	const rendered = renderedWorkloadPlacementV1(renderedManifest, namespace);
 	const api = rendered.documents.filter(doc => doc.kind === "Deployment" && doc.metadata?.name === "agent-infra-api");
-	const pilot = api[0]?.spec?.template?.spec?.containers?.find(c => c.name === "platform-api")?.env
-		?.filter(entry => entry.name === "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE");
-	if (api.length !== 1 || pilot?.length !== 1 || pilot[0].value !== namespace || pilot[0].valueFrom)
+	const routesNewSessions = (deployment) => {
+		const containers = deployment?.spec?.template?.spec?.containers?.filter(c => c.name === "platform-api");
+		const pilot = containers?.[0]?.env?.filter(entry => entry.name === "PLATFORM_SIG_CORE_NEW_SESSIONS_NAMESPACE");
+		return containers?.length === 1 && pilot?.length === 1 && pilot[0].value === namespace && !pilot[0].valueFrom;
+	};
+	if (api.length !== 1 || !routesNewSessions(api[0]) ||
+		(liveApi !== undefined && (liveApi?.metadata?.name !== "agent-infra-api" ||
+			liveApi.metadata.namespace !== namespace || !routesNewSessions(liveApi))))
 		fail("CODEX_TRIAL_SCOPE_UNPROVEN");
 	return validateCodexTrialNetworkScope({
-		namespace, source, target, bootstrap, image: imageRef(templates, "codex"),
-		workerImage: imageRef(platform, "platformWorker"), rendered,
+		namespace, source, target, bootstrap, image, workerImage, workerPublication, rendered,
 		observed: { namespace: get("namespace", namespace), clusterUid: get("namespace", "kube-system").metadata?.uid, workers, workloads },
 	});
 }
@@ -2074,7 +2097,7 @@ async function runGate() {
 		});
 
 	const scope = trial && !evidenceFile ? await readCodexTrialScope(namespace, renderedManifest, kubectl) : undefined;
-	if (scope && projected.maintenanceAcsNetworkEvidence !== undefined) fail("MAINTENANCE_ISOLATION_UNPROVEN");
+	if (scope) assertCodexTrialNetworkConfiguration(projected);
 	const target = !scope && renderedWorkloadPlacementV1(workloadManifest, namespace, platformSessionAdmission);
 	const candidate = target && target.worker.spec.template.spec.containers.find(container => container.name === "platform-worker");
 	const targetMatchesSource = !rollout || targetWorkerReleaseMatches(candidate.image);

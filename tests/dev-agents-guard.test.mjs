@@ -375,3 +375,23 @@ test("read-only deploy commands are open and acceptance is open to the verifier"
 		/releaser/,
 	);
 });
+
+test("isolated repair and qualification dispatches belong to the releaser", async () => {
+	for (const reference of [
+		"maintain-ack-4405.yml",
+		"'Maintain isolated ACK Codex trial'",
+	]) {
+		for (const action of ["repair-runtime-host", "qualify-codex"]) {
+			const command = `gh workflow run ${reference} -f command=${action}`;
+			assert.match(await evaluate(bash(command, "implementer")), /releaser/);
+			assert.match(await evaluate(bash(command, "verifier")), /releaser/);
+			assert.equal(await evaluate(bash(command, "releaser")), null);
+		}
+		assert.equal(
+			await evaluate(
+				bash(`gh workflow run ${reference} -f command=status`, "implementer"),
+			),
+			null,
+		);
+	}
+});
