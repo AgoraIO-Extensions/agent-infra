@@ -95,9 +95,10 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 沿既有受保护路径注入。部署分别设置检查点数据面的大小、时间和并发边界，支持工程合同规定
 的恢复链和 PRD 配额，附件与结果文件的 FileLimits 继续单独应用。
 
-ACK Helm 从单个 `workspaceCheckpointProfile` 值生成 API 和 Worker 的配置模块投影，
-两端读取同名的 `workspaceCheckpointProfile` 导出。此值包含 `namespace`、已验证的
-`templateImage`、带恢复入口的 Worker `initImage`、`volumeBytes` 和 `ephemeralStorageBytes`。
+ACK Helm 在 `configuration.enabled: true` 时从单个 `workspaceCheckpointProfile` 值生成
+API 和 Worker 的配置模块投影，两端读取同名导出。使用外部配置 Secret 时 Helm 拒绝设置此值。
+此值包含 `namespace`、已验证的 `templateImage`、带恢复入口的 Worker `initImage`、
+`volumeBytes` 和 `ephemeralStorageBytes`。
 两个镜像均为不可变 digest 引用，容量以字节为单位。临时存储额度须高于本地卷容量，
 本地卷留出超限后清理的空间。配置随不可变配置 Secret 一起发布和回退。省略此值可关闭新分配
 的检查点路径，已有分配继续使用原存储。其他部署也从同一份批准值生成两端的同名配置模块导出。

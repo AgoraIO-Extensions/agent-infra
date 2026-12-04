@@ -323,15 +323,25 @@ test("production shape renders configuration, credentials, certificates, directo
 	);
 });
 
+const workspaceCheckpointProfile = {
+	namespace: "agent-infra",
+	templateImage: `registry.example.test/pi@sha256:${"a".repeat(64)}`,
+	initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
+	volumeBytes: 16 * 1024 ** 3,
+	ephemeralStorageBytes: 20 * 1024 ** 3,
+};
+
+test("rejects a Pi checkpoint profile with externally managed configuration Secrets", () => {
+	const result = renderAckChart({ workspaceCheckpointProfile });
+	assert.notEqual(result.status, 0);
+	assert.match(
+		result.stderr,
+		/workspaceCheckpointProfile requires configuration.enabled/,
+	);
+});
+
 test("Pi checkpoint profile rolls back with both immutable configuration mounts", async () => {
 	const previous = productionChartValues();
-	const workspaceCheckpointProfile = {
-		namespace: "agent-infra",
-		templateImage: `registry.example.test/pi@sha256:${"a".repeat(64)}`,
-		initImage: `registry.example.test/worker@sha256:${"b".repeat(64)}`,
-		volumeBytes: 16 * 1024 ** 3,
-		ephemeralStorageBytes: 20 * 1024 ** 3,
-	};
 	previous.configuration.api["api-storage-fixture.json"] = b64("{}");
 	const candidate = { ...previous, workspaceCheckpointProfile };
 	const mountedConfigurations = (values: unknown) => {

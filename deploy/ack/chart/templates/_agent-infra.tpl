@@ -121,9 +121,6 @@ export const standardTemplateReleaseApp = createBootstrapPublicationRoutes({
 {{- define "agentInfra.addWorkspaceCheckpointProfile" -}}
 {{- $root := .root -}}
 {{- with $root.Values.workspaceCheckpointProfile -}}
-{{- if not $root.Values.configuration.enabled -}}
-{{- fail "workspaceCheckpointProfile requires configuration.enabled" -}}
-{{- end -}}
 {{- if ne .namespace (include "ack.workloadNamespace" $root) -}}
 {{- fail "workspaceCheckpointProfile namespace must match the workload namespace" -}}
 {{- end -}}
