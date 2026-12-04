@@ -9,6 +9,7 @@ import {
 	WorkspaceCheckpointRestoreV1Schema,
 } from "@agent-infra/contracts/files";
 import {
+	RuntimeModelConfigurationV4Schema,
 	RuntimeStatusResponseV3Schema,
 	RuntimeSubmitTurnTransportV4Schema,
 	runtimeOperationDigestInputV4,
@@ -31,6 +32,7 @@ import { createWorkerKubernetesClientV1 } from "./kubernetes-client.js";
 import {
 	createSessionSandboxWorkloadAdapterV1,
 	type SessionSandboxAllocationV1,
+	sessionSandboxResourcesV1,
 } from "./session-workload-adapter.js";
 import {
 	keySentinel,
@@ -45,9 +47,13 @@ import {
 import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.js";
 
 const execFile = promisify(execFileCallback);
-const name = "pi-checkpoint";
 const fixtureName = "platform-api";
-const scope = { agentId: "agent", sessionId: "conversation", sandboxId: name };
+const scope = {
+	agentId: "agent",
+	sessionId: "conversation",
+	sandboxId: "00000000-0000-4000-8000-000000000092",
+};
+const name = `sandbox-${scope.sandboxId}`;
 const entrypoint = "/fixture/checkpoint-service.mjs";
 const fixtureVolume = {
 	name: "checkpoint-fixture",
@@ -58,6 +64,129 @@ const fixtureMount = {
 	mountPath: "/fixture",
 	readOnly: true,
 };
+
+const fixtureLabels = { component: fixtureName };
+
+function checkpointFixtureAllocation(
+	namespace: string,
+	imageDigest: string,
+	initImage: string,
+) {
+	const origin = `http://${fixtureName}.${namespace}.svc:3000`;
+	const identity = {
+		namespace,
+		sandboxId: scope.sandboxId,
+		generation: 1,
+		resourceFence: 1,
+	};
+	const fileToken = sessionSandboxFileExchangeTokenV1(
+		sessionSandboxDeploymentTokenFixture,
+		identity,
+	);
+	const runtime = sessionSandboxRuntimeInputFixture({ ...scope, namespace });
+	const { serviceToken } = runtime;
+	const checkpoint = {
+		volumeBytes: 16 * 1024 ** 3,
+		ephemeralStorageBytes: 20 * 1024 ** 3,
+		initImage,
+	};
+	const allocation: SessionSandboxAllocationV1 = {
+		...identity,
+		...scope,
+		checkpoint,
+		schemaVersion: 1,
+		channelId: "web",
+		principal: { kind: "user", id: "user" },
+		resourceName: name,
+		workspaceScope: scope.sandboxId,
+		podName: name,
+		serviceName: name,
+		serviceAccountName: name,
+		pvcName: name,
+		networkPolicyName: name,
+		secretName: name,
+		imageDigest,
+		containerPort: 8080,
+		workspaceMountPath: "/workspace",
+		authorizedIngressSelector: { component: "worker" },
+		resources: {
+			requests: { cpu: "400m", memory: "512Mi" },
+			limits: { cpu: "2", memory: "2Gi" },
+		},
+		storageSize: "1Gi",
+		desiredState: "running",
+		egress: {
+			dnsEgress: [
+				{ namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
+			],
+			fileExchangeEgress: [
+				{
+					destination: { namespace, podLabels: fixtureLabels },
+					port: 3000,
+				},
+			],
+		},
+		runtime: {
+			...runtime,
+			driver: "pi",
+			transport: "paseo-sdk-pod",
+			workerId: signing.workerId,
+			grantIssuer: signing.issuer,
+			grantKeyId: signing.keyId,
+			grantPublicKey: signingKeys.publicKey
+				.export({ type: "spki", format: "pem" })
+				.toString(),
+			sessionScopeAttestation: sessionScopeAttestationV1(
+				serviceToken,
+				`${scope.agentId}:${scope.sessionId}`,
+			),
+			fileExchange: { origin, serviceToken: fileToken },
+			modelConfiguration: JSON.stringify({
+				schemaVersion: 4,
+				configVersion: "pi-kind-checkpoint",
+				defaultModelOptionId: "option",
+				defaultReasoningLevel: "high",
+				modelOptions: [
+					{
+						modelOptionId: "option",
+						protocol: "anthropic-messages-v1",
+						authentication: "bearer",
+						endpoint: "http://127.0.0.1:3006",
+						model: "claude-opus-5",
+						reasoningLevels: ["high"],
+					},
+				],
+			}),
+		},
+	};
+	return { allocation, origin, fileToken, serviceToken, checkpoint };
+}
+
+it("renders the Pi checkpoint Pod used for both kind loss scenarios", () => {
+	const image = `localhost:5000/workload@sha256:${"1".repeat(64)}`;
+	const { allocation } = checkpointFixtureAllocation(
+		"pi-checkpoint-local",
+		image,
+		image,
+	);
+	assert(allocation.runtime);
+	RuntimeModelConfigurationV4Schema.parse(
+		JSON.parse(allocation.runtime.modelConfiguration),
+	);
+	const pod = sessionSandboxResourcesV1(allocation).find(
+		(resource): resource is V1Pod => resource.kind === "Pod",
+	);
+	expect(pod?.spec?.containers.map(({ name }) => name)).toEqual([
+		"runtime",
+		"pi-paseo",
+	]);
+	expect(pod?.spec?.initContainers?.map(({ name }) => name)).toContain(
+		"workspace-checkpoint-restore",
+	);
+	expect(
+		pod?.spec?.volumes?.find(({ name }) => name === "workspace")?.emptyDir,
+	).toBeDefined();
+});
 
 async function until<T>(
 	read: () => Promise<T>,
@@ -201,21 +330,14 @@ it
 		config.loadFromFile(kubeconfig);
 		config.setCurrentContext(context);
 		const client = createWorkerKubernetesClientV1(namespace, config);
-		const origin = `http://${fixtureName}.${namespace}.svc:3000`;
 		const fixtureImage = `${repository}@${fixtureDigest}`;
-		const identity = {
-			namespace,
-			sandboxId: scope.sandboxId,
-			generation: 1,
-			resourceFence: 1,
-		};
-		const fileToken = sessionSandboxFileExchangeTokenV1(
-			sessionSandboxDeploymentTokenFixture,
-			identity,
-		);
 		const restoreOperation = randomUUID();
-		const runtime = sessionSandboxRuntimeInputFixture({ ...scope, namespace });
-		const { serviceToken } = runtime;
+		const { allocation, origin, fileToken, serviceToken, checkpoint } =
+			checkpointFixtureAllocation(
+				namespace,
+				`${repository}@${hostDigest}`,
+				initImage,
+			);
 		const harnesses: ReturnType<typeof runtimeV4Harness>[] = [];
 		let runtimeForward: Awaited<ReturnType<typeof forward>> | undefined;
 		let fixtureForward: Awaited<ReturnType<typeof forward>> | undefined;
@@ -234,7 +356,7 @@ it
 				metadata: { namespace, name: fixtureVolume.configMap.name },
 				data: { "checkpoint-service.mjs": script },
 			} as V1ConfigMap);
-			const fixtureLabels = { component: fixtureName };
+
 			await client.create({
 				apiVersion: "v1",
 				kind: "Pod",
@@ -307,80 +429,6 @@ it
 					},
 				},
 			});
-			const checkpoint = {
-				volumeBytes: 16 * 1024 ** 3,
-				ephemeralStorageBytes: 20 * 1024 ** 3,
-				initImage,
-			};
-			const allocation: SessionSandboxAllocationV1 = {
-				...identity,
-				...scope,
-				checkpoint,
-				schemaVersion: 1,
-				channelId: "web",
-				principal: { kind: "user", id: "user" },
-				resourceName: name,
-				workspaceScope: name,
-				podName: name,
-				serviceName: name,
-				serviceAccountName: name,
-				pvcName: name,
-				networkPolicyName: name,
-				secretName: name,
-				imageDigest: `${repository}@${hostDigest}`,
-				containerPort: 8080,
-				workspaceMountPath: "/workspace",
-				authorizedIngressSelector: { component: "worker" },
-				resources: {
-					requests: { cpu: "400m", memory: "512Mi" },
-					limits: { cpu: "2", memory: "2Gi" },
-				},
-				storageSize: "1Gi",
-				desiredState: "running",
-				egress: {
-					dnsEgress: [
-						{ namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
-					],
-					fileExchangeEgress: [
-						{
-							destination: { namespace, podLabels: fixtureLabels },
-							port: 3000,
-						},
-					],
-				},
-				runtime: {
-					...runtime,
-					driver: "pi",
-					transport: "paseo-sdk-pod",
-					workerId: signing.workerId,
-					grantIssuer: signing.issuer,
-					grantKeyId: signing.keyId,
-					grantPublicKey: signingKeys.publicKey
-						.export({ type: "spki", format: "pem" })
-						.toString(),
-					sessionScopeAttestation: sessionScopeAttestationV1(
-						serviceToken,
-						`${scope.agentId}:${scope.sessionId}`,
-					),
-					fileExchange: { origin, serviceToken: fileToken },
-					modelConfiguration: JSON.stringify({
-						schemaVersion: 4,
-						configVersion: "pi-kind-checkpoint",
-						defaultModelOptionId: "option",
-						defaultReasoningLevel: "high",
-						modelOptions: [
-							{
-								modelOptionId: "option",
-								protocol: "anthropic-messages-v1",
-								authentication: "bearer",
-								endpoint: "http://127.0.0.1:3006",
-								model: "claude-opus-5",
-								reasoningLevels: ["high"],
-							},
-						],
-					}),
-				},
-			};
 			async function startPod(next: SessionSandboxAllocationV1) {
 				await adapter.apply(next);
 				await kubectl(
