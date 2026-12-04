@@ -21,7 +21,7 @@ export function validateDirectoryTlsWorkflow(errors, workflow, trustedExecutorBo
 				"timeout-minutes": 15,
 				permissions: { "id-token": "write" },
 				steps: [
-					{ ...trustedExecutorBootstrap, "timeout-minutes": 3 },
+					{ ...trustedExecutorBootstrap, "timeout-minutes": 2 },
 					{
 						name: "Install Directory TLS tools",
 						"timeout-minutes": 3,
@@ -29,7 +29,7 @@ export function validateDirectoryTlsWorkflow(errors, workflow, trustedExecutorBo
 					},
 					{
 						name: "Install executor dependencies",
-						"timeout-minutes": 3,
+						"timeout-minutes": 5,
 						run: "pnpm install --frozen-lockfile --ignore-scripts",
 					},
 					{

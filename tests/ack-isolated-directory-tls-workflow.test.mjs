@@ -190,11 +190,11 @@ test("Directory TLS enforces per-tool download limits and stops on retry exhaust
 	const bootstrapMinutes = renewalJob.steps
 		.slice(0, 3)
 		.map((step) => step["timeout-minutes"]);
-	assert.deepEqual(bootstrapMinutes, [3, 3, 3]);
+	assert.deepEqual(bootstrapMinutes, [2, 3, 5]);
 	assert.equal(
 		renewalJob["timeout-minutes"] -
 			bootstrapMinutes.reduce((sum, minutes) => sum + minutes, 0),
-		6,
+		5,
 	);
 	assert.match(
 		result.stderr,
@@ -276,7 +276,7 @@ test("Directory TLS uses one protected executor and cannot accept caller code or
 			delete workflow.jobs.renew.steps[1]["timeout-minutes"];
 		},
 		(workflow) => {
-			workflow.jobs.renew.steps[2]["timeout-minutes"] = 15;
+			workflow.jobs.renew.steps[2]["timeout-minutes"] = 3;
 		},
 		(workflow) => {
 			workflow.jobs.renew.steps.at(-1).if = "always()";

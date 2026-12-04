@@ -16,7 +16,7 @@ jobs:
       id-token: write
     steps:
       - name: Download trusted executor code
-        timeout-minutes: 3
+        timeout-minutes: 2
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -48,7 +48,7 @@ jobs:
         timeout-minutes: 3
         run: bash deploy/ack/install-deploy-tools.sh directory-tls
       - name: Install executor dependencies
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Renew the original Directory leaf and verify adoption
         env:

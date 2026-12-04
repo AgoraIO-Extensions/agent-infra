@@ -62,8 +62,10 @@ kubectl --kubeconfig "$ack_kubeconfig" -n ack-community-m1-4405 get secret ack45
 gh workflow run renew-ack-4405-directory-tls.yml --ref main
 ```
 
-作业上限为 15 分钟。源码下载与完整 Git tree 校验、工具安装、依赖安装分别限时 3 分钟，
-为续签阶段预留约 6 分钟。工具安装沿用 runner 自带的 Node.js 24 和 OpenSSL，只下载固定
+作业上限为 15 分钟。源码下载与完整 Git tree 校验限时 2 分钟，工具安装限时 3 分钟，
+依赖安装限时 5 分钟。原受保护环境中，同一 `pnpm-lock.yaml` 的冻结安装曾用时 4 分 25 秒。
+前三步共预留最多 10 分钟，作业余下约 5 分钟用于证书处理和对象回读，其中就绪轮询的
+固定等待间隔最多占 4 分钟。工具安装沿用 runner 自带的 Node.js 24 和 OpenSSL，只下载固定
 版本与 SHA-256 的 kubectl 和 pnpm，并独立核对解包后的 kubectl 官方二进制摘要。
 每件工具最多 2 次 HTTPS 下载，每次最多 40 秒，低于 64 KiB/s 持续 10 秒即中断，
 两次尝试之间等待 1 秒。下载耗尽或摘要不符时查看工具标识、阶段和退出状态。
