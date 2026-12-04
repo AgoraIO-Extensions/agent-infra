@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
 	parseSessionSandboxReserveConfigurationV1,
 	sessionSandboxReserveDigestV1,
 	type SessionSandboxReserveConfigurationV1,
 } from "../../packages/platform-core/src/session-sandbox-reserves.ts";
-import { privateBytes, privateJson } from "./private-input.ts";
+import { hashRuntimeInputsSecret as hashSecretData, privateBytes, privateJson, runtimeInputsHashAnnotation as runtimeInputsAnnotation } from "./private-input.ts";
 import { currentCapacityEvidence, validateCapacityBindings } from "./workload-capacity.ts";
 import { posix } from "node:path";
 
@@ -33,16 +32,9 @@ export type ReadReserveApi = (environment: Record<string, string>, bootstrap: Js
 export type ReserveKubectl = (args: string[], input?: string) => string;
 export type ReserveReadbackOptions = { requireAdoption?: boolean };
 const configKeys = ["schemaVersion", "enabled", "revision", "namespace", "totalBudget", "resourceCosts", "maximumReserves", "maximumConcurrentCreates", "ttlMs", "cooldownMs", "failureBackoffMs", "profiles"];
-const runtimeInputsAnnotation = "agent-infra.agora.io/runtime-inputs-hash";
 const profileKeys = ["agentId", "templateId", "imageDigest", "resourceConfigurationHash", "resources", "storageConfigurationVersion", "networkPolicyVersion", "signingConfigurationVersion", "transportConfigurationVersion", "connectionConfigurationVersion", "minimum", "maximum"];
 function keys(value: unknown, allowed: string[]) {
 	assert(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every((key) => allowed.includes(key)), "CAPSULE_RESERVE_EXTRA_FIELD");
-}
-
-function hashSecretData(data: Record<string, string> | undefined) {
-	return createHash("sha256")
-		.update(JSON.stringify(Object.entries(data ?? {}).sort(([a], [b]) => a.localeCompare(b))))
-		.digest("hex");
 }
 
 function workerConfigurationMount(pod: Json, secretName: string) {

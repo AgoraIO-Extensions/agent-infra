@@ -1,4 +1,5 @@
-import { paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { assertSdkCapacityContainers, assertTemplateCapacityIdentity, assertTemplateCapacityResources, assertTemplateCapacityStorage } from "./template-capacity-policy.ts";
+import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -6,7 +7,6 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { privateBytes, privateJson } from "./private-input.ts";
 import {
-	piContainerResources,
 	sessionSandboxResourceCostsV1,
 	openCodeCompanionResourceProfileRefV1,
 	parseWorkloadExecutionCapacityV1,
@@ -64,6 +64,7 @@ function verifyMeasurement(
 	templateId: string,
 	transport?: string,
 	companionCpuLimitPercent?: 80,
+	sessionCompute?: "eci" | "acs",
 ) {
 	assert(validCompanionCpuLimit(templateId, transport, companionCpuLimitPercent), "CAPACITY_PI_LAYOUT_DRIFT");
 	const input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -81,31 +82,39 @@ function verifyMeasurement(
 		: Array.isArray(facts) && facts.some((fact: any) => fact.phase === "completed") &&
 			!facts.some((fact: any) => ["failed", "unknown"].includes(fact.phase)),
 		"CAPACITY_MODEL_FACT_MISSING");
-	assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedResources, policy.resources) : value.observedResources, policy.resources), "CAPACITY_MEASURED_RESOURCES_DRIFT");
-if (policy.sessionRuntimePlacement) {
-  assert.deepEqual(value.sessionRuntimePlacement, policy.sessionRuntimePlacement, "CAPACITY_COMPUTE_DRIFT");
-  assert(/^acs-[a-z0-9]{1,64}$/.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
- }
-	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
-	if (transport === "paseo-sdk-pod") {
-		const binding = paseoTemplateBinding(templateId, transport);
-		const rows=value.observedContainerResources;
-		assert(Array.isArray(rows) && rows.length===2 &&
-			rows[0]?.name==="runtime" && rows[1]?.name===binding.companionName &&
-			workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(rows[0].resources, piContainerResources(policy.resources,"host",companionCpuLimitPercent)) : rows[0].resources,piContainerResources(policy.resources,"host",companionCpuLimitPercent)) &&
-			workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(rows[1].resources, piContainerResources(policy.resources,"pi",companionCpuLimitPercent)) : rows[1].resources,piContainerResources(policy.resources,"pi",companionCpuLimitPercent)), "CAPACITY_PI_LAYOUT_DRIFT");
+	assertTemplateCapacityResources(value, policy);
+	const sdk = transport === "paseo-sdk-pod";
+	const retainedNative = policy.retainedNativeEci === true;
+	const bindIdentity = (sdk && templateId === "codex") || retainedNative;
+	if (bindIdentity) {
+		const placement = policy.sessionRuntimePlacement;
+		assert(!retainedNative || placement === undefined, "CAPACITY_COMPUTE_DRIFT");
+		assert(sessionCompute === undefined || sessionCompute === (placement?.compute ?? "eci"), "CAPACITY_COMPUTE_DRIFT");
+		assertTemplateCapacityIdentity(value, {
+			sourceSha: policy.sourceSha,
+			sessionCompute: retainedNative ? "eci" : sessionCompute ?? placement?.compute,
+			sessionRuntimePlacement: placement,
+			resourceConfigurationHash: resourceHash(policy),
+		});
+	} else if (policy.sessionRuntimePlacement) {
+		assert.deepEqual(value.sessionRuntimePlacement, policy.sessionRuntimePlacement, "CAPACITY_COMPUTE_DRIFT");
+		assert(/^acs-[a-z0-9]{1,64}$/u.test(value.computeInstanceId ?? ""), "CAPACITY_COMPUTE_DRIFT");
 	}
+	assert.equal(value.transport, transport, "CAPACITY_TRANSPORT_DRIFT");
+	if (sdk)
+		assertSdkCapacityContainers(value, policy, templateId, companionCpuLimitPercent);
 	const executorMode = templateId === "codex" && transport === undefined && policy.codexSessionExecutor !== undefined;
-	if (policy.sessionRuntimePlacement !== undefined || value.resourceConfigurationHash !== undefined || policy.codexSessionExecutor !== undefined || policy.workspaceSnapshotEgress !== undefined)
+	if (!bindIdentity && (policy.sessionRuntimePlacement !== undefined || value.resourceConfigurationHash !== undefined || policy.codexSessionExecutor !== undefined || policy.workspaceSnapshotEgress !== undefined))
 		assert.equal(value.resourceConfigurationHash, resourceHash(policy), "CAPACITY_RESOURCE_HASH_MISMATCH");
+	if (templateId === "codex")
+		assertTemplateCapacityStorage(value, policy, executorMode || transport !== undefined ||
+			policy.retainedNativeEci === true || policy.sessionRuntimePlacement !== undefined);
 	if (policy.codexSessionExecutor !== undefined) {
 		validateCodexSessionExecutorResourcePolicyV1(policy.codexSessionExecutor);
 		assert.deepEqual(value.codexSessionExecutor, policy.codexSessionExecutor, "CAPACITY_EXECUTOR_POLICY_DRIFT");
-		assert.equal(value.storageSize, policy.storageSize, "CAPACITY_STORAGE_SIZE_DRIFT");
+		if (templateId !== "codex") assert.equal(value.storageSize, policy.storageSize, "CAPACITY_STORAGE_SIZE_DRIFT");
 		assert.deepEqual(value.resourceCosts, expectedCosts(policy, templateId, transport), "CAPACITY_RESOURCE_COST_DRIFT");
 		if (executorMode) {
-			assert(typeof policy.storageClassName === "string" && /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(policy.storageClassName), "CAPACITY_STORAGE_CLASS_MISSING");
-			assert.equal(value.storageClassName, policy.storageClassName, "CAPACITY_STORAGE_CLASS_DRIFT");
 			assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedExecutorResources) : value.observedExecutorResources, policy.codexSessionExecutor.resources), "CAPACITY_EXECUTOR_RESOURCES_DRIFT");
 			assert(workloadControlResourcesEqualV1(policy.sessionRuntimePlacement ? withoutAcsStorageDefaultV1(value.observedInitResources) : value.observedInitResources, policy.codexSessionExecutor.resources), "CAPACITY_INIT_RESOURCES_DRIFT");
 		} else {
@@ -115,7 +124,7 @@ if (policy.sessionRuntimePlacement) {
 }
 
 /** Read-only gate: Agent readiness does not prove that a Session can be allocated. */
-export function validateCapacityBindings(requests: any[], templates: any[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>) {
+export function validateCapacityBindings(requests: any[], templates: any[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, sessionCompute?: "eci" | "acs") {
 	assert(Array.isArray(requests) && requests.length > 0 && requests.length <= 20);
 	assert(Array.isArray(templates) && Array.isArray(profiles));
 	for (const profile of profiles) parseWorkloadExecutionCapacityV1(profile);
@@ -147,7 +156,7 @@ export function validateCapacityBindings(requests: any[], templates: any[], poli
 		assert(profile.schemaVersion === 1 && profile.maximumConcurrentExecutions === 1 && /^[a-f0-9]{64}$/u.test(profile.conformanceEvidenceHash) && !/^0+$/u.test(profile.conformanceEvidenceHash), "CAPACITY_PROFILE_UNMEASURED");
 		const bytes = evidence.get(imageDigest);
 		assert(bytes && hash(bytes) === profile.conformanceEvidenceHash, "CAPACITY_EVIDENCE_MISMATCH");
-		verifyMeasurement(bytes, imageDigest, policy, profile.maximumConcurrentExecutions, source.kind === "standard" ? source.templateId : "custom", matches[0]?.transport, matches[0]?.companionCpuLimitPercent);
+		verifyMeasurement(bytes, imageDigest, policy, profile.maximumConcurrentExecutions, source.kind === "standard" ? source.templateId : "custom", matches[0]?.transport, matches[0]?.companionCpuLimitPercent, sessionCompute);
 		checked.add(imageDigest);
 	}
 	return { schemaVersion: 1, kind: "ack-workload-capacity", imageCount: checked.size, resourceConfigurationHash: resourcesHash, businessVerified: false };
@@ -180,10 +189,54 @@ export function parseRetainedTemplateMeasurements(value: unknown, templates: any
 	}).filter(entry => !codexOnly || entry.templateId === "codex");
 }
 
+type DeployedCompute = { agent: "acs" | "eci"; session: "acs" | "eci" };
+
+/** An ACS rollout on either side still requires ECI evidence for retained Native. */
+export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemplateMeasurement[], templates: any[], policy: any, compute?: DeployedCompute) {
+	const policies = new Map<string, typeof policy>();
+	const session = policy.sessionRuntimePlacement?.compute ?? "eci";
+	if (compute) assert(compute.session === session, "CAPACITY_WORKER_COMPUTE_DRIFT");
+	if (policy.codexSessionExecutor !== undefined || (compute?.agent !== "acs" && session !== "acs"))
+		return policies;
+	const current = templates.find(template => template.templateId === "codex");
+	for (const binding of retained) {
+		if (isRetainedNativeCodexBinding(binding, current))
+			policies.set(binding.imageDigest, { ...policy, sessionRuntimePlacement: undefined, retainedNativeEci: true });
+	}
+	return policies;
+}
+
+/** Keep each retained report's outcomes bound to one selected resource hash. */
+export function groupRetainedCapacityOutcomes<Binding extends { imageDigest: string }, Outcome>(
+	targets: readonly { binding: Binding; resourceConfigurationHash: string }[],
+	outcomes: ReadonlyMap<string, Outcome>,
+) {
+	const groups = Map.groupBy(targets, target => target.resourceConfigurationHash);
+	return Array.from(groups, ([resourceConfigurationHash, group]) => {
+		const bindings = group.map(target => target.binding);
+		return {
+			resourceConfigurationHash,
+			targets: bindings,
+			outcomes: new Map(bindings.map(binding => [binding.imageDigest, outcomes.get(binding.imageDigest)])),
+			suffix: groups.size === 1 ? "" : `-${resourceConfigurationHash}`,
+		};
+	});
+}
+
 /** Each retained image needs exactly one full-key profile backed by its measured receipt bytes. */
-export function validateRetainedTemplateCapacity(retained: readonly RetainedTemplateMeasurement[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>) {
-	for (const binding of retained)
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding], policy, profiles, evidence);
+export function validateRetainedTemplateCapacity(
+	retained: readonly RetainedTemplateMeasurement[],
+	policy: any,
+	profiles: any[],
+	evidence: Map<string, Uint8Array>,
+	retainedPolicies?: ReadonlyMap<string, any>,
+	sessionCompute?: "eci" | "acs",
+) {
+	for (const binding of retained) {
+		const selectedPolicy = retainedPolicies?.get(binding.imageDigest) ?? policy;
+		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding],
+			selectedPolicy, profiles, evidence, selectedPolicy === policy ? sessionCompute : undefined);
+	}
 	return retained.length;
 }
 
@@ -217,12 +270,13 @@ export function assertWorkerCapacityPolicy(actual: Omit<WorkerInput, "secretRef"
 }
 
 /** An image can retain different measured approvals on ECI and ACS. Select its receipt by the approved hash. */
-export async function currentCapacityEvidence(entries: {imageDigest: string; file: string}[], profiles: any[], policy: any) {
+export async function currentCapacityEvidence(entries: {imageDigest: string; file: string}[], profiles: any[], policy: any, retainedPolicies?: ReadonlyMap<string, any>) {
 	assert(Array.isArray(entries) && entries.length <= 64);
 	const selected = new Map<string, Buffer>();
 	const currentHash = resourceHash(policy);
 	const currentRefs = new Set([policy.resourceProfileRef, openCodeCompanionResourceProfileRefV1(policy.resourceProfileRef)]);
-	const isCurrent = (profile: any) => profile.resourceConfigurationHash === currentHash && currentRefs.has(profile.resourceProfileRef);
+	const retainedHashes = new Map(Array.from(retainedPolicies ?? [], ([imageDigest, original]) => [imageDigest, resourceHash(original)]));
+	const isCurrent = (profile: any) => profile.resourceConfigurationHash === (retainedHashes.get(profile.imageDigest) ?? currentHash) && currentRefs.has(profile.resourceProfileRef);
 	const seen = new Set<string>();
 	const indexed = new Set<string>();
 	for (const entry of entries) {
@@ -255,15 +309,16 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	const bytes = await privateBytes(input.profilesFile);
 	const profiles = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 	assert(profiles.schemaVersion === 1);
-	const evidence = await currentCapacityEvidence(input.evidence, profiles.profiles, input);
-	const bodies = await Promise.all(requests.requests.map((request: { bodyFile: string }) => privateJson(request.bodyFile)));
-	const receipt = validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence);
 	const codexOnly = templates.templates.length === 1 && templates.templates[0].templateId === "codex" && templates.templates[0].transport === "paseo-sdk-pod";
 	const hasOtherRetained = Array.isArray(input.retainedTemplateMeasurements) && input.retainedTemplateMeasurements.some((entry: any) => entry?.templateId !== "codex");
 	const needsAgentPlacement = codexOnly && hasOtherRetained && !input.sessionRuntimePlacement;
 	const retained = parseRetainedTemplateMeasurements(input.retainedTemplateMeasurements, templates.templates,
 		codexOnly && (input.sessionRuntimePlacement?.compute === "acs" || needsAgentPlacement));
-	const retainedImageCount = validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence);
+	const retainedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, input);
+	const evidence = await currentCapacityEvidence(input.evidence, profiles.profiles, input, retainedPolicies);
+	const bodies = await Promise.all(requests.requests.map((request: { bodyFile: string }) => privateJson(request.bodyFile)));
+	const receipt = validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence);
+	const retainedImageCount = validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, retainedPolicies);
 	const ref = input.workerSecretRef;
 	assert(ref && /^[a-z0-9][a-z0-9.-]{0,252}$/u.test(ref.name) && /^[A-Za-z0-9._-]{1,253}$/u.test(ref.key));
 	const actual = await readWorker(ref, profiles.profiles.some((profile: {resourceProfileRef: string}) => profile.resourceProfileRef === openCodeCompanionResourceProfileRefV1(input.resourceProfileRef)));
@@ -272,15 +327,18 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	assert.deepEqual(Buffer.from(actual.bytes), bytes, "CAPACITY_SECRET_DRIFT");
 	assertWorkerCapacityPolicy(actual, input, receipt.resourceConfigurationHash);
 	assert.deepEqual(actual.profiles, profiles.profiles, "CAPACITY_WORKER_PROFILES_DRIFT");
+	if (actual.agentRuntimeCompute === "acs" && input.sessionRuntimePlacement === undefined) {
+		validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence, "eci");
+		const mountedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, input, { agent: "acs", session: "eci" });
+		validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, mountedPolicies, "eci");
+	}
 	const requested = new Set(bodies.filter(body => body.source?.kind === "standard").map(body => body.source.templateId));
 	const current = templates.templates.filter((entry: {templateId: string}) => requested.has(entry.templateId));
 	for (const expected of [...current, ...retained]) {
 		const bindings = actual.templateModelBindings?.filter(entry => entry.templateId === expected.templateId && entry.imageDigest === expected.imageDigest);
 		assert(bindings?.length === 1 && bindings[0].transport === expected.transport, "CAPACITY_WORKER_TEMPLATE_DRIFT");
-		if (expected.transport !== undefined) {
-			const provider = paseoTemplateBinding(expected.templateId, expected.transport);
-			assert(bindings[0].driver === provider.driver && bindings[0].protocol === provider.protocol, "CAPACITY_WORKER_TEMPLATE_DRIFT");
-		}
+		if (expected.transport !== undefined || retained.includes(expected))
+			assert(matchesTemplateDriverProtocol(bindings[0]), "CAPACITY_WORKER_TEMPLATE_DRIFT");
 	}
 	return { ...receipt, retainedImageCount, profilesHash: hash(bytes), mountedInputVerified: true };
 }

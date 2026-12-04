@@ -889,8 +889,15 @@ key 是“该 digest + 当前 `resourceProfileRef` + 当前完整资源摘要”
 为该 digest 单独运行一次 `template-model-preflight.mjs`。job 沿用同一模板已获准的 driver、
 protocol、模型、配置和完整资源、executor、存储、出口、placement 字段，只把
 `imageReference`/`imageDigest` 换成该 digest；`operatorApprovalRef`、私有 `outputDirectory`
-必须是新的，`sourceCommit` 与 `validationContext` 绑定本次发布 source 和目标。然后在
-`ACK_WORKLOAD_CAPACITY_FILE` 中声明该次输出：
+必须是新的，`sourceCommit` 与 `validationContext` 绑定本次发布 source 和目标。已部署 Codex SDK
+与保留 Native Codex 并存的 ACS 部署，使用
+`node --experimental-strip-types deploy/ack/template-model-preflight.mjs <job> --retained-native-eci`。
+Job 使用原 ECI 配置。工具先核对已就绪 API 和 Worker 启动时采用的配置，再核对模板 digest、
+完整资源、PVC 大小及存储类。配置须来自按内容命名的不可变 Secret，或使用只读 `subPath`
+固定单文件并核对已采用的配置摘要。可变 Secret 的整目录挂载无法证明启动时使用的字节，
+该命令会拒绝。发布前的测量继续由受保护的候选 API/Worker 配置派生证据，并先于正式部署。
+
+在 `ACK_WORKLOAD_CAPACITY_FILE` 中声明该次输出：
 
 ```json
 {

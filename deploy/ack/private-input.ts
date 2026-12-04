@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -30,4 +31,13 @@ export async function privateJson(file: string) {
 	return JSON.parse(
 		new TextDecoder("utf-8", { fatal: true }).decode(await privateBytes(file)),
 	);
+}
+
+
+export const runtimeInputsHashAnnotation = "agent-infra.agora.io/runtime-inputs-hash";
+
+export function hashRuntimeInputsSecret(data: Record<string, string> | undefined) {
+	return createHash("sha256")
+		.update(JSON.stringify(Object.entries(data ?? {}).sort(([a], [b]) => a.localeCompare(b))))
+		.digest("hex");
 }
