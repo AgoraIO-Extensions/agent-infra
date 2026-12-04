@@ -25,6 +25,7 @@ export {
 	PostgresAgentManagementQueryV1,
 	PostgresAgentManagementTransactionV1,
 } from "./agent-management.ts";
+export * from "./agent-volume-reclamation.js";
 export * from "./api-audit-identity.js";
 export { PostgresApplicationApiCredentialIssuerStoreV1 } from "./application-api-credentials.js";
 export * from "./application-credential-material.js";

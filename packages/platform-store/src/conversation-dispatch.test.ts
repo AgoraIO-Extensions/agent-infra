@@ -37,6 +37,7 @@ import {
 } from "../../../apps/platform-worker/src/kubernetes.fixture.ts";
 import { createPersonalRuntimeDispatch } from "../../../apps/platform-worker/src/personal-runtime-dispatch.ts";
 import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.ts";
+import { workloadSkillFixtureV1 } from "../../../tests/fixtures/workload-skill.js";
 import { issueExecutorStartIdentityV1 } from "../../agent-runtime/src/codex-executor-bootstrap.js";
 import {
 	type ConversationDispatchAuthorizationPortV1,
@@ -1669,6 +1670,40 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		});
 		return { work, itemId, store };
 	}
+
+	it("waits for bounded Skill delivery before preparing a new Session while resuming a frozen PVC claim", async () => {
+		const { itemId, work, store } =
+			await seedSandboxPrepareIntent("skill-delivery");
+		const skill = workloadSkillFixtureV1("agent-dispatch", 4);
+		try {
+			const [row] =
+				await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
+			const legacy = {
+				...row?.state.verified.deployment,
+				...skill,
+			};
+			await client`update platform.workload_reconciliations set state=jsonb_set(state,'{verified,deployment}',${client.json(legacy)}) where agent_id='agent-dispatch'`;
+			await client`update platform.outbox_items set payload=payload-'deployment'-'modelProjection' where id=${itemId}`;
+			await client`update platform.session_sandbox_allocations set resource_policy=null, resource_observation=null, status='allocated' where conversation_id=${work.conversationId}`;
+			const request = {
+				schemaVersion: 1 as const,
+				itemId,
+				workerId: "skill-delivery",
+				leaseDurationMs: 30_000,
+			};
+			await expect(
+				store.claimSandboxReconciliation(request),
+			).resolves.toBeNull();
+			await client`update platform.outbox_items set available_at=now(), payload=payload || jsonb_build_object('deployment', ${client.json(legacy)}::jsonb) where id=${itemId}`;
+			await expect(
+				store.claimSandboxReconciliation(request),
+			).resolves.toMatchObject({
+				deployment: skill,
+			});
+		} finally {
+			await store.close();
+		}
+	});
 
 	it("freezes a versioned executor instance before Pod creation and rejects another UID under its original attempt", async () => {
 		const { itemId, work, store } = await seedSandboxPrepareIntent(
@@ -3400,6 +3435,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 
 	it.each([
 		"recover",
+		"restart-with-frozen-skill",
 		"stop-during-prepare",
 		"lost-observation",
 		"restart-then-stop",
@@ -3412,6 +3448,12 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			const [workload] =
 				await client`select state from platform.workload_reconciliations where agent_id = 'agent-dispatch'`;
 			const verified = workload!.state;
+			const skill = workloadSkillFixtureV1("agent-dispatch", 4);
+			if (mode === "restart-with-frozen-skill") {
+				for (const current of [verified.candidate, verified.verified])
+					Object.assign(current.deployment, skill);
+				await client`update platform.workload_reconciliations set state=${client.json(verified)} where agent_id='agent-dispatch'`;
+			}
 			await client`insert into platform.agent_owners (agent_id,owner_id,created_at) values ('agent-dispatch','owner-a',now()),('agent-dispatch','actor-dispatch',now())`;
 			const policy = {
 				namespace: workloadTestPolicy.namespace,
@@ -3443,10 +3485,12 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			});
 			const management = createAgentManagementV1(managementStore);
 			let active = true;
-			const createStore = () =>
+			const createStore = (
+				sandboxPolicy: SessionSandboxWorkerPolicyV1 = policy,
+			) =>
 				new PostgresConversationDispatchStoreV1({
 					databaseUrl,
-					sandboxPolicy: policy,
+					sandboxPolicy,
 					userDirectory: {
 						async resolveUser(userId) {
 							return {
@@ -3473,6 +3517,18 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				workerId: "replacement-worker",
 				leaseDurationMs: 30_000,
 			};
+			if (mode === "restart-with-frozen-skill") {
+				const payload = {
+					schemaVersion: 1,
+					conversationId: work.conversationId,
+					sessionGeneration: 1,
+					deployment: verified.verified.deployment,
+					modelProjection: verified.verified.modelProjection ?? null,
+				};
+				await client`insert into platform.outbox_items (id,scope_type,scope_id,operation,payload,status,trace_id,request_id)
+					values (${request.itemId},'conversation',${work.conversationId},'conversation.sandbox.reconcile.v1',${client.json(payload)},'succeeded','trace-test','request-test')
+					on conflict(id) do update set payload=excluded.payload`;
+			}
 			try {
 				expect(
 					await management.executeManagementCommand(
@@ -4135,6 +4191,28 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				target.candidate.deployment.fence = 6;
 				target.verified.deployment.workloadRevision = 6;
 				target.verified.deployment.fence = 6;
+				if (mode === "restart-with-frozen-skill") {
+					const acsResourceHash = workloadResourceConfigurationHashV1({
+						...workloadTestPolicy,
+						sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+					});
+					await store.close();
+					store = createStore({
+						...policy,
+						resourceConfigurationHash: acsResourceHash,
+						retainedCapacityCurrent: (hash, capacity) =>
+							hash === sourcePolicy.resourceConfigurationHash &&
+							capacity.resourceConfigurationHash === acsResourceHash,
+					});
+					for (const current of [target.candidate, target.verified]) {
+						current.executionCapacity.resourceConfigurationHash =
+							acsResourceHash;
+						Object.assign(current.deployment, {
+							persistentVolume: null,
+							skillDeliveryImage: `registry.example.test/worker@sha256:${"c".repeat(64)}`,
+						});
+					}
+				}
 				await client`update platform.workload_reconciliations set revision = 6, state = ${client.json(target)} where agent_id = 'agent-dispatch'`;
 				expect(
 					await management.recordWorkloadObservation({
@@ -4167,6 +4245,32 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 					lifecycle: { source: drain.lifecycle.source, stopReceipt: receipt },
 				});
 				expect(replacement.authorization).not.toBeNull();
+				if (mode === "restart-with-frozen-skill") {
+					const expectedSkillSource = {
+						...skill,
+						agentId: "agent-dispatch",
+						configRevision: 4,
+						persistentVolume: verified.verified.deployment.persistentVolume,
+					};
+					expect(replacement.deployment).toMatchObject({
+						persistentVolume: null,
+						workloadRevision: 6,
+					});
+					expect(replacement.policy.resourceConfigurationHash).toBe(
+						sourcePolicy.resourceConfigurationHash,
+					);
+					expect(replacement.policy.frozenSkillSource).toEqual(
+						expectedSkillSource,
+					);
+					const [resumed] =
+						await client`select resource_policy from platform.session_sandbox_allocations where conversation_id=${work.conversationId}`;
+					expect(resumed?.resource_policy?.resourceConfigurationHash).toBe(
+						sourcePolicy.resourceConfigurationHash,
+					);
+					expect(resumed?.resource_policy?.frozenSkillSource).toEqual(
+						expectedSkillSource,
+					);
+				}
 				if (mode === "stop-during-prepare") {
 					expect(
 						await management.executeManagementCommand(
@@ -4966,19 +5070,33 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				}),
 			).toBeNull();
 
+			const writeResourcePolicy = async (policy: typeof retry.policy) => {
+				const [written] =
+					await client`update platform.session_sandbox_allocations
+					set resource_policy = ${JSON.stringify(policy)}::text::jsonb
+					where conversation_id = ${created.result.conversationId}
+					returning resource_policy`;
+				expect(written?.resource_policy).toEqual(policy);
+			};
 			for (const field of [
 				"configurationRevision",
 				"workloadRevision",
 				"managementFence",
 				"imageDigest",
 			] as const) {
-				await client`update platform.session_sandbox_allocations set resource_policy = ${client.json({ ...retry.policy, [field]: field === "imageDigest" ? "sha256:stale" : Number(retry.policy[field]) + 1 })} where conversation_id = ${created.result.conversationId}`;
+				await writeResourcePolicy({
+					...retry.policy,
+					[field]:
+						field === "imageDigest"
+							? "sha256:stale"
+							: Number(retry.policy[field]) + 1,
+				});
 				expect(
 					(await store.readRuntimeState({ claim: business.claim }))
 						?.sandboxResource,
 				).toBeNull();
 			}
-			await client`update platform.session_sandbox_allocations set resource_policy = ${client.json({ ...retry.policy })} where conversation_id = ${created.result.conversationId}`;
+			await writeResourcePolicy(retry.policy);
 
 			// Simulate the original reconciliation being requested again; no new allocation.
 			await client`update platform.outbox_items set status = 'pending', available_at = now() where id = ${itemId}`;
@@ -5013,7 +5131,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				(await store.readRuntimeState({ claim: business.claim }))
 					?.sandboxResource,
 			).toBeNull();
-			await client`update platform.session_sandbox_allocations set resource_policy = ${client.json({ ...recheck.policy })} where conversation_id = ${created.result.conversationId}`;
+			await writeResourcePolicy(recheck.policy);
 
 			for (const operation of ["prepare", "record"] as const) {
 				await client`update platform.outbox_items set available_at = now() where id = ${itemId}`;
