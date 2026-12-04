@@ -4816,6 +4816,7 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 		storageSize: f.capacity.storageSize,
 		storageClassName: f.capacity.storageClassName,
 		transport: entry.transport,
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(f.capacity),
 		observedContainerResources: [
 			{ name: "runtime", resources: half },
 			{ name: "pi-paseo", resources: half },
