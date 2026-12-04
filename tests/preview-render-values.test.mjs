@@ -323,6 +323,97 @@ test("the p2 Helm render uses its protected overlays and blocks production and c
 	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
 });
 
+test("the selected preview projects only the directory snapshot key into the API", () => {
+	const secretName = "selected-directory-runtime";
+	const volumeName = "directory-snapshot-token";
+	for (const [namespace, oidc, expected] of [
+		["agent-infra-preview-p2", true, true],
+		["agent-infra-preview-p2", false, false],
+		["agent-infra", true, false],
+	]) {
+		const manifest = execFileSync(
+			"helm",
+			[
+				"template",
+				"agent-infra",
+				chart,
+				"--namespace",
+				namespace,
+				"--kube-version",
+				"1.36.6",
+				"--set",
+				`secrets.directoryRuntime=${secretName}`,
+				"--set",
+				"worker.nativeMetadataGateway.enabled=false",
+				...(oidc
+					? [
+							"--set",
+							"platformApi.oidcClientSecretRef.name=selected-oidc,platformApi.oidcClientSecretRef.key=client-secret",
+						]
+					: []),
+			],
+			{ encoding: "utf8" },
+		);
+		const workloads = parseAllDocuments(manifest)
+			.map((doc) => doc.toJSON())
+			.filter((doc) => doc?.spec?.template?.spec);
+		const users = workloads
+			.filter(({ spec }) =>
+				spec.template.spec.volumes?.some(
+					(volume) => volume.secret?.secretName === secretName,
+				),
+			)
+			.map(({ metadata }) => metadata.name)
+			.sort();
+		assert.deepEqual(
+			users,
+			expected
+				? ["agent-infra-api", "agent-infra-directory"]
+				: ["agent-infra-directory"],
+		);
+		const pod = workloads.find((doc) => doc.metadata.name === "agent-infra-api")
+			.spec.template.spec;
+		assert.equal(
+			pod.volumes.some(
+				(volume) => volume.name === "native-metadata-worker-token",
+			),
+			false,
+		);
+		if (!expected) continue;
+		assert.deepEqual(
+			pod.volumes.filter((volume) => volume.secret?.secretName === secretName),
+			[
+				{
+					name: volumeName,
+					secret: {
+						secretName,
+						defaultMode: 0o440,
+						items: [{ key: "read-token", path: "read-token" }],
+					},
+				},
+			],
+		);
+		const containers = [...pod.containers, ...(pod.initContainers ?? [])];
+		assert.deepEqual(
+			containers.flatMap(({ name, volumeMounts }) =>
+				(volumeMounts ?? [])
+					.filter((mount) => mount.name === volumeName)
+					.map((mount) => [name, mount]),
+			),
+			[
+				[
+					"platform-api",
+					{
+						name: volumeName,
+						mountPath: "/var/run/agent-infra/directory-snapshot",
+						readOnly: true,
+					},
+				],
+			],
+		);
+	}
+});
+
 test("SDK startup credential resolution is scoped to the preview API", () => {
 	for (const [namespace, expected] of [
 		["agent-infra", false],
