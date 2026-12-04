@@ -878,7 +878,7 @@ jobs:
           server {
               listen 127.0.0.1:3000;
               default_type application/json;
-              return 200 '{"method":"$request_method","uri":"$request_uri","origin":"$http_origin","scheme":"$http_x_forwarded_proto","proxy":"$http_x_platform_proxy_token","cookie":"$http_cookie"}';
+              return 200 '{"method":"$request_method","uri":"$request_uri","host":"$http_host","origin":"$http_origin","scheme":"$http_x_forwarded_proto","proxy":"$http_x_platform_proxy_token","cookie":"$http_cookie"}';
           }
           PIN_API
               nginx -t
@@ -916,20 +916,27 @@ jobs:
                 method=$1 path=$2
                 shift 2
                 wget -S -O /tmp/pin.json \
+                  --header 'Host: platform.example.test:8443' \
                   --header 'Origin: https://platform.example.test' \
                   --header 'Cookie: fixture-session=synthetic' \
                   --header 'X-Platform-Proxy-Token: forged' \
                   --header 'X-Forwarded-Proto: http' \
                   "$@" "http://127.0.0.1:8080$path" 2>/tmp/pin.headers
                 grep -Fi "Content-Type: application/json" /tmp/pin.headers
-                printf '{"method":"%s","uri":"%s","origin":"https://platform.example.test","scheme":"https","proxy":"synthetic-ci-proxy-token","cookie":"fixture-session=synthetic"}' \
+                printf '{"method":"%s","uri":"%s","host":"platform.example.test:8443","origin":"https://platform.example.test","scheme":"https","proxy":"synthetic-ci-proxy-token","cookie":"fixture-session=synthetic"}' \
                   "$method" "$path" > /tmp/pin.expected.json
                 cmp /tmp/pin.json /tmp/pin.expected.json
               }
               probe_pin GET "$pin_base?userId=fixture-user"
               probe_pin POST "$pin_base/fixture-pin/verification" --post-data '{}'
               probe_pin POST "$pin_base/fixture-pin/release" --post-data '{}'
-              for path in "$pin_base/fixture-pin/release/extra" /internal/platform/v1/connection-manual-installations/fixture-installation; do
+              history_base=/internal/platform/v1/connection-manual-installations
+              probe_pin GET "$history_base/fixture-installation"
+              probe_pin POST "$history_base/fixture-installation/revocation-receipt" --post-data '{}'
+              for path in "$pin_base/fixture-pin/release/extra" "$history_base" \
+                "$history_base/fixture-installation/unknown" \
+                "$history_base/fixture-installation/revocation-receipt/extra" \
+                /internal/platform/v1/fixture-other; do
                 wget -q -O /tmp/internal "http://127.0.0.1:8080$path"
                 cmp /tmp/internal /usr/share/nginx/html/index.html
               done
