@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { join, sep } from "node:path";
+import { privateBytes } from "./private-input.ts";
+import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { installedManifestImages } from "./preview-release.ts";
+import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
+
+const templateIds = ["codex", "claude", "opencode", "pi"];
+const roles = ["api", "worker"] as const;
+const validationFiles = {
+	api: templateIds.map(id => "template-validation-" + id + ".json"),
+	worker: ["execution-capacity-profiles.json"],
+};
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
+const digestPattern = /^sha256:[a-f0-9]{64}$/u;
+const safeName = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
+const prefixPattern = /^[a-z0-9.-]+(?::[0-9]+)?(?:\/[a-z0-9._-]+)+$/u;
+const imageNames = {
+	WORKER: "platform-worker", RUNTIME_HOST: "agent-runtime-host", CODEX: "agent-runtime-codex",
+	CLAUDE: "agent-runtime-claude", OPENCODE: "agent-runtime-opencode", PI: "agent-runtime-pi",
+};
+
+function renderPath(base: string, relative: string) {
+	assert(typeof relative === "string" && relative.split("/").every(part => safeName.test(part)), "PREVIEW_RENDER_PATH_INVALID");
+	const resolved = join(base, relative);
+	try {
+		assert(realpathSync(resolved) === resolved && resolved.startsWith(base + sep));
+	} catch {
+		throw new Error("PREVIEW_RENDER_PATH_INVALID");
+	}
+	return resolved;
+}
+
+async function input(base: string, file: string) {
+	const path = renderPath(base, file);
+	try { return await privateBytes(path); }
+	catch { throw new Error("PREVIEW_RENDER_PATH_INVALID"); }
+}
+
+function json<T = any>(bytes: Buffer | string): T {
+	try {
+		const text = typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		return JSON.parse(text) as T;
+	} catch { throw new Error("PREVIEW_RENDER_JSON_INVALID"); }
+}
+
+async function directory<T>(base: string, path: string, parse: (file: string, bytes: Buffer) => T) {
+	if (!existsSync(join(base, path))) return {};
+	return Object.fromEntries(await Promise.all(
+		readdirSync(renderPath(base, path)).sort().filter(name => !name.startsWith("."))
+			.map(async name => [name, parse(name, await input(base, path + "/" + name))]),
+	));
+}
+
+function singleAgentTarget(record: any, source: string, digests: Map<string, string>) {
+	const invalid = "PREVIEW_RENDER_PUBLICATION_INVALID";
+	const keys = (value: any, expected: string) => value && Object.keys(value).sort().join(",") === expected;
+	const text = (value: unknown, limit: number): value is string => typeof value === "string" && value.isWellFormed() &&
+		value.length > 0 && !value.includes("\0") && Buffer.byteLength(value) <= limit;
+	assert(keys(record, "binding,sourceSha") && /^[a-f0-9]{40}$/u.test(record.sourceSha), invalid);
+	if (record.sourceSha !== source) return;
+	const { binding } = record;
+	const target = binding?.target;
+	assert(keys(target, "agentId,expectedConfigurationRevision,expectedImageDigest,releaseId,schemaVersion,targetImageDigest,templateId") &&
+		target.schemaVersion === 1 && text(target.releaseId, 128) && /^[A-Za-z0-9._~-]+$/u.test(target.releaseId) &&
+		text(target.agentId, 1024) && templateIds.includes(target.templateId) &&
+		Number.isSafeInteger(target.expectedConfigurationRevision) && target.expectedConfigurationRevision > 0 &&
+		digestPattern.test(target.expectedImageDigest) && target.expectedImageDigest !== target.targetImageDigest &&
+		digests.get("agent-runtime-" + target.templateId) === target.targetImageDigest, invalid);
+	assert(binding.schemaVersion === 1 && text(binding.revision, 1024) &&
+		Array.isArray(binding.operatorIds) && binding.operatorIds.length === 1 && uuid.test(binding.operatorIds[0]) &&
+		Object.keys(binding).every(key => ["schemaVersion", "revision", "target", "operatorIds", "expiresAt"].includes(key)) &&
+		(binding.expiresAt === undefined || /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(binding.expiresAt) &&
+			Number.isFinite(Date.parse(binding.expiresAt))), invalid);
+	return target;
+}
+
+type Release = { source?: { repository?: string; sha?: string; previewSlot?: string }; manifests?: unknown };
+type RenderOptions = { pending?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string };
+
+export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, chart: string, options: RenderOptions = {}) {
+	const selected = previewSlot(slot.id);
+	const source = release?.source;
+	assert(source?.repository === "AgoraIO-Extensions/agent-infra" && source.sha &&
+		/^[a-f0-9]{40}$/u.test(source.sha) && matchesInstalledPreviewSlot(source.previewSlot, selected), "PREVIEW_RENDER_SOURCE_INVALID");
+	const scope = source.previewSlot ? "/preview/" + selected : "";
+	const root = realpathSync(slot.laneRoot);
+	const secrets = join(root, ".secrets", selected);
+	const environment = join(root, "environments", selected);
+	await input(environment, "lane.json");
+	const lane = loadPreviewLane(slot);
+	const base = lane.images?.pullPrefix;
+	const repositories: unknown = lane.standardTemplateRegistry?.repositories;
+	const invalidRegistry = "PREVIEW_RENDER_REGISTRY_INVALID";
+	assert(typeof base === "string" && prefixPattern.test(base) && !base.includes("/preview/") &&
+		base !== "ghcr.io/agoraio-extensions/agent-infra" && safeName.test(lane.images.pullSecret) &&
+		(!scope || lane.images.releasePullPrefix === base + scope), invalidRegistry);
+	const prefix = base + scope;
+	const repositoryRoot = base.slice(base.indexOf("/") + 1);
+	assert(!scope || Array.isArray(repositories) && repositories.length > 0 &&
+		repositories.every(repo => typeof repo === "string" && repo.startsWith(repositoryRoot + "/") && !repo.includes("/preview/")) &&
+		Array.isArray(lane.images.retainedTemplateReleases) && !lane.images.retainedTemplateReleases.length &&
+		lane.images.requiredRetainedTemplateBindings === undefined, invalidRegistry);
+	const registry = lane.standardTemplateRegistry && (!scope ? lane.standardTemplateRegistry : {
+		...lane.standardTemplateRegistry,
+		repositories: (repositories as string[]).map(repo => repositoryRoot + scope + repo.slice(repositoryRoot.length)),
+	});
+	const rows = installedManifestImages(release.manifests, source.sha);
+	const digests = new Map(rows.map(image => [image.name, image.digest]));
+	const reference = (name: string) => prefix + "/" + name + "@" + digests.get(name);
+	const images = {
+		web: reference("web"), api: reference("platform-api"), worker: reference("platform-worker"),
+		directory: reference("enterprise-directory-sync"),
+		runtimeHost: { repository: prefix + "/agent-runtime-host", digest: digests.get("agent-runtime-host") },
+	};
+
+	const installed = json(await input(secrets, "material/installation.json"));
+	assert(installed?.schemaVersion === 1 && installed.environment === selected && installed.namespace === lane.namespace &&
+		uuid.test(installed.installationId) && uuid.test(installed.namespaceUid) &&
+		(options.expectedUid === undefined || options.expectedUid === installed.namespaceUid), "PREVIEW_RENDER_INSTALLATION_INVALID");
+	const tokens: Record<string, string> = {
+		AGENT_INFRA_SOURCE_SHA: source.sha, AGENT_INFRA_CLUSTER_UID: lane.cluster.kubeSystemUid,
+		AGENT_INFRA_NAMESPACE: lane.namespace, AGENT_INFRA_NAMESPACE_UID: installed.namespaceUid,
+		AGENT_INFRA_INSTALLATION_ID: installed.installationId,
+	};
+	const encode = (bytes: Buffer, role?: typeof roles[number]) => {
+		let text = bytes.toString("utf8");
+		if (!text.includes("@@AGENT_INFRA_") && !(role && text.includes("@@IMAGE_"))) return bytes.toString("base64");
+		text = text.replace(/@@(AGENT_INFRA_[A-Z_]+)@@/gu, (_, name) => {
+			assert(Object.hasOwn(tokens, name) && tokens[name], "PREVIEW_RENDER_BINDING_INVALID");
+			return tokens[name]!;
+		});
+		if (role) {
+			const transport = "/*@@IMAGE_CODEX_TRANSPORT@@*/";
+			assert(role === "api" || !text.includes(transport), "PREVIEW_RENDER_BINDING_INVALID");
+			text = text.replaceAll(transport, "").replaceAll("/*@@IMAGE_BINDINGS@@*/", "")
+				.replaceAll("@@IMAGE_PREVIEW_PATH@@", scope)
+				.replaceAll("@@IMAGE_REGISTRY_ENDPOINT@@", "https://ghcr.io")
+				.replaceAll("@@IMAGE_REGISTRY_PREFIX@@", "ghcr.io")
+				.replace(/@@IMAGE_(CODEX|CLAUDE|OPENCODE|PI|WORKER|RUNTIME_HOST)_DIGEST@@/gu, (_, name: keyof typeof imageNames) => digests.get(imageNames[name])!);
+		}
+		assert(!text.includes("@@AGENT_INFRA_") && !(role && text.includes("@@IMAGE_")), "PREVIEW_RENDER_BINDING_INVALID");
+		return Buffer.from(text).toString("base64");
+	};
+
+	const manifest = json<{ items: Record<string, { type?: string; keep?: boolean; keys: Record<string, string> }> }>(await input(secrets, "secrets.json"));
+	assert(manifest?.items && typeof manifest.items === "object" && !Array.isArray(manifest.items), "PREVIEW_RENDER_SECRETS_INVALID");
+	const items = Object.fromEntries(await Promise.all(Object.entries(manifest.items).map(async ([name, item]) => {
+		assert(safeName.test(name) && item?.keys && typeof item.keys === "object" && !Array.isArray(item.keys), "PREVIEW_RENDER_SECRETS_INVALID");
+		const data = Object.fromEntries(await Promise.all(Object.entries(item.keys).map(async ([key, path]) => {
+			assert(safeName.test(key) || /^\.[a-zA-Z0-9_-]+$/u.test(key), "PREVIEW_RENDER_SECRETS_INVALID");
+			return [key, (await input(secrets, path)).toString("base64")];
+		})));
+		return [name, { ...(item.type ? { type: item.type } : {}), ...(item.keep === false ? { keep: false } : {}), data }];
+	})));
+
+	const missing: string[] = [];
+	const releaseConfiguration = "release-config/" + source.sha;
+	const configuration: Record<string, Record<string, string>> = {};
+	for (const role of roles) {
+		const files = await directory(secrets, "config/" + role, (file, bytes) => encode(bytes, file === "configuration.mjs" ? role : undefined));
+		assert(files["configuration.mjs"] && files["oidc.json"], "PREVIEW_RENDER_CONFIGURATION_MISSING");
+		for (const name of validationFiles[role]) {
+			if (options.pending) delete files[name];
+			else if (existsSync(join(secrets, releaseConfiguration))) {
+				const file = releaseConfiguration + "/" + role + "/" + name;
+				if (options.allowMissingNonCodex && role === "api" && name !== "template-validation-codex.json" && !existsSync(join(secrets, file))) {
+					delete files[name];
+					missing.push(name);
+				} else files[name] = encode(await input(secrets, file));
+			}
+		}
+		delete files["ldap-secret.json"];
+		delete files["directory-identity-bindings.json"];
+		configuration[role] = files;
+	}
+	const worker = configuration.worker!;
+	const api = configuration.api!;
+	const plain = (value?: string) => Buffer.from(value ?? "", "base64").toString("utf8");
+	const capacityImport = "import sessionCapacity from './session-capacity.json' with { type: 'json' };";
+	const network = plain(worker["worker-network.mjs"]);
+	if (network.startsWith(capacityImport + "\n")) {
+		const capacity = json(plain(worker["session-capacity.json"]));
+		assert(capacity?.schemaVersion === 1, "PREVIEW_RENDER_NETWORK_INVALID");
+		const { modelEgress, dnsEgress, workspaceSnapshotEgress } = capacity;
+		const inline = JSON.stringify({ modelEgress, dnsEgress, workspaceSnapshotEgress });
+		worker["worker-network.mjs"] = Buffer.from("const sessionCapacity = " + inline + ";" + network.slice(capacityImport.length)).toString("base64");
+	}
+	const templates = new Set(templateIds.map(id => reference("agent-runtime-" + id)));
+	const workerText = plain(worker["configuration.mjs"]);
+	const apiText = plain(api["configuration.mjs"]);
+	for (const id of templateIds) {
+		const pin = digests.get("agent-runtime-" + id)!;
+		assert(workerText.includes(pin) && apiText.includes(pin), "PREVIEW_RENDER_BINDING_INVALID");
+	}
+	assert(workerText.includes(digests.get("agent-runtime-host")!) &&
+		workerText.includes("skillDeliveryImage:" + JSON.stringify(images.worker)), "PREVIEW_RENDER_BINDING_INVALID");
+	const bindings = json(workerText.match(/^const templateModelBindings=(\[.*\]);$/mu)?.[1] ?? "");
+	assert(Array.isArray(bindings), "PREVIEW_RENDER_BINDING_INVALID");
+	for (const binding of bindings) {
+		assert(templateIds.includes(binding?.templateId) && binding.imageRepository === prefix + "/agent-runtime-" + binding.templateId &&
+			digestPattern.test(binding.imageDigest) && (!scope || digests.get("agent-runtime-" + binding.templateId) === binding.imageDigest),
+			"PREVIEW_RENDER_BINDING_INVALID");
+		templates.add(binding.imageRepository + "@" + binding.imageDigest);
+	}
+	const limit = json(readFileSync(join(chart, "values.schema.json"))).properties?.imageCaches?.properties?.groups?.maxItems;
+	assert(Number.isSafeInteger(limit) && templates.size <= limit, "PREVIEW_RENDER_CACHE_LIMIT");
+	assert(!Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), "PREVIEW_RENDER_PUBLICATION_INVALID");
+	const operator = "operator/single-agent-template-release.json";
+	if (existsSync(join(environment, operator))) {
+		const target = singleAgentTarget(json(await input(environment, operator)), source.sha, digests);
+		if (target) api["standard-template-target.json"] = Buffer.from(JSON.stringify(target)).toString("base64");
+	}
+	const corpId = json(plain(api["oidc.json"])).corporationId;
+	assert(typeof corpId === "string" && corpId.trim() && json(plain(worker["oidc.json"])).corporationId === corpId, "PREVIEW_RENDER_CORPORATION_INVALID");
+	const operations = await directory(secrets, "config/operations", (_, bytes) => encode(bytes));
+	const configuredOperations = Object.keys(operations).length > 0;
+	if (configuredOperations) configuration.operations = operations;
+	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, values: {
+		directory: { corpId }, ...(registry ? { standardTemplateRegistry: registry } : {}), deploymentRelease: release, images,
+		imageCaches: { pullSecret: lane.images.pullSecret, images: [...templateIds.map(id => reference("agent-runtime-" + id)),
+			reference("agent-runtime-host"), images.api, images.worker], groups: [...templates].map(image => [image, images.worker]) },
+		postgres: { bootstrapInstallationId: installed.installationId }, chartSecrets: { items }, configuration,
+		...(configuredOperations ? { operations: { configurationSecret: "agent-infra-operations-configuration-" +
+			createHash("sha256").update(JSON.stringify(operations)).digest("hex").slice(0, 10) } } : {}),
+		directorySource: { files: await directory(environment, "directory-source", (_, bytes) => bytes.toString("utf8")) },
+	} };
+}
