@@ -1,5 +1,6 @@
 // Executed inside each Ready Pod with its actual configuration module and environment.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { standardTemplateReadinessV1 } from "@agent-infra/model-catalog";
@@ -8,6 +9,10 @@ const [component, raw] = process.argv.slice(2);
 const expected = JSON.parse(raw);
 const context = expected.record.adoption.target;
 const candidate = expected.record.candidate;
+async function assertMountedRecord() {
+	if (expected.recordSha256)
+		assert.equal(createHash("sha256").update(await readFile(expected.recordFile)).digest("hex"), expected.recordSha256);
+}
 assert.equal(candidate.templateId, "codex");
 assert.equal(expected.profile?.imageDigest, candidate.imageDigest);
 const acs = typeof expected.acsRepository === "string";
@@ -75,6 +80,7 @@ if (component === "api") {
 		binding: template.modelBinding, configurationRevision: template.configurationRevision,
 		validation, validationContext: template.validationContext, now: Date.now(),
 	}).state, "ready");
+	await assertMountedRecord();
 	process.stdout.write("verified");
 } else {
 	assert.equal(component, "worker");
@@ -114,6 +120,7 @@ if (component === "api") {
 	assert.deepEqual(workloadInput.executionCapacityProfiles, allowUnverified || acs ? expected.profiles : [expected.profile]);
 	const validation = JSON.parse(await readFile(expected.recordFile, "utf8"));
 	assert.deepEqual(validation, expected.record);
+	await assertMountedRecord();
 	const {resourceProfileRef, resources, codexSessionExecutor, workspaceSnapshotEgress, storageSize, storageClassName} = workloadInput.policy;
 	process.stdout.write(JSON.stringify({resourceProfileRef, sessionRuntimePlacement: process.env.AGENT_INFRA_SESSION_RUNTIME_PLACEMENT === undefined ? undefined : JSON.parse(process.env.AGENT_INFRA_SESSION_RUNTIME_PLACEMENT), resources, codexSessionExecutor, workspaceSnapshotEgress, storageSize, storageClassName}));
 }

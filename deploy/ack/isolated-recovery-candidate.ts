@@ -14,6 +14,7 @@ export const recoveryPublication = {
 	source: "d07e8894b2f382596522ef9e6877326ba3320381",
 } as const;
 const receiptKey = "receipt.json";
+export const recoveryAdoptionAttemptKey = "recovery-adoption.json";
 const operationPattern = /^[1-9][0-9]*\/[1-9][0-9]*$/u;
 const filenames = [
 	"template-validation-codex.candidate.json",
@@ -51,7 +52,7 @@ function readSlot(read: Slot["read"], target: Target) {
 		metadata?.namespace === recoveryNamespace && metadata.name === candidateReceiptName &&
 		metadata.uid && metadata.resourceVersion && !metadata.deletionTimestamp &&
 		metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === target.installationId &&
-		Object.keys(secret.data ?? {}).every(key => key === receiptKey), "ACK_4405_CANDIDATE_SLOT_INVALID");
+		Object.keys(secret.data ?? {}).every(key => key === receiptKey || (key === recoveryAdoptionAttemptKey && typeof secret.data[receiptKey] === "string")), "ACK_4405_CANDIDATE_SLOT_INVALID");
 	return secret;
 }
 
@@ -61,6 +62,7 @@ function encode(value: unknown) {
 
 function updateSlot({ read, patch }: Slot, target: Target, before: Secret, value: string) {
 	const { uid, resourceVersion } = before.metadata;
+	assert(!Object.hasOwn(before.data ?? {}, recoveryAdoptionAttemptKey), "ACK_4405_CANDIDATE_OPERATION_EXISTS");
 	try {
 		patch([
 			{ op: "test", path: "/metadata/uid", value: uid },

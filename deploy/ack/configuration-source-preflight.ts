@@ -331,6 +331,47 @@ function templateDigests(configuration: string, component: "api" | "worker") {
 	return digests;
 }
 
+/** Change only the checked module's Codex digest and the two readiness bindings. */
+export function rebindRecoveryConfiguration(configuration: string, component: "api" | "worker", binding: {
+	previousDigest: string;
+	imageDigest: string;
+	sourceCommit: string;
+	configurationRevision: string;
+}) {
+	const invalid = "CONFIG_TEMPLATE_DIGEST_MISMATCH";
+	const before = templateDigests(configuration, component);
+	assert(before.get("codex")?.size === 1 && before.get("codex")?.has(binding.previousDigest) &&
+		immutableDigest.test(binding.imageDigest) && binding.imageDigest !== binding.previousDigest &&
+		/^[a-f0-9]{40}$/u.test(binding.sourceCommit) && binding.configurationRevision.length > 0, invalid);
+	const file = ts.createSourceFile("configuration.mjs", configuration, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+	const fills = new Map<string, { start: number; end: number; replacement: string }>();
+	const walk = (node: ts.Node) => {
+		if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) {
+			const name = node.name.text;
+			const value = node.initializer;
+			let replacement: string | undefined;
+			if (name === "imageDigest" && ts.isStringLiteral(value) && value.text === binding.previousDigest)
+				replacement = binding.imageDigest;
+			if (name === "sourceCommit" && (component === "api" ? ts.isIdentifier(value) && value.text === "sourceSha" :
+				ts.isStringLiteral(value) && /^[a-f0-9]{40}$/u.test(value.text))) replacement = binding.sourceCommit;
+			if (name === "configurationRevision" && ts.isStringLiteral(value)) replacement = binding.configurationRevision;
+			if (replacement !== undefined) {
+				assert(!fills.has(name), invalid);
+				fills.set(name, { start: value.getStart(file), end: value.end, replacement: JSON.stringify(replacement) });
+			}
+		}
+		ts.forEachChild(node, walk);
+	};
+	walk(file);
+	assert(fills.size === 3, invalid);
+	const proposed = [...fills.values()].sort((a, b) => b.start - a.start).reduce((source, edit) =>
+		source.slice(0, edit.start) + edit.replacement + source.slice(edit.end), configuration);
+	const after = templateDigests(proposed, component);
+	assert(after.get("codex")?.size === 1 && after.get("codex")?.has(binding.imageDigest) &&
+		templateIds.slice(1).every(id => [...(before.get(id) ?? [])].sort().join() === [...(after.get(id) ?? [])].sort().join()), invalid);
+	return proposed;
+}
+
 function matchesRuntime(worker: string, api: string, digest: string) {
 	const apiHasRuntimeBinding = /(?:runtimeDigest|AGENT_INFRA_RUNTIME_IMAGE_DIGEST|agent-runtime-host@sha256:|runtimeHost[^\n]*sha256:)/u.test(api);
 	return worker.includes(`runtimeDigest!=="${digest}"`) && (!apiHasRuntimeBinding || api.includes(digest));

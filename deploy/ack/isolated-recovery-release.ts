@@ -31,6 +31,7 @@ export function assertRecoveryExecutorSource(approved: string, env = process.env
 /** Use the catalog controller's mounted, deployment-bound publication identity. */
 export async function runRecoveryCatalogPhase({
 	phase, run, manifest, candidateSource, operation, publicationFile, targetFile, templateImages,
+	assertExecutor = assertRecoveryExecutorSource,
 }: {
 	phase: "check" | "activate" | "status";
 	run: Kubectl;
@@ -40,6 +41,7 @@ export async function runRecoveryCatalogPhase({
 	publicationFile: string;
 	targetFile: string;
 	templateImages: string;
+	assertExecutor?: (approved: string) => void;
 }) {
 	assert(candidateSource === recoveryPublication.source);
 	const target = templateValidationContextV1Schema.parse(await privateJson(targetFile));
@@ -50,7 +52,7 @@ export async function runRecoveryCatalogPhase({
 		installed.metadata.labels?.["agent-infra.agora.io/bootstrap-id"] === target.installationId &&
 		get("namespace", "kube-system").metadata.uid === target.clusterUid);
 	const approval = await privateJson(publicationFile);
-	assertRecoveryExecutorSource(approval.executorSource);
+	assertExecutor(approval.executorSource);
 	const images = await privateJson(templateImages);
 	const image = images.images?.codex;
 	assert(images.schemaVersion === 1 && images.commitSha === candidateSource && images.platform === "linux/amd64" &&

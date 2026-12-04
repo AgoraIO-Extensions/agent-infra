@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "./bootstrap-inputs.ts";
 import { codexAcsPlacementV1, renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
+import { codexTrialImageDigest } from "./active-codex-trial.ts";
 import { candidateReceiptName, readRecoveryCandidate, recoveryNamespace } from "./isolated-recovery-candidate.ts";
 import { privateBytes, privateJson } from "./private-input.ts";
 import { assertTemplateCapacityReceipt, readSingleAgentTemplateValidationInput, readTemplateValidationAdoptionInputs, validateTemplateValidationExpectations } from "./template-validation.mjs";
@@ -24,7 +25,7 @@ import { openCodeCompanionResourceProfileRefV1, workloadResourceConfigurationHas
 
 type ObjectRecord = Record<string, any>;
 type Kubectl = (args: string[], input?: string) => string;
-type Files = {
+export type RuntimeInputFiles = {
 	codexTrial?: boolean;
 	externalServiceTrial?: boolean;
 	trustedTrialTarget?: string;
@@ -176,7 +177,7 @@ export async function publishSingleAgentTemplateValidation<T>(deployment: {
 	verifyPublicationReadback(recordBytes, published);
 	return published.result;
 }
-const allowedTrialNamespace = (files: Files, namespace: string) => files.externalServiceTrial
+const allowedTrialNamespace = (files: RuntimeInputFiles, namespace: string) => files.externalServiceTrial
 	? namespace === "agent-infra-ext4425"
 	: namespace === "ack-community-m1-4403" || namespace === "ack-community-m1-4405";
 
@@ -196,7 +197,7 @@ function configurationSecret(deployment: ObjectRecord, component: "api" | "worke
 	return volume.secret.secretName as string;
 }
 
-function consumerRolledOut(deployment: ObjectRecord, revision: string, replicas: number) {
+function consumerRolledOut(deployment: ObjectRecord, revision: string | undefined, replicas: number) {
 	return !deployment.metadata?.deletionTimestamp && Number.isSafeInteger(deployment.metadata?.generation) &&
 		(deployment.spec?.replicas ?? 1) === replicas && deployment.spec?.template?.metadata?.annotations?.[revisionAnnotation] === revision &&
 		deployment.status?.observedGeneration === deployment.metadata.generation && deployment.status.replicas === replicas &&
@@ -293,7 +294,7 @@ function containsRenderedSpec(actual: any, expected: any): boolean {
 	return actual === expected;
 }
 
-async function prepare(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, loginTrialTarget?: unknown, recoveryTemplates?: unknown, recoveryCapacityFile?: string) {
+async function prepare(files: RuntimeInputFiles, rendered: string, sourceSha: string, kubectl: Kubectl, loginTrialTarget?: unknown, recoveryTemplates?: unknown, recoveryCapacityFile?: string, predecessorDigest?: string, recoveryReadback = false) {
 	const bootstrap = await privateJson(files.bootstrap);
 	const templates = recoveryTemplates ?? await privateJson(files.templates);
 	const capacity = await privateJson(files.capacity);
@@ -317,7 +318,6 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	}
 	const validationGate = await validateTemplateValidationExpectations(templates, { codexTrial: files.codexTrial, acs: Boolean(acs) });
 	assert(validationGate.pass || validationGate.results.every((r: any) => r.status === "passed" || r.reason === "VALIDATION_EXPIRED_OR_CLOCK_INVALID"), "RUNTIME_INPUT_TEMPLATE_VALIDATION_FAILED");
-	const objects = await prepareBootstrapInputs(bootstrap, rendered);
 	const documents = parseAllDocuments(rendered).map((d) => {
 		assert.equal(d.errors.length, 0);
 		return d.toJSON();
@@ -334,7 +334,10 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 		if (acs) assert(typeof image === "string" && /@sha256:[a-f0-9]{64}$/u.test(image), "RUNTIME_INPUT_CONSUMER_DRIFT");
 		return { name, component, image, replicas, secretName: configurationSecret(deployment, component) };
 	});
-	const secrets = [...new Set(consumers.map((c) => c.secretName))].map((name) => {
+	const configurationNames = new Set(consumers.map((consumer) => consumer.secretName));
+	const objects = await prepareBootstrapInputs(bootstrap, rendered,
+		(predecessorDigest || recoveryReadback) ? configurationNames : undefined);
+	const secrets = [...configurationNames].map((name) => {
 		const object = objects.find((o) => o.kind === "Secret" && o.metadata.name === name);
 		const binding = bootstrap.objects.find((o: any) => o.kind === "Secret" && o.name === name);
 		assert(object?.type === "Opaque" && binding);
@@ -376,6 +379,11 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 		if (files.codexTrial && !files.externalServiceTrial) assert(!capacity.retainedTemplateMeasurements?.length, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 	}
 	let profiles = profilesDocument.profiles;
+	if (predecessorDigest) {
+		assert(profiles.length <= 1 && profiles.every((profile: any) => profile.imageDigest === predecessorDigest),
+			"RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
+		profiles = [];
+	}
 	if (capacity.candidateProfilesFile !== undefined && capacity.candidateProfilesFile !== capacity.profilesFile) {
 		assert(!Object.values(files).includes(capacity.candidateProfilesFile) && !bootstrap.objects.some((o: any) => Object.values(o.files ?? {}).includes(capacity.candidateProfilesFile)), "RUNTIME_INPUT_CAPACITY_TARGET_INVALID");
 		const candidate = await privateJson(capacity.candidateProfilesFile);
@@ -404,6 +412,12 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	});
 	assert(Array.isArray(capacity.evidence) && capacity.evidence.length <= 64);
 	const evidenceFiles: { imageDigest: string; file: string }[] = [...capacity.evidence];
+	if (predecessorDigest) {
+		assert(evidenceFiles.every(entry => entry.imageDigest === predecessorDigest), "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
+		evidenceFiles.length = 0;
+	}
+	if (recoveryReadback && !evidenceFiles.length)
+		evidenceFiles.push({ imageDigest: templates.templates[0].imageDigest, file: recoveryCapacityFile! });
 	const evidence = await currentCapacityEvidence(evidenceFiles, profiles, capacity);
 	// One measured receipt either becomes the first full-key approval or re-verifies the existing one.
 	// Returns the new approval, if any.
@@ -597,19 +611,20 @@ async function recoveryCapacityEvidence(capacityFile: string, bytes: Buffer, app
 
 // A successor plan targets mounted immutable configuration Secrets. It adopts and validates the same final
 // bytes as apply, but writes no Secret or Deployment; the Helm-owned publisher must create new Secrets and rebind.
-export type PublicationOptions = { successor?: boolean };
+export type PublicationOptions = { successor?: boolean; recoverySuccessorReadback?: boolean };
 
-export async function publishRuntimeInputs(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, apply = false, timeout = "300s", options: PublicationOptions = {}) {
+export async function publishRuntimeInputs(files: RuntimeInputFiles, rendered: string, sourceSha: string, kubectl: Kubectl, apply = false, timeout = "300s", options: PublicationOptions = {}) {
 	const progress: PublicationProgress = { phase: "preflight", mutationStatus: "not-applied" };
 	let recoveryDirectory: string | undefined;
 	try {
 		assert(!apply || files.login, "RUNTIME_INPUT_LOGIN_REQUIRED");
 		assert(!apply || !options.successor, "RUNTIME_INPUTS_INVALID");
+		assert(!options.recoverySuccessorReadback || (options.successor && files.recoveryOperation), "RUNTIME_INPUTS_INVALID");
 		assert(!(files.codexTrial && files.externalServiceTrial), "RUNTIME_INPUT_TRIAL_TARGET_INVALID");
 		// Both isolated scopes use the same Codex-only gates, with distinct fixed targets.
 		const scoped = files.externalServiceTrial ? { ...files, codexTrial: true } : files;
 		if (files.recoveryOperation) recoveryDirectory = await mkdtemp(join(tmpdir(), "ack-4405-adoption-"));
-		const result = await publishRuntimeInputsWithProgress(scoped, rendered, sourceSha, kubectl, apply, timeout, progress, options.successor === true, recoveryDirectory);
+		const result = await publishRuntimeInputsWithProgress(scoped, rendered, sourceSha, kubectl, apply, timeout, progress, options.successor === true, recoveryDirectory, options.recoverySuccessorReadback === true);
 		return { ...result, mutationStatus: progress.mutationStatus };
 	} catch (error) {
 		throw new RuntimeInputPublicationError(error, progress);
@@ -618,7 +633,7 @@ export async function publishRuntimeInputs(files: Files, rendered: string, sourc
 	}
 }
 
-async function publishRuntimeInputsWithProgress(files: Files, rendered: string, sourceSha: string, kubectl: Kubectl, apply: boolean, timeout: string, progress: PublicationProgress, successor = false, recoveryDirectory?: string) {
+async function publishRuntimeInputsWithProgress(files: RuntimeInputFiles, rendered: string, sourceSha: string, kubectl: Kubectl, apply: boolean, timeout: string, progress: PublicationProgress, successor = false, recoveryDirectory?: string, recoveryReadback = false) {
 	// Operator-provided authority, independent of the bootstrap and measurement files.
 	const trusted = files.codexTrial && files.trustedTrialTarget
 		? templateValidationContextV1Schema.parse(await privateJson(files.trustedTrialTarget)) : undefined;
@@ -635,7 +650,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 	let recovery: Awaited<ReturnType<typeof readRecoveryCandidate>> | undefined;
 	if (files.recoveryOperation) {
 		try {
-			assert(trusted?.namespace === recoveryNamespace && recoveryDirectory && files.templateImages && !successor);
+			assert(trusted?.namespace === recoveryNamespace && recoveryDirectory && files.templateImages);
 			const images = await privateJson(files.templateImages);
 			const declared = await privateJson(files.templates);
 			const image = images.images?.codex;
@@ -662,9 +677,12 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		? await privateBytes(join(recoveryDirectory, "runtime-capacity.receipt.json"))
 		: undefined;
 	const recoveryCapacityFile = recoveryCapacityBytes
-		? await recoveryCapacityEvidence(files.capacity, recoveryCapacityBytes, apply)
+		? await recoveryCapacityEvidence(files.capacity, recoveryCapacityBytes, apply || successor)
 		: undefined;
-	const plan = await prepare(files, rendered, sourceSha, kubectl, loginTrialTarget, recovery?.expected, recoveryCapacityFile);
+	const predecessorDigest = recovery && successor && !recoveryReadback
+		? codexTrialImageDigest(recovery.binding.activeImage)
+		: undefined;
+	const plan = await prepare(files, rendered, sourceSha, kubectl, loginTrialTarget, recovery?.expected, recoveryCapacityFile, predecessorDigest, recoveryReadback);
 	const { namespace, clusterUid, installationId } = plan.bootstrap;
 	const read = (kind: string, name: string, scoped = true) => JSON.parse(kubectl([
 		...(scoped ? ["-n", namespace] : []), "get", kind, name, "-o", "json",
@@ -715,10 +733,15 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		try { return JSON.parse(raw); }
 		catch { throw new Error("RUNTIME_INPUT_SECRET_UNAVAILABLE"); }
 	};
+	const ownsSecret = (current: ObjectRecord) => recovery && successor
+		? current.metadata?.annotations?.["meta.helm.sh/release-name"] === "ack4519-d215" &&
+			current.metadata.annotations["meta.helm.sh/release-namespace"] === namespace &&
+			current.metadata.labels?.["app.kubernetes.io/managed-by"] === "Helm"
+		: current.metadata?.labels?.[ownerLabel] === installationId;
 	const readSecrets = plan.secrets.map((entry) => {
 		const current = readSecret(entry.desired.metadata.name);
 		assert(current.kind === "Secret" && current.metadata?.name === entry.desired.metadata.name && current.metadata.namespace === namespace && current.metadata.uid && current.metadata.resourceVersion &&
-			current.metadata.labels?.[ownerLabel] === installationId && !current.metadata.deletionTimestamp && current.type === "Opaque" &&
+			ownsSecret(current) && !current.metadata.deletionTimestamp && current.type === "Opaque" &&
 			(successor ? current.immutable === true : !current.immutable), "RUNTIME_INPUT_SECRET_OWNER_INVALID");
 		if (files.codexTrial) {
 			for (const data of [current.data, entry.desired.data]) {
@@ -794,7 +817,8 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 			input.candidate.validUntil > now + plan.templates.minValidityMs && input.candidate.validUntil > input.candidate.validatedAt),
 			"RUNTIME_INPUT_TEMPLATE_VALIDATION_FAILED");
 	};
-	if (!fullyAdopted) await stillFresh();
+	if (recoveryReadback) assert(matchingAdoptionRecords, "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+	if (!fullyAdopted || recoveryReadback) await stillFresh();
 	const adoptionBytes = new Map<string, Buffer>();
 	if (apply || successor) {
 		const identities = adoptionInputs.map((i: any) => [i.templateId, i.candidateFileSha256, i.preflightFileSha256]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -858,7 +882,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		for (const secret of secrets) {
 			const current = readSecret(secret.current.metadata.name);
 			assert(current.metadata?.uid === secret.current.metadata.uid && current.metadata.resourceVersion === secret.verifiedVersion &&
-				current.metadata.labels?.[ownerLabel] === installationId && !current.metadata.deletionTimestamp &&
+				ownsSecret(current) && !current.metadata.deletionTimestamp &&
 				isDeepStrictEqual(current.data, secret.desired.data), "RUNTIME_INPUT_SECRET_CHANGED_DURING_ROLLOUT");
 		}
 	};
@@ -868,11 +892,13 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 			const containerName = `platform-${component}`;
 			const pods = JSON.parse(kubectl(["-n", namespace, "get", "pods", "-l", `app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=${containerName}`, "-o", "json"])).items.filter((pod: any) => !pod.metadata.deletionTimestamp);
 			assert.equal(pods.length, consumer.replicas);
-			const record = JSON.parse(adoptionBytes.get("codex")!.toString("utf8"));
+			const recordBytes = adoptionBytes.get("codex")!;
+			const record = JSON.parse(recordBytes.toString("utf8"));
 			const activeProfiles = plan.profiles.filter((profile: any) => profile.imageDigest === record.candidate.imageDigest &&
 				profile.resourceProfileRef === plan.capacity.resourceProfileRef && profile.resourceConfigurationHash === plan.resourceConfigurationHash);
 			assert.equal(activeProfiles.length, 1, "RUNTIME_INPUT_TRIAL_CAPACITY_INVALID");
 			const expected = { record, profile: activeProfiles[0], profiles: plan.profiles,
+				...(recoveryReadback && { recordSha256: hash(recordBytes) }),
 				retainedPairs: plan.retained.map(({ templateId, imageDigest }) => ({ templateId, imageDigest })),
 				bindingOnly, acsRepository: plan.acsRepository, acsPlacement: plan.acs, externalServiceTrial: files.externalServiceTrial === true };
 			const probe = await readFile(new URL("./trial-consumer-readback.mjs", import.meta.url), "utf8");
@@ -1007,7 +1033,21 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 			consumer.observed = current;
 		}
 	}
-	const successors = successor ? secrets.map((secret) => ({
+	if (recoveryReadback) {
+		progress.phase = "verification";
+		assert(secrets.every(secret => !secret.changed), "RUNTIME_INPUT_SECRET_READBACK_FAILED");
+		assertPublishedSecrets();
+		for (const consumer of consumers) {
+			const revision = consumer.current.spec.template.metadata?.annotations?.[revisionAnnotation];
+			assert(consumerRolledOut(consumer.current, revision, consumer.replicas), "RUNTIME_INPUT_CONSUMER_ROLLOUT_FAILED");
+			await verifyCodexConsumer(consumer, consumer.current, false);
+			const observed = read("deployment", consumer.name);
+			assert(observed.metadata.uid === consumer.current.metadata.uid &&
+				observed.metadata.resourceVersion === consumer.current.metadata.resourceVersion, "RUNTIME_INPUT_CONSUMER_VERSION_DRIFT");
+		}
+		await stillFresh();
+	}
+	const successors = successor && !recoveryReadback ? secrets.map((secret) => ({
 		name: secret.current.metadata.name as string, uid: secret.current.metadata.uid as string, resourceVersion: secret.current.metadata.resourceVersion as string,
 		components: consumers.filter((c) => c.secretName === secret.current.metadata.name).map((c) => c.component),
 		changedKeys: Object.keys(secret.desired.data).filter((key) => secret.current.data[key] !== secret.desired.data[key]).sort(),
@@ -1015,7 +1055,7 @@ async function publishRuntimeInputsWithProgress(files: Files, rendered: string, 
 		data: secret.desired.data as Record<string, string>,
 	})) : undefined;
 	if (successors) assert(successors.every((s) => Object.keys(secrets.find((x) => x.current.metadata.name === s.name)!.current.data).sort().join() === Object.keys(s.data).sort().join()), "RUNTIME_INPUT_SECRET_DRIFT");
-	return { schemaVersion: 1, kind: "ack-runtime-inputs", status: "passed", mode: apply ? "applied-and-read-back" : successor ? "successor-plan" : "read-only-plan", sourceSha,
+	return { schemaVersion: 1, kind: "ack-runtime-inputs", status: "passed", mode: apply ? "applied-and-read-back" : recoveryReadback ? "successor-readback" : successor ? "successor-plan" : "read-only-plan", sourceSha,
 		...(successors ? { successor: { schemaVersion: 1, kind: "ack-runtime-input-successors", sourceSha, clusterUid, namespace, namespaceUid: ns.metadata.uid as string, installationId, secrets: successors } } : {}),
 		secretCount: secrets.length, changedSecretCount: secrets.filter((s) => s.changed).length,
 		consumers: consumers.map((c) => ({ component: c.component, desiredReplicas: c.replicas, declaredReplicas: c.observed.spec?.replicas ?? 1, updatedReplicas: c.observed.status?.updatedReplicas ?? null, availableReplicas: c.observed.status?.availableReplicas ?? null, readyReplicas: c.observed.status?.readyReplicas ?? null })),
@@ -1052,7 +1092,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const recovery = files.recoveryOperation !== undefined || publicationFile !== undefined;
 		if (recovery || mode.startsWith("catalog-"))
 			assert(codexTrial && namespace === "ack-community-m1-4405" && files.recoveryOperation && publicationFile &&
-				mode !== "successor-plan", "RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID");
+				mode.startsWith("catalog-"), "RUNTIME_INPUT_RECOVERY_CANDIDATE_INVALID");
 		const catalog = (phase: "check" | "activate" | "status") => runRecoveryCatalogPhase({
 			phase, run, manifest, candidateSource: source,
 			operation: files.recoveryOperation!, publicationFile: publicationFile!,
@@ -1067,7 +1107,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				return appliedResult = await publishRuntimeInputs(files, manifest, source, run, mode === "apply", undefined, { successor: mode === "successor-plan" });
 			};
 			if (mode === "apply") {
-				if (recovery) await catalog("check");
 				assert(process.env.ACK_LOGIN_BOOTSTRAP_FILE, "RUNTIME_INPUT_LOGIN_REQUIRED");
 				await publishRuntimeInputs(files, manifest, source, run, false);
 			}
@@ -1092,15 +1131,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 					assert(actual?.sourceSha === source && actual.configurationHash === sessionSandboxReserveDigestV1(expected) && actual.configuration?.revision === expected.revision && actual.configuration?.enabled === expected.enabled, "RUNTIME_INPUT_RESERVE_CONSUMER_MISMATCH");
 				}
 				reserveConsumersVerified = true;
-			}
-			if (mode === "apply" && recovery) {
-				try {
-					result = { ...result, catalog: await catalog("activate") };
-				} catch {
-					throw new RuntimeInputPublicationError(new Error("RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED"), {
-						phase: "verification", mutationStatus: "applied",
-					});
-				}
 			}
 			process.stdout.write(`${JSON.stringify({ ...result, reserveConsumersVerified })}\n`);
 		}

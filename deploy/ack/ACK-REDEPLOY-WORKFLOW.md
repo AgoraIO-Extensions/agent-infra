@@ -1290,7 +1290,7 @@ Driver duration 与 PostgreSQL、Worker、浏览器时钟分别记录；缺少�
 
 ### 原 SIG Core 隔离安装维护
 
-发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。三个命令共用
+发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。各命令共用
 `maintain-ack-4405` 队列，固定 ACK namespace `ack-community-m1-4405` 和 Helm release
 `ack4519-d215`。本入口绑定原 namespace UID、`kube-system` UID 和 namespace 的
 `agent-infra.agora.io/bootstrap-id`，可用 `status` 读取脱敏回执。
@@ -1387,28 +1387,36 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 `46897568586/1`。App 与原活动 Codex 继续沿 `maintenance.json` 独立核对。
 具名回执先登记本次测量操作；已有登记时应沿原操作核实，不能重新发起测量。
 
-采用沿原安装受保护发布窗口执行。对候选取得原目录发布运维身份的批准和 prepared 记录后，
-提供 `ACK_4405_CANDIDATE_OPERATION`（资格 workflow 的 `run/attempt`）及
-`ACK_4405_RECOVERY_CATALOG_FILE`（原私有发布供给内的 JSON）。后者固定 `schemaVersion: 1`、
-`operation`、`installationId`、`namespaceUid`、`sourceCommit`、`targetImageDigest`、
-`publicationId`、`catalogRevision` 和有前序时的 `previousPublicationId`。
-`executorSource` 固定在受保护 main 合入的执行器完整 SHA。发布进程同时用
-`ACK_4405_EXECUTOR_SOURCE` 指定该 SHA，开发入口核对干净 checkout 和已 fetch 的
-`origin/main` 包含该提交。用于部署前网络过渡核对的 `app` 含原 App 正式发布的
-`source`、`run`、`attempt`。
+在原安装的 [r30 首次装配](./ISOLATED-PUBLICATION-ASSEMBLY.md)完成后，原管理员为同一候选
+创建 prepared 记录。发布者通过原私有供给在 `ack4405-maintenance` 加入具名
+`codex-recovery-adoption.json`。该文件包含 `schemaVersion: 1`、`executorSource`（运行受保护
+main 的完整 SHA）、`candidateOperation`（资格 workflow 的 `run/attempt`）、具名
+`publicationId`、原 C1 的 `pvc.name` 和 `pvc.uid`，以及从原 Worker 策略读取的 `capacity`。
+容量对象使用 `schemaVersion: 1`、`resourceProfileRef`、`resources`，按实际策略提供
+`storageSize`、`storageClassName`、`workspaceSnapshotEgress` 和
+`sessionRuntimePlacement`。App、RuntimeHost 和活动 Codex 继续核对 `maintenance.json`。
+发布者确认原 C1 停止，原 PVC 绑定仍一致，开窗期间协调其他原目标写入者。
 
-1. 通过当前已评审代码执行原安装的 `deploy --codex-trial`，沿原私有 Helm 值渲染目标。
-   `ACK_SOURCE_SHA`、App 与 RuntimeHost 清单仍绑定原 App 发布，模板清单及已核实的试验
-   目标文件绑定候选源码。切换前现有网络门禁查验已成功交付的回执、原活动 Worker、
-   目标 Codex 绑定和 prepared 记录。当前 API 与 Worker 配置对应原活动模板，目标配置
-   对应候选模板并保持其他模板绑定。先前修复的 RuntimeHost digest 继续按原供给写入目标。
-2. 用当前已评审代码运行 `runtime-inputs.ts apply` 并保留 `--codex-trial`。
-   此阶段的 `ACK_SOURCE_SHA` 对应候选；使用原安装批准的启动、登录、容量及模板期望输入。
-   模板期望保留原格式，采用器从具名回执读取候选、模型预检和容量原始字节。容量回执按内容
-   摘要持久写入现有容量输入所在的私有目录，供清理测量临时目录后的进程重新核验。
-   原 Secret 版本检查和 API/Worker 实际回读通过后，沿同一 prepared 记录激活目录。
-3. 中断或激活结果不明时用同一输入运行 `runtime-inputs.ts catalog-status`，只核对原发布
-   状态。停止态原会话须从原授权入口恢复，后续业务验收继续核对原分配和原 PVC。
+1. 在受保护 main 派发 `maintain-ack-4405.yml` 的 `adopt-codex-recovery`。执行器确认
+   r30 仍为部署基线，r31 明确缺失，原 API/Worker 挂载的不可变配置与 Helm 清单一致。
+   从具名候选回执读取原字节，`runtime-inputs` 在本次私有目录内冻结 schema v2 采用记录和
+   容量配置。该步骤不执行新绑定的 Worker getter，也不改变现有挂载。
+2. 将两份相同的采用记录和候选容量一起带入候选的 Helm 值，再渲染 r31 的实际 Chart。
+   发布器核对只变更两份不可变配置、两个消费者和相应 Codex 绑定，复核原 prepared
+   记录、回执新鲜度和原挂载的 UID、resourceVersion。通过候选 Secret 的 CAS 登记本次
+   采用尝试并回读登记和原字节，然后重查 prepared 与 r30/r31，执行同名 release 的 Helm
+   后继升级。Helm 仅通过原队列执行，保持迁移和其他 hooks 关闭并保留 release 历史。
+3. r31 回读应匹配同一计划。逐个 Ready API/Worker Pod 运行原消费者回读，核对实际生效的
+   模板绑定、原始采用记录及容量。所有回读通过且原 PVC UID 一致后，沿同一 prepared
+   记录激活目录。已停止的原 C1 不创建会话或发送消息，后续业务验收走原授权入口。
+4. 写入后响应不明时，派发同一 workflow 的 `codex-recovery-status` 查询持久登记、r31 和
+   同一个目录记录。已有采用登记会拒绝新的 `adopt-codex-recovery`。以实际状态安排恢复，
+   保留原 Helm 历史和 PVC，不重发候选测量。
+
+采用窗口内给原维护身份补齐原 namespace 的 Helm 后继升级权限、具名 C1 PVC 只读权限，
+以及 API/Worker Ready Pod 读回与具名发布通道所需的 `pods/exec`。复用首次装配的
+Helm 权限约束和保留历史规则。具名候选回执继续使用下节的 `get`、`patch`，用于按原版本
+登记采用尝试。窗口结束撤回新增的短时写入权限。
 
 #### 候选回执交付合同
 

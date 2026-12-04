@@ -455,6 +455,7 @@ deploy() {
 		configuration_source_preflight "$rendered_manifest"
 	fi
 	ack_release_preflight "$rendered_manifest" "$trial_scope" "${upgrade_values[@]}"
+	[[ -z "${ACK_4405_CANDIDATE_OPERATION:-}" ]] || die "use the protected adopt-codex-recovery command for this transition"
 	export KUBECONFIG="$ACK_KUBECONFIG"
 	node "$repo_root/deploy/ack/api-rollout-observation.ts" "$namespace" "$rendered_manifest" \
 		"$evidence_dir/api-rollout-deploy.json" "$timeout" -- \

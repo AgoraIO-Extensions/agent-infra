@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import {
 	mkdir,
 	mkdtemp,
@@ -16,18 +16,28 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { parseAllDocuments } from "yaml";
 import { prepareBootstrapInputs } from "../deploy/ack/bootstrap-inputs.ts";
 import { bootstrapLogin } from "../deploy/ack/bootstrap-login.ts";
+import { configurationMount } from "../deploy/ack/configuration-source-preflight.ts";
+import {
+	originalCodexRecoveryStatus,
+	recoverOriginalCodex,
+} from "../deploy/ack/isolated-recovery-adoption.ts";
 import {
 	candidateReceiptName,
+	recoveryAdoptionAttemptKey,
 	recoveryPublication,
 } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { publishRuntimeInputs } from "../deploy/ack/runtime-inputs.ts";
 import { prepareReserveInput } from "../deploy/ack/session-reserve-inputs.ts";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 import { checkWorkloadCapacity } from "../deploy/ack/workload-capacity.ts";
-import { standardTemplateReadinessV1 } from "../packages/model-catalog/dist/index.mjs";
+import {
+	adoptTemplateValidationV2,
+	standardTemplateReadinessV1,
+} from "../packages/model-catalog/dist/index.mjs";
 import {
 	sessionSandboxResourceCostsV1,
 	workloadResourceConfigurationHashV1,
@@ -4836,7 +4846,7 @@ test("4405 publication adopts only measured Codex SDK evidence for the operator 
 	assert.equal(record.candidate.imageDigest, entry.imageDigest);
 });
 
-test("4405 recovery adoption retains private capacity evidence after the producer scratch is removed", async (t) => {
+async function recoveryFixture(t) {
 	const namespace = "ack-community-m1-4405";
 	const source = recoveryPublication.source;
 	const f = await fixture(t, 1, true, namespace, source);
@@ -4914,6 +4924,11 @@ test("4405 recovery adoption retains private capacity evidence after the produce
 			"receipt.json": Buffer.from(JSON.stringify(envelope)).toString("base64"),
 		},
 	});
+	return { f, namespace, source, trusted, entry, activeImage, sourceBytes };
+}
+
+test("4405 recovery adoption retains private capacity evidence after the producer scratch is removed", async (t) => {
+	const { f, source, entry, sourceBytes } = await recoveryFixture(t);
 	const images = await f.save(
 		join(dirname(f.files.templates), "recovery-images.json"),
 		{
@@ -5003,6 +5018,538 @@ test("4405 recovery adoption retains private capacity evidence after the produce
 	);
 	assert.equal(observedDigest, entry.imageDigest);
 });
+
+for (const outcome of [
+	"adopted-empty",
+	"adopted-old",
+	"receipt-drift",
+	"stale-mount",
+]) {
+	test(`4405 first adoption uses the assembled Chart and real readiness getter: ${outcome}`, async (t) => {
+		const { f, namespace, trusted, entry, activeImage, sourceBytes } =
+			await recoveryFixture(t);
+		const directory = await mkdtemp(join(tmpdir(), "ack-4405-first-adoption-"));
+		t.after(() => rm(directory, { recursive: true, force: true }));
+		const repositoryRoot = join(import.meta.dirname, "..");
+		const chart = join(repositoryRoot, "deploy/ack/chart");
+		const release = "ack4519-d215";
+		const publicationId = "prepared-codex-recovery";
+		const validationKey = "template-validation-codex.json";
+		const capacityKey = "execution-capacity-profiles.json";
+		const b64 = (value) => Buffer.from(value).toString("base64");
+		const mounted = (manifest) =>
+			parseAllDocuments(manifest)
+				.map((item) => {
+					assert.deepEqual(item.errors, []);
+					return item.toJSON();
+				})
+				.filter(Boolean);
+		const helm = (values) =>
+			execFileSync(
+				"helm",
+				[
+					"template",
+					release,
+					chart,
+					"--namespace",
+					namespace,
+					"--kube-version",
+					"1.36.1",
+					"-f",
+					"-",
+				],
+				{
+					encoding: "utf8",
+					input: JSON.stringify(values),
+					stdio: ["pipe", "pipe", "pipe"],
+				},
+			);
+		const previousDigest = activeImage.split("@")[1];
+		const previousSource = "a".repeat(40);
+		const previousContext = { ...trusted, sourceCommit: previousSource };
+		const previousRecord =
+			outcome === "adopted-old"
+				? adoptTemplateValidationV2({
+						candidate: {
+							...JSON.parse(sourceBytes[0]),
+							sourceCommit: previousSource,
+							imageDigest: previousDigest,
+							configurationRevision: "original-catalog",
+						},
+						context: previousContext,
+						adoptedAt: Date.now(),
+						candidateFileSha256: "e".repeat(64),
+						preflightFileSha256: "f".repeat(64),
+					})
+				: {};
+		const binding = {
+			templateId: "codex",
+			driver: "codex",
+			protocol: "openai-responses-v1",
+			transport: "paseo-sdk-pod",
+			imageDigest: previousDigest,
+			imageRepository: codexRepository,
+		};
+		const literal = (name, value) => `const ${name}=${JSON.stringify(value)};`;
+		const preface = `import {readFileSync} from "node:fs";
+const json=name=>JSON.parse(readFileSync(new URL(name,import.meta.url),"utf8"));
+const publishedTemplates=Object.freeze([${JSON.stringify(binding)}]);
+`;
+		const apiModule = `${preface}${literal("sourceSha", previousSource)}
+const codex=publishedTemplates[0];
+const validationContext=Object.freeze({sourceCommit:sourceSha,clusterUid:${JSON.stringify(trusted.clusterUid)},namespace:${JSON.stringify(namespace)},namespaceUid:${JSON.stringify(trusted.namespaceUid)},installationId:${JSON.stringify(trusted.installationId)}});
+export const apiInput=Object.freeze({templates:[{templateId:codex.templateId,imageDigest:codex.imageDigest,
+imageReference:codex.imageRepository+"@"+codex.imageDigest,modelBinding:codex,configurationRevision:"original-catalog",
+validationContext,loadValidation:async()=>json("${validationKey}")}]});
+`;
+		const policy = {
+			namespace,
+			resourceProfileRef: f.capacity.resourceProfileRef,
+			resources,
+		};
+		const workerModule = `${preface}
+import {createRequire} from "node:module";
+import {join} from "node:path";
+const require=createRequire(import.meta.url);
+const packageFile=name=>join(process.env.AGENT_INFRA_WORKER_PACKAGE_ROOT ?? "/app/node_modules/@agent-infra",name,"dist/index.mjs");
+const models=()=>require(packageFile("model-catalog"));
+function codexBinding() {
+  const record=json("${validationKey}");
+  if (!Object.keys(record).length) return [];
+  const context=${JSON.stringify(previousContext)};
+  const binding=publishedTemplates[0];
+  if (models().standardTemplateReadinessV1({templateId:binding.templateId,imageDigest:binding.imageDigest,binding,configurationRevision:"original-catalog",validationContext:context,validation:record,now:Date.now()}).state!=="ready") throw Error("WORKER_TEMPLATE_UNREADY");
+  return [binding];
+}
+export const workloadInput={
+  policy:${JSON.stringify(policy)},
+  get templateModelBindings(){return codexBinding();},
+  get executionCapacityProfiles(){return json("${capacityKey}").profiles;},
+};
+`;
+		const values = {
+			publicOrigin: "https://localhost:18451",
+			workloadNamespace: namespace,
+			ingress: { enabled: false },
+			replicas: { api: 2 },
+			images: {
+				api: `registry.example/platform-api@sha256:${"a".repeat(64)}`,
+				worker: `registry.example/platform-worker@sha256:${"b".repeat(64)}`,
+			},
+			sigCorePilot: "new",
+			sigCoreSdkTrialImage: activeImage,
+			agentWorkloadScheduling: { enabled: true },
+			sessionRuntimeScheduling: { enabled: true },
+			isolatedPublicationAdminId: publicationId,
+			automaticTemplatePublication: {
+				enabled: true,
+				publicationIds: {},
+				origin: `https://agent-infra-template-publication.${namespace}.svc`,
+				secretRef: {
+					name: "ack4405-publication-authority",
+					key: "publications.json",
+				},
+				clusterTLS: {
+					serverSecretName: "ack4405-publication-tls",
+					caConfigMapName: "ack4405-publication-ca",
+				},
+			},
+			configuration: {
+				enabled: true,
+				api: {
+					"configuration.mjs": b64(apiModule),
+					[validationKey]: b64(JSON.stringify(previousRecord)),
+				},
+				worker: {
+					"configuration.mjs": b64(workerModule),
+					[validationKey]: b64(JSON.stringify(previousRecord)),
+					[capacityKey]: b64(
+						JSON.stringify({
+							schemaVersion: 1,
+							sourceSha: previousSource,
+							profiles: [],
+						}),
+					),
+				},
+			},
+		};
+		const previous = {
+			record: {
+				version: 30,
+				info: { status: "deployed" },
+				config: values,
+				manifest: helm(values),
+			},
+		};
+		const premature = structuredClone(values);
+		premature.automaticTemplatePublication.publicationIds = {
+			codex: publicationId,
+		};
+		premature.configuration.worker["template-publication.mjs"] = b64(
+			await readFile(join(chart, "files/template-publication.mjs")),
+		);
+		premature.sigCoreSdkTrialImage = `${codexRepository}@${entry.imageDigest}`;
+		if (outcome === "adopted-old") {
+			const prematureWorker = mounted(helm(premature)).find(
+				(item) =>
+					item.kind === "Secret" &&
+					item.metadata.labels["app.kubernetes.io/component"] ===
+						"platform-worker",
+			);
+			const renderedConfig = Buffer.from(
+				prematureWorker.data["configuration.mjs"],
+				"base64",
+			).toString("utf8");
+			assert(
+				renderedConfig.includes(`"targetImageDigest":"${previousDigest}"`),
+			);
+		} else {
+			assert.throws(
+				() => helm(premature),
+				/does not match the adopted catalog/u,
+			);
+		}
+		const originalPvc = {
+			metadata: { name: "c1-original", uid: "original-pvc" },
+			status: { phase: "Bound" },
+		};
+		f.cluster.set("pvc/c1-original", originalPvc);
+		const helmAnnotations = {
+			"meta.helm.sh/release-name": release,
+			"meta.helm.sh/release-namespace": namespace,
+		};
+		const applyManifest = (manifest, version) => {
+			for (const resource of mounted(manifest).filter(
+				(item) => item.kind === "Secret" || item.kind === "Deployment",
+			)) {
+				resource.metadata = {
+					...resource.metadata,
+					namespace,
+					uid: `${resource.metadata.name}-uid`,
+					resourceVersion: String(version),
+					generation: version,
+					annotations: { ...resource.metadata.annotations, ...helmAnnotations },
+				};
+				if (resource.kind === "Deployment")
+					resource.status = {
+						observedGeneration: version,
+						replicas: resource.spec.replicas,
+						updatedReplicas: resource.spec.replicas,
+						availableReplicas: resource.spec.replicas,
+						readyReplicas: resource.spec.replicas,
+					};
+				f.cluster.set(
+					`${resource.kind.toLowerCase()}/${resource.metadata.name}`,
+					resource,
+				);
+			}
+		};
+		applyManifest(previous.record.manifest, 30);
+
+		const get = (kind, name) => {
+			const resource = f.cluster.get(`${kind}/${name}`);
+			assert(resource, `fixture missing ${kind}/${name}`);
+			return structuredClone(resource);
+		};
+		const pods = new Map();
+		const order = [];
+		const publications = [];
+		const expose = (component, dir, stale = false) => {
+			const deployment = get("deployment", `agent-infra-${component}`);
+			const config = get(
+				"secret",
+				configurationMount(deployment.spec.template.spec, component).name,
+			);
+			mkdirSync(dir, { recursive: true });
+			symlinkSync(
+				join(repositoryRoot, "apps/platform-worker/node_modules"),
+				join(dir, "node_modules"),
+				"dir",
+			);
+			for (const [key, encoded] of Object.entries(config.data))
+				writeFileSync(
+					join(dir, key),
+					stale && key === validationKey
+						? "{}"
+						: Buffer.from(encoded, "base64"),
+				);
+		};
+		const nodeEnv = (dir) => ({
+			...process.env,
+			AGENT_INFRA_WORKER_PACKAGE_ROOT: join(repositoryRoot, "packages"),
+			AGENT_INFRA_CACHE_PLAN_COLLECTOR: "true",
+			PLATFORM_WORKER_NAMESPACE: namespace,
+			PLATFORM_API_CONFIGURATION_MODULE: pathToFileURL(
+				join(dir, "configuration.mjs"),
+			).href,
+			PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(
+				join(dir, "deployment.mjs"),
+			).href,
+			AGENT_INFRA_SIG_CORE_SDK_TRIAL_IMAGE: `${codexRepository}@${entry.imageDigest}`,
+		});
+		const baselineDir = join(directory, "baseline-pod");
+		expose("worker", baselineDir);
+		assert.equal(
+			execFileSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					"console.log((await import(process.env.PLATFORM_API_CONFIGURATION_MODULE)).workloadInput.templateModelBindings.length)",
+				],
+				{
+					cwd: join(repositoryRoot, "apps/platform-worker"),
+					env: nodeEnv(baselineDir),
+					encoding: "utf8",
+				},
+			).trim(),
+			outcome === "adopted-old" ? "1" : "0",
+		);
+		const kubectl = (args, input) => {
+			if (args.includes("exec")) {
+				const component = args.at(-2);
+				const expected = JSON.parse(args.at(-1));
+				if (["check", "activate", "status"].includes(component)) {
+					const item = expected[0];
+					assert.equal(item.publicationId, publicationId);
+					assert.equal(item.imageDigest, entry.imageDigest);
+					assert.equal(item.catalogRevision, entry.configurationRevision);
+					publications.push(item);
+					order.push(component);
+					return JSON.stringify([
+						{
+							...item,
+							status:
+								component === "activate" || order.includes("activate")
+									? "active"
+									: "prepared",
+						},
+					]);
+				}
+				const dir = join(directory, args[args.indexOf("exec") + 2]);
+				expose(
+					component,
+					dir,
+					outcome === "stale-mount" && component === "worker",
+				);
+				expected.recordFile = join(dir, validationKey);
+				const output = execFileSync(
+					process.execPath,
+					["--input-type=module", "-", component, JSON.stringify(expected)],
+					{
+						input,
+						encoding: "utf8",
+						cwd: join(repositoryRoot, "apps/platform-worker"),
+						env: nodeEnv(dir),
+						stdio: ["pipe", "pipe", "pipe"],
+					},
+				);
+				order.push(component);
+				return output;
+			}
+			const at = args.indexOf("get");
+			assert(at >= 0);
+			const [kind, name] = args.slice(at + 1);
+			if (kind === "pods") {
+				const component = args.some((arg) =>
+					arg.includes("component=platform-api"),
+				)
+					? "api"
+					: "worker";
+				const deployment = get("deployment", `agent-infra-${component}`);
+				const spec = deployment.spec.template.spec;
+				const image = spec.containers.find(
+					(item) => item.name === `platform-${component}`,
+				).image;
+				const items = Array.from(
+					{ length: deployment.spec.replicas ?? 1 },
+					(_, index) => {
+						const podName = `pod-${component}-${index}`;
+						const pod = {
+							metadata: {
+								name: podName,
+								namespace,
+								uid: podName,
+								ownerReferences: [
+									{
+										kind: "ReplicaSet",
+										controller: true,
+										name: component,
+										uid: component,
+									},
+								],
+							},
+							spec,
+							status: {
+								containerStatuses: [
+									{
+										name: `platform-${component}`,
+										ready: true,
+										imageID: image,
+									},
+								],
+							},
+						};
+						pods.set(podName, pod);
+						return pod;
+					},
+				);
+				return JSON.stringify({ items });
+			}
+			if (kind === "replicaset")
+				return JSON.stringify({
+					metadata: {
+						uid: name,
+						ownerReferences: [
+							{
+								kind: "Deployment",
+								controller: true,
+								uid: get("deployment", `agent-infra-${name}`).metadata.uid,
+							},
+						],
+					},
+				});
+			if (kind === "pod") return JSON.stringify(pods.get(name));
+			return JSON.stringify(get(kind, name));
+		};
+		let successor;
+		const request = {
+			schemaVersion: 1,
+			executorSource: "b".repeat(40),
+			candidateOperation: "987/1",
+			publicationId,
+			capacity: {
+				schemaVersion: 1,
+				resourceProfileRef: f.capacity.resourceProfileRef,
+				resources,
+			},
+			pvc: { name: "c1-original", uid: "original-pvc" },
+		};
+		const adoption = {
+			request,
+			directory,
+			target: trusted,
+			imageDigest: entry.imageDigest,
+			activeImage,
+			previous,
+			get,
+			kubectl,
+			verifyTransition: (_manifest, image) =>
+				assert.equal(image, `${codexRepository}@${entry.imageDigest}`),
+			beforeWrite() {
+				if (outcome === "receipt-drift")
+					f.cluster.get(
+						`secret/${candidateReceiptName}`,
+					).metadata.resourceVersion = "new-version";
+				assert.equal(successor, undefined);
+			},
+			claim(current, bytes) {
+				const slot = f.cluster.get(`secret/${candidateReceiptName}`);
+				assert.equal(
+					current.metadata.resourceVersion,
+					slot.metadata.resourceVersion,
+				);
+				slot.data[recoveryAdoptionAttemptKey] = bytes;
+				slot.metadata.resourceVersion = "claimed";
+				order.push("claim");
+			},
+			helm(dry, encoded) {
+				const config = JSON.parse(encoded);
+				const rendered = {
+					name: release,
+					namespace,
+					version: 31,
+					info: { status: "deployed" },
+					config,
+					manifest: helm(config),
+				};
+				const mountedAdoptions = mounted(rendered.manifest).filter(
+					(item) => item.kind === "Secret" && item.data?.[validationKey],
+				);
+				assert.equal(mountedAdoptions.length, 2);
+				assert.equal(
+					mountedAdoptions[0].data[validationKey],
+					mountedAdoptions[1].data[validationKey],
+				);
+				assert.equal(
+					JSON.parse(
+						Buffer.from(mountedAdoptions[0].data[validationKey], "base64"),
+					).schemaVersion,
+					2,
+				);
+				if (!dry) {
+					order.push("helm");
+					successor = { record: rendered };
+					applyManifest(rendered.manifest, 31);
+				}
+				return rendered;
+			},
+			readRelease: (revision) => {
+				assert.equal(revision, 31);
+				return successor;
+			},
+			afterWrite: () => {},
+		};
+		const result = recoverOriginalCodex(adoption);
+		if (outcome.startsWith("adopted")) {
+			const receipt = await result;
+			assert.equal(receipt.status, "active");
+			assert.equal(receipt.observedRevision, 31);
+			assert.deepEqual(order, [
+				"check",
+				"claim",
+				"check",
+				"helm",
+				"api",
+				"api",
+				"worker",
+				"activate",
+			]);
+			assert.deepEqual(publications, [
+				publications[0],
+				publications[0],
+				publications[0],
+			]);
+		} else {
+			await assert.rejects(
+				result,
+				outcome === "receipt-drift"
+					? /Expected values to be strictly deep-equal/
+					: /RUNTIME_INPUT_TRIAL_CONSUMER_INVALID/,
+			);
+			assert.deepEqual(
+				order,
+				outcome === "receipt-drift"
+					? ["check"]
+					: ["check", "claim", "check", "helm", "api", "api"],
+			);
+		}
+		if (successor)
+			await assert.rejects(
+				recoverOriginalCodex(adoption),
+				/ACK_4405_ADOPTION_ALREADY_ATTEMPTED/u,
+			);
+		const status = await originalCodexRecoveryStatus({
+			request,
+			target: trusted,
+			directory,
+			successorState: successor ? "present" : "not-found",
+			installed: successor,
+			get,
+			kubectl,
+		});
+		assert.equal(
+			status.status,
+			outcome.startsWith("adopted")
+				? "active"
+				: successor
+					? "prepared"
+					: "not-attempted",
+		);
+		assert.deepEqual(get("pvc", "c1-original"), originalPvc);
+		assert.deepEqual(f.mutations, []);
+	});
+}
 
 test("product publication binds the Codex SDK receipt to the rendered and live ACS placement", async (t) => {
 	const namespace = "ack-community-m1-4405";
