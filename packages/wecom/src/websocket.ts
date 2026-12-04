@@ -342,6 +342,18 @@ export function createWecomWebSocketV1(options: {
 			!streams.get(ws.requestId)?.acknowledgementUnknown
 		);
 	}
+	function matchesOriginalStream(
+		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
+		scope: WecomScopeV1,
+	): boolean {
+		const stream = streams.get(ws.requestId);
+		return (
+			!stream ||
+			(stream.ws.connectionId === ws.connectionId &&
+				stream.ws.streamId === ws.streamId &&
+				wecomScopeKeyV1(stream.scope) === wecomScopeKeyV1(scope))
+		);
+	}
 	function enqueueFrame(
 		route: WecomReplyRouteV1,
 		ws: NonNullable<WecomReplyRouteV1["websocket"]>,
@@ -352,6 +364,7 @@ export function createWecomWebSocketV1(options: {
 		for (const [id, entry] of streams)
 			if (entry.expiresAt <= now().getTime() && !entry.running)
 				streams.delete(id);
+		if (!matchesOriginalStream(ws, route.scope)) return false;
 		let stream = streams.get(ws.requestId);
 		if (!stream) {
 			// Never discard a live route's frame budget or ambiguous ACK fence.
@@ -529,14 +542,10 @@ export function createWecomWebSocketV1(options: {
 	) {
 		const route = await options.revealReply(input.replyHandle);
 		const ws = route.websocket;
-		const stream = ws && streams.get(ws.requestId);
 		if (
 			!authenticated ||
 			closed ||
 			!ws ||
-			(stream &&
-				(stream.ws.streamId !== ws.streamId ||
-					wecomScopeKeyV1(stream.scope) !== wecomScopeKeyV1(route.scope))) ||
 			(!active && ws.connectionId !== connectionId) ||
 			!text(ws.requestId) ||
 			!text(ws.streamId) ||
@@ -853,7 +862,12 @@ export function createWecomWebSocketV1(options: {
 		} catch {
 			return "failed";
 		}
-		if (!authenticated || ws.connectionId !== connectionId || closed)
+		if (
+			!authenticated ||
+			ws.connectionId !== connectionId ||
+			closed ||
+			!matchesOriginalStream(ws, route.scope)
+		)
 			return "failed";
 		if (replied.has(ws.requestId)) return "failed";
 		if (Date.parse(route.expiresAt) <= now().getTime())

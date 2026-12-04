@@ -777,27 +777,23 @@ it("keeps the original reply when two messages carry the same request ID", async
 	const s = await admitted();
 	const frames = provider(s.socket);
 	const first = { scope: s.message, replyHandle: s.message.replyHandle };
-	expect(
-		await s.adapter.sender.update({
-			...first,
-			text: "<think></think>",
-			prepare: async () => true,
-		}),
-	).toBe("queued");
-	await expect.poll(() => frames.length).toBe(1);
-
 	s.push({ msgid: "distinct-message", chatid: "other-peer" }, "request-1");
 	await expect.poll(() => s.messages.length).toBe(2);
 	const other = s.messages[1];
 	if (!other) throw new Error("Missing second message");
-	expect(
-		await s.adapter.sender.update({
-			scope: other,
-			replyHandle: other.replyHandle,
-			text: "other answer",
-			prepare: async () => true,
-		}),
-	).toBe("failed");
+	const prepare = async () => true;
+	await expect(
+		Promise.all([
+			s.adapter.sender.update({ ...first, text: "<think></think>", prepare }),
+			s.adapter.sender.update({
+				scope: other,
+				replyHandle: other.replyHandle,
+				text: "other answer",
+				prepare,
+			}),
+		]),
+	).resolves.toEqual(["queued", "failed"]);
+	await expect.poll(() => frames.length).toBe(1);
 	expect(
 		await s.adapter.sender.send({
 			scope: other,
