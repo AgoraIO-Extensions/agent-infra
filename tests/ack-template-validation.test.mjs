@@ -7,11 +7,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+	assertTemplateCapacityReceipt,
 	readSingleAgentTemplateValidationInput,
 	readTemplateValidationAdoptionInputs,
 	templatePreflightValidationReceipt,
 	validateTemplateValidationExpectations,
 } from "../deploy/ack/template-validation.mjs";
+
+import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const sourceSha = "a".repeat(40);
 const imageDigest = `sha256:${"b".repeat(64)}`;
@@ -101,6 +104,113 @@ async function fixture({ expired = false, drift = false } = {}) {
 		},
 	};
 }
+
+test("current Codex SDK preflight receipts bind the deployment PVC configuration", () => {
+	const binding = {
+		templateId: "codex",
+		imageDigest,
+		transport: "paseo-sdk-pod",
+	};
+	const basePolicy = {
+		resourceProfileRef: "fixture",
+		storageSize: "20Gi",
+		storageClassName: "fixture-storage",
+		resources: {
+			requests: { cpu: "100m", memory: "128Mi", "ephemeral-storage": "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+	};
+	const half = {
+		requests: { cpu: "50m", memory: "64Mi", "ephemeral-storage": "512Mi" },
+		limits: { cpu: "500m", memory: "1Gi" },
+	};
+	const preflight = {
+		transport: binding.transport,
+		modelOperationCount: 1,
+		validatedAt: 2000,
+	};
+	for (const [compute, computeInstanceId] of [
+		["acs", "acs-test1"],
+		["eci", "eci-test1"],
+	]) {
+		const policy = {
+			...basePolicy,
+			...(compute === "acs" && {
+				sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+			}),
+		};
+		const measured = {
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			sessionRuntimePlacement: policy.sessionRuntimePlacement,
+			scope: "ack-runtime-capacity",
+			sourceCommit: sourceSha,
+			imageDigest,
+			transport: binding.transport,
+			storageSize: policy.storageSize,
+			storageClassName: policy.storageClassName,
+			completedAt: preflight.validatedAt,
+			modelOperationCount: 1,
+			observedResources: policy.resources,
+			observedContainerResources: [
+				{ name: "runtime", resources: half },
+				{ name: "pi-paseo", resources: half },
+			],
+			terminalStatus: "completed",
+			replyMatched: true,
+			computeInstanceId,
+		};
+		const verify = (receipt) =>
+			assertTemplateCapacityReceipt(
+				receipt,
+				preflight,
+				binding,
+				sourceSha,
+				compute,
+				policy,
+			);
+		assert.doesNotThrow(() => verify(measured));
+		assert.throws(
+			() =>
+				verify({
+					...measured,
+					observedResources: {
+						...policy.resources,
+						requests: {
+							...policy.resources.requests,
+							"ephemeral-storage": "2Gi",
+						},
+					},
+				}),
+			/CAPACITY_MEASURED_RESOURCES_DRIFT/u,
+		);
+		assert.throws(
+			() =>
+				verify({
+					...measured,
+					observedContainerResources: [
+						{
+							name: "runtime",
+							resources: {
+								...half,
+								requests: { ...half.requests, "ephemeral-storage": "768Mi" },
+							},
+						},
+						...measured.observedContainerResources.slice(1),
+					],
+				}),
+			/CAPACITY_PI_LAYOUT_DRIFT/u,
+		);
+
+		assert.throws(
+			() => verify({ ...measured, storageSize: "25Gi" }),
+			/CAPACITY_STORAGE_SIZE_DRIFT/u,
+		);
+		assert.throws(
+			() => verify({ ...measured, storageClassName: "wrong-storage" }),
+			/CAPACITY_STORAGE_CLASS_DRIFT/u,
+		);
+	}
+});
 
 test("single-Agent preflight checks the original source, target, model terminal and candidate window", async (t) => {
 	const { directory, expectations } = await fixture();
@@ -385,6 +495,23 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 	const manifestFile = join(directory, "rendered.yaml");
 	const expectedFile = join(directory, "expectations.json");
 	const targetFile = join(directory, "target.json");
+	const policyFile = join(directory, "capacity-policy.json");
+	const policy = {
+		sourceSha,
+		resourceProfileRef: "fixture",
+		sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+		resources: {
+			requests: { cpu: "100m", memory: "128Mi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		storageSize: "20Gi",
+		storageClassName: "fixture-storage",
+	};
+	const half = {
+		requests: { cpu: "50m", memory: "64Mi" },
+		limits: { cpu: "500m", memory: "1Gi" },
+	};
+	await writeFile(policyFile, JSON.stringify(policy), { mode: 0o600 });
 	await writeFile(manifestFile, rendered.stdout);
 	await writeFile(targetFile, JSON.stringify(validationContext), {
 		mode: 0o600,
@@ -408,6 +535,7 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 					...process.env,
 					ACK_NAMESPACE: validationContext.namespace,
 					ACK_RENDERED_MANIFEST_FILE: manifestFile,
+					ACK_WORKLOAD_CAPACITY_FILE: policyFile,
 				},
 			},
 		);
@@ -420,6 +548,15 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 		imageDigest,
 		transport: codex.transport,
 		computeInstanceId: "acs-example01",
+		resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		sessionRuntimePlacement: policy.sessionRuntimePlacement,
+		storageSize: policy.storageSize,
+		storageClassName: policy.storageClassName,
+		observedResources: policy.resources,
+		observedContainerResources: [
+			{ name: "runtime", resources: half },
+			{ name: "pi-paseo", resources: half },
+		],
 		completedAt: receipt.validatedAt,
 		modelOperationCount: receipt.modelOperationCount,
 		terminalStatus: "completed",
@@ -428,13 +565,20 @@ test("Codex SDK adoption binds its original SDK execution and rejects Native or 
 	assert.equal((await runSingle(expectations)).status, 1);
 	for (const change of [
 		{ computeInstanceId: "eci-example01" },
+		{ computeInstanceId: [capacity.computeInstanceId] },
+		{ resourceConfigurationHash: "f".repeat(64) },
+		{ resourceConfigurationHash: undefined },
+		{ sessionRuntimePlacement: undefined },
+		{ storageSize: "25Gi" },
+		{ storageClassName: "wrong-storage" },
 		{ completedAt: capacity.completedAt - 1 },
 		{ modelOperationCount: 0 },
 	]) {
 		await writeFile(capacityFile, JSON.stringify({ ...capacity, ...change }), {
 			mode: 0o600,
 		});
-		assert.equal((await runSingle(expectations)).status, 1);
+		const rejected = await runSingle(expectations);
+		assert.equal(rejected.status, 1, JSON.stringify(change));
 	}
 	await writeFile(capacityFile, JSON.stringify(capacity), { mode: 0o600 });
 	const single = await runSingle(expectations);

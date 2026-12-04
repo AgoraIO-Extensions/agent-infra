@@ -73,6 +73,13 @@ function selectedBinding(bindings) {
 			assert(codex.every(binding => allowed.has(binding.imageDigest) && binding.driver === "codex" && binding.protocol === "openai-responses-v1"));
 		}
 	}
+	if (acs && component === "worker") for (const expected of retainedPairs) {
+		const retained = bindings.filter(binding => binding.templateId === expected.templateId && binding.imageDigest === expected.imageDigest);
+		assert.equal(retained.length, 1);
+		assert.equal(retained[0].transport, expected.transport);
+		assert.equal(retained[0].driver, "codex");
+		assert.equal(retained[0].protocol, "openai-responses-v1");
+	}
 	const selected = bindings.filter(binding => binding.templateId === candidate.templateId && binding.imageDigest === candidate.imageDigest);
 	assert.equal(selected.length, 1);
 	return selected[0];
