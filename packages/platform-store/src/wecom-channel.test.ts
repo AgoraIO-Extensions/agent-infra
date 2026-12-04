@@ -11,7 +11,6 @@ import {
 	type WecomDeliveryClaimV1,
 	type WecomIdentityPortV1,
 	type WecomMessageV1,
-	type WecomSendPortV1,
 	wecomChannelIdV1,
 } from "@agent-infra/platform-core";
 import postgres from "postgres";
@@ -1486,7 +1485,7 @@ describe("WeCom outbound media progress (#3229)", () => {
 				await store.progressSnapshot({
 					...claim,
 					executionId,
-					acceptedAt: "",
+					streamFrameSeq: 0,
 					revision: "",
 				}),
 			).toBeNull();
@@ -1619,7 +1618,7 @@ async function executionWithEvents(
 		await completeWecomExecutionFixture(sql, executionId);
 	return accepted.receipt;
 }
-it("claims the answer text and the thinking separately (#2979, #2982)", async () => {
+it("claims only answer text while history retains Runtime reasoning", async () => {
 	const receipt = await executionWithEvents("reasoning_sender", [
 		{ type: "reasoning.delta", kind: "raw", text: "private thought " },
 		{ type: "text.delta", text: "答案" },
@@ -1628,15 +1627,24 @@ it("claims the answer text and the thinking separately (#2979, #2982)", async ()
 	]);
 	const claim = await store.claim();
 	expect(claim?.receiptId).toBe(receipt.receiptId);
-	// 企微答案只拼接正文增量；思考过程单独带出，由 Core 按回复方式组合。
 	expect(claim?.textDeltas).toEqual(["答案", "完整"]);
-	expect(claim?.thinking).toEqual({
-		parts: [
-			{ kind: "raw", text: "private thought " },
-			{ kind: "summary", text: "private summary" },
-		],
-		complete: true,
-	});
+	expect(JSON.stringify(claim)).not.toContain("private thought");
+	if (!receipt.conversationId) throw new Error("Expected conversation");
+	const query = new PostgresConversationQueryV1(db);
+	try {
+		const history = await query.get(
+			{
+				principal: { kind: "user", id: "reasoning_sender" },
+				actorId: "reasoning_sender",
+				channelId: wecomChannelIdV1(message),
+			},
+			receipt.conversationId,
+		);
+		expect(JSON.stringify(history)).toContain("private thought");
+		expect(JSON.stringify(history)).toContain("private summary");
+	} finally {
+		await query.close();
+	}
 });
 it("waits for the persisted terminal event before claiming a completed answer (#3076)", async () => {
 	await sql`update platform.wecom_receipts set delivery_status='abandoned' where delivery_status in ('pending','claimed','sending')`;
@@ -1725,26 +1733,6 @@ it("claims an unready receipt only in the last 30 seconds for the timeout notice
 	expect(readyClaim?.receiptId).toBe(ready.receiptId);
 	expect(readyClaim?.answerReady).toBe(true);
 });
-it("reads only a bounded thinking prefix and marks it incomplete (#2982)", async () => {
-	const receipt = await executionWithEvents("long_reasoning_sender", [
-		...Array.from({ length: 4 }, (_, index) => ({
-			type: "reasoning.delta" as const,
-			kind: "raw" as const,
-			text: String(index).repeat(10_000),
-		})),
-		{ type: "text.delta", text: "答案照常发送" },
-	]);
-	const claim = await store.claim();
-	expect(claim?.receiptId).toBe(receipt.receiptId);
-	expect(claim?.textDeltas).toEqual(["答案照常发送"]);
-	// 前三条开始于 20480 字节之前，第四条开始于 30000 字节，不再读取。
-	expect(claim?.thinking?.parts.map((part) => part.text)).toEqual([
-		"0".repeat(10_000),
-		"1".repeat(10_000),
-		"2".repeat(10_000),
-	]);
-	expect(claim?.thinking?.complete).toBe(false);
-});
 it("marks an answer beyond the reply bound instead of returning it empty (#3229)", async () => {
 	const receipt = await executionWithEvents("long_answer_sender", [
 		{ type: "text.delta", text: "答".repeat(7_000) },
@@ -1759,59 +1747,6 @@ it("marks an answer beyond the reply bound instead of returning it empty (#3229)
 	const next = await store.claim();
 	expect(next?.receiptId).toBe(short.receiptId);
 	expect(next).not.toHaveProperty("answerTooLong");
-});
-it.each(["failed", "cancelled"] as const)(
-	"does not read thinking for a %s execution (#2982)",
-	async (status) => {
-		const receipt = await executionWithEvents(
-			`${status}_reasoning_sender`,
-			[
-				{ type: "reasoning.delta", kind: "raw", text: "private thought" },
-				{ type: "text.delta", text: "partial" },
-			],
-			status,
-		);
-		const claim = await store.claim();
-		expect(claim?.receiptId).toBe(receipt.receiptId);
-		expect(claim?.executionStatus).toBe(status);
-		expect(claim?.thinking).toBeUndefined();
-	},
-);
-it("sends a long-connection reply whose thinking is cut to the reply bound (#2982)", async () => {
-	const receipt = await executionWithEvents("bounded_reply_sender", [
-		...Array.from({ length: 3 }, () => ({
-			type: "reasoning.delta" as const,
-			kind: "raw" as const,
-			text: "思".repeat(3_000),
-		})),
-		{ type: "text.delta", text: "最终答案" },
-	]);
-	const sent: Parameters<WecomSendPortV1["send"]>[0][] = [];
-	const delivery = createWecomDeliveryV1({
-		store,
-		authorization: allowedAuthorization,
-		// 文本回答不含 sandbox: 引用。
-		answerReferences: () => [],
-		sender: {
-			async send(input) {
-				sent.push(input);
-				return "sent";
-			},
-		},
-	});
-	expect(await delivery.dispatch()).toBe(true);
-	expect(sent).toHaveLength(1);
-	const [reply] = sent;
-	expect(reply?.text).toBe("最终答案");
-	const withThinking = reply?.textWithThinking ?? "";
-	expect(Buffer.byteLength(withThinking)).toBeLessThanOrEqual(20_480);
-	expect(withThinking.startsWith("<think>思思")).toBe(true);
-	expect(
-		withThinking.endsWith("（思考过程较长，已截断）</think>\n\n最终答案"),
-	).toBe(true);
-	expect(
-		await store.read(receipt.receiptId, "bounded_reply_sender"),
-	).toMatchObject({ deliveryStatus: "sent" });
 });
 it("keeps an application reply sending through the bounded multipart window", async () => {
 	await sql`update platform.agent_configuration_revisions set configuration=${sql.json(
@@ -4135,6 +4070,11 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 				fence: 30,
 			};
 			const receipt = await accepted("progress_sender", owner, fence);
+			// 普通准入写入同一个应用时间，应用时钟领先数据库也不代表打开了合并窗口。
+			await sql`update platform.outbox_items
+				set available_at=statement_timestamp()+interval '5 seconds',
+					created_at=statement_timestamp()+interval '5 seconds'
+				where id=${`conversation:turn:${receipt.executionId}`}`;
 			expect(await other.progressCandidates()).toEqual([]);
 			expect(await store.progressCandidates()).toEqual([]);
 			const [candidate] = await owner.progressCandidates();
@@ -4146,9 +4086,8 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 				channelRevision: "channels_1",
 				replyHandle: message.replyHandle,
 			});
-			// 还没有任何 Runtime 事件：已受理的执行在准备会话。
+			// 还没有任何 Runtime 事件：只能发送原生等待。
 			expect(await owner.progressSnapshot(candidate)).toEqual({
-				phase: { kind: "preparing" },
 				textDeltas: [],
 				answerComplete: true,
 			});
@@ -4160,38 +4099,51 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 					toolId: "browser_navigate",
 				}),
 				{ type: "reasoning.delta", kind: "summary", text: "先打开页面" },
+			]);
+			expect((await owner.progressCandidates())[0]?.revision).toBe(
+				candidate.revision,
+			);
+			await append(receipt.executionId, receipt.conversationId, [
 				{ type: "text.delta", text: "正在查" },
 			]);
 			const [changed] = await owner.progressCandidates();
 			expect(changed?.revision).not.toBe(candidate.revision);
 			if (!changed) throw new Error("Expected progress candidate");
 			expect(await owner.progressSnapshot(changed)).toEqual({
-				phase: { kind: "tool", toolName: "打开页面" },
 				textDeltas: ["正在查"],
 				answerComplete: true,
-				thinking: {
-					parts: [{ kind: "summary", text: "先打开页面" }],
-					complete: true,
-				},
 			});
 			expect(await owner.reserveStreamFrame(changed)).toBe(1);
-			expect(await owner.reserveStreamFrame(changed)).toBe(2);
+			expect(await owner.reserveStreamFrame(changed)).toBeNull();
+			const [opened] = await owner.progressCandidates();
+			if (!opened) throw new Error("Expected an opened stream");
+			expect(await owner.reserveStreamFrame(opened)).toBe(2);
 			// 其他 Worker、改绑前的回复路由都不能占用帧序号。
-			expect(await other.reserveStreamFrame(changed)).toBeNull();
+			expect(await other.reserveStreamFrame(opened)).toBeNull();
 			expect(
 				await owner.reserveStreamFrame({
-					...changed,
+					...opened,
 					replyHandle: "stale-route",
 				}),
 			).toBeNull();
+			for (const scope of [
+				{ ...opened.scope, agentId: "other_agent" },
+				{ ...opened.scope, bindingReference: "other_binding" },
+				{ ...opened.scope, senderId: "other_sender" },
+				{ ...opened.scope, threadId: "other_thread" },
+			]) {
+				const stale = { ...opened, scope };
+				expect(await owner.progressSnapshot(stale)).toBeNull();
+				expect(await owner.reserveStreamFrame(stale)).toBeNull();
+			}
 			// 有效期只剩最后 30 秒：交给终态回复定稿，不再列出。
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '29 seconds' where id=${receipt.receiptId}`;
 			expect(await owner.progressCandidates()).toEqual([]);
-			expect(await owner.reserveStreamFrame(changed)).toBeNull();
+			expect(await owner.reserveStreamFrame(opened)).toBeNull();
 			await sql`update platform.wecom_receipts set expires_at=now()+interval '5 minutes' where id=${receipt.receiptId}`;
 			// 持有者切换后，已受理事件保留原路由与帧序号，同一消息的重投不能恢复旧 stream。
 			await sql`update platform.wecom_connections set holder_id='progress-other',fence=31 where bot_id=${message.providerId}`;
-			expect(await owner.reserveStreamFrame(changed)).toBeNull();
+			expect(await owner.reserveStreamFrame(opened)).toBeNull();
 			expect(await owner.progressCandidates()).toEqual([]);
 			expect(
 				await channel(other).receive(
@@ -4205,7 +4157,7 @@ describe("WeCom failure delivery and streaming progress (#3377)", () => {
 				),
 			).toMatchObject({ outcome: "replayed" });
 			expect(await other.progressCandidates()).toEqual([]);
-			expect(await other.reserveStreamFrame(changed)).toBeNull();
+			expect(await other.reserveStreamFrame(opened)).toBeNull();
 			await completeWecomExecutionFixture(sql, receipt.executionId);
 			expect(await other.claim()).toBeNull();
 			const [persisted] =
@@ -4961,7 +4913,7 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 	);
 
 	it(
-		"moves progress from a merged attachment to the text and keeps it there after a supplement",
+		"opens waiting after the merge window on the text receipt and keeps it there after a supplement",
 		mergeTimeout,
 		async ({ onTestFinished }) => {
 			const sender = "merged_progress_sender";
@@ -4988,26 +4940,30 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				);
 			await receive("progress_steer", { text: "/busy steer", images: 0 });
 			const image = await receive("progress_image", {});
-			const [old] = await owner.progressCandidates();
-			if (!old || old.receiptId !== image.receiptId)
-				throw new Error("Expected attachment progress");
+			expect(await owner.progressCandidates()).toEqual([]);
 			const text = await receive("progress_text", {
 				text: "描述这张图",
 				images: 0,
 			});
 			expect(text.executionId).toBe(image.executionId);
-			const [current] = await owner.progressCandidates();
-			if (!current || current.receiptId !== text.receiptId)
-				throw new Error("Expected merged text progress");
-			expect(await owner.reserveStreamFrame(old)).toBeNull();
-			expect(await owner.reserveStreamFrame(current)).toBe(1);
 			await sql`update platform.outbox_items set available_at=clock_timestamp()+interval '1 minute'
 				where id=${`conversation:turn:${text.executionId}`}`;
 			const trailingImage = await receive("progress_trailing_image", {});
 			expect(trailingImage.executionId).toBe(text.executionId);
+			expect(await owner.progressCandidates()).toEqual([]);
+			await sql`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second'
+				where id=${`conversation:turn:${text.executionId}`}`;
+			const [seed] = await owner.progressCandidates();
+			if (!seed || seed.receiptId !== text.receiptId)
+				throw new Error("Expected the merged text to open the stream");
 			expect(
-				(await owner.progressCandidates()).map((row) => row.receiptId),
-			).toEqual([text.receiptId]);
+				await owner.reserveStreamFrame({
+					...seed,
+					receiptId: image.receiptId,
+					replyHandle: "progress_image",
+				}),
+			).toBeNull();
+			expect(await owner.reserveStreamFrame(seed)).toBe(1);
 			await sql`update platform.conversation_executions set status='processing' where execution_id=${text.executionId}`;
 			const extra = await receive("progress_supplement", {
 				text: "补充细节",
@@ -5017,9 +4973,10 @@ describe("WeCom message merge window (#3374, #4585)", () => {
 				executionId: text.executionId,
 				supplement: true,
 			});
-			expect(
-				(await owner.progressCandidates()).map((row) => row.receiptId),
-			).toEqual([text.receiptId]);
+			const candidates = await owner.progressCandidates();
+			expect(candidates.map((row) => row.receiptId)).toEqual([text.receiptId]);
+			const [current] = candidates;
+			if (!current) throw new Error("Expected the original stream");
 			expect(await owner.reserveStreamFrame(current)).toBe(2);
 			expect(
 				await owner.reserveStreamFrame({

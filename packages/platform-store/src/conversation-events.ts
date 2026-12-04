@@ -231,9 +231,10 @@ function normalizedEvent(value: unknown): ConversationNormalizedEventV1 {
 			return unavailable();
 		}
 	}
-	if (type === "text.delta") {
-		const input = exactRecord(value, ["type", "text"]);
-		return { type: "text.delta", text: text(input.text, 65_536) };
+	if (type === "text.delta" || type === "text.phase") {
+		const parsed = parseConversationPersistedEventPayloadV1(value);
+		if (parsed.type !== type) return unavailable();
+		return parsed;
 	}
 	if (type === "reasoning.delta") {
 		const input = exactRecord(value, ["type", "kind", "text"]);

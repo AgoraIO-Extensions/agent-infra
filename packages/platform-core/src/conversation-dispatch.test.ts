@@ -2758,6 +2758,31 @@ describe("Conversation Worker dispatch", () => {
 			payload: { kind, delta: `thought ${sequence}` },
 		});
 
+		it("preserves the native commentary phase and ordinary text in the durable event stream", async () => {
+			const { runtimeHost, acknowledged } = host(async function* () {
+				yield runtimeEvent(1, "running");
+				yield {
+					...text(2),
+					schemaVersion: 2,
+					type: "text",
+					payload: { phase: "commentary", delta: "interim update" },
+				};
+				yield text(3);
+				yield runtimeEvent(4);
+			});
+			const h = setup({ runtimeHost });
+			await expect(dispatch(h.useCase)).resolves.toMatchObject({
+				outcome: "accepted",
+			});
+			expect(
+				h.events.persisted.slice(1, 3).map((command) => command.event),
+			).toEqual([
+				{ type: "text.delta", phase: "commentary", text: "interim update" },
+				{ type: "text.delta", text: "part 3" },
+			]);
+			expect(acknowledged).toEqual(["cursor-4"]);
+		});
+
 		it("persists plain reasoning deltas in Runtime order with the reply's single ACK (#2979)", async () => {
 			const { runtimeHost, acknowledged } = host(async function* () {
 				yield runtimeEvent(1, "running");

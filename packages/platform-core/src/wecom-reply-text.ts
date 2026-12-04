@@ -8,16 +8,10 @@ import {
 	type WecomAnswerReferenceParserV1,
 } from "./wecom-reply-media.js";
 
-/**
- * 企微回复文本的组合规则（WECOM-text-deployment.md「共用执行与回复」「思考过程」）。终态回复与
- * #3377 的进度帧共用，只在 Core 内部使用。
- */
-
-/** #2982：企微单条回复的字节上限，答案与思考过程共用。 */
+/** 企微单条回复的字节上限。 */
 export const wecomReplyMaximumBytesV1 = 20_480;
 /** 原生流为相同正文的 final 留出 U+200B 的 3 个 UTF-8 字节。 */
 export const wecomProgressMaximumBytesV1 = wecomReplyMaximumBytesV1 - 3;
-const wecomThinkingTruncatedNotice = "（思考过程较长，已截断）";
 /** #3377：已有回答超过单条回复余量时的截短提示。 */
 const wecomAnswerTruncatedNotice = "（回答较长，已截断）";
 /** #3077：回复有效期内回答仍未就绪时附在已有回答之后的固定超时提示。 */
@@ -42,48 +36,8 @@ export function truncateUtf8V1(text: string, maxBytes: number): string {
 }
 
 /**
- * #2982：按企微被动回复的思考过程样式组合 `<think>思考过程</think>`、空行与答案。摘要与原始推理
- * 各自按顺序拼接，先摘要后原始推理，与 Web 一致。思考内容里的 `<think>`、`</think>` 字面量先换成
- * 全角尖括号，不能提前闭合或另起思考块。答案优先：思考过程只用答案之外的预算，放不下或没有读完时
- * 在码点边界截短并附提示；连提示都放不下时返回 undefined，只发答案。
- */
-export function composeWecomThinkingReplyV1(
-	answer: string,
-	thinking: {
-		readonly parts: readonly {
-			readonly kind: "raw" | "summary";
-			readonly text: string;
-		}[];
-		readonly complete: boolean;
-	},
-	maxBytes: number,
-	rewrite?: (content: string) => string | undefined,
-) {
-	const joined = (kind: "raw" | "summary") =>
-		thinking.parts
-			.filter((part) => part.kind === kind)
-			.map((part) => part.text)
-			.join("");
-	const combined = [joined("summary"), joined("raw")]
-		.filter(Boolean)
-		.join("\n\n");
-	// #3229：思考过程中的 `sandbox:` 引用与答案按同样的规划改写；无法确认时不附带思考过程。
-	const rewritten = rewrite ? rewrite(combined) : combined;
-	if (rewritten === undefined) return undefined;
-	const content = rewritten.replace(/<(\s*\/?\s*think\b[^<>]*)>/gi, "＜$1＞");
-	if (!content.trim()) return undefined;
-	const budget = maxBytes - Buffer.byteLength(`<think></think>\n\n${answer}`);
-	if (thinking.complete && Buffer.byteLength(content) <= budget)
-		return `<think>${content}</think>\n\n${answer}`;
-	const room = budget - Buffer.byteLength(wecomThinkingTruncatedNotice);
-	const cut = room > 0 ? truncateUtf8V1(content, room) : "";
-	if (!cut.trim()) return undefined;
-	return `<think>${cut}${wecomThinkingTruncatedNotice}</think>\n\n${answer}`;
-}
-
-/**
  * #3377：尚未完成的回答前缀（进度帧与超时定稿）。结果文件尚未确认，回答中的 `sandbox:` 引用一律
- * 改写为文件名与“未发布”，不附末尾清单；无法解析引用时不展示回答，只保留阶段或提示。
+ * 改写为文件名与“未发布”，不附末尾清单；无法解析引用时不展示回答，只保留提示。
  */
 export function partialWecomAnswerV1(
 	answer: string,
@@ -104,11 +58,10 @@ export function partialWecomAnswerV1(
 }
 
 /**
- * 把 `head` 与回答拼成不超过 `maxBytes` 的文本：回答放不下或本身没有读完时在码点边界截短并附
+ * 组合不超过 `maxBytes` 的回答：回答放不下或本身没有读完时在码点边界截短并附
  * 提示；`tail` 总是完整保留在末尾。
  */
 export function composeWecomBoundedTextV1(input: {
-	readonly head?: string;
 	readonly answer: string;
 	readonly answerComplete: boolean;
 	readonly tail?: string;
@@ -116,7 +69,7 @@ export function composeWecomBoundedTextV1(input: {
 }): string {
 	const maxBytes = input.maxBytes ?? wecomReplyMaximumBytesV1;
 	const join = (answer: string) =>
-		[input.head, answer, input.tail]
+		[answer, input.tail]
 			.filter((part): part is string => Boolean(part?.trim()))
 			.join("\n\n");
 	const answer = input.answer.trim() ? input.answer : "";

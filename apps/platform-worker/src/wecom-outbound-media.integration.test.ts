@@ -331,7 +331,7 @@ function transport(
 	let calls = 0;
 	const sender: WecomSendPortV1 = {
 		async send(input) {
-			texts.push(input.textWithThinking ?? input.text);
+			texts.push(input.text);
 			return "sent";
 		},
 		async planMedia(input) {
@@ -588,7 +588,7 @@ describe("WeCom long-connection outbound media (#3229)", {
 	});
 });
 
-it("delivers persisted progress and final replies on the original group streams across a reconnect (#4586)", async ({
+it("opens native waiting and delivers only cumulative answers on the original streams across a reconnect", async ({
 	onTestFinished,
 }) => {
 	const binding = (agentId: string) => ({
@@ -604,7 +604,18 @@ it("delivers persisted progress and final replies on the original group streams 
 	const alice = "stream_alice";
 	const bob = "stream_bob";
 	await Promise.all([seedSender(alice), seedSender(bob)]);
-	const provider = await startWecomLoopback();
+	let seedRejected = false;
+	const provider = await startWecomLoopback((frame) => {
+		if (
+			frame.cmd === "aibot_respond_msg" &&
+			frame.headers.req_id === "seed-retry" &&
+			!seedRejected
+		) {
+			seedRejected = true;
+			return { errcode: 40008, errmsg: "fixture rejection" };
+		}
+		return {};
+	});
 	onTestFinished(() => provider.close());
 	const keys = generateKeyPairSync("rsa", {
 		modulusLength: 3072,
@@ -613,10 +624,35 @@ it("delivers persisted progress and final replies on the original group streams 
 	});
 	const revealReply = createWecomReplyDecryptorV1(keys.privateKey);
 	let connected = 0;
+	let pauseProgressFor: string | undefined;
+	let unavailableFor: string | undefined;
+	let unavailableAtCutoff: string | undefined;
+	let authorizationChecks = 0;
+	let cutoffAuthorizationChecks = 0;
+	const progressAuthorizing = Promise.withResolvers<void>();
+	const releaseProgress = Promise.withResolvers<void>();
+	onTestFinished(() => releaseProgress.resolve());
 	const worker = createPlatformWecomWorkerV1({
 		confirmSavedPersonalRelayKey: async () => true,
 		...db,
-		identity,
+		identity: {
+			...identity,
+			async resolveSender(scope) {
+				if (scope.senderId === unavailableFor && ++authorizationChecks === 2)
+					throw new Error("Fixture directory temporarily unavailable");
+				if (
+					scope.senderId === unavailableAtCutoff &&
+					++cutoffAuthorizationChecks > 2
+				)
+					throw new Error("Fixture directory unavailable for final and notice");
+				if (scope.senderId === pauseProgressFor) {
+					pauseProgressFor = undefined;
+					progressAuthorizing.resolve();
+					await releaseProgress.promise;
+				}
+				return identity.resolveSender(scope);
+			},
+		},
 		userDirectory,
 		observe: () => {},
 		sender: {
@@ -640,18 +676,33 @@ it("delivers persisted progress and final replies on the original group streams 
 	const events = createConversationEventUseCaseV1({ transaction });
 	const poll = { timeout: 10000 };
 
-	async function admit(botId: string, sender: string, request: string) {
+	async function admit(
+		botId: string,
+		sender: string,
+		request: string,
+		waitForSeed = true,
+	) {
 		const socket = provider.push(botId, sender, request, `msg-${request}`);
-		await expect
-			.poll(
-				() => provider.replies.some((frame) => frame.requestId === request),
-				poll,
-			)
-			.toBe(true);
-		const [receipt] =
-			await sql`select r.id,r.reply_handle,e.execution_id,e.conversation_id,e.session_generation::int,e.delivery_fence::int
+		if (waitForSeed)
+			await expect
+				.poll(async () => {
+					await worker.progress();
+					return provider.replies
+						.filter((frame) => frame.requestId === request)
+						.map((frame) => frame.stream);
+				}, poll)
+				.toEqual([
+					expect.objectContaining({
+						finish: false,
+						content: "<think></think>",
+					}),
+				]);
+		const findReceipt = () =>
+			sql`select r.id,r.reply_handle,e.execution_id,e.conversation_id,e.session_generation::int,e.delivery_fence::int
 			from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
 			where r.connection_bot_id=${botId} and r.actor_id=${sender}`;
+		await expect.poll(async () => (await findReceipt()).length, poll).toBe(1);
+		const [receipt] = await findReceipt();
 		if (!receipt) throw new Error("Expected admitted execution");
 		const route = (await revealReply(receipt.reply_handle)).websocket;
 		if (!route) throw new Error("Expected WebSocket route");
@@ -697,13 +748,44 @@ it("delivers persisted progress and final replies on the original group streams 
 			kind: "summary",
 			text: `思考[${request}]`,
 		});
-		await persist({ type: "text.delta", text: `回答[${request}]` });
+		await persist({
+			type: "text.delta",
+			text: "interim commentary",
+			phase: "pending",
+			itemRef: "pending-commentary",
+		});
+		if (waitForSeed) await worker.progress();
+		expect(
+			provider.replies.filter((frame) => frame.requestId === request),
+		).toHaveLength(waitForSeed ? 1 : 0);
+		await persist({
+			type: "text.phase",
+			phase: "commentary",
+			itemRef: "pending-commentary",
+		});
 		return {
 			request,
 			socket,
 			stream: route.streamId,
 			connection: route.connectionId,
 			receiptId: receipt.id,
+			hidden: async () => {
+				await persist({ type: "text.delta", text: "<Th" });
+				await persist({ type: "text.delta", text: "Ink>不展示</th" });
+			},
+			answer: async () => {
+				await persist({
+					type: "text.delta",
+					text: `ink>回答[${request}]🙂`,
+					phase: "pending",
+					itemRef: "pending-answer",
+				});
+				await persist({
+					type: "text.phase",
+					phase: "final_answer",
+					itemRef: "pending-answer",
+				});
+			},
 			finish: () => persist({ type: "execution.status", status: "completed" }),
 		};
 	}
@@ -712,9 +794,7 @@ it("delivers persisted progress and final replies on the original group streams 
 			(f) =>
 				f.requestId === request &&
 				!f.stream.finish &&
-				f.stream.content.includes("调用工具：打开页面") &&
-				f.stream.content.includes(`思考[${request}]`) &&
-				f.stream.content.includes(`回答[${request}]`),
+				f.stream.content === `回答[${request}]🙂`,
 		);
 	await worker.reconcile();
 	await expect.poll(() => connected, poll).toBe(2);
@@ -722,6 +802,9 @@ it("delivers persisted progress and final replies on the original group streams 
 		admit(first.botId, alice, "old"),
 		admit(second.botId, bob, "other"),
 	]);
+	await Promise.all([stale.hidden(), other.hidden()]);
+	expect(await worker.progress()).toBe(0);
+	await Promise.all([stale.answer(), other.answer()]);
 	await worker.progress();
 	await expect
 		.poll(() => hasProgress(stale.request) && hasProgress(other.request), poll)
@@ -730,14 +813,117 @@ it("delivers persisted progress and final replies on the original group streams 
 	await expect.poll(() => connected, poll).toBe(3);
 	const fresh = await admit(first.botId, bob, "fresh");
 	expect(fresh.connection).not.toBe(stale.connection);
+	await fresh.hidden();
+	await fresh.answer();
 	await worker.progress();
 	await expect.poll(() => hasProgress(fresh.request), poll).toBe(true);
+	const quickestSender = "stream_quickest";
+	await seedSender(quickestSender);
+	const quickest = await admit(second.botId, quickestSender, "quickest", false);
+	await quickest.hidden();
+	await quickest.answer();
+	await quickest.finish();
+	unavailableFor = quickestSender;
+	await worker.dispatch();
+	expect(
+		provider.replies.some((frame) => frame.requestId === quickest.request),
+	).toBe(false);
+	const [deferred] =
+		await sql`select delivery_status, final_route from platform.wecom_receipts where id=${quickest.receiptId}`;
+	expect(deferred).toEqual({ delivery_status: "claimed", final_route: null });
+	await expect
+		.poll(async () => {
+			await worker.dispatch();
+			return provider.replies.filter(
+				(frame) => frame.requestId === quickest.request,
+			).length;
+		}, poll)
+		.toBe(2);
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === quickest.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: quickest.stream, finish: false, content: "<think></think>" },
+		{ id: quickest.stream, finish: true, content: "回答[quickest]🙂" },
+	]);
+	const racingSender = "stream_racing";
+	await seedSender(racingSender);
+	const racing = await admit(second.botId, racingSender, "racing", false);
+	await racing.hidden();
+	await racing.answer();
+	pauseProgressFor = racingSender;
+	await worker.progress();
+	await progressAuthorizing.promise;
+	await racing.finish();
+	await worker.dispatch();
+	releaseProgress.resolve();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === racing.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: racing.stream, finish: false, content: "<think></think>" },
+		{ id: racing.stream, finish: true, content: "回答[racing]🙂" },
+	]);
+	const retrySender = "stream_seed_retry";
+	await seedSender(retrySender);
+	const retried = await admit(second.botId, retrySender, "seed-retry", false);
+	await retried.hidden();
+	await retried.answer();
+	await expect
+		.poll(async () => {
+			await worker.progress();
+			return hasProgress(retried.request);
+		}, poll)
+		.toBe(true);
+	await retried.finish();
+	await worker.dispatch();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === retried.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: retried.stream, finish: false, content: "<think></think>" },
+		{ id: retried.stream, finish: false, content: "<think></think>" },
+		{ id: retried.stream, finish: false, content: "回答[seed-retry]🙂" },
+		{ id: retried.stream, finish: true, content: "回答[seed-retry]🙂\u200b" },
+	]);
+	const cutoffSender = "stream_cutoff";
+	await seedSender(cutoffSender);
+	const cutoff = await admit(second.botId, cutoffSender, "cutoff", false);
+	await cutoff.hidden();
+	await cutoff.answer();
+	await cutoff.finish();
+	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()+interval '20 seconds'
+		where id=${cutoff.receiptId}`;
+	unavailableAtCutoff = cutoffSender;
+	await worker.dispatch();
+	expect(cutoffAuthorizationChecks).toBe(4);
+	const cutoffFrames = provider.replies.filter(
+		(frame) => frame.requestId === cutoff.request,
+	);
+	expect(cutoffFrames.map((frame) => frame.stream)).toEqual([
+		{ id: cutoff.stream, finish: false, content: "<think></think>" },
+		{
+			id: cutoff.stream,
+			finish: true,
+			content: expect.stringMatching(
+				/^本次任务执行失败，平台内部错误，反馈时请提供追踪编号 .+$/,
+			),
+		},
+	]);
+
 	const routes = [stale, other, fresh];
 	expect(new Set(routes.map((route) => route.stream)).size).toBe(routes.length);
 	await Promise.all(routes.map((route) => route.finish()));
 	await worker.dispatch();
 	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
-		new Set(routes.map((route) => route.request)),
+		new Set(
+			[...routes, quickest, racing, retried, cutoff].map(
+				(route) => route.request,
+			),
+		),
 	);
 	for (const route of routes) {
 		const frames = provider.replies.filter(
@@ -752,17 +938,17 @@ it("delivers persisted progress and final replies on the original group streams 
 				expect(frame.stream.content).not.toContain(`[${otherRoute.request}]`);
 		}
 		if (route !== stale)
-			expect(finals[0]?.stream.content).toContain(`回答[${route.request}]`);
+			expect(finals[0]?.stream.content).toBe(`回答[${route.request}]🙂\u200b`);
 		const [saved] =
 			await sql`select delivery_status,stream_frame_seq from platform.wecom_receipts where id=${route.receiptId}`;
 		expect(saved).toMatchObject({
 			delivery_status: route === stale ? "failed" : "sent",
-			stream_frame_seq: 1,
+			stream_frame_seq: 2,
 		});
 	}
 }, 60_000);
 
-it("retains the active final and per-file ACKs across a Worker handoff (#4588)", async ({
+it("keeps an unsubmitted final after an unknown seed ACK and preserves media ACKs across a Worker handoff (#4588)", async ({
 	onTestFinished,
 }) => {
 	const senderId = "active_media_handoff";
@@ -809,6 +995,11 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 	const uploadCommands: string[] = [];
 	const uploads: unknown[] = [];
 	const provider = await startWecomLoopback((frame) => {
+		if (
+			frame.cmd === "aibot_respond_msg" &&
+			frame.headers.req_id === "request-handoff"
+		)
+			return null;
 		if (frame.cmd.startsWith("aibot_upload_media_"))
 			uploadCommands.push(frame.cmd);
 		if (frame.cmd === "aibot_upload_media_init") {
@@ -859,9 +1050,15 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 	await expect.poll(async () => (await claims())[0]?.status).toBe("connected");
 	const [old] = await claims();
 	if (!old) throw new Error("Expected connected holder");
-	provider.push(binding.botId, senderId, "request-handoff", "message-handoff", {
-		chattype: "single",
-	});
+	const socket = provider.push(
+		binding.botId,
+		senderId,
+		"request-handoff",
+		"message-handoff",
+		{
+			chattype: "single",
+		},
+	);
 	const receipts = () =>
 		sql`select id, execution_id, conversation_id, delivery_status, final_route from platform.wecom_receipts where connection_bot_id=${binding.botId} and actor_id=${senderId}`;
 	await expect.poll(async () => (await receipts()).length).toBe(1);
@@ -887,7 +1084,35 @@ it("retains the active final and per-file ACKs across a Worker handoff (#4588)",
 		receipt.execution_id,
 		receipt.conversation_id,
 	);
-	await sql`update platform.wecom_receipts set expires_at=clock_timestamp()-interval '1 second' where id=${receipt.id}`;
+	await original.dispatch();
+	const [blocked] =
+		await sql`select delivery_status, final_route, lease_until=expires_at as waits_for_expiry
+		from platform.wecom_receipts where id=${receipt.id}`;
+	expect(blocked).toEqual({
+		delivery_status: "claimed",
+		final_route: null,
+		waits_for_expiry: true,
+	});
+	expect(await receiptMedia(receipt.id)).toEqual([]);
+	const [waiting] = provider.replies.filter(
+		(frame) => frame.requestId === "request-handoff",
+	);
+	expect(waiting?.stream).toMatchObject({
+		finish: false,
+		content: "<think></think>",
+	});
+	socket.send(
+		JSON.stringify({ headers: { req_id: "request-handoff" }, errcode: 0 }),
+	);
+	await original.dispatch();
+	expect(active).toEqual([]);
+	expect(
+		provider.replies.filter((frame) => frame.requestId === "request-handoff"),
+	).toHaveLength(1);
+
+	await sql`update platform.wecom_receipts set
+		expires_at=now()-interval '1 second', lease_until=now()-interval '1 second'
+		where id=${receipt.id}`;
 	const dispatch = original.dispatch();
 	await expect
 		.poll(() => active.map((frame) => frame.type))

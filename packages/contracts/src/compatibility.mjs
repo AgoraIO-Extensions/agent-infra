@@ -3163,11 +3163,17 @@ function normalizeModelSelectionFallbackV2OpenApiAddition(previous, current) {
 // 内容与摘要不符、缺少任一宿主，或新增出现在其他位置时原样返回，让差异按破坏性变更判定。
 const persistedConversationEventV2Ref =
 	"#/components/schemas/PersistedConversationEventV2";
-const reasoningEventAdditions = [
+const conversationEventAdditions = [
 	{
 		name: "RuntimeReasoningEventV2",
 		digest: "06b22aa7e929072dc276753280769c9f2956783d1c428c629b165b276d24f142",
 		// 宿主联合直接多一个引用选项。
+		unionHosts: ["RuntimeEvent"],
+		itemHosts: [],
+	},
+	{
+		name: "RuntimePhasedTextEventV2",
+		digest: "b756411b8771ac02e0f624381522bda80595b82e596d341e97ecc857c32fa7f1",
 		unionHosts: ["RuntimeEvent"],
 		itemHosts: [],
 	},
@@ -3202,9 +3208,9 @@ function replaceReasoningEventItems(value, pair, replacement, found) {
 	return value;
 }
 
-function normalizeReasoningEventOpenApiAddition(previous, current) {
+function normalizeConversationEventOpenApiAddition(previous, current) {
 	let normalized = current;
-	for (const addition of reasoningEventAdditions) {
+	for (const addition of conversationEventAdditions) {
 		const ref = `#/components/schemas/${addition.name}`;
 		const component = normalized.components?.schemas?.[addition.name];
 		if (
@@ -9093,7 +9099,7 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			current,
 		);
 		current = normalizeConversationTaskStatusOpenApiAddition(previous, current);
-		current = normalizeReasoningEventOpenApiAddition(previous, current);
+		current = normalizeConversationEventOpenApiAddition(previous, current);
 		current = normalizeSandboxResultFileOpenApiAddition(previous, current);
 		current = normalizeRuntimeEvidenceReadOpenApiAddition(previous, current);
 		if (!hasSelectedBrowserSideEffectEventOpenApiOption(previous)) {
