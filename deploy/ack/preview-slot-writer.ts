@@ -26,7 +26,7 @@ export function hostedWriter(env: NodeJS.ProcessEnv) {
 	return previewRun(env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
 }
 
-export function completedAttempt(runId: string, attempt: string, run: Execute = execute, selected?: PreviewSlot, successfulDeploy = false): boolean {
+export function completedAttempt(runId: string, attempt: string, run: Execute = execute, selected?: PreviewSlot, successfulDeploy = false, includePreparation = false): boolean {
 	const current = JSON.parse(run("gh", ["api", "--hostname", "github.com", "repos/" + repository + "/actions/runs/" + runId + "/attempts/" + attempt]));
 	return current.status === "completed" && String(current.id) === runId && String(current.run_attempt) === attempt &&
 		current.repository?.full_name === repository && current.head_repository?.full_name === repository &&
@@ -34,7 +34,7 @@ export function completedAttempt(runId: string, attempt: string, run: Execute = 
 		current.event === "workflow_dispatch" && current.head_branch === "main" &&
 		(successfulDeploy
 			? current.conclusion === "success" && current.display_title === `deploy-preview | ${selected} | deploy`
-			: !selected || ["deploy", "destroy"].some(command => current.display_title === `deploy-preview | ${selected} | ${command}`));
+			: !selected || ["deploy", "destroy", ...(includePreparation ? ["prepare-namespace"] : [])].some(command => current.display_title === `deploy-preview | ${selected} | ${command}`));
 }
 
 function withPrivateJson<T>(value: unknown, use: (path: string) => T): T {
@@ -138,7 +138,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		function patch(stringData: Record<string, string>) {
 			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory, ...stringData,
 				...(stringData.state === "changing" && previousDeployment ? { previousDeployment } : {}),
-				...(selected === "p1" ? {} : { slot: selected, namespaceUid: expectedUid! }) } },
+				...((selected !== "p1" || field("namespaceUid")) ? { slot: selected, namespaceUid: expectedUid! } : {}) } },
 				path => client("kubectl", ["patch", ...target, "--type=merge", "--patch-file", path, "-o", "jsonpath={.metadata.resourceVersion}"]).trim());
 		}
 		if (phase === "record-destroy") {

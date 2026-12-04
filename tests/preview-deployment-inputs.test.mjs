@@ -1377,3 +1377,291 @@ test("the approved Git Owner identity survives publication and Helm projection w
 			.includes("p5-deploy-input"),
 	);
 });
+
+for (const oldPhase of ["deployed", "prepared"]) {
+	test(`replacement of a ${oldPhase} preview waits for evidence and resumes on the new UID`, (t) => {
+		const f = publisher(t, "p2", "deploy");
+		const namespace = "agent-infra-preview-p2";
+		const beforeBranch = "old-branch";
+		const branch = "replacement-branch";
+		const source = "c".repeat(40);
+		const oldSource = "a".repeat(40);
+		const newUid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+		const installed = JSON.parse(
+			readFileSync(f.file(".secrets/p2/material/installation.json")),
+		);
+		const mark = "agent-infra.agora.io/";
+		const epoch = Date.now();
+		const sha = (value) => createHash("sha256").update(value).digest("hex");
+		const lanePath = f.file("environments/p2/lane.json");
+		const lane = {
+			...JSON.parse(readFileSync(lanePath)),
+			release: "agent-infra",
+			productionHosts: [],
+		};
+		writeFileSync(lanePath, JSON.stringify(lane));
+		const roleBinding = (kind, name) => ({
+			apiVersion: "rbac.authorization.k8s.io/v1",
+			kind: "RoleBinding",
+			metadata: { namespace, name },
+			roleRef: { apiGroup: "rbac.authorization.k8s.io", kind, name },
+		});
+		writeFileSync(
+			f.file("environments/p2/deploy-access.yaml"),
+			JSON.stringify(roleBinding("ClusterRole", namespace + "-deployer")),
+		);
+		writeFileSync(
+			f.file("environments/p2/status-access.yaml"),
+			[
+				{
+					apiVersion: "rbac.authorization.k8s.io/v1",
+					kind: "Role",
+					metadata: { namespace, name: "reader" },
+				},
+				roleBinding("Role", "reader"),
+			]
+				.map((object) => JSON.stringify(object))
+				.join("\n---\n"),
+		);
+		const evidencePath = f.file(".secrets/p2/evidence.json");
+		const evidence = JSON.parse(readFileSync(evidencePath));
+		const writeEvidence = (namespaceUid, expiresAt = epoch + 60 * 60_000) => {
+			evidence.namespace.uid = namespaceUid;
+			evidence.observedAt = new Date(epoch - 60_000).toISOString();
+			evidence.expiresAt = new Date(expiresAt).toISOString();
+			writeFileSync(evidencePath, JSON.stringify(evidence));
+		};
+		writeEvidence(fixtureNamespaceUid);
+		const oldNamespace = {
+			metadata: {
+				name: namespace,
+				uid: fixtureNamespaceUid,
+				resourceVersion: "1",
+				creationTimestamp: new Date(epoch).toISOString(),
+				labels: {
+					[mark + "environment"]: "p2",
+					[mark + "bootstrap-id"]: installed.installationId,
+					[mark + "preview-status"]:
+						oldPhase === "deployed" ? "ready" : "initializing",
+				},
+				annotations: {
+					[mark + "p2-created-attempt"]: "39/1",
+					[mark + "p2-created-branch-sha256"]: sha(beforeBranch),
+					...(oldPhase === "prepared"
+						? { [mark + "p2-prepared-source"]: oldSource }
+						: {}),
+				},
+				finalizers: oldPhase === "prepared" ? [mark + "p2-bootstrap"] : [],
+			},
+		};
+		const previous =
+			oldPhase === "deployed"
+				? {
+						branch: beforeBranch,
+						sourceSha: oldSource,
+						recordRun: "39",
+						recordAttempt: "1",
+					}
+				: undefined;
+		const state = join(f.dir, "replace-state.json");
+		writeFileSync(
+			state,
+			JSON.stringify({
+				live: oldNamespace,
+				deployed: previous,
+				deletes: [],
+				business: [],
+				backup: {
+					apiVersion: "v1",
+					kind: "Secret",
+					type: "Opaque",
+					metadata: {
+						name: "p2-certificate-backup",
+						namespace: "agent-infra-preview-control",
+						uid: "33333333-3333-3333-3333-333333333333",
+						resourceVersion: "2",
+						annotations: { [mark + "certificate-backup"]: "p2" },
+					},
+					data: {},
+				},
+			}),
+		);
+		const bin = join(f.dir, "fake-bin");
+		const script = (name, code) =>
+			writeFileSync(join(bin, name), `#!${process.execPath}\n${code}\n`, {
+				mode: 0o700,
+			});
+		const kubectl = join(bin, "kubectl");
+		writeFileSync(join(bin, "publisher-kubectl"), readFileSync(kubectl), {
+			mode: 0o700,
+		});
+		const toolGlobals = `const fs=require('node:fs');const path=${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const a=process.argv.slice(2);const has=x=>a.includes(x);const print=o=>process.stdout.write(typeof o==='string'?o:JSON.stringify(o));const save=()=>fs.writeFileSync(path,JSON.stringify(s));`;
+		script(
+			"kubectl",
+			toolGlobals +
+				`
+			const mark=${JSON.stringify(mark)}, ns=${JSON.stringify(namespace)};
+			const output=a[a.indexOf('-o')+1]??'';
+			const data=(fields)=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Buffer.from(v).toString('base64')]));
+			if(has('p2-input-source')||has('p2-deploy-input'))process.exit(require('node:child_process').spawnSync(${JSON.stringify(join(bin, "publisher-kubectl"))},a,{stdio:'inherit'}).status??1);
+			if(has('auth')) print('yes');
+			else if(has('get')&&has('p2-certificate-backup')) {
+				const m=s.backup.metadata;
+				if(output.startsWith('go-template='))print(['Secret','Opaque',m.uid,m.resourceVersion,'','p2',m.annotations[mark+'p2-replacement']??''].join('|'));
+				else print(s.backup);
+			}else if(has('replace')){
+				const object=JSON.parse(fs.readFileSync(0,'utf8'));
+				if(object.metadata.name!=='p2-certificate-backup'||object.metadata.uid!==s.backup.metadata.uid||object.metadata.resourceVersion!==s.backup.metadata.resourceVersion)process.exit(1);
+				object.metadata.resourceVersion=String(Number(object.metadata.resourceVersion)+1);s.backup=object;save();print('secret/p2-certificate-backup');
+			}else if(has('patch')&&has('namespace')){
+				const object=s.live;
+				const changes=JSON.parse(a[a.indexOf('-p')+1]);
+				if(changes[0].value!==object.metadata.uid||changes[1].value!==object.metadata.resourceVersion)process.exit(1);
+				for(const row of changes.slice(2)){
+					const [field,key]=row.path.slice('/metadata/'.length).split('/');
+					if(key)object.metadata[field][key.replace('~1','/')]=row.value;
+					else object.metadata[field]=row.value;
+				}
+				object.metadata.resourceVersion=String(Number(object.metadata.resourceVersion)+1);save();print(object);
+			}else if(has('get')&&has('kube-system')) print(output.startsWith('jsonpath')?${JSON.stringify(fixtureClusterUid)}:{metadata:{uid:${JSON.stringify(fixtureClusterUid)}}});
+			else if(has('get')&&has('namespace')) { if(s.live)print(s.live); }
+			else if(has('get')&&has('secrets')&&has('type=helm.sh/release.v1')) { if(s.deployed)print('sh.helm.release.v1.agent-infra.v1|'+s.live.metadata.uid+'|1|1|deployed'); }
+			else if(has('get')&&has('preview-slot-status')){
+				if(s.deployed)print({metadata:{name:'preview-slot-status',namespace:ns,resourceVersion:'2'},data:data({state:'deployed',slot:'p2',namespaceUid:s.live.metadata.uid,revision:'1',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt})});
+				else if(s.marker)print(s.marker);
+			}else if(has('get')&&has('preview-installation-material')){if(s.material)print(s.material);}
+			else if(has('get')&&has('--raw'))print({metadata:{name:a[a.indexOf('--raw')+1].split('/').at(-2),namespace:ns,generation:1},spec:{replicas:1},status:{readyReplicas:1,observedGeneration:1}});
+			else if(has('get')&&has('--ignore-not-found')){}
+			else if(has('apply')) { s.access=(s.access??0)+1;save();print('rolebinding/fixture'); }
+			else if(has('create')){
+				const obj=JSON.parse(fs.readFileSync(0,'utf8'));
+				if(has('--dry-run=client'))print(obj);
+				else if(obj.kind==='Namespace'){if(s.live)process.exit(1);obj.metadata.uid=${JSON.stringify(newUid)};obj.metadata.creationTimestamp=new Date().toISOString();obj.metadata.resourceVersion='1';s.live=obj;save();print(obj);}
+				else if(obj.metadata.name==='preview-slot-status'){s.marker={metadata:{...obj.metadata,uid:${JSON.stringify(newUid)},resourceVersion:'1'},data:data(obj.stringData)};save();print(s.marker);}
+				else if(obj.metadata.name==='preview-installation-material'){s.material=obj;save();print(obj);}
+			}else process.exit(1);
+		`,
+		);
+		script(
+			"helm",
+			toolGlobals +
+				`if(has('list'))print(s.deployed?[{name:'agent-infra',namespace:${JSON.stringify(namespace)},revision:'1',status:'deployed'}]:[]);else if(has('history'))print([{revision:1,status:'deployed'}]);else if(has('get')&&has('values'))print({previewSlot:{slot:'p2',branch:s.deployed.branch,sourceSha:s.deployed.sourceSha,runId:s.deployed.recordRun,attempt:s.deployed.recordAttempt}});else process.exit(1);`,
+		);
+		script(
+			"gh",
+			toolGlobals +
+				`const request=a.at(-1);const [,id,attempt]=/runs\\/(\\d+)\\/attempts\\/(\\d+)$/.exec(request)??[];if(!id)process.exit(1);print({id,run_attempt:attempt,status:'completed',repository:{full_name:${JSON.stringify(repository)}},head_repository:{full_name:${JSON.stringify(repository)}},path:'.github/workflows/deploy-preview.yml',event:'workflow_dispatch',head_branch:'main',display_title:'deploy-preview | p2 | '+(id==='39'&&${JSON.stringify(oldPhase)}==='prepared'?'prepare-namespace':'deploy'),conclusion:'success'});`,
+		);
+		script("pnpm", "process.exit(0);");
+		const hooks = join(f.dir, "replacement-fixture.mjs");
+		writeFileSync(
+			hooks,
+			`import { registerHooks } from 'node:module';
+		const state=${JSON.stringify(state)};
+		const fake={
+			'./source-checkout.ts':\`import fs from 'node:fs';import {join} from 'node:path';export function checkoutSource(sha,dir){const root=join(dir,'deploy/ack');fs.mkdirSync(root,{recursive:true});fs.writeFileSync(join(root,'preview-material.ts'),'export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>false;');fs.writeFileSync(join(root,'preview-registry-pull.ts'),'export const verifyPreviewPullImages=()=>{};');fs.writeFileSync(join(root,'preview-helm-write.ts'),\\\`import fs from 'node:fs';export async function applyPreviewHelm({env,namespaceUid}){const path=\${JSON.stringify(state)};const s=JSON.parse(fs.readFileSync(path));const release=JSON.parse(fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));s.business.push(namespaceUid);s.deployed={branch:release.source.branch,sourceSha:release.source.sha,recordRun:env.GITHUB_RUN_ID,recordAttempt:env.GITHUB_RUN_ATTEMPT};fs.writeFileSync(path,JSON.stringify(s));return {revision:1};}\\\`);}\`,
+			'./preview-deploy-materials.ts':'export const projectPreviewDeployMaterials=()=>()=>{};',
+			'./preview-platform-access.ts':'export const verifyPreviewPlatformAccess=()=>{};',
+			'./preview-certificate.ts':'export const runPreviewCertificate=()=>{};',
+			'./preview-destroy.ts':\`import fs from 'node:fs';import {createHash} from 'node:crypto';export function destroyPreviewInstallation(slot,uid,work,env){const s=JSON.parse(fs.readFileSync(\${JSON.stringify(state)}));if(uid!==s.live.metadata.uid||env.CONFIRM_DESTROY!==${JSON.stringify(namespace)}+'/'+uid)throw Error('wrong cleanup target');s.deletes.push(uid);delete s.live;delete s.deployed;delete s.marker;const p='agent-infra.agora.io/p2-';Object.assign(s.backup.metadata.annotations,{[p+'destroy-uid']:uid,[p+'destroy-certificate']:'never-issued',[p+'destroy-certificate-sha256']:createHash('sha256').update('').digest('hex')});fs.writeFileSync(\${JSON.stringify(state)},JSON.stringify(s));if(env.FIXTURE_INTERRUPT_REPLACE==='1')throw Error('PREVIEW_DESTROY_INCOMPLETE');}\`,
+		};
+		registerHooks({resolve(s,c,n){return Object.hasOwn(fake,s)?n('data:text/javascript,'+encodeURIComponent(fake[s]),c):n(s,c);}});
+		`,
+		);
+		const release = Buffer.from(
+			JSON.stringify({
+				source: {
+					repository,
+					sha: source,
+					branchSha256: sha(branch),
+					previewSlot: "p2",
+				},
+			}),
+		).toString("base64");
+		const current = () => JSON.parse(readFileSync(state));
+		const run = (
+			id,
+			commit,
+			replace,
+			attempt = "1",
+			selectedSource = source,
+			interrupt = false,
+		) => {
+			writeFileSync(
+				f.event,
+				JSON.stringify({
+					inputs: {
+						command: "deploy",
+						slot: "p2",
+						branch,
+						source_sha: selectedSource,
+						replace,
+					},
+				}),
+			);
+			const env = {
+				...f.env,
+				GITHUB_RUN_ID: id,
+				GITHUB_RUN_ATTEMPT: attempt,
+				GITHUB_SHA: source,
+				GH_TOKEN: "fixture",
+				PREVIEW_PRIVATE_SHA: commit,
+				PREVIEW_TEST_ALLOW_LOGS: "1",
+				PREVIEW_RELEASE: release,
+				FIXTURE_INTERRUPT_REPLACE: interrupt ? "1" : "0",
+			};
+			assert.equal(publishInputs(env).commit, commit);
+			return spawnSync(process.execPath, ["--import", hooks, writer], {
+				env,
+				encoding: "utf8",
+			});
+		};
+		const firstCommit = f.commit();
+		let preparationAttempt = 1;
+		if (oldPhase === "prepared") {
+			const interrupted = run("42", firstCommit, true, "1", source, true);
+			assert.match(interrupted.stderr, /PREVIEW_DESTROY_INCOMPLETE/);
+			assert.equal(current().live, undefined);
+			assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+			assert.deepEqual(current().business, []);
+			preparationAttempt++;
+		}
+		const prepared = run("42", firstCommit, true, String(preparationAttempt));
+		assert.equal(prepared.status, 0, prepared.stderr);
+		assert.equal(JSON.parse(prepared.stdout).state, "replacement-prepared");
+		assert.equal(JSON.parse(prepared.stdout).namespaceUid, newUid);
+		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+		assert.deepEqual(current().business, []);
+		assert.equal(
+			current().live.metadata.labels[mark + "preview-status"],
+			"initializing",
+		);
+		const waiting = run(
+			"42",
+			firstCommit,
+			true,
+			String(preparationAttempt + 1),
+		);
+		assert.equal(waiting.status, 0, waiting.stderr);
+		assert.equal(JSON.parse(waiting.stdout).state, "replacement-prepared");
+		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+		const stale = run("43", firstCommit, false);
+		assert.match(stale.stderr, /PREVIEW_NETWORKPOLICY_INPUT_INVALID/);
+		assert.deepEqual(current().business, []);
+		writeEvidence(newUid, epoch - 1);
+		const expiredCommit = f.commit();
+		assert.throws(() => run("44", expiredCommit, false), /EVIDENCE_EXPIRED/);
+		assert.deepEqual(current().business, []);
+		writeEvidence(newUid);
+		const nextCommit = f.commit();
+		assert.notEqual(nextCommit, firstCommit);
+		const wrongSource = run("44", nextCommit, false, "1", "b".repeat(40));
+		assert.match(wrongSource.stderr, /PREVIEW_REPLACE_TARGET_CHANGED/);
+		assert.deepEqual(current().business, []);
+		const continued = run("45", nextCommit, false);
+		assert.equal(continued.status, 0, continued.stderr);
+		assert.equal(JSON.parse(continued.stdout).revision, 1);
+		assert.deepEqual(current().business, [newUid]);
+		assert.deepEqual(current().deletes, [fixtureNamespaceUid]);
+	});
+}

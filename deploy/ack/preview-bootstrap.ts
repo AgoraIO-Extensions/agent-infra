@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runPreviewCertificate } from "./preview-certificate.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { fencePreviewNamespace } from "./preview-namespace-fence.ts";
+import type { PreviewReplacement } from "./preview-replacement.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { matchesInstalledPreviewSlot, previewSlot } from "./preview-slot.ts";
 import { hostedWriter, updateSlot } from "./preview-slot-writer.ts";
@@ -86,7 +87,7 @@ function readNamespaceMetadata(raw: string, installed: Installation): Metadata |
 	return metadata;
 }
 
-function createNamespace(installed: Installation, writer: Writer, branchHash: string, kube: Client, preparedSource?: string) {
+function createNamespace(installed: Installation, writer: Writer, branchHash: string, kube: Client, preparedSource?: string, replacement?: PreviewReplacement) {
 	const { namespace, environment: selected, installationId, namespaceUid } = installed;
 	const attempt = writer.runId + "/" + writer.attempt;
 	return readNamespaceMetadata(kube(["create", "-f", "-", "-o", "json"], JSON.stringify({
@@ -95,7 +96,7 @@ function createNamespace(installed: Installation, writer: Writer, branchHash: st
 			name: namespace,
 			annotations: {
 				[key + selected + "-created-attempt"]: attempt,
-				[key + selected + "-previous-uid"]: namespaceUid ?? "",
+				[key + selected + "-previous-uid"]: replacement?.oldUid ?? namespaceUid ?? "",
 				[key + selected + "-created-branch-sha256"]: branchHash,
 				...(preparedSource ? { [key + selected + "-prepared-source"]: preparedSource }
 					: { [key + selected + "-bootstrap-attempt"]: attempt }),
@@ -115,16 +116,31 @@ export function preparePreviewNamespace(slot: PreviewInstallationSlot, env: Node
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
 	assert(inputs?.command === "prepare-namespace" && previewSlot(inputs.slot) === selected &&
 		[undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot, "PREVIEW_NAMESPACE_PREPARE_INVALID");
-	const { branch, sourceSha } = previewSource(inputs.branch, inputs.source_sha);
+	return prepareNamespace(slot, kube, writer, previewSource(inputs.branch, inputs.source_sha));
+}
+
+export function prepareReplacementNamespace(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Client, replacement: PreviewReplacement, branch: string) {
+	const writer = hostedWriter(env);
+	const { namespace, release } = loadPreviewLane(slot);
+	assert(replacement.namespace === namespace && replacement.runId === writer.runId && Number(replacement.attempt) <= Number(writer.attempt) &&
+		updateSlot("destroy-receipt", namespace, release, { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: replacement.oldUid }) === "yes", "PREVIEW_BOOTSTRAP_PREDECESSOR_UNVERIFIED");
+	return prepareNamespace(slot, kube, writer, { branch, sourceSha: replacement.sourceSha }, replacement);
+}
+
+function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: Writer,
+	{ branch, sourceSha }: ReturnType<typeof previewSource>, replacement?: PreviewReplacement) {
+	const selected = previewSlot(slot.id);
 	const { namespace, cluster } = loadPreviewLane(slot);
 	const { value: installed } = installation(slot, selected, namespace);
 	assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === cluster.kubeSystemUid, invalid);
 	const branchHash = createHash("sha256").update(branch).digest("hex");
+	assert(!replacement || (replacement.slot === selected && replacement.installationId === installed.installationId &&
+		!installed.namespaceUid && replacement.branchSha256 === branchHash), "PREVIEW_REPLACE_TARGET_CHANGED");
 	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let live = read();
 	if (!live) {
 		assert(!installed.namespaceUid, "PREVIEW_NAMESPACE_PREPARE_INVALID");
-		live = createNamespace(installed, writer, branchHash, kube, sourceSha);
+		live = createNamespace(installed, writer, branchHash, kube, sourceSha, replacement);
 	}
 	const current = read();
 	assert(live && current && live.uid === current.uid && current.resourceVersion &&
@@ -134,8 +150,10 @@ export function preparePreviewNamespace(slot: PreviewInstallationSlot, env: Node
 		!current.annotations?.[key + selected + "-bootstrap-attempt"] &&
 		!current.annotations?.[key + selected + "-destroy-uid"] &&
 		current.annotations?.[key + selected + "-created-branch-sha256"] === branchHash &&
-		current.annotations[key + selected + "-prepared-source"] === sourceSha, "PREVIEW_NAMESPACE_PREPARE_INVALID");
-	return { slot: selected, state: "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
+		current.annotations[key + selected + "-prepared-source"] === sourceSha &&
+		current.annotations[key + selected + "-previous-uid"] === (replacement?.oldUid ?? "") &&
+		(!replacement || (current.uid !== replacement.oldUid && current.annotations[key + selected + "-created-attempt"]?.startsWith(writer.runId + "/"))), "PREVIEW_NAMESPACE_PREPARE_INVALID");
+	return { slot: selected, state: replacement ? "replacement-prepared" as const : "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
 }
 
 export function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client) {
