@@ -5047,19 +5047,33 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				}),
 			).toBeNull();
 
+			const writeResourcePolicy = async (policy: typeof retry.policy) => {
+				const [written] =
+					await client`update platform.session_sandbox_allocations
+					set resource_policy = ${JSON.stringify(policy)}::text::jsonb
+					where conversation_id = ${created.result.conversationId}
+					returning resource_policy`;
+				expect(written?.resource_policy).toEqual(policy);
+			};
 			for (const field of [
 				"configurationRevision",
 				"workloadRevision",
 				"managementFence",
 				"imageDigest",
 			] as const) {
-				await client`update platform.session_sandbox_allocations set resource_policy = ${JSON.stringify({ ...retry.policy, [field]: field === "imageDigest" ? "sha256:stale" : Number(retry.policy[field]) + 1 })}::jsonb where conversation_id = ${created.result.conversationId}`;
+				await writeResourcePolicy({
+					...retry.policy,
+					[field]:
+						field === "imageDigest"
+							? "sha256:stale"
+							: Number(retry.policy[field]) + 1,
+				});
 				expect(
 					(await store.readRuntimeState({ claim: business.claim }))
 						?.sandboxResource,
 				).toBeNull();
 			}
-			await client`update platform.session_sandbox_allocations set resource_policy = ${JSON.stringify(retry.policy)}::jsonb where conversation_id = ${created.result.conversationId}`;
+			await writeResourcePolicy(retry.policy);
 
 			// Simulate the original reconciliation being requested again; no new allocation.
 			await client`update platform.outbox_items set status = 'pending', available_at = now() where id = ${itemId}`;
@@ -5094,7 +5108,7 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 				(await store.readRuntimeState({ claim: business.claim }))
 					?.sandboxResource,
 			).toBeNull();
-			await client`update platform.session_sandbox_allocations set resource_policy = ${JSON.stringify(recheck.policy)}::jsonb where conversation_id = ${created.result.conversationId}`;
+			await writeResourcePolicy(recheck.policy);
 
 			for (const operation of ["prepare", "record"] as const) {
 				await client`update platform.outbox_items set available_at = now() where id = ${itemId}`;
