@@ -44,17 +44,14 @@ const reasoningTagAlternatives = reasoningNames
 const xmlNameStartChars = String.raw`:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}`;
 const xmlNameChars =
 	xmlNameStartChars + String.raw`0-9.\u00B7\u0300-\u036F\u203F-\u2040-`;
-const attributeName = `(?-i:[${xmlNameStartChars}][${xmlNameChars}]*)`;
+const xmlNameStart = new RegExp(`[${xmlNameStartChars}]`, "u");
+const xmlNameCharacter = new RegExp(`[${xmlNameChars}]`, "u");
+const whitespaceCharacter = /\s/u;
+const unquotedAttributeCharacter = /[^\s"'<>]/u;
 // U+D800–U+DB7F can begin a UTF-16 pair in the XML name range U+10000–U+EFFFF.
-const splitAttributeName = String.raw`\s+(?:${attributeName})?[\uD800-\uDB7F]`;
-const attributeValueStart = `\\s+${attributeName}\\s*=\\s*`;
-const quotedAttribute = `(?:"[^"]*"|'[^']*')`;
-const attributeValue = `(?:${quotedAttribute}|[^\\s"'<>]+)`;
-const attributes = `(?:\\s+${attributeName}(?:\\s*=\\s*${attributeValue})?)*`;
-const openingTagEnd = `${attributes}\\s*/?>`;
-const findReasoningTag = new RegExp(
-	`</(?:${reasoningTagAlternatives})\\s*>|<(?:${reasoningTagAlternatives})${openingTagEnd}` +
-		`|</(?:${reasoningTag})${openingTagEnd}|</?(?:${reasoningTag})${attributes}${attributeValueStart}${quotedAttribute}`,
+const supplementaryNamePrefix = /[\uD800-\uDB7F]/u;
+const findReasoningHead = new RegExp(
+	`<(/?)(?:${reasoningTagAlternatives})(?=[\\s/>]|$)`,
 	"giu",
 );
 const reasoningNamePrefixes = new Set(
@@ -67,9 +64,7 @@ const reasoningNamePrefixes = new Set(
 	),
 );
 const trailingNamePrefix = `(?:${[...reasoningNamePrefixes].join("|")})$`;
-const incompleteAttributeValue = `(?:"([^"]*)|'([^']*))`;
-const incompleteTag = `${trailingNamePrefix}|</(?:${reasoningTag})\\s*$|<(?:${reasoningTag})${attributes}(?:${attributeValueStart}${incompleteAttributeValue}?|${splitAttributeName}|\\s*/?)$`;
-const incompleteClosingValue = `</(?:${reasoningTag})${attributes}${attributeValueStart}${incompleteAttributeValue}$`;
+const findIncompleteName = new RegExp(trailingNamePrefix, "iu");
 const possibleReasoningTag = new RegExp(
 	`</?(?:${reasoningTag})(?=[\\s/>]|$)|${trailingNamePrefix}`,
 	"iu",
@@ -85,66 +80,154 @@ type ReasoningToken = ReasoningRange & {
 };
 type ReasoningOpening = { start: number; end?: number; firstClose?: number };
 
-function scanReasoningTags(text: string): ReasoningToken[] {
-	const tokens: ReasoningToken[] = [];
-	for (const tag of text.matchAll(findReasoningTag)) {
-		// Each spelling, including its Unicode case equivalents, matches one alternative.
-		const alternative =
-			tag.findIndex((value, index) => index > 0 && value !== undefined) - 1;
-		let kind: ReasoningToken["kind"] = "literal";
-		if (alternative >= 0) {
-			if (alternative < reasoningNames.length) kind = "close";
-			else kind = tag[0].endsWith("/>") ? "selfClosing" : "open";
+const tailState = {
+	afterTagNameOrQuotedValue: 1,
+	afterWhitespace: 2,
+	inName: 4,
+	afterName: 8,
+	beforeValue: 16,
+	inUnquotedValue: 32,
+	afterSlash: 64,
+};
+const canEndTail =
+	tailState.afterTagNameOrQuotedValue |
+	tailState.afterWhitespace |
+	tailState.inName |
+	tailState.inUnquotedValue;
+
+function advanceTagTail(state: number, character: string): number {
+	// A character can be both XML NameChar and JavaScript whitespace.
+	// Keep the distinct states once each instead of retrying how the prefix was divided.
+	let next = 0;
+	if (whitespaceCharacter.test(character)) {
+		if (state & canEndTail) next |= tailState.afterWhitespace;
+		if (state & (tailState.inName | tailState.afterName))
+			next |= tailState.afterName;
+		if (state & tailState.beforeValue) next |= tailState.beforeValue;
+	}
+	if (
+		(state & tailState.afterWhitespace && xmlNameStart.test(character)) ||
+		(state & tailState.inName && xmlNameCharacter.test(character))
+	)
+		next |= tailState.inName;
+	if (character === "=" && state & (tailState.inName | tailState.afterName))
+		next |= tailState.beforeValue;
+	if (character === "/" && state & canEndTail) next |= tailState.afterSlash;
+	if (
+		state & (tailState.beforeValue | tailState.inUnquotedValue) &&
+		unquotedAttributeCharacter.test(character)
+	)
+		next |= tailState.inUnquotedValue;
+	return next;
+}
+
+type TagTail = {
+	end?: number;
+	quotedThrough?: number;
+	incomplete?: boolean;
+	unterminatedValueStart?: number;
+};
+
+function scanTagTail(text: string, start: number): TagTail {
+	let state = tailState.afterTagNameOrQuotedValue;
+	let quotedThrough: number | undefined;
+	for (let offset = start; offset < text.length; ) {
+		const character = String.fromCodePoint(text.codePointAt(offset) ?? 0);
+		if (character === ">" && state & (canEndTail | tailState.afterSlash))
+			return { end: offset + 1 };
+		if (
+			(character === '"' || character === "'") &&
+			state & tailState.beforeValue
+		) {
+			// Closed values shield their contents from later head scans.
+			const close = text.indexOf(character, offset + 1);
+			if (close === -1)
+				return {
+					quotedThrough,
+					incomplete: true,
+					unterminatedValueStart: offset + 1,
+				};
+			quotedThrough = close + 1;
+			offset = quotedThrough;
+			state = tailState.afterTagNameOrQuotedValue;
+			continue;
 		}
-		tokens.push({
-			nameIndex: alternative % reasoningNames.length,
-			kind,
-			start: tag.index,
-			end: tag.index + tag[0].length,
-		});
+		const next = advanceTagTail(state, character);
+		if (next === 0)
+			return {
+				quotedThrough,
+				incomplete:
+					offset + 1 === text.length &&
+					Boolean(state & (tailState.afterWhitespace | tailState.inName)) &&
+					supplementaryNamePrefix.test(character),
+			};
+		state = next;
+		offset += character.length;
 	}
-	return tokens;
+	return { quotedThrough, incomplete: true };
 }
 
-function findUncoveredSuffix(
-	text: string,
-	tokens: readonly ReasoningToken[],
-	pattern: string,
-) {
-	const matcher = new RegExp(pattern, "giu");
-	let match = matcher.exec(text);
-	for (const token of tokens) {
-		if (!match || match.index < token.start) break;
-		if (match.index >= token.end) continue;
-		if (match.index === token.start && token.kind === "literal") break;
-		matcher.lastIndex = token.end;
-		match = matcher.exec(text);
+type IncompleteReasoningTag = {
+	start: number;
+	unterminatedOpeningValue?: string;
+};
+
+function scanReasoningTags(text: string) {
+	const tokens: ReasoningToken[] = [];
+	let incomplete: IncompleteReasoningTag | undefined;
+	let unresolvedClosingValue: number | undefined;
+	let shieldedUntil = 0;
+	for (const head of text.matchAll(findReasoningHead)) {
+		if (head.index < shieldedUntil) continue;
+		const start = head.index;
+		const headEnd = start + head[0].length;
+		const closing = head[1] === "/";
+		const nameIndex =
+			head.findIndex((value, index) => index >= 2 && value !== undefined) - 2;
+		const tail = scanTagTail(text, headEnd);
+		if (tail.end !== undefined) {
+			let kind: ReasoningToken["kind"];
+			if (closing) {
+				kind =
+					text.slice(headEnd, tail.end - 1).trim() === "" ? "close" : "literal";
+			} else {
+				kind = text[tail.end - 2] === "/" ? "selfClosing" : "open";
+			}
+			tokens.push({ start, end: tail.end, nameIndex, kind });
+			shieldedUntil = tail.end;
+			continue;
+		}
+		if (tail.quotedThrough !== undefined) {
+			tokens.push({
+				start,
+				end: tail.quotedThrough,
+				nameIndex,
+				kind: "literal",
+			});
+			shieldedUntil = tail.quotedThrough;
+		}
+		if (!tail.incomplete) continue;
+		const valueStart = tail.unterminatedValueStart;
+		if (!closing) {
+			incomplete ??= {
+				start,
+				unterminatedOpeningValue:
+					valueStart === undefined ? undefined : text.slice(valueStart),
+			};
+		} else if (
+			valueStart !== undefined &&
+			unresolvedClosingValue === undefined
+		) {
+			const possibleTag = possibleReasoningTag.exec(text.slice(valueStart));
+			if (possibleTag) unresolvedClosingValue = valueStart + possibleTag.index;
+		} else if (text.slice(headEnd).trim() === "") {
+			incomplete ??= { start };
+		}
 	}
-	return match;
-}
-
-function scanIncompleteReasoningTag(
-	text: string,
-	tokens: readonly ReasoningToken[],
-) {
-	const match = findUncoveredSuffix(text, tokens, incompleteTag);
-	if (match)
-		return {
-			start: match.index,
-			unterminatedOpeningValue: match[1] ?? match[2],
-		};
-}
-
-function unresolvedClosingValueStart(
-	text: string,
-	tokens: readonly ReasoningToken[],
-): number | undefined {
-	const match = findUncoveredSuffix(text, tokens, incompleteClosingValue);
-	const value = match?.[1] ?? match?.[2];
-	if (value === undefined) return undefined;
-	const possibleTag = possibleReasoningTag.exec(value);
-	// Only the potential tag inside the unresolved value can change meaning.
-	if (possibleTag) return text.length - value.length + possibleTag.index;
+	const lastPrefix = findIncompleteName.exec(text);
+	if (!incomplete && lastPrefix && lastPrefix.index >= shieldedUntil)
+		incomplete = { start: lastPrefix.index };
+	return { tokens, incomplete, unresolvedClosingValue };
 }
 
 function parseReasoningTags(tokens: readonly ReasoningToken[]) {
@@ -214,16 +297,15 @@ function removeReasoningRanges(
 /** Project the available prefix, withholding text after a possible reasoning opener. */
 export function projectWecomVisibleDeltas(deltas: readonly string[]): string {
 	const text = deltas.join("");
-	const tokens = scanReasoningTags(text);
+	const { tokens, incomplete, unresolvedClosingValue } =
+		scanReasoningTags(text);
 	const { openings, orphanClosers } = parseReasoningTags(tokens);
-	const incomplete = scanIncompleteReasoningTag(text, tokens);
 	const ranges = reasoningRanges(openings, text.length);
 	const extraRanges: ReasoningRange[] = [];
 	if (incomplete)
 		extraRanges.push({ start: incomplete.start, end: text.length });
-	const unresolvedValue = unresolvedClosingValueStart(text, tokens);
-	if (unresolvedValue !== undefined)
-		extraRanges.push({ start: unresolvedValue, end: text.length });
+	if (unresolvedClosingValue !== undefined)
+		extraRanges.push({ start: unresolvedClosingValue, end: text.length });
 
 	let nextRange = 0;
 	let nextCloser = 0;
@@ -298,6 +380,7 @@ function originalReasoningMarkers(
 	text: string,
 	tokens: readonly ReasoningToken[],
 	openings: readonly ReasoningOpening[],
+	incomplete: IncompleteReasoningTag | undefined,
 ): FinalReasoningMarker[] {
 	const lineStarts = new Map<number, number>();
 	for (const prefix of text.matchAll(lineTagBoundary))
@@ -317,7 +400,6 @@ function originalReasoningMarkers(
 			end,
 			lineStart: unfinished.has(start) ? lineStarts.get(start) : undefined,
 		}));
-	const incomplete = scanIncompleteReasoningTag(text, tokens);
 	if (incomplete?.unterminatedOpeningValue?.includes(">")) {
 		const { start } = incomplete;
 		const lineStart = lineStarts.get(start);
@@ -407,9 +489,9 @@ function stripRemainingReasoningTags({
 
 /** Hide matched reasoning and keep the remaining Hermes completion stages in order. */
 export function cleanWecomFinalAnswer(text: string): string {
-	const tokens = scanReasoningTags(text);
+	const { tokens, incomplete } = scanReasoningTags(text);
 	const { openings } = parseReasoningTags(tokens);
-	const markers = originalReasoningMarkers(text, tokens, openings);
+	const markers = originalReasoningMarkers(text, tokens, openings, incomplete);
 	const withoutReasoning = omitFinalRanges(
 		{ text, markers },
 		reasoningRanges(openings),

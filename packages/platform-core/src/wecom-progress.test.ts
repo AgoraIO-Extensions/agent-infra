@@ -396,6 +396,36 @@ describe("normal WeCom stream", () => {
 			updates: ["前文", null, "前文后文"],
 		},
 		{
+			name: "XML name characters that can also separate attributes",
+			deltas: [
+				'前文<think a\u16801="sample" \u1680',
+				'="second" data=\uFEFF"third">隐藏',
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		{
+			name: "an actual assignment after a name and whitespace",
+			deltas: [
+				"前文<think>隐藏",
+				'</thought \u1680="示例</think>">隐藏尾段',
+				"</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		},
+		...[16, 64, 256].map((count) => ({
+			name: `a tag with ${count} assigned attributes`,
+			deltas: [
+				"前文<think",
+				Array.from(
+					{ length: count },
+					(_, index) => ` note-${index}="示例"`,
+				).join(""),
+				">隐藏</think>后文",
+			],
+			updates: ["前文", null, "前文后文"],
+		})),
+		{
 			name: "a self-closing closing lookalike",
 			deltas: ["前文<think>思考开头", "</think/>隐藏尾段", "</think>后文"],
 			updates: ["前文", null, "前文后文"],

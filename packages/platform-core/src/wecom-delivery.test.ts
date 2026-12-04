@@ -676,7 +676,7 @@ async function sentFor(changes: Partial<WecomDeliveryClaimV1>) {
 	return { f, input: f.sender.send.mock.calls[0]?.[0] };
 }
 
-it.each([
+it.each<[textDeltas: string[], expected: string]>([
 	[["<Th", "ink>私有</th", "ink>答案🙂"], "答案🙂"],
 	[
 		["前文<Th", "InK>隔离样本</think>正文🙂<thought>隐藏</THOUGHT>尾段"],
@@ -880,6 +880,30 @@ it.each([
 		['前文<think \u0345a="sample">字面后文'],
 		'前文<think \u0345a="sample">字面后文',
 	],
+	[
+		[
+			'前文<think a\u16801="sample" \u1680="second" data=\uFEFF"third">隐藏</think>后文',
+		],
+		"前文后文",
+	],
+	[
+		[
+			"前文<think>隐藏",
+			'</thought \u1680="示例</think>">隐藏尾段',
+			"</think>后文",
+		],
+		"前文后文",
+	],
+	...[16, 64, 256].map<[string[], string]>((count) => [
+		[
+			"前文<think",
+			Array.from({ length: count }, (_, index) => ` note-${index}="示例"`).join(
+				"",
+			),
+			">隐藏</think>后文",
+		],
+		"前文后文",
+	]),
 	[["前文<think>隔离样本", "</think>正文"], "前文正文"],
 	[["请使用 <think> 标签", "说明规则"], "请使用 标签说明规则"],
 	[["请使用 <th", "reshold> 参数"], "请使用 <threshold> 参数"],
