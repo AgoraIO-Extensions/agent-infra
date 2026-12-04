@@ -18,8 +18,11 @@
    `agent.volume.reclamation.started` 与 `agent.volume.reclamation.completed` 事件中。
    如果结果不明，沿原目标查询并保留仍在场的卷。重复执行已完成的原目标只回读回执。
 
-Kubernetes 预演和执行读取目标 PVC，列出同 namespace 的 Pod、StatefulSet、Deployment、
-ReplicaSet、DaemonSet、Job 和 CronJob。若 API discovery 列出 `agents.x-k8s.io`，亦须读取
-同 namespace 的 `Sandbox` 声明。无法确认已注册 API 或完整模板时保留目标。执行另需在精确获准的 PVC 名称上有 `delete`。
+Kubernetes 预演和执行读取目标 PVC，并在同 namespace 分页列出 PVC，检查 `dataSource` 和
+`dataSourceRef` 的克隆来源。只要同 namespace PVC 仍保有来源指针，就保留源卷。入口还列出
+Pod、StatefulSet、Deployment、ReplicaSet、DaemonSet、Job 和 CronJob。若 API discovery
+列出 `agents.x-k8s.io`，亦须读取同 namespace 的 `Sandbox` 声明。无法确认已注册 API、
+完整 PVC 列表或完整模板时保留目标。预演和执行都需要同 namespace PVC 的 `get` 和 `list` 权限，
+执行另需在精确获准的 PVC 名称上有 `delete` 权限。
 预演使用只读数据库事务。执行需能锁定 Agent 和应用管理行、读取资格所需证据及追加审计。
 给临时身份的权限限于本次窗口，按仓库正式发布流程提供并收回。
