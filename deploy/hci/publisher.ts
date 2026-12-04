@@ -399,10 +399,12 @@ export async function publish(
 	}
 
 	if (entry) {
+		// Once commit intent exists, apply can only read Portal and reconcile the journal.
+		const recovering = command === "apply" && entry.plan.phase === "committing";
 		rejectUnless(
 			entry.plan.candidate === input.candidateDigest &&
 				sha.test(entry.plan.executor) &&
-				(readOnly || entry.plan.executor === input.executor),
+				(readOnly || recovering || entry.plan.executor === input.executor),
 			"PLAN_DRIFT",
 		);
 	}

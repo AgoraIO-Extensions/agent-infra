@@ -125,19 +125,39 @@ test("commit recovery reads the original task and live release and persists outc
 	assert.equal((await publish("verify", input, runtime)).verifiedRevision, 24);
 });
 
-test("a newer main can recover status and verify while writes stay bound to the original executor", async () => {
-	const { input, runtime, setStatus, setRevision, setSite } =
-		publicationFixture();
-	await publish("plan", input, runtime);
-	await publish("apply", input, runtime);
-	const written = await runtime.journal.read(input.candidateDigest);
+test("a newer main can persist recovery through apply without writing to Portal", async () => {
+	const {
+		input,
+		runtime,
+		requests,
+		setStatus,
+		setRevision,
+		setSite,
+		setTaskUnavailable,
+	} = publicationFixture({ loseCommitReadback: true });
 	const later = { ...input, executor: "e".repeat(40) };
+	const protectedRuntime = {
+		...runtime,
+		prepare: async () => {
+			throw new Error("unexpected material preparation");
+		},
+	};
+	await publish("plan", input, runtime);
 	await assert.rejects(publish("apply", later, runtime), {
 		message: "PLAN_DRIFT",
 	});
+	await publish("apply", input, runtime);
+	const written = await runtime.journal.read(input.candidateDigest);
+	assert(written);
+	assert.deepEqual(written.plan.commitResult, {
+		portalStatus: "unknown",
+		observedRevision: 23,
+	});
+	const previousWrites = [...requests];
 	await assert.rejects(publish("plan", later, runtime), {
 		message: "PLAN_DRIFT",
 	});
+	setTaskUnavailable(false);
 	setStatus("deployed-successful");
 	assert.equal((await publish("status", later, runtime)).observedRevision, 23);
 	await assert.rejects(publish("verify", later, runtime), {
@@ -154,6 +174,22 @@ test("a newer main can recover status and verify while writes stay bound to the 
 	setSite(live);
 	assert.equal((await publish("verify", later, runtime)).verifiedRevision, 24);
 	assert.deepEqual(await runtime.journal.read(input.candidateDigest), written);
+	const recovered = await runWorkflow(
+		workflowEnv(later, "apply"),
+		protectedRuntime,
+	);
+	assert("portalStatus" in recovered);
+	assert.equal(recovered.portalStatus, "deployed-successful");
+	assert.equal(recovered.observedRevision, 24);
+	const after = await runtime.journal.read(input.candidateDigest);
+	assert(after);
+	assert.notEqual(after.version, written.version);
+	assert.deepEqual(after.plan, {
+		...written.plan,
+		commitResult: { portalStatus: "deployed-successful", observedRevision: 24 },
+	});
+	assert.deepEqual(requests, previousWrites);
+	assert.equal(requests.filter((path) => path.endsWith("/commit")).length, 1);
 });
 
 test("unknown creation leaves its recorded task pending and never recreates it", async () => {
@@ -549,19 +585,23 @@ function publicationFixture(
 	};
 }
 
-test("protected workflow refuses a branch dispatch and missing supplier binding", async () => {
-	const env = {
+function workflowEnv(input = dispatch, command = "plan") {
+	return {
 		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
 		GITHUB_EVENT_NAME: "workflow_dispatch",
 		GITHUB_REF: "refs/heads/main",
 		GITHUB_REF_PROTECTED: "true",
 		GITHUB_WORKFLOW_REF:
 			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-agents-anywhere-hci.yml@refs/heads/main",
-		GITHUB_SHA: dispatch.executor,
-		HCI_COMMAND: "plan",
-		HCI_CANDIDATE: dispatch.privateCommit,
-		HCI_CANDIDATE_DIGEST: dispatch.candidateDigest,
+		GITHUB_SHA: input.executor,
+		HCI_COMMAND: command,
+		HCI_CANDIDATE: input.privateCommit,
+		HCI_CANDIDATE_DIGEST: input.candidateDigest,
 	};
+}
+
+test("protected workflow refuses a branch dispatch and missing supplier binding", async () => {
+	const env = workflowEnv();
 	await assert.rejects(
 		runWorkflow({ ...env, GITHUB_REF: "refs/heads/other" }),
 		{ message: "UNTRUSTED_SUPPLIER_WORKFLOW" },

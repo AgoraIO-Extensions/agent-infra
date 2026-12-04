@@ -22,6 +22,7 @@ const data = {
 	"employee-grant.json": Buffer.from("sample grant"),
 	"worker-token": Buffer.from("sample worker material"),
 };
+const claimPath = `/api/v1/namespaces/${target.namespace}/persistentvolumeclaims/agents-anywhere-adapter-operations`;
 
 test("prepare creates only the named objects and retries through readback", async () => {
 	const { transport, writes } = clusterFixture();
@@ -65,8 +66,35 @@ test("Kubernetes 1.16 can canonicalize the approved PVC capacity on readback", a
 	assert.deepEqual(writes, ["secrets", "persistentvolumeclaims"]);
 });
 
+test("prepare and verify reuse a PVC with equivalent DecimalSI or exponent capacity", async () => {
+	const { transport, writes, objects } = clusterFixture();
+	const approved = { ...spec, storage: { ...spec.storage, size: "1000Mi" } };
+	const prepared = await prepareMaterials(transport, approved, data);
+	const claim = objects.get(claimPath);
+	assert(claim);
+	const { requests } = (
+		claim.spec as { resources: { requests: { storage: string } } }
+	).resources;
+
+	for (const equivalent of ["1048576k", "1048576e3"]) {
+		requests.storage = equivalent;
+		assert.deepEqual(
+			await prepareMaterials(transport, approved, data),
+			prepared,
+		);
+		assert.deepEqual(
+			await verifyMaterials(transport, approved, data),
+			prepared,
+		);
+	}
+	requests.storage = "1048575999";
+	await assert.rejects(verifyMaterials(transport, approved, data), {
+		message: "MATERIAL_PVC_MISMATCH",
+	});
+	assert.deepEqual(writes, ["secrets", "persistentvolumeclaims"]);
+});
+
 test("named PVC readback rejects changes to volume binding, data source or identity", async () => {
-	const path = `/api/v1/namespaces/${target.namespace}/persistentvolumeclaims/agents-anywhere-adapter-operations`;
 	for (const binding of [
 		{ selector: { matchLabels: { volume: "other" } } },
 		{ dataSource: { kind: "VolumeSnapshot", name: "other" } },
@@ -74,7 +102,7 @@ test("named PVC readback rejects changes to volume binding, data source or ident
 	]) {
 		const { transport, writes, objects } = clusterFixture();
 		await prepareMaterials(transport, spec, data);
-		const claim = objects.get(path);
+		const claim = objects.get(claimPath);
 		assert(claim);
 		claim.spec = { ...(claim.spec as object), ...binding };
 		await assert.rejects(verifyMaterials(transport, spec, data), {
@@ -85,7 +113,7 @@ test("named PVC readback rejects changes to volume binding, data source or ident
 
 	const { transport, writes, objects } = clusterFixture();
 	await prepareMaterials(transport, spec, data);
-	const claim = objects.get(path);
+	const claim = objects.get(claimPath);
 	assert(claim);
 	claim.metadata = { ...(claim.metadata as object), namespace: "other" };
 	await assert.rejects(prepareMaterials(transport, spec, data), {
