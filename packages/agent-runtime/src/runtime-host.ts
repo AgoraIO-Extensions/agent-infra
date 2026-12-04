@@ -3697,13 +3697,17 @@ export class RuntimeHost {
 		}
 		return {
 			schemaVersion: 1,
-			// The legacy replay response is still V1-only. Operation facts cross the
-			// process boundary through the streaming endpoint below, whose event
-			// contract preserves the versioned RuntimeEvent union.
-			// #2979：思考过程同为 V2 事件，按版本过滤，不会进入 V1 replay。
-			events: events.data.filter(
-				(event): event is RuntimeEventV1 => event.schemaVersion === 1,
-			),
+			events: events.data.flatMap<RuntimeEventV1>((event) => {
+				if (event.schemaVersion === 1) return [event];
+				if (event.type !== "text" || !event.payload.delta) return [];
+				return [
+					{
+						...event,
+						schemaVersion: 1,
+						payload: { delta: event.payload.delta },
+					},
+				];
+			}),
 		};
 	}
 

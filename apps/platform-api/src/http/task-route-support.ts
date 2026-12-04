@@ -349,6 +349,7 @@ export function taskProjection(detail: ConversationExecutionDetailV1) {
  * 持久游标；其他事件按会话投影原样输出。
  */
 export function taskEventProjection(event: ConversationQueryEventV1) {
+	if (event.eventType === "text.phase") return undefined;
 	if (event.eventType === "reasoning.delta") {
 		// 仍完整校验持久事件，损坏的记录照常失败而不是被静默跳过。
 		eventProjection(event);
