@@ -1774,8 +1774,8 @@ export class PostgresWecomChannelV1
 				lease_until=least(${wecomStreamDeadline(this.#sql)},now()+(${delayMs}::bigint*interval '1 millisecond')),updated_at=now()
 				where r.id=${claim.receiptId} and r.fence=${claim.fence}
 					and r.actor_id=${claim.actorId} and r.scope=${this.#sql.json({ ...claim.scope })}
-					and r.final_route is null and r.stream_revalidation_notice is not null
-					and ((r.delivery_status='sending' and r.stream_status='notice_sending')
+					and r.final_route is null
+					and ((r.delivery_status='sending' and r.stream_status='notice_sending' and r.stream_revalidation_notice is not null)
 						or (r.delivery_status='claimed' and r.stream_status='open'))`;
 			return;
 		}

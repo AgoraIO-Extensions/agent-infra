@@ -1464,15 +1464,21 @@ export function createWecomDeliveryV1(dependencies: {
 			claim.traceId ?? claim.receiptId,
 		);
 	}
-	async function deferUnsubmittedNotice(claim: WecomDeliveryClaimV1) {
+	async function deferUnsubmittedNotice(
+		claim: WecomDeliveryClaimV1,
+		noticePrepared = true,
+	) {
 		const remaining = Date.parse(claim.replyExpiresAt) - clock();
-		if (remaining <= 0) {
+		if (noticePrepared && remaining <= 0) {
 			await dependencies.store.finish(claim, "expired_unaccepted");
 			return;
 		}
 		await dependencies.store.defer(
 			claim,
-			Math.min(wecomRevalidationBackoffMsV1(claim.fence), remaining),
+			Math.min(
+				wecomRevalidationBackoffMsV1(claim.fence),
+				Math.max(0, remaining),
+			),
 			"notice_unsubmitted",
 		);
 	}
@@ -1758,16 +1764,18 @@ export function createWecomDeliveryV1(dependencies: {
 				return true;
 			}
 			const intent = active ? "active" : timedOut ? "window_notice" : undefined;
-			const prepared = intent
-				? await dependencies.store.prepare(
-						claim,
-						current.authority,
-						media,
-						intent,
-					)
-				: await dependencies.store.prepare(claim, current.authority, media);
+			const nativeWindowNotice =
+				claim.nativeStream && intent === "window_notice";
+			const prepared = await (intent
+				? dependencies.store.prepare(claim, current.authority, media, intent)
+				: dependencies.store.prepare(claim, current.authority, media)
+			).catch((error: unknown) => {
+				if (!nativeWindowNotice) throw error;
+				return false;
+			});
 			if (!prepared) {
-				if (resumingWindowNotice) await deferUnsubmittedNotice(claim);
+				if (nativeWindowNotice)
+					await deferUnsubmittedNotice(claim, resumingWindowNotice);
 				return true;
 			}
 			const revalidate = async (reserveWaitingFrame?: true) => {
@@ -1817,8 +1825,7 @@ export function createWecomDeliveryV1(dependencies: {
 				status = "unknown";
 			}
 			if (
-				claim.nativeStream &&
-				intent === "window_notice" &&
+				nativeWindowNotice &&
 				(status === "retry_unsubmitted" ||
 					status === "revalidation_unavailable")
 			) {

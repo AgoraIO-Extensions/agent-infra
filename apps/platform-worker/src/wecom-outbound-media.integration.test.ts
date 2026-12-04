@@ -1615,6 +1615,9 @@ it.each([
 	["fallback-processing", "recover"],
 	["window", "late-result"],
 	["window", "prepare-race"],
+	["window", "first-prepare-race"],
+	["window", "first-prepare-query"],
+	["window", "first-prepare-terminal"],
 	["window", "denied"],
 	["fallback", "denied"],
 	["window", "ack-unknown"],
@@ -1743,11 +1746,16 @@ it.each([
 		const receipt = await readReceipt();
 		if (!receipt) throw new Error("Expected original receipt");
 		const displayedText = "已展示的部分回复";
+		const initialPrepareRace =
+			fault === "first-prepare-race" ||
+			fault === "first-prepare-query" ||
+			fault === "first-prepare-terminal";
 		const recoverWindow =
 			kind === "window" &&
 			(fault === "recover" ||
 				fault === "late-result" ||
-				fault === "prepare-race");
+				fault === "prepare-race" ||
+				initialPrepareRace);
 		const sentAfterRetry = fault === "recover" || recoverWindow;
 		if (kind === "fallback" || recoverWindow)
 			await persistResults(
@@ -1774,8 +1782,100 @@ it.each([
 		if (fault === "deadline")
 			await sql`update platform.wecom_receipts set stream_started_at=clock_timestamp()-interval '310 seconds' where id=${receipt.id}`;
 		else
-			await sql`update platform.wecom_receipts set expires_at=clock_timestamp()+interval '20 seconds' where id=${receipt.id}`;
+			await sql`update platform.wecom_receipts
+				set expires_at=clock_timestamp()+(${initialPrepareRace ? 6 : 20}::int*interval '1 second')
+				where id=${receipt.id}`;
 		const deadline = (await readReceipt())?.deadline;
+		const finalFrames = () =>
+			provider.replies.filter((frame) => frame.stream.finish);
+		const raceWindowPrepare = async (noticeType: false | null) => {
+			const queryFailure = fault === "first-prepare-query";
+			let prepareInterrupted = false;
+			const prepare = PostgresWecomChannelV1.prototype.prepare;
+			const race = vi
+				.spyOn(PostgresWecomChannelV1.prototype, "prepare")
+				.mockImplementationOnce(async function (
+					this: PostgresWecomChannelV1,
+					claim,
+					authority,
+					media,
+					intent,
+				) {
+					expect(claim.receiptId).toBe(receipt.id);
+					expect(intent).toBe("window_notice");
+					if (queryFailure) {
+						prepareInterrupted = true;
+						throw new Error("Fixture prepare query unavailable");
+					}
+					await sql`update platform.agent_applications set service_availability='updating',
+					management_revision=management_revision+1 where agent_id=${base.agentId}`;
+					prepareInterrupted = !(await prepare.call(
+						this,
+						claim,
+						authority,
+						media,
+						intent,
+					));
+					return !prepareInterrupted;
+				});
+			try {
+				await original.dispatch();
+				expect(prepareInterrupted).toBe(true);
+				expect(finalFrames()).toHaveLength(0);
+				expect(await readReceipt()).toMatchObject({
+					id: receipt.id,
+					execution_id: receipt.execution_id,
+					delivery_status: "claimed",
+					stream_status: "open",
+					stream_revalidation_notice: noticeType,
+					final_route: null,
+					bounded: true,
+					deadline,
+				});
+			} finally {
+				race.mockRestore();
+				if (!queryFailure)
+					await sql`update platform.agent_applications set service_availability='ready',
+						management_revision=management_revision+1 where agent_id=${base.agentId}`;
+			}
+		};
+
+		if (initialPrepareRace) {
+			await raceWindowPrepare(null);
+			const terminal = fault === "first-prepare-terminal";
+			if (terminal)
+				await sql`update platform.conversation_executions set status='completed'
+					where execution_id=${receipt.execution_id}`;
+			await expect
+				.poll(
+					async () => {
+						await original.dispatch();
+						return finalFrames().map(({ stream }) => stream.content);
+					},
+					{ timeout: 4_000 },
+				)
+				.toEqual([
+					terminal
+						? `${displayedText}\u200b`
+						: `${displayedText}\n\n当前回复窗口已结束，请到平台查看后续结果`,
+				]);
+			expect(
+				await sql`select clock_timestamp()<expires_at as before_deadline
+				from platform.wecom_receipts where id=${receipt.id}`,
+			).toEqual([{ before_deadline: true }]);
+			await original.dispatch();
+			expect(finalFrames()).toHaveLength(1);
+			expect(await readReceipt()).toMatchObject({
+				id: receipt.id,
+				execution_id: receipt.execution_id,
+				deadline,
+				stream_status: terminal ? "open" : "notice_sent",
+				final_route: terminal ? "passive" : null,
+				stream_revalidation_notice: null,
+				...(terminal ? { delivery_status: "sent" } : {}),
+			});
+			return;
+		}
 		let businessCheck = kind !== "fallback";
 		let noticeLookups = 0;
 		const check = PostgresWecomChannelV1.prototype.maySendContent;
@@ -1802,8 +1902,6 @@ it.each([
 				return check.call(this, claim, purpose);
 			});
 		onTestFinished(() => query.mockRestore());
-		const finalFrames = () =>
-			provider.replies.filter((frame) => frame.stream.finish);
 		if (fault === "ack-crash") {
 			const dispatch = original.dispatch();
 			try {
@@ -1872,46 +1970,7 @@ it.each([
 		await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
 		const recipient = fault === "handoff" ? successor : original;
 		if (fault === "prepare-race") {
-			let rejectedByCas = false;
-			const prepare = PostgresWecomChannelV1.prototype.prepare;
-			const race = vi
-				.spyOn(PostgresWecomChannelV1.prototype, "prepare")
-				.mockImplementationOnce(async function (
-					this: PostgresWecomChannelV1,
-					claim,
-					authority,
-					media,
-					intent,
-				) {
-					expect(claim.receiptId).toBe(receipt.id);
-					await sql`update platform.agent_applications set service_availability='updating',
-					management_revision=management_revision+1 where agent_id=${base.agentId}`;
-					rejectedByCas = !(await prepare.call(
-						this,
-						claim,
-						authority,
-						media,
-						intent,
-					));
-					return !rejectedByCas;
-				});
-			try {
-				await recipient.dispatch();
-				expect(rejectedByCas).toBe(true);
-				expect(finalFrames()).toHaveLength(0);
-				expect(await readReceipt()).toMatchObject({
-					id: receipt.id,
-					execution_id: receipt.execution_id,
-					delivery_status: "claimed",
-					final_route: null,
-					bounded: true,
-					deadline,
-				});
-			} finally {
-				race.mockRestore();
-				await sql`update platform.agent_applications set service_availability='ready',
-					management_revision=management_revision+1 where agent_id=${base.agentId}`;
-			}
+			await raceWindowPrepare(false);
 			await sql`update platform.wecom_receipts set lease_until=now()-interval '1 second' where id=${receipt.id}`;
 		}
 		await recipient.dispatch();
