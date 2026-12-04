@@ -48,6 +48,7 @@ jobs:
       helm_commit: ${{ steps.plan.outputs.helm_commit }}
       deploy_identity: ${{ steps.plan.outputs.deploy_identity }}
       release_identity: ${{ steps.plan.outputs.release_identity }}
+      history_receipt_plan: ${{ steps.plan.outputs.history_receipt_plan }}
       release: ${{ steps.plan.outputs.release }}
       apply: ${{ steps.plan.outputs.apply }}
       approval_required: ${{ steps.plan.outputs.approval_required }}
@@ -192,6 +193,7 @@ jobs:
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
           PLANNED_DEPLOY_IDENTITY: ${{ needs.plan.outputs.deploy_identity }}
           PLANNED_RELEASE: ${{ needs.plan.outputs.release_identity }}
+          PLANNED_HISTORY_RECEIPT: ${{ needs.plan.outputs.history_receipt_plan }}
           PLANNED_HELM_COMMIT: ${{ needs.plan.outputs.helm_commit }}
           PLANNED_REASONS: ${{ needs.plan.outputs.approval_reasons }}
           APPROVAL_RESULT: ${{ needs.approve.result }}
