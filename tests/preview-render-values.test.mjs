@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
 	mkdirSync,
 	mkdtempSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -10,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
@@ -19,7 +21,7 @@ const uid = "12345678-abcd-1234-abcd-123456abcdef";
 const installationId = "abcd1234-abcd-1234-abcd-123456abcdef";
 const templateIds = ["codex", "claude", "opencode", "pi"];
 function fixture(t, id) {
-	const root = mkdtempSync(join(tmpdir(), "preview-render-"));
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-render-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
 	const base = "registry.example/preview-project/agent-infra";
@@ -248,4 +250,71 @@ test("render keeps an unscoped p1 installation on the original shared pull prefi
 		}),
 		/PREVIEW_RENDER_INSTALLATION_INVALID/,
 	);
+});
+
+test("the p2 Helm render uses its protected overlays and blocks production and cross-slot objects", async (t) => {
+	const f = fixture(t, "p2");
+	const host = "preview-p2.example.test";
+	const tlsSecret = "preview-p2-tls";
+	const ingress = {
+		apiVersion: "networking.k8s.io/v1",
+		kind: "Ingress",
+		metadata: { name: "agent-infra-web", namespace: f.namespace },
+		spec: {
+			ingressClassName: "new-magic-nginx",
+			rules: [{ host }],
+			tls: [{ secretName: tlsSecret, hosts: [host] }],
+		},
+	};
+	f.setLane({ ...f.lane, productionHosts: ["prod.example.test"] });
+	const values = f.config(
+		"values-p2.yaml",
+		"publicOrigin: https://" + host + "\n",
+	);
+	const generic = f.config(
+		"values-generic-chart-p2.yaml",
+		"ingress: {enabled: true}\n",
+	);
+	const overlay = f.config("environments/p2/certificate.json", {
+		publicOrigin: "https://" + host,
+		ingress: { host, tlsSecret },
+		certificates: [{ dnsNames: [host], secretName: tlsSecret }],
+	});
+	const helmCalls = [];
+	const render = () =>
+		renderPreviewChart({
+			slot: f.slot,
+			release: f.release,
+			chart,
+			work: f.root,
+			options: { expectedUid: uid, pending: true },
+			helm: (args) => {
+				helmCalls.push(args);
+				return args[0] === "template" ? JSON.stringify(ingress) : "";
+			},
+			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+		});
+	const result = await render();
+	assert.equal(result.values.prefix, f.target);
+	assert.deepEqual(
+		helmCalls.map(([action]) => action),
+		["lint", "template"],
+	);
+	assert.ok(
+		helmCalls.every((args) =>
+			[values, generic, overlay, f.namespace, "v1.36.0"].every((path) =>
+				args.includes(path),
+			),
+		),
+	);
+	assert.ok(
+		helmCalls.every((args) =>
+			args.includes('automaticTemplatePublication={"enabled":false}'),
+		),
+	);
+	ingress.metadata.namespace = "agent-infra-preview-p3";
+	await assert.rejects(render(), /PREVIEW_CHART_MANIFEST_INVALID/);
+	ingress.metadata.namespace = f.namespace;
+	ingress.spec.rules[0].host = "prod.example.test";
+	await assert.rejects(render(), /PREVIEW_CHART_HOST_INVALID/);
 });
