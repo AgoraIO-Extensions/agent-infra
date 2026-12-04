@@ -31,7 +31,11 @@ export function normalizedEvent(
 			fact: parseConversationOperationFactV2(event.payload),
 		};
 	if (event.type === "text")
-		return { type: "text.delta", text: event.payload.delta };
+		return {
+			type: "text.delta",
+			text: event.payload.delta,
+			...(event.schemaVersion === 2 ? { phase: event.payload.phase } : {}),
+		};
 	if (event.type === "reasoning")
 		return {
 			type: "reasoning.delta",

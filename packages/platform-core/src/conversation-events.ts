@@ -101,7 +101,11 @@ export type ConversationReasoningKindV1 = "raw" | "summary";
 
 export type ConversationNormalizedEventV1 =
 	| ConversationOperationEventV2
-	| { readonly type: "text.delta"; readonly text: string }
+	| {
+			readonly type: "text.delta";
+			readonly text: string;
+			readonly phase?: "commentary";
+	  }
 	| {
 			readonly type: "reasoning.delta";
 			readonly kind: ConversationReasoningKindV1;
@@ -554,9 +558,17 @@ function parseEvent(input: unknown): ConversationNormalizedEventV1 {
 		}
 	}
 	if (type === "text.delta") {
-		const values = snapshotObject(input, ["type", "text"]);
-		if (!isText(values.text, 65_536)) invalidInput();
-		return { type: "text.delta", text: values.text };
+		const values = snapshotObject(input, ["type", "text"], ["phase"]);
+		if (
+			!isText(values.text, 65_536) ||
+			(values.phase !== undefined && values.phase !== "commentary")
+		)
+			invalidInput();
+		return {
+			type: "text.delta",
+			text: values.text,
+			...(values.phase ? { phase: values.phase } : {}),
+		};
 	}
 	if (type === "reasoning.delta") {
 		const values = snapshotObject(input, ["type", "kind", "text"]);

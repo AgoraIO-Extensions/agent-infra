@@ -144,6 +144,14 @@ export type ConversationRuntimeEvent =
 	| ConversationRuntimeEventV1
 	| ConversationRuntimeOperationEventV2
 	| ConversationRuntimeReasoningEventV2
+	| (Omit<ConversationRuntimeEventBaseV1, "schemaVersion"> & {
+			readonly schemaVersion: 2;
+			readonly type: "text";
+			readonly payload: {
+				readonly delta: string;
+				readonly phase: "commentary";
+			};
+	  })
 	| ConversationRuntimeFileEventV2
 	| (Omit<ConversationRuntimeEventBaseV1, "schemaVersion"> & {
 			schemaVersion: 2;

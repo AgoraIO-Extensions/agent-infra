@@ -307,6 +307,7 @@ async function readTextPrefix(
 			from platform.conversation_events e
 			where e.execution_id=${executionId}
 				and e.event_type='text.delta'
+					and (not ${nativeStream} or e.event_payload->>'phase' is distinct from 'commentary')
 		) answer where before_bytes<${sourceBytes} order by sequence limit 10000`;
 	const texts = rows.map((row) => row.text ?? "");
 	return {
@@ -1685,7 +1686,7 @@ export class PostgresWecomChannelV1
 				stream_frame_seq: number;
 				last_sequence: string | null;
 			}[]
-		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and t.event_type='text.delta')::text as last_sequence
+		>`select r.id,r.execution_id,r.scope,r.actor_id,r.channel_revision,r.task_boundary,r.connection_authorization_fact,r.reply_handle,r.stream_frame_seq,(select max(t.sequence) from platform.conversation_events t where t.execution_id=e.execution_id and t.event_type='text.delta' and t.event_payload->>'phase' is distinct from 'commentary')::text as last_sequence
     from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
     join platform.wecom_connections w on w.bot_id=r.connection_bot_id
     where ${progressReceiptEligible(this.#sql, this.#connectionHolderId)}
@@ -1750,9 +1751,18 @@ export class PostgresWecomChannelV1
 			return row ? row.stream_frame_seq : null;
 		});
 	}
-	async maySendContent(claim: WecomDeliveryClaimV1): Promise<boolean> {
-		const [row] = await this.#sql`select id from platform.wecom_receipts r
-			where ${receiptSendCurrent(this.#sql, this.#connectionHolderId, claim)}`;
+	async maySendContent(
+		claim: WecomDeliveryClaimV1,
+		reserveWaitingFrame?: true,
+	): Promise<boolean> {
+		const sql = this.#sql;
+		const eligible = receiptSendCurrent(sql, this.#connectionHolderId, claim);
+		const [row] = reserveWaitingFrame
+			? await sql`update platform.wecom_receipts r
+				set stream_frame_seq=r.stream_frame_seq+1
+				where r.final_route='passive' and r.connection_bot_id is not null and ${eligible}
+				returning id`
+			: await sql`select id from platform.wecom_receipts r where ${eligible}`;
 		return Boolean(row);
 	}
 	async prepare(

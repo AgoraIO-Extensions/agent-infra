@@ -187,6 +187,7 @@ describe("normal WeCom stream", () => {
 		});
 		expect(await f.progress.tick()).toBe(1);
 		expect(f.update.mock.calls[1]?.[0]?.text).toBe("正在回答");
+		expect(await f.update.mock.calls[1]?.[0]?.prepare()).toBe(true);
 		expect(await f.progress.tick()).toBe(0);
 	});
 
@@ -254,14 +255,17 @@ describe("normal WeCom stream", () => {
 		expect(f.update).toHaveBeenCalledTimes(1);
 	});
 
-	it("skips a frame without stopping while a dependency is temporarily unavailable", async () => {
+	it("retries unchanged cumulative text after a queued frame could not be prepared", async () => {
 		const f = fixture();
 		await f.progress.tick();
 		f.authorization.authorize.mockResolvedValueOnce({ outcome: "unavailable" });
 		expect(await f.update.mock.calls[0]?.[0]?.prepare()).toBe(false);
-		f.authorization.authorize.mockRejectedValueOnce(new Error("down"));
-		expect(await f.update.mock.calls[0]?.[0]?.prepare()).toBe(false);
 		expect(f.store.reserveStreamFrame).not.toHaveBeenCalled();
+		expect(await f.progress.tick()).toBe(1);
+		f.store.reserveStreamFrame.mockResolvedValueOnce(null);
+		expect(await f.update.mock.calls[1]?.[0]?.prepare()).toBe(false);
+		expect(await f.progress.tick()).toBe(1);
+		expect(await f.update.mock.calls[2]?.[0]?.prepare()).toBe(true);
 		expect(await f.progress.tick()).toBe(0);
 	});
 

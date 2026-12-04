@@ -613,10 +613,24 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	});
 	const revealReply = createWecomReplyDecryptorV1(keys.privateKey);
 	let connected = 0;
+	let pauseProgressFor: string | undefined;
+	const progressAuthorizing = Promise.withResolvers<void>();
+	const releaseProgress = Promise.withResolvers<void>();
+	onTestFinished(() => releaseProgress.resolve());
 	const worker = createPlatformWecomWorkerV1({
 		confirmSavedPersonalRelayKey: async () => true,
 		...db,
-		identity,
+		identity: {
+			...identity,
+			async resolveSender(scope) {
+				if (scope.senderId === pauseProgressFor) {
+					pauseProgressFor = undefined;
+					progressAuthorizing.resolve();
+					await releaseProgress.promise;
+				}
+				return identity.resolveSender(scope);
+			},
+		},
 		userDirectory,
 		observe: () => {},
 		sender: {
@@ -640,22 +654,33 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	const events = createConversationEventUseCaseV1({ transaction });
 	const poll = { timeout: 10000 };
 
-	async function admit(botId: string, sender: string, request: string) {
+	async function admit(
+		botId: string,
+		sender: string,
+		request: string,
+		waitForSeed = true,
+	) {
 		const socket = provider.push(botId, sender, request, `msg-${request}`);
-		await expect
-			.poll(async () => {
-				await worker.progress();
-				return provider.replies
-					.filter((frame) => frame.requestId === request)
-					.map((frame) => frame.stream);
-			}, poll)
-			.toEqual([
-				expect.objectContaining({ finish: false, content: "<think></think>" }),
-			]);
-		const [receipt] =
-			await sql`select r.id,r.reply_handle,e.execution_id,e.conversation_id,e.session_generation::int,e.delivery_fence::int
+		if (waitForSeed)
+			await expect
+				.poll(async () => {
+					await worker.progress();
+					return provider.replies
+						.filter((frame) => frame.requestId === request)
+						.map((frame) => frame.stream);
+				}, poll)
+				.toEqual([
+					expect.objectContaining({
+						finish: false,
+						content: "<think></think>",
+					}),
+				]);
+		const findReceipt = () =>
+			sql`select r.id,r.reply_handle,e.execution_id,e.conversation_id,e.session_generation::int,e.delivery_fence::int
 			from platform.wecom_receipts r join platform.conversation_executions e on e.execution_id=r.execution_id
 			where r.connection_bot_id=${botId} and r.actor_id=${sender}`;
+		await expect.poll(async () => (await findReceipt()).length, poll).toBe(1);
+		const [receipt] = await findReceipt();
 		if (!receipt) throw new Error("Expected admitted execution");
 		const route = (await revealReply(receipt.reply_handle)).websocket;
 		if (!route) throw new Error("Expected WebSocket route");
@@ -701,10 +726,15 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			kind: "summary",
 			text: `思考[${request}]`,
 		});
-		await worker.progress();
+		await persist({
+			type: "text.delta",
+			text: "interim commentary",
+			phase: "commentary",
+		});
+		if (waitForSeed) await worker.progress();
 		expect(
 			provider.replies.filter((frame) => frame.requestId === request),
-		).toHaveLength(1);
+		).toHaveLength(waitForSeed ? 1 : 0);
 		return {
 			request,
 			socket,
@@ -748,12 +778,46 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	await fresh.answer();
 	await worker.progress();
 	await expect.poll(() => hasProgress(fresh.request), poll).toBe(true);
+	const quickestSender = "stream_quickest";
+	await seedSender(quickestSender);
+	const quickest = await admit(second.botId, quickestSender, "quickest", false);
+	await quickest.hidden();
+	await quickest.answer();
+	await quickest.finish();
+	await worker.dispatch();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === quickest.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: quickest.stream, finish: false, content: "<think></think>" },
+		{ id: quickest.stream, finish: true, content: "回答[quickest]🙂" },
+	]);
+	const racingSender = "stream_racing";
+	await seedSender(racingSender);
+	const racing = await admit(second.botId, racingSender, "racing", false);
+	await racing.hidden();
+	await racing.answer();
+	pauseProgressFor = racingSender;
+	await worker.progress();
+	await progressAuthorizing.promise;
+	await racing.finish();
+	await worker.dispatch();
+	releaseProgress.resolve();
+	expect(
+		provider.replies
+			.filter((frame) => frame.requestId === racing.request)
+			.map((frame) => frame.stream),
+	).toEqual([
+		{ id: racing.stream, finish: false, content: "<think></think>" },
+		{ id: racing.stream, finish: true, content: "回答[racing]🙂" },
+	]);
 	const routes = [stale, other, fresh];
 	expect(new Set(routes.map((route) => route.stream)).size).toBe(routes.length);
 	await Promise.all(routes.map((route) => route.finish()));
 	await worker.dispatch();
 	expect(new Set(provider.replies.map((frame) => frame.requestId))).toEqual(
-		new Set(routes.map((route) => route.request)),
+		new Set([...routes, quickest, racing].map((route) => route.request)),
 	);
 	for (const route of routes) {
 		const frames = provider.replies.filter(

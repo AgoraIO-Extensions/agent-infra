@@ -7,6 +7,7 @@ import {
 	type WecomScopeV1,
 	type WecomSendPortV1,
 	wecomBusyTextV1,
+	wecomNativeWaitingTextV1,
 	wecomProgressMaximumBytesV1,
 } from "@agent-infra/platform-core";
 import {
@@ -308,6 +309,7 @@ export function createWecomWebSocketV1(options: {
 		readonly prepare?: () => Promise<boolean>;
 		/** 固定控制提示可保留独立额度。 */
 		readonly countsAgainstBudget?: boolean;
+		readonly requiresNativeWaiting?: true;
 		readonly settle?: (outcome: "sent" | "failed" | "unknown") => void;
 	};
 	const streams = new Map<
@@ -318,6 +320,7 @@ export function createWecomWebSocketV1(options: {
 			sentAt: number;
 			intermediateFrames: number;
 			lastAcceptedText: string | null;
+			nativeWaitingAccepted: boolean;
 			acknowledgementUnknown: boolean;
 			readonly expiresAt: number;
 			readonly scope: WecomScopeV1;
@@ -375,6 +378,7 @@ export function createWecomWebSocketV1(options: {
 				sentAt: 0,
 				intermediateFrames: 0,
 				lastAcceptedText: null,
+				nativeWaitingAccepted: false,
 				acknowledgementUnknown: false,
 				expiresAt,
 				scope: route.scope,
@@ -453,6 +457,8 @@ export function createWecomWebSocketV1(options: {
 				}
 				// 保留同正文 final 的零宽字符预算；可见进度未变时无需预留持久帧序号。
 				const content = truncateUtf8V1(frame.text, wecomProgressMaximumBytesV1);
+				if (frame.requiresNativeWaiting && !stream.nativeWaitingAccepted)
+					continue;
 				if (
 					!frame.settle &&
 					frame.prepare &&
@@ -492,8 +498,16 @@ export function createWecomWebSocketV1(options: {
 				stream.sentAt = now().getTime();
 				try {
 					const ack = await pending;
-					frame.settle?.(ack.errcode === 0 ? "sent" : "unknown");
+					if (ack.errcode !== 0) {
+						frame.settle?.("unknown");
+						stream.acknowledgementUnknown = true;
+						drop();
+						return;
+					}
+					frame.settle?.("sent");
 					stream.lastAcceptedText = content;
+					if (content === wecomNativeWaitingTextV1)
+						stream.nativeWaitingAccepted = true;
 					if (frameCountsAgainstBudget(frame)) {
 						stream.intermediateFrames++;
 					}
@@ -884,20 +898,47 @@ export function createWecomWebSocketV1(options: {
 				// No final frame has been submitted; only the progress ACK is unknown.
 				return "failed";
 			}
-			let authorized = false;
-			try {
-				authorized =
-					(await current()) &&
-					(!input.revalidate || (await input.revalidate())) &&
-					authenticated &&
-					!closed &&
-					ws.connectionId === connectionId;
-			} catch {
-				return "failed";
+			const routeCurrent = () =>
+				authenticated && !closed && ws.connectionId === connectionId;
+			const authorizeFinal = async () => {
+				try {
+					return (
+						(await current()) &&
+						(!input.revalidate || (await input.revalidate())) &&
+						routeCurrent()
+					);
+				} catch {
+					return false;
+				}
+			};
+			const expiresAt = Date.parse(route.expiresAt);
+			if (input.prepareNativeWaiting && !stream?.nativeWaitingAccepted) {
+				try {
+					if (
+						!(await current()) ||
+						!(await input.prepareNativeWaiting()) ||
+						!routeCurrent()
+					)
+						return "failed";
+				} catch {
+					return "failed";
+				}
+				if (expiresAt <= now().getTime()) return "expired_unaccepted";
+				try {
+					const seedAck = await client.replyStream(
+						{ headers: { req_id: ws.requestId } },
+						ws.streamId,
+						wecomNativeWaitingTextV1,
+						false,
+					);
+					if (seedAck.errcode !== 0) return "failed";
+				} catch {
+					// The final has not been submitted. A late waiting ACK must not confirm it.
+					return "failed";
+				}
 			}
-			if (!authorized) return "failed";
-			if (Date.parse(route.expiresAt) <= now().getTime())
-				return "expired_unaccepted";
+			if (!(await authorizeFinal())) return "failed";
+			if (expiresAt <= now().getTime()) return "expired_unaccepted";
 			conversationWindow(route.scope).take(now().getTime());
 			const ack = await client.replyStream(
 				{ headers: { req_id: ws.requestId } },
@@ -1197,12 +1238,9 @@ export function createWecomWebSocketV1(options: {
 	 * 一帧节流并合并为最新全量。`prepare` 在每帧实际发送前调用（复核授权、持久化帧序号）。路由不属于
 	 * 当前连接、绑定或会话，内容不合规，或最终回复已开始时返回 failed。
 	 */
-	async function update(input: {
-		readonly scope: WecomScopeV1;
-		readonly replyHandle: string;
-		readonly text: string;
-		readonly prepare: () => Promise<boolean>;
-	}): Promise<"queued" | "failed"> {
+	async function update(
+		input: Parameters<NonNullable<WecomSendPortV1["update"]>>[0],
+	): Promise<"queued" | "failed"> {
 		let resolved: Awaited<ReturnType<typeof currentRoute>>;
 		try {
 			resolved = await currentRoute(input, input.text);
@@ -1213,6 +1251,7 @@ export function createWecomWebSocketV1(options: {
 		return enqueueFrame(resolved.route, resolved.ws, {
 			text: input.text,
 			prepare: input.prepare,
+			requiresNativeWaiting: input.requiresNativeWaiting,
 		})
 			? "queued"
 			: "failed";

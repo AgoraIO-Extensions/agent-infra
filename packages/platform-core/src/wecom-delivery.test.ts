@@ -807,6 +807,35 @@ const mediaClaim = (
 	media,
 });
 
+it.each([true, false])(
+	"applies the byte ceiling after verified file references are rewritten (%s fits)",
+	async (fits) => {
+		const f = mediaFixture();
+		const file = {
+			...pdf,
+			workspaceReference: `out/${"long/".repeat(55)}report.pdf`,
+		};
+		const prefix = "答".repeat(fits ? 6_800 : 6_830);
+		const answer = `${prefix} [报告](sandbox:${file.workspaceReference})`;
+		expect(Buffer.byteLength(answer)).toBeGreaterThan(20_480);
+		f.store.claim.mockResolvedValueOnce({
+			...mediaClaim(answer, [file]),
+			nativeStream: true,
+		});
+		await f.useCase.dispatch();
+		if (fits) {
+			expect(f.sender.send.mock.calls[0]?.[0].text).toBe(
+				`${prefix} report.pdf（见下方文件）`,
+			);
+			expect(f.sender.sendMedia).toHaveBeenCalledTimes(1);
+		} else {
+			expect(f.sender.send).not.toHaveBeenCalled();
+			expect(f.sender.sendMedia).not.toHaveBeenCalled();
+			expect(f.store.finish).toHaveBeenCalledWith(expect.any(Object), "failed");
+		}
+	},
+);
+
 it("AC-1: sends PNG, PDF and MP4 after the text in reference order (#3229)", async () => {
 	const f = mediaFixture();
 	// 事件顺序与引用顺序不同；ACP image 没有引用顺序，排在后面。

@@ -15,7 +15,7 @@ import {
 
 import { projectWecomVisibleDeltas } from "./wecom-visible-answer.js";
 
-const wecomNativeWaitingText = "<think></think>";
+export const wecomNativeWaitingTextV1 = "<think></think>";
 
 /** 当前连接持有者仍在处理、尚未进入终态回复的长连接回执。 */
 export interface WecomProgressCandidateV1 {
@@ -128,7 +128,7 @@ export function createWecomProgressV1(dependencies: {
 					}
 					if (stream.stopped) continue;
 					const opening = candidate.streamFrameSeq === 0;
-					let text = wecomNativeWaitingText;
+					let text = wecomNativeWaitingTextV1;
 					if (!opening) {
 						if (stream.pushedRevision === candidate.revision) continue;
 						const snapshot =
@@ -148,28 +148,29 @@ export function createWecomProgressV1(dependencies: {
 						scope: candidate.scope,
 						replyHandle: candidate.replyHandle,
 						text,
+						...(opening ? {} : { requiresNativeWaiting: true }),
 						prepare: async () => {
 							if (current.stopped) return false;
 							const decision = await authorized(candidate);
 							if (decision === "denied") current.stopped = true;
 							if (decision !== "allowed") return false;
 							try {
-								return (
-									(await dependencies.store.reserveStreamFrame(candidate)) !==
+								if (
+									(await dependencies.store.reserveStreamFrame(candidate)) ===
 									null
-								);
+								)
+									return false;
+								if (!opening) {
+									current.pushedRevision = candidate.revision;
+									current.pushedText = text;
+								}
+								return true;
 							} catch {
 								return false;
 							}
 						},
 					});
-					if (outcome === "queued") {
-						if (!opening) {
-							current.pushedRevision = candidate.revision;
-							current.pushedText = text;
-						}
-						queued++;
-					}
+					if (outcome === "queued") queued++;
 				} catch {
 					// 单个回执的读取或路由失败不影响其他 stream，下一轮重试。
 				}

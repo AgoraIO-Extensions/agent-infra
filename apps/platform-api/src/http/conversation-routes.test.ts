@@ -190,7 +190,7 @@ const persistedEvent = {
 	sequence: 1,
 	conversationCursor: "cursor-1",
 	eventType: "text.delta",
-	eventPayload: { type: "text.delta", text: "Hello" },
+	eventPayload: { type: "text.delta", text: "Hello", phase: "commentary" },
 	occurredAt: new Date("2026-09-06T00:00:02.000Z"),
 	traceId: "trace-1",
 };

@@ -232,8 +232,14 @@ function normalizedEvent(value: unknown): ConversationNormalizedEventV1 {
 		}
 	}
 	if (type === "text.delta") {
-		const input = exactRecord(value, ["type", "text"]);
-		return { type: "text.delta", text: text(input.text, 65_536) };
+		const input = exactRecord(value, ["type", "text"], ["phase"]);
+		if (input.phase !== undefined && input.phase !== "commentary")
+			return unavailable();
+		return {
+			type: "text.delta",
+			text: text(input.text, 65_536),
+			...(input.phase ? { phase: input.phase } : {}),
+		};
 	}
 	if (type === "reasoning.delta") {
 		const input = exactRecord(value, ["type", "kind", "text"]);

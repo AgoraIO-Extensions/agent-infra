@@ -1007,7 +1007,10 @@ export interface WecomDeliveryClaimV1 {
 }
 export interface WecomDeliveryStorePortV1 {
 	/** Recheck the owning receipt and rotation before each external send. */
-	maySendContent(claim: WecomDeliveryClaimV1): Promise<boolean>;
+	maySendContent(
+		claim: WecomDeliveryClaimV1,
+		reserveWaitingFrame?: true,
+	): Promise<boolean>;
 	claim(): Promise<WecomDeliveryClaimV1 | null>;
 	/**
 	 * 领取后、外部发送前把回执推进到 `sending`。#3229：同一事务按发送顺序记录本次回复要发送的
@@ -1070,6 +1073,8 @@ export interface WecomSendPortV1 {
 		readonly text: string;
 		/** Rechecks the original actor, channel revision and task boundary before an external effect. */
 		readonly revalidate?: () => Promise<boolean>;
+		/** Reserves the empty native waiting frame when final wins the progress race. */
+		readonly prepareNativeWaiting?: () => Promise<boolean>;
 	}): Promise<"sent" | "failed" | "unknown" | "expired_unaccepted">;
 	/**
 	 * #3377：覆盖式更新同一条回复（`finish=false`，工程 Spec §14.2.4）。每个 stream 只有一个发送者：
@@ -1083,6 +1088,7 @@ export interface WecomSendPortV1 {
 		readonly scope: WecomScopeV1;
 		readonly replyHandle: string;
 		readonly text: string;
+		readonly requiresNativeWaiting?: true;
 		readonly prepare: () => Promise<boolean>;
 	}): Promise<"queued" | "failed">;
 	/**
@@ -1553,10 +1559,7 @@ export function createWecomDeliveryV1(dependencies: {
 			let media: readonly WecomOutboundMediaV1[] = [];
 			if (answered) {
 				// 答案本身超过单条回复上限时按原规则明确失败，不能只发结果文件。
-				if (
-					claim.answerTooLong ||
-					Buffer.byteLength(text) > wecomReplyMaximumBytesV1
-				) {
+				if (claim.answerTooLong) {
 					await dependencies.store.finish(claim, "failed");
 					return true;
 				}
@@ -1593,6 +1596,13 @@ export function createWecomDeliveryV1(dependencies: {
 					replyHandle: claim.replyHandle,
 					text,
 					...(active ? { activeChannelRevision: claim.channelRevision } : {}),
+					...(claim.nativeStream && answered && !active
+						? {
+								prepareNativeWaiting: async () =>
+									sameAuthority(claim, await authorizeClaim(claim)) &&
+									(await dependencies.store.maySendContent(claim, true)),
+							}
+						: {}),
 					revalidate,
 				});
 			} catch {
@@ -1645,6 +1655,21 @@ export function createWecomDeliveryV1(dependencies: {
 				skipped.set(file.fileId, "exceeds_limit");
 			else candidates.push({ ...file, kind });
 		}
+		// Known file names and the successful-delivery description are the shortest rewrite.
+		// Avoid reserving media capacity when even that text exceeds the provider limit.
+		if (
+			Buffer.byteLength(answer) > wecomReplyMaximumBytesV1 &&
+			Buffer.byteLength(
+				rewriteWecomAnswerV1({
+					answer,
+					references,
+					files: ordered,
+					skipped: new Map(),
+					appendUnreferenced: false,
+				}),
+			) > wecomReplyMaximumBytesV1
+		)
+			return "invalid";
 		const sender = dependencies.sender;
 		let plans: readonly WecomOutboundMediaPlanV1[] | null = null;
 		if (
