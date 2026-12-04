@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { resolveApprovedConnectionSystemAccessV1 } from "@agent-infra/contracts/connection-consumer-profile";
+import {
+	type WorkspaceCheckpointPodProfileV1,
+	WorkspaceCheckpointPodProfileV1Schema,
+} from "@agent-infra/contracts/files";
 import { NativeMetadataCommandsProjectionV2Schema } from "@agent-infra/contracts/runtime";
 import {
 	type ObjectStorageDataV1,
@@ -207,6 +211,7 @@ export interface PlatformApiAssemblyInput {
 				Pick<ObjectStorageDataV1, "scan">;
 			readonly gc?: WorkspaceSnapshotGcDeploymentV1;
 		};
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
 	readonly connectionHistoricalRevocationSource?: import("@agent-infra/platform-core").ConnectionHistoricalRevocationSourceV1;
 	readonly connectionInstallation?: {
@@ -406,6 +411,10 @@ export function assemblePlatformApi(
 		typeof input.agentApiCreation.loadAuthorityContext !== "function"
 	)
 		throw new Error("Agent API creation requires authority context");
+	const workspaceCheckpointProfile =
+		WorkspaceCheckpointPodProfileV1Schema.optional().parse(
+			input.workspaceCheckpointProfile,
+		);
 	const userDirectory = {
 		resolveUser: (userId: string) =>
 			resolveCurrentTaskUser(input.identity, userId, randomUUID()),
@@ -453,6 +462,7 @@ export function assemblePlatformApi(
 		wecomDeployment && resolveWecomBinding
 			? assembleWecomApiV1(input.databaseUrl, {
 					...wecomDeployment,
+					workspaceCheckpointProfile,
 					confirmSavedPersonalRelayKey:
 						savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
 					maximumWaitingTasksPerAgent:
@@ -489,6 +499,7 @@ export function assemblePlatformApi(
 				loadExperimentPolicy: input.evaluation.loadExperimentPolicy,
 				storage: input.evaluation.storage,
 				taskPolicy: input.taskAdmissionPolicy,
+				workspaceCheckpointProfile,
 			}
 		: undefined;
 	const evaluationExperiments = evaluationOptions
@@ -795,6 +806,7 @@ export function assemblePlatformApi(
 			confirmSavedPersonalRelayKey:
 				savedKeyCandidatesTransport?.confirmSavedPersonalRelayKey,
 			sessionSandboxReserves: input.sessionSandboxReserves,
+			workspaceCheckpointProfile,
 			databaseUrl: input.databaseUrl,
 			userDirectory,
 			evaluationPolicy: evaluationOptions

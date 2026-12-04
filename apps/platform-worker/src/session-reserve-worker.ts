@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import type { ExecutorInstanceMutationV2 } from "@agent-infra/contracts/runtime";
 import {
 	parseSessionSandboxReserveConfigurationV1,
@@ -137,6 +138,11 @@ const creationOrder: readonly Kind[] = [
 	"Secret",
 	"Pod",
 ];
+function reserveCreationOrder(claim: Pick<Claim, "profile">) {
+	return claim.profile.policy.workspaceCheckpoint
+		? creationOrder.filter((kind) => kind !== "PersistentVolumeClaim")
+		: creationOrder;
+}
 const deletionOrder: readonly Kind[] = [
 	"Pod",
 	"Service",
@@ -196,6 +202,7 @@ function input(operation: Operation): SessionSandboxReserveOperationInputV1 {
 export function createPlatformSessionReserveWorkerV1(options: {
 	readonly databaseUrl: string;
 	readonly configuration: SessionSandboxReserveConfigurationV1;
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly adapter: SessionReserveAdapterV1;
 	readonly store?: SessionReserveStoreV1 &
 		Partial<SessionReserveExecutorStoreV1>;
@@ -228,6 +235,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		new PostgresSessionSandboxReserveStoreV1({
 			databaseUrl: options.databaseUrl,
 			configuration,
+			workspaceCheckpointProfile: options.workspaceCheckpointProfile,
 		});
 	const adapter = options.adapter;
 	const executorStore = (): SessionReserveExecutorStoreV1 => {
@@ -596,15 +604,15 @@ export function createPlatformSessionReserveWorkerV1(options: {
 		} else if (claim.executorStartup)
 			throw new WorkloadKubernetesError("policy");
 		const rendered = await adapter.render(claim);
+		const kinds = reserveCreationOrder(claim);
 		if (
-			rendered.length !== creationOrder.length ||
-			new Set(rendered.map((r) => r.kind)).size !== creationOrder.length ||
-			creationOrder.some((kind) => !rendered.some((r) => r.kind === kind))
+			rendered.length !== kinds.length ||
+			kinds.some((kind) => !rendered.some((r) => r.kind === kind))
 		)
 			throw new WorkloadKubernetesError("policy");
 		const operations = [...claim.operations];
 		const observed: KubernetesObject[] = [];
-		for (const kind of creationOrder) {
+		for (const kind of kinds) {
 			await guard();
 			if (
 				claim.executorStartup &&
@@ -736,7 +744,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 			return;
 		}
 		// Bind the accepted readiness receipt to current GET versions, including status changes after CREATE.
-		for (const kind of creationOrder) {
+		for (const kind of kinds) {
 			await guard();
 			const current = await adapter.read(claim, kind, abortController.signal);
 			if (!current) {
@@ -811,7 +819,7 @@ export function createPlatformSessionReserveWorkerV1(options: {
 					return;
 				}
 				const observed: KubernetesObject[] = [];
-				for (const kind of creationOrder) {
+				for (const kind of reserveCreationOrder(inspection)) {
 					const current = await adapter.read(
 						inspection,
 						kind,
@@ -823,19 +831,28 @@ export function createPlatformSessionReserveWorkerV1(options: {
 					}
 					observed.push(current);
 				}
-				const instance = inspection.executorStartup
-					? await adapter.bootstrap(
-							inspection,
-							observed,
-							abortController.signal,
-						)
-					: null;
+				const checkpoint = inspection.profile.policy.workspaceCheckpoint;
+				const instance =
+					inspection.executorStartup || checkpoint
+						? await adapter.bootstrap(
+								inspection,
+								observed,
+								abortController.signal,
+							)
+						: null;
 				if (
 					inspection.executorStartup &&
 					(!instance?.bootstrapReady ||
 						!instance.businessStateAbsent ||
 						!instance.instanceEvidence ||
 						!inspection.readFence)
+				) {
+					if (await store.retire(row.sandboxId)) result.retired++;
+					return;
+				}
+				if (
+					checkpoint &&
+					(!instance?.bootstrapReady || !instance.businessStateAbsent)
 				) {
 					if (await store.retire(row.sandboxId)) result.retired++;
 					return;

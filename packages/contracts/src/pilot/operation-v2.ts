@@ -273,6 +273,9 @@ export const ConversationDetailProjectionV2Schema =
 		sessionAvailability: z
 			.enum(["preparing", "ready", "unavailable", "updating"])
 			.optional(),
+		workspaceCheckpointStatus: z
+			.enum(["over_limit", "discarded", "restore_failed"])
+			.optional(),
 		/** 排队消息的状态（#3376）；旧服务端不返回，Web 按没有排队处理。 */
 		queue: z.array(QueuedMessageStateV2Schema).optional(),
 	});

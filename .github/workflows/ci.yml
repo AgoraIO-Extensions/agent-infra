@@ -1242,7 +1242,8 @@ jobs:
     needs: [ci-exemption, changes]
     if: ${{ !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.changes.result != 'success' || github.event_name == 'push' || needs.changes.outputs.workload == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Includes cold image builds and both serial Kubernetes lifecycle suites.
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

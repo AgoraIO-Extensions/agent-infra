@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import {
 	createWecomAuthorizationV1,
 	createWecomChannelV1,
@@ -37,6 +38,7 @@ import {
 export interface WecomWorkerDeploymentV1 {
 	readonly maximumWaitingTasksPerAgent?: number;
 	readonly identity: WecomIdentityPortV1;
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
 	readonly connectionAuthorization?: WecomConnectionAuthorizationPortV1;
 	readonly userDirectory?: TaskUserDirectoryV1;
@@ -71,6 +73,7 @@ export function createPlatformWecomWorkerV1(
 		connectionHolderId,
 		databaseUrl: options.databaseUrl,
 		sessionSandboxReserves: options.sessionSandboxReserves,
+		workspaceCheckpointProfile: options.workspaceCheckpointProfile,
 		userDirectory: options.userDirectory,
 		confirmSavedPersonalRelayKey: options.confirmSavedPersonalRelayKey,
 		identity: options.identity,

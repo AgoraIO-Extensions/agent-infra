@@ -1301,6 +1301,11 @@ export function registerConversationRoutes(
 									: { eventWindow: detail.eventWindow }),
 								// 排队消息的位次与结果（#3376），与 messages 按 messageId 关联。
 								queue: queueProjections(detail),
+								...(includeCheckpoint &&
+									detail.conversation.workspaceCheckpointStatus && {
+										workspaceCheckpointStatus:
+											detail.conversation.workspaceCheckpointStatus,
+									}),
 								// Same readiness fact as the Web message gate (#1534); an
 								// upgrading Sandbox is shown as updating (ADR 0023). 空闲回收后
 								// 等待恢复的 Sandbox 可受理下一条消息并由它触发恢复（#2239）。

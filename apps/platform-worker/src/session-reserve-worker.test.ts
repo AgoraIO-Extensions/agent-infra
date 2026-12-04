@@ -321,6 +321,28 @@ function confirmed(f: ReturnType<typeof fixture>) {
 }
 
 describe("Session reserve Worker", () => {
+	it("creates and reobserves the five Pi checkpoint reserve resources", async () => {
+		const f = fixture();
+		Object.assign(f.claim.profile.policy, {
+			workspaceCheckpoint: {
+				namespace,
+				templateImage: `registry.example.test/pi@${imageDigest}`,
+				initImage: `registry.example.test/worker@${imageDigest}`,
+				volumeBytes: 16 * 1024 ** 3,
+				ephemeralStorageBytes: 20 * 1024 ** 3,
+			},
+		});
+		f.desired.splice(
+			f.desired.findIndex(({ kind }) => kind === "PersistentVolumeClaim"),
+			1,
+		);
+		await f.worker.reconcile();
+		expect(f.adapter.create).toHaveBeenCalledTimes(5);
+		expect(f.store.recordObservation).toHaveBeenCalledTimes(5);
+		expect(f.store.markReady).toHaveBeenCalledOnce();
+		expect(f.calls).not.toContain("create:PersistentVolumeClaim");
+	});
+
 	it("persists each create intent before sending and prepares Secret before Pod", async () => {
 		const f = fixture();
 		await f.worker.reconcile();

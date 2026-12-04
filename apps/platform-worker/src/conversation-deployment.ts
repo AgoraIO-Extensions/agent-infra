@@ -14,6 +14,7 @@ import {
 	type ApprovedConnectionConsumerTargetV1,
 	resolveApprovedConnectionConsumerProfileV1,
 } from "@agent-infra/contracts/connection-consumer-profile";
+import { WorkspaceCheckpointRestoreEvidenceV1Schema } from "@agent-infra/contracts/files";
 import type { BrowserCapabilityBindingV1 } from "@agent-infra/contracts/runtime";
 import {
 	type ExecutorInstanceMutationV2,
@@ -127,6 +128,7 @@ import {
 	type WorkloadRuntimeOptionsV1,
 } from "./workload-runtime.js";
 import { validateWorkloadRuntimeAuthV1 } from "./workload-runtime-auth.js";
+import { requestWorkspaceCheckpointControlV1 } from "./workspace-checkpoint-control.js";
 
 type ConnectionConsumerTargetV1 = ApprovedConnectionConsumerTargetV1;
 type ConnectionConsumerRuntimeTargetV1 = ConnectionConsumerTargetV1 & {
@@ -884,6 +886,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						observedAllocation,
 						resources,
 						input.recoverPreRegistrationPod ? "recover-original" : "business",
+						async (proof) =>
+							isDeepStrictEqual(
+								proof,
+								sandboxResource.observation?.workspaceCheckpointRestore,
+							),
 					);
 					input.signal.throwIfAborted();
 					if (observed.status !== "ready") throw new Error();
@@ -1343,12 +1350,29 @@ export function createSessionSandboxResourceInputResolverV1(
 			policy.resourceConfigurationHash,
 		);
 		if (
+			policy.workspaceCheckpoint &&
+			desiredState === "running" &&
+			requireCurrentTemplateTrust &&
+			(!workload.policy.piSessionPlacement ||
+				workload.policy.piSessionPlacement.compute === "acs")
+		)
+			throw new WorkloadKubernetesError("policy");
+		if (
 			!originalPolicy &&
 			desiredState === "running" &&
 			requireCurrentTemplateTrust
 		)
 			throw new Error("SessionSandbox verified policy is unavailable");
 		const allocation: SessionSandboxResourceInputV1 = {
+			...(policy.workspaceCheckpoint && {
+				checkpoint: {
+					volumeBytes: policy.workspaceCheckpoint.volumeBytes,
+					ephemeralStorageBytes:
+						policy.workspaceCheckpoint.ephemeralStorageBytes,
+					initImage: policy.workspaceCheckpoint.initImage,
+					restore: policy.workspaceCheckpointRestore,
+				},
+			}),
 			...(originalPolicy?.sessionRuntimePlacement
 				? { sessionRuntimePlacement: originalPolicy.sessionRuntimePlacement }
 				: {}),
@@ -1986,6 +2010,15 @@ export function createProductionSessionSandboxReceiverV1(
 		readonly connectionManualPublication?: ConnectionManualPublicationV1;
 		readonly executorDrainStartupTimeoutMs?: number;
 		readonly executorIdentityIssuer?: ConversationRuntimeOptionsV2["signing"]["privateKey"];
+		readonly checkpoints?: Pick<
+			import("@agent-infra/platform-store").PostgresWorkspaceCheckpointStoreV1,
+			| "authorizeRestore"
+			| "readControlLease"
+			| "planLifecycleCheckpoint"
+			| "authorizeFrozenSave"
+			| "recordLifecycleControlResult"
+		>;
+		readonly checkpointSigning?: ConversationRuntimeOptionsV2["signing"];
 	},
 ) {
 	if (
@@ -2031,6 +2064,10 @@ export function createProductionSessionSandboxReceiverV1(
 			const source = lifecycle?.source;
 			if (!lifecycle || !source?.policy || !source.deployment)
 				throw new Error("Sandbox drain source is unavailable");
+			const checkpointReceipt = (receipt: SessionSandboxStopReceiptV1) =>
+				lifecycle.checkpointDeletion
+					? { ...receipt, checkpoint: lifecycle.checkpointDeletion }
+					: receipt;
 			const sourceDeployment = validateAgentWorkloadDesiredV1(
 				source.deployment,
 			);
@@ -2113,8 +2150,121 @@ export function createProductionSessionSandboxReceiverV1(
 				}).retire(collectVolumeUsage);
 			};
 			const sourceResources = source.observation?.resources ?? [];
+			if (sourceAllocation.checkpoint && !lifecycle.checkpointDeletion) {
+				const held = { status: "unknown" as const, resources: sourceResources };
+				const checkpoints = options.checkpoints;
+				const signing = options.checkpointSigning;
+				if (
+					!checkpoints ||
+					!signing ||
+					!claim.drainComputeAllowed ||
+					claim.resourceFence !== source.resourceFence
+				)
+					return held;
+				const prior = sourceResources.find(
+					(resource) => resource.kind === "Pod",
+				);
+				const pod = await workload.client.read<V1Pod>(
+					"Pod",
+					sourceAllocation.podName,
+				);
+				if (
+					pod &&
+					((prior && pod.metadata?.uid !== prior.uid) ||
+						pod.metadata?.deletionTimestamp)
+				)
+					return held;
+				if (pod) {
+					const observed = await adapter.observe(
+						sourceAllocation,
+						sourceResources,
+						"control",
+					);
+					if (
+						observed.status === "unknown" ||
+						!observed.resources.some(
+							(resource) =>
+								resource.kind === "Pod" && resource.uid === pod.metadata?.uid,
+						)
+					)
+						return held;
+					if (!prior) return observed;
+				}
+				signal.throwIfAborted();
+				const plan = await checkpoints.planLifecycleCheckpoint(claim, {
+					podUid: prior?.uid ?? null,
+					absent: !pod,
+				});
+				if (!plan || !prior) return held;
+				const dispatch = (
+					action: Parameters<
+						typeof requestWorkspaceCheckpointControlV1
+					>[0]["action"],
+				) =>
+					requestWorkspaceCheckpointControlV1({
+						allocation: sourceAllocation,
+						claim,
+						intentId: plan.intentId,
+						podUid: prior.uid,
+						action,
+						signing,
+						client: workload.client,
+						getLeaseExpiry: () => checkpoints.readControlLease(claim),
+						fetch: workload.fetch ?? fetch,
+						signal,
+					}).catch(() => undefined);
+				if (plan.phase === "freezing") {
+					const result = await dispatch({
+						action: "freeze",
+						expectedPhase: "freezing",
+					});
+					if (result && "proofId" in result)
+						await checkpoints.recordLifecycleControlResult({
+							claim,
+							intentId: plan.intentId,
+							podUid: prior.uid,
+							result: { action: "freeze", proofId: result.proofId },
+						});
+				} else if (plan.proofId && plan.phase === "saving") {
+					const save = await checkpoints.authorizeFrozenSave({
+						claim,
+						podUid: prior.uid,
+						proofId: plan.proofId,
+					});
+					if (save && !save.outcome)
+						await dispatch({
+							action: "save",
+							expectedPhase: "saving",
+							proofId: plan.proofId,
+							operationId: save.operationId,
+							sequence: save.sequence,
+						});
+				} else if (plan.proofId && plan.phase === "resuming") {
+					const result = await dispatch({
+						action: "resume",
+						expectedPhase: "resuming",
+						proofId: plan.proofId,
+					});
+					if (
+						isDeepStrictEqual(result, {
+							outcome: "resumed",
+							proofId: plan.proofId,
+						})
+					)
+						await checkpoints.recordLifecycleControlResult({
+							claim,
+							intentId: plan.intentId,
+							podUid: prior.uid,
+							result: { action: "resume", proofId: plan.proofId },
+						});
+				}
+				return held;
+			}
+			const recordSourceVolumeUsage = sourceAllocation.checkpoint
+				? undefined
+				: observeVolumeUsage;
 			const collectVolumeUsage =
-				observeVolumeUsage &&
+				recordSourceVolumeUsage &&
 				(() =>
 					collectSessionVolumeUsageV1({
 						allocation: sourceAllocation,
@@ -2145,7 +2295,7 @@ export function createProductionSessionSandboxReceiverV1(
 									),
 								)) &&
 							adapter.verifyVolumeSource(sourceAllocation, sourceResources),
-						record: observeVolumeUsage,
+						record: recordSourceVolumeUsage,
 						fetch: workload.fetch ?? fetch,
 						signal,
 					}));
@@ -2217,7 +2367,7 @@ export function createProductionSessionSandboxReceiverV1(
 				signal.throwIfAborted();
 				return {
 					status: "stopped" as const,
-					sourceStop: stopReceipt,
+					sourceStop: checkpointReceipt(stopReceipt),
 					resources: retainedResources(stopReceipt),
 				};
 			}
@@ -2228,7 +2378,7 @@ export function createProductionSessionSandboxReceiverV1(
 				"Pod",
 				"Service",
 				"ServiceAccount",
-				"PersistentVolumeClaim",
+				...(sourceAllocation.checkpoint ? [] : ["PersistentVolumeClaim"]),
 				"NetworkPolicy",
 				...(sourceAllocation.runtime === null ? [] : ["Secret"]),
 			];
@@ -2313,7 +2463,7 @@ export function createProductionSessionSandboxReceiverV1(
 						signal.throwIfAborted();
 						return {
 							status: "stopped" as const,
-							sourceStop: stopReceipt,
+							sourceStop: checkpointReceipt(stopReceipt),
 							resources: retainedResources(stopReceipt),
 						};
 					}
@@ -2447,7 +2597,7 @@ export function createProductionSessionSandboxReceiverV1(
 			signal.throwIfAborted();
 			return {
 				status: "stopped" as const,
-				sourceStop: stopReceipt,
+				sourceStop: checkpointReceipt(stopReceipt),
 				resources: retainedResources(stopReceipt),
 			};
 		}
@@ -2466,9 +2616,23 @@ export function createProductionSessionSandboxReceiverV1(
 		)
 			throw new Error("SessionSandbox verified policy is unavailable");
 		const previous = claim.previousObservation?.resources ?? [];
+		const preparedCheckpoint =
+			claim.policy.workspaceCheckpoint && claim.desiredState === "running"
+				? await options.checkpoints?.authorizeRestore(claim)
+				: undefined;
+		if (
+			claim.policy.workspaceCheckpoint &&
+			claim.desiredState === "running" &&
+			!preparedCheckpoint
+		)
+			throw new WorkloadKubernetesError("policy");
+		const policy =
+			preparedCheckpoint && preparedCheckpoint.sequence > 0
+				? { ...claim.policy, workspaceCheckpointRestore: preparedCheckpoint }
+				: claim.policy;
 		const allocation = await allocationFor(
 			claim.sandbox,
-			claim.policy,
+			policy,
 			deployment,
 			claim.modelProjection,
 			claim.desiredState,
@@ -2734,6 +2898,28 @@ export function createProductionSessionSandboxReceiverV1(
 		const observed = await adapter.observe(
 			deploymentAllocation,
 			previousForApply,
+			"business",
+			preparedCheckpoint && options.checkpointSigning && options.checkpoints
+				? async (proof) => {
+						const result = await requestWorkspaceCheckpointControlV1({
+							allocation: deploymentAllocation,
+							claim,
+							intentId: preparedCheckpoint.operationId,
+							podUid: proof.podUid,
+							action: { action: "read_restore", expectedPhase: "prepare" },
+							signing:
+								options.checkpointSigning as ConversationRuntimeOptionsV2["signing"],
+							client: workload.client,
+							getLeaseExpiry: async () =>
+								options.checkpoints?.readControlLease(claim),
+							fetch: workload.fetch ?? fetch,
+							signal,
+						}).catch(() => undefined);
+						const response =
+							WorkspaceCheckpointRestoreEvidenceV1Schema.safeParse(result);
+						return response.success && isDeepStrictEqual(response.data, proof);
+					}
+				: undefined,
 		);
 		if (
 			firstExecutorDeadline !== undefined &&

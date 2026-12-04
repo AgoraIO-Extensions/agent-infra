@@ -1,5 +1,15 @@
 import { createHmac } from "node:crypto";
 
+export function sessionSandboxTransportTokenV1(
+	deploymentServiceToken: string,
+	namespace: string,
+	sandboxId: string,
+): string {
+	return createHmac("sha256", deploymentServiceToken)
+		.update(`session-sandbox-v1\0${namespace}\0${sandboxId}`)
+		.digest("base64url");
+}
+
 /**
  * 会话 Sandbox 文件交换凭据绑定的分配事实。取值只来自 Platform DB 中该 Session 当前的
  * Sandbox 分配（Worker 经 Store claim 取得，Platform API 按执行重新读取），不来自请求、

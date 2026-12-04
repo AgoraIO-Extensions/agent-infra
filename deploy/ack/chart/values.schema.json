@@ -5,6 +5,17 @@
   "allOf": [{"if": {"properties": {"operations": {"properties": {"enabled": {"const": true}}}, "configuration": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}, "required": ["configuration"]}, "then": {"required": ["configuration"], "properties": {"configuration": {"required": ["operations"], "properties": {"operations": {"required": ["configuration.json"]}}}}}}],
   "properties": {
     "workloadNamespace": {"type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+    "workspaceCheckpointProfile": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["namespace", "templateImage", "initImage", "volumeBytes", "ephemeralStorageBytes"],
+      "properties": {
+        "namespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+        "templateImage": {"type": "string", "pattern": "^[^\\s@]+@sha256:[a-f0-9]{64}$"},
+        "initImage": {"type": "string", "pattern": "^[^\\s@]+@sha256:[a-f0-9]{64}$"},
+        "volumeBytes": {"type": "integer", "minimum": 10737418241, "maximum": 9007199254740991},
+        "ephemeralStorageBytes": {"type": "integer", "minimum": 10737418242, "maximum": 9007199254740991}
+      }
+    },
     "automaticTemplatePublication": {
       "type": "object", "additionalProperties": false, "required": ["enabled"],
       "properties": {

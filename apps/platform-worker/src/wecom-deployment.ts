@@ -1,3 +1,4 @@
+import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
 import {
 	isPlatformConversationChannelCurrentV1,
 	isTaskApiChannelV1,
@@ -67,6 +68,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 	readonly configuration: unknown;
 	readonly employeeAuthority?: EmployeeAuthority;
 	readonly confirmSavedPersonalRelayKey?: WecomWorkerDeploymentV1["confirmSavedPersonalRelayKey"];
+	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
 }) {
 	let worker: WecomWorker | undefined;
@@ -101,6 +103,7 @@ export function createWecomDeploymentCoordinatorV1(options: {
 					...configuration,
 					databaseUrl: options.databaseUrl,
 					sessionSandboxReserves: options.sessionSandboxReserves,
+					workspaceCheckpointProfile: options.workspaceCheckpointProfile,
 					confirmSavedPersonalRelayKey: options.confirmSavedPersonalRelayKey,
 				});
 				worker = started;

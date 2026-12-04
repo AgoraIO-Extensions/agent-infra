@@ -51,6 +51,7 @@ import {
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
 } from "./workload-runtime.js";
+import { observeWorkspaceCheckpointRestoreV1 } from "./workspace-checkpoint-pod.js";
 
 export interface SessionSandboxReserveAdapterOptionsV1 {
 	readonly executorIdentityIssuer?: KeyObject;
@@ -198,7 +199,13 @@ function reserveResourceInput(
 	const costs = [
 		[claim.profile.resources.cpuMillis, policy.resources.limits.cpu, 1000],
 		[claim.profile.resources.memoryBytes, policy.resources.limits.memory, 1],
-		[claim.profile.resources.storageBytes, policy.storageSize, 1],
+		[
+			claim.profile.resources.storageBytes,
+			claim.profile.policy.workspaceCheckpoint
+				? String(claim.profile.policy.workspaceCheckpoint.volumeBytes)
+				: policy.storageSize,
+			1,
+		],
 	] as const;
 	for (const [budget, quantity, scale] of costs) {
 		const ratio = quantityRatio(quantity);
@@ -451,7 +458,9 @@ function assembleReserveAdapter(
 			input.egress.nativeEgress &&
 			hasAdditionalEgressPolicyV1(
 				await client.list<V1NetworkPolicy>("NetworkPolicy", ""),
-				resources[2] as V1NetworkPolicy,
+				resources.find(
+					(resource) => resource.kind === "NetworkPolicy",
+				) as V1NetworkPolicy,
 			)
 		)
 			throw new WorkloadKubernetesError("policy");
@@ -599,12 +608,7 @@ function assembleReserveAdapter(
 			signal?.throwIfAborted();
 			const unavailable = { bootstrapReady: false, businessStateAbsent: false };
 			identityClaim(claim);
-			if (
-				!["preparing", "ready"].includes(claim.status) ||
-				resources.length !== 6 ||
-				new Set(resources.map((r) => r.kind)).size !== 6
-			)
-				return unavailable;
+			if (!["preparing", "ready"].includes(claim.status)) return unavailable;
 			const input = inputFor(claim);
 			// A reserve that would hand an old Consumer to a business Session is never ready.
 			try {
@@ -613,6 +617,13 @@ function assembleReserveAdapter(
 				return unavailable;
 			}
 			const expected = await render(claim);
+			if (
+				resources.length !== expected.length ||
+				expected.some(
+					(item) => !resources.some((resource) => resource.kind === item.kind),
+				)
+			)
+				return unavailable;
 			const observed: KubernetesObject[] = [];
 			for (const resource of expected) {
 				const kind = resource.kind as SessionSandboxReserveResourceKindV1;
@@ -636,6 +647,8 @@ function assembleReserveAdapter(
 				(entry) => entry.name === sessionSandboxRuntimeContainerName,
 			);
 			if (
+				(input.checkpoint &&
+					observeWorkspaceCheckpointRestoreV1(pod).status !== "complete") ||
 				pod.status?.phase !== "Running" ||
 				!pod.status.conditions?.some(
 					(c) => c.type === "Ready" && c.status === "True",

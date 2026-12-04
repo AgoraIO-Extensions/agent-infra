@@ -73,6 +73,10 @@ export interface ConversationQueryProjectionV1 {
 	readonly sandboxUpdating?: true;
 	/** 空闲回收后等待新消息恢复（#2239）；Web 据此允许发送下一条消息。 */
 	readonly sandboxResumable?: true;
+	readonly workspaceCheckpointStatus?:
+		| "over_limit"
+		| "discarded"
+		| "restore_failed";
 	readonly conversationId: string;
 	readonly agentId: string;
 	readonly status: "ready" | "active" | "unavailable";
@@ -331,6 +335,11 @@ interface ConversationRow {
 	/** Selected only by the Conversation detail/list reads. */
 	readonly sandbox_upgrading?: boolean | null;
 	readonly sandbox_resumable?: boolean | null;
+	readonly workspace_checkpoint_status?:
+		| "over_limit"
+		| "discarded"
+		| "restore_failed"
+		| null;
 	readonly sandbox_id: string | null;
 	readonly resource_name: string | null;
 	readonly workspace_scope: string | null;
@@ -766,6 +775,9 @@ function projection(row: ConversationRow): ConversationQueryProjectionV1 {
 				}),
 		status: row.status,
 		sandboxReady,
+		...(row.workspace_checkpoint_status && {
+			workspaceCheckpointStatus: row.workspace_checkpoint_status,
+		}),
 		...(!sandboxReady && row.sandbox_upgrading === true
 			? { sandboxUpdating: true as const }
 			: {}),
@@ -840,12 +852,17 @@ function event(row: EventRow): ConversationQueryEventV1 {
 
 const conversationSelection = (additionalFilter = "") => `
  select id, agent_id, status, title, last_conversation_cursor, created_at, updated_at,
-   sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, actor_id, principal_type, channel_id, session_generation
+   sandbox_id, resource_name, workspace_scope, sandbox_status, sandbox_desired_state, sandbox_resource_fence, sandbox_observation_status, sandbox_upgrading, sandbox_resumable, workspace_checkpoint_status, actor_id, principal_type, channel_id, session_generation
  from (select c.*, s.sandbox_id, s.resource_name, s.workspace_scope,
    s.status as sandbox_status, s.desired_state as sandbox_desired_state,
    s.resource_fence as sandbox_resource_fence, s.resource_observation->>'status' as sandbox_observation_status,
    ${sessionSandboxUpgradingSql} as sandbox_upgrading,
-   ${sessionSandboxResumableSql} as sandbox_resumable
+   ${sessionSandboxResumableSql} as sandbox_resumable,
+   case when s.workspace_storage = 'checkpoint' then case
+     when s.resource_observation->>'failureCode' = 'workspace.checkpoint_restore' then 'restore_failed'
+     when s.checkpoint_state ? 'overLimitSince' then 'over_limit'
+     when s.checkpoint_state ? 'overLimitDiscardedAt' then 'discarded'
+   end end as workspace_checkpoint_status
    from platform.conversations c left join platform.session_sandbox_allocations s
      on s.conversation_id = c.id
    where ${conversationSandboxReadBindingSql} ${additionalFilter}

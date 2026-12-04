@@ -95,6 +95,19 @@ Adapter，RuntimeHost 与恢复 init 只能经 Platform API 传输。检查点�
 沿既有受保护路径注入。部署分别设置检查点数据面的大小、时间和并发边界，支持工程合同规定
 的恢复链和 PRD 配额，附件与结果文件的 FileLimits 继续单独应用。
 
+ACK Helm 在 `configuration.enabled: true` 时从单个 `workspaceCheckpointProfile` 值生成
+API 和 Worker 的配置模块投影，两端读取同名导出。使用外部配置 Secret 时 Helm 拒绝设置此值。
+此值包含 `namespace`、已验证的 `templateImage`、带恢复入口的 Worker `initImage`、
+`volumeBytes` 和 `ephemeralStorageBytes`。
+两个镜像均为不可变 digest 引用，容量以字节为单位。临时存储额度须高于本地卷容量，
+本地卷留出超限后清理的空间。配置随不可变配置 Secret 一起发布和回退。省略此值可关闭新分配
+的检查点路径，已有分配继续使用原存储。其他部署也从同一份批准值生成两端的同名配置模块导出。
+Worker 只接收这份非机密投影。对象存储配置和凭据保留在 API。
+
+生命周期控制的内部入口使用相同 Platform API origin，复用 `runtime` 中的 Worker 签名验证公钥及
+相应 Sandbox 服务认证。其用途以 [Runtime HLD §7.3.1](HLD-agent-runtime-M1.md#731-pi-检查点恢复与生命周期接口)
+为准。
+
 Platform API 的文件部署配置可添加 `checkpoints`，指定独占的 `region`、`bucket` 和
 `prefix`，以及 `maxPartBytes`、`maxDeltas`、`maxDeltaBytes`、`timeoutMs` 和
 `maxConcurrentTransfers`。自定义后端可同时指定 `endpoint`、`credentialsFile`。
@@ -110,7 +123,8 @@ PUT 在清理后重建对象。已确认归档退出两条恢复链后，只删�
 版本仍可按版本访问。未确认意图撤销后，列举并清理该意图的所有分段版本，包括已记账的分段。
 清理成功后移除对账记录并保留屏障。
 会话 V2 历史、执行详情及 SSE 仅在请求携带 `x-platform-workspace-checkpoint-events: 1` 时，
-用 `execution.workspace_checkpoint` 发布已记账的轮次超限。旧 V2 客户端和任务读取沿用
+用 `execution.workspace_checkpoint` 发布已记账的轮次超限。会话历史按同一请求头提供超限、到期丢弃或
+恢复失败的会话状态。旧 V2 客户端和任务读取沿用
 `execution.detail` 事件形状。
 
 ### OSS 契约探测

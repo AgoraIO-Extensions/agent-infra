@@ -90,6 +90,10 @@ interface AllocationRow {
 	status: string;
 	resource_policy: SessionSandboxVerifiedPolicyV1 | null;
 	resource_observation: SessionSandboxObservationV1 | null;
+	workspace_storage: "pvc" | "checkpoint";
+	checkpoint_profile:
+		| SessionSandboxVerifiedPolicyV1["workspaceCheckpoint"]
+		| null;
 }
 
 /** Reuses current Platform authority and the original governance -> Agent -> outbox lock order. */
@@ -178,9 +182,15 @@ async function lockedContext(
 		return waiting("intent_mismatch");
 	const [allocation] = await transaction<
 		AllocationRow[]
-	>`select resource_fence, desired_state, status, resource_policy, resource_observation
+	>`select resource_fence, desired_state, status, resource_policy, resource_observation,
+		workspace_storage, checkpoint_state->'profile' as checkpoint_profile
 		from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId} for update`;
 	if (!allocation) return waiting("intent_mismatch");
+	if (
+		allocation.workspace_storage === "checkpoint" &&
+		allocation.checkpoint_profile?.namespace !== policy.namespace
+	)
+		return waiting("policy_changed");
 	let lifecycle =
 		(payload as { lifecycle?: SessionSandboxLifecycleV1 }).lifecycle ?? null;
 	let preparationAllowed = false;
@@ -209,6 +219,12 @@ async function lockedContext(
 		}
 		const authority = lifecycle.authority;
 		const source = lifecycle.source;
+		const retainingCheckpointFence =
+			source?.policy?.workspaceCheckpoint &&
+			!lifecycle.stopReceipt &&
+			!lifecycle.preparation &&
+			!lifecycle.checkpointDeletion &&
+			source.resourceFence === Number(allocation.resource_fence);
 		if (
 			lifecycle.schemaVersion !== 1 ||
 			!authority ||
@@ -228,7 +244,8 @@ async function lockedContext(
 			source.sandbox.generation > sandbox.generation ||
 			!Number.isSafeInteger(source.resourceFence) ||
 			source.resourceFence < 0 ||
-			source.resourceFence >= Number(allocation.resource_fence) ||
+			(source.resourceFence >= Number(allocation.resource_fence) &&
+				!retainingCheckpointFence) ||
 			(source.policy && source.policy.namespace !== policy.namespace)
 		)
 			return waiting("lifecycle_stale");
@@ -258,6 +275,9 @@ async function lockedContext(
 				!source.policy ||
 				source.resourceFence < 1 ||
 				allocation.desired_state !== "stopped" ||
+				(source.policy.workspaceCheckpoint &&
+					!retainingCheckpointFence &&
+					!lifecycle.checkpointDeletion) ||
 				// A retained PVC may resume after the Agent configuration or Workload
 				// revision advances. The stop receipt pins the source policy and the
 				// adapter rechecks the current PVC spec, UID, ownership and fence before
@@ -443,6 +463,10 @@ async function lockedContext(
 		return waiting("policy_changed");
 	const currentPolicy: SessionSandboxVerifiedPolicyV1 = {
 		...(controller === "sig-core-v1.0.12" ? { podController: controller } : {}),
+		...(allocation.workspace_storage === "checkpoint" &&
+			allocation.checkpoint_profile && {
+				workspaceCheckpoint: allocation.checkpoint_profile,
+			}),
 		namespace: policy.namespace,
 		resourceConfigurationHash,
 		configurationRevision: runtimeRevision,
@@ -553,6 +577,18 @@ async function settleRetainedStopReceipt(
 	return true;
 }
 
+function reconciliationPolicyMatches(
+	persisted: SessionSandboxVerifiedPolicyV1 | null,
+	policy: SessionSandboxVerifiedPolicyV1,
+	purpose: "prepare" | "drain",
+) {
+	if (persisted && policy.workspaceCheckpoint && purpose === "prepare") {
+		const { workspaceCheckpointRestore: _restore, ...base } = persisted;
+		return isDeepStrictEqual(base, policy);
+	}
+	return isDeepStrictEqual(persisted, policy);
+}
+
 export async function claimSandboxReconciliation(
 	transaction: Transaction,
 	input: SandboxClaimRequest,
@@ -613,7 +649,11 @@ export async function claimSandboxReconciliation(
 	}
 	if (
 		allocation.resource_policy &&
-		!isDeepStrictEqual(allocation.resource_policy, context.policy) &&
+		!reconciliationPolicyMatches(
+			allocation.resource_policy,
+			context.policy,
+			context.purpose,
+		) &&
 		!(
 			context.purpose === "prepare" &&
 			context.lifecycle?.stopReceipt &&
@@ -679,7 +719,15 @@ export async function claimSandboxReconciliation(
 	await transaction`update platform.outbox_items set status = 'processing', lease_owner = ${input.workerId},
 		lease_expires_at = clock_timestamp() + (${input.leaseDurationMs}::bigint * interval '1 millisecond'),
 		delivery_fence = ${deliveryFence}, attempt_count = attempt_count + 1, updated_at = clock_timestamp() where id = ${input.itemId}`;
-	await transaction`update platform.session_sandbox_allocations set resource_fence = ${resourceFence}, desired_state = ${context.purpose === "prepare" ? "running" : "stopped"}, resource_policy = ${transaction.json(context.policy as unknown as Parameters<typeof transaction.json>[0])},
+	const priorRestore =
+		allocation.desired_state === "running" &&
+		context.policy.workspaceCheckpoint &&
+		allocation.resource_policy?.workspaceCheckpointRestore;
+	const policyToPersist =
+		priorRestore && context.purpose === "prepare"
+			? { ...context.policy, workspaceCheckpointRestore: priorRestore }
+			: context.policy;
+	await transaction`update platform.session_sandbox_allocations set resource_fence = ${resourceFence}, desired_state = ${context.purpose === "prepare" ? "running" : "stopped"}, resource_policy = ${transaction.json(policyToPersist as unknown as Parameters<typeof transaction.json>[0])},
 		status = case when status = 'unknown' then 'unknown' else 'applying' end, updated_at = clock_timestamp() where sandbox_id = ${sandbox.sandboxId}`;
 	return {
 		schemaVersion: 1,
@@ -753,7 +801,11 @@ async function ownedContext(
 		!isDeepStrictEqual(context.policy, claim.policy) ||
 		!isDeepStrictEqual(context.deployment, claim.deployment) ||
 		!isDeepStrictEqual(context.modelProjection, claim.modelProjection) ||
-		!isDeepStrictEqual(context.allocation.resource_policy, claim.policy)
+		!reconciliationPolicyMatches(
+			context.allocation.resource_policy,
+			claim.policy,
+			claim.purpose,
+		)
 	)
 		return null;
 	// Authority may require an external directory lookup after the outbox lock.
@@ -1169,6 +1221,12 @@ export async function recordSandboxDeletionProgress(
 		!!context.lifecycle &&
 		!context.lifecycle.stopReceipt &&
 		!context.lifecycle.preparation &&
+		(!source?.policy?.workspaceCheckpoint ||
+			(context.lifecycle.checkpointDeletion &&
+				context.lifecycle.checkpointDeletion.podUid ===
+					(source.observation?.resources.find(
+						(resource) => resource.kind === "Pod",
+					)?.uid ?? null))) &&
 		isSessionSandboxDeletionProgressValidV1([progress]) &&
 		!!source?.observation?.resources.some(
 			(resource) =>
@@ -1291,6 +1349,20 @@ export async function recordSandboxObservation(
 		context.purpose === "prepare" &&
 		!instance
 	) {
+		if (claim.policy.workspaceCheckpoint) {
+			const proof = observation.workspaceCheckpointRestore;
+			const expected =
+				context.allocation.resource_policy?.workspaceCheckpointRestore;
+			if (
+				!proof ||
+				proof.sequence !== (expected?.sequence ?? 0) ||
+				("chainSha256" in proof ? proof.chainSha256 : undefined) !==
+					(expected && "chainSha256" in expected
+						? expected.chainSha256
+						: undefined)
+			)
+				return "stale";
+		}
 		if ((await readExecutorStartupRetirement(transaction, claim)) !== null)
 			return "stale";
 		if (context.allocation.resource_observation?.status !== "ready") {
@@ -1461,7 +1533,8 @@ export async function recordSandboxObservation(
 			claim.desiredState === "running" &&
 			decision.status === "observed" &&
 			isSessionSandboxNormalStartupV1(observation) &&
-			observation.resources.length === 6 &&
+			observation.resources.length ===
+				(claim.policy.workspaceCheckpoint ? 5 : 6) &&
 			lastChange?.status === "observed" &&
 			Number.isFinite(auditAgeMs) &&
 			auditAgeMs >= 0

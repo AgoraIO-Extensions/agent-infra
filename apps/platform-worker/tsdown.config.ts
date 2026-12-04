@@ -8,6 +8,7 @@ export default defineConfig({
 		sessionWorkspaceReclamation: "./src/session-workspace-reclamation-cli.ts",
 		deployment: "./src/deployment-entry.ts",
 		workspaceSnapshotInit: "./src/workspace-snapshot-init.ts",
+		workspaceCheckpointInit: "./src/workspace-checkpoint-init.ts",
 		workspaceSnapshot: "./src/workspace-snapshot-resolver.ts",
 		skillHubInit: "./src/skill-hub-init.ts",
 		kubernetesClient: "./src/kubernetes-client.ts",
