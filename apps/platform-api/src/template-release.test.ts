@@ -1607,6 +1607,34 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			"update platform.agent_applications set status='stopped',desired_state='stopped',service_availability=null where agent_id=$1",
 			[original.agentId],
 		);
+		await seedPriorHistory();
+		const sandboxId = "5d4b4c4a-afb1-4014-9662-a4fb1062405c";
+		await db.unsafe(
+			`insert into platform.session_sandbox_allocations
+				(sandbox_id, conversation_id, agent_id, actor_id, principal_type, channel_id,
+				 session_generation, resource_name, workspace_scope, status, desired_state,
+				 resource_fence, resource_policy, resource_observation, created_at, updated_at)
+			 select $1, id, agent_id, actor_id, principal_type, channel_id, session_generation,
+			         'sandbox-' || $1, $1, 'stopped', 'stopped', 7, $2::jsonb,
+			         '{"status":"stopped","resources":[{"kind":"PersistentVolumeClaim","name":"prior-workspace","uid":"prior-pvc"}]}'::jsonb, now(), now()
+			 from platform.conversations where id='prior-session' and agent_id=$3`,
+			[
+				sandboxId,
+				JSON.stringify({ imageDigest: original.source.imageDigest }),
+				original.agentId,
+			],
+		);
+		await db.unsafe(
+			"update platform.conversation_executions set sandbox_id=$1 where execution_id='prior-execution'",
+			[sandboxId],
+		);
+		const readAllocations = () =>
+			db.unsafe(
+				"select to_jsonb(s) as allocation from platform.session_sandbox_allocations s where s.agent_id=$1",
+				[original.agentId],
+			);
+		const priorAllocation = await readAllocations();
+		const priorHistory = await readPriorHistory();
 		const app = automaticApp();
 		const outbox = createPostgresOutboxStore({
 			databaseUrl: testDatabase.databaseUrl,
@@ -1644,6 +1672,20 @@ describe("production single-Agent template release over real HTTP and PostgreSQL
 			expect(await response.json()).toMatchObject({
 				counts: { applied: 1, rejected: 0 },
 			});
+			expect(await readAllocations()).toEqual(priorAllocation);
+			expect(await readPriorHistory()).toEqual(priorHistory);
+			expect(
+				await db.unsafe(
+					"select count(*)::int as count from platform.conversations where agent_id=$1",
+					[original.agentId],
+				),
+			).toEqual([{ count: 1 }]);
+			expect(
+				await db.unsafe(
+					"select count(*)::int as count from platform.conversation_executions where agent_id=$1",
+					[original.agentId],
+				),
+			).toEqual([{ count: 1 }]);
 			const result = await snapshot();
 			expect(result.agent?.current_configuration_revision).toBe("8");
 			const committed = result.revisions.at(-1)?.configuration as

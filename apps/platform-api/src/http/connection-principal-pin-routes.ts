@@ -1,5 +1,13 @@
-import { OpaqueIdV1Schema } from "@agent-infra/contracts";
-import { ConnectionManualInstallationReadResponseV1Schema } from "@agent-infra/contracts/runtime";
+import {
+	ConnectionHistoricalRevocationDistrustV1Schema,
+	OpaqueIdV1Schema,
+} from "@agent-infra/contracts";
+import {
+	ConnectionHistoricalRevocationDistrustResponseV1Schema,
+	ConnectionHistoricalRevocationSelectorResponseV1Schema,
+	ConnectionManualInstallationAuthorizationPathV1Schema,
+	ConnectionManualInstallationReadResponseV1Schema,
+} from "@agent-infra/contracts/runtime";
 import type {
 	ConnectionPrincipalPinAdministrationUseCaseV1,
 	ConnectionPrincipalPinOperatorV1,
@@ -103,6 +111,48 @@ export function registerConnectionPrincipalPinRoutesV1(
 		return parsed.data;
 	}
 
+	app.get(
+		"/internal/platform/v1/connection-manual-installations/:authorizationId/revocation-selector",
+		(context) =>
+			handle(context, async (operator, metadata) => {
+				const id =
+					ConnectionManualInstallationAuthorizationPathV1Schema.safeParse({
+						authorizationId: context.req.param("authorizationId"),
+					});
+				if (!id.success || new URL(context.req.url).search)
+					throw new HttpProtocolError("INVALID_REQUEST", metadata.traceId);
+				const selector = await dependencies.pins.readRevocationSelector({
+					operator,
+					...metadata,
+					authorizationId: id.data.authorizationId,
+				});
+				return ConnectionHistoricalRevocationSelectorResponseV1Schema.parse({
+					schemaVersion: 1,
+					selector,
+				});
+			}),
+	);
+	app.post(
+		"/internal/platform/v1/connection-historical-revocation/distrust",
+		(context) =>
+			handle(context, async (operator, metadata) => {
+				const { value } = await parseJson(
+					context.req.raw,
+					ConnectionHistoricalRevocationDistrustV1Schema,
+					metadata.traceId,
+				);
+				const { distrustId } =
+					await dependencies.pins.recordHistoricalRevocationDistrust({
+						operator,
+						...metadata,
+						distrust: value,
+					});
+				return ConnectionHistoricalRevocationDistrustResponseV1Schema.parse({
+					schemaVersion: 1,
+					distrustId,
+				});
+			}),
+	);
 	app.post(
 		"/internal/platform/v1/connection-manual-installations/:authorizationId/revocation-receipt",
 		(context) =>

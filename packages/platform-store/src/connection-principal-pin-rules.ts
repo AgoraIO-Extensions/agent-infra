@@ -2,10 +2,16 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { sql } from "drizzle-orm";
 import type { PgTransaction } from "drizzle-orm/pg-core";
+import {
+	historicalSourceScope,
+	lockHistoricalReceiptSources,
+	trustedHistoricalReceipt,
+} from "./connection-historical-revocation-trust.js";
 import type { ConnectionManualInstallationPolicyV1 } from "./connection-manual-installations.js";
 
 // biome-ignore lint/suspicious/noExplicitAny: drizzle's transaction generics are internal here.
 export type ConnectionPrincipalPinTransactionV1 = PgTransaction<any, any, any>;
+
 type Transaction = ConnectionPrincipalPinTransactionV1;
 
 function sha256(value: string) {
@@ -82,7 +88,9 @@ const userHasClosable = sql`exists (select 1 from platform.connection_manual_ins
  * registration is in flight, unknown or registered. An unknown registration
  * waits for its original-key status verification; it never counts as absent.
  */
-const userHasOutstanding = sql`exists (select 1 from platform.connection_manual_installations m
+const userHasOutstanding = (
+	locked?: readonly unknown[],
+) => sql`exists (select 1 from platform.connection_manual_installations m
 	join platform.connection_installation_authorizations a on a.id=m.authorization_id
 	where m.user_id=connection_principal_pins.user_id
 		and (m.revoke_state in ('pending', 'sending', 'unknown')
@@ -92,6 +100,11 @@ const userHasOutstanding = sql`exists (select 1 from platform.connection_manual_
 				and c.authorization_id=r.authorization_id and c.status=r.target->>'commandStatus'
 			where r.authorization_id=m.authorization_id and a.status in ('revoked','expired')
 				and m.revoke_state in ('not_required','unknown')
+				and ${trustedHistoricalReceipt(sql`r.evidence`, locked)}
+				and not exists (select 1 from platform.connection_historical_revocation_receipts successor
+					where successor.supersedes_id=r.id)
+				and a.revision=(r.target->>'authorizationRevision')::bigint + r.closed_during_archive::integer
+				and m.revision=(r.target->>'installationRevision')::bigint + r.closed_during_archive::integer
 				and not exists (select 1 from platform.connection_installation_commands later
 					where later.authorization_id=m.authorization_id
 						and later.command in ('prepare','revoke') and later.status in ('pending','sending','unknown')
@@ -99,6 +112,26 @@ const userHasOutstanding = sql`exists (select 1 from platform.connection_manual_
 				and r.target->>'registrationKeyHash'=m.registration_key_hash
 				and r.target->>'connectionAgentId'=m.connection_agent_id
 				and r.target->>'associationRevision'=m.association_revision::text))`;
+
+export async function connectionPinHasOutstandingRevocations(
+	tx: Transaction,
+	pinId: string,
+	userId: string,
+) {
+	const locked = await lockHistoricalReceiptSources(
+		tx,
+		sql`
+		select ${historicalSourceScope(sql`r.evidence`)} as scope
+		from platform.connection_historical_revocation_receipts r
+		join platform.connection_manual_installations m on m.authorization_id=r.authorization_id
+		where m.user_id=${userId}`,
+	);
+	const [outstanding] = await tx.execute(sql`
+		select ${userHasOutstanding(locked)} as open
+		from platform.connection_principal_pins where id=${pinId}
+	`);
+	return outstanding?.open !== false;
+}
 
 /**
  * Closes exception installations that hold a registered client and queues
@@ -256,7 +289,7 @@ export async function sweepConnectionPrincipalPinRulesV1(
 	const releasing = await tx.execute(sql`
 		select id, user_id, release_reason from platform.connection_principal_pins
 		where released_at is null and release_requested_at is not null
-			and (${userHasClosable} or not ${userHasOutstanding})
+			and (${userHasClosable} or not ${userHasOutstanding()})
 		order by id limit 32
 		for update skip locked
 	`);
@@ -266,11 +299,10 @@ export async function sweepConnectionPrincipalPinRulesV1(
 			userId,
 			reason: "principal-pin-release",
 		});
-		const [outstanding] = await tx.execute(sql`
-			select ${userHasOutstanding} as open
-			from platform.connection_principal_pins where id=${pin.id as string}
-		`);
-		if (outstanding?.open !== false) continue;
+		if (
+			await connectionPinHasOutstandingRevocations(tx, pin.id as string, userId)
+		)
+			continue;
 		const released = await tx.execute(sql`
 			update platform.connection_principal_pins set released_at=clock_timestamp(), revision=revision+1
 			where id=${pin.id as string} and released_at is null and release_requested_at is not null

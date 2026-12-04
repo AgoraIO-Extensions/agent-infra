@@ -51,11 +51,12 @@ export type PublicationPlanItem = {
 	imageDigest: string;
 	catalogRevision: string;
 	deploymentRef: string;
+	validationRef?: string;
 	origin?: string;
 	change?: boolean;
 	retiring?: boolean;
 	successorOf?: string;
-	expectedPreviousPublicationId?: string;
+	expectedPreviousPublicationId?: string | null;
 	replacing?: boolean;
 };
 type PublicationCommand =
@@ -528,7 +529,8 @@ export function publicationPhaseRequest({
 			successor.catalogRevision !== item.catalogRevision ||
 			successor.targetImageDigest !== item.imageDigest ||
 			successor.deploymentRef !== item.deploymentRef ||
-			(item.expectedPreviousPublicationId &&
+			(item.validationRef !== undefined && successor.validationRef !== item.validationRef) ||
+			(item.expectedPreviousPublicationId !== undefined &&
 				successor.expectedPreviousPublicationId !==
 					item.expectedPreviousPublicationId)
 		)
