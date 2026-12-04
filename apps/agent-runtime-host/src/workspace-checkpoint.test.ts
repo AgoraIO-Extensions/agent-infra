@@ -397,3 +397,130 @@ it.each(["restore", "resume"] as const)(
 		}
 	},
 );
+
+it.each([
+	"matching confirmation",
+	"another execution",
+	"expired intent",
+	"symlink intent",
+	"over-limit outcome",
+	"failed save",
+] as const)(
+	"enforces the p1 Pi settlement barrier for %s",
+	async (scenario) => {
+		const workspace = await mkdtemp(join(tmpdir(), "checkpoint-ack-settle-"));
+		const { publicKey } = generateKeyPairSync("ed25519");
+		const podUid = "91d8e547-c710-427e-b6cd-9b6ce8c0c193";
+		const sessionId = "91d8e547-c710-427e-b6cd-9b6ce8c0c194";
+		const scope = {
+			agentId: "pi-agent",
+			sessionId,
+			sandboxId: "91d8e547-c710-427e-b6cd-9b6ce8c0c195",
+			podUid,
+			sessionGeneration: 1,
+			resourceFence: 2,
+		};
+		const operationId = "91d8e547-c710-427e-b6cd-9b6ce8c0c196";
+		const executionId = "execution-original";
+		const directory = join(workspace, "runtime-private");
+		const intentPath = join(directory, "intent.json");
+		const proofPath = join(directory, "confirmed.json");
+		const evidencePath = join(workspace, "restore.json");
+		try {
+			await mkdir(directory, { mode: 0o700 });
+			await writeFile(
+				evidencePath,
+				JSON.stringify({ schemaVersion: 1, podUid, sequence: 0 }),
+			);
+			let answerConfirmation: (response: Response) => void = () => {};
+			const confirmed = new Promise<Response>((resolve) => {
+				answerConfirmation = resolve;
+			});
+			const fetcher = vi.fn<typeof fetch>().mockReturnValue(confirmed);
+			const options = {
+				scope,
+				dataDirectory: join(workspace, "runtime"),
+				evidencePath,
+				fileExchange: {
+					origin: "https://platform.example.test",
+					serviceToken: "synthetic-file-token",
+				},
+				serviceToken: "synthetic-runtime-token",
+				issuer: "worker",
+				keyId: "key",
+				publicKey,
+				quiesce: async () => {},
+				fetch: fetcher,
+				podLossAcceptanceDirectory: directory,
+			};
+			const { workspaceCheckpoint } =
+				await openRuntimeWorkspaceCheckpoint(options);
+			await workspaceCheckpoint.prepare(
+				{
+					conversationId: sessionId,
+					agentId: scope.agentId,
+					sessionGeneration: 1,
+					executionId,
+				},
+				{ operationId, sequence: 1, baseSequence: 0 },
+			);
+			const intent = {
+				...scope,
+				executionId:
+					scenario === "another execution"
+						? "different-execution"
+						: executionId,
+				sequence: 1,
+				expiresAt: Date.now() + (scenario === "expired intent" ? -1 : 1500),
+			};
+			const writePath =
+				scenario === "symlink intent"
+					? join(workspace, "foreign-intent")
+					: intentPath;
+			await writeFile(writePath, JSON.stringify(intent), { mode: 0o600 });
+			if (scenario === "symlink intent") await symlink(writePath, intentPath);
+			let terminalReported = false;
+			const terminal = workspaceCheckpoint
+				.settle(executionId, 1, async () => {})
+				.then(() => {
+					terminalReported = true;
+				});
+			try {
+				await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+				expect(existsSync(proofPath)).toBe(false);
+				if (scenario === "failed save") {
+					answerConfirmation(new Response(null, { status: 503 }));
+					await expect(terminal).rejects.toMatchObject({
+						code: "WORKSPACE_CHECKPOINT_PENDING",
+					});
+					expect(existsSync(proofPath)).toBe(false);
+					return;
+				}
+				answerConfirmation(
+					Response.json({
+						outcome: scenario === "over-limit outcome" ? "over_limit" : "saved",
+						sequence: 1,
+					}),
+				);
+				if (scenario !== "matching confirmation") {
+					await terminal;
+					expect(existsSync(proofPath)).toBe(false);
+					return;
+				}
+				await vi.waitFor(() => expect(existsSync(proofPath)).toBe(true));
+				expect(JSON.parse(await readFile(proofPath, "utf8"))).toMatchObject({
+					...scope,
+					executionId,
+					sequence: 1,
+				});
+				expect(terminalReported).toBe(false);
+			} finally {
+				answerConfirmation(Response.json({ outcome: "saved", sequence: 1 }));
+				await terminal.catch(() => {});
+			}
+			expect(terminalReported).toBe(true);
+		} finally {
+			await rm(workspace, { recursive: true, force: true });
+		}
+	},
+);

@@ -1183,6 +1183,13 @@ dry-run、执行、恢复与 inspect 均区分上述两种记账情况；inspect
   也要确认该轮的执行侧记录。平台确认序号后 Host 才报告该轮终态，平台持久化终态前复核该确认。
   超限是 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式) 规定的例外：原轮结果照常
   发布并标记未保存，已确认序号不前进。其他写入失败沿原意图核实和重试，不能伪造已保存终态。
+- **隔离 ACK 功能验收。** [Pi Pod 丢失验收入口](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md)
+  只用于 p1 独占测试 Session。新分配的检查点 Host 以 Downward API 的实际 namespace 和 Pod UID
+  启用受保护的本地意图，Pi companion 无法挂载该 Host 临时卷。Worker 兼容未投影 namespace 的旧 Pod，
+  并拒绝已有投影的偏差。验收入口只接受当前可信投影。Host 在对应轮次的 Platform `saved` 确认后，
+  严格核对原 Agent、Session、Sandbox、代次、fence、执行、序号和 UID，最多等待一个短期时窗。
+  等待结束仍走原运行时响应与授权。原方执行器只在精确绑定的前置证据齐备后发出一次无宽限、
+  带旧 UID 和 resourceVersion 条件的 Pod 删除请求，恢复仍由生产 Worker 完成。
 - **归档与保留。** 已确认基线之后的轮次只上传变化文件和删除清单；达到部署规定的增量个数或
   累计体积阈值时合并为完整包。逻辑上只保留当前和上一个可恢复检查点。切换引用前须确认新链完整，
   只按固定版本条件清理两条恢复链都不再引用的对象。合并、清理或回写中断时，保留原引用并按
