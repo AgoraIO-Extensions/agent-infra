@@ -224,9 +224,19 @@ export function groupRetainedCapacityOutcomes<Binding extends { imageDigest: str
 }
 
 /** Each retained image needs exactly one full-key profile backed by its measured receipt bytes. */
-export function validateRetainedTemplateCapacity(retained: readonly RetainedTemplateMeasurement[], policy: any, profiles: any[], evidence: Map<string, Uint8Array>, retainedPolicies?: ReadonlyMap<string, any>) {
-	for (const binding of retained)
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding], retainedPolicies?.get(binding.imageDigest) ?? policy, profiles, evidence);
+export function validateRetainedTemplateCapacity(
+	retained: readonly RetainedTemplateMeasurement[],
+	policy: any,
+	profiles: any[],
+	evidence: Map<string, Uint8Array>,
+	retainedPolicies?: ReadonlyMap<string, any>,
+	sessionCompute?: "eci" | "acs",
+) {
+	for (const binding of retained) {
+		const selectedPolicy = retainedPolicies?.get(binding.imageDigest) ?? policy;
+		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding],
+			selectedPolicy, profiles, evidence, selectedPolicy === policy ? sessionCompute : undefined);
+	}
 	return retained.length;
 }
 
@@ -320,7 +330,7 @@ export async function checkWorkloadCapacity(configFile: string, requestsFile: st
 	if (actual.agentRuntimeCompute === "acs" && input.sessionRuntimePlacement === undefined) {
 		validateCapacityBindings(bodies, templates.templates, input, profiles.profiles, evidence, "eci");
 		const mountedPolicies = retainedTemplateCapacityPolicies(retained, templates.templates, input, { agent: "acs", session: "eci" });
-		if (mountedPolicies.size) validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, mountedPolicies);
+		validateRetainedTemplateCapacity(retained, input, profiles.profiles, evidence, mountedPolicies, "eci");
 	}
 	const requested = new Set(bodies.filter(body => body.source?.kind === "standard").map(body => body.source.templateId));
 	const current = templates.templates.filter((entry: {templateId: string}) => requested.has(entry.templateId));

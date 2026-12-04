@@ -515,7 +515,7 @@ async function prepare(files: Files, rendered: string, sourceSha: string, kubect
 	}
 	assert(evidenceFiles.length <= 64 && profiles.length <= 64);
 	validateCapacityBindings(bodies, templates.templates, capacity, profiles, evidence, acs?.session);
-	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence, retainedPolicies);
+	validateRetainedTemplateCapacity(retained, capacity, profiles, evidence, retainedPolicies, acs?.session);
 	const worker = consumers.find((c) => c.component === "worker")!;
 	assert(capacity.workerSecretRef?.name === worker.secretName);
 	const workerSecret = secrets.find((s) => s.desired.metadata.name === worker.secretName)!;

@@ -892,9 +892,10 @@ protocol、模型、配置和完整资源、executor、存储、出口、placeme
 必须是新的，`sourceCommit` 与 `validationContext` 绑定本次发布 source 和目标。已部署 Codex SDK
 与保留 Native Codex 并存的 ACS 部署，使用
 `node --experimental-strip-types deploy/ack/template-model-preflight.mjs <job> --retained-native-eci`。
-Job 使用原 ECI 配置。工具凭已采用的配置摘要或不可变配置 Secret 核对已就绪 API 与 Worker 的挂载
-来源，再核对模板 digest、完整资源、PVC 大小及存储类。发布前的测量由发布入口从受保护的候选
-API/Worker 配置派生同一套证据。
+Job 使用原 ECI 配置。工具先核对已就绪 API 和 Worker 启动时采用的配置，再核对模板 digest、
+完整资源、PVC 大小及存储类。配置须来自按内容命名的不可变 Secret，或使用只读 `subPath`
+固定单文件并核对已采用的配置摘要。可变 Secret 的整目录挂载无法证明启动时使用的字节，
+该命令会拒绝。发布前的测量继续由受保护的候选 API/Worker 配置派生证据，并先于正式部署。
 
 在 `ACK_WORKLOAD_CAPACITY_FILE` 中声明该次输出：
 

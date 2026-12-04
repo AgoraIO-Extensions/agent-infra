@@ -1207,7 +1207,7 @@ test("retained capacity report groups keep each outcome and use the original nam
 	]);
 });
 
-test("mounted capacity binds retained Native source, hash and compute in both ACS combinations", async (t) => {
+test("mounted capacity binds Native and SDK receipts in both ACS combinations", async (t) => {
 	for (const [agent, session] of [
 		["acs", "eci"],
 		["eci", "acs"],
@@ -1283,9 +1283,16 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 				templates: [sdk],
 			});
 			const workerSecretRef = { name: "worker-config", key: "capacity.json" };
-			const check = async (receipt, sdkMeasurement = sdkReceipt) => {
+			const check = async (
+				receipt,
+				{
+					sdkMeasurement = sdkReceipt,
+					retainedBinding = native,
+					agentCompute = agent,
+				} = {},
+			) => {
 				const sdkFile = await save("sdk", sdkMeasurement);
-				const eciFile = await save("native", receipt);
+				const retainedFile = await save("retained", receipt);
 				const profiles = [
 					{
 						...profile,
@@ -1294,8 +1301,10 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 					},
 					{
 						...profile,
-						imageDigest: native.imageDigest,
-						resourceConfigurationHash: eciHash,
+						imageDigest: retainedBinding.imageDigest,
+						resourceConfigurationHash: retainedBinding.transport
+							? sdkHash
+							: eciHash,
 						conformanceEvidenceHash: hash(JSON.stringify(receipt)),
 					},
 				];
@@ -1308,12 +1317,13 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 					workerSecretRef,
 					evidence: [
 						{ imageDigest: sdk.imageDigest, file: sdkFile },
-						{ imageDigest: native.imageDigest, file: eciFile },
+						{ imageDigest: retainedBinding.imageDigest, file: retainedFile },
 					],
 					retainedTemplateMeasurements: [
 						{
-							templateId: native.templateId,
-							imageDigest: native.imageDigest,
+							templateId: retainedBinding.templateId,
+							imageDigest: retainedBinding.imageDigest,
+							transport: retainedBinding.transport,
 							measurementDirectory: directory,
 						},
 					],
@@ -1325,10 +1335,10 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 					sourceSha,
 					(secretRef) => ({
 						...deployment,
-						agentRuntimeCompute: agent,
+						agentRuntimeCompute: agentCompute,
 						secretRef,
 						profiles,
-						templateModelBindings: [sdk, native],
+						templateModelBindings: [sdk, retainedBinding],
 						bytes: Buffer.from(JSON.stringify(document)),
 					}),
 				);
@@ -1376,10 +1386,55 @@ test("mounted capacity binds retained Native source, hash and compute in both AC
 			]) {
 				await t.test("current SDK " + name, async () => {
 					await assert.rejects(
-						check(nativeReceipt, { ...sdkReceipt, ...drift }),
+						check(nativeReceipt, {
+							sdkMeasurement: { ...sdkReceipt, ...drift },
+						}),
 						code,
 					);
 				});
+			}
+			if (session === "eci") {
+				const retainedBinding = { ...sdk, imageDigest: retainedDigest };
+				const retainedReceipt = {
+					...sdkReceipt,
+					imageDigest: retainedBinding.imageDigest,
+				};
+				for (const computeInstanceId of [
+					"eci-retained01",
+					"acs-retained01",
+					undefined,
+				]) {
+					await t.test(
+						`retained SDK instance ${computeInstanceId ?? "missing"}`,
+						async () => {
+							const result = check(
+								{ ...retainedReceipt, computeInstanceId },
+								{ retainedBinding },
+							);
+							if (computeInstanceId === "eci-retained01") {
+								const report = await result;
+								assert.equal(report.retainedImageCount, 1);
+								assert.equal(report.mountedInputVerified, true);
+							} else {
+								await assert.rejects(result, /CAPACITY_COMPUTE_DRIFT/u);
+							}
+						},
+					);
+				}
+				await t.test(
+					"ordinary ECI retains SDK evidence without an explicit placement instance",
+					async () => {
+						const report = await check(
+							{ ...retainedReceipt, computeInstanceId: undefined },
+							{
+								retainedBinding,
+								agentCompute: "eci",
+							},
+						);
+						assert.equal(report.retainedImageCount, 1);
+						assert.equal(report.mountedInputVerified, true);
+					},
+				);
 			}
 		});
 	}
