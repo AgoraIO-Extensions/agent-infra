@@ -75,6 +75,9 @@ import { registerRuntimeSafetyEvidenceRoutesV1 } from "./safety-evidence.js";
 import { readSessionInstanceBodyV1 } from "./session-instance.js";
 
 export const runtimeHostService = "agent-runtime-host";
+const readinessPath = "/internal/runtime/v1/readiness";
+const readinessTraceId =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 interface RuntimeHostAppOptions {
 	validationPurpose?: "agent-revision" | "template-model";
@@ -209,10 +212,33 @@ export function runtimeServiceVerifier(
 
 export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 	const app = new Hono();
+	const logDiagnostic =
+		options.logDiagnostic ?? ((entry) => console.error(JSON.stringify(entry)));
+	function logReadinessRejection(
+		reason:
+			| "service_authentication"
+			| "grant"
+			| "signature"
+			| "validity"
+			| "binding",
+		traceId: string | undefined,
+	) {
+		try {
+			logDiagnostic({
+				service: runtimeHostService,
+				code: "RUNTIME_READINESS_AUTHORIZATION_DENIED",
+				path: readinessPath,
+				reason,
+				...(traceId && readinessTraceId.test(traceId) ? { traceId } : {}),
+			});
+		} catch {
+			// Diagnostics are observational and must not change the response.
+		}
+	}
 	if (options.validationPurpose) {
 		const paths =
 			options.validationPurpose === "agent-revision"
-				? ["/internal/runtime/v1/readiness"]
+				? [readinessPath]
 				: [
 						"/internal/runtime/v4/turns",
 						"/internal/runtime/v4/events/read",
@@ -270,6 +296,11 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 	const acceptsServiceCredential = runtimeServiceVerifier(options);
 	app.use("/internal/runtime/*", async (context, next) => {
 		if (!acceptsServiceCredential(context.req.header("authorization"))) {
+			if (context.req.method === "POST" && context.req.path === readinessPath)
+				logReadinessRejection(
+					"service_authentication",
+					context.req.header("x-trace-id"),
+				);
 			return context.json(
 				{
 					schemaVersion: 1,
@@ -435,7 +466,7 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			),
 		);
 	});
-	app.post("/internal/runtime/v1/readiness", async (context) => {
+	app.post(readinessPath, async (context) => {
 		if (!options.readinessWorkerId)
 			throw new RuntimeHostError(
 				"RUNTIME_READINESS_UNAVAILABLE",
@@ -967,8 +998,7 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 	});
 
 	app.onError((error, context) => {
-		const readinessRequest =
-			context.req.path === "/internal/runtime/v1/readiness";
+		const readinessRequest = context.req.path === readinessPath;
 		const runtimeError =
 			error instanceof RuntimeHostError
 				? error
@@ -1011,11 +1041,20 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 				runtimeNativeCommandRefusalReasonHeader,
 				runtimeError.diagnostic,
 			);
+		if (
+			readinessRequest &&
+			runtimeError.code === "RUNTIME_READINESS_GRANT_INVALID"
+		) {
+			const reason = runtimeError.diagnostic;
+			logReadinessRejection(
+				reason === "signature" || reason === "validity" || reason === "binding"
+					? reason
+					: "grant",
+				context.req.header("x-trace-id"),
+			);
+		}
 		if (runtimeError.code === "RUNTIME_GRANT_INVALID")
-			(
-				options.logDiagnostic ??
-				((entry) => console.error(JSON.stringify(entry)))
-			)({
+			logDiagnostic({
 				service: runtimeHostService,
 				code: "RUNTIME_AUTHORIZATION_DENIED",
 				reason: runtimeHostErrorDiagnostic(runtimeError),
@@ -1027,10 +1066,7 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			runtimeError.code === "RUNTIME_SESSION_UNAVAILABLE" &&
 			runtimeError.diagnostic
 		)
-			(
-				options.logDiagnostic ??
-				((entry) => console.error(JSON.stringify(entry)))
-			)({
+			logDiagnostic({
 				service: runtimeHostService,
 				code: "RUNTIME_SESSION_UNAVAILABLE",
 				diagnostic: runtimeError.diagnostic,

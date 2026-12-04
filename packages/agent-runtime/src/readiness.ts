@@ -9,11 +9,16 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { RuntimeHostError } from "./errors.js";
 
-function denied(): never {
+type ReadinessGrantDenial = "signature" | "validity" | "binding";
+
+function denied(reason?: ReadinessGrantDenial): never {
 	throw new RuntimeHostError(
 		"RUNTIME_READINESS_GRANT_INVALID",
 		"Workload readiness authorization is invalid",
 		403,
+		false,
+		undefined,
+		reason,
 	);
 }
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -35,6 +40,7 @@ export function createWorkloadReadinessVerifierV1(options: {
 	const publicKeys = new Map(options.publicKeys);
 	const issuer = options.expectedIssuer;
 	return (value: WorkloadReadinessRequestV1, authenticatedWorkerId: string) => {
+		let reason: ReadinessGrantDenial = "signature";
 		try {
 			const request = WorkloadReadinessRequestV1Schema.parse(value);
 			const parts = request.grant.token.split(".");
@@ -68,16 +74,18 @@ export function createWorkloadReadinessVerifierV1(options: {
 				JSON.parse(utf8.decode(decode(payloadPart))),
 			);
 			const now = (options.now ?? Date.now)();
+			if (claims.issuer !== issuer) denied();
+			reason = "validity";
 			if (
 				!Number.isSafeInteger(now) ||
-				claims.issuer !== issuer ||
 				claims.issuedAt > now ||
 				now >= claims.expiresAt ||
 				claims.expiresAt <= claims.issuedAt ||
-				claims.expiresAt - claims.issuedAt > 30_000 ||
-				authenticatedWorkerId !== binding.workerId
+				claims.expiresAt - claims.issuedAt > 30_000
 			)
 				denied();
+			reason = "binding";
+			if (authenticatedWorkerId !== binding.workerId) denied();
 			for (const field of [
 				"workerId",
 				"agentId",
@@ -103,7 +111,7 @@ export function createWorkloadReadinessVerifierV1(options: {
 				denied();
 			return claims;
 		} catch {
-			denied();
+			denied(reason);
 		}
 	};
 }
