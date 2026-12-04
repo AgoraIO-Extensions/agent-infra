@@ -1,7 +1,7 @@
 import postgres from "postgres";
 import { expect, it } from "vitest";
 import { migratePlatformDatabase } from "../../../packages/platform-store/src/migrate.js";
-import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.ts";
+import { startPostgresTestDatabase } from "../../../packages/platform-store/src/postgres-test.js";
 import { createWorkerTemplatePublicationV1 } from "./template-publication-worker.js";
 
 it("the assembly configuration leaves the original C1 assignment stopped with no new conversation or prepared publication", async () => {
@@ -41,7 +41,7 @@ it("the assembly configuration leaves the original C1 assignment stopped with no
 				await sql`select id,status from platform.template_publications order by id`,
 		});
 		const before = await snapshot();
-		const assemblyFile = "../../../deploy/ack/isolated-publication-assembly.ts";
+		const assemblyFile: string = "../../../deploy/ack/isolated-publication-assembly.ts";
 		const { assemblyValues } = await import(assemblyFile);
 		const values = assemblyValues(
 			{
