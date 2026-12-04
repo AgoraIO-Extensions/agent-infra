@@ -212,6 +212,10 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
 通过具名 `ack4405-maintenance` Secret 的 `core-drain.json` 提供
 `{schemaVersion: 1, revision, releaseUid, releaseSha256}`。摘要带 `sha256:` 前缀。
 沿用现有的原安装身份和 `codex-recovery-adoption.json`。
+计划和执行通过同一个原目录通道读取当前 Codex 发布。发布者在
+`ack4405-maintenance` 的 `core-drain-catalog-pod.json` 中交付
+`{schemaVersion: 1, podName, podUid}`，绑定原 API 的一个 Ready Pod。
+目录读取前后核对 Pod、ReplicaSet、原 Helm API Deployment、镜像与挂载。
 专用 Opaque Secret `ack4405-core-drain` 归同一安装，初始无 data。
 其 `operation.json` 保存计划来源、证据、审批摘要和原操作状态，
 发布者复核后以 `approval.json` 交付 `{schemaVersion: 1, planSha256}`。
@@ -225,21 +229,35 @@ Session 可以在 Pod 已删除后按原 allocation 恢复。普通发布的 Kub
    使用现有探针工具组装证据，按 UID 和资源版本清理本次创建的对象，确认无残留后通过普通 ACK preflight。
    只保存通过的计划，由部署 owner 和非实现 lane 复核原节点、配置、证据、期限及计划摘要。
 2. **`drain-core`** 核对已批准计划，重读原 release、现行目录采用、全量 Helm 对象和依赖，
-   再以原证据运行普通 ACK preflight。写前复读并按具名操作槽的 UID/资源版本登记尝试。
+   再以原证据运行普通 ACK preflight。按具名操作槽的 UID/资源版本登记尝试并回读，
+   实际 Helm 写前再次运行普通 preflight，核对前驱、后继缺席、所有原对象与依赖、操作槽及证据时效。
    Helm 值只切换 `sigCorePilot=drain`，保留获准 SDK 镜像、配置和原来源。
    写后核对原对象 UID、后继记录、API/Worker rollout、普通调度策略与原 PVC。
 3. **`core-drain-status`** 只读查询同一计划、探针清理状态、原尝试与后继 release。
    发生超时、断线或不完整回读时先查原操作。已登记的 Helm 尝试禁止重新提交。
+   探针状态分别保留原样本观察结论和清理确认。只有真实相反观测记为失败，只有测量错误记为待核实。
    探针创建响应未确认时，状态记录剩余对象数量，由原发布者核对本 run 的归属和 UID 后清理。
    尚未登记 Helm 尝试的过期或中断计划，在原探针全部消失后可显式重新派发 `plan-core-drain`。
    新计划须重新测量并复核其摘要。
 
 维护身份只读原命名空间、具名 release/供给/配置/依赖与原 PVC，按预检读取节点及原 namespace 调度视图。
-操作槽仅对此具名 Secret 使用 get/patch。临时探针权限限于原 namespace 中计划所需的
-Deployment、Pod、`pods/exec` 与 NetworkPolicy，以及读取其 ReplicaSet。
-探针没有 API service account token 或 PVC。审批后的 Helm 写权限限于原发布的必要历史、
-具名 API/Worker Deployment 和该命名空间的具名 Session 算力准入策略及绑定，
-沿用 Helm 的既有读取权限。身份不承担 Session 生命周期写入或 PVC 删除。
+操作槽仅对此具名 Secret 使用 get/patch。计划和执行时重新开原目录短时读取权限，
+计划和执行读取具名 `ack4405-codex-candidate-receipt`。目录通道只授予上述具名 Pod、
+所属具名 ReplicaSet 的 get 和该 Pod 的 `pods/exec` get/create，供 kubectl 的 WebSocket 和 SPDY 传输。
+Pod 更换时先复核新 Pod 的归属，轮换具名权限和 UID 供给后再执行。完成后撤回新增目录权限，
+`core-drain-status` 不依赖目录 exec。临时探针的 Pod exec 仅限本次探针来源 Pod，
+另外按原 namespace 中本次计划授予所需的 Deployment、Pod、NetworkPolicy 及 ReplicaSet 读取权限。
+探针没有 API service account token 或 PVC。
+
+审批后的 Helm 写手按原首次装配方式使用独立、短时权限和既有准入限制，窗口结束撤回。
+Helm 在原 namespace 按 release 标签 list 历史 Secret，创建预期后继并更新具名前驱和后继，
+保留历史。Kubernetes RBAC 的 list 和 create 不能按标签或对象名限制，沿用原发布窗口的
+准入约束，把创建限定为本 release 的预期历史及对应准入 pair。
+Deployment patch 仅限 `agent-infra-api` 和 `agent-infra-worker`。
+Helm 3.18.5 会对原具名 `ack-community-m1-4405-session-eci` 的 MutatingAdmissionPolicy
+和 Binding 重送原 release ownership metadata，需在窗口内授权这两个原对象的具名 patch。
+新建的 ValidatingAdmissionPolicy 及 Binding 名称为 `ack-community-m1-4405-session-network-compute`。
+这些集群对象只面向原 namespace。身份不承担 Session 生命周期写入或 PVC 删除。
 普通新会话受理、原 Core 会话恢复、保留卷和最终回收仍按 [#4520](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520) 现场取证。
 
 ### NetworkPolicy 证据

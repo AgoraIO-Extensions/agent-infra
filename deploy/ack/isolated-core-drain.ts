@@ -6,10 +6,11 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse, parseAllDocuments } from "yaml";
 import { requiredInputs } from "./bootstrap-inputs.ts";
+import { configurationMount } from "./configuration-source-preflight.ts";
 import { renderedHash } from "./isolated-publication-assembly.ts";
 import { verifyManagedReleaseObjects } from "./isolated-publication-drift.ts";
 import { admittedSessionComputes, observedSessionComputes } from "./networkpolicy-enforcement.mjs";
-import { cleanup, loadRun, probeLabelKeysV1, probeSteps } from "./networkpolicy-probe.mjs";
+import { blockedOutcomes, cleanup, loadRun, probeLabelKeysV1, probeOutcomes, probeSteps } from "./networkpolicy-probe.mjs";
 
 const namespace = "ack-community-m1-4405";
 const release = "ack4519-d215";
@@ -48,6 +49,58 @@ const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("
 const activePublication = new Set(["active", "partial", "completed"]);
 export function assertCoreDrainPublication(status: string) {
 	assert(activePublication.has(status), "ACK_4405_DRAIN_PUBLICATION_NOT_ACTIVE");
+}
+
+export function coreDrainCatalogReader(bytes: Buffer, get: (...args: string[]) => Resource, kube: Kubernetes): Kubernetes {
+	const binding = JSON.parse(bytes.toString("utf8"));
+	requireDrain(binding?.schemaVersion === 1 && Object.keys(binding).length === 3 &&
+		typeof binding.podName === "string" && /^agent-infra-api-[a-z0-9]+-[a-z0-9]+$/u.test(binding.podName) &&
+		typeof binding.podUid === "string" && binding.podUid, "CATALOG_POD_BINDING");
+	const owner = (value: Resource, kind: string) =>
+		value.metadata?.ownerReferences?.find((ref: Resource) => ref.kind === kind && ref.controller === true);
+	const bindingOf = () => {
+		const api = get("deployment", "agent-infra-api");
+		const pod = get("pod", binding.podName);
+		const rsOwner = owner(pod, "ReplicaSet");
+		requireDrain(api.metadata?.namespace === namespace && api.metadata.name === "agent-infra-api" &&
+			api.metadata.annotations?.["meta.helm.sh/release-name"] === release &&
+			api.metadata.annotations?.["meta.helm.sh/release-namespace"] === namespace &&
+			pod.metadata?.namespace === namespace && pod.metadata.name === binding.podName && pod.metadata.uid === binding.podUid &&
+			/^agent-infra-api-[a-z0-9]+$/u.test(rsOwner?.name) && binding.podName.startsWith(rsOwner.name + "-"), "CATALOG_POD_BINDING");
+		const rs = get("replicaset", rsOwner.name);
+		const deploymentOwner = owner(rs, "Deployment");
+		requireDrain(rs.metadata?.namespace === namespace && rs.metadata.name === rsOwner.name && rs.metadata.uid === rsOwner.uid &&
+			deploymentOwner?.name === api.metadata.name && deploymentOwner.uid === api.metadata.uid, "CATALOG_POD_BINDING");
+		const container = (spec: Resource) => spec?.containers?.find((item: Resource) => item.name === "platform-api");
+		const mount = (value: Resource) => value?.volumeMounts?.find((item: Resource) => item.name === "template-publication");
+		const deploymentSpec = api.spec?.template?.spec;
+		const desired = container(deploymentSpec);
+		const serving = container(pod.spec);
+		const volume = (spec: Resource) => spec.volumes?.find((item: Resource) => item.name === "template-publication");
+		const runtime = pod.status?.containerStatuses?.find((item: Resource) => item.name === "platform-api");
+		requireDrain(pod.status?.phase === "Running" && runtime?.ready === true && runtime.state?.running &&
+			runtime.containerID && serving?.image && serving.image === desired?.image &&
+			mount(serving)?.readOnly === true && isDeepStrictEqual(mount(serving), mount(desired)) &&
+			volume(pod.spec) && isDeepStrictEqual(volume(pod.spec), volume(deploymentSpec)) &&
+			isDeepStrictEqual(configurationMount(pod.spec, "api"), configurationMount(deploymentSpec, "api")), "CATALOG_POD_BINDING");
+		return [api, rs, pod].map(stamp).concat([[runtime.containerID]]);
+	};
+	return (args, input, timeout) => {
+		if (args[0] === "-n" && args[1] === namespace && args[2] === "get")
+			return kube(args, input, timeout);
+		const expected = ["-n", namespace, "exec", "-i", "deployment/agent-infra-api", "-c", "platform-api",
+			"--", "node", "--input-type=module-typescript", "-", "status"];
+		requireDrain(isDeepStrictEqual(args.slice(0, -1), expected) && typeof input === "string", "CATALOG_EXEC_SCOPE");
+		const before = bindingOf();
+		let result: string;
+		try {
+			result = kube(args.map((part, index) => index === 4 ? "pod/" + binding.podName : part), input, timeout);
+		} catch {
+			throw new CoreDrainError("ACK_4405_DRAIN_CATALOG_POD_READ_UNAVAILABLE");
+		}
+		requireDrain(isDeepStrictEqual(bindingOf(), before), "CATALOG_POD_BINDING");
+		return result;
+	};
 }
 
 class CoreDrainError extends Error {}
@@ -157,16 +210,18 @@ function readSlot(kube: Kubernetes, target: Target) {
 	return slot;
 }
 
-function updateSlot(kube: Kubernetes, target: Target, slot: Resource, value: Resource) {
+function updateSlot(kube: Kubernetes, directory: string, target: Target, slot: Resource, value: Resource) {
 	const bytes = encode(value);
 	requireDrain(bytes.length < 900_000, "RECEIPT_TOO_LARGE");
 	const data = { ...slot.data, "operation.json": bytes };
+	const patchFile = join(directory, `drain-patch-${value.state}${value.probeResult ? "-result" : ""}.json`);
+	writeFileSync(patchFile, JSON.stringify([
+		{ op: "test", path: "/metadata/uid", value: slot.metadata.uid },
+		{ op: "test", path: "/metadata/resourceVersion", value: slot.metadata.resourceVersion },
+		{ op: "add", path: "/data", value: data },
+	]), { mode: 0o600, flag: "wx" });
 	try {
-		kube(["patch", "secret", slotName, "--type=json", "--patch-file=/dev/stdin", "-o", "name"], JSON.stringify([
-			{ op: "test", path: "/metadata/uid", value: slot.metadata.uid },
-			{ op: "test", path: "/metadata/resourceVersion", value: slot.metadata.resourceVersion },
-			{ op: "add", path: "/data", value: data },
-		]));
+		kube(["patch", "secret", slotName, "--type=json", "--patch-file", patchFile, "-o", "name"]);
 	} catch {
 		// Only the subsequent read can resolve a lost response.
 	}
@@ -184,21 +239,51 @@ function probeInventory(kube: Kubernetes, runId: string) {
 	});
 }
 
-function probeEvidence({ kube, run, directory, env, executor, image, pullSecret, report, start }: {
+type ProbeMeasurement = {
+	networkPolicy: "unknown" | "failed" | "passed";
+	code: string;
+	step?: string;
+	nodeIndex?: number;
+	samples?: { at: string; outcome: string }[];
+};
+type ProbeResult = ProbeMeasurement & { cleanup: "confirmed" | "unconfirmed" };
+
+function probeFailure(dir: string, code: string, node?: { index: number; step: string }): ProbeMeasurement {
+	if (!node || !["PROBE_NOT_CONNECTED", "PROBE_NOT_BLOCKED"].includes(code))
+		return { networkPolicy: "unknown", code };
+	try {
+		const { failed } = JSON.parse(readFileSync(join(dir, "results", `n${node.index}.json`), "utf8"));
+		const samples: ProbeMeasurement["samples"] = failed?.samples;
+		if (failed?.code === code && failed.step === node.step && Array.isArray(samples) &&
+			samples.length && samples.every(sample => Number.isFinite(Date.parse(sample?.at)) && probeOutcomes.has(sample?.outcome))) {
+			const observedFailure = (outcome: string) => code === "PROBE_NOT_CONNECTED"
+				? blockedOutcomes.has(outcome)
+				: outcome === "connected";
+			return { networkPolicy: samples.some(sample => observedFailure(sample.outcome)) ? "failed" : "unknown",
+				code, step: node.step, nodeIndex: node.index, samples };
+		}
+	} catch {
+		// A missing or unreadable result cannot establish actual network behavior.
+	}
+	return { networkPolicy: "unknown", code };
+}
+
+function probeEvidence({ kube, run, directory, env, executor, image, pullSecret, report, start, finish }: {
 	kube: Kubernetes; run: Command; directory: string; env: NodeJS.ProcessEnv; executor: Executor;
 	image: string; pullSecret?: string; report: (facts: Resource) => void; start: (runId: string) => void;
+	finish: (result: ProbeResult) => void;
 }) {
 	const dir = join(directory, "network-probes");
 	const runId = digestOf([executor, namespace]).slice(7, 19);
-	const probe = (command: string, options: string[] = []) => {
+	let measurement: ProbeMeasurement = { networkPolicy: "unknown", code: "PROBE_UNCONFIRMED" };
+	const probe = (command: string, options: string[] = [], node?: { index: number; step: string }) => {
 		try {
 			return JSON.parse(run(process.execPath, [
 				fileURLToPath(new URL("./networkpolicy-probe.mjs", import.meta.url)), command, "--dir", dir, ...options,
 			], { env: { ...env, NP_PROBE_IMAGE: image, NP_PROBE_PULL_SECRET: pullSecret ?? "" }, timeout: 170_000 }));
 		} catch (error) {
-			const failure = safeChildError(error, "networkpolicy-probe");
-			report({ networkPolicy: ["PROBE_NOT_BLOCKED", "PROBE_NOT_CONNECTED"].includes(failure ?? "") ? "failed" : "unknown",
-				code: failure ?? "PROBE_UNCONFIRMED" });
+			measurement = probeFailure(dir, safeChildError(error, "networkpolicy-probe") ?? "PROBE_UNCONFIRMED", node);
+			if (command === "render") report(measurement);
 			throw new CoreDrainError("ACK_4405_DRAIN_PROBE_UNCONFIRMED");
 		}
 	};
@@ -264,15 +349,17 @@ function probeEvidence({ kube, run, directory, env, executor, image, pullSecret,
 					create("original", "policy-original.yaml");
 					deleteOwn("networkpolicy", entry.names.deny);
 				}
-				probe("probe", ["--node", String(entry.index), "--step", step]);
+				probe("probe", ["--node", String(entry.index), "--step", step], { index: entry.index, step });
 			}
 		}
 		const result = probe("assemble");
 		requireDrain(result.status === "assembled" && result.gate === "passed", "EVIDENCE_UNKNOWN");
 		const bytes = readFileSync(join(dir, "evidence.json"), "utf8");
 		requireDrain("sha256:" + result.evidenceSha256 === hash(bytes), "EVIDENCE_UNKNOWN");
+		measurement = { networkPolicy: "passed", code: "PROBE_ASSEMBLED" };
 		return { bytes, expiresAt: result.expiresAt as string };
 	} finally {
+		let cleanupState: ProbeResult["cleanup"] = "confirmed";
 		try {
 			cleanup({ dir, namespace, kubectl: (args: string[]) => {
 				if (args[0] !== "delete") return kube(args);
@@ -280,10 +367,25 @@ function probeEvidence({ kube, run, directory, env, executor, image, pullSecret,
 				return "";
 			} });
 		} catch {
-			report({ networkPolicy: "unknown", code: "PROBE_CLEANUP_UNCONFIRMED", probeRun: runId });
+			cleanupState = "unconfirmed";
+		}
+		finish({ ...measurement, cleanup: cleanupState });
+		if (cleanupState === "unconfirmed") {
 			throw new CoreDrainError("ACK_4405_DRAIN_PROBE_CLEANUP_UNCONFIRMED");
 		}
 	}
+}
+
+function reportProbe(result?: ProbeResult) {
+	const networkPolicy = result && ["unknown", "failed", "passed"].includes(result.networkPolicy) ? result.networkPolicy : "unknown";
+	return {
+		status: networkPolicy === "failed" ? "probe-failed" : "probe-unconfirmed",
+		networkPolicy, cleanup: result?.cleanup === "confirmed" ? "confirmed" : "unconfirmed",
+		...(result && /^[A-Z_]+$/u.test(result.code) && { code: result.code }),
+		...(result?.step && probeSteps.includes(result.step) && { step: result.step }),
+		...(Number.isSafeInteger(result?.nodeIndex) && { nodeIndex: result?.nodeIndex }),
+		...(Array.isArray(result?.samples) && { sampleCount: result.samples.length }),
+	};
 }
 
 function safeChildError(error: unknown, scope: string) {
@@ -324,8 +426,11 @@ function readManaged(manifest: string, kube: Kubernetes) {
 
 function readDependencies(inventory: Resource[], manifest: string, kube: Kubernetes) {
 	const managed = new Set(inventory.map(objectKey));
-	return requiredInputs(manifest)
-		.filter(item => !managed.has(`${item.kind}/${item.name}`))
+	return requiredInputs(manifest, namespace)
+		.filter(item => {
+			requireDrain(item.namespace === namespace, "DEPENDENCY_DRIFT");
+			return !managed.has(`${item.kind}/${item.name}`);
+		})
 		.map(({ kind, name, keys }) => {
 			const current = JSON.parse(kube(["get", kind, name, "-o", "json"]));
 			requireDrain(current.kind === kind && current.metadata?.name === name && current.metadata?.namespace === namespace &&
@@ -433,7 +538,7 @@ export async function runCoreDrain({
 			emit({ status: "not-planned", successorState: observedState() });
 		} else if (original.state === "probing") {
 			const remaining = probeInventory(kube, original.probeRun);
-			emit({ ...plannedFacts, status: "probe-unconfirmed", remainingProbeObjects: remaining.length, networkPolicy: "unknown" });
+			emit({ ...plannedFacts, ...reportProbe(original.probeResult), remainingProbeObjects: remaining.length });
 		} else if (original.state === "planned") {
 			emit({ ...plannedFacts, status: Date.parse(plan.expiresAt) > Date.now() ? "planned" : "expired",
 				successorState: observedState() });
@@ -521,8 +626,7 @@ export async function runCoreDrain({
 		ACK_NAMESPACE: namespace, ACK_CLUSTER_ID: target.clusterUid, ACK_RELEASE: release, ACK_CHART_DIR: chart,
 		ACK_BOOTSTRAP_INPUTS_FILE: "", ACK_ATOMIC_PEER_MANIFEST_FILE: "", ACK_RENDERED_MANIFEST_FILE: manifestFile,
 		ACK_VALUES_FILE: valuesFile, ACK_NETWORKPOLICY_EVIDENCE_FILE: evidenceFile };
-	const preflight = (evidence: string) => {
-		writeFileSync(evidenceFile, evidence, { flag: "wx", mode: 0o600 });
+	const preflight = () => {
 		try {
 			run("bash", ["-c", 'source "$1"; ack_release_preflight "$2" "" --values "$ACK_VALUES_FILE"', "--",
 				fileURLToPath(new URL("./preflight.sh", import.meta.url)), manifestFile], { env, timeout: 180_000 });
@@ -538,15 +642,21 @@ export async function runCoreDrain({
 			requireDrain(isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(slot)) &&
 				isDeepStrictEqual(current(), baseline), "BASELINE_DRIFT");
 			probing = { schemaVersion: 1, state: "probing", target, supply, executor, probeRun, slotUid: slot.metadata.uid };
-			probeSlot = updateSlot(kube, target, slot, probing);
+			probeSlot = updateSlot(kube, directory, target, slot, probing);
+		}, finish: probeResult => {
+			probing = { ...probing, probeResult };
+			probeSlot = updateSlot(kube, directory, target, probeSlot!, probing);
+			if (probeResult.networkPolicy !== "passed" || probeResult.cleanup !== "confirmed")
+				emit({ probeRun: probing.probeRun, ...reportProbe(probeResult) });
 		} });
-		preflight(evidence.bytes);
+		writeFileSync(evidenceFile, evidence.bytes, { flag: "wx", mode: 0o600 });
+		preflight();
 		const afterProbe = current();
 		requireDrain(afterProbe.probeStamp === baseline.probeStamp && afterProbe.dependencies === baseline.dependencies, "BASELINE_DRIFT");
 		const approvedMaterial = { ...material, executor, expiresAt: evidence.expiresAt,
 			evidenceSha256: hash(evidence.bytes) };
 		const planSha256 = digestOf(approvedMaterial);
-		updateSlot(kube, target, probeSlot!, { ...probing!, state: "planned",
+		updateSlot(kube, directory, target, probeSlot!, { ...probing!, state: "planned",
 			plan: approvedMaterial, planSha256, evidence: evidence.bytes });
 		emit({ status: "planned", planSha256, probeRun: probing!.probeRun,
 			evidenceSha256: approvedMaterial.evidenceSha256, expiresAt: evidence.expiresAt, networkPolicy: "passed" });
@@ -554,10 +664,16 @@ export async function runCoreDrain({
 	}
 
 	requireDrain(Object.entries(material).every(([key, value]) => isDeepStrictEqual(plan[key], value)), "PLAN_DRIFT");
-	preflight(original.evidence);
+	writeFileSync(evidenceFile, original.evidence, { flag: "wx", mode: 0o600 });
+	preflight();
 	requireDrain(Date.parse(plan.expiresAt) > Date.now() && isDeepStrictEqual(current(), baseline) &&
 		isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(slot)), "PREWRITE_DRIFT");
-	updateSlot(kube, target, slot, { ...original, state: "attempted", attempt: executor });
+	const confirmed = updateSlot(kube, directory, target, slot, { ...original, state: "attempted", attempt: executor });
+	preflight();
+	const beforeHelm = current();
+	requireDrain(isDeepStrictEqual(beforeHelm, baseline) &&
+		isDeepStrictEqual(stamp(readSlot(kube, target)), stamp(confirmed)) &&
+		Date.parse(plan.expiresAt) > Date.now(), "POST_CLAIM_DRIFT");
 	try {
 		run("helm", [...helmArgs, "--wait", "--timeout", "10m", "--post-renderer", process.execPath,
 			"--post-renderer-args", fileURLToPath(new URL("./isolated-publication-assembly.ts", import.meta.url)),

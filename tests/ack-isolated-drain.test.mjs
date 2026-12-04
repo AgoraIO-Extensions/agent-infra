@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +20,8 @@ import {
 	validateCoreDrainManifest,
 } from "../deploy/ack/isolated-core-drain.ts";
 import { runMaintenance } from "../deploy/ack/isolated-maintenance.ts";
+import { renderedHash } from "../deploy/ack/isolated-publication-assembly.ts";
+import { recoveryPublication } from "../deploy/ack/isolated-recovery-candidate.ts";
 import { probeLabelKeysV1 } from "../deploy/ack/networkpolicy-probe.mjs";
 import {
 	networkPolicyDeploymentConfig,
@@ -37,6 +41,7 @@ const docs = (manifest) =>
 		.filter(Boolean);
 const b64 = (value) => Buffer.from(value).toString("base64");
 const key = (object) => `${object.kind}/${object.metadata.name}`;
+const digest = (value) => createHash("sha256").update(value).digest("hex");
 
 test("the fixed maintenance status command uses the protected source and reads the original release", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "isolated-core-status-"));
@@ -203,14 +208,10 @@ test("the fixed maintenance status command uses the protected source and reads t
 	});
 });
 
-function renderOriginal(t) {
+function renderOriginal(t, source = chartSource) {
 	const dir = mkdtempSync(join(tmpdir(), "isolated-core-drain-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const archive = execFileSync("git", [
-		"archive",
-		chartSource,
-		"deploy/ack/chart",
-	]);
+	const archive = execFileSync("git", ["archive", source, "deploy/ack/chart"]);
 	execFileSync("tar", ["-x", "-C", dir], { input: archive });
 	const chart = join(dir, "deploy/ack/chart");
 	const values = {
@@ -293,8 +294,8 @@ test("the installed chart switches new sessions back to ordinary placement and r
 	);
 });
 
-function harness(t) {
-	const { values, render, storedChart, dir } = renderOriginal(t);
+function harness(t, { source, revision = 47, overlay } = {}) {
+	const { values, render, storedChart, dir } = renderOriginal(t, source);
 	const projection = workerConfigurationSource(
 		networkPolicyDeploymentConfig(),
 	).replace("export const workloadInput = {", "const workloadInput = {");
@@ -311,6 +312,7 @@ function harness(t) {
 				"configuration.mjs": b64(projection + "export { workloadInput };\n"),
 			},
 		},
+		...(overlay?.(dir) ?? {}),
 	};
 	const manifest = render(config);
 	const world = cluster();
@@ -322,7 +324,6 @@ function harness(t) {
 	};
 	const releaseUid = "a1111111-1111-4111-8111-111111111111";
 	const releaseSha256 = "sha256:" + "1".repeat(64);
-	const revision = 47;
 	const authority = {
 		target,
 		supply: { schemaVersion: 1, revision, releaseUid, releaseSha256 },
@@ -428,7 +429,9 @@ function harness(t) {
 		nodeUidChanged: false,
 		unknown: false,
 		driftAfterPreflight: false,
+		driftAfterClaim: false,
 		lostProbeUid: false,
+		probeSample: undefined,
 	};
 	const snapshot = join(dir, "cluster.json");
 	const bin = join(dir, "kubectl");
@@ -450,7 +453,8 @@ try {
 	} else if (call[0] === "get" && ["Secret", "ConfigMap"].includes(call[1])) {
 		process.stdout.write(JSON.stringify(state.live[call[1] + "/" + call[2]]));
 	} else if (call[0] === "exec") {
-		process.stdout.write(await world.exec({ pod: call[1], host: call[8] }));
+		process.stdout.write(state.probeSample ? JSON.stringify({ outcome: state.probeSample }) :
+			await world.exec({ pod: call[1], host: call[8] }));
 	} else {
 		process.stdout.write(world.kubectl(call));
 	}
@@ -463,13 +467,24 @@ try {
 		if (verb === "patch") {
 			assert.equal(noun, "secret");
 			assert.equal(name, "ack4405-core-drain");
-			const patch = JSON.parse(input);
+			assert.equal(input, undefined);
+			const file = args[args.indexOf("--patch-file") + 1];
+			assert.equal(statSync(file).mode & 0o777, 0o600);
+			const patch = JSON.parse(readFileSync(file, "utf8"));
 			assert.equal(patch[0].value, slot().metadata.uid);
 			assert.equal(patch[1].value, slot().metadata.resourceVersion);
 			slot().data = patch[2].value;
 			slot().metadata.resourceVersion = String(
 				Number(slot().metadata.resourceVersion) + 1,
 			);
+			const record = JSON.parse(
+				Buffer.from(slot().data["operation.json"], "base64"),
+			);
+			if (record.state === "attempted" && options.driftAfterClaim) {
+				const web = live.get("Deployment/agent-infra-web");
+				web.spec.replicas += 1;
+				web.metadata.resourceVersion += "1";
+			}
 			return name;
 		}
 		if (verb === "create") {
@@ -538,6 +553,7 @@ try {
 				snapshot,
 				JSON.stringify({
 					world: world.state,
+					probeSample: options.probeSample,
 					live: Object.fromEntries(live),
 					probes: [...world.objects],
 					nodes: [
@@ -553,7 +569,13 @@ try {
 					],
 				}),
 			);
-			const result = execFileSync(binary, args, {
+			const command =
+				options.probeSample &&
+				args[0]?.endsWith("/networkpolicy-probe.mjs") &&
+				args[1] === "probe"
+					? [...args, "--settle-seconds", "1"]
+					: args;
+			const result = execFileSync(binary, command, {
 				encoding: "utf8",
 				...settings,
 				stdio: ["pipe", "pipe", "pipe"],
@@ -637,6 +659,11 @@ try {
 	};
 	return {
 		execute,
+		dir,
+		initial,
+		kube,
+		run,
+		pvc,
 		options,
 		live,
 		report,
@@ -692,6 +719,21 @@ test("the original release plans using the real probe and ordinary preflight, th
 	assert.equal(h.writes(), 0);
 	h.options.driftAfterPreflight = false;
 	h.live.get("Deployment/agent-infra-web").spec.replicas--;
+	const beforeClaim = structuredClone(h.slot());
+	const beforeWeb = structuredClone(h.live.get("Deployment/agent-infra-web"));
+	h.options.driftAfterClaim = true;
+	await assert.rejects(h.execute("drain-core", "b"), /BASELINE_OBJECT_DRIFT/u);
+	assert.equal(h.writes(), 0);
+	await assert.rejects(
+		h.execute("drain-core", "d"),
+		/OPERATION_NOT_AVAILABLE/u,
+	);
+	await h.execute("core-drain-status", "d");
+	assert.equal(h.report.at(-1).status, "unconfirmed");
+	// Exercise the independent accepted-write scenario from the same synthetic plan.
+	h.options.driftAfterClaim = false;
+	Object.assign(h.slot(), beforeClaim);
+	h.live.set("Deployment/agent-infra-web", beforeWeb);
 	h.options.unknown = true;
 	await assert.rejects(h.execute("drain-core", "b"), /APPLY_UNCONFIRMED/u);
 	assert.equal(h.report.at(-1).status, "unconfirmed");
@@ -733,6 +775,7 @@ test("an interrupted probe leaves unconfirmed ownership for read-only status", a
 	await h.execute("core-drain-status", "d");
 	assert.equal(h.report.at(-1).status, "probe-unconfirmed");
 	assert.equal(h.report.at(-1).remainingProbeObjects, 1);
+	assert.equal(h.report.at(-1).cleanup, "unconfirmed");
 	assert.equal(h.deleted.length, 0);
 	assert.equal(h.writes(), 0);
 	const object = h.world.objects.values().next().value;
@@ -740,4 +783,414 @@ test("an interrupted probe leaves unconfirmed ownership for read-only status", a
 		object.metadata.labels[probeLabelKeysV1.run],
 		h.report.at(-1).probeRun,
 	);
+});
+
+test("the original operation preserves distinct observed rejection and unavailable samples", async (t) => {
+	for (const [sample, verdict] of [
+		["error", "unknown"],
+		["timeout", "failed"],
+	]) {
+		const h = harness(t);
+		h.options.probeSample = sample;
+		await assert.rejects(h.execute("plan-core-drain"), /PROBE_UNCONFIRMED/u);
+		await h.execute("core-drain-status", "d");
+		assert.equal(h.report.at(-1).networkPolicy, verdict);
+		assert.equal(h.report.at(-1).cleanup, "confirmed");
+		assert.equal(h.report.at(-1).sampleCount, 1);
+		assert.equal(h.report.at(-1).remainingProbeObjects, 0);
+		const record = JSON.parse(
+			Buffer.from(h.slot().data["operation.json"], "base64"),
+		);
+		assert.equal(record.probeResult.samples[0].outcome, sample);
+		await assert.rejects(h.execute("drain-core"), /EVIDENCE_REQUIRED/u);
+		assert.equal(h.writes(), 0);
+	}
+});
+
+test("the maintenance entry reads the adopted catalog using only the supplied Ready API Pod", async (t) => {
+	const publicationId = "original-codex-publication";
+	const imageDigest = sdkImage.split("@")[1];
+	const record = b64(
+		JSON.stringify({
+			schemaVersion: 2,
+			adoption: { target: { installationId: "original" } },
+			candidate: {
+				templateId: "codex",
+				imageDigest,
+				configurationRevision: "original-catalog",
+			},
+		}),
+	);
+	const projection = workerConfigurationSource(
+		networkPolicyDeploymentConfig(),
+	).replace(
+		"export const workloadInput = {",
+		"export const workloadInput = { get templateModelBindings() { return bindings(); },",
+	);
+	const h = harness(t, {
+		source: "13606da8a",
+		revision: 31,
+		overlay: (dir) => ({
+			publicOrigin: "https://localhost:18451",
+			ingress: { enabled: false },
+			configuration: {
+				enabled: true,
+				api: {
+					"configuration.mjs": b64(
+						"const configure = (options) => options; export default configure({});\n",
+					),
+					"template-validation-codex.json": record,
+				},
+				worker: {
+					"configuration.mjs": b64(
+						"function bindings() { return []; }\n" + projection,
+					),
+					"template-validation-codex.json": record,
+					"template-publication.mjs": b64(
+						readFileSync(
+							join(dir, "deploy/ack/chart/files/template-publication.mjs"),
+						),
+					),
+				},
+			},
+			isolatedPublicationAdminId: publicationId,
+			automaticTemplatePublication: {
+				enabled: true,
+				publicationIds: { codex: publicationId },
+				origin: `https://agent-infra-template-publication.${namespace}.svc`,
+				secretRef: {
+					name: "ack4405-publication-authority",
+					key: "publications.json",
+				},
+				clusterTLS: {
+					serverSecretName: "ack4405-publication-tls",
+					caConfigMapName: "ack4405-publication-ca",
+				},
+			},
+		}),
+	});
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const releaseObject = h.initial.record;
+	const historyName = `sh.helm.release.v1.${release}.v31`;
+	const target = h.target;
+	const api = h.live.get("Deployment/agent-infra-api");
+	const rsName = "agent-infra-api-12345";
+	const podName = rsName + "-abcde";
+	const podUid = "named-api-pod-uid";
+	const validationRef = `template-${"d".repeat(64)}`;
+	const adoption = {
+		schemaVersion: 1,
+		executorSource: "a".repeat(40),
+		candidateOperation: "123/1",
+		publicationId,
+		capacity: { schemaVersion: 1 },
+		pvc: h.pvc,
+	};
+	const make = (kind, name, uid, extra = {}) => ({
+		kind,
+		metadata: {
+			namespace,
+			name,
+			uid,
+			resourceVersion: "1",
+			...extra,
+		},
+	});
+	const secret = (name, uid, data) => ({
+		...make("Secret", name, uid, {
+			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
+		}),
+		type: "Opaque",
+		data,
+	});
+	const releaseBytes = b64(
+		b64(JSON.stringify({ ...releaseObject, info: { status: "deployed" } })),
+	);
+	const history = secret(historyName, h.initial.secret.metadata.uid, {
+		release: releaseBytes,
+	});
+	history.type = "helm.sh/release.v1";
+	history.metadata.labels = {
+		name: release,
+		owner: "helm",
+		status: "deployed",
+		version: "31",
+	};
+	const candidate = secret(
+		"ack4405-codex-candidate-receipt",
+		"candidate-receipt-uid",
+		{ "receipt.json": b64("{}") },
+	);
+	candidate.data["recovery-adoption.json"] = b64(
+		JSON.stringify({
+			schemaVersion: 1,
+			state: "attempted",
+			executorSource: adoption.executorSource,
+			publicationId,
+			operation: adoption.candidateOperation,
+			requestSha256: digest(JSON.stringify(adoption)),
+			baselineRevision: 30,
+			target: { ...target, sourceCommit: recoveryPublication.source },
+			imageDigest,
+			validationRef,
+			receiptUid: candidate.metadata.uid,
+			receiptSha256: digest(candidate.data["receipt.json"]),
+			validUntil: Date.now() + 600_000,
+			manifestSha256: renderedHash(releaseObject.manifest),
+		}),
+	);
+	const managedName = (name) => `secret/${name}`;
+	h.live.set(managedName(historyName), history);
+	h.live.set(managedName(candidate.metadata.name), candidate);
+	h.live.set(
+		managedName("ack4405-maintenance"),
+		secret("ack4405-maintenance", "maintenance-uid", {
+			"maintenance.json": b64(
+				JSON.stringify({
+					schemaVersion: 1,
+					release,
+					target,
+					app: { source: appSource, run: "10", attempt: "1" },
+					codex: { source: appSource, run: "10", attempt: "1" },
+					workerConfiguration: {
+						name: "old-worker",
+						sha256: `sha256:${"1".repeat(64)}`,
+					},
+					repair: {
+						revision: 29,
+						releaseSha256: `sha256:${"2".repeat(64)}`,
+						previousDigest: `sha256:${"1".repeat(64)}`,
+						runtimeHostDigest: `sha256:${"0".repeat(64)}`,
+					},
+				}),
+			),
+			"core-drain.json": b64(
+				JSON.stringify({
+					schemaVersion: 1,
+					revision: 31,
+					releaseUid: history.metadata.uid,
+					releaseSha256: `sha256:${digest(releaseBytes)}`,
+				}),
+			),
+			"core-drain-catalog-pod.json": b64(
+				JSON.stringify({ schemaVersion: 1, podName, podUid }),
+			),
+			"codex-recovery-adoption.json": b64(JSON.stringify(adoption)),
+		}),
+	);
+	h.live.set(
+		"namespace/kube-system",
+		make("Namespace", "kube-system", target.clusterUid),
+	);
+	h.live.set(
+		`namespace/${namespace}`,
+		make("Namespace", namespace, target.namespaceUid, {
+			labels: { "agent-infra.agora.io/bootstrap-id": target.installationId },
+		}),
+	);
+	h.live.set(
+		`replicaset/${rsName}`,
+		make("ReplicaSet", rsName, "api-rs-uid", {
+			ownerReferences: [
+				{
+					kind: "Deployment",
+					name: api.metadata.name,
+					uid: api.metadata.uid,
+					controller: true,
+				},
+			],
+		}),
+	);
+	h.live.set(`pod/${podName}`, {
+		...make("Pod", podName, podUid, {
+			ownerReferences: [
+				{
+					kind: "ReplicaSet",
+					name: rsName,
+					uid: "api-rs-uid",
+					controller: true,
+				},
+			],
+		}),
+		spec: api.spec.template.spec,
+		status: {
+			phase: "Running",
+			containerStatuses: [
+				{
+					name: "platform-api",
+					ready: true,
+					state: { running: {} },
+					containerID: "fixture-container",
+				},
+			],
+		},
+	});
+	const attempts = [];
+	let permit = false;
+	let currentSource = appSource;
+	const artifactName = (kind) => `${kind}-${currentSource}-1`;
+	const indexMarker = "published-indexes";
+	const platformMarker = "published-platform-indexes";
+	const gh = (args) => {
+		if (args[0] === "api") {
+			const endpoint = args.at(-1).slice(`repos/${repository}/`.length);
+			const id = endpoint.match(/^actions\/runs\/(\d+)\/attempts\/1$/u)?.[1];
+			const path = ".github/workflows/publish-images.yml";
+			if (id) {
+				currentSource = id === "10" ? appSource : recoveryPublication.source;
+				return JSON.stringify({
+					id: Number(id),
+					run_attempt: 1,
+					workflow_id: 20,
+					conclusion: "success",
+					status: "completed",
+					repository: { full_name: repository },
+					head_repository: { full_name: repository },
+					path,
+					event: "workflow_dispatch",
+					head_branch: "main",
+					display_title: `workflow_dispatch | publish-images | main | ${currentSource}`,
+				});
+			}
+			if (endpoint === "actions/workflows/publish-images.yml")
+				return JSON.stringify({ id: 20, path });
+			if (endpoint === "git/ref/heads/main")
+				return JSON.stringify({
+					ref: "refs/heads/main",
+					object: { type: "commit", sha: currentSource },
+				});
+			if (endpoint.startsWith("compare/"))
+				return JSON.stringify({ status: "identical" });
+			assert.match(endpoint, /\/artifacts\?/u);
+			return JSON.stringify([
+				{
+					artifacts: [indexMarker, platformMarker].map((mark) => ({
+						name: artifactName(mark),
+						size_in_bytes: 10,
+					})),
+				},
+			]);
+		}
+		const destination = args[args.indexOf("--dir") + 1];
+		const platform =
+			args[args.indexOf("--name") + 1] === artifactName(platformMarker);
+		const names = platform
+			? ["web", "platform-api", "platform-worker", "enterprise-directory-sync"]
+			: [
+					"agent-runtime-host",
+					"agent-runtime-codex",
+					"agent-runtime-claude",
+					"agent-runtime-opencode",
+					"agent-runtime-pi",
+					"custom-agent-base",
+				];
+		const pin = `sha256:${"0".repeat(64)}`;
+		mkdirSync(destination);
+		writeFileSync(
+			join(destination, `${platform ? platformMarker : indexMarker}.jsonl`),
+			names
+				.map((name) =>
+					JSON.stringify({
+						commitSha: currentSource,
+						reference: `ghcr.io/agoraio-extensions/agent-infra/${name}:release-${currentSource}`,
+						digest: pin,
+						indexDigest: pin,
+						platformDigests: {
+							"linux/amd64": name === "agent-runtime-codex" ? imageDigest : pin,
+						},
+					}),
+				)
+				.join("\n"),
+		);
+		return "";
+	};
+	const run = (program, args, settings) => {
+		if (program === "git") return "c".repeat(40);
+		if (program === "gh") return gh(args);
+		if (program !== "kubectl") return h.run(program, args, settings);
+		const command = args.slice(
+			args.findIndex((part) =>
+				[
+					"get",
+					"patch",
+					"exec",
+					"create",
+					"delete",
+					"rollout",
+					"wait",
+				].includes(part),
+			),
+		);
+		if (command[0] === "exec") {
+			assert.deepEqual(command.slice(0, -1), [
+				"exec",
+				"-i",
+				`pod/${podName}`,
+				"-c",
+				"platform-api",
+				"--",
+				"node",
+				"--input-type=module-typescript",
+				"-",
+				"status",
+			]);
+			const [read] = JSON.parse(command.at(-1));
+			assert.equal(read.validationRef, validationRef);
+			assert.equal(read.publicationId, publicationId);
+			assert.match(settings.input, /function runPublicationPhase/u);
+			attempts.push(command[2]);
+			if (!permit) throw new Error("Forbidden");
+			return JSON.stringify([{ publicationId, status: "active" }]);
+		}
+		if (
+			command[1] === "secret" &&
+			command[2] === `sh.helm.release.v1.${release}.v32`
+		)
+			throw Object.assign(new Error("absent"), {
+				status: 1,
+				stderr: `Error from server (NotFound): secrets "${command[2]}" not found`,
+			});
+		if (
+			command[0] === "get" &&
+			command[1] === "deployment" &&
+			h.live.has(`Deployment/${command[2]}`)
+		)
+			return JSON.stringify(h.live.get(`Deployment/${command[2]}`));
+		return h.kube(command, settings?.input);
+	};
+	const repoPath = `${repository}/.github/workflows/maintain-ack-4405.yml@refs/heads/main`;
+	const env = {
+		PATH: `${h.dir}:${process.env.PATH}`,
+		GITHUB_REPOSITORY: repository,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_WORKFLOW_REF: repoPath,
+		GITHUB_SHA: "d".repeat(40),
+		GITHUB_RUN_ID: "1234",
+		GITHUB_RUN_ATTEMPT: "1",
+		ACK_4405_COMMAND: "plan-core-drain",
+		KUBERNETES_OIDC_AUDIENCE: "fixture",
+		RUNNER_TEMP: h.dir,
+	};
+	const errors = [];
+	const report = {
+		stdout: (value) => h.report.push(JSON.parse(value)),
+		stderr: (value) => errors.push(value),
+	};
+	assert.equal(
+		await runMaintenance(env, report, { caExists: () => true, run }),
+		1,
+	);
+	assert.equal(errors.at(-1), "ACK_4405_DRAIN_CATALOG_READ_UNAVAILABLE");
+	assert.equal(h.slot().data, undefined);
+	permit = true;
+	assert.equal(
+		await runMaintenance(env, report, { caExists: () => true, run }),
+		0,
+		errors.join("\n"),
+	);
+	assert.deepEqual(attempts, [`pod/${podName}`, `pod/${podName}`]);
+	assert.equal(h.report.at(-1).status, "planned");
+	assert.equal(h.writes(), 0);
 });

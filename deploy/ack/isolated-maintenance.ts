@@ -370,7 +370,7 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 			"RECOVERY_INPUT_INVALID");
 		assertTarget(inputs.target, inputs.codex.source, get("namespace", "kube-system"), get("namespace", namespace));
 		if (drain) {
-			const { assertCoreDrainPublication, readCoreDrainSupply, runCoreDrain } = await import("./isolated-core-drain.ts");
+			const { assertCoreDrainPublication, coreDrainCatalogReader, readCoreDrainSupply, runCoreDrain } = await import("./isolated-core-drain.ts");
 			const scope = (args: string[], input?: string, timeout?: number) => run("kubectl", [
 				"--kubeconfig", kubeconfig, "--namespace", namespace, "--request-timeout=30s", ...args,
 			], { input, timeout });
@@ -395,7 +395,12 @@ async function execute(env: NodeJS.ProcessEnv, { run, caExists }: MaintenanceSer
 					const request = readRecoveryAdoptionRequest(secretBytes(secret, "codex-recovery-adoption.json"));
 					const adopted = await originalCodexRecoveryStatus({
 						request, executorSource: env.GITHUB_SHA!, target: { ...inputs.target, sourceCommit: recoveryPublication.source }, directory,
-						successorState: "present", installed: baseline, get, kubectl: scope,
+						successorState: "present", installed: baseline, get,
+						kubectl: coreDrainCatalogReader(secretBytes(secret, "core-drain-catalog-pod.json"), get, scope),
+					}).catch(error => {
+						if (error instanceof Error && error.message === "RUNTIME_INPUT_RECOVERY_CATALOG_UNCONFIRMED")
+							throw new MaintenanceError("ACK_4405_DRAIN_CATALOG_READ_UNAVAILABLE");
+						throw error;
 					});
 					assertCoreDrainPublication(adopted.status);
 					requireValue("observedRevision" in adopted && adopted.observedRevision === baseline.record.version, "DRAIN_ADOPTION_DRIFT");
