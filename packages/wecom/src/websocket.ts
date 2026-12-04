@@ -999,8 +999,7 @@ export function createWecomWebSocketV1(options: {
 			if (final === "denied" || !routeCurrent())
 				return input.authorizeNativeFrame ? "cancelled" : "failed";
 			if (expiresAt <= now().getTime()) return "expired_unaccepted";
-			if (input.closeEmptyStream && stream?.lastAcceptedText === undefined)
-				return "sent";
+			if (input.closeEmptyStream && !stream?.lastAcceptedText) return "sent";
 			conversationWindow(route.scope).take(now().getTime());
 			const ack = await client.replyStream(
 				{ headers: { req_id: ws.requestId } },

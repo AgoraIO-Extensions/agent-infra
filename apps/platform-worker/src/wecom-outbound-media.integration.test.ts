@@ -681,8 +681,11 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		sender: string,
 		request: string,
 		waitForSeed = true,
+		chatId = "group",
 	) {
-		const socket = provider.push(botId, sender, request, `msg-${request}`);
+		const socket = provider.push(botId, sender, request, `msg-${request}`, {
+			chatid: chatId,
+		});
 		if (waitForSeed)
 			await expect
 				.poll(async () => {
@@ -960,8 +963,15 @@ it("opens native waiting and delivers only cumulative answers on the original st
 	).toBe(false);
 	const queueSender = "stream_queue";
 	await seedSender(queueSender);
-	const active = await admit(second.botId, queueSender, "queue-active");
+	const active = await admit(
+		second.botId,
+		queueSender,
+		"queue-active",
+		true,
+		queueSender,
+	);
 	provider.push(second.botId, queueSender, "queue-mode", "msg-queue-mode", {
+		chatid: queueSender,
 		text: { content: "/busy queue" },
 	});
 	await expect
@@ -970,9 +980,12 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			return provider.replies.some((frame) => frame.requestId === "queue-mode");
 		}, poll)
 		.toBe(true);
-	provider.push(second.botId, queueSender, "queue-next", "msg-queue-next");
+	provider.push(second.botId, queueSender, "queue-next", "msg-queue-next", {
+		chatid: queueSender,
+	});
 	for (const request of ["queue-voice", "queue-voice-later"]) {
 		provider.push(second.botId, queueSender, request, `msg-${request}`, {
+			chatid: queueSender,
 			msgtype: "voice",
 			voice: { content: `转写 ${request}` },
 		});
@@ -1009,6 +1022,7 @@ it("opens native waiting and delivers only cumulative answers on the original st
 			.map((frame) => frame.stream);
 	const pushText = (sender: string, request: string, content: string) =>
 		provider.push(second.botId, sender, request, `msg-${request}`, {
+			chatid: sender,
 			text: { content },
 		});
 	const disposition = async (
@@ -1041,7 +1055,13 @@ it("opens native waiting and delivers only cumulative answers on the original st
 
 	const interruptSender = "stream_interrupt";
 	await seedSender(interruptSender);
-	const interrupted = await admit(second.botId, interruptSender, "interrupted");
+	const interrupted = await admit(
+		second.botId,
+		interruptSender,
+		"interrupted",
+		true,
+		interruptSender,
+	);
 	pushText(interruptSender, "interrupt-next", "请先处理这一条");
 	await disposition(
 		"interrupt-next",
@@ -1073,6 +1093,8 @@ it("opens native waiting and delivers only cumulative answers on the original st
 		second.botId,
 		completionRaceSender,
 		"stop-race",
+		true,
+		completionRaceSender,
 	);
 	pushText(completionRaceSender, "stop-race-next", "下一条");
 	await disposition(
@@ -1086,7 +1108,13 @@ it("opens native waiting and delivers only cumulative answers on the original st
 
 	const resetSender = "stream_reset";
 	await seedSender(resetSender);
-	const oldRound = await admit(second.botId, resetSender, "reset-old");
+	const oldRound = await admit(
+		second.botId,
+		resetSender,
+		"reset-old",
+		true,
+		resetSender,
+	);
 	pushText(resetSender, "reset-first", "/new");
 	await disposition(
 		"reset-first",
