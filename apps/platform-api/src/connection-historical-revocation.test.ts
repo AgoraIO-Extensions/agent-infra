@@ -1,7 +1,17 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+	mkdir,
+	mkdtemp,
+	readFile,
+	realpath,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { CompactSign, exportJWK, generateKeyPair } from "jose";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { createConnectionHistoricalRevocationV1 } from "./connection-historical-revocation.js";
@@ -14,11 +24,11 @@ afterEach(async () => {
 	await rm(directory, { recursive: true, force: true });
 });
 
-async function setup() {
+async function setup(receiptDirectory = directory) {
 	const { publicKey, privateKey } = await generateKeyPair("Ed25519", {
 		extractable: true,
 	});
-	const source = createConnectionHistoricalRevocationV1({
+	const trust = {
 		schemaVersion: 1,
 		sourceContract: "connection-historical-revocation-v1",
 		algorithm: "Ed25519",
@@ -26,9 +36,10 @@ async function setup() {
 		sourceEnvironment: "connection-test",
 		audience: "platform-test",
 		approvalRevision: "approval-1",
-		directory,
+		directory: receiptDirectory,
 		keys: [{ kid: "test-key", jwk: await exportJWK(publicKey) }],
-	});
+	};
+	const source = createConnectionHistoricalRevocationV1(trust);
 	if (!source) throw new Error("missing test source");
 	const sourceReference = `chr-${randomUUID()}`;
 	const target = {
@@ -59,12 +70,21 @@ async function setup() {
 		alg: "Ed25519",
 		kid: "test-key",
 	};
-	const file = join(directory, `${sourceReference}.jws`);
+	const file = join(receiptDirectory, `${sourceReference}.jws`);
 	const sign = (data: string | Uint8Array, protectedHeader = header) =>
 		new CompactSign(typeof data === "string" ? Buffer.from(data) : data)
 			.setProtectedHeader(protectedHeader)
 			.sign(privateKey);
-	return { sourceReference, target, payload, header, file, sign, source };
+	return {
+		sourceReference,
+		target,
+		payload,
+		header,
+		file,
+		sign,
+		source,
+		trust,
+	};
 }
 
 it("loads a bounded local receipt with an approved signature and original selector", async () => {
@@ -79,6 +99,65 @@ it("loads a bounded local receipt with an approved signature and original select
 			jwsDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
 		},
 	);
+});
+
+it("verifies an initialized receipt only within the separately approved trust and original selector", async () => {
+	const projection = join(directory, "projection");
+	const generation = "..2026_12_04_17_00_00.123456";
+	const snapshot = join(projection, generation);
+	const output = join(directory, "output");
+	const { file, payload, sign, source, sourceReference, target, trust } =
+		await setup(join(output, "history"));
+	await mkdir(snapshot, { recursive: true });
+	await mkdir(output);
+	await symlink(generation, join(projection, "..data"));
+	await symlink(
+		`..data/${sourceReference}.jws`,
+		join(projection, `${sourceReference}.jws`),
+	);
+	const compact = await sign(JSON.stringify(payload));
+	await writeFile(join(snapshot, `${sourceReference}.jws`), compact);
+	const entrypoint = fileURLToPath(
+		new URL(
+			"./connection-historical-revocation-bundle-entry.ts",
+			import.meta.url,
+		),
+	);
+	const digest = execFileSync(
+		process.execPath,
+		[entrypoint, "digest", snapshot],
+		{
+			encoding: "utf8",
+		},
+	).trim();
+	execFileSync(process.execPath, [
+		entrypoint,
+		"materialize",
+		projection,
+		output,
+		digest,
+	]);
+
+	expect(await readFile(file, "utf8")).toBe(compact);
+	await expect(source.read({ sourceReference, target })).resolves.toMatchObject(
+		payload,
+	);
+	await expect(
+		source.read({
+			sourceReference,
+			target: { ...target, consumerId: "foreign-consumer" },
+		}),
+	).resolves.toBeNull();
+	expect(
+		createConnectionHistoricalRevocationV1({ directory: trust.directory }),
+	).toBeUndefined();
+	const foreign = await generateKeyPair("Ed25519", { extractable: true });
+	const wrongKey = createConnectionHistoricalRevocationV1({
+		...trust,
+		keys: [{ kid: "test-key", jwk: await exportJWK(foreign.publicKey) }],
+	});
+	expect(wrongKey).toBeDefined();
+	await expect(wrongKey?.read({ sourceReference, target })).resolves.toBeNull();
 });
 
 it.each([
