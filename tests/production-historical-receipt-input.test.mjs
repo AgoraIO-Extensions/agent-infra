@@ -23,6 +23,16 @@ test("decodes a V1 envelope and preserves its original file contents", () => {
 	);
 });
 
+test("accepts every JSON whitespace byte between envelope tokens", () => {
+	for (const whitespace of [" ", "\t", "\n", "\r", " \t\n\r"]) {
+		const text = `{"schemaVersion":1${whitespace},"files":${JSON.stringify(files)}}`;
+		assert.deepEqual(
+			decodeProductionHistoricalReceiptInput(encoded(text)),
+			files,
+		);
+	}
+});
+
 test("reads only the fixed material field with a bounded command response", () => {
 	const calls = [];
 	const observed = readProductionHistoricalReceiptInput((args, limit) => {

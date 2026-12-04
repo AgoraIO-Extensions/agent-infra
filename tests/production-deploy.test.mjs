@@ -9,10 +9,12 @@ import {
 import { once } from "node:events";
 import {
 	chmodSync,
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -384,6 +386,7 @@ function harness({
 	racedLog = false,
 	historyInput,
 	historyManifest,
+	formalHelm,
 	outsideLayout = [],
 } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
@@ -423,6 +426,11 @@ function harness({
 			namespace: "agent-infra",
 			helmHistoryNamespace,
 			source: { sha: sourceSha },
+			...(formalHelm && {
+				cluster: { kubeSystemUid: "test-cluster" },
+				images: { pullPrefix: "registry.invalid/test" },
+				productionHosts: [],
+			}),
 			...(standardTemplateRegistry ? { standardTemplateRegistry: {} } : {}),
 		}),
 	);
@@ -544,6 +552,77 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 	const historyConfigMap = join(root, "history-configmap.json");
 	if (historyInput !== undefined) writeFileSync(historyMaterial, historyInput);
 	const renderedHistory = join(root, "history-manifest");
+	let executable = deployScript;
+	if (formalHelm) {
+		const ack = join(workspace, "deploy/ack");
+		for (const file of readdirSync(dirname(deployScript)).filter((file) =>
+			file.endsWith(".ts"),
+		)) {
+			const original = join(dirname(deployScript), file);
+			if (
+				[
+					"production-deploy.ts",
+					"source-checkout.ts",
+					"github-oidc-credential.ts",
+				].includes(file)
+			)
+				copyFileSync(original, join(ack, file));
+			else symlinkSync(original, join(ack, file));
+		}
+		symlinkSync(
+			join(dirname(deployScript), "../release"),
+			join(workspace, "deploy/release"),
+		);
+		executable = realpathSync(join(ack, "production-deploy.ts"));
+		const chart = join(workspace, "deploy/ack/chart");
+		mkdirSync(join(chart, "templates"), { recursive: true });
+		writeFileSync(
+			join(chart, "Chart.yaml"),
+			"apiVersion: v2\nname: history-test\nversion: 0.0.1\n",
+		);
+		writeFileSync(
+			join(chart, "values.yaml"),
+			"publicationAdminIngress: true\n",
+		);
+		const api = JSON.parse(historyManifest);
+		api.spec.selector = { matchLabels: { app: "api" } };
+		api.spec.template.metadata = { labels: { app: "api" } };
+		api.spec.template.spec.containers = [
+			{ name: "api", image: "fixture.invalid/api:1" },
+		];
+		api.spec.template.spec.initContainers[0].image = "fixture.invalid/init:1";
+		const volumes = api.spec.template.spec.volumes;
+		volumes.push({ name: "formal-input" });
+		const app = JSON.stringify(api).replace(
+			'{"name":"formal-input"}',
+			`{{ if .Values.publicationAdminIngress }}${JSON.stringify(formalHelm.volume)}{{ else }}{"name":"pending","emptyDir":{}}{{ end }}`,
+		);
+		writeFileSync(join(chart, "templates/api.yaml"), app);
+		if (formalHelm.privateRenderer) {
+			// An optional pinned private deploy.sh runs entirely against these synthetic inputs.
+			const renderer = join(lane, "render-deploy.sh");
+			writeFileSync(renderer, readFileSync(formalHelm.privateRenderer), {
+				mode: 0o755,
+			});
+			for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"])
+				writeFileSync(join(lane, file), "{}\n");
+			writeFileSync(
+				join(baseline, "material/installation.json"),
+				JSON.stringify({
+					installationId: "fixture",
+					namespaceUid: "11111111-1111-4111-8111-111111111111",
+				}),
+			);
+			for (const [name, source] of Object.entries({
+				"deployment-release":
+					"export const helmHistoryNamespace = lane => lane.namespace;",
+				"render-values": 'console.log("{}");',
+				"standard-template-registry-gate": "",
+				"image-registry": `import {writeFileSync} from "node:fs"; writeFileSync(process.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT, ${JSON.stringify(JSON.stringify(imageCheck(missingImage)))});`,
+			}))
+				writeFileSync(join(lane, "scripts", `${name}.mjs`), source);
+		}
+	}
 	if (historyManifest !== undefined)
 		writeFileSync(renderedHistory, historyManifest);
 	const calls = join(root, "calls");
@@ -552,8 +631,15 @@ console.log(JSON.stringify({ sameInstallation: ${sameInstallation} || existsSync
 		join(fixture, "agent-infra", "deploy.sh"),
 		`#!/usr/bin/env bash
 set -e
+if [[ "$2" == preflight-manifest || "$2" == diff ]] && [[ -x "$(dirname "$0")/render-deploy.sh" ]]; then
+  exec "$(dirname "$0")/render-deploy.sh" "$@"
+fi
 if [[ "$2" == preflight-manifest && -n "$MANIFEST_DIAGNOSTIC" ]]; then echo "$MANIFEST_DIAGNOSTIC" >&2; exit 8; fi
 if [[ "$2" == preflight-manifest ]]; then
+  if [[ -f "$AGENT_INFRA_CHART_DIR/Chart.yaml" ]]; then
+    helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n agent-infra --set-json 'publicationAdminIngress=null' > "$3"
+    exit 0
+  fi
   if [[ -f ${JSON.stringify(renderedHistory)} ]]; then cat ${JSON.stringify(renderedHistory)} > "$3"; else echo 'fixture worker manifest' > "$3"; fi
   exit 0
 fi
@@ -621,7 +707,12 @@ if [[ "$2" == deploy ]]; then
   cp "$(dirname "$0")/environments/prod/template-preflight.json" ${JSON.stringify(join(root, "deployed-settings"))}
   cat "$AGENT_INFRA_DEPLOY_APPROVAL_FILE" > ${JSON.stringify(join(root, "private-approval.json"))}
   test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7; cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(root, "current-archive"))}; cp "$AGENT_INFRA_RELEASE_FILE" ${JSON.stringify(join(root, "applied-release.json"))}; fi
-if [[ "$2" == diff ]]; then echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"; fi
+if [[ "$2" == diff ]]; then
+  if [[ -f ${JSON.stringify(renderedHistory)} ]]; then
+    helm template agent-infra "$AGENT_INFRA_CHART_DIR" -n agent-infra >/dev/null
+  fi
+  echo "agent-infra, agent-infra-api, Deployment (apps) has changed:"
+fi
 if [[ "$2" == verify && "$LOSE_FINAL_HISTORY" == 1 ]]; then touch "$RUNNER_TEMP/verify-failed"; exit 1; fi
 if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
   node -e 'const f=require("node:fs"),c=require("node:crypto");process.exit(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")===process.argv[2]?0:1)' "$(dirname "$0")/.secrets/prod/material/key" "${createHash("sha256").update(syntheticSecret).digest("hex")}"
@@ -696,6 +787,12 @@ process.stdout.write(fields.map(field => {
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
 case "$*" in
+  *"get namespace kube-system"*) printf '%s' test-cluster ;;
+  *"get namespace agent-infra -o json") printf '%s' '{"metadata":{"uid":"11111111-1111-4111-8111-111111111111","labels":{"agent-infra.agora.io/environment":"prod","agent-infra.agora.io/bootstrap-id":"fixture"}}}' ;;
+  *"version -o json"*) printf '%s' '{"serverVersion":{"gitVersion":"v1.36.0"}}' ;;
+  *"get Secret publication-tls"*) printf '%s\n' Secret agent-infra publication-tls
+    if [[ "$HISTORY_NO_TLS_CERT" != 1 ]]; then echo tls.crt; fi
+    if [[ "$HISTORY_NO_TLS_KEY" != 1 ]]; then echo tls.key; fi ;;
   *"get secret production-secret-baseline"*) if [[ -f ${JSON.stringify(clusterBaseline)} ]]; then
     if [[ "\${FAIL_BASELINE_READBACK:-}" == 1 ]]; then exit 1; fi
     cat ${JSON.stringify(clusterBaseline)}
@@ -726,6 +823,9 @@ case "$*" in
   *"get namespace agent-infra -o jsonpath="*) printf '%s' "11111111-1111-4111-8111-111111111111" ;;
   *"auth can-i create configmaps"*) if [[ "$HISTORY_CREATE_DENIED" == 1 ]]; then echo no; else echo yes; fi ;;
   *"get configmap fixture-history"*) if [[ -f ${JSON.stringify(historyConfigMap)} ]]; then cat ${JSON.stringify(historyConfigMap)}; fi ;;
+  *"get Secret ordinary-settings"*) if [[ "$HISTORY_ORDINARY_MISSING" == 1 ]]; then exit 1; fi
+    printf '%s\n' Secret agent-infra ordinary-settings
+    if [[ "$HISTORY_ORDINARY_NO_KEY" != 1 ]]; then echo settings; fi ;;
   *"get ConfigMap ordinary-settings"*) if [[ "$HISTORY_ORDINARY_MISSING" == 1 ]]; then exit 1; fi
     printf '%s\n' ConfigMap agent-infra ordinary-settings
     if [[ "$HISTORY_ORDINARY_NO_KEY" != 1 ]]; then echo settings; fi ;;
@@ -785,7 +885,17 @@ esac`,
 	);
 	stub(
 		"helm",
-		`[[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
+		`if [[ "$1" == template ]]; then
+  if [[ "$HISTORY_TEST_HELM_FAILURE" == status && "$*" != *publicationAdminIngress=null* ]]; then echo synthetic-helm-failure >&2; exit 41; fi
+  if [[ "$HISTORY_TEST_HELM_FAILURE" == signal && "$*" != *publicationAdminIngress=null* ]]; then kill -TERM "$$"; fi
+  ${formalHelm ? `exec "${formalHelm.binary}" "$@"` : `cat ${JSON.stringify(renderedHistory)} && exit 0`}
+fi
+if [[ "$1" == lint && -f "$2/Chart.yaml" ]]; then
+  ${formalHelm ? `exec "${formalHelm.binary}" "$@"` : "exit 1"}
+fi
+if [[ "$1" == --kubeconfig && "$3" == plugin && "$4" == list ]]; then echo diff; exit 0; fi
+if [[ "$1" == --kubeconfig && "$3" == diff ]]; then exit 0; fi
+[[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
 if [[ "$1" == "history" && "$LOSE_FINAL_HISTORY" == "1" && -f "$RUNNER_TEMP/verify-failed" ]]; then exit 1; fi
 if [[ "$1" == "list" ]]; then printf '%s' '${JSON.stringify(installed ? [{ name: "agent-infra" }] : [])}'; exit 0; fi
 if [[ "$1" == "history" && "$2" != "agent-infra" ]]; then exit 1; fi
@@ -916,7 +1026,7 @@ esac`,
 		clearActiveExecution: () =>
 			rmSync(join(root, "new-execution"), { force: true }),
 		run: (phase, extra) => {
-			const result = spawnSync(process.execPath, [deployScript, phase], {
+			const result = spawnSync(process.execPath, [executable, phase], {
 				env: env(extra),
 				encoding: "utf8",
 			});
@@ -1566,6 +1676,143 @@ test("production refuses invalid history references or ordinary inputs before an
 		assert.doesNotMatch(
 			`${h.stdout()}${h.stderr()}${h.summary()}`,
 			/e30\.e30\.YQ/u,
+		);
+	}
+});
+
+test("production rejects missing ordinary keys from the full Helm render before writes", (t) => {
+	const helm = spawnSync("/bin/sh", ["-c", "command -v helm"], {
+		encoding: "utf8",
+	});
+	if (helm.status !== 0) return t.skip("requires Helm");
+	const variants = [
+		{
+			volume: {
+				name: "publication-tls",
+				secret: {
+					secretName: "publication-tls",
+					items: [
+						{ key: "tls.crt", path: "tls.crt" },
+						{ key: "tls.key", path: "tls.key" },
+					],
+				},
+			},
+			get: /get Secret publication-tls/u,
+			failures: [{ HISTORY_NO_TLS_CERT: "1" }, { HISTORY_NO_TLS_KEY: "1" }],
+		},
+		{
+			volume: {
+				name: "ordinary",
+				projected: {
+					sources: [
+						{
+							secret: {
+								name: "ordinary-settings",
+								items: [{ key: "settings", path: "settings" }],
+							},
+						},
+					],
+				},
+			},
+			get: /get Secret ordinary-settings/u,
+			failures: [
+				{ HISTORY_ORDINARY_MISSING: "1" },
+				{ HISTORY_ORDINARY_NO_KEY: "1" },
+			],
+		},
+	];
+	for (const { volume, get, failures } of variants) {
+		const h = harness({
+			historyInput: historyEnvelope,
+			historyManifest: renderHistory(),
+			formalHelm: {
+				binary: helm.stdout.trim(),
+				volume,
+				privateRenderer: process.env.HISTORY_TEST_PRIVATE_RENDERER,
+			},
+		});
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy" }), 0, h.stderr());
+		const planned = h.output().match(/^history_receipt_plan=(.*)$/mu)?.[1];
+		assert(planned);
+		for (const failure of failures) {
+			assert.equal(
+				h.run("plan", { DEPLOY_COMMAND: "deploy", ...failure }),
+				1,
+				h.receipt().error,
+			);
+			assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+			assert.equal(
+				h.run("apply", {
+					...deployApply,
+					PLANNED_HISTORY_RECEIPT: planned,
+					...failure,
+				}),
+				1,
+				h.receipt().error,
+			);
+			assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+		}
+		assert.match(h.kubeCalls(), get);
+		if (volume.name === "publication-tls") {
+			for (const [failure, status] of [
+				["status", 41],
+				["signal", 143],
+			]) {
+				assert.equal(
+					h.run("apply", {
+						...deployApply,
+						PLANNED_HISTORY_RECEIPT: planned,
+						HISTORY_TEST_HELM_FAILURE: failure,
+					}),
+					1,
+				);
+				assert.match(h.receipt().error, /DEPLOY_STEP_FAILED/u);
+				assert.equal(
+					h.receipt().steps.at(-1).exitCode,
+					process.env.HISTORY_TEST_PRIVATE_RENDERER ? 2 : status,
+				);
+			}
+		}
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/create -f - -o name|--field-manager=secret-baseline|patch secret production-preflight-results/u,
+		);
+		assert.equal(existsSync(h.historyConfigMap), false);
+		assert.equal(
+			h.run("apply", { ...deployApply, PLANNED_HISTORY_RECEIPT: planned }),
+			0,
+			h.receipt().error,
+		);
+		assert.equal(existsSync(h.historyConfigMap), true);
+	}
+});
+
+test("production rejects missing projected ordinary Secret and keys", (t) => {
+	const api = JSON.parse(renderHistory());
+	api.spec.template.spec.volumes.push({
+		name: "ordinary",
+		projected: {
+			sources: [
+				{ secret: { name: "ordinary-settings", items: [{ key: "settings" }] } },
+			],
+		},
+	});
+	for (const env of [
+		{ HISTORY_ORDINARY_MISSING: "1" },
+		{ HISTORY_ORDINARY_NO_KEY: "1" },
+	]) {
+		const h = harness({
+			historyInput: historyEnvelope,
+			historyManifest: JSON.stringify(api),
+		});
+		t.after(h.cleanup);
+		assert.equal(h.run("plan", { DEPLOY_COMMAND: "deploy", ...env }), 1);
+		assert.match(h.receipt().error, /DEPLOY_HISTORY_RECEIPT_INVALID/u);
+		assert.match(h.kubeCalls(), /get Secret ordinary-settings/u);
+		assert.doesNotMatch(
+			h.kubeCalls(),
+			/create -f - -o name|--field-manager=secret-baseline|patch secret production-preflight-results/u,
 		);
 	}
 });

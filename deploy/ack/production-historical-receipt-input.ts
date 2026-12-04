@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseDocument } from "yaml";
+import { parseSessionInstanceJsonV1 } from "../../packages/contracts/src/runtime/session-instance.ts";
 
 const maxEnvelopeBytes = 256 * 1024;
 const maxEncodedBytes = 4 * Math.ceil(maxEnvelopeBytes / 3);
@@ -23,7 +23,7 @@ export function decodeProductionHistoricalReceiptInput(
 			fatal: true,
 			ignoreBOM: true,
 		}).decode(bytes);
-		const envelope: unknown = JSON.parse(text);
+		const envelope = parseSessionInstanceJsonV1(text);
 		if (
 			!isObject(envelope) ||
 			Object.keys(envelope).length !== 2 ||
@@ -34,10 +34,6 @@ export function decodeProductionHistoricalReceiptInput(
 		)
 			throw new Error();
 
-		// JSON.parse enforces JSON syntax; the second pass rejects duplicate
-		// keys, including aliases written using escapes.
-		if (parseDocument(text, { schema: "json", uniqueKeys: true }).errors.length)
-			throw new Error();
 		return Object.fromEntries(
 			Object.entries(envelope.files).map(([name, value]) => {
 				if (typeof value !== "string") throw new Error();

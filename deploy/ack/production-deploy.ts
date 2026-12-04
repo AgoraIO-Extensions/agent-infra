@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -1105,24 +1105,97 @@ function publicationRollback(context: Context): string[] {
 	return [];
 }
 
-async function historyReceiptDeployment(context: Context, manifest: string) {
+function invalidHistoryReceipt() {
+	return new DeployError("DEPLOY_HISTORY_RECEIPT_INVALID", "historical receipt reference, material, or deployment inputs could not be verified");
+}
+
+async function historyReceiptVerifier(context: Context, pendingPath: string) {
 	try {
-		const rendered = readFileSync(manifest, "utf8");
+		const pending = readFileSync(pendingPath, "utf8");
 		const planned = context.phase === "apply" ? context.env.PLANNED_HISTORY_RECEIPT ?? "" : undefined;
 		// Keep deployments without the dedicated API projection on their existing path.
-		if (!rendered.includes("connection-historical-receipt-") && !planned) return;
+		if (!pending.includes("connection-historical-receipt-") && !planned) return;
 		const { prepareProductionHistoricalReceiptDeployment } = await import("./production-historical-receipt-deploy.ts");
-		return prepareProductionHistoricalReceiptDeployment(
-			rendered,
-			context.lane!.namespace,
-			planned,
-			(args, input, maxBuffer) => capture(
-				context, "kubectl", ["--request-timeout=30s", ...args],
-				{ input, maxBuffer, secret: true },
-			),
-		);
+		const verify = (rendered: string, expected?: string) => {
+			try {
+				return prepareProductionHistoricalReceiptDeployment(
+					rendered,
+					context.lane!.namespace,
+					expected,
+					(args, input, maxBuffer) => capture(
+						context, "kubectl", ["--request-timeout=30s", ...args],
+						{ input, maxBuffer, secret: true },
+					),
+				);
+			} catch {
+				throw invalidHistoryReceipt();
+			}
+		};
+		const history = verify(pending, planned);
+		if (!history) return;
+		return {
+			binding: history.binding,
+			verify(rendered: string) {
+				const current = verify(rendered, history.binding);
+				if (!current) throw invalidHistoryReceipt();
+				return current;
+			},
+		};
 	} catch {
-		throw new DeployError("DEPLOY_HISTORY_RECEIPT_INVALID", "historical receipt reference, material, or deployment inputs could not be verified");
+		throw invalidHistoryReceipt();
+	}
+}
+
+/** Observe the one common deploy/diff Helm template invocation using the existing values and identity. */
+function captureProductionDiff(context: Context) {
+	const directory = mkdtempSync(join(context.work, "formal-render-"));
+	try {
+		const helm = capture(context, "/bin/sh", ["-c", "command -v helm"], { secret: true }).trim();
+		const chart = context.env.AGENT_INFRA_CHART_DIR;
+		const lane = context.lane!;
+		if (!isAbsolute(helm) || !chart) throw invalidHistoryReceipt();
+		const launcher = join(directory, "capture.cjs");
+		const manifest = join(directory, "manifest");
+		writeFileSync(launcher, `
+const { spawnSync } = require("node:child_process");
+const { closeSync, existsSync, openSync, readFileSync, writeFileSync } = require("node:fs");
+const { AGENT_INFRA_FORMAL_HELM: helm, AGENT_INFRA_FORMAL_MANIFEST: manifest } = process.env;
+if (existsSync(manifest)) {
+	writeFileSync(manifest + ".duplicate", "", { mode: 0o600 });
+	process.exit(1);
+}
+const fd = openSync(manifest, "wx", 0o600);
+try {
+	const result = spawnSync(helm, process.argv.slice(2), { stdio: [0, fd, 2] });
+	process.exitCode = result.status ?? 1;
+	if (result.signal) process.kill(process.pid, result.signal);
+	if (result.status === 0) process.stdout.write(readFileSync(manifest));
+} finally {
+	closeSync(fd);
+}
+`, { mode: 0o600 });
+		writeFileSync(join(directory, "helm"), `#!/bin/sh
+if [ "$1" = template ] && [ "$2" = "$AGENT_INFRA_FORMAL_RELEASE" ] && [ "$3" = "$AGENT_INFRA_CHART_DIR" ] &&
+   [ "$4" = -n ] && [ "$5" = "$AGENT_INFRA_FORMAL_NAMESPACE" ]; then
+	exec "$AGENT_INFRA_FORMAL_NODE" "$AGENT_INFRA_FORMAL_LAUNCHER" "$@"
+fi
+exec "$AGENT_INFRA_FORMAL_HELM" "$@"
+`, { mode: 0o700 });
+		const env = {
+			...context.env,
+			PATH: `${directory}:${context.env.PATH ?? ""}`,
+			AGENT_INFRA_FORMAL_HELM: helm,
+			AGENT_INFRA_FORMAL_NODE: process.execPath,
+			AGENT_INFRA_FORMAL_LAUNCHER: launcher,
+			AGENT_INFRA_FORMAL_MANIFEST: manifest,
+			AGENT_INFRA_FORMAL_RELEASE: lane.release,
+			AGENT_INFRA_FORMAL_NAMESPACE: lane.helmHistoryNamespace,
+		};
+		const output = required({ ...context, env }, "diff", ["diff"]);
+		if (!existsSync(manifest) || existsSync(`${manifest}.duplicate`)) throw invalidHistoryReceipt();
+		return { output, rendered: readFileSync(manifest, "utf8") };
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
 	}
 }
 
@@ -1154,10 +1227,18 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "accept") await accept(context);
 	if (command === "deploy") {
-		const history = await historyReceiptDeployment(context, preflight!.manifest);
-		if (history) output(context, "history_receipt_plan", history.binding);
+		const history = await historyReceiptVerifier(context, preflight!.manifest);
 		reasons = gate(context,!preflight?.ready);
-		if (preflight?.ready) context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+		if (preflight?.ready) {
+			if (history) {
+				const full = captureProductionDiff(context);
+				history.verify(full.rendered);
+				context.receipt.changes = diffChanges(full.output);
+			} else {
+				context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+			}
+		}
+		if (history) output(context, "history_receipt_plan", history.binding);
 	}
 	if (command === "rollback") {
 		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
@@ -1233,8 +1314,18 @@ async function apply(context: Context): Promise<void> {
 			}), { mode: 0o400, flag: "wx" });
 			context.env.AGENT_INFRA_DEPLOY_APPROVAL_FILE = approvalFile;
 			const preflight = preparation(context);
-			const history = await historyReceiptDeployment(context, preflight.manifest);
-			const diff = () => { context.receipt.changes = diffChanges(required(context, "diff", ["diff"])); };
+			const history = await historyReceiptVerifier(context, preflight.manifest);
+			let fullManifest: string | undefined;
+			const diff = () => {
+				if (history) {
+					const full = captureProductionDiff(context);
+					history.verify(full.rendered);
+					fullManifest = full.rendered;
+					context.receipt.changes = diffChanges(full.output);
+				} else {
+					context.receipt.changes = diffChanges(required(context, "diff", ["diff"]));
+				}
+			};
 			const baseline = syncSecretBaseline(join(context.helm, "agent-infra", ".secrets", "prod"), secretNamespace,
 				baselineKubectl(context), () => retainedBaselineHashes(context),
 				() => {
@@ -1251,10 +1342,8 @@ async function apply(context: Context): Promise<void> {
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
 			const resultPublished = preflight.publish(diff, () => beforeWrite(measured));
 			if (history) {
-				const rendered = join(context.work, "history-before-write.yaml");
-				capture(context, join(context.helm, "agent-infra", "deploy.sh"), ["prod", "preflight-manifest", rendered], { secret: true });
-				const current = await historyReceiptDeployment(context, rendered);
-				if (!current) throw new DeployError("DEPLOY_HISTORY_RECEIPT_INVALID", "the planned historical receipt reference is missing");
+				if (!fullManifest) throw invalidHistoryReceipt();
+				const current = history.verify(fullManifest);
 				beforeWrite();
 				try {
 					current.create?.();

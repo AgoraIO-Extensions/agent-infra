@@ -110,6 +110,14 @@ function inputRequirements(
 				value.secret.secretName,
 				(value.secret.items ?? []).map((item: any) => item.key),
 			);
+		for (const projection of value.projected?.sources ?? []) {
+			if (projection.secret?.name)
+				add(
+					"Secret",
+					projection.secret.name,
+					(projection.secret.items ?? []).map((item: any) => item.key),
+				);
+		}
 		if (value.configMap?.name)
 			add(
 				"ConfigMap",
