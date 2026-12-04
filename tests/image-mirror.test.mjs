@@ -1361,7 +1361,7 @@ test("falls back immediately after a deterministic copy failure", () => {
 	}
 });
 
-test("copy CLI falls back without retrying an OCI DIGEST_INVALID response", (t) => {
+function runCopyCli(t, { sources, stderr, timeout = false }) {
 	const directory = mkdtempSync(join(tmpdir(), "image-mirror-copy-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const plan = join(directory, "plan.json");
@@ -1370,7 +1370,6 @@ test("copy CLI falls back without retrying an OCI DIGEST_INVALID response", (t) 
 	const calls = join(directory, "calls.log");
 	const manifest = '{"mediaType":"application/vnd.oci.image.manifest.v1+json"}';
 	const digest = digestOf(manifest);
-	const sources = ["first.example/agent-infra", "second.example/agent-infra"];
 	writeFileSync(
 		plan,
 		JSON.stringify({
@@ -1395,7 +1394,8 @@ case "$1" in
 		printf '%s\\n' "$2" >> "$COPY_CALLS"
 		case "$2" in
 			first.example/*)
-				printf '%s\\n' 'DIGEST_INVALID: provided digest did not match uploaded content' >&2
+				printf '%s' "$COPY_STDERR" >&2
+				if [ "$COPY_TIMES_OUT" = yes ]; then exec /bin/sleep 10; fi
 				exit 1 ;;
 		esac
 		: > "$DOCKER_CONFIG/copied"
@@ -1404,9 +1404,24 @@ esac
 `,
 		{ mode: 0o700 },
 	);
+	const preload = join(directory, "copy-timeout.mjs");
+	if (timeout) {
+		// Shorten the real subprocess deadline for this fixture only.
+		writeFileSync(
+			preload,
+			`import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const execFileSync = childProcess.execFileSync;
+childProcess.execFileSync = (file, args, options) =>
+	execFileSync(file, args, args[0] === "copy" ? { ...options, timeout: 2_000 } : options);
+syncBuiltinESMExports();
+`,
+		);
+	}
 	const result = spawnSync(
 		process.execPath,
 		[
+			...(timeout ? ["--import", preload] : []),
 			fileURLToPath(
 				new URL("../deploy/release/image-mirror.ts", import.meta.url),
 			),
@@ -1418,22 +1433,61 @@ esac
 			env: {
 				CRANE_BIN: crane,
 				COPY_CALLS: calls,
+				COPY_STDERR: stderr,
+				COPY_TIMES_OUT: timeout ? "yes" : "no",
 				MIRROR_REPOSITORY_PREFIX: "registry.example/team/agent-infra",
 				MIRROR_SOURCE_PREFIXES: sources.join(" "),
 			},
 			encoding: "utf8",
 		},
 	);
+	return {
+		result,
+		calls: readFileSync(calls, "utf8").trim().split("\n"),
+		image: JSON.parse(readFileSync(receipt, "utf8")).images[0],
+		digest,
+	};
+}
+
+test("copy CLI falls back without retrying an OCI DIGEST_INVALID response", (t) => {
+	const sources = ["first.example/agent-infra", "second.example/agent-infra"];
+	const { result, calls, image, digest } = runCopyCli(t, {
+		sources,
+		stderr: "DIGEST_INVALID: provided digest did not match uploaded content",
+	});
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(
-		readFileSync(calls, "utf8").trim().split("\n"),
+		calls,
 		sources.map((source) => `${source}/web@${digest}`),
 	);
-	assert.equal(
-		JSON.parse(readFileSync(receipt, "utf8")).images[0].status,
-		"copied",
-	);
+	assert.equal(image.status, "copied");
 });
+
+for (const [stderr, timeout, reason, attempts] of [
+	["registry.example: 401 UNAUTHORIZED", true, "MIRROR_TARGET_TIMEOUT", 3],
+	["", true, "MIRROR_REGISTRY_TIMEOUT", 3],
+	["first.example: copying manifest", true, "MIRROR_SOURCE_TIMEOUT", 3],
+	[
+		"registry.example: 401 UNAUTHORIZED",
+		false,
+		"MIRROR_TARGET_UNAUTHORIZED",
+		1,
+	],
+	["registry.example: 403 DENIED", false, "MIRROR_TARGET_DENIED", 1],
+	["DIGEST_INVALID", false, "MIRROR_DIGEST_MISMATCH", 1],
+]) {
+	test(`copy CLI reports ${reason} after ${attempts} attempt(s)`, (t) => {
+		const source = "first.example/agent-infra";
+		const { result, calls, image, digest } = runCopyCli(t, {
+			sources: [source],
+			stderr,
+			timeout,
+		});
+		assert.equal(result.status, 1, result.stderr);
+		assert.equal(image.reason, reason);
+		assert.deepEqual(calls, Array(attempts).fill(`${source}/web@${digest}`));
+	});
+}
 
 test("rejects bytes a source mirror altered", () => {
 	const digest = digestOf("manifest-of-web");
